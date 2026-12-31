@@ -14,6 +14,7 @@ pub const ELFOSABI_NONE: u8 = 0;
 
 pub const ET_REL: u16 = 1;
 pub const ET_EXEC: u16 = 2;
+pub const ET_DYN: u16 = 3;
 
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
@@ -23,6 +24,7 @@ pub const ELF64_PHDR_SIZE: usize = 56;
 pub const ELF64_SHDR_SIZE: usize = 64;
 pub const ELF64_SYM_SIZE: usize = 24;
 pub const ELF64_RELA_SIZE: usize = 24;
+pub const ELF64_DYN_SIZE: usize = 16;
 
 // Section Header Types (sh_type)
 pub const SHT_NULL: u32 = 0;
@@ -30,14 +32,21 @@ pub const SHT_PROGBITS: u32 = 1;
 pub const SHT_SYMTAB: u32 = 2;
 pub const SHT_STRTAB: u32 = 3;
 pub const SHT_RELA: u32 = 4;
+pub const SHT_HASH: u32 = 5;
+pub const SHT_DYNAMIC: u32 = 6;
 pub const SHT_NOTE: u32 = 7;
 pub const SHT_NOBITS: u32 = 8;
 pub const SHT_REL: u32 = 9;
+pub const SHT_DYNSYM: u32 = 11;
 pub const SHT_INIT_ARRAY: u32 = 14;
 pub const SHT_FINI_ARRAY: u32 = 15;
 pub const SHT_PREINIT_ARRAY: u32 = 16;
 pub const SHT_GROUP: u32 = 17;
 pub const SHT_SYMTAB_SHNDX: u32 = 18;
+pub const SHT_GNU_HASH: u32 = 0x6fff_fff6;
+pub const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
+pub const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
+pub const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
 pub const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
 
 // Section Header Flags (sh_flags)
@@ -74,13 +83,62 @@ pub const STT_SECTION: u8 = 3;
 pub const STT_FILE: u8 = 4;
 pub const STT_COMMON: u8 = 5;
 pub const STT_TLS: u8 = 6;
+pub const STT_GNU_IFUNC: u8 = 10;
+
+// Symbol Visibility (ELF64_ST_VISIBILITY = st_other & 0x3)
+pub const STV_DEFAULT: u8 = 0;
+pub const STV_INTERNAL: u8 = 1;
+pub const STV_HIDDEN: u8 = 2;
+pub const STV_PROTECTED: u8 = 3;
 
 // Program Header Types & Flags
 pub const PT_LOAD: u32 = 1;
+pub const PT_DYNAMIC: u32 = 2;
+pub const PT_INTERP: u32 = 3;
+pub const PT_NOTE: u32 = 4;
+pub const PT_PHDR: u32 = 6;
+pub const PT_TLS: u32 = 7;
+pub const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 pub const PT_GNU_STACK: u32 = 0x6474_e551;
+pub const PT_GNU_RELRO: u32 = 0x6474_e552;
 pub const PF_X: u32 = 0x1;
 pub const PF_W: u32 = 0x2;
 pub const PF_R: u32 = 0x4;
+
+// Dynamic Section Tags (d_tag) & Flags
+pub const DT_NULL: u64 = 0;
+pub const DT_NEEDED: u64 = 1;
+pub const DT_PLTRELSZ: u64 = 2;
+pub const DT_PLTGOT: u64 = 3;
+pub const DT_STRTAB: u64 = 5;
+pub const DT_SYMTAB: u64 = 6;
+pub const DT_RELA: u64 = 7;
+pub const DT_RELASZ: u64 = 8;
+pub const DT_RELAENT: u64 = 9;
+pub const DT_STRSZ: u64 = 10;
+pub const DT_SYMENT: u64 = 11;
+pub const DT_INIT: u64 = 12;
+pub const DT_FINI: u64 = 13;
+pub const DT_SONAME: u64 = 14;
+pub const DT_RPATH: u64 = 15;
+pub const DT_PLTREL: u64 = 20;
+pub const DT_DEBUG: u64 = 21;
+pub const DT_JMPREL: u64 = 23;
+pub const DT_BIND_NOW: u64 = 24;
+pub const DT_INIT_ARRAY: u64 = 25;
+pub const DT_FINI_ARRAY: u64 = 26;
+pub const DT_INIT_ARRAYSZ: u64 = 27;
+pub const DT_FINI_ARRAYSZ: u64 = 28;
+pub const DT_RUNPATH: u64 = 29;
+pub const DT_FLAGS: u64 = 30;
+pub const DT_GNU_HASH: u64 = 0x6fff_fef5;
+pub const DT_RELACOUNT: u64 = 0x6fff_fff9;
+pub const DT_FLAGS_1: u64 = 0x6fff_fffb;
+
+pub const DF_BIND_NOW: u64 = 0x8;
+pub const DF_STATIC_TLS: u64 = 0x10;
+pub const DF_1_NOW: u64 = 0x0000_0001;
+pub const DF_1_PIE: u64 = 0x0800_0000;
 
 // EM_X86_64 Relocation Types
 pub const R_X86_64_NONE: u32 = 0;
@@ -88,9 +146,16 @@ pub const R_X86_64_64: u32 = 1;
 pub const R_X86_64_PC32: u32 = 2;
 pub const R_X86_64_GOT32: u32 = 3;
 pub const R_X86_64_PLT32: u32 = 4;
+pub const R_X86_64_COPY: u32 = 5;
+pub const R_X86_64_GLOB_DAT: u32 = 6;
+pub const R_X86_64_JUMP_SLOT: u32 = 7;
+pub const R_X86_64_RELATIVE: u32 = 8;
 pub const R_X86_64_GOTPCREL: u32 = 9;
 pub const R_X86_64_32: u32 = 10;
 pub const R_X86_64_32S: u32 = 11;
+pub const R_X86_64_TPOFF64: u32 = 18;
+pub const R_X86_64_GOTTPOFF: u32 = 22;
+pub const R_X86_64_TPOFF32: u32 = 23;
 pub const R_X86_64_PC64: u32 = 24;
 pub const R_X86_64_GOTPCRELX: u32 = 41;
 pub const R_X86_64_REX_GOTPCRELX: u32 = 42;
@@ -116,6 +181,16 @@ pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311;
 pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312;
+pub const R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: u32 = 541;
+pub const R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: u32 = 542;
+pub const R_AARCH64_TLSLE_ADD_TPREL_HI12: u32 = 549;
+pub const R_AARCH64_TLSLE_ADD_TPREL_LO12: u32 = 550;
+pub const R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: u32 = 551;
+pub const R_AARCH64_COPY: u32 = 1024;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
+pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
 
 // ============================================================
 // Target Architecture
@@ -161,6 +236,62 @@ impl Arch {
             Arch::AArch64 => "EM_AARCH64",
         }
     }
+
+    pub const fn default_dynamic_linker(self) -> &'static str {
+        match self {
+            Arch::X86_64 => "/lib64/ld-linux-x86-64.so.2",
+            Arch::AArch64 => "/lib/ld-linux-aarch64.so.1",
+        }
+    }
+}
+
+// ============================================================
+// Output Artifact Kind (`StaticExec`, `DynamicExec`, `PieExec`, `SharedLib`)
+// ============================================================
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum OutputKind {
+    #[default]
+    StaticExec,
+    DynamicExec,
+    PieExec,
+    SharedLib,
+}
+
+impl OutputKind {
+    #[inline]
+    pub const fn is_dynamic(self) -> bool {
+        matches!(
+            self,
+            OutputKind::DynamicExec | OutputKind::PieExec | OutputKind::SharedLib
+        )
+    }
+
+    #[inline]
+    pub const fn is_pic_or_dso(self) -> bool {
+        matches!(self, OutputKind::PieExec | OutputKind::SharedLib)
+    }
+
+    #[inline]
+    pub const fn is_executable(self) -> bool {
+        matches!(
+            self,
+            OutputKind::StaticExec | OutputKind::DynamicExec | OutputKind::PieExec
+        )
+    }
+
+    #[inline]
+    pub const fn needs_interp(self) -> bool {
+        matches!(self, OutputKind::DynamicExec | OutputKind::PieExec)
+    }
+
+    #[inline]
+    pub const fn e_type(self) -> u16 {
+        if self.is_pic_or_dso() {
+            ET_DYN
+        } else {
+            ET_EXEC
+        }
+    }
 }
 
 // ============================================================
@@ -201,6 +332,25 @@ pub enum LinkError {
     UnsupportedTls {
         object: String,
         section: String,
+    },
+    /// A load-time dynamic relocation (`RELATIVE`, `ABS64`/`64`, ...) would have to patch a
+    /// read-only (`!SHF_WRITE`) section, which `ld.so` can only do by faulting (`SIGSEGV`).
+    ReadOnlyDynReloc {
+        object: String,
+        section: String,
+        offset: u64,
+        r_type: u32,
+        symbol: String,
+    },
+    /// A non-PIC direct (non-GOT, non-PLT) relocation references a shared-library symbol in a way
+    /// that neither a `COPY` relocation nor a canonical PLT entry can satisfy.
+    NonPicSharedRef {
+        object: String,
+        section: String,
+        offset: u64,
+        r_type: u32,
+        symbol: String,
+        detail: String,
     },
 }
 
@@ -258,6 +408,29 @@ impl fmt::Display for LinkError {
             LinkError::UnsupportedTls { object, section } => write!(
                 f,
                 "unsupported thread-local storage (SHF_TLS / STT_TLS) in {object}({section})"
+            ),
+            LinkError::ReadOnlyDynReloc {
+                object,
+                section,
+                offset,
+                r_type,
+                symbol,
+            } => write!(
+                f,
+                "can't create dynamic relocation (type {r_type}) against symbol '{symbol}' in \
+                 read-only section {object}({section}+0x{offset:x}); recompile with -fPIC"
+            ),
+            LinkError::NonPicSharedRef {
+                object,
+                section,
+                offset,
+                r_type,
+                symbol,
+                detail,
+            } => write!(
+                f,
+                "relocation type {r_type} in {object}({section}+0x{offset:x}) cannot reference \
+                 shared-library symbol '{symbol}': {detail}; recompile with -fPIC"
             ),
         }
     }

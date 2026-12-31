@@ -21,6 +21,66 @@ pub fn reloc_needs_got_slot(arch: Arch, r_type: u32) -> bool {
     }
 }
 
+/// Returns `true` if `r_type` is an Initial-Exec TLS GOT relocation (`GOTTPOFF` / `TLSIE_*_GOTTPREL_*`).
+#[inline]
+pub fn reloc_is_tls_got_ie(arch: Arch, r_type: u32) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_GOTTPOFF,
+        Arch::AArch64 => matches!(
+            r_type,
+            R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 | R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC
+        ),
+    }
+}
+
+/// Returns `true` if `r_type` is a Local-Exec TLS TP-relative immediate relocation (`TPOFF32` / `TLSLE_*`).
+#[inline]
+pub fn reloc_is_tls_le(arch: Arch, r_type: u32) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_TPOFF32,
+        Arch::AArch64 => matches!(
+            r_type,
+            R_AARCH64_TLSLE_ADD_TPREL_HI12
+                | R_AARCH64_TLSLE_ADD_TPREL_LO12
+                | R_AARCH64_TLSLE_ADD_TPREL_LO12_NC
+        ),
+    }
+}
+
+/// Returns `true` if `r_type` is any TLS relocation.
+#[inline]
+pub fn reloc_is_any_tls(arch: Arch, r_type: u32) -> bool {
+    reloc_is_tls_got_ie(arch, r_type) || reloc_is_tls_le(arch, r_type)
+}
+
+/// Returns `true` if `r_type` is a direct call/jump relocation eligible for PLT redirection.
+#[inline]
+pub fn reloc_is_plt_branch(arch: Arch, r_type: u32, caller_is_exec: bool) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_PLT32 || (caller_is_exec && r_type == R_X86_64_PC32),
+        Arch::AArch64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
+    }
+}
+
+/// Returns `true` if `r_type` can only be a call/jump (`PLT32` / `CALL26` / `JUMP26`), unlike the
+/// ambiguous x86-64 `PC32`, which is also what `lea sym(%rip)` / `mov sym(%rip)` produce.
+#[inline]
+pub fn reloc_is_explicit_branch(arch: Arch, r_type: u32) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_PLT32,
+        Arch::AArch64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
+    }
+}
+
+/// Returns `true` for the no-op marker relocations (`R_*_NONE`).
+#[inline]
+pub fn reloc_is_none(arch: Arch, r_type: u32) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_NONE,
+        Arch::AArch64 => matches!(r_type, R_AARCH64_NONE | R_AARCH64_NONE_256),
+    }
+}
+
 pub struct RelocContext<'a> {
     pub arch: Arch,
     pub obj_name: &'a str,
@@ -111,7 +171,10 @@ fn apply_x86_64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkEr
             write_u32_le(sec_buf, off, disp as u32);
             Ok(())
         }
-        R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+        R_X86_64_GOTPCREL
+        | R_X86_64_GOTPCRELX
+        | R_X86_64_REX_GOTPCRELX
+        | R_X86_64_GOTTPOFF => {
             check_slice(sec_buf, off, 4, ctx)?;
             let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
                 object: ctx.obj_name.to_string(),
@@ -121,6 +184,13 @@ fn apply_x86_64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkEr
                 detail: "missing .got slot allocation".to_string(),
             })? as i128;
             let disp = check_i32_range(g + a - p, ctx)?;
+            write_u32_le(sec_buf, off, disp as u32);
+            Ok(())
+        }
+        R_X86_64_TPOFF32 => {
+            check_slice(sec_buf, off, 4, ctx)?;
+            let tpoff = (ctx.s as i64 as i128) + a;
+            let disp = check_i32_range(tpoff, ctx)?;
             write_u32_le(sec_buf, off, disp as u32);
             Ok(())
         }
@@ -278,14 +348,15 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
             }
             encode_adr_imm21(sec_buf, off, (page_diff >> 12) as i64)
         }
-        R_AARCH64_ADR_GOT_PAGE => {
+        R_AARCH64_ADR_GOT_PAGE | R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 => {
             check_slice(sec_buf, off, 4, ctx)?;
             let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
                 object: ctx.obj_name.to_string(),
                 section: ctx.sec_name.to_string(),
                 offset: ctx.r_offset,
                 r_type: ctx.r_type,
-                detail: "missing .got slot for R_AARCH64_ADR_GOT_PAGE".to_string(),
+                detail: "missing .got slot for ADR_GOT_PAGE / TLSIE_ADR_GOTTPREL_PAGE21"
+                    .to_string(),
             })? as i128;
             // AAELF64: `Page(G(GDAT(S + A))) - Page(P)` — `A` is encoded into the GOT slot entry, NOT added to `G`!
             let page_diff = (g & !0xfff_i128) - (p & !0xfff_i128);
@@ -300,17 +371,56 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
             }
             encode_adr_imm21(sec_buf, off, (page_diff >> 12) as i64)
         }
-        R_AARCH64_LD64_GOT_LO12_NC => {
+        R_AARCH64_LD64_GOT_LO12_NC | R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC => {
             check_slice(sec_buf, off, 4, ctx)?;
             let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
                 object: ctx.obj_name.to_string(),
                 section: ctx.sec_name.to_string(),
                 offset: ctx.r_offset,
                 r_type: ctx.r_type,
-                detail: "missing .got slot for R_AARCH64_LD64_GOT_LO12_NC".to_string(),
+                detail: "missing .got slot for LD64_GOT_LO12_NC / TLSIE_LD64_GOTTPREL_LO12_NC"
+                    .to_string(),
             })?;
             // AAELF64: `G(GDAT(S + A))` bits [11:3] — address the GOT slot `g` directly!
             encode_scaled_lo12(sec_buf, off, g, 3, ctx)
+        }
+        R_AARCH64_TLSLE_ADD_TPREL_HI12 => {
+            check_slice(sec_buf, off, 4, ctx)?;
+            let tprel = (ctx.s as i64 as i128) + a;
+            if !(0..(1_i128 << 24)).contains(&tprel) {
+                return Err(LinkError::RelocOverflow {
+                    object: ctx.obj_name.to_string(),
+                    section: ctx.sec_name.to_string(),
+                    offset: ctx.r_offset,
+                    r_type: ctx.r_type,
+                    detail: format!("TLSLE_ADD_TPREL_HI12 overflow: {tprel:#x}"),
+                });
+            }
+            let imm12 = ((tprel >> 12) & 0xfff) as u32;
+            let insn = read_u32_le(sec_buf, off)?;
+            // Set `sh` bit 22 = 1 (`lsl #12`) and `imm12` in bits [21:10].
+            let patched = (insn & !((0x3 << 22) | (0xfff << 10))) | (0x1 << 22) | (imm12 << 10);
+            write_u32_le(sec_buf, off, patched);
+            Ok(())
+        }
+        R_AARCH64_TLSLE_ADD_TPREL_LO12 | R_AARCH64_TLSLE_ADD_TPREL_LO12_NC => {
+            check_slice(sec_buf, off, 4, ctx)?;
+            let tprel = (ctx.s as i64 as i128) + a;
+            if ctx.r_type == R_AARCH64_TLSLE_ADD_TPREL_LO12 && !(0..(1_i128 << 12)).contains(&tprel)
+            {
+                return Err(LinkError::RelocOverflow {
+                    object: ctx.obj_name.to_string(),
+                    section: ctx.sec_name.to_string(),
+                    offset: ctx.r_offset,
+                    r_type: ctx.r_type,
+                    detail: format!("TLSLE_ADD_TPREL_LO12 overflow: {tprel:#x}"),
+                });
+            }
+            let imm12 = ((tprel as u64) & 0xfff) as u32;
+            let insn = read_u32_le(sec_buf, off)?;
+            let patched = (insn & !((0x3 << 22) | (0xfff << 10))) | (imm12 << 10);
+            write_u32_le(sec_buf, off, patched);
+            Ok(())
         }
         R_AARCH64_ADD_ABS_LO12_NC => {
             check_slice(sec_buf, off, 4, ctx)?;

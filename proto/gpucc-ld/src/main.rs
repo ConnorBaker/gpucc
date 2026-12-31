@@ -4,52 +4,58 @@ use std::env;
 use std::path::PathBuf;
 use std::process;
 
-use gpucc_ld::{link_files, IcfMode, LinkerConfig};
+use gpucc_ld::{
+    link_file_specs, resolve_library_in_dirs, IcfMode, LinkerConfig, OutputKind,
+};
 
 fn print_usage() {
     eprintln!(
-        "Usage: gpucc-ld <inputs.o / inputs.a ...> -o <out_bin> [options]\n\
+        "Usage: gpucc-ld <inputs.o / inputs.a / inputs.so ...> -o <out_bin> [options]\n\
          \n\
          Options:\n\
-         \x20 -o <path>            Output static ELF64 executable path\n\
-         \x20 -e, --entry <sym>    Entry point symbol (default: _start)\n\
-         \x20 --gc-sections        Prune unreachable sections via parallel frontier BFS\n\
-         \x20 --no-gc-sections     Disable dead section elimination\n\
-         \x20 --icf, --icf=all     Fold all identical code & readonly sections via 128-bit Merkle ICF\n\
-         \x20 --icf=safe           Fold only non-address-taken executable sections\n\
-         \x20 --no-icf             Disable identical code folding\n\
-         \x20 --no-merge-strings   Disable SHF_MERGE | SHF_STRINGS string literal deduplication\n\
-         \x20 --base-addr <hex>    Base virtual address (default: 0x400000)\n\
-         \x20 -L <dir>, -l<lib>    Search static library lib<lib>.a in <dir> paths\n\
-         \x20 --stats              Print per-stage parallel linker statistics\n\
-         \x20 -h, --help           Show this help message"
+         \x20 -o <path>                 Output ELF64 executable or shared library path\n\
+         \x20 -shared                   Emit position-independent shared library (ET_DYN .so)\n\
+         \x20 -pie / -no-pie            Emit position-independent (ET_DYN) or fixed-base (ET_EXEC) executable\n\
+         \x20 -static                   Force static linking (search only lib<name>.a, omit PT_INTERP)\n\
+         \x20 -e, --entry <sym>         Entry point symbol (default: _start)\n\
+         \x20 -L <dir>, -l<lib>         Search lib<lib>.so then lib<lib>.a (or lib<lib>.a under -static)\n\
+         \x20 --as-needed               Emit DT_NEEDED only for .so libraries resolving live symbols\n\
+         \x20 --no-as-needed            Always emit DT_NEEDED for linked .so libraries\n\
+         \x20 -rpath <dir>, -rpath=<d>  Append runtime library search path (DT_RUNPATH)\n\
+         \x20 -soname <name>            Set shared library DT_SONAME\n\
+         \x20 --dynamic-linker <path>   Set ELF PT_INTERP dynamic linker path\n\
+         \x20 --sysroot=<dir>           Sysroot directory for GNU ld linker script paths\n\
+         \x20 --gc-sections             Prune unreachable sections via parallel frontier BFS\n\
+         \x20 --no-gc-sections          Disable dead section elimination\n\
+         \x20 --icf, --icf=all          Fold all identical code & readonly sections via 128-bit Merkle ICF\n\
+         \x20 --icf=safe                Fold only non-address-taken executable sections\n\
+         \x20 --no-icf                  Disable identical code folding\n\
+         \x20 --no-merge-strings        Disable SHF_MERGE | SHF_STRINGS string literal deduplication\n\
+         \x20 --veneer-range <bytes>    AArch64 CALL26/JUMP26 veneer threshold (default: 0x8000000 = 128 MiB)\n\
+         \x20 --fatbin-after-bss        Force post-.bss high-VMA PT_LOAD placement for .nv_fatbin\n\
+         \x20 -z now / -z lazy          Bind PLT imports at load time (DT_BIND_NOW, .got.plt in RELRO) or lazily (default)\n\
+         \x20 --base-addr <hex>         Base virtual address for ET_EXEC (default: 0x400000)\n\
+         \x20 --stats                   Print per-stage parallel linker statistics\n\
+         \x20 -h, --help                Show this help message"
     );
 }
 
 fn parse_u64(s: &str) -> Result<u64, String> {
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex address '{s}': {e}"))
+        u64::from_str_radix(hex, 16).map_err(|e| format!("invalid hex value '{s}': {e}"))
     } else {
         s.parse::<u64>()
-            .map_err(|e| format!("invalid address '{s}': {e}"))
+            .map_err(|e| format!("invalid integer '{s}': {e}"))
     }
 }
 
-fn resolve_lib(name: &str, search_dirs: &[PathBuf]) -> Result<PathBuf, String> {
-    let filename = if let Some(stripped) = name.strip_prefix(':') {
-        stripped.to_string()
-    } else {
-        format!("lib{name}.a")
-    };
-    for dir in search_dirs {
-        let candidate = dir.join(&filename);
-        if candidate.is_file() {
-            return Ok(candidate);
-        }
+/// Apply a `-z <keyword>` option; keywords other than `now` / `lazy` are accepted and ignored.
+fn apply_z_keyword(config: &mut LinkerConfig, keyword: &str) {
+    match keyword {
+        "now" => config.bind_now = true,
+        "lazy" => config.bind_now = false,
+        _ => {}
     }
-    Err(format!(
-        "unable to find static archive '{filename}' in -L search paths"
-    ))
 }
 
 fn run() -> Result<(), String> {
@@ -61,9 +67,13 @@ fn run() -> Result<(), String> {
 
     let mut config = LinkerConfig::default();
     let mut out_path: Option<PathBuf> = None;
-    let mut inputs: Vec<PathBuf> = Vec::new();
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    let mut inputs: Vec<(PathBuf, Option<bool>)> = Vec::new();
     let mut print_stats = false;
+
+    let mut static_flag_forced = false;
+    let mut allow_shared_lib_search = true;
+    let mut cur_as_needed: Option<bool> = None;
+    let mut state_stack: Vec<(Option<bool>, bool)> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -80,6 +90,76 @@ fn run() -> Result<(), String> {
                 }
                 out_path = Some(PathBuf::from(&args[i]));
             }
+            "-shared" | "--shared" | "-Bshareable" => {
+                config.output_kind = OutputKind::SharedLib;
+                static_flag_forced = false;
+                allow_shared_lib_search = true;
+            }
+            "-pie" | "--pie" => {
+                config.output_kind = OutputKind::PieExec;
+                static_flag_forced = false;
+                allow_shared_lib_search = true;
+            }
+            "-no-pie" | "--no-pie" => {
+                if config.output_kind == OutputKind::PieExec {
+                    config.output_kind = OutputKind::StaticExec;
+                }
+            }
+            "-static" => {
+                config.output_kind = OutputKind::StaticExec;
+                static_flag_forced = true;
+                allow_shared_lib_search = false;
+            }
+            "-Bstatic" | "-dn" | "-non_shared" => {
+                allow_shared_lib_search = false;
+            }
+            "-Bdynamic" | "-dy" | "-call_shared" => {
+                allow_shared_lib_search = true;
+            }
+            "--as-needed" => {
+                cur_as_needed = Some(true);
+                config.as_needed = true;
+            }
+            "--no-as-needed" => {
+                cur_as_needed = Some(false);
+            }
+            "--push-state" => {
+                state_stack.push((cur_as_needed, allow_shared_lib_search));
+            }
+            "--pop-state" => {
+                if let Some((saved_an, saved_sh)) = state_stack.pop() {
+                    cur_as_needed = saved_an;
+                    allow_shared_lib_search = saved_sh;
+                }
+            }
+            "-rpath" | "--rpath" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires a directory"));
+                }
+                config.rpaths.push(args[i].clone());
+            }
+            "-soname" | "--soname" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires a library soname"));
+                }
+                config.soname = Some(args[i].clone());
+            }
+            "--dynamic-linker" | "-dynamic-linker" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires an interpreter path"));
+                }
+                config.dynamic_linker = Some(args[i].clone());
+            }
+            "--sysroot" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--sysroot requires a directory".to_string());
+                }
+                config.sysroot = Some(PathBuf::from(&args[i]));
+            }
             "-e" | "--entry" => {
                 i += 1;
                 if i >= args.len() {
@@ -93,6 +173,7 @@ fn run() -> Result<(), String> {
             "--icf=safe" => config.icf = IcfMode::Safe,
             "--no-icf" | "--icf=none" => config.icf = IcfMode::None,
             "--no-merge-strings" => config.merge_strings = false,
+            "--fatbin-after-bss" => config.fatbin_after_bss = true,
             "--stats" => print_stats = true,
             "--base-addr" => {
                 i += 1;
@@ -101,14 +182,40 @@ fn run() -> Result<(), String> {
                 }
                 config.base_addr = parse_u64(&args[i])?;
             }
+            "--veneer-range" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("--veneer-range requires a byte count".to_string());
+                }
+                config.veneer_range_bytes = parse_u64(&args[i])?;
+            }
             "-L" => {
                 i += 1;
                 if i >= args.len() {
                     return Err("-L requires a directory".to_string());
                 }
-                search_dirs.push(PathBuf::from(&args[i]));
+                config.search_dirs.push(PathBuf::from(&args[i]));
             }
-            "-static" | "-nostdlib" => {}
+            "-z" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires an argument"));
+                }
+                apply_z_keyword(&mut config, &args[i]);
+            }
+            "-m" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires an argument"));
+                }
+            }
+            "-nostdlib"
+            | "-EL"
+            | "-X"
+            | "--eh-frame-hdr"
+            | "--build-id"
+            | "--fix-cortex-a53-843419"
+            | "--allow-shlib-undefined" => {}
             _ if arg.starts_with("-o") => {
                 out_path = Some(PathBuf::from(&arg[2..]));
             }
@@ -118,8 +225,39 @@ fn run() -> Result<(), String> {
             _ if arg.starts_with("--entry=") => {
                 config.entry_symbol = arg["--entry=".len()..].to_string();
             }
+            _ if arg.starts_with("-rpath=") => {
+                config.rpaths.push(arg["-rpath=".len()..].to_string());
+            }
+            _ if arg.starts_with("--rpath=") => {
+                config.rpaths.push(arg["--rpath=".len()..].to_string());
+            }
+            _ if arg.starts_with("-soname=") => {
+                config.soname = Some(arg["-soname=".len()..].to_string());
+            }
+            _ if arg.starts_with("--soname=") => {
+                config.soname = Some(arg["--soname=".len()..].to_string());
+            }
+            _ if arg.starts_with("--dynamic-linker=") => {
+                config.dynamic_linker = Some(arg["--dynamic-linker=".len()..].to_string());
+            }
+            _ if arg.starts_with("-dynamic-linker=") => {
+                config.dynamic_linker = Some(arg["-dynamic-linker=".len()..].to_string());
+            }
+            _ if arg.starts_with("--sysroot=") => {
+                config.sysroot = Some(PathBuf::from(&arg["--sysroot=".len()..]));
+            }
+            _ if arg.starts_with("--veneer-range=") => {
+                config.veneer_range_bytes = parse_u64(&arg["--veneer-range=".len()..])?;
+            }
+            _ if arg.starts_with("--base-addr=") => {
+                config.base_addr = parse_u64(&arg["--base-addr=".len()..])?;
+            }
+            _ if arg.starts_with("-z") => apply_z_keyword(&mut config, &arg[2..]),
+            _ if arg.starts_with("--hash-style=")
+                || arg.starts_with("--build-id=")
+                || arg.starts_with("-m") => {}
             _ if arg.starts_with("-L") => {
-                search_dirs.push(PathBuf::from(&arg[2..]));
+                config.search_dirs.push(PathBuf::from(&arg[2..]));
             }
             _ if arg.starts_with("-l") => {
                 let lib_name = if arg.len() > 2 {
@@ -131,29 +269,38 @@ fn run() -> Result<(), String> {
                     }
                     &args[i]
                 };
-                inputs.push(resolve_lib(lib_name, &search_dirs)?);
+                let resolved = resolve_library_in_dirs(
+                    lib_name,
+                    &config.search_dirs,
+                    allow_shared_lib_search && !static_flag_forced,
+                )
+                .map_err(|e| e.to_string())?;
+                inputs.push((resolved, cur_as_needed));
             }
             _ if arg.starts_with('-') => {
                 return Err(format!("unrecognized option '{arg}'"));
             }
             _ => {
-                inputs.push(PathBuf::from(arg));
+                inputs.push((PathBuf::from(arg), cur_as_needed));
             }
         }
         i += 1;
     }
 
     if inputs.is_empty() {
-        return Err("no input object or archive files specified".to_string());
+        return Err("no input object, archive, or shared library files specified".to_string());
     }
     let out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
 
-    let stats = link_files(&inputs, &out, &config).map_err(|e| e.to_string())?;
+    let stats = link_file_specs(&inputs, &out, &config, !static_flag_forced)
+        .map_err(|e| e.to_string())?;
     if print_stats {
         eprintln!(
-            "gpucc-ld [{}]: objs={} (archive_rounds={}, extracted={}), secs={} (gc_removed={}, icf_folded={}, str_dedup={}, comdat_dropped={}), relocs={}, got={}, out_bytes={} | ingest={}us resolve={}us gc_icf={}us emit={}us",
+            "gpucc-ld [{}]: objs={} dsos={}/{} (archive_rounds={}, extracted={}), secs={} (gc_removed={}, icf_folded={}, str_dedup={}, comdat_dropped={}), relocs={}, got={}, plt={}, veneers={}, out_bytes={} | ingest={}us resolve={}us gc_icf={}us emit={}us",
             stats.arch_name,
             stats.active_objects,
+            stats.needed_shared_libraries,
+            stats.shared_libraries,
             stats.archive_rounds,
             stats.extracted_archive_members,
             stats.total_input_sections,
@@ -163,6 +310,8 @@ fn run() -> Result<(), String> {
             stats.discarded_comdat_groups,
             stats.total_input_relocs,
             stats.got_entries,
+            stats.plt_entries,
+            stats.veneers_inserted,
             stats.output_bytes,
             stats.ingest_us,
             stats.resolve_us,

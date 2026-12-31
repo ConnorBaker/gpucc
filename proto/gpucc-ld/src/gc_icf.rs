@@ -98,6 +98,16 @@ pub fn run_gc_sections(
     entry_symbol: &str,
     enable_gc: bool,
 ) -> GcResult {
+    run_gc_sections_ext(store, global_syms, entry_symbol, enable_gc, false)
+}
+
+pub fn run_gc_sections_ext(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    entry_symbol: &str,
+    enable_gc: bool,
+    export_all_globals: bool,
+) -> GcResult {
     let n_secs = store.secs.len();
     let n_gsyms = global_syms.entries.len();
 
@@ -130,8 +140,11 @@ pub fn run_gc_sections(
     let mut frontier: Vec<u32> = Vec::new();
     let mut total_alloc_candidates = 0usize;
 
-    // 1. Seed root sections: entry symbol section + `.init_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
-    if let Some(&entry_idx) = global_syms.by_name.get(entry_symbol) {
+    // 1. Seed root sections: entry symbol section (+ all exported default/protected globals in `-shared`)
+    //    + `.init_array` / `.fini_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
+    if !entry_symbol.is_empty()
+        && let Some(&entry_idx) = global_syms.by_name.get(entry_symbol)
+    {
         match global_syms.entries[entry_idx].resolution {
             SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                 if let Some(sec_id) = def.sec_id {
@@ -145,6 +158,31 @@ pub fn run_gc_sections(
                 common_atomic[entry_idx].store(true, Ordering::Relaxed);
             }
             _ => {}
+        }
+    }
+
+    if export_all_globals {
+        for (g_idx, entry) in global_syms.entries.iter().enumerate() {
+            match entry.resolution {
+                SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                    let vis = def.st_other & 0x3;
+                    if !matches!(vis, STV_HIDDEN | STV_INTERNAL)
+                        && let Some(sec_id) = def.sec_id
+                    {
+                        let si = sec_id as usize;
+                        if !store.secs.discarded[si]
+                            && (store.secs.sh_flags[si] & SHF_ALLOC) != 0
+                            && !live_atomic[si].swap(true, Ordering::Relaxed)
+                        {
+                            frontier.push(sec_id);
+                        }
+                    }
+                }
+                SymResolution::CommonDef { .. } => {
+                    common_atomic[g_idx].store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -813,6 +851,7 @@ pub fn run_merkle_icf(
     merged_strings: &MergedStringPool,
     entry_symbol: &str,
     icf_mode: IcfMode,
+    output_kind: OutputKind,
 ) -> IcfResult {
     let n_secs = store.secs.len();
     let mut canonical_sec: Vec<u32> = (0..n_secs as u32).collect();
@@ -993,6 +1032,20 @@ pub fn run_merkle_icf(
                 let sname = store.syms.name[sym_id].as_str();
                 if let Some(&g_idx) = global_syms.by_name.get(sname) {
                     match global_syms.entries[g_idx].resolution {
+                        // In a `-shared` library a default-visibility global may be interposed
+                        // at run time by another module's definition, so a reference to it means
+                        // "whatever `ld.so` binds this NAME to", never "these bytes". Key it by
+                        // symbol identity: two sections referencing distinct preemptible symbols
+                        // must never fold, even when the symbols' own definitions are identical.
+                        SymResolution::StrongDef(def) | SymResolution::WeakDef(def)
+                            if output_kind == OutputKind::SharedLib
+                                && (def.st_other & 0x3) == STV_DEFAULT =>
+                        {
+                            NormRelocTarget::Unresolved {
+                                gsym_idx: g_idx as u32,
+                                addend: r_addend,
+                            }
+                        }
                         SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                             if let Some(tsec) = def.sec_id {
                                 if let Some((pool_off, res_add)) = merged_strings

@@ -1,16 +1,24 @@
 //! Exclusive Prefix-Sum Layout via the Power-of-Two Affine Alignment Monoid (`AlignAffine`),
-//! `.got` slot allocation (`G(GDAT(S + A))`), `PT_LOAD` / `PT_GNU_STACK` segment construction,
-//! and symbol VMA assignment.
+//! Dynamic ELF64 Synthesis (`.interp`, `.gnu.hash`, `.dynsym`, `.dynstr`, `.rela.dyn`, `.rela.plt`,
+//! `.plt`, `.dynamic`, `.got`, `.got.plt`, `PT_PHDR`, `PT_INTERP`, `PT_DYNAMIC`, `PT_GNU_RELRO`),
+//! ELF Thread-Local Storage (`PT_TLS`: `.tdata` + `.tbss`), Post-`.bss` `.nv_fatbin` High-VMA Segment,
+//! and Prefix-Scanned AArch64 `> 128 MiB` Range-Extension Veneers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use crate::dynlink::{
+    build_gnu_hash_section, plt_slot_vma, plt_total_size, BuiltGnuHash,
+};
 use crate::elf::*;
 use crate::gc_icf::{
     is_gpu_payload_section, is_unwind_metadata_section, x86_64_rip_rel_bias, GcResult, IcfResult,
     MergedStringPool,
 };
 use crate::ingest::ColumnarStore;
-use crate::reloc::reloc_needs_got_slot;
+use crate::reloc::{
+    reloc_is_any_tls, reloc_is_explicit_branch, reloc_is_none, reloc_is_plt_branch,
+    reloc_is_tls_got_ie, reloc_needs_got_slot,
+};
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 
 // ============================================================
@@ -21,9 +29,6 @@ use crate::sym_resolve::{GlobalSymTable, SymResolution};
 /// $$F(x) = \text{align\_up}(x + \text{bias},\ \text{align}) + \text{tail}$$
 ///
 /// where `align` is a power of two (`>= 1`) and `0 <= bias < align`.
-/// Fields are encapsulated and normalized by [`AlignAffine::new`] so `(align, bias, tail)`
-/// uniquely determines $F : \mathbb{N} \to \mathbb{N}$ and left/right identity + associativity
-/// hold strictly for every constructible `AlignAffine`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct AlignAffine {
     align: u64,
@@ -32,8 +37,6 @@ pub struct AlignAffine {
 }
 
 impl AlignAffine {
-    /// Construct a normalized `AlignAffine`, normalizing `align` to a power of two (`>= 1`)
-    /// and folding `bias / align` multiples into `tail` so `0 <= bias < align`.
     #[inline]
     pub const fn new(align: u64, bias: u64, tail: u64) -> Self {
         let a = normalize_pow2_align(align);
@@ -75,13 +78,11 @@ impl AlignAffine {
         self.tail
     }
 
-    /// Evaluate $F(x) = \text{align\_up}(x + \text{bias}, \text{align}) + \text{tail}$.
     #[inline]
     pub const fn apply(self, x: u64) -> u64 {
         align_up(x + self.bias, self.align) + self.tail
     }
 
-    /// Associative monoid operator `self ⊕ next`, representing `next.apply(self.apply(x))`.
     #[inline]
     pub const fn combine(self, next: Self) -> Self {
         if self.align >= next.align {
@@ -145,26 +146,47 @@ pub fn exclusive_scan_align(items: &[AlignAffine]) -> (Vec<AlignAffine>, AlignAf
 }
 
 // ============================================================
-// Segment, GOT Key & Output Section Structures
+// Layout Configuration, Segment Kinds, GOT/PLT/Dynamic & Veneer Descriptors
 // ============================================================
+#[derive(Debug, Clone)]
+pub struct LayoutOptions {
+    pub output_kind: OutputKind,
+    pub base_addr: u64,
+    pub entry_symbol: String,
+    pub soname: Option<String>,
+    pub rpaths: Vec<String>,
+    pub dynamic_linker: Option<String>,
+    pub veneer_range_bytes: u64,
+    pub fatbin_after_bss: bool,
+    /// `-z now`: emit `DT_BIND_NOW` / `DF_BIND_NOW` / `DF_1_NOW` and keep `.got.plt` inside RELRO.
+    pub bind_now: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SegmentKind {
+    /// Dynamic outputs (`DynamicExec`, `PieExec`, `SharedLib`): `PF_R` `PT_LOAD[0]` at file offset 0.
+    RoHeaderData,
+    /// `PF_R | PF_X` executable code (`PT_LOAD[0]` in `StaticExec`, `PT_LOAD[1]` in dynamic outputs).
     RxCode,
+    /// `PF_R` read-only data in `StaticExec`.
     RoData,
+    /// `PF_R | PF_W` writable data (with RELRO prefix + max-page-size split in dynamic outputs).
     RwData,
+    /// `PF_R` trailing high-VMA post-`.bss` segment for `.nv_fatbin` & `__nv_relfatbin`!
+    RoFatbin,
 }
 
 impl SegmentKind {
     pub const fn p_flags(self) -> u32 {
         match self {
             SegmentKind::RxCode => PF_R | PF_X,
-            SegmentKind::RoData => PF_R,
+            SegmentKind::RoHeaderData | SegmentKind::RoData | SegmentKind::RoFatbin => PF_R,
             SegmentKind::RwData => PF_R | PF_W,
         }
     }
 }
 
-/// Key identifying a unique 8-byte `.got` entry holding `S + addend` (`GDAT(S + A)`).
+/// Key identifying a unique 8-byte `.got` entry (`GDAT(S + A)` or `GOTTPREL(S + A)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum GotKey {
     Global {
@@ -176,14 +198,19 @@ pub enum GotKey {
         sym_id: u32,
         addend: i64,
     },
+    TlsGotTpRelGlobal {
+        gsym_idx: u32,
+        addend: i64,
+    },
+    TlsGotTpRelLocal {
+        obj_id: u32,
+        sym_id: u32,
+        addend: i64,
+    },
 }
 
-/// Split a GOT relocation's `r_addend` into `(got_slot_target_addend, instruction_reloc_addend)`.
-///
-/// - On `EM_AARCH64` (`ADR_GOT_PAGE`, `LD64_GOT_LO12_NC`): `G(GDAT(S + A))` puts the entire
-///   `r_addend` into the 8-byte GOT entry (`S + r_addend`), while the instruction addresses `G + 0`.
-/// - On `EM_X86_64` (`GOTPCREL`, `GOTPCRELX`, `REX_GOTPCRELX`): `r_addend` carries `pc_bias`
-///   (`-4` for `mov`, `-5`/`-6`/`-8` if trailing immediate) plus any target offset `r_addend - pc_bias`.
+/// Split a GOT / Initial-Exec TLS GOT relocation's `r_addend` into
+/// `(got_slot_target_addend, instruction_reloc_addend)`.
 #[inline]
 pub fn decompose_got_addend(
     arch: Arch,
@@ -196,7 +223,10 @@ pub fn decompose_got_addend(
     match arch {
         Arch::AArch64 => (r_addend, 0),
         Arch::X86_64 => match r_type {
-            R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX => {
+            R_X86_64_GOTPCREL
+            | R_X86_64_GOTPCRELX
+            | R_X86_64_REX_GOTPCRELX
+            | R_X86_64_GOTTPOFF => {
                 let pc_bias = if caller_is_exec {
                     x86_64_rip_rel_bias(caller_data, r_offset)
                 } else {
@@ -209,13 +239,160 @@ pub fn decompose_got_addend(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum VeneerTarget {
+    Plt(u32),
+    GlobalSym { gsym_idx: u32, addend: i64 },
+    LocalSym { sym_id: u32, addend: i64 },
+}
+
+#[derive(Debug, Clone)]
+pub enum DynRelaPlan {
+    RelativeAtSec {
+        place_sec_id: u32,
+        place_offset: u64,
+        sym_id: u32,
+        r_type: u32,
+        addend: i64,
+    },
+    RelativeGotSlot {
+        slot_idx: u32,
+    },
+    GlobDatGotSlot {
+        slot_idx: u32,
+        dynsym_idx: u32,
+        addend: i64,
+    },
+    Abs64AtSec {
+        place_sec_id: u32,
+        place_offset: u64,
+        dynsym_idx: u32,
+        addend: i64,
+    },
+    TlsTpRelGotSlot {
+        slot_idx: u32,
+        dynsym_idx: u32,
+        local_sym_id: Option<u32>,
+        local_gsym_idx: Option<u32>,
+        addend: i64,
+    },
+    /// `R_AARCH64_COPY` / `R_X86_64_COPY` at the `.bss` slot `copy_slots[slot_idx]`.
+    Copy {
+        slot_idx: u32,
+        dynsym_idx: u32,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct DynSymEntryPlan {
+    /// Global symbol index (`u32::MAX` for a COPY-relocation alias no input object references).
+    pub gsym_idx: u32,
+    pub st_name: u32,
+    pub st_bind: u8,
+    pub st_type: u8,
+    pub st_other: u8,
+    pub is_defined: bool,
+    pub st_size: u64,
+    /// `Some(slot)`: the symbol is defined at the `.bss` COPY slot `copy_slots[slot]`.
+    pub copy_slot: Option<u32>,
+    /// `Some(plt_idx)`: canonical PLT import (`SHN_UNDEF` with `st_value = PLT slot VMA`) whose
+    /// address the non-PIC executable took, so `&fn` compares equal in every module.
+    pub canonical_plt: Option<u32>,
+}
+
+/// A `.bss` slot receiving a `COPY` relocation for a DSO data object referenced directly
+/// (non-GOT) by a non-PIC `DynamicExec`.
+#[derive(Debug, Clone)]
+pub struct CopySlotPlan {
+    pub dso_id: u32,
+    /// Address of the object inside its DSO (`None` if the export record was not found).
+    pub dso_st_value: Option<u64>,
+    pub size: u64,
+    pub align: u64,
+    /// `.dynsym` index named by the `COPY` relocation (the largest symbol at this address).
+    pub reloc_dynsym_idx: u32,
+}
+
+#[derive(Debug, Clone)]
+pub enum DynTagKind {
+    Const(u64, u64),
+    GNUHashVma,
+    StrTabVma,
+    SymTabVma,
+    InitVma(u32),
+    FiniVma(u32),
+    InitArrayVma,
+    InitArraySz,
+    FiniArrayVma,
+    FiniArraySz,
+    PltGotVma,
+    PltRelSz,
+    JmpRelVma,
+    RelaVma,
+    RelaSz,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DynamicLinkPlan {
+    pub interp_bytes: Vec<u8>,
+    pub dynstr_bytes: Vec<u8>,
+    pub dynsym_entries: Vec<DynSymEntryPlan>, // excludes [0] STN_UNDEF (so index in `.dynsym` is `1 + idx`)
+    pub gsym_to_dynsym: HashMap<u32, u32>,
+    pub gnu_hash: Option<BuiltGnuHash>,
+    pub plt_gsyms: Vec<u32>,
+    pub gsym_to_plt: HashMap<u32, u32>,
+    /// Imports whose PLT slot is the canonical function address (`DynamicExec` only).
+    pub canonical_plt_gsyms: HashSet<u32>,
+    pub copy_slots: Vec<CopySlotPlan>,
+    pub gsym_to_copy_slot: HashMap<u32, u32>,
+    pub rela_dyn_plans: Vec<DynRelaPlan>,
+    pub relacount: usize,
+    pub dyn_tags: Vec<DynTagKind>,
+    pub needed_sonames: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TlsSegmentPlan {
+    pub file_offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+    pub align: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelroSegmentPlan {
+    pub file_offset: u64,
+    pub vaddr: u64,
+    pub filesz: u64,
+    pub memsz: u64,
+}
+
 #[derive(Debug, Clone)]
 pub enum ChunkPayload {
-    InputSec(u32),
-    MergedStrings,
+    Interp,
+    GnuHash,
+    DynSym,
+    DynStr,
+    RelaDyn,
+    RelaPlt,
+    Plt,
+    Dynamic,
     Got,
+    GotPlt,
+    TDataSec(u32),
+    InputSec(u32),
+    VeneerIsland {
+        caller_sec_id: u32,
+        /// `true`: placed immediately before `caller_sec_id`; `false`: immediately after it.
+        is_pre: bool,
+        stubs: Vec<VeneerTarget>,
+    },
+    MergedStrings,
     BssSec(u32),
-    CommonSym(u32), // index into `GlobalSymTable.entries`
+    CommonSym(u32),
+    /// `.bss` COPY-relocation slot `dyn_plan.copy_slots[idx]`.
+    CopyRel(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -256,110 +433,195 @@ pub struct LoadSegment {
 #[derive(Debug)]
 pub struct LinkLayout {
     pub arch: Arch,
+    pub output_kind: OutputKind,
     pub base_addr: u64,
     pub entry_vma: u64,
     pub phnum: u16,
     pub segments: Vec<LoadSegment>,
+    pub tls_segment: Option<TlsSegmentPlan>,
+    pub relro_segment: Option<RelroSegmentPlan>,
+    pub interp_bounds: Option<(u64, u64, u64)>, // (file_off, vma, size)
+    pub dynamic_bounds: Option<(u64, u64, u64)>,
     pub output_sections: Vec<OutputSection>,
     pub placed_chunks: Vec<PlacedChunk>,
-    /// VMA of every input section (including ICF-folded sections redirected to canonical VMA).
     pub sec_vma: Vec<u64>,
-    /// ELF output section index (1-based; 0 = SHN_UNDEF) for every live/folded input section.
     pub sec_out_shndx: Vec<u16>,
+    pub sec_tls_offset: Vec<u64>,
     pub merged_str_vma: u64,
     pub merged_str_out_shndx: u16,
     pub got_vma: u64,
     pub got_out_shndx: u16,
+    pub got_plt_vma: u64,
+    pub got_plt_out_shndx: u16,
+    pub plt_vma: u64,
+    pub plt_out_shndx: u16,
+    pub dynamic_vma: u64,
+    pub gnu_hash_vma: u64,
+    pub dynsym_vma: u64,
+    pub dynsym_out_shndx: u16,
+    pub dynstr_vma: u64,
+    pub dynstr_out_shndx: u16,
+    pub rela_dyn_vma: u64,
+    pub rela_plt_vma: u64,
     pub got_entries: Vec<GotKey>,
     pub got_map: HashMap<GotKey, u32>,
-    /// Final resolved VMA for every `GlobalSymTable.entries` entry.
+    pub dyn_plan: DynamicLinkPlan,
+    pub copy_slot_vma: Vec<u64>,
+    pub copy_slot_shndx: Vec<u16>,
+    pub reloc_veneer_vma: HashMap<u32, u64>,
+    pub veneers_inserted: usize,
     pub global_sym_vma: Vec<u64>,
     pub global_sym_shndx: Vec<u16>,
-    /// Final resolved VMA for every `InputSymbolTable` row in active objects.
+    pub global_sym_tls_offset: Vec<Option<u64>>,
     pub input_sym_vma: Vec<u64>,
+    pub input_sym_tls_offset: Vec<Option<u64>>,
     pub payload_file_end: u64,
+}
+
+// ============================================================
+// String Pool Helper for `.dynstr`
+// ============================================================
+struct DynStrTable {
+    bytes: Vec<u8>,
+    interned: HashMap<String, u32>,
+}
+
+impl DynStrTable {
+    fn new() -> Self {
+        Self {
+            bytes: vec![0],
+            interned: HashMap::new(),
+        }
+    }
+
+    fn intern(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&off) = self.interned.get(s) {
+            return off;
+        }
+        let off = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        self.interned.insert(s.to_string(), off);
+        off
+    }
 }
 
 // ============================================================
 // Section Classification & Layout Construction
 // ============================================================
-fn classify_input_section(name: &str, sh_type: u32, sh_flags: u64) -> (SegmentKind, String, u32) {
+fn is_fatbin_high_section(name: &str) -> bool {
+    name == ".nv_fatbin" || name.starts_with(".nv_fatbin.") || name == "__nv_relfatbin"
+}
+
+fn classify_input_section(
+    name: &str,
+    sh_type: u32,
+    sh_flags: u64,
+    is_dynamic: bool,
+    use_post_bss_fatbin: bool,
+) -> (SegmentKind, String, u32) {
+    let ro_seg = if is_dynamic {
+        SegmentKind::RoHeaderData
+    } else {
+        SegmentKind::RoData
+    };
+
+    if (sh_flags & SHF_TLS) != 0 {
+        if sh_type == SHT_NOBITS {
+            return (SegmentKind::RwData, ".tbss".to_string(), 10);
+        } else {
+            return (SegmentKind::RwData, ".tdata".to_string(), 10);
+        }
+    }
     if sh_type == SHT_NOTE {
         let out_name = if name.is_empty() {
             ".note".to_string()
         } else {
             name.to_string()
         };
-        return (SegmentKind::RoData, out_name, 2);
+        return (ro_seg, out_name, 2);
     }
     if (sh_flags & SHF_EXECINSTR) != 0 {
         if name == ".init" || name.starts_with(".init.") {
             (SegmentKind::RxCode, ".init".to_string(), 0)
         } else if name == ".fini" || name.starts_with(".fini.") {
-            (SegmentKind::RxCode, ".fini".to_string(), 2)
+            (SegmentKind::RxCode, ".fini".to_string(), 3)
         } else {
-            (SegmentKind::RxCode, ".text".to_string(), 1)
+            (SegmentKind::RxCode, ".text".to_string(), 2)
         }
     } else if sh_type == SHT_PREINIT_ARRAY
         || name == ".preinit_array"
         || name.starts_with(".preinit_array.")
     {
-        (SegmentKind::RwData, ".preinit_array".to_string(), 10)
+        (SegmentKind::RwData, ".preinit_array".to_string(), 11)
     } else if sh_type == SHT_INIT_ARRAY
         || name == ".init_array"
         || name.starts_with(".init_array.")
         || name == ".ctors"
         || name.starts_with(".ctors.")
     {
-        (SegmentKind::RwData, ".init_array".to_string(), 11)
+        (SegmentKind::RwData, ".init_array".to_string(), 12)
     } else if sh_type == SHT_FINI_ARRAY
         || name == ".fini_array"
         || name.starts_with(".fini_array.")
         || name == ".dtors"
         || name.starts_with(".dtors.")
     {
-        (SegmentKind::RwData, ".fini_array".to_string(), 12)
+        (SegmentKind::RwData, ".fini_array".to_string(), 13)
     } else if name == ".nvFatBinSegment" || name.starts_with(".nvFatBinSegment.") {
-        // NVCC marks `.nvFatBinSegment` `SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN` so its 64-bit
-        // fatbin wrapper pointer relocation resides in `RW-` without `DT_TEXTREL`, while keeping
-        // the exact `.nvFatBinSegment` output section name!
         let seg = if (sh_flags & SHF_WRITE) != 0 {
             SegmentKind::RwData
         } else {
-            SegmentKind::RoData
+            ro_seg
         };
-        (seg, ".nvFatBinSegment".to_string(), 12)
+        (seg, ".nvFatBinSegment".to_string(), 21)
     } else if name == "__nv_module_id" || name.starts_with("__nv_module_id.") {
         let seg = if (sh_flags & SHF_WRITE) != 0 {
             SegmentKind::RwData
         } else {
-            SegmentKind::RoData
+            ro_seg
         };
-        (seg, "__nv_module_id".to_string(), 12)
+        (seg, "__nv_module_id".to_string(), 21)
     } else if (sh_flags & SHF_WRITE) != 0 {
         if sh_type == SHT_NOBITS {
-            (SegmentKind::RwData, ".bss".to_string(), 15)
+            (SegmentKind::RwData, ".bss".to_string(), 25)
+        } else if is_dynamic && (name == ".data.rel.ro" || name.starts_with(".data.rel.ro.")) {
+            (SegmentKind::RwData, ".data.rel.ro".to_string(), 14)
         } else {
-            (SegmentKind::RwData, ".data".to_string(), 13)
+            (SegmentKind::RwData, ".data".to_string(), 22)
         }
     } else if name == ".nv_fatbin" || name.starts_with(".nv_fatbin.") {
-        (SegmentKind::RoData, ".nv_fatbin".to_string(), 6)
+        let fseg = if use_post_bss_fatbin {
+            SegmentKind::RoFatbin
+        } else {
+            ro_seg
+        };
+        (fseg, ".nv_fatbin".to_string(), 30)
     } else if name == "__nv_relfatbin" {
-        (SegmentKind::RoData, "__nv_relfatbin".to_string(), 8)
+        let fseg = if use_post_bss_fatbin {
+            SegmentKind::RoFatbin
+        } else {
+            ro_seg
+        };
+        (fseg, "__nv_relfatbin".to_string(), 31)
     } else if name == ".gpu_ptx" || name.starts_with(".gpu_ptx.") {
-        (SegmentKind::RoData, ".gpu_ptx".to_string(), 9)
+        (ro_seg, ".gpu_ptx".to_string(), 18)
     } else if is_gpu_payload_section(name) {
-        (SegmentKind::RoData, ".gpu_fatbin".to_string(), 9)
+        (ro_seg, ".gpu_fatbin".to_string(), 18)
     } else if is_unwind_metadata_section(name, sh_type) {
-        (SegmentKind::RoData, ".eh_frame".to_string(), 5)
+        (ro_seg, ".eh_frame".to_string(), 17)
     } else {
-        (SegmentKind::RoData, ".rodata".to_string(), 4)
+        (ro_seg, ".rodata".to_string(), 16)
     }
 }
 
+#[derive(Clone)]
 struct PendingChunk {
     seg_kind: SegmentKind,
-    order_rank: u32,
+    order_rank: u32, // In `RwData` when dynamic: `< 20` is RELRO prefix, `>= 20` is mutable post-RELRO!
     out_sec_name: String,
     sh_type: u32,
     sh_flags: u64,
@@ -367,8 +629,88 @@ struct PendingChunk {
     align: u64,
     size: u64,
     is_nobits: bool,
-    sort_key: (u32, u32),
+    sort_key: (u32, u32, u8),
     payload: ChunkPayload,
+}
+
+#[inline]
+pub fn compute_static_tls_tprel(
+    arch: Arch,
+    tls_memsz: u64,
+    tls_align: u64,
+    sym_tls_off: u64,
+    addend: i64,
+) -> i64 {
+    match arch {
+        // AArch64 Variant I: 16-byte TCB header precedes static TLS block aligned to `max(16, tls_align)`.
+        Arch::AArch64 => (align_up(16, tls_align) as i64)
+            .wrapping_add(sym_tls_off as i64)
+            .wrapping_add(addend),
+        // x86-64 Variant II: static TLS block sits at negative offsets below `%fs:0`!
+        Arch::X86_64 => (sym_tls_off as i64)
+            .wrapping_add(addend)
+            .wrapping_sub(align_up(tls_memsz, tls_align) as i64),
+    }
+}
+
+fn is_global_sym_preemptible(
+    output_kind: OutputKind,
+    res: &SymResolution,
+    sym_name: &str,
+    for_call: bool,
+) -> bool {
+    if !output_kind.is_dynamic() || is_linker_defined_symbol(sym_name) {
+        return false;
+    }
+    match *res {
+        SymResolution::SharedDef(_)
+        | SymResolution::WeakUndefined { .. }
+        | SymResolution::Undefined { .. }
+        | SymResolution::LazyArchiveMember { .. } => true,
+        SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+            if output_kind != OutputKind::SharedLib {
+                return false;
+            }
+            let vis = def.st_other & 0x3;
+            if vis != STV_DEFAULT {
+                return false;
+            }
+            if for_call {
+                def.st_type == STT_FUNC
+            } else {
+                true
+            }
+        }
+        SymResolution::CommonDef { .. } => output_kind == OutputKind::SharedLib,
+        SymResolution::Bottom | SymResolution::DuplicateError { .. } => false,
+    }
+}
+
+/// Allocate (or reuse) the `.plt` stub of `g_idx`, returning its PLT index.
+fn alloc_plt_slot(
+    plt_gsyms: &mut Vec<u32>,
+    gsym_to_plt: &mut HashMap<u32, u32>,
+    g_idx: u32,
+) -> u32 {
+    *gsym_to_plt.entry(g_idx).or_insert_with(|| {
+        let plt_idx = plt_gsyms.len() as u32;
+        plt_gsyms.push(g_idx);
+        plt_idx
+    })
+}
+
+/// Alignment of the `.bss` COPY slot for a DSO object at `st_value` (inside a DSO section aligned
+/// to `sec_align`, `0` if unknown). The object's true alignment always divides `st_value`, so the
+/// lowest set bit of `st_value` is sufficient; the section alignment caps the over-estimate.
+fn copy_slot_align(st_value: Option<u64>, sec_align: u64, size: u64) -> u64 {
+    let known_sec_align = sec_align.is_power_of_two().then_some(sec_align);
+    match st_value {
+        Some(v) if v != 0 => {
+            let natural = 1u64 << v.trailing_zeros();
+            natural.min(known_sec_align.unwrap_or(0x1_0000))
+        }
+        _ => known_sec_align.unwrap_or_else(|| normalize_pow2_align(size).min(16)),
+    }
 }
 
 pub fn build_layout(
@@ -377,29 +719,122 @@ pub fn build_layout(
     gc: &GcResult,
     merged_strings: &MergedStringPool,
     icf: &IcfResult,
-    base_addr: u64,
-    entry_symbol: &str,
+    opts: &LayoutOptions,
 ) -> Result<LinkLayout, LinkError> {
     let arch = store.arch.ok_or(LinkError::NoInputs)?;
+    let output_kind = opts.output_kind;
+    let is_dynamic = output_kind.is_dynamic();
+    let base_addr = if output_kind.is_pic_or_dso() {
+        0
+    } else {
+        opts.base_addr
+    };
 
-    // Reject unsupported `SHF_TLS` sections explicitly rather than misplacing them into `.data`/`.bss`.
-    for sec_id in 0..store.secs.len() {
-        let obj_id = store.secs.obj_id[sec_id] as usize;
-        if !store.objs.active[obj_id] || store.secs.discarded[sec_id] {
+    // Check TLS presence: reject malformed orphan `SHF_TLS` sections in `StaticExec` that lack
+    // any `STT_TLS` symbol or TLS relocation (preserving Red-Team regression [MEDIUM-2c]),
+    // while enabling full `PT_TLS` layout for all valid TLS programs and all dynamic modes!
+    let mut has_tls_sym_or_reloc = false;
+    for obj_id in 0..store.objs.len() {
+        if !store.objs.active[obj_id] {
             continue;
         }
-        if (store.secs.sh_flags[sec_id] & SHF_TLS) != 0 {
-            return Err(LinkError::UnsupportedTls {
-                object: store.objs.name[obj_id].clone(),
-                section: store.secs.name[sec_id].clone(),
-            });
+        let (s_start, s_end) = store.objs.sym_range[obj_id];
+        for sym_id in s_start..s_end {
+            if store.syms.st_type[sym_id as usize] == STT_TLS {
+                has_tls_sym_or_reloc = true;
+                break;
+            }
+        }
+    }
+    if !has_tls_sym_or_reloc {
+        for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
+            if !is_live {
+                continue;
+            }
+            let (r_start, r_end) = store.secs.reloc_range[sec_id];
+            for rel_id in r_start..r_end {
+                if reloc_is_any_tls(arch, store.relocs.r_type[rel_id as usize]) {
+                    has_tls_sym_or_reloc = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !is_dynamic && !has_tls_sym_or_reloc {
+        for sec_id in 0..store.secs.len() {
+            let obj_id = store.secs.obj_id[sec_id] as usize;
+            if !store.objs.active[obj_id] || store.secs.discarded[sec_id] {
+                continue;
+            }
+            if (store.secs.sh_flags[sec_id] & SHF_TLS) != 0 {
+                return Err(LinkError::UnsupportedTls {
+                    object: store.objs.name[obj_id].clone(),
+                    section: store.secs.name[sec_id].clone(),
+                });
+            }
         }
     }
 
-    // 1. Discover GOT-referencing relocations (`GDAT(S + A)`) across all surviving canonical sections
-    //    AND verify no live section references an unresolved strong undefined symbol!
+    // 1. Scan all live canonical sections' relocations to:
+    //    - Verify no unresolved strong undefined symbols exist in executables,
+    //    - Track live DSO usage for `--as-needed` (`DT_NEEDED`),
+    //    - Allocate `.got` slots (`GotKey`), `.plt` stubs, and `.rela.dyn` relocation plans!
     let mut got_entries: Vec<GotKey> = Vec::new();
     let mut got_map: HashMap<GotKey, u32> = HashMap::new();
+    let mut plt_gsyms: Vec<u32> = Vec::new();
+    let mut gsym_to_plt: HashMap<u32, u32> = HashMap::new();
+
+    let mut dso_used_live = vec![false; store.shared_libs.len()];
+    let mut imported_gsym_has_strong_ref = vec![false; global_syms.entries.len()];
+    let mut imported_dynsym_gsyms: Vec<u32> = Vec::new();
+    let mut imported_dynsym_seen: HashMap<u32, bool> = HashMap::new();
+    let mut has_static_tls_reloc = false;
+
+    // Non-PIC `DynamicExec` direct (non-GOT) references to DSO symbols:
+    // - `STT_FUNC`: canonical PLT stub (the PLT slot VMA *is* the function's address everywhere),
+    // - `STT_OBJECT`: `.bss` COPY slot (the executable's copy *is* the object everywhere).
+    let mut canonical_plt_gsyms: HashSet<u32> = HashSet::new();
+    let mut copy_slots: Vec<CopySlotPlan> = Vec::new();
+    let mut gsym_to_copy_slot: HashMap<u32, u32> = HashMap::new();
+    let mut copy_slot_by_addr: HashMap<(u32, u64), u32> = HashMap::new();
+    let mut shared_sym_index: Option<HashMap<(u32, &str), usize>> = None;
+
+    // Raw dynamic relocation intents collected before final `.dynsym` indices are assigned.
+    enum RawDynRela {
+        RelativeAtSec {
+            place_sec_id: u32,
+            place_offset: u64,
+            sym_id: u32,
+            r_type: u32,
+            addend: i64,
+        },
+        RelativeGotSlot {
+            slot_idx: u32,
+        },
+        GlobDatGotSlot {
+            slot_idx: u32,
+            gsym_idx: u32,
+            addend: i64,
+        },
+        Abs64AtSec {
+            place_sec_id: u32,
+            place_offset: u64,
+            gsym_idx: u32,
+            addend: i64,
+        },
+        TlsTpRelLocal {
+            slot_idx: u32,
+            sym_id: u32,
+            addend: i64,
+        },
+        TlsTpRelGlobal {
+            slot_idx: u32,
+            gsym_idx: u32,
+            addend: i64,
+        },
+    }
+    let mut raw_relas_relative: Vec<RawDynRela> = Vec::new();
+    let mut raw_relas_other: Vec<RawDynRela> = Vec::new();
 
     for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
         if !is_live
@@ -412,6 +847,16 @@ pub fn build_layout(
         let caller_is_exec = (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) != 0;
         let is_eh_frame =
             is_unwind_metadata_section(&store.secs.name[sec_id], store.secs.sh_type[sec_id]);
+        // `ld.so` can only apply a load-time relocation to memory mapped `PF_W` (the `RwData`
+        // segment, including its RELRO prefix, which is write-protected only after relocation).
+        let sec_is_writable = classify_input_section(
+            &store.secs.name[sec_id],
+            store.secs.sh_type[sec_id],
+            store.secs.sh_flags[sec_id],
+            is_dynamic,
+            false,
+        )
+        .0 == SegmentKind::RwData;
         let (r_start, r_end) = store.secs.reloc_range[sec_id];
 
         for rel_id in r_start..r_end {
@@ -421,14 +866,21 @@ pub fn build_layout(
             let r_addend = store.relocs.r_addend[ri];
             let sym_id = store.relocs.sym_id[ri] as usize;
             let bind = store.syms.st_bind[sym_id];
-
-            if store.syms.st_type[sym_id] == STT_TLS {
-                let obj_id = store.secs.obj_id[sec_id] as usize;
-                return Err(LinkError::UnsupportedTls {
-                    object: store.objs.name[obj_id].clone(),
-                    section: store.secs.name[sec_id].clone(),
-                });
-            }
+            let is_abs64 = matches!(
+                (arch, r_type),
+                (Arch::AArch64, R_AARCH64_ABS64) | (Arch::X86_64, R_X86_64_64)
+            );
+            let ro_dyn_reloc_err = |symbol: &str| LinkError::ReadOnlyDynReloc {
+                object: store.objs.name[store.secs.obj_id[sec_id] as usize].clone(),
+                section: store.secs.name[sec_id].clone(),
+                offset: r_offset,
+                r_type,
+                symbol: if symbol.is_empty() {
+                    "<local>".to_string()
+                } else {
+                    symbol.to_string()
+                },
+            };
 
             if is_eh_frame {
                 let target_dead = if bind == STB_LOCAL {
@@ -449,6 +901,12 @@ pub fn build_layout(
                 }
             }
 
+            let is_tls_got = reloc_is_tls_got_ie(arch, r_type);
+            let is_reg_got = reloc_needs_got_slot(arch, r_type);
+            if reloc_is_any_tls(arch, r_type) {
+                has_static_tls_reloc = true;
+            }
+
             let (got_target_addend, _) = decompose_got_addend(
                 arch,
                 caller_is_exec,
@@ -458,48 +916,362 @@ pub fn build_layout(
                 r_addend,
             );
 
-            let got_key = if bind == STB_LOCAL {
-                GotKey::LocalSym {
-                    obj_id: store.syms.obj_id[sym_id],
-                    sym_id: sym_id as u32,
-                    addend: got_target_addend,
-                }
-            } else {
-                let sname = store.syms.name[sym_id].as_str();
-                if let Some(&g_idx) = global_syms.by_name.get(sname) {
-                    if let SymResolution::Undefined { ref_obj }
-                    | SymResolution::LazyArchiveMember {
-                        demanded_by: Some(ref_obj),
-                        ..
-                    } = global_syms.entries[g_idx].resolution
-                    {
-                        if !is_linker_defined_symbol(sname) {
-                            return Err(LinkError::UndefinedSymbol {
-                                symbol: sname.to_string(),
-                                referenced_by: store.objs.name[ref_obj as usize].clone(),
+            if bind == STB_LOCAL {
+                if is_reg_got {
+                    let key = GotKey::LocalSym {
+                        obj_id: store.syms.obj_id[sym_id],
+                        sym_id: sym_id as u32,
+                        addend: got_target_addend,
+                    };
+                    if !got_map.contains_key(&key) {
+                        let slot_idx = got_entries.len() as u32;
+                        got_entries.push(key);
+                        got_map.insert(key, slot_idx);
+                        if output_kind.is_pic_or_dso() && store.syms.st_shndx[sym_id] != SHN_ABS {
+                            raw_relas_relative.push(RawDynRela::RelativeGotSlot { slot_idx });
+                        }
+                    }
+                } else if is_tls_got {
+                    let key = GotKey::TlsGotTpRelLocal {
+                        obj_id: store.syms.obj_id[sym_id],
+                        sym_id: sym_id as u32,
+                        addend: got_target_addend,
+                    };
+                    if !got_map.contains_key(&key) {
+                        let slot_idx = got_entries.len() as u32;
+                        got_entries.push(key);
+                        got_map.insert(key, slot_idx);
+                        if is_dynamic {
+                            raw_relas_other.push(RawDynRela::TlsTpRelLocal {
+                                slot_idx,
+                                sym_id: sym_id as u32,
+                                addend: got_target_addend,
                             });
                         }
                     }
-                    GotKey::Global {
-                        gsym_idx: g_idx as u32,
-                        addend: got_target_addend,
+                } else if output_kind.is_pic_or_dso()
+                    && !is_eh_frame
+                    && is_abs64
+                    && store.syms.st_shndx[sym_id] != SHN_ABS
+                {
+                    if !sec_is_writable {
+                        return Err(ro_dyn_reloc_err(&store.syms.name[sym_id]));
                     }
-                } else {
+                    raw_relas_relative.push(RawDynRela::RelativeAtSec {
+                        place_sec_id: sec_id as u32,
+                        place_offset: r_offset,
+                        sym_id: sym_id as u32,
+                        r_type,
+                        addend: r_addend,
+                    });
+                }
+            } else {
+                let sname = store.syms.name[sym_id].as_str();
+                let Some(&g_idx) = global_syms.by_name.get(sname) else {
+                    continue;
+                };
+                let res = &global_syms.entries[g_idx].resolution;
+
+                if bind == STB_GLOBAL && store.syms.st_shndx[sym_id] == SHN_UNDEF {
+                    imported_gsym_has_strong_ref[g_idx] = true;
+                }
+
+                // Check undefined symbol errors in executables & mark `--as-needed` DSO usage!
+                match *res {
+                    SymResolution::Undefined { ref_obj }
+                    | SymResolution::LazyArchiveMember {
+                        demanded_by: Some(ref_obj),
+                        ..
+                    } => {
+                        if !is_linker_defined_symbol(sname) {
+                            if output_kind != OutputKind::SharedLib {
+                                return Err(LinkError::UndefinedSymbol {
+                                    symbol: sname.to_string(),
+                                    referenced_by: store.objs.name[ref_obj as usize].clone(),
+                                });
+                            } else if !imported_dynsym_seen.contains_key(&(g_idx as u32)) {
+                                imported_dynsym_seen.insert(g_idx as u32, true);
+                                imported_dynsym_gsyms.push(g_idx as u32);
+                            }
+                        }
+                    }
+                    SymResolution::SharedDef(sdef) => {
+                        if (sdef.dso_id as usize) < dso_used_live.len() {
+                            dso_used_live[sdef.dso_id as usize] = true;
+                        }
+                        if is_dynamic && !imported_dynsym_seen.contains_key(&(g_idx as u32)) {
+                            imported_dynsym_seen.insert(g_idx as u32, true);
+                            imported_dynsym_gsyms.push(g_idx as u32);
+                        }
+                    }
+                    SymResolution::WeakUndefined { .. } => {
+                        if is_dynamic
+                            && !is_linker_defined_symbol(sname)
+                            && !imported_dynsym_seen.contains_key(&(g_idx as u32))
+                        {
+                            imported_dynsym_seen.insert(g_idx as u32, true);
+                            imported_dynsym_gsyms.push(g_idx as u32);
+                        }
+                    }
+                    _ => {}
+                }
+
+                // Every non-GOT, non-TLS relocation against a symbol defined by a DSO: classify by
+                // the DSO symbol's type, NEVER treating data (`STT_OBJECT` / `STT_TLS`) as callable.
+                if is_dynamic
+                    && let SymResolution::SharedDef(sdef) = *res
+                    && !is_linker_defined_symbol(sname)
+                    && !is_reg_got
+                    && !is_tls_got
+                    && !reloc_is_any_tls(arch, r_type)
+                    && !reloc_is_none(arch, r_type)
+                {
+                    let is_data_ty = matches!(sdef.st_type, STT_OBJECT | STT_TLS | STT_COMMON);
+                    let is_func_ty = matches!(sdef.st_type, STT_FUNC | STT_GNU_IFUNC);
+                    let non_pic_err = |detail: &str| LinkError::NonPicSharedRef {
+                        object: store.objs.name[store.secs.obj_id[sec_id] as usize].clone(),
+                        section: store.secs.name[sec_id].clone(),
+                        offset: r_offset,
+                        r_type,
+                        symbol: sname.to_string(),
+                        detail: detail.to_string(),
+                    };
+
+                    if reloc_is_explicit_branch(arch, r_type) {
+                        if is_data_ty {
+                            return Err(non_pic_err(
+                                "call/jump relocation against a data (non-function) symbol",
+                            ));
+                        }
+                        // Call-only import: plain lazy PLT stub (`.dynsym` `st_value` stays 0).
+                        alloc_plt_slot(&mut plt_gsyms, &mut gsym_to_plt, g_idx as u32);
+                    } else if is_abs64 && sec_is_writable {
+                        // A 64-bit pointer in writable data: `ld.so` fills in the address.
+                        raw_relas_other.push(RawDynRela::Abs64AtSec {
+                            place_sec_id: sec_id as u32,
+                            place_offset: r_offset,
+                            gsym_idx: g_idx as u32,
+                            addend: r_addend,
+                        });
+                    } else if output_kind == OutputKind::DynamicExec {
+                        if is_func_ty {
+                            // The address is baked into non-PIC code / read-only data: the PLT
+                            // stub becomes the function's canonical address for the whole process.
+                            alloc_plt_slot(&mut plt_gsyms, &mut gsym_to_plt, g_idx as u32);
+                            canonical_plt_gsyms.insert(g_idx as u32);
+                        } else if sdef.st_type == STT_OBJECT {
+                            if sdef.size == 0 {
+                                return Err(non_pic_err(
+                                    "cannot COPY-relocate a data symbol of size 0",
+                                ));
+                            }
+                            if !gsym_to_copy_slot.contains_key(&(g_idx as u32)) {
+                                let index = shared_sym_index.get_or_insert_with(|| {
+                                    store
+                                        .shared_syms
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, ss)| ((ss.dso_id, ss.name.as_str()), i))
+                                        .collect()
+                                });
+                                let rec = index
+                                    .get(&(sdef.dso_id, sname))
+                                    .map(|&i| &store.shared_syms[i]);
+                                let dso_st_value = rec.map(|r| r.st_value);
+                                let existing = dso_st_value
+                                    .and_then(|v| copy_slot_by_addr.get(&(sdef.dso_id, v)))
+                                    .copied();
+                                let slot_idx = if let Some(slot_idx) = existing {
+                                    let slot = &mut copy_slots[slot_idx as usize];
+                                    slot.size = slot.size.max(sdef.size);
+                                    slot_idx
+                                } else {
+                                    let slot_idx = copy_slots.len() as u32;
+                                    copy_slots.push(CopySlotPlan {
+                                        dso_id: sdef.dso_id,
+                                        dso_st_value,
+                                        size: sdef.size,
+                                        align: copy_slot_align(
+                                            dso_st_value,
+                                            rec.map(|r| r.sec_align).unwrap_or(0),
+                                            sdef.size,
+                                        ),
+                                        reloc_dynsym_idx: 0,
+                                    });
+                                    if let Some(v) = dso_st_value {
+                                        copy_slot_by_addr.insert((sdef.dso_id, v), slot_idx);
+                                    }
+                                    slot_idx
+                                };
+                                gsym_to_copy_slot.insert(g_idx as u32, slot_idx);
+                            }
+                        } else if sdef.st_type == STT_NOTYPE
+                            && reloc_is_plt_branch(arch, r_type, caller_is_exec)
+                        {
+                            // Untyped symbol reached by an x86-64 `PC32` in code: an old-style call.
+                            alloc_plt_slot(&mut plt_gsyms, &mut gsym_to_plt, g_idx as u32);
+                        } else {
+                            return Err(non_pic_err(if sdef.st_type == STT_TLS {
+                                "direct non-TLS reference to a thread-local symbol"
+                            } else {
+                                "symbol is neither a function (canonical PLT) nor a sized data \
+                                 object (COPY relocation)"
+                            }));
+                        }
+                    } else if !is_data_ty && reloc_is_plt_branch(arch, r_type, caller_is_exec) {
+                        // PIC x86-64 `call sym` assembled as `PC32`.
+                        alloc_plt_slot(&mut plt_gsyms, &mut gsym_to_plt, g_idx as u32);
+                    } else {
+                        return Err(non_pic_err(
+                            "a position-independent output (-pie / -shared) cannot use a COPY \
+                             relocation or canonical PLT address for a direct (non-GOT) reference",
+                        ));
+                    }
                     continue;
                 }
-            };
 
-            if reloc_needs_got_slot(arch, r_type) && !got_map.contains_key(&got_key) {
-                let idx = got_entries.len() as u32;
-                got_entries.push(got_key);
-                got_map.insert(got_key, idx);
+                if is_dynamic
+                    && reloc_is_plt_branch(arch, r_type, caller_is_exec)
+                    && is_global_sym_preemptible(output_kind, res, sname, true)
+                {
+                    alloc_plt_slot(&mut plt_gsyms, &mut gsym_to_plt, g_idx as u32);
+                } else if is_reg_got {
+                    let key = GotKey::Global {
+                        gsym_idx: g_idx as u32,
+                        addend: got_target_addend,
+                    };
+                    if !got_map.contains_key(&key) {
+                        let slot_idx = got_entries.len() as u32;
+                        got_entries.push(key);
+                        got_map.insert(key, slot_idx);
+                        if is_dynamic {
+                            if is_global_sym_preemptible(output_kind, res, sname, false) {
+                                raw_relas_other.push(RawDynRela::GlobDatGotSlot {
+                                    slot_idx,
+                                    gsym_idx: g_idx as u32,
+                                    addend: got_target_addend,
+                                });
+                            } else if output_kind.is_pic_or_dso() {
+                                let is_abs = matches!(
+                                    *res,
+                                    SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                                    if d.sec_id.is_none()
+                                );
+                                if !is_abs {
+                                    raw_relas_relative
+                                        .push(RawDynRela::RelativeGotSlot { slot_idx });
+                                }
+                            }
+                        }
+                    }
+                } else if is_tls_got {
+                    let key = GotKey::TlsGotTpRelGlobal {
+                        gsym_idx: g_idx as u32,
+                        addend: got_target_addend,
+                    };
+                    if !got_map.contains_key(&key) {
+                        let slot_idx = got_entries.len() as u32;
+                        got_entries.push(key);
+                        got_map.insert(key, slot_idx);
+                        if is_dynamic {
+                            raw_relas_other.push(RawDynRela::TlsTpRelGlobal {
+                                slot_idx,
+                                gsym_idx: g_idx as u32,
+                                addend: got_target_addend,
+                            });
+                        }
+                    }
+                } else if is_dynamic && !is_eh_frame && is_abs64 {
+                    if is_global_sym_preemptible(output_kind, res, sname, false) {
+                        if sec_is_writable {
+                            raw_relas_other.push(RawDynRela::Abs64AtSec {
+                                place_sec_id: sec_id as u32,
+                                place_offset: r_offset,
+                                gsym_idx: g_idx as u32,
+                                addend: r_addend,
+                            });
+                        } else if output_kind.is_pic_or_dso() {
+                            return Err(ro_dyn_reloc_err(sname));
+                        }
+                        // Non-PIC `DynamicExec`: an unresolved weak reference from a read-only
+                        // section binds statically to `0` (no dynamic relocation is created).
+                    } else if output_kind.is_pic_or_dso() {
+                        let is_abs = matches!(
+                            *res,
+                            SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                            if d.sec_id.is_none()
+                        );
+                        if !is_abs {
+                            if !sec_is_writable {
+                                return Err(ro_dyn_reloc_err(sname));
+                            }
+                            raw_relas_relative.push(RawDynRela::RelativeAtSec {
+                                place_sec_id: sec_id as u32,
+                                place_offset: r_offset,
+                                sym_id: sym_id as u32,
+                                r_type,
+                                addend: r_addend,
+                            });
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Verify entry point symbol is defined (unless empty).
-    if !entry_symbol.is_empty() {
-        match global_syms.by_name.get(entry_symbol) {
+    // Every other name the DSO gives a COPY-relocated object (`environ` / `__environ` / `_environ`)
+    // must bind to the same `.bss` slot, or the DSO and the executable would each keep updating
+    // their own copy. Aliases referenced by an input object share the slot; aliases nobody
+    // references are still exported from `.dynsym` so the DSO's own references reach the slot.
+    let mut copy_alias_only: Vec<(usize, u32)> = Vec::new();
+    if !copy_slots.is_empty() {
+        let mut alias_names_seen: HashSet<(u32, &str)> = HashSet::new();
+        for (ss_idx, ssym) in store.shared_syms.iter().enumerate() {
+            if ssym.st_type != STT_OBJECT {
+                continue;
+            }
+            let Some(&slot_idx) = copy_slot_by_addr.get(&(ssym.dso_id, ssym.st_value)) else {
+                continue;
+            };
+            let gsym = global_syms.by_name.get(ssym.name.as_str()).copied();
+            let is_alias = match gsym.map(|g| global_syms.entries[g].resolution) {
+                // The name binds to this very DSO definition.
+                Some(SymResolution::SharedDef(sd)) => sd.dso_id == ssym.dso_id,
+                // The name is defined by the executable itself (or is an error): not an alias.
+                Some(
+                    SymResolution::StrongDef(_)
+                    | SymResolution::WeakDef(_)
+                    | SymResolution::CommonDef { .. }
+                    | SymResolution::DuplicateError { .. },
+                ) => false,
+                _ => true,
+            };
+            if !is_alias {
+                continue;
+            }
+            let slot = &mut copy_slots[slot_idx as usize];
+            slot.size = slot.size.max(ssym.st_size);
+            match gsym {
+                Some(g)
+                    if matches!(
+                        global_syms.entries[g].resolution,
+                        SymResolution::SharedDef(_)
+                    ) =>
+                {
+                    gsym_to_copy_slot.entry(g as u32).or_insert(slot_idx);
+                }
+                _ => {
+                    if alias_names_seen.insert((ssym.dso_id, ssym.name.as_str())) {
+                        copy_alias_only.push((ss_idx, slot_idx));
+                    }
+                }
+            }
+        }
+    }
+
+    // Verify entry point symbol is defined in executable modes (unless empty).
+    if output_kind.is_executable() && !opts.entry_symbol.is_empty() {
+        match global_syms.by_name.get(opts.entry_symbol.as_str()) {
             Some(&idx) => match global_syms.entries[idx].resolution {
                 SymResolution::StrongDef(_)
                 | SymResolution::WeakDef(_)
@@ -512,22 +1284,460 @@ pub fn build_layout(
                         .cloned()
                         .unwrap_or_else(|| "<entry>".to_string());
                     return Err(LinkError::UndefinedSymbol {
-                        symbol: entry_symbol.to_string(),
+                        symbol: opts.entry_symbol.clone(),
                         referenced_by: ref_name,
                     });
                 }
             },
             None => {
                 return Err(LinkError::UndefinedSymbol {
-                    symbol: entry_symbol.to_string(),
+                    symbol: opts.entry_symbol.clone(),
                     referenced_by: "<command-line -e>".to_string(),
                 });
             }
         }
     }
 
-    // 2. Collect all surviving canonical chunks to lay out.
-    let mut pending: Vec<PendingChunk> = Vec::new();
+    // 2. Determine whether post-`.bss` high-VMA `.nv_fatbin` / `__nv_relfatbin` `PT_LOAD` is active!
+    let mut total_fatbin_bytes = 0u64;
+    for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
+        if is_live
+            && icf.canonical_sec[sec_id] == sec_id as u32
+            && is_fatbin_high_section(&store.secs.name[sec_id])
+        {
+            total_fatbin_bytes = total_fatbin_bytes.saturating_add(store.secs.sh_size[sec_id]);
+        }
+    }
+    let use_post_bss_fatbin = is_dynamic || opts.fatbin_after_bss || total_fatbin_bytes >= 4096;
+
+    // 3. Build complete `DynamicLinkPlan` (`.interp`, `.dynstr`, `.dynsym`, `.gnu.hash`, `.rela.dyn`, `.rela.plt`, `.dynamic`)
+    //    so all synthesized sections have exact fixed byte sizes BEFORE running `AlignAffine` prefix scan!
+    let mut dyn_plan = DynamicLinkPlan::default();
+    if is_dynamic {
+        if output_kind.needs_interp() {
+            let interp_str = opts
+                .dynamic_linker
+                .as_deref()
+                .unwrap_or_else(|| arch.default_dynamic_linker());
+            let mut ib = interp_str.as_bytes().to_vec();
+            ib.push(0);
+            dyn_plan.interp_bytes = ib;
+        }
+
+        let mut dynstr = DynStrTable::new();
+
+        // Record `DT_NEEDED` libraries (honoring per-DSO `--as-needed` against live relocations!).
+        let mut needed_offsets: Vec<u32> = Vec::new();
+        for dso in &store.shared_libs {
+            if !dso.as_needed || dso_used_live[dso.dso_id as usize] {
+                let off = dynstr.intern(&dso.soname);
+                needed_offsets.push(off);
+                dyn_plan.needed_sonames.push(dso.soname.clone());
+            }
+        }
+        let soname_off = opts.soname.as_deref().map(|s| dynstr.intern(s));
+        let runpath_off = if !opts.rpaths.is_empty() {
+            Some(dynstr.intern(&opts.rpaths.join(":")))
+        } else {
+            None
+        };
+
+        // Partition `.dynsym` into:
+        //   [0] STN_UNDEF
+        //   [1 .. symoffset) imported `SHN_UNDEF` symbols
+        //   [symoffset .. 1 + dynsym_entries.len()) exported defined symbols ordered by `gnu_hash % nbuckets`!
+        let mut dynsym_entries: Vec<DynSymEntryPlan> = Vec::new();
+        let mut gsym_to_dynsym: HashMap<u32, u32> = HashMap::new();
+
+        for &g_idx in &imported_dynsym_gsyms {
+            // COPY-relocated objects and canonical PLT functions must be findable by `ld.so`
+            // symbol lookup, so they live in the `.gnu.hash`-covered part of `.dynsym` (below).
+            if gsym_to_copy_slot.contains_key(&g_idx) || canonical_plt_gsyms.contains(&g_idx) {
+                continue;
+            }
+            let entry = &global_syms.entries[g_idx as usize];
+            let (st_bind, st_type, st_size) = match entry.resolution {
+                SymResolution::SharedDef(sdef) => {
+                    let b = if imported_gsym_has_strong_ref[g_idx as usize] {
+                        STB_GLOBAL
+                    } else {
+                        STB_WEAK
+                    };
+                    let t = if sdef.st_type == STT_GNU_IFUNC {
+                        STT_FUNC
+                    } else {
+                        sdef.st_type
+                    };
+                    (b, t, 0)
+                }
+                SymResolution::WeakUndefined { .. } => (STB_WEAK, STT_NOTYPE, 0),
+                _ => (STB_GLOBAL, STT_NOTYPE, 0),
+            };
+            let st_name = dynstr.intern(&entry.name);
+            let dynsym_idx = (1 + dynsym_entries.len()) as u32;
+            dynsym_entries.push(DynSymEntryPlan {
+                gsym_idx: g_idx,
+                st_name,
+                st_bind,
+                st_type,
+                st_other: STV_DEFAULT,
+                is_defined: false,
+                st_size,
+                copy_slot: None,
+                canonical_plt: None,
+            });
+            gsym_to_dynsym.insert(g_idx, dynsym_idx);
+        }
+
+        let symoffset = (1 + dynsym_entries.len()) as u32;
+
+        // Collect all live defined default/protected global symbols for export in `.dynsym` & `.gnu.hash`.
+        // Hashed `.dynsym` entries: `Ok(gsym_idx)` or `Err(copy_alias_only index)`.
+        let mut export_descs: Vec<Result<u32, usize>> = Vec::new();
+        let mut export_candidates: Vec<(u32, &str)> = Vec::new();
+        for (g_idx, entry) in global_syms.entries.iter().enumerate() {
+            if is_linker_defined_symbol(&entry.name) {
+                continue;
+            }
+            let is_live_export = match entry.resolution {
+                SymResolution::SharedDef(_) => {
+                    gsym_to_copy_slot.contains_key(&(g_idx as u32))
+                        || canonical_plt_gsyms.contains(&(g_idx as u32))
+                }
+                SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                    let vis = def.st_other & 0x3;
+                    let sec_live = def.sec_id.is_none_or(|sid| gc.live_secs[sid as usize]);
+                    sec_live && !matches!(vis, STV_HIDDEN | STV_INTERNAL)
+                }
+                SymResolution::CommonDef { max_size, .. } => {
+                    gc.live_commons[g_idx] && max_size > 0
+                }
+                _ => false,
+            };
+            if is_live_export {
+                export_candidates.push((export_descs.len() as u32, entry.name.as_str()));
+                export_descs.push(Ok(g_idx as u32));
+            }
+        }
+        for (alias_idx, &(ss_idx, _)) in copy_alias_only.iter().enumerate() {
+            export_candidates.push((
+                export_descs.len() as u32,
+                store.shared_syms[ss_idx].name.as_str(),
+            ));
+            export_descs.push(Err(alias_idx));
+        }
+
+        let mut gnu_hash = build_gnu_hash_section(&export_candidates, symoffset);
+        // The symbol each COPY relocation names: the largest `.dynsym` entry at that slot.
+        let mut copy_reloc_sym: Vec<Option<(u64, u32)>> = vec![None; copy_slots.len()];
+        for ordered in &mut gnu_hash.ordered_exported_gsyms {
+            let desc = export_descs[*ordered as usize];
+            let dynsym_idx = (1 + dynsym_entries.len()) as u32;
+            let plan = match desc {
+                Ok(g_idx) => {
+                    let entry = &global_syms.entries[g_idx as usize];
+                    let mut copy_slot = None;
+                    let mut canonical_plt = None;
+                    let mut is_defined = true;
+                    let (st_bind, st_type, st_other, st_size) = match entry.resolution {
+                        SymResolution::StrongDef(def) => {
+                            (STB_GLOBAL, def.st_type, def.st_other, def.size)
+                        }
+                        SymResolution::WeakDef(def) => {
+                            (STB_WEAK, def.st_type, def.st_other, def.size)
+                        }
+                        SymResolution::CommonDef { max_size, .. } => {
+                            (STB_GLOBAL, STT_OBJECT, STV_DEFAULT, max_size)
+                        }
+                        SymResolution::SharedDef(sdef) => {
+                            if let Some(&slot_idx) = gsym_to_copy_slot.get(&g_idx) {
+                                copy_slot = Some(slot_idx);
+                                (sdef.st_bind, STT_OBJECT, STV_DEFAULT, sdef.size)
+                            } else {
+                                // Canonical PLT: `SHN_UNDEF` + `st_value = PLT slot VMA`.
+                                is_defined = false;
+                                canonical_plt = gsym_to_plt.get(&g_idx).copied();
+                                let st_bind = if imported_gsym_has_strong_ref[g_idx as usize] {
+                                    STB_GLOBAL
+                                } else {
+                                    STB_WEAK
+                                };
+                                (st_bind, STT_FUNC, STV_DEFAULT, 0)
+                            }
+                        }
+                        _ => (STB_GLOBAL, STT_NOTYPE, STV_DEFAULT, 0),
+                    };
+                    gsym_to_dynsym.insert(g_idx, dynsym_idx);
+                    DynSymEntryPlan {
+                        gsym_idx: g_idx,
+                        st_name: dynstr.intern(&entry.name),
+                        st_bind,
+                        st_type,
+                        st_other,
+                        is_defined,
+                        st_size,
+                        copy_slot,
+                        canonical_plt,
+                    }
+                }
+                Err(alias_idx) => {
+                    let (ss_idx, slot_idx) = copy_alias_only[alias_idx];
+                    let ssym = &store.shared_syms[ss_idx];
+                    DynSymEntryPlan {
+                        gsym_idx: u32::MAX,
+                        st_name: dynstr.intern(&ssym.name),
+                        st_bind: ssym.st_bind,
+                        st_type: STT_OBJECT,
+                        st_other: STV_DEFAULT,
+                        is_defined: true,
+                        st_size: ssym.st_size,
+                        copy_slot: Some(slot_idx),
+                        canonical_plt: None,
+                    }
+                }
+            };
+            if let Some(slot_idx) = plan.copy_slot {
+                let best = &mut copy_reloc_sym[slot_idx as usize];
+                if best.is_none_or(|(best_size, _)| plan.st_size > best_size) {
+                    *best = Some((plan.st_size, dynsym_idx));
+                }
+            }
+            // Keep `ordered_exported_gsyms` meaning "global symbol index" for consumers.
+            *ordered = plan.gsym_idx;
+            dynsym_entries.push(plan);
+        }
+        for (slot, best) in copy_slots.iter_mut().zip(&copy_reloc_sym) {
+            slot.reloc_dynsym_idx = best.map(|(_, dynsym_idx)| dynsym_idx).unwrap_or(0);
+        }
+
+        // Convert `RawDynRela`s into concrete `DynRelaPlan`s (`RELATIVE` entries always first!).
+        let relacount = raw_relas_relative.len();
+        let mut rela_dyn_plans = Vec::with_capacity(relacount + raw_relas_other.len());
+        for raw in raw_relas_relative {
+            match raw {
+                RawDynRela::RelativeAtSec {
+                    place_sec_id,
+                    place_offset,
+                    sym_id,
+                    r_type,
+                    addend,
+                } => rela_dyn_plans.push(DynRelaPlan::RelativeAtSec {
+                    place_sec_id,
+                    place_offset,
+                    sym_id,
+                    r_type,
+                    addend,
+                }),
+                RawDynRela::RelativeGotSlot { slot_idx } => {
+                    rela_dyn_plans.push(DynRelaPlan::RelativeGotSlot { slot_idx })
+                }
+                _ => {}
+            }
+        }
+        for raw in raw_relas_other {
+            match raw {
+                RawDynRela::GlobDatGotSlot {
+                    slot_idx,
+                    gsym_idx,
+                    addend,
+                } => {
+                    if let Some(&dynsym_idx) = gsym_to_dynsym.get(&gsym_idx) {
+                        rela_dyn_plans.push(DynRelaPlan::GlobDatGotSlot {
+                            slot_idx,
+                            dynsym_idx,
+                            addend,
+                        });
+                    }
+                }
+                RawDynRela::Abs64AtSec {
+                    place_sec_id,
+                    place_offset,
+                    gsym_idx,
+                    addend,
+                } => {
+                    if let Some(&dynsym_idx) = gsym_to_dynsym.get(&gsym_idx) {
+                        rela_dyn_plans.push(DynRelaPlan::Abs64AtSec {
+                            place_sec_id,
+                            place_offset,
+                            dynsym_idx,
+                            addend,
+                        });
+                    }
+                }
+                RawDynRela::TlsTpRelLocal {
+                    slot_idx,
+                    sym_id,
+                    addend,
+                } => {
+                    rela_dyn_plans.push(DynRelaPlan::TlsTpRelGotSlot {
+                        slot_idx,
+                        dynsym_idx: 0,
+                        local_sym_id: Some(sym_id),
+                        local_gsym_idx: None,
+                        addend,
+                    });
+                }
+                RawDynRela::TlsTpRelGlobal {
+                    slot_idx,
+                    gsym_idx,
+                    addend,
+                } => {
+                    if let Some(&dynsym_idx) = gsym_to_dynsym.get(&gsym_idx) {
+                        rela_dyn_plans.push(DynRelaPlan::TlsTpRelGotSlot {
+                            slot_idx,
+                            dynsym_idx,
+                            local_sym_id: None,
+                            local_gsym_idx: None,
+                            addend,
+                        });
+                    } else {
+                        rela_dyn_plans.push(DynRelaPlan::TlsTpRelGotSlot {
+                            slot_idx,
+                            dynsym_idx: 0,
+                            local_sym_id: None,
+                            local_gsym_idx: Some(gsym_idx),
+                            addend,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (slot_idx, slot) in copy_slots.iter().enumerate() {
+            rela_dyn_plans.push(DynRelaPlan::Copy {
+                slot_idx: slot_idx as u32,
+                dynsym_idx: slot.reloc_dynsym_idx,
+            });
+        }
+
+        // Check whether `.init_array`, `.fini_array`, `_init`, `_fini` exist for `.dynamic` tags.
+        let mut has_init_array = false;
+        let mut has_fini_array = false;
+        let mut has_init_sec = false;
+        let mut has_fini_sec = false;
+        for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
+            if !is_live || store.secs.sh_size[sec_id] == 0 {
+                continue;
+            }
+            let (_, out_nm, _) = classify_input_section(
+                &store.secs.name[sec_id],
+                store.secs.sh_type[sec_id],
+                store.secs.sh_flags[sec_id],
+                is_dynamic,
+                use_post_bss_fatbin,
+            );
+            match out_nm.as_str() {
+                ".init_array" => has_init_array = true,
+                ".fini_array" => has_fini_array = true,
+                ".init" => has_init_sec = true,
+                ".fini" => has_fini_sec = true,
+                _ => {}
+            }
+        }
+
+        let live_def_gsym = |sym_name: &str| -> Option<u32> {
+            global_syms.by_name.get(sym_name).and_then(|&gi| {
+                match global_syms.entries[gi].resolution {
+                    SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                        if d.sec_id.is_some_and(|s| gc.live_secs[s as usize]) =>
+                    {
+                        Some(gi as u32)
+                    }
+                    _ => None,
+                }
+            })
+        };
+
+        let mut dyn_tags: Vec<DynTagKind> = Vec::new();
+        for off in needed_offsets {
+            dyn_tags.push(DynTagKind::Const(DT_NEEDED, off as u64));
+        }
+        if let Some(soff) = soname_off {
+            dyn_tags.push(DynTagKind::Const(DT_SONAME, soff as u64));
+        }
+        if let Some(roff) = runpath_off {
+            dyn_tags.push(DynTagKind::Const(DT_RUNPATH, roff as u64));
+        }
+        if has_init_sec && let Some(gi) = live_def_gsym("_init") {
+            dyn_tags.push(DynTagKind::InitVma(gi));
+        }
+        if has_fini_sec && let Some(gi) = live_def_gsym("_fini") {
+            dyn_tags.push(DynTagKind::FiniVma(gi));
+        }
+        if has_init_array {
+            dyn_tags.push(DynTagKind::InitArrayVma);
+            dyn_tags.push(DynTagKind::InitArraySz);
+        }
+        if has_fini_array {
+            dyn_tags.push(DynTagKind::FiniArrayVma);
+            dyn_tags.push(DynTagKind::FiniArraySz);
+        }
+        dyn_tags.push(DynTagKind::GNUHashVma);
+        dyn_tags.push(DynTagKind::StrTabVma);
+        dyn_tags.push(DynTagKind::SymTabVma);
+        dyn_tags.push(DynTagKind::Const(DT_STRSZ, dynstr.bytes.len() as u64));
+        dyn_tags.push(DynTagKind::Const(DT_SYMENT, ELF64_SYM_SIZE as u64));
+        if output_kind.is_executable() {
+            dyn_tags.push(DynTagKind::Const(DT_DEBUG, 0));
+        }
+        if !plt_gsyms.is_empty() {
+            dyn_tags.push(DynTagKind::PltGotVma);
+            dyn_tags.push(DynTagKind::PltRelSz);
+            dyn_tags.push(DynTagKind::Const(DT_PLTREL, DT_RELA));
+            dyn_tags.push(DynTagKind::JmpRelVma);
+        }
+        if !rela_dyn_plans.is_empty() {
+            dyn_tags.push(DynTagKind::RelaVma);
+            dyn_tags.push(DynTagKind::RelaSz);
+            dyn_tags.push(DynTagKind::Const(DT_RELAENT, ELF64_RELA_SIZE as u64));
+            if relacount > 0 {
+                dyn_tags.push(DynTagKind::Const(DT_RELACOUNT, relacount as u64));
+            }
+        }
+        let mut dt_flags = 0u64;
+        let mut dt_flags_1 = 0u64;
+        if output_kind == OutputKind::SharedLib && has_static_tls_reloc {
+            dt_flags |= DF_STATIC_TLS;
+        }
+        if output_kind == OutputKind::PieExec {
+            dt_flags_1 |= DF_1_PIE;
+        }
+        if opts.bind_now {
+            // `-z now`: resolve every `JUMP_SLOT` at load time (lets `.got.plt` join RELRO).
+            dyn_tags.push(DynTagKind::Const(DT_BIND_NOW, 0));
+            dt_flags |= DF_BIND_NOW;
+            dt_flags_1 |= DF_1_NOW;
+        }
+        if dt_flags != 0 {
+            dyn_tags.push(DynTagKind::Const(DT_FLAGS, dt_flags));
+        }
+        if dt_flags_1 != 0 {
+            dyn_tags.push(DynTagKind::Const(DT_FLAGS_1, dt_flags_1));
+        }
+        dyn_tags.push(DynTagKind::Const(DT_NULL, 0));
+
+        dyn_plan.dynstr_bytes = dynstr.bytes;
+        dyn_plan.dynsym_entries = dynsym_entries;
+        dyn_plan.gsym_to_dynsym = gsym_to_dynsym;
+        dyn_plan.gnu_hash = Some(gnu_hash);
+        dyn_plan.plt_gsyms = plt_gsyms;
+        dyn_plan.gsym_to_plt = gsym_to_plt;
+        dyn_plan.canonical_plt_gsyms = canonical_plt_gsyms;
+        dyn_plan.copy_slots = copy_slots;
+        dyn_plan.gsym_to_copy_slot = gsym_to_copy_slot;
+        dyn_plan.rela_dyn_plans = rela_dyn_plans;
+        dyn_plan.relacount = relacount;
+        dyn_plan.dyn_tags = dyn_tags;
+    }
+
+    // 4. Collect base `PendingChunk`s (plus separate `.tbss` list so `.tbss` overlays in `PT_TLS`
+    //    without breaking `RwData` `PT_LOAD` VMA/file-offset congruence!).
+    let mut base_pending: Vec<PendingChunk> = Vec::new();
+    let mut tbss_sec_ids: Vec<u32> = Vec::new();
+    let mut max_tls_align = 1u64;
+    let mut has_tls = false;
+
     for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
         if !is_live
             || merged_strings.is_merged_sec[sec_id]
@@ -539,11 +1749,37 @@ pub fn build_layout(
         let sh_type = store.secs.sh_type[sec_id];
         let sh_flags = store.secs.sh_flags[sec_id];
         let size = store.secs.sh_size[sec_id];
-        let (seg_kind, out_name, rank) = classify_input_section(name, sh_type, sh_flags);
+        let eff_align = icf.effective_align[sec_id].max(1);
+
+        if (sh_flags & SHF_TLS) != 0 {
+            has_tls = true;
+            max_tls_align = max_tls_align.max(eff_align);
+            if sh_type == SHT_NOBITS {
+                tbss_sec_ids.push(sec_id as u32);
+                continue;
+            }
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RwData,
+                order_rank: 10,
+                out_sec_name: ".tdata".to_string(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_WRITE | SHF_TLS,
+                entsize: 0,
+                align: eff_align,
+                size,
+                is_nobits: false,
+                sort_key: (store.secs.obj_id[sec_id], store.secs.orig_shndx[sec_id], 0),
+                payload: ChunkPayload::TDataSec(sec_id as u32),
+            });
+            continue;
+        }
+
+        let (seg_kind, out_name, rank) =
+            classify_input_section(name, sh_type, sh_flags, is_dynamic, use_post_bss_fatbin);
         let is_nobits = sh_type == SHT_NOBITS;
         let norm_flags = match seg_kind {
             SegmentKind::RxCode => SHF_ALLOC | SHF_EXECINSTR,
-            SegmentKind::RoData => SHF_ALLOC,
+            SegmentKind::RoHeaderData | SegmentKind::RoData | SegmentKind::RoFatbin => SHF_ALLOC,
             SegmentKind::RwData => SHF_ALLOC | SHF_WRITE,
         };
         let norm_type = if is_nobits {
@@ -551,23 +1787,37 @@ pub fn build_layout(
         } else if matches!(
             sh_type,
             SHT_NOTE | SHT_INIT_ARRAY | SHT_FINI_ARRAY | SHT_PREINIT_ARRAY
-        ) {
-            sh_type
+        ) || out_name == ".init_array"
+            || out_name == ".fini_array"
+            || out_name == ".preinit_array"
+        {
+            match out_name.as_str() {
+                ".init_array" => SHT_INIT_ARRAY,
+                ".fini_array" => SHT_FINI_ARRAY,
+                ".preinit_array" => SHT_PREINIT_ARRAY,
+                _ => sh_type,
+            }
         } else {
             SHT_PROGBITS
         };
+        let entsize = if matches!(norm_type, SHT_INIT_ARRAY | SHT_FINI_ARRAY | SHT_PREINIT_ARRAY) {
+            8
+        } else {
+            0
+        };
 
-        pending.push(PendingChunk {
+        base_pending.push(PendingChunk {
             seg_kind,
             order_rank: rank,
             out_sec_name: out_name,
             sh_type: norm_type,
             sh_flags: norm_flags,
-            entsize: 0,
-            align: icf.effective_align[sec_id].max(1),
+            entsize,
+            align: eff_align,
             size,
             is_nobits,
-            sort_key: (store.secs.obj_id[sec_id], store.secs.orig_shndx[sec_id]),
+            // Sub-order 1: a pre-section veneer island sorts at 0, a post-section island at 2.
+            sort_key: (store.secs.obj_id[sec_id], store.secs.orig_shndx[sec_id], 1),
             payload: if is_nobits {
                 ChunkPayload::BssSec(sec_id as u32)
             } else {
@@ -576,12 +1826,164 @@ pub fn build_layout(
         });
     }
 
+    // Add synthesized dynamic sections when `is_dynamic == true`.
+    if is_dynamic {
+        if !dyn_plan.interp_bytes.is_empty() {
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RoHeaderData,
+                order_rank: 1,
+                out_sec_name: ".interp".to_string(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC,
+                entsize: 0,
+                align: 1,
+                size: dyn_plan.interp_bytes.len() as u64,
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::Interp,
+            });
+        }
+        if let Some(ref gh) = dyn_plan.gnu_hash {
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RoHeaderData,
+                order_rank: 3,
+                out_sec_name: ".gnu.hash".to_string(),
+                sh_type: SHT_GNU_HASH,
+                sh_flags: SHF_ALLOC,
+                entsize: 0,
+                align: 8,
+                size: gh.bytes.len() as u64,
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::GnuHash,
+            });
+        }
+        let dynsym_count = 1 + dyn_plan.dynsym_entries.len();
+        base_pending.push(PendingChunk {
+            seg_kind: SegmentKind::RoHeaderData,
+            order_rank: 4,
+            out_sec_name: ".dynsym".to_string(),
+            sh_type: SHT_DYNSYM,
+            sh_flags: SHF_ALLOC,
+            entsize: ELF64_SYM_SIZE as u64,
+            align: 8,
+            size: (dynsym_count * ELF64_SYM_SIZE) as u64,
+            is_nobits: false,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::DynSym,
+        });
+        base_pending.push(PendingChunk {
+            seg_kind: SegmentKind::RoHeaderData,
+            order_rank: 5,
+            out_sec_name: ".dynstr".to_string(),
+            sh_type: SHT_STRTAB,
+            sh_flags: SHF_ALLOC,
+            entsize: 0,
+            align: 1,
+            size: dyn_plan.dynstr_bytes.len() as u64,
+            is_nobits: false,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::DynStr,
+        });
+        if !dyn_plan.rela_dyn_plans.is_empty() {
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RoHeaderData,
+                order_rank: 6,
+                out_sec_name: ".rela.dyn".to_string(),
+                sh_type: SHT_RELA,
+                sh_flags: SHF_ALLOC,
+                entsize: ELF64_RELA_SIZE as u64,
+                align: 8,
+                size: (dyn_plan.rela_dyn_plans.len() * ELF64_RELA_SIZE) as u64,
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::RelaDyn,
+            });
+        }
+        let n_plt = dyn_plan.plt_gsyms.len();
+        if n_plt > 0 {
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RoHeaderData,
+                order_rank: 7,
+                out_sec_name: ".rela.plt".to_string(),
+                sh_type: SHT_RELA,
+                sh_flags: SHF_ALLOC | SHF_INFO_LINK,
+                entsize: ELF64_RELA_SIZE as u64,
+                align: 8,
+                size: (n_plt * ELF64_RELA_SIZE) as u64,
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::RelaPlt,
+            });
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RxCode,
+                order_rank: 1,
+                out_sec_name: ".plt".to_string(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                entsize: 16,
+                align: 16,
+                size: plt_total_size(arch, n_plt),
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::Plt,
+            });
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RwData,
+                // Lazy binding rewrites `.got.plt` at run time, so it is the first post-RELRO
+                // mutable section; under `-z now` it is final after load and joins RELRO.
+                order_rank: if opts.bind_now { 17 } else { 20 },
+                out_sec_name: ".got.plt".to_string(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_WRITE,
+                entsize: 8,
+                align: 8,
+                size: ((3 + n_plt) * 8) as u64,
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::GotPlt,
+            });
+        }
+        base_pending.push(PendingChunk {
+            seg_kind: SegmentKind::RwData,
+            order_rank: 15, // Inside RELRO prefix!
+            out_sec_name: ".dynamic".to_string(),
+            sh_type: SHT_DYNAMIC,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            entsize: ELF64_DYN_SIZE as u64,
+            align: 8,
+            size: (dyn_plan.dyn_tags.len() * ELF64_DYN_SIZE) as u64,
+            is_nobits: false,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::Dynamic,
+        });
+    }
+
+    for (slot_idx, slot) in dyn_plan.copy_slots.iter().enumerate() {
+        base_pending.push(PendingChunk {
+            seg_kind: SegmentKind::RwData,
+            order_rank: 27,
+            out_sec_name: ".bss".to_string(),
+            sh_type: SHT_NOBITS,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            entsize: 0,
+            align: slot.align,
+            size: slot.size,
+            is_nobits: true,
+            sort_key: (0, slot_idx as u32, 0),
+            payload: ChunkPayload::CopyRel(slot_idx as u32),
+        });
+    }
+
     if !merged_strings.data.is_empty() {
-        // Place `.rodata.str` at `order_rank = 3` (near start of `RoData` segment) so 4 KiB
-        // page alignment for non-page-straddling string records incurs minimal padding!
-        pending.push(PendingChunk {
-            seg_kind: SegmentKind::RoData,
-            order_rank: 3,
+        let ro_seg = if is_dynamic {
+            SegmentKind::RoHeaderData
+        } else {
+            SegmentKind::RoData
+        };
+        base_pending.push(PendingChunk {
+            seg_kind: ro_seg,
+            order_rank: 15,
             out_sec_name: ".rodata.str".to_string(),
             sh_type: SHT_PROGBITS,
             sh_flags: SHF_ALLOC | SHF_MERGE | SHF_STRINGS,
@@ -589,15 +1991,15 @@ pub fn build_layout(
             align: normalize_pow2_align(merged_strings.align),
             size: merged_strings.data.len() as u64,
             is_nobits: false,
-            sort_key: (0, 0),
+            sort_key: (0, 0, 0),
             payload: ChunkPayload::MergedStrings,
         });
     }
 
     if !got_entries.is_empty() {
-        pending.push(PendingChunk {
+        base_pending.push(PendingChunk {
             seg_kind: SegmentKind::RwData,
-            order_rank: 14,
+            order_rank: 16, // Inside RELRO prefix!
             out_sec_name: ".got".to_string(),
             sh_type: SHT_PROGBITS,
             sh_flags: SHF_ALLOC | SHF_WRITE,
@@ -605,7 +2007,7 @@ pub fn build_layout(
             align: 8,
             size: (got_entries.len() as u64) * 8,
             is_nobits: false,
-            sort_key: (0, 0),
+            sort_key: (0, 0, 0),
             payload: ChunkPayload::Got,
         });
     }
@@ -619,24 +2021,291 @@ pub fn build_layout(
             max_align,
             min_obj,
         } = entry.resolution
+            && max_size > 0
         {
-            if max_size > 0 {
-                pending.push(PendingChunk {
-                    seg_kind: SegmentKind::RwData,
-                    order_rank: 16,
-                    out_sec_name: ".bss".to_string(),
-                    sh_type: SHT_NOBITS,
-                    sh_flags: SHF_ALLOC | SHF_WRITE,
-                    entsize: 0,
-                    align: normalize_pow2_align(max_align),
-                    size: max_size,
-                    is_nobits: true,
-                    sort_key: (min_obj, g_idx as u32),
-                    payload: ChunkPayload::CommonSym(g_idx as u32),
-                });
-            }
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RwData,
+                order_rank: 26,
+                out_sec_name: ".bss".to_string(),
+                sh_type: SHT_NOBITS,
+                sh_flags: SHF_ALLOC | SHF_WRITE,
+                entsize: 0,
+                align: normalize_pow2_align(max_align),
+                size: max_size,
+                is_nobits: true,
+                sort_key: (min_obj, g_idx as u32, 0),
+                payload: ChunkPayload::CommonSym(g_idx as u32),
+            });
         }
     }
+
+    // 5. Fixed-point iteration of the `AlignAffine` exclusive prefix-sum layout + AArch64
+    //    `CALL26`/`JUMP26` range-extension veneer synthesis. Inserting a veneer island moves every
+    //    later chunk, which can push further branches out of range, so a round that adds veneers
+    //    is ALWAYS followed by a fresh layout pass; the loop ends only on a round that adds none.
+    //
+    //    Each caller section owns up to two islands: one immediately before it and one immediately
+    //    after it. A branch uses whichever is closer, so a section larger than the branch range
+    //    still reaches a veneer from both of its ends.
+    const MAX_VENEER_ROUNDS: usize = 64;
+    let mut veneers_by_island: HashMap<(u32, bool), Vec<VeneerTarget>> = HashMap::new();
+    let mut reloc_to_veneer: HashMap<u32, (u32, bool, u32)> = HashMap::new();
+    let veneer_limit = opts.veneer_range_bytes.clamp(64, 0x0800_0000) as i128;
+
+    let mut converged_trial = None;
+    for _veneer_round in 0..MAX_VENEER_ROUNDS {
+        let mut pending = base_pending.clone();
+        for (&(caller_sec_id, is_pre), stubs) in &veneers_by_island {
+            if stubs.is_empty() {
+                continue;
+            }
+            let si = caller_sec_id as usize;
+            let (_, out_nm, rank) = classify_input_section(
+                &store.secs.name[si],
+                store.secs.sh_type[si],
+                store.secs.sh_flags[si],
+                is_dynamic,
+                use_post_bss_fatbin,
+            );
+            pending.push(PendingChunk {
+                seg_kind: SegmentKind::RxCode,
+                order_rank: rank,
+                out_sec_name: out_nm,
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                entsize: 0,
+                align: 16,
+                size: (stubs.len() as u64) * 16,
+                is_nobits: false,
+                sort_key: (
+                    store.secs.obj_id[si],
+                    store.secs.orig_shndx[si],
+                    if is_pre { 0 } else { 2 },
+                ),
+                payload: ChunkPayload::VeneerIsland {
+                    caller_sec_id,
+                    is_pre,
+                    stubs: stubs.clone(),
+                },
+            });
+        }
+
+        let trial = run_single_layout_pass(
+            arch,
+            output_kind,
+            base_addr,
+            &opts.entry_symbol,
+            store,
+            global_syms,
+            gc,
+            merged_strings,
+            icf,
+            &got_entries,
+            &got_map,
+            &dyn_plan,
+            has_tls,
+            max_tls_align,
+            &tbss_sec_ids,
+            pending,
+        )?;
+
+        if arch != Arch::AArch64 {
+            converged_trial = Some(trial);
+            break;
+        }
+
+        // Check all live canonical executable `R_AARCH64_CALL26` / `R_AARCH64_JUMP26` relocations
+        // that do not have a veneer yet against `veneer_limit` (`veneer_range_bytes`).
+        let mut added_any = false;
+        for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
+            if !is_live
+                || merged_strings.is_merged_sec[sec_id]
+                || icf.canonical_sec[sec_id] != sec_id as u32
+                || (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) == 0
+            {
+                continue;
+            }
+            let caller_vma = trial.sec_vma[sec_id];
+            let caller_size = store.secs.sh_size[sec_id];
+            let (r_start, r_end) = store.secs.reloc_range[sec_id];
+            for rel_id in r_start..r_end {
+                let ri = rel_id as usize;
+                let r_type = store.relocs.r_type[ri];
+                if !matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26) {
+                    continue;
+                }
+                if reloc_to_veneer.contains_key(&rel_id) {
+                    continue;
+                }
+                let r_offset = store.relocs.r_offset[ri];
+                let r_addend = store.relocs.r_addend[ri];
+                let sym_id = store.relocs.sym_id[ri] as usize;
+                let bind = store.syms.st_bind[sym_id];
+
+                let (vtarget, target_vma) = if bind == STB_LOCAL {
+                    let tv = (trial.input_sym_vma[sym_id] as i64).wrapping_add(r_addend) as u64;
+                    (
+                        VeneerTarget::LocalSym {
+                            sym_id: sym_id as u32,
+                            addend: r_addend,
+                        },
+                        tv,
+                    )
+                } else {
+                    let sname = store.syms.name[sym_id].as_str();
+                    let Some(&g_idx) = global_syms.by_name.get(sname) else {
+                        continue;
+                    };
+                    if let Some(&plt_idx) = trial.dyn_plan.gsym_to_plt.get(&(g_idx as u32)) {
+                        let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx);
+                        (VeneerTarget::Plt(plt_idx), tv)
+                    } else {
+                        // Skip unresolved static `WeakUndefined` (`0`).
+                        if !is_dynamic
+                            && matches!(
+                                global_syms.entries[g_idx].resolution,
+                                SymResolution::WeakUndefined { .. }
+                            )
+                        {
+                            continue;
+                        }
+                        let tv =
+                            (trial.global_sym_vma[g_idx] as i64).wrapping_add(r_addend) as u64;
+                        (
+                            VeneerTarget::GlobalSym {
+                                gsym_idx: g_idx as u32,
+                                addend: r_addend,
+                            },
+                            tv,
+                        )
+                    }
+                };
+
+                let pc = caller_vma + r_offset;
+                let diff = (target_vma as i128) - (pc as i128);
+                if diff < -veneer_limit || diff >= veneer_limit {
+                    // The pre-island ends at the section start, the post-island begins at its end:
+                    // use whichever is closer to this branch (ties go to the post-island).
+                    let is_pre = r_offset < caller_size.saturating_sub(r_offset);
+                    let list = veneers_by_island.entry((sec_id as u32, is_pre)).or_default();
+                    let stub_idx = if let Some(pos) = list.iter().position(|&t| t == vtarget) {
+                        pos as u32
+                    } else {
+                        let idx = list.len() as u32;
+                        list.push(vtarget);
+                        idx
+                    };
+                    reloc_to_veneer.insert(rel_id, (sec_id as u32, is_pre, stub_idx));
+                    added_any = true;
+                }
+            }
+        }
+
+        if !added_any {
+            // `trial` was laid out with exactly the islands recorded in `veneers_by_island`.
+            converged_trial = Some(trial);
+            break;
+        }
+    }
+
+    let veneer_overflow_err = |rel_id: u32, caller_sec_id: u32, detail: String| {
+        let si = caller_sec_id as usize;
+        LinkError::RelocOverflow {
+            object: store.objs.name[store.secs.obj_id[si] as usize].clone(),
+            section: store.secs.name[si].clone(),
+            offset: store.relocs.r_offset[rel_id as usize],
+            r_type: store.relocs.r_type[rel_id as usize],
+            detail,
+        }
+    };
+
+    let Some(mut layout) = converged_trial else {
+        // Still adding veneers after `MAX_VENEER_ROUNDS` layouts: refuse to emit a binary whose
+        // island contents and branch redirections disagree.
+        let (rel_id, caller_sec_id) = reloc_to_veneer
+            .iter()
+            .map(|(&rel_id, &(caller_sec_id, _, _))| (rel_id, caller_sec_id))
+            .min()
+            .unwrap_or((0, 0));
+        return Err(veneer_overflow_err(
+            rel_id,
+            caller_sec_id,
+            format!(
+                "AArch64 range-extension veneer layout did not converge after \
+                 {MAX_VENEER_ROUNDS} rounds ({} veneered branches)",
+                reloc_to_veneer.len()
+            ),
+        ));
+    };
+
+    if !reloc_to_veneer.is_empty() {
+        let mut island_vmas: HashMap<(u32, bool), u64> = HashMap::new();
+        for pc in &layout.placed_chunks {
+            if let ChunkPayload::VeneerIsland {
+                caller_sec_id,
+                is_pre,
+                ..
+            } = pc.payload
+            {
+                island_vmas.insert((caller_sec_id, is_pre), pc.vma);
+            }
+        }
+        // Deterministic order so the reported relocation does not depend on hash iteration.
+        let mut veneered: Vec<(u32, (u32, bool, u32))> = reloc_to_veneer.into_iter().collect();
+        veneered.sort_unstable();
+        for (rel_id, (caller_sec_id, is_pre, stub_idx)) in veneered {
+            let Some(&ivma) = island_vmas.get(&(caller_sec_id, is_pre)) else {
+                return Err(veneer_overflow_err(
+                    rel_id,
+                    caller_sec_id,
+                    "internal error: veneer island missing from the converged layout".to_string(),
+                ));
+            };
+            let veneer_vma = ivma + (stub_idx as u64) * 16;
+            let branch_pc =
+                layout.sec_vma[caller_sec_id as usize] + store.relocs.r_offset[rel_id as usize];
+            let diff = (veneer_vma as i128) - (branch_pc as i128);
+            // A branch deep inside a section larger than twice the range reaches neither island.
+            if diff < -veneer_limit || diff >= veneer_limit {
+                return Err(veneer_overflow_err(
+                    rel_id,
+                    caller_sec_id,
+                    format!(
+                        "branch at {branch_pc:#x} cannot reach its range-extension veneer at \
+                         {veneer_vma:#x} ({} bytes away, limit {veneer_limit:#x}): the \
+                         containing section is too large; split it (-ffunction-sections)",
+                        diff.unsigned_abs()
+                    ),
+                ));
+            }
+            layout.reloc_veneer_vma.insert(rel_id, veneer_vma);
+        }
+        layout.veneers_inserted = veneers_by_island.values().map(|v| v.len()).sum();
+    }
+
+    Ok(layout)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_layout_pass(
+    arch: Arch,
+    output_kind: OutputKind,
+    base_addr: u64,
+    entry_symbol: &str,
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    icf: &IcfResult,
+    got_entries: &[GotKey],
+    got_map: &HashMap<GotKey, u32>,
+    dyn_plan: &DynamicLinkPlan,
+    has_tls: bool,
+    max_tls_align: u64,
+    tbss_sec_ids: &[u32],
+    mut pending: Vec<PendingChunk>,
+) -> Result<LinkLayout, LinkError> {
+    let is_dynamic = output_kind.is_dynamic();
 
     // Sort deterministically by `(seg_kind, is_nobits, order_rank, out_sec_name, sort_key)`.
     pending.sort_unstable_by(|a, b| {
@@ -646,8 +2315,7 @@ pub fn build_layout(
             .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
 
-    // Pre-compute each coalesced `OutputSection`'s maximum `sh_addralign` and promote its
-    // FIRST chunk's alignment so `sh_addr % sh_addralign == 0` ALWAYS holds!
+    // Promote first chunk of each coalesced `OutputSection` to max `sh_addralign`!
     let mut max_out_align: HashMap<(SegmentKind, String), u64> = HashMap::new();
     for c in &pending {
         let entry = max_out_align
@@ -664,36 +2332,96 @@ pub fn build_layout(
         }
     }
 
-    let has_ro = pending
-        .iter()
-        .any(|c| c.seg_kind == SegmentKind::RoData && c.size > 0);
-    let has_rw = pending
-        .iter()
-        .any(|c| c.seg_kind == SegmentKind::RwData && c.size > 0);
+    // Ensure `.tdata` (or first `RwData` chunk when only `.tbss` exists) respects `max_tls_align`,
+    // and in dynamic outputs align the first post-RELRO chunk (`order_rank >= 20`) to the largest
+    // page size the target may run with (`arch.max_page_align()`: 64 KiB on AArch64, 4 KiB on
+    // x86-64) so `PT_GNU_RELRO` `mprotect(..., PROT_READ)` covers the whole RELRO prefix and NEVER
+    // overlaps `.got.plt`, `.data`, or `.bss`, whatever page size the kernel uses!
+    let relro_align = arch.max_page_align();
+    let has_relro_chunks =
+        is_dynamic && pending.iter().any(|c| c.seg_kind == SegmentKind::RwData && c.order_rank < 20);
+    let mut promoted_first_rw = false;
+    let mut promoted_post_relro = false;
+    for c in &mut pending {
+        if c.seg_kind == SegmentKind::RwData {
+            if has_tls && !promoted_first_rw {
+                c.align = c.align.max(max_tls_align);
+                promoted_first_rw = true;
+            }
+            if has_relro_chunks && !promoted_post_relro && c.order_rank >= 20 {
+                c.align = c.align.max(relro_align);
+                promoted_post_relro = true;
+            }
+        }
+    }
 
-    let num_pt_load = 1 + usize::from(has_ro) + usize::from(has_rw);
-    let phnum = (num_pt_load + 1) as u16;
-    let headers_size = (ELF64_EHDR_SIZE + (phnum as usize) * ELF64_PHDR_SIZE) as u64;
+    let seg_order: &[SegmentKind] = if is_dynamic {
+        &[
+            SegmentKind::RoHeaderData,
+            SegmentKind::RxCode,
+            SegmentKind::RwData,
+            SegmentKind::RoFatbin,
+        ]
+    } else {
+        &[
+            SegmentKind::RxCode,
+            SegmentKind::RoData,
+            SegmentKind::RwData,
+            SegmentKind::RoFatbin,
+        ]
+    };
 
-    // 3. Lay out each `PT_LOAD` segment using `exclusive_scan_align` (`AlignAffine` monoid)!
-    let mut segments: Vec<LoadSegment> = Vec::with_capacity(num_pt_load);
+    let first_mandatory_seg = seg_order[0];
+    let mut active_seg_kinds: Vec<SegmentKind> = Vec::new();
+    for &sk in seg_order {
+        let has_nonzero = pending.iter().any(|c| c.seg_kind == sk && c.size > 0);
+        let force_keep = sk == first_mandatory_seg
+            || (sk == SegmentKind::RwData && (has_tls || is_dynamic))
+            || (sk == SegmentKind::RxCode && !is_dynamic);
+        if force_keep || has_nonzero {
+            active_seg_kinds.push(sk);
+        }
+    }
+
+    // Exact program header count:
+    // - StaticExec: `active_seg_kinds.len()` (`PT_LOAD`s) + `[PT_TLS?]` + `PT_GNU_STACK`
+    // - Dynamic: `PT_PHDR` + `[PT_INTERP?]` + `active_seg_kinds.len()` (`PT_LOAD`s) + `PT_DYNAMIC` + `[PT_TLS?]` + `[PT_GNU_RELRO?]` + `PT_GNU_STACK`
+    let mut phnum_usize = active_seg_kinds.len() + 1; // PT_LOADs + PT_GNU_STACK
+    if has_tls {
+        phnum_usize += 1; // PT_TLS
+    }
+    if is_dynamic {
+        phnum_usize += 2; // PT_PHDR + PT_DYNAMIC
+        if output_kind.needs_interp() {
+            phnum_usize += 1; // PT_INTERP
+        }
+        if has_relro_chunks {
+            phnum_usize += 1; // PT_GNU_RELRO
+        }
+    }
+    let phnum = phnum_usize as u16;
+    let headers_size = (ELF64_EHDR_SIZE + phnum_usize * ELF64_PHDR_SIZE) as u64;
+
+    let mut segments: Vec<LoadSegment> = Vec::with_capacity(active_seg_kinds.len());
     let mut output_sections: Vec<OutputSection> = Vec::new();
     let mut placed_chunks: Vec<PlacedChunk> = Vec::with_capacity(pending.len());
 
     let mut cur_file_end: u64 = headers_size;
     let mut cur_vma_end: u64 = base_addr + headers_size;
+    let mut is_first_seg = true;
 
-    for &seg_kind in &[SegmentKind::RxCode, SegmentKind::RoData, SegmentKind::RwData] {
+    let mut rw_seg_bounds: Option<(u64, u64)> = None; // (file_start, vma_start)
+    let mut last_relro_end_vma: u64 = 0;
+    let mut first_post_relro_vma: Option<u64> = None;
+
+    for &seg_kind in &active_seg_kinds {
         let seg_items: Vec<&PendingChunk> = pending
             .iter()
             .filter(|c| c.seg_kind == seg_kind)
             .collect();
-        let has_nonzero = seg_items.iter().any(|c| c.size > 0);
-        if seg_kind != SegmentKind::RxCode && !has_nonzero {
-            continue;
-        }
 
-        let (seg_file_start, seg_vma_start, scan_vma_start) = if seg_kind == SegmentKind::RxCode {
+        let (seg_file_start, seg_vma_start, scan_vma_start) = if is_first_seg {
+            is_first_seg = false;
             (0u64, base_addr, base_addr + headers_size)
         } else {
             let f_off = align_up(cur_file_end, arch.file_page_align());
@@ -703,6 +2431,10 @@ pub fn build_layout(
             (f_off, v_start, v_start)
         };
 
+        if seg_kind == SegmentKind::RwData {
+            rw_seg_bounds = Some((seg_file_start, seg_vma_start));
+        }
+
         let file_backed_count = seg_items.iter().take_while(|c| !c.is_nobits).count();
         let affines: Vec<AlignAffine> = seg_items
             .iter()
@@ -710,7 +2442,7 @@ pub fn build_layout(
             .collect();
         let (prefixes, total_affine) = exclusive_scan_align(&affines);
 
-        let mut seg_file_end = if seg_kind == SegmentKind::RxCode {
+        let mut seg_file_end = if seg_file_start == 0 {
             headers_size
         } else {
             seg_file_start
@@ -723,6 +2455,13 @@ pub fn build_layout(
 
             if !chunk.is_nobits {
                 seg_file_end = chunk_file_off + chunk.size;
+            }
+            if seg_kind == SegmentKind::RwData && is_dynamic {
+                if chunk.order_rank < 20 {
+                    last_relro_end_vma = chunk_vma + chunk.size;
+                } else if first_post_relro_vma.is_none() {
+                    first_post_relro_vma = Some(chunk_vma);
+                }
             }
 
             let out_sec_idx = if let Some(pos) = output_sections
@@ -769,13 +2508,20 @@ pub fn build_layout(
             });
         }
 
-        let seg_vma_end = if seg_items.is_empty() {
+        let mut seg_vma_end = if seg_items.is_empty() {
             scan_vma_start
         } else {
             total_affine.apply(scan_vma_start)
         };
-        if file_backed_count == 0 && seg_kind != SegmentKind::RxCode {
+        if file_backed_count == 0 && seg_file_start != 0 {
             seg_file_end = seg_file_start;
+        }
+        // If RELRO chunks exist in `RwData` with zero post-RELRO chunks, pad `RwData` `memsz`/`filesz`
+        // to the max-page RELRO boundary so `PT_GNU_RELRO` covers the full page!
+        if seg_kind == SegmentKind::RwData && has_relro_chunks && first_post_relro_vma.is_none() {
+            let aligned_relro_end = align_up(last_relro_end_vma, relro_align);
+            seg_vma_end = seg_vma_end.max(aligned_relro_end);
+            seg_file_end = seg_file_end.max(seg_file_start + (aligned_relro_end - seg_vma_start));
         }
 
         let filesz = seg_file_end - seg_file_start;
@@ -794,15 +2540,128 @@ pub fn build_layout(
         });
     }
 
-    // 4. Populate VMA lookup tables for sections, merged string pool, `.got`, and `CommonDef`s.
+    // Populate `PT_GNU_RELRO` bounds if active.
+    let relro_segment = if has_relro_chunks && let Some((rw_foff, rw_vma)) = rw_seg_bounds {
+        let relro_end_vma =
+            first_post_relro_vma.unwrap_or_else(|| align_up(last_relro_end_vma, relro_align));
+        let relro_sz = relro_end_vma.saturating_sub(rw_vma);
+        let rw_filesz = segments
+            .iter()
+            .find(|s| s.kind == SegmentKind::RwData)
+            .map(|s| s.filesz)
+            .unwrap_or(relro_sz);
+        Some(RelroSegmentPlan {
+            file_offset: rw_foff,
+            vaddr: rw_vma,
+            filesz: relro_sz.min(rw_filesz),
+            memsz: relro_sz,
+        })
+    } else {
+        None
+    };
+
+    // Lay out `.tdata` + contiguous `.tbss` (`PT_TLS`) via `exclusive_scan_align`!
     let n_secs = store.secs.len();
     let mut sec_vma = vec![0u64; n_secs];
     let mut sec_out_shndx = vec![0u16; n_secs];
+    let mut sec_tls_offset = vec![0u64; n_secs];
+
+    let tls_segment = if has_tls {
+        let (rw_foff, rw_vma) = rw_seg_bounds.unwrap_or((cur_file_end, cur_vma_end));
+        let tdata_os_pos = output_sections.iter().position(|os| os.name == ".tdata");
+        let (tls_file_off, tls_vaddr, tdata_filesz) = if let Some(pos) = tdata_os_pos {
+            let os = &output_sections[pos];
+            (os.file_offset, os.vma, os.size)
+        } else {
+            let tv = align_up(rw_vma, max_tls_align);
+            let tf = rw_foff + (tv - rw_vma);
+            (tf, tv, 0u64)
+        };
+
+        let mut tls_memsz = tdata_filesz;
+        if !tbss_sec_ids.is_empty() {
+            let tbss_affines: Vec<AlignAffine> = tbss_sec_ids
+                .iter()
+                .map(|&sid| {
+                    AlignAffine::from_section(
+                        icf.effective_align[sid as usize].max(1),
+                        store.secs.sh_size[sid as usize],
+                    )
+                })
+                .collect();
+            let (tbss_prefixes, tbss_total) = exclusive_scan_align(&tbss_affines);
+            tls_memsz = tbss_total.apply(tdata_filesz);
+
+            let first_sid = tbss_sec_ids[0] as usize;
+            let first_off = align_up(
+                tbss_prefixes[0].apply(tdata_filesz),
+                icf.effective_align[first_sid].max(1),
+            );
+            let max_tbss_align = tbss_sec_ids
+                .iter()
+                .map(|&sid| icf.effective_align[sid as usize].max(1))
+                .max()
+                .unwrap_or(1);
+
+            // Insert `.tbss` `OutputSection` right after `.tdata` (or at front of `RwData` metadata).
+            let tbss_out_idx = output_sections.len();
+            output_sections.push(OutputSection {
+                name: ".tbss".to_string(),
+                sh_type: SHT_NOBITS,
+                sh_flags: SHF_ALLOC | SHF_WRITE | SHF_TLS,
+                vma: tls_vaddr + first_off,
+                file_offset: tls_file_off + tdata_filesz,
+                size: tls_memsz.saturating_sub(first_off),
+                addralign: max_tbss_align,
+                entsize: 0,
+                seg_kind: SegmentKind::RwData,
+            });
+            let tbss_elf_shndx = (tbss_out_idx + 1) as u16;
+
+            for (i, &sid) in tbss_sec_ids.iter().enumerate() {
+                let si = sid as usize;
+                let al = icf.effective_align[si].max(1);
+                let toff = align_up(tbss_prefixes[i].apply(tdata_filesz), al);
+                sec_tls_offset[si] = toff;
+                sec_vma[si] = tls_vaddr + toff;
+                sec_out_shndx[si] = tbss_elf_shndx;
+            }
+        }
+
+        Some(TlsSegmentPlan {
+            file_offset: tls_file_off,
+            vaddr: tls_vaddr,
+            filesz: tdata_filesz,
+            memsz: tls_memsz,
+            align: max_tls_align,
+        })
+    } else {
+        None
+    };
+
+    // Populate VMA & section index tables from `placed_chunks`.
     let mut merged_str_vma = 0u64;
     let mut merged_str_out_shndx = 0u16;
     let mut got_vma = 0u64;
     let mut got_out_shndx = 0u16;
+    let mut got_plt_vma = 0u64;
+    let mut got_plt_out_shndx = 0u16;
+    let mut plt_vma = 0u64;
+    let mut plt_out_shndx = 0u16;
+    let mut dynamic_vma = 0u64;
+    let mut gnu_hash_vma = 0u64;
+    let mut dynsym_vma = 0u64;
+    let mut dynsym_out_shndx = 0u16;
+    let mut dynstr_vma = 0u64;
+    let mut dynstr_out_shndx = 0u16;
+    let mut rela_dyn_vma = 0u64;
+    let mut rela_plt_vma = 0u64;
+    let mut interp_bounds = None;
+    let mut dynamic_bounds = None;
     let mut common_vma: HashMap<u32, (u64, u16)> = HashMap::new();
+    let mut copy_slot_vma = vec![0u64; dyn_plan.copy_slots.len()];
+    let mut copy_slot_shndx = vec![SHN_UNDEF; dyn_plan.copy_slots.len()];
+    let tls_base_vma = tls_segment.as_ref().map(|t| t.vaddr).unwrap_or(0);
 
     for pc in &placed_chunks {
         let elf_shndx = (pc.out_sec_idx + 1) as u16;
@@ -811,6 +2670,12 @@ pub fn build_layout(
                 sec_vma[sid as usize] = pc.vma;
                 sec_out_shndx[sid as usize] = elf_shndx;
             }
+            ChunkPayload::TDataSec(sid) => {
+                sec_vma[sid as usize] = pc.vma;
+                sec_out_shndx[sid as usize] = elf_shndx;
+                sec_tls_offset[sid as usize] = pc.vma.saturating_sub(tls_base_vma);
+            }
+            ChunkPayload::VeneerIsland { .. } => {}
             ChunkPayload::MergedStrings => {
                 merged_str_vma = pc.vma;
                 merged_str_out_shndx = elf_shndx;
@@ -819,8 +2684,38 @@ pub fn build_layout(
                 got_vma = pc.vma;
                 got_out_shndx = elf_shndx;
             }
+            ChunkPayload::GotPlt => {
+                got_plt_vma = pc.vma;
+                got_plt_out_shndx = elf_shndx;
+            }
+            ChunkPayload::Plt => {
+                plt_vma = pc.vma;
+                plt_out_shndx = elf_shndx;
+            }
+            ChunkPayload::Dynamic => {
+                dynamic_vma = pc.vma;
+                dynamic_bounds = Some((pc.file_offset, pc.vma, pc.size));
+            }
+            ChunkPayload::Interp => {
+                interp_bounds = Some((pc.file_offset, pc.vma, pc.size));
+            }
+            ChunkPayload::GnuHash => gnu_hash_vma = pc.vma,
+            ChunkPayload::DynSym => {
+                dynsym_vma = pc.vma;
+                dynsym_out_shndx = elf_shndx;
+            }
+            ChunkPayload::DynStr => {
+                dynstr_vma = pc.vma;
+                dynstr_out_shndx = elf_shndx;
+            }
+            ChunkPayload::RelaDyn => rela_dyn_vma = pc.vma,
+            ChunkPayload::RelaPlt => rela_plt_vma = pc.vma,
             ChunkPayload::CommonSym(g_idx) => {
                 common_vma.insert(g_idx, (pc.vma, elf_shndx));
+            }
+            ChunkPayload::CopyRel(slot_idx) => {
+                copy_slot_vma[slot_idx as usize] = pc.vma;
+                copy_slot_shndx[slot_idx as usize] = elf_shndx;
             }
         }
     }
@@ -854,22 +2749,37 @@ pub fn build_layout(
         .find(|s| s.kind == SegmentKind::RwData)
         .map(|s| s.vaddr + s.filesz)
         .unwrap_or(cur_vma_end);
+    let data_bounds = find_sec_bounds(".data");
     let bss_bounds = find_sec_bounds(".bss");
+    let preinit_arr_bounds = find_sec_bounds(".preinit_array");
     let init_arr_bounds = find_sec_bounds(".init_array");
     let fini_arr_bounds = find_sec_bounds(".fini_array");
     let fatbin_bounds = find_sec_bounds(".nv_fatbin");
+    let eff_got_sym_vma = if got_plt_vma != 0 {
+        got_plt_vma
+    } else {
+        got_vma
+    };
 
-    // 5. Assign final VMAs for all global symbols.
+    // Assign final VMAs & TLS offsets for all global symbols.
     let n_gsyms = global_syms.entries.len();
     let mut global_sym_vma = vec![0u64; n_gsyms];
     let mut global_sym_shndx = vec![SHN_UNDEF; n_gsyms];
+    let mut global_sym_tls_offset = vec![None; n_gsyms];
 
     for (g_idx, entry) in global_syms.entries.iter().enumerate() {
         match entry.resolution {
             SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                 if let Some(sid) = def.sec_id {
                     let si = sid as usize;
-                    if merged_strings.is_merged_sec[si] {
+                    if (store.secs.sh_flags[si] & SHF_TLS) != 0 || def.st_type == STT_TLS {
+                        if gc.live_secs[si] {
+                            let toff = sec_tls_offset[si] + def.value;
+                            global_sym_tls_offset[g_idx] = Some(toff);
+                            global_sym_vma[g_idx] = sec_vma[si] + def.value;
+                            global_sym_shndx[g_idx] = sec_out_shndx[si];
+                        }
+                    } else if merged_strings.is_merged_sec[si] {
                         let poff = merged_strings.lookup_sec_offset(sid, def.value);
                         global_sym_vma[g_idx] = merged_str_vma + poff;
                         global_sym_shndx[g_idx] = merged_str_out_shndx;
@@ -888,13 +2798,35 @@ pub fn build_layout(
                     global_sym_shndx[g_idx] = shndx;
                 }
             }
+            // (A linker-defined name such as `_end` keeps its synthesized value below even when
+            // some DSO happens to export the same name.)
+            SymResolution::SharedDef(_) if !is_linker_defined_symbol(&entry.name) => {
+                if let Some(&slot_idx) = dyn_plan.gsym_to_copy_slot.get(&(g_idx as u32)) {
+                    // COPY-relocated data object: the executable's `.bss` slot is its address.
+                    global_sym_vma[g_idx] = copy_slot_vma[slot_idx as usize];
+                    global_sym_shndx[g_idx] = copy_slot_shndx[slot_idx as usize];
+                } else {
+                    // PLT slot VMA of an imported function in non-PIC `DynamicExec`: what every
+                    // direct (non-GOT) reference resolves to (see `canonical_plt_gsyms`).
+                    if output_kind == OutputKind::DynamicExec
+                        && let Some(&plt_idx) = dyn_plan.gsym_to_plt.get(&(g_idx as u32))
+                    {
+                        global_sym_vma[g_idx] = plt_slot_vma(arch, plt_vma, plt_idx);
+                    }
+                    global_sym_shndx[g_idx] = SHN_UNDEF;
+                }
+            }
             _ => {
                 if let Some(synth_vma) = resolve_linker_defined_symbol(
                     &entry.name,
-                    got_vma,
+                    base_addr,
+                    eff_got_sym_vma,
+                    dynamic_vma,
                     rw_file_end_vma,
                     cur_vma_end,
+                    data_bounds,
                     bss_bounds,
+                    preinit_arr_bounds,
                     init_arr_bounds,
                     fini_arr_bounds,
                     fatbin_bounds,
@@ -909,9 +2841,10 @@ pub fn build_layout(
         }
     }
 
-    // 6. Precompute final VMA for every `InputSymbolTable` entry across active objects.
+    // Precompute final VMA & TLS offset for every `InputSymbolTable` entry across active objects.
     let n_isyms = store.syms.len();
     let mut input_sym_vma = vec![0u64; n_isyms];
+    let mut input_sym_tls_offset = vec![None; n_isyms];
     for obj_id in 0..store.objs.len() {
         if !store.objs.active[obj_id] {
             continue;
@@ -922,7 +2855,19 @@ pub fn build_layout(
             if store.syms.st_bind[si] == STB_LOCAL {
                 if let Some(sid) = store.syms.sec_id[si] {
                     let seci = sid as usize;
-                    if merged_strings.is_merged_sec[seci] {
+                    if (store.secs.sh_flags[seci] & SHF_TLS) != 0
+                        || store.syms.st_type[si] == STT_TLS
+                    {
+                        if gc.live_secs[seci] {
+                            let off_in_sec = if store.syms.st_type[si] == STT_SECTION {
+                                0
+                            } else {
+                                store.syms.st_value[si]
+                            };
+                            input_sym_tls_offset[si] = Some(sec_tls_offset[seci] + off_in_sec);
+                            input_sym_vma[si] = sec_vma[seci] + off_in_sec;
+                        }
+                    } else if merged_strings.is_merged_sec[seci] {
                         let poff = if store.syms.st_type[si] == STT_SECTION {
                             0
                         } else {
@@ -939,12 +2884,22 @@ pub fn build_layout(
                 let sname = store.syms.name[si].as_str();
                 if let Some(&g_idx) = global_syms.by_name.get(sname) {
                     input_sym_vma[si] = global_sym_vma[g_idx];
+                    input_sym_tls_offset[si] = global_sym_tls_offset[g_idx];
                 }
             }
         }
     }
 
-    let entry_vma = if entry_symbol.is_empty() {
+    let entry_vma = if output_kind == OutputKind::SharedLib {
+        if !entry_symbol.is_empty()
+            && entry_symbol != "_start"
+            && let Some(&g_idx) = global_syms.by_name.get(entry_symbol)
+        {
+            global_sym_vma[g_idx]
+        } else {
+            0
+        }
+    } else if entry_symbol.is_empty() {
         output_sections
             .iter()
             .find(|os| os.name == ".text")
@@ -957,35 +2912,69 @@ pub fn build_layout(
 
     Ok(LinkLayout {
         arch,
+        output_kind,
         base_addr,
         entry_vma,
         phnum,
         segments,
+        tls_segment,
+        relro_segment,
+        interp_bounds,
+        dynamic_bounds,
         output_sections,
         placed_chunks,
         sec_vma,
         sec_out_shndx,
+        sec_tls_offset,
         merged_str_vma,
         merged_str_out_shndx,
         got_vma,
         got_out_shndx,
-        got_entries,
-        got_map,
+        got_plt_vma,
+        got_plt_out_shndx,
+        plt_vma,
+        plt_out_shndx,
+        dynamic_vma,
+        gnu_hash_vma,
+        dynsym_vma,
+        dynsym_out_shndx,
+        dynstr_vma,
+        dynstr_out_shndx,
+        rela_dyn_vma,
+        rela_plt_vma,
+        got_entries: got_entries.to_vec(),
+        got_map: got_map.clone(),
+        dyn_plan: dyn_plan.clone(),
+        copy_slot_vma,
+        copy_slot_shndx,
+        reloc_veneer_vma: HashMap::new(),
+        veneers_inserted: 0,
         global_sym_vma,
         global_sym_shndx,
+        global_sym_tls_offset,
         input_sym_vma,
+        input_sym_tls_offset,
         payload_file_end: cur_file_end,
     })
 }
 
-fn is_linker_defined_symbol(name: &str) -> bool {
+pub fn is_linker_defined_symbol(name: &str) -> bool {
     matches!(
         name,
         "_GLOBAL_OFFSET_TABLE_"
+            | "_DYNAMIC"
+            | "__dso_handle"
+            | "__ehdr_start"
+            | "__executable_start"
+            | "__data_start"
+            | "data_start"
+            | "__TMC_END__"
             | "__bss_start"
             | "_edata"
             | "_end"
             | "end"
+            | "__preinit_array_start"
+            | "__preinit_array_end"
             | "__init_array_start"
             | "__init_array_end"
             | "__fini_array_start"
@@ -998,19 +2987,33 @@ fn is_linker_defined_symbol(name: &str) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn resolve_linker_defined_symbol(
     name: &str,
+    base_addr: u64,
     got_vma: u64,
+    dynamic_vma: u64,
     rw_file_end_vma: u64,
     end_vma: u64,
+    data: Option<(u64, u64, u16)>,
     bss: Option<(u64, u64, u16)>,
+    preinit_arr: Option<(u64, u64, u16)>,
     init_arr: Option<(u64, u64, u16)>,
     fini_arr: Option<(u64, u64, u16)>,
     fatbin: Option<(u64, u64, u16)>,
 ) -> Option<u64> {
     match name {
         "_GLOBAL_OFFSET_TABLE_" => Some(got_vma),
+        "_DYNAMIC" => Some(dynamic_vma),
+        "__dso_handle" => Some(
+            data.map(|d| d.0)
+                .or_else(|| (dynamic_vma != 0).then_some(dynamic_vma))
+                .unwrap_or(base_addr),
+        ),
+        "__ehdr_start" | "__executable_start" => Some(base_addr),
+        "__data_start" | "data_start" => Some(data.map(|d| d.0).unwrap_or(rw_file_end_vma)),
+        "__TMC_END__" | "_edata" => Some(rw_file_end_vma),
         "__bss_start" => Some(bss.map(|b| b.0).unwrap_or(rw_file_end_vma)),
-        "_edata" => Some(rw_file_end_vma),
         "_end" | "end" => Some(bss.map(|b| b.1).unwrap_or(end_vma)),
+        "__preinit_array_start" => Some(preinit_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
+        "__preinit_array_end" => Some(preinit_arr.map(|b| b.1).unwrap_or(rw_file_end_vma)),
         "__init_array_start" => Some(init_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
         "__init_array_end" => Some(init_arr.map(|b| b.1).unwrap_or(rw_file_end_vma)),
         "__fini_array_start" => Some(fini_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
