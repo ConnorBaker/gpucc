@@ -20,6 +20,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod demangle;
 pub mod dynlink;
 pub mod elf;
 pub mod emit;
@@ -29,7 +30,9 @@ pub mod layout;
 pub mod mmap_io;
 pub mod reloc;
 pub mod sym_resolve;
+pub mod version_script;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -42,6 +45,10 @@ pub use layout::{exclusive_scan_align, AlignAffine, LayoutOptions};
 pub use mmap_io::{MappedBytes, SealedMemfd, MMAP_MIN_FILE_SIZE, REQUIRED_IMMUTABLE_SEALS};
 pub use sym_resolve::{
     segmented_reduce_candidates, DefInfo, SharedDefInfo, SymCandidate, SymResolution,
+};
+pub use version_script::{
+    elf_hash, glob_match, parse_retain_symbols_file, split_versioned_name, DynamicList,
+    VersionNode, VersionPattern, VersionScript, VersionVerdict,
 };
 
 pub const DEFAULT_BASE_ADDR: u64 = 0x0040_0000;
@@ -67,6 +74,48 @@ pub struct LinkerConfig {
     /// `-z now`: bind every PLT import at load time (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`)
     /// and keep `.got.plt` inside `PT_GNU_RELRO`. Default (`-z lazy`): `false`.
     pub bind_now: bool,
+    /// `--version-script`: which defined symbols a dynamic output exports (`local:` patterns
+    /// hide the rest) and, for named nodes, their `.gnu.version` / `.gnu.version_d` versions.
+    pub version_script: Option<VersionScript>,
+    /// `--dynamic-list`: in a `-shared` output only the listed symbols stay preemptible; every
+    /// other reference from inside the library binds directly to the library's own definition.
+    pub dynamic_list: Option<DynamicList>,
+    /// `--retain-symbols-file`: the only symbol names kept in `.symtab`.
+    pub retain_symbols: Option<HashSet<String>>,
+    /// Relax canonical General-Dynamic / Local-Dynamic `__tls_get_addr` sequences in
+    /// executables to Local-Exec / Initial-Exec (default). `false` (`--no-tls-optimize`) keeps
+    /// their `.got` `tls_index` pairs and calls. TLS descriptor sequences are always relaxed
+    /// in executables.
+    pub tls_optimize: bool,
+}
+
+impl LinkerConfig {
+    fn read_option_file(path: &Path) -> Result<Vec<u8>, LinkError> {
+        fs::read(path).map_err(|e| LinkError::Io(path.to_string_lossy().into_owned(), e))
+    }
+
+    /// Load and parse a `--version-script` file.
+    pub fn load_version_script(&mut self, path: impl AsRef<Path>) -> Result<(), LinkError> {
+        let path = path.as_ref();
+        let bytes = Self::read_option_file(path)?;
+        self.version_script = Some(VersionScript::parse(&path.to_string_lossy(), &bytes)?);
+        Ok(())
+    }
+
+    /// Load and parse a `--dynamic-list` file.
+    pub fn load_dynamic_list(&mut self, path: impl AsRef<Path>) -> Result<(), LinkError> {
+        let path = path.as_ref();
+        let bytes = Self::read_option_file(path)?;
+        self.dynamic_list = Some(DynamicList::parse(&path.to_string_lossy(), &bytes)?);
+        Ok(())
+    }
+
+    /// Load a `--retain-symbols-file` (whitespace-separated symbol names).
+    pub fn load_retain_symbols_file(&mut self, path: impl AsRef<Path>) -> Result<(), LinkError> {
+        let bytes = Self::read_option_file(path.as_ref())?;
+        self.retain_symbols = Some(parse_retain_symbols_file(&bytes));
+        Ok(())
+    }
 }
 
 impl Default for LinkerConfig {
@@ -87,6 +136,10 @@ impl Default for LinkerConfig {
             veneer_range_bytes: DEFAULT_VENEER_RANGE_BYTES,
             fatbin_after_bss: false,
             bind_now: false,
+            version_script: None,
+            dynamic_list: None,
+            retain_symbols: None,
+            tls_optimize: true,
         }
     }
 }
@@ -133,6 +186,17 @@ pub fn link_input_specs(
     config: &LinkerConfig,
     allow_shared_inputs: bool,
 ) -> Result<LinkOutput, LinkError> {
+    link_input_specs_named(specs, config, allow_shared_inputs, None)
+}
+
+/// [`link_input_specs`] with the output file name, which names the `VER_FLG_BASE` version
+/// definition of a versioned output that has no `-soname`.
+pub fn link_input_specs_named(
+    specs: &[InputSpec],
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+    output_name: Option<&str>,
+) -> Result<LinkOutput, LinkError> {
     let t0 = Instant::now();
     let ingest_opts = IngestOptions {
         default_as_needed: config.as_needed,
@@ -156,10 +220,19 @@ pub fn link_input_specs(
 
     let demand_entry = eff_output_kind != OutputKind::SharedLib
         || (!config.entry_symbol.is_empty() && config.entry_symbol != DEFAULT_ENTRY_SYMBOL);
-    let global_syms = sym_resolve::resolve_symbols_with_options(
+    let mut global_syms = sym_resolve::resolve_symbols_with_options(
         &mut store,
         &config.entry_symbol,
         demand_entry,
+    )?;
+    // `--version-script` `local:` patterns demote symbols to hidden before `--gc-sections`
+    // picks its export roots and before any PLT / GOT / dynamic-relocation decision.
+    let sym_export = version_script::apply_export_control(
+        &store,
+        &mut global_syms,
+        config.version_script.as_ref(),
+        config.dynamic_list.as_ref(),
+        eff_output_kind,
     )?;
     let t2 = Instant::now();
 
@@ -197,6 +270,10 @@ pub fn link_input_specs(
         veneer_range_bytes: config.veneer_range_bytes,
         fatbin_after_bss: config.fatbin_after_bss,
         bind_now: config.bind_now,
+        sym_export,
+        base_version_name: output_name.unwrap_or("a.out").to_string(),
+        retain_symbols: config.retain_symbols.clone(),
+        tls_optimize: config.tls_optimize,
     };
     let layout = layout::build_layout(
         &store,
@@ -291,7 +368,19 @@ pub fn link_files(
     config: &LinkerConfig,
 ) -> Result<LinkStats, LinkError> {
     let mapped_inputs = ingest::map_inputs_parallel(input_paths)?;
-    let linked = link_mapped_inputs(&mapped_inputs, config)?;
+    let specs: Vec<InputSpec> = mapped_inputs
+        .into_iter()
+        .map(|input| InputSpec {
+            input,
+            as_needed: None,
+        })
+        .collect();
+    let linked = link_input_specs_named(
+        &specs,
+        config,
+        true,
+        output_file_name(out_path.as_ref()).as_deref(),
+    )?;
     write_linked_output(out_path.as_ref(), &linked.bytes)?;
     Ok(linked.stats)
 }
@@ -313,9 +402,20 @@ pub fn link_file_specs(
             as_needed: *as_needed,
         })
         .collect();
-    let linked = link_input_specs(&specs, config, allow_shared_inputs)?;
+    let linked = link_input_specs_named(
+        &specs,
+        config,
+        allow_shared_inputs,
+        output_file_name(out_path.as_ref()).as_deref(),
+    )?;
     write_linked_output(out_path.as_ref(), &linked.bytes)?;
     Ok(linked.stats)
+}
+
+fn output_file_name(out_path: &Path) -> Option<String> {
+    out_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
 }
 
 fn write_linked_output(out_ref: &Path, bytes: &[u8]) -> Result<(), LinkError> {

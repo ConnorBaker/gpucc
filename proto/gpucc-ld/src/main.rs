@@ -34,6 +34,11 @@ fn print_usage() {
          \x20 --veneer-range <bytes>    AArch64 CALL26/JUMP26 veneer threshold (default: 0x8000000 = 128 MiB)\n\
          \x20 --fatbin-after-bss        Force post-.bss high-VMA PT_LOAD placement for .nv_fatbin\n\
          \x20 -z now / -z lazy          Bind PLT imports at load time (DT_BIND_NOW, .got.plt in RELRO) or lazily (default)\n\
+         \x20 --version-script=<file>   GNU ld version script: export control (global:/local:) and symbol versions\n\
+         \x20 --dynamic-list=<file>     In -shared, keep only the listed symbols preemptible\n\
+         \x20 --retain-symbols-file=<f> Keep only the listed symbols in .symtab\n\
+         \x20 --no-tls-optimize         Keep __tls_get_addr General/Local-Dynamic sequences in executables\n\
+         \x20 --tls-optimize            Relax them to Local-Exec / Initial-Exec (default)\n\
          \x20 --base-addr <hex>         Base virtual address for ET_EXEC (default: 0x400000)\n\
          \x20 --stats                   Print per-stage parallel linker statistics\n\
          \x20 -h, --help                Show this help message"
@@ -56,6 +61,32 @@ fn apply_z_keyword(config: &mut LinkerConfig, keyword: &str) {
         "lazy" => config.bind_now = false,
         _ => {}
     }
+}
+
+/// Options taking a symbol-control file, as `--opt=<file>` or `--opt <file>`.
+const SYMBOL_FILE_OPTIONS: [&str; 6] = [
+    "--version-script",
+    "-version-script",
+    "--dynamic-list",
+    "-dynamic-list",
+    "--retain-symbols-file",
+    "-retain-symbols-file",
+];
+
+fn apply_symbol_file_option(
+    config: &mut LinkerConfig,
+    option: &str,
+    path: &str,
+) -> Result<(), String> {
+    if path.is_empty() {
+        return Err(format!("{option} requires a file path"));
+    }
+    match option.trim_start_matches('-') {
+        "version-script" => config.load_version_script(path),
+        "dynamic-list" => config.load_dynamic_list(path),
+        _ => config.load_retain_symbols_file(path),
+    }
+    .map_err(|e| e.to_string())
 }
 
 fn run() -> Result<(), String> {
@@ -175,6 +206,8 @@ fn run() -> Result<(), String> {
             "--no-merge-strings" => config.merge_strings = false,
             "--fatbin-after-bss" => config.fatbin_after_bss = true,
             "--stats" => print_stats = true,
+            "--tls-optimize" => config.tls_optimize = true,
+            "--no-tls-optimize" => config.tls_optimize = false,
             "--base-addr" => {
                 i += 1;
                 if i >= args.len() {
@@ -202,6 +235,14 @@ fn run() -> Result<(), String> {
                     return Err(format!("{arg} requires an argument"));
                 }
                 apply_z_keyword(&mut config, &args[i]);
+            }
+            "--version-script" | "-version-script" | "--dynamic-list" | "-dynamic-list"
+            | "--retain-symbols-file" | "-retain-symbols-file" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires a file path"));
+                }
+                apply_symbol_file_option(&mut config, arg, &args[i])?;
             }
             "-m" => {
                 i += 1;
@@ -251,6 +292,13 @@ fn run() -> Result<(), String> {
             }
             _ if arg.starts_with("--base-addr=") => {
                 config.base_addr = parse_u64(&arg["--base-addr=".len()..])?;
+            }
+            _ if SYMBOL_FILE_OPTIONS
+                .iter()
+                .any(|opt| arg.strip_prefix(opt).is_some_and(|rest| rest.starts_with('='))) =>
+            {
+                let (opt, path) = arg.split_once('=').unwrap_or((arg, ""));
+                apply_symbol_file_option(&mut config, opt, path)?;
             }
             _ if arg.starts_with("-z") => apply_z_keyword(&mut config, &arg[2..]),
             _ if arg.starts_with("--hash-style=")

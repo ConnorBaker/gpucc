@@ -132,8 +132,13 @@ pub const DT_FINI_ARRAYSZ: u64 = 28;
 pub const DT_RUNPATH: u64 = 29;
 pub const DT_FLAGS: u64 = 30;
 pub const DT_GNU_HASH: u64 = 0x6fff_fef5;
+pub const DT_VERSYM: u64 = 0x6fff_fff0;
 pub const DT_RELACOUNT: u64 = 0x6fff_fff9;
 pub const DT_FLAGS_1: u64 = 0x6fff_fffb;
+pub const DT_VERDEF: u64 = 0x6fff_fffc;
+pub const DT_VERDEFNUM: u64 = 0x6fff_fffd;
+pub const DT_VERNEED: u64 = 0x6fff_fffe;
+pub const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
 
 pub const DF_BIND_NOW: u64 = 0x8;
 pub const DF_STATIC_TLS: u64 = 0x10;
@@ -153,10 +158,18 @@ pub const R_X86_64_RELATIVE: u32 = 8;
 pub const R_X86_64_GOTPCREL: u32 = 9;
 pub const R_X86_64_32: u32 = 10;
 pub const R_X86_64_32S: u32 = 11;
+pub const R_X86_64_DTPMOD64: u32 = 16;
+pub const R_X86_64_DTPOFF64: u32 = 17;
 pub const R_X86_64_TPOFF64: u32 = 18;
+pub const R_X86_64_TLSGD: u32 = 19;
+pub const R_X86_64_TLSLD: u32 = 20;
+pub const R_X86_64_DTPOFF32: u32 = 21;
 pub const R_X86_64_GOTTPOFF: u32 = 22;
 pub const R_X86_64_TPOFF32: u32 = 23;
 pub const R_X86_64_PC64: u32 = 24;
+pub const R_X86_64_GOTPC32_TLSDESC: u32 = 34;
+pub const R_X86_64_TLSDESC_CALL: u32 = 35;
+pub const R_X86_64_TLSDESC: u32 = 36;
 pub const R_X86_64_GOTPCRELX: u32 = 41;
 pub const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
@@ -181,16 +194,25 @@ pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
 pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
 pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311;
 pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312;
+pub const R_AARCH64_TLSGD_ADR_PAGE21: u32 = 513;
+pub const R_AARCH64_TLSGD_ADD_LO12_NC: u32 = 514;
 pub const R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: u32 = 541;
 pub const R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: u32 = 542;
 pub const R_AARCH64_TLSLE_ADD_TPREL_HI12: u32 = 549;
 pub const R_AARCH64_TLSLE_ADD_TPREL_LO12: u32 = 550;
 pub const R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: u32 = 551;
+pub const R_AARCH64_TLSDESC_ADR_PAGE21: u32 = 562;
+pub const R_AARCH64_TLSDESC_LD64_LO12: u32 = 563;
+pub const R_AARCH64_TLSDESC_ADD_LO12: u32 = 564;
+pub const R_AARCH64_TLSDESC_CALL: u32 = 569;
 pub const R_AARCH64_COPY: u32 = 1024;
 pub const R_AARCH64_GLOB_DAT: u32 = 1025;
 pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
 pub const R_AARCH64_RELATIVE: u32 = 1027;
+pub const R_AARCH64_TLS_DTPMOD: u32 = 1028;
+pub const R_AARCH64_TLS_DTPREL: u32 = 1029;
 pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
+pub const R_AARCH64_TLSDESC: u32 = 1031;
 
 // ============================================================
 // Target Architecture
@@ -352,6 +374,13 @@ pub enum LinkError {
         symbol: String,
         detail: String,
     },
+    /// A `-shared` input defines `symbol@version` / `symbol@@version` (`.symver`), but no
+    /// `--version-script` node is named `version`.
+    UndefinedVersion {
+        object: String,
+        symbol: String,
+        version: String,
+    },
 }
 
 impl fmt::Display for LinkError {
@@ -431,6 +460,15 @@ impl fmt::Display for LinkError {
                 f,
                 "relocation type {r_type} in {object}({section}+0x{offset:x}) cannot reference \
                  shared-library symbol '{symbol}': {detail}; recompile with -fPIC"
+            ),
+            LinkError::UndefinedVersion {
+                object,
+                symbol,
+                version,
+            } => write!(
+                f,
+                "{object}: version node not found for symbol {symbol}@{version} (define \
+                 '{version}' in the --version-script)"
             ),
         }
     }

@@ -10,6 +10,7 @@ use std::thread;
 
 use crate::elf::*;
 use crate::ingest::{worker_count, ColumnarStore};
+use crate::version_script::split_versioned_name;
 
 /// Deterministic total-ordered definition descriptor (`obj_id` leads for tie-breaking).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -282,6 +283,45 @@ pub fn deduplicate_active_comdats(store: &mut ColumnarStore) -> usize {
     discarded_groups
 }
 
+/// Bind explicitly versioned references to this link's own default-version definitions: once
+/// an active object defines `foo@@VER` (stored under the name `foo`), an undefined `foo@VER`
+/// in any active object means that very definition, so the reference is renamed to `foo`.
+/// (A reference to a non-default `foo@VER` definition, or to a shared library's `foo@VER`,
+/// already matches by its qualified name.)
+fn bind_refs_to_default_versions(store: &mut ColumnarStore) {
+    let defaults: HashSet<(String, String)> = store
+        .sym_versions
+        .iter()
+        .filter(|&(&sym_id, ver)| {
+            ver.is_default && store.objs.active[store.syms.obj_id[sym_id as usize] as usize]
+        })
+        .map(|(&sym_id, ver)| (store.syms.name[sym_id as usize].clone(), ver.version.clone()))
+        .collect();
+    if defaults.is_empty() {
+        return;
+    }
+    for obj_id in 0..store.objs.len() {
+        if !store.objs.active[obj_id] {
+            continue;
+        }
+        let (sym_start, sym_end) = store.objs.sym_range[obj_id];
+        for sym_id in sym_start..sym_end {
+            let si = sym_id as usize;
+            if store.syms.st_shndx[si] != SHN_UNDEF || store.syms.st_bind[si] == STB_LOCAL {
+                continue;
+            }
+            let Some((base, version, _)) = split_versioned_name(&store.syms.name[si]) else {
+                continue;
+            };
+            if defaults.contains(&(base.to_string(), version.to_string())) {
+                let base = base.to_string();
+                store.syms.name_hash_128[si] = hash128_bytes(base.as_bytes());
+                store.syms.name[si] = base;
+            }
+        }
+    }
+}
+
 /// Candidate row for `(name_hash_128, sym_name, candidate)` segmented reduction.
 #[derive(Clone)]
 pub struct SymCandidate<'a> {
@@ -397,6 +437,7 @@ pub fn resolve_symbols_with_options(
     let (entries, discarded_comdat_groups) = loop {
         archive_rounds += 1;
         let discarded_comdats = deduplicate_active_comdats(store);
+        bind_refs_to_default_versions(store);
 
         // Mark which `sym_id`s are actually referenced by at least one relocation in an active,
         // non-COMDAT-discarded, allocatable (`SHF_ALLOC`) section (`kklemon/gpucc` Issue #11 +

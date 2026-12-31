@@ -10,12 +10,13 @@ use crate::elf::*;
 use crate::gc_icf::{is_unwind_metadata_section, GcResult, MergedStringPool};
 use crate::ingest::{worker_count, ColumnarStore};
 use crate::layout::{
-    compute_static_tls_tprel, decompose_got_addend, is_linker_defined_symbol, ChunkPayload,
+    compute_static_tls_tprel, decompose_got_addend, ChunkPayload,
     DynRelaPlan, DynTagKind, GotKey, LinkLayout, PlacedChunk, VeneerTarget,
 };
 use crate::reloc::{
-    apply_relocation, reloc_is_plt_branch, reloc_is_tls_got_ie, reloc_is_tls_le,
-    reloc_needs_got_slot, RelocContext,
+    apply_relocation, relax_aarch64_tlsdesc_to_le, relax_aarch64_tlsgd, relax_x86_64_tls,
+    reloc_is_plt_branch, reloc_is_tls_got_ie, reloc_is_tls_le, reloc_needs_got_slot,
+    reloc_tls_dyn_kind, RelocContext, TlsDynKind, TlsRelax,
 };
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 
@@ -67,6 +68,14 @@ pub fn emit_executable(
         st_size: 0,
     });
 
+    // `--retain-symbols-file`: keep only the listed names in `.symtab` (never affects `.dynsym`).
+    let retained = |name: &str| -> bool {
+        layout
+            .retain_symbols
+            .as_ref()
+            .is_none_or(|keep| keep.contains(name))
+    };
+
     // Emit live `STB_LOCAL` symbols first (required by ELF `sh_info` partitioning).
     for obj_id in 0..store.objs.len() {
         if !store.objs.active[obj_id] {
@@ -83,7 +92,11 @@ pub fn emit_executable(
                 continue;
             }
             let name = store.syms.name[si].as_str();
-            if name.is_empty() || name.starts_with("$x") || name.starts_with("$d") {
+            if name.is_empty()
+                || name.starts_with("$x")
+                || name.starts_with("$d")
+                || !retained(name)
+            {
                 continue;
             }
             if let Some(sid) = store.syms.sec_id[si] {
@@ -113,36 +126,56 @@ pub fn emit_executable(
             }
         }
     }
-    let symtab_first_global = out_syms.len() as u32;
-
-    // Emit live defined `STB_GLOBAL` / `STB_WEAK` symbols.
-    for (g_idx, entry) in global_syms.entries.iter().enumerate() {
-        let shndx = layout.global_sym_shndx[g_idx];
-        if shndx == SHN_UNDEF {
-            continue;
+    // Emit live defined global symbols: first the ones a `--version-script` `local:` pattern
+    // hides (demoted to `STB_LOCAL`; they keep the `STV_HIDDEN` visibility the export pass
+    // gave them, as `lld` lists them), then the `STB_GLOBAL` / `STB_WEAK` ones.
+    let is_force_local =
+        |g_idx: usize| layout.symtab_force_local.get(g_idx).copied().unwrap_or(false);
+    let mut symtab_first_global = out_syms.len() as u32;
+    for demote_pass in [true, false] {
+        for (g_idx, entry) in global_syms.entries.iter().enumerate() {
+            let shndx = layout.global_sym_shndx[g_idx];
+            if is_force_local(g_idx) != demote_pass
+                || shndx == SHN_UNDEF
+                || !retained(&entry.name)
+            {
+                continue;
+            }
+            let (bind, st_type, st_other, st_size) = match entry.resolution {
+                SymResolution::StrongDef(def) => {
+                    (STB_GLOBAL, def.st_type, def.st_other, def.size)
+                }
+                SymResolution::WeakDef(def) => (STB_WEAK, def.st_type, def.st_other, def.size),
+                SymResolution::CommonDef { max_size, .. } => {
+                    (STB_GLOBAL, STT_OBJECT, 0, max_size)
+                }
+                // Only a COPY-relocated DSO object is "defined" here (in its `.bss` slot).
+                SymResolution::SharedDef(sdef) => (sdef.st_bind, STT_OBJECT, 0, sdef.size),
+                _ => (STB_GLOBAL, STT_NOTYPE, 0, 0),
+            };
+            let bind = if demote_pass { STB_LOCAL } else { bind };
+            let st_value = if st_type == STT_TLS {
+                layout.global_sym_tls_offset[g_idx].unwrap_or(0)
+            } else {
+                layout.global_sym_vma[g_idx]
+            };
+            // A `.symver` default definition is listed as `name@@VERSION`.
+            let st_name = match layout.symtab_default_version.get(&(g_idx as u32)) {
+                Some(version) => strtab.push(&format!("{}@@{version}", entry.name)),
+                None => strtab.push(&entry.name),
+            };
+            out_syms.push(OutSym {
+                st_name,
+                st_info: (bind << 4) | (st_type & 0xf),
+                st_other,
+                st_shndx: shndx,
+                st_value,
+                st_size,
+            });
         }
-        let (bind, st_type, st_other, st_size) = match entry.resolution {
-            SymResolution::StrongDef(def) => (STB_GLOBAL, def.st_type, def.st_other, def.size),
-            SymResolution::WeakDef(def) => (STB_WEAK, def.st_type, def.st_other, def.size),
-            SymResolution::CommonDef { max_size, .. } => (STB_GLOBAL, STT_OBJECT, 0, max_size),
-            // Only a COPY-relocated DSO object is "defined" here (in its `.bss` slot).
-            SymResolution::SharedDef(sdef) => (sdef.st_bind, STT_OBJECT, 0, sdef.size),
-            _ => (STB_GLOBAL, STT_NOTYPE, 0, 0),
-        };
-        let st_value = if st_type == STT_TLS {
-            layout.global_sym_tls_offset[g_idx].unwrap_or(0)
-        } else {
-            layout.global_sym_vma[g_idx]
-        };
-        let st_name = strtab.push(&entry.name);
-        out_syms.push(OutSym {
-            st_name,
-            st_info: (bind << 4) | (st_type & 0xf),
-            st_other,
-            st_shndx: shndx,
-            st_value,
-            st_size,
-        });
+        if demote_pass {
+            symtab_first_global = out_syms.len() as u32;
+        }
     }
 
     // Build `.shstrtab` names for all output sections + `.symtab` + `.strtab` + `.shstrtab`.
@@ -351,7 +384,15 @@ pub fn emit_executable(
     for (i, os) in layout.output_sections.iter().enumerate() {
         let (sh_link, sh_info) = match os.name.as_str() {
             ".dynsym" => (layout.dynstr_out_shndx as u32, 1u32),
-            ".gnu.hash" | ".rela.dyn" => (layout.dynsym_out_shndx as u32, 0u32),
+            ".gnu.hash" | ".rela.dyn" | ".gnu.version" => (layout.dynsym_out_shndx as u32, 0u32),
+            ".gnu.version_d" => (
+                layout.dynstr_out_shndx as u32,
+                layout.dyn_plan.verdef_count,
+            ),
+            ".gnu.version_r" => (
+                layout.dynstr_out_shndx as u32,
+                layout.dyn_plan.verneed_count,
+            ),
             ".rela.plt" => (
                 layout.dynsym_out_shndx as u32,
                 layout.got_plt_out_shndx as u32,
@@ -527,21 +568,15 @@ fn compute_got_slot_static_value(
         GotKey::Global { gsym_idx, addend } => {
             let gi = gsym_idx as usize;
             let entry = &global_syms.entries[gi];
-            if layout.output_kind.is_dynamic() && !is_linker_defined_symbol(&entry.name) {
-                let preempt = match entry.resolution {
-                    SymResolution::SharedDef(_)
-                    | SymResolution::WeakUndefined { .. }
-                    | SymResolution::Undefined { .. }
-                    | SymResolution::LazyArchiveMember { .. } => true,
-                    SymResolution::StrongDef(d) | SymResolution::WeakDef(d) => {
-                        layout.output_kind == OutputKind::SharedLib && (d.st_other & 0x3) == STV_DEFAULT
-                    }
-                    SymResolution::CommonDef { .. } => layout.output_kind == OutputKind::SharedLib,
-                    _ => false,
-                };
-                if preempt {
-                    return Ok(0);
-                }
+            // A preemptible symbol's slot is filled at load time by its `GLOB_DAT` relocation.
+            if layout
+                .dyn_plan
+                .gsym_data_preemptible
+                .get(gi)
+                .copied()
+                .unwrap_or(false)
+            {
+                return Ok(0);
             }
             if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) = entry.resolution
                 && let Some(tsec) = def.sec_id
@@ -599,6 +634,238 @@ fn compute_got_slot_static_value(
                 })?;
             Ok(compute_static_tls_tprel(layout.arch, tls.memsz, tls.align, sym_off, addend) as u64)
         }
+        // TLS descriptors are written entirely by `ld.so` (`R_*_TLSDESC`, RELA addend).
+        GotKey::TlsDescGlobal { .. } | GotKey::TlsDescLocal { .. } => Ok(0),
+        // `tls_index.ti_module`: an executable is always TLS module 1; a shared library's ID
+        // is assigned at load time (`DTPMOD64`).
+        GotKey::TlsGdGlobal { .. } | GotKey::TlsGdLocal { .. } | GotKey::TlsLdModule => {
+            Ok(if layout.output_kind == OutputKind::SharedLib {
+                0
+            } else {
+                1
+            })
+        }
+        // `tls_index.ti_offset`: the symbol's offset inside its module's TLS block when this
+        // output defines it (a `DTPOFF64` relocation overwrites it for an imported symbol).
+        GotKey::PairTail { head_slot } => match layout.got_entries[head_slot as usize] {
+            GotKey::TlsGdGlobal { gsym_idx, addend } => Ok(layout.global_sym_tls_offset
+                [gsym_idx as usize]
+                .map(|off| (off as i64).wrapping_add(addend) as u64)
+                .unwrap_or(0)),
+            GotKey::TlsGdLocal { sym_id, addend, .. } => Ok(layout.input_sym_tls_offset
+                [sym_id as usize]
+                .map(|off| (off as i64).wrapping_add(addend) as u64)
+                .unwrap_or(0)),
+            _ => Ok(0),
+        },
+    }
+}
+
+/// How the scatter pass must patch a General-Dynamic / Local-Dynamic / TLS-descriptor
+/// relocation.
+enum TlsDynPatch {
+    /// Address the 16-byte `.got` pair at this VMA.
+    GotPair(u64),
+    /// Rewrite the AArch64 descriptor sequence to Local-Exec with this TP-relative offset.
+    RelaxToLocalExec(i64),
+    /// `R_X86_64_DTPOFF32`: this offset inside the module's TLS block.
+    ModuleOffset(u64),
+}
+
+/// Decide how to patch the dynamic-TLS relocation `rel_id` (which the layout pass classified
+/// as `kind`): it addresses a `.got` pair exactly when the layout pass allocated one.
+#[allow(clippy::too_many_arguments)]
+fn resolve_tls_dyn_patch(
+    kind: TlsDynKind,
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    layout: &LinkLayout,
+    sec_id: usize,
+    sym_id: usize,
+    r_offset: u64,
+    r_type: u32,
+    got_target_addend: i64,
+) -> Result<TlsDynPatch, LinkError> {
+    let is_local = store.syms.st_bind[sym_id] == STB_LOCAL;
+    let gsym_idx = if is_local {
+        None
+    } else {
+        global_syms
+            .by_name
+            .get(store.syms.name[sym_id].as_str())
+            .copied()
+    };
+    let sym_tls_off = if is_local {
+        layout.input_sym_tls_offset[sym_id]
+    } else {
+        gsym_idx.and_then(|gi| layout.global_sym_tls_offset[gi])
+    };
+    let no_local_tls_err = |what: &str| LinkError::RelocOverflow {
+        object: store.objs.name[store.secs.obj_id[sec_id] as usize].clone(),
+        section: store.secs.name[sec_id].clone(),
+        offset: r_offset,
+        r_type,
+        detail: format!(
+            "{what} requires a thread-local symbol defined by this output, but '{}' is not",
+            store.syms.name[sym_id]
+        ),
+    };
+
+    let key = match kind {
+        TlsDynKind::DtpOff => {
+            return sym_tls_off
+                .map(TlsDynPatch::ModuleOffset)
+                .ok_or_else(|| no_local_tls_err("a Local-Dynamic TLS offset"));
+        }
+        TlsDynKind::Ld => Some(GotKey::TlsLdModule),
+        TlsDynKind::Desc | TlsDynKind::Gd => match (is_local, gsym_idx, kind) {
+            (true, _, TlsDynKind::Desc) => Some(GotKey::TlsDescLocal {
+                obj_id: store.syms.obj_id[sym_id],
+                sym_id: sym_id as u32,
+                addend: got_target_addend,
+            }),
+            (true, _, _) => Some(GotKey::TlsGdLocal {
+                obj_id: store.syms.obj_id[sym_id],
+                sym_id: sym_id as u32,
+                addend: got_target_addend,
+            }),
+            (false, Some(gi), TlsDynKind::Desc) => Some(GotKey::TlsDescGlobal {
+                gsym_idx: gi as u32,
+                addend: got_target_addend,
+            }),
+            (false, Some(gi), _) => Some(GotKey::TlsGdGlobal {
+                gsym_idx: gi as u32,
+                addend: got_target_addend,
+            }),
+            (false, None, _) => None,
+        },
+    };
+    if let Some(&slot) = key.as_ref().and_then(|k| layout.got_map.get(k)) {
+        return Ok(TlsDynPatch::GotPair(layout.got_vma + (slot as u64) * 8));
+    }
+    if kind != TlsDynKind::Desc {
+        return Err(no_local_tls_err("a General-Dynamic TLS reference without a .got pair"));
+    }
+    if layout.arch != Arch::AArch64 {
+        // (x86-64 descriptor relaxations are planned up front: `LinkLayout::tls_relax`.)
+        return Err(no_local_tls_err("TLS descriptor relaxation"));
+    }
+    // No descriptor was allocated: an executable accessing its own TLS (Local-Exec).
+    let tls = layout
+        .tls_segment
+        .as_ref()
+        .ok_or_else(|| no_local_tls_err("TLS descriptor relaxation to Local-Exec"))?;
+    let sym_off =
+        sym_tls_off.ok_or_else(|| no_local_tls_err("TLS descriptor relaxation to Local-Exec"))?;
+    Ok(TlsDynPatch::RelaxToLocalExec(compute_static_tls_tprel(
+        layout.arch,
+        tls.memsz,
+        tls.align,
+        sym_off,
+        got_target_addend,
+    )))
+}
+
+/// Rewrite the instruction(s) of the TLS relocation `rel_id`, which the layout pass decided
+/// to relax as `relax` (see `plan_tls_relaxations`).
+#[allow(clippy::too_many_arguments)]
+fn apply_tls_relaxation(
+    dst: &mut [u8],
+    relax: TlsRelax,
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    layout: &LinkLayout,
+    sec_id: usize,
+    rel_id: u32,
+    place_vma: u64,
+) -> Result<(), LinkError> {
+    let ri = rel_id as usize;
+    let r_offset = store.relocs.r_offset[ri];
+    let r_type = store.relocs.r_type[ri];
+    let sym_id = store.relocs.sym_id[ri] as usize;
+    let obj_name = store.objs.name[store.secs.obj_id[sec_id] as usize].as_str();
+    let sec_name = store.secs.name[sec_id].as_str();
+    let caller_is_exec = (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) != 0;
+    let (target_addend, _) = decompose_got_addend(
+        layout.arch,
+        caller_is_exec,
+        &store.secs.data[sec_id],
+        r_offset,
+        r_type,
+        store.relocs.r_addend[ri],
+    );
+    let gsym_idx = if store.syms.st_bind[sym_id] == STB_LOCAL {
+        None
+    } else {
+        global_syms
+            .by_name
+            .get(store.syms.name[sym_id].as_str())
+            .copied()
+    };
+    let fail = |what: &str| LinkError::RelocOverflow {
+        object: obj_name.to_string(),
+        section: sec_name.to_string(),
+        offset: r_offset,
+        r_type,
+        detail: format!(
+            "TLS transition {relax:?} against '{}': {what}",
+            store.syms.name[sym_id]
+        ),
+    };
+
+    let (mut tp_offset, mut ie_slot) = (0u64, None);
+    match relax {
+        // `movq %fs:0, %rax` names no symbol.
+        TlsRelax::LdToLe | TlsRelax::SkipCall => {}
+        TlsRelax::GdToLe | TlsRelax::DescToLe => {
+            let tls = layout
+                .tls_segment
+                .as_ref()
+                .ok_or_else(|| fail("the output has no TLS segment"))?;
+            let sym_off = match gsym_idx {
+                Some(gi) => layout.global_sym_tls_offset[gi],
+                None => layout.input_sym_tls_offset[sym_id],
+            }
+            .ok_or_else(|| fail("not a thread-local symbol defined by this output"))?;
+            tp_offset = compute_static_tls_tprel(
+                layout.arch,
+                tls.memsz,
+                tls.align,
+                sym_off,
+                target_addend,
+            ) as u64;
+        }
+        TlsRelax::GdToIe | TlsRelax::DescToIe => {
+            // `R_X86_64_TLSDESC_CALL` only turns into a `nop`; the slot belongs to the `lea`.
+            if r_type != R_X86_64_TLSDESC_CALL {
+                let slot = gsym_idx
+                    .and_then(|gi| {
+                        layout.got_map.get(&GotKey::TlsGotTpRelGlobal {
+                            gsym_idx: gi as u32,
+                            addend: target_addend,
+                        })
+                    })
+                    .ok_or_else(|| fail("missing Initial-Exec .got slot"))?;
+                ie_slot = Some(layout.got_vma + (*slot as u64) * 8);
+            }
+        }
+    }
+
+    let ctx = RelocContext {
+        arch: layout.arch,
+        obj_name,
+        sec_name,
+        r_offset,
+        r_type,
+        s: tp_offset,
+        a: 0,
+        p: place_vma,
+        g: ie_slot,
+        got_base: layout.got_vma,
+    };
+    match layout.arch {
+        Arch::X86_64 => relax_x86_64_tls(dst, relax, &ctx),
+        Arch::AArch64 => relax_aarch64_tlsgd(dst, relax, &ctx),
     }
 }
 
@@ -684,6 +951,20 @@ fn scatter_one_chunk(
             dst.copy_from_slice(&layout.dyn_plan.dynstr_bytes);
             Ok(())
         }
+        ChunkPayload::VerSym => {
+            for (i, &ndx) in layout.dyn_plan.versym.iter().enumerate() {
+                write_u16_le(dst, i * 2, ndx);
+            }
+            Ok(())
+        }
+        ChunkPayload::VerDef => {
+            dst.copy_from_slice(&layout.dyn_plan.verdef_bytes);
+            Ok(())
+        }
+        ChunkPayload::VerNeed => {
+            dst.copy_from_slice(&layout.dyn_plan.verneed_bytes);
+            Ok(())
+        }
         ChunkPayload::DynSym => {
             // [0] STN_UNDEF is already zeroed; write [1..]
             for (i, dsym) in layout.dyn_plan.dynsym_entries.iter().enumerate() {
@@ -739,6 +1020,10 @@ fn scatter_one_chunk(
                     R_X86_64_TPOFF64,
                     R_X86_64_COPY,
                 ),
+            };
+            let (dtpmod_ty, dtpoff_ty, tlsdesc_ty) = match layout.arch {
+                Arch::AArch64 => (R_AARCH64_TLS_DTPMOD, R_AARCH64_TLS_DTPREL, R_AARCH64_TLSDESC),
+                Arch::X86_64 => (R_X86_64_DTPMOD64, R_X86_64_DTPOFF64, R_X86_64_TLSDESC),
             };
 
             for (i, plan) in layout.dyn_plan.rela_dyn_plans.iter().enumerate() {
@@ -829,6 +1114,47 @@ fn scatter_one_chunk(
                         copy_ty,
                         0,
                     ),
+                    DynRelaPlan::TlsDescGotSlot {
+                        slot_idx,
+                        dynsym_idx,
+                        local_sym_id,
+                        local_gsym_idx,
+                        addend,
+                    } => {
+                        let roff = layout.got_vma + (slot_idx as u64) * 8;
+                        // `r_sym = 0`: the addend is the offset inside this module's TLS block.
+                        let eff_add = if dynsym_idx != 0 {
+                            addend
+                        } else if let Some(sid) = local_sym_id {
+                            (layout.input_sym_tls_offset[sid as usize].unwrap_or(0) as i64)
+                                .wrapping_add(addend)
+                        } else if let Some(gi) = local_gsym_idx {
+                            (layout.global_sym_tls_offset[gi as usize].unwrap_or(0) as i64)
+                                .wrapping_add(addend)
+                        } else {
+                            addend
+                        };
+                        (roff, dynsym_idx, tlsdesc_ty, eff_add)
+                    }
+                    DynRelaPlan::TlsDtpModGotSlot {
+                        slot_idx,
+                        dynsym_idx,
+                    } => (
+                        layout.got_vma + (slot_idx as u64) * 8,
+                        dynsym_idx,
+                        dtpmod_ty,
+                        0,
+                    ),
+                    DynRelaPlan::TlsDtpOffGotSlot {
+                        slot_idx,
+                        dynsym_idx,
+                        addend,
+                    } => (
+                        layout.got_vma + (slot_idx as u64) * 8,
+                        dynsym_idx,
+                        dtpoff_ty,
+                        addend,
+                    ),
                 };
 
                 let r_info = ((r_sym as u64) << 32) | (r_type as u64);
@@ -906,6 +1232,9 @@ fn scatter_one_chunk(
                         DT_RELASZ,
                         (layout.dyn_plan.rela_dyn_plans.len() * ELF64_RELA_SIZE) as u64,
                     ),
+                    DynTagKind::VerSymVma => (DT_VERSYM, layout.versym_vma),
+                    DynTagKind::VerDefVma => (DT_VERDEF, layout.verdef_vma),
+                    DynTagKind::VerNeedVma => (DT_VERNEED, layout.verneed_vma),
                 };
                 let off = i * ELF64_DYN_SIZE;
                 write_u64_le(dst, off, d_tag);
@@ -992,10 +1321,95 @@ fn scatter_one_chunk(
                 let mut eff_addend = r_addend;
                 let mut got_slot_vma: Option<u64> = None;
 
+                // 0. A TLS sequence relaxed to Local-Exec / Initial-Exec is rewritten whole.
+                if let Some(&relax) = layout.tls_relax.get(&rel_id) {
+                    if relax != TlsRelax::SkipCall {
+                        apply_tls_relaxation(
+                            dst,
+                            relax,
+                            store,
+                            global_syms,
+                            layout,
+                            si,
+                            rel_id,
+                            pc.vma + r_offset,
+                        )?;
+                    }
+                    continue;
+                }
+                // x86-64 `call *x@tlscall(%rax)` through a real descriptor stays as written.
+                if layout.arch == Arch::X86_64 && r_type == R_X86_64_TLSDESC_CALL {
+                    continue;
+                }
+
                 // 1. Check AArch64 range-extension veneer redirection first!
                 if let Some(&veneer_vma) = layout.reloc_veneer_vma.get(&rel_id) {
                     s_vma = veneer_vma;
                     eff_addend = 0;
+                } else if let Some(kind) = reloc_tls_dyn_kind(layout.arch, r_type) {
+                    // General-Dynamic / Local-Dynamic / TLS-descriptor relocation.
+                    let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
+                        layout.arch,
+                        caller_is_exec,
+                        src,
+                        r_offset,
+                        r_type,
+                        r_addend,
+                    );
+                    match resolve_tls_dyn_patch(
+                        kind,
+                        store,
+                        global_syms,
+                        layout,
+                        si,
+                        sym_id,
+                        r_offset,
+                        r_type,
+                        got_target_addend,
+                    )? {
+                        TlsDynPatch::GotPair(pair_vma) => {
+                            got_slot_vma = Some(pair_vma);
+                            eff_addend = reloc_pc_addend;
+                        }
+                        // In an x86-64 executable whose Local-Dynamic bases all yield the
+                        // thread pointer, a code `DTPOFF32` is the symbol's `TPOFF32`.
+                        TlsDynPatch::ModuleOffset(off)
+                            if layout.tls_dtpoff_as_tpoff && caller_is_exec =>
+                        {
+                            let tls = layout.tls_segment.as_ref().ok_or_else(|| {
+                                LinkError::UnsupportedTls {
+                                    object: obj_name.to_string(),
+                                    section: sec_name.to_string(),
+                                }
+                            })?;
+                            s_vma = compute_static_tls_tprel(
+                                layout.arch,
+                                tls.memsz,
+                                tls.align,
+                                off,
+                                0,
+                            ) as u64;
+                        }
+                        TlsDynPatch::ModuleOffset(off) => s_vma = off,
+                        TlsDynPatch::RelaxToLocalExec(tprel) => {
+                            relax_aarch64_tlsdesc_to_le(
+                                dst,
+                                &RelocContext {
+                                    arch: layout.arch,
+                                    obj_name,
+                                    sec_name,
+                                    r_offset,
+                                    r_type,
+                                    s: tprel as u64,
+                                    a: 0,
+                                    p: pc.vma + r_offset,
+                                    g: None,
+                                    got_base: layout.got_vma,
+                                },
+                            )?;
+                            continue;
+                        }
+                    }
                 } else if reloc_is_tls_le(layout.arch, r_type) {
                     // 2. Local-Exec TLS relocation (`R_AARCH64_TLSLE_*` / `R_X86_64_TPOFF32`)
                     let tls =
