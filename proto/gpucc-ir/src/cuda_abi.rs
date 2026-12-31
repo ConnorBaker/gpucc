@@ -336,6 +336,21 @@ pub fn resolve_builtin_cudart_host_func(
         }
         "cudaSetDevice" => Some((HirTypeTable::I32, vec![HirTypeTable::I32])),
         "cudaGetErrorString" => Some((char_ptr, vec![HirTypeTable::I32])),
+        // `cudaError_t cudaFuncGetAttributes(struct cudaFuncAttributes* attr, const void* func)`
+        "cudaFuncGetAttributes" => Some((HirTypeTable::I32, vec![void_ptr, void_ptr])),
+        // `cudaError_t cudaLaunchKernel(const void* func, dim3 grid, dim3 block, void** args,
+        //                               size_t sharedMem, cudaStream_t stream)`:
+        // both by-value 12-byte `dim3`s travel in two GPRs each (`CallArgStruct`).
+        "cudaLaunchKernel" => {
+            let (_, dim3_ty) = types.dim3_struct_and_type()?;
+            Some((
+                HirTypeTable::I32,
+                vec![void_ptr, dim3_ty, dim3_ty, void_ptr_ptr, HirTypeTable::U64, void_ptr],
+            ))
+        }
+        // `cudaStream_t` is an opaque pointer (`struct CUstream_st*`).
+        "cudaStreamCreate" => Some((HirTypeTable::I32, vec![void_ptr_ptr])),
+        "cudaStreamSynchronize" | "cudaStreamDestroy" => Some((HirTypeTable::I32, vec![void_ptr])),
         _ => None,
     }
 }
@@ -611,6 +626,13 @@ pub struct CudaAbiConfig {
     pub embedded_fatbin_bytes: Option<Vec<u8>>,
     /// Export `fatbin_wrapper_symbol` as `STB_GLOBAL` when embedding fatbin (default `false` => `STB_LOCAL`).
     pub global_embedded_wrapper: bool,
+    /// Keep `__constant__` host shadow variables at their source linkage even when `rdc == false`.
+    ///
+    /// Non-RDC TUs own a private device image, so their host shadows default to `STB_LOCAL`
+    /// (two non-RDC TUs may both define `__constant__ int c_lut[4];` without colliding in `ld`).
+    /// Whole-program `-fgpu-rdc` links that still register through per-TU `.init_array`
+    /// constructors (`rdc == false`) set this so `extern __constant__` resolves across TUs.
+    pub export_constant_shadows: bool,
 }
 
 impl Default for CudaAbiConfig {
@@ -621,6 +643,7 @@ impl Default for CudaAbiConfig {
             rdc: false,
             embedded_fatbin_bytes: None,
             global_embedded_wrapper: false,
+            export_constant_shadows: false,
         }
     }
 }
@@ -653,6 +676,15 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
         .iter()
         .filter(|f| f.exec_space == ExecSpace::GlobalKernel)
         .collect();
+    // Device-side names registered with `__cudaRegisterFunction` (module-unique for
+    // `static __global__` kernels; must match the `.entry` names emitted by `codegen_ptx`).
+    let kernel_dev_names: Vec<String> = device_mir
+        .funcs
+        .iter()
+        .zip(device_mir.device_symbols())
+        .filter(|(f, _)| f.exec_space == ExecSpace::GlobalKernel)
+        .map(|(_, sym)| sym)
+        .collect();
 
     // 1. Synthesize Host Launch Stub for every `__global__` kernel not already present in `host_mir`.
     for kfunc in &kernels {
@@ -666,6 +698,10 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
 
     // 2. Emit host shadow `.bss` / `.data` objects for `__constant__` variables so both
     //    `__cudaRegisterVar` and host `cudaMemcpyToSymbol(c_var, ...)` resolve `&c_var`.
+    //    Without `-fgpu-rdc` every TU registers its shadow against its own private device image,
+    //    so the shadow is `STB_LOCAL`: same-named `__constant__` variables in different non-RDC
+    //    TUs must not collide as duplicate `STB_GLOBAL` definitions at host link time.
+    let shadow_linkage_is_source = cfg.rdc || cfg.export_constant_shadows;
     for cvar in &hir.constant_vars {
         if cvar.is_extern {
             ensure_host_extern(host_mir, &cvar.name, MirType::Ptr, Vec::new());
@@ -676,7 +712,11 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
                 name: cvar.name.clone(),
                 size: (cvar.byte_size.max(1)) as u64,
                 align: (cvar.align.max(8)) as u64,
-                linkage: cvar.linkage,
+                linkage: if shadow_linkage_is_source {
+                    cvar.linkage
+                } else {
+                    SymLinkage::Local
+                },
                 init_bytes: cvar.init_bytes.clone(),
             });
         }
@@ -721,6 +761,7 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
             let mut cb_func = build_rdc_register_callback(
                 &cb_name,
                 &kernels,
+                &kernel_dev_names,
                 &defined_cvars,
                 &mut host_mir.rodata_strings,
             );
@@ -754,6 +795,7 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
                 &handle_sym,
                 &cfg.fatbin_wrapper_symbol,
                 &kernels,
+                &kernel_dev_names,
                 &defined_cvars,
                 &mut host_mir.rodata_strings,
             );
@@ -799,6 +841,7 @@ fn ensure_host_extern(
             exec_space: ExecSpace::Host,
             ret_ty,
             param_tys,
+            param_struct_layouts: Vec::new(),
         });
     }
 }
@@ -1010,15 +1053,14 @@ fn build_kernel_host_launch_stub(kfunc: &MirFunc) -> MirFunc {
 
     let mut param_slots = Vec::with_capacity(num_params);
     for (i, &pty) in kfunc.param_tys.iter().enumerate() {
-        let (sz, al) = kfunc
-            .param_struct_layouts
-            .get(i)
-            .and_then(|x| *x)
-            .unwrap_or_else(|| {
-                let b = pty.byte_size().max(4);
-                (b, b)
-            });
-        param_slots.push(e.slot(sz.max(4), al.max(4)));
+        if let Some((sz, al)) = kfunc.param_struct_layouts.get(i).and_then(|x| *x) {
+            // `ParamStructCopy` stores whole 64-bit ABI words: round the slot up to 8 bytes so a
+            // 12-byte struct cannot spill 4 bytes into the neighbouring slot.
+            param_slots.push(e.slot(sz.max(1).div_ceil(8) * 8, al.max(8)));
+        } else {
+            let b = pty.byte_size().max(4);
+            param_slots.push(e.slot(b, b));
+        }
     }
     let slot_args = if num_params > 0 {
         Some(e.slot((num_params as u32) * 8, 8))
@@ -1255,12 +1297,13 @@ fn emit_entry_registrations(
     e: &mut RawMirEmitter,
     handle: u32,
     kernels: &[&MirFunc],
+    kernel_dev_names: &[String],
     cvars: &[&HirConstantVar],
     rodata_strings: &mut Vec<String>,
 ) {
-    for kfunc in kernels {
+    for (kfunc, dev_name) in kernels.iter().zip(kernel_dev_names) {
         let host_fn = e.symbol_addr(&kfunc.name);
-        let dev_str = e.rodata_str_addr(rodata_strings, &kfunc.name);
+        let dev_str = e.rodata_str_addr(rodata_strings, dev_name);
         let thread_limit = e.const_int(MirType::I32, -1);
         let null_p0 = e.const_int(MirType::Ptr, 0);
         let null_p1 = e.const_int(MirType::Ptr, 0);
@@ -1346,6 +1389,7 @@ fn build_cuda_module_ctor(
     handle_sym: &str,
     fatbin_wrapper_sym: &str,
     kernels: &[&MirFunc],
+    kernel_dev_names: &[String],
     cvars: &[&HirConstantVar],
     rodata_strings: &mut Vec<String>,
 ) -> MirFunc {
@@ -1363,7 +1407,7 @@ fn build_cuda_module_ctor(
         src1: handle,
     });
 
-    emit_entry_registrations(&mut e, handle, kernels, cvars, rodata_strings);
+    emit_entry_registrations(&mut e, handle, kernels, kernel_dev_names, cvars, rodata_strings);
 
     let _ = e.call("__cudaRegisterFatBinaryEnd", &[handle], MirType::Void);
     let dtor_addr = e.symbol_addr(dtor_name);
@@ -1388,6 +1432,7 @@ fn build_cuda_module_ctor(
 fn build_rdc_register_callback(
     cb_name: &str,
     kernels: &[&MirFunc],
+    kernel_dev_names: &[String],
     cvars: &[&HirConstantVar],
     rodata_strings: &mut Vec<String>,
 ) -> MirFunc {
@@ -1403,7 +1448,7 @@ fn build_rdc_register_callback(
         src1: 0,
     });
 
-    emit_entry_registrations(&mut e, handle, kernels, cvars, rodata_strings);
+    emit_entry_registrations(&mut e, handle, kernels, kernel_dev_names, cvars, rodata_strings);
 
     e.push(MirInst {
         op: MirOp::Ret,

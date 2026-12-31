@@ -19,11 +19,16 @@
 //! 3. Multi-TU `-fgpu-rdc` separate compilation (`ptxas -c -arch=sm_121`) + `nvlink -arch=sm_121`
 //!    cross-TU `extern __device__` linking and live GB10 hardware execution via `libcudart.so`.
 
+mod common;
+
 use std::fs;
 use std::mem::size_of;
-use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use common::{
+    R_AARCH64_ABS64, R_X86_64_64, SHT_INIT_ARRAY, assemble_ptx_with, link_cudart_and_run,
+    parse_elf64, scratch_dir, skip_note,
+};
 use gpucc_driver::{
     FatbinImage, HostElfArch, build_fatbin_container, device_link_rdc_elf_objects,
     extract_rdc_info_from_elf_object,
@@ -36,62 +41,6 @@ use gpucc_ir::cuda_abi::{
 use gpucc_ir::mir::MirInst;
 use gpucc_ir::{TargetArch, compile_pipeline};
 
-const NIX_PTXAS: &str =
-    "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
-const NIX_NVLINK: &str =
-    "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/nvlink";
-const NIX_CUDART_LIBDIR: &str =
-    "/nix/store/apv40pd7j1dzs1m7yzfs2zhhkm35sd6l-cuda13.5-cuda_cudart-13.5.76/lib";
-const HOST_DRIVER_LIBDIR: &str = "/usr/lib/aarch64-linux-gnu";
-
-fn scratch_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "gpucc-cuda-live-gb10-{}-{tag}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("create temp test dir");
-    dir
-}
-
-fn resolve_tool(name: &str, fallback: &str) -> PathBuf {
-    if Command::new(name)
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return PathBuf::from(name);
-    }
-    let fb = PathBuf::from(fallback);
-    assert!(
-        fb.is_file(),
-        "required CUDA tool `{name}` not found on PATH or at `{fallback}`"
-    );
-    fb
-}
-
-fn assemble_ptx(dir: &Path, stem: &str, ptx: &str, sm_arch: &str, rdc: bool) -> Vec<u8> {
-    let ptxas = resolve_tool("ptxas", NIX_PTXAS);
-    let ptx_path = dir.join(format!("{stem}.ptx"));
-    let cubin_path = dir.join(format!("{stem}.cubin"));
-    fs::write(&ptx_path, ptx).expect("write ptx");
-
-    let mut cmd = Command::new(&ptxas);
-    cmd.arg(format!("-arch={sm_arch}"));
-    if rdc {
-        cmd.arg("-c");
-    }
-    cmd.arg(&ptx_path).arg("-o").arg(&cubin_path);
-    let out = cmd.output().expect("invoke ptxas");
-    assert!(
-        out.status.success(),
-        "ptxas failed on `{stem}` (-arch={sm_arch}, rdc={rdc}):\nPTX:\n{ptx}\nstderr:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    fs::read(&cubin_path).expect("read cubin")
-}
-
 #[test]
 fn mir_inst_16_byte_abi_invariant_strictly_preserved() {
     assert_eq!(
@@ -103,6 +52,7 @@ fn mir_inst_16_byte_abi_invariant_strictly_preserved() {
 
 #[test]
 fn live_gb10_single_source_triple_chevron_shared_shfl_atomics_constant_and_inline_ptx() {
+    let test = "live_gb10_single_source_triple_chevron_shared_shfl_atomics_constant_and_inline_ptx";
     assert_eq!(size_of::<MirInst>(), 16);
     let dir = scratch_dir("single_source_gb10");
 
@@ -390,17 +340,21 @@ int main(void) {
     assert!(ptx_sm121.contains("%nctaid.z"), "PTX:\n{ptx_sm121}");
     assert!(ptx_sm121.contains("%laneid"), "inline PTX %%laneid missing:\n{ptx_sm121}");
 
-    // 2. Assemble `sm_121` SASS cubin via NVIDIA `ptxas`, package fatbin, and emit unified `EM_AARCH64` `.o`!
-    let cubin_sm121 = assemble_ptx(&dir, "live_gb10_sm121", &ptx_sm121, "sm_121", false);
+    // 2. Assemble `sm_121` SASS cubin via NVIDIA `ptxas` (when available: never inside a pure Nix
+    //    sandbox, where the fatbin carries the PTX image only), package fatbin, and emit unified
+    //    `EM_AARCH64` `.o`!
+    let ptxas = common::try_ptxas();
     let (_, ptx_maj, ptx_min) = ptx_version_for_arch("sm_121");
-    let fatbin_bytes = build_fatbin_container(
-        &[
-            FatbinImage::cubin(121, cubin_sm121),
-            FatbinImage::ptx(121, ptx_maj, ptx_min, ptx_sm121.as_bytes()),
-        ],
-        true,
-    )
-    .expect("build sm_121 fatbin");
+    let mut fatbin_images = Vec::new();
+    if let Some(ptxas) = &ptxas {
+        let cubin_sm121 =
+            assemble_ptx_with(ptxas, &dir, "live_gb10_sm121", &ptx_sm121, "sm_121", false);
+        fatbin_images.push(FatbinImage::cubin(121, cubin_sm121));
+    } else {
+        skip_note(test, "ptxas unavailable (pure sandbox?) - PTX-only fatbin, no cubin");
+    }
+    fatbin_images.push(FatbinImage::ptx(121, ptx_maj, ptx_min, ptx_sm121.as_bytes()));
+    let fatbin_bytes = build_fatbin_container(&fatbin_images, true).expect("build sm_121 fatbin");
 
     let cuda_cfg = CudaAbiConfig {
         fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
@@ -408,6 +362,7 @@ int main(void) {
         rdc: false,
         embedded_fatbin_bytes: Some(fatbin_bytes.clone()),
         global_embedded_wrapper: false,
+        export_constant_shadows: false,
     };
     let aarch64_obj =
         emit_cuda_host_elf(&pipeline, TargetArch::AArch64, &cuda_cfg, false, &backend)
@@ -423,69 +378,78 @@ int main(void) {
     fs::write(&x86_obj_path, &x86_64_obj).unwrap();
 
     // Verify ELF `.init_array` (`SHT_INIT_ARRAY`), `.nv_fatbin`, `.nvFatBinSegment`, & relocations on BOTH targets!
-    for (p, expected_init_reloc) in [
-        (&arm_obj_path, "R_AARCH64_ABS64"),
-        (&x86_obj_path, "R_X86_64_64"),
+    const CUDA_ABI_SYMBOLS: [&str; 9] = [
+        "__cudaPushCallConfiguration",
+        "__cudaPopCallConfiguration",
+        "cudaLaunchKernel",
+        "__cudaRegisterFatBinary",
+        "__cudaRegisterFunction",
+        "__cudaRegisterVar",
+        "__cudaRegisterFatBinaryEnd",
+        "__cudaUnregisterFatBinary",
+        "atexit",
+    ];
+    // Pure-Rust ELF assertions (always run, including inside pure Nix sandboxes).
+    for (obj, init_reloc, init_reloc_name) in [
+        (&aarch64_obj, R_AARCH64_ABS64, "R_AARCH64_ABS64"),
+        (&x86_64_obj, R_X86_64_64, "R_X86_64_64"),
     ] {
-        let re = Command::new("readelf")
-            .args(["-S", "-r", "-s", "-W", p.to_str().unwrap()])
-            .output()
-            .expect("run readelf");
-        assert!(re.status.success());
-        let rep = String::from_utf8_lossy(&re.stdout);
-        assert!(rep.contains(".init_array") && rep.contains("INIT_ARRAY"), "readelf:\n{rep}");
-        assert!(rep.contains(expected_init_reloc), "missing {expected_init_reloc}:\n{rep}");
-        assert!(rep.contains(".nv_fatbin"), "missing .nv_fatbin:\n{rep}");
-        assert!(rep.contains(".nvFatBinSegment"), "missing .nvFatBinSegment:\n{rep}");
-        for sym in [
-            "__cudaPushCallConfiguration",
-            "__cudaPopCallConfiguration",
-            "cudaLaunchKernel",
-            "__cudaRegisterFatBinary",
-            "__cudaRegisterFunction",
-            "__cudaRegisterVar",
-            "__cudaRegisterFatBinaryEnd",
-            "__cudaUnregisterFatBinary",
-            "atexit",
-        ] {
-            assert!(rep.contains(sym), "missing CUDA ABI symbol `{sym}`:\n{rep}");
+        let elf = parse_elf64(obj);
+        assert_eq!(elf.e_type, common::ET_REL);
+        let init = elf.section(".init_array").expect("missing .init_array");
+        assert_eq!(init.sh_type, SHT_INIT_ARRAY, ".init_array must be SHT_INIT_ARRAY");
+        assert!(
+            elf.has_reloc_in(".rela.init_array", init_reloc),
+            "missing {init_reloc_name} in .rela.init_array"
+        );
+        assert!(elf.has_section(".nv_fatbin"), "missing .nv_fatbin");
+        assert!(elf.has_section(".nvFatBinSegment"), "missing .nvFatBinSegment");
+        for sym in CUDA_ABI_SYMBOLS {
+            assert!(elf.has_symbol(sym), "missing CUDA ABI symbol `{sym}`");
         }
     }
+    // Cross-check with binutils `readelf` when the host provides it.
+    if let Some(readelf) = common::host_tool("readelf") {
+        for (p, expected_init_reloc) in [
+            (&arm_obj_path, "R_AARCH64_ABS64"),
+            (&x86_obj_path, "R_X86_64_64"),
+        ] {
+            let re = Command::new(&readelf)
+                .args(["-S", "-r", "-s", "-W", p.to_str().unwrap()])
+                .output()
+                .expect("run readelf");
+            assert!(re.status.success());
+            let rep = String::from_utf8_lossy(&re.stdout);
+            assert!(rep.contains(".init_array") && rep.contains("INIT_ARRAY"), "readelf:\n{rep}");
+            assert!(rep.contains(expected_init_reloc), "missing {expected_init_reloc}:\n{rep}");
+            assert!(rep.contains(".nv_fatbin"), "missing .nv_fatbin:\n{rep}");
+            assert!(rep.contains(".nvFatBinSegment"), "missing .nvFatBinSegment:\n{rep}");
+            for sym in CUDA_ABI_SYMBOLS {
+                assert!(rep.contains(sym), "missing CUDA ABI symbol `{sym}`:\n{rep}");
+            }
+        }
+    } else {
+        skip_note(test, "readelf unavailable - binutils cross-check skipped");
+    }
 
-    // 3. Link `live_gb10_aarch64.o` with `/usr/bin/gcc` against `libcudart.so` and RUN LIVE ON GB10!
-    if cfg!(target_arch = "aarch64") {
-        let exe_path = dir.join("live_gb10_app");
-        let rpath = format!("-Wl,-rpath,{NIX_CUDART_LIBDIR}:{HOST_DRIVER_LIBDIR}");
-        let link = Command::new("gcc")
-            .arg(&arm_obj_path)
-            .arg(format!("-L{NIX_CUDART_LIBDIR}"))
-            .arg("-lcudart")
-            .arg(&rpath)
-            .arg("-o")
-            .arg(&exe_path)
-            .output()
-            .expect("link with gcc against libcudart.so");
-        assert!(
-            link.status.success(),
-            "gcc linking against libcudart.so failed:\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&link.stdout),
-            String::from_utf8_lossy(&link.stderr)
-        );
-
-        let run = Command::new(&exe_path)
-            .output()
-            .expect("execute live GB10 CUDA binary");
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            run.status.success(),
-            "LIVE GB10 EXECUTION FAILED (exit {:?}):\nstdout: {stdout}\nstderr: {stderr}",
-            run.status.code()
+    // 3. Link `live_gb10_aarch64.o` with `gcc` against `libcudart.so` and RUN LIVE ON GB10
+    //    (only with `/dev/nvidia0`, `gcc`, `ptxas` and `libcudart.so`; never in a pure sandbox).
+    if let Some(live) = common::live_gb10() {
+        let run = link_cudart_and_run(&live, &[&arm_obj_path], &dir.join("live_gb10_app"));
+        assert_eq!(
+            run.code,
+            Some(0),
+            "LIVE GB10 EXECUTION FAILED:\nstdout: {}\nstderr: {}",
+            run.stdout,
+            run.stderr
         );
         assert!(
-            stdout.contains("GB10_LIVE_CUDA_OK sum=1408 max_idx=255 cas=9001"),
-            "unexpected live GB10 stdout: {stdout}"
+            run.stdout.contains("GB10_LIVE_CUDA_OK sum=1408 max_idx=255 cas=9001"),
+            "unexpected live GB10 stdout: {}",
+            run.stdout
         );
+    } else {
+        skip_note(test, "live NVIDIA GB10 / ptxas / gcc / libcudart.so unavailable");
     }
 
     let _ = fs::remove_dir_all(&dir);
@@ -493,8 +457,21 @@ int main(void) {
 
 #[test]
 fn live_gb10_multi_tu_fgpu_rdc_nvlink_cross_tu_device_execution() {
+    let test = "live_gb10_multi_tu_fgpu_rdc_nvlink_cross_tu_device_execution";
     let dir = scratch_dir("multi_tu_rdc_gb10");
-    let nvlink = resolve_tool("nvlink", NIX_NVLINK);
+    // `None` inside pure Nix sandboxes: the pure-Rust PTX / host ELF assertions below still run
+    // against PTX-only relocatable fatbins; only `ptxas -c`, `nvlink`, and the GPU run are skipped.
+    let ptxas = common::try_ptxas();
+    let nvlink = common::try_nvlink();
+    let (_, ptx_maj, ptx_min) = ptx_version_for_arch("sm_121");
+    let rdc_image = |stem: &str, ptx: &str| -> FatbinImage {
+        match &ptxas {
+            Some(ptxas) => {
+                FatbinImage::cubin(121, assemble_ptx_with(ptxas, &dir, stem, ptx, "sm_121", true))
+            }
+            None => FatbinImage::ptx(121, ptx_maj, ptx_min, ptx.as_bytes()),
+        }
+    };
     let backend = ParallelCpuBackend::with_threads(4);
 
     // TU 1: Pure `__device__` library compiled separately with `-fgpu-rdc` (`ptxas -c -arch=sm_121`)!
@@ -607,9 +584,8 @@ int main(void) {
     // 1. Compile TU 1 (`tu_math.cu`) separately with `rdc = true` (`ptxas -c -arch=sm_121`)
     let pipe1 = compile_pipeline(&[("tu_math.cu", tu_math_src)], &backend).expect("compile tu_math.cu");
     let ptx1 = emit_ptx_module_with_arch(&pipe1.split.device, "sm_121").expect("emit ptx1");
-    let rdc_cubin1 = assemble_ptx(&dir, "tu_math_rdc", &ptx1, "sm_121", true);
     let relfatbin1 =
-        build_fatbin_container(&[FatbinImage::cubin(121, rdc_cubin1)], true).expect("relfatbin1");
+        build_fatbin_container(&[rdc_image("tu_math_rdc", &ptx1)], true).expect("relfatbin1");
     let tu1_obj = emit_cuda_host_elf(
         &pipe1,
         TargetArch::AArch64,
@@ -619,6 +595,7 @@ int main(void) {
             rdc: true,
             embedded_fatbin_bytes: Some(relfatbin1),
             global_embedded_wrapper: false,
+            export_constant_shadows: false,
         },
         false,
         &backend,
@@ -636,9 +613,8 @@ int main(void) {
         ptx2.contains(".extern .func (.param .u32 cross_tu_tag_retval) cross_tu_tag("),
         "expected .extern .func prototype in RDC PTX:\n{ptx2}"
     );
-    let rdc_cubin2 = assemble_ptx(&dir, "tu_main_rdc", &ptx2, "sm_121", true);
     let relfatbin2 =
-        build_fatbin_container(&[FatbinImage::cubin(121, rdc_cubin2)], true).expect("relfatbin2");
+        build_fatbin_container(&[rdc_image("tu_main_rdc", &ptx2)], true).expect("relfatbin2");
     let tu2_obj = emit_cuda_host_elf(
         &pipe2,
         TargetArch::AArch64,
@@ -648,6 +624,7 @@ int main(void) {
             rdc: true,
             embedded_fatbin_bytes: Some(relfatbin2),
             global_embedded_wrapper: false,
+            export_constant_shadows: false,
         },
         false,
         &backend,
@@ -665,8 +642,13 @@ int main(void) {
     assert_eq!(info2.register_callbacks.len(), 1);
 
     // 3. Device-link `tu1_obj` + `tu2_obj` via NVIDIA `nvlink -arch=sm_121` into `dlink.o`!
+    let (Some(_), Some(nvlink)) = (&ptxas, &nvlink) else {
+        skip_note(test, "ptxas / nvlink unavailable (pure sandbox?) - skipped device link + run");
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
     let dlink_obj = device_link_rdc_elf_objects(
-        &nvlink,
+        nvlink,
         "sm_121",
         121,
         HostElfArch::AArch64,
@@ -677,7 +659,7 @@ int main(void) {
 
     // Also verify `EM_X86_64` RDC `dlink.o` generation cleanly!
     let dlink_x86 = device_link_rdc_elf_objects(
-        &nvlink,
+        nvlink,
         "sm_121",
         121,
         HostElfArch::X86_64,
@@ -695,40 +677,26 @@ int main(void) {
     fs::write(&dlink_path, &dlink_obj).unwrap();
 
     // 4. Link `tu_math.o + tu_main.o + dlink.o` with `gcc -lcudart` and RUN LIVE ON GB10!
-    if cfg!(target_arch = "aarch64") {
-        let exe_path = dir.join("rdc_gb10_app");
-        let rpath = format!("-Wl,-rpath,{NIX_CUDART_LIBDIR}:{HOST_DRIVER_LIBDIR}");
-        let link = Command::new("gcc")
-            .arg(&tu1_path)
-            .arg(&tu2_path)
-            .arg(&dlink_path)
-            .arg(format!("-L{NIX_CUDART_LIBDIR}"))
-            .arg("-lcudart")
-            .arg(&rpath)
-            .arg("-o")
-            .arg(&exe_path)
-            .output()
-            .expect("gcc link RDC app");
-        assert!(
-            link.status.success(),
-            "gcc RDC link failed:\n{}",
-            String::from_utf8_lossy(&link.stderr)
+    if let Some(live) = common::live_gb10() {
+        let run = link_cudart_and_run(
+            &live,
+            &[&tu1_path, &tu2_path, &dlink_path],
+            &dir.join("rdc_gb10_app"),
         );
-
-        let run = Command::new(&exe_path)
-            .output()
-            .expect("execute live RDC GB10 binary");
-        let stdout = String::from_utf8_lossy(&run.stdout);
-        let stderr = String::from_utf8_lossy(&run.stderr);
-        assert!(
-            run.status.success(),
-            "LIVE GB10 RDC EXECUTION FAILED (exit {:?}):\nstdout: {stdout}\nstderr: {stderr}",
-            run.status.code()
+        assert_eq!(
+            run.code,
+            Some(0),
+            "LIVE GB10 RDC EXECUTION FAILED:\nstdout: {}\nstderr: {}",
+            run.stdout,
+            run.stderr
         );
         assert!(
-            stdout.contains("GB10_LIVE_RDC_NVLINK_OK total=2432 tags=1280"),
-            "unexpected live GB10 RDC stdout: {stdout}"
+            run.stdout.contains("GB10_LIVE_RDC_NVLINK_OK total=2432 tags=1280"),
+            "unexpected live GB10 RDC stdout: {}",
+            run.stdout
         );
+    } else {
+        skip_note(test, "live NVIDIA GB10 / gcc / libcudart.so unavailable");
     }
 
     let _ = fs::remove_dir_all(&dir);

@@ -14,6 +14,8 @@
 //! - `[MEDIUM-1]`: `#warning Don't` preprocessor apostrophes & `// comment \` line splicing in `DfaEndo`
 //! - `[LOW-1]`: Overflow-checked `align_up` / `AffineAlign::apply` & configurable `--gpu-arch`
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -28,17 +30,10 @@ use gpucc_ir::{
 const PTXAS_BIN_FALLBACK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
 
+/// NVIDIA `ptxas` from `PATH` or the pinned Nix store path; `None` inside pure Nix sandboxes
+/// (`GPUCC_PURE_SANDBOX`), where only the pure-Rust PTX text assertions run.
 fn find_ptxas() -> Option<PathBuf> {
-    if Command::new("ptxas")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return Some(PathBuf::from("ptxas"));
-    }
-    let fb = PathBuf::from(PTXAS_BIN_FALLBACK);
-    fb.exists().then_some(fb)
+    common::try_resolve_tool("ptxas", PTXAS_BIN_FALLBACK)
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -245,7 +240,16 @@ int main(void) {
     let exe_path = dir.join("run_crit");
     fs::write(&harness_path, harness_c).unwrap();
 
-    let gcc_out = Command::new("gcc")
+    // Native link + run needs the host `gcc` (absent in pure Nix sandboxes).
+    let Some(gcc) = common::native_aarch64_gcc() else {
+        common::skip_note(
+            "critical1_4_5_aarch64_d8_d15_sentinels_vreg64_loops_and_stack_args",
+            "no native AArch64 gcc (pure sandbox?) - skipped link + run",
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    let gcc_out = Command::new(&gcc)
         .arg(&harness_path)
         .arg(&obj_path)
         .arg("-o")
@@ -401,7 +405,16 @@ int main(void) {
     let exe_path = dir.join("run_sem");
     fs::write(&drv_path, driver).unwrap();
 
-    let link = Command::new("gcc")
+    // Native link + run needs the host `gcc` (absent in pure Nix sandboxes).
+    let Some(gcc) = common::native_aarch64_gcc() else {
+        common::skip_note(
+            "critical2_3_6_high1_2_3_c_semantics_differential_aarch64",
+            "no native AArch64 gcc (pure sandbox?) - skipped link + run",
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+    let link = Command::new(&gcc)
         .arg(&drv_path)
         .arg(&obj_path)
         .arg("-o")
@@ -533,12 +546,30 @@ fn high4_medium2_multi_tu_static_and_separate_template_sections_and_linkage() {
         .unwrap()
         .success());
 
-    assert!(Command::new("gcc")
-        .args(["-nostdlib", sa_o.to_str().unwrap(), sb_o.to_str().unwrap(), "-o", static_exe.to_str().unwrap()])
-        .status()
-        .unwrap()
-        .success());
-    assert_eq!(Command::new(&static_exe).status().unwrap().code(), Some(111));
+    // Pure-Rust linkage check: both objects keep their own `STB_LOCAL` `helper`.
+    for obj in [&sa_o, &sb_o] {
+        let elf = common::parse_elf64(&fs::read(obj).unwrap());
+        assert_eq!(
+            elf.defined_symbol("helper").expect("static helper defined").bind,
+            common::STB_LOCAL
+        );
+    }
+    // Native link + run needs the host `gcc` (absent in pure Nix sandboxes).
+    let native_gcc = common::native_aarch64_gcc();
+    if native_gcc.is_none() {
+        common::skip_note(
+            "high4_medium2_multi_tu_static_and_separate_template_sections_and_linkage",
+            "no native AArch64 gcc (pure sandbox?) - skipped link + run steps",
+        );
+    }
+    if let Some(gcc) = &native_gcc {
+        assert!(Command::new(gcc)
+            .args(["-nostdlib", sa_o.to_str().unwrap(), sb_o.to_str().unwrap(), "-o", static_exe.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(Command::new(&static_exe).status().unwrap().code(), Some(111));
+    }
 
     // 2. Two SEPARATELY compiled TUs both instantiating `sq<int>` (`STB_WEAK`) + `.rodata.str1.1` (`SHF_MERGE | SHF_STRINGS`)!
     let tmpl_a = dir.join("tmpl_a.c");
@@ -576,23 +607,38 @@ fn high4_medium2_multi_tu_static_and_separate_template_sections_and_linkage() {
         .unwrap()
         .success());
 
-    // Inspect ELF sections & symbol bindings via `readelf -S -s`!
-    let readelf = Command::new("readelf")
-        .args(["-S", "-s", ta_o.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let report = String::from_utf8_lossy(&readelf.stdout);
-    assert!(report.contains(".text.use_a"), "missing per-func .text.use_a:\n{report}");
-    assert!(report.contains(".text.sq__i32"), "missing per-func .text.sq__i32:\n{report}");
-    assert!(report.contains(".rodata.str1.1"), "missing .rodata.str1.1:\n{report}");
-    assert!(report.contains("WEAK"), "expected STB_WEAK on template sq__i32:\n{report}");
+    // Inspect ELF sections & symbol bindings with the pure-Rust ELF reader (always) ...
+    let ta_elf = common::parse_elf64(&fs::read(&ta_o).unwrap());
+    assert!(ta_elf.has_section(".text.use_a"), "missing per-func .text.use_a");
+    assert!(ta_elf.has_section(".text.sq__i32"), "missing per-func .text.sq__i32");
+    assert!(ta_elf.has_section(".rodata.str1.1"), "missing .rodata.str1.1");
+    assert_eq!(
+        ta_elf.defined_symbol("sq__i32").expect("sq__i32 defined").bind,
+        2,
+        "expected STB_WEAK on template sq__i32"
+    );
+    // ... and cross-check via `readelf -S -s` when the host provides binutils.
+    let host_readelf = common::host_tool("readelf");
+    if let Some(readelf) = &host_readelf {
+        let readelf = Command::new(readelf)
+            .args(["-S", "-s", ta_o.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&readelf.stdout);
+        assert!(report.contains(".text.use_a"), "missing per-func .text.use_a:\n{report}");
+        assert!(report.contains(".text.sq__i32"), "missing per-func .text.sq__i32:\n{report}");
+        assert!(report.contains(".rodata.str1.1"), "missing .rodata.str1.1:\n{report}");
+        assert!(report.contains("WEAK"), "expected STB_WEAK on template sq__i32:\n{report}");
+    }
 
-    assert!(Command::new("gcc")
-        .args(["-nostdlib", ta_o.to_str().unwrap(), tb_o.to_str().unwrap(), "-o", tmpl_exe.to_str().unwrap()])
-        .status()
-        .unwrap()
-        .success());
-    assert_eq!(Command::new(&tmpl_exe).status().unwrap().code(), Some(25));
+    if let Some(gcc) = &native_gcc {
+        assert!(Command::new(gcc)
+            .args(["-nostdlib", ta_o.to_str().unwrap(), tb_o.to_str().unwrap(), "-o", tmpl_exe.to_str().unwrap()])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(Command::new(&tmpl_exe).status().unwrap().code(), Some(25));
+    }
 
     // Also verify x86_64 `--freestanding` emits `.text._start`!
     let tb_x86_o = dir.join("tmpl_b_x86.o");
@@ -608,12 +654,17 @@ fn high4_medium2_multi_tu_static_and_separate_template_sections_and_linkage() {
         .status()
         .unwrap()
         .success());
-    let readelf_x86 = Command::new("readelf")
-        .args(["-S", "-s", tb_x86_o.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let x86_rep = String::from_utf8_lossy(&readelf_x86.stdout);
-    assert!(x86_rep.contains(".text._start"), "missing x86_64 .text._start:\n{x86_rep}");
+    let x86_elf = common::parse_elf64(&fs::read(&tb_x86_o).unwrap());
+    assert_eq!(x86_elf.e_machine, common::EM_X86_64);
+    assert!(x86_elf.has_section(".text._start"), "missing x86_64 .text._start");
+    if let Some(readelf) = &host_readelf {
+        let readelf_x86 = Command::new(readelf)
+            .args(["-S", "-s", tb_x86_o.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let x86_rep = String::from_utf8_lossy(&readelf_x86.stdout);
+        assert!(x86_rep.contains(".text._start"), "missing x86_64 .text._start:\n{x86_rep}");
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -730,36 +781,56 @@ fn round3_parallel_64_tu_bit_exact_and_peephole_kernels() {
     let obj_path = dir.join("kernels.o");
     fs::write(&obj_path, &kern_elf).unwrap();
 
-    let objdump = Command::new("objdump")
-        .args(["-d", obj_path.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let disasm = String::from_utf8_lossy(&objdump.stdout);
-    let insn_lines = disasm
-        .lines()
-        .filter(|l| {
-            let t = l.trim_start();
-            t.contains(':')
-                && !t.ends_with(':')
-                && t.split(':').next().unwrap_or("").chars().all(|c| c.is_ascii_hexdigit())
-        })
-        .count();
+    // Pure-Rust instruction audit (always runs): every executable section holds fixed 4-byte
+    // AArch64 instructions; `cset Rd, cond` is the alias of `csinc Rd, zr, zr, !cond`.
+    let kern_info = common::parse_elf64(&kern_elf);
+    let mut insn_count = 0usize;
+    let mut cset_count = 0usize;
+    for sec in kern_info.sections.iter().filter(|s| s.flags & 0x4 != 0 && s.sh_type == 1) {
+        for word in kern_elf[sec.offset..sec.offset + sec.size].chunks_exact(4) {
+            let insn = u32::from_le_bytes(word.try_into().unwrap());
+            insn_count += 1;
+            if insn & 0x7fff_0fe0 == 0x1a9f_07e0 {
+                cset_count += 1;
+            }
+        }
+    }
     assert!(
-        insn_lines <= 72,
-        "expected <= 72 AArch64 instructions (down from 114), got {insn_lines}:\n{disasm}"
+        insn_count <= 72,
+        "expected <= 72 AArch64 instructions (down from 114), got {insn_count}"
     );
-    assert!(
-        !disasm.contains("cset"),
-        "Cmp+BrCond fusion should eliminate `cset` in bench_mix_hash & bench_dot_clamp:\n{disasm}"
+    assert_eq!(
+        cset_count, 0,
+        "Cmp+BrCond fusion should eliminate `cset` in bench_mix_hash & bench_dot_clamp"
     );
 
-    if cfg!(target_arch = "aarch64")
-        && Command::new("gcc")
-            .arg("--version")
+    // Cross-check with binutils `objdump -d` when the host provides it.
+    if let Some(objdump) = common::host_tool("objdump") {
+        let objdump = Command::new(objdump)
+            .args(["-d", obj_path.to_str().unwrap()])
             .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-    {
+            .unwrap();
+        let disasm = String::from_utf8_lossy(&objdump.stdout);
+        let insn_lines = disasm
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                t.contains(':')
+                    && !t.ends_with(':')
+                    && t.split(':').next().unwrap_or("").chars().all(|c| c.is_ascii_hexdigit())
+            })
+            .count();
+        assert!(
+            insn_lines <= 72,
+            "expected <= 72 AArch64 instructions (down from 114), got {insn_lines}:\n{disasm}"
+        );
+        assert!(
+            !disasm.contains("cset"),
+            "Cmp+BrCond fusion should eliminate `cset` in bench_mix_hash & bench_dot_clamp:\n{disasm}"
+        );
+    }
+
+    if let Some(gcc) = common::native_aarch64_gcc() {
         let driver = dir.join("driver.c");
         let exe = dir.join("exe");
         fs::write(
@@ -790,7 +861,7 @@ fn round3_parallel_64_tu_bit_exact_and_peephole_kernels() {
             "#,
         )
         .unwrap();
-        assert!(Command::new("gcc")
+        assert!(Command::new(&gcc)
             .args([
                 "-O2",
                 driver.to_str().unwrap(),

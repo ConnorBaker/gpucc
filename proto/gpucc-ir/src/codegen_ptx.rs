@@ -141,20 +141,23 @@ pub fn emit_ptx_module_with_arch(module: &MirModule, gpu_arch: &str) -> Result<S
     }
 
     // 4. Emit `.func` helpers BEFORE `.entry` kernels so intra-TU calls need no forward prototype.
-    for func in module
+    let device_symbols = module.device_symbols();
+    for (func, sym) in module
         .funcs
         .iter()
-        .filter(|f| f.exec_space != ExecSpace::GlobalKernel)
+        .zip(&device_symbols)
+        .filter(|(f, _)| f.exec_space != ExecSpace::GlobalKernel)
     {
-        emit_ptx_func(&mut out, func)?;
+        emit_ptx_func(&mut out, func, sym)?;
         writeln!(out).unwrap();
     }
-    for func in module
+    for (func, sym) in module
         .funcs
         .iter()
-        .filter(|f| f.exec_space == ExecSpace::GlobalKernel)
+        .zip(&device_symbols)
+        .filter(|(f, _)| f.exec_space == ExecSpace::GlobalKernel)
     {
-        emit_ptx_func(&mut out, func)?;
+        emit_ptx_func(&mut out, func, sym)?;
         writeln!(out).unwrap();
     }
 
@@ -178,7 +181,19 @@ fn emit_ptx_extern_func(out: &mut String, ext: &MirExtern) {
         if i > 0 {
             write!(out, ", ").unwrap();
         }
-        write!(out, ".param {} {}_param_{i}", ptx_param_type(pty), ext.name).unwrap();
+        // By-value struct parameters must match the defining TU's `.param .align A .b8 p[SZ]`.
+        if let Some((sz, al)) = ext.param_struct_layouts.get(i).and_then(|x| *x) {
+            write!(
+                out,
+                ".param .align {} .b8 {}_param_{i}[{}]",
+                al.max(1),
+                ext.name,
+                sz.max(1)
+            )
+            .unwrap();
+        } else {
+            write!(out, ".param {} {}_param_{i}", ptx_param_type(pty), ext.name).unwrap();
+        }
     }
     writeln!(out, ");").unwrap();
 }
@@ -215,15 +230,20 @@ fn vreg_name(func: &MirFunc, vreg: u32) -> String {
     }
 }
 
-fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
+/// `entry_symbol` is the device symbol of a `__global__` kernel (`MirModule::device_symbols`):
+/// the source name, or a module-unique name for `static __global__` kernels.
+fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result<(), String> {
     let is_kernel = func.exec_space == ExecSpace::GlobalKernel;
-    let vis = if func.linkage == SymLinkage::Local && !is_kernel {
+    // `static` (`SymLinkage::Local`) functions AND `static __global__` kernels stay module-local
+    // (no `.visible`), so same-named `static` kernels in different `-fgpu-rdc` TUs do not collide
+    // as duplicate global symbols in `nvlink`.
+    let vis = if func.linkage == SymLinkage::Local {
         ""
     } else {
         ".visible "
     };
     if is_kernel {
-        write!(out, ".visible .entry {}(", func.name).unwrap();
+        write!(out, "{vis}.entry {entry_symbol}(").unwrap();
     } else if func.ret_ty == MirType::Void {
         write!(out, "{vis}.func {}(", func.name).unwrap();
     } else {
@@ -308,6 +328,8 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
             .any(|i| matches!(i.op, MirOp::SharedAddr | MirOp::ConstVarAddr));
 
     let mut staged_call_args: Vec<(u32, MirType)> = Vec::new();
+    // `Some((size, align))` for each staged argument that is a by-value struct (`CallArgStruct`).
+    let mut staged_struct_layouts: Vec<Option<(u32, u32)>> = Vec::new();
     let mut call_site_id = 0u32;
 
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
@@ -628,8 +650,18 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                 MirOp::CallArg => {
                     if inst.aux == 0 {
                         staged_call_args.clear();
+                        staged_struct_layouts.clear();
                     }
                     staged_call_args.push((inst.src0, inst.ty));
+                    staged_struct_layouts.push(None);
+                }
+                MirOp::CallArgStruct => {
+                    if inst.aux == 0 {
+                        staged_call_args.clear();
+                        staged_struct_layouts.clear();
+                    }
+                    staged_call_args.push((inst.src0, MirType::Ptr));
+                    staged_struct_layouts.push(Some(inst.call_arg_struct_layout()));
                 }
                 MirOp::Call => {
                     let callee = &func.call_symbols[inst.src0 as usize];
@@ -647,6 +679,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                         )?;
                         call_site_id += 1;
                         staged_call_args.clear();
+                        staged_struct_layouts.clear();
                         continue;
                     }
                     if try_emit_ptx_builtin_intrinsic(
@@ -657,6 +690,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                         &staged_call_args,
                     )? {
                         staged_call_args.clear();
+                        staged_struct_layouts.clear();
                         continue;
                     }
 
@@ -666,10 +700,46 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     let mut arg_names = Vec::with_capacity(staged_call_args.len());
                     for (ai, &(av, aty)) in staged_call_args.iter().enumerate() {
                         let pname = format!("c{cid}_arg{ai}");
-                        let pty = ptx_param_type(aty);
                         let reg = vreg_name(func, av);
-                        writeln!(out, "        .param {pty} {pname};").unwrap();
-                        writeln!(out, "        st.param{pty} [{pname}], {reg};").unwrap();
+                        if let Some((sz, al)) = staged_struct_layouts[ai] {
+                            // By-value struct: declare `.param .align A .b8 cN_argK[SZ]` exactly as
+                            // the callee's `.func` signature does, and copy the bytes at `*reg`
+                            // into it in the same `u64` / `u32` / byte chunks the callee reads back.
+                            let sz = sz.max(1);
+                            writeln!(
+                                out,
+                                "        .param .align {} .b8 {pname}[{sz}];",
+                                al.max(1)
+                            )
+                            .unwrap();
+                            let mut off = 0u32;
+                            if al >= 8 {
+                                while off + 8 <= sz {
+                                    writeln!(out, "        ld.u64 %rdtmp0, [{reg}+{off}];").unwrap();
+                                    writeln!(out, "        st.param.u64 [{pname}+{off}], %rdtmp0;")
+                                        .unwrap();
+                                    off += 8;
+                                }
+                            }
+                            if al >= 4 {
+                                while off + 4 <= sz {
+                                    writeln!(out, "        ld.u32 %rtmp0, [{reg}+{off}];").unwrap();
+                                    writeln!(out, "        st.param.u32 [{pname}+{off}], %rtmp0;")
+                                        .unwrap();
+                                    off += 4;
+                                }
+                            }
+                            while off < sz {
+                                writeln!(out, "        ld.u8 %rtmp0, [{reg}+{off}];").unwrap();
+                                writeln!(out, "        st.param.b8 [{pname}+{off}], %rtmp0;")
+                                    .unwrap();
+                                off += 1;
+                            }
+                        } else {
+                            let pty = ptx_param_type(aty);
+                            writeln!(out, "        .param {pty} {pname};").unwrap();
+                            writeln!(out, "        st.param{pty} [{pname}], {reg};").unwrap();
+                        }
                         arg_names.push(pname);
                     }
                     let args_joined = arg_names.join(", ");
@@ -687,6 +757,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     }
                     writeln!(out, "    }}").unwrap();
                     staged_call_args.clear();
+                    staged_struct_layouts.clear();
                 }
                 MirOp::Br => {
                     writeln!(out, "    bra $L_{}_bb{};", func.name, inst.src0).unwrap();

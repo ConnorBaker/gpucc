@@ -7,6 +7,8 @@
 //! 4. `EM_X86_64` ELF64 `.o` validation via `/usr/bin/readelf -h -s -r`.
 //! 5. CLI binary `gpucc-ir compile ... --target=aarch64|x86_64|ptx -o ...` end-to-end test.
 
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
@@ -17,17 +19,10 @@ use gpucc_ir::{compile_pipeline, compile_to_target, emit_target_artifact, Target
 const PTXAS_BIN_FALLBACK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
 
+/// NVIDIA `ptxas` from `PATH` or the pinned Nix store path; `None` inside pure Nix sandboxes
+/// (`GPUCC_PURE_SANDBOX`), where only the pure-Rust PTX text assertions run.
 fn find_ptxas() -> Option<PathBuf> {
-    if Command::new("ptxas")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return Some(PathBuf::from("ptxas"));
-    }
-    let fb = PathBuf::from(PTXAS_BIN_FALLBACK);
-    fb.exists().then_some(fb)
+    common::try_resolve_tool("ptxas", PTXAS_BIN_FALLBACK)
 }
 
 fn scratch_dir(name: &str) -> PathBuf {
@@ -298,7 +293,15 @@ int main(void) {
     let exe_path = dir.join("verify_aarch64_bin");
     fs::write(&driver_path, driver_c).unwrap();
 
-    let link_out = Command::new("gcc")
+    // Native link + run needs the host `gcc` (absent in pure Nix sandboxes).
+    let Some(gcc) = common::native_aarch64_gcc() else {
+        common::skip_note(
+            "verify_aarch64_elf_native_link_and_run_via_gcc",
+            "no native AArch64 gcc (pure sandbox?) - skipped link + run",
+        );
+        return;
+    };
+    let link_out = Command::new(&gcc)
         .arg("-Wall")
         .arg("-Wextra")
         .arg(&driver_path)
@@ -365,7 +368,15 @@ fn verify_aarch64_register_spilling_across_loops_and_freestanding_svc() {
     fs::write(&obj_path, &elf_bytes).unwrap();
 
     // Link freestanding (`-nostdlib`) using our emitted `_start` + `svc #0` syscall exit!
-    let link_out = Command::new("gcc")
+    // Native link + run needs the host `gcc` (absent in pure Nix sandboxes).
+    let Some(gcc) = common::native_aarch64_gcc() else {
+        common::skip_note(
+            "verify_aarch64_register_spilling_across_loops_and_freestanding_svc",
+            "no native AArch64 gcc (pure sandbox?) - skipped link + run",
+        );
+        return;
+    };
+    let link_out = Command::new(&gcc)
         .arg("-nostdlib")
         .arg(&obj_path)
         .arg("-o")
@@ -421,13 +432,46 @@ fn verify_x86_64_elf_with_readelf_and_cli_binary() {
         );
     }
 
-    let readelf_out = Command::new("readelf")
+    const EXPECTED_SYMS: [&str; 6] = [
+        "eval_struct_and_exprs",
+        "eval_loop_and_calls",
+        "read_rodata_magic",
+        "scale_add__i32",
+        "scale_add__f32",
+        "host_callback",
+    ];
+
+    // Pure-Rust ELF validation (always runs, including inside pure Nix sandboxes).
+    let x86_elf = common::parse_elf64(&fs::read(&x86_obj_path).unwrap());
+    assert_eq!(x86_elf.e_type, common::ET_REL, "expected ET_REL");
+    assert_eq!(x86_elf.e_machine, common::EM_X86_64, "expected EM_X86_64");
+    assert!(
+        x86_elf.has_reloc_type(common::R_X86_64_PLT32),
+        "missing R_X86_64_PLT32 call relocation"
+    );
+    assert!(
+        x86_elf.has_reloc_type(common::R_X86_64_PC32),
+        "missing R_X86_64_PC32 .rodata relocation"
+    );
+    for sym in EXPECTED_SYMS {
+        assert!(x86_elf.has_symbol(sym), "expected symbol `{sym}` in x86_64 symtab");
+    }
+
+    // Cross-check via binutils `readelf -h -s -r` when the host provides it.
+    let Some(readelf) = common::host_tool("readelf") else {
+        common::skip_note(
+            "verify_x86_64_elf_with_readelf_and_cli_binary",
+            "readelf unavailable (pure sandbox?) - binutils cross-check skipped",
+        );
+        return;
+    };
+    let readelf_out = Command::new(readelf)
         .arg("-h")
         .arg("-s")
         .arg("-r")
         .arg(&x86_obj_path)
         .output()
-        .expect("failed to run /usr/bin/readelf");
+        .expect("failed to run readelf");
 
     assert!(readelf_out.status.success());
     let report = String::from_utf8_lossy(&readelf_out.stdout);
@@ -448,14 +492,7 @@ fn verify_x86_64_elf_with_readelf_and_cli_binary() {
         report.contains("R_X86_64_PC32"),
         "missing R_X86_64_PC32 .rodata relocation:\n{report}"
     );
-    for sym in [
-        "eval_struct_and_exprs",
-        "eval_loop_and_calls",
-        "read_rodata_magic",
-        "scale_add__i32",
-        "scale_add__f32",
-        "host_callback",
-    ] {
+    for sym in EXPECTED_SYMS {
         assert!(
             report.contains(sym),
             "expected symbol `{sym}` in x86_64 symtab:\n{report}"

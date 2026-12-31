@@ -11,6 +11,7 @@ use crate::hir::{
     ExecSpace, HirBinOp, HirFunc, HirLValue, HirModule, HirOpId, HirOpKind, HirStmt, HirStmtId,
     HirSymId, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, SymLinkage, TypeId,
 };
+use crate::layout_euler::align_up;
 use crate::liveness::{analyze_liveness, LivenessBlock, LivenessResult, LivenessTransfer};
 
 pub const NO_VREG: u32 = u32::MAX;
@@ -162,6 +163,10 @@ pub enum MirOp {
     // Function calls
     /// Stage call argument `aux` from `src0` immediately prior to `Call`.
     CallArg = 70,
+    /// Stage by-value C `struct` call argument `aux`: `src0 (Ptr)` addresses a caller-owned,
+    /// zero-padded temporary copy whose stack slot is rounded up to a multiple of 8 bytes, and
+    /// `src1` packs `(log2(align) << 24) | byte_size` (see `MirInst::call_arg_struct`).
+    CallArgStruct = 72,
     /// `dst = call symbols[src0](num_args = aux)`
     Call = 71,
 
@@ -202,6 +207,37 @@ impl MirInst {
         }
     }
 
+    /// Largest by-value `struct` size representable in a `CallArgStruct` (`src1` low 24 bits).
+    pub const MAX_CALL_ARG_STRUCT_BYTES: u32 = (1 << 24) - 1;
+
+    /// Build a `CallArgStruct` passing the `byte_size`/`align` struct at `*src_ptr` as argument `arg_idx`.
+    #[inline]
+    pub fn call_arg_struct(src_ptr: u32, arg_idx: u16, byte_size: u32, align: u32) -> Self {
+        assert!(
+            byte_size <= Self::MAX_CALL_ARG_STRUCT_BYTES,
+            "by-value struct argument of {byte_size} bytes exceeds the 16 MiB `CallArgStruct` limit"
+        );
+        let align_log2 = align.max(1).next_power_of_two().trailing_zeros();
+        Self {
+            op: MirOp::CallArgStruct,
+            ty: MirType::Ptr,
+            aux: arg_idx,
+            dst: NO_VREG,
+            src0: src_ptr,
+            src1: (align_log2 << 24) | byte_size,
+        }
+    }
+
+    /// `(byte_size, align)` of the by-value struct staged by a `CallArgStruct`.
+    #[inline]
+    pub fn call_arg_struct_layout(&self) -> (u32, u32) {
+        debug_assert_eq!(self.op, MirOp::CallArgStruct);
+        (
+            self.src1 & Self::MAX_CALL_ARG_STRUCT_BYTES,
+            1u32 << (self.src1 >> 24),
+        )
+    }
+
     #[inline]
     pub fn const_int_val(&self) -> i64 {
         (((self.src1 as u64) << 32) | (self.src0 as u64)) as i64
@@ -219,6 +255,7 @@ impl MirInst {
             MirOp::Store
                 | MirOp::ParamStructCopy
                 | MirOp::CallArg
+                | MirOp::CallArgStruct
                 | MirOp::Call
                 | MirOp::Br
                 | MirOp::BrCond
@@ -254,6 +291,7 @@ impl MirInst {
             | MirOp::ParamStructCopy
             | MirOp::Load
             | MirOp::CallArg
+            | MirOp::CallArgStruct
             | MirOp::BrCond => ([self.src0, 0], 1),
             MirOp::Ret => {
                 if self.src0 != NO_VREG {
@@ -359,6 +397,9 @@ pub struct MirExtern {
     pub exec_space: ExecSpace,
     pub ret_ty: MirType,
     pub param_tys: Vec<MirType>,
+    /// `Some((size, align))` when parameter `i` is a by-value C `struct` parameter (may be shorter
+    /// than `param_tys` for synthesized runtime externs, which take no struct parameters).
+    pub param_struct_layouts: Vec<Option<(u32, u32)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -370,6 +411,93 @@ pub struct MirModule {
     pub data_objects: Vec<DataObject>,
     pub init_array_funcs: Vec<String>,
     pub embedded_fatbin: Option<EmbeddedFatbin>,
+}
+
+impl MirModule {
+    /// Deterministic 64-bit FNV-1a fingerprint of this module's code and `__constant__` data.
+    ///
+    /// Used to derive module-unique device symbols for `static __global__` kernels (see
+    /// [`device_kernel_symbol`]). Two modules only share a fingerprint when their device code is
+    /// identical, in which case their same-named static kernels are interchangeable.
+    pub fn content_fingerprint(&self) -> u64 {
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            // Length/terminator byte so adjacent fields cannot alias each other.
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for f in &self.funcs {
+            mix(&mut h, f.name.as_bytes());
+            mix(&mut h, &[f.ret_ty as u8, f.linkage as u8, f.exec_space as u8]);
+            for &pty in &f.param_tys {
+                mix(&mut h, &[pty as u8]);
+            }
+            for slot in &f.stack_slots {
+                mix(&mut h, &slot.size.to_le_bytes());
+            }
+            for inst in &f.insts {
+                let mut raw = [0u8; 16];
+                raw[0] = inst.op as u8;
+                raw[1] = inst.ty as u8;
+                raw[2..4].copy_from_slice(&inst.aux.to_le_bytes());
+                raw[4..8].copy_from_slice(&inst.dst.to_le_bytes());
+                raw[8..12].copy_from_slice(&inst.src0.to_le_bytes());
+                raw[12..16].copy_from_slice(&inst.src1.to_le_bytes());
+                mix(&mut h, &raw);
+            }
+            for sym in &f.call_symbols {
+                mix(&mut h, sym.as_bytes());
+            }
+            for asm in &f.inline_asms {
+                mix(&mut h, format!("{asm:?}").as_bytes());
+            }
+        }
+        for cv in &self.const_vars {
+            mix(&mut h, cv.name.as_bytes());
+            mix(&mut h, &cv.byte_size.to_le_bytes());
+            if let Some(init) = &cv.init_bytes {
+                mix(&mut h, init);
+            }
+        }
+        for s in &self.rodata_strings {
+            mix(&mut h, s.as_bytes());
+        }
+        h
+    }
+
+    /// Device-side symbol names of this module's functions, index-aligned with `funcs`
+    /// (see [`device_kernel_symbol`]).
+    pub fn device_symbols(&self) -> Vec<String> {
+        let has_static_kernel = self
+            .funcs
+            .iter()
+            .any(|f| f.exec_space == ExecSpace::GlobalKernel && f.linkage == SymLinkage::Local);
+        let fp = if has_static_kernel {
+            self.content_fingerprint()
+        } else {
+            0
+        };
+        self.funcs.iter().map(|f| device_kernel_symbol(f, fp)).collect()
+    }
+}
+
+/// Device-side (PTX / `__cudaRegisterFunction`) symbol of `func`.
+///
+/// `static __global__` kernels are module-local `.entry` symbols. After an `-fgpu-rdc` `nvlink`
+/// several TUs' static kernels share ONE device image and the CUDA runtime looks kernels up by
+/// name, so two `static __global__ void k(...)` in different TUs would both resolve to whichever
+/// `k` comes first. They therefore get a module-unique name
+/// `__gpucc_static_<module fingerprint>_<name>`; every other function keeps its source name.
+pub fn device_kernel_symbol(func: &MirFunc, module_fingerprint: u64) -> String {
+    if func.exec_space == ExecSpace::GlobalKernel && func.linkage == SymLinkage::Local {
+        format!("__gpucc_static_{module_fingerprint:016x}_{}", func.name)
+    } else {
+        func.name.clone()
+    }
 }
 
 /// Heterogeneous Host + GPU Device (`gpu.module`) split result.
@@ -392,6 +520,17 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
                 .param_tys
                 .iter()
                 .map(|&t| MirType::from_hir(t, &hir.types))
+                .collect(),
+            param_struct_layouts: ef
+                .param_tys
+                .iter()
+                .map(|&t| match *hir.types.get(t) {
+                    HirType::Struct(sid) => {
+                        let layout = &hir.types.structs[sid.0 as usize].layout;
+                        Some((layout.total_size, layout.align))
+                    }
+                    _ => None,
+                })
                 .collect(),
         })
         .collect();
@@ -1166,6 +1305,43 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
+    /// Copy the `size`-byte struct at `*src_ptr` into a fresh caller-owned stack temporary and
+    /// return its address. The temporary's slot is rounded up to a whole number of 8-byte words
+    /// with the trailing partial word zeroed, so backends can load full 64-bit chunks from it
+    /// (zero-padded tail) and may hand its address to the callee as an indirect by-value copy.
+    fn materialize_struct_arg_copy(&mut self, src_ptr: u32, size: u32, align: u32) -> u32 {
+        let padded = align_up(size.max(1), 8);
+        let slot = self.stack_slots.len() as u32;
+        self.stack_slots.push(MirStackSlot {
+            size: padded,
+            align: align.max(8),
+        });
+        let tmp = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::StackAddr,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: tmp,
+            src0: slot,
+            src1: 0,
+        });
+        if size % 8 != 0 {
+            let zero = self.new_vreg(MirType::I64);
+            self.emit(MirInst::const_int(zero, MirType::I64, 0));
+            let tail = self.offset_ptr(tmp, padded - 8);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::I64,
+                aux: 0,
+                dst: NO_VREG,
+                src0: tail,
+                src1: zero,
+            });
+        }
+        self.emit_memcpy_fixed(tmp, src_ptr, size, align);
+        tmp
+    }
+
     fn offset_ptr(&mut self, base_ptr: u32, byte_offset: u32) -> u32 {
         if byte_offset == 0 {
             return base_ptr;
@@ -1316,6 +1492,19 @@ impl<'a> MirBuilder<'a> {
                     dst
                 }
             }
+            HirOpKind::FuncAddr(name) => {
+                let sid = self.intern_callee(name);
+                let dst = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::SymbolAddr,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst,
+                    src0: sid,
+                    src1: 0,
+                });
+                dst
+            }
             HirOpKind::GpuBuiltin(b) => {
                 let dst = self.new_vreg(MirType::I32);
                 self.emit(MirInst {
@@ -1336,6 +1525,24 @@ impl<'a> MirBuilder<'a> {
                         let elem_ty = self.hf.ops[arg.0 as usize].ty;
                         self.lower_element_ptr(*base, *index, elem_ty)
                     }
+                    // `&s.field` / `&p->field`: the field's ADDRESS (`base + offset`), never a load!
+                    HirOpKind::Field {
+                        base,
+                        struct_id,
+                        field_idx,
+                        ..
+                    } => {
+                        let base_ptr = self.lower_op(*base);
+                        let offset = self.types.structs[struct_id.0 as usize]
+                            .layout
+                            .field_offsets[*field_idx as usize];
+                        self.offset_ptr(base_ptr, offset)
+                    }
+                    // `&*p` is `p` itself.
+                    HirOpKind::Unary {
+                        op: HirUnaryOp::Deref,
+                        arg: inner,
+                    } => self.lower_op(*inner),
                     _ => self.lower_op(*arg),
                 },
                 HirUnaryOp::Deref => {
@@ -1477,10 +1684,36 @@ impl<'a> MirBuilder<'a> {
                     return dst;
                 }
 
+                // `unsigned int` is value-preserving when widened or converted to `float`:
+                // zero-extend to 64 bits (`(long)0x80000000u == 2147483648L`), and convert
+                // `U32 -> F32` through the zero-extended value with a 64-bit signed conversion
+                // (`(float)0xffffffffu == 4294967296.0f`, never `-1.0f`).
+                let src_is_u32 = src_mty == MirType::I32 && self.types.is_unsigned(src_hir_ty);
+                if src_is_u32 && dst_mty == MirType::F32 {
+                    let wide = self.new_vreg(MirType::I64);
+                    self.emit(MirInst {
+                        op: MirOp::ZExt32To64,
+                        ty: MirType::I64,
+                        aux: 0,
+                        dst: wide,
+                        src0: src,
+                        src1: 0,
+                    });
+                    let dst = self.new_vreg(MirType::F32);
+                    self.emit(MirInst {
+                        op: MirOp::SIToF32,
+                        ty: MirType::F32,
+                        aux: 0,
+                        dst,
+                        src0: wide,
+                        src1: 0,
+                    });
+                    return dst;
+                }
+
                 let cop = match (src_mty, dst_mty) {
-                    (MirType::I32, MirType::I64) => MirOp::SExt32To64,
-                    (MirType::I32, MirType::U64 | MirType::Ptr) => {
-                        if self.types.is_unsigned(src_hir_ty) || dst_mty == MirType::Ptr {
+                    (MirType::I32, MirType::I64 | MirType::U64 | MirType::Ptr) => {
+                        if src_is_u32 || dst_mty == MirType::Ptr {
                             MirOp::ZExt32To64
                         } else {
                             MirOp::SExt32To64
@@ -1663,11 +1896,32 @@ impl<'a> MirBuilder<'a> {
             } => {
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                let mut arg_vregs = Vec::with_capacity(*args_len as usize);
+                // Phase 1: evaluate EVERY argument (including the temporary copies of by-value
+                // structs) before staging any of them, so no argument evaluation runs between two
+                // `CallArg`s and clobbers already-loaded ABI argument registers.
+                let mut staged: Vec<(u32, Option<(u32, u32)>)> =
+                    Vec::with_capacity(*args_len as usize);
                 for idx in s..e {
-                    arg_vregs.push(self.lower_op(self.hf.call_args[idx]));
+                    let arg_op = self.hf.call_args[idx];
+                    let av = self.lower_op(arg_op);
+                    if let HirType::Struct(sid) = *self.types.get(self.hf.ops[arg_op.0 as usize].ty)
+                    {
+                        let layout = &self.types.structs[sid.0 as usize].layout;
+                        let (size, align) = (layout.total_size, layout.align);
+                        let copy = self.materialize_struct_arg_copy(av, size, align);
+                        staged.push((copy, Some((size, align))));
+                    } else {
+                        staged.push((av, None));
+                    }
                 }
-                for (arg_i, av) in arg_vregs.into_iter().enumerate() {
+                // Phase 2: stage arguments in order. A by-value `struct` is passed by the target
+                // ABI (1..=2 GPRs / stack words / indirect copy on hosts, `.param .b8[]` in PTX),
+                // NOT as a pointer scalar.
+                for (arg_i, (av, struct_layout)) in staged.into_iter().enumerate() {
+                    if let Some((size, align)) = struct_layout {
+                        self.emit(MirInst::call_arg_struct(av, arg_i as u16, size, align));
+                        continue;
+                    }
                     let aty = self.vreg_types[av as usize];
                     self.emit(MirInst {
                         op: MirOp::CallArg,
@@ -1766,8 +2020,15 @@ fn lower_hir_func(
                 let is_struct = matches!(types.get(sym.ty), HirType::Struct(_));
                 if is_struct || sym.address_taken {
                     let slot = builder.stack_slots.len() as u32;
+                    let mut size = types.size_of(sym.ty).max(1);
+                    if is_struct && sym.is_param {
+                        // Host `ParamStructCopy` stores whole 64-bit ABI words: round the slot of
+                        // a by-value struct parameter up so a 12-byte struct's second word cannot
+                        // overwrite the neighbouring slot or the saved frame record.
+                        size = align_up(size, 8);
+                    }
                     builder.stack_slots.push(MirStackSlot {
-                        size: types.size_of(sym.ty).max(1),
+                        size,
                         align: types.align_of(sym.ty).max(1),
                     });
                     builder

@@ -269,6 +269,24 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
                 }
                 max_stack = max_stack.max(cur_stack);
             }
+            MirOp::CallArgStruct => {
+                if inst.aux == 0 {
+                    cur_ngrn = 0;
+                    cur_nsrn = 0;
+                    cur_stack = 0;
+                }
+                let (sz, _) = inst.call_arg_struct_layout();
+                match classify_aapcs64_struct_arg(sz, cur_ngrn as u8) {
+                    AArch64StructArg::Gprs(n) => cur_ngrn += n as u32,
+                    AArch64StructArg::StackWords(n) => {
+                        cur_ngrn = 8;
+                        cur_stack += n;
+                    }
+                    AArch64StructArg::IndirectGpr => cur_ngrn += 1,
+                    AArch64StructArg::IndirectStack => cur_stack += 1,
+                }
+                max_stack = max_stack.max(cur_stack);
+            }
             MirOp::Call => {
                 max_stack = max_stack.max(cur_stack);
                 cur_ngrn = 0;
@@ -279,6 +297,40 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
         }
     }
     max_stack
+}
+
+/// AAPCS64 placement of one by-value integer-class composite given the next free GPR `ngrn`.
+/// Shared by the incoming (`ParamStructCopy`) and outgoing (`CallArgStruct`) sides so caller and
+/// callee can never disagree.
+///
+/// NOTE: every struct is classified as an INTEGER composite. Homogeneous floating-point
+/// aggregates (e.g. `struct { float x, y; }`) are therefore passed consistently between
+/// gpucc-compiled functions, but not as external AAPCS64 C code expects them (`s0`/`s1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AArch64StructArg {
+    /// `<= 16` bytes with enough GPRs left: `n` consecutive registers `x[ngrn..ngrn + n]`.
+    Gprs(u8),
+    /// `<= 16` bytes without enough GPRs left: `n` stack words, and `NGRN` becomes 8.
+    StackWords(u32),
+    /// `> 16` bytes: pointer to a caller-owned copy in `x[ngrn]`.
+    IndirectGpr,
+    /// `> 16` bytes with no GPR left: pointer to a caller-owned copy in one stack word.
+    IndirectStack,
+}
+
+fn classify_aapcs64_struct_arg(byte_size: u32, ngrn: u8) -> AArch64StructArg {
+    if byte_size <= 16 {
+        let regs_needed = byte_size.div_ceil(8).max(1) as u8;
+        if ngrn + regs_needed <= 8 {
+            AArch64StructArg::Gprs(regs_needed)
+        } else {
+            AArch64StructArg::StackWords(regs_needed as u32)
+        }
+    } else if ngrn < 8 {
+        AArch64StructArg::IndirectGpr
+    } else {
+        AArch64StructArg::IndirectStack
+    }
 }
 
 fn emit_aarch64_function(
@@ -351,25 +403,27 @@ fn emit_aarch64_function(
 
     for (i, &pty) in func.param_tys.iter().enumerate() {
         if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
-            if sz <= 16 {
-                let regs_needed = sz.div_ceil(8).max(1) as u8;
-                if ngrn + regs_needed <= 8 {
+            match classify_aapcs64_struct_arg(sz, ngrn) {
+                AArch64StructArg::Gprs(num_regs) => {
                     param_locs.push(AArch64ParamLoc::StructGprs {
                         first_reg: ngrn,
-                        num_regs: regs_needed,
+                        num_regs,
                     });
-                    ngrn += regs_needed;
-                } else {
+                    ngrn += num_regs;
+                }
+                AArch64StructArg::StackWords(words) => {
                     ngrn = 8;
                     param_locs.push(AArch64ParamLoc::Stack(nsaa_slots));
-                    nsaa_slots += regs_needed as u32;
+                    nsaa_slots += words;
                 }
-            } else if ngrn < 8 {
-                param_locs.push(AArch64ParamLoc::StructIndirectGpr(ngrn));
-                ngrn += 1;
-            } else {
-                param_locs.push(AArch64ParamLoc::StructIndirectStack(nsaa_slots));
-                nsaa_slots += 1;
+                AArch64StructArg::IndirectGpr => {
+                    param_locs.push(AArch64ParamLoc::StructIndirectGpr(ngrn));
+                    ngrn += 1;
+                }
+                AArch64StructArg::IndirectStack => {
+                    param_locs.push(AArch64ParamLoc::StructIndirectStack(nsaa_slots));
+                    nsaa_slots += 1;
+                }
             }
         } else if pty.is_float() {
             if nsrn < 8 {
@@ -1084,6 +1138,45 @@ fn emit_aarch64_inst(
                     } else {
                         push_u32(code, enc_str_u32(rs, 31, off));
                     }
+                }
+            }
+        }
+        MirOp::CallArgStruct => {
+            if inst.aux == 0 {
+                *call_ngrn = 0;
+                *call_nsrn = 0;
+                *call_stack_idx = 0;
+            }
+            // `src0` addresses a caller-owned copy padded to whole zero-filled 8-byte words, so
+            // full 64-bit loads below never read past the struct. Argument registers `x0..x7`
+            // are never allocated to vregs, so loading them one by one cannot clobber `src_ptr`.
+            let (sz, _al) = inst.call_arg_struct_layout();
+            let src_ptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            match classify_aapcs64_struct_arg(sz, *call_ngrn) {
+                AArch64StructArg::Gprs(num_regs) => {
+                    for w in 0..num_regs {
+                        push_u32(code, enc_ldr_u64(*call_ngrn + w, src_ptr, (w as u32) * 8));
+                    }
+                    *call_ngrn += num_regs;
+                }
+                AArch64StructArg::StackWords(words) => {
+                    *call_ngrn = 8;
+                    for w in 0..words {
+                        let off = (*call_stack_idx + w) * 8;
+                        push_u32(code, enc_ldr_u64(SCRATCH1, src_ptr, w * 8));
+                        push_u32(code, enc_str_u64(SCRATCH1, 31, off));
+                    }
+                    *call_stack_idx += words;
+                }
+                AArch64StructArg::IndirectGpr => {
+                    let dst_x = *call_ngrn;
+                    *call_ngrn += 1;
+                    push_u32(code, enc_mov_reg(true, dst_x, src_ptr));
+                }
+                AArch64StructArg::IndirectStack => {
+                    let off = (*call_stack_idx) * 8;
+                    *call_stack_idx += 1;
+                    push_u32(code, enc_str_u64(src_ptr, 31, off));
                 }
             }
         }

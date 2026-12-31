@@ -349,6 +349,9 @@ pub enum HirOpKind {
         is_array: bool,
     },
     GpuBuiltin(GpuBuiltin),
+    /// Function-to-pointer decay (`&fn_name` or bare `fn_name`): the address of a declared
+    /// function or `__global__` kernel host launch stub (lowers to `MirOp::SymbolAddr`).
+    FuncAddr(String),
     Unary {
         op: HirUnaryOp,
         arg: HirOpId,
@@ -2514,7 +2517,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let base_op = if is_arrow {
                     self.lower_cartesian_node(tree, base_node, scope)?
                 } else {
-                    self.lower_address_of_lvalue(tree, base_node, scope)?
+                    self.lower_member_base(tree, base_node, scope)?
                 };
                 let base_ty = self.ops[base_op.0 as usize].ty;
                 let sid = match *self.ctx.types.get(base_ty) {
@@ -2597,10 +2600,86 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         ))
                     };
                 }
+                // `&fn_name`: function-to-pointer decay of a declared function / `__global__` kernel.
+                if self.ctx.get_func_sig(name).is_some() {
+                    return Ok(self.push_func_addr(name));
+                }
                 Err(format!("undefined variable `{name}`"))
+            }
+            // `&base[index]`: the element's address `base + index * sizeof(T)` typed `T*`.
+            ExprNodeKind::Index => {
+                let base = self.lower_cartesian_node(tree, tree.left[node as usize], scope)?;
+                let index = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
+                let base_ty = self.ops[base.0 as usize].ty;
+                let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) else {
+                    return Err("indexed value is not a pointer".to_string());
+                };
+                let elem_op = self.push_op(HirOpKind::Index { base, index }, elem_ty);
+                let pty = self.ctx.types.intern_ptr(elem_ty);
+                Ok(self.push_op(
+                    HirOpKind::Unary {
+                        op: HirUnaryOp::AddrOf,
+                        arg: elem_op,
+                    },
+                    pty,
+                ))
+            }
+            // `&*p` is `p` itself.
+            ExprNodeKind::Unary(UnaryExprOp::Deref) => {
+                let ptr = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
+                let ptr_ty = self.ops[ptr.0 as usize].ty;
+                if !matches!(self.ctx.types.get(ptr_ty), HirType::Ptr(_)) {
+                    return Err("dereference of non-pointer".to_string());
+                }
+                Ok(ptr)
+            }
+            // `&s.field` / `&p->field`: the field's address `base + offsetof(field)` typed `F*`.
+            ExprNodeKind::Binary(BinExprOp::Dot | BinExprOp::Arrow) => {
+                let field_op = self.lower_cartesian_node(tree, node, scope)?;
+                if !matches!(self.ops[field_op.0 as usize].kind, HirOpKind::Field { .. }) {
+                    return Err(
+                        "cannot take the address of a CUDA builtin coordinate (`threadIdx.x`, ...)"
+                            .to_string(),
+                    );
+                }
+                let fty = self.ops[field_op.0 as usize].ty;
+                let pty = self.ctx.types.intern_ptr(fty);
+                Ok(self.push_op(
+                    HirOpKind::Unary {
+                        op: HirUnaryOp::AddrOf,
+                        arg: field_op,
+                    },
+                    pty,
+                ))
+            }
+            other => Err(format!(
+                "cannot take the address of a non-lvalue expression `{other:?}`"
+            )),
+        }
+    }
+
+    /// Lower the object operand of `base.field`: the address of an lvalue base, or the value of
+    /// a struct-typed rvalue (struct values are carried as addresses in MIR).
+    fn lower_member_base(
+        &mut self,
+        tree: &ExprCartesianTree,
+        node: u32,
+        scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        match &tree.kinds[node as usize] {
+            ExprNodeKind::Ident(_)
+            | ExprNodeKind::Index
+            | ExprNodeKind::Unary(UnaryExprOp::Deref)
+            | ExprNodeKind::Binary(BinExprOp::Dot | BinExprOp::Arrow) => {
+                self.lower_address_of_lvalue(tree, node, scope)
             }
             _ => self.lower_cartesian_node(tree, node, scope),
         }
+    }
+
+    fn push_func_addr(&mut self, name: &str) -> HirOpId {
+        let void_ptr = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+        self.push_op(HirOpKind::FuncAddr(name.to_string()), void_ptr)
     }
 
     fn lower_cartesian_node(
@@ -2663,6 +2742,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
                 if let Some((cval, cty)) = lookup_builtin_cuda_constant(name) {
                     return Ok(self.push_op(HirOpKind::ConstInt(cval), cty));
+                }
+                // Bare `fn_name` in an expression decays to the function's address.
+                if self.ctx.get_func_sig(name).is_some() {
+                    return Ok(self.push_func_addr(name));
                 }
                 Err(format!("undefined identifier `{name}`"))
             }
@@ -2774,7 +2857,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let base = if is_arrow {
                     self.lower_cartesian_node(tree, lhs_node, scope)?
                 } else {
-                    self.lower_address_of_lvalue(tree, lhs_node, scope)?
+                    self.lower_member_base(tree, lhs_node, scope)?
                 };
                 let base_ty = self.ops[base.0 as usize].ty;
                 let sid = match *self.ctx.types.get(base_ty) {
@@ -3028,12 +3111,25 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     ));
                 }
 
-                let args_start = self.call_args.len() as u32;
-                let args_len = lowered_args.len() as u16;
+                // A scalar passed for a by-value `dim3` parameter converts via `dim3(n, 1, 1)`
+                // (e.g. `cudaLaunchKernel(fn, 4, 64, ...)`), never by reinterpreting the scalar.
+                let dim3_tid = self.ctx.types.dim3_struct_and_type().map(|(_, tid)| tid);
+                let mut coerced_args = Vec::with_capacity(lowered_args.len());
                 for (arg_op, pty) in lowered_args.into_iter().zip(expected_param_tys) {
-                    let coerced = self.coerce_op(arg_op, pty);
-                    self.call_args.push(coerced);
+                    let arg_ty = self.ops[arg_op.0 as usize].ty;
+                    let is_scalar_int = matches!(
+                        self.ctx.types.get(arg_ty),
+                        HirType::I8 | HirType::I32 | HirType::U32 | HirType::I64 | HirType::U64
+                    );
+                    if Some(pty) == dim3_tid && is_scalar_int {
+                        coerced_args.push(self.construct_dim3_temp(&[arg_op], scope)?);
+                    } else {
+                        coerced_args.push(self.coerce_op(arg_op, pty));
+                    }
                 }
+                let args_start = self.call_args.len() as u32;
+                let args_len = coerced_args.len() as u16;
+                self.call_args.extend(coerced_args);
 
                 Ok(self.push_op(
                     HirOpKind::Call {

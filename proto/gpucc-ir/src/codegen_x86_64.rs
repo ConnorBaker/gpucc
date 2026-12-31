@@ -184,6 +184,19 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                 }
                 max_stack = max_stack.max(cur_stack);
             }
+            MirOp::CallArgStruct => {
+                if inst.aux == 0 {
+                    cur_int = 0;
+                    cur_xmm = 0;
+                    cur_stack = 0;
+                }
+                let (sz, _) = inst.call_arg_struct_layout();
+                match classify_sysv_struct_arg(sz, cur_int) {
+                    SysVStructArg::Gprs(words) => cur_int += words,
+                    SysVStructArg::StackWords(words) => cur_stack += words,
+                }
+                max_stack = max_stack.max(cur_stack);
+            }
             MirOp::Call => {
                 max_stack = max_stack.max(cur_stack);
                 cur_int = 0;
@@ -194,6 +207,31 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
         }
     }
     max_stack
+}
+
+/// System V AMD64 placement of one by-value integer-class struct given the next free integer
+/// argument register index `int_i`. Shared by the incoming (`ParamStructCopy`) and outgoing
+/// (`CallArgStruct`) sides so caller and callee can never disagree.
+///
+/// NOTE: every struct is classified INTEGER. Structs whose eightbytes are all `float`
+/// (class SSE) are therefore passed consistently between gpucc-compiled functions, but not as
+/// external SysV C code expects them (`xmm` registers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SysVStructArg {
+    /// `<= 16` bytes with enough registers left: `n` consecutive `SYSV_INT_ARGS[int_i..]`.
+    Gprs(usize),
+    /// `> 16` bytes (class MEMORY) or not enough registers left: `n` by-value stack words
+    /// (remaining integer registers stay available to later arguments).
+    StackWords(u32),
+}
+
+fn classify_sysv_struct_arg(byte_size: u32, int_i: usize) -> SysVStructArg {
+    let words = byte_size.div_ceil(8).max(1) as usize;
+    if words <= 2 && int_i + words <= SYSV_INT_ARGS.len() {
+        SysVStructArg::Gprs(words)
+    } else {
+        SysVStructArg::StackWords(words as u32)
+    }
 }
 
 fn emit_x86_64_function(
@@ -269,19 +307,21 @@ fn emit_x86_64_function(
 
     for (i, &pty) in func.param_tys.iter().enumerate() {
         if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
-            let words = sz.div_ceil(8).max(1) as usize;
-            if words <= 2 && int_i + words <= SYSV_INT_ARGS.len() {
-                let r0 = SYSV_INT_ARGS[int_i];
-                let r1 = if words == 2 {
-                    Some(SYSV_INT_ARGS[int_i + 1])
-                } else {
-                    None
-                };
-                int_i += words;
-                param_locs.push(X86ParamLoc::StructGprs { r0, r1 });
-            } else {
-                param_locs.push(X86ParamLoc::Stack(stack_m));
-                stack_m += words as u32;
+            match classify_sysv_struct_arg(sz, int_i) {
+                SysVStructArg::Gprs(words) => {
+                    let r0 = SYSV_INT_ARGS[int_i];
+                    let r1 = if words == 2 {
+                        Some(SYSV_INT_ARGS[int_i + 1])
+                    } else {
+                        None
+                    };
+                    int_i += words;
+                    param_locs.push(X86ParamLoc::StructGprs { r0, r1 });
+                }
+                SysVStructArg::StackWords(words) => {
+                    param_locs.push(X86ParamLoc::Stack(stack_m));
+                    stack_m += words;
+                }
             }
         } else if pty.is_float() {
             if xmm_i < 8 {
@@ -847,6 +887,35 @@ fn emit_x86_64_inst(
                     let sp_disp = (*call_stack_m as i32) * 8;
                     *call_stack_m += 1;
                     emit_mem_store(code, inst.ty.is_64bit(), rs, RSP, sp_disp);
+                }
+            }
+        }
+        MirOp::CallArgStruct => {
+            if inst.aux == 0 {
+                *call_int_i = 0;
+                *call_xmm_i = 0;
+                *call_stack_m = 0;
+            }
+            // `src0` addresses a caller-owned copy padded to whole zero-filled 8-byte words, so
+            // full 64-bit loads below never read past the struct. SysV argument registers are
+            // never allocated to vregs, so loading them one by one cannot clobber `src_ptr`.
+            let (sz, _al) = inst.call_arg_struct_layout();
+            let src_ptr = x86_load_gpr(code, frame, inst.src0, R10);
+            match classify_sysv_struct_arg(sz, *call_int_i) {
+                SysVStructArg::Gprs(words) => {
+                    for w in 0..words {
+                        let dst_reg = SYSV_INT_ARGS[*call_int_i + w];
+                        emit_mem_load(code, true, dst_reg, src_ptr, (w as i32) * 8);
+                    }
+                    *call_int_i += words;
+                }
+                SysVStructArg::StackWords(words) => {
+                    for w in 0..words {
+                        let sp_disp = ((*call_stack_m + w) as i32) * 8;
+                        emit_mem_load(code, true, R11, src_ptr, (w as i32) * 8);
+                        emit_mem_store(code, true, R11, RSP, sp_disp);
+                    }
+                    *call_stack_m += words;
                 }
             }
         }
