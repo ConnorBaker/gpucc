@@ -13,7 +13,7 @@ use crate::elf_obj::{
     Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_X86_64, R_X86_64_GOTPCREL,
     R_X86_64_PC32, R_X86_64_PLT32,
 };
-use crate::hir::{GlobalSectionKind, SymLinkage};
+use crate::hir::{GlobalSectionKind, SmallStructRetDesc, SymLinkage};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
@@ -259,6 +259,38 @@ enum SysVStructArg {
     /// `> 16` bytes (class MEMORY) or not enough registers left: `n` by-value stack words
     /// (remaining integer registers stay available to later arguments).
     StackWords(u32),
+}
+
+fn emit_x86_small_struct_call_capture(
+    code: &mut Vec<u8>,
+    frame: &X86Frame,
+    inst: MirInst,
+) {
+    let desc = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+    let slot = (inst.src1 >> 16) as usize;
+    let disp = frame.slot_rbp_offs[slot];
+    let gprs = [RAX, RDX];
+    let mut gpr_i = 0usize;
+    let mut xmm_i = 0u8;
+    if desc.sysv_eb0_sse {
+        emit_mov_fp_store(code, true, xmm_i, RBP, disp);
+        xmm_i += 1;
+    } else {
+        emit_mem_store(code, true, gprs[gpr_i], RBP, disp);
+        gpr_i += 1;
+    }
+    if desc.byte_size > 8 {
+        if desc.sysv_eb1_sse {
+            emit_mov_fp_store(code, true, xmm_i, RBP, disp + 8);
+        } else {
+            emit_mem_store(code, true, gprs[gpr_i], RBP, disp + 8);
+        }
+    }
+    if inst.dst != NO_VREG {
+        let rd = x86_dst_gpr(frame, inst.dst, R10);
+        emit_lea_rbp_disp(code, rd, disp);
+        x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+    }
 }
 
 fn classify_sysv_struct_arg(byte_size: u32, int_i: usize) -> SysVStructArg {
@@ -1232,7 +1264,9 @@ fn emit_x86_64_inst(
                 target: RelocTarget::Symbol(callee.clone()),
                 addend: -4,
             });
-            if inst.dst != NO_VREG {
+            if inst.src1 != 0 {
+                emit_x86_small_struct_call_capture(code, frame, inst);
+            } else if inst.dst != NO_VREG {
                 if inst.ty.is_float() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                     if fd != 0 {
@@ -1259,7 +1293,9 @@ fn emit_x86_64_inst(
                 code.push(0x41);
             }
             code.extend_from_slice(&[0xFF, 0xD0 | (rfn & 7)]); // call *%rFn
-            if inst.dst != NO_VREG {
+            if inst.src1 != 0 {
+                emit_x86_small_struct_call_capture(code, frame, inst);
+            } else if inst.dst != NO_VREG {
                 if inst.ty.is_float() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                     if fd != 0 {
@@ -1327,7 +1363,27 @@ fn emit_x86_64_inst(
             }
         }
         MirOp::Ret => {
-            if inst.src0 != NO_VREG {
+            if inst.src1 != 0 {
+                let desc = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+                let src_ptr = x86_load_gpr(code, frame, inst.src0, R10);
+                let gprs = [RAX, RDX];
+                let mut gpr_i = 0usize;
+                let mut xmm_i = 0u8;
+                if desc.sysv_eb0_sse {
+                    emit_mov_fp_load(code, true, xmm_i, src_ptr, 0);
+                    xmm_i += 1;
+                } else {
+                    emit_mem_load(code, true, gprs[gpr_i], src_ptr, 0);
+                    gpr_i += 1;
+                }
+                if desc.byte_size > 8 {
+                    if desc.sysv_eb1_sse {
+                        emit_mov_fp_load(code, true, xmm_i, src_ptr, 8);
+                    } else {
+                        emit_mem_load(code, true, gprs[gpr_i], src_ptr, 8);
+                    }
+                }
+            } else if inst.src0 != NO_VREG {
                 if inst.ty.is_float() {
                     let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                     if fs != 0 {

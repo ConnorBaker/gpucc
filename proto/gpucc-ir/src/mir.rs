@@ -10,7 +10,8 @@ use crate::c99_ext::BitIntrinsicKind;
 use crate::elf_obj::EmbeddedFatbin;
 use crate::hir::{
     ExecSpace, HirBinOp, HirFunc, HirGlobalVar, HirLValue, HirModule, HirOpId, HirOpKind, HirStmt,
-    HirStmtId, HirSymId, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, SymLinkage, TypeId,
+    HirStmtId, HirSymId, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, SmallStructRetDesc,
+    SymLinkage, TypeId,
 };
 use crate::layout_euler::align_up;
 use crate::liveness::{analyze_liveness, LivenessBlock, LivenessResult, LivenessTransfer};
@@ -492,6 +493,10 @@ pub struct MirFunc {
     /// `x8` (explicit parameters still start at `x0`) or SysV AMD64 `%rdi`; the function returns
     /// that pointer (`%rax`, as SysV AMD64 §3.2.3 requires).
     pub has_sret: bool,
+    /// `Some(desc)` when this function returns a `1..=16`-byte struct directly in ABI registers.
+    pub ret_struct_desc: Option<SmallStructRetDesc>,
+    /// Optional CUDA `__launch_bounds__(max_threads[, min_blocks])` on `__global__` kernels.
+    pub launch_bounds: Option<(u32, Option<u32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -504,6 +509,7 @@ pub struct MirExtern {
     /// than `param_tys` for synthesized runtime externs, which take no struct parameters).
     pub param_struct_layouts: Vec<Option<(u32, u32)>>,
     pub variadic: bool,
+    pub ret_struct_desc: Option<SmallStructRetDesc>,
 }
 
 #[derive(Clone, Debug)]
@@ -637,6 +643,10 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
                     _ => None,
                 })
                 .collect(),
+            ret_struct_desc: match *hir.types.get(ef.ret_ty) {
+                HirType::Struct(sid) => hir.types.classify_small_struct_ret(sid),
+                _ => None,
+            },
         })
         .collect();
 
@@ -1487,6 +1497,44 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             HirStmt::Return(val) => {
+                if !self.hf.has_sret
+                    && let HirType::Struct(sid) = *self.types.get(self.hf.ret_ty)
+                    && let Some(desc) = self.types.classify_small_struct_ret(sid)
+                {
+                    let src_ptr = val.map(|op| self.lower_op(op)).unwrap_or_else(|| {
+                        let padded = align_up(u32::from(desc.byte_size).max(1), 8);
+                        let slot = self.stack_slots.len() as u32;
+                        self.stack_slots.push(MirStackSlot {
+                            size: padded,
+                            align: desc.align().max(8),
+                        });
+                        let p = self.new_vreg(MirType::Ptr);
+                        self.emit(MirInst {
+                            op: MirOp::StackAddr,
+                            ty: MirType::Ptr,
+                            aux: 0,
+                            dst: p,
+                            src0: slot,
+                            src1: 0,
+                        });
+                        p
+                    });
+                    let layout = &self.types.structs[sid.0 as usize].layout;
+                    let pad_ptr = self.materialize_struct_arg_copy(
+                        src_ptr,
+                        layout.total_size,
+                        layout.align,
+                    );
+                    self.emit(MirInst {
+                        op: MirOp::Ret,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: pad_ptr,
+                        src1: u32::from(desc.encode_u16()),
+                    });
+                    return;
+                }
                 let rv = val.map(|op| self.lower_op(op)).unwrap_or(NO_VREG);
                 self.emit(MirInst {
                     op: MirOp::Ret,
@@ -2999,6 +3047,23 @@ impl<'a> MirBuilder<'a> {
                 let e = s + *args_len as usize;
                 self.lower_and_stage_call_args(s, e, is_sret_call);
                 let sym_id = self.intern_callee(callee);
+                let mut ret_pack_src1 = 0u32;
+                if !is_sret_call
+                    && let HirType::Struct(sid) = *self.types.get(hop.ty)
+                    && let Some(desc) = self.types.classify_small_struct_ret(sid)
+                {
+                    let padded = align_up(u32::from(desc.byte_size).max(1), 8);
+                    let slot = self.stack_slots.len() as u32;
+                    assert!(
+                        slot <= u32::from(u16::MAX),
+                        "struct-return stack slot index exceeds u16 limit"
+                    );
+                    self.stack_slots.push(MirStackSlot {
+                        size: padded,
+                        align: desc.align().max(8),
+                    });
+                    ret_pack_src1 = (slot << 16) | u32::from(desc.encode_u16());
+                }
                 let dst = if mty == MirType::Void {
                     NO_VREG
                 } else {
@@ -3010,7 +3075,7 @@ impl<'a> MirBuilder<'a> {
                     aux: *args_len,
                     dst,
                     src0: sym_id,
-                    src1: 0,
+                    src1: ret_pack_src1,
                 });
                 dst
             }
@@ -3018,11 +3083,34 @@ impl<'a> MirBuilder<'a> {
                 callee,
                 args_start,
                 args_len,
+            }
+            | HirOpKind::CallIndirectSret {
+                callee,
+                args_start,
+                args_len,
             } => {
+                let is_sret_call = matches!(hop.kind, HirOpKind::CallIndirectSret { .. });
                 let fn_ptr = self.lower_op(*callee);
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                self.lower_and_stage_call_args(s, e, false);
+                self.lower_and_stage_call_args(s, e, is_sret_call);
+                let mut ret_pack_src1 = 0u32;
+                if !is_sret_call
+                    && let HirType::Struct(sid) = *self.types.get(hop.ty)
+                    && let Some(desc) = self.types.classify_small_struct_ret(sid)
+                {
+                    let padded = align_up(u32::from(desc.byte_size).max(1), 8);
+                    let slot = self.stack_slots.len() as u32;
+                    assert!(
+                        slot <= u32::from(u16::MAX),
+                        "struct-return stack slot index exceeds u16 limit"
+                    );
+                    self.stack_slots.push(MirStackSlot {
+                        size: padded,
+                        align: desc.align().max(8),
+                    });
+                    ret_pack_src1 = (slot << 16) | u32::from(desc.encode_u16());
+                }
                 let dst = if mty == MirType::Void {
                     NO_VREG
                 } else {
@@ -3034,7 +3122,7 @@ impl<'a> MirBuilder<'a> {
                     aux: *args_len,
                     dst,
                     src0: fn_ptr,
-                    src1: 0,
+                    src1: ret_pack_src1,
                 });
                 dst
             }
@@ -3177,37 +3265,71 @@ fn lower_hir_func(
     builder.lower_stmt_slice(hf.body_slice);
 
     let ret_ty = MirType::from_hir(hf.ret_ty, types);
+    let ret_struct_desc = if !hf.has_sret
+        && let HirType::Struct(sid) = *types.get(hf.ret_ty)
+    {
+        types.classify_small_struct_ret(sid)
+    } else {
+        None
+    };
+
     if !builder.is_cur_terminated() {
-        let rv = if ret_ty == MirType::Void {
-            NO_VREG
-        } else if ret_ty == MirType::F32 {
-            let z = builder.new_vreg(MirType::F32);
+        if let Some(desc) = ret_struct_desc {
+            let padded = align_up(u32::from(desc.byte_size).max(1), 8);
+            let slot = builder.stack_slots.len() as u32;
+            builder.stack_slots.push(MirStackSlot {
+                size: padded,
+                align: desc.align().max(8),
+            });
+            let p = builder.new_vreg(MirType::Ptr);
             builder.emit(MirInst {
-                op: MirOp::ConstF32,
-                ty: MirType::F32,
+                op: MirOp::StackAddr,
+                ty: MirType::Ptr,
                 aux: 0,
-                dst: z,
-                src0: 0.0f32.to_bits(),
+                dst: p,
+                src0: slot,
                 src1: 0,
             });
-            z
-        } else if ret_ty == MirType::F64 {
-            let z = builder.new_vreg(MirType::F64);
-            builder.emit(MirInst::const_f64(z, 0.0));
-            z
+            builder.emit(MirInst {
+                op: MirOp::Ret,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: NO_VREG,
+                src0: p,
+                src1: u32::from(desc.encode_u16()),
+            });
         } else {
-            let z = builder.new_vreg(ret_ty);
-            builder.emit(MirInst::const_int(z, ret_ty, 0));
-            z
-        };
-        builder.emit(MirInst {
-            op: MirOp::Ret,
-            ty: ret_ty,
-            aux: 0,
-            dst: NO_VREG,
-            src0: rv,
-            src1: 0,
-        });
+            let rv = if ret_ty == MirType::Void {
+                NO_VREG
+            } else if ret_ty == MirType::F32 {
+                let z = builder.new_vreg(MirType::F32);
+                builder.emit(MirInst {
+                    op: MirOp::ConstF32,
+                    ty: MirType::F32,
+                    aux: 0,
+                    dst: z,
+                    src0: 0.0f32.to_bits(),
+                    src1: 0,
+                });
+                z
+            } else if ret_ty == MirType::F64 {
+                let z = builder.new_vreg(MirType::F64);
+                builder.emit(MirInst::const_f64(z, 0.0));
+                z
+            } else {
+                let z = builder.new_vreg(ret_ty);
+                builder.emit(MirInst::const_int(z, ret_ty, 0));
+                z
+            };
+            builder.emit(MirInst {
+                op: MirOp::Ret,
+                ty: ret_ty,
+                aux: 0,
+                dst: NO_VREG,
+                src0: rv,
+                src1: 0,
+            });
+        }
     }
 
     let mut mf = flatten_blocks_into_mir_func(
@@ -3225,6 +3347,8 @@ fn lower_hir_func(
         builder.call_symbols,
     );
     mf.has_sret = hf.has_sret && !hf.params.is_empty();
+    mf.ret_struct_desc = ret_struct_desc;
+    mf.launch_bounds = hf.launch_bounds;
     mf
 }
 
@@ -3284,6 +3408,8 @@ fn flatten_blocks_into_mir_func(
         call_symbols,
         liveness: None,
         has_sret: false,
+        ret_struct_desc: None,
+        launch_bounds: None,
     }
 }
 

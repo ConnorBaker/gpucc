@@ -339,6 +339,106 @@ impl HirTypeTable {
         tid
     }
 
+    /// Classify a `1..=16`-byte trivially-copyable struct for direct register return across
+    /// AAPCS64 (`x0`+`x1` or HFA `s0..s3` / `d0..d1`), SysV AMD64 (`%rax`+`%rdx` / `%xmm0`+`%xmm1`),
+    /// and PTX (`.param .align A .b8 retval[SZ]`).
+    pub fn classify_small_struct_ret(&self, sid: StructId) -> Option<SmallStructRetDesc> {
+        let sdef = &self.structs[sid.0 as usize];
+        let size = sdef.layout.total_size;
+        if size == 0 || size > 16 {
+            return None;
+        }
+        let align = sdef.layout.align.max(1);
+        let mut leaves = Vec::new();
+        self.collect_struct_leaves(sid, 0, false, &mut leaves);
+
+        let has_union = leaves.iter().any(|&(_, _, in_u)| in_u);
+        let aapcs = if !leaves.is_empty()
+            && !has_union
+            && leaves.iter().all(|&(_, ref t, _)| *t == HirType::F32)
+            && leaves.len() <= 4
+            && size == (leaves.len() as u32) * 4
+        {
+            AapcsSmallRet::HfaF32(leaves.len() as u8)
+        } else if !leaves.is_empty()
+            && !has_union
+            && leaves.iter().all(|&(_, ref t, _)| *t == HirType::F64)
+            && leaves.len() <= 2
+            && size == (leaves.len() as u32) * 8
+        {
+            AapcsSmallRet::HfaF64(leaves.len() as u8)
+        } else {
+            AapcsSmallRet::Gprs(if size <= 8 { 1 } else { 2 })
+        };
+
+        let is_aligned_fp = |off: u32, ty: &HirType| -> bool {
+            (*ty == HirType::F32 && off % 4 == 0) || (*ty == HirType::F64 && off % 8 == 0)
+        };
+        let mut saw_eb0 = false;
+        let mut eb0_all_fp = true;
+        let mut saw_eb1 = false;
+        let mut eb1_all_fp = true;
+        for &(off, ref ty, _) in &leaves {
+            if off < 8 {
+                saw_eb0 = true;
+                if !is_aligned_fp(off, ty) {
+                    eb0_all_fp = false;
+                }
+            } else {
+                saw_eb1 = true;
+                if !is_aligned_fp(off, ty) {
+                    eb1_all_fp = false;
+                }
+            }
+        }
+        let sysv_eb0_sse = saw_eb0 && eb0_all_fp;
+        let sysv_eb1_sse = size > 8 && saw_eb1 && eb1_all_fp;
+
+        Some(SmallStructRetDesc {
+            byte_size: size as u8,
+            align_log2: align.next_power_of_two().trailing_zeros().min(4) as u8,
+            aapcs,
+            sysv_eb0_sse,
+            sysv_eb1_sse,
+        })
+    }
+
+    fn collect_struct_leaves(
+        &self,
+        sid: StructId,
+        base_off: u32,
+        inside_union: bool,
+        out: &mut Vec<(u32, HirType, bool)>,
+    ) {
+        let sdef = &self.structs[sid.0 as usize];
+        let in_u = inside_union || sdef.is_union;
+        for (i, &(_, ftid)) in sdef.fields.iter().enumerate() {
+            let foff = base_off + sdef.layout.field_offsets[i];
+            self.collect_type_leaves(ftid, foff, in_u, out);
+        }
+    }
+
+    fn collect_type_leaves(
+        &self,
+        tid: TypeId,
+        base_off: u32,
+        inside_union: bool,
+        out: &mut Vec<(u32, HirType, bool)>,
+    ) {
+        match *self.get(tid) {
+            HirType::Struct(sub_sid) => {
+                self.collect_struct_leaves(sub_sid, base_off, inside_union, out)
+            }
+            HirType::Array { elem, len } => {
+                let stride = self.size_of(elem);
+                for k in 0..len {
+                    self.collect_type_leaves(elem, base_off + k * stride, inside_union, out);
+                }
+            }
+            ref scalar => out.push((base_off, scalar.clone(), inside_union)),
+        }
+    }
+
     pub fn size_of(&self, id: TypeId) -> u32 {
         match self.get(id) {
             HirType::Void => 0,
@@ -501,6 +601,68 @@ impl HirTypeTable {
     }
 }
 
+/// AAPCS64 register return placement of a `1..=16`-byte trivially-copyable struct.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AapcsSmallRet {
+    /// General `1..=16`-byte composite returned in `x0` (`1`) or `x0`+`x1` (`2`).
+    Gprs(u8),
+    /// Homogeneous Floating-Point Aggregate of `1..=4` `float`s returned in `s0..s[n-1]`.
+    HfaF32(u8),
+    /// Homogeneous Floating-Point Aggregate of `1..=2` `double`s returned in `d0..d[n-1]`.
+    HfaF64(u8),
+}
+
+/// Target-neutral `1..=16`-byte register struct return descriptor (fits in a non-zero `u16`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallStructRetDesc {
+    pub byte_size: u8,
+    pub align_log2: u8,
+    pub aapcs: AapcsSmallRet,
+    pub sysv_eb0_sse: bool,
+    pub sysv_eb1_sse: bool,
+}
+
+impl SmallStructRetDesc {
+    #[inline]
+    pub fn align(self) -> u32 {
+        1u32 << self.align_log2
+    }
+
+    #[inline]
+    pub fn encode_u16(self) -> u16 {
+        debug_assert!((1..=16).contains(&self.byte_size));
+        let aapcs_code: u16 = match self.aapcs {
+            AapcsSmallRet::Gprs(_) => 0,
+            AapcsSmallRet::HfaF32(n) => n as u16, // 1..=4
+            AapcsSmallRet::HfaF64(n) => 4 + (n as u16), // 5..=6
+        };
+        (self.byte_size as u16)
+            | ((self.align_log2 as u16 & 0x7) << 5)
+            | ((aapcs_code & 0x7) << 8)
+            | (u16::from(self.sysv_eb0_sse) << 11)
+            | (u16::from(self.sysv_eb1_sse) << 12)
+    }
+
+    #[inline]
+    pub fn decode_u16(bits: u16) -> Self {
+        let byte_size = (bits & 0x1F) as u8;
+        let align_log2 = ((bits >> 5) & 0x7) as u8;
+        let aapcs_code = (bits >> 8) & 0x7;
+        let aapcs = match aapcs_code {
+            1..=4 => AapcsSmallRet::HfaF32(aapcs_code as u8),
+            5..=6 => AapcsSmallRet::HfaF64((aapcs_code - 4) as u8),
+            _ => AapcsSmallRet::Gprs(if byte_size <= 8 { 1 } else { 2 }),
+        };
+        Self {
+            byte_size,
+            align_log2,
+            aapcs,
+            sysv_eb0_sse: ((bits >> 11) & 1) != 0,
+            sysv_eb1_sse: ((bits >> 12) & 1) != 0,
+        }
+    }
+}
+
 /// GPU thread/grid coordinate intrinsics (`threadIdx.{x,y,z}`, `blockIdx.{x,y,z}`, `blockDim.{x,y,z}`, `gridDim.{x,y,z}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuBuiltin {
@@ -649,6 +811,13 @@ pub enum HirOpKind {
     /// guaranteed by AAPCS64, so callers must not rely on it).
     CallSret {
         callee: String,
+        args_start: u32,
+        args_len: u16,
+    },
+    /// Indirect (e.g. vtable) call returning a class/struct in memory via hidden `sret`
+    /// (`x8` on AAPCS64, `%rdi`+`%rax` on SysV AMD64).
+    CallIndirectSret {
+        callee: HirOpId,
         args_start: u32,
         args_len: u16,
     },
@@ -802,6 +971,8 @@ pub struct HirFunc {
     /// `params[0]` is the hidden indirect-result (`sret`) buffer pointer: it arrives in AAPCS64
     /// `x8` / SysV `%rdi`, and the function returns that same pointer (SysV AMD64 `%rax`).
     pub has_sret: bool,
+    /// Optional CUDA `__launch_bounds__(max_threads[, min_blocks])` on `__global__` kernels.
+    pub launch_bounds: Option<(u32, Option<u32>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5347,5 +5518,6 @@ fn lower_function_body<B: ComputeBackend>(
         inline_asms: builder.inline_asms,
         scope_euler,
         has_sret: false,
+        launch_bounds: None,
     })
 }

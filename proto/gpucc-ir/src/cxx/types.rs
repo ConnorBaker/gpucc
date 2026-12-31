@@ -1,0 +1,1452 @@
+//! C++17/20 Semantic Type System, Concrete Entities & Template Substitution Environment.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::algebra::ComputeBackend;
+use crate::constexpr_eval::{ConstEnv, ConstIntKind, ConstVal};
+use crate::hir::{
+    ExecSpace, HirConstantVar, HirExternFunc, HirFunc, HirGlobalVar, HirTypeTable, StructId,
+    SymLinkage, TypeId,
+};
+use crate::itanium_mangle::{BuiltinType, MangleTemplateArg, MangleType, NameSegment};
+
+use super::ast::*;
+use super::cursor::join_ns_name;
+use super::parser_type::fallback_std_alias_builtin;
+
+pub(super) const MAX_TEMPLATE_INSTANTIATION_DEPTH: u32 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ClassId(pub(super) u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct EnumId(pub(super) u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct FuncInstanceId(pub(super) u32);
+
+#[derive(Clone, Debug)]
+pub(super) struct ConcreteEnum {
+    pub(super) ns_path: Vec<String>,
+    pub(super) enclosing_class: Option<ClassId>,
+    pub(super) name: String,
+    pub(super) canonical_key: String,
+    pub(super) is_scoped: bool,
+    pub(super) underlying_ty: BuiltinType,
+    pub(super) enumerators: HashMap<String, ConstVal>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum ConcreteTemplateArg {
+    Type(CxxType),
+    Int { ty: BuiltinType, val: i128 },
+}
+
+impl ConcreteTemplateArg {
+    pub(super) fn to_mangle_arg(
+        &self,
+        classes: &[ConcreteClass],
+        enums: &[ConcreteEnum],
+    ) -> MangleTemplateArg {
+        match self {
+            Self::Type(t) => MangleTemplateArg::Type(t.to_mangle_type(classes, enums)),
+            Self::Int { ty, val } => MangleTemplateArg::Integral {
+                ty: *ty,
+                value: *val,
+            },
+        }
+    }
+
+    pub(super) fn display_key(
+        &self,
+        classes: &[ConcreteClass],
+        enums: &[ConcreteEnum],
+    ) -> String {
+        match self {
+            Self::Type(t) => t.display_key(classes, enums),
+            Self::Int { val, .. } => format!("{val}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) enum CxxType {
+    Builtin(BuiltinType),
+    Class(ClassId),
+    Enum(EnumId),
+    Const(Box<CxxType>),
+    Volatile(Box<CxxType>),
+    Ptr(Box<CxxType>),
+    LValueRef(Box<CxxType>),
+    RValueRef(Box<CxxType>),
+    Array(Box<CxxType>, u32),
+}
+
+impl CxxType {
+    pub(super) fn void() -> Self {
+        Self::Builtin(BuiltinType::Void)
+    }
+
+    pub(super) fn bool_ty() -> Self {
+        Self::Builtin(BuiltinType::Bool)
+    }
+
+    pub(super) fn i32_ty() -> Self {
+        Self::Builtin(BuiltinType::Int)
+    }
+
+    pub(super) fn unqualified(&self) -> &CxxType {
+        let mut cur = self;
+        while let CxxType::Const(inner) | CxxType::Volatile(inner) = cur {
+            cur = inner;
+        }
+        cur
+    }
+
+    pub(super) fn non_ref(&self) -> &CxxType {
+        match self {
+            CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => inner,
+            other => other,
+        }
+    }
+
+    pub(super) fn decay(&self) -> CxxType {
+        match self.non_ref().unqualified() {
+            CxxType::Array(elem, _) => CxxType::Ptr(elem.clone()),
+            other => other.clone(),
+        }
+    }
+
+    pub(super) fn is_ref(&self) -> bool {
+        matches!(self, CxxType::LValueRef(_) | CxxType::RValueRef(_))
+    }
+
+    pub(super) fn is_lvalue_ref(&self) -> bool {
+        matches!(self, CxxType::LValueRef(_))
+    }
+
+    pub(super) fn is_rvalue_ref(&self) -> bool {
+        matches!(self, CxxType::RValueRef(_))
+    }
+
+    pub(super) fn is_lvalue_nonconst_ref(&self) -> bool {
+        matches!(self, CxxType::LValueRef(inner) if !inner.is_const_qualified())
+    }
+
+    pub(super) fn is_const_qualified(&self) -> bool {
+        match self {
+            CxxType::Const(_) => true,
+            CxxType::Volatile(inner) => inner.is_const_qualified(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_volatile_qualified(&self) -> bool {
+        match self {
+            CxxType::Volatile(_) => true,
+            CxxType::Const(inner) => inner.is_volatile_qualified(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn is_void(&self) -> bool {
+        matches!(self.unqualified(), CxxType::Builtin(BuiltinType::Void))
+    }
+
+    pub(super) fn is_bool(&self) -> bool {
+        matches!(
+            self.non_ref().unqualified(),
+            CxxType::Builtin(BuiltinType::Bool)
+        )
+    }
+
+    pub(super) fn is_float(&self) -> bool {
+        matches!(
+            self.non_ref().unqualified(),
+            CxxType::Builtin(BuiltinType::Float | BuiltinType::Double | BuiltinType::LongDouble)
+        )
+    }
+
+    pub(super) fn is_double(&self) -> bool {
+        matches!(
+            self.non_ref().unqualified(),
+            CxxType::Builtin(BuiltinType::Double | BuiltinType::LongDouble)
+        )
+    }
+
+    pub(super) fn is_unsigned_32(&self) -> bool {
+        matches!(
+            self.non_ref().unqualified(),
+            CxxType::Builtin(BuiltinType::UInt | BuiltinType::Char32)
+        )
+    }
+
+    pub(super) fn is_unsigned_small(&self) -> Option<u32> {
+        match self.non_ref().unqualified() {
+            CxxType::Builtin(BuiltinType::Bool) => Some(1),
+            CxxType::Builtin(BuiltinType::UChar) => Some(8),
+            CxxType::Builtin(BuiltinType::UShort | BuiltinType::Char16) => Some(16),
+            _ => None,
+        }
+    }
+
+    pub(super) fn const_int_kind(&self) -> Option<ConstIntKind> {
+        Self::const_int_kind_with_enums(self, &[])
+    }
+
+    pub(super) fn const_int_kind_with_enums(&self, enums: &[ConcreteEnum]) -> Option<ConstIntKind> {
+        match self.non_ref().unqualified() {
+            CxxType::Enum(eid) => enums
+                .get(eid.0 as usize)
+                .and_then(|e| CxxType::Builtin(e.underlying_ty).const_int_kind()),
+            CxxType::Builtin(b) => match b {
+                BuiltinType::Bool => Some(ConstIntKind::Bool),
+                BuiltinType::Char | BuiltinType::SChar => Some(ConstIntKind::I8),
+                BuiltinType::UChar => Some(ConstIntKind::U8),
+                BuiltinType::Short => Some(ConstIntKind::I16),
+                BuiltinType::UShort | BuiltinType::Char16 => Some(ConstIntKind::U16),
+                BuiltinType::Int | BuiltinType::WChar => Some(ConstIntKind::I32),
+                BuiltinType::UInt | BuiltinType::Char32 => Some(ConstIntKind::U32),
+                BuiltinType::Long | BuiltinType::LongLong | BuiltinType::Int128 => {
+                    Some(ConstIntKind::I64)
+                }
+                BuiltinType::ULong | BuiltinType::ULongLong | BuiltinType::UInt128 => {
+                    Some(ConstIntKind::U64)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(super) fn to_hir_type(
+        &self,
+        types: &mut HirTypeTable,
+        classes: &[ConcreteClass],
+        enums: &[ConcreteEnum],
+    ) -> TypeId {
+        match self {
+            CxxType::Const(inner) | CxxType::Volatile(inner) => {
+                inner.to_hir_type(types, classes, enums)
+            }
+            CxxType::Ptr(inner) | CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => {
+                let inner_hir = if inner.is_void() {
+                    HirTypeTable::I8
+                } else {
+                    inner.to_hir_type(types, classes, enums)
+                };
+                types.intern_ptr(inner_hir)
+            }
+            CxxType::Array(elem, len) => {
+                let eh = elem.to_hir_type(types, classes, enums);
+                types.intern_array(eh, (*len).max(1))
+            }
+            CxxType::Class(cid) => classes[cid.0 as usize].hir_ty,
+            CxxType::Enum(eid) => {
+                CxxType::Builtin(enums[eid.0 as usize].underlying_ty).to_hir_type(types, classes, enums)
+            }
+            CxxType::Builtin(b) => match b {
+                BuiltinType::Void => HirTypeTable::VOID,
+                BuiltinType::Bool | BuiltinType::Char | BuiltinType::SChar => HirTypeTable::I8,
+                BuiltinType::UChar => HirTypeTable::U8,
+                BuiltinType::Short => HirTypeTable::I16,
+                BuiltinType::UShort | BuiltinType::Char16 => HirTypeTable::U16,
+                BuiltinType::Int | BuiltinType::WChar => HirTypeTable::I32,
+                BuiltinType::UInt | BuiltinType::Char32 => HirTypeTable::U32,
+                BuiltinType::Long | BuiltinType::LongLong | BuiltinType::Int128 => {
+                    HirTypeTable::I64
+                }
+                BuiltinType::ULong | BuiltinType::ULongLong | BuiltinType::UInt128 => {
+                    HirTypeTable::U64
+                }
+                BuiltinType::Float => HirTypeTable::F32,
+                BuiltinType::Double | BuiltinType::LongDouble => HirTypeTable::F64,
+                BuiltinType::Nullptr => types.intern_ptr(HirTypeTable::I8),
+                BuiltinType::Auto => HirTypeTable::I32,
+            },
+        }
+    }
+
+    pub(super) fn to_mangle_type(
+        &self,
+        classes: &[ConcreteClass],
+        enums: &[ConcreteEnum],
+    ) -> MangleType {
+        match self {
+            CxxType::Builtin(b) => MangleType::Builtin(*b),
+            CxxType::Const(inner) => {
+                MangleType::Const(Box::new(inner.to_mangle_type(classes, enums)))
+            }
+            CxxType::Volatile(inner) => {
+                MangleType::Volatile(Box::new(inner.to_mangle_type(classes, enums)))
+            }
+            CxxType::Ptr(inner) | CxxType::Array(inner, _) => {
+                MangleType::Ptr(Box::new(inner.to_mangle_type(classes, enums)))
+            }
+            CxxType::LValueRef(inner) => {
+                MangleType::LValueRef(Box::new(inner.to_mangle_type(classes, enums)))
+            }
+            CxxType::RValueRef(inner) => {
+                MangleType::RValueRef(Box::new(inner.to_mangle_type(classes, enums)))
+            }
+            CxxType::Class(cid) => {
+                MangleType::Named(classes[cid.0 as usize].mangle_segments(classes, enums))
+            }
+            CxxType::Enum(eid) => {
+                let en = &enums[eid.0 as usize];
+                let mut segs: Vec<NameSegment> = if let Some(cid) = en.enclosing_class {
+                    classes[cid.0 as usize].mangle_segments(classes, enums)
+                } else {
+                    en.ns_path
+                        .iter()
+                        .map(|s| NameSegment::ident(s.clone()))
+                        .collect()
+                };
+                segs.push(NameSegment::ident(en.name.clone()));
+                MangleType::Named(segs)
+            }
+        }
+    }
+
+    pub(super) fn display_key(
+        &self,
+        classes: &[ConcreteClass],
+        enums: &[ConcreteEnum],
+    ) -> String {
+        match self {
+            CxxType::Builtin(b) => b.mangle_code().to_string(),
+            CxxType::Class(cid) => classes[cid.0 as usize].canonical_key.clone(),
+            CxxType::Enum(eid) => enums[eid.0 as usize].canonical_key.clone(),
+            CxxType::Const(inner) => format!("const {}", inner.display_key(classes, enums)),
+            CxxType::Volatile(inner) => format!("volatile {}", inner.display_key(classes, enums)),
+            CxxType::Ptr(inner) => format!("{}*", inner.display_key(classes, enums)),
+            CxxType::LValueRef(inner) => format!("{}&", inner.display_key(classes, enums)),
+            CxxType::RValueRef(inner) => format!("{}&&", inner.display_key(classes, enums)),
+            CxxType::Array(inner, len) => format!("{}[{len}]", inner.display_key(classes, enums)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TemplateSubstEnv {
+    pub(super) types: HashMap<String, CxxType>,
+    pub(super) nttps: HashMap<String, (BuiltinType, i128)>,
+    pub(super) type_packs: HashMap<String, Vec<CxxType>>,
+    pub(super) nttp_packs: HashMap<String, Vec<(BuiltinType, i128)>>,
+    pub(super) pack_vars: HashMap<String, Vec<String>>,
+}
+
+impl TemplateSubstEnv {
+    pub(super) fn to_constexpr_locals(&self) -> HashMap<String, ConstVal> {
+        let mut map = HashMap::new();
+        for (k, &(bty, val)) in &self.nttps {
+            let ck = CxxType::Builtin(bty)
+                .const_int_kind()
+                .unwrap_or(ConstIntKind::I64);
+            map.insert(k.clone(), ConstVal::typed_int(val, ck));
+        }
+        map
+    }
+}
+
+/// One virtual function slot in a polymorphic class's primary Itanium `_ZTV...` vtable
+/// (relative to `vptr == &_ZTV... + 16`).
+#[derive(Clone, Debug)]
+pub(super) struct VirtualSlot {
+    pub(super) method_name: String,
+    pub(super) is_dtor: bool,
+    pub(super) is_deleting_dtor_slot: bool,
+    pub(super) is_const_method: bool,
+    pub(super) is_pure: bool,
+    pub(super) is_final: bool,
+    pub(super) ret_cxx_ty: CxxType,
+    pub(super) param_cxx_tys: Vec<CxxType>,
+    pub(super) target_mangled_sym: Option<String>,
+    pub(super) target_inst: Option<FuncInstanceId>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ConcreteClass {
+    pub(super) ns_path: Vec<String>,
+    pub(super) name: String,
+    pub(super) is_union: bool,
+    pub(super) is_final: bool,
+    pub(super) base_class: Option<ClassId>,
+    /// Byte offset of `base_class` inside `hir_ty` (`0` under EBO or shared `vptr`, `8` when
+    /// `Derived` introduces the first `vptr` at offset `0` above a non-empty non-polymorphic `Base`).
+    pub(super) base_byte_offset: u32,
+    /// `Some(field_idx)` in `HirStructDef` when `base_class` occupies non-zero storage in `hir_ty`.
+    pub(super) base_hir_field_idx: Option<u16>,
+    /// First `HirStructDef` field index of this class's own `fields` (after optional `__vptr` and `__base`).
+    pub(super) first_own_hir_field_idx: u16,
+    pub(super) is_polymorphic: bool,
+    pub(super) has_virtual_dtor: bool,
+    pub(super) has_user_dtor: bool,
+    pub(super) has_deleted_dtor: bool,
+    pub(super) vtable_symbol: Option<String>,
+    pub(super) vtable_slots: Vec<VirtualSlot>,
+    pub(super) targs: Option<Vec<ConcreteTemplateArg>>,
+    pub(super) canonical_key: String,
+    pub(super) hir_ty: TypeId,
+    pub(super) struct_id: StructId,
+    pub(super) fields: Vec<(String, CxxType, Option<CxxExpr>)>,
+    pub(super) static_consts: HashMap<String, (CxxType, ConstVal)>,
+    pub(super) type_aliases: HashMap<String, CxxType>,
+    pub(super) alias_templates: Vec<(Vec<CxxTemplateParam>, String, CxxTypeExpr)>,
+    pub(super) member_enums: HashMap<String, EnumId>,
+    pub(super) dtor_inst: Option<FuncInstanceId>,
+    pub(super) dtor_mangled_d1: Option<String>,
+    pub(super) dtor_mangled_d2: Option<String>,
+    pub(super) method_ast_ids: Vec<usize>,
+    pub(super) subst_env: TemplateSubstEnv,
+    /// Members and methods are fully registered (special-member facts may be cached).
+    pub(super) is_complete: bool,
+    /// Cached copy / move constructor facts (see `CxxCompiler::class_copy_info`).
+    pub(super) copy_info: Option<ClassCopyInfo>,
+}
+
+/// Which user-provided copy / move constructors a class has (`func_asts` indices), and whether
+/// copying it runs user code at all (its own constructor or a by-value member's / base's).
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ClassCopyInfo {
+    pub(super) copy_ctor: Option<usize>,
+    pub(super) move_ctor: Option<usize>,
+    pub(super) copy_deleted: bool,
+    pub(super) move_deleted: bool,
+    pub(super) nontrivial: bool,
+}
+
+impl ConcreteClass {
+    pub(super) fn mangle_segments(
+        &self,
+        classes: &[ConcreteClass],
+        enums: &[ConcreteEnum],
+    ) -> Vec<NameSegment> {
+        let mut segs: Vec<NameSegment> = self
+            .ns_path
+            .iter()
+            .map(|s| NameSegment::ident(s.clone()))
+            .collect();
+        if let Some(targs) = &self.targs {
+            let margs = targs
+                .iter()
+                .map(|a| a.to_mangle_arg(classes, enums))
+                .collect();
+            segs.push(NameSegment::ident_with_targs(self.name.clone(), margs));
+        } else {
+            segs.push(NameSegment::ident(self.name.clone()));
+        }
+        segs
+    }
+
+    /// A destructor exists: user-provided, or implicit because a base/member has one.
+    pub(super) fn has_nontrivial_dtor(&self) -> bool {
+        self.dtor_mangled_d1.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ParamAbi {
+    Scalar(TypeId),
+    /// Trivially-copyable struct passed directly by the target's native struct ABI
+    /// (`CallArgStruct` / `ParamStructCopy` on AArch64, x86-64, and PTX).
+    TrivialByValStruct(TypeId),
+    /// Non-trivial C++ class (Itanium C++ ABI §3.1.1): passed by invisible reference
+    /// (pointer to caller-owned temporary copy destroyed by caller).
+    IndirectStruct { struct_ty: TypeId },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RetAbi {
+    Void,
+    Scalar(TypeId),
+    /// Trivially-copyable struct of `1..=16` bytes returned in target ABI registers
+    /// (AAPCS64 `x0`+`x1` or HFA `s0..s3`/`d0..d1`; SysV `%rax`+`%rdx`/`%xmm0`+`%xmm1`; PTX `.param .b8[]`).
+    RegStruct { struct_ty: TypeId },
+    /// Non-trivial C++ class (any size) OR `> 16`-byte trivial struct: hidden `sret` pointer
+    /// (`x8` on AAPCS64, `%rdi`+`%rax` on SysV AMD64).
+    SretPtr { struct_ty: TypeId },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct FuncInstance {
+    pub(super) ast_idx: usize,
+    pub(super) enclosing_class: Option<ClassId>,
+    pub(super) mangled_name: String,
+    pub(super) secondary_alias_name: Option<String>, // `C2` for constructors, `D2` for destructors!
+    pub(super) exec_space: ExecSpace,
+    pub(super) has_explicit_exec_space: bool,
+    pub(super) launch_bounds: Option<(u32, Option<u32>)>,
+    pub(super) linkage: SymLinkage,
+    pub(super) has_this: bool,
+    pub(super) is_const_method: bool,
+    pub(super) vtable_slot_idx: Option<u16>,
+    pub(super) ret_cxx_ty: CxxType,
+    pub(super) param_cxx_tys: Vec<CxxType>, // user-level params (excluding `this` and `__sret`)
+    pub(super) expanded_param_names: Vec<String>,
+    pub(super) ret_abi: RetAbi,
+    pub(super) this_hir_ty: Option<TypeId>,
+    pub(super) param_abis: Vec<ParamAbi>,
+    pub(super) subst_env: TemplateSubstEnv,
+    pub(super) has_body: bool,
+    /// Length of the chain of instantiations that first requested this instance while lowering
+    /// function bodies (`0` for everything queued up front).
+    pub(super) inst_depth: u32,
+}
+
+pub(super) struct CxxCompiler<B: ComputeBackend> {
+    pub(super) backend: B,
+    pub(super) types: HirTypeTable,
+    pub(super) const_env: ConstEnv,
+    pub(super) rodata_strings: Vec<String>,
+    pub(super) globals: Vec<HirGlobalVar>,
+    pub(super) constant_vars: Vec<HirConstantVar>,
+    pub(super) constant_var_cxx_tys: Vec<CxxType>,
+    pub(super) constant_var_by_fq: HashMap<String, u32>,
+    pub(super) has_cuda_launches: bool,
+
+    // Parsed AST repositories
+    pub(super) class_asts: Vec<CxxClassAst>,
+    pub(super) class_groups: HashMap<String, Vec<usize>>, // fq_name -> indices in `class_asts`
+    pub(super) func_asts: Vec<CxxFuncAst>,
+    pub(super) func_by_short_name: HashMap<String, Vec<usize>>,
+    pub(super) alias_asts: HashMap<String, CxxAliasAst>,
+    pub(super) resolved_aliases: HashMap<String, CxxType>,
+    pub(super) using_namespaces: HashMap<String, Vec<Vec<String>>>,
+
+    // Concrete monomorphized entities
+    pub(super) classes: Vec<ConcreteClass>,
+    pub(super) class_cache: HashMap<(String, Option<Vec<ConcreteTemplateArg>>), ClassId>,
+    pub(super) enums: Vec<ConcreteEnum>,
+    pub(super) enum_by_fq: HashMap<String, EnumId>,
+    pub(super) func_instances: Vec<FuncInstance>,
+    pub(super) func_inst_by_key: HashMap<String, FuncInstanceId>,
+    pub(super) pending_func_queue: Vec<FuncInstanceId>,
+    pub(super) lowered_funcs: Vec<HirFunc>,
+    pub(super) extern_funcs: Vec<HirExternFunc>,
+    pub(super) seen_externs: HashSet<String>,
+    pub(super) emitted_vtables: HashSet<String>,
+
+    // Monomorphization & lambda counters
+    pub(super) total_template_calls: usize,
+    pub(super) unique_template_insts: Vec<String>,
+    pub(super) lambda_counter: u32,
+
+    /// Instantiations currently in progress on the compiler's call stack.
+    pub(super) inst_nest_depth: u32,
+    /// `inst_depth` of the function instance whose body the worklist is lowering right now.
+    pub(super) lowering_inst_depth: Option<u32>,
+}
+
+impl<B: ComputeBackend + Clone> CxxCompiler<B> {
+    pub(super) fn new(backend: B) -> Self {
+        Self {
+            backend,
+            types: HirTypeTable::new(),
+            const_env: ConstEnv::new(),
+            rodata_strings: Vec::new(),
+            globals: Vec::new(),
+            constant_vars: Vec::new(),
+            constant_var_cxx_tys: Vec::new(),
+            constant_var_by_fq: HashMap::new(),
+            has_cuda_launches: false,
+            class_asts: Vec::new(),
+            class_groups: HashMap::new(),
+            func_asts: Vec::new(),
+            func_by_short_name: HashMap::new(),
+            alias_asts: HashMap::new(),
+            resolved_aliases: HashMap::new(),
+            using_namespaces: HashMap::new(),
+            classes: Vec::new(),
+            class_cache: HashMap::new(),
+            enums: Vec::new(),
+            enum_by_fq: HashMap::new(),
+            func_instances: Vec::new(),
+            func_inst_by_key: HashMap::new(),
+            pending_func_queue: Vec::new(),
+            lowered_funcs: Vec::new(),
+            extern_funcs: Vec::new(),
+            seen_externs: HashSet::new(),
+            emitted_vtables: HashSet::new(),
+            total_template_calls: 0,
+            unique_template_insts: Vec::new(),
+            lambda_counter: 0,
+            inst_nest_depth: 0,
+            lowering_inst_depth: None,
+        }
+    }
+
+    /// Ensure the builtin 12-byte CUDA `dim3 { uint32_t x = 1, y = 1, z = 1; }` `ConcreteClass`
+    /// is available whenever the TU itself did not define a custom `struct dim3`.
+    pub(super) fn ensure_builtin_dim3_class(&mut self) {
+        if self.class_groups.contains_key("dim3") || self.class_cache.contains_key(&("dim3".to_string(), None)) {
+            return;
+        }
+        let Some((dim3_sid, dim3_tid)) = self.types.dim3_struct_and_type() else {
+            return;
+        };
+        let one_u32 = Some(CxxExpr::IntLit {
+            val: 1,
+            builtin: BuiltinType::UInt,
+        });
+        let u32_cxx = CxxType::Builtin(BuiltinType::UInt);
+        let cid = ClassId(self.classes.len() as u32);
+        self.classes.push(ConcreteClass {
+            ns_path: Vec::new(),
+            name: "dim3".to_string(),
+            is_union: false,
+            is_final: false,
+            base_class: None,
+            base_byte_offset: 0,
+            base_hir_field_idx: None,
+            first_own_hir_field_idx: 0,
+            is_polymorphic: false,
+            has_virtual_dtor: false,
+            has_user_dtor: false,
+            has_deleted_dtor: false,
+            vtable_symbol: None,
+            vtable_slots: Vec::new(),
+            targs: None,
+            canonical_key: "dim3".to_string(),
+            hir_ty: dim3_tid,
+            struct_id: dim3_sid,
+            fields: vec![
+                ("x".to_string(), u32_cxx.clone(), one_u32.clone()),
+                ("y".to_string(), u32_cxx.clone(), one_u32.clone()),
+                ("z".to_string(), u32_cxx, one_u32),
+            ],
+            static_consts: HashMap::new(),
+            type_aliases: HashMap::new(),
+            alias_templates: Vec::new(),
+            member_enums: HashMap::new(),
+            dtor_inst: None,
+            dtor_mangled_d1: None,
+            dtor_mangled_d2: None,
+            method_ast_ids: Vec::new(),
+            subst_env: TemplateSubstEnv::default(),
+            is_complete: true,
+            copy_info: Some(ClassCopyInfo::default()),
+        });
+        self.class_cache.insert(("dim3".to_string(), None), cid);
+    }
+
+    /// Enter one level of template instantiation, failing cleanly at the depth limit.
+    pub(super) fn enter_instantiation(&mut self, what: &str) -> Result<(), String> {
+        if self.inst_nest_depth >= MAX_TEMPLATE_INSTANTIATION_DEPTH {
+            return Err(format!(
+                "template instantiation depth exceeds maximum of {MAX_TEMPLATE_INSTANTIATION_DEPTH} while instantiating `{what}`"
+            ));
+        }
+        self.inst_nest_depth += 1;
+        Ok(())
+    }
+
+    /// Candidate namespace prefixes to search from `ns` outwards (`a::b` -> `a::b`, `a`, `""` + `using namespace`).
+    pub(super) fn search_namespaces(&self, ns: &[String]) -> Vec<Vec<String>> {
+        let mut prefixes = Vec::new();
+        for len in (0..=ns.len()).rev() {
+            let p = ns[..len].to_vec();
+            let key = p.join("::");
+            prefixes.push(p);
+            if let Some(imported) = self.using_namespaces.get(&key) {
+                for imp in imported {
+                    if !prefixes.contains(imp) {
+                        prefixes.push(imp.clone());
+                    }
+                }
+            }
+        }
+        prefixes
+    }
+
+    pub(super) fn resolve_class_group_fq(
+        &self,
+        ns: &[String],
+        qname: &CxxQualName,
+        class_part_len: usize,
+    ) -> Option<String> {
+        let rel_parts: Vec<&str> = qname.segments[..class_part_len]
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect();
+        let rel = rel_parts.join("::");
+        if qname.global_root {
+            return self.class_groups.contains_key(&rel).then_some(rel);
+        }
+        for pfx in self.search_namespaces(ns) {
+            let cand = join_ns_name(&pfx, &rel);
+            if self.class_groups.contains_key(&cand) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_enum_fq(
+        &self,
+        ns: &[String],
+        rel: &str,
+        global_root: bool,
+    ) -> Option<EnumId> {
+        if global_root {
+            return self.enum_by_fq.get(rel).copied();
+        }
+        for pfx in self.search_namespaces(ns) {
+            let cand = join_ns_name(&pfx, rel);
+            if let Some(&eid) = self.enum_by_fq.get(&cand) {
+                return Some(eid);
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_constant_var_fq(
+        &self,
+        ns: &[String],
+        rel: &str,
+        global_root: bool,
+    ) -> Option<u32> {
+        if global_root {
+            return self.constant_var_by_fq.get(rel).copied();
+        }
+        for pfx in self.search_namespaces(ns) {
+            let cand = join_ns_name(&pfx, rel);
+            if let Some(&idx) = self.constant_var_by_fq.get(&cand) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    /// True when `base_cid == derived_cid` or `base_cid` is an ancestor base of `derived_cid`.
+    pub(super) fn is_same_or_base_of(&self, base_cid: ClassId, derived_cid: ClassId) -> bool {
+        let mut cur = Some(derived_cid);
+        while let Some(c) = cur {
+            if c == base_cid {
+                return true;
+            }
+            cur = self.classes[c.0 as usize].base_class;
+        }
+        false
+    }
+
+    /// Byte offset of ancestor `base_cid` inside `derived_cid` (`None` if not a base).
+    pub(super) fn cumulative_base_offset(
+        &self,
+        derived_cid: ClassId,
+        base_cid: ClassId,
+    ) -> Option<u32> {
+        let mut off = 0u32;
+        let mut cur = Some(derived_cid);
+        while let Some(c) = cur {
+            if c == base_cid {
+                return Some(off);
+            }
+            off += self.classes[c.0 as usize].base_byte_offset;
+            cur = self.classes[c.0 as usize].base_class;
+        }
+        None
+    }
+
+    /// Look up a member type alias, alias template, or member enum on `cid` or any of its base classes.
+    pub(super) fn lookup_class_member_type(
+        &mut self,
+        cid: ClassId,
+        member_name: &str,
+        raw_targs: Option<&[CxxTemplateArgExpr]>,
+        caller_ns: &[String],
+        caller_class: Option<ClassId>,
+        caller_env: &TemplateSubstEnv,
+    ) -> Result<Option<CxxType>, String> {
+        let mut cur = Some(cid);
+        while let Some(c) = cur {
+            if raw_targs.is_none() {
+                if let Some(ty) = self.classes[c.0 as usize].type_aliases.get(member_name) {
+                    return Ok(Some(ty.clone()));
+                }
+                if let Some(&eid) = self.classes[c.0 as usize].member_enums.get(member_name) {
+                    return Ok(Some(CxxType::Enum(eid)));
+                }
+            }
+            if let Some(targs) = raw_targs {
+                let found_tmpl = self.classes[c.0 as usize]
+                    .alias_templates
+                    .iter()
+                    .find(|(_, nm, _)| nm == member_name)
+                    .cloned();
+                if let Some((tparams, _, target_expr)) = found_tmpl {
+                    let cls_ns = self.classes[c.0 as usize].ns_path.clone();
+                    let mut sub_env = self.classes[c.0 as usize].subst_env.clone();
+                    let concrete = self.resolve_concrete_template_args(
+                        targs,
+                        Some(&tparams),
+                        caller_ns,
+                        caller_class,
+                        caller_env,
+                    )?;
+                    self.bind_alias_template_args(&tparams, &concrete, &cls_ns, Some(c), &mut sub_env)?;
+                    let resolved = self.resolve_type_expr(&target_expr, &cls_ns, Some(c), &sub_env)?;
+                    return Ok(Some(resolved));
+                }
+            }
+            cur = self.classes[c.0 as usize].base_class;
+        }
+        Ok(None)
+    }
+
+    pub(super) fn bind_alias_template_args(
+        &mut self,
+        tparams: &[CxxTemplateParam],
+        provided: &[ConcreteTemplateArg],
+        alias_ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &mut TemplateSubstEnv,
+    ) -> Result<(), String> {
+        let mut args = provided.to_vec();
+        if args.len() < tparams.len() {
+            for (tp, arg) in tparams.iter().zip(args.iter()) {
+                Self::bind_single_tparam(env, tp, arg);
+            }
+            for tp in &tparams[args.len()..] {
+                match tp {
+                    CxxTemplateParam::Type {
+                        default: Some(def_ty),
+                        ..
+                    } => {
+                        let t = self.resolve_type_expr(def_ty, alias_ns, cur_class, env)?;
+                        let ca = ConcreteTemplateArg::Type(t);
+                        Self::bind_single_tparam(env, tp, &ca);
+                        args.push(ca);
+                    }
+                    CxxTemplateParam::NonType {
+                        ty: p_ty_e,
+                        default: Some(def_e),
+                        ..
+                    } => {
+                        let p_ty = self
+                            .resolve_type_expr(p_ty_e, alias_ns, cur_class, env)
+                            .unwrap_or(CxxType::i32_ty());
+                        let bty = match p_ty.unqualified() {
+                            CxxType::Builtin(b) => *b,
+                            _ => BuiltinType::Int,
+                        };
+                        let locals = env.to_constexpr_locals();
+                        let v = self
+                            .eval_cxx_constexpr(def_e, alias_ns, cur_class, env, &locals)?
+                            .as_i128()?;
+                        let ca = ConcreteTemplateArg::Int { ty: bty, val: v };
+                        Self::bind_single_tparam(env, tp, &ca);
+                        args.push(ca);
+                    }
+                    CxxTemplateParam::Type { is_pack: true, .. }
+                    | CxxTemplateParam::NonType { is_pack: true, .. } => break,
+                    _ => {
+                        return Err(format!(
+                            "missing template argument for alias template parameter `{}`",
+                            tp.name()
+                        ));
+                    }
+                }
+            }
+        }
+        self.bind_template_params_with_packs(tparams, &args, env)
+    }
+
+    pub(super) fn resolve_alias_fq(
+        &mut self,
+        ns: &[String],
+        single_or_rel: &str,
+        raw_targs: Option<&[CxxTemplateArgExpr]>,
+        global_root: bool,
+        caller_class: Option<ClassId>,
+        caller_env: &TemplateSubstEnv,
+    ) -> Result<Option<CxxType>, String> {
+        let candidates = if global_root {
+            vec![single_or_rel.to_string()]
+        } else {
+            self.search_namespaces(ns)
+                .into_iter()
+                .map(|p| join_ns_name(&p, single_or_rel))
+                .collect()
+        };
+        for cand in candidates {
+            if raw_targs.is_none()
+                && let Some(ty) = self.resolved_aliases.get(&cand)
+            {
+                return Ok(Some(ty.clone()));
+            }
+            if let Some(alias_ast) = self.alias_asts.get(&cand).cloned() {
+                if alias_ast.tparams.is_empty() {
+                    if raw_targs.is_some() {
+                        continue;
+                    }
+                    let empty_env = TemplateSubstEnv::default();
+                    let resolved = self.resolve_type_expr(
+                        &alias_ast.target,
+                        &alias_ast.ns_path,
+                        None,
+                        &empty_env,
+                    )?;
+                    self.resolved_aliases.insert(cand, resolved.clone());
+                    return Ok(Some(resolved));
+                } else {
+                    let targs = raw_targs.unwrap_or(&[]);
+                    let concrete = self.resolve_concrete_template_args(
+                        targs,
+                        Some(&alias_ast.tparams),
+                        ns,
+                        caller_class,
+                        caller_env,
+                    )?;
+                    let mut sub_env = TemplateSubstEnv::default();
+                    self.bind_alias_template_args(
+                        &alias_ast.tparams,
+                        &concrete,
+                        &alias_ast.ns_path,
+                        None,
+                        &mut sub_env,
+                    )?;
+                    let resolved = self.resolve_type_expr(
+                        &alias_ast.target,
+                        &alias_ast.ns_path,
+                        None,
+                        &sub_env,
+                    )?;
+                    return Ok(Some(resolved));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a `CxxTypeExpr` into a concrete `CxxType`, instantiating class/alias templates on demand!
+    pub(super) fn resolve_type_expr(
+        &mut self,
+        texpr: &CxxTypeExpr,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<CxxType, String> {
+        match texpr {
+            CxxTypeExpr::Builtin(b) => Ok(CxxType::Builtin(*b)),
+            CxxTypeExpr::Auto => Err("`auto` requires initializer or return deduction".to_string()),
+            CxxTypeExpr::Const(inner) => {
+                let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                if t.is_ref() || t.is_const_qualified() {
+                    Ok(t)
+                } else {
+                    Ok(CxxType::Const(Box::new(t)))
+                }
+            }
+            CxxTypeExpr::Volatile(inner) => {
+                let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                if t.is_ref() || t.is_volatile_qualified() {
+                    Ok(t)
+                } else {
+                    Ok(CxxType::Volatile(Box::new(t)))
+                }
+            }
+            CxxTypeExpr::Ptr(inner) => {
+                let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                Ok(CxxType::Ptr(Box::new(t)))
+            }
+            CxxTypeExpr::LValueRef(inner) => {
+                let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                match t {
+                    CxxType::LValueRef(_) => Ok(t),
+                    CxxType::RValueRef(x) => Ok(CxxType::LValueRef(x)),
+                    other => Ok(CxxType::LValueRef(Box::new(other))),
+                }
+            }
+            CxxTypeExpr::RValueRef(inner) => {
+                let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                match t {
+                    CxxType::LValueRef(_) | CxxType::RValueRef(_) => Ok(t),
+                    other => Ok(CxxType::RValueRef(Box::new(other))),
+                }
+            }
+            CxxTypeExpr::Array(elem_e, opt_len_e) => {
+                let elem = self.resolve_type_expr(elem_e, ns, cur_class, env)?;
+                let len = if let Some(len_e) = opt_len_e {
+                    let locals = env.to_constexpr_locals();
+                    let n = self
+                        .eval_cxx_constexpr(len_e, ns, cur_class, env, &locals)?
+                        .as_i64()?;
+                    if n < 0 {
+                        return Err(format!("negative array bound {n}"));
+                    }
+                    n as u32
+                } else {
+                    0
+                };
+                Ok(CxxType::Array(Box::new(elem), len))
+            }
+            CxxTypeExpr::PackExpand(inner) => self.resolve_type_expr(inner, ns, cur_class, env),
+            CxxTypeExpr::UnderlyingType(inner) => {
+                let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                match *t.unqualified() {
+                    CxxType::Enum(eid) => Ok(CxxType::Builtin(self.enums[eid.0 as usize].underlying_ty)),
+                    _ => Err("`__underlying_type(T)` requires an enumeration type `T`".to_string()),
+                }
+            }
+            CxxTypeExpr::Decltype(expr) => {
+                let empty_locals = HashMap::new();
+                self.infer_expr_type_light(expr, &empty_locals, ns, cur_class, env)
+            }
+            CxxTypeExpr::Named(qn) => {
+                if let Some(single) = qn.as_single_ident() {
+                    if single == "nullptr_t" {
+                        return Ok(CxxType::Builtin(BuiltinType::Nullptr));
+                    }
+                    if single == "dim3" {
+                        self.ensure_builtin_dim3_class();
+                        if let Some(&cid) = self.class_cache.get(&("dim3".to_string(), None)) {
+                            return Ok(CxxType::Class(cid));
+                        }
+                    }
+                    // 1. Template type parameter binding
+                    if let Some(bound) = env.types.get(single) {
+                        return Ok(bound.clone());
+                    }
+                    // 2. Enclosing class self-name, inherited member `using`/`typedef` alias, or member enum
+                    if let Some(cid) = cur_class {
+                        if self.classes[cid.0 as usize].name == single {
+                            return Ok(CxxType::Class(cid));
+                        }
+                        if let Some(mty) =
+                            self.lookup_class_member_type(cid, single, None, ns, cur_class, env)?
+                        {
+                            return Ok(mty);
+                        }
+                    }
+                    // 3. Namespace/global `using` / `typedef` alias or enum
+                    if let Some(aty) =
+                        self.resolve_alias_fq(ns, single, None, false, cur_class, env)?
+                    {
+                        return Ok(aty);
+                    }
+                    if let Some(eid) = self.resolve_enum_fq(ns, single, false) {
+                        return Ok(CxxType::Enum(eid));
+                    }
+                }
+
+                // Single-segment template-id on enclosing class member alias template (`MemberAlias<T>`)
+                if !qn.global_root
+                    && qn.segments.len() == 1
+                    && qn.segments[0].1.is_some()
+                    && let Some(cid) = cur_class
+                    && let Some(mty) = self.lookup_class_member_type(
+                        cid,
+                        &qn.segments[0].0,
+                        qn.segments[0].1.as_deref(),
+                        ns,
+                        cur_class,
+                        env,
+                    )?
+                {
+                    return Ok(mty);
+                }
+
+                // Check `PrefixType::MemberTypeAlias` (`Class<...>::type`, `T::value_type`, `Base::Alias<U>`)!
+                if qn.segments.len() >= 2 {
+                    let prefix_len = qn.segments.len() - 1;
+                    let prefix_te = CxxTypeExpr::Named(CxxQualName {
+                        global_root: qn.global_root,
+                        segments: qn.segments[..prefix_len].to_vec(),
+                    });
+                    if let Ok(prefix_ty) = self.resolve_type_expr(&prefix_te, ns, cur_class, env)
+                        && let CxxType::Class(cid) = *prefix_ty.unqualified()
+                    {
+                        let (member_name, member_targs) = qn.segments.last().unwrap();
+                        if let Some(mty) = self.lookup_class_member_type(
+                            cid,
+                            member_name,
+                            member_targs.as_deref(),
+                            ns,
+                            cur_class,
+                            env,
+                        )? {
+                            return Ok(mty);
+                        }
+                    }
+                }
+
+                // Qualified or template `using` alias (`ns::Alias`, `std::make_index_sequence<4>`)!
+                if qn.segments[..qn.segments.len() - 1]
+                    .iter()
+                    .all(|(_, ta)| ta.is_none())
+                {
+                    let rel = qn
+                        .segments
+                        .iter()
+                        .map(|(s, _)| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    let last_targs = qn.segments.last().unwrap().1.as_deref();
+                    if let Some(aty) = self.resolve_alias_fq(
+                        ns,
+                        &rel,
+                        last_targs,
+                        qn.global_root,
+                        cur_class,
+                        env,
+                    )? {
+                        return Ok(aty);
+                    }
+                    if last_targs.is_none()
+                        && let Some(eid) = self.resolve_enum_fq(ns, &rel, qn.global_root)
+                    {
+                        return Ok(CxxType::Enum(eid));
+                    }
+                }
+
+                // Concrete struct/class or class template specialization!
+                if let Some(fq_cls) = self.resolve_class_group_fq(ns, qn, qn.segments.len()) {
+                    let raw_targs = qn.segments.last().unwrap().1.as_deref();
+                    let cid =
+                        self.instantiate_or_get_class(&fq_cls, raw_targs, ns, cur_class, env)?;
+                    return Ok(CxxType::Class(cid));
+                }
+
+                // Fallback standard LP64 `<cstddef>` / `<cstdint>` fixed-width typedefs (`size_t`, `std::size_t`, `uint64_t`, ...)
+                // when no explicit header `typedef` / `using` was declared in the TU!
+                if qn.segments.iter().all(|(_, ta)| ta.is_none()) {
+                    let fallback_short = if qn.segments.len() == 1 {
+                        Some(qn.segments[0].0.as_str())
+                    } else if qn.segments.len() == 2 && qn.segments[0].0 == "std" {
+                        Some(qn.segments[1].0.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(short) = fallback_short
+                        && let Some(bty) = fallback_std_alias_builtin(short)
+                    {
+                        return Ok(CxxType::Builtin(bty));
+                    }
+                }
+
+                let fmt_qn = qn
+                    .segments
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                Err(format!("unknown C++ type `{fmt_qn}`"))
+            }
+        }
+    }
+
+    /// Resolve a `CxxTemplateArgExpr` given an expected `CxxTemplateParam` (or freely for variadic/specialization args).
+    pub(super) fn resolve_concrete_template_args(
+        &mut self,
+        raw_args: &[CxxTemplateArgExpr],
+        expected_params: Option<&[CxxTemplateParam]>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<Vec<ConcreteTemplateArg>, String> {
+        let mut expanded_raw: Vec<CxxTemplateArgExpr> = Vec::new();
+        for rarg in raw_args {
+            if let CxxTemplateArgExpr::PackExpand(inner) = rarg {
+                self.expand_template_arg_pack(inner, ns, cur_class, env, &mut expanded_raw)?;
+            } else {
+                expanded_raw.push(rarg.clone());
+            }
+        }
+
+        let mut out = Vec::new();
+        // Progressively bind resolved template arguments into `param_env` so dependent
+        // non-type template parameters like `template<typename T, T... Idx>` or
+        // `template<typename T, T Num>` resolve `T` to the concrete type from arg 0!
+        let mut param_env = env.clone();
+        for (idx, rarg) in expanded_raw.iter().enumerate() {
+            let param_hint = expected_params.and_then(|ps| {
+                if idx < ps.len() {
+                    Some(&ps[idx])
+                } else {
+                    ps.last().filter(|p| p.is_pack())
+                }
+            });
+
+            match (rarg, param_hint) {
+                (_, Some(tp @ CxxTemplateParam::NonType { ty: p_ty_expr, .. })) => {
+                    let p_ty = self
+                        .resolve_type_expr(p_ty_expr, ns, cur_class, &param_env)
+                        .unwrap_or(CxxType::i32_ty());
+                    let bty = match *p_ty.unqualified() {
+                        CxxType::Builtin(b) if b != BuiltinType::Auto => b,
+                        CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
+                        _ => BuiltinType::Int,
+                    };
+                    let val = self.eval_template_arg_as_int(rarg, ns, cur_class, env)?;
+                    let ck = CxxType::Builtin(bty)
+                        .const_int_kind()
+                        .unwrap_or(ConstIntKind::I64);
+                    let ca = ConcreteTemplateArg::Int {
+                        ty: bty,
+                        val: ck.normalize(val),
+                    };
+                    if !tp.is_pack() {
+                        Self::bind_single_tparam(&mut param_env, tp, &ca);
+                    }
+                    out.push(ca);
+                }
+                (CxxTemplateArgExpr::Type(te), Some(tp @ CxxTemplateParam::Type { .. })) => {
+                    let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
+                    let ca = ConcreteTemplateArg::Type(ty);
+                    if !tp.is_pack() {
+                        Self::bind_single_tparam(&mut param_env, tp, &ca);
+                    }
+                    out.push(ca);
+                }
+                (CxxTemplateArgExpr::Type(te), None) => {
+                    if let CxxTypeExpr::Named(qn) = te
+                        && let Some(single) = qn.as_single_ident()
+                        && let Some(&(bty, val)) = env.nttps.get(single)
+                    {
+                        out.push(ConcreteTemplateArg::Int { ty: bty, val });
+                        continue;
+                    }
+                    if let Ok(ty) = self.resolve_type_expr(te, ns, cur_class, env) {
+                        out.push(ConcreteTemplateArg::Type(ty));
+                    } else {
+                        let (bty, val) =
+                            self.eval_template_arg_as_typed_int(rarg, ns, cur_class, env)?;
+                        out.push(ConcreteTemplateArg::Int { ty: bty, val });
+                    }
+                }
+                (CxxTemplateArgExpr::Expr(_), _) => {
+                    let (bty, val) =
+                        self.eval_template_arg_as_typed_int(rarg, ns, cur_class, env)?;
+                    out.push(ConcreteTemplateArg::Int { ty: bty, val });
+                }
+                _ => {
+                    return Err("mismatched template argument kind".to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn expand_template_arg_pack(
+        &mut self,
+        pattern: &CxxTemplateArgExpr,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+        out: &mut Vec<CxxTemplateArgExpr>,
+    ) -> Result<(), String> {
+        match pattern {
+            // GCC `libstdc++` `__integer_pack(N)...` -> `0, 1, ..., N - 1`!
+            CxxTemplateArgExpr::Expr(CxxExpr::IntegerPack(n_expr)) => {
+                let locals = env.to_constexpr_locals();
+                let val = self.eval_cxx_constexpr(n_expr, ns, cur_class, env, &locals)?;
+                let bty = match val.int_kind() {
+                    Some(ConstIntKind::U64) => BuiltinType::ULong,
+                    Some(ConstIntKind::I64) => BuiltinType::Long,
+                    Some(ConstIntKind::U32) => BuiltinType::UInt,
+                    Some(ConstIntKind::U16) => BuiltinType::UShort,
+                    Some(ConstIntKind::I16) => BuiltinType::Short,
+                    Some(ConstIntKind::U8) => BuiltinType::UChar,
+                    Some(ConstIntKind::I8) => BuiltinType::SChar,
+                    _ => BuiltinType::Int,
+                };
+                let n = val.as_i128()?;
+                if !(0..=4096).contains(&n) {
+                    return Err(format!(
+                        "`__integer_pack` count {n} out of range (expected 0..=4096)"
+                    ));
+                }
+                for k in 0..n {
+                    out.push(CxxTemplateArgExpr::Expr(CxxExpr::IntLit {
+                        val: k,
+                        builtin: bty,
+                    }));
+                }
+                return Ok(());
+            }
+            CxxTemplateArgExpr::Type(CxxTypeExpr::Named(qn)) => {
+                if let Some(name) = qn.as_single_ident() {
+                    if let Some(tpack) = env.type_packs.get(name) {
+                        for t in tpack {
+                            out.push(CxxTemplateArgExpr::Type(self.cxx_type_to_expr(t)));
+                        }
+                        return Ok(());
+                    }
+                    if let Some(npack) = env.nttp_packs.get(name) {
+                        for &(bty, val) in npack {
+                            out.push(CxxTemplateArgExpr::Expr(CxxExpr::IntLit {
+                                val,
+                                builtin: bty,
+                            }));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            CxxTemplateArgExpr::Expr(CxxExpr::Name(qn)) => {
+                if let Some(name) = qn.as_single_ident()
+                    && let Some(npack) = env.nttp_packs.get(name)
+                {
+                    for &(bty, val) in npack {
+                        out.push(CxxTemplateArgExpr::Expr(CxxExpr::IntLit {
+                            val,
+                            builtin: bty,
+                        }));
+                    }
+                    return Ok(());
+                }
+            }
+            // Structured pack pattern `const Ts&...` / `Ts*...` / `Wrapper<Ts>...`
+            CxxTemplateArgExpr::Type(texpr) => {
+                if let Some(pack_name) = Self::first_type_pack_in_texpr(texpr, env) {
+                    let arity = env.type_packs[&pack_name].len();
+                    for k in 0..arity {
+                        out.push(CxxTemplateArgExpr::Type(self.subst_type_pack_elem(
+                            texpr, k, env,
+                        )));
+                    }
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        Err("could not expand template argument pack".to_string())
+    }
+
+    fn first_type_pack_in_texpr(texpr: &CxxTypeExpr, env: &TemplateSubstEnv) -> Option<String> {
+        match texpr {
+            CxxTypeExpr::Named(qn) => {
+                if let Some(s) = qn.as_single_ident()
+                    && env.type_packs.contains_key(s)
+                {
+                    return Some(s.to_string());
+                }
+                for (_, targs) in &qn.segments {
+                    if let Some(ta) = targs {
+                        for a in ta {
+                            if let CxxTemplateArgExpr::Type(sub) = a
+                                && let Some(p) = Self::first_type_pack_in_texpr(sub, env)
+                            {
+                                return Some(p);
+                            }
+                        }
+                    }
+                }
+                None
+            }
+            CxxTypeExpr::Const(i)
+            | CxxTypeExpr::Volatile(i)
+            | CxxTypeExpr::Ptr(i)
+            | CxxTypeExpr::LValueRef(i)
+            | CxxTypeExpr::RValueRef(i)
+            | CxxTypeExpr::Array(i, _)
+            | CxxTypeExpr::PackExpand(i)
+            | CxxTypeExpr::UnderlyingType(i) => Self::first_type_pack_in_texpr(i, env),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cxx_type_to_expr(&self, ty: &CxxType) -> CxxTypeExpr {
+        match ty {
+            CxxType::Builtin(b) => CxxTypeExpr::Builtin(*b),
+            CxxType::Const(i) => CxxTypeExpr::Const(Box::new(self.cxx_type_to_expr(i))),
+            CxxType::Volatile(i) => CxxTypeExpr::Volatile(Box::new(self.cxx_type_to_expr(i))),
+            CxxType::Ptr(i) => CxxTypeExpr::Ptr(Box::new(self.cxx_type_to_expr(i))),
+            CxxType::LValueRef(i) => CxxTypeExpr::LValueRef(Box::new(self.cxx_type_to_expr(i))),
+            CxxType::RValueRef(i) => CxxTypeExpr::RValueRef(Box::new(self.cxx_type_to_expr(i))),
+            CxxType::Array(i, len) => CxxTypeExpr::Array(
+                Box::new(self.cxx_type_to_expr(i)),
+                Some(Box::new(CxxExpr::IntLit {
+                    val: i128::from(*len),
+                    builtin: BuiltinType::ULong,
+                })),
+            ),
+            CxxType::Enum(eid) => {
+                let en = &self.enums[eid.0 as usize];
+                let mut segs: Vec<(String, Option<Vec<CxxTemplateArgExpr>>)> = en
+                    .ns_path
+                    .iter()
+                    .map(|s| (s.clone(), None))
+                    .collect();
+                segs.push((en.name.clone(), None));
+                CxxTypeExpr::Named(CxxQualName {
+                    global_root: true,
+                    segments: segs,
+                })
+            }
+            CxxType::Class(cid) => {
+                let cls = &self.classes[cid.0 as usize];
+                let mut segs: Vec<(String, Option<Vec<CxxTemplateArgExpr>>)> = cls
+                    .ns_path
+                    .iter()
+                    .map(|s| (s.clone(), None))
+                    .collect();
+                let targs = cls.targs.as_ref().map(|ta| {
+                    ta.iter()
+                        .map(|a| match a {
+                            ConcreteTemplateArg::Type(t) => {
+                                CxxTemplateArgExpr::Type(self.cxx_type_to_expr(t))
+                            }
+                            ConcreteTemplateArg::Int { ty: b, val: v } => {
+                                CxxTemplateArgExpr::Expr(CxxExpr::IntLit {
+                                    val: *v,
+                                    builtin: *b,
+                                })
+                            }
+                        })
+                        .collect()
+                });
+                segs.push((cls.name.clone(), targs));
+                CxxTypeExpr::Named(CxxQualName {
+                    global_root: true,
+                    segments: segs,
+                })
+            }
+        }
+    }
+
+    pub(super) fn eval_template_arg_as_int(
+        &mut self,
+        rarg: &CxxTemplateArgExpr,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<i128, String> {
+        Ok(self
+            .eval_template_arg_as_typed_int(rarg, ns, cur_class, env)?
+            .1)
+    }
+
+    pub(super) fn eval_template_arg_as_typed_int(
+        &mut self,
+        rarg: &CxxTemplateArgExpr,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<(BuiltinType, i128), String> {
+        let expr = match rarg {
+            CxxTemplateArgExpr::Expr(e) => e.clone(),
+            CxxTemplateArgExpr::Type(CxxTypeExpr::Named(qn)) => CxxExpr::Name(qn.clone()),
+            other => {
+                return Err(format!(
+                    "expected integral non-type template argument, got `{other:?}`"
+                ))
+            }
+        };
+        let locals = env.to_constexpr_locals();
+        let val = self.eval_cxx_constexpr(&expr, ns, cur_class, env, &locals)?;
+        let bty = match val.int_kind() {
+            Some(ConstIntKind::Bool) => BuiltinType::Bool,
+            Some(ConstIntKind::I8) => BuiltinType::SChar,
+            Some(ConstIntKind::U8) => BuiltinType::UChar,
+            Some(ConstIntKind::I16) => BuiltinType::Short,
+            Some(ConstIntKind::U16) => BuiltinType::UShort,
+            Some(ConstIntKind::U32) => BuiltinType::UInt,
+            Some(ConstIntKind::I64) => BuiltinType::Long,
+            Some(ConstIntKind::U64) => BuiltinType::ULong,
+            _ => BuiltinType::Int,
+        };
+        Ok((bty, val.as_i128()?))
+    }
+}

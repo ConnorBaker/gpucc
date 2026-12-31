@@ -870,6 +870,7 @@ fn ensure_host_extern(
             param_tys,
             param_struct_layouts: Vec::new(),
             variadic: false,
+            ret_struct_desc: None,
         });
     }
 }
@@ -1066,6 +1067,8 @@ impl RawMirEmitter {
             call_symbols: self.call_symbols,
             liveness: None,
             has_sret: false,
+            ret_struct_desc: None,
+            launch_bounds: None,
         }
     }
 }
