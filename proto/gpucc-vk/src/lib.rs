@@ -9,6 +9,7 @@ pub mod engine;
 pub mod ffi;
 pub mod monoid;
 pub mod spirv_emit;
+pub mod wave_batch;
 
 pub use engine::{
     BdaBuffer, BdaPod, BufferMemoryRole, GpuMonoid, ScanMonoid, UnifiedBuffer, VulkanComputeEngine,
