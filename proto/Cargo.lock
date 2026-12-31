@@ -5,6 +5,9 @@ version = 4
 [[package]]
 name = "gpucc-as"
 version = "0.1.0"
+dependencies = [
+ "gpucc-ehframe",
+]
 
 [[package]]
 name = "gpucc-driver"

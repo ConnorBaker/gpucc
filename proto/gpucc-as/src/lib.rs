@@ -1,13 +1,14 @@
 //! `gpucc-as` — clean-room GNU-`as`-compatible assembler subset for gpucc.
 //!
 //! Turns `.s` / preprocessed `.S` sources and GNU inline-asm bodies into ELF64 relocatable
-//! objects for AArch64 (A64 integer, LSE atomics, system and scalar FP subset) and x86-64
-//! (integer subset, AT&T syntax).
+//! objects for AArch64 (A64 integer, LSE atomics, system, scalar FP and AdvSIMD/NEON) and
+//! x86-64 (integer, SSE..SSE4.1, AVX/AVX2 and FMA3 in AT&T syntax), including PIC-safe
+//! `.eh_frame` unwind tables generated from `.cfi_*` directives.
 //!
 //! Pipeline:
 //! 1. `lex`: comment stripping, statement splitting, tokenization.
 //! 2. `asm`: labels, directives, sections, symbols, fragment layout with x86 branch
-//!    relaxation, fixup resolution into bytes or relocations.
+//!    relaxation, fixup resolution into bytes or relocations, and `.eh_frame` emission.
 //! 3. `aarch64` / `x86_64`: table-driven instruction encoders.
 //! 4. `elf`: ELF64 `ET_REL` writer (`.symtab` locals first, `.rela.*`, `.note.GNU-stack`).
 //!
@@ -18,8 +19,7 @@
 //!
 //! Deliberately out of scope, and rejected with a diagnostic rather than guessed at:
 //! `.macro` / `.irp` / `.include` (run the C preprocessor first for `.S` files), AArch64
-//! literal pools (`ldr x0, =value`), SIMD and vector instructions (NEON, SVE, SSE, AVX),
-//! and Intel syntax. `.cfi_*` directives are accepted but no `.eh_frame` is produced.
+//! literal pools (`ldr x0, =value`), SVE / AVX-512, and Intel syntax.
 //! x86-64 operands whose size GNU as would guess with a warning (no suffix and no
 //! register, immediates that do not fit) are errors here.
 
