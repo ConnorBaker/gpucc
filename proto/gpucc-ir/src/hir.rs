@@ -349,27 +349,19 @@ impl HirTypeTable {
             return None;
         }
         let align = sdef.layout.align.max(1);
-        let mut leaves = Vec::new();
-        self.collect_struct_leaves(sid, 0, false, &mut leaves);
+        let aapcs = self
+            .classify_aapcs64_hfa_struct(sid)
+            .map(|(fp, cnt)| {
+                if fp == HirType::F32 {
+                    AapcsSmallRet::HfaF32(cnt as u8)
+                } else {
+                    AapcsSmallRet::HfaF64(cnt as u8)
+                }
+            })
+            .unwrap_or(AapcsSmallRet::Gprs(if size <= 8 { 1 } else { 2 }));
 
-        let has_union = leaves.iter().any(|&(_, _, in_u)| in_u);
-        let aapcs = if !leaves.is_empty()
-            && !has_union
-            && leaves.iter().all(|&(_, ref t, _)| *t == HirType::F32)
-            && leaves.len() <= 4
-            && size == (leaves.len() as u32) * 4
-        {
-            AapcsSmallRet::HfaF32(leaves.len() as u8)
-        } else if !leaves.is_empty()
-            && !has_union
-            && leaves.iter().all(|&(_, ref t, _)| *t == HirType::F64)
-            && leaves.len() <= 2
-            && size == (leaves.len() as u32) * 8
-        {
-            AapcsSmallRet::HfaF64(leaves.len() as u8)
-        } else {
-            AapcsSmallRet::Gprs(if size <= 8 { 1 } else { 2 })
-        };
+        let mut leaves = Vec::new();
+        self.collect_struct_leaves(sid, 0, &mut leaves);
 
         let is_aligned_fp = |off: u32, ty: &HirType| -> bool {
             (*ty == HirType::F32 && off % 4 == 0) || (*ty == HirType::F64 && off % 8 == 0)
@@ -378,7 +370,7 @@ impl HirTypeTable {
         let mut eb0_all_fp = true;
         let mut saw_eb1 = false;
         let mut eb1_all_fp = true;
-        for &(off, ref ty, _) in &leaves {
+        for &(off, ref ty) in &leaves {
             if off < 8 {
                 saw_eb0 = true;
                 if !is_aligned_fp(off, ty) {
@@ -403,39 +395,80 @@ impl HirTypeTable {
         })
     }
 
-    fn collect_struct_leaves(
-        &self,
-        sid: StructId,
-        base_off: u32,
-        inside_union: bool,
-        out: &mut Vec<(u32, HirType, bool)>,
-    ) {
+    /// AAPCS64 §5.9.5 Homogeneous Floating-Point Aggregate (HFA) check on `sid`, returning
+    /// `(base_fp_ty, member_count)` (`1..=4` `F32`s or `1..=2` `F64`s within 16 bytes, supporting
+    /// nested structs, arrays, and homogeneous floating-point unions while rejecting empty structs
+    /// and padded aggregates).
+    fn classify_aapcs64_hfa_struct(&self, sid: StructId) -> Option<(HirType, u32)> {
         let sdef = &self.structs[sid.0 as usize];
-        let in_u = inside_union || sdef.is_union;
-        for (i, &(_, ftid)) in sdef.fields.iter().enumerate() {
-            let foff = base_off + sdef.layout.field_offsets[i];
-            self.collect_type_leaves(ftid, foff, in_u, out);
+        if sdef.fields.is_empty() || sdef.fields.iter().any(|(nm, _)| nm == "__empty_pad") {
+            return None;
+        }
+        let mut common_fp: Option<HirType> = None;
+        let mut agg_cnt = 0u32;
+        for &(_, ftid) in &sdef.fields {
+            let (fp, cnt) = self.classify_aapcs64_hfa_type(ftid)?;
+            if let Some(ref prev) = common_fp {
+                if *prev != fp {
+                    return None;
+                }
+            } else {
+                common_fp = Some(fp);
+            }
+            if sdef.is_union {
+                agg_cnt = agg_cnt.max(cnt);
+            } else {
+                agg_cnt = agg_cnt.checked_add(cnt)?;
+            }
+        }
+        let fp = common_fp?;
+        let elem_bytes = if fp == HirType::F32 { 4 } else { 8 };
+        if agg_cnt == 0 || agg_cnt > 4 || sdef.layout.total_size != agg_cnt * elem_bytes {
+            return None;
+        }
+        Some((fp, agg_cnt))
+    }
+
+    fn classify_aapcs64_hfa_type(&self, tid: TypeId) -> Option<(HirType, u32)> {
+        match *self.get(tid) {
+            HirType::F32 => Some((HirType::F32, 1)),
+            HirType::F64 => Some((HirType::F64, 1)),
+            HirType::Struct(sub_sid) => self.classify_aapcs64_hfa_struct(sub_sid),
+            HirType::Array { elem, len } => {
+                if len == 0 {
+                    return None;
+                }
+                let (fp, cnt) = self.classify_aapcs64_hfa_type(elem)?;
+                let total = cnt.checked_mul(len)?;
+                (total <= 4).then_some((fp, total))
+            }
+            _ => None,
         }
     }
 
-    fn collect_type_leaves(
-        &self,
-        tid: TypeId,
-        base_off: u32,
-        inside_union: bool,
-        out: &mut Vec<(u32, HirType, bool)>,
-    ) {
-        match *self.get(tid) {
-            HirType::Struct(sub_sid) => {
-                self.collect_struct_leaves(sub_sid, base_off, inside_union, out)
+    fn collect_struct_leaves(&self, sid: StructId, base_off: u32, out: &mut Vec<(u32, HirType)>) {
+        let sdef = &self.structs[sid.0 as usize];
+        for (i, &(ref fname, ftid)) in sdef.fields.iter().enumerate() {
+            // Synthetic 1-byte placeholder on empty C++ structs contributes `NO_CLASS` (no leaves)
+            // per System V AMD64 ABI §3.2.3!
+            if fname == "__empty_pad" {
+                continue;
             }
+            let foff = base_off + sdef.layout.field_offsets[i];
+            self.collect_type_leaves(ftid, foff, out);
+        }
+    }
+
+    fn collect_type_leaves(&self, tid: TypeId, base_off: u32, out: &mut Vec<(u32, HirType)>) {
+        match *self.get(tid) {
+            HirType::Struct(sub_sid) => self.collect_struct_leaves(sub_sid, base_off, out),
             HirType::Array { elem, len } => {
                 let stride = self.size_of(elem);
                 for k in 0..len {
-                    self.collect_type_leaves(elem, base_off + k * stride, inside_union, out);
+                    self.collect_type_leaves(elem, base_off + k * stride, out);
                 }
             }
-            ref scalar => out.push((base_off, scalar.clone(), inside_union)),
+            ref scalar => out.push((base_off, scalar.clone())),
         }
     }
 

@@ -1227,7 +1227,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 },
                 rhs_scope,
             ));
-            self.emit_scope_exit_raii(rhs_scope, &mut rhs_stmts);
+            self.hoist_conditional_raii_from_branch(rhs_scope, scope, out, &mut rhs_stmts);
             let rhs_slice = self.pack_slice(&rhs_stmts);
             let (then_slice, else_slice) = if op == BinOp::LogAnd {
                 (rhs_slice, (0, 0))
@@ -1696,6 +1696,37 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
     }
 
+    fn try_peek_ternary_construct_class(
+        &mut self,
+        then_e: &CxxExpr,
+        else_e: &CxxExpr,
+        scope: HirScopeId,
+    ) -> Option<ClassId> {
+        for cand in [then_e, else_e] {
+            match cand {
+                CxxExpr::Construct { ty, .. } => {
+                    if let Ok(resolved) = self.resolve_local_or_global_type(ty, scope)
+                        && !resolved.is_ref()
+                        && let CxxType::Class(cid) = *resolved.unqualified()
+                    {
+                        return Some(cid);
+                    }
+                }
+                CxxExpr::Ternary {
+                    then_e: sub_t,
+                    else_e: sub_e,
+                    ..
+                } => {
+                    if let Some(cid) = self.try_peek_ternary_construct_class(sub_t, sub_e, scope) {
+                        return Some(cid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     pub(super) fn lower_ternary_expr(
         &mut self,
         cond_e: &CxxExpr,
@@ -1707,17 +1738,48 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let cond_v = self.lower_expr(cond_e, scope, out)?;
         let cond_op = self.to_cond_op(&cond_v);
 
+        let offered_slot = self.peek_result_slot();
+        let prealloc_prvalue_sym = if offered_slot.is_none()
+            && let Some(pcid) = self.try_peek_ternary_construct_class(then_e, else_e, scope)
+        {
+            let sty = self.compiler.classes[pcid.0 as usize].hir_ty;
+            let tmp_name = self.fresh_tmp_name("tern");
+            let tmp_sym = self.declare_raw_sym(tmp_name, sty, scope, false);
+            self.symbols[tmp_sym.0 as usize].address_taken = true;
+            out.push(self.push_stmt(
+                HirStmt::VarDecl {
+                    sym: tmp_sym,
+                    init: None,
+                },
+                scope,
+            ));
+            let ptr = self.addr_of_sym(tmp_sym);
+            Some((tmp_sym, ptr, sty))
+        } else {
+            None
+        };
+
+        let active_slot = offered_slot.or_else(|| prealloc_prvalue_sym.map(|(_, p, s)| (p, s)));
+
         let then_scope = self.push_scope(Some(scope));
         let mut then_stmts = Vec::new();
-        let then_v = self.lower_expr(then_e, then_scope, &mut then_stmts)?;
+        let (then_v, used_then) = if let Some(sl) = active_slot {
+            self.lower_expr_into_slots(then_e, &[sl], then_scope, &mut then_stmts)?
+        } else {
+            (self.lower_expr(then_e, then_scope, &mut then_stmts)?, None)
+        };
 
         let else_scope = self.push_scope(Some(scope));
         let mut else_stmts = Vec::new();
-        let else_v = self.lower_expr(else_e, else_scope, &mut else_stmts)?;
+        let (else_v, used_else) = if let Some(sl) = active_slot {
+            self.lower_expr_into_slots(else_e, &[sl], else_scope, &mut else_stmts)?
+        } else {
+            (self.lower_expr(else_e, else_scope, &mut else_stmts)?, None)
+        };
 
         if then_v.cxx_ty.is_void() {
-            self.emit_scope_exit_raii(then_scope, &mut then_stmts);
-            self.emit_scope_exit_raii(else_scope, &mut else_stmts);
+            self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
+            self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
             let then_slice = self.pack_slice(&then_stmts);
             let else_slice = self.pack_slice(&else_stmts);
             out.push(self.push_stmt(
@@ -1746,6 +1808,106 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             &self.compiler.classes,
             &self.compiler.enums,
         );
+
+        // C++17 guaranteed copy elision directly into `offered_slot` or `prealloc_prvalue_sym`!
+        if let CxxType::Class(rcid) = *res_cxx.unqualified()
+            && let Some((dest_ptr, slot_sty)) = active_slot
+            && slot_sty == res_hir
+        {
+            if offered_slot.is_some() {
+                let _ = self.take_result_slot(slot_sty);
+            }
+            if used_then.is_none() {
+                self.convert_construct_class_at(dest_ptr, rcid, &then_v, then_scope, &mut then_stmts)?;
+            }
+            if used_else.is_none() {
+                self.convert_construct_class_at(dest_ptr, rcid, &else_v, else_scope, &mut else_stmts)?;
+            }
+            self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
+            self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
+            let then_slice = self.pack_slice(&then_stmts);
+            let else_slice = self.pack_slice(&else_stmts);
+            out.push(self.push_stmt(
+                HirStmt::If {
+                    cond: cond_op,
+                    then_slice,
+                    else_slice,
+                },
+                scope,
+            ));
+            if let Some((tmp_sym, _, _)) = prealloc_prvalue_sym {
+                self.prvalue_temps.insert(tmp_sym);
+                self.register_raii_if_needed(scope, tmp_sym, &res_cxx);
+                return Ok(LoweredVal {
+                    op: self.push_op(HirOpKind::Var(tmp_sym), res_hir),
+                    cxx_ty: res_cxx,
+                    is_lval: false,
+                    lval: Some(HirLValue::Var(tmp_sym)),
+                });
+            }
+            return Ok(self.class_val_at(dest_ptr, rcid, false));
+        }
+
+        // ISO C++17 `[expr.cond]/4`: when both branches are lvalues of the same type `T` (and no
+        // prvalue result slot was requested), `cond ? a : b` is a zero-copy lvalue `*(cond ? &a : &b)`!
+        if active_slot.is_none()
+            && then_v.is_lval
+            && else_v.is_lval
+            && then_v.cxx_ty.non_ref() == else_v.cxx_ty.non_ref()
+            && let (Some(tlv), Some(elv)) = (then_v.lval.as_ref(), else_v.lval.as_ref())
+        {
+            let lval_cxx = then_v.cxx_ty.non_ref().clone();
+            let elem_hir = lval_cxx.to_hir_type(
+                &mut self.compiler.types,
+                &self.compiler.classes,
+                &self.compiler.enums,
+            );
+            let ptr_ty = self.compiler.types.intern_ptr(elem_hir);
+            let ptr_name = self.fresh_tmp_name("tern_lv");
+            let ptr_sym = self.declare_raw_sym(ptr_name, ptr_ty, scope, false);
+            out.push(self.push_stmt(
+                HirStmt::VarDecl {
+                    sym: ptr_sym,
+                    init: None,
+                },
+                scope,
+            ));
+            let t_addr_raw = self.address_of_lvalue(tlv, elem_hir);
+            let t_addr = self.coerce_hir_op(t_addr_raw, ptr_ty);
+            then_stmts.push(self.push_stmt(
+                HirStmt::Assign {
+                    target: HirLValue::Var(ptr_sym),
+                    value: t_addr,
+                },
+                then_scope,
+            ));
+            self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
+
+            let e_addr_raw = self.address_of_lvalue(elv, elem_hir);
+            let e_addr = self.coerce_hir_op(e_addr_raw, ptr_ty);
+            else_stmts.push(self.push_stmt(
+                HirStmt::Assign {
+                    target: HirLValue::Var(ptr_sym),
+                    value: e_addr,
+                },
+                else_scope,
+            ));
+            self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
+
+            let then_slice = self.pack_slice(&then_stmts);
+            let else_slice = self.pack_slice(&else_stmts);
+            out.push(self.push_stmt(
+                HirStmt::If {
+                    cond: cond_op,
+                    then_slice,
+                    else_slice,
+                },
+                scope,
+            ));
+            let ptr_var = self.push_op(HirOpKind::Var(ptr_sym), ptr_ty);
+            return Ok(self.deref_reference_ptr(ptr_var, &CxxType::LValueRef(Box::new(lval_cxx))));
+        }
+
         let tmp_name = self.fresh_tmp_name("tern");
         let tmp_sym = self.declare_raw_sym(tmp_name, res_hir, scope, false);
         out.push(self.push_stmt(
@@ -1760,11 +1922,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             self.symbols[tmp_sym.0 as usize].address_taken = true;
             let dst_p = self.addr_of_sym(tmp_sym);
             self.convert_construct_class_at(dst_p, rcid, &then_v, then_scope, &mut then_stmts)?;
-            self.emit_scope_exit_raii(then_scope, &mut then_stmts);
+            self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
 
             let dst_p2 = self.addr_of_sym(tmp_sym);
             self.convert_construct_class_at(dst_p2, rcid, &else_v, else_scope, &mut else_stmts)?;
-            self.emit_scope_exit_raii(else_scope, &mut else_stmts);
+            self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
             self.prvalue_temps.insert(tmp_sym);
         } else {
             let tv_op = self.coerce_cxx_scalar(&then_v, &res_cxx);
@@ -1775,7 +1937,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 },
                 then_scope,
             ));
-            self.emit_scope_exit_raii(then_scope, &mut then_stmts);
+            self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
 
             let ev_op = self.coerce_cxx_scalar(&else_v, &res_cxx);
             else_stmts.push(self.push_stmt(
@@ -1785,7 +1947,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 },
                 else_scope,
             ));
-            self.emit_scope_exit_raii(else_scope, &mut else_stmts);
+            self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
         }
 
         let then_slice = self.pack_slice(&then_stmts);

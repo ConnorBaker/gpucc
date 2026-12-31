@@ -69,15 +69,24 @@ pub(super) struct FuncLowerer<'a, B: ComputeBackend + Clone> {
     pub(super) scope_vars: Vec<HashMap<String, LocalVar>>,
     pub(super) scope_consts: Vec<HashMap<String, ConstVal>>,
     pub(super) scope_aliases: Vec<HashMap<String, CxxType>>,
-    /// Ordered RAII variables `(struct_sym, dtor_d1_mangled_name)` per lexical scope,
-    /// destroyed in strict reverse declaration order on scope exit, full-expression end, and `return`!
-    pub(super) scope_raii: Vec<Vec<(HirSymId, String)>>,
+    /// Ordered RAII variables per lexical scope, destroyed in strict reverse construction order
+    /// on scope exit, full-expression end (`[class.temporary]/4`), and `return`!
+    pub(super) scope_raii: Vec<Vec<RaiiEntry>>,
     pub(super) loop_stack: Vec<LoopCtx>,
     pub(super) prvalue_temps: HashSet<HirSymId>,
     pub(super) expr_depth: u32,
     pub(super) result_slots: Vec<ResultSlot>,
     pub(super) next_slot_offer: u32,
     pub(super) tmp_counter: u32,
+}
+
+#[derive(Clone)]
+pub(super) struct RaiiEntry {
+    pub(super) sym: HirSymId,
+    pub(super) dtor: String,
+    /// `None` = unconditionally constructed; `Some(flag_sym)` = conditionally constructed inside
+    /// a short-circuit branch (`&&`, `||`, `?:`), gated by `if (flag_sym != 0)` at cleanup.
+    pub(super) cond_flag: Option<HirSymId>,
 }
 
 #[derive(Clone)]
@@ -168,7 +177,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             && let Some(ref dtor_sym) = self.compiler.classes[cid.0 as usize].dtor_mangled_d1
         {
             self.symbols[sym.0 as usize].address_taken = true;
-            self.scope_raii[scope.0 as usize].push((sym, dtor_sym.clone()));
+            self.scope_raii[scope.0 as usize].push(RaiiEntry {
+                sym,
+                dtor: dtor_sym.clone(),
+                cond_flag: None,
+            });
         }
     }
 
@@ -176,14 +189,78 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     /// by hoisting its destructor entry from the initializer's full-expression scope into `target_scope`.
     pub(super) fn hoist_raii_sym_to_scope(&mut self, sym: HirSymId, target_scope: HirScopeId) {
         for sc_idx in (0..self.scope_raii.len()).rev() {
-            if let Some(pos) = self.scope_raii[sc_idx].iter().position(|(s, _)| *s == sym) {
+            if let Some(pos) = self.scope_raii[sc_idx].iter().position(|e| e.sym == sym) {
                 if sc_idx != target_scope.0 as usize {
                     let entry = self.scope_raii[sc_idx].remove(pos);
                     self.symbols[sym.0 as usize].scope = target_scope;
+                    if let Some(f) = entry.cond_flag {
+                        self.symbols[f.0 as usize].scope = target_scope;
+                    }
                     self.scope_raii[target_scope.0 as usize].push(entry);
                 }
                 return;
             }
+        }
+    }
+
+    /// Hoist RAII temporaries materialized inside a conditionally-evaluated branch (`&&`, `||`, `?:`)
+    /// into `parent_scope` under boolean construction flags so they stay alive until the end of the
+    /// enclosing full-expression (`[class.temporary]/4`) while never running destructors for
+    /// unevaluated branches!
+    pub(super) fn hoist_conditional_raii_from_branch(
+        &mut self,
+        branch_scope: HirScopeId,
+        parent_scope: HirScopeId,
+        pre_branch_out: &mut Vec<HirStmtId>,
+        branch_stmts: &mut Vec<HirStmtId>,
+    ) {
+        let entries = std::mem::take(&mut self.scope_raii[branch_scope.0 as usize]);
+        if entries.is_empty() {
+            return;
+        }
+        let branch_flag_sym = if entries.iter().any(|e| e.cond_flag.is_none()) {
+            let fname = self.fresh_tmp_name("cond_dtor");
+            let fsym = self.declare_raw_sym(fname, HirTypeTable::I8, parent_scope, false);
+            let zero = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
+            pre_branch_out.push(self.push_stmt(
+                HirStmt::VarDecl {
+                    sym: fsym,
+                    init: Some(zero),
+                },
+                parent_scope,
+            ));
+            let one = self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I8);
+            branch_stmts.push(self.push_stmt(
+                HirStmt::Assign {
+                    target: HirLValue::Var(fsym),
+                    value: one,
+                },
+                branch_scope,
+            ));
+            Some(fsym)
+        } else {
+            None
+        };
+
+        for mut entry in entries {
+            self.symbols[entry.sym.0 as usize].scope = parent_scope;
+            match entry.cond_flag {
+                None => {
+                    entry.cond_flag = branch_flag_sym;
+                }
+                Some(existing_flag) => {
+                    self.symbols[existing_flag.0 as usize].scope = parent_scope;
+                    let zero = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
+                    pre_branch_out.push(self.push_stmt(
+                        HirStmt::VarDecl {
+                            sym: existing_flag,
+                            init: Some(zero),
+                        },
+                        parent_scope,
+                    ));
+                }
+            }
+            self.scope_raii[parent_scope.0 as usize].push(entry);
         }
     }
 
@@ -521,6 +598,15 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
     }
 
+    pub(super) fn peek_result_slot(&self) -> Option<(HirOpId, TypeId)> {
+        let depth = self.expr_depth;
+        self.result_slots
+            .iter()
+            .rev()
+            .find(|s| s.depth == depth)
+            .map(|s| (s.dest_ptr, s.struct_ty))
+    }
+
     pub(super) fn take_result_slot(&mut self, struct_ty: TypeId) -> Option<HirOpId> {
         let depth = self.expr_depth;
         let pos = self
@@ -538,7 +624,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         out: &mut Vec<HirStmtId>,
     ) -> Result<(LoweredVal, Option<usize>), String> {
         let yields_own_prvalue = match expr {
-            CxxExpr::Construct { .. } | CxxExpr::Call { .. } | CxxExpr::Unary { .. } => true,
+            CxxExpr::Construct { .. }
+            | CxxExpr::Call { .. }
+            | CxxExpr::Unary { .. }
+            | CxxExpr::Ternary { .. } => true,
             CxxExpr::Binary { op, .. } => !op.is_assignment() && *op != BinOp::Comma,
             _ => false,
         };
@@ -758,13 +847,37 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     }
 
     pub(super) fn emit_scope_exit_raii(&mut self, scope: HirScopeId, out: &mut Vec<HirStmtId>) {
-        let vars: Vec<(HirSymId, String)> = self.scope_raii[scope.0 as usize]
+        let vars: Vec<RaiiEntry> = self.scope_raii[scope.0 as usize]
             .iter()
             .rev()
             .cloned()
             .collect();
-        for (sym, dtor) in vars {
-            self.emit_dtor_call(sym, &dtor, scope, out);
+        for entry in vars {
+            if let Some(flag_sym) = entry.cond_flag {
+                let f_op = self.push_op(HirOpKind::Var(flag_sym), HirTypeTable::I8);
+                let z_op = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
+                let cond_op = self.push_op(
+                    HirOpKind::Binary {
+                        op: HirBinOp::Ne,
+                        lhs: f_op,
+                        rhs: z_op,
+                    },
+                    HirTypeTable::I32,
+                );
+                let mut dtor_stmts = Vec::new();
+                self.emit_dtor_call(entry.sym, &entry.dtor, scope, &mut dtor_stmts);
+                let then_slice = self.pack_slice(&dtor_stmts);
+                out.push(self.push_stmt(
+                    HirStmt::If {
+                        cond: cond_op,
+                        then_slice,
+                        else_slice: (0, 0),
+                    },
+                    scope,
+                ));
+            } else {
+                self.emit_dtor_call(entry.sym, &entry.dtor, scope, out);
+            }
         }
     }
 

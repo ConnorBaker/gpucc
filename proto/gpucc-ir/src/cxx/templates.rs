@@ -1284,6 +1284,40 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         a: &CxxTypeExpr,
         bindings: &mut HashMap<String, Vec<CxxTemplateArgExpr>>,
     ) -> bool {
+        fn peel_cv(mut t: &CxxTypeExpr) -> (bool, bool, &CxxTypeExpr) {
+            let mut c = false;
+            let mut v = false;
+            loop {
+                match t {
+                    CxxTypeExpr::Const(i) => {
+                        c = true;
+                        t = i;
+                    }
+                    CxxTypeExpr::Volatile(i) => {
+                        v = true;
+                        t = i;
+                    }
+                    _ => return (c, v, t),
+                }
+            }
+        }
+
+        let (p_c, p_v, p_base) = peel_cv(p);
+        let (a_c, a_v, a_base) = peel_cv(a);
+        if p_c || p_v {
+            if (p_c && !a_c) || (p_v && !a_v) {
+                return false;
+            }
+            let mut rem_a = a_base.clone();
+            if a_v && !p_v {
+                rem_a = CxxTypeExpr::Volatile(Box::new(rem_a));
+            }
+            if a_c && !p_c {
+                rem_a = CxxTypeExpr::Const(Box::new(rem_a));
+            }
+            return self.unify_pattern_type(p_side, p_base, a_side, &rem_a, bindings);
+        }
+
         if let CxxTypeExpr::Named(pq) = p
             && pq
                 .as_single_ident()
@@ -1299,9 +1333,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         match (p, a) {
             (CxxTypeExpr::Builtin(x), CxxTypeExpr::Builtin(y)) => x == y,
-            (CxxTypeExpr::Const(pi), CxxTypeExpr::Const(ai))
-            | (CxxTypeExpr::Volatile(pi), CxxTypeExpr::Volatile(ai))
-            | (CxxTypeExpr::Ptr(pi), CxxTypeExpr::Ptr(ai))
+            (CxxTypeExpr::Ptr(pi), CxxTypeExpr::Ptr(ai))
             | (CxxTypeExpr::LValueRef(pi), CxxTypeExpr::LValueRef(ai))
             | (CxxTypeExpr::RValueRef(pi), CxxTypeExpr::RValueRef(ai)) => {
                 self.unify_pattern_type(p_side, pi, a_side, ai, bindings)
@@ -1749,16 +1781,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         match pat {
             CxxTypeExpr::Builtin(b) => actual == &CxxType::Builtin(*b),
             CxxTypeExpr::Const(inner_p) => {
-                let CxxType::Const(inner_a) = actual else {
+                let Some(stripped) = actual.strip_top_const() else {
                     return false;
                 };
-                self.unify_type_pattern(spec_ns, tparams, inner_p, inner_a, env)
+                self.unify_type_pattern(spec_ns, tparams, inner_p, &stripped, env)
             }
             CxxTypeExpr::Volatile(inner_p) => {
-                let CxxType::Volatile(inner_a) = actual else {
+                let Some(stripped) = actual.strip_top_volatile() else {
                     return false;
                 };
-                self.unify_type_pattern(spec_ns, tparams, inner_p, inner_a, env)
+                self.unify_type_pattern(spec_ns, tparams, inner_p, &stripped, env)
             }
             CxxTypeExpr::Ptr(inner_p) => {
                 let CxxType::Ptr(inner_a) = actual else {

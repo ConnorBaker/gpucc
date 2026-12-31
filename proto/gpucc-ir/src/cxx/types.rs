@@ -137,6 +137,7 @@ impl CxxType {
         match self {
             CxxType::Const(_) => true,
             CxxType::Volatile(inner) => inner.is_const_qualified(),
+            CxxType::Array(elem, _) => elem.is_const_qualified(),
             _ => false,
         }
     }
@@ -145,7 +146,59 @@ impl CxxType {
         match self {
             CxxType::Volatile(_) => true,
             CxxType::Const(inner) => inner.is_volatile_qualified(),
+            CxxType::Array(elem, _) => elem.is_volatile_qualified(),
             _ => false,
+        }
+    }
+
+    /// Apply top-level `const` in canonical form (`Const(Volatile(T))`, propagating into `Array(elem, N)`
+    /// per ISO C++17 `[dcl.array]/5` and ignoring `cv` on references per `[dcl.ref]/1`).
+    pub(super) fn with_const(self) -> Self {
+        if self.is_ref() || self.is_const_qualified() {
+            return self;
+        }
+        match self {
+            CxxType::Array(elem, len) => CxxType::Array(Box::new(elem.with_const()), len),
+            other => CxxType::Const(Box::new(other)),
+        }
+    }
+
+    /// Apply top-level `volatile` in canonical form (`Const(Volatile(T))`, propagating into `Array(elem, N)`
+    /// per ISO C++17 `[dcl.array]/5` and ignoring `cv` on references per `[dcl.ref]/1`).
+    pub(super) fn with_volatile(self) -> Self {
+        if self.is_ref() || self.is_volatile_qualified() {
+            return self;
+        }
+        match self {
+            CxxType::Array(elem, len) => CxxType::Array(Box::new(elem.with_volatile()), len),
+            CxxType::Const(inner) => CxxType::Const(Box::new(inner.with_volatile())),
+            other => CxxType::Volatile(Box::new(other)),
+        }
+    }
+
+    pub(super) fn strip_top_const(&self) -> Option<Self> {
+        match self {
+            CxxType::Const(inner) => Some((**inner).clone()),
+            CxxType::Volatile(inner) => inner
+                .strip_top_const()
+                .map(|s| CxxType::Volatile(Box::new(s))),
+            CxxType::Array(elem, len) => elem
+                .strip_top_const()
+                .map(|e| CxxType::Array(Box::new(e), *len)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn strip_top_volatile(&self) -> Option<Self> {
+        match self {
+            CxxType::Volatile(inner) => Some((**inner).clone()),
+            CxxType::Const(inner) => inner
+                .strip_top_volatile()
+                .map(|s| CxxType::Const(Box::new(s))),
+            CxxType::Array(elem, len) => elem
+                .strip_top_volatile()
+                .map(|e| CxxType::Array(Box::new(e), *len)),
+            _ => None,
         }
     }
 
@@ -932,19 +985,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxTypeExpr::Auto => Err("`auto` requires initializer or return deduction".to_string()),
             CxxTypeExpr::Const(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
-                if t.is_ref() || t.is_const_qualified() {
-                    Ok(t)
-                } else {
-                    Ok(CxxType::Const(Box::new(t)))
-                }
+                Ok(t.with_const())
             }
             CxxTypeExpr::Volatile(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
-                if t.is_ref() || t.is_volatile_qualified() {
-                    Ok(t)
-                } else {
-                    Ok(CxxType::Volatile(Box::new(t)))
-                }
+                Ok(t.with_volatile())
             }
             CxxTypeExpr::Ptr(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;

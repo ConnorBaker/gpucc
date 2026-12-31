@@ -653,8 +653,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return None;
         }
 
-        // Must be declared once at top level of `body_stmts` with type `Class(ret_cid)`, and never shadowed!
+        // Must be declared once at top level of `body_stmts` with type `Class(ret_cid)`, never
+        // shadowed, and no `return` may precede `cand`'s declaration (which would refer to a
+        // member or outer entity named `cand`, NOT this local!).
         let mut top_matches = 0usize;
+        let mut declared = false;
         for st in body_stmts {
             match st {
                 CxxStmt::VarDecl {
@@ -670,10 +673,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return None;
                     }
                     top_matches += 1;
+                    declared = true;
                 }
                 CxxStmt::VarDecl { name, .. } if name == &cand => return None,
                 other => {
                     if stmt_declares_var_named(other, &cand) {
+                        return None;
+                    }
+                    if !declared && stmt_contains_return(other) {
                         return None;
                     }
                 }
@@ -1124,6 +1131,27 @@ fn stmt_declares_var_named(stmt: &CxxStmt, target: &str) -> bool {
                 .is_some_and(|i| stmt_declares_var_named(i, target))
                 || stmt_declares_var_named(body, target)
         }
+        _ => false,
+    }
+}
+
+fn stmt_contains_return(stmt: &CxxStmt) -> bool {
+    match stmt {
+        CxxStmt::Return(_) => true,
+        CxxStmt::Block(inner) => inner.iter().any(stmt_contains_return),
+        CxxStmt::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            stmt_contains_return(then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| stmt_contains_return(e))
+        }
+        CxxStmt::While { body, .. }
+        | CxxStmt::DoWhile { body, .. }
+        | CxxStmt::For { body, .. } => stmt_contains_return(body),
         _ => false,
     }
 }
