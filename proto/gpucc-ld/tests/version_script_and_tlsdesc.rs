@@ -1201,11 +1201,14 @@ fn test_x86_64_shared_tlsgd_tlsld_dtpmod_dtpoff_and_version_script_readelf_verif
     let app_obj = dir.join("x86app.o");
     let app_bin = dir.join("x86app_pie");
     fs::write(&app_obj, bapp.finish()).unwrap();
+    // (`--no-tls-optimize`: by default both sequences are relaxed to Local-Exec /
+    // Initial-Exec, which `tests/tls_gnu2_and_verneed.rs` covers.)
     link_files(
         &[&app_obj, &dep_so],
         &app_bin,
         &LinkerConfig {
             output_kind: OutputKind::PieExec,
+            tls_optimize: false,
             ..LinkerConfig::default()
         },
     )
@@ -1631,7 +1634,7 @@ fn test_live_x86_64_gcc_tlsgd_tlsld_shared_lib_dlopen_and_pthreads_under_qemu() 
         );
     };
     // `-mtls-dialect=gnu` selects `__tls_get_addr` General-Dynamic; recent GCC releases default
-    // to the `gnu2` (TLSDESC) dialect on x86-64, which this linker does not implement.
+    // to the `gnu2` (TLSDESC) dialect on x86-64, which `tests/tls_gnu2_and_verneed.rs` covers.
     run_ok(
         &cc,
         &[

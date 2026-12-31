@@ -47,8 +47,8 @@ pub use sym_resolve::{
     segmented_reduce_candidates, DefInfo, SharedDefInfo, SymCandidate, SymResolution,
 };
 pub use version_script::{
-    elf_hash, glob_match, parse_retain_symbols_file, DynamicList, VersionNode, VersionPattern,
-    VersionScript, VersionVerdict,
+    elf_hash, glob_match, parse_retain_symbols_file, split_versioned_name, DynamicList,
+    VersionNode, VersionPattern, VersionScript, VersionVerdict,
 };
 
 pub const DEFAULT_BASE_ADDR: u64 = 0x0040_0000;
@@ -82,6 +82,11 @@ pub struct LinkerConfig {
     pub dynamic_list: Option<DynamicList>,
     /// `--retain-symbols-file`: the only symbol names kept in `.symtab`.
     pub retain_symbols: Option<HashSet<String>>,
+    /// Relax canonical General-Dynamic / Local-Dynamic `__tls_get_addr` sequences in
+    /// executables to Local-Exec / Initial-Exec (default). `false` (`--no-tls-optimize`) keeps
+    /// their `.got` `tls_index` pairs and calls. TLS descriptor sequences are always relaxed
+    /// in executables.
+    pub tls_optimize: bool,
 }
 
 impl LinkerConfig {
@@ -134,6 +139,7 @@ impl Default for LinkerConfig {
             version_script: None,
             dynamic_list: None,
             retain_symbols: None,
+            tls_optimize: true,
         }
     }
 }
@@ -222,11 +228,12 @@ pub fn link_input_specs_named(
     // `--version-script` `local:` patterns demote symbols to hidden before `--gc-sections`
     // picks its export roots and before any PLT / GOT / dynamic-relocation decision.
     let sym_export = version_script::apply_export_control(
+        &store,
         &mut global_syms,
         config.version_script.as_ref(),
         config.dynamic_list.as_ref(),
         eff_output_kind,
-    );
+    )?;
     let t2 = Instant::now();
 
     let gc = gc_icf::run_gc_sections_ext(
@@ -266,6 +273,7 @@ pub fn link_input_specs_named(
         sym_export,
         base_version_name: output_name.unwrap_or("a.out").to_string(),
         retain_symbols: config.retain_symbols.clone(),
+        tls_optimize: config.tls_optimize,
     };
     let layout = layout::build_layout(
         &store,

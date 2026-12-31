@@ -37,6 +37,8 @@ fn print_usage() {
          \x20 --version-script=<file>   GNU ld version script: export control (global:/local:) and symbol versions\n\
          \x20 --dynamic-list=<file>     In -shared, keep only the listed symbols preemptible\n\
          \x20 --retain-symbols-file=<f> Keep only the listed symbols in .symtab\n\
+         \x20 --no-tls-optimize         Keep __tls_get_addr General/Local-Dynamic sequences in executables\n\
+         \x20 --tls-optimize            Relax them to Local-Exec / Initial-Exec (default)\n\
          \x20 --base-addr <hex>         Base virtual address for ET_EXEC (default: 0x400000)\n\
          \x20 --stats                   Print per-stage parallel linker statistics\n\
          \x20 -h, --help                Show this help message"
@@ -204,6 +206,8 @@ fn run() -> Result<(), String> {
             "--no-merge-strings" => config.merge_strings = false,
             "--fatbin-after-bss" => config.fatbin_after_bss = true,
             "--stats" => print_stats = true,
+            "--tls-optimize" => config.tls_optimize = true,
+            "--no-tls-optimize" => config.tls_optimize = false,
             "--base-addr" => {
                 i += 1;
                 if i >= args.len() {

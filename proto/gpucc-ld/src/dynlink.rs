@@ -527,6 +527,12 @@ pub struct SharedExportSym {
     pub st_value: u64,
     /// `sh_addralign` of the DSO section defining the symbol (`0` when section headers are stripped).
     pub sec_align: u64,
+    /// Index into [`ParsedSharedObject::version_names`] of the symbol's version
+    /// (`None`: unversioned).
+    pub ver_idx: Option<u32>,
+    /// `true`: `name` is spelled `symbol@VERSION`, so only an explicitly versioned reference
+    /// (`.symver`) binds to this record. Every versioned export has one, default or not.
+    pub is_qualified: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -538,6 +544,8 @@ pub struct ParsedSharedObject {
     pub arch: Arch,
     pub as_needed: bool,
     pub exports: Vec<SharedExportSym>,
+    /// Names of the version definitions (`.gnu.version_d`) the exports refer to.
+    pub version_names: Vec<String>,
 }
 
 fn default_soname_from_path(path_name: &str) -> String {
@@ -590,6 +598,8 @@ pub fn parse_elf64_shared_object(
     let mut dynamic_slice: Option<&[u8]> = None;
     let mut dyn_str_for_dynamic: Option<&[u8]> = None;
     let mut versym_slice: Option<&[u8]> = None;
+    // `.gnu.version_d` bytes and the string table its `vda_name` offsets index.
+    let mut verdef_slices: Option<(&[u8], &[u8])> = None;
     let mut sec_aligns: Vec<u64> = Vec::new();
 
     if e_shoff != 0
@@ -625,6 +635,18 @@ pub fn parse_elf64_shared_object(
                 }
                 SHT_GNU_VERSYM => {
                     versym_slice = buf.get(sh_offset..sh_offset.saturating_add(sh_size));
+                }
+                SHT_GNU_VERDEF => {
+                    if sh_link < e_shnum
+                        && let Some(defs) = buf.get(sh_offset..sh_offset.saturating_add(sh_size))
+                    {
+                        let str_sh = e_shoff + sh_link * e_shentsize;
+                        let str_off = read_u64_le(buf, str_sh + 24)? as usize;
+                        let str_sz = read_u64_le(buf, str_sh + 32)? as usize;
+                        verdef_slices = buf
+                            .get(str_off..str_off.saturating_add(str_sz))
+                            .map(|strs| (defs, strs));
+                    }
                 }
                 _ => {}
             }
@@ -705,18 +727,61 @@ pub fn parse_elf64_shared_object(
     }
     let soname = soname.unwrap_or_else(|| default_soname_from_path(obj_name));
 
+    // Version definitions: `.gnu.version` index -> position in `version_names`. Index 1 (and
+    // any `VER_FLG_BASE` definition) names the library itself: its symbols are unversioned.
+    let mut version_names: Vec<String> = Vec::new();
+    let mut ver_ndx_to_name: std::collections::HashMap<u16, u32> = std::collections::HashMap::new();
+    if let Some((defs, strs)) = verdef_slices {
+        let mut off = 0usize;
+        // `vd_next` chains are finite: each record is at least 20 bytes.
+        for _ in 0..=defs.len() / 20 {
+            if off + 20 > defs.len() {
+                break;
+            }
+            let vd_flags = read_u16_le(defs, off + 2)?;
+            let vd_ndx = read_u16_le(defs, off + 4)? & 0x7fff;
+            let vd_cnt = read_u16_le(defs, off + 6)?;
+            let vd_aux = read_u32_le(defs, off + 12)? as usize;
+            let vd_next = read_u32_le(defs, off + 16)? as usize;
+            if (vd_flags & 0x1) == 0
+                && vd_ndx > 1
+                && vd_cnt > 0
+                && let Some(aux) = off.checked_add(vd_aux)
+                && aux + 8 <= defs.len()
+            {
+                let vda_name = read_u32_le(defs, aux)? as usize;
+                if vda_name < strs.len() {
+                    let name = read_cstr(strs, vda_name)?;
+                    if !name.is_empty() {
+                        ver_ndx_to_name.insert(vd_ndx, version_names.len() as u32);
+                        version_names.push(name.to_string());
+                    }
+                }
+            }
+            if vd_next == 0 {
+                break;
+            }
+            off = off.saturating_add(vd_next);
+        }
+    }
+
     let mut exports = Vec::new();
     if let Some(sym_bytes) = dynsym_slice {
         let n_syms = sym_bytes.len() / ELF64_SYM_SIZE;
         for s_idx in 1..n_syms {
-            // Skip non-default hidden versioned symbols (`sym@OLD_VER` where bit 15 `0x8000` is set in `.gnu.version`)!
+            // A non-default version (`sym@OLD_VER`: bit 15 of its `.gnu.version` entry) never
+            // satisfies a plain reference to `sym`; it is exported only as `sym@OLD_VER`.
+            let mut is_hidden_version = false;
+            let mut ver_idx: Option<u32> = None;
             if let Some(vs) = versym_slice
                 && s_idx * 2 + 2 <= vs.len()
             {
                 let ver = read_u16_le(vs, s_idx * 2)?;
-                if (ver & 0x8000) != 0 {
-                    continue;
-                }
+                is_hidden_version = (ver & 0x8000) != 0;
+                ver_idx = ver_ndx_to_name.get(&(ver & 0x7fff)).copied();
+            }
+            if is_hidden_version && ver_idx.is_none() {
+                continue;
             }
 
             let off = s_idx * ELF64_SYM_SIZE;
@@ -744,15 +809,34 @@ pub fn parse_elf64_shared_object(
             if name.is_empty() {
                 continue;
             }
-            exports.push(SharedExportSym {
-                name: name.to_string(),
-                name_hash_128: hash128_bytes(name.as_bytes()),
-                st_bind,
-                st_type,
-                st_size,
-                st_value,
-                sec_align: sec_aligns.get(st_shndx as usize).copied().unwrap_or(0),
-            });
+            let sec_align = sec_aligns.get(st_shndx as usize).copied().unwrap_or(0);
+            if !is_hidden_version {
+                exports.push(SharedExportSym {
+                    name: name.to_string(),
+                    name_hash_128: hash128_bytes(name.as_bytes()),
+                    st_bind,
+                    st_type,
+                    st_size,
+                    st_value,
+                    sec_align,
+                    ver_idx,
+                    is_qualified: false,
+                });
+            }
+            if let Some(vi) = ver_idx {
+                let qualified = format!("{name}@{}", version_names[vi as usize]);
+                exports.push(SharedExportSym {
+                    name_hash_128: hash128_bytes(qualified.as_bytes()),
+                    name: qualified,
+                    st_bind,
+                    st_type,
+                    st_size,
+                    st_value,
+                    sec_align,
+                    ver_idx,
+                    is_qualified: true,
+                });
+            }
         }
     }
 
@@ -764,6 +848,7 @@ pub fn parse_elf64_shared_object(
         arch,
         as_needed,
         exports,
+        version_names,
     })
 }
 

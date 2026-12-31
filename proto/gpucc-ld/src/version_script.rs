@@ -8,11 +8,15 @@
 //! - GNU `ld`-compatible pattern precedence (`bfd_find_version_for_sym`): an exact name beats
 //!   any glob, a non-`*` glob beats `*`, and `global:` beats `local:` at equal specificity.
 //! - `.gnu.version_d` (`SHT_GNU_VERDEF`) serialization and the ELF SysV hash (`elf_hash`).
+//! - `.symver`-style versioned symbols of input objects (`foo@VER`, `foo@@VER`) mapped onto
+//!   version definitions, and `.gnu.version_r` (`SHT_GNU_VERNEED`) serialization for the
+//!   versions an output requires from its shared libraries.
 
 use std::collections::HashSet;
 
 use crate::demangle::demangle_itanium;
 use crate::elf::*;
+use crate::ingest::ColumnarStore;
 use crate::layout::is_linker_defined_symbol;
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 
@@ -26,8 +30,33 @@ pub const VER_NDX_FIRST_NAMED: u16 = 2;
 pub const VER_FLG_BASE: u16 = 0x1;
 /// `vd_flags` of a version node that names no symbols.
 pub const VER_FLG_WEAK: u16 = 0x2;
+/// `.gnu.version` flag: the symbol is not the default version of its name (`foo@VER`).
+pub const VERSYM_HIDDEN: u16 = 0x8000;
 pub const ELF64_VERDEF_SIZE: usize = 20;
 pub const ELF64_VERDAUX_SIZE: usize = 8;
+pub const ELF64_VERNEED_SIZE: usize = 16;
+pub const ELF64_VERNAUX_SIZE: usize = 16;
+
+/// Split a `.symver`-style symbol name into `(base, version, is_default)`:
+/// `foo@@VER` -> `("foo", "VER", true)`, `foo@VER` -> `("foo", "VER", false)`.
+/// `None` for a name without a well-formed version suffix.
+pub fn split_versioned_name(name: &str) -> Option<(&str, &str, bool)> {
+    let at = name.find('@')?;
+    let (base, rest) = name.split_at(at);
+    let (version, is_default) = match rest.strip_prefix("@@") {
+        Some(v) => (v, true),
+        None => (&rest[1..], false),
+    };
+    (!base.is_empty() && !version.is_empty() && !version.contains('@'))
+        .then_some((base, version, is_default))
+}
+
+/// The name a symbol has in `.dynsym`: `foo` for `foo@VER` (its version lives in
+/// `.gnu.version`), the name itself otherwise.
+#[inline]
+pub fn versioned_base_name(name: &str) -> &str {
+    split_versioned_name(name).map_or(name, |(base, _, _)| base)
+}
 
 /// The ELF SysV hash (`elf_hash`), used for `vd_hash` in `.gnu.version_d`.
 #[inline]
@@ -706,8 +735,21 @@ pub struct SymExportPlan {
     /// The symbol stays exported but references from inside the output bind to it directly
     /// (a `-shared` symbol not named by `--dynamic-list`).
     pub no_preempt: Vec<bool>,
-    /// Named version nodes in script order (empty for an anonymous or absent script).
+    /// Version definitions of the output: the script's named nodes in script order, then
+    /// (executables only) the versions `.symver` definitions introduce on their own.
     pub verdefs: Vec<VerDefPlan>,
+    /// Global symbols an input object defines with an explicit version (`foo@VER`,
+    /// `foo@@VER`), ordered by global symbol index.
+    pub object_versions: Vec<ObjectSymVersion>,
+}
+
+/// The explicit version of a global symbol defined as `foo@VER` / `foo@@VER`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectSymVersion {
+    pub gsym_idx: u32,
+    pub version: String,
+    /// `foo@@VER`: the version unversioned references to `foo` bind to.
+    pub is_default: bool,
 }
 
 impl SymExportPlan {
@@ -736,15 +778,51 @@ impl SymExportPlan {
 /// visibility rewritten to `STV_HIDDEN`, so every later stage (`--gc-sections` roots, ICF,
 /// `.dynsym` export, PLT / GOT / dynamic-relocation selection) treats it exactly like a symbol
 /// compiled with `__attribute__((visibility("hidden")))`.
+///
+/// A symbol an input object defines with an explicit version (`.symver foo_impl, foo@@VER`)
+/// keeps that version whatever the script's patterns say: it is exported under the version
+/// node named `VER` (as the default version for `@@`, as a hidden one for `@`). A `-shared`
+/// output must define that node in its version script; an executable gets one implicitly.
 pub fn apply_export_control(
+    store: &ColumnarStore,
     global_syms: &mut GlobalSymTable,
     script: Option<&VersionScript>,
     dynamic_list: Option<&DynamicList>,
     output_kind: OutputKind,
-) -> SymExportPlan {
+) -> Result<SymExportPlan, LinkError> {
     let mut plan = SymExportPlan::default();
-    if !output_kind.is_dynamic() || (script.is_none() && dynamic_list.is_none()) {
-        return plan;
+    if !output_kind.is_dynamic() {
+        return Ok(plan);
+    }
+
+    // Global symbols whose winning definition carries an explicit version.
+    for (&sym_id, ver) in &store.sym_versions {
+        let si = sym_id as usize;
+        if !store.objs.active[store.syms.obj_id[si] as usize] {
+            continue;
+        }
+        let Some(&g_idx) = global_syms.by_name.get(store.syms.name[si].as_str()) else {
+            continue;
+        };
+        if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) =
+            global_syms.entries[g_idx].resolution
+            && def.obj_id == store.syms.obj_id[si]
+            && def.sec_id == store.syms.sec_id[si]
+            && def.value == store.syms.st_value[si]
+            && !matches!(def.st_other & 0x3, STV_HIDDEN | STV_INTERNAL)
+        {
+            plan.object_versions.push(ObjectSymVersion {
+                gsym_idx: g_idx as u32,
+                version: ver.version.clone(),
+                is_default: ver.is_default,
+            });
+        }
+    }
+    plan.object_versions.sort_by_key(|v| v.gsym_idx);
+    plan.object_versions.dedup_by_key(|v| v.gsym_idx);
+
+    if script.is_none() && dynamic_list.is_none() && plan.object_versions.is_empty() {
+        return Ok(plan);
     }
     let n = global_syms.entries.len();
     plan.versym = vec![VER_NDX_GLOBAL; n];
@@ -763,8 +841,40 @@ pub fn apply_export_control(
             .collect();
     }
 
+    let mut has_object_version = vec![false; n];
+    for ver in &plan.object_versions {
+        let g_idx = ver.gsym_idx as usize;
+        let node_idx = match plan.verdefs.iter().position(|vd| vd.name == ver.version) {
+            Some(idx) => idx,
+            None if output_kind == OutputKind::SharedLib => {
+                let def_obj = match global_syms.entries[g_idx].resolution {
+                    SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                        store.objs.name[def.obj_id as usize].clone()
+                    }
+                    _ => String::new(),
+                };
+                return Err(LinkError::UndefinedVersion {
+                    object: def_obj,
+                    symbol: versioned_base_name(&global_syms.entries[g_idx].name).to_string(),
+                    version: ver.version.clone(),
+                });
+            }
+            None => {
+                plan.verdefs.push(VerDefPlan {
+                    name: ver.version.clone(),
+                    parents: Vec::new(),
+                    is_weak: false,
+                });
+                plan.verdefs.len() - 1
+            }
+        };
+        let hidden = if ver.is_default { 0 } else { VERSYM_HIDDEN };
+        plan.versym[g_idx] = (VER_NDX_FIRST_NAMED + node_idx as u16) | hidden;
+        has_object_version[g_idx] = true;
+    }
+
     for (g_idx, entry) in global_syms.entries.iter_mut().enumerate() {
-        if is_linker_defined_symbol(&entry.name) {
+        if is_linker_defined_symbol(&entry.name) || has_object_version[g_idx] {
             continue;
         }
         let exported = match entry.resolution {
@@ -806,7 +916,61 @@ pub fn apply_export_control(
             plan.no_preempt[g_idx] = true;
         }
     }
-    plan
+    Ok(plan)
+}
+
+/// One version an output requires from a shared library (`Elf64_Vernaux`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerNeedVersion {
+    pub name: String,
+    /// The `.gnu.version` index symbols of this version carry (`vna_other`).
+    pub ndx: u16,
+}
+
+/// The versions an output requires from one shared library (`Elf64_Verneed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerNeedFile {
+    /// The library's `DT_SONAME` (`vn_file`).
+    pub file: String,
+    pub versions: Vec<VerNeedVersion>,
+}
+
+/// Serialize `.gnu.version_r`: one `Elf64_Verneed` per library, each followed by one
+/// `Elf64_Vernaux` per required version. `intern` returns a name's `.dynstr` offset.
+pub fn build_verneed_section(
+    files: &[VerNeedFile],
+    mut intern: impl FnMut(&str) -> u32,
+) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for (f_idx, file) in files.iter().enumerate() {
+        let base = bytes.len();
+        let cnt = file.versions.len();
+        bytes.resize(base + ELF64_VERNEED_SIZE + cnt * ELF64_VERNAUX_SIZE, 0);
+        write_u16_le(&mut bytes, base, 1); // vn_version = VER_NEED_CURRENT
+        write_u16_le(&mut bytes, base + 2, cnt as u16);
+        write_u32_le(&mut bytes, base + 4, intern(&file.file)); // vn_file
+        write_u32_le(&mut bytes, base + 8, ELF64_VERNEED_SIZE as u32); // vn_aux
+        let vn_next = if f_idx + 1 == files.len() {
+            0
+        } else {
+            (ELF64_VERNEED_SIZE + cnt * ELF64_VERNAUX_SIZE) as u32
+        };
+        write_u32_le(&mut bytes, base + 12, vn_next);
+        for (k, ver) in file.versions.iter().enumerate() {
+            let aux = base + ELF64_VERNEED_SIZE + k * ELF64_VERNAUX_SIZE;
+            write_u32_le(&mut bytes, aux, elf_hash(ver.name.as_bytes())); // vna_hash
+            write_u16_le(&mut bytes, aux + 4, 0); // vna_flags
+            write_u16_le(&mut bytes, aux + 6, ver.ndx); // vna_other
+            write_u32_le(&mut bytes, aux + 8, intern(&ver.name)); // vna_name
+            let vna_next = if k + 1 == cnt {
+                0
+            } else {
+                ELF64_VERNAUX_SIZE as u32
+            };
+            write_u32_le(&mut bytes, aux + 12, vna_next);
+        }
+    }
+    bytes
 }
 
 /// Serialize `.gnu.version_d`: the `VER_FLG_BASE` definition (index 1, named `base_name`)

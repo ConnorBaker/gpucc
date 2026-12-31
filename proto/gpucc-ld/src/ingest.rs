@@ -17,6 +17,7 @@ use crate::dynlink::{
 };
 use crate::elf::*;
 use crate::mmap_io::{MappedBytes, SealedMemfd};
+use crate::version_script::split_versioned_name;
 
 pub const GNU_AR_MAGIC: &[u8; 8] = b"!<arch>\n";
 
@@ -222,6 +223,19 @@ pub struct SharedLibRecord {
     pub soname: String,
     pub arch: Arch,
     pub as_needed: bool,
+    /// Names of the library's version definitions (`.gnu.version_d`), indexed by
+    /// [`SharedSymCandidate::ver_idx`].
+    pub version_names: Vec<String>,
+}
+
+/// The explicit version of a symbol an input object defines as `foo@VER` / `foo@@VER`
+/// (`.symver`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjSymVersion {
+    pub version: String,
+    /// `foo@@VER`: the definition unversioned references to `foo` bind to (the symbol is
+    /// stored under the name `foo`). `foo@VER` keeps its qualified name.
+    pub is_default: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +249,10 @@ pub struct SharedSymCandidate {
     pub st_size: u64,
     pub st_value: u64,
     pub sec_align: u64,
+    /// The version the library defines this symbol with (`None`: unversioned).
+    pub ver_idx: Option<u32>,
+    /// `name` is spelled `symbol@VERSION` (binds explicitly versioned references only).
+    pub is_qualified: bool,
 }
 
 #[derive(Debug)]
@@ -251,6 +269,8 @@ pub struct ColumnarStore {
     pub shared_libs: Vec<SharedLibRecord>,
     pub shared_syms: Vec<SharedSymCandidate>,
     pub extern_syms: Vec<String>,
+    /// Explicit versions of defined non-local input symbols, keyed by symbol ID.
+    pub sym_versions: HashMap<u32, ObjSymVersion>,
 }
 
 // ============================================================
@@ -279,6 +299,7 @@ struct LocalSymbol {
     local_sec_idx: Option<u32>,
     st_value: u64,
     st_size: u64,
+    version: Option<ObjSymVersion>,
 }
 
 struct LocalReloc {
@@ -507,15 +528,16 @@ pub fn ingest_input_specs(
             if parsed_ar.has_symtab {
                 for (sym_name, hdr_off) in parsed_ar.sym_entries {
                     if let Some(&(member_id, obj_id)) = offset_to_member.get(&hdr_off) {
-                        let name_hash_128 = hash128_bytes(sym_name.as_bytes());
-                        lazy_archive_syms.push(LazyArchiveCandidate {
-                            name: sym_name,
-                            name_hash_128,
-                            archive_id,
-                            member_id,
-                            obj_id,
-                            cli_order,
-                        });
+                        for name in lazy_candidate_names(&sym_name) {
+                            lazy_archive_syms.push(LazyArchiveCandidate {
+                                name_hash_128: hash128_bytes(name.as_bytes()),
+                                name,
+                                archive_id,
+                                member_id,
+                                obj_id,
+                                cli_order,
+                            });
+                        }
                     }
                 }
             } else {
@@ -569,6 +591,7 @@ pub fn ingest_input_specs(
         shared_libs: Vec::new(),
         shared_syms: Vec::new(),
         extern_syms,
+        sym_versions: HashMap::new(),
     };
 
     // 2. Parse all direct `.o` objects in parallel across worker threads.
@@ -600,6 +623,7 @@ pub fn ingest_input_specs(
             soname: dso.soname,
             arch: dso.arch,
             as_needed: dso.as_needed,
+            version_names: dso.version_names,
         });
         for exp in dso.exports {
             store.shared_syms.push(SharedSymCandidate {
@@ -612,6 +636,8 @@ pub fn ingest_input_specs(
                 st_size: exp.st_size,
                 st_value: exp.st_value,
                 sec_align: exp.sec_align,
+                ver_idx: exp.ver_idx,
+                is_qualified: exp.is_qualified,
             });
         }
     }
@@ -754,6 +780,9 @@ impl ColumnarStore {
             let sec_end = self.secs.len() as u32;
 
             for sym in obj.symbols {
+                if let Some(version) = sym.version {
+                    self.sym_versions.insert(self.syms.len() as u32, version);
+                }
                 self.syms.obj_id.push(obj.obj_id);
                 self.syms.orig_sym_idx.push(sym.orig_sym_idx);
                 self.syms.name.push(sym.name);
@@ -1103,11 +1132,10 @@ fn scan_one_member_defined_syms(
             let st_bind = st_info >> 4;
             let st_shndx = read_u16_le(buf, so + 6)?;
             if (st_bind == STB_GLOBAL || st_bind == STB_WEAK) && st_shndx != SHN_UNDEF {
-                let name = read_cstr(strtab, st_name)?;
-                if !name.is_empty() {
+                for name in lazy_candidate_names(read_cstr(strtab, st_name)?) {
                     out.push(LazyArchiveCandidate {
-                        name: name.to_string(),
                         name_hash_128: hash128_bytes(name.as_bytes()),
+                        name,
                         archive_id: slot.archive_id,
                         member_id: slot.member_id,
                         obj_id: slot.obj_id,
@@ -1118,6 +1146,16 @@ fn scan_one_member_defined_syms(
         }
     }
     Ok(())
+}
+
+/// The names under which a defined archive-member symbol can be demanded: itself, except
+/// that a default-version definition `foo@@VER` answers references to `foo` and `foo@VER`.
+fn lazy_candidate_names(raw_name: &str) -> Vec<String> {
+    match split_versioned_name(raw_name) {
+        _ if raw_name.is_empty() => Vec::new(),
+        Some((base, version, true)) => vec![base.to_string(), format!("{base}@{version}")],
+        _ => vec![raw_name.to_string()],
+    }
 }
 
 // ============================================================
@@ -1363,11 +1401,29 @@ fn parse_elf64_relocatable(
             } else {
                 read_cstr(strtab, st_name)?
             };
+            // `.symver`: a defined `foo@@VER` is the default definition of `foo` (stored as
+            // `foo`), a defined `foo@VER` a non-default one (stored as `foo@VER`). An
+            // undefined `foo@VER` is an explicitly versioned reference and keeps its name.
+            let mut version: Option<ObjSymVersion> = None;
             let name = if raw_sym_name.is_empty() && st_type == STT_SECTION {
                 if let Some(ls) = local_sec_idx {
                     sections[ls as usize].name.clone()
                 } else {
                     String::new()
+                }
+            } else if st_bind != STB_LOCAL
+                && let Some((base, ver, is_default)) = split_versioned_name(raw_sym_name)
+            {
+                if st_shndx != SHN_UNDEF {
+                    version = Some(ObjSymVersion {
+                        version: ver.to_string(),
+                        is_default,
+                    });
+                }
+                if is_default && st_shndx != SHN_UNDEF {
+                    base.to_string()
+                } else {
+                    format!("{base}@{ver}")
                 }
             } else {
                 raw_sym_name.to_string()
@@ -1390,6 +1446,7 @@ fn parse_elf64_relocatable(
                 local_sec_idx,
                 st_value,
                 st_size,
+                version,
             });
         }
     }
