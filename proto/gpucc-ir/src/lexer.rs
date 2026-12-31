@@ -412,6 +412,19 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             while i < n && states[i] != LexState::NormalCode {
                 i += 1;
             }
+            // C99 §5.1.1.2 translation phase 6: adjacent string literals (`"ab" "cd"`, possibly split
+            // across lines or comments) concatenate into ONE literal. Widen the previous token to span
+            // both; `decode_string_literal` decodes every quoted segment inside the span.
+            if let Some(last) = table.kinds.len().checked_sub(1) {
+                let prev_start = table.offsets[last] as usize;
+                if table.kinds[last] == TokKind::StringLit
+                    && table.flags[last] & TOK_FLAG_RAW_STRING == 0
+                    && i - prev_start <= u16::MAX as usize
+                {
+                    table.lengths[last] = (i - prev_start) as u16;
+                    continue;
+                }
+            }
             table.push(TokKind::StringLit, start, i - start, TOK_FLAG_LITERAL);
             continue;
         }
@@ -471,11 +484,35 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             let start = i;
             let mut is_float = false;
             let mut is_hex_or_bin = false;
+            let mut is_hex_float = false;
             if b == b'0' && (next == Some(b'x') || next == Some(b'X')) {
                 is_hex_or_bin = true;
                 i += 2;
                 while i < n && bytes[i].is_ascii_hexdigit() {
                     i += 1;
+                }
+                // C99 §6.4.4.2 hexadecimal floating constant: `0x1.8p3`, `0x.8p-2`, `0x1p-1022f`
+                // (the binary exponent `p` is mandatory, which is what disambiguates the `f` suffix).
+                let mut j = i;
+                if j < n && bytes[j] == b'.' {
+                    j += 1;
+                    while j < n && bytes[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                }
+                if j < n && (bytes[j] == b'p' || bytes[j] == b'P') {
+                    let mut k = j + 1;
+                    if k < n && (bytes[k] == b'+' || bytes[k] == b'-') {
+                        k += 1;
+                    }
+                    if k < n && bytes[k].is_ascii_digit() {
+                        while k < n && bytes[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        is_float = true;
+                        is_hex_float = true;
+                        i = k;
+                    }
                 }
             } else if b == b'0' && (next == Some(b'b') || next == Some(b'B')) {
                 is_hex_or_bin = true;
@@ -507,7 +544,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             }
             // Suffixes: f/F (only on decimal floats), u/U, l/L
             while i < n && matches!(bytes[i], b'f' | b'F' | b'u' | b'U' | b'l' | b'L') {
-                if (bytes[i] == b'f' || bytes[i] == b'F') && !is_hex_or_bin {
+                if (bytes[i] == b'f' || bytes[i] == b'F') && (!is_hex_or_bin || is_hex_float) {
                     is_float = true;
                 }
                 i += 1;

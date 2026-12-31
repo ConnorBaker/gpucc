@@ -83,6 +83,9 @@ pub struct IntLitVal {
     pub bits: u64,
     pub is_unsigned: bool,
     pub is_long: bool,
+    /// Character constant (`'a'`, `'\xff'`): `bits` holds the byte as a *signed* `char` widened to
+    /// `int`; targets whose plain `char` is unsigned re-interpret it as `0..=255` when lowering.
+    pub is_char: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -655,6 +658,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     bits: val as u64,
                     is_unsigned: false,
                     is_long: false,
+                    is_char: true,
                 }));
                 keys.push(AnsvKey {
                     depth: eff_depth,
@@ -666,18 +670,26 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             }
             TokKind::FloatLit => {
                 let raw_tok = tokens.text(src, t);
+                let is_hex = raw_tok.starts_with("0x") || raw_tok.starts_with("0X");
                 let is_f32 = raw_tok.ends_with('f') || raw_tok.ends_with('F');
-                if is_f32 {
-                    let raw = raw_tok.trim_end_matches(['f', 'F']);
-                    let val: f32 = raw
-                        .parse()
-                        .map_err(|e| format!("invalid float literal `{raw}`: {e}"))?;
-                    kinds.push(ExprNodeKind::FloatLit(val));
+                let raw = raw_tok.trim_end_matches(['f', 'F', 'l', 'L']);
+                let val: f64 = if is_hex {
+                    parse_hex_float(raw)?
                 } else {
-                    let raw = raw_tok.trim_end_matches(['l', 'L']);
-                    let val: f64 = raw
-                        .parse()
-                        .map_err(|e| format!("invalid double literal `{raw}`: {e}"))?;
+                    raw.parse()
+                        .map_err(|e| format!("invalid floating literal `{raw}`: {e}"))?
+                };
+                if is_f32 {
+                    // Decimal `f` constants are rounded directly to `float` (no double rounding);
+                    // hex floats are exact in `double` first, which rounds identically.
+                    let fv: f32 = if is_hex {
+                        val as f32
+                    } else {
+                        raw.parse()
+                            .map_err(|e| format!("invalid float literal `{raw}`: {e}"))?
+                    };
+                    kinds.push(ExprNodeKind::FloatLit(fv));
+                } else {
                     kinds.push(ExprNodeKind::DoubleLit(val));
                 }
                 keys.push(AnsvKey {
@@ -1048,73 +1060,241 @@ pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
         (v, false)
     };
 
-    // Per C99 integer constant rules: hex/octal/binary constants > i64::MAX (or > i32::MAX without L)
-    // promote to unsigned when they exceed signed range.
-    if base_is_non_decimal && bits > i64::MAX as u64 {
+    // C99 §6.4.4.1 (LP64): the type of an integer constant is the FIRST of the following that can
+    // represent its value:
+    //   decimal, no suffix : int, long                       (never unsigned!)
+    //   hex/octal/binary   : int, unsigned int, long, unsigned long
+    //   `u` suffix         : unsigned int, unsigned long
+    //   `l`/`ll` suffix    : long (decimal) | long, unsigned long (hex/octal)
+    //   `ul`/`ull`         : unsigned long
+    let fits_i32 = bits <= i32::MAX as u64;
+    let fits_u32 = bits <= u32::MAX as u64;
+    let fits_i64 = bits <= i64::MAX as u64;
+    if is_long {
+        if !is_unsigned && !fits_i64 {
+            // Hex/octal: `unsigned long`. Decimal: no signed type fits (GCC also falls back to unsigned).
+            is_unsigned = true;
+        }
+    } else if is_unsigned {
+        if !fits_u32 {
+            is_long = true;
+        }
+    } else if fits_i32 {
+        // plain `int`
+    } else if base_is_non_decimal && fits_u32 {
         is_unsigned = true;
+    } else if fits_i64 {
         is_long = true;
-    }
-    if bits > u32::MAX as u64 {
+    } else {
         is_long = true;
+        is_unsigned = true;
     }
 
     Ok(IntLitVal {
         bits,
         is_unsigned,
         is_long,
+        is_char: false,
     })
 }
 
+/// Decode one C99 §6.4.4.4 escape sequence whose backslash sits at `bytes[i]`, returning
+/// `(byte_value, index_after_escape)`. Handles simple escapes (`\n`, `\t`, `\a`, ...), octal escapes of
+/// 1-3 digits (`\0`, `\33`, `\101`), and hex escapes of any length (`\x41`, `\xff`).
+fn decode_c_escape(bytes: &[u8], i: usize) -> (u8, usize) {
+    debug_assert_eq!(bytes[i], b'\\');
+    let Some(&c) = bytes.get(i + 1) else {
+        return (b'\\', i + 1);
+    };
+    match c {
+        b'n' => (b'\n', i + 2),
+        b't' => (b'\t', i + 2),
+        b'r' => (b'\r', i + 2),
+        b'a' => (0x07, i + 2),
+        b'b' => (0x08, i + 2),
+        b'f' => (0x0C, i + 2),
+        b'v' => (0x0B, i + 2),
+        b'e' => (0x1B, i + 2),
+        b'0'..=b'7' => {
+            let mut v = 0u32;
+            let mut j = i + 1;
+            while j < bytes.len() && j < i + 4 && (b'0'..=b'7').contains(&bytes[j]) {
+                v = v * 8 + (bytes[j] - b'0') as u32;
+                j += 1;
+            }
+            (v as u8, j)
+        }
+        b'x' | b'X' => {
+            let mut v = 0u32;
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
+                v = (v << 4) | (bytes[j] as char).to_digit(16).unwrap_or(0);
+                j += 1;
+            }
+            (v as u8, j)
+        }
+        other => (other, i + 2),
+    }
+}
+
+/// Value of a character constant as a *signed* `char` byte widened to `int` (`'\xff' == -1`);
+/// the HIR lowering re-interprets it as `unsigned char` on targets whose plain `char` is unsigned.
 fn parse_char_literal(raw: &str) -> i64 {
     let inner = raw
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
         .unwrap_or(raw);
-    if let Some(esc) = inner.strip_prefix('\\') {
-        match esc.as_bytes().first().copied().unwrap_or(0) {
-            b'n' => b'\n' as i64,
-            b't' => b'\t' as i64,
-            b'r' => b'\r' as i64,
-            b'0' => 0,
-            b'\\' => b'\\' as i64,
-            b'\'' => b'\'' as i64,
-            c => c as i64,
-        }
-    } else {
-        inner.as_bytes().first().copied().unwrap_or(0) as i64
-    }
+    let bytes = inner.as_bytes();
+    let byte = match bytes.first().copied() {
+        Some(b'\\') => decode_c_escape(bytes, 0).0,
+        Some(b) => b,
+        None => 0,
+    };
+    byte as i8 as i64
 }
 
+/// Decode a string literal token into its execution-charset bytes. The result is carried through the
+/// IR as a Latin-1 `String` (one `char` in `U+0000..=U+00FF` per output byte) so arbitrary bytes such
+/// as `"\xff"` or raw UTF-8 source bytes survive; use [`string_literal_bytes`] to get the bytes back.
 pub(crate) fn decode_string_literal(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("R\"(") {
         if let Some(body) = rest.strip_suffix(")\"") {
-            return body.to_string();
+            return body.bytes().map(|b| b as char).collect();
         }
     }
-    let inner = raw
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(raw);
-    let mut out = String::with_capacity(inner.len());
-    let bytes = inner.as_bytes();
+    // The token may span several adjacent literals (`"ab" /* c */ "cd"`), which the lexer merged per
+    // C99 translation phase 6: decode each quoted segment and skip whatever separates them. Escapes
+    // are decoded per segment, so `"\x1" "2"` is the two bytes `0x01 '2'`, not `\x12`.
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            let c = match bytes[i + 1] {
-                b'n' => '\n',
-                b't' => '\t',
-                b'r' => '\r',
-                b'0' => '\0',
-                b'\\' => '\\',
-                b'"' => '"',
-                other => other as char,
-            };
-            out.push(c);
-            i += 2;
-        } else {
-            out.push(bytes[i] as char);
-            i += 1;
+        if bytes[i] != b'"' {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                // Skip a block comment between segments (it may itself contain `"`).
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
         }
+        i += 1; // opening quote
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    i += 2; // backslash-newline line splice inside a literal
+                    continue;
+                }
+                let (b, next) = decode_c_escape(bytes, i);
+                out.push(b as char);
+                i = next;
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        i += 1; // closing quote
     }
     out
 }
+
+/// Recover the raw execution-charset bytes of a string produced by [`decode_string_literal`].
+pub fn string_literal_bytes(s: &str) -> Vec<u8> {
+    s.chars().map(|c| c as u32 as u8).collect()
+}
+
+/// Parse a C99 §6.4.4.2 hexadecimal floating constant body (`0x1.8p3`, `0X.8P-2`, no suffix) exactly.
+pub fn parse_hex_float(raw: &str) -> Result<f64, String> {
+    let body = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .ok_or_else(|| format!("invalid hex float literal `{raw}`"))?;
+    let p_pos = body
+        .find(['p', 'P'])
+        .ok_or_else(|| format!("hex float literal `{raw}` requires a `p` exponent"))?;
+    let (mant_s, exp_s) = (&body[..p_pos], &body[p_pos + 1..]);
+    let exp: i64 = exp_s
+        .parse()
+        .map_err(|e| format!("invalid hex float exponent in `{raw}`: {e}"))?;
+    let mut mant: u64 = 0;
+    let mut sticky = false;
+    let mut bin_exp: i64 = 0;
+    let mut seen_dot = false;
+    let mut any_digit = false;
+    for ch in mant_s.chars() {
+        if ch == '.' {
+            if seen_dot {
+                return Err(format!("invalid hex float literal `{raw}`"));
+            }
+            seen_dot = true;
+            continue;
+        }
+        let d = ch
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex float literal `{raw}`"))? as u64;
+        any_digit = true;
+        if mant >> 60 == 0 {
+            mant = (mant << 4) | d;
+            if seen_dot {
+                bin_exp -= 4;
+            }
+        } else {
+            // More precision than fits: fold the dropped digits into a sticky bit for correct rounding.
+            sticky |= d != 0;
+            if !seen_dot {
+                bin_exp += 4;
+            }
+        }
+    }
+    if !any_digit {
+        return Err(format!("invalid hex float literal `{raw}`"));
+    }
+    if mant == 0 {
+        return Ok(0.0);
+    }
+    if sticky {
+        mant |= 1;
+    }
+    // Normalize to exactly 64 significant bits, then round ONCE (ties-to-even) at the precision the
+    // result really has (53 bits for normals, fewer for subnormals) to avoid double rounding.
+    let lz = mant.leading_zeros();
+    let m64 = mant << lz;
+    // value = m64 * 2^e2, with the MSB of m64 worth 2^(e2 + 63)
+    let e2 = bin_exp.saturating_add(exp).saturating_sub(lz as i64);
+    let msb_exp = e2.saturating_add(63);
+    if msb_exp > 1023 {
+        return Ok(f64::INFINITY);
+    }
+    if msb_exp < -1075 {
+        return Ok(0.0);
+    }
+    // Number of mantissa bits representable at this magnitude.
+    let keep: u32 = if msb_exp >= -1022 {
+        53
+    } else {
+        (53 - (-1022 - msb_exp)).max(0) as u32
+    };
+    let drop = 64 - keep; // 11..=64
+    let (mut kept, rem, half) = if drop == 64 {
+        (0u64, m64, 1u64 << 63)
+    } else {
+        (m64 >> drop, m64 & ((1u64 << drop) - 1), 1u64 << (drop - 1))
+    };
+    if rem > half || (rem == half && kept & 1 == 1) {
+        kept += 1;
+    }
+    // `kept` (< 2^54) is exact in f64; the scale below is a power of two applied in two exact steps.
+    let scale = e2 + drop as i64;
+    let h1 = scale / 2;
+    let h2 = scale - h1;
+    Ok(kept as f64 * 2f64.powi(h1 as i32) * 2f64.powi(h2 as i32))
+}
+

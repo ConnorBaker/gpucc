@@ -909,12 +909,42 @@ fn emit_x86_64_inst(
             let is_u = matches!(inst.op, MirOp::F32ToUI | MirOp::F64ToUI);
             let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
             let rd = x86_dst_gpr(frame, inst.dst, R10);
-            // For 32-bit unsigned (`uint32_t`), use 64-bit `cvtts{s,d}2siq` so `2^31..2^32-1` doesn't overflow!
-            let cvt64 = is64 || is_u;
-            code.push(if is_f64 { 0xF2 } else { 0xF3 });
-            emit_0f_rr(code, cvt64, 0x2C, rd, fs);
-            if !is64 && is_u {
-                emit_mov_reg(code, false, rd, rd); // zero upper 32 bits
+            if is64 && is_u {
+                // `(uint64_t)fp`: x86-64 has no unsigned conversion below AVX-512, and the signed
+                // `cvtts{s,d}2siq` returns the "integer indefinite" 0x8000_0000_0000_0000 for every
+                // input >= 2^63. Convert in two ranges, exactly like `gcc -O2`:
+                //     r = cvtt(x);  if (r < 0) r = cvtt(x - 2^63) ^ (1 << 63);
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2C, R10, fs); // cvtts{s,d}2siq fs, %r10
+                emit_alu_rr(code, true, 0x85, R10, R10); // testq %r10, %r10
+                code.push(0x79); // jns done   (0 <= x < 2^63: already exact)
+                let jns_disp_idx = code.len();
+                code.push(0);
+                // xmm15 = -2^63 (exactly representable), then xmm15 += x  ==>  x - 2^63 (exact).
+                if is_f64 {
+                    emit_mov_imm(code, true, R11, 0xC3E0_0000_0000_0000_u64 as i64);
+                    emit_movd_gpr_to_xmm(code, true, XMM_SCRATCH1, R11);
+                } else {
+                    emit_mov_imm(code, false, R11, 0xDF00_0000_u32 as i64);
+                    emit_movd_gpr_to_xmm(code, false, XMM_SCRATCH1, R11);
+                }
+                emit_sse_fp(code, is_f64, 0x58, XMM_SCRATCH1, fs); // adds{s,d} fs, %xmm15
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2C, R10, XMM_SCRATCH1); // cvtts{s,d}2siq %xmm15, %r10
+                code.extend_from_slice(&[0x49, 0x0F, 0xBA, 0xFA, 0x3F]); // btcq $63, %r10
+                let done_off = code.len();
+                code[jns_disp_idx] = (done_off - (jns_disp_idx + 1)) as u8;
+                if rd != R10 {
+                    emit_mov_reg(code, true, rd, R10);
+                }
+            } else {
+                // For 32-bit unsigned (`uint32_t`), use 64-bit `cvtts{s,d}2siq` so `2^31..2^32-1` doesn't overflow!
+                let cvt64 = is64 || is_u;
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, cvt64, 0x2C, rd, fs);
+                if !is64 && is_u {
+                    emit_mov_reg(code, false, rd, rd); // zero upper 32 bits
+                }
             }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }

@@ -21,8 +21,8 @@ use crate::c99_ext::{
 };
 use crate::dyck::{analyze_delimiters, DyckTree};
 use crate::expr_ansv::{
-    decode_string_literal, parse_expr_ansv, try_parse_type_slice, BinExprOp, ExprCartesianTree,
-    ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
+    decode_string_literal, parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp,
+    ExprCartesianTree, ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
 };
 use crate::layout_euler::{align_up, build_euler_tour, layout_struct, EulerTree, StructLayout, NO_NODE};
 use crate::lexer::{lex_source, TokKind, TokTable};
@@ -114,6 +114,9 @@ pub struct HirTypeTable {
     ptr_cache: HashMap<TypeId, TypeId>,
     array_cache: HashMap<(TypeId, u32), TypeId>,
     fn_ptr_cache: HashMap<HirFnSig, TypeId>,
+    /// Signedness of plain `char` (C99 §6.2.5p15 leaves it to the ABI): `false` on x86-64 SysV,
+    /// `true` on AArch64 AAPCS64 (matching `gcc`/`clang` on `aarch64-linux`).
+    pub char_is_unsigned: bool,
 }
 
 impl Default for HirTypeTable {
@@ -162,6 +165,17 @@ impl HirTypeTable {
             ptr_cache: HashMap::new(),
             array_cache: HashMap::new(),
             fn_ptr_cache: HashMap::new(),
+            char_is_unsigned: false,
+        }
+    }
+
+    /// The type id of plain `char` for the configured target ABI.
+    #[inline]
+    pub fn plain_char(&self) -> TypeId {
+        if self.char_is_unsigned {
+            Self::U8
+        } else {
+            Self::I8
         }
     }
 
@@ -397,6 +411,9 @@ impl HirTypeTable {
                 }
                 if let Some(&tid) = self.typedefs.get(n) {
                     return Ok(tid);
+                }
+                if n == "char" {
+                    return Ok(self.plain_char());
                 }
                 if let Some(tid) = resolve_builtin_c99_type(n) {
                     return Ok(tid);
@@ -663,6 +680,11 @@ pub enum HirStmt {
     Break,
     Continue,
     Return(Option<HirOpId>),
+    /// C99 §6.8.1 labeled statement `name:` (function-scope label id); the labeled statement itself
+    /// is the next item of the enclosing statement list.
+    Label(u32),
+    /// C99 §6.8.6.1 `goto name;` (function-scope label id).
+    Goto(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -788,6 +810,22 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
     sources: &[(&str, &str)],
     backend: &B,
 ) -> Result<HirModule, String> {
+    lower_sources_to_hir_with_options(sources, backend, &FrontendOptions::default())
+}
+
+/// Target-ABI-dependent C language options that must be fixed before type resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrontendOptions {
+    /// Plain `char` is unsigned (AArch64 AAPCS64); `false` gives the x86-64 SysV signed `char`.
+    pub char_is_unsigned: bool,
+}
+
+/// [`lower_sources_to_hir`] with explicit target-ABI language options.
+pub fn lower_sources_to_hir_with_options<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+    options: &FrontendOptions,
+) -> Result<HirModule, String> {
     // Phase 1: Parallel multi-TU Pass 1 (DFA Monoid Lexer) + Pass 2 (Dyck Monoid Delimiter Tree).
     let tus: Vec<ParsedTu<'_>> = backend
         .parallel_compile_items(sources, |_, &(fname, src)| {
@@ -810,6 +848,7 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
         .collect::<Result<Vec<_>, String>>()?;
 
     let mut types = HirTypeTable::new();
+    types.char_is_unsigned = options.char_is_unsigned;
     let mut templates: Vec<TemplateBlueprint> = Vec::new();
     let mut template_by_name: HashMap<String, u32> = HashMap::new();
     let mut raw_funcs: Vec<RawFuncSpan> = Vec::new();
@@ -1731,7 +1770,7 @@ fn scan_top_level_items<B: ComputeBackend>(
             if tu.tokens.kinds[top_end] != TokKind::Semi {
                 return Err("expected `;` after global variable declaration".to_string());
             }
-            let gvar = parse_top_level_global(
+            parse_top_level_global(
                 tu.src,
                 &tu.tokens,
                 &tu.dyck,
@@ -1740,8 +1779,8 @@ fn scan_top_level_items<B: ComputeBackend>(
                 has_extern,
                 linkage,
                 types,
+                globals,
             )?;
-            globals.push(gvar);
             i = top_end + 1;
             continue;
         }
@@ -1936,6 +1975,8 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     call_args: Vec<HirOpId>,
     stmts: Vec<HirStmt>,
     block_items: Vec<HirStmtId>,
+    /// Function-scope `goto` labels: name -> (label id, defined by a `name:` statement yet?).
+    labels: HashMap<String, (u32, bool)>,
     /// Flat scope + AST node parent forest fed into Pass 4 Tarjan-Vishkin Euler-tour scan!
     ast_parents: Vec<u32>,
     ast_is_scope: Vec<bool>,
@@ -2067,6 +2108,47 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         scope: HirScopeId,
     ) -> Result<(Vec<HirStmtId>, usize), String> {
         let tk = self.tokens.kinds[cursor];
+
+        // C99 §6.8.3 null statement `;` (e.g. the body of `while (*p++) ;` or `if (c) ; else f();`)
+        if tk == TokKind::Semi {
+            return Ok((Vec::new(), cursor + 1));
+        }
+
+        if tk == TokKind::Ident {
+            // `goto label;`
+            if self.tokens.text(self.src, cursor) == "goto"
+                && cursor + 2 < limit
+                && self.tokens.kinds[cursor + 1] == TokKind::Ident
+                && self.tokens.kinds[cursor + 2] == TokKind::Semi
+            {
+                let label = self.tokens.text(self.src, cursor + 1).to_string();
+                let next_id = self.labels.len() as u32;
+                let id = self.labels.entry(label).or_insert((next_id, false)).0;
+                let sid = self.push_stmt(HirStmt::Goto(id), scope);
+                return Ok((vec![sid], cursor + 3));
+            }
+            // Labeled statement `label: stmt` (an identifier directly followed by `:` can be nothing
+            // else in statement position; `case`/`default` are keywords and `?:` needs a `?` first).
+            if cursor + 1 < limit && self.tokens.kinds[cursor + 1] == TokKind::Colon {
+                let label = self.tokens.text(self.src, cursor).to_string();
+                let next_id = self.labels.len() as u32;
+                let entry = self.labels.entry(label.clone()).or_insert((next_id, false));
+                if entry.1 {
+                    return Err(format!("redefinition of label `{label}`"));
+                }
+                entry.1 = true;
+                let id = entry.0;
+                let mut ids = vec![self.push_stmt(HirStmt::Label(id), scope)];
+                let after_colon = cursor + 2;
+                // `label: }` (label at the end of a compound statement) has no following statement.
+                if after_colon >= limit {
+                    return Ok((ids, after_colon));
+                }
+                let (sub, next) = self.parse_stmt(after_colon, limit, scope)?;
+                ids.extend(sub);
+                return Ok((ids, next));
+            }
+        }
 
         // Nested `{ ... }` compound statement
         if tk == TokKind::LBrace {
@@ -2636,7 +2718,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 var_ty = self.ctx.types.intern_array(elem_ty, items.len().max(1) as u32);
             } else if is < ie && self.tokens.kinds[is] == TokKind::StringLit {
                 let s = decode_string_literal(self.tokens.text(self.src, is));
-                var_ty = self.ctx.types.intern_array(elem_ty, (s.len() + 1) as u32);
+                var_ty = self
+                    .ctx
+                    .types
+                    .intern_array(elem_ty, (s.chars().count() + 1) as u32);
             } else {
                 return Err(format!("invalid initializer for unsized array `{var_name}`"));
             }
@@ -2654,7 +2739,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     && matches!(self.ctx.types.get(elem), HirType::I8 | HirType::U8)
                 {
                     let s = decode_string_literal(self.tokens.text(self.src, is));
-                    let bytes = s.as_bytes();
+                    let bytes = string_literal_bytes(&s);
+                    let bytes = bytes.as_slice();
                     let ptr_ty = self.ctx.types.intern_ptr(elem);
                     let written = bytes.len().min(len as usize);
                     for (idx, &b) in bytes.iter().take(written).enumerate() {
@@ -3012,7 +3098,17 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 bits,
                 is_unsigned,
                 is_long,
+                is_char,
             }) => {
+                if *is_char {
+                    // `'\xff'` is `(int)(char)0xff`: -1 with signed plain `char`, 255 with unsigned.
+                    let v = if self.ctx.types.char_is_unsigned {
+                        (*bits as u8) as i64
+                    } else {
+                        *bits as i64
+                    };
+                    return Ok(self.push_op(HirOpKind::ConstInt(v), HirTypeTable::I32));
+                }
                 let ty = if *is_unsigned && *is_long {
                     HirTypeTable::U64
                 } else if *is_unsigned {
@@ -3043,7 +3139,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::StringLit(s) => {
                 let str_idx = self.ctx.rodata_strings.len() as u32;
                 self.ctx.rodata_strings.push(s.clone());
-                let pty = self.ctx.types.intern_ptr(HirTypeTable::I8);
+                let char_ty = self.ctx.types.plain_char();
+                let pty = self.ctx.types.intern_ptr(char_ty);
                 Ok(self.push_op(HirOpKind::StringAddr(str_idx), pty))
             }
             ExprNodeKind::Ident(name) => {
@@ -3112,7 +3209,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         if rhs_node != NO_EXPR {
                             if let ExprNodeKind::StringLit(s) = &tree.kinds[rhs_node as usize] {
                                 return Ok(self.push_op(
-                                    HirOpKind::ConstInt((s.len() + 1) as i64),
+                                    HirOpKind::ConstInt((s.chars().count() + 1) as i64),
                                     HirTypeTable::U64,
                                 ));
                             }
@@ -4150,6 +4247,7 @@ fn lower_function_body<B: ComputeBackend>(
         call_args: Vec::new(),
         stmts: Vec::new(),
         block_items: Vec::new(),
+        labels: HashMap::new(),
         ast_parents: Vec::new(),
         ast_is_scope: Vec::new(),
         scope_decls: Vec::new(),
@@ -4163,6 +4261,18 @@ fn lower_function_body<B: ComputeBackend>(
     }
 
     let body_slice = builder.parse_brace_block(body_brace_tok, root_scope)?;
+
+    // C99 §6.8.6.1p1: every `goto` must name a label defined somewhere in the enclosing function.
+    let mut undefined: Vec<&str> = builder
+        .labels
+        .iter()
+        .filter(|(_, (_, defined))| !defined)
+        .map(|(label, _)| label.as_str())
+        .collect();
+    undefined.sort_unstable();
+    if let Some(label) = undefined.first() {
+        return Err(format!("use of undeclared label `{label}` in function `{name}`"));
+    }
 
     // Run Pass 4 Tarjan-Vishkin / Wyllie Stackless Euler-Tour Scan over the function's scopes & AST!
     let scope_euler = build_euler_tour(

@@ -519,6 +519,8 @@ struct MirBuilder<'a> {
     call_sym_map: HashMap<String, u32>,
     break_targets: Vec<usize>,
     continue_targets: Vec<usize>,
+    /// `goto` label id -> basic block (created on first reference, forward or backward).
+    label_blocks: HashMap<u32, usize>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -687,12 +689,60 @@ impl<'a> MirBuilder<'a> {
         let start = slice.0 as usize;
         let end = start + slice.1 as usize;
         for idx in start..end {
-            if self.is_cur_terminated() {
-                break;
-            }
             let sid = self.hf.block_items[idx];
-            self.lower_stmt(sid);
+            self.lower_stmt_reachable(sid);
         }
+    }
+
+    /// Lower `sid` unless it is dead code after `return` / `break` / `continue` / `goto`. Code after a
+    /// terminator becomes reachable again at a `goto` label, so a statement that IS or CONTAINS a
+    /// label is always lowered (into a fresh block when the current one is already closed).
+    fn lower_stmt_reachable(&mut self, sid: HirStmtId) {
+        if self.is_cur_terminated() {
+            if !self.stmt_contains_label(sid) {
+                return;
+            }
+            if !matches!(self.hf.stmts[sid.0 as usize], HirStmt::Label(_)) {
+                // e.g. `return 0; if (c) { retry: ... }`: only the label is a live entry point; the
+                // enclosing statement's own header lowers into an unreachable block.
+                self.cur_bb = self.new_block();
+            }
+        }
+        self.lower_stmt(sid);
+    }
+
+    fn stmt_contains_label(&self, sid: HirStmtId) -> bool {
+        let slice_has = |this: &Self, slice: (u32, u32)| -> bool {
+            let start = slice.0 as usize;
+            (start..start + slice.1 as usize)
+                .any(|idx| this.stmt_contains_label(this.hf.block_items[idx]))
+        };
+        match &self.hf.stmts[sid.0 as usize] {
+            HirStmt::Label(_) => true,
+            HirStmt::If {
+                then_slice,
+                else_slice,
+                ..
+            } => slice_has(self, *then_slice) || slice_has(self, *else_slice),
+            HirStmt::While { body_slice, .. }
+            | HirStmt::DoWhile { body_slice, .. }
+            | HirStmt::Switch { body_slice, .. } => slice_has(self, *body_slice),
+            HirStmt::For {
+                body_slice,
+                step_slice,
+                ..
+            } => slice_has(self, *body_slice) || slice_has(self, *step_slice),
+            _ => false,
+        }
+    }
+
+    fn label_block(&mut self, label: u32) -> usize {
+        if let Some(&bb) = self.label_blocks.get(&label) {
+            return bb;
+        }
+        let bb = self.new_block();
+        self.label_blocks.insert(label, bb);
+        bb
     }
 
     fn lower_stmt(&mut self, sid: HirStmtId) {
@@ -1033,10 +1083,8 @@ impl<'a> MirBuilder<'a> {
                         }
                         self.cur_bb = lbl_bb;
                     }
-                    if !self.is_cur_terminated() {
-                        let sid = self.hf.block_items[(start + rel_idx) as usize];
-                        self.lower_stmt(sid);
-                    }
+                    let sid = self.hf.block_items[(start + rel_idx) as usize];
+                    self.lower_stmt_reachable(sid);
                 }
                 if !self.is_cur_terminated() {
                     self.emit(MirInst {
@@ -1050,6 +1098,30 @@ impl<'a> MirBuilder<'a> {
                 }
                 self.break_targets.pop();
                 self.cur_bb = exit_bb;
+            }
+            HirStmt::Label(label) => {
+                let bb = self.label_block(*label);
+                // Fall through from the preceding statement into the labeled one.
+                self.emit(MirInst {
+                    op: MirOp::Br,
+                    ty: MirType::Void,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: bb as u32,
+                    src1: 0,
+                });
+                self.cur_bb = bb;
+            }
+            HirStmt::Goto(label) => {
+                let bb = self.label_block(*label);
+                self.emit(MirInst {
+                    op: MirOp::Br,
+                    ty: MirType::Void,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: bb as u32,
+                    src1: 0,
+                });
             }
             HirStmt::Break => {
                 if let Some(&target_bb) = self.break_targets.last() {
@@ -2425,6 +2497,7 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         cur_bb: 0,
         call_symbols: Vec::new(),
         call_sym_map: HashMap::new(),
+        label_blocks: HashMap::new(),
         break_targets: Vec::new(),
         continue_targets: Vec::new(),
     };

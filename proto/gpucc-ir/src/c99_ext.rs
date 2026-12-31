@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::dyck::DyckTree;
 use crate::expr_ansv::{
-    decode_string_literal, parse_expr_ansv, try_parse_type_slice, BinExprOp, ExprCartesianTree,
+    decode_string_literal, parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp, ExprCartesianTree,
     ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
 };
 use crate::hir::{
@@ -327,9 +327,17 @@ pub fn parse_c99_declarator(
         return Ok(None);
     }
     let base_d = dyck.depth[start];
-    let is_const = (start..end)
-        .take_while(|&k| tokens.kinds[k] != TokKind::Star && dyck.depth[k] == base_d)
-        .any(|k| tokens.kinds[k] == TokKind::KwConst);
+    // `const` qualifies the declared OBJECT only when it follows the last `*` of the declarator:
+    // `const char *p` is a writable pointer to const data, `char *const p` is a const pointer.
+    let object_is_const = |from: usize, to: usize| -> bool {
+        let last_star = (from..to)
+            .rev()
+            .find(|&k| tokens.kinds[k] == TokKind::Star && dyck.depth[k] == dyck.depth[from]);
+        let scan_from = last_star.map(|k| k + 1).unwrap_or(from);
+        (scan_from..to)
+            .take_while(|&k| dyck.depth[k] == dyck.depth[from])
+            .any(|k| tokens.kinds[k] == TokKind::KwConst)
+    };
 
     let mut known_types = types.known_type_names();
     for k in type_subst.keys() {
@@ -349,21 +357,40 @@ pub fn parse_c99_declarator(
                 let lp2 = rp1 + 1;
                 let rp2 = dyck.match_idx[lp2] as usize;
                 if rp2 == end - 1 {
-                    // Extract pointer stars and identifier inside `(*name)`
-                    let name_tok = rp1 - 1;
-                    if tokens.kinds[name_tok] != TokKind::Ident {
-                        return Ok(None);
-                    }
+                    // Inside the parentheses: `* [*...] [const] name [N][M]...`, i.e. a (pointer to)
+                    // function pointer `(*fp)`, or an ARRAY of function pointers `(*table[4])` /
+                    // `(*table[])` (C99 §6.7.5: `[]` binds tighter than `*`).
+                    let mut k = idx + 1;
                     let mut stars = 0usize;
-                    for k in (idx + 1)..name_tok {
+                    let mut const_after_star = false;
+                    while k < rp1 {
                         match tokens.kinds[k] {
-                            TokKind::Star => stars += 1,
-                            TokKind::KwConst | TokKind::KwVolatile => {}
-                            _ => return Ok(None),
+                            TokKind::Star => {
+                                stars += 1;
+                                const_after_star = false;
+                            }
+                            TokKind::KwConst => const_after_star = true,
+                            TokKind::KwVolatile => {}
+                            _ => break,
                         }
+                        k += 1;
                     }
-                    if stars == 0 {
+                    if stars == 0 || k >= rp1 || tokens.kinds[k] != TokKind::Ident {
                         return Ok(None);
+                    }
+                    let name_tok = k;
+                    let mut dim_spans: Vec<(usize, usize)> = Vec::new();
+                    k += 1;
+                    while k < rp1 {
+                        if tokens.kinds[k] != TokKind::LBracket {
+                            return Ok(None);
+                        }
+                        let rbr = dyck.match_idx[k] as usize;
+                        if rbr >= rp1 {
+                            return Ok(None);
+                        }
+                        dim_spans.push((k, rbr));
+                        k = rbr + 1;
                     }
                     let Some(ret_spec) =
                         try_parse_type_slice(src, tokens, start, idx, &known_types)
@@ -388,11 +415,34 @@ pub fn parse_c99_declarator(
                     for _ in 1..stars {
                         ty = types.intern_ptr(ty);
                     }
+                    let var_name = tokens.text(src, name_tok).to_string();
+                    // Apply array dimensions innermost (rightmost) first; only the outermost
+                    // (leftmost) may be unsized, taking its length from the initializer.
+                    let mut unsized_outer = None;
+                    for (pos, &(lbr, rbr)) in dim_spans.iter().enumerate().rev() {
+                        if lbr + 1 == rbr {
+                            if pos != 0 {
+                                return Err(format!(
+                                    "inner dimension of multidimensional array `{var_name}` must have explicit bound"
+                                ));
+                            }
+                            unsized_outer = Some(ty);
+                        } else {
+                            let len_val =
+                                eval_const_int_tokens(src, tokens, dyck, lbr + 1, rbr, types)?;
+                            if len_val <= 0 {
+                                return Err(format!(
+                                    "array dimension must be positive, got {len_val}"
+                                ));
+                            }
+                            ty = types.intern_array(ty, len_val as u32);
+                        }
+                    }
                     return Ok(Some(ParsedDeclarator {
-                        name: tokens.text(src, name_tok).to_string(),
+                        name: var_name,
                         ty,
-                        unsized_array_elem: None,
-                        is_const,
+                        unsized_array_elem: unsized_outer,
+                        is_const: const_after_star,
                     }));
                 }
             }
@@ -427,6 +477,7 @@ pub fn parse_c99_declarator(
     };
     let mut ty = types.resolve_parsed_type(&base_spec, type_subst)?;
     let var_name = tokens.text(src, name_tok).to_string();
+    let is_const = object_is_const(start, name_tok);
 
     if bracket_spans.is_empty() {
         return Ok(Some(ParsedDeclarator {
@@ -796,13 +847,51 @@ fn slice_tokens_text<'a>(src: &'a str, tokens: &TokTable, start: usize, end: usi
 
 #[derive(Clone, Debug)]
 pub enum ConstVal {
-    Int { bits: i64, is_unsigned: bool },
+    /// Integer constant carrying its C type: `int` / `unsigned int` (`is_long == false`, `bits` holds
+    /// the 32-bit value sign- or zero-extended to 64 bits) or `long` / `unsigned long`.
+    Int {
+        bits: i64,
+        is_unsigned: bool,
+        is_long: bool,
+    },
     F32(f32),
     F64(f64),
-    SymAddr { symbol: String, addend: i64 },
+    /// Address constant `&symbol + addend` (C99 §6.6p9), emitted as a data relocation. `addend` is in
+    /// bytes; `stride` is the size of the pointed-to type, by which further pointer arithmetic
+    /// (`g_arr + 2`, `&g_arr[3]`) is scaled (`1` for `void *`, function, or unknown pointees).
+    SymAddr {
+        symbol: String,
+        addend: i64,
+        stride: i64,
+    },
+    /// Address of an anonymous string literal (`const char *p = "text";`), emitted as a data
+    /// relocation against a module-level `.rodata` string.
+    StrAddr(String),
 }
 
 impl ConstVal {
+    /// Build an integer constant of C type (`is_unsigned`, `is_long`), wrapping `bits` to the width
+    /// of that type exactly like C arithmetic does (C99 §6.2.5p9 / §6.3.1.3).
+    pub fn int(bits: i64, is_unsigned: bool, is_long: bool) -> Self {
+        let bits = if is_long {
+            bits
+        } else if is_unsigned {
+            (bits as u32) as i64
+        } else {
+            (bits as i32) as i64
+        };
+        Self::Int {
+            bits,
+            is_unsigned,
+            is_long,
+        }
+    }
+
+    /// A plain `int` constant.
+    pub fn int32(v: i64) -> Self {
+        Self::int(v, false, false)
+    }
+
     pub fn as_i64(&self) -> Result<i64, String> {
         match self {
             Self::Int { bits, .. } => Ok(*bits),
@@ -811,6 +900,9 @@ impl ConstVal {
             Self::SymAddr { symbol, .. } => Err(format!(
                 "symbol address `&{symbol}` is not an integer constant expression"
             )),
+            Self::StrAddr(_) => {
+                Err("string literal address is not an integer constant expression".to_string())
+            }
         }
     }
 
@@ -819,17 +911,36 @@ impl ConstVal {
             Self::Int {
                 bits,
                 is_unsigned: true,
+                ..
             } => Ok((*bits as u64) as f64),
             Self::Int {
                 bits,
                 is_unsigned: false,
+                ..
             } => Ok(*bits as f64),
             Self::F32(f) => Ok(*f as f64),
             Self::F64(d) => Ok(*d),
             Self::SymAddr { symbol, .. } => Err(format!(
                 "symbol address `&{symbol}` cannot initialize floating constant"
             )),
+            Self::StrAddr(_) => {
+                Err("string literal address cannot initialize floating constant".to_string())
+            }
         }
+    }
+
+    /// C truth value (`!= 0`) of an arithmetic constant; address constants are never null.
+    fn truthy(&self) -> bool {
+        match self {
+            Self::Int { bits, .. } => *bits != 0,
+            Self::F32(f) => *f != 0.0,
+            Self::F64(d) => *d != 0.0,
+            Self::SymAddr { .. } | Self::StrAddr(_) => true,
+        }
+    }
+
+    fn is_float(&self) -> bool {
+        matches!(self, Self::F32(_) | Self::F64(_))
     }
 }
 
@@ -852,6 +963,23 @@ pub fn eval_const_val_tokens(
     end: usize,
     types: &HirTypeTable,
 ) -> Result<ConstVal, String> {
+    eval_const_val_tokens_with_syms(src, tokens, dyck, start, end, types, &|_| None)
+}
+
+/// Resolves the declared type of a file-scope symbol while evaluating address constants.
+pub type SymTypeResolver<'a> = &'a dyn Fn(&str) -> Option<TypeId>;
+
+/// [`eval_const_val_tokens`] with a resolver for the types of previously declared globals, which lets
+/// address constants be scaled correctly (`&g_arr[2]`, `g_arr + 1`, `&g_struct_array[1]`).
+pub fn eval_const_val_tokens_with_syms(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    types: &HirTypeTable,
+    sym_ty: SymTypeResolver<'_>,
+) -> Result<ConstVal, String> {
     let known = types.known_type_names();
     let tree = parse_expr_ansv(
         src,
@@ -863,148 +991,198 @@ pub fn eval_const_val_tokens(
         &[],
         &SequentialBackend,
     )?;
-    eval_const_node(&tree, tree.root, types)
+    eval_const_node(&tree, tree.root, types, sym_ty)
+}
+
+/// Convert an arithmetic constant to the scalar type `tid` (C99 §6.3.1: integer conversions wrap or
+/// sign/zero-extend, float -> integer truncates toward zero, `_Bool` tests `!= 0`).
+fn const_cast_to(inner: ConstVal, tid: TypeId, types: &HirTypeTable) -> Result<ConstVal, String> {
+    // Float -> unsigned must go through the unsigned range (`(unsigned long)1.8e19`).
+    let as_int = |v: &ConstVal, unsigned_64: bool| -> Result<i64, String> {
+        match v {
+            ConstVal::F32(f) if unsigned_64 => Ok((*f as u64) as i64),
+            ConstVal::F64(d) if unsigned_64 => Ok((*d as u64) as i64),
+            other => other.as_i64(),
+        }
+    };
+    match types.get(tid) {
+        HirType::F64 => Ok(ConstVal::F64(inner.as_f64()?)),
+        HirType::F32 => Ok(ConstVal::F32(inner.as_f64()? as f32)),
+        HirType::Bool => Ok(ConstVal::int32(i64::from(inner.truthy()))),
+        HirType::I8 => Ok(ConstVal::int32((as_int(&inner, false)? as i8) as i64)),
+        HirType::U8 => Ok(ConstVal::int32((as_int(&inner, false)? as u8) as i64)),
+        HirType::I16 => Ok(ConstVal::int32((as_int(&inner, false)? as i16) as i64)),
+        HirType::U16 => Ok(ConstVal::int32((as_int(&inner, false)? as u16) as i64)),
+        HirType::I32 => Ok(ConstVal::int(as_int(&inner, false)?, false, false)),
+        HirType::U32 => Ok(ConstVal::int(as_int(&inner, false)?, true, false)),
+        HirType::I64 => match inner {
+            ConstVal::SymAddr { .. } | ConstVal::StrAddr(_) => Ok(inner),
+            other => Ok(ConstVal::int(as_int(&other, false)?, false, true)),
+        },
+        HirType::U64 | HirType::Ptr(_) | HirType::FnPtr(_) => {
+            // A cast to `T *` makes later arithmetic step by `sizeof(T)` (`(char *)&g + 1`).
+            let new_stride = match types.get(tid) {
+                HirType::Ptr(pointee) => types.size_of(*pointee).max(1) as i64,
+                _ => 1,
+            };
+            match inner {
+                ConstVal::SymAddr { symbol, addend, .. } => Ok(ConstVal::SymAddr {
+                    symbol,
+                    addend,
+                    stride: new_stride,
+                }),
+                ConstVal::StrAddr(_) => Ok(inner),
+                other => Ok(ConstVal::int(as_int(&other, true)?, true, true)),
+            }
+        }
+        HirType::Void | HirType::Array { .. } | HirType::Struct(_) => {
+            Err("invalid cast target in constant expression".to_string())
+        }
+    }
+}
+
+/// C99 §6.3.1.8 usual arithmetic conversions for two integer constants on LP64:
+/// returns `(is_unsigned, is_long)` of the common type.
+fn const_common_int_type(ua: bool, la: bool, ub: bool, lb: bool) -> (bool, bool) {
+    match (la, lb) {
+        (true, true) | (false, false) => (ua || ub, la),
+        // `long` vs `(unsigned) int`: `long` represents every `unsigned int`, so the `long` operand's
+        // signedness wins.
+        (true, false) => (ua, true),
+        (false, true) => (ub, true),
+    }
 }
 
 fn eval_const_node(
     tree: &ExprCartesianTree,
     node: u32,
     types: &HirTypeTable,
+    sym_ty: SymTypeResolver<'_>,
 ) -> Result<ConstVal, String> {
     if node == NO_EXPR {
         return Err("missing operand in constant expression".to_string());
     }
     match &tree.kinds[node as usize] {
         ExprNodeKind::IntLit(IntLitVal {
-            bits, is_unsigned, ..
-        }) => Ok(ConstVal::Int {
-            bits: *bits as i64,
-            is_unsigned: *is_unsigned,
-        }),
+            bits,
+            is_unsigned,
+            is_long,
+            is_char,
+        }) => {
+            let v = if *is_char && types.char_is_unsigned {
+                (*bits as u8) as i64
+            } else {
+                *bits as i64
+            };
+            Ok(ConstVal::int(v, *is_unsigned, *is_long))
+        }
         ExprNodeKind::FloatLit(v) => Ok(ConstVal::F32(*v)),
         ExprNodeKind::DoubleLit(v) => Ok(ConstVal::F64(*v)),
+        ExprNodeKind::StringLit(s) => Ok(ConstVal::StrAddr(s.clone())),
         ExprNodeKind::Ident(name) => {
             if let Some(&v) = types.enum_consts.get(name) {
-                Ok(ConstVal::Int {
-                    bits: v,
-                    is_unsigned: false,
-                })
+                Ok(ConstVal::int32(v))
             } else if name == "true" {
-                Ok(ConstVal::Int {
-                    bits: 1,
-                    is_unsigned: false,
-                })
+                Ok(ConstVal::int32(1))
             } else if name == "false" || name == "NULL" {
-                Ok(ConstVal::Int {
-                    bits: 0,
-                    is_unsigned: false,
-                })
+                Ok(ConstVal::int32(0))
             } else {
-                // Bare function/global symbol reference in global initializer (`int (*fn)(int) = add;`)
-                Ok(ConstVal::SymAddr {
-                    symbol: name.clone(),
-                    addend: 0,
-                })
+                match sym_ty(name).map(|t| types.get(t).clone()) {
+                    // A global ARRAY decays to the address of its first element.
+                    Some(HirType::Array { elem, .. }) => Ok(ConstVal::SymAddr {
+                        symbol: name.clone(),
+                        addend: 0,
+                        stride: types.size_of(elem).max(1) as i64,
+                    }),
+                    // The VALUE of another object is not a constant expression (C99 §6.6p7).
+                    Some(_) => Err(format!(
+                        "initializer element `{name}` is not a constant expression"
+                    )),
+                    // Function designator (or not-yet-declared symbol): decays to its address
+                    // (`int (*fn)(int) = add;`).
+                    None => Ok(ConstVal::SymAddr {
+                        symbol: name.clone(),
+                        addend: 0,
+                        stride: 1,
+                    }),
+                }
             }
         }
         ExprNodeKind::SizeofType(spec) => {
             let mut tmp_types = types.clone();
             let tid = tmp_types.resolve_parsed_type(spec, &HashMap::new())?;
-            Ok(ConstVal::Int {
-                bits: tmp_types.size_of(tid) as i64,
-                is_unsigned: true,
-            })
+            Ok(ConstVal::int(tmp_types.size_of(tid) as i64, true, true))
         }
         ExprNodeKind::Cast(spec) => {
             let mut tmp_types = types.clone();
             let tid = tmp_types.resolve_parsed_type(spec, &HashMap::new())?;
-            let inner = eval_const_node(tree, tree.right[node as usize], types)?;
-            match tmp_types.get(tid) {
-                HirType::F64 => Ok(ConstVal::F64(inner.as_f64()?)),
-                HirType::F32 => Ok(ConstVal::F32(inner.as_f64()? as f32)),
-                HirType::Bool => Ok(ConstVal::Int {
-                    bits: i64::from(inner.as_i64()? != 0),
-                    is_unsigned: true,
-                }),
-                HirType::I8 => Ok(ConstVal::Int {
-                    bits: (inner.as_i64()? as i8) as i64,
-                    is_unsigned: false,
-                }),
-                HirType::U8 => Ok(ConstVal::Int {
-                    bits: (inner.as_i64()? as u8) as i64,
-                    is_unsigned: true,
-                }),
-                HirType::I16 => Ok(ConstVal::Int {
-                    bits: (inner.as_i64()? as i16) as i64,
-                    is_unsigned: false,
-                }),
-                HirType::U16 => Ok(ConstVal::Int {
-                    bits: (inner.as_i64()? as u16) as i64,
-                    is_unsigned: true,
-                }),
-                HirType::I32 => Ok(ConstVal::Int {
-                    bits: (inner.as_i64()? as i32) as i64,
-                    is_unsigned: false,
-                }),
-                HirType::U32 => Ok(ConstVal::Int {
-                    bits: (inner.as_i64()? as u32) as i64,
-                    is_unsigned: true,
-                }),
-                HirType::U64 | HirType::Ptr(_) | HirType::FnPtr(_) => match inner {
-                    ConstVal::SymAddr { .. } => Ok(inner),
-                    other => Ok(ConstVal::Int {
-                        bits: other.as_i64()?,
-                        is_unsigned: true,
-                    }),
-                },
-                _ => Ok(ConstVal::Int {
-                    bits: inner.as_i64()?,
-                    is_unsigned: false,
-                }),
-            }
+            let inner = eval_const_node(tree, tree.right[node as usize], types, sym_ty)?;
+            const_cast_to(inner, tid, &tmp_types)
         }
         ExprNodeKind::Unary(uop) => {
             let rhs = tree.right[node as usize];
             match uop {
-                UnaryExprOp::AddrOf => {
-                    if let ExprNodeKind::Ident(sym) = &tree.kinds[rhs as usize] {
-                        Ok(ConstVal::SymAddr {
-                            symbol: sym.clone(),
-                            addend: 0,
-                        })
-                    } else {
-                        eval_const_node(tree, rhs, types)
-                    }
-                }
-                UnaryExprOp::Neg => match eval_const_node(tree, rhs, types)? {
-                    ConstVal::Int { bits, is_unsigned } => Ok(ConstVal::Int {
-                        bits: bits.wrapping_neg(),
-                        is_unsigned,
+                UnaryExprOp::AddrOf => match &tree.kinds[rhs as usize] {
+                    // `&object` / `&function`: pointer to the WHOLE object.
+                    ExprNodeKind::Ident(sym) => Ok(ConstVal::SymAddr {
+                        symbol: sym.clone(),
+                        addend: 0,
+                        stride: sym_ty(sym)
+                            .map(|t| types.size_of(t).max(1) as i64)
+                            .unwrap_or(1),
                     }),
+                    // `&array[i]`: element address, scaled by the element size.
+                    ExprNodeKind::Index => {
+                        let base = eval_const_node(tree, tree.left[rhs as usize], types, sym_ty)?;
+                        let idx =
+                            eval_const_node(tree, tree.right[rhs as usize], types, sym_ty)?.as_i64()?;
+                        match base {
+                            ConstVal::SymAddr {
+                                symbol,
+                                addend,
+                                stride,
+                            } => Ok(ConstVal::SymAddr {
+                                symbol,
+                                addend: addend + idx * stride,
+                                stride,
+                            }),
+                            _ => Err("unsupported `&expr[i]` in constant expression".to_string()),
+                        }
+                    }
+                    _ => eval_const_node(tree, rhs, types, sym_ty),
+                },
+                // `*fn_name` designates the function itself, which decays right back to its address.
+                UnaryExprOp::Deref => match eval_const_node(tree, rhs, types, sym_ty)? {
+                    v @ ConstVal::SymAddr { .. } => Ok(v),
+                    _ => Err("unsupported dereference in constant expression".to_string()),
+                },
+                UnaryExprOp::Neg => match eval_const_node(tree, rhs, types, sym_ty)? {
+                    ConstVal::Int {
+                        bits,
+                        is_unsigned,
+                        is_long,
+                    } => Ok(ConstVal::int(bits.wrapping_neg(), is_unsigned, is_long)),
                     ConstVal::F32(f) => Ok(ConstVal::F32(-f)),
                     ConstVal::F64(d) => Ok(ConstVal::F64(-d)),
-                    ConstVal::SymAddr { .. } => Err("cannot negate symbol address".to_string()),
+                    ConstVal::SymAddr { .. } | ConstVal::StrAddr(_) => {
+                        Err("cannot negate symbol address".to_string())
+                    }
                 },
-                UnaryExprOp::BitNot => {
-                    let v = eval_const_node(tree, rhs, types)?.as_i64()?;
-                    Ok(ConstVal::Int {
-                        bits: !v,
-                        is_unsigned: false,
-                    })
-                }
+                UnaryExprOp::BitNot => match eval_const_node(tree, rhs, types, sym_ty)? {
+                    ConstVal::Int {
+                        bits,
+                        is_unsigned,
+                        is_long,
+                    } => Ok(ConstVal::int(!bits, is_unsigned, is_long)),
+                    _ => Err("invalid operand to `~` in constant expression".to_string()),
+                },
                 UnaryExprOp::LogNot => {
-                    let v = eval_const_node(tree, rhs, types)?.as_i64()?;
-                    Ok(ConstVal::Int {
-                        bits: i64::from(v == 0),
-                        is_unsigned: false,
-                    })
+                    let v = eval_const_node(tree, rhs, types, sym_ty)?;
+                    Ok(ConstVal::int32(i64::from(!v.truthy())))
                 }
                 UnaryExprOp::SizeofExpr => {
                     if let ExprNodeKind::StringLit(s) = &tree.kinds[rhs as usize] {
-                        return Ok(ConstVal::Int {
-                            bits: (s.len() + 1) as i64,
-                            is_unsigned: true,
-                        });
+                        return Ok(ConstVal::int((s.chars().count() + 1) as i64, true, true));
                     }
                     Err("sizeof(runtime_expr) not supported in top-level constant".to_string())
                 }
@@ -1012,35 +1190,83 @@ fn eval_const_node(
             }
         }
         ExprNodeKind::TernaryCond => {
-            let cond = eval_const_node(tree, tree.left[node as usize], types)?.as_i64()?;
+            let cond = eval_const_node(tree, tree.left[node as usize], types, sym_ty)?.truthy();
             let colon = tree.right[node as usize];
             if colon == NO_EXPR || !matches!(tree.kinds[colon as usize], ExprNodeKind::TernaryColon)
             {
                 return Err("malformed ternary in constant expression".to_string());
             }
-            if cond != 0 {
-                eval_const_node(tree, tree.left[colon as usize], types)
-            } else {
-                eval_const_node(tree, tree.right[colon as usize], types)
+            let lv = eval_const_node(tree, tree.left[colon as usize], types, sym_ty)?;
+            let rv = eval_const_node(tree, tree.right[colon as usize], types, sym_ty)?;
+            // The result has the common type of BOTH arms (C99 §6.5.15p5): `1 ? -1 : 0U` is unsigned.
+            match (&lv, &rv) {
+                (
+                    ConstVal::Int {
+                        is_unsigned: ua,
+                        is_long: la,
+                        ..
+                    },
+                    ConstVal::Int {
+                        is_unsigned: ub,
+                        is_long: lb,
+                        ..
+                    },
+                ) => {
+                    let (u, l) = const_common_int_type(*ua, *la, *ub, *lb);
+                    let chosen = if cond { lv.as_i64()? } else { rv.as_i64()? };
+                    Ok(ConstVal::int(chosen, u, l))
+                }
+                _ if lv.is_float() || rv.is_float() => {
+                    let chosen = if cond { &lv } else { &rv };
+                    if matches!(lv, ConstVal::F64(_)) || matches!(rv, ConstVal::F64(_)) {
+                        Ok(ConstVal::F64(chosen.as_f64()?))
+                    } else {
+                        Ok(ConstVal::F32(chosen.as_f64()? as f32))
+                    }
+                }
+                _ => Ok(if cond { lv } else { rv }),
             }
         }
         ExprNodeKind::Binary(bop) => {
-            let lv = eval_const_node(tree, tree.left[node as usize], types)?;
-            let rv = eval_const_node(tree, tree.right[node as usize], types)?;
-            if matches!(lv, ConstVal::F64(_)) || matches!(rv, ConstVal::F64(_)) {
+            let lv = eval_const_node(tree, tree.left[node as usize], types, sym_ty)?;
+            // `&&` / `||` only need truth values (and may mix integer and floating operands).
+            if matches!(bop, BinExprOp::LogAnd | BinExprOp::LogOr) {
+                let rv = eval_const_node(tree, tree.right[node as usize], types, sym_ty)?;
+                let r = if *bop == BinExprOp::LogAnd {
+                    lv.truthy() && rv.truthy()
+                } else {
+                    lv.truthy() || rv.truthy()
+                };
+                return Ok(ConstVal::int32(i64::from(r)));
+            }
+            let rv = eval_const_node(tree, tree.right[node as usize], types, sym_ty)?;
+            if lv.is_float() || rv.is_float() {
+                let is_f64 = matches!(lv, ConstVal::F64(_)) || matches!(rv, ConstVal::F64(_));
                 let a = lv.as_f64()?;
                 let b = rv.as_f64()?;
-                return match bop {
-                    BinExprOp::Add => Ok(ConstVal::F64(a + b)),
-                    BinExprOp::Sub => Ok(ConstVal::F64(a - b)),
-                    BinExprOp::Mul => Ok(ConstVal::F64(a * b)),
-                    BinExprOp::Div => Ok(ConstVal::F64(a / b)),
-                    _ => Err(format!("unsupported float constant binary op `{bop:?}`")),
+                // IEEE-754 comparisons (false on NaN, except `!=`) yield `int`.
+                let cmp = match bop {
+                    BinExprOp::Eq => Some(a == b),
+                    BinExprOp::Ne => Some(a != b),
+                    BinExprOp::Lt => Some(a < b),
+                    BinExprOp::Le => Some(a <= b),
+                    BinExprOp::Gt => Some(a > b),
+                    BinExprOp::Ge => Some(a >= b),
+                    _ => None,
                 };
-            }
-            if matches!(lv, ConstVal::F32(_)) || matches!(rv, ConstVal::F32(_)) {
-                let a = lv.as_f64()? as f32;
-                let b = rv.as_f64()? as f32;
+                if let Some(c) = cmp {
+                    return Ok(ConstVal::int32(i64::from(c)));
+                }
+                if is_f64 {
+                    return match bop {
+                        BinExprOp::Add => Ok(ConstVal::F64(a + b)),
+                        BinExprOp::Sub => Ok(ConstVal::F64(a - b)),
+                        BinExprOp::Mul => Ok(ConstVal::F64(a * b)),
+                        BinExprOp::Div => Ok(ConstVal::F64(a / b)),
+                        _ => Err(format!("unsupported float constant binary op `{bop:?}`")),
+                    };
+                }
+                let (a, b) = (a as f32, b as f32);
                 return match bop {
                     BinExprOp::Add => Ok(ConstVal::F32(a + b)),
                     BinExprOp::Sub => Ok(ConstVal::F32(a - b)),
@@ -1049,23 +1275,92 @@ fn eval_const_node(
                     _ => Err(format!("unsupported float constant binary op `{bop:?}`")),
                 };
             }
-            if let (ConstVal::SymAddr { symbol, addend }, ConstVal::Int { bits, .. }) = (&lv, &rv) {
-                if *bop == BinExprOp::Add {
+            // Address constant +/- integer, scaled by the pointee size like any pointer arithmetic.
+            match (&lv, &rv, bop) {
+                (
+                    ConstVal::SymAddr {
+                        symbol,
+                        addend,
+                        stride,
+                    },
+                    ConstVal::Int { bits, .. },
+                    BinExprOp::Add | BinExprOp::Sub,
+                ) => {
+                    let delta = bits.wrapping_mul(*stride);
                     return Ok(ConstVal::SymAddr {
                         symbol: symbol.clone(),
-                        addend: addend + *bits,
+                        addend: if *bop == BinExprOp::Add {
+                            addend + delta
+                        } else {
+                            addend - delta
+                        },
+                        stride: *stride,
                     });
                 }
+                (
+                    ConstVal::Int { bits, .. },
+                    ConstVal::SymAddr {
+                        symbol,
+                        addend,
+                        stride,
+                    },
+                    BinExprOp::Add,
+                ) => {
+                    return Ok(ConstVal::SymAddr {
+                        symbol: symbol.clone(),
+                        addend: addend + bits.wrapping_mul(*stride),
+                        stride: *stride,
+                    });
+                }
+                _ => {}
             }
-            let (a, ua) = match lv {
-                ConstVal::Int { bits, is_unsigned } => (bits, is_unsigned),
+            let (a, ua, la) = match lv {
+                ConstVal::Int {
+                    bits,
+                    is_unsigned,
+                    is_long,
+                } => (bits, is_unsigned, is_long),
                 _ => return Err("invalid constant lhs".to_string()),
             };
-            let (b, ub) = match rv {
-                ConstVal::Int { bits, is_unsigned } => (bits, is_unsigned),
+            let (b, ub, lb) = match rv {
+                ConstVal::Int {
+                    bits,
+                    is_unsigned,
+                    is_long,
+                } => (bits, is_unsigned, is_long),
                 _ => return Err("invalid constant rhs".to_string()),
             };
-            let is_u = ua || ub;
+            // Shifts: the result has the (promoted) type of the LEFT operand only (C99 §6.5.7p3).
+            if matches!(bop, BinExprOp::Shl | BinExprOp::Shr) {
+                let width_mask = if la { 63 } else { 31 };
+                let sh = (b & width_mask) as u32;
+                let res = if *bop == BinExprOp::Shl {
+                    a.wrapping_shl(sh)
+                } else if ua {
+                    // `a` is zero-extended for `unsigned int`, so a 64-bit logical shift is exact.
+                    ((a as u64) >> sh) as i64
+                } else {
+                    a >> sh
+                };
+                return Ok(ConstVal::int(res, ua, la));
+            }
+            // Usual arithmetic conversions: convert both operands to the common type first, so that
+            // e.g. `-1 < 0U` compares `0xFFFFFFFF` and `0xFFFFFFFFU + 1U` wraps to `0`.
+            let (is_u, is_l) = const_common_int_type(ua, la, ub, lb);
+            let a = ConstVal::int(a, is_u, is_l).as_i64()?;
+            let b = ConstVal::int(b, is_u, is_l).as_i64()?;
+            let cmp = match bop {
+                BinExprOp::Eq => Some(a == b),
+                BinExprOp::Ne => Some(a != b),
+                BinExprOp::Lt => Some(if is_u { (a as u64) < (b as u64) } else { a < b }),
+                BinExprOp::Le => Some(if is_u { (a as u64) <= (b as u64) } else { a <= b }),
+                BinExprOp::Gt => Some(if is_u { (a as u64) > (b as u64) } else { a > b }),
+                BinExprOp::Ge => Some(if is_u { (a as u64) >= (b as u64) } else { a >= b }),
+                _ => None,
+            };
+            if let Some(c) = cmp {
+                return Ok(ConstVal::int32(i64::from(c)));
+            }
             let res = match bop {
                 BinExprOp::Add => a.wrapping_add(b),
                 BinExprOp::Sub => a.wrapping_sub(b),
@@ -1093,28 +1388,9 @@ fn eval_const_node(
                 BinExprOp::BitAnd => a & b,
                 BinExprOp::BitOr => a | b,
                 BinExprOp::BitXor => a ^ b,
-                BinExprOp::Shl => a.wrapping_shl((b & 63) as u32),
-                BinExprOp::Shr => {
-                    if is_u {
-                        ((a as u64).wrapping_shr((b & 63) as u32)) as i64
-                    } else {
-                        a.wrapping_shr((b & 63) as u32)
-                    }
-                }
-                BinExprOp::Eq => i64::from(a == b),
-                BinExprOp::Ne => i64::from(a != b),
-                BinExprOp::Lt => i64::from(if is_u { (a as u64) < (b as u64) } else { a < b }),
-                BinExprOp::Le => i64::from(if is_u { (a as u64) <= (b as u64) } else { a <= b }),
-                BinExprOp::Gt => i64::from(if is_u { (a as u64) > (b as u64) } else { a > b }),
-                BinExprOp::Ge => i64::from(if is_u { (a as u64) >= (b as u64) } else { a >= b }),
-                BinExprOp::LogAnd => i64::from(a != 0 && b != 0),
-                BinExprOp::LogOr => i64::from(a != 0 || b != 0),
                 _ => return Err(format!("unsupported op `{bop:?}` in constant expression")),
             };
-            Ok(ConstVal::Int {
-                bits: res,
-                is_unsigned: is_u,
-            })
+            Ok(ConstVal::int(res, is_u, is_l))
         }
         other => Err(format!("non-constant expression `{other:?}`")),
     }
@@ -1145,7 +1421,10 @@ pub fn split_brace_init_items(
     items
 }
 
-/// Parse and pack a top-level global variable declaration (`decl_start..semi`), producing a `HirGlobalVar`.
+/// Parse and pack a top-level global variable declaration (`decl_start..semi`), appending the
+/// resulting `HirGlobalVar`(s) to `globals`: one per declarator of a comma-separated declaration
+/// (`static int a = 1, *p = &a, arr[3];`), plus anonymous `.rodata` objects for string literals
+/// whose address initializes a pointer.
 #[allow(clippy::too_many_arguments)]
 pub fn parse_top_level_global(
     src: &str,
@@ -1156,6 +1435,92 @@ pub fn parse_top_level_global(
     has_extern: bool,
     linkage: SymLinkage,
     types: &mut HirTypeTable,
+    globals: &mut Vec<HirGlobalVar>,
+) -> Result<(), String> {
+    let base_d = dyck.depth[decl_start];
+    let commas: Vec<usize> = (decl_start..semi)
+        .filter(|&k| dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Comma)
+        .collect();
+    let first_end = commas.first().copied().unwrap_or(semi);
+    let first = parse_one_global(
+        src, tokens, dyck, decl_start, first_end, None, has_extern, linkage, types, globals,
+    )?;
+    globals.push(first);
+    if commas.is_empty() {
+        return Ok(());
+    }
+
+    // Shared declaration specifiers = the first declarator minus its `[N]` suffixes, its
+    // identifier, and its pointer stars / pointer qualifiers.
+    let first_lhs_end = (decl_start..first_end)
+        .find(|&k| dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Assign)
+        .unwrap_or(first_end);
+    let mut base_end = first_lhs_end;
+    while base_end > decl_start && tokens.kinds[base_end - 1] == TokKind::RBracket {
+        base_end = dyck.match_idx[base_end - 1] as usize;
+    }
+    if base_end > decl_start && tokens.kinds[base_end - 1] == TokKind::Ident {
+        base_end -= 1;
+    }
+    while base_end > decl_start
+        && matches!(
+            tokens.kinds[base_end - 1],
+            TokKind::Star | TokKind::KwConst | TokKind::KwVolatile
+        )
+    {
+        base_end -= 1;
+    }
+    // Keep qualifiers that belong to the specifiers themselves (`int const a, b;`).
+    while base_end < first_lhs_end
+        && matches!(tokens.kinds[base_end], TokKind::KwConst | TokKind::KwVolatile)
+    {
+        base_end += 1;
+    }
+    let known = types.known_type_names();
+    let base_spec = try_parse_type_slice(src, tokens, decl_start, base_end, &known).ok_or_else(|| {
+        format!(
+            "invalid base type in multi-variable global declaration `{}`",
+            slice_tokens_text(src, tokens, decl_start, semi)
+        )
+    })?;
+    let base_ty = types.resolve_parsed_type(&base_spec, &HashMap::new())?;
+    let base_is_const = (decl_start..base_end).any(|k| tokens.kinds[k] == TokKind::KwConst);
+
+    for (ci, &cpos) in commas.iter().enumerate() {
+        let seg_s = cpos + 1;
+        let seg_e = commas.get(ci + 1).copied().unwrap_or(semi);
+        let g = parse_one_global(
+            src,
+            tokens,
+            dyck,
+            seg_s,
+            seg_e,
+            Some((base_ty, base_is_const)),
+            has_extern,
+            linkage,
+            types,
+            globals,
+        )?;
+        globals.push(g);
+    }
+    Ok(())
+}
+
+/// Parse ONE global declarator in `decl_start..semi` (`semi` = its terminating `,` or `;`). With
+/// `sub_base == None` the range starts with the declaration specifiers; otherwise it is a subsequent
+/// declarator (`*p = &a`) of a declaration whose shared specifiers resolved to `sub_base`.
+#[allow(clippy::too_many_arguments)]
+fn parse_one_global(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    decl_start: usize,
+    semi: usize,
+    sub_base: Option<(TypeId, bool)>,
+    has_extern: bool,
+    linkage: SymLinkage,
+    types: &mut HirTypeTable,
+    anon_strings: &mut Vec<HirGlobalVar>,
 ) -> Result<HirGlobalVar, String> {
     let base_d = dyck.depth[decl_start];
     let mut eq_pos = None;
@@ -1167,13 +1532,32 @@ pub fn parse_top_level_global(
     }
     let lhs_end = eq_pos.unwrap_or(semi);
     let empty_subst = HashMap::new();
-    let mut decl = parse_c99_declarator(src, tokens, dyck, decl_start, lhs_end, types, &empty_subst)?
-        .ok_or_else(|| {
-            format!(
-                "invalid global declaration `{}`",
-                slice_tokens_text(src, tokens, decl_start, semi)
-            )
-        })?;
+    let mut decl = if let Some((base_ty, base_is_const)) = sub_base {
+        let (name, ty) =
+            parse_sub_declarator_with_base(src, tokens, dyck, decl_start, lhs_end, base_ty, types)?;
+        // `const int a, *p;`: `a` is const, `p` is a writable pointer to const.
+        let last_star = (decl_start..lhs_end)
+            .rev()
+            .find(|&k| tokens.kinds[k] == TokKind::Star && dyck.depth[k] == base_d);
+        let is_const = match last_star {
+            Some(star) => (star + 1..lhs_end).any(|k| tokens.kinds[k] == TokKind::KwConst),
+            None => base_is_const,
+        };
+        ParsedDeclarator {
+            name,
+            ty,
+            unsized_array_elem: None,
+            is_const,
+        }
+    } else {
+        parse_c99_declarator(src, tokens, dyck, decl_start, lhs_end, types, &empty_subst)?
+            .ok_or_else(|| {
+                format!(
+                    "invalid global declaration `{}`",
+                    slice_tokens_text(src, tokens, decl_start, semi)
+                )
+            })?
+    };
 
     // Resolve unsized array `T arr[]`:
     if let Some(elem_ty) = decl.unsized_array_elem {
@@ -1185,7 +1569,7 @@ pub fn parse_top_level_global(
                 decl.ty = types.intern_array(elem_ty, len);
             } else if init_s < semi && tokens.kinds[init_s] == TokKind::StringLit {
                 let s = decode_string_literal(tokens.text(src, init_s));
-                decl.ty = types.intern_array(elem_ty, (s.len() + 1) as u32);
+                decl.ty = types.intern_array(elem_ty, (s.chars().count() + 1) as u32);
             } else {
                 return Err(format!(
                     "unsized global array `{}` requires brace or string initializer",
@@ -1220,6 +1604,17 @@ pub fn parse_top_level_global(
     let mut relocs = Vec::new();
 
     if let Some(eq) = eq_pos {
+        let mut str_pool: Vec<String> = Vec::new();
+        let prior_globals: &[HirGlobalVar] = anon_strings;
+        let own_name = decl.name.as_str();
+        let own_ty = decl.ty;
+        let sym_ty = |name: &str| -> Option<TypeId> {
+            if name == own_name {
+                // Self-reference: `struct Node g = { &g };`
+                return Some(own_ty);
+            }
+            prior_globals.iter().rev().find(|g| g.name == name).map(|g| g.ty)
+        };
         pack_const_initializer(
             src,
             tokens,
@@ -1231,7 +1626,31 @@ pub fn parse_top_level_global(
             types,
             &mut init_bytes,
             &mut relocs,
+            &mut StrPool {
+                owner: &decl.name,
+                strings: &mut str_pool,
+                sym_ty: &sym_ty,
+            },
         )?;
+        // Each string literal whose ADDRESS initializes a pointer (`const char *p = "text";`,
+        // `char *names[] = { "a", "b" };`) becomes an anonymous local `.rodata` object.
+        for (idx, s) in str_pool.iter().enumerate() {
+            let mut bytes = string_literal_bytes(s);
+            bytes.push(0);
+            anon_strings.push(HirGlobalVar {
+                name: StrPool::symbol_name(&decl.name, idx),
+                ty: {
+                    let char_ty = types.plain_char();
+                    types.intern_array(char_ty, bytes.len() as u32)
+                },
+                linkage: SymLinkage::Local,
+                section: GlobalSectionKind::Rodata,
+                size: bytes.len() as u32,
+                align: 1,
+                init_bytes: bytes,
+                relocs: Vec::new(),
+            });
+        }
     }
 
     let all_zero = relocs.is_empty() && init_bytes.iter().all(|&b| b == 0);
@@ -1255,6 +1674,27 @@ pub fn parse_top_level_global(
     })
 }
 
+/// String literals whose address is taken inside one global's initializer.
+struct StrPool<'a> {
+    owner: &'a str,
+    strings: &'a mut Vec<String>,
+    /// Types of the file-scope objects declared before `owner` (for scaling address constants).
+    sym_ty: SymTypeResolver<'a>,
+}
+
+impl StrPool<'_> {
+    /// Assembler-local (`.L`) symbol naming the `idx`-th pooled string of global `owner`.
+    fn symbol_name(owner: &str, idx: usize) -> String {
+        format!(".Lgpucc.str.{owner}.{idx}")
+    }
+
+    fn intern(&mut self, s: String) -> String {
+        let idx = self.strings.len();
+        self.strings.push(s);
+        Self::symbol_name(self.owner, idx)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack_const_initializer(
     src: &str,
@@ -1267,6 +1707,7 @@ fn pack_const_initializer(
     types: &HirTypeTable,
     buf: &mut [u8],
     relocs: &mut Vec<DataReloc>,
+    strs: &mut StrPool<'_>,
 ) -> Result<(), String> {
     if start >= end {
         return Ok(());
@@ -1277,7 +1718,7 @@ fn pack_const_initializer(
                 && matches!(types.get(elem), HirType::I8 | HirType::U8)
             {
                 let s = decode_string_literal(tokens.text(src, start));
-                let sb = s.as_bytes();
+                let sb = string_literal_bytes(&s);
                 let copy_n = sb.len().min(len as usize);
                 buf[byte_off..byte_off + copy_n].copy_from_slice(&sb[..copy_n]);
                 return Ok(());
@@ -1299,6 +1740,7 @@ fn pack_const_initializer(
                     types,
                     buf,
                     relocs,
+                    strs,
                 )?;
             }
             Ok(())
@@ -1328,6 +1770,7 @@ fn pack_const_initializer(
                     types,
                     buf,
                     relocs,
+                    strs,
                 )?;
             }
             Ok(())
@@ -1342,7 +1785,7 @@ fn pack_const_initializer(
             } else {
                 (start, end)
             };
-            let cv = eval_const_val_tokens(src, tokens, dyck, s, e, types)?;
+            let cv = eval_const_val_tokens_with_syms(src, tokens, dyck, s, e, types, strs.sym_ty)?;
             match scalar_ty {
                 HirType::Bool => {
                     buf[byte_off] = u8::from(cv.as_i64()? != 0);
@@ -1367,11 +1810,18 @@ fn pack_const_initializer(
                     buf[byte_off..byte_off + 8].copy_from_slice(&d.to_bits().to_le_bytes());
                 }
                 HirType::I64 | HirType::U64 | HirType::Ptr(_) | HirType::FnPtr(_) => match cv {
-                    ConstVal::SymAddr { symbol, addend } => {
+                    ConstVal::SymAddr { symbol, addend, .. } => {
                         relocs.push(DataReloc {
                             offset: byte_off as u64,
                             symbol,
                             addend,
+                        });
+                    }
+                    ConstVal::StrAddr(text) => {
+                        relocs.push(DataReloc {
+                            offset: byte_off as u64,
+                            symbol: strs.intern(text),
+                            addend: 0,
                         });
                     }
                     other => {

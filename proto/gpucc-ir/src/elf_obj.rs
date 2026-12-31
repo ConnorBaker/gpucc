@@ -89,6 +89,8 @@ pub struct Elf64ObjectBuilder {
     pub machine: u16,
     pub rodata_str: Vec<u8>,
     rodata_entries: Vec<RodataStrEntry>,
+    /// Some literal contains an interior NUL, so the string section must not be linker-mergeable.
+    rodata_has_embedded_nul: bool,
     pub funcs: Vec<FuncSection>,
     pub globals: Vec<HirGlobalVar>,
     pub externs: Vec<String>,
@@ -100,6 +102,7 @@ impl Elf64ObjectBuilder {
             machine,
             rodata_str: Vec::new(),
             rodata_entries: Vec::new(),
+            rodata_has_embedded_nul: false,
             funcs: Vec::new(),
             globals: Vec::new(),
             externs: Vec::new(),
@@ -110,9 +113,14 @@ impl Elf64ObjectBuilder {
     /// and return its string symbol index `id` (`RelocTarget::RodataString(id)`).
     pub fn add_rodata_cstr(&mut self, s: &str) -> u32 {
         let off = self.rodata_str.len() as u64;
-        self.rodata_str.extend_from_slice(s.as_bytes());
+        // String literals travel through the IR as Latin-1 `String`s (one `char` per byte).
+        let bytes = crate::expr_ansv::string_literal_bytes(s);
+        // The linker splits an `SHF_MERGE | SHF_STRINGS` section at every NUL and may dedupe,
+        // tail-merge, or reorder the pieces, which would tear a literal like `"AB\0hidden"` apart.
+        self.rodata_has_embedded_nul |= bytes.contains(&0);
+        self.rodata_str.extend_from_slice(&bytes);
         self.rodata_str.push(0);
-        let size = (s.len() + 1) as u64;
+        let size = (bytes.len() + 1) as u64;
         let id = self.rodata_entries.len() as u32;
         self.rodata_entries.push(RodataStrEntry { offset: off, size });
         id
@@ -628,19 +636,25 @@ impl Elf64ObjectBuilder {
             );
         }
 
-        // `.rodata.str1.1` (`SHF_ALLOC | SHF_MERGE | SHF_STRINGS`, `sh_addralign = 1`, `sh_entsize = 1`)
+        // `.rodata.str1.1` (`SHF_ALLOC | SHF_MERGE | SHF_STRINGS`, `sh_addralign = 1`, `sh_entsize = 1`),
+        // demoted to a plain `SHF_ALLOC` section when any literal has an interior NUL.
+        let (str_flags, str_entsize) = if self.rodata_has_embedded_nul {
+            (SHF_ALLOC, 0)
+        } else {
+            (SHF_ALLOC | SHF_MERGE | SHF_STRINGS, 1)
+        };
         push_elf64_shdr(
             &mut out,
             sh_name_rodata_str,
             SHT_PROGBITS,
-            SHF_ALLOC | SHF_MERGE | SHF_STRINGS,
+            str_flags,
             0,
             rodata_str_off,
             rodata_str_size,
             0,
             0,
             1,
-            1,
+            str_entsize,
         );
 
         // Optional `.rodata`

@@ -7,7 +7,7 @@ use std::process;
 
 use gpucc_ir::algebra::{ParallelCpuBackend, RuntimeBackend, SequentialBackend};
 use gpucc_ir::{
-    compile_pipeline, emit_target_artifact_with_backend, EmitOptions, TargetArch,
+    compile_pipeline_for_target, emit_target_artifact_with_backend, EmitOptions, TargetArch,
 };
 
 fn print_usage() {
@@ -134,7 +134,7 @@ fn main() {
         RuntimeBackend::Parallel(ParallelCpuBackend::default())
     };
 
-    let pipeline = match compile_pipeline(&pairs, &backend) {
+    let pipeline = match compile_pipeline_for_target(&pairs, target, &backend) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("compilation error: {e}");
