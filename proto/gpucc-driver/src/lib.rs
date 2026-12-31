@@ -13,6 +13,11 @@
 //! 3. **`cli` & `depfile`**: Cycle-safe (`(dev, ino)` ancestor set) and budget-capped
 //!    (`MAX_ARGS = 262,144`) GNU `libiberty` `@response` walker, exact GCC `gcc.cc:1277` /
 //!    `libcpp/mkdeps.cc` `.d` Makefile dependency formatter, and unified Clang/GCC/NVCC CLI parser.
+//! 4. **`standards`**: the C89..GNU23 and C++98..GNU++26 `-std=` matrix (`__STDC_VERSION__`,
+//!    `__cplusplus`, `__STRICT_ANSI__`, per-standard features, defaults by extension), folded into
+//!    the ABI digest so translation units in different dialects never share a wave.
+//! 5. **`nvcc_persona`**: driver persona detection from `argv[0]` and the `nvcc --version` and
+//!    `nvcc -v` text CMake parses to identify `CMAKE_CUDA_COMPILER_ID="NVIDIA"`.
 
 #![forbid(unsafe_code)]
 
@@ -20,11 +25,14 @@ pub mod cli;
 pub mod coalescer;
 pub mod depfile;
 pub mod fatbin;
+pub mod nvcc_persona;
+pub mod standards;
 pub mod vfs_hash;
 
 pub use cli::{
     CliError, GencodeSpec, IncludeDir, IncludeTier, MAX_ARGS, MacroDirective, ParsedCommand,
-    TargetArch, expand_response_args, parse_cli, parse_cli_with_response_files,
+    TargetArch, expand_response_args, parse_argv, parse_cli, parse_cli_as,
+    parse_cli_with_response_files,
 };
 pub use coalescer::{
     AbiWaveKey, BatchCompileFn, CoalescerClient, CoalescerConfig, CoalescerMetrics,
@@ -43,6 +51,13 @@ pub use fatbin::{
     build_fatbin_container, pack_fatbin_elf_object, parse_fatbin_container,
     scrub_nix_store_hashes,
 };
+pub use nvcc_persona::{
+    ARCH_ACCELERATED_SM_TARGETS, AcceleratedGeneration, DriverPersona, NVCC_PERSONA_BUILT_ON,
+    NVCC_PERSONA_DEFAULT_SM, NVCC_PERSONA_VERSION, NvccPhase, NvccToolkitLayout, NvccVerboseJob,
+    NvccVersion, accelerated_generation, format_nvcc_verbose_preamble, format_nvcc_verbose_trace,
+    format_nvcc_version_banner, format_nvcc_version_banner_for,
+};
+pub use standards::{LanguageFamily, LanguageStandard, StandardFeatures};
 pub use vfs_hash::{
     ClosureIncludeInput, ContentDigest128, ContentHashedVfs, SipHasher13_128, VfsBlob, VfsStats,
     hash128_bytes, hash128_domain,

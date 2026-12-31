@@ -19,6 +19,13 @@
 //!      `-gencode arch=compute_XX,code=sm_XX`, `-arch sm_XX` / `--cuda-gpu-arch`,
 //!      `--expt-extended-lambda`, `--expt-relaxed-constexpr`, quote-aware `-Xcompiler`,
 //!      GCC `.d` depfile options (`-M`..`-MP`), and `--daemon` / `--socket`.
+//! 3. **Language standards**: `-std=<val>`, `--std=<val>`, `-std <val>`, `-ansi` and `-x <lang>`
+//!    resolve to a [`LanguageStandard`] per input, which is folded into
+//!    [`ParsedCommand::abi_flags_digest`].
+//! 4. **`nvcc` persona**: [`parse_argv`] picks a [`DriverPersona`] from `argv[0]` (or
+//!    `--driver-mode=`), and the parser accepts `-optf` / `--options-file`, `-ccbin`, the
+//!    `-X<tool>` option lists, `-dc`, `-dw`, `-dlink`, `-fatbin`, `-ptx`, `-cubin` and
+//!    `--forward-unknown-to-host-compiler`.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -28,6 +35,8 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::depfile::{DepTarget, DepfileOptions};
+use crate::nvcc_persona::{DriverPersona, NvccPhase};
+use crate::standards::LanguageStandard;
 use crate::vfs_hash::{ContentDigest128, SipHasher13_128};
 
 /// Hard expansion budget cap (`262,144` arguments) protecting against exponential `@response` DAGs.
@@ -129,6 +138,56 @@ pub struct ParsedCommand {
     /// Canonical list of ISA / ABI / macro / codegen flags used to isolate ABI-incompatible waves
     /// in the micro-batch coalescer.
     pub codegen_abi_flags: Vec<String>,
+    /// Driver this command line is written for: taken from `argv[0]` by [`parse_argv`], passed to
+    /// [`parse_cli_as`], or set by `--driver-mode=`.
+    pub persona: DriverPersona,
+    /// The last `-std=` on the command line, or `None` when there is none or a later `-ansi`
+    /// replaced it. Use [`ParsedCommand::effective_language_standard`] for the dialect of an
+    /// input.
+    pub language_standard: Option<LanguageStandard>,
+    /// `-ansi` is in effect: `c90` for C inputs and `c++98` for C++ inputs.
+    pub ansi: bool,
+    /// The last `-x <language>`, or `None` when there is none or it was `-x none`. It applies to
+    /// every input, wherever it appears on the command line.
+    pub explicit_language: Option<String>,
+    /// `-dlink`, `-fatbin`, `-ptx` or `-cubin`.
+    pub nvcc_phase: NvccPhase,
+    /// `-ccbin` / `--compiler-bindir`: the host compiler, or the directory holding it.
+    pub host_compiler_bindir: Option<PathBuf>,
+    /// `-Xlinker` / `--linker-options`.
+    pub host_linker_args: Vec<String>,
+    /// `-Xptxas` / `--ptxas-options`.
+    pub ptxas_args: Vec<String>,
+    /// `-Xfatbin` / `--fatbin-options`.
+    pub fatbin_args: Vec<String>,
+    /// `-Xcudafe`.
+    pub cudafe_args: Vec<String>,
+    /// `-Xcicc`.
+    pub cicc_args: Vec<String>,
+    /// `-Xnvlink` / `--nvlink-options`.
+    pub nvlink_args: Vec<String>,
+    /// `--forward-unknown-to-host-compiler` or `--forward-unknown-opts`: every unrecognised
+    /// `-flag` is appended to [`host_compiler_args`](Self::host_compiler_args).
+    pub forward_unknown_to_host_compiler: bool,
+    /// `--forward-unknown-to-host-linker` or `--forward-unknown-opts`: every unrecognised
+    /// `-flag` is appended to [`host_linker_args`](Self::host_linker_args).
+    pub forward_unknown_to_host_linker: bool,
+    /// `-optf` / `--options-file` values that reached [`parse_cli`] without being expanded.
+    /// [`expand_response_args`] expands them in place, so this is empty after
+    /// [`parse_cli_with_response_files`] or [`parse_argv`].
+    pub options_files: Vec<PathBuf>,
+    /// `--version`, or `-V` under the `nvcc` persona.
+    pub print_version: bool,
+    /// `-v` / `--verbose`.
+    pub verbose: bool,
+    /// `--dryrun`: list the commands without running them.
+    pub dry_run: bool,
+    /// `--keep` / `--save-temps`: keep intermediate files.
+    pub keep_intermediates: bool,
+    /// `--keep-dir <dir>`: where intermediate files go.
+    pub keep_dir: Option<PathBuf>,
+    /// `--threads <n>` / `-t <n>`: parallel compilation steps, where 0 means one per core.
+    pub threads: Option<u32>,
 }
 
 impl Default for ParsedCommand {
@@ -154,15 +213,75 @@ impl Default for ParsedCommand {
             daemon_window_ms: None,
             daemon_max_batch: None,
             codegen_abi_flags: Vec::new(),
+            persona: DriverPersona::GpuccNg,
+            language_standard: None,
+            ansi: false,
+            explicit_language: None,
+            nvcc_phase: NvccPhase::Default,
+            host_compiler_bindir: None,
+            host_linker_args: Vec::new(),
+            ptxas_args: Vec::new(),
+            fatbin_args: Vec::new(),
+            cudafe_args: Vec::new(),
+            cicc_args: Vec::new(),
+            nvlink_args: Vec::new(),
+            forward_unknown_to_host_compiler: false,
+            forward_unknown_to_host_linker: false,
+            options_files: Vec::new(),
+            print_version: false,
+            verbose: false,
+            dry_run: false,
+            keep_intermediates: false,
+            keep_dir: None,
+            threads: None,
         }
     }
 }
 
 impl ParsedCommand {
+    /// The dialect `input` is compiled as, or `None` when it is not a C, C++ or CUDA source.
+    ///
+    /// The language comes from `-x <language>` when given, otherwise from the file extension as
+    /// the [`persona`](Self::persona) reads it (`g++` compiles `.c` as C++). `-ansi` or `-std=`
+    /// then picks the dialect. A `-std=` for the other language is ignored, as GCC does when
+    /// `-std=c++17` meets a C file, and the input keeps its default.
+    pub fn effective_language_standard(&self, input: &Path) -> Option<LanguageStandard> {
+        let default = match &self.explicit_language {
+            Some(language) => LanguageStandard::default_for_extension(language)?,
+            None => self
+                .persona
+                .default_standard_for(input.extension()?.to_str()?)?,
+        };
+        if self.ansi {
+            return Some(LanguageStandard::ansi_for(default.family()));
+        }
+        match self.language_standard {
+            Some(explicit) if explicit.family() == default.family() => Some(explicit),
+            _ => Some(default),
+        }
+    }
+
+    /// The distinct dialects of all source inputs, sorted.
+    pub fn effective_language_standards(&self) -> Vec<LanguageStandard> {
+        let mut standards: Vec<LanguageStandard> = self
+            .inputs
+            .iter()
+            .filter_map(|input| self.effective_language_standard(input))
+            .collect();
+        standards.sort_unstable();
+        standards.dedup();
+        standards
+    }
+
     /// Deterministic 128-bit digest of target + ABI/ISA/macro/CUDA codegen flags for wave partitioning.
+    ///
+    /// The language dialect is part of it twice over: the explicit `-std=` / `-ansi` / `-x`
+    /// selection, and the dialect each input resolves to. Two commands therefore share a digest
+    /// only when their translation units agree on the dialect, so a header or template cache
+    /// built for `c11` is never reused for `c23`, nor one for `c++17` for `c++20`.
     pub fn abi_flags_digest(&self) -> ContentDigest128 {
         let mut h = SipHasher13_128::new();
-        h.update_len_prefixed(b"gpucc.cli.abi_flags.v2");
+        h.update_len_prefixed(b"gpucc.cli.abi_flags.v3");
         h.update_len_prefixed(self.target.canonical_name().as_bytes());
         h.update(&[
             self.freestanding as u8,
@@ -198,6 +317,39 @@ impl ParsedCommand {
         h.update_u64(self.codegen_abi_flags.len() as u64);
         for flag in &self.codegen_abi_flags {
             h.update_len_prefixed(flag.as_bytes());
+        }
+
+        // Language dialect: the explicit selection, then what each input resolves to.
+        h.update(&[
+            self.language_standard.map_or(0, LanguageStandard::abi_code),
+            self.ansi as u8,
+            self.nvcc_phase.abi_code(),
+        ]);
+        match &self.explicit_language {
+            Some(language) => {
+                h.update(&[1]);
+                h.update_len_prefixed(language.as_bytes());
+            }
+            None => h.update(&[0]),
+        }
+        let effective = self.effective_language_standards();
+        h.update_u64(effective.len() as u64);
+        for standard in effective {
+            h.update(&[standard.abi_code()]);
+        }
+
+        // Options for the device tools change the device code inside the object file.
+        for tool_args in [
+            &self.ptxas_args,
+            &self.fatbin_args,
+            &self.cudafe_args,
+            &self.cicc_args,
+            &self.nvlink_args,
+        ] {
+            h.update_u64(tool_args.len() as u64);
+            for tool_arg in tool_args {
+                h.update_len_prefixed(tool_arg.as_bytes());
+            }
         }
         h.finalize()
     }
@@ -237,6 +389,12 @@ pub enum CliError {
         flag: String,
         value: String,
     },
+    UnsupportedLanguageStandard {
+        value: String,
+    },
+    UnsupportedDriverMode {
+        value: String,
+    },
 }
 
 impl fmt::Display for CliError {
@@ -271,6 +429,12 @@ impl fmt::Display for CliError {
             Self::InvalidNumericFlag { flag, value } => {
                 write!(f, "invalid numeric value '{value}' for '{flag}'")
             }
+            Self::UnsupportedLanguageStandard { value } => {
+                write!(f, "unsupported language standard '-std={value}'")
+            }
+            Self::UnsupportedDriverMode { value } => {
+                write!(f, "unsupported '--driver-mode={value}'")
+            }
         }
     }
 }
@@ -283,16 +447,88 @@ impl std::error::Error for CliError {}
 
 /// Expand recursive `@response` arguments according to GNU `libiberty` (`expandargv` + `buildargv`),
 /// enforcing `(dev, ino)` ancestor cycle detection and [`MAX_ARGS`] (`262,144`) total budget.
+///
+/// NVCC options files are expanded the same way: `-optf <file>,...`, `--options-file <file>,...`
+/// and their `=<file>` forms are replaced by the options the files contain. The files are split
+/// into options like `@response` files, may use `@response` and `-optf` themselves, and share the
+/// cycle detection and the budget. Unlike a missing `@file`, which stays a literal argument, a
+/// missing options file is an error, as it is for `nvcc`.
 pub fn expand_response_args(raw_args: &[String]) -> Result<Vec<String>, CliError> {
     if raw_args.len() > MAX_ARGS {
         return Err(CliError::TooManyArguments { limit: MAX_ARGS });
     }
     let mut out = Vec::with_capacity(raw_args.len());
     let mut ancestors: HashSet<(u64, u64)> = HashSet::new();
-    for arg in raw_args {
-        expand_one_arg(arg, &mut ancestors, &mut out)?;
-    }
+    expand_arg_stream(raw_args, &mut ancestors, &mut out)?;
     Ok(out)
+}
+
+/// Expand a run of arguments, replacing `-optf` / `--options-file` (with its value) and `@file`.
+fn expand_arg_stream(
+    args: &[String],
+    ancestors: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (options_files, consumed) = match match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
+            Some(Some(inline)) => (Some(inline), 1),
+            // A trailing `-optf` with no value stays as it is; `parse_cli` reports it.
+            Some(None) => match args.get(i + 1) {
+                Some(next) => (Some(next.as_str()), 2),
+                None => (None, 1),
+            },
+            None => (None, 1),
+        };
+        match options_files {
+            Some(list) => {
+                for file in list.split(',').filter(|file| !file.is_empty()) {
+                    expand_options_file(Path::new(file), ancestors, out)?;
+                }
+            }
+            None => expand_one_arg(arg, ancestors, out)?,
+        }
+        i += consumed;
+    }
+    Ok(())
+}
+
+fn expand_options_file(
+    path: &Path,
+    ancestors: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<String>,
+) -> Result<(), CliError> {
+    let meta = fs::metadata(path).map_err(|e| CliError::ResponseFileIo {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    if !meta.is_file() {
+        return Err(CliError::ResponseFileIo {
+            path: path.to_path_buf(),
+            message: "options file is not a regular file".to_string(),
+        });
+    }
+    expand_file_once(path, (meta.dev(), meta.ino()), ancestors, out)
+}
+
+/// Expand one file, failing if it is already being expanded further up the include chain.
+fn expand_file_once(
+    path: &Path,
+    key: (u64, u64),
+    ancestors: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<String>,
+) -> Result<(), CliError> {
+    if !ancestors.insert(key) {
+        return Err(CliError::ResponseFileCycle {
+            path: path.to_path_buf(),
+            dev: key.0,
+            ino: key.1,
+        });
+    }
+    let result = expand_response_file(path, ancestors, out);
+    ancestors.remove(&key);
+    result
 }
 
 fn expand_one_arg(
@@ -305,17 +541,7 @@ fn expand_one_arg(
             let rsp_path = Path::new(file_part);
             match fs::metadata(rsp_path) {
                 Ok(meta) if meta.is_file() => {
-                    let key = (meta.dev(), meta.ino());
-                    if !ancestors.insert(key) {
-                        return Err(CliError::ResponseFileCycle {
-                            path: rsp_path.to_path_buf(),
-                            dev: key.0,
-                            ino: key.1,
-                        });
-                    }
-                    let result = expand_response_file(rsp_path, ancestors, out);
-                    ancestors.remove(&key);
-                    return result;
+                    return expand_file_once(rsp_path, (meta.dev(), meta.ino()), ancestors, out);
                 }
                 Ok(_) => {
                     // Directory or special non-regular node: GNU `expandargv` leaves literal `@...`.
@@ -351,10 +577,7 @@ fn expand_response_file(
     })?;
     let remaining_budget = MAX_ARGS.saturating_sub(out.len());
     let tokens = tokenize_libiberty_buildargv(&content, remaining_budget)?;
-    for tok in tokens {
-        expand_one_arg(&tok, ancestors, out)?;
-    }
-    Ok(())
+    expand_arg_stream(&tokens, ancestors, out)
 }
 
 #[inline]
@@ -499,10 +722,31 @@ pub fn parse_cli_with_response_files(raw_args: &[String]) -> Result<ParsedComman
     parse_cli(&expanded)
 }
 
+/// Parse a full `argv`, including `argv[0]`: pick the [`DriverPersona`] from the program name,
+/// expand `@response` and options files, then parse. A `--driver-mode=` argument overrides the
+/// persona taken from the name.
+pub fn parse_argv(argv: &[String]) -> Result<ParsedCommand, CliError> {
+    let Some((argv0, rest)) = argv.split_first() else {
+        return Ok(ParsedCommand::default());
+    };
+    let expanded = expand_response_args(rest)?;
+    parse_cli_as(DriverPersona::from_argv0(argv0), &expanded)
+}
+
 /// Parse an already-expanded CLI argument slice (excluding `argv[0]`).
 pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
-    let mut cmd = ParsedCommand::default();
+    parse_cli_as(DriverPersona::GpuccNg, args)
+}
+
+/// Parse an already-expanded CLI argument slice (excluding `argv[0]`) for a given persona.
+pub fn parse_cli_as(persona: DriverPersona, args: &[String]) -> Result<ParsedCommand, CliError> {
+    let mut cmd = ParsedCommand {
+        persona,
+        ..ParsedCommand::default()
+    };
     let mut explicit_dash_e = false;
+    let mut saw_capital_v = false;
+    let mut unknown_flags: Vec<String> = Vec::new();
     let mut i = 0usize;
 
     let next_val = |idx: &mut usize, flag: &str| -> Result<String, CliError> {
@@ -575,10 +819,11 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
                 let parsed = parse_shorthand_cuda_arch(&sm_str)?;
                 cmd.gencode_specs.push(parsed);
             }
-            "-Xcompiler" | "--compiler-options" => {
-                let raw_x = next_val(&mut i, arg)?;
-                ingest_xcompiler_value(&mut cmd, &raw_x)?;
+            "--preprocess" => {
+                explicit_dash_e = true;
+                cmd.preprocess_only = true;
             }
+            "-V" => saw_capital_v = true,
             "--daemon" => cmd.daemon_mode = true,
             "--socket" => {
                 cmd.socket_path = Some(PathBuf::from(next_val(&mut i, "--socket")?));
@@ -649,7 +894,9 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
                     .push(DepTarget::QuotedMq(next_val(&mut i, "-MQ")?));
             }
             _ => {
-                if let Some(val) = arg.strip_prefix("--target=") {
+                if parse_standard_or_nvcc_flag(&mut cmd, args, &mut i)? {
+                    // Consumed, along with its value if it takes one.
+                } else if let Some(val) = arg.strip_prefix("--target=") {
                     cmd.target = TargetArch::parse_triple_or_arch(val).ok_or_else(|| {
                         CliError::UnsupportedTarget {
                             target: val.to_string(),
@@ -675,11 +922,6 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
                 {
                     let parsed = parse_shorthand_cuda_arch(sm_str)?;
                     cmd.gencode_specs.push(parsed);
-                } else if let Some(raw_x) = arg
-                    .strip_prefix("-Xcompiler=")
-                    .or_else(|| arg.strip_prefix("--compiler-options="))
-                {
-                    ingest_xcompiler_value(&mut cmd, raw_x)?;
                 } else if let Some(sock) = arg.strip_prefix("--socket=") {
                     cmd.socket_path = Some(PathBuf::from(sock));
                 } else if let Some(ms_str) = arg.strip_prefix("--window-ms=") {
@@ -733,6 +975,7 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
                     cmd.output = Some(PathBuf::from(rest));
                 } else if arg.starts_with('-') && arg.len() > 1 {
                     record_if_abi_flag(&mut cmd.codegen_abi_flags, arg);
+                    unknown_flags.push(arg.to_string());
                 } else {
                     cmd.inputs.push(PathBuf::from(arg));
                 }
@@ -741,7 +984,243 @@ pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
         i += 1;
     }
 
+    // `-V` prints the version for `nvcc` only, whichever side of `--driver-mode=` it was on.
+    if saw_capital_v {
+        if cmd.persona.is_nvcc() {
+            cmd.print_version = true;
+        } else {
+            unknown_flags.push("-V".to_string());
+        }
+    }
+    // NVCC forwards every option it does not know, wherever the forwarding flag appears.
+    if cmd.forward_unknown_to_host_compiler {
+        cmd.host_compiler_args.extend(unknown_flags.iter().cloned());
+    }
+    if cmd.forward_unknown_to_host_linker {
+        cmd.host_linker_args.extend(unknown_flags);
+    }
+
     Ok(cmd)
+}
+
+/// `-optf` / `--options-file`, shared by the expander and the parser.
+const OPTIONS_FILE_FLAGS: [&str; 2] = ["-optf", "--options-file"];
+
+/// Match `arg` against flags that take a value, written either `flag value` or `flag=value`.
+/// Returns `Some(None)` for the bare flag, whose value is the next argument, and
+/// `Some(Some(value))` for the `=` form.
+fn match_valued_flag<'a>(arg: &'a str, names: &[&str]) -> Option<Option<&'a str>> {
+    names.iter().find_map(|name| {
+        let rest = arg.strip_prefix(name)?;
+        if rest.is_empty() {
+            Some(None)
+        } else {
+            rest.strip_prefix('=').map(Some)
+        }
+    })
+}
+
+/// The value of a flag matched by [`match_valued_flag`]: the inline one, or the next argument.
+fn valued_flag_value(
+    args: &[String],
+    i: &mut usize,
+    inline: Option<&str>,
+) -> Result<String, CliError> {
+    if let Some(value) = inline {
+        return Ok(value.to_string());
+    }
+    let flag = &args[*i];
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| CliError::MissingFlagValue { flag: flag.clone() })
+}
+
+/// The `-X<tool>` option lists of `nvcc` and the tool each one feeds.
+#[derive(Copy, Clone)]
+enum ToolOptions {
+    HostCompiler,
+    HostLinker,
+    Ptxas,
+    Fatbin,
+    Cudafe,
+    Cicc,
+    Nvlink,
+}
+
+const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 7] = [
+    (&["-Xcompiler", "--compiler-options"], ToolOptions::HostCompiler),
+    (&["-Xlinker", "--linker-options"], ToolOptions::HostLinker),
+    (&["-Xptxas", "--ptxas-options"], ToolOptions::Ptxas),
+    (&["-Xfatbin", "--fatbin-options"], ToolOptions::Fatbin),
+    (&["-Xcudafe"], ToolOptions::Cudafe),
+    (&["-Xcicc"], ToolOptions::Cicc),
+    (&["-Xnvlink", "--nvlink-options"], ToolOptions::Nvlink),
+];
+
+/// Parse `args[*i]` if it is a language-standard flag or an `nvcc` flag, consuming the following
+/// argument as well when the flag takes its value from there. Returns `false` when the argument
+/// is something else.
+fn parse_standard_or_nvcc_flag(
+    cmd: &mut ParsedCommand,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, CliError> {
+    let arg = args[*i].as_str();
+
+    // Flags without a value.
+    match arg {
+        "-ansi" => {
+            cmd.ansi = true;
+            cmd.language_standard = None;
+            cmd.codegen_abi_flags.push("-ansi".to_string());
+        }
+        // NVCC documents `-dc` as `-rdc=true -c` and `-dw` as `-rdc=false -c`.
+        "-dc" | "--device-c" => set_device_compile(cmd, true),
+        "-dw" | "--device-w" => set_device_compile(cmd, false),
+        "-dlink" | "--device-link" => cmd.nvcc_phase = NvccPhase::DeviceLink,
+        "-fatbin" | "--fatbin" => cmd.nvcc_phase = NvccPhase::Fatbin,
+        "-ptx" | "--ptx" => cmd.nvcc_phase = NvccPhase::Ptx,
+        "-cubin" | "--cubin" => cmd.nvcc_phase = NvccPhase::Cubin,
+        // CMake writes these with a single dash (`-forward-unknown-to-host-compiler`).
+        "--forward-unknown-to-host-compiler" | "-forward-unknown-to-host-compiler" => {
+            cmd.forward_unknown_to_host_compiler = true;
+        }
+        "--forward-unknown-to-host-linker" | "-forward-unknown-to-host-linker" => {
+            cmd.forward_unknown_to_host_linker = true;
+        }
+        "--forward-unknown-opts" | "-forward-unknown-opts" => {
+            cmd.forward_unknown_to_host_compiler = true;
+            cmd.forward_unknown_to_host_linker = true;
+        }
+        "--version" => cmd.print_version = true,
+        "-v" | "--verbose" => cmd.verbose = true,
+        "--dryrun" | "-dryrun" => cmd.dry_run = true,
+        "--keep" | "-keep" | "--save-temps" | "-save-temps" => cmd.keep_intermediates = true,
+        "--compile" => cmd.compile_only = true,
+        _ => return parse_valued_standard_or_nvcc_flag(cmd, args, i),
+    }
+    Ok(true)
+}
+
+fn set_device_compile(cmd: &mut ParsedCommand, relocatable: bool) {
+    cmd.gpu_rdc = relocatable;
+    cmd.compile_only = true;
+    cmd.codegen_abi_flags.push(format!("-rdc={relocatable}"));
+}
+
+fn parse_valued_standard_or_nvcc_flag(
+    cmd: &mut ParsedCommand,
+    args: &[String],
+    i: &mut usize,
+) -> Result<bool, CliError> {
+    let arg = args[*i].as_str();
+
+    if let Some(inline) = match_valued_flag(arg, &["-std", "--std"]) {
+        let value = valued_flag_value(args, i, inline)?;
+        let standard = LanguageStandard::parse(&value)
+            .ok_or(CliError::UnsupportedLanguageStandard { value })?;
+        cmd.language_standard = Some(standard);
+        cmd.ansi = false;
+        // The canonical spelling, so `-std=c18` and `-std=iso9899:2017` share a wave with `c17`.
+        cmd.codegen_abi_flags.push(standard.canonical_flag());
+    } else if let Some(inline) = match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
+        let value = valued_flag_value(args, i, inline)?;
+        cmd.options_files.extend(
+            value
+                .split(',')
+                .filter(|file| !file.is_empty())
+                .map(PathBuf::from),
+        );
+    } else if let Some(inline) = match_valued_flag(arg, &["-ccbin", "--compiler-bindir"]) {
+        cmd.host_compiler_bindir = Some(PathBuf::from(valued_flag_value(args, i, inline)?));
+    } else if let Some((inline, tool)) = TOOL_OPTION_FLAGS
+        .iter()
+        .find_map(|(names, tool)| Some((match_valued_flag(arg, names)?, *tool)))
+    {
+        let value = valued_flag_value(args, i, inline)?;
+        match tool {
+            ToolOptions::HostCompiler => ingest_xcompiler_value(cmd, &value)?,
+            ToolOptions::HostLinker => cmd.host_linker_args.extend(split_xcompiler_tokens(&value)?),
+            ToolOptions::Ptxas => cmd.ptxas_args.extend(split_xcompiler_tokens(&value)?),
+            ToolOptions::Fatbin => cmd.fatbin_args.extend(split_xcompiler_tokens(&value)?),
+            ToolOptions::Cudafe => cmd.cudafe_args.extend(split_xcompiler_tokens(&value)?),
+            ToolOptions::Cicc => cmd.cicc_args.extend(split_xcompiler_tokens(&value)?),
+            ToolOptions::Nvlink => cmd.nvlink_args.extend(split_xcompiler_tokens(&value)?),
+        }
+    } else if let Some(inline) = match_valued_flag(arg, &["--keep-dir", "-keep-dir"]) {
+        cmd.keep_dir = Some(PathBuf::from(valued_flag_value(args, i, inline)?));
+    } else if let Some(inline) = match_valued_flag(arg, &["--threads"]) {
+        let value = valued_flag_value(args, i, inline)?;
+        cmd.threads = Some(parse_thread_count("--threads", &value)?);
+    } else if arg == "-t" && args.get(*i + 1).is_some_and(|next| is_all_digits(next)) {
+        // `-t <n>` is nvcc's `--threads`. A `-t` not followed by a number is left alone.
+        *i += 1;
+        cmd.threads = Some(parse_thread_count("-t", &args[*i])?);
+    } else if let Some(value) = arg.strip_prefix("--driver-mode=") {
+        cmd.persona =
+            DriverPersona::from_driver_mode(value).ok_or_else(|| CliError::UnsupportedDriverMode {
+                value: value.to_string(),
+            })?;
+    } else if let Some(inline) = match_valued_flag(arg, &["--output-file"]) {
+        cmd.output = Some(PathBuf::from(valued_flag_value(args, i, inline)?));
+    } else if let Some(inline) = match_valued_flag(arg, &["--include-path"]) {
+        for dir in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
+            cmd.include_dirs.push(IncludeDir {
+                tier: IncludeTier::Include,
+                path: PathBuf::from(dir),
+            });
+        }
+    } else if let Some(inline) = match_valued_flag(arg, &["--system-include"]) {
+        for dir in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
+            cmd.include_dirs.push(IncludeDir {
+                tier: IncludeTier::Isystem,
+                path: PathBuf::from(dir),
+            });
+        }
+    } else if let Some(inline) = match_valued_flag(arg, &["--define-macro"]) {
+        for spec in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
+            push_define_directive(cmd, &spec);
+        }
+    } else if let Some(inline) = match_valued_flag(arg, &["--undefine-macro"]) {
+        for name in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
+            push_undef_directive(cmd, &name);
+        }
+    } else if let Some(attached) = arg.strip_prefix("-x") {
+        // `-x <language>` or `-x<language>`. `-x none` goes back to choosing by extension.
+        let language = if attached.is_empty() {
+            valued_flag_value(args, i, None)?
+        } else {
+            attached.to_string()
+        };
+        cmd.codegen_abi_flags.push(format!("-x{language}"));
+        cmd.explicit_language = (language != "none").then_some(language);
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Split the `<value>,...` list of an nvcc long option on commas.
+fn split_nvcc_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .filter(|item| !item.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn is_all_digits(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_thread_count(flag: &str, value: &str) -> Result<u32, CliError> {
+    value
+        .parse::<u32>()
+        .map_err(|_| CliError::InvalidNumericFlag {
+            flag: flag.to_string(),
+            value: value.to_string(),
+        })
 }
 
 fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, CliError> {
