@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process;
 
 use gpucc_ld::{
-    link_file_specs, resolve_library_in_dirs, IcfMode, LinkerConfig, OutputKind,
+    link_cli_file_specs, push_exclude_libs, resolve_library_in_dirs, BuildIdStyle, CliFileSpec,
+    IcfMode, LinkerConfig, OutputKind, SymbolicMode,
 };
 
 fn print_usage() {
@@ -21,6 +22,16 @@ fn print_usage() {
          \x20 -L <dir>, -l<lib>         Search lib<lib>.so then lib<lib>.a (or lib<lib>.a under -static)\n\
          \x20 --as-needed               Emit DT_NEEDED only for .so libraries resolving live symbols\n\
          \x20 --no-as-needed            Always emit DT_NEEDED for linked .so libraries\n\
+         \x20 --whole-archive           Eagerly include all object members from subsequent .a archives\n\
+         \x20 --no-whole-archive        Restore demand-driven .a archive member extraction\n\
+         \x20 --start-group, -(         Begin positional archive group (resolved to fixed point)\n\
+         \x20 --end-group, -)           End positional archive group\n\
+         \x20 --exclude-libs <libs>     Demote STV_DEFAULT definitions from matching .a archives (or ALL) to STV_HIDDEN\n\
+         \x20 -E, --export-dynamic      Export all defined global/weak symbols of an executable into .dynsym\n\
+         \x20 -Bsymbolic                In -shared, bind defined symbols locally and emit DT_SYMBOLIC / DF_SYMBOLIC\n\
+         \x20 -Bsymbolic-functions      In -shared, bind defined STT_FUNC symbols locally\n\
+         \x20 --eh-frame-hdr            Construct binary-search .eh_frame_hdr and emit PT_GNU_EH_FRAME\n\
+         \x20 --build-id[=STYLE]        Emit .note.gnu.build-id + PT_NOTE (none, fast, md5, sha1, uuid, 0xHEX)\n\
          \x20 -rpath <dir>, -rpath=<d>  Append runtime library search path (DT_RUNPATH)\n\
          \x20 -soname <name>            Set shared library DT_SONAME\n\
          \x20 --dynamic-linker <path>   Set ELF PT_INTERP dynamic linker path\n\
@@ -98,13 +109,15 @@ fn run() -> Result<(), String> {
 
     let mut config = LinkerConfig::default();
     let mut out_path: Option<PathBuf> = None;
-    let mut inputs: Vec<(PathBuf, Option<bool>)> = Vec::new();
+    let mut inputs: Vec<CliFileSpec> = Vec::new();
     let mut print_stats = false;
 
     let mut static_flag_forced = false;
     let mut allow_shared_lib_search = true;
     let mut cur_as_needed: Option<bool> = None;
-    let mut state_stack: Vec<(Option<bool>, bool)> = Vec::new();
+    let mut cur_whole_archive = false;
+    let mut group_depth: usize = 0;
+    let mut state_stack: Vec<(Option<bool>, bool, bool)> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -154,13 +167,60 @@ fn run() -> Result<(), String> {
             "--no-as-needed" => {
                 cur_as_needed = Some(false);
             }
+            "--whole-archive" | "-whole-archive" => {
+                cur_whole_archive = true;
+            }
+            "--no-whole-archive" | "-no-whole-archive" => {
+                cur_whole_archive = false;
+            }
+            "--start-group" | "-start-group" | "-(" => {
+                group_depth += 1;
+            }
+            "--end-group" | "-end-group" | "-)" => {
+                if group_depth == 0 {
+                    return Err(format!("unmatched '{arg}' without preceding --start-group / -("));
+                }
+                group_depth -= 1;
+            }
+            "--exclude-libs" | "-exclude-libs" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires a library list"));
+                }
+                push_exclude_libs(&mut config.exclude_libs, &args[i]);
+            }
+            "-E" | "--export-dynamic" | "-export-dynamic" | "-rdynamic" => {
+                config.export_dynamic = true;
+            }
+            "--no-export-dynamic" | "-no-export-dynamic" => {
+                config.export_dynamic = false;
+            }
+            "-Bsymbolic" | "--Bsymbolic" => {
+                config.symbolic = SymbolicMode::All;
+            }
+            "-Bsymbolic-functions" | "--Bsymbolic-functions" => {
+                config.symbolic = SymbolicMode::Functions;
+            }
+            "-Bno-symbolic" | "--no-Bsymbolic" => {
+                config.symbolic = SymbolicMode::None;
+            }
+            "--eh-frame-hdr" | "-eh-frame-hdr" => {
+                config.eh_frame_hdr = true;
+            }
+            "--no-eh-frame-hdr" => {
+                config.eh_frame_hdr = false;
+            }
+            "--build-id" | "-build-id" => {
+                config.build_id = BuildIdStyle::Sha1;
+            }
             "--push-state" => {
-                state_stack.push((cur_as_needed, allow_shared_lib_search));
+                state_stack.push((cur_as_needed, allow_shared_lib_search, cur_whole_archive));
             }
             "--pop-state" => {
-                if let Some((saved_an, saved_sh)) = state_stack.pop() {
+                if let Some((saved_an, saved_sh, saved_wa)) = state_stack.pop() {
                     cur_as_needed = saved_an;
                     allow_shared_lib_search = saved_sh;
+                    cur_whole_archive = saved_wa;
                 }
             }
             "-rpath" | "--rpath" => {
@@ -253,8 +313,6 @@ fn run() -> Result<(), String> {
             "-nostdlib"
             | "-EL"
             | "-X"
-            | "--eh-frame-hdr"
-            | "--build-id"
             | "--fix-cortex-a53-843419"
             | "--allow-shlib-undefined" => {}
             _ if arg.starts_with("-o") => {
@@ -301,9 +359,19 @@ fn run() -> Result<(), String> {
                 apply_symbol_file_option(&mut config, opt, path)?;
             }
             _ if arg.starts_with("-z") => apply_z_keyword(&mut config, &arg[2..]),
-            _ if arg.starts_with("--hash-style=")
-                || arg.starts_with("--build-id=")
-                || arg.starts_with("-m") => {}
+            _ if arg.starts_with("--exclude-libs=") => {
+                push_exclude_libs(&mut config.exclude_libs, &arg["--exclude-libs=".len()..]);
+            }
+            _ if arg.starts_with("-exclude-libs=") => {
+                push_exclude_libs(&mut config.exclude_libs, &arg["-exclude-libs=".len()..]);
+            }
+            _ if arg.starts_with("--build-id=") => {
+                config.build_id = BuildIdStyle::parse(&arg["--build-id=".len()..])?;
+            }
+            _ if arg.starts_with("-build-id=") => {
+                config.build_id = BuildIdStyle::parse(&arg["-build-id=".len()..])?;
+            }
+            _ if arg.starts_with("--hash-style=") || arg.starts_with("-m") => {}
             _ if arg.starts_with("-L") => {
                 config.search_dirs.push(PathBuf::from(&arg[2..]));
             }
@@ -323,24 +391,35 @@ fn run() -> Result<(), String> {
                     allow_shared_lib_search && !static_flag_forced,
                 )
                 .map_err(|e| e.to_string())?;
-                inputs.push((resolved, cur_as_needed));
+                inputs.push(CliFileSpec {
+                    path: resolved,
+                    as_needed: cur_as_needed,
+                    whole_archive: cur_whole_archive,
+                });
             }
             _ if arg.starts_with('-') => {
                 return Err(format!("unrecognized option '{arg}'"));
             }
             _ => {
-                inputs.push((PathBuf::from(arg), cur_as_needed));
+                inputs.push(CliFileSpec {
+                    path: PathBuf::from(arg),
+                    as_needed: cur_as_needed,
+                    whole_archive: cur_whole_archive,
+                });
             }
         }
         i += 1;
     }
 
+    if group_depth != 0 {
+        return Err("unclosed --start-group / -( without matching --end-group / -)".to_string());
+    }
     if inputs.is_empty() {
         return Err("no input object, archive, or shared library files specified".to_string());
     }
     let out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
 
-    let stats = link_file_specs(&inputs, &out, &config, !static_flag_forced)
+    let stats = link_cli_file_specs(&inputs, &out, &config, !static_flag_forced)
         .map_err(|e| e.to_string())?;
     if print_stats {
         eprintln!(

@@ -28,6 +28,9 @@ dependencies = [
 [[package]]
 name = "gpucc-ld"
 version = "0.1.0"
+dependencies = [
+ "gpucc-ehframe",
+]
 
 [[package]]
 name = "gpucc-ng"

@@ -6,7 +6,7 @@
 //! multiple `//` extended filename tables as emitted by `gpucc --emit-archive`, and fallback
 //! parallel ELF `.symtab` indexing for symbol-table-less archives).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -60,11 +60,12 @@ impl MappedInput {
     }
 }
 
-/// Input accompanied by an optional positional `--as-needed` / `--no-as-needed` override.
+/// Input accompanied by optional positional `--as-needed` and `--whole-archive` overrides.
 #[derive(Debug, Clone)]
 pub struct InputSpec {
     pub input: MappedInput,
     pub as_needed: Option<bool>,
+    pub whole_archive: bool,
 }
 
 /// Options controlling linker script resolution, `-L` paths, and shared library ingestion.
@@ -263,11 +264,16 @@ pub struct ColumnarStore {
     pub syms: InputSymbolTable,
     pub relocs: InputRelocTable,
     pub comdat_groups: Vec<ComdatGroup>,
+    /// Archive path / display names indexed by `archive_id` (used by `--exclude-libs`).
+    pub archive_names: Vec<String>,
     pub archive_members: Vec<ArchiveMemberSlot>,
     pub archive_lookup: HashMap<(u32, u32), usize>,
     pub lazy_archive_syms: Vec<LazyArchiveCandidate>,
     pub shared_libs: Vec<SharedLibRecord>,
     pub shared_syms: Vec<SharedSymCandidate>,
+    /// Names of all symbols exported or referenced (`SHN_UNDEF`) by ingested `.so` libraries,
+    /// used in dynamic executables (without `--export-dynamic`) to export interposing/callback symbols.
+    pub dso_sym_names: HashSet<String>,
     pub extern_syms: Vec<String>,
     /// Explicit versions of defined non-local input symbols, keyed by symbol ID.
     pub sym_versions: HashMap<u32, ObjSymVersion>,
@@ -388,6 +394,7 @@ pub fn ingest_mapped_inputs(inputs: &[MappedInput]) -> Result<ColumnarStore, Lin
         .map(|input| InputSpec {
             input,
             as_needed: None,
+            whole_archive: false,
         })
         .collect();
     ingest_input_specs(&specs, &IngestOptions::default())
@@ -398,19 +405,21 @@ const MAX_LINKER_SCRIPT_DEPTH: usize = 8;
 fn expand_inputs_with_scripts(
     specs: &[InputSpec],
     opts: &IngestOptions,
-) -> Result<(Vec<(MappedInput, bool)>, Vec<String>), LinkError> {
-    let mut flat: Vec<(MappedInput, bool)> = Vec::with_capacity(specs.len());
+) -> Result<(Vec<(MappedInput, bool, bool)>, Vec<String>), LinkError> {
+    let mut flat: Vec<(MappedInput, bool, bool)> = Vec::with_capacity(specs.len());
     let mut extern_syms: Vec<String> = Vec::new();
     let mut cur_search_dirs = opts.search_dirs.clone();
 
+    #[allow(clippy::too_many_arguments)]
     fn visit_one(
         inp: MappedInput,
         eff_as_needed: bool,
+        whole_archive: bool,
         depth: usize,
         search_dirs: &mut Vec<PathBuf>,
         sysroot: Option<&Path>,
         allow_shared: bool,
-        flat: &mut Vec<(MappedInput, bool)>,
+        flat: &mut Vec<(MappedInput, bool, bool)>,
         extern_syms: &mut Vec<String>,
     ) -> Result<(), LinkError> {
         let slice = inp.bytes.as_slice();
@@ -436,6 +445,7 @@ fn expand_inputs_with_scripts(
                 visit_one(
                     child,
                     item.as_needed,
+                    whole_archive,
                     depth + 1,
                     search_dirs,
                     sysroot,
@@ -445,7 +455,7 @@ fn expand_inputs_with_scripts(
                 )?;
             }
         } else {
-            flat.push((inp, eff_as_needed));
+            flat.push((inp, eff_as_needed, whole_archive));
         }
         Ok(())
     }
@@ -455,6 +465,7 @@ fn expand_inputs_with_scripts(
         visit_one(
             spec.input.clone(),
             eff_as_needed,
+            spec.whole_archive,
             0,
             &mut cur_search_dirs,
             opts.sysroot.as_deref(),
@@ -481,7 +492,8 @@ pub fn ingest_input_specs(
     }
 
     let mut objs = InputObjTable::default();
-    let mut direct_jobs: Vec<(u32, String, Arc<MappedBytes>)> = Vec::new();
+    let mut direct_jobs: Vec<(u32, String, Arc<MappedBytes>, Option<Range<usize>>)> = Vec::new();
+    let mut archive_names: Vec<String> = Vec::new();
     let mut archive_members: Vec<ArchiveMemberSlot> = Vec::new();
     let mut archive_lookup: HashMap<(u32, u32), usize> = HashMap::new();
     let mut lazy_archive_syms: Vec<LazyArchiveCandidate> = Vec::new();
@@ -490,61 +502,87 @@ pub fn ingest_input_specs(
     let mut next_dso_id: u32 = 0;
 
     // 1. Deterministically assign global `cli_order`, `obj_id`, and `dso_id`s in link-line order.
-    for (cli_idx, (input, eff_as_needed)) in expanded_inputs.into_iter().enumerate() {
+    for (cli_idx, (input, eff_as_needed, whole_archive)) in expanded_inputs.into_iter().enumerate()
+    {
         let cli_order = cli_idx as u32;
         let input_slice: &[u8] = input.bytes.as_slice();
         if input_slice.starts_with(GNU_AR_MAGIC) {
             let archive_id = next_archive_id;
             next_archive_id += 1;
+            archive_names.push(input.name.clone());
             let parsed_ar = parse_gnu_archive(&input.name, archive_id, input_slice)?;
-            let mut offset_to_member: HashMap<u64, (u32, u32)> = HashMap::new();
-            let first_slot_idx = archive_members.len();
 
-            for (m_idx, mem) in parsed_ar.members.into_iter().enumerate() {
-                let member_id = m_idx as u32;
-                let obj_id = objs.len() as u32;
-                let display_name = format!("{}({})", input.name, mem.name);
-                objs.name.push(display_name.clone());
-                objs.arch.push(None);
-                objs.sec_range.push((0, 0));
-                objs.sym_range.push((0, 0));
-                objs.active.push(false);
-                objs.parsed.push(false);
-                objs.archive_ref.push(Some((archive_id, member_id)));
-
-                offset_to_member.insert(mem.header_offset, (member_id, obj_id));
-                let slot_idx = archive_members.len();
-                archive_lookup.insert((archive_id, member_id), slot_idx);
-                archive_members.push(ArchiveMemberSlot {
-                    obj_id,
-                    archive_id,
-                    member_id,
-                    display_name,
-                    backing: Arc::clone(&input.bytes),
-                    byte_range: mem.byte_range,
-                });
-            }
-
-            if parsed_ar.has_symtab {
-                for (sym_name, hdr_off) in parsed_ar.sym_entries {
-                    if let Some(&(member_id, obj_id)) = offset_to_member.get(&hdr_off) {
-                        for name in lazy_candidate_names(&sym_name) {
-                            lazy_archive_syms.push(LazyArchiveCandidate {
-                                name_hash_128: hash128_bytes(name.as_bytes()),
-                                name,
-                                archive_id,
-                                member_id,
-                                obj_id,
-                                cli_order,
-                            });
-                        }
-                    }
+            if whole_archive {
+                // `--whole-archive`: eagerly include and parse ALL archive object members in parallel,
+                // while retaining `archive_ref` so `--exclude-libs` still identifies their origin `.a`!
+                for (m_idx, mem) in parsed_ar.members.into_iter().enumerate() {
+                    let member_id = m_idx as u32;
+                    let obj_id = objs.len() as u32;
+                    let display_name = format!("{}({})", input.name, mem.name);
+                    objs.name.push(display_name.clone());
+                    objs.arch.push(None);
+                    objs.sec_range.push((0, 0));
+                    objs.sym_range.push((0, 0));
+                    objs.active.push(true);
+                    objs.parsed.push(false);
+                    objs.archive_ref.push(Some((archive_id, member_id)));
+                    direct_jobs.push((
+                        obj_id,
+                        display_name,
+                        Arc::clone(&input.bytes),
+                        Some(mem.byte_range),
+                    ));
                 }
             } else {
-                // Compatible with `gpucc --emit-archive`: scan ELF `.symtab` across archive members in parallel!
-                let slice = &archive_members[first_slot_idx..];
-                let scanned = scan_archive_syms_parallel(slice, cli_order)?;
-                lazy_archive_syms.extend(scanned);
+                let mut offset_to_member: HashMap<u64, (u32, u32)> = HashMap::new();
+                let first_slot_idx = archive_members.len();
+
+                for (m_idx, mem) in parsed_ar.members.into_iter().enumerate() {
+                    let member_id = m_idx as u32;
+                    let obj_id = objs.len() as u32;
+                    let display_name = format!("{}({})", input.name, mem.name);
+                    objs.name.push(display_name.clone());
+                    objs.arch.push(None);
+                    objs.sec_range.push((0, 0));
+                    objs.sym_range.push((0, 0));
+                    objs.active.push(false);
+                    objs.parsed.push(false);
+                    objs.archive_ref.push(Some((archive_id, member_id)));
+
+                    offset_to_member.insert(mem.header_offset, (member_id, obj_id));
+                    let slot_idx = archive_members.len();
+                    archive_lookup.insert((archive_id, member_id), slot_idx);
+                    archive_members.push(ArchiveMemberSlot {
+                        obj_id,
+                        archive_id,
+                        member_id,
+                        display_name,
+                        backing: Arc::clone(&input.bytes),
+                        byte_range: mem.byte_range,
+                    });
+                }
+
+                if parsed_ar.has_symtab {
+                    for (sym_name, hdr_off) in parsed_ar.sym_entries {
+                        if let Some(&(member_id, obj_id)) = offset_to_member.get(&hdr_off) {
+                            for name in lazy_candidate_names(&sym_name) {
+                                lazy_archive_syms.push(LazyArchiveCandidate {
+                                    name_hash_128: hash128_bytes(name.as_bytes()),
+                                    name,
+                                    archive_id,
+                                    member_id,
+                                    obj_id,
+                                    cli_order,
+                                });
+                            }
+                        }
+                    }
+                } else {
+                    // Compatible with `gpucc --emit-archive`: scan ELF `.symtab` across archive members in parallel!
+                    let slice = &archive_members[first_slot_idx..];
+                    let scanned = scan_archive_syms_parallel(slice, cli_order)?;
+                    lazy_archive_syms.extend(scanned);
+                }
             }
         } else if input_slice.len() >= ELF64_EHDR_SIZE
             && input_slice.starts_with(&ELFMAG)
@@ -574,7 +612,7 @@ pub fn ingest_input_specs(
             objs.active.push(true);
             objs.parsed.push(false);
             objs.archive_ref.push(None);
-            direct_jobs.push((obj_id, input.name.clone(), Arc::clone(&input.bytes)));
+            direct_jobs.push((obj_id, input.name.clone(), Arc::clone(&input.bytes), None));
         }
     }
 
@@ -585,19 +623,27 @@ pub fn ingest_input_specs(
         syms: InputSymbolTable::default(),
         relocs: InputRelocTable::default(),
         comdat_groups: Vec::new(),
+        archive_names,
         archive_members,
         archive_lookup,
         lazy_archive_syms,
         shared_libs: Vec::new(),
         shared_syms: Vec::new(),
+        dso_sym_names: HashSet::new(),
         extern_syms,
         sym_versions: HashMap::new(),
     };
 
-    // 2. Parse all direct `.o` objects in parallel across worker threads.
+    // 2. Parse all direct `.o` objects (and `--whole-archive` members) in parallel across worker threads.
     let direct_slices: Vec<(u32, String, &[u8])> = direct_jobs
         .iter()
-        .map(|(oid, nm, b)| (*oid, nm.clone(), b.as_slice()))
+        .map(|(oid, nm, b, range)| {
+            let slice = match range {
+                Some(r) => &b.as_slice()[r.clone()],
+                None => b.as_slice(),
+            };
+            (*oid, nm.clone(), slice)
+        })
         .collect();
     let parsed_direct = parse_objects_parallel(&direct_slices)?;
     store.append_parsed_objects(parsed_direct)?;
@@ -625,7 +671,13 @@ pub fn ingest_input_specs(
             as_needed: dso.as_needed,
             version_names: dso.version_names,
         });
+        for undef in dso.undefined_syms {
+            store.dso_sym_names.insert(undef);
+        }
         for exp in dso.exports {
+            if !exp.is_qualified {
+                store.dso_sym_names.insert(exp.name.clone());
+            }
             store.shared_syms.push(SharedSymCandidate {
                 name: exp.name,
                 name_hash_128: exp.name_hash_128,

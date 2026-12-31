@@ -294,6 +294,22 @@ pub fn emit_executable(
         ph_off += ELF64_PHDR_SIZE;
     }
 
+    for note in &layout.note_segments {
+        write_phdr(
+            &mut out_buf,
+            ph_off,
+            PT_NOTE,
+            PF_R,
+            note.file_offset,
+            note.vaddr,
+            note.vaddr,
+            note.size,
+            note.size,
+            note.align,
+        );
+        ph_off += ELF64_PHDR_SIZE;
+    }
+
     if let Some(ref tls) = layout.tls_segment {
         write_phdr(
             &mut out_buf,
@@ -306,6 +322,22 @@ pub fn emit_executable(
             tls.filesz,
             tls.memsz,
             tls.align,
+        );
+        ph_off += ELF64_PHDR_SIZE;
+    }
+
+    if let Some((eh_foff, eh_vma, eh_sz)) = layout.eh_frame_hdr_bounds {
+        write_phdr(
+            &mut out_buf,
+            ph_off,
+            PT_GNU_EH_FRAME,
+            PF_R,
+            eh_foff,
+            eh_vma,
+            eh_vma,
+            eh_sz,
+            eh_sz,
+            4,
         );
         ph_off += ELF64_PHDR_SIZE;
     }
@@ -465,6 +497,13 @@ pub fn emit_executable(
         1,
         0,
     );
+
+    // 6. Finalize deterministic `.note.gnu.build-id` content digest over the complete output image.
+    if let Some(note_foff) = layout.build_id_file_offset {
+        layout
+            .build_id
+            .fill_image_build_id(&mut out_buf, note_foff as usize);
+    }
 
     Ok(out_buf)
 }
@@ -939,6 +978,18 @@ fn scatter_one_chunk(
     match pc.payload {
         ChunkPayload::Interp => {
             dst.copy_from_slice(&layout.dyn_plan.interp_bytes);
+            Ok(())
+        }
+        ChunkPayload::BuildIdNote => {
+            layout.build_id.write_placeholder(dst);
+            Ok(())
+        }
+        ChunkPayload::EhFrameHdr => {
+            dst.copy_from_slice(&layout.eh_frame_hdr_bytes);
+            Ok(())
+        }
+        ChunkPayload::EhFrame => {
+            dst.copy_from_slice(&layout.eh_frame_bytes);
             Ok(())
         }
         ChunkPayload::GnuHash => {

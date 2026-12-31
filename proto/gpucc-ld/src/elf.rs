@@ -105,6 +105,9 @@ pub const PF_X: u32 = 0x1;
 pub const PF_W: u32 = 0x2;
 pub const PF_R: u32 = 0x4;
 
+// ELF Note Types (`n_type` for owner `"GNU\0"`)
+pub const NT_GNU_BUILD_ID: u32 = 3;
+
 // Dynamic Section Tags (d_tag) & Flags
 pub const DT_NULL: u64 = 0;
 pub const DT_NEEDED: u64 = 1;
@@ -121,6 +124,7 @@ pub const DT_INIT: u64 = 12;
 pub const DT_FINI: u64 = 13;
 pub const DT_SONAME: u64 = 14;
 pub const DT_RPATH: u64 = 15;
+pub const DT_SYMBOLIC: u64 = 16;
 pub const DT_PLTREL: u64 = 20;
 pub const DT_DEBUG: u64 = 21;
 pub const DT_JMPREL: u64 = 23;
@@ -140,6 +144,7 @@ pub const DT_VERDEFNUM: u64 = 0x6fff_fffd;
 pub const DT_VERNEED: u64 = 0x6fff_fffe;
 pub const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
 
+pub const DF_SYMBOLIC: u64 = 0x2;
 pub const DF_BIND_NOW: u64 = 0x8;
 pub const DF_STATIC_TLS: u64 = 0x10;
 pub const DF_1_NOW: u64 = 0x0000_0001;
@@ -265,6 +270,21 @@ impl Arch {
             Arch::AArch64 => "/lib/ld-linux-aarch64.so.1",
         }
     }
+}
+
+// ============================================================
+// `-Bsymbolic` / `-Bsymbolic-functions` Mode
+// ============================================================
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SymbolicMode {
+    #[default]
+    None,
+    /// `-Bsymbolic-functions`: bind references to defined default-visibility `STT_FUNC` symbols
+    /// locally inside `-shared` outputs instead of routing through PLT / symbolic GOT relocations.
+    Functions,
+    /// `-Bsymbolic`: bind references to all defined default-visibility symbols locally inside
+    /// `-shared` outputs and emit `DT_SYMBOLIC` / `DF_SYMBOLIC`.
+    All,
 }
 
 // ============================================================

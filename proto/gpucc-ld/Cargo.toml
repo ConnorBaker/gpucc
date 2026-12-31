@@ -6,3 +6,4 @@ description = "Data-parallel algebraic ELF64 static linker prototype for gpucc (
 license = "MIT"
 
 [dependencies]
+gpucc-ehframe = { path = "../gpucc-ehframe" }

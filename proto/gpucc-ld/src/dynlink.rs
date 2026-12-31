@@ -544,6 +544,8 @@ pub struct ParsedSharedObject {
     pub arch: Arch,
     pub as_needed: bool,
     pub exports: Vec<SharedExportSym>,
+    /// Undefined global/weak symbol names (`SHN_UNDEF`) appearing in the DSO's `.dynsym`.
+    pub undefined_syms: Vec<String>,
     /// Names of the version definitions (`.gnu.version_d`) the exports refer to.
     pub version_names: Vec<String>,
 }
@@ -766,6 +768,7 @@ pub fn parse_elf64_shared_object(
     }
 
     let mut exports = Vec::new();
+    let mut undefined_syms = Vec::new();
     if let Some(sym_bytes) = dynsym_slice {
         let n_syms = sym_bytes.len() / ELF64_SYM_SIZE;
         for s_idx in 1..n_syms {
@@ -796,10 +799,14 @@ pub fn parse_elf64_shared_object(
             let st_type = st_info & 0xf;
             let vis = st_other & 0x3;
 
-            if st_shndx == SHN_UNDEF || st_name == 0 {
+            if st_name == 0 || !matches!(st_bind, STB_GLOBAL | STB_WEAK) {
                 continue;
             }
-            if !matches!(st_bind, STB_GLOBAL | STB_WEAK) {
+            if st_shndx == SHN_UNDEF {
+                let name = read_cstr(eff_dynstr, st_name)?;
+                if !name.is_empty() {
+                    undefined_syms.push(name.to_string());
+                }
                 continue;
             }
             if matches!(vis, STV_HIDDEN | STV_INTERNAL) {
@@ -848,6 +855,7 @@ pub fn parse_elf64_shared_object(
         arch,
         as_needed,
         exports,
+        undefined_syms,
         version_names,
     })
 }
