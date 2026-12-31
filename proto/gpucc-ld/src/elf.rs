@@ -83,6 +83,7 @@ pub const STT_SECTION: u8 = 3;
 pub const STT_FILE: u8 = 4;
 pub const STT_COMMON: u8 = 5;
 pub const STT_TLS: u8 = 6;
+pub const STT_GNU_IFUNC: u8 = 10;
 
 // Symbol Visibility (ELF64_ST_VISIBILITY = st_other & 0x3)
 pub const STV_DEFAULT: u8 = 0;
@@ -332,6 +333,25 @@ pub enum LinkError {
         object: String,
         section: String,
     },
+    /// A load-time dynamic relocation (`RELATIVE`, `ABS64`/`64`, ...) would have to patch a
+    /// read-only (`!SHF_WRITE`) section, which `ld.so` can only do by faulting (`SIGSEGV`).
+    ReadOnlyDynReloc {
+        object: String,
+        section: String,
+        offset: u64,
+        r_type: u32,
+        symbol: String,
+    },
+    /// A non-PIC direct (non-GOT, non-PLT) relocation references a shared-library symbol in a way
+    /// that neither a `COPY` relocation nor a canonical PLT entry can satisfy.
+    NonPicSharedRef {
+        object: String,
+        section: String,
+        offset: u64,
+        r_type: u32,
+        symbol: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for LinkError {
@@ -388,6 +408,29 @@ impl fmt::Display for LinkError {
             LinkError::UnsupportedTls { object, section } => write!(
                 f,
                 "unsupported thread-local storage (SHF_TLS / STT_TLS) in {object}({section})"
+            ),
+            LinkError::ReadOnlyDynReloc {
+                object,
+                section,
+                offset,
+                r_type,
+                symbol,
+            } => write!(
+                f,
+                "can't create dynamic relocation (type {r_type}) against symbol '{symbol}' in \
+                 read-only section {object}({section}+0x{offset:x}); recompile with -fPIC"
+            ),
+            LinkError::NonPicSharedRef {
+                object,
+                section,
+                offset,
+                r_type,
+                symbol,
+                detail,
+            } => write!(
+                f,
+                "relocation type {r_type} in {object}({section}+0x{offset:x}) cannot reference \
+                 shared-library symbol '{symbol}': {detail}; recompile with -fPIC"
             ),
         }
     }

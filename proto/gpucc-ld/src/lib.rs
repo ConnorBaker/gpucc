@@ -64,6 +64,9 @@ pub struct LinkerConfig {
     pub sysroot: Option<PathBuf>,
     pub veneer_range_bytes: u64,
     pub fatbin_after_bss: bool,
+    /// `-z now`: bind every PLT import at load time (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`)
+    /// and keep `.got.plt` inside `PT_GNU_RELRO`. Default (`-z lazy`): `false`.
+    pub bind_now: bool,
 }
 
 impl Default for LinkerConfig {
@@ -83,6 +86,7 @@ impl Default for LinkerConfig {
             sysroot: None,
             veneer_range_bytes: DEFAULT_VENEER_RANGE_BYTES,
             fatbin_after_bss: false,
+            bind_now: false,
         }
     }
 }
@@ -179,6 +183,7 @@ pub fn link_input_specs(
         &merged_strings,
         &config.entry_symbol,
         config.icf,
+        eff_output_kind,
     );
     let t3 = Instant::now();
 
@@ -191,6 +196,7 @@ pub fn link_input_specs(
         dynamic_linker: config.dynamic_linker.clone(),
         veneer_range_bytes: config.veneer_range_bytes,
         fatbin_after_bss: config.fatbin_after_bss,
+        bind_now: config.bind_now,
     };
     let layout = layout::build_layout(
         &store,

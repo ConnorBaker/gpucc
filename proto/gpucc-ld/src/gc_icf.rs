@@ -851,6 +851,7 @@ pub fn run_merkle_icf(
     merged_strings: &MergedStringPool,
     entry_symbol: &str,
     icf_mode: IcfMode,
+    output_kind: OutputKind,
 ) -> IcfResult {
     let n_secs = store.secs.len();
     let mut canonical_sec: Vec<u32> = (0..n_secs as u32).collect();
@@ -1031,6 +1032,20 @@ pub fn run_merkle_icf(
                 let sname = store.syms.name[sym_id].as_str();
                 if let Some(&g_idx) = global_syms.by_name.get(sname) {
                     match global_syms.entries[g_idx].resolution {
+                        // In a `-shared` library a default-visibility global may be interposed
+                        // at run time by another module's definition, so a reference to it means
+                        // "whatever `ld.so` binds this NAME to", never "these bytes". Key it by
+                        // symbol identity: two sections referencing distinct preemptible symbols
+                        // must never fold, even when the symbols' own definitions are identical.
+                        SymResolution::StrongDef(def) | SymResolution::WeakDef(def)
+                            if output_kind == OutputKind::SharedLib
+                                && (def.st_other & 0x3) == STV_DEFAULT =>
+                        {
+                            NormRelocTarget::Unresolved {
+                                gsym_idx: g_idx as u32,
+                                addend: r_addend,
+                            }
+                        }
                         SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                             if let Some(tsec) = def.sec_id {
                                 if let Some((pool_off, res_add)) = merged_strings

@@ -62,6 +62,25 @@ pub fn reloc_is_plt_branch(arch: Arch, r_type: u32, caller_is_exec: bool) -> boo
     }
 }
 
+/// Returns `true` if `r_type` can only be a call/jump (`PLT32` / `CALL26` / `JUMP26`), unlike the
+/// ambiguous x86-64 `PC32`, which is also what `lea sym(%rip)` / `mov sym(%rip)` produce.
+#[inline]
+pub fn reloc_is_explicit_branch(arch: Arch, r_type: u32) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_PLT32,
+        Arch::AArch64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
+    }
+}
+
+/// Returns `true` for the no-op marker relocations (`R_*_NONE`).
+#[inline]
+pub fn reloc_is_none(arch: Arch, r_type: u32) -> bool {
+    match arch {
+        Arch::X86_64 => r_type == R_X86_64_NONE,
+        Arch::AArch64 => matches!(r_type, R_AARCH64_NONE | R_AARCH64_NONE_256),
+    }
+}
+
 pub struct RelocContext<'a> {
     pub arch: Arch,
     pub obj_name: &'a str,

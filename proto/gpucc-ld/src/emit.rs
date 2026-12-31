@@ -125,6 +125,8 @@ pub fn emit_executable(
             SymResolution::StrongDef(def) => (STB_GLOBAL, def.st_type, def.st_other, def.size),
             SymResolution::WeakDef(def) => (STB_WEAK, def.st_type, def.st_other, def.size),
             SymResolution::CommonDef { max_size, .. } => (STB_GLOBAL, STT_OBJECT, 0, max_size),
+            // Only a COPY-relocated DSO object is "defined" here (in its `.bss` slot).
+            SymResolution::SharedDef(sdef) => (sdef.st_bind, STT_OBJECT, 0, sdef.size),
             _ => (STB_GLOBAL, STT_NOTYPE, 0, 0),
         };
         let st_value = if st_type == STT_TLS {
@@ -687,7 +689,13 @@ fn scatter_one_chunk(
             for (i, dsym) in layout.dyn_plan.dynsym_entries.iter().enumerate() {
                 let off = (1 + i) * ELF64_SYM_SIZE;
                 let gi = dsym.gsym_idx as usize;
-                let (st_shndx, st_value) = if dsym.is_defined {
+                let (st_shndx, st_value) = if let Some(slot_idx) = dsym.copy_slot {
+                    // COPY-relocated DSO object (or one of its aliases): defined in `.bss`.
+                    (
+                        layout.copy_slot_shndx[slot_idx as usize],
+                        layout.copy_slot_vma[slot_idx as usize],
+                    )
+                } else if dsym.is_defined {
                     let shndx = layout.global_sym_shndx[gi];
                     let val = if dsym.st_type == STT_TLS {
                         layout.global_sym_tls_offset[gi].unwrap_or(0)
@@ -695,7 +703,15 @@ fn scatter_one_chunk(
                         layout.global_sym_vma[gi]
                     };
                     (shndx, val)
+                } else if let Some(plt_idx) = dsym.canonical_plt {
+                    // Canonical PLT import: `SHN_UNDEF` with the PLT slot as the function's
+                    // process-wide address (`ld.so` skips it only for `JUMP_SLOT` lookups).
+                    (
+                        SHN_UNDEF,
+                        plt_slot_vma(layout.arch, layout.plt_vma, plt_idx),
+                    )
                 } else {
+                    // Call-only / GOT-only import: `st_value = 0` per the ELF gABI.
                     (SHN_UNDEF, 0u64)
                 };
                 write_u32_le(dst, off, dsym.st_name);
@@ -708,18 +724,20 @@ fn scatter_one_chunk(
             Ok(())
         }
         ChunkPayload::RelaDyn => {
-            let (rel_ty, glob_dat_ty, abs64_ty, tprel64_ty) = match layout.arch {
+            let (rel_ty, glob_dat_ty, abs64_ty, tprel64_ty, copy_ty) = match layout.arch {
                 Arch::AArch64 => (
                     R_AARCH64_RELATIVE,
                     R_AARCH64_GLOB_DAT,
                     R_AARCH64_ABS64,
                     R_AARCH64_TLS_TPREL64,
+                    R_AARCH64_COPY,
                 ),
                 Arch::X86_64 => (
                     R_X86_64_RELATIVE,
                     R_X86_64_GLOB_DAT,
                     R_X86_64_64,
                     R_X86_64_TPOFF64,
+                    R_X86_64_COPY,
                 ),
             };
 
@@ -802,6 +820,15 @@ fn scatter_one_chunk(
                         };
                         (roff, dynsym_idx, tprel64_ty, eff_add)
                     }
+                    DynRelaPlan::Copy {
+                        slot_idx,
+                        dynsym_idx,
+                    } => (
+                        layout.copy_slot_vma[slot_idx as usize],
+                        dynsym_idx,
+                        copy_ty,
+                        0,
+                    ),
                 };
 
                 let r_info = ((r_sym as u64) << 32) | (r_type as u64);
@@ -1123,7 +1150,7 @@ fn scatter_one_chunk(
             }
             Ok(())
         }
-        ChunkPayload::BssSec(_) | ChunkPayload::CommonSym(_) => Ok(()),
+        ChunkPayload::BssSec(_) | ChunkPayload::CommonSym(_) | ChunkPayload::CopyRel(_) => Ok(()),
     }
 }
 

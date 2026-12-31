@@ -233,6 +233,8 @@ pub struct SharedSymCandidate {
     pub st_bind: u8,
     pub st_type: u8,
     pub st_size: u64,
+    pub st_value: u64,
+    pub sec_align: u64,
 }
 
 #[derive(Debug)]
@@ -608,6 +610,8 @@ pub fn ingest_input_specs(
                 st_bind: exp.st_bind,
                 st_type: exp.st_type,
                 st_size: exp.st_size,
+                st_value: exp.st_value,
+                sec_align: exp.sec_align,
             });
         }
     }

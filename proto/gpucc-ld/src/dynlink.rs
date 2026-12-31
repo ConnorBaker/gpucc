@@ -523,6 +523,10 @@ pub struct SharedExportSym {
     pub st_bind: u8,
     pub st_type: u8,
     pub st_size: u64,
+    /// The symbol's address inside the DSO; equal values identify aliases (`environ`/`__environ`).
+    pub st_value: u64,
+    /// `sh_addralign` of the DSO section defining the symbol (`0` when section headers are stripped).
+    pub sec_align: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -586,6 +590,7 @@ pub fn parse_elf64_shared_object(
     let mut dynamic_slice: Option<&[u8]> = None;
     let mut dyn_str_for_dynamic: Option<&[u8]> = None;
     let mut versym_slice: Option<&[u8]> = None;
+    let mut sec_aligns: Vec<u64> = Vec::new();
 
     if e_shoff != 0
         && e_shentsize >= ELF64_SHDR_SIZE
@@ -597,6 +602,7 @@ pub fn parse_elf64_shared_object(
             let sh_offset = read_u64_le(buf, off + 24)? as usize;
             let sh_size = read_u64_le(buf, off + 32)? as usize;
             let sh_link = read_u32_le(buf, off + 40)? as usize;
+            sec_aligns.push(read_u64_le(buf, off + 48)?);
 
             match sh_type {
                 SHT_DYNSYM => {
@@ -718,6 +724,7 @@ pub fn parse_elf64_shared_object(
             let st_info = sym_bytes[off + 4];
             let st_other = sym_bytes[off + 5];
             let st_shndx = read_u16_le(sym_bytes, off + 6)?;
+            let st_value = read_u64_le(sym_bytes, off + 8)?;
             let st_size = read_u64_le(sym_bytes, off + 16)?;
 
             let st_bind = st_info >> 4;
@@ -743,6 +750,8 @@ pub fn parse_elf64_shared_object(
                 st_bind,
                 st_type,
                 st_size,
+                st_value,
+                sec_align: sec_aligns.get(st_shndx as usize).copied().unwrap_or(0),
             });
         }
     }

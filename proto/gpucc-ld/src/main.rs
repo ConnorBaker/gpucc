@@ -33,6 +33,7 @@ fn print_usage() {
          \x20 --no-merge-strings        Disable SHF_MERGE | SHF_STRINGS string literal deduplication\n\
          \x20 --veneer-range <bytes>    AArch64 CALL26/JUMP26 veneer threshold (default: 0x8000000 = 128 MiB)\n\
          \x20 --fatbin-after-bss        Force post-.bss high-VMA PT_LOAD placement for .nv_fatbin\n\
+         \x20 -z now / -z lazy          Bind PLT imports at load time (DT_BIND_NOW, .got.plt in RELRO) or lazily (default)\n\
          \x20 --base-addr <hex>         Base virtual address for ET_EXEC (default: 0x400000)\n\
          \x20 --stats                   Print per-stage parallel linker statistics\n\
          \x20 -h, --help                Show this help message"
@@ -45,6 +46,15 @@ fn parse_u64(s: &str) -> Result<u64, String> {
     } else {
         s.parse::<u64>()
             .map_err(|e| format!("invalid integer '{s}': {e}"))
+    }
+}
+
+/// Apply a `-z <keyword>` option; keywords other than `now` / `lazy` are accepted and ignored.
+fn apply_z_keyword(config: &mut LinkerConfig, keyword: &str) {
+    match keyword {
+        "now" => config.bind_now = true,
+        "lazy" => config.bind_now = false,
+        _ => {}
     }
 }
 
@@ -186,7 +196,14 @@ fn run() -> Result<(), String> {
                 }
                 config.search_dirs.push(PathBuf::from(&args[i]));
             }
-            "-z" | "-m" => {
+            "-z" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires an argument"));
+                }
+                apply_z_keyword(&mut config, &args[i]);
+            }
+            "-m" => {
                 i += 1;
                 if i >= args.len() {
                     return Err(format!("{arg} requires an argument"));
@@ -235,9 +252,9 @@ fn run() -> Result<(), String> {
             _ if arg.starts_with("--base-addr=") => {
                 config.base_addr = parse_u64(&arg["--base-addr=".len()..])?;
             }
+            _ if arg.starts_with("-z") => apply_z_keyword(&mut config, &arg[2..]),
             _ if arg.starts_with("--hash-style=")
                 || arg.starts_with("--build-id=")
-                || arg.starts_with("-z")
                 || arg.starts_with("-m") => {}
             _ if arg.starts_with("-L") => {
                 config.search_dirs.push(PathBuf::from(&arg[2..]));
