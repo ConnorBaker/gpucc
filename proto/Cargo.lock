@@ -7,6 +7,10 @@ name = "gpucc-driver"
 version = "0.1.0"
 
 [[package]]
+name = "gpucc-ehframe"
+version = "0.1.0"
+
+[[package]]
 name = "gpucc-ir"
 version = "0.1.0"
 
