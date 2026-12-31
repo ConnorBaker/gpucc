@@ -21,6 +21,36 @@ impl PreprocTarget {
             Self::X86_64Linux
         }
     }
+
+    /// True if plain `char` is unsigned on this target: `true` on `AArch64Linux` (AAPCS64),
+    /// `false` on `X86_64Linux` (System V) and `Nvptx64`.
+    #[inline]
+    pub const fn char_is_unsigned(self) -> bool {
+        matches!(self, Self::AArch64Linux)
+    }
+
+    /// True if `wchar_t` is unsigned on this target (`unsigned int` on `AArch64Linux`, `int` on
+    /// `X86_64Linux` and `Nvptx64`), consistent with the predefined `__WCHAR_TYPE__`.
+    #[inline]
+    pub const fn wchar_is_unsigned(self) -> bool {
+        matches!(self, Self::AArch64Linux)
+    }
+
+    /// GNU multiarch architecture name used in `/usr/include/<arch>-linux-gnu` and
+    /// `/usr/lib/gcc/<arch>-linux-gnu`. NVPTX device passes see the host's headers.
+    pub const fn linux_multiarch_cpu(self) -> &'static str {
+        match self {
+            Self::AArch64Linux => "aarch64",
+            Self::X86_64Linux => "x86_64",
+            Self::Nvptx64 { .. } => {
+                if cfg!(target_arch = "aarch64") {
+                    "aarch64"
+                } else {
+                    "x86_64"
+                }
+            }
+        }
+    }
 }
 
 /// Source language standard & CUDA compilation pass mode.
@@ -45,6 +75,42 @@ impl LangMode {
     pub const fn is_cuda(self) -> bool {
         matches!(self, Self::CudaHost { .. } | Self::CudaDevice { .. })
     }
+
+    /// True if `char8_t` exists (C++20 modes), making `u8'x'` an unsigned `char8_t` constant.
+    #[inline]
+    pub const fn has_char8_t(self) -> bool {
+        matches!(
+            self,
+            Self::Cxx20 | Self::CudaHost { .. } | Self::CudaDevice { .. }
+        )
+    }
+}
+
+/// CUDA toolkit version `(major, minor, build)` predefined by default as
+/// `__CUDACC_VER_MAJOR__` / `__CUDACC_VER_MINOR__` / `__CUDACC_VER_BUILD__` in CUDA modes.
+///
+/// It must match the toolkit headers on the include path: CCCL's
+/// `cuda/std/__cccl/cuda_toolkit.h` raises `#error "CUDA compiler and CUDA toolkit headers are
+/// incompatible"` when the compiler's major/minor differ from `CUDART_VERSION`.
+pub const DEFAULT_CUDA_VERSION: (u32, u32, u32) = (13, 5, 0);
+
+/// Knobs of the predefined-macro set that are independent of target and language standard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PredefOptions {
+    /// `(major, minor, build)` reported through `__CUDACC_VER_*__` in CUDA modes.
+    pub cuda_version: (u32, u32, u32),
+    /// GNU dialect (`-std=gnu*`, the GCC / Clang default). When `false` (strict ISO,
+    /// `-std=c*` / `-ansi`), `__STRICT_ANSI__` is predefined to `1`.
+    pub gnu_extensions: bool,
+}
+
+impl Default for PredefOptions {
+    fn default() -> Self {
+        Self {
+            cuda_version: DEFAULT_CUDA_VERSION,
+            gnu_extensions: true,
+        }
+    }
 }
 
 /// Normalize an SM architecture number (`80`, `90`, `100`, `120` or pre-scaled `800`, `900`) into
@@ -58,10 +124,24 @@ pub const fn normalize_cuda_arch_value(sm_arch: u32) -> u32 {
     }
 }
 
+/// Predefined macro entries for `(target, lang)` with default [`PredefOptions`] (CUDA 13.5,
+/// GNU dialect). See [`build_predefined_macros_with`].
+pub fn build_predefined_macros(target: PreprocTarget, lang: LangMode) -> Vec<(String, String)> {
+    build_predefined_macros_with(target, lang, PredefOptions::default())
+}
+
 /// Predefined macro entry `(definition_signature, replacement_value)`, e.g. `("__LP64__", "1")` or
 /// `("__INT64_C(c)", "c ## L")`.
-pub fn build_predefined_macros(target: PreprocTarget, lang: LangMode) -> Vec<(String, String)> {
+pub fn build_predefined_macros_with(
+    target: PreprocTarget,
+    lang: LangMode,
+    options: PredefOptions,
+) -> Vec<(String, String)> {
     let mut defs: Vec<(String, String)> = Vec::with_capacity(96);
+    let (cuda_major, cuda_minor, cuda_build) = options.cuda_version;
+    let cuda_major = cuda_major.to_string();
+    let cuda_minor = cuda_minor.to_string();
+    let cuda_build = cuda_build.to_string();
 
     let mut push = |sig: &str, val: &str| {
         defs.push((sig.to_string(), val.to_string()));
@@ -74,6 +154,10 @@ pub fn build_predefined_macros(target: PreprocTarget, lang: LangMode) -> Vec<(St
     push("__GNUC_MINOR__", "0");
     push("__GNUC_PATCHLEVEL__", "0");
     push("__USER_LABEL_PREFIX__", "");
+    if !options.gnu_extensions {
+        // Strict ISO mode (`-std=c11` / `-std=c++20` / `-ansi`), as GCC and Clang predefine.
+        push("__STRICT_ANSI__", "1");
+    }
 
     // LP64 data model & endianness (shared across AArch64Linux, X86_64Linux, and 64-bit NVPTX).
     push("__LP64__", "1");
@@ -237,9 +321,9 @@ pub fn build_predefined_macros(target: PreprocTarget, lang: LangMode) -> Vec<(St
             push("__STDCPP_DEFAULT_NEW_ALIGNMENT__", "16UL");
             push("__CUDACC__", "1");
             push("__NVCC__", "1");
-            push("__CUDACC_VER_MAJOR__", "12");
-            push("__CUDACC_VER_MINOR__", "8");
-            push("__CUDACC_VER_BUILD__", "0");
+            push("__CUDACC_VER_MAJOR__", &cuda_major);
+            push("__CUDACC_VER_MINOR__", &cuda_minor);
+            push("__CUDACC_VER_BUILD__", &cuda_build);
         }
         LangMode::CudaDevice { sm_arch } => {
             push("__cplusplus", "202002L");
@@ -247,9 +331,9 @@ pub fn build_predefined_macros(target: PreprocTarget, lang: LangMode) -> Vec<(St
             push("__STDCPP_DEFAULT_NEW_ALIGNMENT__", "16UL");
             push("__CUDACC__", "1");
             push("__NVCC__", "1");
-            push("__CUDACC_VER_MAJOR__", "12");
-            push("__CUDACC_VER_MINOR__", "8");
-            push("__CUDACC_VER_BUILD__", "0");
+            push("__CUDACC_VER_MAJOR__", &cuda_major);
+            push("__CUDACC_VER_MINOR__", &cuda_minor);
+            push("__CUDACC_VER_BUILD__", &cuda_build);
             cuda_device_arch = Some(normalize_cuda_arch_value(sm_arch));
         }
     }

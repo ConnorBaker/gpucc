@@ -15,7 +15,9 @@
 //!   - Keyed strictly by 128-bit content digest (`ContentDigest128`), immune to `/nix/store`
 //!     `mtime == 1` normalization and sub-millisecond `conftest.c` in-place overwrites.
 //!   - Caches pre-sliced Phase 2+3 `LogicalItem`s, `CondMaskMonoid` validation, `O(1)` dead-branch
-//!     jump tables, `#pragma once`, and GCC `libcpp`-style Multiple-Include Optimization (MIOPT)
+//!     jump tables, `#pragma once` detection (applied per TU by file identity *and* content, so
+//!     distinct files with identical bytes are each included), and GCC `libcpp`-style
+//!     Multiple-Include Optimization (MIOPT)
 //!     include-guard detection (`#ifndef GUARD / #define GUARD ... #endif` and
 //!     `#if !defined(GUARD) / #define GUARD ... #endif`), enabling `$O(1)$` skip on guarded
 //!     header re-inclusions!
@@ -25,7 +27,7 @@
 //!     `-MD` (all headers) vs `-MMD` (non-system headers only) Makefile dependency generation.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -35,14 +37,16 @@ use gpucc_driver::{
 };
 
 use crate::cond_dyck::{CondError, CondMaskMonoid, build_cond_jump_table};
-use crate::expr_eval::eval_if_tokens;
+use crate::expr_eval::{IfEvalEnv, eval_if_tokens};
 use crate::macro_expand::{
     DirectiveKind, ExpandContext, IncludeHeaderSpec, LogicalItem, MacroDef, MacroExpander,
     MacroKind, PpToken, PpTokenKind, PreprocError, PreprocWarning,
     extract_header_spec_from_expanded, parse_cli_define, render_tokens_to_text,
     slice_logical_items, unquote_string_lit,
 };
-use crate::predefs::{LangMode, PreprocTarget, build_predefined_macros};
+use crate::predefs::{
+    DEFAULT_CUDA_VERSION, LangMode, PredefOptions, PreprocTarget, build_predefined_macros_with,
+};
 
 /// Hard include stack depth cap protecting against direct and mutual `#include` cycles.
 pub const MAX_INCLUDE_DEPTH: usize = 200;
@@ -56,7 +60,7 @@ pub enum SearchDirKind {
     Angled,
     /// `-isystem <dir>` (`is_system = true`).
     System,
-    /// Default standard system directories (`/usr/local/include`, `/usr/include`), omitted under
+    /// Default standard system directories (see [`default_builtin_system_dirs`]), omitted under
     /// `-nostdinc` (`is_system = true`).
     BuiltinSystem,
     /// `-idirafter <dir>` (`is_system = true`).
@@ -101,6 +105,86 @@ pub struct PreprocConfig {
     pub nostdinc: bool,
     pub pre_includes: Vec<PathBuf>,
     pub cli_macros: Vec<CliMacroOp>,
+    /// CUDA toolkit version `(major, minor, build)` predefined as `__CUDACC_VER_MAJOR__` /
+    /// `__CUDACC_VER_MINOR__` / `__CUDACC_VER_BUILD__` in CUDA modes. Defaults to CUDA 13.5
+    /// ([`DEFAULT_CUDA_VERSION`]); it must match the toolkit headers being included.
+    pub cuda_version: (u32, u32, u32),
+    /// GNU dialect (`-std=gnu*`, the GCC / Clang default) when `true`; strict ISO when `false`,
+    /// which predefines `__STRICT_ANSI__ = 1`.
+    pub gnu_extensions: bool,
+}
+
+/// Compare GCC version directory names (`13`, `13.2.0`, `9`) numerically, component-wise.
+fn gcc_version_key(name: &str) -> Option<Vec<u32>> {
+    let parts: Option<Vec<u32>> = name.split('.').map(|p| p.parse::<u32>().ok()).collect();
+    parts.filter(|v| !v.is_empty())
+}
+
+/// Default system include directories for `target` / `lang`, probed on the host in GCC's order:
+///
+/// 1. C++ modes: `/usr/include/c++/<ver>`, `/usr/include/<arch>-linux-gnu/c++/<ver>`, and
+///    `/usr/include/c++/<ver>/backward`, for the newest installed GCC `<ver>` (if present).
+/// 2. The newest `/usr/lib/gcc/<arch>-linux-gnu/<ver>/include` (compiler-provided `<stddef.h>`,
+///    `<stdarg.h>`, `<limits.h>` wrapper, ...), if present.
+/// 3. `/usr/local/include`.
+/// 4. Multiarch `/usr/include/<arch>-linux-gnu`, if present.
+/// 5. `/usr/include`.
+///
+/// Only directories that exist are added for the probed entries; `/usr/local/include` and
+/// `/usr/include` are always listed, so hosts without a system toolchain (e.g. a pure Nix
+/// sandbox) get exactly those two. The whole list is skipped under `-nostdinc`.
+pub fn default_builtin_system_dirs(target: PreprocTarget, lang: LangMode) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(7);
+
+    if cfg!(target_os = "linux") {
+        let triple = format!("{}-linux-gnu", target.linux_multiarch_cpu());
+        let gcc_root = Path::new("/usr/lib/gcc").join(&triple);
+        let mut newest: Option<(Vec<u32>, String)> = None;
+        if let Ok(entries) = std::fs::read_dir(&gcc_root) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let Some(key) = gcc_version_key(&name) else {
+                    continue;
+                };
+                if !entry.path().join("include").is_dir() {
+                    continue;
+                }
+                if newest.as_ref().is_none_or(|(best, _)| key > *best) {
+                    newest = Some((key, name));
+                }
+            }
+        }
+
+        if let Some((_, ver)) = &newest {
+            if lang.is_cxx() {
+                let cxx_root = Path::new("/usr/include/c++").join(ver);
+                if cxx_root.is_dir() {
+                    dirs.push(cxx_root.clone());
+                    let cxx_arch = Path::new("/usr/include").join(&triple).join("c++").join(ver);
+                    if cxx_arch.is_dir() {
+                        dirs.push(cxx_arch);
+                    }
+                    let backward = cxx_root.join("backward");
+                    if backward.is_dir() {
+                        dirs.push(backward);
+                    }
+                }
+            }
+            dirs.push(gcc_root.join(ver).join("include"));
+        }
+
+        dirs.push(PathBuf::from("/usr/local/include"));
+        let multiarch = Path::new("/usr/include").join(&triple);
+        if multiarch.is_dir() {
+            dirs.push(multiarch);
+        }
+        dirs.push(PathBuf::from("/usr/include"));
+    } else {
+        dirs.push(PathBuf::from("/usr/local/include"));
+        dirs.push(PathBuf::from("/usr/include"));
+    }
+
+    dirs
 }
 
 impl Default for PreprocConfig {
@@ -117,14 +201,13 @@ impl PreprocConfig {
             quote_dirs: Vec::new(),
             include_dirs: Vec::new(),
             system_dirs: Vec::new(),
-            builtin_system_dirs: vec![
-                PathBuf::from("/usr/local/include"),
-                PathBuf::from("/usr/include"),
-            ],
+            builtin_system_dirs: default_builtin_system_dirs(target, lang),
             after_dirs: Vec::new(),
             nostdinc: false,
             pre_includes: Vec::new(),
             cli_macros: Vec::new(),
+            cuda_version: DEFAULT_CUDA_VERSION,
+            gnu_extensions: true,
         }
     }
 
@@ -165,6 +248,27 @@ impl PreprocConfig {
     pub fn with_nostdinc(mut self, nostdinc: bool) -> Self {
         self.nostdinc = nostdinc;
         self
+    }
+
+    /// Set the CUDA toolkit version reported through `__CUDACC_VER_*__` in CUDA modes.
+    pub fn with_cuda_version(mut self, major: u32, minor: u32, build: u32) -> Self {
+        self.cuda_version = (major, minor, build);
+        self
+    }
+
+    /// Select the GNU dialect (`true`, default) or strict ISO (`false`, predefines
+    /// `__STRICT_ANSI__`).
+    pub fn with_gnu_extensions(mut self, gnu_extensions: bool) -> Self {
+        self.gnu_extensions = gnu_extensions;
+        self
+    }
+
+    /// Options forwarded to [`build_predefined_macros_with`].
+    pub fn predef_options(&self) -> PredefOptions {
+        PredefOptions {
+            cuda_version: self.cuda_version,
+            gnu_extensions: self.gnu_extensions,
+        }
     }
 
     pub fn add_iquote<P: Into<PathBuf>>(mut self, dir: P) -> Self {
@@ -344,6 +448,21 @@ impl HeaderCache {
         path.is_file()
     }
 
+    /// Identity of the file at `path` for `#pragma once`: the canonical (symlink-resolved)
+    /// path for a file on disk, so one file reached through two spellings is one file, and the
+    /// lexically normalized path (`.` / `..` folded) for virtual-overlay or unreadable files.
+    pub fn file_identity_path(&self, path: &Path) -> PathBuf {
+        let is_virtual = self
+            .virtual_files
+            .read()
+            .expect("virtual_files lock poisoned")
+            .contains_key(path);
+        if !is_virtual && let Ok(canonical) = std::fs::canonicalize(path) {
+            return canonical;
+        }
+        normalize_path_lexically(path)
+    }
+
     /// Read live bytes from virtual overlay or disk and intern by 128-bit content digest.
     pub fn read_blob(&self, path: &Path) -> Result<Arc<VfsBlob>, PreprocError> {
         {
@@ -434,6 +553,26 @@ impl HeaderCache {
             include_guard_skips: self.include_guard_skips.load(Ordering::Relaxed),
         }
     }
+}
+
+/// Fold `.` and `..` components without touching the filesystem.
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = matches!(out.components().next_back(), Some(Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn build_cached_header_unit(
@@ -794,24 +933,33 @@ impl Preprocessor {
     }
 }
 
-struct TuSession<'a> {
-    config: &'a PreprocConfig,
+struct TuSession {
     cache: Arc<HeaderCache>,
     search_dirs: Vec<SearchDirEntry>,
     expander: MacroExpander,
-    pragma_once_digests: HashSet<ContentDigest128>,
+    /// Files that executed `#pragma once`, identified by `(identity path, content digest)`.
+    ///
+    /// The path is part of the key because two distinct files with byte-identical contents
+    /// (`mod_a/init.h` and `mod_b/init.h`, each `#pragma once` + `#include "local_defs.h"`) are
+    /// different files and must each be included once; the digest keeps a file that was
+    /// rewritten in place from being skipped on the strength of its old contents.
+    pragma_once_files: HashSet<(PathBuf, ContentDigest128)>,
+    identity_paths: HashMap<PathBuf, PathBuf>,
+    if_env: IfEvalEnv,
     per_tu_blobs: HashMap<PathBuf, Arc<VfsBlob>>,
     recorded_includes: Vec<IncludedHeader>,
     seen_include_paths: HashSet<PathBuf>,
     output_tokens: Vec<PpToken>,
 }
 
-impl<'a> TuSession<'a> {
-    fn new(config: &'a PreprocConfig, cache: Arc<HeaderCache>) -> Result<Self, PreprocError> {
+impl TuSession {
+    fn new(config: &PreprocConfig, cache: Arc<HeaderCache>) -> Result<Self, PreprocError> {
         let mut expander = MacroExpander::new();
 
         // 1. Populate target & language predefined macros.
-        for (sig, val) in build_predefined_macros(config.target, config.lang) {
+        let predefs =
+            build_predefined_macros_with(config.target, config.lang, config.predef_options());
+        for (sig, val) in predefs {
             let spec = format!("{sig}={val}");
             let def = parse_cli_define(&spec)?;
             expander.macros.insert(def.name.clone(), def);
@@ -836,16 +984,32 @@ impl<'a> TuSession<'a> {
         }
 
         Ok(Self {
-            config,
             cache,
             search_dirs: config.build_search_table(),
             expander,
-            pragma_once_digests: HashSet::new(),
+            pragma_once_files: HashSet::new(),
+            identity_paths: HashMap::new(),
+            if_env: IfEvalEnv::new(config.target, config.lang),
             per_tu_blobs: HashMap::new(),
             recorded_includes: Vec::new(),
             seen_include_paths: HashSet::new(),
             output_tokens: Vec::new(),
         })
+    }
+
+    /// `#pragma once` key for the file at `path` with contents `digest` (memoized per TU).
+    fn pragma_once_key(
+        &mut self,
+        path: &Path,
+        digest: ContentDigest128,
+    ) -> (PathBuf, ContentDigest128) {
+        if let Some(identity) = self.identity_paths.get(path) {
+            return (identity.clone(), digest);
+        }
+        let identity = self.cache.file_identity_path(path);
+        self.identity_paths
+            .insert(path.to_path_buf(), identity.clone());
+        (identity, digest)
     }
 
     fn get_tu_blob(&mut self, path: &Path) -> Result<Arc<VfsBlob>, PreprocError> {
@@ -975,8 +1139,9 @@ impl<'a> TuSession<'a> {
             });
         }
 
-        // $O(1)$ `#pragma once` skip!
-        if self.pragma_once_digests.contains(&digest) {
+        // $O(1)$ `#pragma once` skip (same file AND same contents)!
+        let once_key = self.pragma_once_key(&resolved.path, digest);
+        if self.pragma_once_files.contains(&once_key) {
             self.cache.record_pragma_once_skip();
             return Ok(());
         }
@@ -1020,13 +1185,14 @@ impl<'a> TuSession<'a> {
         logical_file: &str,
         line_delta: i64,
         unit_digest: ContentDigest128,
-        current_dir: Option<&Path>,
+        physical_path: &Path,
         current_is_system: bool,
         current_search_idx: Option<usize>,
     ) -> Result<(), PreprocError> {
         if pending.is_empty() {
             return Ok(());
         }
+        let current_dir = physical_path.parent();
         let raw_code = std::mem::take(pending);
         let mut saw_pragma_once = false;
         let search_dirs = &self.search_dirs;
@@ -1056,7 +1222,8 @@ impl<'a> TuSession<'a> {
 
         let mut expanded = self.expander.expand_tokens(&raw_code, &mut exp_ctx)?;
         if saw_pragma_once {
-            self.pragma_once_digests.insert(unit_digest);
+            let once_key = self.pragma_once_key(physical_path, unit_digest);
+            self.pragma_once_files.insert(once_key);
         }
         if let Some(first) = expanded.first_mut()
             && !self.output_tokens.is_empty()
@@ -1102,7 +1269,7 @@ impl<'a> TuSession<'a> {
         };
 
         let expanded = self.expander.expand_tokens(raw_expr, &mut exp_ctx)?;
-        let val = eval_if_tokens(&expanded, self.config.lang.is_cxx()).map_err(|error| {
+        let val = eval_if_tokens(&expanded, self.if_env).map_err(|error| {
             PreprocError::InvalidExpr {
                 file: logical_file.to_string(),
                 line: eff_line,
@@ -1126,7 +1293,7 @@ impl<'a> TuSession<'a> {
                     &finished.logical_file,
                     finished.line_delta,
                     finished.unit.digest,
-                    finished.physical_path.parent(),
+                    &finished.physical_path,
                     finished.is_system,
                     finished.search_idx,
                 )?;
@@ -1164,7 +1331,7 @@ impl<'a> TuSession<'a> {
                         let logical_file = top.logical_file.clone();
                         let line_delta = top.line_delta;
                         let digest = unit.digest;
-                        let parent_dir = top.physical_path.parent().map(Path::to_path_buf);
+                        let physical_path = top.physical_path.clone();
                         let is_sys = top.is_system;
                         let s_idx = top.search_idx;
                         self.flush_pending_code(
@@ -1172,7 +1339,7 @@ impl<'a> TuSession<'a> {
                             &logical_file,
                             line_delta,
                             digest,
-                            parent_dir.as_deref(),
+                            &physical_path,
                             is_sys,
                             s_idx,
                         )?;
@@ -1486,28 +1653,35 @@ impl<'a> TuSession<'a> {
                         }
                         DirectiveKind::PragmaOnce => {
                             top.idx += 1;
-                            self.pragma_once_digests.insert(unit.digest);
+                            let physical_path = top.physical_path.clone();
+                            let once_key = self.pragma_once_key(&physical_path, unit.digest);
+                            self.pragma_once_files.insert(once_key);
                         }
                         DirectiveKind::PragmaOther(pragma_toks) => {
                             top.idx += 1;
                             if !pragma_toks.is_empty() {
-                                self.output_tokens.push(PpToken::new(
+                                let mut hash_tok = PpToken::new(
                                     PpTokenKind::Punct("#".to_string()),
                                     false,
                                     !self.output_tokens.is_empty(),
                                     dir_phys_line,
-                                ));
-                                self.output_tokens.push(PpToken::new(
+                                );
+                                hash_tok.pragma_line = true;
+                                self.output_tokens.push(hash_tok);
+                                let mut kw_tok = PpToken::new(
                                     PpTokenKind::Ident("pragma".to_string()),
                                     false,
                                     false,
                                     dir_phys_line,
-                                ));
+                                );
+                                kw_tok.pragma_line = true;
+                                self.output_tokens.push(kw_tok);
                                 for (p_idx, mut pt) in pragma_toks.iter().cloned().enumerate() {
                                     if p_idx == 0 {
                                         pt.leading_space = true;
                                     }
                                     pt.starts_line = false;
+                                    pt.pragma_line = true;
                                     self.output_tokens.push(pt);
                                 }
                             }

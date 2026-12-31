@@ -6,10 +6,16 @@
 //!
 //! ### Algebraic Associativity Guarantee
 //! Every element `M` uniquely represents a partial stack transducer `S -> Result<S', CondError>`
-//! over frames `PushFrame { directive_line, else_line }`:
+//! over frames `PushFrame { if_line, directive_line, else_line }`:
 //! - `Valid { pops, pushes }` pops `pops` (index `0` first, from the incoming stack top),
 //!   validating that `#elif` / `#else` never follow an `#else` frame, and pushes `pushes`
 //!   (bottom-to-top).
+//! - `#elif*` / `#else` are *transitions* of the conditional group they continue: they consume
+//!   the group's frame and push it back with the branch state updated. The pushed-back frame
+//!   keeps the group's opening `#if` line. When the opening `#if` lies to the left of the slice
+//!   being summarized, the continuation frame has `if_line == None` ("inherited"); `combine`
+//!   fills it in from the left frame its pop matched, so `UnclosedConditional` always names the
+//!   opening `#if*` line and never the line of a later `#elif` / `#else`.
 //! - `Halted { prefix_pops, error }` performs `prefix_pops` (all occurring strictly to the left
 //!   of `error` in source order) and then halts with `error`.
 //!
@@ -74,6 +80,12 @@ pub enum PopReq {
 /// Active conditional frame pushed onto the syntactic conditional stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PushFrame {
+    /// 1-based line of the `#if` / `#ifdef` / `#ifndef` that opened this conditional group.
+    ///
+    /// `None` only on the bottom-most pushed frame of an element whose slice continues (via
+    /// `#elif*` / `#else`) a group opened to the left of the slice: the opening line is then
+    /// inherited from the frame matched by the element's last pop when it is combined.
+    pub if_line: Option<u32>,
     /// 1-based line number of the directive (`#if*`, `#elif*`, or `#else`) owning this frame state.
     pub directive_line: u32,
     /// `Some(line)` once `#else` has been seen for this conditional group; `None` before `#else`.
@@ -188,6 +200,7 @@ impl CondMaskMonoid {
                 Self::Valid {
                     pops: Vec::new(),
                     pushes: vec![PushFrame {
+                        if_line: Some(dir.line),
                         directive_line: dir.line,
                         else_line: None,
                     }],
@@ -201,6 +214,7 @@ impl CondMaskMonoid {
                     line: dir.line,
                 }],
                 pushes: vec![PushFrame {
+                    if_line: None,
                     directive_line: dir.line,
                     else_line: None,
                 }],
@@ -211,6 +225,7 @@ impl CondMaskMonoid {
                     line: dir.line,
                 }],
                 pushes: vec![PushFrame {
+                    if_line: None,
                     directive_line: dir.line,
                     else_line: Some(dir.line),
                 }],
@@ -282,6 +297,9 @@ impl CondMaskMonoid {
                         pops: pops_r,
                         pushes: pushes_r,
                     } => {
+                        // Left frame consumed by the LAST pop of `rhs` (if it was matched at all):
+                        // an inherited bottom frame of `rhs` continues exactly that group.
+                        let mut last_matched: Option<PushFrame> = None;
                         for &req in pops_r {
                             if let Some(frame) = rem_pushes.pop() {
                                 if let Err(err) = Self::check_match(frame, req) {
@@ -290,11 +308,25 @@ impl CondMaskMonoid {
                                         error: err,
                                     };
                                 }
+                                last_matched = Some(frame);
                             } else {
                                 out_pops.push(req);
+                                last_matched = None;
                             }
                         }
-                        rem_pushes.extend_from_slice(pushes_r);
+                        rem_pushes.reserve(pushes_r.len());
+                        for (idx, &pushed) in pushes_r.iter().enumerate() {
+                            let mut frame = pushed;
+                            if idx == 0
+                                && frame.if_line.is_none()
+                                && let Some(matched) = last_matched
+                            {
+                                // `#elif` / `#else` transition: keep the opening `#if` line of
+                                // the matched left frame (itself possibly still inherited).
+                                frame.if_line = matched.if_line;
+                            }
+                            rem_pushes.push(frame);
+                        }
                         Self::Valid {
                             pops: out_pops,
                             pushes: rem_pushes,
@@ -335,8 +367,10 @@ impl CondMaskMonoid {
                     return Err(Self::underflow_error(first_unmatched));
                 }
                 if let Some(unclosed) = pushes.first() {
+                    // With no unmatched pops every frame's opening line is known; the fallback
+                    // only guards hand-built elements that violate that invariant.
                     return Err(CondError::UnclosedConditional {
-                        line: unclosed.directive_line,
+                        line: unclosed.if_line.unwrap_or(unclosed.directive_line),
                     });
                 }
                 Ok(())

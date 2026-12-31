@@ -15,17 +15,24 @@
 //!   - `#param` & `#__VA_OPT__(...)` stringification (escaping `\` and `"` inside string/char
 //!     literals and collapsing internal whitespace runs to single spaces per C11 §6.10.3.2).
 //!   - `lhs ## rhs` placemarker token pasting (C11 §6.10.3.3).
-//!   - Dave Prosser / C11 §6.10.3.4 Hide-Set ("blue paint") recursion prevention.
-//!   - `__FILE__`, `__LINE__`, `__COUNTER__`, and `_Pragma("...")`.
+//!   - C11 §6.10.3.4 "blue paint" recursion prevention with GCC `libcpp` / Clang `TokenLexer`
+//!     active-expansion-stack semantics: a macro is disabled only while its own replacement
+//!     list is being rescanned, and only identifiers met while their macro is disabled are
+//!     painted (so `DEFER` / `EVAL` deferred-recursion idioms work as under `gcc -E`).
+//!   - `__FILE__`, `__LINE__`, `__COUNTER__`, `__has_cpp_attribute`, `__has_attribute`, and
+//!     `_Pragma(...)` with a macro-expanded operand.
+//!   - Digraphs `%:` / `%:%:` keep their spelling but act as `#` / `##`.
 //!   - Hard `MAX_EXPANSION_TOKENS = 4_194_304` cap against billion-laughs macro bombs.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::cond_dyck::{CondDirective, CondDirectiveKind, CondError};
-use crate::expr_eval::{ExprError, is_known_builtin};
+use crate::expr_eval::{
+    ExprError, has_cpp_attribute_value, has_gnu_attribute_value, is_known_builtin,
+};
 
 /// Hard expansion token budget protecting against exponential billion-laughs macro bombs.
 pub const MAX_EXPANSION_TOKENS: usize = 4_194_304;
@@ -41,7 +48,11 @@ pub enum PpTokenKind {
     Other(String),
 }
 
-/// Persistent `O(1)`-insert functional hide-set ("blue paint", C11 §6.10.3.4).
+/// Persistent `O(1)`-insert functional set of macro names ("blue paint", C11 §6.10.3.4).
+///
+/// On a [`PpToken`] it records the names this token must never be replaced as. The expander
+/// only ever paints an identifier token with its own name (when the token is met while that
+/// macro's replacement list is being rescanned).
 #[derive(Debug, Clone, Default)]
 pub struct HideSet(Option<Arc<HideNode>>);
 
@@ -141,7 +152,7 @@ impl HideSet {
     }
 }
 
-/// Preprocessing token annotated with spacing, physical line origin, and C11 §6.10.3.4 hide-set.
+/// Preprocessing token annotated with spacing, physical line origin, and C11 §6.10.3.4 paint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PpToken {
     pub kind: PpTokenKind,
@@ -151,8 +162,13 @@ pub struct PpToken {
     pub starts_line: bool,
     /// 1-based physical line number where this token originated.
     pub line: u32,
-    /// Hide-set ("blue paint"): persistent set of macro names forbidden from re-expanding on this token.
+    /// Blue paint: macro names this token is permanently exempt from being replaced as.
     pub hide_set: HideSet,
+    /// True for the tokens of a `#pragma` line in preprocessed output (`#`, `pragma`, and the
+    /// pragma's own tokens), whether written as a directive or produced by `_Pragma(...)`.
+    /// Such tokens are never macro-replaced, the `#` starts a line, and whatever follows the
+    /// last of them starts a new line.
+    pub pragma_line: bool,
 }
 
 impl PpToken {
@@ -163,6 +179,7 @@ impl PpToken {
             starts_line,
             line,
             hide_set: HideSet::empty(),
+            pragma_line: false,
         }
     }
 
@@ -188,9 +205,17 @@ impl PpToken {
         }
     }
 
+    /// True if this token is the punctuator `p`. The digraphs `%:` and `%:%:` keep their own
+    /// spelling (C11 §6.4.6p3: they differ from `#` / `##` only when stringified) but answer
+    /// to `"#"` and `"##"` here, so directive, stringify, and paste recognition treat them alike.
     #[inline]
     pub fn is_punct(&self, p: &str) -> bool {
-        matches!(&self.kind, PpTokenKind::Punct(s) if s == p)
+        match &self.kind {
+            PpTokenKind::Punct(s) => {
+                s == p || (p == "#" && s == "%:") || (p == "##" && s == "%:%:")
+            }
+            _ => false,
+        }
     }
 
     #[inline]
@@ -858,12 +883,13 @@ fn scan_punct_or_other(cur: &mut Phase2Cursor<'_>, first: u8) -> PpTokenKind {
     let next2 = cur.peek_nth(1);
     let next3 = cur.peek_nth(2);
 
-    // 4-char digraph `%:%:` -> `##`? Keep exact spelling or `%:%:` -> let's handle `...`, `<<=`, `>>=`, `<=>`, `->*`, `%:%:`.
+    // 4-char digraph `%:%:` (alternative spelling of `##`): the spelling is preserved so that
+    // `#param` stringification yields `"%:%:"`; `PpToken::is_punct("##")` still recognizes it.
     if first == b'%' && next1 == Some(b':') && next2 == Some(b'%') && next3 == Some(b':') {
         let _ = cur.advance();
         let _ = cur.advance();
         let _ = cur.advance();
-        return PpTokenKind::Punct("##".to_string());
+        return PpTokenKind::Punct("%:%:".to_string());
     }
 
     // 3-char punctuators.
@@ -899,7 +925,8 @@ fn scan_punct_or_other(cur: &mut Phase2Cursor<'_>, first: u8) -> PpTokenKind {
     // 2-char punctuators.
     let two: Option<&'static str> = match (first, next1) {
         (b'#', Some(b'#')) => Some("##"),
-        (b'%', Some(b':')) => Some("#"),
+        // Digraph `%:` (alternative spelling of `#`), spelling preserved like `%:%:` above.
+        (b'%', Some(b':')) => Some("%:"),
         (b'<', Some(b'<')) => Some("<<"),
         (b'>', Some(b'>')) => Some(">>"),
         (b'<', Some(b'=')) => Some("<="),
@@ -1725,15 +1752,25 @@ pub fn stringify_tokens(raw_tokens: &[PpToken], line: u32, leading_space: bool) 
     PpToken::new(PpTokenKind::StringLit(out), leading_space, false, line)
 }
 
-/// Destringize a `_Pragma("...")` string literal token per C11 §6.10.9p3.
+/// Destringize a `_Pragma("...")` string literal token per C11 §6.10.9p1: drop any encoding
+/// prefix (`L`, `u8`, `u`, `U`) and the surrounding quotes, then replace `\"` by `"` and `\\` by
+/// `\`. A C++ raw string literal (`R"delim(...)delim"`) contributes its contents verbatim.
 pub fn destringize_pragma_literal(lit: &str) -> Option<String> {
-    let body = lit
-        .strip_prefix("u8\"")
-        .or_else(|| lit.strip_prefix("L\""))
-        .or_else(|| lit.strip_prefix("u\""))
-        .or_else(|| lit.strip_prefix("U\""))
-        .or_else(|| lit.strip_prefix('"'))?;
-    let inner = body.strip_suffix('"')?;
+    let unprefixed = lit
+        .strip_prefix("u8")
+        .or_else(|| lit.strip_prefix('L'))
+        .or_else(|| lit.strip_prefix('u'))
+        .or_else(|| lit.strip_prefix('U'))
+        .filter(|rest| rest.starts_with('"') || rest.starts_with("R\""))
+        .unwrap_or(lit);
+    if let Some(raw) = unprefixed.strip_prefix("R\"") {
+        let open = raw.find('(')?;
+        let delim = &raw[..open];
+        let rest = raw[open + 1..].strip_suffix('"')?;
+        let contents = rest.strip_suffix(delim)?.strip_suffix(')')?;
+        return Some(contents.to_string());
+    }
+    let inner = unprefixed.strip_prefix('"')?.strip_suffix('"')?;
 
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars();
@@ -1768,6 +1805,13 @@ pub struct MacroExpander {
     pub counter: u64,
     pub expanded_token_budget_used: usize,
     pub warnings: Vec<PreprocWarning>,
+    /// Macros whose replacement list is currently being rescanned (C11 §6.10.3.4p2). A macro is
+    /// inserted when its expansion is pushed onto a work queue and removed when the matching
+    /// end-of-expansion marker is reached, exactly like the GCC `libcpp` context stack and the
+    /// Clang `TokenLexer` stack.
+    active_macros: HashSet<Arc<str>>,
+    /// Nesting depth of [`MacroExpander::expand_tokens`] (argument pre-expansion recurses).
+    expand_depth: usize,
 }
 
 /// Per-file expansion context (`__FILE__`, `__LINE__` offset, `_Pragma("once")` callback, and
@@ -1778,6 +1822,16 @@ pub struct ExpandContext<'a> {
     pub in_if_expr: bool,
     pub on_pragma_once: &'a mut dyn FnMut(),
     pub has_include: &'a mut dyn FnMut(&IncludeHeaderSpec, bool) -> bool,
+}
+
+/// Entry of a rescan work queue: either a pending token or the end-of-expansion marker of the
+/// macro whose replacement tokens precede it on the queue.
+#[derive(Debug)]
+enum WorkItem {
+    Tok(PpToken),
+    /// Reaching this marker means every replacement token of the named macro has been rescanned
+    /// (or consumed as a macro argument), so the macro may be replaced again.
+    EndExpansion(Arc<str>),
 }
 
 impl Default for MacroExpander {
@@ -1793,6 +1847,8 @@ impl MacroExpander {
             counter: 0,
             expanded_token_budget_used: 0,
             warnings: Vec::new(),
+            active_macros: HashSet::new(),
+            expand_depth: 0,
         }
     }
 
@@ -1807,6 +1863,8 @@ impl MacroExpander {
                     | "__has_include"
                     | "__has_include_next"
                     | "__has_builtin"
+                    | "__has_cpp_attribute"
+                    | "__has_attribute"
             )
     }
 
@@ -1850,17 +1908,112 @@ impl MacroExpander {
         self.macros.remove(name);
     }
 
-    /// Expand a sequence of tokens to fixed point respecting C11 §6.10.3.4 blue-paint hide-sets.
+    /// Expand a sequence of tokens to fixed point per C11 §6.10.3.4.
+    ///
+    /// Recursion prevention follows the active-expansion-stack model of GCC `libcpp` and Clang:
+    /// a macro is disabled only while its own replacement list is being rescanned, and an
+    /// identifier token is painted (permanently exempt from replacement) only when it is met
+    /// while the macro it names is disabled. Unrelated tokens of the replacement list are never
+    /// painted, so deferred-recursion idioms (`DEFER` / `EVAL` in Boost.PP, Cloak, CUTLASS)
+    /// behave exactly as under `gcc -E`.
     pub fn expand_tokens(
         &mut self,
         input: &[PpToken],
         ctx: &mut ExpandContext<'_>,
     ) -> Result<Vec<PpToken>, PreprocError> {
-        let mut queue: VecDeque<PpToken> = input.iter().cloned().collect();
+        let outermost = self.expand_depth == 0;
+        self.expand_depth += 1;
+        let result = self.expand_token_queue(input, ctx);
+        self.expand_depth -= 1;
+        if outermost {
+            // Every marker is consumed on success; an error may leave some behind.
+            self.active_macros.clear();
+        }
+        result
+    }
+
+    /// Pop the next token, retiring any end-of-expansion markers in front of it.
+    fn pop_token(&mut self, queue: &mut VecDeque<WorkItem>) -> Option<PpToken> {
+        loop {
+            match queue.pop_front()? {
+                WorkItem::Tok(tok) => return Some(tok),
+                WorkItem::EndExpansion(name) => {
+                    self.active_macros.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Peek the next token, retiring any end-of-expansion markers in front of it. Looking past
+    /// the end of a replacement list re-enables that macro, which is what lets a function-like
+    /// macro name at the end of one expansion pick up its `(` from the tokens that follow.
+    fn peek_token<'q>(&mut self, queue: &'q mut VecDeque<WorkItem>) -> Option<&'q mut PpToken> {
+        while let Some(WorkItem::EndExpansion(_)) = queue.front() {
+            if let Some(WorkItem::EndExpansion(name)) = queue.pop_front() {
+                self.active_macros.remove(&name);
+            }
+        }
+        match queue.front_mut() {
+            Some(WorkItem::Tok(tok)) => Some(tok),
+            _ => None,
+        }
+    }
+
+    /// Paint `tok` if it is an identifier naming a macro that is currently being rescanned.
+    fn paint_if_active(&self, tok: &mut PpToken) {
+        if let Some(id) = tok.as_ident()
+            && let Some(name) = self.active_macros.get(id)
+        {
+            tok.hide_set = tok.hide_set.with_inserted(name);
+        }
+    }
+
+    /// Push a macro's substituted replacement list (followed by its end-of-expansion marker)
+    /// onto the front of `queue` and disable the macro until the marker is reached.
+    fn push_expansion(
+        &mut self,
+        queue: &mut VecDeque<WorkItem>,
+        name_tok: &PpToken,
+        def_name: &Arc<str>,
+        substituted: Vec<PpToken>,
+    ) {
+        if substituted.is_empty() {
+            // Preserve leading space/newline onto the next token when macro expands to empty!
+            if let Some(next_tok) = self.peek_token(queue) {
+                next_tok.leading_space |= name_tok.leading_space;
+                next_tok.starts_line |= name_tok.starts_line;
+            }
+            return;
+        }
+        queue.push_front(WorkItem::EndExpansion(Arc::clone(def_name)));
+        for (i, mut st) in substituted.into_iter().enumerate().rev() {
+            st.line = name_tok.line;
+            if i == 0 {
+                st.leading_space = name_tok.leading_space;
+                // `|=`: a `#pragma` line produced by `_Pragma` in an argument keeps its own line.
+                st.starts_line |= name_tok.starts_line;
+            }
+            queue.push_front(WorkItem::Tok(st));
+        }
+        self.active_macros.insert(Arc::clone(def_name));
+    }
+
+    fn expand_token_queue(
+        &mut self,
+        input: &[PpToken],
+        ctx: &mut ExpandContext<'_>,
+    ) -> Result<Vec<PpToken>, PreprocError> {
+        let mut queue: VecDeque<WorkItem> = input.iter().cloned().map(WorkItem::Tok).collect();
         let mut output: Vec<PpToken> = Vec::with_capacity(input.len());
 
-        while let Some(tok) = queue.pop_front() {
+        while let Some(mut tok) = self.pop_token(&mut queue) {
             let eff_line = Self::effective_line(tok.line, ctx.line_delta);
+
+            // Tokens of an already-emitted `#pragma` line are never replaced.
+            if tok.pragma_line {
+                output.push(tok);
+                continue;
+            }
 
             let Some(ident) = tok.as_ident() else {
                 output.push(tok);
@@ -1919,76 +2072,37 @@ impl MacroExpander {
                 }
             }
 
-            // 2. C11 §6.10.9 `_Pragma("...")` operator.
-            if ident == "_Pragma" && queue.front().is_some_and(|n| n.is_punct("(")) {
-                let _lparen = queue.pop_front();
-                let Some(str_tok) = queue.pop_front() else {
-                    return Err(PreprocError::MacroInvocationError {
-                        file: ctx.logical_file.to_string(),
-                        line: eff_line,
-                        macro_name: "_Pragma".to_string(),
-                        message: "expected string literal inside `_Pragma(...)`".to_string(),
-                    });
+            // 2. `__has_cpp_attribute(attr)` / GNU `__has_attribute(attr)`. Like GCC and Clang
+            //    these are usable in ordinary text as well as in `#if`; outside `#if` a bare
+            //    name without `(` is left alone.
+            if matches!(ident, "__has_cpp_attribute" | "__has_attribute")
+                && (ctx.in_if_expr || self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")))
+            {
+                let is_cpp = ident == "__has_cpp_attribute";
+                let value = self.consume_has_attribute_operand(&mut queue, is_cpp, ctx, eff_line)?;
+                // Standard feature-test values are `long` literals (`201907L`); plain yes/no
+                // answers stay `1` / `0`.
+                let spelled = if is_cpp && value > 1 {
+                    format!("{value}L")
+                } else {
+                    value.to_string()
                 };
-                let PpTokenKind::StringLit(ref raw_lit) = str_tok.kind else {
-                    return Err(PreprocError::MacroInvocationError {
-                        file: ctx.logical_file.to_string(),
-                        line: eff_line,
-                        macro_name: "_Pragma".to_string(),
-                        message: format!(
-                            "expected string literal inside `_Pragma(...)`, found `{}`",
-                            str_tok.spelling()
-                        ),
-                    });
-                };
-                let Some(rparen) = queue.pop_front() else {
-                    return Err(PreprocError::MacroInvocationError {
-                        file: ctx.logical_file.to_string(),
-                        line: eff_line,
-                        macro_name: "_Pragma".to_string(),
-                        message: "missing closing `)` in `_Pragma(...)`".to_string(),
-                    });
-                };
-                if !rparen.is_punct(")") {
-                    return Err(PreprocError::MacroInvocationError {
-                        file: ctx.logical_file.to_string(),
-                        line: eff_line,
-                        macro_name: "_Pragma".to_string(),
-                        message: "expected `)` after string literal in `_Pragma(...)`".to_string(),
-                    });
-                }
-                if let Some(destr) = destringize_pragma_literal(raw_lit) {
-                    let pragma_toks = lex_tokens_from_str(&destr, ctx.logical_file)?;
-                    if pragma_toks.len() == 1 && pragma_toks[0].as_ident() == Some("once") {
-                        (ctx.on_pragma_once)();
-                    } else if !ctx.in_if_expr && !pragma_toks.is_empty() {
-                        // Emit `#pragma <tokens>` on its own line in preprocessed output.
-                        let mut hash_tok =
-                            PpToken::new(PpTokenKind::Punct("#".to_string()), false, true, tok.line);
-                        hash_tok.starts_line = true;
-                        output.push(hash_tok);
-                        output.push(PpToken::new(
-                            PpTokenKind::Ident("pragma".to_string()),
-                            false,
-                            false,
-                            tok.line,
-                        ));
-                        for (idx, mut pt) in pragma_toks.into_iter().enumerate() {
-                            if idx == 0 {
-                                pt.leading_space = true;
-                            }
-                            pt.starts_line = false;
-                            output.push(pt);
-                        }
-                        if let Some(next_q) = queue.front_mut() {
-                            next_q.starts_line = true;
-                        }
-                    }
-                }
+                output.push(PpToken::new(
+                    PpTokenKind::PpNumber(spelled),
+                    tok.leading_space,
+                    tok.starts_line,
+                    tok.line,
+                ));
                 continue;
             }
 
-            // 3. Dynamic builtin macros (`__FILE__`, `__LINE__`, `__COUNTER__`).
+            // 3. C11 §6.10.9 `_Pragma("...")` operator.
+            if ident == "_Pragma" && self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")) {
+                self.execute_pragma_operator(&mut queue, &tok, ctx, eff_line, &mut output)?;
+                continue;
+            }
+
+            // 4. Dynamic builtin macros (`__FILE__`, `__LINE__`, `__COUNTER__`).
             match ident {
                 "__FILE__" if !tok.is_painted("__FILE__") => {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
@@ -2025,7 +2139,7 @@ impl MacroExpander {
                 _ => {}
             }
 
-            // 4. C11 §6.10.3.4 blue-paint check!
+            // 5. C11 §6.10.3.4p2 blue paint: a painted identifier is never replaced again.
             if tok.is_painted(ident) {
                 output.push(tok);
                 continue;
@@ -2036,10 +2150,15 @@ impl MacroExpander {
                 continue;
             };
 
+            // The macro's own replacement list is being rescanned: paint this occurrence.
+            if self.active_macros.contains(ident) {
+                tok.hide_set = tok.hide_set.with_inserted(&def.name_arc);
+                output.push(tok);
+                continue;
+            }
+
             match &def.kind {
                 MacroKind::ObjectLike => {
-                    let new_hs = tok.hide_set.with_inserted(&def.name_arc);
-
                     let substituted = self.substitute_body(
                         &def.body,
                         None,
@@ -2048,36 +2167,20 @@ impl MacroExpander {
                         eff_line,
                     )?;
                     self.charge_tokens(substituted.len().max(1), ctx.logical_file, eff_line)?;
-
-                    if substituted.is_empty() {
-                        // Preserve leading space/newline onto the next token when macro expands to empty!
-                        if let Some(next_tok) = queue.front_mut() {
-                            next_tok.leading_space |= tok.leading_space;
-                            next_tok.starts_line |= tok.starts_line;
-                        }
-                    } else {
-                        for (i, mut st) in substituted.into_iter().enumerate().rev() {
-                            st.union_hide_set(&new_hs);
-                            st.line = tok.line;
-                            if i == 0 {
-                                st.leading_space = tok.leading_space;
-                                st.starts_line = tok.starts_line;
-                            }
-                            queue.push_front(st);
-                        }
-                    }
+                    self.push_expansion(&mut queue, &tok, &def.name_arc, substituted);
                 }
                 MacroKind::FunctionLike {
                     params,
                     variadic_param,
                 } => {
-                    // Function-like macro only triggers if the next token (across any whitespace/newlines) is `(`.
-                    if !queue.front().is_some_and(|n| n.is_punct("(")) {
+                    // Function-like macro only triggers if the next token (across any
+                    // whitespace/newlines, and past the end of enclosing expansions) is `(`.
+                    if !self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")) {
                         output.push(tok);
                         continue;
                     }
 
-                    let (raw_args, va_raw, close_hs) = self.collect_macro_args(
+                    let (raw_args, va_raw) = self.collect_macro_args(
                         &mut queue,
                         &def.name,
                         params.len(),
@@ -2086,14 +2189,9 @@ impl MacroExpander {
                         eff_line,
                     )?;
 
-                    // Prosser's hide-set intersection rule: `(open_hs ∩ close_hs) ∪ { def.name }`.
-                    let new_hs = tok
-                        .hide_set
-                        .intersect(&close_hs)
-                        .with_inserted(&def.name_arc);
-
                     // Pre-expand only parameters that are actually referenced in non-`#`, non-`##` positions
                     // (or `__VA_OPT__` which inspects expanded variadic tokens per C++20 `[cpp.replace]`).
+                    // The macro itself is not yet disabled here, so `F(F(1))` expands both calls.
                     let mut pre_expanded_fixed: Vec<Option<Vec<PpToken>>> =
                         vec![None; raw_args.len()];
                     for (p_idx, p_name) in params.iter().enumerate() {
@@ -2129,37 +2227,143 @@ impl MacroExpander {
                         eff_line,
                     )?;
                     self.charge_tokens(substituted.len().max(1), ctx.logical_file, eff_line)?;
-
-                    if substituted.is_empty() {
-                        if let Some(next_tok) = queue.front_mut() {
-                            next_tok.leading_space |= tok.leading_space;
-                            next_tok.starts_line |= tok.starts_line;
-                        }
-                    } else {
-                        for (i, mut st) in substituted.into_iter().enumerate().rev() {
-                            st.union_hide_set(&new_hs);
-                            st.line = tok.line;
-                            if i == 0 {
-                                st.leading_space = tok.leading_space;
-                                st.starts_line = tok.starts_line;
-                            }
-                            queue.push_front(st);
-                        }
-                    }
+                    self.push_expansion(&mut queue, &tok, &def.name_arc, substituted);
                 }
+            }
+        }
+
+        // Whatever follows a `#pragma` line starts a new line, even when the pragma came from a
+        // `_Pragma` inside a macro argument and the follower only arrived after substitution.
+        for i in 1..output.len() {
+            if output[i - 1].pragma_line && !output[i].pragma_line {
+                output[i].starts_line = true;
             }
         }
 
         Ok(output)
     }
 
+    /// Collect the balanced operand tokens of `OP ( ... )` (the `(` is at the queue front),
+    /// excluding the outer parentheses. Returns `None` when the closing `)` is missing.
+    fn collect_paren_operand(&mut self, queue: &mut VecDeque<WorkItem>) -> Option<Vec<PpToken>> {
+        let lp = self.pop_token(queue)?;
+        debug_assert!(lp.is_punct("("));
+        let mut depth = 1usize;
+        let mut inner = Vec::new();
+        while let Some(mut t) = self.pop_token(queue) {
+            if !t.pragma_line {
+                if t.is_punct("(") {
+                    depth += 1;
+                } else if t.is_punct(")") {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(inner);
+                    }
+                }
+                self.paint_if_active(&mut t);
+            }
+            inner.push(t);
+        }
+        None
+    }
+
+    /// C11 §6.10.9 / C++ `[cpp.pragma.op]`: `_Pragma ( string-literal )`.
+    ///
+    /// Like GCC and Clang, the operand is macro-expanded first, so
+    /// `#define P(x) _Pragma(STR(x))` works. The destringized text is emitted as a `#pragma`
+    /// directive on a logical line of its own.
+    fn execute_pragma_operator(
+        &mut self,
+        queue: &mut VecDeque<WorkItem>,
+        pragma_tok: &PpToken,
+        ctx: &mut ExpandContext<'_>,
+        eff_line: u32,
+        output: &mut Vec<PpToken>,
+    ) -> Result<(), PreprocError> {
+        let pragma_err = |file: &str, message: String| PreprocError::MacroInvocationError {
+            file: file.to_string(),
+            line: eff_line,
+            macro_name: "_Pragma".to_string(),
+            message,
+        };
+
+        let Some(operand) = self.collect_paren_operand(queue) else {
+            return Err(pragma_err(
+                ctx.logical_file,
+                "missing closing `)` in `_Pragma(...)`".to_string(),
+            ));
+        };
+        let expanded = self.expand_tokens(&operand, ctx)?;
+        if expanded.is_empty() {
+            return Err(pragma_err(
+                ctx.logical_file,
+                "expected string literal inside `_Pragma(...)`".to_string(),
+            ));
+        }
+
+        // Adjacent string literals concatenate (translation phase 6) before destringizing.
+        let mut pragma_text = String::new();
+        for piece in &expanded {
+            let destr = match &piece.kind {
+                PpTokenKind::StringLit(raw_lit) => destringize_pragma_literal(raw_lit),
+                _ => None,
+            };
+            let Some(destr) = destr else {
+                return Err(pragma_err(
+                    ctx.logical_file,
+                    format!(
+                        "expected string literal inside `_Pragma(...)`, found `{}`",
+                        piece.spelling()
+                    ),
+                ));
+            };
+            pragma_text.push_str(&destr);
+        }
+
+        let pragma_toks = lex_tokens_from_str(&pragma_text, ctx.logical_file)?;
+        if pragma_toks.len() == 1 && pragma_toks[0].as_ident() == Some("once") {
+            (ctx.on_pragma_once)();
+        } else if !ctx.in_if_expr && !pragma_toks.is_empty() {
+            // Emit `#pragma <tokens>` on its own line in preprocessed output.
+            let mut hash_tok = PpToken::new(
+                PpTokenKind::Punct("#".to_string()),
+                false,
+                true,
+                pragma_tok.line,
+            );
+            hash_tok.pragma_line = true;
+            output.push(hash_tok);
+            let mut kw_tok = PpToken::new(
+                PpTokenKind::Ident("pragma".to_string()),
+                false,
+                false,
+                pragma_tok.line,
+            );
+            kw_tok.pragma_line = true;
+            output.push(kw_tok);
+            for (idx, mut pt) in pragma_toks.into_iter().enumerate() {
+                if idx == 0 {
+                    pt.leading_space = true;
+                }
+                pt.starts_line = false;
+                pt.line = pragma_tok.line;
+                pt.pragma_line = true;
+                output.push(pt);
+            }
+            if let Some(next_q) = self.peek_token(queue) {
+                next_q.starts_line = true;
+            }
+        }
+        Ok(())
+    }
+
     fn consume_defined_operand(
-        &self,
-        queue: &mut VecDeque<PpToken>,
+        &mut self,
+        queue: &mut VecDeque<WorkItem>,
         file: &str,
         line: u32,
     ) -> Result<bool, PreprocError> {
-        let Some(first) = queue.pop_front() else {
+        let Some(first) = self.pop_token(queue) else {
             return Err(PreprocError::InvalidDirective {
                 file: file.to_string(),
                 line,
@@ -2167,7 +2371,7 @@ impl MacroExpander {
             });
         };
         if first.is_punct("(") {
-            let Some(id_tok) = queue.pop_front() else {
+            let Some(id_tok) = self.pop_token(queue) else {
                 return Err(PreprocError::InvalidDirective {
                     file: file.to_string(),
                     line,
@@ -2184,7 +2388,7 @@ impl MacroExpander {
                     ),
                 });
             };
-            let Some(rparen) = queue.pop_front() else {
+            let Some(rparen) = self.pop_token(queue) else {
                 return Err(PreprocError::InvalidDirective {
                     file: file.to_string(),
                     line,
@@ -2215,7 +2419,7 @@ impl MacroExpander {
 
     fn consume_has_include_operand(
         &mut self,
-        queue: &mut VecDeque<PpToken>,
+        queue: &mut VecDeque<WorkItem>,
         is_next: bool,
         ctx: &mut ExpandContext<'_>,
         line: u32,
@@ -2225,14 +2429,7 @@ impl MacroExpander {
         } else {
             "__has_include"
         };
-        let Some(lp) = queue.pop_front() else {
-            return Err(PreprocError::InvalidDirective {
-                file: ctx.logical_file.to_string(),
-                line,
-                message: format!("expected `(` after `{op_name}`"),
-            });
-        };
-        if !lp.is_punct("(") {
+        if !self.peek_token(queue).is_some_and(|t| t.is_punct("(")) {
             return Err(PreprocError::InvalidDirective {
                 file: ctx.logical_file.to_string(),
                 line,
@@ -2241,29 +2438,13 @@ impl MacroExpander {
         }
 
         // Collect balanced tokens inside `(...)`.
-        let mut depth = 1usize;
-        let mut inner = Vec::new();
-        while let Some(t) = queue.pop_front() {
-            if t.is_punct("(") {
-                depth += 1;
-                inner.push(t);
-            } else if t.is_punct(")") {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-                inner.push(t);
-            } else {
-                inner.push(t);
-            }
-        }
-        if depth != 0 {
+        let Some(inner) = self.collect_paren_operand(queue) else {
             return Err(PreprocError::InvalidDirective {
                 file: ctx.logical_file.to_string(),
                 line,
                 message: format!("unterminated `{op_name}(...)`"),
             });
-        }
+        };
 
         let spec = if inner.first().is_some_and(|t| t.is_punct("<"))
             && inner.last().is_some_and(|t| t.is_punct(">"))
@@ -2290,41 +2471,19 @@ impl MacroExpander {
 
     fn consume_has_builtin_operand(
         &mut self,
-        queue: &mut VecDeque<PpToken>,
+        queue: &mut VecDeque<WorkItem>,
         ctx: &mut ExpandContext<'_>,
         line: u32,
     ) -> Result<bool, PreprocError> {
-        let Some(lp) = queue.pop_front() else {
-            return Err(PreprocError::InvalidDirective {
-                file: ctx.logical_file.to_string(),
-                line,
-                message: "expected `(` after `__has_builtin`".to_string(),
-            });
-        };
-        if !lp.is_punct("(") {
+        if !self.peek_token(queue).is_some_and(|t| t.is_punct("(")) {
             return Err(PreprocError::InvalidDirective {
                 file: ctx.logical_file.to_string(),
                 line,
                 message: "expected `(` after `__has_builtin`".to_string(),
             });
         }
-        let mut depth = 1usize;
-        let mut inner = Vec::new();
-        while let Some(t) = queue.pop_front() {
-            if t.is_punct("(") {
-                depth += 1;
-                inner.push(t);
-            } else if t.is_punct(")") {
-                depth -= 1;
-                if depth == 0 {
-                    break;
-                }
-                inner.push(t);
-            } else {
-                inner.push(t);
-            }
-        }
-        if depth != 0 || inner.is_empty() {
+        let inner = self.collect_paren_operand(queue).unwrap_or_default();
+        if inner.is_empty() {
             return Err(PreprocError::InvalidDirective {
                 file: ctx.logical_file.to_string(),
                 line,
@@ -2355,37 +2514,98 @@ impl MacroExpander {
         Ok(is_known_builtin(name))
     }
 
+    /// Evaluate `__has_cpp_attribute(attr)` (`is_cpp`) or GNU `__has_attribute(attr)`.
+    ///
+    /// The operand is macro-expanded first (as GCC and Clang do) and must then be `name` or
+    /// `scope::name`.
+    fn consume_has_attribute_operand(
+        &mut self,
+        queue: &mut VecDeque<WorkItem>,
+        is_cpp: bool,
+        ctx: &mut ExpandContext<'_>,
+        line: u32,
+    ) -> Result<u32, PreprocError> {
+        let op_name = if is_cpp {
+            "__has_cpp_attribute"
+        } else {
+            "__has_attribute"
+        };
+        let invalid = |file: &str, message: String| PreprocError::InvalidDirective {
+            file: file.to_string(),
+            line,
+            message,
+        };
+        if !self.peek_token(queue).is_some_and(|t| t.is_punct("(")) {
+            return Err(invalid(
+                ctx.logical_file,
+                format!("expected `(` after `{op_name}`"),
+            ));
+        }
+        let Some(inner) = self.collect_paren_operand(queue) else {
+            return Err(invalid(
+                ctx.logical_file,
+                format!("unterminated `{op_name}(...)`"),
+            ));
+        };
+        let expanded = self.expand_tokens(&inner, ctx)?;
+
+        let (scope, name) = match expanded.as_slice() {
+            [name] => (None, name.as_ident()),
+            [scope, sep, name] if sep.is_punct("::") => (scope.as_ident(), name.as_ident()),
+            _ => (None, None),
+        };
+        let scope_ok = expanded.len() != 3 || scope.is_some();
+        let Some(name) = name.filter(|_| scope_ok) else {
+            return Err(invalid(
+                ctx.logical_file,
+                format!("expected attribute name (`name` or `scope::name`) inside `{op_name}(...)`"),
+            ));
+        };
+
+        Ok(if is_cpp {
+            has_cpp_attribute_value(scope, name)
+        } else {
+            has_gnu_attribute_value(scope, name)
+        })
+    }
+
     /// Collect raw arguments of a function-like macro invocation starting at `(` on `queue`.
+    ///
+    /// Reading past an end-of-expansion marker re-enables that macro; an identifier naming a
+    /// macro that is still disabled at the point it is read is painted, as in GCC `collect_args`.
     fn collect_macro_args(
-        &self,
-        queue: &mut VecDeque<PpToken>,
+        &mut self,
+        queue: &mut VecDeque<WorkItem>,
         macro_name: &str,
         num_fixed: usize,
         is_variadic: bool,
         file: &str,
         line: u32,
-    ) -> Result<(Vec<Vec<PpToken>>, Vec<PpToken>, HideSet), PreprocError> {
-        let lp = queue.pop_front().expect("checked `(` at queue front");
+    ) -> Result<(Vec<Vec<PpToken>>, Vec<PpToken>), PreprocError> {
+        let lp = self.pop_token(queue).expect("checked `(` at queue front");
         debug_assert!(lp.is_punct("("));
 
         let mut raw_comma_split: Vec<Vec<PpToken>> = Vec::new();
         let mut curr_arg: Vec<PpToken> = Vec::new();
         let mut depth = 1usize;
-        let mut close_hs: Option<HideSet> = None;
+        let mut closed = false;
 
-        while let Some(mut t) = queue.pop_front() {
-            // Normalize newlines inside macro arguments into horizontal spaces!
-            if t.starts_line {
+        while let Some(mut t) = self.pop_token(queue) {
+            // Normalize newlines inside macro arguments into horizontal spaces (an emitted
+            // `#pragma` line keeps its own line).
+            if t.starts_line && !t.pragma_line {
                 t.leading_space = true;
                 t.starts_line = false;
             }
-            if t.is_punct("(") {
+            if t.pragma_line {
+                curr_arg.push(t);
+            } else if t.is_punct("(") {
                 depth += 1;
                 curr_arg.push(t);
             } else if t.is_punct(")") {
                 depth -= 1;
                 if depth == 0 {
-                    close_hs = Some(t.hide_set);
+                    closed = true;
                     break;
                 }
                 curr_arg.push(t);
@@ -2395,18 +2615,19 @@ impl MacroExpander {
                 }
                 raw_comma_split.push(std::mem::take(&mut curr_arg));
             } else {
+                self.paint_if_active(&mut t);
                 curr_arg.push(t);
             }
         }
 
-        let Some(close_hs) = close_hs else {
+        if !closed {
             return Err(PreprocError::MacroInvocationError {
                 file: file.to_string(),
                 line,
                 macro_name: macro_name.to_string(),
                 message: "unterminated function-like macro invocation (missing `)`)".to_string(),
             });
-        };
+        }
 
         if let Some(f) = curr_arg.first_mut() {
             f.leading_space = false;
@@ -2417,7 +2638,7 @@ impl MacroExpander {
         if !is_variadic {
             if num_fixed == 0 {
                 if raw_comma_split.len() == 1 && raw_comma_split[0].is_empty() {
-                    return Ok((Vec::new(), Vec::new(), close_hs));
+                    return Ok((Vec::new(), Vec::new()));
                 }
                 return Err(PreprocError::MacroInvocationError {
                     file: file.to_string(),
@@ -2440,15 +2661,15 @@ impl MacroExpander {
                     ),
                 });
             }
-            Ok((raw_comma_split, Vec::new(), close_hs))
+            Ok((raw_comma_split, Vec::new()))
         } else {
             // Variadic macro (`...` or `args...`).
             if num_fixed == 0 {
                 if raw_comma_split.len() == 1 && raw_comma_split[0].is_empty() {
-                    return Ok((Vec::new(), Vec::new(), close_hs));
+                    return Ok((Vec::new(), Vec::new()));
                 }
                 let joined_va = join_variadic_slots(&raw_comma_split, line);
-                Ok((Vec::new(), joined_va, close_hs))
+                Ok((Vec::new(), joined_va))
             } else {
                 // In GNU C / C++20 / CUDA, calling `LOG(fmt)` with `num_fixed` args (omitting `, ...`)
                 // is legal and binds `va_raw = []`!
@@ -2469,7 +2690,7 @@ impl MacroExpander {
                 } else {
                     join_variadic_slots(&raw_comma_split[num_fixed..], line)
                 };
-                Ok((fixed, va, close_hs))
+                Ok((fixed, va))
             }
         }
     }
@@ -2694,14 +2915,14 @@ impl MacroExpander {
                     (SubstItem::Tok(l), SubstItem::Tok(r)) => {
                         let combined_str = format!("{}{}", l.spelling(), r.spelling());
                         let mut relexed = lex_tokens_from_str(&combined_str, file)?;
-                        let shared_hs = l.hide_set.intersect(&r.hide_set);
 
                         if relexed.len() == 1 {
+                            // A pasted token is a brand-new token: it carries no paint and is
+                            // painted during rescan only if it names a macro disabled then.
                             let mut fused = relexed.pop().unwrap();
                             fused.leading_space = l.leading_space;
                             fused.starts_line = l.starts_line;
                             fused.line = l.line;
-                            fused.hide_set = shared_hs;
                             stack.push(SubstItem::Tok(fused));
                         } else {
                             self.warnings.push(PreprocWarning {
@@ -2714,13 +2935,20 @@ impl MacroExpander {
                                     r.spelling()
                                 ),
                             });
+                            // The operands stay separate tokens: keep each one's own paint.
+                            let last_idx = relexed.len().saturating_sub(1);
                             for (idx, mut rt) in relexed.into_iter().enumerate() {
                                 if idx == 0 {
                                     rt.leading_space = l.leading_space;
                                     rt.starts_line = l.starts_line;
+                                    if rt.kind == l.kind {
+                                        rt.hide_set = l.hide_set.clone();
+                                    }
+                                }
+                                if idx == last_idx && idx > 0 && rt.kind == r.kind {
+                                    rt.hide_set = r.hide_set.clone();
                                 }
                                 rt.line = l.line;
-                                rt.hide_set = shared_hs.clone();
                                 stack.push(SubstItem::Tok(rt));
                             }
                         }
@@ -2926,6 +3154,10 @@ fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
         return false;
     };
 
+    // `%:` + `%:` would re-lex as the single digraph `%:%:`.
+    if ps == "%:" && cs.starts_with("%:") {
+        return true;
+    }
     // Two alphanumeric/ident/number tokens or `Ident` + literal quote (`L` + `"a"` -> `L"a"`).
     if (is_ident_continue(p_last) || p_last == b'.')
         && (is_ident_continue(c_first) || c_first == b'.' || c_first == b'"' || c_first == b'\'')
@@ -2969,7 +3201,8 @@ pub fn render_tokens_to_text(tokens: &[PpToken]) -> String {
 
     for tok in tokens {
         if let Some(p) = prev {
-            if tok.starts_line {
+            // A `#pragma` line always ends at its last token, whatever the follower's flags say.
+            if tok.starts_line || (p.pragma_line && !tok.pragma_line) {
                 out.push('\n');
             } else if tok.leading_space || tokens_would_fuse(p, tok) {
                 out.push(' ');

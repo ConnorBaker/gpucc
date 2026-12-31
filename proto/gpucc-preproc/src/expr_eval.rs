@@ -9,12 +9,17 @@
 //!   branches (`(1 ? -1 : (1 / 0U)) > 0` -> `1`).
 //! - Hex (`0x`), binary (`0b`), octal (`0...`), decimal, C++14/C23 digit separators (`1'000'000`),
 //!   and integer suffixes (`U`, `L`, `UL`, `ULL`, `LL`, `LU`, `LLU`, `Z`, `UZ`, `ZU`).
-//! - Character literals (`'a'`, `'\n'`, `'\x41'`, `'\101'`, `L'x'`, `u8'x'`, `\uXXXX`, `\UXXXXXXXX`).
+//! - Character literals (`'a'`, `'\n'`, `'\x41'`, `'\101'`, `L'x'`, `u8'x'`, `\uXXXX`, `\UXXXXXXXX`)
+//!   typed per target and language ([`IfEvalEnv`]): plain `char` signedness, unsigned
+//!   `char16_t` / `char32_t` / `char8_t`.
+//! - `__has_cpp_attribute` / `__has_attribute` value tables ([`has_cpp_attribute_value`],
+//!   [`has_gnu_attribute_value`]).
 //! - Unknown remaining identifiers evaluate to `0` per C11 §6.10.1 (`true` -> `1` in C++ modes).
 
 use std::fmt;
 
 use crate::macro_expand::{PpToken, PpTokenKind};
+use crate::predefs::{LangMode, PreprocTarget};
 
 /// Evaluated 64-bit preprocessor integer (`intmax_t` or `uintmax_t`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -217,6 +222,139 @@ pub fn is_known_builtin(name: &str) -> bool {
             | "__atomic_signal_fence"
             | "__sync_synchronize"
     )
+}
+
+/// Strip the reserved `__name__` spelling of an attribute or attribute namespace down to `name`.
+fn canonical_attribute_name(name: &str) -> &str {
+    name.strip_prefix("__")
+        .and_then(|rest| rest.strip_suffix("__"))
+        .filter(|inner| !inner.is_empty())
+        .unwrap_or(name)
+}
+
+/// Value of `__has_cpp_attribute(name)` for a standard C++ attribute (`[cpp.cond]` table of
+/// feature-test values, as reported by GCC 13), or `0` if `name` is not one.
+fn standard_cpp_attribute_value(name: &str) -> u32 {
+    match name {
+        "assume" => 202207,
+        "carries_dependency" => 200809,
+        "deprecated" => 201309,
+        "fallthrough" => 201603,
+        "likely" | "unlikely" => 201803,
+        "maybe_unused" => 201603,
+        "no_unique_address" => 201803,
+        "nodiscard" => 201907,
+        "noreturn" => 200809,
+        _ => 0,
+    }
+}
+
+/// Check whether `name` (plain or `__name__`) is a GNU-style `__attribute__((name))` commonly
+/// implemented by GCC / Clang, as probed by `__has_attribute(name)`.
+pub fn is_known_gnu_attribute(name: &str) -> bool {
+    matches!(
+        canonical_attribute_name(name),
+        "abi_tag"
+            | "access"
+            | "alias"
+            | "aligned"
+            | "alloc_align"
+            | "alloc_size"
+            | "always_inline"
+            | "artificial"
+            | "assume_aligned"
+            | "cleanup"
+            | "cold"
+            | "common"
+            | "const"
+            | "constructor"
+            | "copy"
+            | "deprecated"
+            | "destructor"
+            | "diagnose_if"
+            | "error"
+            | "externally_visible"
+            | "fallthrough"
+            | "flatten"
+            | "format"
+            | "format_arg"
+            | "gnu_inline"
+            | "hot"
+            | "ifunc"
+            | "init_priority"
+            | "leaf"
+            | "malloc"
+            | "may_alias"
+            | "mode"
+            | "no_instrument_function"
+            | "no_sanitize"
+            | "no_sanitize_address"
+            | "no_sanitize_thread"
+            | "no_sanitize_undefined"
+            | "no_stack_protector"
+            | "noclone"
+            | "nocommon"
+            | "nodiscard"
+            | "noinline"
+            | "noipa"
+            | "nonnull"
+            | "nonstring"
+            | "noplt"
+            | "noreturn"
+            | "nothrow"
+            | "optimize"
+            | "packed"
+            | "pure"
+            | "returns_nonnull"
+            | "returns_twice"
+            | "section"
+            | "sentinel"
+            | "target"
+            | "target_clones"
+            | "tls_model"
+            | "transparent_union"
+            | "unavailable"
+            | "uninitialized"
+            | "unused"
+            | "used"
+            | "vector_size"
+            | "visibility"
+            | "warn_if_not_aligned"
+            | "warn_unused_result"
+            | "warning"
+            | "weak"
+            | "weakref"
+    )
+}
+
+/// Evaluate `__has_cpp_attribute(scope::name)` / `__has_cpp_attribute(name)`.
+///
+/// - Unscoped standard attributes yield their feature-test value (`nodiscard` -> `201907`,
+///   `maybe_unused` / `fallthrough` -> `201603`, `deprecated` -> `201309`,
+///   `no_unique_address` / `likely` / `unlikely` -> `201803`,
+///   `noreturn` / `carries_dependency` -> `200809`, `assume` -> `202207`).
+/// - `gnu::name`, and (as in GCC) an unscoped name that is not a standard attribute, yield `1`
+///   for a known GNU attribute.
+/// - Anything else (unknown names, unknown vendor namespaces) yields `0`.
+pub fn has_cpp_attribute_value(scope: Option<&str>, name: &str) -> u32 {
+    let name = canonical_attribute_name(name);
+    match scope.map(canonical_attribute_name) {
+        None => match standard_cpp_attribute_value(name) {
+            0 => u32::from(is_known_gnu_attribute(name)),
+            value => value,
+        },
+        Some("gnu") => u32::from(is_known_gnu_attribute(name)),
+        Some(_) => 0,
+    }
+}
+
+/// Evaluate GNU `__has_attribute(name)` (also accepting `gnu::name`): `1` for a known GNU
+/// attribute, `0` otherwise.
+pub fn has_gnu_attribute_value(scope: Option<&str>, name: &str) -> u32 {
+    match scope.map(canonical_attribute_name) {
+        None | Some("gnu") => u32::from(is_known_gnu_attribute(name)),
+        Some(_) => 0,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -627,178 +765,227 @@ fn validate_int_suffix(suffix: &str) -> Option<bool> {
     }
 }
 
-/// Parse a C11 / C++20 character literal token (e.g. `'a'`, `'\n'`, `'\x41'`, `L'A'`) into [`IntVal`].
-pub fn parse_char_literal(raw: &str) -> Result<IntVal, ExprError> {
-    let body = if let Some(rest) = raw.strip_prefix("u8'") {
-        rest
-    } else if let Some(rest) = raw
-        .strip_prefix("L'")
-        .or_else(|| raw.strip_prefix("u'"))
-        .or_else(|| raw.strip_prefix("U'"))
-    {
-        rest
-    } else if let Some(rest) = raw.strip_prefix('\'') {
-        rest
-    } else {
-        return Err(ExprError::InvalidCharLiteral {
-            literal: raw.to_string(),
-        });
+/// Target and language facts that decide the value and signedness of character constants in
+/// `#if` / `#elif` expressions (the rest of the evaluator is target-independent LP64).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IfEvalEnv {
+    /// C++ `[cpp.cond]`: `true` evaluates to `1` (all other identifiers to `0`).
+    pub is_cxx: bool,
+    /// Plain `char` is unsigned on the target (`true` on AArch64 Linux, `false` on x86-64 Linux
+    /// and NVPTX). A single-byte plain constant such as `'\xff'` is `255` when `true` and
+    /// sign-extends to `-1` when `false`.
+    pub char_is_unsigned: bool,
+    /// `wchar_t` is unsigned on the target (decides `L'...'`).
+    pub wchar_is_unsigned: bool,
+    /// `u8'...'` has the unsigned type `char8_t` (C++20); otherwise it follows plain `char`.
+    pub char8_is_unsigned: bool,
+}
+
+impl IfEvalEnv {
+    /// Derive the character-constant rules for a `(target, language)` pair.
+    pub const fn new(target: PreprocTarget, lang: LangMode) -> Self {
+        let char_is_unsigned = target.char_is_unsigned();
+        Self {
+            is_cxx: lang.is_cxx(),
+            char_is_unsigned,
+            wchar_is_unsigned: target.wchar_is_unsigned(),
+            char8_is_unsigned: lang.has_char8_t() || char_is_unsigned,
+        }
+    }
+}
+
+/// Encoding class of a character literal, from its prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharLitClass {
+    /// `'x'`: type `int` in C / `char` in C++, one byte per character.
+    Plain,
+    /// `u8'x'`: `char8_t` (C++20) or `char`.
+    Utf8,
+    /// `L'x'`: `wchar_t` (32-bit on every supported target).
+    Wide,
+    /// `u'x'`: `char16_t`.
+    Utf16,
+    /// `U'x'`: `char32_t`.
+    Utf32,
+}
+
+/// Parse a C11 / C++20 character literal token (e.g. `'a'`, `'\n'`, `'\x41'`, `L'A'`) into the
+/// [`IntVal`] it denotes in an `#if` expression, matching GCC `libcpp` / Clang:
+///
+/// - Plain single-byte constants take the signedness of `char` on the target: with a signed
+///   `char`, `'\xff'` and `'\377'` sign-extend to `-1`; with an unsigned `char` they are `255`
+///   of unsigned type.
+/// - Plain multi-character constants (`'ab'`, and non-ASCII characters, which occupy several
+///   UTF-8 bytes) have type `int`: bytes are packed big-endian, truncated to 32 bits, signed.
+/// - `u'...'` (`char16_t`) and `U'...'` (`char32_t`) are unsigned, so they promote to
+///   `uintmax_t`; `u8'...'` is unsigned when it is `char8_t` (C++20), else it follows `char`;
+///   `L'...'` follows `wchar_t`.
+pub fn parse_char_literal(raw: &str, env: IfEvalEnv) -> Result<IntVal, ExprError> {
+    let invalid = || ExprError::InvalidCharLiteral {
+        literal: raw.to_string(),
     };
 
-    let inner = body
-        .strip_suffix('\'')
-        .ok_or_else(|| ExprError::InvalidCharLiteral {
-            literal: raw.to_string(),
-        })?;
+    let (class, body) = if let Some(rest) = raw.strip_prefix("u8'") {
+        (CharLitClass::Utf8, rest)
+    } else if let Some(rest) = raw.strip_prefix("L'") {
+        (CharLitClass::Wide, rest)
+    } else if let Some(rest) = raw.strip_prefix("u'") {
+        (CharLitClass::Utf16, rest)
+    } else if let Some(rest) = raw.strip_prefix("U'") {
+        (CharLitClass::Utf32, rest)
+    } else if let Some(rest) = raw.strip_prefix('\'') {
+        (CharLitClass::Plain, rest)
+    } else {
+        return Err(invalid());
+    };
+
+    let inner = body.strip_suffix('\'').ok_or_else(invalid)?;
     if inner.is_empty() {
-        return Err(ExprError::InvalidCharLiteral {
-            literal: raw.to_string(),
-        });
+        return Err(invalid());
     }
+    let narrow = matches!(class, CharLitClass::Plain | CharLitClass::Utf8);
+
+    // Decode into code units: bytes for narrow literals, whole code points otherwise.
+    let mut units: Vec<u64> = Vec::with_capacity(4);
+    let push_code_point = |units: &mut Vec<u64>, cp: u64| {
+        if narrow && cp >= 0x80 {
+            let ch = u32::try_from(cp).ok().and_then(char::from_u32);
+            let Some(ch) = ch else {
+                return false;
+            };
+            let mut utf8 = [0u8; 4];
+            units.extend(ch.encode_utf8(&mut utf8).bytes().map(u64::from));
+        } else {
+            units.push(cp);
+        }
+        true
+    };
 
     let bytes = inner.as_bytes();
     let mut i = 0;
-    let mut val: u64 = 0;
-    let mut count = 0usize;
-
     while i < bytes.len() {
-        let ch_val: u64 = if bytes[i] == b'\\' {
-            i += 1;
-            if i >= bytes.len() {
-                return Err(ExprError::InvalidCharLiteral {
-                    literal: raw.to_string(),
+        if bytes[i] != b'\\' {
+            // Decode UTF-8 char cleanly if multi-byte, else single ASCII byte.
+            let ch = inner[i..].chars().next().ok_or_else(invalid)?;
+            i += ch.len_utf8();
+            if !push_code_point(&mut units, ch as u64) {
+                return Err(invalid());
+            }
+            continue;
+        }
+
+        i += 1;
+        let esc = *bytes.get(i).ok_or_else(invalid)?;
+        match esc {
+            b'x' => {
+                // Numeric escapes denote one code unit directly (never re-encoded as UTF-8).
+                i += 1;
+                let start = i;
+                let mut hex_acc: u64 = 0;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    let d = (bytes[i] as char).to_digit(16).ok_or_else(invalid)? as u64;
+                    hex_acc = hex_acc.wrapping_shl(4) | d;
+                    i += 1;
+                }
+                if i == start {
+                    return Err(invalid());
+                }
+                units.push(hex_acc);
+            }
+            b'0'..=b'7' => {
+                let mut oct_acc: u64 = 0;
+                let mut oct_len = 0;
+                while i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) && oct_len < 3 {
+                    oct_acc = (oct_acc << 3) | ((bytes[i] - b'0') as u64);
+                    i += 1;
+                    oct_len += 1;
+                }
+                units.push(oct_acc);
+            }
+            b'u' | b'U' => {
+                let digits = if esc == b'u' { 4 } else { 8 };
+                i += 1;
+                if i + digits > bytes.len() {
+                    return Err(invalid());
+                }
+                let mut u_acc: u64 = 0;
+                for _ in 0..digits {
+                    let d = (bytes[i] as char).to_digit(16).ok_or_else(invalid)? as u64;
+                    u_acc = (u_acc << 4) | d;
+                    i += 1;
+                }
+                if !push_code_point(&mut units, u_acc) {
+                    return Err(invalid());
+                }
+            }
+            simple => {
+                i += 1;
+                units.push(match simple {
+                    b'n' => 10,
+                    b'r' => 13,
+                    b't' => 9,
+                    b'v' => 11,
+                    b'f' => 12,
+                    b'a' => 7,
+                    b'b' => 8,
+                    b'e' | b'E' => 27,
+                    other => other as u64,
                 });
             }
-            match bytes[i] {
-                b'n' => {
-                    i += 1;
-                    10
-                }
-                b'r' => {
-                    i += 1;
-                    13
-                }
-                b't' => {
-                    i += 1;
-                    9
-                }
-                b'v' => {
-                    i += 1;
-                    11
-                }
-                b'f' => {
-                    i += 1;
-                    12
-                }
-                b'a' => {
-                    i += 1;
-                    7
-                }
-                b'b' => {
-                    i += 1;
-                    8
-                }
-                b'e' | b'E' => {
-                    i += 1;
-                    27
-                }
-                b'\\' => {
-                    i += 1;
-                    b'\\' as u64
-                }
-                b'\'' => {
-                    i += 1;
-                    b'\'' as u64
-                }
-                b'"' => {
-                    i += 1;
-                    b'"' as u64
-                }
-                b'?' => {
-                    i += 1;
-                    b'?' as u64
-                }
-                b'x' => {
-                    i += 1;
-                    let start = i;
-                    let mut hex_acc: u64 = 0;
-                    while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
-                        let d = (bytes[i] as char).to_digit(16).unwrap() as u64;
-                        hex_acc = hex_acc.wrapping_shl(4) | d;
-                        i += 1;
-                    }
-                    if i == start {
-                        return Err(ExprError::InvalidCharLiteral {
-                            literal: raw.to_string(),
-                        });
-                    }
-                    hex_acc
-                }
-                b'u' | b'U' => {
-                    let digits = if bytes[i] == b'u' { 4 } else { 8 };
-                    i += 1;
-                    if i + digits > bytes.len() {
-                        return Err(ExprError::InvalidCharLiteral {
-                            literal: raw.to_string(),
-                        });
-                    }
-                    let mut u_acc: u64 = 0;
-                    for _ in 0..digits {
-                        let d = (bytes[i] as char).to_digit(16).ok_or_else(|| {
-                            ExprError::InvalidCharLiteral {
-                                literal: raw.to_string(),
-                            }
-                        })? as u64;
-                        u_acc = (u_acc << 4) | d;
-                        i += 1;
-                    }
-                    u_acc
-                }
-                b'0'..=b'7' => {
-                    let mut oct_acc: u64 = 0;
-                    let mut oct_len = 0;
-                    while i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) && oct_len < 3 {
-                        oct_acc = (oct_acc << 3) | ((bytes[i] - b'0') as u64);
-                        i += 1;
-                        oct_len += 1;
-                    }
-                    oct_acc
-                }
-                other => {
-                    i += 1;
-                    other as u64
-                }
-            }
-        } else {
-            // Decode UTF-8 char cleanly if multi-byte, else single ASCII byte.
-            let ch = inner[i..].chars().next().unwrap();
-            i += ch.len_utf8();
-            ch as u64
-        };
-
-        val = if count == 0 {
-            ch_val
-        } else {
-            (val << 8) | (ch_val & 0xff)
-        };
-        count += 1;
+        }
     }
 
-    Ok(IntVal::signed(val as i64))
+    let last = *units.last().ok_or_else(invalid)?;
+    Ok(match class {
+        CharLitClass::Plain if units.len() == 1 => {
+            let byte = (last & 0xff) as u8;
+            if env.char_is_unsigned {
+                IntVal::unsigned(u64::from(byte))
+            } else {
+                IntVal::signed(i64::from(byte as i8))
+            }
+        }
+        CharLitClass::Plain => {
+            // Multi-character constant: type `int`, bytes packed big-endian, low 32 bits kept.
+            let mut packed: u32 = 0;
+            for unit in &units {
+                packed = (packed << 8) | ((unit & 0xff) as u32);
+            }
+            IntVal::signed(i64::from(packed as i32))
+        }
+        CharLitClass::Utf8 => {
+            let byte = (last & 0xff) as u8;
+            if env.char8_is_unsigned {
+                IntVal::unsigned(u64::from(byte))
+            } else {
+                IntVal::signed(i64::from(byte as i8))
+            }
+        }
+        CharLitClass::Wide => {
+            let unit = (last & 0xffff_ffff) as u32;
+            if env.wchar_is_unsigned {
+                IntVal::unsigned(u64::from(unit))
+            } else {
+                IntVal::signed(i64::from(unit as i32))
+            }
+        }
+        CharLitClass::Utf16 => IntVal::unsigned(last & 0xffff),
+        CharLitClass::Utf32 => IntVal::unsigned(last & 0xffff_ffff),
+    })
 }
 
 struct ExprParser<'a> {
     tokens: &'a [PpToken],
     pos: usize,
-    is_cxx: bool,
+    env: IfEvalEnv,
 }
 
 impl<'a> ExprParser<'a> {
-    fn new(tokens: &'a [PpToken], is_cxx: bool) -> Self {
+    fn new(tokens: &'a [PpToken], env: IfEvalEnv) -> Self {
         Self {
             tokens,
             pos: 0,
-            is_cxx,
+            env,
         }
     }
 
@@ -1027,12 +1214,12 @@ impl<'a> ExprParser<'a> {
             }
             PpTokenKind::CharLit(ch) => {
                 self.pos += 1;
-                Ok(Expr::Lit(parse_char_literal(ch)?))
+                Ok(Expr::Lit(parse_char_literal(ch, self.env)?))
             }
             PpTokenKind::Ident(ident) => {
                 self.pos += 1;
                 // C++ `[cpp.cond]`: `true` -> 1, `false` -> 0; C11 §6.10.1: all remaining identifiers -> 0.
-                let val = if self.is_cxx && ident == "true" { 1 } else { 0 };
+                let val = if self.env.is_cxx && ident == "true" { 1 } else { 0 };
                 Ok(Expr::Lit(IntVal::signed(val)))
             }
             _ => Err(ExprError::UnexpectedToken {
@@ -1043,11 +1230,14 @@ impl<'a> ExprParser<'a> {
 }
 
 /// Evaluate a macro-expanded `#if` / `#elif` token sequence into [`IntVal`].
-pub fn eval_if_tokens(tokens: &[PpToken], is_cxx: bool) -> Result<IntVal, ExprError> {
+///
+/// `env` supplies the language mode and the target's character-type signedness (see
+/// [`IfEvalEnv::char_is_unsigned`]), which decide how character constants are typed.
+pub fn eval_if_tokens(tokens: &[PpToken], env: IfEvalEnv) -> Result<IntVal, ExprError> {
     if tokens.is_empty() {
         return Err(ExprError::EmptyExpression);
     }
-    let mut parser = ExprParser::new(tokens, is_cxx);
+    let mut parser = ExprParser::new(tokens, env);
     let ast = parser.parse_comma()?;
     if let Some(extra) = parser.peek() {
         return Err(ExprError::UnexpectedToken {
