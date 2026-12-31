@@ -19,6 +19,19 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+fn exec_status(bin: &std::path::Path) -> std::process::ExitStatus {
+    for attempt in 0..200 {
+        match Command::new(bin).status() {
+            Ok(st) => return st,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 199 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => panic!("failed to execute `{}`: {e}", bin.display()),
+        }
+    }
+    unreachable!()
+}
+
 /// Discover a native Nix store toolchain (`gcc` resource include + CRT dir, `gcc-lib/lib`,
 /// `glibc/lib`, `glibc-dev/include`, and `ld-linux`) when running outside `GPUCC_PURE_SANDBOX`.
 struct HostNixToolchain {
@@ -433,7 +446,7 @@ int main(void) {
     .expect("build aarch64 multi-TU with shared HeaderCache");
 
     if cfg!(target_arch = "aarch64") {
-        let st = Command::new(&arm_bin).status().expect("exec char_arm64");
+        let st = exec_status(&arm_bin);
         assert_eq!(
             st.code(),
             Some(134),
@@ -665,7 +678,7 @@ int main(void) {
     assert!(disk_objs.is_empty(), "expected zero disk .o files, found {disk_objs:?}");
 
     if cfg!(target_arch = "aarch64") {
-        let st = Command::new(&arm_mixed_exe).status().expect("run mixed_arm64");
+        let st = exec_status(&arm_mixed_exe);
         assert_eq!(st.code(), Some(36));
     }
 
@@ -718,7 +731,7 @@ int main(void) {
     assert_eq!(x86_elf.e_machine, common::EM_X86_64);
 
     if cfg!(target_arch = "x86_64") {
-        let st = Command::new(&x86_mixed_exe).status().expect("run mixed_x86_64");
+        let st = exec_status(&x86_mixed_exe);
         assert_eq!(st.code(), Some(21));
     }
 

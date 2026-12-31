@@ -523,7 +523,7 @@ struct LinkerStreamState {
 impl LinkerStreamState {
     fn new() -> Self {
         Self {
-            cur_as_needed: None,
+            cur_as_needed: Some(false),
             allow_shared: true,
             stack: Vec::new(),
         }
@@ -579,7 +579,6 @@ fn ingest_linker_tokens(
             }
             "--as-needed" | "-as-needed" => {
                 lstate.cur_as_needed = Some(true);
-                inv.default_as_needed = true;
             }
             "--no-as-needed" | "-no-as-needed" => {
                 lstate.cur_as_needed = Some(false);
@@ -834,15 +833,115 @@ pub fn parse_driver_argv(
         .unwrap_or(base_persona);
 
     // Build combined argument stream: when NOT already wrapped by Nixpkgs `cc-wrapper`, prepend
-    // `$NIX_CFLAGS_COMPILE_BEFORE` and append `$NIX_CFLAGS_COMPILE`.
+    // `$NIX_CFLAGS_COMPILE_BEFORE` and append `$NIX_CFLAGS_COMPILE`, validating each segment
+    // independently first so a dangling 2-arg CLI option (e.g. trailing `-L` or `-o`) can never
+    // swallow the first flag of `$NIX_CFLAGS_COMPILE`!
+    let check_segment = |seg: &[String]| -> Result<(), String> {
+        let mut idx = 0usize;
+        while idx < seg.len() {
+            let tok = seg[idx].as_str();
+            if tok == "--" {
+                break;
+            }
+            let takes_next = matches!(
+                tok,
+                "-o"
+                    | "-L"
+                    | "-l"
+                    | "-B"
+                    | "-x"
+                    | "-e"
+                    | "--entry"
+                    | "-include"
+                    | "--include"
+                    | "-rpath"
+                    | "--rpath"
+                    | "-soname"
+                    | "--soname"
+                    | "--dynamic-linker"
+                    | "-dynamic-linker"
+                    | "--sysroot"
+                    | "--version-script"
+                    | "--dynamic-list"
+                    | "--retain-symbols-file"
+                    | "-z"
+                    | "--ptxas"
+                    | "-Xlinker"
+                    | "--target"
+                    | "-target"
+                    | "-rdc"
+                    | "--relocatable-device-code"
+                    | "-gencode"
+                    | "--generate-code"
+                    | "-arch"
+                    | "--gpu-architecture"
+                    | "--cuda-gpu-arch"
+                    | "--socket"
+                    | "-iquote"
+                    | "-I"
+                    | "-isystem"
+                    | "-cxx-isystem"
+                    | "-idirafter"
+                    | "-D"
+                    | "-U"
+                    | "-MF"
+                    | "-MT"
+                    | "-MQ"
+                    | "-std"
+                    | "--std"
+                    | "-optf"
+                    | "--options-file"
+                    | "-ccbin"
+                    | "--compiler-bindir"
+                    | "-Xcompiler"
+                    | "--compiler-options"
+                    | "-Xptxas"
+                    | "--ptxas-options"
+                    | "-Xfatbin"
+                    | "--fatbin-options"
+                    | "-Xcudafe"
+                    | "-Xcicc"
+                    | "-Xnvlink"
+                    | "--nvlink-options"
+                    | "--keep-dir"
+                    | "-keep-dir"
+                    | "--threads"
+                    | "--output-file"
+                    | "--include-path"
+                    | "--system-include"
+                    | "--define-macro"
+                    | "--undefine-macro"
+                    | "--param"
+                    | "-param"
+                    | "-isysroot"
+                    | "-imacros"
+                    | "-aux-info"
+            );
+            if takes_next {
+                if idx + 1 >= seg.len() {
+                    return Err(format!("missing argument to `{tok}`"));
+                }
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(())
+    };
+
+    check_segment(&expanded_cli)?;
     let wrapper_active = nix_cc_wrapper_already_active();
     let mut full_args: Vec<String> = Vec::new();
     if !wrapper_active {
-        full_args.extend(parse_env_shell_words("NIX_CFLAGS_COMPILE_BEFORE"));
+        let before = parse_env_shell_words("NIX_CFLAGS_COMPILE_BEFORE");
+        check_segment(&before)?;
+        full_args.extend(before);
     }
     full_args.extend(expanded_cli.iter().cloned());
     if !wrapper_active {
-        full_args.extend(parse_env_shell_words("NIX_CFLAGS_COMPILE"));
+        let after = parse_env_shell_words("NIX_CFLAGS_COMPILE");
+        check_segment(&after)?;
+        full_args.extend(after);
     }
 
     let mut inv = NgDriverInvocation {
@@ -938,7 +1037,10 @@ pub fn parse_driver_argv(
             i += 1;
             continue;
         }
-        if a == "-Xlinker" && i + 1 < full_args.len() {
+        if a == "-Xlinker" {
+            if i + 1 >= full_args.len() {
+                return Err("missing argument to `-Xlinker`".to_string());
+            }
             pending_wl_tokens.push(full_args[i + 1].clone());
             i += 2;
             continue;
@@ -1046,28 +1148,46 @@ pub fn parse_driver_argv(
             "--fatbin-after-bss" => inv.fatbin_after_bss = true,
             "--vk-accel" => inv.use_vulkan_lex_prescan = true,
             "--stats" => inv.print_stats = true,
-            "--ptxas" if i + 1 < full_args.len() => {
+            "--ptxas" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `--ptxas`".to_string());
+                }
                 inv.ptxas_bin = Some(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "-e" | "--entry" if i + 1 < full_args.len() => {
+            "-e" | "--entry" => {
+                if i + 1 >= full_args.len() {
+                    return Err(format!("missing argument to `{a}`"));
+                }
                 inv.entry_symbol = full_args[i + 1].clone();
                 inv.explicit_entry = true;
                 i += 1;
             }
-            "-include" | "--include" if i + 1 < full_args.len() => {
+            "-include" | "--include" => {
+                if i + 1 >= full_args.len() {
+                    return Err(format!("missing argument to `{a}`"));
+                }
                 inv.pre_includes.push(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "-B" if i + 1 < full_args.len() => {
+            "-B" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `-B`".to_string());
+                }
                 inv.b_dirs.push(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "-L" if i + 1 < full_args.len() => {
+            "-L" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `-L`".to_string());
+                }
                 inv.search_dirs.push(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "-l" if i + 1 < full_args.len() => {
+            "-l" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `-l`".to_string());
+                }
                 inv.ordered_items.push(OrderedDriverItem::Library {
                     spec: full_args[i + 1].clone(),
                     as_needed: lstate.cur_as_needed,
@@ -1075,35 +1195,59 @@ pub fn parse_driver_argv(
                 });
                 i += 1;
             }
-            "-rpath" | "--rpath" if i + 1 < full_args.len() => {
+            "-rpath" | "--rpath" => {
+                if i + 1 >= full_args.len() {
+                    return Err(format!("missing argument to `{a}`"));
+                }
                 inv.rpaths.push(full_args[i + 1].clone());
                 i += 1;
             }
-            "-soname" | "--soname" if i + 1 < full_args.len() => {
+            "-soname" | "--soname" => {
+                if i + 1 >= full_args.len() {
+                    return Err(format!("missing argument to `{a}`"));
+                }
                 inv.soname = Some(full_args[i + 1].clone());
                 i += 1;
             }
-            "--dynamic-linker" | "-dynamic-linker" if i + 1 < full_args.len() => {
+            "--dynamic-linker" | "-dynamic-linker" => {
+                if i + 1 >= full_args.len() {
+                    return Err(format!("missing argument to `{a}`"));
+                }
                 inv.dynamic_linker = Some(full_args[i + 1].clone());
                 i += 1;
             }
-            "--sysroot" if i + 1 < full_args.len() => {
+            "--sysroot" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `--sysroot`".to_string());
+                }
                 inv.sysroot = Some(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "--version-script" if i + 1 < full_args.len() => {
+            "--version-script" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `--version-script`".to_string());
+                }
                 inv.version_script = Some(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "--dynamic-list" if i + 1 < full_args.len() => {
+            "--dynamic-list" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `--dynamic-list`".to_string());
+                }
                 inv.dynamic_list = Some(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "--retain-symbols-file" if i + 1 < full_args.len() => {
+            "--retain-symbols-file" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `--retain-symbols-file`".to_string());
+                }
                 inv.retain_symbols_file = Some(PathBuf::from(&full_args[i + 1]));
                 i += 1;
             }
-            "-z" if i + 1 < full_args.len() => {
+            "-z" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `-z`".to_string());
+                }
                 match full_args[i + 1].as_str() {
                     "now" => inv.bind_now = true,
                     "lazy" => inv.bind_now = false,
@@ -1113,7 +1257,6 @@ pub fn parse_driver_argv(
             }
             "--as-needed" => {
                 lstate.cur_as_needed = Some(true);
-                inv.default_as_needed = true;
             }
             "--no-as-needed" => {
                 lstate.cur_as_needed = Some(false);
@@ -1179,7 +1322,10 @@ pub fn parse_driver_argv(
                 compiler_args.push(full_args[i + 1].clone());
                 i += 1;
             }
-            "-x" if i + 1 < full_args.len() => {
+            "-x" => {
+                if i + 1 >= full_args.len() {
+                    return Err("missing argument to `-x`".to_string());
+                }
                 let lang = full_args[i + 1].clone();
                 cur_x_lang = (lang != "none").then_some(lang.clone());
                 compiler_args.push("-x".to_string());
@@ -1288,6 +1434,23 @@ pub fn parse_driver_argv(
     let mut parsed = parse_cli_as(persona, &compiler_args).map_err(|e| e.to_string())?;
     if parsed.nvcc_phase == gpucc_driver::NvccPhase::Ptx {
         parsed.target = CliTargetArch::Nvptx64;
+    }
+
+    // Harvest any `-Xcompiler` / `-Xlinker` flags unpacked by `parse_cli_as` (e.g. `nvcc -Xcompiler -fPIC`).
+    if !parsed.host_linker_args.is_empty() {
+        ingest_linker_tokens(&parsed.host_linker_args, &mut inv, &mut lstate, true)?;
+    }
+    for harg in &parsed.host_compiler_args {
+        match harg.as_str() {
+            "-fPIC" | "-fpic" | "-fPIE" | "-fpie" => inv.pic_override = Some(true),
+            "-fno-PIC" | "-fno-pic" => inv.pic_override = Some(false),
+            "-shared" => inv.shared = true,
+            "-pie" => inv.pie_override = Some(true),
+            "-no-pie" | "-fno-pie" => inv.pie_override = Some(false),
+            "-static" => inv.static_link = true,
+            "-pthread" => inv.pthread = true,
+            _ => {}
+        }
     }
 
     // Handle build-system query flags!
@@ -1764,7 +1927,8 @@ pub fn record_nix_store_rpath_for_lib(lib_path: &Path, rpaths: &mut Vec<String>)
 pub fn build_link_plan(
     inv: &NgDriverInvocation,
     has_cxx_tu: bool,
-    has_cuda_runtime: bool,
+    has_cuda_registration: bool,
+    has_cuda_launches: bool,
 ) -> Result<ResolvedLinkPlan, String> {
     let target = inv.parsed.target;
 
@@ -1930,6 +2094,8 @@ pub fn build_link_plan(
         matches!(it, OrderedDriverItem::Library { spec, .. } if spec.starts_with("cudart"))
     });
 
+    let has_cuda_runtime = has_cuda_registration || has_cuda_launches;
+
     if !inv.parsed.freestanding && !inv.nostdlib && !inv.nodefaultlibs {
         if has_cuda_runtime && !explicit_lcudart {
             if let Ok(cudart_path) =
@@ -1940,6 +2106,12 @@ pub fn build_link_plan(
                 }
                 default_tail_libs.push((cudart_path, None));
             } else if output_kind != OutputKind::SharedLib {
+                if has_cuda_launches {
+                    return Err(
+                        "CUDA kernel launch (`<<<...>>>`) requires `libcudart`, which was not found in library search paths; pass `-L<cuda>/lib64 -lcudart`"
+                            .to_string(),
+                    );
+                }
                 needs_weak_cudart_stub = true;
             }
         }
@@ -2005,6 +2177,12 @@ pub fn build_link_plan(
         && !explicit_lcudart
         && output_kind != OutputKind::SharedLib
     {
+        if has_cuda_launches {
+            return Err(
+                "CUDA kernel launch (`<<<...>>>`) requires `libcudart`, which was not found in library search paths; pass `-L<cuda>/lib64 -lcudart`"
+                    .to_string(),
+            );
+        }
         needs_weak_cudart_stub = true;
     }
 

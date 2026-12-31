@@ -55,9 +55,14 @@ let
       test -f "$file_crt"
 
       cat > build/try_c.c <<'EOF'
+      #include <stdlib.h>
       #define PROBE_BASE 40
       int cmake_c_probe(int a) { return PROBE_BASE + a; }
-      int main(void) { return cmake_c_probe(2) == 42 ? 0 : 1; }
+      int main(void) {
+        /* Default `-std=gnu23` redirects `strtol` -> `__isoc23_strtol` via `__asm__`! */
+        long c23_bin = strtol("0b101010", 0, 0);
+        return (cmake_c_probe(2) == 42 && c23_bin == 42) ? 0 : 1;
+      }
       EOF
 
       # Exercise `-E` and `-fsyntax-only`
@@ -199,10 +204,11 @@ let
       }
       EOF
 
-      # 4. Main C11 TU including real `glibc.dev` `<stdint.h>` AND `<stdio.h>` and calling `printf`!
+      # 4. Main C11 TU including real `glibc.dev` `<stdint.h>`, `<stdio.h>`, & `<stdlib.h>`!
       cat > src/main.c <<'EOF'
       #include <stdint.h>
       #include <stdio.h>
+      #include <stdlib.h>
       #include "math_plug.h"
 
       static int32_t local_bias(int32_t v) { return v + 100; }
@@ -215,6 +221,11 @@ let
         int64_t plugged = math_plug_eval(folded, 2);
         /* asm_fast_step(66) with -DASM_BONUS_CONST=34 => 100; + local_bias(0) (100) => 200 */
         int64_t final_total = asm_fast_step(plugged) + (int64_t)local_bias(0);
+        /* Verify `<stdlib.h>` `strtol` & exact 216-byte `sizeof(FILE)` under `-std=c11`! */
+        long parsed_42 = strtol("42", 0, 10);
+        if (parsed_42 != 42 || sizeof(FILE) != 216) {
+          return 2;
+        }
         printf("GRAD_C11_OK folded=%ld plugged=%ld total=%ld\n",
                (long)folded, (long)plugged, (long)final_total);
         return (folded == 26 && plugged == 66 && final_total == 200) ? 0 : 1;

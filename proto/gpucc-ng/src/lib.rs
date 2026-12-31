@@ -58,8 +58,9 @@ use gpucc_vk::monoid::LexEndo16;
 
 use crate::gnu_norm::{normalize_text_for_ir, normalize_tokens_for_ir, render_asm_tokens_to_text};
 use crate::inline_asm::{
-    map_as_arch, materialize_tu_host_asm_object, prune_unreferenced_host_externs,
-    synthesize_weak_cudart_fallback_object,
+    apply_asm_symbol_renames, map_as_arch, materialize_tu_host_asm_object,
+    merge_relocatable_elf64_objects, prune_unreferenced_host_externs,
+    synthesize_weak_cudart_registration_stub,
 };
 use crate::toolchain::{
     DriverEarlyOutcome, NgDriverInvocation, OrderedDriverItem, SourceInputKind, build_link_plan,
@@ -578,19 +579,18 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
     if inv.syntax_only {
-        for (idx, tu) in tus.iter().enumerate() {
+        for tu in &tus {
             if tu.kind.is_assembly() {
                 let as_arch = map_as_arch(ir_arch)?;
                 let _ = assemble_module(&tu.raw_preproc_text, as_arch)
                     .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
             } else {
+                let label = tu.path.to_string_lossy();
                 let norm = match &tu.preproc_tokens {
-                    Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx),
-                    None => normalize_text_for_ir(
-                        &tu.raw_preproc_text,
-                        &tu.path.to_string_lossy(),
-                        tu.is_cxx,
-                    ),
+                    Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx)
+                        .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
+                    None => normalize_text_for_ir(&tu.raw_preproc_text, &label, tu.is_cxx)
+                        .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
                 };
                 let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
                 let mut pipe = compile_pipeline_with_options(
@@ -601,10 +601,16 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
                 if ir_arch != IrTargetArch::Ptx {
                     let _ = materialize_tu_host_asm_object(
+                        &pipe.hir,
                         &mut pipe.split.host,
                         &norm.top_level_asms,
                         ir_arch,
-                        idx,
+                        &label,
+                    )?;
+                    apply_asm_symbol_renames(
+                        &mut pipe.split.host,
+                        &norm.asm_symbol_renames,
+                        &norm.cxx_asm_symbol_renames,
                     )?;
                 }
             }
@@ -636,12 +642,14 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 ));
             }
             let norm = match &tu.preproc_tokens {
-                Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx),
+                Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx)
+                    .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
                 None => normalize_text_for_ir(
                     &tu.raw_preproc_text,
                     &tu.path.to_string_lossy(),
                     tu.is_cxx,
-                ),
+                )
+                .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
             };
             let virt = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
             norm_holder.push((virt, norm.source));
@@ -744,32 +752,38 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             );
         }
         let mut total_fatbin_imgs = 0usize;
+        let mut last_written_out = PathBuf::from(".");
         for (idx, tu) in tus.iter().enumerate() {
             let out_bytes = if tu.kind.is_assembly() {
                 let as_arch = map_as_arch(ir_arch)?;
                 gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
                     .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?
             } else {
+                let real_name = tu.path.to_string_lossy();
                 let norm = match &tu.preproc_tokens {
-                    Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx),
-                    None => normalize_text_for_ir(
-                        &tu.raw_preproc_text,
-                        &tu.path.to_string_lossy(),
-                        tu.is_cxx,
-                    ),
+                    Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx)
+                        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+                    None => normalize_text_for_ir(&tu.raw_preproc_text, &real_name, tu.is_cxx)
+                        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
                 };
                 let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
-                let real_name = tu.path.to_string_lossy();
                 let mut pipe = compile_pipeline_with_options(
                     &[(virt_name.as_str(), norm.source.as_str())],
                     &backend,
                     &fe_opts,
                 )?;
-                let asm_only_obj = materialize_tu_host_asm_object(
+                let asm_seed = format!("{real_name}#{idx}");
+                let extra_asm_obj = materialize_tu_host_asm_object(
+                    &pipe.hir,
                     &mut pipe.split.host,
                     &norm.top_level_asms,
                     ir_arch,
-                    idx,
+                    &asm_seed,
+                )?;
+                apply_asm_symbol_renames(
+                    &mut pipe.split.host,
+                    &norm.asm_symbol_renames,
+                    &norm.cxx_asm_symbol_renames,
                 )?;
                 prune_unreferenced_host_externs(&mut pipe.split.host);
 
@@ -781,7 +795,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 let has_cuda =
                     !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
 
-                if has_cuda {
+                let base_obj = if has_cuda {
                     let imgs = build_fatbin_images_for_device_mir(
                         &pipe.split.device,
                         &gencodes,
@@ -828,13 +842,19 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                             &backend,
                         )?
                     }
-                } else if let Some(pure_asm) = asm_only_obj
+                } else if extra_asm_obj.is_some()
                     && pipe.split.host.funcs.is_empty()
                     && pipe.split.host.globals.is_empty()
                 {
-                    pure_asm
+                    Vec::new()
                 } else {
                     emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &backend)?
+                };
+
+                match (base_obj.is_empty(), extra_asm_obj) {
+                    (true, Some(pure_asm)) => pure_asm,
+                    (false, Some(asm_elf)) => merge_relocatable_elf64_objects(&base_obj, &asm_elf)?,
+                    (_, None) => base_obj,
                 }
             };
 
@@ -855,9 +875,17 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             }
             fs::write(&out_path, &out_bytes)
                 .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
+            last_written_out = out_path;
         }
+        let reported_out = if let Some(explicit) = &parsed.output {
+            explicit.clone()
+        } else if tus.len() == 1 {
+            last_written_out
+        } else {
+            PathBuf::from(".")
+        };
         return Ok(NgBuildReport {
-            output_path: parsed.output.clone().unwrap_or_else(|| PathBuf::from(".")),
+            output_path: reported_out,
             compiled_source_tus: tus.len(),
             external_link_inputs: 0,
             sealed_memfd_objects: 0,
@@ -877,7 +905,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         merged_fatbin_imgs: Vec<FatbinImage>,
         embedded_fatbin_count: usize,
         is_cxx: bool,
-        has_cuda_runtime: bool,
+        has_cuda_registration: bool,
+        has_cuda_launches: bool,
     }
 
     let compiled_slots: Vec<Result<CompiledOrderSlot, String>> = std::thread::scope(|s| {
@@ -902,16 +931,20 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                             merged_fatbin_imgs: Vec::new(),
                             embedded_fatbin_count: 0,
                             is_cxx: false,
-                            has_cuda_runtime: false,
+                            has_cuda_registration: false,
+                            has_cuda_launches: false,
                         });
                     }
 
                     let local_be = ParallelCpuBackend::default();
                     let norm = match &tu.preproc_tokens {
-                        Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx),
-                        None => {
-                            normalize_text_for_ir(&tu.raw_preproc_text, &label_base, tu.is_cxx)
-                        }
+                        Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx).map_err(|e| {
+                            format!("compile error in `{}`: {e}", tu.path.display())
+                        })?,
+                        None => normalize_text_for_ir(&tu.raw_preproc_text, &label_base, tu.is_cxx)
+                            .map_err(|e| {
+                                format!("compile error in `{}`: {e}", tu.path.display())
+                            })?,
                     };
                     let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
                     let mut pipe = compile_pipeline_with_options(
@@ -921,11 +954,18 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                     )
                     .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
 
+                    let asm_seed = format!("{label_base}#{tu_idx}");
                     let extra_asm_obj = materialize_tu_host_asm_object(
+                        &pipe.hir,
                         &mut pipe.split.host,
                         &norm.top_level_asms,
                         ir_arch,
-                        tu_idx,
+                        &asm_seed,
+                    )?;
+                    apply_asm_symbol_renames(
+                        &mut pipe.split.host,
+                        &norm.asm_symbol_renames,
+                        &norm.cxx_asm_symbol_renames,
                     )?;
                     prune_unreferenced_host_externs(&mut pipe.split.host);
 
@@ -937,8 +977,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                     };
                     let has_cuda = !pipe.split.device.funcs.is_empty()
                         || !pipe.hir.constant_vars.is_empty();
-                    let has_cuda_rt =
-                        (!want_freestanding && has_cuda) || pipe.hir.has_cuda_launches;
+                    let has_cuda_reg = !want_freestanding && has_cuda;
+                    let has_cuda_launches = pipe.hir.has_cuda_launches;
 
                     let dev_imgs = if has_cuda {
                         build_fatbin_images_for_device_mir(
@@ -1020,7 +1060,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                         merged_fatbin_imgs: merged_imgs,
                         embedded_fatbin_count: embedded_cnt,
                         is_cxx: tu.is_cxx,
-                        has_cuda_runtime: has_cuda_rt,
+                        has_cuda_registration: has_cuda_reg,
+                        has_cuda_launches,
                     })
                 })
             })
@@ -1034,12 +1075,14 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let mut merged_fatbin_images: Vec<FatbinImage> = Vec::new();
     let mut embedded_images = 0usize;
     let mut any_cxx_tu = false;
-    let mut any_cuda_runtime = false;
+    let mut any_cuda_registration = false;
+    let mut any_cuda_launches = false;
 
     for slot_res in compiled_slots {
         let slot = slot_res?;
         any_cxx_tu |= slot.is_cxx;
-        any_cuda_runtime |= slot.has_cuda_runtime;
+        any_cuda_registration |= slot.has_cuda_registration;
+        any_cuda_launches |= slot.has_cuda_launches;
         merged_fatbin_images.extend(slot.merged_fatbin_imgs);
         embedded_images += slot.embedded_fatbin_count;
 
@@ -1108,10 +1151,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     }
 
     // Build hosted or freestanding linker plan (CRT discovery, `-L`/`-l`, `PT_INTERP`, Nix `DT_RUNPATH`).
-    let mut plan = build_link_plan(inv, any_cxx_tu, any_cuda_runtime)?;
+    let mut plan = build_link_plan(inv, any_cxx_tu, any_cuda_registration, any_cuda_launches)?;
 
     if plan.needs_weak_cudart_stub {
-        let stub_bytes = synthesize_weak_cudart_fallback_object(ir_arch)?;
+        let stub_bytes = synthesize_weak_cudart_registration_stub(ir_arch)?;
         let memfd = SealedMemfd::create_from_bytes("gpucc_weak_cudart", &stub_bytes)
             .map_err(|e| format!("failed creating weak cudart SealedMemfd: {e}"))?;
         all_sealed_count += 1;
@@ -1238,15 +1281,43 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     {
         let _ = fs::create_dir_all(parent);
     }
-    fs::write(&out_path, &linked.bytes)
-        .map_err(|e| format!("failed writing output `{}`: {e}", out_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(&out_path) {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(&out_path, perms);
+    // Stage into a sibling temporary file, set `0755`, close the write fd, and atomically rename
+    // over `out_path` (matching `mold`/`lld` so rebuilding an active executable never hits `ETXTBSY`).
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_out = out_path.with_file_name(format!(
+        ".{}.gpucc_tmp_{}_{}",
+        out_name.as_deref().unwrap_or("a.out"),
+        std::process::id(),
+        nanos
+    ));
+    if fs::write(&tmp_out, &linked.bytes).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&tmp_out) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&tmp_out, perms);
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_out, &out_path) {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(format!("failed renaming output `{}`: {e}", out_path.display()));
+        }
+    } else {
+        fs::write(&out_path, &linked.bytes)
+            .map_err(|e| format!("failed writing output `{}`: {e}", out_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&out_path, perms);
+            }
         }
     }
 
@@ -1339,8 +1410,14 @@ pub fn compile_sources_to_link_objects(
                         ir_arch,
                         &local_be,
                     )?;
-                    let extra_asm =
-                        materialize_tu_host_asm_object(&mut pipe.split.host, &[], ir_arch, tu_idx)?;
+                    let asm_seed = format!("{name}#{tu_idx}");
+                    let extra_asm = materialize_tu_host_asm_object(
+                        &pipe.hir,
+                        &mut pipe.split.host,
+                        &[],
+                        ir_arch,
+                        &asm_seed,
+                    )?;
                     prune_unreferenced_host_externs(&mut pipe.split.host);
 
                     let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
