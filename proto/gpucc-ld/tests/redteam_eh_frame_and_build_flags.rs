@@ -1370,6 +1370,7 @@ mod aarch64_live {
         let crtend_s = gxx_print_file("crtendS.o");
         let libstdcxx_dir = gxx_print_file("libstdc++.so").parent().unwrap().to_path_buf();
         let libgcc_dir = gxx_print_file("libgcc_s.so.1").parent().unwrap().to_path_buf();
+        let libgcc_a_dir = gxx_print_file("libgcc.a").parent().unwrap().to_path_buf();
         let libc_dir = gxx_print_file("libc.so").parent().unwrap().to_path_buf();
 
         // TU0 (first on link line -> wins `DW.ref.__gxx_personality_v0` & `DW.ref._ZTIi` COMDATs,
@@ -1575,6 +1576,8 @@ int main() {
                 "-L",
                 libgcc_dir.to_str().unwrap(),
                 "-L",
+                libgcc_a_dir.to_str().unwrap(),
+                "-L",
                 libc_dir.to_str().unwrap(),
                 "-lstdc++",
                 "-lgcc_s",
@@ -1614,6 +1617,8 @@ int main() {
                 libstdcxx_dir.to_str().unwrap(),
                 "-L",
                 libgcc_dir.to_str().unwrap(),
+                "-L",
+                libgcc_a_dir.to_str().unwrap(),
                 "-L",
                 libc_dir.to_str().unwrap(),
                 "-lt1",
@@ -2178,6 +2183,7 @@ int main(void) {
         let crtend_s = gxx_print_file("crtendS.o");
         let libstdcxx_dir = gxx_print_file("libstdc++.so").parent().unwrap().to_path_buf();
         let libgcc_dir = gxx_print_file("libgcc_s.so.1").parent().unwrap().to_path_buf();
+        let libgcc_a_dir = gxx_print_file("libgcc.a").parent().unwrap().to_path_buf();
         let libc_dir = gxx_print_file("libc.so").parent().unwrap().to_path_buf();
 
         for (fname, sym) in [("icf_a.cpp", "fn_a"), ("icf_b.cpp", "fn_b")] {
@@ -2260,6 +2266,8 @@ int main() {
                 libstdcxx_dir.to_str().unwrap(),
                 "-L",
                 libgcc_dir.to_str().unwrap(),
+                "-L",
+                libgcc_a_dir.to_str().unwrap(),
                 "-L",
                 libc_dir.to_str().unwrap(),
                 "-lstdc++",

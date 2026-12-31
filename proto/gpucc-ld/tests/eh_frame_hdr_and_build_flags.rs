@@ -1807,6 +1807,10 @@ mod aarch64_live {
             .parent()
             .unwrap()
             .to_path_buf();
+        let libgcc_a_dir = gxx_print_file("libgcc.a")
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let libc_dir = gxx_print_file("libc.so").parent().unwrap().to_path_buf();
 
         // 1. `thrower_dso.cpp` -> `libthrower.so` linked by `gpucc-ld -shared --eh-frame-hdr --gc-sections`!
@@ -1871,6 +1875,8 @@ int dso_maybe_throw(int x, int* step_counter, int* dso_dtor_step) {
                 libstdcxx_dir.to_str().unwrap(),
                 "-L",
                 libgcc_dir.to_str().unwrap(),
+                "-L",
+                libgcc_a_dir.to_str().unwrap(),
                 "-L",
                 libc_dir.to_str().unwrap(),
                 "-lstdc++",
@@ -2015,6 +2021,8 @@ int main() {
                 "-L",
                 libgcc_dir.to_str().unwrap(),
                 "-L",
+                libgcc_a_dir.to_str().unwrap(),
+                "-L",
                 libc_dir.to_str().unwrap(),
                 "-lthrower",
                 "-lstdc++",
@@ -2096,6 +2104,8 @@ int main() {
                 libstdcxx_dir.to_str().unwrap(),
                 "-L",
                 libgcc_dir.to_str().unwrap(),
+                "-L",
+                libgcc_a_dir.to_str().unwrap(),
                 "-L",
                 libc_dir.to_str().unwrap(),
                 "-lthrower",
