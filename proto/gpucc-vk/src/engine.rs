@@ -8,8 +8,8 @@
 //!     (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) across staged and zero-copy scans.
 //!   - `DeviceCore` owns `VkDevice` + `Arc<VulkanInstance>` so `VkDevice` always outlives every
 //!     `BdaBuffer` / `UnifiedBuffer<T>` and `VkInstance`/`libvulkan.so.1` always outlives `VkDevice`.
-//!   - `UnifiedBuffer<T>` owns a zero-initialized, cache-coherent `HOST_CACHED` unified allocation
-//!     enabling safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU prefix scans.
+//!   - `UnifiedBuffer<T>` owns an invariant-initialized (`T::SAFE_INIT`), cache-coherent `HOST_CACHED`
+//!     unified allocation enabling safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU prefix scans.
 
 use crate::device::{PhysicalDeviceProbe, VulkanInstance};
 use crate::ffi::*;
@@ -29,21 +29,51 @@ use std::time::{Duration, Instant};
 const MIN_ARENA_SLAB_BYTES: usize = 256 * 1024;
 const SPINE_SUBALLOC_ALIGN: usize = 256;
 
-/// Marker trait for plain-old-data types safely transferable across host-mapped `BdaBuffer`s
-/// and valid under all-zero byte initialization (`UnifiedBuffer<T>`).
+/// Marker, safe-initialization, and domain-validation trait for plain-old-data types transferable
+/// across host-mapped `BdaBuffer`s and `UnifiedBuffer<T>`s.
 ///
 /// # Safety
-/// Implementors must be `#[repr(C)]` / primitive POD types where all-zero bit patterns are valid
-/// initialized values with no pointers, references, or padding UB hazards.
-pub unsafe trait BdaPod: Copy + Send + Sync + 'static {}
+/// Implementors must be `#[repr(C)]` / primitive POD types with no pointers, references, padding UB
+/// hazards, or rustc validity niches (any initialized byte pattern of size `size_of::<Self>()` must
+/// be bit-valid for `Self`; semantic domain invariants such as `AffineAlign`'s power-of-two alignment
+/// are preserved by `SAFE_INIT` and checked by `validate_invariants`).
+pub unsafe trait BdaPod: Copy + Send + Sync + 'static {
+    /// Canonical invariant-preserving initial value written across freshly allocated `UnifiedBuffer<Self>`s.
+    const SAFE_INIT: Self;
 
-unsafe impl BdaPod for u8 {}
-unsafe impl BdaPod for u32 {}
-unsafe impl BdaPod for u64 {}
-unsafe impl BdaPod for LexEndo16 {}
-unsafe impl BdaPod for AffineAlign {}
-unsafe impl BdaPod for BicyclicDyck {}
-unsafe impl BdaPod for PolyHashEndo64 {}
+    /// Validate any type-level domain invariants on elements read back from raw `BdaBuffer` bytes.
+    #[inline(always)]
+    fn validate_invariants(&self) -> bool {
+        true
+    }
+}
+
+unsafe impl BdaPod for u8 {
+    const SAFE_INIT: Self = 0;
+}
+unsafe impl BdaPod for u32 {
+    const SAFE_INIT: Self = 0;
+}
+unsafe impl BdaPod for u64 {
+    const SAFE_INIT: Self = 0;
+}
+unsafe impl BdaPod for LexEndo16 {
+    const SAFE_INIT: Self = Self::IDENTITY;
+}
+unsafe impl BdaPod for AffineAlign {
+    const SAFE_INIT: Self = Self::IDENTITY;
+
+    #[inline(always)]
+    fn validate_invariants(&self) -> bool {
+        self.align().is_power_of_two() && self.pre_pad() < self.align()
+    }
+}
+unsafe impl BdaPod for BicyclicDyck {
+    const SAFE_INIT: Self = Self::IDENTITY;
+}
+unsafe impl BdaPod for PolyHashEndo64 {
+    const SAFE_INIT: Self = Self::IDENTITY;
+}
 
 /// Trait binding an algebraic `Monoid + BdaPod` element type to its Vulkan 1.4 SPIR-V 1.6 pipeline family.
 pub trait GpuMonoid: Monoid + BdaPod {
@@ -195,6 +225,12 @@ impl BdaBuffer {
             unsafe {
                 ptr::copy_nonoverlapping(self.mapped.cast::<T>(), out.as_mut_ptr(), len);
                 out.set_len(len);
+            }
+            if !out.iter().all(T::validate_invariants) {
+                return Err(
+                    "BdaBuffer::read_vec encountered element violating BdaPod type invariant"
+                        .into(),
+                );
             }
         }
         Ok(out)
@@ -701,7 +737,7 @@ impl VulkanComputeEngine {
         Self::alloc_bda_buffer_on_core(&self.core, byte_len, MIN_ARENA_SLAB_BYTES, role)
     }
 
-    /// Allocate a zero-initialized, cache-coherent `UnifiedBuffer<T>` of `len` elements.
+    /// Allocate an invariant-initialized (`T::SAFE_INIT`), cache-coherent `UnifiedBuffer<T>` of `len` elements.
     pub fn alloc_unified_buffer<T: BdaPod>(&self, len: usize) -> Result<UnifiedBuffer<T>, String> {
         let elem_size = std::mem::size_of::<T>();
         assert!(
@@ -725,9 +761,13 @@ impl VulkanComputeEngine {
                 std::mem::align_of::<T>()
             ));
         }
-        if byte_len > 0 {
+        if len > 0 {
             unsafe {
-                ptr::write_bytes(inner.mapped, 0, byte_len);
+                let slots = std::slice::from_raw_parts_mut(
+                    inner.mapped.cast::<std::mem::MaybeUninit<T>>(),
+                    len,
+                );
+                slots.fill(std::mem::MaybeUninit::new(T::SAFE_INIT));
             }
         }
         Ok(UnifiedBuffer {
@@ -832,7 +872,9 @@ impl VulkanComputeEngine {
                     (core.fns.free_memory)(core.device, memory, ptr::null());
                     return Err(format!("vkMapMemory failed: {rc}"));
                 }
-                mapped_void.cast::<u8>()
+                let ptr_u8 = mapped_void.cast::<u8>();
+                ptr::write_bytes(ptr_u8, 0, alloc_bytes);
+                ptr_u8
             } else {
                 ptr::null_mut()
             };

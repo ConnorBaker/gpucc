@@ -910,8 +910,6 @@ impl VulkanLoader {
             "libvulkan.so.1".to_string(),
             "/usr/lib/aarch64-linux-gnu/libvulkan.so.1".to_string(),
             "/usr/lib/x86_64-linux-gnu/libvulkan.so.1".to_string(),
-            "/nix/store/0pgjzh61dydp7hx7i9c10r8flqdsr5na-vulkan-loader-1.4.363.0/lib/libvulkan.so.1"
-                .to_string(),
         ]);
 
         let mut errors = Vec::new();

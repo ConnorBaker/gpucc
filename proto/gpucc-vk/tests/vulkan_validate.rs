@@ -28,6 +28,13 @@ use gpucc_vk::spirv_emit::{
 use std::sync::Arc;
 use std::thread;
 
+fn expect_dual_default_icds() -> bool {
+    std::path::Path::new("/dev/nvidia0").exists()
+        && std::env::var_os("GPUCC_PURE_SANDBOX").is_none()
+        && std::env::var_os("VK_DRIVER_FILES").is_none()
+        && std::env::var_os("VK_ICD_FILENAMES").is_none()
+}
+
 #[test]
 fn spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels() {
     let mut validated_count = 0usize;
@@ -98,10 +105,26 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
     let mut prefixes = exc_prefixes;
     prefixes.push(total_hash);
 
+    assert_eq!(invert_odd_u64(0), None);
+    assert_eq!(invert_odd_u64(42), None);
+    assert_eq!(
+        PolyHashEndo64::slice_from_prefixes(PolyHashEndo64::new(2, 5), PolyHashEndo64::new(4, 9)),
+        None
+    );
+    assert_eq!(PolyHashEndo64::slice_range(&prefixes, 5, 4), None);
+    assert_eq!(
+        PolyHashEndo64::slice_range(&prefixes, 0, prefixes.len()),
+        None
+    );
+
     for l in 0..corpus.len() {
         for r in l..=corpus.len() {
-            let o1_sub = PolyHashEndo64::slice_from_prefixes(prefixes[l], prefixes[r])
+            let o1_sub = PolyHashEndo64::slice_range(&prefixes, l, r)
                 .expect("odd DEFAULT_BASE power is always invertible mod 2^64");
+            assert_eq!(
+                PolyHashEndo64::slice_from_prefixes(prefixes[l], prefixes[r]),
+                Some(o1_sub)
+            );
             let direct_sub = corpus[l..r]
                 .iter()
                 .fold(PolyHashEndo64::IDENTITY, |acc, &b| {
@@ -109,7 +132,7 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
                 });
             assert_eq!(
                 o1_sub, direct_sub,
-                "O(1) PolyHashEndo64::slice_from_prefixes mismatch on slice [{l}..{r})"
+                "O(1) PolyHashEndo64::slice_range mismatch on slice [{l}..{r})"
             );
         }
     }
@@ -134,7 +157,7 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
     };
     for _ in 0..600 {
         let odd = next_u64() | 1;
-        assert_eq!(odd.wrapping_mul(invert_odd_u64(odd)), 1);
+        assert_eq!(odd.wrapping_mul(invert_odd_u64(odd).unwrap()), 1);
 
         // AffineAlign
         let a = AffineAlign::field(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
@@ -236,6 +259,54 @@ fn strict_vulkan14_rejection_drop_order_and_8_thread_concurrency() {
     assert!(scratch_buf.read_vec::<AffineAlign>(1).is_err());
     drop(scratch_buf);
 
+    // Regression test for Red-Team [HIGH]: `BdaBuffer::read_vec::<AffineAlign>` MUST reject zeroed/invalid
+    // raw bytes (`a == 0` or `p >= a`) instead of constructing an invariant-breaking `AffineAlign`!
+    {
+        let mut raw_buf = engine.alloc_bda_buffer(256).expect("alloc raw_buf");
+        assert!(
+            raw_buf.read_vec::<AffineAlign>(1).is_err(),
+            "Freshly zeroed BdaBuffer must reject read_vec::<AffineAlign> (align == 0)"
+        );
+        raw_buf.write_slice(&[0u8; 32]).expect("write zeroed bytes");
+        assert!(
+            raw_buf.read_vec::<AffineAlign>(1).is_err(),
+            "BdaBuffer::read_vec::<AffineAlign> must reject zeroed raw bytes (align == 0)"
+        );
+        // Also test non-power-of-two align = 3 and pre_pad >= align (`p = 4, a = 4`)
+        raw_buf
+            .write_slice(&[0u32, 3u32, 8u32, 0u32])
+            .expect("write align=3");
+        assert!(raw_buf.read_vec::<AffineAlign>(1).is_err());
+        raw_buf
+            .write_slice(&[4u32, 4u32, 8u32, 0u32])
+            .expect("write p=4, a=4");
+        assert!(raw_buf.read_vec::<AffineAlign>(1).is_err());
+    }
+
+    // Regression test for Red-Team [HIGH]: untouched `alloc_unified_buffer::<AffineAlign>(257)`
+    // (spanning 2 tiles > 256) initializes every slot to `AffineAlign::IDENTITY` (`a = 1`) and
+    // scans identically on CPU and GPU in both debug and release builds!
+    {
+        let mut untouched_aff = engine
+            .alloc_unified_buffer::<AffineAlign>(257)
+            .expect("alloc_unified_buffer::<AffineAlign>(257)");
+        assert_eq!(untouched_aff[0], AffineAlign::IDENTITY);
+        assert_eq!(untouched_aff[256], AffineAlign::IDENTITY);
+        let cpu_inc = cpu_inclusive_scan(&untouched_aff);
+        let (cpu_exc, _) = cpu_exclusive_scan(&untouched_aff);
+        let mut gpu_out = engine
+            .alloc_unified_buffer::<AffineAlign>(257)
+            .expect("alloc gpu_out");
+        engine
+            .scan_inclusive_zero_copy(&untouched_aff, &mut gpu_out)
+            .expect("scan untouched_aff inclusive");
+        assert_eq!(gpu_out.as_slice(), cpu_inc.as_slice());
+        engine
+            .scan_exclusive_in_place_zero_copy(&mut untouched_aff, 257)
+            .expect("scan untouched_aff exclusive in-place");
+        assert_eq!(untouched_aff.as_slice(), cpu_exc.as_slice());
+    }
+
     // Exploit 5.3: 8 concurrent threads running all 4 monoids on shared `Arc<VulkanComputeEngine>`
     let shared_eng = Arc::new(engine);
     let mut handles = Vec::new();
@@ -305,10 +376,8 @@ fn redteam_lexical_polarity_breaks_4a_to_4d_on_gb10_and_lavapipe() {
         .filter(|d| d.supports_gpucc_bda_compute())
         .map(|d| VulkanComputeEngine::new(&inst, d).expect("engine"))
         .collect();
-    let expect_nvidia = std::path::Path::new("/dev/nvidia0").exists()
-        && std::env::var_os("GPUCC_PURE_SANDBOX").is_none();
     assert!(!engines.is_empty(), "Expected >= 1 Vulkan 1.4 BDA engine");
-    if expect_nvidia && std::env::var_os("VK_DRIVER_FILES").is_none() {
+    if expect_dual_default_icds() {
         assert!(
             engines.len() >= 2,
             "Expected both NVIDIA GB10 and Mesa lavapipe engines when /dev/nvidia0 is present"
@@ -397,9 +466,7 @@ fn all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe() {
     let devices = inst.probe_devices().expect("probe_devices");
     assert!(!devices.is_empty());
 
-    let expect_nvidia = std::path::Path::new("/dev/nvidia0").exists()
-        && std::env::var_os("GPUCC_PURE_SANDBOX").is_none();
-    if expect_nvidia && std::env::var_os("VK_DRIVER_FILES").is_none() {
+    if expect_dual_default_icds() {
         let has_gpu = devices.iter().any(|d| {
             d.device_kind.is_gpu()
                 && d.supports_gpucc_bda_compute()

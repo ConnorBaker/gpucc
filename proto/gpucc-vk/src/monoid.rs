@@ -1,9 +1,13 @@
 //! Shared `#[repr(C)]` Algebraic Compiler/Linker Monoids, C++20 Splice + Raw-String Pipeline,
 //! & Pure-Rust CPU Reference Scans (RFC-0001 §3.1, §3.2, & §3.4).
 //!
-//! All four monoids (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) are strictly
-//! associative, non-commutative, and bitwise-identical between pure-Rust CPU scans and Vulkan 1.4
-//! `PhysicalStorageBuffer64` SPIR-V 1.6 compute kernels.
+//! Algebraic Associativity Domains & CPU/SPIR-V 1.6 Bit-Exactness:
+//!   - `LexEndo16`, `AffineAlign`, and `PolyHashEndo64` are unconditionally associative over all
+//!     bit-valid `u32`/`u64` states (including modular $2^{64}$ wraparound).
+//!   - `BicyclicDyck` is strictly associative over the non-overflowing delimiter domain
+//!     $\sum \text{closes} \le \text{u32::MAX} \land \sum \text{opens} \le \text{u32::MAX}$
+//!     (which holds unconditionally for every single-delimiter token stream of length $N \le \text{u32::MAX}$),
+//!     and matches SPIR-V `GLSL.std.450` `UMin` + `OpIAdd` + `OpISub` bit-for-bit.
 
 /// Associative (not necessarily commutative!) monoid trait shared with Vulkan 1.4 compute kernels.
 pub trait Monoid: Copy + Clone + PartialEq + Eq + core::fmt::Debug + Send + Sync + 'static {
@@ -604,6 +608,15 @@ impl Monoid for AffineAlign {
 
 /// 8-byte aligned associative bicyclic monoid `(closes, opens)` for Pass 2 delimiter nesting
 /// depth (`(`, `{`, `[` vs `)`, `}`, `]`) and preprocessor `#if...#endif` tree scans.
+///
+/// # Algebraic Associativity Domain
+/// Over $\mathbb{N} \times \mathbb{N}$, `(a, b) * (c, d) = (a + c - min(b, c), d + b - min(b, c))` is
+/// the free bicyclic monoid. In 32-bit hardware registers, `BicyclicDyck::combine` is strictly
+/// associative over the domain $\sum \text{closes} \le \text{u32::MAX} \land \sum \text{opens} \le \text{u32::MAX}$,
+/// which holds unconditionally for every single-delimiter token stream of length $N \le \text{u32::MAX}$
+/// (the `n: u32` scan bound). Because `UMin` on `{0..=u32::MAX}` is not a congruence mod $2^{32}$
+/// (and saturating `u32` arithmetic is likewise non-associative at `u32::MAX`), wrapping `u32`
+/// addition/subtraction is used solely for panic-free bit-exact parity with SPIR-V `UMin` + `OpIAdd` + `OpISub`.
 #[repr(C, align(8))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct BicyclicDyck {
@@ -702,19 +715,21 @@ pub struct PolyHashEndo64 {
 const _: () = assert!(std::mem::size_of::<PolyHashEndo64>() == 16);
 const _: () = assert!(std::mem::align_of::<PolyHashEndo64>() == 16);
 
-/// Compute the multiplicative inverse of any odd `x` in $\mathbb{Z}_{2^{64}}^\times$ via 5 Newton-Raphson steps.
+/// Compute the multiplicative inverse of `x` in $\mathbb{Z}_{2^{64}}^\times$ via 5 Newton-Raphson
+/// steps, returning `None` if `x` is even (`(x & 1) == 0`, not an invertible unit mod $2^{64}$).
 #[inline(always)]
-pub const fn invert_odd_u64(x: u64) -> u64 {
-    debug_assert!((x & 1) == 1, "invert_odd_u64 requires an odd u64 unit");
-    // Initial 4-bit inverse: x * x * x == x^-1 (mod 16) for all odd x, or x^-1 == x (mod 8) -> 3 bits,
-    // 5 Newton steps 3 -> 6 -> 12 -> 24 -> 48 -> 64 bits exact!
+pub const fn invert_odd_u64(x: u64) -> Option<u64> {
+    if (x & 1) == 0 {
+        return None;
+    }
+    // x^-1 == x (mod 8) gives 3 exact bits for every odd x; 5 Newton steps 3 -> 6 -> 12 -> 24 -> 48 -> 64 bits.
     let mut inv = x;
     inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
     inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
     inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
     inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
     inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
-    inv
+    Some(inv)
 }
 
 impl PolyHashEndo64 {
@@ -759,10 +774,9 @@ impl PolyHashEndo64 {
     /// Equivalently computes `(BASE^(r - l), H[r] - H[l] * BASE^(r - l))` mod $2^{64}$ with zero tables!
     #[inline(always)]
     pub const fn slice_from_prefixes(prefix_l: Self, prefix_r: Self) -> Option<Self> {
-        if (prefix_l.mul & 1) == 0 {
+        let Some(inv_ml) = invert_odd_u64(prefix_l.mul) else {
             return None;
-        }
-        let inv_ml = invert_odd_u64(prefix_l.mul);
+        };
         let mul_sub = prefix_r.mul.wrapping_mul(inv_ml);
         let hash_sub = prefix_r
             .hash
@@ -771,6 +785,18 @@ impl PolyHashEndo64 {
             mul: mul_sub,
             hash: hash_sub,
         })
+    }
+
+    /// Query the exact subrange composition `in[l] ⊗ ... ⊗ in[r - 1]` in $O(1)$ time from a
+    /// `(N + 1)`-element prefix slice (`prefixes[0] == IDENTITY`, `prefixes[k] = in[0..k]`).
+    ///
+    /// Returns `None` if `l > r`, `r >= prefixes.len()`, or `prefixes[l].mul` is even.
+    #[inline(always)]
+    pub const fn slice_range(prefixes: &[Self], l: usize, r: usize) -> Option<Self> {
+        if l > r || r >= prefixes.len() {
+            return None;
+        }
+        Self::slice_from_prefixes(prefixes[l], prefixes[r])
     }
 }
 
