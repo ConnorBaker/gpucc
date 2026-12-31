@@ -3,15 +3,6 @@
 version = 4
 
 [[package]]
-name = "gpucc-clang-bridge"
-version = "0.1.0"
-dependencies = [
- "gpucc-driver",
- "gpucc-ir",
- "gpucc-ld",
-]
-
-[[package]]
 name = "gpucc-driver"
 version = "0.1.0"
 
