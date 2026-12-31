@@ -7,6 +7,7 @@ pub mod codegen_ptx;
 pub mod codegen_x86_64;
 pub mod constexpr_eval;
 pub mod cuda_abi;
+#[path = "cxx/mod.rs"]
 pub mod cxx_frontend;
 pub mod dyck;
 pub mod elf_obj;

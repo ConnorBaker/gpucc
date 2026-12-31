@@ -1,0 +1,663 @@
+//! Clean-Room Algebraic C++17/20 & Single-Source CUDA Frontend (`cxx_frontend`).
+//!
+//! Modular architecture (`src/cxx/`):
+//! - `cursor`: Pass 1/2 C++17/CUDA token dialect & attribute cursor
+//! - `ast`: Syntactic AST (templates, inheritance, virtuals, type traits, CUDA launches & `__shared__`)
+//! - `parser_decl` / `parser_expr`: Recursive-descent declaration & expression parsers
+//! - `types`: Semantic type table, concrete classes/enums/vtables & template substitution environment
+//! - `templates`: Class template monomorphizer, `[temp.class.order]`, `_ZTV` vtables & `constexpr` bridge
+//! - `overload`: Overload resolution, template deduction, `libstdc++` type traits & Itanium mangling
+//! - `lower_stmt`: Function/statement lowering, NRVO, full-expression RAII & ctor/dtor chaining
+//! - `lower_expr`: Expression lowering (members, operators, folds, type traits)
+//! - `lower_call`: Direct/virtual calls, CUDA `<<<...>>>` launches, device intrinsics & lambda closures
+
+mod ast;
+mod constexpr_bridge;
+mod cursor;
+mod lower_call;
+mod lower_class;
+mod lower_expr;
+mod lower_stmt;
+mod overload;
+mod parser_decl;
+mod parser_expr;
+mod parser_type;
+mod templates;
+mod traits;
+mod types;
+
+use std::collections::{HashMap, HashSet};
+
+use crate::algebra::{ComputeBackend, SequentialBackend};
+use crate::dyck::{analyze_delimiters, DyckTree};
+use crate::hir::{
+    ExecSpace, HirConstantVar, HirFunc, HirModule, HirOpKind, HirType, HirTypeTable,
+    MonomorphStats, SymLinkage, TypeId,
+};
+use crate::itanium_mangle::{mangle_global_var, AbiLinkage, NameSegment};
+use crate::lexer::{lex_source, TokTable};
+
+use self::ast::{CxxConstantVarAst, CxxExpr, CxxParsedUnit, UnaryOp};
+use self::cursor::{cxx_token_dialect, has_cxx17_tokens, join_ns_name, lex_cxx_source, TokCursor};
+use self::parser_decl::CxxParser;
+use self::types::{CxxCompiler, CxxType, FuncInstanceId, TemplateSubstEnv};
+
+pub fn should_use_cxx_frontend<B: ComputeBackend>(sources: &[(&str, &str)], backend: &B) -> bool {
+    classify_and_prelex(sources, backend).0
+}
+
+/// Classify `sources` for C++17/20 vs C/CUDA-C lowering while preserving any Pass 1 token tables
+/// lexed during `.cu` inspection so the chosen frontend never re-runs Pass 1.
+pub(crate) fn classify_and_prelex<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+) -> (bool, Option<Vec<TokTable>>) {
+    for &(fname, _) in sources {
+        let lower = fname.to_ascii_lowercase();
+        if lower.ends_with(".cpp")
+            || lower.ends_with(".cc")
+            || lower.ends_with(".cxx")
+            || lower.ends_with(".hpp")
+            || lower.ends_with(".hh")
+            || lower.ends_with(".hxx")
+            || lower.ends_with(".cuh")
+            || fname.ends_with(".C")
+        {
+            return (true, None);
+        }
+    }
+    if sources
+        .iter()
+        .all(|&(fname, _)| fname.to_ascii_lowercase().ends_with(".c"))
+    {
+        return (false, None);
+    }
+
+    // For `.cu` (or mixed `.c` + `.cu`) batches, lex every TU once and dispatch single-source
+    // C++17/20 CUDA `.cu` TUs to `cxx_frontend` while pure CUDA-C `.cu` TUs stay on `hir.rs`.
+    let prelexed: Vec<TokTable> = if sources.len() > 1 {
+        let seq = SequentialBackend;
+        backend.parallel_compile_items(sources, |_, &(_, src)| lex_source(src, &seq))
+    } else {
+        sources
+            .iter()
+            .map(|&(_, src)| lex_source(src, backend))
+            .collect()
+    };
+
+    let mut uses_cxx17 = false;
+    for ((fname, src), raw) in sources.iter().zip(prelexed.iter()) {
+        if fname.to_ascii_lowercase().ends_with(".c") {
+            continue;
+        }
+        uses_cxx17 = uses_cxx17 || has_cxx17_tokens(src, raw);
+    }
+    (uses_cxx17, Some(prelexed))
+}
+
+const CXX_FRONTEND_STACK_BYTES: usize = 256 << 20;
+
+/// Compile one or more C++17/20 or CUDA C++17 `(filename, source)` translation units into `HirModule`.
+pub fn lower_cxx_sources_to_hir<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+) -> Result<HirModule, String> {
+    lower_cxx_sources_to_hir_prelexed(sources, None, backend)
+}
+
+pub(crate) fn lower_cxx_sources_to_hir_prelexed<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
+    backend: &B,
+) -> Result<HirModule, String> {
+    std::thread::scope(|scope| {
+        let spawned = std::thread::Builder::new()
+            .name("gpucc-cxx-frontend".to_string())
+            .stack_size(CXX_FRONTEND_STACK_BYTES)
+            .spawn_scoped(scope, || {
+                lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend)
+            });
+        match spawned {
+            Ok(handle) => handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Err(_) => lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend),
+        }
+    })
+}
+
+fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
+    backend: &B,
+) -> Result<HirModule, String> {
+    struct RawTu<'a> {
+        src: &'a str,
+        tokens: TokTable,
+        dyck: DyckTree,
+    }
+
+    // Phase 1: Parallel Pass 1 (`DfaEndo` Lexer) + Pass 2 (`DyckMonoid` Delimiter Tree)!
+    let raw_tus: Vec<RawTu<'_>> = backend
+        .parallel_compile_items(sources, |tu_idx, &(fname, src)| {
+            let seq = SequentialBackend;
+            if sources.len() > 1 {
+                let tokens = match prelexed {
+                    Some(pre) => cxx_token_dialect(src, &pre[tu_idx]),
+                    None => lex_cxx_source(src, &seq),
+                };
+                let dyck = analyze_delimiters(&tokens, &seq)
+                    .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
+                Ok(RawTu { src, tokens, dyck })
+            } else {
+                let tokens = match prelexed {
+                    Some(pre) => cxx_token_dialect(src, &pre[tu_idx]),
+                    None => lex_cxx_source(src, backend),
+                };
+                let dyck = analyze_delimiters(&tokens, backend)
+                    .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
+                Ok(RawTu { src, tokens, dyck })
+            }
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, String>>()?;
+
+    let mut compiler = CxxCompiler::new(SequentialBackend);
+
+    // Phase 2: Parse all C++17 / CUDA C++17 translation units into `CxxParsedUnit`.
+    let mut all_global_consts = Vec::new();
+    let mut all_constant_vars: Vec<CxxConstantVarAst> = Vec::new();
+    let mut all_enums = Vec::new();
+    let mut all_static_asserts = Vec::new();
+    let mut all_explicit_insts = Vec::new();
+    let mut parser = CxxParser::new(0);
+
+    for (tu_idx, tu) in raw_tus.iter().enumerate() {
+        parser.tu_idx = tu_idx;
+        let mut unit = CxxParsedUnit::default();
+        let mut cur = TokCursor::new(tu.src, &tu.tokens, &tu.dyck, 0, tu.tokens.len());
+        parser.parse_unit(&mut cur, &mut unit)?;
+
+        for alias in unit.aliases {
+            let fq = join_ns_name(&alias.ns_path, &alias.name);
+            compiler.alias_asts.insert(fq, alias);
+        }
+        for (ns, target_ns) in unit.using_namespaces {
+            compiler
+                .using_namespaces
+                .entry(ns.join("::"))
+                .or_default()
+                .push(target_ns);
+        }
+        for cls in unit.classes {
+            let fq = join_ns_name(&cls.ns_path, &cls.name);
+            let idx = compiler.class_asts.len();
+            compiler.class_asts.push(cls);
+            compiler.class_groups.entry(fq).or_default().push(idx);
+        }
+        for fn_ast in unit.funcs {
+            let idx = compiler.func_asts.len();
+            compiler
+                .func_by_short_name
+                .entry(fn_ast.name.clone())
+                .or_default()
+                .push(idx);
+            compiler.func_asts.push(fn_ast);
+        }
+        all_enums.extend(unit.enums);
+        all_global_consts.extend(unit.global_consts);
+        all_constant_vars.extend(unit.constant_vars);
+        all_static_asserts.extend(unit.static_asserts);
+        all_explicit_insts.extend(unit.explicit_insts);
+    }
+
+    // Phase 3: Instantiate enums, global `constexpr` constants, concrete structs/classes,
+    // CUDA `__constant__` variables, and top-level/namespace `static_assert`s!
+    let empty_env = TemplateSubstEnv::default();
+
+    for en_ast in &all_enums {
+        let _ = compiler.instantiate_enum(en_ast, None, &empty_env)?;
+    }
+
+    for (ns, cname, cty_e, cinit) in &all_global_consts {
+        let cty = compiler.resolve_type_expr(cty_e, ns, None, &empty_env)?;
+        let mut val = compiler.eval_cxx_constexpr(cinit, ns, None, &empty_env, &HashMap::new())?;
+        if let Some(ik) = cty.const_int_kind_with_enums(&compiler.enums) {
+            val = val.cast_to_int(ik)?;
+        }
+        let fq = join_ns_name(ns, cname);
+        compiler.const_env.insert_const(fq, val);
+    }
+
+    let top_level_func_count = compiler.func_asts.len();
+
+    let concrete_class_fqs: Vec<String> = compiler
+        .class_groups
+        .iter()
+        .filter_map(|(fq, indices)| {
+            let is_non_tmpl = indices.iter().any(|&i| {
+                let c = &compiler.class_asts[i];
+                c.tparams.is_empty() && c.spec_pattern.is_none() && c.has_body
+            });
+            is_non_tmpl.then(|| fq.clone())
+        })
+        .collect();
+
+    let mut concrete_cids = Vec::with_capacity(concrete_class_fqs.len());
+    for fq in &concrete_class_fqs {
+        concrete_cids.push(compiler.instantiate_or_get_class(fq, None, &[], None, &empty_env)?);
+    }
+
+    for cvar in &all_constant_vars {
+        register_cxx_constant_var(&mut compiler, cvar, &empty_env)?;
+    }
+
+    for (ns, sa_cond, sa_msg) in &all_static_asserts {
+        let val = compiler.eval_cxx_constexpr(sa_cond, ns, None, &empty_env, &HashMap::new())?;
+        if !val.as_bool()? {
+            return Err(if sa_msg.is_empty() {
+                "static_assert failed".to_string()
+            } else {
+                format!("static_assert failed: {sa_msg}")
+            });
+        }
+    }
+
+    // Queue all inline methods of concrete non-template classes!
+    for &cid in &concrete_cids {
+        let mids = compiler.classes[cid.0 as usize].method_ast_ids.clone();
+        for mid in mids {
+            let m = &compiler.func_asts[mid];
+            if m.tparams.is_empty() && m.body.is_some() && !m.is_deleted {
+                let _ = compiler.get_or_queue_func_instance(mid, Some(cid), &[])?;
+            }
+        }
+    }
+
+    // Queue all concrete top-level non-template functions AND out-of-line methods!
+    for idx in 0..top_level_func_count {
+        let ast = compiler.func_asts[idx].clone();
+        if !ast.tparams.is_empty() || ast.body.is_none() || ast.is_deleted {
+            continue;
+        }
+        if let Some(ref enc_qn) = ast.enclosing_class {
+            if let Some(fq_cls) =
+                compiler.resolve_class_group_fq(&ast.ns_path, enc_qn, enc_qn.segments.len())
+            {
+                let raw_targs = enc_qn.segments.last().unwrap().1.as_deref();
+                if let Ok(cid) = compiler.instantiate_or_get_class(
+                    &fq_cls,
+                    raw_targs,
+                    &ast.ns_path,
+                    None,
+                    &empty_env,
+                ) {
+                    let already_on_cls = compiler.classes[cid.0 as usize]
+                        .method_ast_ids
+                        .iter()
+                        .any(|&mid| {
+                            let m = &compiler.func_asts[mid];
+                            m.name == ast.name
+                                && m.params.len() == ast.params.len()
+                                && m.is_const_method == ast.is_const_method
+                        });
+                    if !already_on_cls {
+                        compiler.classes[cid.0 as usize].method_ast_ids.push(idx);
+                        let _ = compiler.get_or_queue_func_instance(idx, Some(cid), &[])?;
+                    }
+                }
+            }
+        } else {
+            let _ = compiler.get_or_queue_func_instance(idx, None, &[])?;
+        }
+    }
+
+    // Queue any explicit function template instantiations (`template Ret fn<Args...>(params);`)!
+    for exp_inst in &all_explicit_insts {
+        let mut p_tys = Vec::with_capacity(exp_inst.params.len());
+        for p in &exp_inst.params {
+            p_tys.push(compiler.resolve_type_expr(&p.ty, &exp_inst.ns_path, None, &empty_env)?);
+        }
+        let lvals = vec![true; p_tys.len()];
+        let _ = compiler.resolve_free_or_static_call(
+            &exp_inst.qual_name,
+            &p_tys,
+            &lvals,
+            &exp_inst.ns_path,
+            None,
+            &empty_env,
+        )?;
+    }
+
+    // Phase 4: Worklist monomorphization & HIR body lowering loop!
+    let mut processed: HashSet<FuncInstanceId> = HashSet::new();
+    while !compiler.pending_func_queue.is_empty() {
+        let batch = std::mem::take(&mut compiler.pending_func_queue);
+        for fid in batch {
+            if processed.insert(fid) {
+                compiler.lowering_inst_depth =
+                    Some(compiler.func_instances[fid.0 as usize].inst_depth);
+                compiler.lower_single_func_instance(fid)?;
+            }
+        }
+    }
+
+    // Remove any `extern` prototype that was also concretely defined in the module!
+    let defined_syms: HashSet<String> = compiler
+        .lowered_funcs
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    compiler
+        .extern_funcs
+        .retain(|ef| !defined_syms.contains(&ef.name));
+
+    // Phase 5: Propagate GPU device reachability & topologically order `HirModule::funcs`!
+    propagate_device_exec_space(&mut compiler.lowered_funcs);
+    let ordered_funcs = topo_sort_hir_funcs(compiler.lowered_funcs);
+
+    let monomorph_stats = MonomorphStats {
+        total_call_sites: compiler.total_template_calls,
+        unique_instantiations: compiler.unique_template_insts.len(),
+        instantiated_names: compiler.unique_template_insts,
+    };
+
+    Ok(HirModule {
+        types: compiler.types,
+        globals: compiler.globals,
+        extern_funcs: compiler.extern_funcs,
+        funcs: ordered_funcs,
+        rodata_strings: compiler.rodata_strings,
+        constant_vars: compiler.constant_vars,
+        has_cuda_launches: compiler.has_cuda_launches,
+        monomorph_stats,
+    })
+}
+
+fn register_cxx_constant_var<B: ComputeBackend + Clone>(
+    compiler: &mut CxxCompiler<B>,
+    cvar: &CxxConstantVarAst,
+    env: &TemplateSubstEnv,
+) -> Result<(), String> {
+    let elem_cxx_ty = compiler.resolve_type_expr(&cvar.elem_ty, &cvar.ns_path, None, env)?;
+    let elem_hir = elem_cxx_ty.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
+    let elem_sz = compiler.types.size_of(elem_hir).max(1);
+    let align = compiler.types.align_of(elem_hir).max(4);
+
+    let (is_array, count) = match &cvar.array_len {
+        None => (false, 1u32),
+        Some(Some(len_e)) => {
+            let n = compiler
+                .eval_cxx_constexpr(len_e, &cvar.ns_path, None, env, &HashMap::new())?
+                .as_i64()?;
+            if n <= 0 {
+                return Err(format!("invalid `__constant__` array size {n} on `{}`", cvar.name));
+            }
+            (true, n as u32)
+        }
+        Some(None) => {
+            if let Some(CxxExpr::InitList(elems)) = &cvar.init
+                && !elems.is_empty()
+            {
+                (true, elems.len() as u32)
+            } else {
+                (true, 1u32)
+            }
+        }
+    };
+
+    let var_ty = if is_array {
+        compiler.types.intern_array(elem_hir, count)
+    } else {
+        elem_hir
+    };
+    let byte_size = elem_sz * count;
+
+    let sym_name = if cvar.ns_path.is_empty() {
+        cvar.name.clone()
+    } else {
+        let mut segs: Vec<NameSegment> = cvar
+            .ns_path
+            .iter()
+            .map(|s| NameSegment::ident(s.clone()))
+            .collect();
+        segs.push(NameSegment::ident(cvar.name.clone()));
+        mangle_global_var(AbiLinkage::CxxItanium, &segs)
+    };
+    let fq = join_ns_name(&cvar.ns_path, &cvar.name);
+
+    let init_bytes = if let Some(ref init_e) = cvar.init {
+        let mut bytes = vec![0u8; byte_size as usize];
+        match (is_array, init_e) {
+            (true, CxxExpr::InitList(elems)) => {
+                for (i, item) in elems.iter().take(count as usize).enumerate() {
+                    write_const_elem_bytes(
+                        compiler,
+                        item,
+                        &cvar.ns_path,
+                        env,
+                        elem_hir,
+                        &mut bytes[(i * elem_sz as usize)..((i + 1) * elem_sz as usize)],
+                    )?;
+                }
+            }
+            (false, expr) => {
+                write_const_elem_bytes(compiler, expr, &cvar.ns_path, env, elem_hir, &mut bytes)?;
+            }
+            _ => {}
+        }
+        Some(bytes)
+    } else {
+        None
+    };
+
+    let linkage = if cvar.is_static {
+        SymLinkage::Local
+    } else {
+        SymLinkage::Global
+    };
+
+    if let Some(&existing_idx) = compiler.constant_var_by_fq.get(&fq) {
+        let entry = &mut compiler.constant_vars[existing_idx as usize];
+        if entry.is_extern && !cvar.is_extern {
+            entry.is_extern = false;
+            entry.var_ty = var_ty;
+            entry.byte_size = byte_size;
+            entry.init_bytes = init_bytes;
+        }
+        return Ok(());
+    }
+
+    let idx = compiler.constant_vars.len() as u32;
+    let var_cxx_ty = if is_array {
+        CxxType::Ptr(Box::new(elem_cxx_ty))
+    } else {
+        elem_cxx_ty
+    };
+    compiler.constant_vars.push(HirConstantVar {
+        name: sym_name,
+        elem_ty: elem_hir,
+        var_ty,
+        is_array,
+        byte_size,
+        align,
+        linkage,
+        is_extern: cvar.is_extern,
+        init_bytes,
+    });
+    compiler.constant_var_cxx_tys.push(var_cxx_ty);
+    compiler.constant_var_by_fq.insert(fq, idx);
+    Ok(())
+}
+
+fn write_const_elem_bytes<B: ComputeBackend + Clone>(
+    compiler: &mut CxxCompiler<B>,
+    expr: &CxxExpr,
+    ns: &[String],
+    env: &TemplateSubstEnv,
+    elem_hir: TypeId,
+    dst: &mut [u8],
+) -> Result<(), String> {
+    if elem_hir == HirTypeTable::F64 {
+        let d = match expr {
+            CxxExpr::Float64Lit(v) => *v,
+            CxxExpr::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } if matches!(inner.as_ref(), CxxExpr::Float64Lit(_)) => {
+                let CxxExpr::Float64Lit(v) = inner.as_ref() else {
+                    unreachable!()
+                };
+                -*v
+            }
+            other => {
+                let cv = compiler.eval_cxx_constexpr(other, ns, None, env, &HashMap::new())?;
+                match cv {
+                    crate::constexpr_eval::ConstVal::Float(f) => f64::from(f),
+                    other_cv => other_cv.as_i64()? as f64,
+                }
+            }
+        };
+        dst[..8].copy_from_slice(&d.to_le_bytes());
+        return Ok(());
+    }
+    let cv = compiler.eval_cxx_constexpr(expr, ns, None, env, &HashMap::new())?;
+    if elem_hir == HirTypeTable::F32 {
+        let f = match cv {
+            crate::constexpr_eval::ConstVal::Float(v) => v,
+            other_cv => other_cv.as_i64()? as f32,
+        };
+        dst[..4].copy_from_slice(&f.to_le_bytes());
+        return Ok(());
+    }
+    let iv = cv.as_i128()?;
+    match compiler.types.get(elem_hir) {
+        HirType::Bool | HirType::I8 | HirType::U8 => {
+            dst[0] = iv as u8;
+        }
+        HirType::I16 | HirType::U16 => {
+            dst[..2].copy_from_slice(&(iv as i16).to_le_bytes());
+        }
+        HirType::I32 | HirType::U32 => {
+            dst[..4].copy_from_slice(&(iv as i32).to_le_bytes());
+        }
+        _ => {
+            let n = dst.len().min(8);
+            dst[..n].copy_from_slice(&(iv as i64).to_le_bytes()[..n]);
+        }
+    }
+    Ok(())
+}
+
+fn propagate_device_exec_space(funcs: &mut [HirFunc]) {
+    // Any `HostDevice` function containing PTX inline `asm` or GPU coordinate builtins (`threadIdx`, etc.)
+    // is strictly device-only and cannot be emitted into the host CPU object file.
+    for f in funcs.iter_mut() {
+        if f.exec_space == ExecSpace::HostDevice
+            && (!f.inline_asms.is_empty()
+                || f.ops
+                    .iter()
+                    .any(|op| matches!(op.kind, HirOpKind::GpuBuiltin(_))))
+        {
+            f.exec_space = ExecSpace::Device;
+        }
+    }
+
+    let name_to_idx: HashMap<String, usize> = funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.clone(), i))
+        .collect();
+
+    let uses_rodata: Vec<bool> = funcs
+        .iter()
+        .map(|f| {
+            f.ops
+                .iter()
+                .any(|op| matches!(op.kind, HirOpKind::StringAddr(_)))
+        })
+        .collect();
+
+    let callees_per_fn: Vec<Vec<usize>> = funcs
+        .iter()
+        .map(|f| {
+            let mut cs = Vec::new();
+            for op in &f.ops {
+                if let HirOpKind::Call { ref callee, .. } | HirOpKind::CallSret { ref callee, .. } =
+                    op.kind
+                    && let Some(&cidx) = name_to_idx.get(callee)
+                    && !cs.contains(&cidx)
+                {
+                    cs.push(cidx);
+                }
+            }
+            cs
+        })
+        .collect();
+
+    let mut worklist: Vec<usize> = funcs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| {
+            matches!(
+                f.exec_space,
+                ExecSpace::GlobalKernel | ExecSpace::Device | ExecSpace::HostDevice
+            )
+            .then_some(i)
+        })
+        .collect();
+
+    while let Some(caller_idx) = worklist.pop() {
+        for &callee_idx in &callees_per_fn[caller_idx] {
+            if funcs[callee_idx].exec_space == ExecSpace::Host && !uses_rodata[callee_idx] {
+                funcs[callee_idx].exec_space = ExecSpace::HostDevice;
+                worklist.push(callee_idx);
+            }
+        }
+    }
+}
+
+fn topo_sort_hir_funcs(funcs: Vec<HirFunc>) -> Vec<HirFunc> {
+    let n = funcs.len();
+    let name_to_idx: HashMap<String, usize> = funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.clone(), i))
+        .collect();
+
+    let mut state = vec![0u8; n];
+    let mut post_order = Vec::with_capacity(n);
+
+    fn dfs(
+        u: usize,
+        funcs: &[HirFunc],
+        name_to_idx: &HashMap<String, usize>,
+        state: &mut [u8],
+        post_order: &mut Vec<usize>,
+    ) {
+        state[u] = 1;
+        for op in &funcs[u].ops {
+            if let HirOpKind::Call { ref callee, .. } | HirOpKind::CallSret { ref callee, .. } =
+                op.kind
+                && let Some(&v) = name_to_idx.get(callee)
+                && state[v] == 0
+            {
+                dfs(v, funcs, name_to_idx, state, post_order);
+            }
+        }
+        state[u] = 2;
+        post_order.push(u);
+    }
+
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs(i, &funcs, &name_to_idx, &mut state, &mut post_order);
+        }
+    }
+
+    let mut slots: Vec<Option<HirFunc>> = funcs.into_iter().map(Some).collect();
+    post_order
+        .into_iter()
+        .map(|idx| slots[idx].take().unwrap())
+        .collect()
+}

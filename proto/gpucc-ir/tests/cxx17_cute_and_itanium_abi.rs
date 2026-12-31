@@ -1632,9 +1632,9 @@ int main() {{
     // g++ -O2 calls gpucc-ir: the result object is built in g++'s buffer, destroyed once by g++.
     {{ Scoped s = gpucc_make_scoped(20); r = s.v; }}
     expect("gpucc_make_scoped(20)", r, 21, {{1021, 2021}});
-    // Named local: copied into the result (no user copy ctor => memberwise), then the local dies.
+    // Named local eligible for NRVO (`g++ -O2`): constructed directly in the result buffer, destroyed once by caller.
     {{ Scoped s = gpucc_make_scoped_named(5); r = s.v; }}
-    expect("gpucc_make_scoped_named(5)", r, 7, {{1005, 2007, 2007}});
+    expect("gpucc_make_scoped_named(5)", r, 7, {{1005, 2007}});
     // The buffer is forwarded untouched to the nested g++ callee.
     {{ Scoped s = gpucc_forward_scoped(3); r = s.v; }}
     expect("gpucc_forward_scoped(3)", r, 6, {{1006, 2006}});

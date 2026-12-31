@@ -18,7 +18,7 @@ use crate::elf_obj::{
     R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
     R_AARCH64_CALL26, R_AARCH64_LD64_GOT_LO12_NC,
 };
-use crate::hir::{GlobalSectionKind, SymLinkage};
+use crate::hir::{AapcsSmallRet, GlobalSectionKind, SmallStructRetDesc, SymLinkage};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
@@ -373,6 +373,38 @@ fn classify_aapcs64_struct_arg(byte_size: u32, ngrn: u8) -> AArch64StructArg {
         AArch64StructArg::IndirectGpr
     } else {
         AArch64StructArg::IndirectStack
+    }
+}
+
+fn emit_aarch64_small_struct_call_capture(
+    code: &mut Vec<u8>,
+    frame: &FramePlan,
+    inst: MirInst,
+) {
+    let desc = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+    let slot = (inst.src1 >> 16) as usize;
+    let off = frame.slot_offsets[slot];
+    match desc.aapcs {
+        AapcsSmallRet::Gprs(num_regs) => {
+            for w in 0..num_regs {
+                push_u32(code, enc_str_u64(w, 31, off + u32::from(w) * 8));
+            }
+        }
+        AapcsSmallRet::HfaF32(count) => {
+            for k in 0..count {
+                push_u32(code, enc_str_f32(k, 31, off + u32::from(k) * 4));
+            }
+        }
+        AapcsSmallRet::HfaF64(count) => {
+            for k in 0..count {
+                push_u32(code, enc_str_f64(k, 31, off + u32::from(k) * 8));
+            }
+        }
+    }
+    if inst.dst != NO_VREG {
+        let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+        push_u32(code, enc_add_imm(true, rd, 31, off));
+        store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
     }
 }
 
@@ -1540,7 +1572,9 @@ fn emit_aarch64_inst(
                 target: RelocTarget::Symbol(callee.clone()),
                 addend: 0,
             });
-            if inst.dst != NO_VREG {
+            if inst.src1 != 0 {
+                emit_aarch64_small_struct_call_capture(code, frame, inst);
+            } else if inst.dst != NO_VREG {
                 if inst.ty.is_fp_or_simd() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                     if fd != 0 {
@@ -1566,7 +1600,9 @@ fn emit_aarch64_inst(
             *call_stack_idx = 0;
             let rfn = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             push_u32(code, 0xD63F_0000 | ((rfn as u32) << 5)); // blr xFn
-            if inst.dst != NO_VREG {
+            if inst.src1 != 0 {
+                emit_aarch64_small_struct_call_capture(code, frame, inst);
+            } else if inst.dst != NO_VREG {
                 if inst.ty.is_fp_or_simd() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                     if fd != 0 {
@@ -1637,7 +1673,27 @@ fn emit_aarch64_inst(
             }
         }
         MirOp::Ret => {
-            if inst.src0 != NO_VREG {
+            if inst.src1 != 0 {
+                let desc = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+                let src_ptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+                match desc.aapcs {
+                    AapcsSmallRet::Gprs(num_regs) => {
+                        for w in 0..num_regs {
+                            push_u32(code, enc_ldr_u64(w, src_ptr, u32::from(w) * 8));
+                        }
+                    }
+                    AapcsSmallRet::HfaF32(count) => {
+                        for k in 0..count {
+                            push_u32(code, enc_ldr_f32(k, src_ptr, u32::from(k) * 4));
+                        }
+                    }
+                    AapcsSmallRet::HfaF64(count) => {
+                        for k in 0..count {
+                            push_u32(code, enc_ldr_f64(k, src_ptr, u32::from(k) * 8));
+                        }
+                    }
+                }
+            } else if inst.src0 != NO_VREG {
                 if inst.ty.is_fp_or_simd() {
                     let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                     if fs != 0 {

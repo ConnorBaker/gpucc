@@ -27,7 +27,7 @@ use crate::cuda_abi::{
     PTX_INTRIN_SHFL_XOR_F32, PTX_INTRIN_SQRTF, PTX_INTRIN_SYNCTHREADS, PTX_INTRIN_SYNCWARP,
     PTX_INTRIN_THREADFENCE, PTX_INTRIN_THREADFENCE_BLOCK,
 };
-use crate::hir::{ExecSpace, SymLinkage};
+use crate::hir::{ExecSpace, SmallStructRetDesc, SymLinkage};
 use crate::mir::{MirCond, MirExtern, MirFunc, MirInlineAsm, MirModule, MirOp, MirType, NO_VREG};
 
 /// Select the minimum PTX ISA `.version` required by `ptxas` for `gpu_arch`:
@@ -166,7 +166,17 @@ pub fn emit_ptx_module_with_arch(module: &MirModule, gpu_arch: &str) -> Result<S
 }
 
 fn emit_ptx_extern_func(out: &mut String, ext: &MirExtern) {
-    if ext.ret_ty == MirType::Void {
+    if let Some(desc) = ext.ret_struct_desc {
+        write!(
+            out,
+            ".extern .func (.param .align {} .b8 {}_retval[{}]) {}(",
+            desc.align().max(1),
+            ext.name,
+            u32::from(desc.byte_size).max(1),
+            ext.name
+        )
+        .unwrap();
+    } else if ext.ret_ty == MirType::Void {
         write!(out, ".extern .func {}(", ext.name).unwrap();
     } else {
         write!(
@@ -266,6 +276,16 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result
     };
     if is_kernel {
         write!(out, "{vis}.entry {entry_symbol}(").unwrap();
+    } else if let Some(desc) = func.ret_struct_desc {
+        write!(
+            out,
+            "{vis}.func (.param .align {} .b8 {}_retval[{}]) {}(",
+            desc.align().max(1),
+            func.name,
+            u32::from(desc.byte_size).max(1),
+            func.name
+        )
+        .unwrap();
     } else if func.ret_ty == MirType::Void {
         write!(out, "{vis}.func {}(", func.name).unwrap();
     } else {
@@ -304,7 +324,16 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result
             .unwrap();
         }
     }
-    writeln!(out, "\n)\n{{").unwrap();
+    writeln!(out, "\n)").unwrap();
+    if is_kernel
+        && let Some((max_threads, opt_min_blocks)) = func.launch_bounds
+    {
+        writeln!(out, ".maxntid {max_threads}, 1, 1").unwrap();
+        if let Some(min_blocks) = opt_min_blocks {
+            writeln!(out, ".minnctapersm {min_blocks}").unwrap();
+        }
+    }
+    writeln!(out, "{{").unwrap();
 
     let nv = func.vreg_types.len().max(1);
     writeln!(out, "    .reg .pred %p<8>;").unwrap();
@@ -885,7 +914,44 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result
                     }
                     let args_joined = arg_names.join(", ");
                     // Use divergent-safe `call` (not `call.uni`) so calls inside thread-dependent `if` branches are valid!
-                    if inst.dst != NO_VREG {
+                    if inst.src1 != 0 {
+                        let desc = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+                        let slot = inst.src1 >> 16;
+                        let sz = u32::from(desc.byte_size).max(1);
+                        let al = desc.align().max(1);
+                        let rname = format!("c{cid}_ret");
+                        writeln!(out, "        .param .align {al} .b8 {rname}[{sz}];").unwrap();
+                        writeln!(out, "        call ({rname}), {callee}, ({args_joined});")
+                            .unwrap();
+                        writeln!(out, "        mov.u64 %rdtmp1, __local_{slot};").unwrap();
+                        writeln!(out, "        cvta.local.u64 %rdtmp1, %rdtmp1;").unwrap();
+                        let mut off = 0u32;
+                        if al >= 8 {
+                            while off + 8 <= sz {
+                                writeln!(out, "        ld.param.u64 %rdtmp0, [{rname}+{off}];")
+                                    .unwrap();
+                                writeln!(out, "        st.u64 [%rdtmp1+{off}], %rdtmp0;").unwrap();
+                                off += 8;
+                            }
+                        }
+                        if al >= 4 {
+                            while off + 4 <= sz {
+                                writeln!(out, "        ld.param.u32 %rtmp0, [{rname}+{off}];")
+                                    .unwrap();
+                                writeln!(out, "        st.u32 [%rdtmp1+{off}], %rtmp0;").unwrap();
+                                off += 4;
+                            }
+                        }
+                        while off < sz {
+                            writeln!(out, "        ld.param.u8 %rtmp0, [{rname}+{off}];").unwrap();
+                            writeln!(out, "        st.u8 [%rdtmp1+{off}], %rtmp0;").unwrap();
+                            off += 1;
+                        }
+                        if inst.dst != NO_VREG {
+                            let dreg = vreg_name(func, inst.dst);
+                            writeln!(out, "        mov.u64 {dreg}, %rdtmp1;").unwrap();
+                        }
+                    } else if inst.dst != NO_VREG {
                         let rname = format!("c{cid}_ret");
                         let rty = ptx_param_type(inst.ty);
                         let dreg = vreg_name(func, inst.dst);
@@ -910,7 +976,47 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result
                     writeln!(out, "    bra $L_{}_bb{};", func.name, inst.aux).unwrap();
                 }
                 MirOp::Ret => {
-                    if !is_kernel && inst.src0 != NO_VREG {
+                    if !is_kernel && inst.src1 != 0 {
+                        let desc = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+                        let sz = u32::from(desc.byte_size).max(1);
+                        let al = desc.align().max(1);
+                        let rreg = vreg_name(func, inst.src0);
+                        let mut off = 0u32;
+                        if al >= 8 {
+                            while off + 8 <= sz {
+                                writeln!(out, "    ld.u64 %rdtmp0, [{rreg}+{off}];").unwrap();
+                                writeln!(
+                                    out,
+                                    "    st.param.u64 [{}_retval+{off}], %rdtmp0;",
+                                    func.name
+                                )
+                                .unwrap();
+                                off += 8;
+                            }
+                        }
+                        if al >= 4 {
+                            while off + 4 <= sz {
+                                writeln!(out, "    ld.u32 %rtmp0, [{rreg}+{off}];").unwrap();
+                                writeln!(
+                                    out,
+                                    "    st.param.u32 [{}_retval+{off}], %rtmp0;",
+                                    func.name
+                                )
+                                .unwrap();
+                                off += 4;
+                            }
+                        }
+                        while off < sz {
+                            writeln!(out, "    ld.u8 %rtmp0, [{rreg}+{off}];").unwrap();
+                            writeln!(
+                                out,
+                                "    st.param.b8 [{}_retval+{off}], %rtmp0;",
+                                func.name
+                            )
+                            .unwrap();
+                            off += 1;
+                        }
+                    } else if !is_kernel && inst.src0 != NO_VREG {
                         let rty = ptx_param_type(inst.ty);
                         let rreg = vreg_name(func, inst.src0);
                         writeln!(out, "    st.param{rty} [{}_retval], {rreg};", func.name)
