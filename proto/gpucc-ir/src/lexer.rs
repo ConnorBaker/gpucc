@@ -205,19 +205,34 @@ pub enum TokKind {
     KwLong,
     KwUnsigned,
     KwFloat,
+    KwDouble,
+    KwShort,
+    KwSigned,
+    KwBool,
     KwChar,
     KwStruct,
+    KwUnion,
+    KwEnum,
+    KwTypedef,
+    KwSizeof,
     KwReturn,
     KwIf,
     KwElse,
     KwWhile,
     KwFor,
+    KwDo,
+    KwSwitch,
+    KwCase,
+    KwDefault,
+    KwBreak,
+    KwContinue,
     KwTemplate,
     KwTypename,
     KwClass,
     KwExtern,
     KwStatic,
     KwConst,
+    KwVolatile,
 
     // CUDA execution space qualifiers
     KwGlobal,
@@ -258,9 +273,16 @@ pub enum TokKind {
     MinusEq,
     StarEq,
     SlashEq,
+    PercentEq,
+    AmpEq,
+    PipeEq,
+    CaretEq,
+    ShlEq,
+    ShrEq,
     PlusPlus,
     MinusMinus,
     Dot,
+    Ellipsis,
     Arrow,
     Comma,
     Semi,
@@ -390,6 +412,19 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             while i < n && states[i] != LexState::NormalCode {
                 i += 1;
             }
+            // C99 §5.1.1.2 translation phase 6: adjacent string literals (`"ab" "cd"`, possibly split
+            // across lines or comments) concatenate into ONE literal. Widen the previous token to span
+            // both; `decode_string_literal` decodes every quoted segment inside the span.
+            if let Some(last) = table.kinds.len().checked_sub(1) {
+                let prev_start = table.offsets[last] as usize;
+                if table.kinds[last] == TokKind::StringLit
+                    && table.flags[last] & TOK_FLAG_RAW_STRING == 0
+                    && i - prev_start <= u16::MAX as usize
+                {
+                    table.lengths[last] = (i - prev_start) as u16;
+                    continue;
+                }
+            }
             table.push(TokKind::StringLit, start, i - start, TOK_FLAG_LITERAL);
             continue;
         }
@@ -421,16 +456,63 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             continue;
         }
 
-        // Numeric literals (hex `0x`, binary `0b`, octal `0...`, decimal, and float)
+        // Leading-dot floating literal (e.g. `.5`, `.25f`, `.125e-3`)
+        if b == b'.' && next.map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            let start = i;
+            i += 1;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                i += 1;
+                if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+                    i += 1;
+                }
+                while i < n && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            while i < n && matches!(bytes[i], b'f' | b'F' | b'l' | b'L') {
+                i += 1;
+            }
+            table.push(TokKind::FloatLit, start, i - start, TOK_FLAG_LITERAL);
+            continue;
+        }
+
+        // Numeric literals (hex `0x`, binary `0b`, octal `0...`, decimal, and float/double)
         if b.is_ascii_digit() {
             let start = i;
             let mut is_float = false;
             let mut is_hex_or_bin = false;
+            let mut is_hex_float = false;
             if b == b'0' && (next == Some(b'x') || next == Some(b'X')) {
                 is_hex_or_bin = true;
                 i += 2;
                 while i < n && bytes[i].is_ascii_hexdigit() {
                     i += 1;
+                }
+                // C99 §6.4.4.2 hexadecimal floating constant: `0x1.8p3`, `0x.8p-2`, `0x1p-1022f`
+                // (the binary exponent `p` is mandatory, which is what disambiguates the `f` suffix).
+                let mut j = i;
+                if j < n && bytes[j] == b'.' {
+                    j += 1;
+                    while j < n && bytes[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                }
+                if j < n && (bytes[j] == b'p' || bytes[j] == b'P') {
+                    let mut k = j + 1;
+                    if k < n && (bytes[k] == b'+' || bytes[k] == b'-') {
+                        k += 1;
+                    }
+                    if k < n && bytes[k].is_ascii_digit() {
+                        while k < n && bytes[k].is_ascii_digit() {
+                            k += 1;
+                        }
+                        is_float = true;
+                        is_hex_float = true;
+                        i = k;
+                    }
                 }
             } else if b == b'0' && (next == Some(b'b') || next == Some(b'B')) {
                 is_hex_or_bin = true;
@@ -462,7 +544,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             }
             // Suffixes: f/F (only on decimal floats), u/U, l/L
             while i < n && matches!(bytes[i], b'f' | b'F' | b'u' | b'U' | b'l' | b'L') {
-                if (bytes[i] == b'f' || bytes[i] == b'F') && !is_hex_or_bin {
+                if (bytes[i] == b'f' || bytes[i] == b'F') && (!is_hex_or_bin || is_hex_float) {
                     is_float = true;
                 }
                 i += 1;
@@ -474,6 +556,25 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             };
             table.push(kind, start, i - start, TOK_FLAG_LITERAL);
             continue;
+        }
+
+        // 3-character operators (`<<=`, `>>=`, `...`)
+        if let (Some(n1), Some(n2)) = (next, next2) {
+            if states.get(i + 1) == Some(&LexState::NormalCode)
+                && states.get(i + 2) == Some(&LexState::NormalCode)
+            {
+                let three = match (b, n1, n2) {
+                    (b'<', b'<', b'=') => Some((TokKind::ShlEq, TOK_FLAG_OPERATOR)),
+                    (b'>', b'>', b'=') => Some((TokKind::ShrEq, TOK_FLAG_OPERATOR)),
+                    (b'.', b'.', b'.') => Some((TokKind::Ellipsis, 0)),
+                    _ => None,
+                };
+                if let Some((kind, flags)) = three {
+                    table.push(kind, i, 3, flags);
+                    i += 3;
+                    continue;
+                }
+            }
         }
 
         // Multi-character operators
@@ -492,6 +593,10 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
                     (b'-', b'=') => Some(TokKind::MinusEq),
                     (b'*', b'=') => Some(TokKind::StarEq),
                     (b'/', b'=') => Some(TokKind::SlashEq),
+                    (b'%', b'=') => Some(TokKind::PercentEq),
+                    (b'&', b'=') => Some(TokKind::AmpEq),
+                    (b'|', b'=') => Some(TokKind::PipeEq),
+                    (b'^', b'=') => Some(TokKind::CaretEq),
                     (b'+', b'+') => Some(TokKind::PlusPlus),
                     (b'-', b'-') => Some(TokKind::MinusMinus),
                     (b'-', b'>') => Some(TokKind::Arrow),
@@ -546,23 +651,39 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
 fn classify_ident_or_keyword(word: &str) -> (TokKind, u16) {
     match word {
         "void" => (TokKind::KwVoid, TOK_FLAG_KEYWORD),
-        "int" | "int32_t" => (TokKind::KwInt, TOK_FLAG_KEYWORD),
-        "long" | "int64_t" | "ssize_t" => (TokKind::KwLong, TOK_FLAG_KEYWORD),
-        "unsigned" | "uint64_t" | "size_t" => (TokKind::KwUnsigned, TOK_FLAG_KEYWORD),
+        "int" => (TokKind::KwInt, TOK_FLAG_KEYWORD),
+        "long" => (TokKind::KwLong, TOK_FLAG_KEYWORD),
+        "unsigned" => (TokKind::KwUnsigned, TOK_FLAG_KEYWORD),
+        "short" => (TokKind::KwShort, TOK_FLAG_KEYWORD),
+        "signed" | "__signed" | "__signed__" => (TokKind::KwSigned, TOK_FLAG_KEYWORD),
+        "_Bool" | "bool" => (TokKind::KwBool, TOK_FLAG_KEYWORD),
         "float" => (TokKind::KwFloat, TOK_FLAG_KEYWORD),
+        "double" => (TokKind::KwDouble, TOK_FLAG_KEYWORD),
         "char" => (TokKind::KwChar, TOK_FLAG_KEYWORD),
         "struct" => (TokKind::KwStruct, TOK_FLAG_KEYWORD),
+        "union" => (TokKind::KwUnion, TOK_FLAG_KEYWORD),
+        "enum" => (TokKind::KwEnum, TOK_FLAG_KEYWORD),
+        "typedef" => (TokKind::KwTypedef, TOK_FLAG_KEYWORD),
+        "sizeof" => (TokKind::KwSizeof, TOK_FLAG_KEYWORD),
         "return" => (TokKind::KwReturn, TOK_FLAG_KEYWORD),
         "if" => (TokKind::KwIf, TOK_FLAG_KEYWORD),
         "else" => (TokKind::KwElse, TOK_FLAG_KEYWORD),
         "while" => (TokKind::KwWhile, TOK_FLAG_KEYWORD),
         "for" => (TokKind::KwFor, TOK_FLAG_KEYWORD),
+        "do" => (TokKind::KwDo, TOK_FLAG_KEYWORD),
+        "switch" => (TokKind::KwSwitch, TOK_FLAG_KEYWORD),
+        "case" => (TokKind::KwCase, TOK_FLAG_KEYWORD),
+        "default" => (TokKind::KwDefault, TOK_FLAG_KEYWORD),
+        "break" => (TokKind::KwBreak, TOK_FLAG_KEYWORD),
+        "continue" => (TokKind::KwContinue, TOK_FLAG_KEYWORD),
         "template" => (TokKind::KwTemplate, TOK_FLAG_KEYWORD),
         "typename" => (TokKind::KwTypename, TOK_FLAG_KEYWORD),
         "class" => (TokKind::KwClass, TOK_FLAG_KEYWORD),
         "extern" => (TokKind::KwExtern, TOK_FLAG_KEYWORD),
         "static" => (TokKind::KwStatic, TOK_FLAG_KEYWORD),
-        "const" => (TokKind::KwConst, TOK_FLAG_KEYWORD),
+        "const" | "__const" | "__const__" => (TokKind::KwConst, TOK_FLAG_KEYWORD),
+        "volatile" | "__volatile" | "__volatile__" | "inline" | "__inline" | "__inline__"
+        | "restrict" | "__restrict" | "__restrict__" => (TokKind::KwVolatile, TOK_FLAG_KEYWORD),
         "__global__" => (TokKind::KwGlobal, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "__device__" => (TokKind::KwDevice, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "__host__" => (TokKind::KwHost, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),

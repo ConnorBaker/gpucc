@@ -7,12 +7,12 @@ use std::process;
 
 use gpucc_ir::algebra::{ParallelCpuBackend, RuntimeBackend, SequentialBackend};
 use gpucc_ir::{
-    compile_pipeline, emit_target_artifact_with_backend, EmitOptions, TargetArch,
+    compile_pipeline_for_target, emit_target_artifact_with_backend, EmitOptions, TargetArch,
 };
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  gpucc-ir compile <inputs.c/cu...> --target=aarch64|x86_64|ptx -o <output> [--freestanding] [--gpu-arch=sm_90] [--backend=parallel|sequential] [--stats]"
+        "Usage:\n  gpucc-ir compile <inputs.c/cu...> --target=aarch64|x86_64|ptx -o <output> [--freestanding] [--fpic|-fPIC] [--gpu-arch=sm_90] [--backend=parallel|sequential] [--stats]"
     );
 }
 
@@ -68,6 +68,8 @@ fn main() {
             };
         } else if arg == "--freestanding" {
             opts.freestanding = true;
+        } else if arg == "--fpic" || arg == "-fPIC" || arg == "-fpic" {
+            opts.pic = true;
         } else if let Some(arch) = arg.strip_prefix("--gpu-arch=") {
             opts.gpu_arch = arch.to_string();
         } else if arg == "--gpu-arch" {
@@ -132,7 +134,7 @@ fn main() {
         RuntimeBackend::Parallel(ParallelCpuBackend::default())
     };
 
-    let pipeline = match compile_pipeline(&pairs, &backend) {
+    let pipeline = match compile_pipeline_for_target(&pairs, target, &backend) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("compilation error: {e}");

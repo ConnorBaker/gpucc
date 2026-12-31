@@ -8,11 +8,12 @@
 //! `.rodata.str1.1` loads with `R_X86_64_PC32`, and optional freestanding `_start`.
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
+use crate::c99_ext::BitIntrinsicKind;
 use crate::elf_obj::{
-    Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_X86_64, R_X86_64_PC32,
-    R_X86_64_PLT32,
+    Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_X86_64, R_X86_64_GOTPCREL,
+    R_X86_64_PC32, R_X86_64_PLT32,
 };
-use crate::hir::SymLinkage;
+use crate::hir::{GlobalSectionKind, SymLinkage};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
@@ -63,9 +64,34 @@ pub fn emit_x86_64_elf_parallel<B: ComputeBackend>(
     emit_freestanding_start: bool,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
+    emit_x86_64_elf_full(module, emit_freestanding_start, false, backend)
+}
+
+/// Full `EM_X86_64` ELF64 `.o` emitter with `-fPIC` `R_X86_64_GOTPCREL` & `.data`/`.bss`/`.rodata` support.
+pub fn emit_x86_64_elf_full<B: ComputeBackend>(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+    pic: bool,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
     let mut obj = Elf64ObjectBuilder::new(EM_X86_64);
     for ext in &module.externs {
         obj.externs.push(ext.name.clone());
+    }
+    for g in &module.globals {
+        obj.push_global(g.clone());
+    }
+
+    let mut local_syms: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for f in &module.funcs {
+        if f.linkage == SymLinkage::Local {
+            local_syms.insert(f.name.as_str());
+        }
+    }
+    for g in &module.globals {
+        if g.section != GlobalSectionKind::Extern && g.linkage == SymLinkage::Local {
+            local_syms.insert(g.name.as_str());
+        }
     }
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
@@ -75,7 +101,7 @@ pub fn emit_x86_64_elf_parallel<B: ComputeBackend>(
 
     let sections: Vec<FuncSection> = backend
         .parallel_compile_items(&module.funcs, |_, func| {
-            emit_x86_64_function(func, &rodata_str_ids)
+            emit_x86_64_function(func, &rodata_str_ids, pic, &local_syms)
         })
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
@@ -146,6 +172,13 @@ fn can_fuse_cmp_brcond_x86(
     }
     let cmp = func.insts[idx];
     let br = func.insts[idx + 1];
+    if cmp.op == MirOp::Cmp && func.vreg_types[cmp.src0 as usize].is_float() {
+        let c = MirCond::from_u16(cmp.aux);
+        if matches!(c, MirCond::Eq | MirCond::Ne) {
+            // Preserve IEEE-754 parity-flag NaN handling in `MirOp::Cmp` for `==` / `!=`.
+            return false;
+        }
+    }
     cmp.op == MirOp::Cmp
         && br.op == MirOp::BrCond
         && cmp.dst != NO_VREG
@@ -179,7 +212,7 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                 }
                 max_stack = max_stack.max(cur_stack);
             }
-            MirOp::Call => {
+            MirOp::Call | MirOp::CallIndirect => {
                 max_stack = max_stack.max(cur_stack);
                 cur_int = 0;
                 cur_xmm = 0;
@@ -194,6 +227,8 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
 fn emit_x86_64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
+    pic: bool,
+    local_syms: &std::collections::HashSet<&str>,
 ) -> Result<FuncSection, String> {
     let raw_liveness = func
         .liveness
@@ -375,6 +410,8 @@ fn emit_x86_64_function(
                 &frame,
                 &param_locs,
                 rodata_str_ids,
+                pic,
+                local_syms,
                 &mut call_int_i,
                 &mut call_xmm_i,
                 &mut call_stack_m,
@@ -411,31 +448,38 @@ fn emit_x86_cmp_flags(
     let cond = MirCond::from_u16(inst.aux);
     let lhs_ty = func.vreg_types[inst.src0 as usize];
     if lhs_ty.is_float() {
-        let fa = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
-        let fb = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH1);
+        let is_f64 = lhs_ty == MirType::F64;
+        let fa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+        let fb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+        let emit_ucomi = |c: &mut Vec<u8>, r1: u8, r2: u8| {
+            if is_f64 {
+                c.push(0x66); // ucomisd
+            }
+            emit_0f_rr(c, false, 0x2E, r1, r2);
+        };
         match cond {
             MirCond::SLt | MirCond::ULt => {
-                emit_0f_rr(code, false, 0x2E, fb, fa);
+                emit_ucomi(code, fb, fa);
                 0x97
             }
             MirCond::SLe | MirCond::ULe => {
-                emit_0f_rr(code, false, 0x2E, fb, fa);
+                emit_ucomi(code, fb, fa);
                 0x93
             }
             MirCond::SGt | MirCond::UGt => {
-                emit_0f_rr(code, false, 0x2E, fa, fb);
+                emit_ucomi(code, fa, fb);
                 0x97
             }
             MirCond::SGe | MirCond::UGe => {
-                emit_0f_rr(code, false, 0x2E, fa, fb);
+                emit_ucomi(code, fa, fb);
                 0x93
             }
             MirCond::Eq => {
-                emit_0f_rr(code, false, 0x2E, fa, fb);
+                emit_ucomi(code, fa, fb);
                 0x94
             }
             MirCond::Ne => {
-                emit_0f_rr(code, false, 0x2E, fa, fb);
+                emit_ucomi(code, fa, fb);
                 0x95
             }
         }
@@ -466,6 +510,8 @@ fn emit_x86_64_inst(
     frame: &X86Frame,
     param_locs: &[X86ParamLoc],
     rodata_str_ids: &[u32],
+    pic: bool,
+    local_syms: &std::collections::HashSet<&str>,
     call_int_i: &mut usize,
     call_xmm_i: &mut u8,
     call_stack_m: &mut u32,
@@ -486,37 +532,77 @@ fn emit_x86_64_inst(
         MirOp::ConstF32 => {
             emit_mov_imm(code, false, R10, inst.src0 as i32 as i64);
             let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
-            emit_movd_gpr_to_xmm(code, fd, R10);
-            x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            emit_movd_gpr_to_xmm(code, false, fd, R10);
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::ConstF64 => {
+            emit_mov_imm(code, true, R10, inst.const_f64_bits() as i64);
+            let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            emit_movd_gpr_to_xmm(code, true, fd, R10);
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
         }
         MirOp::GlobalAddr => {
-            let str_id = rodata_str_ids[inst.src0 as usize];
             let rd = x86_dst_gpr(frame, inst.dst, R10);
             let rex = 0x48 | (((rd >> 3) & 1) << 2);
             let modrm = ((rd & 7) << 3) | 0b101;
-            code.extend_from_slice(&[rex, 0x8D, modrm]);
-            let disp_off = code.len() as u64;
-            code.extend_from_slice(&0i32.to_le_bytes());
-            relocs.push(TextReloc {
-                offset: disp_off,
-                r_type: R_X86_64_PC32,
-                target: RelocTarget::RodataString(str_id),
-                addend: -4,
-            });
+            if inst.aux == 0 {
+                let str_id = rodata_str_ids[inst.src0 as usize];
+                code.extend_from_slice(&[rex, 0x8D, modrm]);
+                let disp_off = code.len() as u64;
+                code.extend_from_slice(&0i32.to_le_bytes());
+                relocs.push(TextReloc {
+                    offset: disp_off,
+                    r_type: R_X86_64_PC32,
+                    target: RelocTarget::RodataString(str_id),
+                    addend: -4,
+                });
+            } else {
+                let sym = &func.call_symbols[inst.src0 as usize];
+                if pic && !local_syms.contains(sym.as_str()) {
+                    // `-fPIC`: `movq sym@GOTPCREL(%rip), %rD`
+                    code.extend_from_slice(&[rex, 0x8B, modrm]);
+                    let disp_off = code.len() as u64;
+                    code.extend_from_slice(&0i32.to_le_bytes());
+                    relocs.push(TextReloc {
+                        offset: disp_off,
+                        r_type: R_X86_64_GOTPCREL,
+                        target: RelocTarget::Symbol(sym.clone()),
+                        addend: -4,
+                    });
+                } else {
+                    code.extend_from_slice(&[rex, 0x8D, modrm]);
+                    let disp_off = code.len() as u64;
+                    code.extend_from_slice(&0i32.to_le_bytes());
+                    relocs.push(TextReloc {
+                        offset: disp_off,
+                        r_type: R_X86_64_PC32,
+                        target: RelocTarget::Symbol(sym.clone()),
+                        addend: -4,
+                    });
+                }
+            }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Param => match param_locs[inst.src0 as usize] {
             X86ParamLoc::Xmm(reg) => {
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != reg {
-                    emit_movss_reg(code, fd, reg);
+                    emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, reg);
                 }
-                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             }
             X86ParamLoc::Gpr(reg) => {
                 let rd = x86_dst_gpr(frame, inst.dst, R10);
-                if rd != reg {
-                    emit_mov_reg(code, is64, rd, reg);
+                match inst.ty {
+                    MirType::I8 => emit_ext_rr(code, false, 0xBE, rd, reg),
+                    MirType::U8 => emit_ext_rr(code, false, 0xB6, rd, reg),
+                    MirType::I16 => emit_ext_rr(code, false, 0xBF, rd, reg),
+                    MirType::U16 => emit_ext_rr(code, false, 0xB7, rd, reg),
+                    _ => {
+                        if rd != reg {
+                            emit_mov_reg(code, is64, rd, reg);
+                        }
+                    }
                 }
                 x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
             }
@@ -524,11 +610,18 @@ fn emit_x86_64_inst(
                 let rbp_disp = 16 + (slot_m as i32) * 8;
                 if inst.ty.is_float() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
-                    emit_movss_load(code, fd, RBP, rbp_disp);
-                    x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                    emit_mov_fp_load(code, inst.ty == MirType::F64, fd, RBP, rbp_disp);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = x86_dst_gpr(frame, inst.dst, R10);
                     emit_mem_load(code, is64, rd, RBP, rbp_disp);
+                    match inst.ty {
+                        MirType::I8 => emit_ext_rr(code, false, 0xBE, rd, rd),
+                        MirType::U8 => emit_ext_rr(code, false, 0xB6, rd, rd),
+                        MirType::I16 => emit_ext_rr(code, false, 0xBF, rd, rd),
+                        MirType::U16 => emit_ext_rr(code, false, 0xB7, rd, rd),
+                        _ => {}
+                    }
                     x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
                 }
             }
@@ -565,12 +658,13 @@ fn emit_x86_64_inst(
         }
         MirOp::Copy => {
             if inst.ty.is_float() {
-                let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                let is_f64 = inst.ty == MirType::F64;
+                let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != fs {
-                    emit_movss_reg(code, fd, fs);
+                    emit_mov_fp_reg(code, is_f64, fd, fs);
                 }
-                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rs = x86_load_gpr(code, frame, inst.src0, R10);
                 let rd = x86_dst_gpr(frame, inst.dst, R10);
@@ -588,21 +682,22 @@ fn emit_x86_64_inst(
         | MirOp::Xor
         | MirOp::PtrAdd => {
             if inst.ty.is_float() {
-                let fa = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
-                let fb = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH1);
-                emit_movss_reg(code, XMM_SCRATCH0, fa);
+                let is_f64 = inst.ty == MirType::F64;
+                let fa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+                let fb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+                emit_mov_fp_reg(code, is_f64, XMM_SCRATCH0, fa);
                 let opc = match inst.op {
                     MirOp::Add => 0x58,
                     MirOp::Sub => 0x5C,
                     MirOp::Mul => 0x59,
                     _ => return Err(format!("unsupported x86_64 float op {:?}", inst.op)),
                 };
-                emit_sse_f32(code, opc, XMM_SCRATCH0, fb);
+                emit_sse_fp(code, is_f64, opc, XMM_SCRATCH0, fb);
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != XMM_SCRATCH0 {
-                    emit_movss_reg(code, fd, XMM_SCRATCH0);
+                    emit_mov_fp_reg(code, is_f64, fd, XMM_SCRATCH0);
                 }
-                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let w64 = is64 || inst.op == MirOp::PtrAdd;
                 let ra = x86_load_gpr(code, frame, inst.src0, R10);
@@ -628,15 +723,16 @@ fn emit_x86_64_inst(
         }
         MirOp::SDiv | MirOp::UDiv | MirOp::SRem | MirOp::URem => {
             if inst.ty.is_float() {
-                let fa = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
-                let fb = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH1);
-                emit_movss_reg(code, XMM_SCRATCH0, fa);
-                emit_sse_f32(code, 0x5E, XMM_SCRATCH0, fb);
+                let is_f64 = inst.ty == MirType::F64;
+                let fa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+                let fb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+                emit_mov_fp_reg(code, is_f64, XMM_SCRATCH0, fa);
+                emit_sse_fp(code, is_f64, 0x5E, XMM_SCRATCH0, fb);
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != XMM_SCRATCH0 {
-                    emit_movss_reg(code, fd, XMM_SCRATCH0);
+                    emit_mov_fp_reg(code, is_f64, fd, XMM_SCRATCH0);
                 }
-                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let ra = x86_load_gpr(code, frame, inst.src0, R10);
                 let rb = x86_load_gpr(code, frame, inst.src1, R11);
@@ -688,16 +784,25 @@ fn emit_x86_64_inst(
         }
         MirOp::Neg | MirOp::BitNot => {
             if inst.ty.is_float() {
-                let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
-                emit_mov_imm(code, false, R10, 0x8000_0000u32 as i32 as i64);
-                emit_movd_gpr_to_xmm(code, XMM_SCRATCH1, R10);
-                emit_movss_reg(code, XMM_SCRATCH0, fs);
-                emit_0f_rr(code, false, 0x57, XMM_SCRATCH0, XMM_SCRATCH1);
+                let is_f64 = inst.ty == MirType::F64;
+                let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+                if is_f64 {
+                    emit_mov_imm(code, true, R10, 0x8000_0000_0000_0000u64 as i64);
+                    emit_movd_gpr_to_xmm(code, true, XMM_SCRATCH1, R10);
+                    emit_mov_fp_reg(code, true, XMM_SCRATCH0, fs);
+                    code.push(0x66);
+                    emit_0f_rr(code, false, 0x57, XMM_SCRATCH0, XMM_SCRATCH1); // xorpd
+                } else {
+                    emit_mov_imm(code, false, R10, 0x8000_0000u32 as i32 as i64);
+                    emit_movd_gpr_to_xmm(code, false, XMM_SCRATCH1, R10);
+                    emit_mov_fp_reg(code, false, XMM_SCRATCH0, fs);
+                    emit_0f_rr(code, false, 0x57, XMM_SCRATCH0, XMM_SCRATCH1); // xorps
+                }
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != XMM_SCRATCH0 {
-                    emit_movss_reg(code, fd, XMM_SCRATCH0);
+                    emit_mov_fp_reg(code, is_f64, fd, XMM_SCRATCH0);
                 }
-                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rs = x86_load_gpr(code, frame, inst.src0, R10);
                 if rs != R10 {
@@ -715,15 +820,25 @@ fn emit_x86_64_inst(
         MirOp::SExt8 => {
             let rs = x86_load_gpr(code, frame, inst.src0, R10);
             let rd = x86_dst_gpr(frame, inst.dst, R10);
-            let w = if is64 { 1u8 << 3 } else { 0 };
-            let r = ((rd >> 3) & 1) << 2;
-            let b = (rs >> 3) & 1;
-            code.extend_from_slice(&[
-                0x40 | w | r | b,
-                0x0F,
-                0xBE,
-                0xC0 | ((rd & 7) << 3) | (rs & 7),
-            ]);
+            emit_ext_rr(code, is64, 0xBE, rd, rs);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::ZExt8 => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            emit_ext_rr(code, false, 0xB6, rd, rs); // movzbl zero-extends to 64 bits too
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::SExt16 => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            emit_ext_rr(code, is64, 0xBF, rd, rs); // movswl / movswq
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::ZExt16 => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            emit_ext_rr(code, false, 0xB7, rd, rs); // movzwl
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::SExt32To64 => {
@@ -742,58 +857,249 @@ fn emit_x86_64_inst(
             }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
-        MirOp::SIToF32 => {
+        MirOp::SIToF32 | MirOp::SIToF64 => {
+            let is_f64 = inst.op == MirOp::SIToF64;
             let src_ty = func.vreg_types[inst.src0 as usize];
             let rs = x86_load_gpr(code, frame, inst.src0, R10);
             let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
-            code.push(0xF3);
+            code.push(if is_f64 { 0xF2 } else { 0xF3 });
             emit_0f_rr(code, src_ty.is_64bit(), 0x2A, fd, rs);
-            x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
         }
-        MirOp::F32ToSI => {
-            let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+        MirOp::UIToF32 | MirOp::UIToF64 => {
+            let is_f64 = inst.op == MirOp::UIToF64;
+            let src_ty = func.vreg_types[inst.src0 as usize];
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            if !src_ty.is_64bit() {
+                // Zero-extend 32-bit unsigned into 64-bit R10, then signed 64-bit `cvtsi2s{s,d}q`!
+                emit_mov_reg(code, false, R10, rs);
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2A, fd, R10);
+            } else {
+                if rs != R10 {
+                    emit_mov_reg(code, true, R10, rs);
+                }
+                emit_alu_rr(code, true, 0x85, R10, R10); // testq %r10, %r10
+                code.push(0x78); // js high_bit
+                let js_disp_idx = code.len();
+                code.push(0);
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2A, fd, R10);
+                code.push(0xEB); // jmp done
+                let jmp_disp_idx = code.len();
+                code.push(0);
+                let high_bit_off = code.len();
+                code[js_disp_idx] = (high_bit_off - (js_disp_idx + 1)) as u8;
+                // `(r >> 1) | (r & 1)` -> cvtsi2s{s,d}q -> double result!
+                emit_mov_reg(code, true, R11, R10);
+                code.extend_from_slice(&[0x49, 0xD1, 0xEB]); // shrq $1, %r11
+                code.extend_from_slice(&[0x41, 0x83, 0xE2, 0x01]); // andl $1, %r10d
+                emit_alu_rr(code, true, 0x09, R10, R11); // orq %r11, %r10
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2A, fd, R10);
+                emit_sse_fp(code, is_f64, 0x58, fd, fd); // addss/addsd fd, fd
+                let done_off = code.len();
+                code[jmp_disp_idx] = (done_off - (jmp_disp_idx + 1)) as u8;
+            }
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::F32ToSI | MirOp::F64ToSI | MirOp::F32ToUI | MirOp::F64ToUI => {
+            let is_f64 = matches!(inst.op, MirOp::F64ToSI | MirOp::F64ToUI);
+            let is_u = matches!(inst.op, MirOp::F32ToUI | MirOp::F64ToUI);
+            let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
             let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if is64 && is_u {
+                // `(uint64_t)fp`: x86-64 has no unsigned conversion below AVX-512, and the signed
+                // `cvtts{s,d}2siq` returns the "integer indefinite" 0x8000_0000_0000_0000 for every
+                // input >= 2^63. Convert in two ranges, exactly like `gcc -O2`:
+                //     r = cvtt(x);  if (r < 0) r = cvtt(x - 2^63) ^ (1 << 63);
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2C, R10, fs); // cvtts{s,d}2siq fs, %r10
+                emit_alu_rr(code, true, 0x85, R10, R10); // testq %r10, %r10
+                code.push(0x79); // jns done   (0 <= x < 2^63: already exact)
+                let jns_disp_idx = code.len();
+                code.push(0);
+                // xmm15 = -2^63 (exactly representable), then xmm15 += x  ==>  x - 2^63 (exact).
+                if is_f64 {
+                    emit_mov_imm(code, true, R11, 0xC3E0_0000_0000_0000_u64 as i64);
+                    emit_movd_gpr_to_xmm(code, true, XMM_SCRATCH1, R11);
+                } else {
+                    emit_mov_imm(code, false, R11, 0xDF00_0000_u32 as i64);
+                    emit_movd_gpr_to_xmm(code, false, XMM_SCRATCH1, R11);
+                }
+                emit_sse_fp(code, is_f64, 0x58, XMM_SCRATCH1, fs); // adds{s,d} fs, %xmm15
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, true, 0x2C, R10, XMM_SCRATCH1); // cvtts{s,d}2siq %xmm15, %r10
+                code.extend_from_slice(&[0x49, 0x0F, 0xBA, 0xFA, 0x3F]); // btcq $63, %r10
+                let done_off = code.len();
+                code[jns_disp_idx] = (done_off - (jns_disp_idx + 1)) as u8;
+                if rd != R10 {
+                    emit_mov_reg(code, true, rd, R10);
+                }
+            } else {
+                // For 32-bit unsigned (`uint32_t`), use 64-bit `cvtts{s,d}2siq` so `2^31..2^32-1` doesn't overflow!
+                let cvt64 = is64 || is_u;
+                code.push(if is_f64 { 0xF2 } else { 0xF3 });
+                emit_0f_rr(code, cvt64, 0x2C, rd, fs);
+                if !is64 && is_u {
+                    emit_mov_reg(code, false, rd, rd); // zero upper 32 bits
+                }
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::F32ToF64 => {
+            let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
             code.push(0xF3);
-            emit_0f_rr(code, is64, 0x2C, rd, fs);
+            emit_0f_rr(code, false, 0x5A, fd, fs); // cvtss2sd
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::F64ToF32 => {
+            let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            code.push(0xF2);
+            emit_0f_rr(code, false, 0x5A, fd, fs); // cvtsd2ss
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::BitIntrinsic => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            match BitIntrinsicKind::from_u16(inst.aux) {
+                BitIntrinsicKind::Clz32 => {
+                    emit_0f_rr(code, false, 0xBD, R10, rs); // bsrl rs, r10d
+                    code.extend_from_slice(&[0x41, 0x83, 0xF2, 0x1F]); // xorl $31, %r10d
+                    if rd != R10 {
+                        emit_mov_reg(code, false, rd, R10);
+                    }
+                }
+                BitIntrinsicKind::Clz64 => {
+                    emit_0f_rr(code, true, 0xBD, R10, rs); // bsrq rs, r10
+                    code.extend_from_slice(&[0x49, 0x83, 0xF2, 0x3F]); // xorq $63, %r10
+                    if rd != R10 {
+                        emit_mov_reg(code, false, rd, R10);
+                    }
+                }
+                BitIntrinsicKind::Ctz32 => {
+                    emit_0f_rr(code, false, 0xBC, rd, rs); // bsfl rs, rd
+                }
+                BitIntrinsicKind::Ctz64 => {
+                    emit_0f_rr(code, true, 0xBC, R10, rs); // bsfq rs, r10
+                    if rd != R10 {
+                        emit_mov_reg(code, false, rd, R10);
+                    }
+                }
+                BitIntrinsicKind::Popcnt32 => {
+                    code.push(0xF3);
+                    emit_0f_rr(code, false, 0xB8, rd, rs); // popcntl
+                }
+                BitIntrinsicKind::Popcnt64 => {
+                    code.push(0xF3);
+                    emit_0f_rr(code, true, 0xB8, R10, rs); // popcntq
+                    if rd != R10 {
+                        emit_mov_reg(code, false, rd, R10);
+                    }
+                }
+                BitIntrinsicKind::Bswap32 => {
+                    if rd != rs {
+                        emit_mov_reg(code, false, rd, rs);
+                    }
+                    if rd >= 8 {
+                        code.push(0x41);
+                    }
+                    code.extend_from_slice(&[0x0F, 0xC8 + (rd & 7)]);
+                }
+                BitIntrinsicKind::Bswap64 => {
+                    if rd != rs {
+                        emit_mov_reg(code, true, rd, rs);
+                    }
+                    code.extend_from_slice(&[0x48 | ((rd >> 3) & 1), 0x0F, 0xC8 + (rd & 7)]);
+                }
+            }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Cmp => {
+            let lhs_is_fp = func.vreg_types[inst.src0 as usize].is_float();
+            let cond = MirCond::from_u16(inst.aux);
             let setcc_opc = emit_x86_cmp_flags(func, inst, frame, code);
-            code.extend_from_slice(&[0x0F, setcc_opc, 0xC0]);
-            code.extend_from_slice(&[0x0F, 0xB6, 0xC0]);
+            code.extend_from_slice(&[0x0F, setcc_opc, 0xC0]); // setcc %al
+            if lhs_is_fp && cond == MirCond::Eq {
+                code.extend_from_slice(&[0x0F, 0x9B, 0xC1]); // setnp %cl
+                code.extend_from_slice(&[0x20, 0xC8]); // andb %cl, %al
+            } else if lhs_is_fp && cond == MirCond::Ne {
+                code.extend_from_slice(&[0x0F, 0x9A, 0xC1]); // setp %cl
+                code.extend_from_slice(&[0x08, 0xC8]); // orb %cl, %al
+            }
+            code.extend_from_slice(&[0x0F, 0xB6, 0xC0]); // movzbl %al, %eax
             let rd = x86_dst_gpr(frame, inst.dst, R10);
             emit_mov_reg(code, false, rd, RAX);
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
-        MirOp::Load => {
+        MirOp::Load | MirOp::AtomicLoad => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
             if inst.ty.is_float() {
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
-                emit_movss_load(code, fd, rptr, 0);
-                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                emit_mov_fp_load(code, inst.ty == MirType::F64, fd, rptr, 0);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rd = x86_dst_gpr(frame, inst.dst, R11);
                 match inst.ty {
-                    MirType::I8 => emit_movsx_byte_load(code, rd, rptr),
-                    MirType::I32 => emit_mem_load(code, false, rd, rptr, 0),
+                    MirType::I8 => emit_ext_mem_load(code, 0xBE, rd, rptr),
+                    MirType::U8 => emit_ext_mem_load(code, 0xB6, rd, rptr),
+                    MirType::I16 => emit_ext_mem_load(code, 0xBF, rd, rptr),
+                    MirType::U16 => emit_ext_mem_load(code, 0xB7, rd, rptr),
+                    MirType::I32 | MirType::U32 => emit_mem_load(code, false, rd, rptr, 0),
                     _ => emit_mem_load(code, true, rd, rptr, 0),
                 }
                 x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
             }
         }
-        MirOp::Store => {
+        MirOp::Store | MirOp::AtomicStore => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
             if inst.ty.is_float() {
-                let fs = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH0);
-                emit_movss_store(code, fs, rptr, 0);
+                let fs = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH0);
+                emit_mov_fp_store(code, inst.ty == MirType::F64, fs, rptr, 0);
             } else {
                 let rv = x86_load_gpr(code, frame, inst.src1, R11);
                 match inst.ty {
-                    MirType::I8 => emit_mem_store_byte(code, rv, rptr),
-                    MirType::I32 => emit_mem_store(code, false, rv, rptr, 0),
+                    MirType::I8 | MirType::U8 => emit_mem_store_byte(code, rv, rptr),
+                    MirType::I16 | MirType::U16 => emit_mem_store_half(code, rv, rptr),
+                    MirType::I32 | MirType::U32 => emit_mem_store(code, false, rv, rptr, 0),
                     _ => emit_mem_store(code, true, rv, rptr, 0),
                 }
+                if inst.op == MirOp::AtomicStore {
+                    code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
+                }
             }
+        }
+        MirOp::AtomicFetchAdd => {
+            let rptr = x86_load_gpr(code, frame, inst.src0, R10);
+            let rv = x86_load_gpr(code, frame, inst.src1, R11);
+            if rv != R11 {
+                emit_mov_reg(code, is64, R11, rv);
+            }
+            code.push(0xF0); // lock prefix
+            if matches!(inst.ty, MirType::I8 | MirType::U8) {
+                let r = ((R11 >> 3) & 1) << 2;
+                let b = (rptr >> 3) & 1;
+                code.extend_from_slice(&[0x40 | r | b, 0x0F, 0xC0]);
+                emit_mem_modrm(code, R11, rptr, 0);
+            } else {
+                if matches!(inst.ty, MirType::I16 | MirType::U16) {
+                    code.push(0x66);
+                }
+                emit_rex(code, is64, R11, rptr);
+                code.extend_from_slice(&[0x0F, 0xC1]); // xadd
+                emit_mem_modrm(code, R11, rptr, 0);
+            }
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if rd != R11 {
+                emit_mov_reg(code, is64, rd, R11);
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Fence => {
+            code.extend_from_slice(&[0x0F, 0xAE, 0xF0]); // mfence
         }
         MirOp::CallArg => {
             if inst.aux == 0 {
@@ -802,17 +1108,18 @@ fn emit_x86_64_inst(
                 *call_stack_m = 0;
             }
             if inst.ty.is_float() {
-                let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                let is_f64 = inst.ty == MirType::F64;
+                let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                 if *call_xmm_i < 8 {
                     let dst_xmm = *call_xmm_i;
                     *call_xmm_i += 1;
                     if fs != dst_xmm {
-                        emit_movss_reg(code, dst_xmm, fs);
+                        emit_mov_fp_reg(code, is_f64, dst_xmm, fs);
                     }
                 } else {
                     let sp_disp = (*call_stack_m as i32) * 8;
                     *call_stack_m += 1;
-                    emit_movss_store(code, fs, RSP, sp_disp);
+                    emit_mov_fp_store(code, is_f64, fs, RSP, sp_disp);
                 }
             } else {
                 let rs = x86_load_gpr(code, frame, inst.src0, R10);
@@ -849,9 +1156,36 @@ fn emit_x86_64_inst(
                 if inst.ty.is_float() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                     if fd != 0 {
-                        emit_movss_reg(code, fd, 0);
+                        emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, 0);
                     }
-                    x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
+                } else {
+                    let rd = x86_dst_gpr(frame, inst.dst, R10);
+                    if rd != RAX {
+                        emit_mov_reg(code, is64, rd, RAX);
+                    }
+                    x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+        }
+        MirOp::CallIndirect => {
+            let al_xmm = *call_xmm_i;
+            *call_int_i = 0;
+            *call_xmm_i = 0;
+            *call_stack_m = 0;
+            let rfn = x86_load_gpr(code, frame, inst.src0, R10);
+            emit_mov_imm(code, false, RAX, al_xmm as i64);
+            if rfn >= 8 {
+                code.push(0x41);
+            }
+            code.extend_from_slice(&[0xFF, 0xD0 | (rfn & 7)]); // call *%rFn
+            if inst.dst != NO_VREG {
+                if inst.ty.is_float() {
+                    let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    if fd != 0 {
+                        emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, 0);
+                    }
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = x86_dst_gpr(frame, inst.dst, R10);
                     if rd != RAX {
@@ -915,9 +1249,9 @@ fn emit_x86_64_inst(
         MirOp::Ret => {
             if inst.src0 != NO_VREG {
                 if inst.ty.is_float() {
-                    let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                    let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                     if fs != 0 {
-                        emit_movss_reg(code, 0, fs);
+                        emit_mov_fp_reg(code, inst.ty == MirType::F64, 0, fs);
                     }
                 } else {
                     let rs = x86_load_gpr(code, frame, inst.src0, R10);
@@ -973,11 +1307,23 @@ fn x86_store_gpr_if_spilled(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, reg
     }
 }
 
-fn x86_load_fpr(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, scratch: u8) -> u8 {
+fn x86_load_fpr(
+    code: &mut Vec<u8>,
+    frame: &X86Frame,
+    func: &MirFunc,
+    vreg: u32,
+    scratch: u8,
+) -> u8 {
     match frame.reg_plan.locs[vreg as usize] {
         PhysLoc::FloatReg(r) => r,
         PhysLoc::Spill(slot) => {
-            emit_movss_load(code, scratch, RBP, spill_disp(frame, slot));
+            emit_mov_fp_load(
+                code,
+                func.vreg_types[vreg as usize] == MirType::F64,
+                scratch,
+                RBP,
+                spill_disp(frame, slot),
+            );
             scratch
         }
         PhysLoc::Reg(_) => unreachable!(),
@@ -992,9 +1338,21 @@ fn x86_dst_fpr(frame: &X86Frame, vreg: u32, scratch: u8) -> u8 {
     }
 }
 
-fn x86_store_fpr_if_spilled(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, freg: u8) {
+fn x86_store_fpr_if_spilled(
+    code: &mut Vec<u8>,
+    frame: &X86Frame,
+    func: &MirFunc,
+    vreg: u32,
+    freg: u8,
+) {
     if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
-        emit_movss_store(code, freg, RBP, spill_disp(frame, slot));
+        emit_mov_fp_store(
+            code,
+            func.vreg_types[vreg as usize] == MirType::F64,
+            freg,
+            RBP,
+            spill_disp(frame, slot),
+        );
     }
 }
 
@@ -1114,9 +1472,22 @@ fn emit_mem_store(code: &mut Vec<u8>, is64: bool, src: u8, base: u8, disp: i32) 
     emit_mem_modrm(code, src, base, disp);
 }
 
-fn emit_movsx_byte_load(code: &mut Vec<u8>, dst: u8, base: u8) {
+fn emit_ext_rr(code: &mut Vec<u8>, w64: bool, opc2: u8, rd: u8, rs: u8) {
+    let w = if w64 { 1u8 << 3 } else { 0 };
+    let r = ((rd >> 3) & 1) << 2;
+    let b = (rs >> 3) & 1;
+    // Always emit REX (`0x40`) for byte-register extensions (`0F B6`/`0F BE`) so `rsi`/`rdi`/`rsp`/`rbp` map to `sil`/`dil`!
+    code.extend_from_slice(&[
+        0x40 | w | r | b,
+        0x0F,
+        opc2,
+        0xC0 | ((rd & 7) << 3) | (rs & 7),
+    ]);
+}
+
+fn emit_ext_mem_load(code: &mut Vec<u8>, opc2: u8, dst: u8, base: u8) {
     emit_rex(code, false, dst, base);
-    code.extend_from_slice(&[0x0F, 0xBE]);
+    code.extend_from_slice(&[0x0F, opc2]);
     emit_mem_modrm(code, dst, base, 0);
 }
 
@@ -1128,29 +1499,36 @@ fn emit_mem_store_byte(code: &mut Vec<u8>, src: u8, base: u8) {
     emit_mem_modrm(code, src, base, 0);
 }
 
-fn emit_movd_gpr_to_xmm(code: &mut Vec<u8>, xmm: u8, gpr: u8) {
+fn emit_mem_store_half(code: &mut Vec<u8>, src: u8, base: u8) {
     code.push(0x66);
-    emit_0f_rr(code, false, 0x6E, xmm, gpr);
+    emit_rex(code, false, src, base);
+    code.push(0x89);
+    emit_mem_modrm(code, src, base, 0);
 }
 
-fn emit_movss_reg(code: &mut Vec<u8>, dst_xmm: u8, src_xmm: u8) {
-    emit_sse_f32(code, 0x10, dst_xmm, src_xmm);
+fn emit_movd_gpr_to_xmm(code: &mut Vec<u8>, is64: bool, xmm: u8, gpr: u8) {
+    code.push(0x66);
+    emit_0f_rr(code, is64, 0x6E, xmm, gpr);
 }
 
-fn emit_sse_f32(code: &mut Vec<u8>, opc2: u8, dst_xmm: u8, src_xmm: u8) {
-    code.push(0xF3);
+fn emit_mov_fp_reg(code: &mut Vec<u8>, is_f64: bool, dst_xmm: u8, src_xmm: u8) {
+    emit_sse_fp(code, is_f64, 0x10, dst_xmm, src_xmm);
+}
+
+fn emit_sse_fp(code: &mut Vec<u8>, is_f64: bool, opc2: u8, dst_xmm: u8, src_xmm: u8) {
+    code.push(if is_f64 { 0xF2 } else { 0xF3 });
     emit_0f_rr(code, false, opc2, dst_xmm, src_xmm);
 }
 
-fn emit_movss_load(code: &mut Vec<u8>, dst_xmm: u8, base: u8, disp: i32) {
-    code.push(0xF3);
+fn emit_mov_fp_load(code: &mut Vec<u8>, is_f64: bool, dst_xmm: u8, base: u8, disp: i32) {
+    code.push(if is_f64 { 0xF2 } else { 0xF3 });
     emit_rex(code, false, dst_xmm, base);
     code.extend_from_slice(&[0x0F, 0x10]);
     emit_mem_modrm(code, dst_xmm, base, disp);
 }
 
-fn emit_movss_store(code: &mut Vec<u8>, src_xmm: u8, base: u8, disp: i32) {
-    code.push(0xF3);
+fn emit_mov_fp_store(code: &mut Vec<u8>, is_f64: bool, src_xmm: u8, base: u8, disp: i32) {
+    code.push(if is_f64 { 0xF2 } else { 0xF3 });
     emit_rex(code, false, src_xmm, base);
     code.extend_from_slice(&[0x0F, 0x11]);
     emit_mem_modrm(code, src_xmm, base, disp);

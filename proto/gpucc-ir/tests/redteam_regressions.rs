@@ -5,7 +5,8 @@
 //! - `[CRITICAL-4]`: AAPCS64 64-bit `d8..d15` preservation (`str dN` / `ldr dN`, never 32-bit `sN`)
 //! - `[CRITICAL-5]`: Native incoming & outgoing stack arguments (`>= 9` args on AArch64, `>= 7` on x86-64)
 //! - `[CRITICAL-6]`: Struct value copies (`struct Pair b = a; b = a;`) & by-value PTX struct `.param .align A .b8 name[SIZE]`
-//! - `[HIGH-1]`: `I8` (`char`) narrowing & sign-extension (`(char)260 == 4`, `(char)255 == -1`)
+//! - `[HIGH-1]`: `char` narrowing (`(char)260 == 4`), `signed char` sign-extension (`(signed char)255 == -1`),
+//!   and target-ABI plain-`char` signedness (unsigned on AArch64, matching the host `gcc`)
 //! - `[HIGH-2]`: Hex `0x`, binary `0b`, octal `0755`, and `ULL` unsigned literal types (`0xFFFFFFFFFFFFFFFFULL >> 4`)
 //! - `[HIGH-3]`: Parenthesized comma operator `add2((10, 20))` arity rejection vs `add2((10, 20), 5)`
 //! - `[HIGH-4]` & `[MEDIUM-2]`: `static` (`STB_LOCAL`), `template` (`STB_WEAK`), per-function `.text.<fn>`,
@@ -299,6 +300,11 @@ fn critical2_3_6_high1_2_3_c_semantics_differential_aarch64() {
             return (int)c;
         }
 
+        int test_schar_cast(int x) {
+            signed char c = (signed char)x;
+            return (int)c;
+        }
+
         int test_octal_and_bin(void) {
             return 0755 + 010 + 0b1010;
         }
@@ -353,6 +359,7 @@ extern int test_short_circuit_and_null(int* p);
 extern int test_short_circuit_or(int a);
 extern int test_float_and(float x, float y);
 extern int test_char_cast(int x);
+extern int test_schar_cast(int x);
 extern int test_octal_and_bin(void);
 extern unsigned long test_u64_shr(void);
 extern int test_high_ptr_nonnull(int* p);
@@ -376,7 +383,11 @@ int main(void) {
     if (test_float_and(1.5f, -2.0f) != 1) return 5;
 
     if (test_char_cast(260) != 4) return 6;
-    if (test_char_cast(255) != -1) return 7;
+    /* Plain `char` is UNSIGNED on AArch64 (AAPCS64): compare against this host's own `gcc`, which
+       yields 255 here (and -1 on x86-64). `signed char` must sign-extend everywhere. */
+    volatile int in255 = 255;
+    if (test_char_cast(255) != (int)(char)in255) return 7;
+    if (test_schar_cast(255) != -1) return 16;
 
     if (test_octal_and_bin() != (0755 + 010 + 10)) return 8;
     if (test_u64_shr() != 0x0FFFFFFFFFFFFFFFULL) return 9;
@@ -456,6 +467,7 @@ fn critical2_3_6_high5_ptx_traps_and_configurable_gpu_arch() {
         TargetArch::Ptx,
         &EmitOptions {
             freestanding: false,
+            pic: false,
             gpu_arch: "sm_90".to_string(),
         },
     )

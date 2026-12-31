@@ -1,10 +1,10 @@
 //! Hardware & Toolchain End-to-End Verification for `gpucc-ir`:
 //! 1. Cross-Module Radix-Deduplicated C++ Template Monomorphization across 5 TUs.
 //! 2. NVIDIA `ptxas -arch=sm_90` validation producing a real `sm_90` cubin ELF from `.cu` source.
-//! 3. Native `EM_AARCH64` ELF64 `.o` linking & execution on this ARM64 host via `/usr/bin/gcc`
+//! 3. Native `EM_AARCH64` ELF64 `.o` linking & execution on this ARM64 host via `gcc` from `$PATH`
 //!    (testing structs laid out by Pass 4 `AffineAlign`, `while` loops, extern `R_AARCH64_CALL26`
 //!    callbacks, `.rodata` global relocations, left-associative/unary expressions, and templates).
-//! 4. `EM_X86_64` ELF64 `.o` validation via `/usr/bin/readelf -h -s -r`.
+//! 4. `EM_X86_64` ELF64 `.o` validation via `readelf -h -s -r` from `$PATH`.
 //! 5. CLI binary `gpucc-ir compile ... --target=aarch64|x86_64|ptx -o ...` end-to-end test.
 
 use std::fs;
@@ -229,7 +229,7 @@ fn verify_aarch64_elf_native_link_and_run_via_gcc() {
     let obj_path = dir.join("gpucc_host_aarch64.o");
     fs::write(&obj_path, &obj_bytes).unwrap();
 
-    // Link with a real `/usr/bin/gcc` C harness on this ARM64 host and run it!
+    // Link with a real `gcc` (from `$PATH`) C harness on this ARM64 host and run it!
     let driver_c = r#"
 #include <stdio.h>
 #include <stdint.h>
@@ -306,7 +306,7 @@ int main(void) {
         .arg("-o")
         .arg(&exe_path)
         .output()
-        .expect("failed to run /usr/bin/gcc");
+        .expect("failed to run `gcc` from $PATH");
 
     assert!(
         link_out.status.success(),
@@ -427,7 +427,7 @@ fn verify_x86_64_elf_with_readelf_and_cli_binary() {
         .arg("-r")
         .arg(&x86_obj_path)
         .output()
-        .expect("failed to run /usr/bin/readelf");
+        .expect("failed to run `readelf` from $PATH");
 
     assert!(readelf_out.status.success());
     let report = String::from_utf8_lossy(&readelf_out.stdout);

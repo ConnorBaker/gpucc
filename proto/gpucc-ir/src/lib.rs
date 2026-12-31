@@ -1,6 +1,7 @@
 //! `gpucc-ir`: Algebraic Columnar Multi-Level IR ("Flat-MLIR") Compiler Prototype.
 
 pub mod algebra;
+pub mod c99_ext;
 pub mod codegen_aarch64;
 pub mod codegen_ptx;
 pub mod codegen_x86_64;
@@ -14,10 +15,10 @@ pub mod liveness;
 pub mod mir;
 
 use crate::algebra::{ComputeBackend, ParallelCpuBackend, SequentialBackend};
-use crate::codegen_aarch64::emit_aarch64_elf_parallel;
+use crate::codegen_aarch64::emit_aarch64_elf_full;
 use crate::codegen_ptx::emit_ptx_module_with_arch;
-use crate::codegen_x86_64::emit_x86_64_elf_parallel;
-use crate::hir::{lower_sources_to_hir, HirModule};
+use crate::codegen_x86_64::emit_x86_64_elf_full;
+use crate::hir::{lower_sources_to_hir_with_options, FrontendOptions, HirModule};
 use crate::mir::{lower_hir_to_mir, split_host_device, MirModule, SplitMirModules};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,11 +39,25 @@ impl TargetArch {
             )),
         }
     }
+
+    /// Whether plain `char` is unsigned in this target's C ABI: `true` for AArch64 (AAPCS64, as
+    /// `gcc`/`clang` implement on `aarch64-linux`), `false` for x86-64 SysV and for device PTX.
+    pub fn plain_char_is_unsigned(self) -> bool {
+        matches!(self, Self::AArch64)
+    }
+
+    /// Target-ABI language options for the frontend.
+    pub fn frontend_options(self) -> FrontendOptions {
+        FrontendOptions {
+            char_is_unsigned: self.plain_char_is_unsigned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct EmitOptions {
     pub freestanding: bool,
+    pub pic: bool,
     pub gpu_arch: String,
 }
 
@@ -50,6 +65,7 @@ impl Default for EmitOptions {
     fn default() -> Self {
         Self {
             freestanding: false,
+            pic: false,
             gpu_arch: "sm_90".to_string(),
         }
     }
@@ -64,11 +80,33 @@ pub struct CompiledPipeline {
 }
 
 /// Run the full 5-pass algebraic frontend + HIR monomorphizer + MIR SSA optimizer + Host/Device split.
+///
+/// This target-neutral entry point uses the default language options (signed plain `char`). Use
+/// [`compile_pipeline_for_target`] when the IR will be emitted for one specific target so that
+/// ABI-dependent C semantics (plain `char` signedness) match that target's system compiler.
 pub fn compile_pipeline<B: ComputeBackend>(
     sources: &[(&str, &str)],
     backend: &B,
 ) -> Result<CompiledPipeline, String> {
-    let hir = lower_sources_to_hir(sources, backend)?;
+    compile_pipeline_with_options(sources, backend, &FrontendOptions::default())
+}
+
+/// [`compile_pipeline`] specialised to `target`'s C ABI (e.g. unsigned plain `char` on AArch64).
+pub fn compile_pipeline_for_target<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    target: TargetArch,
+    backend: &B,
+) -> Result<CompiledPipeline, String> {
+    compile_pipeline_with_options(sources, backend, &target.frontend_options())
+}
+
+/// [`compile_pipeline`] with explicit target-ABI language options.
+pub fn compile_pipeline_with_options<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+    options: &FrontendOptions,
+) -> Result<CompiledPipeline, String> {
+    let hir = lower_sources_to_hir_with_options(sources, backend, options)?;
     let mir = lower_hir_to_mir(&hir, backend);
     let split = split_host_device(&mir);
     Ok(CompiledPipeline { hir, mir, split })
@@ -80,7 +118,7 @@ pub fn compile_to_target<B: ComputeBackend>(
     target: TargetArch,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
-    let pipeline = compile_pipeline(sources, backend)?;
+    let pipeline = compile_pipeline_for_target(sources, target, backend)?;
     emit_target_artifact_with_backend(&pipeline, target, &EmitOptions::default(), backend)
 }
 
@@ -107,10 +145,10 @@ pub fn emit_target_artifact_with_backend<B: ComputeBackend>(
 ) -> Result<Vec<u8>, String> {
     match target {
         TargetArch::AArch64 => {
-            emit_aarch64_elf_parallel(&pipeline.split.host, opts.freestanding, backend)
+            emit_aarch64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
         }
         TargetArch::X86_64 => {
-            emit_x86_64_elf_parallel(&pipeline.split.host, opts.freestanding, backend)
+            emit_x86_64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
         }
         TargetArch::Ptx => {
             emit_ptx_module_with_arch(&pipeline.split.device, &opts.gpu_arch)
