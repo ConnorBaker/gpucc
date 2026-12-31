@@ -41,6 +41,7 @@ rustPlatform.buildRustPackage {
       ../proto/Cargo.toml
       ../proto/Cargo.lock
       ../proto/gpucc-driver
+      ../proto/gpucc-preproc
       ../proto/gpucc-ir
       ../proto/gpucc-ld
       ../proto/gpucc-vk
