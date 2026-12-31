@@ -1016,6 +1016,9 @@ int main(void) {{
             "--as-needed + --gc-sections must omit unused DT_NEEDED libunused.so!"
         );
 
+        if !crate::common::require_fhs_dynamic_loader("test_live_aarch64_shared_lib_dlopen_gnu_script_and_dynamic_exec") {
+            return;
+        }
         // EXECUTE `main_pie` LIVE ON ARM64 LINUX!
         let run_pie = Command::new(&main_pie).output().expect("execute main_pie");
         assert_eq!(
@@ -1189,6 +1192,9 @@ int main(void) {
             "TLSLE link failed: {}",
             String::from_utf8_lossy(&st_le_ld.stderr)
         );
+        if !crate::common::require_fhs_dynamic_loader("test_live_aarch64_tls_local_exec_initial_exec_and_pthreads") {
+            return;
+        }
         let run_le = Command::new(&le_bin).status().unwrap();
         assert_eq!(run_le.code(), Some(42), "live ARM64 TLSLE + pthreads failed");
 
@@ -1368,6 +1374,11 @@ far_callee:
     #[test]
     fn test_live_aarch64_full_gcc_crt_libgcc_script_and_soname_basename_fallback() {
         if !crate::common::require_host_tools("test_live_aarch64_full_gcc_crt_libgcc_script_and_soname_basename_fallback", &["gcc", "readelf"]) {
+            return;
+        }
+        if !crate::common::require_fhs_dynamic_loader(
+            "test_live_aarch64_full_gcc_crt_libgcc_script_and_soname_basename_fallback",
+        ) {
             return;
         }
         let dir = test_dir("arm64_full_crt_and_scripts");

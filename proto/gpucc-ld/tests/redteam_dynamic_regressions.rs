@@ -1454,6 +1454,9 @@ int main(void) {
             .lines()
             .any(|l| l.contains("R_AARCH64_COPY") && l.contains("shared_global")));
 
+        if !crate::common::require_fhs_dynamic_loader("test_live_critical1_non_pic_copy_reloc_reads_and_mutates_dso_global") {
+            return;
+        }
         // EXECUTE LIVE ON ARM64.
         let run = Command::new(&exe).output().expect("execute copy_exec");
         assert_eq!(
@@ -1845,6 +1848,9 @@ int main(void) {
             assert_eq!((sym.shndx, sym.value), (SHN_UNDEF, 0), "{name}");
         }
 
+        if !crate::common::require_fhs_dynamic_loader("test_live_high1_non_pic_external_function_pointer_equality") {
+            return;
+        }
         // EXECUTE LIVE ON ARM64.
         let run = Command::new(&exe).output().expect("execute fn_exec");
         assert_eq!(
@@ -1927,6 +1933,9 @@ int main(void) {
                 "-o",
                 s(&exe),
             ]);
+            if !crate::common::require_fhs_dynamic_loader("test_live_high3_shared_icf_safe_preserves_symbol_interposition") {
+                continue;
+            }
             let run = Command::new(&exe).status().expect("execute icf_exec");
             assert_eq!(run.code(), Some(42), "{icf_flag}: interposition broken");
         }
@@ -1986,6 +1995,9 @@ int main(void) {
             .lines()
             .any(|l| l.contains("(FLAGS_1)") && l.contains("NOW") && l.contains("PIE")));
 
+        if !crate::common::require_fhs_dynamic_loader("test_live_low1_medium2_z_now_pie_runs_with_got_plt_in_64k_aligned_relro") {
+            return;
+        }
         let run = Command::new(&exe).output().expect("execute now_pie");
         assert_eq!(
             run.status.code(),

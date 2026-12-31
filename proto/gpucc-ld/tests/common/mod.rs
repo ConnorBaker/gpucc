@@ -28,3 +28,21 @@ pub fn require_host_tools(test: &str, tools: &[&str]) -> bool {
         None => true,
     }
 }
+
+/// glibc dynamic loader the live AArch64 tests pass to `--dynamic-linker` (their `PT_INTERP`).
+pub const FHS_AARCH64_DYNAMIC_LOADER: &str = "/lib/ld-linux-aarch64.so.1";
+
+/// `true` when the dynamically linked executables the live tests produce can be run here, i.e. the
+/// FHS glibc loader they hard-code as `PT_INTERP` exists. A pure Nix build sandbox has no `/lib`
+/// (and lays out `libgcc` differently), so `execve` of such a binary fails with `ENOENT`. When it
+/// is missing this prints a `[SKIP]` note and the caller skips ONLY the live execution, after its
+/// link-time and `readelf` assertions ran.
+pub fn require_fhs_dynamic_loader(test: &str) -> bool {
+    if std::path::Path::new(FHS_AARCH64_DYNAMIC_LOADER).exists() {
+        return true;
+    }
+    eprintln!(
+        "[SKIP] {test}: no FHS dynamic loader `{FHS_AARCH64_DYNAMIC_LOADER}` (pure Nix sandbox?) - skipped live execution"
+    );
+    false
+}
