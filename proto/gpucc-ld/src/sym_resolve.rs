@@ -1,0 +1,543 @@
+//! Algebraic Semilattice Global Symbol Resolution & Bulk-Synchronous `.a` Archive Extraction.
+//!
+//! Models ELF64 global symbol binding explicitly as a **Bounded Join-Semilattice**
+//! `(SymResolution, join, Bottom)`. Because `join` is strictly associative, commutative,
+//! and idempotent (ordinal sum of product/min/top-2 semilattices), parallel segmented
+//! reduction produces bit-identical symbol tables regardless of thread count or scheduling.
+
+use std::collections::HashMap;
+use std::thread;
+
+use crate::elf::*;
+use crate::ingest::{worker_count, ColumnarStore};
+
+/// Deterministic total-ordered definition descriptor (`obj_id` leads for tie-breaking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DefInfo {
+    pub obj_id: u32,
+    pub orig_shndx: u32,
+    pub sec_id: Option<u32>, // None for SHN_ABS
+    pub value: u64,
+    pub size: u64,
+    pub st_type: u8,
+    pub st_other: u8,
+}
+
+/// Bounded Join-Semilattice for ELF64 global symbol resolution:
+///
+/// `DuplicateError > StrongDef > CommonDef > WeakDef > LazyArchiveMember > Undefined > WeakUndefined > Bottom`
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SymResolution {
+    /// Identity element ($\bot$): `Bottom.join(x) == x`.
+    Bottom,
+    /// Weak undefined reference (`STB_WEAK` + `SHN_UNDEF`); resolves to VMA `0` if unsatisfied
+    /// and does NOT trigger lazy `.a` archive extraction.
+    WeakUndefined { ref_obj: u32 },
+    /// Strong undefined reference (`STB_GLOBAL` + `SHN_UNDEF`).
+    Undefined { ref_obj: u32 },
+    /// Candidate `.a` static archive member offering a global/weak definition.
+    /// `demanded_by` becomes `Some(min_ref_obj)` when joined with `Undefined`.
+    LazyArchiveMember {
+        archive_id: u32,
+        member_id: u32,
+        demanded_by: Option<u32>,
+    },
+    /// Weak definition (`STB_WEAK`); ties broken deterministically by minimum `DefInfo` (`obj_id`).
+    WeakDef(DefInfo),
+    /// Common tentative definition (`SHN_COMMON`); joins via `(max_size, max_align, min_obj)`.
+    CommonDef {
+        max_size: u64,
+        max_align: u64,
+        min_obj: u32,
+    },
+    /// Strong global definition (`STB_GLOBAL`).
+    StrongDef(DefInfo),
+    /// Multiple distinct strong definitions (`first < second` under `DefInfo::cmp`).
+    DuplicateError { first: DefInfo, second: DefInfo },
+}
+
+#[inline]
+fn opt_min(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Merge up to 4 `DefInfo` values and return either `StrongDef` (1 unique) or
+/// `DuplicateError` with the 2 smallest distinct `DefInfo` elements.
+#[inline]
+fn join_strong_set(items: &[DefInfo]) -> SymResolution {
+    let mut min1: Option<DefInfo> = None;
+    let mut min2: Option<DefInfo> = None;
+    for &d in items {
+        match min1 {
+            None => min1 = Some(d),
+            Some(m1) => {
+                if d < m1 {
+                    min2 = Some(m1);
+                    min1 = Some(d);
+                } else if d > m1 {
+                    match min2 {
+                        None => min2 = Some(d),
+                        Some(m2) if d < m2 => min2 = Some(d),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    match (min1, min2) {
+        (Some(d1), None) => SymResolution::StrongDef(d1),
+        (Some(d1), Some(d2)) => SymResolution::DuplicateError {
+            first: d1,
+            second: d2,
+        },
+        _ => SymResolution::Bottom,
+    }
+}
+
+impl SymResolution {
+    /// Construct a normalized `DuplicateError` (or `StrongDef` if `a == b`).
+    pub fn duplicate(a: DefInfo, b: DefInfo) -> Self {
+        join_strong_set(&[a, b])
+    }
+
+    /// Semilattice join operator ($\sqcup$): associative, commutative, and idempotent.
+    pub fn join(&self, other: &Self) -> Self {
+        use SymResolution::*;
+        match (*self, *other) {
+            // Rank 0: Bottom identity
+            (Bottom, x) | (x, Bottom) => x,
+
+            // Rank 6: StrongDef & DuplicateError absorb Ranks 0..5 and take top-2 min distinct DefInfos
+            (DuplicateError { first: a1, second: a2 }, DuplicateError { first: b1, second: b2 }) => {
+                join_strong_set(&[a1, a2, b1, b2])
+            }
+            (DuplicateError { first: a1, second: a2 }, StrongDef(b))
+            | (StrongDef(b), DuplicateError { first: a1, second: a2 }) => {
+                join_strong_set(&[a1, a2, b])
+            }
+            (DuplicateError { first: a1, second: a2 }, _)
+            | (_, DuplicateError { first: a1, second: a2 }) => join_strong_set(&[a1, a2]),
+            (StrongDef(a), StrongDef(b)) => join_strong_set(&[a, b]),
+            (StrongDef(a), _) | (_, StrongDef(a)) => StrongDef(a),
+
+            // Rank 5: CommonDef absorbs Ranks 0..4
+            (
+                CommonDef {
+                    max_size: s1,
+                    max_align: al1,
+                    min_obj: o1,
+                },
+                CommonDef {
+                    max_size: s2,
+                    max_align: al2,
+                    min_obj: o2,
+                },
+            ) => CommonDef {
+                max_size: s1.max(s2),
+                max_align: al1.max(al2),
+                min_obj: o1.min(o2),
+            },
+            (c @ CommonDef { .. }, _) | (_, c @ CommonDef { .. }) => c,
+
+            // Rank 4: WeakDef absorbs Ranks 0..3
+            (WeakDef(a), WeakDef(b)) => WeakDef(a.min(b)),
+            (WeakDef(a), _) | (_, WeakDef(a)) => WeakDef(a),
+
+            // Ranks 2 & 3: Product semilattice of LazyArchiveMember x Undefined
+            (
+                LazyArchiveMember {
+                    archive_id: a1,
+                    member_id: m1,
+                    demanded_by: d1,
+                },
+                LazyArchiveMember {
+                    archive_id: a2,
+                    member_id: m2,
+                    demanded_by: d2,
+                },
+            ) => {
+                let (archive_id, member_id) = (a1, m1).min((a2, m2));
+                LazyArchiveMember {
+                    archive_id,
+                    member_id,
+                    demanded_by: opt_min(d1, d2),
+                }
+            }
+            (
+                LazyArchiveMember {
+                    archive_id,
+                    member_id,
+                    demanded_by,
+                },
+                Undefined { ref_obj },
+            )
+            | (
+                Undefined { ref_obj },
+                LazyArchiveMember {
+                    archive_id,
+                    member_id,
+                    demanded_by,
+                },
+            ) => LazyArchiveMember {
+                archive_id,
+                member_id,
+                demanded_by: opt_min(demanded_by, Some(ref_obj)),
+            },
+            (l @ LazyArchiveMember { .. }, WeakUndefined { .. })
+            | (WeakUndefined { .. }, l @ LazyArchiveMember { .. }) => l,
+
+            (Undefined { ref_obj: r1 }, Undefined { ref_obj: r2 }) => Undefined {
+                ref_obj: r1.min(r2),
+            },
+            (u @ Undefined { .. }, WeakUndefined { .. })
+            | (WeakUndefined { .. }, u @ Undefined { .. }) => u,
+
+            // Rank 1: WeakUndefined
+            (WeakUndefined { ref_obj: r1 }, WeakUndefined { ref_obj: r2 }) => WeakUndefined {
+                ref_obj: r1.min(r2),
+            },
+        }
+    }
+}
+
+// ============================================================
+// Resolved Global Symbol Table & Bulk-Synchronous `.a` Extraction
+// ============================================================
+#[derive(Debug, Clone)]
+pub struct ResolvedSymbol {
+    pub name: String,
+    pub name_hash_128: u128,
+    pub resolution: SymResolution,
+}
+
+#[derive(Debug)]
+pub struct GlobalSymTable {
+    pub entries: Vec<ResolvedSymbol>,
+    pub by_name: HashMap<String, usize>,
+    pub archive_rounds: usize,
+    pub extracted_archive_members: usize,
+    pub discarded_comdat_groups: usize,
+}
+
+/// Deduplicate `SHT_GROUP` (`GRP_COMDAT`) groups across currently active objects,
+/// keeping the group from the lowest `(obj_id, group_orig_shndx)` and marking
+/// duplicate member sections `discarded = true`.
+pub fn deduplicate_active_comdats(store: &mut ColumnarStore) -> usize {
+    for d in &mut store.secs.discarded {
+        *d = false;
+    }
+    let mut winners: HashMap<&str, (u32, u32, usize)> = HashMap::new();
+    for (idx, cg) in store.comdat_groups.iter().enumerate() {
+        if !store.objs.active[cg.obj_id as usize] {
+            continue;
+        }
+        let key = (cg.obj_id, cg.group_orig_shndx);
+        match winners.get(cg.signature.as_str()) {
+            None => {
+                winners.insert(cg.signature.as_str(), (key.0, key.1, idx));
+            }
+            Some(&(w_obj, w_sh, _)) => {
+                if key < (w_obj, w_sh) {
+                    winners.insert(cg.signature.as_str(), (key.0, key.1, idx));
+                }
+            }
+        }
+    }
+
+    let mut discarded_groups = 0usize;
+    for (idx, cg) in store.comdat_groups.iter().enumerate() {
+        if !store.objs.active[cg.obj_id as usize] {
+            continue;
+        }
+        if let Some(&(_, _, winner_idx)) = winners.get(cg.signature.as_str()) {
+            if idx != winner_idx {
+                discarded_groups += 1;
+                for &sec_id in &cg.member_sec_ids {
+                    store.secs.discarded[sec_id as usize] = true;
+                }
+            }
+        }
+    }
+    discarded_groups
+}
+
+/// Candidate row for `(name_hash_128, sym_name, candidate)` segmented reduction.
+#[derive(Clone)]
+pub struct SymCandidate<'a> {
+    pub name_hash_128: u128,
+    pub name: &'a str,
+    pub candidate: SymResolution,
+}
+
+/// Perform parallel segmented sort + semilattice reduction over a stream of `SymCandidate`s.
+pub fn segmented_reduce_candidates(mut candidates: Vec<SymCandidate<'_>>) -> Vec<ResolvedSymbol> {
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Sort purely by `(name_hash_128, name)` — candidate ordering within a segment is irrelevant
+    // because `SymResolution::join` is associative and commutative!
+    candidates.sort_unstable_by(|a, b| {
+        a.name_hash_128
+            .cmp(&b.name_hash_128)
+            .then_with(|| a.name.cmp(b.name))
+    });
+
+    // Partition along segment boundaries so no symbol's segment is split across worker threads.
+    let n = candidates.len();
+    let n_threads = worker_count(n / 256 + 1);
+    if n_threads <= 1 || n < 512 {
+        return reduce_segment_slice(&candidates);
+    }
+
+    let mut boundaries = Vec::with_capacity(n_threads + 1);
+    boundaries.push(0usize);
+    let target_step = n.div_ceil(n_threads);
+    let mut cur = target_step;
+    while cur < n {
+        // Advance `cur` to the next distinct `(name_hash_128, name)` segment start.
+        while cur < n
+            && candidates[cur - 1].name_hash_128 == candidates[cur].name_hash_128
+            && candidates[cur - 1].name == candidates[cur].name
+        {
+            cur += 1;
+        }
+        if cur < n {
+            boundaries.push(cur);
+            cur = (cur + target_step).min(n);
+        }
+    }
+    boundaries.push(n);
+
+    let num_parts = boundaries.len() - 1;
+    let mut part_outputs: Vec<Vec<ResolvedSymbol>> = (0..num_parts).map(|_| Vec::new()).collect();
+    thread::scope(|s| {
+        for (part_idx, out_slot) in part_outputs.iter_mut().enumerate() {
+            let slice = &candidates[boundaries[part_idx]..boundaries[part_idx + 1]];
+            s.spawn(move || {
+                *out_slot = reduce_segment_slice(slice);
+            });
+        }
+    });
+
+    let total_syms: usize = part_outputs.iter().map(|v| v.len()).sum();
+    let mut merged = Vec::with_capacity(total_syms);
+    for part in part_outputs {
+        merged.extend(part);
+    }
+    merged
+}
+
+fn reduce_segment_slice(slice: &[SymCandidate<'_>]) -> Vec<ResolvedSymbol> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < slice.len() {
+        let h = slice[i].name_hash_128;
+        let name = slice[i].name;
+        let mut acc = slice[i].candidate;
+        i += 1;
+        while i < slice.len() && slice[i].name_hash_128 == h && slice[i].name == name {
+            acc = acc.join(&slice[i].candidate);
+            i += 1;
+        }
+        out.push(ResolvedSymbol {
+            name: name.to_string(),
+            name_hash_128: h,
+            resolution: acc,
+        });
+    }
+    out
+}
+
+/// Run bulk-synchronous iterative `.a` archive extraction + semilattice global symbol resolution
+/// until fixed point, then check for duplicate strong definitions.
+pub fn resolve_symbols_to_fixed_point(
+    store: &mut ColumnarStore,
+    entry_symbol: &str,
+) -> Result<GlobalSymTable, LinkError> {
+    let entry_hash = hash128_bytes(entry_symbol.as_bytes());
+    let mut archive_rounds = 0usize;
+    let mut extracted_archive_members = 0usize;
+
+    let (entries, discarded_comdat_groups) = loop {
+        archive_rounds += 1;
+        let discarded_comdats = deduplicate_active_comdats(store);
+
+        // Mark which `sym_id`s are actually referenced by at least one relocation in an active,
+        // non-COMDAT-discarded, allocatable (`SHF_ALLOC`) section (`kklemon/gpucc` Issue #11 +
+        // ignore relocations from non-alloc `.debug_*` sections!).
+        let mut sym_referenced = vec![false; store.syms.len()];
+        for sec_id in 0..store.secs.len() {
+            let obj_id = store.secs.obj_id[sec_id] as usize;
+            if !store.objs.active[obj_id] || store.secs.discarded[sec_id] {
+                continue;
+            }
+            if (store.secs.sh_flags[sec_id] & SHF_ALLOC) == 0 {
+                continue;
+            }
+            let (r_start, r_end) = store.secs.reloc_range[sec_id];
+            for rel_id in r_start..r_end {
+                let target_sym = store.relocs.sym_id[rel_id as usize] as usize;
+                sym_referenced[target_sym] = true;
+            }
+        }
+
+        let reduced = {
+            let mut candidates: Vec<SymCandidate<'_>> = Vec::with_capacity(
+                store.syms.len() / 2 + store.lazy_archive_syms.len() + 2,
+            );
+
+            // Seed entry symbol (`_start` / `-e <sym>`) as a root demand so archives providing
+            // `_start` are automatically extracted in Round 1.
+            if !entry_symbol.is_empty() {
+                candidates.push(SymCandidate {
+                    name_hash_128: entry_hash,
+                    name: entry_symbol,
+                    candidate: SymResolution::Undefined { ref_obj: 0 },
+                });
+            }
+
+            // Gather non-local symbols from all active objects (skipping COMDAT-discarded sections
+            // and unreferenced `SHN_UNDEF` prototype symbols).
+            for obj_id in 0..store.objs.len() {
+                if !store.objs.active[obj_id] {
+                    continue;
+                }
+                let (sym_start, sym_end) = store.objs.sym_range[obj_id];
+                for sym_id in sym_start..sym_end {
+                    let si = sym_id as usize;
+                    let bind = store.syms.st_bind[si];
+                    if bind == STB_LOCAL {
+                        continue;
+                    }
+                    let name = store.syms.name[si].as_str();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if let Some(sec_id) = store.syms.sec_id[si] {
+                        if store.secs.discarded[sec_id as usize] {
+                            continue;
+                        }
+                    }
+
+                    let shndx = store.syms.st_shndx[si];
+                    let cand = if shndx == SHN_UNDEF {
+                        if !sym_referenced[si] {
+                            continue;
+                        }
+                        if bind == STB_WEAK {
+                            SymResolution::WeakUndefined {
+                                ref_obj: obj_id as u32,
+                            }
+                        } else {
+                            SymResolution::Undefined {
+                                ref_obj: obj_id as u32,
+                            }
+                        }
+                    } else if shndx == SHN_COMMON || store.syms.st_type[si] == STT_COMMON {
+                        SymResolution::CommonDef {
+                            max_size: store.syms.st_size[si],
+                            max_align: normalize_pow2_align(store.syms.st_value[si].max(1)),
+                            min_obj: obj_id as u32,
+                        }
+                    } else {
+                        let orig_shndx = store.syms.sec_id[si]
+                            .map(|sid| store.secs.orig_shndx[sid as usize])
+                            .unwrap_or(shndx as u32);
+                        let def = DefInfo {
+                            obj_id: obj_id as u32,
+                            orig_shndx,
+                            sec_id: store.syms.sec_id[si],
+                            value: store.syms.st_value[si],
+                            size: store.syms.st_size[si],
+                            st_type: store.syms.st_type[si],
+                            st_other: store.syms.st_other[si],
+                        };
+                        if bind == STB_WEAK {
+                            SymResolution::WeakDef(def)
+                        } else {
+                            SymResolution::StrongDef(def)
+                        }
+                    };
+
+                    candidates.push(SymCandidate {
+                        name_hash_128: store.syms.name_hash_128[si],
+                        name,
+                        candidate: cand,
+                    });
+                }
+            }
+
+            // Gather lazy archive candidates for all NOT-yet-active archive members.
+            for lazy in &store.lazy_archive_syms {
+                if !store.objs.active[lazy.obj_id as usize] {
+                    candidates.push(SymCandidate {
+                        name_hash_128: lazy.name_hash_128,
+                        name: lazy.name.as_str(),
+                        candidate: SymResolution::LazyArchiveMember {
+                            archive_id: lazy.archive_id,
+                            member_id: lazy.member_id,
+                            demanded_by: None,
+                        },
+                    });
+                }
+            }
+
+            segmented_reduce_candidates(candidates)
+        };
+
+        // Check for demanded `.a` archive members (`Undefined ⊔ LazyArchiveMember`).
+        let mut demanded: Vec<(u32, u32)> = Vec::new();
+        for entry in &reduced {
+            if let SymResolution::LazyArchiveMember {
+                archive_id,
+                member_id,
+                demanded_by: Some(_),
+            } = entry.resolution
+            {
+                demanded.push((archive_id, member_id));
+            }
+        }
+
+        if demanded.is_empty() {
+            break (reduced, discarded_comdats);
+        }
+
+        demanded.sort_unstable();
+        demanded.dedup();
+        let newly_activated = store.activate_archive_members(&demanded)?;
+        extracted_archive_members += newly_activated;
+        if newly_activated == 0 {
+            break (reduced, discarded_comdats);
+        }
+    };
+
+    if store.arch.is_none() {
+        return Err(LinkError::NoInputs);
+    }
+
+    // Verify no duplicate strong symbol errors exist.
+    let mut by_name = HashMap::with_capacity(entries.len());
+    for (idx, sym) in entries.iter().enumerate() {
+        if let SymResolution::DuplicateError { first, second } = sym.resolution {
+            return Err(LinkError::DuplicateSymbol {
+                symbol: sym.name.clone(),
+                first_obj: store.objs.name[first.obj_id as usize].clone(),
+                second_obj: store.objs.name[second.obj_id as usize].clone(),
+            });
+        }
+        by_name.insert(sym.name.clone(), idx);
+    }
+
+    Ok(GlobalSymTable {
+        entries,
+        by_name,
+        archive_rounds,
+        extracted_archive_members,
+        discarded_comdat_groups,
+    })
+}

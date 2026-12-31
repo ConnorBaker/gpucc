@@ -18,10 +18,28 @@
 #include <sys/wait.h>
 #include <errno.h>
 
-static std::string resolve_builtin_inc() {
+static std::vector<std::string> resolve_env_inc_dirs() {
+    std::vector<std::string> dirs;
     if (const char* env_inc = getenv("GPUCC_INCLUDE_DIR")) {
-        if (env_inc[0] && std::filesystem::is_directory(env_inc)) return env_inc;
+        std::string s(env_inc);
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            size_t sep = s.find(':', pos);
+            std::string part = (sep == std::string::npos) ? s.substr(pos) : s.substr(pos, sep - pos);
+            if (!part.empty()) {
+                std::error_code ec;
+                if (std::filesystem::is_directory(part, ec)) dirs.push_back(std::move(part));
+            }
+            if (sep == std::string::npos) break;
+            pos = sep + 1;
+        }
     }
+    return dirs;
+}
+
+static std::string resolve_builtin_inc() {
+    auto env_dirs = resolve_env_inc_dirs();
+    if (!env_dirs.empty()) return env_dirs.front();
     char exe[4096];
     ssize_t n = ::readlink("/proc/self/exe", exe, sizeof(exe) - 1);
     if (n > 0) {
@@ -56,6 +74,7 @@ struct CliOpts {
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
+    bool cli_error = false;
     uint32_t compile_flags = CF_NONE;
 };
 
@@ -129,53 +148,197 @@ static bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+struct RspOpenFrame {
+    dev_t dev;
+    ino_t ino;
+};
+
+static constexpr size_t MAX_RSP_EXPANDED_ARGS = 262144;
+static constexpr size_t MAX_RSP_FILE_OPENS    = 65536;
+static constexpr int    MAX_RSP_NEST_DEPTH    = 64;
+
+static bool expand_response_args_recursive(
+    const std::string& arg,
+    std::vector<std::string>& out,
+    std::vector<RspOpenFrame>& active_stack,
+    size_t& open_count)
+{
+    if (arg.size() > 1 && arg[0] == '@') {
+        std::string rpath = arg.substr(1);
+        int fd = ::open(rpath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            struct stat st{};
+            if (::fstat(fd, &st) != 0) {
+                ::close(fd);
+                fprintf(stderr, "gpucc: error: cannot stat response file '%s'\n", rpath.c_str());
+                return false;
+            }
+            for (const auto& fr : active_stack) {
+                if (fr.dev == st.st_dev && fr.ino == st.st_ino) {
+                    ::close(fd);
+                    fprintf(stderr, "gpucc: error: cyclic @response file inclusion detected in '%s'\n", rpath.c_str());
+                    return false;
+                }
+            }
+            if ((int)active_stack.size() >= MAX_RSP_NEST_DEPTH) {
+                ::close(fd);
+                fprintf(stderr, "gpucc: error: @response file nesting depth exceeded (%d) at '%s'\n",
+                        MAX_RSP_NEST_DEPTH, rpath.c_str());
+                return false;
+            }
+            if (++open_count > MAX_RSP_FILE_OPENS) {
+                ::close(fd);
+                fprintf(stderr, "gpucc: error: @response file inclusion count limit exceeded (%zu)\n",
+                        MAX_RSP_FILE_OPENS);
+                return false;
+            }
+            if (st.st_size > (64LL << 20)) {
+                ::close(fd);
+                fprintf(stderr, "gpucc: error: @response file '%s' exceeds 64 MiB limit\n", rpath.c_str());
+                return false;
+            }
+            std::string buf;
+            if (st.st_size > 0) buf.reserve((size_t)st.st_size);
+            char chunk[8192];
+            ssize_t nr;
+            while ((nr = ::read(fd, chunk, sizeof(chunk))) > 0) {
+                buf.append(chunk, (size_t)nr);
+                if (buf.size() > (64ULL << 20)) {
+                    ::close(fd);
+                    fprintf(stderr, "gpucc: error: @response file '%s' exceeds 64 MiB limit\n", rpath.c_str());
+                    return false;
+                }
+            }
+            ::close(fd);
+
+            active_stack.push_back(RspOpenFrame{st.st_dev, st.st_ino});
+            size_t i = 0, n = buf.size();
+            while (i < n) {
+                while (i < n && isspace((unsigned char)buf[i])) i++;
+                if (i >= n) break;
+                std::string tok;
+                bool in_sq = false, in_dq = false;
+                while (i < n) {
+                    char c = buf[i];
+                    if (in_sq) {
+                        // GNU libiberty buildargv(): backslash escapes next char even inside single quotes (\' -> ', \\ -> \)
+                        if (c == '\\' && i + 1 < n) { tok.push_back(buf[++i]); i++; }
+                        else if (c == '\'') { in_sq = false; i++; }
+                        else { tok.push_back(c); i++; }
+                    } else if (in_dq) {
+                        if (c == '\\' && i + 1 < n) { tok.push_back(buf[++i]); i++; }
+                        else if (c == '"') { in_dq = false; i++; }
+                        else { tok.push_back(c); i++; }
+                    } else {
+                        if (isspace((unsigned char)c)) break;
+                        else if (c == '\'') { in_sq = true; i++; }
+                        else if (c == '"') { in_dq = true; i++; }
+                        else if (c == '\\' && i + 1 < n) { tok.push_back(buf[++i]); i++; }
+                        else { tok.push_back(c); i++; }
+                    }
+                }
+                if (!expand_response_args_recursive(tok, out, active_stack, open_count)) {
+                    active_stack.pop_back();
+                    return false;
+                }
+            }
+            active_stack.pop_back();
+            return true;
+        }
+    }
+    if (out.size() >= MAX_RSP_EXPANDED_ARGS) {
+        fprintf(stderr, "gpucc: error: @response file expansion exceeded maximum argument limit (%zu)\n",
+                MAX_RSP_EXPANDED_ARGS);
+        return false;
+    }
+    out.push_back(arg);
+    return true;
+}
+
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
-    for (int i = 1; i < argc; i++) {
-        std::string a = argv[i];
+    std::vector<std::string> expanded;
+    expanded.reserve((size_t)argc);
+    std::vector<RspOpenFrame> active_stack;
+    size_t open_count = 0;
+    for (int k = 1; k < argc; k++) {
+        if (!expand_response_args_recursive(argv[k], expanded, active_stack, open_count)) {
+            opt.cli_error = true;
+            return false;
+        }
+    }
+
+    std::vector<std::string> idirafter_dirs;
+    for (size_t i = 0; i < expanded.size(); i++) {
+        const std::string& a = expanded[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
-        if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
+        if (a == "--daemon-sock" && i + 1 < expanded.size()) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
-        else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
-        else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
-        else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
-        else if (a == "--batch-size" && i + 1 < argc) { opt.batch_size = (uint32_t)atoi(argv[++i]); if (opt.batch_size < 1) opt.batch_size = 1; }
+        else if (a == "-o" && i + 1 < expanded.size()) { opt.out_file = expanded[++i]; }
+        else if (a.rfind("-o", 0) == 0 && a.size() > 2) { opt.out_file = a.substr(2); }
+        else if (a == "--outdir" && i + 1 < expanded.size()) { opt.out_dir = expanded[++i]; }
+        else if (a == "--emit-archive" && i + 1 < expanded.size()) { opt.emit_archive = expanded[++i]; }
+        else if (a == "--batch-size" && i + 1 < expanded.size()) { opt.batch_size = (uint32_t)atoi(expanded[++i].c_str()); if (opt.batch_size < 1) opt.batch_size = 1; }
         else if (a == "--profile") { opt.profile = true; }
         else if (a == "--arch=A" || a == "--arch=a") { opt.arch = ARCH_A_TU_THREAD; }
         else if (a == "--arch=B" || a == "--arch=b") { opt.arch = ARCH_B_TU_WARP; }
         else if (a == "--arch=C" || a == "--arch=c") { opt.arch = ARCH_C_FUNC_DIRECT; }
         else if (a == "--arch=D" || a == "--arch=d") { opt.arch = ARCH_D_IR_PIPELINE; }
-        else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
-        else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
-        else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
-        else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
-        else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
-        else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
+        else if ((a == "-I" || a == "-iquote") && i + 1 < expanded.size()) { opt.inc_dirs.push_back(expanded[++i]); }
+        else if (a.rfind("-I", 0) == 0 && a.size() > 2) { opt.inc_dirs.push_back(a.substr(2)); }
+        else if (a.rfind("-iquote", 0) == 0 && a.size() > 7) { opt.inc_dirs.push_back(a.substr(7)); }
+        else if (a == "-isystem" && i + 1 < expanded.size()) { opt.inc_dirs.push_back(expanded[++i]); }
+        else if (a.rfind("-isystem", 0) == 0 && a.size() > 8) { opt.inc_dirs.push_back(a.substr(8)); }
+        else if (a == "-idirafter" && i + 1 < expanded.size()) { idirafter_dirs.push_back(expanded[++i]); }
+        else if (a.rfind("-idirafter", 0) == 0 && a.size() > 10) { idirafter_dirs.push_back(a.substr(10)); }
+        else if (a == "-D" && i + 1 < expanded.size()) { opt.defines.push_back(expanded[++i]); }
+        else if (a.rfind("-D", 0) == 0 && a.size() > 2) { opt.defines.push_back(a.substr(2)); }
+        else if ((a == "-include" || a == "-imacros") && i + 1 < expanded.size()) { opt.force_includes.push_back(expanded[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
-        else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
-        else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
-                 a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
+        else if ((a == "-l" || a == "-L") && i + 1 < expanded.size()) { opt.link_flags.push_back(a + expanded[++i]); }
+        else if (a == "-B" && i + 1 < expanded.size()) { opt.link_flags.push_back("-B" + expanded[++i]); }
+        else if (a == "-Xlinker" && i + 1 < expanded.size()) { opt.link_flags.push_back("-Wl," + expanded[++i]); }
+        else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-B", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
+                 a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic" ||
+                 a == "-pie" || a == "-no-pie") {
             opt.link_flags.push_back(a);
         }
-        else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }
-        else if (a.size() > 1 && a[0] == '@') {
-            std::ifstream ifs(a.substr(1));
-            std::string line;
-            while (std::getline(ifs, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) opt.inputs.push_back(line);
-            }
-        } else if (a[0] == '-') {
+        else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x" ||
+                  a == "-U" || a == "--param" || a == "-isysroot" || a == "--sysroot" ||
+                  a == "-target" || a == "--target" || a == "-aux-info" || a == "-specs" ||
+                  a == "-Xpreprocessor" || a == "-Xassembler") && i + 1 < expanded.size()) {
+            i++;
+        }
+        else if (a[0] == '-') {
             // Accept standard GCC/Clang flags cleanly
         } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
             opt.link_inputs.push_back(a);
         } else {
             opt.inputs.push_back(a);
+        }
+    }
+    if (opt.compile_only && !opt.out_file.empty() && opt.out_dir.empty() && opt.emit_archive.empty() && opt.inputs.size() > 1) {
+        fprintf(stderr, "gpucc: fatal error: cannot specify '-o' with '-c' with multiple files\ncompilation terminated.\n");
+        opt.cli_error = true;
+        return false;
+    }
+    if (opt.nostdinc) {
+        opt.builtin_inc.clear();
+        for (const auto& d : idirafter_dirs) opt.inc_dirs.push_back(d);
+    } else {
+        std::vector<std::string> sys_tail = resolve_env_inc_dirs();
+        if (sys_tail.empty()) sys_tail.push_back(opt.builtin_inc);
+        for (const auto& d : idirafter_dirs) sys_tail.push_back(d);
+        if (sys_tail.size() >= 2) {
+            for (size_t k = 0; k + 1 < sys_tail.size(); k++) {
+                opt.inc_dirs.push_back(sys_tail[k]);
+            }
+            opt.builtin_inc = sys_tail.back();
         }
     }
     return !opt.inputs.empty();
@@ -309,6 +472,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
         if (fd < 0) { fprintf(stderr, "gpucc: failed to write %s\n", j.sink.paths[i].c_str()); return false; }
         const uint8_t* p = j.base_ptr + j.tu_off[i];
         size_t sz = j.tu_size[i], done = 0;
+        prune_elf64_unreferenced_undef_inplace(const_cast<uint8_t*>(p), sz);
         while (done < sz) {
             ssize_t w = ::write(fd, p + done, sz - done);
             if (w <= 0) { ::close(fd); return false; }
@@ -828,10 +992,29 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         bool append_ar = (w > 0);
 
         if (obj_out.async_finalize_and_write) {
+            auto prune_sink_files = [](const OutputSink& sk) {
+                if (!sk.archive_path.empty()) return;
+                for (size_t i = 0; i < sk.paths.size(); i++) {
+                    int fd = (sk.dir_fd >= 0 && i < sk.rel_names.size())
+                                 ? ::openat(sk.dir_fd, sk.rel_names[i].c_str(), O_RDWR)
+                                 : ::open(sk.paths[i].c_str(), O_RDWR);
+                    if (fd < 0) continue;
+                    struct stat st{};
+                    if (::fstat(fd, &st) == 0 && st.st_size >= 64) {
+                        void* mp = ::mmap(nullptr, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                        if (mp != MAP_FAILED) {
+                            prune_elf64_unreferenced_undef_inplace(static_cast<uint8_t*>(mp), (size_t)st.st_size);
+                            ::munmap(mp, (size_t)st.st_size);
+                        }
+                    }
+                    ::close(fd);
+                }
+            };
             auto fn = std::move(obj_out.async_finalize_and_write);
             if (num_waves > 1) {
-                writer_thr = std::thread([fn = std::move(fn), sink = std::move(sink), append_ar, &writer_err]() {
+                writer_thr = std::thread([fn = std::move(fn), sink = std::move(sink), append_ar, prune_sink_files, &writer_err]() {
                     if (!fn(sink, append_ar)) writer_err = true;
+                    else prune_sink_files(sink);
                 });
             } else {
                 if (!fn(sink, append_ar)) {
@@ -840,6 +1023,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                     if (out_dir_fd >= 0) ::close(out_dir_fd);
                     return 1;
                 }
+                prune_sink_files(sink);
             }
         } else {
             WriteJob job;
@@ -1074,12 +1258,19 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
                 char* dargv[] = { exe_path, (char*)"--daemon", (char*)"--daemon-sock", (char*)sock_path.c_str(), nullptr };
                 ::execv(exe_path, dargv);
                 _exit(127);
-            }
-            // Wait up to 10s for daemon socket to come up
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
+            } else if (pid > 0) {
+                // Wait up to 10s for daemon socket, reaping dead child immediately
+                for (int tries = 0; tries < 2000; tries++) {
+                    fd = connect_daemon_sock(sock_path);
+                    if (fd >= 0) break;
+                    int st = 0;
+                    pid_t w = ::waitpid(pid, &st, WNOHANG);
+                    if (w == pid || (w < 0 && errno == ECHILD)) {
+                        fd = connect_daemon_sock(sock_path);
+                        break;
+                    }
+                    usleep(5000);
+                }
             }
         }
     }
@@ -1101,7 +1292,9 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
 
         static const char* ENV_KEYS[] = {
             "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
-            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
+            "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS",
+            "GPUCC_AS", "GPUCC_CC", "GPUCC_INCLUDE_DIR", "GPUCC_PURE_INCLUDES",
+            "GPUCC_ORIG_LD_LIBRARY_PATH", "GPUCC_ORIG_LD_LIBRARY_PATH_PRESENT", "GPUCC_ORIG_LD_LIBRARY_PATH_SET"
         };
         std::vector<std::pair<std::string, std::string>> envs;
         for (const char* k : ENV_KEYS) {
@@ -1171,6 +1364,15 @@ static int run_daemon_server(const std::string& sock_path) {
         "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
         "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
     };
+    static const char* TOOL_ENV_KEYS[] = {
+        "GPUCC_AS", "GPUCC_CC", "GPUCC_INCLUDE_DIR", "GPUCC_PURE_INCLUDES",
+        "GPUCC_ORIG_LD_LIBRARY_PATH", "GPUCC_ORIG_LD_LIBRARY_PATH_PRESENT", "GPUCC_ORIG_LD_LIBRARY_PATH_SET"
+    };
+    std::vector<std::pair<std::string, std::pair<bool, std::string>>> init_tool_envs;
+    for (const char* k : TOOL_ENV_KEYS) {
+        const char* v = getenv(k);
+        init_tool_envs.push_back({k, {v != nullptr, v ? std::string(v) : std::string()}});
+    }
 
     while (true) {
         int cfd = ::accept(srv, nullptr, nullptr);
@@ -1205,8 +1407,12 @@ static int run_daemon_server(const std::string& sock_path) {
         for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
         if (!ok) { ::close(cfd); continue; }
 
-        // Apply client env & cwd
+        // Apply client env & cwd (preserving daemon startup defaults for GPUCC_AS/CC/INCLUDE_DIR)
         for (const char* k : ENV_KEYS) ::unsetenv(k);
+        for (const auto& kv : init_tool_envs) {
+            if (kv.second.first) ::setenv(kv.first.c_str(), kv.second.second.c_str(), 1);
+            else ::unsetenv(kv.first.c_str());
+        }
         for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
         if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
 
@@ -1224,7 +1430,7 @@ static int run_daemon_server(const std::string& sock_path) {
         CliOpts opt;
         int rc = 1;
         if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-            print_usage(opt.show_help ? stdout : stderr);
+            if (!opt.cli_error) print_usage(opt.show_help ? stdout : stderr);
             rc = opt.show_help ? 0 : 1;
         } else {
             rc = run_compile_and_link(opt, &daemon);
@@ -1268,9 +1474,14 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         return run_compile(opt, daemon);
     }
 
-    static std::atomic<uint64_t> link_seq{0};
-    std::string tmp_dir = "/tmp/gpucc_link_" + std::to_string(::getpid()) + "_" +
-                          std::to_string(link_seq.fetch_add(1, std::memory_order_relaxed));
+    const char* env_tdir = getenv("TMPDIR");
+    std::string tmp_tmpl = std::string((env_tdir && env_tdir[0]) ? env_tdir : "/tmp") + "/gpucc_link_XXXXXX";
+    char* mk_res = ::mkdtemp(&tmp_tmpl[0]);
+    if (!mk_res) {
+        perror("gpucc: mkdtemp");
+        return 1;
+    }
+    std::string tmp_dir = mk_res;
     CliOpts comp_opt = opt;
     comp_opt.compile_only = true;
     comp_opt.out_file.clear();
@@ -1293,8 +1504,10 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
             objs.push_back(std::move(full));
         }
 
+        const char* env_cc = getenv("GPUCC_CC");
+        std::string cc_bin = (env_cc && env_cc[0]) ? env_cc : "cc";
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
-        std::vector<std::string> args = { "cc" };
+        std::vector<std::string> args = { cc_bin };
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
@@ -1308,7 +1521,17 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 
         pid_t pid = ::fork();
         if (pid == 0) {
-            ::execvp("cc", argv_c.data());
+            const char* orig_ld_set = getenv("GPUCC_ORIG_LD_LIBRARY_PATH_SET");
+            if (orig_ld_set && orig_ld_set[0] == '1') {
+                const char* orig_present = getenv("GPUCC_ORIG_LD_LIBRARY_PATH_PRESENT");
+                const char* orig_val = getenv("GPUCC_ORIG_LD_LIBRARY_PATH");
+                if (orig_present && orig_present[0] == '1') {
+                    ::setenv("LD_LIBRARY_PATH", orig_val ? orig_val : "", 1);
+                } else {
+                    ::unsetenv("LD_LIBRARY_PATH");
+                }
+            }
+            ::execvp(cc_bin.c_str(), argv_c.data());
             perror("gpucc: failed to invoke linker (cc)");
             _exit(127);
         } else if (pid > 0) {
@@ -1352,7 +1575,7 @@ int main(int argc, char** argv) {
 
     CliOpts opt;
     if (!parse_cli_opts(argc, argv, opt)) {
-        print_usage(opt.show_help ? stdout : stderr);
+        if (!opt.cli_error) print_usage(opt.show_help ? stdout : stderr);
         return opt.show_help ? 0 : 1;
     }
 

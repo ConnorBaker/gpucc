@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = [
+    "gpucc-ir",
+    "gpucc-ld",
+    "gpucc-vk",
+    "gpucc-driver",
+    "gpucc-ng",
+]
+

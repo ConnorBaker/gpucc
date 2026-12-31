@@ -148,6 +148,7 @@ struct VfsIncReq {
     bool is_next;
     bool pre_def;
     std::string rel;
+    bool uncond_top = false;
 };
 
 // ============================================================
@@ -374,6 +375,7 @@ struct HostVfsBuilder {
 
     std::vector<std::vector<int32_t>> file_direct_incs;
     std::vector<std::vector<int32_t>> file_pre_def_incs;
+    std::vector<std::string>          file_missing_uncond;
     std::unordered_map<std::string, int32_t> path_to_id;
     std::unordered_set<std::string> missing_paths;
     std::unordered_map<std::string, int32_t> angle_inc_cache;
@@ -553,7 +555,7 @@ struct HostVfsBuilder {
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
             if (!ne || ne == ns) return;
-            reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns))});
+            reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns)), (!is_next && if_depth == 0)});
         };
 
         size_t i = 0;
@@ -930,6 +932,7 @@ struct HostVfsBuilder {
 
         file_direct_incs.emplace_back();
         file_pre_def_incs.emplace_back();
+        file_missing_uncond.emplace_back();
         path_to_id[rf.np] = id;
         bfs.push(id);
         return id;
@@ -1016,6 +1019,7 @@ struct HostVfsBuilder {
 
         file_direct_incs.emplace_back();
         file_pre_def_incs.emplace_back();
+        file_missing_uncond.emplace_back();
         path_to_id[vpath] = id;
         return id;
     }
@@ -1152,6 +1156,56 @@ struct HostVfsBuilder {
                 if (target >= 0) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].pre_def) resolved_pre.push_back(target);
+                } else if (rq_vec[r].uncond_top && file_missing_uncond[fid].empty()) {
+                    // Verify via comment-aware lexer scan that this top-level #include is not inside /* ... */ or //
+                    const char* fp = payloads[fid].ptr;
+                    size_t flen = payloads[fid].len;
+                    bool in_blk = false, in_ln = false, in_str = false, in_chr = false, bol = true;
+                    int c_if_depth = 0;
+                    for (size_t ci = 0; ci < flen; ci++) {
+                        char ch = fp[ci];
+                        if (in_ln) { if (ch == '\n') { in_ln = false; bol = true; } continue; }
+                        if (in_blk) { if (ch == '*' && ci + 1 < flen && fp[ci + 1] == '/') { in_blk = false; ci++; } continue; }
+                        if (in_str) { if (ch == '\\' && ci + 1 < flen) ci++; else if (ch == '"') in_str = false; continue; }
+                        if (in_chr) { if (ch == '\\' && ci + 1 < flen) ci++; else if (ch == '\'') in_chr = false; continue; }
+                        if (ch == '/' && ci + 1 < flen && fp[ci + 1] == '/') { in_ln = true; ci++; continue; }
+                        if (ch == '/' && ci + 1 < flen && fp[ci + 1] == '*') { in_blk = true; ci++; continue; }
+                        if (ch == '\n') { bol = true; continue; }
+                        if (bol && (ch == ' ' || ch == '\t' || ch == '\r')) continue;
+                        if (bol && ch == '#') {
+                            bol = false;
+                            size_t p = ci + 1;
+                            while (p < flen && (fp[p] == ' ' || fp[p] == '\t')) p++;
+                            if (p + 2 <= flen && memcmp(fp + p, "if", 2) == 0 &&
+                                (p + 2 == flen || fp[p+2] == ' ' || fp[p+2] == '\t' || fp[p+2] == '(' ||
+                                 (p + 5 <= flen && memcmp(fp + p, "ifdef", 5) == 0) ||
+                                 (p + 6 <= flen && memcmp(fp + p, "ifndef", 6) == 0))) {
+                                c_if_depth++;
+                            } else if (p + 5 <= flen && memcmp(fp + p, "endif", 5) == 0) {
+                                if (c_if_depth > 0) c_if_depth--;
+                            } else if (c_if_depth == 0 && p + 7 <= flen && memcmp(fp + p, "include", 7) == 0 &&
+                                       (fp[p+7] == ' ' || fp[p+7] == '\t' || fp[p+7] == '<' || fp[p+7] == '"')) {
+                                p += 7;
+                                while (p < flen && (fp[p] == ' ' || fp[p] == '\t')) p++;
+                                if (p < flen && (fp[p] == '<' || fp[p] == '"')) {
+                                    char clc = (fp[p] == '<') ? '>' : '"';
+                                    p++;
+                                    size_t ns = p;
+                                    while (p < flen && fp[p] != clc && fp[p] != '\n') p++;
+                                    if (p < flen && fp[p] == clc &&
+                                        (p - ns) == rq_vec[r].rel.size() &&
+                                        memcmp(fp + ns, rq_vec[r].rel.data(), rq_vec[r].rel.size()) == 0) {
+                                        file_missing_uncond[fid] = rq_vec[r].rel;
+                                        break;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        bol = false;
+                        if (ch == '"') in_str = true;
+                        else if (ch == '\'') in_chr = true;
+                    }
                 }
             }
             file_direct_incs[fid] = std::move(resolved_all);
@@ -1702,12 +1756,24 @@ struct HostVfsBuilder {
         if (::getcwd(cwdbuf, sizeof(cwdbuf))) cached_cwd = cwdbuf;
         else cached_cwd.clear();
 
+        file_direct_incs.clear();
+        file_pre_def_incs.clear();
+        file_missing_uncond.clear();
+
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
-        inc_dirs.push_back(norm_path(builtin_inc_dir));
         if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
-            inc_dirs.push_back("/usr/include");
+            if (!builtin_inc_dir.empty()) {
+                inc_dirs.push_back(norm_path(builtin_inc_dir));
+            }
+            const char* env_inc = getenv("GPUCC_INCLUDE_DIR");
+            const char* env_pure = getenv("GPUCC_PURE_INCLUDES");
+            bool pure_inc = (env_inc && env_inc[0] != '\0') ||
+                            (env_pure && env_pure[0] != '\0' && env_pure[0] != '0');
+            if (!pure_inc) {
+                inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+                inc_dirs.push_back("/usr/include");
+            }
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
@@ -1832,14 +1898,24 @@ struct HostVfsBuilder {
                     if (fid >= 0) break;
                 }
             }
-            if (fid >= 0) built_force_fids.push_back(fid);
+            if (fid >= 0) {
+                built_force_fids.push_back(fid);
+            } else {
+                fprintf(stderr, "gpucc: fatal error: %s: No such file or directory\ncompilation terminated.\n", fi.c_str());
+                close_inc_dir_fds();
+                return {};
+            }
         }
 
         std::vector<std::string> preload_list;
         preload_list.reserve(user_inc_dirs.size() + 1);
-        for (size_t k = 0; k < user_inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
-        preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
-        preload_project_headers(preload_list, 0, bfs);
+        for (size_t k = 0; k < user_inc_dirs.size() && k < inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
+        if (user_inc_dirs.size() < inc_dirs.size()) {
+            preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
+        }
+        if (!preload_list.empty()) {
+            preload_project_headers(preload_list, 0, bfs);
+        }
 
         while (!bfs.empty()) {
             std::vector<int32_t> level;
@@ -1852,6 +1928,15 @@ struct HostVfsBuilder {
         }
 
         close_inc_dir_fds();
+
+        for (size_t i = 0; i < tu_file_ids.size(); i++) {
+            int32_t tfid = tu_file_ids[i];
+            if (tfid >= 0 && (size_t)tfid < file_missing_uncond.size() && !file_missing_uncond[tfid].empty()) {
+                fprintf(stderr, "%s: fatal error: %s: No such file or directory\ncompilation terminated.\n",
+                        tu_paths[i].c_str(), file_missing_uncond[tfid].c_str());
+                return {};
+            }
+        }
 
         if (out_pch_plan && max_pchs > 0) {
             plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);

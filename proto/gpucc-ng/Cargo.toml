@@ -1,0 +1,16 @@
+[package]
+name = "gpucc-ng"
+version = "0.1.0"
+edition = "2024"
+description = "Unified next-gen multi-target C/C++/CUDA zero-.o compiler, fatbin packager, and parallel ELF64 linker"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "gpucc-ng"
+path = "src/main.rs"
+
+[dependencies]
+gpucc-ir = { path = "../gpucc-ir" }
+gpucc-ld = { path = "../gpucc-ld" }
+gpucc-vk = { path = "../gpucc-vk" }
+gpucc-driver = { path = "../gpucc-driver" }

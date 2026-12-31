@@ -1,0 +1,8 @@
+[package]
+name = "gpucc-ld"
+version = "0.1.0"
+edition = "2024"
+description = "Data-parallel algebraic ELF64 static linker prototype for gpucc (EM_X86_64 & EM_AARCH64)"
+license = "MIT"
+
+[dependencies]

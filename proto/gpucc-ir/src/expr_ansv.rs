@@ -1,0 +1,869 @@
+//! Pass 3: Stackless Algebraic Expression Parsing via Depth-Weighted Precedence
+//! and All-Nearest-Smaller-Values (ANSV) / Min-Cartesian Tree Parent Linking.
+//!
+//! Parses infix, prefix-unary, postfix call `f(a, b)`, template call `f<T>(a, b)`,
+//! array subscript `arr[i + 1]`, C-style cast `(T)x`, and member access `s.x` / `p->x`
+//! expressions without any recursive-descent operator stack:
+//! 1. Assigns each expression item a unique total-order weight
+//!    `AnsvKey = (rel_paren_depth, precedence, associativity_tie, index)`.
+//! 2. Builds a parallel `MinAnsvKey` monoid tournament tree and queries
+//!    `(left_smaller[i], right_smaller[i])` in parallel (`backend.parallel_map`).
+//! 3. By the Cartesian Tree <-> ANSV theorem, `parent[i] = argmax_{L[i], R[i]} Key`
+//!    directly links every operator and operand into a flat `ExprForest` in one pass.
+
+use crate::algebra::{ComputeBackend, Monoid};
+use crate::dyck::DyckTree;
+use crate::lexer::{TokKind, TokTable};
+
+pub const NO_EXPR: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryExprOp {
+    Neg,
+    LogNot,
+    BitNot,
+    Deref,
+    AddrOf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinExprOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    LogOr,
+    LogAnd,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Shl,
+    Shr,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Dot,
+    Arrow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParsedTypeSpec {
+    Named(String),
+    Ptr(Box<ParsedTypeSpec>),
+}
+
+/// Parsed integer literal preserving C width & signedness suffixes (`u`/`U`, `l`/`LL`)
+/// as well as hex (`0x`), binary (`0b`), and octal (`0755`) bases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IntLitVal {
+    pub bits: u64,
+    pub is_unsigned: bool,
+    pub is_long: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprNodeKind {
+    IntLit(IntLitVal),
+    FloatLit(f32),
+    StringLit(String),
+    Ident(String),
+    TemplateIdent {
+        name: String,
+        type_args: Vec<ParsedTypeSpec>,
+    },
+    Unary(UnaryExprOp),
+    Cast(ParsedTypeSpec),
+    Binary(BinExprOp),
+    /// Postfix call `(`: `left` = callee, `right` = arg expression or `Comma` spine (`NO_EXPR` if 0 args).
+    Call,
+    /// Postfix subscript `[`: `left` = base array/ptr, `right` = index expression.
+    Index,
+    /// Argument separator `,` inside `Call`: flattens left-to-right into call arguments.
+    Comma,
+    /// Postfix `++` / `--` (`+1` or `-1` in-place).
+    PostfixIncDec { is_inc: bool },
+}
+
+/// Lexicographic total-order priority key for Min-Cartesian Tree construction.
+/// Smaller key = looser binding = closer to the root of the expression AST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AnsvKey {
+    pub depth: u32,
+    pub prec: u8,
+    pub tie: u32,
+    pub index: u32,
+}
+
+/// Associative `min` monoid over `AnsvKey` used to build the parallel ANSV tournament tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MinAnsvKey(pub Option<AnsvKey>);
+
+impl Monoid for MinAnsvKey {
+    #[inline]
+    fn identity() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    fn combine(&self, other: &Self) -> Self {
+        match (self.0, other.0) {
+            (None, x) => Self(x),
+            (x, None) => Self(x),
+            (Some(a), Some(b)) => Self(Some(a.min(b))),
+        }
+    }
+}
+
+/// Flat Structure-of-Arrays expression Cartesian tree built by Pass 3.
+#[derive(Clone, Debug)]
+pub struct ExprCartesianTree {
+    pub kinds: Vec<ExprNodeKind>,
+    pub keys: Vec<AnsvKey>,
+    pub parent: Vec<u32>,
+    pub left: Vec<u32>,
+    pub right: Vec<u32>,
+    pub root: u32,
+}
+
+impl ExprCartesianTree {
+    /// Collect flattened call arguments from the `right` subtree of a `Call` node.
+    /// Only splits `ExprNodeKind::Comma` nodes at `call_depth + 1` so parenthesized
+    /// comma expressions like `add2((10, 20))` remain a single comma-operator argument!
+    pub fn collect_call_args(&self, call_node: u32) -> Vec<u32> {
+        let mut args = Vec::new();
+        let rhs = self.right[call_node as usize];
+        if rhs == NO_EXPR {
+            return args;
+        }
+        let arg_depth = self.keys[call_node as usize].depth + 1;
+        let mut spine = Vec::new();
+        let mut cur = rhs;
+        while cur != NO_EXPR {
+            if matches!(self.kinds[cur as usize], ExprNodeKind::Comma)
+                && self.keys[cur as usize].depth == arg_depth
+            {
+                spine.push(self.right[cur as usize]);
+                cur = self.left[cur as usize];
+            } else {
+                args.push(cur);
+                break;
+            }
+        }
+        while let Some(r) = spine.pop() {
+            if r != NO_EXPR {
+                args.push(r);
+            }
+        }
+        args
+    }
+}
+
+/// Parse a type specifier from `tokens[start..end]`, returning `Some(ParsedTypeSpec)` if the entire
+/// slice is a valid C/CUDA type name (e.g. `int`, `const float*`, `unsigned long`, `struct Pair*`, or a template param `T`).
+pub fn try_parse_type_slice(
+    src: &str,
+    tokens: &TokTable,
+    start: usize,
+    end: usize,
+    known_type_names: &[String],
+) -> Option<ParsedTypeSpec> {
+    if start >= end {
+        return None;
+    }
+    let mut i = start;
+    while i < end && tokens.kinds[i] == TokKind::KwConst {
+        i += 1;
+    }
+    if i >= end {
+        return None;
+    }
+
+    let base_name = match tokens.kinds[i] {
+        TokKind::KwVoid => {
+            i += 1;
+            "void".to_string()
+        }
+        TokKind::KwChar => {
+            i += 1;
+            "char".to_string()
+        }
+        TokKind::KwFloat => {
+            i += 1;
+            "float".to_string()
+        }
+        TokKind::KwInt => {
+            i += 1;
+            "int".to_string()
+        }
+        TokKind::KwLong => {
+            i += 1;
+            if i < end && tokens.kinds[i] == TokKind::KwLong {
+                i += 1;
+            }
+            if i < end && tokens.kinds[i] == TokKind::KwInt {
+                i += 1;
+            }
+            "long".to_string()
+        }
+        TokKind::KwUnsigned => {
+            i += 1;
+            if i < end && tokens.kinds[i] == TokKind::KwLong {
+                i += 1;
+                if i < end && tokens.kinds[i] == TokKind::KwLong {
+                    i += 1;
+                }
+                "ulong".to_string()
+            } else if i < end && tokens.kinds[i] == TokKind::KwInt {
+                i += 1;
+                "ulong".to_string()
+            } else {
+                "ulong".to_string()
+            }
+        }
+        TokKind::KwStruct => {
+            i += 1;
+            if i >= end || tokens.kinds[i] != TokKind::Ident {
+                return None;
+            }
+            let sname = format!("struct {}", tokens.text(src, i));
+            i += 1;
+            sname
+        }
+        TokKind::Ident => {
+            let ident = tokens.text(src, i);
+            if known_type_names.iter().any(|t| t == ident) {
+                i += 1;
+                ident.to_string()
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    let mut spec = ParsedTypeSpec::Named(base_name);
+    while i < end {
+        match tokens.kinds[i] {
+            TokKind::Star => {
+                spec = ParsedTypeSpec::Ptr(Box::new(spec));
+                i += 1;
+            }
+            TokKind::KwConst => {
+                i += 1;
+            }
+            _ => return None,
+        }
+    }
+    Some(spec)
+}
+
+/// Parse an expression token span `tok_start..tok_end` into a flat `ExprCartesianTree`
+/// using depth-weighted precedence and parallel ANSV (zero operator stack).
+pub fn parse_expr_ansv<B: ComputeBackend>(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    tok_start: usize,
+    tok_end: usize,
+    known_types: &[String],
+    known_templates: &[String],
+    backend: &B,
+) -> Result<ExprCartesianTree, String> {
+    if tok_start >= tok_end {
+        return Err("empty expression span".to_string());
+    }
+
+    let span_len = tok_end - tok_start;
+    // O(1)-depth parallel local token-pair classification:
+    // Token `t` is in a binary/postfix (`after_value`) position iff `t > tok_start` and
+    // `tokens[t - 1]` terminates a value operand (identifier, literal, `]`, `++`/`--`,
+    // non-cast `)`, or template-arg `>` right before `(`).
+    let after_value_flags: Vec<bool> = backend.parallel_map(span_len, |offset| {
+        if offset == 0 {
+            return false;
+        }
+        let t = tok_start + offset;
+        let prev = t - 1;
+        match tokens.kinds[prev] {
+            TokKind::Ident
+            | TokKind::IntLit
+            | TokKind::FloatLit
+            | TokKind::StringLit
+            | TokKind::CharLit
+            | TokKind::RBracket
+            | TokKind::PlusPlus
+            | TokKind::MinusMinus => true,
+            TokKind::RParen => {
+                let open = dyck.match_idx[prev] as usize;
+                if open >= tok_start && open < prev {
+                    // `(Type)` is a prefix C-style cast, NOT a value operand!
+                    try_parse_type_slice(src, tokens, open + 1, prev, known_types).is_none()
+                } else {
+                    true
+                }
+            }
+            TokKind::Gt => tokens.kinds[t] == TokKind::LParen,
+            _ => false,
+        }
+    });
+
+    let base_depth = dyck.depth[tok_start];
+    let mut kinds: Vec<ExprNodeKind> = Vec::with_capacity(span_len);
+    let mut keys: Vec<AnsvKey> = Vec::with_capacity(span_len);
+
+    let mut t = tok_start;
+
+    while t < tok_end {
+        let after_value = after_value_flags[t - tok_start];
+        let rel_depth = dyck.depth[t].saturating_sub(base_depth);
+        let tk = tokens.kinds[t];
+        let idx = kinds.len() as u32;
+
+        // 1. Check for C-style cast `(Type)expr` when not following a value.
+        if tk == TokKind::LParen && !after_value {
+            let close = dyck.match_idx[t] as usize;
+            if close < tok_end && close + 1 < tok_end {
+                if let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types) {
+                    kinds.push(ExprNodeKind::Cast(ty));
+                    // Prefix unary: prec 12, right-associative (`tie = idx`).
+                    keys.push(AnsvKey {
+                        depth: rel_depth,
+                        prec: 12,
+                        tie: idx,
+                        index: idx,
+                    });
+                    t = close + 1;
+                    continue;
+                }
+            }
+        }
+
+        // 2. Check for explicit template function call `name<T1, T2>(...)`.
+        if tk == TokKind::Ident && t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::Lt {
+            let ident_name = tokens.text(src, t);
+            if known_templates.iter().any(|k| k == ident_name) {
+                if let Some((type_args, after_gt)) =
+                    try_parse_template_args(src, tokens, dyck, t + 1, tok_end, known_types)
+                {
+                    kinds.push(ExprNodeKind::TemplateIdent {
+                        name: ident_name.to_string(),
+                        type_args,
+                    });
+                    keys.push(AnsvKey {
+                        depth: rel_depth,
+                        prec: 14,
+                        tie: idx,
+                        index: idx,
+                    });
+                    t = after_gt;
+                    continue;
+                }
+            }
+        }
+
+        match tk {
+            TokKind::LParen => {
+                if after_value {
+                    // Postfix function call `(`: prec 13, left-associative.
+                    kinds.push(ExprNodeKind::Call);
+                    keys.push(AnsvKey {
+                        depth: rel_depth,
+                        prec: 13,
+                        tie: u32::MAX - idx,
+                        index: idx,
+                    });
+                }
+                // Grouping `(` emits no AST node; Pass 2 Dyck depth already weighted its interior!
+                t += 1;
+            }
+            TokKind::RParen | TokKind::RBracket => {
+                t += 1;
+            }
+            TokKind::LBracket => {
+                // Postfix array index `[`: prec 13, left-associative.
+                kinds.push(ExprNodeKind::Index);
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 13,
+                    tie: u32::MAX - idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::Comma => {
+                kinds.push(ExprNodeKind::Comma);
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 0,
+                    tie: u32::MAX - idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::IntLit => {
+                let val = parse_int_literal(tokens.text(src, t))?;
+                kinds.push(ExprNodeKind::IntLit(val));
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 14,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::CharLit => {
+                let val = parse_char_literal(tokens.text(src, t));
+                kinds.push(ExprNodeKind::IntLit(IntLitVal {
+                    bits: val as u64,
+                    is_unsigned: false,
+                    is_long: false,
+                }));
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 14,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::FloatLit => {
+                let raw = tokens.text(src, t).trim_end_matches(['f', 'F']);
+                let val: f32 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid float literal `{raw}`: {e}"))?;
+                kinds.push(ExprNodeKind::FloatLit(val));
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 14,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::StringLit => {
+                let s = decode_string_literal(tokens.text(src, t));
+                kinds.push(ExprNodeKind::StringLit(s));
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 14,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::Ident => {
+                kinds.push(ExprNodeKind::Ident(tokens.text(src, t).to_string()));
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 14,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::PlusPlus | TokKind::MinusMinus => {
+                kinds.push(ExprNodeKind::PostfixIncDec {
+                    is_inc: tk == TokKind::PlusPlus,
+                });
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 13,
+                    tie: u32::MAX - idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            _ if !after_value => {
+                // Prefix unary operators
+                if tk == TokKind::Plus {
+                    // Unary `+` is an arithmetic identity.
+                    t += 1;
+                    continue;
+                }
+                let uop = match tk {
+                    TokKind::Minus => UnaryExprOp::Neg,
+                    TokKind::Bang => UnaryExprOp::LogNot,
+                    TokKind::Tilde => UnaryExprOp::BitNot,
+                    TokKind::Star => UnaryExprOp::Deref,
+                    TokKind::Amp => UnaryExprOp::AddrOf,
+                    _ => {
+                        return Err(format!(
+                            "unexpected prefix token {:?} (`{}`)",
+                            tk,
+                            tokens.text(src, t)
+                        ))
+                    }
+                };
+                kinds.push(ExprNodeKind::Unary(uop));
+                // Prefix unary: prec 12, right-associative (`tie = idx`).
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec: 12,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            _ => {
+                // Binary operators
+                let (bop, prec, right_assoc) = match tk {
+                    TokKind::Assign => (BinExprOp::Assign, 1, true),
+                    TokKind::PlusEq => (BinExprOp::AddAssign, 1, true),
+                    TokKind::MinusEq => (BinExprOp::SubAssign, 1, true),
+                    TokKind::StarEq => (BinExprOp::MulAssign, 1, true),
+                    TokKind::SlashEq => (BinExprOp::DivAssign, 1, true),
+                    TokKind::PipePipe => (BinExprOp::LogOr, 2, false),
+                    TokKind::AmpAmp => (BinExprOp::LogAnd, 3, false),
+                    TokKind::Pipe => (BinExprOp::BitOr, 4, false),
+                    TokKind::Caret => (BinExprOp::BitXor, 5, false),
+                    TokKind::Amp => (BinExprOp::BitAnd, 6, false),
+                    TokKind::EqEq => (BinExprOp::Eq, 7, false),
+                    TokKind::Ne => (BinExprOp::Ne, 7, false),
+                    TokKind::Lt => (BinExprOp::Lt, 8, false),
+                    TokKind::Le => (BinExprOp::Le, 8, false),
+                    TokKind::Gt => (BinExprOp::Gt, 8, false),
+                    TokKind::Ge => (BinExprOp::Ge, 8, false),
+                    TokKind::Shl => (BinExprOp::Shl, 9, false),
+                    TokKind::Shr => (BinExprOp::Shr, 9, false),
+                    TokKind::Plus => (BinExprOp::Add, 10, false),
+                    TokKind::Minus => (BinExprOp::Sub, 10, false),
+                    TokKind::Star => (BinExprOp::Mul, 11, false),
+                    TokKind::Slash => (BinExprOp::Div, 11, false),
+                    TokKind::Percent => (BinExprOp::Rem, 11, false),
+                    TokKind::Dot => (BinExprOp::Dot, 13, false),
+                    TokKind::Arrow => (BinExprOp::Arrow, 13, false),
+                    _ => {
+                        return Err(format!(
+                            "unexpected binary token {:?} (`{}`)",
+                            tk,
+                            tokens.text(src, t)
+                        ))
+                    }
+                };
+                let tie = if right_assoc { idx } else { u32::MAX - idx };
+                kinds.push(ExprNodeKind::Binary(bop));
+                keys.push(AnsvKey {
+                    depth: rel_depth,
+                    prec,
+                    tie,
+                    index: idx,
+                });
+                t += 1;
+            }
+        }
+    }
+
+    build_cartesian_tree_ansv(kinds, keys, backend)
+}
+
+/// Build the Min-Cartesian Tree from `keys` in parallel via a `MinAnsvKey` tournament tree
+/// and All-Nearest-Smaller-Values (`L[i], R[i]`) queries (zero stack).
+pub fn build_cartesian_tree_ansv<B: ComputeBackend>(
+    kinds: Vec<ExprNodeKind>,
+    keys: Vec<AnsvKey>,
+    backend: &B,
+) -> Result<ExprCartesianTree, String> {
+    let m = keys.len();
+    if m == 0 {
+        return Err("expression contained only empty parentheses".to_string());
+    }
+    if m == 1 {
+        return Ok(ExprCartesianTree {
+            kinds,
+            keys,
+            parent: vec![NO_EXPR],
+            left: vec![NO_EXPR],
+            right: vec![NO_EXPR],
+            root: 0,
+        });
+    }
+
+    // Build complete binary min-tournament tree over `MinAnsvKey` monoid.
+    let size = m.next_power_of_two();
+    let mut tree = vec![MinAnsvKey::identity(); 2 * size];
+    for i in 0..m {
+        tree[size + i] = MinAnsvKey(Some(keys[i]));
+    }
+    let mut lvl = size / 2;
+    while lvl >= 1 {
+        let cur_lvl = lvl;
+        let row: Vec<MinAnsvKey> = backend.parallel_map(cur_lvl, |k| {
+            let idx = cur_lvl + k;
+            tree[2 * idx].combine(&tree[2 * idx + 1])
+        });
+        for (k, v) in row.into_iter().enumerate() {
+            tree[cur_lvl + k] = v;
+        }
+        if lvl == 1 {
+            break;
+        }
+        lvl /= 2;
+    }
+
+    // Parallel ANSV (`L[i], R[i]`) queries across all `m` expression items!
+    // Each thread independently finds its nearest smaller left and right neighbor in `O(log M)`.
+    let parents_and_sides: Vec<(u32, bool)> = backend.parallel_map(m, |i| {
+        let my_key = keys[i];
+        let left_smaller = find_left_smaller(&tree, size, i, my_key);
+        let right_smaller = find_right_smaller(&tree, size, i, my_key);
+
+        match (left_smaller, right_smaller) {
+            (None, None) => (NO_EXPR, false),
+            (Some(l), None) => (l.index, false), // `i` is right child of `l`
+            (None, Some(r)) => (r.index, true),  // `i` is left child of `r`
+            (Some(l), Some(r)) => {
+                // Deeper ancestor in Min-Cartesian Tree has the LARGER key!
+                if l > r {
+                    (l.index, false) // `i` is right child of `l`
+                } else {
+                    (r.index, true) // `i` is left child of `r`
+                }
+            }
+        }
+    });
+
+    let mut parent = vec![NO_EXPR; m];
+    let mut left = vec![NO_EXPR; m];
+    let mut right = vec![NO_EXPR; m];
+    let mut root = NO_EXPR;
+
+    for i in 0..m {
+        let (p, is_left_child) = parents_and_sides[i];
+        parent[i] = p;
+        if p == NO_EXPR {
+            root = i as u32;
+        } else if is_left_child {
+            left[p as usize] = i as u32;
+        } else {
+            right[p as usize] = i as u32;
+        }
+    }
+
+    Ok(ExprCartesianTree {
+        kinds,
+        keys,
+        parent,
+        left,
+        right,
+        root,
+    })
+}
+
+#[inline]
+fn tree_less(node: MinAnsvKey, target: AnsvKey) -> bool {
+    matches!(node.0, Some(k) if k < target)
+}
+
+/// Find nearest `j < i` with `keys[j] < target` in `O(log M)` using the tournament tree.
+fn find_left_smaller(
+    tree: &[MinAnsvKey],
+    size: usize,
+    i: usize,
+    target: AnsvKey,
+) -> Option<AnsvKey> {
+    let mut cur = size + i;
+    while cur > 1 {
+        if (cur & 1) == 1 {
+            // `cur` is a right child; check left sibling `cur - 1`.
+            let sib = cur - 1;
+            if tree_less(tree[sib], target) {
+                // Descend right-first into `sib`.
+                let mut d = sib;
+                while d < size {
+                    let rc = 2 * d + 1;
+                    if tree_less(tree[rc], target) {
+                        d = rc;
+                    } else {
+                        d = 2 * d;
+                    }
+                }
+                return tree[d].0;
+            }
+        }
+        cur >>= 1;
+    }
+    None
+}
+
+/// Find nearest `j > i` with `keys[j] < target` in `O(log M)` using the tournament tree.
+fn find_right_smaller(
+    tree: &[MinAnsvKey],
+    size: usize,
+    i: usize,
+    target: AnsvKey,
+) -> Option<AnsvKey> {
+    let mut cur = size + i;
+    while cur > 1 {
+        if (cur & 1) == 0 {
+            // `cur` is a left child; check right sibling `cur + 1`.
+            let sib = cur + 1;
+            if tree_less(tree[sib], target) {
+                // Descend left-first into `sib`.
+                let mut d = sib;
+                while d < size {
+                    let lc = 2 * d;
+                    if tree_less(tree[lc], target) {
+                        d = lc;
+                    } else {
+                        d = 2 * d + 1;
+                    }
+                }
+                return tree[d].0;
+            }
+        }
+        cur >>= 1;
+    }
+    None
+}
+
+fn try_parse_template_args(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    lt_idx: usize,
+    tok_end: usize,
+    known_types: &[String],
+) -> Option<(Vec<ParsedTypeSpec>, usize)> {
+    let d = dyck.depth[lt_idx];
+    let mut args = Vec::new();
+    let mut seg_start = lt_idx + 1;
+    let mut i = seg_start;
+    while i < tok_end {
+        if dyck.depth[i] == d {
+            if tokens.kinds[i] == TokKind::Comma {
+                let ty = try_parse_type_slice(src, tokens, seg_start, i, known_types)?;
+                args.push(ty);
+                seg_start = i + 1;
+            } else if tokens.kinds[i] == TokKind::Gt {
+                let ty = try_parse_type_slice(src, tokens, seg_start, i, known_types)?;
+                args.push(ty);
+                if i + 1 < tok_end && tokens.kinds[i + 1] == TokKind::LParen {
+                    return Some((args, i + 1));
+                } else {
+                    return None;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
+    let mut end = raw.len();
+    let bytes = raw.as_bytes();
+    let mut is_unsigned = false;
+    let mut is_long = false;
+    while end > 0 && matches!(bytes[end - 1], b'u' | b'U' | b'l' | b'L') {
+        match bytes[end - 1] {
+            b'u' | b'U' => is_unsigned = true,
+            b'l' | b'L' => is_long = true,
+            _ => {}
+        }
+        end -= 1;
+    }
+    let digits = &raw[..end];
+    let (bits, base_is_non_decimal) = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        let v = u64::from_str_radix(hex, 16)
+            .map_err(|e| format!("invalid hex literal `{raw}`: {e}"))?;
+        (v, true)
+    } else if let Some(bin) = digits
+        .strip_prefix("0b")
+        .or_else(|| digits.strip_prefix("0B"))
+    {
+        let v = u64::from_str_radix(bin, 2)
+            .map_err(|e| format!("invalid binary literal `{raw}`: {e}"))?;
+        (v, true)
+    } else if digits.len() > 1 && digits.starts_with('0') {
+        let v = u64::from_str_radix(&digits[1..], 8)
+            .map_err(|e| format!("invalid octal literal `{raw}`: {e}"))?;
+        (v, true)
+    } else {
+        let v = digits
+            .parse::<u64>()
+            .map_err(|e| format!("invalid decimal literal `{raw}`: {e}"))?;
+        (v, false)
+    };
+
+    // Per C99 integer constant rules: hex/octal/binary constants > i64::MAX (or > i32::MAX without L)
+    // promote to unsigned when they exceed signed range.
+    if base_is_non_decimal && bits > i64::MAX as u64 {
+        is_unsigned = true;
+        is_long = true;
+    }
+    if bits > u32::MAX as u64 {
+        is_long = true;
+    }
+
+    Ok(IntLitVal {
+        bits,
+        is_unsigned,
+        is_long,
+    })
+}
+
+fn parse_char_literal(raw: &str) -> i64 {
+    let inner = raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+        .unwrap_or(raw);
+    if let Some(esc) = inner.strip_prefix('\\') {
+        match esc.as_bytes().first().copied().unwrap_or(0) {
+            b'n' => b'\n' as i64,
+            b't' => b'\t' as i64,
+            b'r' => b'\r' as i64,
+            b'0' => 0,
+            b'\\' => b'\\' as i64,
+            b'\'' => b'\'' as i64,
+            c => c as i64,
+        }
+    } else {
+        inner.as_bytes().first().copied().unwrap_or(0) as i64
+    }
+}
+
+fn decode_string_literal(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("R\"(") {
+        if let Some(body) = rest.strip_suffix(")\"") {
+            return body.to_string();
+        }
+    }
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let bytes = inner.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let c = match bytes[i + 1] {
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'0' => '\0',
+                b'\\' => '\\',
+                b'"' => '"',
+                other => other as char,
+            };
+            out.push(c);
+            i += 2;
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}

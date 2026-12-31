@@ -1,0 +1,16 @@
+[package]
+name = "gpucc-ir"
+version = "0.1.0"
+edition = "2024"
+description = "Algebraic Columnar Multi-Level IR (Flat-MLIR) Compiler Prototype for gpucc"
+license = "MIT"
+
+[[bin]]
+name = "gpucc-ir"
+path = "src/main.rs"
+
+[lib]
+name = "gpucc_ir"
+path = "src/lib.rs"
+
+[dependencies]

@@ -1,0 +1,16 @@
+[package]
+name = "gpucc-vk"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency Vulkan 1.4 PhysicalStorageBuffer64 + PushConstant SPIR-V Compute HAL Prototype for gpucc"
+license = "MIT OR Apache-2.0"
+
+[[bin]]
+name = "gpucc-vk"
+path = "src/main.rs"
+
+[lib]
+name = "gpucc_vk"
+path = "src/lib.rs"
+
+[dependencies]

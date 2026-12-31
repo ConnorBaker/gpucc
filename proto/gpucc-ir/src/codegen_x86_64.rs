@@ -1,0 +1,1157 @@
+//! x86-64 (`EM_X86_64`, System V AMD64 ABI) Native Machine-Code & ELF64 `.o` Backend.
+//!
+//! Lowers `MirModule` host functions in parallel into per-function `.text.<name>` sections
+//! using Pass 5 `(Gen, Kill)` liveness register allocation, SysV argument registers
+//! (`rdi, rsi, rdx, rcx, r8, r9`, `xmm0..xmm7`) + native incoming/outgoing stack
+//! arguments (`> 6` GPR / `> 8` XMM), `Cmp + BrCond` fusion (`cmp + j<cc>`),
+//! fallthrough jump elimination, `call` with `R_X86_64_PLT32`, RIP-relative
+//! `.rodata.str1.1` loads with `R_X86_64_PC32`, and optional freestanding `_start`.
+
+use crate::algebra::{ComputeBackend, SequentialBackend};
+use crate::elf_obj::{
+    Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_X86_64, R_X86_64_PC32,
+    R_X86_64_PLT32,
+};
+use crate::hir::SymLinkage;
+use crate::layout_euler::align_up;
+use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
+use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
+
+const RAX: u8 = 0;
+const RCX: u8 = 1;
+const RDX: u8 = 2;
+const RBX: u8 = 3;
+const RSP: u8 = 4;
+const RBP: u8 = 5;
+const RSI: u8 = 6;
+const RDI: u8 = 7;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10; // encoder scratch 0
+const R11: u8 = 11; // encoder scratch 1
+const R12: u8 = 12;
+const R13: u8 = 13;
+const R14: u8 = 14;
+const R15: u8 = 15;
+
+const SYSV_INT_ARGS: &[u8] = &[RDI, RSI, RDX, RCX, R8, R9];
+
+const CALLER_GPRS: &[u8] = &[];
+const CALLEE_GPRS: &[u8] = &[RBX, R12, R13, R14, R15];
+const CALLER_FPRS: &[u8] = &[8, 9, 10, 11, 12, 13];
+const CALLEE_FPRS: &[u8] = &[];
+
+const XMM_SCRATCH0: u8 = 14;
+const XMM_SCRATCH1: u8 = 15;
+
+/// Emit a valid `EM_X86_64` ELF64 `.o` object file from a host `MirModule`.
+pub fn emit_x86_64_elf(module: &MirModule) -> Result<Vec<u8>, String> {
+    emit_x86_64_elf_with_options(module, false)
+}
+
+/// Emit `EM_X86_64` ELF64 `.o`, optionally appending a freestanding `_start` wrapper.
+pub fn emit_x86_64_elf_with_options(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+) -> Result<Vec<u8>, String> {
+    emit_x86_64_elf_parallel(module, emit_freestanding_start, &SequentialBackend)
+}
+
+/// Parallel multi-function `EM_X86_64` ELF64 `.o` emitter.
+pub fn emit_x86_64_elf_parallel<B: ComputeBackend>(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
+    let mut obj = Elf64ObjectBuilder::new(EM_X86_64);
+    for ext in &module.externs {
+        obj.externs.push(ext.name.clone());
+    }
+
+    let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
+    for s in &module.rodata_strings {
+        rodata_str_ids.push(obj.add_rodata_cstr(s));
+    }
+
+    let sections: Vec<FuncSection> = backend
+        .parallel_compile_items(&module.funcs, |_, func| {
+            emit_x86_64_function(func, &rodata_str_ids)
+        })
+        .into_iter()
+        .collect::<Result<Vec<_>, String>>()?;
+
+    for fsec in sections {
+        obj.push_func(fsec);
+    }
+
+    if emit_freestanding_start
+        && module.funcs.iter().any(|f| f.name == "main")
+        && !module.funcs.iter().any(|f| f.name == "_start")
+    {
+        let mut code = Vec::with_capacity(24);
+        let mut relocs = Vec::with_capacity(1);
+        code.extend_from_slice(&[0x31, 0xED]); // xor ebp, ebp
+        code.extend_from_slice(&[0x48, 0x83, 0xE4, 0xF0]); // and rsp, -16
+        code.push(0xE8); // call main
+        let disp_off = code.len() as u64;
+        code.extend_from_slice(&0i32.to_le_bytes());
+        relocs.push(TextReloc {
+            offset: disp_off,
+            r_type: R_X86_64_PLT32,
+            target: RelocTarget::Symbol("main".to_string()),
+            addend: -4,
+        });
+        code.extend_from_slice(&[0x89, 0xC7]); // mov edi, eax
+        code.extend_from_slice(&[0xB8, 60, 0, 0, 0]); // mov eax, 60 (SYS_exit)
+        code.extend_from_slice(&[0x0F, 0x05]); // syscall
+        obj.push_func(FuncSection {
+            name: "_start".to_string(),
+            linkage: SymLinkage::Global,
+            code,
+            relocs,
+        });
+    }
+
+    Ok(obj.emit_bytes())
+}
+
+struct X86JumpFixup {
+    disp32_off: usize,
+    target_bb: usize,
+}
+
+#[derive(Clone, Copy)]
+enum X86ParamLoc {
+    Gpr(u8),
+    Xmm(u8),
+    Stack(u32),
+    StructGprs { r0: u8, r1: Option<u8> },
+}
+
+struct X86Frame {
+    reg_plan: RegAllocPlan,
+    spill_rbp_base: i32,
+    slot_rbp_offs: Vec<i32>,
+    sub_rsp_bytes: u32,
+}
+
+fn can_fuse_cmp_brcond_x86(
+    func: &MirFunc,
+    liveness: &LivenessResult,
+    idx: usize,
+    bb_end: usize,
+) -> bool {
+    if idx + 1 >= bb_end {
+        return false;
+    }
+    let cmp = func.insts[idx];
+    let br = func.insts[idx + 1];
+    cmp.op == MirOp::Cmp
+        && br.op == MirOp::BrCond
+        && cmp.dst != NO_VREG
+        && br.src0 == cmp.dst
+        && !liveness.inst_live_out[idx + 1].contains(cmp.dst as usize)
+}
+
+fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
+    let mut max_stack = 0u32;
+    let mut cur_int = 0usize;
+    let mut cur_xmm = 0u32;
+    let mut cur_stack = 0u32;
+    for inst in &func.insts {
+        match inst.op {
+            MirOp::CallArg => {
+                if inst.aux == 0 {
+                    cur_int = 0;
+                    cur_xmm = 0;
+                    cur_stack = 0;
+                }
+                if inst.ty.is_float() {
+                    if cur_xmm < 8 {
+                        cur_xmm += 1;
+                    } else {
+                        cur_stack += 1;
+                    }
+                } else if cur_int < SYSV_INT_ARGS.len() {
+                    cur_int += 1;
+                } else {
+                    cur_stack += 1;
+                }
+                max_stack = max_stack.max(cur_stack);
+            }
+            MirOp::Call => {
+                max_stack = max_stack.max(cur_stack);
+                cur_int = 0;
+                cur_xmm = 0;
+                cur_stack = 0;
+            }
+            _ => {}
+        }
+    }
+    max_stack
+}
+
+fn emit_x86_64_function(
+    func: &MirFunc,
+    rodata_str_ids: &[u32],
+) -> Result<FuncSection, String> {
+    let raw_liveness = func
+        .liveness
+        .as_ref()
+        .ok_or_else(|| format!("missing Pass 5 liveness on `{}`", func.name))?;
+
+    let mut pruned_liveness = raw_liveness.clone();
+    let mut vreg_use_counts = vec![0u32; func.vreg_types.len()];
+    for inst in &func.insts {
+        let (u_arr, u_len) = inst.inline_uses();
+        for &u in &u_arr[..u_len] {
+            vreg_use_counts[u as usize] += 1;
+        }
+    }
+    for bb in &func.blocks {
+        let s = bb.start_inst as usize;
+        let e = s + bb.inst_len as usize;
+        let mut idx = s;
+        while idx < e {
+            if can_fuse_cmp_brcond_x86(func, raw_liveness, idx, e) {
+                let cmp_dst = func.insts[idx].dst as usize;
+                if vreg_use_counts[cmp_dst] == 1 {
+                    pruned_liveness.intervals[cmp_dst] = None;
+                }
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+    }
+
+    let reg_plan = linear_scan_alloc(
+        &pruned_liveness,
+        CALLER_GPRS,
+        CALLEE_GPRS,
+        CALLER_FPRS,
+        CALLEE_FPRS,
+    );
+
+    let callee_bytes = (reg_plan.used_callee_saved.len() as u32) * 8;
+    let mut cursor = callee_bytes;
+    let spill_rbp_base = (cursor + 8) as i32;
+    cursor += reg_plan.spill_slots * 8;
+
+    let mut slot_rbp_offs = Vec::with_capacity(func.stack_slots.len());
+    for slot in &func.stack_slots {
+        cursor += slot.size.max(4);
+        cursor = align_up(cursor, slot.align.max(4));
+        slot_rbp_offs.push(-(cursor as i32));
+    }
+
+    let max_out_stack = count_max_outgoing_stack_args_x86(func);
+    let out_args_bytes = align_up(max_out_stack * 8, 16);
+    let total_below_rbp = align_up(cursor + out_args_bytes, 16);
+    let sub_rsp_bytes = total_below_rbp - callee_bytes;
+
+    let frame = X86Frame {
+        reg_plan,
+        spill_rbp_base,
+        slot_rbp_offs,
+        sub_rsp_bytes,
+    };
+
+    let mut param_locs: Vec<X86ParamLoc> = Vec::with_capacity(func.param_tys.len());
+    let mut int_i = 0usize;
+    let mut xmm_i = 0u8;
+    let mut stack_m = 0u32;
+
+    for (i, &pty) in func.param_tys.iter().enumerate() {
+        if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
+            let words = sz.div_ceil(8).max(1) as usize;
+            if words <= 2 && int_i + words <= SYSV_INT_ARGS.len() {
+                let r0 = SYSV_INT_ARGS[int_i];
+                let r1 = if words == 2 {
+                    Some(SYSV_INT_ARGS[int_i + 1])
+                } else {
+                    None
+                };
+                int_i += words;
+                param_locs.push(X86ParamLoc::StructGprs { r0, r1 });
+            } else {
+                param_locs.push(X86ParamLoc::Stack(stack_m));
+                stack_m += words as u32;
+            }
+        } else if pty.is_float() {
+            if xmm_i < 8 {
+                param_locs.push(X86ParamLoc::Xmm(xmm_i));
+                xmm_i += 1;
+            } else {
+                param_locs.push(X86ParamLoc::Stack(stack_m));
+                stack_m += 1;
+            }
+        } else if int_i < SYSV_INT_ARGS.len() {
+            param_locs.push(X86ParamLoc::Gpr(SYSV_INT_ARGS[int_i]));
+            int_i += 1;
+        } else {
+            param_locs.push(X86ParamLoc::Stack(stack_m));
+            stack_m += 1;
+        }
+    }
+
+    let mut code: Vec<u8> = Vec::with_capacity(func.insts.len() * 8 + 64);
+    let mut relocs: Vec<TextReloc> = Vec::new();
+    let mut bb_offs = vec![0usize; func.blocks.len()];
+    let mut fixups: Vec<X86JumpFixup> = Vec::new();
+
+    // --- Prologue ---
+    code.push(0x55); // push rbp
+    code.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+    for &creg in &frame.reg_plan.used_callee_saved {
+        emit_push_reg(&mut code, creg);
+    }
+    if frame.sub_rsp_bytes > 0 {
+        emit_sub_rsp_imm32(&mut code, frame.sub_rsp_bytes);
+    }
+
+    let mut call_int_i = 0usize;
+    let mut call_xmm_i = 0u8;
+    let mut call_stack_m = 0u32;
+
+    for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        bb_offs[bb_idx] = code.len();
+        let s = bb.start_inst as usize;
+        let e = s + bb.inst_len as usize;
+        let next_fallthrough_bb = bb_idx + 1;
+
+        let mut idx = s;
+        while idx < e {
+            // Peephole: Fuse `Cmp + BrCond` directly into `cmp/ucomiss + j<cc> rel32`!
+            if can_fuse_cmp_brcond_x86(func, raw_liveness, idx, e) {
+                let cmp_inst = func.insts[idx];
+                let br_inst = func.insts[idx + 1];
+                let setcc_opc = emit_x86_cmp_flags(func, cmp_inst, &frame, &mut code);
+                let jcc_opc = setcc_opc - 0x10; // 0x9x SETcc -> 0x8x Jcc rel32!
+                let true_bb = br_inst.src1 as usize;
+                let false_bb = br_inst.aux as usize;
+
+                if true_bb == next_fallthrough_bb {
+                    code.extend_from_slice(&[0x0F, jcc_opc ^ 1]);
+                    let disp = code.len();
+                    code.extend_from_slice(&0i32.to_le_bytes());
+                    fixups.push(X86JumpFixup {
+                        disp32_off: disp,
+                        target_bb: false_bb,
+                    });
+                } else if false_bb == next_fallthrough_bb {
+                    code.extend_from_slice(&[0x0F, jcc_opc]);
+                    let disp = code.len();
+                    code.extend_from_slice(&0i32.to_le_bytes());
+                    fixups.push(X86JumpFixup {
+                        disp32_off: disp,
+                        target_bb: true_bb,
+                    });
+                } else {
+                    code.extend_from_slice(&[0x0F, jcc_opc]);
+                    let disp_t = code.len();
+                    code.extend_from_slice(&0i32.to_le_bytes());
+                    fixups.push(X86JumpFixup {
+                        disp32_off: disp_t,
+                        target_bb: true_bb,
+                    });
+                    code.push(0xE9);
+                    let disp_f = code.len();
+                    code.extend_from_slice(&0i32.to_le_bytes());
+                    fixups.push(X86JumpFixup {
+                        disp32_off: disp_f,
+                        target_bb: false_bb,
+                    });
+                }
+                idx += 2;
+                continue;
+            }
+
+            let inst = func.insts[idx];
+            emit_x86_64_inst(
+                func,
+                inst,
+                next_fallthrough_bb,
+                &frame,
+                &param_locs,
+                rodata_str_ids,
+                &mut call_int_i,
+                &mut call_xmm_i,
+                &mut call_stack_m,
+                &mut fixups,
+                &mut code,
+                &mut relocs,
+            )?;
+            idx += 1;
+        }
+    }
+
+    // Patch 32-bit relative jump displacements.
+    for fx in fixups {
+        let target = bb_offs[fx.target_bb] as isize;
+        let next_ip = (fx.disp32_off + 4) as isize;
+        let rel32 = (target - next_ip) as i32;
+        code[fx.disp32_off..fx.disp32_off + 4].copy_from_slice(&rel32.to_le_bytes());
+    }
+
+    Ok(FuncSection {
+        name: func.name.clone(),
+        linkage: func.linkage,
+        code,
+        relocs,
+    })
+}
+
+fn emit_x86_cmp_flags(
+    func: &MirFunc,
+    inst: MirInst,
+    frame: &X86Frame,
+    code: &mut Vec<u8>,
+) -> u8 {
+    let cond = MirCond::from_u16(inst.aux);
+    let lhs_ty = func.vreg_types[inst.src0 as usize];
+    if lhs_ty.is_float() {
+        let fa = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+        let fb = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH1);
+        match cond {
+            MirCond::SLt | MirCond::ULt => {
+                emit_0f_rr(code, false, 0x2E, fb, fa);
+                0x97
+            }
+            MirCond::SLe | MirCond::ULe => {
+                emit_0f_rr(code, false, 0x2E, fb, fa);
+                0x93
+            }
+            MirCond::SGt | MirCond::UGt => {
+                emit_0f_rr(code, false, 0x2E, fa, fb);
+                0x97
+            }
+            MirCond::SGe | MirCond::UGe => {
+                emit_0f_rr(code, false, 0x2E, fa, fb);
+                0x93
+            }
+            MirCond::Eq => {
+                emit_0f_rr(code, false, 0x2E, fa, fb);
+                0x94
+            }
+            MirCond::Ne => {
+                emit_0f_rr(code, false, 0x2E, fa, fb);
+                0x95
+            }
+        }
+    } else {
+        let ra = x86_load_gpr(code, frame, inst.src0, R10);
+        let rb = x86_load_gpr(code, frame, inst.src1, R11);
+        emit_alu_rr(code, lhs_ty.is_64bit(), 0x39, ra, rb);
+        match cond {
+            MirCond::Eq => 0x94,
+            MirCond::Ne => 0x95,
+            MirCond::SLt => 0x9C,
+            MirCond::SLe => 0x9E,
+            MirCond::SGt => 0x9F,
+            MirCond::SGe => 0x9D,
+            MirCond::ULt => 0x92,
+            MirCond::ULe => 0x96,
+            MirCond::UGt => 0x97,
+            MirCond::UGe => 0x93,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_x86_64_inst(
+    func: &MirFunc,
+    inst: MirInst,
+    next_fallthrough_bb: usize,
+    frame: &X86Frame,
+    param_locs: &[X86ParamLoc],
+    rodata_str_ids: &[u32],
+    call_int_i: &mut usize,
+    call_xmm_i: &mut u8,
+    call_stack_m: &mut u32,
+    fixups: &mut Vec<X86JumpFixup>,
+    code: &mut Vec<u8>,
+    relocs: &mut Vec<TextReloc>,
+) -> Result<(), String> {
+    let is64 = inst.ty.is_64bit();
+
+    match inst.op {
+        MirOp::Nop => {}
+        MirOp::ConstInt => {
+            let val = inst.const_int_val();
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            emit_mov_imm(code, is64, rd, val);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::ConstF32 => {
+            emit_mov_imm(code, false, R10, inst.src0 as i32 as i64);
+            let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            emit_movd_gpr_to_xmm(code, fd, R10);
+            x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+        }
+        MirOp::GlobalAddr => {
+            let str_id = rodata_str_ids[inst.src0 as usize];
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            let rex = 0x48 | (((rd >> 3) & 1) << 2);
+            let modrm = ((rd & 7) << 3) | 0b101;
+            code.extend_from_slice(&[rex, 0x8D, modrm]);
+            let disp_off = code.len() as u64;
+            code.extend_from_slice(&0i32.to_le_bytes());
+            relocs.push(TextReloc {
+                offset: disp_off,
+                r_type: R_X86_64_PC32,
+                target: RelocTarget::RodataString(str_id),
+                addend: -4,
+            });
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Param => match param_locs[inst.src0 as usize] {
+            X86ParamLoc::Xmm(reg) => {
+                let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                if fd != reg {
+                    emit_movss_reg(code, fd, reg);
+                }
+                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            }
+            X86ParamLoc::Gpr(reg) => {
+                let rd = x86_dst_gpr(frame, inst.dst, R10);
+                if rd != reg {
+                    emit_mov_reg(code, is64, rd, reg);
+                }
+                x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+            X86ParamLoc::Stack(slot_m) => {
+                let rbp_disp = 16 + (slot_m as i32) * 8;
+                if inst.ty.is_float() {
+                    let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    emit_movss_load(code, fd, RBP, rbp_disp);
+                    x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                } else {
+                    let rd = x86_dst_gpr(frame, inst.dst, R10);
+                    emit_mem_load(code, is64, rd, RBP, rbp_disp);
+                    x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+            X86ParamLoc::StructGprs { .. } => {
+                return Err("unexpected struct location on scalar Param".to_string());
+            }
+        },
+        MirOp::ParamStructCopy => {
+            let dst_ptr = x86_load_gpr(code, frame, inst.src0, R10);
+            let sz = inst.src1;
+            match param_locs[inst.aux as usize] {
+                X86ParamLoc::StructGprs { r0, r1 } => {
+                    emit_mem_store(code, true, r0, dst_ptr, 0);
+                    if let Some(reg1) = r1 {
+                        emit_mem_store(code, true, reg1, dst_ptr, 8);
+                    }
+                }
+                X86ParamLoc::Stack(slot_m) => {
+                    let words = sz.div_ceil(8);
+                    for w in 0..words {
+                        let rbp_disp = 16 + ((slot_m + w) as i32) * 8;
+                        emit_mem_load(code, true, R11, RBP, rbp_disp);
+                        emit_mem_store(code, true, R11, dst_ptr, (w as i32) * 8);
+                    }
+                }
+                _ => return Err("invalid param location for ParamStructCopy".to_string()),
+            }
+        }
+        MirOp::StackAddr => {
+            let disp = frame.slot_rbp_offs[inst.src0 as usize];
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            emit_lea_rbp_disp(code, rd, disp);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Copy => {
+            if inst.ty.is_float() {
+                let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                if fd != fs {
+                    emit_movss_reg(code, fd, fs);
+                }
+                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            } else {
+                let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                let rd = x86_dst_gpr(frame, inst.dst, R10);
+                if rd != rs {
+                    emit_mov_reg(code, is64, rd, rs);
+                }
+                x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+        }
+        MirOp::Add
+        | MirOp::Sub
+        | MirOp::Mul
+        | MirOp::And
+        | MirOp::Or
+        | MirOp::Xor
+        | MirOp::PtrAdd => {
+            if inst.ty.is_float() {
+                let fa = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                let fb = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH1);
+                emit_movss_reg(code, XMM_SCRATCH0, fa);
+                let opc = match inst.op {
+                    MirOp::Add => 0x58,
+                    MirOp::Sub => 0x5C,
+                    MirOp::Mul => 0x59,
+                    _ => return Err(format!("unsupported x86_64 float op {:?}", inst.op)),
+                };
+                emit_sse_f32(code, opc, XMM_SCRATCH0, fb);
+                let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                if fd != XMM_SCRATCH0 {
+                    emit_movss_reg(code, fd, XMM_SCRATCH0);
+                }
+                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            } else {
+                let w64 = is64 || inst.op == MirOp::PtrAdd;
+                let ra = x86_load_gpr(code, frame, inst.src0, R10);
+                let rb = x86_load_gpr(code, frame, inst.src1, R11);
+                if ra != R10 {
+                    emit_mov_reg(code, w64, R10, ra);
+                }
+                match inst.op {
+                    MirOp::Add | MirOp::PtrAdd => emit_alu_rr(code, w64, 0x01, R10, rb),
+                    MirOp::Sub => emit_alu_rr(code, w64, 0x29, R10, rb),
+                    MirOp::And => emit_alu_rr(code, w64, 0x21, R10, rb),
+                    MirOp::Or => emit_alu_rr(code, w64, 0x09, R10, rb),
+                    MirOp::Xor => emit_alu_rr(code, w64, 0x31, R10, rb),
+                    MirOp::Mul => emit_imul_rr(code, w64, R10, rb),
+                    _ => unreachable!(),
+                }
+                let rd = x86_dst_gpr(frame, inst.dst, R10);
+                if rd != R10 {
+                    emit_mov_reg(code, w64, rd, R10);
+                }
+                x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+        }
+        MirOp::SDiv | MirOp::UDiv | MirOp::SRem | MirOp::URem => {
+            if inst.ty.is_float() {
+                let fa = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                let fb = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH1);
+                emit_movss_reg(code, XMM_SCRATCH0, fa);
+                emit_sse_f32(code, 0x5E, XMM_SCRATCH0, fb);
+                let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                if fd != XMM_SCRATCH0 {
+                    emit_movss_reg(code, fd, XMM_SCRATCH0);
+                }
+                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            } else {
+                let ra = x86_load_gpr(code, frame, inst.src0, R10);
+                let rb = x86_load_gpr(code, frame, inst.src1, R11);
+                emit_mov_reg(code, is64, RAX, ra);
+                if rb != R11 {
+                    emit_mov_reg(code, is64, R11, rb);
+                }
+                let is_signed = matches!(inst.op, MirOp::SDiv | MirOp::SRem);
+                if is_signed {
+                    if is64 {
+                        code.extend_from_slice(&[0x48, 0x99]);
+                    } else {
+                        code.push(0x99);
+                    }
+                    emit_unary_rm(code, is64, 0xF7, 7, R11);
+                } else {
+                    emit_alu_rr(code, false, 0x31, RDX, RDX);
+                    emit_unary_rm(code, is64, 0xF7, 6, R11);
+                }
+                let res_reg = if matches!(inst.op, MirOp::SRem | MirOp::URem) {
+                    RDX
+                } else {
+                    RAX
+                };
+                let rd = x86_dst_gpr(frame, inst.dst, R10);
+                emit_mov_reg(code, is64, rd, res_reg);
+                x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+        }
+        MirOp::Shl | MirOp::AShr | MirOp::LShr => {
+            let ra = x86_load_gpr(code, frame, inst.src0, R10);
+            let rb = x86_load_gpr(code, frame, inst.src1, R11);
+            if ra != R10 {
+                emit_mov_reg(code, is64, R10, ra);
+            }
+            emit_mov_reg(code, false, RCX, rb);
+            let subop = match inst.op {
+                MirOp::Shl => 4,
+                MirOp::LShr => 5,
+                MirOp::AShr => 7,
+                _ => unreachable!(),
+            };
+            emit_unary_rm(code, is64, 0xD3, subop, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if rd != R10 {
+                emit_mov_reg(code, is64, rd, R10);
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Neg | MirOp::BitNot => {
+            if inst.ty.is_float() {
+                let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                emit_mov_imm(code, false, R10, 0x8000_0000u32 as i32 as i64);
+                emit_movd_gpr_to_xmm(code, XMM_SCRATCH1, R10);
+                emit_movss_reg(code, XMM_SCRATCH0, fs);
+                emit_0f_rr(code, false, 0x57, XMM_SCRATCH0, XMM_SCRATCH1);
+                let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                if fd != XMM_SCRATCH0 {
+                    emit_movss_reg(code, fd, XMM_SCRATCH0);
+                }
+                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            } else {
+                let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                if rs != R10 {
+                    emit_mov_reg(code, is64, R10, rs);
+                }
+                let subop = if inst.op == MirOp::Neg { 3 } else { 2 };
+                emit_unary_rm(code, is64, 0xF7, subop, R10);
+                let rd = x86_dst_gpr(frame, inst.dst, R10);
+                if rd != R10 {
+                    emit_mov_reg(code, is64, rd, R10);
+                }
+                x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+        }
+        MirOp::SExt8 => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            let w = if is64 { 1u8 << 3 } else { 0 };
+            let r = ((rd >> 3) & 1) << 2;
+            let b = (rs >> 3) & 1;
+            code.extend_from_slice(&[
+                0x40 | w | r | b,
+                0x0F,
+                0xBE,
+                0xC0 | ((rd & 7) << 3) | (rs & 7),
+            ]);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::SExt32To64 => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            let rex = 0x48 | (((rd >> 3) & 1) << 2) | ((rs >> 3) & 1);
+            let modrm = 0xC0 | ((rd & 7) << 3) | (rs & 7);
+            code.extend_from_slice(&[rex, 0x63, modrm]);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::ZExt32To64 | MirOp::Trunc64To32 => {
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if rd != rs || inst.op == MirOp::ZExt32To64 {
+                emit_mov_reg(code, false, rd, rs);
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::SIToF32 => {
+            let src_ty = func.vreg_types[inst.src0 as usize];
+            let rs = x86_load_gpr(code, frame, inst.src0, R10);
+            let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            code.push(0xF3);
+            emit_0f_rr(code, src_ty.is_64bit(), 0x2A, fd, rs);
+            x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+        }
+        MirOp::F32ToSI => {
+            let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            code.push(0xF3);
+            emit_0f_rr(code, is64, 0x2C, rd, fs);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Cmp => {
+            let setcc_opc = emit_x86_cmp_flags(func, inst, frame, code);
+            code.extend_from_slice(&[0x0F, setcc_opc, 0xC0]);
+            code.extend_from_slice(&[0x0F, 0xB6, 0xC0]);
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            emit_mov_reg(code, false, rd, RAX);
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Load => {
+            let rptr = x86_load_gpr(code, frame, inst.src0, R10);
+            if inst.ty.is_float() {
+                let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                emit_movss_load(code, fd, rptr, 0);
+                x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+            } else {
+                let rd = x86_dst_gpr(frame, inst.dst, R11);
+                match inst.ty {
+                    MirType::I8 => emit_movsx_byte_load(code, rd, rptr),
+                    MirType::I32 => emit_mem_load(code, false, rd, rptr, 0),
+                    _ => emit_mem_load(code, true, rd, rptr, 0),
+                }
+                x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+        }
+        MirOp::Store => {
+            let rptr = x86_load_gpr(code, frame, inst.src0, R10);
+            if inst.ty.is_float() {
+                let fs = x86_load_fpr(code, frame, inst.src1, XMM_SCRATCH0);
+                emit_movss_store(code, fs, rptr, 0);
+            } else {
+                let rv = x86_load_gpr(code, frame, inst.src1, R11);
+                match inst.ty {
+                    MirType::I8 => emit_mem_store_byte(code, rv, rptr),
+                    MirType::I32 => emit_mem_store(code, false, rv, rptr, 0),
+                    _ => emit_mem_store(code, true, rv, rptr, 0),
+                }
+            }
+        }
+        MirOp::CallArg => {
+            if inst.aux == 0 {
+                *call_int_i = 0;
+                *call_xmm_i = 0;
+                *call_stack_m = 0;
+            }
+            if inst.ty.is_float() {
+                let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                if *call_xmm_i < 8 {
+                    let dst_xmm = *call_xmm_i;
+                    *call_xmm_i += 1;
+                    if fs != dst_xmm {
+                        emit_movss_reg(code, dst_xmm, fs);
+                    }
+                } else {
+                    let sp_disp = (*call_stack_m as i32) * 8;
+                    *call_stack_m += 1;
+                    emit_movss_store(code, fs, RSP, sp_disp);
+                }
+            } else {
+                let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                if *call_int_i < SYSV_INT_ARGS.len() {
+                    let dst_reg = SYSV_INT_ARGS[*call_int_i];
+                    *call_int_i += 1;
+                    if rs != dst_reg {
+                        emit_mov_reg(code, inst.ty.is_64bit(), dst_reg, rs);
+                    }
+                } else {
+                    let sp_disp = (*call_stack_m as i32) * 8;
+                    *call_stack_m += 1;
+                    emit_mem_store(code, inst.ty.is_64bit(), rs, RSP, sp_disp);
+                }
+            }
+        }
+        MirOp::Call => {
+            let al_xmm = *call_xmm_i;
+            *call_int_i = 0;
+            *call_xmm_i = 0;
+            *call_stack_m = 0;
+            emit_mov_imm(code, false, RAX, al_xmm as i64);
+            let callee = &func.call_symbols[inst.src0 as usize];
+            code.push(0xE8);
+            let disp_off = code.len() as u64;
+            code.extend_from_slice(&0i32.to_le_bytes());
+            relocs.push(TextReloc {
+                offset: disp_off,
+                r_type: R_X86_64_PLT32,
+                target: RelocTarget::Symbol(callee.clone()),
+                addend: -4,
+            });
+            if inst.dst != NO_VREG {
+                if inst.ty.is_float() {
+                    let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    if fd != 0 {
+                        emit_movss_reg(code, fd, 0);
+                    }
+                    x86_store_fpr_if_spilled(code, frame, inst.dst, fd);
+                } else {
+                    let rd = x86_dst_gpr(frame, inst.dst, R10);
+                    if rd != RAX {
+                        emit_mov_reg(code, is64, rd, RAX);
+                    }
+                    x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+        }
+        MirOp::Br => {
+            let target_bb = inst.src0 as usize;
+            // Peephole: elide redundant jump to immediately following basic block!
+            if target_bb != next_fallthrough_bb {
+                code.push(0xE9);
+                let disp_off = code.len();
+                code.extend_from_slice(&0i32.to_le_bytes());
+                fixups.push(X86JumpFixup {
+                    disp32_off: disp_off,
+                    target_bb,
+                });
+            }
+        }
+        MirOp::BrCond => {
+            let rc = x86_load_gpr(code, frame, inst.src0, R10);
+            emit_alu_rr(code, false, 0x85, rc, rc);
+            let true_bb = inst.src1 as usize;
+            let false_bb = inst.aux as usize;
+            if true_bb == next_fallthrough_bb {
+                code.extend_from_slice(&[0x0F, 0x84]); // jz false_bb
+                let disp = code.len();
+                code.extend_from_slice(&0i32.to_le_bytes());
+                fixups.push(X86JumpFixup {
+                    disp32_off: disp,
+                    target_bb: false_bb,
+                });
+            } else if false_bb == next_fallthrough_bb {
+                code.extend_from_slice(&[0x0F, 0x85]); // jnz true_bb
+                let disp = code.len();
+                code.extend_from_slice(&0i32.to_le_bytes());
+                fixups.push(X86JumpFixup {
+                    disp32_off: disp,
+                    target_bb: true_bb,
+                });
+            } else {
+                code.extend_from_slice(&[0x0F, 0x85]);
+                let disp_true = code.len();
+                code.extend_from_slice(&0i32.to_le_bytes());
+                fixups.push(X86JumpFixup {
+                    disp32_off: disp_true,
+                    target_bb: true_bb,
+                });
+                code.push(0xE9);
+                let disp_false = code.len();
+                code.extend_from_slice(&0i32.to_le_bytes());
+                fixups.push(X86JumpFixup {
+                    disp32_off: disp_false,
+                    target_bb: false_bb,
+                });
+            }
+        }
+        MirOp::Ret => {
+            if inst.src0 != NO_VREG {
+                if inst.ty.is_float() {
+                    let fs = x86_load_fpr(code, frame, inst.src0, XMM_SCRATCH0);
+                    if fs != 0 {
+                        emit_movss_reg(code, 0, fs);
+                    }
+                } else {
+                    let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                    if rs != RAX {
+                        emit_mov_reg(code, inst.ty.is_64bit(), RAX, rs);
+                    }
+                }
+            }
+            if frame.sub_rsp_bytes > 0 {
+                emit_add_rsp_imm32(code, frame.sub_rsp_bytes);
+            }
+            for &creg in frame.reg_plan.used_callee_saved.iter().rev() {
+                emit_pop_reg(code, creg);
+            }
+            code.push(0x5D);
+            code.push(0xC3);
+        }
+        MirOp::GpuReadReg => {
+            return Err("GPU intrinsic encountered in x86_64 host codegen".to_string());
+        }
+    }
+    Ok(())
+}
+
+// --- x86-64 Low-Level Encoders ---
+
+fn spill_disp(frame: &X86Frame, slot: u32) -> i32 {
+    -(frame.spill_rbp_base + (slot as i32) * 8)
+}
+
+fn x86_load_gpr(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, scratch: u8) -> u8 {
+    match frame.reg_plan.locs[vreg as usize] {
+        PhysLoc::Reg(r) => r,
+        PhysLoc::Spill(slot) => {
+            emit_mem_load(code, true, scratch, RBP, spill_disp(frame, slot));
+            scratch
+        }
+        PhysLoc::FloatReg(_) => unreachable!(),
+    }
+}
+
+fn x86_dst_gpr(frame: &X86Frame, vreg: u32, scratch: u8) -> u8 {
+    match frame.reg_plan.locs[vreg as usize] {
+        PhysLoc::Reg(r) => r,
+        PhysLoc::Spill(_) => scratch,
+        PhysLoc::FloatReg(_) => unreachable!(),
+    }
+}
+
+fn x86_store_gpr_if_spilled(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, reg: u8) {
+    if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
+        emit_mem_store(code, true, reg, RBP, spill_disp(frame, slot));
+    }
+}
+
+fn x86_load_fpr(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, scratch: u8) -> u8 {
+    match frame.reg_plan.locs[vreg as usize] {
+        PhysLoc::FloatReg(r) => r,
+        PhysLoc::Spill(slot) => {
+            emit_movss_load(code, scratch, RBP, spill_disp(frame, slot));
+            scratch
+        }
+        PhysLoc::Reg(_) => unreachable!(),
+    }
+}
+
+fn x86_dst_fpr(frame: &X86Frame, vreg: u32, scratch: u8) -> u8 {
+    match frame.reg_plan.locs[vreg as usize] {
+        PhysLoc::FloatReg(r) => r,
+        PhysLoc::Spill(_) => scratch,
+        PhysLoc::Reg(_) => unreachable!(),
+    }
+}
+
+fn x86_store_fpr_if_spilled(code: &mut Vec<u8>, frame: &X86Frame, vreg: u32, freg: u8) {
+    if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
+        emit_movss_store(code, freg, RBP, spill_disp(frame, slot));
+    }
+}
+
+fn emit_push_reg(code: &mut Vec<u8>, reg: u8) {
+    if reg >= 8 {
+        code.push(0x41);
+    }
+    code.push(0x50 + (reg & 7));
+}
+
+fn emit_pop_reg(code: &mut Vec<u8>, reg: u8) {
+    if reg >= 8 {
+        code.push(0x41);
+    }
+    code.push(0x58 + (reg & 7));
+}
+
+fn emit_sub_rsp_imm32(code: &mut Vec<u8>, imm: u32) {
+    code.extend_from_slice(&[0x48, 0x81, 0xEC]);
+    code.extend_from_slice(&imm.to_le_bytes());
+}
+
+fn emit_add_rsp_imm32(code: &mut Vec<u8>, imm: u32) {
+    code.extend_from_slice(&[0x48, 0x81, 0xC4]);
+    code.extend_from_slice(&imm.to_le_bytes());
+}
+
+fn emit_rex(code: &mut Vec<u8>, w64: bool, reg_field: u8, rm_field: u8) {
+    let w = if w64 { 1u8 << 3 } else { 0 };
+    let r = ((reg_field >> 3) & 1) << 2;
+    let b = (rm_field >> 3) & 1;
+    let rex = 0x40 | w | r | b;
+    if w64 || r != 0 || b != 0 {
+        code.push(rex);
+    }
+}
+
+fn emit_mov_imm(code: &mut Vec<u8>, is64: bool, rd: u8, val: i64) {
+    if is64 {
+        let rex = 0x48 | ((rd >> 3) & 1);
+        code.push(rex);
+        code.push(0xB8 + (rd & 7));
+        code.extend_from_slice(&(val as u64).to_le_bytes());
+    } else {
+        if rd >= 8 {
+            code.push(0x41);
+        }
+        code.push(0xB8 + (rd & 7));
+        code.extend_from_slice(&(val as i32).to_le_bytes());
+    }
+}
+
+fn emit_mov_reg(code: &mut Vec<u8>, is64: bool, dst: u8, src: u8) {
+    emit_alu_rr(code, is64, 0x89, dst, src);
+}
+
+fn emit_alu_rr(code: &mut Vec<u8>, is64: bool, opcode: u8, rm_dst: u8, reg_src: u8) {
+    emit_rex(code, is64, reg_src, rm_dst);
+    code.push(opcode);
+    code.push(0xC0 | ((reg_src & 7) << 3) | (rm_dst & 7));
+}
+
+fn emit_imul_rr(code: &mut Vec<u8>, is64: bool, reg_dst: u8, rm_src: u8) {
+    emit_rex(code, is64, reg_dst, rm_src);
+    code.extend_from_slice(&[0x0F, 0xAF, 0xC0 | ((reg_dst & 7) << 3) | (rm_src & 7)]);
+}
+
+fn emit_0f_rr(code: &mut Vec<u8>, w64: bool, opc2: u8, reg_dst: u8, rm_src: u8) {
+    emit_rex(code, w64, reg_dst, rm_src);
+    code.extend_from_slice(&[0x0F, opc2, 0xC0 | ((reg_dst & 7) << 3) | (rm_src & 7)]);
+}
+
+fn emit_unary_rm(code: &mut Vec<u8>, is64: bool, opcode: u8, subop: u8, rm: u8) {
+    emit_rex(code, is64, 0, rm);
+    code.push(opcode);
+    code.push(0xC0 | ((subop & 7) << 3) | (rm & 7));
+}
+
+fn emit_lea_rbp_disp(code: &mut Vec<u8>, rd: u8, disp32: i32) {
+    emit_rex(code, true, rd, RBP);
+    code.push(0x8D);
+    code.push(0x80 | ((rd & 7) << 3) | (RBP & 7));
+    code.extend_from_slice(&disp32.to_le_bytes());
+}
+
+fn emit_mem_modrm(code: &mut Vec<u8>, reg_field: u8, base: u8, disp: i32) {
+    let b_low = base & 7;
+    if disp == 0 && b_low != 5 {
+        code.push(((reg_field & 7) << 3) | b_low);
+        if b_low == 4 {
+            code.push(0x24);
+        }
+    } else if (-128..=127).contains(&disp) {
+        code.push(0x40 | ((reg_field & 7) << 3) | b_low);
+        if b_low == 4 {
+            code.push(0x24);
+        }
+        code.push(disp as i8 as u8);
+    } else {
+        code.push(0x80 | ((reg_field & 7) << 3) | b_low);
+        if b_low == 4 {
+            code.push(0x24);
+        }
+        code.extend_from_slice(&disp.to_le_bytes());
+    }
+}
+
+fn emit_mem_load(code: &mut Vec<u8>, is64: bool, dst: u8, base: u8, disp: i32) {
+    emit_rex(code, is64, dst, base);
+    code.push(0x8B);
+    emit_mem_modrm(code, dst, base, disp);
+}
+
+fn emit_mem_store(code: &mut Vec<u8>, is64: bool, src: u8, base: u8, disp: i32) {
+    emit_rex(code, is64, src, base);
+    code.push(0x89);
+    emit_mem_modrm(code, src, base, disp);
+}
+
+fn emit_movsx_byte_load(code: &mut Vec<u8>, dst: u8, base: u8) {
+    emit_rex(code, false, dst, base);
+    code.extend_from_slice(&[0x0F, 0xBE]);
+    emit_mem_modrm(code, dst, base, 0);
+}
+
+fn emit_mem_store_byte(code: &mut Vec<u8>, src: u8, base: u8) {
+    let r = ((src >> 3) & 1) << 2;
+    let b = (base >> 3) & 1;
+    code.push(0x40 | r | b);
+    code.push(0x88);
+    emit_mem_modrm(code, src, base, 0);
+}
+
+fn emit_movd_gpr_to_xmm(code: &mut Vec<u8>, xmm: u8, gpr: u8) {
+    code.push(0x66);
+    emit_0f_rr(code, false, 0x6E, xmm, gpr);
+}
+
+fn emit_movss_reg(code: &mut Vec<u8>, dst_xmm: u8, src_xmm: u8) {
+    emit_sse_f32(code, 0x10, dst_xmm, src_xmm);
+}
+
+fn emit_sse_f32(code: &mut Vec<u8>, opc2: u8, dst_xmm: u8, src_xmm: u8) {
+    code.push(0xF3);
+    emit_0f_rr(code, false, opc2, dst_xmm, src_xmm);
+}
+
+fn emit_movss_load(code: &mut Vec<u8>, dst_xmm: u8, base: u8, disp: i32) {
+    code.push(0xF3);
+    emit_rex(code, false, dst_xmm, base);
+    code.extend_from_slice(&[0x0F, 0x10]);
+    emit_mem_modrm(code, dst_xmm, base, disp);
+}
+
+fn emit_movss_store(code: &mut Vec<u8>, src_xmm: u8, base: u8, disp: i32) {
+    code.push(0xF3);
+    emit_rex(code, false, src_xmm, base);
+    code.extend_from_slice(&[0x0F, 0x11]);
+    emit_mem_modrm(code, src_xmm, base, disp);
+}

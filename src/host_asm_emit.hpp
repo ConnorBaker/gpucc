@@ -756,13 +756,18 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     pid_t pid = getpid();
     bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
 
-    char opath[128];
-    snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
+    const char* env_tmp = getenv("TMPDIR");
+    const char* tmp_dir = (::access("/dev/shm", W_OK | X_OK) == 0)
+                              ? "/dev/shm"
+                              : ((env_tmp && env_tmp[0]) ? env_tmp : "/tmp");
+    std::string opath = std::string(tmp_dir) + "/gpucc_as_" + std::to_string((int)pid) + "_" +
+                        std::to_string(uid) + "_" + std::to_string(seq) + ".o";
 
     if (keep_s) {
-        char spath[128];
-        snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%d_%u_%u.s", (int)pid, uid, seq);
-        FILE* fp = fopen(spath, "wb");
+        const char* s_dir = (env_tmp && env_tmp[0]) ? env_tmp : "/tmp";
+        std::string spath = std::string(s_dir) + "/gpucc_as_" + std::to_string((int)pid) + "_" +
+                            std::to_string(uid) + "_" + std::to_string(seq) + ".s";
+        FILE* fp = fopen(spath.c_str(), "wb");
         if (fp) { fwrite(asm_src.data(), 1, asm_src.size(), fp); fclose(fp); }
     }
 
@@ -775,9 +780,37 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     posix_spawn_file_actions_addclose(&fa, pfd[0]);
     posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-    char* argv[] = { (char*)"as", (char*)"--64", (char*)"-o", opath, (char*)"--", nullptr };
+    // Thread-safe restoration of pre-wrapper LD_LIBRARY_PATH so driver symlink dirs never pollute GPUCC_AS
+    std::vector<char*> child_env;
+    std::string restored_ld_entry;
+    char** spawn_env = environ;
+    const char* orig_ld_set = getenv("GPUCC_ORIG_LD_LIBRARY_PATH_SET");
+    if (orig_ld_set && orig_ld_set[0] == '1') {
+        const char* orig_present = getenv("GPUCC_ORIG_LD_LIBRARY_PATH_PRESENT");
+        const char* orig_val = getenv("GPUCC_ORIG_LD_LIBRARY_PATH");
+        bool want_ld = (orig_present && orig_present[0] == '1');
+        if (want_ld) {
+            restored_ld_entry = std::string("LD_LIBRARY_PATH=") + (orig_val ? orig_val : "");
+        }
+        for (char** ep = environ; ep && *ep; ++ep) {
+            if (strncmp(*ep, "LD_LIBRARY_PATH=", 16) == 0) continue;
+            child_env.push_back(*ep);
+        }
+        if (want_ld) child_env.push_back(&restored_ld_entry[0]);
+        child_env.push_back(nullptr);
+        spawn_env = child_env.data();
+    }
+
+    const char* env_as = getenv("GPUCC_AS");
+    const char* as_bin = (env_as && env_as[0])
+                             ? env_as
+                             : ((::access("/usr/bin/as", X_OK) == 0) ? "/usr/bin/as" : "as");
+    char* opath_c = &opath[0];
+    char* argv[] = { (char*)as_bin, (char*)"--64", (char*)"-o", opath_c, (char*)"--", nullptr };
     pid_t cpid = -1;
-    int rc = posix_spawn(&cpid, "/usr/bin/as", &fa, nullptr, argv, environ);
+    int rc = (strchr(as_bin, '/') != nullptr)
+                 ? posix_spawn(&cpid, as_bin, &fa, nullptr, argv, spawn_env)
+                 : posix_spawnp(&cpid, as_bin, &fa, nullptr, argv, spawn_env);
     posix_spawn_file_actions_destroy(&fa);
     close(pfd[0]);
 
@@ -799,14 +832,14 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     int status = 0;
     waitpid(cpid, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
-                WEXITSTATUS(status), uid);
-        unlink(opath);
+        fprintf(stderr, "gpucc: %s failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
+                as_bin, WEXITSTATUS(status), uid);
+        unlink(opath.c_str());
         return false;
     }
 
-    int fd = open(opath, O_RDONLY);
-    if (fd < 0) { unlink(opath); return false; }
+    int fd = open(opath.c_str(), O_RDONLY);
+    if (fd < 0) { unlink(opath.c_str()); return false; }
     off_t sz = lseek(fd, 0, SEEK_END);
     lseek(fd, 0, SEEK_SET);
     out_obj.resize((size_t)(sz > 0 ? sz : 0));
@@ -818,7 +851,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     }
     out_obj.resize(got);
     close(fd);
-    unlink(opath);
+    unlink(opath.c_str());
     return true;
 }
 

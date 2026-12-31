@@ -3,9 +3,112 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <cstring>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/uio.h>
+
+// In-place zero-copy pruning of unreferenced global/weak SHN_UNDEF symbols in ELF64 ET_REL buffers (closes Issue #11).
+inline void prune_elf64_unreferenced_undef_inplace(uint8_t* data, size_t len) {
+    if (!data || len < 64) return;
+    if (data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' || data[4] != 2 || data[5] != 1) return;
+    #pragma pack(push, 1)
+    struct Ehdr {
+        uint8_t e_ident[16]; uint16_t e_type, e_machine; uint32_t e_version;
+        uint64_t e_entry, e_phoff, e_shoff; uint32_t e_flags;
+        uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
+    };
+    struct Shdr {
+        uint32_t sh_name, sh_type; uint64_t sh_flags, sh_addr, sh_offset, sh_size;
+        uint32_t sh_link, sh_info; uint64_t sh_addralign, sh_entsize;
+    };
+    struct Sym {
+        uint32_t st_name; uint8_t st_info, st_other; uint16_t st_shndx; uint64_t st_value, st_size;
+    };
+    struct Rela {
+        uint64_t r_offset, r_info; int64_t r_addend;
+    };
+    struct Rel {
+        uint64_t r_offset, r_info;
+    };
+    #pragma pack(pop)
+    auto* eh = reinterpret_cast<Ehdr*>(data);
+    if (eh->e_type != 1 || eh->e_shentsize != sizeof(Shdr) || eh->e_shoff == 0) return;
+    if (eh->e_shoff + (size_t)eh->e_shnum * sizeof(Shdr) > len) return;
+    auto* sh = reinterpret_cast<Shdr*>(data + eh->e_shoff);
+    int symtab_idx = -1;
+    for (uint32_t i = 1; i < eh->e_shnum; i++) {
+        if (sh[i].sh_type == 2 /* SHT_SYMTAB */) { symtab_idx = (int)i; break; }
+    }
+    if (symtab_idx < 0) return;
+    if (sh[symtab_idx].sh_offset + sh[symtab_idx].sh_size > len) return;
+    uint32_t nsyms = (uint32_t)(sh[symtab_idx].sh_size / sizeof(Sym));
+    uint32_t fg = sh[symtab_idx].sh_info;
+    if (fg >= nsyms) return;
+    auto* syms = reinterpret_cast<Sym*>(data + sh[symtab_idx].sh_offset);
+
+    std::vector<uint8_t> ref(nsyms, 0);
+    for (uint32_t s = 1; s < eh->e_shnum; s++) {
+        if (sh[s].sh_link != (uint32_t)symtab_idx) continue;
+        if (sh[s].sh_offset + sh[s].sh_size > len) continue;
+        if (sh[s].sh_type == 4 /* SHT_RELA */) {
+            auto* rl = reinterpret_cast<const Rela*>(data + sh[s].sh_offset);
+            uint32_t nr = (uint32_t)(sh[s].sh_size / sizeof(Rela));
+            for (uint32_t r = 0; r < nr; r++) {
+                uint32_t si = (uint32_t)(rl[r].r_info >> 32);
+                if (si < nsyms) ref[si] = 1;
+            }
+        } else if (sh[s].sh_type == 9 /* SHT_REL */) {
+            auto* rl = reinterpret_cast<const Rel*>(data + sh[s].sh_offset);
+            uint32_t nr = (uint32_t)(sh[s].sh_size / sizeof(Rel));
+            for (uint32_t r = 0; r < nr; r++) {
+                uint32_t si = (uint32_t)(rl[r].r_info >> 32);
+                if (si < nsyms) ref[si] = 1;
+            }
+        } else if (sh[s].sh_type == 17 /* SHT_GROUP */ && sh[s].sh_info < nsyms) {
+            ref[sh[s].sh_info] = 1;
+        }
+    }
+
+    uint32_t drop = 0;
+    for (uint32_t i = fg; i < nsyms; i++) {
+        if (syms[i].st_shndx == 0 /* SHN_UNDEF */ && !ref[i]) drop++;
+    }
+    if (drop == 0) return;
+
+    std::vector<uint32_t> remap(nsyms, 0);
+    for (uint32_t i = 0; i < fg; i++) remap[i] = i;
+    uint32_t dst = fg;
+    for (uint32_t i = fg; i < nsyms; i++) {
+        if (syms[i].st_shndx == 0 && !ref[i]) continue;
+        if (dst != i) syms[dst] = syms[i];
+        remap[i] = dst++;
+    }
+    memset(syms + dst, 0, (nsyms - dst) * sizeof(Sym));
+    sh[symtab_idx].sh_size = (uint64_t)dst * sizeof(Sym);
+
+    for (uint32_t s = 1; s < eh->e_shnum; s++) {
+        if (sh[s].sh_link != (uint32_t)symtab_idx) continue;
+        if (sh[s].sh_offset + sh[s].sh_size > len) continue;
+        if (sh[s].sh_type == 4 /* SHT_RELA */) {
+            auto* rl = reinterpret_cast<Rela*>(data + sh[s].sh_offset);
+            uint32_t nr = (uint32_t)(sh[s].sh_size / sizeof(Rela));
+            for (uint32_t r = 0; r < nr; r++) {
+                uint32_t si = (uint32_t)(rl[r].r_info >> 32);
+                uint32_t rt = (uint32_t)(rl[r].r_info & 0xFFFFFFFFULL);
+                if (si < nsyms) rl[r].r_info = ((uint64_t)remap[si] << 32) | rt;
+            }
+        } else if (sh[s].sh_type == 9 /* SHT_REL */) {
+            auto* rl = reinterpret_cast<Rel*>(data + sh[s].sh_offset);
+            uint32_t nr = (uint32_t)(sh[s].sh_size / sizeof(Rel));
+            for (uint32_t r = 0; r < nr; r++) {
+                uint32_t si = (uint32_t)(rl[r].r_info >> 32);
+                uint32_t rt = (uint32_t)(rl[r].r_info & 0xFFFFFFFFULL);
+                if (si < nsyms) rl[r].r_info = ((uint64_t)remap[si] << 32) | rt;
+            }
+        }
+    }
+}
 
 // Modular compilation unit API so each GPU architecture builds independently in ~15s!
 
@@ -31,6 +134,11 @@ inline bool write_gnu_ar_archive(
         return false;
     }
     const size_t n = names.size();
+    for (size_t i = 0; i < n; i++) {
+        if (ptrs[i] && sizes[i] >= 64) {
+            prune_elf64_unreferenced_undef_inplace(const_cast<uint8_t*>(ptrs[i]), sizes[i]);
+        }
+    }
     std::string ext_names;
     std::vector<size_t> ext_off(n, (size_t)-1);
     for (size_t i = 0; i < n; i++) {

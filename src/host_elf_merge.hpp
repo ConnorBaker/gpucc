@@ -715,6 +715,58 @@ static inline bool merge_elf64_objs(
     eh.e_shnum = (uint16_t)total_shdrs;
     eh.e_shstrndx = (uint16_t)shstr_shndx;
     memcpy(out.data(), &eh, sizeof(Elf64_Ehdr));
+    // Prune any unreferenced SHN_UNDEF symbols before returning merged ELF64 object (closes Issue #11)
+    if (out.size() >= sizeof(Elf64_Ehdr)) {
+        auto* eh_m = reinterpret_cast<Elf64_Ehdr*>(out.data());
+        if (eh_m->e_shoff > 0 && eh_m->e_shoff + (size_t)eh_m->e_shnum * sizeof(Elf64_Shdr) <= out.size()) {
+            auto* sh_m = reinterpret_cast<Elf64_Shdr*>(out.data() + eh_m->e_shoff);
+            uint32_t fg = sh_m[symtab_shndx].sh_info;
+            uint32_t nsym = (uint32_t)(sh_m[symtab_shndx].sh_size / sizeof(Elf64_Sym));
+            if (fg < nsym && sh_m[symtab_shndx].sh_offset + sh_m[symtab_shndx].sh_size <= out.size()) {
+                auto* sy_m = reinterpret_cast<Elf64_Sym*>(out.data() + sh_m[symtab_shndx].sh_offset);
+                std::vector<uint8_t> ref(nsym, 0);
+                for (uint32_t s = 1; s < eh_m->e_shnum; s++) {
+                    if (sh_m[s].sh_type == M_SHT_RELA && sh_m[s].sh_link == symtab_shndx &&
+                        sh_m[s].sh_offset + sh_m[s].sh_size <= out.size()) {
+                        auto* rl = reinterpret_cast<const Elf64_Rela*>(out.data() + sh_m[s].sh_offset);
+                        uint32_t nr = (uint32_t)(sh_m[s].sh_size / sizeof(Elf64_Rela));
+                        for (uint32_t r = 0; r < nr; r++) {
+                            uint32_t si = (uint32_t)(rl[r].r_info >> 32);
+                            if (si < nsym) ref[si] = 1;
+                        }
+                    }
+                }
+                uint32_t drop = 0;
+                for (uint32_t i = fg; i < nsym; i++) {
+                    if (sy_m[i].st_shndx == M_SHN_UNDEF && !ref[i]) drop++;
+                }
+                if (drop > 0) {
+                    std::vector<uint32_t> remap(nsym, 0);
+                    for (uint32_t i = 0; i < fg; i++) remap[i] = i;
+                    uint32_t dst = fg;
+                    for (uint32_t i = fg; i < nsym; i++) {
+                        if (sy_m[i].st_shndx == M_SHN_UNDEF && !ref[i]) continue;
+                        if (dst != i) sy_m[dst] = sy_m[i];
+                        remap[i] = dst++;
+                    }
+                    memset(sy_m + dst, 0, (nsym - dst) * sizeof(Elf64_Sym));
+                    sh_m[symtab_shndx].sh_size = (uint64_t)dst * sizeof(Elf64_Sym);
+                    for (uint32_t s = 1; s < eh_m->e_shnum; s++) {
+                        if (sh_m[s].sh_type == M_SHT_RELA && sh_m[s].sh_link == symtab_shndx &&
+                            sh_m[s].sh_offset + sh_m[s].sh_size <= out.size()) {
+                            auto* rl = reinterpret_cast<Elf64_Rela*>(out.data() + sh_m[s].sh_offset);
+                            uint32_t nr = (uint32_t)(sh_m[s].sh_size / sizeof(Elf64_Rela));
+                            for (uint32_t r = 0; r < nr; r++) {
+                                uint32_t si = (uint32_t)(rl[r].r_info >> 32);
+                                uint32_t rt = (uint32_t)(rl[r].r_info & 0xFFFFFFFFULL);
+                                if (si < nsym) rl[r].r_info = ((uint64_t)remap[si] << 32) | rt;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     return true;
 }
 

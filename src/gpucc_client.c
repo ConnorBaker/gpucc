@@ -7,6 +7,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
@@ -22,6 +23,13 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_NO_INPROC_ASM",
     "GPUCC_NO_TAIL_SCHED",
     "GPUCC_DISK_THREADS",
+    "GPUCC_AS",
+    "GPUCC_CC",
+    "GPUCC_INCLUDE_DIR",
+    "GPUCC_PURE_INCLUDES",
+    "GPUCC_ORIG_LD_LIBRARY_PATH",
+    "GPUCC_ORIG_LD_LIBRARY_PATH_PRESENT",
+    "GPUCC_ORIG_LD_LIBRARY_PATH_SET",
 };
 
 typedef struct {
@@ -134,29 +142,57 @@ static int connect_daemon_sock(const char *sock_path) {
     return fd;
 }
 
+static int search_path_exe(const char *name, char *out, size_t out_sz) {
+    const char *path_env = getenv("PATH");
+    if (!path_env || !path_env[0]) return 0;
+    size_t nlen = strlen(name);
+    const char *p = path_env;
+    while (*p) {
+        const char *sep = strchr(p, ':');
+        size_t dlen = sep ? (size_t)(sep - p) : strlen(p);
+        if (dlen > 0 && dlen + 1 + nlen + 1 <= out_sz) {
+            memcpy(out, p, dlen);
+            out[dlen] = '/';
+            memcpy(out + dlen + 1, name, nlen + 1);
+            if (access(out, X_OK) == 0) return 1;
+        }
+        if (!sep) break;
+        p = sep + 1;
+    }
+    return 0;
+}
+
 static int resolve_daemon_exe(char *out, size_t out_sz) {
-    const char *env_bin = getenv("GPUCC_DAEMON_BIN");
-    if (env_bin && env_bin[0]) {
-        size_t n = strlen(env_bin);
-        if (n >= out_sz) return 0;
-        memcpy(out, env_bin, n + 1);
-        return 1;
+    const char *env_vars[2] = { getenv("GPUCC_BIN"), getenv("GPUCC_DAEMON_BIN") };
+    for (int k = 0; k < 2; k++) {
+        const char *eb = env_vars[k];
+        if (eb && eb[0]) {
+            if (strchr(eb, '/') != NULL) {
+                size_t n = strlen(eb);
+                if (n < out_sz && access(eb, X_OK) == 0) {
+                    memcpy(out, eb, n + 1);
+                    return 1;
+                }
+                return 0;
+            }
+            return search_path_exe(eb, out, out_sz);
+        }
     }
     char self_path[4096];
     ssize_t el = readlink("/proc/self/exe", self_path, sizeof(self_path) - 1);
-    if (el <= 0) return 0;
-    self_path[el] = '\0';
-    char *slash = strrchr(self_path, '/');
-    if (slash) {
-        size_t dir_len = (size_t)(slash - self_path + 1);
-        if (dir_len + 6 > out_sz) return 0;
-        memcpy(out, self_path, dir_len);
-        memcpy(out + dir_len, "gpucc", 6);
-    } else {
-        if (6 > out_sz) return 0;
-        memcpy(out, "gpucc", 6);
+    if (el > 0) {
+        self_path[el] = '\0';
+        char *slash = strrchr(self_path, '/');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - self_path + 1);
+            if (dir_len + 6 <= out_sz) {
+                memcpy(out, self_path, dir_len);
+                memcpy(out + dir_len, "gpucc", 6);
+                if (access(out, X_OK) == 0) return 1;
+            }
+        }
     }
-    return 1;
+    return search_path_exe("gpucc", out, out_sz);
 }
 
 int main(int argc, char **argv) {
@@ -173,6 +209,7 @@ int main(int argc, char **argv) {
     }
     if (!sock_path) {
         const char *env_s = getenv("GPUCC_DAEMON_SOCK");
+        if (!env_s || !env_s[0]) env_s = getenv("GPUCC_SOCKET");
         if (env_s && env_s[0]) {
             sock_path = env_s;
         } else {
@@ -199,11 +236,18 @@ int main(int argc, char **argv) {
                 char *dargv[] = { exe_path, (char *)"--daemon", (char *)"--daemon-sock", (char *)sock_path, NULL };
                 execv(exe_path, dargv);
                 _exit(127);
-            }
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
+            } else if (pid > 0) {
+                for (int tries = 0; tries < 2000; tries++) {
+                    fd = connect_daemon_sock(sock_path);
+                    if (fd >= 0) break;
+                    int st = 0;
+                    pid_t w = waitpid(pid, &st, WNOHANG);
+                    if (w == pid || (w < 0 && errno == ECHILD)) {
+                        fd = connect_daemon_sock(sock_path);
+                        break;
+                    }
+                    usleep(5000);
+                }
             }
         }
     }
