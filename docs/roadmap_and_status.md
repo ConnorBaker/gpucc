@@ -330,7 +330,7 @@ file lists; that code was not built or tested for this document.
 
 ---
 
-## 5. Five-rung Nixpkgs graduation ladder
+## 5. Nixpkgs graduation ladder
 
 No rung has been attempted against the real Nixpkgs package on this branch. Nothing in `nix/`
 builds `ucx`, `ucc`, `cutlass`, `nccl`, or `torch` with a `gpucc` toolchain. The graduation suite
@@ -382,6 +382,21 @@ the rung's package builds.
 - [ ] Exceptions: unwind tables, `.eh_frame_hdr`, LSDA
 - [ ] RTTI and vtables
 - [ ] Everything unchecked in Rungs 1 to 3a
+
+### Rung 3c: Large C++17 with CPU dispatch, vendored asm, and optional CUDA (`opencv4`)
+
+Staged: CPU-only minimal (`core`, `imgproc`, `imgcodecs`; no `dnn`, CUDA, Python, FFmpeg, GStreamer, IPP),
+then `dnn` (protobuf, flatbuffers), then the CUDA contrib modules (`cudaarithm`, `cudafilters`, NPP).
+
+- [ ] CPU-dispatch translation units: per-TU `-mavx2`/`-mavx512*`/`-march=armv8.x+sve` flags (the cache
+      digest isolates them, but codegen for vector types is missing)
+- [ ] SIMD vector IR and `<arm_neon.h>`/`<arm_sve.h>`/`<immintrin.h>` builtins for OpenCV universal intrinsics
+- [ ] Heavy templates (`cv::Mat_<T>`, `cv::Vec<T, n>`, `parallel_for_`), RTTI, vtables, exceptions
+- [ ] GNU assembler for vendored libjpeg-turbo / libpng NEON `.S`
+- [ ] Precompiled-header flags accepted (`-include`/`-Winvalid-pch`) or skipped
+- [ ] `--version-script` on the produced `.so`
+- [ ] Templated `.cu` plus NPP/cuBLAS linking for the CUDA modules
+- [ ] Everything unchecked in Rungs 1 to 3b
 
 ### Rung 4: C++20, `pybind11`, multi-gigabyte DSOs (`python3Packages.torch`)
 
