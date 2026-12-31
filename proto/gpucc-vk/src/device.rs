@@ -1,8 +1,11 @@
 //! Vulkan 1.4 Physical Device Enumeration & Feature Matrix Probe (`gpucc-vk probe`).
+//!
+//! Enforces `VK_API_VERSION_1_4` as the strict minimum for both the Vulkan loader/instance and
+//! physical devices (`PhysicalStorageBuffer64` + `synchronization2` + `maintenance4` + `maintenance5`).
 
 use crate::ffi::*;
 use crate::spirv_emit::PushConstantsBda;
-use std::ffi::{CStr, CString};
+use std::ffi::CStr;
 use std::ptr;
 use std::sync::Arc;
 
@@ -64,7 +67,7 @@ pub struct PhysicalDeviceProbe {
     pub subgroup_size: u32,
     pub subgroup_supported_stages: u32,
     pub subgroup_supported_operations: u32,
-    // Core & Vulkan 1.2 BDA / MemoryModel / Int64 / Layout features
+    // Core & Vulkan 1.2 / 1.3 / 1.4 features
     pub shader_int64: bool,
     pub shader_int16: bool,
     pub shader_int8: bool,
@@ -77,6 +80,9 @@ pub struct PhysicalDeviceProbe {
     pub storage_buffer_8bit_access: bool,
     pub scalar_block_layout: bool,
     pub timeline_semaphore: bool,
+    pub synchronization2: bool,
+    pub maintenance4: bool,
+    pub maintenance5: bool,
     // Queue & Unified Memory topology
     pub compute_queue_family: Option<u32>,
     pub has_unified_device_local_host_visible: bool,
@@ -117,12 +123,16 @@ impl PhysicalDeviceProbe {
             .collect()
     }
 
-    /// SPIR-V 1.6 `PhysicalStorageBuffer64` + `PushConstant` compute requires Vulkan 1.3+.
+    /// SPIR-V 1.6 `PhysicalStorageBuffer64` + `PushConstant` + `maintenance5` + `synchronization2`
+    /// compute requires Vulkan 1.4+.
     pub fn supports_gpucc_bda_compute(&self) -> bool {
-        self.api_version >= VK_API_VERSION_1_3
+        self.api_version >= VK_API_VERSION_1_4
             && self.compute_queue_family.is_some()
             && self.shader_int64
             && self.buffer_device_address
+            && self.synchronization2
+            && self.maintenance4
+            && self.maintenance5
             && self.max_push_constants_size >= (std::mem::size_of::<PushConstantsBda>() as u32)
     }
 
@@ -135,7 +145,7 @@ impl PhysicalDeviceProbe {
     }
 }
 
-/// Reference-counted Vulkan instance & loader handle.
+/// Reference-counted Vulkan 1.4 instance & loader handle.
 /// Drop order invariant: `instance` is destroyed in `Drop` BEFORE `loader` drops (`dlclose`).
 pub struct VulkanInstance {
     pub instance_api_version: u32,
@@ -147,26 +157,31 @@ pub struct VulkanInstance {
 impl VulkanInstance {
     pub fn new() -> Result<Arc<Self>, String> {
         let loader = VulkanLoader::load()?;
-        let mut instance_api = VK_API_VERSION_1_2;
-        if let Some(enum_ver) = loader.enumerate_instance_version {
-            let mut queried = 0u32;
-            let rc = unsafe { enum_ver(&mut queried) };
-            if rc == VK_SUCCESS && queried >= VK_API_VERSION_1_2 {
-                instance_api = queried;
-            }
+        let enum_ver = loader
+            .enumerate_instance_version
+            .ok_or_else(|| "Vulkan loader missing vkEnumerateInstanceVersion (Vulkan 1.4 required)".to_string())?;
+        let mut instance_api = 0u32;
+        let rc = unsafe { enum_ver(&mut instance_api) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkEnumerateInstanceVersion failed with VkResult = {rc}"));
         }
-        let requested_api = instance_api.min(VK_API_VERSION_1_4);
+        if instance_api < VK_API_VERSION_1_4 {
+            return Err(format!(
+                "Vulkan loader supports Instance API {}.{}.{}, but gpucc-vk requires Vulkan >= 1.4",
+                vk_api_version_major(instance_api),
+                vk_api_version_minor(instance_api),
+                vk_api_version_patch(instance_api),
+            ));
+        }
 
-        let app_name = CString::new("gpucc-vk").unwrap();
-        let engine_name = CString::new("gpucc-v2-hal").unwrap();
         let app_info = VkApplicationInfo {
             sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
             pNext: ptr::null(),
-            pApplicationName: app_name.as_ptr(),
+            pApplicationName: c"gpucc-vk".as_ptr(),
             applicationVersion: vk_make_api_version(0, 0, 1, 0),
-            pEngineName: engine_name.as_ptr(),
+            pEngineName: c"gpucc-v2-hal".as_ptr(),
             engineVersion: vk_make_api_version(0, 0, 1, 0),
-            apiVersion: requested_api,
+            apiVersion: VK_API_VERSION_1_4,
         };
         let create_info = VkInstanceCreateInfo {
             sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -189,7 +204,7 @@ impl VulkanInstance {
             Ok(f) => f,
             Err(e) => {
                 if let Ok(destroy) = unsafe {
-                    loader.load_instance_fn::<PFN_vkDestroyInstance>(instance, "vkDestroyInstance")
+                    loader.load_instance_fn::<PFN_vkDestroyInstance>(instance, c"vkDestroyInstance")
                 } {
                     unsafe { destroy(instance, ptr::null()) };
                 }
@@ -225,11 +240,11 @@ impl VulkanInstance {
         }
         handles.truncate(count as usize);
 
-        let mut probes = Vec::with_capacity(handles.len());
-        for (index, &pdev) in handles.iter().enumerate() {
-            probes.push(self.probe_single_device(index, pdev));
-        }
-        Ok(probes)
+        Ok(handles
+            .iter()
+            .enumerate()
+            .map(|(index, &pdev)| self.probe_single_device(index, pdev))
+            .collect())
     }
 
     fn probe_single_device(&self, index: usize, pdev: VkPhysicalDevice) -> PhysicalDeviceProbe {
@@ -242,7 +257,15 @@ impl VulkanInstance {
             props2.pNext = (&mut subgroup_props as *mut VkPhysicalDeviceSubgroupProperties).cast();
             (self.fns.get_physical_device_properties2)(pdev, &mut props2);
 
-            let mut vk12_feats = VkPhysicalDeviceVulkan12Features::default();
+            let mut vk14_feats = VkPhysicalDeviceVulkan14Features::default();
+            let mut vk13_feats = VkPhysicalDeviceVulkan13Features {
+                pNext: (&mut vk14_feats as *mut VkPhysicalDeviceVulkan14Features).cast(),
+                ..VkPhysicalDeviceVulkan13Features::default()
+            };
+            let mut vk12_feats = VkPhysicalDeviceVulkan12Features {
+                pNext: (&mut vk13_feats as *mut VkPhysicalDeviceVulkan13Features).cast(),
+                ..VkPhysicalDeviceVulkan12Features::default()
+            };
             let mut feats2: VkPhysicalDeviceFeatures2 = std::mem::zeroed();
             feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
             feats2.pNext = (&mut vk12_feats as *mut VkPhysicalDeviceVulkan12Features).cast();
@@ -254,19 +277,7 @@ impl VulkanInstance {
                 &mut qf_count,
                 ptr::null_mut(),
             );
-            let mut qfs = vec![
-                VkQueueFamilyProperties {
-                    queueFlags: 0,
-                    queueCount: 0,
-                    timestampValidBits: 0,
-                    minImageTransferGranularity: VkExtent3D {
-                        width: 0,
-                        height: 0,
-                        depth: 0,
-                    },
-                };
-                qf_count as usize
-            ];
+            let mut qfs = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); qf_count as usize];
             if qf_count > 0 {
                 (self.fns.get_physical_device_queue_family_properties)(
                     pdev,
@@ -352,6 +363,9 @@ impl VulkanInstance {
                 storage_buffer_8bit_access: vk12_feats.storageBuffer8BitAccess == VK_TRUE,
                 scalar_block_layout: vk12_feats.scalarBlockLayout == VK_TRUE,
                 timeline_semaphore: vk12_feats.timelineSemaphore == VK_TRUE,
+                synchronization2: vk13_feats.synchronization2 == VK_TRUE,
+                maintenance4: vk13_feats.maintenance4 == VK_TRUE,
+                maintenance5: vk14_feats.maintenance5 == VK_TRUE,
                 compute_queue_family,
                 has_unified_device_local_host_visible: has_unified,
                 has_coherent_cached_unified_memory: has_cached_unified,
@@ -373,7 +387,7 @@ impl Drop for VulkanInstance {
     }
 }
 
-/// Format a CLI summary table of all probed Vulkan ICDs.
+/// Format a CLI summary table of all probed Vulkan 1.4 ICDs.
 pub fn format_probe_report(inst: &VulkanInstance, devices: &[PhysicalDeviceProbe]) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -409,12 +423,12 @@ pub fn format_probe_report(inst: &VulkanInstance, devices: &[PhysicalDeviceProbe
             d.subgroup_ops_list().join(", ")
         ));
         out.push_str(&format!(
-            "  Vulkan 1.2+ Features  : bufferDeviceAddress={} | vulkanMemoryModel={} (deviceScope={}) | scalarBlockLayout={} | storagePushConstant8={}\n",
+            "  Vulkan 1.4 Core Feats : bufferDeviceAddress={} | sync2={} | maint4={} | maint5={} | vulkanMemoryModel={}\n",
             d.buffer_device_address,
+            d.synchronization2,
+            d.maintenance4,
+            d.maintenance5,
             d.vulkan_memory_model,
-            d.vulkan_memory_model_device_scope,
-            d.scalar_block_layout,
-            d.storage_push_constant8,
         ));
         out.push_str(&format!(
             "  64-Bit Capabilities   : shaderInt64={} | shaderBufferInt64Atomics={} | shaderSharedInt64Atomics={} | timelineSemaphore={}\n",

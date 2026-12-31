@@ -1,7 +1,8 @@
-//! `gpucc-vk` — Portable Vulkan 1.4 Compute HAL + Direct Binary SPIR-V 1.6 Emitter Prototype.
+//! `gpucc-vk` — Zero-Dependency Vulkan 1.4 Core Compute HAL + Direct Binary SPIR-V 1.6 Emitter.
 //!
-//! Validates RFC-0001 §2.2–2.3 and §3.1/§3.4 on live Vulkan 1.4 ICDs (NVIDIA GB10 Blackwell GPU
-//! and Mesa `lavapipe` CPU Vulkan) with zero external crate dependencies (`std` + runtime `dlopen`).
+//! Requires Vulkan 1.4 (`maintenance5` inline shader modules + `synchronization2` `vkCmdPipelineBarrier2`
+//! + `PhysicalStorageBuffer64` + `PushConstant`) and accelerates all four core algebraic compiler/linker
+//! monoids (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) over zero-copy `UnifiedBuffer<T>`.
 
 pub mod device;
 pub mod engine;
@@ -10,5 +11,6 @@ pub mod monoid;
 pub mod spirv_emit;
 
 pub use engine::{
-    BdaBuffer, BdaPod, BufferMemoryRole, ScanMonoid, UnifiedBuffer, VulkanComputeEngine,
+    BdaBuffer, BdaPod, BufferMemoryRole, GpuMonoid, ScanMonoid, UnifiedBuffer, VulkanComputeEngine,
 };
+pub use monoid::{AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64};

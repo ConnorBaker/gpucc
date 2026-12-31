@@ -1,10 +1,15 @@
-//! Shared `#[repr(C)]` Algebraic Compiler Monoids, C++20 Splice + Raw-String Pipeline,
-//! & Pure-Rust CPU Reference Scans (RFC-0001 §3.1 & §3.4).
+//! Shared `#[repr(C)]` Algebraic Compiler/Linker Monoids, C++20 Splice + Raw-String Pipeline,
+//! & Pure-Rust CPU Reference Scans (RFC-0001 §3.1, §3.2, & §3.4).
 //!
-//! Both monoids are strictly associative, non-commutative, and bitwise-identical between CPU reference
-//! execution and `PhysicalStorageBuffer64` SPIR-V 1.6 compute kernels.
+//! Algebraic Associativity Domains & CPU/SPIR-V 1.6 Bit-Exactness:
+//!   - `LexEndo16`, `AffineAlign`, and `PolyHashEndo64` are unconditionally associative over all
+//!     bit-valid `u32`/`u64` states (including modular $2^{64}$ wraparound).
+//!   - `BicyclicDyck` is strictly associative over the non-overflowing delimiter domain
+//!     $\sum \text{closes} \le \text{u32::MAX} \land \sum \text{opens} \le \text{u32::MAX}$
+//!     (which holds unconditionally for every single-delimiter token stream of length $N \le \text{u32::MAX}$),
+//!     and matches SPIR-V `GLSL.std.450` `UMin` + `OpIAdd` + `OpISub` bit-for-bit.
 
-/// Associative (not necessarily commutative!) monoid trait shared with Vulkan compute kernels.
+/// Associative (not necessarily commutative!) monoid trait shared with Vulkan 1.4 compute kernels.
 pub trait Monoid: Copy + Clone + PartialEq + Eq + core::fmt::Debug + Send + Sync + 'static {
     const IDENTITY: Self;
     /// Diagram-order composition `self ⊗ rhs` (`self` applied first, then `rhs`).
@@ -35,7 +40,7 @@ pub fn cpu_exclusive_scan<M: Monoid>(input: &[M]) -> (Vec<M>, M) {
 
 // ============================================================================
 // Kernel 1 Monoid: `LexEndo16` — 16-State C++20/C23/CUDA Lexical DFA Monoid
-// (RFC-0001 §3.1: End(Q_16) packed into 16 * 4-bit nibbles = u64)
+// (RFC-0001 §3.1: End(Q_16) packed into 16 * 4-bit nibbles = u64, 8 bytes)
 // ============================================================================
 
 #[repr(C)]
@@ -96,7 +101,6 @@ impl LexEndo16 {
         let is_alpha = b.is_ascii_alphabetic() || b == b'_' || b == b'$';
         let is_alnum = is_alpha || is_digit;
 
-        // Default Code(0) transition on byte `b`
         let code_next = match b {
             b'u' => PREFIX_U,
             b'L' | b'U' => PREFIX_L_U_U8,
@@ -205,7 +209,6 @@ impl LexEndo16 {
                     b'\\' => STR_ESC,
                     _ => STR,
                 },
-                // Spliced `\<LF>` and `\<CRLF>` inside `"..."` remain inside `STR`!
                 STR_ESC => {
                     if b == b'\r' {
                         STR_ESC
@@ -218,7 +221,6 @@ impl LexEndo16 {
                     b'\\' => CHR_ESC,
                     _ => CHR,
                 },
-                // Spliced `\<LF>` and `\<CRLF>` inside `'...'` remain inside `CHR`!
                 CHR_ESC => {
                     if b == b'\r' {
                         CHR_ESC
@@ -283,7 +285,6 @@ impl EndoSegTree {
         }
     }
 
-    /// Evaluate $F_{[l, r)}(q_{\text{in}})$ in $O(\log M)$ time.
     fn eval_range(&self, mut l: usize, mut r: usize, q_in: u8) -> u8 {
         if l >= r {
             return q_in;
@@ -321,8 +322,6 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 
-/// Parse unspliced C++20 `R"delim(...)delim"` starting at `raw_quote_open` (`raw[raw_quote_open] == b'"'`).
-/// Returns physical index `raw_quote_close` of the closing `"` in `raw` if well-formed.
 fn find_raw_string_closer_unspliced(raw: &[u8], raw_quote_open: usize) -> Option<usize> {
     let mut lparen = raw_quote_open + 1;
     while lparen < raw.len() && raw[lparen] != b'(' {
@@ -335,7 +334,7 @@ fn find_raw_string_closer_unspliced(raw: &[u8], raw_quote_open: usize) -> Option
         return None;
     }
     let delim = &raw[(raw_quote_open + 1)..lparen];
-    let need_after_rparen = delim.len() + 1; // `delim` + `"`
+    let need_after_rparen = delim.len() + 1;
     let mut i = lparen + 1;
     while i + need_after_rparen < raw.len() {
         if raw[i] == b')'
@@ -350,8 +349,7 @@ fn find_raw_string_closer_unspliced(raw: &[u8], raw_quote_open: usize) -> Option
 }
 
 /// Execute ISO C++20 Phase-2 line-splice compaction + `LexEndo16` inclusive scan + Step A1.2 sparse
-/// raw-string `R"delim(...)delim"` causal jump & post-literal `ud-suffix` guard, returning the
-/// exact lexical state (`lex_state::*`) after every physical byte of `raw`.
+/// raw-string `R"delim(...)delim"` causal jump & post-literal `ud-suffix` guard.
 pub fn lex_cpp20_source_states_with<F>(raw: &[u8], mut scan_inclusive: F) -> Result<Vec<u8>, String>
 where
     F: FnMut(&[LexEndo16]) -> Result<Vec<LexEndo16>, String>,
@@ -360,7 +358,6 @@ where
         return Ok(Vec::new());
     }
 
-    // Step A1.0: Phase-2 `\` + `\n` / `\r\n` splice compaction with reversible index map
     let mut spliced = Vec::with_capacity(raw.len());
     let mut spliced_to_raw = Vec::with_capacity(raw.len());
     let mut raw_to_spliced = vec![usize::MAX; raw.len()];
@@ -393,18 +390,10 @@ where
         .map(|&b| LexEndo16::from_source_byte(b))
         .collect();
 
-    // Check if sparse Step A1.2 candidates exist:
-    //   1. `'R'` followed by `'"'` (potential raw-string opener)
-    //   2. `'"'` or `'\''` immediately followed by `[a-zA-Z_$]` (potential post-literal `ud-suffix`)
-    let mut has_candidates = false;
-    for k in 1..spliced.len() {
-        if (spliced[k - 1] == b'R' && spliced[k] == b'"')
+    let has_candidates = (1..spliced.len()).any(|k| {
+        (spliced[k - 1] == b'R' && spliced[k] == b'"')
             || ((spliced[k - 1] == b'"' || spliced[k - 1] == b'\'') && is_ident_start(spliced[k]))
-        {
-            has_candidates = true;
-            break;
-        }
-    }
+    });
 
     let mut raw_string_physical_spans: Vec<(usize, usize)> = Vec::new();
 
@@ -418,7 +407,6 @@ where
             let prev_b = spliced[k - 1];
             let cur_b = spliced[k];
 
-            // Event A: Post-literal `ud-suffix` (`"hello "R` or `'x'R` -> `IDENT`, never raw-string prefix!)
             if (prev_b == b'"' || prev_b == b'\'') && is_ident_start(cur_b) {
                 let state_before_quote = seg.eval_range(cur_pos, k - 1, cur_state);
                 let is_closing_quote = (prev_b == b'"' && state_before_quote == lex_state::STR)
@@ -434,7 +422,6 @@ where
                 }
             }
 
-            // Event B: Candidate raw-string opener `R"` at `k` (`spliced[k - 1] == b'R'`, `spliced[k] == b'"'`)
             if prev_b == b'R' && cur_b == b'"' {
                 let state_at_r = seg.eval_range(cur_pos, k, cur_state);
                 if state_at_r == lex_state::RAW_PREFIX_R {
@@ -449,11 +436,9 @@ where
                         }
                         endos[sp_close] = LexEndo16::constant(lex_state::CODE);
 
-                        // Also guard optional `ud-suffix` immediately following raw string `R"(...)"_ud`!
                         if sp_close + 1 < spliced.len() && is_ident_start(spliced[sp_close + 1]) {
-                            let patched = endos[sp_close + 1]
-                                .with_override(lex_state::CODE, lex_state::IDENT);
-                            endos[sp_close + 1] = patched;
+                            endos[sp_close + 1] =
+                                endos[sp_close + 1].with_override(lex_state::CODE, lex_state::IDENT);
                             cur_pos = sp_close + 2;
                             cur_state = lex_state::IDENT;
                             k = sp_close + 2;
@@ -470,15 +455,9 @@ where
         }
     }
 
-    // Execute the full associative `LexEndo16` prefix scan on the target engine (Vulkan GPU / CPU)
     let scanned = scan_inclusive(&endos)?;
-    let mut spliced_states = Vec::with_capacity(scanned.len());
-    for &e in &scanned {
-        spliced_states.push(e.eval(lex_state::CODE));
-    }
+    let spliced_states: Vec<u8> = scanned.iter().map(|e| e.eval(lex_state::CODE)).collect();
 
-    // Project states back to physical `raw` bytes (propagating active state across Phase-2 splices
-    // and restoring unspliced raw-string bodies per ISO C++20 `[lex.phases]` Phase-2 reversion).
     let mut physical_states = vec![lex_state::CODE; raw.len()];
     let mut active = lex_state::CODE;
     for r_idx in 0..raw.len() {
@@ -506,21 +485,19 @@ pub fn cpu_lex_cpp20_source_states(raw: &[u8]) -> Vec<u8> {
 
 // ============================================================================
 // Kernel 2 Monoid: `AffineAlign` — Closed-Form 3-Tuple Struct/Section Layout
-// (RFC-0001 §3.4.2: f_{p, a, s}(x) = align_up(x + p, a) + s)
+// (RFC-0001 §3.4.2: f_{p, a, s}(x) = align_up(x + p, a) + s, 16 bytes)
 // ============================================================================
 
 /// 16-byte aligned 3-tuple affine alignment monoid `(p: pre_pad, a: align, s: post_size)`.
-/// Fields are private to enforce the dyadic alignment invariant `a.is_power_of_two() && p < a`.
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct AffineAlign {
-    /// Pre-alignment phase residue `p in [0, a)`.
     p: u32,
-    /// Power-of-two alignment `a = 2^k` (`1, 2, 4, 8, 16, 32, 64, 4096, ...`).
     a: u32,
-    /// Post-alignment byte advance `s`.
     s: u64,
 }
+
+const _: () = assert!(std::mem::size_of::<AffineAlign>() == 16);
 
 pub type AffineLayoutMonoid = AffineAlign;
 
@@ -533,7 +510,6 @@ pub const fn align_up_u64(x: u64, a: u64) -> u64 {
 }
 
 impl AffineAlign {
-    /// Validated constructor enforcing `align.is_power_of_two()` and `pre_pad < align`.
     #[inline(always)]
     pub const fn new(pre_pad: u32, align: u32, post_size: u64) -> Self {
         assert!(
@@ -551,7 +527,6 @@ impl AffineAlign {
         }
     }
 
-    /// Fallible constructor returning `None` if `!align.is_power_of_two() || pre_pad >= align`.
     #[inline(always)]
     pub const fn try_new(pre_pad: u32, align: u32, post_size: u64) -> Option<Self> {
         if align.is_power_of_two() && pre_pad < align {
@@ -565,7 +540,6 @@ impl AffineAlign {
         }
     }
 
-    /// Embed a single struct field or ELF section with power-of-two `align` and byte `size`.
     #[inline(always)]
     pub const fn field(align: u32, size: u64) -> Self {
         Self::new(0, align, size)
@@ -586,21 +560,18 @@ impl AffineAlign {
         self.s
     }
 
-    /// Evaluate the affine advance function `f_{p, a, s}(x) = align_up(x + p, a) + s` (wrapping mod 2^64).
     #[inline(always)]
     pub const fn apply(self, x: u64) -> u64 {
         align_up_u64(x.wrapping_add(self.p as u64), self.a as u64).wrapping_add(self.s)
     }
 
-    /// Given exclusive prefix `prefix_before` from starting offset `0`, compute exact field offset.
     #[inline(always)]
     pub const fn offset_after_prefix(prefix_before: Self, field_align: u32) -> u64 {
         assert!(
             field_align.is_power_of_two(),
             "field_align must be a power of two"
         );
-        let end_before = prefix_before.apply(0);
-        align_up_u64(end_before, field_align as u64)
+        align_up_u64(prefix_before.apply(0), field_align as u64)
     }
 }
 
@@ -626,6 +597,217 @@ impl Monoid for AffineAlign {
                 a: rhs.a,
                 s: (big_p & !a2_m1).wrapping_add(rhs.s),
             }
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 3 Monoid: `BicyclicDyck` — Associative Delimiter & `#if..#endif` Nesting
+// `(a, b) * (c, d) = (a + c - min(b, c), d + b - min(b, c))` (8 bytes)
+// ============================================================================
+
+/// 8-byte aligned associative bicyclic monoid `(closes, opens)` for Pass 2 delimiter nesting
+/// depth (`(`, `{`, `[` vs `)`, `}`, `]`) and preprocessor `#if...#endif` tree scans.
+///
+/// # Algebraic Associativity Domain
+/// Over $\mathbb{N} \times \mathbb{N}$, `(a, b) * (c, d) = (a + c - min(b, c), d + b - min(b, c))` is
+/// the free bicyclic monoid. In 32-bit hardware registers, `BicyclicDyck::combine` is strictly
+/// associative over the domain $\sum \text{closes} \le \text{u32::MAX} \land \sum \text{opens} \le \text{u32::MAX}$,
+/// which holds unconditionally for every single-delimiter token stream of length $N \le \text{u32::MAX}$
+/// (the `n: u32` scan bound). Because `UMin` on `{0..=u32::MAX}` is not a congruence mod $2^{32}$
+/// (and saturating `u32` arithmetic is likewise non-associative at `u32::MAX`), wrapping `u32`
+/// addition/subtraction is used solely for panic-free bit-exact parity with SPIR-V `UMin` + `OpIAdd` + `OpISub`.
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct BicyclicDyck {
+    /// Unmatched closing delimiters facing left (`a`).
+    pub closes: u32,
+    /// Unmatched opening delimiters facing right (`b`).
+    pub opens: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<BicyclicDyck>() == 8);
+const _: () = assert!(std::mem::align_of::<BicyclicDyck>() == 8);
+
+impl BicyclicDyck {
+    pub const NEUTRAL: Self = Self {
+        closes: 0,
+        opens: 0,
+    };
+    pub const OPEN: Self = Self {
+        closes: 0,
+        opens: 1,
+    };
+    pub const CLOSE: Self = Self {
+        closes: 1,
+        opens: 0,
+    };
+
+    #[inline(always)]
+    pub const fn new(closes: u32, opens: u32) -> Self {
+        Self { closes, opens }
+    }
+
+    /// Map an ASCII delimiter byte (`(`, `[`, `{` -> `OPEN`; `)`, `]`, `}` -> `CLOSE`) into the bicyclic monoid.
+    #[inline(always)]
+    pub const fn from_ascii_delimiter(b: u8) -> Self {
+        match b {
+            b'(' | b'[' | b'{' => Self::OPEN,
+            b')' | b']' | b'}' => Self::CLOSE,
+            _ => Self::NEUTRAL,
+        }
+    }
+
+    /// True iff all delimiters in the scanned span cancelled cleanly (`closes == 0 && opens == 0`).
+    #[inline(always)]
+    pub const fn is_balanced(self) -> bool {
+        self.closes == 0 && self.opens == 0
+    }
+
+    /// Return valid nesting depth `Some(opens)` if no unmatched close has occurred (`closes == 0`),
+    /// or `None` if an unmatched closing delimiter underflowed the prefix.
+    #[inline(always)]
+    pub const fn net_depth(self) -> Option<u32> {
+        if self.closes == 0 {
+            Some(self.opens)
+        } else {
+            None
+        }
+    }
+}
+
+impl Monoid for BicyclicDyck {
+    const IDENTITY: Self = Self {
+        closes: 0,
+        opens: 0,
+    };
+
+    #[inline(always)]
+    fn combine(self, rhs: Self) -> Self {
+        let matched = if self.opens < rhs.closes {
+            self.opens
+        } else {
+            rhs.closes
+        };
+        Self {
+            closes: self.closes.wrapping_add(rhs.closes).wrapping_sub(matched),
+            opens: rhs.opens.wrapping_add(self.opens).wrapping_sub(matched),
+        }
+    }
+}
+
+// ============================================================================
+// Kernel 4 Monoid: `PolyHashEndo64` — Modular Polynomial Rolling Hash Endomorphism
+// `(m1, h1) * (m2, h2) = (m1 * m2 mod 2^64, (h1 * m2 + h2) mod 2^64)` (16 bytes)
+// ============================================================================
+
+/// 16-byte aligned associative affine rolling-hash endomorphism $x \mapsto \text{mul} \cdot x + \text{hash} \pmod{2^{64}}$.
+///
+/// Strictly associative over $\mathbb{Z}_{2^{64}}$ for ALL `(mul, hash)` pairs, enabling parallel
+/// prefix scans over translation units and ELF `SHF_STRINGS` tables with $O(1)$ substring queries.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PolyHashEndo64 {
+    pub mul: u64,
+    pub hash: u64,
+}
+
+const _: () = assert!(std::mem::size_of::<PolyHashEndo64>() == 16);
+const _: () = assert!(std::mem::align_of::<PolyHashEndo64>() == 16);
+
+/// Compute the multiplicative inverse of `x` in $\mathbb{Z}_{2^{64}}^\times$ via 5 Newton-Raphson
+/// steps, returning `None` if `x` is even (`(x & 1) == 0`, not an invertible unit mod $2^{64}$).
+#[inline(always)]
+pub const fn invert_odd_u64(x: u64) -> Option<u64> {
+    if (x & 1) == 0 {
+        return None;
+    }
+    // x^-1 == x (mod 8) gives 3 exact bits for every odd x; 5 Newton steps 3 -> 6 -> 12 -> 24 -> 48 -> 64 bits.
+    let mut inv = x;
+    inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
+    inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
+    inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
+    inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
+    inv = inv.wrapping_mul(2u64.wrapping_sub(x.wrapping_mul(inv)));
+    Some(inv)
+}
+
+impl PolyHashEndo64 {
+    /// Odd 64-bit golden-ratio multiplier (invertible unit in $\mathbb{Z}_{2^{64}}^\times$).
+    pub const DEFAULT_BASE: u64 = 0x9E37_79B9_7F4A_7C15;
+
+    #[inline(always)]
+    pub const fn new(mul: u64, hash: u64) -> Self {
+        Self { mul, hash }
+    }
+
+    /// Map a 64-bit token `x` to `(base, x)` (`acc -> acc * base + x mod 2^64`).
+    #[inline(always)]
+    pub const fn from_token_with_base(base: u64, token: u64) -> Self {
+        Self {
+            mul: base,
+            hash: token,
+        }
+    }
+
+    /// Map a 64-bit token `x` using `DEFAULT_BASE`.
+    #[inline(always)]
+    pub const fn from_token(token: u64) -> Self {
+        Self::from_token_with_base(Self::DEFAULT_BASE, token)
+    }
+
+    /// Map a single byte `b` to `(DEFAULT_BASE, (b as u64) + 1)` (1-biased so `"\0"` != `"\0\0"`).
+    #[inline(always)]
+    pub const fn from_byte(b: u8) -> Self {
+        Self::from_token((b as u64) + 1)
+    }
+
+    /// Evaluate the affine rolling-hash endomorphism `acc * self.mul + self.hash (mod 2^64)`.
+    #[inline(always)]
+    pub const fn apply(self, acc: u64) -> u64 {
+        acc.wrapping_mul(self.mul).wrapping_add(self.hash)
+    }
+
+    /// Recover the exact subrange monoid composition `in[l] ⊗ ... ⊗ in[r - 1]` in $O(1)$ time
+    /// from prefix values `prefix_l = in[0..l]` and `prefix_r = in[0..r]` (requires odd `prefix_l.mul`).
+    ///
+    /// Equivalently computes `(BASE^(r - l), H[r] - H[l] * BASE^(r - l))` mod $2^{64}$ with zero tables!
+    #[inline(always)]
+    pub const fn slice_from_prefixes(prefix_l: Self, prefix_r: Self) -> Option<Self> {
+        let Some(inv_ml) = invert_odd_u64(prefix_l.mul) else {
+            return None;
+        };
+        let mul_sub = prefix_r.mul.wrapping_mul(inv_ml);
+        let hash_sub = prefix_r
+            .hash
+            .wrapping_sub(prefix_l.hash.wrapping_mul(mul_sub));
+        Some(Self {
+            mul: mul_sub,
+            hash: hash_sub,
+        })
+    }
+
+    /// Query the exact subrange composition `in[l] ⊗ ... ⊗ in[r - 1]` in $O(1)$ time from a
+    /// `(N + 1)`-element prefix slice (`prefixes[0] == IDENTITY`, `prefixes[k] = in[0..k]`).
+    ///
+    /// Returns `None` if `l > r`, `r >= prefixes.len()`, or `prefixes[l].mul` is even.
+    #[inline(always)]
+    pub const fn slice_range(prefixes: &[Self], l: usize, r: usize) -> Option<Self> {
+        if l > r || r >= prefixes.len() {
+            return None;
+        }
+        Self::slice_from_prefixes(prefixes[l], prefixes[r])
+    }
+}
+
+impl Monoid for PolyHashEndo64 {
+    const IDENTITY: Self = Self { mul: 1, hash: 0 };
+
+    #[inline(always)]
+    fn combine(self, rhs: Self) -> Self {
+        Self {
+            mul: self.mul.wrapping_mul(rhs.mul),
+            hash: self.hash.wrapping_mul(rhs.mul).wrapping_add(rhs.hash),
         }
     }
 }

@@ -1,5 +1,12 @@
-//! Minimal zero-dependency `dlopen`/`dlsym` FFI bindings for Vulkan 1.3 / 1.4 Compute.
-//! All `#[repr(C)]` struct layouts and enum values are transcribed directly from `vulkan_core.h` (1.4.363.0).
+//! Minimal zero-dependency `dlopen`/`dlsym` FFI bindings for Vulkan 1.4 Core Compute.
+//! All `#[repr(C)]` struct layouts and enum values match `vulkan_core.h` (1.4.363.0) on 64-bit targets.
+//!
+//! Vulkan 1.4 simplifications:
+//!   - Strict `VK_API_VERSION_1_4` floor (no 1.2 / 1.3 fallback paths).
+//!   - Core `maintenance5` inline `VkShaderModuleCreateInfo` in `VkPipelineShaderStageCreateInfo::pNext`
+//!     (`vkCreateShaderModule` / `vkDestroyShaderModule` completely eliminated).
+//!   - Core `synchronization2` (`vkCmdPipelineBarrier2` + `VkDependencyInfo` + `VkMemoryBarrier2`,
+//!     eliminating legacy `vkCmdPipelineBarrier` and 32-bit stage/access masks).
 
 #![allow(non_camel_case_types, non_snake_case, dead_code)]
 
@@ -20,12 +27,15 @@ unsafe extern "C" {
 
 const RTLD_NOW: c_int = 2;
 
-// Basic Vulkan scalar & handle types (64-bit ABI)
+// Basic Vulkan scalar & 64-bit dispatchable/non-dispatchable handle types
 pub type VkFlags = u32;
+pub type VkFlags64 = u64;
 pub type VkBool32 = u32;
 pub type VkDeviceSize = u64;
 pub type VkDeviceAddress = u64;
 pub type VkSampleCountFlags = VkFlags;
+pub type VkPipelineStageFlags2 = VkFlags64;
+pub type VkAccessFlags2 = VkFlags64;
 
 pub type VkInstance = u64;
 pub type VkPhysicalDevice = u64;
@@ -61,8 +71,6 @@ pub const fn vk_make_api_version(variant: u32, major: u32, minor: u32, patch: u3
     (variant << 29) | (major << 22) | (minor << 12) | patch
 }
 
-pub const VK_API_VERSION_1_2: u32 = vk_make_api_version(0, 1, 2, 0);
-pub const VK_API_VERSION_1_3: u32 = vk_make_api_version(0, 1, 3, 0);
 pub const VK_API_VERSION_1_4: u32 = vk_make_api_version(0, 1, 4, 0);
 
 #[inline]
@@ -78,7 +86,7 @@ pub const fn vk_api_version_patch(v: u32) -> u32 {
     v & 0xFFF
 }
 
-// VkStructureType constants
+// VkStructureType constants (Vulkan 1.4 core)
 pub const VK_STRUCTURE_TYPE_APPLICATION_INFO: u32 = 0;
 pub const VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO: u32 = 1;
 pub const VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO: u32 = 2;
@@ -94,13 +102,16 @@ pub const VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO: u32 = 30;
 pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
-pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: u32 = 51;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: u32 = 53;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: u32 = 55;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
 pub const VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: u32 = 1_000_060_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES: u32 = 1_000_094_000;
 pub const VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO: u32 = 1_000_244_001;
+pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER_2: u32 = 1_000_314_000;
+pub const VK_STRUCTURE_TYPE_DEPENDENCY_INFO: u32 = 1_000_314_003;
 
 // VkPhysicalDeviceType
 pub const VK_PHYSICAL_DEVICE_TYPE_OTHER: u32 = 0;
@@ -122,14 +133,12 @@ pub const VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV: u32 = 0x0000_0100;
 pub const VK_SUBGROUP_FEATURE_ROTATE_BIT: u32 = 0x0000_0200;
 pub const VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT: u32 = 0x0000_0400;
 
-// Queue / Memory / Buffer / Stage / Access flags
+// Queue / Memory / Buffer / Command flags
 pub const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
-
 pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
 pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
 pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
 pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
-
 pub const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
 
 pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
@@ -141,18 +150,17 @@ pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 pub const VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: u32 = 0x0000_0002;
 pub const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
 pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
-
 pub const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x0000_0002;
 pub const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 pub const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x0000_0001;
 
-pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
-pub const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x0000_4000;
-
-pub const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0000_0020;
-pub const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0000_0040;
-pub const VK_ACCESS_HOST_READ_BIT: u32 = 0x0000_2000;
-pub const VK_ACCESS_HOST_WRITE_BIT: u32 = 0x0000_4000;
+// Vulkan 1.4 Core synchronization2 64-bit stage & access flags
+pub const VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT: VkPipelineStageFlags2 = 0x0000_0800;
+pub const VK_PIPELINE_STAGE_2_HOST_BIT: VkPipelineStageFlags2 = 0x0000_4000;
+pub const VK_ACCESS_2_SHADER_READ_BIT: VkAccessFlags2 = 0x0000_0020;
+pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkAccessFlags2 = 0x0000_0040;
+pub const VK_ACCESS_2_HOST_READ_BIT: VkAccessFlags2 = 0x0000_2000;
+pub const VK_ACCESS_2_HOST_WRITE_BIT: VkAccessFlags2 = 0x0000_4000;
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -463,13 +471,84 @@ pub struct VkPhysicalDeviceVulkan12Features {
     pub subgroupBroadcastDynamicId: VkBool32,
 }
 
-impl Default for VkPhysicalDeviceVulkan12Features {
-    fn default() -> Self {
-        let mut s: Self = unsafe { std::mem::zeroed() };
-        s.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-        s
-    }
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct VkPhysicalDeviceVulkan13Features {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub robustImageAccess: VkBool32,
+    pub inlineUniformBlock: VkBool32,
+    pub descriptorBindingInlineUniformBlockUpdateAfterBind: VkBool32,
+    pub pipelineCreationCacheControl: VkBool32,
+    pub privateData: VkBool32,
+    pub shaderDemoteToHelperInvocation: VkBool32,
+    pub shaderTerminateInvocation: VkBool32,
+    pub subgroupSizeControl: VkBool32,
+    pub computeFullSubgroups: VkBool32,
+    pub synchronization2: VkBool32,
+    pub textureCompressionASTC_HDR: VkBool32,
+    pub shaderZeroInitializeWorkgroupMemory: VkBool32,
+    pub dynamicRendering: VkBool32,
+    pub shaderIntegerDotProduct: VkBool32,
+    pub maintenance4: VkBool32,
 }
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct VkPhysicalDeviceVulkan14Features {
+    pub sType: u32,
+    pub pNext: *mut c_void,
+    pub globalPriorityQuery: VkBool32,
+    pub shaderSubgroupRotate: VkBool32,
+    pub shaderSubgroupRotateClustered: VkBool32,
+    pub shaderFloatControls2: VkBool32,
+    pub shaderExpectAssume: VkBool32,
+    pub rectangularLines: VkBool32,
+    pub bresenhamLines: VkBool32,
+    pub smoothLines: VkBool32,
+    pub stippledRectangularLines: VkBool32,
+    pub stippledBresenhamLines: VkBool32,
+    pub stippledSmoothLines: VkBool32,
+    pub vertexAttributeInstanceRateDivisor: VkBool32,
+    pub vertexAttributeInstanceRateZeroDivisor: VkBool32,
+    pub indexTypeUint8: VkBool32,
+    pub dynamicRenderingLocalRead: VkBool32,
+    pub maintenance5: VkBool32,
+    pub maintenance6: VkBool32,
+    pub pipelineProtectedAccess: VkBool32,
+    pub pipelineRobustness: VkBool32,
+    pub hostImageCopy: VkBool32,
+    pub pushDescriptor: VkBool32,
+}
+
+macro_rules! impl_vk_stype_default {
+    ($ty:ty, $stype:expr, $expected_size:expr) => {
+        const _: () = assert!(std::mem::size_of::<$ty>() == $expected_size);
+        impl Default for $ty {
+            fn default() -> Self {
+                let mut s: Self = unsafe { std::mem::zeroed() };
+                s.sType = $stype;
+                s
+            }
+        }
+    };
+}
+
+impl_vk_stype_default!(
+    VkPhysicalDeviceVulkan12Features,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+    208
+);
+impl_vk_stype_default!(
+    VkPhysicalDeviceVulkan13Features,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+    80
+);
+impl_vk_stype_default!(
+    VkPhysicalDeviceVulkan14Features,
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES,
+    104
+);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -576,6 +655,7 @@ pub struct VkBufferDeviceAddressInfo {
     pub buffer: VkBuffer,
 }
 
+/// Inline shader payload chained directly into `VkPipelineShaderStageCreateInfo::pNext` (Vulkan 1.4 `maintenance5`).
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct VkShaderModuleCreateInfo {
@@ -660,12 +740,31 @@ pub struct VkCommandBufferBeginInfo {
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct VkMemoryBarrier {
+pub struct VkMemoryBarrier2 {
     pub sType: u32,
     pub pNext: *const c_void,
-    pub srcAccessMask: VkFlags,
-    pub dstAccessMask: VkFlags,
+    pub srcStageMask: VkPipelineStageFlags2,
+    pub srcAccessMask: VkAccessFlags2,
+    pub dstStageMask: VkPipelineStageFlags2,
+    pub dstAccessMask: VkAccessFlags2,
 }
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct VkDependencyInfo {
+    pub sType: u32,
+    pub pNext: *const c_void,
+    pub dependencyFlags: VkFlags,
+    pub memoryBarrierCount: u32,
+    pub pMemoryBarriers: *const VkMemoryBarrier2,
+    pub bufferMemoryBarrierCount: u32,
+    pub pBufferMemoryBarriers: *const c_void,
+    pub imageMemoryBarrierCount: u32,
+    pub pImageMemoryBarriers: *const c_void,
+}
+
+const _: () = assert!(std::mem::size_of::<VkMemoryBarrier2>() == 48);
+const _: () = assert!(std::mem::size_of::<VkDependencyInfo>() == 64);
 
 #[repr(C)]
 #[derive(Copy, Clone)]
@@ -689,204 +788,103 @@ pub struct VkFenceCreateInfo {
     pub flags: VkFlags,
 }
 
-// Function pointer typedefs
+// Global, instance, & device function pointer typedefs
 pub type PFN_vkVoidFunction = Option<unsafe extern "C" fn()>;
 pub type PFN_vkGetInstanceProcAddr =
-    unsafe extern "C" fn(instance: VkInstance, pName: *const c_char) -> PFN_vkVoidFunction;
+    unsafe extern "C" fn(VkInstance, *const c_char) -> PFN_vkVoidFunction;
 pub type PFN_vkGetDeviceProcAddr =
-    unsafe extern "C" fn(device: VkDevice, pName: *const c_char) -> PFN_vkVoidFunction;
-
-pub type PFN_vkEnumerateInstanceVersion = unsafe extern "C" fn(pApiVersion: *mut u32) -> i32;
-pub type PFN_vkCreateInstance = unsafe extern "C" fn(
-    pCreateInfo: *const VkInstanceCreateInfo,
-    pAllocator: *const c_void,
-    pInstance: *mut VkInstance,
-) -> i32;
-pub type PFN_vkDestroyInstance =
-    unsafe extern "C" fn(instance: VkInstance, pAllocator: *const c_void);
-pub type PFN_vkEnumeratePhysicalDevices = unsafe extern "C" fn(
-    instance: VkInstance,
-    pPhysicalDeviceCount: *mut u32,
-    pPhysicalDevices: *mut VkPhysicalDevice,
-) -> i32;
-pub type PFN_vkGetPhysicalDeviceProperties2 = unsafe extern "C" fn(
-    physicalDevice: VkPhysicalDevice,
-    pProperties: *mut VkPhysicalDeviceProperties2,
-);
-pub type PFN_vkGetPhysicalDeviceFeatures2 = unsafe extern "C" fn(
-    physicalDevice: VkPhysicalDevice,
-    pFeatures: *mut VkPhysicalDeviceFeatures2,
-);
-pub type PFN_vkGetPhysicalDeviceQueueFamilyProperties = unsafe extern "C" fn(
-    physicalDevice: VkPhysicalDevice,
-    pQueueFamilyPropertyCount: *mut u32,
-    pQueueFamilyProperties: *mut VkQueueFamilyProperties,
-);
-pub type PFN_vkGetPhysicalDeviceMemoryProperties = unsafe extern "C" fn(
-    physicalDevice: VkPhysicalDevice,
-    pMemoryProperties: *mut VkPhysicalDeviceMemoryProperties,
-);
+    unsafe extern "C" fn(VkDevice, *const c_char) -> PFN_vkVoidFunction;
+pub type PFN_vkEnumerateInstanceVersion = unsafe extern "C" fn(*mut u32) -> i32;
+pub type PFN_vkCreateInstance =
+    unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut VkInstance) -> i32;
+pub type PFN_vkDestroyInstance = unsafe extern "C" fn(VkInstance, *const c_void);
+pub type PFN_vkEnumeratePhysicalDevices =
+    unsafe extern "C" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
+pub type PFN_vkGetPhysicalDeviceProperties2 =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties2);
+pub type PFN_vkGetPhysicalDeviceFeatures2 =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
+pub type PFN_vkGetPhysicalDeviceQueueFamilyProperties =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
+pub type PFN_vkGetPhysicalDeviceMemoryProperties =
+    unsafe extern "C" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
 pub type PFN_vkCreateDevice = unsafe extern "C" fn(
-    physicalDevice: VkPhysicalDevice,
-    pCreateInfo: *const VkDeviceCreateInfo,
-    pAllocator: *const c_void,
-    pDevice: *mut VkDevice,
+    VkPhysicalDevice,
+    *const VkDeviceCreateInfo,
+    *const c_void,
+    *mut VkDevice,
 ) -> i32;
-
-// Device-level functions
-pub type PFN_vkDestroyDevice = unsafe extern "C" fn(device: VkDevice, pAllocator: *const c_void);
-pub type PFN_vkGetDeviceQueue = unsafe extern "C" fn(
-    device: VkDevice,
-    queueFamilyIndex: u32,
-    queueIndex: u32,
-    pQueue: *mut VkQueue,
-);
-pub type PFN_vkCreateBuffer = unsafe extern "C" fn(
-    device: VkDevice,
-    pCreateInfo: *const VkBufferCreateInfo,
-    pAllocator: *const c_void,
-    pBuffer: *mut VkBuffer,
-) -> i32;
-pub type PFN_vkDestroyBuffer =
-    unsafe extern "C" fn(device: VkDevice, buffer: VkBuffer, pAllocator: *const c_void);
-pub type PFN_vkGetBufferMemoryRequirements = unsafe extern "C" fn(
-    device: VkDevice,
-    buffer: VkBuffer,
-    pMemoryRequirements: *mut VkMemoryRequirements,
-);
+pub type PFN_vkDestroyDevice = unsafe extern "C" fn(VkDevice, *const c_void);
+pub type PFN_vkGetDeviceQueue = unsafe extern "C" fn(VkDevice, u32, u32, *mut VkQueue);
+pub type PFN_vkCreateBuffer =
+    unsafe extern "C" fn(VkDevice, *const VkBufferCreateInfo, *const c_void, *mut VkBuffer) -> i32;
+pub type PFN_vkDestroyBuffer = unsafe extern "C" fn(VkDevice, VkBuffer, *const c_void);
+pub type PFN_vkGetBufferMemoryRequirements =
+    unsafe extern "C" fn(VkDevice, VkBuffer, *mut VkMemoryRequirements);
 pub type PFN_vkAllocateMemory = unsafe extern "C" fn(
-    device: VkDevice,
-    pAllocateInfo: *const VkMemoryAllocateInfo,
-    pAllocator: *const c_void,
-    pMemory: *mut VkDeviceMemory,
+    VkDevice,
+    *const VkMemoryAllocateInfo,
+    *const c_void,
+    *mut VkDeviceMemory,
 ) -> i32;
-pub type PFN_vkFreeMemory =
-    unsafe extern "C" fn(device: VkDevice, memory: VkDeviceMemory, pAllocator: *const c_void);
-pub type PFN_vkBindBufferMemory = unsafe extern "C" fn(
-    device: VkDevice,
-    buffer: VkBuffer,
-    memory: VkDeviceMemory,
-    memoryOffset: VkDeviceSize,
-) -> i32;
+pub type PFN_vkFreeMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory, *const c_void);
+pub type PFN_vkBindBufferMemory =
+    unsafe extern "C" fn(VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) -> i32;
 pub type PFN_vkMapMemory = unsafe extern "C" fn(
-    device: VkDevice,
-    memory: VkDeviceMemory,
-    offset: VkDeviceSize,
-    size: VkDeviceSize,
-    flags: VkFlags,
-    ppData: *mut *mut c_void,
+    VkDevice,
+    VkDeviceMemory,
+    VkDeviceSize,
+    VkDeviceSize,
+    VkFlags,
+    *mut *mut c_void,
 ) -> i32;
-pub type PFN_vkUnmapMemory = unsafe extern "C" fn(device: VkDevice, memory: VkDeviceMemory);
-pub type PFN_vkGetBufferDeviceAddress = unsafe extern "C" fn(
-    device: VkDevice,
-    pInfo: *const VkBufferDeviceAddressInfo,
-) -> VkDeviceAddress;
-pub type PFN_vkCreateShaderModule = unsafe extern "C" fn(
-    device: VkDevice,
-    pCreateInfo: *const VkShaderModuleCreateInfo,
-    pAllocator: *const c_void,
-    pShaderModule: *mut VkShaderModule,
-) -> i32;
-pub type PFN_vkDestroyShaderModule = unsafe extern "C" fn(
-    device: VkDevice,
-    shaderModule: VkShaderModule,
-    pAllocator: *const c_void,
-);
+pub type PFN_vkUnmapMemory = unsafe extern "C" fn(VkDevice, VkDeviceMemory);
+pub type PFN_vkGetBufferDeviceAddress =
+    unsafe extern "C" fn(VkDevice, *const VkBufferDeviceAddressInfo) -> VkDeviceAddress;
 pub type PFN_vkCreatePipelineLayout = unsafe extern "C" fn(
-    device: VkDevice,
-    pCreateInfo: *const VkPipelineLayoutCreateInfo,
-    pAllocator: *const c_void,
-    pPipelineLayout: *mut VkPipelineLayout,
+    VkDevice,
+    *const VkPipelineLayoutCreateInfo,
+    *const c_void,
+    *mut VkPipelineLayout,
 ) -> i32;
-pub type PFN_vkDestroyPipelineLayout = unsafe extern "C" fn(
-    device: VkDevice,
-    pipelineLayout: VkPipelineLayout,
-    pAllocator: *const c_void,
-);
+pub type PFN_vkDestroyPipelineLayout =
+    unsafe extern "C" fn(VkDevice, VkPipelineLayout, *const c_void);
 pub type PFN_vkCreateComputePipelines = unsafe extern "C" fn(
-    device: VkDevice,
-    pipelineCache: VkPipelineCache,
-    createInfoCount: u32,
-    pCreateInfos: *const VkComputePipelineCreateInfo,
-    pAllocator: *const c_void,
-    pPipelines: *mut VkPipeline,
+    VkDevice,
+    VkPipelineCache,
+    u32,
+    *const VkComputePipelineCreateInfo,
+    *const c_void,
+    *mut VkPipeline,
 ) -> i32;
-pub type PFN_vkDestroyPipeline =
-    unsafe extern "C" fn(device: VkDevice, pipeline: VkPipeline, pAllocator: *const c_void);
+pub type PFN_vkDestroyPipeline = unsafe extern "C" fn(VkDevice, VkPipeline, *const c_void);
 pub type PFN_vkCreateCommandPool = unsafe extern "C" fn(
-    device: VkDevice,
-    pCreateInfo: *const VkCommandPoolCreateInfo,
-    pAllocator: *const c_void,
-    pCommandPool: *mut VkCommandPool,
+    VkDevice,
+    *const VkCommandPoolCreateInfo,
+    *const c_void,
+    *mut VkCommandPool,
 ) -> i32;
-pub type PFN_vkDestroyCommandPool =
-    unsafe extern "C" fn(device: VkDevice, commandPool: VkCommandPool, pAllocator: *const c_void);
-pub type PFN_vkAllocateCommandBuffers = unsafe extern "C" fn(
-    device: VkDevice,
-    pAllocateInfo: *const VkCommandBufferAllocateInfo,
-    pCommandBuffers: *mut VkCommandBuffer,
-) -> i32;
-pub type PFN_vkResetCommandBuffer =
-    unsafe extern "C" fn(commandBuffer: VkCommandBuffer, flags: VkFlags) -> i32;
-pub type PFN_vkBeginCommandBuffer = unsafe extern "C" fn(
-    commandBuffer: VkCommandBuffer,
-    pBeginInfo: *const VkCommandBufferBeginInfo,
-) -> i32;
-pub type PFN_vkEndCommandBuffer = unsafe extern "C" fn(commandBuffer: VkCommandBuffer) -> i32;
-pub type PFN_vkCmdBindPipeline = unsafe extern "C" fn(
-    commandBuffer: VkCommandBuffer,
-    pipelineBindPoint: u32,
-    pipeline: VkPipeline,
-);
-pub type PFN_vkCmdPushConstants = unsafe extern "C" fn(
-    commandBuffer: VkCommandBuffer,
-    layout: VkPipelineLayout,
-    stageFlags: VkFlags,
-    offset: u32,
-    size: u32,
-    pValues: *const c_void,
-);
-pub type PFN_vkCmdDispatch = unsafe extern "C" fn(
-    commandBuffer: VkCommandBuffer,
-    groupCountX: u32,
-    groupCountY: u32,
-    groupCountZ: u32,
-);
-pub type PFN_vkCmdPipelineBarrier = unsafe extern "C" fn(
-    commandBuffer: VkCommandBuffer,
-    srcStageMask: VkFlags,
-    dstStageMask: VkFlags,
-    dependencyFlags: VkFlags,
-    memoryBarrierCount: u32,
-    pMemoryBarriers: *const VkMemoryBarrier,
-    bufferMemoryBarrierCount: u32,
-    pBufferMemoryBarriers: *const c_void,
-    imageMemoryBarrierCount: u32,
-    pImageMemoryBarriers: *const c_void,
-);
-pub type PFN_vkCreateFence = unsafe extern "C" fn(
-    device: VkDevice,
-    pCreateInfo: *const VkFenceCreateInfo,
-    pAllocator: *const c_void,
-    pFence: *mut VkFence,
-) -> i32;
-pub type PFN_vkDestroyFence =
-    unsafe extern "C" fn(device: VkDevice, fence: VkFence, pAllocator: *const c_void);
-pub type PFN_vkResetFences =
-    unsafe extern "C" fn(device: VkDevice, fenceCount: u32, pFences: *const VkFence) -> i32;
-pub type PFN_vkWaitForFences = unsafe extern "C" fn(
-    device: VkDevice,
-    fenceCount: u32,
-    pFences: *const VkFence,
-    waitAll: VkBool32,
-    timeout: u64,
-) -> i32;
-pub type PFN_vkQueueSubmit = unsafe extern "C" fn(
-    queue: VkQueue,
-    submitCount: u32,
-    pSubmits: *const VkSubmitInfo,
-    fence: VkFence,
-) -> i32;
+pub type PFN_vkDestroyCommandPool = unsafe extern "C" fn(VkDevice, VkCommandPool, *const c_void);
+pub type PFN_vkAllocateCommandBuffers =
+    unsafe extern "C" fn(VkDevice, *const VkCommandBufferAllocateInfo, *mut VkCommandBuffer) -> i32;
+pub type PFN_vkResetCommandBuffer = unsafe extern "C" fn(VkCommandBuffer, VkFlags) -> i32;
+pub type PFN_vkBeginCommandBuffer =
+    unsafe extern "C" fn(VkCommandBuffer, *const VkCommandBufferBeginInfo) -> i32;
+pub type PFN_vkEndCommandBuffer = unsafe extern "C" fn(VkCommandBuffer) -> i32;
+pub type PFN_vkCmdBindPipeline = unsafe extern "C" fn(VkCommandBuffer, u32, VkPipeline);
+pub type PFN_vkCmdPushConstants =
+    unsafe extern "C" fn(VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const c_void);
+pub type PFN_vkCmdDispatch = unsafe extern "C" fn(VkCommandBuffer, u32, u32, u32);
+pub type PFN_vkCmdPipelineBarrier2 =
+    unsafe extern "C" fn(VkCommandBuffer, *const VkDependencyInfo);
+pub type PFN_vkCreateFence =
+    unsafe extern "C" fn(VkDevice, *const VkFenceCreateInfo, *const c_void, *mut VkFence) -> i32;
+pub type PFN_vkDestroyFence = unsafe extern "C" fn(VkDevice, VkFence, *const c_void);
+pub type PFN_vkResetFences = unsafe extern "C" fn(VkDevice, u32, *const VkFence) -> i32;
+pub type PFN_vkWaitForFences =
+    unsafe extern "C" fn(VkDevice, u32, *const VkFence, VkBool32, u64) -> i32;
+pub type PFN_vkQueueSubmit =
+    unsafe extern "C" fn(VkQueue, u32, *const VkSubmitInfo, VkFence) -> i32;
 
 /// Dynamically loaded `libvulkan.so.1` handle and global entry points.
 pub struct VulkanLoader {
@@ -908,21 +906,16 @@ impl VulkanLoader {
         {
             candidates.push(env_lib);
         }
-        // Prefer dynamic linker (`DT_RUNPATH` / `LD_LIBRARY_PATH` / `/etc/ld.so.cache`) search first,
-        // then multiarch system paths and pinned `/nix/store` fallback.
         candidates.extend([
             "libvulkan.so.1".to_string(),
             "/usr/lib/aarch64-linux-gnu/libvulkan.so.1".to_string(),
             "/usr/lib/x86_64-linux-gnu/libvulkan.so.1".to_string(),
-            "/nix/store/0pgjzh61dydp7hx7i9c10r8flqdsr5na-vulkan-loader-1.4.363.0/lib/libvulkan.so.1"
-                .to_string(),
         ]);
 
         let mut errors = Vec::new();
         for cand in candidates {
-            let c_cand = match CString::new(cand.as_str()) {
-                Ok(s) => s,
-                Err(_) => continue,
+            let Ok(c_cand) = CString::new(cand.as_str()) else {
+                continue;
             };
             unsafe {
                 let _ = dlerror();
@@ -938,8 +931,7 @@ impl VulkanLoader {
                     continue;
                 }
 
-                let sym = CString::new("vkGetInstanceProcAddr").unwrap();
-                let raw_gipa = dlsym(handle, sym.as_ptr());
+                let raw_gipa = dlsym(handle, c"vkGetInstanceProcAddr".as_ptr());
                 if raw_gipa.is_null() {
                     dlclose(handle);
                     errors.push(format!("{cand}: missing vkGetInstanceProcAddr"));
@@ -948,26 +940,23 @@ impl VulkanLoader {
                 let get_instance_proc_addr: PFN_vkGetInstanceProcAddr =
                     std::mem::transmute(raw_gipa);
 
-                let eiv_name = CString::new("vkEnumerateInstanceVersion").unwrap();
-                let enumerate_instance_version = get_instance_proc_addr(
-                    VK_NULL_HANDLE,
-                    eiv_name.as_ptr(),
-                )
-                .map(|f| std::mem::transmute::<unsafe extern "C" fn(), PFN_vkEnumerateInstanceVersion>(f));
+                let enumerate_instance_version =
+                    get_instance_proc_addr(VK_NULL_HANDLE, c"vkEnumerateInstanceVersion".as_ptr())
+                        .map(|f| {
+                            std::mem::transmute::<
+                                unsafe extern "C" fn(),
+                                PFN_vkEnumerateInstanceVersion,
+                            >(f)
+                        });
 
-                let ci_name = CString::new("vkCreateInstance").unwrap();
-                let create_instance: PFN_vkCreateInstance =
-                    match get_instance_proc_addr(VK_NULL_HANDLE, ci_name.as_ptr()) {
-                        Some(f) => std::mem::transmute::<
-                            unsafe extern "C" fn(),
-                            PFN_vkCreateInstance,
-                        >(f),
-                        None => {
-                            dlclose(handle);
-                            errors.push(format!("{cand}: missing vkCreateInstance"));
-                            continue;
-                        }
-                    };
+                let Some(ci_fn) =
+                    get_instance_proc_addr(VK_NULL_HANDLE, c"vkCreateInstance".as_ptr())
+                else {
+                    dlclose(handle);
+                    errors.push(format!("{cand}: missing vkCreateInstance"));
+                    continue;
+                };
+                let create_instance: PFN_vkCreateInstance = std::mem::transmute(ci_fn);
 
                 return Ok(Self {
                     handle,
@@ -984,12 +973,14 @@ impl VulkanLoader {
         ))
     }
 
-    pub unsafe fn load_instance_fn<T>(&self, instance: VkInstance, name: &str) -> Result<T, String> {
-        let cname = CString::new(name).unwrap();
-        let fp = unsafe { (self.get_instance_proc_addr)(instance, cname.as_ptr()) };
+    pub unsafe fn load_instance_fn<T>(&self, instance: VkInstance, name: &CStr) -> Result<T, String> {
+        let fp = unsafe { (self.get_instance_proc_addr)(instance, name.as_ptr()) };
         match fp {
             Some(f) => Ok(unsafe { std::mem::transmute_copy(&f) }),
-            None => Err(format!("Missing Vulkan instance symbol: {name}")),
+            None => Err(format!(
+                "Missing Vulkan instance symbol: {}",
+                name.to_string_lossy()
+            )),
         }
     }
 }
@@ -1020,25 +1011,25 @@ impl InstanceFns {
     pub unsafe fn load(loader: &VulkanLoader, instance: VkInstance) -> Result<Self, String> {
         unsafe {
             Ok(Self {
-                destroy_instance: loader.load_instance_fn(instance, "vkDestroyInstance")?,
+                destroy_instance: loader.load_instance_fn(instance, c"vkDestroyInstance")?,
                 enumerate_physical_devices: loader
-                    .load_instance_fn(instance, "vkEnumeratePhysicalDevices")?,
+                    .load_instance_fn(instance, c"vkEnumeratePhysicalDevices")?,
                 get_physical_device_properties2: loader
-                    .load_instance_fn(instance, "vkGetPhysicalDeviceProperties2")?,
+                    .load_instance_fn(instance, c"vkGetPhysicalDeviceProperties2")?,
                 get_physical_device_features2: loader
-                    .load_instance_fn(instance, "vkGetPhysicalDeviceFeatures2")?,
+                    .load_instance_fn(instance, c"vkGetPhysicalDeviceFeatures2")?,
                 get_physical_device_queue_family_properties: loader
-                    .load_instance_fn(instance, "vkGetPhysicalDeviceQueueFamilyProperties")?,
+                    .load_instance_fn(instance, c"vkGetPhysicalDeviceQueueFamilyProperties")?,
                 get_physical_device_memory_properties: loader
-                    .load_instance_fn(instance, "vkGetPhysicalDeviceMemoryProperties")?,
-                create_device: loader.load_instance_fn(instance, "vkCreateDevice")?,
-                get_device_proc_addr: loader.load_instance_fn(instance, "vkGetDeviceProcAddr")?,
+                    .load_instance_fn(instance, c"vkGetPhysicalDeviceMemoryProperties")?,
+                create_device: loader.load_instance_fn(instance, c"vkCreateDevice")?,
+                get_device_proc_addr: loader.load_instance_fn(instance, c"vkGetDeviceProcAddr")?,
             })
         }
     }
 }
 
-/// Device-level dispatch table.
+/// Device-level dispatch table (Vulkan 1.4 core: zero `VkShaderModule` lifecycle, unified `vkCmdPipelineBarrier2`).
 pub struct DeviceFns {
     pub destroy_device: PFN_vkDestroyDevice,
     pub get_device_queue: PFN_vkGetDeviceQueue,
@@ -1051,8 +1042,6 @@ pub struct DeviceFns {
     pub map_memory: PFN_vkMapMemory,
     pub unmap_memory: PFN_vkUnmapMemory,
     pub get_buffer_device_address: PFN_vkGetBufferDeviceAddress,
-    pub create_shader_module: PFN_vkCreateShaderModule,
-    pub destroy_shader_module: PFN_vkDestroyShaderModule,
     pub create_pipeline_layout: PFN_vkCreatePipelineLayout,
     pub destroy_pipeline_layout: PFN_vkDestroyPipelineLayout,
     pub create_compute_pipelines: PFN_vkCreateComputePipelines,
@@ -1066,7 +1055,7 @@ pub struct DeviceFns {
     pub cmd_bind_pipeline: PFN_vkCmdBindPipeline,
     pub cmd_push_constants: PFN_vkCmdPushConstants,
     pub cmd_dispatch: PFN_vkCmdDispatch,
-    pub cmd_pipeline_barrier: PFN_vkCmdPipelineBarrier,
+    pub cmd_pipeline_barrier2: PFN_vkCmdPipelineBarrier2,
     pub create_fence: PFN_vkCreateFence,
     pub destroy_fence: PFN_vkDestroyFence,
     pub reset_fences: PFN_vkResetFences,
@@ -1076,52 +1065,51 @@ pub struct DeviceFns {
 
 impl DeviceFns {
     pub unsafe fn load(inst_fns: &InstanceFns, device: VkDevice) -> Result<Self, String> {
-        let load_fn = |name: &str| -> Result<unsafe extern "C" fn(), String> {
-            let cname = CString::new(name).unwrap();
-            let fp = unsafe { (inst_fns.get_device_proc_addr)(device, cname.as_ptr()) };
-            match fp {
-                Some(f) => Ok(f),
-                None => Err(format!("Missing Vulkan device symbol: {name}")),
-            }
+        let load_fn = |name: &CStr| -> Result<unsafe extern "C" fn(), String> {
+            let fp = unsafe { (inst_fns.get_device_proc_addr)(device, name.as_ptr()) };
+            fp.ok_or_else(|| {
+                format!(
+                    "Missing Vulkan 1.4 device symbol: {}",
+                    name.to_string_lossy()
+                )
+            })
         };
         macro_rules! dev_fn {
-            ($name:literal) => {
+            ($name:expr) => {
                 unsafe { std::mem::transmute(load_fn($name)?) }
             };
         }
         Ok(Self {
-            destroy_device: dev_fn!("vkDestroyDevice"),
-            get_device_queue: dev_fn!("vkGetDeviceQueue"),
-            create_buffer: dev_fn!("vkCreateBuffer"),
-            destroy_buffer: dev_fn!("vkDestroyBuffer"),
-            get_buffer_memory_requirements: dev_fn!("vkGetBufferMemoryRequirements"),
-            allocate_memory: dev_fn!("vkAllocateMemory"),
-            free_memory: dev_fn!("vkFreeMemory"),
-            bind_buffer_memory: dev_fn!("vkBindBufferMemory"),
-            map_memory: dev_fn!("vkMapMemory"),
-            unmap_memory: dev_fn!("vkUnmapMemory"),
-            get_buffer_device_address: dev_fn!("vkGetBufferDeviceAddress"),
-            create_shader_module: dev_fn!("vkCreateShaderModule"),
-            destroy_shader_module: dev_fn!("vkDestroyShaderModule"),
-            create_pipeline_layout: dev_fn!("vkCreatePipelineLayout"),
-            destroy_pipeline_layout: dev_fn!("vkDestroyPipelineLayout"),
-            create_compute_pipelines: dev_fn!("vkCreateComputePipelines"),
-            destroy_pipeline: dev_fn!("vkDestroyPipeline"),
-            create_command_pool: dev_fn!("vkCreateCommandPool"),
-            destroy_command_pool: dev_fn!("vkDestroyCommandPool"),
-            allocate_command_buffers: dev_fn!("vkAllocateCommandBuffers"),
-            reset_command_buffer: dev_fn!("vkResetCommandBuffer"),
-            begin_command_buffer: dev_fn!("vkBeginCommandBuffer"),
-            end_command_buffer: dev_fn!("vkEndCommandBuffer"),
-            cmd_bind_pipeline: dev_fn!("vkCmdBindPipeline"),
-            cmd_push_constants: dev_fn!("vkCmdPushConstants"),
-            cmd_dispatch: dev_fn!("vkCmdDispatch"),
-            cmd_pipeline_barrier: dev_fn!("vkCmdPipelineBarrier"),
-            create_fence: dev_fn!("vkCreateFence"),
-            destroy_fence: dev_fn!("vkDestroyFence"),
-            reset_fences: dev_fn!("vkResetFences"),
-            wait_for_fences: dev_fn!("vkWaitForFences"),
-            queue_submit: dev_fn!("vkQueueSubmit"),
+            destroy_device: dev_fn!(c"vkDestroyDevice"),
+            get_device_queue: dev_fn!(c"vkGetDeviceQueue"),
+            create_buffer: dev_fn!(c"vkCreateBuffer"),
+            destroy_buffer: dev_fn!(c"vkDestroyBuffer"),
+            get_buffer_memory_requirements: dev_fn!(c"vkGetBufferMemoryRequirements"),
+            allocate_memory: dev_fn!(c"vkAllocateMemory"),
+            free_memory: dev_fn!(c"vkFreeMemory"),
+            bind_buffer_memory: dev_fn!(c"vkBindBufferMemory"),
+            map_memory: dev_fn!(c"vkMapMemory"),
+            unmap_memory: dev_fn!(c"vkUnmapMemory"),
+            get_buffer_device_address: dev_fn!(c"vkGetBufferDeviceAddress"),
+            create_pipeline_layout: dev_fn!(c"vkCreatePipelineLayout"),
+            destroy_pipeline_layout: dev_fn!(c"vkDestroyPipelineLayout"),
+            create_compute_pipelines: dev_fn!(c"vkCreateComputePipelines"),
+            destroy_pipeline: dev_fn!(c"vkDestroyPipeline"),
+            create_command_pool: dev_fn!(c"vkCreateCommandPool"),
+            destroy_command_pool: dev_fn!(c"vkDestroyCommandPool"),
+            allocate_command_buffers: dev_fn!(c"vkAllocateCommandBuffers"),
+            reset_command_buffer: dev_fn!(c"vkResetCommandBuffer"),
+            begin_command_buffer: dev_fn!(c"vkBeginCommandBuffer"),
+            end_command_buffer: dev_fn!(c"vkEndCommandBuffer"),
+            cmd_bind_pipeline: dev_fn!(c"vkCmdBindPipeline"),
+            cmd_push_constants: dev_fn!(c"vkCmdPushConstants"),
+            cmd_dispatch: dev_fn!(c"vkCmdDispatch"),
+            cmd_pipeline_barrier2: dev_fn!(c"vkCmdPipelineBarrier2"),
+            create_fence: dev_fn!(c"vkCreateFence"),
+            destroy_fence: dev_fn!(c"vkDestroyFence"),
+            reset_fences: dev_fn!(c"vkResetFences"),
+            wait_for_fences: dev_fn!(c"vkWaitForFences"),
+            queue_submit: dev_fn!(c"vkQueueSubmit"),
         })
     }
 }
