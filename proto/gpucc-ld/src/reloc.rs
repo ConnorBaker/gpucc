@@ -47,10 +47,51 @@ pub fn reloc_is_tls_le(arch: Arch, r_type: u32) -> bool {
     }
 }
 
+/// The dynamic (`dlopen`-safe) TLS access models a relocation can belong to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TlsDynKind {
+    /// AArch64 TLS descriptor sequence (`R_AARCH64_TLSDESC_*`): a 2-qword `.got` descriptor.
+    Desc,
+    /// x86-64 General-Dynamic (`R_X86_64_TLSGD`): a `(module, offset)` `.got` pair.
+    Gd,
+    /// x86-64 Local-Dynamic (`R_X86_64_TLSLD`): the output's own `(module, 0)` `.got` pair.
+    Ld,
+    /// x86-64 `R_X86_64_DTPOFF32`: offset of a symbol inside its module's TLS block.
+    DtpOff,
+}
+
+/// Classify a General-Dynamic / Local-Dynamic / TLS-descriptor relocation.
+#[inline]
+pub fn reloc_tls_dyn_kind(arch: Arch, r_type: u32) -> Option<TlsDynKind> {
+    match arch {
+        Arch::X86_64 => match r_type {
+            R_X86_64_TLSGD => Some(TlsDynKind::Gd),
+            R_X86_64_TLSLD => Some(TlsDynKind::Ld),
+            R_X86_64_DTPOFF32 => Some(TlsDynKind::DtpOff),
+            _ => None,
+        },
+        Arch::AArch64 => matches!(
+            r_type,
+            R_AARCH64_TLSDESC_ADR_PAGE21
+                | R_AARCH64_TLSDESC_LD64_LO12
+                | R_AARCH64_TLSDESC_ADD_LO12
+                | R_AARCH64_TLSDESC_CALL
+        )
+        .then_some(TlsDynKind::Desc),
+    }
+}
+
+/// Returns `true` if `r_type` uses the static TLS block (Initial-Exec or Local-Exec), which a
+/// `dlopen`ed library can only do while glibc's static TLS surplus lasts (`DF_STATIC_TLS`).
+#[inline]
+pub fn reloc_is_static_tls(arch: Arch, r_type: u32) -> bool {
+    reloc_is_tls_got_ie(arch, r_type) || reloc_is_tls_le(arch, r_type)
+}
+
 /// Returns `true` if `r_type` is any TLS relocation.
 #[inline]
 pub fn reloc_is_any_tls(arch: Arch, r_type: u32) -> bool {
-    reloc_is_tls_got_ie(arch, r_type) || reloc_is_tls_le(arch, r_type)
+    reloc_is_static_tls(arch, r_type) || reloc_tls_dyn_kind(arch, r_type).is_some()
 }
 
 /// Returns `true` if `r_type` is a direct call/jump relocation eligible for PLT redirection.
@@ -174,7 +215,9 @@ fn apply_x86_64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkEr
         R_X86_64_GOTPCREL
         | R_X86_64_GOTPCRELX
         | R_X86_64_REX_GOTPCRELX
-        | R_X86_64_GOTTPOFF => {
+        | R_X86_64_GOTTPOFF
+        | R_X86_64_TLSGD
+        | R_X86_64_TLSLD => {
             check_slice(sec_buf, off, 4, ctx)?;
             let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
                 object: ctx.obj_name.to_string(),
@@ -187,7 +230,8 @@ fn apply_x86_64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkEr
             write_u32_le(sec_buf, off, disp as u32);
             Ok(())
         }
-        R_X86_64_TPOFF32 => {
+        // `S` carries the TP-relative (`TPOFF32`) or module-relative (`DTPOFF32`) TLS offset.
+        R_X86_64_TPOFF32 | R_X86_64_DTPOFF32 => {
             check_slice(sec_buf, off, 4, ctx)?;
             let tpoff = (ctx.s as i64 as i128) + a;
             let disp = check_i32_range(tpoff, ctx)?;
@@ -348,14 +392,17 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
             }
             encode_adr_imm21(sec_buf, off, (page_diff >> 12) as i64)
         }
-        R_AARCH64_ADR_GOT_PAGE | R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 => {
+        R_AARCH64_ADR_GOT_PAGE
+        | R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21
+        | R_AARCH64_TLSDESC_ADR_PAGE21 => {
             check_slice(sec_buf, off, 4, ctx)?;
             let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
                 object: ctx.obj_name.to_string(),
                 section: ctx.sec_name.to_string(),
                 offset: ctx.r_offset,
                 r_type: ctx.r_type,
-                detail: "missing .got slot for ADR_GOT_PAGE / TLSIE_ADR_GOTTPREL_PAGE21"
+                detail: "missing .got slot for ADR_GOT_PAGE / TLSIE_ADR_GOTTPREL_PAGE21 / \
+                         TLSDESC_ADR_PAGE21"
                     .to_string(),
             })? as i128;
             // AAELF64: `Page(G(GDAT(S + A))) - Page(P)` — `A` is encoded into the GOT slot entry, NOT added to `G`!
@@ -371,19 +418,39 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
             }
             encode_adr_imm21(sec_buf, off, (page_diff >> 12) as i64)
         }
-        R_AARCH64_LD64_GOT_LO12_NC | R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC => {
+        R_AARCH64_LD64_GOT_LO12_NC
+        | R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC
+        | R_AARCH64_TLSDESC_LD64_LO12 => {
             check_slice(sec_buf, off, 4, ctx)?;
             let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
                 object: ctx.obj_name.to_string(),
                 section: ctx.sec_name.to_string(),
                 offset: ctx.r_offset,
                 r_type: ctx.r_type,
-                detail: "missing .got slot for LD64_GOT_LO12_NC / TLSIE_LD64_GOTTPREL_LO12_NC"
+                detail: "missing .got slot for LD64_GOT_LO12_NC / TLSIE_LD64_GOTTPREL_LO12_NC / \
+                         TLSDESC_LD64_LO12"
                     .to_string(),
             })?;
             // AAELF64: `G(GDAT(S + A))` bits [11:3] — address the GOT slot `g` directly!
             encode_scaled_lo12(sec_buf, off, g, 3, ctx)
         }
+        R_AARCH64_TLSDESC_ADD_LO12 => {
+            // `add x0, x0, :tlsdesc_lo12:sym`: low 12 bits of the descriptor's `.got` address.
+            check_slice(sec_buf, off, 4, ctx)?;
+            let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
+                object: ctx.obj_name.to_string(),
+                section: ctx.sec_name.to_string(),
+                offset: ctx.r_offset,
+                r_type: ctx.r_type,
+                detail: "missing .got descriptor slot for TLSDESC_ADD_LO12".to_string(),
+            })?;
+            let imm12 = (g & 0xfff) as u32;
+            let insn = read_u32_le(sec_buf, off)?;
+            write_u32_le(sec_buf, off, (insn & !(0xfff << 10)) | (imm12 << 10));
+            Ok(())
+        }
+        // `.tlsdesccall sym; blr xN`: a marker for linker relaxation; the call stays as is.
+        R_AARCH64_TLSDESC_CALL => Ok(()),
         R_AARCH64_TLSLE_ADD_TPREL_HI12 => {
             check_slice(sec_buf, off, 4, ctx)?;
             let tprel = (ctx.s as i64 as i128) + a;
@@ -456,6 +523,55 @@ fn apply_aarch64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkE
             r_type: other,
         }),
     }
+}
+
+/// Relax one relocation of the AArch64 TLS-descriptor sequence
+///
+/// ```text
+/// adrp x0, :tlsdesc:sym            R_AARCH64_TLSDESC_ADR_PAGE21  ->  nop
+/// ldr  xN, [x0, :tlsdesc_lo12:sym] R_AARCH64_TLSDESC_LD64_LO12   ->  nop
+/// add  x0, x0, :tlsdesc_lo12:sym   R_AARCH64_TLSDESC_ADD_LO12    ->  movz x0, #(tprel & 0xffff)
+/// blr  xN                          R_AARCH64_TLSDESC_CALL        ->  movk x0, #(tprel >> 16), lsl #16
+/// ```
+///
+/// to Local-Exec, leaving the thread-pointer offset in `x0` exactly as the descriptor call
+/// would. `ctx.s` is the symbol's TP-relative offset and `ctx.a` the addend. Valid only in an
+/// executable, for a TLS symbol the executable itself defines.
+pub fn relax_aarch64_tlsdesc_to_le(
+    sec_buf: &mut [u8],
+    ctx: &RelocContext<'_>,
+) -> Result<(), LinkError> {
+    const NOP: u32 = 0xd503_201f;
+    const MOVZ_X0: u32 = 0xd280_0000;
+    const MOVK_X0_LSL16: u32 = 0xf2a0_0000;
+    let off = ctx.r_offset as usize;
+    check_slice(sec_buf, off, 4, ctx)?;
+    let tprel = (ctx.s as i64 as i128) + (ctx.a as i128);
+    if !(0..(1_i128 << 32)).contains(&tprel) {
+        return Err(LinkError::RelocOverflow {
+            object: ctx.obj_name.to_string(),
+            section: ctx.sec_name.to_string(),
+            offset: ctx.r_offset,
+            r_type: ctx.r_type,
+            detail: format!("TLSDESC -> Local-Exec TP offset out of 32-bit range: {tprel:#x}"),
+        });
+    }
+    let tprel = tprel as u32;
+    let insn = match ctx.r_type {
+        R_AARCH64_TLSDESC_ADR_PAGE21 | R_AARCH64_TLSDESC_LD64_LO12 => NOP,
+        R_AARCH64_TLSDESC_ADD_LO12 => MOVZ_X0 | ((tprel & 0xffff) << 5),
+        R_AARCH64_TLSDESC_CALL => MOVK_X0_LSL16 | ((tprel >> 16) << 5),
+        other => {
+            return Err(LinkError::UnsupportedReloc {
+                arch: Arch::AArch64,
+                object: ctx.obj_name.to_string(),
+                section: ctx.sec_name.to_string(),
+                r_type: other,
+            });
+        }
+    };
+    write_u32_le(sec_buf, off, insn);
+    Ok(())
 }
 
 #[inline]
