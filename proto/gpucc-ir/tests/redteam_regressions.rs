@@ -37,9 +37,10 @@ fn find_ptxas() -> Option<PathBuf> {
     common::try_resolve_tool("ptxas", PTXAS_BIN_FALLBACK)
 }
 
+/// Per-test scratch directory under the platform temp dir (`$TMPDIR` inside a Nix sandbox).
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(format!(
-        "/tmp/gpucc-ir-redteam-reg-{}-{}",
+    let dir = std::env::temp_dir().join(format!(
+        "gpucc-ir-redteam-reg-{}-{}",
         std::process::id(),
         name
     ));
