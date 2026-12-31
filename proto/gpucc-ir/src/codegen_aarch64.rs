@@ -22,6 +22,10 @@ use crate::hir::{GlobalSectionKind, SymLinkage};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
+use crate::simd::{
+    unpack_shuffle32, unpack_simd_bin, unpack_simd_lane_idx, unpack_simd_ternary,
+    unpack_simd_unary, SimdBinOp, SimdLaneKind, SimdTernaryOp, SimdUnaryOp,
+};
 
 const CALLER_GPRS: &[u8] = &[9, 10, 11, 12, 13, 14, 15];
 const CALLEE_GPRS: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
@@ -32,8 +36,10 @@ const CALLEE_FPRS: &[u8] = &[8, 9, 10, 11, 12, 13, 14, 15];
 const INDIRECT_RESULT_REG: u8 = 8;
 const SCRATCH0: u8 = 16; // x16 / w16
 const SCRATCH1: u8 = 17; // x17 / w17
-const FSCRATCH0: u8 = 16; // s16
-const FSCRATCH1: u8 = 17; // s17
+const FSCRATCH0: u8 = 16; // s16 / v16
+const FSCRATCH1: u8 = 17; // s17 / v17
+const VSCRATCH2: u8 = 0; // v0 (never allocated to live vregs; free inside non-call SIMD ops)
+const VSCRATCH3: u8 = 1; // v1 (never allocated to live vregs; free inside non-call SIMD ops)
 
 /// Emit a valid `EM_AARCH64` ELF64 `.o` object file from a host `MirModule`.
 pub fn emit_aarch64_elf(module: &MirModule) -> Result<Vec<u8>, String> {
@@ -231,7 +237,7 @@ fn can_fold_rhs_imm(func: &MirFunc, inst: &MirInst, vreg: u32, imm: i64) -> bool
         return false;
     }
     match inst.op {
-        MirOp::Add | MirOp::Sub if !inst.ty.is_float() => (-4095..=4095).contains(&imm),
+        MirOp::Add | MirOp::Sub if !inst.ty.is_fp_or_simd() => (-4095..=4095).contains(&imm),
         MirOp::PtrAdd => (-4095..=4095).contains(&imm),
         MirOp::Shl | MirOp::LShr | MirOp::AShr => {
             let width = if inst.ty.is_64bit() { 64 } else { 32 };
@@ -288,9 +294,14 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
                     // Indirect-result pointer: staged in `x8`, consumes no argument slot.
                     continue;
                 }
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     if cur_nsrn < 8 {
                         cur_nsrn += 1;
+                    } else if inst.ty == MirType::V128 {
+                        if cur_stack % 2 != 0 {
+                            cur_stack += 1;
+                        }
+                        cur_stack += 2;
                     } else {
                         cur_stack += 1;
                     }
@@ -465,10 +476,16 @@ fn emit_aarch64_function(
                     nsaa_slots += 1;
                 }
             }
-        } else if pty.is_float() {
+        } else if pty.is_fp_or_simd() {
             if nsrn < 8 {
                 param_locs.push(AArch64ParamLoc::Fpr(nsrn));
                 nsrn += 1;
+            } else if pty == MirType::V128 {
+                if nsaa_slots % 2 != 0 {
+                    nsaa_slots += 1;
+                }
+                param_locs.push(AArch64ParamLoc::Stack(nsaa_slots));
+                nsaa_slots += 2;
             } else {
                 param_locs.push(AArch64ParamLoc::Stack(nsaa_slots));
                 nsaa_slots += 1;
@@ -502,7 +519,12 @@ fn emit_aarch64_function(
     cursor = align_up(cursor, 8);
     let callee_fpr_off = cursor;
     cursor += (callee_fprs_saved.len() as u32) * 8;
-    cursor = align_up(cursor, 8);
+    let has_v128_spills = func
+        .vreg_types
+        .iter()
+        .enumerate()
+        .any(|(vi, &vt)| vt == MirType::V128 && matches!(reg_plan.locs[vi], PhysLoc::Spill(_)));
+    cursor = align_up(cursor, if has_v128_spills { 16 } else { 8 });
     let spill_base_off = cursor;
     cursor += reg_plan.spill_slots * 8;
 
@@ -872,7 +894,11 @@ fn emit_aarch64_inst(
             AArch64ParamLoc::Fpr(abi_reg) => {
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                 if fd != abi_reg {
-                    push_u32(code, enc_fmov_fp(inst.ty, fd, abi_reg));
+                    if inst.ty == MirType::V128 {
+                        push_u32(code, enc_orr_16b(fd, abi_reg, abi_reg));
+                    } else {
+                        push_u32(code, enc_fmov_fp(inst.ty, fd, abi_reg));
+                    }
                 }
                 store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             }
@@ -893,9 +919,11 @@ fn emit_aarch64_inst(
             }
             AArch64ParamLoc::Stack(slot_m) => {
                 let byte_off = frame.total_frame_size + slot_m * 8;
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
-                    if inst.ty == MirType::F64 {
+                    if inst.ty == MirType::V128 {
+                        push_u32(code, enc_ldr_q(fd, 31, byte_off));
+                    } else if inst.ty == MirType::F64 {
                         push_u32(code, enc_ldr_f64(fd, 31, byte_off));
                     } else {
                         push_u32(code, enc_ldr_f32(fd, 31, byte_off));
@@ -967,11 +995,15 @@ fn emit_aarch64_inst(
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Copy => {
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                 if fd != fs {
-                    push_u32(code, enc_fmov_fp(inst.ty, fd, fs));
+                    if inst.ty == MirType::V128 {
+                        push_u32(code, enc_orr_16b(fd, fs, fs));
+                    } else {
+                        push_u32(code, enc_fmov_fp(inst.ty, fd, fs));
+                    }
                 }
                 store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
@@ -1277,9 +1309,11 @@ fn emit_aarch64_inst(
         }
         MirOp::Load => {
             let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
-                if inst.ty == MirType::F64 {
+                if inst.ty == MirType::V128 {
+                    push_u32(code, enc_ldr_q(fd, rptr, 0));
+                } else if inst.ty == MirType::F64 {
                     push_u32(code, enc_ldr_f64(fd, rptr, 0));
                 } else {
                     push_u32(code, enc_ldr_f32(fd, rptr, 0));
@@ -1301,9 +1335,11 @@ fn emit_aarch64_inst(
         }
         MirOp::Store => {
             let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let fv = load_src_fpr(code, frame, func, inst.src1, FSCRATCH0);
-                if inst.ty == MirType::F64 {
+                if inst.ty == MirType::V128 {
+                    push_u32(code, enc_str_q(fv, rptr, 0));
+                } else if inst.ty == MirType::F64 {
                     push_u32(code, enc_str_f64(fv, rptr, 0));
                 } else {
                     push_u32(code, enc_str_f32(fv, rptr, 0));
@@ -1405,14 +1441,25 @@ fn emit_aarch64_inst(
                 push_u32(code, enc_mov_reg(true, INDIRECT_RESULT_REG, rs));
                 return Ok(());
             }
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                 if *call_nsrn < 8 {
                     let dst_s = *call_nsrn;
                     *call_nsrn += 1;
                     if fs != dst_s {
-                        push_u32(code, enc_fmov_fp(inst.ty, dst_s, fs));
+                        if inst.ty == MirType::V128 {
+                            push_u32(code, enc_orr_16b(dst_s, fs, fs));
+                        } else {
+                            push_u32(code, enc_fmov_fp(inst.ty, dst_s, fs));
+                        }
                     }
+                } else if inst.ty == MirType::V128 {
+                    if *call_stack_idx % 2 != 0 {
+                        *call_stack_idx += 1;
+                    }
+                    let off = (*call_stack_idx) * 8;
+                    *call_stack_idx += 2;
+                    push_u32(code, enc_str_q(fs, 31, off));
                 } else {
                     let off = (*call_stack_idx) * 8;
                     *call_stack_idx += 1;
@@ -1494,10 +1541,14 @@ fn emit_aarch64_inst(
                 addend: 0,
             });
             if inst.dst != NO_VREG {
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                     if fd != 0 {
-                        push_u32(code, enc_fmov_fp(inst.ty, fd, 0));
+                        if inst.ty == MirType::V128 {
+                            push_u32(code, enc_orr_16b(fd, 0, 0));
+                        } else {
+                            push_u32(code, enc_fmov_fp(inst.ty, fd, 0));
+                        }
                     }
                     store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
@@ -1516,10 +1567,14 @@ fn emit_aarch64_inst(
             let rfn = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             push_u32(code, 0xD63F_0000 | ((rfn as u32) << 5)); // blr xFn
             if inst.dst != NO_VREG {
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                     if fd != 0 {
-                        push_u32(code, enc_fmov_fp(inst.ty, fd, 0));
+                        if inst.ty == MirType::V128 {
+                            push_u32(code, enc_orr_16b(fd, 0, 0));
+                        } else {
+                            push_u32(code, enc_fmov_fp(inst.ty, fd, 0));
+                        }
                     }
                     store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
@@ -1583,10 +1638,14 @@ fn emit_aarch64_inst(
         }
         MirOp::Ret => {
             if inst.src0 != NO_VREG {
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                     if fs != 0 {
-                        push_u32(code, enc_fmov_fp(inst.ty, 0, fs));
+                        if inst.ty == MirType::V128 {
+                            push_u32(code, enc_orr_16b(0, fs, fs));
+                        } else {
+                            push_u32(code, enc_fmov_fp(inst.ty, 0, fs));
+                        }
                     }
                 } else {
                     let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
@@ -1608,6 +1667,17 @@ fn emit_aarch64_inst(
                 push_u32(code, enc_add_imm(true, 31, 31, frame.total_frame_size));
             }
             push_u32(code, 0xD65F_03C0); // ret
+        }
+        MirOp::SimdZero
+        | MirOp::SimdSplat
+        | MirOp::SimdExtractLane
+        | MirOp::SimdUnary
+        | MirOp::SimdInsertLane
+        | MirOp::SimdBinary
+        | MirOp::SimdShuffle32
+        | MirOp::SimdTernaryAcc
+        | MirOp::SimdExtBytes => {
+            emit_aarch64_neon_inst(func, inst, frame, code)?;
         }
         MirOp::GpuReadReg | MirOp::SharedAddr | MirOp::ConstVarAddr => {
             return Err(
@@ -1659,14 +1729,14 @@ fn load_src_fpr(
         PhysLoc::FloatReg(r) => r,
         PhysLoc::Spill(slot) => {
             let off = frame.spill_base_off + slot * 8;
-            if func.vreg_types[vreg as usize] == MirType::F64 {
-                push_u32(code, enc_ldr_f64(scratch, 31, off));
-            } else {
-                push_u32(code, enc_ldr_f32(scratch, 31, off));
+            match func.vreg_types[vreg as usize] {
+                MirType::V128 => push_u32(code, enc_ldr_q(scratch, 31, off)),
+                MirType::F64 => push_u32(code, enc_ldr_f64(scratch, 31, off)),
+                _ => push_u32(code, enc_ldr_f32(scratch, 31, off)),
             }
             scratch
         }
-        PhysLoc::Reg(_) => unreachable!("expected FPR for float vreg"),
+        PhysLoc::Reg(_) => unreachable!("expected FPR/SIMD reg for float/v128 vreg"),
     }
 }
 
@@ -1674,7 +1744,7 @@ fn dst_fpr(frame: &FramePlan, vreg: u32, scratch: u8) -> u8 {
     match frame.reg_plan.locs[vreg as usize] {
         PhysLoc::FloatReg(r) => r,
         PhysLoc::Spill(_) => scratch,
-        PhysLoc::Reg(_) => unreachable!("expected FPR for float vreg"),
+        PhysLoc::Reg(_) => unreachable!("expected FPR/SIMD reg for float/v128 vreg"),
     }
 }
 
@@ -1687,10 +1757,10 @@ fn store_dst_fpr_if_spilled(
 ) {
     if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
         let off = frame.spill_base_off + slot * 8;
-        if func.vreg_types[vreg as usize] == MirType::F64 {
-            push_u32(code, enc_str_f64(freg, 31, off));
-        } else {
-            push_u32(code, enc_str_f32(freg, 31, off));
+        match func.vreg_types[vreg as usize] {
+            MirType::V128 => push_u32(code, enc_str_q(freg, 31, off)),
+            MirType::F64 => push_u32(code, enc_str_f64(freg, 31, off)),
+            _ => push_u32(code, enc_str_f32(freg, 31, off)),
         }
     }
 }
@@ -1866,4 +1936,835 @@ fn enc_ldr_f64(ft: u8, rn: u8, byte_off: u32) -> u32 {
 fn enc_str_f64(ft: u8, rn: u8, byte_off: u32) -> u32 {
     debug_assert_eq!(byte_off % 8, 0);
     0xFD00_0000 | (((byte_off / 8) & 0xFFF) << 10) | ((rn as u32) << 5) | (ft as u32)
+}
+
+#[inline]
+fn enc_ldr_q(qt: u8, rn: u8, byte_off: u32) -> u32 {
+    debug_assert_eq!(byte_off % 16, 0);
+    0x3DC0_0000 | (((byte_off / 16) & 0xFFF) << 10) | ((rn as u32) << 5) | (qt as u32)
+}
+
+#[inline]
+fn enc_str_q(qt: u8, rn: u8, byte_off: u32) -> u32 {
+    debug_assert_eq!(byte_off % 16, 0);
+    0x3D80_0000 | (((byte_off / 16) & 0xFFF) << 10) | ((rn as u32) << 5) | (qt as u32)
+}
+
+#[inline]
+fn enc_orr_16b(vd: u8, vn: u8, vm: u8) -> u32 {
+    0x4EA0_1C00 | ((vm as u32) << 16) | ((vn as u32) << 5) | (vd as u32)
+}
+
+#[inline]
+fn neon_imm5(kind: SimdLaneKind, lane: u8) -> u32 {
+    match kind.lane_bytes() {
+        1 => ((lane as u32) << 1) | 0b00001,
+        2 => ((lane as u32) << 2) | 0b00010,
+        4 => ((lane as u32) << 3) | 0b00100,
+        _ => ((lane as u32) << 4) | 0b01000,
+    }
+}
+
+#[inline]
+fn neon_imm4_src(kind: SimdLaneKind, lane: u8) -> u32 {
+    match kind.lane_bytes() {
+        1 => lane as u32,
+        2 => (lane as u32) << 1,
+        4 => (lane as u32) << 2,
+        _ => (lane as u32) << 3,
+    }
+}
+
+#[inline]
+fn enc_neon_ins_elem(kind: SimdLaneKind, vd: u8, dst_lane: u8, vn: u8, src_lane: u8) -> u32 {
+    let imm5 = neon_imm5(kind, dst_lane);
+    let imm4 = neon_imm4_src(kind, src_lane);
+    0x6E00_0400 | (imm5 << 16) | (imm4 << 11) | ((vn as u32) << 5) | (vd as u32)
+}
+
+#[inline]
+fn enc_neon_ins_gpr(kind: SimdLaneKind, vd: u8, dst_lane: u8, rn: u8) -> u32 {
+    let imm5 = neon_imm5(kind, dst_lane);
+    0x4E00_1C00 | (imm5 << 16) | ((rn as u32) << 5) | (vd as u32)
+}
+
+#[inline]
+fn enc_neon_umov(kind: SimdLaneKind, rd: u8, vn: u8, lane: u8) -> u32 {
+    let imm5 = neon_imm5(kind, lane);
+    let q = if kind.lane_bytes() == 8 {
+        1u32 << 30
+    } else {
+        0
+    };
+    q | 0x0E00_3C00 | (imm5 << 16) | ((vn as u32) << 5) | (rd as u32)
+}
+
+#[inline]
+fn enc_neon_smov32(kind: SimdLaneKind, rd: u8, vn: u8, lane: u8) -> u32 {
+    let imm5 = neon_imm5(kind, lane);
+    0x0E00_2C00 | (imm5 << 16) | ((vn as u32) << 5) | (rd as u32)
+}
+
+fn emit_aarch64_neon_inst(
+    func: &MirFunc,
+    inst: MirInst,
+    frame: &FramePlan,
+    code: &mut Vec<u8>,
+) -> Result<(), String> {
+    match inst.op {
+        MirOp::SimdZero => {
+            let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            // `eor vD.16b, vD.16b, vD.16b`
+            push_u32(
+                code,
+                0x6E20_1C00 | ((vd as u32) << 16) | ((vd as u32) << 5) | (vd as u32),
+            );
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        MirOp::SimdSplat => {
+            let kind = SimdLaneKind::from_u16(inst.aux);
+            let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            let imm5 = neon_imm5(kind, 0);
+            if kind.is_float() {
+                let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+                // `dup vD.<4s|2d>, vS.<s|d>[0]`
+                push_u32(code, 0x4E00_0400 | (imm5 << 16) | ((fs as u32) << 5) | (vd as u32));
+            } else {
+                let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+                // `dup vD.<16b|8h|4s|2d>, wS/xS`
+                push_u32(code, 0x4E00_0C00 | (imm5 << 16) | ((rs as u32) << 5) | (vd as u32));
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        MirOp::SimdExtractLane => {
+            let (lane, kind) = unpack_simd_lane_idx(inst.aux);
+            let vs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            if kind.is_float() {
+                let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                if lane == 0 {
+                    if fd != vs {
+                        push_u32(code, enc_fmov_fp(inst.ty, fd, vs));
+                    }
+                } else {
+                    let imm5 = neon_imm5(kind, lane);
+                    // `dup sD/dD, vS.s/d[lane]`
+                    push_u32(code, 0x5E00_0400 | (imm5 << 16) | ((vs as u32) << 5) | (fd as u32));
+                }
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+            } else {
+                let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+                match kind {
+                    SimdLaneKind::I8x16 | SimdLaneKind::I16x8 => {
+                        push_u32(code, enc_neon_smov32(kind, rd, vs, lane));
+                    }
+                    _ => {
+                        push_u32(code, enc_neon_umov(kind, rd, vs, lane));
+                    }
+                }
+                store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+            }
+        }
+        MirOp::SimdInsertLane => {
+            let (lane, kind) = unpack_simd_lane_idx(inst.aux);
+            let vs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            // Copy `vs` into `VSCRATCH2` first so inserting never clobbers a live `vs` or `scalar`.
+            push_u32(code, enc_orr_16b(VSCRATCH2, vs, vs));
+            if kind.is_float() {
+                let fs = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
+                push_u32(code, enc_neon_ins_elem(kind, VSCRATCH2, lane, fs, 0));
+            } else {
+                let rs = load_src_gpr(code, frame, inst.src1, SCRATCH0);
+                push_u32(code, enc_neon_ins_gpr(kind, VSCRATCH2, lane, rs));
+            }
+            let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            if vd != VSCRATCH2 {
+                push_u32(code, enc_orr_16b(vd, VSCRATCH2, VSCRATCH2));
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        MirOp::SimdUnary => {
+            let (uop, kind) = unpack_simd_unary(inst.aux);
+            let vs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let sz_bits = kind.neon_size_bits() << 22;
+            let fsz = if kind == SimdLaneKind::F64x2 {
+                0x0040_0000
+            } else {
+                0
+            };
+            match uop {
+                SimdUnaryOp::Neg => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    if kind.is_float() {
+                        push_u32(code, 0x6EA0_F800 | fsz | ((vs as u32) << 5) | (vd as u32)); // fneg
+                    } else {
+                        push_u32(code, 0x6E20_B800 | sz_bits | ((vs as u32) << 5) | (vd as u32)); // neg
+                    }
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::BitNot => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    push_u32(code, 0x6E20_5800 | ((vs as u32) << 5) | (vd as u32)); // mvn vD.16b, vS.16b
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::Abs => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    if kind.is_float() {
+                        push_u32(code, 0x4EA0_F800 | fsz | ((vs as u32) << 5) | (vd as u32)); // fabs
+                    } else {
+                        push_u32(code, 0x4E20_B800 | sz_bits | ((vs as u32) << 5) | (vd as u32)); // abs
+                    }
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::Sqrt => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    push_u32(code, 0x6EA1_F800 | fsz | ((vs as u32) << 5) | (vd as u32)); // fsqrt
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::CvtS32ToF32 => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    push_u32(code, 0x4E21_D800 | ((vs as u32) << 5) | (vd as u32)); // scvtf.4s
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::CvtU32ToF32 => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    push_u32(code, 0x6E21_D800 | ((vs as u32) << 5) | (vd as u32)); // ucvtf.4s
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::CvtF32ToS32 => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    push_u32(code, 0x4EA1_B800 | ((vs as u32) << 5) | (vd as u32)); // fcvtzs.4s
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::CvtF32ToU32 => {
+                    let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    push_u32(code, 0x6EA1_B800 | ((vs as u32) << 5) | (vd as u32)); // fcvtzu.4s
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                }
+                SimdUnaryOp::HAddAll => {
+                    if kind == SimdLaneKind::F32x4 {
+                        let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                        // `faddp v0.4s, vS.4s, vS.4s` then `faddp sD, v0.2s`
+                        push_u32(
+                            code,
+                            0x6E20_D400
+                                | ((vs as u32) << 16)
+                                | ((vs as u32) << 5)
+                                | (VSCRATCH2 as u32),
+                        );
+                        push_u32(
+                            code,
+                            0x7E30_D800 | ((VSCRATCH2 as u32) << 5) | (fd as u32),
+                        );
+                        store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+                    } else if kind == SimdLaneKind::F64x2 {
+                        let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                        // `faddp dD, vS.2d`
+                        push_u32(code, 0x7E70_D800 | ((vs as u32) << 5) | (fd as u32));
+                        store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+                    } else {
+                        let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+                        if kind.lane_bytes() == 8 {
+                            // `addp d0, vS.2d` then `umov xD, v0.d[0]`
+                            push_u32(
+                                code,
+                                0x5EF1_B800 | ((vs as u32) << 5) | (VSCRATCH2 as u32),
+                            );
+                            push_u32(code, enc_neon_umov(kind, rd, VSCRATCH2, 0));
+                        } else {
+                            // `addv <b|h|s>0, vS.<16b|8h|4s>` then extract to `wD`
+                            push_u32(
+                                code,
+                                0x4E31_B800 | sz_bits | ((vs as u32) << 5) | (VSCRATCH2 as u32),
+                            );
+                            match kind {
+                                SimdLaneKind::I8x16 | SimdLaneKind::I16x8 => {
+                                    push_u32(code, enc_neon_smov32(kind, rd, VSCRATCH2, 0));
+                                }
+                                _ => {
+                                    push_u32(code, enc_neon_umov(kind, rd, VSCRATCH2, 0));
+                                }
+                            }
+                        }
+                        store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+                    }
+                }
+                SimdUnaryOp::MoveMaskPs => {
+                    let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+                    emit_load_imm64(code, rd, 0, false);
+                    for lane in 0..4u8 {
+                        push_u32(
+                            code,
+                            enc_neon_umov(SimdLaneKind::U32x4, SCRATCH1, vs, lane),
+                        );
+                        emit_shift_imm(code, false, MirOp::LShr, SCRATCH1, SCRATCH1, 31);
+                        if lane > 0 {
+                            emit_shift_imm(
+                                code,
+                                false,
+                                MirOp::Shl,
+                                SCRATCH1,
+                                SCRATCH1,
+                                lane as u32,
+                            );
+                        }
+                        push_u32(
+                            code,
+                            0x2A00_0000
+                                | ((SCRATCH1 as u32) << 16)
+                                | ((rd as u32) << 5)
+                                | (rd as u32),
+                        );
+                    }
+                    store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+                SimdUnaryOp::MoveMask8 => {
+                    let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+                    emit_load_imm64(code, rd, 0, false);
+                    for lane in 0..16u8 {
+                        push_u32(
+                            code,
+                            enc_neon_umov(SimdLaneKind::U8x16, SCRATCH1, vs, lane),
+                        );
+                        emit_shift_imm(code, false, MirOp::LShr, SCRATCH1, SCRATCH1, 7);
+                        if lane > 0 {
+                            emit_shift_imm(
+                                code,
+                                false,
+                                MirOp::Shl,
+                                SCRATCH1,
+                                SCRATCH1,
+                                lane as u32,
+                            );
+                        }
+                        push_u32(
+                            code,
+                            0x2A00_0000
+                                | ((SCRATCH1 as u32) << 16)
+                                | ((rd as u32) << 5)
+                                | (rd as u32),
+                        );
+                    }
+                    store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+        }
+        MirOp::SimdBinary => {
+            let (bop, kind) = unpack_simd_bin(inst.aux);
+            let va = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            let sz_bits = kind.neon_size_bits() << 22;
+            let fsz = if kind == SimdLaneKind::F64x2 {
+                0x0040_0000
+            } else {
+                0
+            };
+
+            if matches!(bop, SimdBinOp::ShlScalar | SimdBinOp::ShrScalar) {
+                let rcnt = load_src_gpr(code, frame, inst.src1, SCRATCH0);
+                let imm5 = neon_imm5(kind, 0);
+                // Clamp `(uint32_t)wCnt` to `64` so negative or `>= 128` counts never wrap
+                // NEON `ushl`/`sshl`'s signed 8-bit lane shift count (`-128..127`), matching SSE2!
+                push_u32(code, 0x7101_001F | ((rcnt as u32) << 5)); // cmp wCnt, #64
+                push_u32(code, enc_movz(false, SCRATCH1, 64, 0)); // mov w17, #64
+                push_u32(
+                    code,
+                    0x1A80_3000
+                        | ((SCRATCH1 as u32) << 16)
+                        | ((rcnt as u32) << 5)
+                        | (SCRATCH1 as u32), // csel w17, wCnt, w17, lo
+                );
+                if bop == SimdBinOp::ShlScalar {
+                    push_u32(
+                        code,
+                        0x4E00_0C00 | (imm5 << 16) | ((SCRATCH1 as u32) << 5) | (VSCRATCH2 as u32),
+                    );
+                    push_u32(
+                        code,
+                        0x6E20_4400
+                            | sz_bits
+                            | ((VSCRATCH2 as u32) << 16)
+                            | ((va as u32) << 5)
+                            | (vd as u32),
+                    );
+                } else {
+                    // `neg w17, w17` -> `dup v0.<T>, w17` -> `sshl` / `ushl`
+                    push_u32(
+                        code,
+                        0x4B00_0000
+                            | ((SCRATCH1 as u32) << 16)
+                            | (31 << 5)
+                            | (SCRATCH1 as u32),
+                    );
+                    push_u32(
+                        code,
+                        0x4E00_0C00 | (imm5 << 16) | ((SCRATCH1 as u32) << 5) | (VSCRATCH2 as u32),
+                    );
+                    let sh_base = if kind.is_unsigned() {
+                        0x6E20_4400 // ushl
+                    } else {
+                        0x4E20_4400 // sshl
+                    };
+                    push_u32(
+                        code,
+                        sh_base
+                            | sz_bits
+                            | ((VSCRATCH2 as u32) << 16)
+                            | ((va as u32) << 5)
+                            | (vd as u32),
+                    );
+                }
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+                return Ok(());
+            }
+
+            let vb = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
+            match bop {
+                SimdBinOp::Add => {
+                    let base = if kind.is_float() {
+                        0x4E20_D400 | fsz
+                    } else {
+                        0x4E20_8400 | sz_bits
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::Sub => {
+                    let base = if kind.is_float() {
+                        0x4EA0_D400 | fsz
+                    } else {
+                        0x6E20_8400 | sz_bits
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::Mul => {
+                    if kind.is_float() {
+                        push_u32(
+                            code,
+                            0x6E20_DC00
+                                | fsz
+                                | ((vb as u32) << 16)
+                                | ((va as u32) << 5)
+                                | (vd as u32),
+                        );
+                    } else if kind.lane_bytes() <= 4 {
+                        push_u32(
+                            code,
+                            0x4E20_9C00
+                                | sz_bits
+                                | ((vb as u32) << 16)
+                                | ((va as u32) << 5)
+                                | (vd as u32),
+                        );
+                    } else {
+                        // 64-bit integer `2d` multiply via GPR `mul x16, x16, x17`.
+                        for lane in 0..2u8 {
+                            push_u32(code, enc_neon_umov(kind, SCRATCH0, va, lane));
+                            push_u32(code, enc_neon_umov(kind, SCRATCH1, vb, lane));
+                            push_u32(
+                                code,
+                                0x9B00_7C00
+                                    | ((SCRATCH1 as u32) << 16)
+                                    | ((SCRATCH0 as u32) << 5)
+                                    | (SCRATCH0 as u32),
+                            );
+                            push_u32(code, enc_neon_ins_gpr(kind, VSCRATCH2, lane, SCRATCH0));
+                        }
+                        if vd != VSCRATCH2 {
+                            push_u32(code, enc_orr_16b(vd, VSCRATCH2, VSCRATCH2));
+                        }
+                    }
+                }
+                SimdBinOp::Div => {
+                    if kind.is_float() {
+                        push_u32(
+                            code,
+                            0x6E20_FC00
+                                | fsz
+                                | ((vb as u32) << 16)
+                                | ((va as u32) << 5)
+                                | (vd as u32),
+                        );
+                    } else {
+                        // Integer vector division lane-by-lane via `sdiv`/`udiv`.
+                        let is64_lane = kind.lane_bytes() == 8;
+                        let sf = if is64_lane { 1u32 << 31 } else { 0 };
+                        let div_opc = if kind.is_unsigned() {
+                            0x1AC0_0800
+                        } else {
+                            0x1AC0_0C00
+                        };
+                        for lane in 0..kind.lanes() {
+                            match kind {
+                                SimdLaneKind::I8x16 | SimdLaneKind::I16x8 => {
+                                    push_u32(code, enc_neon_smov32(kind, SCRATCH0, va, lane));
+                                    push_u32(code, enc_neon_smov32(kind, SCRATCH1, vb, lane));
+                                }
+                                _ => {
+                                    push_u32(code, enc_neon_umov(kind, SCRATCH0, va, lane));
+                                    push_u32(code, enc_neon_umov(kind, SCRATCH1, vb, lane));
+                                }
+                            }
+                            push_u32(
+                                code,
+                                sf | div_opc
+                                    | ((SCRATCH1 as u32) << 16)
+                                    | ((SCRATCH0 as u32) << 5)
+                                    | (SCRATCH0 as u32),
+                            );
+                            push_u32(code, enc_neon_ins_gpr(kind, VSCRATCH2, lane, SCRATCH0));
+                        }
+                        if vd != VSCRATCH2 {
+                            push_u32(code, enc_orr_16b(vd, VSCRATCH2, VSCRATCH2));
+                        }
+                    }
+                }
+                SimdBinOp::And => {
+                    push_u32(
+                        code,
+                        0x4E20_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::Or => {
+                    push_u32(code, enc_orr_16b(vd, va, vb));
+                }
+                SimdBinOp::Xor => {
+                    push_u32(
+                        code,
+                        0x6E20_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::AndNot => {
+                    // `bic vD.16b, vA.16b, vB.16b` (`vA & ~vB`)
+                    push_u32(
+                        code,
+                        0x4E60_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::Shl => {
+                    push_u32(
+                        code,
+                        0x6E20_4400
+                            | sz_bits
+                            | ((vb as u32) << 16)
+                            | ((va as u32) << 5)
+                            | (vd as u32),
+                    );
+                }
+                SimdBinOp::Shr => {
+                    // Negate `vb` into `v0`, then `sshl` (signed) or `ushl` (unsigned).
+                    push_u32(
+                        code,
+                        0x6E20_B800 | sz_bits | ((vb as u32) << 5) | (VSCRATCH2 as u32),
+                    );
+                    let sh_base = if kind.is_unsigned() {
+                        0x6E20_4400
+                    } else {
+                        0x4E20_4400
+                    };
+                    push_u32(
+                        code,
+                        sh_base
+                            | sz_bits
+                            | ((VSCRATCH2 as u32) << 16)
+                            | ((va as u32) << 5)
+                            | (vd as u32),
+                    );
+                }
+                SimdBinOp::CmpEq => {
+                    let base = if kind.is_float() {
+                        0x4E20_E400 | fsz
+                    } else {
+                        0x6E20_8C00 | sz_bits
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::CmpNe => {
+                    let base = if kind.is_float() {
+                        0x4E20_E400 | fsz
+                    } else {
+                        0x6E20_8C00 | sz_bits
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                    push_u32(code, 0x6E20_5800 | ((vd as u32) << 5) | (vd as u32)); // mvn vD.16b, vD.16b
+                }
+                SimdBinOp::CmpGt => {
+                    let base = if kind.is_float() {
+                        0x6EA0_E400 | fsz
+                    } else if kind.is_unsigned() {
+                        0x6E20_3400 | sz_bits // cmhi
+                    } else {
+                        0x4E20_3400 | sz_bits // cmgt
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::CmpGe => {
+                    let base = if kind.is_float() {
+                        0x6E20_E400 | fsz
+                    } else if kind.is_unsigned() {
+                        0x6E20_3C00 | sz_bits // cmhs
+                    } else {
+                        0x4E20_3C00 | sz_bits // cmge
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::Min | SimdBinOp::Max => {
+                    let is_max = bop == SimdBinOp::Max;
+                    if kind.is_float() {
+                        let base = if is_max { 0x4E20_F400 } else { 0x4EA0_F400 };
+                        push_u32(
+                            code,
+                            base | fsz | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                        );
+                    } else if kind.lane_bytes() <= 4 {
+                        let base = match (is_max, kind.is_unsigned()) {
+                            (true, false) => 0x4E20_6400,  // smax
+                            (true, true) => 0x6E20_6400,   // umax
+                            (false, false) => 0x4E20_6C00, // smin
+                            (false, true) => 0x6E20_6C00,  // umin
+                        };
+                        push_u32(
+                            code,
+                            base | sz_bits | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                        );
+                    } else {
+                        // 64-bit integer `2d` min/max via `cmgt`/`cmhi` + `bsl`!
+                        let cmp_base = if kind.is_unsigned() {
+                            0x6E20_3400 | sz_bits
+                        } else {
+                            0x4E20_3400 | sz_bits
+                        };
+                        push_u32(
+                            code,
+                            cmp_base
+                                | ((vb as u32) << 16)
+                                | ((va as u32) << 5)
+                                | (VSCRATCH2 as u32),
+                        );
+                        let (t_reg, f_reg) = if is_max { (va, vb) } else { (vb, va) };
+                        push_u32(
+                            code,
+                            0x6E60_1C00
+                                | ((f_reg as u32) << 16)
+                                | ((t_reg as u32) << 5)
+                                | (VSCRATCH2 as u32),
+                        );
+                        if vd != VSCRATCH2 {
+                            push_u32(code, enc_orr_16b(vd, VSCRATCH2, VSCRATCH2));
+                        }
+                    }
+                }
+                SimdBinOp::QAdd => {
+                    let base = if kind.is_unsigned() {
+                        0x6E20_0C00 // uqadd
+                    } else {
+                        0x4E20_0C00 // sqadd
+                    };
+                    push_u32(
+                        code,
+                        base | sz_bits | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::QSub => {
+                    let base = if kind.is_unsigned() {
+                        0x6E20_2C00 // uqsub
+                    } else {
+                        0x4E20_2C00 // sqsub
+                    };
+                    push_u32(
+                        code,
+                        base | sz_bits | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::PairwiseAdd => {
+                    let base = if kind.is_float() {
+                        0x6E20_D400 | fsz // faddp
+                    } else {
+                        0x4E20_BC00 | sz_bits // addp
+                    };
+                    push_u32(
+                        code,
+                        base | ((vb as u32) << 16) | ((va as u32) << 5) | (vd as u32),
+                    );
+                }
+                SimdBinOp::ShlScalar | SimdBinOp::ShrScalar => unreachable!(),
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        MirOp::SimdShuffle32 => {
+            let lanes = unpack_shuffle32(inst.aux);
+            let va = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let vb = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
+            let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+
+            if lanes[0] == lanes[1] && lanes[1] == lanes[2] && lanes[2] == lanes[3] {
+                let (src_v, l) = if lanes[0] < 4 {
+                    (va, lanes[0])
+                } else {
+                    (vb, lanes[0] - 4)
+                };
+                let imm5 = neon_imm5(SimdLaneKind::U32x4, l);
+                push_u32(
+                    code,
+                    0x4E00_0400 | (imm5 << 16) | ((src_v as u32) << 5) | (vd as u32),
+                );
+            } else if lanes == [0, 1, 2, 3] {
+                if vd != va {
+                    push_u32(code, enc_orr_16b(vd, va, va));
+                }
+            } else if lanes == [4, 5, 6, 7] {
+                if vd != vb {
+                    push_u32(code, enc_orr_16b(vd, vb, vb));
+                }
+            } else if lanes[0] <= 4
+                && lanes[1] == lanes[0] + 1
+                && lanes[2] == lanes[0] + 2
+                && lanes[3] == lanes[0] + 3
+            {
+                let byte_idx = (lanes[0] * 4) as u32;
+                push_u32(
+                    code,
+                    0x6E00_0000
+                        | ((vb as u32) << 16)
+                        | ((byte_idx & 0xF) << 11)
+                        | ((va as u32) << 5)
+                        | (vd as u32),
+                );
+            } else {
+                for (dst_lane, &m) in lanes.iter().enumerate() {
+                    let (src_v, src_lane) = if m < 4 { (va, m) } else { (vb, m - 4) };
+                    push_u32(
+                        code,
+                        enc_neon_ins_elem(
+                            SimdLaneKind::U32x4,
+                            VSCRATCH2,
+                            dst_lane as u8,
+                            src_v,
+                            src_lane,
+                        ),
+                    );
+                }
+                if vd != VSCRATCH2 {
+                    push_u32(code, enc_orr_16b(vd, VSCRATCH2, VSCRATCH2));
+                }
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        MirOp::SimdExtBytes => {
+            let byte_off = (inst.aux & 0x1F) as u32;
+            let va = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let vb = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
+            let vd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            if byte_off == 0 {
+                if vd != va {
+                    push_u32(code, enc_orr_16b(vd, va, va));
+                }
+            } else if byte_off >= 16 {
+                if vd != vb {
+                    push_u32(code, enc_orr_16b(vd, vb, vb));
+                }
+            } else {
+                push_u32(
+                    code,
+                    0x6E00_0000
+                        | ((vb as u32) << 16)
+                        | ((byte_off & 0xF) << 11)
+                        | ((va as u32) << 5)
+                        | (vd as u32),
+                );
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        MirOp::SimdTernaryAcc => {
+            let (top, kind) = unpack_simd_ternary(inst.aux);
+            // `inst.dst` holds the pre-copied 3rd operand (`acc` or `mask`); load via `VSCRATCH2`
+            // if spilled so it never collides with `FSCRATCH0`/`FSCRATCH1`!
+            let vacc = load_src_fpr(code, frame, func, inst.dst, VSCRATCH2);
+            let va = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let vb = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
+            let fsz = if kind == SimdLaneKind::F64x2 {
+                0x0040_0000
+            } else {
+                0
+            };
+            // Ensure accumulator/mask lives in a register that won't clobber `va`/`vb` if `vacc == va` or `vacc == vb`?
+            // Note: ARM64 `fmla`, `fmls`, and `bsl` read all 3 source registers (`vD, vN, vM`) simultaneously
+            // before writing `vD`, even when `vD == vN` or `vD == vM`!
+            let work = if matches!(top, SimdTernaryOp::Blendv8 | SimdTernaryOp::Blendv32 | SimdTernaryOp::Blendv64)
+                && (vacc == va || vacc == vb)
+            {
+                push_u32(code, enc_orr_16b(VSCRATCH3, vacc, vacc));
+                VSCRATCH3
+            } else {
+                vacc
+            };
+            match top {
+                SimdTernaryOp::Fma => {
+                    push_u32(
+                        code,
+                        0x4E20_CC00 | fsz | ((vb as u32) << 16) | ((va as u32) << 5) | (work as u32),
+                    );
+                }
+                SimdTernaryOp::Fms => {
+                    push_u32(
+                        code,
+                        0x4EA0_CC00 | fsz | ((vb as u32) << 16) | ((va as u32) << 5) | (work as u32),
+                    );
+                }
+                SimdTernaryOp::BitSelect => {
+                    push_u32(
+                        code,
+                        0x6E60_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (work as u32),
+                    );
+                }
+                SimdTernaryOp::Blendv8 => {
+                    // Broadcast byte sign bit across all 8 bits (`sshr vWork.16b, vWork.16b, #7`), then `bsl`!
+                    push_u32(code, 0x4F09_0400 | ((work as u32) << 5) | (work as u32));
+                    push_u32(
+                        code,
+                        0x6E60_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (work as u32),
+                    );
+                }
+                SimdTernaryOp::Blendv32 => {
+                    // Broadcast 32-bit sign bit (`sshr vWork.4s, vWork.4s, #31`), then `bsl`!
+                    push_u32(code, 0x4F21_0400 | ((work as u32) << 5) | (work as u32));
+                    push_u32(
+                        code,
+                        0x6E60_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (work as u32),
+                    );
+                }
+                SimdTernaryOp::Blendv64 => {
+                    // Broadcast 64-bit sign bit (`sshr vWork.2d, vWork.2d, #63`), then `bsl`!
+                    push_u32(code, 0x4F41_0400 | ((work as u32) << 5) | (work as u32));
+                    push_u32(
+                        code,
+                        0x6E60_1C00 | ((vb as u32) << 16) | ((va as u32) << 5) | (work as u32),
+                    );
+                }
+            }
+            let vd = dst_fpr(frame, inst.dst, VSCRATCH2);
+            if vd != work {
+                push_u32(code, enc_orr_16b(vd, work, work));
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, vd);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }

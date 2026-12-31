@@ -17,6 +17,7 @@ pub mod layout_euler;
 pub mod lexer;
 pub mod liveness;
 pub mod mir;
+pub mod simd;
 
 use crate::algebra::{ComputeBackend, ParallelCpuBackend, SequentialBackend};
 use crate::codegen_aarch64::emit_aarch64_elf_full;

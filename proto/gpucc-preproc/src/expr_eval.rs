@@ -132,6 +132,8 @@ pub fn is_known_builtin(name: &str) -> bool {
             | "__builtin_types_compatible_p"
             | "__builtin_choose_expr"
             | "__builtin_offsetof"
+            | "__builtin_shufflevector"
+            | "__builtin_convertvector"
             | "__builtin_clz"
             | "__builtin_clzs"
             | "__builtin_clzl"

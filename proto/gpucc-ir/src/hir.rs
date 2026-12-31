@@ -94,7 +94,10 @@ pub enum HirType {
     Struct(StructId),
     Array { elem: TypeId, len: u32 },
     FnPtr(u32),
+    Vector { elem: TypeId, lanes: u8 },
 }
+
+pub type HirTypeKind = HirType;
 
 #[derive(Clone, Debug)]
 pub struct HirStructDef {
@@ -117,6 +120,7 @@ pub struct HirTypeTable {
     union_by_name: HashMap<String, StructId>,
     ptr_cache: HashMap<TypeId, TypeId>,
     array_cache: HashMap<(TypeId, u32), TypeId>,
+    vector_cache: HashMap<(TypeId, u8), TypeId>,
     fn_ptr_cache: HashMap<HirFnSig, TypeId>,
     /// Signedness of plain `char` (C99 §6.2.5p15 leaves it to the ABI): `false` on x86-64 SysV,
     /// `true` on AArch64 AAPCS64 (matching `gcc`/`clang` on `aarch64-linux`).
@@ -168,6 +172,7 @@ impl HirTypeTable {
             union_by_name: HashMap::new(),
             ptr_cache: HashMap::new(),
             array_cache: HashMap::new(),
+            vector_cache: HashMap::new(),
             fn_ptr_cache: HashMap::new(),
             char_is_unsigned: false,
         };
@@ -239,6 +244,16 @@ impl HirTypeTable {
         let id = TypeId(self.types.len() as u32);
         self.types.push(HirType::Array { elem, len });
         self.array_cache.insert((elem, len), id);
+        id
+    }
+
+    pub fn intern_vector(&mut self, elem: TypeId, lanes: u8) -> TypeId {
+        if let Some(&id) = self.vector_cache.get(&(elem, lanes)) {
+            return id;
+        }
+        let id = TypeId(self.types.len() as u32);
+        self.types.push(HirType::Vector { elem, lanes });
+        self.vector_cache.insert((elem, lanes), id);
         id
     }
 
@@ -348,6 +363,7 @@ impl HirTypeTable {
             HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) | HirType::FnPtr(_) => 8,
             HirType::Struct(sid) => self.structs[sid.0 as usize].layout.total_size,
             HirType::Array { elem, len } => self.size_of(*elem) * (*len),
+            HirType::Vector { elem, lanes } => self.size_of(*elem) * (*lanes as u32),
         }
     }
 
@@ -359,6 +375,7 @@ impl HirTypeTable {
             HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) | HirType::FnPtr(_) => 8,
             HirType::Struct(sid) => self.structs[sid.0 as usize].layout.align,
             HirType::Array { elem, .. } => self.align_of(*elem),
+            HirType::Vector { elem, lanes } => (self.size_of(*elem) * (*lanes as u32)).max(16),
         }
     }
 
@@ -404,6 +421,7 @@ impl HirTypeTable {
             }
             HirType::Array { elem, len } => format!("a{}_{}", len, self.mangle_name(*elem)),
             HirType::FnPtr(sig_id) => format!("fn_{sig_id}"),
+            HirType::Vector { elem, lanes } => format!("v{}_{}", lanes, self.mangle_name(*elem)),
         }
     }
 
@@ -480,6 +498,10 @@ impl HirTypeTable {
             ParsedTypeSpec::Array(inner, len) => {
                 let inner_id = self.resolve_parsed_type(inner, type_subst)?;
                 Ok(self.intern_array(inner_id, *len))
+            }
+            ParsedTypeSpec::VectorBytes(inner, vec_bytes) => {
+                let inner_id = self.resolve_parsed_type(inner, type_subst)?;
+                crate::simd::apply_vector_size_to_type(inner_id, *vec_bytes, self)
             }
             ParsedTypeSpec::FnPtr {
                 ret,
@@ -652,6 +674,8 @@ pub enum HirOpKind {
         args_start: u32,
         args_len: u16,
     },
+    /// 128-bit SIMD vector operation (`V128`: NEON / SSE2 / SSE4.1 / GNU vector extensions).
+    Simd(crate::simd::HirSimdOp),
 }
 
 #[derive(Clone, Debug)]
@@ -1446,6 +1470,10 @@ fn merge_func_local_types(
                 let m_elem = type_remap[elem.0 as usize];
                 dst_types.intern_array(m_elem, len)
             }
+            HirType::Vector { elem, lanes } => {
+                let m_elem = type_remap[elem.0 as usize];
+                dst_types.intern_vector(m_elem, lanes)
+            }
             HirType::Struct(sid) => {
                 let m_sid = struct_remap[sid.0 as usize];
                 let tid = TypeId(dst_types.types.len() as u32);
@@ -1513,6 +1541,9 @@ fn merge_func_local_types(
             HirOpKind::Assign { target, .. }
             | HirOpKind::CompoundAssign { target, .. }
             | HirOpKind::IncDec { target, .. } => map_lval(target),
+            HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLaneDyn { elem_ty, .. }) => {
+                map_ty(elem_ty);
+            }
             _ => {}
         }
     }
@@ -1803,7 +1834,7 @@ fn scan_top_level_items<B: ComputeBackend>(
             i += 1; // past `>`
 
             let (exec_space, is_static, _has_extern, _is_constant, after_quals) =
-                parse_qualifiers(&tu.tokens, i);
+                parse_qualifiers(tu.src, &tu.tokens, i);
             i = after_quals;
 
             // Find function name + `(`
@@ -1846,7 +1877,7 @@ fn scan_top_level_items<B: ComputeBackend>(
         // 3. Top-level CUDA `__constant__` variable, concrete function, `extern` prototype, OR
         //    top-level global variable!
         let (exec_space, is_static, has_extern, is_constant, after_quals) =
-            parse_qualifiers(&tu.tokens, i);
+            parse_qualifiers(tu.src, &tu.tokens, i);
         let linkage = if is_static {
             SymLinkage::Local
         } else {
@@ -1950,6 +1981,13 @@ fn scan_top_level_items<B: ComputeBackend>(
         let mut top_end = i;
         while top_end < n {
             if tu.dyck.depth[top_end] == 0 {
+                // Skip GNU `__attribute__((...))` so its `(` is never mistaken for a function parameter list!
+                if let Some(after_attr) =
+                    crate::simd::is_gnu_attribute_at(tu.src, &tu.tokens, &tu.dyck, top_end)
+                {
+                    top_end = after_attr;
+                    continue;
+                }
                 match tu.tokens.kinds[top_end] {
                     TokKind::LParen if first_top_lparen.is_none() => {
                         first_top_lparen = Some(top_end);
@@ -1999,8 +2037,14 @@ fn scan_top_level_items<B: ComputeBackend>(
         let name = tu.tokens.text(&tu.src, name_tok).to_string();
         let ret_range = (i, name_tok);
         let rparen = tu.dyck.match_idx[lparen] as usize;
-        if rparen + 1 < n && tu.tokens.kinds[rparen + 1] == TokKind::LBrace {
-            let lbrace = rparen + 1;
+        let mut after_params = rparen + 1;
+        while let Some(after_attr) =
+            crate::simd::is_gnu_attribute_at(tu.src, &tu.tokens, &tu.dyck, after_params)
+        {
+            after_params = after_attr;
+        }
+        if after_params < n && tu.tokens.kinds[after_params] == TokKind::LBrace {
+            let lbrace = after_params;
             let rbrace = tu.dyck.match_idx[lbrace] as usize;
             raw_funcs.push(RawFuncSpan {
                 tu_idx,
@@ -2013,7 +2057,7 @@ fn scan_top_level_items<B: ComputeBackend>(
             });
             // O(1) jump over function body!
             i = rbrace + 1;
-        } else if rparen + 1 < n && tu.tokens.kinds[rparen + 1] == TokKind::Semi {
+        } else if after_params < n && tu.tokens.kinds[after_params] == TokKind::Semi {
             raw_funcs.push(RawFuncSpan {
                 tu_idx,
                 name,
@@ -2023,7 +2067,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                 params_paren_tok: lparen,
                 body_brace_tok: None,
             });
-            i = rparen + 2;
+            i = after_params + 1;
         } else {
             return Err(format!("expected `{{` or `;` after `{name}(...)`"));
         }
@@ -2034,7 +2078,7 @@ fn scan_top_level_items<B: ComputeBackend>(
 
 /// Parse leading storage / execution-space qualifiers, returning
 /// `(exec_space, is_static, has_extern, is_constant, next_token)`.
-fn parse_qualifiers(tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, bool, bool, usize) {
+fn parse_qualifiers(src: &str, tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, bool, bool, usize) {
     let n = tokens.len();
     let mut has_host = false;
     let mut has_device = false;
@@ -2044,6 +2088,9 @@ fn parse_qualifiers(tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, bool, 
     let mut is_constant = false;
     while i < n {
         match tokens.kinds[i] {
+            TokKind::Ident if tokens.text(src, i) == "__extension__" => {
+                i += 1;
+            }
             TokKind::KwExtern => {
                 has_extern = true;
                 i += 1;
@@ -3430,6 +3477,47 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return Ok(stmts);
         }
 
+        // Brace-enclosed SIMD vector initializer (`float32x4_t v = { a, b, c, d };`)
+        if matches!(self.ctx.types.get(var_ty), HirType::Vector { .. }) {
+            if let Some((is, _ie)) = init_range
+                && self.tokens.kinds[is] == TokKind::LBrace
+            {
+                let items = split_brace_init_items(self.tokens, self.dyck, is);
+                let mut elem_ops = Vec::with_capacity(items.len());
+                for (es, ee) in items {
+                    elem_ops.push(self.lower_expr_span(es, ee, scope)?);
+                }
+                let vec_init = crate::simd::build_vector_from_elements(
+                    var_ty,
+                    &elem_ops,
+                    &mut self.ops,
+                    self.ctx.types,
+                    |ops, _types, op, target_ty| {
+                        let cur_ty = ops[op.0 as usize].ty;
+                        if cur_ty == target_ty || target_ty == HirTypeTable::VOID {
+                            op
+                        } else {
+                            let id = HirOpId(ops.len() as u32);
+                            ops.push(HirOp {
+                                kind: HirOpKind::Cast { arg: op, target_ty },
+                                ty: target_ty,
+                            });
+                            id
+                        }
+                    },
+                )?;
+                let sym = self.declare_sym(var_name, var_ty, scope, false);
+                let sid = self.push_stmt(
+                    HirStmt::VarDecl {
+                        sym,
+                        init: Some(vec_init),
+                    },
+                    scope,
+                );
+                return Ok(vec![sid]);
+            }
+        }
+
         // Brace-enclosed struct/union initializer (`struct Pair p = {a, b};` or `union Bits u = {3.14};`)
         if let HirType::Struct(sid) = *self.ctx.types.get(var_ty) {
             if let Some((is, _ie)) = init_range {
@@ -3865,9 +3953,22 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 Ok((HirLValue::Deref(ptr_op), elem_ty))
             }
             ExprNodeKind::Index => {
-                let base_op = self.lower_cartesian_node(tree, tree.left[node as usize], scope)?;
+                let lhs_node = tree.left[node as usize];
                 let idx_op = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
+                let base_op = self.lower_cartesian_node(tree, lhs_node, scope)?;
                 let base_ty = self.ops[base_op.0 as usize].ty;
+                if let HirType::Vector { elem, .. } = *self.ctx.types.get(base_ty) {
+                    let vec_addr = self.lower_address_of_lvalue(tree, lhs_node, scope)?;
+                    let elem_ptr_ty = self.ctx.types.intern_ptr(elem);
+                    let elem_ptr = self.coerce_op(vec_addr, elem_ptr_ty);
+                    return Ok((
+                        HirLValue::Index {
+                            base: elem_ptr,
+                            index: idx_op,
+                        },
+                        elem,
+                    ));
+                }
                 let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) else {
                     return Err("subscripted value is not a pointer".to_string());
                 };
@@ -4182,6 +4283,44 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let arg = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
                 Ok(self.coerce_op(arg, target_ty))
             }
+            ExprNodeKind::CompoundLit { ty, lbrace_tok } => {
+                let target_ty = self.ctx.types.resolve_parsed_type(ty, self.type_subst)?;
+                let items = split_brace_init_items(self.tokens, self.dyck, *lbrace_tok);
+                if matches!(self.ctx.types.get(target_ty), HirType::Vector { .. }) {
+                    let mut elem_ops = Vec::with_capacity(items.len());
+                    for (es, ee) in items {
+                        elem_ops.push(self.lower_expr_span(es, ee, scope)?);
+                    }
+                    return crate::simd::build_vector_from_elements(
+                        target_ty,
+                        &elem_ops,
+                        &mut self.ops,
+                        self.ctx.types,
+                        |ops, _types, op, dst_ty| {
+                            let cur_ty = ops[op.0 as usize].ty;
+                            if cur_ty == dst_ty || dst_ty == HirTypeTable::VOID {
+                                op
+                            } else {
+                                let id = HirOpId(ops.len() as u32);
+                                ops.push(HirOp {
+                                    kind: HirOpKind::Cast {
+                                        arg: op,
+                                        target_ty: dst_ty,
+                                    },
+                                    ty: dst_ty,
+                                });
+                                id
+                            }
+                        },
+                    );
+                }
+                if items.is_empty() {
+                    let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                    return Ok(self.coerce_op(z, target_ty));
+                }
+                let first = self.lower_expr_span(items[0].0, items[0].1, scope)?;
+                Ok(self.coerce_op(first, target_ty))
+            }
             ExprNodeKind::PostfixIncDec { is_inc } => {
                 let lhs_node = tree.left[node as usize];
                 let (lval, lval_ty) = self.lower_lvalue(tree, lhs_node, scope)?;
@@ -4270,7 +4409,20 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     UnaryExprOp::Neg => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
-                        let prom_ty = promote_c99_integer(self.ops[arg_raw.0 as usize].ty);
+                        let arg_ty = self.ops[arg_raw.0 as usize].ty;
+                        if let Some(kind) =
+                            crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
+                        {
+                            return Ok(self.push_op(
+                                HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
+                                    op: crate::simd::SimdUnaryOp::Neg,
+                                    arg: arg_raw,
+                                    kind,
+                                }),
+                                arg_ty,
+                            ));
+                        }
+                        let prom_ty = promote_c99_integer(arg_ty);
                         let arg = self.coerce_op(arg_raw, prom_ty);
                         Ok(self.push_op(
                             HirOpKind::Unary {
@@ -4282,7 +4434,23 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     UnaryExprOp::BitNot => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
-                        let prom_ty = promote_c99_integer(self.ops[arg_raw.0 as usize].ty);
+                        let arg_ty = self.ops[arg_raw.0 as usize].ty;
+                        if let Some(kind) =
+                            crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
+                        {
+                            if kind.is_float() {
+                                return Err("invalid operand to `~` (floating-point vector)".to_string());
+                            }
+                            return Ok(self.push_op(
+                                HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
+                                    op: crate::simd::SimdUnaryOp::BitNot,
+                                    arg: arg_raw,
+                                    kind,
+                                }),
+                                arg_ty,
+                            ));
+                        }
+                        let prom_ty = promote_c99_integer(arg_ty);
                         let arg = self.coerce_op(arg_raw, prom_ty);
                         Ok(self.push_op(
                             HirOpKind::Unary {
@@ -4346,6 +4514,33 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let base = self.lower_cartesian_node(tree, tree.left[node as usize], scope)?;
                 let index = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
                 let base_ty = self.ops[base.0 as usize].ty;
+                if let HirType::Vector { elem, lanes } = *self.ctx.types.get(base_ty) {
+                    let kind = crate::simd::SimdLaneKind::from_hir_type(base_ty, self.ctx.types)
+                        .ok_or_else(|| "invalid SIMD vector type".to_string())?;
+                    if let Some(const_idx) = crate::simd::eval_const_hir_int(&self.ops, index) {
+                        if const_idx < 0 || const_idx >= lanes as i64 {
+                            return Err(format!(
+                                "SIMD vector lane index {const_idx} out of bounds 0..{lanes}"
+                            ));
+                        }
+                        return Ok(self.push_op(
+                            HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLane {
+                                vec: base,
+                                lane: const_idx as u8,
+                                kind,
+                            }),
+                            elem,
+                        ));
+                    }
+                    return Ok(self.push_op(
+                        HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLaneDyn {
+                            vec: base,
+                            index,
+                            elem_ty: elem,
+                        }),
+                        elem,
+                    ));
+                }
                 let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) else {
                     return Err("indexed value is not a pointer".to_string());
                 };
@@ -4473,6 +4668,42 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         ));
                     }
                 }
+                if matches!(self.ctx.types.get(lval_ty), HirType::Vector { .. }) {
+                    // Lower vector compound assignment (`v += rhs`, `v <<= 2`, ...) via `v = v <op> rhs`.
+                    let cur_val = self.lower_cartesian_node(tree, lhs_node, scope)?;
+                    let (vkind, vty) = crate::simd::lower_vector_binary_op(
+                        bop,
+                        cur_val,
+                        rhs_raw,
+                        &mut self.ops,
+                        self.ctx.types,
+                        |ops, _types, op_id, dst_ty| {
+                            let cty = ops[op_id.0 as usize].ty;
+                            if cty == dst_ty || dst_ty == HirTypeTable::VOID {
+                                op_id
+                            } else {
+                                let id = HirOpId(ops.len() as u32);
+                                ops.push(HirOp {
+                                    kind: HirOpKind::Cast {
+                                        arg: op_id,
+                                        target_ty: dst_ty,
+                                    },
+                                    ty: dst_ty,
+                                });
+                                id
+                            }
+                        },
+                    )?;
+                    let computed = self.push_op(vkind, vty);
+                    let final_v = self.coerce_op(computed, lval_ty);
+                    return Ok(self.push_op(
+                        HirOpKind::Assign {
+                            target: lval,
+                            value: final_v,
+                        },
+                        lval_ty,
+                    ));
+                }
                 Ok(self.push_op(
                     HirOpKind::CompoundAssign {
                         op: bop,
@@ -4521,6 +4752,36 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         },
                         HirTypeTable::I32,
                     ));
+                }
+
+                // GNU / Clang 128-bit SIMD vector binary operators (`+`, `-`, `*`, `/`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`):
+                if matches!(self.ctx.types.get(lty), HirType::Vector { .. })
+                    || matches!(self.ctx.types.get(rty), HirType::Vector { .. })
+                {
+                    let (vkind, vty) = crate::simd::lower_vector_binary_op(
+                        hir_op,
+                        lhs_raw,
+                        rhs_raw,
+                        &mut self.ops,
+                        self.ctx.types,
+                        |ops, _types, op_id, dst_ty| {
+                            let cty = ops[op_id.0 as usize].ty;
+                            if cty == dst_ty || dst_ty == HirTypeTable::VOID {
+                                op_id
+                            } else {
+                                let id = HirOpId(ops.len() as u32);
+                                ops.push(HirOp {
+                                    kind: HirOpKind::Cast {
+                                        arg: op_id,
+                                        target_ty: dst_ty,
+                                    },
+                                    ty: dst_ty,
+                                });
+                                id
+                            }
+                        },
+                    )?;
+                    return Ok(self.push_op(vkind, vty));
                 }
 
                 let lhs_ptr = match *self.ctx.types.get(lty) {
@@ -5088,7 +5349,28 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     Ok(Some(fence))
                 }
             }
-            _ => Ok(None),
+            _ => crate::simd::try_lower_simd_builtin_call(
+                name,
+                args,
+                &mut self.ops,
+                self.ctx.types,
+                |ops, _types, op_id, dst_ty| {
+                    let cty = ops[op_id.0 as usize].ty;
+                    if cty == dst_ty || dst_ty == HirTypeTable::VOID {
+                        op_id
+                    } else {
+                        let id = HirOpId(ops.len() as u32);
+                        ops.push(HirOp {
+                            kind: HirOpKind::Cast {
+                                arg: op_id,
+                                target_ty: dst_ty,
+                            },
+                            ty: dst_ty,
+                        });
+                        id
+                    }
+                },
+            ),
         }
     }
 
@@ -5237,8 +5519,11 @@ fn unify_template_param(
                 unify_template_param(inner, actual_inner, type_params, types, deduced);
             }
         }
-        ParsedTypeSpec::Array(inner, _) => {
-            if let HirType::Array { elem, .. } | HirType::Ptr(elem) = *types.get(actual) {
+        ParsedTypeSpec::Array(inner, _) | ParsedTypeSpec::VectorBytes(inner, _) => {
+            if let HirType::Array { elem, .. }
+            | HirType::Vector { elem, .. }
+            | HirType::Ptr(elem) = *types.get(actual)
+            {
                 unify_template_param(inner, elem, type_params, types, deduced);
             }
         }
@@ -5323,6 +5608,72 @@ fn lower_function_body<B: ComputeBackend>(
     undefined.sort_unstable();
     if let Some(label) = undefined.first() {
         return Err(format!("use of undeclared label `{label}` in function `{name}`"));
+    }
+
+    // Validate SIMD vector type-safety: reject `scalar <-> Vector` casts and boolean/branch conditions on vectors
+    // cleanly at compile time rather than allowing GPR <-> V128 `MirOp::Copy` / `ConstInt` mismatches in codegen.
+    let is_vec_ty = |t: TypeId, tbl: &HirTypeTable| matches!(tbl.get(t), HirType::Vector { .. });
+    for op in &builder.ops {
+        match &op.kind {
+            HirOpKind::Cast { arg, target_ty } if *target_ty != HirTypeTable::VOID => {
+                let src_ty = builder.ops[arg.0 as usize].ty;
+                if is_vec_ty(src_ty, builder.ctx.types) != is_vec_ty(*target_ty, builder.ctx.types) {
+                    return Err(format!(
+                        "cannot convert between `{}` and SIMD vector type `{}` in function `{name}`",
+                        builder.ctx.types.mangle_name(src_ty),
+                        builder.ctx.types.mangle_name(*target_ty)
+                    ));
+                }
+            }
+            HirOpKind::Unary {
+                op: HirUnaryOp::LogNot,
+                arg,
+            } => {
+                if is_vec_ty(builder.ops[arg.0 as usize].ty, builder.ctx.types) {
+                    return Err(format!(
+                        "SIMD vector value cannot be used as scalar operand to `!` in function `{name}`"
+                    ));
+                }
+            }
+            HirOpKind::Ternary { cond, .. } => {
+                if is_vec_ty(builder.ops[cond.0 as usize].ty, builder.ctx.types) {
+                    return Err(format!(
+                        "SIMD vector value cannot be used as scalar `?:` condition in function `{name}`"
+                    ));
+                }
+            }
+            HirOpKind::Binary {
+                op: HirBinOp::LogAnd | HirBinOp::LogOr,
+                lhs,
+                rhs,
+            } => {
+                if is_vec_ty(builder.ops[lhs.0 as usize].ty, builder.ctx.types)
+                    || is_vec_ty(builder.ops[rhs.0 as usize].ty, builder.ctx.types)
+                {
+                    return Err(format!(
+                        "SIMD vector value cannot be used in logical `&&` / `||` in function `{name}`"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in &builder.stmts {
+        let cond_opt = match stmt {
+            HirStmt::If { cond, .. }
+            | HirStmt::While { cond, .. }
+            | HirStmt::DoWhile { cond, .. }
+            | HirStmt::For { cond, .. }
+            | HirStmt::Switch { cond, .. } => Some(*cond),
+            _ => None,
+        };
+        if let Some(c) = cond_opt
+            && is_vec_ty(builder.ops[c.0 as usize].ty, builder.ctx.types)
+        {
+            return Err(format!(
+                "SIMD vector value cannot be used as scalar branch/switch condition in function `{name}`"
+            ));
+        }
     }
 
     // Run Pass 4 Tarjan-Vishkin / Wyllie Stackless Euler-Tour Scan over the function's scopes & AST!

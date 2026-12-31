@@ -17,6 +17,10 @@ use crate::hir::{GlobalSectionKind, SymLinkage};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
+use crate::simd::{
+    unpack_shuffle32, unpack_simd_bin, unpack_simd_lane_idx, unpack_simd_ternary,
+    unpack_simd_unary, SimdBinOp, SimdLaneKind, SimdTernaryOp, SimdUnaryOp,
+};
 
 const RAX: u8 = 0;
 const RCX: u8 = 1;
@@ -48,6 +52,8 @@ const CALLEE_FPRS: &[u8] = &[];
 
 const XMM_SCRATCH0: u8 = 14;
 const XMM_SCRATCH1: u8 = 15;
+const XMM_MASK0: u8 = 0; // implicit mask register for SSE4.1 `blendvps`/`blendvpd`/`pblendvb`
+const XMM_SCRATCH2: u8 = 1; // unallocated caller XMM scratch inside non-call SIMD instructions
 
 /// Emit a valid `EM_X86_64` ELF64 `.o` object file from a host `MirModule`.
 pub fn emit_x86_64_elf(module: &MirModule) -> Result<Vec<u8>, String> {
@@ -207,9 +213,14 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                     cur_xmm = 0;
                     cur_stack = 0;
                 }
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     if cur_xmm < 8 {
                         cur_xmm += 1;
+                    } else if inst.ty == MirType::V128 {
+                        if cur_stack % 2 != 0 {
+                            cur_stack += 1;
+                        }
+                        cur_stack += 2;
                     } else {
                         cur_stack += 1;
                     }
@@ -361,10 +372,16 @@ fn emit_x86_64_function(
                     stack_m += words;
                 }
             }
-        } else if pty.is_float() {
+        } else if pty.is_fp_or_simd() {
             if xmm_i < 8 {
                 param_locs.push(X86ParamLoc::Xmm(xmm_i));
                 xmm_i += 1;
+            } else if pty == MirType::V128 {
+                if stack_m % 2 != 0 {
+                    stack_m += 1;
+                }
+                param_locs.push(X86ParamLoc::Stack(stack_m));
+                stack_m += 2;
             } else {
                 param_locs.push(X86ParamLoc::Stack(stack_m));
                 stack_m += 1;
@@ -638,7 +655,11 @@ fn emit_x86_64_inst(
             X86ParamLoc::Xmm(reg) => {
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != reg {
-                    emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, reg);
+                    if inst.ty == MirType::V128 {
+                        emit_movups_rr(code, fd, reg);
+                    } else {
+                        emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, reg);
+                    }
                 }
                 x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             }
@@ -659,9 +680,13 @@ fn emit_x86_64_inst(
             }
             X86ParamLoc::Stack(slot_m) => {
                 let rbp_disp = 16 + (slot_m as i32) * 8;
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
-                    emit_mov_fp_load(code, inst.ty == MirType::F64, fd, RBP, rbp_disp);
+                    if inst.ty == MirType::V128 {
+                        emit_movdqu_load(code, fd, RBP, rbp_disp);
+                    } else {
+                        emit_mov_fp_load(code, inst.ty == MirType::F64, fd, RBP, rbp_disp);
+                    }
                     x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = x86_dst_gpr(frame, inst.dst, R10);
@@ -708,12 +733,15 @@ fn emit_x86_64_inst(
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Copy => {
-            if inst.ty.is_float() {
-                let is_f64 = inst.ty == MirType::F64;
+            if inst.ty.is_fp_or_simd() {
                 let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                 if fd != fs {
-                    emit_mov_fp_reg(code, is_f64, fd, fs);
+                    if inst.ty == MirType::V128 {
+                        emit_movups_rr(code, fd, fs);
+                    } else {
+                        emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, fs);
+                    }
                 }
                 x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
@@ -1088,9 +1116,13 @@ fn emit_x86_64_inst(
         }
         MirOp::Load | MirOp::AtomicLoad => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
-                emit_mov_fp_load(code, inst.ty == MirType::F64, fd, rptr, 0);
+                if inst.ty == MirType::V128 {
+                    emit_movdqu_load(code, fd, rptr, 0);
+                } else {
+                    emit_mov_fp_load(code, inst.ty == MirType::F64, fd, rptr, 0);
+                }
                 x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rd = x86_dst_gpr(frame, inst.dst, R11);
@@ -1107,9 +1139,13 @@ fn emit_x86_64_inst(
         }
         MirOp::Store | MirOp::AtomicStore => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let fs = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH0);
-                emit_mov_fp_store(code, inst.ty == MirType::F64, fs, rptr, 0);
+                if inst.ty == MirType::V128 {
+                    emit_movdqu_store(code, fs, rptr, 0);
+                } else {
+                    emit_mov_fp_store(code, inst.ty == MirType::F64, fs, rptr, 0);
+                }
             } else {
                 let rv = x86_load_gpr(code, frame, inst.src1, R11);
                 match inst.ty {
@@ -1158,15 +1194,26 @@ fn emit_x86_64_inst(
                 *call_xmm_i = 0;
                 *call_stack_m = 0;
             }
-            if inst.ty.is_float() {
+            if inst.ty.is_fp_or_simd() {
                 let is_f64 = inst.ty == MirType::F64;
                 let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                 if *call_xmm_i < 8 {
                     let dst_xmm = *call_xmm_i;
                     *call_xmm_i += 1;
                     if fs != dst_xmm {
-                        emit_mov_fp_reg(code, is_f64, dst_xmm, fs);
+                        if inst.ty == MirType::V128 {
+                            emit_movups_rr(code, dst_xmm, fs);
+                        } else {
+                            emit_mov_fp_reg(code, is_f64, dst_xmm, fs);
+                        }
                     }
+                } else if inst.ty == MirType::V128 {
+                    if *call_stack_m % 2 != 0 {
+                        *call_stack_m += 1;
+                    }
+                    let sp_disp = (*call_stack_m as i32) * 8;
+                    *call_stack_m += 2;
+                    emit_movdqu_store(code, fs, RSP, sp_disp);
                 } else {
                     let sp_disp = (*call_stack_m as i32) * 8;
                     *call_stack_m += 1;
@@ -1233,10 +1280,14 @@ fn emit_x86_64_inst(
                 addend: -4,
             });
             if inst.dst != NO_VREG {
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                     if fd != 0 {
-                        emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, 0);
+                        if inst.ty == MirType::V128 {
+                            emit_movups_rr(code, fd, 0);
+                        } else {
+                            emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, 0);
+                        }
                     }
                     x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
@@ -1260,10 +1311,14 @@ fn emit_x86_64_inst(
             }
             code.extend_from_slice(&[0xFF, 0xD0 | (rfn & 7)]); // call *%rFn
             if inst.dst != NO_VREG {
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
                     if fd != 0 {
-                        emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, 0);
+                        if inst.ty == MirType::V128 {
+                            emit_movups_rr(code, fd, 0);
+                        } else {
+                            emit_mov_fp_reg(code, inst.ty == MirType::F64, fd, 0);
+                        }
                     }
                     x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
@@ -1328,10 +1383,14 @@ fn emit_x86_64_inst(
         }
         MirOp::Ret => {
             if inst.src0 != NO_VREG {
-                if inst.ty.is_float() {
+                if inst.ty.is_fp_or_simd() {
                     let fs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
                     if fs != 0 {
-                        emit_mov_fp_reg(code, inst.ty == MirType::F64, 0, fs);
+                        if inst.ty == MirType::V128 {
+                            emit_movups_rr(code, 0, fs);
+                        } else {
+                            emit_mov_fp_reg(code, inst.ty == MirType::F64, 0, fs);
+                        }
                     }
                 } else {
                     let rs = x86_load_gpr(code, frame, inst.src0, R10);
@@ -1348,6 +1407,17 @@ fn emit_x86_64_inst(
             }
             code.push(0x5D);
             code.push(0xC3);
+        }
+        MirOp::SimdZero
+        | MirOp::SimdSplat
+        | MirOp::SimdExtractLane
+        | MirOp::SimdUnary
+        | MirOp::SimdInsertLane
+        | MirOp::SimdBinary
+        | MirOp::SimdShuffle32
+        | MirOp::SimdTernaryAcc
+        | MirOp::SimdExtBytes => {
+            emit_x86_64_simd_inst(func, inst, frame, code)?;
         }
         MirOp::GpuReadReg | MirOp::SharedAddr | MirOp::ConstVarAddr => {
             return Err("GPU intrinsic encountered in x86_64 host codegen".to_string());
@@ -1397,13 +1467,16 @@ fn x86_load_fpr(
     match frame.reg_plan.locs[vreg as usize] {
         PhysLoc::FloatReg(r) => r,
         PhysLoc::Spill(slot) => {
-            emit_mov_fp_load(
-                code,
-                func.vreg_types[vreg as usize] == MirType::F64,
-                scratch,
-                RBP,
-                spill_disp(frame, slot),
-            );
+            match func.vreg_types[vreg as usize] {
+                MirType::V128 => {
+                    // 16-byte V128 occupies slots `(slot, slot + 1)`; downward from RBP its
+                    // lower address is `spill_disp(frame, slot + 1)`.
+                    emit_movdqu_load(code, scratch, RBP, spill_disp(frame, slot + 1));
+                }
+                ty => {
+                    emit_mov_fp_load(code, ty == MirType::F64, scratch, RBP, spill_disp(frame, slot));
+                }
+            }
             scratch
         }
         PhysLoc::Reg(_) => unreachable!(),
@@ -1426,13 +1499,14 @@ fn x86_store_fpr_if_spilled(
     freg: u8,
 ) {
     if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
-        emit_mov_fp_store(
-            code,
-            func.vreg_types[vreg as usize] == MirType::F64,
-            freg,
-            RBP,
-            spill_disp(frame, slot),
-        );
+        match func.vreg_types[vreg as usize] {
+            MirType::V128 => {
+                emit_movdqu_store(code, freg, RBP, spill_disp(frame, slot + 1));
+            }
+            ty => {
+                emit_mov_fp_store(code, ty == MirType::F64, freg, RBP, spill_disp(frame, slot));
+            }
+        }
     }
 }
 
@@ -1612,4 +1686,964 @@ fn emit_mov_fp_store(code: &mut Vec<u8>, is_f64: bool, src_xmm: u8, base: u8, di
     emit_rex(code, false, src_xmm, base);
     code.extend_from_slice(&[0x0F, 0x11]);
     emit_mem_modrm(code, src_xmm, base, disp);
+}
+
+// --- x86-64 SSE2 / SSSE3 / SSE4.1 128-Bit SIMD Encoders ---
+
+fn emit_movups_rr(code: &mut Vec<u8>, dst_xmm: u8, src_xmm: u8) {
+    if dst_xmm != src_xmm {
+        emit_0f_rr(code, false, 0x10, dst_xmm, src_xmm);
+    }
+}
+
+fn emit_movdqu_load(code: &mut Vec<u8>, dst_xmm: u8, base: u8, disp: i32) {
+    code.push(0xF3);
+    emit_rex(code, false, dst_xmm, base);
+    code.extend_from_slice(&[0x0F, 0x6F]);
+    emit_mem_modrm(code, dst_xmm, base, disp);
+}
+
+fn emit_movdqu_store(code: &mut Vec<u8>, src_xmm: u8, base: u8, disp: i32) {
+    code.push(0xF3);
+    emit_rex(code, false, src_xmm, base);
+    code.extend_from_slice(&[0x0F, 0x7F]);
+    emit_mem_modrm(code, src_xmm, base, disp);
+}
+
+fn emit_66_0f_rr(code: &mut Vec<u8>, w64: bool, opc2: u8, reg_dst: u8, rm_src: u8) {
+    code.push(0x66);
+    emit_0f_rr(code, w64, opc2, reg_dst, rm_src);
+}
+
+fn emit_66_0f_rr_imm8(code: &mut Vec<u8>, w64: bool, opc2: u8, reg_dst: u8, rm_src: u8, imm8: u8) {
+    code.push(0x66);
+    emit_0f_rr(code, w64, opc2, reg_dst, rm_src);
+    code.push(imm8);
+}
+
+fn emit_66_0f38_rr(code: &mut Vec<u8>, w64: bool, opc3: u8, reg_dst: u8, rm_src: u8) {
+    code.push(0x66);
+    emit_rex(code, w64, reg_dst, rm_src);
+    code.extend_from_slice(&[0x0F, 0x38, opc3, 0xC0 | ((reg_dst & 7) << 3) | (rm_src & 7)]);
+}
+
+fn emit_66_0f3a_rr_imm8(
+    code: &mut Vec<u8>,
+    w64: bool,
+    opc3: u8,
+    reg_field: u8,
+    rm_field: u8,
+    imm8: u8,
+) {
+    code.push(0x66);
+    emit_rex(code, w64, reg_field, rm_field);
+    code.extend_from_slice(&[
+        0x0F,
+        0x3A,
+        opc3,
+        0xC0 | ((reg_field & 7) << 3) | (rm_field & 7),
+        imm8,
+    ]);
+}
+
+fn emit_0f_rr_imm8(code: &mut Vec<u8>, opc2: u8, reg_dst: u8, rm_src: u8, imm8: u8) {
+    emit_0f_rr(code, false, opc2, reg_dst, rm_src);
+    code.push(imm8);
+}
+
+fn emit_movd_xmm_to_gpr(code: &mut Vec<u8>, is64: bool, gpr: u8, xmm: u8) {
+    // `66 [REX.W] 0F 7E /r`: `reg` = `xmm`, `rm` = `gpr`
+    emit_66_0f_rr(code, is64, 0x7E, xmm, gpr);
+}
+
+fn x86_extract_int_lane(code: &mut Vec<u8>, kind: SimdLaneKind, dst_gpr: u8, src_xmm: u8, lane: u8) {
+    match kind {
+        SimdLaneKind::I8x16 => {
+            emit_66_0f3a_rr_imm8(code, false, 0x14, src_xmm, dst_gpr, lane); // pextrb
+            emit_ext_rr(code, false, 0xBE, dst_gpr, dst_gpr); // movsbl
+        }
+        SimdLaneKind::U8x16 => {
+            emit_66_0f3a_rr_imm8(code, false, 0x14, src_xmm, dst_gpr, lane); // pextrb (zero-extends!)
+        }
+        SimdLaneKind::I16x8 => {
+            emit_66_0f_rr_imm8(code, false, 0xC5, dst_gpr, src_xmm, lane); // pextrw
+            emit_ext_rr(code, false, 0xBF, dst_gpr, dst_gpr); // movswl
+        }
+        SimdLaneKind::U16x8 => {
+            emit_66_0f_rr_imm8(code, false, 0xC5, dst_gpr, src_xmm, lane); // pextrw (zero-extends!)
+        }
+        SimdLaneKind::I32x4 | SimdLaneKind::U32x4 => {
+            if lane == 0 {
+                emit_movd_xmm_to_gpr(code, false, dst_gpr, src_xmm);
+            } else {
+                emit_66_0f3a_rr_imm8(code, false, 0x16, src_xmm, dst_gpr, lane); // pextrd
+            }
+        }
+        SimdLaneKind::I64x2 | SimdLaneKind::U64x2 => {
+            if lane == 0 {
+                emit_movd_xmm_to_gpr(code, true, dst_gpr, src_xmm);
+            } else {
+                emit_66_0f3a_rr_imm8(code, true, 0x16, src_xmm, dst_gpr, lane); // pextrq
+            }
+        }
+        SimdLaneKind::F32x4 | SimdLaneKind::F64x2 => unreachable!(),
+    }
+}
+
+fn x86_insert_int_lane(code: &mut Vec<u8>, kind: SimdLaneKind, dst_xmm: u8, src_gpr: u8, lane: u8) {
+    match kind {
+        SimdLaneKind::I8x16 | SimdLaneKind::U8x16 => {
+            emit_66_0f3a_rr_imm8(code, false, 0x20, dst_xmm, src_gpr, lane); // pinsrb
+        }
+        SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => {
+            emit_66_0f_rr_imm8(code, false, 0xC4, dst_xmm, src_gpr, lane); // pinsrw
+        }
+        SimdLaneKind::I32x4 | SimdLaneKind::U32x4 => {
+            emit_66_0f3a_rr_imm8(code, false, 0x22, dst_xmm, src_gpr, lane); // pinsrd
+        }
+        SimdLaneKind::I64x2 | SimdLaneKind::U64x2 => {
+            emit_66_0f3a_rr_imm8(code, true, 0x22, dst_xmm, src_gpr, lane); // pinsrq
+        }
+        SimdLaneKind::F32x4 | SimdLaneKind::F64x2 => unreachable!(),
+    }
+}
+
+fn emit_x86_64_simd_inst(
+    func: &MirFunc,
+    inst: MirInst,
+    frame: &X86Frame,
+    code: &mut Vec<u8>,
+) -> Result<(), String> {
+    match inst.op {
+        MirOp::SimdZero => {
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            emit_66_0f_rr(code, false, 0xEF, xd, xd); // pxor xd, xd
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        MirOp::SimdSplat => {
+            let kind = SimdLaneKind::from_u16(inst.aux);
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            match kind {
+                SimdLaneKind::F32x4 => {
+                    let xs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+                    emit_movups_rr(code, xd, xs);
+                    emit_0f_rr_imm8(code, 0xC6, xd, xd, 0x00); // shufps xd, xd, 0
+                }
+                SimdLaneKind::F64x2 => {
+                    let xs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+                    emit_movups_rr(code, xd, xs);
+                    emit_66_0f_rr(code, false, 0x14, xd, xd); // unpcklpd xd, xd
+                }
+                SimdLaneKind::I32x4 | SimdLaneKind::U32x4 => {
+                    let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                    emit_movd_gpr_to_xmm(code, false, xd, rs);
+                    emit_66_0f_rr_imm8(code, false, 0x70, xd, xd, 0x00); // pshufd xd, xd, 0
+                }
+                SimdLaneKind::I64x2 | SimdLaneKind::U64x2 => {
+                    let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                    emit_movd_gpr_to_xmm(code, true, xd, rs);
+                    emit_66_0f_rr(code, false, 0x6C, xd, xd); // punpcklqdq xd, xd
+                }
+                SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => {
+                    let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                    emit_movd_gpr_to_xmm(code, false, xd, rs);
+                    // `pshuflw xd, xd, 0` (`F2 [REX] 0F 70 /r 00`) then `pshufd xd, xd, 0`
+                    code.push(0xF2);
+                    emit_0f_rr(code, false, 0x70, xd, xd);
+                    code.push(0x00);
+                    emit_66_0f_rr_imm8(code, false, 0x70, xd, xd, 0x00);
+                }
+                SimdLaneKind::I8x16 | SimdLaneKind::U8x16 => {
+                    let rs = x86_load_gpr(code, frame, inst.src0, R10);
+                    emit_movd_gpr_to_xmm(code, false, xd, rs);
+                    emit_66_0f_rr(code, false, 0x60, xd, xd); // punpcklbw xd, xd
+                    code.push(0xF2);
+                    emit_0f_rr(code, false, 0x70, xd, xd); // pshuflw xd, xd, 0
+                    code.push(0x00);
+                    emit_66_0f_rr_imm8(code, false, 0x70, xd, xd, 0x00); // pshufd xd, xd, 0
+                }
+            }
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        MirOp::SimdExtractLane => {
+            let (lane, kind) = unpack_simd_lane_idx(inst.aux);
+            let xs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            match kind {
+                SimdLaneKind::F32x4 => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    if lane == 0 {
+                        if xd != xs {
+                            emit_mov_fp_reg(code, false, xd, xs);
+                        }
+                    } else {
+                        let imm = lane & 3;
+                        emit_66_0f_rr_imm8(code, false, 0x70, xd, xs, imm); // pshufd xd, xs, lane
+                    }
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdLaneKind::F64x2 => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    if lane == 0 {
+                        if xd != xs {
+                            emit_mov_fp_reg(code, true, xd, xs);
+                        }
+                    } else {
+                        emit_66_0f_rr_imm8(code, false, 0x70, xd, xs, 0xEE); // pshufd high 64b -> low 64b
+                    }
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                _ => {
+                    let rd = x86_dst_gpr(frame, inst.dst, R10);
+                    x86_extract_int_lane(code, kind, rd, xs, lane);
+                    x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+        }
+        MirOp::SimdInsertLane => {
+            let (lane, kind) = unpack_simd_lane_idx(inst.aux);
+            let xs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            emit_movups_rr(code, XMM_SCRATCH2, xs);
+            match kind {
+                SimdLaneKind::F32x4 => {
+                    let xval = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+                    // `insertps xmmScratch2, xval, (lane << 4)`
+                    emit_66_0f3a_rr_imm8(code, false, 0x21, XMM_SCRATCH2, xval, (lane & 3) << 4);
+                }
+                SimdLaneKind::F64x2 => {
+                    let xval = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+                    if lane == 0 {
+                        // `movsd xmmScratch2, xval` preserves upper 64 bits of `xmmScratch2`!
+                        emit_mov_fp_reg(code, true, XMM_SCRATCH2, xval);
+                    } else {
+                        // `unpcklpd xmmScratch2, xval` places `xval[63:0]` into `xmmScratch2[127:64]`!
+                        emit_66_0f_rr(code, false, 0x14, XMM_SCRATCH2, xval);
+                    }
+                }
+                _ => {
+                    let rval = x86_load_gpr(code, frame, inst.src1, R10);
+                    x86_insert_int_lane(code, kind, XMM_SCRATCH2, rval, lane);
+                }
+            }
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            emit_movups_rr(code, xd, XMM_SCRATCH2);
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        MirOp::SimdUnary => {
+            let (uop, kind) = unpack_simd_unary(inst.aux);
+            let xs = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            match uop {
+                SimdUnaryOp::Neg => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    match kind {
+                        SimdLaneKind::F32x4 => {
+                            emit_mov_imm(code, false, R10, 0x8000_0000u32 as i32 as i64);
+                            emit_movd_gpr_to_xmm(code, false, XMM_SCRATCH2, R10);
+                            emit_0f_rr_imm8(code, 0xC6, XMM_SCRATCH2, XMM_SCRATCH2, 0x00);
+                            emit_movups_rr(code, XMM_SCRATCH0, xs);
+                            emit_0f_rr(code, false, 0x57, XMM_SCRATCH0, XMM_SCRATCH2); // xorps
+                        }
+                        SimdLaneKind::F64x2 => {
+                            emit_mov_imm(code, true, R10, 0x8000_0000_0000_0000u64 as i64);
+                            emit_movd_gpr_to_xmm(code, true, XMM_SCRATCH2, R10);
+                            emit_66_0f_rr(code, false, 0x14, XMM_SCRATCH2, XMM_SCRATCH2);
+                            emit_movups_rr(code, XMM_SCRATCH0, xs);
+                            emit_66_0f_rr(code, false, 0x57, XMM_SCRATCH0, XMM_SCRATCH2); // xorpd
+                        }
+                        _ => {
+                            emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2); // zero
+                            let sub_opc = match kind.lane_bytes() {
+                                1 => 0xF8, // psubb
+                                2 => 0xF9, // psubw
+                                4 => 0xFA, // psubd
+                                _ => 0xFB, // psubq
+                            };
+                            emit_66_0f_rr(code, false, sub_opc, XMM_SCRATCH2, xs);
+                            emit_movups_rr(code, XMM_SCRATCH0, XMM_SCRATCH2);
+                        }
+                    }
+                    emit_movups_rr(code, xd, XMM_SCRATCH0);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::BitNot => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    emit_66_0f_rr(code, false, 0x76, XMM_SCRATCH2, XMM_SCRATCH2); // pcmpeqd all-ones
+                    emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, xs); // pxor
+                    emit_movups_rr(code, xd, XMM_SCRATCH2);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::Abs => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    match kind {
+                        SimdLaneKind::F32x4 => {
+                            emit_mov_imm(code, false, R10, 0x7FFF_FFFF);
+                            emit_movd_gpr_to_xmm(code, false, XMM_SCRATCH2, R10);
+                            emit_0f_rr_imm8(code, 0xC6, XMM_SCRATCH2, XMM_SCRATCH2, 0x00);
+                            emit_0f_rr(code, false, 0x54, XMM_SCRATCH2, xs); // andps
+                        }
+                        SimdLaneKind::F64x2 => {
+                            emit_mov_imm(code, true, R10, 0x7FFF_FFFF_FFFF_FFFF);
+                            emit_movd_gpr_to_xmm(code, true, XMM_SCRATCH2, R10);
+                            emit_66_0f_rr(code, false, 0x14, XMM_SCRATCH2, XMM_SCRATCH2);
+                            emit_66_0f_rr(code, false, 0x54, XMM_SCRATCH2, xs); // andpd
+                        }
+                        SimdLaneKind::I8x16 => {
+                            emit_66_0f38_rr(code, false, 0x1C, XMM_SCRATCH2, xs); // pabsb (SSSE3)
+                        }
+                        SimdLaneKind::I16x8 => {
+                            emit_66_0f38_rr(code, false, 0x1D, XMM_SCRATCH2, xs); // pabsw (SSSE3)
+                        }
+                        SimdLaneKind::I32x4 => {
+                            emit_66_0f38_rr(code, false, 0x1E, XMM_SCRATCH2, xs); // pabsd (SSSE3)
+                        }
+                        SimdLaneKind::I64x2 => {
+                            emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
+                            for lane in 0..2u8 {
+                                x86_extract_int_lane(code, SimdLaneKind::I64x2, R10, xs, lane);
+                                emit_mov_reg(code, true, R11, R10);
+                                emit_unary_rm(code, true, 0xF7, 3, R11); // negq %r11
+                                emit_alu_rr(code, true, 0x85, R10, R10); // testq %r10, %r10
+                                emit_0f_rr(code, true, 0x48, R10, R11); // cmovsq %r11, %r10
+                                x86_insert_int_lane(code, SimdLaneKind::I64x2, XMM_SCRATCH2, R10, lane);
+                            }
+                        }
+                        _ => {
+                            emit_movups_rr(code, XMM_SCRATCH2, xs);
+                        }
+                    }
+                    emit_movups_rr(code, xd, XMM_SCRATCH2);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::Sqrt => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    if kind == SimdLaneKind::F64x2 {
+                        emit_66_0f_rr(code, false, 0x51, xd, xs); // sqrtpd
+                    } else {
+                        emit_0f_rr(code, false, 0x51, xd, xs); // sqrtps
+                    }
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::CvtS32ToF32 => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    emit_0f_rr(code, false, 0x5B, xd, xs); // cvtdq2ps
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::CvtF32ToS32 => {
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    code.push(0xF3);
+                    emit_0f_rr(code, false, 0x5B, xd, xs); // cvttps2dq
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::CvtU32ToF32 => {
+                    // Exact IEEE-754 single-rounded `uint32_t -> float` across all 4 lanes via 64-bit `cvtsi2ssq`.
+                    emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
+                    for lane in 0..4u8 {
+                        x86_extract_int_lane(code, SimdLaneKind::U32x4, R10, xs, lane);
+                        code.push(0xF3);
+                        emit_0f_rr(code, true, 0x2A, XMM_SCRATCH1, R10); // cvtsi2ssq r10, xmm15
+                        emit_66_0f3a_rr_imm8(
+                            code,
+                            false,
+                            0x21,
+                            XMM_SCRATCH2,
+                            XMM_SCRATCH1,
+                            lane << 4,
+                        );
+                    }
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    emit_movups_rr(code, xd, XMM_SCRATCH2);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::CvtF32ToU32 => {
+                    // Exact truncating `float -> uint32_t` across all 4 lanes via 64-bit `cvttss2siq`.
+                    emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
+                    for lane in 0..4u8 {
+                        emit_66_0f_rr_imm8(code, false, 0x70, XMM_SCRATCH1, xs, lane);
+                        code.push(0xF3);
+                        emit_0f_rr(code, true, 0x2C, R10, XMM_SCRATCH1); // cvttss2siq xmm15, r10
+                        x86_insert_int_lane(code, SimdLaneKind::U32x4, XMM_SCRATCH2, R10, lane);
+                    }
+                    let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                    emit_movups_rr(code, xd, XMM_SCRATCH2);
+                    x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                }
+                SimdUnaryOp::HAddAll => match kind {
+                    SimdLaneKind::F32x4 => {
+                        emit_movups_rr(code, XMM_SCRATCH2, xs);
+                        // Pair 1: add high 64b (`[2, 3]`) into low 64b (`[0, 1]`)
+                        emit_66_0f_rr_imm8(code, false, 0x70, XMM_SCRATCH1, XMM_SCRATCH2, 0xEE);
+                        emit_0f_rr(code, false, 0x58, XMM_SCRATCH2, XMM_SCRATCH1); // addps
+                        // Pair 2: add lane 1 into lane 0
+                        emit_66_0f_rr_imm8(code, false, 0x70, XMM_SCRATCH1, XMM_SCRATCH2, 0x55);
+                        emit_sse_fp(code, false, 0x58, XMM_SCRATCH2, XMM_SCRATCH1); // addss
+                        let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                        emit_mov_fp_reg(code, false, xd, XMM_SCRATCH2);
+                        x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                    }
+                    SimdLaneKind::F64x2 => {
+                        emit_movups_rr(code, XMM_SCRATCH2, xs);
+                        emit_66_0f_rr_imm8(code, false, 0x70, XMM_SCRATCH1, XMM_SCRATCH2, 0xEE);
+                        emit_sse_fp(code, true, 0x58, XMM_SCRATCH2, XMM_SCRATCH1); // addsd
+                        let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                        emit_mov_fp_reg(code, true, xd, XMM_SCRATCH2);
+                        x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                    }
+                    _ => {
+                        let is64_lane = kind.lane_bytes() == 8;
+                        emit_mov_imm(code, is64_lane, R11, 0);
+                        for lane in 0..kind.lanes() {
+                            x86_extract_int_lane(code, kind, R10, xs, lane);
+                            emit_alu_rr(code, is64_lane, 0x01, R11, R10); // add
+                        }
+                        match kind {
+                            SimdLaneKind::I8x16 => emit_ext_rr(code, false, 0xBE, R11, R11),
+                            SimdLaneKind::U8x16 => emit_ext_rr(code, false, 0xB6, R11, R11),
+                            SimdLaneKind::I16x8 => emit_ext_rr(code, false, 0xBF, R11, R11),
+                            SimdLaneKind::U16x8 => emit_ext_rr(code, false, 0xB7, R11, R11),
+                            _ => {}
+                        }
+                        let rd = x86_dst_gpr(frame, inst.dst, R10);
+                        if rd != R11 {
+                            emit_mov_reg(code, is64_lane, rd, R11);
+                        }
+                        x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                    }
+                },
+                SimdUnaryOp::MoveMask8 => {
+                    let rd = x86_dst_gpr(frame, inst.dst, R10);
+                    emit_66_0f_rr(code, false, 0xD7, rd, xs); // pmovmskb
+                    x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+                SimdUnaryOp::MoveMaskPs => {
+                    let rd = x86_dst_gpr(frame, inst.dst, R10);
+                    emit_0f_rr(code, false, 0x50, rd, xs); // movmskps
+                    x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+        }
+        MirOp::SimdBinary => {
+            let (bop, kind) = unpack_simd_bin(inst.aux);
+            let xa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+
+            if matches!(bop, SimdBinOp::ShlScalar | SimdBinOp::ShrScalar) {
+                let rcnt = x86_load_gpr(code, frame, inst.src1, R10);
+                let is_shl = bop == SimdBinOp::ShlScalar;
+                if matches!(
+                    (kind, is_shl),
+                    (SimdLaneKind::I16x8 | SimdLaneKind::U16x8, _)
+                        | (SimdLaneKind::I32x4 | SimdLaneKind::U32x4, _)
+                        | (SimdLaneKind::I64x2 | SimdLaneKind::U64x2, true)
+                        | (SimdLaneKind::U64x2, false)
+                ) {
+                    // `movd` from 32-bit GPR zero-extends to 128 bits so `xmm15[63:0] == (uint32_t)rcnt`!
+                    emit_mov_reg(code, false, R10, rcnt);
+                    emit_movd_gpr_to_xmm(code, false, XMM_SCRATCH1, R10);
+                    emit_movups_rr(code, XMM_SCRATCH2, xa);
+                    let sh_opc = match (kind, is_shl, kind.is_unsigned()) {
+                        (SimdLaneKind::I16x8 | SimdLaneKind::U16x8, true, _) => 0xF1,  // psllw
+                        (SimdLaneKind::I32x4 | SimdLaneKind::U32x4, true, _) => 0xF2,  // pslld
+                        (SimdLaneKind::I64x2 | SimdLaneKind::U64x2, true, _) => 0xF3,  // psllq
+                        (SimdLaneKind::U16x8, false, true) => 0xD1,                     // psrlw
+                        (SimdLaneKind::I16x8, false, false) => 0xE1,                    // psraw
+                        (SimdLaneKind::U32x4, false, true) => 0xD2,                     // psrld
+                        (SimdLaneKind::I32x4, false, false) => 0xE2,                    // psrad
+                        (SimdLaneKind::U64x2, false, true) => 0xD3,                     // psrlq
+                        _ => unreachable!(),
+                    };
+                    emit_66_0f_rr(code, false, sh_opc, XMM_SCRATCH2, XMM_SCRATCH1);
+                } else {
+                    // `I8x16`/`U8x16` or signed `I64x2` arithmetic `>>` via GPR `%cl` shift.
+                    // Clamp `(uint32_t)rcnt` to `min(rcnt, max_shift)` so counts `>= lane_bits`
+                    // zero or sign-saturate instead of wrapping modulo 32/64 in `%cl`!
+                    let is64_lane = kind.lane_bytes() == 8;
+                    let max_cl: i32 = if is64_lane { 63 } else { 31 };
+                    emit_mov_reg(code, false, RCX, rcnt);
+                    emit_mov_imm(code, false, R10, max_cl as i64);
+                    emit_alu_rr(code, false, 0x39, RCX, R10); // cmpl %r10d, %ecx
+                    emit_0f_rr(code, false, 0x47, RCX, R10); // cmoval %r10d, %ecx
+                    emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
+                    let subop = if is_shl {
+                        4
+                    } else if kind.is_unsigned() {
+                        5
+                    } else {
+                        7
+                    };
+                    for lane in 0..kind.lanes() {
+                        x86_extract_int_lane(code, kind, R11, xa, lane);
+                        emit_unary_rm(code, is64_lane, 0xD3, subop, R11);
+                        x86_insert_int_lane(code, kind, XMM_SCRATCH2, R11, lane);
+                    }
+                }
+                let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+                emit_movups_rr(code, xd, XMM_SCRATCH2);
+                x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+                return Ok(());
+            }
+
+            let xb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+            emit_movups_rr(code, XMM_SCRATCH2, xa);
+
+            match bop {
+                SimdBinOp::Add => match kind {
+                    SimdLaneKind::F32x4 => emit_0f_rr(code, false, 0x58, XMM_SCRATCH2, xb),
+                    SimdLaneKind::F64x2 => emit_66_0f_rr(code, false, 0x58, XMM_SCRATCH2, xb),
+                    _ => {
+                        let opc = match kind.lane_bytes() {
+                            1 => 0xFC,
+                            2 => 0xFD,
+                            4 => 0xFE,
+                            _ => 0xD4,
+                        };
+                        emit_66_0f_rr(code, false, opc, XMM_SCRATCH2, xb);
+                    }
+                },
+                SimdBinOp::Sub => match kind {
+                    SimdLaneKind::F32x4 => emit_0f_rr(code, false, 0x5C, XMM_SCRATCH2, xb),
+                    SimdLaneKind::F64x2 => emit_66_0f_rr(code, false, 0x5C, XMM_SCRATCH2, xb),
+                    _ => {
+                        let opc = match kind.lane_bytes() {
+                            1 => 0xF8,
+                            2 => 0xF9,
+                            4 => 0xFA,
+                            _ => 0xFB,
+                        };
+                        emit_66_0f_rr(code, false, opc, XMM_SCRATCH2, xb);
+                    }
+                },
+                SimdBinOp::Mul => match kind {
+                    SimdLaneKind::F32x4 => emit_0f_rr(code, false, 0x59, XMM_SCRATCH2, xb),
+                    SimdLaneKind::F64x2 => emit_66_0f_rr(code, false, 0x59, XMM_SCRATCH2, xb),
+                    SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => {
+                        emit_66_0f_rr(code, false, 0xD5, XMM_SCRATCH2, xb); // pmullw
+                    }
+                    SimdLaneKind::I32x4 | SimdLaneKind::U32x4 => {
+                        emit_66_0f38_rr(code, false, 0x40, XMM_SCRATCH2, xb); // pmulld (SSE4.1)
+                    }
+                    _ => {
+                        let is64_lane = kind.lane_bytes() == 8;
+                        for lane in 0..kind.lanes() {
+                            x86_extract_int_lane(code, kind, R10, xa, lane);
+                            x86_extract_int_lane(code, kind, R11, xb, lane);
+                            emit_imul_rr(code, is64_lane, R10, R11);
+                            x86_insert_int_lane(code, kind, XMM_SCRATCH2, R10, lane);
+                        }
+                    }
+                },
+                SimdBinOp::Div => match kind {
+                    SimdLaneKind::F32x4 => emit_0f_rr(code, false, 0x5E, XMM_SCRATCH2, xb),
+                    SimdLaneKind::F64x2 => emit_66_0f_rr(code, false, 0x5E, XMM_SCRATCH2, xb),
+                    _ => {
+                        let is64_lane = kind.lane_bytes() == 8;
+                        for lane in 0..kind.lanes() {
+                            x86_extract_int_lane(code, kind, RAX, xa, lane);
+                            x86_extract_int_lane(code, kind, R11, xb, lane);
+                            if kind.is_unsigned() {
+                                emit_alu_rr(code, false, 0x31, RDX, RDX);
+                                emit_unary_rm(code, is64_lane, 0xF7, 6, R11);
+                            } else {
+                                if is64_lane {
+                                    code.extend_from_slice(&[0x48, 0x99]);
+                                } else {
+                                    code.push(0x99);
+                                }
+                                emit_unary_rm(code, is64_lane, 0xF7, 7, R11);
+                            }
+                            x86_insert_int_lane(code, kind, XMM_SCRATCH2, RAX, lane);
+                        }
+                    }
+                },
+                SimdBinOp::And => emit_66_0f_rr(code, false, 0xDB, XMM_SCRATCH2, xb),
+                SimdBinOp::Or => emit_66_0f_rr(code, false, 0xEB, XMM_SCRATCH2, xb),
+                SimdBinOp::Xor => emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, xb),
+                SimdBinOp::AndNot => {
+                    // `SimdBinOp::AndNot` is `xa & ~xb`; SSE2 `pandn dst, src` computes `(~dst) & src`!
+                    emit_movups_rr(code, XMM_SCRATCH2, xb);
+                    emit_66_0f_rr(code, false, 0xDF, XMM_SCRATCH2, xa); // pandn
+                }
+                SimdBinOp::Shl | SimdBinOp::Shr => {
+                    let is_shl = bop == SimdBinOp::Shl;
+                    let is64_lane = kind.lane_bytes() == 8;
+                    let subop = if is_shl {
+                        4
+                    } else if kind.is_unsigned() {
+                        5
+                    } else {
+                        7
+                    };
+                    for lane in 0..kind.lanes() {
+                        x86_extract_int_lane(code, kind, R11, xa, lane);
+                        x86_extract_int_lane(code, kind, RCX, xb, lane);
+                        emit_unary_rm(code, is64_lane, 0xD3, subop, R11);
+                        x86_insert_int_lane(code, kind, XMM_SCRATCH2, R11, lane);
+                    }
+                }
+                SimdBinOp::CmpEq | SimdBinOp::CmpNe => {
+                    let is_ne = bop == SimdBinOp::CmpNe;
+                    match kind {
+                        SimdLaneKind::F32x4 => {
+                            emit_0f_rr_imm8(
+                                code,
+                                0xC2,
+                                XMM_SCRATCH2,
+                                xb,
+                                if is_ne { 4 } else { 0 },
+                            );
+                        }
+                        SimdLaneKind::F64x2 => {
+                            emit_66_0f_rr_imm8(
+                                code,
+                                false,
+                                0xC2,
+                                XMM_SCRATCH2,
+                                xb,
+                                if is_ne { 4 } else { 0 },
+                            );
+                        }
+                        SimdLaneKind::I64x2 | SimdLaneKind::U64x2 => {
+                            emit_66_0f38_rr(code, false, 0x29, XMM_SCRATCH2, xb); // pcmpeqq
+                            if is_ne {
+                                emit_66_0f_rr(code, false, 0x76, XMM_MASK0, XMM_MASK0);
+                                emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_MASK0);
+                            }
+                        }
+                        _ => {
+                            let eq_opc = match kind.lane_bytes() {
+                                1 => 0x74,
+                                2 => 0x75,
+                                _ => 0x76,
+                            };
+                            emit_66_0f_rr(code, false, eq_opc, XMM_SCRATCH2, xb);
+                            if is_ne {
+                                emit_66_0f_rr(code, false, 0x76, XMM_MASK0, XMM_MASK0);
+                                emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_MASK0);
+                            }
+                        }
+                    }
+                }
+                SimdBinOp::CmpGt | SimdBinOp::CmpGe => {
+                    let is_ge = bop == SimdBinOp::CmpGe;
+                    match kind {
+                        SimdLaneKind::F32x4 => {
+                            // `xa > xb` <=> `xb < xa` (`cmpps $1`), `xa >= xb` <=> `xb <= xa` (`cmpps $2`)!
+                            emit_movups_rr(code, XMM_SCRATCH2, xb);
+                            emit_0f_rr_imm8(
+                                code,
+                                0xC2,
+                                XMM_SCRATCH2,
+                                xa,
+                                if is_ge { 2 } else { 1 },
+                            );
+                        }
+                        SimdLaneKind::F64x2 => {
+                            emit_movups_rr(code, XMM_SCRATCH2, xb);
+                            emit_66_0f_rr_imm8(
+                                code,
+                                false,
+                                0xC2,
+                                XMM_SCRATCH2,
+                                xa,
+                                if is_ge { 2 } else { 1 },
+                            );
+                        }
+                        SimdLaneKind::I8x16 | SimdLaneKind::I16x8 | SimdLaneKind::I32x4 => {
+                            let gt_opc = match kind.lane_bytes() {
+                                1 => 0x64,
+                                2 => 0x65,
+                                _ => 0x66,
+                            };
+                            if is_ge {
+                                // `xa >= xb` <=> `~(xb > xa)`
+                                emit_movups_rr(code, XMM_SCRATCH2, xb);
+                                emit_66_0f_rr(code, false, gt_opc, XMM_SCRATCH2, xa);
+                                emit_66_0f_rr(code, false, 0x76, XMM_MASK0, XMM_MASK0);
+                                emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_MASK0);
+                            } else {
+                                emit_66_0f_rr(code, false, gt_opc, XMM_SCRATCH2, xb);
+                            }
+                        }
+                        SimdLaneKind::U8x16 | SimdLaneKind::U16x8 | SimdLaneKind::U32x4 => {
+                            // `xa >=_u xb` <=> `pminu(xa, xb) == xb`; `xa >_u xb` <=> `~(pminu(xa, xb) == xa)`!
+                            match kind {
+                                SimdLaneKind::U8x16 => {
+                                    emit_66_0f_rr(code, false, 0xDA, XMM_SCRATCH2, xb); // pminub
+                                }
+                                SimdLaneKind::U16x8 => {
+                                    emit_66_0f38_rr(code, false, 0x3A, XMM_SCRATCH2, xb); // pminuw
+                                }
+                                _ => {
+                                    emit_66_0f38_rr(code, false, 0x3B, XMM_SCRATCH2, xb); // pminud
+                                }
+                            }
+                            let eq_opc = match kind.lane_bytes() {
+                                1 => 0x74,
+                                2 => 0x75,
+                                _ => 0x76,
+                            };
+                            if is_ge {
+                                emit_66_0f_rr(code, false, eq_opc, XMM_SCRATCH2, xb);
+                            } else {
+                                emit_66_0f_rr(code, false, eq_opc, XMM_SCRATCH2, xa);
+                                emit_66_0f_rr(code, false, 0x76, XMM_MASK0, XMM_MASK0);
+                                emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_MASK0);
+                            }
+                        }
+                        SimdLaneKind::I64x2 | SimdLaneKind::U64x2 => {
+                            let setcc = match (kind.is_unsigned(), is_ge) {
+                                (false, false) => 0x9F, // setg
+                                (false, true) => 0x9D,  // setge
+                                (true, false) => 0x97,  // seta
+                                (true, true) => 0x93,   // setae
+                            };
+                            for lane in 0..2u8 {
+                                x86_extract_int_lane(code, kind, R10, xa, lane);
+                                x86_extract_int_lane(code, kind, R11, xb, lane);
+                                emit_alu_rr(code, true, 0x39, R10, R11); // cmpq r11, r10
+                                code.extend_from_slice(&[0x0F, setcc, 0xC0]); // setcc %al
+                                code.extend_from_slice(&[0x48, 0x0F, 0xB6, 0xC0]); // movzbq %al, %rax
+                                emit_unary_rm(code, true, 0xF7, 3, RAX); // negq %rax -> 0 or -1
+                                x86_insert_int_lane(code, kind, XMM_SCRATCH2, RAX, lane);
+                            }
+                        }
+                    }
+                }
+                SimdBinOp::Min | SimdBinOp::Max => {
+                    let is_max = bop == SimdBinOp::Max;
+                    match kind {
+                        SimdLaneKind::F32x4 => {
+                            emit_0f_rr(code, false, if is_max { 0x5F } else { 0x5D }, XMM_SCRATCH2, xb);
+                        }
+                        SimdLaneKind::F64x2 => {
+                            emit_66_0f_rr(
+                                code,
+                                false,
+                                if is_max { 0x5F } else { 0x5D },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::U8x16 => {
+                            emit_66_0f_rr(
+                                code,
+                                false,
+                                if is_max { 0xDE } else { 0xDA },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::I16x8 => {
+                            emit_66_0f_rr(
+                                code,
+                                false,
+                                if is_max { 0xEE } else { 0xEA },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::I8x16 => {
+                            emit_66_0f38_rr(
+                                code,
+                                false,
+                                if is_max { 0x3C } else { 0x38 },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::U16x8 => {
+                            emit_66_0f38_rr(
+                                code,
+                                false,
+                                if is_max { 0x3E } else { 0x3A },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::I32x4 => {
+                            emit_66_0f38_rr(
+                                code,
+                                false,
+                                if is_max { 0x3D } else { 0x39 },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::U32x4 => {
+                            emit_66_0f38_rr(
+                                code,
+                                false,
+                                if is_max { 0x3F } else { 0x3B },
+                                XMM_SCRATCH2,
+                                xb,
+                            );
+                        }
+                        SimdLaneKind::I64x2 | SimdLaneKind::U64x2 => {
+                            let cmov_opc = match (kind.is_unsigned(), is_max) {
+                                (false, true) => 0x4C,  // cmovl (if r10 < r11, r10 = r11)
+                                (false, false) => 0x4F, // cmovg
+                                (true, true) => 0x42,   // cmovb
+                                (true, false) => 0x47,  // cmova
+                            };
+                            for lane in 0..2u8 {
+                                x86_extract_int_lane(code, kind, R10, xa, lane);
+                                x86_extract_int_lane(code, kind, R11, xb, lane);
+                                emit_alu_rr(code, true, 0x39, R10, R11);
+                                emit_0f_rr(code, true, cmov_opc, R10, R11);
+                                x86_insert_int_lane(code, kind, XMM_SCRATCH2, R10, lane);
+                            }
+                        }
+                    }
+                }
+                SimdBinOp::QAdd | SimdBinOp::QSub => {
+                    let is_add = bop == SimdBinOp::QAdd;
+                    match kind {
+                        SimdLaneKind::I8x16 => {
+                            emit_66_0f_rr(code, false, if is_add { 0xEC } else { 0xE8 }, XMM_SCRATCH2, xb);
+                        }
+                        SimdLaneKind::U8x16 => {
+                            emit_66_0f_rr(code, false, if is_add { 0xDC } else { 0xD8 }, XMM_SCRATCH2, xb);
+                        }
+                        SimdLaneKind::I16x8 => {
+                            emit_66_0f_rr(code, false, if is_add { 0xED } else { 0xE9 }, XMM_SCRATCH2, xb);
+                        }
+                        SimdLaneKind::U16x8 => {
+                            emit_66_0f_rr(code, false, if is_add { 0xDD } else { 0xD9 }, XMM_SCRATCH2, xb);
+                        }
+                        _ => {
+                            return Err(format!("saturating add/sub unsupported for {kind:?}"));
+                        }
+                    }
+                }
+                SimdBinOp::PairwiseAdd => match kind {
+                    SimdLaneKind::F32x4 => {
+                        // SSE3 `haddps`: `F2 [REX] 0F 7C /r`
+                        code.push(0xF2);
+                        emit_0f_rr(code, false, 0x7C, XMM_SCRATCH2, xb);
+                    }
+                    SimdLaneKind::I32x4 | SimdLaneKind::U32x4 => {
+                        // SSSE3 `phaddd`: `66 [REX] 0F 38 02 /r`
+                        emit_66_0f38_rr(code, false, 0x02, XMM_SCRATCH2, xb);
+                    }
+                    SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => {
+                        emit_66_0f38_rr(code, false, 0x01, XMM_SCRATCH2, xb); // phaddw
+                    }
+                    SimdLaneKind::F64x2 => {
+                        code.push(0x66);
+                        emit_0f_rr(code, false, 0x7C, XMM_SCRATCH2, xb); // haddpd
+                    }
+                    _ => {
+                        return Err(format!("pairwise add unsupported for {kind:?}"));
+                    }
+                },
+                SimdBinOp::ShlScalar | SimdBinOp::ShrScalar => unreachable!(),
+            }
+
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            emit_movups_rr(code, xd, XMM_SCRATCH2);
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        MirOp::SimdShuffle32 => {
+            let lanes = unpack_shuffle32(inst.aux);
+            let xa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            let xb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+
+            if lanes.iter().all(|&m| m < 4) {
+                let imm8 = (lanes[0] & 3)
+                    | ((lanes[1] & 3) << 2)
+                    | ((lanes[2] & 3) << 4)
+                    | ((lanes[3] & 3) << 6);
+                emit_66_0f_rr_imm8(code, false, 0x70, xd, xa, imm8); // pshufd
+            } else if lanes.iter().all(|&m| m >= 4) {
+                let imm8 = ((lanes[0] - 4) & 3)
+                    | (((lanes[1] - 4) & 3) << 2)
+                    | (((lanes[2] - 4) & 3) << 4)
+                    | (((lanes[3] - 4) & 3) << 6);
+                emit_66_0f_rr_imm8(code, false, 0x70, xd, xb, imm8); // pshufd
+            } else if lanes[0] < 4 && lanes[1] < 4 && lanes[2] >= 4 && lanes[3] >= 4 {
+                let imm8 = (lanes[0] & 3)
+                    | ((lanes[1] & 3) << 2)
+                    | (((lanes[2] - 4) & 3) << 4)
+                    | (((lanes[3] - 4) & 3) << 6);
+                emit_movups_rr(code, XMM_SCRATCH2, xa);
+                emit_0f_rr_imm8(code, 0xC6, XMM_SCRATCH2, xb, imm8); // shufps
+                emit_movups_rr(code, xd, XMM_SCRATCH2);
+            } else {
+                emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
+                for (dst_lane, &m) in lanes.iter().enumerate() {
+                    let (src_x, src_l) = if m < 4 { (xa, m) } else { (xb, m - 4) };
+                    let ins_imm = ((src_l & 3) << 6) | ((dst_lane as u8 & 3) << 4);
+                    emit_66_0f3a_rr_imm8(code, false, 0x21, XMM_SCRATCH2, src_x, ins_imm); // insertps
+                }
+                emit_movups_rr(code, xd, XMM_SCRATCH2);
+            }
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        MirOp::SimdExtBytes => {
+            let byte_off = (inst.aux & 0x1F) as u8;
+            let xa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            let xb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            if byte_off == 0 {
+                emit_movups_rr(code, xd, xa);
+            } else if byte_off >= 16 {
+                emit_movups_rr(code, xd, xb);
+            } else {
+                // SSSE3 `palignr dst(high=xb), src(low=xa), byte_off`: `((xb << 128) | xa) >> (byte_off * 8)`!
+                emit_movups_rr(code, XMM_SCRATCH2, xb);
+                emit_66_0f3a_rr_imm8(code, false, 0x0F, XMM_SCRATCH2, xa, byte_off);
+                emit_movups_rr(code, xd, XMM_SCRATCH2);
+            }
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        MirOp::SimdTernaryAcc => {
+            let (top, kind) = unpack_simd_ternary(inst.aux);
+            // Load pre-copied 3rd operand (`acc` or `mask`) into `XMM_SCRATCH2` (never colliding
+            // with `XMM_SCRATCH0`, `XMM_SCRATCH1`, or `XMM_MASK0`).
+            let xthird = x86_load_fpr(code, frame, func, inst.dst, XMM_SCRATCH2);
+            if xthird != XMM_SCRATCH2 {
+                emit_movups_rr(code, XMM_SCRATCH2, xthird);
+            }
+            let xa = x86_load_fpr(code, frame, func, inst.src0, XMM_SCRATCH0);
+            let xb = x86_load_fpr(code, frame, func, inst.src1, XMM_SCRATCH1);
+
+            match top {
+                SimdTernaryOp::Fma | SimdTernaryOp::Fms => {
+                    // `XMM_SCRATCH2` holds `acc`; compute `prod = xa * xb` in `XMM_MASK0`, then `acc +/- prod`!
+                    emit_movups_rr(code, XMM_MASK0, xa);
+                    if kind == SimdLaneKind::F64x2 {
+                        emit_66_0f_rr(code, false, 0x59, XMM_MASK0, xb); // mulpd
+                        let opc = if top == SimdTernaryOp::Fma { 0x58 } else { 0x5C };
+                        emit_66_0f_rr(code, false, opc, XMM_SCRATCH2, XMM_MASK0);
+                    } else {
+                        emit_0f_rr(code, false, 0x59, XMM_MASK0, xb); // mulps
+                        let opc = if top == SimdTernaryOp::Fma { 0x58 } else { 0x5C };
+                        emit_0f_rr(code, false, opc, XMM_SCRATCH2, XMM_MASK0);
+                    }
+                }
+                SimdTernaryOp::BitSelect => {
+                    // `XMM_SCRATCH2` holds `mask`; result = `(xa & mask) | (xb & ~mask)`.
+                    emit_movups_rr(code, XMM_MASK0, XMM_SCRATCH2);
+                    emit_66_0f_rr(code, false, 0xDB, XMM_MASK0, xa); // pand(mask, xa)
+                    emit_66_0f_rr(code, false, 0xDF, XMM_SCRATCH2, xb); // pandn(mask, xb) = (~mask) & xb
+                    emit_66_0f_rr(code, false, 0xEB, XMM_SCRATCH2, XMM_MASK0); // por
+                }
+                SimdTernaryOp::Blendv8 | SimdTernaryOp::Blendv32 | SimdTernaryOp::Blendv64 => {
+                    // `XMM_SCRATCH2` holds `mask`, `xa` = `if_true` (MSB=1), `xb` = `if_false` (MSB=0).
+                    // SSE4.1 `pblendvb` / `blendvps` / `blendvpd dst(if_false), src(if_true), <xmm0>`!
+                    emit_movups_rr(code, XMM_MASK0, XMM_SCRATCH2);
+                    emit_movups_rr(code, XMM_SCRATCH2, xb);
+                    let opc3 = match top {
+                        SimdTernaryOp::Blendv8 => 0x10,  // pblendvb
+                        SimdTernaryOp::Blendv32 => 0x14, // blendvps
+                        _ => 0x15,                       // blendvpd
+                    };
+                    emit_66_0f38_rr(code, false, opc3, XMM_SCRATCH2, xa);
+                }
+            }
+            let xd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
+            emit_movups_rr(code, xd, XMM_SCRATCH2);
+            x86_store_fpr_if_spilled(code, frame, func, inst.dst, xd);
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
 }
