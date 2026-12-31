@@ -11,7 +11,10 @@
 </p>
 
 <p align="center">
-  <a href="docs/architecture.md">Architecture</a> &middot;
+  <a href="docs/architecture.md">v1 Architecture</a> &middot;
+  <a href="docs/next_gen_architecture_rfc.md">Next-Gen RFC (v2)</a> &middot;
+  <a href="docs/roadmap_and_status.md">Roadmap &amp; Status</a> &middot;
+  <a href="nix/README.md">Nix Flake &amp; stdenv</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
   <a href="docs/daemon.md">Daemon Mode</a>
@@ -128,8 +131,15 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 
 ## Documentation
 
-- [docs/architecture.md](docs/architecture.md) — GPU frontend/backend pipeline, Multi-PCH, and repository layout
-- [docs/benchmarks.md](docs/benchmarks.md) — Detailed compile-time, per-stage, and generated-binary benchmarks
+### Next-Generation Multi-Target Algebraic Toolchain (`proto/`) & Nixpkgs `stdenv` (`nix/`)
+- [docs/roadmap_and_status.md](docs/roadmap_and_status.md) — Live next-gen crate matrix (`gpucc-vk`, `gpucc-preproc`, `gpucc-ir`, `gpucc-clang-bridge`, `gpucc-ld`, `gpucc-driver`, `gpucc-ng`), locked 4-ISA scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`), strict Vulkan 1.4 zero-copy `UnifiedBuffer<T>` + `SealedMemfd` zero-`.o` architecture, dual C++17/20 strategy, and 5-rung Nixpkgs graduation ladder (`UCX`/`UCC` $\to$ `CUTLASS`/CuTe $\to$ `NCCL` $\to$ `PyTorch`)
+- [docs/next_gen_architecture_rfc.md](docs/next_gen_architecture_rfc.md) — RFC-0001: Algebraic data-parallel compilation over columnar multi-level IR ("Flat-MLIR"), formal monoids/semirings, single-source `.cu` fatbin ABI, and parallel ELF64 linking
+- [docs/pytorch_nixpkgs_requirements.md](docs/pytorch_nixpkgs_requirements.md) — Source- and binary-verified C++20, CUDA, CMake compiler-ID, and dynamic-linker specification for building `python3Packages.torch` in Nixpkgs
+- [nix/README.md](nix/README.md) — Nix flake (`#gpucc-proto`, `#gpucc-ng`, `#gpucc`, `#gpucc-cc`, `#gpucc-stdenv`), pure sandbox & GPU passthrough setup
+
+### `gpucc` v1 (CUDA / `x86_64` C99 Proof of Concept)
+- [docs/architecture.md](docs/architecture.md) — v1 GPU frontend/backend pipeline, Multi-PCH, and repository layout
+- [docs/benchmarks.md](docs/benchmarks.md) — v1 compile-time, per-stage, and generated-binary benchmarks
 - [docs/linux-kernel.md](docs/linux-kernel.md) — Compiling and booting Linux 6.12.6 in QEMU
 - [docs/daemon.md](docs/daemon.md) — Resident GPU daemon & zero-CUDA `gpucc-client`
 
