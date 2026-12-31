@@ -1,32 +1,32 @@
 //! Zero-Descriptor Vulkan 1.4 `PhysicalStorageBuffer64` Compute Execution Engine
 //! & Explicit Zero-Copy Unified Memory API (`UnifiedBuffer<T>`).
 //!
-//! Soundness & Performance Invariants:
+//! Vulkan 1.4 Core Architecture & Soundness Invariants:
+//!   - Strict `VK_API_VERSION_1_4` minimum with `maintenance5` inline `VkShaderModuleCreateInfo`
+//!     (zero `VkShaderModule` handle lifecycle) and `synchronization2` (`vkCmdPipelineBarrier2`).
+//!   - Generic `GpuMonoid: Monoid + BdaPod` trait dispatch unifying all 4 algebraic monoids
+//!     (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) across staged and zero-copy scans.
 //!   - `DeviceCore` owns `VkDevice` + `Arc<VulkanInstance>` so `VkDevice` always outlives every
 //!     `BdaBuffer` / `UnifiedBuffer<T>` and `VkInstance`/`libvulkan.so.1` always outlives `VkDevice`.
-//!   - All mutable submission state (`VkQueue`, `VkCommandPool`, `VkCommandBuffer`, `VkFence`, and
-//!     reusable cached 256 KiB+ upload/readback/spine arenas) is synchronized by `Mutex<ExecutionContext>`.
 //!   - `UnifiedBuffer<T>` owns a zero-initialized, cache-coherent `HOST_CACHED` unified allocation
-//!     (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` on Grace-Blackwell GB10 / `lavapipe`,
-//!     falling back cleanly to `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` on discrete PCIe GPUs),
-//!     enabling 100% safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU scans.
+//!     enabling safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU prefix scans.
 
 use crate::device::{PhysicalDeviceProbe, VulkanInstance};
 use crate::ffi::*;
-use crate::monoid::{AffineAlign, LexEndo16, Monoid, lex_cpp20_source_states_with};
+use crate::monoid::{
+    AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, lex_cpp20_source_states_with,
+};
 use crate::spirv_emit::{
     MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, emit_monoid_kernel_spirv,
 };
-use std::ffi::{CString, c_void};
+use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Minimum arena slab size (`256 KiB`) to eliminate small-dedicated-allocation driver overhead/warnings.
 const MIN_ARENA_SLAB_BYTES: usize = 256 * 1024;
-/// Sub-allocation byte alignment inside the `DEVICE_LOCAL` spine slab.
 const SPINE_SUBALLOC_ALIGN: usize = 256;
 
 /// Marker trait for plain-old-data types safely transferable across host-mapped `BdaBuffer`s
@@ -42,18 +42,27 @@ unsafe impl BdaPod for u32 {}
 unsafe impl BdaPod for u64 {}
 unsafe impl BdaPod for LexEndo16 {}
 unsafe impl BdaPod for AffineAlign {}
+unsafe impl BdaPod for BicyclicDyck {}
+unsafe impl BdaPod for PolyHashEndo64 {}
 
-/// Sealed trait binding a `Monoid + BdaPod` element type to its hardware SPIR-V `MonoidKind` pipeline family.
-pub trait ScanMonoid: Monoid + BdaPod {
+/// Trait binding an algebraic `Monoid + BdaPod` element type to its Vulkan 1.4 SPIR-V 1.6 pipeline family.
+pub trait GpuMonoid: Monoid + BdaPod {
     const KIND: MonoidKind;
 }
 
-impl ScanMonoid for LexEndo16 {
+pub use GpuMonoid as ScanMonoid;
+
+impl GpuMonoid for LexEndo16 {
     const KIND: MonoidKind = MonoidKind::LexEndo16;
 }
-
-impl ScanMonoid for AffineAlign {
+impl GpuMonoid for AffineAlign {
     const KIND: MonoidKind = MonoidKind::AffineAlign;
+}
+impl GpuMonoid for BicyclicDyck {
+    const KIND: MonoidKind = MonoidKind::BicyclicDyck;
+}
+impl GpuMonoid for PolyHashEndo64 {
+    const KIND: MonoidKind = MonoidKind::PolyHashEndo64;
 }
 
 /// Memory tiering intent for `BdaBuffer` allocation.
@@ -62,15 +71,14 @@ pub enum BufferMemoryRole {
     /// Host->GPU upload buffer: `HOST_VISIBLE | HOST_COHERENT` (prefers unified/ReBAR `DEVICE_LOCAL`).
     HostUpload,
     /// GPU->Host readback & Zero-Copy `UnifiedBuffer<T>` role: strictly prefers
-    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` first, then
-    /// `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` second (never uncached PCIe BAR1 WC unless no cached heap exists).
+    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` first, then `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`.
     HostReadback,
     /// Pure GPU-internal scratch/spine buffer: `DEVICE_LOCAL` unmapped (`vkMapMemory` skipped).
     DeviceScratch,
 }
 
 // ============================================================================
-// Reference-Counted RAII Handle Hierarchy
+// Reference-Counted RAII Handle Hierarchy (Zero VkShaderModule Handles!)
 // ============================================================================
 
 pub(crate) struct DeviceCore {
@@ -91,89 +99,38 @@ impl Drop for DeviceCore {
     }
 }
 
-struct OwnedShaderModule {
-    core: Arc<DeviceCore>,
-    handle: VkShaderModule,
-}
-
-impl Drop for OwnedShaderModule {
-    fn drop(&mut self) {
-        if self.handle != VK_NULL_HANDLE {
-            unsafe {
-                (self.core.fns.destroy_shader_module)(self.core.device, self.handle, ptr::null());
+macro_rules! define_owned_vk_handle {
+    ($name:ident, $handle_ty:ty, $destroy_fn:ident) => {
+        struct $name {
+            core: Arc<DeviceCore>,
+            handle: $handle_ty,
+        }
+        impl Drop for $name {
+            fn drop(&mut self) {
+                if self.handle != VK_NULL_HANDLE {
+                    unsafe {
+                        (self.core.fns.$destroy_fn)(self.core.device, self.handle, ptr::null());
+                    }
+                }
             }
         }
-    }
+    };
 }
 
-struct OwnedPipelineLayout {
-    core: Arc<DeviceCore>,
-    handle: VkPipelineLayout,
-}
-
-impl Drop for OwnedPipelineLayout {
-    fn drop(&mut self) {
-        if self.handle != VK_NULL_HANDLE {
-            unsafe {
-                (self.core.fns.destroy_pipeline_layout)(
-                    self.core.device,
-                    self.handle,
-                    ptr::null(),
-                );
-            }
-        }
-    }
-}
-
-struct OwnedPipeline {
-    core: Arc<DeviceCore>,
-    handle: VkPipeline,
-}
-
-impl Drop for OwnedPipeline {
-    fn drop(&mut self) {
-        if self.handle != VK_NULL_HANDLE {
-            unsafe {
-                (self.core.fns.destroy_pipeline)(self.core.device, self.handle, ptr::null());
-            }
-        }
-    }
-}
-
-struct OwnedCommandPool {
-    core: Arc<DeviceCore>,
-    handle: VkCommandPool,
-}
-
-impl Drop for OwnedCommandPool {
-    fn drop(&mut self) {
-        if self.handle != VK_NULL_HANDLE {
-            unsafe {
-                (self.core.fns.destroy_command_pool)(self.core.device, self.handle, ptr::null());
-            }
-        }
-    }
-}
-
-struct OwnedFence {
-    core: Arc<DeviceCore>,
-    handle: VkFence,
-}
-
-impl Drop for OwnedFence {
-    fn drop(&mut self) {
-        if self.handle != VK_NULL_HANDLE {
-            unsafe {
-                (self.core.fns.destroy_fence)(self.core.device, self.handle, ptr::null());
-            }
-        }
-    }
-}
+define_owned_vk_handle!(OwnedPipelineLayout, VkPipelineLayout, destroy_pipeline_layout);
+define_owned_vk_handle!(OwnedPipeline, VkPipeline, destroy_pipeline);
+define_owned_vk_handle!(OwnedCommandPool, VkCommandPool, destroy_command_pool);
+define_owned_vk_handle!(OwnedFence, VkFence, destroy_fence);
 
 struct MonoidPipelines {
-    scan_block: OwnedPipeline,
-    extract_spine: OwnedPipeline,
-    propagate_spine: OwnedPipeline,
+    stages: [OwnedPipeline; 3],
+}
+
+impl MonoidPipelines {
+    #[inline]
+    fn handle(&self, stage: ScanKernelStage) -> VkPipeline {
+        self.stages[stage as usize].handle
+    }
 }
 
 /// 64-bit `VkBuffer` backed by `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` and lifetime-anchored to `Arc<DeviceCore>`.
@@ -198,7 +155,6 @@ impl BdaBuffer {
         !self.mapped.is_null()
     }
 
-    /// Safely copy `src` into a host-mapped `BdaBuffer`.
     pub fn write_slice<T: BdaPod>(&mut self, src: &[T]) -> Result<(), String> {
         if self.mapped.is_null() {
             return Err("Cannot write_slice into an unmapped DEVICE_LOCAL scratch BdaBuffer".into());
@@ -221,7 +177,6 @@ impl BdaBuffer {
         Ok(())
     }
 
-    /// Safely read `len` typed `BdaPod` elements from a host-mapped `BdaBuffer`.
     pub fn read_vec<T: BdaPod>(&self, len: usize) -> Result<Vec<T>, String> {
         if self.mapped.is_null() {
             return Err("Cannot read_vec from an unmapped DEVICE_LOCAL scratch BdaBuffer".into());
@@ -267,14 +222,7 @@ impl Drop for BdaBuffer {
 // ============================================================================
 
 /// Typed, host-mapped, cache-coherent `PhysicalStorageBuffer64` slice enabling zero-`memcpy`
-/// CPU/GPU execution on unified-memory architectures (Grace-Blackwell GB10, Apple Silicon, AMD APUs, `lavapipe`).
-///
-/// Aliasing Soundness:
-///   - `UnifiedBuffer<T>` uniquely owns its backing `BdaBuffer`, which is zero-initialized on creation.
-///   - CPU code mutates elements directly in place via `as_mut_slice()` / `DerefMut` (`&mut [T]`).
-///   - GPU dispatches (`scan_inclusive_zero_copy`, `scan_exclusive_in_place_zero_copy`, etc.) borrow
-///     `&UnifiedBuffer<T>` / `&mut UnifiedBuffer<T>` synchronously across `vkQueueSubmit` + `vkWaitForFences`,
-///     so Rust's borrow checker statically prevents concurrent CPU mutation while GPU shaders execute!
+/// CPU/GPU execution across all `GpuMonoid` types on unified-memory architectures.
 pub struct UnifiedBuffer<T: BdaPod> {
     pub(crate) inner: BdaBuffer,
     len: usize,
@@ -287,35 +235,26 @@ impl<T: BdaPod> UnifiedBuffer<T> {
     pub fn len(&self) -> usize {
         self.len
     }
-
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-
     #[inline]
     pub fn capacity(&self) -> usize {
         self.cap
     }
-
     #[inline]
     pub fn dev_addr(&self) -> VkDeviceAddress {
         self.inner.dev_addr
     }
-
-    /// True when backed by `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` unified/BAR memory.
     #[inline]
     pub fn is_unified_device_local(&self) -> bool {
         self.inner.is_unified_device_local
     }
-
-    /// True when backed by `HOST_CACHED` CPU-cacheable memory.
     #[inline]
     pub fn is_host_cached(&self) -> bool {
         self.inner.is_host_cached
     }
-
-    /// True when backed by full `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` zero-copy memory.
     #[inline]
     pub fn is_zero_copy_coherent_cached(&self) -> bool {
         self.inner.is_unified_device_local && self.inner.is_host_cached
@@ -354,7 +293,6 @@ impl<T: BdaPod> AsMut<[T]> for UnifiedBuffer<T> {
 
 impl<T: BdaPod> Deref for UnifiedBuffer<T> {
     type Target = [T];
-
     #[inline]
     fn deref(&self) -> &[T] {
         self.as_slice()
@@ -368,7 +306,6 @@ impl<T: BdaPod> DerefMut for UnifiedBuffer<T> {
     }
 }
 
-/// Sub-allocated `(spine_sums_addr, spine_exc_addr, num_tiles_g)` level descriptor.
 #[derive(Copy, Clone, Debug)]
 struct SpineLevelAddrs {
     sums_addr: VkDeviceAddress,
@@ -376,7 +313,6 @@ struct SpineLevelAddrs {
     g: u32,
 }
 
-/// Synchronized per-device command submission & reusable arena context.
 struct ExecutionContext {
     queue: VkQueue,
     _cmd_pool: OwnedCommandPool,
@@ -400,30 +336,28 @@ pub fn compute_dispatch_grid_2d(
     if total_groups <= max_x {
         return Ok((total_groups, 1));
     }
-    let stride_x = max_x;
-    let groups_y = total_groups.div_ceil(stride_x);
+    let groups_y = total_groups.div_ceil(max_x);
     if groups_y > max_y {
         return Err(format!(
             "Requested {total_groups} workgroups exceeds 2D device grid limit ({max_x} x {max_y})"
         ));
     }
-    Ok((stride_x, groups_y))
+    Ok((max_x, groups_y))
 }
 
 pub struct VulkanComputeEngine {
     pub probe: PhysicalDeviceProbe,
     exec: Mutex<ExecutionContext>,
-    lex_pipes: MonoidPipelines,
-    affine_pipes: MonoidPipelines,
+    pipelines: [MonoidPipelines; 4],
     pipeline_layout: OwnedPipelineLayout,
     core: Arc<DeviceCore>,
 }
 
 impl VulkanComputeEngine {
     pub fn new(inst: &Arc<VulkanInstance>, probe: &PhysicalDeviceProbe) -> Result<Self, String> {
-        if probe.api_version < VK_API_VERSION_1_3 {
+        if probe.api_version < VK_API_VERSION_1_4 {
             return Err(format!(
-                "Device '{}' supports Vulkan {}, but SPIR-V 1.6 requires Vulkan >= 1.3",
+                "Device '{}' supports Vulkan {}, but gpucc-vk requires Vulkan >= 1.4",
                 probe.device_name,
                 probe.api_version_string()
             ));
@@ -434,17 +368,19 @@ impl VulkanComputeEngine {
                 probe.device_name
             )
         })?;
-        if !probe.shader_int64 {
-            return Err(format!(
-                "Device '{}' does not support shaderInt64",
-                probe.device_name
-            ));
-        }
-        if !probe.buffer_device_address {
-            return Err(format!(
-                "Device '{}' does not support bufferDeviceAddress",
-                probe.device_name
-            ));
+        for (ok, feat_name) in [
+            (probe.shader_int64, "shaderInt64"),
+            (probe.buffer_device_address, "bufferDeviceAddress"),
+            (probe.synchronization2, "synchronization2"),
+            (probe.maintenance4, "maintenance4"),
+            (probe.maintenance5, "maintenance5"),
+        ] {
+            if !ok {
+                return Err(format!(
+                    "Device '{}' missing required Vulkan 1.4 feature `{feat_name}`",
+                    probe.device_name
+                ));
+            }
         }
         if probe.max_push_constants_size < (std::mem::size_of::<PushConstantsBda>() as u32) {
             return Err(format!(
@@ -469,9 +405,21 @@ impl VulkanComputeEngine {
                 pQueuePriorities: &priority,
             };
 
-            let mut vk12_enable = VkPhysicalDeviceVulkan12Features::default();
-            vk12_enable.bufferDeviceAddress = VK_TRUE;
-
+            let mut vk14_enable = VkPhysicalDeviceVulkan14Features {
+                maintenance5: VK_TRUE,
+                ..VkPhysicalDeviceVulkan14Features::default()
+            };
+            let mut vk13_enable = VkPhysicalDeviceVulkan13Features {
+                pNext: (&mut vk14_enable as *mut VkPhysicalDeviceVulkan14Features).cast(),
+                synchronization2: VK_TRUE,
+                maintenance4: VK_TRUE,
+                ..VkPhysicalDeviceVulkan13Features::default()
+            };
+            let mut vk12_enable = VkPhysicalDeviceVulkan12Features {
+                pNext: (&mut vk13_enable as *mut VkPhysicalDeviceVulkan13Features).cast(),
+                bufferDeviceAddress: VK_TRUE,
+                ..VkPhysicalDeviceVulkan12Features::default()
+            };
             let mut feats2 = VkPhysicalDeviceFeatures2 {
                 sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
                 pNext: (&mut vk12_enable as *mut VkPhysicalDeviceVulkan12Features).cast(),
@@ -495,8 +443,7 @@ impl VulkanComputeEngine {
             };
 
             let mut device: VkDevice = VK_NULL_HANDLE;
-            let rc =
-                (inst.fns.create_device)(probe.handle, &dev_create, ptr::null(), &mut device);
+            let rc = (inst.fns.create_device)(probe.handle, &dev_create, ptr::null(), &mut device);
             if rc != VK_SUCCESS || device == VK_NULL_HANDLE {
                 return Err(format!(
                     "vkCreateDevice on '{}' failed: VkResult={rc}",
@@ -509,7 +456,7 @@ impl VulkanComputeEngine {
                 Err(e) => {
                     if let Ok(destroy_dev) = inst
                         .loader
-                        .load_instance_fn::<PFN_vkDestroyDevice>(inst.instance, "vkDestroyDevice")
+                        .load_instance_fn::<PFN_vkDestroyDevice>(inst.instance, c"vkDestroyDevice")
                     {
                         destroy_dev(device, ptr::null());
                     }
@@ -558,16 +505,12 @@ impl VulkanComputeEngine {
                 handle: raw_layout,
             };
 
-            let lex_pipes = Self::compile_monoid_pipelines(
-                &core,
-                pipeline_layout.handle,
-                MonoidKind::LexEndo16,
-            )?;
-            let affine_pipes = Self::compile_monoid_pipelines(
-                &core,
-                pipeline_layout.handle,
-                MonoidKind::AffineAlign,
-            )?;
+            let pipelines = [
+                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::LexEndo16)?,
+                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::AffineAlign)?,
+                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::BicyclicDyck)?,
+                Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::PolyHashEndo64)?,
+            ];
 
             let pool_info = VkCommandPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -605,37 +548,34 @@ impl VulkanComputeEngine {
                 flags: 0,
             };
             let mut raw_fence: VkFence = VK_NULL_HANDLE;
-            let rc =
-                (core.fns.create_fence)(core.device, &fence_info, ptr::null(), &mut raw_fence);
+            let rc = (core.fns.create_fence)(core.device, &fence_info, ptr::null(), &mut raw_fence);
             if rc != VK_SUCCESS || raw_fence == VK_NULL_HANDLE {
                 return Err(format!("vkCreateFence failed: {rc}"));
             }
-            let fence = OwnedFence {
-                core: Arc::clone(&core),
-                handle: raw_fence,
-            };
-
-            let exec = ExecutionContext {
-                queue,
-                _cmd_pool: cmd_pool,
-                cmd_buf,
-                fence,
-                upload_arena: None,
-                readback_arena: None,
-                spine_arena: None,
-            };
 
             Ok(Self {
                 probe: probe.clone(),
-                exec: Mutex::new(exec),
-                lex_pipes,
-                affine_pipes,
+                exec: Mutex::new(ExecutionContext {
+                    queue,
+                    _cmd_pool: cmd_pool,
+                    cmd_buf,
+                    fence: OwnedFence {
+                        core: Arc::clone(&core),
+                        handle: raw_fence,
+                    },
+                    upload_arena: None,
+                    readback_arena: None,
+                    spine_arena: None,
+                }),
+                pipelines,
                 pipeline_layout,
                 core,
             })
         }
     }
 
+    /// Compile a compute pipeline via Vulkan 1.4 `maintenance5` inline `VkShaderModuleCreateInfo`
+    /// (`stage.module = VK_NULL_HANDLE` — zero `VkShaderModule` handle creation or cleanup!).
     unsafe fn compile_stage_pipeline(
         core: &Arc<DeviceCore>,
         layout: VkPipelineLayout,
@@ -650,32 +590,17 @@ impl VulkanComputeEngine {
             codeSize: words.len() * 4,
             pCode: words.as_ptr(),
         };
-        let mut raw_mod: VkShaderModule = VK_NULL_HANDLE;
-        let rc = unsafe {
-            (core.fns.create_shader_module)(core.device, &sm_info, ptr::null(), &mut raw_mod)
-        };
-        if rc != VK_SUCCESS || raw_mod == VK_NULL_HANDLE {
-            return Err(format!(
-                "vkCreateShaderModule({kind:?}, {stage:?}) failed: {rc}"
-            ));
-        }
-        let shader_mod = OwnedShaderModule {
-            core: Arc::clone(core),
-            handle: raw_mod,
-        };
-
-        let entry = CString::new("main").unwrap();
         let cp_info = VkComputePipelineCreateInfo {
             sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
             pNext: ptr::null(),
             flags: 0,
             stage: VkPipelineShaderStageCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: ptr::null(),
+                pNext: (&sm_info as *const VkShaderModuleCreateInfo).cast(),
                 flags: 0,
                 stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module: shader_mod.handle,
-                pName: entry.as_ptr(),
+                module: VK_NULL_HANDLE,
+                pName: c"main".as_ptr(),
                 pSpecializationInfo: ptr::null(),
             },
             layout,
@@ -693,7 +618,6 @@ impl VulkanComputeEngine {
                 &mut raw_pipe,
             )
         };
-        drop(shader_mod);
         if rc != VK_SUCCESS || raw_pipe == VK_NULL_HANDLE {
             return Err(format!(
                 "vkCreateComputePipelines({kind:?}, {stage:?}) failed: {rc}"
@@ -712,24 +636,11 @@ impl VulkanComputeEngine {
     ) -> Result<MonoidPipelines, String> {
         unsafe {
             Ok(MonoidPipelines {
-                scan_block: Self::compile_stage_pipeline(
-                    core,
-                    layout,
-                    kind,
-                    ScanKernelStage::ScanBlock,
-                )?,
-                extract_spine: Self::compile_stage_pipeline(
-                    core,
-                    layout,
-                    kind,
-                    ScanKernelStage::ExtractSpine,
-                )?,
-                propagate_spine: Self::compile_stage_pipeline(
-                    core,
-                    layout,
-                    kind,
-                    ScanKernelStage::PropagateSpine,
-                )?,
+                stages: [
+                    Self::compile_stage_pipeline(core, layout, kind, ScanKernelStage::ScanBlock)?,
+                    Self::compile_stage_pipeline(core, layout, kind, ScanKernelStage::ExtractSpine)?,
+                    Self::compile_stage_pipeline(core, layout, kind, ScanKernelStage::PropagateSpine)?,
+                ],
             })
         }
     }
@@ -745,18 +656,12 @@ impl VulkanComputeEngine {
         let cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
         let tiers: &[u32] = match role {
-            BufferMemoryRole::HostReadback => &[
-                dl | hv_hc | cached,
-                hv_hc | cached,
-                dl | hv_hc,
-                hv_hc,
-            ],
-            BufferMemoryRole::HostUpload => &[
-                dl | hv_hc | cached,
-                dl | hv_hc,
-                hv_hc | cached,
-                hv_hc,
-            ],
+            BufferMemoryRole::HostReadback => {
+                &[dl | hv_hc | cached, hv_hc | cached, dl | hv_hc, hv_hc]
+            }
+            BufferMemoryRole::HostUpload => {
+                &[dl | hv_hc | cached, dl | hv_hc, hv_hc | cached, hv_hc]
+            }
             BufferMemoryRole::DeviceScratch => &[dl, hv_hc | cached, hv_hc, 0],
         };
 
@@ -797,10 +702,6 @@ impl VulkanComputeEngine {
     }
 
     /// Allocate a zero-initialized, cache-coherent `UnifiedBuffer<T>` of `len` elements.
-    ///
-    /// Selects `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` on unified-memory
-    /// hardware (Grace-Blackwell GB10, Apple Silicon, AMD APUs, `lavapipe`) and falls back cleanly
-    /// to `HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` on discrete PCIe GPUs.
     pub fn alloc_unified_buffer<T: BdaPod>(&self, len: usize) -> Result<UnifiedBuffer<T>, String> {
         let elem_size = std::mem::size_of::<T>();
         assert!(
@@ -817,7 +718,7 @@ impl VulkanComputeEngine {
             MIN_ARENA_SLAB_BYTES,
             BufferMemoryRole::HostReadback,
         )?;
-        if (inner.mapped as usize) % std::mem::align_of::<T>() != 0 {
+        if !(inner.mapped as usize).is_multiple_of(std::mem::align_of::<T>()) {
             return Err(format!(
                 "vkMapMemory pointer {:p} is not aligned to {}",
                 inner.mapped,
@@ -829,11 +730,10 @@ impl VulkanComputeEngine {
                 ptr::write_bytes(inner.mapped, 0, byte_len);
             }
         }
-        let cap = inner.alloc_bytes / elem_size;
         Ok(UnifiedBuffer {
+            cap: inner.alloc_bytes / elem_size,
             inner,
             len,
-            cap,
             _marker: PhantomData,
         })
     }
@@ -860,8 +760,7 @@ impl VulkanComputeEngine {
                 pQueueFamilyIndices: ptr::null(),
             };
             let mut buffer: VkBuffer = VK_NULL_HANDLE;
-            let rc =
-                (core.fns.create_buffer)(core.device, &buf_info, ptr::null(), &mut buffer);
+            let rc = (core.fns.create_buffer)(core.device, &buf_info, ptr::null(), &mut buffer);
             if rc != VK_SUCCESS || buffer == VK_NULL_HANDLE {
                 return Err(format!("vkCreateBuffer({alloc_bytes}) failed: {rc}"));
             }
@@ -895,12 +794,8 @@ impl VulkanComputeEngine {
                     memoryTypeIndex: mem_type_idx,
                 };
                 let mut memory: VkDeviceMemory = VK_NULL_HANDLE;
-                let rc = (core.fns.allocate_memory)(
-                    core.device,
-                    &alloc_info,
-                    ptr::null(),
-                    &mut memory,
-                );
+                let rc =
+                    (core.fns.allocate_memory)(core.device, &alloc_info, ptr::null(), &mut memory);
                 if rc == VK_SUCCESS && memory != VK_NULL_HANDLE {
                     chosen = Some((memory, is_unified, is_cached, should_map));
                     break;
@@ -979,11 +874,7 @@ impl VulkanComputeEngine {
         required_bytes: usize,
         role: BufferMemoryRole,
     ) -> Result<&'a mut BdaBuffer, String> {
-        let needs_grow = match slot {
-            Some(buf) => buf.alloc_bytes < required_bytes,
-            None => true,
-        };
-        if needs_grow {
+        if slot.as_ref().is_none_or(|b| b.alloc_bytes < required_bytes) {
             let target = required_bytes
                 .max(MIN_ARENA_SLAB_BYTES)
                 .checked_next_power_of_two()
@@ -1025,25 +916,49 @@ impl VulkanComputeEngine {
         Ok((cursor, levels))
     }
 
-    unsafe fn emit_compute_barrier(&self, cmd_buf: VkCommandBuffer) {
-        let mb = VkMemoryBarrier {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+    /// Unified Vulkan 1.4 Core `synchronization2` global memory barrier (`vkCmdPipelineBarrier2`).
+    #[inline]
+    unsafe fn emit_memory_barrier2(
+        &self,
+        cmd_buf: VkCommandBuffer,
+        src_stage: VkPipelineStageFlags2,
+        src_access: VkAccessFlags2,
+        dst_stage: VkPipelineStageFlags2,
+        dst_access: VkAccessFlags2,
+    ) {
+        let mb = VkMemoryBarrier2 {
+            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
             pNext: ptr::null(),
-            srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT,
-            dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+            srcStageMask: src_stage,
+            srcAccessMask: src_access,
+            dstStageMask: dst_stage,
+            dstAccessMask: dst_access,
+        };
+        let dep = VkDependencyInfo {
+            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            pNext: ptr::null(),
+            dependencyFlags: 0,
+            memoryBarrierCount: 1,
+            pMemoryBarriers: &mb,
+            bufferMemoryBarrierCount: 0,
+            pBufferMemoryBarriers: ptr::null(),
+            imageMemoryBarrierCount: 0,
+            pImageMemoryBarriers: ptr::null(),
         };
         unsafe {
-            (self.core.fns.cmd_pipeline_barrier)(
+            (self.core.fns.cmd_pipeline_barrier2)(cmd_buf, &dep);
+        }
+    }
+
+    #[inline]
+    unsafe fn emit_compute_barrier(&self, cmd_buf: VkCommandBuffer) {
+        unsafe {
+            self.emit_memory_barrier2(
                 cmd_buf,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                0,
-                1,
-                &mb,
-                0,
-                ptr::null(),
-                0,
-                ptr::null(),
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
             );
         }
     }
@@ -1093,12 +1008,12 @@ impl VulkanComputeEngine {
         exclusive: bool,
         spines: &[SpineLevelAddrs],
     ) -> Result<(), String> {
-        let mode_flag = if exclusive { 1u32 } else { 0u32 };
+        let mode_flag = u32::from(exclusive);
         if n <= WORKGROUP_SIZE {
             unsafe {
                 self.emit_dispatch_push_2d(
                     cmd_buf,
-                    pipes.scan_block.handle,
+                    pipes.handle(ScanKernelStage::ScanBlock),
                     in_addr,
                     out_addr,
                     n,
@@ -1113,10 +1028,9 @@ impl VulkanComputeEngine {
         debug_assert_eq!(sp.g, n.div_ceil(WORKGROUP_SIZE));
 
         unsafe {
-            // Pass 1: Intra-workgroup inclusive prefix scan across all `sp.g` tiles
             self.emit_dispatch_push_2d(
                 cmd_buf,
-                pipes.scan_block.handle,
+                pipes.handle(ScanKernelStage::ScanBlock),
                 in_addr,
                 out_addr,
                 n,
@@ -1125,10 +1039,9 @@ impl VulkanComputeEngine {
             )?;
             self.emit_compute_barrier(cmd_buf);
 
-            // Pass 2: Extract each tile's last valid inclusive sum into `sp.sums_addr[0..sp.g]`
             self.emit_dispatch_push_2d(
                 cmd_buf,
-                pipes.extract_spine.handle,
+                pipes.handle(ScanKernelStage::ExtractSpine),
                 out_addr,
                 sp.sums_addr,
                 n,
@@ -1137,7 +1050,6 @@ impl VulkanComputeEngine {
             )?;
             self.emit_compute_barrier(cmd_buf);
 
-            // Pass 3: Recursive exclusive prefix scan over `sp.sums_addr` -> `sp.exc_addr`
             self.record_recursive_scan(
                 cmd_buf,
                 pipes,
@@ -1149,10 +1061,9 @@ impl VulkanComputeEngine {
             )?;
             self.emit_compute_barrier(cmd_buf);
 
-            // Pass 4: Left-multiply `sp.exc_addr[flat_wgid]` onto every tile element
             self.emit_dispatch_push_2d(
                 cmd_buf,
-                pipes.propagate_spine.handle,
+                pipes.handle(ScanKernelStage::PropagateSpine),
                 sp.exc_addr,
                 out_addr,
                 n,
@@ -1163,7 +1074,6 @@ impl VulkanComputeEngine {
         Ok(())
     }
 
-    /// Submit a recorded scan over existing `VkDeviceAddress` endpoints `[in_addr, out_addr]` with zero host `memcpy`.
     fn submit_raw_bda_scan_locked(
         &self,
         exec: &mut ExecutionContext,
@@ -1178,13 +1088,13 @@ impl VulkanComputeEngine {
         let (spine_total_bytes, spine_offsets) = Self::plan_spine_suballocations(n, elem_size)?;
         let mut spine_levels = Vec::with_capacity(spine_offsets.len());
         if spine_total_bytes > 0 {
-            let sp_slab = Self::ensure_arena_capacity(
+            let base_addr = Self::ensure_arena_capacity(
                 &self.core,
                 &mut exec.spine_arena,
                 spine_total_bytes,
                 BufferMemoryRole::DeviceScratch,
-            )?;
-            let base_addr = sp_slab.dev_addr;
+            )?
+            .dev_addr;
             for (sums_off, exc_off, g) in spine_offsets {
                 spine_levels.push(SpineLevelAddrs {
                     sums_addr: base_addr + (sums_off as u64),
@@ -1194,19 +1104,14 @@ impl VulkanComputeEngine {
             }
         }
 
-        let pipes = match kind {
-            MonoidKind::LexEndo16 => &self.lex_pipes,
-            MonoidKind::AffineAlign => &self.affine_pipes,
-        };
-
+        let pipes = &self.pipelines[kind as usize];
         let cmd_buf = exec.cmd_buf;
         let queue = exec.queue;
         let fence_handle = exec.fence.handle;
-        let iters = repeats.max(1);
         let mut best_elapsed = Duration::MAX;
 
         unsafe {
-            for _ in 0..iters {
+            for _ in 0..repeats.max(1) {
                 let rc = (self.core.fns.reset_command_buffer)(cmd_buf, 0);
                 if rc != VK_SUCCESS {
                     return Err(format!("vkResetCommandBuffer failed: {rc}"));
@@ -1222,23 +1127,12 @@ impl VulkanComputeEngine {
                     return Err(format!("vkBeginCommandBuffer failed: {rc}"));
                 }
 
-                let host_to_dev = VkMemoryBarrier {
-                    sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                    pNext: ptr::null(),
-                    srcAccessMask: VK_ACCESS_HOST_WRITE_BIT,
-                    dstAccessMask: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                };
-                (self.core.fns.cmd_pipeline_barrier)(
+                self.emit_memory_barrier2(
                     cmd_buf,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,
-                    1,
-                    &host_to_dev,
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null(),
+                    VK_PIPELINE_STAGE_2_HOST_BIT,
+                    VK_ACCESS_2_HOST_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
                 );
 
                 self.record_recursive_scan(
@@ -1251,31 +1145,18 @@ impl VulkanComputeEngine {
                     &spine_levels,
                 )?;
 
-                // Make shader writes visible to both subsequent CPU reads AND future CPU re-writes
-                let dev_to_host = VkMemoryBarrier {
-                    sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                    pNext: ptr::null(),
-                    srcAccessMask: VK_ACCESS_SHADER_WRITE_BIT,
-                    dstAccessMask: VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT,
-                };
-                (self.core.fns.cmd_pipeline_barrier)(
+                self.emit_memory_barrier2(
                     cmd_buf,
-                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_HOST_BIT,
-                    0,
-                    1,
-                    &dev_to_host,
-                    0,
-                    ptr::null(),
-                    0,
-                    ptr::null(),
+                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_HOST_BIT,
+                    VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
                 );
 
                 let rc = (self.core.fns.end_command_buffer)(cmd_buf);
                 if rc != VK_SUCCESS {
                     return Err(format!("vkEndCommandBuffer failed: {rc}"));
                 }
-
                 let rc = (self.core.fns.reset_fences)(self.core.device, 1, &fence_handle);
                 if rc != VK_SUCCESS {
                     return Err(format!("vkResetFences failed: {rc}"));
@@ -1309,16 +1190,13 @@ impl VulkanComputeEngine {
                 if rc != VK_SUCCESS {
                     return Err(format!("vkWaitForFences failed: {rc}"));
                 }
-                if elapsed < best_elapsed {
-                    best_elapsed = elapsed;
-                }
+                best_elapsed = best_elapsed.min(elapsed);
             }
         }
-
         Ok(best_elapsed)
     }
 
-    fn execute_zero_copy_pair<M: ScanMonoid>(
+    fn execute_zero_copy_pair<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
         output: &mut UnifiedBuffer<M>,
@@ -1342,9 +1220,8 @@ impl VulkanComputeEngine {
         if input.is_empty() {
             return Ok(Duration::ZERO);
         }
-        if input.len() > (u32::MAX as usize) {
-            return Err(format!("Input length {} exceeds u32::MAX", input.len()));
-        }
+        let n = u32::try_from(input.len())
+            .map_err(|_| format!("Input length {} exceeds u32::MAX", input.len()))?;
 
         let mut exec = self
             .exec
@@ -1357,13 +1234,13 @@ impl VulkanComputeEngine {
             std::mem::size_of::<M>(),
             input.dev_addr(),
             output.dev_addr(),
-            input.len() as u32,
+            n,
             exclusive,
             repeats,
         )
     }
 
-    fn execute_zero_copy_in_place<M: ScanMonoid>(
+    fn execute_zero_copy_in_place<M: GpuMonoid>(
         &self,
         buf: &mut UnifiedBuffer<M>,
         len: usize,
@@ -1383,9 +1260,8 @@ impl VulkanComputeEngine {
         if len == 0 {
             return Ok(Duration::ZERO);
         }
-        if len > (u32::MAX as usize) {
-            return Err(format!("In-place scan length {len} exceeds u32::MAX"));
-        }
+        let n = u32::try_from(len)
+            .map_err(|_| format!("In-place scan length {len} exceeds u32::MAX"))?;
 
         let mut exec = self
             .exec
@@ -1399,14 +1275,14 @@ impl VulkanComputeEngine {
             std::mem::size_of::<M>(),
             addr,
             addr,
-            len as u32,
+            n,
             exclusive,
             1,
         )
     }
 
     /// Zero-copy out-of-place inclusive prefix scan directly over `UnifiedBuffer<M>` (0 host `memcpy`s).
-    pub fn scan_inclusive_zero_copy<M: ScanMonoid>(
+    pub fn scan_inclusive_zero_copy<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
         output: &mut UnifiedBuffer<M>,
@@ -1415,7 +1291,7 @@ impl VulkanComputeEngine {
     }
 
     /// Zero-copy out-of-place exclusive prefix scan directly over `UnifiedBuffer<M>` (0 host `memcpy`s).
-    pub fn scan_exclusive_zero_copy<M: ScanMonoid>(
+    pub fn scan_exclusive_zero_copy<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
         output: &mut UnifiedBuffer<M>,
@@ -1424,7 +1300,7 @@ impl VulkanComputeEngine {
     }
 
     /// Multi-iteration benchmark helper for out-of-place zero-copy `UnifiedBuffer<M>` scans.
-    pub fn bench_zero_copy<M: ScanMonoid>(
+    pub fn bench_zero_copy<M: GpuMonoid>(
         &self,
         input: &UnifiedBuffer<M>,
         output: &mut UnifiedBuffer<M>,
@@ -1435,7 +1311,7 @@ impl VulkanComputeEngine {
     }
 
     /// Zero-copy **in-place** inclusive prefix scan mutating `buf[..len]` directly in unified memory.
-    pub fn scan_inclusive_in_place_zero_copy<M: ScanMonoid>(
+    pub fn scan_inclusive_in_place_zero_copy<M: GpuMonoid>(
         &self,
         buf: &mut UnifiedBuffer<M>,
         len: usize,
@@ -1444,7 +1320,7 @@ impl VulkanComputeEngine {
     }
 
     /// Zero-copy **in-place** exclusive prefix scan mutating `buf[..len]` directly in unified memory.
-    pub fn scan_exclusive_in_place_zero_copy<M: ScanMonoid>(
+    pub fn scan_exclusive_in_place_zero_copy<M: GpuMonoid>(
         &self,
         buf: &mut UnifiedBuffer<M>,
         len: usize,
@@ -1452,21 +1328,19 @@ impl VulkanComputeEngine {
         self.execute_zero_copy_in_place(buf, len, true)
     }
 
-    fn execute_typed_scan<T: BdaPod>(
+    /// Generic staged prefix scan `&[M] -> Vec<M>` across any `GpuMonoid`.
+    pub fn scan_staged<M: GpuMonoid>(
         &self,
-        kind: MonoidKind,
-        input: &[T],
+        input: &[M],
         exclusive: bool,
         repeats: usize,
-    ) -> Result<(Vec<T>, Duration), String> {
+    ) -> Result<(Vec<M>, Duration), String> {
         if input.is_empty() {
             return Ok((Vec::new(), Duration::ZERO));
         }
-        if input.len() > (u32::MAX as usize) {
-            return Err(format!("Input length {} exceeds u32::MAX", input.len()));
-        }
-        let n = input.len() as u32;
-        let elem_size = std::mem::size_of::<T>();
+        let n = u32::try_from(input.len())
+            .map_err(|_| format!("Input length {} exceeds u32::MAX", input.len()))?;
+        let elem_size = std::mem::size_of::<M>();
         let byte_len = input
             .len()
             .checked_mul(elem_size)
@@ -1487,20 +1361,17 @@ impl VulkanComputeEngine {
             up.write_slice(input)?;
             up.dev_addr
         };
-
-        let out_addr = {
-            let rb = Self::ensure_arena_capacity(
-                &self.core,
-                &mut exec.readback_arena,
-                byte_len,
-                BufferMemoryRole::HostReadback,
-            )?;
-            rb.dev_addr
-        };
+        let out_addr = Self::ensure_arena_capacity(
+            &self.core,
+            &mut exec.readback_arena,
+            byte_len,
+            BufferMemoryRole::HostReadback,
+        )?
+        .dev_addr;
 
         let best_elapsed = self.submit_raw_bda_scan_locked(
             &mut exec,
-            kind,
+            M::KIND,
             elem_size,
             in_addr,
             out_addr,
@@ -1513,35 +1384,55 @@ impl VulkanComputeEngine {
             .readback_arena
             .as_ref()
             .unwrap()
-            .read_vec::<T>(input.len())?;
+            .read_vec::<M>(input.len())?;
         Ok((out, best_elapsed))
     }
 
-    /// Execute Kernel 1 (`LexEndo16` 16-state lexical DFA composition prefix scan) via staged `&[LexEndo16] -> Vec<LexEndo16>`.
+    #[inline]
     pub fn scan_lex_endo16(
         &self,
         input: &[LexEndo16],
         exclusive: bool,
         repeats: usize,
     ) -> Result<(Vec<LexEndo16>, Duration), String> {
-        self.execute_typed_scan(MonoidKind::LexEndo16, input, exclusive, repeats)
+        self.scan_staged(input, exclusive, repeats)
     }
 
-    /// Execute full ISO C++20 Phase-2 splice + `LexEndo16` Vulkan scan + sparse raw-string & `ud-suffix` pass.
-    pub fn lex_cpp20_source_states(&self, raw_source: &[u8]) -> Result<Vec<u8>, String> {
-        lex_cpp20_source_states_with(raw_source, |endos| {
-            let (scanned, _) = self.scan_lex_endo16(endos, false, 1)?;
-            Ok(scanned)
-        })
-    }
-
-    /// Execute Kernel 2 (`AffineAlign` 3-tuple struct/section layout prefix scan) via staged `&[AffineAlign] -> Vec<AffineAlign>`.
+    #[inline]
     pub fn scan_affine_align(
         &self,
         input: &[AffineAlign],
         exclusive: bool,
         repeats: usize,
     ) -> Result<(Vec<AffineAlign>, Duration), String> {
-        self.execute_typed_scan(MonoidKind::AffineAlign, input, exclusive, repeats)
+        self.scan_staged(input, exclusive, repeats)
+    }
+
+    #[inline]
+    pub fn scan_bicyclic_dyck(
+        &self,
+        input: &[BicyclicDyck],
+        exclusive: bool,
+        repeats: usize,
+    ) -> Result<(Vec<BicyclicDyck>, Duration), String> {
+        self.scan_staged(input, exclusive, repeats)
+    }
+
+    #[inline]
+    pub fn scan_poly_hash_endo64(
+        &self,
+        input: &[PolyHashEndo64],
+        exclusive: bool,
+        repeats: usize,
+    ) -> Result<(Vec<PolyHashEndo64>, Duration), String> {
+        self.scan_staged(input, exclusive, repeats)
+    }
+
+    /// Execute full ISO C++20 Phase-2 splice + `LexEndo16` Vulkan 1.4 scan + sparse raw-string & `ud-suffix` pass.
+    pub fn lex_cpp20_source_states(&self, raw_source: &[u8]) -> Result<Vec<u8>, String> {
+        lex_cpp20_source_states_with(raw_source, |endos| {
+            let (scanned, _) = self.scan_staged(endos, false, 1)?;
+            Ok(scanned)
+        })
     }
 }

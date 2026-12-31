@@ -1,20 +1,19 @@
-//! Pure-Rust Direct Binary SPIR-V 1.6 Emitter for Vulkan 1.3/1.4 `PhysicalStorageBuffer64` Compute.
+//! Pure-Rust Direct Binary SPIR-V 1.6 Emitter for Vulkan 1.4 `PhysicalStorageBuffer64` Compute.
 //!
 //! Emits zero-descriptor `PushConstant` + `PhysicalStorageBuffer64` compute shaders directly as
-//! `Vec<u32>` words without `glslc`, `shaderc`, or any external crates:
-//!   - Kernel Family 1 (`MonoidKind::LexEndo16`): 16-state C++20/CUDA Lexical DFA Endomorphism Scan (`u64`)
-//!   - Kernel Family 2 (`MonoidKind::AffineAlign`): 3-tuple Closed-Form Struct/Section Layout Scan (`(u32, u32, u64)`)
-//!
-//! Supports 2D workgroup tiling (`flat_wgid = gl_WorkGroupID.y * stride_x + gl_WorkGroupID.x`) for
-//! arbitrarily large inputs (`N > 16.77M`, up to `u32::MAX`) without 1D `maxComputeWorkGroupCount[0]`
-//! limits or 32-bit index multiplication overflow.
+//! `Vec<u32>` words without `glslc`, `shaderc`, or external crates across all 4 algebraic monoids
+//! (`12` kernels = `4 monoids x 3 stages`):
+//!   1. `MonoidKind::LexEndo16`      — 16-state C++20/CUDA Lexical DFA Endomorphism (`u64`, 8 B)
+//!   2. `MonoidKind::AffineAlign`    — Closed-Form 3-Tuple Struct/Section Layout (`(u32, u32, u64)`, 16 B)
+//!   3. `MonoidKind::BicyclicDyck`   — Delimiter & `#if..#endif` Nesting Monoid (`(u32, u32)`, 8 B)
+//!   4. `MonoidKind::PolyHashEndo64` — Modular Polynomial Rolling Hash Endomorphism (`(u64, u64)`, 16 B)
 
-use crate::monoid::{AffineAlign, LexEndo16, Monoid};
+use crate::monoid::{AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64};
 use std::collections::BTreeMap;
 
 pub const WORKGROUP_SIZE: u32 = 256;
 
-/// `CubeCL`-style zero-descriptor `PushConstant` BDA argument table (32 bytes).
+/// Zero-descriptor `PushConstant` BDA argument table (32 bytes).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct PushConstantsBda {
@@ -30,23 +29,44 @@ pub struct PushConstantsBda {
 
 const _: () = assert!(std::mem::size_of::<PushConstantsBda>() == 32);
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
 pub enum MonoidKind {
-    LexEndo16,
-    AffineAlign,
+    LexEndo16 = 0,
+    AffineAlign = 1,
+    BicyclicDyck = 2,
+    PolyHashEndo64 = 3,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+impl MonoidKind {
+    pub const ALL: [Self; 4] = [
+        Self::LexEndo16,
+        Self::AffineAlign,
+        Self::BicyclicDyck,
+        Self::PolyHashEndo64,
+    ];
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[repr(usize)]
 pub enum ScanKernelStage {
     /// Intra-workgroup 256-lane Hillis-Steele prefix scan (`aux = 0` inclusive, `aux = 1` exclusive).
-    ScanBlock,
+    ScanBlock = 0,
     /// Multi-workgroup spine extractor: writes each tile's last valid inclusive sum to `out_ptr[tile_id]`.
-    ExtractSpine,
+    ExtractSpine = 1,
     /// Multi-workgroup spine downsweep: left-multiplies `in_ptr[flat_wgid]` onto each tile's prefix.
-    PropagateSpine,
+    PropagateSpine = 2,
 }
 
-// SPIR-V 1.6 Binary Constants (verified against `spirv.h` 1.4.363.0)
+impl ScanKernelStage {
+    pub const ALL: [Self; 3] = [
+        Self::ScanBlock,
+        Self::ExtractSpine,
+        Self::PropagateSpine,
+    ];
+}
+
+// SPIR-V 1.6 Binary Constants (`spirv.h` & `GLSL.std.450.h` 1.4.363.0)
 const SPV_MAGIC: u32 = 0x0723_0203;
 const SPV_VERSION_1_6: u32 = 0x0001_0600;
 const SPV_GENERATOR_GPUCC: u32 = 0x0000_0000;
@@ -76,10 +96,13 @@ const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 const SCOPE_WORKGROUP: u32 = 2;
 const SEM_ACQ_REL_WORKGROUP: u32 = 0x0000_0008 | 0x0000_0100;
 const MEM_ACCESS_ALIGNED: u32 = 0x0000_0002;
+const GLSL_STD_450_UMIN: u32 = 38;
 
 // Opcodes
 const OP_NAME: u16 = 5;
 const OP_EXTENSION: u16 = 10;
+const OP_EXT_INST_IMPORT: u16 = 11;
+const OP_EXT_INST: u16 = 12;
 const OP_MEMORY_MODEL: u16 = 14;
 const OP_ENTRY_POINT: u16 = 15;
 const OP_EXECUTION_MODE: u16 = 16;
@@ -129,11 +152,27 @@ const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
 
+fn push_inst(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+    let wc = (1 + operands.len()) as u32;
+    buf.push((wc << 16) | (opcode as u32));
+    buf.extend_from_slice(operands);
+}
+
+fn encode_spv_str(s: &str) -> Vec<u32> {
+    let bytes = s.as_bytes();
+    let mut words = vec![0u32; (bytes.len() / 4) + 1];
+    for (i, &b) in bytes.iter().enumerate() {
+        words[i / 4] |= (b as u32) << ((i % 4) * 8);
+    }
+    words
+}
+
 /// Section-structured binary SPIR-V 1.6 module builder guaranteeing §2.4 layout ordering.
-pub struct SpirvBuilder {
+struct SpirvBuilder {
     next_id: u32,
     capabilities: Vec<u32>,
     extensions: Vec<u32>,
+    ext_inst_imports: Vec<u32>,
     memory_model: Vec<u32>,
     entry_points: Vec<u32>,
     execution_modes: Vec<u32>,
@@ -142,6 +181,7 @@ pub struct SpirvBuilder {
     types_consts_globals: Vec<u32>,
     functions: Vec<u32>,
 
+    glsl450_id: Option<u32>,
     ty_void: u32,
     ty_bool: u32,
     ty_u32: u32,
@@ -153,20 +193,20 @@ pub struct SpirvBuilder {
     u64_consts: BTreeMap<u64, u32>,
 }
 
-fn push_inst(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
-    let wc = (1 + operands.len()) as u32;
-    buf.push((wc << 16) | (opcode as u32));
-    buf.extend_from_slice(operands);
-}
+/// Generic multi-scalar SSA tuple representing a monoid value in registers (1..=3 scalar SSA IDs).
+#[derive(Clone)]
+struct SpvVal(Vec<u32>);
 
-fn encode_spv_str(s: &str) -> Vec<u32> {
-    let bytes = s.as_bytes();
-    let word_count = (bytes.len() / 4) + 1;
-    let mut words = vec![0u32; word_count];
-    for (i, &b) in bytes.iter().enumerate() {
-        words[i / 4] |= (b as u32) << ((i % 4) * 8);
-    }
-    words
+/// Unified memory & Structure-of-Arrays shared-memory layout for any `MonoidKind`.
+struct MonoidLayout {
+    kind: MonoidKind,
+    field_tys: Vec<u32>,
+    ty_elem_mem: u32,
+    ty_ptr_psb_block: u32,
+    ty_ptr_psb_elem: u32,
+    align_bytes: u32,
+    shared_vars: Vec<u32>,
+    shared_elem_ptrs: Vec<u32>,
 }
 
 impl SpirvBuilder {
@@ -175,6 +215,7 @@ impl SpirvBuilder {
             next_id: 1,
             capabilities: Vec::new(),
             extensions: Vec::new(),
+            ext_inst_imports: Vec::new(),
             memory_model: Vec::new(),
             entry_points: Vec::new(),
             execution_modes: Vec::new(),
@@ -182,6 +223,7 @@ impl SpirvBuilder {
             decorations: Vec::new(),
             types_consts_globals: Vec::new(),
             functions: Vec::new(),
+            glsl450_id: None,
             ty_void: 0,
             ty_bool: 0,
             ty_u32: 0,
@@ -192,17 +234,14 @@ impl SpirvBuilder {
             u64_consts: BTreeMap::new(),
         };
 
-        push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_SHADER]);
-        push_inst(&mut b.capabilities, OP_CAPABILITY, &[CAP_INT64]);
+        for cap in [CAP_SHADER, CAP_INT64, CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES] {
+            push_inst(&mut b.capabilities, OP_CAPABILITY, &[cap]);
+        }
         push_inst(
-            &mut b.capabilities,
-            OP_CAPABILITY,
-            &[CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES],
+            &mut b.extensions,
+            OP_EXTENSION,
+            &encode_spv_str("SPV_KHR_physical_storage_buffer"),
         );
-
-        let ext_words = encode_spv_str("SPV_KHR_physical_storage_buffer");
-        push_inst(&mut b.extensions, OP_EXTENSION, &ext_words);
-
         push_inst(
             &mut b.memory_model,
             OP_MEMORY_MODEL,
@@ -211,38 +250,24 @@ impl SpirvBuilder {
 
         b.ty_void = b.alloc_id();
         push_inst(&mut b.types_consts_globals, OP_TYPE_VOID, &[b.ty_void]);
-
         b.ty_bool = b.alloc_id();
         push_inst(&mut b.types_consts_globals, OP_TYPE_BOOL, &[b.ty_bool]);
-
         b.ty_u32 = b.alloc_id();
-        push_inst(
-            &mut b.types_consts_globals,
-            OP_TYPE_INT,
-            &[b.ty_u32, 32, 0],
-        );
-
+        push_inst(&mut b.types_consts_globals, OP_TYPE_INT, &[b.ty_u32, 32, 0]);
         b.ty_u64 = b.alloc_id();
-        push_inst(
-            &mut b.types_consts_globals,
-            OP_TYPE_INT,
-            &[b.ty_u64, 64, 0],
-        );
-
+        push_inst(&mut b.types_consts_globals, OP_TYPE_INT, &[b.ty_u64, 64, 0]);
         b.ty_uvec3 = b.alloc_id();
         push_inst(
             &mut b.types_consts_globals,
             OP_TYPE_VECTOR,
             &[b.ty_uvec3, b.ty_u32, 3],
         );
-
         b.ty_fn_void = b.alloc_id();
         push_inst(
             &mut b.types_consts_globals,
             OP_TYPE_FUNCTION,
             &[b.ty_fn_void, b.ty_void],
         );
-
         b
     }
 
@@ -250,6 +275,18 @@ impl SpirvBuilder {
     fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
+        id
+    }
+
+    fn glsl450(&mut self) -> u32 {
+        if let Some(id) = self.glsl450_id {
+            return id;
+        }
+        let id = self.alloc_id();
+        let mut ops = vec![id];
+        ops.extend(encode_spv_str("GLSL.std.450"));
+        push_inst(&mut self.ext_inst_imports, OP_EXT_INST_IMPORT, &ops);
+        self.glsl450_id = Some(id);
         id
     }
 
@@ -261,17 +298,14 @@ impl SpirvBuilder {
 
     fn decorate(&mut self, target: u32, dec: u32, literals: &[u32]) {
         let mut ops = Vec::with_capacity(2 + literals.len());
-        ops.push(target);
-        ops.push(dec);
+        ops.extend_from_slice(&[target, dec]);
         ops.extend_from_slice(literals);
         push_inst(&mut self.decorations, OP_DECORATE, &ops);
     }
 
     fn member_decorate(&mut self, struct_ty: u32, member: u32, dec: u32, literals: &[u32]) {
         let mut ops = Vec::with_capacity(3 + literals.len());
-        ops.push(struct_ty);
-        ops.push(member);
-        ops.push(dec);
+        ops.extend_from_slice(&[struct_ty, member, dec]);
         ops.extend_from_slice(literals);
         push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &ops);
     }
@@ -295,12 +329,10 @@ impl SpirvBuilder {
             return id;
         }
         let id = self.alloc_id();
-        let lo = (val & 0xFFFF_FFFF) as u32;
-        let hi = (val >> 32) as u32;
         push_inst(
             &mut self.types_consts_globals,
             OP_CONSTANT,
-            &[self.ty_u64, id, lo, hi],
+            &[self.ty_u64, id, val as u32, (val >> 32) as u32],
         );
         self.u64_consts.insert(val, id);
         id
@@ -362,8 +394,7 @@ impl SpirvBuilder {
     fn emit_res(&mut self, opcode: u16, res_ty: u32, operands: &[u32]) -> u32 {
         let id = self.alloc_id();
         let mut all = Vec::with_capacity(2 + operands.len());
-        all.push(res_ty);
-        all.push(id);
+        all.extend_from_slice(&[res_ty, id]);
         all.extend_from_slice(operands);
         push_inst(&mut self.functions, opcode, &all);
         id
@@ -375,85 +406,316 @@ impl SpirvBuilder {
         self.emit_op(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem]);
     }
 
-    /// Emit 100% branchless diagram-order composition `(lhs ⊗ rhs)` for `LexEndo16(u64)`.
-    fn emit_combine_lex_endo16(&mut self, lhs: u32, rhs: u32) -> u32 {
-        let ty_u64 = self.ty_u64;
-        let mask_f = self.const_u64(0xF);
-        let c_two = self.const_u64(2);
-        let mut acc = self.const_u64(0);
+    fn setup_monoid_layout(&mut self, kind: MonoidKind, need_shared: bool) -> MonoidLayout {
+        let (field_tys, offsets, stride, align_bytes, struct_name): (
+            Vec<u32>,
+            &[u32],
+            u32,
+            u32,
+            &str,
+        ) = match kind {
+            MonoidKind::LexEndo16 => (vec![self.ty_u64], &[0], 8, 8, "LexEndo16Mem"),
+            MonoidKind::AffineAlign => (
+                vec![self.ty_u32, self.ty_u32, self.ty_u64],
+                &[0, 4, 8],
+                16,
+                16,
+                "AffineAlignMem",
+            ),
+            MonoidKind::BicyclicDyck => (
+                vec![self.ty_u32, self.ty_u32],
+                &[0, 4],
+                8,
+                8,
+                "BicyclicDyckMem",
+            ),
+            MonoidKind::PolyHashEndo64 => (
+                vec![self.ty_u64, self.ty_u64],
+                &[0, 8],
+                16,
+                16,
+                "PolyHashEndo64Mem",
+            ),
+        };
 
-        for q in 0..16u64 {
-            let mid = if q == 0 {
-                self.emit_res(OP_BITWISE_AND, ty_u64, &[lhs, mask_f])
-            } else {
-                let q_shift = self.const_u64(q * 4);
-                let shifted = self.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty_u64, &[lhs, q_shift]);
-                self.emit_res(OP_BITWISE_AND, ty_u64, &[shifted, mask_f])
-            };
-            let mid_times_4 = self.emit_res(OP_SHIFT_LEFT_LOGICAL, ty_u64, &[mid, c_two]);
-            let rhs_shifted =
-                self.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty_u64, &[rhs, mid_times_4]);
-            let dst = self.emit_res(OP_BITWISE_AND, ty_u64, &[rhs_shifted, mask_f]);
-            let placed = if q == 0 {
-                dst
-            } else {
-                let q_shift = self.const_u64(q * 4);
-                self.emit_res(OP_SHIFT_LEFT_LOGICAL, ty_u64, &[dst, q_shift])
-            };
-            acc = if q == 0 {
-                placed
-            } else {
-                self.emit_res(OP_BITWISE_OR, ty_u64, &[acc, placed])
-            };
+        let ty_elem_mem = if field_tys.len() == 1 {
+            field_tys[0]
+        } else {
+            let s_ty = self.type_struct(&field_tys);
+            self.name(s_ty, struct_name);
+            for (m_idx, &off) in offsets.iter().enumerate() {
+                self.member_decorate(s_ty, m_idx as u32, DEC_OFFSET, &[off]);
+            }
+            s_ty
+        };
+
+        let rt_arr = self.type_runtime_array(ty_elem_mem);
+        self.decorate(rt_arr, DEC_ARRAY_STRIDE, &[stride]);
+
+        let buf_block = self.type_struct(&[rt_arr]);
+        self.name(buf_block, "PsbBufferBlock");
+        self.decorate(buf_block, DEC_BLOCK, &[]);
+        self.member_decorate(buf_block, 0, DEC_OFFSET, &[0]);
+
+        let ty_ptr_psb_block = self.type_pointer(SC_PHYSICAL_STORAGE_BUFFER, buf_block);
+        let ty_ptr_psb_elem = self.type_pointer(SC_PHYSICAL_STORAGE_BUFFER, ty_elem_mem);
+
+        let mut shared_vars = Vec::new();
+        let mut shared_elem_ptrs = Vec::new();
+        if need_shared {
+            let c_wg = self.const_u32(WORKGROUP_SIZE);
+            for &fty in &field_tys {
+                let arr_ty = self.type_array(fty, c_wg);
+                let ptr_arr = self.type_pointer(SC_WORKGROUP, arr_ty);
+                let ptr_elem = self.type_pointer(SC_WORKGROUP, fty);
+                shared_vars.push(self.global_var(ptr_arr, SC_WORKGROUP));
+                shared_elem_ptrs.push(ptr_elem);
+            }
         }
-        acc
+
+        MonoidLayout {
+            kind,
+            field_tys,
+            ty_elem_mem,
+            ty_ptr_psb_block,
+            ty_ptr_psb_elem,
+            align_bytes,
+            shared_vars,
+            shared_elem_ptrs,
+        }
     }
 
-    /// Emit 100% branchless closed-form 3-tuple composition `(p1, a1, s1) ⊗ (p2, a2, s2)` for `AffineAlign`.
-    fn emit_combine_affine_align(
+    fn identity_val(&mut self, kind: MonoidKind) -> SpvVal {
+        SpvVal(match kind {
+            MonoidKind::LexEndo16 => vec![self.const_u64(LexEndo16::IDENTITY.0)],
+            MonoidKind::AffineAlign => {
+                let id = AffineAlign::IDENTITY;
+                vec![
+                    self.const_u32(id.pre_pad()),
+                    self.const_u32(id.align()),
+                    self.const_u64(id.post_size()),
+                ]
+            }
+            MonoidKind::BicyclicDyck => {
+                let id = BicyclicDyck::IDENTITY;
+                vec![self.const_u32(id.closes), self.const_u32(id.opens)]
+            }
+            MonoidKind::PolyHashEndo64 => {
+                let id = PolyHashEndo64::IDENTITY;
+                vec![self.const_u64(id.mul), self.const_u64(id.hash)]
+            }
+        })
+    }
+
+    fn emit_psb_load(&mut self, ml: &MonoidLayout, base_u64: u32, idx_u32: u32) -> SpvVal {
+        let zero = self.const_u32(0);
+        let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, ml.ty_ptr_psb_block, &[base_u64]);
+        let elem_ptr = self.emit_res(
+            OP_ACCESS_CHAIN,
+            ml.ty_ptr_psb_elem,
+            &[blk_ptr, zero, idx_u32],
+        );
+        let raw = self.emit_res(
+            OP_LOAD,
+            ml.ty_elem_mem,
+            &[elem_ptr, MEM_ACCESS_ALIGNED, ml.align_bytes],
+        );
+        if ml.field_tys.len() == 1 {
+            SpvVal(vec![raw])
+        } else {
+            let fields = ml
+                .field_tys
+                .iter()
+                .enumerate()
+                .map(|(i, &fty)| self.emit_res(OP_COMPOSITE_EXTRACT, fty, &[raw, i as u32]))
+                .collect();
+            SpvVal(fields)
+        }
+    }
+
+    fn emit_psb_store(&mut self, ml: &MonoidLayout, base_u64: u32, idx_u32: u32, val: &SpvVal) {
+        let zero = self.const_u32(0);
+        let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, ml.ty_ptr_psb_block, &[base_u64]);
+        let elem_ptr = self.emit_res(
+            OP_ACCESS_CHAIN,
+            ml.ty_ptr_psb_elem,
+            &[blk_ptr, zero, idx_u32],
+        );
+        let obj = if val.0.len() == 1 {
+            val.0[0]
+        } else {
+            self.emit_res(OP_COMPOSITE_CONSTRUCT, ml.ty_elem_mem, &val.0)
+        };
+        self.emit_op(
+            OP_STORE,
+            &[elem_ptr, obj, MEM_ACCESS_ALIGNED, ml.align_bytes],
+        );
+    }
+
+    fn emit_shared_store(&mut self, ml: &MonoidLayout, idx_u32: u32, val: &SpvVal) {
+        for ((&var, &ptr_ty), &v) in ml
+            .shared_vars
+            .iter()
+            .zip(&ml.shared_elem_ptrs)
+            .zip(&val.0)
+        {
+            let ptr = self.emit_res(OP_ACCESS_CHAIN, ptr_ty, &[var, idx_u32]);
+            self.emit_op(OP_STORE, &[ptr, v]);
+        }
+    }
+
+    fn emit_shared_load(&mut self, ml: &MonoidLayout, idx_u32: u32) -> SpvVal {
+        let fields = ml
+            .shared_vars
+            .iter()
+            .zip(&ml.shared_elem_ptrs)
+            .zip(&ml.field_tys)
+            .map(|((&var, &ptr_ty), &fty)| {
+                let ptr = self.emit_res(OP_ACCESS_CHAIN, ptr_ty, &[var, idx_u32]);
+                self.emit_res(OP_LOAD, fty, &[ptr])
+            })
+            .collect();
+        SpvVal(fields)
+    }
+
+    fn emit_select_val(&mut self, ml: &MonoidLayout, cond: u32, t: &SpvVal, f: &SpvVal) -> SpvVal {
+        let fields = ml
+            .field_tys
+            .iter()
+            .zip(t.0.iter().zip(&f.0))
+            .map(|(&fty, (&tv, &fv))| self.emit_res(OP_SELECT, fty, &[cond, tv, fv]))
+            .collect();
+        SpvVal(fields)
+    }
+
+    fn emit_phi_val(
         &mut self,
-        lhs: (u32, u32, u32),
-        rhs: (u32, u32, u32),
-    ) -> (u32, u32, u32) {
-        let (p1, a1, s1) = lhs;
-        let (p2, a2, s2) = rhs;
-        let ty_u32 = self.ty_u32;
-        let ty_u64 = self.ty_u64;
-        let ty_bool = self.ty_bool;
-        let one_64 = self.const_u64(1);
+        ml: &MonoidLayout,
+        va: &SpvVal,
+        blk_a: u32,
+        vb: &SpvVal,
+        blk_b: u32,
+    ) -> SpvVal {
+        let fields = ml
+            .field_tys
+            .iter()
+            .zip(va.0.iter().zip(&vb.0))
+            .map(|(&fty, (&a, &b))| self.emit_res(OP_PHI, fty, &[a, blk_a, b, blk_b]))
+            .collect();
+        SpvVal(fields)
+    }
 
-        let p1_64 = self.emit_res(OP_UCONVERT, ty_u64, &[p1]);
-        let a1_64 = self.emit_res(OP_UCONVERT, ty_u64, &[a1]);
-        let p2_64 = self.emit_res(OP_UCONVERT, ty_u64, &[p2]);
-        let a2_64 = self.emit_res(OP_UCONVERT, ty_u64, &[a2]);
+    /// Diagram-order composition `(lhs ⊗ rhs)` specialized per algebraic monoid.
+    fn emit_combine_val(&mut self, kind: MonoidKind, lhs: &SpvVal, rhs: &SpvVal) -> SpvVal {
+        match kind {
+            MonoidKind::LexEndo16 => {
+                let (l, r) = (lhs.0[0], rhs.0[0]);
+                let ty_u64 = self.ty_u64;
+                let mask_f = self.const_u64(0xF);
+                let c_two = self.const_u64(2);
+                let mut acc = self.const_u64(0);
+                for q in 0..16u64 {
+                    let mid = if q == 0 {
+                        self.emit_res(OP_BITWISE_AND, ty_u64, &[l, mask_f])
+                    } else {
+                        let qs = self.const_u64(q * 4);
+                        let sh = self.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty_u64, &[l, qs]);
+                        self.emit_res(OP_BITWISE_AND, ty_u64, &[sh, mask_f])
+                    };
+                    let mid4 = self.emit_res(OP_SHIFT_LEFT_LOGICAL, ty_u64, &[mid, c_two]);
+                    let r_sh = self.emit_res(OP_SHIFT_RIGHT_LOGICAL, ty_u64, &[r, mid4]);
+                    let dst = self.emit_res(OP_BITWISE_AND, ty_u64, &[r_sh, mask_f]);
+                    let placed = if q == 0 {
+                        dst
+                    } else {
+                        let qs = self.const_u64(q * 4);
+                        self.emit_res(OP_SHIFT_LEFT_LOGICAL, ty_u64, &[dst, qs])
+                    };
+                    acc = if q == 0 {
+                        placed
+                    } else {
+                        self.emit_res(OP_BITWISE_OR, ty_u64, &[acc, placed])
+                    };
+                }
+                SpvVal(vec![acc])
+            }
 
-        let m = self.emit_res(OP_IADD, ty_u64, &[s1, p2_64]);
+            MonoidKind::AffineAlign => {
+                let (p1, a1, s1) = (lhs.0[0], lhs.0[1], lhs.0[2]);
+                let (p2, a2, s2) = (rhs.0[0], rhs.0[1], rhs.0[2]);
+                let (ty_u32, ty_u64, ty_bool) = (self.ty_u32, self.ty_u64, self.ty_bool);
+                let one_64 = self.const_u64(1);
 
-        let a2_m1 = self.emit_res(OP_ISUB, ty_u64, &[a2_64, one_64]);
-        let not_a2_m1 = self.emit_res(OP_NOT, ty_u64, &[a2_m1]);
+                let p1_64 = self.emit_res(OP_UCONVERT, ty_u64, &[p1]);
+                let a1_64 = self.emit_res(OP_UCONVERT, ty_u64, &[a1]);
+                let p2_64 = self.emit_res(OP_UCONVERT, ty_u64, &[p2]);
+                let a2_64 = self.emit_res(OP_UCONVERT, ty_u64, &[a2]);
+                let m = self.emit_res(OP_IADD, ty_u64, &[s1, p2_64]);
 
-        let a1_m1 = self.emit_res(OP_ISUB, ty_u64, &[a1_64, one_64]);
-        let not_a1_m1 = self.emit_res(OP_NOT, ty_u64, &[a1_m1]);
+                let a2_m1 = self.emit_res(OP_ISUB, ty_u64, &[a2_64, one_64]);
+                let not_a2_m1 = self.emit_res(OP_NOT, ty_u64, &[a2_m1]);
+                let a1_m1 = self.emit_res(OP_ISUB, ty_u64, &[a1_64, one_64]);
+                let not_a1_m1 = self.emit_res(OP_NOT, ty_u64, &[a1_m1]);
 
-        // Case 1 (a1 >= a2): p = p1, a = a1, s = align_up(m, a2) + s2
-        let m_plus_a2 = self.emit_res(OP_IADD, ty_u64, &[m, a2_m1]);
-        let align_m_a2 = self.emit_res(OP_BITWISE_AND, ty_u64, &[m_plus_a2, not_a2_m1]);
-        let s_case1 = self.emit_res(OP_IADD, ty_u64, &[align_m_a2, s2]);
+                let m_plus_a2 = self.emit_res(OP_IADD, ty_u64, &[m, a2_m1]);
+                let align_m_a2 = self.emit_res(OP_BITWISE_AND, ty_u64, &[m_plus_a2, not_a2_m1]);
+                let s_case1 = self.emit_res(OP_IADD, ty_u64, &[align_m_a2, s2]);
 
-        // Case 2 (a1 < a2): big_p = p1 + align_up(m, a1)
-        let m_plus_a1 = self.emit_res(OP_IADD, ty_u64, &[m, a1_m1]);
-        let align_m_a1 = self.emit_res(OP_BITWISE_AND, ty_u64, &[m_plus_a1, not_a1_m1]);
-        let big_p = self.emit_res(OP_IADD, ty_u64, &[p1_64, align_m_a1]);
-        let p_case2_64 = self.emit_res(OP_BITWISE_AND, ty_u64, &[big_p, a2_m1]);
-        let p_case2 = self.emit_res(OP_UCONVERT, ty_u32, &[p_case2_64]);
-        let q_case2 = self.emit_res(OP_BITWISE_AND, ty_u64, &[big_p, not_a2_m1]);
-        let s_case2 = self.emit_res(OP_IADD, ty_u64, &[q_case2, s2]);
+                let m_plus_a1 = self.emit_res(OP_IADD, ty_u64, &[m, a1_m1]);
+                let align_m_a1 = self.emit_res(OP_BITWISE_AND, ty_u64, &[m_plus_a1, not_a1_m1]);
+                let big_p = self.emit_res(OP_IADD, ty_u64, &[p1_64, align_m_a1]);
+                let p_case2_64 = self.emit_res(OP_BITWISE_AND, ty_u64, &[big_p, a2_m1]);
+                let p_case2 = self.emit_res(OP_UCONVERT, ty_u32, &[p_case2_64]);
+                let q_case2 = self.emit_res(OP_BITWISE_AND, ty_u64, &[big_p, not_a2_m1]);
+                let s_case2 = self.emit_res(OP_IADD, ty_u64, &[q_case2, s2]);
 
-        let a1_ge_a2 = self.emit_res(OP_UGREATER_THAN_EQUAL, ty_bool, &[a1, a2]);
-        let p_out = self.emit_res(OP_SELECT, ty_u32, &[a1_ge_a2, p1, p_case2]);
-        let a_out = self.emit_res(OP_SELECT, ty_u32, &[a1_ge_a2, a1, a2]);
-        let s_out = self.emit_res(OP_SELECT, ty_u64, &[a1_ge_a2, s_case1, s_case2]);
-        (p_out, a_out, s_out)
+                let a1_ge_a2 = self.emit_res(OP_UGREATER_THAN_EQUAL, ty_bool, &[a1, a2]);
+                let p_out = self.emit_res(OP_SELECT, ty_u32, &[a1_ge_a2, p1, p_case2]);
+                let a_out = self.emit_res(OP_SELECT, ty_u32, &[a1_ge_a2, a1, a2]);
+                let s_out = self.emit_res(OP_SELECT, ty_u64, &[a1_ge_a2, s_case1, s_case2]);
+                SpvVal(vec![p_out, a_out, s_out])
+            }
+
+            MonoidKind::BicyclicDyck => {
+                // `(a, b) * (c, d) = (a + c - min(b, c), d + b - min(b, c))` via GLSL.std.450 UMin
+                let (a, b_open) = (lhs.0[0], lhs.0[1]);
+                let (c_close, d) = (rhs.0[0], rhs.0[1]);
+                let ty_u32 = self.ty_u32;
+                let glsl = self.glsl450();
+                let matched =
+                    self.emit_res(OP_EXT_INST, ty_u32, &[glsl, GLSL_STD_450_UMIN, b_open, c_close]);
+                let a_plus_c = self.emit_res(OP_IADD, ty_u32, &[a, c_close]);
+                let closes = self.emit_res(OP_ISUB, ty_u32, &[a_plus_c, matched]);
+                let d_plus_b = self.emit_res(OP_IADD, ty_u32, &[d, b_open]);
+                let opens = self.emit_res(OP_ISUB, ty_u32, &[d_plus_b, matched]);
+                SpvVal(vec![closes, opens])
+            }
+
+            MonoidKind::PolyHashEndo64 => {
+                // `(m1, h1) * (m2, h2) = (m1 * m2 mod 2^64, (h1 * m2 + h2) mod 2^64)`
+                let (m1, h1) = (lhs.0[0], lhs.0[1]);
+                let (m2, h2) = (rhs.0[0], rhs.0[1]);
+                let ty_u64 = self.ty_u64;
+                let mul_out = self.emit_res(OP_IMUL, ty_u64, &[m1, m2]);
+                let h1_mul_m2 = self.emit_res(OP_IMUL, ty_u64, &[h1, m2]);
+                let hash_out = self.emit_res(OP_IADD, ty_u64, &[h1_mul_m2, h2]);
+                SpvVal(vec![mul_out, hash_out])
+            }
+        }
+    }
+
+    /// Emit overflow-free 2D workgroup bounds check `(in_bounds, gid_or_tile_id)`.
+    fn emit_2d_bounds_check(&mut self, flat_wgid: u32, lid: u32, limit: u32) -> (u32, u32) {
+        let c1 = self.const_u32(1);
+        let c8 = self.const_u32(8);
+        let lim_m1 = self.emit_res(OP_ISUB, self.ty_u32, &[limit, c1]);
+        let max_wgid = self.emit_res(OP_SHIFT_RIGHT_LOGICAL, self.ty_u32, &[lim_m1, c8]);
+        let wg_valid = self.emit_res(OP_ULESS_THAN_EQUAL, self.ty_bool, &[flat_wgid, max_wgid]);
+        let tile_base = self.emit_res(OP_SHIFT_LEFT_LOGICAL, self.ty_u32, &[flat_wgid, c8]);
+        let gid = self.emit_res(OP_IADD, self.ty_u32, &[tile_base, lid]);
+        let gid_lt = self.emit_res(OP_ULESS_THAN, self.ty_bool, &[gid, limit]);
+        let in_bounds = self.emit_res(OP_LOGICAL_AND, self.ty_bool, &[wg_valid, gid_lt]);
+        (in_bounds, gid)
     }
 
     fn finish(self, main_fn_id: u32, interface_vars: &[u32]) -> Vec<u32> {
@@ -470,284 +732,28 @@ impl SpirvBuilder {
             &[main_fn_id, EXEC_MODE_LOCAL_SIZE, WORKGROUP_SIZE, 1, 1],
         );
 
-        let total_words = 5
-            + self.capabilities.len()
-            + self.extensions.len()
-            + self.memory_model.len()
-            + entry_points.len()
-            + execution_modes.len()
-            + self.names.len()
-            + self.decorations.len()
-            + self.types_consts_globals.len()
-            + self.functions.len();
-
-        let mut words = Vec::with_capacity(total_words);
-        words.extend_from_slice(&[
+        let mut words = vec![
             SPV_MAGIC,
             SPV_VERSION_1_6,
             SPV_GENERATOR_GPUCC,
             self.next_id,
             0,
-        ]);
-        words.extend_from_slice(&self.capabilities);
-        words.extend_from_slice(&self.extensions);
-        words.extend_from_slice(&self.memory_model);
-        words.extend_from_slice(&entry_points);
-        words.extend_from_slice(&execution_modes);
-        words.extend_from_slice(&self.names);
-        words.extend_from_slice(&self.decorations);
-        words.extend_from_slice(&self.types_consts_globals);
-        words.extend_from_slice(&self.functions);
+        ];
+        for section in [
+            &self.capabilities,
+            &self.extensions,
+            &self.ext_inst_imports,
+            &self.memory_model,
+            &entry_points,
+            &execution_modes,
+            &self.names,
+            &self.decorations,
+            &self.types_consts_globals,
+            &self.functions,
+        ] {
+            words.extend_from_slice(section);
+        }
         words
-    }
-}
-
-#[derive(Copy, Clone)]
-enum SpvMonoidVal {
-    Lex(u32),
-    Affine(u32, u32, u32),
-}
-
-struct PsbLayout {
-    kind: MonoidKind,
-    ty_elem_mem: u32,
-    ty_ptr_psb_block: u32,
-    ty_ptr_psb_elem: u32,
-    align_bytes: u32,
-}
-
-struct SharedLayout {
-    kind: MonoidKind,
-    vars: Vec<u32>,
-    ptr_elem_tys: Vec<u32>,
-}
-
-impl SpirvBuilder {
-    fn setup_psb_layout(&mut self, kind: MonoidKind) -> PsbLayout {
-        let (ty_elem_mem, stride, align_bytes) = match kind {
-            MonoidKind::LexEndo16 => (self.ty_u64, 8u32, 8u32),
-            MonoidKind::AffineAlign => {
-                let s_ty = self.type_struct(&[self.ty_u32, self.ty_u32, self.ty_u64]);
-                self.name(s_ty, "AffineAlignMem");
-                self.member_decorate(s_ty, 0, DEC_OFFSET, &[0]);
-                self.member_decorate(s_ty, 1, DEC_OFFSET, &[4]);
-                self.member_decorate(s_ty, 2, DEC_OFFSET, &[8]);
-                (s_ty, 16u32, 16u32)
-            }
-        };
-        let rt_arr = self.type_runtime_array(ty_elem_mem);
-        self.decorate(rt_arr, DEC_ARRAY_STRIDE, &[stride]);
-
-        let buf_block = self.type_struct(&[rt_arr]);
-        self.name(buf_block, "PsbBufferBlock");
-        self.decorate(buf_block, DEC_BLOCK, &[]);
-        self.member_decorate(buf_block, 0, DEC_OFFSET, &[0]);
-
-        let ty_ptr_psb_block = self.type_pointer(SC_PHYSICAL_STORAGE_BUFFER, buf_block);
-        let ty_ptr_psb_elem = self.type_pointer(SC_PHYSICAL_STORAGE_BUFFER, ty_elem_mem);
-
-        PsbLayout {
-            kind,
-            ty_elem_mem,
-            ty_ptr_psb_block,
-            ty_ptr_psb_elem,
-            align_bytes,
-        }
-    }
-
-    fn setup_shared_layout(&mut self, kind: MonoidKind) -> SharedLayout {
-        let c_wg = self.const_u32(WORKGROUP_SIZE);
-        match kind {
-            MonoidKind::LexEndo16 => {
-                let arr_u64 = self.type_array(self.ty_u64, c_wg);
-                let ptr_arr = self.type_pointer(SC_WORKGROUP, arr_u64);
-                let ptr_u64 = self.type_pointer(SC_WORKGROUP, self.ty_u64);
-                let var = self.global_var(ptr_arr, SC_WORKGROUP);
-                self.name(var, "wg_lex");
-                SharedLayout {
-                    kind,
-                    vars: vec![var],
-                    ptr_elem_tys: vec![ptr_u64],
-                }
-            }
-            MonoidKind::AffineAlign => {
-                let arr_u32 = self.type_array(self.ty_u32, c_wg);
-                let arr_u64 = self.type_array(self.ty_u64, c_wg);
-                let ptr_arr_u32 = self.type_pointer(SC_WORKGROUP, arr_u32);
-                let ptr_arr_u64 = self.type_pointer(SC_WORKGROUP, arr_u64);
-                let ptr_u32 = self.type_pointer(SC_WORKGROUP, self.ty_u32);
-                let ptr_u64 = self.type_pointer(SC_WORKGROUP, self.ty_u64);
-
-                let var_p = self.global_var(ptr_arr_u32, SC_WORKGROUP);
-                let var_a = self.global_var(ptr_arr_u32, SC_WORKGROUP);
-                let var_s = self.global_var(ptr_arr_u64, SC_WORKGROUP);
-                self.name(var_p, "wg_affine_p");
-                self.name(var_a, "wg_affine_a");
-                self.name(var_s, "wg_affine_s");
-
-                SharedLayout {
-                    kind,
-                    vars: vec![var_p, var_a, var_s],
-                    ptr_elem_tys: vec![ptr_u32, ptr_u32, ptr_u64],
-                }
-            }
-        }
-    }
-
-    fn identity_val(&mut self, kind: MonoidKind) -> SpvMonoidVal {
-        match kind {
-            MonoidKind::LexEndo16 => SpvMonoidVal::Lex(self.const_u64(LexEndo16::IDENTITY.0)),
-            MonoidKind::AffineAlign => {
-                let id_val = AffineAlign::IDENTITY;
-                SpvMonoidVal::Affine(
-                    self.const_u32(id_val.pre_pad()),
-                    self.const_u32(id_val.align()),
-                    self.const_u64(id_val.post_size()),
-                )
-            }
-        }
-    }
-
-    fn emit_psb_load(&mut self, psb: &PsbLayout, base_u64: u32, idx_u32: u32) -> SpvMonoidVal {
-        let zero = self.const_u32(0);
-        let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, psb.ty_ptr_psb_block, &[base_u64]);
-        let elem_ptr = self.emit_res(
-            OP_ACCESS_CHAIN,
-            psb.ty_ptr_psb_elem,
-            &[blk_ptr, zero, idx_u32],
-        );
-        let raw = self.emit_res(
-            OP_LOAD,
-            psb.ty_elem_mem,
-            &[elem_ptr, MEM_ACCESS_ALIGNED, psb.align_bytes],
-        );
-        match psb.kind {
-            MonoidKind::LexEndo16 => SpvMonoidVal::Lex(raw),
-            MonoidKind::AffineAlign => {
-                let p = self.emit_res(OP_COMPOSITE_EXTRACT, self.ty_u32, &[raw, 0]);
-                let a = self.emit_res(OP_COMPOSITE_EXTRACT, self.ty_u32, &[raw, 1]);
-                let s = self.emit_res(OP_COMPOSITE_EXTRACT, self.ty_u64, &[raw, 2]);
-                SpvMonoidVal::Affine(p, a, s)
-            }
-        }
-    }
-
-    fn emit_psb_store(&mut self, psb: &PsbLayout, base_u64: u32, idx_u32: u32, val: SpvMonoidVal) {
-        let zero = self.const_u32(0);
-        let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, psb.ty_ptr_psb_block, &[base_u64]);
-        let elem_ptr = self.emit_res(
-            OP_ACCESS_CHAIN,
-            psb.ty_ptr_psb_elem,
-            &[blk_ptr, zero, idx_u32],
-        );
-        let obj = match val {
-            SpvMonoidVal::Lex(v) => v,
-            SpvMonoidVal::Affine(p, a, s) => {
-                self.emit_res(OP_COMPOSITE_CONSTRUCT, psb.ty_elem_mem, &[p, a, s])
-            }
-        };
-        self.emit_op(
-            OP_STORE,
-            &[elem_ptr, obj, MEM_ACCESS_ALIGNED, psb.align_bytes],
-        );
-    }
-
-    fn emit_shared_store(&mut self, sh: &SharedLayout, idx_u32: u32, val: SpvMonoidVal) {
-        match val {
-            SpvMonoidVal::Lex(v) => {
-                let ptr = self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[0], &[sh.vars[0], idx_u32]);
-                self.emit_op(OP_STORE, &[ptr, v]);
-            }
-            SpvMonoidVal::Affine(p, a, s) => {
-                let ptr_p =
-                    self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[0], &[sh.vars[0], idx_u32]);
-                let ptr_a =
-                    self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[1], &[sh.vars[1], idx_u32]);
-                let ptr_s =
-                    self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[2], &[sh.vars[2], idx_u32]);
-                self.emit_op(OP_STORE, &[ptr_p, p]);
-                self.emit_op(OP_STORE, &[ptr_a, a]);
-                self.emit_op(OP_STORE, &[ptr_s, s]);
-            }
-        }
-    }
-
-    fn emit_shared_load(&mut self, sh: &SharedLayout, idx_u32: u32) -> SpvMonoidVal {
-        match sh.kind {
-            MonoidKind::LexEndo16 => {
-                let ptr = self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[0], &[sh.vars[0], idx_u32]);
-                let v = self.emit_res(OP_LOAD, self.ty_u64, &[ptr]);
-                SpvMonoidVal::Lex(v)
-            }
-            MonoidKind::AffineAlign => {
-                let ptr_p =
-                    self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[0], &[sh.vars[0], idx_u32]);
-                let ptr_a =
-                    self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[1], &[sh.vars[1], idx_u32]);
-                let ptr_s =
-                    self.emit_res(OP_ACCESS_CHAIN, sh.ptr_elem_tys[2], &[sh.vars[2], idx_u32]);
-                let p = self.emit_res(OP_LOAD, self.ty_u32, &[ptr_p]);
-                let a = self.emit_res(OP_LOAD, self.ty_u32, &[ptr_a]);
-                let s = self.emit_res(OP_LOAD, self.ty_u64, &[ptr_s]);
-                SpvMonoidVal::Affine(p, a, s)
-            }
-        }
-    }
-
-    fn emit_combine_val(&mut self, lhs: SpvMonoidVal, rhs: SpvMonoidVal) -> SpvMonoidVal {
-        match (lhs, rhs) {
-            (SpvMonoidVal::Lex(l), SpvMonoidVal::Lex(r)) => {
-                SpvMonoidVal::Lex(self.emit_combine_lex_endo16(l, r))
-            }
-            (SpvMonoidVal::Affine(p1, a1, s1), SpvMonoidVal::Affine(p2, a2, s2)) => {
-                let (p, a, s) = self.emit_combine_affine_align((p1, a1, s1), (p2, a2, s2));
-                SpvMonoidVal::Affine(p, a, s)
-            }
-            _ => unreachable!("mismatched SpvMonoidVal kinds"),
-        }
-    }
-
-    fn emit_select_val(
-        &mut self,
-        cond_bool: u32,
-        t_val: SpvMonoidVal,
-        f_val: SpvMonoidVal,
-    ) -> SpvMonoidVal {
-        match (t_val, f_val) {
-            (SpvMonoidVal::Lex(t), SpvMonoidVal::Lex(f)) => {
-                SpvMonoidVal::Lex(self.emit_res(OP_SELECT, self.ty_u64, &[cond_bool, t, f]))
-            }
-            (SpvMonoidVal::Affine(pt, at, st), SpvMonoidVal::Affine(pf, af, sf)) => {
-                let p = self.emit_res(OP_SELECT, self.ty_u32, &[cond_bool, pt, pf]);
-                let a = self.emit_res(OP_SELECT, self.ty_u32, &[cond_bool, at, af]);
-                let s = self.emit_res(OP_SELECT, self.ty_u64, &[cond_bool, st, sf]);
-                SpvMonoidVal::Affine(p, a, s)
-            }
-            _ => unreachable!("mismatched SpvMonoidVal kinds"),
-        }
-    }
-
-    fn emit_phi_val(
-        &mut self,
-        val_a: SpvMonoidVal,
-        blk_a: u32,
-        val_b: SpvMonoidVal,
-        blk_b: u32,
-    ) -> SpvMonoidVal {
-        match (val_a, val_b) {
-            (SpvMonoidVal::Lex(va), SpvMonoidVal::Lex(vb)) => SpvMonoidVal::Lex(self.emit_res(
-                OP_PHI,
-                self.ty_u64,
-                &[va, blk_a, vb, blk_b],
-            )),
-            (SpvMonoidVal::Affine(pa, aa, sa), SpvMonoidVal::Affine(pb, ab, sb)) => {
-                let p = self.emit_res(OP_PHI, self.ty_u32, &[pa, blk_a, pb, blk_b]);
-                let a = self.emit_res(OP_PHI, self.ty_u32, &[aa, blk_a, ab, blk_b]);
-                let s = self.emit_res(OP_PHI, self.ty_u64, &[sa, blk_a, sb, blk_b]);
-                SpvMonoidVal::Affine(p, a, s)
-            }
-            _ => unreachable!("mismatched SpvMonoidVal kinds"),
-        }
     }
 }
 
@@ -755,19 +761,14 @@ impl SpirvBuilder {
 pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec<u32> {
     let mut b = SpirvBuilder::new();
 
-    // Common 32-byte PushConstant BDA struct:
-    // `{ u64 in_ptr; u64 out_ptr; u32 n; u32 aux; u32 stride_x; u32 _pad; }`
     let ty_push = b.type_struct(&[
         b.ty_u64, b.ty_u64, b.ty_u32, b.ty_u32, b.ty_u32, b.ty_u32,
     ]);
     b.name(ty_push, "PushConstantsBda");
     b.decorate(ty_push, DEC_BLOCK, &[]);
-    b.member_decorate(ty_push, 0, DEC_OFFSET, &[0]);
-    b.member_decorate(ty_push, 1, DEC_OFFSET, &[8]);
-    b.member_decorate(ty_push, 2, DEC_OFFSET, &[16]);
-    b.member_decorate(ty_push, 3, DEC_OFFSET, &[20]);
-    b.member_decorate(ty_push, 4, DEC_OFFSET, &[24]);
-    b.member_decorate(ty_push, 5, DEC_OFFSET, &[28]);
+    for (idx, off) in [0u32, 8, 16, 20, 24, 28].into_iter().enumerate() {
+        b.member_decorate(ty_push, idx as u32, DEC_OFFSET, &[off]);
+    }
 
     let ty_ptr_push = b.type_pointer(SC_PUSH_CONSTANT, ty_push);
     let ty_ptr_push_u64 = b.type_pointer(SC_PUSH_CONSTANT, b.ty_u64);
@@ -775,7 +776,6 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
     let var_push = b.global_var(ty_ptr_push, SC_PUSH_CONSTANT);
     b.name(var_push, "push_constants");
 
-    // 2D-capable BuiltIn Input variables (`gl_WorkGroupID` and `gl_LocalInvocationID`)
     let ty_ptr_input_uvec3 = b.type_pointer(SC_INPUT, b.ty_uvec3);
     let var_wgid = b.global_var(ty_ptr_input_uvec3, SC_INPUT);
     b.name(var_wgid, "gl_WorkGroupID");
@@ -785,20 +785,21 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
     b.name(var_lid, "gl_LocalInvocationID");
     b.decorate(var_lid, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_ID]);
 
-    let psb = b.setup_psb_layout(kind);
-    let shared = if matches!(stage, ScanKernelStage::ScanBlock | ScanKernelStage::PropagateSpine) {
-        Some(b.setup_shared_layout(kind))
-    } else {
-        None
-    };
-
-    let c0 = b.const_u32(0);
-    let c1 = b.const_u32(1);
-    let c2 = b.const_u32(2);
-    let c3 = b.const_u32(3);
-    let c4 = b.const_u32(4);
-    let c8 = b.const_u32(8);
+    let need_shared = matches!(
+        stage,
+        ScanKernelStage::ScanBlock | ScanKernelStage::PropagateSpine
+    );
+    let ml = b.setup_monoid_layout(kind, need_shared);
     let ident = b.identity_val(kind);
+
+    let (c0, c1, c2, c3, c4, c8) = (
+        b.const_u32(0),
+        b.const_u32(1),
+        b.const_u32(2),
+        b.const_u32(3),
+        b.const_u32(4),
+        b.const_u32(8),
+    );
 
     let fn_main = b.alloc_id();
     b.name(fn_main, "main");
@@ -806,19 +807,17 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
     let lbl_entry = b.alloc_id();
     b.emit_op(OP_LABEL, &[lbl_entry]);
 
-    // Load PushConstants `{ in_ptr, out_ptr, n, aux, stride_x }`
-    let ptr_in_addr = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u64, &[var_push, c0]);
-    let in_addr = b.emit_res(OP_LOAD, b.ty_u64, &[ptr_in_addr]);
-    let ptr_out_addr = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u64, &[var_push, c1]);
-    let out_addr = b.emit_res(OP_LOAD, b.ty_u64, &[ptr_out_addr]);
+    let ptr_in = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u64, &[var_push, c0]);
+    let in_addr = b.emit_res(OP_LOAD, b.ty_u64, &[ptr_in]);
+    let ptr_out = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u64, &[var_push, c1]);
+    let out_addr = b.emit_res(OP_LOAD, b.ty_u64, &[ptr_out]);
     let ptr_n = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u32, &[var_push, c2]);
     let n_val = b.emit_res(OP_LOAD, b.ty_u32, &[ptr_n]);
     let ptr_aux = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u32, &[var_push, c3]);
     let aux_val = b.emit_res(OP_LOAD, b.ty_u32, &[ptr_aux]);
-    let ptr_stride_x = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u32, &[var_push, c4]);
-    let stride_x = b.emit_res(OP_LOAD, b.ty_u32, &[ptr_stride_x]);
+    let ptr_sx = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u32, &[var_push, c4]);
+    let stride_x = b.emit_res(OP_LOAD, b.ty_u32, &[ptr_sx]);
 
-    // Flatten 2D workgroup coordinates: `flat_wgid = wgid.y * stride_x + wgid.x`
     let wgid_vec = b.emit_res(OP_LOAD, b.ty_uvec3, &[var_wgid]);
     let wgid_x = b.emit_res(OP_COMPOSITE_EXTRACT, b.ty_u32, &[wgid_vec, 0]);
     let wgid_y = b.emit_res(OP_COMPOSITE_EXTRACT, b.ty_u32, &[wgid_vec, 1]);
@@ -829,76 +828,60 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
     let lid = b.emit_res(OP_COMPOSITE_EXTRACT, b.ty_u32, &[lid_vec, 0]);
 
     let mut interface_vars = vec![var_push, var_wgid, var_lid];
-    if let Some(ref sh) = shared {
-        interface_vars.extend_from_slice(&sh.vars);
-    }
+    interface_vars.extend_from_slice(&ml.shared_vars);
 
     match stage {
         ScanKernelStage::ScanBlock => {
-            let sh = shared.as_ref().unwrap();
+            let (in_bounds, gid) = b.emit_2d_bounds_check(flat_wgid, lid, n_val);
 
-            // Overflow-free 2D bounds check valid across all `1 <= n <= u32::MAX`
-            let n_m1 = b.emit_res(OP_ISUB, b.ty_u32, &[n_val, c1]);
-            let max_wgid = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, b.ty_u32, &[n_m1, c8]);
-            let wg_valid = b.emit_res(OP_ULESS_THAN_EQUAL, b.ty_bool, &[flat_wgid, max_wgid]);
-            let tile_base = b.emit_res(OP_SHIFT_LEFT_LOGICAL, b.ty_u32, &[flat_wgid, c8]);
-            let gid = b.emit_res(OP_IADD, b.ty_u32, &[tile_base, lid]);
-            let gid_lt_n = b.emit_res(OP_ULESS_THAN, b.ty_bool, &[gid, n_val]);
-            let in_bounds = b.emit_res(OP_LOGICAL_AND, b.ty_bool, &[wg_valid, gid_lt_n]);
-
-            let lbl_load = b.alloc_id();
-            let lbl_skip = b.alloc_id();
-            let lbl_scan = b.alloc_id();
+            let (lbl_load, lbl_skip, lbl_scan) = (b.alloc_id(), b.alloc_id(), b.alloc_id());
             b.emit_op(OP_SELECTION_MERGE, &[lbl_scan, 0]);
             b.emit_op(OP_BRANCH_CONDITIONAL, &[in_bounds, lbl_load, lbl_skip]);
 
             b.emit_op(OP_LABEL, &[lbl_load]);
-            let loaded_val = b.emit_psb_load(&psb, in_addr, gid);
+            let loaded_val = b.emit_psb_load(&ml, in_addr, gid);
             b.emit_op(OP_BRANCH, &[lbl_scan]);
 
             b.emit_op(OP_LABEL, &[lbl_skip]);
             b.emit_op(OP_BRANCH, &[lbl_scan]);
 
             b.emit_op(OP_LABEL, &[lbl_scan]);
-            let init_val = b.emit_phi_val(loaded_val, lbl_load, ident, lbl_skip);
-            b.emit_shared_store(sh, lid, init_val);
+            let init_val = b.emit_phi_val(&ml, &loaded_val, lbl_load, &ident, lbl_skip);
+            b.emit_shared_store(&ml, lid, &init_val);
             b.emit_barrier_workgroup();
 
-            // 8-step branchless Hillis-Steele workgroup prefix scan (strides 1..=128)
             for step in 0..8u32 {
-                let stride = 1u32 << step;
-                let c_stride = b.const_u32(stride);
+                let c_stride = b.const_u32(1u32 << step);
                 let has_left = b.emit_res(OP_UGREATER_THAN_EQUAL, b.ty_bool, &[lid, c_stride]);
                 let raw_diff = b.emit_res(OP_ISUB, b.ty_u32, &[lid, c_stride]);
                 let safe_idx = b.emit_res(OP_SELECT, b.ty_u32, &[has_left, raw_diff, c0]);
 
-                let left_val = b.emit_shared_load(sh, safe_idx);
-                let cur_val = b.emit_shared_load(sh, lid);
-                let combined = b.emit_combine_val(left_val, cur_val);
-                let next_val = b.emit_select_val(has_left, combined, cur_val);
+                let left_val = b.emit_shared_load(&ml, safe_idx);
+                let cur_val = b.emit_shared_load(&ml, lid);
+                let combined = b.emit_combine_val(ml.kind, &left_val, &cur_val);
+                let next_val = b.emit_select_val(&ml, has_left, &combined, &cur_val);
 
                 b.emit_barrier_workgroup();
-                b.emit_shared_store(sh, lid, next_val);
+                b.emit_shared_store(&ml, lid, &next_val);
                 b.emit_barrier_workgroup();
             }
 
-            let inc_val = b.emit_shared_load(sh, lid);
+            let inc_val = b.emit_shared_load(&ml, lid);
             let lid_gt_0 = b.emit_res(OP_UGREATER_THAN, b.ty_bool, &[lid, c0]);
             let lid_m1 = b.emit_res(OP_ISUB, b.ty_u32, &[lid, c1]);
             let prev_idx = b.emit_res(OP_SELECT, b.ty_u32, &[lid_gt_0, lid_m1, c0]);
-            let prev_val = b.emit_shared_load(sh, prev_idx);
-            let exc_val = b.emit_select_val(lid_gt_0, prev_val, ident);
+            let prev_val = b.emit_shared_load(&ml, prev_idx);
+            let exc_val = b.emit_select_val(&ml, lid_gt_0, &prev_val, &ident);
 
             let is_exc = b.emit_res(OP_INOT_EQUAL, b.ty_bool, &[aux_val, c0]);
-            let out_val = b.emit_select_val(is_exc, exc_val, inc_val);
+            let out_val = b.emit_select_val(&ml, is_exc, &exc_val, &inc_val);
 
-            let lbl_store = b.alloc_id();
-            let lbl_done = b.alloc_id();
+            let (lbl_store, lbl_done) = (b.alloc_id(), b.alloc_id());
             b.emit_op(OP_SELECTION_MERGE, &[lbl_done, 0]);
             b.emit_op(OP_BRANCH_CONDITIONAL, &[in_bounds, lbl_store, lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_store]);
-            b.emit_psb_store(&psb, out_addr, gid, out_val);
+            b.emit_psb_store(&ml, out_addr, gid, &out_val);
             b.emit_op(OP_BRANCH, &[lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_done]);
@@ -906,23 +889,13 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
         }
 
         ScanKernelStage::ExtractSpine => {
-            // `aux_val` = num_tiles `G`; `n_val` = total elements `N`
-            let g_m1 = b.emit_res(OP_ISUB, b.ty_u32, &[aux_val, c1]);
-            let max_wgid = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, b.ty_u32, &[g_m1, c8]);
-            let wg_valid = b.emit_res(OP_ULESS_THAN_EQUAL, b.ty_bool, &[flat_wgid, max_wgid]);
-            let wg_base = b.emit_res(OP_SHIFT_LEFT_LOGICAL, b.ty_u32, &[flat_wgid, c8]);
-            let tile_id = b.emit_res(OP_IADD, b.ty_u32, &[wg_base, lid]);
-            let tile_lt_g = b.emit_res(OP_ULESS_THAN, b.ty_bool, &[tile_id, aux_val]);
-            let in_bounds = b.emit_res(OP_LOGICAL_AND, b.ty_bool, &[wg_valid, tile_lt_g]);
+            let (in_bounds, tile_id) = b.emit_2d_bounds_check(flat_wgid, lid, aux_val);
 
-            let lbl_do = b.alloc_id();
-            let lbl_done = b.alloc_id();
+            let (lbl_do, lbl_done) = (b.alloc_id(), b.alloc_id());
             b.emit_op(OP_SELECTION_MERGE, &[lbl_done, 0]);
             b.emit_op(OP_BRANCH_CONDITIONAL, &[in_bounds, lbl_do, lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_do]);
-            // Overflow-free last valid index in tile `tile_id`:
-            // `base = tile_id << 8; last_idx = (n - base > 256) ? (base + 255) : (n - 1)`
             let c_wg = b.const_u32(WORKGROUP_SIZE);
             let c_wg_m1 = b.const_u32(WORKGROUP_SIZE - 1);
             let base = b.emit_res(OP_SHIFT_LEFT_LOGICAL, b.ty_u32, &[tile_id, c8]);
@@ -930,10 +903,11 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
             let rem_gt_256 = b.emit_res(OP_UGREATER_THAN, b.ty_bool, &[rem, c_wg]);
             let base_plus_255 = b.emit_res(OP_IADD, b.ty_u32, &[base, c_wg_m1]);
             let n_minus_1 = b.emit_res(OP_ISUB, b.ty_u32, &[n_val, c1]);
-            let last_idx = b.emit_res(OP_SELECT, b.ty_u32, &[rem_gt_256, base_plus_255, n_minus_1]);
+            let last_idx =
+                b.emit_res(OP_SELECT, b.ty_u32, &[rem_gt_256, base_plus_255, n_minus_1]);
 
-            let tile_sum = b.emit_psb_load(&psb, in_addr, last_idx);
-            b.emit_psb_store(&psb, out_addr, tile_id, tile_sum);
+            let tile_sum = b.emit_psb_load(&ml, in_addr, last_idx);
+            b.emit_psb_store(&ml, out_addr, tile_id, &tile_sum);
             b.emit_op(OP_BRANCH, &[lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_done]);
@@ -941,53 +915,41 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
         }
 
         ScanKernelStage::PropagateSpine => {
-            let sh = shared.as_ref().unwrap();
+            let (in_bounds, gid) = b.emit_2d_bounds_check(flat_wgid, lid, n_val);
 
-            let n_m1 = b.emit_res(OP_ISUB, b.ty_u32, &[n_val, c1]);
-            let max_wgid = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, b.ty_u32, &[n_m1, c8]);
-            let wg_valid = b.emit_res(OP_ULESS_THAN_EQUAL, b.ty_bool, &[flat_wgid, max_wgid]);
-            let tile_base = b.emit_res(OP_SHIFT_LEFT_LOGICAL, b.ty_u32, &[flat_wgid, c8]);
-            let gid = b.emit_res(OP_IADD, b.ty_u32, &[tile_base, lid]);
-            let gid_lt_n = b.emit_res(OP_ULESS_THAN, b.ty_bool, &[gid, n_val]);
-            let in_bounds = b.emit_res(OP_LOGICAL_AND, b.ty_bool, &[wg_valid, gid_lt_n]);
-
-            let lbl_load = b.alloc_id();
-            let lbl_skip = b.alloc_id();
-            let lbl_sync = b.alloc_id();
+            let (lbl_load, lbl_skip, lbl_sync) = (b.alloc_id(), b.alloc_id(), b.alloc_id());
             b.emit_op(OP_SELECTION_MERGE, &[lbl_sync, 0]);
             b.emit_op(OP_BRANCH_CONDITIONAL, &[in_bounds, lbl_load, lbl_skip]);
 
             b.emit_op(OP_LABEL, &[lbl_load]);
-            let loaded_inc = b.emit_psb_load(&psb, out_addr, gid);
+            let loaded_inc = b.emit_psb_load(&ml, out_addr, gid);
             b.emit_op(OP_BRANCH, &[lbl_sync]);
 
             b.emit_op(OP_LABEL, &[lbl_skip]);
             b.emit_op(OP_BRANCH, &[lbl_sync]);
 
             b.emit_op(OP_LABEL, &[lbl_sync]);
-            let inc_val = b.emit_phi_val(loaded_inc, lbl_load, ident, lbl_skip);
-            b.emit_shared_store(sh, lid, inc_val);
+            let inc_val = b.emit_phi_val(&ml, &loaded_inc, lbl_load, &ident, lbl_skip);
+            b.emit_shared_store(&ml, lid, &inc_val);
             b.emit_barrier_workgroup();
 
             let lid_gt_0 = b.emit_res(OP_UGREATER_THAN, b.ty_bool, &[lid, c0]);
             let lid_m1 = b.emit_res(OP_ISUB, b.ty_u32, &[lid, c1]);
             let prev_idx = b.emit_res(OP_SELECT, b.ty_u32, &[lid_gt_0, lid_m1, c0]);
-            let prev_val = b.emit_shared_load(sh, prev_idx);
-            let exc_val = b.emit_select_val(lid_gt_0, prev_val, ident);
+            let prev_val = b.emit_shared_load(&ml, prev_idx);
+            let exc_val = b.emit_select_val(&ml, lid_gt_0, &prev_val, &ident);
 
             let is_exc = b.emit_res(OP_INOT_EQUAL, b.ty_bool, &[aux_val, c0]);
-            let local_target = b.emit_select_val(is_exc, exc_val, inc_val);
+            let local_target = b.emit_select_val(&ml, is_exc, &exc_val, &inc_val);
 
-            // Guarded load of `in_addr[flat_wgid]` + left-multiply + store (protects 2D padding tiles!)
-            let lbl_store = b.alloc_id();
-            let lbl_done = b.alloc_id();
+            let (lbl_store, lbl_done) = (b.alloc_id(), b.alloc_id());
             b.emit_op(OP_SELECTION_MERGE, &[lbl_done, 0]);
             b.emit_op(OP_BRANCH_CONDITIONAL, &[in_bounds, lbl_store, lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_store]);
-            let tile_prefix = b.emit_psb_load(&psb, in_addr, flat_wgid);
-            let final_val = b.emit_combine_val(tile_prefix, local_target);
-            b.emit_psb_store(&psb, out_addr, gid, final_val);
+            let tile_prefix = b.emit_psb_load(&ml, in_addr, flat_wgid);
+            let final_val = b.emit_combine_val(ml.kind, &tile_prefix, &local_target);
+            b.emit_psb_store(&ml, out_addr, gid, &final_val);
             b.emit_op(OP_BRANCH, &[lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_done]);
@@ -999,13 +961,12 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
     b.finish(fn_main, &interface_vars)
 }
 
-/// Validate a SPIR-V word buffer using `spirv-val --target-env <target_env>`.
+/// Validate a SPIR-V 1.6 word buffer using `spirv-val --target-env vulkan1.4` (rejecting any stderr/stdout warnings).
 pub fn validate_spirv_with_spirv_val(words: &[u32], target_env: &str) -> Result<String, String> {
     use std::io::Write;
     use std::process::{Command, Stdio};
 
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-
     let mut child = Command::new("spirv-val")
         .args(["--target-env", target_env, "-"])
         .stdin(Stdio::piped())
@@ -1027,21 +988,22 @@ pub fn validate_spirv_with_spirv_val(words: &[u32], target_env: &str) -> Result<
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
-    if output.status.success() {
+    if output.status.success() && stdout.is_empty() && stderr.is_empty() {
         Ok(format!(
-            "spirv-val --target-env {target_env}: PASS ({} words / {} bytes){}",
+            "spirv-val --target-env {target_env}: PASS ({} words / {} bytes)",
             words.len(),
-            bytes.len(),
-            if stderr.is_empty() && stdout.is_empty() {
-                String::new()
-            } else {
-                format!(" [{stdout}{stderr}]")
-            }
+            bytes.len()
         ))
     } else {
         Err(format!(
-            "spirv-val --target-env {target_env} FAILED (status={:?}):\nstdout: {stdout}\nstderr: {stderr}",
+            "spirv-val --target-env {target_env} FAILED or emitted warnings (status={:?}):\nstdout: {stdout}\nstderr: {stderr}",
             output.status.code()
         ))
     }
+}
+
+/// Validate a SPIR-V 1.6 word buffer strictly against `vulkan1.4`.
+#[inline]
+pub fn validate_spirv_vulkan14(words: &[u32]) -> Result<String, String> {
+    validate_spirv_with_spirv_val(words, "vulkan1.4")
 }
