@@ -1,13 +1,46 @@
 # RFC-0001: Next-Generation `gpucc` Architecture (`gpucc` v2)
 ## Algebraic Data-Parallel Compilation over Portable Columnar Multi-Level IR ("Flat-MLIR")
 
-- **Status**: Draft / Proposed Architecture Baseline
+- **Status**: Draft / Proposed Architecture Baseline. This is a design document. The `proto/` workspace implements part of it and diverges from it in the ways listed under [Implementation divergences from this RFC](#implementation-divergences-from-this-rfc). For what is implemented, see [`docs/roadmap_and_status.md`](./roadmap_and_status.md).
 - **Date**: December 31, 2026
 - **Target Scope**: Unified C11/C23, C++17/20, and CUDA (`.cu`) Compiler, Data-Parallel Linker (`gpucc-ld`), Resident Micro-Batch Daemon, and Hermetic Nixpkgs `stdenv` Toolchain
-- **Reference Hardware Validation**:
+- **Reference Hardware** (design targets; at `5e8a91b` the `proto/` implementation has been run only on the first one):
   - `aarch64-linux` + NVIDIA GB10 Blackwell (`sm_121`, NVIDIA DGX Spark, Grace ARM64 CPU + Unified LPDDR5x Memory)
   - `x86_64-linux` + NVIDIA GeForce RTX 3090 / 4090 / 5090 (`sm_86`–`sm_120`), AMD RDNA 3/4, Intel Xe2
   - `aarch64-darwin` (Apple M-series via LunarG `KosmicKrisp` Vulkan 1.4) & Deterministic GPU-less Nix Build Sandboxes
+
+---
+
+## Implementation divergences from this RFC
+
+Checked against `proto/` at `5e8a91b` (2026-12-31). The rest of this RFC is kept as the design
+record; where it and this list disagree about what exists today, this list is right. Sections not
+mentioned here may still describe work that has not been started. The status document has the
+full inventory.
+
+| Topic | This RFC says | `proto/` at `5e8a91b` |
+|---|---|---|
+| Vulkan bindings | `ash` (§7.4, Phase 2) | Hand-written bindings loaded with `dlopen("libvulkan.so.1")` in `gpucc-vk/src/ffi.rs`. No external crate anywhere in the workspace. |
+| GPU kernels | Rust monoids from a shared `#![no_std]` `gpucc-algebra` crate compiled to SPIR-V with `rust-gpu` / SPIR-T / CubeCL (§2.3) | A hand-written binary SPIR-V 1.6 emitter (`gpucc-vk/src/spirv_emit.rs`) for twelve scan kernels (four monoids, three stages). The CPU versions are separate Rust code. Agreement between the two is checked by tests, not guaranteed by shared source. |
+| Scan algorithm | Decoupled look-back with subgroup operations (§2.1, §2.2) | Three-stage tiled scan (block scan, spine extract, spine propagate). The emitted kernels use no subgroup instructions. |
+| CPU parallelism | `rayon` plus `core::simd` / AVX-512 / NEON / SVE2, bounded by `$NIX_BUILD_CORES` (§2.3, §7.1) | `std::thread::scope`, sized by `available_parallelism()`. No explicit SIMD. `NIX_BUILD_CORES` is not read. |
+| Hardware abstraction | `gpucc-hal` with a `ComputeEngine` offering scans, segmented scans, radix sort, compaction, and joins on GPU or CPU (§2.3) | No `gpucc-hal` and no `gpucc-algebra` crate. `gpucc_ir::algebra::ComputeBackend` has CPU implementations only. `gpucc-vk` defines its own `Monoid` trait and implements prefix scans only. |
+| Where passes run | Lexing, parsing, semantic analysis, code generation, and linking as GPU kernels over VRAM arenas (§3, §4, §6) | Every compiler and linker pass runs on CPU threads. The Vulkan engine is exercised by its own tests and by `gpucc-ng --vk-accel`, which discards the result. Bit-identical GPU and CPU *scan results* are tested; bit-identical ELF output between the two modes (§7.1) cannot be tested because there is no GPU mode. |
+| IR and optimization | Columnar `tok`/`hir`/`mir`/`lir` dialects; `-O2` pipeline with `mem2reg`, GVN, SROA, SCCP, inlining (§4) | `gpucc-ir` has an HIR and a MIR as ordinary Rust data structures, liveness-driven register allocation, and a few peepholes. No optimization pipeline. |
+| C and C++ front end | One native algebraic front end for C11/C23 and C++20 (§3, §4) | Two front ends. The native one handles a C subset with simple templates and does not preprocess. C++ goes through `gpucc-clang-bridge`, which runs Clang and lowers its JSON AST for a subset of the language. A clean-room C++17 front end exists only on an unmerged branch. |
+| Preprocessor | GPU relational macro expansion inside the compile wave (§3.6) | `gpucc-preproc`, a CPU library with tests. No compiler calls it yet. |
+| Content hashing | `XXH3_128` for the VFS, `xxh3_64` module ids, XXH3 symbol-name hashes, SipHash for ICF, BLAKE3 / SHA-256 build ids (§5.4, §6.1 to §6.3, §7.2) | `gpucc-driver`: SipHash-1-3 with 128-bit output and a fixed key, for the VFS and for `__nv_module_id`. `gpucc-ld`: its own 128-bit mixing hasher (`Hasher128`) for symbol names and ICF. No build id is written. |
+| Identical code folding | Three Merkle rounds with a VRAM digest map (§6.2) | Rounds repeat on CPU until the partition stops refining, with the eight-hop single-callee lookahead. Folding is skipped if it does not converge. |
+| PTX to cubin | In-process `dlopen("libnvptxcompiler.so")` selected by `GPUCC_NVPTX_PLUGIN` (§5.2) | The external `ptxas` program, run as a subprocess when `--ptxas` or `PTXAS` names it. Without it the fatbin carries PTX text only. `GPUCC_NVPTX_PLUGIN` does not exist. |
+| Relocatable device code | In-VRAM cross-TU device merge; `dlopen("libnvJitLink.so")` (§5.4) | Not implemented. `-fgpu-rdc` selects the `__nv_relfatbin` container layout only. Neither `nvlink` nor nvJitLink is invoked. |
+| Kernel launch | Synthesized launch stubs and `.init_array` registration (§5.3) | Not on this branch. `kernel<<<...>>>` is a no-op in the Clang bridge and a syntax error in the native front end. An implementation is on an unmerged branch. |
+| Linker output | `.eh_frame_hdr`, build id, `-z execstack` opt-out (§6.3) | `.eh_frame` is copied through and no `.eh_frame_hdr` is produced. `--build-id` is accepted and ignored. `PT_GNU_STACK` is always `RW`; there is no `-z execstack`. |
+| Daemon | Per-derivation daemon started on first use, a thin client, and a native `gpucc-cc-wrapper` replacing the Bash `cc-wrapper` (§7.2) | `CoalescerServer` and `CoalescerClient` exist as library types in `gpucc-driver` with tests. No binary starts a daemon. The Nix wrapper is the standard `wrapCCWith` script. |
+| Nix `stdenv` | `gpuccStdenv` compiling and linking with the new toolchain (§7) | The next-gen `stdenv` is `gpuccNgStdenv`. It parses with Clang, generates code with `gpucc-ir`, and links with the system `gcc` and `ld`. `gpuccStdenv` is the v1 toolchain. |
+| Licensing | All Rust code `MIT OR Apache-2.0` (§7.4) | `gpucc-driver`, `gpucc-ir`, and `gpucc-ld` declare `MIT`; the other four declare `MIT OR Apache-2.0`. |
+| Performance figures | Throughput and speed-up numbers for the v2 design | None has a recorded measurement for `proto/` in a commit message or an optimized test run. Treat them as targets. Figures for v1 describe v1. |
+| Code size | About 17,500 lines of Rust in total (§7.4) | 58,130 lines under `proto/*/src` and 22,104 lines of tests, with much of the design still unimplemented. |
+| Code listings | `#[derive(Pod, Zeroable)]` on schema structs | Sketches. With no external crates there is no `bytemuck`; `gpucc-vk` has its own `BdaPod` marker trait. |
 
 ---
 
@@ -124,7 +157,7 @@ flowchart TD
         SPLIT["Host / Device Module Splitter (host.mir + gpu.module)"]
         LIR_H["Host lir: Table-Driven ISel + SSA Chordal RegAlloc"]
         LIR_D["Device lir: Virtual-SSA PTX 8.x & SPIR-V 1.6"]
-        FATBIN["Optional dlopen libnvptxcompiler Plugin -> .nv_fatbin + Host Stub Synthesis"]
+        FATBIN["Optional external ptxas Subprocess -> .nv_fatbin + Host Stub Synthesis"]
         MIR --> SPLIT
         SPLIT --> LIR_H
         SPLIT --> LIR_D --> FATBIN --> LIR_H
@@ -146,7 +179,7 @@ flowchart TD
 
     subgraph Runtime["Dual Deterministic Execution Engine"]
         VK["Vulkan 1.4 Compute (SPIR-V 1.6: NVIDIA GB10/RTX, AMD, Intel, Apple KosmicKrisp)"]
-        CPU["Deterministic Multi-Core CPU SIMD Fallback (Rayon + AVX-512 / Grace NEON)"]
+        CPU["Deterministic Multi-Core CPU Fallback (std::thread scoped workers)"]
     end
 ```
 
@@ -156,11 +189,11 @@ flowchart TD
 
 ### 2.1 Comparative Evaluation of Implementation Ecosystems
 
-Drawing on our deep-dive architectural survey (`gpucc_research_questions_and_references.md`), Table 2.1 evaluates five candidate implementation stacks against `gpucc` v2's six requirements: (1) cross-vendor GPU portability, (2) 64-bit pointer/atomic SoA ergonomics, (3) deterministic GPU-less Nix CPU fallback, (4) systems integration (Unix sockets, `mmap`, ELF/DWARF, optional `dlopen` `libnvptxcompiler` FFI), (5) libre Nixpkgs bootstrap hermeticity, and (6) codebase conciseness.
+Drawing on our deep-dive architectural survey (`gpucc_research_questions_and_references.md`), Table 2.1 evaluates five candidate implementation stacks against `gpucc` v2's six requirements: (1) cross-vendor GPU portability, (2) 64-bit pointer/atomic SoA ergonomics, (3) deterministic GPU-less Nix CPU fallback, (4) systems integration (Unix sockets, `mmap`, ELF/DWARF, optional NVIDIA `ptxas` for cubins), (5) libre Nixpkgs bootstrap hermeticity, and (6) codebase conciseness.
 
 | Stack Option | GPU Targets & Portability | 64-bit Pointers, Subgroup Scans & Atomics | Deterministic CPU Fallback | Systems CLI / Daemon / ELF / Nix Bootstrap | Verdict |
 |---|---|---|---|---|---|
-| **1. Rust (`edition = "2024"`, zero external crate deps) + Direct Vulkan 1.4 (`dlopen` FFI + direct SPIR-V 1.6 emitter) + CPU Multi-Thread/SIMD** | **Universal**: NVIDIA (`sm_75`–`sm_121` GB10), AMD RDNA, Intel Xe, Apple Silicon (`KosmicKrisp` Vulkan 1.4 conformant), Mesa `lavapipe`. | **First-class**: `PhysicalStorageBuffer64`, core Vulkan 1.4 `maintenance5` inline shader modules & `synchronization2` `vkCmdPipelineBarrier2`, subgroup ballot/shuffle/clustered scans, zero-copy `UnifiedBuffer<T>`. | **Native**: Shared `#[repr(C)]` monoid types run verbatim across multi-core work-stealing CPU pools (`aarch64` / `x86_64`). | **Ideal**: Zero-copy `mmap` & kernel-verified `SealedMemfd`, Unix sockets, zero external Cargo dependencies (29-line `Cargo.lock`, `allowUnfree = false` clean), 100% libre MIT/Apache-2.0 `rustc` bootstrap in Nixpkgs. | **SELECTED & IMPLEMENTED (`proto/`)** |
+| **1. Rust (`edition = "2024"`, zero external crate deps) + Direct Vulkan 1.4 (`dlopen` FFI + direct SPIR-V 1.6 emitter) + CPU Multi-Thread/SIMD** | **Universal**: NVIDIA (`sm_75`–`sm_121` GB10), AMD RDNA, Intel Xe, Apple Silicon (`KosmicKrisp` Vulkan 1.4 conformant), Mesa `lavapipe`. | **First-class**: `PhysicalStorageBuffer64`, core Vulkan 1.4 `maintenance5` inline shader modules & `synchronization2` `vkCmdPipelineBarrier2`, zero-copy `UnifiedBuffer<T>`. *(Subgroup scans are part of the design; the emitted kernels do not use subgroup instructions.)* | **Native**: `#[repr(C)]` monoid types with CPU implementations run on `std::thread::scope` workers (`aarch64` / `x86_64`). | **Ideal**: Zero-copy `mmap` & kernel-verified `SealedMemfd`, Unix sockets, zero external Cargo dependencies (`Cargo.lock` lists only the seven workspace crates; builds with `allowUnfree = false`), libre `rustc` bootstrap in Nixpkgs. | **SELECTED** *(implemented in part in `proto/`; see the divergences list)* |
 | **2. Futhark** (`cuda`, `hip`, `opencl`, `webgpu`) | **No mainline Vulkan**: Larsen's 2019 Vulkan backend remained an unmaintained thesis; `webgpu` (Dec 2026) suffers WGSL lack of 64-bit pointers & 64-bit atomics. | Strong functional `scan`/`segscan`, zero-atomic Euler-tour (`futhark-containers/tree/euler_tour.fut:10-108`), atomic-free `expand` (`futhark-segmented/segmented.fut:58-76`), and full flattening (July 2026), but recursion (Aug 2026) hoists control to host CPU; no mutable hash-join arenas. | Has `multicore` C backend, but separate from host systems code. | Requires Haskell (`GHC`) compiler bootstrap in Nix `stdenv` + a second systems language (C/Rust) for VFS, daemon IPC, ELF/DWARF, and PTX FFI. | **Rejected as host language** *(Adopt Futhark's `euler_tour.fut` & `segmented.fut` `expand` primitives directly in Rust kernels!)* |
 | **3. Mojo 1.2** (`modular/modular`, open-sourced Aug 2026) | **Proprietary GPU Gate + No Vulkan**: Even in open-source `modular`, GPU accelerator codegen (`NVPTX`, `AMDGPU`, `Metal` under `Mojo/lib/Target/max_license/`) is gated behind `requireMaxForAcceleratorRequest()` (`"please install MAX for accelerator support"`, `Mojo/lib/Target/TargetTraits.cpp:28-47`) under proprietary `MAX_LICENSE`, and `Target/lib/` has **no Vulkan backend** (`modular#7413`). | Strong MLIR-backed `UnsafePointer`, warp intrinsics, `comptime` interpreter, and `match` (Mojo 1.2, Oct 2026); Phase 2 ADTs still evolving. | Native SIMD on CPU (`x86_64` / `aarch64`). | Disqualified as a libre Nixpkgs `stdenv` compiler by `MAX_LICENSE` accelerator gating and a 3.35M-LOC custom LLVM/MLIR fork bootstrap. | **Rejected** *(Adopt Mojo's 3-phase lazy parser `1a->1b->1c` & parametric pre-monomorphization `lit`/`kgen` IR design!)* |
 | **4. Upstream C++ MLIR / `ClangIR` (`CIR`) & Rust `pliron`** | `CIR` lowers to LLVM IR, `nvvm`, `rocdl`, `spirv`, but NVCC-ABI `-fgpu-rdc` is still `NYI` (`CIRGenCUDANV.cpp:176`). | **Fails on SIMT**: Upstream MLIR and Rust's `pliron` (`pliron/src/context.rs`, `operation.rs`, `linked_list.rs`) store `SlotMap<ArenaIndex, RefCell<Operation>>` where each ~200B `Operation` owns 5 heap `Vec`/map allocations, doubly-linked `prev_op`/`next_op` pointers, and non-atomic `RefCell` borrow flags that mutate even on reads! | CPU-only compiler execution (~33% heavier build footprint than classic Clang). | `CIR` runs strictly *after* Clang `Sema` (`ClassTemplate`/`FunctionTemplate`/`Concept` are `break;` no-ops in `CIRGenModule.cpp:2906-2918`), forfeiting cross-TU GPU template deduplication. | **Rejected as runtime** *(Adopt `CIR`'s `cir.cleanup.scope` `CIROps.td:1550` as flat SoA intervals!)* |
@@ -194,13 +227,15 @@ Earlier critiques of Vulkan for general-purpose compiler workloads centered on V
 
 ### 2.3 Unified Dual-Engine Hardware Abstraction (`gpucc-hal`)
 
-To guarantee **bit-identical** compilation across GPU-accelerated workstations (e.g., DGX Spark GB10) and unprivileged, GPU-less Nix build sandboxes, `gpucc` v2 defines all algebraic operators in a `#![no_std]` crate (`gpucc-algebra`) compiled twice:
-1. To **SPIR-V 1.6** (`rust-gpu` `spirv-unknown-vulkan1.4` via `SPIR-T` + `CubeCL` primitives) embedded into the compiler binary via `include_bytes!`.
-2. To **native host machine code** (`x86_64` AVX2/AVX-512 and `aarch64` NEON/SVE2) executed over `rayon` thread pools + `core::simd`.
+> **Implementation note (`5e8a91b`)**: `gpucc-hal`, `gpucc-algebra`, and the `ComputeEngine` trait below are design, not code. In `proto/` each algebraic operator is written twice by hand: once in Rust for the CPU (`gpucc-vk/src/monoid.rs`, `gpucc-ir/src/algebra.rs`) and once as SPIR-V 1.6 produced by a hand-written binary emitter (`gpucc-vk/src/spirv_emit.rs`). `rust-gpu`, `SPIR-T`, `CubeCL`, `rayon`, and `core::simd` are not used. CPU workers are `std::thread::scope` threads. Tests check that both versions return the same results.
+
+To guarantee **bit-identical** compilation across GPU-accelerated workstations (e.g., DGX Spark GB10) and unprivileged, GPU-less Nix build sandboxes, the design defines every algebraic operator once and runs it on two engines:
+1. As **SPIR-V 1.6** compute kernels on Vulkan 1.4.
+2. As **native host machine code** on a deterministic multi-threaded CPU engine.
 
 ```rust
-/// Core algebraic monoid trait shared verbatim between SPIR-V 1.6 GPU kernels
-/// and deterministic Rayon + std::simd CPU fallback workers.
+/// Core algebraic monoid trait (design sketch) shared between SPIR-V 1.6 GPU kernels
+/// and deterministic multi-threaded CPU fallback workers.
 pub trait Monoid: Copy + Clone + Send + Sync + Pod + Zeroable {
     const IDENTITY: Self;
     /// Must satisfy associativity: a.combine(b).combine(c) == a.combine(b.combine(c))
@@ -241,7 +276,7 @@ pub trait ComputeEngine: Send + Sync {
 ```
 
 > **Strict Vulkan 1.4 Minimum & Live DGX Spark `UnifiedBuffer<T>` Zero-Copy Implementation (`proto/gpucc-vk`)**:
-> Our `proto/gpucc-vk` engine enforces **`VK_API_VERSION_1_4` as the strict minimum** (eliminating pre-1.4 fallbacks, chaining `VkShaderModuleCreateInfo` directly into `VkPipelineShaderStageCreateInfo.pNext` via core 1.4 `maintenance5` with zero `VkShaderModule` handles, and unifying barriers on core 1.4 `vkCmdPipelineBarrier2`). On the **NVIDIA DGX Spark (Grace ARM64 + GB10 Blackwell `91.27 GiB` coherent `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` heap)**, safe `UnifiedBuffer<T>` (`Deref<Target=[T]>` / `DerefMut`) executes all four SPIR-V 1.6 monoid families (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, and $O(1)$-substring `PolyHashEndo64`) in place with **0.0 ms staging copies** (`0.289 ms` = **`116.20 GB/s`** at $N = 1{,}048{,}576$ `AffineAlign`, `14.70x` faster than staged buffers, bit-exact with Mesa `lavapipe` `subgroupSize = 4`).
+> Our `proto/gpucc-vk` engine enforces **`VK_API_VERSION_1_4` as the strict minimum** (eliminating pre-1.4 fallbacks, chaining `VkShaderModuleCreateInfo` directly into `VkPipelineShaderStageCreateInfo.pNext` via core 1.4 `maintenance5` with zero `VkShaderModule` handles, and unifying barriers on core 1.4 `vkCmdPipelineBarrier2`). On the **NVIDIA DGX Spark (Grace ARM64 + GB10 Blackwell `91.27 GiB` coherent `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED` heap)**, safe `UnifiedBuffer<T>` (`Deref<Target=[T]>` / `DerefMut`) executes all four SPIR-V 1.6 monoid families (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, and $O(1)$-substring `PolyHashEndo64`) in place, without staging copies, and bit-exact with Mesa `lavapipe` (`subgroupSize = 4`) and the CPU scans (`proto/gpucc-vk/tests/`). *(Throughput figures quoted here in an earlier revision had no recorded measurement and were removed.)*
 
 ---
 
@@ -800,7 +835,7 @@ flowchart LR
     HMIR["host.mir (+ Synthesized Launch Stubs & .init_array Registration)"]
     DMIR["gpu.module (device.mir; Optional In-VRAM -rdc=true Cross-TU Merge)"]
     PTX["lir::ptx (Virtual-SSA PTX 8.7: sm_80 .. sm_121 GB10)"]
-    NVPTX["Optional dlopen libnvptxcompiler Plugin Worker Pool -> cubin(s)"]
+    NVPTX["Optional external ptxas Subprocess -> cubin(s)"]
     FAT["In-VRAM .nv_fatbin (0xBA55ED50) + .nvFatBinSegment"]
     HELF["Host lir (x86_64 / aarch64) + gpucc-ld"]
 
@@ -818,15 +853,15 @@ flowchart LR
    - C++ overload sets in CUDA permit overloading solely on execution space (`__host__ float fast_rsqrt(float)` vs. `__device__ float fast_rsqrt(float)`). During `hir` overload resolution, candidate viability filters by caller `exec_space`; inside `__host__ __device__` functions, same-space matches outrank cross-space `HOST_DEVICE` fallbacks, and `constexpr` functions implicitly acquire `HOST_DEVICE` under default `--expt-relaxed-constexpr` semantics.
    - A 1-pass parallel edge check over the `hir` call graph rejects illegal `HOST -> DEVICE` or `DEVICE -> HOST` calls and verifies `__global__` return types are `void`.
 
-### 5.2 Device `mir` Lowering, Libre-Clean `dlopen` `libnvptxcompiler` Plugin & `.nv_fatbin` Layout
+### 5.2 Device `mir` Lowering, Optional External `ptxas` & `.nv_fatbin` Layout
 
 1. **`gpu.module` $\to$ Virtual-SSA PTX 8.x (`lir::ptx`)**:
    - Builtin CUDA special-register reads (`threadIdx.{x,y,z}`, `blockIdx.{x,y,z}`, `blockDim.{x,y,z}`, `gridDim.{x,y,z}`, `warpSize`) lower directly to PTX `mov.u32 %r, %tid.x`, `%ctaid.x`, `%ntid.x`, `%nctaid.x`, and constant `32`.
    - Barrier, warp, and atomic builtins (`__syncthreads()`, `__syncwarp(mask)`, `__shfl_xor_sync`, `atomicAdd`) lower to `bar.sync 0;`, `bar.warp.sync`, `shfl.sync.bfly.b32`, and `atom.global.add.*`. Device inline PTX (`asm volatile("mma.sync.aligned..." : ...)`) passes straight through `lir::ptx` with virtual-register operand substitution—critical for CUTLASS and PyTorch Tensor Core kernels on Ampere, Hopper, and **GB10 Blackwell (`sm_121`)**.
    - Standard math intrinsics (`__sinf`, `erff`, `tanhf`, `rsqrtf`) inline from a clean-room open-source `mir` polynomial math table (or optional `libdevice.10.bc` when `cudaSupport = true`).
-2. **In-Process Cubin Compilation via Optional `dlopen("libnvptxcompiler.so")` Plugin (Preserving 100% Libre Default `stdenv`!)**:
-   - Because NVIDIA's `libnvptxcompiler` is proprietary/unfree (`cudaPackages` EULA), statically linking `libnvptxcompiler_static.a` into `gpucc-unwrapped` would taint default C/C++ `gpuccStdenv` builds with `meta.license = unfree` in Nixpkgs! Instead, `gpucc-unwrapped` is **100% libre MIT / Apache-2.0** (emitting open PTX 8.x natively), and loads `libnvptxcompiler.so` (`nvPTXCompilerCreate`, `nvPTXCompilerCompile`) in-process via runtime `dlopen` (`GPUCC_NVPTX_PLUGIN`) injected by `wrapCCWith` *only* when `config.cudaSupport = true`!
-   - Across a wave of $M$ device modules and $A$ target architectures (e.g., `--cuda-gpu-arch=sm_86,sm_90,sm_121`), `rayon` host threads compile deduplicated PTX modules concurrently in memory, scrub Nix store paths from cubin `.note.nv.tkinfo` sections (`nvidia-tool-wrappers` reproducibility rule), and pack optional JIT-capable PTX (`kind = 1`) plus native SASS cubins (`kind = 2`) into byte-exact NVIDIA fatbin containers (`clang/lib/Driver/ToolChains/Cuda.cpp`, `DeviceOffload.cpp:170-212`, `CGCUDANV.cpp:868-1145`):
+2. **Cubin Compilation via the Optional External `ptxas` Program (Preserving a Libre Default `stdenv`)**:
+   - NVIDIA's PTX assembler is proprietary/unfree (`cudaPackages` EULA), so nothing from it is linked into the `gpucc` binaries. They emit open PTX 8.x natively. When `--ptxas <path>` or the `PTXAS` environment variable names a `ptxas` executable, `gpucc-ng` and `gpucc-clang-bridge` run it as a subprocess per device module and architecture and embed the resulting cubins; otherwise the fatbin carries PTX text only. In Nix, `gpucc-ng-cc` sets `PTXAS` only when built with `enableCudaTools = true`. *(An earlier revision of this RFC specified an in-process `dlopen("libnvptxcompiler.so")` plugin selected by `GPUCC_NVPTX_PLUGIN`. That was not implemented.)*
+   - Across a wave of $M$ device modules and $A$ target architectures (e.g., `--cuda-gpu-arch=sm_86,sm_90,sm_121`), host threads compile deduplicated PTX modules concurrently, scrub Nix store paths from cubin `.note.nv.tkinfo` sections (`nvidia-tool-wrappers` reproducibility rule), and pack optional JIT-capable PTX (`kind = 1`) plus native SASS cubins (`kind = 2`) into byte-exact NVIDIA fatbin containers (`clang/lib/Driver/ToolChains/Cuda.cpp`, `DeviceOffload.cpp:170-212`, `CGCUDANV.cpp:868-1145`):
 
 ```rust
 /// 16-byte Outer NVIDIA Fatbin Header emitted at 8B alignment into `.nv_fatbin`
@@ -910,8 +945,8 @@ For every `__global__ void kernel(T0 a0, T1 a1, ...)` and every triple-chevron l
 ### 5.4 Relocatable Device Code (`-rdc=true` / `-fgpu-rdc`) via In-VRAM Merge & `__nv_module_id` ABI
 
 PyTorch extensions, NCCL collectives, and cooperative-group kernels rely on `-rdc=true` / `-fgpu-rdc` (calling `extern __device__` functions or accessing `extern __device__` globals across `.cu` files—still `NYI` in upstream `ClangIR` `CIRGenCUDANV.cpp:176`!). Traditional `nvcc -rdc=true` emits unlinked PTX/relocatable cubins into every `.o` and runs a single-threaded host `nvlink` pass at link time—forfeiting cross-TU device inlining!
-- **In-VRAM Whole-Wave RDC Fusion**: Whenever `gpucc` compiles a multi-`.cu` wave (or links IR-enriched `.o`s in `gpucc-ld`), all TUs' `device.mir` (`gpu.module`) arenas merge in VRAM *prior* to `lir::ptx` lowering! Internal-linkage `__device__` symbols are namespaced by deterministic `__nv_module_id` (`_<xxh3_64_content_hash>` rather than random temp paths, ensuring Nix reproducibility), cross-TU `__device__` calls undergo full `-O2` inlining and GVN across `.cu` boundaries, and `gpucc` emits a **single unified `.nv_fatbin`** and `.init_array` registration constructor.
-- **External Static `.a` `__nv_relfatbin` Compatibility**: When separate `-c -fgpu-rdc` `.o` emission or linking against precompiled CUDA static archives (e.g., `libcudadevrt.a` or prebuilt CUTLASS `.a` containing `__nv_relfatbin` sections) is requested, `gpucc` emits standard `__nv_relfatbin` + `__cudaRegisterLinkedBinary_<module_id>` hooks (`CGCUDANV.cpp:980-1145`) and `gpucc-ld` invokes `nvJitLink` via optional runtime `dlopen("libnvJitLink.so")` (`cudaSupport = true`) across the device object slice.
+- **In-VRAM Whole-Wave RDC Fusion**: Whenever `gpucc` compiles a multi-`.cu` wave (or links IR-enriched `.o`s in `gpucc-ld`), all TUs' `device.mir` (`gpu.module`) arenas merge in VRAM *prior* to `lir::ptx` lowering! Internal-linkage `__device__` symbols are namespaced by deterministic `__nv_module_id` (derived from a content hash rather than random temp paths, ensuring Nix reproducibility; `gpucc-driver` uses its fixed-key SipHash-1-3 128-bit digest of the fatbin bytes), cross-TU `__device__` calls undergo full `-O2` inlining and GVN across `.cu` boundaries, and `gpucc` emits a **single unified `.nv_fatbin`** and `.init_array` registration constructor.
+- **External Static `.a` `__nv_relfatbin` Compatibility**: When separate `-c -fgpu-rdc` `.o` emission or linking against precompiled CUDA static archives (e.g., `libcudadevrt.a` or prebuilt CUTLASS `.a` containing `__nv_relfatbin` sections) is requested, `gpucc` emits standard `__nv_relfatbin` + `__cudaRegisterLinkedBinary_<module_id>` hooks (`CGCUDANV.cpp:980-1145`) and `gpucc-ld` invokes `nvJitLink` via optional runtime `dlopen("libnvJitLink.so")` (`cudaSupport = true`) across the device object slice. *(Not implemented: at `5e8a91b` only the `__nv_relfatbin` + `__nv_module_id` container layout exists; no registration hooks are emitted and no device linker is invoked.)*
 
 ---
 
@@ -927,7 +962,7 @@ flowchart TD
     S3["Stage L3: Parallel SHF_MERGE | SHF_STRINGS Deduplication & Suffix/Offset Map"]
     S4["Stage L4: ExclusiveScan VMA Layout + GOT / PLT / AArch64 Range-Extension Veneers"]
     S5["Stage L5: Embarrassingly Parallel Relocation Scatter (EM_X86_64 & EM_AARCH64)"]
-    S6["Stage L6: Dynamic Tables (.dynsym, .gnu.hash), .eh_frame_hdr Sort & SHA-256 Build-ID"]
+    S6["Stage L6: Dynamic Tables (.dynsym, .gnu.hash); planned: .eh_frame_hdr Sort & Build-ID"]
     OUT["Final mmap'd ELF64 Executable or Shared Library (.so)"]
 
     IN --> S1 --> S2 --> S3 --> S4 --> S5 --> S6 --> OUT
@@ -955,7 +990,7 @@ pub enum SymRank {
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Pod, Zeroable)]
 pub struct LinkerSymLattice {
-    pub name_hash128:      [u64; 2], // +0x00..+0x10: 128-bit XXH3 of symbol name (+ @VERSION)
+    pub name_hash128:      [u64; 2], // +0x00..+0x10: 128-bit hash of symbol name (+ @VERSION); gpucc-ld uses its own Hasher128
     pub value_or_sz:       u64,      // +0x10..+0x18: Section offset (Defined) or max byte size (Common)
     pub winner_tu:         u32,      // +0x18..+0x1C: Deterministic CLI link-line ordinal
     pub sec_or_ar_id:      u32,      // +0x1C..+0x20: Input SectionId or ArchiveMemberId
@@ -996,9 +1031,9 @@ For two occurrences $x, y$ of the same symbol (`name_hash128` + `name_str_id` ch
    Input sections and relocations form a Compressed Sparse Row (CSR) directed graph $G = (V_{\text{sec}}, E_{\text{reloc}})$ (augmented with reverse edges from code sections to `.eh_frame` FDEs / `.gcc_except_table` LSDAs, plus implicit edges to `__start_<sec>` / `__stop_<sec>` custom sections used by Linux `.initcall*` and PyTorch `TORCH_LIBRARY_IMPL` registries). Rather than reading million-entry relocation tables twice, `gpucc-ld` adopts **`wild`'s fused reachability + flag architecture** (`wild/libwild/src/layout.rs`): as the warp-cooperative bitmask-frontier BFS visits live section $S$'s outgoing relocations, it *simultaneously* `atomicOr`s per-symbol ABI requirement bits (`NEEDS_GOT`, `NEEDS_PLT`, `NEEDS_GOTTP`, `NEEDS_TLSDESC`, `ADDRESS_TAKEN`—the latter needed for `--icf=safe`!) in a single memory pass!
 3. **3-Round Deterministic Merkle-Tree Identical Code Folding (`mold/common/icf.rs` Adapted for GPU + Nix)**:
    Grounded directly in our audit of `mold/common/icf.rs`, folding mutually recursive C++ template sections (`--icf=all` / `--icf=safe` gated on `!ADDRESS_TAKEN`) requires cyclic graph bisimulation rather than naive 1-pass hashing:
-   - **Nix Reproducibility Fix over `mold`**: `mold` initializes SipHash13-128 with random bytes from OS `getrandom()`, risking subtle hash-ordering non-determinism. `gpucc-ld` uses a **fixed domain-separated deterministic 128-bit key** (`0x67707563_635f6963_66323032_36210001`) + deterministic `min(TuId, SecId)` leader election!
+   - **Nix Reproducibility Fix over `mold`**: `mold` initializes SipHash13-128 with random bytes from OS `getrandom()`, risking subtle hash-ordering non-determinism. `gpucc-ld` uses **fixed domain-separated deterministic seeds** + deterministic `min(TuId, SecId)` leader election! *(As implemented, the hash is `gpucc-ld`'s own 128-bit mixing hasher `Hasher128` with constant domain tags, not SipHash.)*
    - **8-Hop Single-Callee Chain Fast-Forwarding**: Leaf/wrapper thunks (e.g., `unique_ptr<T>::~unique_ptr()` calling `default_delete<T>`) often form depth-4–8 linear call chains. Before cyclic iteration, each single-relocation section pointer-jumps up to **8 hops** (`mold`'s fast-forward optimization), collapsing deep C++ wrapper chains in 1 launch!
-   - **3-Round Cyclic Merkle Propagation & Zero-Clear Epoch `DigestMap`**: Across rounds $r \in \{0, 1, 2\}$, each live candidate section computes $H^{(r+1)}(S) = \text{SipHash13}_{128}^{\text{det}}(H^{(0)}(S), [H^{(r)}(\text{target}_k)])$ and probes a VRAM `AtomicU64` `DigestMap` packing `[16-bit epoch_round | 16-bit hash_tag | 32-bit leader_sec_idx]`. Because `epoch_round` stamps the top 16 bits, **zero `memset` buffer clears** are required between rounds, and `atomicMin` on `(round, tag, leader_sec_idx)` guarantees the lowest-`TuId` leader always wins!
+   - **3-Round Cyclic Merkle Propagation & Zero-Clear Epoch `DigestMap`**: Across rounds $r \in \{0, 1, 2\}$, each live candidate section computes $H^{(r+1)}(S) = \text{SipHash13}_{128}^{\text{det}}(H^{(0)}(S), [H^{(r)}(\text{target}_k)])$ and probes a VRAM `AtomicU64` `DigestMap` packing `[16-bit epoch_round | 16-bit hash_tag | 32-bit leader_sec_idx]`. Because `epoch_round` stamps the top 16 bits, **zero `memset` buffer clears** are required between rounds, and `atomicMin` on `(round, tag, leader_sec_idx)` guarantees the lowest-`TuId` leader always wins! *(As implemented in `proto/gpucc-ld/src/gc_icf.rs`: the rounds run on CPU threads and repeat until the partition stops refining, not for a fixed three rounds, and nothing is folded if they do not converge.)*
 
 ---
 
@@ -1022,8 +1057,8 @@ For two occurrences $x, y$ of the same symbol (`name_hash128` + `name_str_id` ch
    | **`EM_AARCH64`** | `R_AARCH64_ABS64`, `PREL32`, `CALL26`, `JUMP26` (redirected to Stage L4 veneer if $|S+A-P| \ge 2^{27}$!), `ADR_PREL_PG_HI21` (`ADRP`), `ADD_ABS_LO12_NC`, `LDST{8..128}_ABS_LO12_NC`, `ADR_GOT_PAGE`, `LD64_GOT_LO12_NC`, TLS `TLSLE_*`/`TLSIE_*`/`TLSDESC_*` | `ADR_PREL_PG_HI21`: $\text{Page}(S+A) - \text{Page}(P)$ patched into ARM64 `immlo[30:29] : immhi[23:5]`; `CALL26`: $((S+A-P) \gg 2)_{26}$ into `imm26[25:0]`. |
 
 5. **Stage L6, Mandatory `PT_GNU_STACK` (`PF_R | PF_W` for glibc 2.41+), & Zero-`.o` Fusion**:
-   - **Mandatory Non-Executable Stack (`pytorch-aoti-noexecstack` Hardening)**: Beginning in **glibc 2.41+**, the dynamic loader strictly refuses `dlopen()` (`cannot enable executable stack as shared object requires: Invalid argument`) on any Python C++/CUDA extension or AOTInductor `.so` carrying `PT_GNU_STACK` with `PF_X`—a failure historically triggered whenever raw binary/fatbin wrapper `.o`s omit `.note.GNU-stack`! `gpucc` `.o` emitters unconditionally emit empty `.note.GNU-stack` (`SHT_PROGBITS`, `flags = 0`), and `gpucc-ld` **always** emits `PT_GNU_STACK` with **`p_flags = PF_R | PF_W` (never `PF_X`)** unless `-z execstack` is explicitly passed on the link line!
-   - Parallel radix sort of `.eh_frame` FDE start PCs constructs `.eh_frame_hdr` (`PT_GNU_EH_FRAME`), builds `.gnu.hash` bloom filters, and computes a tree-hashed **BLAKE3 / SHA-256 `NT_GNU_BUILD_ID`** at >80 GB/s.
+   - **Mandatory Non-Executable Stack (`pytorch-aoti-noexecstack` Hardening)**: Beginning in **glibc 2.41+**, the dynamic loader strictly refuses `dlopen()` (`cannot enable executable stack as shared object requires: Invalid argument`) on any Python C++/CUDA extension or AOTInductor `.so` carrying `PT_GNU_STACK` with `PF_X`—a failure historically triggered whenever raw binary/fatbin wrapper `.o`s omit `.note.GNU-stack`! `gpucc` `.o` emitters unconditionally emit empty `.note.GNU-stack` (`SHT_PROGBITS`, `flags = 0`), and `gpucc-ld` **always** emits `PT_GNU_STACK` with **`p_flags = PF_R | PF_W` (never `PF_X`)**. *(`-z execstack` is not implemented.)*
+   - Builds `.gnu.hash` bloom filters. *Planned, not implemented:* a parallel sort of `.eh_frame` FDE start PCs to construct `.eh_frame_hdr` (`PT_GNU_EH_FRAME`), and an `NT_GNU_BUILD_ID` note. Today `.eh_frame` is copied through and `--eh-frame-hdr` / `--build-id` are accepted and ignored.
    - **Zero-`.o` Mode via Kernel-Verified Immutable `SealedMemfd` (`proto/gpucc-ld/src/mmap_io.rs`, `proto/gpucc-ng`)**: When invoked as `gpucc-ng src/*.cpp kernels/*.cu -o app`, per-TU ELF64 `.o` buffers and `.nv_fatbin` packages are written in RAM to anonymous `memfd_create(MFD_ALLOW_SEALING)` file descriptors sealed with `F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE`. `gpucc-ld` verifies all four seals via `fcntl(F_GET_SEALS)` before calling `mmap(PROT_READ, MAP_PRIVATE)`, eliminating both `.o` disk I/O and Rust `&[u8]` concurrent-modification UB by Linux kernel enforcement!
 
 ---
@@ -1036,8 +1071,8 @@ Nix builds execute inside unprivileged Linux namespaces (`chroot` + network/devi
 
 | Execution Mode | Nix Configuration | Active `ComputeEngine` | Determinism & Reproducibility Contract |
 |---|---|---|---|
-| **1. Default Hermetic Sandbox Mode** *(Zero config required)* | Standard `nix build` (`sandbox = true`, no `/dev` passthrough) | **Multi-Core CPU SIMD Engine** (`rayon` bounded to `$NIX_BUILD_CORES` + `AVX-512` on `x86_64` / **NEON & SVE2 on DGX Spark Grace `aarch64`**) | **Bit-Identical Reference**: Uses identical `gpucc-algebra` monoids, deterministic `TuId` radix tie-breaking, zeroed timestamps (`SOURCE_DATE_EPOCH`), and `$NIX_BUILD_TOP` `-ffile-prefix-map` stripping. |
-| **2. Opt-In GPU-Accelerated Nix Mode** *(10–40x speedup on large C++/CUDA derivations)* | `nix.conf`: `system-features = [ "gpu" ]`, `extra-sandbox-paths = [ "/dev/dri" "/dev/nvidia0" "/dev/nvidiactl" "/dev/nvidia-uvm" "/run/opengl-driver" ]`; derivation sets `requiredSystemFeatures = [ "gpu" ];` (or opportunistic probe) | **Vulkan 1.4 Compute Engine** (SPIR-V 1.6 on NVIDIA GB10/RTX, AMD RADV, Intel ANV, or Apple `KosmicKrisp`) | **Bit-Identical to Mode 1**: Because every scan/reduce operator is proven **associative** (§3) and every hash-join tie-breaker sorts stably by deterministic `(TuId, TokId)`, Vulkan GPU execution produces **byte-for-byte identical `.o` and linked ELF binaries** to CPU SIMD mode! |
+| **1. Default Hermetic Sandbox Mode** *(Zero config required)* | Standard `nix build` (`sandbox = true`, no `/dev` passthrough) | **Multi-Core CPU Engine** (`std::thread::scope` workers sized by `available_parallelism()`; the implementation does not read `$NIX_BUILD_CORES` and has no explicit SIMD). This is the only mode in which `proto/` compiles today. | **Bit-Identical Reference**: Uses the same monoid definitions, deterministic `TuId` radix tie-breaking, zeroed timestamps (`SOURCE_DATE_EPOCH`), and `$NIX_BUILD_TOP` `-ffile-prefix-map` stripping. |
+| **2. Opt-In GPU-Accelerated Nix Mode** *(10–40x speedup on large C++/CUDA derivations)* | `nix.conf`: `system-features = [ "gpu" ]`, `extra-sandbox-paths = [ "/dev/dri" "/dev/nvidia0" "/dev/nvidiactl" "/dev/nvidia-uvm" "/run/opengl-driver" ]`; derivation sets `requiredSystemFeatures = [ "gpu" ];` (or opportunistic probe) | **Vulkan 1.4 Compute Engine** (SPIR-V 1.6 on NVIDIA GB10/RTX, AMD RADV, Intel ANV, or Apple `KosmicKrisp`). *Design only: no compiler pass runs on the Vulkan engine yet.* | **Bit-Identical to Mode 1**: Because every scan/reduce operator is proven **associative** (§3) and every hash-join tie-breaker sorts stably by deterministic `(TuId, TokId)`, Vulkan GPU execution produces **byte-for-byte identical `.o` and linked ELF binaries** to CPU SIMD mode! |
 
 ---
 
@@ -1066,9 +1101,9 @@ sequenceDiagram
     D-->>C32: "Reply(exit_code=0, stderr='')"
 ```
 
-1. **100% Hermetic Per-Derivation Socket, `XXH3_128` Content-Hashed VFS & Bounded VRAM Pools**:
+1. **100% Hermetic Per-Derivation Socket, 128-Bit Content-Hashed VFS & Bounded VRAM Pools**:
    - The ~20 KB static thin client resolves its socket to `${GPUCC_DAEMON_SOCK:-$NIX_BUILD_TOP/.gpucc_daemon.sock}`. On the first compiler invocation of `buildPhase`, an atomic `flock($NIX_BUILD_TOP/.gpucc.lock)` spawns `gpucc --daemon --idle-timeout=15s` *inside the current Nix derivation's private namespace*.
-   - **Strict `XXH3_128` Content-Hashed VFS (Immune to Nix `mtime == 1` & CMake `try_compile` Overwrite Races!)**: In Nix sandboxes unpacked source files share normalized `mtime == 1`, and CMake `try_compile` / Autoconf `conftest.c` repeatedly overwrites the *same filename and inode* with identically sized probe files within milliseconds! The daemon VFS **never** trusts `(mtime, size, inode)` alone—every VFS file and Multi-PCH header closure is keyed by its **128-bit `XXH3_128` content digest** (`mmap` + SIMD hash at `>30 GB/s`).
+   - **Strict 128-Bit Content-Hashed VFS (Immune to Nix `mtime == 1` & CMake `try_compile` Overwrite Races!)**: In Nix sandboxes unpacked source files share normalized `mtime == 1`, and CMake `try_compile` / Autoconf `conftest.c` repeatedly overwrites the *same filename and inode* with identically sized probe files within milliseconds! The daemon VFS **never** trusts `(mtime, size, inode)` alone—every VFS file and header closure is keyed by its **128-bit content digest**. *(As implemented in `proto/gpucc-driver/src/vfs_hash.rs`: SipHash-1-3 with 128-bit output and a fixed, domain-separated key, not `XXH3_128`. No throughput has been measured.)*
    - **Multi-Derivation VRAM Quota**: Under `nix.conf` `max-jobs = N` with GPU passthrough, each daemon caps its Vulkan slab reservation to `min(2 GiB, FreeVRAM / max_jobs)` and transparently spills waves to the in-process CPU SIMD engine on `VK_ERROR_OUT_OF_DEVICE_MEMORY`.
 2. **2–5 ms Adaptive Coalescing Window & Instant CPU Routing for Tiny Probes**:
    When the daemon is idle and receives request #1, it opens a **$\Delta t = 3\text{ ms}$ micro-batch window** (short-circuiting immediately to `0 ms` as soon as `in_flight_requests >= $NIX_BUILD_CORES` or when `NIX_BUILD_CORES == 1`):
@@ -1123,16 +1158,16 @@ in
 
 > [!NOTE]
 > **Live Implementation Status & Dual C++17/20 Strategy (`docs/roadmap_and_status.md`)**:
-> For the current crate-by-crate implementation matrix (`gpucc-vk`, `gpucc-preproc`, `gpucc-ir`, `gpucc-clang-bridge`, `gpucc-ld`, `gpucc-driver`, `gpucc-ng`), the **dual C++17/20 strategy** (clean-room algebraic C++17/20 frontend alongside the zero-dep parallel `clang++ -Xclang -ast-dump=json` $\to$ `MirModule` bridge), locked 4-ISA scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`), and the 5-rung Nixpkgs graduation ladder (`UCX`/`UCC` $\to$ `UCC` CUDA $\to$ `CUTLASS`/CuTe $\to$ `NCCL` $\to$ `PyTorch`), see [`docs/roadmap_and_status.md`](./roadmap_and_status.md).
+> For the current crate-by-crate implementation matrix (`gpucc-vk`, `gpucc-preproc`, `gpucc-ir`, `gpucc-clang-bridge`, `gpucc-ld`, `gpucc-driver`, `gpucc-ng`), the **dual C++17/20 strategy** (the zero-dep parallel `clang++ -Xclang -ast-dump=json` $\to$ `MirModule` bridge, which is merged, alongside a clean-room algebraic C++17 front end, which is in progress on an unmerged branch), locked 4-ISA scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`), and the 5-rung Nixpkgs graduation ladder (`UCX`/`UCC` $\to$ `UCC` CUDA $\to$ `CUTLASS`/CuTe $\to$ `NCCL` $\to$ `PyTorch`), see [`docs/roadmap_and_status.md`](./roadmap_and_status.md).
 
 | Phase | Scope & Estimated Code Footprint | Key Engineering Deliverables | Concrete Nixpkgs Verification Gates & Quantitative Targets |
 |---|---|---|---|
 | **Phase 1: Nix Packaging, `gpucc-ld` & Micro-Batch Daemon** | ~3,500 LOC Rust (`gpucc-ld`, `gpucc-daemon`, `flake.nix`) | - Hermetic `flake.nix` for `x86_64-linux` & `aarch64-linux`<br>- `gpucc-ld` parallel ELF64 linker (`EM_X86_64` + `EM_AARCH64`, Semilattice symbols, BFS `--gc-sections`, 128b Merkle ICF)<br>- `$NIX_BUILD_TOP` sandbox-local 3 ms Micro-Batch Coalescing Daemon + Issue `#7` exit-code hardening | 1. `nix flake check` green on `x86_64-linux` and DGX Spark `aarch64-linux`.<br>2. `gpucc-ld` links Linux 6.12 `vmlinux` and `clang`/`libtorch_cpu.so` precompiled `.o`s **3–8x faster than `lld`** with passing executables. |
-| **Phase 2: Portable Flat-MLIR Core & C11/C23 `stdenv`** | ~5,500 LOC Rust + SPIR-V 1.6 kernels *(replaces 55.3K LOC of v1!)* | - `gpucc-hal` (Vulkan 1.4 `ash` + deterministic `rayon`/`std::simd` CPU fallback)<br>- Passes A1–A5 (`LexEndo16`, `DyckNode`, ANSV Cartesian expressions, Euler-tour scopes, `AffineLayoutMonoid`, `GenKill` SSA dataflow)<br>- `tok` $\to$ `hir` (C11/C23/GNU-C) $\to$ `mir` (`-O2`: `mem2reg`, SROA, GVN, SCCP, inlining) $\to$ `lir::x86_64` & **`lir::aarch64`** | 1. **Bit-identical** ELF output between Vulkan 1.4 GB10 GPU and Grace ARM64 NEON CPU fallback.<br>2. Generated binary runtime within **`1.05x–1.25x` of `gcc -O2`** across `zlib`, `zstd`, `Lua 5.4`, `mbedTLS`, `SQLite` (eliminating v1's `2.5x–7.25x` gap!).<br>3. `gpuccStdenv` builds & passes `checkPhase` for **`pkgs.zlib`, `pkgs.zstd`, `pkgs.sqlite`, `pkgs.openssl`, `pkgs.git`, `pkgs.python3`**, and boots Linux 6.12 SMP in QEMU on **both `x86_64` and `aarch64`**. |
+| **Phase 2: Portable Flat-MLIR Core & C11/C23 `stdenv`** | ~5,500 LOC Rust + SPIR-V 1.6 kernels *(replaces 55.3K LOC of v1!)* | - `gpucc-hal` (Vulkan 1.4 via zero-dependency `dlopen` FFI + deterministic `std::thread` CPU fallback; not started, tracked as the unmerged `track/hal-vk-backend`)<br>- Passes A1–A5 (`LexEndo16`, `DyckNode`, ANSV Cartesian expressions, Euler-tour scopes, `AffineLayoutMonoid`, `GenKill` SSA dataflow)<br>- `tok` $\to$ `hir` (C11/C23/GNU-C) $\to$ `mir` (`-O2`: `mem2reg`, SROA, GVN, SCCP, inlining) $\to$ `lir::x86_64` & **`lir::aarch64`** | 1. **Bit-identical** ELF output between Vulkan 1.4 GB10 GPU and Grace ARM64 NEON CPU fallback.<br>2. Generated binary runtime within **`1.05x–1.25x` of `gcc -O2`** across `zlib`, `zstd`, `Lua 5.4`, `mbedTLS`, `SQLite` (eliminating v1's `2.5x–7.25x` gap!).<br>3. `gpuccStdenv` builds & passes `checkPhase` for **`pkgs.zlib`, `pkgs.zstd`, `pkgs.sqlite`, `pkgs.openssl`, `pkgs.git`, `pkgs.python3`**, and boots Linux 6.12 SMP in QEMU on **both `x86_64` and `aarch64`**. |
 | **Phase 3: C++20 Frontend, Cross-TU Monomorphizer & Unwinding** | ~5,000 LOC Rust (`hir::cxx`, Itanium ABI, `.eh_frame`/LSDA) | - Hierarchical `namespace`/`class`, inheritance/vtables, overload resolution, lambdas, `constexpr` VM, C++20 concepts/`if constexpr`<br>- **Cross-TU Radix-Deduplicated Template Monomorphization**<br>- Unified RAII destructors + `.eh_frame` / `.eh_frame_hdr` / `.gcc_except_table` LSDA<br>- Full `libstdc++` (GCC 14) & `libc++` (LLVM 19) type-trait builtins | 1. `gpuccStdenv` builds & passes tests for **`pkgs.ninja`, `pkgs.cmake`, `pkgs.abseil-cpp`, `pkgs.protobuf`, `pkgs.eigen`, `pkgs.onnx`, and `python3Packages.pybind11`** (verifying C++ $\leftrightarrow$ Python exception unwinding!).<br>2. Cross-TU template deduplication cuts total instantiated `mir` functions by **$\ge 65\%$** on `abseil-cpp` + `protobuf`. |
-| **Phase 4: Single-Source CUDA (`.cu`) & Full PyTorch in Nixpkgs** | ~3,500 LOC Rust (`hir::cuda`, `lir::ptx`, `fatbin`, RDC merge) | - Single-pass `.cu` (`__host__`/`__device__`/`__global__`, `<<<...>>>`, extended `__host__ __device__` lambdas, Tensor Core inline PTX)<br>- `lir::ptx` (PTX 8.x for `sm_80`..`sm_121` GB10) + optional `dlopen("libnvptxcompiler.so")` `.nv_fatbin` plugin (`cudaSupport = true`) + host launch/registration stubs<br>- In-VRAM `-rdc=true` `gpu.module` merge + `gpucc-nvcc` CMake driver | 1. Pass NVIDIA CUDA Samples, CUB/Thrust unit suites, and CUTLASS GEMM tests on RTX 3090/4090 and **DGX Spark GB10 (`sm_121`)**.<br>2. **`pkgs.python3Packages.torch.override { stdenv = pkgs.gpuccStdenv; cudaSupport = true; }`** builds cleanly from source in Nix and passes PyTorch `pytest test/test_torch.py test/test_nn.py test/test_cuda.py` + end-to-end Transformer training/inference parity! |
+| **Phase 4: Single-Source CUDA (`.cu`) & Full PyTorch in Nixpkgs** | ~3,500 LOC Rust (`hir::cuda`, `lir::ptx`, `fatbin`, RDC merge) | - Single-pass `.cu` (`__host__`/`__device__`/`__global__`, `<<<...>>>`, extended `__host__ __device__` lambdas, Tensor Core inline PTX)<br>- `lir::ptx` (PTX 8.x for `sm_80`..`sm_121` GB10) + optional external `ptxas` for cubins in `.nv_fatbin` (`cudaSupport = true`) + host launch/registration stubs<br>- In-VRAM `-rdc=true` `gpu.module` merge + `gpucc-nvcc` CMake driver | 1. Pass NVIDIA CUDA Samples, CUB/Thrust unit suites, and CUTLASS GEMM tests on RTX 3090/4090 and **DGX Spark GB10 (`sm_121`)**.<br>2. **`pkgs.python3Packages.torch.override { stdenv = pkgs.gpuccStdenv; cudaSupport = true; }`** builds cleanly from source in Nix and passes PyTorch `pytest test/test_torch.py test/test_nn.py test/test_cuda.py` + end-to-end Transformer training/inference parity! |
 
-**Projected Total `gpucc` v2 Footprint**: **~17,500 LOC** of safe, modular, 100% libre MIT/Apache-2.0 Rust + shared `#![no_std]` algebraic kernels (**a 3.1x reduction from v1's 55,353 LOC**), while expanding language coverage from C99 to **C23 + C++20 + CUDA**, host/accelerator coverage from CUDA-only to **Vulkan 1.4 + deterministic CPU SIMD**, target coverage from `x86_64`-only to **`x86_64` + `aarch64` + `PTX 8.x` + `SPIR-V 1.6`**, and build integration to a full **parallel-linking Nixpkgs `stdenv` toolchain**.
+**Projected Total `gpucc` v2 Footprint** *(a projection made before implementation; `proto/` is already 58,130 source lines at `5e8a91b` with this roadmap unfinished)*: **~17,500 LOC** of safe, modular, 100% libre MIT/Apache-2.0 Rust + shared `#![no_std]` algebraic kernels (**a 3.1x reduction from v1's 55,353 LOC**), while expanding language coverage from C99 to **C23 + C++20 + CUDA**, host/accelerator coverage from CUDA-only to **Vulkan 1.4 + deterministic CPU SIMD**, target coverage from `x86_64`-only to **`x86_64` + `aarch64` + `PTX 8.x` + `SPIR-V 1.6`**, and build integration to a full **parallel-linking Nixpkgs `stdenv` toolchain**.
 
 ---
 
