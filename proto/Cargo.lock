@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "gpucc-as"
+version = "0.1.0"
+
+[[package]]
 name = "gpucc-clang-bridge"
 version = "0.1.0"
 dependencies = [

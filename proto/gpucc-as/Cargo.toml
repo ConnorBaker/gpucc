@@ -1,0 +1,8 @@
+[package]
+name = "gpucc-as"
+version = "0.1.0"
+edition = "2024"
+description = "Clean-room GNU-as-compatible assembler subset for gpucc (AArch64 A64 & x86-64 AT&T) emitting ELF64 relocatable objects"
+license = "MIT"
+
+[dependencies]

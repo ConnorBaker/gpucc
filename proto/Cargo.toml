@@ -8,4 +8,5 @@ members = [
     "gpucc-ng",
     "gpucc-preproc",
     "gpucc-clang-bridge",
+    "gpucc-as",
 ]
