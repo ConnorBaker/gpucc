@@ -78,8 +78,14 @@ pub fn exec_status(bin: &Path) -> std::process::ExitStatus {
 /// Run a freshly written test executable and capture stdout/stderr, retrying transient `ETXTBSY`
 /// (`errno == 26`) caused by concurrent sibling test `fork()` calls.
 pub fn exec_output(bin: &Path) -> std::process::Output {
+    exec_output_args(bin, &[])
+}
+
+/// Run a freshly written test executable with arguments and capture stdout/stderr, retrying
+/// transient `ETXTBSY` (`errno == 26`) caused by concurrent sibling test `fork()` calls.
+pub fn exec_output_args(bin: &Path, args: &[&str]) -> std::process::Output {
     for attempt in 0..200 {
-        match std::process::Command::new(bin).output() {
+        match std::process::Command::new(bin).args(args).output() {
             Ok(out) => return out,
             Err(e) if e.raw_os_error() == Some(26) && attempt < 199 => {
                 std::thread::sleep(std::time::Duration::from_millis(1));

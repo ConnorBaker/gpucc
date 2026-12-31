@@ -22,7 +22,7 @@ use crate::algebra::{ComputeBackend, ParallelCpuBackend, SequentialBackend};
 use crate::codegen_aarch64::emit_aarch64_elf_full;
 use crate::codegen_ptx::emit_ptx_module_with_arch;
 use crate::codegen_x86_64::emit_x86_64_elf_full;
-use crate::hir::{lower_sources_to_hir_with_options, FrontendOptions, HirModule};
+use crate::hir::{FrontendOptions, HirModule};
 use crate::mir::{lower_hir_to_mir, split_host_device, MirModule, SplitMirModules};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,10 +110,11 @@ pub fn compile_pipeline_with_options<B: ComputeBackend>(
     backend: &B,
     options: &FrontendOptions,
 ) -> Result<CompiledPipeline, String> {
-    let hir = if cxx_frontend::should_use_cxx_frontend(sources, backend) {
-        cxx_frontend::lower_cxx_sources_to_hir(sources, backend)?
+    let (use_cxx, prelexed) = cxx_frontend::classify_and_prelex(sources, backend);
+    let hir = if use_cxx {
+        cxx_frontend::lower_cxx_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend)?
     } else {
-        lower_sources_to_hir_with_options(sources, backend, options)?
+        hir::lower_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend, options)?
     };
     let mir = lower_hir_to_mir(&hir, backend);
     let split = split_host_device(&mir);

@@ -919,19 +919,36 @@ pub fn lower_sources_to_hir_with_options<B: ComputeBackend>(
     backend: &B,
     options: &FrontendOptions,
 ) -> Result<HirModule, String> {
+    lower_sources_to_hir_prelexed(sources, None, backend, options)
+}
+
+/// [`lower_sources_to_hir_with_options`] reusing optional pre-lexed Pass 1 token tables so `.cu`
+/// dialect classification never runs Pass 1 twice.
+pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
+    backend: &B,
+    options: &FrontendOptions,
+) -> Result<HirModule, String> {
     // Phase 1: Parallel multi-TU Pass 1 (DFA Monoid Lexer) + Pass 2 (Dyck Monoid Delimiter Tree).
     let tus: Vec<ParsedTu<'_>> = backend
-        .parallel_compile_items(sources, |_, &(fname, src)| {
+        .parallel_compile_items(sources, |tu_idx, &(fname, src)| {
             // For large single TUs (>= 2 * min_grain), `backend` parallelizes inner byte scans;
             // for multi-TU batches, outer TU parallelism fans across cores with zero inner oversubscription!
             if sources.len() > 1 {
                 let seq = SequentialBackend;
-                let tokens = lex_source(src, &seq);
+                let tokens = match prelexed {
+                    Some(pre) => pre[tu_idx].clone(),
+                    None => lex_source(src, &seq),
+                };
                 let dyck = analyze_delimiters(&tokens, &seq)
                     .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
                 Ok(ParsedTu { src, tokens, dyck })
             } else {
-                let tokens = lex_source(src, backend);
+                let tokens = match prelexed {
+                    Some(pre) => pre[tu_idx].clone(),
+                    None => lex_source(src, backend),
+                };
                 let dyck = analyze_delimiters(&tokens, backend)
                     .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
                 Ok(ParsedTu { src, tokens, dyck })

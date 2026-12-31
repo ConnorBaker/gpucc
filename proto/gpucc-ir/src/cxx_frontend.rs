@@ -53,6 +53,15 @@ pub fn should_use_cxx_frontend<B: ComputeBackend>(
     sources: &[(&str, &str)],
     backend: &B,
 ) -> bool {
+    classify_and_prelex(sources, backend).0
+}
+
+/// Classify `sources` for C++17/20 vs C/CUDA-C lowering while preserving any Pass 1 token tables
+/// lexed during `.cu` inspection so the chosen frontend never re-runs Pass 1.
+pub(crate) fn classify_and_prelex<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+) -> (bool, Option<Vec<TokTable>>) {
     for &(fname, _) in sources {
         let lower = fname.to_ascii_lowercase();
         if lower.ends_with(".cpp")
@@ -64,22 +73,33 @@ pub fn should_use_cxx_frontend<B: ComputeBackend>(
             || lower.ends_with(".cuh")
             || fname.ends_with(".C")
         {
-            return true;
+            return (true, None);
         }
     }
+    if sources
+        .iter()
+        .all(|&(fname, _)| fname.to_ascii_lowercase().ends_with(".c"))
+    {
+        return (false, None);
+    }
 
-    // For `.cu` files (not `.c`), check Pass 1 tokens for any C++17 construct beyond C99.
+    // For `.cu` (or mixed `.c` + `.cu`) batches, lex every TU once (in parallel across TUs when
+    // `sources.len() > 1`) and reuse those token tables in the chosen frontend.
+    let prelexed: Vec<TokTable> = if sources.len() > 1 {
+        let seq = SequentialBackend;
+        backend.parallel_compile_items(sources, |_, &(_, src)| lex_source(src, &seq))
+    } else {
+        sources
+            .iter()
+            .map(|&(_, src)| lex_source(src, backend))
+            .collect()
+    };
+
     let mut uses_cxx17 = false;
-    for &(fname, src) in sources {
+    for ((fname, src), raw) in sources.iter().zip(prelexed.iter()) {
         if fname.to_ascii_lowercase().ends_with(".c") {
             continue;
         }
-        let seq = SequentialBackend;
-        let raw = if sources.len() > 1 {
-            lex_source(src, &seq)
-        } else {
-            lex_source(src, backend)
-        };
         // The CUDA runtime surface (`kernel<<<grid, block>>>(...)` launches, `__shared__` /
         // `__constant__` memory spaces and inline PTX `asm`) is implemented by the CUDA C frontend
         // in `hir.rs` only; this frontend cannot parse any of it. A batch that uses it stays there.
@@ -89,11 +109,11 @@ pub fn should_use_cxx_frontend<B: ComputeBackend>(
                 TokKind::CudaLll | TokKind::KwShared | TokKind::KwConstant | TokKind::KwAsm
             )
         }) {
-            return false;
+            return (false, Some(prelexed));
         }
-        uses_cxx17 = uses_cxx17 || has_cxx17_tokens(src, &raw);
+        uses_cxx17 = uses_cxx17 || has_cxx17_tokens(src, raw);
     }
-    uses_cxx17
+    (uses_cxx17, Some(prelexed))
 }
 
 /// Re-express the shared Pass 1 token stream in the token dialect this parser consumes.
@@ -13030,23 +13050,34 @@ pub fn lower_cxx_sources_to_hir<B: ComputeBackend>(
     sources: &[(&str, &str)],
     backend: &B,
 ) -> Result<HirModule, String> {
+    lower_cxx_sources_to_hir_prelexed(sources, None, backend)
+}
+
+pub(crate) fn lower_cxx_sources_to_hir_prelexed<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
+    backend: &B,
+) -> Result<HirModule, String> {
     std::thread::scope(|scope| {
         let spawned = std::thread::Builder::new()
             .name("gpucc-cxx-frontend".to_string())
             .stack_size(CXX_FRONTEND_STACK_BYTES)
-            .spawn_scoped(scope, || lower_cxx_sources_to_hir_on_this_thread(sources, backend));
+            .spawn_scoped(scope, || {
+                lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend)
+            });
         match spawned {
             Ok(handle) => handle
                 .join()
                 .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
             // No thread to be had (resource limits): the caller's stack has to do.
-            Err(_) => lower_cxx_sources_to_hir_on_this_thread(sources, backend),
+            Err(_) => lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend),
         }
     })
 }
 
 fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
     backend: &B,
 ) -> Result<HirModule, String> {
     struct RawTu<'a> {
@@ -13057,15 +13088,21 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     // Phase 1: Parallel Pass 1 (`DfaEndo` Lexer) + Pass 2 (`DyckMonoid` Delimiter Tree)!
     let raw_tus: Vec<RawTu<'_>> = backend
-        .parallel_compile_items(sources, |_, &(fname, src)| {
+        .parallel_compile_items(sources, |tu_idx, &(fname, src)| {
             let seq = SequentialBackend;
             if sources.len() > 1 {
-                let tokens = lex_cxx_source(src, &seq);
+                let tokens = match prelexed {
+                    Some(pre) => cxx_token_dialect(src, &pre[tu_idx]),
+                    None => lex_cxx_source(src, &seq),
+                };
                 let dyck = analyze_delimiters(&tokens, &seq)
                     .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
                 Ok(RawTu { src, tokens, dyck })
             } else {
-                let tokens = lex_cxx_source(src, backend);
+                let tokens = match prelexed {
+                    Some(pre) => cxx_token_dialect(src, &pre[tu_idx]),
+                    None => lex_cxx_source(src, backend),
+                };
                 let dyck = analyze_delimiters(&tokens, backend)
                     .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
                 Ok(RawTu { src, tokens, dyck })

@@ -12,6 +12,8 @@
 //!    TLSDESC `.so` `dlopen`ed and exercised from 4 `pthread_create` threads, and TLSDESC inside
 //!    `-pie`, non-PIE dynamic and static executables.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -27,16 +29,13 @@ use gpucc_ld::{
 /// Per-test scratch directory. Every test (re)writes all the files it reads, so a directory
 /// left over from an earlier run never needs to be cleared.
 fn test_dir(sub: &str) -> PathBuf {
-    let dir = PathBuf::from("/tmp/gpucc-ld-versym-test").join(sub);
-    fs::create_dir_all(&dir).expect("create /tmp/gpucc-ld-versym-test subdir");
+    let dir = std::env::temp_dir().join("gpucc-ld-versym-test").join(sub);
+    fs::create_dir_all(&dir).expect("create gpucc-ld-versym-test subdir");
     dir
 }
 
 fn tool_on_path(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    common::tool_on_path(tool)
 }
 
 /// Run `readelf <args> <file>`; `None` when `readelf` is not installed.
@@ -1790,6 +1789,12 @@ int nccl_v2_sub(int a, int b) { return internal_secret_helper(a) - 3 * a - 5 + a
     /// system linker against the versioned library, and the anonymous-script variant.
     #[test]
     fn test_live_aarch64_version_script_readelf_dlopen_dlsym_dlvsym() {
+        if !crate::common::require_host_tools(
+            "test_live_aarch64_version_script_readelf_dlopen_dlsym_dlvsym",
+            &["gcc"],
+        ) {
+            return;
+        }
         let dir = test_dir("arm64_live_version_script");
         let nccl_c = dir.join("nccl.c");
         let nccl_o = dir.join("nccl.o");
@@ -1893,7 +1898,7 @@ int main(int argc, char **argv) {
         )
         .unwrap();
         gcc(&["-O2", s(&main_c), "-o", s(&main_bin), "-ldl"]);
-        let run = Command::new(&main_bin).arg(&libnccl).output().expect("run dl_main");
+        let run = crate::common::exec_output_args(&main_bin, &[s(&libnccl)]);
         assert_eq!(
             run.status.code(),
             Some(0),
@@ -1931,7 +1936,7 @@ int main(void) {
             assert!(txt.contains("File: libnccl.so.2"), "{txt}");
             assert!(txt.contains("Name: NCCL_2.0") && txt.contains("Name: NCCL_2.4"), "{txt}");
         }
-        let run_client = Command::new(&client_bin).output().expect("run client");
+        let run_client = crate::common::exec_output(&client_bin);
         assert_eq!(
             run_client.status.code(),
             Some(0),
@@ -1965,7 +1970,7 @@ int main(void) {
         assert!(!anon.secs.contains_key(".gnu.version_d"));
         assert_eq!(anon.dyn_tag(DT_VERSYM), None);
         assert_eq!(anon.dyn_tag(DT_VERDEF), None);
-        let run_anon = Command::new(&main_bin).arg(&libanon).output().expect("run dl_main");
+        let run_anon = crate::common::exec_output_args(&main_bin, &[s(&libanon)]);
         // Unversioned library: `dlsym` works and the hidden helper is invisible (exit codes 91-93
         // not taken). glibc accepts *any* requested version for an object without a version
         // table, so the run stops at the first "wrong version must not resolve" check.
@@ -2070,6 +2075,12 @@ int main(int argc, char **argv) {
     /// main thread plus 4 `pthread_create` threads.
     #[test]
     fn test_live_aarch64_fpic_tlsdesc_shared_lib_dlopen_and_pthreads() {
+        if !crate::common::require_host_tools(
+            "test_live_aarch64_fpic_tlsdesc_shared_lib_dlopen_and_pthreads",
+            &["gcc"],
+        ) {
+            return;
+        }
         let dir = test_dir("arm64_live_tlsdesc_dlopen");
 
         // A second library defines `g_dep_tls`, so `libtlsdesc.so` holds a descriptor that
@@ -2152,7 +2163,7 @@ int main(int argc, char **argv) {
         let main_bin = dir.join("tls_main");
         fs::write(&main_c, TLSDESC_MAIN_C).unwrap();
         gcc(&["-O2", s(&main_c), "-o", s(&main_bin), "-ldl", "-lpthread"]);
-        let run = Command::new(&main_bin).arg(&libtlsdesc).output().expect("run tls_main");
+        let run = crate::common::exec_output_args(&main_bin, &[s(&libtlsdesc)]);
         assert_eq!(
             run.status.code(),
             Some(0),
@@ -2169,6 +2180,12 @@ int main(int argc, char **argv) {
     /// executable.
     #[test]
     fn test_live_aarch64_tlsdesc_in_pie_dynamic_and_static_executables() {
+        if !crate::common::require_host_tools(
+            "test_live_aarch64_tlsdesc_in_pie_dynamic_and_static_executables",
+            &["gcc"],
+        ) {
+            return;
+        }
         let dir = test_dir("arm64_live_tlsdesc_exec");
         let libc_dir = gcc_print_file("libc.so").parent().unwrap().to_path_buf();
         let scrt1_o = gcc_print_file("Scrt1.o");
@@ -2273,15 +2290,19 @@ int main(void) {
                 .collect();
             assert_eq!(descs, ["g_dep_tls"], "{out_name}");
 
-            let run = Command::new(&out).output().unwrap_or_else(|e| panic!("run {out_name}: {e}"));
-            assert_eq!(
-                run.status.code(),
-                Some(42),
-                "{out_name} stdout: {} stderr: {}",
-                String::from_utf8_lossy(&run.stdout),
-                String::from_utf8_lossy(&run.stderr)
-            );
-            assert_eq!(String::from_utf8_lossy(&run.stdout), "TLSDESC_EXEC_OK\n");
+            if crate::common::require_fhs_dynamic_loader(
+                "test_live_aarch64_tlsdesc_in_pie_dynamic_and_static_executables",
+            ) {
+                let run = crate::common::exec_output(&out);
+                assert_eq!(
+                    run.status.code(),
+                    Some(42),
+                    "{out_name} stdout: {} stderr: {}",
+                    String::from_utf8_lossy(&run.stdout),
+                    String::from_utf8_lossy(&run.stderr)
+                );
+                assert_eq!(String::from_utf8_lossy(&run.stdout), "TLSDESC_EXEC_OK\n");
+            }
         }
 
         // Freestanding static executable: no `ld.so`, so the descriptor sequences MUST relax.
@@ -2332,7 +2353,7 @@ __attribute__((noreturn)) void _start(void) {
         let st_elf = OutElf::load(&st_bin);
         assert_eq!(read_u16_le(&st_elf.bytes, 16).unwrap(), ET_EXEC);
         assert!(!st_elf.secs.contains_key(".rela.dyn") && !st_elf.secs.contains_key(".dynamic"));
-        let run = Command::new(&st_bin).output().expect("run static_tls");
+        let run = crate::common::exec_output(&st_bin);
         assert_eq!(run.status.code(), Some(42));
     }
 }

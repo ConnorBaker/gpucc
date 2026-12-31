@@ -19,6 +19,8 @@
 //! store (`nixpkgs#pkgsCross.gnu64.stdenv.cc`, `nixpkgs#qemu-user`; evaluation only, used
 //! only if already built). Each step is skipped with a note when its tool is missing.
 
+mod common;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,21 +32,26 @@ use gpucc_ld::{link_files, split_versioned_name, LinkError, LinkerConfig, Output
 /// Per-test scratch directory. Every test (re)writes all the files it reads, so a directory
 /// left over from an earlier run never needs to be cleared.
 fn test_dir(sub: &str) -> PathBuf {
-    let dir = PathBuf::from("/tmp/gpucc-ld-tls-gnu2-test").join(sub);
-    fs::create_dir_all(&dir).expect("create /tmp/gpucc-ld-tls-gnu2-test subdir");
+    let dir = std::env::temp_dir().join("gpucc-ld-tls-gnu2-test").join(sub);
+    fs::create_dir_all(&dir).expect("create gpucc-ld-tls-gnu2-test subdir");
     dir
 }
 
 fn tool_on_path(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("--version")
-        .output()
-        .is_ok_and(|o| o.status.success())
+    if Path::new(tool).components().count() > 1 {
+        let p = Path::new(tool);
+        p.is_file()
+    } else {
+        common::tool_on_path(tool)
+    }
 }
 
 /// `<store path>/bin` of the nixpkgs attribute `attr`, if `nix` can evaluate it offline and
 /// the package is already in the store. Never builds or downloads anything.
 fn nix_bin_dir(attr: &str) -> Option<PathBuf> {
+    if std::env::var_os("GPUCC_PURE_SANDBOX").is_some() || !common::tool_on_path("nix") {
+        return None;
+    }
     let out = Command::new("nix")
         .args(["--extra-experimental-features", "nix-command flakes"])
         .args(["eval", "--offline", "--raw", &format!("nixpkgs#{attr}.outPath")])
@@ -79,10 +86,16 @@ fn s(p: &Path) -> &str {
 
 /// Run `program args`, asserting success; returns its stdout.
 fn run_ok(program: &str, args: &[&str]) -> String {
-    let out = Command::new(program)
-        .args(args)
-        .output()
-        .unwrap_or_else(|e| panic!("{program}: {e}"));
+    let out = (0..200)
+        .find_map(|attempt| match Command::new(program).args(args).output() {
+            Ok(o) => Some(o),
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 199 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                None
+            }
+            Err(e) => panic!("{program}: {e}"),
+        })
+        .unwrap();
     assert!(
         out.status.success(),
         "{program} {args:?} failed: {}{}",
@@ -1459,6 +1472,12 @@ int main(void) {
     /// like the system GNU `ld`'s.
     #[test]
     fn test_live_aarch64_trad_tlsgd_shared_lib_dlopen_pthreads_and_exec_relaxation_vs_gnu_ld() {
+        if !crate::common::require_host_tools(
+            "test_live_aarch64_trad_tlsgd_shared_lib_dlopen_pthreads_and_exec_relaxation_vs_gnu_ld",
+            &["gcc"],
+        ) {
+            return;
+        }
         let dir = test_dir("arm64_live_tlsgd");
         let (lib_c, lib_o) = (dir.join("gdlib.c"), dir.join("gdlib.o"));
         let (ext_c, ext_o) = (dir.join("gdext.c"), dir.join("gdext.o"));
@@ -1508,8 +1527,14 @@ int main(void) {
         gcc(&["-O2", "-fPIC", "-mtls-dialect=trad", "-c", s(&exe_c), "-o", s(&exe_o)]);
         let libext = dir.join("libgdext.so");
         gpucc_ld(&["-shared", "-soname", "libgdext.so", s(&ext_o), "-o", s(&libext)]);
+        let has_fhs_loader = crate::common::require_fhs_dynamic_loader(
+            "test_live_aarch64_trad_tlsgd_shared_lib_dlopen_pthreads_and_exec_relaxation_vs_gnu_ld",
+        );
         let run_exe = |path: &Path| {
-            let run = Command::new(path).output().unwrap_or_else(|e| panic!("run {}: {e}", path.display()));
+            if !has_fhs_loader {
+                return;
+            }
+            let run = crate::common::exec_output(path);
             assert_eq!(
                 (run.status.code(), String::from_utf8_lossy(&run.stdout).as_ref()),
                 (Some(42), "A64_TLSGD_EXEC_OK\n"),
@@ -1625,8 +1650,9 @@ int call_old(void) { return foo_old() * 100 + foo() + (hidden_helper() - 99) + (
 int foo(void); int bar(void); int call_old(void);
 int foo_legacy(void); __asm__(".symver foo_legacy, foo@SV_1.0");
 int main(int argc, char **argv) {
-    char buf[8];
+    char buf[64];
     memcpy(buf, argv[0], argc + 3);   /* not constant: a real memcpy@GLIBC_2.17 call */
+    if ((volatile char)buf[0] == 127) return 11;
     if (foo() != 2) return 1;         /* default version */
     if (foo_legacy() != 1) return 2;  /* foo@SV_1.0 */
     if (bar() != 10) return 3;
@@ -1651,6 +1677,12 @@ int main(int argc, char **argv) {
     /// the version script hides, and a live run using `dlvsym`.
     #[test]
     fn test_live_aarch64_symver_verneed_readelf_matches_gnu_ld_and_local_demotion() {
+        if !crate::common::require_host_tools(
+            "test_live_aarch64_symver_verneed_readelf_matches_gnu_ld_and_local_demotion",
+            &["gcc"],
+        ) {
+            return;
+        }
         let dir = test_dir("arm64_live_symver");
         let (lib_c, lib_o) = (dir.join("sv.c"), dir.join("sv.o"));
         let (use_c, use_o) = (dir.join("svuse.c"), dir.join("svuse.o"));
@@ -1662,8 +1694,8 @@ int main(int argc, char **argv) {
         fs::write(&map, "SV_1.0 { global: foo; bar; call_old; local: *; };\nSV_2.0 { global: foo; } SV_1.0;\n").unwrap();
         gcc(&["-O2", "-fPIC", "-c", s(&lib_c), "-o", s(&lib_o)]);
         gcc(&["-O2", "-fPIC", "-c", s(&use_c), "-o", s(&use_o)]);
-        // (`-U_FORTIFY_SOURCE`: keep the plain `memcpy` call instead of `__memcpy_chk`.)
-        gcc(&["-O2", "-fno-builtin", "-U_FORTIFY_SOURCE", "-c", s(&main_c), "-o", s(&main_o)]);
+        // (`-O0 -U_FORTIFY_SOURCE`: prevent GCC 16 DSE from eliding `memcpy` and keep `memcpy` vs `__memcpy_chk`.)
+        gcc(&["-O0", "-fno-builtin", "-U_FORTIFY_SOURCE", "-c", s(&main_c), "-o", s(&main_o)]);
 
         let lib_so = dir.join("libsv.so");
         let script_flag = format!("--version-script={}", map.display());
@@ -1718,13 +1750,17 @@ int main(int argc, char **argv) {
         let exe = dir.join("svmain");
         let inputs = [main_o.as_path(), lib_so.as_path()];
         link_glibc_exe(env!("CARGO_BIN_EXE_gpucc-ld"), false, &inputs, &dir, &exe);
-        let run = Command::new(&exe).output().expect("run svmain");
-        assert_eq!(
-            (run.status.code(), String::from_utf8_lossy(&run.stdout).as_ref()),
-            (Some(42), "SYMVER_OK\n"),
-            "{}",
-            String::from_utf8_lossy(&run.stderr)
-        );
+        if crate::common::require_fhs_dynamic_loader(
+            "test_live_aarch64_symver_verneed_readelf_matches_gnu_ld_and_local_demotion",
+        ) {
+            let run = crate::common::exec_output(&exe);
+            assert_eq!(
+                (run.status.code(), String::from_utf8_lossy(&run.stdout).as_ref()),
+                (Some(42), "SYMVER_OK\n"),
+                "{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
         let exe_elf = OutElf::load(&exe);
         let needs = verneed_entries(&exe_elf);
         assert_eq!(exe_elf.dyn_tag(DT_VERNEEDNUM), Some(needs.len() as u64));
@@ -1788,6 +1824,12 @@ int main(int argc, char **argv) {
     /// that stays unversioned): `.gnu.version_r` must match GNU `ld`'s for non-PIE and PIE.
     #[test]
     fn test_live_aarch64_glibc_verneed_matches_gnu_ld() {
+        if !crate::common::require_host_tools(
+            "test_live_aarch64_glibc_verneed_matches_gnu_ld",
+            &["gcc"],
+        ) {
+            return;
+        }
         let dir = test_dir("arm64_live_verneed");
         let (main_c, main_o, main_pic_o) = (dir.join("vn.c"), dir.join("vn.o"), dir.join("vn_pic.o"));
         fs::write(&main_c, VN_MAIN_C).unwrap();
@@ -1797,16 +1839,20 @@ int main(int argc, char **argv) {
         if !has_gnu_ld {
             eprintln!("note: GNU ld not on PATH; skipping the readelf -V comparison against it");
         }
+        let has_fhs_loader =
+            crate::common::require_fhs_dynamic_loader("test_live_aarch64_glibc_verneed_matches_gnu_ld");
         for (name, pie, obj) in [("vn", false, &main_o), ("vn_pie", true, &main_pic_o)] {
             let exe = dir.join(name);
             link_glibc_exe(env!("CARGO_BIN_EXE_gpucc-ld"), pie, &[obj.as_path()], &dir, &exe);
-            let run = Command::new(&exe).output().unwrap_or_else(|e| panic!("run {name}: {e}"));
-            assert_eq!(
-                (run.status.code(), String::from_utf8_lossy(&run.stdout).as_ref()),
-                (Some(42), "4 1\n"),
-                "{name}: {}",
-                String::from_utf8_lossy(&run.stderr)
-            );
+            if has_fhs_loader {
+                let run = crate::common::exec_output(&exe);
+                assert_eq!(
+                    (run.status.code(), String::from_utf8_lossy(&run.stdout).as_ref()),
+                    (Some(42), "4 1\n"),
+                    "{name}: {}",
+                    String::from_utf8_lossy(&run.stderr)
+                );
+            }
 
             let elf = OutElf::load(&exe);
             let needs = verneed_entries(&elf);
