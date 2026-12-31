@@ -9,6 +9,7 @@ use std::thread;
 use crate::elf::*;
 use crate::ingest::{worker_count, ColumnarStore};
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
+use crate::version_script::{DynamicList, SymExportPlan, VersionScript, VersionVerdict};
 
 /// Identical Code Folding mode (`--no-icf`, `--icf=safe`, `--icf` / `--icf=all`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,6 +93,32 @@ pub fn is_merge_string_section(store: &ColumnarStore, sec_id: u32) -> bool {
         && store.secs.reloc_range[si].0 == store.secs.reloc_range[si].1
 }
 
+struct EhFdeGcDep {
+    eh_sec_id: u32,
+    dep_secs: Vec<u32>,
+    dep_commons: Vec<usize>,
+}
+
+fn resolve_gc_reloc_target(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    sym_id: usize,
+) -> (Option<u32>, Option<usize>) {
+    if store.syms.st_bind[sym_id] == STB_LOCAL {
+        (store.syms.sec_id[sym_id], None)
+    } else {
+        let sym_name = store.syms.name[sym_id].as_str();
+        match global_syms.by_name.get(sym_name) {
+            Some(&g_idx) => match global_syms.entries[g_idx].resolution {
+                SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => (def.sec_id, None),
+                SymResolution::CommonDef { .. } => (None, Some(g_idx)),
+                _ => (None, None),
+            },
+            None => (None, None),
+        }
+    }
+}
+
 pub fn run_gc_sections(
     store: &ColumnarStore,
     global_syms: &GlobalSymTable,
@@ -107,6 +134,36 @@ pub fn run_gc_sections_ext(
     entry_symbol: &str,
     enable_gc: bool,
     export_all_globals: bool,
+) -> GcResult {
+    let kind = if export_all_globals {
+        OutputKind::SharedLib
+    } else {
+        OutputKind::StaticExec
+    };
+    run_gc_sections_with_exports(
+        store,
+        global_syms,
+        entry_symbol,
+        enable_gc,
+        kind,
+        export_all_globals,
+        &SymExportPlan::default(),
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_gc_sections_with_exports(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    entry_symbol: &str,
+    enable_gc: bool,
+    output_kind: OutputKind,
+    export_dynamic: bool,
+    sym_export: &SymExportPlan,
+    version_script: Option<&VersionScript>,
+    dynamic_list: Option<&DynamicList>,
 ) -> GcResult {
     let n_secs = store.secs.len();
     let n_gsyms = global_syms.entries.len();
@@ -135,12 +192,114 @@ pub fn run_gc_sections_ext(
         };
     }
 
+    // Pre-parse active `.eh_frame` sections so each FDE's LSDA (`.gcc_except_table.*`) and its
+    // CIE's personality slot (`DW.ref.*`) become live iff the FDE's target function section is live!
+    let mut eh_deps_by_code_sec: Vec<Vec<EhFdeGcDep>> = (0..n_secs).map(|_| Vec::new()).collect();
+    let mut terminator_only_eh_secs: Vec<u32> = Vec::new();
+    let mut unparsed_eh_secs: Vec<u32> = Vec::new();
+
+    for sec_id in 0..n_secs {
+        let obj_id = store.secs.obj_id[sec_id] as usize;
+        if !store.objs.active[obj_id]
+            || store.secs.discarded[sec_id]
+            || (store.secs.sh_flags[sec_id] & SHF_ALLOC) == 0
+            || !is_unwind_metadata_section(&store.secs.name[sec_id], store.secs.sh_type[sec_id])
+        {
+            continue;
+        }
+
+        match gpucc_ehframe::parse_eh_frame(&store.secs.data[sec_id], 0, 1) {
+            Ok(parsed) => {
+                if parsed.fdes.is_empty() {
+                    terminator_only_eh_secs.push(sec_id as u32);
+                    continue;
+                }
+                let (r_start, r_end) = store.secs.reloc_range[sec_id];
+                let mut cie_deps: Vec<(Vec<u32>, Vec<usize>)> =
+                    Vec::with_capacity(parsed.cies.len());
+                for cie in &parsed.cies {
+                    let c_lo = cie.offset as u64;
+                    let c_hi = (cie.offset + cie.size) as u64;
+                    let mut d_secs = Vec::new();
+                    let mut d_coms = Vec::new();
+                    for rel_id in r_start..r_end {
+                        let ri = rel_id as usize;
+                        let roff = store.relocs.r_offset[ri];
+                        if roff >= c_lo && roff < c_hi {
+                            let (tsec, tcom) = resolve_gc_reloc_target(
+                                store,
+                                global_syms,
+                                store.relocs.sym_id[ri] as usize,
+                            );
+                            if let Some(s) = tsec {
+                                d_secs.push(s);
+                            }
+                            if let Some(c) = tcom {
+                                d_coms.push(c);
+                            }
+                        }
+                    }
+                    cie_deps.push((d_secs, d_coms));
+                }
+
+                for fde in &parsed.fdes {
+                    let f_lo = fde.offset as u64;
+                    let f_hi = (fde.offset + fde.size) as u64;
+                    let pc_off = fde.pc_begin_offset as u64;
+                    let mut code_sec_opt: Option<u32> = None;
+                    let (mut d_secs, mut d_coms) = cie_deps[fde.cie_index].clone();
+
+                    for rel_id in r_start..r_end {
+                        let ri = rel_id as usize;
+                        let roff = store.relocs.r_offset[ri];
+                        if roff < f_lo || roff >= f_hi {
+                            continue;
+                        }
+                        let (tsec, tcom) = resolve_gc_reloc_target(
+                            store,
+                            global_syms,
+                            store.relocs.sym_id[ri] as usize,
+                        );
+                        if roff == pc_off {
+                            code_sec_opt = tsec;
+                        } else {
+                            if let Some(s) = tsec {
+                                d_secs.push(s);
+                            }
+                            if let Some(c) = tcom {
+                                d_coms.push(c);
+                            }
+                        }
+                    }
+
+                    if let Some(code_sec) = code_sec_opt
+                        && (code_sec as usize) < n_secs
+                    {
+                        d_secs.sort_unstable();
+                        d_secs.dedup();
+                        d_coms.sort_unstable();
+                        d_coms.dedup();
+                        eh_deps_by_code_sec[code_sec as usize].push(EhFdeGcDep {
+                            eh_sec_id: sec_id as u32,
+                            dep_secs: d_secs,
+                            dep_commons: d_coms,
+                        });
+                    }
+                }
+            }
+            Err(_) => {
+                unparsed_eh_secs.push(sec_id as u32);
+            }
+        }
+    }
+
     let live_atomic: Vec<AtomicBool> = (0..n_secs).map(|_| AtomicBool::new(false)).collect();
     let common_atomic: Vec<AtomicBool> = (0..n_gsyms).map(|_| AtomicBool::new(false)).collect();
     let mut frontier: Vec<u32> = Vec::new();
     let mut total_alloc_candidates = 0usize;
 
-    // 1. Seed root sections: entry symbol section (+ all exported default/protected globals in `-shared`)
+    // 1. Seed root sections: entry symbol section (+ exported dynamic symbols in `-shared`,
+    //    `--export-dynamic`, `--dynamic-list`, `--version-script`, or DSO-interposing symbols)
     //    + `.init_array` / `.fini_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
     if !entry_symbol.is_empty()
         && let Some(&entry_idx) = global_syms.by_name.get(entry_symbol)
@@ -161,8 +320,25 @@ pub fn run_gc_sections_ext(
         }
     }
 
-    if export_all_globals {
+    if output_kind.is_dynamic() {
+        let export_all = output_kind == OutputKind::SharedLib || export_dynamic;
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
+            if sym_export.is_force_local(g_idx) {
+                continue;
+            }
+            let exported_root = export_all
+                || store.dso_sym_names.contains(&entry.name)
+                || dynamic_list.is_some_and(|dl| dl.matches(&entry.name))
+                || version_script.is_some_and(|vs| {
+                    matches!(vs.classify(&entry.name), VersionVerdict::Global { .. })
+                })
+                || sym_export
+                    .object_versions
+                    .iter()
+                    .any(|ov| ov.gsym_idx == g_idx as u32);
+            if !exported_root {
+                continue;
+            }
             match entry.resolution {
                 SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                     let vis = def.st_other & 0x3;
@@ -208,7 +384,9 @@ pub fn run_gc_sections_ext(
         }
     }
 
-    // 2. Bulk-synchronous parallel frontier expansion along `(Section -> Reloc -> Sym -> Section)`.
+    // 2. Bulk-synchronous parallel frontier expansion along `(Section -> Reloc -> Sym -> Section)`,
+    //    activating FDE LSDAs (`.gcc_except_table.*`) and CIE personalities (`DW.ref.*`) whenever
+    //    a function section becomes live!
     let mut bfs_rounds = 0usize;
     while !frontier.is_empty() {
         bfs_rounds += 1;
@@ -219,41 +397,36 @@ pub fn run_gc_sections_ext(
             if is_unwind_metadata_section(&store.secs.name[si], store.secs.sh_type[si]) {
                 return;
             }
+            for fde_dep in &eh_deps_by_code_sec[si] {
+                live_atomic[fde_dep.eh_sec_id as usize].store(true, Ordering::Relaxed);
+                for &c_idx in &fde_dep.dep_commons {
+                    common_atomic[c_idx].store(true, Ordering::Relaxed);
+                }
+                for &target_sec in &fde_dep.dep_secs {
+                    let tsi = target_sec as usize;
+                    if !store.secs.discarded[tsi]
+                        && (store.secs.sh_flags[tsi] & SHF_ALLOC) != 0
+                        && !live_atomic[tsi].swap(true, Ordering::Relaxed)
+                    {
+                        next_out.push(target_sec);
+                    }
+                }
+            }
             let (rel_start, rel_end) = store.secs.reloc_range[si];
             for rel_id in rel_start..rel_end {
                 let sym_id = store.relocs.sym_id[rel_id as usize] as usize;
-                let bind = store.syms.st_bind[sym_id];
-                if bind == STB_LOCAL {
-                    if let Some(target_sec) = store.syms.sec_id[sym_id] {
-                        let tsi = target_sec as usize;
-                        if !store.secs.discarded[tsi]
-                            && (store.secs.sh_flags[tsi] & SHF_ALLOC) != 0
-                            && !live_atomic[tsi].swap(true, Ordering::Relaxed)
-                        {
-                            next_out.push(target_sec);
-                        }
+                let (tsec_opt, tcom_opt) = resolve_gc_reloc_target(store, global_syms, sym_id);
+                if let Some(target_sec) = tsec_opt {
+                    let tsi = target_sec as usize;
+                    if !store.secs.discarded[tsi]
+                        && (store.secs.sh_flags[tsi] & SHF_ALLOC) != 0
+                        && !live_atomic[tsi].swap(true, Ordering::Relaxed)
+                    {
+                        next_out.push(target_sec);
                     }
-                } else {
-                    let sym_name = store.syms.name[sym_id].as_str();
-                    if let Some(&g_idx) = global_syms.by_name.get(sym_name) {
-                        match global_syms.entries[g_idx].resolution {
-                            SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
-                                if let Some(target_sec) = def.sec_id {
-                                    let tsi = target_sec as usize;
-                                    if !store.secs.discarded[tsi]
-                                        && (store.secs.sh_flags[tsi] & SHF_ALLOC) != 0
-                                        && !live_atomic[tsi].swap(true, Ordering::Relaxed)
-                                    {
-                                        next_out.push(target_sec);
-                                    }
-                                }
-                            }
-                            SymResolution::CommonDef { .. } => {
-                                common_atomic[g_idx].store(true, Ordering::Relaxed);
-                            }
-                            _ => {}
-                        }
-                    }
+                }
+                if let Some(g_idx) = tcom_opt {
+                    common_atomic[g_idx].store(true, Ordering::Relaxed);
                 }
             }
         };
@@ -293,24 +466,33 @@ pub fn run_gc_sections_ext(
         .map(|b| b.into_inner())
         .collect();
 
-    // 3. Retain `.eh_frame` / unwind metadata sections for objects that have live executable code
-    //    (dead-function FDE relocations inside `.eh_frame` are skipped cleanly during scatter).
+    // 3. Retain terminator-only `.eh_frame` sections (`crtend.o` / `crtendS.o`) whenever any
+    //    unwind table or executable code is live, and fallback-retain any unparsed unwind section
+    //    for objects with live code.
     let mut obj_has_live_code = vec![false; store.objs.len()];
+    let mut any_live_code_or_eh = false;
     for (sec_id, &is_live) in live_secs.iter().enumerate() {
-        if is_live && (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) != 0 {
-            obj_has_live_code[store.secs.obj_id[sec_id] as usize] = true;
+        if is_live {
+            if (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) != 0 {
+                obj_has_live_code[store.secs.obj_id[sec_id] as usize] = true;
+                any_live_code_or_eh = true;
+            } else if is_unwind_metadata_section(
+                &store.secs.name[sec_id],
+                store.secs.sh_type[sec_id],
+            ) {
+                any_live_code_or_eh = true;
+            }
         }
     }
-    for (sec_id, is_live) in live_secs.iter_mut().enumerate() {
-        let obj_id = store.secs.obj_id[sec_id] as usize;
-        if !*is_live
-            && store.objs.active[obj_id]
-            && !store.secs.discarded[sec_id]
-            && (store.secs.sh_flags[sec_id] & SHF_ALLOC) != 0
-            && is_unwind_metadata_section(&store.secs.name[sec_id], store.secs.sh_type[sec_id])
-            && obj_has_live_code[obj_id]
-        {
-            *is_live = true;
+    if any_live_code_or_eh {
+        for eh_sec in terminator_only_eh_secs {
+            live_secs[eh_sec as usize] = true;
+        }
+    }
+    for eh_sec in unparsed_eh_secs {
+        let obj_id = store.secs.obj_id[eh_sec as usize] as usize;
+        if obj_has_live_code[obj_id] {
+            live_secs[eh_sec as usize] = true;
         }
     }
 
@@ -853,6 +1035,29 @@ pub fn run_merkle_icf(
     icf_mode: IcfMode,
     output_kind: OutputKind,
 ) -> IcfResult {
+    run_merkle_icf_with_exports(
+        store,
+        global_syms,
+        live_secs,
+        merged_strings,
+        entry_symbol,
+        icf_mode,
+        output_kind,
+        &SymExportPlan::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_merkle_icf_with_exports(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    live_secs: &[bool],
+    merged_strings: &MergedStringPool,
+    entry_symbol: &str,
+    icf_mode: IcfMode,
+    output_kind: OutputKind,
+    sym_export: &SymExportPlan,
+) -> IcfResult {
     let n_secs = store.secs.len();
     let mut canonical_sec: Vec<u32> = (0..n_secs as u32).collect();
     let mut effective_align: Vec<u64> = store
@@ -1039,7 +1244,8 @@ pub fn run_merkle_icf(
                         // must never fold, even when the symbols' own definitions are identical.
                         SymResolution::StrongDef(def) | SymResolution::WeakDef(def)
                             if output_kind == OutputKind::SharedLib
-                                && (def.st_other & 0x3) == STV_DEFAULT =>
+                                && (def.st_other & 0x3) == STV_DEFAULT
+                                && !sym_export.binds_locally(g_idx) =>
                         {
                             NormRelocTarget::Unresolved {
                                 gsym_idx: g_idx as u32,

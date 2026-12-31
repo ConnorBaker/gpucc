@@ -773,26 +773,134 @@ impl SymExportPlan {
     }
 }
 
-/// Apply `--version-script` and `--dynamic-list` to the resolved global symbols of a dynamic
-/// output. A symbol defined by an input object and hidden by a `local:` pattern has its
-/// visibility rewritten to `STV_HIDDEN`, so every later stage (`--gc-sections` roots, ICF,
-/// `.dynsym` export, PLT / GOT / dynamic-relocation selection) treats it exactly like a symbol
-/// compiled with `__attribute__((visibility("hidden")))`.
+/// Check whether an archive file path matches `--exclude-libs` (`ALL`, exact path, canonical path,
+/// basename `libfoo.a`, stem `libfoo`, or short `-l` name `foo`).
+pub fn is_archive_excluded(archive_path: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return false;
+    }
+    let ar_path = std::path::Path::new(archive_path);
+    let basename = ar_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(archive_path);
+    let stem = basename.strip_suffix(".a").unwrap_or(basename);
+    let short = stem.strip_prefix("lib").filter(|s| !s.is_empty());
+    let mut canon_ar: Option<Option<std::path::PathBuf>> = None;
+
+    patterns.iter().any(|pat| {
+        if pat == "ALL" || pat == archive_path {
+            return true;
+        }
+        if pat.contains('/') {
+            let ar_real = canon_ar.get_or_insert_with(|| std::fs::canonicalize(ar_path).ok());
+            return ar_real
+                .as_ref()
+                .is_some_and(|ar_c| std::fs::canonicalize(pat).ok().as_ref() == Some(ar_c));
+        }
+        let pat_stem = pat.strip_suffix(".a").unwrap_or(pat.as_str());
+        pat == basename
+            || pat == stem
+            || pat_stem == stem
+            || short == Some(pat.as_str())
+            || short == Some(pat_stem)
+    })
+}
+
+/// Parse `--exclude-libs` comma- or colon-separated library names into `out`.
+pub fn push_exclude_libs(out: &mut Vec<String>, spec: &str) {
+    for tok in spec.split([',', ':']) {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+}
+
+/// Apply `--exclude-libs`, `--version-script`, `--dynamic-list`, and `-Bsymbolic` /
+/// `-Bsymbolic-functions` to the resolved global symbols of a dynamic output.
 ///
-/// A symbol an input object defines with an explicit version (`.symver foo_impl, foo@@VER`)
-/// keeps that version whatever the script's patterns say: it is exported under the version
-/// node named `VER` (as the default version for `@@`, as a hidden one for `@`). A `-shared`
-/// output must define that node in its version script; an executable gets one implicitly.
+/// - `--exclude-libs`: any `STV_DEFAULT` symbol whose winning definition comes from a matching
+///   `.a` archive is demoted to `STV_HIDDEN` (`force_local = true`).
+/// - `--version-script`: a symbol hidden by a `local:` pattern has its visibility rewritten to
+///   `STV_HIDDEN`, so every later stage (`--gc-sections` roots, ICF, `.dynsym` export, PLT / GOT
+///   / dynamic-relocation selection) treats it like `__attribute__((visibility("hidden")))`.
+/// - `-Bsymbolic` / `-Bsymbolic-functions` / `--dynamic-list`: marks defined `-shared` symbols
+///   `no_preempt = true` so internal references bind directly instead of through PLT / `GLOB_DAT`.
 pub fn apply_export_control(
     store: &ColumnarStore,
     global_syms: &mut GlobalSymTable,
     script: Option<&VersionScript>,
     dynamic_list: Option<&DynamicList>,
+    exclude_libs: &[String],
+    symbolic: SymbolicMode,
     output_kind: OutputKind,
 ) -> Result<SymExportPlan, LinkError> {
     let mut plan = SymExportPlan::default();
     if !output_kind.is_dynamic() {
         return Ok(plan);
+    }
+
+    let n = global_syms.entries.len();
+    let mut excluded_by_archive = vec![false; n];
+    if !exclude_libs.is_empty() {
+        for (g_idx, entry) in global_syms.entries.iter_mut().enumerate() {
+            if is_linker_defined_symbol(&entry.name) {
+                continue;
+            }
+            match &mut entry.resolution {
+                SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                    if matches!(def.st_other & 0x3, STV_DEFAULT | STV_PROTECTED)
+                        && let Some((ar_id, _)) = store.objs.archive_ref[def.obj_id as usize]
+                        && is_archive_excluded(&store.archive_names[ar_id as usize], exclude_libs)
+                    {
+                        def.st_other = (def.st_other & !0x3) | STV_HIDDEN;
+                        excluded_by_archive[g_idx] = true;
+                    }
+                }
+                SymResolution::CommonDef { min_obj, .. } => {
+                    if let Some((ar_id, _)) = store.objs.archive_ref[*min_obj as usize]
+                        && is_archive_excluded(&store.archive_names[ar_id as usize], exclude_libs)
+                    {
+                        excluded_by_archive[g_idx] = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Propagate `STV_HIDDEN` / `STV_INTERNAL` from active references onto unresolved weak symbols
+    // so `__attribute__((weak, visibility("hidden")))` binds locally to `NULL` instead of leaking
+    // into `.dynsym` as a preemptible `STV_DEFAULT` import.
+    let mut hidden_weak_undef = vec![false; n];
+    for obj_id in 0..store.objs.len() {
+        if !store.objs.active[obj_id] {
+            continue;
+        }
+        let (s_start, s_end) = store.objs.sym_range[obj_id];
+        for sym_id in s_start..s_end {
+            let si = sym_id as usize;
+            if store.syms.st_bind[si] == STB_LOCAL
+                || !matches!(store.syms.st_other[si] & 0x3, STV_HIDDEN | STV_INTERNAL)
+            {
+                continue;
+            }
+            if let Some(sec_id) = store.syms.sec_id[si]
+                && store.secs.discarded[sec_id as usize]
+            {
+                continue;
+            }
+            if let Some(&g_idx) = global_syms.by_name.get(store.syms.name[si].as_str())
+                && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
+                && matches!(
+                    global_syms.entries[g_idx].resolution,
+                    SymResolution::WeakUndefined { .. }
+                )
+            {
+                hidden_weak_undef[g_idx] = true;
+            }
+        }
     }
 
     // Global symbols whose winning definition carries an explicit version.
@@ -821,13 +929,29 @@ pub fn apply_export_control(
     plan.object_versions.sort_by_key(|v| v.gsym_idx);
     plan.object_versions.dedup_by_key(|v| v.gsym_idx);
 
-    if script.is_none() && dynamic_list.is_none() && plan.object_versions.is_empty() {
+    let any_excluded = excluded_by_archive.iter().any(|&b| b);
+    let any_hidden_weak = hidden_weak_undef.iter().any(|&b| b);
+    let has_symbolic = output_kind == OutputKind::SharedLib && symbolic != SymbolicMode::None;
+    if script.is_none()
+        && dynamic_list.is_none()
+        && plan.object_versions.is_empty()
+        && !any_excluded
+        && !any_hidden_weak
+        && !has_symbolic
+    {
         return Ok(plan);
     }
-    let n = global_syms.entries.len();
+
     plan.versym = vec![VER_NDX_GLOBAL; n];
     plan.force_local = vec![false; n];
     plan.no_preempt = vec![false; n];
+    for g_idx in 0..n {
+        if excluded_by_archive[g_idx] || hidden_weak_undef[g_idx] {
+            plan.force_local[g_idx] = true;
+            plan.versym[g_idx] = VER_NDX_LOCAL;
+        }
+    }
+
     let named = script.is_some_and(|s| !s.is_anonymous());
     if let Some(script) = script.filter(|_| named) {
         plan.verdefs = script
@@ -873,8 +997,39 @@ pub fn apply_export_control(
         has_object_version[g_idx] = true;
     }
 
+    let apply_symbolic_mode = |plan: &mut SymExportPlan, g_idx: usize, res: &SymResolution, name: &str| {
+        if output_kind != OutputKind::SharedLib {
+            return;
+        }
+        if let Some(list) = dynamic_list {
+            if !list.matches(name) {
+                plan.no_preempt[g_idx] = true;
+            }
+        } else {
+            match symbolic {
+                SymbolicMode::None => {}
+                SymbolicMode::All => {
+                    plan.no_preempt[g_idx] = true;
+                }
+                SymbolicMode::Functions => {
+                    if matches!(
+                        *res,
+                        SymResolution::StrongDef(def) | SymResolution::WeakDef(def)
+                        if matches!(def.st_type, STT_FUNC | STT_GNU_IFUNC)
+                    ) {
+                        plan.no_preempt[g_idx] = true;
+                    }
+                }
+            }
+        }
+    };
+
     for (g_idx, entry) in global_syms.entries.iter_mut().enumerate() {
-        if is_linker_defined_symbol(&entry.name) || has_object_version[g_idx] {
+        if is_linker_defined_symbol(&entry.name) || excluded_by_archive[g_idx] {
+            continue;
+        }
+        if has_object_version[g_idx] {
+            apply_symbolic_mode(&mut plan, g_idx, &entry.resolution, &entry.name);
             continue;
         }
         let exported = match entry.resolution {
@@ -908,13 +1063,7 @@ pub fn apply_export_control(
                 }
             }
         }
-        // `--dynamic-list` on `-shared`: only the listed symbols remain preemptible.
-        if output_kind == OutputKind::SharedLib
-            && let Some(list) = dynamic_list
-            && !list.matches(&entry.name)
-        {
-            plan.no_preempt[g_idx] = true;
-        }
+        apply_symbolic_mode(&mut plan, g_idx, &entry.resolution, &entry.name);
     }
     Ok(plan)
 }

@@ -5,7 +5,9 @@
 //! and Prefix-Scanned AArch64 `> 128 MiB` Range-Extension Veneers.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
+use crate::build_id::BuildIdStyle;
 use crate::dynlink::{
     build_gnu_hash_section, plt_slot_vma, plt_total_size, BuiltGnuHash,
 };
@@ -23,8 +25,8 @@ use crate::reloc::{
 };
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 use crate::version_script::{
-    build_verdef_section, build_verneed_section, versioned_base_name, SymExportPlan,
-    VerNeedFile, VerNeedVersion, VER_NDX_GLOBAL, VER_NDX_LOCAL,
+    build_verdef_section, build_verneed_section, versioned_base_name, DynamicList, SymExportPlan,
+    VerNeedFile, VerNeedVersion, VersionScript, VersionVerdict, VER_NDX_GLOBAL, VER_NDX_LOCAL,
 };
 
 /// The symbol the x86-64 `gnu2` TLS dialect uses for Local-Dynamic accesses: the base of this
@@ -171,8 +173,19 @@ pub struct LayoutOptions {
     pub fatbin_after_bss: bool,
     /// `-z now`: emit `DT_BIND_NOW` / `DF_BIND_NOW` / `DF_1_NOW` and keep `.got.plt` inside RELRO.
     pub bind_now: bool,
-    /// `--version-script` / `--dynamic-list` decisions per global symbol.
+    /// `--eh-frame-hdr`: construct `.eh_frame_hdr` and emit `PT_GNU_EH_FRAME`.
+    pub eh_frame_hdr: bool,
+    /// `--export-dynamic` / `-E`: export all defined non-hidden global/weak symbols of a dynamic
+    /// executable / PIE into `.dynsym` + `.gnu.hash`.
+    pub export_dynamic: bool,
+    /// `-Bsymbolic` / `-Bsymbolic-functions` mode for `-shared` links.
+    pub symbolic: SymbolicMode,
+    /// `--build-id` style for `.note.gnu.build-id` + `PT_NOTE` synthesis.
+    pub build_id: BuildIdStyle,
+    /// `--version-script` / `--dynamic-list` / `--exclude-libs` / `-Bsymbolic` decisions per global symbol.
     pub sym_export: SymExportPlan,
+    pub version_script: Option<VersionScript>,
+    pub dynamic_list: Option<DynamicList>,
     /// Name of the `VER_FLG_BASE` version definition when no `-soname` is given (the output
     /// file name).
     pub base_version_name: String,
@@ -476,8 +489,17 @@ pub struct RelroSegmentPlan {
 }
 
 #[derive(Debug, Clone)]
+pub struct NoteSegmentPlan {
+    pub file_offset: u64,
+    pub vaddr: u64,
+    pub size: u64,
+    pub align: u64,
+}
+
+#[derive(Debug, Clone)]
 pub enum ChunkPayload {
     Interp,
+    BuildIdNote,
     GnuHash,
     DynSym,
     DynStr,
@@ -490,6 +512,8 @@ pub enum ChunkPayload {
     Dynamic,
     Got,
     GotPlt,
+    EhFrameHdr,
+    EhFrame,
     TDataSec(u32),
     InputSec(u32),
     VeneerIsland {
@@ -548,10 +572,18 @@ pub struct LinkLayout {
     pub entry_vma: u64,
     pub phnum: u16,
     pub segments: Vec<LoadSegment>,
+    pub note_segments: Vec<NoteSegmentPlan>,
     pub tls_segment: Option<TlsSegmentPlan>,
     pub relro_segment: Option<RelroSegmentPlan>,
     pub interp_bounds: Option<(u64, u64, u64)>, // (file_off, vma, size)
     pub dynamic_bounds: Option<(u64, u64, u64)>,
+    pub eh_frame_hdr_bounds: Option<(u64, u64, u64)>,
+    pub eh_frame_vma: u64,
+    pub eh_frame_hdr_vma: u64,
+    pub eh_frame_bytes: Vec<u8>,
+    pub eh_frame_hdr_bytes: Vec<u8>,
+    pub build_id: BuildIdStyle,
+    pub build_id_file_offset: Option<u64>,
     pub output_sections: Vec<OutputSection>,
     pub placed_chunks: Vec<PlacedChunk>,
     pub sec_vma: Vec<u64>,
@@ -734,11 +766,13 @@ fn classify_input_section(
         };
         (fseg, "__nv_relfatbin".to_string(), 31)
     } else if name == ".gpu_ptx" || name.starts_with(".gpu_ptx.") {
-        (ro_seg, ".gpu_ptx".to_string(), 18)
+        (ro_seg, ".gpu_ptx".to_string(), 20)
     } else if is_gpu_payload_section(name) {
-        (ro_seg, ".gpu_fatbin".to_string(), 18)
+        (ro_seg, ".gpu_fatbin".to_string(), 20)
+    } else if name == ".gcc_except_table" || name.starts_with(".gcc_except_table.") {
+        (ro_seg, ".gcc_except_table".to_string(), 19)
     } else if is_unwind_metadata_section(name, sh_type) {
-        (ro_seg, ".eh_frame".to_string(), 17)
+        (ro_seg, ".eh_frame".to_string(), 18)
     } else {
         (ro_seg, ".rodata".to_string(), 16)
     }
@@ -802,7 +836,7 @@ fn is_global_sym_preemptible(
                 return false;
             }
             if for_call {
-                def.st_type == STT_FUNC
+                matches!(def.st_type, STT_FUNC | STT_GNU_IFUNC)
             } else {
                 true
             }
@@ -1010,6 +1044,453 @@ fn plan_tls_relaxations(
     plan
 }
 
+fn eh_reloc_kind_from_elf(arch: Arch, r_type: u32) -> Option<gpucc_ehframe::EhRelocKind> {
+    match (arch, r_type) {
+        (Arch::AArch64, R_AARCH64_PREL32)
+        | (Arch::X86_64, R_X86_64_PC32 | R_X86_64_PLT32) => Some(gpucc_ehframe::EhRelocKind::Pc32),
+        (Arch::AArch64, R_AARCH64_PREL64) | (Arch::X86_64, R_X86_64_PC64) => {
+            Some(gpucc_ehframe::EhRelocKind::Pc64)
+        }
+        (Arch::AArch64, R_AARCH64_ABS64) | (Arch::X86_64, R_X86_64_64) => {
+            Some(gpucc_ehframe::EhRelocKind::Abs64)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PreEhTargetKey {
+    SectionOffset { canon_sec: u32, offset: i64 },
+    Common { gsym_idx: u32, addend: i64 },
+    ExternalOrSynth { gsym_idx: u32, addend: i64 },
+    Abs(u64),
+}
+
+struct CoalescedEhPrePlan {
+    /// Live input `.eh_frame` sections `(sec_id, is_terminator_only)` in link-line order.
+    eh_sec_info: Vec<(u32, bool)>,
+    /// Per-`sec_id` sorted record byte ranges `(cie/fde)` that survive GC/ICF filtering.
+    kept_ranges_by_sec: HashMap<u32, Vec<Range<u64>>>,
+    eh_frame_sh_type: u32,
+    eh_frame_size: u64,
+    eh_hdr_size: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_pre_eh_reloc_target(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    icf: &IcfResult,
+    sym_id: usize,
+    r_addend: i64,
+) -> Result<PreEhTargetKey, gpucc_ehframe::RelocTarget> {
+    if store.syms.st_bind[sym_id] == STB_LOCAL {
+        if let Some(tsec) = store.syms.sec_id[sym_id] {
+            let ti = tsec as usize;
+            if !gc.live_secs[ti] || store.secs.discarded[ti] {
+                Err(gpucc_ehframe::RelocTarget::GcDiscarded)
+            } else if (store.secs.sh_flags[ti] & SHF_EXECINSTR) != 0 && icf.canonical_sec[ti] != tsec
+            {
+                Err(gpucc_ehframe::RelocTarget::IcfFolded)
+            } else if merged_strings.is_merged_sec[ti] {
+                let off =
+                    merged_strings.lookup_sec_offset(tsec, store.syms.st_value[sym_id]) as i64;
+                Ok(PreEhTargetKey::SectionOffset {
+                    canon_sec: u32::MAX,
+                    offset: off.wrapping_add(r_addend),
+                })
+            } else {
+                Ok(PreEhTargetKey::SectionOffset {
+                    canon_sec: icf.canonical_sec[ti],
+                    offset: (store.syms.st_value[sym_id] as i64).wrapping_add(r_addend),
+                })
+            }
+        } else if store.syms.st_shndx[sym_id] == SHN_ABS {
+            Ok(PreEhTargetKey::Abs(
+                (store.syms.st_value[sym_id] as i64).wrapping_add(r_addend) as u64,
+            ))
+        } else {
+            Err(gpucc_ehframe::RelocTarget::GcDiscarded)
+        }
+    } else {
+        let sname = store.syms.name[sym_id].as_str();
+        let Some(&g_idx) = global_syms.by_name.get(sname) else {
+            return Err(gpucc_ehframe::RelocTarget::GcDiscarded);
+        };
+        match global_syms.entries[g_idx].resolution {
+            SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                if let Some(tsec) = def.sec_id {
+                    let ti = tsec as usize;
+                    if !gc.live_secs[ti] || store.secs.discarded[ti] {
+                        Err(gpucc_ehframe::RelocTarget::GcDiscarded)
+                    } else if (store.secs.sh_flags[ti] & SHF_EXECINSTR) != 0
+                        && icf.canonical_sec[ti] != tsec
+                    {
+                        Err(gpucc_ehframe::RelocTarget::IcfFolded)
+                    } else if merged_strings.is_merged_sec[ti] {
+                        let off = merged_strings.lookup_sec_offset(tsec, def.value) as i64;
+                        Ok(PreEhTargetKey::SectionOffset {
+                            canon_sec: u32::MAX,
+                            offset: off.wrapping_add(r_addend),
+                        })
+                    } else {
+                        Ok(PreEhTargetKey::SectionOffset {
+                            canon_sec: icf.canonical_sec[ti],
+                            offset: (def.value as i64).wrapping_add(r_addend),
+                        })
+                    }
+                } else {
+                    Ok(PreEhTargetKey::Abs(
+                        (def.value as i64).wrapping_add(r_addend) as u64,
+                    ))
+                }
+            }
+            SymResolution::CommonDef { .. } => {
+                if gc.live_commons[g_idx] {
+                    Ok(PreEhTargetKey::Common {
+                        gsym_idx: g_idx as u32,
+                        addend: r_addend,
+                    })
+                } else {
+                    Err(gpucc_ehframe::RelocTarget::GcDiscarded)
+                }
+            }
+            SymResolution::WeakUndefined { .. } | SymResolution::Bottom
+                if !is_linker_defined_symbol(sname) =>
+            {
+                Err(gpucc_ehframe::RelocTarget::GcDiscarded)
+            }
+            _ => Ok(PreEhTargetKey::ExternalOrSynth {
+                gsym_idx: g_idx as u32,
+                addend: r_addend,
+            }),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_plan_coalesced_eh_frame(
+    arch: Arch,
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    icf: &IcfResult,
+    want_eh_frame_hdr: bool,
+) -> Result<Option<CoalescedEhPrePlan>, LinkError> {
+    let mut eh_sec_ids: Vec<u32> = (0..store.secs.len() as u32)
+        .filter(|&sid| {
+            let si = sid as usize;
+            gc.live_secs[si]
+                && !store.secs.data[si].is_empty()
+                && is_unwind_metadata_section(&store.secs.name[si], store.secs.sh_type[si])
+        })
+        .collect();
+    if eh_sec_ids.is_empty() {
+        return Ok(None);
+    }
+    eh_sec_ids.sort_unstable_by_key(|&sid| {
+        (
+            store.secs.obj_id[sid as usize],
+            store.secs.orig_shndx[sid as usize],
+        )
+    });
+
+    let mut eh_frame_sh_type = SHT_PROGBITS;
+    let mut any_input_terminator = false;
+    let mut eh_sec_info: Vec<(u32, bool)> = Vec::with_capacity(eh_sec_ids.len());
+    let mut key_to_synth_addr: HashMap<PreEhTargetKey, u64> = HashMap::new();
+    let mut next_synth_addr: u64 = 0x0010_0000;
+    let mut per_sec_relocs: Vec<Vec<gpucc_ehframe::EhInputReloc>> =
+        Vec::with_capacity(eh_sec_ids.len());
+    let mut kept_ranges_by_sec: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
+
+    for &sid in &eh_sec_ids {
+        let si = sid as usize;
+        if store.secs.sh_type[si] == SHT_X86_64_UNWIND {
+            eh_frame_sh_type = SHT_X86_64_UNWIND;
+        }
+        let Ok(parsed) = gpucc_ehframe::parse_eh_frame(&store.secs.data[si], 0, 1) else {
+            // Fallback to raw section emission if an input contains non-DWARF synthetic bytes.
+            return Ok(None);
+        };
+        if parsed.terminator.is_some() {
+            any_input_terminator = true;
+        }
+        eh_sec_info.push((sid, parsed.fdes.is_empty()));
+
+        let (r_start, r_end) = store.secs.reloc_range[si];
+        let mut rels = Vec::with_capacity((r_end - r_start) as usize);
+        for rel_id in r_start..r_end {
+            let ri = rel_id as usize;
+            let r_type = store.relocs.r_type[ri];
+            if reloc_is_none(arch, r_type) {
+                continue;
+            }
+            let Some(kind) = eh_reloc_kind_from_elf(arch, r_type) else {
+                return Err(LinkError::UnsupportedReloc {
+                    arch,
+                    object: store.objs.name[store.secs.obj_id[si] as usize].clone(),
+                    section: store.secs.name[si].clone(),
+                    r_type,
+                });
+            };
+            let sym_id = store.relocs.sym_id[ri] as usize;
+            let r_addend = store.relocs.r_addend[ri];
+            let target = match classify_pre_eh_reloc_target(
+                store,
+                global_syms,
+                gc,
+                merged_strings,
+                icf,
+                sym_id,
+                r_addend,
+            ) {
+                Ok(key) => {
+                    let addr = *key_to_synth_addr.entry(key).or_insert_with(|| {
+                        let a = next_synth_addr;
+                        next_synth_addr += 16;
+                        a
+                    });
+                    gpucc_ehframe::RelocTarget::Address(addr)
+                }
+                Err(discarded) => discarded,
+            };
+            rels.push(gpucc_ehframe::EhInputReloc {
+                offset: store.relocs.r_offset[ri],
+                kind,
+                target,
+            });
+        }
+
+        // Identify surviving FDEs and their referenced CIEs so relocation scanning ignores
+        // personalities/LSDAs of dead or ICF-folded functions.
+        let mut cie_used = vec![false; parsed.cies.len()];
+        let mut ranges = Vec::new();
+        for fde in &parsed.fdes {
+            let pc_off = fde.pc_begin_offset as u64;
+            let fde_alive = rels
+                .iter()
+                .find(|r| r.offset == pc_off)
+                .is_some_and(|r| matches!(r.target, gpucc_ehframe::RelocTarget::Address(_)));
+            if fde_alive {
+                cie_used[fde.cie_index] = true;
+                ranges.push(fde.offset as u64..(fde.offset + fde.size) as u64);
+            }
+        }
+        for (c_idx, cie) in parsed.cies.iter().enumerate() {
+            if cie_used[c_idx] {
+                ranges.push(cie.offset as u64..(cie.offset + cie.size) as u64);
+            }
+        }
+        ranges.sort_unstable_by_key(|r| r.start);
+        kept_ranges_by_sec.insert(sid, ranges);
+        per_sec_relocs.push(rels);
+    }
+
+    let eh_inputs: Vec<gpucc_ehframe::EhFrameInput<'_>> = eh_sec_ids
+        .iter()
+        .zip(per_sec_relocs.iter())
+        .map(|(&sid, rels)| gpucc_ehframe::EhFrameInput {
+            data: &store.secs.data[sid as usize],
+            relocs: rels,
+        })
+        .collect();
+
+    let Ok(pre_linked) = gpucc_ehframe::link_eh_frames(&eh_inputs, 0x1000, 0, true) else {
+        return Ok(None);
+    };
+
+    if pre_linked.stats.output_fdes == 0 && !any_input_terminator {
+        return Ok(Some(CoalescedEhPrePlan {
+            eh_sec_info,
+            kept_ranges_by_sec,
+            eh_frame_sh_type,
+            eh_frame_size: 0,
+            eh_hdr_size: 0,
+        }));
+    }
+
+    let eh_frame_size = pre_linked.bytes.len() as u64;
+    let eh_hdr_size = if want_eh_frame_hdr {
+        (gpucc_ehframe::eh_frame_hdr::EH_FRAME_HDR_FIXED_SIZE + 8 * pre_linked.entries.len())
+            as u64
+    } else {
+        0
+    };
+
+    Ok(Some(CoalescedEhPrePlan {
+        eh_sec_info,
+        kept_ranges_by_sec,
+        eh_frame_sh_type,
+        eh_frame_size,
+        eh_hdr_size,
+    }))
+}
+
+fn link_final_eh_frame_sections(
+    arch: Arch,
+    eh_sec_info: &[(u32, bool)],
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    icf: &IcfResult,
+    layout: &LinkLayout,
+    want_eh_frame_hdr: bool,
+) -> Result<(Vec<u8>, Vec<u8>), LinkError> {
+    let mut per_sec_relocs: Vec<Vec<gpucc_ehframe::EhInputReloc>> =
+        Vec::with_capacity(eh_sec_info.len());
+
+    for &(sid, _) in eh_sec_info {
+        let si = sid as usize;
+        let (r_start, r_end) = store.secs.reloc_range[si];
+        let mut rels = Vec::with_capacity((r_end - r_start) as usize);
+        for rel_id in r_start..r_end {
+            let ri = rel_id as usize;
+            let r_type = store.relocs.r_type[ri];
+            if reloc_is_none(arch, r_type) {
+                continue;
+            }
+            let kind = eh_reloc_kind_from_elf(arch, r_type).ok_or_else(|| {
+                LinkError::UnsupportedReloc {
+                    arch,
+                    object: store.objs.name[store.secs.obj_id[si] as usize].clone(),
+                    section: store.secs.name[si].clone(),
+                    r_type,
+                }
+            })?;
+            let sym_id = store.relocs.sym_id[ri] as usize;
+            let r_addend = store.relocs.r_addend[ri];
+
+            let target = if store.syms.st_bind[sym_id] == STB_LOCAL {
+                if let Some(tsec) = store.syms.sec_id[sym_id] {
+                    let ti = tsec as usize;
+                    if !gc.live_secs[ti] || store.secs.discarded[ti] {
+                        gpucc_ehframe::RelocTarget::GcDiscarded
+                    } else if (store.secs.sh_flags[ti] & SHF_EXECINSTR) != 0
+                        && icf.canonical_sec[ti] != tsec
+                    {
+                        gpucc_ehframe::RelocTarget::IcfFolded
+                    } else {
+                        gpucc_ehframe::RelocTarget::Address(
+                            (layout.input_sym_vma[sym_id] as i64).wrapping_add(r_addend) as u64,
+                        )
+                    }
+                } else if store.syms.st_shndx[sym_id] == SHN_ABS {
+                    gpucc_ehframe::RelocTarget::Address(
+                        (layout.input_sym_vma[sym_id] as i64).wrapping_add(r_addend) as u64,
+                    )
+                } else {
+                    gpucc_ehframe::RelocTarget::GcDiscarded
+                }
+            } else {
+                let sname = store.syms.name[sym_id].as_str();
+                match global_syms.by_name.get(sname) {
+                    Some(&g_idx) => match global_syms.entries[g_idx].resolution {
+                        SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                            if let Some(tsec) = def.sec_id {
+                                let ti = tsec as usize;
+                                if !gc.live_secs[ti] || store.secs.discarded[ti] {
+                                    gpucc_ehframe::RelocTarget::GcDiscarded
+                                } else if (store.secs.sh_flags[ti] & SHF_EXECINSTR) != 0
+                                    && icf.canonical_sec[ti] != tsec
+                                {
+                                    gpucc_ehframe::RelocTarget::IcfFolded
+                                } else {
+                                    gpucc_ehframe::RelocTarget::Address(
+                                        (layout.global_sym_vma[g_idx] as i64)
+                                            .wrapping_add(r_addend)
+                                            as u64,
+                                    )
+                                }
+                            } else {
+                                gpucc_ehframe::RelocTarget::Address(
+                                    (layout.global_sym_vma[g_idx] as i64).wrapping_add(r_addend)
+                                        as u64,
+                                )
+                            }
+                        }
+                        SymResolution::CommonDef { .. } => {
+                            if gc.live_commons[g_idx] {
+                                gpucc_ehframe::RelocTarget::Address(
+                                    (layout.global_sym_vma[g_idx] as i64).wrapping_add(r_addend)
+                                        as u64,
+                                )
+                            } else {
+                                gpucc_ehframe::RelocTarget::GcDiscarded
+                            }
+                        }
+                        SymResolution::SharedDef(_) => {
+                            let base = if let Some(&plt_idx) =
+                                layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
+                            {
+                                plt_slot_vma(arch, layout.plt_vma, plt_idx)
+                            } else {
+                                layout.global_sym_vma[g_idx]
+                            };
+                            gpucc_ehframe::RelocTarget::Address(
+                                (base as i64).wrapping_add(r_addend) as u64,
+                            )
+                        }
+                        SymResolution::WeakUndefined { .. }
+                        | SymResolution::Undefined { .. }
+                        | SymResolution::Bottom
+                            if !is_linker_defined_symbol(sname) =>
+                        {
+                            if let Some(&plt_idx) =
+                                layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
+                            {
+                                gpucc_ehframe::RelocTarget::Address(
+                                    (plt_slot_vma(arch, layout.plt_vma, plt_idx) as i64)
+                                        .wrapping_add(r_addend)
+                                        as u64,
+                                )
+                            } else {
+                                gpucc_ehframe::RelocTarget::GcDiscarded
+                            }
+                        }
+                        _ => gpucc_ehframe::RelocTarget::Address(
+                            (layout.global_sym_vma[g_idx] as i64).wrapping_add(r_addend) as u64,
+                        ),
+                    },
+                    None => gpucc_ehframe::RelocTarget::GcDiscarded,
+                }
+            };
+
+            rels.push(gpucc_ehframe::EhInputReloc {
+                offset: store.relocs.r_offset[ri],
+                kind,
+                target,
+            });
+        }
+        per_sec_relocs.push(rels);
+    }
+
+    let eh_inputs: Vec<gpucc_ehframe::EhFrameInput<'_>> = eh_sec_info
+        .iter()
+        .zip(per_sec_relocs.iter())
+        .map(|(&(sid, _), rels)| gpucc_ehframe::EhFrameInput {
+            data: &store.secs.data[sid as usize],
+            relocs: rels,
+        })
+        .collect();
+
+    let linked = gpucc_ehframe::link_eh_frames(&eh_inputs, layout.eh_frame_vma, 0, true)
+        .map_err(|e| LinkError::Parse(format!(".eh_frame link failure: {e}")))?;
+
+    let hdr_bytes = if want_eh_frame_hdr {
+        linked
+            .eh_frame_hdr(layout.eh_frame_hdr_vma)
+            .map_err(|e| LinkError::Parse(format!(".eh_frame_hdr build failure: {e}")))?
+    } else {
+        Vec::new()
+    };
+
+    Ok((linked.bytes, hdr_bytes))
+}
+
 pub fn build_layout(
     store: &ColumnarStore,
     global_syms: &GlobalSymTable,
@@ -1084,6 +1565,22 @@ pub fn build_layout(
         output_kind,
         opts.tls_optimize,
     );
+
+    // 0b. Pre-analyze live `.eh_frame` inputs via `gpucc-ehframe` to deduplicate CIEs, drop
+    //     dead/ICF-folded FDEs, and compute exact `.eh_frame` and `.eh_frame_hdr` byte sizes.
+    let mut eh_pre_plan = try_plan_coalesced_eh_frame(
+        arch,
+        store,
+        global_syms,
+        gc,
+        merged_strings,
+        icf,
+        opts.eh_frame_hdr,
+    )?;
+    let coalesced_eh_secs: HashSet<u32> = eh_pre_plan
+        .as_ref()
+        .map(|p| p.eh_sec_info.iter().map(|&(sid, _)| sid).collect())
+        .unwrap_or_default();
 
     // 1. Scan all live canonical sections' relocations to:
     //    - Verify no unresolved strong undefined symbols exist in executables,
@@ -1224,6 +1721,12 @@ pub fn build_layout(
             };
 
             if is_eh_frame {
+                if let Some(ref eh_plan) = eh_pre_plan
+                    && let Some(ranges) = eh_plan.kept_ranges_by_sec.get(&(sec_id as u32))
+                    && !ranges.iter().any(|rng| rng.contains(&r_offset))
+                {
+                    continue;
+                }
                 let target_dead = if bind == STB_LOCAL {
                     store.syms.sec_id[sym_id].is_some_and(|ts| !gc.live_secs[ts as usize])
                 } else {
@@ -1418,6 +1921,7 @@ pub fn build_layout(
                     }
                     SymResolution::WeakUndefined { .. } => {
                         if is_dynamic
+                            && !sym_export.binds_locally(g_idx)
                             && !is_linker_defined_symbol(sname)
                             && !imported_dynsym_seen.contains_key(&(g_idx as u32))
                         {
@@ -1623,11 +2127,12 @@ pub fn build_layout(
                                     addend: got_target_addend,
                                 });
                             } else if output_kind.is_pic_or_dso() {
-                                let is_abs = matches!(
-                                    *res,
-                                    SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
-                                    if d.sec_id.is_none()
-                                );
+                                let is_abs = matches!(*res, SymResolution::WeakUndefined { .. })
+                                    || matches!(
+                                        *res,
+                                        SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                                        if d.sec_id.is_none()
+                                    );
                                 if !is_abs {
                                     raw_relas_relative
                                         .push(RawDynRela::RelativeGotSlot { slot_idx });
@@ -1667,11 +2172,12 @@ pub fn build_layout(
                         // Non-PIC `DynamicExec`: an unresolved weak reference from a read-only
                         // section binds statically to `0` (no dynamic relocation is created).
                     } else if output_kind.is_pic_or_dso() {
-                        let is_abs = matches!(
-                            *res,
-                            SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
-                            if d.sec_id.is_none()
-                        );
+                        let is_abs = matches!(*res, SymResolution::WeakUndefined { .. })
+                            || matches!(
+                                *res,
+                                SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                                if d.sec_id.is_none()
+                            );
                         if !is_abs {
                             if !sec_is_writable {
                                 return Err(ro_dyn_reloc_err(sname));
@@ -1869,14 +2375,31 @@ pub fn build_layout(
 
         let symoffset = (1 + dynsym_entries.len()) as u32;
 
-        // Collect all live defined default/protected global symbols for export in `.dynsym` & `.gnu.hash`.
-        // Hashed `.dynsym` entries: `Ok(gsym_idx)` or `Err(copy_alias_only index)`.
+        // Collect live defined default/protected global symbols for export in `.dynsym` & `.gnu.hash`.
+        // In `-shared` or under `--export-dynamic` (`-E`), export all non-hidden globals.
+        // In dynamic executables / PIEs without `--export-dynamic`, export COPY-relocated objects,
+        // canonical PLTs, symbols matching `--dynamic-list` / `--version-script` / `.symver`, and
+        // symbols appearing in linked `.so` libraries (standard ELF interposition / callbacks).
+        let export_all = output_kind == OutputKind::SharedLib || opts.export_dynamic;
         let mut export_descs: Vec<Result<u32, usize>> = Vec::new();
         let mut export_candidates: Vec<(u32, &str)> = Vec::new();
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
             if is_linker_defined_symbol(&entry.name) {
                 continue;
             }
+            let explicit_dyn_export = export_all
+                || store.dso_sym_names.contains(&entry.name)
+                || opts
+                    .dynamic_list
+                    .as_ref()
+                    .is_some_and(|dl| dl.matches(&entry.name))
+                || opts.version_script.as_ref().is_some_and(|vs| {
+                    matches!(vs.classify(&entry.name), VersionVerdict::Global { .. })
+                })
+                || sym_export
+                    .object_versions
+                    .iter()
+                    .any(|ov| ov.gsym_idx == g_idx as u32);
             let is_live_export = match entry.resolution {
                 SymResolution::SharedDef(_) => {
                     gsym_to_copy_slot.contains_key(&(g_idx as u32))
@@ -1885,10 +2408,10 @@ pub fn build_layout(
                 SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                     let vis = def.st_other & 0x3;
                     let sec_live = def.sec_id.is_none_or(|sid| gc.live_secs[sid as usize]);
-                    sec_live && !matches!(vis, STV_HIDDEN | STV_INTERNAL)
+                    explicit_dyn_export && sec_live && !matches!(vis, STV_HIDDEN | STV_INTERNAL)
                 }
                 SymResolution::CommonDef { max_size, .. } => {
-                    gc.live_commons[g_idx] && max_size > 0
+                    explicit_dyn_export && gc.live_commons[g_idx] && max_size > 0
                 }
                 _ => false,
             };
@@ -2358,6 +2881,13 @@ pub fn build_layout(
         if output_kind == OutputKind::SharedLib && has_static_tls_reloc {
             dt_flags |= DF_STATIC_TLS;
         }
+        if output_kind == OutputKind::SharedLib
+            && opts.symbolic == SymbolicMode::All
+            && opts.dynamic_list.is_none()
+        {
+            dyn_tags.push(DynTagKind::Const(DT_SYMBOLIC, 0));
+            dt_flags |= DF_SYMBOLIC;
+        }
         if output_kind == OutputKind::PieExec {
             dt_flags_1 |= DF_1_PIE;
         }
@@ -2406,6 +2936,7 @@ pub fn build_layout(
         if !is_live
             || merged_strings.is_merged_sec[sec_id]
             || icf.canonical_sec[sec_id] != sec_id as u32
+            || coalesced_eh_secs.contains(&(sec_id as u32))
         {
             continue;
         }
@@ -2487,6 +3018,59 @@ pub fn build_layout(
             } else {
                 ChunkPayload::InputSec(sec_id as u32)
             },
+        });
+    }
+
+    let ro_seg_for_synth = if is_dynamic {
+        SegmentKind::RoHeaderData
+    } else {
+        SegmentKind::RoData
+    };
+    if let Some(note_sz) = opts.build_id.note_section_size() {
+        base_pending.push(PendingChunk {
+            seg_kind: ro_seg_for_synth,
+            order_rank: 2,
+            out_sec_name: ".note.gnu.build-id".to_string(),
+            sh_type: SHT_NOTE,
+            sh_flags: SHF_ALLOC,
+            entsize: 0,
+            align: 4,
+            size: note_sz,
+            is_nobits: false,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::BuildIdNote,
+        });
+    }
+    if let Some(ref eh_plan) = eh_pre_plan
+        && eh_plan.eh_frame_size > 0
+    {
+        if eh_plan.eh_hdr_size > 0 {
+            base_pending.push(PendingChunk {
+                seg_kind: ro_seg_for_synth,
+                order_rank: 17,
+                out_sec_name: ".eh_frame_hdr".to_string(),
+                sh_type: SHT_PROGBITS,
+                sh_flags: SHF_ALLOC,
+                entsize: 0,
+                align: 4,
+                size: eh_plan.eh_hdr_size,
+                is_nobits: false,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::EhFrameHdr,
+            });
+        }
+        base_pending.push(PendingChunk {
+            seg_kind: ro_seg_for_synth,
+            order_rank: 18,
+            out_sec_name: ".eh_frame".to_string(),
+            sh_type: eh_plan.eh_frame_sh_type,
+            sh_flags: SHF_ALLOC,
+            entsize: 0,
+            align: 8,
+            size: eh_plan.eh_frame_size,
+            is_nobits: false,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::EhFrame,
         });
     }
 
@@ -2763,163 +3347,211 @@ pub fn build_layout(
     let mut reloc_to_veneer: HashMap<u32, (u32, bool, u32)> = HashMap::new();
     let veneer_limit = opts.veneer_range_bytes.clamp(64, 0x0800_0000) as i128;
 
+    let eh_sec_info_vec: Vec<(u32, bool)> = eh_pre_plan
+        .as_ref()
+        .map(|p| p.eh_sec_info.clone())
+        .unwrap_or_default();
+
     let mut converged_trial = None;
-    for _veneer_round in 0..MAX_VENEER_ROUNDS {
-        let mut pending = base_pending.clone();
-        for (&(caller_sec_id, is_pre), stubs) in &veneers_by_island {
-            if stubs.is_empty() {
-                continue;
-            }
-            let si = caller_sec_id as usize;
-            let (_, out_nm, rank) = classify_input_section(
-                &store.secs.name[si],
-                store.secs.sh_type[si],
-                store.secs.sh_flags[si],
-                is_dynamic,
-                use_post_bss_fatbin,
-            );
-            pending.push(PendingChunk {
-                seg_kind: SegmentKind::RxCode,
-                order_rank: rank,
-                out_sec_name: out_nm,
-                sh_type: SHT_PROGBITS,
-                sh_flags: SHF_ALLOC | SHF_EXECINSTR,
-                entsize: 0,
-                align: 16,
-                size: (stubs.len() as u64) * 16,
-                is_nobits: false,
-                sort_key: (
-                    store.secs.obj_id[si],
-                    store.secs.orig_shndx[si],
-                    if is_pre { 0 } else { 2 },
-                ),
-                payload: ChunkPayload::VeneerIsland {
-                    caller_sec_id,
-                    is_pre,
-                    stubs: stubs.clone(),
-                },
-            });
-        }
+    let mut final_eh_bytes = Vec::new();
+    let mut final_eh_hdr_bytes = Vec::new();
 
-        let trial = run_single_layout_pass(
-            arch,
-            output_kind,
-            base_addr,
-            &opts.entry_symbol,
-            store,
-            global_syms,
-            gc,
-            merged_strings,
-            icf,
-            &got_entries,
-            &got_map,
-            &dyn_plan,
-            has_tls,
-            max_tls_align,
-            &tbss_sec_ids,
-            tls_relax.dtpoff_as_tpoff,
-            pending,
-        )?;
-
-        if arch != Arch::AArch64 {
-            converged_trial = Some(trial);
-            break;
-        }
-
-        // Check all live canonical executable `R_AARCH64_CALL26` / `R_AARCH64_JUMP26` relocations
-        // that do not have a veneer yet against `veneer_limit` (`veneer_range_bytes`).
-        let mut added_any = false;
-        for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
-            if !is_live
-                || merged_strings.is_merged_sec[sec_id]
-                || icf.canonical_sec[sec_id] != sec_id as u32
-                || (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) == 0
-            {
-                continue;
-            }
-            let caller_vma = trial.sec_vma[sec_id];
-            let caller_size = store.secs.sh_size[sec_id];
-            let (r_start, r_end) = store.secs.reloc_range[sec_id];
-            for rel_id in r_start..r_end {
-                let ri = rel_id as usize;
-                let r_type = store.relocs.r_type[ri];
-                if !matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26) {
+    'eh_size_loop: for _eh_pass in 0..2 {
+        let eh_sec_info_slice: &[(u32, bool)] = &eh_sec_info_vec;
+        converged_trial = None;
+        for _veneer_round in 0..MAX_VENEER_ROUNDS {
+            let mut pending = base_pending.clone();
+            for (&(caller_sec_id, is_pre), stubs) in &veneers_by_island {
+                if stubs.is_empty() {
                     continue;
                 }
-                if reloc_to_veneer.contains_key(&rel_id)
-                    || tls_relax.by_reloc.get(&rel_id) == Some(&TlsRelax::SkipCall)
+                let si = caller_sec_id as usize;
+                let (_, out_nm, rank) = classify_input_section(
+                    &store.secs.name[si],
+                    store.secs.sh_type[si],
+                    store.secs.sh_flags[si],
+                    is_dynamic,
+                    use_post_bss_fatbin,
+                );
+                pending.push(PendingChunk {
+                    seg_kind: SegmentKind::RxCode,
+                    order_rank: rank,
+                    out_sec_name: out_nm,
+                    sh_type: SHT_PROGBITS,
+                    sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+                    entsize: 0,
+                    align: 16,
+                    size: (stubs.len() as u64) * 16,
+                    is_nobits: false,
+                    sort_key: (
+                        store.secs.obj_id[si],
+                        store.secs.orig_shndx[si],
+                        if is_pre { 0 } else { 2 },
+                    ),
+                    payload: ChunkPayload::VeneerIsland {
+                        caller_sec_id,
+                        is_pre,
+                        stubs: stubs.clone(),
+                    },
+                });
+            }
+
+            let trial = run_single_layout_pass(
+                arch,
+                output_kind,
+                base_addr,
+                &opts.entry_symbol,
+                store,
+                global_syms,
+                gc,
+                merged_strings,
+                icf,
+                &got_entries,
+                &got_map,
+                &dyn_plan,
+                has_tls,
+                max_tls_align,
+                &tbss_sec_ids,
+                eh_sec_info_slice,
+                tls_relax.dtpoff_as_tpoff,
+                pending,
+            )?;
+
+            if arch != Arch::AArch64 {
+                converged_trial = Some(trial);
+                break;
+            }
+
+            // Check all live canonical executable `R_AARCH64_CALL26` / `R_AARCH64_JUMP26` relocations
+            // that do not have a veneer yet against `veneer_limit` (`veneer_range_bytes`).
+            let mut added_any = false;
+            for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
+                if !is_live
+                    || merged_strings.is_merged_sec[sec_id]
+                    || icf.canonical_sec[sec_id] != sec_id as u32
+                    || (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) == 0
                 {
                     continue;
                 }
-                let r_offset = store.relocs.r_offset[ri];
-                let r_addend = store.relocs.r_addend[ri];
-                let sym_id = store.relocs.sym_id[ri] as usize;
-                let bind = store.syms.st_bind[sym_id];
-
-                let (vtarget, target_vma) = if bind == STB_LOCAL {
-                    let tv = (trial.input_sym_vma[sym_id] as i64).wrapping_add(r_addend) as u64;
-                    (
-                        VeneerTarget::LocalSym {
-                            sym_id: sym_id as u32,
-                            addend: r_addend,
-                        },
-                        tv,
-                    )
-                } else {
-                    let sname = store.syms.name[sym_id].as_str();
-                    let Some(&g_idx) = global_syms.by_name.get(sname) else {
+                let caller_vma = trial.sec_vma[sec_id];
+                let caller_size = store.secs.sh_size[sec_id];
+                let (r_start, r_end) = store.secs.reloc_range[sec_id];
+                for rel_id in r_start..r_end {
+                    let ri = rel_id as usize;
+                    let r_type = store.relocs.r_type[ri];
+                    if !matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26) {
                         continue;
-                    };
-                    if let Some(&plt_idx) = trial.dyn_plan.gsym_to_plt.get(&(g_idx as u32)) {
-                        let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx);
-                        (VeneerTarget::Plt(plt_idx), tv)
-                    } else {
-                        // Skip unresolved static `WeakUndefined` (`0`).
-                        if !is_dynamic
-                            && matches!(
-                                global_syms.entries[g_idx].resolution,
-                                SymResolution::WeakUndefined { .. }
-                            )
-                        {
-                            continue;
-                        }
+                    }
+                    if reloc_to_veneer.contains_key(&rel_id)
+                        || tls_relax.by_reloc.get(&rel_id) == Some(&TlsRelax::SkipCall)
+                    {
+                        continue;
+                    }
+                    let r_offset = store.relocs.r_offset[ri];
+                    let r_addend = store.relocs.r_addend[ri];
+                    let sym_id = store.relocs.sym_id[ri] as usize;
+                    let bind = store.syms.st_bind[sym_id];
+
+                    let (vtarget, target_vma) = if bind == STB_LOCAL {
                         let tv =
-                            (trial.global_sym_vma[g_idx] as i64).wrapping_add(r_addend) as u64;
+                            (trial.input_sym_vma[sym_id] as i64).wrapping_add(r_addend) as u64;
                         (
-                            VeneerTarget::GlobalSym {
-                                gsym_idx: g_idx as u32,
+                            VeneerTarget::LocalSym {
+                                sym_id: sym_id as u32,
                                 addend: r_addend,
                             },
                             tv,
                         )
-                    }
-                };
-
-                let pc = caller_vma + r_offset;
-                let diff = (target_vma as i128) - (pc as i128);
-                if diff < -veneer_limit || diff >= veneer_limit {
-                    // The pre-island ends at the section start, the post-island begins at its end:
-                    // use whichever is closer to this branch (ties go to the post-island).
-                    let is_pre = r_offset < caller_size.saturating_sub(r_offset);
-                    let list = veneers_by_island.entry((sec_id as u32, is_pre)).or_default();
-                    let stub_idx = if let Some(pos) = list.iter().position(|&t| t == vtarget) {
-                        pos as u32
                     } else {
-                        let idx = list.len() as u32;
-                        list.push(vtarget);
-                        idx
+                        let sname = store.syms.name[sym_id].as_str();
+                        let Some(&g_idx) = global_syms.by_name.get(sname) else {
+                            continue;
+                        };
+                        if let Some(&plt_idx) = trial.dyn_plan.gsym_to_plt.get(&(g_idx as u32)) {
+                            let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx);
+                            (VeneerTarget::Plt(plt_idx), tv)
+                        } else {
+                            // Skip unresolved locally-bound `WeakUndefined` (`0`): AAELF64 rewrites
+                            // the branch to `NOP` instead of synthesizing a veneer to VMA 0.
+                            if !is_linker_defined_symbol(sname)
+                                && matches!(
+                                    global_syms.entries[g_idx].resolution,
+                                    SymResolution::WeakUndefined { .. }
+                                )
+                            {
+                                continue;
+                            }
+                            let tv = (trial.global_sym_vma[g_idx] as i64).wrapping_add(r_addend)
+                                as u64;
+                            (
+                                VeneerTarget::GlobalSym {
+                                    gsym_idx: g_idx as u32,
+                                    addend: r_addend,
+                                },
+                                tv,
+                            )
+                        }
                     };
-                    reloc_to_veneer.insert(rel_id, (sec_id as u32, is_pre, stub_idx));
-                    added_any = true;
+
+                    let pc = caller_vma + r_offset;
+                    let diff = (target_vma as i128) - (pc as i128);
+                    if diff < -veneer_limit || diff >= veneer_limit {
+                        // The pre-island ends at the section start, the post-island begins at its end:
+                        // use whichever is closer to this branch (ties go to the post-island).
+                        let is_pre = r_offset < caller_size.saturating_sub(r_offset);
+                        let list = veneers_by_island.entry((sec_id as u32, is_pre)).or_default();
+                        let stub_idx = if let Some(pos) = list.iter().position(|&t| t == vtarget) {
+                            pos as u32
+                        } else {
+                            let idx = list.len() as u32;
+                            list.push(vtarget);
+                            idx
+                        };
+                        reloc_to_veneer.insert(rel_id, (sec_id as u32, is_pre, stub_idx));
+                        added_any = true;
+                    }
                 }
+            }
+
+            if !added_any {
+                // `trial` was laid out with exactly the islands recorded in `veneers_by_island`.
+                converged_trial = Some(trial);
+                break;
             }
         }
 
-        if !added_any {
-            // `trial` was laid out with exactly the islands recorded in `veneers_by_island`.
-            converged_trial = Some(trial);
-            break;
+        if let (Some(eh_plan), Some(trial_ref)) = (&mut eh_pre_plan, &converged_trial)
+            && eh_plan.eh_frame_size > 0
+        {
+            let want_hdr = eh_plan.eh_hdr_size > 0;
+            let (eh_bytes, hdr_bytes) = link_final_eh_frame_sections(
+                arch,
+                &eh_plan.eh_sec_info,
+                store,
+                global_syms,
+                gc,
+                icf,
+                trial_ref,
+                want_hdr,
+            )?;
+            if eh_bytes.len() as u64 != eh_plan.eh_frame_size
+                || hdr_bytes.len() as u64 != eh_plan.eh_hdr_size
+            {
+                eh_plan.eh_frame_size = eh_bytes.len() as u64;
+                eh_plan.eh_hdr_size = hdr_bytes.len() as u64;
+                for chunk in &mut base_pending {
+                    match chunk.payload {
+                        ChunkPayload::EhFrame => chunk.size = eh_plan.eh_frame_size,
+                        ChunkPayload::EhFrameHdr => chunk.size = eh_plan.eh_hdr_size,
+                        _ => {}
+                    }
+                }
+                continue 'eh_size_loop;
+            }
+            final_eh_bytes = eh_bytes;
+            final_eh_hdr_bytes = hdr_bytes;
         }
+        break;
     }
 
     let veneer_overflow_err = |rel_id: u32, caller_sec_id: u32, detail: String| {
@@ -2996,6 +3628,9 @@ pub fn build_layout(
         }
         layout.veneers_inserted = veneers_by_island.values().map(|v| v.len()).sum();
     }
+    layout.eh_frame_bytes = final_eh_bytes;
+    layout.eh_frame_hdr_bytes = final_eh_hdr_bytes;
+    layout.build_id = opts.build_id.clone();
     layout.retain_symbols = opts.retain_symbols.clone();
     layout.symtab_force_local = opts.sym_export.force_local.clone();
     layout.symtab_default_version = opts
@@ -3028,30 +3663,51 @@ fn run_single_layout_pass(
     has_tls: bool,
     max_tls_align: u64,
     tbss_sec_ids: &[u32],
+    eh_sec_info: &[(u32, bool)],
     tls_module_base_at_tp: bool,
     mut pending: Vec<PendingChunk>,
 ) -> Result<LinkLayout, LinkError> {
     let is_dynamic = output_kind.is_dynamic();
 
-    // Sort deterministically by `(seg_kind, is_nobits, order_rank, out_sec_name, sort_key)`.
+    // Precompute max `sh_addralign` per `(SegmentKind, out_sec_name, [note_align])` so `SHT_NOTE`
+    // sections of equal alignment group contiguously into minimal `PT_NOTE` program headers
+    // without ever mixing 4-byte-aligned and 8-byte-aligned notes in one section or `PT_NOTE`!
+    let out_sec_key = |c: &PendingChunk| -> (SegmentKind, String, u64) {
+        let note_al = if c.sh_type == SHT_NOTE {
+            c.align.max(1)
+        } else {
+            0
+        };
+        (c.seg_kind, c.out_sec_name.clone(), note_al)
+    };
+    let mut max_out_align: HashMap<(SegmentKind, String, u64), u64> = HashMap::new();
+    for c in &pending {
+        let entry = max_out_align.entry(out_sec_key(c)).or_insert(1);
+        *entry = (*entry).max(c.align);
+    }
+
+    // Sort deterministically by `(seg_kind, is_nobits, order_rank, [note_align], out_sec_name, sort_key)`.
     pending.sort_unstable_by(|a, b| {
-        (a.seg_kind, a.is_nobits, a.order_rank)
-            .cmp(&(b.seg_kind, b.is_nobits, b.order_rank))
+        let note_al_a = if a.sh_type == SHT_NOTE {
+            max_out_align[&out_sec_key(a)]
+        } else {
+            0
+        };
+        let note_al_b = if b.sh_type == SHT_NOTE {
+            max_out_align[&out_sec_key(b)]
+        } else {
+            0
+        };
+        (a.seg_kind, a.is_nobits, a.order_rank, note_al_a)
+            .cmp(&(b.seg_kind, b.is_nobits, b.order_rank, note_al_b))
             .then_with(|| a.out_sec_name.cmp(&b.out_sec_name))
             .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
 
     // Promote first chunk of each coalesced `OutputSection` to max `sh_addralign`!
-    let mut max_out_align: HashMap<(SegmentKind, String), u64> = HashMap::new();
-    for c in &pending {
-        let entry = max_out_align
-            .entry((c.seg_kind, c.out_sec_name.clone()))
-            .or_insert(1);
-        *entry = (*entry).max(c.align);
-    }
-    let mut seen_out_sec: HashMap<(SegmentKind, String), bool> = HashMap::new();
+    let mut seen_out_sec: HashMap<(SegmentKind, String, u64), bool> = HashMap::new();
     for c in &mut pending {
-        let key = (c.seg_kind, c.out_sec_name.clone());
+        let key = out_sec_key(c);
         if !seen_out_sec.contains_key(&key) {
             seen_out_sec.insert(key.clone(), true);
             c.align = max_out_align[&key];
@@ -3109,12 +3765,61 @@ fn run_single_layout_pass(
         }
     }
 
+    // Group `SHT_NOTE` output sections into contiguous same-alignment `PT_NOTE` segments.
+    // Because each output section's first chunk is promoted to `os_align` (a power of two >= every
+    // chunk's `align`), intra-section offsets and zero-gap adjacency (`prev_size % os_align == 0`)
+    // are strictly invariant to `headers_size`!
+    let mut note_sec_specs: Vec<(SegmentKind, String, u64, u64)> = Vec::new();
+    {
+        let mut i = 0usize;
+        while i < pending.len() {
+            if pending[i].sh_type != SHT_NOTE || pending[i].is_nobits {
+                i += 1;
+                continue;
+            }
+            let key = out_sec_key(&pending[i]);
+            let os_align = pending[i].align.max(1);
+            let mut rel_off = 0u64;
+            while i < pending.len()
+                && pending[i].sh_type == SHT_NOTE
+                && !pending[i].is_nobits
+                && out_sec_key(&pending[i]) == key
+            {
+                rel_off = align_up(rel_off, pending[i].align) + pending[i].size;
+                i += 1;
+            }
+            if rel_off > 0 {
+                note_sec_specs.push((key.0, key.1, os_align, rel_off));
+            }
+        }
+    }
+    let mut note_sec_groups: Vec<Vec<(SegmentKind, String, u64)>> = Vec::new();
+    let mut prev_note_meta: Option<(SegmentKind, u64, u64)> = None;
+    for (sk, nm, os_align, os_size) in note_sec_specs {
+        let can_coalesce = prev_note_meta.is_some_and(|(psk, pal, psz)| {
+            psk == sk && pal == os_align && (psz % os_align == 0)
+        });
+        if can_coalesce && let Some(last_grp) = note_sec_groups.last_mut() {
+            last_grp.push((sk, nm, os_align));
+        } else {
+            note_sec_groups.push(vec![(sk, nm, os_align)]);
+        }
+        prev_note_meta = Some((sk, os_align, os_size));
+    }
+
+    let has_eh_frame_hdr = pending
+        .iter()
+        .any(|c| matches!(c.payload, ChunkPayload::EhFrameHdr) && c.size > 0);
+
     // Exact program header count:
-    // - StaticExec: `active_seg_kinds.len()` (`PT_LOAD`s) + `[PT_TLS?]` + `PT_GNU_STACK`
-    // - Dynamic: `PT_PHDR` + `[PT_INTERP?]` + `active_seg_kinds.len()` (`PT_LOAD`s) + `PT_DYNAMIC` + `[PT_TLS?]` + `[PT_GNU_RELRO?]` + `PT_GNU_STACK`
-    let mut phnum_usize = active_seg_kinds.len() + 1; // PT_LOADs + PT_GNU_STACK
+    // - StaticExec: `active_seg_kinds.len()` (`PT_LOAD`s) + `PT_NOTE`s + `[PT_TLS?]` + `[PT_GNU_EH_FRAME?]` + `PT_GNU_STACK`
+    // - Dynamic: `PT_PHDR` + `[PT_INTERP?]` + `active_seg_kinds.len()` (`PT_LOAD`s) + `PT_DYNAMIC` + `PT_NOTE`s + `[PT_TLS?]` + `[PT_GNU_EH_FRAME?]` + `[PT_GNU_RELRO?]` + `PT_GNU_STACK`
+    let mut phnum_usize = active_seg_kinds.len() + 1 + note_sec_groups.len(); // PT_LOADs + PT_GNU_STACK + PT_NOTEs
     if has_tls {
         phnum_usize += 1; // PT_TLS
+    }
+    if has_eh_frame_hdr {
+        phnum_usize += 1; // PT_GNU_EH_FRAME
     }
     if is_dynamic {
         phnum_usize += 2; // PT_PHDR + PT_DYNAMIC
@@ -3190,10 +3895,12 @@ fn run_single_layout_pass(
                 }
             }
 
-            let out_sec_idx = if let Some(pos) = output_sections
-                .iter()
-                .position(|os| os.seg_kind == seg_kind && os.name == chunk.out_sec_name)
-            {
+            let out_sec_idx = if let Some(pos) = output_sections.iter().position(|os| {
+                os.seg_kind == seg_kind
+                    && os.name == chunk.out_sec_name
+                    && (chunk.sh_type != SHT_NOTE
+                        || (os.sh_type == SHT_NOTE && os.addralign == chunk.align.max(1)))
+            }) {
                 let os = &mut output_sections[pos];
                 os.addralign = os.addralign.max(chunk.align);
                 let new_end = chunk_vma + chunk.size;
@@ -3385,12 +4092,48 @@ fn run_single_layout_pass(
     let mut versym_vma = 0u64;
     let mut verdef_vma = 0u64;
     let mut verneed_vma = 0u64;
+    let mut eh_frame_vma = 0u64;
+    let mut eh_frame_hdr_vma = 0u64;
+    let mut eh_frame_hdr_bounds = None;
+    let mut build_id_file_offset = None;
     let mut interp_bounds = None;
     let mut dynamic_bounds = None;
     let mut common_vma: HashMap<u32, (u64, u16)> = HashMap::new();
     let mut copy_slot_vma = vec![0u64; dyn_plan.copy_slots.len()];
     let mut copy_slot_shndx = vec![SHN_UNDEF; dyn_plan.copy_slots.len()];
     let tls_base_vma = tls_segment.as_ref().map(|t| t.vaddr).unwrap_or(0);
+
+    let note_segments: Vec<NoteSegmentPlan> = note_sec_groups
+        .iter()
+        .map(|grp| {
+            let first_key = &grp[0];
+            let last_key = grp.last().expect("non-empty note group");
+            let first_os = output_sections
+                .iter()
+                .find(|os| {
+                    os.seg_kind == first_key.0
+                        && os.name == first_key.1
+                        && os.sh_type == SHT_NOTE
+                        && os.addralign == first_key.2
+                })
+                .expect("placed first SHT_NOTE section");
+            let last_os = output_sections
+                .iter()
+                .find(|os| {
+                    os.seg_kind == last_key.0
+                        && os.name == last_key.1
+                        && os.sh_type == SHT_NOTE
+                        && os.addralign == last_key.2
+                })
+                .expect("placed last SHT_NOTE section");
+            NoteSegmentPlan {
+                file_offset: first_os.file_offset,
+                vaddr: first_os.vma,
+                size: (last_os.vma + last_os.size).saturating_sub(first_os.vma),
+                align: first_os.addralign,
+            }
+        })
+        .collect();
 
     for pc in &placed_chunks {
         let elf_shndx = (pc.out_sec_idx + 1) as u16;
@@ -3403,6 +4146,26 @@ fn run_single_layout_pass(
                 sec_vma[sid as usize] = pc.vma;
                 sec_out_shndx[sid as usize] = elf_shndx;
                 sec_tls_offset[sid as usize] = pc.vma.saturating_sub(tls_base_vma);
+            }
+            ChunkPayload::BuildIdNote => {
+                build_id_file_offset = Some(pc.file_offset);
+            }
+            ChunkPayload::EhFrameHdr => {
+                eh_frame_hdr_vma = pc.vma;
+                if pc.size > 0 {
+                    eh_frame_hdr_bounds = Some((pc.file_offset, pc.vma, pc.size));
+                }
+            }
+            ChunkPayload::EhFrame => {
+                eh_frame_vma = pc.vma;
+                for &(eh_sid, is_term_only) in eh_sec_info {
+                    sec_out_shndx[eh_sid as usize] = elf_shndx;
+                    sec_vma[eh_sid as usize] = if is_term_only && pc.size >= 4 {
+                        pc.vma + pc.size - 4
+                    } else {
+                        pc.vma
+                    };
+                }
             }
             ChunkPayload::VeneerIsland { .. } => {}
             ChunkPayload::MergedStrings => {
@@ -3663,10 +4426,18 @@ fn run_single_layout_pass(
         entry_vma,
         phnum,
         segments,
+        note_segments,
         tls_segment,
         relro_segment,
         interp_bounds,
         dynamic_bounds,
+        eh_frame_hdr_bounds,
+        eh_frame_vma,
+        eh_frame_hdr_vma,
+        eh_frame_bytes: Vec::new(),
+        eh_frame_hdr_bytes: Vec::new(),
+        build_id: BuildIdStyle::None,
+        build_id_file_offset,
         output_sections,
         placed_chunks,
         sec_vma,

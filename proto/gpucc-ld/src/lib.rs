@@ -20,6 +20,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod build_id;
 pub mod demangle;
 pub mod dynlink;
 pub mod elf;
@@ -37,8 +38,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+pub use build_id::BuildIdStyle;
 pub use dynlink::{gnu_hash, resolve_library_in_dirs};
-pub use elf::{Arch, LinkError, OutputKind};
+pub use elf::{Arch, LinkError, OutputKind, SymbolicMode};
 pub use gc_icf::IcfMode;
 pub use ingest::{IngestOptions, InputSpec, MappedInput, RawInput};
 pub use layout::{exclusive_scan_align, AlignAffine, LayoutOptions};
@@ -47,8 +49,8 @@ pub use sym_resolve::{
     segmented_reduce_candidates, DefInfo, SharedDefInfo, SymCandidate, SymResolution,
 };
 pub use version_script::{
-    elf_hash, glob_match, parse_retain_symbols_file, split_versioned_name, DynamicList,
-    VersionNode, VersionPattern, VersionScript, VersionVerdict,
+    elf_hash, glob_match, is_archive_excluded, parse_retain_symbols_file, push_exclude_libs,
+    split_versioned_name, DynamicList, VersionNode, VersionPattern, VersionScript, VersionVerdict,
 };
 
 pub const DEFAULT_BASE_ADDR: u64 = 0x0040_0000;
@@ -74,6 +76,17 @@ pub struct LinkerConfig {
     /// `-z now`: bind every PLT import at load time (`DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`)
     /// and keep `.got.plt` inside `PT_GNU_RELRO`. Default (`-z lazy`): `false`.
     pub bind_now: bool,
+    /// `--eh-frame-hdr`: construct binary-search `.eh_frame_hdr` + `PT_GNU_EH_FRAME`.
+    pub eh_frame_hdr: bool,
+    /// `--exclude-libs`: archive names (or `"ALL"`) whose `STV_DEFAULT` definitions are demoted to `STV_HIDDEN`.
+    pub exclude_libs: Vec<String>,
+    /// `--export-dynamic` / `-E`: export all defined non-hidden global/weak symbols of a dynamic
+    /// executable / PIE into `.dynsym` + `.gnu.hash`.
+    pub export_dynamic: bool,
+    /// `-Bsymbolic` / `-Bsymbolic-functions` binding mode in `-shared` links.
+    pub symbolic: SymbolicMode,
+    /// `--build-id` style for deterministic `.note.gnu.build-id` + `PT_NOTE` emission.
+    pub build_id: BuildIdStyle,
     /// `--version-script`: which defined symbols a dynamic output exports (`local:` patterns
     /// hide the rest) and, for named nodes, their `.gnu.version` / `.gnu.version_d` versions.
     pub version_script: Option<VersionScript>,
@@ -136,6 +149,11 @@ impl Default for LinkerConfig {
             veneer_range_bytes: DEFAULT_VENEER_RANGE_BYTES,
             fatbin_after_bss: false,
             bind_now: false,
+            eh_frame_hdr: false,
+            exclude_libs: Vec::new(),
+            export_dynamic: false,
+            symbolic: SymbolicMode::None,
+            build_id: BuildIdStyle::None,
             version_script: None,
             dynamic_list: None,
             retain_symbols: None,
@@ -225,23 +243,29 @@ pub fn link_input_specs_named(
         &config.entry_symbol,
         demand_entry,
     )?;
-    // `--version-script` `local:` patterns demote symbols to hidden before `--gc-sections`
-    // picks its export roots and before any PLT / GOT / dynamic-relocation decision.
+    // `--exclude-libs`, `--version-script` `local:`, `--dynamic-list`, and `-Bsymbolic`
+    // run before `--gc-sections` picks export roots and before PLT / GOT / relocation planning.
     let sym_export = version_script::apply_export_control(
         &store,
         &mut global_syms,
         config.version_script.as_ref(),
         config.dynamic_list.as_ref(),
+        &config.exclude_libs,
+        config.symbolic,
         eff_output_kind,
     )?;
     let t2 = Instant::now();
 
-    let gc = gc_icf::run_gc_sections_ext(
+    let gc = gc_icf::run_gc_sections_with_exports(
         &store,
         &global_syms,
         &config.entry_symbol,
         config.gc_sections,
-        eff_output_kind == OutputKind::SharedLib,
+        eff_output_kind,
+        config.export_dynamic,
+        &sym_export,
+        config.version_script.as_ref(),
+        config.dynamic_list.as_ref(),
     );
     let merged_strings = gc_icf::build_merged_string_pool(
         &store,
@@ -249,7 +273,7 @@ pub fn link_input_specs_named(
         &gc.live_secs,
         config.merge_strings,
     );
-    let icf = gc_icf::run_merkle_icf(
+    let icf = gc_icf::run_merkle_icf_with_exports(
         &store,
         &global_syms,
         &gc.live_secs,
@@ -257,6 +281,7 @@ pub fn link_input_specs_named(
         &config.entry_symbol,
         config.icf,
         eff_output_kind,
+        &sym_export,
     );
     let t3 = Instant::now();
 
@@ -270,7 +295,13 @@ pub fn link_input_specs_named(
         veneer_range_bytes: config.veneer_range_bytes,
         fatbin_after_bss: config.fatbin_after_bss,
         bind_now: config.bind_now,
+        eh_frame_hdr: config.eh_frame_hdr,
+        export_dynamic: config.export_dynamic,
+        symbolic: config.symbolic,
+        build_id: config.build_id.clone(),
         sym_export,
+        version_script: config.version_script.clone(),
+        dynamic_list: config.dynamic_list.clone(),
         base_version_name: output_name.unwrap_or("a.out").to_string(),
         retain_symbols: config.retain_symbols.clone(),
         tls_optimize: config.tls_optimize,
@@ -320,6 +351,14 @@ pub fn link_input_specs_named(
     })
 }
 
+/// Positional CLI file input accompanied by `--as-needed` and `--whole-archive` states.
+#[derive(Debug, Clone)]
+pub struct CliFileSpec {
+    pub path: PathBuf,
+    pub as_needed: Option<bool>,
+    pub whole_archive: bool,
+}
+
 /// Link zero-copy `MappedInput`s (`mmap` files, `SealedMemfd`s, `.so`s, or GNU linker scripts).
 pub fn link_mapped_inputs(
     inputs: &[MappedInput],
@@ -331,6 +370,7 @@ pub fn link_mapped_inputs(
         .map(|input| InputSpec {
             input,
             as_needed: None,
+            whole_archive: false,
         })
         .collect();
     link_input_specs(&specs, config, true)
@@ -373,6 +413,7 @@ pub fn link_files(
         .map(|input| InputSpec {
             input,
             as_needed: None,
+            whole_archive: false,
         })
         .collect();
     let linked = link_input_specs_named(
@@ -392,14 +433,33 @@ pub fn link_file_specs(
     config: &LinkerConfig,
     allow_shared_inputs: bool,
 ) -> Result<LinkStats, LinkError> {
-    let paths: Vec<&Path> = file_specs.iter().map(|(p, _)| p.as_path()).collect();
+    let cli_specs: Vec<CliFileSpec> = file_specs
+        .iter()
+        .map(|(path, as_needed)| CliFileSpec {
+            path: path.clone(),
+            as_needed: *as_needed,
+            whole_archive: false,
+        })
+        .collect();
+    link_cli_file_specs(&cli_specs, out_path, config, allow_shared_inputs)
+}
+
+/// Link positional `CliFileSpec`s (carrying `--as-needed` and `--whole-archive` states) and write `out_path`.
+pub fn link_cli_file_specs(
+    file_specs: &[CliFileSpec],
+    out_path: impl AsRef<Path>,
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+) -> Result<LinkStats, LinkError> {
+    let paths: Vec<&Path> = file_specs.iter().map(|s| s.path.as_path()).collect();
     let mapped_inputs = ingest::map_inputs_parallel(&paths)?;
     let specs: Vec<InputSpec> = mapped_inputs
         .into_iter()
         .zip(file_specs.iter())
-        .map(|(input, (_, as_needed))| InputSpec {
+        .map(|(input, fs)| InputSpec {
             input,
-            as_needed: *as_needed,
+            as_needed: fs.as_needed,
+            whole_archive: fs.whole_archive,
         })
         .collect();
     let linked = link_input_specs_named(
