@@ -25,8 +25,18 @@ use gpucc_vk::monoid::{
 use gpucc_vk::spirv_emit::{
     MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
+
+/// Serializes top-level tests that create/destroy independent `VkInstance` handles in the same
+/// test process so NVIDIA user-space Vulkan driver teardown and Khronos validation layer globals
+/// do not contend across concurrent `VkInstance` lifecycles (multi-thread concurrency on a shared
+/// `Arc<VulkanComputeEngine>` is explicitly tested inside `strict_vulkan14_...`).
+static VK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_vk_test() -> MutexGuard<'static, ()> {
+    VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 fn expect_dual_default_icds() -> bool {
     std::path::Path::new("/dev/nvidia0").exists()
@@ -211,6 +221,7 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
 
 #[test]
 fn strict_vulkan14_rejection_drop_order_and_8_thread_concurrency() {
+    let _vk_guard = lock_vk_test();
     let synthetic_vk13 = vk_make_api_version(0, 1, 3, 290);
 
     // Exploit 5.1: Drop `Arc<VulkanInstance>` BEFORE `VulkanComputeEngine`!
@@ -385,6 +396,7 @@ fn strict_vulkan14_rejection_drop_order_and_8_thread_concurrency() {
 
 #[test]
 fn redteam_lexical_polarity_breaks_4a_to_4d_on_gb10_and_lavapipe() {
+    let _vk_guard = lock_vk_test();
     let inst = VulkanInstance::new().expect("VulkanInstance");
     let devices = inst.probe_devices().expect("probe_devices");
     let engines: Vec<VulkanComputeEngine> = devices
@@ -469,6 +481,7 @@ fn verify_all_scan_modes_on_engine<M: GpuMonoid>(eng: &VulkanComputeEngine, src:
 
 #[test]
 fn all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe() {
+    let _vk_guard = lock_vk_test();
     assert_eq!(
         compute_dispatch_grid_2d(65_535, [65_535, 65_535, 65_535]).unwrap(),
         (65_535, 1)

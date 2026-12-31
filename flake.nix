@@ -127,10 +127,26 @@
               ln -s ${gpucc-proto}/bin/gpucc-as $out/bin/gpucc-as
             '';
 
-        # Note: `gpucc-clang-bridge` and its bridge-backed wrappers were removed after `b45eaff`
-        # so C++ compilation goes exclusively through the clean-room `gpucc-ir` frontend.
-        # A 100% native `gpuccNgStdenv` (driving `gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`)
-        # replaces the retired bridge stdenv.
+        # 100% Native Clang-Free `gpucc-ng-cc`, `gpuccNgStdenv` (`gpucc-ng-stdenv`), and
+        # End-to-End Graduation Suite (driving `gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`
+        # directly in-process!).
+        gpucc-ng-cc = final.callPackage ./nix/gpucc-ng-cc.nix {
+          inherit gpucc-proto;
+        };
+
+        gpuccNgStdenv = final.callPackage ./nix/gpucc-ng-stdenv.nix {
+          inherit gpucc-proto gpucc-ng-cc;
+        };
+
+        gpucc-ng-stdenv = gpuccNgStdenv;
+
+        gpucc-graduation-suite = final.callPackage ./nix/graduation-suite.nix {
+          inherit gpucc-ng-stdenv;
+        };
+
+        gpucc-graduation-real = final.callPackage ./nix/graduation-real.nix {
+          inherit gpucc-proto;
+        };
       };
 
       packages = forAllSystems (
@@ -153,8 +169,18 @@
             gpucc-ld
             gpucc-vk
             gpucc-as
+            gpucc-ng-cc
+            gpuccNgStdenv
+            gpucc-ng-stdenv
+            gpucc-graduation-suite
             ;
           gpucc-cc-unwrapped = pkgs.gpucc-cc.passthru.unwrapped;
+          gpucc-ng-cc-unwrapped = pkgs.gpucc-ng-cc.passthru.unwrapped;
+          graduation-real-zlib = pkgs.gpucc-graduation-real.zlib;
+          graduation-real-lz4 = pkgs.gpucc-graduation-real.lz4;
+          graduation-real-bzip2 = pkgs.gpucc-graduation-real.bzip2;
+          graduation-real-census-zlib = pkgs.gpucc-graduation-real.census.zlib;
+          graduation-real-census-lz4 = pkgs.gpucc-graduation-real.census.lz4;
         }
       );
 
@@ -167,6 +193,7 @@
           inherit (pkgs)
             gpucc-proto
             gpucc-test-pkg
+            gpucc-graduation-suite
             ;
         }
       );

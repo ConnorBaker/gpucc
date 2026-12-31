@@ -159,11 +159,11 @@ fi
 
 if [ -n "\$_ephem" ]; then
   trap '"\$_cu/rm" -rf "\$_ephem"' EXIT INT TERM
-  "$_raw" "\$@"
+  (exec -a "\$0" "$_raw" "\$@")
   exit \$?
 fi
 
-exec "$_raw" "\$@"
+exec -a "\$0" "$_raw" "\$@"
 EOF
         chmod 0755 "$_bin"
       fi

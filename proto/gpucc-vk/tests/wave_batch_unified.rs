@@ -22,7 +22,14 @@ use gpucc_vk::wave_batch::{
     WaveBackend, WaveDevicePreference, WaveEngineConfig, cpu_par_inclusive_scan_in_place,
     rank_wave_devices,
 };
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+static VK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_vk_test() -> MutexGuard<'static, ()> {
+    VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 const VALIDATION_CHILD_ENV: &str = "GPUCC_WAVE_VALIDATION_CHILD";
 const PARITY_TEST_NAME: &str = "wave_64_tus_bit_exact_parity_across_gb10_lavapipe_and_cpu";
@@ -526,6 +533,7 @@ fn tu_boundary_reset_is_the_constant_code_endomorphism_and_other_boundary_laws()
 
 #[test]
 fn wave_64_tus_bit_exact_parity_across_gb10_lavapipe_and_cpu() {
+    let _vk_guard = lock_vk_test();
     let corpus = build_corpus(64, 0x00C0_FFEE_1234_5678);
     let tus = as_slices(&corpus);
     let group_storage = build_layout_groups(2_000, 0xA11C_E5ED_0000_0001);
@@ -640,6 +648,7 @@ fn wave_64_tus_bit_exact_parity_across_gb10_lavapipe_and_cpu() {
 
 #[test]
 fn adaptive_dispatch_honours_gpu_min_grain_and_falls_back_to_cpu() {
+    let _vk_guard = lock_vk_test();
     assert_eq!(DEFAULT_GPU_MIN_GRAIN, 16_384);
     assert_eq!(WaveEngineConfig::default().gpu_min_grain, 16_384);
     assert_eq!(WaveEngineConfig::default().device, WaveDevicePreference::Auto);
@@ -766,6 +775,7 @@ fn adaptive_dispatch_honours_gpu_min_grain_and_falls_back_to_cpu() {
 
 #[test]
 fn edge_case_waves_agree_on_every_backend() {
+    let _vk_guard = lock_vk_test();
     let lone_comment = b"// only a comment".to_vec();
     let lone_string = b"\"only an unclosed string".to_vec();
     let code = b"int x = (1 + {2}[0]); /* c */ auto s = R\"d(raw)d\";\n".to_vec();
@@ -853,6 +863,7 @@ fn edge_case_waves_agree_on_every_backend() {
 
 #[test]
 fn one_shared_engine_serves_concurrent_waves_from_many_threads() {
+    let _vk_guard = lock_vk_test();
     let group_storage = build_layout_groups(400, 0x0F0F_F0F0_0000_0011);
     let groups = as_slices(&group_storage);
     let corpora: Vec<Vec<Vec<u8>>> = (0..8u64)
@@ -953,6 +964,7 @@ fn cpu_fallback_is_deterministic_for_every_thread_count() {
 
 #[test]
 fn resident_engine_runs_back_to_back_32_to_128_tu_waves_from_pooled_buffers() {
+    let _vk_guard = lock_vk_test();
     let wave_sizes = [32usize, 64, 128, 96];
     let corpora: Vec<Vec<Vec<u8>>> = wave_sizes
         .iter()
@@ -1061,6 +1073,7 @@ fn resident_engine_runs_back_to_back_32_to_128_tu_waves_from_pooled_buffers() {
 
 #[test]
 fn wave_parity_holds_under_khronos_validation_with_sync_validation() {
+    let _vk_guard = lock_vk_test();
     if std::env::var_os(VALIDATION_CHILD_ENV).is_some() {
         return;
     }

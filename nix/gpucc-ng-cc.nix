@@ -1,0 +1,226 @@
+{
+  lib,
+  pkgs,
+  stdenv,
+  runtimeShell,
+  findutils,
+  coreutils,
+  gpucc-proto,
+  cudaPackages ? null,
+  enableCudaTools ? false,
+}:
+
+let
+  targetCCWrapper = stdenv.cc;
+  targetBintools = targetCCWrapper.bintools;
+  targetLibc = targetCCWrapper.libc;
+  targetLibcDev = lib.getDev targetLibc;
+
+  # Base unwrapped GCC package is used strictly as a passive data source for `crtbegin*.o`,
+  # `crtend*.o`, `libgcc_s.so`, `libstdc++.so`, and `<stddef.h>` / `<stdarg.h>` / `<cstdint>` headers.
+  # Zero Clang/LLVM dependency anywhere, and zero GCC/GNU-as/GNU-ld codegen or linking!
+  baseGccPkg = targetCCWrapper.cc;
+  baseGccLib = baseGccPkg.lib or baseGccPkg;
+
+  ptxasPath =
+    if enableCudaTools && cudaPackages != null && (cudaPackages ? cuda_nvcc) then
+      "${cudaPackages.cuda_nvcc}/bin/ptxas"
+    else
+      "";
+
+  unwrapped = stdenv.mkDerivation {
+    pname = "gpucc-ng-cc-unwrapped";
+    version = gpucc-proto.version;
+
+    dontUnpack = true;
+    dontConfigure = true;
+    dontBuild = true;
+
+    nativeBuildInputs = [
+      findutils
+      coreutils
+    ];
+
+    installPhase = ''
+      runHook preInstall
+      mkdir -p "$out/bin"
+
+      _gcc_crt_dir="$(dirname "$(find "${baseGccPkg}/lib/gcc" -name crtbegin.o | head -n1)")"
+      _dyn_linker="$(tr -d '\n' < "${targetCCWrapper}/nix-support/dynamic-linker")"
+
+      _c_sys_inc="$_gcc_crt_dir/include"
+      if [ -d "$_gcc_crt_dir/include-fixed" ]; then
+        _c_sys_inc="$_c_sys_inc:$_gcc_crt_dir/include-fixed"
+      fi
+      _c_sys_inc="$_c_sys_inc:${targetLibcDev}/include"
+
+      _cxx_sys_inc=""
+      if [ -d "${baseGccPkg}/include/c++" ]; then
+        _cxx_ver_dir="$(find "${baseGccPkg}/include/c++" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+        if [ -n "$_cxx_ver_dir" ]; then
+          _cxx_sys_inc="$_cxx_ver_dir"
+          _cxx_cfg="$(find "$_cxx_ver_dir" -maxdepth 3 -name 'c++config.h' | head -n1)"
+          if [ -n "$_cxx_cfg" ]; then
+            _cxx_triple_dir="$(dirname "$(dirname "$_cxx_cfg")")"
+            _cxx_sys_inc="$_cxx_sys_inc:$_cxx_triple_dir"
+          fi
+          if [ -d "$_cxx_ver_dir/backward" ]; then
+            _cxx_sys_inc="$_cxx_sys_inc:$_cxx_ver_dir/backward"
+          fi
+        fi
+      fi
+
+      _crt_dirs="${targetLibc}/lib:$_gcc_crt_dir"
+      _lib_dirs="$_gcc_crt_dir:${baseGccLib}/lib:${targetLibc}/lib"
+
+      _write_driver_launcher() {
+        local _name="$1"
+        local _persona="$2"
+        local _extra_flag="$3"
+        cat > "$out/bin/$_name" <<EOF
+#!${runtimeShell}
+export GPUCC_DRIVER_PERSONA="\''${GPUCC_DRIVER_PERSONA:-$_persona}"
+export GPUCC_CRT_DIR="\''${GPUCC_CRT_DIR:-$_crt_dirs}"
+export GPUCC_LIB_DIRS="\''${GPUCC_LIB_DIRS:-$_lib_dirs}"
+export GPUCC_DYNAMIC_LINKER="\''${GPUCC_DYNAMIC_LINKER:-$_dyn_linker}"
+export GPUCC_SYSTEM_INCLUDES="\''${GPUCC_SYSTEM_INCLUDES:-$_c_sys_inc}"
+export GPUCC_CXX_SYSTEM_INCLUDES="\''${GPUCC_CXX_SYSTEM_INCLUDES:-$_cxx_sys_inc}"
+export GPUCC_BINTOOLS_DIR="\''${GPUCC_BINTOOLS_DIR:-$out/bin:${targetBintools.bintools}/bin}"
+${lib.optionalString (ptxasPath != "") ''export PTXAS="\''${PTXAS:-${ptxasPath}}"''}
+exec -a "$_name" "${gpucc-proto}/bin/gpucc-ng" $_extra_flag "\$@"
+EOF
+        chmod 0755 "$out/bin/$_name"
+      }
+
+      for _c_entry in gpucc-ng-cc cc gcc; do
+        _write_driver_launcher "$_c_entry" "gcc" ""
+      done
+      _write_driver_launcher "clang" "clang" ""
+      _write_driver_launcher "gpucc-ng" "gpucc-ng" ""
+
+      for _cxx_entry in gpucc-ng-c++ c++ g++; do
+        _write_driver_launcher "$_cxx_entry" "g++" ""
+      done
+      _write_driver_launcher "clang++" "clang++" ""
+
+      for _nvcc_entry in nvcc gpucc-nvcc; do
+        _write_driver_launcher "$_nvcc_entry" "nvcc" ""
+      done
+
+      # Standalone C preprocessor entrypoint (`$CPP`) backed directly by `gpucc-ng -E` (`gpucc-preproc`).
+      _write_driver_launcher "cpp" "gcc" "-E"
+
+      # Native clean-room assembler (`gpucc-as`) and parallel ELF64 linker (`gpucc-ld`).
+      ln -s "${gpucc-proto}/bin/gpucc-as" "$out/bin/gpucc-as"
+      ln -s "${gpucc-proto}/bin/gpucc-as" "$out/bin/as"
+      ln -s "${gpucc-proto}/bin/gpucc-ld" "$out/bin/gpucc-ld"
+      cat > "$out/bin/ld" <<EOF
+#!${runtimeShell}
+for _a in "\$@"; do
+  case "\$_a" in
+    -v | --version)
+      echo "GNU ld (gpucc-ld ${gpucc-proto.version}) 2.42"
+      exit 0
+      ;;
+  esac
+done
+exec "${gpucc-proto}/bin/gpucc-ld" "\$@"
+EOF
+      chmod 0755 "$out/bin/ld"
+
+      # Cycle-safe NUL-delimited `@response` expander invoked by Nixpkgs `cc-wrapper`
+      # (symlink directly to the ELF binary `.gpucc-ng-unwrapped` so Linux preserves `argv[0]`).
+      ln -s "${gpucc-proto}/bin/.gpucc-ng-unwrapped" "$out/bin/expand-response-params"
+      runHook postInstall
+    '';
+
+    passthru = {
+      isGNU = true;
+      hardeningUnsupportedFlags = [
+        "fortify"
+        "fortify3"
+        "stackprotector"
+        "stackclashprotection"
+        "shadowstack"
+        "pacret"
+        "strictflexarrays1"
+        "strictflexarrays3"
+        "trivialautovarinit"
+        "zerocallusedregs"
+        "strictoverflow"
+        "format"
+      ];
+    };
+
+    meta = {
+      description = "100% native Clang-free C11/C++17/CUDA compiler, assembler & linker driver (gpucc-preproc + gpucc-ir + gpucc-as + gpucc-ld)";
+      license = with lib.licenses; [
+        mit
+        asl20
+      ];
+      platforms = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      mainProgram = "gpucc-ng-cc";
+    };
+  };
+
+  safeExpandResponseParams = stdenv.mkDerivation {
+    pname = "gpucc-ng-expand-response-params";
+    version = gpucc-proto.version;
+    dontUnpack = true;
+    dontConfigure = true;
+    dontBuild = true;
+    installPhase = ''
+      mkdir -p "$out/bin"
+      ln -s "${unwrapped}/bin/expand-response-params" "$out/bin/expand-response-params"
+    '';
+    meta.mainProgram = "expand-response-params";
+  };
+
+  wrapped = pkgs.wrapCCWith {
+    cc = unwrapped;
+    bintools = targetBintools;
+    libc = targetLibc;
+    expand-response-params = safeExpandResponseParams;
+    extraBuildCommands = ''
+      if [ -e "${targetCCWrapper}/nix-support/cc-ldflags" ]; then
+        cat "${targetCCWrapper}/nix-support/cc-ldflags" >> "$out/nix-support/cc-ldflags"
+      fi
+      if [ -e "${targetCCWrapper}/nix-support/cc-cflags" ]; then
+        cat "${targetCCWrapper}/nix-support/cc-cflags" >> "$out/nix-support/cc-cflags"
+      fi
+
+      if [ -e "$out/bin/gcc" ] && [ ! -e "$out/bin/gpucc-ng-cc" ]; then
+        ln -sf gcc "$out/bin/gpucc-ng-cc"
+      fi
+      if [ -e "$out/bin/g++" ] && [ ! -e "$out/bin/gpucc-ng-c++" ]; then
+        ln -sf g++ "$out/bin/gpucc-ng-c++"
+      fi
+      for _tool in gpucc-ng nvcc gpucc-nvcc gpucc-as gpucc-ld as ld; do
+        if [ ! -e "$out/bin/$_tool" ]; then
+          ln -sf "${unwrapped}/bin/$_tool" "$out/bin/$_tool"
+        fi
+      done
+    '';
+    nixSupport = {
+      cc-cflags = [ ];
+    };
+  };
+in
+wrapped.overrideAttrs (old: {
+  passthru = (old.passthru or { }) // {
+    inherit
+      gpucc-proto
+      unwrapped
+      targetCCWrapper
+      targetBintools
+      targetLibc
+      ;
+  };
+  meta = (old.meta or { }) // {
+    description = "100% native Clang-free Nix cc-wrapper driving gpucc-preproc, gpucc-ir, gpucc-as, and gpucc-ld";
+    mainProgram = "gpucc-ng-cc";
+  };
+})
