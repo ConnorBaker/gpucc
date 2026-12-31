@@ -180,29 +180,29 @@ pub fn try_parse_type_slice(
         return None;
     }
     let mut i = start;
-    while i < end && tokens.kinds[i] == TokKind::KwConst {
+    while i < end && matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
         i += 1;
     }
     if i >= end {
         return None;
     }
 
-    let base_name = match tokens.kinds[i] {
+    let base_spec = match tokens.kinds[i] {
         TokKind::KwVoid => {
             i += 1;
-            "void".to_string()
+            ParsedTypeSpec::Named("void".to_string())
         }
         TokKind::KwChar => {
             i += 1;
-            "char".to_string()
+            ParsedTypeSpec::Named("char".to_string())
         }
         TokKind::KwFloat => {
             i += 1;
-            "float".to_string()
+            ParsedTypeSpec::Named("float".to_string())
         }
         TokKind::KwInt => {
             i += 1;
-            "int".to_string()
+            ParsedTypeSpec::Named("int".to_string())
         }
         TokKind::KwLong => {
             i += 1;
@@ -212,21 +212,29 @@ pub fn try_parse_type_slice(
             if i < end && tokens.kinds[i] == TokKind::KwInt {
                 i += 1;
             }
-            "long".to_string()
+            ParsedTypeSpec::Named("long".to_string())
         }
         TokKind::KwUnsigned => {
+            let kw_txt = tokens.text(src, i);
             i += 1;
-            if i < end && tokens.kinds[i] == TokKind::KwLong {
+            if kw_txt == "size_t" || kw_txt == "uint64_t" {
+                ParsedTypeSpec::Named("ulong".to_string())
+            } else if kw_txt == "uint32_t" {
+                ParsedTypeSpec::Named("uint".to_string())
+            } else if i < end && tokens.kinds[i] == TokKind::KwLong {
                 i += 1;
                 if i < end && tokens.kinds[i] == TokKind::KwLong {
                     i += 1;
                 }
-                "ulong".to_string()
+                if i < end && tokens.kinds[i] == TokKind::KwInt {
+                    i += 1;
+                }
+                ParsedTypeSpec::Named("ulong".to_string())
             } else if i < end && tokens.kinds[i] == TokKind::KwInt {
                 i += 1;
-                "ulong".to_string()
+                ParsedTypeSpec::Named("uint".to_string())
             } else {
-                "ulong".to_string()
+                ParsedTypeSpec::Named("uint".to_string())
             }
         }
         TokKind::KwStruct => {
@@ -236,13 +244,19 @@ pub fn try_parse_type_slice(
             }
             let sname = format!("struct {}", tokens.text(src, i));
             i += 1;
-            sname
+            ParsedTypeSpec::Named(sname)
         }
         TokKind::Ident => {
             let ident = tokens.text(src, i);
-            if known_type_names.iter().any(|t| t == ident) {
+            if ident == "cudaError_t" {
                 i += 1;
-                ident.to_string()
+                ParsedTypeSpec::Named("int".to_string())
+            } else if ident == "cudaStream_t" {
+                i += 1;
+                ParsedTypeSpec::Ptr(Box::new(ParsedTypeSpec::Named("void".to_string())))
+            } else if known_type_names.iter().any(|t| t == ident) {
+                i += 1;
+                ParsedTypeSpec::Named(ident.to_string())
             } else {
                 return None;
             }
@@ -250,14 +264,14 @@ pub fn try_parse_type_slice(
         _ => return None,
     };
 
-    let mut spec = ParsedTypeSpec::Named(base_name);
+    let mut spec = base_spec;
     while i < end {
         match tokens.kinds[i] {
             TokKind::Star => {
                 spec = ParsedTypeSpec::Ptr(Box::new(spec));
                 i += 1;
             }
-            TokKind::KwConst => {
+            TokKind::KwConst | TokKind::KwVolatile => {
                 i += 1;
             }
             _ => return None,
@@ -802,6 +816,8 @@ pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
     if base_is_non_decimal && bits > i64::MAX as u64 {
         is_unsigned = true;
         is_long = true;
+    } else if base_is_non_decimal && !is_long && bits > i32::MAX as u64 && bits <= u32::MAX as u64 {
+        is_unsigned = true;
     }
     if bits > u32::MAX as u64 {
         is_long = true;

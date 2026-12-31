@@ -54,6 +54,11 @@ pub fn emit_aarch64_elf_parallel<B: ComputeBackend>(
     for ext in &module.externs {
         obj.externs.push(ext.name.clone());
     }
+    obj.data_objects = module.data_objects.clone();
+    if !emit_freestanding_start {
+        obj.init_array_funcs = module.init_array_funcs.clone();
+    }
+    obj.embedded_fatbin = module.embedded_fatbin.clone();
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
     for s in &module.rodata_strings {
@@ -698,6 +703,27 @@ fn emit_aarch64_inst(
             });
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
+        MirOp::SymbolAddr => {
+            let sym_name = &func.call_symbols[inst.src0 as usize];
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            let adrp_off = code.len() as u64;
+            push_u32(code, 0x9000_0000 | (rd as u32));
+            relocs.push(TextReloc {
+                offset: adrp_off,
+                r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                target: RelocTarget::Symbol(sym_name.clone()),
+                addend: 0,
+            });
+            let add_off = code.len() as u64;
+            push_u32(code, 0x9100_0000 | ((rd as u32) << 5) | (rd as u32));
+            relocs.push(TextReloc {
+                offset: add_off,
+                r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                target: RelocTarget::Symbol(sym_name.clone()),
+                addend: 0,
+            });
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::Param => match param_locs[inst.src0 as usize] {
             AArch64ParamLoc::Fpr(abi_reg) => {
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
@@ -1168,9 +1194,9 @@ fn emit_aarch64_inst(
             }
             push_u32(code, 0xD65F_03C0); // ret
         }
-        MirOp::GpuReadReg => {
+        MirOp::GpuReadReg | MirOp::SharedAddr | MirOp::ConstVarAddr => {
             return Err(
-                "GPU special register intrinsic encountered in AArch64 host codegen".to_string(),
+                "GPU special register / memory-space intrinsic encountered in AArch64 host codegen".to_string(),
             );
         }
     }

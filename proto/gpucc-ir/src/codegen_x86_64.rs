@@ -67,6 +67,11 @@ pub fn emit_x86_64_elf_parallel<B: ComputeBackend>(
     for ext in &module.externs {
         obj.externs.push(ext.name.clone());
     }
+    obj.data_objects = module.data_objects.clone();
+    if !emit_freestanding_start {
+        obj.init_array_funcs = module.init_array_funcs.clone();
+    }
+    obj.embedded_fatbin = module.embedded_fatbin.clone();
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
     for s in &module.rodata_strings {
@@ -505,6 +510,22 @@ fn emit_x86_64_inst(
             });
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
+        MirOp::SymbolAddr => {
+            let sym_name = &func.call_symbols[inst.src0 as usize];
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            let rex = 0x48 | (((rd >> 3) & 1) << 2);
+            let modrm = ((rd & 7) << 3) | 0b101;
+            code.extend_from_slice(&[rex, 0x8D, modrm]);
+            let disp_off = code.len() as u64;
+            code.extend_from_slice(&0i32.to_le_bytes());
+            relocs.push(TextReloc {
+                offset: disp_off,
+                r_type: R_X86_64_PC32,
+                target: RelocTarget::Symbol(sym_name.clone()),
+                addend: -4,
+            });
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::Param => match param_locs[inst.src0 as usize] {
             X86ParamLoc::Xmm(reg) => {
                 let fd = x86_dst_fpr(frame, inst.dst, XMM_SCRATCH0);
@@ -935,7 +956,7 @@ fn emit_x86_64_inst(
             code.push(0x5D);
             code.push(0xC3);
         }
-        MirOp::GpuReadReg => {
+        MirOp::GpuReadReg | MirOp::SharedAddr | MirOp::ConstVarAddr => {
             return Err("GPU intrinsic encountered in x86_64 host codegen".to_string());
         }
     }

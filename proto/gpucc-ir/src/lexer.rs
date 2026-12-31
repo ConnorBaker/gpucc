@@ -219,10 +219,14 @@ pub enum TokKind {
     KwStatic,
     KwConst,
 
-    // CUDA execution space qualifiers
+    // CUDA execution space & memory space qualifiers + inline asm
     KwGlobal,
     KwDevice,
     KwHost,
+    KwShared,
+    KwConstant,
+    KwAsm,
+    KwVolatile,
 
     // Delimiters
     LParen,
@@ -233,6 +237,8 @@ pub enum TokKind {
     RBracket,
 
     // Operators & Punctuation
+    CudaLll,
+    CudaGgg,
     Plus,
     Minus,
     Star,
@@ -476,7 +482,22 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             continue;
         }
 
-        // Multi-character operators
+        // Multi-character operators (3-char CUDA `<<<` / `>>>` before 2-char `<<` / `>>`)
+        if let (Some(n1), Some(n2)) = (next, next2)
+            && states.get(i + 1) == Some(&LexState::NormalCode)
+            && states.get(i + 2) == Some(&LexState::NormalCode)
+        {
+            if b == b'<' && n1 == b'<' && n2 == b'<' {
+                table.push(TokKind::CudaLll, i, 3, TOK_FLAG_OPERATOR);
+                i += 3;
+                continue;
+            }
+            if b == b'>' && n1 == b'>' && n2 == b'>' {
+                table.push(TokKind::CudaGgg, i, 3, TOK_FLAG_OPERATOR);
+                i += 3;
+                continue;
+            }
+        }
         if let Some(n1) = next {
             if states.get(i + 1) == Some(&LexState::NormalCode) {
                 let two = match (b, n1) {
@@ -548,7 +569,7 @@ fn classify_ident_or_keyword(word: &str) -> (TokKind, u16) {
         "void" => (TokKind::KwVoid, TOK_FLAG_KEYWORD),
         "int" | "int32_t" => (TokKind::KwInt, TOK_FLAG_KEYWORD),
         "long" | "int64_t" | "ssize_t" => (TokKind::KwLong, TOK_FLAG_KEYWORD),
-        "unsigned" | "uint64_t" | "size_t" => (TokKind::KwUnsigned, TOK_FLAG_KEYWORD),
+        "unsigned" | "uint32_t" | "uint64_t" | "size_t" => (TokKind::KwUnsigned, TOK_FLAG_KEYWORD),
         "float" => (TokKind::KwFloat, TOK_FLAG_KEYWORD),
         "char" => (TokKind::KwChar, TOK_FLAG_KEYWORD),
         "struct" => (TokKind::KwStruct, TOK_FLAG_KEYWORD),
@@ -566,6 +587,10 @@ fn classify_ident_or_keyword(word: &str) -> (TokKind, u16) {
         "__global__" => (TokKind::KwGlobal, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "__device__" => (TokKind::KwDevice, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "__host__" => (TokKind::KwHost, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
+        "__shared__" => (TokKind::KwShared, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
+        "__constant__" => (TokKind::KwConstant, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
+        "asm" | "__asm" | "__asm__" => (TokKind::KwAsm, TOK_FLAG_KEYWORD),
+        "volatile" | "__volatile" | "__volatile__" => (TokKind::KwVolatile, TOK_FLAG_KEYWORD),
         _ => (TokKind::Ident, 0),
     }
 }

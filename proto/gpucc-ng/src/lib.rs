@@ -19,12 +19,16 @@ use std::process::Command;
 use std::time::Instant;
 
 use gpucc_driver::{
-    ContentDigest128, ContentHashedVfs, FatbinImage, FatbinPackOptions, GencodeSpec, HostElfArch,
-    ParsedCommand, TargetArch as CliTargetArch, derive_depfile_output_path, format_depfile,
-    pack_fatbin_elf_object,
+    ContentDigest128, ContentHashedVfs, FatbinImage, FatbinImageKind, FatbinPackOptions,
+    GencodeSpec, HostElfArch, ParsedCommand, TargetArch as CliTargetArch, build_fatbin_container,
+    derive_depfile_output_path, device_link_rdc_elf_objects, format_depfile,
+    link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
 };
 use gpucc_ir::algebra::ParallelCpuBackend;
-use gpucc_ir::codegen_ptx::emit_ptx_module_with_arch;
+use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
+use gpucc_ir::cuda_abi::{
+    CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id, emit_cuda_host_elf,
+};
 use gpucc_ir::{EmitOptions, TargetArch as IrTargetArch, compile_pipeline, emit_target_artifact_with_backend};
 use gpucc_ld::{IcfMode, LinkStats, LinkerConfig, MappedInput, SealedMemfd, link_mapped_inputs};
 use gpucc_vk::device::VulkanInstance;
@@ -87,6 +91,54 @@ fn effective_gencode_specs(parsed: &ParsedCommand) -> Vec<GencodeSpec> {
         emit_cubin: true,
         emit_ptx: true,
     }]
+}
+
+const NIX_NVLINK_FALLBACK: &str =
+    "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/nvlink";
+
+/// Resolve NVIDIA `nvlink` adjacent to `ptxas_bin`, on `PATH`, or at the cached Nix store fallback.
+pub fn resolve_nvlink_bin(ptxas_bin: Option<&Path>) -> Option<PathBuf> {
+    if let Some(ptxas) = ptxas_bin
+        && let Some(dir) = ptxas.parent()
+    {
+        let sibling = dir.join("nvlink");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    if Command::new("nvlink")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+    {
+        return Some(PathBuf::from("nvlink"));
+    }
+    let fb = PathBuf::from(NIX_NVLINK_FALLBACK);
+    fb.is_file().then_some(fb)
+}
+
+/// Device-link multiple `-c -fgpu-rdc` `.o` files via `nvlink` into a `dlink.o` ELF64 object
+/// ready to be linked with `gcc` / `ld` against `libcudart.so`.
+pub fn device_link_rdc_object_files(
+    nvlink_bin: &Path,
+    sm_arch: &str,
+    sm_number: u32,
+    host_arch: HostElfArch,
+    obj_paths: &[PathBuf],
+    dlink_out: &Path,
+) -> Result<(), String> {
+    let mut owned = Vec::with_capacity(obj_paths.len());
+    for p in obj_paths {
+        owned.push(
+            fs::read(p).map_err(|e| format!("failed reading RDC object `{}`: {e}", p.display()))?,
+        );
+    }
+    let refs: Vec<&[u8]> = owned.iter().map(|v| v.as_slice()).collect();
+    let dlink_bytes =
+        device_link_rdc_elf_objects(nvlink_bin, sm_arch, sm_number, host_arch, &refs, true)?;
+    fs::write(dlink_out, dlink_bytes)
+        .map_err(|e| format!("failed writing RDC device-link object `{}`: {e}", dlink_out.display()))
 }
 
 fn try_assemble_ptx_with_ptxas(
@@ -293,7 +345,7 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
                 freestanding: parsed.freestanding,
                 gpu_arch: gencodes[0].real_code.clone(),
             };
-            let out_bytes = if pipe.split.host.funcs.is_empty() && !pipe.split.device.funcs.is_empty() {
+            let out_bytes = if !pipe.split.device.funcs.is_empty() {
                 let imgs = build_fatbin_images_for_device_mir(
                     &pipe.split.device,
                     &gencodes,
@@ -301,15 +353,39 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
                     parsed.gpu_rdc,
                 )?;
                 fatbin_images.extend(imgs.clone());
-                pack_fatbin_elf_object(
-                    &imgs,
-                    &FatbinPackOptions {
-                        host_arch: host_elf_arch,
+                let has_global_kernel = pipe
+                    .split
+                    .device
+                    .funcs
+                    .iter()
+                    .any(|f| f.exec_space == gpucc_ir::hir::ExecSpace::GlobalKernel);
+                if pipe.split.host.funcs.is_empty()
+                    && pipe.hir.constant_vars.is_empty()
+                    && (parsed.freestanding || !has_global_kernel)
+                {
+                    pack_fatbin_elf_object(
+                        &imgs,
+                        &FatbinPackOptions {
+                            host_arch: host_elf_arch,
+                            rdc: parsed.gpu_rdc,
+                            ..FatbinPackOptions::default()
+                        },
+                    )
+                    .map_err(|e| format!("fatbin packaging error: {e}"))?
+                } else {
+                    // Single-source `.cu -c`: emit unified `.o` embedding host functions, CUDA host launch stubs,
+                    // `.init_array` (or `-fgpu-rdc` registration callback), and `.nv_fatbin` / `__nv_relfatbin`!
+                    let fb_bytes = build_fatbin_container(&imgs, true)
+                        .map_err(|e| format!("fatbin container error: {e}"))?;
+                    let cuda_cfg = CudaAbiConfig {
+                        fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                        module_id: deterministic_cuda_module_id(name),
                         rdc: parsed.gpu_rdc,
-                        ..FatbinPackOptions::default()
-                    },
-                )
-                .map_err(|e| format!("fatbin packaging error: {e}"))?
+                        embedded_fatbin_bytes: Some(fb_bytes),
+                        global_embedded_wrapper: false,
+                    };
+                    emit_cuda_host_elf(&pipe, ir_arch, &cuda_cfg, parsed.freestanding, &backend)?
+                }
             } else {
                 emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &backend)?
             };
@@ -360,8 +436,28 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
                             freestanding: want_freestanding && has_main,
                             gpu_arch: gencodes_cl[0].real_code.clone(),
                         };
-                        let host_obj = if !pipe.split.host.funcs.is_empty() {
-                            emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &local_be)?
+                        let has_global_kernel = pipe
+                            .split
+                            .device
+                            .funcs
+                            .iter()
+                            .any(|f| f.exec_space == gpucc_ir::hir::ExecSpace::GlobalKernel);
+                        let host_obj = if !pipe.split.host.funcs.is_empty()
+                            || !pipe.hir.constant_vars.is_empty()
+                            || (!want_freestanding && has_global_kernel)
+                        {
+                            if !want_freestanding && !pipe.split.device.funcs.is_empty() {
+                                let cuda_cfg = CudaAbiConfig {
+                                    fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                                    module_id: deterministic_cuda_module_id(name),
+                                    rdc: false,
+                                    embedded_fatbin_bytes: None,
+                                    global_embedded_wrapper: false,
+                                };
+                                emit_cuda_host_elf(&pipe, ir_arch, &cuda_cfg, false, &local_be)?
+                            } else {
+                                emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &local_be)?
+                            }
                         } else {
                             Vec::new()
                         };
@@ -390,13 +486,45 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
         fatbin_images.extend(dev_imgs);
     }
 
+    // When `-fgpu-rdc` is active across TUs and `nvlink` is available, link per-TU `ptxas -c`
+    // relocatable cubins into unified executable device cubins via `nvlink -arch=<sm_XX>`!
+    let mut final_fatbin_rdc = parsed.gpu_rdc;
+    if parsed.gpu_rdc
+        && !fatbin_images.is_empty()
+        && let Some(nvlink) = resolve_nvlink_bin(opts.ptxas_bin.as_deref())
+    {
+        let mut linked_images: Vec<FatbinImage> = Vec::new();
+        for spec in &gencodes {
+            let rdc_cubins: Vec<Vec<u8>> = fatbin_images
+                .iter()
+                .filter(|img| img.kind == FatbinImageKind::ElfCubin && img.sm_arch == spec.sm_number)
+                .map(|img| img.payload.clone())
+                .collect();
+            if !rdc_cubins.is_empty() {
+                let linked_cubin =
+                    link_rdc_cubins_with_nvlink(&nvlink, &spec.real_code, &rdc_cubins, true)?;
+                linked_images.push(FatbinImage::cubin(spec.sm_number, linked_cubin));
+            }
+            for ptx_img in fatbin_images
+                .iter()
+                .filter(|img| img.kind == FatbinImageKind::Ptx && img.sm_arch == spec.sm_number)
+            {
+                linked_images.push(ptx_img.clone());
+            }
+        }
+        if !linked_images.is_empty() {
+            fatbin_images = linked_images;
+            final_fatbin_rdc = false;
+        }
+    }
+
     let fatbin_images_packed = fatbin_images.len();
     if !fatbin_images.is_empty() {
         let fatbin_obj = pack_fatbin_elf_object(
             &fatbin_images,
             &FatbinPackOptions {
                 host_arch: host_elf_arch,
-                rdc: parsed.gpu_rdc,
+                rdc: final_fatbin_rdc,
                 global_wrapper_symbol: Some("__gpucc_fatbin_wrapper".to_string()),
                 scrub_nix_store_paths: true,
                 ..FatbinPackOptions::default()
@@ -505,7 +633,8 @@ fn build_fatbin_images_for_device_mir(
             imgs.push(FatbinImage::cubin(spec.sm_number, cubin));
         }
         if spec.emit_ptx || ptxas_bin.is_none() {
-            imgs.push(FatbinImage::ptx(spec.sm_number, 8, 0, ptx_bytes));
+            let (_, ptx_major, ptx_minor) = ptx_version_for_arch(&spec.real_code);
+            imgs.push(FatbinImage::ptx(spec.sm_number, ptx_major, ptx_minor, ptx_bytes));
         }
     }
     Ok(imgs)

@@ -16,6 +16,10 @@
 //!     2.41+ `dlopen` compatibility).
 
 use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::vfs_hash::hash128_domain;
 
@@ -54,22 +58,32 @@ pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
 
 pub const R_X86_64_64: u32 = 1;
+pub const R_X86_64_PC32: u32 = 2;
+pub const R_X86_64_PLT32: u32 = 4;
 pub const R_AARCH64_ABS64: u32 = 257;
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
+pub const R_AARCH64_CALL26: u32 = 283;
 
 const SHT_NULL: u32 = 0;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+pub const SHT_NOBITS: u32 = 8;
+pub const SHT_INIT_ARRAY: u32 = 14;
 
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
+pub const SHF_EXECINSTR: u64 = 0x4;
 const SHF_INFO_LINK: u64 = 0x40;
 pub const SHF_GNU_RETAIN: u64 = 0x0020_0000;
 
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
+const STT_NOTYPE: u8 = 0;
 const STT_OBJECT: u8 = 1;
+const STT_FUNC: u8 = 2;
 const STT_SECTION: u8 = 3;
 
 /// 16-byte Outer NVIDIA Fatbin Header emitted at 8-byte alignment into `.nv_fatbin`
@@ -957,4 +971,929 @@ pub fn pack_fatbin_elf_object(
     out[62..64].copy_from_slice(&shstr_shndx.to_le_bytes());
 
     Ok(out)
+}
+
+// ============================================================
+// `-fgpu-rdc` `nvlink` Device-Link Orchestration & `.init_array` Packager
+// ============================================================
+static NVLINK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Extracted `-fgpu-rdc` device metadata from an ELF64 `ET_REL` `.o` object.
+#[derive(Debug, Clone)]
+pub struct ExtractedRdcObject {
+    pub entries: Vec<ParsedFatbinEntry>,
+    pub module_id: Option<String>,
+    pub register_callbacks: Vec<String>,
+}
+
+/// Extract `__nv_relfatbin` entries, optional `__nv_module_id`, and any exported
+/// `__gpucc_register_rdc_*` kernel-registration callback symbols from an ELF64 `.o` file.
+pub fn extract_rdc_info_from_elf_object(
+    elf: &[u8],
+) -> Result<Option<ExtractedRdcObject>, String> {
+    if elf.len() < 64 || elf[0..4] != ELFMAG {
+        return Err("input is not a valid 64-bit ELF object".to_string());
+    }
+    let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+    let e_shentsize = u16::from_le_bytes([elf[58], elf[59]]) as usize;
+    let e_shnum = u16::from_le_bytes([elf[60], elf[61]]) as usize;
+    let e_shstrndx = u16::from_le_bytes([elf[62], elf[63]]) as usize;
+    if e_shnum == 0 || e_shentsize < 64 || e_shstrndx >= e_shnum {
+        return Ok(None);
+    }
+    let sh_end = e_shoff
+        .checked_add(e_shnum.saturating_mul(e_shentsize))
+        .ok_or_else(|| "ELF section header table overflow".to_string())?;
+    if sh_end > elf.len() {
+        return Err("truncated ELF section header table".to_string());
+    }
+
+    let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
+    let shstr_off =
+        u64::from_le_bytes(elf[shstr_hdr + 24..shstr_hdr + 32].try_into().unwrap()) as usize;
+    let shstr_sz =
+        u64::from_le_bytes(elf[shstr_hdr + 32..shstr_hdr + 40].try_into().unwrap()) as usize;
+    if shstr_off.saturating_add(shstr_sz) > elf.len() {
+        return Err("truncated ELF .shstrtab".to_string());
+    }
+    let shstr = &elf[shstr_off..shstr_off + shstr_sz];
+
+    let mut relfatbin_slice: Option<&[u8]> = None;
+    let mut mod_id_slice: Option<&[u8]> = None;
+    let mut symtab_info: Option<(usize, usize, usize)> = None; // (off, sz, strtab_shndx)
+
+    for idx in 0..e_shnum {
+        let sh = e_shoff + idx * e_shentsize;
+        let sh_name = u32::from_le_bytes(elf[sh..sh + 4].try_into().unwrap()) as usize;
+        let sh_type = u32::from_le_bytes(elf[sh + 4..sh + 8].try_into().unwrap());
+        let sh_offset =
+            u64::from_le_bytes(elf[sh + 24..sh + 32].try_into().unwrap()) as usize;
+        let sh_size =
+            u64::from_le_bytes(elf[sh + 32..sh + 40].try_into().unwrap()) as usize;
+        let sh_link = u32::from_le_bytes(elf[sh + 40..sh + 44].try_into().unwrap()) as usize;
+
+        if sh_type == SHT_SYMTAB {
+            symtab_info = Some((sh_offset, sh_size, sh_link));
+        }
+        if sh_name >= shstr.len() {
+            continue;
+        }
+        let nul = shstr[sh_name..]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(shstr.len() - sh_name);
+        let sec_name = std::str::from_utf8(&shstr[sh_name..sh_name + nul]).unwrap_or("");
+        match sec_name {
+            "__nv_relfatbin" => {
+                if sh_offset.saturating_add(sh_size) <= elf.len() {
+                    relfatbin_slice = Some(&elf[sh_offset..sh_offset + sh_size]);
+                }
+            }
+            "__nv_module_id" => {
+                if sh_offset.saturating_add(sh_size) <= elf.len() {
+                    mod_id_slice = Some(&elf[sh_offset..sh_offset + sh_size]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(raw_relfatbin) = relfatbin_slice else {
+        return Ok(None);
+    };
+    let entries = parse_fatbin_container(raw_relfatbin)
+        .map_err(|e| format!("invalid `__nv_relfatbin` container: {e}"))?;
+
+    let module_id = mod_id_slice.map(|s| {
+        let end = s.iter().position(|&b| b == 0).unwrap_or(s.len());
+        String::from_utf8_lossy(&s[..end]).into_owned()
+    });
+
+    let mut register_callbacks = Vec::new();
+    if let Some((sym_off, sym_sz, str_shndx)) = symtab_info
+        && str_shndx < e_shnum
+        && sym_off.saturating_add(sym_sz) <= elf.len()
+    {
+        let str_hdr = e_shoff + str_shndx * e_shentsize;
+        let str_off =
+            u64::from_le_bytes(elf[str_hdr + 24..str_hdr + 32].try_into().unwrap()) as usize;
+        let str_sz =
+            u64::from_le_bytes(elf[str_hdr + 32..str_hdr + 40].try_into().unwrap()) as usize;
+        if str_off.saturating_add(str_sz) <= elf.len() {
+            let strtab = &elf[str_off..str_off + str_sz];
+            let syms = &elf[sym_off..sym_off + sym_sz];
+            let mut off = 0usize;
+            while off + 24 <= syms.len() {
+                let st_name = u32::from_le_bytes(syms[off..off + 4].try_into().unwrap()) as usize;
+                let st_info = syms[off + 4];
+                let st_shndx = u16::from_le_bytes([syms[off + 6], syms[off + 7]]);
+                let bind = st_info >> 4;
+                let stype = st_info & 0x0f;
+                if bind == STB_GLOBAL && stype == STT_FUNC && st_shndx != 0 && st_name < strtab.len() {
+                    let nul = strtab[st_name..]
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(strtab.len() - st_name);
+                    if let Ok(sname) = std::str::from_utf8(&strtab[st_name..st_name + nul])
+                        && sname.starts_with("__gpucc_register_rdc_")
+                    {
+                        register_callbacks.push(sname.to_string());
+                    }
+                }
+                off += 24;
+            }
+        }
+    }
+
+    Ok(Some(ExtractedRdcObject {
+        entries,
+        module_id,
+        register_callbacks,
+    }))
+}
+
+/// Link multiple `ptxas -c` relocatable device cubins into a single executable device cubin
+/// via NVIDIA `nvlink -arch=<sm_arch>`.
+pub fn link_rdc_cubins_with_nvlink(
+    nvlink_bin: &Path,
+    sm_arch: &str,
+    rdc_cubins: &[Vec<u8>],
+    scrub_nix_paths: bool,
+) -> Result<Vec<u8>, String> {
+    if rdc_cubins.is_empty() {
+        return Err("no RDC cubins provided to `nvlink`".to_string());
+    }
+    let pid = std::process::id();
+    let seq = NVLINK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir();
+
+    let mut in_paths = Vec::with_capacity(rdc_cubins.len());
+    for (idx, cubin) in rdc_cubins.iter().enumerate() {
+        let p = tmp_dir.join(format!("gpucc_nvlink_in_{pid}_{seq}_{sm_arch}_{idx}.cubin"));
+        if let Err(e) = fs::write(&p, cubin) {
+            for prev in &in_paths {
+                let _ = fs::remove_file(prev);
+            }
+            return Err(format!("failed writing temporary RDC cubin `{}`: {e}", p.display()));
+        }
+        in_paths.push(p);
+    }
+    let out_path = tmp_dir.join(format!("gpucc_nvlink_out_{pid}_{seq}_{sm_arch}.cubin"));
+
+    let mut cmd = Command::new(nvlink_bin);
+    cmd.arg(format!("-arch={sm_arch}"));
+    for inp in &in_paths {
+        cmd.arg(inp);
+    }
+    cmd.arg("-o").arg(&out_path);
+
+    let output = cmd.output();
+    for inp in &in_paths {
+        let _ = fs::remove_file(inp);
+    }
+
+    let output = match output {
+        Ok(o) => o,
+        Err(e) => {
+            let _ = fs::remove_file(&out_path);
+            return Err(format!("failed invoking nvlink `{}`: {e}", nvlink_bin.display()));
+        }
+    };
+    if !output.status.success() {
+        let _ = fs::remove_file(&out_path);
+        return Err(format!(
+            "nvlink `{}` failed for `-arch={sm_arch}`:\n{}",
+            nvlink_bin.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let mut linked = fs::read(&out_path)
+        .map_err(|e| format!("failed reading nvlink output `{}`: {e}", out_path.display()))?;
+    let _ = fs::remove_file(&out_path);
+    if scrub_nix_paths {
+        scrub_nix_store_hashes(&mut linked);
+    }
+    Ok(linked)
+}
+
+/// Package one or more linked device images into an ELF64 `ET_REL` `.o` (`EM_AARCH64` or `EM_X86_64`)
+/// WITH a synthesized `.init_array` constructor `__cuda_dlink_ctor` + `atexit` destructor
+/// `__cuda_dlink_dtor` calling `__cudaRegisterFatBinary`, invoking every per-TU
+/// `__gpucc_register_rdc_*` callback in `register_callbacks`, and calling `__cudaRegisterFatBinaryEnd`.
+pub fn pack_fatbin_elf_with_init_array(
+    images: &[FatbinImage],
+    host_arch: HostElfArch,
+    register_callbacks: &[String],
+    global_wrapper_symbol: Option<&str>,
+    scrub_nix_paths: bool,
+) -> Result<Vec<u8>, FatbinError> {
+    let fatbin_bytes = build_fatbin_container(images, scrub_nix_paths)?;
+    let wrapper_bytes = CudaFatBinaryWrapper::new().to_le_bytes();
+
+    let (dtor_code, dtor_relocs, ctor_code, ctor_relocs) =
+        encode_dlink_ctor_dtor_code(host_arch, register_callbacks);
+
+    // Sections:
+    // [0] NULL
+    // [1] .text.__cuda_dlink_dtor
+    // [2] .text.__cuda_dlink_ctor
+    // [3] .bss (8-byte `__cuda_dlink_handle`)
+    // [4] .init_array (8-byte pointer -> `__cuda_dlink_ctor`)
+    // [5] .nv_fatbin
+    // [6] .nvFatBinSegment
+    // [7] .note.GNU-stack
+    // [8] .symtab
+    // [9] .strtab
+    // [10] .rela.text.__cuda_dlink_dtor
+    // [11] .rela.text.__cuda_dlink_ctor
+    // [12] .rela.init_array
+    // [13] .rela.nvFatBinSegment
+    // [14] .shstrtab
+    let mut shstrtab = StrtabBuilder::new();
+    let sh_dtor = shstrtab.push(".text.__cuda_dlink_dtor");
+    let sh_ctor = shstrtab.push(".text.__cuda_dlink_ctor");
+    let sh_bss = shstrtab.push(".bss");
+    let sh_init_array = shstrtab.push(".init_array");
+    let sh_fatbin = shstrtab.push(".nv_fatbin");
+    let sh_seg = shstrtab.push(".nvFatBinSegment");
+    let sh_gnustack = shstrtab.push(".note.GNU-stack");
+    let sh_symtab = shstrtab.push(".symtab");
+    let sh_strtab = shstrtab.push(".strtab");
+    let sh_rela_dtor = shstrtab.push(".rela.text.__cuda_dlink_dtor");
+    let sh_rela_ctor = shstrtab.push(".rela.text.__cuda_dlink_ctor");
+    let sh_rela_init = shstrtab.push(".rela.init_array");
+    let sh_rela_seg = shstrtab.push(".rela.nvFatBinSegment");
+    let sh_shstrtab = shstrtab.push(".shstrtab");
+
+    let mut strtab = StrtabBuilder::new();
+    let mut symtab_bytes = Vec::new();
+
+    // Local symbols (`0..num_local_syms`):
+    // 0: NULL
+    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, 0, 0, 0, 0);
+    // 1: section `.nv_fatbin` (#5)
+    let sym_fatbin_sec: u32 = 1;
+    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, STT_SECTION, 5, 0, 0);
+    // 2: `__cuda_dlink_dtor` in #1
+    let sym_dtor: u32 = 2;
+    let st_dtor = strtab.push("__cuda_dlink_dtor");
+    push_elf64_sym(
+        &mut symtab_bytes,
+        st_dtor,
+        STB_LOCAL,
+        STT_FUNC,
+        1,
+        0,
+        dtor_code.len() as u64,
+    );
+    // 3: `__cuda_dlink_ctor` in #2
+    let sym_ctor: u32 = 3;
+    let st_ctor = strtab.push("__cuda_dlink_ctor");
+    push_elf64_sym(
+        &mut symtab_bytes,
+        st_ctor,
+        STB_LOCAL,
+        STT_FUNC,
+        2,
+        0,
+        ctor_code.len() as u64,
+    );
+    // 4: `__cuda_dlink_handle` in `.bss` (#3)
+    let sym_handle: u32 = 4;
+    let st_handle = strtab.push("__cuda_dlink_handle");
+    push_elf64_sym(&mut symtab_bytes, st_handle, STB_LOCAL, STT_OBJECT, 3, 0, 8);
+    // 5: `__fatbinwrap` in `.nvFatBinSegment` (#6)
+    let sym_wrap: u32 = 5;
+    let st_wrap = strtab.push("__fatbinwrap");
+    push_elf64_sym(&mut symtab_bytes, st_wrap, STB_LOCAL, STT_OBJECT, 6, 0, 24);
+    let num_local_syms: u32 = 6;
+
+    // Global symbols:
+    let mut next_sym: u32 = num_local_syms;
+    if let Some(gsym) = global_wrapper_symbol {
+        let st_g = strtab.push(gsym);
+        push_elf64_sym(&mut symtab_bytes, st_g, STB_GLOBAL, STT_OBJECT, 6, 0, 24);
+        next_sym += 1;
+    }
+
+    let sym_reg_fatbin = next_sym;
+    let st_reg = strtab.push("__cudaRegisterFatBinary");
+    push_elf64_sym(&mut symtab_bytes, st_reg, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
+    next_sym += 1;
+
+    let sym_reg_end = next_sym;
+    let st_reg_end = strtab.push("__cudaRegisterFatBinaryEnd");
+    push_elf64_sym(&mut symtab_bytes, st_reg_end, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
+    next_sym += 1;
+
+    let sym_unreg = next_sym;
+    let st_unreg = strtab.push("__cudaUnregisterFatBinary");
+    push_elf64_sym(&mut symtab_bytes, st_unreg, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
+    next_sym += 1;
+
+    let sym_atexit = next_sym;
+    let st_atexit = strtab.push("atexit");
+    push_elf64_sym(&mut symtab_bytes, st_atexit, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
+    next_sym += 1;
+
+    let mut cb_sym_ids = Vec::with_capacity(register_callbacks.len());
+    for cb in register_callbacks {
+        let st_cb = strtab.push(cb);
+        push_elf64_sym(&mut symtab_bytes, st_cb, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
+        cb_sym_ids.push(next_sym);
+        next_sym += 1;
+    }
+
+    let resolve_target = |t: DlinkSymTarget| -> u32 {
+        match t {
+            DlinkSymTarget::Handle => sym_handle,
+            DlinkSymTarget::Wrap => sym_wrap,
+            DlinkSymTarget::Dtor => sym_dtor,
+            DlinkSymTarget::RegFatbin => sym_reg_fatbin,
+            DlinkSymTarget::RegFatbinEnd => sym_reg_end,
+            DlinkSymTarget::UnregFatbin => sym_unreg,
+            DlinkSymTarget::Atexit => sym_atexit,
+            DlinkSymTarget::Callback(i) => cb_sym_ids[i],
+        }
+    };
+
+    let build_rela_sec = |rels: &[DlinkReloc]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(rels.len() * 24);
+        for r in rels {
+            let sidx = resolve_target(r.target) as u64;
+            let r_info = (sidx << 32) | (r.r_type as u64);
+            b.extend_from_slice(&r.offset.to_le_bytes());
+            b.extend_from_slice(&r_info.to_le_bytes());
+            b.extend_from_slice(&r.addend.to_le_bytes());
+        }
+        b
+    };
+
+    let rela_dtor_bytes = build_rela_sec(&dtor_relocs);
+    let rela_ctor_bytes = build_rela_sec(&ctor_relocs);
+
+    let abs64 = host_arch.abs64_reloc_type() as u64;
+    let mut rela_init_bytes = Vec::with_capacity(24);
+    rela_init_bytes.extend_from_slice(&0u64.to_le_bytes());
+    rela_init_bytes.extend_from_slice(&(((sym_ctor as u64) << 32) | abs64).to_le_bytes());
+    rela_init_bytes.extend_from_slice(&0i64.to_le_bytes());
+
+    let mut rela_seg_bytes = Vec::with_capacity(24);
+    rela_seg_bytes.extend_from_slice(&8u64.to_le_bytes());
+    rela_seg_bytes.extend_from_slice(&(((sym_fatbin_sec as u64) << 32) | abs64).to_le_bytes());
+    rela_seg_bytes.extend_from_slice(&0i64.to_le_bytes());
+
+    let mut out = vec![0u8; 64];
+
+    let off_dtor = align_vec(&mut out, 16);
+    out.extend_from_slice(&dtor_code);
+
+    let off_ctor = align_vec(&mut out, 16);
+    out.extend_from_slice(&ctor_code);
+
+    let off_bss = align_vec(&mut out, 8);
+
+    let off_init_array = align_vec(&mut out, 8);
+    out.extend_from_slice(&0u64.to_le_bytes());
+
+    let off_fatbin = align_vec(&mut out, 8);
+    out.extend_from_slice(&fatbin_bytes);
+
+    let off_seg = align_vec(&mut out, 8);
+    out.extend_from_slice(&wrapper_bytes);
+
+    let off_gnustack = out.len() as u64;
+
+    let off_symtab = align_vec(&mut out, 8);
+    out.extend_from_slice(&symtab_bytes);
+
+    let off_strtab = out.len() as u64;
+    out.extend_from_slice(&strtab.buf);
+
+    let off_rela_dtor = align_vec(&mut out, 8);
+    out.extend_from_slice(&rela_dtor_bytes);
+
+    let off_rela_ctor = align_vec(&mut out, 8);
+    out.extend_from_slice(&rela_ctor_bytes);
+
+    let off_rela_init = align_vec(&mut out, 8);
+    out.extend_from_slice(&rela_init_bytes);
+
+    let off_rela_seg = align_vec(&mut out, 8);
+    out.extend_from_slice(&rela_seg_bytes);
+
+    let off_shstrtab = out.len() as u64;
+    out.extend_from_slice(&shstrtab.buf);
+
+    let off_shdrs = align_vec(&mut out, 8);
+    let total_sections: u16 = 15;
+    let shstr_shndx: u16 = 14;
+    let sym_shndx: u32 = 8;
+    let str_shndx: u32 = 9;
+
+    let mut shdrs = Vec::with_capacity((total_sections as usize) * 64);
+    push_elf64_shdr(&mut shdrs, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_dtor,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        0,
+        off_dtor,
+        dtor_code.len() as u64,
+        0,
+        0,
+        16,
+        0,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_ctor,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        0,
+        off_ctor,
+        ctor_code.len() as u64,
+        0,
+        0,
+        16,
+        0,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_bss,
+        SHT_NOBITS,
+        SHF_ALLOC | SHF_WRITE,
+        0,
+        off_bss,
+        8,
+        0,
+        0,
+        8,
+        0,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_init_array,
+        SHT_INIT_ARRAY,
+        SHF_ALLOC | SHF_WRITE,
+        0,
+        off_init_array,
+        8,
+        0,
+        0,
+        8,
+        8,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_fatbin,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_GNU_RETAIN,
+        0,
+        off_fatbin,
+        fatbin_bytes.len() as u64,
+        0,
+        0,
+        8,
+        0,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_seg,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN,
+        0,
+        off_seg,
+        wrapper_bytes.len() as u64,
+        0,
+        0,
+        8,
+        0,
+    );
+    push_elf64_shdr(&mut shdrs, sh_gnustack, SHT_PROGBITS, 0, 0, off_gnustack, 0, 0, 0, 1, 0);
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_symtab,
+        SHT_SYMTAB,
+        0,
+        0,
+        off_symtab,
+        symtab_bytes.len() as u64,
+        str_shndx,
+        num_local_syms,
+        8,
+        24,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_strtab,
+        SHT_STRTAB,
+        0,
+        0,
+        off_strtab,
+        strtab.buf.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_rela_dtor,
+        SHT_RELA,
+        SHF_INFO_LINK,
+        0,
+        off_rela_dtor,
+        rela_dtor_bytes.len() as u64,
+        sym_shndx,
+        1,
+        8,
+        24,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_rela_ctor,
+        SHT_RELA,
+        SHF_INFO_LINK,
+        0,
+        off_rela_ctor,
+        rela_ctor_bytes.len() as u64,
+        sym_shndx,
+        2,
+        8,
+        24,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_rela_init,
+        SHT_RELA,
+        SHF_INFO_LINK,
+        0,
+        off_rela_init,
+        rela_init_bytes.len() as u64,
+        sym_shndx,
+        4,
+        8,
+        24,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_rela_seg,
+        SHT_RELA,
+        SHF_INFO_LINK,
+        0,
+        off_rela_seg,
+        rela_seg_bytes.len() as u64,
+        sym_shndx,
+        6,
+        8,
+        24,
+    );
+    push_elf64_shdr(
+        &mut shdrs,
+        sh_shstrtab,
+        SHT_STRTAB,
+        0,
+        0,
+        off_shstrtab,
+        shstrtab.buf.len() as u64,
+        0,
+        0,
+        1,
+        0,
+    );
+
+    out.extend_from_slice(&shdrs);
+
+    out[0..4].copy_from_slice(&ELFMAG);
+    out[4] = ELFCLASS64;
+    out[5] = ELFDATA2LSB;
+    out[6] = EV_CURRENT;
+    out[7] = ELFOSABI_GNU;
+    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+    out[18..20].copy_from_slice(&host_arch.e_machine().to_le_bytes());
+    out[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+    out[40..48].copy_from_slice(&off_shdrs.to_le_bytes());
+    out[52..54].copy_from_slice(&64u16.to_le_bytes());
+    out[58..60].copy_from_slice(&64u16.to_le_bytes());
+    out[60..62].copy_from_slice(&total_sections.to_le_bytes());
+    out[62..64].copy_from_slice(&shstr_shndx.to_le_bytes());
+
+    Ok(out)
+}
+
+/// High-level `-fgpu-rdc` device linker (`nvcc -dlink` equivalent):
+/// 1. Extracts `ptxas -c` relocatable cubins from `__nv_relfatbin` across `rdc_elf_objects`,
+/// 2. Collects every per-TU `__gpucc_register_rdc_*` callback symbol,
+/// 3. Links all relocatable cubins into one executable device cubin via `nvlink -arch=<sm_arch>`,
+/// 4. Packages the linked cubin + `.init_array` runtime registration constructor into `dlink.o`.
+pub fn device_link_rdc_elf_objects(
+    nvlink_bin: &Path,
+    sm_arch: &str,
+    sm_number: u32,
+    host_arch: HostElfArch,
+    rdc_elf_objects: &[&[u8]],
+    scrub_nix_paths: bool,
+) -> Result<Vec<u8>, String> {
+    let mut cubins = Vec::new();
+    let mut callbacks = Vec::new();
+
+    for elf in rdc_elf_objects {
+        if let Some(info) = extract_rdc_info_from_elf_object(elf)? {
+            for ent in info.entries {
+                if ent.kind == FatbinImageKind::ElfCubin
+                    && (ent.header.sm_arch == sm_number || sm_number == 0)
+                {
+                    cubins.push(ent.payload);
+                }
+            }
+            for cb in info.register_callbacks {
+                if !callbacks.contains(&cb) {
+                    callbacks.push(cb);
+                }
+            }
+        }
+    }
+
+    if cubins.is_empty() {
+        return Err(format!(
+            "no `__nv_relfatbin` ELF cubins found for `sm_{sm_number}` across {} input object(s)",
+            rdc_elf_objects.len()
+        ));
+    }
+
+    let linked_cubin = link_rdc_cubins_with_nvlink(nvlink_bin, sm_arch, &cubins, scrub_nix_paths)?;
+    let images = [FatbinImage::cubin(sm_number, linked_cubin)];
+    pack_fatbin_elf_with_init_array(
+        &images,
+        host_arch,
+        &callbacks,
+        Some("__gpucc_rdc_fatbin_wrapper"),
+        scrub_nix_paths,
+    )
+    .map_err(|e| format!("failed packaging RDC device-linked fatbin object: {e}"))
+}
+
+#[derive(Copy, Clone)]
+enum DlinkSymTarget {
+    Handle,
+    Wrap,
+    Dtor,
+    RegFatbin,
+    RegFatbinEnd,
+    UnregFatbin,
+    Atexit,
+    Callback(usize),
+}
+
+struct DlinkReloc {
+    offset: u64,
+    r_type: u32,
+    target: DlinkSymTarget,
+    addend: i64,
+}
+
+fn encode_dlink_ctor_dtor_code(
+    host_arch: HostElfArch,
+    register_callbacks: &[String],
+) -> (Vec<u8>, Vec<DlinkReloc>, Vec<u8>, Vec<DlinkReloc>) {
+    match host_arch {
+        HostElfArch::AArch64 => {
+            let push_w = |buf: &mut Vec<u8>, w: u32| buf.extend_from_slice(&w.to_le_bytes());
+
+            // `__cuda_dlink_dtor`
+            let mut dtor = Vec::with_capacity(32);
+            let mut dtor_rel = Vec::new();
+            push_w(&mut dtor, 0xA9BF_7BFD); // stp x29, x30, [sp, #-16]!
+            push_w(&mut dtor, 0x9100_03FD); // mov x29, sp
+            dtor_rel.push(DlinkReloc {
+                offset: dtor.len() as u64,
+                r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                target: DlinkSymTarget::Handle,
+                addend: 0,
+            });
+            push_w(&mut dtor, 0x9000_0000); // adrp x0, __cuda_dlink_handle
+            dtor_rel.push(DlinkReloc {
+                offset: dtor.len() as u64,
+                r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                target: DlinkSymTarget::Handle,
+                addend: 0,
+            });
+            push_w(&mut dtor, 0x9100_0000); // add x0, x0, :lo12:__cuda_dlink_handle
+            push_w(&mut dtor, 0xF940_0000); // ldr x0, [x0]
+            dtor_rel.push(DlinkReloc {
+                offset: dtor.len() as u64,
+                r_type: R_AARCH64_CALL26,
+                target: DlinkSymTarget::UnregFatbin,
+                addend: 0,
+            });
+            push_w(&mut dtor, 0x9400_0000); // bl __cudaUnregisterFatBinary
+            push_w(&mut dtor, 0xA8C1_7BFD); // ldp x29, x30, [sp], #16
+            push_w(&mut dtor, 0xD65F_03C0); // ret
+
+            // `__cuda_dlink_ctor`
+            let mut ctor = Vec::with_capacity(80 + register_callbacks.len() * 8);
+            let mut ctor_rel = Vec::new();
+            push_w(&mut ctor, 0xA9BE_7BFD); // stp x29, x30, [sp, #-32]!
+            push_w(&mut ctor, 0x9100_03FD); // mov x29, sp
+            push_w(&mut ctor, 0xF900_0BF3); // str x19, [sp, #16]
+
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                target: DlinkSymTarget::Wrap,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9000_0000); // adrp x0, __fatbinwrap
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                target: DlinkSymTarget::Wrap,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9100_0000); // add x0, x0, :lo12:__fatbinwrap
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_CALL26,
+                target: DlinkSymTarget::RegFatbin,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9400_0000); // bl __cudaRegisterFatBinary
+            push_w(&mut ctor, 0xAA00_03F3); // mov x19, x0
+
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                target: DlinkSymTarget::Handle,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9000_0001); // adrp x1, __cuda_dlink_handle
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                target: DlinkSymTarget::Handle,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9100_0021); // add x1, x1, :lo12:__cuda_dlink_handle
+            push_w(&mut ctor, 0xF900_0033); // str x19, [x1]
+
+            for cb_i in 0..register_callbacks.len() {
+                push_w(&mut ctor, 0xAA13_03E0); // mov x0, x19
+                ctor_rel.push(DlinkReloc {
+                    offset: ctor.len() as u64,
+                    r_type: R_AARCH64_CALL26,
+                    target: DlinkSymTarget::Callback(cb_i),
+                    addend: 0,
+                });
+                push_w(&mut ctor, 0x9400_0000); // bl __gpucc_register_rdc_*
+            }
+
+            push_w(&mut ctor, 0xAA13_03E0); // mov x0, x19
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_CALL26,
+                target: DlinkSymTarget::RegFatbinEnd,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9400_0000); // bl __cudaRegisterFatBinaryEnd
+
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                target: DlinkSymTarget::Dtor,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9000_0000); // adrp x0, __cuda_dlink_dtor
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                target: DlinkSymTarget::Dtor,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9100_0000); // add x0, x0, :lo12:__cuda_dlink_dtor
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_AARCH64_CALL26,
+                target: DlinkSymTarget::Atexit,
+                addend: 0,
+            });
+            push_w(&mut ctor, 0x9400_0000); // bl atexit
+
+            push_w(&mut ctor, 0xF940_0BF3); // ldr x19, [sp, #16]
+            push_w(&mut ctor, 0xA8C2_7BFD); // ldp x29, x30, [sp], #32
+            push_w(&mut ctor, 0xD65F_03C0); // ret
+
+            (dtor, dtor_rel, ctor, ctor_rel)
+        }
+        HostElfArch::X86_64 => {
+            // `__cuda_dlink_dtor`
+            let mut dtor = Vec::with_capacity(24);
+            let mut dtor_rel = Vec::new();
+            dtor.push(0x55); // push rbp
+            dtor.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            dtor.extend_from_slice(&[0x48, 0x8B, 0x3D]); // mov rdi, [rip + disp32]
+            dtor_rel.push(DlinkReloc {
+                offset: dtor.len() as u64,
+                r_type: R_X86_64_PC32,
+                target: DlinkSymTarget::Handle,
+                addend: -4,
+            });
+            dtor.extend_from_slice(&0i32.to_le_bytes());
+            dtor.push(0xE8); // call __cudaUnregisterFatBinary
+            dtor_rel.push(DlinkReloc {
+                offset: dtor.len() as u64,
+                r_type: R_X86_64_PLT32,
+                target: DlinkSymTarget::UnregFatbin,
+                addend: -4,
+            });
+            dtor.extend_from_slice(&0i32.to_le_bytes());
+            dtor.push(0x5D); // pop rbp
+            dtor.push(0xC3); // ret
+
+            // `__cuda_dlink_ctor`
+            let mut ctor = Vec::with_capacity(64 + register_callbacks.len() * 8);
+            let mut ctor_rel = Vec::new();
+            ctor.push(0x55); // push rbp
+            ctor.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            ctor.push(0x53); // push rbx
+            ctor.extend_from_slice(&[0x48, 0x83, 0xEC, 0x08]); // sub rsp, 8
+
+            ctor.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip + __fatbinwrap]
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_X86_64_PC32,
+                target: DlinkSymTarget::Wrap,
+                addend: -4,
+            });
+            ctor.extend_from_slice(&0i32.to_le_bytes());
+
+            ctor.push(0xE8); // call __cudaRegisterFatBinary
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_X86_64_PLT32,
+                target: DlinkSymTarget::RegFatbin,
+                addend: -4,
+            });
+            ctor.extend_from_slice(&0i32.to_le_bytes());
+
+            ctor.extend_from_slice(&[0x48, 0x89, 0xC3]); // mov rbx, rax
+            ctor.extend_from_slice(&[0x48, 0x89, 0x1D]); // mov [rip + __cuda_dlink_handle], rbx
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_X86_64_PC32,
+                target: DlinkSymTarget::Handle,
+                addend: -4,
+            });
+            ctor.extend_from_slice(&0i32.to_le_bytes());
+
+            for cb_i in 0..register_callbacks.len() {
+                ctor.extend_from_slice(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+                ctor.push(0xE8);
+                ctor_rel.push(DlinkReloc {
+                    offset: ctor.len() as u64,
+                    r_type: R_X86_64_PLT32,
+                    target: DlinkSymTarget::Callback(cb_i),
+                    addend: -4,
+                });
+                ctor.extend_from_slice(&0i32.to_le_bytes());
+            }
+
+            ctor.extend_from_slice(&[0x48, 0x89, 0xDF]); // mov rdi, rbx
+            ctor.push(0xE8); // call __cudaRegisterFatBinaryEnd
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_X86_64_PLT32,
+                target: DlinkSymTarget::RegFatbinEnd,
+                addend: -4,
+            });
+            ctor.extend_from_slice(&0i32.to_le_bytes());
+
+            ctor.extend_from_slice(&[0x48, 0x8D, 0x3D]); // lea rdi, [rip + __cuda_dlink_dtor]
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_X86_64_PC32,
+                target: DlinkSymTarget::Dtor,
+                addend: -4,
+            });
+            ctor.extend_from_slice(&0i32.to_le_bytes());
+
+            ctor.push(0xE8); // call atexit
+            ctor_rel.push(DlinkReloc {
+                offset: ctor.len() as u64,
+                r_type: R_X86_64_PLT32,
+                target: DlinkSymTarget::Atexit,
+                addend: -4,
+            });
+            ctor.extend_from_slice(&0i32.to_le_bytes());
+
+            ctor.extend_from_slice(&[0x48, 0x83, 0xC4, 0x08]); // add rsp, 8
+            ctor.push(0x5B); // pop rbx
+            ctor.push(0x5D); // pop rbp
+            ctor.push(0xC3); // ret
+
+            (dtor, dtor_rel, ctor, ctor_rel)
+        }
+    }
 }

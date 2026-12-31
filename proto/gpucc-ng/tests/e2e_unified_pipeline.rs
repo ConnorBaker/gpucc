@@ -315,3 +315,179 @@ int compute_from_tu2(int v) {
     let _ = Path::new(&dir);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gpucc_ng_compile_only_and_fgpu_rdc_nvlink_live_gb10_execution() {
+    let Some(ptxas_bin) = find_nix_tool("bin/ptxas") else {
+        return;
+    };
+    let Some(nvlink_bin) = gpucc_ng::resolve_nvlink_bin(Some(&ptxas_bin)) else {
+        return;
+    };
+
+    let dir = std::env::temp_dir().join(format!("gpucc_ng_rdc_gb10_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir temp");
+
+    // 3 separate `.cu` TUs compiled independently via `gpucc-ng -c -fgpu-rdc -arch=sm_121`:
+    // 1. `tu_dev.cu`: pure `__device__` helper library
+    // 2. `tu_kern.cu`: pure `__global__` kernel (NO host functions in source!) calling `extern __device__`
+    // 3. `tu_host.cu`: `main()` launching `extern __global__` kernel via `<<<grid, block>>>(...)`!
+    let tu_dev = dir.join("tu_dev.cu");
+    let tu_kern = dir.join("tu_kern.cu");
+    let tu_host = dir.join("tu_host.cu");
+    let obj_dev = dir.join("tu_dev.o");
+    let obj_kern = dir.join("tu_kern.o");
+    let obj_host = dir.join("tu_host.o");
+    let obj_dlink = dir.join("dlink.o");
+
+    fs::write(
+        &tu_dev,
+        r#"
+__device__ int mix_step(int x, int bias) {
+    return x * 5 + bias;
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &tu_kern,
+        r#"
+extern __device__ int mix_step(int x, int bias);
+
+__global__ void cross_tu_ng_kernel(const int* d_in, int* d_sum, int n) {
+    __shared__ int tile[32];
+    int tid = threadIdx.x;
+    int gid = blockIdx.x * blockDim.x + tid;
+    int val = 0;
+    if (gid < n) {
+        val = mix_step(d_in[gid], 2);
+    }
+    tile[tid] = val;
+    __syncthreads();
+
+    int v = tile[tid];
+    v = v + __shfl_down_sync(0xffffffffu, v, 16);
+    v = v + __shfl_down_sync(0xffffffffu, v, 8);
+    v = v + __shfl_down_sync(0xffffffffu, v, 4);
+    v = v + __shfl_down_sync(0xffffffffu, v, 2);
+    v = v + __shfl_down_sync(0xffffffffu, v, 1);
+
+    if (tid == 0) {
+        atomicAdd(d_sum, v);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &tu_host,
+        r#"
+extern __global__ void cross_tu_ng_kernel(const int* d_in, int* d_sum, int n);
+
+int main(void) {
+    /* 64 elements with d_in[i] = 4 -> mix_step(4, 2) = 22 -> total sum = 64 * 22 = 1408! */
+    int h_in[64];
+    int i = 0;
+    while (i < 64) {
+        h_in[i] = 4;
+        i = i + 1;
+    }
+    int* d_in = 0;
+    int* d_sum = 0;
+    if (cudaMalloc((void**)&d_in, 64 * 4) != 0) { return 10; }
+    if (cudaMalloc((void**)&d_sum, 4) != 0) { return 11; }
+    cudaMemcpy(d_in, h_in, 64 * 4, cudaMemcpyHostToDevice);
+    cudaMemset(d_sum, 0, 4);
+
+    cross_tu_ng_kernel<<<2, 32>>>(d_in, d_sum, 64);
+    if (cudaDeviceSynchronize() != 0) { return 12; }
+
+    int total = 0;
+    cudaMemcpy(&total, d_sum, 4, cudaMemcpyDeviceToHost);
+    cudaFree(d_in);
+    cudaFree(d_sum);
+
+    if (total != 1408) { return 13; }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    for (src, obj) in [(&tu_dev, &obj_dev), (&tu_kern, &obj_kern), (&tu_host, &obj_host)] {
+        let args = vec![
+            "--target=aarch64".to_string(),
+            "-c".to_string(),
+            "-fgpu-rdc".to_string(),
+            "-arch=sm_121".to_string(),
+            src.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj.to_string_lossy().into_owned(),
+        ];
+        let parsed = parse_cli_with_response_files(&args).expect("parse -c -fgpu-rdc CLI");
+        execute_build(&NgBuildOptions {
+            parsed,
+            gc_sections: false,
+            icf: IcfMode::None,
+            merge_strings: false,
+            entry_symbol: "_start".to_string(),
+            ptxas_bin: Some(ptxas_bin.clone()),
+            use_vulkan_lex_prescan: false,
+            print_stats: false,
+        })
+        .expect("gpucc-ng -c -fgpu-rdc compile succeeded");
+        assert!(obj.is_file());
+    }
+
+    gpucc_ng::device_link_rdc_object_files(
+        &nvlink_bin,
+        "sm_121",
+        121,
+        gpucc_driver::HostElfArch::AArch64,
+        &[obj_dev.clone(), obj_kern.clone(), obj_host.clone()],
+        &obj_dlink,
+    )
+    .expect("gpucc-ng nvlink device-link succeeded");
+    assert!(obj_dlink.is_file());
+
+    let cudart_libdir =
+        Path::new("/nix/store/apv40pd7j1dzs1m7yzfs2zhhkm35sd6l-cuda13.5-cuda_cudart-13.5.76/lib");
+    let libcuda_so = Path::new("/usr/lib/aarch64-linux-gnu/libcuda.so.1");
+    if cfg!(target_arch = "aarch64") && cudart_libdir.is_dir() && libcuda_so.is_file() {
+        let exe = dir.join("ng_rdc_app");
+        let rpath = format!(
+            "-Wl,-rpath,{}:/usr/lib/aarch64-linux-gnu",
+            cudart_libdir.display()
+        );
+        let link = Command::new("gcc")
+            .arg(&obj_dev)
+            .arg(&obj_kern)
+            .arg(&obj_host)
+            .arg(&obj_dlink)
+            .arg(format!("-L{}", cudart_libdir.display()))
+            .arg("-lcudart")
+            .arg(&rpath)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("gcc link 3-TU gpucc-ng RDC app");
+        assert!(
+            link.status.success(),
+            "gcc link failed:\n{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+
+        let run = Command::new(&exe).output().expect("run 3-TU gpucc-ng RDC app on GB10");
+        assert!(
+            run.status.success(),
+            "live GB10 3-TU gpucc-ng RDC execution failed (exit {:?}):\nstderr: {}",
+            run.status.code(),
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

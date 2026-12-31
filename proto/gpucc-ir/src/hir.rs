@@ -13,6 +13,10 @@
 use std::collections::HashMap;
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
+use crate::cuda_abi::{
+    lookup_builtin_cuda_constant, parse_inline_ptx_asm_spans, resolve_builtin_cudart_host_func,
+    resolve_cuda_device_intrinsic, try_split_triple_chevron,
+};
 use crate::dyck::{analyze_delimiters, DyckTree};
 use crate::expr_ansv::{
     parse_expr_ansv, try_parse_type_slice, BinExprOp, ExprCartesianTree, ExprNodeKind,
@@ -64,6 +68,7 @@ pub enum HirType {
     Void,
     I8,
     I32,
+    U32,
     I64,
     U64,
     F32,
@@ -100,9 +105,10 @@ impl HirTypeTable {
     pub const I64: TypeId = TypeId(3);
     pub const U64: TypeId = TypeId(4);
     pub const F32: TypeId = TypeId(5);
+    pub const U32: TypeId = TypeId(6);
 
     pub fn new() -> Self {
-        Self {
+        let mut tbl = Self {
             types: vec![
                 HirType::Void,
                 HirType::I8,
@@ -110,11 +116,33 @@ impl HirTypeTable {
                 HirType::I64,
                 HirType::U64,
                 HirType::F32,
+                HirType::U32,
             ],
             structs: Vec::new(),
             struct_by_name: HashMap::new(),
             ptr_cache: HashMap::new(),
-        }
+        };
+        // Pre-register standard 12-byte CUDA `dim3 { uint32_t x, y, z; }` struct.
+        tbl.register_struct(
+            "dim3".to_string(),
+            vec![
+                ("x".to_string(), Self::U32),
+                ("y".to_string(), Self::U32),
+                ("z".to_string(), Self::U32),
+            ],
+            &SequentialBackend,
+        );
+        tbl
+    }
+
+    pub fn dim3_struct_and_type(&self) -> Option<(StructId, TypeId)> {
+        let sid = *self.struct_by_name.get("dim3")?;
+        let tid = self
+            .types
+            .iter()
+            .position(|t| *t == HirType::Struct(sid))
+            .map(|i| TypeId(i as u32))?;
+        Some((sid, tid))
     }
 
     pub fn get(&self, id: TypeId) -> &HirType {
@@ -180,7 +208,7 @@ impl HirTypeTable {
         match self.get(id) {
             HirType::Void => 0,
             HirType::I8 => 1,
-            HirType::I32 | HirType::F32 => 4,
+            HirType::I32 | HirType::U32 | HirType::F32 => 4,
             HirType::I64 | HirType::U64 | HirType::Ptr(_) => 8,
             HirType::Struct(sid) => self.structs[sid.0 as usize].layout.total_size,
         }
@@ -189,7 +217,7 @@ impl HirTypeTable {
     pub fn align_of(&self, id: TypeId) -> u32 {
         match self.get(id) {
             HirType::Void | HirType::I8 => 1,
-            HirType::I32 | HirType::F32 => 4,
+            HirType::I32 | HirType::U32 | HirType::F32 => 4,
             HirType::I64 | HirType::U64 | HirType::Ptr(_) => 8,
             HirType::Struct(sid) => self.structs[sid.0 as usize].layout.align,
         }
@@ -200,7 +228,7 @@ impl HirTypeTable {
     }
 
     pub fn is_unsigned(&self, id: TypeId) -> bool {
-        matches!(self.get(id), HirType::U64 | HirType::Ptr(_))
+        matches!(self.get(id), HirType::U32 | HirType::U64 | HirType::Ptr(_))
     }
 
     pub fn mangle_name(&self, id: TypeId) -> String {
@@ -208,6 +236,7 @@ impl HirTypeTable {
             HirType::Void => "void".to_string(),
             HirType::I8 => "i8".to_string(),
             HirType::I32 => "i32".to_string(),
+            HirType::U32 => "u32".to_string(),
             HirType::I64 => "i64".to_string(),
             HirType::U64 => "u64".to_string(),
             HirType::F32 => "f32".to_string(),
@@ -234,6 +263,7 @@ impl HirTypeTable {
                     "void" => Ok(Self::VOID),
                     "char" => Ok(Self::I8),
                     "int" => Ok(Self::I32),
+                    "uint" => Ok(Self::U32),
                     "long" => Ok(Self::I64),
                     "ulong" => Ok(Self::U64),
                     "float" => Ok(Self::F32),
@@ -258,19 +288,21 @@ impl HirTypeTable {
     }
 }
 
-/// GPU thread/grid coordinate intrinsics (`threadIdx.x`, `blockIdx.x`, `blockDim.x`, `gridDim.x`).
+/// GPU thread/grid coordinate intrinsics (`threadIdx.{x,y,z}`, `blockIdx.{x,y,z}`, `blockDim.{x,y,z}`, `gridDim.{x,y,z}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuBuiltin {
-    ThreadIdxX,
-    ThreadIdxY,
-    ThreadIdxZ,
-    BlockIdxX,
-    BlockIdxY,
-    BlockIdxZ,
-    BlockDimX,
-    BlockDimY,
-    BlockDimZ,
-    GridDimX,
+    ThreadIdxX = 0,
+    ThreadIdxY = 1,
+    ThreadIdxZ = 2,
+    BlockIdxX = 3,
+    BlockIdxY = 4,
+    BlockIdxZ = 5,
+    BlockDimX = 6,
+    BlockDimY = 7,
+    BlockDimZ = 8,
+    GridDimX = 9,
+    GridDimY = 10,
+    GridDimZ = 11,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,6 +343,11 @@ pub enum HirOpKind {
     ConstFloat(f32),
     StringAddr(u32), // index into `HirModule::rodata_strings`
     Var(HirSymId),
+    /// Reference to a top-level CUDA `__constant__` variable (`HirModule::constant_vars[idx]`).
+    ConstantVar {
+        idx: u32,
+        is_array: bool,
+    },
     GpuBuiltin(GpuBuiltin),
     Unary {
         op: HirUnaryOp,
@@ -392,6 +429,48 @@ pub enum HirStmt {
         body_slice: (u32, u32),
     },
     Return(Option<HirOpId>),
+    /// Inline PTX `asm` / `asm volatile(...)` statement (`HirFunc::inline_asms[idx]`).
+    InlineAsm(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HirVarStorage {
+    Auto,
+    LocalArray {
+        byte_size: u32,
+        elem_align: u32,
+    },
+    SharedStatic {
+        byte_size: u32,
+        align: u32,
+        is_array: bool,
+    },
+    SharedExternDynamic {
+        align: u32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct HirInlineAsm {
+    pub template: String,
+    pub is_volatile: bool,
+    pub outputs: Vec<(String, HirLValue, TypeId)>,
+    pub inputs: Vec<(String, HirOpId)>,
+    pub clobbers: Vec<String>,
+}
+
+/// Top-level CUDA `__constant__` variable declaration.
+#[derive(Clone, Debug)]
+pub struct HirConstantVar {
+    pub name: String,
+    pub elem_ty: TypeId,
+    pub var_ty: TypeId,
+    pub is_array: bool,
+    pub byte_size: u32,
+    pub align: u32,
+    pub linkage: SymLinkage,
+    pub is_extern: bool,
+    pub init_bytes: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -401,6 +480,7 @@ pub struct HirSymbol {
     pub scope: HirScopeId,
     pub is_param: bool,
     pub address_taken: bool,
+    pub storage: HirVarStorage,
 }
 
 /// Concrete `HirFunc` (either directly parsed or monomorphized from a `template<typename T>`).
@@ -417,6 +497,7 @@ pub struct HirFunc {
     pub stmts: Vec<HirStmt>,
     pub block_items: Vec<HirStmtId>,
     pub body_slice: (u32, u32),
+    pub inline_asms: Vec<HirInlineAsm>,
     /// Pass 4 Tarjan-Vishkin Euler-tour tree over the function's lexical scopes & declarations!
     pub scope_euler: EulerTree,
 }
@@ -424,6 +505,7 @@ pub struct HirFunc {
 #[derive(Clone, Debug)]
 pub struct HirExternFunc {
     pub name: String,
+    pub exec_space: ExecSpace,
     pub ret_ty: TypeId,
     pub param_tys: Vec<TypeId>,
 }
@@ -443,6 +525,8 @@ pub struct HirModule {
     pub extern_funcs: Vec<HirExternFunc>,
     pub funcs: Vec<HirFunc>,
     pub rodata_strings: Vec<String>,
+    pub constant_vars: Vec<HirConstantVar>,
+    pub has_cuda_launches: bool,
     pub monomorph_stats: MonomorphStats,
 }
 
@@ -513,6 +597,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
     let mut templates: Vec<TemplateBlueprint> = Vec::new();
     let mut template_by_name: HashMap<String, u32> = HashMap::new();
     let mut raw_funcs: Vec<RawFuncSpan> = Vec::new();
+    let mut constant_vars: Vec<HirConstantVar> = Vec::new();
+    let mut constant_var_by_name: HashMap<String, u32> = HashMap::new();
 
     // Scan top-level declarations using `O(1)` Pass 2 `dyck.match_idx` brace jumps!
     for (tu_idx, tu) in tus.iter().enumerate() {
@@ -523,6 +609,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
             &mut templates,
             &mut template_by_name,
             &mut raw_funcs,
+            &mut constant_vars,
+            &mut constant_var_by_name,
             backend,
         )?;
     }
@@ -560,6 +648,7 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
             seen_extern.insert(rf.name.clone(), extern_funcs.len());
             extern_funcs.push(HirExternFunc {
                 name: rf.name.clone(),
+                exec_space: rf.exec_space,
                 ret_ty,
                 param_tys,
             });
@@ -593,6 +682,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
         local_strings: Vec<String>,
         local_insts: Vec<InstantiationKey>,
         local_tmpl_calls: usize,
+        local_has_cuda_launches: bool,
+        local_auto_externs: Vec<HirExternFunc>,
         extra_sigs: HashMap<String, (TypeId, Vec<TypeId>, ExecSpace)>,
     }
 
@@ -604,6 +695,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
             let mut local_strings = Vec::new();
             let mut local_insts = Vec::new();
             let mut local_tmpl_calls = 0usize;
+            let mut local_has_cuda_launches = false;
+            let mut local_auto_externs = Vec::new();
             let seq = SequentialBackend;
             let func = if concrete_spans.len() > 1 {
                 let mut ctx = LoweringCtx {
@@ -612,11 +705,15 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                     templates: &templates,
                     template_by_name: &template_by_name,
                     known_template_names: &known_template_names,
+                    constant_vars: &constant_vars,
+                    constant_var_by_name: &constant_var_by_name,
                     base_func_sigs: &func_sigs,
                     extra_func_sigs: &mut extra_sigs,
                     rodata_strings: &mut local_strings,
                     instantiation_requests: &mut local_insts,
                     total_template_calls: &mut local_tmpl_calls,
+                    has_cuda_launches: &mut local_has_cuda_launches,
+                    auto_externs: &mut local_auto_externs,
                     backend: &seq,
                 };
                 lower_function_body(
@@ -639,11 +736,15 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                     templates: &templates,
                     template_by_name: &template_by_name,
                     known_template_names: &known_template_names,
+                    constant_vars: &constant_vars,
+                    constant_var_by_name: &constant_var_by_name,
                     base_func_sigs: &func_sigs,
                     extra_func_sigs: &mut extra_sigs,
                     rodata_strings: &mut local_strings,
                     instantiation_requests: &mut local_insts,
                     total_template_calls: &mut local_tmpl_calls,
+                    has_cuda_launches: &mut local_has_cuda_launches,
+                    auto_externs: &mut local_auto_externs,
                     backend,
                 };
                 lower_function_body(
@@ -665,6 +766,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                 local_strings,
                 local_insts,
                 local_tmpl_calls,
+                local_has_cuda_launches,
+                local_auto_externs,
                 extra_sigs,
             })
         })
@@ -675,6 +778,7 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
     let mut funcs: Vec<HirFunc> = Vec::with_capacity(lowered_concrete.len());
     let mut pending_instantiations: Vec<InstantiationKey> = Vec::new();
     let mut total_template_call_sites = 0usize;
+    let mut has_cuda_launches = false;
 
     for mut item in lowered_concrete {
         if !item.local_strings.is_empty() {
@@ -690,6 +794,13 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
         }
         pending_instantiations.extend(item.local_insts);
         total_template_call_sites += item.local_tmpl_calls;
+        has_cuda_launches |= item.local_has_cuda_launches;
+        for ae in item.local_auto_externs {
+            if !defined_names.contains(&ae.name) && !seen_extern.contains_key(&ae.name) {
+                seen_extern.insert(ae.name.clone(), extern_funcs.len());
+                extern_funcs.push(ae);
+            }
+        }
         for (k, v) in item.extra_sigs {
             func_sigs.entry(k).or_insert(v);
         }
@@ -737,6 +848,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                 let mut local_strings = Vec::new();
                 let mut local_insts = Vec::new();
                 let mut local_tmpl_calls = 0usize;
+                let mut local_has_cuda_launches = false;
+                let mut local_auto_externs = Vec::new();
                 let seq = SequentialBackend;
                 let func = if to_instantiate.len() > 1 {
                     let mut ctx = LoweringCtx {
@@ -745,11 +858,15 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                         templates: &templates,
                         template_by_name: &template_by_name,
                         known_template_names: &known_template_names,
+                        constant_vars: &constant_vars,
+                        constant_var_by_name: &constant_var_by_name,
                         base_func_sigs: &func_sigs,
                         extra_func_sigs: &mut extra_sigs,
                         rodata_strings: &mut local_strings,
                         instantiation_requests: &mut local_insts,
                         total_template_calls: &mut local_tmpl_calls,
+                        has_cuda_launches: &mut local_has_cuda_launches,
+                        auto_externs: &mut local_auto_externs,
                         backend: &seq,
                     };
                     lower_function_body(
@@ -772,11 +889,15 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                         templates: &templates,
                         template_by_name: &template_by_name,
                         known_template_names: &known_template_names,
+                        constant_vars: &constant_vars,
+                        constant_var_by_name: &constant_var_by_name,
                         base_func_sigs: &func_sigs,
                         extra_func_sigs: &mut extra_sigs,
                         rodata_strings: &mut local_strings,
                         instantiation_requests: &mut local_insts,
                         total_template_calls: &mut local_tmpl_calls,
+                        has_cuda_launches: &mut local_has_cuda_launches,
+                        auto_externs: &mut local_auto_externs,
                         backend,
                     };
                     lower_function_body(
@@ -798,6 +919,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
                     local_strings,
                     local_insts,
                     local_tmpl_calls,
+                    local_has_cuda_launches,
+                    local_auto_externs,
                     extra_sigs,
                 })
             })
@@ -818,6 +941,13 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
             }
             pending_instantiations.extend(item.local_insts);
             total_template_call_sites += item.local_tmpl_calls;
+            has_cuda_launches |= item.local_has_cuda_launches;
+            for ae in item.local_auto_externs {
+                if !defined_names.contains(&ae.name) && !seen_extern.contains_key(&ae.name) {
+                    seen_extern.insert(ae.name.clone(), extern_funcs.len());
+                    extern_funcs.push(ae);
+                }
+            }
             for (k, v) in item.extra_sigs {
                 func_sigs.entry(k).or_insert(v);
             }
@@ -836,6 +966,8 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
         extern_funcs,
         funcs,
         rodata_strings,
+        constant_vars,
+        has_cuda_launches,
         monomorph_stats,
     })
 }
@@ -921,6 +1053,7 @@ fn mangle_template_instance(base: &str, args: &[TypeId], types: &HirTypeTable) -
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_top_level_items<B: ComputeBackend>(
     tu_idx: usize,
     tu: &ParsedTu<'_>,
@@ -928,6 +1061,8 @@ fn scan_top_level_items<B: ComputeBackend>(
     templates: &mut Vec<TemplateBlueprint>,
     template_by_name: &mut HashMap<String, u32>,
     raw_funcs: &mut Vec<RawFuncSpan>,
+    constant_vars: &mut Vec<HirConstantVar>,
+    constant_var_by_name: &mut HashMap<String, u32>,
     backend: &B,
 ) -> Result<(), String> {
     let n = tu.tokens.len();
@@ -1002,7 +1137,7 @@ fn scan_top_level_items<B: ComputeBackend>(
             }
             i += 1; // past `>`
 
-            let (exec_space, is_static, after_quals) = parse_qualifiers(&tu.tokens, i);
+            let (exec_space, is_static, _, _, after_quals) = parse_qualifiers(&tu.tokens, i);
             i = after_quals;
 
             // Find function name + `(`
@@ -1042,8 +1177,9 @@ fn scan_top_level_items<B: ComputeBackend>(
             continue;
         }
 
-        // 3. Concrete function or `extern` prototype
-        let (exec_space, is_static, after_quals) = parse_qualifiers(&tu.tokens, i);
+        // 3. Top-level CUDA `__constant__` variable OR concrete function / `extern` prototype
+        let (exec_space, is_static, is_extern, is_constant, after_quals) =
+            parse_qualifiers(&tu.tokens, i);
         let linkage = if is_static {
             SymLinkage::Local
         } else {
@@ -1052,6 +1188,38 @@ fn scan_top_level_items<B: ComputeBackend>(
         i = after_quals;
         if i >= n {
             break;
+        }
+
+        if is_constant {
+            let mut semi = i;
+            let base_d = tu.dyck.depth[i];
+            while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == base_d) {
+                semi += 1;
+            }
+            if semi >= n {
+                return Err("expected `;` after `__constant__` declaration".to_string());
+            }
+            let cvar = parse_top_level_constant_var(
+                tu.src,
+                &tu.tokens,
+                &tu.dyck,
+                i,
+                semi,
+                linkage,
+                is_extern,
+                types,
+            )?;
+            if let Some(&existing_idx) = constant_var_by_name.get(&cvar.name) {
+                if constant_vars[existing_idx as usize].is_extern && !cvar.is_extern {
+                    constant_vars[existing_idx as usize] = cvar;
+                }
+            } else {
+                let id = constant_vars.len() as u32;
+                constant_var_by_name.insert(cvar.name.clone(), id);
+                constant_vars.push(cvar);
+            }
+            i = semi + 1;
+            continue;
         }
 
         let mut lparen = i;
@@ -1102,15 +1270,24 @@ fn scan_top_level_items<B: ComputeBackend>(
     Ok(())
 }
 
-fn parse_qualifiers(tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, usize) {
+fn parse_qualifiers(tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, bool, bool, usize) {
     let n = tokens.len();
     let mut has_host = false;
     let mut has_device = false;
     let mut has_global = false;
     let mut is_static = false;
+    let mut is_extern = false;
+    let mut is_constant = false;
     while i < n {
         match tokens.kinds[i] {
-            TokKind::KwExtern => i += 1,
+            TokKind::KwExtern => {
+                is_extern = true;
+                i += 1;
+                // Skip optional `"C"` in `extern "C" ...`
+                if i < n && tokens.kinds[i] == TokKind::StringLit {
+                    i += 1;
+                }
+            }
             TokKind::KwStatic => {
                 is_static = true;
                 i += 1;
@@ -1127,6 +1304,10 @@ fn parse_qualifiers(tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, usize)
                 has_global = true;
                 i += 1;
             }
+            TokKind::KwConstant => {
+                is_constant = true;
+                i += 1;
+            }
             _ => break,
         }
     }
@@ -1139,7 +1320,164 @@ fn parse_qualifiers(tokens: &TokTable, mut i: usize) -> (ExecSpace, bool, usize)
     } else {
         ExecSpace::Host
     };
-    (space, is_static, i)
+    (space, is_static, is_extern, is_constant, i)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_top_level_constant_var(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    semi: usize,
+    linkage: SymLinkage,
+    is_extern: bool,
+    types: &mut HirTypeTable,
+) -> Result<HirConstantVar, String> {
+    let base_d = dyck.depth[start];
+    let mut eq_pos = None;
+    for k in start..semi {
+        if dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Assign {
+            eq_pos = Some(k);
+            break;
+        }
+    }
+    let decl_end = eq_pos.unwrap_or(semi);
+    let known = types.known_struct_names();
+    let empty_subst = HashMap::new();
+
+    let (name, elem_ty, is_array, count) = if decl_end >= start + 3
+        && tokens.kinds[decl_end - 1] == TokKind::RBracket
+    {
+        let open_br = dyck.match_idx[decl_end - 1] as usize;
+        if open_br <= start + 1 || tokens.kinds[open_br - 1] != TokKind::Ident {
+            return Err("malformed `__constant__` array declarator".to_string());
+        }
+        let name_tok = open_br - 1;
+        let vname = tokens.text(src, name_tok).to_string();
+        let tspec = try_parse_type_slice(src, tokens, start, name_tok, &known)
+            .ok_or_else(|| format!("invalid type on `__constant__` variable `{vname}`"))?;
+        let ety = types.resolve_parsed_type(&tspec, &empty_subst)?;
+        let cnt = if open_br + 1 == decl_end - 1 {
+            // Unsized `__constant__ T arr[] = { ... };` deduced from initializer count
+            0u32
+        } else {
+            if open_br + 2 != decl_end - 1 || tokens.kinds[open_br + 1] != TokKind::IntLit {
+                return Err(format!(
+                    "expected integer constant array bound on `__constant__` `{vname}`"
+                ));
+            }
+            crate::expr_ansv::parse_int_literal(tokens.text(src, open_br + 1))?.bits as u32
+        };
+        (vname, ety, true, cnt)
+    } else {
+        if decl_end <= start + 1 || tokens.kinds[decl_end - 1] != TokKind::Ident {
+            return Err("malformed `__constant__` variable declarator".to_string());
+        }
+        let name_tok = decl_end - 1;
+        let vname = tokens.text(src, name_tok).to_string();
+        let tspec = try_parse_type_slice(src, tokens, start, name_tok, &known)
+            .ok_or_else(|| format!("invalid type on `__constant__` variable `{vname}`"))?;
+        let ety = types.resolve_parsed_type(&tspec, &empty_subst)?;
+        (vname, ety, false, 1)
+    };
+
+    let elem_sz = types.size_of(elem_ty).max(1);
+    let align = types.align_of(elem_ty).max(4);
+    let mut final_count = count;
+    let init_bytes = if let Some(eq) = eq_pos {
+        let mut bytes = Vec::new();
+        let (is, ie) = if eq + 1 < semi && tokens.kinds[eq + 1] == TokKind::LBrace {
+            let close_b = dyck.match_idx[eq + 1] as usize;
+            (eq + 2, close_b)
+        } else {
+            (eq + 1, semi)
+        };
+        let mut cur = is;
+        let mut elems_seen = 0u32;
+        while cur < ie {
+            let mut neg = false;
+            if tokens.kinds[cur] == TokKind::Minus {
+                neg = true;
+                cur += 1;
+            } else if tokens.kinds[cur] == TokKind::Plus {
+                cur += 1;
+            }
+            if cur >= ie {
+                break;
+            }
+            match (elem_ty, tokens.kinds[cur]) {
+                (HirTypeTable::F32, TokKind::FloatLit) => {
+                    let raw = tokens.text(src, cur).trim_end_matches(['f', 'F']);
+                    let mut fv: f32 = raw
+                        .parse()
+                        .map_err(|e| format!("invalid float in `__constant__` init: {e}"))?;
+                    if neg {
+                        fv = -fv;
+                    }
+                    bytes.extend_from_slice(&fv.to_le_bytes());
+                }
+                (HirTypeTable::F32, TokKind::IntLit) => {
+                    let iv = crate::expr_ansv::parse_int_literal(tokens.text(src, cur))?.bits as i64;
+                    let fv = if neg { -(iv as f32) } else { iv as f32 };
+                    bytes.extend_from_slice(&fv.to_le_bytes());
+                }
+                (_, TokKind::IntLit) => {
+                    let raw_bits = crate::expr_ansv::parse_int_literal(tokens.text(src, cur))?.bits as i64;
+                    let iv = if neg { raw_bits.wrapping_neg() } else { raw_bits };
+                    match elem_sz {
+                        1 => bytes.push(iv as u8),
+                        4 => bytes.extend_from_slice(&(iv as i32).to_le_bytes()),
+                        8 => bytes.extend_from_slice(&iv.to_le_bytes()),
+                        _ => return Err("unsupported `__constant__` initializer element width".to_string()),
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported token {:?} in `__constant__` initializer for `{name}`",
+                        tokens.kinds[cur]
+                    ))
+                }
+            }
+            elems_seen += 1;
+            cur += 1;
+            if cur < ie && tokens.kinds[cur] == TokKind::Comma {
+                cur += 1;
+            }
+        }
+        if final_count == 0 {
+            final_count = elems_seen.max(1);
+        }
+        let target_bytes = (final_count * elem_sz) as usize;
+        if bytes.len() < target_bytes {
+            bytes.resize(target_bytes, 0);
+        }
+        Some(bytes)
+    } else {
+        if final_count == 0 {
+            final_count = 1;
+        }
+        None
+    };
+
+    let byte_size = (final_count.max(1)) * elem_sz;
+    let var_ty = if is_array {
+        types.intern_ptr(elem_ty)
+    } else {
+        elem_ty
+    };
+
+    Ok(HirConstantVar {
+        name,
+        elem_ty,
+        var_ty,
+        is_array,
+        byte_size,
+        align,
+        linkage,
+        is_extern,
+        init_bytes,
+    })
 }
 
 fn parse_param_list(
@@ -1191,11 +1529,15 @@ struct LoweringCtx<'a, B: ComputeBackend> {
     templates: &'a [TemplateBlueprint],
     template_by_name: &'a HashMap<String, u32>,
     known_template_names: &'a [String],
+    constant_vars: &'a [HirConstantVar],
+    constant_var_by_name: &'a HashMap<String, u32>,
     base_func_sigs: &'a HashMap<String, (TypeId, Vec<TypeId>, ExecSpace)>,
     extra_func_sigs: &'a mut HashMap<String, (TypeId, Vec<TypeId>, ExecSpace)>,
     rodata_strings: &'a mut Vec<String>,
     instantiation_requests: &'a mut Vec<InstantiationKey>,
     total_template_calls: &'a mut usize,
+    has_cuda_launches: &'a mut bool,
+    auto_externs: &'a mut Vec<HirExternFunc>,
     backend: &'a B,
 }
 
@@ -1215,12 +1557,15 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     type_subst: &'a HashMap<String, TypeId>,
     known_types: Vec<String>,
     ctx: &'a mut LoweringCtx<'b, B>,
+    exec_space: ExecSpace,
     ret_ty: TypeId,
     symbols: Vec<HirSymbol>,
     ops: Vec<HirOp>,
     call_args: Vec<HirOpId>,
     stmts: Vec<HirStmt>,
     block_items: Vec<HirStmtId>,
+    inline_asms: Vec<HirInlineAsm>,
+    pending_pre_stmts: Vec<HirStmtId>,
     /// Flat scope + AST node parent forest fed into Pass 4 Tarjan-Vishkin Euler-tour scan!
     ast_parents: Vec<u32>,
     ast_is_scope: Vec<bool>,
@@ -1253,6 +1598,17 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         scope: HirScopeId,
         is_param: bool,
     ) -> HirSymId {
+        self.declare_sym_with_storage(name, ty, scope, is_param, HirVarStorage::Auto)
+    }
+
+    fn declare_sym_with_storage(
+        &mut self,
+        name: String,
+        ty: TypeId,
+        scope: HirScopeId,
+        is_param: bool,
+        storage: HirVarStorage,
+    ) -> HirSymId {
         let sym = HirSymId(self.symbols.len() as u32);
         self.symbols.push(HirSymbol {
             name: name.clone(),
@@ -1260,8 +1616,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             scope,
             is_param,
             address_taken: false,
+            storage,
         });
-        self.scope_decls[scope.0 as usize].insert(name, sym);
+        if !name.is_empty() {
+            self.scope_decls[scope.0 as usize].insert(name, sym);
+        }
         sym
     }
 
@@ -1347,6 +1706,43 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return Ok((ids, rbrace + 1));
         }
 
+        // Inline PTX `asm` / `asm volatile("..." [: outputs [: inputs [: clobbers]]]);`
+        if tk == TokKind::KwAsm {
+            let parsed_asm =
+                parse_inline_ptx_asm_spans(self.src, self.tokens, self.dyck, cursor, limit)?;
+            let mut outputs = Vec::with_capacity(parsed_asm.outputs.len());
+            for (constr, (os, oe)) in parsed_asm.outputs {
+                let otree = parse_expr_ansv(
+                    self.src,
+                    self.tokens,
+                    self.dyck,
+                    os,
+                    oe,
+                    &self.known_types,
+                    self.ctx.known_template_names,
+                    self.ctx.backend,
+                )?;
+                let (lval, lty) = self.lower_lvalue(&otree, otree.root, scope)?;
+                outputs.push((constr, lval, lty));
+            }
+            let mut inputs = Vec::with_capacity(parsed_asm.inputs.len());
+            for (constr, (is, ie)) in parsed_asm.inputs {
+                let iop = self.lower_expr_span(is, ie, scope)?;
+                inputs.push((constr, iop));
+            }
+            let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+            let asm_id = self.inline_asms.len() as u32;
+            self.inline_asms.push(HirInlineAsm {
+                template: parsed_asm.template,
+                is_volatile: parsed_asm.is_volatile,
+                outputs,
+                inputs,
+                clobbers: parsed_asm.clobbers,
+            });
+            ids.push(self.push_stmt(HirStmt::InlineAsm(asm_id), scope));
+            return Ok((ids, parsed_asm.next_cursor));
+        }
+
         // `return [expr];`
         if tk == TokKind::KwReturn {
             let semi = self.find_semi(cursor + 1, limit)?;
@@ -1357,8 +1753,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 op = self.coerce_op(op, self.ret_ty);
                 Some(op)
             };
-            let sid = self.push_stmt(HirStmt::Return(val), scope);
-            return Ok((vec![sid], semi + 1));
+            let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+            ids.push(self.push_stmt(HirStmt::Return(val), scope));
+            return Ok((ids, semi + 1));
         }
 
         // `if (cond) then_stmt [else else_stmt]`
@@ -1366,6 +1763,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let mut ids = std::mem::take(&mut self.pending_pre_stmts);
             let (then_ids, after_then) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let then_slice = self.pack_slice(&then_ids);
             let (else_slice, next_pos) =
@@ -1376,15 +1774,15 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 } else {
                     ((0, 0), after_then)
                 };
-            let sid = self.push_stmt(
+            ids.push(self.push_stmt(
                 HirStmt::If {
                     cond,
                     then_slice,
                     else_slice,
                 },
                 scope,
-            );
-            return Ok((vec![sid], next_pos));
+            ));
+            return Ok((ids, next_pos));
         }
 
         // `while (cond) body`
@@ -1462,20 +1860,30 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         end: usize,
         scope: HirScopeId,
     ) -> Result<(Vec<HirStmtId>, usize), String> {
-        // Check if `start..end` begins with a variable declaration `Type var [= expr]`
-        if let Some((var_ty, var_name, init_range)) = self.try_match_var_decl(start, end)? {
-            let sym = self.declare_sym(var_name, var_ty, scope, false);
-            let init = if let Some((is, ie)) = init_range {
-                let raw = self.lower_expr_span(is, ie, scope)?;
-                Some(self.coerce_op(raw, var_ty))
-            } else {
-                None
+        // 1. Check if `start..end` is a variable, array, or `__shared__` declaration
+        if let Some((var_ty, var_name, storage, init_kind)) = self.try_match_var_decl(start, end)? {
+            let sym = self.declare_sym_with_storage(var_name, var_ty, scope, false, storage);
+            let init = match init_kind {
+                VarDeclInit::None => None,
+                VarDeclInit::Expr(is, ie) => {
+                    let raw = self.lower_expr_span(is, ie, scope)?;
+                    Some(self.coerce_op(raw, var_ty))
+                }
+                VarDeclInit::Dim3Ctor(lparen, rparen) => {
+                    Some(self.lower_dim3_ctor_paren(lparen, rparen, scope)?)
+                }
             };
-            let sid = self.push_stmt(HirStmt::VarDecl { sym, init }, scope);
-            return Ok((vec![sid], end));
+            let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+            ids.push(self.push_stmt(HirStmt::VarDecl { sym, init }, scope));
+            return Ok((ids, end));
         }
 
-        // Otherwise parse `start..end` via Pass 3 ANSV Cartesian Tree!
+        // 2. Check for CUDA triple-chevron kernel launch `kernel<<<grid, block[, smem[, stream]]>>>(args...)`!
+        if let Some(launch) = try_split_triple_chevron(self.tokens, self.dyck, start, end)? {
+            return self.lower_cuda_triple_chevron_launch(launch, end, scope);
+        }
+
+        // 3. Otherwise parse `start..end` via Pass 3 ANSV Cartesian Tree!
         let tree = parse_expr_ansv(
             self.src,
             self.tokens,
@@ -1522,14 +1930,15 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         lval_ty,
                     )
                 };
-                let sid = self.push_stmt(
+                let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+                ids.push(self.push_stmt(
                     HirStmt::Assign {
                         target: lval,
                         value: final_val,
                     },
                     scope,
-                );
-                Ok((vec![sid], end))
+                ));
+                Ok((ids, end))
             }
             ExprNodeKind::PostfixIncDec { is_inc } => {
                 let lhs_node = tree.left[root as usize];
@@ -1550,56 +1959,493 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     },
                     lval_ty,
                 );
-                let sid = self.push_stmt(
+                let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+                ids.push(self.push_stmt(
                     HirStmt::Assign {
                         target: lval,
                         value: updated,
                     },
                     scope,
-                );
-                Ok((vec![sid], end))
+                ));
+                Ok((ids, end))
             }
             _ => {
                 let op = self.lower_cartesian_node(&tree, root, scope)?;
-                let sid = self.push_stmt(HirStmt::Expr(op), scope);
-                Ok((vec![sid], end))
+                let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+                ids.push(self.push_stmt(HirStmt::Expr(op), scope));
+                Ok((ids, end))
             }
         }
+    }
+
+    fn lower_cuda_triple_chevron_launch(
+        &mut self,
+        launch: crate::cuda_abi::TripleChevronSpans,
+        end: usize,
+        scope: HirScopeId,
+    ) -> Result<(Vec<HirStmtId>, usize), String> {
+        *self.ctx.has_cuda_launches = true;
+
+        // 1. Evaluate kernel call arguments first so template argument deduction works too!
+        let mut lowered_args = Vec::with_capacity(launch.call_arg_ranges.len());
+        for (as_idx, ae_idx) in launch.call_arg_ranges {
+            lowered_args.push(self.lower_expr_span(as_idx, ae_idx, scope)?);
+        }
+
+        // 2. Resolve kernel callee (`my_kernel` or `my_kernel<T1, T2>`)
+        let (cs, ce) = launch.callee_range;
+        let (callee_sym, expected_param_tys) = if cs + 1 == ce && self.tokens.kinds[cs] == TokKind::Ident {
+            let kname = self.tokens.text(self.src, cs);
+            if let Some((_, ptys, _)) = self.ctx.get_func_sig(kname).cloned() {
+                (kname.to_string(), ptys)
+            } else if let Some(&tmpl_id) = self.ctx.template_by_name.get(kname) {
+                let arg_tys: Vec<TypeId> = lowered_args
+                    .iter()
+                    .map(|&op| self.ops[op.0 as usize].ty)
+                    .collect();
+                let deduced = self.deduce_template_args(tmpl_id, &arg_tys)?;
+                let (mangled, _, ptys) = self.resolve_template_call(kname, deduced)?;
+                (mangled, ptys)
+            } else {
+                return Err(format!("launch of undeclared `__global__` kernel `{kname}`"));
+            }
+        } else if self.tokens.kinds[cs] == TokKind::Ident
+            && cs + 2 < ce
+            && self.tokens.kinds[cs + 1] == TokKind::Lt
+            && self.tokens.kinds[ce - 1] == TokKind::Gt
+        {
+            let kname = self.tokens.text(self.src, cs);
+            let inner_d = self.dyck.depth[cs + 1];
+            let mut type_args = Vec::new();
+            let mut seg_s = cs + 2;
+            let mut ti = seg_s;
+            while ti < ce {
+                if ti == ce - 1 || (self.dyck.depth[ti] == inner_d && self.tokens.kinds[ti] == TokKind::Comma) {
+                    let tspec = try_parse_type_slice(self.src, self.tokens, seg_s, ti, &self.known_types)
+                        .ok_or_else(|| format!("invalid template argument in `{kname}<...><<<...>>>`"))?;
+                    type_args.push(self.ctx.types.resolve_parsed_type(&tspec, self.type_subst)?);
+                    seg_s = ti + 1;
+                }
+                ti += 1;
+            }
+            let (mangled, _, ptys) = self.resolve_template_call(kname, type_args)?;
+            (mangled, ptys)
+        } else {
+            return Err("unsupported kernel callee expression before `<<<`".to_string());
+        };
+
+        if lowered_args.len() != expected_param_tys.len() {
+            return Err(format!(
+                "kernel `{callee_sym}` expects {} args, got {}",
+                expected_param_tys.len(),
+                lowered_args.len()
+            ));
+        }
+
+        // 3. Lower `grid`, `block`, optional `smem` (default 0), and optional `stream` (default NULL)
+        //    into the exact two-64b-GPR 12-byte `dim3` ABI expected by `__cudaPushCallConfiguration`!
+        let (g_s, g_e) = launch.config_ranges[0];
+        let grid_raw = self.lower_expr_span(g_s, g_e, scope)?;
+        let (grid_lo, grid_hi) = self.pack_dim3_to_two_u64_gprs(grid_raw)?;
+
+        let (b_s, b_e) = launch.config_ranges[1];
+        let block_raw = self.lower_expr_span(b_s, b_e, scope)?;
+        let (block_lo, block_hi) = self.pack_dim3_to_two_u64_gprs(block_raw)?;
+
+        let smem_op = if let Some(&(s_s, s_e)) = launch.config_ranges.get(2) {
+            let raw = self.lower_expr_span(s_s, s_e, scope)?;
+            self.coerce_op(raw, HirTypeTable::U64)
+        } else {
+            self.push_op(HirOpKind::ConstInt(0), HirTypeTable::U64)
+        };
+
+        let void_ptr_ty = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+        let stream_op = if let Some(&(st_s, st_e)) = launch.config_ranges.get(3) {
+            let raw = self.lower_expr_span(st_s, st_e, scope)?;
+            self.coerce_op(raw, void_ptr_ty)
+        } else {
+            self.push_op(HirOpKind::ConstInt(0), void_ptr_ty)
+        };
+
+        let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+
+        // 4. Emit `if (__cudaPushCallConfiguration(grid_lo, grid_hi, block_lo, block_hi, smem, stream) == 0) { kernel_stub(args...); }`
+        let push_args_start = self.call_args.len() as u32;
+        self.call_args
+            .extend_from_slice(&[grid_lo, grid_hi, block_lo, block_hi, smem_op, stream_op]);
+        let push_call = self.push_op(
+            HirOpKind::Call {
+                callee: "__cudaPushCallConfiguration".to_string(),
+                args_start: push_args_start,
+                args_len: 6,
+            },
+            HirTypeTable::I32,
+        );
+        let zero_i32 = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+        let cond_eq = self.push_op(
+            HirOpKind::Binary {
+                op: HirBinOp::Eq,
+                lhs: push_call,
+                rhs: zero_i32,
+            },
+            HirTypeTable::I32,
+        );
+
+        let k_args_start = self.call_args.len() as u32;
+        let k_args_len = lowered_args.len() as u16;
+        for (arg_op, pty) in lowered_args.into_iter().zip(expected_param_tys) {
+            let coerced = self.coerce_op(arg_op, pty);
+            self.call_args.push(coerced);
+        }
+        let k_call = self.push_op(
+            HirOpKind::Call {
+                callee: callee_sym,
+                args_start: k_args_start,
+                args_len: k_args_len,
+            },
+            HirTypeTable::VOID,
+        );
+        let k_stmt = self.push_stmt(HirStmt::Expr(k_call), scope);
+        let then_slice = self.pack_slice(&[k_stmt]);
+        let if_stmt = self.push_stmt(
+            HirStmt::If {
+                cond: cond_eq,
+                then_slice,
+                else_slice: (0, 0),
+            },
+            scope,
+        );
+        ids.push(if_stmt);
+        Ok((ids, end))
+    }
+
+    /// Pack either a 12-byte `dim3` struct value OR a scalar integer expression `N` (`dim3(N, 1, 1)`)
+    /// into the two 64-bit GPRs `(reg_lo = x | (y << 32), reg_hi = z)` required by AAPCS64 & SysV!
+    fn pack_dim3_to_two_u64_gprs(&mut self, op: HirOpId) -> Result<(HirOpId, HirOpId), String> {
+        let op_ty = self.ops[op.0 as usize].ty;
+        let mask32 = self.push_op(HirOpKind::ConstInt(0xFFFF_FFFF), HirTypeTable::U64);
+        let shift32 = self.push_op(HirOpKind::ConstInt(32), HirTypeTable::U64);
+
+        if let Some((dim3_sid, dim3_tid)) = self.ctx.types.dim3_struct_and_type()
+            && op_ty == dim3_tid
+        {
+            let fx = self.push_op(
+                HirOpKind::Field {
+                    base: op,
+                    struct_id: dim3_sid,
+                    field_idx: 0,
+                    is_arrow: true,
+                },
+                HirTypeTable::U32,
+            );
+            let fy = self.push_op(
+                HirOpKind::Field {
+                    base: op,
+                    struct_id: dim3_sid,
+                    field_idx: 1,
+                    is_arrow: true,
+                },
+                HirTypeTable::U32,
+            );
+            let fz = self.push_op(
+                HirOpKind::Field {
+                    base: op,
+                    struct_id: dim3_sid,
+                    field_idx: 2,
+                    is_arrow: true,
+                },
+                HirTypeTable::U32,
+            );
+            let x64 = self.coerce_op(fx, HirTypeTable::U64);
+            let y64 = self.coerce_op(fy, HirTypeTable::U64);
+            let z64 = self.coerce_op(fz, HirTypeTable::U64);
+            let x_masked = self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::BitAnd,
+                    lhs: x64,
+                    rhs: mask32,
+                },
+                HirTypeTable::U64,
+            );
+            let y_shifted = self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::Shl,
+                    lhs: y64,
+                    rhs: shift32,
+                },
+                HirTypeTable::U64,
+            );
+            let reg_lo = self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::BitOr,
+                    lhs: x_masked,
+                    rhs: y_shifted,
+                },
+                HirTypeTable::U64,
+            );
+            let reg_hi = self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::BitAnd,
+                    lhs: z64,
+                    rhs: mask32,
+                },
+                HirTypeTable::U64,
+            );
+            return Ok((reg_lo, reg_hi));
+        }
+
+        // Scalar integer `N` -> `dim3(N, 1, 1)` => `reg_lo = (N & 0xFFFFFFFF) | (1ULL << 32)`, `reg_hi = 1ULL`
+        let n64 = self.coerce_op(op, HirTypeTable::U64);
+        let n_low32 = self.push_op(
+            HirOpKind::Binary {
+                op: HirBinOp::BitAnd,
+                lhs: n64,
+                rhs: mask32,
+            },
+            HirTypeTable::U64,
+        );
+        let y_one_hi = self.push_op(HirOpKind::ConstInt(1i64 << 32), HirTypeTable::U64);
+        let reg_lo = self.push_op(
+            HirOpKind::Binary {
+                op: HirBinOp::BitOr,
+                lhs: n_low32,
+                rhs: y_one_hi,
+            },
+            HirTypeTable::U64,
+        );
+        let reg_hi = self.push_op(HirOpKind::ConstInt(1), HirTypeTable::U64);
+        Ok((reg_lo, reg_hi))
+    }
+
+    fn construct_dim3_temp(
+        &mut self,
+        args: &[HirOpId],
+        scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        if args.is_empty() || args.len() > 3 {
+            return Err(format!("`dim3(...)` expects 1 to 3 arguments, got {}", args.len()));
+        }
+        let (dim3_sid, dim3_tid) = self
+            .ctx
+            .types
+            .dim3_struct_and_type()
+            .ok_or_else(|| "builtin `dim3` struct missing".to_string())?;
+        let vx = self.coerce_op(args[0], HirTypeTable::U32);
+        let vy = if let Some(&a1) = args.get(1) {
+            self.coerce_op(a1, HirTypeTable::U32)
+        } else {
+            self.push_op(HirOpKind::ConstInt(1), HirTypeTable::U32)
+        };
+        let vz = if let Some(&a2) = args.get(2) {
+            self.coerce_op(a2, HirTypeTable::U32)
+        } else {
+            self.push_op(HirOpKind::ConstInt(1), HirTypeTable::U32)
+        };
+
+        let tmp_sym = self.declare_sym(String::new(), dim3_tid, scope, false);
+        self.symbols[tmp_sym.0 as usize].address_taken = true;
+        let decl_sid = self.push_stmt(
+            HirStmt::VarDecl {
+                sym: tmp_sym,
+                init: None,
+            },
+            scope,
+        );
+        self.pending_pre_stmts.push(decl_sid);
+
+        for (fidx, fval) in [(0u16, vx), (1u16, vy), (2u16, vz)] {
+            let base_op = self.push_op(HirOpKind::Var(tmp_sym), dim3_tid);
+            let assign_sid = self.push_stmt(
+                HirStmt::Assign {
+                    target: HirLValue::Field {
+                        base: base_op,
+                        struct_id: dim3_sid,
+                        field_idx: fidx,
+                        is_arrow: true,
+                    },
+                    value: fval,
+                },
+                scope,
+            );
+            self.pending_pre_stmts.push(assign_sid);
+        }
+
+        Ok(self.push_op(HirOpKind::Var(tmp_sym), dim3_tid))
+    }
+
+    fn lower_dim3_ctor_paren(
+        &mut self,
+        lparen: usize,
+        rparen: usize,
+        scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        let inner_d = self.dyck.depth[lparen] + 1;
+        let mut args = Vec::new();
+        let mut seg_s = lparen + 1;
+        let mut i = seg_s;
+        while i <= rparen {
+            if i == rparen || (self.dyck.depth[i] == inner_d && self.tokens.kinds[i] == TokKind::Comma) {
+                if i > seg_s {
+                    args.push(self.lower_expr_span(seg_s, i, scope)?);
+                }
+                seg_s = i + 1;
+            }
+            i += 1;
+        }
+        self.construct_dim3_temp(&args, scope)
     }
 
     fn try_match_var_decl(
         &mut self,
         start: usize,
         end: usize,
-    ) -> Result<Option<(TypeId, String, Option<(usize, usize)>)>, String> {
+    ) -> Result<Option<(TypeId, String, HirVarStorage, VarDeclInit)>, String> {
         if end <= start + 1 {
             return Ok(None);
         }
+        // Strip leading `extern`, `static`, `__shared__` storage qualifiers on local declarations.
+        let mut s = start;
+        let mut has_extern = false;
+        let mut has_shared = false;
+        while s < end {
+            match self.tokens.kinds[s] {
+                TokKind::KwExtern => {
+                    has_extern = true;
+                    s += 1;
+                }
+                TokKind::KwStatic => {
+                    s += 1;
+                }
+                TokKind::KwShared => {
+                    has_shared = true;
+                    s += 1;
+                }
+                _ => break,
+            }
+        }
+        if end <= s + 1 {
+            return Ok(None);
+        }
+
         let base_d = self.dyck.depth[start];
         let mut eq_pos = None;
-        for i in start..end {
+        for i in s..end {
             if self.dyck.depth[i] == base_d && self.tokens.kinds[i] == TokKind::Assign {
                 eq_pos = Some(i);
                 break;
             }
         }
         let decl_end = eq_pos.unwrap_or(end);
-        if decl_end <= start + 1 {
+        if decl_end <= s + 1 {
             return Ok(None);
         }
+
+        // Case A: Array declarator `<Type> <name> [ <N>? ]` (`float h_in[64];`, `__shared__ float tile[64];`, `extern __shared__ float dyn_smem[];`)
+        if eq_pos.is_none() && self.tokens.kinds[decl_end - 1] == TokKind::RBracket {
+            let open_br = self.dyck.match_idx[decl_end - 1] as usize;
+            if open_br > s + 1 && self.tokens.kinds[open_br - 1] == TokKind::Ident {
+                let name_tok = open_br - 1;
+                if let Some(spec) =
+                    try_parse_type_slice(self.src, self.tokens, s, name_tok, &self.known_types)
+                {
+                    let elem_ty = self.ctx.types.resolve_parsed_type(&spec, self.type_subst)?;
+                    let ptr_ty = self.ctx.types.intern_ptr(elem_ty);
+                    let var_name = self.tokens.text(self.src, name_tok).to_string();
+                    let elem_sz = self.ctx.types.size_of(elem_ty).max(1);
+                    let elem_al = self.ctx.types.align_of(elem_ty).max(4);
+
+                    if open_br + 1 == decl_end - 1 {
+                        if !(has_extern && has_shared) {
+                            return Err(format!(
+                                "unsized array `{var_name}[]` requires `extern __shared__`"
+                            ));
+                        }
+                        return Ok(Some((
+                            ptr_ty,
+                            var_name,
+                            HirVarStorage::SharedExternDynamic { align: 16 },
+                            VarDeclInit::None,
+                        )));
+                    }
+
+                    if open_br + 2 != decl_end - 1
+                        || self.tokens.kinds[open_br + 1] != TokKind::IntLit
+                    {
+                        return Err(format!(
+                            "array `{var_name}[...]` bound must be an integer literal"
+                        ));
+                    }
+                    let count = crate::expr_ansv::parse_int_literal(
+                        self.tokens.text(self.src, open_br + 1),
+                    )?
+                    .bits as u32;
+                    let byte_size = (count.max(1)) * elem_sz;
+                    let storage = if has_shared {
+                        HirVarStorage::SharedStatic {
+                            byte_size,
+                            align: elem_al,
+                            is_array: true,
+                        }
+                    } else {
+                        HirVarStorage::LocalArray {
+                            byte_size,
+                            elem_align: elem_al,
+                        }
+                    };
+                    return Ok(Some((ptr_ty, var_name, storage, VarDeclInit::None)));
+                }
+            }
+        }
+
+        // Case B: C++-style `dim3 grid(4, 1, 1);` constructor variable declaration
+        if eq_pos.is_none() && self.tokens.kinds[decl_end - 1] == TokKind::RParen {
+            let open_p = self.dyck.match_idx[decl_end - 1] as usize;
+            if open_p > s + 1 && self.tokens.kinds[open_p - 1] == TokKind::Ident {
+                let name_tok = open_p - 1;
+                if let Some(spec) =
+                    try_parse_type_slice(self.src, self.tokens, s, name_tok, &self.known_types)
+                {
+                    let ty = self.ctx.types.resolve_parsed_type(&spec, self.type_subst)?;
+                    if let Some((_, dim3_tid)) = self.ctx.types.dim3_struct_and_type()
+                        && ty == dim3_tid
+                    {
+                        let var_name = self.tokens.text(self.src, name_tok).to_string();
+                        return Ok(Some((
+                            ty,
+                            var_name,
+                            HirVarStorage::Auto,
+                            VarDeclInit::Dim3Ctor(open_p, decl_end - 1),
+                        )));
+                    }
+                }
+            }
+        }
+
         let name_tok = decl_end - 1;
         if self.tokens.kinds[name_tok] != TokKind::Ident {
             return Ok(None);
         }
         let Some(spec) =
-            try_parse_type_slice(self.src, self.tokens, start, name_tok, &self.known_types)
+            try_parse_type_slice(self.src, self.tokens, s, name_tok, &self.known_types)
         else {
             return Ok(None);
         };
         let ty = self.ctx.types.resolve_parsed_type(&spec, self.type_subst)?;
         let var_name = self.tokens.text(self.src, name_tok).to_string();
-        let init_range = eq_pos.map(|eq| (eq + 1, end));
-        Ok(Some((ty, var_name, init_range)))
+        let storage = if has_shared {
+            HirVarStorage::SharedStatic {
+                byte_size: self.ctx.types.size_of(ty).max(4),
+                align: self.ctx.types.align_of(ty).max(4),
+                is_array: false,
+            }
+        } else {
+            HirVarStorage::Auto
+        };
+        let init_kind = match eq_pos {
+            Some(eq) => VarDeclInit::Expr(eq + 1, end),
+            None => VarDeclInit::None,
+        };
+        Ok(Some((ty, var_name, storage, init_kind)))
     }
 
     fn lower_expr_span(
@@ -1708,20 +2554,50 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     ) -> Result<HirOpId, String> {
         match &tree.kinds[node as usize] {
             ExprNodeKind::Ident(name) => {
-                let sym = self
-                    .lookup_sym(name, scope)
-                    .ok_or_else(|| format!("undefined variable `{name}`"))?;
-                self.symbols[sym.0 as usize].address_taken = true;
-                let vty = self.symbols[sym.0 as usize].ty;
-                let pty = self.ctx.types.intern_ptr(vty);
-                let var_op = self.push_op(HirOpKind::Var(sym), vty);
-                Ok(self.push_op(
-                    HirOpKind::Unary {
-                        op: HirUnaryOp::AddrOf,
-                        arg: var_op,
-                    },
-                    pty,
-                ))
+                if let Some(sym) = self.lookup_sym(name, scope) {
+                    self.symbols[sym.0 as usize].address_taken = true;
+                    let vty = self.symbols[sym.0 as usize].ty;
+                    if matches!(
+                        self.symbols[sym.0 as usize].storage,
+                        HirVarStorage::LocalArray { .. }
+                            | HirVarStorage::SharedStatic { is_array: true, .. }
+                            | HirVarStorage::SharedExternDynamic { .. }
+                    ) {
+                        return Ok(self.push_op(HirOpKind::Var(sym), vty));
+                    }
+                    let pty = self.ctx.types.intern_ptr(vty);
+                    let var_op = self.push_op(HirOpKind::Var(sym), vty);
+                    return Ok(self.push_op(
+                        HirOpKind::Unary {
+                            op: HirUnaryOp::AddrOf,
+                            arg: var_op,
+                        },
+                        pty,
+                    ));
+                }
+                if let Some(&cidx) = self.ctx.constant_var_by_name.get(name) {
+                    let cv = &self.ctx.constant_vars[cidx as usize];
+                    let pty = self.ctx.types.intern_ptr(cv.elem_ty);
+                    let cv_op = self.push_op(
+                        HirOpKind::ConstantVar {
+                            idx: cidx,
+                            is_array: cv.is_array,
+                        },
+                        cv.var_ty,
+                    );
+                    return if cv.is_array {
+                        Ok(cv_op)
+                    } else {
+                        Ok(self.push_op(
+                            HirOpKind::Unary {
+                                op: HirUnaryOp::AddrOf,
+                                arg: cv_op,
+                            },
+                            pty,
+                        ))
+                    };
+                }
+                Err(format!("undefined variable `{name}`"))
             }
             _ => self.lower_cartesian_node(tree, node, scope),
         }
@@ -1743,8 +2619,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 is_long,
             }) => {
                 let ty = if *is_unsigned {
-                    HirTypeTable::U64
-                } else if *is_long {
+                    if *is_long || *bits > (u32::MAX as u64) {
+                        HirTypeTable::U64
+                    } else {
+                        HirTypeTable::U32
+                    }
+                } else if *is_long || *bits > (i32::MAX as u64) {
                     HirTypeTable::I64
                 } else {
                     HirTypeTable::I32
@@ -1767,11 +2647,24 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 Ok(self.push_op(HirOpKind::StringAddr(str_idx), pty))
             }
             ExprNodeKind::Ident(name) => {
-                let sym = self
-                    .lookup_sym(name, scope)
-                    .ok_or_else(|| format!("undefined identifier `{name}`"))?;
-                let ty = self.symbols[sym.0 as usize].ty;
-                Ok(self.push_op(HirOpKind::Var(sym), ty))
+                if let Some(sym) = self.lookup_sym(name, scope) {
+                    let ty = self.symbols[sym.0 as usize].ty;
+                    return Ok(self.push_op(HirOpKind::Var(sym), ty));
+                }
+                if let Some(&cidx) = self.ctx.constant_var_by_name.get(name) {
+                    let cv = &self.ctx.constant_vars[cidx as usize];
+                    return Ok(self.push_op(
+                        HirOpKind::ConstantVar {
+                            idx: cidx,
+                            is_array: cv.is_array,
+                        },
+                        cv.var_ty,
+                    ));
+                }
+                if let Some((cval, cty)) = lookup_builtin_cuda_constant(name) {
+                    return Ok(self.push_op(HirOpKind::ConstInt(cval), cty));
+                }
+                Err(format!("undefined identifier `{name}`"))
             }
             ExprNodeKind::TemplateIdent { name, .. } => {
                 Err(format!("template `{name}` referenced without call `(...)`"))
@@ -1863,6 +2756,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             ("blockDim", "y") => Some(GpuBuiltin::BlockDimY),
                             ("blockDim", "z") => Some(GpuBuiltin::BlockDimZ),
                             ("gridDim", "x") => Some(GpuBuiltin::GridDimX),
+                            ("gridDim", "y") => Some(GpuBuiltin::GridDimY),
+                            ("gridDim", "z") => Some(GpuBuiltin::GridDimZ),
                             _ => None,
                         } {
                             return Ok(
@@ -2073,6 +2968,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     lowered_args.push(self.lower_cartesian_node(tree, an, scope)?);
                 }
 
+                // Builtin `dim3(x[, y[, z]])` struct constructor call
+                if let ExprNodeKind::Ident(name) = &tree.kinds[callee_node as usize]
+                    && name == "dim3"
+                {
+                    return self.construct_dim3_temp(&lowered_args, scope);
+                }
+
                 let (callee_sym, ret_ty, expected_param_tys) = match &tree.kinds[callee_node as usize]
                 {
                     ExprNodeKind::TemplateIdent { name, type_args } => {
@@ -2084,16 +2986,33 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         self.resolve_template_call(name, concrete_args)?
                     }
                     ExprNodeKind::Ident(name) => {
-                        if let Some((rty, ptys, _)) = self.ctx.get_func_sig(name).cloned() {
+                        let arg_tys: Vec<TypeId> = lowered_args
+                            .iter()
+                            .map(|&op| self.ops[op.0 as usize].ty)
+                            .collect();
+                        if matches!(
+                            self.exec_space,
+                            ExecSpace::GlobalKernel | ExecSpace::Device | ExecSpace::HostDevice
+                        ) && let Some(intrin) =
+                            resolve_cuda_device_intrinsic(name, &arg_tys, self.ctx.types)?
+                        {
+                            intrin
+                        } else if let Some((rty, ptys, _)) = self.ctx.get_func_sig(name).cloned() {
                             (name.clone(), rty, ptys)
                         } else if let Some(&tmpl_id) = self.ctx.template_by_name.get(name) {
                             // Deduce template type parameters directly from call argument types!
-                            let arg_tys: Vec<TypeId> = lowered_args
-                                .iter()
-                                .map(|&op| self.ops[op.0 as usize].ty)
-                                .collect();
                             let deduced = self.deduce_template_args(tmpl_id, &arg_tys)?;
                             self.resolve_template_call(name, deduced)?
+                        } else if let Some((rty, ptys)) =
+                            resolve_builtin_cudart_host_func(name, lowered_args.len(), self.ctx.types)
+                        {
+                            self.ctx.auto_externs.push(HirExternFunc {
+                                name: name.clone(),
+                                exec_space: ExecSpace::Host,
+                                ret_ty: rty,
+                                param_tys: ptys.clone(),
+                            });
+                            (name.clone(), rty, ptys)
                         } else {
                             return Err(format!("call to undeclared function `{name}`"));
                         }
@@ -2275,6 +3194,12 @@ fn unify_template_param(
     }
 }
 
+enum VarDeclInit {
+    None,
+    Expr(usize, usize),
+    Dim3Ctor(usize, usize),
+}
+
 fn promote_numeric_type(a: TypeId, b: TypeId) -> TypeId {
     if a == b {
         return a;
@@ -2287,6 +3212,9 @@ fn promote_numeric_type(a: TypeId, b: TypeId) -> TypeId {
     }
     if a == HirTypeTable::I64 || b == HirTypeTable::I64 {
         return HirTypeTable::I64;
+    }
+    if a == HirTypeTable::U32 || b == HirTypeTable::U32 {
+        return HirTypeTable::U32;
     }
     HirTypeTable::I32
 }
@@ -2321,12 +3249,15 @@ fn lower_function_body<B: ComputeBackend>(
         type_subst,
         known_types,
         ctx,
+        exec_space,
         ret_ty,
         symbols: Vec::new(),
         ops: Vec::new(),
         call_args: Vec::new(),
         stmts: Vec::new(),
         block_items: Vec::new(),
+        inline_asms: Vec::new(),
+        pending_pre_stmts: Vec::new(),
         ast_parents: Vec::new(),
         ast_is_scope: Vec::new(),
         scope_decls: Vec::new(),
@@ -2359,6 +3290,7 @@ fn lower_function_body<B: ComputeBackend>(
         stmts: builder.stmts,
         block_items: builder.block_items,
         body_slice,
+        inline_asms: builder.inline_asms,
         scope_euler,
     })
 }
