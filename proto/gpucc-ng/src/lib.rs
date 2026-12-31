@@ -432,6 +432,7 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
         gc_sections: opts.gc_sections,
         icf: opts.icf,
         merge_strings: opts.merge_strings,
+        ..LinkerConfig::default()
     };
     let linked = link_mapped_inputs(&link_inputs, &link_cfg)
         .map_err(|e| format!("gpucc-ld link error: {e}"))?;
