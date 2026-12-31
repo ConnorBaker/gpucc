@@ -15,6 +15,12 @@
 //!    non-trivial classes across `g++ -O2`, `break` / `continue` RAII unwinding, dependent-template and
 //!    `::std` substitution mangling, instantiation depth guard, partial-specialization ordering,
 //!    chained member access / implicit composite destructors, and declarator / `static_assert` parsing.
+//!
+//! Every host-toolchain step (`g++`, `gcc`, `nm`, `c++filt`, `ptxas`, running a linked binary) is
+//! resolved through `$PATH` and skipped when unavailable (a pure Nix `checkPhase` has none of
+//! them); the pure-Rust `gpucc-ir` assertions of each test always run.
+
+mod common;
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs;
@@ -29,20 +35,25 @@ use gpucc_ir::itanium_mangle::{
 };
 use gpucc_ir::{compile_pipeline, compile_to_target, emit_target_artifact, TargetArch};
 
-const PTXAS_BIN_FALLBACK: &str =
-    "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
-
 fn find_ptxas() -> Option<PathBuf> {
-    if Command::new("ptxas")
-        .arg("--version")
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
-    {
-        return Some(PathBuf::from("ptxas"));
+    common::try_ptxas()
+}
+
+/// `true` when every tool in `tools` is on `$PATH` and the host is one `gpucc-ir` emits objects
+/// for, i.e. the host-toolchain step of `test` can run. Otherwise prints a skip note: callers
+/// skip ONLY that step, after their pure-Rust assertions ran.
+fn host_tools_or_skip(test: &str, tools: &[&str]) -> bool {
+    if !cfg!(any(target_arch = "aarch64", target_arch = "x86_64")) {
+        common::skip_note(test, "host architecture is neither aarch64 nor x86_64");
+        return false;
     }
-    let fb = PathBuf::from(PTXAS_BIN_FALLBACK);
-    fb.exists().then_some(fb)
+    for tool in tools {
+        if common::host_tool(tool).is_none() {
+            common::skip_note(test, &format!("host `{tool}` unavailable, skipping the host toolchain step"));
+            return false;
+        }
+    }
+    true
 }
 
 /// Per-test scratch directory under the platform temp dir (`$TMPDIR` inside a Nix sandbox).
@@ -168,18 +179,23 @@ static int finish(const char* tag) {
 }
 "#;
 
-fn cxxfilt_demangle(sym: &str) -> String {
+/// Assert that the host `c++filt` demangles `sym` to `expected` (skipped without `c++filt`).
+fn assert_cxxfilt_demangles(test: &str, sym: &str, expected: &str) {
+    if !host_tools_or_skip(test, &["c++filt"]) {
+        return;
+    }
     let out = Command::new("c++filt")
         .arg("--no-strip-underscore")
         .arg(sym)
         .output()
         .expect("failed to invoke c++filt");
     assert!(out.status.success(), "c++filt failed on `{sym}`");
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "c++filt of `{sym}`");
 }
 
 #[test]
 fn itanium_abi_differential_against_cxxfilt_and_gxx_nm() {
+    const TEST: &str = "itanium_abi_differential_against_cxxfilt_and_gxx_nm";
     // 1. Verify base-36 Itanium `S<seq-id>_` substitution sequence IDs!
     assert_eq!(format_seq_id(0), "_");
     assert_eq!(format_seq_id(1), "0_");
@@ -238,9 +254,10 @@ fn itanium_abi_differential_against_cxxfilt_and_gxx_nm() {
         ],
     });
     assert_eq!(all_builtins, "_Z11all_scalarsbcahstijlmxyfd");
-    assert_eq!(
-        cxxfilt_demangle(&all_builtins),
-        "all_scalars(bool, char, signed char, unsigned char, short, unsigned short, int, unsigned int, long, unsigned long, long long, unsigned long long, float, double)"
+    assert_cxxfilt_demangles(
+        TEST,
+        &all_builtins,
+        "all_scalars(bool, char, signed char, unsigned char, short, unsigned short, int, unsigned int, long, unsigned long, long long, unsigned long long, float, double)",
     );
 
     // 4. Pointers, lvalue/rvalue references, const qualifiers & `S_` / `S0_` substitution!
@@ -329,9 +346,10 @@ fn itanium_abi_differential_against_cxxfilt_and_gxx_nm() {
         layout_offset,
         "_ZNK4cute6LayoutINS_5ShapeILi4ELi8EEENS_6StrideILm16ELin1EEEE6offsetERKS2_PS4_"
     );
-    assert_eq!(
-        cxxfilt_demangle(&layout_offset),
-        "cute::Layout<cute::Shape<4, 8>, cute::Stride<16ul, -1> >::offset(cute::Shape<4, 8> const&, cute::Stride<16ul, -1>*) const"
+    assert_cxxfilt_demangles(
+        TEST,
+        &layout_offset,
+        "cute::Layout<cute::Shape<4, 8>, cute::Stride<16ul, -1> >::offset(cute::Shape<4, 8> const&, cute::Stride<16ul, -1>*) const",
     );
 
     // 6. Differential check: compile identical C++17 source with BOTH `gpucc-ir` and the host `g++ -std=c++17 -c`
@@ -395,33 +413,35 @@ fn itanium_abi_differential_against_cxxfilt_and_gxx_nm() {
     let gxx_o = dir.join("gxx.o");
     fs::write(&cpp_path, diff_cpp).unwrap();
 
-    let gxx_res = Command::new("g++")
-        .args([
-            "-std=c++17",
-            "-O0",
-            "-fno-inline",
-            "-c",
-            cpp_path.to_str().unwrap(),
-            "-o",
-            gxx_o.to_str().unwrap(),
-        ])
-        .output()
-        .expect("failed to invoke g++");
-    assert!(
-        gxx_res.status.success(),
-        "g++ failed: {}",
-        String::from_utf8_lossy(&gxx_res.stderr)
-    );
+    let gxx_syms: Option<HashSet<String>> = host_tools_or_skip(TEST, &["g++", "nm"]).then(|| {
+        let gxx_res = Command::new("g++")
+            .args([
+                "-std=c++17",
+                "-O0",
+                "-fno-inline",
+                "-c",
+                cpp_path.to_str().unwrap(),
+                "-o",
+                gxx_o.to_str().unwrap(),
+            ])
+            .output()
+            .expect("failed to invoke g++");
+        assert!(
+            gxx_res.status.success(),
+            "g++ failed: {}",
+            String::from_utf8_lossy(&gxx_res.stderr)
+        );
 
-    let nm_out = Command::new("nm")
-        .arg("--defined-only")
-        .arg(&gxx_o)
-        .output()
-        .expect("failed to invoke nm");
-    let gxx_syms: HashSet<String> = String::from_utf8_lossy(&nm_out.stdout)
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(2).map(|s| s.to_string()))
-        .collect();
+        let nm_out = Command::new("nm")
+            .arg("--defined-only")
+            .arg(&gxx_o)
+            .output()
+            .expect("failed to invoke nm");
+        String::from_utf8_lossy(&nm_out.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().nth(2).map(|s| s.to_string()))
+            .collect()
+    });
 
     let pipeline =
         compile_pipeline(&[("diff.cpp", diff_cpp)], &ParallelCpuBackend::with_threads(4))
@@ -452,10 +472,12 @@ fn itanium_abi_differential_against_cxxfilt_and_gxx_nm() {
         "_Z15templ_scale_refIiLi42EET_S0_RKS0_PS0_",
         "_Z15templ_scale_refIiLin1EET_S0_RKS0_PS0_",
     ] {
-        assert!(
-            gxx_syms.contains(expected_sym),
-            "g++ symbol table missing `{expected_sym}`; g++ had: {gxx_syms:?}"
-        );
+        if let Some(gxx_syms) = &gxx_syms {
+            assert!(
+                gxx_syms.contains(expected_sym),
+                "g++ symbol table missing `{expected_sym}`; g++ had: {gxx_syms:?}"
+            );
+        }
         assert!(
             gpucc_syms.contains(expected_sym),
             "gpucc-ir symbol table missing `{expected_sym}`; gpucc-ir had: {gpucc_syms:?}"
@@ -567,6 +589,10 @@ fn constexpr_eval_nttp_if_constexpr_pruning_and_static_assert() {
     let exe_path = dir.join("valid_constexpr_bin");
     fs::write(&obj_path, &obj).unwrap();
 
+    if !host_tools_or_skip("constexpr_eval_nttp_if_constexpr_pruning_and_static_assert", &["gcc"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let link = Command::new("gcc")
         .args([
             obj_path.to_str().unwrap(),
@@ -879,6 +905,10 @@ int main() {
     let exe_path = dir.join("cute_verify_bin");
     fs::write(&drv_path, driver_cpp).unwrap();
 
+    if !host_tools_or_skip("cute_layout_partial_specialization_tiled_gemm_raii_and_ptxas_sm90", &["g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let link = Command::new("g++")
         .args([
             "-std=c++17",
@@ -1129,6 +1159,10 @@ int main() {
     let exe_path = dir.join("live_itanium_cross_bin");
     fs::write(&gxx_caller_path, gxx_caller_cpp).unwrap();
 
+    if !host_tools_or_skip("live_itanium_abi_cross_link_with_gxx_o2_on_arm64", &["g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let gxx_compile = Command::new("g++")
         .args([
             "-std=c++17",
@@ -1364,6 +1398,10 @@ fn cxx17_auto_references_lambda_captures_all_4_folds_and_nested_raii() {
     let exe_path = dir.join("deep_bin");
     fs::write(&obj_path, &obj).unwrap();
 
+    if !host_tools_or_skip("cxx17_auto_references_lambda_captures_all_4_folds_and_nested_raii", &["gcc"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let link = Command::new("gcc")
         .args([obj_path.to_str().unwrap(), "-o", exe_path.to_str().unwrap()])
         .output()
@@ -1433,22 +1471,23 @@ fn cli_end_to_end_cxx17_elf_linkage_and_ptx_targets() {
         );
     }
 
-    let readelf = Command::new("readelf")
-        .args(["-W", "-s", x86_o.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let symtab = String::from_utf8_lossy(&readelf.stdout);
+    // Read the symbol table with the dependency-free ELF reader (no host `readelf` needed).
+    let x86_elf = common::parse_elf64(&fs::read(&x86_o).unwrap());
+    assert_eq!(x86_elf.e_machine, common::EM_X86_64);
+    let symtab = &x86_elf.symbols;
     assert!(
-        symtab.contains("_Z10host_entryi"),
-        "expected Itanium _Z10host_entryi in x86_64 ELF:\n{symtab}"
+        x86_elf.defined_symbol("_Z10host_entryi").is_some(),
+        "expected Itanium _Z10host_entryi in x86_64 ELF:\n{symtab:?}"
     );
-    assert!(
-        symtab.contains("_ZN4cute8add_rankIiEET_S1_"),
-        "expected Itanium template _ZN4cute8add_rankIiEET_S1_ in x86_64 ELF:\n{symtab}"
-    );
-    assert!(
-        symtab.contains("WEAK"),
-        "expected STB_WEAK linkage on C++17 template instantiation:\n{symtab}"
+    let add_rank = x86_elf
+        .defined_symbol("_ZN4cute8add_rankIiEET_S1_")
+        .unwrap_or_else(|| {
+            panic!("expected Itanium template _ZN4cute8add_rankIiEET_S1_ in x86_64 ELF:\n{symtab:?}")
+        });
+    const STB_WEAK: u8 = 2;
+    assert_eq!(
+        add_rank.bind, STB_WEAK,
+        "expected STB_WEAK linkage on C++17 template instantiation:\n{symtab:?}"
     );
 
     if let Some(ptxas) = find_ptxas() {
@@ -1651,6 +1690,10 @@ int main() {{
     assert_eq!(std::mem::size_of::<gpucc_ir::mir::MirInst>(), 16);
 
     let gpucc_o = gpucc_compile(&dir, "bug01_gpucc", &gpucc_src);
+    if !host_tools_or_skip("redteam_bug01_sret_return_of_nontrivial_class_across_gxx_o2", &["g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let gxx_o = gxx_compile(&dir, "bug01_gxx", &gxx_src, &["-O2", "-Wall", "-Wextra"]);
     let stdout = link_and_run(&dir, "bug01_bin", &[&gxx_o, &gpucc_o]);
     assert!(stdout.contains("BUG01_SRET_OK"), "unexpected output:\n{stdout}");
@@ -1791,20 +1834,24 @@ int main() {{
 "#
     );
 
-    let driver_o = gxx_compile(&dir, "bug02_driver", &driver_src, &["-O2", "-Wall", "-Wextra"]);
-    // Same source through gpucc-ir and through g++ itself: both must produce the expected trace.
-    let gpucc_o = gpucc_compile(&dir, "bug02_gpucc", loops_src);
-    let gxx_ref_o = gxx_compile(&dir, "bug02_gxx_ref", loops_src, &["-O2"]);
-    let gpucc_out = link_and_run(&dir, "bug02_gpucc_bin", &[&driver_o, &gpucc_o]);
-    let gxx_out = link_and_run(&dir, "bug02_gxx_bin", &[&driver_o, &gxx_ref_o]);
-    assert!(gxx_out.contains("BUG02_LOOPS_OK"), "g++ reference disagrees:\n{gxx_out}");
-    assert!(gpucc_out.contains("BUG02_LOOPS_OK"), "unexpected output:\n{gpucc_out}");
-
     // Jump statements outside a loop are rejected instead of being miscompiled.
     let err = gpucc_compile_error("int f(int x) { if (x) break; return x; }");
     assert!(err.contains("`break` statement is not inside a loop"), "{err}");
     let err = gpucc_compile_error("int f(int x) { continue; return x; }");
     assert!(err.contains("`continue` statement is not inside a loop"), "{err}");
+
+    // Same source through gpucc-ir and through g++ itself: both must produce the expected trace.
+    let gpucc_o = gpucc_compile(&dir, "bug02_gpucc", loops_src);
+    if !host_tools_or_skip("redteam_bug02_break_continue_raii_event_trace", &["g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    let driver_o = gxx_compile(&dir, "bug02_driver", &driver_src, &["-O2", "-Wall", "-Wextra"]);
+    let gxx_ref_o = gxx_compile(&dir, "bug02_gxx_ref", loops_src, &["-O2"]);
+    let gpucc_out = link_and_run(&dir, "bug02_gpucc_bin", &[&driver_o, &gpucc_o]);
+    let gxx_out = link_and_run(&dir, "bug02_gxx_bin", &[&driver_o, &gxx_ref_o]);
+    assert!(gxx_out.contains("BUG02_LOOPS_OK"), "g++ reference disagrees:\n{gxx_out}");
+    assert!(gpucc_out.contains("BUG02_LOOPS_OK"), "unexpected output:\n{gpucc_out}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -1895,6 +1942,10 @@ int main() {{
     );
 
     let gpucc_o = gpucc_compile(&dir, "bug03_gpucc", &gpucc_src);
+    if !host_tools_or_skip("redteam_bug03_by_value_class_argument_elision_and_copy_ctor_balance", &["g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let gxx_o = gxx_compile(&dir, "bug03_gxx", &gxx_src, &["-O2", "-Wall", "-Wextra"]);
     let stdout = link_and_run(&dir, "bug03_bin", &[&gxx_o, &gpucc_o]);
     assert!(stdout.contains("BUG03_BYVAL_OK"), "unexpected output:\n{stdout}");
@@ -1991,8 +2042,12 @@ int main() {
     return 0;
 }
 "#;
-    let driver_o = gxx_compile(&dir, "diff_driver", driver_src, &["-O2"]);
     let gpucc_o = gpucc_compile(&dir, "diff_gpucc", src);
+    if !host_tools_or_skip("redteam_bug01_03_class_prvalue_ctor_dtor_events_match_gxx", &["g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    let driver_o = gxx_compile(&dir, "diff_driver", driver_src, &["-O2"]);
     let gxx_ref_o = gxx_compile(&dir, "diff_gxx_ref", src, &["-O2", "-fno-elide-constructors"]);
     let gpucc_out = link_and_run(&dir, "diff_gpucc_bin", &[&driver_o, &gpucc_o]);
     let gxx_out = link_and_run(&dir, "diff_gxx_bin", &[&driver_o, &gxx_ref_o]);
@@ -2043,34 +2098,39 @@ namespace std {
 }
 "#;
 
-    let gxx_o = gxx_compile(&dir, "mangle_gxx", src, &["-O0"]);
+    const TEST: &str =
+        "redteam_bug04_05_dependent_template_and_std_substitution_mangling_nm_differential";
     let gpucc_o = gpucc_compile(&dir, "mangle_gpucc", src);
-    let gxx_syms = nm_defined_functions(&gxx_o);
-    let gpucc_syms = nm_defined_functions(&gpucc_o);
-    assert_eq!(
-        gpucc_syms, gxx_syms,
-        "gpucc-ir and g++ disagree on the mangled function symbols"
-    );
+    if host_tools_or_skip(TEST, &["g++", "nm"]) {
+        let gxx_o = gxx_compile(&dir, "mangle_gxx", src, &["-O0"]);
+        let gxx_syms = nm_defined_functions(&gxx_o);
+        let gpucc_syms = nm_defined_functions(&gpucc_o);
+        assert_eq!(
+            gpucc_syms, gxx_syms,
+            "gpucc-ir and g++ disagree on the mangled function symbols"
+        );
 
-    for expected in [
-        // Bug #4: byte-for-byte with g++.
-        "_Z9unbox_depIiET_RKN2ns3BoxIS0_Lin5EEEPKS0_",
-        "_Z7unbox_nIiLi7EET_RKN2ns3BoxIS0_XT0_EEE",
-        "_Z3twoIiLi7EET_RKN2ns3BoxIS0_XT0_EEEPNS2_IlXT0_EEEPS3_",
-        "_Z6ptrboxIiEiPN2ns3BoxIPT_Li3EEEPNS1_IRKS2_Li3EEE",
-        // Bug #5: a repeated `std::` entity is a substitution, not a second `St...`.
-        "_Z9sum_pairsRKSt4pairIllES2_",
-        "_Z9mix_pairsRKSt4pairIllERKS_IiiE",
-        "_Z6sub_abRKNSt3sub5AlphaERKNS_4BetaE",
-        "_Z8sub_manyPiPS_PKiPKlPPlRKNSt3sub5AlphaERKNS7_4BetaE",
-        "_ZSt5stdfnRKNSt3sub5AlphaERKNS_4BetaEPSt4pairIiiEPS6_IliE",
-    ] {
-        assert!(gxx_syms.contains(expected), "g++ lacks `{expected}`: {gxx_syms:?}");
-        assert!(gpucc_syms.contains(expected), "gpucc-ir lacks `{expected}`: {gpucc_syms:?}");
+        for expected in [
+            // Bug #4: byte-for-byte with g++.
+            "_Z9unbox_depIiET_RKN2ns3BoxIS0_Lin5EEEPKS0_",
+            "_Z7unbox_nIiLi7EET_RKN2ns3BoxIS0_XT0_EEE",
+            "_Z3twoIiLi7EET_RKN2ns3BoxIS0_XT0_EEEPNS2_IlXT0_EEEPS3_",
+            "_Z6ptrboxIiEiPN2ns3BoxIPT_Li3EEEPNS1_IRKS2_Li3EEE",
+            // Bug #5: a repeated `std::` entity is a substitution, not a second `St...`.
+            "_Z9sum_pairsRKSt4pairIllES2_",
+            "_Z9mix_pairsRKSt4pairIllERKS_IiiE",
+            "_Z6sub_abRKNSt3sub5AlphaERKNS_4BetaE",
+            "_Z8sub_manyPiPS_PKiPKlPPlRKNSt3sub5AlphaERKNS7_4BetaE",
+            "_ZSt5stdfnRKNSt3sub5AlphaERKNS_4BetaEPSt4pairIiiEPS6_IliE",
+        ] {
+            assert!(gxx_syms.contains(expected), "g++ lacks `{expected}`: {gxx_syms:?}");
+            assert!(gpucc_syms.contains(expected), "gpucc-ir lacks `{expected}`: {gpucc_syms:?}");
+        }
     }
-    assert_eq!(
-        cxxfilt_demangle("_Z9unbox_depIiET_RKN2ns3BoxIS0_Lin5EEEPKS0_"),
-        "int unbox_dep<int>(ns::Box<int, -5> const&, int const*)"
+    assert_cxxfilt_demangles(
+        TEST,
+        "_Z9unbox_depIiET_RKN2ns3BoxIS0_Lin5EEEPKS0_",
+        "int unbox_dep<int>(ns::Box<int, -5> const&, int const*)",
     );
 
     // The mangler itself: `std::pair<long, long>` twice, and the dependent `X T0_ E` argument.
@@ -2196,6 +2256,10 @@ fn redteam_bug06_template_instantiation_depth_guard() {
         int main() { return rt_down<100>() - 100 + 42; }
         "#,
     );
+    if !host_tools_or_skip("redteam_bug06_template_instantiation_depth_guard", &["gcc"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let exe = dir.join("finite_depth_bin");
     run_ok(
         Command::new("gcc").arg(&ok_o).arg("-o").arg(&exe),
@@ -2240,13 +2304,6 @@ fn redteam_bug07_partial_specialization_two_way_ordering_and_ambiguity() {
         }
         "#,
     );
-    let exe = dir.join("same_ptr_bin");
-    run_ok(
-        Command::new("gcc").arg(&ok_o).arg("-o").arg(&exe),
-        "gcc link of same_ptr",
-    );
-    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(23));
-
     let err = gpucc_compile_error(
         r#"
         template<typename A, typename B> struct Amb { static constexpr int value = 0; };
@@ -2259,6 +2316,17 @@ fn redteam_bug07_partial_specialization_two_way_ordering_and_ambiguity() {
         err.contains("ambiguous partial specializations"),
         "expected an ambiguity error, got: {err}"
     );
+
+    if !host_tools_or_skip("redteam_bug07_partial_specialization_two_way_ordering_and_ambiguity", &["gcc"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    let exe = dir.join("same_ptr_bin");
+    run_ok(
+        Command::new("gcc").arg(&ok_o).arg("-o").arg(&exe),
+        "gcc link of same_ptr",
+    );
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(23));
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2344,6 +2412,10 @@ int main() {{
     );
 
     let gpucc_o = gpucc_compile(&dir, "bug08_gpucc", &gpucc_src);
+    if !host_tools_or_skip("redteam_bug08_chained_member_access_and_implicit_composite_destructor", &["nm", "g++"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     // The implicit destructors exist as (weak, inline-like) Itanium `D1` symbols.
     let syms = nm_defined_functions(&gpucc_o);
     for implicit_dtor in ["_ZN7WrapperD1Ev", "_ZN5Pair2D1Ev", "_ZN4NestD1Ev"] {
@@ -2381,6 +2453,19 @@ int use_box() {
 int main() { return use_box() + 34; }
 "#;
     let gpucc_o = gpucc_compile(&dir, "parse_gpucc", src);
+    // A failing assertion still reports its message, commas and all.
+    let err = gpucc_compile_error(
+        r#"
+        template<bool B> struct Flag { static constexpr bool value = B; };
+        static_assert(Flag<8 < 4>::value, "eight, four");
+        "#,
+    );
+    assert!(err.contains("static_assert failed: eight, four"), "{err}");
+
+    if !host_tools_or_skip("redteam_bug09_10_parenthesized_shift_declarator_and_static_assert_comma", &["g++", "nm", "gcc"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let gxx_o = gxx_compile(&dir, "parse_gxx", src, &["-O0"]);
     // Same out-of-line member symbol as g++ (`Box<Inner<int, 8>>::get()`).
     let member = "_ZN3BoxI5InnerIiLi8EEE3getEv";
@@ -2393,15 +2478,6 @@ int main() { return use_box() + 34; }
         "gcc link of parse_gpucc",
     );
     assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
-
-    // A failing assertion still reports its message, commas and all.
-    let err = gpucc_compile_error(
-        r#"
-        template<bool B> struct Flag { static constexpr bool value = B; };
-        static_assert(Flag<8 < 4>::value, "eight, four");
-        "#,
-    );
-    assert!(err.contains("static_assert failed: eight, four"), "{err}");
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -2414,16 +2490,21 @@ fn redteam_bug11_host_portable_scratch_dir_and_target_arch() {
     assert!(dir.is_dir());
 
     let expected_machine = if cfg!(target_arch = "x86_64") {
-        "X86-64"
+        common::EM_X86_64
     } else {
-        "AArch64"
+        common::EM_AARCH64
     };
     let obj = gpucc_compile(&dir, "host_probe", "int main() { return 42; }");
-    let header = run_ok(Command::new("readelf").arg("-h").arg(&obj), "readelf -h");
-    assert!(
-        header.contains(expected_machine),
-        "host object is not {expected_machine}:\n{header}"
+    // `e_machine` straight from the ELF header (no host `readelf` needed).
+    let header = common::parse_elf64(&fs::read(&obj).unwrap());
+    assert_eq!(
+        header.e_machine, expected_machine,
+        "host object is not EM {expected_machine}"
     );
+    if !host_tools_or_skip("redteam_bug11_host_portable_scratch_dir_and_target_arch", &["gcc"]) {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
     let exe = dir.join("host_probe_bin");
     run_ok(
         Command::new("gcc").arg(&obj).arg("-o").arg(&exe),
