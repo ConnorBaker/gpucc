@@ -9,4 +9,5 @@ members = [
     "gpucc-preproc",
     "gpucc-ehframe",
     "gpucc-hal",
+    "gpucc-as",
 ]

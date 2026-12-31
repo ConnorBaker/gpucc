@@ -115,6 +115,18 @@
               ln -s ${gpucc-proto}/bin/gpucc-vk $out/bin/gpucc-vk
             '';
 
+        gpucc-as =
+          final.runCommand "gpucc-as-${gpucc-proto.version}"
+            {
+              meta = gpucc-proto.meta // {
+                mainProgram = "gpucc-as";
+              };
+            }
+            ''
+              mkdir -p $out/bin
+              ln -s ${gpucc-proto}/bin/gpucc-as $out/bin/gpucc-as
+            '';
+
         # Note: `gpucc-clang-bridge` and its bridge-backed wrappers were removed after `b45eaff`
         # so C++ compilation goes exclusively through the clean-room `gpucc-ir` frontend.
         # A 100% native `gpuccNgStdenv` (driving `gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`)
@@ -140,6 +152,7 @@
             gpucc-ir
             gpucc-ld
             gpucc-vk
+            gpucc-as
             ;
           gpucc-cc-unwrapped = pkgs.gpucc-cc.passthru.unwrapped;
         }

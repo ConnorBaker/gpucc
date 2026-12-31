@@ -1,0 +1,1177 @@
+// ---- mov
+mov %rax, %rbx
+mov %eax, %ebx
+mov %ax, %bx
+mov %al, %bl
+mov %ah, %bl
+mov %sil, %dil
+mov %r8, %r15
+mov %r8d, %eax
+mov %r9w, %cx
+mov %r10b, %al
+mov %spl, %r11b
+movq %rax, %rcx
+movl %eax, %ecx
+movw %ax, %cx
+movb %al, %cl
+mov $1, %eax
+mov $-1, %eax
+mov $0x12345678, %eax
+mov $1, %rax
+mov $-1, %rax
+mov $0x7fffffff, %rax
+mov $0x80000000, %rax
+mov $0xffffffff, %rax
+mov $0x123456789a, %rax
+movq $0x112233445566, %r10
+mov $0xffffffff, %eax
+mov $5, %al
+mov $0xff, %ah
+mov $7, %r8b
+mov $0x1234, %ax
+mov $0x1234, %r9w
+mov $5, %r12
+mov $5, %r12d
+movabs $0x1122334455667788, %rax
+movabs $1, %r11
+movabs $foo, %rax
+movabsq $-1, %rdx
+mov $foo, %eax
+mov $foo, %rax
+movq $foo, %rdi
+movl $foo, %edi
+mov $foo+4, %rdx
+movw $foo, %ax
+movb $foo, %al
+movq $1, (%rax)
+movl $1, (%rax)
+movw $1, (%rax)
+movb $1, (%rax)
+movl $0x12345678, 8(%rsp)
+movq $-1, 8(%rsp)
+movb $0, foo(%rip)
+movl $7, foo(%rip)
+movw $7, foo(%rip)
+movq $7, foo(%rip)
+movl $foo, (%rax)
+movq $foo, 8(%rax)
+mov (%rax), %rbx
+mov (%rax), %ebx
+mov (%rax), %bx
+mov (%rax), %bl
+mov %rbx, (%rax)
+mov %ebx, (%rax)
+mov %bx, (%rax)
+mov %bl, (%rax)
+mov 8(%rax), %rbx
+mov -8(%rbp), %rax
+mov 127(%rax), %rbx
+mov 128(%rax), %rbx
+mov -128(%rax), %rbx
+mov -129(%rax), %rbx
+mov 0x12345678(%rax), %rbx
+mov (%rsp), %rax
+mov 8(%rsp), %rax
+mov (%rbp), %rax
+mov (%r12), %rax
+mov (%r13), %rax
+mov 8(%r12), %rax
+mov 8(%r13), %rax
+mov (%r8), %r9
+mov 0(%rax), %rbx
+mov (%rax,%rbx), %rcx
+mov (%rax,%rbx,2), %rcx
+mov (%rax,%rbx,4), %rcx
+mov (%rax,%rbx,8), %rcx
+mov 16(%rax,%rbx,8), %rcx
+mov 0x1000(%rax,%rbx,8), %rcx
+mov (%rbp,%rbx), %rcx
+mov (%r13,%r14,2), %r15
+mov (%rsp,%rax), %rcx
+mov (,%rbx,8), %rcx
+mov 16(,%rbx,4), %rcx
+mov foo(,%rax,8), %rcx
+mov foo(%rax), %rcx
+mov foo+8(%rax,%rbx,2), %ecx
+mov foo, %eax
+mov 0x1000, %eax
+mov %eax, foo
+mov foo(%rip), %rax
+mov foo(%rip), %eax
+mov foo+4(%rip), %ax
+mov foo-4(%rip), %al
+mov %rax, foo(%rip)
+mov %r15, foo(%rip)
+mov 0x10(%rip), %rax
+mov foo@GOTPCREL(%rip), %rax
+mov foo@GOTPCREL(%rip), %r11
+movl foo@GOTPCREL(%rip), %eax
+mov foo@GOTTPOFF(%rip), %rax
+mov %fs:0, %rax
+mov %fs:0x28, %rax
+mov %gs:(%rax), %rbx
+mov %fs:foo@TPOFF, %eax
+mov %rax, %fs:8(%rbx)
+movq foo@TPOFF(%rax), %rcx
+mov (%eax), %ebx
+mov 4(%eax,%ecx,2), %edx
+mov (%r8d), %eax
+// ---- zero / sign extension
+movzbl %al, %eax
+movzbl (%rax), %eax
+movzbw %al, %ax
+movzbq %al, %rax
+movzbl %sil, %r8d
+movzwl %ax, %eax
+movzwl (%rax), %ecx
+movzwq %ax, %rax
+movsbl %al, %eax
+movsbw %al, %ax
+movsbq %al, %rax
+movsbq (%rdi), %rax
+movswl %ax, %eax
+movswq %ax, %rax
+movswl 2(%rdi), %esi
+movslq %eax, %rax
+movslq (%rdi), %rax
+movslq %r8d, %r9
+movzx %al, %eax
+movzx %ax, %eax
+movzx %al, %rax
+movsx %al, %eax
+movsx %ax, %rax
+movsx %eax, %rax
+cltq
+cqto
+cltd
+cwtl
+cbtw
+cwtd
+cdqe
+cqo
+cdq
+// ---- lea
+lea (%rax), %rbx
+lea 8(%rax), %rbx
+lea (%rax,%rax,2), %rax
+lea 0x10(%rsp), %rdi
+lea foo(%rip), %rax
+lea foo(%rip), %r8
+lea 1f(%rip), %rax; nop; 1:
+lea -8(%rbp,%rcx,4), %edx
+leaq (%rdi,%rsi), %rax
+leal (%rdi,%rsi), %eax
+lea (%rax), %bx
+lea foo, %rax
+lea foo(,%rcx,8), %rax
+lea foo@GOTPCREL(%rip), %rax
+// ---- test
+test %rax, %rax
+test %eax, %ebx
+test %al, %bl
+test %ax, %cx
+test $1, %al
+test $1, %eax
+test $1, %rax
+test $0x100, %ebx
+test $1, %bl
+test $0xffff, %ax
+test $0x7f, %rcx
+testb $1, (%rax)
+testl $0x80, 4(%rdi)
+testq $-1, (%rax)
+testw $3, (%rcx)
+test %rax, (%rbx)
+test (%rbx), %rax
+test %eax, foo(%rip)
+test %rax, foo@GOTPCREL(%rip)
+// ---- imul
+imul %rbx, %rax
+imul %ebx, %eax
+imul (%rdi), %rax
+imul $3, %rax
+imul $3, %rbx, %rax
+imul $0x1000, %ebx, %ecx
+imul $-5, (%rdi), %edx
+imul $300, %cx
+imul %cx, %dx
+imul $foo, %rax, %rbx
+imul $127, %rax, %rax
+imul $128, %rax, %rax
+// ---- push / pop
+push %rax
+push %r8
+push %r15
+pushq %rbp
+push %ax
+pushw %bx
+push $1
+push $-1
+push $127
+push $128
+push $0x12345678
+pushq $foo
+push (%rax)
+pushq 8(%rsp)
+push foo(%rip)
+pushw $5
+pushw $0x1234
+pop %rax
+pop %r12
+popq %rbp
+pop %cx
+pop (%rax)
+popq 8(%rsp)
+popw (%rax)
+pushfq
+popfq
+leave
+// ---- call / jmp / jcc / ret
+call foo
+call foo@PLT
+call *%rax
+call *%r11
+call *(%rax)
+call *8(%rax,%rbx,8)
+call *foo(%rip)
+call *foo@GOTPCREL(%rip)
+callq foo
+callq *%rdx
+call 1f; 1: nop
+loc: nop; call loc
+call fwd; nop; fwd: ret
+.globl g; g: nop; call g
+.section .text.o,"ax",@progbits; o: ret; .text; call o
+.text; call o2; .section .text.o,"ax",@progbits; o2: ret
+.section .text.o,"ax",@progbits; .Lo: ret; .text; call .Lo
+.text; call .Lo2; .section .text.o,"ax",@progbits; .Lo2: ret
+call foo+4
+jmp foo
+jmp foo@PLT
+jmp *%rax
+jmp *(%rax)
+jmp *foo(%rip)
+jmp *foo@GOTPCREL(%rip)
+jmp *.Ltab(,%rax,8); .section .rodata; .Ltab: .quad 0
+jmpq *%r8
+jmp 1f; 1: nop
+jmp 1f; .skip 127; 1: nop
+jmp 1f; .skip 128; 1: nop
+1: nop; jmp 1b
+1: .skip 126; jmp 1b
+1: .skip 127; jmp 1b
+je foo
+jne foo
+je 1f; 1:
+jne 1f; .skip 127; 1:
+jne 1f; .skip 128; 1:
+1: .skip 126; jne 1b
+1: .skip 127; jne 1b
+jz 1f; jnz 1f; 1: ret
+jmp 2f; jmp 1f; .skip 120; 1: nop; 2: nop
+jmp 2f; jmp 1f; .skip 124; 1: nop; 2: nop
+[gas>=2.46] jmp 1f; .p2align 4; 1: ret
+[gas>=2.46] jmp 1f; .skip 100; .p2align 5; 1: ret
+jmp 1f; je 1f; jmp 2f; .skip 122; 1: nop; 2: ret
+je 3f; jmp 2f; 1: .skip 120; 2: jne 1b; 3: ret
+.globl g; g: nop; jmp g
+.globl g; jmp g; g: ret
+.globl g; g: nop; jne g
+.weak wk; wk: nop; je wk
+jmp foo+4
+jne foo-1
+.section .text.o,"ax",@progbits; o: ret; .text; jmp o
+.text; jmp o2; .section .text.o,"ax",@progbits; o2: ret
+.section .text.o,"ax",@progbits; nop; .Lo: ret; .text; je .Lo
+jrcxz 1f; nop; 1:
+1: nop; loop 1b
+ret
+retq
+ret $8
+ret $0x10
+// ---- lock / atomics
+lock cmpxchg %rcx, (%rdx)
+lock cmpxchg %ecx, (%rdx)
+lock cmpxchg %cx, (%rdx)
+lock cmpxchg %cl, (%rdx)
+lock; cmpxchg %rcx, (%rdx)
+lock cmpxchgl %ecx, 8(%rdi)
+cmpxchg %rbx, %rcx
+cmpxchg %bl, %cl
+lock cmpxchg16b (%rdi)
+cmpxchg16b 8(%rsi)
+cmpxchg8b (%rdi)
+lock xadd %rax, (%rdi)
+lock xadd %eax, (%rdi)
+lock xaddl %eax, (%rdi)
+xadd %al, %bl
+xadd %rax, %rbx
+lock xaddw %ax, (%rdi)
+lock addq $1, (%rdi)
+lock addl $1, (%rdi)
+lock addw $1, (%rax)
+lock incq (%rdi)
+lock decl (%rdi)
+lock subq %rsi, (%rdi)
+lock orl $0, (%rsp)
+lock orq $0, -8(%rsp)
+lock andb $0xfe, (%rdi)
+lock xorl %eax, (%rdi)
+lock btsq $3, (%rdi)
+lock btrl %eax, (%rdi)
+lock addl $1, %fs:(%rax)
+lock xaddq %rax, %gs:8(%rbx)
+lock
+xchg %rax, (%rdi)
+xchg (%rdi), %rax
+xchg %eax, (%rdi)
+xchg %al, (%rdi)
+xchg %ax, (%rdi)
+xchg %rbx, %rcx
+xchg %ebx, %ecx
+xchg %bl, %cl
+xchg %rax, %rbx
+xchg %rbx, %rax
+xchg %eax, %ecx
+xchg %ax, %cx
+xchg %eax, %eax
+xchg %rax, %rax
+xchg %ax, %ax
+xchg %r8, %rax
+xchg %rax, %r8
+xchg %r8d, %eax
+xchg %al, %bl
+xchgq %rsi, (%rdi)
+xchgl %esi, (%rdi)
+// ---- no-operand and miscellaneous
+rdtsc
+rdtscp
+cpuid
+pause
+mfence
+lfence
+sfence
+syscall
+ud2
+hlt
+nop
+int3
+int $3
+int $0x80
+endbr64
+clc
+stc
+cld
+std
+cmc
+rdpmc
+xgetbv
+sahf
+lahf
+rep movsb
+rep movsq
+rep stosb
+rep stosq
+rep stosl
+repe cmpsb
+repne scasb
+movsl
+movsw
+stosw
+lodsb
+lodsq
+rep; movsb
+bt %rax, %rbx
+bt $3, %eax
+bts %eax, (%rdi)
+btsq $5, (%rdi)
+btr $1, %ax
+btc %rcx, %rdx
+btl $7, (%rax)
+bswap %eax
+bswap %rax
+bswap %r9
+bswap %r10d
+bsf %rax, %rbx
+bsr %eax, %ecx
+bsf (%rdi), %rax
+bsrw %ax, %cx
+popcnt %rax, %rbx
+popcnt %eax, %ebx
+popcnt (%rdi), %rcx
+popcntw %ax, %bx
+lzcnt %rax, %rbx
+tzcnt %eax, %ecx
+tzcnt (%rdi), %r9
+clflush (%rdi)
+prefetcht0 (%rdi)
+prefetchnta 64(%rsi)
+prefetcht1 (%rax)
+prefetcht2 (%rax)
+nopw (%rax)
+nopl (%rax)
+nopl 0(%rax,%rax,1)
+nopw 0x0(%rax,%rax,1)
+nopl 0x80(%rax)
+// ---- data, directives, symbol arithmetic
+.byte 1,2,3; .word 0x1234; .long 5; .quad 6
+.quad foo
+.long foo
+.long foo - .
+.quad foo - .
+.word foo
+.byte foo
+.long 1f - .; nop; 1:
+[gas>=2.46] .p2align 4; nop; .p2align 4; nop
+[gas>=2.46] nop; .p2align 5; ret
+[gas>=2.46] nop; .p2align 6; ret
+[gas>=2.46] nop; .p2align 7; ret
+[gas>=2.46] nop; .p2align 8; ret
+[gas>=2.46] nop; .align 8; nop; .balign 4; nop
+[gas>=2.46] nop; .p2align 4,,7; nop
+[gas>=2.46] nop; .p2align 4,,14; nop; .p2align 4,,10; nop
+[gas>=2.46] nop; .p2align 4,0x90; nop
+.data; .byte 1; .p2align 3; .byte 2
+.string "hi"; .ascii "a\tb"; .asciz "z"
+.set X, 42; mov $X, %eax; add $X, %rax
+Y = 0x1000; mov Y(%rax), %ebx; add $Y, %rcx
+.data; lbl: .quad 0; .text; mov lbl(%rip), %rax; lea lbl+4(%rip), %rbx; movl $1, lbl(%rip); mov $lbl, %rax; .quad lbl
+.data; .globl glb; glb: .quad 0; .text; mov glb(%rip), %rax
+.section .rodata.str1.1,"aMS",@progbits,1; .LC0: .string "a"; .LC1: .string "b"; .text; lea .LC1(%rip), %rdi; mov $.LC1, %esi
+.section .rodata.str1.1,"aMS",@progbits,1; .LC0: .string "a"; .LC1: .string "b"; .text; mov $.LC1+1, %esi
+.comm cm, 16, 8; mov cm(%rip), %rax
+.weak wsym; call wsym
+.hidden hsym; call hsym
+.type f, @function; f: ret; .size f, .-f
+.cfi_startproc; push %rbp; .cfi_def_cfa_offset 16; pop %rbp; ret; .cfi_endproc
+leaq foo@TLSGD(%rip), %rdi
+leaq foo@TLSLD(%rip), %rdi
+leaq foo@DTPOFF(%rax), %rcx
+movq foo@GOTTPOFF(%rip), %rax; movq %fs:(%rax), %rax
+movq %fs:0, %rax; leaq foo@TPOFF(%rax), %rax
+addq foo@GOTTPOFF(%rip), %rax
+movq $foo@TPOFF, %rax
+a: .long 1; b: .long 2; .long b - a; .long (b - a) / 4
+.data; d1: .quad 0; d2: .quad d2 - d1; .quad d1 - d2; .long . - d1
+.data; .quad ext - .; .long ext - . + 4; .word ext - .
+.text; nop; here: .long here - ., there - .; there: nop
+1: nop; 1: nop; jmp 1b; jmp 1f; 1: nop
+.pushsection .data; .long 7; .popsection; nop
+.section .foo,"aw",@progbits; .long 1; .previous; nop
+nop # trailing comment\n nop /* block */ ; ret
+.if 1; nop; .else; ret; .endif
+.rept 3; nop; .endr
+.fill 3, 2, 0x1234
+.float 1.5; .double -2.25
+.bss; .zero 16; .text; nop
+.zero 5; .skip 3, 0xaa; .space 2
+.section .tdata,"awT",@progbits; tl: .long 1; .text; movq tl@GOTTPOFF(%rip), %rax
+.section .init_array,"aw",@init_array; .quad ctor
+movq %fs:0, %rax; movl %fs:tl@TPOFF, %eax; .section .tbss,"awT",@nobits; tl: .zero 4
+// ---- ALU group
+add %rax, %rbx
+add %eax, %ebx
+add %ax, %bx
+add %al, %bl
+add %r8, %r9
+add $1, %rax
+add $1, %eax
+add $1, %ax
+add $1, %al
+add $1, %bl
+add $1, %rbx
+add $-1, %rcx
+add $127, %ecx
+add $128, %ecx
+add $128, %eax
+add $-128, %rdx
+add $-129, %rdx
+add $0x12345678, %rax
+add $0x12345678, %rbx
+add $0x1234, %ax
+add $0x1234, %bx
+add $0xffffffff, %ebx
+add $0xffff, %cx
+add $foo, %rax
+add $foo, %ecx
+addq $1, (%rax)
+addl $1, (%rax)
+addw $1, (%rax)
+addb $1, (%rax)
+addl $0x1000, 8(%rbx)
+addq $0x1000, foo(%rip)
+addb $7, foo(%rip)
+add (%rax), %rbx
+add %rbx, (%rax)
+add 8(%rsp), %ecx
+add %cl, (%rdx,%rsi)
+add foo(%rip), %rax
+add %eax, foo(%rip)
+add foo@GOTPCREL(%rip), %rax
+or %rax, %rbx
+or %eax, %ebx
+or %ax, %bx
+or %al, %bl
+or %r8, %r9
+or $1, %rax
+or $1, %eax
+or $1, %ax
+or $1, %al
+or $1, %bl
+or $1, %rbx
+or $-1, %rcx
+or $127, %ecx
+or $128, %ecx
+or $128, %eax
+or $-128, %rdx
+or $-129, %rdx
+or $0x12345678, %rax
+or $0x12345678, %rbx
+or $0x1234, %ax
+or $0x1234, %bx
+or $0xffffffff, %ebx
+or $0xffff, %cx
+or $foo, %rax
+or $foo, %ecx
+orq $1, (%rax)
+orl $1, (%rax)
+orw $1, (%rax)
+orb $1, (%rax)
+orl $0x1000, 8(%rbx)
+orq $0x1000, foo(%rip)
+orb $7, foo(%rip)
+or (%rax), %rbx
+or %rbx, (%rax)
+or 8(%rsp), %ecx
+or %cl, (%rdx,%rsi)
+or foo(%rip), %rax
+or %eax, foo(%rip)
+or foo@GOTPCREL(%rip), %rax
+adc %rax, %rbx
+adc %eax, %ebx
+adc %ax, %bx
+adc %al, %bl
+adc %r8, %r9
+adc $1, %rax
+adc $1, %eax
+adc $1, %ax
+adc $1, %al
+adc $1, %bl
+adc $1, %rbx
+adc $-1, %rcx
+adc $127, %ecx
+adc $128, %ecx
+adc $128, %eax
+adc $-128, %rdx
+adc $-129, %rdx
+adc $0x12345678, %rax
+adc $0x12345678, %rbx
+adc $0x1234, %ax
+adc $0x1234, %bx
+adc $0xffffffff, %ebx
+adc $0xffff, %cx
+adc $foo, %rax
+adc $foo, %ecx
+adcq $1, (%rax)
+adcl $1, (%rax)
+adcw $1, (%rax)
+adcb $1, (%rax)
+adcl $0x1000, 8(%rbx)
+adcq $0x1000, foo(%rip)
+adcb $7, foo(%rip)
+adc (%rax), %rbx
+adc %rbx, (%rax)
+adc 8(%rsp), %ecx
+adc %cl, (%rdx,%rsi)
+adc foo(%rip), %rax
+adc %eax, foo(%rip)
+adc foo@GOTPCREL(%rip), %rax
+sbb %rax, %rbx
+sbb %eax, %ebx
+sbb %ax, %bx
+sbb %al, %bl
+sbb %r8, %r9
+sbb $1, %rax
+sbb $1, %eax
+sbb $1, %ax
+sbb $1, %al
+sbb $1, %bl
+sbb $1, %rbx
+sbb $-1, %rcx
+sbb $127, %ecx
+sbb $128, %ecx
+sbb $128, %eax
+sbb $-128, %rdx
+sbb $-129, %rdx
+sbb $0x12345678, %rax
+sbb $0x12345678, %rbx
+sbb $0x1234, %ax
+sbb $0x1234, %bx
+sbb $0xffffffff, %ebx
+sbb $0xffff, %cx
+sbb $foo, %rax
+sbb $foo, %ecx
+sbbq $1, (%rax)
+sbbl $1, (%rax)
+sbbw $1, (%rax)
+sbbb $1, (%rax)
+sbbl $0x1000, 8(%rbx)
+sbbq $0x1000, foo(%rip)
+sbbb $7, foo(%rip)
+sbb (%rax), %rbx
+sbb %rbx, (%rax)
+sbb 8(%rsp), %ecx
+sbb %cl, (%rdx,%rsi)
+sbb foo(%rip), %rax
+sbb %eax, foo(%rip)
+sbb foo@GOTPCREL(%rip), %rax
+and %rax, %rbx
+and %eax, %ebx
+and %ax, %bx
+and %al, %bl
+and %r8, %r9
+and $1, %rax
+and $1, %eax
+and $1, %ax
+and $1, %al
+and $1, %bl
+and $1, %rbx
+and $-1, %rcx
+and $127, %ecx
+and $128, %ecx
+and $128, %eax
+and $-128, %rdx
+and $-129, %rdx
+and $0x12345678, %rax
+and $0x12345678, %rbx
+and $0x1234, %ax
+and $0x1234, %bx
+and $0xffffffff, %ebx
+and $0xffff, %cx
+and $foo, %rax
+and $foo, %ecx
+andq $1, (%rax)
+andl $1, (%rax)
+andw $1, (%rax)
+andb $1, (%rax)
+andl $0x1000, 8(%rbx)
+andq $0x1000, foo(%rip)
+andb $7, foo(%rip)
+and (%rax), %rbx
+and %rbx, (%rax)
+and 8(%rsp), %ecx
+and %cl, (%rdx,%rsi)
+and foo(%rip), %rax
+and %eax, foo(%rip)
+and foo@GOTPCREL(%rip), %rax
+sub %rax, %rbx
+sub %eax, %ebx
+sub %ax, %bx
+sub %al, %bl
+sub %r8, %r9
+sub $1, %rax
+sub $1, %eax
+sub $1, %ax
+sub $1, %al
+sub $1, %bl
+sub $1, %rbx
+sub $-1, %rcx
+sub $127, %ecx
+sub $128, %ecx
+sub $128, %eax
+sub $-128, %rdx
+sub $-129, %rdx
+sub $0x12345678, %rax
+sub $0x12345678, %rbx
+sub $0x1234, %ax
+sub $0x1234, %bx
+sub $0xffffffff, %ebx
+sub $0xffff, %cx
+sub $foo, %rax
+sub $foo, %ecx
+subq $1, (%rax)
+subl $1, (%rax)
+subw $1, (%rax)
+subb $1, (%rax)
+subl $0x1000, 8(%rbx)
+subq $0x1000, foo(%rip)
+subb $7, foo(%rip)
+sub (%rax), %rbx
+sub %rbx, (%rax)
+sub 8(%rsp), %ecx
+sub %cl, (%rdx,%rsi)
+sub foo(%rip), %rax
+sub %eax, foo(%rip)
+sub foo@GOTPCREL(%rip), %rax
+xor %rax, %rbx
+xor %eax, %ebx
+xor %ax, %bx
+xor %al, %bl
+xor %r8, %r9
+xor $1, %rax
+xor $1, %eax
+xor $1, %ax
+xor $1, %al
+xor $1, %bl
+xor $1, %rbx
+xor $-1, %rcx
+xor $127, %ecx
+xor $128, %ecx
+xor $128, %eax
+xor $-128, %rdx
+xor $-129, %rdx
+xor $0x12345678, %rax
+xor $0x12345678, %rbx
+xor $0x1234, %ax
+xor $0x1234, %bx
+xor $0xffffffff, %ebx
+xor $0xffff, %cx
+xor $foo, %rax
+xor $foo, %ecx
+xorq $1, (%rax)
+xorl $1, (%rax)
+xorw $1, (%rax)
+xorb $1, (%rax)
+xorl $0x1000, 8(%rbx)
+xorq $0x1000, foo(%rip)
+xorb $7, foo(%rip)
+xor (%rax), %rbx
+xor %rbx, (%rax)
+xor 8(%rsp), %ecx
+xor %cl, (%rdx,%rsi)
+xor foo(%rip), %rax
+xor %eax, foo(%rip)
+xor foo@GOTPCREL(%rip), %rax
+cmp %rax, %rbx
+cmp %eax, %ebx
+cmp %ax, %bx
+cmp %al, %bl
+cmp %r8, %r9
+cmp $1, %rax
+cmp $1, %eax
+cmp $1, %ax
+cmp $1, %al
+cmp $1, %bl
+cmp $1, %rbx
+cmp $-1, %rcx
+cmp $127, %ecx
+cmp $128, %ecx
+cmp $128, %eax
+cmp $-128, %rdx
+cmp $-129, %rdx
+cmp $0x12345678, %rax
+cmp $0x12345678, %rbx
+cmp $0x1234, %ax
+cmp $0x1234, %bx
+cmp $0xffffffff, %ebx
+cmp $0xffff, %cx
+cmp $foo, %rax
+cmp $foo, %ecx
+cmpq $1, (%rax)
+cmpl $1, (%rax)
+cmpw $1, (%rax)
+cmpb $1, (%rax)
+cmpl $0x1000, 8(%rbx)
+cmpq $0x1000, foo(%rip)
+cmpb $7, foo(%rip)
+cmp (%rax), %rbx
+cmp %rbx, (%rax)
+cmp 8(%rsp), %ecx
+cmp %cl, (%rdx,%rsi)
+cmp foo(%rip), %rax
+cmp %eax, foo(%rip)
+cmp foo@GOTPCREL(%rip), %rax
+// ---- unary group
+inc %rax
+inc %eax
+inc %ax
+inc %al
+inc %r9
+incq (%rax)
+incl 8(%rbx)
+incb (%rcx)
+incw foo(%rip)
+dec %rax
+dec %eax
+dec %ax
+dec %al
+dec %r9
+decq (%rax)
+decl 8(%rbx)
+decb (%rcx)
+decw foo(%rip)
+neg %rax
+neg %eax
+neg %ax
+neg %al
+neg %r9
+negq (%rax)
+negl 8(%rbx)
+negb (%rcx)
+negw foo(%rip)
+not %rax
+not %eax
+not %ax
+not %al
+not %r9
+notq (%rax)
+notl 8(%rbx)
+notb (%rcx)
+notw foo(%rip)
+mul %rax
+mul %eax
+mul %ax
+mul %al
+mul %r9
+mulq (%rax)
+mull 8(%rbx)
+mulb (%rcx)
+mulw foo(%rip)
+imul %rax
+imul %eax
+imul %ax
+imul %al
+imul %r9
+imulq (%rax)
+imull 8(%rbx)
+imulb (%rcx)
+imulw foo(%rip)
+div %rax
+div %eax
+div %ax
+div %al
+div %r9
+divq (%rax)
+divl 8(%rbx)
+divb (%rcx)
+divw foo(%rip)
+idiv %rax
+idiv %eax
+idiv %ax
+idiv %al
+idiv %r9
+idivq (%rax)
+idivl 8(%rbx)
+idivb (%rcx)
+idivw foo(%rip)
+// ---- shifts and rotates
+shl %rax
+shl $1, %rax
+shl $5, %eax
+shl %cl, %rbx
+shl $3, %al
+shll $2, (%rax)
+shlq %cl, 8(%rsp)
+shlb (%rdi)
+shl $31, %r9d
+shlw $1, (%rax)
+sal %rax
+sal $1, %rax
+sal $5, %eax
+sal %cl, %rbx
+sal $3, %al
+sall $2, (%rax)
+salq %cl, 8(%rsp)
+salb (%rdi)
+sal $31, %r9d
+salw $1, (%rax)
+shr %rax
+shr $1, %rax
+shr $5, %eax
+shr %cl, %rbx
+shr $3, %al
+shrl $2, (%rax)
+shrq %cl, 8(%rsp)
+shrb (%rdi)
+shr $31, %r9d
+shrw $1, (%rax)
+sar %rax
+sar $1, %rax
+sar $5, %eax
+sar %cl, %rbx
+sar $3, %al
+sarl $2, (%rax)
+sarq %cl, 8(%rsp)
+sarb (%rdi)
+sar $31, %r9d
+sarw $1, (%rax)
+rol %rax
+rol $1, %rax
+rol $5, %eax
+rol %cl, %rbx
+rol $3, %al
+roll $2, (%rax)
+rolq %cl, 8(%rsp)
+rolb (%rdi)
+rol $31, %r9d
+rolw $1, (%rax)
+ror %rax
+ror $1, %rax
+ror $5, %eax
+ror %cl, %rbx
+ror $3, %al
+rorl $2, (%rax)
+rorq %cl, 8(%rsp)
+rorb (%rdi)
+ror $31, %r9d
+rorw $1, (%rax)
+rcl %rax
+rcl $1, %rax
+rcl $5, %eax
+rcl %cl, %rbx
+rcl $3, %al
+rcll $2, (%rax)
+rclq %cl, 8(%rsp)
+rclb (%rdi)
+rcl $31, %r9d
+rclw $1, (%rax)
+rcr %rax
+rcr $1, %rax
+rcr $5, %eax
+rcr %cl, %rbx
+rcr $3, %al
+rcrl $2, (%rax)
+rcrq %cl, 8(%rsp)
+rcrb (%rdi)
+rcr $31, %r9d
+rcrw $1, (%rax)
+// ---- condition codes
+jo 1f; nop; 1:
+seto %al
+cmovo %rax, %rbx
+jno 1f; nop; 1:
+setno %al
+cmovno %rax, %rbx
+jb 1f; nop; 1:
+setb %al
+cmovb %rax, %rbx
+jc 1f; nop; 1:
+setc %al
+cmovc %rax, %rbx
+jnae 1f; nop; 1:
+setnae %al
+cmovnae %rax, %rbx
+jae 1f; nop; 1:
+setae %al
+cmovae %rax, %rbx
+jnb 1f; nop; 1:
+setnb %al
+cmovnb %rax, %rbx
+jnc 1f; nop; 1:
+setnc %al
+cmovnc %rax, %rbx
+je 1f; nop; 1:
+sete %al
+cmove %rax, %rbx
+jz 1f; nop; 1:
+setz %al
+cmovz %rax, %rbx
+jne 1f; nop; 1:
+setne %al
+cmovne %rax, %rbx
+jnz 1f; nop; 1:
+setnz %al
+cmovnz %rax, %rbx
+jbe 1f; nop; 1:
+setbe %al
+cmovbe %rax, %rbx
+jna 1f; nop; 1:
+setna %al
+cmovna %rax, %rbx
+ja 1f; nop; 1:
+seta %al
+cmova %rax, %rbx
+jnbe 1f; nop; 1:
+setnbe %al
+cmovnbe %rax, %rbx
+js 1f; nop; 1:
+sets %al
+cmovs %rax, %rbx
+jns 1f; nop; 1:
+setns %al
+cmovns %rax, %rbx
+jp 1f; nop; 1:
+setp %al
+cmovp %rax, %rbx
+jpe 1f; nop; 1:
+setpe %al
+cmovpe %rax, %rbx
+jnp 1f; nop; 1:
+setnp %al
+cmovnp %rax, %rbx
+jpo 1f; nop; 1:
+setpo %al
+cmovpo %rax, %rbx
+jl 1f; nop; 1:
+setl %al
+cmovl %rax, %rbx
+jnge 1f; nop; 1:
+setnge %al
+cmovnge %rax, %rbx
+jge 1f; nop; 1:
+setge %al
+cmovge %rax, %rbx
+jnl 1f; nop; 1:
+setnl %al
+cmovnl %rax, %rbx
+jle 1f; nop; 1:
+setle %al
+cmovle %rax, %rbx
+jng 1f; nop; 1:
+setng %al
+cmovng %rax, %rbx
+jg 1f; nop; 1:
+setg %al
+cmovg %rax, %rbx
+jnle 1f; nop; 1:
+setnle %al
+cmovnle %rax, %rbx
+sete (%rax)
+setne 8(%rsp)
+setg %r8b
+setl %sil
+sete %ah
+cmove (%rax), %ecx
+cmovne %ax, %bx
+cmovl %eax, %r9d
+cmovll %eax, %ebx
+cmovgeq (%rdi), %rax
+// ---- code alignment padding
+[gas>=2.46] .skip 1; .p2align 4; ret
+[gas>=2.46] .skip 2; .p2align 4; ret
+[gas>=2.46] .skip 3; .p2align 4; ret
+[gas>=2.46] .skip 4; .p2align 4; ret
+[gas>=2.46] .skip 5; .p2align 4; ret
+[gas>=2.46] .skip 6; .p2align 4; ret
+[gas>=2.46] .skip 7; .p2align 4; ret
+[gas>=2.46] .skip 8; .p2align 4; ret
+[gas>=2.46] .skip 9; .p2align 4; ret
+[gas>=2.46] .skip 10; .p2align 4; ret
+[gas>=2.46] .skip 11; .p2align 4; ret
+[gas>=2.46] .skip 12; .p2align 4; ret
+[gas>=2.46] .skip 13; .p2align 4; ret
+[gas>=2.46] .skip 14; .p2align 4; ret
+[gas>=2.46] .skip 15; .p2align 4; ret
+// ---- more relaxation / PLT32 / padding state cases
+[gas>=2.46] nop; .skip 1; .p2align 4; ret
+[gas>=2.46] nop; .byte 0; .p2align 4; ret
+[gas>=2.46] .byte 0; .p2align 3; .p2align 4; ret
+[gas>=2.46] .byte 0; .p2align 3; nop; .p2align 4; ret
+[gas>=2.46] nop; .byte 0; lbl: .p2align 4; ret
+[gas>=2.46] lock; .p2align 4; ret
+[gas>=2.46] rep; .p2align 3; ret
+[gas>=2.46] nop; .string "a"; .p2align 4; ret
+[gas>=2.46] nop; .long 1; .p2align 4; ret
+[gas>=2.46] .byte 0; .p2align 7; ret
+[gas>=2.46] nop; .data; .long 1; .text; .p2align 4; ret
+[gas>=2.46] nop; .byte 1; .data; .text; .p2align 3; ret
+[gas>=2.46] nop; .p2align 4,0xcc; ret
+[gas>=2.46] nop; .balign 16, 0x90; ret
+[gas>=2.46] ret; .p2align 4; .p2align 5; ret
+[gas>=2.46] nop; .p2align 4,,5; .p2align 3; ret
+[gas>=2.46] .byte 0; .p2align 4,,3; .p2align 3; ret
+[gas>=2.46] jmp 1f; .byte 0; .p2align 4; 1: ret
+g: ret; call g; .globl g
+call g; .globl g; g: ret
+g: ret; jmp g@PLT
+.globl g; g: ret; jmp g@PLT
+.globl g; .hidden g; g: ret; call g
+.globl g; .hidden g; call g
+.globl g; .hidden g; g: ret; jmp g
+xchg %r8, %r8
+xchg %r8d, %r8d
+xchg %eax, %r8d
+.globl g; g: .skip 200; jmp g
+.globl g; jne g; .skip 200; g: ret
+.weak w; w: ret; jmp w
+.weak w; w: ret; call w
+jmp und; jne und; call und
+.section .text.a,"ax",@progbits; fa: ret; .section .text.b,"ax",@progbits; jmp fa; jne fa; call fa
+.type fn, @function; fn: ret; call fn; jmp fn
+lea g(%rip), %rax; .globl g; g: ret
+lea l(%rip), %rax; l: ret
+mov l(%rip), %eax; movl $1, l(%rip); l: .long 0
+cmpl $5, l(%rip); testb $1, l(%rip); l: .long 0
+cmpl $5, und(%rip); testb $1, und(%rip); addq $0x1000, und(%rip); movw $7, und(%rip)
+imul $3, und(%rip), %eax; shll $2, und(%rip); btl $3, und(%rip)
+// `.lcomm` storage follows everything written to `.bss` directly.
+.bss; .zero 4; .lcomm a, 4; .bss; b: .zero 4
+.local a; .comm a, 8, 8; .bss; .zero 4; .text; leaq a(%rip), %rax
+.lcomm a, 3; .lcomm b, 2; .lcomm c, 16; .text; movl b(%rip), %eax; movq $c, %rdx
+.lcomm a, 1; .lcomm b, 8; .bss; .zero 3; .data; .quad a + 4, b
+// Prefix order and segment overrides that name the default segment.
+rep movsw
+repne scasw
+repe cmpsw
+rep stosq
+rep lodsw
+lock addw %ax, (%rbx)
+movl %ds:(%rax), %ebx
+movl %ds:8(%rax,%rcx,4), %ebx
+movl %ss:(%rbp), %eax
+movq %ss:8(%rsp), %rax
+movq %ss:(%r13), %rax
+movq %ds:(%rbp), %rax
+movq %ds:(%rsp), %rax
+movq %ss:(%r12,%rbp), %rax
+movq %ss:(,%rbp,2), %rax
+movq %ds:foo(%rip), %rax
+movl %ds:0x10, %eax
+movl %ss:5(%ebp), %eax
+addl $1, %ds:128(%r14d)
+lock incl %ds:(%rdi)
+cmpxchg8b %ds:(%rsi)
+jmp *%ds:(%rax,%rdi)
+movb %fs:(%rax), %cl
+movb %es:(%rax), %cl
+// Double-precision shifts.
+shld $5, %eax, %ebx
+shld %cl, %eax, %ebx
+shld %eax, %ebx
+shldq $5, %rax, (%rbx)
+shldw $1, %r9w, %r10w
+shrdw %cl, %ax, (%rbx)
+shrd $3, %r8, %r9
+shrd %r8, %r9
+shrdl $31, %r15d, foo(%rip)
+shrdq %cl, %rsi, 8(%rsp,%r12,8)
+// Segment registers.
+mov %fs, %ax
+mov %fs, %eax
+mov %fs, %rax
+mov %ax, %fs
+mov %eax, %gs
+mov %rax, %ds
+mov %fs, (%rax)
+mov (%rax), %fs
+movw %fs, (%rax)
+movw (%rax), %es
+movl %fs, %eax
+movq %fs, %rax
+movq %rax, %fs
+mov %r9w, %gs
+mov %ss, %r12w
+mov %gs, 8(%r13,%r14,2)
+push %fs
+pushq %gs
+pushw %fs
+pop %fs
+popq %gs
+popw %gs
+// Accumulator moves to and from a 64-bit absolute address.
+movabs 0x1122334455667788, %al
+movabs 0x1122334455667788, %ax
+movabs 0x1122334455667788, %eax
+movabs 0x1122334455667788, %rax
+movabs %al, 0x1122334455667788
+movabs %ax, 0x1122334455667788
+movabs %rax, 0x1122334455667788
+movabsq 0x405b9165ec979b4b, %rax
+movabsb 0x10, %al
+movabsl %eax, 0x10
+movabs %fs:0x1122334455667788, %eax
+movabs foo, %rax
+movabs %eax, foo+4
+// More fixed-encoding system instructions.
+cli; sti; leaveq; iretq; lretq; sysretq; swapgs; rdmsr; wrmsr
+ud2a; ud2b; wait; fwait; xlat; xlatb
