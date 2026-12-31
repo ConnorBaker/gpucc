@@ -1532,3 +1532,21 @@ vfmadd231pd %ymm0, %ymm1, %ymm9
 vfmadd231ss %xmm1, %xmm2, %xmm8
 vfmsub231ps %ymm3, %ymm4, %ymm10
 vfnmsub231ps %ymm5, %ymm6, %ymm11
+cmpsd
+repz cmpsd
+cmpsd $2, foo(%rip), %xmm4
+cmpsd $5, %xmm9, %xmm2
+vmovq %xmm9, %xmm2
+vmovq %xmm2, %xmm9
+vmovss %xmm9, %xmm11, %xmm2
+vmovsd %xmm9, %xmm11, %xmm2
+pshufd $0x1b, foo(%rip), %xmm1
+vpshufd $0x1b, foo(%rip), %ymm9
+vshufps $0xe4, foo(%rip), %ymm10, %ymm11
+vinserti128 $1, foo(%rip), %ymm12, %ymm13
+vpalignr $4, foo(%rip), %ymm14, %ymm15
+vcmpps $1, foo(%rip), %ymm2, %ymm3
+pinsrd $2, foo(%rip), %xmm6
+vextracti128 $1, %ymm14, (%r13)
+vpermd %ymm9, %ymm11, %ymm13
+vpslld $5, %ymm11, %ymm13

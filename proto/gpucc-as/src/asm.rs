@@ -1917,7 +1917,7 @@ impl Asm {
                 match s.as_str() {
                     "fp" => return Some(29),
                     "lr" => return Some(30),
-                    "sp" | "wsp" | "xzr" | "wzr" => return Some(31),
+                    "sp" | "wsp" => return Some(31),
                     "ip0" => return Some(16),
                     "ip1" => return Some(17),
                     _ => {}
@@ -1930,7 +1930,7 @@ impl Asm {
                     {
                         return match p {
                             "x" | "w" if n <= 30 => Some(n),
-                            "v" | "q" | "d" | "s" | "h" | "b" if n <= 31 => Some(64 + n),
+                            "q" | "d" | "s" | "h" | "b" if n <= 31 => Some(64 + n),
                             _ => None,
                         };
                     }
@@ -1938,32 +1938,33 @@ impl Asm {
                 None
             }
             Arch::X86_64 => match s.as_str() {
-                "rax" | "eax" | "ax" | "al" | "ah" => Some(0),
-                "rdx" | "edx" | "dx" | "dl" | "dh" => Some(1),
-                "rcx" | "ecx" | "cx" | "cl" | "ch" => Some(2),
-                "rbx" | "ebx" | "bx" | "bl" | "bh" => Some(3),
-                "rsi" | "esi" | "si" | "sil" => Some(4),
-                "rdi" | "edi" | "di" | "dil" => Some(5),
-                "rbp" | "ebp" | "bp" | "bpl" => Some(6),
-                "rsp" | "esp" | "sp" | "spl" => Some(7),
-                "rip" | "eip" => Some(16),
+                "rax" => Some(0),
+                "rdx" => Some(1),
+                "rcx" => Some(2),
+                "rbx" => Some(3),
+                "rsi" => Some(4),
+                "rdi" => Some(5),
+                "rbp" => Some(6),
+                "rsp" => Some(7),
+                "rip" => Some(16),
                 _ => {
                     if let Some(rest) = s.strip_prefix("xmm").or_else(|| s.strip_prefix("ymm"))
+                        && !rest.is_empty()
                         && (rest.len() == 1 || !rest.starts_with('0'))
+                        && rest.bytes().all(|b| b.is_ascii_digit())
                         && let Ok(n) = rest.parse::<u16>()
                         && n <= 15
                     {
                         return Some(17 + n);
                     }
-                    if let Some(rest) = s.strip_prefix('r') {
-                        let digits = rest.trim_end_matches(['d', 'w', 'b']);
-                        if !digits.is_empty()
-                            && (digits.len() == 1 || !digits.starts_with('0'))
-                            && let Ok(n) = digits.parse::<u16>()
-                            && (8..=15).contains(&n)
-                        {
-                            return Some(n);
-                        }
+                    if let Some(rest) = s.strip_prefix('r')
+                        && !rest.is_empty()
+                        && (rest.len() == 1 || !rest.starts_with('0'))
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(n) = rest.parse::<u16>()
+                        && (8..=15).contains(&n)
+                    {
+                        return Some(n);
                     }
                     None
                 }
@@ -2239,6 +2240,9 @@ impl Asm {
             }
             ".cfi_b_key_frame" => {
                 p.end()?;
+                if self.arch != Arch::Aarch64 {
+                    return Err("`.cfi_b_key_frame` is only supported on AArch64".to_string());
+                }
                 let Some(open) = self.cfi_open.as_mut() else {
                     return Err("CFI directive outside of `.cfi_startproc`".to_string());
                 };
@@ -2287,10 +2291,9 @@ impl Asm {
                     p.end()?;
                     None
                 } else {
-                    let ok_pcrel_32 = (enc & 0x70) == 0x10 && matches!(enc & 0x0f, 0x03 | 0x0b);
-                    if !ok_pcrel_32 {
+                    if Self::cfi_ptr_encoding(self.arch, enc).is_none() {
                         return Err(format!(
-                            "`{name}` encoding {enc:#x} is not a 32-bit PC-relative DWARF encoding"
+                            "`{name}` encoding {enc:#x} is not a supported DWARF pointer encoding"
                         ));
                     }
                     p.expect(",")?;
@@ -2313,11 +2316,49 @@ impl Asm {
         }
     }
 
-    fn resolve_cfi_sym_reloc(&mut self, expr: &Expr, line: usize, offset: u64, rtype: u32) -> Option<Reloc> {
+    /// Decode a DWARF `DW_EH_PE_*` pointer encoding into `(byte_size, reloc_type, is_pcrel)`.
+    fn cfi_ptr_encoding(arch: Arch, enc: u8) -> Option<(usize, u32, bool)> {
+        let pcrel = match enc & 0x70 {
+            0x00 => false,
+            0x10 => true,
+            _ => return None,
+        };
+        let size = match enc & 0x0f {
+            0x00 | 0x04 | 0x0c => 8,
+            0x03 | 0x0b => 4,
+            0x02 | 0x0a => 2,
+            _ => return None,
+        };
+        let rtype = match (arch, pcrel, size) {
+            (Arch::X86_64, false, 8) => 1,
+            (Arch::X86_64, true, 8) => 24,
+            (Arch::X86_64, false, 4) => 10,
+            (Arch::X86_64, true, 4) => 2,
+            (Arch::X86_64, false, 2) => 12,
+            (Arch::X86_64, true, 2) => 13,
+            (Arch::Aarch64, false, 8) => 257,
+            (Arch::Aarch64, true, 8) => 260,
+            (Arch::Aarch64, false, 4) => 258,
+            (Arch::Aarch64, true, 4) => 261,
+            (Arch::Aarch64, false, 2) => 259,
+            (Arch::Aarch64, true, 2) => 262,
+            _ => unreachable!(),
+        };
+        Some((size, rtype, pcrel))
+    }
+
+    fn resolve_cfi_sym_reloc(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        offset: u64,
+        rtype: u32,
+        pcrel: bool,
+    ) -> Option<Reloc> {
         match self.lin(expr, true, 0) {
             Ok(l) => match l.terms.as_slice() {
                 [(sym_id, 1)] => {
-                    let (target, addend) = self.target(*sym_id, l.k, true, true);
+                    let (target, addend) = self.target(*sym_id, l.k, true, pcrel);
                     Some(Reloc { offset, rtype, target, addend })
                 }
                 _ => {
@@ -2492,11 +2533,11 @@ impl Asm {
                     aug.push(b'L');
                 }
                 aug.push(b'R');
-                if key.signal_frame {
-                    aug.push(b'S');
-                }
                 if key.b_key_frame {
                     aug.push(b'B');
+                }
+                if key.signal_frame {
+                    aug.push(b'S');
                 }
                 aug.push(0);
                 bytes.extend_from_slice(&aug);
@@ -2504,19 +2545,21 @@ impl Asm {
                 write_sleb128(&mut bytes, data_align);
                 write_uleb128(&mut bytes, u64::from(ra_reg));
 
+                let pers_info = pr.personality.as_ref().map(|(e, expr, line)| {
+                    let (sz, rtype, pcrel) = Self::cfi_ptr_encoding(self.arch, *e).expect("validated");
+                    (*e, sz, rtype, pcrel, expr, *line)
+                });
                 let aug_data_len = 1
-                    + if key.personality.is_some() { 5 } else { 0 }
+                    + pers_info.as_ref().map_or(0, |(_, sz, ..)| 1 + *sz as u64)
                     + if key.lsda_enc.is_some() { 1 } else { 0 };
                 write_uleb128(&mut bytes, aug_data_len);
-                if let Some((p_enc, p_expr, p_line)) = &pr.personality {
-                    bytes.push(*p_enc);
+                if let Some((p_enc, p_sz, p_rtype, p_pcrel, p_expr, p_line)) = pers_info {
+                    bytes.push(p_enc);
                     let p_off = bytes.len() as u64;
-                    if let Some(r) =
-                        self.resolve_cfi_sym_reloc(p_expr, *p_line, p_off, eh_arch.pc32_reloc())
-                    {
+                    if let Some(r) = self.resolve_cfi_sym_reloc(p_expr, p_line, p_off, p_rtype, p_pcrel) {
                         relocs.push(r);
                     }
-                    bytes.extend_from_slice(&[0; 4]);
+                    bytes.resize(bytes.len() + p_sz, 0);
                 }
                 if let Some(l_enc) = key.lsda_enc {
                     bytes.push(l_enc);
@@ -2584,16 +2627,15 @@ impl Asm {
             });
             bytes.extend_from_slice(&[0; 4]);
             bytes.extend_from_slice(&code_size.to_le_bytes());
-            if pr.lsda.is_some() {
-                write_uleb128(&mut bytes, 4);
+            if let Some((l_enc, l_expr, l_line)) = &pr.lsda {
+                let (l_sz, l_rtype, l_pcrel) =
+                    Self::cfi_ptr_encoding(self.arch, *l_enc).expect("validated");
+                write_uleb128(&mut bytes, l_sz as u64);
                 let l_off = bytes.len() as u64;
-                if let Some((_, l_expr, l_line)) = &pr.lsda
-                    && let Some(r) =
-                        self.resolve_cfi_sym_reloc(l_expr, *l_line, l_off, eh_arch.pc32_reloc())
-                {
+                if let Some(r) = self.resolve_cfi_sym_reloc(l_expr, *l_line, l_off, l_rtype, l_pcrel) {
                     relocs.push(r);
                 }
-                bytes.extend_from_slice(&[0; 4]);
+                bytes.resize(bytes.len() + l_sz, 0);
             } else {
                 write_uleb128(&mut bytes, 0);
             }

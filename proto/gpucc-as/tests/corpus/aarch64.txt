@@ -1262,3 +1262,26 @@ ld3 {v6.16b-v8.16b}, [x4], #48
 st3 {v9.8b-v11.8b}, [x5]
 ld4 {v12.16b-v15.16b}, [x6], #64
 st4 {v16.4s-v19.4s}, [x7], x8
+rev64 x0, x1
+fmov x9, v31.d[1]
+fmov v31.d[1], x9
+fmaxp s1, v9.2s
+fmaxp d1, v9.2d
+fminp s1, v9.2s
+fminp d1, v9.2d
+fmaxnmp s1, v9.2s
+fmaxnmp d1, v9.2d
+fminnmp s1, v9.2s
+fminnmp d1, v9.2d
+fcvtzs v1.2s, v9.2s, #1
+fcvtzs v1.4s, v9.4s, #32
+fcvtzs v1.2d, v9.2d, #64
+fcvtzu v1.4s, v9.4s, #16
+scvtf v1.2s, v9.2s, #1
+scvtf v1.4s, v9.4s, #32
+scvtf v1.2d, v9.2d, #64
+ucvtf v1.4s, v9.4s, #16
+cmeq v0.4s, v1.4s, #0 - 0
+fcmeq v0.4s, v1.4s, #0
+ld1 {v31.16b, v0.16b}, [x0]
+tbl v0.16b, {v31.16b, v0.16b}, v4.16b

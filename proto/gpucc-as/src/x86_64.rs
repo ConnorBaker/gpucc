@@ -945,6 +945,7 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
         ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
         ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
         ("movsd", 0, _) => K::Fixed(&[0xa5]),
+        ("cmpsd", 0, _) => K::Fixed(&[0xa7]),
         _ => k,
     };
 
@@ -1328,17 +1329,7 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
                 return Err(format!("`{m}` only supports the `q` suffix"));
             }
             if let Some(target) = direct_target(&ops[0]) {
-                // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
-    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
-    // operands they are the string move instructions in `TABLE`.
-    let k = match (m, n, e.rep) {
-        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
-        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
-        ("movsd", 0, _) => K::Fixed(&[0xa5]),
-        _ => k,
-    };
-
-    match k {
+                match k {
                     K::Call => {
                         // PLT32 marks calls to symbols that may be preempted or are not
                         // yet known to be local, as GNU as decides while assembling.
@@ -1418,17 +1409,7 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
             let size = size_of(sfx, &[&ops[1].o, src])?;
             not_byte(size, m)?;
             e.opsize(size, false);
-            // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
-    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
-    // operands they are the string move instructions in `TABLE`.
-    let k = match (m, n, e.rep) {
-        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
-        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
-        ("movsd", 0, _) => K::Fixed(&[0xa5]),
-        _ => k,
-    };
-
-    match k {
+            match k {
                 K::Cmov(c) => e.op.extend_from_slice(&[0x0f, 0x40 + c]),
                 K::RmReg(op2, pfx) => {
                     if let Some(pf) = pfx {
@@ -1748,6 +1729,7 @@ const SIMD_TABLE: &[(&str, Simd)] = &[
     ("cmpps", Simd::BinImm { map: 1, pp: 0, op: 0xc2 }),
     ("cmppd", Simd::BinImm { map: 1, pp: 1, op: 0xc2 }),
     ("cmpss", Simd::BinImm { map: 1, pp: 2, op: 0xc2 }),
+    ("cmpsd", Simd::BinImm { map: 1, pp: 3, op: 0xc2 }),
     ("shufps", Simd::BinImm { map: 1, pp: 0, op: 0xc6 }),
     ("shufpd", Simd::BinImm { map: 1, pp: 1, op: 0xc6 }),
     ("blendps", Simd::BinImm { map: 3, pp: 1, op: 0x0c }),
@@ -2492,8 +2474,13 @@ fn encode_simd(s: Simd, m: &str, e: &mut Enc, ops: &[Operand], cx: &dyn Ctx) -> 
                 let s2 = xmm_reg(&ops[0].o)?;
                 let s1 = xmm_reg(&ops[1].o)?;
                 let dst = xmm_reg(&ops[2].o)?;
-                e.set_vex(1, pp, 0, 0, s1.num, 0x10);
-                e.modrm_cls(dst.num, &Opd::Reg(s2), Cls::Xmm, false, cx)
+                if s2.num >= 8 && dst.num < 8 {
+                    e.set_vex(1, pp, 0, 0, s1.num, 0x11);
+                    e.modrm_cls(s2.num, &Opd::Reg(dst), Cls::Xmm, false, cx)
+                } else {
+                    e.set_vex(1, pp, 0, 0, s1.num, 0x10);
+                    e.modrm_cls(dst.num, &Opd::Reg(s2), Cls::Xmm, false, cx)
+                }
             }
             _ => Err(format!("wrong number of operands for `{m}`")),
         },
@@ -2545,8 +2532,13 @@ fn encode_simd(s: Simd, m: &str, e: &mut Enc, ops: &[Operand], cx: &dyn Ctx) -> 
                     e.modrm_cls(x.num, &ops[1].o, Cls::Gp, false, cx)
                 }
                 (Opd::Reg(s), Opd::Reg(d)) if s.cls == Cls::Xmm && d.cls == Cls::Xmm => {
-                    e.set_vex(1, 2, 0, 0, 0, 0x7e);
-                    e.modrm_cls(d.num, &ops[0].o, Cls::Xmm, false, cx)
+                    if s.num >= 8 && d.num < 8 {
+                        e.set_vex(1, 1, 0, 0, 0, 0xd6);
+                        e.modrm_cls(s.num, &ops[1].o, Cls::Xmm, false, cx)
+                    } else {
+                        e.set_vex(1, 2, 0, 0, 0, 0x7e);
+                        e.modrm_cls(d.num, &ops[0].o, Cls::Xmm, false, cx)
+                    }
                 }
                 (Opd::Mem(_), Opd::Reg(d)) if d.cls == Cls::Xmm => {
                     e.set_vex(1, 2, 0, 0, 0, 0x7e);

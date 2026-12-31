@@ -1552,15 +1552,15 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             let base = if m == "smulh" { 0x9b40_7c00 } else { 0x9bc0_7c00 };
             w(base | (rm.zr()? << 16) | (rn.zr()? << 5) | rd.zr()?)
         }
-        "rev" | "rev32" => {
+        "rev" | "rev32" | "rev64" => {
             let rd = a.reg_c()?;
             let rn = a.reg()?;
             same(rd, rn)?;
             let sf = rd.sf();
-            if m == "rev32" && sf == 0 {
-                return Err("`rev32` needs 64-bit registers".to_string());
+            if (m == "rev32" || m == "rev64") && sf == 0 {
+                return Err(format!("`{m}` needs 64-bit registers"));
             }
-            let opc = if m == "rev" { 2 + sf } else { 2 };
+            let opc = if m == "rev32" { 2 } else { 2 + sf };
             w((sf << 31) | 0x5ac0_0000 | (opc << 10) | (rn.zr()? << 5) | rd.zr()?)
         }
         "cset" | "csetm" => {
@@ -2039,17 +2039,17 @@ const NEON_ONLY: &[&str] = &[
     "mls", "pmul", "umull2", "smull2", "umlal", "umlal2", "smlal", "smlal2", "sabd", "uabd",
     "saba", "uaba", "sqdmulh", "sqrdmulh", "fmla", "fmls", "fcmeq", "fcmgt", "fcmge", "fcmle",
     "fcmlt", "faddp", "fmaxp", "fminp", "fmaxnmp", "fminnmp", "fmaxv", "fminv", "dup", "ins",
-    "umov", "smov", "ext", "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "rev64", "tbl", "tbx",
+    "umov", "smov", "ext", "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "tbl", "tbx",
     "movi", "mvni", "ld1", "st1", "ld1r", "ld2", "st2", "ld3", "st3", "ld4", "st4",
 ];
 
 /// Mnemonics shared between scalar A64 and AdvSIMD / NEON.
 const NEON_SHARED: &[&str] = &[
     "add", "sub", "mul", "smull", "umull", "neg", "and", "bic", "orr", "orn", "eor", "mvn",
-    "rbit", "rev16", "rev32", "clz", "cls", "fadd", "fsub", "fmul", "fdiv", "fmax", "fmin",
-    "fmaxnm", "fminnm", "fabs", "fneg", "fsqrt", "frintn", "frintp", "frintm", "frintz", "frinta",
-    "frintx", "frinti", "fcvtns", "fcvtnu", "fcvtas", "fcvtau", "fcvtps", "fcvtpu", "fcvtms",
-    "fcvtmu", "fcvtzs", "fcvtzu", "scvtf", "ucvtf", "mov", "fmov",
+    "rbit", "rev16", "rev32", "rev64", "clz", "cls", "fadd", "fsub", "fmul", "fdiv", "fmax",
+    "fmin", "fmaxnm", "fminnm", "fabs", "fneg", "fsqrt", "frintn", "frintp", "frintm", "frintz",
+    "frinta", "frintx", "frinti", "fcvtns", "fcvtnu", "fcvtas", "fcvtau", "fcvtps", "fcvtpu",
+    "fcvtms", "fcvtmu", "fcvtzs", "fcvtzu", "scvtf", "ucvtf", "mov", "fmov",
 ];
 
 fn try_neon(m: &str, a: &mut A) -> Option<R<Insn>> {
@@ -2062,8 +2062,8 @@ fn try_neon(m: &str, a: &mut A) -> Option<R<Insn>> {
     if peek_is_neon_operand(a.p) {
         return Some(enc_neon(m, a));
     }
-    // `mov w0, v1.s[0]` / `mov x0, v1.d[1]` / `mov s0, v1.s[2]`
-    if m == "mov"
+    // `mov w0, v1.s[0]` / `mov x0, v1.d[1]` / `mov s0, v1.s[2]` / `fmov x0, v1.d[1]`
+    if matches!(m, "mov" | "fmov")
         && matches!(a.p.peek_at(1), Some(Tok::P(",")))
         && let Some(Tok::Ident(s2)) = a.p.peek_at(2)
         && parse_velem_head(s2).is_some()
@@ -2135,6 +2135,9 @@ impl A<'_, '_> {
                 return Err("register list arrangements do not match".to_string());
             }
             let diff = (last.n + 32 - first.n) % 32;
+            if diff == 0 {
+                return Err("NEON register range must span at least 2 registers".to_string());
+            }
             count = diff + 1;
         } else {
             while self.p.eat(",") {
@@ -2155,26 +2158,30 @@ impl A<'_, '_> {
         Ok((first.n, first.arr, count))
     }
 
-    /// Check if `#0` or `#0.0` is next (for `cmeq`/`fcmeq` against zero).
-    fn eat_zero_imm(&mut self) -> R<()> {
+    /// Check that an integer `#0` constant expression follows (`cmeq`/`cmgt`/etc.).
+    fn eat_int_zero_imm(&mut self) -> R<()> {
+        self.hash();
+        let v = self.p.const_expr(self.cx)?;
+        if v == 0 {
+            Ok(())
+        } else {
+            Err("only `#0` is valid as an immediate comparison operand".to_string())
+        }
+    }
+
+    /// Check that a literal `#0` or `#0.0` follows (`fcmeq`/`fcmgt`/etc.).
+    fn eat_fp_zero_imm(&mut self) -> R<()> {
         self.hash();
         match self.p.peek() {
             Some(Tok::Int(0)) => {
                 self.p.i += 1;
                 Ok(())
             }
-            Some(Tok::Float(f)) if *f == 0.0 => {
+            Some(Tok::Float(f)) if f.to_bits() == 0 => {
                 self.p.i += 1;
                 Ok(())
             }
-            _ => {
-                let v = self.p.const_expr(self.cx)?;
-                if v == 0 {
-                    Ok(())
-                } else {
-                    Err("only `#0` is valid as an immediate comparison operand".to_string())
-                }
-            }
+            _ => Err("only `#0.0` is valid as an immediate comparison operand".to_string()),
         }
     }
 }
@@ -2633,6 +2640,28 @@ fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
     }
 
     if m == "fmov" {
+        if let Some(dst) = a.try_velem()? {
+            if dst.esize != 3 || dst.idx != 1 {
+                return Err("`fmov` general element destination must be `vN.d[1]`".to_string());
+            }
+            a.comma()?;
+            let rn = a.reg()?;
+            if !rn.is_gp() || !rn.is64() {
+                return Err("`fmov vN.d[1], Xn` requires a 64-bit general-purpose register".to_string());
+            }
+            return w(0x9eaf_0000 | (rn.zr()? << 5) | dst.n);
+        }
+        if let Some(rd) = a.try_reg() {
+            if !rd.is_gp() || !rd.is64() {
+                return Err("`fmov Xd, vN.d[1]` requires a 64-bit general-purpose register".to_string());
+            }
+            a.comma()?;
+            let src = a.velem()?;
+            if src.esize != 3 || src.idx != 1 {
+                return Err("`fmov` general element source must be `vN.d[1]`".to_string());
+            }
+            return w(0x9eae_0000 | (src.n << 5) | rd.zr()?);
+        }
         let vd = a.vreg_c()?;
         let (q, sz) = vd.arr.fp_q_sz()?;
         a.hash();
@@ -2698,7 +2727,7 @@ fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
             return w((arr.q() << 30) | base | (arr.size() << 22) | (vm.n << 16) | (vn.n << 5) | vd.n);
         }
         let base = zero_base.ok_or_else(|| format!("`{m}` does not support an immediate operand"))?;
-        a.eat_zero_imm()?;
+        a.eat_int_zero_imm()?;
         return w((arr.q() << 30) | base | (arr.size() << 22) | (vn.n << 5) | vd.n);
     }
 
@@ -2713,11 +2742,24 @@ fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
             return w((q << 30) | base | (sz << 22) | (vm.n << 16) | (vn.n << 5) | vd.n);
         }
         let base = zero_base.ok_or_else(|| format!("`{m}` does not support an immediate operand"))?;
-        a.eat_zero_imm()?;
+        a.eat_fp_zero_imm()?;
         return w((q << 30) | base | (sz << 22) | (vn.n << 5) | vd.n);
     }
 
     if let Some(&(_, base)) = NEON_FP3.iter().find(|e| e.0 == m) {
+        if matches!(m, "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp")
+            && let Some(rd) = a.try_reg()
+        {
+            let (sz, d) = rd.fp()?;
+            a.comma()?;
+            let vn = a.vreg()?;
+            let fsz = match (sz, vn.arr) {
+                (2, Arr::S2) => 0,
+                (3, Arr::D2) => 1,
+                _ => return Err(format!("scalar `{m}` requires `sD, vN.2s` or `dD, vN.2d`")),
+            };
+            return w((base + 0x5010_0400) | (fsz << 22) | (vn.n << 5) | d);
+        }
         let vd = a.vreg_c()?;
         let vn = a.vreg_c()?;
         let vm = a.vreg()?;
@@ -2731,6 +2773,14 @@ fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
         let vn = a.vreg()?;
         let arr = same_arr2(vd, vn)?;
         let (q, sz) = arr.fp_q_sz()?;
+        if matches!(m, "fcvtzs" | "fcvtzu" | "scvtf" | "ucvtf") && a.p.eat(",") {
+            let max_bits = if sz == 1 { 64 } else { 32 };
+            let fbits = a.imm_in(1, max_bits, "fractional bits")?;
+            let immh_immb = (1u32 << (6 + sz)) - fbits;
+            let u = matches!(m, "fcvtzu" | "ucvtf") as u32;
+            let fbits_base = if m.starts_with('f') { 0x0f00_fc00 } else { 0x0f00_e400 };
+            return w((q << 30) | (u << 29) | fbits_base | (immh_immb << 16) | (vn.n << 5) | vd.n);
+        }
         return w((q << 30) | base | (sz << 22) | (vn.n << 5) | vd.n);
     }
 
