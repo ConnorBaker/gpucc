@@ -234,10 +234,13 @@ pub enum TokKind {
     KwConst,
     KwVolatile,
 
-    // CUDA execution space qualifiers
+    // CUDA execution space & memory space qualifiers + inline asm
     KwGlobal,
     KwDevice,
     KwHost,
+    KwShared,
+    KwConstant,
+    KwAsm,
 
     // Delimiters
     LParen,
@@ -248,6 +251,8 @@ pub enum TokKind {
     RBracket,
 
     // Operators & Punctuation
+    CudaLll,
+    CudaGgg,
     Plus,
     Minus,
     Star,
@@ -558,7 +563,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             continue;
         }
 
-        // 3-character operators (`<<=`, `>>=`, `...`)
+        // 3-character operators (`<<=`, `>>=`, `...`, and CUDA `<<<` / `>>>`) before 2-char `<<` / `>>`
         if let (Some(n1), Some(n2)) = (next, next2) {
             if states.get(i + 1) == Some(&LexState::NormalCode)
                 && states.get(i + 2) == Some(&LexState::NormalCode)
@@ -567,6 +572,8 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
                     (b'<', b'<', b'=') => Some((TokKind::ShlEq, TOK_FLAG_OPERATOR)),
                     (b'>', b'>', b'=') => Some((TokKind::ShrEq, TOK_FLAG_OPERATOR)),
                     (b'.', b'.', b'.') => Some((TokKind::Ellipsis, 0)),
+                    (b'<', b'<', b'<') => Some((TokKind::CudaLll, TOK_FLAG_OPERATOR)),
+                    (b'>', b'>', b'>') => Some((TokKind::CudaGgg, TOK_FLAG_OPERATOR)),
                     _ => None,
                 };
                 if let Some((kind, flags)) = three {
@@ -687,6 +694,9 @@ fn classify_ident_or_keyword(word: &str) -> (TokKind, u16) {
         "__global__" => (TokKind::KwGlobal, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "__device__" => (TokKind::KwDevice, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "__host__" => (TokKind::KwHost, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
+        "__shared__" => (TokKind::KwShared, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
+        "__constant__" => (TokKind::KwConstant, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
+        "asm" | "__asm" | "__asm__" => (TokKind::KwAsm, TOK_FLAG_KEYWORD),
         _ => (TokKind::Ident, 0),
     }
 }

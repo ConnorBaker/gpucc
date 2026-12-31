@@ -93,6 +93,10 @@ pub fn emit_x86_64_elf_full<B: ComputeBackend>(
             local_syms.insert(g.name.as_str());
         }
     }
+    if !emit_freestanding_start {
+        obj.init_array_funcs = module.init_array_funcs.clone();
+    }
+    obj.embedded_fatbin = module.embedded_fatbin.clone();
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
     for s in &module.rodata_strings {
@@ -212,6 +216,19 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                 }
                 max_stack = max_stack.max(cur_stack);
             }
+            MirOp::CallArgStruct => {
+                if inst.aux == 0 {
+                    cur_int = 0;
+                    cur_xmm = 0;
+                    cur_stack = 0;
+                }
+                let (sz, _) = inst.call_arg_struct_layout();
+                match classify_sysv_struct_arg(sz, cur_int) {
+                    SysVStructArg::Gprs(words) => cur_int += words,
+                    SysVStructArg::StackWords(words) => cur_stack += words,
+                }
+                max_stack = max_stack.max(cur_stack);
+            }
             MirOp::Call | MirOp::CallIndirect => {
                 max_stack = max_stack.max(cur_stack);
                 cur_int = 0;
@@ -222,6 +239,31 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
         }
     }
     max_stack
+}
+
+/// System V AMD64 placement of one by-value integer-class struct given the next free integer
+/// argument register index `int_i`. Shared by the incoming (`ParamStructCopy`) and outgoing
+/// (`CallArgStruct`) sides so caller and callee can never disagree.
+///
+/// NOTE: every struct is classified INTEGER. Structs whose eightbytes are all `float`
+/// (class SSE) are therefore passed consistently between gpucc-compiled functions, but not as
+/// external SysV C code expects them (`xmm` registers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SysVStructArg {
+    /// `<= 16` bytes with enough registers left: `n` consecutive `SYSV_INT_ARGS[int_i..]`.
+    Gprs(usize),
+    /// `> 16` bytes (class MEMORY) or not enough registers left: `n` by-value stack words
+    /// (remaining integer registers stay available to later arguments).
+    StackWords(u32),
+}
+
+fn classify_sysv_struct_arg(byte_size: u32, int_i: usize) -> SysVStructArg {
+    let words = byte_size.div_ceil(8).max(1) as usize;
+    if words <= 2 && int_i + words <= SYSV_INT_ARGS.len() {
+        SysVStructArg::Gprs(words)
+    } else {
+        SysVStructArg::StackWords(words as u32)
+    }
 }
 
 fn emit_x86_64_function(
@@ -299,19 +341,21 @@ fn emit_x86_64_function(
 
     for (i, &pty) in func.param_tys.iter().enumerate() {
         if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
-            let words = sz.div_ceil(8).max(1) as usize;
-            if words <= 2 && int_i + words <= SYSV_INT_ARGS.len() {
-                let r0 = SYSV_INT_ARGS[int_i];
-                let r1 = if words == 2 {
-                    Some(SYSV_INT_ARGS[int_i + 1])
-                } else {
-                    None
-                };
-                int_i += words;
-                param_locs.push(X86ParamLoc::StructGprs { r0, r1 });
-            } else {
-                param_locs.push(X86ParamLoc::Stack(stack_m));
-                stack_m += words as u32;
+            match classify_sysv_struct_arg(sz, int_i) {
+                SysVStructArg::Gprs(words) => {
+                    let r0 = SYSV_INT_ARGS[int_i];
+                    let r1 = if words == 2 {
+                        Some(SYSV_INT_ARGS[int_i + 1])
+                    } else {
+                        None
+                    };
+                    int_i += words;
+                    param_locs.push(X86ParamLoc::StructGprs { r0, r1 });
+                }
+                SysVStructArg::StackWords(words) => {
+                    param_locs.push(X86ParamLoc::Stack(stack_m));
+                    stack_m += words;
+                }
             }
         } else if pty.is_float() {
             if xmm_i < 8 {
@@ -545,41 +589,44 @@ fn emit_x86_64_inst(
             let rd = x86_dst_gpr(frame, inst.dst, R10);
             let rex = 0x48 | (((rd >> 3) & 1) << 2);
             let modrm = ((rd & 7) << 3) | 0b101;
-            if inst.aux == 0 {
-                let str_id = rodata_str_ids[inst.src0 as usize];
+            let str_id = rodata_str_ids[inst.src0 as usize];
+            code.extend_from_slice(&[rex, 0x8D, modrm]);
+            let disp_off = code.len() as u64;
+            code.extend_from_slice(&0i32.to_le_bytes());
+            relocs.push(TextReloc {
+                offset: disp_off,
+                r_type: R_X86_64_PC32,
+                target: RelocTarget::RodataString(str_id),
+                addend: -4,
+            });
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::SymbolAddr => {
+            let sym = &func.call_symbols[inst.src0 as usize];
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            let rex = 0x48 | (((rd >> 3) & 1) << 2);
+            let modrm = ((rd & 7) << 3) | 0b101;
+            if pic && !local_syms.contains(sym.as_str()) {
+                // `-fPIC`: `movq sym@GOTPCREL(%rip), %rD`
+                code.extend_from_slice(&[rex, 0x8B, modrm]);
+                let disp_off = code.len() as u64;
+                code.extend_from_slice(&0i32.to_le_bytes());
+                relocs.push(TextReloc {
+                    offset: disp_off,
+                    r_type: R_X86_64_GOTPCREL,
+                    target: RelocTarget::Symbol(sym.clone()),
+                    addend: -4,
+                });
+            } else {
                 code.extend_from_slice(&[rex, 0x8D, modrm]);
                 let disp_off = code.len() as u64;
                 code.extend_from_slice(&0i32.to_le_bytes());
                 relocs.push(TextReloc {
                     offset: disp_off,
                     r_type: R_X86_64_PC32,
-                    target: RelocTarget::RodataString(str_id),
+                    target: RelocTarget::Symbol(sym.clone()),
                     addend: -4,
                 });
-            } else {
-                let sym = &func.call_symbols[inst.src0 as usize];
-                if pic && !local_syms.contains(sym.as_str()) {
-                    // `-fPIC`: `movq sym@GOTPCREL(%rip), %rD`
-                    code.extend_from_slice(&[rex, 0x8B, modrm]);
-                    let disp_off = code.len() as u64;
-                    code.extend_from_slice(&0i32.to_le_bytes());
-                    relocs.push(TextReloc {
-                        offset: disp_off,
-                        r_type: R_X86_64_GOTPCREL,
-                        target: RelocTarget::Symbol(sym.clone()),
-                        addend: -4,
-                    });
-                } else {
-                    code.extend_from_slice(&[rex, 0x8D, modrm]);
-                    let disp_off = code.len() as u64;
-                    code.extend_from_slice(&0i32.to_le_bytes());
-                    relocs.push(TextReloc {
-                        offset: disp_off,
-                        r_type: R_X86_64_PC32,
-                        target: RelocTarget::Symbol(sym.clone()),
-                        addend: -4,
-                    });
-                }
             }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
@@ -1136,6 +1183,35 @@ fn emit_x86_64_inst(
                 }
             }
         }
+        MirOp::CallArgStruct => {
+            if inst.aux == 0 {
+                *call_int_i = 0;
+                *call_xmm_i = 0;
+                *call_stack_m = 0;
+            }
+            // `src0` addresses a caller-owned copy padded to whole zero-filled 8-byte words, so
+            // full 64-bit loads below never read past the struct. SysV argument registers are
+            // never allocated to vregs, so loading them one by one cannot clobber `src_ptr`.
+            let (sz, _al) = inst.call_arg_struct_layout();
+            let src_ptr = x86_load_gpr(code, frame, inst.src0, R10);
+            match classify_sysv_struct_arg(sz, *call_int_i) {
+                SysVStructArg::Gprs(words) => {
+                    for w in 0..words {
+                        let dst_reg = SYSV_INT_ARGS[*call_int_i + w];
+                        emit_mem_load(code, true, dst_reg, src_ptr, (w as i32) * 8);
+                    }
+                    *call_int_i += words;
+                }
+                SysVStructArg::StackWords(words) => {
+                    for w in 0..words {
+                        let sp_disp = ((*call_stack_m + w) as i32) * 8;
+                        emit_mem_load(code, true, R11, src_ptr, (w as i32) * 8);
+                        emit_mem_store(code, true, R11, RSP, sp_disp);
+                    }
+                    *call_stack_m += words;
+                }
+            }
+        }
         MirOp::Call => {
             let al_xmm = *call_xmm_i;
             *call_int_i = 0;
@@ -1269,7 +1345,7 @@ fn emit_x86_64_inst(
             code.push(0x5D);
             code.push(0xC3);
         }
-        MirOp::GpuReadReg => {
+        MirOp::GpuReadReg | MirOp::SharedAddr | MirOp::ConstVarAddr => {
             return Err("GPU intrinsic encountered in x86_64 host codegen".to_string());
         }
     }

@@ -6,6 +6,13 @@
 //!   section GC (`--gc-sections`) and Identical Code Folding (`--icf`).
 //! - `.rodata.str1.1` with `SHF_ALLOC | SHF_MERGE | SHF_STRINGS` (`sh_entsize = 1`)
 //!   for cross-TU NUL-terminated string literal deduplication.
+//! - Optional `.rodata`, `.data` (`SHT_PROGBITS`, `SHF_ALLOC | SHF_WRITE`, + `.rela.data`) and
+//!   `.bss` (`SHT_NOBITS`) object symbols: C99 file-scope globals, CUDA fatbin handles and
+//!   host `__constant__` shadows all travel as [`HirGlobalVar`]s.
+//! - Optional `.init_array` (`SHT_INIT_ARRAY`, `SHF_ALLOC | SHF_WRITE`) + `.rela.init_array`
+//!   8-byte function-pointer relocations for `__cuda_module_ctor` registration.
+//! - Optional embedded NVIDIA `.nv_fatbin` (or `__nv_relfatbin` + `__nv_module_id`) and
+//!   24-byte `.nvFatBinSegment` (`__fatBinC_Wrapper_t`, `magic = 0x4662_43B1`).
 //! - Proper ELF symbol bindings: `STB_LOCAL` for `static` functions (ordered strictly
 //!   before `sh_info`), `STB_GLOBAL` for normal functions, and `STB_WEAK` for C++
 //!   monomorphized template instantiations.
@@ -29,20 +36,25 @@ pub const R_X86_64_PC32: u32 = 2;
 pub const R_X86_64_PLT32: u32 = 4;
 pub const R_X86_64_GOTPCREL: u32 = 9;
 
+pub const ELFOSABI_NONE: u8 = 0;
+pub const ELFOSABI_GNU: u8 = 3;
+
 const ET_REL: u16 = 1;
 const SHT_NULL: u32 = 0;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
-const SHT_NOBITS: u32 = 8;
+pub const SHT_NOBITS: u32 = 8;
+pub const SHT_INIT_ARRAY: u32 = 14;
 
-const SHF_WRITE: u64 = 0x1;
-const SHF_ALLOC: u64 = 0x2;
+pub const SHF_WRITE: u64 = 0x1;
+pub const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHF_MERGE: u64 = 0x10;
 const SHF_STRINGS: u64 = 0x20;
 const SHF_INFO_LINK: u64 = 0x40;
+pub const SHF_GNU_RETAIN: u64 = 0x0020_0000;
 
 const STB_LOCAL: u8 = 0;
 const STB_GLOBAL: u8 = 1;
@@ -53,6 +65,9 @@ const STT_FUNC: u8 = 2;
 const STT_SECTION: u8 = 3;
 
 const SHN_UNDEF: u16 = 0;
+
+const FATBINC_MAGIC: u32 = 0x4662_43B1;
+const FATBINC_VERSION: u32 = 1;
 
 #[derive(Clone, Debug)]
 pub enum RelocTarget {
@@ -77,6 +92,17 @@ pub struct FuncSection {
     pub relocs: Vec<TextReloc>,
 }
 
+/// Embedded NVIDIA `.nv_fatbin` / `__nv_relfatbin` + `.nvFatBinSegment` payload for single-`.o` `.cu` output.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedFatbin {
+    pub fatbin_bytes: Vec<u8>,
+    pub rdc: bool,
+    pub module_id: Option<String>,
+    /// Symbol name defined at `.nvFatBinSegment + 0` (e.g. `"__gpucc_fatbin_wrapper"`).
+    pub wrapper_symbol: String,
+    pub global_wrapper: bool,
+}
+
 #[derive(Clone, Debug)]
 struct RodataStrEntry {
     offset: u64,
@@ -94,6 +120,8 @@ pub struct Elf64ObjectBuilder {
     pub funcs: Vec<FuncSection>,
     pub globals: Vec<HirGlobalVar>,
     pub externs: Vec<String>,
+    pub init_array_funcs: Vec<String>,
+    pub embedded_fatbin: Option<EmbeddedFatbin>,
 }
 
 impl Elf64ObjectBuilder {
@@ -106,6 +134,17 @@ impl Elf64ObjectBuilder {
             funcs: Vec::new(),
             globals: Vec::new(),
             externs: Vec::new(),
+            init_array_funcs: Vec::new(),
+            embedded_fatbin: None,
+        }
+    }
+
+    #[inline]
+    pub fn abs64_reloc_type(&self) -> u32 {
+        if self.machine == EM_AARCH64 {
+            R_AARCH64_ABS64
+        } else {
+            R_X86_64_64
         }
     }
 
@@ -172,6 +211,9 @@ impl Elf64ObjectBuilder {
                     data_align = data_align.max(al as u64);
                     let off = data_bytes.len() as u64;
                     data_bytes.extend_from_slice(&g.init_bytes);
+                    if g.init_bytes.len() < g.size as usize {
+                        data_bytes.resize(off as usize + g.size as usize, 0);
+                    }
                     for dr in &g.relocs {
                         data_relocs.push((off + dr.offset, dr.symbol.clone(), dr.addend));
                     }
@@ -198,12 +240,21 @@ impl Elf64ObjectBuilder {
         // (optional) `.rodata`
         // (optional) `.data`
         // (optional) `.bss`
+        // (optional) `.init_array`
+        // (optional) `.nv_fatbin` / `__nv_relfatbin`
+        // (optional) `__nv_module_id`
+        // (optional) `.nvFatBinSegment`
         // `.note.GNU-stack`
         // `.symtab`
         // `.strtab`
         // `.rela.text.<func_i>` (for each function with `!relocs.is_empty()`)
         // (optional) `.rela.data`
+        // (optional) `.rela.init_array`
+        // (optional) `.rela.nvFatBinSegment`
         // `.shstrtab`
+        let has_init_array = !self.init_array_funcs.is_empty();
+        let has_fatbin = self.embedded_fatbin.is_some();
+        let has_fatbin_mod_id = self.embedded_fatbin.as_ref().is_some_and(|fb| fb.rdc);
         let num_funcs = self.funcs.len();
         let func_sec_base: u16 = 1;
         let rodata_str_sec_idx: u16 = func_sec_base + num_funcs as u16;
@@ -260,6 +311,20 @@ impl Elf64ObjectBuilder {
             }
         }
 
+        let mut alloc_sec = |present: bool| -> Option<u16> {
+            if present {
+                let idx = sec_cursor;
+                sec_cursor += 1;
+                Some(idx)
+            } else {
+                None
+            }
+        };
+        let init_array_sec_idx = alloc_sec(has_init_array);
+        let fatbin_sec_idx = alloc_sec(has_fatbin);
+        let fatbin_mod_sec_idx = alloc_sec(has_fatbin_mod_id);
+        let fatbin_seg_sec_idx = alloc_sec(has_fatbin);
+
         let gnustack_sec_idx: u16 = sec_cursor;
         let symtab_sec_idx: u16 = gnustack_sec_idx + 1;
         let strtab_sec_idx: u16 = symtab_sec_idx + 1;
@@ -272,6 +337,12 @@ impl Elf64ObjectBuilder {
         let has_rela_data = !data_relocs.is_empty();
         if has_rela_data {
             rela_cursor += 1;
+        }
+        if has_init_array {
+            rela_cursor += 1; // `.rela.init_array`
+        }
+        if has_fatbin {
+            rela_cursor += 1; // `.rela.nvFatBinSegment`
         }
         let shstrtab_sec_idx: u16 = rela_cursor;
         let total_sections: u16 = shstrtab_sec_idx + 1;
@@ -321,6 +392,27 @@ impl Elf64ObjectBuilder {
                 sym_info(STB_LOCAL, STT_SECTION),
                 0,
                 opt_sec,
+                0,
+                0,
+            );
+            next_sym_idx += 1;
+        }
+
+        let mut fatbin_sec_sym_idx: u32 = 0;
+        for (k, opt_sec) in [fatbin_sec_idx, fatbin_seg_sec_idx, fatbin_mod_sec_idx]
+            .into_iter()
+            .enumerate()
+        {
+            let Some(sec) = opt_sec else { continue };
+            if k == 0 {
+                fatbin_sec_sym_idx = next_sym_idx;
+            }
+            push_elf64_sym(
+                &mut symtab_bytes,
+                0,
+                sym_info(STB_LOCAL, STT_SECTION),
+                0,
+                sec,
                 0,
                 0,
             );
@@ -384,6 +476,70 @@ impl Elf64ObjectBuilder {
             }
         }
 
+        // Embedded fatbin local symbols (`__fatbinwrap`, optional `__nv_module_id_str`, and local wrapper symbol)
+        let fatbin_mod_bytes: Option<Vec<u8>> = if let Some(fb) = &self.embedded_fatbin {
+            if fb.rdc {
+                let mut raw = fb
+                    .module_id
+                    .clone()
+                    .unwrap_or_else(|| "_gpucc_rdc_mod".to_string())
+                    .into_bytes();
+                if !raw.ends_with(&[0]) {
+                    raw.push(0);
+                }
+                Some(raw)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let (Some(mod_sec), Some(mod_bytes)) = (fatbin_mod_sec_idx, &fatbin_mod_bytes) {
+            let name_off = strtab.intern("__nv_module_id_str");
+            push_elf64_sym(
+                &mut symtab_bytes,
+                name_off,
+                sym_info(STB_LOCAL, STT_OBJECT),
+                0,
+                mod_sec,
+                0,
+                mod_bytes.len() as u64,
+            );
+            next_sym_idx += 1;
+        }
+        if let (Some(seg_sec), Some(fb)) = (fatbin_seg_sec_idx, &self.embedded_fatbin) {
+            let wrap_off = strtab.intern("__fatbinwrap");
+            push_elf64_sym(
+                &mut symtab_bytes,
+                wrap_off,
+                sym_info(STB_LOCAL, STT_OBJECT),
+                0,
+                seg_sec,
+                0,
+                24,
+            );
+            sym_index_by_name.insert("__fatbinwrap".to_string(), next_sym_idx);
+            defined_set.insert("__fatbinwrap".to_string());
+            next_sym_idx += 1;
+
+            if !fb.global_wrapper && !fb.wrapper_symbol.is_empty() && fb.wrapper_symbol != "__fatbinwrap" {
+                let sym_off = strtab.intern(&fb.wrapper_symbol);
+                push_elf64_sym(
+                    &mut symtab_bytes,
+                    sym_off,
+                    sym_info(STB_LOCAL, STT_OBJECT),
+                    0,
+                    seg_sec,
+                    0,
+                    24,
+                );
+                sym_index_by_name.insert(fb.wrapper_symbol.clone(), next_sym_idx);
+                defined_set.insert(fb.wrapper_symbol.clone());
+                next_sym_idx += 1;
+            }
+        }
+
         let first_non_local_sym: u32 = next_sym_idx;
 
         // --- PART B: `STB_GLOBAL` and `STB_WEAK` SYMBOLS ---
@@ -436,6 +592,25 @@ impl Elf64ObjectBuilder {
             next_sym_idx += 1;
         }
 
+        if let (Some(seg_sec), Some(fb)) = (fatbin_seg_sec_idx, &self.embedded_fatbin)
+            && fb.global_wrapper
+            && !fb.wrapper_symbol.is_empty()
+        {
+            let sym_off = strtab.intern(&fb.wrapper_symbol);
+            push_elf64_sym(
+                &mut symtab_bytes,
+                sym_off,
+                sym_info(STB_GLOBAL, STT_OBJECT),
+                0,
+                seg_sec,
+                0,
+                24,
+            );
+            sym_index_by_name.insert(fb.wrapper_symbol.clone(), next_sym_idx);
+            defined_set.insert(fb.wrapper_symbol.clone());
+            next_sym_idx += 1;
+        }
+
         // External undefined symbols (`STB_GLOBAL | STT_NOTYPE`, `SHN_UNDEF`)
         let mut all_externs: Vec<String> = Vec::new();
         let mut seen_externs: std::collections::HashSet<String> =
@@ -457,6 +632,11 @@ impl Elf64ObjectBuilder {
         for (_, s, _) in &data_relocs {
             if !defined_set.contains(s) && seen_externs.insert(s.clone()) {
                 all_externs.push(s.clone());
+            }
+        }
+        for ctor in &self.init_array_funcs {
+            if !defined_set.contains(ctor) && seen_externs.insert(ctor.clone()) {
+                all_externs.push(ctor.clone());
             }
         }
         for ext in &all_externs {
@@ -505,11 +685,7 @@ impl Elf64ObjectBuilder {
         // Optional `.rela.data` payload
         let mut rela_data_payload = Vec::new();
         if has_rela_data {
-            let r_abs64 = if self.machine == EM_AARCH64 {
-                R_AARCH64_ABS64
-            } else {
-                R_X86_64_64
-            };
+            let r_abs64 = self.abs64_reloc_type();
             for (off, sym_name, addend) in &data_relocs {
                 let sym_idx = *sym_index_by_name
                     .get(sym_name)
@@ -519,6 +695,33 @@ impl Elf64ObjectBuilder {
                 rela_data_payload.extend_from_slice(&r_info.to_le_bytes());
                 rela_data_payload.extend_from_slice(&addend.to_le_bytes());
             }
+        }
+
+        // Optional `.rela.init_array`
+        let abs64_r_type = self.abs64_reloc_type();
+        let mut init_array_rela_bytes = Vec::new();
+        if has_init_array {
+            init_array_rela_bytes.reserve(self.init_array_funcs.len() * 24);
+            for (idx, ctor_name) in self.init_array_funcs.iter().enumerate() {
+                let sym_idx = *sym_index_by_name
+                    .get(ctor_name)
+                    .expect("init_array constructor symbol missing from symtab");
+                let r_off = (idx as u64) * 8;
+                let r_info = ((sym_idx as u64) << 32) | (abs64_r_type as u64);
+                init_array_rela_bytes.extend_from_slice(&r_off.to_le_bytes());
+                init_array_rela_bytes.extend_from_slice(&r_info.to_le_bytes());
+                init_array_rela_bytes.extend_from_slice(&0i64.to_le_bytes());
+            }
+        }
+
+        // Optional `.rela.nvFatBinSegment` (`wrapper.data` at `+8` -> `fatbin + 0`)
+        let mut fatbin_seg_rela_bytes = Vec::new();
+        if has_fatbin {
+            let r_off: u64 = 8;
+            let r_info: u64 = ((fatbin_sec_sym_idx as u64) << 32) | (abs64_r_type as u64);
+            fatbin_seg_rela_bytes.extend_from_slice(&r_off.to_le_bytes());
+            fatbin_seg_rela_bytes.extend_from_slice(&r_info.to_le_bytes());
+            fatbin_seg_rela_bytes.extend_from_slice(&0i64.to_le_bytes());
         }
 
         // Build `.shstrtab`
@@ -531,6 +734,26 @@ impl Elf64ObjectBuilder {
         let sh_name_rodata_obj = rodata_obj_sec_idx.map(|_| shstrtab.intern(".rodata"));
         let sh_name_data = data_sec_idx.map(|_| shstrtab.intern(".data"));
         let sh_name_bss = bss_sec_idx.map(|_| shstrtab.intern(".bss"));
+        let sh_name_init_array = if has_init_array {
+            shstrtab.intern(".init_array")
+        } else {
+            0
+        };
+        let sh_name_fatbin = if let Some(fb) = &self.embedded_fatbin {
+            shstrtab.intern(if fb.rdc { "__nv_relfatbin" } else { ".nv_fatbin" })
+        } else {
+            0
+        };
+        let sh_name_fatbin_mod = if has_fatbin_mod_id {
+            shstrtab.intern("__nv_module_id")
+        } else {
+            0
+        };
+        let sh_name_fatbin_seg = if has_fatbin {
+            shstrtab.intern(".nvFatBinSegment")
+        } else {
+            0
+        };
         let sh_name_gnustack = shstrtab.intern(".note.GNU-stack");
         let sh_name_symtab = shstrtab.intern(".symtab");
         let sh_name_strtab = shstrtab.intern(".strtab");
@@ -542,6 +765,16 @@ impl Elf64ObjectBuilder {
             Some(shstrtab.intern(".rela.data"))
         } else {
             None
+        };
+        let sh_name_rela_init_array = if has_init_array {
+            shstrtab.intern(".rela.init_array")
+        } else {
+            0
+        };
+        let sh_name_rela_fatbin_seg = if has_fatbin {
+            shstrtab.intern(".rela.nvFatBinSegment")
+        } else {
+            0
         };
         let sh_name_shstrtab = shstrtab.intern(".shstrtab");
 
@@ -579,6 +812,47 @@ impl Elf64ObjectBuilder {
         };
 
         let bss_off = out.len() as u64;
+
+        let init_array_size = (self.init_array_funcs.len() as u64) * 8;
+        let init_array_off = if has_init_array {
+            align_vec(&mut out, 8);
+            let off = out.len() as u64;
+            out.resize(out.len() + init_array_size as usize, 0);
+            off
+        } else {
+            0
+        };
+
+        let (fatbin_off, fatbin_len) = if let Some(fb) = &self.embedded_fatbin {
+            align_vec(&mut out, 8);
+            let off = out.len() as u64;
+            out.extend_from_slice(&fb.fatbin_bytes);
+            (off, fb.fatbin_bytes.len() as u64)
+        } else {
+            (0, 0)
+        };
+
+        let (fatbin_mod_off, fatbin_mod_len) = if let Some(mod_bytes) = &fatbin_mod_bytes {
+            align_vec(&mut out, 32);
+            let off = out.len() as u64;
+            out.extend_from_slice(mod_bytes);
+            (off, mod_bytes.len() as u64)
+        } else {
+            (0, 0)
+        };
+
+        let fatbin_seg_off = if has_fatbin {
+            align_vec(&mut out, 8);
+            let off = out.len() as u64;
+            let mut wrapper = [0u8; 24];
+            wrapper[0..4].copy_from_slice(&FATBINC_MAGIC.to_le_bytes());
+            wrapper[4..8].copy_from_slice(&FATBINC_VERSION.to_le_bytes());
+            out.extend_from_slice(&wrapper);
+            off
+        } else {
+            0
+        };
+
         let gnustack_off = out.len() as u64;
 
         align_vec(&mut out, 8);
@@ -605,6 +879,24 @@ impl Elf64ObjectBuilder {
             (r_off, rela_data_payload.len() as u64)
         } else {
             (0, 0)
+        };
+
+        let rela_init_array_off = if has_init_array {
+            align_vec(&mut out, 8);
+            let off = out.len() as u64;
+            out.extend_from_slice(&init_array_rela_bytes);
+            off
+        } else {
+            0
+        };
+
+        let rela_fatbin_seg_off = if has_fatbin {
+            align_vec(&mut out, 8);
+            let off = out.len() as u64;
+            out.extend_from_slice(&fatbin_seg_rela_bytes);
+            off
+        } else {
+            0
         };
 
         let shstrtab_off = out.len() as u64;
@@ -708,6 +1000,68 @@ impl Elf64ObjectBuilder {
             );
         }
 
+        // Optional `.init_array`
+        if has_init_array {
+            push_elf64_shdr(
+                &mut out,
+                sh_name_init_array,
+                SHT_INIT_ARRAY,
+                SHF_ALLOC | SHF_WRITE,
+                0,
+                init_array_off,
+                init_array_size,
+                0,
+                0,
+                8,
+                8,
+            );
+        }
+
+        // Optional `.nv_fatbin` / `__nv_relfatbin`, `__nv_module_id`, `.nvFatBinSegment`
+        if has_fatbin {
+            push_elf64_shdr(
+                &mut out,
+                sh_name_fatbin,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_GNU_RETAIN,
+                0,
+                fatbin_off,
+                fatbin_len,
+                0,
+                0,
+                8,
+                0,
+            );
+            if has_fatbin_mod_id {
+                push_elf64_shdr(
+                    &mut out,
+                    sh_name_fatbin_mod,
+                    SHT_PROGBITS,
+                    SHF_ALLOC | SHF_GNU_RETAIN,
+                    0,
+                    fatbin_mod_off,
+                    fatbin_mod_len,
+                    0,
+                    0,
+                    32,
+                    0,
+                );
+            }
+            push_elf64_shdr(
+                &mut out,
+                sh_name_fatbin_seg,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN,
+                0,
+                fatbin_seg_off,
+                24,
+                0,
+                0,
+                8,
+                0,
+            );
+        }
+
         // `.note.GNU-stack`
         push_elf64_shdr(
             &mut out,
@@ -788,6 +1142,40 @@ impl Elf64ObjectBuilder {
             );
         }
 
+        // Optional `.rela.init_array`
+        if let Some(ia_sec) = init_array_sec_idx {
+            push_elf64_shdr(
+                &mut out,
+                sh_name_rela_init_array,
+                SHT_RELA,
+                SHF_INFO_LINK,
+                0,
+                rela_init_array_off,
+                init_array_rela_bytes.len() as u64,
+                symtab_sec_idx as u32,
+                ia_sec as u32,
+                8,
+                24,
+            );
+        }
+
+        // Optional `.rela.nvFatBinSegment`
+        if let Some(seg_sec) = fatbin_seg_sec_idx {
+            push_elf64_shdr(
+                &mut out,
+                sh_name_rela_fatbin_seg,
+                SHT_RELA,
+                SHF_INFO_LINK,
+                0,
+                rela_fatbin_seg_off,
+                fatbin_seg_rela_bytes.len() as u64,
+                symtab_sec_idx as u32,
+                seg_sec as u32,
+                8,
+                24,
+            );
+        }
+
         // `.shstrtab`
         push_elf64_shdr(
             &mut out,
@@ -803,14 +1191,19 @@ impl Elf64ObjectBuilder {
             0,
         );
 
+        let osabi = if has_fatbin {
+            ELFOSABI_GNU
+        } else {
+            ELFOSABI_NONE
+        };
+
         // Write 64-byte Elf64_Ehdr at offset 0.
         let mut ehdr = Vec::with_capacity(64);
         ehdr.extend_from_slice(&[
             0x7f, b'E', b'L', b'F', 2, // ELFCLASS64
             1, // ELFDATA2LSB
             1, // EV_CURRENT
-            0, // ELFOSABI_NONE
-            0, 0, 0, 0, 0, 0, 0, 0,
+            osabi, 0, 0, 0, 0, 0, 0, 0, 0,
         ]);
         ehdr.extend_from_slice(&ET_REL.to_le_bytes());
         ehdr.extend_from_slice(&self.machine.to_le_bytes());

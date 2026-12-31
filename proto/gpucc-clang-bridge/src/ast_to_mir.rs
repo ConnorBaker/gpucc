@@ -970,6 +970,9 @@ pub fn lower_file_to_mir(
             externs: Vec::new(),
             rodata_strings: Vec::new(),
             globals: Vec::new(),
+            const_vars: Vec::new(),
+            init_array_funcs: Vec::new(),
+            embedded_fatbin: None,
         }))
 }
 
@@ -1192,8 +1195,10 @@ fn lower_tu_candidates_to_mir(
                 };
                 externs.push(MirExtern {
                     name: callee,
+                    exec_space: ExecSpace::Host,
                     ret_ty,
                     param_tys,
+                    param_struct_layouts: Vec::new(),
                     variadic: false,
                 });
             }
@@ -1205,6 +1210,9 @@ fn lower_tu_candidates_to_mir(
         externs,
         rodata_strings,
         globals: Vec::new(),
+        const_vars: Vec::new(),
+        init_array_funcs: Vec::new(),
+        embedded_fatbin: None,
     })
 }
 
@@ -5199,6 +5207,8 @@ fn flatten_mir_func(
         insts,
         blocks,
         call_symbols,
+        shared_vars: Vec::new(),
+        inline_asms: Vec::new(),
         liveness: None,
     }
 }

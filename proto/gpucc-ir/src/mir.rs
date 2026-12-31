@@ -7,10 +7,12 @@ use std::collections::HashMap;
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::BitIntrinsicKind;
+use crate::elf_obj::EmbeddedFatbin;
 use crate::hir::{
     ExecSpace, HirBinOp, HirFunc, HirGlobalVar, HirLValue, HirModule, HirOpId, HirOpKind, HirStmt,
-    HirStmtId, HirSymId, HirType, HirTypeTable, HirUnaryOp, SymLinkage, TypeId,
+    HirStmtId, HirSymId, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, SymLinkage, TypeId,
 };
+use crate::layout_euler::align_up;
 use crate::liveness::{analyze_liveness, LivenessBlock, LivenessResult, LivenessTransfer};
 
 pub const NO_VREG: u32 = u32::MAX;
@@ -120,7 +122,7 @@ pub enum MirOp {
     ConstInt = 1,
     /// `dst = f32::from_bits(src0)`
     ConstF32 = 2,
-    /// `aux == 0`: `dst = &rodata_strings[src0]`; `aux == 1`: `dst = &call_symbols[src0]`
+    /// `dst = &rodata_strings[src0]` (string literal address)
     GlobalAddr = 3,
     /// `dst = incoming_param(src0)`
     Param = 4,
@@ -130,6 +132,8 @@ pub enum MirOp {
     Copy = 6,
     /// `dst = f64::from_bits((src1 << 32) | src0)` (inline 64-bit IEEE-754 double constant)
     ConstF64 = 7,
+    /// `dst (Ptr) = &func.call_symbols[src0]` (address of function or global/bss data symbol)
+    SymbolAddr = 8,
 
     // Binary arithmetic & bitwise
     Add = 10,
@@ -193,12 +197,20 @@ pub enum MirOp {
     /// Full memory barrier (`__sync_synchronize`)
     Fence = 56,
 
-    // GPU Special Register (`aux = GpuBuiltin as u16`)
+    // GPU Special Register (`aux = GpuBuiltin as u16`) & CUDA Memory Spaces
     GpuReadReg = 60,
+    /// `dst (Ptr) = generic_ptr(func.shared_vars[src0])` (`cvta.shared.u64`)
+    SharedAddr = 61,
+    /// `dst (Ptr) = generic_ptr(const_var = func.call_symbols[src0])` (`cvta.const.u64`)
+    ConstVarAddr = 62,
 
     // Function calls
     /// Stage call argument `aux` from `src0` immediately prior to `Call` / `CallIndirect`.
     CallArg = 70,
+    /// Stage by-value C `struct` call argument `aux`: `src0 (Ptr)` addresses a caller-owned,
+    /// zero-padded temporary copy whose stack slot is rounded up to a multiple of 8 bytes, and
+    /// `src1` packs `(log2(align) << 24) | byte_size` (see `MirInst::call_arg_struct`).
+    CallArgStruct = 73,
     /// `dst = call symbols[src0](num_args = aux)`
     Call = 71,
     /// `dst = call_indirect (*src0)(num_args = aux)`
@@ -239,6 +251,37 @@ impl MirInst {
             src0: bits as u32,
             src1: (bits >> 32) as u32,
         }
+    }
+
+    /// Largest by-value `struct` size representable in a `CallArgStruct` (`src1` low 24 bits).
+    pub const MAX_CALL_ARG_STRUCT_BYTES: u32 = (1 << 24) - 1;
+
+    /// Build a `CallArgStruct` passing the `byte_size`/`align` struct at `*src_ptr` as argument `arg_idx`.
+    #[inline]
+    pub fn call_arg_struct(src_ptr: u32, arg_idx: u16, byte_size: u32, align: u32) -> Self {
+        assert!(
+            byte_size <= Self::MAX_CALL_ARG_STRUCT_BYTES,
+            "by-value struct argument of {byte_size} bytes exceeds the 16 MiB `CallArgStruct` limit"
+        );
+        let align_log2 = align.max(1).next_power_of_two().trailing_zeros();
+        Self {
+            op: MirOp::CallArgStruct,
+            ty: MirType::Ptr,
+            aux: arg_idx,
+            dst: NO_VREG,
+            src0: src_ptr,
+            src1: (align_log2 << 24) | byte_size,
+        }
+    }
+
+    /// `(byte_size, align)` of the by-value struct staged by a `CallArgStruct`.
+    #[inline]
+    pub fn call_arg_struct_layout(&self) -> (u32, u32) {
+        debug_assert_eq!(self.op, MirOp::CallArgStruct);
+        (
+            self.src1 & Self::MAX_CALL_ARG_STRUCT_BYTES,
+            1u32 << (self.src1 >> 24),
+        )
     }
 
     #[inline]
@@ -285,6 +328,7 @@ impl MirInst {
                 | MirOp::Fence
                 | MirOp::ParamStructCopy
                 | MirOp::CallArg
+                | MirOp::CallArgStruct
                 | MirOp::Call
                 | MirOp::CallIndirect
                 | MirOp::Br
@@ -302,10 +346,13 @@ impl MirInst {
             | MirOp::ConstF32
             | MirOp::ConstF64
             | MirOp::GlobalAddr
+            | MirOp::SymbolAddr
             | MirOp::Param
             | MirOp::StackAddr
             | MirOp::Fence
             | MirOp::GpuReadReg
+            | MirOp::SharedAddr
+            | MirOp::ConstVarAddr
             | MirOp::Br
             | MirOp::Call => ([0, 0], 0),
             MirOp::Copy
@@ -333,6 +380,7 @@ impl MirInst {
             | MirOp::Load
             | MirOp::AtomicLoad
             | MirOp::CallArg
+            | MirOp::CallArgStruct
             | MirOp::CallIndirect
             | MirOp::BrCond => ([self.src0, 0], 1),
             MirOp::Ret => {
@@ -386,6 +434,34 @@ pub struct MirStackSlot {
 }
 
 #[derive(Clone, Debug)]
+pub struct MirSharedVar {
+    pub name: String,
+    pub size: u32,
+    pub align: u32,
+    pub is_extern_dynamic: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MirInlineAsm {
+    pub template: String,
+    pub is_volatile: bool,
+    pub num_outputs: u16,
+    pub output_via_ptrs: bool,
+    pub output_is_readwrite: Vec<bool>,
+    pub output_tys: Vec<MirType>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MirConstVar {
+    pub name: String,
+    pub byte_size: u32,
+    pub align: u32,
+    pub linkage: SymLinkage,
+    pub is_extern: bool,
+    pub init_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct MirBlock {
     pub start_inst: u32,
     pub inst_len: u32,
@@ -403,6 +479,8 @@ pub struct MirFunc {
     pub param_struct_layouts: Vec<Option<(u32, u32)>>,
     pub vreg_types: Vec<MirType>,
     pub stack_slots: Vec<MirStackSlot>,
+    pub shared_vars: Vec<MirSharedVar>,
+    pub inline_asms: Vec<MirInlineAsm>,
     pub insts: Vec<MirInst>,
     pub blocks: Vec<MirBlock>,
     pub call_symbols: Vec<String>,
@@ -412,8 +490,12 @@ pub struct MirFunc {
 #[derive(Clone, Debug)]
 pub struct MirExtern {
     pub name: String,
+    pub exec_space: ExecSpace,
     pub ret_ty: MirType,
     pub param_tys: Vec<MirType>,
+    /// `Some((size, align))` when parameter `i` is a by-value C `struct` parameter (may be shorter
+    /// than `param_tys` for synthesized runtime externs, which take no struct parameters).
+    pub param_struct_layouts: Vec<Option<(u32, u32)>>,
     pub variadic: bool,
 }
 
@@ -423,6 +505,96 @@ pub struct MirModule {
     pub globals: Vec<HirGlobalVar>,
     pub externs: Vec<MirExtern>,
     pub rodata_strings: Vec<String>,
+    pub const_vars: Vec<MirConstVar>,
+    pub init_array_funcs: Vec<String>,
+    pub embedded_fatbin: Option<EmbeddedFatbin>,
+}
+
+impl MirModule {
+    /// Deterministic 64-bit FNV-1a fingerprint of this module's code and `__constant__` data.
+    ///
+    /// Used to derive module-unique device symbols for `static __global__` kernels (see
+    /// [`device_kernel_symbol`]). Two modules only share a fingerprint when their device code is
+    /// identical, in which case their same-named static kernels are interchangeable.
+    pub fn content_fingerprint(&self) -> u64 {
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+            // Length/terminator byte so adjacent fields cannot alias each other.
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for f in &self.funcs {
+            mix(&mut h, f.name.as_bytes());
+            mix(&mut h, &[f.ret_ty as u8, f.linkage as u8, f.exec_space as u8]);
+            for &pty in &f.param_tys {
+                mix(&mut h, &[pty as u8]);
+            }
+            for slot in &f.stack_slots {
+                mix(&mut h, &slot.size.to_le_bytes());
+            }
+            for inst in &f.insts {
+                let mut raw = [0u8; 16];
+                raw[0] = inst.op as u8;
+                raw[1] = inst.ty as u8;
+                raw[2..4].copy_from_slice(&inst.aux.to_le_bytes());
+                raw[4..8].copy_from_slice(&inst.dst.to_le_bytes());
+                raw[8..12].copy_from_slice(&inst.src0.to_le_bytes());
+                raw[12..16].copy_from_slice(&inst.src1.to_le_bytes());
+                mix(&mut h, &raw);
+            }
+            for sym in &f.call_symbols {
+                mix(&mut h, sym.as_bytes());
+            }
+            for asm in &f.inline_asms {
+                mix(&mut h, format!("{asm:?}").as_bytes());
+            }
+        }
+        for cv in &self.const_vars {
+            mix(&mut h, cv.name.as_bytes());
+            mix(&mut h, &cv.byte_size.to_le_bytes());
+            if let Some(init) = &cv.init_bytes {
+                mix(&mut h, init);
+            }
+        }
+        for s in &self.rodata_strings {
+            mix(&mut h, s.as_bytes());
+        }
+        h
+    }
+
+    /// Device-side symbol names of this module's functions, index-aligned with `funcs`
+    /// (see [`device_kernel_symbol`]).
+    pub fn device_symbols(&self) -> Vec<String> {
+        let has_static_kernel = self
+            .funcs
+            .iter()
+            .any(|f| f.exec_space == ExecSpace::GlobalKernel && f.linkage == SymLinkage::Local);
+        let fp = if has_static_kernel {
+            self.content_fingerprint()
+        } else {
+            0
+        };
+        self.funcs.iter().map(|f| device_kernel_symbol(f, fp)).collect()
+    }
+}
+
+/// Device-side (PTX / `__cudaRegisterFunction`) symbol of `func`.
+///
+/// `static __global__` kernels are module-local `.entry` symbols. After an `-fgpu-rdc` `nvlink`
+/// several TUs' static kernels share ONE device image and the CUDA runtime looks kernels up by
+/// name, so two `static __global__ void k(...)` in different TUs would both resolve to whichever
+/// `k` comes first. They therefore get a module-unique name
+/// `__gpucc_static_<module fingerprint>_<name>`; every other function keeps its source name.
+pub fn device_kernel_symbol(func: &MirFunc, module_fingerprint: u64) -> String {
+    if func.exec_space == ExecSpace::GlobalKernel && func.linkage == SymLinkage::Local {
+        format!("__gpucc_static_{module_fingerprint:016x}_{}", func.name)
+    } else {
+        func.name.clone()
+    }
 }
 
 /// Heterogeneous Host + GPU Device (`gpu.module`) split result.
@@ -439,6 +611,7 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
         .iter()
         .map(|ef| MirExtern {
             name: ef.name.clone(),
+            exec_space: ef.exec_space,
             ret_ty: MirType::from_hir(ef.ret_ty, &hir.types),
             param_tys: ef
                 .param_tys
@@ -446,11 +619,35 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
                 .map(|&t| MirType::from_hir(t, &hir.types))
                 .collect(),
             variadic: ef.variadic,
+            param_struct_layouts: ef
+                .param_tys
+                .iter()
+                .map(|&t| match *hir.types.get(t) {
+                    HirType::Struct(sid) => {
+                        let layout = &hir.types.structs[sid.0 as usize].layout;
+                        Some((layout.total_size, layout.align))
+                    }
+                    _ => None,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let const_vars: Vec<MirConstVar> = hir
+        .constant_vars
+        .iter()
+        .map(|cv| MirConstVar {
+            name: cv.name.clone(),
+            byte_size: cv.byte_size,
+            align: cv.align,
+            linkage: cv.linkage,
+            is_extern: cv.is_extern,
+            init_bytes: cv.init_bytes.clone(),
         })
         .collect();
 
     let funcs: Vec<MirFunc> = backend.parallel_compile_items(&hir.funcs, |_, hf| {
-        let mut mf = lower_hir_func(hf, &hir.types);
+        let mut mf = lower_hir_func(hf, &hir.types, &hir.constant_vars);
         if hir.funcs.len() > 1 {
             optimize_and_analyze_mir_func(&mut mf, &SequentialBackend);
         } else {
@@ -464,17 +661,27 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
         globals: hir.globals.clone(),
         externs,
         rodata_strings: hir.rodata_strings.clone(),
+        const_vars,
+        init_array_funcs: Vec::new(),
+        embedded_fatbin: None,
     }
 }
 
 /// Split a `MirModule` into its **Host Module** and **GPU Device Module (`gpu.module`)**.
 pub fn split_host_device(module: &MirModule) -> SplitMirModules {
-    let host_funcs: Vec<MirFunc> = module
+    let mut host_funcs: Vec<MirFunc> = module
         .funcs
         .iter()
         .filter(|f| matches!(f.exec_space, ExecSpace::Host | ExecSpace::HostDevice))
         .cloned()
         .collect();
+    for hf in &mut host_funcs {
+        for inst in &mut hf.insts {
+            if inst.op == MirOp::ConstVarAddr {
+                inst.op = MirOp::SymbolAddr;
+            }
+        }
+    }
 
     let device_funcs: Vec<MirFunc> = module
         .funcs
@@ -488,31 +695,70 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
         .cloned()
         .collect();
 
+    let host_externs: Vec<MirExtern> = module
+        .externs
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.exec_space,
+                ExecSpace::Host | ExecSpace::HostDevice | ExecSpace::GlobalKernel
+            )
+        })
+        .cloned()
+        .collect();
+
+    let device_externs: Vec<MirExtern> = module
+        .externs
+        .iter()
+        .filter(|e| matches!(e.exec_space, ExecSpace::Device | ExecSpace::HostDevice))
+        .cloned()
+        .collect();
+
     SplitMirModules {
         host: MirModule {
             funcs: host_funcs,
             globals: module.globals.clone(),
-            externs: module.externs.clone(),
+            externs: host_externs,
             rodata_strings: module.rodata_strings.clone(),
+            const_vars: Vec::new(),
+            init_array_funcs: module.init_array_funcs.clone(),
+            embedded_fatbin: module.embedded_fatbin.clone(),
         },
         device: MirModule {
             funcs: device_funcs,
             globals: Vec::new(),
-            externs: Vec::new(),
+            externs: device_externs,
             rodata_strings: Vec::new(),
+            const_vars: module.const_vars.clone(),
+            init_array_funcs: Vec::new(),
+            embedded_fatbin: None,
         },
     }
 }
 
 // --- HIR -> MIR Structured CFG Lowering ---
 
+/// Where a function-local HIR symbol lives in MIR.
+#[derive(Clone, Copy, Debug)]
+enum MirSymLoc {
+    /// Register-allocated scalar.
+    Vreg(u32),
+    /// Stack slot (aggregates and address-taken scalars).
+    StackSlot(u32),
+    /// CUDA `__shared__` block `shared_vars[idx]`. `is_block_addr` marks `extern __shared__ T v[]`,
+    /// whose (pointer-typed) value IS the block's address rather than a value loaded from it.
+    SharedSlot { idx: u32, is_block_addr: bool },
+}
+
 struct MirBuilder<'a> {
     hf: &'a HirFunc,
     types: &'a HirTypeTable,
+    constant_vars: &'a [ crate::hir::HirConstantVar ],
     vreg_types: Vec<MirType>,
     stack_slots: Vec<MirStackSlot>,
-    /// Either `Ok(vreg)` for scalar variables or `Err(stack_slot_idx)` for structs / arrays / address-taken vars.
-    sym_storage: Vec<Result<u32, u32>>,
+    shared_vars: Vec<MirSharedVar>,
+    inline_asms: Vec<MirInlineAsm>,
+    sym_storage: Vec<MirSymLoc>,
     blocks_insts: Vec<Vec<MirInst>>,
     cur_bb: usize,
     call_symbols: Vec<String>,
@@ -560,26 +806,63 @@ impl<'a> MirBuilder<'a> {
     }
 
     fn sym_addr(&mut self, sym: HirSymId) -> u32 {
-        let slot = self.sym_storage[sym.0 as usize].expect_err("expected stack-backed symbol");
+        match self.sym_storage[sym.0 as usize] {
+            MirSymLoc::StackSlot(slot) => {
+                let ptr = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::StackAddr,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: ptr,
+                    src0: slot,
+                    src1: 0,
+                });
+                ptr
+            }
+            MirSymLoc::SharedSlot { idx, .. } => {
+                let ptr = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::SharedAddr,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: ptr,
+                    src0: idx,
+                    src1: 0,
+                });
+                ptr
+            }
+            MirSymLoc::Vreg(_) => panic!("expected memory-backed symbol for `sym_addr`"),
+        }
+    }
+
+    fn const_var_addr(&mut self, cvar_idx: u32) -> u32 {
+        let cname = &self.constant_vars[cvar_idx as usize].name;
+        let sid = self.intern_callee(cname);
         let ptr = self.new_vreg(MirType::Ptr);
+        let op = if self.hf.exec_space == ExecSpace::Host {
+            MirOp::SymbolAddr
+        } else {
+            MirOp::ConstVarAddr
+        };
         self.emit(MirInst {
-            op: MirOp::StackAddr,
+            op,
             ty: MirType::Ptr,
             aux: 0,
             dst: ptr,
-            src0: slot,
+            src0: sid,
             src1: 0,
         });
         ptr
     }
 
+    /// Address of the global variable or function `name` (`MirOp::SymbolAddr`).
     fn global_addr(&mut self, name: &str) -> u32 {
         let sym_id = self.intern_callee(name);
         let ptr = self.new_vreg(MirType::Ptr);
         self.emit(MirInst {
-            op: MirOp::GlobalAddr,
+            op: MirOp::SymbolAddr,
             ty: MirType::Ptr,
-            aux: 1,
+            aux: 0,
             dst: ptr,
             src0: sym_id,
             src1: 0,
@@ -594,8 +877,10 @@ impl<'a> MirBuilder<'a> {
             HirLValue::Var(sym) => {
                 let hty = self.hf.symbols[sym.0 as usize].ty;
                 match self.sym_storage[sym.0 as usize] {
-                    Ok(vreg) => Ok((vreg, hty)),
-                    Err(_) => Err((self.sym_addr(*sym), hty)),
+                    MirSymLoc::Vreg(vreg) => Ok((vreg, hty)),
+                    MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. } => {
+                        Err((self.sym_addr(*sym), hty))
+                    }
                 }
             }
             HirLValue::GlobalVar(gname) => {
@@ -624,6 +909,53 @@ impl<'a> MirBuilder<'a> {
                 let offset = sdef.layout.field_offsets[*field_idx as usize];
                 let fty = sdef.fields[*field_idx as usize].1;
                 Err((self.offset_ptr(base_ptr, offset), fty))
+            }
+        }
+    }
+
+    /// Store the scalar `val` into `target` (evaluating the lvalue exactly once).
+    fn store_to_hir_lvalue(&mut self, target: &HirLValue, val: u32, val_ty: MirType) {
+        match self.eval_lvalue_place(target) {
+            Ok((vreg, _)) => {
+                if vreg != val {
+                    self.emit(MirInst {
+                        op: MirOp::Copy,
+                        ty: val_ty,
+                        aux: 0,
+                        dst: vreg,
+                        src0: val,
+                        src1: 0,
+                    });
+                }
+            }
+            Err((ptr, _)) => {
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: val_ty,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: ptr,
+                    src1: val,
+                });
+            }
+        }
+    }
+
+    /// Load the scalar value of `target` as a `ty` (evaluating the lvalue exactly once).
+    fn load_from_hir_lvalue(&mut self, target: &HirLValue, ty: MirType) -> u32 {
+        match self.eval_lvalue_place(target) {
+            Ok((vreg, _)) => vreg,
+            Err((ptr, _)) => {
+                let d = self.new_vreg(ty);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty,
+                    aux: 0,
+                    dst: d,
+                    src0: ptr,
+                    src1: 0,
+                });
+                d
             }
         }
     }
@@ -758,7 +1090,7 @@ impl<'a> MirBuilder<'a> {
                         self.emit_memcpy_fixed(dst_addr, val, layout.total_size, layout.align);
                     } else {
                         match self.sym_storage[sym.0 as usize] {
-                            Ok(vreg) => {
+                            MirSymLoc::Vreg(vreg) => {
                                 self.emit(MirInst {
                                     op: MirOp::Copy,
                                     ty: sym_ty,
@@ -768,7 +1100,7 @@ impl<'a> MirBuilder<'a> {
                                     src1: 0,
                                 });
                             }
-                            Err(_) => {
+                            MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. } => {
                                 let addr = self.sym_addr(*sym);
                                 self.emit(MirInst {
                                     op: MirOp::Store,
@@ -1158,6 +1490,118 @@ impl<'a> MirBuilder<'a> {
                     src1: 0,
                 });
             }
+            HirStmt::InlineAsm(asm_idx) => {
+                let hasm = &self.hf.inline_asms[*asm_idx as usize];
+                let num_out = hasm.outputs.len();
+                let mut out_tys = Vec::with_capacity(num_out);
+                let mut out_rw = Vec::with_capacity(num_out);
+                for (constr, _, o_hty) in &hasm.outputs {
+                    out_tys.push(MirType::from_hir(*o_hty, self.types));
+                    out_rw.push(constr.starts_with('+'));
+                }
+                let output_via_ptrs = num_out >= 2;
+
+                let mut staged_args = Vec::new();
+                let mut multi_out_slots = Vec::new();
+
+                if num_out == 1 && out_rw[0] {
+                    // Single `+` read-write output: pass initial value as `staged_args[0]`
+                    let init_v = self.load_from_hir_lvalue(&hasm.outputs[0].1, out_tys[0]);
+                    staged_args.push(init_v);
+                } else if output_via_ptrs {
+                    for j in 0..num_out {
+                        let oty = out_tys[j];
+                        let sz = oty.byte_size().max(4);
+                        let slot = self.stack_slots.len() as u32;
+                        self.stack_slots.push(MirStackSlot { size: sz, align: sz });
+                        let s_ptr = self.new_vreg(MirType::Ptr);
+                        self.emit(MirInst {
+                            op: MirOp::StackAddr,
+                            ty: MirType::Ptr,
+                            aux: 0,
+                            dst: s_ptr,
+                            src0: slot,
+                            src1: 0,
+                        });
+                        if out_rw[j] {
+                            let iv = self.load_from_hir_lvalue(&hasm.outputs[j].1, oty);
+                            self.emit(MirInst {
+                                op: MirOp::Store,
+                                ty: oty,
+                                aux: 0,
+                                dst: NO_VREG,
+                                src0: s_ptr,
+                                src1: iv,
+                            });
+                        }
+                        multi_out_slots.push((s_ptr, oty));
+                        staged_args.push(s_ptr);
+                    }
+                }
+
+                for (_, in_op) in &hasm.inputs {
+                    staged_args.push(self.lower_op(*in_op));
+                }
+
+                for (ai, &av) in staged_args.iter().enumerate() {
+                    let aty = self.vreg_types[av as usize];
+                    self.emit(MirInst {
+                        op: MirOp::CallArg,
+                        ty: aty,
+                        aux: ai as u16,
+                        dst: NO_VREG,
+                        src0: av,
+                        src1: 0,
+                    });
+                }
+
+                let mir_asm_id = self.inline_asms.len();
+                self.inline_asms.push(MirInlineAsm {
+                    template: hasm.template.clone(),
+                    is_volatile: hasm.is_volatile,
+                    num_outputs: num_out as u16,
+                    output_via_ptrs,
+                    output_is_readwrite: out_rw,
+                    output_tys: out_tys.clone(),
+                });
+                let sym_name = format!("{}{}", crate::cuda_abi::PTX_INLINE_ASM_PREFIX, mir_asm_id);
+                let sym_id = self.intern_callee(&sym_name);
+
+                if num_out == 1 {
+                    let oty = out_tys[0];
+                    let out_v = self.new_vreg(oty);
+                    self.emit(MirInst {
+                        op: MirOp::Call,
+                        ty: oty,
+                        aux: staged_args.len() as u16,
+                        dst: out_v,
+                        src0: sym_id,
+                        src1: 0,
+                    });
+                    self.store_to_hir_lvalue(&hasm.outputs[0].1, out_v, oty);
+                } else {
+                    self.emit(MirInst {
+                        op: MirOp::Call,
+                        ty: MirType::Void,
+                        aux: staged_args.len() as u16,
+                        dst: NO_VREG,
+                        src0: sym_id,
+                        src1: 0,
+                    });
+                    for (j, (s_ptr, oty)) in multi_out_slots.into_iter().enumerate() {
+                        let out_v = self.new_vreg(oty);
+                        self.emit(MirInst {
+                            op: MirOp::Load,
+                            ty: oty,
+                            aux: 0,
+                            dst: out_v,
+                            src0: s_ptr,
+                            src1: 0,
+                        });
+                        self.store_to_hir_lvalue(&hasm.outputs[j].1, out_v, oty);
+                    }
+                }
+            }
         }
     }
 
@@ -1336,6 +1780,82 @@ impl<'a> MirBuilder<'a> {
                 src1: tmp,
             });
             off += 1;
+        }
+    }
+
+    /// Copy the `size`-byte struct at `*src_ptr` into a fresh caller-owned stack temporary and
+    /// return its address. The temporary's slot is rounded up to a whole number of 8-byte words
+    /// with the trailing partial word zeroed, so backends can load full 64-bit chunks from it
+    /// (zero-padded tail) and may hand its address to the callee as an indirect by-value copy.
+    fn materialize_struct_arg_copy(&mut self, src_ptr: u32, size: u32, align: u32) -> u32 {
+        let padded = align_up(size.max(1), 8);
+        let slot = self.stack_slots.len() as u32;
+        self.stack_slots.push(MirStackSlot {
+            size: padded,
+            align: align.max(8),
+        });
+        let tmp = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::StackAddr,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: tmp,
+            src0: slot,
+            src1: 0,
+        });
+        if size % 8 != 0 {
+            let zero = self.new_vreg(MirType::I64);
+            self.emit(MirInst::const_int(zero, MirType::I64, 0));
+            let tail = self.offset_ptr(tmp, padded - 8);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::I64,
+                aux: 0,
+                dst: NO_VREG,
+                src0: tail,
+                src1: zero,
+            });
+        }
+        self.emit_memcpy_fixed(tmp, src_ptr, size, align);
+        tmp
+    }
+
+    /// Lower call arguments `hf.call_args[start..end]` and stage them for the following
+    /// `Call` / `CallIndirect`.
+    fn lower_and_stage_call_args(&mut self, start: usize, end: usize) {
+        // Phase 1: evaluate EVERY argument (including the temporary copies of by-value
+        // structs) before staging any of them, so no argument evaluation runs between two
+        // `CallArg`s and clobbers already-loaded ABI argument registers.
+        let mut staged: Vec<(u32, Option<(u32, u32)>)> = Vec::with_capacity(end - start);
+        for idx in start..end {
+            let arg_op = self.hf.call_args[idx];
+            let av = self.lower_op(arg_op);
+            if let HirType::Struct(sid) = *self.types.get(self.hf.ops[arg_op.0 as usize].ty) {
+                let layout = &self.types.structs[sid.0 as usize].layout;
+                let (size, align) = (layout.total_size, layout.align);
+                let copy = self.materialize_struct_arg_copy(av, size, align);
+                staged.push((copy, Some((size, align))));
+            } else {
+                staged.push((av, None));
+            }
+        }
+        // Phase 2: stage arguments in order. A by-value `struct` is passed by the target
+        // ABI (1..=2 GPRs / stack words / indirect copy on hosts, `.param .b8[]` in PTX),
+        // NOT as a pointer scalar.
+        for (arg_i, (av, struct_layout)) in staged.into_iter().enumerate() {
+            if let Some((size, align)) = struct_layout {
+                self.emit(MirInst::call_arg_struct(av, arg_i as u16, size, align));
+                continue;
+            }
+            let aty = self.vreg_types[av as usize];
+            self.emit(MirInst {
+                op: MirOp::CallArg,
+                ty: aty,
+                aux: arg_i as u16,
+                dst: NO_VREG,
+                src0: av,
+                src1: 0,
+            });
         }
     }
 
@@ -1587,13 +2107,28 @@ impl<'a> MirBuilder<'a> {
         }
 
         // Step 3: Full 32/64-bit integer <-> pointer <-> F32 <-> F64 cast matrix.
+        // `unsigned int -> float/double`: zero-extend to 64 bits, then a (never-negative) 64-bit
+        // signed convert. Only genuinely 64-bit unsigned sources need `UIToF32` / `UIToF64`.
+        if src_mty == MirType::U32 && matches!(dst_mty, MirType::F32 | MirType::F64) {
+            let wide = self.new_vreg(MirType::I64);
+            self.emit(MirInst {
+                op: MirOp::ZExt32To64,
+                ty: MirType::I64,
+                aux: 0,
+                dst: wide,
+                src0: src,
+                src1: 0,
+            });
+            src = wide;
+            src_mty = MirType::I64;
+        }
         let cop = match (src_mty, dst_mty) {
             (MirType::F32, MirType::F64) => MirOp::F32ToF64,
             (MirType::F64, MirType::F32) => MirOp::F64ToF32,
             (MirType::I32 | MirType::I64, MirType::F32) => MirOp::SIToF32,
-            (MirType::U32 | MirType::U64 | MirType::Ptr, MirType::F32) => MirOp::UIToF32,
+            (MirType::U64 | MirType::Ptr, MirType::F32) => MirOp::UIToF32,
             (MirType::I32 | MirType::I64, MirType::F64) => MirOp::SIToF64,
-            (MirType::U32 | MirType::U64 | MirType::Ptr, MirType::F64) => MirOp::UIToF64,
+            (MirType::U64 | MirType::Ptr, MirType::F64) => MirOp::UIToF64,
             (MirType::F32, MirType::I32 | MirType::I64) => MirOp::F32ToSI,
             (MirType::F32, MirType::U32 | MirType::U64 | MirType::Ptr) => MirOp::F32ToUI,
             (MirType::F64, MirType::I32 | MirType::I64) => MirOp::F64ToSI,
@@ -1682,15 +2217,43 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             HirOpKind::FuncAddr(fname) => self.global_addr(fname),
+            HirOpKind::ConstantVar { idx, is_array } => {
+                let addr = self.const_var_addr(*idx);
+                if *is_array || matches!(self.types.get(hop.ty), HirType::Struct(_)) {
+                    addr
+                } else {
+                    let dst = self.new_vreg(mty);
+                    self.emit(MirInst {
+                        op: MirOp::Load,
+                        ty: mty,
+                        aux: 0,
+                        dst,
+                        src0: addr,
+                        src1: 0,
+                    });
+                    dst
+                }
+            }
             HirOpKind::Var(sym) => match self.sym_storage[sym.0 as usize] {
                 // Return scalar `vreg` directly without redundant temporary `MirOp::Copy` spam!
-                Ok(vreg) => vreg,
-                Err(_) => {
+                MirSymLoc::Vreg(vreg) => vreg,
+                loc @ (MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. }) => {
                     let addr = self.sym_addr(*sym);
-                    if matches!(
-                        self.types.get(hop.ty),
-                        HirType::Struct(_) | HirType::Array { .. }
-                    ) {
+                    // Aggregates are carried as addresses, and an `extern __shared__ T v[]`
+                    // symbol (typed `T*`) denotes the dynamic shared block's address itself.
+                    let is_block_addr = matches!(
+                        loc,
+                        MirSymLoc::SharedSlot {
+                            is_block_addr: true,
+                            ..
+                        }
+                    );
+                    if is_block_addr
+                        || matches!(
+                            self.types.get(hop.ty),
+                            HirType::Struct(_) | HirType::Array { .. }
+                        )
+                    {
                         addr
                     } else {
                         let dst = self.new_vreg(mty);
@@ -1786,6 +2349,7 @@ impl<'a> MirBuilder<'a> {
             HirOpKind::Unary { op, arg } => match op {
                 HirUnaryOp::AddrOf => match &self.hf.ops[arg.0 as usize].kind {
                     HirOpKind::Var(sym) => self.sym_addr(*sym),
+                    HirOpKind::ConstantVar { idx, .. } => self.const_var_addr(*idx),
                     HirOpKind::GlobalVar(gname) => self.global_addr(gname),
                     HirOpKind::FuncAddr(fname) => self.global_addr(fname),
                     HirOpKind::Index { base, index } => {
@@ -1804,6 +2368,11 @@ impl<'a> MirBuilder<'a> {
                             .field_offsets[*field_idx as usize];
                         self.offset_ptr(base_ptr, offset)
                     }
+                    // `&*p` is `p` itself.
+                    HirOpKind::Unary {
+                        op: HirUnaryOp::Deref,
+                        arg: inner,
+                    } => self.lower_op(*inner),
                     _ => self.lower_op(*arg),
                 },
                 HirUnaryOp::Deref => {
@@ -2413,21 +2982,7 @@ impl<'a> MirBuilder<'a> {
             } => {
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                let mut arg_vregs = Vec::with_capacity(*args_len as usize);
-                for idx in s..e {
-                    arg_vregs.push(self.lower_op(self.hf.call_args[idx]));
-                }
-                for (arg_i, av) in arg_vregs.into_iter().enumerate() {
-                    let aty = self.vreg_types[av as usize];
-                    self.emit(MirInst {
-                        op: MirOp::CallArg,
-                        ty: aty,
-                        aux: arg_i as u16,
-                        dst: NO_VREG,
-                        src0: av,
-                        src1: 0,
-                    });
-                }
+                self.lower_and_stage_call_args(s, e);
                 let sym_id = self.intern_callee(callee);
                 let dst = if mty == MirType::Void {
                     NO_VREG
@@ -2452,21 +3007,7 @@ impl<'a> MirBuilder<'a> {
                 let fn_ptr = self.lower_op(*callee);
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                let mut arg_vregs = Vec::with_capacity(*args_len as usize);
-                for idx in s..e {
-                    arg_vregs.push(self.lower_op(self.hf.call_args[idx]));
-                }
-                for (arg_i, av) in arg_vregs.into_iter().enumerate() {
-                    let aty = self.vreg_types[av as usize];
-                    self.emit(MirInst {
-                        op: MirOp::CallArg,
-                        ty: aty,
-                        aux: arg_i as u16,
-                        dst: NO_VREG,
-                        src0: av,
-                        src1: 0,
-                    });
-                }
+                self.lower_and_stage_call_args(s, e);
                 let dst = if mty == MirType::Void {
                     NO_VREG
                 } else {
@@ -2486,12 +3027,19 @@ impl<'a> MirBuilder<'a> {
     }
 }
 
-fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
+fn lower_hir_func(
+    hf: &HirFunc,
+    types: &HirTypeTable,
+    constant_vars: &[crate::hir::HirConstantVar],
+) -> MirFunc {
     let mut builder = MirBuilder {
         hf,
         types,
+        constant_vars,
         vreg_types: Vec::new(),
         stack_slots: Vec::new(),
+        shared_vars: Vec::new(),
+        inline_asms: Vec::new(),
         sym_storage: Vec::with_capacity(hf.symbols.len()),
         blocks_insts: vec![Vec::new()],
         cur_bb: 0,
@@ -2502,19 +3050,57 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         continue_targets: Vec::new(),
     };
 
-    // Allocate virtual registers or stack slots for parameters and locals.
+    // Allocate virtual registers, local stack slots, or CUDA `.shared` memory blocks for symbols.
     for sym in &hf.symbols {
-        let is_aggregate = matches!(types.get(sym.ty), HirType::Struct(_) | HirType::Array { .. });
-        if is_aggregate || sym.address_taken {
-            let slot = builder.stack_slots.len() as u32;
-            builder.stack_slots.push(MirStackSlot {
-                size: types.size_of(sym.ty).max(1),
-                align: types.align_of(sym.ty).max(1),
-            });
-            builder.sym_storage.push(Err(slot));
-        } else {
-            let v = builder.new_vreg(MirType::from_hir(sym.ty, types));
-            builder.sym_storage.push(Ok(v));
+        match sym.storage {
+            HirVarStorage::SharedStatic { byte_size, align } => {
+                let idx = builder.shared_vars.len() as u32;
+                builder.shared_vars.push(MirSharedVar {
+                    name: sym.name.clone(),
+                    size: byte_size.max(4),
+                    align: align.max(4),
+                    is_extern_dynamic: false,
+                });
+                builder.sym_storage.push(MirSymLoc::SharedSlot {
+                    idx,
+                    is_block_addr: false,
+                });
+            }
+            HirVarStorage::SharedExternDynamic { align } => {
+                let idx = builder.shared_vars.len() as u32;
+                builder.shared_vars.push(MirSharedVar {
+                    name: sym.name.clone(),
+                    size: 0,
+                    align: align.max(16),
+                    is_extern_dynamic: true,
+                });
+                builder.sym_storage.push(MirSymLoc::SharedSlot {
+                    idx,
+                    is_block_addr: true,
+                });
+            }
+            HirVarStorage::Auto => {
+                let is_struct = matches!(types.get(sym.ty), HirType::Struct(_));
+                let is_aggregate = is_struct || matches!(types.get(sym.ty), HirType::Array { .. });
+                if is_aggregate || sym.address_taken {
+                    let slot = builder.stack_slots.len() as u32;
+                    let mut size = types.size_of(sym.ty).max(1);
+                    if is_struct && sym.is_param {
+                        // Host `ParamStructCopy` stores whole 64-bit ABI words: round the slot of
+                        // a by-value struct parameter up so a 12-byte struct's second word cannot
+                        // overwrite the neighbouring slot or the saved frame record.
+                        size = align_up(size, 8);
+                    }
+                    builder.stack_slots.push(MirStackSlot {
+                        size,
+                        align: types.align_of(sym.ty).max(1),
+                    });
+                    builder.sym_storage.push(MirSymLoc::StackSlot(slot));
+                } else {
+                    let v = builder.new_vreg(MirType::from_hir(sym.ty, types));
+                    builder.sym_storage.push(MirSymLoc::Vreg(v));
+                }
+            }
         }
     }
 
@@ -2539,7 +3125,7 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         } else {
             param_struct_layouts.push(None);
             match builder.sym_storage[psym.0 as usize] {
-                Ok(vreg) => {
+                MirSymLoc::Vreg(vreg) => {
                     builder.emit(MirInst {
                         op: MirOp::Param,
                         ty: pty,
@@ -2549,7 +3135,7 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
                         src1: 0,
                     });
                 }
-                Err(_) => {
+                MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. } => {
                     let incoming = builder.new_vreg(pty);
                     builder.emit(MirInst {
                         op: MirOp::Param,
@@ -2618,6 +3204,8 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         param_struct_layouts,
         builder.vreg_types,
         builder.stack_slots,
+        builder.shared_vars,
+        builder.inline_asms,
         builder.blocks_insts,
         builder.call_symbols,
     )
@@ -2633,6 +3221,8 @@ fn flatten_blocks_into_mir_func(
     param_struct_layouts: Vec<Option<(u32, u32)>>,
     vreg_types: Vec<MirType>,
     stack_slots: Vec<MirStackSlot>,
+    shared_vars: Vec<MirSharedVar>,
+    inline_asms: Vec<MirInlineAsm>,
     blocks_insts: Vec<Vec<MirInst>>,
     call_symbols: Vec<String>,
 ) -> MirFunc {
@@ -2670,6 +3260,8 @@ fn flatten_blocks_into_mir_func(
         param_struct_layouts,
         vreg_types,
         stack_slots,
+        shared_vars,
+        inline_asms,
         insts,
         blocks,
         call_symbols,

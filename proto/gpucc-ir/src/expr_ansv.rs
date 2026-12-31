@@ -382,6 +382,7 @@ pub fn try_parse_type_slice(
             let ident = tokens.text(src, i);
             if known_type_names.iter().any(|t| t == ident)
                 || crate::c99_ext::is_builtin_c99_typedef(ident)
+                || builtin_cuda_runtime_typedef(ident).is_some()
             {
                 i += 1;
                 ident.to_string()
@@ -392,7 +393,12 @@ pub fn try_parse_type_slice(
         _ => return None,
     };
 
-    let mut spec = ParsedTypeSpec::Named(base_name);
+    // CUDA runtime handle types (`cudaError_t`, `cudaStream_t`) are recognized even without
+    // `<cuda_runtime.h>`; a user `typedef` of the same name takes precedence.
+    let mut spec = match builtin_cuda_runtime_typedef(&base_name) {
+        Some(builtin) if !known_type_names.iter().any(|t| *t == base_name) => builtin,
+        _ => ParsedTypeSpec::Named(base_name),
+    };
     while i < end {
         match tokens.kinds[i] {
             TokKind::Star => {
@@ -420,6 +426,19 @@ pub fn try_parse_type_slice(
     }
     Some(spec)
 }
+
+/// Built-in CUDA runtime typedefs: `cudaError_t` is an `int`-sized enum and `cudaStream_t` an
+/// opaque pointer (`struct CUstream_st*`).
+fn builtin_cuda_runtime_typedef(ident: &str) -> Option<ParsedTypeSpec> {
+    match ident {
+        "cudaError_t" => Some(ParsedTypeSpec::Named("int".to_string())),
+        "cudaStream_t" => Some(ParsedTypeSpec::Ptr(Box::new(ParsedTypeSpec::Named(
+            "void".to_string(),
+        )))),
+        _ => None,
+    }
+}
+
 
 /// Parse an expression token span `tok_start..tok_end` into a flat `ExprCartesianTree`
 /// using depth-weighted precedence and parallel ANSV (zero operator stack).

@@ -14,3 +14,6 @@ name = "gpucc_ir"
 path = "src/lib.rs"
 
 [dependencies]
+
+[dev-dependencies]
+gpucc-driver = { path = "../gpucc-driver" }

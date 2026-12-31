@@ -45,11 +45,12 @@ pub use depfile::{
     format_depfile,
 };
 pub use fatbin::{
-    CudaFatBinaryWrapper, FATBIN_HEADER_SIZE, FATBIN_INNER_HEADER_SIZE, FATBIN_MAGIC,
-    FATBINC_MAGIC, FatbinError, FatbinImage, FatbinImageKind, FatbinPackOptions, HostElfArch,
-    NvFatbinHeader, NvFatbinInnerHeader, ParsedFatbinEntry, SHF_ALLOC, SHF_GNU_RETAIN, SHF_WRITE,
-    build_fatbin_container, pack_fatbin_elf_object, parse_fatbin_container,
-    scrub_nix_store_hashes,
+    CudaFatBinaryWrapper, ExtractedRdcObject, FATBIN_HEADER_SIZE, FATBIN_INNER_HEADER_SIZE,
+    FATBIN_MAGIC, FATBINC_MAGIC, FatbinError, FatbinImage, FatbinImageKind, FatbinPackOptions,
+    HostElfArch, NvFatbinHeader, NvFatbinInnerHeader, ParsedFatbinEntry, SHF_ALLOC, SHF_GNU_RETAIN,
+    SHF_WRITE, SHT_INIT_ARRAY, build_fatbin_container, device_link_rdc_elf_objects,
+    extract_rdc_info_from_elf_object, link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
+    pack_fatbin_elf_with_init_array, parse_fatbin_container, scrub_nix_store_hashes,
 };
 pub use nvcc_persona::{
     ARCH_ACCELERATED_SM_TARGETS, AcceleratedGeneration, DriverPersona, NVCC_PERSONA_BUILT_ON,

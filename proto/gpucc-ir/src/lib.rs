@@ -5,6 +5,7 @@ pub mod c99_ext;
 pub mod codegen_aarch64;
 pub mod codegen_ptx;
 pub mod codegen_x86_64;
+pub mod cuda_abi;
 pub mod dyck;
 pub mod elf_obj;
 pub mod expr_ansv;
@@ -144,11 +145,20 @@ pub fn emit_target_artifact_with_backend<B: ComputeBackend>(
     backend: &B,
 ) -> Result<Vec<u8>, String> {
     match target {
-        TargetArch::AArch64 => {
-            emit_aarch64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
-        }
-        TargetArch::X86_64 => {
-            emit_x86_64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
+        TargetArch::AArch64 | TargetArch::X86_64 => {
+            if !opts.freestanding
+                && (pipeline.hir.has_cuda_launches || !pipeline.hir.constant_vars.is_empty())
+            {
+                let cfg = cuda_abi::CudaAbiConfig::default();
+                return cuda_abi::emit_cuda_host_elf_with_pic(
+                    pipeline, target, &cfg, false, opts.pic, backend,
+                );
+            }
+            if target == TargetArch::AArch64 {
+                emit_aarch64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
+            } else {
+                emit_x86_64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
+            }
         }
         TargetArch::Ptx => {
             emit_ptx_module_with_arch(&pipeline.split.device, &opts.gpu_arch)
