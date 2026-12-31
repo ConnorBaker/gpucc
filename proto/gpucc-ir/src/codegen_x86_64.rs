@@ -1995,6 +1995,17 @@ fn emit_x86_64_simd_inst(
                         SimdLaneKind::I32x4 => {
                             emit_66_0f38_rr(code, false, 0x1E, XMM_SCRATCH2, xs); // pabsd (SSSE3)
                         }
+                        SimdLaneKind::I64x2 => {
+                            emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
+                            for lane in 0..2u8 {
+                                x86_extract_int_lane(code, SimdLaneKind::I64x2, R10, xs, lane);
+                                emit_mov_reg(code, true, R11, R10);
+                                emit_unary_rm(code, true, 0xF7, 3, R11); // negq %r11
+                                emit_alu_rr(code, true, 0x85, R10, R10); // testq %r10, %r10
+                                emit_0f_rr(code, true, 0x48, R10, R11); // cmovsq %r11, %r10
+                                x86_insert_int_lane(code, SimdLaneKind::I64x2, XMM_SCRATCH2, R10, lane);
+                            }
+                        }
                         _ => {
                             emit_movups_rr(code, XMM_SCRATCH2, xs);
                         }
@@ -2141,8 +2152,14 @@ fn emit_x86_64_simd_inst(
                     emit_66_0f_rr(code, false, sh_opc, XMM_SCRATCH2, XMM_SCRATCH1);
                 } else {
                     // `I8x16`/`U8x16` or signed `I64x2` arithmetic `>>` via GPR `%cl` shift.
+                    // Clamp `(uint32_t)rcnt` to `min(rcnt, max_shift)` so counts `>= lane_bits`
+                    // zero or sign-saturate instead of wrapping modulo 32/64 in `%cl`!
                     let is64_lane = kind.lane_bytes() == 8;
+                    let max_cl: i32 = if is64_lane { 63 } else { 31 };
                     emit_mov_reg(code, false, RCX, rcnt);
+                    emit_mov_imm(code, false, R10, max_cl as i64);
+                    emit_alu_rr(code, false, 0x39, RCX, R10); // cmpl %r10d, %ecx
+                    emit_0f_rr(code, false, 0x47, RCX, R10); // cmoval %r10d, %ecx
                     emit_66_0f_rr(code, false, 0xEF, XMM_SCRATCH2, XMM_SCRATCH2);
                     let subop = if is_shl {
                         4

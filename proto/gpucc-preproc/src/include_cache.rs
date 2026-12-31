@@ -63,7 +63,8 @@ pub enum SearchDirKind {
     /// Clean-room compiler builtin resource headers (`/__gpucc_builtin__/include`: `<stddef.h>`,
     /// `<stdint.h>`, `<stdbool.h>`, `<stdarg.h>`, `<limits.h>`, `<float.h>`, `<arm_neon.h>`,
     /// `<xmmintrin.h>`, `<emmintrin.h>`, `<smmintrin.h>`, `<immintrin.h>`), omitted under
-    /// `-nostdinc` or `-nobuiltininc` (`is_system = true`).
+    /// `-nostdinc` or `-nobuiltininc` (`is_system = true`). Kept active under `.with_nostdlibinc()`
+    /// and `--freestanding` / `-ffreestanding`.
     BuiltinResource,
     /// Default standard system directories (see [`default_builtin_system_dirs`]), omitted under
     /// `-nostdinc` (`is_system = true`).
@@ -229,7 +230,7 @@ impl PreprocConfig {
     ) -> Self {
         let mut cfg = Self::new(target, lang);
         if cmd.freestanding {
-            cfg.nostdinc = true;
+            cfg = cfg.with_nostdlibinc();
         }
         for inc in &cmd.include_dirs {
             match inc.tier {
@@ -339,7 +340,7 @@ impl PreprocConfig {
 
     /// Assemble the canonical ordered search path table:
     /// `-iquote` -> `-I` -> `-isystem` -> C++ stdlib (if any) -> compiler builtin resource headers
-    /// -> builtin C system dirs (unless `-nostdinc`) -> `-idirafter`.
+    /// (unless `-nostdinc` or `-nobuiltininc`) -> builtin C system dirs (unless `-nostdinc`) -> `-idirafter`.
     pub fn build_search_table(&self) -> Vec<SearchDirEntry> {
         let mut out = Vec::with_capacity(
             self.quote_dirs.len()

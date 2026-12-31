@@ -603,6 +603,15 @@ pub fn lower_vector_binary_op(
             if types.size_of(lty) != types.size_of(rty) {
                 return Err("SIMD binary operands must have equal vector size".to_string());
             }
+            if matches!(hir_op, HirBinOp::Shl | HirBinOp::Shr)
+                && (lk.is_float() || rk.is_float() || lk.lanes() != rk.lanes())
+            {
+                return Err(format!(
+                    "incompatible vector types `{}` and `{}` in `{hir_op:?}`",
+                    types.mangle_name(lty),
+                    types.mangle_name(rty)
+                ));
+            }
             // Bitwise ops allow mixing signed/unsigned integer vectors of equal 16-byte width;
             // arithmetic/comparisons require identical lane count (or bitwise cast).
             if lk != rk
@@ -889,8 +898,16 @@ pub fn try_lower_simd_builtin_call(
         let v1 = args[0];
         let v2 = args[1];
         let v1_ty = ops[v1.0 as usize].ty;
+        let v2_ty = ops[v2.0 as usize].ty;
         let kind = SimdLaneKind::from_hir_type(v1_ty, types)
             .ok_or_else(|| "__builtin_shufflevector first argument must be a 128-bit vector".to_string())?;
+        let kind2 = SimdLaneKind::from_hir_type(v2_ty, types)
+            .ok_or_else(|| "__builtin_shufflevector second argument must be a 128-bit vector".to_string())?;
+        if kind != kind2 {
+            return Err(format!(
+                "__builtin_shufflevector vector arguments must have identical type (`{kind:?}` vs `{kind2:?}`)"
+            ));
+        }
         let n_lanes = kind.lanes() as usize;
         if args.len() != 2 + n_lanes {
             return Err(format!(
@@ -902,13 +919,13 @@ pub fn try_lower_simd_builtin_call(
         for &idx_op in &args[2..] {
             let raw = eval_const_hir_int(ops, idx_op)
                 .ok_or_else(|| "__builtin_shufflevector mask indices must be integer constants".to_string())?;
-            let norm = if raw < 0 { 0u8 } else { raw as u8 };
-            if norm as usize >= 2 * n_lanes {
+            if raw < -1 || raw >= (2 * n_lanes) as i64 {
                 return Err(format!(
-                    "__builtin_shufflevector index {raw} out of range 0..{}",
+                    "__builtin_shufflevector index {raw} out of range -1..{}",
                     2 * n_lanes
                 ));
             }
+            let norm = if raw < 0 { 0u8 } else { raw as u8 };
             indices.push(norm);
         }
         if n_lanes == 4 {

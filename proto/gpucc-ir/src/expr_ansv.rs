@@ -505,14 +505,61 @@ fn skip_inline_gnu_attr(
     while k < close {
         if tokens.kinds[k] == TokKind::Ident
             && matches!(tokens.text(src, k), "vector_size" | "__vector_size__")
-            && k + 3 < close
-            && tokens.kinds[k + 1] == TokKind::LParen
-            && tokens.kinds[k + 2] == TokKind::IntLit
-            && tokens.kinds[k + 3] == TokKind::RParen
         {
-            let lit = parse_int_literal(tokens.text(src, k + 2)).ok()?;
-            vb = Some(lit.bits as u32);
-            k += 4;
+            if k + 1 >= close || tokens.kinds[k + 1] != TokKind::LParen {
+                return None;
+            }
+            let mut sub_depth = 0i32;
+            let mut arg_rp = None;
+            for p in (k + 1)..close {
+                match tokens.kinds[p] {
+                    TokKind::LParen => sub_depth += 1,
+                    TokKind::RParen => {
+                        sub_depth -= 1;
+                        if sub_depth == 0 {
+                            arg_rp = Some(p);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let arg_rp = arg_rp?;
+            let mut inner_s = k + 2;
+            let mut inner_e = arg_rp;
+            while inner_s + 1 < inner_e
+                && tokens.kinds[inner_s] == TokKind::LParen
+                && tokens.kinds[inner_e - 1] == TokKind::RParen
+            {
+                let mut d = 0i32;
+                let mut wraps_all = true;
+                for p in inner_s..(inner_e - 1) {
+                    match tokens.kinds[p] {
+                        TokKind::LParen => d += 1,
+                        TokKind::RParen => {
+                            d -= 1;
+                            if d == 0 {
+                                wraps_all = false;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if wraps_all {
+                    inner_s += 1;
+                    inner_e -= 1;
+                } else {
+                    break;
+                }
+            }
+            if inner_s + 1 == inner_e && tokens.kinds[inner_s] == TokKind::IntLit {
+                let lit = parse_int_literal(tokens.text(src, inner_s)).ok()?;
+                vb = Some(lit.bits as u32);
+            } else {
+                return None;
+            }
+            k = arg_rp + 1;
         } else {
             k += 1;
         }

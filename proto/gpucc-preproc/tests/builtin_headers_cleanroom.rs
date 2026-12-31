@@ -177,3 +177,104 @@ float test_sse(const float *p) {
     let pp_no_bi = Preprocessor::with_new_cache(cfg_no_bi);
     assert!(pp_no_bi.preprocess_str("#include <arm_neon.h>\n", Path::new("x.c")).is_err());
 }
+
+#[test]
+fn redteam_limits_h_three_hop_gcc_to_glibc_include_next_and_freestanding_driver_bridge() {
+    use std::sync::Arc;
+    use gpucc_driver::parse_cli;
+    use gpucc_preproc::HeaderCache;
+
+    // 1. Simulate the exact Linux 3-tier `<limits.h>` chain (`BuiltinResource/limits.h` ->
+    //    `/mock_gcc/include/limits.h` -> `/mock_usr/include/limits.h`) in virtual VFS so this
+    //    runs deterministically even inside `GPUCC_PURE_SANDBOX=1`!
+    let cache = Arc::new(HeaderCache::new());
+    cache.insert_virtual_file(
+        "/mock_gcc/include/limits.h",
+        b"#ifndef _GCC_LIMITS_H_\n\
+          #define _GCC_LIMITS_H_\n\
+          #define _GCC_NEXT_LIMITS_H\n\
+          #include_next <limits.h>\n\
+          #undef _GCC_NEXT_LIMITS_H\n\
+          #else\n\
+          #ifdef _GCC_NEXT_LIMITS_H\n\
+          #include_next <limits.h>\n\
+          #endif\n\
+          #endif\n",
+    );
+    cache.insert_virtual_file(
+        "/mock_usr/include/limits.h",
+        b"#ifndef _LIBC_LIMITS_H_\n\
+          #define _LIBC_LIMITS_H_ 1\n\
+          #define MOCK_POSIX_PATH_MAX 4096\n\
+          #endif\n\
+          #if defined __GNUC__ && !defined _GCC_LIMITS_H_\n\
+          #include_next <limits.h>\n\
+          #endif\n",
+    );
+
+    let mut cfg = PreprocConfig::new(PreprocTarget::AArch64Linux, LangMode::C11);
+    cfg.builtin_system_dirs = vec![
+        "/mock_gcc/include".into(),
+        "/mock_usr/include".into(),
+    ];
+    let pp = Preprocessor::new(cfg, Arc::clone(&cache));
+    let out = pp
+        .preprocess_str(
+            "#include <limits.h>\nint pmax = MOCK_POSIX_PATH_MAX;\nint imax = INT_MAX;\nint cbit = CHAR_BIT;\n",
+            Path::new("hosted_limits.c"),
+        )
+        .expect("3-tier limits.h chain must reach glibc limits.h");
+    assert!(out.text.contains("int pmax = 4096;"), "{}", out.text);
+    assert!(out.text.contains("int imax = 0x7fffffff;"), "{}", out.text);
+    assert!(out.text.contains("int cbit = 8;"), "{}", out.text);
+
+    // 2. Also verify reverse order (`-isystem /mock_usr/include` before `BuiltinResource`)
+    //    never infinitely recurses and still resolves both `MOCK_POSIX_PATH_MAX` and `INT_MAX`!
+    let cfg_rev = PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::C11)
+        .with_nostdlibinc()
+        .add_isystem("/mock_usr/include");
+    let pp_rev = Preprocessor::new(cfg_rev, Arc::clone(&cache));
+    let out_rev = pp_rev
+        .preprocess_str(
+            "#include <limits.h>\nint pmax = MOCK_POSIX_PATH_MAX;\nint imax = INT_MAX;\n",
+            Path::new("rev_limits.c"),
+        )
+        .expect("reverse -isystem glibc -> builtin limits.h chain must succeed");
+    assert!(out_rev.text.contains("int pmax = 4096;"), "{}", out_rev.text);
+    assert!(out_rev.text.contains("int imax = 0x7fffffff;"), "{}", out_rev.text);
+
+    // 3. `--freestanding` via `PreprocConfig::from_driver_command` keeps `BuiltinResource`
+    //    while dropping host `BuiltinSystem` (`/usr/include`)!
+    let parsed = parse_cli(&[
+        "--freestanding".to_string(),
+        "-c".to_string(),
+        "kern.c".to_string(),
+    ])
+    .unwrap();
+    let fs_cfg = PreprocConfig::from_driver_command(
+        &parsed,
+        PreprocTarget::AArch64Linux,
+        LangMode::C11,
+    );
+    let fs_table = fs_cfg.build_search_table();
+    assert!(fs_table.iter().any(|e| e.kind == SearchDirKind::BuiltinResource));
+    assert!(fs_table.iter().all(|e| e.kind != SearchDirKind::BuiltinSystem));
+
+    // 4. `with_nostdinc(true).add_isystem(BUILTIN_RESOURCE_DIR)` enables ONLY builtin headers!
+    let hermetic_nostdinc = PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::C11)
+        .with_nostdinc(true)
+        .add_isystem(BUILTIN_RESOURCE_DIR);
+    let pp_hermetic = Preprocessor::with_new_cache(hermetic_nostdinc);
+    let out_herm = pp_hermetic
+        .preprocess_str(
+            "#include <stdint.h>\n#include <limits.h>\n#include <stddef.h>\n\
+             #include <stdbool.h>\n#include <float.h>\n#include <stdarg.h>\n\
+             #include <immintrin.h>\n\
+             uint64_t x = UINT64_MAX;\n",
+            Path::new("hermetic_all.c"),
+        )
+        .expect("hermetic nostdinc + BUILTIN_RESOURCE_DIR must preprocess all builtin headers");
+    assert!(out_herm.text.contains("uint64_t x = 0xffffffffffffffffUL;"), "{}", out_herm.text);
+    // Ensure `<xmmintrin.h>` bitwise float ops cast through integer vector `__gpucc_xmm_v4si` (valid GNU C).
+    assert!(out_herm.text.contains("(__gpucc_xmm_v4si)"), "{}", out_herm.text);
+}

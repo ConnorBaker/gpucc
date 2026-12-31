@@ -5610,6 +5610,72 @@ fn lower_function_body<B: ComputeBackend>(
         return Err(format!("use of undeclared label `{label}` in function `{name}`"));
     }
 
+    // Validate SIMD vector type-safety: reject `scalar <-> Vector` casts and boolean/branch conditions on vectors
+    // cleanly at compile time rather than allowing GPR <-> V128 `MirOp::Copy` / `ConstInt` mismatches in codegen.
+    let is_vec_ty = |t: TypeId, tbl: &HirTypeTable| matches!(tbl.get(t), HirType::Vector { .. });
+    for op in &builder.ops {
+        match &op.kind {
+            HirOpKind::Cast { arg, target_ty } if *target_ty != HirTypeTable::VOID => {
+                let src_ty = builder.ops[arg.0 as usize].ty;
+                if is_vec_ty(src_ty, builder.ctx.types) != is_vec_ty(*target_ty, builder.ctx.types) {
+                    return Err(format!(
+                        "cannot convert between `{}` and SIMD vector type `{}` in function `{name}`",
+                        builder.ctx.types.mangle_name(src_ty),
+                        builder.ctx.types.mangle_name(*target_ty)
+                    ));
+                }
+            }
+            HirOpKind::Unary {
+                op: HirUnaryOp::LogNot,
+                arg,
+            } => {
+                if is_vec_ty(builder.ops[arg.0 as usize].ty, builder.ctx.types) {
+                    return Err(format!(
+                        "SIMD vector value cannot be used as scalar operand to `!` in function `{name}`"
+                    ));
+                }
+            }
+            HirOpKind::Ternary { cond, .. } => {
+                if is_vec_ty(builder.ops[cond.0 as usize].ty, builder.ctx.types) {
+                    return Err(format!(
+                        "SIMD vector value cannot be used as scalar `?:` condition in function `{name}`"
+                    ));
+                }
+            }
+            HirOpKind::Binary {
+                op: HirBinOp::LogAnd | HirBinOp::LogOr,
+                lhs,
+                rhs,
+            } => {
+                if is_vec_ty(builder.ops[lhs.0 as usize].ty, builder.ctx.types)
+                    || is_vec_ty(builder.ops[rhs.0 as usize].ty, builder.ctx.types)
+                {
+                    return Err(format!(
+                        "SIMD vector value cannot be used in logical `&&` / `||` in function `{name}`"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for stmt in &builder.stmts {
+        let cond_opt = match stmt {
+            HirStmt::If { cond, .. }
+            | HirStmt::While { cond, .. }
+            | HirStmt::DoWhile { cond, .. }
+            | HirStmt::For { cond, .. }
+            | HirStmt::Switch { cond, .. } => Some(*cond),
+            _ => None,
+        };
+        if let Some(c) = cond_opt
+            && is_vec_ty(builder.ops[c.0 as usize].ty, builder.ctx.types)
+        {
+            return Err(format!(
+                "SIMD vector value cannot be used as scalar branch/switch condition in function `{name}`"
+            ));
+        }
+    }
+
     // Run Pass 4 Tarjan-Vishkin / Wyllie Stackless Euler-Tour Scan over the function's scopes & AST!
     let scope_euler = build_euler_tour(
         &builder.ast_parents,

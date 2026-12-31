@@ -2262,10 +2262,21 @@ fn emit_aarch64_neon_inst(
             if matches!(bop, SimdBinOp::ShlScalar | SimdBinOp::ShrScalar) {
                 let rcnt = load_src_gpr(code, frame, inst.src1, SCRATCH0);
                 let imm5 = neon_imm5(kind, 0);
+                // Clamp `(uint32_t)wCnt` to `64` so negative or `>= 128` counts never wrap
+                // NEON `ushl`/`sshl`'s signed 8-bit lane shift count (`-128..127`), matching SSE2!
+                push_u32(code, 0x7101_001F | ((rcnt as u32) << 5)); // cmp wCnt, #64
+                push_u32(code, enc_movz(false, SCRATCH1, 64, 0)); // mov w17, #64
+                push_u32(
+                    code,
+                    0x1A80_3000
+                        | ((SCRATCH1 as u32) << 16)
+                        | ((rcnt as u32) << 5)
+                        | (SCRATCH1 as u32), // csel w17, wCnt, w17, lo
+                );
                 if bop == SimdBinOp::ShlScalar {
                     push_u32(
                         code,
-                        0x4E00_0C00 | (imm5 << 16) | ((rcnt as u32) << 5) | (VSCRATCH2 as u32),
+                        0x4E00_0C00 | (imm5 << 16) | ((SCRATCH1 as u32) << 5) | (VSCRATCH2 as u32),
                     );
                     push_u32(
                         code,
@@ -2276,11 +2287,11 @@ fn emit_aarch64_neon_inst(
                             | (vd as u32),
                     );
                 } else {
-                    // `neg w17, wCnt` -> `dup v0.<T>, w17` -> `sshl` / `ushl`
+                    // `neg w17, w17` -> `dup v0.<T>, w17` -> `sshl` / `ushl`
                     push_u32(
                         code,
                         0x4B00_0000
-                            | ((rcnt as u32) << 16)
+                            | ((SCRATCH1 as u32) << 16)
                             | (31 << 5)
                             | (SCRATCH1 as u32),
                     );

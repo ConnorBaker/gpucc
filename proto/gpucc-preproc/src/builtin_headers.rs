@@ -314,7 +314,15 @@ const LIMITS_H: &str = r#"/* SPDX-License-Identifier: MIT OR Apache-2.0 — gpuc
 
 #if defined(__STDC_HOSTED__) && __STDC_HOSTED__ && __has_include_next(<limits.h>) && !defined(_GCC_LIMITS_H_)
 #define _GCC_LIMITS_H_
+#ifndef _LIBC_LIMITS_H_
+#define _GCC_NEXT_LIMITS_H
 #include_next <limits.h>
+#undef _GCC_NEXT_LIMITS_H
+#endif
+#else
+#ifndef _GCC_LIMITS_H_
+#define _GCC_LIMITS_H_
+#endif
 #endif
 
 #undef  CHAR_BIT
@@ -548,6 +556,9 @@ static __inline__ float64x2_t vfmaq_f64(float64x2_t __acc, float64x2_t __a, floa
 static __inline__ float32x4_t vfmsq_f32(float32x4_t __acc, float32x4_t __a, float32x4_t __b) {
     return __gpucc_v128_fms(__acc, __a, __b);
 }
+static __inline__ float64x2_t vfmsq_f64(float64x2_t __acc, float64x2_t __a, float64x2_t __b) {
+    return __gpucc_v128_fms(__acc, __a, __b);
+}
 static __inline__ float32x4_t vmlaq_f32(float32x4_t __acc, float32x4_t __a, float32x4_t __b) {
     return __gpucc_v128_fma(__acc, __a, __b);
 }
@@ -573,10 +584,13 @@ static __inline__ float64x2_t vnegq_f64(float64x2_t __a) { return -__a; }
 static __inline__ int8x16_t   vnegq_s8(int8x16_t __a)    { return -__a; }
 static __inline__ int16x8_t   vnegq_s16(int16x8_t __a)   { return -__a; }
 static __inline__ int32x4_t   vnegq_s32(int32x4_t __a)   { return -__a; }
+static __inline__ int64x2_t   vnegq_s64(int64x2_t __a)   { return -__a; }
 static __inline__ float32x4_t vabsq_f32(float32x4_t __a) { return __gpucc_v128_abs(__a); }
+static __inline__ float64x2_t vabsq_f64(float64x2_t __a) { return __gpucc_v128_abs(__a); }
 static __inline__ int8x16_t   vabsq_s8(int8x16_t __a)    { return __gpucc_v128_abs(__a); }
 static __inline__ int16x8_t   vabsq_s16(int16x8_t __a)   { return __gpucc_v128_abs(__a); }
 static __inline__ int32x4_t   vabsq_s32(int32x4_t __a)   { return __gpucc_v128_abs(__a); }
+static __inline__ int64x2_t   vabsq_s64(int64x2_t __a)   { return __gpucc_v128_abs(__a); }
 static __inline__ float32x4_t vsqrtq_f32(float32x4_t __a) { return __gpucc_v128_sqrt(__a); }
 static __inline__ float64x2_t vsqrtq_f64(float64x2_t __a) { return __gpucc_v128_sqrt(__a); }
 
@@ -630,6 +644,8 @@ static __inline__ int16x8_t   vbslq_s16(uint16x8_t __m, int16x8_t __a, int16x8_t
 static __inline__ uint16x8_t  vbslq_u16(uint16x8_t __m, uint16x8_t __a, uint16x8_t __b)   { return __gpucc_v128_bsl(__m, __a, __b); }
 static __inline__ int32x4_t   vbslq_s32(uint32x4_t __m, int32x4_t __a, int32x4_t __b)     { return __gpucc_v128_bsl((int32x4_t)__m, __a, __b); }
 static __inline__ uint32x4_t  vbslq_u32(uint32x4_t __m, uint32x4_t __a, uint32x4_t __b)   { return __gpucc_v128_bsl(__m, __a, __b); }
+static __inline__ int64x2_t   vbslq_s64(uint64x2_t __m, int64x2_t __a, int64x2_t __b)     { return __gpucc_v128_bsl((int64x2_t)__m, __a, __b); }
+static __inline__ uint64x2_t  vbslq_u64(uint64x2_t __m, uint64x2_t __a, uint64x2_t __b)   { return __gpucc_v128_bsl(__m, __a, __b); }
 
 /* --- Comparisons (`vceqq_*`, `vcgtq_*`, `vcgeq_*`, `vcltq_*`, `vcleq_*`) --- */
 static __inline__ uint32x4_t vceqq_f32(float32x4_t __a, float32x4_t __b) { return (uint32x4_t)(__a == __b); }
@@ -746,14 +762,22 @@ static __inline__ int32x4_t   vpaddq_s32(int32x4_t __a, int32x4_t __b)     { ret
 #define vextq_s8(__a, __b, __n)  __gpucc_v128_ext_bytes((int8x16_t)(__a), (int8x16_t)(__b), (__n))
 #define vextq_u8(__a, __b, __n)  __gpucc_v128_ext_bytes((uint8x16_t)(__a), (uint8x16_t)(__b), (__n))
 
+#define vshlq_n_s8(__v, __n)  ((int8x16_t)(__v) << (__n))
+#define vshlq_n_u8(__v, __n)  ((uint8x16_t)(__v) << (__n))
 #define vshlq_n_s16(__v, __n) ((int16x8_t)(__v) << (__n))
 #define vshlq_n_u16(__v, __n) ((uint16x8_t)(__v) << (__n))
 #define vshlq_n_s32(__v, __n) ((int32x4_t)(__v) << (__n))
 #define vshlq_n_u32(__v, __n) ((uint32x4_t)(__v) << (__n))
+#define vshlq_n_s64(__v, __n) ((int64x2_t)(__v) << (__n))
+#define vshlq_n_u64(__v, __n) ((uint64x2_t)(__v) << (__n))
+#define vshrq_n_s8(__v, __n)  ((int8x16_t)(__v) >> (__n))
+#define vshrq_n_u8(__v, __n)  ((uint8x16_t)(__v) >> (__n))
 #define vshrq_n_s16(__v, __n) ((int16x8_t)(__v) >> (__n))
 #define vshrq_n_u16(__v, __n) ((uint16x8_t)(__v) >> (__n))
 #define vshrq_n_s32(__v, __n) ((int32x4_t)(__v) >> (__n))
 #define vshrq_n_u32(__v, __n) ((uint32x4_t)(__v) >> (__n))
+#define vshrq_n_s64(__v, __n) ((int64x2_t)(__v) >> (__n))
+#define vshrq_n_u64(__v, __n) ((uint64x2_t)(__v) >> (__n))
 
 #endif /* _GPUCC_ARM_NEON_H */
 "#;
@@ -765,10 +789,15 @@ const XMMINTRIN_H: &str = r#"/* SPDX-License-Identifier: MIT OR Apache-2.0 — g
 #include <stddef.h>
 
 typedef float __m128 __attribute__((__vector_size__(16)));
+typedef int   __gpucc_xmm_v4si __attribute__((__vector_size__(16)));
 
 #define _MM_SHUFFLE(z, y, x, w) ((((z) & 3) << 6) | (((y) & 3) << 4) | (((x) & 3) << 2) | ((w) & 3))
 
 static __inline__ __m128 _mm_setzero_ps(void) { return __gpucc_v128_zero_f32(); }
+static __inline__ __m128 _mm_set_ss(float __w) {
+    __m128 __r = { __w, 0.0f, 0.0f, 0.0f };
+    return __r;
+}
 static __inline__ __m128 _mm_set1_ps(float __w) { return __gpucc_v128_splat_f32(__w); }
 static __inline__ __m128 _mm_set_ps1(float __w) { return __gpucc_v128_splat_f32(__w); }
 static __inline__ __m128 _mm_set_ps(float __e3, float __e2, float __e1, float __e0) {
@@ -793,9 +822,9 @@ static __inline__ __m128 _mm_sqrt_ps(__m128 __a)             { return __gpucc_v1
 static __inline__ __m128 _mm_min_ps(__m128 __a, __m128 __b)  { return __gpucc_v128_min(__a, __b); }
 static __inline__ __m128 _mm_max_ps(__m128 __a, __m128 __b)  { return __gpucc_v128_max(__a, __b); }
 
-static __inline__ __m128 _mm_and_ps(__m128 __a, __m128 __b)    { return (__m128)((__m128)__a & (__m128)__b); }
-static __inline__ __m128 _mm_or_ps(__m128 __a, __m128 __b)     { return (__m128)((__m128)__a | (__m128)__b); }
-static __inline__ __m128 _mm_xor_ps(__m128 __a, __m128 __b)    { return (__m128)((__m128)__a ^ (__m128)__b); }
+static __inline__ __m128 _mm_and_ps(__m128 __a, __m128 __b)    { return (__m128)((__gpucc_xmm_v4si)__a & (__gpucc_xmm_v4si)__b); }
+static __inline__ __m128 _mm_or_ps(__m128 __a, __m128 __b)     { return (__m128)((__gpucc_xmm_v4si)__a | (__gpucc_xmm_v4si)__b); }
+static __inline__ __m128 _mm_xor_ps(__m128 __a, __m128 __b)    { return (__m128)((__gpucc_xmm_v4si)__a ^ (__gpucc_xmm_v4si)__b); }
 static __inline__ __m128 _mm_andnot_ps(__m128 __a, __m128 __b) { return __gpucc_v128_andnot(__b, __a); }
 
 static __inline__ __m128 _mm_cmpeq_ps(__m128 __a, __m128 __b)  { return (__m128)(__a == __b); }
@@ -832,7 +861,12 @@ typedef unsigned long long __gpucc_v2du  __attribute__((__vector_size__(16)));
 
 /* --- Double-Precision (`pd`) --- */
 static __inline__ __m128d _mm_setzero_pd(void) { return __gpucc_v128_zero_f64(); }
+static __inline__ __m128d _mm_set_sd(double __w) {
+    __m128d __r = { __w, 0.0 };
+    return __r;
+}
 static __inline__ __m128d _mm_set1_pd(double __w) { return __gpucc_v128_splat_f64(__w); }
+static __inline__ __m128d _mm_set_pd1(double __w) { return __gpucc_v128_splat_f64(__w); }
 static __inline__ __m128d _mm_set_pd(double __e1, double __e0) {
     __m128d __r = { __e0, __e1 };
     return __r;
@@ -1079,6 +1113,12 @@ static __inline__ __m128 _mm_fnmadd_ps(__m128 __a, __m128 __b, __m128 __c) {
 }
 static __inline__ __m128d _mm_fnmadd_pd(__m128d __a, __m128d __b, __m128d __c) {
     return __gpucc_v128_fms(__c, __a, __b);
+}
+static __inline__ __m128 _mm_fnmsub_ps(__m128 __a, __m128 __b, __m128 __c) {
+    return __gpucc_v128_fms(-__c, __a, __b);
+}
+static __inline__ __m128d _mm_fnmsub_pd(__m128d __a, __m128d __b, __m128d __c) {
+    return __gpucc_v128_fms(-__c, __a, __b);
 }
 
 #endif /* _GPUCC_IMMINTRIN_H */

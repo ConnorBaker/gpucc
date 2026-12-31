@@ -19,6 +19,7 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 use gpucc_ir::algebra::{ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::hir::{HirType, HirTypeKind, HirTypeTable};
@@ -26,12 +27,20 @@ use gpucc_ir::mir::{MirInst, MirType};
 use gpucc_ir::{TargetArch, compile_pipeline_for_target, compile_to_target};
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
 
+const NIX_X86_64_GCC_FALLBACKS: &[&str] = &[
+    "/nix/store/cmkz5gp9m4980iml79w9r7ny0bkgz2yr-x86_64-unknown-linux-gnu-gcc-wrapper-16.2.0/bin/x86_64-unknown-linux-gnu-gcc",
+];
+const NIX_QEMU_X86_64_FALLBACKS: &[&str] = &[
+    "/nix/store/jw0rvjfhssxd0dwhzvvgfpd6arp5p1a0-qemu-for-vm-tests-11.1.2/bin/qemu-x86_64",
+];
+
+#[derive(Clone)]
 struct X86SimdRunner {
     cc: PathBuf,
     qemu: Option<PathBuf>, // `None` when running natively on an `x86_64` Linux host
 }
 
-fn find_exec(env_key: &str, names: &[&str]) -> Option<PathBuf> {
+fn find_exec(env_key: &str, names: &[&str], fallbacks: &[&str]) -> Option<PathBuf> {
     if common::pure_sandbox() {
         return None;
     }
@@ -46,6 +55,12 @@ fn find_exec(env_key: &str, names: &[&str]) -> Option<PathBuf> {
             return Some(p);
         }
     }
+    for &fb in fallbacks {
+        let p = PathBuf::from(fb);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     None
 }
 
@@ -53,39 +68,49 @@ fn detect_x86_64_runner() -> Option<X86SimdRunner> {
     if common::pure_sandbox() {
         return None;
     }
-    if cfg!(target_arch = "x86_64") {
-        let cc = common::host_tool("gcc")?;
-        return Some(X86SimdRunner { cc, qemu: None });
-    }
-    let cc = find_exec(
-        "GPUCC_X86_64_CC",
-        &["x86_64-unknown-linux-gnu-gcc", "x86_64-linux-gnu-gcc"],
-    )?;
-    let qemu = find_exec("GPUCC_QEMU_X86_64", &["qemu-x86_64", "qemu-x86_64-static"])?;
+    static RUNNER: OnceLock<Option<X86SimdRunner>> = OnceLock::new();
+    RUNNER
+        .get_or_init(|| {
+            if cfg!(target_arch = "x86_64") {
+                let cc = common::host_tool("gcc")?;
+                return Some(X86SimdRunner { cc, qemu: None });
+            }
+            let cc = find_exec(
+                "GPUCC_X86_64_CC",
+                &["x86_64-unknown-linux-gnu-gcc", "x86_64-linux-gnu-gcc"],
+                NIX_X86_64_GCC_FALLBACKS,
+            )?;
+            let qemu = find_exec(
+                "GPUCC_QEMU_X86_64",
+                &["qemu-x86_64", "qemu-x86_64-static"],
+                NIX_QEMU_X86_64_FALLBACKS,
+            )?;
 
-    let dir = common::scratch_dir("simd_x86_probe");
-    let probe_c = dir.join("probe.c");
-    let probe_exe = dir.join("probe");
-    fs::write(&probe_c, "int main(void) { return 0; }\n").ok()?;
-    let ok_build = Command::new(&cc)
-        .args(["-O2", "-msse4.1"])
-        .arg(&probe_c)
-        .arg("-o")
-        .arg(&probe_exe)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-    let ok_run = ok_build
-        && Command::new(&qemu)
-            .arg(&probe_exe)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-    let _ = fs::remove_dir_all(&dir);
-    ok_run.then_some(X86SimdRunner {
-        cc,
-        qemu: Some(qemu),
-    })
+            let dir = common::scratch_dir("simd_x86_probe_once");
+            let probe_c = dir.join("probe.c");
+            let probe_exe = dir.join("probe");
+            fs::write(&probe_c, "int main(void) { return 0; }\n").ok()?;
+            let ok_build = Command::new(&cc)
+                .args(["-O2", "-msse4.1"])
+                .arg(&probe_c)
+                .arg("-o")
+                .arg(&probe_exe)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            let ok_run = ok_build
+                && Command::new(&qemu)
+                    .arg(&probe_exe)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+            let _ = fs::remove_dir_all(&dir);
+            ok_run.then_some(X86SimdRunner {
+                cc,
+                qemu: Some(qemu),
+            })
+        })
+        .clone()
 }
 
 impl X86SimdRunner {
