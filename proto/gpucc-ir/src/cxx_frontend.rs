@@ -8103,9 +8103,6 @@ struct LoopCtx {
     /// Scope of the loop body: RAII objects of this scope and of every scope nested inside it
     /// (up to the jump statement) die on `break` / `continue`; anything outside survives.
     body_scope: HirScopeId,
-    /// `for (...; ...; step)`: the step expression and the scope it is evaluated in. `continue`
-    /// runs it after the body's destructors, exactly as falling off the body's end does.
-    step: Option<(CxxExpr, HirScopeId)>,
 }
 
 /// Where a class prvalue may be materialized instead of in a fresh temporary.
@@ -8622,6 +8619,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     /// every RAII object of the scopes being left (from the statement's scope up to and including
     /// the loop body scope), then jump. Objects declared outside the loop body are untouched;
     /// a `for` init-statement object lives until the loop exits and is destroyed there.
+    /// `continue` in a `for` reaches the step through the loop's `HirStmt::For::step_slice`, the
+    /// same continue target the C frontend uses.
     fn lower_loop_jump(
         &mut self,
         is_break: bool,
@@ -8644,14 +8643,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             s = HirScopeId(p);
         }
-        if is_break {
-            out.push(self.push_stmt(HirStmt::Break, scope));
+        let jump = if is_break {
+            HirStmt::Break
         } else {
-            if let Some((step_e, step_scope)) = ctx.step {
-                let _ = self.lower_expr(&step_e, step_scope, &mut out)?;
-            }
-            out.push(self.push_stmt(HirStmt::Continue, scope));
-        }
+            HirStmt::Continue
+        };
+        out.push(self.push_stmt(jump, scope));
         Ok(out)
     }
 
@@ -9105,10 +9102,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let cond_val = self.lower_expr(cond, scope, &mut pre)?;
                 let cond_op = self.to_cond_op(&cond_val);
                 let body_scope = self.push_scope(Some(scope));
-                self.loop_stack.push(LoopCtx {
-                    body_scope,
-                    step: None,
-                });
+                self.loop_stack.push(LoopCtx { body_scope });
                 let body_res = self.lower_Single_or_block_in_scope(body, body_scope);
                 self.loop_stack.pop();
                 let body_ids = body_res?;
@@ -9141,25 +9135,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 };
 
                 let body_scope = self.push_scope(Some(for_scope));
-                self.loop_stack.push(LoopCtx {
-                    body_scope,
-                    step: step.clone().map(|s| (s, for_scope)),
-                });
+                self.loop_stack.push(LoopCtx { body_scope });
                 let body_res = self.lower_Single_or_block_in_scope(body, body_scope);
                 self.loop_stack.pop();
-                let mut body_ids = body_res?;
-                // A body ending in `break` / `continue` / `return` already left the iteration
-                // (`continue` ran the step itself); otherwise fall through into the step.
-                if !self.stmt_ends_with_unconditional_return(&body_ids) {
-                    if let Some(step_e) = step {
-                        let _ = self.lower_expr(step_e, for_scope, &mut body_ids)?;
-                    }
+                let body_ids = body_res?;
+                // The step is its own slice: falling off the body's end and every `continue`
+                // (after the destructors of the scopes it leaves) both land on it.
+                let mut step_ids = Vec::new();
+                if let Some(step_e) = step {
+                    let _ = self.lower_expr(step_e, for_scope, &mut step_ids)?;
                 }
                 let body_slice = self.pack_slice(&body_ids);
+                let step_slice = self.pack_slice(&step_ids);
                 out.push(self.push_stmt(
-                    HirStmt::While {
+                    HirStmt::For {
                         cond: cond_op,
                         body_slice,
+                        step_slice,
                     },
                     for_scope,
                 ));
