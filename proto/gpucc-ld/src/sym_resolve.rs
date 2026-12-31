@@ -5,7 +5,7 @@
 //! and idempotent (ordinal sum of product/min/top-2 semilattices), parallel segmented
 //! reduction produces bit-identical symbol tables regardless of thread count or scheduling.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::thread;
 
 use crate::elf::*;
@@ -23,9 +23,19 @@ pub struct DefInfo {
     pub st_other: u8,
 }
 
+/// Deterministic total-ordered dynamic `.so` definition descriptor (`cli_order` leads for tie-breaking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedDefInfo {
+    pub cli_order: u32,
+    pub dso_id: u32,
+    pub st_type: u8,
+    pub st_bind: u8,
+    pub size: u64,
+}
+
 /// Bounded Join-Semilattice for ELF64 global symbol resolution:
 ///
-/// `DuplicateError > StrongDef > CommonDef > WeakDef > LazyArchiveMember > Undefined > WeakUndefined > Bottom`
+/// `DuplicateError > StrongDef > CommonDef > WeakDef > SharedDef > LazyArchiveMember > Undefined > WeakUndefined > Bottom`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SymResolution {
     /// Identity element ($\bot$): `Bottom.join(x) == x`.
@@ -42,6 +52,9 @@ pub enum SymResolution {
         member_id: u32,
         demanded_by: Option<u32>,
     },
+    /// Exported dynamic definition from an ingested `ET_DYN` shared library (`.so`);
+    /// ties broken deterministically by minimum `SharedDefInfo` (`cli_order`, `dso_id`).
+    SharedDef(SharedDefInfo),
     /// Weak definition (`STB_WEAK`); ties broken deterministically by minimum `DefInfo` (`obj_id`).
     WeakDef(DefInfo),
     /// Common tentative definition (`SHN_COMMON`); joins via `(max_size, max_align, min_obj)`.
@@ -143,9 +156,13 @@ impl SymResolution {
             },
             (c @ CommonDef { .. }, _) | (_, c @ CommonDef { .. }) => c,
 
-            // Rank 4: WeakDef absorbs Ranks 0..3
+            // Rank 4: WeakDef absorbs Ranks 0..3.5
             (WeakDef(a), WeakDef(b)) => WeakDef(a.min(b)),
             (WeakDef(a), _) | (_, WeakDef(a)) => WeakDef(a),
+
+            // Rank 3.5: SharedDef (.so exported symbol) absorbs Ranks 0..3
+            (SharedDef(a), SharedDef(b)) => SharedDef(a.min(b)),
+            (SharedDef(a), _) | (_, SharedDef(a)) => SharedDef(a),
 
             // Ranks 2 & 3: Product semilattice of LazyArchiveMember x Undefined
             (
@@ -359,7 +376,21 @@ pub fn resolve_symbols_to_fixed_point(
     store: &mut ColumnarStore,
     entry_symbol: &str,
 ) -> Result<GlobalSymTable, LinkError> {
+    resolve_symbols_with_options(store, entry_symbol, true)
+}
+
+pub fn resolve_symbols_with_options(
+    store: &mut ColumnarStore,
+    entry_symbol: &str,
+    demand_entry_symbol: bool,
+) -> Result<GlobalSymTable, LinkError> {
     let entry_hash = hash128_bytes(entry_symbol.as_bytes());
+    let extern_roots: Vec<(String, u128)> = store
+        .extern_syms
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| (s.clone(), hash128_bytes(s.as_bytes())))
+        .collect();
     let mut archive_rounds = 0usize;
     let mut extracted_archive_members = 0usize;
 
@@ -388,15 +419,25 @@ pub fn resolve_symbols_to_fixed_point(
 
         let reduced = {
             let mut candidates: Vec<SymCandidate<'_>> = Vec::with_capacity(
-                store.syms.len() / 2 + store.lazy_archive_syms.len() + 2,
+                store.syms.len() / 2 + store.lazy_archive_syms.len() + 4,
             );
+            let mut referenced_undef_names: HashSet<&str> = HashSet::new();
 
             // Seed entry symbol (`_start` / `-e <sym>`) as a root demand so archives providing
-            // `_start` are automatically extracted in Round 1.
-            if !entry_symbol.is_empty() {
+            // `_start` are automatically extracted in Round 1 (skipped for `-shared` unless requested).
+            if demand_entry_symbol && !entry_symbol.is_empty() {
+                referenced_undef_names.insert(entry_symbol);
                 candidates.push(SymCandidate {
                     name_hash_128: entry_hash,
                     name: entry_symbol,
+                    candidate: SymResolution::Undefined { ref_obj: 0 },
+                });
+            }
+            for (ext_sym, ext_hash) in &extern_roots {
+                referenced_undef_names.insert(ext_sym.as_str());
+                candidates.push(SymCandidate {
+                    name_hash_128: *ext_hash,
+                    name: ext_sym.as_str(),
                     candidate: SymResolution::Undefined { ref_obj: 0 },
                 });
             }
@@ -429,6 +470,7 @@ pub fn resolve_symbols_to_fixed_point(
                         if !sym_referenced[si] {
                             continue;
                         }
+                        referenced_undef_names.insert(name);
                         if bind == STB_WEAK {
                             SymResolution::WeakUndefined {
                                 ref_obj: obj_id as u32,
@@ -472,17 +514,54 @@ pub fn resolve_symbols_to_fixed_point(
                 }
             }
 
-            // Gather lazy archive candidates for all NOT-yet-active archive members.
+            // Gather lazy archive candidates for all NOT-yet-active archive members,
+            // tracking each symbol's earliest CLI archive ordinal for `.a`-before-`.so` precedence.
+            let mut earliest_lazy_order: HashMap<&str, u32> = HashMap::new();
             for lazy in &store.lazy_archive_syms {
                 if !store.objs.active[lazy.obj_id as usize] {
+                    let s = lazy.name.as_str();
+                    if !store.shared_syms.is_empty() && referenced_undef_names.contains(s) {
+                        earliest_lazy_order
+                            .entry(s)
+                            .and_modify(|ord| *ord = (*ord).min(lazy.cli_order))
+                            .or_insert(lazy.cli_order);
+                    }
                     candidates.push(SymCandidate {
                         name_hash_128: lazy.name_hash_128,
-                        name: lazy.name.as_str(),
+                        name: s,
                         candidate: SymResolution::LazyArchiveMember {
                             archive_id: lazy.archive_id,
                             member_id: lazy.member_id,
                             demanded_by: None,
                         },
+                    });
+                }
+            }
+
+            // Gather exported `ET_DYN` `.so` definitions (`SharedDef`) for referenced symbols,
+            // yielding to any static `.a` archive that preceded the `.so` on the CLI link line.
+            if !store.shared_syms.is_empty() && !referenced_undef_names.is_empty() {
+                for ssym in &store.shared_syms {
+                    let s = ssym.name.as_str();
+                    if !referenced_undef_names.contains(s) {
+                        continue;
+                    }
+                    if earliest_lazy_order
+                        .get(s)
+                        .is_some_and(|&ar_ord| ar_ord < ssym.cli_order)
+                    {
+                        continue;
+                    }
+                    candidates.push(SymCandidate {
+                        name_hash_128: ssym.name_hash_128,
+                        name: s,
+                        candidate: SymResolution::SharedDef(SharedDefInfo {
+                            cli_order: ssym.cli_order,
+                            dso_id: ssym.dso_id,
+                            st_type: ssym.st_type,
+                            st_bind: ssym.st_bind,
+                            size: ssym.st_size,
+                        }),
                     });
                 }
             }

@@ -8,10 +8,13 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
 
+use crate::dynlink::{
+    looks_like_gnu_linker_script, parse_elf64_shared_object, parse_gnu_linker_script,
+};
 use crate::elf::*;
 use crate::mmap_io::{MappedBytes, SealedMemfd};
 
@@ -52,6 +55,33 @@ impl MappedInput {
         Self {
             name: name.into(),
             bytes: Arc::new(MappedBytes::from_vec(bytes)),
+        }
+    }
+}
+
+/// Input accompanied by an optional positional `--as-needed` / `--no-as-needed` override.
+#[derive(Debug, Clone)]
+pub struct InputSpec {
+    pub input: MappedInput,
+    pub as_needed: Option<bool>,
+}
+
+/// Options controlling linker script resolution, `-L` paths, and shared library ingestion.
+#[derive(Debug, Clone)]
+pub struct IngestOptions {
+    pub default_as_needed: bool,
+    pub allow_shared: bool,
+    pub search_dirs: Vec<PathBuf>,
+    pub sysroot: Option<PathBuf>,
+}
+
+impl Default for IngestOptions {
+    fn default() -> Self {
+        Self {
+            default_as_needed: false,
+            allow_shared: true,
+            search_dirs: Vec::new(),
+            sysroot: None,
         }
     }
 }
@@ -181,6 +211,28 @@ pub struct LazyArchiveCandidate {
     pub archive_id: u32,
     pub member_id: u32,
     pub obj_id: u32,
+    pub cli_order: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedLibRecord {
+    pub dso_id: u32,
+    pub cli_order: u32,
+    pub path_name: String,
+    pub soname: String,
+    pub arch: Arch,
+    pub as_needed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SharedSymCandidate {
+    pub name: String,
+    pub name_hash_128: u128,
+    pub dso_id: u32,
+    pub cli_order: u32,
+    pub st_bind: u8,
+    pub st_type: u8,
+    pub st_size: u64,
 }
 
 #[derive(Debug)]
@@ -194,6 +246,9 @@ pub struct ColumnarStore {
     pub archive_members: Vec<ArchiveMemberSlot>,
     pub archive_lookup: HashMap<(u32, u32), usize>,
     pub lazy_archive_syms: Vec<LazyArchiveCandidate>,
+    pub shared_libs: Vec<SharedLibRecord>,
+    pub shared_syms: Vec<SharedSymCandidate>,
+    pub extern_syms: Vec<String>,
 }
 
 // ============================================================
@@ -304,19 +359,116 @@ pub fn ingest_inputs(inputs: &[RawInput]) -> Result<ColumnarStore, LinkError> {
 }
 
 pub fn ingest_mapped_inputs(inputs: &[MappedInput]) -> Result<ColumnarStore, LinkError> {
-    if inputs.is_empty() {
+    let specs: Vec<InputSpec> = inputs
+        .iter()
+        .cloned()
+        .map(|input| InputSpec {
+            input,
+            as_needed: None,
+        })
+        .collect();
+    ingest_input_specs(&specs, &IngestOptions::default())
+}
+
+const MAX_LINKER_SCRIPT_DEPTH: usize = 8;
+
+fn expand_inputs_with_scripts(
+    specs: &[InputSpec],
+    opts: &IngestOptions,
+) -> Result<(Vec<(MappedInput, bool)>, Vec<String>), LinkError> {
+    let mut flat: Vec<(MappedInput, bool)> = Vec::with_capacity(specs.len());
+    let mut extern_syms: Vec<String> = Vec::new();
+    let mut cur_search_dirs = opts.search_dirs.clone();
+
+    fn visit_one(
+        inp: MappedInput,
+        eff_as_needed: bool,
+        depth: usize,
+        search_dirs: &mut Vec<PathBuf>,
+        sysroot: Option<&Path>,
+        allow_shared: bool,
+        flat: &mut Vec<(MappedInput, bool)>,
+        extern_syms: &mut Vec<String>,
+    ) -> Result<(), LinkError> {
+        let slice = inp.bytes.as_slice();
+        if looks_like_gnu_linker_script(slice) {
+            if depth >= MAX_LINKER_SCRIPT_DEPTH {
+                return Err(LinkError::Parse(format!(
+                    "{}: exceeded maximum GNU linker script nesting depth ({MAX_LINKER_SCRIPT_DEPTH})",
+                    inp.name
+                )));
+            }
+            let parsed = parse_gnu_linker_script(
+                &inp.name,
+                slice,
+                eff_as_needed,
+                search_dirs,
+                sysroot,
+                allow_shared,
+            )?;
+            search_dirs.extend(parsed.extra_search_dirs);
+            extern_syms.extend(parsed.extern_syms);
+            for item in parsed.items {
+                let child = MappedInput::from_file(&item.path)?;
+                visit_one(
+                    child,
+                    item.as_needed,
+                    depth + 1,
+                    search_dirs,
+                    sysroot,
+                    allow_shared,
+                    flat,
+                    extern_syms,
+                )?;
+            }
+        } else {
+            flat.push((inp, eff_as_needed));
+        }
+        Ok(())
+    }
+
+    for spec in specs {
+        let eff_as_needed = spec.as_needed.unwrap_or(opts.default_as_needed);
+        visit_one(
+            spec.input.clone(),
+            eff_as_needed,
+            0,
+            &mut cur_search_dirs,
+            opts.sysroot.as_deref(),
+            opts.allow_shared,
+            &mut flat,
+            &mut extern_syms,
+        )?;
+    }
+
+    Ok((flat, extern_syms))
+}
+
+pub fn ingest_input_specs(
+    specs: &[InputSpec],
+    opts: &IngestOptions,
+) -> Result<ColumnarStore, LinkError> {
+    if specs.is_empty() {
+        return Err(LinkError::NoInputs);
+    }
+
+    let (expanded_inputs, extern_syms) = expand_inputs_with_scripts(specs, opts)?;
+    if expanded_inputs.is_empty() {
         return Err(LinkError::NoInputs);
     }
 
     let mut objs = InputObjTable::default();
-    let mut direct_jobs: Vec<(u32, String, &[u8])> = Vec::new();
+    let mut direct_jobs: Vec<(u32, String, Arc<MappedBytes>)> = Vec::new();
     let mut archive_members: Vec<ArchiveMemberSlot> = Vec::new();
     let mut archive_lookup: HashMap<(u32, u32), usize> = HashMap::new();
     let mut lazy_archive_syms: Vec<LazyArchiveCandidate> = Vec::new();
+    let mut dso_jobs: Vec<(u32, u32, String, bool, Arc<MappedBytes>)> = Vec::new();
     let mut next_archive_id: u32 = 0;
+    let mut next_dso_id: u32 = 0;
 
-    // 1. Deterministically assign global `obj_id`s in CLI + archive-member order.
-    for input in inputs {
+    // 1. Deterministically assign global `cli_order`, `obj_id`, and `dso_id`s in link-line order.
+    for (cli_idx, (input, eff_as_needed)) in expanded_inputs.into_iter().enumerate() {
+        let cli_order = cli_idx as u32;
         let input_slice: &[u8] = input.bytes.as_slice();
         if input_slice.starts_with(GNU_AR_MAGIC) {
             let archive_id = next_archive_id;
@@ -360,15 +512,35 @@ pub fn ingest_mapped_inputs(inputs: &[MappedInput]) -> Result<ColumnarStore, Lin
                             archive_id,
                             member_id,
                             obj_id,
+                            cli_order,
                         });
                     }
                 }
             } else {
                 // Compatible with `gpucc --emit-archive`: scan ELF `.symtab` across archive members in parallel!
                 let slice = &archive_members[first_slot_idx..];
-                let scanned = scan_archive_syms_parallel(slice)?;
+                let scanned = scan_archive_syms_parallel(slice, cli_order)?;
                 lazy_archive_syms.extend(scanned);
             }
+        } else if input_slice.len() >= ELF64_EHDR_SIZE
+            && input_slice.starts_with(&ELFMAG)
+            && read_u16_le(input_slice, 16).unwrap_or(0) == ET_DYN
+        {
+            if !opts.allow_shared {
+                return Err(LinkError::Parse(format!(
+                    "{}: shared library ET_DYN input not permitted under -static",
+                    input.name
+                )));
+            }
+            let dso_id = next_dso_id;
+            next_dso_id += 1;
+            dso_jobs.push((
+                dso_id,
+                cli_order,
+                input.name.clone(),
+                eff_as_needed,
+                Arc::clone(&input.bytes),
+            ));
         } else {
             let obj_id = objs.len() as u32;
             objs.name.push(input.name.clone());
@@ -378,7 +550,7 @@ pub fn ingest_mapped_inputs(inputs: &[MappedInput]) -> Result<ColumnarStore, Lin
             objs.active.push(true);
             objs.parsed.push(false);
             objs.archive_ref.push(None);
-            direct_jobs.push((obj_id, input.name.clone(), input_slice));
+            direct_jobs.push((obj_id, input.name.clone(), Arc::clone(&input.bytes)));
         }
     }
 
@@ -392,13 +564,103 @@ pub fn ingest_mapped_inputs(inputs: &[MappedInput]) -> Result<ColumnarStore, Lin
         archive_members,
         archive_lookup,
         lazy_archive_syms,
+        shared_libs: Vec::new(),
+        shared_syms: Vec::new(),
+        extern_syms,
     };
 
     // 2. Parse all direct `.o` objects in parallel across worker threads.
-    let parsed_direct = parse_objects_parallel(&direct_jobs)?;
+    let direct_slices: Vec<(u32, String, &[u8])> = direct_jobs
+        .iter()
+        .map(|(oid, nm, b)| (*oid, nm.clone(), b.as_slice()))
+        .collect();
+    let parsed_direct = parse_objects_parallel(&direct_slices)?;
     store.append_parsed_objects(parsed_direct)?;
 
+    // 3. Parse all `ET_DYN` `.so` shared libraries in parallel from zero-copy `MappedBytes`.
+    let parsed_dsos = parse_dsos_parallel(&dso_jobs)?;
+    for dso in parsed_dsos {
+        if let Some(expected) = store.arch {
+            if dso.arch != expected {
+                return Err(LinkError::ArchMismatch {
+                    expected,
+                    found: dso.arch,
+                    object: dso.path_name,
+                });
+            }
+        } else {
+            store.arch = Some(dso.arch);
+        }
+        store.shared_libs.push(SharedLibRecord {
+            dso_id: dso.dso_id,
+            cli_order: dso.cli_order,
+            path_name: dso.path_name,
+            soname: dso.soname,
+            arch: dso.arch,
+            as_needed: dso.as_needed,
+        });
+        for exp in dso.exports {
+            store.shared_syms.push(SharedSymCandidate {
+                name: exp.name,
+                name_hash_128: exp.name_hash_128,
+                dso_id: dso.dso_id,
+                cli_order: dso.cli_order,
+                st_bind: exp.st_bind,
+                st_type: exp.st_type,
+                st_size: exp.st_size,
+            });
+        }
+    }
+
     Ok(store)
+}
+
+fn parse_dsos_parallel(
+    jobs: &[(u32, u32, String, bool, Arc<MappedBytes>)],
+) -> Result<Vec<crate::dynlink::ParsedSharedObject>, LinkError> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let n_threads = worker_count(jobs.len());
+    if n_threads <= 1 {
+        return jobs
+            .iter()
+            .map(|(dso_id, cli_order, name, as_needed, bytes)| {
+                parse_elf64_shared_object(*dso_id, *cli_order, name, *as_needed, bytes.as_slice())
+            })
+            .collect();
+    }
+
+    let chunk_size = jobs.len().div_ceil(n_threads);
+    let mut results: Vec<Option<Result<crate::dynlink::ParsedSharedObject, LinkError>>> =
+        (0..jobs.len()).map(|_| None).collect();
+
+    thread::scope(|s| {
+        for (chunk_idx, res_chunk) in results.chunks_mut(chunk_size).enumerate() {
+            let start = chunk_idx * chunk_size;
+            let job_chunk = &jobs[start..start + res_chunk.len()];
+            s.spawn(move || {
+                for (slot, (dso_id, cli_order, name, as_needed, bytes)) in
+                    res_chunk.iter_mut().zip(job_chunk.iter())
+                {
+                    *slot = Some(parse_elf64_shared_object(
+                        *dso_id,
+                        *cli_order,
+                        name,
+                        *as_needed,
+                        bytes.as_slice(),
+                    ));
+                }
+            });
+        }
+    });
+
+    let mut out: Vec<crate::dynlink::ParsedSharedObject> = results
+        .into_iter()
+        .map(|opt| opt.expect("worker populated DSO"))
+        .collect::<Result<Vec<_>, _>>()?;
+    out.sort_unstable_by_key(|d| d.dso_id);
+    Ok(out)
 }
 
 impl ColumnarStore {
@@ -745,6 +1007,7 @@ fn parse_gnu_symtab_64(
 
 fn scan_archive_syms_parallel(
     slots: &[ArchiveMemberSlot],
+    cli_order: u32,
 ) -> Result<Vec<LazyArchiveCandidate>, LinkError> {
     if slots.is_empty() {
         return Ok(Vec::new());
@@ -753,7 +1016,7 @@ fn scan_archive_syms_parallel(
     if n_threads <= 1 {
         let mut out = Vec::new();
         for slot in slots {
-            scan_one_member_defined_syms(slot, &mut out)?;
+            scan_one_member_defined_syms(slot, cli_order, &mut out)?;
         }
         return Ok(out);
     }
@@ -767,7 +1030,7 @@ fn scan_archive_syms_parallel(
             s.spawn(move || {
                 let mut local = Vec::new();
                 for member in slot_chunk {
-                    if let Err(e) = scan_one_member_defined_syms(member, &mut local) {
+                    if let Err(e) = scan_one_member_defined_syms(member, cli_order, &mut local) {
                         *out_slot = Some(Err(e));
                         return;
                     }
@@ -786,6 +1049,7 @@ fn scan_archive_syms_parallel(
 
 fn scan_one_member_defined_syms(
     slot: &ArchiveMemberSlot,
+    cli_order: u32,
     out: &mut Vec<LazyArchiveCandidate>,
 ) -> Result<(), LinkError> {
     let buf = slot.bytes();
@@ -843,6 +1107,7 @@ fn scan_one_member_defined_syms(
                         archive_id: slot.archive_id,
                         member_id: slot.member_id,
                         obj_id: slot.obj_id,
+                        cli_order,
                     });
                 }
             }

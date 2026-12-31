@@ -1,20 +1,26 @@
-//! `gpucc-ld` — Data-Parallel Algebraic ELF64 Static Linker Prototype (`EM_X86_64` & `EM_AARCH64`).
+//! `gpucc-ld` — Data-Parallel Algebraic ELF64 Static & Dynamic Linker (`EM_X86_64` & `EM_AARCH64`).
 //!
 //! Architecture:
-//! 1. **Data-Parallel Columnar Ingestion (`ingest`)**: Multi-threaded ELF64 `.o` and GNU `.a`
-//!    archive parsing into flat Structure-of-Arrays (SoA) tables.
+//! 1. **Data-Parallel Columnar Ingestion (`ingest`, `dynlink`)**: Multi-threaded ELF64 `.o`,
+//!    GNU `.a` archive, `ET_DYN` `.so` shared library, and GNU `ld` ASCII linker script
+//!    (`GROUP`, `INPUT`, `AS_NEEDED`) parsing into flat Structure-of-Arrays (SoA) tables.
 //! 2. **Algebraic Semilattice Symbol Resolution (`sym_resolve`)**: Strictly associative,
-//!    commutative, and idempotent `SymResolution` join-semilattice with segmented reduction
-//!    and bulk-synchronous fixed-point `.a` archive extraction.
+//!    commutative, and idempotent `SymResolution` join-semilattice (`StrongDef`, `CommonDef`,
+//!    `WeakDef`, `SharedDef`, `LazyArchiveMember`, `Undefined`, `WeakUndefined`) with segmented
+//!    reduction and bulk-synchronous fixed-point `.a` archive extraction.
 //! 3. **Parallel Frontier BFS `--gc-sections`, COMDAT & 128-Bit Merkle ICF (`gc_icf`)**:
-//!    `GRP_COMDAT` group deduplication, reachability pruning preserving `.nv_fatbin`/`.gpu_ptx`,
-//!    `SHF_MERGE | SHF_STRINGS` string literal deduplication, and multi-round 128-bit Merkle ICF.
-//! 4. **Exclusive Prefix-Sum Layout & Parallel Relocation Scatter (`layout`, `reloc`, `emit`)**:
-//!    Power-of-two `AlignAffine` monoid prefix scan, `.got` slot allocation, non-executable
-//!    `PT_GNU_STACK`, and zero-`unsafe` parallel `split_at_mut` relocation scatter.
+//!    `GRP_COMDAT` group deduplication, reachability pruning preserving `.init_array`/`.fini_array`
+//!    and `.nv_fatbin`/`.gpu_ptx`, `SHF_MERGE | SHF_STRINGS` string literal deduplication, and
+//!    multi-round 128-bit Merkle ICF.
+//! 4. **Exclusive Prefix-Sum Layout, Dynamic ELF64 / TLS / Veneers & Parallel Scatter (`layout`, `reloc`, `emit`)**:
+//!    Power-of-two `AlignAffine` monoid prefix scan, parallel radix-bucketed `.gnu.hash`,
+//!    `.plt`/`.got.plt`/`.got`/`.rela.dyn`/`.rela.plt`, `PT_TLS` (`.tdata` + `.tbss`), post-`.bss`
+//!    `.nv_fatbin` high-VMA segment, AArch64 `> 128 MiB` range-extension veneers, non-executable
+//!    `PT_GNU_STACK = PF_R | PF_W`, and zero-`unsafe` parallel `split_at_mut` relocation scatter.
 
 #![deny(unsafe_code)]
 
+pub mod dynlink;
 pub mod elf;
 pub mod emit;
 pub mod gc_icf;
@@ -25,36 +31,58 @@ pub mod reloc;
 pub mod sym_resolve;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-pub use elf::{Arch, LinkError};
+pub use dynlink::{gnu_hash, resolve_library_in_dirs};
+pub use elf::{Arch, LinkError, OutputKind};
 pub use gc_icf::IcfMode;
-pub use ingest::{MappedInput, RawInput};
-pub use layout::{exclusive_scan_align, AlignAffine};
+pub use ingest::{IngestOptions, InputSpec, MappedInput, RawInput};
+pub use layout::{exclusive_scan_align, AlignAffine, LayoutOptions};
 pub use mmap_io::{MappedBytes, SealedMemfd, MMAP_MIN_FILE_SIZE, REQUIRED_IMMUTABLE_SEALS};
-pub use sym_resolve::{segmented_reduce_candidates, DefInfo, SymCandidate, SymResolution};
+pub use sym_resolve::{
+    segmented_reduce_candidates, DefInfo, SharedDefInfo, SymCandidate, SymResolution,
+};
 
 pub const DEFAULT_BASE_ADDR: u64 = 0x0040_0000;
 pub const DEFAULT_ENTRY_SYMBOL: &str = "_start";
+pub const DEFAULT_VENEER_RANGE_BYTES: u64 = 0x0800_0000; // 128 MiB
 
 #[derive(Debug, Clone)]
 pub struct LinkerConfig {
+    pub output_kind: OutputKind,
     pub entry_symbol: String,
     pub base_addr: u64,
     pub gc_sections: bool,
     pub icf: IcfMode,
     pub merge_strings: bool,
+    pub as_needed: bool,
+    pub soname: Option<String>,
+    pub rpaths: Vec<String>,
+    pub dynamic_linker: Option<String>,
+    pub search_dirs: Vec<PathBuf>,
+    pub sysroot: Option<PathBuf>,
+    pub veneer_range_bytes: u64,
+    pub fatbin_after_bss: bool,
 }
 
 impl Default for LinkerConfig {
     fn default() -> Self {
         Self {
+            output_kind: OutputKind::StaticExec,
             entry_symbol: DEFAULT_ENTRY_SYMBOL.to_string(),
             base_addr: DEFAULT_BASE_ADDR,
             gc_sections: false,
             icf: IcfMode::None,
             merge_strings: true,
+            as_needed: false,
+            soname: None,
+            rpaths: Vec::new(),
+            dynamic_linker: None,
+            search_dirs: Vec::new(),
+            sysroot: None,
+            veneer_range_bytes: DEFAULT_VENEER_RANGE_BYTES,
+            fatbin_after_bss: false,
         }
     }
 }
@@ -63,6 +91,8 @@ impl Default for LinkerConfig {
 pub struct LinkStats {
     pub arch_name: &'static str,
     pub active_objects: usize,
+    pub shared_libraries: usize,
+    pub needed_shared_libraries: usize,
     pub total_input_sections: usize,
     pub total_input_symbols: usize,
     pub total_input_relocs: usize,
@@ -75,6 +105,8 @@ pub struct LinkStats {
     pub icf_merkle_rounds: usize,
     pub icf_folded_sections: usize,
     pub got_entries: usize,
+    pub plt_entries: usize,
+    pub veneers_inserted: usize,
     pub output_sections: usize,
     pub output_bytes: usize,
     pub ingest_us: u64,
@@ -90,19 +122,50 @@ pub struct LinkOutput {
     pub stats: LinkStats,
 }
 
-/// Link zero-copy `MappedInput`s (`mmap` files, `SealedMemfd`s, or small buffers) into a static `ET_EXEC` ELF64 executable.
-pub fn link_mapped_inputs(
-    inputs: &[MappedInput],
+/// Link `InputSpec`s (each carrying an optional positional `--as-needed` override) into an ELF64
+/// static/dynamic/PIE executable or `-shared` `.so` library.
+pub fn link_input_specs(
+    specs: &[InputSpec],
     config: &LinkerConfig,
+    allow_shared_inputs: bool,
 ) -> Result<LinkOutput, LinkError> {
     let t0 = Instant::now();
-    let mut store = ingest::ingest_mapped_inputs(inputs)?;
+    let ingest_opts = IngestOptions {
+        default_as_needed: config.as_needed,
+        allow_shared: allow_shared_inputs,
+        search_dirs: config.search_dirs.clone(),
+        sysroot: config.sysroot.clone(),
+    };
+    let mut store = ingest::ingest_input_specs(specs, &ingest_opts)?;
     let t1 = Instant::now();
 
-    let global_syms = sym_resolve::resolve_symbols_to_fixed_point(&mut store, &config.entry_symbol)?;
+    // Auto-promote `StaticExec -> DynamicExec` when dynamic inputs (`.so`) or `--dynamic-linker`
+    // are present and `-static` was not enforced (`allow_shared_inputs == true`).
+    let eff_output_kind = if config.output_kind == OutputKind::StaticExec
+        && allow_shared_inputs
+        && (!store.shared_libs.is_empty() || config.dynamic_linker.is_some())
+    {
+        OutputKind::DynamicExec
+    } else {
+        config.output_kind
+    };
+
+    let demand_entry = eff_output_kind != OutputKind::SharedLib
+        || (!config.entry_symbol.is_empty() && config.entry_symbol != DEFAULT_ENTRY_SYMBOL);
+    let global_syms = sym_resolve::resolve_symbols_with_options(
+        &mut store,
+        &config.entry_symbol,
+        demand_entry,
+    )?;
     let t2 = Instant::now();
 
-    let gc = gc_icf::run_gc_sections(&store, &global_syms, &config.entry_symbol, config.gc_sections);
+    let gc = gc_icf::run_gc_sections_ext(
+        &store,
+        &global_syms,
+        &config.entry_symbol,
+        config.gc_sections,
+        eff_output_kind == OutputKind::SharedLib,
+    );
     let merged_strings = gc_icf::build_merged_string_pool(
         &store,
         &global_syms,
@@ -119,14 +182,23 @@ pub fn link_mapped_inputs(
     );
     let t3 = Instant::now();
 
+    let layout_opts = LayoutOptions {
+        output_kind: eff_output_kind,
+        base_addr: config.base_addr,
+        entry_symbol: config.entry_symbol.clone(),
+        soname: config.soname.clone(),
+        rpaths: config.rpaths.clone(),
+        dynamic_linker: config.dynamic_linker.clone(),
+        veneer_range_bytes: config.veneer_range_bytes,
+        fatbin_after_bss: config.fatbin_after_bss,
+    };
     let layout = layout::build_layout(
         &store,
         &global_syms,
         &gc,
         &merged_strings,
         &icf,
-        config.base_addr,
-        &config.entry_symbol,
+        &layout_opts,
     )?;
     let bytes = emit::emit_executable(&store, &global_syms, &gc, &merged_strings, &layout)?;
     let t4 = Instant::now();
@@ -134,6 +206,8 @@ pub fn link_mapped_inputs(
     let stats = LinkStats {
         arch_name: layout.arch.name(),
         active_objects: store.objs.active.iter().filter(|&&a| a).count(),
+        shared_libraries: store.shared_libs.len(),
+        needed_shared_libraries: layout.dyn_plan.needed_sonames.len(),
         total_input_sections: store.secs.len(),
         total_input_symbols: store.syms.len(),
         total_input_relocs: store.relocs.len(),
@@ -146,6 +220,8 @@ pub fn link_mapped_inputs(
         icf_merkle_rounds: icf.merkle_rounds,
         icf_folded_sections: icf.folded_sections,
         got_entries: layout.got_entries.len(),
+        plt_entries: layout.dyn_plan.plt_gsyms.len(),
+        veneers_inserted: layout.veneers_inserted,
         output_sections: layout.output_sections.len(),
         output_bytes: bytes.len(),
         ingest_us: (t1 - t0).as_micros() as u64,
@@ -161,7 +237,23 @@ pub fn link_mapped_inputs(
     })
 }
 
-/// Link in-memory `.o` / `.a` buffers into a static `ET_EXEC` ELF64 executable.
+/// Link zero-copy `MappedInput`s (`mmap` files, `SealedMemfd`s, `.so`s, or GNU linker scripts).
+pub fn link_mapped_inputs(
+    inputs: &[MappedInput],
+    config: &LinkerConfig,
+) -> Result<LinkOutput, LinkError> {
+    let specs: Vec<InputSpec> = inputs
+        .iter()
+        .cloned()
+        .map(|input| InputSpec {
+            input,
+            as_needed: None,
+        })
+        .collect();
+    link_input_specs(&specs, config, true)
+}
+
+/// Link in-memory `.o` / `.a` / `.so` / linker-script buffers into an ELF64 output.
 pub fn link_raw_inputs(
     inputs: &[RawInput],
     config: &LinkerConfig,
@@ -185,7 +277,8 @@ pub fn link_sealed_memfds(
     link_mapped_inputs(&mapped, config)
 }
 
-/// Map `.o` and `.a` files from disk in parallel via zero-copy `mmap`, link them, and write `out_path`.
+/// Map `.o`, `.a`, `.so`, and GNU linker script files from disk in parallel via zero-copy `mmap`,
+/// link them, and write `out_path`.
 pub fn link_files(
     input_paths: &[impl AsRef<Path>],
     out_path: impl AsRef<Path>,
@@ -193,8 +286,34 @@ pub fn link_files(
 ) -> Result<LinkStats, LinkError> {
     let mapped_inputs = ingest::map_inputs_parallel(input_paths)?;
     let linked = link_mapped_inputs(&mapped_inputs, config)?;
-    let out_ref = out_path.as_ref();
-    fs::write(out_ref, &linked.bytes)
+    write_linked_output(out_path.as_ref(), &linked.bytes)?;
+    Ok(linked.stats)
+}
+
+/// Link positional `(path, as_needed)` CLI file specs and write `out_path`.
+pub fn link_file_specs(
+    file_specs: &[(PathBuf, Option<bool>)],
+    out_path: impl AsRef<Path>,
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+) -> Result<LinkStats, LinkError> {
+    let paths: Vec<&Path> = file_specs.iter().map(|(p, _)| p.as_path()).collect();
+    let mapped_inputs = ingest::map_inputs_parallel(&paths)?;
+    let specs: Vec<InputSpec> = mapped_inputs
+        .into_iter()
+        .zip(file_specs.iter())
+        .map(|(input, (_, as_needed))| InputSpec {
+            input,
+            as_needed: *as_needed,
+        })
+        .collect();
+    let linked = link_input_specs(&specs, config, allow_shared_inputs)?;
+    write_linked_output(out_path.as_ref(), &linked.bytes)?;
+    Ok(linked.stats)
+}
+
+fn write_linked_output(out_ref: &Path, bytes: &[u8]) -> Result<(), LinkError> {
+    fs::write(out_ref, bytes)
         .map_err(|e| LinkError::Io(out_ref.to_string_lossy().into_owned(), e))?;
 
     #[cfg(unix)]
@@ -206,6 +325,5 @@ pub fn link_files(
             let _ = fs::set_permissions(out_ref, perms);
         }
     }
-
-    Ok(linked.stats)
+    Ok(())
 }

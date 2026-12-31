@@ -98,6 +98,16 @@ pub fn run_gc_sections(
     entry_symbol: &str,
     enable_gc: bool,
 ) -> GcResult {
+    run_gc_sections_ext(store, global_syms, entry_symbol, enable_gc, false)
+}
+
+pub fn run_gc_sections_ext(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    entry_symbol: &str,
+    enable_gc: bool,
+    export_all_globals: bool,
+) -> GcResult {
     let n_secs = store.secs.len();
     let n_gsyms = global_syms.entries.len();
 
@@ -130,8 +140,11 @@ pub fn run_gc_sections(
     let mut frontier: Vec<u32> = Vec::new();
     let mut total_alloc_candidates = 0usize;
 
-    // 1. Seed root sections: entry symbol section + `.init_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
-    if let Some(&entry_idx) = global_syms.by_name.get(entry_symbol) {
+    // 1. Seed root sections: entry symbol section (+ all exported default/protected globals in `-shared`)
+    //    + `.init_array` / `.fini_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
+    if !entry_symbol.is_empty()
+        && let Some(&entry_idx) = global_syms.by_name.get(entry_symbol)
+    {
         match global_syms.entries[entry_idx].resolution {
             SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
                 if let Some(sec_id) = def.sec_id {
@@ -145,6 +158,31 @@ pub fn run_gc_sections(
                 common_atomic[entry_idx].store(true, Ordering::Relaxed);
             }
             _ => {}
+        }
+    }
+
+    if export_all_globals {
+        for (g_idx, entry) in global_syms.entries.iter().enumerate() {
+            match entry.resolution {
+                SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                    let vis = def.st_other & 0x3;
+                    if !matches!(vis, STV_HIDDEN | STV_INTERNAL)
+                        && let Some(sec_id) = def.sec_id
+                    {
+                        let si = sec_id as usize;
+                        if !store.secs.discarded[si]
+                            && (store.secs.sh_flags[si] & SHF_ALLOC) != 0
+                            && !live_atomic[si].swap(true, Ordering::Relaxed)
+                        {
+                            frontier.push(sec_id);
+                        }
+                    }
+                }
+                SymResolution::CommonDef { .. } => {
+                    common_atomic[g_idx].store(true, Ordering::Relaxed);
+                }
+                _ => {}
+            }
         }
     }
 
