@@ -3,7 +3,7 @@ name = "gpucc-ir"
 version = "0.1.0"
 edition = "2024"
 description = "Algebraic Columnar Multi-Level IR (Flat-MLIR) Compiler Prototype for gpucc"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [[bin]]
 name = "gpucc-ir"

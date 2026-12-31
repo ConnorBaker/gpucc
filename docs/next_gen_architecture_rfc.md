@@ -13,34 +13,25 @@
 
 ## Implementation divergences from this RFC
 
-Checked against `proto/` at `5e8a91b` (2026-12-31). The rest of this RFC is kept as the design
-record; where it and this list disagree about what exists today, this list is right. Sections not
-mentioned here may still describe work that has not been started. The status document has the
-full inventory.
+Checked against `proto/` on 2026-12-31 (9-crate workspace, post-`gpucc-as` merge). The rest of this
+RFC is kept as the design record; where it and this list disagree about what exists today, this list
+is right. The status document ([`docs/roadmap_and_status.md`](./roadmap_and_status.md)) has the full
+inventory.
 
-| Topic | This RFC says | `proto/` at `5e8a91b` |
+| Topic | This RFC says | `proto/` today (2026-12-31) |
 |---|---|---|
-| Vulkan bindings | `ash` (§7.4, Phase 2) | Hand-written bindings loaded with `dlopen("libvulkan.so.1")` in `gpucc-vk/src/ffi.rs`. No external crate anywhere in the workspace. |
-| GPU kernels | Rust monoids from a shared `#![no_std]` `gpucc-algebra` crate compiled to SPIR-V with `rust-gpu` / SPIR-T / CubeCL (§2.3) | A hand-written binary SPIR-V 1.6 emitter (`gpucc-vk/src/spirv_emit.rs`) for twelve scan kernels (four monoids, three stages). The CPU versions are separate Rust code. Agreement between the two is checked by tests, not guaranteed by shared source. |
-| Scan algorithm | Decoupled look-back with subgroup operations (§2.1, §2.2) | Three-stage tiled scan (block scan, spine extract, spine propagate). The emitted kernels use no subgroup instructions. |
-| CPU parallelism | `rayon` plus `core::simd` / AVX-512 / NEON / SVE2, bounded by `$NIX_BUILD_CORES` (§2.3, §7.1) | `std::thread::scope`, sized by `available_parallelism()`. No explicit SIMD. `NIX_BUILD_CORES` is not read. |
-| Hardware abstraction | `gpucc-hal` with a `ComputeEngine` offering scans, segmented scans, radix sort, compaction, and joins on GPU or CPU (§2.3) | No `gpucc-hal` and no `gpucc-algebra` crate. `gpucc_ir::algebra::ComputeBackend` has CPU implementations only. `gpucc-vk` defines its own `Monoid` trait and implements prefix scans only. |
-| Where passes run | Lexing, parsing, semantic analysis, code generation, and linking as GPU kernels over VRAM arenas (§3, §4, §6) | Every compiler and linker pass runs on CPU threads. The Vulkan engine is exercised by its own tests and by `gpucc-ng --vk-accel`, which discards the result. Bit-identical GPU and CPU *scan results* are tested; bit-identical ELF output between the two modes (§7.1) cannot be tested because there is no GPU mode. |
-| IR and optimization | Columnar `tok`/`hir`/`mir`/`lir` dialects; `-O2` pipeline with `mem2reg`, GVN, SROA, SCCP, inlining (§4) | `gpucc-ir` has an HIR and a MIR as ordinary Rust data structures, liveness-driven register allocation, and a few peepholes. No optimization pipeline. |
-| C and C++ front end | One native algebraic front end for C11/C23 and C++20 (§3, §4) | Two front ends. The native one handles a C subset with simple templates and does not preprocess. C++ goes through `gpucc-clang-bridge`, which runs Clang and lowers its JSON AST for a subset of the language. A clean-room C++17 front end exists only on an unmerged branch. |
-| Preprocessor | GPU relational macro expansion inside the compile wave (§3.6) | `gpucc-preproc`, a CPU library with tests. No compiler calls it yet. |
-| Content hashing | `XXH3_128` for the VFS, `xxh3_64` module ids, XXH3 symbol-name hashes, SipHash for ICF, BLAKE3 / SHA-256 build ids (§5.4, §6.1 to §6.3, §7.2) | `gpucc-driver`: SipHash-1-3 with 128-bit output and a fixed key, for the VFS and for `__nv_module_id`. `gpucc-ld`: its own 128-bit mixing hasher (`Hasher128`) for symbol names and ICF. No build id is written. |
-| Identical code folding | Three Merkle rounds with a VRAM digest map (§6.2) | Rounds repeat on CPU until the partition stops refining, with the eight-hop single-callee lookahead. Folding is skipped if it does not converge. |
-| PTX to cubin | In-process `dlopen("libnvptxcompiler.so")` selected by `GPUCC_NVPTX_PLUGIN` (§5.2) | The external `ptxas` program, run as a subprocess when `--ptxas` or `PTXAS` names it. Without it the fatbin carries PTX text only. `GPUCC_NVPTX_PLUGIN` does not exist. |
-| Relocatable device code | In-VRAM cross-TU device merge; `dlopen("libnvJitLink.so")` (§5.4) | Not implemented. `-fgpu-rdc` selects the `__nv_relfatbin` container layout only. Neither `nvlink` nor nvJitLink is invoked. |
-| Kernel launch | Synthesized launch stubs and `.init_array` registration (§5.3) | Not on this branch. `kernel<<<...>>>` is a no-op in the Clang bridge and a syntax error in the native front end. An implementation is on an unmerged branch. |
-| Linker output | `.eh_frame_hdr`, build id, `-z execstack` opt-out (§6.3) | `.eh_frame` is copied through and no `.eh_frame_hdr` is produced. `--build-id` is accepted and ignored. `PT_GNU_STACK` is always `RW`; there is no `-z execstack`. |
-| Daemon | Per-derivation daemon started on first use, a thin client, and a native `gpucc-cc-wrapper` replacing the Bash `cc-wrapper` (§7.2) | `CoalescerServer` and `CoalescerClient` exist as library types in `gpucc-driver` with tests. No binary starts a daemon. The Nix wrapper is the standard `wrapCCWith` script. |
-| Nix `stdenv` | `gpuccStdenv` compiling and linking with the new toolchain (§7) | The next-gen `stdenv` is `gpuccNgStdenv`. It parses with Clang, generates code with `gpucc-ir`, and links with the system `gcc` and `ld`. `gpuccStdenv` is the v1 toolchain. |
-| Licensing | All Rust code `MIT OR Apache-2.0` (§7.4) | `gpucc-driver`, `gpucc-ir`, and `gpucc-ld` declare `MIT`; the other four declare `MIT OR Apache-2.0`. |
-| Performance figures | Throughput and speed-up numbers for the v2 design | None has a recorded measurement for `proto/` in a commit message or an optimized test run. Treat them as targets. Figures for v1 describe v1. |
-| Code size | About 17,500 lines of Rust in total (§7.4) | 58,130 lines under `proto/*/src` and 22,104 lines of tests, with much of the design still unimplemented. |
-| Code listings | `#[derive(Pod, Zeroable)]` on schema structs | Sketches. With no external crates there is no `bytemuck`; `gpucc-vk` has its own `BdaPod` marker trait. |
+| Vulkan bindings | `ash` (§7.4, Phase 2) | Hand-written strict Vulkan 1.4 bindings loaded with `dlopen("libvulkan.so.1")` in `gpucc-vk/src/ffi.rs`. Zero external crates anywhere in the workspace. |
+| GPU kernels | Rust monoids from a shared `#![no_std]` `gpucc-algebra` crate compiled to SPIR-V with `rust-gpu` / SPIR-T / CubeCL (§2.3) | Hand-written binary SPIR-V 1.6 emitter (`gpucc-vk/src/spirv_emit.rs`) for twelve scan kernels (four monoids, three stages). Agreement with CPU monoids is enforced by differential & validation tests. |
+| Scan algorithm | Decoupled look-back with subgroup operations (§2.1, §2.2) | Three-stage tiled scan (block scan, spine extract, spine propagate) plus multi-TU segmented `AdaptiveWaveEngine`. |
+| CPU parallelism | `rayon` plus `core::simd` / AVX-512 / NEON / SVE2, bounded by `$NIX_BUILD_CORES` (§2.3, §7.1) | `std::thread::scope`, sized by `available_parallelism()`. |
+| Hardware abstraction | `gpucc-hal` with a `ComputeEngine` offering scans, segmented scans, radix sort, compaction, and joins on GPU or CPU (§2.3) | `gpucc-hal` implements `gpucc_ir::algebra::ComputeBackend` over `gpucc-vk` + multi-core CPU with empirical grain thresholds and byte-identical ELF/PTX output verification; generic `Monoid` currently lacks `'static` so `compile_pipeline` still routes through CPU unless typed `*_static` scans are called directly. |
+| C and C++ front end | One native algebraic front end for C11/C23 and C++20 (§3, §4) | Clean-room native front ends in `gpucc-ir`: C99/C11 + CUDA C (`hir.rs`) and clean-room C++17/20 (`cxx_frontend.rs`, `constexpr_eval.rs`, `itanium_mangle.rs`). The temporary `gpucc-clang-bridge` crate was dropped on 2026-12-31 (`7f2f4d7`). |
+| Preprocessor | GPU relational macro expansion inside the compile wave (§3.6) | `gpucc-preproc` (associative `CondMaskMonoid` `#if` scan + GNU/C++20 macro engine + content-hashed `HeaderCache`), tested standalone on glibc & CUDA 13.5 CCCL headers; driver wiring into `gpucc-ng` is in progress. |
+| Assembler & inline asm | Integrated host/GPU inline-asm & `.S` lowering | `gpucc-as`, a `#![forbid(unsafe_code)]` GNU `as`-compatible AArch64 & AT&T x86-64 ELF64 assembler + inline-asm expander, differentially verified against GNU `as`. |
+| Relocatable device code & kernel launch | Synthesized `cudart` launch stubs, `.init_array` registration, `-rdc=true` merge (§5.3, §5.4) | Implemented in `gpucc-ir/src/cuda_abi.rs` and `gpucc-ng` (`kernel<<<grid, block, smem, stream>>>`, `.init_array` `__cudaRegisterFatBinary`/`Function`/`Var`, `__shared__`, `__constant__`, shuffles, atomics, inline PTX, and `-fgpu-rdc` via `nvlink`), verified live on GB10 (`fb435c8`). Unifying `<<<...>>>` into `cxx_frontend` is in progress. |
+| Unwind tables & dynamic linker | `.eh_frame_hdr`, `--version-script`, `TLSDESC`, build-id (§6.3) | `gpucc-ehframe` emits PIC-safe `.eh_frame`, GNU-`ld`-identical `.eh_frame_hdr`, and Itanium LSDA (live ARM64 `libgcc_s.so.1` unwinding verified). `gpucc-ld` implements `--version-script`, `.symver` + `.gnu.version_r`, AArch64 `TLSDESC`/`TLSGD`, and x86-64 `gnu2` `TLSDESC` (`8d6ee07`); wiring `gpucc-ehframe` into `gpucc-ld --eh-frame-hdr` is in progress. |
+| Nix `stdenv` | `gpuccStdenv` compiling and linking with the new toolchain (§7) | `gpucc-proto` builds and passes `checkPhase` in the pure Nix sandbox with zero LLVM/Clang dependency. The retired bridge-backed `gpuccNgStdenv` is being replaced by a 100% native `gpucc-ng` `stdenv`. |
+| Licensing & code size | All Rust code `MIT OR Apache-2.0`, ~17,500 LOC projected (§7.4) | Uniform `MIT OR Apache-2.0` across all 9 crates; currently 88,569 `src` LOC and 35,186 `tests` LOC (336 tests). |
 
 ---
 
@@ -1157,8 +1148,8 @@ in
 ### 7.4 Staged 4-Phase Engineering Roadmap to `python3Packages.torch`
 
 > [!NOTE]
-> **Live Implementation Status & Dual C++17/20 Strategy (`docs/roadmap_and_status.md`)**:
-> For the current crate-by-crate implementation matrix (`gpucc-vk`, `gpucc-preproc`, `gpucc-ir`, `gpucc-clang-bridge`, `gpucc-ld`, `gpucc-driver`, `gpucc-ng`), the **dual C++17/20 strategy** (the zero-dep parallel `clang++ -Xclang -ast-dump=json` $\to$ `MirModule` bridge, which is merged, alongside a clean-room algebraic C++17 front end, which is in progress on an unmerged branch), locked 4-ISA scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`), and the 5-rung Nixpkgs graduation ladder (`UCX`/`UCC` $\to$ `UCC` CUDA $\to$ `CUTLASS`/CuTe $\to$ `NCCL` $\to$ `PyTorch`), see [`docs/roadmap_and_status.md`](./roadmap_and_status.md).
+> **Live Implementation Status & Clean-Room C++17/20 Strategy (`docs/roadmap_and_status.md`)**:
+> For the current 9-crate implementation matrix (`gpucc-driver`, `gpucc-preproc`, `gpucc-ir`, `gpucc-as`, `gpucc-ehframe`, `gpucc-ld`, `gpucc-vk`, `gpucc-hal`, `gpucc-ng`), the 2026-12-31 decision to drop `gpucc-clang-bridge` (`7f2f4d7`) and invest exclusively in the clean-room `gpucc-ir` C/C++/CUDA frontend, locked 4-ISA scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`), and the Nixpkgs graduation ladder (`UCX`/`UCC` $\to$ `UCC` CUDA $\to$ `CUTLASS`/CuTe $\to$ `NCCL` $\to$ `OpenCV 4` $\to$ `PyTorch`), see [`docs/roadmap_and_status.md`](./roadmap_and_status.md).
 
 | Phase | Scope & Estimated Code Footprint | Key Engineering Deliverables | Concrete Nixpkgs Verification Gates & Quantitative Targets |
 |---|---|---|---|

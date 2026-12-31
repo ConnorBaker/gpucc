@@ -3,6 +3,6 @@ name = "gpucc-driver"
 version = "0.1.0"
 edition = "2024"
 description = "Unified multi-target CLI, content-hashed VFS, 3ms micro-batch coalescing daemon, and NVIDIA fatbin ELF64 packager for gpucc"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [dependencies]

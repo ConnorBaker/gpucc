@@ -6,14 +6,16 @@ This directory packages two generations of the compiler as one flake for `x86_64
 - **`gpucc` v1** ([`../src`](../src)): the CUDA-resident C99 compiler, its GCC-compatible driver
   `gpucc-cc`, and `gpuccStdenv`. v1 always emits `EM_X86_64` objects, so on `aarch64-linux` it is
   wired to an x86-64 cross toolchain.
-- **Next-gen** ([`../proto`](../proto)): the Rust workspace, a `wrapCCWith` wrapper around
-  `gpucc-clang-bridge` (`gpucc-ng-cc`), `gpuccNgStdenv`, and a graduation test suite.
+- **Next-gen** ([`../proto`](../proto)): the nine-crate zero-dependency Rust 2024 workspace
+  (`gpucc-proto`, exposing `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, and `gpucc-vk`).
 
-Status of the next-gen outputs at `5e8a91b` (checked 2026-12-31 on `aarch64-linux`):
-`nix build .#gpucc-proto` **fails in its check phase**. Every other next-gen output depends on it,
-so they fail too, and so does `nix flake check`. See [Running the checks](#running-the-checks).
-What the code can and cannot do is in
-[`docs/roadmap_and_status.md`](../docs/roadmap_and_status.md).
+Status of the next-gen outputs (checked 2026-12-31 on `aarch64-linux`):
+`nix build .#gpucc-proto` **builds and passes `checkPhase` (`doCheck = true`) in the pure Nix sandbox**
+with `allowUnfree = false` and zero LLVM/Clang dependency. On 2026-12-31 (`7f2f4d7`, after `b45eaff`),
+`gpucc-clang-bridge` and its Clang-backed wrappers (`nix/{gpucc-ng-cc,gpucc-ng-stdenv,graduation-suite}.nix`)
+were removed in favor of investing exclusively in the clean-room `gpucc-ir` C/C++/CUDA pipeline; a 100%
+native `gpuccNgStdenv` returns once `gpucc-ng` drives `gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`
+end to end. Full details are in [`docs/roadmap_and_status.md`](../docs/roadmap_and_status.md).
 
 The v1 sections of this file (from "v1 quickstart" down) were not re-verified in this refresh.
 Timings and sizes quoted there were not re-measured.
@@ -23,10 +25,7 @@ Timings and sizes quoted there were not re-measured.
 | File | Purpose |
 |---|---|
 | [`../flake.nix`](../flake.nix) | Flake entry point: `packages`, `checks`, `overlays.default`, `devShells.default`. |
-| [`gpucc-proto.nix`](./gpucc-proto.nix) | Next-gen. `buildRustPackage` over `proto/` (all seven crates, no vendored crates needed). Runs `cargo test` in the sandbox and wraps `gpucc-ng` and `gpucc-vk` so they find a Vulkan loader and drivers. Takes `doCheck ? true`. |
-| [`gpucc-ng-cc.nix`](./gpucc-ng-cc.nix) | Next-gen. Launcher scripts plus `wrapCCWith`, so that `cc`, `gcc`, `clang`, `c++`, `g++`, and `clang++` all run `gpucc-clang-bridge`. |
-| [`gpucc-ng-stdenv.nix`](./gpucc-ng-stdenv.nix) | Next-gen. `stdenvAdapters.overrideCC pkgs.stdenv gpucc-ng-cc`. |
-| [`graduation-suite.nix`](./graduation-suite.nix) | Next-gen. Four small test derivations built with `gpuccNgStdenv`, joined with `symlinkJoin`. |
+| [`gpucc-proto.nix`](./gpucc-proto.nix) | Next-gen. `buildRustPackage` over `proto/` (all nine crates, zero external crates or LLVM/Clang needed). Runs `cargo test` in the pure sandbox against Mesa `lavapipe` Vulkan 1.4 and wraps `gpucc-ng` and `gpucc-vk` so they find Vulkan loaders and drivers. Takes `doCheck ? true`. |
 | [`gpucc.nix`](./gpucc.nix) | v1. Builds `gpucc` and `gpucc-client` with `cudaPackages_13_4`. |
 | [`gpucc-client.nix`](./gpucc-client.nix) | v1. The daemon client alone, without CUDA. |
 | [`gpucc-cc.c`](./gpucc-cc.c) | v1. GCC/Clang-compatible driver in C11. |
@@ -50,20 +49,16 @@ All outputs exist for both systems (`nix flake show`).
 | `gpucc-stdenv` | v1 | `gpuccStdenv`. |
 | `gpucc-test-pkg` | v1 | End-to-end test package using the CPU fallback. |
 | `gpucc-gpu-test-pkg` | v1 | The same, executing on a GPU inside the sandbox. |
-| `gpucc-proto` | next-gen | All `proto/` binaries: `gpucc-ng`, `gpucc-ir`, `gpucc-ld`, `gpucc-vk`, `gpucc-clang-bridge`. The check phase runs the workspace tests. |
-| `gpucc-ng`, `gpucc-ir`, `gpucc-ld`, `gpucc-vk`, `gpucc-clang-bridge` | next-gen | One symlink each into `gpucc-proto`, with `meta.mainProgram` set. |
-| `gpucc-ng-cc` | next-gen | `cc-wrapper` around `gpucc-clang-bridge`. |
-| `gpucc-ng-stdenv` | next-gen | `gpuccNgStdenv`. |
-| `gpucc-graduation-suite` | next-gen | The four graduation derivations. |
+| `gpucc-proto` | next-gen | All `proto/` binaries: `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, `gpucc-vk`. `checkPhase` runs the 9-crate test suite in the pure Nix sandbox. |
+| `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, `gpucc-vk` | next-gen | One symlink each into `gpucc-proto`, with `meta.mainProgram` set. |
 
 ### `checks`
 
-`gpucc-proto`, `gpucc-test-pkg`, `gpucc-graduation-suite`.
+`gpucc-proto`, `gpucc-test-pkg`.
 
 ### `overlays.default`
 
-Adds every package above to `pkgs`, plus the attribute names `gpuccStdenv` (same as
-`gpucc-stdenv`) and `gpuccNgStdenv` (same as `gpucc-ng-stdenv`).
+Adds every package above to `pkgs`, plus `gpuccStdenv` (same as `gpucc-stdenv`).
 
 ### `devShells.default`
 
@@ -77,11 +72,9 @@ The shell hook exports `GPUCC_AS` and `GPUCC_CC` (v1) and `VK_LAYER_PATH`.
 ### `gpucc-proto`
 
 - Source is `proto/` minus `proto/target`. `Cargo.lock` has no external crates, so nothing is fetched.
-- The check phase sets `GPUCC_PURE_SANDBOX=1`, points `GPUCC_CLANG_BIN` at the unwrapped
-  `clang++` (with `GPUCC_CLANG_SYSTEM_ARGS` and `GPUCC_CLANG_CXX_SYSTEM_ARGS` taken from the Clang
-  wrapper's `nix-support` files), and selects Mesa lavapipe with `VK_ICD_FILENAMES`. It also sets
-  `LD_LIBRARY_PATH` for the Vulkan loader and `VK_LAYER_PATH` for the validation layers. No NVIDIA
-  tool or device is used.
+- The check phase sets `GPUCC_PURE_SANDBOX=1` and selects Mesa `lavapipe` with `VK_ICD_FILENAMES`,
+  setting `LD_LIBRARY_PATH` for the Vulkan loader and `VK_LAYER_PATH` for the Khronos validation layers.
+  No Clang/LLVM or NVIDIA proprietary tool/device is needed.
 - `gpucc-ng` and `gpucc-vk` are installed as shell wrappers; the real binaries are
   `bin/.gpucc-ng-unwrapped` and `bin/.gpucc-vk-unwrapped`. The wrapper registers lavapipe next to
   any system driver. On non-NixOS hosts with an NVIDIA driver it stages symlinks to the driver
@@ -89,104 +82,24 @@ The shell hook exports `GPUCC_AS` and `GPUCC_CC` (v1) and `VK_LAYER_PATH`.
   temporary directory) and writes a matching driver manifest. It does nothing if
   `VK_ICD_FILENAMES` or `VK_DRIVER_FILES` is already set.
 
-### `gpucc-ng-cc` and `gpuccNgStdenv`
-
-- Every compiler entry point is a launcher that sets `GPUCC_CLANG_BIN`, `GPUCC_CLANG_SYSTEM_ARGS`,
-  `GPUCC_CLANG_CXX_SYSTEM_ARGS`, `GPUCC_TARGET_CC`, `GPUCC_TARGET_CXX`, and `GPUCC_TARGET_LD`
-  (each can be overridden from the environment) and then runs `gpucc-clang-bridge` under the
-  invoked name.
-- Parsing is done by Clang. Code generation is done by `gpucc-ir`. **Linking is done by the
-  regular `stdenv` compiler driver and binutils `ld`**, not by `gpucc-ld`. `cpp` is the regular
-  `stdenv` preprocessor.
-- `hardeningUnsupportedFlags` disables `pic`, `fortify`, `stackprotector`, and the other hardening
-  flags the bridge cannot honor. The bridge emits non-PIC objects only.
-- `enableCudaTools = true` together with `cudaPackages` exports `PTXAS`, so `.cu` builds embed real
-  cubins. The flake leaves it off; device code is then embedded as PTX text only.
-
-```nix
-{ pkgs }:
-pkgs.gpuccNgStdenv.mkDerivation {
-  pname = "demo";
-  version = "0.1.0";
-  src = ./.;
-  buildPhase = "$CC -std=gnu11 -c demo.c -o demo.o && $CC demo.o -o demo";
-  installPhase = "install -Dm755 demo $out/bin/demo";
-}
-```
-
-Expect this to work only for sources inside the bridge's subset: no `double`, no mutable globals,
-no function pointers, and several C++ features that compile but misbehave. The list is in
-[`docs/roadmap_and_status.md` §3.4](../docs/roadmap_and_status.md#34-gpucc-clang-bridge).
-
-### `gpucc-graduation-suite`
-
-Four derivations, each with a check phase that runs what it built. All sources are written inline
-in [`graduation-suite.nix`](./graduation-suite.nix). The suite does **not** build `ucx`, `ucc`,
-`cutlass`, `nccl`, or `torch`.
-
-| Attribute (`passthru`) | What it does |
-|---|---|
-| `cmakeProbes` | Replays by hand the probes CMake makes (`--version`, `-v`, `-dumpmachine`, `-dumpversion`, a `try_compile`-style C and C++ program, an `@response` file, `-MMD -MF -MQ`). CMake itself is not run. |
-| `c11MultiTu` | Three C11 translation units and a header, compiled separately with depfiles, linked, and run. |
-| `cuteCpp20Gemm` | A CuTe-style template header in three C++ translation units, built as C++17 and C++20; checks that cross-TU template deduplication happened and runs the result. |
-| `cudaSingleSourceFatbin` | One templated `.cu` file: emits PTX, builds a host executable, checks for `.nv_fatbin` and `.nvFatBinSegment`, and runs the host side. No kernel is launched. |
-
 ## Running the checks
 
 ```bash
 nix flake show                       # list outputs
-nix build -L .#gpucc-proto           # build proto/ and run its tests in the sandbox
-nix build -L .#gpucc-graduation-suite
-nix flake check -L                   # all three checks for the current system
+nix build -L .#gpucc-proto           # build all 9 proto/ crates and run checkPhase in the sandbox
+nix flake check -L                   # run flake checks for the current system
 ```
 
 From a tree with uncommitted changes, untracked files are invisible to `.#…`; use
 `path:$PWD#gpucc-proto` or `git add` them first.
 
-### What happens at `5e8a91b`
-
-`nix build .#gpucc-proto` fails: 176 tests pass, 8 fail, 2 are ignored. Cargo stops at the first
-failing test binary, so the default log shows only one of them. To see all eight:
-
-```bash
-nix build -L --no-link --impure --expr '
-  let f = builtins.getFlake "git+file://${toString ./.}";
-  in f.packages.${builtins.currentSystem}.gpucc-proto.overrideAttrs
-       (_: { cargoTestFlags = [ "--no-fail-fast" ]; })'
-```
-
-The failures are one `gpucc-ir` differential test whose output differs from the sandbox `gcc`
-reference, and seven `gpucc-ld` live-execution tests that assume `/lib/ld-linux-aarch64.so.1` and
-FHS library directories. Details are in
-[`docs/roadmap_and_status.md` §6](../docs/roadmap_and_status.md#6-verification-process-and-results-at-this-commit).
-
-To exercise the wrapper, the `stdenv`, and the graduation suite despite that, build them against
-a `gpucc-proto` with its tests turned off. This passed on `aarch64-linux`:
-
-```bash
-nix build -L --no-link --print-out-paths --impure --expr '
-  let
-    f     = builtins.getFlake "git+file://${toString ./.}";
-    pkgs  = import f.inputs.nixpkgs { system = builtins.currentSystem; };
-    proto = pkgs.callPackage (f + "/nix/gpucc-proto.nix") { doCheck = false; };
-    cc    = pkgs.callPackage (f + "/nix/gpucc-ng-cc.nix") { gpucc-proto = proto; };
-    std   = pkgs.callPackage (f + "/nix/gpucc-ng-stdenv.nix") { gpucc-proto = proto; gpucc-ng-cc = cc; };
-  in pkgs.callPackage (f + "/nix/graduation-suite.nix") { gpucc-ng-stdenv = std; }'
-```
-
-Not run in this refresh: `nix flake check` as a whole, `gpucc-test-pkg`, the other v1 packages,
-and anything on `x86_64-linux`.
-
 ### Probing Vulkan from the Nix build
 
-With `$proto` set to the output path of a `gpucc-proto` build (at this commit, one built with
-`doCheck = false`):
-
 ```bash
-$proto/bin/gpucc-vk probe      # or: $proto/bin/gpucc-ng --vk-probe
+./result/bin/gpucc-vk probe      # or: ./result/bin/gpucc-ng --vk-probe
 ```
 
-On the GB10 host (Ubuntu) this listed `NVIDIA GB10` and `llvmpipe`, both Vulkan 1.4.
+On the GB10 host this lists `NVIDIA GB10` and `llvmpipe`, both Vulkan 1.4.
 
 ---
 

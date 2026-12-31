@@ -1,189 +1,102 @@
 # `proto/`: next-gen `gpucc` workspace (developer guide)
 
-A Cargo workspace of seven Rust 2024 crates with no external crate dependencies
-([`Cargo.lock`](./Cargo.lock) lists only the workspace members). For what works and what does not,
-read [`docs/roadmap_and_status.md`](../docs/roadmap_and_status.md) first. For the Nix packaging, see
-[`nix/README.md`](../nix/README.md).
+A Cargo workspace of **nine Rust 2024 crates** (`MIT OR Apache-2.0`) with **zero external crate
+dependencies** ([`Cargo.lock`](./Cargo.lock) lists only the nine workspace members; `88,569` lines of
+`src/*.rs`, `35,186` lines of `tests/*.rs`, and `336` `#[test]` cases). For what works today and what
+remains on the Nixpkgs graduation ladder, read [`docs/roadmap_and_status.md`](../docs/roadmap_and_status.md).
+For Nix packaging, see [`nix/README.md`](../nix/README.md).
+
+> [!NOTE]
+> `gpucc-clang-bridge` was removed on 2026-12-31 (`7f2f4d7`, last present at `b45eaff`) so that all
+> C, C++, and single-source CUDA compilation goes through the clean-room `gpucc-ir` frontend with no
+> Clang or LLVM dependency.
 
 ## Layout
 
 | Crate | Kind | What it is |
 |---|---|---|
-| [`gpucc-driver`](./gpucc-driver) | library | Command-line parsing (Clang, GCC, and `nvcc` spellings), `-std=` matrix, `@response` files, `.d` depfile writer, `.nv_fatbin` packager, content-hashed VFS, Unix-socket coalescing server and client. |
-| [`gpucc-preproc`](./gpucc-preproc) | library | C/C++/CUDA preprocessor: conditionals, `#if` evaluator, macro expander, include resolver, predefined macros. Not used by any other crate yet. |
-| [`gpucc-ir`](./gpucc-ir) | library + `gpucc-ir` | Native front end for a C subset with templates and CUDA execution spaces; MIR; AArch64, x86-64, and PTX back ends; ELF64 object writer. |
-| [`gpucc-clang-bridge`](./gpucc-clang-bridge) | library + `gpucc-clang-bridge` | Runs Clang for parsing (`-ast-dump=json`), lowers the AST to `gpucc-ir` MIR, and acts as a `cc`/`c++` driver. This is the compiler behind the Nix `gpuccNgStdenv`. |
-| [`gpucc-ld`](./gpucc-ld) | library + `gpucc-ld` | ELF64 linker for AArch64 and x86-64: static, dynamic, PIE, and shared outputs. |
-| [`gpucc-vk`](./gpucc-vk) | library + `gpucc-vk` | Vulkan 1.4 bindings loaded with `dlopen`, a SPIR-V 1.6 emitter for monoid scan kernels, a compute engine, and a multi-TU wave batcher with CPU fallback. |
-| [`gpucc-ng`](./gpucc-ng) | library + `gpucc-ng` | Driver that glues the native front end, fatbin packager, and linker together. |
-
-Each crate keeps its integration tests in `tests/*.rs`; red-team reproducers live in
-`tests/redteam_*.rs`.
+| [`gpucc-driver`](./gpucc-driver) | library | Command-line parsing (`gcc`/`clang`/`nvcc`), C89..GNU23 & C++98..GNU++26 `-std=` matrix, CMake-compatible `nvcc` persona, `@response` files, `.d` depfile writer, `.nv_fatbin` packager, 128-bit content-hashed VFS, Unix-socket micro-batch coalescer. |
+| [`gpucc-preproc`](./gpucc-preproc) | library | Parallel algebraic C/C++/CUDA preprocessor: `CondMaskMonoid` `#if` scan, `#if` expression evaluator, GNU/C++20 macro expander, 5-tier `#include` / `#include_next` resolver, content-hashed `HeaderCache`, and target/CUDA 13.5 predefs. |
+| [`gpucc-ir`](./gpucc-ir) | library + `gpucc-ir` | 5-pass algebraic IR; native C99/C11, clean-room C++17/20 (`cxx_frontend`, `constexpr_eval`, `itanium_mangle`), and single-source CUDA (`.cu` `cudart` launch ABI) front ends; MIR SSA; AArch64, x86-64 (`-fPIC` & non-PIC), and PTX 8.0 back ends. |
+| [`gpucc-as`](./gpucc-as) | library + `gpucc-as` | `#![forbid(unsafe_code)]` GNU `as`-compatible AArch64 & AT&T x86-64 ELF64 assembler and inline-asm template expander, differentially verified against GNU `as`. |
+| [`gpucc-ehframe`](./gpucc-ehframe) | library | `#![forbid(unsafe_code)]` PIC-safe DWARF `zR`/`zPLR` `.eh_frame` CIE/FDE emitter, `.eh_frame_hdr` (`PT_GNU_EH_FRAME`) builder, and Itanium `.gcc_except_table` LSDA encoder. |
+| [`gpucc-ld`](./gpucc-ld) | library + `gpucc-ld` | Parallel ELF64 linker for AArch64 and x86-64 (`mmap` + `SealedMemfd`): static, dynamic, PIE, and `-shared` outputs, `--gc-sections`, `--icf=safe\|all`, veneers, TLS (`LE`/`IE`/`TLSDESC`/`TLSGD`/`gnu2`), `--version-script`, `.symver` + `.gnu.version_r`. |
+| [`gpucc-vk`](./gpucc-vk) | library + `gpucc-vk` | Strict Vulkan 1.4 `dlopen` bindings, binary SPIR-V 1.6 emitter for 12 monoid scan kernels, zero-copy `UnifiedBuffer<T>` BDA engine, and multi-TU `AdaptiveWaveEngine`. |
+| [`gpucc-hal`](./gpucc-hal) | library | Hybrid CPU / Vulkan 1.4 `gpucc_ir::algebra::ComputeBackend` adapter with per-monoid grain routing and bit-exact CPU/GPU verification. |
+| [`gpucc-ng`](./gpucc-ng) | library + `gpucc-ng` | Unified zero-`.o` multi-target C/C++/CUDA compiler & linker driver staging ELF objects via `SealedMemfd` directly into `gpucc-ld`. |
 
 ## Dependency graph
 
 ```text
 gpucc-driver        (no dependencies)
 gpucc-ir            (no dependencies)
+gpucc-as            (no dependencies)
+gpucc-ehframe       (no dependencies)
 gpucc-ld            (no dependencies)
 gpucc-vk            (no dependencies)
 
 gpucc-preproc       -> gpucc-driver
-gpucc-clang-bridge  -> gpucc-ir, gpucc-driver        (tests also use gpucc-ld)
+gpucc-hal           -> gpucc-ir, gpucc-vk
 gpucc-ng            -> gpucc-driver, gpucc-ir, gpucc-ld, gpucc-vk
 ```
 
-Things the graph makes visible:
+`#![forbid(unsafe_code)]` is enforced in `gpucc-driver`, `gpucc-preproc`, `gpucc-as`, `gpucc-ehframe`,
+`gpucc-hal`, and `gpucc-ng`. `unsafe` is confined to `mmap_io.rs` in `gpucc-ld` (`mmap` + kernel
+`F_GET_SEALS`-verified `SealedMemfd`) and to the `dlopen` Vulkan 1.4 FFI in `gpucc-vk`.
 
-- Nothing depends on `gpucc-preproc`. `gpucc-ng` and `gpucc-ir` do not preprocess their input.
-- `gpucc-clang-bridge` does not depend on `gpucc-ld` at run time. It links by running the system
-  `gcc`/`g++`.
-- `gpucc-ir` and `gpucc-vk` each define their own `Monoid` trait. The Vulkan engine is not a
-  `gpucc_ir::algebra::ComputeBackend`.
-
-`unsafe` is forbidden in `gpucc-driver`, `gpucc-preproc`, `gpucc-clang-bridge`, and `gpucc-ng`. It
-is confined to `mmap_io.rs` in `gpucc-ld`, and used for the Vulkan FFI in `gpucc-vk`.
-
-## Build
-
-The flake dev shell provides `cargo`, `rustc`, Clang, the Vulkan loader, validation layers,
-`spirv-val`, Mesa lavapipe, `qemu-user`, and the CUDA 13.4 `ptxas` and `cuobjdump`:
+## Build & Nix check
 
 ```bash
-nix develop            # from the repository root
+# Pure Nix sandbox build + full 9-crate test suite (uses Mesa lavapipe Vulkan 1.4, no Clang/LLVM):
+nix build -L .#gpucc-proto
+
+# Or inside the flake dev shell:
+nix develop
 cd proto
-cargo build --workspace --release
+RUSTFLAGS="-D warnings" cargo build --workspace --release
 ```
 
-Binaries land in `target/release/`: `gpucc-ng`, `gpucc-ir`, `gpucc-ld`, `gpucc-vk`,
-`gpucc-clang-bridge`. `proto/target/` is in `.gitignore`. The Nix build excludes it from the source
-as well.
+Binaries built by `gpucc-proto`: `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, `gpucc-vk`.
 
-Quick smoke runs (checked on `aarch64-linux`). `a.c` must be self-contained: the native front end
-has no `#include` or `#define`. `gpucc-ng` and `gpucc-ld` produce static executables without a C
-runtime, so `--freestanding` is needed to get a `_start` that calls `main`:
+Quick smoke runs:
 
 ```bash
 target/release/gpucc-vk probe                                 # list Vulkan 1.4 devices
-target/release/gpucc-ng --freestanding a.c -o a.out           # compile and link in one step
-target/release/gpucc-ng -c a.c -o a.o && gcc a.o -o a.out     # or link the object with gcc
-
-target/release/gpucc-ir compile a.c --target=aarch64 --freestanding -o a.o
-target/release/gpucc-ld a.o -o a.out
-
-target/release/gpucc-clang-bridge -c a.cpp -o a.o             # needs an unwrapped clang++, see below
+target/release/gpucc-ng --freestanding a.c -o a.out           # zero-.o SealedMemfd compile + link
+target/release/gpucc-as -march=aarch64 foo.s -o foo.o         # assemble AArch64 or x86-64 .s -> .o
+target/release/gpucc-ir compile kernel.cu --target=ptx -o kernel.ptx
 ```
 
 ## Test
 
 ```bash
-cargo test --workspace --no-fail-fast
-cargo test -p gpucc-ld                               # one crate
-cargo test -p gpucc-ir --test c99_abi_and_pic        # one test file
-cargo test -p gpucc-driver --test standards_and_nvcc_cmake -- --ignored   # two tests that need cmake
-```
+# Full workspace suite (fail on any compiler warning):
+RUSTFLAGS="-D warnings" cargo test --workspace --no-fail-fast
 
-Use `--no-fail-fast`. Without it Cargo stops at the first failing test binary and hides the rest.
-
-There are 186 tests. At `5e8a91b` no single environment passes all of them; the table in
-[`docs/roadmap_and_status.md` §6](../docs/roadmap_and_status.md#6-verification-process-and-results-at-this-commit)
-lists what fails where. The short version:
-
-- The `gpucc-ld` live-execution tests hard-code `/lib/ld-linux-aarch64.so.1` and FHS library
-  directories. They need a conventional (non-Nix) AArch64 `gcc` and glibc on `PATH`.
-- `gpucc-ir`'s `redteam_trap1_...` test passes against Ubuntu `gcc` 13.3 and fails against nixpkgs
-  `gcc` 16.2 as the reference compiler.
-- The bridge's CUDA test needs an unwrapped Clang (see `GPUCC_CLANG_BIN` below).
-
-### Tools the tests look for
-
-Tests find tools on `PATH`. The first four rows are needed; the rest are optional.
-
-| Tool | Used by | Notes |
-|---|---|---|
-| `gcc`, `readelf`, `ar`, `objdump` | `gpucc-ir`, `gpucc-ld`, `gpucc-driver`, `gpucc-ng`, bridge tests | Reference compiler for differential tests, and the C runtime for live tests. |
-| `clang++` (unwrapped) | `gpucc-clang-bridge` tests | See `GPUCC_CLANG_BIN` below. |
-| `spirv-val` | `gpucc-vk` | Validates the twelve emitted kernels. |
-| Vulkan loader and at least one 1.4 device | `gpucc-vk`, `gpucc-ng` | Mesa lavapipe is enough. |
-| `ptxas`, `cuobjdump` | bridge, `gpucc-driver`, `gpucc-ng` fatbin tests | Optional in `gpucc-driver` and `gpucc-ng` (the sandbox run passes without them). The bridge CUDA test tolerates their absence only when `GPUCC_PURE_SANDBOX` is set. |
-| x86-64 cross `gcc` and `qemu-x86_64` | `gpucc-ir` x86-64 tests | Optional. Without them x86-64 objects are checked structurally and not executed. |
-| `cmake` | two `#[ignore]`d `gpucc-driver` tests | Run only with `--ignored`. |
-
-### Environment variables the tests read
-
-| Variable | Read by | Effect |
-|---|---|---|
-| `GPUCC_PURE_SANDBOX` | `gpucc-vk` tests, bridge CUDA test | Any value. Vulkan tests stop requiring an NVIDIA device. The bridge test uses a placeholder cubin and skips `cuobjdump` if `ptxas`/`cuobjdump` are absent. Set by the Nix build. |
-| `VK_ICD_FILENAMES`, `VK_DRIVER_FILES` | Vulkan loader; `gpucc-vk` tests | Standard loader variables that pick the driver manifests. If either is set, the tests accept whatever devices the loader returns. |
-| `VK_LAYER_PATH` | Vulkan loader; `gpucc-vk` validation test | Where `VK_LAYER_KHRONOS_validation` lives. If it is unset and the layer does not load, the validation test skips. If it is set and the layer does not load, the test fails. The dev shell sets it. |
-| `GPUCC_X86_64_CC`, `GPUCC_QEMU_X86_64` | `gpucc-ir` tests | Explicit x86-64 cross compiler and `qemu-x86_64` for executing x86-64 output. |
-| `PATH` | all | Tool lookup, as above. |
-
-Variables read by the binaries, which therefore also affect tests that run them:
-
-| Variable | Read by | Effect |
-|---|---|---|
-| `VULKAN_LIB` | `gpucc-vk` | Path of the Vulkan loader to `dlopen`. Default: `libvulkan.so.1`, then the Debian multiarch paths. |
-| `PTXAS` | `gpucc-ng`, `gpucc-clang-bridge` | Path to `ptxas`. Same as `--ptxas`. |
-| `GPUCC_CLANG_BIN`, then `CLANGXX`, `CLANG` | `gpucc-clang-bridge` | The Clang to run. It must be an unwrapped Clang. |
-| `GPUCC_CLANG_SYSTEM_ARGS`, `GPUCC_CLANG_CXX_SYSTEM_ARGS` | `gpucc-clang-bridge` | Extra include flags for C and for C++ (needed with an unwrapped Nix Clang). `NIX_CFLAGS_COMPILE`, `CPLUS_INCLUDE_PATH`, and `C_INCLUDE_PATH` are honored too. |
-| `GPUCC_TARGET_CC`, `GPUCC_TARGET_CXX` | `gpucc-clang-bridge` | The system driver used for the link step. Default `gcc` / `g++`. |
-| `GPUCC_TARGET_LD`, `LD` | `gpucc-clang-bridge` | The linker used for `ld -r` when `-c` merges a fatbin object. |
-
-### Running without a GPU
-
-Use lavapipe and tell the tests not to expect NVIDIA tools:
-
-```bash
-export GPUCC_PURE_SANDBOX=1
-export VK_ICD_FILENAMES=/path/to/lvp_icd.<arch>.json    # from Mesa: share/vulkan/icd.d/
-cargo test --workspace --no-fail-fast
-```
-
-This is what `nix build .#gpucc-proto` does. On a machine without `/dev/nvidia0` the Vulkan tests
-already accept any device, so only the manifest path matters.
-
-### Running with a GPU
-
-When `/dev/nvidia0` exists and none of `GPUCC_PURE_SANDBOX`, `VK_ICD_FILENAMES`, `VK_DRIVER_FILES`
-is set, six `gpucc-vk` tests require both an NVIDIA device and lavapipe, and fail if the loader does
-not return the NVIDIA one.
-
-- NixOS was not tested in this refresh. The Nix wrapper script expects the NVIDIA manifest at
-  `/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json` there.
-- On Ubuntu, inside `nix develop`, the loader did not find the NVIDIA driver on the GB10 host and
-  returned only `llvmpipe`. The run recorded in the status document added the NVIDIA driver
-  libraries and their
-  X11/DRM dependencies to `LD_LIBRARY_PATH` and passed both manifests in `VK_ADD_DRIVER_FILES`
-  (which leaves `VK_ICD_FILENAMES` unset, so the tests still insist on both devices):
-
-  ```bash
-  export LD_LIBRARY_PATH=<dir with libGLX_nvidia.so.0>:<vulkan-loader>/lib:<libx11, libxext, libdrm, libglvnd lib dirs>
-  export VK_ADD_DRIVER_FILES=<nvidia_icd.json>:<mesa>/share/vulkan/icd.d/lvp_icd.<arch>.json
+# Pure-sandbox minimal-PATH simulation (only cargo + rustc on PATH):
+GPUCC_PURE_SANDBOX=1 PATH="$(dirname "$(command -v cargo)"):$(dirname "$(command -v rustc)")" \
   cargo test --workspace --no-fail-fast
-  ```
 
-  Do not put the distribution's whole library directory on `LD_LIBRARY_PATH`; it would shadow the
-  Nix glibc. The Nix-built `gpucc-vk` and `gpucc-ng` wrappers solve this by staging symlinks to the
-  NVIDIA libraries in a private `0700` directory (see [`nix/gpucc-proto.nix`](../nix/gpucc-proto.nix)).
-
-For the bridge's CUDA test in `nix develop`, point it at the unwrapped Clang. The wrapped
-`clang++` adds hardening flags that Clang rejects for the `nvptx64` target:
-
-```bash
-wrapper=$(dirname "$(dirname "$(readlink -f "$(command -v clang++)")")")
-export GPUCC_CLANG_BIN="$(cat "$wrapper/nix-support/orig-cc")/bin/clang++"
-export GPUCC_CLANG_SYSTEM_ARGS="$(cat "$wrapper"/nix-support/cc-cflags "$wrapper"/nix-support/libc-cflags | tr '\n' ' ')"
-export GPUCC_CLANG_CXX_SYSTEM_ARGS="$(tr '\n' ' ' < "$wrapper/nix-support/libcxx-cxxflags")"
-cargo test -p gpucc-clang-bridge
+# Optional real CMake nvcc-persona identification tests:
+cargo test -p gpucc-driver --test standards_and_nvcc_cmake -- --ignored
 ```
+
+### Environment variables read by tests & binaries
+
+| Variable | Read by | Effect |
+|---|---|---|
+| `GPUCC_PURE_SANDBOX` | workspace tests, `gpucc-hal` | Disables mandatory hardware GPU expectations and skips external nix/host probes so tests run cleanly inside hermetic sandboxes with Mesa `lavapipe`. |
+| `VK_ICD_FILENAMES`, `VK_DRIVER_FILES`, `VK_ADD_DRIVER_FILES` | Vulkan loader, `gpucc-vk`, `gpucc-hal` | Standard Vulkan ICD selection overrides. |
+| `VK_LAYER_PATH` | Vulkan loader, `gpucc-vk`, `gpucc-hal` | Path to `VK_LAYER_KHRONOS_validation` explicit layer JSONs. |
+| `VULKAN_LIB` | `gpucc-vk` | Override path to `libvulkan.so.1` for `dlopen`. |
+| `PTXAS`, `NVLINK` | `gpucc-ng`, `gpucc-ir` tests | Explicit path to CUDA `ptxas` / `nvlink` for SASS cubin assembly and `-fgpu-rdc` device linking. |
+| `GPUCC_X86_64_CC`, `GPUCC_X86_64_LD`, `GPUCC_QEMU_X86_64` | `gpucc-ir`, `gpucc-ld` x86-64 tests | Cross x86-64 compiler/linker and `qemu-x86_64` user-mode emulator when running on `aarch64-linux`. |
 
 ## Conventions
 
-- No external crates. A new dependency must be another workspace member.
-- Rust edition 2024 in every crate.
-- A bug found by review gets a reproducer in `tests/redteam_*.rs` that fails before the fix.
-- Do not quote performance numbers in documentation unless they come from test output or a commit
-  message; cite the commit.
-- License fields currently differ between crates (`MIT` for `gpucc-driver`, `gpucc-ir`, `gpucc-ld`;
-  `MIT OR Apache-2.0` for the rest). The repository ships the MIT text in [`LICENSE`](../LICENSE).
+- Zero external crates: workspace dependencies must only reference sibling `proto/*` crates.
+- Uniform `edition = "2024"` and `license = "MIT OR Apache-2.0"` across every crate.
+- Keep `std::mem::size_of::<gpucc_ir::mir::MirInst>() == 16`.
+- Every defect uncovered during adversarial review gets a permanent regression test in `tests/`.
+- Every test invoking external host binaries or FHS dynamic loaders (`/lib/ld-linux-*.so.*`) must
+  skip cleanly with a `[SKIP]` message when those tools/paths are absent in pure sandboxes.

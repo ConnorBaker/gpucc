@@ -3,6 +3,6 @@ name = "gpucc-ehframe"
 version = "0.1.0"
 edition = "2024"
 description = "Clean-room .eh_frame CFI emitter, .eh_frame_hdr index builder and Itanium LSDA encoder for gpucc (EM_AARCH64 & EM_X86_64)"
-license = "MIT"
+license = "MIT OR Apache-2.0"
 
 [dependencies]
