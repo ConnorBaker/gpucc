@@ -9,13 +9,12 @@ This directory packages two generations of the compiler as one flake for `x86_64
 - **Next-gen** ([`../proto`](../proto)): the nine-crate zero-dependency Rust 2024 workspace
   (`gpucc-proto`, exposing `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, and `gpucc-vk`).
 
-Status of the next-gen outputs (checked 2026-12-31 on `aarch64-linux`):
-`nix build .#gpucc-proto` **builds and passes `checkPhase` (`doCheck = true`) in the pure Nix sandbox**
-with `allowUnfree = false` and zero LLVM/Clang dependency. On 2026-12-31 (`7f2f4d7`, after `b45eaff`),
-`gpucc-clang-bridge` and its Clang-backed wrappers (`nix/{gpucc-ng-cc,gpucc-ng-stdenv,graduation-suite}.nix`)
-were removed in favor of investing exclusively in the clean-room `gpucc-ir` C/C++/CUDA pipeline; a 100%
-native `gpuccNgStdenv` returns once `gpucc-ng` drives `gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`
-end to end. Full details are in [`docs/roadmap_and_status.md`](../docs/roadmap_and_status.md).
+Status of the next-gen outputs (checked 2026-12-31 on `aarch64-linux`, commit `c25eb00`):
+Both `nix build .#gpucc-proto` and `nix build .#gpucc-graduation-suite` **build and pass `checkPhase`
+(`doCheck = true`) in the pure Nix sandbox** with `allowUnfree = false` and **zero LLVM/Clang
+dependency**. `gpucc-clang-bridge` was removed at `7f2f4d7`, and `gpuccNgStdenv` (`nix/gpucc-ng-stdenv.nix`
++ `nix/gpucc-ng-cc.nix`) is now **100% native**, driving `gpucc-preproc` + `gpucc-ir` + `gpucc-as` +
+`gpucc-ld` in-process through `gpucc-ng`! Full details are in [`docs/roadmap_and_status.md`](../docs/roadmap_and_status.md).
 
 The v1 sections of this file (from "v1 quickstart" down) were not re-verified in this refresh.
 Timings and sizes quoted there were not re-measured.
@@ -26,6 +25,10 @@ Timings and sizes quoted there were not re-measured.
 |---|---|
 | [`../flake.nix`](../flake.nix) | Flake entry point: `packages`, `checks`, `overlays.default`, `devShells.default`. |
 | [`gpucc-proto.nix`](./gpucc-proto.nix) | Next-gen. `buildRustPackage` over `proto/` (all nine crates, zero external crates or LLVM/Clang needed). Runs `cargo test` in the pure sandbox against Mesa `lavapipe` Vulkan 1.4 and wraps `gpucc-ng` and `gpucc-vk` so they find Vulkan loaders and drivers. Takes `doCheck ? true`. |
+| [`gpucc-ng-cc.nix`](./gpucc-ng-cc.nix) | Next-gen. 100% native Clang-free `wrapCCWith`-compatible compiler & linker wrapper exposing `cc`, `gcc`, `c++`, `g++`, and `nvcc` personas backed by `gpucc-ng` (`gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`). |
+| [`gpucc-ng-stdenv.nix`](./gpucc-ng-stdenv.nix) | Next-gen. Drop-in `gpuccNgStdenv` (`gpucc-ng-stdenv`) built with `overrideCC pkgs.stdenv gpucc-ng-cc`. |
+| [`graduation-suite.nix`](./graduation-suite.nix) | Next-gen. Multi-derivation pure-sandbox verification suite built with `gpuccNgStdenv` (hosted C11 `-shared` DSO + `--version-script` + `.S` asm, CMake/driver probes, clean-room C++17, and single-source CUDA `.nv_fatbin`). |
+| [`graduation-real.nix`](./graduation-real.nix) | Next-gen. Direct `gpuccNgStdenv` overrides (`graduation-real-{zlib,lz4,bzip2}`) and non-failing per-TU shadow compiler censuses (`graduation-real-census-{zlib,lz4}`) against unmodified Nixpkgs packages. |
 | [`gpucc.nix`](./gpucc.nix) | v1. Builds `gpucc` and `gpucc-client` with `cudaPackages_13_4`. |
 | [`gpucc-client.nix`](./gpucc-client.nix) | v1. The daemon client alone, without CUDA. |
 | [`gpucc-cc.c`](./gpucc-cc.c) | v1. GCC/Clang-compatible driver in C11. |
@@ -51,10 +54,14 @@ All outputs exist for both systems (`nix flake show`).
 | `gpucc-gpu-test-pkg` | v1 | The same, executing on a GPU inside the sandbox. |
 | `gpucc-proto` | next-gen | All `proto/` binaries: `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, `gpucc-vk`. `checkPhase` runs the 9-crate test suite in the pure Nix sandbox. |
 | `gpucc-ng`, `gpucc-ir`, `gpucc-as`, `gpucc-ld`, `gpucc-vk` | next-gen | One symlink each into `gpucc-proto`, with `meta.mainProgram` set. |
+| `gpucc-ng-cc`, `gpucc-ng-cc-unwrapped` | next-gen | 100% native Clang-free `cc`/`gcc`/`c++`/`g++`/`nvcc` compiler & linker wrapper around `gpucc-ng`. |
+| `gpuccNgStdenv`, `gpucc-ng-stdenv` | next-gen | Native `stdenv` powered by `gpucc-ng-cc`. |
+| `gpucc-graduation-suite` | next-gen | Pure-sandbox C11 / `.S` / CMake / C++17 / CUDA fatbin derivation suite built with `gpuccNgStdenv`. |
+| `graduation-real-{zlib,lz4,bzip2}`, `graduation-real-census-{zlib,lz4}` | next-gen | Direct builds and shadow censuses of unmodified Nixpkgs C packages under `gpuccNgStdenv`. |
 
 ### `checks`
 
-`gpucc-proto`, `gpucc-test-pkg`.
+`gpucc-proto`, `gpucc-graduation-suite`, `gpucc-test-pkg`.
 
 ### `overlays.default`
 
