@@ -59,6 +59,11 @@ fn modify(arch: Arch, modifier: Option<char>, text: &str) -> Result<String, Stri
             match (number, lower.as_str()) {
                 (Some(n), _) => Ok(format!("{m}{n}")),
                 (None, "xzr" | "wzr") => Ok(format!("{m}zr")),
+                (None, "sp" | "wsp") => Ok(if m == 'w' { "wsp".to_string() } else { "sp".to_string() }),
+                (None, "fp") => Ok(format!("{m}29")),
+                (None, "lr") => Ok(format!("{m}30")),
+                (None, "ip0") => Ok(format!("{m}16")),
+                (None, "ip1") => Ok(format!("{m}17")),
                 _ => Err(format!("modifier `%{m}` needs a general-purpose register, got `{text}`")),
             }
         }

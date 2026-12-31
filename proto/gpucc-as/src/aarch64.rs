@@ -399,14 +399,18 @@ const SYSREGS: &[(&str, u32, u32, u32, u32, u32)] = &[
     ("pmuserenr_el0", 3, 3, 9, 14, 0),
 ];
 
-/// `:spec:` relocation operators usable on ADD immediates: `(name, rtype, lsl12)`.
-const ADD_SPECS: &[(&str, u32, u32)] = &[
-    ("lo12", 277, 0),
-    ("tlsgd_lo12", 514, 0),
-    ("tprel_hi12", 549, 1),
-    ("tprel_lo12", 550, 0),
-    ("tprel_lo12_nc", 551, 0),
-    ("tlsdesc_lo12", 564, 0),
+/// `:spec:` relocation operators usable on ADD immediates: `(name, rtype, default_lsl12, allow_lsl12)`.
+const ADD_SPECS: &[(&str, u32, u32, bool)] = &[
+    ("lo12", 277, 0, false),
+    ("tlsgd_lo12", 514, 0, false),
+    ("tlsldm_lo12_nc", 519, 0, false),
+    ("dtprel_hi12", 528, 0, true),
+    ("dtprel_lo12", 529, 0, false),
+    ("dtprel_lo12_nc", 530, 0, false),
+    ("tprel_hi12", 549, 1, true),
+    ("tprel_lo12", 550, 0, false),
+    ("tprel_lo12_nc", 551, 0, false),
+    ("tlsdesc_lo12", 564, 0, false),
 ];
 
 /// `:spec:` relocation operators usable on ADRP.
@@ -415,11 +419,12 @@ const ADRP_SPECS: &[(&str, u32)] = &[
     ("pg_hi21_nc", 276),
     ("got", 311),
     ("tlsgd", 513),
+    ("tlsldm", 518),
     ("gottprel", 541),
     ("tlsdesc", 562),
 ];
 
-/// `:spec:` relocation operators usable on MOVZ/MOVK: `(name, rtype, hw)`.
+/// `:spec:` relocation operators usable on MOVZ/MOVN/MOVK: `(name, rtype, hw)`.
 const MOVW_SPECS: &[(&str, u32, u32)] = &[
     ("abs_g0", 263, 0),
     ("abs_g0_nc", 264, 0),
@@ -431,6 +436,13 @@ const MOVW_SPECS: &[(&str, u32, u32)] = &[
     ("abs_g0_s", 270, 0),
     ("abs_g1_s", 271, 1),
     ("abs_g2_s", 272, 2),
+    ("dtprel_g2", 523, 2),
+    ("dtprel_g1", 524, 1),
+    ("dtprel_g1_nc", 525, 1),
+    ("dtprel_g0", 526, 0),
+    ("dtprel_g0_nc", 527, 0),
+    ("gottprel_g1", 539, 1),
+    ("gottprel_g0_nc", 540, 0),
     ("tprel_g2", 544, 2),
     ("tprel_g1", 545, 1),
     ("tprel_g1_nc", 546, 1),
@@ -775,18 +787,21 @@ fn arith(a: &mut A, mut op: u32, s: u32, rd: Reg, rn: Reg, form: ArithForm) -> R
     let base = (sf << 31) | (s << 29) | 0x1100_0000 | (rn.sp()? << 5) | rd_sp()?;
     a.hash();
     if let Some(spec) = a.spec()? {
-        let Some(&(_, rtype, sh)) = ADD_SPECS.iter().find(|e| e.0 == spec) else {
+        let Some(&(_, rtype, mut sh, allow_sh12)) = ADD_SPECS.iter().find(|e| e.0 == spec) else {
             return Err(format!("relocation operator `:{spec}:` is not valid here"));
         };
         if op != 0 || s != 0 {
             return Err(format!("`:{spec}:` is only valid on `add`"));
         }
         let e = a.label()?;
-        // An explicit `, lsl #12` may restate the shift the operator implies.
         if a.p.eat(",") {
             let id = a.p.ident()?;
-            if !id.eq_ignore_ascii_case("lsl") || a.imm()? != 12 * sh as i64 {
+            let amt = a.imm()?;
+            if !id.eq_ignore_ascii_case("lsl") || !matches!(amt, 0 | 12) || (amt == 12 && !allow_sh12) {
                 return Err(format!("shift does not match relocation operator `:{spec}:`"));
+            }
+            if amt == 12 {
+                sh = 1;
             }
         }
         return Ok(Insn {
@@ -849,13 +864,16 @@ fn logic(a: &mut A, opc: u32, inv: u32, sf: u32, rd: Reg, rn: u32, tst: bool) ->
         return Err("this instruction does not take an immediate operand".to_string());
     }
     let mut v = a.imm()?;
+    if sf == 0 {
+        let lo = if inv == 1 { -0xffff_ffff } else { -0x8000_0000 };
+        if !(lo..=0xffff_ffff).contains(&v) {
+            return Err("immediate out of range for a 32-bit logical operation".to_string());
+        }
+    }
     if inv == 1 {
         v = !v;
     }
     if sf == 0 {
-        if !(-0x8000_0000..=0xffff_ffff).contains(&v) && inv == 0 {
-            return Err("immediate out of range for a 32-bit logical operation".to_string());
-        }
         v &= 0xffff_ffff;
     }
     let bits = bitmask(v as u64, sf == 1)
@@ -1081,7 +1099,11 @@ fn ldst(m: &str, a: &mut A) -> R<Insn> {
                 ("lo12", 3) => 286,
                 ("lo12", 4) => 299,
                 ("got_lo12", 3) => 312,
+                ("dtprel_lo12", 0..=3) => 531 + 2 * scale,
+                ("dtprel_lo12_nc", 0..=3) => 532 + 2 * scale,
                 ("gottprel_lo12", 3) => 542,
+                ("tprel_lo12", 0..=3) => 552 + 2 * scale,
+                ("tprel_lo12_nc", 0..=3) => 553 + 2 * scale,
                 ("tlsdesc_lo12", 3) => 563,
                 _ => return Err(format!("relocation operator `:{spec}:` is not valid here")),
             };
@@ -1572,6 +1594,15 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             a.comma()?;
             let c = a.cond()?;
             w((rn.sf() << 31) | base | op2 | (c << 12) | (rn.zr()? << 5) | nzcv)
+        }
+        "bfc" => {
+            let rd = a.reg_c()?;
+            let sf = rd.sf();
+            let size: u32 = if sf == 1 { 64 } else { 32 };
+            let lsb = a.imm_in(0, size as i64 - 1, "bit position")?;
+            a.comma()?;
+            let width = a.imm_in(1, (size - lsb) as i64, "field width")?;
+            bitfield(0x3300_0000, sf, (size - lsb) % size, width - 1, 31, rd.zr()?)
         }
         "ubfm" | "sbfm" | "bfm" | "ubfx" | "sbfx" | "bfxil" | "ubfiz" | "sbfiz" | "bfi" => {
             let rd = a.reg_c()?;

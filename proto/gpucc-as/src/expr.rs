@@ -31,6 +31,29 @@ impl Expr {
             _ => None,
         }
     }
+
+    /// Attach a `@SPEC` relocation operator to the single symbol in a parenthesized expression.
+    fn set_spec(&mut self, spec: String) -> R<()> {
+        fn find(e: &mut Expr) -> Result<Option<&mut Option<String>>, ()> {
+            match e {
+                Expr::Num(_) => Ok(None),
+                Expr::Sym(_, s) => Ok(Some(s)),
+                Expr::Un(_, a) => find(a),
+                Expr::Bin(_, a, b) => match (find(a)?, find(b)?) {
+                    (Some(_), Some(_)) => Err(()),
+                    (Some(s), None) | (None, Some(s)) => Ok(Some(s)),
+                    (None, None) => Ok(None),
+                },
+            }
+        }
+        match find(self) {
+            Ok(Some(slot @ None)) => {
+                *slot = Some(spec);
+                Ok(())
+            }
+            _ => Err(format!("relocation specifier `@{spec}` requires a single symbol")),
+        }
+    }
 }
 
 /// Symbol state snapshot used by encoders that need GNU-as "as of this statement" semantics.
@@ -139,7 +162,11 @@ impl<'a> P<'a> {
             "+" | "-" => 4,
             "&" | "^" | "|" => 6,
             "*" | "/" | "<<" | ">>" => 7,
-            "%" if !self.x86 => 7,
+            "%" if !self.x86
+                || !matches!(self.peek_at(1), Some(Tok::Ident(s)) if crate::x86_64::is_reg(s)) =>
+            {
+                7
+            }
             _ => return None,
         };
         Some((p, rank))
@@ -221,8 +248,15 @@ impl<'a> P<'a> {
             }
             Tok::P("(") => {
                 self.i += 1;
-                let e = self.expr(cx)?;
+                let mut e = self.expr(cx)?;
                 self.expect(")")?;
+                if self.x86
+                    && self.is_p("@")
+                    && let Some(Tok::Ident(spec)) = self.peek_at(1)
+                {
+                    self.i += 2;
+                    e.set_spec(spec.to_ascii_uppercase())?;
+                }
                 Ok(e)
             }
             _ => Err(format!("expected expression{}", self.near())),

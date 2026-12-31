@@ -153,19 +153,18 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
             syms.push(conv(s));
         }
     }
-    // Group signatures that name no existing symbol become local symbols of the first member.
+    // Group signatures that name no existing symbol become local symbols of the `.group` section.
     let mut group_sym = Vec::with_capacity(groups.len());
-    for g in &groups {
+    for (gi, g) in groups.iter().enumerate() {
         match m.symbols.iter().position(|s| s.name == *g) {
             Some(i) => group_sym.push(Err(i)),
             None => {
-                let first = m.sections.iter().position(|s| s.group.as_deref() == Some(g)).unwrap_or(0);
                 group_sym.push(Ok(syms.len() as u32));
                 syms.push(Sym {
                     name: (*g).to_string(),
                     info: 0,
                     other: 0,
-                    shndx: shndx[first] as u16,
+                    shndx: (1 + gi) as u16,
                     value: 0,
                     size: 0,
                 });

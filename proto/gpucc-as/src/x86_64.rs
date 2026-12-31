@@ -85,6 +85,10 @@ fn parse_reg(name: &str) -> Option<Reg> {
     None
 }
 
+pub(crate) fn is_reg(name: &str) -> bool {
+    parse_reg(name).is_some()
+}
+
 #[derive(Clone, Debug)]
 struct Mem {
     seg: Option<u8>,
@@ -126,15 +130,21 @@ fn parse_mem(p: &mut P, cx: &mut dyn Ctx, seg: Option<u8>) -> R<Mem> {
             m.base = Some(parse_reg_tok(p)?);
         }
         if p.eat(",") {
+            let check_scale = |s: i64| -> R<u8> {
+                if !matches!(s, 1 | 2 | 4 | 8) {
+                    Err(format!("scale factor must be 1, 2, 4 or 8, not {s}"))
+                } else {
+                    Ok(s as u8)
+                }
+            };
             if p.eat("%") {
                 m.index = Some(parse_reg_tok(p)?);
-            }
-            if p.eat(",") && !p.is_p(")") {
-                let s = p.const_expr(cx)?;
-                if !matches!(s, 1 | 2 | 4 | 8) {
-                    return Err(format!("scale factor must be 1, 2, 4 or 8, not {s}"));
+                if p.eat(",") && !p.is_p(")") {
+                    m.scale = check_scale(p.const_expr(cx)?)?;
                 }
-                m.scale = s as u8;
+            } else {
+                // Base-less / index-less SIB scale form: `disp(,1)` or `(%rax,1)`.
+                m.scale = check_scale(p.const_expr(cx)?)?;
             }
         }
         p.expect(")")?;
@@ -266,6 +276,8 @@ const TABLE: &[(&str, K)] = &[
     ("test", K::Test),
     ("mov", K::Mov),
     ("movabs", K::Movabs),
+    ("movzb", K::MovX(0xb6, 1, 0)),
+    ("movzw", K::MovX(0xb6, 2, 0)),
     ("movzbw", K::MovX(0xb6, 1, 2)),
     ("movzbl", K::MovX(0xb6, 1, 4)),
     ("movzbq", K::MovX(0xb6, 1, 8)),
@@ -441,7 +453,8 @@ fn resolve(m: &str) -> Option<(K, Option<u8>)> {
     };
     let k = exact(&m[..m.len() - 1])?;
     let ok = match k {
-        K::Fixed(_) | K::Prefix(_) | K::Jcc(_) | K::Setcc(_) | K::Short(_) | K::MemOnly(..) | K::Int => false,
+        K::Fixed(_) | K::Prefix(_) | K::Jcc(_) | K::Short(_) | K::MemOnly(..) | K::Int => false,
+        K::Setcc(_) => size == 1,
         K::MovX(_, s, d) => s == 0 && d == 0,
         K::Movslq => false,
         _ => true,
@@ -616,11 +629,15 @@ impl Enc {
         {
             self.rex |= REX_X;
         }
-        let scale = match m.scale {
-            1 => 0u8,
-            2 => 1,
-            4 => 2,
-            _ => 3,
+        let scale = if m.index.is_none() {
+            0u8
+        } else {
+            match m.scale {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                _ => 3,
+            }
         };
         let Some(base) = &m.base else {
             // No base: SIB with base=101 and a mandatory disp32.
@@ -719,13 +736,13 @@ impl Enc {
         let tail_start = out.len();
         out.extend_from_slice(&self.tail);
         let total = out.len() as i64;
-        // "mov mem, reg", "test reg, mem", "binop mem, reg" and indirect call/jmp may be
-        // relaxed by the linker: GNU as marks them with (REX_)GOTPCRELX.
+        // "mov mem, reg", "test reg, mem", "binop mem, reg", indirect call/jmp and pushq
+        // may be relaxed by the linker: GNU as marks them with (REX_)GOTPCRELX.
         let relaxable = !self.data16
             && self.op.len() == 1
             && (matches!(self.op[0], 0x8b | 0x85)
                 || self.op[0] & !0x38 == 0x03
-                || (self.op[0] == 0xff && matches!(self.modrm_reg, 2 | 4)));
+                || (self.op[0] == 0xff && matches!(self.modrm_reg, 2 | 4 | 6)));
         for f in &mut self.fix {
             f.off += tail_start;
             let adj = f.off as i64 - total;
@@ -827,6 +844,15 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
     }
     let cxr: &dyn Ctx = cx;
     let konst = |x: &Expr| if x.spec().is_some() { None } else { cxr.const_eval(x) };
+
+    // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
+    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
+    // operands they are the string move instructions in `TABLE`.
+    let k = match (m, n, e.rep) {
+        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
+        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
+        _ => k,
+    };
 
     match k {
         K::Prefix(_) => unreachable!("prefixes are consumed above"),
@@ -1205,7 +1231,16 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
                 return Err(format!("`{m}` only supports the `q` suffix"));
             }
             if let Some(target) = direct_target(&ops[0]) {
-                match k {
+                // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
+    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
+    // operands they are the string move instructions in `TABLE`.
+    let k = match (m, n, e.rep) {
+        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
+        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
+        _ => k,
+    };
+
+    match k {
                     K::Call => {
                         // PLT32 marks calls to symbols that may be preempted or are not
                         // yet known to be local, as GNU as decides while assembling.
@@ -1285,7 +1320,16 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
             let size = size_of(sfx, &[&ops[1].o, src])?;
             not_byte(size, m)?;
             e.opsize(size, false);
-            match k {
+            // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
+    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
+    // operands they are the string move instructions in `TABLE`.
+    let k = match (m, n, e.rep) {
+        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
+        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
+        _ => k,
+    };
+
+    match k {
                 K::Cmov(c) => e.op.extend_from_slice(&[0x0f, 0x40 + c]),
                 K::RmReg(op2, pfx) => {
                     if let Some(pf) = pfx {

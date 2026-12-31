@@ -186,13 +186,14 @@ struct Lin {
 struct Asm {
     arch: Arch,
     secs: Vec<Sec>,
-    sec_idx: HashMap<String, usize>,
+    sec_idx: HashMap<(String, Option<String>), usize>,
     cur: usize,
     prev: usize,
     stack: Vec<(usize, usize)>,
     syms: Vec<Sym>,
     sym_idx: HashMap<String, usize>,
     locals: HashMap<u32, u32>,
+    fwd_locals: Vec<(String, u32, usize)>,
     ndot: usize,
     fixups: Vec<Placed>,
     /// `.lcomm` / local `.comm` allocations. GNU as places them in a `.bss` subsection
@@ -338,7 +339,11 @@ impl Ctx for Asm {
     fn local_ref(&mut self, n: u32, fwd: bool) -> R<String> {
         let count = self.locals.get(&n).copied().unwrap_or(0);
         if fwd {
-            Ok(format!(".L{n}\u{2}{}", count + 1))
+            let name = format!(".L{n}\u{2}{}", count + 1);
+            if !self.fwd_locals.iter().any(|(s, _, l)| s == &name && *l == self.line) {
+                self.fwd_locals.push((name.clone(), n, self.line));
+            }
+            Ok(name)
         } else if count == 0 {
             Err(format!("backward reference to undefined local label `{n}`"))
         } else {
@@ -392,6 +397,7 @@ impl Asm {
             syms: Vec::new(),
             sym_idx: HashMap::new(),
             locals: HashMap::new(),
+            fwd_locals: Vec::new(),
             ndot: 0,
             fixups: Vec::new(),
             lcomm: Vec::new(),
@@ -446,7 +452,8 @@ impl Asm {
     // ----- sections -------------------------------------------------------------------
 
     fn section(&mut self, name: &str, ty: u32, flags: u64, entsize: u64, group: Option<String>) -> usize {
-        if let Some(&i) = self.sec_idx.get(name) {
+        let key = (name.to_string(), group.clone());
+        if let Some(&i) = self.sec_idx.get(&key) {
             return i;
         }
         let i = self.secs.len();
@@ -465,7 +472,7 @@ impl Asm {
             inexact: false,
             after_data: false,
         });
-        self.sec_idx.insert(name.to_string(), i);
+        self.sec_idx.insert(key, i);
         i
     }
 
@@ -1163,7 +1170,8 @@ impl Asm {
             }
         }
         p.end()?;
-        if let Some(&i) = self.sec_idx.get(&name) {
+        let key = (name.clone(), group.clone());
+        if let Some(&i) = self.sec_idx.get(&key) {
             let _ = (ty, flags);
             if push {
                 self.stack.push((self.cur, self.prev));
@@ -1219,7 +1227,7 @@ impl Asm {
                     p.const_expr(self)?;
                 }
                 p.end()?;
-                let i = self.sec_idx[name];
+                let i = self.sec_idx[&(name.to_string(), None)];
                 self.switch(i);
             }
             ".section" => self.section_directive(p, false)?,
@@ -1282,6 +1290,14 @@ impl Asm {
                 p.expect(",")?;
                 let e = p.expr(self)?;
                 p.end()?;
+                if name == ".equiv"
+                    && self
+                        .sym_idx
+                        .get(sym)
+                        .is_some_and(|&id| !matches!(self.syms[id].def, Def::Undef))
+                {
+                    return Err(format!("symbol `{sym}` is already defined"));
+                }
                 self.set_symbol(sym, e);
             }
             ".align" => self.align_directive(p, if x86 { 1 } else { 0 })?,
@@ -1438,7 +1454,8 @@ impl Asm {
                     }
                     // The alignment in front of the symbol switches `.bss` to the data
                     // state now, even though the storage is laid out at the end.
-                    let bss = &mut self.secs[self.sec_idx[".bss"]];
+                    let bss_idx = self.sec_idx[&(".bss".to_string(), None)];
+                    let bss = &mut self.secs[bss_idx];
                     bss.align = bss.align.max(align);
                     let marks = self.arch == Arch::Aarch64 && align > 1 && bss.map != 2;
                     if marks {
@@ -1644,7 +1661,28 @@ impl Asm {
         (RelocTarget::Symbol(id), addend)
     }
 
+    fn has_undef_local(&self, e: &Expr, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        match e {
+            Expr::Num(_) => false,
+            Expr::Sym(name, _) => match self.sym_idx.get(name).map(|&id| &self.syms[id].def) {
+                Some(Def::Undef) | None => name.contains('\u{2}'),
+                Some(Def::Expr(e2)) => self.has_undef_local(e2, depth + 1),
+                _ => false,
+            },
+            Expr::Un(_, a) => self.has_undef_local(a, depth + 1),
+            Expr::Bin(_, a, b) => {
+                self.has_undef_local(a, depth + 1) || self.has_undef_local(b, depth + 1)
+            }
+        }
+    }
+
     fn resolve(&mut self, f: &Placed, data: &mut [Vec<u8>], relocs: &mut [Vec<Reloc>]) -> R<()> {
+        if self.has_undef_local(&f.expr, 0) {
+            return Ok(());
+        }
         let si = f.loc.sec;
         let p_addr = self.addr(f.loc);
         let l = self.lin(&f.expr, true, 0)?;
@@ -1806,7 +1844,7 @@ impl Asm {
                 self.map_state(code, off);
             }
         }
-        let bss = self.sec_idx[".bss"];
+        let bss = self.sec_idx[&(".bss".to_string(), None)];
         self.cur = bss;
         for l in std::mem::take(&mut self.lcomm) {
             let start = self.secs[bss].nobits;
@@ -1833,6 +1871,18 @@ impl Asm {
     fn finish(mut self) -> Result<Module, AsmError> {
         if !self.cond.is_empty() {
             self.err("`.if` without `.endif`");
+        }
+        for (sym_name, num, line) in &self.fwd_locals {
+            let defined = self
+                .sym_idx
+                .get(sym_name)
+                .is_some_and(|&id| !matches!(self.syms[id].def, Def::Undef));
+            if !defined {
+                self.errs.push(Diagnostic {
+                    line: *line,
+                    message: format!("forward reference to undefined local label `{num}`"),
+                });
+            }
         }
         if self.truncated {
             self.errs.sort_by_key(|d| d.line);
