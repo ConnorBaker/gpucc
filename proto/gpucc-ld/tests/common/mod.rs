@@ -4,25 +4,38 @@
 
 #![allow(dead_code)]
 
-use std::process::{Command, Stdio};
+use std::path::Path;
 
-/// `true` when `tool --version` can be spawned from `$PATH` and exits successfully.
-pub fn tool_runs(tool: &str) -> bool {
-    Command::new(tool)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+/// `true` when an executable named `tool` is found by scanning `$PATH`.
+///
+/// This deliberately never spawns a process: these test binaries link executables in-process and
+/// then run them, and a `fork` on another test thread while such a file is still open for writing
+/// makes that `execve` fail with `ETXTBSY`. A `tool --version` probe would add exactly that fork.
+pub fn tool_on_path(tool: &str) -> bool {
+    let Some(path) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path).any(|dir| is_executable_file(&dir.join(tool)))
 }
 
-/// `true` when every host tool in `tools` runs. Otherwise prints a uniform `[SKIP]` note (visible
-/// with `--nocapture`) naming the first missing tool, and the caller returns early.
+fn is_executable_file(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// `true` when every host tool in `tools` is on `$PATH`. Otherwise prints a uniform `[SKIP]` note
+/// (visible with `--nocapture`) naming the first missing tool, and the caller returns early.
 pub fn require_host_tools(test: &str, tools: &[&str]) -> bool {
-    match tools.iter().find(|t| !tool_runs(t)) {
+    match tools.iter().find(|t| !tool_on_path(t)) {
         Some(missing) => {
-            eprintln!("[SKIP] {test}: host tool `{missing}` is not runnable from $PATH (pure sandbox?)");
+            eprintln!("[SKIP] {test}: host tool `{missing}` is not on $PATH (pure sandbox?)");
             false
         }
         None => true,
@@ -38,7 +51,7 @@ pub const FHS_AARCH64_DYNAMIC_LOADER: &str = "/lib/ld-linux-aarch64.so.1";
 /// is missing this prints a `[SKIP]` note and the caller skips ONLY the live execution, after its
 /// link-time and `readelf` assertions ran.
 pub fn require_fhs_dynamic_loader(test: &str) -> bool {
-    if std::path::Path::new(FHS_AARCH64_DYNAMIC_LOADER).exists() {
+    if Path::new(FHS_AARCH64_DYNAMIC_LOADER).exists() {
         return true;
     }
     eprintln!(
