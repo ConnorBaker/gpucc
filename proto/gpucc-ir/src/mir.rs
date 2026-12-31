@@ -13,7 +13,12 @@ use crate::hir::{
     HirStmtId, HirSymId, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, SymLinkage, TypeId,
 };
 use crate::layout_euler::align_up;
-use crate::liveness::{analyze_liveness, LivenessBlock, LivenessResult, LivenessTransfer};
+use crate::liveness::{
+    analyze_liveness_with_v128, LivenessBlock, LivenessResult, LivenessTransfer,
+};
+use crate::simd::{
+    pack_shuffle32, pack_simd_lane_idx, pack_simd_op, HirSimdOp,
+};
 
 pub const NO_VREG: u32 = u32::MAX;
 
@@ -32,6 +37,8 @@ pub enum MirType {
     U16 = 9,
     U32 = 10,
     F64 = 11,
+    /// 128-bit (16-byte, 16-byte aligned) SIMD vector register (`q0..q31` NEON / `xmm0..xmm15` SSE).
+    V128 = 12,
 }
 
 impl MirType {
@@ -48,6 +55,7 @@ impl MirType {
             HirType::U64 => Self::U64,
             HirType::F32 => Self::F32,
             HirType::F64 => Self::F64,
+            HirType::Vector { .. } => Self::V128,
             HirType::Ptr(_)
             | HirType::Struct(_)
             | HirType::Array { .. }
@@ -58,6 +66,16 @@ impl MirType {
     #[inline]
     pub fn is_float(self) -> bool {
         matches!(self, Self::F32 | Self::F64)
+    }
+
+    #[inline]
+    pub fn is_v128(self) -> bool {
+        self == Self::V128
+    }
+
+    #[inline]
+    pub fn is_fp_or_simd(self) -> bool {
+        matches!(self, Self::F32 | Self::F64 | Self::V128)
     }
 
     #[inline]
@@ -78,6 +96,7 @@ impl MirType {
             Self::I16 | Self::U16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
             Self::I64 | Self::U64 | Self::F64 | Self::Ptr => 8,
+            Self::V128 => 16,
         }
     }
 }
@@ -226,6 +245,26 @@ pub enum MirOp {
     BrCond = 81,
     /// Return `src0` (or `NO_VREG` for `void`)
     Ret = 82,
+
+    // 128-bit SIMD Vector operations (`MirType::V128`)
+    /// `dst (V128) = 0` (all 128 bits zeroed)
+    SimdZero = 90,
+    /// `dst (V128) = splat(src0 (scalar), lane_kind = aux)`
+    SimdSplat = 91,
+    /// `dst (scalar) = extract_lane(src0 (V128), aux = (lane << 4) | lane_kind)`
+    SimdExtractLane = 92,
+    /// `dst (V128 or scalar) = simd_unary(src0 (V128), aux = (SimdUnaryOp << 4) | lane_kind)`
+    SimdUnary = 93,
+    /// `dst (V128) = insert_lane(src0 (V128), src1 (scalar), aux = (lane << 4) | lane_kind)`
+    SimdInsertLane = 94,
+    /// `dst (V128) = simd_binary(src0 (V128), src1 (V128 or I32), aux = (SimdBinOp << 4) | lane_kind)`
+    SimdBinary = 95,
+    /// `dst (V128) = shuffle32(src0 (V128), src1 (V128), aux = m0 | (m1<<3) | (m2<<6) | (m3<<9))`
+    SimdShuffle32 = 96,
+    /// `dst (V128) = simd_ternary(dst_acc_or_mask, src0, src1, aux = (SimdTernaryOp << 4) | lane_kind)`
+    SimdTernaryAcc = 97,
+    /// `dst (V128) = ext_bytes(src0 (V128), src1 (V128), aux = byte_offset)` (`ext` / `palignr`)
+    SimdExtBytes = 98,
 }
 
 /// Compact 16-byte `#[repr(C)]` flat SSA/columnar MIR instruction!
@@ -342,12 +381,13 @@ impl MirInst {
 
     /// Zero-allocation stack-resident operand use extraction `(uses[0..len], len)`.
     #[inline]
-    pub fn inline_uses(&self) -> ([u32; 2], usize) {
+    pub fn inline_uses(&self) -> ([u32; 3], usize) {
         match self.op {
             MirOp::Nop
             | MirOp::ConstInt
             | MirOp::ConstF32
             | MirOp::ConstF64
+            | MirOp::SimdZero
             | MirOp::GlobalAddr
             | MirOp::SymbolAddr
             | MirOp::Param
@@ -357,7 +397,7 @@ impl MirInst {
             | MirOp::SharedAddr
             | MirOp::ConstVarAddr
             | MirOp::Br
-            | MirOp::Call => ([0, 0], 0),
+            | MirOp::Call => ([0, 0, 0], 0),
             MirOp::Copy
             | MirOp::Neg
             | MirOp::BitNot
@@ -379,18 +419,21 @@ impl MirInst {
             | MirOp::F32ToF64
             | MirOp::F64ToF32
             | MirOp::BitIntrinsic
+            | MirOp::SimdSplat
+            | MirOp::SimdExtractLane
+            | MirOp::SimdUnary
             | MirOp::ParamStructCopy
             | MirOp::Load
             | MirOp::AtomicLoad
             | MirOp::CallArg
             | MirOp::CallArgStruct
             | MirOp::CallIndirect
-            | MirOp::BrCond => ([self.src0, 0], 1),
+            | MirOp::BrCond => ([self.src0, 0, 0], 1),
             MirOp::Ret => {
                 if self.src0 != NO_VREG {
-                    ([self.src0, 0], 1)
+                    ([self.src0, 0, 0], 1)
                 } else {
-                    ([0, 0], 0)
+                    ([0, 0, 0], 0)
                 }
             }
             MirOp::Add
@@ -410,7 +453,12 @@ impl MirInst {
             | MirOp::Store
             | MirOp::AtomicStore
             | MirOp::AtomicFetchAdd
-            | MirOp::PtrAdd => ([self.src0, self.src1], 2),
+            | MirOp::PtrAdd
+            | MirOp::SimdInsertLane
+            | MirOp::SimdBinary
+            | MirOp::SimdShuffle32
+            | MirOp::SimdExtBytes => ([self.src0, self.src1, 0], 2),
+            MirOp::SimdTernaryAcc => ([self.src0, self.src1, self.dst], 3),
         }
     }
 
@@ -1970,6 +2018,9 @@ impl<'a> MirBuilder<'a> {
         dst_mty: MirType,
         src_is_unsigned: bool,
     ) -> u32 {
+        if src_mty == MirType::V128 && dst_mty == MirType::V128 {
+            return src;
+        }
         if src_mty == dst_mty
             && !matches!(
                 dst_mty,
@@ -3038,6 +3089,251 @@ impl<'a> MirBuilder<'a> {
                 });
                 dst
             }
+            HirOpKind::Simd(sop) => match sop {
+                HirSimdOp::Zero => {
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::SimdZero,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst,
+                        src0: 0,
+                        src1: 0,
+                    });
+                    dst
+                }
+                HirSimdOp::Splat { scalar, kind } => {
+                    let sc = self.lower_op(*scalar);
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::SimdSplat,
+                        ty: MirType::V128,
+                        aux: *kind as u16,
+                        dst,
+                        src0: sc,
+                        src1: 0,
+                    });
+                    dst
+                }
+                HirSimdOp::ExtractLane { vec, lane, kind } => {
+                    let v = self.lower_op(*vec);
+                    let dst = self.new_vreg(mty);
+                    self.emit(MirInst {
+                        op: MirOp::SimdExtractLane,
+                        ty: mty,
+                        aux: pack_simd_lane_idx(*lane, *kind),
+                        dst,
+                        src0: v,
+                        src1: 0,
+                    });
+                    dst
+                }
+                HirSimdOp::ExtractLaneDyn {
+                    vec,
+                    index,
+                    elem_ty,
+                } => {
+                    let v = self.lower_op(*vec);
+                    let slot = self.stack_slots.len() as u32;
+                    self.stack_slots.push(MirStackSlot { size: 16, align: 16 });
+                    let base_ptr = self.new_vreg(MirType::Ptr);
+                    self.emit(MirInst {
+                        op: MirOp::StackAddr,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: base_ptr,
+                        src0: slot,
+                        src1: 0,
+                    });
+                    self.emit(MirInst {
+                        op: MirOp::Store,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: base_ptr,
+                        src1: v,
+                    });
+                    let idx_raw = self.lower_op(*index);
+                    let idx_ty = self.vreg_types[idx_raw as usize];
+                    let idx64 = match idx_ty {
+                        MirType::I32 => {
+                            let ext = self.new_vreg(MirType::I64);
+                            self.emit(MirInst {
+                                op: MirOp::SExt32To64,
+                                ty: MirType::I64,
+                                aux: 0,
+                                dst: ext,
+                                src0: idx_raw,
+                                src1: 0,
+                            });
+                            ext
+                        }
+                        MirType::U32 => {
+                            let ext = self.new_vreg(MirType::U64);
+                            self.emit(MirInst {
+                                op: MirOp::ZExt32To64,
+                                ty: MirType::U64,
+                                aux: 0,
+                                dst: ext,
+                                src0: idx_raw,
+                                src1: 0,
+                            });
+                            ext
+                        }
+                        MirType::I8 | MirType::I16 => {
+                            self.emit_mir_cast(idx_raw, idx_ty, MirType::I64, false)
+                        }
+                        MirType::U8 | MirType::U16 => {
+                            self.emit_mir_cast(idx_raw, idx_ty, MirType::U64, true)
+                        }
+                        _ => idx_raw,
+                    };
+                    let stride = self.types.size_of(*elem_ty).max(1) as u64;
+                    let byte_off = if stride == 1 {
+                        idx64
+                    } else {
+                        let sh = stride.trailing_zeros() as i64;
+                        let sv = self.new_vreg(MirType::I64);
+                        self.emit(MirInst::const_int(sv, MirType::I64, sh));
+                        let scaled = self.new_vreg(MirType::I64);
+                        self.emit(MirInst {
+                            op: MirOp::Shl,
+                            ty: MirType::I64,
+                            aux: 0,
+                            dst: scaled,
+                            src0: idx64,
+                            src1: sv,
+                        });
+                        scaled
+                    };
+                    let elem_ptr = self.new_vreg(MirType::Ptr);
+                    self.emit(MirInst {
+                        op: MirOp::PtrAdd,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: elem_ptr,
+                        src0: base_ptr,
+                        src1: byte_off,
+                    });
+                    let dst = self.new_vreg(mty);
+                    self.emit(MirInst {
+                        op: MirOp::Load,
+                        ty: mty,
+                        aux: 0,
+                        dst,
+                        src0: elem_ptr,
+                        src1: 0,
+                    });
+                    dst
+                }
+                HirSimdOp::InsertLane {
+                    vec,
+                    scalar,
+                    lane,
+                    kind,
+                } => {
+                    let v = self.lower_op(*vec);
+                    let sc = self.lower_op(*scalar);
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::SimdInsertLane,
+                        ty: MirType::V128,
+                        aux: pack_simd_lane_idx(*lane, *kind),
+                        dst,
+                        src0: v,
+                        src1: sc,
+                    });
+                    dst
+                }
+                HirSimdOp::Unary { op, arg, kind } => {
+                    let a = self.lower_op(*arg);
+                    let dst = self.new_vreg(mty);
+                    self.emit(MirInst {
+                        op: MirOp::SimdUnary,
+                        ty: mty,
+                        aux: pack_simd_op(*op as u8, *kind),
+                        dst,
+                        src0: a,
+                        src1: 0,
+                    });
+                    dst
+                }
+                HirSimdOp::Binary { op, lhs, rhs, kind } => {
+                    let l = self.lower_op(*lhs);
+                    let r = self.lower_op(*rhs);
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::SimdBinary,
+                        ty: MirType::V128,
+                        aux: pack_simd_op(*op as u8, *kind),
+                        dst,
+                        src0: l,
+                        src1: r,
+                    });
+                    dst
+                }
+                HirSimdOp::Shuffle32 { lhs, rhs, lanes } => {
+                    let l = self.lower_op(*lhs);
+                    let r = self.lower_op(*rhs);
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::SimdShuffle32,
+                        ty: MirType::V128,
+                        aux: pack_shuffle32(*lanes),
+                        dst,
+                        src0: l,
+                        src1: r,
+                    });
+                    dst
+                }
+                HirSimdOp::ExtBytes {
+                    lhs,
+                    rhs,
+                    byte_offset,
+                } => {
+                    let l = self.lower_op(*lhs);
+                    let r = self.lower_op(*rhs);
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::SimdExtBytes,
+                        ty: MirType::V128,
+                        aux: *byte_offset as u16,
+                        dst,
+                        src0: l,
+                        src1: r,
+                    });
+                    dst
+                }
+                HirSimdOp::Ternary {
+                    op,
+                    acc_or_mask,
+                    src0,
+                    src1,
+                    kind,
+                } => {
+                    let third = self.lower_op(*acc_or_mask);
+                    let s0 = self.lower_op(*src0);
+                    let s1 = self.lower_op(*src1);
+                    let dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::Copy,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst,
+                        src0: third,
+                        src1: 0,
+                    });
+                    self.emit(MirInst {
+                        op: MirOp::SimdTernaryAcc,
+                        ty: MirType::V128,
+                        aux: pack_simd_op(*op as u8, *kind),
+                        dst,
+                        src0: s0,
+                        src1: s1,
+                    });
+                    dst
+                }
+            },
         }
     }
 }
@@ -3195,6 +3491,17 @@ fn lower_hir_func(
             let z = builder.new_vreg(MirType::F64);
             builder.emit(MirInst::const_f64(z, 0.0));
             z
+        } else if ret_ty == MirType::V128 {
+            let z = builder.new_vreg(MirType::V128);
+            builder.emit(MirInst {
+                op: MirOp::SimdZero,
+                ty: MirType::V128,
+                aux: 0,
+                dst: z,
+                src0: 0,
+                src1: 0,
+            });
+            z
         } else {
             let z = builder.new_vreg(ret_ty);
             builder.emit(MirInst::const_int(z, ret_ty, 0));
@@ -3350,6 +3657,9 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
             }
             if u_len >= 2 && inst.src1 != NO_VREG {
                 inst.src1 = resolve_copy(inst.src1, &global_copies, &def_counts);
+            }
+            if u_len >= 3 && inst.dst != NO_VREG {
+                // `SimdTernaryAcc` reads & writes `inst.dst`; never rewrite `inst.dst`!
             }
 
             let lookup_const =
@@ -3526,7 +3836,7 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
                         if let Some(res) = folded {
                             inst = MirInst::const_f64(inst.dst, res);
                         }
-                    } else if !inst.ty.is_float() {
+                    } else if !inst.ty.is_fp_or_simd() {
                         // Algebraic identities & power-of-two strength reduction (`Mul -> Shl`, `UDiv -> LShr`, `URem -> And`)!
                         match (inst.op, c0, c1) {
                             (MirOp::Add, _, Some(KnownVal::Int(0)))
@@ -3821,12 +4131,14 @@ pub fn compute_mir_liveness<B: ComputeBackend>(func: &MirFunc, backend: &B) -> L
             succs: b.succs.iter().map(|&s| s as usize).collect(),
         })
         .collect();
-    let vreg_is_float: Vec<bool> = func.vreg_types.iter().map(|t| t.is_float()).collect();
-    analyze_liveness(
+    let vreg_is_float: Vec<bool> = func.vreg_types.iter().map(|t| t.is_fp_or_simd()).collect();
+    let vreg_is_v128: Vec<bool> = func.vreg_types.iter().map(|t| t.is_v128()).collect();
+    analyze_liveness_with_v128(
         &transfers,
         &blocks,
         func.vreg_types.len(),
         &vreg_is_float,
+        &vreg_is_v128,
         &uses_defs,
         backend,
     )

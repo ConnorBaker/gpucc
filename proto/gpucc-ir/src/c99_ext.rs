@@ -88,12 +88,14 @@ pub fn is_builtin_c99_typedef(ident: &str) -> bool {
             | "uintptr_t"
             | "intptr_t"
             | "ptrdiff_t"
+            | "__builtin_va_list"
     )
 }
 
 pub fn resolve_builtin_c99_type(name: &str) -> Option<TypeId> {
     match name {
         "void" => Some(HirTypeTable::VOID),
+        "__builtin_va_list" => Some(HirTypeTable::U64),
         "bool" | "_Bool" => Some(HirTypeTable::BOOL),
         "char" | "schar" | "int8_t" | "__int8_t" => Some(HirTypeTable::I8),
         "uchar" | "uint8_t" | "__uint8_t" => Some(HirTypeTable::U8),
@@ -315,6 +317,35 @@ pub struct ParsedDeclarator {
 /// supporting function pointers `int (*fn)(int, int)`, fixed/unsized arrays `int arr[8]` / `int arr[]`,
 /// and standard pointer/scalar/aggregate types.
 pub fn parse_c99_declarator(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    types: &mut HirTypeTable,
+    type_subst: &HashMap<String, TypeId>,
+) -> Result<Option<ParsedDeclarator>, String> {
+    if let (vec_bytes, Some((stripped_toks, stripped_dyck))) =
+        crate::simd::scan_and_strip_gnu_attributes(src, tokens, dyck, start, end, types)?
+    {
+        let mut parsed = parse_c99_declarator_core(
+            src,
+            &stripped_toks,
+            &stripped_dyck,
+            0,
+            stripped_toks.len(),
+            types,
+            type_subst,
+        )?;
+        if let (Some(decl), Some(vb)) = (&mut parsed, vec_bytes) {
+            decl.ty = crate::simd::apply_vector_size_to_type(decl.ty, vb, types)?;
+        }
+        return Ok(parsed);
+    }
+    parse_c99_declarator_core(src, tokens, dyck, start, end, types, type_subst)
+}
+
+fn parse_c99_declarator_core(
     src: &str,
     tokens: &TokTable,
     dyck: &DyckTree,
@@ -613,6 +644,35 @@ pub fn parse_aggregate_fields(
 
 /// Parse a subsequent comma-separated declarator `*p`, `arr[4]`, or `y` given `base_ty`.
 pub fn parse_sub_declarator_with_base(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    base_ty: TypeId,
+    types: &mut HirTypeTable,
+) -> Result<(String, TypeId), String> {
+    if let (vec_bytes, Some((stripped_toks, stripped_dyck))) =
+        crate::simd::scan_and_strip_gnu_attributes(src, tokens, dyck, start, end, types)?
+    {
+        let (name, mut ty) = parse_sub_declarator_core(
+            src,
+            &stripped_toks,
+            &stripped_dyck,
+            0,
+            stripped_toks.len(),
+            base_ty,
+            types,
+        )?;
+        if let Some(vb) = vec_bytes {
+            ty = crate::simd::apply_vector_size_to_type(ty, vb, types)?;
+        }
+        return Ok((name, ty));
+    }
+    parse_sub_declarator_core(src, tokens, dyck, start, end, base_ty, types)
+}
+
+fn parse_sub_declarator_core(
     src: &str,
     tokens: &TokTable,
     dyck: &DyckTree,
@@ -1035,7 +1095,7 @@ fn const_cast_to(inner: ConstVal, tid: TypeId, types: &HirTypeTable) -> Result<C
                 other => Ok(ConstVal::int(as_int(&other, true)?, true, true)),
             }
         }
-        HirType::Void | HirType::Array { .. } | HirType::Struct(_) => {
+        HirType::Void | HirType::Array { .. } | HirType::Struct(_) | HirType::Vector { .. } => {
             Err("invalid cast target in constant expression".to_string())
         }
     }
@@ -1745,6 +1805,29 @@ fn pack_const_initializer(
             }
             Ok(())
         }
+        HirType::Vector { elem, lanes } => {
+            if tokens.kinds[start] != TokKind::LBrace {
+                return Err("vector global initializer must be `{...}`".to_string());
+            }
+            let items = split_brace_init_items(tokens, dyck, start);
+            let elem_sz = types.size_of(elem) as usize;
+            for (idx, &(is, ie)) in items.iter().take(lanes as usize).enumerate() {
+                pack_const_initializer(
+                    src,
+                    tokens,
+                    dyck,
+                    is,
+                    ie,
+                    elem,
+                    byte_off + idx * elem_sz,
+                    types,
+                    buf,
+                    relocs,
+                    strs,
+                )?;
+            }
+            Ok(())
+        }
         HirType::Struct(sid) => {
             if tokens.kinds[start] != TokKind::LBrace {
                 return Err("struct/union initializer must be `{...}`".to_string());
@@ -1829,7 +1912,10 @@ fn pack_const_initializer(
                         buf[byte_off..byte_off + 8].copy_from_slice(&b);
                     }
                 },
-                HirType::Void | HirType::Array { .. } | HirType::Struct(_) => {}
+                HirType::Void
+                | HirType::Array { .. }
+                | HirType::Struct(_)
+                | HirType::Vector { .. } => {}
             }
             Ok(())
         }

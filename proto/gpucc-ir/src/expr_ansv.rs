@@ -69,6 +69,7 @@ pub enum ParsedTypeSpec {
     Named(String),
     Ptr(Box<ParsedTypeSpec>),
     Array(Box<ParsedTypeSpec>, u32),
+    VectorBytes(Box<ParsedTypeSpec>, u32),
     FnPtr {
         ret: Box<ParsedTypeSpec>,
         params: Vec<ParsedTypeSpec>,
@@ -101,6 +102,10 @@ pub enum ExprNodeKind {
     },
     Unary(UnaryExprOp),
     Cast(ParsedTypeSpec),
+    CompoundLit {
+        ty: ParsedTypeSpec,
+        lbrace_tok: usize,
+    },
     SizeofType(ParsedTypeSpec),
     Binary(BinExprOp),
     /// Ternary `?`: `left` = condition, `right` = `TernaryColon` node.
@@ -212,9 +217,26 @@ pub fn try_parse_type_slice(
         return Some(fn_spec);
     }
 
+    // Handle inline GNU `__attribute__((...))` / `__extension__` inside type slices!
+    let mut vec_attr_bytes: Option<u32> = None;
     let mut i = start;
-    while i < end && matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
-        i += 1;
+    while i < end {
+        if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+            i += 1;
+            continue;
+        }
+        if tokens.kinds[i] == TokKind::Ident && tokens.text(src, i) == "__extension__" {
+            i += 1;
+            continue;
+        }
+        if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end) {
+            if let Some(vb) = opt_vb {
+                vec_attr_bytes = Some(vb);
+            }
+            i = after_attr;
+            continue;
+        }
+        break;
     }
     if i >= end {
         return None;
@@ -229,127 +251,20 @@ pub fn try_parse_type_slice(
             i += 1;
             "bool".to_string()
         }
-        TokKind::KwChar => {
-            i += 1;
-            "char".to_string()
-        }
         TokKind::KwFloat => {
             i += 1;
             "float".to_string()
         }
-        TokKind::KwDouble => {
-            i += 1;
-            "double".to_string()
-        }
-        TokKind::KwShort => {
-            i += 1;
-            if i < end && matches!(tokens.kinds[i], TokKind::KwInt | TokKind::KwSigned) {
-                i += 1;
-            }
-            "short".to_string()
-        }
-        TokKind::KwInt => {
-            i += 1;
-            "int".to_string()
-        }
-        TokKind::KwSigned => {
-            i += 1;
-            if i < end {
-                match tokens.kinds[i] {
-                    TokKind::KwChar => {
-                        i += 1;
-                        "schar".to_string()
-                    }
-                    TokKind::KwShort => {
-                        i += 1;
-                        if i < end && tokens.kinds[i] == TokKind::KwInt {
-                            i += 1;
-                        }
-                        "short".to_string()
-                    }
-                    TokKind::KwLong => {
-                        i += 1;
-                        if i < end && tokens.kinds[i] == TokKind::KwLong {
-                            i += 1;
-                        }
-                        if i < end && tokens.kinds[i] == TokKind::KwInt {
-                            i += 1;
-                        }
-                        "long".to_string()
-                    }
-                    TokKind::KwInt => {
-                        i += 1;
-                        "int".to_string()
-                    }
-                    _ => "int".to_string(),
-                }
-            } else {
-                "int".to_string()
-            }
-        }
-        TokKind::KwLong => {
-            i += 1;
-            if i < end && tokens.kinds[i] == TokKind::KwDouble {
-                i += 1;
-                "double".to_string()
-            } else if i < end && tokens.kinds[i] == TokKind::KwUnsigned {
-                i += 1;
-                if i < end && tokens.kinds[i] == TokKind::KwInt {
-                    i += 1;
-                }
-                "ulong".to_string()
-            } else {
-                if i < end && tokens.kinds[i] == TokKind::KwLong {
-                    i += 1;
-                }
-                if i < end && tokens.kinds[i] == TokKind::KwUnsigned {
-                    i += 1;
-                    if i < end && tokens.kinds[i] == TokKind::KwInt {
-                        i += 1;
-                    }
-                    "ulong".to_string()
-                } else {
-                    if i < end && tokens.kinds[i] == TokKind::KwInt {
-                        i += 1;
-                    }
-                    "long".to_string()
-                }
-            }
-        }
-        TokKind::KwUnsigned => {
-            i += 1;
-            if i < end {
-                match tokens.kinds[i] {
-                    TokKind::KwChar => {
-                        i += 1;
-                        "uchar".to_string()
-                    }
-                    TokKind::KwShort => {
-                        i += 1;
-                        if i < end && tokens.kinds[i] == TokKind::KwInt {
-                            i += 1;
-                        }
-                        "ushort".to_string()
-                    }
-                    TokKind::KwLong => {
-                        i += 1;
-                        if i < end && tokens.kinds[i] == TokKind::KwLong {
-                            i += 1;
-                        }
-                        if i < end && tokens.kinds[i] == TokKind::KwInt {
-                            i += 1;
-                        }
-                        "ulong".to_string()
-                    }
-                    TokKind::KwInt => {
-                        i += 1;
-                        "uint".to_string()
-                    }
-                    _ => "uint".to_string(),
-                }
-            } else {
-                "uint".to_string()
-            }
+        TokKind::KwChar
+        | TokKind::KwShort
+        | TokKind::KwInt
+        | TokKind::KwLong
+        | TokKind::KwSigned
+        | TokKind::KwUnsigned
+        | TokKind::KwDouble => {
+            let (next_i, cname) = parse_c99_numeric_specifiers(tokens, i, end)?;
+            i = next_i;
+            cname.to_string()
         }
         TokKind::KwStruct => {
             i += 1;
@@ -408,6 +323,13 @@ pub fn try_parse_type_slice(
             TokKind::KwConst | TokKind::KwVolatile => {
                 i += 1;
             }
+            TokKind::Ident if matches!(tokens.text(src, i), "__attribute__" | "__attribute") => {
+                let (after_attr, opt_vb) = skip_inline_gnu_attr(src, tokens, i, end)?;
+                if let Some(vb) = opt_vb {
+                    vec_attr_bytes = Some(vb);
+                }
+                i = after_attr;
+            }
             TokKind::LBracket => {
                 // Fixed-size array suffix e.g. `sizeof(int[8])`
                 if i + 2 < end
@@ -424,7 +346,178 @@ pub fn try_parse_type_slice(
             _ => return None,
         }
     }
+    if let Some(vb) = vec_attr_bytes {
+        spec = ParsedTypeSpec::VectorBytes(Box::new(spec), vb);
+    }
     Some(spec)
+}
+
+/// Parse an order-independent C99 §6.7.2 numeric type-specifier sequence
+/// (e.g. `short unsigned int`, `unsigned short int`, `long long unsigned int`,
+/// `char signed`, `long double`), allowing interleaved `const` / `volatile`.
+fn parse_c99_numeric_specifiers(
+    tokens: &TokTable,
+    start: usize,
+    end: usize,
+) -> Option<(usize, &'static str)> {
+    let mut i = start;
+    let mut has_char = false;
+    let mut has_short = false;
+    let mut long_cnt = 0u8;
+    let mut has_int = false;
+    let mut has_double = false;
+    let mut has_signed = false;
+    let mut has_unsigned = false;
+    let mut any_type_kw = false;
+
+    while i < end {
+        match tokens.kinds[i] {
+            TokKind::KwChar => {
+                if has_char {
+                    return None;
+                }
+                has_char = true;
+                any_type_kw = true;
+            }
+            TokKind::KwShort => {
+                if has_short {
+                    return None;
+                }
+                has_short = true;
+                any_type_kw = true;
+            }
+            TokKind::KwLong => {
+                if long_cnt >= 2 {
+                    return None;
+                }
+                long_cnt += 1;
+                any_type_kw = true;
+            }
+            TokKind::KwInt => {
+                if has_int {
+                    return None;
+                }
+                has_int = true;
+                any_type_kw = true;
+            }
+            TokKind::KwDouble => {
+                if has_double {
+                    return None;
+                }
+                has_double = true;
+                any_type_kw = true;
+            }
+            TokKind::KwSigned => {
+                if has_signed {
+                    return None;
+                }
+                has_signed = true;
+                any_type_kw = true;
+            }
+            TokKind::KwUnsigned => {
+                if has_unsigned {
+                    return None;
+                }
+                has_unsigned = true;
+                any_type_kw = true;
+            }
+            TokKind::KwConst | TokKind::KwVolatile => {}
+            _ => break,
+        }
+        i += 1;
+    }
+
+    if !any_type_kw || (has_signed && has_unsigned) {
+        return None;
+    }
+    let cname = if has_double {
+        if has_char || has_short || has_int || has_signed || has_unsigned || long_cnt > 1 {
+            return None;
+        }
+        "double"
+    } else if has_char {
+        if has_short || long_cnt > 0 || has_int {
+            return None;
+        }
+        if has_unsigned {
+            "uchar"
+        } else if has_signed {
+            "schar"
+        } else {
+            "char"
+        }
+    } else if has_short {
+        if long_cnt > 0 {
+            return None;
+        }
+        if has_unsigned {
+            "ushort"
+        } else {
+            "short"
+        }
+    } else if long_cnt > 0 {
+        if has_unsigned {
+            "ulong"
+        } else {
+            "long"
+        }
+    } else if has_unsigned {
+        "uint"
+    } else {
+        "int"
+    };
+    Some((i, cname))
+}
+
+/// Skip `__attribute__((...))` inside `try_parse_type_slice` (which has no `DyckTree`),
+/// extracting a literal `vector_size(16)` / `__vector_size__(16)` if present.
+fn skip_inline_gnu_attr(
+    src: &str,
+    tokens: &TokTable,
+    idx: usize,
+    end: usize,
+) -> Option<(usize, Option<u32>)> {
+    if idx + 1 >= end
+        || tokens.kinds[idx] != TokKind::Ident
+        || !matches!(tokens.text(src, idx), "__attribute__" | "__attribute")
+        || tokens.kinds[idx + 1] != TokKind::LParen
+    {
+        return None;
+    }
+    let mut depth = 0i32;
+    let mut close = None;
+    for k in (idx + 1)..end {
+        match tokens.kinds[k] {
+            TokKind::LParen => depth += 1,
+            TokKind::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(k);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let mut vb = None;
+    let mut k = idx + 2;
+    while k < close {
+        if tokens.kinds[k] == TokKind::Ident
+            && matches!(tokens.text(src, k), "vector_size" | "__vector_size__")
+            && k + 3 < close
+            && tokens.kinds[k + 1] == TokKind::LParen
+            && tokens.kinds[k + 2] == TokKind::IntLit
+            && tokens.kinds[k + 3] == TokKind::RParen
+        {
+            let lit = parse_int_literal(tokens.text(src, k + 2)).ok()?;
+            vb = Some(lit.bits as u32);
+            k += 4;
+        } else {
+            k += 1;
+        }
+    }
+    Some((close + 1, vb))
 }
 
 /// Built-in CUDA runtime typedefs: `cudaError_t` is an `int`-sized enum and `cudaStream_t` an
@@ -489,7 +582,8 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             | TokKind::FloatLit
             | TokKind::StringLit
             | TokKind::CharLit
-            | TokKind::RBracket => true,
+            | TokKind::RBracket
+            | TokKind::RBrace => true,
             TokKind::RParen => {
                 let open = dyck.match_idx[prev] as usize;
                 if open >= tok_start && open < prev {
@@ -503,7 +597,42 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     true
                 }
             }
-            TokKind::Gt => tokens.kinds[t] == TokKind::LParen,
+            TokKind::Gt => {
+                if tokens.kinds[t] != TokKind::LParen || known_templates.is_empty() {
+                    false
+                } else {
+                    let d = dyck.depth[prev];
+                    let mut scan = prev;
+                    let mut found_lt = None;
+                    while scan > tok_start {
+                        scan -= 1;
+                        if dyck.depth[scan] < d {
+                            break;
+                        }
+                        if dyck.depth[scan] == d {
+                            if tokens.kinds[scan] == TokKind::Lt {
+                                found_lt = Some(scan);
+                                break;
+                            }
+                            if tokens.kinds[scan] == TokKind::Gt {
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(lt_idx) = found_lt
+                        && lt_idx > tok_start
+                        && tokens.kinds[lt_idx - 1] == TokKind::Ident
+                        && known_templates
+                            .iter()
+                            .any(|k| k == tokens.text(src, lt_idx - 1))
+                    {
+                        try_parse_template_args(src, tokens, dyck, lt_idx, tok_end, known_types)
+                            .is_some_and(|(_, after_gt)| after_gt == t)
+                    } else {
+                        false
+                    }
+                }
+            }
             _ => false,
         }
     });
@@ -553,11 +682,29 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             continue;
         }
 
-        // 1. Check for C-style cast `(Type)expr` when not following a value.
+        // 1. Check for C99 compound literal `(Type){ ... }` or C-style cast `(Type)expr` when not following a value.
         if tk == TokKind::LParen && !after_value {
             let close = dyck.match_idx[t] as usize;
             if close < tok_end && close + 1 < tok_end {
                 if let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types) {
+                    if tokens.kinds[close + 1] == TokKind::LBrace {
+                        let lbrace = close + 1;
+                        let rbrace = dyck.match_idx[lbrace] as usize;
+                        if rbrace < tok_end {
+                            kinds.push(ExprNodeKind::CompoundLit {
+                                ty,
+                                lbrace_tok: lbrace,
+                            });
+                            keys.push(AnsvKey {
+                                depth: eff_depth,
+                                prec: 15,
+                                tie: idx,
+                                index: idx,
+                            });
+                            t = rbrace + 1;
+                            continue;
+                        }
+                    }
                     kinds.push(ExprNodeKind::Cast(ty));
                     // Prefix unary: prec 13, right-associative (`tie = idx`).
                     keys.push(AnsvKey {

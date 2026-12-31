@@ -252,6 +252,7 @@ pub struct LiveInterval {
     pub end: u32,
     pub crosses_call: bool,
     pub is_float: bool,
+    pub is_v128: bool,
 }
 
 /// Full per-block and per-instruction liveness result produced by Pass 5.
@@ -271,6 +272,29 @@ pub fn analyze_liveness<B: ComputeBackend>(
     blocks: &[LivenessBlock],
     num_vregs: usize,
     vreg_is_float: &[bool],
+    inst_uses_defs: &[(Vec<u32>, Vec<u32>, bool)], // (uses, defs, is_call)
+    backend: &B,
+) -> LivenessResult {
+    analyze_liveness_with_v128(
+        inst_transfers,
+        blocks,
+        num_vregs,
+        vreg_is_float,
+        &[],
+        inst_uses_defs,
+        backend,
+    )
+}
+
+/// Run Pass 5 parallel `(Gen, Kill)` liveness scan distinguishing 128-bit `V128` SIMD vectors
+/// (which require 16-byte aligned 2-slot spills and have zero 128-bit callee-saved registers in
+/// AAPCS64 and SysV AMD64).
+pub fn analyze_liveness_with_v128<B: ComputeBackend>(
+    inst_transfers: &[LivenessTransfer],
+    blocks: &[LivenessBlock],
+    num_vregs: usize,
+    vreg_is_float: &[bool],
+    vreg_is_v128: &[bool],
     inst_uses_defs: &[(Vec<u32>, Vec<u32>, bool)], // (uses, defs, is_call)
     backend: &B,
 ) -> LivenessResult {
@@ -337,6 +361,7 @@ pub fn analyze_liveness<B: ComputeBackend>(
             return;
         }
         let is_float = vreg_is_float.get(v).copied().unwrap_or(false);
+        let is_v128 = vreg_is_v128.get(v).copied().unwrap_or(false);
         match &mut intervals[v] {
             Some(iv) => {
                 iv.start = iv.start.min(idx);
@@ -349,7 +374,8 @@ pub fn analyze_liveness<B: ComputeBackend>(
                     start: idx,
                     end: idx,
                     crosses_call,
-                    is_float,
+                    is_float: is_float || is_v128,
+                    is_v128,
                 });
             }
         }
@@ -424,7 +450,14 @@ pub fn linear_scan_alloc(
 
         if iv.is_float {
             let candidates: Vec<u8> = if iv.crosses_call {
-                callee_fprs.to_vec()
+                // AAPCS64 only preserves the low 64 bits (`d8..d15`) of `v8..v15` across calls, and
+                // SysV AMD64 makes all `xmm0..xmm15` caller-saved, so 128-bit `V128` vectors live
+                // across a call always spill to a 16-byte stack slot.
+                if iv.is_v128 {
+                    Vec::new()
+                } else {
+                    callee_fprs.to_vec()
+                }
             } else {
                 caller_fprs
                     .iter()
@@ -438,6 +471,12 @@ pub fn linear_scan_alloc(
             {
                 locs[iv.vreg as usize] = PhysLoc::FloatReg(reg);
                 active_fpr.push((iv.end, reg));
+            } else if iv.is_v128 {
+                if spill_slots % 2 != 0 {
+                    spill_slots += 1;
+                }
+                locs[iv.vreg as usize] = PhysLoc::Spill(spill_slots);
+                spill_slots += 2;
             } else {
                 locs[iv.vreg as usize] = PhysLoc::Spill(spill_slots);
                 spill_slots += 1;

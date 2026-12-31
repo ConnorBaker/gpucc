@@ -264,6 +264,8 @@ pub fn build_predefined_macros_with(
             push("__aarch64__", "1");
             push("__ARM_64BIT_STATE", "1");
             push("__ARM_ARCH", "8");
+            push("__ARM_NEON", "1");
+            push("__ARM_NEON_FP", "14");
             push("__CHAR_UNSIGNED__", "1");
             push("__WCHAR_TYPE__", "unsigned int");
             push("__WCHAR_MAX__", "0xffffffffU");
@@ -280,6 +282,14 @@ pub fn build_predefined_macros_with(
             push("__x86_64", "1");
             push("__amd64__", "1");
             push("__amd64", "1");
+            push("__MMX__", "1");
+            push("__SSE__", "1");
+            push("__SSE2__", "1");
+            push("__SSE_MATH__", "1");
+            push("__SSE2_MATH__", "1");
+            push("__SSE3__", "1");
+            push("__SSSE3__", "1");
+            push("__SSE4_1__", "1");
             push("__WCHAR_TYPE__", "int");
             push("__WCHAR_MAX__", "0x7fffffff");
             push("__WCHAR_MIN__", "(-__WCHAR_MAX__ - 1)");

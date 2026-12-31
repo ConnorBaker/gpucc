@@ -27,11 +27,16 @@
 
 #![forbid(unsafe_code)]
 
+pub mod builtin_headers;
 pub mod cond_dyck;
 pub mod expr_eval;
 pub mod include_cache;
 pub mod macro_expand;
 pub mod predefs;
+
+pub use builtin_headers::{
+    BUILTIN_HEADER_NAMES, BUILTIN_RESOURCE_DIR, lookup_builtin_header, lookup_builtin_virtual_path,
+};
 
 pub use cond_dyck::{
     BranchKind, CondDirective, CondDirectiveKind, CondError, CondMaskMonoid, PopReq, PushFrame,

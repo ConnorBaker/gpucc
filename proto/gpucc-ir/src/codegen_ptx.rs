@@ -203,6 +203,7 @@ fn ptx_param_type(ty: MirType) -> &'static str {
     match ty {
         MirType::F32 => ".f32",
         MirType::F64 => ".f64",
+        MirType::V128 => ".b128",
         MirType::I64 | MirType::U64 | MirType::Ptr => ".u64",
         MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16 | MirType::I32 | MirType::U32
         | MirType::Void => ".u32",
@@ -213,6 +214,7 @@ fn ptx_reg_type(ty: MirType) -> &'static str {
     match ty {
         MirType::F32 => ".f32",
         MirType::F64 => ".f64",
+        MirType::V128 => ".b128",
         MirType::I64 | MirType::U64 | MirType::Ptr => ".b64",
         MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16 | MirType::I32 | MirType::U32
         | MirType::Void => ".b32",
@@ -223,6 +225,7 @@ fn ptx_mov_suffix(ty: MirType) -> &'static str {
     match ty {
         MirType::F32 => "f32",
         MirType::F64 => "f64",
+        MirType::V128 => "b128",
         MirType::I64 | MirType::U64 | MirType::Ptr => "b64",
         MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16 | MirType::I32 | MirType::U32
         | MirType::Void => "b32",
@@ -233,6 +236,7 @@ fn vreg_name(func: &MirFunc, vreg: u32) -> String {
     match func.vreg_types[vreg as usize] {
         MirType::F32 => format!("%f{vreg}"),
         MirType::F64 => format!("%fd{vreg}"),
+        MirType::V128 => format!("%vq{vreg}"),
         MirType::I64 | MirType::U64 | MirType::Ptr => format!("%rd{vreg}"),
         MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16 | MirType::I32 | MirType::U32
         | MirType::Void => format!("%r{vreg}"),
@@ -242,6 +246,15 @@ fn vreg_name(func: &MirFunc, vreg: u32) -> String {
 /// `entry_symbol` is the device symbol of a `__global__` kernel (`MirModule::device_symbols`):
 /// the source name, or a module-unique name for `static __global__` kernels.
 fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result<(), String> {
+    if func.ret_ty == MirType::V128
+        || func.param_tys.contains(&MirType::V128)
+        || func.vreg_types.contains(&MirType::V128)
+    {
+        return Err(format!(
+            "128-bit host SIMD vector (`V128`) is not supported in PTX device function `{}`",
+            func.name
+        ));
+    }
     let is_kernel = func.exec_space == ExecSpace::GlobalKernel;
     // `static` (`SymLinkage::Local`) functions AND `static __global__` kernels stay module-local
     // (no `.visible`), so same-named `static` kernels in different `-fgpu-rdc` TUs do not collide
@@ -910,6 +923,20 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result
                         "host GlobalAddr/SymbolAddr/CallIndirect not supported in PTX device kernel"
                             .to_string(),
                     );
+                }
+                MirOp::SimdZero
+                | MirOp::SimdSplat
+                | MirOp::SimdExtractLane
+                | MirOp::SimdUnary
+                | MirOp::SimdInsertLane
+                | MirOp::SimdBinary
+                | MirOp::SimdShuffle32
+                | MirOp::SimdTernaryAcc
+                | MirOp::SimdExtBytes => {
+                    return Err(format!(
+                        "host SIMD operation `{:?}` is not supported in PTX device function `{}`",
+                        inst.op, func.name
+                    ));
                 }
             }
         }

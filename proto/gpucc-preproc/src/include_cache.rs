@@ -60,6 +60,11 @@ pub enum SearchDirKind {
     Angled,
     /// `-isystem <dir>` (`is_system = true`).
     System,
+    /// Clean-room compiler builtin resource headers (`/__gpucc_builtin__/include`: `<stddef.h>`,
+    /// `<stdint.h>`, `<stdbool.h>`, `<stdarg.h>`, `<limits.h>`, `<float.h>`, `<arm_neon.h>`,
+    /// `<xmmintrin.h>`, `<emmintrin.h>`, `<smmintrin.h>`, `<immintrin.h>`), omitted under
+    /// `-nostdinc` or `-nobuiltininc` (`is_system = true`).
+    BuiltinResource,
     /// Default standard system directories (see [`default_builtin_system_dirs`]), omitted under
     /// `-nostdinc` (`is_system = true`).
     BuiltinSystem,
@@ -70,7 +75,10 @@ pub enum SearchDirKind {
 impl SearchDirKind {
     #[inline]
     pub const fn is_system(self) -> bool {
-        matches!(self, Self::System | Self::BuiltinSystem | Self::After)
+        matches!(
+            self,
+            Self::System | Self::BuiltinResource | Self::BuiltinSystem | Self::After
+        )
     }
 }
 
@@ -103,6 +111,7 @@ pub struct PreprocConfig {
     pub builtin_system_dirs: Vec<PathBuf>,
     pub after_dirs: Vec<PathBuf>,
     pub nostdinc: bool,
+    pub nobuiltininc: bool,
     pub pre_includes: Vec<PathBuf>,
     pub cli_macros: Vec<CliMacroOp>,
     /// CUDA toolkit version `(major, minor, build)` predefined as `__CUDACC_VER_MAJOR__` /
@@ -204,6 +213,7 @@ impl PreprocConfig {
             builtin_system_dirs: default_builtin_system_dirs(target, lang),
             after_dirs: Vec::new(),
             nostdinc: false,
+            nobuiltininc: false,
             pre_includes: Vec::new(),
             cli_macros: Vec::new(),
             cuda_version: DEFAULT_CUDA_VERSION,
@@ -247,6 +257,19 @@ impl PreprocConfig {
 
     pub fn with_nostdinc(mut self, nostdinc: bool) -> Self {
         self.nostdinc = nostdinc;
+        self
+    }
+
+    /// Omit the clean-room compiler builtin resource-header tier (`-nobuiltininc`).
+    pub fn with_nobuiltininc(mut self, nobuiltininc: bool) -> Self {
+        self.nobuiltininc = nobuiltininc;
+        self
+    }
+
+    /// Omit host standard C/C++ library directories (`-nostdlibinc`) while keeping the compiler's
+    /// clean-room builtin resource headers (`<stddef.h>`, `<stdint.h>`, `<arm_neon.h>`, `<immintrin.h>`, ...).
+    pub fn with_nostdlibinc(mut self) -> Self {
+        self.builtin_system_dirs.clear();
         self
     }
 
@@ -315,14 +338,16 @@ impl PreprocConfig {
     }
 
     /// Assemble the canonical ordered search path table:
-    /// `-iquote` -> `-I` -> `-isystem` -> builtin system (unless `-nostdinc`) -> `-idirafter`.
+    /// `-iquote` -> `-I` -> `-isystem` -> C++ stdlib (if any) -> compiler builtin resource headers
+    /// -> builtin C system dirs (unless `-nostdinc`) -> `-idirafter`.
     pub fn build_search_table(&self) -> Vec<SearchDirEntry> {
         let mut out = Vec::with_capacity(
             self.quote_dirs.len()
                 + self.include_dirs.len()
                 + self.system_dirs.len()
                 + self.builtin_system_dirs.len()
-                + self.after_dirs.len(),
+                + self.after_dirs.len()
+                + 1,
         );
         for d in &self.quote_dirs {
             out.push(SearchDirEntry {
@@ -343,10 +368,25 @@ impl PreprocConfig {
             });
         }
         if !self.nostdinc {
+            let mut inserted_resource = self.nobuiltininc;
             for d in &self.builtin_system_dirs {
+                let is_cxx_dir = d.to_string_lossy().contains("/c++/");
+                if !inserted_resource && !is_cxx_dir {
+                    out.push(SearchDirEntry {
+                        kind: SearchDirKind::BuiltinResource,
+                        dir: PathBuf::from(crate::builtin_headers::BUILTIN_RESOURCE_DIR),
+                    });
+                    inserted_resource = true;
+                }
                 out.push(SearchDirEntry {
                     kind: SearchDirKind::BuiltinSystem,
                     dir: d.clone(),
+                });
+            }
+            if !inserted_resource {
+                out.push(SearchDirEntry {
+                    kind: SearchDirKind::BuiltinResource,
+                    dir: PathBuf::from(crate::builtin_headers::BUILTIN_RESOURCE_DIR),
                 });
             }
         }
@@ -434,7 +474,8 @@ impl HeaderCache {
         digest
     }
 
-    /// Check whether `path` exists in the virtual overlay or as a regular file on disk.
+    /// Check whether `path` exists in the virtual overlay, the clean-room builtin resource tier,
+    /// or as a regular file on disk.
     pub fn file_exists(&self, path: &Path) -> bool {
         {
             let vguard = self
@@ -444,6 +485,9 @@ impl HeaderCache {
             if vguard.contains_key(path) {
                 return true;
             }
+        }
+        if crate::builtin_headers::lookup_builtin_virtual_path(path).is_some() {
+            return true;
         }
         path.is_file()
     }
@@ -456,14 +500,15 @@ impl HeaderCache {
             .virtual_files
             .read()
             .expect("virtual_files lock poisoned")
-            .contains_key(path);
+            .contains_key(path)
+            || crate::builtin_headers::lookup_builtin_virtual_path(path).is_some();
         if !is_virtual && let Ok(canonical) = std::fs::canonicalize(path) {
             return canonical;
         }
         normalize_path_lexically(path)
     }
 
-    /// Read live bytes from virtual overlay or disk and intern by 128-bit content digest.
+    /// Read live bytes from virtual overlay, builtin resource tier, or disk and intern by 128-bit content digest.
     pub fn read_blob(&self, path: &Path) -> Result<Arc<VfsBlob>, PreprocError> {
         {
             let vguard = self
@@ -473,6 +518,9 @@ impl HeaderCache {
             if let Some(blob) = vguard.get(path).cloned() {
                 return Ok(blob);
             }
+        }
+        if let Some(static_bytes) = crate::builtin_headers::lookup_builtin_virtual_path(path) {
+            return Ok(self.vfs.ingest_bytes(static_bytes));
         }
         self.vfs
             .ingest_file(path)
