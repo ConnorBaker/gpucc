@@ -773,20 +773,38 @@ impl SymExportPlan {
     }
 }
 
-/// Check whether an archive file path matches `--exclude-libs` (`ALL`, basename `libfoo.a`,
-/// stem `libfoo`, or exact path).
+/// Check whether an archive file path matches `--exclude-libs` (`ALL`, exact path, canonical path,
+/// basename `libfoo.a`, stem `libfoo`, or short `-l` name `foo`).
 pub fn is_archive_excluded(archive_path: &str, patterns: &[String]) -> bool {
     if patterns.is_empty() {
         return false;
     }
-    let basename = std::path::Path::new(archive_path)
+    let ar_path = std::path::Path::new(archive_path);
+    let basename = ar_path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or(archive_path);
     let stem = basename.strip_suffix(".a").unwrap_or(basename);
-    patterns
-        .iter()
-        .any(|pat| pat == "ALL" || pat == archive_path || pat == basename || pat == stem)
+    let short = stem.strip_prefix("lib").filter(|s| !s.is_empty());
+    let mut canon_ar: Option<Option<std::path::PathBuf>> = None;
+
+    patterns.iter().any(|pat| {
+        if pat == "ALL" || pat == archive_path {
+            return true;
+        }
+        if pat.contains('/') {
+            let ar_real = canon_ar.get_or_insert_with(|| std::fs::canonicalize(ar_path).ok());
+            return ar_real
+                .as_ref()
+                .is_some_and(|ar_c| std::fs::canonicalize(pat).ok().as_ref() == Some(ar_c));
+        }
+        let pat_stem = pat.strip_suffix(".a").unwrap_or(pat.as_str());
+        pat == basename
+            || pat == stem
+            || pat_stem == stem
+            || short == Some(pat.as_str())
+            || short == Some(pat_stem)
+    })
 }
 
 /// Parse `--exclude-libs` comma- or colon-separated library names into `out`.
@@ -832,7 +850,7 @@ pub fn apply_export_control(
             }
             match &mut entry.resolution {
                 SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
-                    if (def.st_other & 0x3) == STV_DEFAULT
+                    if matches!(def.st_other & 0x3, STV_DEFAULT | STV_PROTECTED)
                         && let Some((ar_id, _)) = store.objs.archive_ref[def.obj_id as usize]
                         && is_archive_excluded(&store.archive_names[ar_id as usize], exclude_libs)
                     {
@@ -848,6 +866,39 @@ pub fn apply_export_control(
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    // Propagate `STV_HIDDEN` / `STV_INTERNAL` from active references onto unresolved weak symbols
+    // so `__attribute__((weak, visibility("hidden")))` binds locally to `NULL` instead of leaking
+    // into `.dynsym` as a preemptible `STV_DEFAULT` import.
+    let mut hidden_weak_undef = vec![false; n];
+    for obj_id in 0..store.objs.len() {
+        if !store.objs.active[obj_id] {
+            continue;
+        }
+        let (s_start, s_end) = store.objs.sym_range[obj_id];
+        for sym_id in s_start..s_end {
+            let si = sym_id as usize;
+            if store.syms.st_bind[si] == STB_LOCAL
+                || !matches!(store.syms.st_other[si] & 0x3, STV_HIDDEN | STV_INTERNAL)
+            {
+                continue;
+            }
+            if let Some(sec_id) = store.syms.sec_id[si]
+                && store.secs.discarded[sec_id as usize]
+            {
+                continue;
+            }
+            if let Some(&g_idx) = global_syms.by_name.get(store.syms.name[si].as_str())
+                && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
+                && matches!(
+                    global_syms.entries[g_idx].resolution,
+                    SymResolution::WeakUndefined { .. }
+                )
+            {
+                hidden_weak_undef[g_idx] = true;
             }
         }
     }
@@ -879,11 +930,13 @@ pub fn apply_export_control(
     plan.object_versions.dedup_by_key(|v| v.gsym_idx);
 
     let any_excluded = excluded_by_archive.iter().any(|&b| b);
+    let any_hidden_weak = hidden_weak_undef.iter().any(|&b| b);
     let has_symbolic = output_kind == OutputKind::SharedLib && symbolic != SymbolicMode::None;
     if script.is_none()
         && dynamic_list.is_none()
         && plan.object_versions.is_empty()
         && !any_excluded
+        && !any_hidden_weak
         && !has_symbolic
     {
         return Ok(plan);
@@ -892,8 +945,8 @@ pub fn apply_export_control(
     plan.versym = vec![VER_NDX_GLOBAL; n];
     plan.force_local = vec![false; n];
     plan.no_preempt = vec![false; n];
-    for (g_idx, &is_excl) in excluded_by_archive.iter().enumerate() {
-        if is_excl {
+    for g_idx in 0..n {
+        if excluded_by_archive[g_idx] || hidden_weak_undef[g_idx] {
             plan.force_local[g_idx] = true;
             plan.versym[g_idx] = VER_NDX_LOCAL;
         }

@@ -10,7 +10,7 @@ use crate::elf::*;
 use crate::gc_icf::{is_unwind_metadata_section, GcResult, MergedStringPool};
 use crate::ingest::{worker_count, ColumnarStore};
 use crate::layout::{
-    compute_static_tls_tprel, decompose_got_addend, ChunkPayload,
+    compute_static_tls_tprel, decompose_got_addend, is_linker_defined_symbol, ChunkPayload,
     DynRelaPlan, DynTagKind, GotKey, LinkLayout, PlacedChunk, VeneerTarget,
 };
 use crate::reloc::{
@@ -147,7 +147,8 @@ pub fn emit_executable(
                 }
                 SymResolution::WeakDef(def) => (STB_WEAK, def.st_type, def.st_other, def.size),
                 SymResolution::CommonDef { max_size, .. } => {
-                    (STB_GLOBAL, STT_OBJECT, 0, max_size)
+                    let vis = if demote_pass { STV_HIDDEN } else { STV_DEFAULT };
+                    (STB_GLOBAL, STT_OBJECT, vis, max_size)
                 }
                 // Only a COPY-relocated DSO object is "defined" here (in its `.bss` slot).
                 SymResolution::SharedDef(sdef) => (sdef.st_bind, STT_OBJECT, 0, sdef.size),
@@ -1562,6 +1563,43 @@ fn scatter_one_chunk(
                         && let Some(&plt_idx) = layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
                     {
                         s_vma = plt_slot_vma(layout.arch, layout.plt_vma, plt_idx);
+                    } else if caller_is_exec
+                        && matches!(
+                            global_syms.entries[g_idx].resolution,
+                            SymResolution::WeakUndefined { .. }
+                        )
+                        && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
+                        && matches!(
+                            (layout.arch, r_type),
+                            (
+                                Arch::AArch64,
+                                R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_CONDBR19
+                            ) | (Arch::X86_64, R_X86_64_PLT32 | R_X86_64_PC32)
+                        )
+                    {
+                        // Locally-bound unresolved weak branch (`StaticExec`, or `STV_HIDDEN`
+                        // `WeakUndefined` in `-pie` / `-shared`):
+                        // - AAELF64 §5.7.6: rewrite `CALL26` / `JUMP26` / `CONDBR19` to `NOP`.
+                        // - x86-64 psABI: write zero displacement (`S + A - P = 0`) in PIC or
+                        //   when `0` is out of signed 32-bit PC-relative range.
+                        if layout.arch == Arch::AArch64 {
+                            let off = r_offset as usize;
+                            if off.checked_add(4).is_some_and(|end| end <= dst.len()) {
+                                write_u32_le(dst, off, 0xd503_201f);
+                                continue;
+                            }
+                        } else {
+                            let p = (pc.vma + r_offset) as i128;
+                            let disp = (s_vma as i128) + (eff_addend as i128) - p;
+                            if layout.output_kind.is_pic_or_dso()
+                                || disp < i32::MIN as i128
+                                || disp > i32::MAX as i128
+                            {
+                                s_vma = ((pc.vma + r_offset) as i64)
+                                    .wrapping_sub(eff_addend)
+                                    as u64;
+                            }
+                        }
                     } else if reloc_needs_got_slot(layout.arch, r_type) {
                         let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
                             layout.arch,

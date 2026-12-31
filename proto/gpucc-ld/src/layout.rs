@@ -836,7 +836,7 @@ fn is_global_sym_preemptible(
                 return false;
             }
             if for_call {
-                def.st_type == STT_FUNC
+                matches!(def.st_type, STT_FUNC | STT_GNU_IFUNC)
             } else {
                 true
             }
@@ -1157,6 +1157,11 @@ fn classify_pre_eh_reloc_target(
                     Err(gpucc_ehframe::RelocTarget::GcDiscarded)
                 }
             }
+            SymResolution::WeakUndefined { .. } | SymResolution::Bottom
+                if !is_linker_defined_symbol(sname) =>
+            {
+                Err(gpucc_ehframe::RelocTarget::GcDiscarded)
+            }
             _ => Ok(PreEhTargetKey::ExternalOrSynth {
                 gsym_idx: g_idx as u32,
                 addend: r_addend,
@@ -1428,6 +1433,23 @@ fn link_final_eh_frame_sections(
                             gpucc_ehframe::RelocTarget::Address(
                                 (base as i64).wrapping_add(r_addend) as u64,
                             )
+                        }
+                        SymResolution::WeakUndefined { .. }
+                        | SymResolution::Undefined { .. }
+                        | SymResolution::Bottom
+                            if !is_linker_defined_symbol(sname) =>
+                        {
+                            if let Some(&plt_idx) =
+                                layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
+                            {
+                                gpucc_ehframe::RelocTarget::Address(
+                                    (plt_slot_vma(arch, layout.plt_vma, plt_idx) as i64)
+                                        .wrapping_add(r_addend)
+                                        as u64,
+                                )
+                            } else {
+                                gpucc_ehframe::RelocTarget::GcDiscarded
+                            }
                         }
                         _ => gpucc_ehframe::RelocTarget::Address(
                             (layout.global_sym_vma[g_idx] as i64).wrapping_add(r_addend) as u64,
@@ -1899,6 +1921,7 @@ pub fn build_layout(
                     }
                     SymResolution::WeakUndefined { .. } => {
                         if is_dynamic
+                            && !sym_export.binds_locally(g_idx)
                             && !is_linker_defined_symbol(sname)
                             && !imported_dynsym_seen.contains_key(&(g_idx as u32))
                         {
@@ -2104,11 +2127,12 @@ pub fn build_layout(
                                     addend: got_target_addend,
                                 });
                             } else if output_kind.is_pic_or_dso() {
-                                let is_abs = matches!(
-                                    *res,
-                                    SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
-                                    if d.sec_id.is_none()
-                                );
+                                let is_abs = matches!(*res, SymResolution::WeakUndefined { .. })
+                                    || matches!(
+                                        *res,
+                                        SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                                        if d.sec_id.is_none()
+                                    );
                                 if !is_abs {
                                     raw_relas_relative
                                         .push(RawDynRela::RelativeGotSlot { slot_idx });
@@ -2148,11 +2172,12 @@ pub fn build_layout(
                         // Non-PIC `DynamicExec`: an unresolved weak reference from a read-only
                         // section binds statically to `0` (no dynamic relocation is created).
                     } else if output_kind.is_pic_or_dso() {
-                        let is_abs = matches!(
-                            *res,
-                            SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
-                            if d.sec_id.is_none()
-                        );
+                        let is_abs = matches!(*res, SymResolution::WeakUndefined { .. })
+                            || matches!(
+                                *res,
+                                SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                                if d.sec_id.is_none()
+                            );
                         if !is_abs {
                             if !sec_is_writable {
                                 return Err(ro_dyn_reloc_err(sname));
@@ -3446,8 +3471,9 @@ pub fn build_layout(
                             let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx);
                             (VeneerTarget::Plt(plt_idx), tv)
                         } else {
-                            // Skip unresolved static `WeakUndefined` (`0`).
-                            if !is_dynamic
+                            // Skip unresolved locally-bound `WeakUndefined` (`0`): AAELF64 rewrites
+                            // the branch to `NOP` instead of synthesizing a veneer to VMA 0.
+                            if !is_linker_defined_symbol(sname)
                                 && matches!(
                                     global_syms.entries[g_idx].resolution,
                                     SymResolution::WeakUndefined { .. }
@@ -3643,25 +3669,32 @@ fn run_single_layout_pass(
 ) -> Result<LinkLayout, LinkError> {
     let is_dynamic = output_kind.is_dynamic();
 
-    // Precompute max `sh_addralign` per `(SegmentKind, out_sec_name)` so `SHT_NOTE` sections of
-    // equal alignment group contiguously into minimal `PT_NOTE` program headers!
-    let mut max_out_align: HashMap<(SegmentKind, String), u64> = HashMap::new();
+    // Precompute max `sh_addralign` per `(SegmentKind, out_sec_name, [note_align])` so `SHT_NOTE`
+    // sections of equal alignment group contiguously into minimal `PT_NOTE` program headers
+    // without ever mixing 4-byte-aligned and 8-byte-aligned notes in one section or `PT_NOTE`!
+    let out_sec_key = |c: &PendingChunk| -> (SegmentKind, String, u64) {
+        let note_al = if c.sh_type == SHT_NOTE {
+            c.align.max(1)
+        } else {
+            0
+        };
+        (c.seg_kind, c.out_sec_name.clone(), note_al)
+    };
+    let mut max_out_align: HashMap<(SegmentKind, String, u64), u64> = HashMap::new();
     for c in &pending {
-        let entry = max_out_align
-            .entry((c.seg_kind, c.out_sec_name.clone()))
-            .or_insert(1);
+        let entry = max_out_align.entry(out_sec_key(c)).or_insert(1);
         *entry = (*entry).max(c.align);
     }
 
     // Sort deterministically by `(seg_kind, is_nobits, order_rank, [note_align], out_sec_name, sort_key)`.
     pending.sort_unstable_by(|a, b| {
         let note_al_a = if a.sh_type == SHT_NOTE {
-            max_out_align[&(a.seg_kind, a.out_sec_name.clone())]
+            max_out_align[&out_sec_key(a)]
         } else {
             0
         };
         let note_al_b = if b.sh_type == SHT_NOTE {
-            max_out_align[&(b.seg_kind, b.out_sec_name.clone())]
+            max_out_align[&out_sec_key(b)]
         } else {
             0
         };
@@ -3672,9 +3705,9 @@ fn run_single_layout_pass(
     });
 
     // Promote first chunk of each coalesced `OutputSection` to max `sh_addralign`!
-    let mut seen_out_sec: HashMap<(SegmentKind, String), bool> = HashMap::new();
+    let mut seen_out_sec: HashMap<(SegmentKind, String, u64), bool> = HashMap::new();
     for c in &mut pending {
-        let key = (c.seg_kind, c.out_sec_name.clone());
+        let key = out_sec_key(c);
         if !seen_out_sec.contains_key(&key) {
             seen_out_sec.insert(key.clone(), true);
             c.align = max_out_align[&key];
@@ -3744,29 +3777,32 @@ fn run_single_layout_pass(
                 i += 1;
                 continue;
             }
-            let sk = pending[i].seg_kind;
-            let nm = pending[i].out_sec_name.clone();
+            let key = out_sec_key(&pending[i]);
             let os_align = pending[i].align.max(1);
             let mut rel_off = 0u64;
-            while i < pending.len() && pending[i].seg_kind == sk && pending[i].out_sec_name == nm {
+            while i < pending.len()
+                && pending[i].sh_type == SHT_NOTE
+                && !pending[i].is_nobits
+                && out_sec_key(&pending[i]) == key
+            {
                 rel_off = align_up(rel_off, pending[i].align) + pending[i].size;
                 i += 1;
             }
             if rel_off > 0 {
-                note_sec_specs.push((sk, nm, os_align, rel_off));
+                note_sec_specs.push((key.0, key.1, os_align, rel_off));
             }
         }
     }
-    let mut note_sec_groups: Vec<Vec<(SegmentKind, String)>> = Vec::new();
+    let mut note_sec_groups: Vec<Vec<(SegmentKind, String, u64)>> = Vec::new();
     let mut prev_note_meta: Option<(SegmentKind, u64, u64)> = None;
     for (sk, nm, os_align, os_size) in note_sec_specs {
         let can_coalesce = prev_note_meta.is_some_and(|(psk, pal, psz)| {
             psk == sk && pal == os_align && (psz % os_align == 0)
         });
         if can_coalesce && let Some(last_grp) = note_sec_groups.last_mut() {
-            last_grp.push((sk, nm));
+            last_grp.push((sk, nm, os_align));
         } else {
-            note_sec_groups.push(vec![(sk, nm)]);
+            note_sec_groups.push(vec![(sk, nm, os_align)]);
         }
         prev_note_meta = Some((sk, os_align, os_size));
     }
@@ -3859,10 +3895,12 @@ fn run_single_layout_pass(
                 }
             }
 
-            let out_sec_idx = if let Some(pos) = output_sections
-                .iter()
-                .position(|os| os.seg_kind == seg_kind && os.name == chunk.out_sec_name)
-            {
+            let out_sec_idx = if let Some(pos) = output_sections.iter().position(|os| {
+                os.seg_kind == seg_kind
+                    && os.name == chunk.out_sec_name
+                    && (chunk.sh_type != SHT_NOTE
+                        || (os.sh_type == SHT_NOTE && os.addralign == chunk.align.max(1)))
+            }) {
                 let os = &mut output_sections[pos];
                 os.addralign = os.addralign.max(chunk.align);
                 let new_end = chunk_vma + chunk.size;
@@ -4072,11 +4110,21 @@ fn run_single_layout_pass(
             let last_key = grp.last().expect("non-empty note group");
             let first_os = output_sections
                 .iter()
-                .find(|os| os.seg_kind == first_key.0 && os.name == first_key.1)
+                .find(|os| {
+                    os.seg_kind == first_key.0
+                        && os.name == first_key.1
+                        && os.sh_type == SHT_NOTE
+                        && os.addralign == first_key.2
+                })
                 .expect("placed first SHT_NOTE section");
             let last_os = output_sections
                 .iter()
-                .find(|os| os.seg_kind == last_key.0 && os.name == last_key.1)
+                .find(|os| {
+                    os.seg_kind == last_key.0
+                        && os.name == last_key.1
+                        && os.sh_type == SHT_NOTE
+                        && os.addralign == last_key.2
+                })
                 .expect("placed last SHT_NOTE section");
             NoteSegmentPlan {
                 file_offset: first_os.file_offset,
