@@ -148,7 +148,7 @@ fn run_optional_vulkan_zero_copy_prescan(sources: &[(String, String)]) -> Result
         .iter()
         .find(|p| p.supports_gpucc_bda_compute() && p.has_coherent_cached_unified_memory())
         .or_else(|| probes.iter().find(|p| p.supports_gpucc_bda_compute()))
-        .ok_or_else(|| "no Vulkan 1.3+ BDA compute device found".to_string())?;
+        .ok_or_else(|| "no Vulkan 1.4+ BDA compute device found".to_string())?;
 
     let engine = VulkanComputeEngine::new(&inst, chosen)?;
     let total_bytes: usize = sources.iter().map(|(_, s)| s.len()).sum();
