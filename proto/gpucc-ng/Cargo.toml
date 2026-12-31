@@ -14,3 +14,5 @@ gpucc-ir = { path = "../gpucc-ir" }
 gpucc-ld = { path = "../gpucc-ld" }
 gpucc-vk = { path = "../gpucc-vk" }
 gpucc-driver = { path = "../gpucc-driver" }
+gpucc-preproc = { path = "../gpucc-preproc" }
+gpucc-as = { path = "../gpucc-as" }

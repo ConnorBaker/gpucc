@@ -37,9 +37,11 @@ version = "0.1.0"
 name = "gpucc-ng"
 version = "0.1.0"
 dependencies = [
+ "gpucc-as",
  "gpucc-driver",
  "gpucc-ir",
  "gpucc-ld",
+ "gpucc-preproc",
  "gpucc-vk",
 ]
 
