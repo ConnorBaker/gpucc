@@ -46,6 +46,7 @@ rustPlatform.buildRustPackage {
       ../proto/gpucc-ir
       ../proto/gpucc-ld
       ../proto/gpucc-vk
+      ../proto/gpucc-hal
       ../proto/gpucc-ng
       ../proto/gpucc-clang-bridge
     ]) (lib.fileset.maybeMissing ../proto/target);

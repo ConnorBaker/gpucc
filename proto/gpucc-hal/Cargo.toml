@@ -1,0 +1,14 @@
+[package]
+name = "gpucc-hal"
+version = "0.1.0"
+edition = "2024"
+description = "Hybrid CPU / Vulkan 1.4 ComputeBackend adapter between gpucc-ir's algebraic passes and gpucc-vk's zero-copy scan engine"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gpucc_hal"
+path = "src/lib.rs"
+
+[dependencies]
+gpucc-ir = { path = "../gpucc-ir" }
+gpucc-vk = { path = "../gpucc-vk" }

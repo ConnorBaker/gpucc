@@ -1,0 +1,1148 @@
+//! Bit-exactness of `gpucc_hal::HybridBackend` against gpucc-ir's CPU backends.
+//!
+//! 1. gpucc-ir's own test corpora compile to byte-identical ELF / PTX through
+//!    `compile_pipeline` + `emit_target_artifact_with_backend` on `SequentialBackend`,
+//!    `ParallelCpuBackend`, a CPU-only `HybridBackend`, and a `HybridBackend` on every Vulkan
+//!    device present (NVIDIA GB10, Mesa lavapipe).
+//! 2. The scans those passes perform, replayed through the typed Vulkan path with every scan
+//!    forced onto the device, reproduce the passes' own results (lexical states, delimiter depths,
+//!    struct layouts, Euler-tour depths) exactly.
+//! 3. Randomised scans of every mapped monoid match `SequentialBackend` on every device.
+//!
+//! GPU cases are skipped when `GPUCC_PURE_SANDBOX` or `GPUCC_FORCE_CPU` is set. On a machine with
+//! an NVIDIA device node and no ICD overrides, a missing NVIDIA or lavapipe device is a failure.
+
+use gpucc_hal::{
+    DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
+    SelectionEnv, WaveDevicePreference, select_backend,
+};
+use gpucc_ir::algebra::{ComputeBackend, Monoid, Opposite, ParallelCpuBackend, SequentialBackend};
+use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic, analyze_delimiters};
+use gpucc_ir::layout_euler::{
+    AffineAlign, EulerMonoid, NO_NODE, align_up, build_euler_tour, layout_struct,
+};
+use gpucc_ir::lexer::{DfaEndo, LexState, TokKind, lex_source, scan_lexical_states};
+use gpucc_ir::liveness::LivenessTransfer;
+use gpucc_ir::{EmitOptions, TargetArch, compile_pipeline, emit_target_artifact_with_backend};
+use gpucc_vk::wave_batch::AdaptiveWaveEngine;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// Corpora (copied from gpucc-ir's tests so both crates compile the same programs)
+// ============================================================================
+
+struct Corpus {
+    name: &'static str,
+    tus: Vec<(String, String)>,
+    targets: &'static [TargetArch],
+}
+
+impl Corpus {
+    fn refs(&self) -> Vec<(&str, &str)> {
+        self.tus
+            .iter()
+            .map(|(name, src)| (name.as_str(), src.as_str()))
+            .collect()
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.tus.iter().map(|(_, src)| src.len()).sum()
+    }
+}
+
+const HOST_TARGETS: &[TargetArch] = &[TargetArch::AArch64, TargetArch::X86_64];
+const ALL_TARGETS: &[TargetArch] = &[TargetArch::AArch64, TargetArch::X86_64, TargetArch::Ptx];
+const PTX_ONLY: &[TargetArch] = &[TargetArch::Ptx];
+
+const MIX_TEMPLATE: &str =
+    "template<typename T> T mix_t(T a, T b) { return (a + b) * (a - b + 3); }\n";
+
+fn round3_function(t: usize, k: usize) -> String {
+    format!(
+        "int fn_{t}_{k}(int x, int y) {{\n\
+            int acc = mix_t<int>(x + {k}, y + {t});\n\
+            int i = 0;\n\
+            while (i < 16) {{ acc = acc + (x * i) - (y + {k}); i = i + 1; }}\n\
+            return acc;\n\
+         }}\n"
+    )
+}
+
+/// `gpucc-ir/tests/redteam_regressions.rs::round3_parallel_64_tu_bit_exact_and_peephole_kernels`:
+/// 64 TUs x 12 functions + the cross-TU `mix_t<int>` template.
+fn round3_64_tu() -> Corpus {
+    let tus = (0..64usize)
+        .map(|t| {
+            let mut src = String::from(MIX_TEMPLATE);
+            for k in 0..12usize {
+                src.push_str(&round3_function(t, k));
+            }
+            (format!("tu_{t}.c"), src)
+        })
+        .collect();
+    Corpus {
+        name: "round3 64-TU (768 functions)",
+        tus,
+        targets: HOST_TARGETS,
+    }
+}
+
+/// The round3 program shape as one translation unit of 1024 functions. With a single TU gpucc-ir
+/// hands the lexer and delimiter scans to the backend instead of pinning them to
+/// `SequentialBackend`, and at about 155 kB this is the corpus whose Pass 1 scan is longer than
+/// the measured GB10 grain.
+fn round3_monolithic() -> Corpus {
+    let mut src = String::from(MIX_TEMPLATE);
+    for t in 0..64usize {
+        for k in 0..16usize {
+            src.push_str(&round3_function(t, k));
+        }
+    }
+    Corpus {
+        name: "round3 shape as 1 TU (1024 functions)",
+        tus: vec![("monolith.c".to_string(), src)],
+        targets: HOST_TARGETS,
+    }
+}
+
+/// `gpucc-ir/tests/end_to_end_toolchains.rs::HETEROGENEOUS_SHARED_HEADER_AND_KERNEL`.
+const HETEROGENEOUS_SHARED_HEADER_AND_KERNEL: &str = r#"
+struct MixedRecord {
+    char tag;
+    int a;
+    char mid;
+    long b;
+    int tail;
+};
+
+extern int host_callback(int x);
+
+template<typename T>
+__host__ __device__ T scale_add(T a, T x, T y) {
+    return a * x + y;
+}
+
+__device__ float clamp_nonneg(float v) {
+    if (v < 0.0f) {
+        return 0.0f;
+    }
+    return v;
+}
+
+__global__ void saxpy_clamp_kernel(int n, float alpha, const float* x, const float* y, float* out) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n) {
+        float raw = scale_add<float>(alpha, x[idx], y[idx]);
+        out[idx] = clamp_nonneg(raw);
+    }
+}
+
+__global__ void strided_vecadd_kernel(int n, const int* a, const int* b, int* out) {
+    int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    int stride = blockDim.x * gridDim.x;
+    int i = tid;
+    while (i < n) {
+        out[i] = scale_add<int>(1, a[i], b[i]);
+        i += stride;
+    }
+}
+
+int eval_struct_and_exprs(struct MixedRecord* rec, int a, int b, int c) {
+    /* Verify Pass 4 AffineAlign offsets match GCC AAPCS64 layout AND
+       Pass 3 ANSV left-associativity (`10 - 3 - 2 == 5`) + unary/binary (`-(a + b) * -c`)! */
+    int left_assoc = 10 - 3 - 2;
+    int unary_mix = -(a + b) * -c + (-a - -b);
+    int struct_sum = (int)rec->tag + rec->a + (int)rec->mid + (int)rec->b + rec->tail;
+    return left_assoc + unary_mix + struct_sum;
+}
+
+int eval_loop_and_calls(int n, int step) {
+    int acc = 0;
+    int i = 0;
+    while (i < n) {
+        int tmp = (i * 4) + 2;
+        acc = acc + step + (tmp - tmp);
+        i = i + 1;
+    }
+    /* Two consecutive external calls: first return value & `n` cross a `bl` call! */
+    int cb = host_callback(acc) + host_callback(n);
+    return cb;
+}
+
+int read_rodata_magic(int idx) {
+    const char* banner = "GPUCC_FLAT_MLIR";
+    return (int)banner[idx];
+}
+"#;
+
+fn heterogeneous_cuda() -> Corpus {
+    Corpus {
+        name: "heterogeneous kernel.cu (1 TU)",
+        tus: vec![(
+            "kernel.cu".to_string(),
+            HETEROGENEOUS_SHARED_HEADER_AND_KERNEL.to_string(),
+        )],
+        targets: ALL_TARGETS,
+    }
+}
+
+/// `end_to_end_toolchains.rs::cross_module_5_tu_template_monomorphization_deduplication`.
+fn five_tu_templates() -> Corpus {
+    const SCALE_ADD: &str = "template<typename T>\n\
+        __host__ __device__ T scale_add(T a, T x, T y) { return a * x + y; }\n";
+    let tail = [
+        ("tu2.cu", "int tu2_fn(int x) { return scale_add<int>(2, x, 5); }\n"),
+        ("tu3.cu", "int tu3_fn(int x) { return scale_add(3, x, 7); }\n"),
+        ("tu4.cu", "long tu4_fn(long x) { return scale_add<long>(4, x, 9); }\n"),
+        (
+            "tu5.cu",
+            "int tu5_fn(int x, long y) { return scale_add<int>(5, x, 1) + \
+             (int)scale_add<long>(2, y, 3); }\n",
+        ),
+    ];
+    let mut tus = vec![(
+        "tu1.cu".to_string(),
+        HETEROGENEOUS_SHARED_HEADER_AND_KERNEL.to_string(),
+    )];
+    for (name, body) in tail {
+        tus.push((name.to_string(), format!("{SCALE_ADD}{body}")));
+    }
+    Corpus {
+        name: "5-TU C++ template dedup (.cu)",
+        tus,
+        targets: ALL_TARGETS,
+    }
+}
+
+/// `redteam_regressions.rs::critical2_3_6_high5_ptx_traps_and_configurable_gpu_arch`.
+fn ptx_traps() -> Corpus {
+    let src = r#"
+        struct BigPair {
+            long a;
+            long b;
+        };
+
+        __device__ int dev_inc(int v) { return v + 1; }
+
+        __global__ void byte_copy(const char* src, char* dst, int n) {
+            int tid = threadIdx.x;
+            if (tid < n) {
+                dst[tid] = src[tid] + (char)dev_inc(0);
+            }
+        }
+
+        __global__ void ptr_null_check(int* out, int val) {
+            if ((out != (int*)0) && (val > 0)) {
+                out[0] = val;
+            }
+        }
+
+        __global__ void struct_by_val(struct BigPair p, long* out) {
+            out[0] = p.a;
+            out[1] = p.b;
+        }
+    "#;
+    Corpus {
+        name: "CUDA traps.cu (1 TU)",
+        tus: vec![("traps.cu".to_string(), src.to_string())],
+        targets: PTX_ONLY,
+    }
+}
+
+/// `c99_abi_and_pic.rs::ptx_f64_double_kernel_verification`.
+fn ptx_daxpy() -> Corpus {
+    let src = r#"
+        __global__ void daxpy_c99_kernel(
+            uint32_t n,
+            double alpha,
+            const double* x,
+            const double* y,
+            double* out
+        ) {
+            uint32_t tid = (uint32_t)(blockIdx.x * blockDim.x + threadIdx.x);
+            if (tid < n) {
+                double v = alpha * x[tid] + y[tid];
+                out[tid] = (v > 0.0) ? v : -v;
+            }
+        }
+    "#;
+    Corpus {
+        name: "CUDA daxpy.cu f64 (1 TU)",
+        tus: vec![("daxpy.cu".to_string(), src.to_string())],
+        targets: PTX_ONLY,
+    }
+}
+
+fn corpora() -> Vec<Corpus> {
+    vec![
+        round3_64_tu(),
+        round3_monolithic(),
+        heterogeneous_cuda(),
+        five_tu_templates(),
+        ptx_traps(),
+        ptx_daxpy(),
+    ]
+}
+
+// ============================================================================
+// Backends under test
+// ============================================================================
+
+const CHILD_ENV: &str = "GPUCC_HAL_TEST_CHILD";
+const COMPILE_TEST: &str = "compiled_artifacts_are_byte_identical_across_backends";
+const REPLAY_TEST: &str = "pass_scans_replayed_on_vulkan_match_the_cpu_passes";
+const RANDOM_TEST: &str = "randomized_typed_scans_match_sequential_on_every_backend";
+const CONCURRENT_TEST: &str = "concurrent_typed_scans_share_one_engine_and_stay_exact";
+const SELECT_TEST: &str = "select_backend_follows_the_environment_and_device_rules";
+
+/// Same convention as gpucc-vk's tests: on a machine with an NVIDIA device node and no ICD
+/// overrides, both the NVIDIA GPU and Mesa lavapipe must be present.
+fn expect_dual_default_icds() -> bool {
+    std::path::Path::new("/dev/nvidia0").exists()
+        && SelectionEnv::from_process_env().forbids_vulkan().is_none()
+        && std::env::var_os("VK_DRIVER_FILES").is_none()
+        && std::env::var_os("VK_ICD_FILENAMES").is_none()
+}
+
+/// One Vulkan engine per device for the whole test binary; every test builds its own
+/// `HybridBackend` (own counters and buffer pools) on top of these shared engines.
+fn device_engines() -> &'static [(String, Arc<AdaptiveWaveEngine>)] {
+    static ENGINES: OnceLock<Vec<(String, Arc<AdaptiveWaveEngine>)>> = OnceLock::new();
+    ENGINES.get_or_init(|| {
+        if let Some(var) = SelectionEnv::from_process_env().forbids_vulkan() {
+            eprintln!("SKIP all Vulkan cases: {var} is set");
+            return Vec::new();
+        }
+        let mut engines = Vec::new();
+        for (label, preference) in [
+            ("NVIDIA GPU", WaveDevicePreference::NameContains("nvidia".to_string())),
+            ("Mesa lavapipe", WaveDevicePreference::Kind(DeviceKind::Cpu)),
+        ] {
+            let backend = HybridBackend::new(HalConfig::for_device(preference));
+            match (backend.vulkan_device(), backend.wave_engine()) {
+                (Some(probe), Some(engine)) => {
+                    assert!(probe.supports_gpucc_bda_compute());
+                    assert!(probe.has_coherent_cached_unified_memory());
+                    let name = format!(
+                        "{} (Vulkan {})",
+                        probe.device_name,
+                        probe.api_version_string()
+                    );
+                    engines.push((name, Arc::clone(engine)));
+                }
+                _ => {
+                    let reason = backend.cpu_reason().unwrap_or("no reason").to_string();
+                    assert!(
+                        !expect_dual_default_icds(),
+                        "expected a live {label} Vulkan 1.4 device: {reason}"
+                    );
+                    eprintln!("SKIP {label}: {reason}");
+                }
+            }
+        }
+        engines
+    })
+}
+
+/// A fresh `HybridBackend` per device, sharing that device's engine.
+fn device_backends(grain: GrainPolicy) -> Vec<(String, HybridBackend)> {
+    device_engines()
+        .iter()
+        .map(|(name, engine)| {
+            let config = HalConfig {
+                grain,
+                ..HalConfig::default()
+            };
+            let backend = HybridBackend::with_wave_engine(Arc::clone(engine), config);
+            assert!(backend.is_vulkan());
+            (name.clone(), backend)
+        })
+        .collect()
+}
+
+/// Every scan of a mapped monoid goes to the device.
+fn everything_on_gpu() -> GrainPolicy {
+    GrainPolicy::Fixed(GrainTable::uniform(1))
+}
+
+fn cpu_only_hybrid() -> HybridBackend {
+    HybridBackend::cpu_only(ParallelCpuBackend::default())
+}
+
+// ============================================================================
+// 1. Whole-pipeline byte identity
+// ============================================================================
+
+fn compile_corpus<B: ComputeBackend>(corpus: &Corpus, backend: &B) -> (Vec<Vec<u8>>, Duration) {
+    let started = Instant::now();
+    let pipeline = compile_pipeline(&corpus.refs(), backend)
+        .unwrap_or_else(|e| panic!("{}: compile_pipeline failed: {e}", corpus.name));
+    let opts = EmitOptions::default();
+    let artifacts = corpus
+        .targets
+        .iter()
+        .map(|&target| {
+            emit_target_artifact_with_backend(&pipeline, target, &opts, backend)
+                .unwrap_or_else(|e| panic!("{}: emit {target:?} failed: {e}", corpus.name))
+        })
+        .collect();
+    (artifacts, started.elapsed())
+}
+
+fn assert_same_artifacts(corpus: &Corpus, label: &str, got: &[Vec<u8>], reference: &[Vec<u8>]) {
+    assert_eq!(got.len(), reference.len());
+    for ((target, got), reference) in corpus.targets.iter().zip(got).zip(reference) {
+        assert!(!reference.is_empty(), "{}: empty {target:?} artifact", corpus.name);
+        assert!(
+            got == reference,
+            "{}: {target:?} artifact from {label} differs from SequentialBackend \
+             ({} vs {} bytes)",
+            corpus.name,
+            got.len(),
+            reference.len()
+        );
+    }
+}
+
+#[test]
+fn compiled_artifacts_are_byte_identical_across_backends() {
+    let par = ParallelCpuBackend::default();
+    let hybrid_cpu = cpu_only_hybrid();
+    // Default grain policy: exactly what `select_backend()` would hand the compiler.
+    let devices = device_backends(GrainPolicy::default());
+
+    let mut header = vec![
+        "SequentialBackend".to_string(),
+        format!("ParallelCpuBackend x{}", par.num_threads),
+        "Hybrid (CPU only)".to_string(),
+    ];
+    header.extend(devices.iter().map(|(name, _)| format!("Hybrid on {name}")));
+
+    let mut rows = Vec::new();
+    for corpus in corpora() {
+        let (reference, seq_time) = compile_corpus(&corpus, &SequentialBackend);
+        let mut times = vec![seq_time];
+
+        let (artifacts, time) = compile_corpus(&corpus, &par);
+        assert_same_artifacts(&corpus, "ParallelCpuBackend", &artifacts, &reference);
+        times.push(time);
+
+        let (artifacts, time) = compile_corpus(&corpus, &hybrid_cpu);
+        assert_same_artifacts(&corpus, "HybridBackend (CPU only)", &artifacts, &reference);
+        times.push(time);
+
+        for (name, backend) in &devices {
+            let (artifacts, time) = compile_corpus(&corpus, backend);
+            assert_same_artifacts(&corpus, name, &artifacts, &reference);
+            times.push(time);
+        }
+
+        let bytes: usize = reference.iter().map(Vec::len).sum();
+        rows.push((corpus, bytes, times));
+    }
+
+    // Through `ComputeBackend`'s generic methods no scan can reach the device (see the README);
+    // if this ever changes, the README's GPU/CPU pass list has to change with it.
+    for (name, backend) in &devices {
+        let stats = backend.stats();
+        assert_eq!(stats.gpu_scans(), 0, "{name}:\n{stats}");
+        assert!(stats.total_calls() > 0 && stats.compile_batches > 0, "{name}:\n{stats}");
+        assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
+    }
+    assert_eq!(hybrid_cpu.stats().gpu_scans(), 0);
+
+    let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
+    println!(
+        "\nWall time of compile_pipeline + emit for every listed target: ONE run per cell, \
+         {profile} profile, not a benchmark."
+    );
+    println!("All artifacts byte-identical to SequentialBackend's.");
+    for (corpus, bytes, times) in &rows {
+        println!(
+            "  {} [{} TU, {} source bytes, targets {:?}, {} artifact bytes]",
+            corpus.name,
+            corpus.tus.len(),
+            corpus.total_bytes(),
+            corpus.targets,
+            bytes
+        );
+        for (label, time) in header.iter().zip(times) {
+            println!("    {:<52} {:>10.3} ms", label, time.as_secs_f64() * 1e3);
+        }
+    }
+}
+
+// ============================================================================
+// 2. Pass scans replayed through the typed Vulkan path
+// ============================================================================
+
+fn product_of(kind: TokKind) -> ProductBicyclic {
+    let mut lanes = [Bicyclic::identity(); 3];
+    match kind {
+        TokKind::LBrace => lanes[0].opens = 1,
+        TokKind::RBrace => lanes[0].closes = 1,
+        TokKind::LParen => lanes[1].opens = 1,
+        TokKind::RParen => lanes[1].closes = 1,
+        TokKind::LBracket => lanes[2].opens = 1,
+        TokKind::RBracket => lanes[2].closes = 1,
+        _ => {}
+    }
+    ProductBicyclic(lanes)
+}
+
+fn untagged_of(kind: TokKind) -> Bicyclic {
+    match kind {
+        TokKind::LBrace | TokKind::LParen | TokKind::LBracket => Bicyclic { closes: 0, opens: 1 },
+        TokKind::RBrace | TokKind::RParen | TokKind::RBracket => Bicyclic { closes: 1, opens: 0 },
+        _ => Bicyclic::identity(),
+    }
+}
+
+/// Run each algebraic pass of gpucc-ir on `src` with `SequentialBackend`, redo its prefix scan on
+/// `hal`'s typed path from the same scan input, and compare the pass-level results.
+/// Returns how many non-empty scans were issued.
+fn replay_tu(hal: &HybridBackend, src: &str) -> u64 {
+    let seq = SequentialBackend;
+    let bytes = src.as_bytes();
+    let mut scans = 0u64;
+    let mut count = |len: usize| scans += u64::from(len > 0);
+
+    // Pass 1: lexical states (`lexer::scan_lexical_states`).
+    let endos: Vec<DfaEndo> = (0..bytes.len())
+        .map(|i| DfaEndo::from_window(bytes, i))
+        .collect();
+    count(endos.len());
+    let states: Vec<LexState> = hal
+        .exclusive_scan_static(&endos)
+        .iter()
+        .map(|prefix| prefix.apply(LexState::NormalCode))
+        .collect();
+    assert!(states == scan_lexical_states(bytes, &seq), "Pass 1 lexical states differ");
+
+    // Pass 2: per-family delimiter depths (`dyck::analyze_delimiters`, `ProductBicyclic`).
+    let tokens = lex_source(src, &seq);
+    let tree = analyze_delimiters(&tokens, &seq).expect("corpus delimiters are balanced");
+    let product: Vec<ProductBicyclic> = tokens.kinds.iter().map(|&k| product_of(k)).collect();
+    count(product.len());
+    let kind_depths: Vec<[u32; 3]> = hal
+        .exclusive_scan_static(&product)
+        .iter()
+        .map(|p| [p.0[0].opens, p.0[1].opens, p.0[2].opens])
+        .collect();
+    assert!(kind_depths == tree.kind_depths, "Pass 2 per-family depths differ");
+
+    // Pass 2, untagged projection: total nesting depth entering each token (`Bicyclic`).
+    let untagged: Vec<Bicyclic> = tokens.kinds.iter().map(|&k| untagged_of(k)).collect();
+    count(untagged.len());
+    let (prefixes, total) = hal.exclusive_scan_with_total_static(&untagged);
+    let depth: Vec<u32> = prefixes.iter().map(|prefix| prefix.opens).collect();
+    assert!(depth == tree.depth, "Pass 2 nesting depths differ");
+    assert_eq!(total, Bicyclic::identity(), "balanced source must reduce to the identity");
+
+    // Pass 4: Euler-tour depth and subtree size (`layout_euler::build_euler_tour`) over the
+    // delimiter forest of the TU, with `{` as the scope nodes.
+    let parents: Vec<u32> = tree.parent_open.clone();
+    assert!(parents.iter().all(|&p| p == NO_NODE || (p as usize) < parents.len()));
+    let is_scope: Vec<bool> = tokens.kinds.iter().map(|&k| k == TokKind::LBrace).collect();
+    let euler = build_euler_tour(&parents, &is_scope, &seq);
+    let weights: Vec<EulerMonoid> = euler
+        .tour_events
+        .iter()
+        .map(|&event| if event & 1 == 0 { EulerMonoid::enter() } else { EulerMonoid::exit() })
+        .collect();
+    count(weights.len());
+    let scan = hal.exclusive_scan_static(&weights);
+    for v in 0..parents.len() {
+        let (enter, exit) = (euler.enter_pos[v] as usize, euler.exit_pos[v] as usize);
+        assert_eq!(scan[enter].delta_depth as u32, euler.depth[v], "Pass 4 depth of node {v}");
+        assert_eq!(
+            scan[exit].enter_count - scan[enter].enter_count,
+            euler.subtree_size[v],
+            "Pass 4 subtree size of node {v}"
+        );
+    }
+
+    // Pass 4: struct layout (`layout_euler::layout_struct`) of a struct with one field per
+    // source byte (capped), alignment and size derived from the byte.
+    let fields: Vec<(u32, u32)> = bytes
+        .iter()
+        .take(20_000)
+        .map(|&b| (1u32 << (b % 5), u32::from(b % 23) + 1))
+        .collect();
+    let layout = layout_struct(&fields, &seq);
+    let elems: Vec<AffineAlign> = fields
+        .iter()
+        .map(|&(align, size)| AffineAlign::field(align, size))
+        .collect();
+    count(elems.len());
+    let (prefixes, total) = hal.exclusive_scan_with_total_static(&elems);
+    let offsets: Vec<u32> = prefixes
+        .iter()
+        .zip(&fields)
+        .map(|(prefix, &(align, _))| align_up(prefix.apply(0), align))
+        .collect();
+    assert!(offsets == layout.field_offsets, "Pass 4 field offsets differ");
+    if !fields.is_empty() {
+        assert_eq!(total.align, layout.align);
+        assert_eq!(total.apply(0), layout.raw_size);
+        assert_eq!(align_up(total.apply(0), total.align), layout.total_size);
+    }
+    scans
+}
+
+#[test]
+fn pass_scans_replayed_on_vulkan_match_the_cpu_passes() {
+    let devices = device_backends(everything_on_gpu());
+    if devices.is_empty() {
+        eprintln!("SKIP {REPLAY_TEST}: no Vulkan device under test");
+    }
+    let corpora = corpora();
+    for (name, hal) in &devices {
+        let started = Instant::now();
+        let mut expected = 0u64;
+        for corpus in &corpora {
+            for (_, src) in &corpus.tus {
+                expected += replay_tu(hal, src);
+            }
+        }
+        let stats = hal.stats();
+        assert_eq!(stats.gpu_scans(), expected, "{name}: every scan must run on Vulkan\n{stats}");
+        assert_eq!(stats.cpu_calls(), 0, "{name}:\n{stats}");
+        assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
+        assert!(stats.unified_buffer_reuses > stats.unified_buffer_allocations, "{name}:\n{stats}");
+        for class in [
+            MonoidClass::DfaEndo,
+            MonoidClass::ProductBicyclic,
+            MonoidClass::Bicyclic,
+            MonoidClass::EulerMonoid,
+            MonoidClass::AffineAlign,
+        ] {
+            assert!(stats.class(class).calls(Route::Gpu) > 0, "{name}: {class:?}\n{stats}");
+        }
+        println!(
+            "{name}: {expected} pass scans replayed on Vulkan, all bit-exact, in {:.1} ms \
+             (single run)\n{stats}",
+            started.elapsed().as_secs_f64() * 1e3
+        );
+    }
+
+    // The same replay on a CPU-only backend exercises the fallback half of the typed path.
+    let cpu = cpu_only_hybrid();
+    let mut expected = 0u64;
+    for corpus in corpora.iter().filter(|corpus| corpus.tus.len() < 8) {
+        for (_, src) in &corpus.tus {
+            expected += replay_tu(&cpu, src);
+        }
+    }
+    let stats = cpu.stats();
+    assert_eq!(stats.gpu_scans(), 0);
+    assert_eq!(stats.cpu_calls(), expected);
+}
+
+// ============================================================================
+// 3. Randomised scans of every mapped monoid
+// ============================================================================
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+fn random_dfa(rng: &mut Rng) -> DfaEndo {
+    const BYTES: &[u8] = b"/*\"'\\\nR(x) #";
+    let pick = |rng: &mut Rng| BYTES[rng.below(BYTES.len() as u64) as usize];
+    DfaEndo::from_bytes(pick(rng), Some(pick(rng)), Some(pick(rng)))
+}
+
+fn random_affine(rng: &mut Rng) -> AffineAlign {
+    AffineAlign::field(1 << rng.below(7), rng.below(257) as u32)
+}
+
+fn random_bicyclic(rng: &mut Rng) -> Bicyclic {
+    Bicyclic {
+        closes: rng.below(3) as u32,
+        opens: rng.below(3) as u32,
+    }
+}
+
+fn random_product(rng: &mut Rng) -> ProductBicyclic {
+    ProductBicyclic([random_bicyclic(rng), random_bicyclic(rng), random_bicyclic(rng)])
+}
+
+fn random_euler(rng: &mut Rng) -> EulerMonoid {
+    EulerMonoid {
+        delta_depth: rng.below(7) as i32 - 3,
+        enter_count: rng.below(3) as u32,
+    }
+}
+
+fn check_scans<M>(label: &str, hal: &HybridBackend, len: usize, sample: fn(&mut Rng) -> M) -> u64
+where
+    M: Monoid + PartialEq + core::fmt::Debug + 'static,
+{
+    let mut rng = Rng(0xC0FF_EE00 ^ (len as u64).wrapping_mul(0x9E37_79B9));
+    let items: Vec<M> = (0..len).map(|_| sample(&mut rng)).collect();
+    let what = std::any::type_name::<M>();
+    assert!(
+        hal.inclusive_scan_static(&items) == SequentialBackend.inclusive_scan(&items),
+        "{label}: inclusive scan of {len} x {what} differs"
+    );
+    let (prefixes, total) = hal.exclusive_scan_with_total_static(&items);
+    let (ref_prefixes, ref_total) = SequentialBackend.exclusive_scan_with_total(&items);
+    assert!(prefixes == ref_prefixes, "{label}: exclusive scan of {len} x {what} differs");
+    assert_eq!(total, ref_total, "{label}: total of {len} x {what} differs");
+    assert!(hal.exclusive_scan_static(&items) == ref_prefixes);
+    3
+}
+
+/// Lengths around the kernel workgroup, the parallel codec grain and the pool sizes.
+const RANDOM_LENGTHS: [usize; 11] =
+    [1, 2, 3, 255, 256, 257, 4_097, 16_385, 65_537, 131_073, 300_001];
+
+fn check_all_monoids(label: &str, hal: &HybridBackend) -> u64 {
+    let mut scans = 0;
+    for len in RANDOM_LENGTHS {
+        scans += check_scans(label, hal, len, random_dfa);
+        scans += check_scans(label, hal, len, random_affine);
+        scans += check_scans(label, hal, len, random_bicyclic);
+        scans += check_scans(label, hal, len, random_product);
+        scans += check_scans(label, hal, len, random_euler);
+    }
+    // Empty inputs take the CPU route and must still be right.
+    let empty: [DfaEndo; 0] = [];
+    assert!(hal.inclusive_scan_static(&empty).is_empty());
+    let (prefixes, total) = hal.exclusive_scan_with_total_static(&empty);
+    assert!(prefixes.is_empty() && total == DfaEndo::identity());
+    scans
+}
+
+#[test]
+fn randomized_typed_scans_match_sequential_on_every_backend() {
+    for (name, hal) in device_backends(everything_on_gpu()) {
+        let scans = check_all_monoids(&name, &hal);
+        let stats = hal.stats();
+        assert_eq!(stats.gpu_scans(), scans, "{name}:\n{stats}");
+        assert_eq!(stats.calls(Route::CpuBelowGrain), 2, "{name}: the two empty scans\n{stats}");
+        assert_eq!(stats.cpu_calls(), 2, "{name}:\n{stats}");
+        assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
+        println!("{name}: {scans} randomised typed scans bit-exact on Vulkan");
+    }
+    let cpu = cpu_only_hybrid();
+    let scans = check_all_monoids("CPU only", &cpu);
+    assert_eq!(cpu.stats().gpu_scans(), 0);
+    assert_eq!(cpu.stats().cpu_calls(), scans + 2);
+}
+
+// ============================================================================
+// 4. Routing: fallbacks are taken, exact, and counted
+// ============================================================================
+
+#[test]
+fn fallback_routes_are_exact_and_counted_per_monoid() {
+    let grain = GrainPolicy::Fixed(GrainTable::uniform(1_000));
+    let mut backends = device_backends(grain);
+    let forced_cpu = HalConfig {
+        grain,
+        ..HalConfig::for_device(WaveDevicePreference::ForceCpu)
+    };
+    backends.push(("CPU only".to_string(), HybridBackend::new(forced_cpu)));
+    for (name, hal) in backends {
+        let on_device = hal.is_vulkan();
+        let big_route = if on_device { Route::Gpu } else { Route::CpuNoDevice };
+
+        // Below the grain.
+        let few: Vec<Bicyclic> = (0..10).map(|_| Bicyclic { closes: 0, opens: 1 }).collect();
+        assert_eq!(hal.inclusive_scan_static(&few), SequentialBackend.inclusive_scan(&few));
+        // At the grain.
+        let many: Vec<Bicyclic> = (0..1_000).map(|_| Bicyclic { closes: 0, opens: 1 }).collect();
+        assert_eq!(hal.planned_route::<Bicyclic>(many.len()), big_route);
+        assert_eq!(hal.inclusive_scan_static(&many), SequentialBackend.inclusive_scan(&many));
+
+        // A monoid with no GPU kernel: the tagged Dyck monoid of Pass 2.
+        let dyck: Vec<DyckMonoid> = (0..3_000)
+            .map(|i| DyckMonoid::from_tok_kind(if i % 2 == 0 { TokKind::LParen } else { TokKind::RParen }))
+            .collect();
+        assert_eq!(hal.planned_route::<DyckMonoid>(dyck.len()), Route::CpuNoKernel);
+        assert_eq!(hal.inclusive_scan_static(&dyck), SequentialBackend.inclusive_scan(&dyck));
+
+        // Outside the exact domain of the EulerMonoid embedding (sum of |delta| exceeds i32::MAX)
+        // although no partial sum overflows: the scan must fall back, not approximate.
+        let swing: Vec<EulerMonoid> = (0..2_000)
+            .map(|i| EulerMonoid {
+                delta_depth: if i % 2 == 0 { i32::MAX } else { -i32::MAX },
+                enter_count: 1,
+            })
+            .collect();
+        assert_eq!(
+            hal.exclusive_scan_with_total_static(&swing),
+            SequentialBackend.exclusive_scan_with_total(&swing)
+        );
+
+        // The trait path: same results, counted as opaque (or no-device) when large enough.
+        assert_eq!(hal.inclusive_scan(&many), SequentialBackend.inclusive_scan(&many));
+        assert_eq!(hal.exclusive_scan(&few), SequentialBackend.exclusive_scan(&few));
+        assert_eq!(hal.inclusive_scan(&dyck), SequentialBackend.inclusive_scan(&dyck));
+        assert_eq!(hal.reduce(&many), SequentialBackend.reduce(&many));
+        let heads: Vec<bool> = (0..many.len()).map(|i| i % 97 == 0).collect();
+        assert_eq!(
+            hal.segmented_inclusive_scan(&many, &heads),
+            SequentialBackend.segmented_inclusive_scan(&many, &heads)
+        );
+        let reversed: Vec<Opposite<Bicyclic>> = many.iter().map(|&b| Opposite(b)).collect();
+        assert_eq!(hal.inclusive_scan(&reversed), SequentialBackend.inclusive_scan(&reversed));
+
+        let stats = hal.stats();
+        let bicyclic = stats.class(MonoidClass::Bicyclic);
+        if on_device {
+            // Typed and trait call of `few`; typed `many` on the device; trait `many` opaque.
+            assert_eq!(bicyclic.calls(Route::CpuBelowGrain), 2, "{name}:\n{stats}");
+            assert_eq!(bicyclic.calls(Route::Gpu), 1, "{name}:\n{stats}");
+            assert_eq!(bicyclic.calls(Route::CpuOpaqueType), 1, "{name}:\n{stats}");
+        } else {
+            // Without a device the length is irrelevant: all four scans report "no device".
+            assert_eq!(bicyclic.calls(Route::CpuNoDevice), 4, "{name}:\n{stats}");
+        }
+        assert_eq!(bicyclic.calls(Route::CpuReduce), 1, "{name}:\n{stats}");
+        assert_eq!(bicyclic.total_calls(), 5, "{name}:\n{stats}");
+        assert_eq!(bicyclic.max_len, 1_000);
+        assert_eq!(stats.class(MonoidClass::DyckMonoid).calls(Route::CpuNoKernel), 2);
+        assert_eq!(stats.class(MonoidClass::Flagged).calls(Route::CpuNoKernel), 1);
+        assert_eq!(stats.class(MonoidClass::Opposite).calls(Route::CpuNoKernel), 1);
+        assert_eq!(stats.cpu_no_kernel_scans(), 4, "{name}:\n{stats}");
+        let euler_route = if on_device { Route::CpuOutsideDomain } else { Route::CpuNoDevice };
+        assert_eq!(stats.class(MonoidClass::EulerMonoid).calls(euler_route), 1, "{name}:\n{stats}");
+        assert_eq!(stats.gpu_scans(), u64::from(on_device), "{name}:\n{stats}");
+        assert!(stats.parallel_map_calls >= 2, "segmented scan maps twice");
+    }
+}
+
+#[test]
+fn monoid_classes_track_gpucc_ir_type_names() {
+    // `MonoidClass::of` matches on `type_name`; this pins the names it relies on.
+    assert_eq!(MonoidClass::of::<DfaEndo>(), MonoidClass::DfaEndo);
+    assert_eq!(MonoidClass::of::<AffineAlign>(), MonoidClass::AffineAlign);
+    assert_eq!(MonoidClass::of::<Bicyclic>(), MonoidClass::Bicyclic);
+    assert_eq!(MonoidClass::of::<ProductBicyclic>(), MonoidClass::ProductBicyclic);
+    assert_eq!(MonoidClass::of::<EulerMonoid>(), MonoidClass::EulerMonoid);
+    assert_eq!(MonoidClass::of::<DyckMonoid>(), MonoidClass::DyckMonoid);
+    assert_eq!(MonoidClass::of::<LivenessTransfer>(), MonoidClass::LivenessTransfer);
+    assert_eq!(
+        MonoidClass::of::<Opposite<LivenessTransfer>>(),
+        MonoidClass::OppositeLivenessTransfer
+    );
+    assert_eq!(
+        MonoidClass::of::<gpucc_ir::expr_ansv::MinAnsvKey>(),
+        MonoidClass::MinAnsvKey
+    );
+    assert_eq!(
+        MonoidClass::of::<gpucc_ir::algebra::FlaggedMonoid<Bicyclic>>(),
+        MonoidClass::Flagged
+    );
+    assert_eq!(MonoidClass::of::<Opposite<Bicyclic>>(), MonoidClass::Opposite);
+    assert_eq!(MonoidClass::of::<gpucc_vk::LexEndo16>(), MonoidClass::Other);
+    for class in MonoidClass::ALL {
+        assert_eq!(
+            class.kernel().is_some(),
+            GrainTable::uniform(1).for_class(class).is_some(),
+            "{class:?}"
+        );
+    }
+}
+
+/// Which backend operations each corpus drives through the trait, by monoid. This is the
+/// measurement behind the README's "what runs where today" table.
+#[test]
+fn trait_path_census_of_the_compile_pipeline() {
+    let mut backends = device_backends(GrainPolicy::default());
+    backends.truncate(1);
+    if backends.is_empty() {
+        backends.push(("CPU only".to_string(), cpu_only_hybrid()));
+    }
+    let (name, hal) = &backends[0];
+    for corpus in corpora() {
+        hal.reset_stats();
+        let _ = compile_corpus(&corpus, hal);
+        let stats = hal.stats();
+        println!("\n[{name}] trait-path census: {}\n{stats}", corpus.name);
+        assert_eq!(stats.gpu_scans(), 0, "{}:\n{stats}", corpus.name);
+        assert!(stats.compile_batches >= 3, "{}:\n{stats}", corpus.name);
+
+        let lexer = stats.class(MonoidClass::DfaEndo);
+        let dyck = stats.class(MonoidClass::DyckMonoid);
+        if corpus.tus.len() == 1 {
+            // One TU: gpucc-ir hands the Pass 1 / Pass 2 scans to the backend.
+            assert_eq!(lexer.total_calls(), 1, "{}:\n{stats}", corpus.name);
+            assert_eq!(lexer.max_len, corpus.total_bytes() as u64);
+            assert_eq!(dyck.calls(Route::CpuNoKernel), 1, "{}:\n{stats}", corpus.name);
+            assert_eq!(stats.class(MonoidClass::ProductBicyclic).total_calls(), 1);
+        } else {
+            // Several TUs: gpucc-ir pins those scans to `SequentialBackend` per TU itself.
+            assert_eq!(lexer.total_calls(), 0, "{}:\n{stats}", corpus.name);
+            assert_eq!(dyck.total_calls(), 0, "{}:\n{stats}", corpus.name);
+        }
+    }
+
+    // The monolithic TU's lexer scan is longer than the measured GB10 grain: on a GPU it is the
+    // one scan of the corpora that the trait's missing `'static` bound keeps off the device.
+    let monolith = round3_monolithic();
+    assert!(monolith.total_bytes() > GrainTable::MEASURED_GB10.dfa_endo);
+    hal.reset_stats();
+    let _ = compile_corpus(&monolith, hal);
+    let lexer = *hal.stats().class(MonoidClass::DfaEndo);
+    let expected = match hal.vulkan_device().map(|probe| probe.device_kind) {
+        Some(DeviceKind::Cpu) => Route::CpuBelowGrain,
+        Some(_) => Route::CpuOpaqueType,
+        None => Route::CpuNoDevice,
+    };
+    assert_eq!(lexer.calls(expected), 1, "{name}: {:?}", hal.stats());
+}
+
+// ============================================================================
+// 5. Sharing: Send + Sync + Clone over one engine
+// ============================================================================
+
+#[test]
+fn concurrent_typed_scans_share_one_engine_and_stay_exact() {
+    fn assert_shareable<T: Send + Sync + Clone + ComputeBackend>() {}
+    assert_shareable::<HybridBackend>();
+
+    let mut backends = device_backends(everything_on_gpu());
+    backends.push(("CPU only".to_string(), cpu_only_hybrid()));
+    for (name, hal) in backends {
+        const THREADS: usize = 8;
+        const ROUNDS: usize = 6;
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let hal = hal.clone();
+                let name = &name;
+                scope.spawn(move || {
+                    for round in 0..ROUNDS {
+                        let len = 1_000 + 7_919 * (t + 1) + 613 * round;
+                        check_scans(name, &hal, len, random_dfa);
+                        check_scans(name, &hal, len / 2, random_product);
+                        check_scans(name, &hal, len / 3, random_euler);
+                    }
+                });
+            }
+        });
+        let stats = hal.stats();
+        let scans = (THREADS * ROUNDS * 9) as u64;
+        assert_eq!(stats.total_calls(), scans, "{name}: clones share one set of counters");
+        if hal.is_vulkan() {
+            assert_eq!(stats.gpu_scans(), scans, "{name}:\n{stats}");
+            assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
+            assert!(stats.unified_buffer_reuses > 0, "{name}: pool must be reused\n{stats}");
+            assert_eq!(stats.unified_buffer_allocations + stats.unified_buffer_reuses, scans);
+            // Every backend on this device shares the same wave engine, hence one VkInstance.
+            let engine = hal.wave_engine().expect("vulkan backend has an engine");
+            assert!(device_engines().iter().any(|(_, shared)| Arc::ptr_eq(shared, engine)));
+        }
+    }
+}
+
+// ============================================================================
+// 6. Backend selection
+// ============================================================================
+
+#[test]
+fn select_backend_follows_the_environment_and_device_rules() {
+    let env = SelectionEnv::from_process_env();
+    let backend = select_backend();
+    println!("select_backend(): {}", backend.describe());
+
+    // One selection per process: later calls share the same engine and counters.
+    let again = select_backend();
+    match (backend.wave_engine(), again.wave_engine()) {
+        (Some(a), Some(b)) => assert!(Arc::ptr_eq(a, b)),
+        (None, None) => {}
+        _ => panic!("select_backend() must return the same backend every time"),
+    }
+
+    if let Some(var) = env.forbids_vulkan() {
+        assert!(!backend.is_vulkan(), "{var} must keep select_backend() on the CPU");
+        assert!(backend.cpu_reason().unwrap().contains(var));
+        return;
+    }
+    match backend.vulkan_device() {
+        Some(probe) => {
+            assert!(probe.supports_gpucc_bda_compute());
+            assert!(probe.has_coherent_cached_unified_memory());
+            assert_eq!(*backend.grain(), GrainTable::measured_for(probe.device_kind));
+            if expect_dual_default_icds() {
+                assert!(probe.device_kind.is_gpu(), "a real GPU outranks lavapipe: {probe:?}");
+            }
+        }
+        None => {
+            assert!(
+                !expect_dual_default_icds(),
+                "expected Vulkan here: {}",
+                backend.cpu_reason().unwrap_or("no reason")
+            );
+            assert_eq!(*backend.grain(), GrainTable::NEVER);
+        }
+    }
+
+    // Results do not depend on which backend was selected.
+    let items: Vec<DfaEndo> = {
+        let src = round3_monolithic().tus.remove(0).1.into_bytes();
+        (0..src.len()).map(|i| DfaEndo::from_window(&src, i)).collect()
+    };
+    assert!(
+        backend.exclusive_scan_with_total_static(&items)
+            == SequentialBackend.exclusive_scan_with_total(&items)
+    );
+}
+
+// ============================================================================
+// 7. Child processes: lavapipe alone via VK_ICD_FILENAMES, and Khronos validation
+// ============================================================================
+
+fn run_child(tests: &[&str], envs: &[(&str, &str)]) -> (bool, String) {
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut command = std::process::Command::new(exe);
+    command
+        .args(tests)
+        .args(["--exact", "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, "1");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let output = command.output().expect("spawn test child");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+fn find_lavapipe_icd() -> Option<String> {
+    if let Some(path) = std::env::var_os("GPUCC_LAVAPIPE_ICD") {
+        return Some(path.to_string_lossy().into_owned());
+    }
+    for dir in [
+        "/run/opengl-driver/share/vulkan/icd.d",
+        "/usr/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+    ] {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut manifests: Vec<String> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("lvp_icd") && name.ends_with(".json"))
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        manifests.sort();
+        if let Some(manifest) = manifests.into_iter().next() {
+            return Some(manifest);
+        }
+    }
+    None
+}
+
+/// Case (d) in isolation: a process whose only Vulkan driver is lavapipe, selected with
+/// `VK_ICD_FILENAMES`, compiles the corpora, replays the pass scans and lets `select_backend()`
+/// pick lavapipe.
+#[test]
+fn lavapipe_only_process_via_vk_icd_filenames() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return;
+    }
+    if let Some(var) = SelectionEnv::from_process_env().forbids_vulkan() {
+        eprintln!("SKIP lavapipe-only child: {var} is set");
+        return;
+    }
+    let Some(icd) = find_lavapipe_icd() else {
+        eprintln!("SKIP lavapipe-only child: no lvp_icd*.json found (set GPUCC_LAVAPIPE_ICD)");
+        return;
+    };
+    let (ok, text) = run_child(
+        &[COMPILE_TEST, REPLAY_TEST, SELECT_TEST],
+        &[("VK_ICD_FILENAMES", icd.as_str()), ("VK_DRIVER_FILES", icd.as_str())],
+    );
+    assert!(ok && text.contains("test result: ok. 3 passed"), "lavapipe-only child failed:\n{text}");
+    assert!(
+        text.contains("select_backend(): Vulkan") && text.contains("llvmpipe"),
+        "the child must have selected lavapipe:\n{text}"
+    );
+    assert!(
+        text.contains("SKIP NVIDIA GPU") && !text.contains("Hybrid on NVIDIA"),
+        "the child must not have seen the NVIDIA ICD:\n{text}"
+    );
+    assert!(text.contains("pass scans replayed on Vulkan, all bit-exact"), "{text}");
+    println!("lavapipe-only child (VK_ICD_FILENAMES={icd}): 3 tests passed on llvmpipe alone");
+}
+
+/// The typed path under `VK_LAYER_KHRONOS_validation` with synchronization validation: pooled
+/// in-place scans from eight threads at once must not raise a single finding.
+#[test]
+fn typed_scans_are_clean_under_khronos_validation() {
+    if std::env::var_os(CHILD_ENV).is_some() {
+        return;
+    }
+    if let Some(var) = SelectionEnv::from_process_env().forbids_vulkan() {
+        eprintln!("SKIP validation child: {var} is set");
+        return;
+    }
+    if device_engines().is_empty() {
+        eprintln!("SKIP validation child: no Vulkan device");
+        return;
+    }
+    let (ok, text) = run_child(
+        &[RANDOM_TEST, CONCURRENT_TEST],
+        &[
+            ("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation"),
+            ("VK_LAYER_VALIDATE_SYNC", "1"),
+            ("VK_LAYER_REPORT_FLAGS", "info,warn,perf,error"),
+        ],
+    );
+    // The layer announces itself and what it checks when the instance is created.
+    if !text.contains("Current Validation Enabled") {
+        assert!(
+            std::env::var_os("VK_LAYER_PATH").is_none(),
+            "VK_LAYER_PATH is set but VK_LAYER_KHRONOS_validation did not load:\n{text}"
+        );
+        eprintln!("SKIP: VK_LAYER_KHRONOS_validation is not installed (set VK_LAYER_PATH)");
+        return;
+    }
+    assert!(text.contains("- Synchronization"), "sync validation was not enabled:\n{text}");
+    let findings: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.contains("Validation Error")
+                || line.contains("Validation Warning")
+                || line.contains("Validation Performance Warning")
+                || line.contains("VUID-")
+                || line.contains("SYNC-HAZARD")
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "validation layer reported {} finding(s):\n{}\n--- full child output ---\n{text}",
+        findings.len(),
+        findings.join("\n")
+    );
+    assert!(ok && text.contains("test result: ok. 2 passed"), "validation child failed:\n{text}");
+    println!(
+        "Khronos validation (core + synchronization) active on {} Vulkan instance(s): 0 errors, \
+         0 warnings across the randomised and concurrent typed-scan tests",
+        text.matches("Current Validation Enabled").count()
+    );
+}

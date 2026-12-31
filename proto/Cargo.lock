@@ -16,6 +16,14 @@ name = "gpucc-driver"
 version = "0.1.0"
 
 [[package]]
+name = "gpucc-hal"
+version = "0.1.0"
+dependencies = [
+ "gpucc-ir",
+ "gpucc-vk",
+]
+
+[[package]]
 name = "gpucc-ir"
 version = "0.1.0"
 
