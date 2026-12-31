@@ -969,6 +969,7 @@ pub fn lower_file_to_mir(
             funcs: Vec::new(),
             externs: Vec::new(),
             rodata_strings: Vec::new(),
+            globals: Vec::new(),
         }))
 }
 
@@ -1193,6 +1194,7 @@ fn lower_tu_candidates_to_mir(
                     name: callee,
                     ret_ty,
                     param_tys,
+                    variadic: false,
                 });
             }
         }
@@ -1202,6 +1204,7 @@ fn lower_tu_candidates_to_mir(
         funcs,
         externs,
         rodata_strings,
+        globals: Vec::new(),
     })
 }
 
@@ -2076,9 +2079,9 @@ impl<'a> AstFuncBuilder<'a> {
 
     /// Lower a narrow string literal to a pointer to its exact bytes plus the terminating NUL.
     ///
-    /// Valid UTF-8 without an interior NUL goes to `MirModule::rodata_strings`
-    /// (`.rodata.str1.1`, `SHF_MERGE | SHF_STRINGS`). Anything else cannot: `rodata_strings` holds
-    /// `String`s, and a linker is free to split and re-merge a `SHF_STRINGS` section at every NUL,
+    /// Any literal without an interior NUL goes to `MirModule::rodata_strings` as a Latin-1
+    /// `String` (`.rodata.str1.1`, `SHF_MERGE | SHF_STRINGS`). Interior-NUL literals do not: a
+    /// linker is free to split and re-merge a `SHF_STRINGS` section at every NUL,
     /// so `"ab\0cd"` would not stay contiguous. Those literals are written out into a stack slot of
     /// the current frame instead - exact bytes, but frame lifetime (see `lower_return_stmt`).
     fn lower_string_literal(&mut self, expr: JsonNodeId) -> Result<u32, String> {
@@ -6576,11 +6579,13 @@ fn decode_clang_string_literal_token(raw: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// `Ok(text)` if `bytes` can live in `MirModule::rodata_strings` (`.rodata.str1.1`): valid UTF-8
-/// with no interior NUL. Otherwise the bytes are handed back unchanged.
+/// `Ok(text)` if `bytes` can live in `MirModule::rodata_strings` (`.rodata.str1.1`): any byte
+/// sequence without an interior NUL. `gpucc-ir` carries string literals as Latin-1 `String`s
+/// (one `char` per byte, decoded by `gpucc_ir::expr_ansv::string_literal_bytes`), so each byte is
+/// widened to the `char` with the same code point. Literals with an interior NUL are handed back.
 fn rodata_representable_string(bytes: Vec<u8>) -> Result<String, Vec<u8>> {
     if bytes.contains(&0) {
         return Err(bytes);
     }
-    String::from_utf8(bytes).map_err(std::string::FromUtf8Error::into_bytes)
+    Ok(bytes.into_iter().map(char::from).collect())
 }

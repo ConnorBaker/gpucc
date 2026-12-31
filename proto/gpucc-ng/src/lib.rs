@@ -292,6 +292,7 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
             let emit_opts = EmitOptions {
                 freestanding: parsed.freestanding,
                 gpu_arch: gencodes[0].real_code.clone(),
+                ..EmitOptions::default()
             };
             let out_bytes = if pipe.split.host.funcs.is_empty() && !pipe.split.device.funcs.is_empty() {
                 let imgs = build_fatbin_images_for_device_mir(
@@ -359,6 +360,7 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
                         let emit_opts = EmitOptions {
                             freestanding: want_freestanding && has_main,
                             gpu_arch: gencodes_cl[0].real_code.clone(),
+                            ..EmitOptions::default()
                         };
                         let host_obj = if !pipe.split.host.funcs.is_empty() {
                             emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &local_be)?
