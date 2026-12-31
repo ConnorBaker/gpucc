@@ -8,6 +8,7 @@
 
 use std::fmt::Write;
 
+use crate::c99_ext::BitIntrinsicKind;
 use crate::hir::ExecSpace;
 use crate::mir::{MirCond, MirFunc, MirModule, MirOp, MirType, NO_VREG};
 
@@ -53,16 +54,20 @@ pub fn emit_ptx_module_with_arch(module: &MirModule, gpu_arch: &str) -> Result<S
 fn ptx_param_type(ty: MirType) -> &'static str {
     match ty {
         MirType::F32 => ".f32",
+        MirType::F64 => ".f64",
         MirType::I64 | MirType::U64 | MirType::Ptr => ".u64",
-        MirType::I8 | MirType::I32 | MirType::Void => ".u32",
+        MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16 | MirType::I32 | MirType::U32
+        | MirType::Void => ".u32",
     }
 }
 
 fn vreg_name(func: &MirFunc, vreg: u32) -> String {
     match func.vreg_types[vreg as usize] {
         MirType::F32 => format!("%f{vreg}"),
+        MirType::F64 => format!("%fd{vreg}"),
         MirType::I64 | MirType::U64 | MirType::Ptr => format!("%rd{vreg}"),
-        MirType::I8 | MirType::I32 | MirType::Void => format!("%r{vreg}"),
+        MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16 | MirType::I32 | MirType::U32
+        | MirType::Void => format!("%r{vreg}"),
     }
 }
 
@@ -115,6 +120,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
     writeln!(out, "    .reg .b32 %r<{nv}>;").unwrap();
     writeln!(out, "    .reg .b64 %rd<{nv}>;").unwrap();
     writeln!(out, "    .reg .f32 %f<{nv}>;").unwrap();
+    writeln!(out, "    .reg .f64 %fd<{nv}>;").unwrap();
     writeln!(out, "    .reg .b32 %rtmp<4>;").unwrap();
     writeln!(out, "    .reg .b64 %rdtmp<4>;").unwrap();
 
@@ -155,6 +161,10 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                 MirOp::ConstF32 => {
                     let dst = vreg_name(func, inst.dst);
                     writeln!(out, "    mov.f32 {dst}, 0f{:08X};", inst.src0).unwrap();
+                }
+                MirOp::ConstF64 => {
+                    let dst = vreg_name(func, inst.dst);
+                    writeln!(out, "    mov.f64 {dst}, 0d{:016X};", inst.const_f64_bits()).unwrap();
                 }
                 MirOp::Param => {
                     // Incoming CUDA `.param .u64` pointers are ALREADY generic 64-bit addresses
@@ -202,6 +212,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     let src = vreg_name(func, inst.src0);
                     let m = match inst.ty {
                         MirType::F32 => "f32",
+                        MirType::F64 => "f64",
                         t if t.is_64bit() => "b64",
                         _ => "b32",
                     };
@@ -234,6 +245,10 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                         (MirOp::Sub, MirType::F32) => "sub.f32",
                         (MirOp::Mul, MirType::F32) => "mul.f32",
                         (MirOp::SDiv | MirOp::UDiv, MirType::F32) => "div.rn.f32",
+                        (MirOp::Add, MirType::F64) => "add.f64",
+                        (MirOp::Sub, MirType::F64) => "sub.f64",
+                        (MirOp::Mul, MirType::F64) => "mul.f64",
+                        (MirOp::SDiv | MirOp::UDiv, MirType::F64) => "div.rn.f64",
                         (MirOp::Add | MirOp::PtrAdd, t) if t.is_64bit() => "add.s64",
                         (MirOp::Add, _) => "add.s32",
                         (MirOp::Sub, t) if t.is_64bit() => "sub.s64",
@@ -284,6 +299,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     let s = vreg_name(func, inst.src0);
                     let mnem = match inst.ty {
                         MirType::F32 => "neg.f32",
+                        MirType::F64 => "neg.f64",
                         t if t.is_64bit() => "neg.s64",
                         _ => "neg.s32",
                     };
@@ -327,21 +343,111 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     let s = vreg_name(func, inst.src0);
                     writeln!(out, "    cvt.u32.u64 {dst}, {s};").unwrap();
                 }
-                MirOp::SIToF32 => {
+                MirOp::ZExt8 | MirOp::ZExt16 => {
                     let dst = vreg_name(func, inst.dst);
                     let s = vreg_name(func, inst.src0);
-                    let st = if func.vreg_types[inst.src0 as usize].is_64bit() {
-                        "s64"
+                    let mask = if inst.op == MirOp::ZExt8 { 0xFF } else { 0xFFFF };
+                    let s32 = if func.vreg_types[inst.src0 as usize].is_64bit() {
+                        writeln!(out, "    cvt.u32.u64 %rtmp0, {s};").unwrap();
+                        "%rtmp0".to_string()
                     } else {
-                        "s32"
+                        s
                     };
-                    writeln!(out, "    cvt.rn.f32.{st} {dst}, {s};").unwrap();
+                    if inst.ty.is_64bit() {
+                        writeln!(out, "    and.b32 %rtmp1, {s32}, {mask};").unwrap();
+                        writeln!(out, "    cvt.u64.u32 {dst}, %rtmp1;").unwrap();
+                    } else {
+                        writeln!(out, "    and.b32 {dst}, {s32}, {mask};").unwrap();
+                    }
                 }
-                MirOp::F32ToSI => {
+                MirOp::SExt16 => {
                     let dst = vreg_name(func, inst.dst);
                     let s = vreg_name(func, inst.src0);
-                    let dt = if inst.ty.is_64bit() { "s64" } else { "s32" };
-                    writeln!(out, "    cvt.rzi.{dt}.f32 {dst}, {s};").unwrap();
+                    let s32 = if func.vreg_types[inst.src0 as usize].is_64bit() {
+                        writeln!(out, "    cvt.u32.u64 %rtmp0, {s};").unwrap();
+                        "%rtmp0".to_string()
+                    } else {
+                        s
+                    };
+                    writeln!(out, "    shl.b32 %rtmp1, {s32}, 16;").unwrap();
+                    if inst.ty.is_64bit() {
+                        writeln!(out, "    shr.s32 %rtmp1, %rtmp1, 16;").unwrap();
+                        writeln!(out, "    cvt.s64.s32 {dst}, %rtmp1;").unwrap();
+                    } else {
+                        writeln!(out, "    shr.s32 {dst}, %rtmp1, 16;").unwrap();
+                    }
+                }
+                MirOp::SIToF32 | MirOp::SIToF64 | MirOp::UIToF32 | MirOp::UIToF64 => {
+                    let dst = vreg_name(func, inst.dst);
+                    let s = vreg_name(func, inst.src0);
+                    let is_u = matches!(inst.op, MirOp::UIToF32 | MirOp::UIToF64);
+                    let st = match (func.vreg_types[inst.src0 as usize].is_64bit(), is_u) {
+                        (true, true) => "u64",
+                        (true, false) => "s64",
+                        (false, true) => "u32",
+                        (false, false) => "s32",
+                    };
+                    let dt = if matches!(inst.op, MirOp::SIToF64 | MirOp::UIToF64) {
+                        "f64"
+                    } else {
+                        "f32"
+                    };
+                    writeln!(out, "    cvt.rn.{dt}.{st} {dst}, {s};").unwrap();
+                }
+                MirOp::F32ToSI | MirOp::F64ToSI | MirOp::F32ToUI | MirOp::F64ToUI => {
+                    let dst = vreg_name(func, inst.dst);
+                    let s = vreg_name(func, inst.src0);
+                    let is_u = matches!(inst.op, MirOp::F32ToUI | MirOp::F64ToUI);
+                    let dt = match (inst.ty.is_64bit(), is_u) {
+                        (true, true) => "u64",
+                        (true, false) => "s64",
+                        (false, true) => "u32",
+                        (false, false) => "s32",
+                    };
+                    let st = if matches!(inst.op, MirOp::F64ToSI | MirOp::F64ToUI) {
+                        "f64"
+                    } else {
+                        "f32"
+                    };
+                    writeln!(out, "    cvt.rzi.{dt}.{st} {dst}, {s};").unwrap();
+                }
+                MirOp::F32ToF64 => {
+                    let dst = vreg_name(func, inst.dst);
+                    let s = vreg_name(func, inst.src0);
+                    writeln!(out, "    cvt.f64.f32 {dst}, {s};").unwrap();
+                }
+                MirOp::F64ToF32 => {
+                    let dst = vreg_name(func, inst.dst);
+                    let s = vreg_name(func, inst.src0);
+                    writeln!(out, "    cvt.rn.f32.f64 {dst}, {s};").unwrap();
+                }
+                MirOp::BitIntrinsic => {
+                    let dst = vreg_name(func, inst.dst);
+                    let s = vreg_name(func, inst.src0);
+                    match BitIntrinsicKind::from_u16(inst.aux) {
+                        BitIntrinsicKind::Clz32 => writeln!(out, "    clz.b32 {dst}, {s};").unwrap(),
+                        BitIntrinsicKind::Clz64 => writeln!(out, "    clz.b32 {dst}, {s};").unwrap(),
+                        BitIntrinsicKind::Ctz32 => {
+                            writeln!(out, "    brev.b32 %rtmp0, {s};").unwrap();
+                            writeln!(out, "    clz.b32 {dst}, %rtmp0;").unwrap();
+                        }
+                        BitIntrinsicKind::Ctz64 => {
+                            writeln!(out, "    brev.b64 %rdtmp0, {s};").unwrap();
+                            writeln!(out, "    clz.b32 {dst}, %rdtmp0;").unwrap();
+                        }
+                        BitIntrinsicKind::Popcnt32 => {
+                            writeln!(out, "    popc.b32 {dst}, {s};").unwrap();
+                        }
+                        BitIntrinsicKind::Popcnt64 => {
+                            writeln!(out, "    popc.b64 {dst}, {s};").unwrap();
+                        }
+                        BitIntrinsicKind::Bswap32 => {
+                            writeln!(out, "    prmt.b32 {dst}, {s}, 0, 0x0123;").unwrap();
+                        }
+                        BitIntrinsicKind::Bswap64 => {
+                            writeln!(out, "    mov.b64 {dst}, {s};").unwrap();
+                        }
+                    }
                 }
                 MirOp::Cmp => {
                     let dst = vreg_name(func, inst.dst);
@@ -349,7 +455,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     let b = vreg_name(func, inst.src1);
                     let cond = MirCond::from_u16(inst.aux);
                     let lty = func.vreg_types[inst.src0 as usize];
-                    let (cop, tstr) = if lty == MirType::F32 {
+                    let (cop, tstr) = if matches!(lty, MirType::F32 | MirType::F64) {
                         let c = match cond {
                             MirCond::Eq => "eq",
                             MirCond::Ne => "ne",
@@ -358,13 +464,16 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                             MirCond::SGt | MirCond::UGt => "gt",
                             MirCond::SGe | MirCond::UGe => "ge",
                         };
-                        (c, "f32")
+                        let fs = if lty == MirType::F64 { "f64" } else { "f32" };
+                        (c, fs)
                     } else {
-                        let is_u = matches!(lty, MirType::U64 | MirType::Ptr)
-                            || matches!(
-                                cond,
-                                MirCond::ULt | MirCond::ULe | MirCond::UGt | MirCond::UGe
-                            );
+                        let is_u = matches!(
+                            lty,
+                            MirType::U8 | MirType::U16 | MirType::U32 | MirType::U64 | MirType::Ptr
+                        ) || matches!(
+                            cond,
+                            MirCond::ULt | MirCond::ULe | MirCond::UGt | MirCond::UGe
+                        );
                         let c = match cond {
                             MirCond::Eq => "eq",
                             MirCond::Ne => "ne",
@@ -384,7 +493,7 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     writeln!(out, "    setp.{cop}.{tstr} %p1, {a}, {b};").unwrap();
                     writeln!(out, "    selp.b32 {dst}, 1, 0, %p1;").unwrap();
                 }
-                MirOp::Load => {
+                MirOp::Load | MirOp::AtomicLoad => {
                     let dst = vreg_name(func, inst.dst);
                     let ptr = vreg_name(func, inst.src0);
                     let (space, addr_reg) = if is_kernel && !use_generic_mem {
@@ -395,18 +504,22 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     };
                     let ty_s = match inst.ty {
                         MirType::I8 => ".s8",
+                        MirType::U8 => ".u8",
+                        MirType::I16 => ".s16",
+                        MirType::U16 => ".u16",
                         MirType::F32 => ".f32",
+                        MirType::F64 => ".f64",
                         t if t.is_64bit() => ".u64",
                         _ => ".u32",
                     };
-                    if inst.ty == MirType::I8 {
-                        writeln!(out, "    ld{space}.s8 %rtmp0, [{addr_reg}];").unwrap();
+                    if matches!(inst.ty, MirType::I8 | MirType::U8 | MirType::I16 | MirType::U16) {
+                        writeln!(out, "    ld{space}{ty_s} %rtmp0, [{addr_reg}];").unwrap();
                         writeln!(out, "    mov.b32 {dst}, %rtmp0;").unwrap();
                     } else {
                         writeln!(out, "    ld{space}{ty_s} {dst}, [{addr_reg}];").unwrap();
                     }
                 }
-                MirOp::Store => {
+                MirOp::Store | MirOp::AtomicStore => {
                     let ptr = vreg_name(func, inst.src0);
                     let val = vreg_name(func, inst.src1);
                     let (space, addr_reg) = if is_kernel && !use_generic_mem {
@@ -416,12 +529,24 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                         ("", ptr)
                     };
                     let ty_s = match inst.ty {
-                        MirType::I8 => ".u8",
+                        MirType::I8 | MirType::U8 => ".u8",
+                        MirType::I16 | MirType::U16 => ".u16",
                         MirType::F32 => ".f32",
+                        MirType::F64 => ".f64",
                         t if t.is_64bit() => ".u64",
                         _ => ".u32",
                     };
                     writeln!(out, "    st{space}{ty_s} [{addr_reg}], {val};").unwrap();
+                }
+                MirOp::AtomicFetchAdd => {
+                    let dst = vreg_name(func, inst.dst);
+                    let ptr = vreg_name(func, inst.src0);
+                    let val = vreg_name(func, inst.src1);
+                    let ty_s = if inst.ty.is_64bit() { ".u64" } else { ".u32" };
+                    writeln!(out, "    atom.add{ty_s} {dst}, [{ptr}], {val};").unwrap();
+                }
+                MirOp::Fence => {
+                    writeln!(out, "    membar.gl;").unwrap();
                 }
                 MirOp::CallArg => {
                     if inst.aux == 0 {
@@ -475,9 +600,10 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc) -> Result<(), String> {
                     }
                     writeln!(out, "    ret;").unwrap();
                 }
-                MirOp::GlobalAddr => {
+                MirOp::GlobalAddr | MirOp::CallIndirect => {
                     return Err(
-                        "host string GlobalAddr not supported in PTX device kernel".to_string(),
+                        "host GlobalAddr/CallIndirect not supported in PTX device kernel"
+                            .to_string(),
                     );
                 }
             }

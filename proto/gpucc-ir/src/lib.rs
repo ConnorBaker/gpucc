@@ -1,6 +1,7 @@
 //! `gpucc-ir`: Algebraic Columnar Multi-Level IR ("Flat-MLIR") Compiler Prototype.
 
 pub mod algebra;
+pub mod c99_ext;
 pub mod codegen_aarch64;
 pub mod codegen_ptx;
 pub mod codegen_x86_64;
@@ -14,9 +15,9 @@ pub mod liveness;
 pub mod mir;
 
 use crate::algebra::{ComputeBackend, ParallelCpuBackend, SequentialBackend};
-use crate::codegen_aarch64::emit_aarch64_elf_parallel;
+use crate::codegen_aarch64::emit_aarch64_elf_full;
 use crate::codegen_ptx::emit_ptx_module_with_arch;
-use crate::codegen_x86_64::emit_x86_64_elf_parallel;
+use crate::codegen_x86_64::emit_x86_64_elf_full;
 use crate::hir::{lower_sources_to_hir, HirModule};
 use crate::mir::{lower_hir_to_mir, split_host_device, MirModule, SplitMirModules};
 
@@ -43,6 +44,7 @@ impl TargetArch {
 #[derive(Clone, Debug)]
 pub struct EmitOptions {
     pub freestanding: bool,
+    pub pic: bool,
     pub gpu_arch: String,
 }
 
@@ -50,6 +52,7 @@ impl Default for EmitOptions {
     fn default() -> Self {
         Self {
             freestanding: false,
+            pic: false,
             gpu_arch: "sm_90".to_string(),
         }
     }
@@ -107,10 +110,10 @@ pub fn emit_target_artifact_with_backend<B: ComputeBackend>(
 ) -> Result<Vec<u8>, String> {
     match target {
         TargetArch::AArch64 => {
-            emit_aarch64_elf_parallel(&pipeline.split.host, opts.freestanding, backend)
+            emit_aarch64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
         }
         TargetArch::X86_64 => {
-            emit_x86_64_elf_parallel(&pipeline.split.host, opts.freestanding, backend)
+            emit_x86_64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
         }
         TargetArch::Ptx => {
             emit_ptx_module_with_arch(&pipeline.split.device, &opts.gpu_arch)

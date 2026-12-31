@@ -12,7 +12,7 @@ use gpucc_ir::{
 
 fn print_usage() {
     eprintln!(
-        "Usage:\n  gpucc-ir compile <inputs.c/cu...> --target=aarch64|x86_64|ptx -o <output> [--freestanding] [--gpu-arch=sm_90] [--backend=parallel|sequential] [--stats]"
+        "Usage:\n  gpucc-ir compile <inputs.c/cu...> --target=aarch64|x86_64|ptx -o <output> [--freestanding] [--fpic|-fPIC] [--gpu-arch=sm_90] [--backend=parallel|sequential] [--stats]"
     );
 }
 
@@ -68,6 +68,8 @@ fn main() {
             };
         } else if arg == "--freestanding" {
             opts.freestanding = true;
+        } else if arg == "--fpic" || arg == "-fPIC" || arg == "-fpic" {
+            opts.pic = true;
         } else if let Some(arch) = arg.strip_prefix("--gpu-arch=") {
             opts.gpu_arch = arch.to_string();
         } else if arg == "--gpu-arch" {

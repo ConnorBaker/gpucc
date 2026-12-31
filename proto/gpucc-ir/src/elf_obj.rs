@@ -10,19 +10,24 @@
 //!   before `sh_info`), `STB_GLOBAL` for normal functions, and `STB_WEAK` for C++
 //!   monomorphized template instantiations.
 
-use crate::hir::SymLinkage;
+use crate::hir::{GlobalSectionKind, HirGlobalVar, SymLinkage};
 
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
 
 // AArch64 ELF64 relocation codes
+pub const R_AARCH64_ABS64: u32 = 257;
 pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
 pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
 pub const R_AARCH64_CALL26: u32 = 283;
+pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311;
+pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312;
 
 // x86_64 ELF64 relocation codes
+pub const R_X86_64_64: u32 = 1;
 pub const R_X86_64_PC32: u32 = 2;
 pub const R_X86_64_PLT32: u32 = 4;
+pub const R_X86_64_GOTPCREL: u32 = 9;
 
 const ET_REL: u16 = 1;
 const SHT_NULL: u32 = 0;
@@ -30,7 +35,9 @@ const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
+const SHT_NOBITS: u32 = 8;
 
+const SHF_WRITE: u64 = 0x1;
 const SHF_ALLOC: u64 = 0x2;
 const SHF_EXECINSTR: u64 = 0x4;
 const SHF_MERGE: u64 = 0x10;
@@ -83,6 +90,7 @@ pub struct Elf64ObjectBuilder {
     pub rodata_str: Vec<u8>,
     rodata_entries: Vec<RodataStrEntry>,
     pub funcs: Vec<FuncSection>,
+    pub globals: Vec<HirGlobalVar>,
     pub externs: Vec<String>,
 }
 
@@ -93,6 +101,7 @@ impl Elf64ObjectBuilder {
             rodata_str: Vec::new(),
             rodata_entries: Vec::new(),
             funcs: Vec::new(),
+            globals: Vec::new(),
             externs: Vec::new(),
         }
     }
@@ -113,20 +122,137 @@ impl Elf64ObjectBuilder {
         self.funcs.push(section);
     }
 
+    pub fn push_global(&mut self, global: HirGlobalVar) {
+        self.globals.push(global);
+    }
+
     pub fn emit_bytes(&self) -> Vec<u8> {
+        // Pack `.rodata`, `.data`, and `.bss` global object symbols if present.
+        struct PlacedGlobal<'a> {
+            g: &'a HirGlobalVar,
+            sec_idx: u16,
+            offset: u64,
+        }
+
+        let mut rodata_obj_bytes: Vec<u8> = Vec::new();
+        let mut rodata_obj_align: u64 = 1;
+        let mut rodata_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
+
+        let mut data_bytes: Vec<u8> = Vec::new();
+        let mut data_align: u64 = 1;
+        let mut data_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
+        let mut data_relocs: Vec<(u64, String, i64)> = Vec::new();
+
+        let mut bss_size: u64 = 0;
+        let mut bss_align: u64 = 1;
+        let mut bss_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
+
+        let mut extern_globals: Vec<String> = Vec::new();
+
+        for g in &self.globals {
+            let al = (g.align.max(1) as usize).next_power_of_two();
+            match g.section {
+                GlobalSectionKind::Rodata => {
+                    align_vec(&mut rodata_obj_bytes, al);
+                    rodata_obj_align = rodata_obj_align.max(al as u64);
+                    let off = rodata_obj_bytes.len() as u64;
+                    rodata_obj_bytes.extend_from_slice(&g.init_bytes);
+                    rodata_globals.push((g, off));
+                }
+                GlobalSectionKind::Data => {
+                    align_vec(&mut data_bytes, al);
+                    data_align = data_align.max(al as u64);
+                    let off = data_bytes.len() as u64;
+                    data_bytes.extend_from_slice(&g.init_bytes);
+                    for dr in &g.relocs {
+                        data_relocs.push((off + dr.offset, dr.symbol.clone(), dr.addend));
+                    }
+                    data_globals.push((g, off));
+                }
+                GlobalSectionKind::Bss => {
+                    let mask = (al as u64) - 1;
+                    bss_size = (bss_size + mask) & !mask;
+                    bss_align = bss_align.max(al as u64);
+                    let off = bss_size;
+                    bss_size += g.size.max(1) as u64;
+                    bss_globals.push((g, off));
+                }
+                GlobalSectionKind::Extern => {
+                    extern_globals.push(g.name.clone());
+                }
+            }
+        }
+
         // Assign ELF section indices:
         // 0: SHT_NULL
         // 1..=F: `.text.<func_i>`
-        // (optional): `.rodata.str1.1` (always emitted so section layout is uniform)
+        // `.rodata.str1.1`
+        // (optional) `.rodata`
+        // (optional) `.data`
+        // (optional) `.bss`
         // `.note.GNU-stack`
         // `.symtab`
         // `.strtab`
         // `.rela.text.<func_i>` (for each function with `!relocs.is_empty()`)
+        // (optional) `.rela.data`
         // `.shstrtab`
         let num_funcs = self.funcs.len();
         let func_sec_base: u16 = 1;
-        let rodata_sec_idx: u16 = func_sec_base + num_funcs as u16;
-        let gnustack_sec_idx: u16 = rodata_sec_idx + 1;
+        let rodata_str_sec_idx: u16 = func_sec_base + num_funcs as u16;
+        let mut sec_cursor: u16 = rodata_str_sec_idx + 1;
+
+        let rodata_obj_sec_idx = if !rodata_globals.is_empty() {
+            let idx = sec_cursor;
+            sec_cursor += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let data_sec_idx = if !data_globals.is_empty() {
+            let idx = sec_cursor;
+            sec_cursor += 1;
+            Some(idx)
+        } else {
+            None
+        };
+        let bss_sec_idx = if !bss_globals.is_empty() {
+            let idx = sec_cursor;
+            sec_cursor += 1;
+            Some(idx)
+        } else {
+            None
+        };
+
+        let mut placed_globals: Vec<PlacedGlobal<'_>> = Vec::new();
+        if let Some(sidx) = rodata_obj_sec_idx {
+            for &(g, off) in &rodata_globals {
+                placed_globals.push(PlacedGlobal {
+                    g,
+                    sec_idx: sidx,
+                    offset: off,
+                });
+            }
+        }
+        if let Some(sidx) = data_sec_idx {
+            for &(g, off) in &data_globals {
+                placed_globals.push(PlacedGlobal {
+                    g,
+                    sec_idx: sidx,
+                    offset: off,
+                });
+            }
+        }
+        if let Some(sidx) = bss_sec_idx {
+            for &(g, off) in &bss_globals {
+                placed_globals.push(PlacedGlobal {
+                    g,
+                    sec_idx: sidx,
+                    offset: off,
+                });
+            }
+        }
+
+        let gnustack_sec_idx: u16 = sec_cursor;
         let symtab_sec_idx: u16 = gnustack_sec_idx + 1;
         let strtab_sec_idx: u16 = symtab_sec_idx + 1;
         let rela_sec_base: u16 = strtab_sec_idx + 1;
@@ -134,7 +260,12 @@ impl Elf64ObjectBuilder {
         let funcs_with_relocs: Vec<usize> = (0..num_funcs)
             .filter(|&i| !self.funcs[i].relocs.is_empty())
             .collect();
-        let shstrtab_sec_idx: u16 = rela_sec_base + funcs_with_relocs.len() as u16;
+        let mut rela_cursor = rela_sec_base + funcs_with_relocs.len() as u16;
+        let has_rela_data = !data_relocs.is_empty();
+        if has_rela_data {
+            rela_cursor += 1;
+        }
+        let shstrtab_sec_idx: u16 = rela_cursor;
         let total_sections: u16 = shstrtab_sec_idx + 1;
 
         let mut strtab = StrTab::new();
@@ -149,7 +280,7 @@ impl Elf64ObjectBuilder {
         push_elf64_sym(&mut symtab_bytes, 0, 0, 0, SHN_UNDEF, 0, 0);
         next_sym_idx += 1;
 
-        // Section symbols for each `.text.<func>` and `.rodata.str1.1`
+        // Section symbols for `.text.<func>`, `.rodata.str1.1`, and optional `.rodata`/`.data`/`.bss`
         for f_idx in 0..num_funcs {
             push_elf64_sym(
                 &mut symtab_bytes,
@@ -167,11 +298,26 @@ impl Elf64ObjectBuilder {
             0,
             sym_info(STB_LOCAL, STT_SECTION),
             0,
-            rodata_sec_idx,
+            rodata_str_sec_idx,
             0,
             0,
         );
         next_sym_idx += 1;
+        for opt_sec in [rodata_obj_sec_idx, data_sec_idx, bss_sec_idx]
+            .into_iter()
+            .flatten()
+        {
+            push_elf64_sym(
+                &mut symtab_bytes,
+                0,
+                sym_info(STB_LOCAL, STT_SECTION),
+                0,
+                opt_sec,
+                0,
+                0,
+            );
+            next_sym_idx += 1;
+        }
 
         // Local `.LC{i}` symbols for each string in `.rodata.str1.1` (`SHF_MERGE | SHF_STRINGS`)
         let mut rodata_str_sym_ids: Vec<u32> = Vec::with_capacity(self.rodata_entries.len());
@@ -183,7 +329,7 @@ impl Elf64ObjectBuilder {
                 name_off,
                 sym_info(STB_LOCAL, STT_OBJECT),
                 0,
-                rodata_sec_idx,
+                rodata_str_sec_idx,
                 entry.offset,
                 entry.size,
             );
@@ -207,6 +353,25 @@ impl Elf64ObjectBuilder {
                 );
                 sym_index_by_name.insert(f.name.clone(), next_sym_idx);
                 defined_set.insert(f.name.clone());
+                next_sym_idx += 1;
+            }
+        }
+
+        // `static` (`SymLinkage::Local`) defined global objects (`STB_LOCAL | STT_OBJECT`)
+        for pg in &placed_globals {
+            if pg.g.linkage == SymLinkage::Local {
+                let name_off = strtab.intern(&pg.g.name);
+                push_elf64_sym(
+                    &mut symtab_bytes,
+                    name_off,
+                    sym_info(STB_LOCAL, STT_OBJECT),
+                    0,
+                    pg.sec_idx,
+                    pg.offset,
+                    pg.g.size as u64,
+                );
+                sym_index_by_name.insert(pg.g.name.clone(), next_sym_idx);
+                defined_set.insert(pg.g.name.clone());
                 next_sym_idx += 1;
             }
         }
@@ -239,11 +404,35 @@ impl Elf64ObjectBuilder {
             next_sym_idx += 1;
         }
 
+        for pg in &placed_globals {
+            if pg.g.linkage == SymLinkage::Local {
+                continue;
+            }
+            let bind = match pg.g.linkage {
+                SymLinkage::Global => STB_GLOBAL,
+                SymLinkage::Weak => STB_WEAK,
+                SymLinkage::Local => unreachable!(),
+            };
+            let name_off = strtab.intern(&pg.g.name);
+            push_elf64_sym(
+                &mut symtab_bytes,
+                name_off,
+                sym_info(bind, STT_OBJECT),
+                0,
+                pg.sec_idx,
+                pg.offset,
+                pg.g.size as u64,
+            );
+            sym_index_by_name.insert(pg.g.name.clone(), next_sym_idx);
+            defined_set.insert(pg.g.name.clone());
+            next_sym_idx += 1;
+        }
+
         // External undefined symbols (`STB_GLOBAL | STT_NOTYPE`, `SHN_UNDEF`)
         let mut all_externs: Vec<String> = Vec::new();
         let mut seen_externs: std::collections::HashSet<String> =
             std::collections::HashSet::new();
-        for ext in &self.externs {
+        for ext in self.externs.iter().chain(extern_globals.iter()) {
             if !defined_set.contains(ext) && seen_externs.insert(ext.clone()) {
                 all_externs.push(ext.clone());
             }
@@ -255,6 +444,11 @@ impl Elf64ObjectBuilder {
                         all_externs.push(s.clone());
                     }
                 }
+            }
+        }
+        for (_, s, _) in &data_relocs {
+            if !defined_set.contains(s) && seen_externs.insert(s.clone()) {
+                all_externs.push(s.clone());
             }
         }
         for ext in &all_externs {
@@ -300,13 +494,35 @@ impl Elf64ObjectBuilder {
             rela_payloads.push(rbytes);
         }
 
+        // Optional `.rela.data` payload
+        let mut rela_data_payload = Vec::new();
+        if has_rela_data {
+            let r_abs64 = if self.machine == EM_AARCH64 {
+                R_AARCH64_ABS64
+            } else {
+                R_X86_64_64
+            };
+            for (off, sym_name, addend) in &data_relocs {
+                let sym_idx = *sym_index_by_name
+                    .get(sym_name)
+                    .expect("data relocation symbol missing from symtab");
+                let r_info = ((sym_idx as u64) << 32) | (r_abs64 as u64);
+                rela_data_payload.extend_from_slice(&off.to_le_bytes());
+                rela_data_payload.extend_from_slice(&r_info.to_le_bytes());
+                rela_data_payload.extend_from_slice(&addend.to_le_bytes());
+            }
+        }
+
         // Build `.shstrtab`
         let mut shstrtab = StrTab::new();
         let mut sh_name_funcs = Vec::with_capacity(num_funcs);
         for f in &self.funcs {
             sh_name_funcs.push(shstrtab.intern(&format!(".text.{}", f.name)));
         }
-        let sh_name_rodata = shstrtab.intern(".rodata.str1.1");
+        let sh_name_rodata_str = shstrtab.intern(".rodata.str1.1");
+        let sh_name_rodata_obj = rodata_obj_sec_idx.map(|_| shstrtab.intern(".rodata"));
+        let sh_name_data = data_sec_idx.map(|_| shstrtab.intern(".data"));
+        let sh_name_bss = bss_sec_idx.map(|_| shstrtab.intern(".bss"));
         let sh_name_gnustack = shstrtab.intern(".note.GNU-stack");
         let sh_name_symtab = shstrtab.intern(".symtab");
         let sh_name_strtab = shstrtab.intern(".strtab");
@@ -314,6 +530,11 @@ impl Elf64ObjectBuilder {
         for &f_idx in &funcs_with_relocs {
             sh_name_relas.push(shstrtab.intern(&format!(".rela.text.{}", self.funcs[f_idx].name)));
         }
+        let sh_name_rela_data = if has_rela_data {
+            Some(shstrtab.intern(".rela.data"))
+        } else {
+            None
+        };
         let sh_name_shstrtab = shstrtab.intern(".shstrtab");
 
         // Assemble file payload
@@ -327,10 +548,29 @@ impl Elf64ObjectBuilder {
             func_offsets.push((f_off, f.code.len() as u64));
         }
 
-        let rodata_off = out.len() as u64;
+        let rodata_str_off = out.len() as u64;
         out.extend_from_slice(&self.rodata_str);
-        let rodata_size = self.rodata_str.len() as u64;
+        let rodata_str_size = self.rodata_str.len() as u64;
 
+        let rodata_obj_off = if rodata_obj_sec_idx.is_some() {
+            align_vec(&mut out, rodata_obj_align as usize);
+            let off = out.len() as u64;
+            out.extend_from_slice(&rodata_obj_bytes);
+            off
+        } else {
+            0
+        };
+
+        let data_off = if data_sec_idx.is_some() {
+            align_vec(&mut out, data_align as usize);
+            let off = out.len() as u64;
+            out.extend_from_slice(&data_bytes);
+            off
+        } else {
+            0
+        };
+
+        let bss_off = out.len() as u64;
         let gnustack_off = out.len() as u64;
 
         align_vec(&mut out, 8);
@@ -349,6 +589,15 @@ impl Elf64ObjectBuilder {
             out.extend_from_slice(rbytes);
             rela_offsets.push((r_off, rbytes.len() as u64));
         }
+
+        let rela_data_off = if has_rela_data {
+            align_vec(&mut out, 8);
+            let r_off = out.len() as u64;
+            out.extend_from_slice(&rela_data_payload);
+            (r_off, rela_data_payload.len() as u64)
+        } else {
+            (0, 0)
+        };
 
         let shstrtab_off = out.len() as u64;
         out.extend_from_slice(&shstrtab.bytes);
@@ -382,17 +631,68 @@ impl Elf64ObjectBuilder {
         // `.rodata.str1.1` (`SHF_ALLOC | SHF_MERGE | SHF_STRINGS`, `sh_addralign = 1`, `sh_entsize = 1`)
         push_elf64_shdr(
             &mut out,
-            sh_name_rodata,
+            sh_name_rodata_str,
             SHT_PROGBITS,
             SHF_ALLOC | SHF_MERGE | SHF_STRINGS,
             0,
-            rodata_off,
-            rodata_size,
+            rodata_str_off,
+            rodata_str_size,
             0,
             0,
             1,
             1,
         );
+
+        // Optional `.rodata`
+        if let Some(sh_name) = sh_name_rodata_obj {
+            push_elf64_shdr(
+                &mut out,
+                sh_name,
+                SHT_PROGBITS,
+                SHF_ALLOC,
+                0,
+                rodata_obj_off,
+                rodata_obj_bytes.len() as u64,
+                0,
+                0,
+                rodata_obj_align,
+                0,
+            );
+        }
+
+        // Optional `.data`
+        if let Some(sh_name) = sh_name_data {
+            push_elf64_shdr(
+                &mut out,
+                sh_name,
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE,
+                0,
+                data_off,
+                data_bytes.len() as u64,
+                0,
+                0,
+                data_align,
+                0,
+            );
+        }
+
+        // Optional `.bss` (`SHT_NOBITS`)
+        if let Some(sh_name) = sh_name_bss {
+            push_elf64_shdr(
+                &mut out,
+                sh_name,
+                SHT_NOBITS,
+                SHF_ALLOC | SHF_WRITE,
+                0,
+                bss_off,
+                bss_size,
+                0,
+                0,
+                bss_align,
+                0,
+            );
+        }
 
         // `.note.GNU-stack`
         push_elf64_shdr(
@@ -452,6 +752,23 @@ impl Elf64ObjectBuilder {
                 r_sz,
                 symtab_sec_idx as u32,
                 (func_sec_base + f_idx as u16) as u32,
+                8,
+                24,
+            );
+        }
+
+        // Optional `.rela.data`
+        if let (Some(sh_name), Some(d_sec)) = (sh_name_rela_data, data_sec_idx) {
+            push_elf64_shdr(
+                &mut out,
+                sh_name,
+                SHT_RELA,
+                SHF_INFO_LINK,
+                0,
+                rela_data_off.0,
+                rela_data_off.1,
+                symtab_sec_idx as u32,
+                d_sec as u32,
                 8,
                 24,
             );

@@ -24,6 +24,9 @@ pub enum UnaryExprOp {
     BitNot,
     Deref,
     AddrOf,
+    PreInc,
+    PreDec,
+    SizeofExpr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +36,12 @@ pub enum BinExprOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    RemAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
     LogOr,
     LogAnd,
     BitOr,
@@ -59,6 +68,12 @@ pub enum BinExprOp {
 pub enum ParsedTypeSpec {
     Named(String),
     Ptr(Box<ParsedTypeSpec>),
+    Array(Box<ParsedTypeSpec>, u32),
+    FnPtr {
+        ret: Box<ParsedTypeSpec>,
+        params: Vec<ParsedTypeSpec>,
+        variadic: bool,
+    },
 }
 
 /// Parsed integer literal preserving C width & signedness suffixes (`u`/`U`, `l`/`LL`)
@@ -74,6 +89,7 @@ pub struct IntLitVal {
 pub enum ExprNodeKind {
     IntLit(IntLitVal),
     FloatLit(f32),
+    DoubleLit(f64),
     StringLit(String),
     Ident(String),
     TemplateIdent {
@@ -82,7 +98,12 @@ pub enum ExprNodeKind {
     },
     Unary(UnaryExprOp),
     Cast(ParsedTypeSpec),
+    SizeofType(ParsedTypeSpec),
     Binary(BinExprOp),
+    /// Ternary `?`: `left` = condition, `right` = `TernaryColon` node.
+    TernaryCond,
+    /// Ternary `:`: `left` = true branch, `right` = false branch.
+    TernaryColon,
     /// Postfix call `(`: `left` = callee, `right` = arg expression or `Comma` spine (`NO_EXPR` if 0 args).
     Call,
     /// Postfix subscript `[`: `left` = base array/ptr, `right` = index expression.
@@ -168,7 +189,8 @@ impl ExprCartesianTree {
 }
 
 /// Parse a type specifier from `tokens[start..end]`, returning `Some(ParsedTypeSpec)` if the entire
-/// slice is a valid C/CUDA type name (e.g. `int`, `const float*`, `unsigned long`, `struct Pair*`, or a template param `T`).
+/// slice is a valid C/CUDA type name (e.g. `int`, `const double*`, `unsigned short`, `uint32_t`,
+/// `struct Pair*`, `union Bits`, `enum Mode`, `int[8]`, `int (*)(int, int)`, or a typedef/template `T`).
 pub fn try_parse_type_slice(
     src: &str,
     tokens: &TokTable,
@@ -179,8 +201,16 @@ pub fn try_parse_type_slice(
     if start >= end {
         return None;
     }
+
+    // Check for abstract function pointer type `RetType (*)(ParamTypes...)`!
+    if let Some(fn_spec) =
+        crate::c99_ext::try_parse_abstract_fn_ptr_slice(src, tokens, start, end, known_type_names)
+    {
+        return Some(fn_spec);
+    }
+
     let mut i = start;
-    while i < end && tokens.kinds[i] == TokKind::KwConst {
+    while i < end && matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
         i += 1;
     }
     if i >= end {
@@ -192,6 +222,10 @@ pub fn try_parse_type_slice(
             i += 1;
             "void".to_string()
         }
+        TokKind::KwBool => {
+            i += 1;
+            "bool".to_string()
+        }
         TokKind::KwChar => {
             i += 1;
             "char".to_string()
@@ -200,33 +234,118 @@ pub fn try_parse_type_slice(
             i += 1;
             "float".to_string()
         }
+        TokKind::KwDouble => {
+            i += 1;
+            "double".to_string()
+        }
+        TokKind::KwShort => {
+            i += 1;
+            if i < end && matches!(tokens.kinds[i], TokKind::KwInt | TokKind::KwSigned) {
+                i += 1;
+            }
+            "short".to_string()
+        }
         TokKind::KwInt => {
             i += 1;
             "int".to_string()
         }
+        TokKind::KwSigned => {
+            i += 1;
+            if i < end {
+                match tokens.kinds[i] {
+                    TokKind::KwChar => {
+                        i += 1;
+                        "schar".to_string()
+                    }
+                    TokKind::KwShort => {
+                        i += 1;
+                        if i < end && tokens.kinds[i] == TokKind::KwInt {
+                            i += 1;
+                        }
+                        "short".to_string()
+                    }
+                    TokKind::KwLong => {
+                        i += 1;
+                        if i < end && tokens.kinds[i] == TokKind::KwLong {
+                            i += 1;
+                        }
+                        if i < end && tokens.kinds[i] == TokKind::KwInt {
+                            i += 1;
+                        }
+                        "long".to_string()
+                    }
+                    TokKind::KwInt => {
+                        i += 1;
+                        "int".to_string()
+                    }
+                    _ => "int".to_string(),
+                }
+            } else {
+                "int".to_string()
+            }
+        }
         TokKind::KwLong => {
             i += 1;
-            if i < end && tokens.kinds[i] == TokKind::KwLong {
+            if i < end && tokens.kinds[i] == TokKind::KwDouble {
                 i += 1;
-            }
-            if i < end && tokens.kinds[i] == TokKind::KwInt {
+                "double".to_string()
+            } else if i < end && tokens.kinds[i] == TokKind::KwUnsigned {
                 i += 1;
-            }
-            "long".to_string()
-        }
-        TokKind::KwUnsigned => {
-            i += 1;
-            if i < end && tokens.kinds[i] == TokKind::KwLong {
-                i += 1;
-                if i < end && tokens.kinds[i] == TokKind::KwLong {
+                if i < end && tokens.kinds[i] == TokKind::KwInt {
                     i += 1;
                 }
                 "ulong".to_string()
-            } else if i < end && tokens.kinds[i] == TokKind::KwInt {
-                i += 1;
-                "ulong".to_string()
             } else {
-                "ulong".to_string()
+                if i < end && tokens.kinds[i] == TokKind::KwLong {
+                    i += 1;
+                }
+                if i < end && tokens.kinds[i] == TokKind::KwUnsigned {
+                    i += 1;
+                    if i < end && tokens.kinds[i] == TokKind::KwInt {
+                        i += 1;
+                    }
+                    "ulong".to_string()
+                } else {
+                    if i < end && tokens.kinds[i] == TokKind::KwInt {
+                        i += 1;
+                    }
+                    "long".to_string()
+                }
+            }
+        }
+        TokKind::KwUnsigned => {
+            i += 1;
+            if i < end {
+                match tokens.kinds[i] {
+                    TokKind::KwChar => {
+                        i += 1;
+                        "uchar".to_string()
+                    }
+                    TokKind::KwShort => {
+                        i += 1;
+                        if i < end && tokens.kinds[i] == TokKind::KwInt {
+                            i += 1;
+                        }
+                        "ushort".to_string()
+                    }
+                    TokKind::KwLong => {
+                        i += 1;
+                        if i < end && tokens.kinds[i] == TokKind::KwLong {
+                            i += 1;
+                        }
+                        if i < end && tokens.kinds[i] == TokKind::KwInt {
+                            i += 1;
+                        }
+                        "ulong".to_string()
+                    }
+                    TokKind::KwInt => {
+                        i += 1;
+                        "uint".to_string()
+                    }
+                    _ => "uint".to_string(),
+                }
+            } else {
+                "uint".to_string()
             }
         }
         TokKind::KwStruct => {
@@ -238,9 +357,29 @@ pub fn try_parse_type_slice(
             i += 1;
             sname
         }
+        TokKind::KwUnion => {
+            i += 1;
+            if i >= end || tokens.kinds[i] != TokKind::Ident {
+                return None;
+            }
+            let uname = format!("union {}", tokens.text(src, i));
+            i += 1;
+            uname
+        }
+        TokKind::KwEnum => {
+            i += 1;
+            if i >= end || tokens.kinds[i] != TokKind::Ident {
+                return None;
+            }
+            let ename = format!("enum {}", tokens.text(src, i));
+            i += 1;
+            ename
+        }
         TokKind::Ident => {
             let ident = tokens.text(src, i);
-            if known_type_names.iter().any(|t| t == ident) {
+            if known_type_names.iter().any(|t| t == ident)
+                || crate::c99_ext::is_builtin_c99_typedef(ident)
+            {
                 i += 1;
                 ident.to_string()
             } else {
@@ -257,8 +396,21 @@ pub fn try_parse_type_slice(
                 spec = ParsedTypeSpec::Ptr(Box::new(spec));
                 i += 1;
             }
-            TokKind::KwConst => {
+            TokKind::KwConst | TokKind::KwVolatile => {
                 i += 1;
+            }
+            TokKind::LBracket => {
+                // Fixed-size array suffix e.g. `sizeof(int[8])`
+                if i + 2 < end
+                    && tokens.kinds[i + 1] == TokKind::IntLit
+                    && tokens.kinds[i + 2] == TokKind::RBracket
+                {
+                    let lit = parse_int_literal(tokens.text(src, i + 1)).ok()?;
+                    spec = ParsedTypeSpec::Array(Box::new(spec), lit.bits as u32);
+                    i += 3;
+                } else {
+                    return None;
+                }
             }
             _ => return None,
         }
@@ -294,19 +446,37 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
         let t = tok_start + offset;
         let prev = t - 1;
         match tokens.kinds[prev] {
+            TokKind::PlusPlus | TokKind::MinusMinus => {
+                // `++` / `--` terminate a value operand ONLY when postfix (`++` after `x`), NOT prefix (`++x`)!
+                // Note: if `prev` is `++`/`--`, check whether the token before `prev` was a value or if `prev` is followed by an operator/close!
+                // Actually: in valid C, prefix `++` is ALWAYS followed by an lvalue operand (`x`, `*p`, `(`), NEVER a binary operator,
+                // while postfix `++` is ALWAYS followed by a binary/postfix operator or end/delimiter!
+                // Wait: what about `++*p`?! In `++*p`, `prev` is `++` and `t` is `*`! `*` MUST be prefix `Deref` (`!after_value`), NOT binary `Mul`!!
+                // Look how easy `O(1)` disambiguation of `prev == ++/--` is: `prev` was postfix iff `prev > tok_start` and `tokens.kinds[prev - 1]` was `Ident | RBracket | RParen`!
+                if prev > tok_start {
+                    matches!(
+                        tokens.kinds[prev - 1],
+                        TokKind::Ident | TokKind::RBracket | TokKind::RParen
+                    )
+                } else {
+                    false
+                }
+            }
             TokKind::Ident
             | TokKind::IntLit
             | TokKind::FloatLit
             | TokKind::StringLit
             | TokKind::CharLit
-            | TokKind::RBracket
-            | TokKind::PlusPlus
-            | TokKind::MinusMinus => true,
+            | TokKind::RBracket => true,
             TokKind::RParen => {
                 let open = dyck.match_idx[prev] as usize;
                 if open >= tok_start && open < prev {
-                    // `(Type)` is a prefix C-style cast, NOT a value operand!
-                    try_parse_type_slice(src, tokens, open + 1, prev, known_types).is_none()
+                    if open > tok_start && tokens.kinds[open - 1] == TokKind::KwSizeof {
+                        true
+                    } else {
+                        // `(Type)` is a prefix C-style cast, NOT a value operand!
+                        try_parse_type_slice(src, tokens, open + 1, prev, known_types).is_none()
+                    }
                 } else {
                     true
                 }
@@ -319,14 +489,47 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
     let base_depth = dyck.depth[tok_start];
     let mut kinds: Vec<ExprNodeKind> = Vec::with_capacity(span_len);
     let mut keys: Vec<AnsvKey> = Vec::with_capacity(span_len);
+    let mut ternary_depths: Vec<u32> = Vec::new();
 
     let mut t = tok_start;
 
     while t < tok_end {
         let after_value = after_value_flags[t - tok_start];
         let rel_depth = dyck.depth[t].saturating_sub(base_depth);
+        let eff_depth = rel_depth + (ternary_depths.len() as u32);
         let tk = tokens.kinds[t];
         let idx = kinds.len() as u32;
+
+        // 0. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
+        if tk == TokKind::KwSizeof && !after_value {
+            if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
+                let close = dyck.match_idx[t + 1] as usize;
+                if close < tok_end {
+                    if let Some(ty) =
+                        try_parse_type_slice(src, tokens, t + 2, close, known_types)
+                    {
+                        kinds.push(ExprNodeKind::SizeofType(ty));
+                        keys.push(AnsvKey {
+                            depth: eff_depth,
+                            prec: 15,
+                            tie: idx,
+                            index: idx,
+                        });
+                        t = close + 1;
+                        continue;
+                    }
+                }
+            }
+            kinds.push(ExprNodeKind::Unary(UnaryExprOp::SizeofExpr));
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 13,
+                tie: idx,
+                index: idx,
+            });
+            t += 1;
+            continue;
+        }
 
         // 1. Check for C-style cast `(Type)expr` when not following a value.
         if tk == TokKind::LParen && !after_value {
@@ -334,10 +537,10 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             if close < tok_end && close + 1 < tok_end {
                 if let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types) {
                     kinds.push(ExprNodeKind::Cast(ty));
-                    // Prefix unary: prec 12, right-associative (`tie = idx`).
+                    // Prefix unary: prec 13, right-associative (`tie = idx`).
                     keys.push(AnsvKey {
-                        depth: rel_depth,
-                        prec: 12,
+                        depth: eff_depth,
+                        prec: 13,
                         tie: idx,
                         index: idx,
                     });
@@ -359,8 +562,8 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                         type_args,
                     });
                     keys.push(AnsvKey {
-                        depth: rel_depth,
-                        prec: 14,
+                        depth: eff_depth,
+                        prec: 15,
                         tie: idx,
                         index: idx,
                     });
@@ -373,11 +576,11 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
         match tk {
             TokKind::LParen => {
                 if after_value {
-                    // Postfix function call `(`: prec 13, left-associative.
+                    // Postfix function call `(`: prec 14, left-associative.
                     kinds.push(ExprNodeKind::Call);
                     keys.push(AnsvKey {
-                        depth: rel_depth,
-                        prec: 13,
+                        depth: eff_depth,
+                        prec: 14,
                         tie: u32::MAX - idx,
                         index: idx,
                     });
@@ -389,11 +592,11 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 t += 1;
             }
             TokKind::LBracket => {
-                // Postfix array index `[`: prec 13, left-associative.
+                // Postfix array index `[`: prec 14, left-associative.
                 kinds.push(ExprNodeKind::Index);
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 13,
+                    depth: eff_depth,
+                    prec: 14,
                     tie: u32::MAX - idx,
                     index: idx,
                 });
@@ -402,9 +605,35 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             TokKind::Comma => {
                 kinds.push(ExprNodeKind::Comma);
                 keys.push(AnsvKey {
-                    depth: rel_depth,
+                    depth: eff_depth,
                     prec: 0,
                     tie: u32::MAX - idx,
+                    index: idx,
+                });
+                t += 1;
+            }
+            TokKind::Question if after_value => {
+                kinds.push(ExprNodeKind::TernaryCond);
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 2,
+                    tie: idx,
+                    index: idx,
+                });
+                ternary_depths.push(rel_depth);
+                t += 1;
+            }
+            TokKind::Colon => {
+                if ternary_depths.last() != Some(&rel_depth) {
+                    return Err("unexpected `:` without matching ternary `?`".to_string());
+                }
+                ternary_depths.pop();
+                let colon_depth = rel_depth + (ternary_depths.len() as u32);
+                kinds.push(ExprNodeKind::TernaryColon);
+                keys.push(AnsvKey {
+                    depth: colon_depth,
+                    prec: 2,
+                    tie: idx,
                     index: idx,
                 });
                 t += 1;
@@ -413,8 +642,8 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 let val = parse_int_literal(tokens.text(src, t))?;
                 kinds.push(ExprNodeKind::IntLit(val));
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 14,
+                    depth: eff_depth,
+                    prec: 15,
                     tie: idx,
                     index: idx,
                 });
@@ -428,22 +657,32 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     is_long: false,
                 }));
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 14,
+                    depth: eff_depth,
+                    prec: 15,
                     tie: idx,
                     index: idx,
                 });
                 t += 1;
             }
             TokKind::FloatLit => {
-                let raw = tokens.text(src, t).trim_end_matches(['f', 'F']);
-                let val: f32 = raw
-                    .parse()
-                    .map_err(|e| format!("invalid float literal `{raw}`: {e}"))?;
-                kinds.push(ExprNodeKind::FloatLit(val));
+                let raw_tok = tokens.text(src, t);
+                let is_f32 = raw_tok.ends_with('f') || raw_tok.ends_with('F');
+                if is_f32 {
+                    let raw = raw_tok.trim_end_matches(['f', 'F']);
+                    let val: f32 = raw
+                        .parse()
+                        .map_err(|e| format!("invalid float literal `{raw}`: {e}"))?;
+                    kinds.push(ExprNodeKind::FloatLit(val));
+                } else {
+                    let raw = raw_tok.trim_end_matches(['l', 'L']);
+                    let val: f64 = raw
+                        .parse()
+                        .map_err(|e| format!("invalid double literal `{raw}`: {e}"))?;
+                    kinds.push(ExprNodeKind::DoubleLit(val));
+                }
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 14,
+                    depth: eff_depth,
+                    prec: 15,
                     tie: idx,
                     index: idx,
                 });
@@ -453,8 +692,8 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 let s = decode_string_literal(tokens.text(src, t));
                 kinds.push(ExprNodeKind::StringLit(s));
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 14,
+                    depth: eff_depth,
+                    prec: 15,
                     tie: idx,
                     index: idx,
                 });
@@ -463,20 +702,20 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             TokKind::Ident => {
                 kinds.push(ExprNodeKind::Ident(tokens.text(src, t).to_string()));
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 14,
+                    depth: eff_depth,
+                    prec: 15,
                     tie: idx,
                     index: idx,
                 });
                 t += 1;
             }
-            TokKind::PlusPlus | TokKind::MinusMinus => {
+            TokKind::PlusPlus | TokKind::MinusMinus if after_value => {
                 kinds.push(ExprNodeKind::PostfixIncDec {
                     is_inc: tk == TokKind::PlusPlus,
                 });
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 13,
+                    depth: eff_depth,
+                    prec: 14,
                     tie: u32::MAX - idx,
                     index: idx,
                 });
@@ -495,6 +734,8 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     TokKind::Tilde => UnaryExprOp::BitNot,
                     TokKind::Star => UnaryExprOp::Deref,
                     TokKind::Amp => UnaryExprOp::AddrOf,
+                    TokKind::PlusPlus => UnaryExprOp::PreInc,
+                    TokKind::MinusMinus => UnaryExprOp::PreDec,
                     _ => {
                         return Err(format!(
                             "unexpected prefix token {:?} (`{}`)",
@@ -504,10 +745,10 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     }
                 };
                 kinds.push(ExprNodeKind::Unary(uop));
-                // Prefix unary: prec 12, right-associative (`tie = idx`).
+                // Prefix unary: prec 13, right-associative (`tie = idx`).
                 keys.push(AnsvKey {
-                    depth: rel_depth,
-                    prec: 12,
+                    depth: eff_depth,
+                    prec: 13,
                     tie: idx,
                     index: idx,
                 });
@@ -521,26 +762,32 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     TokKind::MinusEq => (BinExprOp::SubAssign, 1, true),
                     TokKind::StarEq => (BinExprOp::MulAssign, 1, true),
                     TokKind::SlashEq => (BinExprOp::DivAssign, 1, true),
-                    TokKind::PipePipe => (BinExprOp::LogOr, 2, false),
-                    TokKind::AmpAmp => (BinExprOp::LogAnd, 3, false),
-                    TokKind::Pipe => (BinExprOp::BitOr, 4, false),
-                    TokKind::Caret => (BinExprOp::BitXor, 5, false),
-                    TokKind::Amp => (BinExprOp::BitAnd, 6, false),
-                    TokKind::EqEq => (BinExprOp::Eq, 7, false),
-                    TokKind::Ne => (BinExprOp::Ne, 7, false),
-                    TokKind::Lt => (BinExprOp::Lt, 8, false),
-                    TokKind::Le => (BinExprOp::Le, 8, false),
-                    TokKind::Gt => (BinExprOp::Gt, 8, false),
-                    TokKind::Ge => (BinExprOp::Ge, 8, false),
-                    TokKind::Shl => (BinExprOp::Shl, 9, false),
-                    TokKind::Shr => (BinExprOp::Shr, 9, false),
-                    TokKind::Plus => (BinExprOp::Add, 10, false),
-                    TokKind::Minus => (BinExprOp::Sub, 10, false),
-                    TokKind::Star => (BinExprOp::Mul, 11, false),
-                    TokKind::Slash => (BinExprOp::Div, 11, false),
-                    TokKind::Percent => (BinExprOp::Rem, 11, false),
-                    TokKind::Dot => (BinExprOp::Dot, 13, false),
-                    TokKind::Arrow => (BinExprOp::Arrow, 13, false),
+                    TokKind::PercentEq => (BinExprOp::RemAssign, 1, true),
+                    TokKind::AmpEq => (BinExprOp::BitAndAssign, 1, true),
+                    TokKind::PipeEq => (BinExprOp::BitOrAssign, 1, true),
+                    TokKind::CaretEq => (BinExprOp::BitXorAssign, 1, true),
+                    TokKind::ShlEq => (BinExprOp::ShlAssign, 1, true),
+                    TokKind::ShrEq => (BinExprOp::ShrAssign, 1, true),
+                    TokKind::PipePipe => (BinExprOp::LogOr, 3, false),
+                    TokKind::AmpAmp => (BinExprOp::LogAnd, 4, false),
+                    TokKind::Pipe => (BinExprOp::BitOr, 5, false),
+                    TokKind::Caret => (BinExprOp::BitXor, 6, false),
+                    TokKind::Amp => (BinExprOp::BitAnd, 7, false),
+                    TokKind::EqEq => (BinExprOp::Eq, 8, false),
+                    TokKind::Ne => (BinExprOp::Ne, 8, false),
+                    TokKind::Lt => (BinExprOp::Lt, 9, false),
+                    TokKind::Le => (BinExprOp::Le, 9, false),
+                    TokKind::Gt => (BinExprOp::Gt, 9, false),
+                    TokKind::Ge => (BinExprOp::Ge, 9, false),
+                    TokKind::Shl => (BinExprOp::Shl, 10, false),
+                    TokKind::Shr => (BinExprOp::Shr, 10, false),
+                    TokKind::Plus => (BinExprOp::Add, 11, false),
+                    TokKind::Minus => (BinExprOp::Sub, 11, false),
+                    TokKind::Star => (BinExprOp::Mul, 12, false),
+                    TokKind::Slash => (BinExprOp::Div, 12, false),
+                    TokKind::Percent => (BinExprOp::Rem, 12, false),
+                    TokKind::Dot => (BinExprOp::Dot, 14, false),
+                    TokKind::Arrow => (BinExprOp::Arrow, 14, false),
                     _ => {
                         return Err(format!(
                             "unexpected binary token {:?} (`{}`)",
@@ -552,7 +799,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 let tie = if right_assoc { idx } else { u32::MAX - idx };
                 kinds.push(ExprNodeKind::Binary(bop));
                 keys.push(AnsvKey {
-                    depth: rel_depth,
+                    depth: eff_depth,
                     prec,
                     tie,
                     index: idx,
@@ -560,6 +807,10 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 t += 1;
             }
         }
+    }
+
+    if !ternary_depths.is_empty() {
+        return Err("unclosed ternary `?` missing `:`".to_string());
     }
 
     build_cartesian_tree_ansv(kinds, keys, backend)
@@ -834,7 +1085,7 @@ fn parse_char_literal(raw: &str) -> i64 {
     }
 }
 
-fn decode_string_literal(raw: &str) -> String {
+pub(crate) fn decode_string_literal(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix("R\"(") {
         if let Some(body) = rest.strip_suffix(")\"") {
             return body.to_string();

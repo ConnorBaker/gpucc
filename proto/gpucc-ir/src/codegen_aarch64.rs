@@ -12,11 +12,13 @@
 //! - Frameless leaf-function prologue/epilogue elision
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
+use crate::c99_ext::BitIntrinsicKind;
 use crate::elf_obj::{
     Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_AARCH64,
-    R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26,
+    R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
+    R_AARCH64_CALL26, R_AARCH64_LD64_GOT_LO12_NC,
 };
-use crate::hir::SymLinkage;
+use crate::hir::{GlobalSectionKind, SymLinkage};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
@@ -50,9 +52,34 @@ pub fn emit_aarch64_elf_parallel<B: ComputeBackend>(
     emit_freestanding_start: bool,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
+    emit_aarch64_elf_full(module, emit_freestanding_start, false, backend)
+}
+
+/// Full `EM_AARCH64` ELF64 `.o` emitter with `-fPIC` GOT relocation & `.data`/`.bss`/`.rodata` support.
+pub fn emit_aarch64_elf_full<B: ComputeBackend>(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+    pic: bool,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
     let mut obj = Elf64ObjectBuilder::new(EM_AARCH64);
     for ext in &module.externs {
         obj.externs.push(ext.name.clone());
+    }
+    for g in &module.globals {
+        obj.push_global(g.clone());
+    }
+
+    let mut local_syms: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for f in &module.funcs {
+        if f.linkage == SymLinkage::Local {
+            local_syms.insert(f.name.as_str());
+        }
+    }
+    for g in &module.globals {
+        if g.section != GlobalSectionKind::Extern && g.linkage == SymLinkage::Local {
+            local_syms.insert(g.name.as_str());
+        }
     }
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
@@ -62,7 +89,7 @@ pub fn emit_aarch64_elf_parallel<B: ComputeBackend>(
 
     let sections: Vec<FuncSection> = backend
         .parallel_compile_items(&module.funcs, |_, func| {
-            emit_aarch64_function(func, &rodata_str_ids)
+            emit_aarch64_function(func, &rodata_str_ids, pic, &local_syms)
         })
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
@@ -264,7 +291,7 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
                 }
                 max_stack = max_stack.max(cur_stack);
             }
-            MirOp::Call => {
+            MirOp::Call | MirOp::CallIndirect => {
                 max_stack = max_stack.max(cur_stack);
                 cur_ngrn = 0;
                 cur_nsrn = 0;
@@ -279,6 +306,8 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
 fn emit_aarch64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
+    pic: bool,
+    local_syms: &std::collections::HashSet<&str>,
 ) -> Result<FuncSection, String> {
     let raw_liveness = func
         .liveness
@@ -383,7 +412,10 @@ fn emit_aarch64_function(
         }
     }
 
-    let has_calls = func.insts.iter().any(|i| i.op == MirOp::Call);
+    let has_calls = func
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, MirOp::Call | MirOp::CallIndirect));
     let is_frameless_leaf = !has_calls
         && nsaa_slots == 0
         && func.stack_slots.is_empty()
@@ -522,6 +554,8 @@ fn emit_aarch64_function(
                 &imm_info,
                 &param_locs,
                 rodata_str_ids,
+                pic,
+                local_syms,
                 &mut call_ngrn,
                 &mut call_nsrn,
                 &mut call_stack_idx,
@@ -571,9 +605,17 @@ fn emit_aarch64_cmp_flags(
     let cond = MirCond::from_u16(inst.aux);
     let lhs_ty = func.vreg_types[inst.src0 as usize];
     if lhs_ty.is_float() {
-        let fa = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
-        let fb = load_src_fpr(code, frame, inst.src1, FSCRATCH1);
-        push_u32(code, 0x1E20_2000 | ((fb as u32) << 16) | ((fa as u32) << 5));
+        let fa = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+        let fb = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
+        let ftype = if lhs_ty == MirType::F64 {
+            0x0040_0000
+        } else {
+            0
+        };
+        push_u32(
+            code,
+            0x1E20_2000 | ftype | ((fb as u32) << 16) | ((fa as u32) << 5),
+        );
         match cond {
             MirCond::Eq => 0x0,
             MirCond::Ne => 0x1,
@@ -650,6 +692,8 @@ fn emit_aarch64_inst(
     imm_info: &ImmFoldingInfo,
     param_locs: &[AArch64ParamLoc],
     rodata_str_ids: &[u32],
+    pic: bool,
+    local_syms: &std::collections::HashSet<&str>,
     call_ngrn: &mut u8,
     call_nsrn: &mut u8,
     call_stack_idx: &mut u32,
@@ -672,44 +716,107 @@ fn emit_aarch64_inst(
         }
         MirOp::ConstF32 => {
             let bits = inst.src0;
-            emit_load_imm64(code, SCRATCH0, bits as u64, false);
             let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
-            push_u32(code, 0x1E27_0000 | ((SCRATCH0 as u32) << 5) | (fd as u32));
-            store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+            if bits == 0 {
+                push_u32(code, 0x1E27_03E0 | (fd as u32));
+            } else {
+                emit_load_imm64(code, SCRATCH0, bits as u64, false);
+                push_u32(code, 0x1E27_0000 | ((SCRATCH0 as u32) << 5) | (fd as u32));
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::ConstF64 => {
+            let bits = inst.const_f64_bits();
+            let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            if bits == 0 {
+                push_u32(code, 0x9E67_03E0 | (fd as u32)); // fmov dD, xzr
+            } else {
+                emit_load_imm64(code, SCRATCH0, bits, true);
+                push_u32(code, 0x9E67_0000 | ((SCRATCH0 as u32) << 5) | (fd as u32)); // fmov dD, x16
+            }
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
         }
         MirOp::GlobalAddr => {
-            let str_id = rodata_str_ids[inst.src0 as usize];
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-            let adrp_off = code.len() as u64;
-            push_u32(code, 0x9000_0000 | (rd as u32));
-            relocs.push(TextReloc {
-                offset: adrp_off,
-                r_type: R_AARCH64_ADR_PREL_PG_HI21,
-                target: RelocTarget::RodataString(str_id),
-                addend: 0,
-            });
-            let add_off = code.len() as u64;
-            push_u32(code, 0x9100_0000 | ((rd as u32) << 5) | (rd as u32));
-            relocs.push(TextReloc {
-                offset: add_off,
-                r_type: R_AARCH64_ADD_ABS_LO12_NC,
-                target: RelocTarget::RodataString(str_id),
-                addend: 0,
-            });
+            if inst.aux == 0 {
+                let str_id = rodata_str_ids[inst.src0 as usize];
+                let adrp_off = code.len() as u64;
+                push_u32(code, 0x9000_0000 | (rd as u32));
+                relocs.push(TextReloc {
+                    offset: adrp_off,
+                    r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                    target: RelocTarget::RodataString(str_id),
+                    addend: 0,
+                });
+                let add_off = code.len() as u64;
+                push_u32(code, 0x9100_0000 | ((rd as u32) << 5) | (rd as u32));
+                relocs.push(TextReloc {
+                    offset: add_off,
+                    r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                    target: RelocTarget::RodataString(str_id),
+                    addend: 0,
+                });
+            } else {
+                let sym = &func.call_symbols[inst.src0 as usize];
+                if pic && !local_syms.contains(sym.as_str()) {
+                    // `-fPIC` GOT load: `adrp xD, :got:sym` + `ldr xD, [xD, :got_lo12:sym]`
+                    let adrp_off = code.len() as u64;
+                    push_u32(code, 0x9000_0000 | (rd as u32));
+                    relocs.push(TextReloc {
+                        offset: adrp_off,
+                        r_type: R_AARCH64_ADR_GOT_PAGE,
+                        target: RelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    });
+                    let ldr_off = code.len() as u64;
+                    push_u32(code, enc_ldr_u64(rd, rd, 0));
+                    relocs.push(TextReloc {
+                        offset: ldr_off,
+                        r_type: R_AARCH64_LD64_GOT_LO12_NC,
+                        target: RelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    });
+                } else {
+                    let adrp_off = code.len() as u64;
+                    push_u32(code, 0x9000_0000 | (rd as u32));
+                    relocs.push(TextReloc {
+                        offset: adrp_off,
+                        r_type: R_AARCH64_ADR_PREL_PG_HI21,
+                        target: RelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    });
+                    let add_off = code.len() as u64;
+                    push_u32(code, 0x9100_0000 | ((rd as u32) << 5) | (rd as u32));
+                    relocs.push(TextReloc {
+                        offset: add_off,
+                        r_type: R_AARCH64_ADD_ABS_LO12_NC,
+                        target: RelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    });
+                }
+            }
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Param => match param_locs[inst.src0 as usize] {
             AArch64ParamLoc::Fpr(abi_reg) => {
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                 if fd != abi_reg {
-                    push_u32(code, enc_fmov_s(fd, abi_reg));
+                    push_u32(code, enc_fmov_fp(inst.ty, fd, abi_reg));
                 }
-                store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             }
             AArch64ParamLoc::Gpr(abi_reg) => {
                 let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-                if rd != abi_reg {
-                    push_u32(code, enc_mov_reg(is64, rd, abi_reg));
+                match inst.ty {
+                    MirType::I8 => push_u32(code, 0x1300_1C00 | ((abi_reg as u32) << 5) | (rd as u32)),
+                    MirType::U8 => push_u32(code, 0x5300_1C00 | ((abi_reg as u32) << 5) | (rd as u32)),
+                    MirType::I16 => push_u32(code, 0x1300_3C00 | ((abi_reg as u32) << 5) | (rd as u32)),
+                    MirType::U16 => push_u32(code, 0x5300_3C00 | ((abi_reg as u32) << 5) | (rd as u32)),
+                    _ => {
+                        if rd != abi_reg {
+                            push_u32(code, enc_mov_reg(is64, rd, abi_reg));
+                        }
+                    }
                 }
                 store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
             }
@@ -717,14 +824,25 @@ fn emit_aarch64_inst(
                 let byte_off = frame.total_frame_size + slot_m * 8;
                 if inst.ty.is_float() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
-                    push_u32(code, enc_ldr_f32(fd, 31, byte_off));
-                    store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                    if inst.ty == MirType::F64 {
+                        push_u32(code, enc_ldr_f64(fd, 31, byte_off));
+                    } else {
+                        push_u32(code, enc_ldr_f32(fd, 31, byte_off));
+                    }
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = dst_gpr(frame, inst.dst, SCRATCH0);
                     if is64 {
                         push_u32(code, enc_ldr_u64(rd, 31, byte_off));
                     } else {
                         push_u32(code, enc_ldr_u32(rd, 31, byte_off));
+                        match inst.ty {
+                            MirType::I8 => push_u32(code, 0x1300_1C00 | ((rd as u32) << 5) | (rd as u32)),
+                            MirType::U8 => push_u32(code, 0x5300_1C00 | ((rd as u32) << 5) | (rd as u32)),
+                            MirType::I16 => push_u32(code, 0x1300_3C00 | ((rd as u32) << 5) | (rd as u32)),
+                            MirType::U16 => push_u32(code, 0x5300_3C00 | ((rd as u32) << 5) | (rd as u32)),
+                            _ => {}
+                        }
                     }
                     store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
                 }
@@ -779,12 +897,12 @@ fn emit_aarch64_inst(
         }
         MirOp::Copy => {
             if inst.ty.is_float() {
-                let fs = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
+                let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                 if fd != fs {
-                    push_u32(code, enc_fmov_s(fd, fs));
+                    push_u32(code, enc_fmov_fp(inst.ty, fd, fs));
                 }
-                store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
                 let rd = dst_gpr(frame, inst.dst, SCRATCH0);
@@ -809,21 +927,26 @@ fn emit_aarch64_inst(
         | MirOp::LShr
         | MirOp::PtrAdd => {
             if inst.ty.is_float() {
-                let fa = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
-                let fb = load_src_fpr(code, frame, inst.src1, FSCRATCH1);
+                let fa = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+                let fb = load_src_fpr(code, frame, func, inst.src1, FSCRATCH1);
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                let ftype = if inst.ty == MirType::F64 {
+                    0x0040_0000
+                } else {
+                    0
+                };
                 let opc = match inst.op {
-                    MirOp::Add => 0x1E20_2800,
-                    MirOp::Sub => 0x1E20_3800,
-                    MirOp::Mul => 0x1E20_0800,
-                    MirOp::SDiv | MirOp::UDiv => 0x1E20_1800,
+                    MirOp::Add => 0x1E20_2800 | ftype,
+                    MirOp::Sub => 0x1E20_3800 | ftype,
+                    MirOp::Mul => 0x1E20_0800 | ftype,
+                    MirOp::SDiv | MirOp::UDiv => 0x1E20_1800 | ftype,
                     _ => return Err(format!("unsupported float op {:?}", inst.op)),
                 };
                 push_u32(
                     code,
                     opc | ((fb as u32) << 16) | ((fa as u32) << 5) | (fd as u32),
                 );
-                store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let w64 = is64 || inst.op == MirOp::PtrAdd;
                 let ra = load_src_gpr(code, frame, inst.src0, SCRATCH0);
@@ -924,10 +1047,15 @@ fn emit_aarch64_inst(
         }
         MirOp::Neg => {
             if inst.ty.is_float() {
-                let fs = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
+                let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
-                push_u32(code, 0x1E21_4000 | ((fs as u32) << 5) | (fd as u32));
-                store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                let ftype = if inst.ty == MirType::F64 {
+                    0x0040_0000
+                } else {
+                    0
+                };
+                push_u32(code, 0x1E21_4000 | ftype | ((fs as u32) << 5) | (fd as u32));
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
                 let rd = dst_gpr(frame, inst.dst, SCRATCH0);
@@ -953,6 +1081,25 @@ fn emit_aarch64_inst(
             push_u32(code, base | ((rs as u32) << 5) | (rd as u32));
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
+        MirOp::ZExt8 => {
+            let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            push_u32(code, 0x5300_1C00 | ((rs as u32) << 5) | (rd as u32)); // uxtb wD, wS (zero-extends to 64b too)
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::SExt16 => {
+            let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            let base = if is64 { 0x9340_3C00 } else { 0x1300_3C00 }; // sxth xD/wD, wS
+            push_u32(code, base | ((rs as u32) << 5) | (rd as u32));
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::ZExt16 => {
+            let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            push_u32(code, 0x5300_3C00 | ((rs as u32) << 5) | (rd as u32)); // uxth wD, wS
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::SExt32To64 => {
             let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
@@ -967,19 +1114,85 @@ fn emit_aarch64_inst(
             }
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
-        MirOp::SIToF32 => {
+        MirOp::SIToF32 | MirOp::SIToF64 | MirOp::UIToF32 | MirOp::UIToF64 => {
             let src_ty = func.vreg_types[inst.src0 as usize];
             let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
             let sf = if src_ty.is_64bit() { 1u32 << 31 } else { 0 };
-            push_u32(code, sf | 0x1E22_0000 | ((rs as u32) << 5) | (fd as u32));
-            store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+            let base = match inst.op {
+                MirOp::SIToF32 => 0x1E22_0000,
+                MirOp::SIToF64 => 0x1E62_0000,
+                MirOp::UIToF32 => 0x1E23_0000,
+                MirOp::UIToF64 => 0x1E63_0000,
+                _ => unreachable!(),
+            };
+            push_u32(code, sf | base | ((rs as u32) << 5) | (fd as u32));
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
         }
-        MirOp::F32ToSI => {
-            let fs = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
+        MirOp::F32ToSI | MirOp::F64ToSI | MirOp::F32ToUI | MirOp::F64ToUI => {
+            let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
             let sf = if is64 { 1u32 << 31 } else { 0 };
-            push_u32(code, sf | 0x1E38_0000 | ((fs as u32) << 5) | (rd as u32));
+            let base = match inst.op {
+                MirOp::F32ToSI => 0x1E38_0000,
+                MirOp::F64ToSI => 0x1E78_0000,
+                MirOp::F32ToUI => 0x1E39_0000,
+                MirOp::F64ToUI => 0x1E79_0000,
+                _ => unreachable!(),
+            };
+            push_u32(code, sf | base | ((fs as u32) << 5) | (rd as u32));
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::F32ToF64 => {
+            let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            push_u32(code, 0x1E22_C000 | ((fs as u32) << 5) | (fd as u32)); // fcvt dD, sS
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::F64ToF32 => {
+            let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
+            let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+            push_u32(code, 0x1E62_4000 | ((fs as u32) << 5) | (fd as u32)); // fcvt sD, dS
+            store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+        }
+        MirOp::BitIntrinsic => {
+            let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            match BitIntrinsicKind::from_u16(inst.aux) {
+                BitIntrinsicKind::Clz32 => {
+                    push_u32(code, 0x5AC0_1000 | ((rs as u32) << 5) | (rd as u32));
+                }
+                BitIntrinsicKind::Clz64 => {
+                    push_u32(code, 0xDAC0_1000 | ((rs as u32) << 5) | (rd as u32));
+                }
+                BitIntrinsicKind::Ctz32 => {
+                    push_u32(code, 0x5AC0_0000 | ((rs as u32) << 5) | (rd as u32)); // rbit wD, wS
+                    push_u32(code, 0x5AC0_1000 | ((rd as u32) << 5) | (rd as u32)); // clz wD, wD
+                }
+                BitIntrinsicKind::Ctz64 => {
+                    push_u32(code, 0xDAC0_0000 | ((rs as u32) << 5) | (rd as u32)); // rbit xD, xS
+                    push_u32(code, 0xDAC0_1000 | ((rd as u32) << 5) | (rd as u32)); // clz xD, xD
+                }
+                BitIntrinsicKind::Popcnt32 => {
+                    push_u32(code, enc_mov_reg(false, SCRATCH0, rs)); // zero-extend wS -> x16
+                    push_u32(code, 0x9E67_0000 | ((SCRATCH0 as u32) << 5) | (FSCRATCH0 as u32)); // fmov d16, x16
+                    push_u32(code, 0x0E20_5800 | ((FSCRATCH0 as u32) << 5) | (FSCRATCH0 as u32)); // cnt v16.8b, v16.8b
+                    push_u32(code, 0x0E31_B800 | ((FSCRATCH0 as u32) << 5) | (FSCRATCH0 as u32)); // addv b16, v16.8b
+                    push_u32(code, 0x1E26_0000 | ((FSCRATCH0 as u32) << 5) | (rd as u32)); // fmov wD, s16
+                }
+                BitIntrinsicKind::Popcnt64 => {
+                    push_u32(code, 0x9E67_0000 | ((rs as u32) << 5) | (FSCRATCH0 as u32)); // fmov d16, xS
+                    push_u32(code, 0x0E20_5800 | ((FSCRATCH0 as u32) << 5) | (FSCRATCH0 as u32)); // cnt v16.8b, v16.8b
+                    push_u32(code, 0x0E31_B800 | ((FSCRATCH0 as u32) << 5) | (FSCRATCH0 as u32)); // addv b16, v16.8b
+                    push_u32(code, 0x1E26_0000 | ((FSCRATCH0 as u32) << 5) | (rd as u32)); // fmov wD, s16
+                }
+                BitIntrinsicKind::Bswap32 => {
+                    push_u32(code, 0x5AC0_0800 | ((rs as u32) << 5) | (rd as u32)); // rev wD, wS
+                }
+                BitIntrinsicKind::Bswap64 => {
+                    push_u32(code, 0xDAC0_0C00 | ((rs as u32) << 5) | (rd as u32)); // rev xD, xS
+                }
+            }
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Cmp => {
@@ -995,13 +1208,20 @@ fn emit_aarch64_inst(
             let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             if inst.ty.is_float() {
                 let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
-                push_u32(code, enc_ldr_f32(fd, rptr, 0));
-                store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                if inst.ty == MirType::F64 {
+                    push_u32(code, enc_ldr_f64(fd, rptr, 0));
+                } else {
+                    push_u32(code, enc_ldr_f32(fd, rptr, 0));
+                }
+                store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
             } else {
                 let rd = dst_gpr(frame, inst.dst, SCRATCH1);
                 let word = match inst.ty {
-                    MirType::I8 => 0x39C0_0000 | ((rptr as u32) << 5) | (rd as u32),
-                    MirType::I32 => enc_ldr_u32(rd, rptr, 0),
+                    MirType::I8 => 0x39C0_0000 | ((rptr as u32) << 5) | (rd as u32),  // ldrsb wD, [xPtr]
+                    MirType::U8 => 0x3940_0000 | ((rptr as u32) << 5) | (rd as u32),  // ldrb wD, [xPtr]
+                    MirType::I16 => 0x79C0_0000 | ((rptr as u32) << 5) | (rd as u32), // ldrsh wD, [xPtr]
+                    MirType::U16 => 0x7940_0000 | ((rptr as u32) << 5) | (rd as u32), // ldrh wD, [xPtr]
+                    MirType::I32 | MirType::U32 => enc_ldr_u32(rd, rptr, 0),
                     _ => enc_ldr_u64(rd, rptr, 0),
                 };
                 push_u32(code, word);
@@ -1011,17 +1231,95 @@ fn emit_aarch64_inst(
         MirOp::Store => {
             let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             if inst.ty.is_float() {
-                let fv = load_src_fpr(code, frame, inst.src1, FSCRATCH0);
-                push_u32(code, enc_str_f32(fv, rptr, 0));
+                let fv = load_src_fpr(code, frame, func, inst.src1, FSCRATCH0);
+                if inst.ty == MirType::F64 {
+                    push_u32(code, enc_str_f64(fv, rptr, 0));
+                } else {
+                    push_u32(code, enc_str_f32(fv, rptr, 0));
+                }
             } else {
                 let rv = load_src_gpr(code, frame, inst.src1, SCRATCH1);
                 let word = match inst.ty {
-                    MirType::I8 => 0x3900_0000 | ((rptr as u32) << 5) | (rv as u32),
-                    MirType::I32 => enc_str_u32(rv, rptr, 0),
+                    MirType::I8 | MirType::U8 => 0x3900_0000 | ((rptr as u32) << 5) | (rv as u32), // strb
+                    MirType::I16 | MirType::U16 => 0x7900_0000 | ((rptr as u32) << 5) | (rv as u32), // strh
+                    MirType::I32 | MirType::U32 => enc_str_u32(rv, rptr, 0),
                     _ => enc_str_u64(rv, rptr, 0),
                 };
                 push_u32(code, word);
             }
+        }
+        MirOp::AtomicLoad => {
+            let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rd = dst_gpr(frame, inst.dst, SCRATCH1);
+            let size_bits: u32 = match inst.ty {
+                MirType::I8 | MirType::U8 => 0,
+                MirType::I16 | MirType::U16 => 1,
+                MirType::I32 | MirType::U32 => 2,
+                _ => 3,
+            };
+            push_u32(
+                code,
+                (size_bits << 30) | 0x08DF_FC00 | ((rptr as u32) << 5) | (rd as u32), // ldar{b,h,}
+            );
+            match inst.ty {
+                MirType::I8 => push_u32(code, 0x1300_1C00 | ((rd as u32) << 5) | (rd as u32)),
+                MirType::I16 => push_u32(code, 0x1300_3C00 | ((rd as u32) << 5) | (rd as u32)),
+                _ => {}
+            }
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::AtomicStore => {
+            let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rv = load_src_gpr(code, frame, inst.src1, SCRATCH1);
+            let size_bits: u32 = match inst.ty {
+                MirType::I8 | MirType::U8 => 0,
+                MirType::I16 | MirType::U16 => 1,
+                MirType::I32 | MirType::U32 => 2,
+                _ => 3,
+            };
+            push_u32(
+                code,
+                (size_bits << 30) | 0x089F_FC00 | ((rptr as u32) << 5) | (rv as u32), // stlr{b,h,}
+            );
+        }
+        MirOp::AtomicFetchAdd => {
+            let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rv = load_src_gpr(code, frame, inst.src1, SCRATCH1);
+            if rptr != SCRATCH0 {
+                push_u32(code, enc_mov_reg(true, SCRATCH0, rptr));
+            }
+            if rv != SCRATCH1 {
+                push_u32(code, enc_mov_reg(is64, SCRATCH1, rv));
+            }
+            let size_bits: u32 = match inst.ty {
+                MirType::I8 | MirType::U8 => 0,
+                MirType::I16 | MirType::U16 => 1,
+                MirType::I32 | MirType::U32 => 2,
+                _ => 3,
+            };
+            let sf = if is64 { 1u32 << 31 } else { 0 };
+            // 1. `loop: ldaxr x8/w8, [x16]`
+            push_u32(
+                code,
+                (size_bits << 30) | 0x085F_FC00 | ((SCRATCH0 as u32) << 5) | 8,
+            );
+            // 2. `add x0/w0, x8/w8, x17/w17`
+            push_u32(code, sf | 0x0B00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+            // 3. `stlxr w1, x0/w0, [x16]`
+            push_u32(
+                code,
+                (size_bits << 30) | 0x0800_FC00 | (1 << 16) | ((SCRATCH0 as u32) << 5),
+            );
+            // 4. `cbnz w1, #-12` (-3 words)
+            let back3 = (-3i32 as u32) & 0x7_FFFF;
+            push_u32(code, 0x3500_0000 | (back3 << 5) | 1);
+
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            push_u32(code, enc_mov_reg(is64, rd, 8));
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
+        MirOp::Fence => {
+            push_u32(code, 0xD503_3BBF); // dmb ish
         }
         MirOp::CallArg => {
             if inst.aux == 0 {
@@ -1030,17 +1328,21 @@ fn emit_aarch64_inst(
                 *call_stack_idx = 0;
             }
             if inst.ty.is_float() {
-                let fs = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
+                let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                 if *call_nsrn < 8 {
                     let dst_s = *call_nsrn;
                     *call_nsrn += 1;
                     if fs != dst_s {
-                        push_u32(code, enc_fmov_s(dst_s, fs));
+                        push_u32(code, enc_fmov_fp(inst.ty, dst_s, fs));
                     }
                 } else {
                     let off = (*call_stack_idx) * 8;
                     *call_stack_idx += 1;
-                    push_u32(code, enc_str_f32(fs, 31, off));
+                    if inst.ty == MirType::F64 {
+                        push_u32(code, enc_str_f64(fs, 31, off));
+                    } else {
+                        push_u32(code, enc_str_f32(fs, 31, off));
+                    }
                 }
             } else {
                 let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
@@ -1078,9 +1380,31 @@ fn emit_aarch64_inst(
                 if inst.ty.is_float() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                     if fd != 0 {
-                        push_u32(code, enc_fmov_s(fd, 0));
+                        push_u32(code, enc_fmov_fp(inst.ty, fd, 0));
                     }
-                    store_dst_fpr_if_spilled(code, frame, inst.dst, fd);
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
+                } else {
+                    let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+                    if rd != 0 {
+                        push_u32(code, enc_mov_reg(is64, rd, 0));
+                    }
+                    store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+                }
+            }
+        }
+        MirOp::CallIndirect => {
+            *call_ngrn = 0;
+            *call_nsrn = 0;
+            *call_stack_idx = 0;
+            let rfn = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            push_u32(code, 0xD63F_0000 | ((rfn as u32) << 5)); // blr xFn
+            if inst.dst != NO_VREG {
+                if inst.ty.is_float() {
+                    let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
+                    if fd != 0 {
+                        push_u32(code, enc_fmov_fp(inst.ty, fd, 0));
+                    }
+                    store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = dst_gpr(frame, inst.dst, SCRATCH0);
                     if rd != 0 {
@@ -1143,9 +1467,9 @@ fn emit_aarch64_inst(
         MirOp::Ret => {
             if inst.src0 != NO_VREG {
                 if inst.ty.is_float() {
-                    let fs = load_src_fpr(code, frame, inst.src0, FSCRATCH0);
+                    let fs = load_src_fpr(code, frame, func, inst.src0, FSCRATCH0);
                     if fs != 0 {
-                        push_u32(code, enc_fmov_s(0, fs));
+                        push_u32(code, enc_fmov_fp(inst.ty, 0, fs));
                     }
                 } else {
                     let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
@@ -1207,12 +1531,22 @@ fn store_dst_gpr_if_spilled(code: &mut Vec<u8>, frame: &FramePlan, vreg: u32, re
     }
 }
 
-fn load_src_fpr(code: &mut Vec<u8>, frame: &FramePlan, vreg: u32, scratch: u8) -> u8 {
+fn load_src_fpr(
+    code: &mut Vec<u8>,
+    frame: &FramePlan,
+    func: &MirFunc,
+    vreg: u32,
+    scratch: u8,
+) -> u8 {
     match frame.reg_plan.locs[vreg as usize] {
         PhysLoc::FloatReg(r) => r,
         PhysLoc::Spill(slot) => {
             let off = frame.spill_base_off + slot * 8;
-            push_u32(code, enc_ldr_f32(scratch, 31, off));
+            if func.vreg_types[vreg as usize] == MirType::F64 {
+                push_u32(code, enc_ldr_f64(scratch, 31, off));
+            } else {
+                push_u32(code, enc_ldr_f32(scratch, 31, off));
+            }
             scratch
         }
         PhysLoc::Reg(_) => unreachable!("expected FPR for float vreg"),
@@ -1227,10 +1561,20 @@ fn dst_fpr(frame: &FramePlan, vreg: u32, scratch: u8) -> u8 {
     }
 }
 
-fn store_dst_fpr_if_spilled(code: &mut Vec<u8>, frame: &FramePlan, vreg: u32, freg: u8) {
+fn store_dst_fpr_if_spilled(
+    code: &mut Vec<u8>,
+    frame: &FramePlan,
+    func: &MirFunc,
+    vreg: u32,
+    freg: u8,
+) {
     if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
         let off = frame.spill_base_off + slot * 8;
-        push_u32(code, enc_str_f32(freg, 31, off));
+        if func.vreg_types[vreg as usize] == MirType::F64 {
+            push_u32(code, enc_str_f64(freg, 31, off));
+        } else {
+            push_u32(code, enc_str_f32(freg, 31, off));
+        }
     }
 }
 
@@ -1328,8 +1672,9 @@ fn enc_mov_reg(is64: bool, rd: u8, rm: u8) -> u32 {
 }
 
 #[inline]
-fn enc_fmov_s(fd: u8, fn_reg: u8) -> u32 {
-    0x1E20_4000 | ((fn_reg as u32) << 5) | (fd as u32)
+fn enc_fmov_fp(ty: MirType, fd: u8, fn_reg: u8) -> u32 {
+    let ftype = if ty == MirType::F64 { 0x0040_0000 } else { 0 };
+    0x1E20_4000 | ftype | ((fn_reg as u32) << 5) | (fd as u32)
 }
 
 #[inline]

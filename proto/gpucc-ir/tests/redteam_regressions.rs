@@ -456,6 +456,7 @@ fn critical2_3_6_high5_ptx_traps_and_configurable_gpu_arch() {
         TargetArch::Ptx,
         &EmitOptions {
             freestanding: false,
+            pic: false,
             gpu_arch: "sm_90".to_string(),
         },
     )
