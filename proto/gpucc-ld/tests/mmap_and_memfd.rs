@@ -266,8 +266,8 @@ int archive_compute_sum(int base) {{
         fs::set_permissions(&out_memfd_bin, perms).unwrap();
     }
 
-    let st_mmap = Command::new(&out_mmap_bin).status().unwrap();
-    let st_memfd = Command::new(&out_memfd_bin).status().unwrap();
+    let st_mmap = common::exec_status(&out_mmap_bin);
+    let st_memfd = common::exec_status(&out_memfd_bin);
     assert_eq!(st_mmap.code(), Some(42));
     assert_eq!(st_memfd.code(), Some(42));
 }

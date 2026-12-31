@@ -1458,7 +1458,7 @@ int main(void) {
             return;
         }
         // EXECUTE LIVE ON ARM64.
-        let run = Command::new(&exe).output().expect("execute copy_exec");
+        let run = crate::common::exec_output(&exe);
         assert_eq!(
             run.status.code(),
             Some(42),
@@ -1587,7 +1587,7 @@ t0: add w0, w0, #1
         assert_eq!(veneer_targets.len(), 6, "each BL must reach its own target");
 
         // EXECUTE LIVE: every target adds a distinct bit, so only all six calls give 63.
-        let run = Command::new(&out_bin).status().expect("execute cascade_exec");
+        let run = crate::common::exec_status(&out_bin);
         assert_eq!(run.code(), Some(1 + 2 + 4 + 8 + 16 + 32));
     }
 
@@ -1703,7 +1703,7 @@ far_add:
         assert_eq!(word(far_add_vmas[0] + 4), 0xd65f_03c0, "far_add: ret");
 
         // EXECUTE LIVE: 20 + 11 + 11.
-        let run = Command::new(&out_bin).status().expect("execute mono_exec");
+        let run = crate::common::exec_status(&out_bin);
         assert_eq!(run.code(), Some(42));
 
         // A `BL` in the MIDDLE of an 8816-byte section is 4404+ bytes from both islands: the
@@ -1852,7 +1852,7 @@ int main(void) {
             return;
         }
         // EXECUTE LIVE ON ARM64.
-        let run = Command::new(&exe).output().expect("execute fn_exec");
+        let run = crate::common::exec_output(&exe);
         assert_eq!(
             run.status.code(),
             Some(42),
@@ -1936,7 +1936,7 @@ int main(void) {
             if !crate::common::require_fhs_dynamic_loader("test_live_high3_shared_icf_safe_preserves_symbol_interposition") {
                 continue;
             }
-            let run = Command::new(&exe).status().expect("execute icf_exec");
+            let run = crate::common::exec_status(&exe);
             assert_eq!(run.code(), Some(42), "{icf_flag}: interposition broken");
         }
     }
@@ -1998,7 +1998,7 @@ int main(void) {
         if !crate::common::require_fhs_dynamic_loader("test_live_low1_medium2_z_now_pie_runs_with_got_plt_in_64k_aligned_relro") {
             return;
         }
-        let run = Command::new(&exe).output().expect("execute now_pie");
+        let run = crate::common::exec_output(&exe);
         assert_eq!(
             run.status.code(),
             Some(42),

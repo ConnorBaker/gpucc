@@ -383,9 +383,7 @@ int archive_never_extracted_fn(void) {
     assert_eq!(bin_bytes, fs::read(&out_bin_2).unwrap());
 
     // 3. EXECUTE THE LINKED BINARY DIRECTLY ON THIS LINUX ARM64 KERNEL!
-    let exec_out = Command::new(&out_bin)
-        .output()
-        .expect("execute gpucc-ld output binary directly on Linux kernel");
+    let exec_out = common::exec_output(&out_bin);
     assert_eq!(
         String::from_utf8_lossy(&exec_out.stdout),
         "GPUCC-LD ARM64 LIVE OK!\n"
@@ -467,7 +465,7 @@ __attribute__((noreturn)) void _start(void) {
     let out_bin = dir.join("waves_exec");
     link_files(&[&o_main, &ar_path], &out_bin, &LinkerConfig::default()).unwrap();
 
-    let status = Command::new(&out_bin).status().unwrap();
+    let status = common::exec_status(&out_bin);
     assert_eq!(status.code(), Some(42));
 
     // Verify duplicate strong definition triggers a deterministic `DuplicateSymbol` error & non-zero CLI exit!

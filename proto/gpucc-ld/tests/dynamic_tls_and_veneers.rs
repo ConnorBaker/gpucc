@@ -1020,7 +1020,7 @@ int main(void) {{
             return;
         }
         // EXECUTE `main_pie` LIVE ON ARM64 LINUX!
-        let run_pie = Command::new(&main_pie).output().expect("execute main_pie");
+        let run_pie = crate::common::exec_output(&main_pie);
         assert_eq!(
             run_pie.status.code(),
             Some(42),
@@ -1062,9 +1062,7 @@ int main(void) {{
             ET_EXEC
         );
 
-        let run_exec = Command::new(&main_exec)
-            .output()
-            .expect("execute main_dyn_exec");
+        let run_exec = crate::common::exec_output(&main_exec);
         assert_eq!(run_exec.status.code(), Some(42));
         assert_eq!(
             String::from_utf8_lossy(&run_exec.stdout),
@@ -1195,7 +1193,7 @@ int main(void) {
         if !crate::common::require_fhs_dynamic_loader("test_live_aarch64_tls_local_exec_initial_exec_and_pthreads") {
             return;
         }
-        let run_le = Command::new(&le_bin).status().unwrap();
+        let run_le = crate::common::exec_status(&le_bin);
         assert_eq!(run_le.code(), Some(42), "live ARM64 TLSLE + pthreads failed");
 
         // 2B. Initial-Exec (`-fPIC -ftls-model=initial-exec`) `-pie` accessing BOTH local TLS and
@@ -1246,7 +1244,7 @@ int main(void) {
             "TLSIE link failed: {}",
             String::from_utf8_lossy(&st_ie_ld.stderr)
         );
-        let run_ie = Command::new(&ie_bin).status().unwrap();
+        let run_ie = crate::common::exec_status(&ie_bin);
         assert_eq!(
             run_ie.code(),
             Some(42),
@@ -1362,9 +1360,7 @@ far_callee:
         assert_eq!(br_x16_count, 2, "expected two `br x16` veneer stubs in .text");
 
         // EXECUTE NATIVELY ON ARM64 LINUX: `30 + 12 = 42`!
-        let run = Command::new(&out_bin)
-            .status()
-            .expect("execute live ARM64 veneer binary");
+        let run = crate::common::exec_status(&out_bin);
         assert_eq!(run.code(), Some(42));
     }
 
@@ -1497,7 +1493,7 @@ int main(void) {
             "expected basename fallback [libnosoname.so] in DT_NEEDED, got:\n{re_txt}"
         );
 
-        let exec_full = Command::new(&app_bin).output().unwrap();
+        let exec_full = crate::common::exec_output(&app_bin);
         assert_eq!(exec_full.status.code(), Some(42));
         assert_eq!(String::from_utf8_lossy(&exec_full.stdout), "FULL_CRT_OK\n");
     }

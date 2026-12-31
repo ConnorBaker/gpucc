@@ -59,3 +59,33 @@ pub fn require_fhs_dynamic_loader(test: &str) -> bool {
     );
     false
 }
+
+/// Run a freshly written test executable, retrying transient `ETXTBSY` (`errno == 26`) caused when
+/// a sibling test thread calls `fork()` while this binary's write fd was closing.
+pub fn exec_status(bin: &Path) -> std::process::ExitStatus {
+    for attempt in 0..200 {
+        match std::process::Command::new(bin).status() {
+            Ok(st) => return st,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 199 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => panic!("failed to execute `{}`: {e}", bin.display()),
+        }
+    }
+    unreachable!()
+}
+
+/// Run a freshly written test executable and capture stdout/stderr, retrying transient `ETXTBSY`
+/// (`errno == 26`) caused by concurrent sibling test `fork()` calls.
+pub fn exec_output(bin: &Path) -> std::process::Output {
+    for attempt in 0..200 {
+        match std::process::Command::new(bin).output() {
+            Ok(out) => return out,
+            Err(e) if e.raw_os_error() == Some(26) && attempt < 199 => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => panic!("failed to execute `{}`: {e}", bin.display()),
+        }
+    }
+    unreachable!()
+}

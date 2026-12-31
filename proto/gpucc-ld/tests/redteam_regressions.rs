@@ -781,7 +781,7 @@ __attribute__((noreturn)) void _start(void) {{
             "MEDIUM-3: .eh_frame must be retained when object has live code"
         );
 
-        let status = Command::new(&bin_path).status().unwrap();
+        let status = crate::common::exec_status(&bin_path);
         assert_eq!(status.code(), Some(99));
     }
 
@@ -905,7 +905,7 @@ __attribute__((noreturn)) void _start(void) {{
         )
         .unwrap();
 
-        let status = Command::new(&bin_path).status().unwrap();
+        let status = crate::common::exec_status(&bin_path);
         assert_eq!(
             status.code(),
             Some(82),
@@ -999,7 +999,7 @@ __attribute__((noreturn)) void _start(void) {{
             "CRITICAL-4: .data+0 and .data+8 must allocate 2 distinct GOT slots!"
         );
 
-        let status = Command::new(&bin_path).status().unwrap();
+        let status = crate::common::exec_status(&bin_path);
         assert_eq!(
             status.code(),
             Some(48),
@@ -1076,7 +1076,7 @@ __attribute__((noreturn)) void _start(void) {
         );
 
         // Execute `bin_safe` on Linux ARM64: `10 + 20 + 14 = 44`!
-        let exec_safe = Command::new(&bin_safe).status().unwrap();
+        let exec_safe = crate::common::exec_status(&bin_safe);
         assert_eq!(exec_safe.code(), Some(44));
 
         // 2. Link with `--icf=all`:
@@ -1099,7 +1099,7 @@ __attribute__((noreturn)) void _start(void) {
         assert_eq!(syms_all["call_only_a"], syms_all["call_only_b"]);
 
         // Execute `bin_all` on Linux ARM64: `0 + 0 + 14 = 14`!
-        let exec_all = Command::new(&bin_all).status().unwrap();
+        let exec_all = crate::common::exec_status(&bin_all);
         assert_eq!(exec_all.code(), Some(14));
     }
 }
