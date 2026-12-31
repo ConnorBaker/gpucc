@@ -1118,7 +1118,7 @@ fn ptx_f64_double_kernel_verification() {
 // ============================================================================
 // ADVERSARIAL RED-TEAM REGRESSION SUITE
 //
-// Every unit below is compiled twice: by `gpucc-ir` and by the system `gcc -O2`, linked against the
+// Every unit below is compiled twice: by `gpucc-ir` and by the system `gcc -O0`, linked against the
 // SAME `gcc`-compiled driver, executed natively on ARM64, and the two stdout streams must be
 // byte-identical (a true differential oracle), on top of hard-coded expectations for the classic
 // traps. When an x86-64 cross `gcc` + `qemu-x86_64` are on `$PATH` (as in the flake dev shell), the
@@ -1263,7 +1263,7 @@ fn assert_same_output(what: &str, reference: &str, ours: &str) {
 }
 
 /// Differential execution of `unit_c` (gpucc-ir vs `gcc`) under the shared `gcc`-built `driver_c`.
-/// Returns the native ARM64 stdout after asserting it is identical to the `gcc -O2` reference and
+/// Returns the native ARM64 stdout after asserting it is identical to the `gcc -O0` reference and
 /// contains every line of `expect` (hard-coded expectations that do not depend on `gcc` being right).
 fn differential_vs_gcc(name: &str, unit_c: &str, driver_c: &str, expect: &[&str]) -> String {
     let dir = scratch_dir(name);
@@ -1273,7 +1273,11 @@ fn differential_vs_gcc(name: &str, unit_c: &str, driver_c: &str, expect: &[&str]
     fs::write(&drv_path, driver_c).unwrap();
     let backend = ParallelCpuBackend::with_threads(4);
 
-    // --- Native ARM64: gpucc-ir vs `gcc -O2` ---
+    // --- Native ARM64: gpucc-ir vs `gcc -O0` ---
+    // `-O0` reference unit, as for the x86-64 cross compiler below: `gcc -O2` if-converts some NaN
+    // branch chains incorrectly (nixpkgs gcc 16.2.0 on AArch64 returns `f82` from
+    // `br_mask(NaN, NaN)` at `-O2` and `f02` at `-O1`; the IEEE-754 answer, which `-O0`, gcc 13
+    // and the hard-coded expectation in `redteam_trap1_*` all agree on, is `f42`).
     let arm_o = compile_to_target(&[("unit.c", unit_c)], TargetArch::AArch64, &backend)
         .unwrap_or_else(|e| panic!("{name}: gpucc-ir AArch64 compile failed: {e}"));
     let gp_obj = dir.join("unit.gp.o");
@@ -1281,11 +1285,11 @@ fn differential_vs_gcc(name: &str, unit_c: &str, driver_c: &str, expect: &[&str]
     let ref_obj = dir.join("unit.ref.o");
     run_checked(
         Command::new("gcc")
-            .args(["-O2", "-w", "-c"])
+            .args(["-O0", "-w", "-c"])
             .arg(&unit_path)
             .arg("-o")
             .arg(&ref_obj),
-        "gcc -O2 reference compile",
+        "gcc -O0 reference compile",
     );
     let ref_exe = link_driver("gcc", "-O2", &dir, &drv_path, &ref_obj, "run_ref");
     let gp_exe = link_driver("gcc", "-O2", &dir, &drv_path, &gp_obj, "run_gp");
