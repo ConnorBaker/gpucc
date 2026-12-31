@@ -1,5 +1,5 @@
 //! AArch64 (A64) instruction encoder: integer, load/store, exclusive and LSE atomics,
-//! system, and scalar floating-point subset, in GNU as syntax.
+//! system, scalar floating-point, and AdvSIMD / NEON vector instructions in GNU as syntax.
 
 use crate::asm::{A64Field, FixKind};
 use crate::expr::{Ctx, Expr, P, R};
@@ -1315,6 +1315,9 @@ fn fmov(a: &mut A) -> R<Insn> {
 }
 
 fn enc(m: &str, a: &mut A) -> R<Insn> {
+    if let Some(res) = try_neon(m, a) {
+        return res;
+    }
     if let Some(&(_, word)) = SIMPLE.iter().find(|e| e.0 == m) {
         return w(word);
     }
@@ -1549,15 +1552,15 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             let base = if m == "smulh" { 0x9b40_7c00 } else { 0x9bc0_7c00 };
             w(base | (rm.zr()? << 16) | (rn.zr()? << 5) | rd.zr()?)
         }
-        "rev" | "rev32" => {
+        "rev" | "rev32" | "rev64" => {
             let rd = a.reg_c()?;
             let rn = a.reg()?;
             same(rd, rn)?;
             let sf = rd.sf();
-            if m == "rev32" && sf == 0 {
-                return Err("`rev32` needs 64-bit registers".to_string());
+            if (m == "rev32" || m == "rev64") && sf == 0 {
+                return Err(format!("`{m}` needs 64-bit registers"));
             }
-            let opc = if m == "rev" { 2 + sf } else { 2 };
+            let opc = if m == "rev32" { 2 } else { 2 + sf };
             w((sf << 31) | 0x5ac0_0000 | (opc << 10) | (rn.zr()? << 5) | rd.zr()?)
         }
         "cset" | "csetm" => {
@@ -1899,5 +1902,1289 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             }
             Err(format!("unknown or unsupported instruction `{m}`"))
         }
+    }
+}
+
+// =============================================================================================
+// AdvSIMD / NEON Vector & Element Encoder
+// =============================================================================================
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Arr {
+    B8,
+    B16,
+    H4,
+    H8,
+    S2,
+    S4,
+    D1,
+    D2,
+}
+
+impl Arr {
+    fn q(self) -> u32 {
+        matches!(self, Arr::B16 | Arr::H8 | Arr::S4 | Arr::D2) as u32
+    }
+    fn size(self) -> u32 {
+        match self {
+            Arr::B8 | Arr::B16 => 0,
+            Arr::H4 | Arr::H8 => 1,
+            Arr::S2 | Arr::S4 => 2,
+            Arr::D1 | Arr::D2 => 3,
+        }
+    }
+    fn bytes(self) -> i64 {
+        if self.q() == 1 { 16 } else { 8 }
+    }
+    fn elem_bits(self) -> i64 {
+        8 << self.size()
+    }
+    fn is_byte(self) -> bool {
+        matches!(self, Arr::B8 | Arr::B16)
+    }
+    /// Standard integer vector arrangements (`8b, 16b, 4h, 8h, 2s, 4s, 2d`; excludes `1d`).
+    fn is_int_vec(self) -> bool {
+        self != Arr::D1
+    }
+    /// Standard integer arrangements up to 32-bit lanes (`8b, 16b, 4h, 8h, 2s, 4s`).
+    fn is_int_bhw(self) -> bool {
+        self.size() <= 2
+    }
+    /// Floating-point vector arrangements (`2s` -> (0,0), `4s` -> (1,0), `2d` -> (1,1)).
+    fn fp_q_sz(self) -> R<(u32, u32)> {
+        match self {
+            Arr::S2 => Ok((0, 0)),
+            Arr::S4 => Ok((1, 0)),
+            Arr::D2 => Ok((1, 1)),
+            _ => Err("expected `.2s`, `.4s`, or `.2d` floating-point vector arrangement".to_string()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VReg {
+    n: u32,
+    arr: Arr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct VElem {
+    n: u32,
+    /// `0=b, 1=h, 2=s, 3=d`.
+    esize: u32,
+    idx: u32,
+}
+
+fn parse_v_num(head: &str) -> Option<u32> {
+    let rest = head.strip_prefix('v')?;
+    if rest.is_empty() || (rest.len() > 1 && rest.starts_with('0')) || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n: u32 = rest.parse().ok()?;
+    (n <= 31).then_some(n)
+}
+
+fn parse_vreg(s: &str) -> Option<VReg> {
+    let l = s.to_ascii_lowercase();
+    let (head, tail) = l.split_once('.')?;
+    let n = parse_v_num(head)?;
+    let arr = match tail {
+        "8b" => Arr::B8,
+        "16b" => Arr::B16,
+        "4h" => Arr::H4,
+        "8h" => Arr::H8,
+        "2s" => Arr::S2,
+        "4s" => Arr::S4,
+        "1d" => Arr::D1,
+        "2d" => Arr::D2,
+        _ => return None,
+    };
+    Some(VReg { n, arr })
+}
+
+fn parse_velem_head(s: &str) -> Option<(u32, u32)> {
+    let l = s.to_ascii_lowercase();
+    let (head, tail) = l.split_once('.')?;
+    let n = parse_v_num(head)?;
+    let esize = match tail {
+        "b" => 0,
+        "h" => 1,
+        "s" => 2,
+        "d" => 3,
+        _ => return None,
+    };
+    Some((n, esize))
+}
+
+fn peek_is_neon_operand(p: &P) -> bool {
+    match p.peek() {
+        Some(Tok::P("{")) => true,
+        Some(Tok::Ident(s)) => {
+            parse_vreg(s).is_some()
+                || (parse_velem_head(s).is_some() && matches!(p.peek_at(1), Some(Tok::P("["))))
+        }
+        _ => false,
+    }
+}
+
+/// Mnemonics specific to AdvSIMD / NEON (do not overlap with scalar A64 mnemonics).
+const NEON_ONLY: &[&str] = &[
+    "uqadd", "uqsub", "sqadd", "sqsub", "shadd", "uhadd", "srhadd", "urhadd", "shsub", "uhsub",
+    "addp", "addv", "uaddlv", "saddlv", "saddlp", "uaddlp", "smax", "smin", "umax", "umin",
+    "smaxp", "sminp", "umaxp", "uminp", "smaxv", "sminv", "umaxv", "uminv", "shl", "sshr", "ushr",
+    "srshr", "urshr", "ssra", "usra", "sri", "sli", "sshl", "ushl", "ushll", "ushll2", "sshll",
+    "sshll2", "uxtl", "uxtl2", "sxtl", "sxtl2", "xtn", "xtn2", "sqxtn", "sqxtn2", "uqxtn",
+    "uqxtn2", "sqxtun", "sqxtun2", "shrn", "shrn2", "rshrn", "rshrn2", "cmeq", "cmgt", "cmge",
+    "cmhi", "cmhs", "cmle", "cmlt", "cmtst", "abs", "not", "cnt", "bsl", "bit", "bif", "mla",
+    "mls", "pmul", "umull2", "smull2", "umlal", "umlal2", "smlal", "smlal2", "sabd", "uabd",
+    "saba", "uaba", "sqdmulh", "sqrdmulh", "fmla", "fmls", "fcmeq", "fcmgt", "fcmge", "fcmle",
+    "fcmlt", "faddp", "fmaxp", "fminp", "fmaxnmp", "fminnmp", "fmaxv", "fminv", "dup", "ins",
+    "umov", "smov", "ext", "zip1", "zip2", "uzp1", "uzp2", "trn1", "trn2", "tbl", "tbx",
+    "movi", "mvni", "ld1", "st1", "ld1r", "ld2", "st2", "ld3", "st3", "ld4", "st4",
+];
+
+/// Mnemonics shared between scalar A64 and AdvSIMD / NEON.
+const NEON_SHARED: &[&str] = &[
+    "add", "sub", "mul", "smull", "umull", "neg", "and", "bic", "orr", "orn", "eor", "mvn",
+    "rbit", "rev16", "rev32", "rev64", "clz", "cls", "fadd", "fsub", "fmul", "fdiv", "fmax",
+    "fmin", "fmaxnm", "fminnm", "fabs", "fneg", "fsqrt", "frintn", "frintp", "frintm", "frintz",
+    "frinta", "frintx", "frinti", "fcvtns", "fcvtnu", "fcvtas", "fcvtau", "fcvtps", "fcvtpu",
+    "fcvtms", "fcvtmu", "fcvtzs", "fcvtzu", "scvtf", "ucvtf", "mov", "fmov",
+];
+
+fn try_neon(m: &str, a: &mut A) -> Option<R<Insn>> {
+    if NEON_ONLY.contains(&m) {
+        return Some(enc_neon(m, a));
+    }
+    if !NEON_SHARED.contains(&m) {
+        return None;
+    }
+    if peek_is_neon_operand(a.p) {
+        return Some(enc_neon(m, a));
+    }
+    // `mov w0, v1.s[0]` / `mov x0, v1.d[1]` / `mov s0, v1.s[2]` / `fmov x0, v1.d[1]`
+    if matches!(m, "mov" | "fmov")
+        && matches!(a.p.peek_at(1), Some(Tok::P(",")))
+        && let Some(Tok::Ident(s2)) = a.p.peek_at(2)
+        && parse_velem_head(s2).is_some()
+        && matches!(a.p.peek_at(3), Some(Tok::P("[")))
+    {
+        return Some(enc_neon(m, a));
+    }
+    // Scalar SIMD `add d0, d1, d2` / `sub d0, d1, d2` / `neg d0, d1`
+    if matches!(m, "add" | "sub" | "neg")
+        && let Some(Tok::Ident(s0)) = a.p.peek()
+        && matches!(parse_reg(s0), Some(Reg { c: RC::V(3), .. }))
+    {
+        return Some(enc_neon(m, a));
+    }
+    None
+}
+
+impl A<'_, '_> {
+    fn try_vreg(&mut self) -> Option<VReg> {
+        if let Some(Tok::Ident(s)) = self.p.peek()
+            && let Some(v) = parse_vreg(s)
+        {
+            self.p.i += 1;
+            return Some(v);
+        }
+        None
+    }
+
+    fn vreg(&mut self) -> R<VReg> {
+        self.try_vreg().ok_or_else(|| format!("NEON vector register expected{}", self.p.near()))
+    }
+
+    fn vreg_c(&mut self) -> R<VReg> {
+        let v = self.vreg()?;
+        self.comma()?;
+        Ok(v)
+    }
+
+    fn try_velem(&mut self) -> R<Option<VElem>> {
+        if let Some(Tok::Ident(s)) = self.p.peek()
+            && let Some((n, esize)) = parse_velem_head(s)
+            && matches!(self.p.peek_at(1), Some(Tok::P("[")))
+        {
+            self.p.i += 2;
+            let idx = self.p.const_expr(self.cx).map_err(|e| format!("lane index: {e}"))?;
+            self.p.expect("]")?;
+            let max_lanes = 16i64 >> esize;
+            if idx < 0 || idx >= max_lanes {
+                return Err(format!("lane index {idx} out of range [0, {})", max_lanes));
+            }
+            return Ok(Some(VElem { n, esize, idx: idx as u32 }));
+        }
+        Ok(None)
+    }
+
+    fn velem(&mut self) -> R<VElem> {
+        self.try_velem()?
+            .ok_or_else(|| format!("NEON indexed element operand expected{}", self.p.near()))
+    }
+
+    /// Parse `{ vT.<T>, ... }` or `{ vT.<T> - vLast.<T> }`, returning `(first_reg, arr, count)`.
+    fn vreg_list(&mut self) -> R<(u32, Arr, u32)> {
+        self.p.expect("{")?;
+        let first = self.vreg()?;
+        let mut count = 1u32;
+        if self.p.eat("-") {
+            let last = self.vreg()?;
+            if last.arr != first.arr {
+                return Err("register list arrangements do not match".to_string());
+            }
+            let diff = (last.n + 32 - first.n) % 32;
+            if diff == 0 {
+                return Err("NEON register range must span at least 2 registers".to_string());
+            }
+            count = diff + 1;
+        } else {
+            while self.p.eat(",") {
+                let next = self.vreg()?;
+                if next.arr != first.arr {
+                    return Err("register list arrangements do not match".to_string());
+                }
+                if next.n != (first.n + count) % 32 {
+                    return Err("NEON register list must use consecutive registers".to_string());
+                }
+                count += 1;
+            }
+        }
+        self.p.expect("}")?;
+        if !(1..=4).contains(&count) {
+            return Err(format!("NEON register list must contain 1 to 4 registers, got {count}"));
+        }
+        Ok((first.n, first.arr, count))
+    }
+
+    /// Check that an integer `#0` constant expression follows (`cmeq`/`cmgt`/etc.).
+    fn eat_int_zero_imm(&mut self) -> R<()> {
+        self.hash();
+        let v = self.p.const_expr(self.cx)?;
+        if v == 0 {
+            Ok(())
+        } else {
+            Err("only `#0` is valid as an immediate comparison operand".to_string())
+        }
+    }
+
+    /// Check that a literal `#0` or `#0.0` follows (`fcmeq`/`fcmgt`/etc.).
+    fn eat_fp_zero_imm(&mut self) -> R<()> {
+        self.hash();
+        match self.p.peek() {
+            Some(Tok::Int(0)) => {
+                self.p.i += 1;
+                Ok(())
+            }
+            Some(Tok::Float(f)) if f.to_bits() == 0 => {
+                self.p.i += 1;
+                Ok(())
+            }
+            _ => Err("only `#0.0` is valid as an immediate comparison operand".to_string()),
+        }
+    }
+}
+
+fn same_arr3(a: VReg, b: VReg, c: VReg) -> R<Arr> {
+    if a.arr == b.arr && a.arr == c.arr {
+        Ok(a.arr)
+    } else {
+        Err("NEON vector operand arrangements do not match".to_string())
+    }
+}
+
+fn same_arr2(a: VReg, b: VReg) -> R<Arr> {
+    if a.arr == b.arr {
+        Ok(a.arr)
+    } else {
+        Err("NEON vector operand arrangements do not match".to_string())
+    }
+}
+
+/// Three-same integer vector instructions: `(mnemonic, base, allow_2d, bytes_only)`.
+const NEON_INT3: &[(&str, u32, bool, bool)] = &[
+    ("add", 0x0e20_8400, true, false),
+    ("sub", 0x2e20_8400, true, false),
+    ("sqadd", 0x0e20_0c00, true, false),
+    ("uqadd", 0x2e20_0c00, true, false),
+    ("sqsub", 0x0e20_2c00, true, false),
+    ("uqsub", 0x2e20_2c00, true, false),
+    ("shadd", 0x0e20_0400, false, false),
+    ("uhadd", 0x2e20_0400, false, false),
+    ("srhadd", 0x0e20_1400, false, false),
+    ("urhadd", 0x2e20_1400, false, false),
+    ("shsub", 0x0e20_2400, false, false),
+    ("uhsub", 0x2e20_2400, false, false),
+    ("sshl", 0x0e20_4400, true, false),
+    ("ushl", 0x2e20_4400, true, false),
+    ("smax", 0x0e20_6400, false, false),
+    ("umax", 0x2e20_6400, false, false),
+    ("smin", 0x0e20_6c00, false, false),
+    ("umin", 0x2e20_6c00, false, false),
+    ("sabd", 0x0e20_7400, false, false),
+    ("uabd", 0x2e20_7400, false, false),
+    ("saba", 0x0e20_7c00, false, false),
+    ("uaba", 0x2e20_7c00, false, false),
+    ("smaxp", 0x0e20_a400, false, false),
+    ("umaxp", 0x2e20_a400, false, false),
+    ("sminp", 0x0e20_ac00, false, false),
+    ("uminp", 0x2e20_ac00, false, false),
+    ("cmtst", 0x0e20_8c00, true, false),
+    ("pmul", 0x2e20_9c00, false, true),
+    ("and", 0x0e20_1c00, false, true),
+    ("orn", 0x0ee0_1c00, false, true),
+    ("eor", 0x2e20_1c00, false, true),
+    ("bsl", 0x2e60_1c00, false, true),
+    ("bit", 0x2ea0_1c00, false, true),
+    ("bif", 0x2ee0_1c00, false, true),
+];
+
+/// Permute three-same (`zip1`, `zip2`, `uzp1`, `uzp2`, `trn1`, `trn2`).
+const NEON_PERM3: &[(&str, u32)] = &[
+    ("uzp1", 0x0e00_1800),
+    ("trn1", 0x0e00_2800),
+    ("zip1", 0x0e00_3800),
+    ("uzp2", 0x0e00_5800),
+    ("trn2", 0x0e00_6800),
+    ("zip2", 0x0e00_7800),
+];
+
+/// Integer vector comparisons: `(mnemonic, reg_base, zero_base)`.
+const NEON_ICMP: &[(&str, Option<u32>, Option<u32>)] = &[
+    ("cmeq", Some(0x2e20_8c00), Some(0x0e20_9800)),
+    ("cmgt", Some(0x0e20_3400), Some(0x0e20_8800)),
+    ("cmge", Some(0x0e20_3c00), Some(0x2e20_8800)),
+    ("cmhi", Some(0x2e20_3400), None),
+    ("cmhs", Some(0x2e20_3c00), None),
+    ("cmle", None, Some(0x2e20_9800)),
+    ("cmlt", None, Some(0x0e20_a800)),
+];
+
+/// FP vector comparisons: `(mnemonic, reg_base, zero_base)`.
+const NEON_FCMP: &[(&str, Option<u32>, Option<u32>)] = &[
+    ("fcmeq", Some(0x0e20_e400), Some(0x0ea0_d800)),
+    ("fcmge", Some(0x2e20_e400), Some(0x2ea0_c800)),
+    ("fcmgt", Some(0x2ea0_e400), Some(0x0ea0_c800)),
+    ("fcmle", None, Some(0x2ea0_d800)),
+    ("fcmlt", None, Some(0x0ea0_e800)),
+];
+
+/// Three-same FP vector instructions (`2s, 4s, 2d`).
+const NEON_FP3: &[(&str, u32)] = &[
+    ("fadd", 0x0e20_d400),
+    ("fsub", 0x0ea0_d400),
+    ("fdiv", 0x2e20_fc00),
+    ("fmax", 0x0e20_f400),
+    ("fmin", 0x0ea0_f400),
+    ("fmaxnm", 0x0e20_c400),
+    ("fminnm", 0x0ea0_c400),
+    ("fmaxp", 0x2e20_f400),
+    ("fminp", 0x2ea0_f400),
+    ("fmaxnmp", 0x2e20_c400),
+    ("fminnmp", 0x2ea0_c400),
+];
+
+/// Two-register FP vector instructions (`2s, 4s, 2d`).
+const NEON_FP2: &[(&str, u32)] = &[
+    ("fabs", 0x0ea0_f800),
+    ("fneg", 0x2ea0_f800),
+    ("fsqrt", 0x2ea1_f800),
+    ("frintn", 0x0e21_8800),
+    ("frintp", 0x0ea1_8800),
+    ("frintm", 0x0e21_9800),
+    ("frintz", 0x0ea1_9800),
+    ("frinta", 0x2e21_8800),
+    ("frintx", 0x2e21_9800),
+    ("frinti", 0x2ea1_9800),
+    ("fcvtns", 0x0e21_a800),
+    ("fcvtnu", 0x2e21_a800),
+    ("fcvtas", 0x0e21_c800),
+    ("fcvtau", 0x2e21_c800),
+    ("fcvtps", 0x0ea1_a800),
+    ("fcvtpu", 0x2ea1_a800),
+    ("fcvtms", 0x0e21_b800),
+    ("fcvtmu", 0x2e21_b800),
+    ("fcvtzs", 0x0ea1_b800),
+    ("fcvtzu", 0x2ea1_b800),
+    ("scvtf", 0x0e21_d800),
+    ("ucvtf", 0x2e21_d800),
+];
+
+fn neon_imm5(esize: u32, idx: u32) -> u32 {
+    (1 << esize) | (idx << (esize + 1))
+}
+
+/// Modified immediate encoder for `movi`, `mvni`, `orr`, `bic`.
+fn neon_mod_imm(m: &str, a: &mut A, vd: VReg) -> R<Insn> {
+    let q = vd.arr.q();
+    let op = (m == "mvni" || m == "bic") as u32;
+    let is_logic = m == "orr" || m == "bic";
+    if vd.arr == Arr::D2 {
+        if is_logic || m == "mvni" {
+            return Err(format!("`{m}` immediate does not support `.2d`"));
+        }
+        let v = a.imm()? as u64;
+        let mut mask8 = 0u32;
+        for byte_idx in 0..8 {
+            match (v >> (byte_idx * 8)) & 0xff {
+                0x00 => {}
+                0xff => mask8 |= 1 << byte_idx,
+                _ => return Err(format!("immediate {v:#x} is not a valid 64-bit bytemask for `movi`")),
+            }
+        }
+        let abc = (mask8 >> 5) & 7;
+        let defgh = mask8 & 0x1f;
+        return w(0x6f00_e400 | (abc << 16) | (defgh << 5) | vd.n);
+    }
+    let raw = a.imm()?;
+    if !(-0x80..=0xff).contains(&raw) {
+        return Err(format!("8-bit immediate {raw} out of range"));
+    }
+    let imm8 = (raw as u32) & 0xff;
+    let mut shift_kind = "lsl";
+    let mut shift = 0i64;
+    if a.p.eat(",") {
+        let kw = a.p.ident()?.to_ascii_lowercase();
+        shift_kind = match kw.as_str() {
+            "lsl" => "lsl",
+            "msl" if !is_logic => "msl",
+            _ => return Err(format!("invalid shift `{kw}` for `{m}`")),
+        };
+        shift = a.imm()?;
+    }
+    let cmode = match (vd.arr, shift_kind, shift) {
+        (Arr::B8 | Arr::B16, "lsl", 0) if !is_logic && m != "mvni" => 0b1110,
+        (Arr::H4 | Arr::H8, "lsl", 0) => 0b1000 | is_logic as u32,
+        (Arr::H4 | Arr::H8, "lsl", 8) => 0b1010 | is_logic as u32,
+        (Arr::S2 | Arr::S4, "lsl", 0) => 0b0000 | is_logic as u32,
+        (Arr::S2 | Arr::S4, "lsl", 8) => 0b0010 | is_logic as u32,
+        (Arr::S2 | Arr::S4, "lsl", 16) => 0b0100 | is_logic as u32,
+        (Arr::S2 | Arr::S4, "lsl", 24) => 0b0110 | is_logic as u32,
+        (Arr::S2 | Arr::S4, "msl", 8) => 0b1100,
+        (Arr::S2 | Arr::S4, "msl", 16) => 0b1101,
+        _ => return Err(format!("invalid arrangement or shift for `{m}`")),
+    };
+    let abc = (imm8 >> 5) & 7;
+    let defgh = imm8 & 0x1f;
+    w((q << 30) | (op << 29) | 0x0f00_0400 | (abc << 16) | (cmode << 12) | (defgh << 5) | vd.n)
+}
+
+/// Encode integer multiply / multiply-accumulate (`mul`, `mla`, `mls`, `sqdmulh`, `sqrdmulh`)
+/// in both 3-vector and vector-by-element forms.
+fn neon_int_mul(m: &str, a: &mut A) -> R<Insn> {
+    let vd = a.vreg_c()?;
+    let vn = a.vreg_c()?;
+    let arr = same_arr2(vd, vn)?;
+    if let Some(el) = a.try_velem()? {
+        if arr.size() != el.esize || !matches!(el.esize, 1 | 2) {
+            return Err(format!("`{m}` by element requires `.4h`/`.8h` or `.2s`/`.4s`"));
+        }
+        if el.esize == 1 && el.n >= 16 {
+            return Err(format!("`{m}` with 16-bit element requires v0..v15, got v{}", el.n));
+        }
+        let base = match m {
+            "mul" => 0x0f00_8000,
+            "mla" => 0x2f00_0000,
+            "mls" => 0x2f00_4000,
+            "sqdmulh" => 0x0f00_c000,
+            "sqrdmulh" => 0x0f00_d000,
+            _ => unreachable!(),
+        };
+        let (h, l, rm_field) = if el.esize == 1 {
+            ((el.idx >> 2) & 1, (el.idx >> 1) & 1, ((el.idx & 1) << 4) | (el.n & 0xf))
+        } else {
+            ((el.idx >> 1) & 1, el.idx & 1, el.n & 0x1f)
+        };
+        return w((arr.q() << 30)
+            | base
+            | (el.esize << 22)
+            | (l << 21)
+            | (rm_field << 16)
+            | (h << 11)
+            | (vn.n << 5)
+            | vd.n);
+    }
+    let vm = a.vreg()?;
+    let arr = same_arr3(vd, vn, vm)?;
+    if !arr.is_int_bhw() || (matches!(m, "sqdmulh" | "sqrdmulh") && arr.is_byte()) {
+        return Err(format!("invalid vector arrangement for `{m}`"));
+    }
+    let base = match m {
+        "mul" => 0x0e20_9c00,
+        "mla" => 0x0e20_9400,
+        "mls" => 0x2e20_9400,
+        "sqdmulh" => 0x0e20_b400,
+        "sqrdmulh" => 0x2e20_b400,
+        _ => unreachable!(),
+    };
+    w((arr.q() << 30) | base | (arr.size() << 22) | (vm.n << 16) | (vn.n << 5) | vd.n)
+}
+
+/// Encode FP multiply / FMA (`fmul`, `fmla`, `fmls`) in both 3-vector and vector-by-element forms.
+fn neon_fp_mul(m: &str, a: &mut A) -> R<Insn> {
+    let vd = a.vreg_c()?;
+    let vn = a.vreg_c()?;
+    let arr = same_arr2(vd, vn)?;
+    let (q, sz) = arr.fp_q_sz()?;
+    if let Some(el) = a.try_velem()? {
+        if el.esize != sz + 2 {
+            return Err("element size does not match vector arrangement".to_string());
+        }
+        let base = match m {
+            "fmla" => 0x0f80_1000,
+            "fmls" => 0x0f80_5000,
+            "fmul" => 0x0f80_9000,
+            _ => unreachable!(),
+        };
+        let (h, l) = if sz == 0 { ((el.idx >> 1) & 1, el.idx & 1) } else { (el.idx & 1, 0) };
+        return w((q << 30)
+            | base
+            | (sz << 22)
+            | (l << 21)
+            | (el.n << 16)
+            | (h << 11)
+            | (vn.n << 5)
+            | vd.n);
+    }
+    let vm = a.vreg()?;
+    same_arr3(vd, vn, vm)?;
+    let base = match m {
+        "fmla" => 0x0e20_cc00,
+        "fmls" => 0x0ea0_cc00,
+        "fmul" => 0x2e20_dc00,
+        _ => unreachable!(),
+    };
+    w((q << 30) | base | (sz << 22) | (vm.n << 16) | (vn.n << 5) | vd.n)
+}
+
+/// Structure loads/stores (`ld1`/`st1`, `ld1r`, `ld2`/`st2`, `ld3`/`st3`, `ld4`/`st4`).
+fn neon_ldst_struct(m: &str, a: &mut A) -> R<Insn> {
+    let load = m.starts_with("ld") as u32;
+    let rep = m == "ld1r";
+    // Check single-structure element form `{ vT.<b|h|s|d> }[idx]` for `ld1`/`st1`.
+    if matches!(m, "ld1" | "st1")
+        && a.p.is_p("{")
+        && let Some(Tok::Ident(s)) = a.p.peek_at(1)
+        && let Some((vt, esize)) = parse_velem_head(s)
+        && matches!(a.p.peek_at(2), Some(Tok::P("}")))
+    {
+        a.p.i += 3;
+        a.p.expect("[")?;
+        let idx = a.p.const_expr(a.cx).map_err(|e| format!("lane index: {e}"))?;
+        a.p.expect("]")?;
+        let max_lanes = 16i64 >> esize;
+        if idx < 0 || idx >= max_lanes {
+            return Err(format!("lane index {idx} out of range [0, {})", max_lanes));
+        }
+        let idx = idx as u32;
+        a.comma()?;
+        let (rn, post_rm) = neon_struct_addr(a, 1i64 << esize)?;
+        let (q, opcode, s_bit, size_bits) = match esize {
+            0 => (idx >> 3, 0u32, (idx >> 2) & 1, idx & 3),
+            1 => (idx >> 2, 2u32, (idx >> 1) & 1, (idx & 1) << 1),
+            2 => (idx >> 1, 4u32, idx & 1, 0),
+            _ => (idx & 1, 4u32, 0, 1),
+        };
+        let (post, rm) = match post_rm {
+            None => (0, 0),
+            Some(r) => (1, r),
+        };
+        return w((q << 30)
+            | 0x0d00_0000
+            | (post << 23)
+            | (load << 22)
+            | (rm << 16)
+            | (opcode << 13)
+            | (s_bit << 12)
+            | (size_bits << 10)
+            | (rn << 5)
+            | vt);
+    }
+
+    let (vt, arr, count) = a.vreg_list()?;
+    a.comma()?;
+    let q = arr.q();
+    let size = arr.size();
+    if rep {
+        if count != 1 {
+            return Err("`ld1r` takes a single-register list".to_string());
+        }
+        let (rn, post_rm) = neon_struct_addr(a, 1i64 << size)?;
+        let (post, rm) = match post_rm {
+            None => (0, 0),
+            Some(r) => (1, r),
+        };
+        return w((q << 30)
+            | 0x0d40_c000
+            | (post << 23)
+            | (rm << 16)
+            | (size << 10)
+            | (rn << 5)
+            | vt);
+    }
+
+    let n_struct = (m.as_bytes()[2] - b'0') as u32;
+    let opcode = match (n_struct, count) {
+        (1, 1) => 0b0111,
+        (1, 2) => 0b1010,
+        (1, 3) => 0b0110,
+        (1, 4) => 0b0010,
+        (2, 2) if arr != Arr::D1 => 0b1000,
+        (3, 3) if arr != Arr::D1 => 0b0100,
+        (4, 4) if arr != Arr::D1 => 0b0000,
+        _ => return Err(format!("invalid register list or arrangement for `{m}`")),
+    };
+    let total_bytes = (count as i64) * arr.bytes();
+    let (rn, post_rm) = neon_struct_addr(a, total_bytes)?;
+    let (post, rm) = match post_rm {
+        None => (0, 0),
+        Some(r) => (1, r),
+    };
+    w((q << 30)
+        | 0x0c00_0000
+        | (post << 23)
+        | (load << 22)
+        | (rm << 16)
+        | (opcode << 12)
+        | (size << 10)
+        | (rn << 5)
+        | vt)
+}
+
+/// Parse `[Xn]`, `[Xn], #expected_bytes`, or `[Xn], Xm` (`m` in `0..=30`).
+fn neon_struct_addr(a: &mut A, expected_bytes: i64) -> R<(u32, Option<u32>)> {
+    a.p.expect("[")?;
+    let base = a.reg()?.base()?;
+    a.p.expect("]")?;
+    if !a.p.eat(",") {
+        return Ok((base, None));
+    }
+    if let Some(rm) = a.try_reg() {
+        if rm.c != RC::X {
+            return Err("post-index offset register must be X0..X30".to_string());
+        }
+        return Ok((base, Some(rm.n)));
+    }
+    let imm = a.imm()?;
+    if imm != expected_bytes {
+        return Err(format!("post-index immediate must be #{expected_bytes}, got #{imm}"));
+    }
+    Ok((base, Some(31)))
+}
+
+fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
+    // Scalar 64-bit SIMD `add d0, d1, d2` / `sub d0, d1, d2` / `neg d0, d1` / `abs d0, d1`.
+    if matches!(m, "add" | "sub" | "neg" | "abs")
+        && let Some(Tok::Ident(s0)) = a.p.peek()
+        && matches!(parse_reg(s0), Some(Reg { c: RC::V(3), .. }))
+    {
+        let (_, d) = a.reg_c()?.fp()?;
+        let (s1, n) = a.reg()?.fp()?;
+        if s1 != 3 {
+            return Err("expected `d` registers".to_string());
+        }
+        return match m {
+            "add" | "sub" => {
+                a.comma()?;
+                let (s2, rm) = a.reg()?.fp()?;
+                if s2 != 3 {
+                    return Err("expected `d` registers".to_string());
+                }
+                let u = (m == "sub") as u32;
+                w(0x5ee0_8400 | (u << 29) | (rm << 16) | (n << 5) | d)
+            }
+            "neg" => w(0x7ee0_b800 | (n << 5) | d),
+            _ => w(0x5ee0_b800 | (n << 5) | d),
+        };
+    }
+
+    // `orr` and `bic`: either 3-vector logical (`.8b`/`.16b`) or 2-operand modified immediate.
+    if m == "orr" || m == "bic" {
+        let vd = a.vreg_c()?;
+        if let Some(vn) = a.try_vreg() {
+            a.comma()?;
+            let vm = a.vreg()?;
+            let arr = same_arr3(vd, vn, vm)?;
+            if !arr.is_byte() {
+                return Err(format!("register `{m}` requires `.8b` or `.16b`"));
+            }
+            let base = if m == "orr" { 0x0ea0_1c00 } else { 0x0e60_1c00 };
+            return w((arr.q() << 30) | base | (vm.n << 16) | (vn.n << 5) | vd.n);
+        }
+        return neon_mod_imm(m, a, vd);
+    }
+
+    if m == "movi" || m == "mvni" {
+        if m == "movi"
+            && let Some(rd) = a.try_reg()
+        {
+            let (sz, d) = rd.fp()?;
+            if sz != 3 {
+                return Err("scalar `movi` requires a `d` register".to_string());
+            }
+            a.comma()?;
+            let v = a.imm()? as u64;
+            let mut mask8 = 0u32;
+            for byte_idx in 0..8 {
+                match (v >> (byte_idx * 8)) & 0xff {
+                    0x00 => {}
+                    0xff => mask8 |= 1 << byte_idx,
+                    _ => return Err(format!("immediate {v:#x} is not a valid 64-bit bytemask")),
+                }
+            }
+            return w(0x2f00_e400 | (((mask8 >> 5) & 7) << 16) | ((mask8 & 0x1f) << 5) | d);
+        }
+        let vd = a.vreg_c()?;
+        return neon_mod_imm(m, a, vd);
+    }
+
+    if m == "fmov" {
+        if let Some(dst) = a.try_velem()? {
+            if dst.esize != 3 || dst.idx != 1 {
+                return Err("`fmov` general element destination must be `vN.d[1]`".to_string());
+            }
+            a.comma()?;
+            let rn = a.reg()?;
+            if !rn.is_gp() || !rn.is64() {
+                return Err("`fmov vN.d[1], Xn` requires a 64-bit general-purpose register".to_string());
+            }
+            return w(0x9eaf_0000 | (rn.zr()? << 5) | dst.n);
+        }
+        if let Some(rd) = a.try_reg() {
+            if !rd.is_gp() || !rd.is64() {
+                return Err("`fmov Xd, vN.d[1]` requires a 64-bit general-purpose register".to_string());
+            }
+            a.comma()?;
+            let src = a.velem()?;
+            if src.esize != 3 || src.idx != 1 {
+                return Err("`fmov` general element source must be `vN.d[1]`".to_string());
+            }
+            return w(0x9eae_0000 | (src.n << 5) | rd.zr()?);
+        }
+        let vd = a.vreg_c()?;
+        let (q, sz) = vd.arr.fp_q_sz()?;
+        a.hash();
+        let neg = if a.p.eat("-") {
+            true
+        } else {
+            a.p.eat("+");
+            false
+        };
+        let val = match a.p.peek() {
+            Some(Tok::Float(f)) => *f,
+            Some(Tok::Int(n)) => *n as f64,
+            _ => return Err(format!("floating-point immediate expected{}", a.p.near())),
+        };
+        a.p.i += 1;
+        let val = if neg { -val } else { val };
+        let imm8 = fp_imm8(val).ok_or_else(|| format!("{val} is not encodable as an FMOV immediate"))?;
+        let abc = (imm8 >> 5) & 7;
+        let defgh = imm8 & 0x1f;
+        return w((q << 30) | (sz << 29) | 0x0f00_f400 | (abc << 16) | (defgh << 5) | vd.n);
+    }
+
+    if let Some(&(_, base, allow_2d, bytes_only)) = NEON_INT3.iter().find(|e| e.0 == m) {
+        let vd = a.vreg_c()?;
+        let vn = a.vreg_c()?;
+        let vm = a.vreg()?;
+        let arr = same_arr3(vd, vn, vm)?;
+        let ok = if bytes_only {
+            arr.is_byte()
+        } else if allow_2d {
+            arr.is_int_vec()
+        } else {
+            arr.is_int_bhw()
+        };
+        if !ok {
+            return Err(format!("invalid vector arrangement for `{m}`"));
+        }
+        let sz_bits = if bytes_only { 0 } else { arr.size() << 22 };
+        return w((arr.q() << 30) | base | sz_bits | (vm.n << 16) | (vn.n << 5) | vd.n);
+    }
+
+    if let Some(&(_, base)) = NEON_PERM3.iter().find(|e| e.0 == m) {
+        let vd = a.vreg_c()?;
+        let vn = a.vreg_c()?;
+        let vm = a.vreg()?;
+        let arr = same_arr3(vd, vn, vm)?;
+        if !arr.is_int_vec() {
+            return Err(format!("invalid vector arrangement for `{m}`"));
+        }
+        return w((arr.q() << 30) | base | (arr.size() << 22) | (vm.n << 16) | (vn.n << 5) | vd.n);
+    }
+
+    if let Some(&(_, reg_base, zero_base)) = NEON_ICMP.iter().find(|e| e.0 == m) {
+        let vd = a.vreg_c()?;
+        let vn = a.vreg_c()?;
+        let arr = same_arr2(vd, vn)?;
+        if !arr.is_int_vec() {
+            return Err(format!("invalid vector arrangement for `{m}`"));
+        }
+        if let Some(vm) = a.try_vreg() {
+            same_arr2(vd, vm)?;
+            let base = reg_base.ok_or_else(|| format!("`{m}` only supports comparison against `#0`"))?;
+            return w((arr.q() << 30) | base | (arr.size() << 22) | (vm.n << 16) | (vn.n << 5) | vd.n);
+        }
+        let base = zero_base.ok_or_else(|| format!("`{m}` does not support an immediate operand"))?;
+        a.eat_int_zero_imm()?;
+        return w((arr.q() << 30) | base | (arr.size() << 22) | (vn.n << 5) | vd.n);
+    }
+
+    if let Some(&(_, reg_base, zero_base)) = NEON_FCMP.iter().find(|e| e.0 == m) {
+        let vd = a.vreg_c()?;
+        let vn = a.vreg_c()?;
+        let arr = same_arr2(vd, vn)?;
+        let (q, sz) = arr.fp_q_sz()?;
+        if let Some(vm) = a.try_vreg() {
+            same_arr2(vd, vm)?;
+            let base = reg_base.ok_or_else(|| format!("`{m}` only supports comparison against `#0.0`"))?;
+            return w((q << 30) | base | (sz << 22) | (vm.n << 16) | (vn.n << 5) | vd.n);
+        }
+        let base = zero_base.ok_or_else(|| format!("`{m}` does not support an immediate operand"))?;
+        a.eat_fp_zero_imm()?;
+        return w((q << 30) | base | (sz << 22) | (vn.n << 5) | vd.n);
+    }
+
+    if let Some(&(_, base)) = NEON_FP3.iter().find(|e| e.0 == m) {
+        if matches!(m, "fmaxp" | "fminp" | "fmaxnmp" | "fminnmp")
+            && let Some(rd) = a.try_reg()
+        {
+            let (sz, d) = rd.fp()?;
+            a.comma()?;
+            let vn = a.vreg()?;
+            let fsz = match (sz, vn.arr) {
+                (2, Arr::S2) => 0,
+                (3, Arr::D2) => 1,
+                _ => return Err(format!("scalar `{m}` requires `sD, vN.2s` or `dD, vN.2d`")),
+            };
+            return w((base + 0x5010_0400) | (fsz << 22) | (vn.n << 5) | d);
+        }
+        let vd = a.vreg_c()?;
+        let vn = a.vreg_c()?;
+        let vm = a.vreg()?;
+        let arr = same_arr3(vd, vn, vm)?;
+        let (q, sz) = arr.fp_q_sz()?;
+        return w((q << 30) | base | (sz << 22) | (vm.n << 16) | (vn.n << 5) | vd.n);
+    }
+
+    if let Some(&(_, base)) = NEON_FP2.iter().find(|e| e.0 == m) {
+        let vd = a.vreg_c()?;
+        let vn = a.vreg()?;
+        let arr = same_arr2(vd, vn)?;
+        let (q, sz) = arr.fp_q_sz()?;
+        if matches!(m, "fcvtzs" | "fcvtzu" | "scvtf" | "ucvtf") && a.p.eat(",") {
+            let max_bits = if sz == 1 { 64 } else { 32 };
+            let fbits = a.imm_in(1, max_bits, "fractional bits")?;
+            let immh_immb = (1u32 << (6 + sz)) - fbits;
+            let u = matches!(m, "fcvtzu" | "ucvtf") as u32;
+            let fbits_base = if m.starts_with('f') { 0x0f00_fc00 } else { 0x0f00_e400 };
+            return w((q << 30) | (u << 29) | fbits_base | (immh_immb << 16) | (vn.n << 5) | vd.n);
+        }
+        return w((q << 30) | base | (sz << 22) | (vn.n << 5) | vd.n);
+    }
+
+    match m {
+        "mul" | "mla" | "mls" | "sqdmulh" | "sqrdmulh" => neon_int_mul(m, a),
+        "fmla" | "fmls" | "fmul" => neon_fp_mul(m, a),
+        "neg" | "abs" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            let arr = same_arr2(vd, vn)?;
+            if !arr.is_int_vec() {
+                return Err(format!("invalid vector arrangement for `{m}`"));
+            }
+            let u = (m == "neg") as u32;
+            w((arr.q() << 30) | (u << 29) | 0x0e20_b800 | (arr.size() << 22) | (vn.n << 5) | vd.n)
+        }
+        "not" | "mvn" | "cnt" | "rbit" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            let arr = same_arr2(vd, vn)?;
+            if !arr.is_byte() {
+                return Err(format!("`{m}` requires `.8b` or `.16b`"));
+            }
+            let base = match m {
+                "cnt" => 0x0e20_5800,
+                "rbit" => 0x2e60_5800,
+                _ => 0x2e20_5800,
+            };
+            w((arr.q() << 30) | base | (vn.n << 5) | vd.n)
+        }
+        "clz" | "cls" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            let arr = same_arr2(vd, vn)?;
+            if !arr.is_int_bhw() {
+                return Err(format!("`{m}` requires `.8b`/`.16b`/`.4h`/`.8h`/`.2s`/`.4s`"));
+            }
+            let u = (m == "clz") as u32;
+            w((arr.q() << 30) | (u << 29) | 0x0e20_4800 | (arr.size() << 22) | (vn.n << 5) | vd.n)
+        }
+        "rev16" | "rev32" | "rev64" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            let arr = same_arr2(vd, vn)?;
+            let (ok, base) = match m {
+                "rev16" => (arr.size() == 0, 0x0e20_1800),
+                "rev32" => (arr.size() <= 1, 0x2e20_0800),
+                _ => (arr.size() <= 2, 0x0e20_0800),
+            };
+            if !ok {
+                return Err(format!("invalid vector arrangement for `{m}`"));
+            }
+            w((arr.q() << 30) | base | (arr.size() << 22) | (vn.n << 5) | vd.n)
+        }
+        "addp" => {
+            if let Some(rd) = a.try_reg() {
+                let (sz, d) = rd.fp()?;
+                a.comma()?;
+                let vn = a.vreg()?;
+                if sz != 3 || vn.arr != Arr::D2 {
+                    return Err("scalar `addp` requires `dD, vN.2d`".to_string());
+                }
+                return w(0x5ef1_b800 | (vn.n << 5) | d);
+            }
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let vm = a.vreg()?;
+            let arr = same_arr3(vd, vn, vm)?;
+            if !arr.is_int_vec() {
+                return Err("invalid vector arrangement for `addp`".to_string());
+            }
+            w((arr.q() << 30) | 0x0e20_bc00 | (arr.size() << 22) | (vm.n << 16) | (vn.n << 5) | vd.n)
+        }
+        "faddp" => {
+            if let Some(rd) = a.try_reg() {
+                let (sz, d) = rd.fp()?;
+                a.comma()?;
+                let vn = a.vreg()?;
+                let fsz = match (sz, vn.arr) {
+                    (2, Arr::S2) => 0,
+                    (3, Arr::D2) => 1,
+                    _ => return Err("scalar `faddp` requires `sD, vN.2s` or `dD, vN.2d`".to_string()),
+                };
+                return w(0x7e30_d800 | (fsz << 22) | (vn.n << 5) | d);
+            }
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let vm = a.vreg()?;
+            let arr = same_arr3(vd, vn, vm)?;
+            let (q, sz) = arr.fp_q_sz()?;
+            w((q << 30) | 0x2e20_d400 | (sz << 22) | (vm.n << 16) | (vn.n << 5) | vd.n)
+        }
+        "addv" | "smaxv" | "umaxv" | "sminv" | "uminv" => {
+            let (sz, d) = a.reg_c()?.fp()?;
+            let vn = a.vreg()?;
+            // Across-vector requires at least 4 lanes (`8b, 16b, 4h, 8h, 4s`).
+            let valid = matches!((sz, vn.arr), (0, Arr::B8 | Arr::B16) | (1, Arr::H4 | Arr::H8) | (2, Arr::S4));
+            if !valid {
+                return Err(format!("invalid operands for `{m}`"));
+            }
+            let base = match m {
+                "addv" => 0x0e31_b800,
+                "smaxv" => 0x0e30_a800,
+                "umaxv" => 0x2e30_a800,
+                "sminv" => 0x0e31_a800,
+                _ => 0x2e31_a800,
+            };
+            w((vn.arr.q() << 30) | base | (sz << 22) | (vn.n << 5) | d)
+        }
+        "fmaxv" | "fminv" => {
+            let (sz, d) = a.reg_c()?.fp()?;
+            let vn = a.vreg()?;
+            if sz != 2 || vn.arr != Arr::S4 {
+                return Err(format!("`{m}` requires `sD, vN.4s`"));
+            }
+            let base = if m == "fmaxv" { 0x6e30_f800 } else { 0x6eb0_f800 };
+            w(base | (vn.n << 5) | d)
+        }
+        "uaddlv" | "saddlv" => {
+            let (dsz, d) = a.reg_c()?.fp()?;
+            let vn = a.vreg()?;
+            let valid = matches!(
+                (dsz, vn.arr),
+                (1, Arr::B8 | Arr::B16) | (2, Arr::H4 | Arr::H8) | (3, Arr::S4)
+            );
+            if !valid {
+                return Err(format!("invalid operands for `{m}`"));
+            }
+            let u = (m == "uaddlv") as u32;
+            w((vn.arr.q() << 30) | (u << 29) | 0x0e30_3800 | (vn.arr.size() << 22) | (vn.n << 5) | d)
+        }
+        "saddlp" | "uaddlp" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            if vd.arr.q() != vn.arr.q() || vd.arr.size() != vn.arr.size() + 1 || vn.arr.size() > 2 {
+                return Err(format!("invalid arrangements for `{m}`"));
+            }
+            let u = (m == "uaddlp") as u32;
+            w((vn.arr.q() << 30) | (u << 29) | 0x0e20_2800 | (vn.arr.size() << 22) | (vn.n << 5) | vd.n)
+        }
+        "shl" | "sli" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let arr = same_arr2(vd, vn)?;
+            if !arr.is_int_vec() {
+                return Err(format!("invalid vector arrangement for `{m}`"));
+            }
+            let bits = arr.elem_bits();
+            let sh = a.imm_in(0, bits - 1, "shift amount")?;
+            let imm = (1u32 << (3 + arr.size())) + sh;
+            let u = (m == "sli") as u32;
+            w((arr.q() << 30) | (u << 29) | 0x0f00_5400 | (imm << 16) | (vn.n << 5) | vd.n)
+        }
+        "sshr" | "ushr" | "srshr" | "urshr" | "ssra" | "usra" | "sri" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let arr = same_arr2(vd, vn)?;
+            if !arr.is_int_vec() {
+                return Err(format!("invalid vector arrangement for `{m}`"));
+            }
+            let bits = arr.elem_bits();
+            let sh = a.imm_in(1, bits, "shift amount")?;
+            let imm = (1u32 << (4 + arr.size())) - sh;
+            let base = match m {
+                "sshr" => 0x0f00_0400,
+                "ushr" => 0x2f00_0400,
+                "ssra" => 0x0f00_1400,
+                "usra" => 0x2f00_1400,
+                "srshr" => 0x0f00_2400,
+                "urshr" => 0x2f00_2400,
+                _ => 0x2f00_4400,
+            };
+            w((arr.q() << 30) | base | (imm << 16) | (vn.n << 5) | vd.n)
+        }
+        "sshll" | "sshll2" | "ushll" | "ushll2" | "sxtl" | "sxtl2" | "uxtl" | "uxtl2" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            let q = m.ends_with('2') as u32;
+            let valid = match (q, vn.arr, vd.arr) {
+                (0, Arr::B8, Arr::H8) | (0, Arr::H4, Arr::S4) | (0, Arr::S2, Arr::D2) => true,
+                (1, Arr::B16, Arr::H8) | (1, Arr::H8, Arr::S4) | (1, Arr::S4, Arr::D2) => true,
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("invalid source/destination arrangements for `{m}`"));
+            }
+            let is_xtl = m.contains("xtl");
+            let sh = if is_xtl {
+                0
+            } else {
+                a.comma()?;
+                a.imm_in(0, vn.arr.elem_bits() - 1, "shift amount")?
+            };
+            let u = m.starts_with('u') as u32;
+            let imm = (1u32 << (3 + vn.arr.size())) + sh;
+            w((q << 30) | (u << 29) | 0x0f00_a400 | (imm << 16) | (vn.n << 5) | vd.n)
+        }
+        "shrn" | "shrn2" | "rshrn" | "rshrn2" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let q = m.ends_with('2') as u32;
+            let valid = match (q, vd.arr, vn.arr) {
+                (0, Arr::B8, Arr::H8) | (0, Arr::H4, Arr::S4) | (0, Arr::S2, Arr::D2) => true,
+                (1, Arr::B16, Arr::H8) | (1, Arr::H8, Arr::S4) | (1, Arr::S4, Arr::D2) => true,
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("invalid arrangements for `{m}`"));
+            }
+            let dst_bits = vd.arr.elem_bits();
+            let sh = a.imm_in(1, dst_bits, "shift amount")?;
+            let imm = (1u32 << (4 + vd.arr.size())) - sh;
+            let base = if m.starts_with('r') { 0x0f00_8c00 } else { 0x0f00_8400 };
+            w((q << 30) | base | (imm << 16) | (vn.n << 5) | vd.n)
+        }
+        "xtn" | "xtn2" | "sqxtun" | "sqxtun2" | "sqxtn" | "sqxtn2" | "uqxtn" | "uqxtn2" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg()?;
+            let q = m.ends_with('2') as u32;
+            let valid = match (q, vd.arr, vn.arr) {
+                (0, Arr::B8, Arr::H8) | (0, Arr::H4, Arr::S4) | (0, Arr::S2, Arr::D2) => true,
+                (1, Arr::B16, Arr::H8) | (1, Arr::H8, Arr::S4) | (1, Arr::S4, Arr::D2) => true,
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("invalid source/destination arrangements for `{m}`"));
+            }
+            let base = match m.trim_end_matches('2') {
+                "xtn" => 0x0e21_2800,
+                "sqxtun" => 0x2e21_2800,
+                "sqxtn" => 0x0e21_4800,
+                _ => 0x2e21_4800,
+            };
+            w((q << 30) | base | (vd.arr.size() << 22) | (vn.n << 5) | vd.n)
+        }
+        "umull" | "umull2" | "smull" | "smull2" | "umlal" | "umlal2" | "smlal" | "smlal2" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let vm = a.vreg()?;
+            same_arr2(vn, vm)?;
+            let q = m.ends_with('2') as u32;
+            let valid = match (q, vn.arr, vd.arr) {
+                (0, Arr::B8, Arr::H8) | (0, Arr::H4, Arr::S4) | (0, Arr::S2, Arr::D2) => true,
+                (1, Arr::B16, Arr::H8) | (1, Arr::H8, Arr::S4) | (1, Arr::S4, Arr::D2) => true,
+                _ => false,
+            };
+            if !valid {
+                return Err(format!("invalid arrangements for `{m}`"));
+            }
+            let u = m.starts_with('u') as u32;
+            let base = if m.contains("mlal") { 0x0e20_8000 } else { 0x0e20_c000 };
+            w((q << 30) | (u << 29) | base | (vn.arr.size() << 22) | (vm.n << 16) | (vn.n << 5) | vd.n)
+        }
+        "dup" => {
+            if let Some(rd) = a.try_reg() {
+                let (sz, d) = rd.fp()?;
+                a.comma()?;
+                let el = a.velem()?;
+                if sz != el.esize {
+                    return Err("scalar `dup` element size mismatch".to_string());
+                }
+                return w(0x5e00_0400 | (neon_imm5(el.esize, el.idx) << 16) | (el.n << 5) | d);
+            }
+            let vd = a.vreg_c()?;
+            if !vd.arr.is_int_vec() {
+                return Err("`dup` does not support `.1d`".to_string());
+            }
+            if let Some(el) = a.try_velem()? {
+                if el.esize != vd.arr.size() {
+                    return Err("`dup` element size does not match destination arrangement".to_string());
+                }
+                return w((vd.arr.q() << 30)
+                    | 0x0e00_0400
+                    | (neon_imm5(el.esize, el.idx) << 16)
+                    | (el.n << 5)
+                    | vd.n);
+            }
+            let rn = a.reg()?;
+            let want64 = vd.arr.size() == 3;
+            if !rn.is_gp() || rn.is64() != want64 {
+                return Err("`dup` general-purpose register width does not match lane width".to_string());
+            }
+            let imm5 = 1u32 << vd.arr.size();
+            w((vd.arr.q() << 30) | 0x0e00_0c00 | (imm5 << 16) | (rn.zr()? << 5) | vd.n)
+        }
+        "ins" => {
+            let dst = a.velem()?;
+            a.comma()?;
+            if let Some(src) = a.try_velem()? {
+                if src.esize != dst.esize {
+                    return Err("`ins` element sizes do not match".to_string());
+                }
+                let imm5 = neon_imm5(dst.esize, dst.idx);
+                let imm4 = src.idx << dst.esize;
+                return w(0x6e00_0400 | (imm5 << 16) | (imm4 << 11) | (src.n << 5) | dst.n);
+            }
+            let rn = a.reg()?;
+            let want64 = dst.esize == 3;
+            if !rn.is_gp() || rn.is64() != want64 {
+                return Err("`ins` general-purpose register width does not match lane width".to_string());
+            }
+            w(0x4e00_1c00 | (neon_imm5(dst.esize, dst.idx) << 16) | (rn.zr()? << 5) | dst.n)
+        }
+        "umov" | "smov" => {
+            let rd = a.reg_c()?;
+            let dst = rd.zr()?;
+            let el = a.velem()?;
+            if m == "umov" {
+                let want64 = el.esize == 3;
+                if rd.is64() != want64 {
+                    return Err("`umov` destination width does not match element size".to_string());
+                }
+                let q = want64 as u32;
+                w((q << 30) | 0x0e00_3c00 | (neon_imm5(el.esize, el.idx) << 16) | (el.n << 5) | dst)
+            } else {
+                if el.esize == 3 || (!rd.is64() && el.esize == 2) {
+                    return Err("invalid element/register width combination for `smov`".to_string());
+                }
+                let q = rd.is64() as u32;
+                w((q << 30) | 0x0e00_2c00 | (neon_imm5(el.esize, el.idx) << 16) | (el.n << 5) | dst)
+            }
+        }
+        "mov" => {
+            if let Some(vd) = a.try_vreg() {
+                a.comma()?;
+                let vn = a.vreg()?;
+                let arr = same_arr2(vd, vn)?;
+                if !arr.is_byte() {
+                    return Err("vector `mov` requires `.8b` or `.16b`".to_string());
+                }
+                return w((arr.q() << 30) | 0x0ea0_1c00 | (vn.n << 16) | (vn.n << 5) | vd.n);
+            }
+            if let Some(dst) = a.try_velem()? {
+                a.comma()?;
+                if let Some(src) = a.try_velem()? {
+                    if src.esize != dst.esize {
+                        return Err("`mov` element sizes do not match".to_string());
+                    }
+                    let imm5 = neon_imm5(dst.esize, dst.idx);
+                    let imm4 = src.idx << dst.esize;
+                    return w(0x6e00_0400 | (imm5 << 16) | (imm4 << 11) | (src.n << 5) | dst.n);
+                }
+                let rn = a.reg()?;
+                let want64 = dst.esize == 3;
+                if !rn.is_gp() || rn.is64() != want64 {
+                    return Err("`mov` register width does not match lane width".to_string());
+                }
+                return w(0x4e00_1c00 | (neon_imm5(dst.esize, dst.idx) << 16) | (rn.zr()? << 5) | dst.n);
+            }
+            // `mov w0, v1.s[0]` / `mov x0, v1.d[1]` / `mov s0, v1.s[2]`
+            let rd = a.reg_c()?;
+            let el = a.velem()?;
+            if let RC::V(sz) = rd.c {
+                if sz != el.esize {
+                    return Err("scalar `mov` element size mismatch".to_string());
+                }
+                return w(0x5e00_0400 | (neon_imm5(el.esize, el.idx) << 16) | (el.n << 5) | rd.n);
+            }
+            let dst = rd.zr()?;
+            let ok = (el.esize == 2 && !rd.is64()) || (el.esize == 3 && rd.is64());
+            if !ok {
+                return Err("`mov` to GPR requires `.s[i]` -> `wN` or `.d[i]` -> `xN` (use `umov`)".to_string());
+            }
+            let q = rd.is64() as u32;
+            w((q << 30) | 0x0e00_3c00 | (neon_imm5(el.esize, el.idx) << 16) | (el.n << 5) | dst)
+        }
+        "ext" => {
+            let vd = a.vreg_c()?;
+            let vn = a.vreg_c()?;
+            let vm = a.vreg_c()?;
+            let arr = same_arr3(vd, vn, vm)?;
+            if !arr.is_byte() {
+                return Err("`ext` requires `.8b` or `.16b`".to_string());
+            }
+            let max = if arr == Arr::B16 { 15 } else { 7 };
+            let imm = a.imm_in(0, max, "byte index")?;
+            w((arr.q() << 30) | 0x2e00_0000 | (vm.n << 16) | (imm << 11) | (vn.n << 5) | vd.n)
+        }
+        "tbl" | "tbx" => {
+            let vd = a.vreg_c()?;
+            if !vd.arr.is_byte() {
+                return Err(format!("`{m}` destination must be `.8b` or `.16b`"));
+            }
+            let (vt, tarr, count) = a.vreg_list()?;
+            if tarr != Arr::B16 {
+                return Err(format!("`{m}` table registers must be `.16b`"));
+            }
+            a.comma()?;
+            let vm = a.vreg()?;
+            if vm.arr != vd.arr {
+                return Err(format!("`{m}` index arrangement must match destination"));
+            }
+            let op = (m == "tbx") as u32;
+            w((vd.arr.q() << 30)
+                | 0x0e00_0000
+                | (vm.n << 16)
+                | ((count - 1) << 13)
+                | (op << 12)
+                | (vt << 5)
+                | vd.n)
+        }
+        "ld1" | "st1" | "ld1r" | "ld2" | "st2" | "ld3" | "st3" | "ld4" | "st4" => {
+            neon_ldst_struct(m, a)
+        }
+        _ => Err(format!("unknown or unsupported NEON instruction `{m}`")),
     }
 }

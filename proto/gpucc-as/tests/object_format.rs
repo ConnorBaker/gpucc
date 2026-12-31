@@ -493,7 +493,7 @@ fn unsupported_constructs_are_rejected_not_miscompiled() {
         ("addq $0x80000000, %rax\n", Arch::X86_64),
         ("movl (%rax,%rsp), %eax\n", Arch::X86_64),
         ("movb %ah, %r8b\n", Arch::X86_64),
-        ("vaddps %ymm0, %ymm1, %ymm2\n", Arch::X86_64),
+        ("vaddps %zmm0, %zmm1, %zmm2\n", Arch::X86_64),
     ] {
         assert!(assemble(src, arch).is_err(), "`{}` must be rejected", src.trim());
     }

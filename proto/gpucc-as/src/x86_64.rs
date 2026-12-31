@@ -1,5 +1,5 @@
-//! x86-64 instruction encoder: integer subset in AT&T syntax with full ModRM/SIB/RIP
-//! addressing, operand-size suffixes, and the encoding choices GNU as makes.
+//! x86-64 instruction encoder: integer, SSE..SSE4.1, and VEX AVX/AVX2/FMA3 in AT&T syntax
+//! with full ModRM/SIB/RIP addressing, operand-size suffixes, and GNU-as encoding parity.
 
 use crate::asm::{FixKind, Fixup};
 use crate::expr::{Ctx, Expr, P, R};
@@ -19,6 +19,8 @@ enum Cls {
     Gp,
     Seg,
     Rip,
+    Xmm,
+    Ymm,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +83,24 @@ fn parse_reg(name: &str) -> Option<Reg> {
     }
     if let Some(&(_, pfx)) = SEGS.iter().find(|s| s.0 == l) {
         return Some(Reg { cls: Cls::Seg, num: pfx, size: 2, high: false, rexreq: false });
+    }
+    if let Some(rest) = l.strip_prefix("xmm")
+        && !rest.is_empty()
+        && (rest.len() == 1 || !rest.starts_with('0'))
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = rest.parse::<u8>()
+        && n <= 15
+    {
+        return Some(Reg { cls: Cls::Xmm, num: n, size: 16, high: false, rexreq: false });
+    }
+    if let Some(rest) = l.strip_prefix("ymm")
+        && !rest.is_empty()
+        && (rest.len() == 1 || !rest.starts_with('0'))
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = rest.parse::<u8>()
+        && n <= 15
+    {
+        return Some(Reg { cls: Cls::Ymm, num: n, size: 32, high: false, rexreq: false });
     }
     None
 }
@@ -262,6 +282,8 @@ enum K {
     Nop,
     /// rel8-only branches (`jrcxz`, `loop`).
     Short(u8),
+    /// SSE / SSE2 / SSSE3 / SSE4.1 / AVX / AVX2 / FMA3 instructions.
+    Simd(Simd),
 }
 
 const TABLE: &[(&str, K)] = &[
@@ -436,6 +458,9 @@ fn exact(m: &str) -> Option<K> {
     if let Some(c) = m.strip_prefix('j').and_then(cc) {
         return Some(K::Jcc(c));
     }
+    if let Some(s) = lookup_simd(m) {
+        return Some(K::Simd(s));
+    }
     None
 }
 
@@ -453,7 +478,7 @@ fn resolve(m: &str) -> Option<(K, Option<u8>)> {
     };
     let k = exact(&m[..m.len() - 1])?;
     let ok = match k {
-        K::Fixed(_) | K::Prefix(_) | K::Jcc(_) | K::Short(_) | K::MemOnly(..) | K::Int => false,
+        K::Fixed(_) | K::Prefix(_) | K::Jcc(_) | K::Short(_) | K::MemOnly(..) | K::Int | K::Simd(_) => false,
         K::Setcc(_) => size == 1,
         K::MovX(_, s, d) => s == 0 && d == 0,
         K::Movslq => false,
@@ -481,8 +506,22 @@ fn normalize(v: i64, size: u8) -> i64 {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Vex {
+    /// 1 = `0F`, 2 = `0F 38`, 3 = `0F 3A`.
+    map: u8,
+    /// 0 = none, 1 = `66`, 2 = `F3`, 3 = `F2`.
+    pp: u8,
+    /// 0 = 128-bit / scalar, 1 = 256-bit.
+    l: u8,
+    /// VEX.W (0 or 1).
+    w: u8,
+    /// Non-inverted 4-bit register index (0..15); 0 when unused.
+    vvvv: u8,
+}
+
 /// Instruction under construction. Prefixes are emitted in GNU as order:
-/// segment, address size, operand size, rep / mandatory, lock, REX.
+/// segment, address size, operand size, rep / mandatory, lock, REX (or VEX).
 #[derive(Default)]
 struct Enc {
     seg: Option<u8>,
@@ -493,6 +532,7 @@ struct Enc {
     rex: u8,
     rex_force: bool,
     high8: bool,
+    vex: Option<Vex>,
     op: Vec<u8>,
     tail: Vec<u8>,
     fix: Vec<Fixup>,
@@ -538,25 +578,58 @@ impl Enc {
     }
 
     fn modrm_x(&mut self, reg: u8, rm: &Opd, cx: &dyn Ctx) -> R<()> {
+        self.modrm_cls(reg, rm, Cls::Gp, true, cx)
+    }
+
+    fn modrm_cls(&mut self, reg: u8, rm: &Opd, cls: Cls, allow_mem: bool, cx: &dyn Ctx) -> R<()> {
         if reg >= 8 {
             self.rex |= REX_R;
         }
         self.modrm_reg = reg & 7;
         match rm {
             Opd::Reg(r) => {
-                if r.cls != Cls::Gp {
-                    return Err("general-purpose register expected".to_string());
+                if r.cls != cls {
+                    return Err(match cls {
+                        Cls::Gp => "general-purpose register expected".to_string(),
+                        Cls::Xmm => "%xmm register expected".to_string(),
+                        Cls::Ymm => "%ymm register expected".to_string(),
+                        _ => "invalid register operand".to_string(),
+                    });
                 }
-                self.use_reg(r);
+                if cls == Cls::Gp {
+                    self.use_reg(r);
+                }
                 if r.num >= 8 {
                     self.rex |= REX_B;
                 }
                 self.tail.push(0xc0 | ((reg & 7) << 3) | (r.num & 7));
                 Ok(())
             }
-            Opd::Mem(m) => self.mem(reg & 7, m, cx),
+            Opd::Mem(m) if allow_mem => self.mem(reg & 7, m, cx),
+            Opd::Mem(_) => Err("memory operand is not allowed here".to_string()),
             Opd::Imm(_) => Err("register or memory operand expected".to_string()),
         }
+    }
+
+    fn set_legacy_simd(&mut self, map: u8, pp: u8, op: u8) {
+        match pp {
+            1 => self.data16 = true,
+            2 => self.rep = Some(0xf3),
+            3 => self.rep = Some(0xf2),
+            _ => {}
+        }
+        self.op.push(0x0f);
+        match map {
+            2 => self.op.push(0x38),
+            3 => self.op.push(0x3a),
+            _ => {}
+        }
+        self.op.push(op);
+    }
+
+    fn set_vex(&mut self, map: u8, pp: u8, l: u8, w: u8, vvvv: u8, op: u8) {
+        self.vex = Some(Vex { map, pp, l, w, vvvv });
+        self.op.push(op);
     }
 
     fn disp32(&mut self, e: Option<&Expr>, rip: bool, cx: &dyn Ctx) -> R<()> {
@@ -722,15 +795,34 @@ impl Enc {
         if self.addr32 {
             out.push(0x67);
         }
-        if self.data16 {
-            out.push(0x66);
-        }
-        out.extend(self.rep);
-        if self.lock {
-            out.push(0xf0);
-        }
-        if self.rex != 0 || self.rex_force {
-            out.push(0x40 | self.rex);
+        if let Some(v) = self.vex {
+            if self.lock || self.rep.is_some() || self.data16 {
+                return Err("legacy lock/rep/opsize prefix cannot be combined with VEX".to_string());
+            }
+            let r_inv = ((self.rex & REX_R) == 0) as u8;
+            let x_inv = ((self.rex & REX_X) == 0) as u8;
+            let b_inv = ((self.rex & REX_B) == 0) as u8;
+            let vvvv_inv = (!v.vvvv) & 0x0f;
+            let w = (v.w & 1) | (((self.rex & REX_W) != 0) as u8);
+            if v.map == 1 && w == 0 && x_inv == 1 && b_inv == 1 {
+                out.push(0xc5);
+                out.push((r_inv << 7) | (vvvv_inv << 3) | ((v.l & 1) << 2) | (v.pp & 3));
+            } else {
+                out.push(0xc4);
+                out.push((r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (v.map & 0x1f));
+                out.push((w << 7) | (vvvv_inv << 3) | ((v.l & 1) << 2) | (v.pp & 3));
+            }
+        } else {
+            if self.data16 {
+                out.push(0x66);
+            }
+            out.extend(self.rep);
+            if self.lock {
+                out.push(0xf0);
+            }
+            if self.rex != 0 || self.rex_force {
+                out.push(0x40 | self.rex);
+            }
         }
         out.extend_from_slice(&self.op);
         let tail_start = out.len();
@@ -738,7 +830,8 @@ impl Enc {
         let total = out.len() as i64;
         // "mov mem, reg", "test reg, mem", "binop mem, reg", indirect call/jmp and pushq
         // may be relaxed by the linker: GNU as marks them with (REX_)GOTPCRELX.
-        let relaxable = !self.data16
+        let relaxable = self.vex.is_none()
+            && !self.data16
             && self.op.len() == 1
             && (matches!(self.op[0], 0x8b | 0x85)
                 || self.op[0] & !0x38 == 0x03
@@ -851,6 +944,8 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
     let k = match (m, n, e.rep) {
         ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
         ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
+        ("movsd", 0, _) => K::Fixed(&[0xa5]),
+        ("cmpsd", 0, _) => K::Fixed(&[0xa7]),
         _ => k,
     };
 
@@ -933,6 +1028,9 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
                 }
                 _ => return bad(),
             }
+        }
+        K::Mov if sfx == Some(8) && ops.iter().any(|o| matches!(&o.o, Opd::Reg(r) if r.cls == Cls::Xmm)) => {
+            encode_sse_movq(&mut e, &ops, cxr, m)?;
         }
         K::Mov if ops.iter().any(|o| matches!(&o.o, Opd::Reg(r) if r.cls == Cls::Seg)) => {
             // `mov %seg, r/m` (8C /r) and `mov r/m, %seg` (8E /r).
@@ -1231,16 +1329,7 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
                 return Err(format!("`{m}` only supports the `q` suffix"));
             }
             if let Some(target) = direct_target(&ops[0]) {
-                // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
-    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
-    // operands they are the string move instructions in `TABLE`.
-    let k = match (m, n, e.rep) {
-        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
-        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
-        _ => k,
-    };
-
-    match k {
+                match k {
                     K::Call => {
                         // PLT32 marks calls to symbols that may be preempted or are not
                         // yet known to be local, as GNU as decides while assembling.
@@ -1320,16 +1409,7 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
             let size = size_of(sfx, &[&ops[1].o, src])?;
             not_byte(size, m)?;
             e.opsize(size, false);
-            // `movsb` and `movsw` with two operands are sign-extending moves (`movsb{w,l,q}`,
-    // `movsw{l,q}` with destination size inferred from the register), whereas with zero
-    // operands they are the string move instructions in `TABLE`.
-    let k = match (m, n, e.rep) {
-        ("movsb", 2, None) => K::MovX(0xbe, 1, 0),
-        ("movsw", 2, None) => K::MovX(0xbe, 2, 0),
-        _ => k,
-    };
-
-    match k {
+            match k {
                 K::Cmov(c) => e.op.extend_from_slice(&[0x0f, 0x40 + c]),
                 K::RmReg(op2, pfx) => {
                     if let Some(pf) = pfx {
@@ -1455,6 +1535,12 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
                 }
             }
         }
+        K::Simd(s) => {
+            if e.rep.is_some() {
+                return Err(format!("`rep` prefix is not valid on `{m}`"));
+            }
+            encode_simd(s, m, &mut e, &ops, cxr)?;
+        }
     }
     if e.lock {
         // `lock` needs a read-modify-write instruction with a memory destination.
@@ -1475,4 +1561,1174 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
         }
     }
     e.finish()
+}
+
+// =============================================================================================
+// SSE / SSE2 / SSSE3 / SSE4.1 & VEX AVX / AVX2 / FMA3 Encoder
+// =============================================================================================
+
+#[derive(Clone, Copy)]
+enum Simd {
+    /// Legacy `src(xmm/m), dst(xmm)`: `(map, pp, op, reg_only)`.
+    Bin { map: u8, pp: u8, op: u8, reg_only: bool },
+    /// Legacy `$imm8, src(xmm/m), dst(xmm)`: `(map, pp, op)`.
+    BinImm { map: u8, pp: u8, op: u8 },
+    /// Legacy `cmp<pred>ps/pd/ss/sd`: `(pp, imm)`.
+    CmpPred { pp: u8, imm: u8 },
+    /// Legacy bidirectional move (`movaps`, `movups`, `movapd`, `movupd`, `movdqa`, `movdqu`, `movss`, `movsd`).
+    Move { pp: u8, load: u8, store: u8 },
+    /// Legacy `movhps` / `movlps` / `movhpd` / `movlpd` (`m64 <-> xmm`).
+    MoveHalf { pp: u8, load: u8, store: u8 },
+    /// Legacy store-only `xmm, m128` (`movntps`, `movntpd`, `movntdq`).
+    StoreMem { pp: u8, op: u8 },
+    /// Legacy load-only `m128, xmm` (`lddqu`).
+    LoadMem { pp: u8, op: u8 },
+    /// Legacy `movd` (`r32/r64/m32 <-> xmm`).
+    Movd,
+    /// Legacy mask move (`pmovmskb`, `movmskps`, `movmskpd`).
+    Msk { pp: u8, op: u8 },
+    /// Legacy shift (`psllw`/`d`/`q`, `psrlw`/`d`/`q`, `psraw`/`d`).
+    Shift { imm_op: u8, digit: u8, reg_op: u8 },
+    /// Legacy byte shift (`pslldq`, `psrldq`).
+    ShiftDq(u8),
+    /// Legacy `pinsrb`/`w`/`d`/`q`: `(map, op, width)`.
+    Pinsr { map: u8, op: u8, width: u8 },
+    /// Legacy `pextrb`/`w`/`d`/`q`: `width`.
+    Pextr(u8),
+
+    /// VEX zero-operand (`vzeroupper`, `vzeroall`).
+    VexZero { l: u8, op: u8 },
+    /// VEX bidirectional packed move (`%xmm` `L=0` or `%ymm` `L=1`, with 2-byte VEX swap).
+    VexMove { pp: u8, load: u8, store: u8 },
+    /// VEX scalar move (`vmovss`, `vmovsd`).
+    VexMoveScalar { pp: u8 },
+    /// VEX store-only `xmm/ymm, mem` (`vmovntps`, `vmovntpd`, `vmovntdq`).
+    VexStoreMem { pp: u8, op: u8 },
+    /// VEX load-only `mem, xmm/ymm` (`vlddqu`).
+    VexLoadMem { pp: u8, op: u8 },
+    /// VEX `vmovd` / `vmovq`.
+    VexMovd,
+    VexMovq,
+    /// VEX mask move (`vpmovmskb`, `vmovmskps`, `vmovmskpd`).
+    VexMsk { pp: u8, op: u8 },
+    /// VEX 2-operand unary (`src(xmm/ymm/m), dst(xmm/ymm)`).
+    VexUn { map: u8, pp: u8, w: u8, op: u8, allow_ymm: bool },
+    /// VEX 2-operand sign/zero extend (`src(xmm/m), dst(xmm/ymm)`).
+    VexPmovExt { op: u8 },
+    /// VEX 2-operand unary + `$imm8` (`$imm8, src(xmm/ymm/m), dst(xmm/ymm)`).
+    VexUnImm { map: u8, pp: u8, w: u8, op: u8, allow_ymm: bool, force_ymm: bool },
+    /// VEX 3-operand binary (`src2(xmm/ymm/m), src1(xmm/ymm), dst(xmm/ymm)`).
+    VexBin { map: u8, pp: u8, w: u8, op: u8, allow_ymm: bool, force_ymm: bool, reg_only: bool },
+    /// VEX 3-operand binary + `$imm8` (`$imm8, src2(xmm/ymm/m), src1(xmm/ymm), dst(xmm/ymm)`).
+    VexBinImm { map: u8, pp: u8, w: u8, op: u8, allow_ymm: bool, force_ymm: bool },
+    /// VEX `vcmp<pred>ps/pd/ss/sd`: `(pp, imm, allow_ymm)`.
+    VexCmpPred { pp: u8, imm: u8, allow_ymm: bool },
+    /// VEX broadcast (`src(%xmm/mem), dst(%xmm/%ymm)`, `map=2, pp=1, W=0`).
+    VexBroadcast { op: u8, ymm_only: bool, mem_only: bool },
+    /// VEX 128-bit lane insert (`$imm8, %xmm/m128, %ymm, %ymm`).
+    VexInsert128(u8),
+    /// VEX 128-bit lane extract (`$imm8, %ymm, %xmm/m128`).
+    VexExtract128(u8),
+    /// VEX shift (`vpsllw`/`d`/`q`, `vpsrlw`/`d`/`q`, `vpsraw`/`d`).
+    VexShift { imm_op: u8, digit: u8, reg_op: u8 },
+    /// VEX byte shift (`vpslldq`, `vpsrldq`).
+    VexShiftDq(u8),
+    /// VEX `vpinsrb`/`w`/`d`/`q`.
+    VexPinsr { map: u8, op: u8, width: u8 },
+    /// VEX `vpextrb`/`w`/`d`/`q`.
+    VexPextr(u8),
+}
+
+const fn s_bin(map: u8, pp: u8, op: u8) -> Simd {
+    Simd::Bin { map, pp, op, reg_only: false }
+}
+const fn v_bin(map: u8, pp: u8, w: u8, op: u8) -> Simd {
+    Simd::VexBin { map, pp, w, op, allow_ymm: true, force_ymm: false, reg_only: false }
+}
+const fn v_bin_xmm(map: u8, pp: u8, w: u8, op: u8) -> Simd {
+    Simd::VexBin { map, pp, w, op, allow_ymm: false, force_ymm: false, reg_only: false }
+}
+
+const SIMD_TABLE: &[(&str, Simd)] = &[
+    // ---- Legacy SSE / SSE2 / SSSE3 / SSE4.1 moves ----
+    ("movaps", Simd::Move { pp: 0, load: 0x28, store: 0x29 }),
+    ("movups", Simd::Move { pp: 0, load: 0x10, store: 0x11 }),
+    ("movapd", Simd::Move { pp: 1, load: 0x28, store: 0x29 }),
+    ("movupd", Simd::Move { pp: 1, load: 0x10, store: 0x11 }),
+    ("movdqa", Simd::Move { pp: 1, load: 0x6f, store: 0x7f }),
+    ("movdqu", Simd::Move { pp: 2, load: 0x6f, store: 0x7f }),
+    ("movss", Simd::Move { pp: 2, load: 0x10, store: 0x11 }),
+    ("movsd", Simd::Move { pp: 3, load: 0x10, store: 0x11 }),
+    ("movd", Simd::Movd),
+    ("movhlps", Simd::Bin { map: 1, pp: 0, op: 0x12, reg_only: true }),
+    ("movlhps", Simd::Bin { map: 1, pp: 0, op: 0x16, reg_only: true }),
+    ("movlps", Simd::MoveHalf { pp: 0, load: 0x12, store: 0x13 }),
+    ("movhps", Simd::MoveHalf { pp: 0, load: 0x16, store: 0x17 }),
+    ("movlpd", Simd::MoveHalf { pp: 1, load: 0x12, store: 0x13 }),
+    ("movhpd", Simd::MoveHalf { pp: 1, load: 0x16, store: 0x17 }),
+    ("movntps", Simd::StoreMem { pp: 0, op: 0x2b }),
+    ("movntpd", Simd::StoreMem { pp: 1, op: 0x2b }),
+    ("movntdq", Simd::StoreMem { pp: 1, op: 0xe7 }),
+    ("lddqu", Simd::LoadMem { pp: 3, op: 0xf0 }),
+    ("pmovmskb", Simd::Msk { pp: 1, op: 0xd7 }),
+    ("movmskps", Simd::Msk { pp: 0, op: 0x50 }),
+    ("movmskpd", Simd::Msk { pp: 1, op: 0x50 }),
+    ("movddup", s_bin(1, 3, 0x12)),
+    ("movshdup", s_bin(1, 2, 0x16)),
+    ("movsldup", s_bin(1, 2, 0x12)),
+
+    // ---- Legacy Packed & Scalar FP ----
+    ("addps", s_bin(1, 0, 0x58)),
+    ("mulps", s_bin(1, 0, 0x59)),
+    ("subps", s_bin(1, 0, 0x5c)),
+    ("minps", s_bin(1, 0, 0x5d)),
+    ("divps", s_bin(1, 0, 0x5e)),
+    ("maxps", s_bin(1, 0, 0x5f)),
+    ("sqrtps", s_bin(1, 0, 0x51)),
+    ("rsqrtps", s_bin(1, 0, 0x52)),
+    ("rcpps", s_bin(1, 0, 0x53)),
+    ("andps", s_bin(1, 0, 0x54)),
+    ("andnps", s_bin(1, 0, 0x55)),
+    ("orps", s_bin(1, 0, 0x56)),
+    ("xorps", s_bin(1, 0, 0x57)),
+    ("unpcklps", s_bin(1, 0, 0x14)),
+    ("unpckhps", s_bin(1, 0, 0x15)),
+    ("addpd", s_bin(1, 1, 0x58)),
+    ("mulpd", s_bin(1, 1, 0x59)),
+    ("subpd", s_bin(1, 1, 0x5c)),
+    ("minpd", s_bin(1, 1, 0x5d)),
+    ("divpd", s_bin(1, 1, 0x5e)),
+    ("maxpd", s_bin(1, 1, 0x5f)),
+    ("sqrtpd", s_bin(1, 1, 0x51)),
+    ("andpd", s_bin(1, 1, 0x54)),
+    ("andnpd", s_bin(1, 1, 0x55)),
+    ("orpd", s_bin(1, 1, 0x56)),
+    ("xorpd", s_bin(1, 1, 0x57)),
+    ("unpcklpd", s_bin(1, 1, 0x14)),
+    ("unpckhpd", s_bin(1, 1, 0x15)),
+    ("addss", s_bin(1, 2, 0x58)),
+    ("mulss", s_bin(1, 2, 0x59)),
+    ("subss", s_bin(1, 2, 0x5c)),
+    ("minss", s_bin(1, 2, 0x5d)),
+    ("divss", s_bin(1, 2, 0x5e)),
+    ("maxss", s_bin(1, 2, 0x5f)),
+    ("sqrtss", s_bin(1, 2, 0x51)),
+    ("rsqrtss", s_bin(1, 2, 0x52)),
+    ("rcpss", s_bin(1, 2, 0x53)),
+    ("addsd", s_bin(1, 3, 0x58)),
+    ("mulsd", s_bin(1, 3, 0x59)),
+    ("subsd", s_bin(1, 3, 0x5c)),
+    ("minsd", s_bin(1, 3, 0x5d)),
+    ("divsd", s_bin(1, 3, 0x5e)),
+    ("maxsd", s_bin(1, 3, 0x5f)),
+    ("sqrtsd", s_bin(1, 3, 0x51)),
+    ("ucomiss", s_bin(1, 0, 0x2e)),
+    ("ucomisd", s_bin(1, 1, 0x2e)),
+    ("comiss", s_bin(1, 0, 0x2f)),
+    ("comisd", s_bin(1, 1, 0x2f)),
+    ("cmpps", Simd::BinImm { map: 1, pp: 0, op: 0xc2 }),
+    ("cmppd", Simd::BinImm { map: 1, pp: 1, op: 0xc2 }),
+    ("cmpss", Simd::BinImm { map: 1, pp: 2, op: 0xc2 }),
+    ("cmpsd", Simd::BinImm { map: 1, pp: 3, op: 0xc2 }),
+    ("shufps", Simd::BinImm { map: 1, pp: 0, op: 0xc6 }),
+    ("shufpd", Simd::BinImm { map: 1, pp: 1, op: 0xc6 }),
+    ("blendps", Simd::BinImm { map: 3, pp: 1, op: 0x0c }),
+    ("blendpd", Simd::BinImm { map: 3, pp: 1, op: 0x0d }),
+    ("roundps", Simd::BinImm { map: 3, pp: 1, op: 0x08 }),
+    ("roundpd", Simd::BinImm { map: 3, pp: 1, op: 0x09 }),
+    ("cvtdq2ps", s_bin(1, 0, 0x5b)),
+    ("cvtps2dq", s_bin(1, 1, 0x5b)),
+    ("cvttps2dq", s_bin(1, 2, 0x5b)),
+    ("cvtps2pd", s_bin(1, 0, 0x5a)),
+    ("cvtpd2ps", s_bin(1, 1, 0x5a)),
+    ("cvtss2sd", s_bin(1, 2, 0x5a)),
+    ("cvtsd2ss", s_bin(1, 3, 0x5a)),
+
+    // ---- Legacy Packed Integer (SSE2 / SSSE3 / SSE4.1) ----
+    ("paddb", s_bin(1, 1, 0xfc)),
+    ("paddw", s_bin(1, 1, 0xfd)),
+    ("paddd", s_bin(1, 1, 0xfe)),
+    ("paddq", s_bin(1, 1, 0xd4)),
+    ("psubb", s_bin(1, 1, 0xf8)),
+    ("psubw", s_bin(1, 1, 0xf9)),
+    ("psubd", s_bin(1, 1, 0xfa)),
+    ("psubq", s_bin(1, 1, 0xfb)),
+    ("paddsb", s_bin(1, 1, 0xec)),
+    ("paddsw", s_bin(1, 1, 0xed)),
+    ("paddusb", s_bin(1, 1, 0xdc)),
+    ("paddusw", s_bin(1, 1, 0xdd)),
+    ("psubsb", s_bin(1, 1, 0xe8)),
+    ("psubsw", s_bin(1, 1, 0xe9)),
+    ("psubusb", s_bin(1, 1, 0xd8)),
+    ("psubusw", s_bin(1, 1, 0xd9)),
+    ("pmullw", s_bin(1, 1, 0xd5)),
+    ("pmulhw", s_bin(1, 1, 0xe5)),
+    ("pmulhuw", s_bin(1, 1, 0xe4)),
+    ("pmuludq", s_bin(1, 1, 0xf4)),
+    ("pmaddwd", s_bin(1, 1, 0xf5)),
+    ("pand", s_bin(1, 1, 0xdb)),
+    ("pandn", s_bin(1, 1, 0xdf)),
+    ("por", s_bin(1, 1, 0xeb)),
+    ("pxor", s_bin(1, 1, 0xef)),
+    ("pcmpeqb", s_bin(1, 1, 0x74)),
+    ("pcmpeqw", s_bin(1, 1, 0x75)),
+    ("pcmpeqd", s_bin(1, 1, 0x76)),
+    ("pcmpgtb", s_bin(1, 1, 0x64)),
+    ("pcmpgtw", s_bin(1, 1, 0x65)),
+    ("pcmpgtd", s_bin(1, 1, 0x66)),
+    ("pminub", s_bin(1, 1, 0xda)),
+    ("pmaxub", s_bin(1, 1, 0xde)),
+    ("pminsw", s_bin(1, 1, 0xea)),
+    ("pmaxsw", s_bin(1, 1, 0xee)),
+    ("pavgb", s_bin(1, 1, 0xe0)),
+    ("pavgw", s_bin(1, 1, 0xe3)),
+    ("psadbw", s_bin(1, 1, 0xf6)),
+    ("punpcklbw", s_bin(1, 1, 0x60)),
+    ("punpcklwd", s_bin(1, 1, 0x61)),
+    ("punpckldq", s_bin(1, 1, 0x62)),
+    ("punpcklqdq", s_bin(1, 1, 0x6c)),
+    ("punpckhbw", s_bin(1, 1, 0x68)),
+    ("punpckhwd", s_bin(1, 1, 0x69)),
+    ("punpckhdq", s_bin(1, 1, 0x6a)),
+    ("punpckhqdq", s_bin(1, 1, 0x6d)),
+    ("packsswb", s_bin(1, 1, 0x63)),
+    ("packssdw", s_bin(1, 1, 0x6b)),
+    ("packuswb", s_bin(1, 1, 0x67)),
+    ("pshufb", s_bin(2, 1, 0x00)),
+    ("phaddw", s_bin(2, 1, 0x01)),
+    ("phaddd", s_bin(2, 1, 0x02)),
+    ("phaddsw", s_bin(2, 1, 0x03)),
+    ("pmaddubsw", s_bin(2, 1, 0x04)),
+    ("phsubw", s_bin(2, 1, 0x05)),
+    ("phsubd", s_bin(2, 1, 0x06)),
+    ("phsubsw", s_bin(2, 1, 0x07)),
+    ("psignb", s_bin(2, 1, 0x08)),
+    ("psignw", s_bin(2, 1, 0x09)),
+    ("psignd", s_bin(2, 1, 0x0a)),
+    ("pmulhrsw", s_bin(2, 1, 0x0b)),
+    ("ptest", s_bin(2, 1, 0x17)),
+    ("pabsb", s_bin(2, 1, 0x1c)),
+    ("pabsw", s_bin(2, 1, 0x1d)),
+    ("pabsd", s_bin(2, 1, 0x1e)),
+    ("pmovsxbw", s_bin(2, 1, 0x20)),
+    ("pmovsxbd", s_bin(2, 1, 0x21)),
+    ("pmovsxbq", s_bin(2, 1, 0x22)),
+    ("pmovsxwd", s_bin(2, 1, 0x23)),
+    ("pmovsxwq", s_bin(2, 1, 0x24)),
+    ("pmovsxdq", s_bin(2, 1, 0x25)),
+    ("pmuldq", s_bin(2, 1, 0x28)),
+    ("pcmpeqq", s_bin(2, 1, 0x29)),
+    ("packusdw", s_bin(2, 1, 0x2b)),
+    ("pmovzxbw", s_bin(2, 1, 0x30)),
+    ("pmovzxbd", s_bin(2, 1, 0x31)),
+    ("pmovzxbq", s_bin(2, 1, 0x32)),
+    ("pmovzxwd", s_bin(2, 1, 0x33)),
+    ("pmovzxwq", s_bin(2, 1, 0x34)),
+    ("pmovzxdq", s_bin(2, 1, 0x35)),
+    ("pcmpgtq", s_bin(2, 1, 0x37)),
+    ("pminsb", s_bin(2, 1, 0x38)),
+    ("pminsd", s_bin(2, 1, 0x39)),
+    ("pminuw", s_bin(2, 1, 0x3a)),
+    ("pminud", s_bin(2, 1, 0x3b)),
+    ("pmaxsb", s_bin(2, 1, 0x3c)),
+    ("pmaxsd", s_bin(2, 1, 0x3d)),
+    ("pmaxuw", s_bin(2, 1, 0x3e)),
+    ("pmaxud", s_bin(2, 1, 0x3f)),
+    ("pmulld", s_bin(2, 1, 0x40)),
+    ("pshufd", Simd::BinImm { map: 1, pp: 1, op: 0x70 }),
+    ("pshufhw", Simd::BinImm { map: 1, pp: 2, op: 0x70 }),
+    ("pshuflw", Simd::BinImm { map: 1, pp: 3, op: 0x70 }),
+    ("palignr", Simd::BinImm { map: 3, pp: 1, op: 0x0f }),
+    ("pblendw", Simd::BinImm { map: 3, pp: 1, op: 0x0e }),
+    ("psllw", Simd::Shift { imm_op: 0x71, digit: 6, reg_op: 0xf1 }),
+    ("pslld", Simd::Shift { imm_op: 0x72, digit: 6, reg_op: 0xf2 }),
+    ("psllq", Simd::Shift { imm_op: 0x73, digit: 6, reg_op: 0xf3 }),
+    ("psrlw", Simd::Shift { imm_op: 0x71, digit: 2, reg_op: 0xd1 }),
+    ("psrld", Simd::Shift { imm_op: 0x72, digit: 2, reg_op: 0xd2 }),
+    ("psrlq", Simd::Shift { imm_op: 0x73, digit: 2, reg_op: 0xd3 }),
+    ("psraw", Simd::Shift { imm_op: 0x71, digit: 4, reg_op: 0xe1 }),
+    ("psrad", Simd::Shift { imm_op: 0x72, digit: 4, reg_op: 0xe2 }),
+    ("pslldq", Simd::ShiftDq(7)),
+    ("psrldq", Simd::ShiftDq(3)),
+    ("pinsrb", Simd::Pinsr { map: 3, op: 0x20, width: 1 }),
+    ("pinsrw", Simd::Pinsr { map: 1, op: 0xc4, width: 2 }),
+    ("pinsrd", Simd::Pinsr { map: 3, op: 0x22, width: 4 }),
+    ("pinsrq", Simd::Pinsr { map: 3, op: 0x22, width: 8 }),
+    ("pextrb", Simd::Pextr(1)),
+    ("pextrw", Simd::Pextr(2)),
+    ("pextrd", Simd::Pextr(4)),
+    ("pextrq", Simd::Pextr(8)),
+
+    // ---- VEX AVX / AVX2 / FMA3 ----
+    ("vzeroupper", Simd::VexZero { l: 0, op: 0x77 }),
+    ("vzeroall", Simd::VexZero { l: 1, op: 0x77 }),
+    ("vmovaps", Simd::VexMove { pp: 0, load: 0x28, store: 0x29 }),
+    ("vmovups", Simd::VexMove { pp: 0, load: 0x10, store: 0x11 }),
+    ("vmovapd", Simd::VexMove { pp: 1, load: 0x28, store: 0x29 }),
+    ("vmovupd", Simd::VexMove { pp: 1, load: 0x10, store: 0x11 }),
+    ("vmovdqa", Simd::VexMove { pp: 1, load: 0x6f, store: 0x7f }),
+    ("vmovdqu", Simd::VexMove { pp: 2, load: 0x6f, store: 0x7f }),
+    ("vmovss", Simd::VexMoveScalar { pp: 2 }),
+    ("vmovsd", Simd::VexMoveScalar { pp: 3 }),
+    ("vmovd", Simd::VexMovd),
+    ("vmovq", Simd::VexMovq),
+    ("vmovhlps", Simd::VexBin { map: 1, pp: 0, w: 0, op: 0x12, allow_ymm: false, force_ymm: false, reg_only: true }),
+    ("vmovlhps", Simd::VexBin { map: 1, pp: 0, w: 0, op: 0x16, allow_ymm: false, force_ymm: false, reg_only: true }),
+    ("vmovntps", Simd::VexStoreMem { pp: 0, op: 0x2b }),
+    ("vmovntpd", Simd::VexStoreMem { pp: 1, op: 0x2b }),
+    ("vmovntdq", Simd::VexStoreMem { pp: 1, op: 0xe7 }),
+    ("vlddqu", Simd::VexLoadMem { pp: 3, op: 0xf0 }),
+    ("vpmovmskb", Simd::VexMsk { pp: 1, op: 0xd7 }),
+    ("vmovmskps", Simd::VexMsk { pp: 0, op: 0x50 }),
+    ("vmovmskpd", Simd::VexMsk { pp: 1, op: 0x50 }),
+    ("vbroadcastss", Simd::VexBroadcast { op: 0x18, ymm_only: false, mem_only: false }),
+    ("vbroadcastsd", Simd::VexBroadcast { op: 0x19, ymm_only: true, mem_only: false }),
+    ("vbroadcastf128", Simd::VexBroadcast { op: 0x1a, ymm_only: true, mem_only: true }),
+    ("vbroadcasti128", Simd::VexBroadcast { op: 0x5a, ymm_only: true, mem_only: true }),
+    ("vpbroadcastb", Simd::VexBroadcast { op: 0x78, ymm_only: false, mem_only: false }),
+    ("vpbroadcastw", Simd::VexBroadcast { op: 0x79, ymm_only: false, mem_only: false }),
+    ("vpbroadcastd", Simd::VexBroadcast { op: 0x58, ymm_only: false, mem_only: false }),
+    ("vpbroadcastq", Simd::VexBroadcast { op: 0x59, ymm_only: false, mem_only: false }),
+    ("vinserti128", Simd::VexInsert128(0x38)),
+    ("vinsertf128", Simd::VexInsert128(0x18)),
+    ("vextracti128", Simd::VexExtract128(0x39)),
+    ("vextractf128", Simd::VexExtract128(0x19)),
+    ("vperm2i128", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x46, allow_ymm: true, force_ymm: true }),
+    ("vperm2f128", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x06, allow_ymm: true, force_ymm: true }),
+    ("vpermd", Simd::VexBin { map: 2, pp: 1, w: 0, op: 0x36, allow_ymm: true, force_ymm: true, reg_only: false }),
+    ("vpermps", Simd::VexBin { map: 2, pp: 1, w: 0, op: 0x16, allow_ymm: true, force_ymm: true, reg_only: false }),
+    ("vpermq", Simd::VexUnImm { map: 3, pp: 1, w: 1, op: 0x00, allow_ymm: true, force_ymm: true }),
+    ("vpermpd", Simd::VexUnImm { map: 3, pp: 1, w: 1, op: 0x01, allow_ymm: true, force_ymm: true }),
+
+    // ---- VEX FP ops ----
+    ("vaddps", v_bin(1, 0, 0, 0x58)),
+    ("vmulps", v_bin(1, 0, 0, 0x59)),
+    ("vsubps", v_bin(1, 0, 0, 0x5c)),
+    ("vminps", v_bin(1, 0, 0, 0x5d)),
+    ("vdivps", v_bin(1, 0, 0, 0x5e)),
+    ("vmaxps", v_bin(1, 0, 0, 0x5f)),
+    ("vandps", v_bin(1, 0, 0, 0x54)),
+    ("vandnps", v_bin(1, 0, 0, 0x55)),
+    ("vorps", v_bin(1, 0, 0, 0x56)),
+    ("vxorps", v_bin(1, 0, 0, 0x57)),
+    ("vunpcklps", v_bin(1, 0, 0, 0x14)),
+    ("vunpckhps", v_bin(1, 0, 0, 0x15)),
+    ("vaddpd", v_bin(1, 1, 0, 0x58)),
+    ("vmulpd", v_bin(1, 1, 0, 0x59)),
+    ("vsubpd", v_bin(1, 1, 0, 0x5c)),
+    ("vminpd", v_bin(1, 1, 0, 0x5d)),
+    ("vdivpd", v_bin(1, 1, 0, 0x5e)),
+    ("vmaxpd", v_bin(1, 1, 0, 0x5f)),
+    ("vandpd", v_bin(1, 1, 0, 0x54)),
+    ("vandnpd", v_bin(1, 1, 0, 0x55)),
+    ("vorpd", v_bin(1, 1, 0, 0x56)),
+    ("vxorpd", v_bin(1, 1, 0, 0x57)),
+    ("vunpcklpd", v_bin(1, 1, 0, 0x14)),
+    ("vunpckhpd", v_bin(1, 1, 0, 0x15)),
+    ("vaddss", v_bin_xmm(1, 2, 0, 0x58)),
+    ("vmulss", v_bin_xmm(1, 2, 0, 0x59)),
+    ("vsubss", v_bin_xmm(1, 2, 0, 0x5c)),
+    ("vminss", v_bin_xmm(1, 2, 0, 0x5d)),
+    ("vdivss", v_bin_xmm(1, 2, 0, 0x5e)),
+    ("vmaxss", v_bin_xmm(1, 2, 0, 0x5f)),
+    ("vaddsd", v_bin_xmm(1, 3, 0, 0x58)),
+    ("vmulsd", v_bin_xmm(1, 3, 0, 0x59)),
+    ("vsubsd", v_bin_xmm(1, 3, 0, 0x5c)),
+    ("vminsd", v_bin_xmm(1, 3, 0, 0x5d)),
+    ("vdivsd", v_bin_xmm(1, 3, 0, 0x5e)),
+    ("vmaxsd", v_bin_xmm(1, 3, 0, 0x5f)),
+    ("vsqrtps", Simd::VexUn { map: 1, pp: 0, w: 0, op: 0x51, allow_ymm: true }),
+    ("vrsqrtps", Simd::VexUn { map: 1, pp: 0, w: 0, op: 0x52, allow_ymm: true }),
+    ("vrcpps", Simd::VexUn { map: 1, pp: 0, w: 0, op: 0x53, allow_ymm: true }),
+    ("vsqrtpd", Simd::VexUn { map: 1, pp: 1, w: 0, op: 0x51, allow_ymm: true }),
+    ("vucomiss", Simd::VexUn { map: 1, pp: 0, w: 0, op: 0x2e, allow_ymm: false }),
+    ("vucomisd", Simd::VexUn { map: 1, pp: 1, w: 0, op: 0x2e, allow_ymm: false }),
+    ("vcomiss", Simd::VexUn { map: 1, pp: 0, w: 0, op: 0x2f, allow_ymm: false }),
+    ("vcomisd", Simd::VexUn { map: 1, pp: 1, w: 0, op: 0x2f, allow_ymm: false }),
+    ("vcvtdq2ps", Simd::VexUn { map: 1, pp: 0, w: 0, op: 0x5b, allow_ymm: true }),
+    ("vcvtps2dq", Simd::VexUn { map: 1, pp: 1, w: 0, op: 0x5b, allow_ymm: true }),
+    ("vcvttps2dq", Simd::VexUn { map: 1, pp: 2, w: 0, op: 0x5b, allow_ymm: true }),
+    ("vcmpps", Simd::VexBinImm { map: 1, pp: 0, w: 0, op: 0xc2, allow_ymm: true, force_ymm: false }),
+    ("vcmppd", Simd::VexBinImm { map: 1, pp: 1, w: 0, op: 0xc2, allow_ymm: true, force_ymm: false }),
+    ("vcmpss", Simd::VexBinImm { map: 1, pp: 2, w: 0, op: 0xc2, allow_ymm: false, force_ymm: false }),
+    ("vcmpsd", Simd::VexBinImm { map: 1, pp: 3, w: 0, op: 0xc2, allow_ymm: false, force_ymm: false }),
+    ("vshufps", Simd::VexBinImm { map: 1, pp: 0, w: 0, op: 0xc6, allow_ymm: true, force_ymm: false }),
+    ("vshufpd", Simd::VexBinImm { map: 1, pp: 1, w: 0, op: 0xc6, allow_ymm: true, force_ymm: false }),
+    ("vblendps", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x0c, allow_ymm: true, force_ymm: false }),
+    ("vblendpd", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x0d, allow_ymm: true, force_ymm: false }),
+    ("vroundps", Simd::VexUnImm { map: 3, pp: 1, w: 0, op: 0x08, allow_ymm: true, force_ymm: false }),
+    ("vroundpd", Simd::VexUnImm { map: 3, pp: 1, w: 0, op: 0x09, allow_ymm: true, force_ymm: false }),
+
+    // ---- VEX Integer ops (AVX / AVX2) ----
+    ("vpaddb", v_bin(1, 1, 0, 0xfc)),
+    ("vpaddw", v_bin(1, 1, 0, 0xfd)),
+    ("vpaddd", v_bin(1, 1, 0, 0xfe)),
+    ("vpaddq", v_bin(1, 1, 0, 0xd4)),
+    ("vpsubb", v_bin(1, 1, 0, 0xf8)),
+    ("vpsubw", v_bin(1, 1, 0, 0xf9)),
+    ("vpsubd", v_bin(1, 1, 0, 0xfa)),
+    ("vpsubq", v_bin(1, 1, 0, 0xfb)),
+    ("vpaddsb", v_bin(1, 1, 0, 0xec)),
+    ("vpaddsw", v_bin(1, 1, 0, 0xed)),
+    ("vpaddusb", v_bin(1, 1, 0, 0xdc)),
+    ("vpaddusw", v_bin(1, 1, 0, 0xdd)),
+    ("vpsubsb", v_bin(1, 1, 0, 0xe8)),
+    ("vpsubsw", v_bin(1, 1, 0, 0xe9)),
+    ("vpsubusb", v_bin(1, 1, 0, 0xd8)),
+    ("vpsubusw", v_bin(1, 1, 0, 0xd9)),
+    ("vpmullw", v_bin(1, 1, 0, 0xd5)),
+    ("vpmulhw", v_bin(1, 1, 0, 0xe5)),
+    ("vpmulhuw", v_bin(1, 1, 0, 0xe4)),
+    ("vpmuludq", v_bin(1, 1, 0, 0xf4)),
+    ("vpmaddwd", v_bin(1, 1, 0, 0xf5)),
+    ("vpand", v_bin(1, 1, 0, 0xdb)),
+    ("vpandn", v_bin(1, 1, 0, 0xdf)),
+    ("vpor", v_bin(1, 1, 0, 0xeb)),
+    ("vpxor", v_bin(1, 1, 0, 0xef)),
+    ("vpcmpeqb", v_bin(1, 1, 0, 0x74)),
+    ("vpcmpeqw", v_bin(1, 1, 0, 0x75)),
+    ("vpcmpeqd", v_bin(1, 1, 0, 0x76)),
+    ("vpcmpgtb", v_bin(1, 1, 0, 0x64)),
+    ("vpcmpgtw", v_bin(1, 1, 0, 0x65)),
+    ("vpcmpgtd", v_bin(1, 1, 0, 0x66)),
+    ("vpminub", v_bin(1, 1, 0, 0xda)),
+    ("vpmaxub", v_bin(1, 1, 0, 0xde)),
+    ("vpminsw", v_bin(1, 1, 0, 0xea)),
+    ("vpmaxsw", v_bin(1, 1, 0, 0xee)),
+    ("vpavgb", v_bin(1, 1, 0, 0xe0)),
+    ("vpavgw", v_bin(1, 1, 0, 0xe3)),
+    ("vpsadbw", v_bin(1, 1, 0, 0xf6)),
+    ("vpunpcklbw", v_bin(1, 1, 0, 0x60)),
+    ("vpunpcklwd", v_bin(1, 1, 0, 0x61)),
+    ("vpunpckldq", v_bin(1, 1, 0, 0x62)),
+    ("vpunpcklqdq", v_bin(1, 1, 0, 0x6c)),
+    ("vpunpckhbw", v_bin(1, 1, 0, 0x68)),
+    ("vpunpckhwd", v_bin(1, 1, 0, 0x69)),
+    ("vpunpckhdq", v_bin(1, 1, 0, 0x6a)),
+    ("vpunpckhqdq", v_bin(1, 1, 0, 0x6d)),
+    ("vpacksswb", v_bin(1, 1, 0, 0x63)),
+    ("vpackssdw", v_bin(1, 1, 0, 0x6b)),
+    ("vpackuswb", v_bin(1, 1, 0, 0x67)),
+    ("vpshufb", v_bin(2, 1, 0, 0x00)),
+    ("vphaddw", v_bin(2, 1, 0, 0x01)),
+    ("vphaddd", v_bin(2, 1, 0, 0x02)),
+    ("vphaddsw", v_bin(2, 1, 0, 0x03)),
+    ("vpmaddubsw", v_bin(2, 1, 0, 0x04)),
+    ("vphsubw", v_bin(2, 1, 0, 0x05)),
+    ("vphsubd", v_bin(2, 1, 0, 0x06)),
+    ("vphsubsw", v_bin(2, 1, 0, 0x07)),
+    ("vpsignb", v_bin(2, 1, 0, 0x08)),
+    ("vpsignw", v_bin(2, 1, 0, 0x09)),
+    ("vpsignd", v_bin(2, 1, 0, 0x0a)),
+    ("vpmulhrsw", v_bin(2, 1, 0, 0x0b)),
+    ("vptest", Simd::VexUn { map: 2, pp: 1, w: 0, op: 0x17, allow_ymm: true }),
+    ("vpabsb", Simd::VexUn { map: 2, pp: 1, w: 0, op: 0x1c, allow_ymm: true }),
+    ("vpabsw", Simd::VexUn { map: 2, pp: 1, w: 0, op: 0x1d, allow_ymm: true }),
+    ("vpabsd", Simd::VexUn { map: 2, pp: 1, w: 0, op: 0x1e, allow_ymm: true }),
+    ("vpmovsxbw", Simd::VexPmovExt { op: 0x20 }),
+    ("vpmovsxbd", Simd::VexPmovExt { op: 0x21 }),
+    ("vpmovsxbq", Simd::VexPmovExt { op: 0x22 }),
+    ("vpmovsxwd", Simd::VexPmovExt { op: 0x23 }),
+    ("vpmovsxwq", Simd::VexPmovExt { op: 0x24 }),
+    ("vpmovsxdq", Simd::VexPmovExt { op: 0x25 }),
+    ("vpmuldq", v_bin(2, 1, 0, 0x28)),
+    ("vpcmpeqq", v_bin(2, 1, 0, 0x29)),
+    ("vpackusdw", v_bin(2, 1, 0, 0x2b)),
+    ("vpmovzxbw", Simd::VexPmovExt { op: 0x30 }),
+    ("vpmovzxbd", Simd::VexPmovExt { op: 0x31 }),
+    ("vpmovzxbq", Simd::VexPmovExt { op: 0x32 }),
+    ("vpmovzxwd", Simd::VexPmovExt { op: 0x33 }),
+    ("vpmovzxwq", Simd::VexPmovExt { op: 0x34 }),
+    ("vpmovzxdq", Simd::VexPmovExt { op: 0x35 }),
+    ("vpcmpgtq", v_bin(2, 1, 0, 0x37)),
+    ("vpminsb", v_bin(2, 1, 0, 0x38)),
+    ("vpminsd", v_bin(2, 1, 0, 0x39)),
+    ("vpminuw", v_bin(2, 1, 0, 0x3a)),
+    ("vpminud", v_bin(2, 1, 0, 0x3b)),
+    ("vpmaxsb", v_bin(2, 1, 0, 0x3c)),
+    ("vpmaxsd", v_bin(2, 1, 0, 0x3d)),
+    ("vpmaxuw", v_bin(2, 1, 0, 0x3e)),
+    ("vpmaxud", v_bin(2, 1, 0, 0x3f)),
+    ("vpmulld", v_bin(2, 1, 0, 0x40)),
+    ("vpsrlvd", v_bin(2, 1, 0, 0x45)),
+    ("vpsrlvq", v_bin(2, 1, 1, 0x45)),
+    ("vpsravd", v_bin(2, 1, 0, 0x46)),
+    ("vpsllvd", v_bin(2, 1, 0, 0x47)),
+    ("vpsllvq", v_bin(2, 1, 1, 0x47)),
+    ("vpshufd", Simd::VexUnImm { map: 1, pp: 1, w: 0, op: 0x70, allow_ymm: true, force_ymm: false }),
+    ("vpshufhw", Simd::VexUnImm { map: 1, pp: 2, w: 0, op: 0x70, allow_ymm: true, force_ymm: false }),
+    ("vpshuflw", Simd::VexUnImm { map: 1, pp: 3, w: 0, op: 0x70, allow_ymm: true, force_ymm: false }),
+    ("vpalignr", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x0f, allow_ymm: true, force_ymm: false }),
+    ("vpblendw", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x0e, allow_ymm: true, force_ymm: false }),
+    ("vpblendd", Simd::VexBinImm { map: 3, pp: 1, w: 0, op: 0x02, allow_ymm: true, force_ymm: false }),
+    ("vpsllw", Simd::VexShift { imm_op: 0x71, digit: 6, reg_op: 0xf1 }),
+    ("vpslld", Simd::VexShift { imm_op: 0x72, digit: 6, reg_op: 0xf2 }),
+    ("vpsllq", Simd::VexShift { imm_op: 0x73, digit: 6, reg_op: 0xf3 }),
+    ("vpsrlw", Simd::VexShift { imm_op: 0x71, digit: 2, reg_op: 0xd1 }),
+    ("vpsrld", Simd::VexShift { imm_op: 0x72, digit: 2, reg_op: 0xd2 }),
+    ("vpsrlq", Simd::VexShift { imm_op: 0x73, digit: 2, reg_op: 0xd3 }),
+    ("vpsraw", Simd::VexShift { imm_op: 0x71, digit: 4, reg_op: 0xe1 }),
+    ("vpsrad", Simd::VexShift { imm_op: 0x72, digit: 4, reg_op: 0xe2 }),
+    ("vpslldq", Simd::VexShiftDq(7)),
+    ("vpsrldq", Simd::VexShiftDq(3)),
+    ("vpinsrb", Simd::VexPinsr { map: 3, op: 0x20, width: 1 }),
+    ("vpinsrw", Simd::VexPinsr { map: 1, op: 0xc4, width: 2 }),
+    ("vpinsrd", Simd::VexPinsr { map: 3, op: 0x22, width: 4 }),
+    ("vpinsrq", Simd::VexPinsr { map: 3, op: 0x22, width: 8 }),
+    ("vpextrb", Simd::VexPextr(1)),
+    ("vpextrw", Simd::VexPextr(2)),
+    ("vpextrd", Simd::VexPextr(4)),
+    ("vpextrq", Simd::VexPextr(8)),
+
+    // ---- FMA3 ----
+    ("vfmadd132ps", v_bin(2, 1, 0, 0x98)),
+    ("vfmadd132pd", v_bin(2, 1, 1, 0x98)),
+    ("vfmadd132ss", v_bin_xmm(2, 1, 0, 0x99)),
+    ("vfmadd132sd", v_bin_xmm(2, 1, 1, 0x99)),
+    ("vfmsub132ps", v_bin(2, 1, 0, 0x9a)),
+    ("vfmsub132pd", v_bin(2, 1, 1, 0x9a)),
+    ("vfmsub132ss", v_bin_xmm(2, 1, 0, 0x9b)),
+    ("vfmsub132sd", v_bin_xmm(2, 1, 1, 0x9b)),
+    ("vfnmadd132ps", v_bin(2, 1, 0, 0x9c)),
+    ("vfnmadd132pd", v_bin(2, 1, 1, 0x9c)),
+    ("vfnmadd132ss", v_bin_xmm(2, 1, 0, 0x9d)),
+    ("vfnmadd132sd", v_bin_xmm(2, 1, 1, 0x9d)),
+    ("vfnmsub132ps", v_bin(2, 1, 0, 0x9e)),
+    ("vfnmsub132pd", v_bin(2, 1, 1, 0x9e)),
+    ("vfnmsub132ss", v_bin_xmm(2, 1, 0, 0x9f)),
+    ("vfnmsub132sd", v_bin_xmm(2, 1, 1, 0x9f)),
+    ("vfmadd213ps", v_bin(2, 1, 0, 0xa8)),
+    ("vfmadd213pd", v_bin(2, 1, 1, 0xa8)),
+    ("vfmadd213ss", v_bin_xmm(2, 1, 0, 0xa9)),
+    ("vfmadd213sd", v_bin_xmm(2, 1, 1, 0xa9)),
+    ("vfmsub213ps", v_bin(2, 1, 0, 0xaa)),
+    ("vfmsub213pd", v_bin(2, 1, 1, 0xaa)),
+    ("vfmsub213ss", v_bin_xmm(2, 1, 0, 0xab)),
+    ("vfmsub213sd", v_bin_xmm(2, 1, 1, 0xab)),
+    ("vfnmadd213ps", v_bin(2, 1, 0, 0xac)),
+    ("vfnmadd213pd", v_bin(2, 1, 1, 0xac)),
+    ("vfnmadd213ss", v_bin_xmm(2, 1, 0, 0xad)),
+    ("vfnmadd213sd", v_bin_xmm(2, 1, 1, 0xad)),
+    ("vfnmsub213ps", v_bin(2, 1, 0, 0xae)),
+    ("vfnmsub213pd", v_bin(2, 1, 1, 0xae)),
+    ("vfnmsub213ss", v_bin_xmm(2, 1, 0, 0xaf)),
+    ("vfnmsub213sd", v_bin_xmm(2, 1, 1, 0xaf)),
+    ("vfmadd231ps", v_bin(2, 1, 0, 0xb8)),
+    ("vfmadd231pd", v_bin(2, 1, 1, 0xb8)),
+    ("vfmadd231ss", v_bin_xmm(2, 1, 0, 0xb9)),
+    ("vfmadd231sd", v_bin_xmm(2, 1, 1, 0xb9)),
+    ("vfmsub231ps", v_bin(2, 1, 0, 0xba)),
+    ("vfmsub231pd", v_bin(2, 1, 1, 0xba)),
+    ("vfmsub231ss", v_bin_xmm(2, 1, 0, 0xbb)),
+    ("vfmsub231sd", v_bin_xmm(2, 1, 1, 0xbb)),
+    ("vfnmadd231ps", v_bin(2, 1, 0, 0xbc)),
+    ("vfnmadd231pd", v_bin(2, 1, 1, 0xbc)),
+    ("vfnmadd231ss", v_bin_xmm(2, 1, 0, 0xbd)),
+    ("vfnmadd231sd", v_bin_xmm(2, 1, 1, 0xbd)),
+    ("vfnmsub231ps", v_bin(2, 1, 0, 0xbe)),
+    ("vfnmsub231pd", v_bin(2, 1, 1, 0xbe)),
+    ("vfnmsub231ss", v_bin_xmm(2, 1, 0, 0xbf)),
+    ("vfnmsub231sd", v_bin_xmm(2, 1, 1, 0xbf)),
+];
+
+const CMP_PREDS: &[(&str, u8)] = &[
+    ("eq", 0),
+    ("lt", 1),
+    ("le", 2),
+    ("unord", 3),
+    ("neq", 4),
+    ("nlt", 5),
+    ("nle", 6),
+    ("ord", 7),
+];
+
+fn lookup_simd(m: &str) -> Option<Simd> {
+    if let Some(&(_, s)) = SIMD_TABLE.iter().find(|e| e.0 == m) {
+        return Some(s);
+    }
+    // `cmp<pred><ps|pd|ss|sd>` and `vcmp<pred><ps|pd|ss|sd>`.
+    let (vex, body) = match m.strip_prefix("vcmp") {
+        Some(r) => (true, r),
+        None => (false, m.strip_prefix("cmp")?),
+    };
+    if body.len() > 2 {
+        let (pred, sfx) = body.split_at(body.len() - 2);
+        let (pp, packed) = match sfx {
+            "ps" => (0, true),
+            "pd" => (1, true),
+            "ss" => (2, false),
+            "sd" => (3, false),
+            _ => return None,
+        };
+        if let Some(&(_, imm)) = CMP_PREDS.iter().find(|p| p.0 == pred) {
+            return Some(if vex {
+                Simd::VexCmpPred { pp, imm, allow_ymm: packed }
+            } else {
+                Simd::CmpPred { pp, imm }
+            });
+        }
+    }
+    None
+}
+
+fn xmm_reg(o: &Opd) -> R<Reg> {
+    match o {
+        Opd::Reg(r) if r.cls == Cls::Xmm => Ok(*r),
+        _ => Err("%xmm register expected".to_string()),
+    }
+}
+
+fn vec_reg(o: &Opd, allow_ymm: bool, force_ymm: bool) -> R<(Reg, u8)> {
+    match o {
+        Opd::Reg(r) if r.cls == Cls::Xmm && !force_ymm => Ok((*r, 0)),
+        Opd::Reg(r) if r.cls == Cls::Ymm && (allow_ymm || force_ymm) => Ok((*r, 1)),
+        _ if force_ymm => Err("%ymm register expected".to_string()),
+        _ if allow_ymm => Err("%xmm or %ymm register expected".to_string()),
+        _ => Err("%xmm register expected".to_string()),
+    }
+}
+
+fn gpr32_or_64(o: &Opd) -> R<Reg> {
+    match o {
+        Opd::Reg(r) if r.cls == Cls::Gp && matches!(r.size, 4 | 8) => Ok(*r),
+        _ => Err("32- or 64-bit general-purpose register expected".to_string()),
+    }
+}
+
+fn encode_sse_movq(e: &mut Enc, ops: &[Operand], cx: &dyn Ctx, m: &str) -> R<()> {
+    if ops.len() != 2 {
+        return Err(format!("wrong number of operands for `{m}`"));
+    }
+    match (&ops[0].o, &ops[1].o) {
+        (Opd::Reg(src), Opd::Reg(dst)) if src.cls == Cls::Gp && src.size == 8 && dst.cls == Cls::Xmm => {
+            e.rex |= REX_W;
+            e.set_legacy_simd(1, 1, 0x6e);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Gp, false, cx)
+        }
+        (Opd::Reg(src), Opd::Reg(dst)) if src.cls == Cls::Xmm && dst.cls == Cls::Gp && dst.size == 8 => {
+            e.rex |= REX_W;
+            e.set_legacy_simd(1, 1, 0x7e);
+            e.modrm_cls(src.num, &ops[1].o, Cls::Gp, false, cx)
+        }
+        (Opd::Reg(src), Opd::Reg(dst)) if src.cls == Cls::Xmm && dst.cls == Cls::Xmm => {
+            e.set_legacy_simd(1, 2, 0x7e);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, false, cx)
+        }
+        (Opd::Mem(_), Opd::Reg(dst)) if dst.cls == Cls::Xmm => {
+            e.set_legacy_simd(1, 2, 0x7e);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+        }
+        (Opd::Reg(src), Opd::Mem(_)) if src.cls == Cls::Xmm => {
+            e.set_legacy_simd(1, 1, 0xd6);
+            e.modrm_cls(src.num, &ops[1].o, Cls::Xmm, true, cx)
+        }
+        _ => Err(format!("invalid operands for `{m}`")),
+    }
+}
+
+fn encode_simd(s: Simd, m: &str, e: &mut Enc, ops: &[Operand], cx: &dyn Ctx) -> R<()> {
+    let n = ops.len();
+    let arity = |want: usize| -> R<()> {
+        if n == want { Ok(()) } else { Err(format!("wrong number of operands for `{m}`")) }
+    };
+    let bad = || Err(format!("invalid operands for `{m}`"));
+
+    match s {
+        Simd::Bin { map, pp, op, reg_only } => {
+            arity(2)?;
+            let dst = xmm_reg(&ops[1].o)?;
+            e.set_legacy_simd(map, pp, op);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, !reg_only, cx)
+        }
+        Simd::BinImm { map, pp, op } => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let dst = xmm_reg(&ops[2].o)?;
+            e.set_legacy_simd(map, pp, op);
+            e.modrm_cls(dst.num, &ops[1].o, Cls::Xmm, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::CmpPred { pp, imm } => {
+            arity(2)?;
+            let dst = xmm_reg(&ops[1].o)?;
+            e.set_legacy_simd(1, pp, 0xc2);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)?;
+            e.tail.push(imm);
+            Ok(())
+        }
+        Simd::Move { pp, load, store } => {
+            arity(2)?;
+            match (&ops[0].o, &ops[1].o) {
+                (Opd::Reg(_) | Opd::Mem(_), Opd::Reg(dst)) if dst.cls == Cls::Xmm => {
+                    e.set_legacy_simd(1, pp, load);
+                    e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+                }
+                (Opd::Reg(src), Opd::Mem(_)) if src.cls == Cls::Xmm => {
+                    e.set_legacy_simd(1, pp, store);
+                    e.modrm_cls(src.num, &ops[1].o, Cls::Xmm, true, cx)
+                }
+                _ => bad(),
+            }
+        }
+        Simd::MoveHalf { pp, load, store } => {
+            arity(2)?;
+            match (&ops[0].o, &ops[1].o) {
+                (Opd::Mem(_), Opd::Reg(dst)) if dst.cls == Cls::Xmm => {
+                    e.set_legacy_simd(1, pp, load);
+                    e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+                }
+                (Opd::Reg(src), Opd::Mem(_)) if src.cls == Cls::Xmm => {
+                    e.set_legacy_simd(1, pp, store);
+                    e.modrm_cls(src.num, &ops[1].o, Cls::Xmm, true, cx)
+                }
+                _ => bad(),
+            }
+        }
+        Simd::StoreMem { pp, op } => {
+            arity(2)?;
+            let src = xmm_reg(&ops[0].o)?;
+            let Opd::Mem(_) = &ops[1].o else { return bad() };
+            e.set_legacy_simd(1, pp, op);
+            e.modrm_cls(src.num, &ops[1].o, Cls::Xmm, true, cx)
+        }
+        Simd::LoadMem { pp, op } => {
+            arity(2)?;
+            let Opd::Mem(_) = &ops[0].o else { return bad() };
+            let dst = xmm_reg(&ops[1].o)?;
+            e.set_legacy_simd(1, pp, op);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+        }
+        Simd::Movd => {
+            arity(2)?;
+            match (&ops[0].o, &ops[1].o) {
+                (Opd::Reg(g), Opd::Reg(x)) if g.cls == Cls::Gp && matches!(g.size, 4 | 8) && x.cls == Cls::Xmm => {
+                    if g.size == 8 {
+                        e.rex |= REX_W;
+                    }
+                    e.set_legacy_simd(1, 1, 0x6e);
+                    e.modrm_cls(x.num, &ops[0].o, Cls::Gp, false, cx)
+                }
+                (Opd::Mem(_), Opd::Reg(x)) if x.cls == Cls::Xmm => {
+                    e.set_legacy_simd(1, 1, 0x6e);
+                    e.modrm_cls(x.num, &ops[0].o, Cls::Gp, true, cx)
+                }
+                (Opd::Reg(x), Opd::Reg(g)) if x.cls == Cls::Xmm && g.cls == Cls::Gp && matches!(g.size, 4 | 8) => {
+                    if g.size == 8 {
+                        e.rex |= REX_W;
+                    }
+                    e.set_legacy_simd(1, 1, 0x7e);
+                    e.modrm_cls(x.num, &ops[1].o, Cls::Gp, false, cx)
+                }
+                (Opd::Reg(x), Opd::Mem(_)) if x.cls == Cls::Xmm => {
+                    e.set_legacy_simd(1, 1, 0x7e);
+                    e.modrm_cls(x.num, &ops[1].o, Cls::Gp, true, cx)
+                }
+                _ => bad(),
+            }
+        }
+        Simd::Msk { pp, op } => {
+            arity(2)?;
+            let src = xmm_reg(&ops[0].o)?;
+            let dst = gpr32_or_64(&ops[1].o)?;
+            e.set_legacy_simd(1, pp, op);
+            e.modrm_cls(dst.num, &Opd::Reg(src), Cls::Xmm, false, cx)
+        }
+        Simd::Shift { imm_op, digit, reg_op } => {
+            arity(2)?;
+            let dst = xmm_reg(&ops[1].o)?;
+            match &ops[0].o {
+                Opd::Imm(imm) => {
+                    e.set_legacy_simd(1, 1, imm_op);
+                    e.modrm_cls(digit, &ops[1].o, Cls::Xmm, false, cx)?;
+                    e.imm(imm, 1, false, cx)
+                }
+                _ => {
+                    e.set_legacy_simd(1, 1, reg_op);
+                    e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+                }
+            }
+        }
+        Simd::ShiftDq(digit) => {
+            arity(2)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let _ = xmm_reg(&ops[1].o)?;
+            e.set_legacy_simd(1, 1, 0x73);
+            e.modrm_cls(digit, &ops[1].o, Cls::Xmm, false, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::Pinsr { map, op, width } => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let dst = xmm_reg(&ops[2].o)?;
+            match &ops[1].o {
+                Opd::Reg(g) if g.cls == Cls::Gp => {
+                    let ok = match width {
+                        1 | 2 => matches!(g.size, 4 | 8),
+                        4 => g.size == 4,
+                        _ => g.size == 8,
+                    };
+                    if !ok {
+                        return bad();
+                    }
+                }
+                Opd::Mem(_) => {}
+                _ => return bad(),
+            }
+            if width == 8 {
+                e.rex |= REX_W;
+            }
+            e.set_legacy_simd(map, 1, op);
+            e.modrm_cls(dst.num, &ops[1].o, Cls::Gp, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::Pextr(width) => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let src = xmm_reg(&ops[1].o)?;
+            if width == 2
+                && let Opd::Reg(g) = &ops[2].o
+                && g.cls == Cls::Gp
+                && matches!(g.size, 4 | 8)
+            {
+                e.set_legacy_simd(1, 1, 0xc5);
+                e.modrm_cls(g.num, &ops[1].o, Cls::Xmm, false, cx)?;
+                return e.imm(imm, 1, false, cx);
+            }
+            match &ops[2].o {
+                Opd::Reg(g) if g.cls == Cls::Gp => {
+                    let ok = match width {
+                        1 => matches!(g.size, 4 | 8),
+                        2 => false,
+                        4 => g.size == 4,
+                        _ => g.size == 8,
+                    };
+                    if !ok {
+                        return bad();
+                    }
+                }
+                Opd::Mem(_) => {}
+                _ => return bad(),
+            }
+            if width == 8 {
+                e.rex |= REX_W;
+            }
+            let op = match width {
+                1 => 0x14,
+                2 => 0x15,
+                _ => 0x16,
+            };
+            e.set_legacy_simd(3, 1, op);
+            e.modrm_cls(src.num, &ops[2].o, Cls::Gp, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+
+        // ---- VEX forms ----
+        Simd::VexZero { l, op } => {
+            arity(0)?;
+            e.set_vex(1, 0, l, 0, 0, op);
+            Ok(())
+        }
+        Simd::VexMove { pp, load, store } => {
+            arity(2)?;
+            match (&ops[0].o, &ops[1].o) {
+                (Opd::Reg(src), Opd::Reg(dst))
+                    if src.cls == dst.cls && matches!(src.cls, Cls::Xmm | Cls::Ymm) =>
+                {
+                    let l = (src.cls == Cls::Ymm) as u8;
+                    // GNU as switches to the store opcode when `src >= 8 && dst < 8` so
+                    // that REX.B stays 0 and the instruction fits in a 2-byte VEX prefix.
+                    if src.num >= 8 && dst.num < 8 {
+                        e.set_vex(1, pp, l, 0, 0, store);
+                        e.modrm_cls(src.num, &ops[1].o, dst.cls, false, cx)
+                    } else {
+                        e.set_vex(1, pp, l, 0, 0, load);
+                        e.modrm_cls(dst.num, &ops[0].o, src.cls, false, cx)
+                    }
+                }
+                (Opd::Mem(_), Opd::Reg(dst)) if matches!(dst.cls, Cls::Xmm | Cls::Ymm) => {
+                    let l = (dst.cls == Cls::Ymm) as u8;
+                    e.set_vex(1, pp, l, 0, 0, load);
+                    e.modrm_cls(dst.num, &ops[0].o, dst.cls, true, cx)
+                }
+                (Opd::Reg(src), Opd::Mem(_)) if matches!(src.cls, Cls::Xmm | Cls::Ymm) => {
+                    let l = (src.cls == Cls::Ymm) as u8;
+                    e.set_vex(1, pp, l, 0, 0, store);
+                    e.modrm_cls(src.num, &ops[1].o, src.cls, true, cx)
+                }
+                _ => bad(),
+            }
+        }
+        Simd::VexMoveScalar { pp } => match n {
+            2 => match (&ops[0].o, &ops[1].o) {
+                (Opd::Mem(_), Opd::Reg(dst)) if dst.cls == Cls::Xmm => {
+                    e.set_vex(1, pp, 0, 0, 0, 0x10);
+                    e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+                }
+                (Opd::Reg(src), Opd::Mem(_)) if src.cls == Cls::Xmm => {
+                    e.set_vex(1, pp, 0, 0, 0, 0x11);
+                    e.modrm_cls(src.num, &ops[1].o, Cls::Xmm, true, cx)
+                }
+                _ => bad(),
+            },
+            3 => {
+                let s2 = xmm_reg(&ops[0].o)?;
+                let s1 = xmm_reg(&ops[1].o)?;
+                let dst = xmm_reg(&ops[2].o)?;
+                if s2.num >= 8 && dst.num < 8 {
+                    e.set_vex(1, pp, 0, 0, s1.num, 0x11);
+                    e.modrm_cls(s2.num, &Opd::Reg(dst), Cls::Xmm, false, cx)
+                } else {
+                    e.set_vex(1, pp, 0, 0, s1.num, 0x10);
+                    e.modrm_cls(dst.num, &Opd::Reg(s2), Cls::Xmm, false, cx)
+                }
+            }
+            _ => Err(format!("wrong number of operands for `{m}`")),
+        },
+        Simd::VexStoreMem { pp, op } => {
+            arity(2)?;
+            let (src, l) = vec_reg(&ops[0].o, true, false)?;
+            let Opd::Mem(_) = &ops[1].o else { return bad() };
+            e.set_vex(1, pp, l, 0, 0, op);
+            e.modrm_cls(src.num, &ops[1].o, src.cls, true, cx)
+        }
+        Simd::VexLoadMem { pp, op } => {
+            arity(2)?;
+            let Opd::Mem(_) = &ops[0].o else { return bad() };
+            let (dst, l) = vec_reg(&ops[1].o, true, false)?;
+            e.set_vex(1, pp, l, 0, 0, op);
+            e.modrm_cls(dst.num, &ops[0].o, dst.cls, true, cx)
+        }
+        Simd::VexMovd => {
+            arity(2)?;
+            match (&ops[0].o, &ops[1].o) {
+                (Opd::Reg(g), Opd::Reg(x)) if g.cls == Cls::Gp && matches!(g.size, 4 | 8) && x.cls == Cls::Xmm => {
+                    e.set_vex(1, 1, 0, (g.size == 8) as u8, 0, 0x6e);
+                    e.modrm_cls(x.num, &ops[0].o, Cls::Gp, false, cx)
+                }
+                (Opd::Mem(_), Opd::Reg(x)) if x.cls == Cls::Xmm => {
+                    e.set_vex(1, 1, 0, 0, 0, 0x6e);
+                    e.modrm_cls(x.num, &ops[0].o, Cls::Gp, true, cx)
+                }
+                (Opd::Reg(x), Opd::Reg(g)) if x.cls == Cls::Xmm && g.cls == Cls::Gp && matches!(g.size, 4 | 8) => {
+                    e.set_vex(1, 1, 0, (g.size == 8) as u8, 0, 0x7e);
+                    e.modrm_cls(x.num, &ops[1].o, Cls::Gp, false, cx)
+                }
+                (Opd::Reg(x), Opd::Mem(_)) if x.cls == Cls::Xmm => {
+                    e.set_vex(1, 1, 0, 0, 0, 0x7e);
+                    e.modrm_cls(x.num, &ops[1].o, Cls::Gp, true, cx)
+                }
+                _ => bad(),
+            }
+        }
+        Simd::VexMovq => {
+            arity(2)?;
+            match (&ops[0].o, &ops[1].o) {
+                (Opd::Reg(g), Opd::Reg(x)) if g.cls == Cls::Gp && g.size == 8 && x.cls == Cls::Xmm => {
+                    e.set_vex(1, 1, 0, 1, 0, 0x6e);
+                    e.modrm_cls(x.num, &ops[0].o, Cls::Gp, false, cx)
+                }
+                (Opd::Reg(x), Opd::Reg(g)) if x.cls == Cls::Xmm && g.cls == Cls::Gp && g.size == 8 => {
+                    e.set_vex(1, 1, 0, 1, 0, 0x7e);
+                    e.modrm_cls(x.num, &ops[1].o, Cls::Gp, false, cx)
+                }
+                (Opd::Reg(s), Opd::Reg(d)) if s.cls == Cls::Xmm && d.cls == Cls::Xmm => {
+                    if s.num >= 8 && d.num < 8 {
+                        e.set_vex(1, 1, 0, 0, 0, 0xd6);
+                        e.modrm_cls(s.num, &ops[1].o, Cls::Xmm, false, cx)
+                    } else {
+                        e.set_vex(1, 2, 0, 0, 0, 0x7e);
+                        e.modrm_cls(d.num, &ops[0].o, Cls::Xmm, false, cx)
+                    }
+                }
+                (Opd::Mem(_), Opd::Reg(d)) if d.cls == Cls::Xmm => {
+                    e.set_vex(1, 2, 0, 0, 0, 0x7e);
+                    e.modrm_cls(d.num, &ops[0].o, Cls::Xmm, true, cx)
+                }
+                (Opd::Reg(s), Opd::Mem(_)) if s.cls == Cls::Xmm => {
+                    e.set_vex(1, 1, 0, 0, 0, 0xd6);
+                    e.modrm_cls(s.num, &ops[1].o, Cls::Xmm, true, cx)
+                }
+                _ => bad(),
+            }
+        }
+        Simd::VexMsk { pp, op } => {
+            arity(2)?;
+            let (src, l) = vec_reg(&ops[0].o, true, false)?;
+            let dst = gpr32_or_64(&ops[1].o)?;
+            e.set_vex(1, pp, l, 0, 0, op);
+            e.modrm_cls(dst.num, &Opd::Reg(src), src.cls, false, cx)
+        }
+        Simd::VexUn { map, pp, w, op, allow_ymm } => {
+            arity(2)?;
+            let (dst, l) = vec_reg(&ops[1].o, allow_ymm, false)?;
+            e.set_vex(map, pp, l, w, 0, op);
+            e.modrm_cls(dst.num, &ops[0].o, dst.cls, true, cx)
+        }
+        Simd::VexPmovExt { op } => {
+            arity(2)?;
+            let (dst, l) = vec_reg(&ops[1].o, true, false)?;
+            e.set_vex(2, 1, l, 0, 0, op);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+        }
+        Simd::VexUnImm { map, pp, w, op, allow_ymm, force_ymm } => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let (dst, l) = vec_reg(&ops[2].o, allow_ymm, force_ymm)?;
+            e.set_vex(map, pp, l, w, 0, op);
+            e.modrm_cls(dst.num, &ops[1].o, dst.cls, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::VexBin { map, pp, w, op, allow_ymm, force_ymm, reg_only } => {
+            arity(3)?;
+            let (dst, l) = vec_reg(&ops[2].o, allow_ymm, force_ymm)?;
+            let (s1, l1) = vec_reg(&ops[1].o, allow_ymm, force_ymm)?;
+            if l != l1 {
+                return Err("vector register widths do not match".to_string());
+            }
+            e.set_vex(map, pp, l, w, s1.num, op);
+            e.modrm_cls(dst.num, &ops[0].o, dst.cls, !reg_only, cx)
+        }
+        Simd::VexBinImm { map, pp, w, op, allow_ymm, force_ymm } => {
+            arity(4)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let (dst, l) = vec_reg(&ops[3].o, allow_ymm, force_ymm)?;
+            let (s1, l1) = vec_reg(&ops[2].o, allow_ymm, force_ymm)?;
+            if l != l1 {
+                return Err("vector register widths do not match".to_string());
+            }
+            e.set_vex(map, pp, l, w, s1.num, op);
+            e.modrm_cls(dst.num, &ops[1].o, dst.cls, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::VexCmpPred { pp, imm, allow_ymm } => {
+            arity(3)?;
+            let (dst, l) = vec_reg(&ops[2].o, allow_ymm, false)?;
+            let (s1, l1) = vec_reg(&ops[1].o, allow_ymm, false)?;
+            if l != l1 {
+                return Err("vector register widths do not match".to_string());
+            }
+            e.set_vex(1, pp, l, 0, s1.num, 0xc2);
+            e.modrm_cls(dst.num, &ops[0].o, dst.cls, true, cx)?;
+            e.tail.push(imm);
+            Ok(())
+        }
+        Simd::VexBroadcast { op, ymm_only, mem_only } => {
+            arity(2)?;
+            let (dst, l) = vec_reg(&ops[1].o, true, ymm_only)?;
+            if mem_only && !matches!(ops[0].o, Opd::Mem(_)) {
+                return Err(format!("`{m}` requires a memory source operand"));
+            }
+            e.set_vex(2, 1, l, 0, 0, op);
+            e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+        }
+        Simd::VexInsert128(op) => {
+            arity(4)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let (s1, _) = vec_reg(&ops[2].o, true, true)?;
+            let (dst, _) = vec_reg(&ops[3].o, true, true)?;
+            e.set_vex(3, 1, 1, 0, s1.num, op);
+            e.modrm_cls(dst.num, &ops[1].o, Cls::Xmm, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::VexExtract128(op) => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let (src, _) = vec_reg(&ops[1].o, true, true)?;
+            e.set_vex(3, 1, 1, 0, 0, op);
+            e.modrm_cls(src.num, &ops[2].o, Cls::Xmm, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::VexShift { imm_op, digit, reg_op } => {
+            arity(3)?;
+            let (src, l1) = vec_reg(&ops[1].o, true, false)?;
+            let (dst, l2) = vec_reg(&ops[2].o, true, false)?;
+            if l1 != l2 {
+                return Err("vector register widths do not match".to_string());
+            }
+            match &ops[0].o {
+                Opd::Imm(imm) => {
+                    e.set_vex(1, 1, l1, 0, dst.num, imm_op);
+                    e.modrm_cls(digit, &ops[1].o, src.cls, false, cx)?;
+                    e.imm(imm, 1, false, cx)
+                }
+                _ => {
+                    // Register/memory shift count is always %xmm or m128, even for %ymm shifts.
+                    e.set_vex(1, 1, l1, 0, src.num, reg_op);
+                    e.modrm_cls(dst.num, &ops[0].o, Cls::Xmm, true, cx)
+                }
+            }
+        }
+        Simd::VexShiftDq(digit) => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let (src, l1) = vec_reg(&ops[1].o, true, false)?;
+            let (dst, l2) = vec_reg(&ops[2].o, true, false)?;
+            if l1 != l2 {
+                return Err("vector register widths do not match".to_string());
+            }
+            e.set_vex(1, 1, l1, 0, dst.num, 0x73);
+            e.modrm_cls(digit, &ops[1].o, src.cls, false, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::VexPinsr { map, op, width } => {
+            arity(4)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let s1 = xmm_reg(&ops[2].o)?;
+            let dst = xmm_reg(&ops[3].o)?;
+            match &ops[1].o {
+                Opd::Reg(g) if g.cls == Cls::Gp => {
+                    let ok = match width {
+                        1 | 2 => matches!(g.size, 4 | 8),
+                        4 => g.size == 4,
+                        _ => g.size == 8,
+                    };
+                    if !ok {
+                        return bad();
+                    }
+                }
+                Opd::Mem(_) => {}
+                _ => return bad(),
+            }
+            e.set_vex(map, 1, 0, (width == 8) as u8, s1.num, op);
+            e.modrm_cls(dst.num, &ops[1].o, Cls::Gp, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+        Simd::VexPextr(width) => {
+            arity(3)?;
+            let Opd::Imm(imm) = &ops[0].o else { return bad() };
+            let src = xmm_reg(&ops[1].o)?;
+            if width == 2
+                && let Opd::Reg(g) = &ops[2].o
+                && g.cls == Cls::Gp
+                && matches!(g.size, 4 | 8)
+            {
+                e.set_vex(1, 1, 0, 0, 0, 0xc5);
+                e.modrm_cls(g.num, &ops[1].o, Cls::Xmm, false, cx)?;
+                return e.imm(imm, 1, false, cx);
+            }
+            match &ops[2].o {
+                Opd::Reg(g) if g.cls == Cls::Gp => {
+                    let ok = match width {
+                        1 => matches!(g.size, 4 | 8),
+                        2 => false,
+                        4 => g.size == 4,
+                        _ => g.size == 8,
+                    };
+                    if !ok {
+                        return bad();
+                    }
+                }
+                Opd::Mem(_) => {}
+                _ => return bad(),
+            }
+            let op = match width {
+                1 => 0x14,
+                2 => 0x15,
+                _ => 0x16,
+            };
+            e.set_vex(3, 1, 0, (width == 8) as u8, 0, op);
+            e.modrm_cls(src.num, &ops[2].o, Cls::Gp, true, cx)?;
+            e.imm(imm, 1, false, cx)
+        }
+    }
 }

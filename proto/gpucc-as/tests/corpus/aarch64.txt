@@ -866,3 +866,422 @@ uxth x20, w3
 uxtw w12, wzr
 bic sp, x1, #0xff
 add x0, x1, #5, lsl #0
+
+// ---- AdvSIMD / NEON: Q-register scalar/pair loads & stores
+ldr q0, [x1]
+ldr q31, [sp, #64]
+str q15, [x2, #4080]
+ldr q3, [x4, #-16]!
+str q7, [x5], #32
+ldur q8, [x9, #-255]
+stur q12, [x10, #127]
+ldr q2, [x0, x1, lsl #4]
+ldr q4, [x0, :lo12:foo]
+ldp q0, q1, [sp]
+stp q2, q3, [sp, #-32]!
+ldp q16, q17, [x0], #32
+stp q30, q31, [x1, #1008]
+ldnp q4, q5, [x2, #-1024]
+stnp q6, q7, [x3, #64]
+// ---- AdvSIMD / NEON: integer arithmetic & logic
+add v0.8b, v1.8b, v2.8b
+add v3.16b, v4.16b, v5.16b
+add v6.4h, v7.4h, v8.4h
+add v9.8h, v10.8h, v11.8h
+add v12.2s, v13.2s, v14.2s
+add v15.4s, v16.4s, v17.4s
+add v18.2d, v19.2d, v20.2d
+add d0, d1, d2
+sub v0.8b, v1.8b, v2.8b
+sub v21.16b, v22.16b, v23.16b
+sub v24.4h, v25.4h, v26.4h
+sub v27.8h, v28.8h, v29.8h
+sub v30.2s, v31.2s, v0.2s
+sub v1.4s, v2.4s, v3.4s
+sub v4.2d, v5.2d, v6.2d
+sub d3, d4, d5
+mul v0.8b, v1.8b, v2.8b
+mul v3.16b, v4.16b, v5.16b
+mul v6.4h, v7.4h, v8.4h
+mul v9.8h, v10.8h, v11.8h
+mul v12.2s, v13.2s, v14.2s
+mul v15.4s, v16.4s, v17.4s
+mul v0.4h, v1.4h, v7.h[3]
+mul v2.8h, v3.8h, v15.h[7]
+mul v4.2s, v5.2s, v19.s[1]
+mul v6.4s, v7.4s, v31.s[3]
+mla v0.16b, v1.16b, v2.16b
+mla v3.8h, v4.8h, v5.8h
+mla v6.4s, v7.4s, v8.4s
+mla v0.8h, v1.8h, v12.h[5]
+mla v2.4s, v3.4s, v28.s[2]
+mls v0.16b, v1.16b, v2.16b
+mls v3.4s, v4.4s, v5.4s
+mls v6.8h, v7.8h, v9.h[6]
+mls v8.4s, v9.4s, v21.s[3]
+pmul v0.8b, v1.8b, v2.8b
+pmul v3.16b, v4.16b, v5.16b
+umull v0.8h, v1.8b, v2.8b
+umull2 v3.8h, v4.16b, v5.16b
+umull v6.4s, v7.4h, v8.4h
+umull2 v9.2d, v10.4s, v11.4s
+smull v0.8h, v1.8b, v2.8b
+smull2 v3.4s, v4.8h, v5.8h
+smull v6.2d, v7.2s, v8.2s
+umlal v0.4s, v1.4h, v2.4h
+umlal2 v3.4s, v4.8h, v5.8h
+smlal v6.8h, v7.8b, v8.8b
+smlal2 v9.2d, v10.4s, v11.4s
+sqdmulh v0.8h, v1.8h, v2.8h
+sqdmulh v3.4s, v4.4s, v22.s[1]
+sqrdmulh v5.4s, v6.4s, v7.4s
+sqrdmulh v8.8h, v9.8h, v14.h[4]
+neg v0.8b, v1.8b
+neg v2.16b, v3.16b
+neg v4.8h, v5.8h
+neg v6.4s, v7.4s
+neg v8.2d, v9.2d
+neg d10, d11
+abs v0.8b, v1.8b
+abs v2.16b, v3.16b
+abs v4.4h, v5.4h
+abs v6.8h, v7.8h
+abs v8.2s, v9.2s
+abs v10.4s, v11.4s
+abs v12.2d, v13.2d
+and v0.8b, v1.8b, v2.8b
+and v3.16b, v4.16b, v5.16b
+orr v6.8b, v7.8b, v8.8b
+orr v9.16b, v10.16b, v11.16b
+orr v0.4s, #0x12, lsl #8
+orr v1.8h, #0xab, lsl #8
+eor v12.8b, v13.8b, v14.8b
+eor v15.16b, v16.16b, v17.16b
+bic v18.8b, v19.8b, v20.8b
+bic v21.16b, v22.16b, v23.16b
+bic v2.4s, #0x34, lsl #16
+orn v24.8b, v25.8b, v26.8b
+orn v27.16b, v28.16b, v29.16b
+bsl v0.8b, v1.8b, v2.8b
+bsl v30.16b, v31.16b, v0.16b
+bit v1.8b, v2.8b, v3.8b
+bit v4.16b, v5.16b, v6.16b
+bif v7.8b, v8.8b, v9.8b
+bif v10.16b, v11.16b, v12.16b
+not v0.8b, v1.8b
+not v2.16b, v3.16b
+mvn v4.8b, v5.8b
+mvn v6.16b, v7.16b
+cnt v8.8b, v9.8b
+cnt v10.16b, v11.16b
+rbit v12.16b, v13.16b
+clz v14.4s, v15.4s
+cls v16.8h, v17.8h
+// ---- AdvSIMD / NEON: saturating, halving, pairwise & across-vector
+uqadd v0.8b, v1.8b, v2.8b
+uqadd v3.16b, v4.16b, v5.16b
+uqadd v6.4s, v7.4s, v8.4s
+uqadd v9.2d, v10.2d, v11.2d
+uqsub v0.16b, v1.16b, v2.16b
+uqsub v3.8h, v4.8h, v5.8h
+sqadd v0.16b, v1.16b, v2.16b
+sqadd v3.8h, v4.8h, v5.8h
+sqadd v6.2d, v7.2d, v8.2d
+sqsub v0.16b, v1.16b, v2.16b
+sqsub v3.4s, v4.4s, v5.4s
+shadd v0.16b, v1.16b, v2.16b
+uhadd v3.8h, v4.8h, v5.8h
+urhadd v6.16b, v7.16b, v8.16b
+srhadd v9.4s, v10.4s, v11.4s
+addp v0.8b, v1.8b, v2.8b
+addp v3.16b, v4.16b, v5.16b
+addp v6.8h, v7.8h, v8.8h
+addp v9.4s, v10.4s, v11.4s
+addp v12.2d, v13.2d, v14.2d
+addp d0, v1.2d
+addv b0, v1.8b
+addv b2, v3.16b
+addv h4, v5.4h
+addv h6, v7.8h
+addv s8, v9.4s
+uaddlv h0, v1.8b
+uaddlv h2, v3.16b
+uaddlv s4, v5.4h
+uaddlv s6, v7.8h
+uaddlv d8, v9.4s
+saddlv h10, v11.16b
+saddlv s12, v13.8h
+saddlv d14, v15.4s
+saddlp v0.8h, v1.16b
+uaddlp v2.4s, v3.8h
+smax v0.16b, v1.16b, v2.16b
+smax v3.8h, v4.8h, v5.8h
+smax v6.4s, v7.4s, v8.4s
+smin v0.16b, v1.16b, v2.16b
+smin v3.4s, v4.4s, v5.4s
+umax v0.8b, v1.8b, v2.8b
+umax v3.16b, v4.16b, v5.16b
+umax v6.4s, v7.4s, v8.4s
+umin v0.16b, v1.16b, v2.16b
+umin v3.8h, v4.8h, v5.8h
+smaxv s0, v1.4s
+umaxv b2, v3.16b
+sminv h4, v5.8h
+uminv b6, v7.8b
+// ---- AdvSIMD / NEON: shifts, widening & narrowing
+shl v0.8b, v1.8b, #0
+shl v2.16b, v3.16b, #7
+shl v4.8h, v5.8h, #15
+shl v6.4s, v7.4s, #19
+shl v8.2d, v9.2d, #63
+sshr v0.16b, v1.16b, #8
+sshr v2.8h, v3.8h, #4
+sshr v4.4s, v5.4s, #32
+sshr v6.2d, v7.2d, #1
+ushr v0.8b, v1.8b, #3
+ushr v2.16b, v3.16b, #8
+ushr v4.4s, v5.4s, #16
+ushr v6.2d, v7.2d, #64
+srshr v0.4s, v1.4s, #5
+urshr v2.8h, v3.8h, #3
+usra v4.4s, v5.4s, #8
+sri v6.16b, v7.16b, #4
+sli v8.16b, v9.16b, #4
+sshl v0.4s, v1.4s, v2.4s
+ushl v3.16b, v4.16b, v5.16b
+ushll v0.8h, v1.8b, #0
+ushll v2.8h, v3.8b, #7
+ushll2 v4.8h, v5.16b, #0
+ushll2 v6.4s, v7.8h, #15
+ushll2 v8.2d, v9.4s, #31
+sshll v0.8h, v1.8b, #3
+sshll v2.4s, v3.4h, #0
+sshll2 v4.8h, v5.16b, #4
+sshll2 v6.2d, v7.4s, #12
+uxtl v0.8h, v1.8b
+uxtl2 v2.4s, v3.8h
+sxtl v4.4s, v5.4h
+sxtl2 v6.2d, v7.4s
+shrn v0.8b, v1.8h, #4
+shrn2 v2.16b, v3.8h, #8
+xtn v0.8b, v1.8h
+xtn v2.4h, v3.4s
+xtn v4.2s, v5.2d
+xtn2 v6.16b, v7.8h
+xtn2 v8.8h, v9.4s
+xtn2 v10.4s, v11.2d
+sqxtun v0.8b, v1.8h
+sqxtun v2.4h, v3.4s
+sqxtun2 v4.16b, v5.8h
+sqxtun2 v6.8h, v7.4s
+sqxtn v8.8b, v9.8h
+sqxtn2 v10.16b, v11.8h
+uqxtn v12.4h, v13.4s
+uqxtn2 v14.8h, v15.4s
+// ---- AdvSIMD / NEON: integer comparisons
+cmeq v0.16b, v1.16b, v2.16b
+cmeq v3.4s, v4.4s, v5.4s
+cmeq v6.2d, v7.2d, v8.2d
+cmgt v0.16b, v1.16b, v2.16b
+cmgt v3.8h, v4.8h, v5.8h
+cmge v6.4s, v7.4s, v8.4s
+cmhi v9.16b, v10.16b, v11.16b
+cmhi v12.4s, v13.4s, v14.4s
+cmhs v15.8h, v16.8h, v17.8h
+cmtst v18.16b, v19.16b, v20.16b
+cmeq v0.16b, v1.16b, #0
+cmgt v2.4s, v3.4s, #0
+cmge v4.8h, v5.8h, #0
+cmle v6.2d, v7.2d, #0
+cmlt v8.16b, v9.16b, #0
+// ---- AdvSIMD / NEON: floating-point vector & lane-element
+fadd v0.2s, v1.2s, v2.2s
+fadd v3.4s, v4.4s, v5.4s
+fadd v6.2d, v7.2d, v8.2d
+fsub v0.2s, v1.2s, v2.2s
+fsub v9.4s, v10.4s, v11.4s
+fsub v12.2d, v13.2d, v14.2d
+fmul v0.2s, v1.2s, v2.2s
+fmul v3.4s, v4.4s, v5.4s
+fmul v6.2d, v7.2d, v8.2d
+fmul v0.2s, v1.2s, v2.s[1]
+fmul v3.4s, v4.4s, v25.s[3]
+fmul v6.2d, v7.2d, v30.d[1]
+fdiv v0.2s, v1.2s, v2.2s
+fdiv v3.4s, v4.4s, v5.4s
+fdiv v6.2d, v7.2d, v8.2d
+fmla v0.2s, v1.2s, v2.2s
+fmla v3.4s, v4.4s, v5.4s
+fmla v6.2d, v7.2d, v8.2d
+fmla v0.4s, v1.4s, v2.s[0]
+fmla v3.4s, v4.4s, v19.s[2]
+fmla v5.2s, v6.2s, v31.s[3]
+fmla v7.2d, v8.2d, v22.d[1]
+fmls v0.2s, v1.2s, v2.2s
+fmls v3.4s, v4.4s, v5.4s
+fmls v6.2d, v7.2d, v8.2d
+fmls v0.4s, v1.4s, v2.s[1]
+fmls v3.4s, v4.4s, v27.s[3]
+fmls v6.2d, v7.2d, v18.d[0]
+fneg v0.2s, v1.2s
+fneg v2.4s, v3.4s
+fneg v4.2d, v5.2d
+fabs v6.2s, v7.2s
+fabs v8.4s, v9.4s
+fabs v10.2d, v11.2d
+fsqrt v12.4s, v13.4s
+fmax v0.4s, v1.4s, v2.4s
+fmax v3.2d, v4.2d, v5.2d
+fmin v6.2s, v7.2s, v8.2s
+fmin v9.4s, v10.4s, v11.4s
+fmaxnm v12.4s, v13.4s, v14.4s
+fminnm v15.4s, v16.4s, v17.4s
+fcmeq v0.4s, v1.4s, v2.4s
+fcmeq v3.2d, v4.2d, v5.2d
+fcmgt v6.4s, v7.4s, v8.4s
+fcmge v9.2s, v10.2s, v11.2s
+fcmeq v0.4s, v1.4s, #0.0
+fcmgt v2.4s, v3.4s, #0.0
+fcmge v4.2d, v5.2d, #0
+fcmle v6.4s, v7.4s, #0.0
+fcmlt v8.4s, v9.4s, #0.0
+faddp v0.2s, v1.2s, v2.2s
+faddp v3.4s, v4.4s, v5.4s
+faddp v6.2d, v7.2d, v8.2d
+faddp s0, v1.2s
+faddp d2, v3.2d
+fmaxv s4, v5.4s
+fminv s6, v7.4s
+fcvtzs v0.2s, v1.2s
+fcvtzs v2.4s, v3.4s
+fcvtzs v4.2d, v5.2d
+fcvtzu v6.4s, v7.4s
+fcvtzu v8.2d, v9.2d
+scvtf v10.2s, v11.2s
+scvtf v12.4s, v13.4s
+scvtf v14.2d, v15.2d
+ucvtf v16.4s, v17.4s
+ucvtf v18.2d, v19.2d
+fmov v0.4s, #1.0
+fmov v1.2s, #-0.5
+fmov v2.2d, #2.0
+// ---- AdvSIMD / NEON: permutes & data movement
+dup v0.16b, w1
+dup v2.8h, w3
+dup v4.4s, w5
+dup v6.2d, x7
+dup v0.8b, v1.b[7]
+dup v2.16b, v3.b[15]
+dup v4.8h, v5.h[6]
+dup v6.4s, v7.s[2]
+dup v8.2d, v9.d[1]
+dup s0, v1.s[3]
+dup d2, v3.d[1]
+mov v0.8b, v1.8b
+mov v2.16b, v31.16b
+mov w0, v1.s[0]
+mov x2, v3.d[1]
+mov v4.s[2], w5
+mov v6.d[0], x7
+mov v8.s[1], v9.s[3]
+mov s10, v11.s[2]
+umov w0, v1.b[11]
+umov w2, v3.h[5]
+umov w4, v5.s[3]
+umov x6, v7.d[1]
+smov w0, v1.b[9]
+smov x2, v3.b[14]
+smov w4, v5.h[3]
+smov x6, v7.h[7]
+smov x8, v9.s[2]
+ins v0.b[5], w1
+ins v2.h[7], w3
+ins v4.s[1], w5
+ins v6.d[1], x7
+ins v8.b[12], v9.b[3]
+ins v10.s[2], v11.s[0]
+ins v12.d[0], v13.d[1]
+ext v0.8b, v1.8b, v2.8b, #3
+ext v3.16b, v4.16b, v5.16b, #11
+zip1 v0.16b, v1.16b, v2.16b
+zip1 v3.4s, v4.4s, v5.4s
+zip2 v6.8h, v7.8h, v8.8h
+zip2 v9.2d, v10.2d, v11.2d
+uzp1 v12.16b, v13.16b, v14.16b
+uzp2 v15.4s, v16.4s, v17.4s
+trn1 v18.8h, v19.8h, v20.8h
+trn2 v21.2d, v22.2d, v23.2d
+rev16 v0.8b, v1.8b
+rev16 v2.16b, v3.16b
+rev32 v4.16b, v5.16b
+rev32 v6.8h, v7.8h
+rev64 v8.16b, v9.16b
+rev64 v10.8h, v11.8h
+rev64 v12.4s, v13.4s
+tbl v0.8b, {v1.16b}, v2.8b
+tbl v3.16b, {v4.16b, v5.16b}, v6.16b
+tbl v7.16b, {v8.16b-v10.16b}, v11.16b
+tbl v12.16b, {v30.16b, v31.16b, v0.16b, v1.16b}, v13.16b
+tbx v14.16b, {v16.16b-v19.16b}, v20.16b
+movi v0.8b, #0x5a
+movi v1.16b, #0xff
+movi v2.8h, #0x34, lsl #8
+movi v3.4s, #0
+movi v4.4s, #0xab, lsl #16
+movi v5.4s, #0x7f, msl #8
+movi v6.2d, #0
+movi v7.2d, #-1
+movi v8.2d, #0x00ff00ff00ff00ff
+movi d9, #0
+mvni v10.4s, #0x12, lsl #24
+// ---- AdvSIMD / NEON: structure loads & stores
+ld1 {v0.8b}, [x0]
+ld1 {v1.16b}, [sp]
+ld1 {v2.4s, v3.4s}, [x1], #32
+ld1 {v4.8h-v6.8h}, [x2], #48
+ld1 {v7.16b-v10.16b}, [x3], #64
+ld1 {v11.2d, v12.2d}, [x4], x5
+ld1 {v30.16b, v31.16b, v0.16b}, [x6]
+ld1 {v13.1d}, [x7], #8
+st1 {v0.16b}, [x0]
+st1 {v1.16b, v2.16b}, [x1], #32
+st1 {v3.4s-v5.4s}, [x2], x3
+st1 {v6.2d-v9.2d}, [sp], #64
+ld1 {v0.b}[13], [x0]
+ld1 {v1.h}[5], [x1], #2
+ld1 {v2.s}[3], [x2], x3
+st1 {v4.s}[1], [x4], #4
+st1 {v5.d}[1], [x5]
+ld1r {v0.16b}, [x0]
+ld1r {v1.4s}, [x1], #4
+ld1r {v2.2d}, [x2], x3
+ld2 {v0.16b, v1.16b}, [x0]
+ld2 {v2.4s, v3.4s}, [x1], #32
+st2 {v4.8h, v5.8h}, [x2], x3
+ld3 {v6.16b-v8.16b}, [x4], #48
+st3 {v9.8b-v11.8b}, [x5]
+ld4 {v12.16b-v15.16b}, [x6], #64
+st4 {v16.4s-v19.4s}, [x7], x8
+rev64 x0, x1
+fmov x9, v31.d[1]
+fmov v31.d[1], x9
+fmaxp s1, v9.2s
+fmaxp d1, v9.2d
+fminp s1, v9.2s
+fminp d1, v9.2d
+fmaxnmp s1, v9.2s
+fmaxnmp d1, v9.2d
+fminnmp s1, v9.2s
+fminnmp d1, v9.2d
+fcvtzs v1.2s, v9.2s, #1
+fcvtzs v1.4s, v9.4s, #32
+fcvtzs v1.2d, v9.2d, #64
+fcvtzu v1.4s, v9.4s, #16
+scvtf v1.2s, v9.2s, #1
+scvtf v1.4s, v9.4s, #32
+scvtf v1.2d, v9.2d, #64
+ucvtf v1.4s, v9.4s, #16
+cmeq v0.4s, v1.4s, #0 - 0
+fcmeq v0.4s, v1.4s, #0
+ld1 {v31.16b, v0.16b}, [x0]
+tbl v0.16b, {v31.16b, v0.16b}, v4.16b

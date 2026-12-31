@@ -170,6 +170,41 @@ struct Sym {
     tls: bool,
 }
 
+#[derive(Clone, Debug)]
+enum CfiOp {
+    Insn(gpucc_ehframe::CfaInstruction),
+    Escape(Vec<u8>),
+}
+
+struct CfiOpen {
+    sec: usize,
+    start: Loc,
+    start_line: usize,
+    simple: bool,
+    signal_frame: bool,
+    b_key_frame: bool,
+    return_column: Option<u16>,
+    personality: Option<(u8, Expr, usize)>,
+    lsda: Option<(u8, Expr, usize)>,
+    cfa_offset: i64,
+    cfa_stack: Vec<i64>,
+    ops: Vec<(Loc, usize, CfiOp)>,
+}
+
+struct CfiProc {
+    sec: usize,
+    start: Loc,
+    end: Loc,
+    start_line: usize,
+    simple: bool,
+    signal_frame: bool,
+    b_key_frame: bool,
+    return_column: Option<u16>,
+    personality: Option<(u8, Expr, usize)>,
+    lsda: Option<(u8, Expr, usize)>,
+    ops: Vec<(Loc, usize, CfiOp)>,
+}
+
 struct Placed {
     loc: Loc,
     line: usize,
@@ -212,6 +247,10 @@ struct Asm {
     file: Option<String>,
     /// `.if` nesting: (currently active, some branch already taken, parent active).
     cond: Vec<(bool, bool, bool)>,
+    /// Whether `.eh_frame` should be emitted for `.cfi_startproc` blocks.
+    cfi_want_eh: bool,
+    cfi_open: Option<CfiOpen>,
+    cfi_procs: Vec<CfiProc>,
 }
 
 fn is_dot_l(name: &str) -> bool {
@@ -409,6 +448,9 @@ impl Asm {
             line: 0,
             file: None,
             cond: Vec::new(),
+            cfi_want_eh: true,
+            cfi_open: None,
+            cfi_procs: Vec::new(),
         };
         for name in [".text", ".data", ".bss"] {
             let (ty, flags, ent) = default_attrs(name);
@@ -1218,7 +1260,7 @@ impl Asm {
 
     fn directive(&mut self, name: &str, p: &mut P) -> R<()> {
         if name.starts_with(".cfi_") {
-            return Ok(());
+            return self.cfi_directive(name, p);
         }
         let x86 = self.x86();
         match name {
@@ -1868,9 +1910,750 @@ impl Asm {
         }
     }
 
+    fn cfi_reg_by_name(arch: Arch, raw: &str) -> Option<u16> {
+        let s = raw.to_ascii_lowercase();
+        match arch {
+            Arch::Aarch64 => {
+                match s.as_str() {
+                    "fp" => return Some(29),
+                    "lr" => return Some(30),
+                    "sp" | "wsp" => return Some(31),
+                    "ip0" => return Some(16),
+                    "ip1" => return Some(17),
+                    _ => {}
+                }
+                if s.len() >= 2 && s.len() <= 3 && s.is_char_boundary(1) {
+                    let (p, rest) = s.split_at(1);
+                    if (rest.len() == 1 || !rest.starts_with('0'))
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(n) = rest.parse::<u16>()
+                    {
+                        return match p {
+                            "x" | "w" if n <= 30 => Some(n),
+                            "q" | "d" | "s" | "h" | "b" if n <= 31 => Some(64 + n),
+                            _ => None,
+                        };
+                    }
+                }
+                None
+            }
+            Arch::X86_64 => match s.as_str() {
+                "rax" => Some(0),
+                "rdx" => Some(1),
+                "rcx" => Some(2),
+                "rbx" => Some(3),
+                "rsi" => Some(4),
+                "rdi" => Some(5),
+                "rbp" => Some(6),
+                "rsp" => Some(7),
+                "rip" => Some(16),
+                _ => {
+                    if let Some(rest) = s.strip_prefix("xmm").or_else(|| s.strip_prefix("ymm"))
+                        && !rest.is_empty()
+                        && (rest.len() == 1 || !rest.starts_with('0'))
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(n) = rest.parse::<u16>()
+                        && n <= 15
+                    {
+                        return Some(17 + n);
+                    }
+                    if let Some(rest) = s.strip_prefix('r')
+                        && !rest.is_empty()
+                        && (rest.len() == 1 || !rest.starts_with('0'))
+                        && rest.bytes().all(|b| b.is_ascii_digit())
+                        && let Ok(n) = rest.parse::<u16>()
+                        && (8..=15).contains(&n)
+                    {
+                        return Some(n);
+                    }
+                    None
+                }
+            },
+        }
+    }
+
+    fn cfi_reg(&mut self, p: &mut P) -> R<u16> {
+        if self.x86() && p.eat("%") {
+            let name = p.ident()?;
+            return Self::cfi_reg_by_name(Arch::X86_64, name)
+                .ok_or_else(|| format!("unknown CFI register `%{name}`"));
+        }
+        if let Some(Tok::Ident(s)) = p.peek()
+            && self.abs_now(s).is_none()
+            && let Some(r) = Self::cfi_reg_by_name(self.arch, s)
+        {
+            p.i += 1;
+            return Ok(r);
+        }
+        let v = p.const_expr(self)?;
+        u16::try_from(v).map_err(|_| format!("CFI register number {v} out of range"))
+    }
+
+    fn push_cfi_op(&mut self, op: CfiOp) -> R<()> {
+        let loc = self.cur_loc();
+        let line = self.line;
+        let Some(open) = self.cfi_open.as_mut() else {
+            return Err("CFI directive outside of `.cfi_startproc`".to_string());
+        };
+        if loc.sec != open.sec {
+            return Err("CFI directive in a different section from `.cfi_startproc`".to_string());
+        }
+        open.ops.push((loc, line, op));
+        Ok(())
+    }
+
+    fn cfi_directive(&mut self, name: &str, p: &mut P) -> R<()> {
+        use gpucc_ehframe::CfaInstruction;
+        match name {
+            ".cfi_sections" => {
+                if self.cfi_open.is_some() {
+                    return Err("`.cfi_sections` cannot be used inside `.cfi_startproc`".to_string());
+                }
+                let mut want_eh = false;
+                if !p.at_end() {
+                    loop {
+                        let sec = p.ident()?;
+                        match sec {
+                            ".eh_frame" => want_eh = true,
+                            ".debug_frame" => {}
+                            other => {
+                                return Err(format!("unsupported `.cfi_sections` target `{other}`"));
+                            }
+                        }
+                        if !p.eat(",") {
+                            break;
+                        }
+                    }
+                }
+                p.end()?;
+                self.cfi_want_eh = want_eh;
+                Ok(())
+            }
+            ".cfi_startproc" => {
+                if self.cfi_open.is_some() {
+                    return Err("previous `.cfi_startproc` was not closed with `.cfi_endproc`".to_string());
+                }
+                if self.secs[self.cur].ty == SHT_NOBITS {
+                    return Err("`.cfi_startproc` in a nobits section".to_string());
+                }
+                let mut simple = false;
+                if !p.at_end() {
+                    let kw = p.ident()?;
+                    if kw.eq_ignore_ascii_case("simple") {
+                        simple = true;
+                    } else {
+                        return Err(format!("unexpected `.cfi_startproc` argument `{kw}`"));
+                    }
+                }
+                p.end()?;
+                let entry_cfa = if simple {
+                    0
+                } else {
+                    match self.arch {
+                        Arch::Aarch64 => 0,
+                        Arch::X86_64 => 8,
+                    }
+                };
+                self.cfi_open = Some(CfiOpen {
+                    sec: self.cur,
+                    start: self.cur_loc(),
+                    start_line: self.line,
+                    simple,
+                    signal_frame: false,
+                    b_key_frame: false,
+                    return_column: None,
+                    personality: None,
+                    lsda: None,
+                    cfa_offset: entry_cfa,
+                    cfa_stack: Vec::new(),
+                    ops: Vec::new(),
+                });
+                Ok(())
+            }
+            ".cfi_endproc" => {
+                p.end()?;
+                let Some(open) = self.cfi_open.take() else {
+                    return Err("`.cfi_endproc` without matching `.cfi_startproc`".to_string());
+                };
+                if self.cur != open.sec {
+                    return Err("`.cfi_endproc` in a different section from `.cfi_startproc`".to_string());
+                }
+                self.cfi_procs.push(CfiProc {
+                    sec: open.sec,
+                    start: open.start,
+                    end: self.cur_loc(),
+                    start_line: open.start_line,
+                    simple: open.simple,
+                    signal_frame: open.signal_frame,
+                    b_key_frame: open.b_key_frame,
+                    return_column: open.return_column,
+                    personality: open.personality,
+                    lsda: open.lsda,
+                    ops: open.ops,
+                });
+                Ok(())
+            }
+            ".cfi_def_cfa" => {
+                let reg = self.cfi_reg(p)?;
+                p.expect(",")?;
+                let offset = p.const_expr(self)?;
+                p.end()?;
+                if let Some(open) = self.cfi_open.as_mut() {
+                    open.cfa_offset = offset;
+                }
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::DefCfa { reg, offset }))
+            }
+            ".cfi_def_cfa_register" => {
+                let reg = self.cfi_reg(p)?;
+                p.end()?;
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::DefCfaRegister(reg)))
+            }
+            ".cfi_def_cfa_offset" => {
+                let offset = p.const_expr(self)?;
+                p.end()?;
+                if let Some(open) = self.cfi_open.as_mut() {
+                    open.cfa_offset = offset;
+                }
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::DefCfaOffset(offset)))
+            }
+            ".cfi_adjust_cfa_offset" => {
+                let delta = p.const_expr(self)?;
+                p.end()?;
+                let new_off = match self.cfi_open.as_mut() {
+                    Some(open) => {
+                        open.cfa_offset = open.cfa_offset.wrapping_add(delta);
+                        open.cfa_offset
+                    }
+                    None => return Err("CFI directive outside of `.cfi_startproc`".to_string()),
+                };
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::DefCfaOffset(new_off)))
+            }
+            ".cfi_offset" => {
+                let reg = self.cfi_reg(p)?;
+                p.expect(",")?;
+                let cfa_offset = p.const_expr(self)?;
+                p.end()?;
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::Offset { reg, cfa_offset }))
+            }
+            ".cfi_rel_offset" => {
+                let reg = self.cfi_reg(p)?;
+                p.expect(",")?;
+                let rel = p.const_expr(self)?;
+                p.end()?;
+                let cur_cfa = self
+                    .cfi_open
+                    .as_ref()
+                    .ok_or_else(|| "CFI directive outside of `.cfi_startproc`".to_string())?
+                    .cfa_offset;
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::Offset {
+                    reg,
+                    cfa_offset: rel.wrapping_sub(cur_cfa),
+                }))
+            }
+            ".cfi_val_offset" => {
+                let reg = self.cfi_reg(p)?;
+                p.expect(",")?;
+                let cfa_offset = p.const_expr(self)?;
+                p.end()?;
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::ValOffset { reg, cfa_offset }))
+            }
+            ".cfi_restore" => {
+                let mut regs = Vec::new();
+                loop {
+                    regs.push(self.cfi_reg(p)?);
+                    if !p.eat(",") {
+                        break;
+                    }
+                }
+                p.end()?;
+                for reg in regs {
+                    self.push_cfi_op(CfiOp::Insn(CfaInstruction::Restore(reg)))?;
+                }
+                Ok(())
+            }
+            ".cfi_undefined" => {
+                let mut regs = Vec::new();
+                loop {
+                    regs.push(self.cfi_reg(p)?);
+                    if !p.eat(",") {
+                        break;
+                    }
+                }
+                p.end()?;
+                for reg in regs {
+                    self.push_cfi_op(CfiOp::Insn(CfaInstruction::Undefined(reg)))?;
+                }
+                Ok(())
+            }
+            ".cfi_same_value" => {
+                let mut regs = Vec::new();
+                loop {
+                    regs.push(self.cfi_reg(p)?);
+                    if !p.eat(",") {
+                        break;
+                    }
+                }
+                p.end()?;
+                for reg in regs {
+                    self.push_cfi_op(CfiOp::Insn(CfaInstruction::SameValue(reg)))?;
+                }
+                Ok(())
+            }
+            ".cfi_register" => {
+                let reg = self.cfi_reg(p)?;
+                p.expect(",")?;
+                let in_reg = self.cfi_reg(p)?;
+                p.end()?;
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::Register { reg, in_reg }))
+            }
+            ".cfi_remember_state" => {
+                p.end()?;
+                if let Some(open) = self.cfi_open.as_mut() {
+                    open.cfa_stack.push(open.cfa_offset);
+                }
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::RememberState))
+            }
+            ".cfi_restore_state" => {
+                p.end()?;
+                match self.cfi_open.as_mut() {
+                    Some(open) => {
+                        let Some(prev) = open.cfa_stack.pop() else {
+                            return Err("`.cfi_restore_state` without matching `.cfi_remember_state`".to_string());
+                        };
+                        open.cfa_offset = prev;
+                    }
+                    None => return Err("CFI directive outside of `.cfi_startproc`".to_string()),
+                }
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::RestoreState))
+            }
+            ".cfi_gnu_args_size" => {
+                let sz = p.const_expr(self)?;
+                p.end()?;
+                if sz < 0 {
+                    return Err("`.cfi_gnu_args_size` must not be negative".to_string());
+                }
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::GnuArgsSize(sz as u64)))
+            }
+            ".cfi_negate_ra_state" | ".cfi_window_save" => {
+                p.end()?;
+                self.push_cfi_op(CfiOp::Insn(CfaInstruction::NegateRaState))
+            }
+            ".cfi_b_key_frame" => {
+                p.end()?;
+                if self.arch != Arch::Aarch64 {
+                    return Err("`.cfi_b_key_frame` is only supported on AArch64".to_string());
+                }
+                let Some(open) = self.cfi_open.as_mut() else {
+                    return Err("CFI directive outside of `.cfi_startproc`".to_string());
+                };
+                open.b_key_frame = true;
+                Ok(())
+            }
+            ".cfi_signal_frame" => {
+                p.end()?;
+                let Some(open) = self.cfi_open.as_mut() else {
+                    return Err("CFI directive outside of `.cfi_startproc`".to_string());
+                };
+                open.signal_frame = true;
+                Ok(())
+            }
+            ".cfi_return_column" => {
+                let reg = self.cfi_reg(p)?;
+                p.end()?;
+                let Some(open) = self.cfi_open.as_mut() else {
+                    return Err("CFI directive outside of `.cfi_startproc`".to_string());
+                };
+                open.return_column = Some(reg);
+                Ok(())
+            }
+            ".cfi_escape" => {
+                let mut raw = Vec::new();
+                loop {
+                    let b = p.const_expr(self)?;
+                    if !(-0x80..=0xff).contains(&b) {
+                        return Err(format!("`.cfi_escape` byte {b} out of range"));
+                    }
+                    raw.push(b as u8);
+                    if !p.eat(",") {
+                        break;
+                    }
+                }
+                p.end()?;
+                self.push_cfi_op(CfiOp::Escape(raw))
+            }
+            ".cfi_personality" | ".cfi_lsda" => {
+                let enc = p.const_expr(self)?;
+                if !(0..=0xff).contains(&enc) {
+                    return Err(format!("`{name}` encoding {enc:#x} out of range"));
+                }
+                let enc = enc as u8;
+                let entry = if enc == 0xff {
+                    p.end()?;
+                    None
+                } else {
+                    if Self::cfi_ptr_encoding(self.arch, enc).is_none() {
+                        return Err(format!(
+                            "`{name}` encoding {enc:#x} is not a supported DWARF pointer encoding"
+                        ));
+                    }
+                    p.expect(",")?;
+                    let expr = p.expr(self)?;
+                    p.end()?;
+                    self.intern_expr(&expr);
+                    Some((enc, expr, self.line))
+                };
+                let Some(open) = self.cfi_open.as_mut() else {
+                    return Err("CFI directive outside of `.cfi_startproc`".to_string());
+                };
+                if name == ".cfi_personality" {
+                    open.personality = entry;
+                } else {
+                    open.lsda = entry;
+                }
+                Ok(())
+            }
+            _ => Err(format!("unsupported CFI directive `{name}`")),
+        }
+    }
+
+    /// Decode a DWARF `DW_EH_PE_*` pointer encoding into `(byte_size, reloc_type, is_pcrel)`.
+    fn cfi_ptr_encoding(arch: Arch, enc: u8) -> Option<(usize, u32, bool)> {
+        let pcrel = match enc & 0x70 {
+            0x00 => false,
+            0x10 => true,
+            _ => return None,
+        };
+        let size = match enc & 0x0f {
+            0x00 | 0x04 | 0x0c => 8,
+            0x03 | 0x0b => 4,
+            0x02 | 0x0a => 2,
+            _ => return None,
+        };
+        let rtype = match (arch, pcrel, size) {
+            (Arch::X86_64, false, 8) => 1,
+            (Arch::X86_64, true, 8) => 24,
+            (Arch::X86_64, false, 4) => 10,
+            (Arch::X86_64, true, 4) => 2,
+            (Arch::X86_64, false, 2) => 12,
+            (Arch::X86_64, true, 2) => 13,
+            (Arch::Aarch64, false, 8) => 257,
+            (Arch::Aarch64, true, 8) => 260,
+            (Arch::Aarch64, false, 4) => 258,
+            (Arch::Aarch64, true, 4) => 261,
+            (Arch::Aarch64, false, 2) => 259,
+            (Arch::Aarch64, true, 2) => 262,
+            _ => unreachable!(),
+        };
+        Some((size, rtype, pcrel))
+    }
+
+    fn resolve_cfi_sym_reloc(
+        &mut self,
+        expr: &Expr,
+        line: usize,
+        offset: u64,
+        rtype: u32,
+        pcrel: bool,
+    ) -> Option<Reloc> {
+        match self.lin(expr, true, 0) {
+            Ok(l) => match l.terms.as_slice() {
+                [(sym_id, 1)] => {
+                    let (target, addend) = self.target(*sym_id, l.k, true, pcrel);
+                    Some(Reloc { offset, rtype, target, addend })
+                }
+                _ => {
+                    self.line = line;
+                    self.err("CFI pointer operand must be `symbol + constant`");
+                    None
+                }
+            },
+            Err(e) => {
+                self.line = line;
+                self.err(e);
+                None
+            }
+        }
+    }
+
+    /// Build `.eh_frame` bytes and `.rela.eh_frame` relocations from collected `.cfi_startproc`
+    /// procedures using `gpucc-ehframe`.
+    fn build_eh_frame(&mut self) -> Option<(Vec<u8>, Vec<Reloc>)> {
+        use gpucc_ehframe::cie_fde::{DW_CFA_NOP, RECORD_ALIGN};
+        use gpucc_ehframe::leb128::{DW_EH_PE_PCREL_SDATA4, write_sleb128, write_uleb128};
+        use gpucc_ehframe::{CfaInstruction, CfiProgram, EhFrameBuilder, FdeSpec, SymbolRef};
+
+        if !self.cfi_want_eh || self.cfi_procs.is_empty() {
+            return None;
+        }
+        if self.secs.iter().any(|s| s.name == ".eh_frame") {
+            return None;
+        }
+        let eh_arch = match self.arch {
+            Arch::Aarch64 => gpucc_ehframe::Arch::Aarch64,
+            Arch::X86_64 => gpucc_ehframe::Arch::X86_64,
+        };
+        let procs = std::mem::take(&mut self.cfi_procs);
+
+        // Fast path through `gpucc_ehframe::EhFrameBuilder` + `CfiProgram` when all procedures
+        // use the standard "zR" CIE with non-empty, instruction-aligned bodies.
+        let standard_zr = procs.iter().all(|pr| {
+            let start = self.addr(pr.start);
+            let end = self.addr(pr.end);
+            end > start
+                && !pr.simple
+                && !pr.signal_frame
+                && !pr.b_key_frame
+                && pr.return_column.is_none()
+                && pr.personality.is_none()
+                && pr.lsda.is_none()
+                && pr.ops.iter().all(|(loc, _, op)| {
+                    matches!(op, CfiOp::Insn(_))
+                        && (self.addr(*loc).saturating_sub(start)) % u64::from(eh_arch.code_align()) == 0
+                })
+        });
+
+        if standard_zr {
+            let mut builder = EhFrameBuilder::new(eh_arch);
+            let mut fde_targets: Vec<(usize, i64)> = Vec::with_capacity(procs.len());
+            for pr in &procs {
+                let start = self.addr(pr.start);
+                let end = self.addr(pr.end);
+                let Ok(code_size) = u32::try_from(end - start) else {
+                    self.line = pr.start_line;
+                    self.err("CFI procedure exceeds 4 GiB");
+                    return None;
+                };
+                let mut prog = CfiProgram::new(eh_arch);
+                for (loc, line, op) in &pr.ops {
+                    let CfiOp::Insn(insn) = op else { unreachable!() };
+                    let off = (self.addr(*loc) - start) as u32;
+                    if let Err(e) = prog.advance_to(off).and_then(|g| g.push(insn)) {
+                        self.line = *line;
+                        self.err(e.to_string());
+                        return None;
+                    }
+                }
+                let spec = FdeSpec {
+                    function: SymbolRef::new(".eh_func", start as i64),
+                    code_size,
+                    personality: None,
+                    lsda: None,
+                    instructions: prog.bytes().to_vec(),
+                };
+                if let Err(e) = builder.add_fde(&spec) {
+                    self.line = pr.start_line;
+                    self.err(e.to_string());
+                    return None;
+                }
+                fde_targets.push((pr.sec, start as i64));
+            }
+            let built = builder.finish(false);
+            let relocs = built
+                .fdes
+                .iter()
+                .zip(fde_targets)
+                .map(|(fde, (sec, addend))| Reloc {
+                    offset: u64::from(fde.pc_begin_offset),
+                    rtype: eh_arch.pc32_reloc(),
+                    target: RelocTarget::Section(sec),
+                    addend,
+                })
+                .collect();
+            return Some((built.bytes, relocs));
+        }
+
+        // General path supporting `simple`, empty procedures, `.cfi_signal_frame`,
+        // `.cfi_return_column`, `.cfi_personality`/`.cfi_lsda`, `.cfi_escape`, and
+        // byte-granular code advances via `gpucc_ehframe::CfaInstruction` & `leb128`.
+        #[derive(PartialEq)]
+        struct CieKey {
+            simple: bool,
+            signal_frame: bool,
+            b_key_frame: bool,
+            ra_reg: u16,
+            code_align: u32,
+            personality: Option<(u8, Expr)>,
+            lsda_enc: Option<u8>,
+        }
+
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut relocs: Vec<Reloc> = Vec::new();
+        let mut cies: Vec<(CieKey, u32)> = Vec::new();
+        let close_record = |buf: &mut Vec<u8>, start: usize| {
+            while (buf.len() - start) % RECORD_ALIGN != 0 {
+                buf.push(DW_CFA_NOP);
+            }
+            let len = (buf.len() - start - 4) as u32;
+            buf[start..start + 4].copy_from_slice(&len.to_le_bytes());
+        };
+
+        for pr in &procs {
+            let start = self.addr(pr.start);
+            let end = self.addr(pr.end);
+            let Some(span) = end.checked_sub(start) else {
+                self.line = pr.start_line;
+                self.err("CFI procedure end precedes start");
+                return None;
+            };
+            let Ok(code_size) = u32::try_from(span) else {
+                self.line = pr.start_line;
+                self.err("CFI procedure exceeds 4 GiB");
+                return None;
+            };
+            let default_ca = eh_arch.code_align();
+            let aligned = pr
+                .ops
+                .iter()
+                .all(|(loc, _, _)| (self.addr(*loc).saturating_sub(start)) % u64::from(default_ca) == 0);
+            let code_align = if aligned { default_ca } else { 1 };
+            let data_align = eh_arch.data_align();
+            let ra_reg = pr.return_column.unwrap_or_else(|| eh_arch.ra_reg());
+            let key = CieKey {
+                simple: pr.simple,
+                signal_frame: pr.signal_frame,
+                b_key_frame: pr.b_key_frame,
+                ra_reg,
+                code_align,
+                personality: pr.personality.as_ref().map(|(e, x, _)| (*e, x.clone())),
+                lsda_enc: pr.lsda.as_ref().map(|(e, _, _)| *e),
+            };
+            let cie_offset = if let Some((_, off)) = cies.iter().find(|(k, _)| *k == key) {
+                *off
+            } else {
+                let c_start = bytes.len();
+                let c_off = c_start as u32;
+                bytes.extend_from_slice(&[0; 4]);
+                bytes.extend_from_slice(&[0; 4]); // CIE id = 0 in .eh_frame
+                bytes.push(1); // version 1
+                let mut aug = vec![b'z'];
+                if key.personality.is_some() {
+                    aug.push(b'P');
+                }
+                if key.lsda_enc.is_some() {
+                    aug.push(b'L');
+                }
+                aug.push(b'R');
+                if key.b_key_frame {
+                    aug.push(b'B');
+                }
+                if key.signal_frame {
+                    aug.push(b'S');
+                }
+                aug.push(0);
+                bytes.extend_from_slice(&aug);
+                write_uleb128(&mut bytes, u64::from(code_align));
+                write_sleb128(&mut bytes, data_align);
+                write_uleb128(&mut bytes, u64::from(ra_reg));
+
+                let pers_info = pr.personality.as_ref().map(|(e, expr, line)| {
+                    let (sz, rtype, pcrel) = Self::cfi_ptr_encoding(self.arch, *e).expect("validated");
+                    (*e, sz, rtype, pcrel, expr, *line)
+                });
+                let aug_data_len = 1
+                    + pers_info.as_ref().map_or(0, |(_, sz, ..)| 1 + *sz as u64)
+                    + if key.lsda_enc.is_some() { 1 } else { 0 };
+                write_uleb128(&mut bytes, aug_data_len);
+                if let Some((p_enc, p_sz, p_rtype, p_pcrel, p_expr, p_line)) = pers_info {
+                    bytes.push(p_enc);
+                    let p_off = bytes.len() as u64;
+                    if let Some(r) = self.resolve_cfi_sym_reloc(p_expr, p_line, p_off, p_rtype, p_pcrel) {
+                        relocs.push(r);
+                    }
+                    bytes.resize(bytes.len() + p_sz, 0);
+                }
+                if let Some(l_enc) = key.lsda_enc {
+                    bytes.push(l_enc);
+                }
+                bytes.push(DW_EH_PE_PCREL_SDATA4);
+
+                if !pr.simple {
+                    let _ = CfaInstruction::DefCfa {
+                        reg: eh_arch.sp_reg(),
+                        offset: i64::from(eh_arch.entry_cfa_offset()),
+                    }
+                    .encode(code_align, data_align, &mut bytes);
+                    if eh_arch == gpucc_ehframe::Arch::X86_64 {
+                        let _ = CfaInstruction::Offset { reg: 16, cfa_offset: -8 }
+                            .encode(code_align, data_align, &mut bytes);
+                    }
+                }
+                close_record(&mut bytes, c_start);
+                cies.push((key, c_off));
+                c_off
+            };
+
+            // Encode FDE instruction stream.
+            let mut insn_bytes = Vec::new();
+            let mut cur_off = 0u32;
+            for (loc, line, op) in &pr.ops {
+                let target_off = (self.addr(*loc).saturating_sub(start)) as u32;
+                if target_off < cur_off {
+                    self.line = *line;
+                    self.err("CFI location moves backwards");
+                    return None;
+                }
+                if target_off > cur_off {
+                    if let Err(e) = CfaInstruction::AdvanceLoc(target_off - cur_off)
+                        .encode(code_align, data_align, &mut insn_bytes)
+                    {
+                        self.line = *line;
+                        self.err(e.to_string());
+                        return None;
+                    }
+                    cur_off = target_off;
+                }
+                match op {
+                    CfiOp::Insn(insn) => {
+                        if let Err(e) = insn.encode(code_align, data_align, &mut insn_bytes) {
+                            self.line = *line;
+                            self.err(e.to_string());
+                            return None;
+                        }
+                    }
+                    CfiOp::Escape(raw) => insn_bytes.extend_from_slice(raw),
+                }
+            }
+
+            let f_start = bytes.len();
+            let f_off = f_start as u32;
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&(f_off + 4 - cie_offset).to_le_bytes());
+            let pc_begin_off = bytes.len() as u64;
+            relocs.push(Reloc {
+                offset: pc_begin_off,
+                rtype: eh_arch.pc32_reloc(),
+                target: RelocTarget::Section(pr.sec),
+                addend: start as i64,
+            });
+            bytes.extend_from_slice(&[0; 4]);
+            bytes.extend_from_slice(&code_size.to_le_bytes());
+            if let Some((l_enc, l_expr, l_line)) = &pr.lsda {
+                let (l_sz, l_rtype, l_pcrel) =
+                    Self::cfi_ptr_encoding(self.arch, *l_enc).expect("validated");
+                write_uleb128(&mut bytes, l_sz as u64);
+                let l_off = bytes.len() as u64;
+                if let Some(r) = self.resolve_cfi_sym_reloc(l_expr, *l_line, l_off, l_rtype, l_pcrel) {
+                    relocs.push(r);
+                }
+                bytes.resize(bytes.len() + l_sz, 0);
+            } else {
+                write_uleb128(&mut bytes, 0);
+            }
+            bytes.extend_from_slice(&insn_bytes);
+            close_record(&mut bytes, f_start);
+        }
+        Some((bytes, relocs))
+    }
+
     fn finish(mut self) -> Result<Module, AsmError> {
         if !self.cond.is_empty() {
             self.err("`.if` without `.endif`");
+        }
+        if let Some(open) = &self.cfi_open {
+            self.errs.push(Diagnostic {
+                line: open.start_line,
+                message: "unclosed `.cfi_startproc` (missing `.cfi_endproc`)".to_string(),
+            });
         }
         for (sym_name, num, line) in &self.fwd_locals {
             let defined = self
@@ -1905,6 +2688,12 @@ impl Asm {
                 self.line = f.line;
                 self.err(e);
             }
+        }
+        if let Some((eh_bytes, eh_relocs)) = self.build_eh_frame() {
+            let eh_idx = self.section(".eh_frame", SHT_PROGBITS, SHF_ALLOC, 0, None);
+            self.secs[eh_idx].align = gpucc_ehframe::EhFrameSection::ALIGN;
+            data.push(eh_bytes);
+            relocs.push(eh_relocs);
         }
 
         // Symbol table: locals first, then globals; remember where each symbol went.

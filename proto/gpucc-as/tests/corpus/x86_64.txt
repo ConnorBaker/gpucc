@@ -1175,3 +1175,378 @@ movabs %eax, foo+4
 // More fixed-encoding system instructions.
 cli; sti; leaveq; iretq; lretq; sysretq; swapgs; rdmsr; wrmsr
 ud2a; ud2b; wait; fwait; xlat; xlatb
+
+// ---- SSE / SSE2 / SSSE3 / SSE4.1: moves
+movaps %xmm0, %xmm1
+movaps %xmm8, %xmm15
+movaps (%rdi), %xmm2
+movaps %xmm11, 16(%rsp,%rax,4)
+movups %xmm3, %xmm4
+movups foo(%rip), %xmm9
+movups %xmm10, -32(%rbp)
+movapd %xmm0, %xmm7
+movapd (%rsi), %xmm12
+movapd %xmm13, (%rdx)
+movupd %xmm1, %xmm8
+movupd 8(%r12), %xmm14
+movupd %xmm15, 64(%r13)
+movdqa %xmm0, %xmm1
+movdqa %xmm9, %xmm2
+movdqa (%rdi), %xmm10
+movdqa %xmm11, (%rsi)
+movdqu %xmm2, %xmm3
+movdqu foo+16(%rip), %xmm12
+movdqu %xmm13, 8(%rsp)
+movss %xmm0, %xmm1
+movss (%rdi), %xmm8
+movss %xmm9, 4(%rsi)
+movsd %xmm2, %xmm3
+movsd (%rdi), %xmm10
+movsd %xmm11, 8(%rsi)
+movd %eax, %xmm0
+movd %r11d, %xmm9
+movd %xmm12, %ecx
+movd (%rdi), %xmm3
+movd %xmm14, 4(%rsi)
+movq %rax, %xmm0
+movq %r15, %xmm10
+movq %xmm11, %rbx
+movq %xmm2, %xmm9
+movq (%rdi), %xmm12
+movq %xmm13, 8(%rsi)
+movhlps %xmm1, %xmm2
+movhlps %xmm9, %xmm14
+movlhps %xmm3, %xmm4
+movhps (%rdi), %xmm5
+movhps %xmm6, (%rsi)
+movlps (%rdi), %xmm7
+movntdq %xmm8, (%rdi)
+movntps %xmm9, 32(%rsi)
+lddqu (%rdi), %xmm10
+pmovmskb %xmm0, %eax
+pmovmskb %xmm11, %r9d
+pmovmskb %xmm15, %rax
+movmskps %xmm2, %ecx
+movmskps %xmm13, %r10
+movmskpd %xmm4, %edx
+// ---- SSE / SSE2: packed & scalar FP
+addps %xmm0, %xmm1
+addps (%rdi), %xmm9
+subps %xmm2, %xmm10
+mulps 16(%rsi), %xmm3
+divps %xmm11, %xmm4
+sqrtps %xmm5, %xmm12
+maxps (%rdx,%rcx,4), %xmm6
+minps %xmm13, %xmm7
+addpd %xmm0, %xmm1
+subpd (%rdi), %xmm8
+mulpd %xmm9, %xmm2
+divpd foo(%rip), %xmm10
+sqrtpd %xmm3, %xmm11
+maxpd %xmm4, %xmm12
+minpd (%rsi), %xmm13
+addss %xmm0, %xmm1
+subss 4(%rdi), %xmm8
+mulss %xmm9, %xmm2
+divsd (%rsi), %xmm10
+ucomiss %xmm1, %xmm8
+ucomisd (%rdi), %xmm9
+andps %xmm0, %xmm1
+orps %xmm8, %xmm2
+xorps %xmm15, %xmm15
+andnps (%rdi), %xmm9
+andpd %xmm3, %xmm4
+orpd %xmm5, %xmm10
+xorpd %xmm11, %xmm11
+andnpd (%rsi), %xmm12
+cmpps $0, %xmm1, %xmm2
+cmpps $5, foo(%rip), %xmm9
+cmppd $1, %xmm8, %xmm3
+cmpeqps %xmm4, %xmm5
+cmpltps (%rdi), %xmm10
+shufps $0xe4, %xmm1, %xmm2
+shufps $0x1b, 16(%rdi), %xmm11
+shufpd $2, %xmm9, %xmm12
+unpcklps %xmm0, %xmm1
+unpckhps (%rdi), %xmm8
+unpcklpd %xmm9, %xmm2
+unpckhpd %xmm3, %xmm10
+cvtdq2ps %xmm0, %xmm1
+cvtdq2ps (%rdi), %xmm9
+cvttps2dq %xmm2, %xmm10
+cvttps2dq foo(%rip), %xmm3
+cvtps2dq %xmm11, %xmm4
+// ---- SSE2 / SSSE3 / SSE4.1: packed integer
+paddb %xmm0, %xmm1
+paddw (%rdi), %xmm8
+paddd %xmm9, %xmm2
+paddq 16(%rsi), %xmm10
+psubb %xmm3, %xmm4
+psubw %xmm11, %xmm5
+psubd (%rdx), %xmm12
+psubq %xmm13, %xmm6
+pmullw %xmm0, %xmm1
+pmulhw %xmm8, %xmm2
+pmulhuw (%rdi), %xmm9
+pmulld %xmm10, %xmm3
+pmulld 32(%rsi), %xmm11
+pmuludq %xmm4, %xmm12
+pmaddwd %xmm5, %xmm13
+pmaddubsw %xmm6, %xmm14
+paddusb %xmm0, %xmm1
+paddusw (%rdi), %xmm8
+paddsb %xmm9, %xmm2
+paddsw %xmm3, %xmm10
+psubusb %xmm4, %xmm5
+psubusw (%rsi), %xmm11
+psubsb %xmm12, %xmm6
+psubsw %xmm7, %xmm13
+pand %xmm0, %xmm1
+por %xmm8, %xmm9
+pxor %xmm14, %xmm14
+pandn (%rdi), %xmm15
+pcmpeqb %xmm0, %xmm1
+pcmpeqw (%rdi), %xmm8
+pcmpeqd %xmm9, %xmm2
+pcmpeqq %xmm3, %xmm10
+pcmpgtb %xmm4, %xmm5
+pcmpgtw %xmm11, %xmm6
+pcmpgtd (%rsi), %xmm12
+pcmpgtq %xmm13, %xmm7
+pminub %xmm0, %xmm1
+pmaxub (%rdi), %xmm8
+pminsd %xmm9, %xmm2
+pmaxsd 16(%rsi), %xmm10
+pminsw %xmm3, %xmm4
+pmaxsw %xmm5, %xmm11
+pminuw %xmm6, %xmm12
+pmaxud %xmm7, %xmm13
+punpcklbw %xmm0, %xmm1
+punpcklwd (%rdi), %xmm8
+punpckldq %xmm9, %xmm2
+punpcklqdq %xmm3, %xmm10
+punpckhbw %xmm4, %xmm5
+punpckhwd %xmm11, %xmm6
+punpckhdq (%rsi), %xmm12
+punpckhqdq %xmm13, %xmm7
+packsswb %xmm0, %xmm1
+packssdw (%rdi), %xmm8
+packuswb %xmm9, %xmm2
+packusdw %xmm3, %xmm10
+pshufd $0x1b, %xmm0, %xmm1
+pshufd $0x4e, foo(%rip), %xmm9
+pshufhw $0x93, %xmm2, %xmm10
+pshuflw $0x39, (%rdi), %xmm11
+pshufb %xmm3, %xmm4
+pshufb (%rsi), %xmm12
+palignr $4, %xmm1, %xmm2
+palignr $12, 16(%rdi), %xmm13
+psllw $3, %xmm0
+psllw %xmm1, %xmm8
+pslld $7, %xmm9
+pslld (%rdi), %xmm2
+psllq $15, %xmm10
+psllq %xmm11, %xmm3
+psrlw $4, %xmm4
+psrlw %xmm12, %xmm5
+psrld $9, %xmm13
+psrld (%rsi), %xmm6
+psrlq $31, %xmm14
+psrlq %xmm15, %xmm7
+psraw $2, %xmm0
+psraw %xmm8, %xmm1
+psrad $11, %xmm9
+psrad (%rdi), %xmm10
+pslldq $5, %xmm0
+pslldq $8, %xmm11
+psrldq $3, %xmm2
+psrldq $15, %xmm12
+pinsrb $3, %eax, %xmm0
+pinsrb $11, (%rdi), %xmm9
+pinsrw $2, %ecx, %xmm1
+pinsrw $7, 4(%rsi), %xmm10
+pinsrd $1, %r8d, %xmm11
+pinsrd $3, (%rdx), %xmm2
+pinsrq $1, %r9, %xmm12
+pinsrq $0, 8(%rcx), %xmm3
+pextrb $5, %xmm0, %eax
+pextrb $14, %xmm9, (%rdi)
+pextrw $3, %xmm1, %r10d
+pextrw $6, %xmm11, 2(%rsi)
+pextrd $2, %xmm12, %edx
+pextrd $1, %xmm3, 4(%rcx)
+pextrq $1, %xmm13, %r11
+pextrq $0, %xmm4, 8(%r8)
+pmovsxbw %xmm0, %xmm1
+pmovzxbd (%rdi), %xmm9
+pmovzxbw 8(%rsi), %xmm10
+// ---- VEX AVX / AVX2 / FMA3 (2-byte C5 and 3-byte C4, 128-bit L=0 & 256-bit L=1)
+vzeroupper
+vzeroall
+vmovaps %xmm0, %xmm1
+vmovaps %xmm9, %xmm2
+vmovaps %xmm2, %xmm9
+vmovaps %ymm0, %ymm1
+vmovaps %ymm12, %ymm3
+vmovaps (%rdi), %ymm10
+vmovaps %ymm11, 32(%rsi)
+vmovups %xmm4, %xmm5
+vmovups foo(%rip), %ymm13
+vmovups %ymm14, (%rdx,%rax,8)
+vmovdqa %xmm0, %xmm1
+vmovdqa %ymm8, %ymm2
+vmovdqa %ymm2, %ymm8
+vmovdqa (%rdi), %ymm15
+vmovdqa %ymm9, (%rsi)
+vmovdqu %xmm3, %xmm10
+vmovdqu %ymm11, %ymm4
+vmovdqu 16(%rbp), %ymm12
+vmovdqu %ymm13, 64(%rsp)
+vmovss (%rdi), %xmm0
+vmovss %xmm8, (%rsi)
+vmovss %xmm1, %xmm2, %xmm9
+vmovsd (%rdi), %xmm10
+vmovsd %xmm3, %xmm11, %xmm12
+vmovd %eax, %xmm0
+vmovd %xmm9, %r8d
+vmovq %rax, %xmm10
+vmovq %xmm11, %r9
+vmovq (%rdi), %xmm12
+vmovq %xmm13, (%rsi)
+vbroadcastss (%rdi), %xmm0
+vbroadcastss (%rdi), %ymm9
+vbroadcastss %xmm2, %ymm10
+vbroadcastsd (%rsi), %ymm11
+vbroadcastf128 (%rdx), %ymm12
+vbroadcasti128 16(%rcx), %ymm13
+vpbroadcastb %xmm0, %xmm1
+vpbroadcastb %xmm8, %ymm9
+vpbroadcastb (%rdi), %ymm2
+vpbroadcastw %xmm3, %ymm10
+vpbroadcastw 2(%rsi), %xmm11
+vpbroadcastd %xmm4, %ymm12
+vpbroadcastd foo(%rip), %ymm5
+vpbroadcastq %xmm13, %ymm14
+vpbroadcastq (%rdx), %ymm6
+vinserti128 $1, %xmm0, %ymm1, %ymm2
+vinserti128 $1, (%rdi), %ymm9, %ymm10
+vinsertf128 $0, %xmm8, %ymm3, %ymm11
+vextracti128 $1, %ymm0, %xmm1
+vextracti128 $1, %ymm12, 16(%rdi)
+vextractf128 $1, %ymm9, %xmm10
+vperm2i128 $0x20, %ymm0, %ymm1, %ymm2
+vperm2i128 $0x31, (%rdi), %ymm9, %ymm10
+vperm2f128 $0x12, %ymm8, %ymm11, %ymm12
+vpermd %ymm1, %ymm2, %ymm9
+vpermq $0x4e, %ymm10, %ymm11
+vaddps %xmm0, %xmm1, %xmm2
+vaddps %ymm0, %ymm1, %ymm2
+vaddps %ymm8, %ymm9, %ymm10
+vaddps (%rdi), %ymm3, %ymm11
+vsubps %ymm1, %ymm2, %ymm3
+vmulps 32(%rsi,%rax,4), %ymm12, %ymm13
+vdivps %xmm9, %xmm4, %xmm5
+vmaxps %ymm2, %ymm14, %ymm15
+vminps foo(%rip), %ymm6, %ymm7
+vxorps %ymm0, %ymm0, %ymm0
+vxorps %ymm11, %ymm11, %ymm11
+vandps %ymm1, %ymm2, %ymm8
+vandnps %ymm9, %ymm3, %ymm4
+vorps (%rdi), %ymm5, %ymm10
+vaddpd %ymm0, %ymm1, %ymm2
+vmulpd %ymm8, %ymm9, %ymm10
+vsqrtps %ymm1, %ymm9
+vcmpps $1, %ymm2, %ymm3, %ymm10
+vshufps $0x44, (%rdi), %ymm11, %ymm12
+vcvtdq2ps %ymm0, %ymm1
+vcvtps2dq (%rdi), %ymm9
+vcvttps2dq %ymm10, %ymm2
+vpaddb %xmm0, %xmm1, %xmm2
+vpaddb %ymm0, %ymm1, %ymm2
+vpaddw %ymm8, %ymm9, %ymm10
+vpaddd (%rdi), %ymm3, %ymm11
+vpaddq %ymm12, %ymm4, %ymm5
+vpsubb %ymm1, %ymm2, %ymm3
+vpsubw %xmm9, %xmm10, %xmm11
+vpsubd 32(%rsi), %ymm6, %ymm12
+vpsubq %ymm13, %ymm7, %ymm14
+vpmullw %ymm0, %ymm1, %ymm2
+vpmulld %xmm8, %xmm2, %xmm9
+vpmulld (%rdi), %ymm10, %ymm11
+vpand %ymm0, %ymm1, %ymm2
+vpand %ymm8, %ymm9, %ymm10
+vpor %ymm3, %ymm11, %ymm12
+vpxor %ymm15, %ymm15, %ymm15
+vpandn (%rsi), %ymm4, %ymm13
+vpshufb %xmm0, %xmm1, %xmm2
+vpshufb %ymm8, %ymm9, %ymm10
+vpshufb (%rdi), %ymm3, %ymm11
+vpshufd $0x1b, %xmm1, %xmm2
+vpshufd $0x93, %ymm9, %ymm10
+vpalignr $8, %ymm1, %ymm2, %ymm11
+vpcmpeqb %ymm0, %ymm1, %ymm2
+vpcmpeqb (%rdi), %ymm8, %ymm9
+vpcmpeqd %ymm10, %ymm3, %ymm4
+vpcmpgtb %ymm5, %ymm11, %ymm12
+vpcmpgtd 32(%rsi), %ymm6, %ymm13
+vpminub %ymm0, %ymm1, %ymm2
+vpmaxsd %ymm8, %ymm9, %ymm10
+vpunpcklbw %ymm1, %ymm2, %ymm3
+vpunpckhqdq %ymm9, %ymm10, %ymm11
+vpackssdw %ymm4, %ymm5, %ymm12
+vpackuswb %ymm6, %ymm13, %ymm14
+vpslld $4, %xmm1, %xmm2
+vpslld $7, %ymm9, %ymm10
+vpslld %xmm0, %ymm1, %ymm11
+vpslld (%rdi), %ymm12, %ymm3
+vpsrld $5, %ymm2, %ymm4
+vpsrld $13, %ymm10, %ymm11
+vpsrld %xmm8, %ymm5, %ymm12
+vpsrad $3, %ymm6, %ymm7
+vpsrad $15, %ymm13, %ymm14
+vpsrad %xmm1, %ymm9, %ymm10
+vpsllw $2, %ymm1, %ymm2
+vpsrlq $9, %ymm8, %ymm9
+vpslldq $4, %ymm3, %ymm10
+vpsrldq $12, %ymm11, %ymm4
+vpsllvd %ymm1, %ymm2, %ymm9
+vpsrlvd (%rdi), %ymm10, %ymm11
+vpmovmskb %xmm0, %eax
+vpmovmskb %ymm0, %ecx
+vpmovmskb %ymm13, %r10d
+vpmovmskb %ymm15, %rax
+vpmovzxbw (%rdi), %ymm9
+vfmadd132ps %xmm0, %xmm1, %xmm2
+vfmadd132ps %ymm0, %ymm1, %ymm2
+vfmadd132ps (%rdi), %ymm9, %ymm10
+vfmadd213ps %xmm3, %xmm4, %xmm11
+vfmadd213ps %ymm8, %ymm12, %ymm13
+vfmadd213ps 32(%rsi), %ymm1, %ymm2
+vfmadd231ps %xmm5, %xmm6, %xmm7
+vfmadd231ps %ymm0, %ymm1, %ymm2
+vfmadd231ps foo(%rip), %ymm14, %ymm15
+vfnmadd231ps %xmm1, %xmm9, %xmm10
+vfnmadd231ps %ymm2, %ymm3, %ymm11
+vfnmadd231ps (%rdx), %ymm12, %ymm13
+vfmadd231pd %ymm0, %ymm1, %ymm9
+vfmadd231ss %xmm1, %xmm2, %xmm8
+vfmsub231ps %ymm3, %ymm4, %ymm10
+vfnmsub231ps %ymm5, %ymm6, %ymm11
+cmpsd
+repz cmpsd
+cmpsd $2, foo(%rip), %xmm4
+cmpsd $5, %xmm9, %xmm2
+vmovq %xmm9, %xmm2
+vmovq %xmm2, %xmm9
+vmovss %xmm9, %xmm11, %xmm2
+vmovsd %xmm9, %xmm11, %xmm2
+pshufd $0x1b, foo(%rip), %xmm1
+vpshufd $0x1b, foo(%rip), %ymm9
+vshufps $0xe4, foo(%rip), %ymm10, %ymm11
+vinserti128 $1, foo(%rip), %ymm12, %ymm13
+vpalignr $4, foo(%rip), %ymm14, %ymm15
+vcmpps $1, foo(%rip), %ymm2, %ymm3
+pinsrd $2, foo(%rip), %xmm6
+vextracti128 $1, %ymm14, (%r13)
+vpermd %ymm9, %ymm11, %ymm13
+vpslld $5, %ymm11, %ymm13

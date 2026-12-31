@@ -6,3 +6,4 @@ description = "Clean-room GNU-as-compatible assembler subset for gpucc (AArch64 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+gpucc-ehframe = { path = "../gpucc-ehframe" }
