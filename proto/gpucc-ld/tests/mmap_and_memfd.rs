@@ -4,6 +4,8 @@
 #![deny(unsafe_code)]
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::OwnedFd;
@@ -110,6 +112,9 @@ fn test_sealed_memfd_kernel_eperm_and_regular_fd_rejection() {
 #[cfg(target_arch = "aarch64")]
 #[test]
 fn test_live_aarch64_zero_copy_mmap_and_sealed_memfd_bit_identical_execution() {
+    if !common::require_host_tools("test_live_aarch64_zero_copy_mmap_and_sealed_memfd_bit_identical_execution", &["gcc", "ar"]) {
+        return;
+    }
     let dir = test_dir("mmap_memfd_arm64_e2e");
 
     let compile_c = |src_path: &Path, obj_path: &Path| {

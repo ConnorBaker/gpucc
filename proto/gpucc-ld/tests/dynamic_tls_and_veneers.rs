@@ -12,6 +12,8 @@
 //!    verified via `readelf -d -l -r --dyn-syms`.
 //! 6. Exhaustive `SymResolution` semilattice laws including `SharedDef`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -659,6 +661,9 @@ fn test_x86_64_shared_lib_and_dynamic_plt_got_tls_readelf_verified() {
     assert_eq!(stats.plt_entries, 1);
     assert_eq!(stats.needed_shared_libraries, 1);
 
+    if !common::require_host_tools("test_x86_64_shared_lib_and_dynamic_plt_got_tls_readelf_verified", &["readelf"]) {
+        return;
+    }
     // Verify BOTH `libx86foo.so` and `x86app_pie` via system `readelf -d -l -r --dyn-syms -W`!
     let re_so = Command::new("readelf")
         .args(["-d", "-l", "-r", "--dyn-syms", "-W"])
@@ -762,6 +767,9 @@ mod aarch64_live {
     /// `.init_array`/`.fini_array` + BOTH `-pie` (`ET_DYN`) and `ET_EXEC` dynamic executables on ARM64!
     #[test]
     fn test_live_aarch64_shared_lib_dlopen_gnu_script_and_dynamic_exec() {
+        if !crate::common::require_host_tools("test_live_aarch64_shared_lib_dlopen_gnu_script_and_dynamic_exec", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_live_shared_and_exec");
         let cli_bin = env!("CARGO_BIN_EXE_gpucc-ld");
 
@@ -1066,6 +1074,9 @@ int main(void) {{
     /// (`TLSIE` -> `R_AARCH64_TLS_TPREL64` across a `-shared` DSO!), AND `pthread_create` isolation!
     #[test]
     fn test_live_aarch64_tls_local_exec_initial_exec_and_pthreads() {
+        if !crate::common::require_host_tools("test_live_aarch64_tls_local_exec_initial_exec_and_pthreads", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_live_tls");
         let cli_bin = env!("CARGO_BIN_EXE_gpucc-ld");
         let libc_so = gcc_print_file("libc.so");
@@ -1241,6 +1252,9 @@ int main(void) {
     /// executable padding gap, testing BOTH forward `BL` `CALL26` and backward `B` `JUMP26` veneers!).
     #[test]
     fn test_live_aarch64_veneers_4kb_threshold_across_8kb_gap() {
+        if !crate::common::require_host_tools("test_live_aarch64_veneers_4kb_threshold_across_8kb_gap", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_live_veneers_8kb");
 
         // TU 1 (`early.o`, placed BEFORE the 8 KiB `.text.pad` gap):
@@ -1353,6 +1367,9 @@ far_callee:
     /// custom `--sysroot` GNU `ld` `INPUT(...)` / `GROUP(... AS_NEEDED(...))` script live on ARM64!
     #[test]
     fn test_live_aarch64_full_gcc_crt_libgcc_script_and_soname_basename_fallback() {
+        if !crate::common::require_host_tools("test_live_aarch64_full_gcc_crt_libgcc_script_and_soname_basename_fallback", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_full_crt_and_scripts");
         let cli_bin = env!("CARGO_BIN_EXE_gpucc-ld");
 

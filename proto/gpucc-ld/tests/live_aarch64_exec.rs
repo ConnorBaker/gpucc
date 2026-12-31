@@ -8,6 +8,8 @@
 
 #![cfg(target_arch = "aarch64")]
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -117,6 +119,9 @@ fn inspect_emitted_elf(bytes: &[u8]) -> (HashMap<String, u64>, Option<u32>, Vec<
 
 #[test]
 fn test_live_aarch64_multi_tu_archive_gc_icf_execution() {
+    if !common::require_host_tools("test_live_aarch64_multi_tu_archive_gc_icf_execution", &["gcc", "ar"]) {
+        return;
+    }
     let dir = test_dir("live_arm64_e2e");
 
     // TU 1: Freestanding Linux ARM64 `_start` (exit #93) & `sys_write` (write #64)
@@ -397,6 +402,9 @@ int archive_never_extracted_fn(void) {
 /// AND test duplicate-symbol CLI non-zero failure!
 #[test]
 fn test_gpucc_emit_archive_without_symtab_and_duplicate_symbol_error() {
+    if !common::require_host_tools("test_gpucc_emit_archive_without_symtab_and_duplicate_symbol_error", &["gcc"]) {
+        return;
+    }
     let dir = test_dir("gpucc_emit_archive_compat");
 
     let c_main = dir.join("main.c");

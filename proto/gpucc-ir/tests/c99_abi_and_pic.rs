@@ -257,6 +257,9 @@ int main(void) {
     let exe_path = dir.join("run_f64");
     fs::write(&drv_path, driver).unwrap();
 
+    if !require_host_tools("aarch64_live_f64_double_and_narrow_unsigned_scalars", &["gcc"]) {
+        return;
+    }
     let gcc = Command::new("gcc")
         .args([
             drv_path.to_str().unwrap(),
@@ -377,6 +380,9 @@ fn aarch64_live_typedef_enum_union_punning_and_arrays_globals() {
     let obj_path = dir.join("agg.o");
     fs::write(&obj_path, &arm_o).unwrap();
 
+    if !require_host_tools("aarch64_live_typedef_enum_union_punning_and_arrays_globals", &["readelf", "gcc"]) {
+        return;
+    }
     // Verify `.data`, `.bss` (`NOBITS`), and `.rodata` sections exist in the ELF64 object!
     let readelf = Command::new("readelf")
         .args(["-S", "-s", obj_path.to_str().unwrap()])
@@ -592,6 +598,9 @@ int main(void) {
 }
 "#;
     let drv_path = dir.join("drv.c");
+    if !require_host_tools("aarch64_live_switch_dowhile_break_continue_ops_sizeof", &["gcc"]) {
+        return;
+    }
     let exe_path = dir.join("run_cf");
     fs::write(&drv_path, driver).unwrap();
 
@@ -769,6 +778,9 @@ int main(void) {
 }
 "#;
     let drv_path = dir.join("drv.c");
+    if !require_host_tools("aarch64_live_fn_ptrs_variadic_libc_snprintf_and_gcc_builtins", &["gcc"]) {
+        return;
+    }
     let exe_path = dir.join("run_builtins");
     fs::write(&drv_path, driver).unwrap();
 
@@ -852,6 +864,9 @@ fn aarch64_live_fpic_shared_library_dlopen_zero_textrel() {
         String::from_utf8_lossy(&cli_out.stderr)
     );
 
+    if !require_host_tools("aarch64_live_fpic_shared_library_dlopen_zero_textrel", &["readelf", "gcc"]) {
+        return;
+    }
     // 1. Verify GOT relocations (`R_AARCH64_ADR_GOT_PAGE` + `R_AARCH64_LD64_GOT_LO12_NC`) in `.o`!
     let reloc_rep = String::from_utf8_lossy(
         &Command::new("readelf")
@@ -1026,6 +1041,9 @@ fn x86_64_fpic_relocations_sections_and_c99_verification() {
         String::from_utf8_lossy(&cli.stderr)
     );
 
+    if !require_host_tools("x86_64_fpic_relocations_sections_and_c99_verification", &["readelf"]) {
+        return;
+    }
     let readelf = Command::new("readelf")
         .args(["-W", "-h", "-S", "-s", "-r", obj_path.to_str().unwrap()])
         .output()
@@ -1139,6 +1157,19 @@ fn tool_runs(tool: &str) -> bool {
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
+}
+
+/// `true` when every host tool in `tools` runs from `$PATH`. Otherwise prints a `[SKIP]` note
+/// naming the first missing tool so the caller returns instead of panicking (e.g. a pure-sandbox
+/// simulation whose `$PATH` holds only `cargo` and `rustc`).
+fn require_host_tools(test: &str, tools: &[&str]) -> bool {
+    match tools.iter().find(|t| !tool_runs(t)) {
+        Some(missing) => {
+            eprintln!("[SKIP] {test}: host tool `{missing}` is not runnable from $PATH (pure sandbox?)");
+            false
+        }
+        None => true,
+    }
 }
 
 /// An x86-64 cross C compiler plus a user-mode emulator able to run what it links.
@@ -1514,6 +1545,9 @@ int main(void) {
 
 #[test]
 fn redteam_trap1_ieee754_nan_compare_branch_fusion_and_mixed_stack_args() {
+    if !require_host_tools("redteam_trap1_ieee754_nan_compare_branch_fusion_and_mixed_stack_args", &["gcc"]) {
+        return;
+    }
     let out = differential_vs_gcc(
         "rt_trap1",
         REDTEAM_TRAP1_UNIT,
@@ -1857,6 +1891,9 @@ int main(void) {
 
 #[test]
 fn redteam_trap2_switch_dowhile_goto_and_null_statement_control_flow() {
+    if !require_host_tools("redteam_trap2_switch_dowhile_goto_and_null_statement_control_flow", &["gcc"]) {
+        return;
+    }
     differential_vs_gcc(
         "rt_trap2",
         REDTEAM_TRAP2_UNIT,
@@ -2419,6 +2456,9 @@ int main(void) {
 
 #[test]
 fn redteam_trap3_sizeof_promotions_literal_typing_and_pointer_strides() {
+    if !require_host_tools("redteam_trap3_sizeof_promotions_literal_typing_and_pointer_strides", &["gcc"]) {
+        return;
+    }
     let out = differential_vs_gcc(
         "rt_trap3",
         REDTEAM_TRAP3_UNIT,
@@ -2560,6 +2600,9 @@ int main(void) {
 
 #[test]
 fn redteam_trap4_variadic_promotions_and_function_pointer_arrays() {
+    if !require_host_tools("redteam_trap4_variadic_promotions_and_function_pointer_arrays", &["gcc"]) {
+        return;
+    }
     differential_vs_gcc(
         "rt_trap4",
         REDTEAM_TRAP4_UNIT,
@@ -2765,6 +2808,9 @@ int main(void) {
 
 #[test]
 fn redteam_f64_ieee_identities_constant_folding_and_int_conversions() {
+    if !require_host_tools("redteam_f64_ieee_identities_constant_folding_and_int_conversions", &["gcc"]) {
+        return;
+    }
     differential_vs_gcc(
         "rt_f64",
         REDTEAM_F64_UNIT,
@@ -2942,6 +2988,9 @@ fn redteam_trap4_fpic_shared_library_globals_data_relocs_zero_textrel() {
     let arm_o = emit_target_artifact_with_backend(&pipeline, TargetArch::AArch64, &pic, &backend).unwrap();
     let arm_obj = dir.join("unit.pic.o");
     fs::write(&arm_obj, &arm_o).unwrap();
+    if !require_host_tools("redteam_trap4_fpic_shared_library_globals_data_relocs_zero_textrel", &["readelf", "gcc"]) {
+        return;
+    }
     let relocs = stdout_of(&run_checked(Command::new("readelf").arg("-rW").arg(&arm_obj), "readelf -r"));
     for needle in ["R_AARCH64_ADR_GOT_PAGE", "R_AARCH64_LD64_GOT_LO12_NC", "R_AARCH64_ABS64"] {
         assert!(relocs.contains(needle), "missing {needle} in -fPIC object:\n{relocs}");

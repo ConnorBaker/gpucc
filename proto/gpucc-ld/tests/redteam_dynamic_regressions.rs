@@ -14,6 +14,8 @@
 //! - `[MEDIUM-2]` `PT_GNU_RELRO` ends on a max-page boundary (64 KiB AArch64, 4 KiB x86-64).
 //! - `[LOW-1]` `-z now` / `LinkerConfig::bind_now`: `DT_BIND_NOW`, `DF_BIND_NOW`, `DF_1_NOW`.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -637,6 +639,9 @@ fn test_critical1_x86_64_non_pic_dso_object_gets_copy_reloc_not_plt() {
     assert_eq!((text.vma as i64 + 6 + disp as i64) as u64, sym.value);
     assert_eq!(read_u32_le(out, text.foff + 9).unwrap() as u64, sym.value);
 
+    if !common::require_host_tools("test_critical1_x86_64_non_pic_dso_object_gets_copy_reloc_not_plt", &["readelf"]) {
+        return;
+    }
     // `readelf` agrees and reports no warnings about the dynamic tables.
     let dir = test_dir("x86_64_copy");
     let exe_path = dir.join("app_copy");
@@ -1319,6 +1324,9 @@ mod aarch64_live {
     /// slots that the DSOs themselves also use.
     #[test]
     fn test_live_critical1_non_pic_copy_reloc_reads_and_mutates_dso_global() {
+        if !crate::common::require_host_tools("test_live_critical1_non_pic_copy_reloc_reads_and_mutates_dso_global", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_copy_reloc");
         let dso_o = compile(
             &dir,
@@ -1481,6 +1489,9 @@ int main(void) {
     /// keep iterating until NO branch needs a new veneer (7 layout passes here).
     #[test]
     fn test_live_critical2_cascading_veneers_reach_fixed_point() {
+        if !crate::common::require_host_tools("test_live_critical2_cascading_veneers_reach_fixed_point", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_veneer_cascade");
         // `.text.callers` is 112 bytes: a 64-byte pad (so every `BL` is nearer the section END and
         // uses the post-section island), then `_start` with `bl t0` at +68 ... `bl t5` at +88.
@@ -1600,6 +1611,9 @@ t0: add w0, w0, #1
     /// BEFORE the section, the second only one placed AFTER it.
     #[test]
     fn test_live_medium1_monolithic_text_uses_pre_and_post_section_islands() {
+        if !crate::common::require_host_tools("test_live_medium1_monolithic_text_uses_pre_and_post_section_islands", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_veneer_monolithic");
         let mono_o = compile(
             &dir,
@@ -1737,6 +1751,9 @@ mid_call:
     /// compare equal to the `&ext_fn` the DSO computes through its own GOT.
     #[test]
     fn test_live_high1_non_pic_external_function_pointer_equality() {
+        if !crate::common::require_host_tools("test_live_high1_non_pic_external_function_pointer_equality", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_fn_pointer_equality");
         let dso_o = compile(
             &dir,
@@ -1843,6 +1860,9 @@ int main(void) {
     /// folded into the byte-identical `call_a` (whose PLT call names `impl_a`).
     #[test]
     fn test_live_high3_shared_icf_safe_preserves_symbol_interposition() {
+        if !crate::common::require_host_tools("test_live_high3_shared_icf_safe_preserves_symbol_interposition", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_shared_icf_interpose");
         let dso_o = compile(
             &dir,
@@ -1917,6 +1937,9 @@ int main(void) {
     /// though `.got.plt` is read-only by the time `main` runs).
     #[test]
     fn test_live_low1_medium2_z_now_pie_runs_with_got_plt_in_64k_aligned_relro() {
+        if !crate::common::require_host_tools("test_live_low1_medium2_z_now_pie_runs_with_got_plt_in_64k_aligned_relro", &["gcc", "readelf"]) {
+            return;
+        }
         let dir = test_dir("arm64_z_now");
         let main_o = compile(
             &dir,

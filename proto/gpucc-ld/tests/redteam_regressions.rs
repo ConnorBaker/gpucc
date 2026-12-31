@@ -8,6 +8,8 @@
 //! - `[MEDIUM-2]` `SHT_NOTE` preservation, `SHF_TLS` explicit `LinkError`, and non-`SHF_ALLOC` `.debug_*` relocation filtering
 //! - `[MEDIUM-3]` `.eh_frame` retention under `--gc-sections` when object has live executable code
 
+mod common;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -691,6 +693,9 @@ mod arm64_live_redteam {
     /// while true depth-70 twin `k_0` IS folded into `f_0` via 8-hop lookahead + full convergence!
     #[test]
     fn test_redteam_critical1_depth_70_icf_call_chain_live_arm64() {
+        if !crate::common::require_host_tools("test_redteam_critical1_depth_70_icf_call_chain_live_arm64", &["gcc"]) {
+            return;
+        }
         let dir = test_dir("redteam_crit1_depth70");
         let mut src = String::new();
         writeln!(src, "__attribute__((noinline)) int f_70(int x) {{ return x + 10; }}").unwrap();
@@ -1007,6 +1012,9 @@ __attribute__((noreturn)) void _start(void) {{
     /// still folding direct-call-only `call_only_a` and `call_only_b`; `--icf=all` folds all three!
     #[test]
     fn test_redteam_high1_icf_safe_vs_icf_all_live_arm64() {
+        if !crate::common::require_host_tools("test_redteam_high1_icf_safe_vs_icf_all_live_arm64", &["gcc"]) {
+            return;
+        }
         let dir = test_dir("redteam_high1_icf_modes");
         let c_src = dir.join("icf_modes.c");
         fs::write(

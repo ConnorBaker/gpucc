@@ -9,6 +9,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpucc_clang_bridge::{
@@ -78,6 +79,43 @@ fn find_gxx() -> PathBuf {
     fallback
 }
 
+/// `true` when the host C/C++ toolchain can really produce an executable: the `gcc` driver the
+/// bridge CLI links through runs from `$PATH`, and `g++` compiles, assembles and links a trivial
+/// program (it shells out to `as` / `ld`, which a pure-sandbox simulation with only `cargo` and
+/// `rustc` on `$PATH` lacks even when a bare `g++` binary is reachable by absolute path).
+/// Otherwise prints a `[SKIP]` note so the caller skips ONLY its external link + run step.
+fn host_link_toolchain_works(test: &str) -> bool {
+    static WORKS: OnceLock<bool> = OnceLock::new();
+    let works = *WORKS.get_or_init(|| {
+        let runs = |tool: &str| {
+            Command::new(tool)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let gxx = if runs("g++") {
+            PathBuf::from("g++")
+        } else if Path::new("/usr/bin/g++").is_file() {
+            PathBuf::from("/usr/bin/g++")
+        } else {
+            return false;
+        };
+        let dir = TempDir::new("host_toolchain_probe");
+        let src = dir.write("probe.cpp", "int main() { return 0; }\n");
+        runs("gcc")
+            && Command::new(gxx)
+                .arg(&src)
+                .arg("-o")
+                .arg(dir.path().join("probe"))
+                .output()
+                .is_ok_and(|o| o.status.success())
+    });
+    if !works {
+        eprintln!("[SKIP] {test}: no working host gcc/g++ toolchain (pure sandbox?) - skipped link + run");
+    }
+    works
+}
+
 fn host_target() -> TargetArch {
     if cfg!(target_arch = "aarch64") {
         TargetArch::AArch64
@@ -132,6 +170,9 @@ fn assert_success(what: &str, out: &Output) {
 
 /// Link `g++ -O2 <main_src> <objs...>` and run it; the program must exit 0.
 fn link_with_gxx_o2_and_run(dir: &TempDir, exe_name: &str, main_src: &Path, objs: &[PathBuf]) {
+    if !host_link_toolchain_works(exe_name) {
+        return;
+    }
     let exe = dir.path().join(exe_name);
     let mut link = Command::new(find_gxx());
     link.args(["-O2", "-std=c++20", "-I"])
@@ -1081,6 +1122,10 @@ int main(void) { int new = 42; return pick(&new) == 42 ? 0 : 1; }
         args.iter().any(|a| a == "-std=c++20") && !args.iter().any(|a| a == "-std=c99"),
         "C++ input with a C standard must fall back to -std=c++20: {args:?}"
     );
+
+    if !host_link_toolchain_works("redteam_09_c_sources_compile_as_gnu11_under_cxx_driver_names") {
+        return;
+    }
 
     // The driver, under every name the Nix wrapper installs it as.
     let bin_dir = dir.path().join("bin");
