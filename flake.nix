@@ -114,6 +114,32 @@
               mkdir -p $out/bin
               ln -s ${gpucc-proto}/bin/gpucc-vk $out/bin/gpucc-vk
             '';
+
+        gpucc-clang-bridge =
+          final.runCommand "gpucc-clang-bridge-${gpucc-proto.version}"
+            {
+              meta = gpucc-proto.meta // {
+                mainProgram = "gpucc-clang-bridge";
+              };
+            }
+            ''
+              mkdir -p $out/bin
+              ln -s ${gpucc-proto}/bin/gpucc-clang-bridge $out/bin/gpucc-clang-bridge
+            '';
+
+        gpucc-ng-cc = final.callPackage ./nix/gpucc-ng-cc.nix {
+          inherit gpucc-proto;
+        };
+
+        gpuccNgStdenv = final.callPackage ./nix/gpucc-ng-stdenv.nix {
+          inherit gpucc-proto gpucc-ng-cc;
+        };
+
+        gpucc-ng-stdenv = gpuccNgStdenv;
+
+        gpucc-graduation-suite = final.callPackage ./nix/graduation-suite.nix {
+          inherit gpucc-ng-stdenv;
+        };
       };
 
       packages = forAllSystems (
@@ -135,6 +161,10 @@
             gpucc-ir
             gpucc-ld
             gpucc-vk
+            gpucc-clang-bridge
+            gpucc-ng-cc
+            gpucc-ng-stdenv
+            gpucc-graduation-suite
             ;
           gpucc-cc-unwrapped = pkgs.gpucc-cc.passthru.unwrapped;
         }
@@ -149,6 +179,7 @@
           inherit (pkgs)
             gpucc-proto
             gpucc-test-pkg
+            gpucc-graduation-suite
             ;
         }
       );

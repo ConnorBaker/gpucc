@@ -12,6 +12,7 @@
   libxext,
   libdrm,
   libglvnd,
+  llvmPackages,
   doCheck ? true,
 }:
 
@@ -46,6 +47,7 @@ rustPlatform.buildRustPackage {
       ../proto/gpucc-ld
       ../proto/gpucc-vk
       ../proto/gpucc-ng
+      ../proto/gpucc-clang-bridge
     ]) (lib.fileset.maybeMissing ../proto/target);
   };
 
@@ -60,12 +62,22 @@ rustPlatform.buildRustPackage {
     vulkan-loader
     vulkan-validation-layers
     mesa
+    llvmPackages.clang
   ];
 
   preCheck = ''
     export HOME="$(mktemp -d)"
     export XDG_CACHE_HOME="$HOME/.cache"
     export GPUCC_PURE_SANDBOX=1
+    export GPUCC_CLANG_BIN="${llvmPackages.clang.cc}/bin/clang++"
+    _c_sys=""
+    for _f in "${llvmPackages.clang}/nix-support/cc-cflags" "${llvmPackages.clang}/nix-support/libc-cflags"; do
+      [ -f "$_f" ] && _c_sys="$_c_sys $(tr '\n' ' ' < "$_f")"
+    done
+    export GPUCC_CLANG_SYSTEM_ARGS="$_c_sys"
+    if [ -f "${llvmPackages.clang}/nix-support/libcxx-cxxflags" ]; then
+      export GPUCC_CLANG_CXX_SYSTEM_ARGS="$(tr '\n' ' ' < "${llvmPackages.clang}/nix-support/libcxx-cxxflags")"
+    fi
     export LD_LIBRARY_PATH="${lib.makeLibraryPath [ vulkan-loader mesa ]}:${vkSupportLibs}"
     export VK_LAYER_PATH="${vulkan-validation-layers}/share/vulkan/explicit_layer.d"
     lvp_icd="$(ls ${mesa}/share/vulkan/icd.d/lvp_icd.*.json | head -n1)"

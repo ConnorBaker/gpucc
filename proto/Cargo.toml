@@ -7,5 +7,5 @@ members = [
     "gpucc-driver",
     "gpucc-ng",
     "gpucc-preproc",
+    "gpucc-clang-bridge",
 ]
-
