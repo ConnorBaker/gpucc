@@ -151,6 +151,33 @@ impl SourceDialect {
         }
     }
 
+    /// Map a driver `-x <lang>` argument to a dialect (`None` for languages the bridge does not parse).
+    pub fn from_x_language(lang: &str) -> Option<Self> {
+        match lang {
+            "c" | "c-header" | "cpp-output" => Some(Self::C11),
+            "c++" | "c++-header" | "c++-cpp-output" => Some(Self::Cpp20),
+            "cuda" => Some(Self::CudaHost),
+            _ => None,
+        }
+    }
+
+    /// The `-std=` flag to hand Clang for this dialect.
+    ///
+    /// An explicit flag is honoured only if it names a standard of the *same language family*:
+    /// `-std=c++20` with `-x c` (and `-std=gnu11` with `-x c++`) is a hard Clang error, and a
+    /// driver invoked as `g++ -std=c++20 a.cpp probe.c` still has to parse `probe.c` as C.
+    pub fn std_flag(self, explicit: Option<&str>) -> String {
+        let default = if self.is_cpp_family() {
+            "-std=c++20"
+        } else {
+            "-std=gnu11"
+        };
+        match explicit {
+            Some(flag) if flag.contains("++") == self.is_cpp_family() => flag.to_string(),
+            _ => default.to_string(),
+        }
+    }
+
     pub fn is_cuda(self) -> bool {
         matches!(self, Self::CudaHost | Self::CudaDevice)
     }
@@ -177,6 +204,13 @@ pub struct ClangAstConfig {
     pub prefer_synthetic_cuda_prelude: bool,
     /// User `-I`, `-isystem`, `-D`, `-U`, `-include` forwarding arguments.
     pub extra_frontend_args: Vec<String>,
+    /// Explicit `-x <lang>` override. `None` picks the dialect from each file's extension.
+    pub forced_dialect: Option<SourceDialect>,
+    /// Deduplicate identical `STB_WEAK` definitions across the TUs of one batch (whole-program
+    /// link mode: every object of the batch is linked together, so one copy is enough). Must be
+    /// `false` when the objects are handed out individually (`-c`): each relocatable `.o` then
+    /// keeps its own copy of every inline function / template instantiation it uses.
+    pub cross_tu_weak_dedup: bool,
 }
 
 impl Default for ClangAstConfig {
@@ -189,6 +223,8 @@ impl Default for ClangAstConfig {
             cuda_path: None,
             prefer_synthetic_cuda_prelude: true,
             extra_frontend_args: Vec::new(),
+            forced_dialect: None,
+            cross_tu_weak_dedup: true,
         }
     }
 }
@@ -421,9 +457,9 @@ fn user_supplied_real_cuda_headers(cfg: &ClangAstConfig) -> bool {
     false
 }
 
-/// Build the exact unwrapped `clang++` command arguments for `-Xclang -ast-dump=json -fsyntax-only`.
-pub fn build_clang_ast_args(
-    source_path: &Path,
+/// Language, standard, target, CUDA and include-path arguments shared by every frontend
+/// invocation for one TU (AST dump and header-dependency scan alike).
+fn build_clang_frontend_base_args(
     dialect: SourceDialect,
     cfg: &ClangAstConfig,
 ) -> Result<Vec<String>, String> {
@@ -434,57 +470,41 @@ pub fn build_clang_ast_args(
         args.push(triple.clone());
     }
 
-    match dialect {
-        SourceDialect::C11 => {
-            args.push("-x".to_string());
-            args.push("c".to_string());
-            args.push(
-                cfg.std_flag
-                    .clone()
-                    .unwrap_or_else(|| "-std=gnu11".to_string()),
-            );
+    args.push("-x".to_string());
+    args.push(
+        match dialect {
+            SourceDialect::C11 => "c",
+            SourceDialect::Cpp20 => "c++",
+            SourceDialect::CudaHost | SourceDialect::CudaDevice => "cuda",
         }
-        SourceDialect::Cpp20 => {
-            args.push("-x".to_string());
-            args.push("c++".to_string());
-            args.push(
-                cfg.std_flag
-                    .clone()
-                    .unwrap_or_else(|| "-std=c++20".to_string()),
-            );
-        }
-        SourceDialect::CudaHost | SourceDialect::CudaDevice => {
-            args.push("-x".to_string());
-            args.push("cuda".to_string());
-            args.push(
-                cfg.std_flag
-                    .clone()
-                    .unwrap_or_else(|| "-std=c++20".to_string()),
-            );
-            let arch = if cfg.cuda_gpu_arch.is_empty() {
-                "sm_90"
-            } else {
-                cfg.cuda_gpu_arch.as_str()
-            };
-            args.push(format!("--cuda-gpu-arch={arch}"));
-            args.push("-Wno-unknown-cuda-version".to_string());
-            if dialect == SourceDialect::CudaDevice {
-                args.push("--cuda-device-only".to_string());
-            } else {
-                args.push("--cuda-host-only".to_string());
-            }
+        .to_string(),
+    );
+    args.push(dialect.std_flag(cfg.std_flag.as_deref()));
 
-            if user_supplied_real_cuda_headers(cfg) {
-                if let Some(cp) = &cfg.cuda_path {
-                    args.push(format!("--cuda-path={}", cp.display()));
-                }
-            } else {
-                let prelude = materialise_synthetic_cuda_prelude()?;
-                args.push("-nocudainc".to_string());
-                args.push("-nocudalib".to_string());
-                args.push("-include".to_string());
-                args.push(prelude.to_string_lossy().into_owned());
+    if dialect.is_cuda() {
+        let arch = if cfg.cuda_gpu_arch.is_empty() {
+            "sm_90"
+        } else {
+            cfg.cuda_gpu_arch.as_str()
+        };
+        args.push(format!("--cuda-gpu-arch={arch}"));
+        args.push("-Wno-unknown-cuda-version".to_string());
+        if dialect == SourceDialect::CudaDevice {
+            args.push("--cuda-device-only".to_string());
+        } else {
+            args.push("--cuda-host-only".to_string());
+        }
+
+        if user_supplied_real_cuda_headers(cfg) {
+            if let Some(cp) = &cfg.cuda_path {
+                args.push(format!("--cuda-path={}", cp.display()));
             }
+        } else {
+            let prelude = materialise_synthetic_cuda_prelude()?;
+            args.push("-nocudainc".to_string());
+            args.push("-nocudalib".to_string());
+            args.push("-include".to_string());
+            args.push(prelude.to_string_lossy().into_owned());
         }
     }
 
@@ -497,13 +517,108 @@ pub fn build_clang_ast_args(
 
     args.extend(discover_system_include_args(dialect.is_cpp_family()));
     args.extend(cfg.extra_frontend_args.iter().cloned());
+    Ok(args)
+}
 
+/// Build the exact unwrapped `clang++` command arguments for `-Xclang -ast-dump=json -fsyntax-only`.
+pub fn build_clang_ast_args(
+    source_path: &Path,
+    dialect: SourceDialect,
+    cfg: &ClangAstConfig,
+) -> Result<Vec<String>, String> {
+    let mut args = build_clang_frontend_base_args(dialect, cfg)?;
     args.push("-fsyntax-only".to_string());
     args.push("-Xclang".to_string());
     args.push("-ast-dump=json".to_string());
     args.push(source_path.to_string_lossy().into_owned());
-
     Ok(args)
+}
+
+/// Makefile target name used for the header-dependency scan (never written to a depfile).
+const DEP_SCAN_TARGET: &str = "gpucc_dep_scan_target";
+
+/// The headers `source_path` includes, transitively, in preprocessing order.
+///
+/// Runs the same frontend as the AST dump in dependency mode (`-M`, or `-MM` when
+/// `exclude_system` is set, which leaves out headers found through `-isystem` / `-idirafter` and
+/// the compiler's own resource directory - the `-MMD` vs `-MD` distinction). The primary source
+/// file and the bridge's synthetic CUDA prelude are not part of the result.
+pub fn collect_header_dependencies(
+    source_path: &Path,
+    dialect: SourceDialect,
+    cfg: &ClangAstConfig,
+    exclude_system: bool,
+) -> Result<Vec<String>, String> {
+    let clang_bin = discover_clang_binary(cfg.clang_bin.as_deref())?;
+    let mut args = build_clang_frontend_base_args(dialect, cfg)?;
+    args.push(if exclude_system { "-MM" } else { "-M" }.to_string());
+    args.push("-MT".to_string());
+    args.push(DEP_SCAN_TARGET.to_string());
+    args.push(source_path.to_string_lossy().into_owned());
+
+    let output = Command::new(&clang_bin).args(&args).output().map_err(|e| {
+        format!(
+            "failed executing Clang dependency scan `{}` on `{}`: {e}",
+            clang_bin.display(),
+            source_path.display()
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "Clang dependency scan `{}` failed on `{}` (exit {:?}):\n{}",
+            clang_bin.display(),
+            source_path.display(),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+
+    let primary = source_path.to_string_lossy();
+    Ok(
+        parse_make_rule_prerequisites(&String::from_utf8_lossy(&output.stdout))
+            .into_iter()
+            .filter(|dep| *dep != primary && !dep.contains("gpucc_synthetic_cuda_prelude.h"))
+            .collect(),
+    )
+}
+
+/// Prerequisites of the first rule in Clang's Makefile-format dependency output, unescaped
+/// (`\ ` -> space, `\#` -> `#`, `$$` -> `$`, backslash-newline continuations joined).
+fn parse_make_rule_prerequisites(text: &str) -> Vec<String> {
+    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+    let rule = joined.lines().next().unwrap_or("");
+    let body = match rule.find(": ") {
+        Some(colon) => &rule[colon + 1..],
+        None => match rule.strip_suffix(':') {
+            Some(_) => "",
+            None => rule,
+        },
+    };
+
+    let mut deps = Vec::new();
+    let mut cur = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if matches!(chars.peek(), Some(' ' | '#' | '\\')) => {
+                cur.push(chars.next().unwrap_or(' '));
+            }
+            '$' if chars.peek() == Some(&'$') => {
+                chars.next();
+                cur.push('$');
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    deps.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        deps.push(cur);
+    }
+    deps
 }
 
 /// Invoke unwrapped `clang++ -Xclang -ast-dump=json -fsyntax-only` on `source_path`

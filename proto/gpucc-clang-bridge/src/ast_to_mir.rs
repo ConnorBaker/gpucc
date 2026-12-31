@@ -32,7 +32,7 @@ use gpucc_ir::TargetArch;
 use crate::clang_invoke::{
     ClangAstConfig, SourceDialect, invoke_clang_ast_json, is_system_or_synthetic_header,
 };
-use crate::json_arena::{JsonArena, JsonNodeId};
+use crate::json_arena::{JsonArena, JsonNode, JsonNodeId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RecordId(pub u32);
@@ -44,6 +44,12 @@ pub enum ClangType {
     Bool,
     Int { bits: u8, signed: bool },
     Float32,
+    /// 64-bit `double`. `MirType` has no `F64`, so this exists for exact `sizeof` / record layout
+    /// only: any function whose code would compute with it is rejected before lowering
+    /// (`reject_unlowerable_wide_float_uses`).
+    Float64,
+    /// `long double` / `__float128` (16 bytes on LP64 Linux). Layout only, same as `Float64`.
+    LongDouble,
     Ptr(Box<ClangType>),
     Ref(Box<ClangType>),
     Array { elem: Box<ClangType>, len: u32 },
@@ -67,7 +73,8 @@ impl ClangType {
             } => MirType::U64,
             Self::Int { signed: true, .. } => MirType::I32,
             Self::Int { signed: false, .. } => MirType::U64,
-            Self::Float32 => MirType::F32,
+            // `Float64` / `LongDouble` never reach codegen (see `reject_unlowerable_wide_float_uses`).
+            Self::Float32 | Self::Float64 | Self::LongDouble => MirType::F32,
             Self::Ptr(_) | Self::Ref(_) | Self::Array { .. } | Self::Record(_) => MirType::Ptr,
         }
     }
@@ -89,6 +96,20 @@ impl ClangType {
         matches!(self, Self::Ref(_))
     }
 
+    /// `double` / `long double` (possibly behind a reference): not representable in `MirType`.
+    pub fn is_wide_float(&self) -> bool {
+        match self {
+            Self::Float64 | Self::LongDouble => true,
+            Self::Ref(inner) => matches!(**inner, Self::Float64 | Self::LongDouble),
+            _ => false,
+        }
+    }
+
+    /// `short` / `unsigned short` / `[u]int16_t`: held in an `I32` vreg, but 2 bytes in memory.
+    pub fn is_16bit_int(&self) -> bool {
+        matches!(self, Self::Int { bits: 16, .. })
+    }
+
     pub fn deref_inner(&self) -> ClangType {
         match self {
             Self::Ptr(inner) | Self::Ref(inner) | Self::Array { elem: inner, .. } => {
@@ -104,7 +125,8 @@ impl ClangType {
             Self::Bool | Self::Int { bits: 8, .. } => 1,
             Self::Int { bits: 16, .. } => 2,
             Self::Int { bits: 32, .. } | Self::Float32 => 4,
-            Self::Int { bits: 64, .. } | Self::Ptr(_) | Self::Ref(_) => 8,
+            Self::Int { bits: 64, .. } | Self::Float64 | Self::Ptr(_) | Self::Ref(_) => 8,
+            Self::LongDouble => 16,
             Self::Int { .. } => 4,
             Self::Array { elem, len } => elem.byte_size(records).saturating_mul(*len).max(1),
             Self::Record(rid) => records[rid.0 as usize].layout.total_size.max(1),
@@ -116,7 +138,8 @@ impl ClangType {
             Self::Void | Self::Bool | Self::Int { bits: 8, .. } => 1,
             Self::Int { bits: 16, .. } => 2,
             Self::Int { bits: 32, .. } | Self::Float32 => 4,
-            Self::Int { bits: 64, .. } | Self::Ptr(_) | Self::Ref(_) => 8,
+            Self::Int { bits: 64, .. } | Self::Float64 | Self::Ptr(_) | Self::Ref(_) => 8,
+            Self::LongDouble => 16,
             Self::Int { .. } => 4,
             Self::Array { elem, .. } => elem.byte_align(records).max(1),
             Self::Record(rid) => records[rid.0 as usize].layout.align.max(1),
@@ -209,11 +232,25 @@ struct TuAstIndex {
     records: Vec<RecordInfo>,
     record_by_decl_id: HashMap<String, RecordId>,
     record_by_type_name: HashMap<String, RecordId>,
+    typedefs: TypedefIndex,
     field_by_decl_id: HashMap<String, (RecordId, usize)>,
     const_vars_by_id: HashMap<String, ConstVal>,
     func_sigs_by_id: HashMap<String, FuncSig>,
     func_sigs_by_symbol: HashMap<String, FuncSig>,
     candidates: Vec<FuncCandidate>,
+}
+
+impl TuAstIndex {
+    fn type_env(&self) -> TypeEnv<'_> {
+        TypeEnv {
+            records: &self.record_by_type_name,
+            typedefs: Some(&self.typedefs),
+        }
+    }
+
+    fn parse_type(&self, qual_type: &str) -> ClangType {
+        parse_qual_type_env(qual_type, self.type_env(), 0)
+    }
 }
 
 #[derive(Clone)]
@@ -225,6 +262,11 @@ struct RawRecordDraft {
     is_lambda: bool,
 }
 
+/// `build_tu_ast_index` walk flag: inside an unnamed `namespace { ... }`.
+const SCOPE_ANON_NAMESPACE: u8 = 1;
+/// `build_tu_ast_index` walk flag: inside a record or function body (not namespace scope).
+const SCOPE_NESTED: u8 = 2;
+
 /// Parse & index a single TU's Clang JSON AST into a `TuAstIndex`.
 fn build_tu_ast_index(
     source_path: PathBuf,
@@ -235,22 +277,24 @@ fn build_tu_ast_index(
     let mut raw_records: Vec<RawRecordDraft> = Vec::new();
     let mut raw_rec_idx_by_id: HashMap<String, RecordId> = HashMap::new();
     let mut record_type_aliases: Vec<(String, String)> = Vec::new(); // (type_str, decl_id)
-    let mut raw_func_nodes: Vec<(JsonNodeId, Option<String>, bool, HashMap<String, String>)> =
-        Vec::new(); // (func_node, enclosing_rec_decl_id, from_sys, lambda_var_to_field_id)
+    // (func_node, enclosing_rec_decl_id, from_sys, lambda_var_to_field_id, in_anonymous_namespace)
+    let mut raw_func_nodes: Vec<(JsonNodeId, Option<String>, bool, HashMap<String, String>, bool)> =
+        Vec::new();
+    let mut typedefs = TypedefIndex::default();
     let mut constexpr_var_nodes: Vec<JsonNodeId> = Vec::new();
     let mut constexpr_func_bodies: HashMap<String, JsonNodeId> = HashMap::new();
 
     // Pass 1a: Explicit-stack walk over the entire AST to discover concrete records (including
     // `ClassTemplateSpecializationDecl` and `LambdaExpr` inner `CXXRecordDecl`), `RecordType`
     // canonical `qualType -> decl.id` bindings, `constexpr` globals, and concrete functions/methods!
-    // Stack frame: (node_id, namespace_prefix, enclosing_record_decl_id, inherited_is_system)
+    // Stack frame: (node_id, namespace_prefix, enclosing_record_decl_id, inherited_is_system, scope_flags)
     let mut last_seen_file = String::new();
-    let mut stack: Vec<(JsonNodeId, String, Option<String>, bool)> = Vec::new();
+    let mut stack: Vec<(JsonNodeId, String, Option<String>, bool, u8)> = Vec::new();
     for &child in arena.inner(root).iter().rev() {
-        stack.push((child, String::new(), None, false));
+        stack.push((child, String::new(), None, false, 0));
     }
 
-    while let Some((nid, ns_prefix, enc_rec_id, parent_sys)) = stack.pop() {
+    while let Some((nid, ns_prefix, enc_rec_id, parent_sys, scope_flags)) = stack.pop() {
         if arena.obj_is_empty(nid) {
             continue;
         }
@@ -292,13 +336,31 @@ fn build_tu_ast_index(
                 } else {
                     format!("{ns_prefix}::{name}")
                 };
+                // Unnamed `namespace { ... }`: everything inside has internal linkage.
+                let next_flags = if name.is_empty() {
+                    scope_flags | SCOPE_ANON_NAMESPACE
+                } else {
+                    scope_flags
+                };
                 for &ch in arena.inner(nid).iter().rev() {
-                    stack.push((ch, next_ns.clone(), None, is_sys));
+                    stack.push((ch, next_ns.clone(), None, is_sys, next_flags));
+                }
+            }
+            "TypedefDecl" | "TypeAliasDecl" => {
+                if let Some(name) = arena.obj_str(nid, "name")
+                    && let Some(underlying) = arena.canonical_qual_type(nid)
+                {
+                    typedefs.insert(
+                        &ns_prefix,
+                        name,
+                        underlying,
+                        scope_flags & SCOPE_NESTED != 0,
+                    );
                 }
             }
             "LinkageSpecDecl" | "ExportDecl" => {
                 for &ch in arena.inner(nid).iter().rev() {
-                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys));
+                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys, scope_flags));
                 }
             }
             "ClassTemplatePartialSpecializationDecl" => {
@@ -310,7 +372,7 @@ fn build_tu_ast_index(
                 // Only visit instantiated `ClassTemplateSpecializationDecl` children (skip the dependent pattern `CXXRecordDecl`).
                 for &ch in arena.inner(nid).iter().rev() {
                     if arena.kind(ch) == "ClassTemplateSpecializationDecl" {
-                        stack.push((ch, ns_prefix.clone(), None, is_sys));
+                        stack.push((ch, ns_prefix.clone(), None, is_sys, scope_flags));
                     }
                 }
             }
@@ -379,8 +441,16 @@ fn build_tu_ast_index(
                             | "FunctionTemplateDecl"
                             | "RecordDecl"
                             | "CXXRecordDecl"
+                            | "TypedefDecl"
+                            | "TypeAliasDecl"
                     ) {
-                        stack.push((ch, ns_prefix.clone(), Some(did.to_string()), is_sys));
+                        stack.push((
+                            ch,
+                            ns_prefix.clone(),
+                            Some(did.to_string()),
+                            is_sys,
+                            scope_flags | SCOPE_NESTED,
+                        ));
                     }
                 }
             }
@@ -393,7 +463,7 @@ fn build_tu_ast_index(
                     if matches!(ck, "FunctionDecl" | "CXXMethodDecl" | "CXXConstructorDecl")
                         && arena.obj_str(ch, "TemplateInstantiationPattern").is_some()
                     {
-                        stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys));
+                        stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys, scope_flags));
                     }
                 }
             }
@@ -411,11 +481,23 @@ fn build_tu_ast_index(
                 {
                     constexpr_func_bodies.insert(did.to_string(), nid);
                 }
-                raw_func_nodes.push((nid, enc_rec_id.clone(), is_sys, HashMap::new()));
+                raw_func_nodes.push((
+                    nid,
+                    enc_rec_id.clone(),
+                    is_sys,
+                    HashMap::new(),
+                    scope_flags & SCOPE_ANON_NAMESPACE != 0,
+                ));
 
                 // Scan inside function body for `LambdaExpr`s and nested `RecordType`s!
                 for &ch in arena.inner(nid).iter().rev() {
-                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys));
+                    stack.push((
+                        ch,
+                        ns_prefix.clone(),
+                        enc_rec_id.clone(),
+                        is_sys,
+                        scope_flags | SCOPE_NESTED,
+                    ));
                 }
             }
             "LambdaExpr" => {
@@ -473,12 +555,13 @@ fn build_tu_ast_index(
                                 Some(rec_did.to_string()),
                                 is_sys,
                                 var_to_field_id.clone(),
+                                scope_flags & SCOPE_ANON_NAMESPACE != 0,
                             ));
                         }
                     }
                 }
                 for &ch in inner.iter().skip(1).rev() {
-                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys));
+                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys, scope_flags));
                 }
             }
             "VarDecl" => {
@@ -492,12 +575,12 @@ fn build_tu_ast_index(
                     constexpr_var_nodes.push(nid);
                 }
                 for &ch in arena.inner(nid).iter().rev() {
-                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys));
+                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys, scope_flags));
                 }
             }
             _ => {
                 for &ch in arena.inner(nid).iter().rev() {
-                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys));
+                    stack.push((ch, ns_prefix.clone(), enc_rec_id.clone(), is_sys, scope_flags));
                 }
             }
         }
@@ -516,6 +599,15 @@ fn build_tu_ast_index(
         if let Some(&rid) = raw_rec_idx_by_id.get(&did) {
             record_by_type_name.insert(alias_key, rid);
         }
+    }
+
+    macro_rules! type_env {
+        () => {
+            TypeEnv {
+                records: &record_by_type_name,
+                typedefs: Some(&typedefs),
+            }
+        };
     }
 
     // Pass 1b: Resolve struct/class field types & compute exact `StructLayout` iteratively
@@ -550,7 +642,7 @@ fn build_tu_ast_index(
                     .canonical_qual_type(ch)
                     .or_else(|| arena.raw_qual_type(ch))
                     .unwrap_or("int");
-                let fty = parse_clang_qual_type(qt, &record_by_type_name);
+                let fty = parse_qual_type_env(qt, type_env!(), 0);
                 f_list.push((fid, fname, fty));
             }
         }
@@ -648,6 +740,12 @@ fn build_tu_ast_index(
                 0,
             )
         {
+            let cv = match cv {
+                ConstVal::Int(i) => {
+                    ConstVal::Int(wrap_const_int(i, const_node_type(&arena, vnode).as_ref()))
+                }
+                other => other,
+            };
             const_vars_by_id.insert(vid.to_string(), cv);
         }
     }
@@ -658,7 +756,7 @@ fn build_tu_ast_index(
     let mut all_def_candidates: Vec<FuncCandidate> = Vec::new();
     let mut seen_def_ids: HashSet<String> = HashSet::new();
 
-    for (fnode, enc_rec_did, is_sys, lambda_var_to_fid) in raw_func_nodes {
+    for (fnode, enc_rec_did, is_sys, lambda_var_to_fid, in_anon_ns) in raw_func_nodes {
         let fkind = arena.kind(fnode);
         let fid = arena.obj_str(fnode, "id").unwrap_or("").to_string();
         let raw_name = arena.obj_str(fnode, "name").unwrap_or("");
@@ -681,7 +779,7 @@ fn build_tu_ast_index(
         let ret_ty = if is_ctor {
             ClangType::Void
         } else {
-            extract_function_return_type(&arena, fnode, &record_by_type_name)
+            extract_function_return_type(&arena, fnode, type_env!())
         };
 
         let mut param_tys = Vec::new();
@@ -696,7 +794,7 @@ fn build_tu_ast_index(
                     .canonical_qual_type(ch)
                     .or_else(|| arena.raw_qual_type(ch))
                     .unwrap_or("int");
-                param_tys.push(parse_clang_qual_type(pqt, &record_by_type_name));
+                param_tys.push(parse_qual_type_env(pqt, type_env!(), 0));
             }
         }
 
@@ -738,7 +836,14 @@ fn build_tu_ast_index(
             SourceDialect::C11 | SourceDialect::Cpp20 => {}
         }
 
-        let linkage = classify_symbol_linkage(&arena, fnode, enclosing_record, &records, dialect);
+        let linkage = classify_symbol_linkage(
+            &arena,
+            fnode,
+            enclosing_record,
+            &records,
+            dialect,
+            in_anon_ns,
+        );
 
         let mut lambda_captures = HashMap::new();
         if let Some(rid) = enclosing_record
@@ -807,7 +912,7 @@ fn build_tu_ast_index(
         let (ref_ids, ref_syms) = collect_referenced_callees(
             &arena,
             all_def_candidates[c_idx].node_id,
-            &record_by_type_name,
+            type_env!(),
             &records,
         );
         for rid in ref_ids {
@@ -839,6 +944,7 @@ fn build_tu_ast_index(
         records,
         record_by_decl_id: raw_rec_idx_by_id,
         record_by_type_name,
+        typedefs,
         field_by_decl_id,
         const_vars_by_id,
         func_sigs_by_id,
@@ -892,8 +998,9 @@ pub fn lower_batch_to_per_tu_mir(
             .iter()
             .map(|sp| {
                 let path_cl = sp.clone();
-                let dialect =
-                    explicit_dialect.unwrap_or_else(|| SourceDialect::detect_for_path(&path_cl, false));
+                let dialect = explicit_dialect
+                    .or(cfg.forced_dialect)
+                    .unwrap_or_else(|| SourceDialect::detect_for_path(&path_cl, false));
                 s.spawn(move || {
                     let arena = invoke_clang_ast_json(&path_cl, dialect, cfg)?;
                     build_tu_ast_index(path_cl, dialect, arena)
@@ -911,7 +1018,10 @@ pub fn lower_batch_to_per_tu_mir(
         tu_count: indexed_tus.len(),
         ..BatchDeduplicationStats::default()
     };
-    let mut claimed_weak_symbols: HashSet<String> = HashSet::new();
+    // Keyed on `(mangled symbol, AST body fingerprint)`: only definitions Clang parsed to the same
+    // tree are collapsed. An ODR- or flag-divergent body under the same name stays in its own TU's
+    // object as `STB_WEAK`, exactly as it would with separately compiled `.o` files.
+    let mut claimed_weak_symbols: HashSet<(String, u64)> = HashSet::new();
     let mut dedup_sym_set: HashSet<String> = HashSet::new();
     let mut per_tu_active_candidates: Vec<Vec<FuncCandidate>> =
         Vec::with_capacity(indexed_tus.len());
@@ -920,10 +1030,21 @@ pub fn lower_batch_to_per_tu_mir(
         let mut kept = Vec::with_capacity(tu.candidates.len());
         // Deduplicate within the TU as well as across earlier TUs in the batch.
         let mut tu_local_strong: HashSet<String> = HashSet::new();
+        let mut tu_local_weak: HashSet<String> = HashSet::new();
         for cand in &tu.candidates {
             if cand.linkage == SymLinkage::Weak {
                 stats.total_weak_instances_seen += 1;
-                if claimed_weak_symbols.insert(cand.symbol_name.clone()) {
+                // One definition per symbol within a TU's object, always.
+                let first_in_tu = tu_local_weak.insert(cand.symbol_name.clone());
+                // Across TUs only in whole-program mode: with `cross_tu_weak_dedup` off (`-c`),
+                // every relocatable object keeps its own copy and stays self-contained.
+                let keep = first_in_tu
+                    && (!cfg.cross_tu_weak_dedup
+                        || claimed_weak_symbols.insert((
+                            cand.symbol_name.clone(),
+                            ast_body_fingerprint(&tu.arena, cand.node_id),
+                        )));
+                if keep {
                     stats.unique_weak_instances_compiled += 1;
                     kept.push(cand.clone());
                 } else {
@@ -1133,8 +1254,11 @@ fn lower_single_func_candidate(
     let ret_clang_ty = if cand.is_ctor {
         ClangType::Void
     } else {
-        extract_function_return_type(arena, fnode, &tu.record_by_type_name)
+        extract_function_return_type(arena, fnode, tu.type_env())
     };
+    reject_unlowerable_wide_float_uses(tu, cand, &ret_clang_ty)?;
+    let abi_context = format!("defining `{}`", cand.symbol_name);
+    check_by_value_record_abi(tu, &ret_clang_ty, true, &abi_context)?;
     let ret_mir_ty = abi_return_mir_type(&ret_clang_ty, &tu.records);
 
     let address_taken_ids = prescan_address_taken_locals(arena, fnode);
@@ -1160,6 +1284,9 @@ fn lower_single_func_candidate(
 
     let mut param_tys: Vec<MirType> = Vec::new();
     let mut param_struct_layouts: Vec<Option<(u32, u32)>> = Vec::new();
+    // Register-held 16-bit parameters: (vreg, signed). AAPCS64 leaves bits 16..31 of a `short`
+    // argument unspecified, so they are brought into register form once all `Param`s are read.
+    let mut narrow16_params: Vec<(u32, bool)> = Vec::new();
 
     // 1. Implicit `this` pointer parameter 0 for non-static C++ methods & constructors!
     if cand.is_instance_method {
@@ -1188,10 +1315,11 @@ fn lower_single_func_candidate(
             .canonical_qual_type(ch)
             .or_else(|| arena.raw_qual_type(ch))
             .unwrap_or("int");
-        let p_cty = parse_clang_qual_type(pqt, &tu.record_by_type_name);
+        let p_cty = tu.parse_type(pqt);
         let p_idx = param_tys.len();
 
         if let ClangType::Record(rid) = &p_cty {
+            check_by_value_record_abi(tu, &p_cty, false, &abi_context)?;
             let sz = tu.records[rid.0 as usize].layout.total_size.max(1);
             let al = tu.records[rid.0 as usize].layout.align.max(1);
             param_tys.push(MirType::Ptr);
@@ -1233,17 +1361,13 @@ fn lower_single_func_candidate(
                     let slot =
                         b.alloc_stack_slot(p_cty.byte_size(&tu.records), p_cty.byte_align(&tu.records));
                     let addr = b.emit_stack_addr(slot);
-                    b.emit(MirInst {
-                        op: MirOp::Store,
-                        ty: mty,
-                        aux: 0,
-                        dst: NO_VREG,
-                        src0: addr,
-                        src1: incoming,
-                    });
+                    b.emit_scalar_store(addr, &p_cty, incoming);
                     b.vars_by_id
                         .insert(pid, VarStorage::Slot { slot, ty: p_cty });
                 } else {
+                    if let ClangType::Int { bits: 16, signed } = &p_cty {
+                        narrow16_params.push((incoming, *signed));
+                    }
                     b.vars_by_id.insert(
                         pid,
                         VarStorage::VReg {
@@ -1254,6 +1378,17 @@ fn lower_single_func_candidate(
                 }
             }
         }
+    }
+    for (vreg, signed) in narrow16_params {
+        let normalized = b.emit_normalize_16(vreg, signed);
+        b.emit(MirInst {
+            op: MirOp::Copy,
+            ty: MirType::I32,
+            aux: 0,
+            dst: vreg,
+            src0: normalized,
+            src1: 0,
+        });
     }
 
     // 3. Lower `CXXCtorInitializer`s (for `CXXConstructorDecl`) before the `CompoundStmt` body!
@@ -1386,10 +1521,20 @@ impl<'a> AstFuncBuilder<'a> {
             .unwrap_or(false)
     }
 
-    fn emit(&mut self, inst: MirInst) {
-        if !self.is_cur_terminated() {
-            self.blocks_insts[self.cur_bb].push(inst);
+    fn emit(&mut self, mut inst: MirInst) {
+        if self.is_cur_terminated() {
+            return;
         }
+        // Every `I32` constant is kept in the one canonical form `mir.rs` itself produces when it
+        // folds 32-bit arithmetic: the 32-bit pattern sign-extended to `i64`. `0xFFFFFFFFU`
+        // arrives from Clang as `4294967295`; left like that, the optimizer's 64-bit constant
+        // comparisons would rank it *below* a folded `0U - 2U` (`-2`), and `(int32_t)0xFFFFFFFFU`
+        // would compare as positive.
+        if inst.op == MirOp::ConstInt && inst.ty == MirType::I32 {
+            let canonical = i64::from(inst.const_int_val() as i32);
+            inst = MirInst::const_int(inst.dst, MirType::I32, canonical);
+        }
+        self.blocks_insts[self.cur_bb].push(inst);
     }
 
     fn intern_callee(&mut self, sym: &str) -> u32 {
@@ -1419,7 +1564,7 @@ impl<'a> AstFuncBuilder<'a> {
             .canonical_qual_type(nid)
             .or_else(|| self.tu.arena.raw_qual_type(nid))
             .unwrap_or("int");
-        parse_clang_qual_type(qt, &self.tu.record_by_type_name)
+        self.tu.parse_type(qt)
     }
 
     fn offset_ptr(&mut self, base_ptr: u32, byte_offset: u32) -> u32 {
@@ -1624,6 +1769,35 @@ impl<'a> AstFuncBuilder<'a> {
             });
             return dst;
         }
+        if let ClangType::Int { bits: 16, signed } = dst_cty {
+            // A 16-bit integer lives in an `I32` vreg, zero-/sign-extended from bit 15.
+            if src_cty == dst_cty && src_mty == MirType::I32 {
+                return src;
+            }
+            let wide = if src_mty == MirType::I32 {
+                src
+            } else {
+                self.cast_scalar_vreg(
+                    src,
+                    src_cty,
+                    &ClangType::Int {
+                        bits: 32,
+                        signed: !src_cty.is_unsigned(),
+                    },
+                )
+            };
+            let already_in_range = match src_cty {
+                ClangType::Bool => true,
+                ClangType::Int { bits: 8, signed: false } => src_mty == MirType::I8,
+                ClangType::Int { bits: 8, signed: true } => src_mty == MirType::I8 && *signed,
+                _ => false,
+            };
+            return if already_in_range {
+                wide
+            } else {
+                self.emit_normalize_16(wide, *signed)
+            };
+        }
         if src_mty == dst_mty && src_mty != MirType::I8 {
             return src;
         }
@@ -1764,6 +1938,191 @@ impl<'a> AstFuncBuilder<'a> {
         dst
     }
 
+
+    fn emit_i32_binop(&mut self, op: MirOp, lhs: u32, rhs_const: i64) -> u32 {
+        let k = self.new_vreg(MirType::I32);
+        self.emit(MirInst::const_int(k, MirType::I32, rhs_const));
+        let dst = self.new_vreg(MirType::I32);
+        self.emit(MirInst {
+            op,
+            ty: MirType::I32,
+            aux: 0,
+            dst,
+            src0: lhs,
+            src1: k,
+        });
+        dst
+    }
+
+    /// Bring an `I32` vreg into the register form of a 16-bit C integer: zero-extended from bit 15
+    /// for `unsigned short`, sign-extended for `short`.
+    fn emit_normalize_16(&mut self, val: u32, signed: bool) -> u32 {
+        if signed {
+            let shifted = self.emit_i32_binop(MirOp::Shl, val, 16);
+            self.emit_i32_binop(MirOp::AShr, shifted, 16)
+        } else {
+            self.emit_i32_binop(MirOp::And, val, 0xFFFF)
+        }
+    }
+
+    /// 16-bit load as two byte loads. `MirType` has no 16-bit memory type, and a 4-byte `I32`
+    /// load would read the two bytes after the object as well.
+    fn emit_load_16(&mut self, ptr: u32, signed: bool) -> u32 {
+        let mut halves = [0u32; 2];
+        for (i, half) in halves.iter_mut().enumerate() {
+            let byte_ptr = self.offset_ptr(ptr, i as u32);
+            let raw = self.new_vreg(MirType::I8);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: MirType::I8,
+                aux: 0,
+                dst: raw,
+                src0: byte_ptr,
+                src1: 0,
+            });
+            *half = self.emit_i32_binop(MirOp::And, raw, 0xFF);
+        }
+        let hi_shifted = self.emit_i32_binop(MirOp::Shl, halves[1], 8);
+        let combined = self.new_vreg(MirType::I32);
+        self.emit(MirInst {
+            op: MirOp::Or,
+            ty: MirType::I32,
+            aux: 0,
+            dst: combined,
+            src0: halves[0],
+            src1: hi_shifted,
+        });
+        if signed {
+            self.emit_normalize_16(combined, true)
+        } else {
+            combined
+        }
+    }
+
+    /// Store a scalar of C type `cty` (already converted to it) at `addr`. 16-bit integers are
+    /// written as two byte stores: a 4-byte `I32` store would clobber the next two bytes, i.e.
+    /// the neighbouring `uint16_t` array element or struct field.
+    fn emit_scalar_store(&mut self, addr: u32, cty: &ClangType, val: u32) {
+        if cty.is_16bit_int() {
+            let lo = self.emit_i32_binop(MirOp::And, val, 0xFF);
+            let hi_bits = self.emit_i32_binop(MirOp::LShr, val, 8);
+            let hi = self.emit_i32_binop(MirOp::And, hi_bits, 0xFF);
+            for (i, half) in [lo, hi].into_iter().enumerate() {
+                let byte = self.new_vreg(MirType::I8);
+                self.emit(MirInst {
+                    op: MirOp::Copy,
+                    ty: MirType::I8,
+                    aux: 0,
+                    dst: byte,
+                    src0: half,
+                    src1: 0,
+                });
+                let byte_ptr = self.offset_ptr(addr, i as u32);
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::I8,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: byte_ptr,
+                    src1: byte,
+                });
+            }
+            return;
+        }
+        self.emit(MirInst {
+            op: MirOp::Store,
+            ty: cty.to_mir_type(),
+            aux: 0,
+            dst: NO_VREG,
+            src0: addr,
+            src1: val,
+        });
+    }
+
+    /// Write `bytes` verbatim at `dst_ptr` (8 bytes at a time, then byte by byte: never past the end).
+    fn emit_store_bytes(&mut self, dst_ptr: u32, bytes: &[u8]) {
+        let mut off = 0usize;
+        while off + 8 <= bytes.len() {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&bytes[off..off + 8]);
+            let k = self.new_vreg(MirType::I64);
+            self.emit(MirInst::const_int(k, MirType::I64, i64::from_le_bytes(word)));
+            let p = self.offset_ptr(dst_ptr, off as u32);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::I64,
+                aux: 0,
+                dst: NO_VREG,
+                src0: p,
+                src1: k,
+            });
+            off += 8;
+        }
+        while off < bytes.len() {
+            let k = self.new_vreg(MirType::I8);
+            self.emit(MirInst::const_int(k, MirType::I8, i64::from(bytes[off] as i8)));
+            let p = self.offset_ptr(dst_ptr, off as u32);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::I8,
+                aux: 0,
+                dst: NO_VREG,
+                src0: p,
+                src1: k,
+            });
+            off += 1;
+        }
+    }
+
+    /// Lower a narrow string literal to a pointer to its exact bytes plus the terminating NUL.
+    ///
+    /// Valid UTF-8 without an interior NUL goes to `MirModule::rodata_strings`
+    /// (`.rodata.str1.1`, `SHF_MERGE | SHF_STRINGS`). Anything else cannot: `rodata_strings` holds
+    /// `String`s, and a linker is free to split and re-merge a `SHF_STRINGS` section at every NUL,
+    /// so `"ab\0cd"` would not stay contiguous. Those literals are written out into a stack slot of
+    /// the current frame instead - exact bytes, but frame lifetime (see `lower_return_stmt`).
+    fn lower_string_literal(&mut self, expr: JsonNodeId) -> Result<u32, String> {
+        let raw_tok = self.tu.arena.obj_str(expr, "value").unwrap_or("\"\"");
+        let bytes = decode_clang_string_literal_token(raw_tok)?;
+        match rodata_representable_string(bytes) {
+            Ok(text) => {
+                let sidx = self.intern_rodata_string(&text);
+                let dst = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::GlobalAddr,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst,
+                    src0: sidx,
+                    src1: 0,
+                });
+                Ok(dst)
+            }
+            Err(mut bytes) => {
+                bytes.push(0);
+                let slot = self.alloc_stack_slot(bytes.len() as u32, 1);
+                let addr = self.emit_stack_addr(slot);
+                self.emit_store_bytes(addr, &bytes);
+                Ok(addr)
+            }
+        }
+    }
+
+    /// `ParenExpr` / cast wrappers peeled down to a `StringLiteral`, if that is what `expr` is.
+    fn peel_to_string_literal(&self, expr: JsonNodeId) -> Option<JsonNodeId> {
+        let arena = &self.tu.arena;
+        let mut cur = expr;
+        loop {
+            match arena.kind(cur) {
+                "StringLiteral" => return Some(cur),
+                "ParenExpr" | "ImplicitCastExpr" | "CStyleCastExpr" | "CXXStaticCastExpr"
+                | "CXXConstCastExpr" | "CXXReinterpretCastExpr" | "ExprWithCleanups"
+                | "ConstantExpr" => cur = *arena.inner(cur).last()?,
+                _ => return None,
+            }
+        }
+    }
+
     fn lower_ctor_initializer(&mut self, this_ptr: u32, init_node: JsonNodeId) -> Result<(), String> {
         let arena = &self.tu.arena;
         let inner = arena.inner(init_node);
@@ -1780,7 +2139,7 @@ impl<'a> AstFuncBuilder<'a> {
         } else if let Some(base_init) = arena.obj_get(init_node, "baseInit")
             && let Some(bqt) = arena.obj_str(base_init, "qualType")
         {
-            let b_ty = parse_clang_qual_type(bqt, &self.tu.record_by_type_name);
+            let b_ty = self.tu.parse_type(bqt);
             self.store_init_into_address(this_ptr, &b_ty, init_expr)?;
         }
         Ok(())
@@ -1815,6 +2174,24 @@ impl<'a> AstFuncBuilder<'a> {
                 let al = dst_ty.byte_align(&self.tu.records);
                 self.emit_zero_fill(dst_ptr, total_sz, al);
                 let unwrapped = unwrap_transparent_expr(&self.tu.arena, init_expr);
+                // `char buf[N] = "...";` (optionally braced): copy the literal's exact bytes,
+                // embedded NULs included. The zero-fill above supplies the terminator / padding.
+                if matches!(**elem, ClangType::Int { bits: 8, .. }) {
+                    let arena = &self.tu.arena;
+                    let direct = match arena.inner(unwrapped) {
+                        [only] if arena.kind(unwrapped) == "InitListExpr" => {
+                            unwrap_transparent_expr(arena, *only)
+                        }
+                        _ => unwrapped,
+                    };
+                    if arena.kind(direct) == "StringLiteral" {
+                        let raw_tok = arena.obj_str(direct, "value").unwrap_or("\"\"");
+                        let bytes = decode_clang_string_literal_token(raw_tok)?;
+                        let n = bytes.len().min(*len as usize);
+                        self.emit_store_bytes(dst_ptr, &bytes[..n]);
+                        return Ok(());
+                    }
+                }
                 if self.tu.arena.kind(unwrapped) == "InitListExpr" {
                     let elem_sz = elem.byte_size(&self.tu.records);
                     for (i, &e_node) in self.tu.arena.inner(unwrapped).iter().take(*len as usize).enumerate() {
@@ -1827,14 +2204,7 @@ impl<'a> AstFuncBuilder<'a> {
                 let raw = self.lower_rvalue(init_expr, None)?;
                 let expr_ty = self.expr_clang_type(init_expr);
                 let casted = self.cast_scalar_vreg(raw, &expr_ty, dst_ty);
-                self.emit(MirInst {
-                    op: MirOp::Store,
-                    ty: dst_ty.to_mir_type(),
-                    aux: 0,
-                    dst: NO_VREG,
-                    src0: dst_ptr,
-                    src1: casted,
-                });
+                self.emit_scalar_store(dst_ptr, dst_ty, casted);
             }
         }
         Ok(())
@@ -1958,7 +2328,7 @@ impl<'a> AstFuncBuilder<'a> {
             .canonical_qual_type(vnode)
             .or_else(|| arena.raw_qual_type(vnode))
             .unwrap_or("int");
-        let v_ty = parse_clang_qual_type(qt, &self.tu.record_by_type_name);
+        let v_ty = self.tu.parse_type(qt);
         let init_opt = arena
             .inner(vnode)
             .iter()
@@ -2546,6 +2916,20 @@ impl<'a> AstFuncBuilder<'a> {
             return Ok(());
         }
 
+        if matches!(self.ret_clang_ty, ClangType::Ptr(_))
+            && let Some(lit) = self.peel_to_string_literal(expr)
+        {
+            let raw_tok = self.tu.arena.obj_str(lit, "value").unwrap_or("\"\"");
+            if rodata_representable_string(decode_clang_string_literal_token(raw_tok)?).is_err() {
+                return Err(format!(
+                    "`{}` returns a pointer to a string literal with an embedded NUL or non-UTF-8 bytes; \
+                     such literals are materialized in the stack frame (`MirModule` has no \
+                     non-`SHF_STRINGS` read-only data), so the returned pointer would dangle",
+                    self.cand.symbol_name
+                ));
+            }
+        }
+
         let raw = self.lower_rvalue(expr, None)?;
         let ety = self.expr_clang_type(expr);
         let ret_ty = self.ret_clang_ty.clone();
@@ -2595,14 +2979,7 @@ impl<'a> AstFuncBuilder<'a> {
                 let val = self.lower_rvalue(sub, None)?;
                 let sub_ty = self.expr_clang_type(sub);
                 let casted = self.cast_scalar_vreg(val, &sub_ty, &cty);
-                self.emit(MirInst {
-                    op: MirOp::Store,
-                    ty: cty.to_mir_type(),
-                    aux: 0,
-                    dst: NO_VREG,
-                    src0: addr,
-                    src1: casted,
-                });
+                self.emit_scalar_store(addr, &cty, casted);
                 Ok(addr)
             }
             "ImplicitCastExpr"
@@ -2930,21 +3307,7 @@ impl<'a> AstFuncBuilder<'a> {
                 self.emit(MirInst::const_int(dst, MirType::Ptr, 0));
                 Ok(dst)
             }
-            "StringLiteral" => {
-                let raw_tok = arena.obj_str(expr, "value").unwrap_or("\"\"");
-                let unescaped = decode_clang_string_literal_token(raw_tok);
-                let sidx = self.intern_rodata_string(&unescaped);
-                let dst = self.new_vreg(MirType::Ptr);
-                self.emit(MirInst {
-                    op: MirOp::GlobalAddr,
-                    ty: MirType::Ptr,
-                    aux: 0,
-                    dst,
-                    src0: sidx,
-                    src1: 0,
-                });
-                Ok(dst)
-            }
+            "StringLiteral" => self.lower_string_literal(expr),
             "UnaryExprOrTypeTraitExpr" => {
                 let trait_name = arena.obj_str(expr, "name").unwrap_or("sizeof");
                 let target_ty = if let Some(arg_ty_obj) = arena.obj_get(expr, "argType") {
@@ -2952,7 +3315,7 @@ impl<'a> AstFuncBuilder<'a> {
                         .obj_str(arg_ty_obj, "desugaredQualType")
                         .or_else(|| arena.obj_str(arg_ty_obj, "qualType"))
                         .unwrap_or("char");
-                    parse_clang_qual_type(qt, &self.tu.record_by_type_name)
+                    self.tu.parse_type(qt)
                 } else if let Some(&sub) = arena.inner(expr).first() {
                     self.expr_clang_type(sub)
                 } else {
@@ -3117,6 +3480,9 @@ impl<'a> AstFuncBuilder<'a> {
     }
 
     fn emit_scalar_load(&mut self, ptr: u32, cty: &ClangType) -> Result<u32, String> {
+        if let ClangType::Int { bits: 16, signed } = cty {
+            return Ok(self.emit_load_16(ptr, *signed));
+        }
         let mty = cty.to_mir_type();
         let raw = self.new_vreg(mty);
         self.emit(MirInst {
@@ -3257,6 +3623,13 @@ impl<'a> AstFuncBuilder<'a> {
                 }
                 // Check CUDA `threadIdx.x` wrapped directly in `LValueToRValue`!
                 let sub_u = unwrap_transparent_expr(arena, sub);
+                // C++ `return ++x;`, `*(++p)`, `return (a += 2);`, `y = (a = b);`: the operand of
+                // this load is an lvalue-yielding operator. Its lowering already produces the
+                // stored value, so there is nothing to take the address of and re-load - which
+                // also keeps a register-held `x` in its register.
+                if is_value_yielding_lvalue_op(arena, sub_u) {
+                    return self.lower_rvalue(sub_u, None);
+                }
                 if arena.kind(sub_u) == "MemberExpr"
                     && let Some(sreg_code) = try_match_cuda_builtin_member(arena, sub_u)
                 {
@@ -3436,7 +3809,7 @@ impl<'a> AstFuncBuilder<'a> {
         let cty = self.expr_clang_type(sub);
         let mty = cty.to_mir_type();
 
-        let direct_vreg = self.try_direct_scalar_vreg(sub);
+        let direct_vreg = self.lower_lvalue_to_direct_vreg(sub)?;
         let (old_val, addr_opt) = if let Some(vreg) = direct_vreg {
             let saved = self.new_vreg(mty);
             self.emit(MirInst {
@@ -3522,17 +3895,43 @@ impl<'a> AstFuncBuilder<'a> {
                 src1: 0,
             });
         } else if let Some(addr) = addr_opt {
-            self.emit(MirInst {
-                op: MirOp::Store,
-                ty: mty,
-                aux: 0,
-                dst: NO_VREG,
-                src0: addr,
-                src1: new_val,
-            });
+            self.emit_scalar_store(addr, &cty, new_val);
         }
 
         Ok(if is_postfix { old_val } else { new_val })
+    }
+
+    /// The register of the scalar local that `expr` ultimately designates, looking through the
+    /// C++ lvalue-yielding operators: `++x`, `x = e`, `x += e`, `(e, x)`.
+    fn lvalue_root_vreg(&self, expr: JsonNodeId) -> Option<u32> {
+        let arena = &self.tu.arena;
+        let mut cur = unwrap_transparent_expr(arena, expr);
+        for _ in 0..64 {
+            let next = match arena.kind(cur) {
+                "DeclRefExpr" => return self.try_direct_scalar_vreg(cur),
+                "BinaryOperator" if arena.obj_str(cur, "opcode") == Some(",") => {
+                    *arena.inner(cur).get(1)?
+                }
+                _ if is_value_yielding_lvalue_op(arena, cur) => *arena.inner(cur).first()?,
+                _ => return None,
+            };
+            cur = unwrap_transparent_expr(arena, next);
+        }
+        None
+    }
+
+    /// `try_direct_scalar_vreg` for an assignment / increment target that may itself be an
+    /// lvalue-yielding operator (`++(++x)`, `(a = b) += 1`): the nested operator is performed
+    /// first, then the register it wrote is the target.
+    fn lower_lvalue_to_direct_vreg(&mut self, expr: JsonNodeId) -> Result<Option<u32>, String> {
+        let Some(vreg) = self.lvalue_root_vreg(expr) else {
+            return Ok(None);
+        };
+        let unwrapped = unwrap_transparent_expr(&self.tu.arena, expr);
+        if self.tu.arena.kind(unwrapped) != "DeclRefExpr" {
+            let _ = self.lower_rvalue(unwrapped, None)?;
+        }
+        Ok(Some(vreg))
     }
 
     fn try_direct_scalar_vreg(&self, expr: JsonNodeId) -> Option<u32> {
@@ -3624,7 +4023,7 @@ impl<'a> AstFuncBuilder<'a> {
             let r_raw = self.lower_rvalue(rhs, None)?;
             let rhs_ty = self.expr_clang_type(rhs);
             let r_val = self.cast_scalar_vreg(r_raw, &rhs_ty, &lhs_ty);
-            if let Some(vreg) = self.try_direct_scalar_vreg(lhs) {
+            if let Some(vreg) = self.lower_lvalue_to_direct_vreg(lhs)? {
                 self.emit(MirInst {
                     op: MirOp::Copy,
                     ty: lhs_ty.to_mir_type(),
@@ -3635,14 +4034,7 @@ impl<'a> AstFuncBuilder<'a> {
                 });
             } else {
                 let addr = self.lower_lvalue(lhs)?;
-                self.emit(MirInst {
-                    op: MirOp::Store,
-                    ty: lhs_ty.to_mir_type(),
-                    aux: 0,
-                    dst: NO_VREG,
-                    src0: addr,
-                    src1: r_val,
-                });
+                self.emit_scalar_store(addr, &lhs_ty, r_val);
             }
             return Ok(r_val);
         }
@@ -3924,10 +4316,10 @@ impl<'a> AstFuncBuilder<'a> {
                     .obj_str(o, "desugaredQualType")
                     .or_else(|| arena.obj_str(o, "qualType"))
             })
-            .map(|q| parse_clang_qual_type(q, &self.tu.record_by_type_name))
+            .map(|q| self.tu.parse_type(q))
             .unwrap_or_else(|| lhs_ty.clone());
 
-        let direct_vreg = self.try_direct_scalar_vreg(lhs);
+        let direct_vreg = self.lower_lvalue_to_direct_vreg(lhs)?;
         let (old_val, addr_opt) = if let Some(vreg) = direct_vreg {
             (vreg, None)
         } else {
@@ -3961,14 +4353,7 @@ impl<'a> AstFuncBuilder<'a> {
                 src1: 0,
             });
         } else if let Some(addr) = addr_opt {
-            self.emit(MirInst {
-                op: MirOp::Store,
-                ty: mty,
-                aux: 0,
-                dst: NO_VREG,
-                src0: addr,
-                src1: new_val,
-            });
+            self.emit_scalar_store(addr, &lhs_ty, new_val);
         }
         Ok(new_val)
     }
@@ -4310,6 +4695,21 @@ impl<'a> AstFuncBuilder<'a> {
         ret_cty: &ClangType,
         dst_slot_hint: Option<u32>,
     ) -> Result<u32, String> {
+        // A by-value struct result wider than one register comes back through a caller-provided
+        // buffer (AAPCS64 `x8`, SysV hidden first argument) and an HFA in `v0`-`v3`; neither is
+        // lowered. Lowering the call anyway would read an indeterminate `x0` as the result.
+        let abi_context = format!("calling `{callee_sym}` from `{}`", self.cand.symbol_name);
+        if ret_cty.is_wide_float()
+            || sig_opt.is_some_and(|s| s.param_tys.iter().any(ClangType::is_wide_float))
+        {
+            return Err(format!(
+                "{WIDE_FLOAT_UNSUPPORTED}: {abi_context} has a `double` / `long double` parameter or result"
+            ));
+        }
+        if !ret_cty.is_reference() {
+            check_by_value_record_abi(self.tu, ret_cty, true, &abi_context)?;
+        }
+
         let mut staged_vregs: Vec<(u32, MirType)> = Vec::with_capacity(arg_nodes.len() + 2);
         let param_offset = if let Some(tp) = this_arg {
             staged_vregs.push((tp, MirType::Ptr));
@@ -4334,6 +4734,7 @@ impl<'a> AstFuncBuilder<'a> {
                 .clone()
                 .unwrap_or_else(|| self.expr_clang_type(arg_node));
             if let ClangType::Record(rid) = arg_cty {
+                check_by_value_record_abi(self.tu, &arg_cty, false, &abi_context)?;
                 let sz = self.tu.records[rid.0 as usize].layout.total_size.max(1);
                 let al = self.tu.records[rid.0 as usize].layout.align.max(1);
                 if sz <= 16 {
@@ -4443,6 +4844,12 @@ impl<'a> AstFuncBuilder<'a> {
             return Ok(slot_ptr);
         }
 
+        // The callee may leave bits 16..31 of a `short` result unspecified (AAPCS64).
+        if let ClangType::Int { bits: 16, signed } = ret_cty
+            && dst != NO_VREG
+        {
+            return Ok(self.emit_normalize_16(dst, *signed));
+        }
         Ok(dst)
     }
 
@@ -4522,6 +4929,186 @@ impl<'a> AstFuncBuilder<'a> {
 // ============================================================================
 // Helper Utilities: ABI Mapping, Type Parsing, CUDA Builtins & Constexpr Eval
 // ============================================================================
+
+const WIDE_FLOAT_UNSUPPORTED: &str = "64-bit double is not yet lowered in MirType without F64";
+
+/// Refuse to lower a function whose code computes with `double` / `long double`.
+///
+/// `MirType` only has `F32`. Mapping `double` onto it gave `sizeof(double) == 4`, 4-byte loads
+/// and stores of 8-byte objects, and `s0` where the ABI says `d0`. Until MIR grows an `F64`, every
+/// expression, variable or parameter of such a type inside the function is a compile error.
+///
+/// The one exception is a `double` literal that is immediately converted to `float`
+/// (`float f = 1.5;`, `-0.25` likewise): Clang's own constant conversion is exact there, and the
+/// literal is emitted directly as the rounded `f32`.
+fn reject_unlowerable_wide_float_uses(
+    tu: &TuAstIndex,
+    cand: &FuncCandidate,
+    ret_ty: &ClangType,
+) -> Result<(), String> {
+    let arena = &tu.arena;
+    let fail = |what: &str, qual_type: &str| {
+        Err(format!(
+            "{WIDE_FLOAT_UNSUPPORTED}: `{}` has a {what} of type `{qual_type}`",
+            cand.symbol_name
+        ))
+    };
+    if ret_ty.is_wide_float() {
+        return fail("return value", "double");
+    }
+
+    // One parse per distinct type spelling (the keys borrow from the JSON arena).
+    let mut parsed: HashMap<&str, ClangType> = HashMap::new();
+
+    let mut stack: Vec<JsonNodeId> = arena.inner(cand.node_id).to_vec();
+    while let Some(nid) = stack.pop() {
+        if arena.obj_is_empty(nid) {
+            continue;
+        }
+        let kind = arena.kind(nid);
+        // Not code of this function: type-only nodes, nested declarations (their bodies are
+        // separate candidates), and unevaluated `sizeof` / `alignof` operands.
+        if kind.ends_with("Type")
+            || matches!(
+                kind,
+                "TemplateArgument"
+                    | "TypedefDecl"
+                    | "TypeAliasDecl"
+                    | "RecordDecl"
+                    | "CXXRecordDecl"
+                    | "ClassTemplateSpecializationDecl"
+                    | "FunctionDecl"
+                    | "CXXMethodDecl"
+                    | "UnaryExprOrTypeTraitExpr"
+            )
+        {
+            continue;
+        }
+
+        let node_qt = arena
+            .canonical_qual_type(nid)
+            .or_else(|| arena.raw_qual_type(nid));
+        let node_ty = node_qt.map(|qt| &*parsed.entry(qt).or_insert_with(|| tu.parse_type(qt)));
+        if let (Some(qt), Some(ty)) = (node_qt, node_ty)
+            && ty.is_wide_float()
+        {
+            return fail(kind, qt);
+        }
+
+        // `(float)<double literal>`: folded exactly, see above.
+        if kind.ends_with("CastExpr")
+            && arena.obj_str(nid, "castKind") == Some("FloatingCast")
+            && node_ty == Some(&ClangType::Float32)
+            && let Some(&operand) = arena.inner(nid).last()
+        {
+            let mut cur = operand;
+            loop {
+                let ck = arena.kind(cur);
+                let transparent = ck == "ParenExpr"
+                    || (ck == "UnaryOperator"
+                        && matches!(arena.obj_str(cur, "opcode"), Some("+" | "-")));
+                match arena.inner(cur).last() {
+                    Some(&next) if transparent => cur = next,
+                    _ => break,
+                }
+            }
+            if arena.kind(cur) == "FloatingLiteral" {
+                continue;
+            }
+        }
+
+        stack.extend_from_slice(arena.inner(nid));
+    }
+    Ok(())
+}
+
+/// `Some((member_count, element_type))` if `ty` is an AAPCS64 homogeneous floating-point
+/// aggregate: one to four members, all of the same floating-point type, at any nesting depth.
+fn homogeneous_fp_aggregate(
+    ty: &ClangType,
+    records: &[RecordInfo],
+) -> Option<(usize, &'static str)> {
+    fn collect(ty: &ClangType, records: &[RecordInfo], out: &mut Vec<&'static str>) -> bool {
+        match ty {
+            ClangType::Float32 => out.push("float"),
+            ClangType::Float64 => out.push("double"),
+            ClangType::LongDouble => out.push("long double"),
+            ClangType::Record(rid) => {
+                for field in &records[rid.0 as usize].fields {
+                    if !collect(&field.ty, records, out) {
+                        return false;
+                    }
+                }
+            }
+            ClangType::Array { elem, len } => {
+                if *len > 4 {
+                    return false;
+                }
+                for _ in 0..*len {
+                    if !collect(elem, records, out) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        out.len() <= 4
+    }
+
+    if !matches!(ty, ClangType::Record(_)) {
+        return None;
+    }
+    let mut members = Vec::new();
+    if !collect(ty, records, &mut members) {
+        return None;
+    }
+    let first = *members.first()?;
+    members
+        .iter()
+        .all(|&m| m == first)
+        .then_some((members.len(), first))
+}
+
+/// Reject by-value struct traffic that the integer-register lowering would silently get wrong:
+/// - results wider than 8 bytes, which need `sret` (AAPCS64 `x8` / SysV hidden pointer);
+/// - AAPCS64 HFAs (`struct { float x, y; }`), which travel in `v0`-`v3` rather than `x0`/`x1`.
+fn check_by_value_record_abi(
+    tu: &TuAstIndex,
+    ty: &ClangType,
+    is_return: bool,
+    context: &str,
+) -> Result<(), String> {
+    let ClangType::Record(rid) = ty else {
+        return Ok(());
+    };
+    let rec = &tu.records[rid.0 as usize];
+    if tu.dialect != SourceDialect::CudaDevice
+        && let Some((count, elem)) = homogeneous_fp_aggregate(ty, &tu.records)
+    {
+        let (verb, role) = if is_return {
+            ("returns", "returned")
+        } else {
+            ("passes", "passed")
+        };
+        return Err(format!(
+            "{context}: struct `{}` is a homogeneous floating-point aggregate (HFA: {count} x `{elem}`); \
+             AAPCS64 {verb} it in v0-v{}, which is not lowered, so it cannot be {role} by value \
+             (use a pointer/reference)",
+            rec.name,
+            count - 1
+        ));
+    }
+    let sz = rec.layout.total_size;
+    if is_return && sz > 8 {
+        return Err(format!(
+            "{context}: returning >8-byte struct `{}` ({sz} B) by value requires sret \
+             (AAPCS64 `x8` / SysV hidden pointer), which is not lowered; \
+             return it through a pointer/reference parameter",
+            rec.name
+        ));
+    }
+    Ok(())
+}
 
 fn abi_return_mir_type(ret_ty: &ClangType, records: &[RecordInfo]) -> MirType {
     if ret_ty.is_reference() {
@@ -4647,25 +5234,46 @@ fn unwrap_transparent_expr(arena: &JsonArena, mut id: JsonNodeId) -> JsonNodeId 
 /// Pre-scan function body with an explicit stack to find local `VarDecl`s whose memory address
 /// is genuinely taken (`&x`, bound to `T&` reference, or captured by `[&]` lambda).
 fn prescan_address_taken_locals(arena: &JsonArena, fnode: JsonNodeId) -> HashSet<String> {
+    /// How the value of the expression being visited is consumed by its parent.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Use {
+        /// Anything that may need the object's address (`&x`, `T& r = x`, `f_ref(x)`, `[&]`, or
+        /// simply a context this scan does not understand).
+        Address,
+        /// Only the value is read (`LValueToRValue`) or the object is assigned/stepped in place.
+        Value,
+        /// The result is thrown away (expression statement, comma LHS, `(void)e`).
+        Discarded,
+    }
+
     let mut taken = HashSet::new();
-    // Frame: (node_id, is_safe_value_context)
-    // A `DeclRefExpr` in a safe value context (`LValueToRValue`, LHS of `=`, LHS of `+=`, operand of `++`/`--`)
-    // does NOT require a stack address; any other `DeclRefExpr` (e.g. `&x`, `foo_ref(x)`, `int& r = x`, `[&]`) DOES!
-    let mut stack: Vec<(JsonNodeId, bool)> = Vec::new();
+    let mut stack: Vec<(JsonNodeId, Use)> = Vec::new();
     for &ch in arena.inner(fnode) {
         if arena.kind(ch) == "CompoundStmt" || arena.kind(ch) == "CXXCtorInitializer" {
-            stack.push((ch, false));
+            stack.push((ch, Use::Address));
         }
     }
 
-    while let Some((nid, safe_val)) = stack.pop() {
+    // In C++, prefix `++x` / `--x`, `x = e` and `x op= e` are themselves lvalues. Their operand
+    // needs a real address exactly when the operator's own result does (`int& r = ++x;`,
+    // `&(x = 1)`); when the result is merely read (`return ++x;`) or dropped (`++x;`), the
+    // operand can stay in a register.
+    let operand_use = |node: JsonNodeId, usage: Use| -> Use {
+        if usage == Use::Address && arena.obj_str(node, "valueCategory") == Some("lvalue") {
+            Use::Address
+        } else {
+            Use::Value
+        }
+    };
+
+    while let Some((nid, usage)) = stack.pop() {
         if arena.obj_is_empty(nid) {
             continue;
         }
         let kind = arena.kind(nid);
         match kind {
             "DeclRefExpr" => {
-                if !safe_val
+                if usage == Use::Address
                     && let Some(rd) = arena.obj_get(nid, "referencedDecl")
                     && matches!(arena.obj_str(rd, "kind"), Some("VarDecl" | "ParmVarDecl"))
                     && let Some(did) = arena.obj_str(rd, "id")
@@ -4673,61 +5281,91 @@ fn prescan_address_taken_locals(arena: &JsonArena, fnode: JsonNodeId) -> HashSet
                     taken.insert(did.to_string());
                 }
             }
-            "ImplicitCastExpr" => {
+            "ImplicitCastExpr" | "CStyleCastExpr" | "CXXStaticCastExpr" | "CXXFunctionalCastExpr" => {
                 let ck = arena.obj_str(nid, "castKind").unwrap_or("");
-                let next_safe = match ck {
-                    "LValueToRValue" | "FunctionToPointerDecay" => true,
-                    "NoOp" => safe_val,
-                    _ => false,
+                let next = match ck {
+                    "LValueToRValue" | "FunctionToPointerDecay" => Use::Value,
+                    "ToVoid" => Use::Discarded,
+                    "NoOp" if kind == "ImplicitCastExpr" => usage,
+                    _ => Use::Address,
                 };
                 for &ch in arena.inner(nid) {
-                    stack.push((ch, next_safe));
+                    stack.push((ch, next));
                 }
             }
             "ParenExpr" | "ExprWithCleanups" | "CXXBindTemporaryExpr" => {
                 for &ch in arena.inner(nid) {
-                    stack.push((ch, safe_val));
+                    stack.push((ch, usage));
+                }
+            }
+            // An expression directly under one of these is an expression statement (or a
+            // condition, which Clang always wraps in a value cast): its result is not used.
+            "CompoundStmt" | "IfStmt" | "WhileStmt" | "DoStmt" | "ForStmt" | "SwitchStmt"
+            | "CaseStmt" | "DefaultStmt" | "LabelStmt" | "AttributedStmt" => {
+                for &ch in arena.inner(nid) {
+                    stack.push((ch, Use::Discarded));
                 }
             }
             "BinaryOperator" => {
                 let op = arena.obj_str(nid, "opcode").unwrap_or("");
                 let inner = arena.inner(nid);
                 if op == "=" && inner.len() == 2 {
-                    stack.push((inner[0], true));
-                    stack.push((inner[1], false));
+                    stack.push((inner[0], operand_use(nid, usage)));
+                    stack.push((inner[1], Use::Address));
+                } else if op == "," && inner.len() == 2 {
+                    stack.push((inner[0], Use::Discarded));
+                    stack.push((inner[1], usage));
                 } else {
                     for &ch in inner {
-                        stack.push((ch, false));
+                        stack.push((ch, Use::Address));
                     }
                 }
             }
             "CompoundAssignOperator" => {
                 let inner = arena.inner(nid);
                 if inner.len() == 2 {
-                    stack.push((inner[0], true));
-                    stack.push((inner[1], false));
+                    stack.push((inner[0], operand_use(nid, usage)));
+                    stack.push((inner[1], Use::Address));
                 } else {
                     for &ch in inner {
-                        stack.push((ch, false));
+                        stack.push((ch, Use::Address));
                     }
                 }
             }
             "UnaryOperator" => {
                 let op = arena.obj_str(nid, "opcode").unwrap_or("");
-                let child_safe = matches!(op, "++" | "--");
+                let child_use = if matches!(op, "++" | "--") {
+                    operand_use(nid, usage)
+                } else {
+                    Use::Address
+                };
                 for &ch in arena.inner(nid) {
-                    stack.push((ch, child_safe));
+                    stack.push((ch, child_use));
                 }
             }
             _ => {
                 for &ch in arena.inner(nid) {
-                    stack.push((ch, false));
+                    stack.push((ch, Use::Address));
                 }
             }
         }
     }
 
     taken
+}
+
+/// Prefix `++e` / `--e`, `a = b`, `a op= b`: operators whose lowering already yields the value
+/// that was just stored, and which are lvalues in C++.
+fn is_value_yielding_lvalue_op(arena: &JsonArena, node: JsonNodeId) -> bool {
+    match arena.kind(node) {
+        "UnaryOperator" => {
+            matches!(arena.obj_str(node, "opcode"), Some("++" | "--"))
+                && !arena.obj_bool(node, "isPostfix").unwrap_or(false)
+        }
+        "BinaryOperator" => arena.obj_str(node, "opcode") == Some("="),
+        "CompoundAssignOperator" => true,
+        _ => false,
+    }
 }
 
 fn try_match_cuda_builtin_member(arena: &JsonArena, member_expr: JsonNodeId) -> Option<u16> {
@@ -4842,11 +5480,23 @@ fn classify_symbol_linkage(
     enclosing_record: Option<RecordId>,
     records: &[RecordInfo],
     dialect: SourceDialect,
+    in_anonymous_namespace: bool,
 ) -> SymLinkage {
     if dialect == SourceDialect::CudaDevice {
         return SymLinkage::Global;
     }
     let kind = arena.kind(fnode);
+    // Anything declared inside an unnamed `namespace { ... }` has internal linkage: free functions,
+    // `inline` functions, classes and their methods, and template instantiations alike. This must
+    // win over the vague-linkage (`STB_WEAK`) rules below, or two TUs' unrelated private helpers
+    // that happen to share a mangled name would be deduplicated into one body.
+    if in_anonymous_namespace
+        || arena
+            .obj_str(fnode, "mangledName")
+            .is_some_and(|m| m.contains("12_GLOBAL__N_1"))
+    {
+        return SymLinkage::Local;
+    }
     // Lambda `operator()` has internal linkage (`_ZZ...`).
     if let Some(rid) = enclosing_record
         && records[rid.0 as usize].is_lambda
@@ -4867,18 +5517,107 @@ fn classify_symbol_linkage(
         || (enclosing_record.is_some()
             && matches!(kind, "CXXMethodDecl" | "CXXConstructorDecl" | "CXXConversionDecl"))
     {
-        if dialect == SourceDialect::C11 && arena.obj_bool(fnode, "inline").unwrap_or(false) {
-            return SymLinkage::Weak;
-        }
         return SymLinkage::Weak;
     }
     SymLinkage::Global
 }
 
+/// 64-bit FNV-1a fingerprint of a function definition's Clang AST subtree.
+///
+/// Everything that is specific to one frontend invocation rather than to the code is left out:
+/// node addresses (`"id"`, `"previousDecl"`, `"referencedMemberDecl"`, ... - any `0x...` string),
+/// source positions (`"loc"`, `"range"`), and the per-TU `isUsed` / `isReferenced` bits. What is
+/// left - node kinds, opcodes, literal values, names, types, cast kinds, child order - is the
+/// same in two TUs exactly when Clang saw the same definition in both.
+fn ast_body_fingerprint(arena: &JsonArena, fnode: JsonNodeId) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn mix(h: &mut u64, bytes: &[u8]) {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
+    fn is_node_address(s: &str) -> bool {
+        s.len() > 2
+            && s.starts_with("0x")
+            && s.as_bytes()[2..].iter().all(u8::is_ascii_hexdigit)
+    }
+    enum Item {
+        Value(JsonNodeId),
+        CloseObject,
+        CloseArray,
+    }
+
+    let mut h = FNV_OFFSET;
+    let mut stack = vec![Item::Value(fnode)];
+    while let Some(item) = stack.pop() {
+        let id = match item {
+            Item::Value(id) => id,
+            Item::CloseObject => {
+                mix(&mut h, b"}");
+                continue;
+            }
+            Item::CloseArray => {
+                mix(&mut h, b"]");
+                continue;
+            }
+        };
+        match arena.node(id) {
+            JsonNode::Null => mix(&mut h, b"n"),
+            JsonNode::Bool(b) => mix(&mut h, &[b'b', u8::from(b)]),
+            JsonNode::Int(i) => {
+                mix(&mut h, b"i");
+                mix(&mut h, &i.to_le_bytes());
+            }
+            JsonNode::Uint(u) => {
+                mix(&mut h, b"u");
+                mix(&mut h, &u.to_le_bytes());
+            }
+            JsonNode::Float(f) => {
+                mix(&mut h, b"f");
+                mix(&mut h, &f.to_bits().to_le_bytes());
+            }
+            JsonNode::Str(sref) => {
+                mix(&mut h, b"s");
+                mix(&mut h, arena.str_slice(sref).as_bytes());
+                mix(&mut h, &[0xff]);
+            }
+            JsonNode::Array { .. } => {
+                mix(&mut h, b"[");
+                stack.push(Item::CloseArray);
+                for &elem in arena.array_slice(id).iter().rev() {
+                    stack.push(Item::Value(elem));
+                }
+            }
+            JsonNode::Object { .. } => {
+                mix(&mut h, b"{");
+                stack.push(Item::CloseObject);
+                // Children are pushed in reverse so they pop in document order; keys are mixed
+                // here, in reverse too, which is just as deterministic.
+                for &(key_ref, val) in arena.obj_fields(id).iter().rev() {
+                    let key = arena.str_slice(key_ref);
+                    if matches!(key, "id" | "loc" | "range" | "isUsed" | "isReferenced") {
+                        continue;
+                    }
+                    if arena.as_str(val).is_some_and(is_node_address) {
+                        continue;
+                    }
+                    mix(&mut h, b"k");
+                    mix(&mut h, key.as_bytes());
+                    mix(&mut h, &[0xff]);
+                    stack.push(Item::Value(val));
+                }
+            }
+        }
+    }
+    h
+}
+
 fn collect_referenced_callees(
     arena: &JsonArena,
     fnode: JsonNodeId,
-    record_by_type_name: &HashMap<String, RecordId>,
+    env: TypeEnv<'_>,
     records: &[RecordInfo],
 ) -> (Vec<String>, Vec<String>) {
     let mut ids = Vec::new();
@@ -4906,7 +5645,7 @@ fn collect_referenced_callees(
             }
             "CXXConstructExpr" | "CXXTemporaryObjectExpr" => {
                 if let Some(qt) = arena.canonical_qual_type(cur).or_else(|| arena.raw_qual_type(cur))
-                    && let ClangType::Record(rid) = parse_clang_qual_type(qt, record_by_type_name)
+                    && let ClangType::Record(rid) = parse_qual_type_env(qt, env, 0)
                 {
                     for ctor in &records[rid.0 as usize].ctors {
                         if !ctor.decl_id.is_empty() {
@@ -5032,7 +5771,7 @@ fn append_template_arg_text(arena: &JsonArena, arg_node: JsonNodeId, out: &mut V
 fn extract_function_return_type(
     arena: &JsonArena,
     fnode: JsonNodeId,
-    record_by_type_name: &HashMap<String, RecordId>,
+    env: TypeEnv<'_>,
 ) -> ClangType {
     let fqt = arena
         .canonical_qual_type(fnode)
@@ -5062,7 +5801,7 @@ fn extract_function_return_type(
         Some(idx) => fqt[..idx].trim(),
         None => fqt.trim(),
     };
-    parse_clang_qual_type(ret_slice, record_by_type_name)
+    parse_qual_type_env(ret_slice, env, 0)
 }
 
 fn strip_outer_ptr_or_ref(qt: &str) -> Option<&str> {
@@ -5103,11 +5842,98 @@ fn clean_type_key(qt: &str) -> String {
     s.to_string()
 }
 
+/// Index of `TypedefDecl` / `TypeAliasDecl` names -> underlying (desugared) Clang type strings.
+///
+/// Clang's JSON dumper only emits `desugaredQualType` when the *top-level* type node is sugar, so
+/// `std::uint64_t ()` (`FunctionProtoType`), `std::uint16_t *` (`PointerType`) and
+/// `my_alias [4]` (`ConstantArrayType`) all arrive with nothing but the sugared spelling. The
+/// leaf of every such type string is resolved against this index.
+#[derive(Clone, Debug, Default)]
+struct TypedefIndex {
+    /// Namespace-scope aliases keyed by their qualified name (`ns::name`, or `name` at global scope).
+    by_qualified: HashMap<String, String>,
+    /// Every alias keyed by its unqualified name; `None` once two scopes disagree on the type.
+    by_short: HashMap<String, Option<String>>,
+}
+
+impl TypedefIndex {
+    fn insert(&mut self, ns_prefix: &str, name: &str, underlying: &str, nested_scope: bool) {
+        if name.is_empty() || underlying.is_empty() || underlying == name {
+            return;
+        }
+        if !nested_scope {
+            let qualified = if ns_prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{ns_prefix}::{name}")
+            };
+            self.by_qualified
+                .entry(qualified)
+                .or_insert_with(|| underlying.to_string());
+        }
+        match self.by_short.get_mut(name) {
+            None => {
+                self.by_short
+                    .insert(name.to_string(), Some(underlying.to_string()));
+            }
+            Some(slot) => {
+                if slot.as_deref() != Some(underlying) {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    fn lookup(&self, cleaned: &str) -> Option<&str> {
+        let key = cleaned.trim_start_matches("::");
+        if let Some(u) = self.by_qualified.get(key) {
+            return Some(u.as_str());
+        }
+        if let Some(rest) = key.strip_prefix("std::")
+            && let Some(u) = self.by_qualified.get(rest)
+        {
+            return Some(u.as_str());
+        }
+        let short = match key.rfind("::") {
+            Some(pos) if !key.contains('<') => &key[pos + 2..],
+            Some(_) => return None,
+            None => key,
+        };
+        if short != key
+            && let Some(u) = self.by_qualified.get(short)
+        {
+            return Some(u.as_str());
+        }
+        self.by_short.get(short).and_then(|u| u.as_deref())
+    }
+}
+
+/// Name-resolution environment for `parse_qual_type_env`.
+#[derive(Clone, Copy)]
+struct TypeEnv<'a> {
+    records: &'a HashMap<String, RecordId>,
+    typedefs: Option<&'a TypedefIndex>,
+}
+
 /// Parse Clang's `qualType` / `desugaredQualType` string into a `ClangType`.
+///
+/// Without a TU typedef index this still resolves the `<cstdint>` / `<cstddef>` fixed-width names
+/// (with or without a `std::` / `::` prefix) for the LP64 targets the bridge supports.
 pub fn parse_clang_qual_type(
     raw_qt: &str,
     record_by_type_name: &HashMap<String, RecordId>,
 ) -> ClangType {
+    parse_qual_type_env(
+        raw_qt,
+        TypeEnv {
+            records: record_by_type_name,
+            typedefs: None,
+        },
+        0,
+    )
+}
+
+fn parse_qual_type_env(raw_qt: &str, env: TypeEnv<'_>, depth: u32) -> ClangType {
     let mut s = raw_qt.trim();
     // Strip trailing CVR qualifiers (`* __restrict`, `* const`, etc.)
     loop {
@@ -5140,7 +5966,7 @@ pub fn parse_clang_qual_type(
     {
         let elem_str = s[..open_br].trim();
         let len_str = s[open_br + 1..s.len() - 1].trim();
-        let elem = parse_clang_qual_type(elem_str, record_by_type_name);
+        let elem = parse_qual_type_env(elem_str, env, depth);
         if len_str.is_empty() {
             return ClangType::Ptr(Box::new(elem));
         }
@@ -5158,7 +5984,7 @@ pub fn parse_clang_qual_type(
         } else {
             s.strip_suffix('&').unwrap_or(s).trim()
         };
-        return ClangType::Ref(Box::new(parse_clang_qual_type(inner_s, record_by_type_name)));
+        return ClangType::Ref(Box::new(parse_qual_type_env(inner_s, env, depth)));
     }
 
     // Strip trailing `const` / `volatile` after `*` (e.g. `float *const`)
@@ -5178,41 +6004,53 @@ pub fn parse_clang_qual_type(
     }
     if has_top_level_suffix(ptr_check, b'*') {
         let inner_s = ptr_check.strip_suffix('*').unwrap_or(ptr_check).trim();
-        return ClangType::Ptr(Box::new(parse_clang_qual_type(inner_s, record_by_type_name)));
+        return ClangType::Ptr(Box::new(parse_qual_type_env(inner_s, env, depth)));
     }
 
     let cleaned = clean_type_key(s);
-    if let Some(&rid) = record_by_type_name.get(&cleaned) {
+    if let Some(&rid) = env.records.get(&cleaned) {
         return ClangType::Record(rid);
+    }
+    if let Some(builtin) = builtin_keyword_type(&cleaned) {
+        return builtin;
+    }
+    // `TypedefDecl` / `TypeAliasDecl` indexed from this TU's AST (`std::uint64_t`, `my_u64`, ...).
+    if depth < 8
+        && let Some(typedefs) = env.typedefs
+        && let Some(underlying) = typedefs.lookup(&cleaned)
+    {
+        return parse_qual_type_env(underlying, env, depth + 1);
+    }
+    // No index (or a miss): the `<cstdint>` / `<cstddef>` names have one meaning on LP64.
+    let unqualified = cleaned.trim_start_matches("::");
+    let unqualified = unqualified.strip_prefix("std::").unwrap_or(unqualified);
+    if let Some(fixed) = std_fixed_width_type(unqualified) {
+        return fixed;
     }
 
     match cleaned.as_str() {
-        "void" => ClangType::Void,
-        "bool" | "_Bool" => ClangType::Bool,
-        "char" | "signed char" | "int8_t" | "__int8_t" => ClangType::Int {
-            bits: 8,
-            signed: true,
-        },
-        "unsigned char" | "uint8_t" | "__uint8_t" => ClangType::Int {
-            bits: 8,
-            signed: false,
-        },
-        "short" | "short int" | "signed short" | "signed short int" | "int16_t" => ClangType::Int {
-            bits: 16,
-            signed: true,
-        },
-        "unsigned short" | "unsigned short int" | "uint16_t" => ClangType::Int {
-            bits: 16,
-            signed: false,
-        },
-        "int" | "signed" | "signed int" | "int32_t" | "wchar_t" => ClangType::Int {
+        "std::nullptr_t" | "nullptr_t" | "decltype(nullptr)" => {
+            ClangType::Ptr(Box::new(ClangType::Void))
+        }
+        _ => ClangType::Int {
             bits: 32,
             signed: true,
         },
-        "unsigned" | "unsigned int" | "uint32_t" => ClangType::Int {
-            bits: 32,
-            signed: false,
-        },
+    }
+}
+
+/// Types spelled with language keywords: these can never be typedef names.
+fn builtin_keyword_type(cleaned: &str) -> Option<ClangType> {
+    let int = |bits: u8, signed: bool| Some(ClangType::Int { bits, signed });
+    match cleaned {
+        "void" => Some(ClangType::Void),
+        "bool" | "_Bool" => Some(ClangType::Bool),
+        "char" | "signed char" => int(8, true),
+        "unsigned char" | "char8_t" => int(8, false),
+        "short" | "short int" | "signed short" | "signed short int" => int(16, true),
+        "unsigned short" | "unsigned short int" | "char16_t" => int(16, false),
+        "int" | "signed" | "signed int" | "wchar_t" => int(32, true),
+        "unsigned" | "unsigned int" | "char32_t" => int(32, false),
         "long"
         | "long int"
         | "signed long"
@@ -5220,35 +6058,33 @@ pub fn parse_clang_qual_type(
         | "long long"
         | "long long int"
         | "signed long long"
-        | "signed long long int"
-        | "int64_t"
-        | "ptrdiff_t"
-        | "ssize_t" => ClangType::Int {
-            bits: 64,
-            signed: true,
-        },
+        | "signed long long int" => int(64, true),
         "unsigned long"
         | "unsigned long int"
         | "unsigned long long"
-        | "unsigned long long int"
-        | "uint64_t"
-        | "size_t"
-        | "uintptr_t" => ClangType::Int {
-            bits: 64,
-            signed: false,
-        },
-        "float" | "double" | "long double" => ClangType::Float32,
-        "std::nullptr_t" | "nullptr_t" | "decltype(nullptr)" => {
-            ClangType::Ptr(Box::new(ClangType::Void))
+        | "unsigned long long int" => int(64, false),
+        "float" => Some(ClangType::Float32),
+        "double" => Some(ClangType::Float64),
+        "long double" | "__float128" | "_Float128" => Some(ClangType::LongDouble),
+        _ => None,
+    }
+}
+
+/// `<cstdint>` / `<cstddef>` / `<sys/types.h>` names on the LP64 targets (`aarch64`, `x86_64` Linux).
+fn std_fixed_width_type(name: &str) -> Option<ClangType> {
+    let int = |bits: u8, signed: bool| Some(ClangType::Int { bits, signed });
+    match name {
+        "int8_t" | "__int8_t" => int(8, true),
+        "uint8_t" | "__uint8_t" => int(8, false),
+        "int16_t" | "__int16_t" => int(16, true),
+        "uint16_t" | "__uint16_t" => int(16, false),
+        "int32_t" | "__int32_t" => int(32, true),
+        "uint32_t" | "__uint32_t" => int(32, false),
+        "int64_t" | "__int64_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "intmax_t" => {
+            int(64, true)
         }
-        other if other.starts_with("enum ") => ClangType::Int {
-            bits: 32,
-            signed: true,
-        },
-        _ => ClangType::Int {
-            bits: 32,
-            signed: true,
-        },
+        "uint64_t" | "__uint64_t" | "size_t" | "uintptr_t" | "uintmax_t" => int(64, false),
+        _ => None,
     }
 }
 
@@ -5322,6 +6158,30 @@ fn eval_constexpr_bool(
     })
 }
 
+/// The C type of a constant-expression node, if it carries one.
+fn const_node_type(arena: &JsonArena, node: JsonNodeId) -> Option<ClangType> {
+    arena
+        .canonical_qual_type(node)
+        .or_else(|| arena.raw_qual_type(node))
+        .map(|qt| parse_clang_qual_type(qt, &HashMap::new()))
+}
+
+/// Reduce `v` to the value an object of integer type `ty` holds: truncated to the type's width
+/// and re-extended by its signedness (`uint32_t` 2^32-2 stays `4294967294`, `int32_t` wraps to
+/// `-2`). 64-bit and non-integer types are left alone; `uint64_t` keeps its bit pattern.
+fn wrap_const_int(v: i64, ty: Option<&ClangType>) -> i64 {
+    match ty {
+        Some(ClangType::Bool) => i64::from(v != 0),
+        Some(ClangType::Int { bits: 8, signed: true }) => i64::from(v as i8),
+        Some(ClangType::Int { bits: 8, signed: false }) => i64::from(v as u8),
+        Some(ClangType::Int { bits: 16, signed: true }) => i64::from(v as i16),
+        Some(ClangType::Int { bits: 16, signed: false }) => i64::from(v as u16),
+        Some(ClangType::Int { bits: 32, signed: true }) => i64::from(v as i32),
+        Some(ClangType::Int { bits: 32, signed: false }) => i64::from(v as u32),
+        _ => v,
+    }
+}
+
 fn eval_constexpr_ast(
     arena: &JsonArena,
     node: JsonNodeId,
@@ -5343,7 +6203,10 @@ fn eval_constexpr_ast(
                     return Some(ConstVal::Int(0));
                 }
                 if let Some(iv) = parse_int_str(vs) {
-                    return Some(ConstVal::Int(iv));
+                    return Some(ConstVal::Int(wrap_const_int(
+                        iv,
+                        const_node_type(arena, node).as_ref(),
+                    )));
                 }
                 if let Ok(fv) = vs.parse::<f32>() {
                     return Some(ConstVal::Float(fv));
@@ -5358,7 +6221,7 @@ fn eval_constexpr_ast(
             .obj_str(node, "value")
             .and_then(parse_int_str)
             .or_else(|| arena.obj_i64(node, "value"))
-            .map(ConstVal::Int),
+            .map(|v| ConstVal::Int(wrap_const_int(v, const_node_type(arena, node).as_ref()))),
         "CXXBoolLiteralExpr" => arena
             .obj_bool(node, "value")
             .map(|b| ConstVal::Int(i64::from(b))),
@@ -5367,17 +6230,34 @@ fn eval_constexpr_ast(
             .obj_str(node, "value")
             .and_then(|s| s.parse::<f32>().ok())
             .map(ConstVal::Float),
-        "ParenExpr"
-        | "ExprWithCleanups"
-        | "ImplicitCastExpr"
-        | "CStyleCastExpr"
-        | "CXXStaticCastExpr"
-        | "CXXFunctionalCastExpr"
-        | "SubstNonTypeTemplateParmExpr"
-        | "CXXDefaultArgExpr" => arena
+        "ParenExpr" | "ExprWithCleanups" | "SubstNonTypeTemplateParmExpr" | "CXXDefaultArgExpr" => arena
             .inner(node)
             .last()
             .and_then(|&s| eval_constexpr_ast(arena, s, const_vars, constexpr_funcs, local_env, depth + 1)),
+        "ImplicitCastExpr" | "CStyleCastExpr" | "CXXStaticCastExpr" | "CXXFunctionalCastExpr" => {
+            let &sub = arena.inner(node).last()?;
+            let v = eval_constexpr_ast(arena, sub, const_vars, constexpr_funcs, local_env, depth + 1)?;
+            let dst_ty = const_node_type(arena, node);
+            // A conversion changes the value: `(uint32_t)-2` is 4294967294, `(int)3.7f` is 3.
+            Some(match (arena.obj_str(node, "castKind").unwrap_or(""), v) {
+                ("IntegralToFloating", ConstVal::Int(i)) => {
+                    if const_node_type(arena, sub).is_some_and(|t| t.is_unsigned()) {
+                        ConstVal::Float(i as u64 as f32)
+                    } else {
+                        ConstVal::Float(i as f32)
+                    }
+                }
+                ("FloatingToIntegral", ConstVal::Float(f)) => {
+                    ConstVal::Int(wrap_const_int(f as i64, dst_ty.as_ref()))
+                }
+                ("IntegralToBoolean" | "PointerToBoolean", ConstVal::Int(i)) => {
+                    ConstVal::Int(i64::from(i != 0))
+                }
+                ("FloatingToBoolean", ConstVal::Float(f)) => ConstVal::Int(i64::from(f != 0.0)),
+                (_, ConstVal::Int(i)) => ConstVal::Int(wrap_const_int(i, dst_ty.as_ref())),
+                (_, float_val) => float_val,
+            })
+        }
         "DeclRefExpr" => {
             let rd = arena.obj_get(node, "referencedDecl")?;
             let did = arena.obj_str(rd, "id")?;
@@ -5390,11 +6270,15 @@ fn eval_constexpr_ast(
             let op = arena.obj_str(node, "opcode")?;
             let sub = *arena.inner(node).first()?;
             let v = eval_constexpr_ast(arena, sub, const_vars, constexpr_funcs, local_env, depth + 1)?;
+            let res_ty = const_node_type(arena, node);
             match (op, v) {
                 ("+", x) => Some(x),
-                ("-", ConstVal::Int(i)) => Some(ConstVal::Int(i.wrapping_neg())),
+                ("-", ConstVal::Int(i)) => Some(ConstVal::Int(wrap_const_int(
+                    i.wrapping_neg(),
+                    res_ty.as_ref(),
+                ))),
                 ("-", ConstVal::Float(f)) => Some(ConstVal::Float(-f)),
-                ("~", ConstVal::Int(i)) => Some(ConstVal::Int(!i)),
+                ("~", ConstVal::Int(i)) => Some(ConstVal::Int(wrap_const_int(!i, res_ty.as_ref()))),
                 ("!", ConstVal::Int(i)) => Some(ConstVal::Int(i64::from(i == 0))),
                 _ => None,
             }
@@ -5409,28 +6293,49 @@ fn eval_constexpr_ast(
             let b = eval_constexpr_ast(arena, inner[1], const_vars, constexpr_funcs, local_env, depth + 1)?;
             match (a, b) {
                 (ConstVal::Int(x), ConstVal::Int(y)) => {
+                    // Clang has already applied the usual arithmetic conversions, so both operands
+                    // of `/ % < <= > >=` share one type; for `>>` only the left operand's
+                    // signedness matters. Operand values are normalized to their types (see
+                    // `wrap_const_int`), so a 32-bit unsigned value is zero-extended here and
+                    // 64-bit unsigned arithmetic on it is exact.
+                    let lhs_ty = const_node_type(arena, inner[0]);
+                    let rhs_ty = const_node_type(arena, inner[1]);
+                    let lhs_unsigned = lhs_ty.as_ref().is_some_and(ClangType::is_unsigned);
+                    let any_unsigned =
+                        lhs_unsigned || rhs_ty.as_ref().is_some_and(ClangType::is_unsigned);
+                    let (ux, uy) = (x as u64, y as u64);
+                    let cmp = |signed: bool, unsigned: bool| {
+                        i64::from(if any_unsigned { unsigned } else { signed })
+                    };
                     let r = match op {
                         "+" => x.wrapping_add(y),
                         "-" => x.wrapping_sub(y),
                         "*" => x.wrapping_mul(y),
+                        "/" if y != 0 && any_unsigned => (ux / uy) as i64,
+                        "%" if y != 0 && any_unsigned => (ux % uy) as i64,
                         "/" if y != 0 => x.wrapping_div(y),
                         "%" if y != 0 => x.wrapping_rem(y),
                         "&" => x & y,
                         "|" => x | y,
                         "^" => x ^ y,
                         "<<" => x.wrapping_shl((y & 63) as u32),
+                        // Logical shift for an unsigned left operand, arithmetic otherwise.
+                        ">>" if lhs_unsigned => ux.wrapping_shr((y & 63) as u32) as i64,
                         ">>" => x.wrapping_shr((y & 63) as u32),
                         "==" => i64::from(x == y),
                         "!=" => i64::from(x != y),
-                        "<" => i64::from(x < y),
-                        "<=" => i64::from(x <= y),
-                        ">" => i64::from(x > y),
-                        ">=" => i64::from(x >= y),
+                        "<" => cmp(x < y, ux < uy),
+                        "<=" => cmp(x <= y, ux <= uy),
+                        ">" => cmp(x > y, ux > uy),
+                        ">=" => cmp(x >= y, ux >= uy),
                         "&&" => i64::from(x != 0 && y != 0),
                         "||" => i64::from(x != 0 || y != 0),
                         _ => return None,
                     };
-                    Some(ConstVal::Int(r))
+                    Some(ConstVal::Int(wrap_const_int(
+                        r,
+                        const_node_type(arena, node).as_ref(),
+                    )))
                 }
                 (ConstVal::Float(x), ConstVal::Float(y)) => match op {
                     "+" => Some(ConstVal::Float(x + y)),
@@ -5481,7 +6386,20 @@ fn eval_constexpr_ast(
                 .iter()
                 .copied()
                 .find(|&c| arena.kind(c) == "CompoundStmt")?;
-            eval_constexpr_stmt_block(arena, body, const_vars, constexpr_funcs, &mut next_env, depth + 1)
+            let ret = eval_constexpr_stmt_block(
+                arena,
+                body,
+                const_vars,
+                constexpr_funcs,
+                &mut next_env,
+                depth + 1,
+            )?;
+            Some(match ret {
+                ConstVal::Int(i) => {
+                    ConstVal::Int(wrap_const_int(i, const_node_type(arena, node).as_ref()))
+                }
+                other => other,
+            })
         }
         _ => None,
     }
@@ -5574,71 +6492,95 @@ fn eval_constexpr_stmt_block_or_single(
     }
 }
 
-/// Unescape Clang's `StringLiteral` token string (e.g. `"\"hello\\n\""` or `"u8\"abc\""`) into raw C string bytes.
-fn decode_clang_string_literal_token(raw: &str) -> String {
-    let start_q = raw.find('"').map(|i| i + 1).unwrap_or(0);
-    let end_q = raw.rfind('"').unwrap_or(raw.len());
-    let body = if start_q <= end_q {
-        &raw[start_q..end_q]
-    } else {
-        raw
+/// Decode Clang's `StringLiteral` JSON token (e.g. `"\"hello\\n\""` or `"u8\"abc\""`) into the
+/// literal's exact bytes, without the implicit terminating NUL.
+///
+/// Clang prints every byte outside printable ASCII as a 3-digit octal escape, so `"λ"` arrives as
+/// `\316\273` (its two UTF-8 bytes) and an embedded NUL as `\000`. Each escape is therefore one
+/// *byte*, never a code point.
+fn decode_clang_string_literal_token(raw: &str) -> Result<Vec<u8>, String> {
+    let Some(open) = raw.find('"') else {
+        return Ok(raw.as_bytes().to_vec());
     };
+    let prefix = &raw[..open];
+    if !matches!(prefix, "" | "u8") {
+        return Err(format!(
+            "`{prefix}\"...\"` wide / UTF-16 / UTF-32 string literals are not lowered (only narrow `char` literals)"
+        ));
+    }
+    let close = raw.rfind('"').filter(|&c| c > open).unwrap_or(raw.len());
+    let body = &raw.as_bytes()[open + 1..close];
 
-    let mut out = String::with_capacity(body.len());
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
+    let mut out = Vec::with_capacity(body.len());
+    let mut i = 0usize;
+    while i < body.len() {
+        let c = body[i];
+        i += 1;
+        if c != b'\\' {
             out.push(c);
             continue;
         }
-        let Some(esc) = chars.next() else {
+        let Some(&esc) = body.get(i) else {
             break;
         };
+        i += 1;
         match esc {
-            'n' => out.push('\n'),
-            'r' => out.push('\r'),
-            't' => out.push('\t'),
-            '\\' => out.push('\\'),
-            '"' => out.push('"'),
-            '\'' => out.push('\''),
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            'f' => out.push('\x0C'),
-            'v' => out.push('\x0B'),
-            '0'..='7' => {
-                let mut val = (esc as u32) - ('0' as u32);
-                for _ in 0..2 {
-                    if let Some(&d @ '0'..='7') = chars.peek() {
-                        chars.next();
-                        val = (val << 3) | ((d as u32) - ('0' as u32));
-                    } else {
-                        break;
-                    }
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'a' => out.push(0x07),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0C),
+            b'v' => out.push(0x0B),
+            b'0'..=b'7' => {
+                let mut val = u32::from(esc - b'0');
+                let mut digits = 1;
+                while digits < 3
+                    && let Some(&d @ b'0'..=b'7') = body.get(i)
+                {
+                    val = (val << 3) | u32::from(d - b'0');
+                    i += 1;
+                    digits += 1;
                 }
-                if val != 0 && let Some(ch) = char::from_u32(val) {
-                    out.push(ch);
-                }
+                out.push(val as u8);
             }
-            'x' => {
+            b'x' => {
                 let mut val = 0u32;
                 let mut digits = 0;
-                while digits < 2 {
-                    if let Some(&d) = chars.peek()
-                        && let Some(hv) = d.to_digit(16)
-                    {
-                        chars.next();
-                        val = (val << 4) | hv;
-                        digits += 1;
-                    } else {
-                        break;
-                    }
+                while digits < 2
+                    && let Some(hv) = body.get(i).and_then(|&d| (d as char).to_digit(16))
+                {
+                    val = (val << 4) | hv;
+                    i += 1;
+                    digits += 1;
                 }
-                if val != 0 && let Some(ch) = char::from_u32(val) {
-                    out.push(ch);
+                out.push(val as u8);
+            }
+            b'u' | b'U' => {
+                let want = if esc == b'u' { 4 } else { 8 };
+                let mut val = 0u32;
+                let mut digits = 0;
+                while digits < want
+                    && let Some(hv) = body.get(i).and_then(|&d| (d as char).to_digit(16))
+                {
+                    val = (val << 4) | hv;
+                    i += 1;
+                    digits += 1;
                 }
+                let ch = char::from_u32(val).unwrap_or(char::REPLACEMENT_CHARACTER);
+                out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
             }
             other => out.push(other),
         }
     }
-    out
+    Ok(out)
+}
+
+/// `Ok(text)` if `bytes` can live in `MirModule::rodata_strings` (`.rodata.str1.1`): valid UTF-8
+/// with no interior NUL. Otherwise the bytes are handed back unchanged.
+fn rodata_representable_string(bytes: Vec<u8>) -> Result<String, Vec<u8>> {
+    if bytes.contains(&0) {
+        return Err(bytes);
+    }
+    String::from_utf8(bytes).map_err(std::string::FromUtf8Error::into_bytes)
 }

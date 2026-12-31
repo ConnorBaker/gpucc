@@ -24,7 +24,8 @@ pub use ast_to_mir::{
 };
 pub use clang_invoke::{
     ClangAstConfig, NIX_CACHED_CLANGXX, SYNTHETIC_CUDA_PRELUDE, SourceDialect,
-    build_clang_ast_args, discover_clang_binary, invoke_clang_ast_json,
+    build_clang_ast_args, collect_header_dependencies, discover_clang_binary,
+    invoke_clang_ast_json,
     is_system_or_synthetic_header,
 };
 pub use json_arena::{

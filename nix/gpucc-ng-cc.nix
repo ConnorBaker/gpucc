@@ -52,7 +52,11 @@ let
         _cxx_sys_args="$(tr '\n' ' ' < "${clangWrapper}/nix-support/libcxx-cxxflags")"
       fi
 
-      for _entry in gpucc-ng-cc cc gcc clang; do
+      # `gpucc-clang-bridge` is a launcher too (never a bare symlink to the binary): a bare
+      # symlink has no `GPUCC_CLANG_*` / `GPUCC_TARGET_*` environment, and it must keep its own
+      # `argv[0]` so the driver selects the language per input file (`probe.c` is C11, never
+      # C++20) instead of inheriting the C++ role of `gpucc-ng-c++`.
+      for _entry in gpucc-ng-cc cc gcc clang gpucc-clang-bridge; do
         cat > "$out/bin/$_entry" <<EOF
 #!${runtimeShell}
 export GPUCC_CLANG_BIN="\''${GPUCC_CLANG_BIN:-${rawClangBin}}"
@@ -83,7 +87,6 @@ EOF
       done
 
       ln -s "${targetCppBin}" "$out/bin/cpp"
-      ln -s "${gpucc-proto}/bin/gpucc-clang-bridge" "$out/bin/gpucc-clang-bridge"
       ln -s "${gpucc-proto}/bin/gpucc-ng" "$out/bin/gpucc-ng"
       ln -s "${gpucc-proto}/bin/gpucc-clang-bridge" "$out/bin/expand-response-params"
       runHook postInstall
@@ -161,7 +164,7 @@ EOF
         ln -sf g++ "$out/bin/gpucc-ng-c++"
       fi
       if [ ! -e "$out/bin/gpucc-clang-bridge" ]; then
-        ln -sf "${unwrapped}/bin/gpucc-ng-c++" "$out/bin/gpucc-clang-bridge"
+        ln -sf "${unwrapped}/bin/gpucc-clang-bridge" "$out/bin/gpucc-clang-bridge"
       fi
       if [ ! -e "$out/bin/gpucc-ng" ]; then
         ln -sf "${gpucc-proto}/bin/gpucc-ng" "$out/bin/gpucc-ng"

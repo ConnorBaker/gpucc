@@ -66,6 +66,13 @@ let
 
       $CC -v build/try_c.c -o build/try-c
       $CXX @build/cxx.rsp
+
+      # A C11 source stays C11 under every driver name: neither the direct `gpucc-clang-bridge`
+      # entry point nor the C++ driver (with or without an inherited C++ `-std=`) may hand
+      # clang `-std=c++20` together with `-x c`.
+      gpucc-clang-bridge build/try_c.c -o build/try-c-bridge
+      $CXX build/try_c.c -o build/try-c-via-cxx
+      $CXX -std=c++20 -c build/try_c.c -o build/try_c_cxx_std.o
       grep -F 'build/dir\ with\ space/try$$cxx.o:' build/try_cxx.d
       runHook postBuild
     '';
@@ -74,6 +81,8 @@ let
       runHook preCheck
       ./build/try-c
       ./build/try-cxx
+      ./build/try-c-bridge
+      ./build/try-c-via-cxx
       runHook postCheck
     '';
 
@@ -151,6 +160,10 @@ let
       $CC -std=gnu11 -Isrc -MMD -MF build/main.d -c src/main.c -o build/main.o
       $CC build/tu_alpha.o build/tu_beta.o build/main.o -o build/grad-c11-multi-tu
       test -s build/alpha.d && test -s build/beta.d && test -s build/main.d
+      # Depfiles carry the real header prerequisites, not just the primary source.
+      grep -F 'ring.h' build/alpha.d
+      grep -F 'ring.h' build/beta.d
+      grep -F 'ring.h' build/main.d
       runHook postBuild
     '';
 

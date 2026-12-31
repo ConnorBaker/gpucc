@@ -7,11 +7,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use gpucc_clang_bridge::{
-    ClangAstConfig, compile_batch_to_artifacts, discover_clang_binary,
+    ClangAstConfig, SourceDialect, collect_header_dependencies, compile_batch_to_artifacts,
+    discover_clang_binary,
 };
 use gpucc_driver::{
-    DepfileOptions, FatbinImage, FatbinPackOptions, HostElfArch, derive_depfile_output_path,
-    expand_response_args, format_depfile, pack_fatbin_elf_object,
+    DepInclude, DepfileOptions, FatbinImage, FatbinPackOptions, HostElfArch,
+    derive_depfile_output_path, expand_response_args, format_depfile, pack_fatbin_elf_object,
 };
 use gpucc_ir::TargetArch;
 
@@ -436,10 +437,56 @@ fn main() -> ExitCode {
         };
     }
 
+    // `-x <lang>` forces the language of every input; otherwise each file's extension decides
+    // (so `g++ a.cpp probe.c` and `gpucc-ng-c++ probe.c` both parse `probe.c` as C11).
+    let forced_dialect = explicit_x_lang
+        .as_deref()
+        .and_then(SourceDialect::from_x_language);
+
+    let ast_cfg = ClangAstConfig {
+        clang_bin,
+        // Only what the user actually wrote. The per-dialect default (`-std=gnu11` for C,
+        // `-std=c++20` for C++/CUDA) is chosen per input file by `SourceDialect::std_flag`, which
+        // also drops an explicit flag of the other language family: being invoked as `g++` must
+        // never turn into `-x c -std=c++20`.
+        std_flag,
+        target_triple: Some(target_triple.to_string()),
+        cuda_gpu_arch: cuda_gpu_arch.clone(),
+        cuda_path,
+        prefer_synthetic_cuda_prelude: prefer_synthetic_cuda,
+        extra_frontend_args: frontend_args,
+        forced_dialect,
+        // `-c` hands every object out on its own: each must define the inline functions and
+        // template instantiations it uses. Only a link in this same invocation sees all objects.
+        cross_tu_weak_dedup: !compile_only,
+    };
+
     // Emit Makefile `.d` dependency files (`-MD` / `-MMD` / `-M` / `-MM`).
     if dep_opts.enabled {
         for sp in &source_inputs {
-            let dep_text = format_depfile(&dep_opts, sp, output_path.as_deref(), &[]);
+            let dialect =
+                forced_dialect.unwrap_or_else(|| SourceDialect::detect_for_path(sp, false));
+            let headers = match collect_header_dependencies(
+                sp,
+                dialect,
+                &ast_cfg,
+                dep_opts.exclude_system,
+            ) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("{prog_base}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // System headers were already left out by the scan itself under `-MM` / `-MMD`.
+            let includes: Vec<DepInclude> = headers
+                .into_iter()
+                .map(|path| DepInclude {
+                    path,
+                    is_system: false,
+                })
+                .collect();
+            let dep_text = format_depfile(&dep_opts, sp, output_path.as_deref(), &includes);
             if dep_opts.preprocess_only && dep_opts.output_file.is_none() && output_path.is_none() {
                 print!("{dep_text}");
             } else if let Some(dep_out) =
@@ -458,30 +505,6 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
-
-    let ast_cfg = ClangAstConfig {
-        clang_bin,
-        std_flag: std_flag.or_else(|| {
-            if let Some(xl) = &explicit_x_lang {
-                if xl == "c" {
-                    return Some("-std=gnu11".to_string());
-                }
-                if xl.contains("c++") || xl == "cuda" {
-                    return Some("-std=c++20".to_string());
-                }
-            }
-            if invoked_as_cxx {
-                Some("-std=c++20".to_string())
-            } else {
-                None
-            }
-        }),
-        target_triple: Some(target_triple.to_string()),
-        cuda_gpu_arch: cuda_gpu_arch.clone(),
-        cuda_path,
-        prefer_synthetic_cuda_prelude: prefer_synthetic_cuda,
-        extra_frontend_args: frontend_args,
-    };
 
     // Pure PTX emission mode (`--target=ptx` / `--target=nvptx64`).
     if target_arch == TargetArch::Ptx {
