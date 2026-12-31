@@ -14,6 +14,7 @@
   <a href="docs/architecture.md">v1 Architecture</a> &middot;
   <a href="docs/next_gen_architecture_rfc.md">Next-Gen RFC (v2)</a> &middot;
   <a href="docs/roadmap_and_status.md">Roadmap &amp; Status</a> &middot;
+  <a href="proto/README.md">proto/ Developer Guide</a> &middot;
   <a href="nix/README.md">Nix Flake &amp; stdenv</a> &middot;
   <a href="docs/benchmarks.md">Benchmarks</a> &middot;
   <a href="docs/linux-kernel.md">Linux Kernel Boot</a> &middot;
@@ -132,10 +133,14 @@ Full kernel ABI details, inline-assembly handling, and object accounting are in 
 ## Documentation
 
 ### Next-Generation Multi-Target Algebraic Toolchain (`proto/`) & Nixpkgs `stdenv` (`nix/`)
-- [docs/roadmap_and_status.md](docs/roadmap_and_status.md) — Live next-gen crate matrix (`gpucc-vk`, `gpucc-preproc`, `gpucc-ir`, `gpucc-clang-bridge`, `gpucc-ld`, `gpucc-driver`, `gpucc-ng`), locked 4-ISA scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`), strict Vulkan 1.4 zero-copy `UnifiedBuffer<T>` + `SealedMemfd` zero-`.o` architecture, dual C++17/20 strategy, and 5-rung Nixpkgs graduation ladder (`UCX`/`UCC` $\to$ `CUTLASS`/CuTe $\to$ `NCCL` $\to$ `PyTorch`)
-- [docs/next_gen_architecture_rfc.md](docs/next_gen_architecture_rfc.md) — RFC-0001: Algebraic data-parallel compilation over columnar multi-level IR ("Flat-MLIR"), formal monoids/semirings, single-source `.cu` fatbin ABI, and parallel ELF64 linking
-- [docs/pytorch_nixpkgs_requirements.md](docs/pytorch_nixpkgs_requirements.md) — Source- and binary-verified C++20, CUDA, CMake compiler-ID, and dynamic-linker specification for building `python3Packages.torch` in Nixpkgs
-- [nix/README.md](nix/README.md) — Nix flake (`#gpucc-proto`, `#gpucc-ng`, `#gpucc`, `#gpucc-cc`, `#gpucc-stdenv`), pure sandbox & GPU passthrough setup
+
+Work in progress. It is a separate code base from v1, and at the documented commit its Nix check fails. Start with the status document.
+
+- [docs/roadmap_and_status.md](docs/roadmap_and_status.md) — What is implemented and what is not: locked scope (`aarch64`, `x86_64`, `NVPTX`, `SPIR-V 1.6`; Vulkan 1.4 minimum; no external crates), crate-by-crate status with known gaps, unmerged in-flight work, the 5-rung Nixpkgs graduation ladder (`UCX`/`UCC` C → `UCC` CUDA → `CUTLASS`/CuTe → `NCCL` → `PyTorch`) as checklists, and test results per environment
+- [proto/README.md](proto/README.md) — Developer guide for the Rust workspace: crate layout and dependency graph, building, testing, environment variables, running with and without a GPU
+- [nix/README.md](nix/README.md) — All flake outputs (v1: `#gpucc`, `#gpucc-client`, `#gpucc-cc`, `#gpucc-stdenv`, `#gpucc-test-pkg`, `#gpucc-gpu-test-pkg`; next-gen: `#gpucc-proto`, `#gpucc-ng`, `#gpucc-ir`, `#gpucc-ld`, `#gpucc-vk`, `#gpucc-clang-bridge`, `#gpucc-ng-cc`, `#gpucc-ng-stdenv`, `#gpucc-graduation-suite`), how to run the checks, and sandbox GPU passthrough for v1
+- [docs/next_gen_architecture_rfc.md](docs/next_gen_architecture_rfc.md) — RFC-0001, the design: algebraic data-parallel compilation over a columnar multi-level IR, formal monoids, single-source `.cu` fatbin ABI, and parallel ELF64 linking. It opens with a list of where the implementation diverges from it
+- [docs/pytorch_nixpkgs_requirements.md](docs/pytorch_nixpkgs_requirements.md) — Requirements inventory for building `python3Packages.torch` in Nixpkgs (C++20, CUDA, CMake compiler identification, dynamic linking), with a table of which requirements `proto/` meets today
 
 ### `gpucc` v1 (CUDA / `x86_64` C99 Proof of Concept)
 - [docs/architecture.md](docs/architecture.md) — v1 GPU frontend/backend pipeline, Multi-PCH, and repository layout

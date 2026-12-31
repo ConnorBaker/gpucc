@@ -5,6 +5,8 @@ This document records the source- and binary-verified compiler, CUDA, CMake, and
 - Local PyTorch source checkout (`~/Packages/pytorch-aoti-noexecstack`), and
 - Built `x86_64-linux` and `aarch64-linux` `python3.14-torch-2.15.0-lib` ELF binaries in `/nix/store`.
 
+This is a requirements inventory. It says what a toolchain must do, not what `gpucc` does. The audit inputs above were not re-checked in the 2026-12-31 documentation refresh. For how far the `proto/` implementation is from each requirement, see [§6](#6-implementation-status-against-these-requirements) and [`docs/roadmap_and_status.md`](./roadmap_and_status.md).
+
 ---
 
 ## 1. Nixpkgs Build-Graph & Graduation Ladder
@@ -26,7 +28,7 @@ This document records the source- and binary-verified compiler, CUDA, CMake, and
    - Reporting a custom compiler ID string silently disables SIMD/optimization flags or triggers `#error` across `third_party/sleef/Configure.cmake:193`, `third_party/ideep/mkl-dnn/cmake/platform.cmake:355`, `third_party/fbgemm/external/asmjit/CMakeLists.txt:237`, and CUDA's `crt/host_config.h`.
 2. **CUDA Driver Identification (`CMAKE_CUDA_COMPILER_ID = "NVIDIA"`)**:
    - **Critical Nixpkgs Split-Store Trap**: CMake's `"Clang"` CUDA compiler-ID path assumes a monolithic CUDA root (`${TOOLKIT_ROOT}/include/cuda_runtime.h`). Because Nixpkgs splits `cuda_nvcc`, `cuda_cudart`, and `cccl` across separate `/nix/store` derivations (`setup-cuda-hook.sh`), CMake's `"Clang"` CUDA path aborts immediately.
-   - Therefore, the CUDA driver frontend (`gpucc-nvcc`) must satisfy CMake's `"NVIDIA"` (`nvcc`) contract:
+   - Therefore, the CUDA driver frontend (`gpucc-nvcc`; no such binary exists yet, see §6) must satisfy CMake's `"NVIDIA"` (`nvcc`) contract:
      - `--version` matching `"nvcc: ... Cuda compiler driver ... release X.Y, VX.Y.Z"` (`CUDA_VERSION >= 12.6`);
      - Predefining `__CUDACC__`, `__NVCC__`, `__CUDACC_VER_MAJOR__`, `__CUDACC_VER_MINOR__`, `__CUDACC_VER_BUILD__` (required by CCCL `cuda/std/__cccl/compiler.h`);
      - Accepting `-Xfatbin -compress-all`, `-Xcudafe --diag_suppress=...`, `-Xcompiler[=]flag`, `-gencode[=]arch=compute_XX,code=sm_XX` (including `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`, `sm_121a`), `--expt-relaxed-constexpr`, `--expt-extended-lambda`, and `-rdc=true|false`.
@@ -81,3 +83,32 @@ Verified via `readelf -SW -d -lW -rW` on `/nix/store/*-python3.14-torch-2.15.0*-
    - `caffe2/CMakeLists.txt:793-832` links baseline `.cpp.o` before `*AVX2.cpp.o` and `*AVX512.cpp.o`; COMDAT/weak resolution **must** deterministically select the lowest CLI positional `obj_id` so non-inlined weak helpers never resolve to an AVX-512 copy.
 5. **Required Linker Semantics**:
    - Stateful `--push-state`/`--pop-state` + `--as-needed`/`--no-as-needed` (required by `libtorch.so` wrapper), `--whole-archive`/`--no-whole-archive` (required by `libcpuinfo.a` and `libonnx.a` static `.init_array` operator registration), `--exclude-libs,ALL`, `--version-script` (`libprotobuf.map`) + `.gnu.version`/`.gnu.version_r` consumption, `--symbol-ordering-file` (`CMAKE_LINKER_TYPE=LLD` on AArch64), GNU2 `TLSDESC` + Initial-Exec `TPOFF64`/`TLS_TPREL64` (`DF_STATIC_TLS` for `mimalloc`), CIE-deduplicated `.eh_frame` + binary-searchable `PT_GNU_EH_FRAME` (`.eh_frame_hdr`) + exported weak `_ZTI*`/`_ZTS*`/`_ZTV*` RTTI for cross-DSO `pybind11` exceptions, `patchelf`-clean `PT_DYNAMIC`/`DT_RUNPATH` (`$ORIGIN`), and `PT_GNU_STACK = PF_R | PF_W` (`pytorch-aoti-noexecstack` / glibc 2.41+ `dlopen`).
+
+---
+
+## 6. Implementation Status Against These Requirements
+
+State of `proto/` at `5e8a91b` (2026-12-31). "Tested" means a test in `proto/*/tests` or the Nix graduation suite covers it. No rung of the ladder in §1 has been attempted against the real Nixpkgs package. The per-rung checklist is in [`docs/roadmap_and_status.md` §5](./roadmap_and_status.md#5-five-rung-nixpkgs-graduation-ladder).
+
+| Requirement | Status | Detail |
+| :--- | :--- | :--- |
+| §1 rung 1: C99/C11/GNU17, inline asm, `.S`, depfiles | Partial | Depfiles are tested. The Clang bridge compiles a C subset (no `double`, no mutable globals, no function pointers, no `goto`). The native front end has no preprocessor wired in and lacks bit-fields, attributes, designated initializers, and `va_list`. No `.S` and no inline assembly. `-ftls-model=` is recorded by the CLI parser but no code generator acts on it (`__thread` is rejected by the native front end); `gpucc-ld` links TLS local-exec and initial-exec. |
+| §2.1 host compiler identification | Partial | `gpucc-clang-bridge` answers `--version`, `-v`, `-dumpmachine`, and `-dumpversion` as a GCC 13.3.0-compatible driver and links `libstdc++` through the system `g++`. Tested with hand-written probes, not by running CMake against it. |
+| §2.2 `CMAKE_CUDA_COMPILER_ID = "NVIDIA"` | Partial | `gpucc-driver` produces `nvcc --version` / `-v` text that real CMake modules accept (two `#[ignore]`d tests) and parses the listed `-X…`, `-gencode`, `--expt-*`, and `-rdc` flags. No binary answers as `nvcc`. `gpucc-preproc` predefines the `__CUDACC*` and `__NVCC__` macros, but no compiler uses `gpucc-preproc`. |
+| §2.3 SIMD and OpenMP configure probes | Not started | No vector types, no `<immintrin.h>` / `<arm_neon.h>` / `<arm_sve.h>` support in a code-generating path, no `-fopenmp`. |
+| §3.1 `libstdc++` type-trait intrinsics | Delegated | In the bridge path Clang evaluates them during parsing. The native front end has none. |
+| §3.2 C++20 language, atomics, builtins | Partial | Bridge: a subset (templates, partial specialization, `if constexpr`, lambdas); concepts and the listed library headers are untested; destructors, virtual dispatch, and inheritance layout are miscompiled. Native front end: `__builtin_expect`, `clz`/`ctz`/`popcount`/`bswap`, and a few `__atomic_*` / `__sync_*` operations only. |
+| §4.1, §4.2 extended lambdas, relaxed `constexpr` | Not started | Flags are parsed by `gpucc-driver` and have no effect. |
+| §4.3 `__launch_bounds__`, `__shared__`, `__constant__`, RDC | Not started | Only `threadIdx`, `blockIdx`, `blockDim`, and `gridDim.x` are lowered. `-rdc=true` selects the `__nv_relfatbin` + `__nv_module_id` container layout; no device linking. Work on shared memory, atomics, and launch stubs is on an unmerged branch. |
+| §4.4 inline PTX | Not started | On an unmerged branch. |
+| §5.2 `.nv_fatbin` after `.bss` | Done, opt-in | `gpucc-ld --fatbin-after-bss`. It is not the default, and there is no `SHF_X86_64_LARGE` handling. |
+| §5.3 AArch64 veneers | Done | Fixed-point veneer insertion, tested live on AArch64. The option is `--veneer-range`, not `--stub-group-size`. |
+| §5.4 positional COMDAT / weak precedence | Done for weak symbols | Ties between weak definitions resolve to the lowest input index (`obj_id`), independent of thread count; the resolution lattice is tested for permutation invariance. Not tested against the PyTorch AVX-512 link order. |
+| §5.5 `--push-state` / `--pop-state`, `--as-needed` | Done | Tested. |
+| §5.5 `--whole-archive`, `--exclude-libs`, `--version-script`, `--symbol-ordering-file` | Not started | Rejected as unrecognized options. Version scripts are an in-flight track. `.gnu.version` in input shared objects is read only to skip hidden versions. |
+| §5.5 `TLSDESC` | Not started | In-flight track. |
+| §5.5 initial-exec TLS | Done | `TPOFF64` / `TLS_TPREL64` with `DF_STATIC_TLS` semantics are tested live on AArch64 only. |
+| §5.5 `.eh_frame` CIE deduplication, `.eh_frame_hdr` | Not started | `.eh_frame` is copied through. In-flight track. |
+| §5.5 RTTI export for cross-DSO exceptions | Not started | No exception or RTTI support in either front end. |
+| §5.5 `DT_RUNPATH`, `PT_GNU_STACK = RW` | Done | `-rpath` writes `DT_RUNPATH`; `PT_GNU_STACK` is always `RW`. `patchelf` compatibility has not been tested. |
+| §5.1 DSO scale (hundreds of MiB, multi-GiB fatbins) | Untested | No link of that size has been run. |
