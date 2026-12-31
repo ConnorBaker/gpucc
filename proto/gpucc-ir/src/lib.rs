@@ -4,10 +4,13 @@ pub mod algebra;
 pub mod codegen_aarch64;
 pub mod codegen_ptx;
 pub mod codegen_x86_64;
+pub mod constexpr_eval;
+pub mod cxx_frontend;
 pub mod dyck;
 pub mod elf_obj;
 pub mod expr_ansv;
 pub mod hir;
+pub mod itanium_mangle;
 pub mod layout_euler;
 pub mod lexer;
 pub mod liveness;
@@ -68,7 +71,11 @@ pub fn compile_pipeline<B: ComputeBackend>(
     sources: &[(&str, &str)],
     backend: &B,
 ) -> Result<CompiledPipeline, String> {
-    let hir = lower_sources_to_hir(sources, backend)?;
+    let hir = if cxx_frontend::should_use_cxx_frontend(sources, backend) {
+        cxx_frontend::lower_cxx_sources_to_hir(sources, backend)?
+    } else {
+        lower_sources_to_hir(sources, backend)?
+    };
     let mir = lower_hir_to_mir(&hir, backend);
     let split = split_host_device(&mir);
     Ok(CompiledPipeline { hir, mir, split })
