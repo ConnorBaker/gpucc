@@ -206,6 +206,9 @@ pub enum MirOp {
 
     // Function calls
     /// Stage call argument `aux` from `src0` immediately prior to `Call` / `CallIndirect`.
+    /// `src1 == 1` marks the hidden indirect-result (`sret`) buffer pointer (always `aux == 0`):
+    /// AAPCS64 stages it in `x8` without consuming `x0`; SysV AMD64 and PTX pass it as the
+    /// ordinary first argument (`%rdi`).
     CallArg = 70,
     /// Stage by-value C `struct` call argument `aux`: `src0 (Ptr)` addresses a caller-owned,
     /// zero-padded temporary copy whose stack slot is rounded up to a multiple of 8 bytes, and
@@ -485,6 +488,10 @@ pub struct MirFunc {
     pub blocks: Vec<MirBlock>,
     pub call_symbols: Vec<String>,
     pub liveness: Option<LivenessResult>,
+    /// Parameter `0` is the hidden indirect-result (`sret`) buffer pointer: incoming in AAPCS64
+    /// `x8` (explicit parameters still start at `x0`) or SysV AMD64 `%rdi`; the function returns
+    /// that pointer (`%rax`, as SysV AMD64 §3.2.3 requires).
+    pub has_sret: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1822,7 +1829,9 @@ impl<'a> MirBuilder<'a> {
 
     /// Lower call arguments `hf.call_args[start..end]` and stage them for the following
     /// `Call` / `CallIndirect`.
-    fn lower_and_stage_call_args(&mut self, start: usize, end: usize) {
+    /// `sret_first`: argument `0` is the hidden indirect-result buffer pointer of a
+    /// `HirOpKind::CallSret` and is staged with the `CallArg` `src1 == 1` marker.
+    fn lower_and_stage_call_args(&mut self, start: usize, end: usize, sret_first: bool) {
         // Phase 1: evaluate EVERY argument (including the temporary copies of by-value
         // structs) before staging any of them, so no argument evaluation runs between two
         // `CallArg`s and clobbers already-loaded ABI argument registers.
@@ -1854,7 +1863,7 @@ impl<'a> MirBuilder<'a> {
                 aux: arg_i as u16,
                 dst: NO_VREG,
                 src0: av,
-                src1: 0,
+                src1: u32::from(sret_first && arg_i == 0),
             });
         }
     }
@@ -2979,10 +2988,16 @@ impl<'a> MirBuilder<'a> {
                 callee,
                 args_start,
                 args_len,
+            }
+            | HirOpKind::CallSret {
+                callee,
+                args_start,
+                args_len,
             } => {
+                let is_sret_call = matches!(hop.kind, HirOpKind::CallSret { .. });
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                self.lower_and_stage_call_args(s, e);
+                self.lower_and_stage_call_args(s, e, is_sret_call);
                 let sym_id = self.intern_callee(callee);
                 let dst = if mty == MirType::Void {
                     NO_VREG
@@ -3007,7 +3022,7 @@ impl<'a> MirBuilder<'a> {
                 let fn_ptr = self.lower_op(*callee);
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                self.lower_and_stage_call_args(s, e);
+                self.lower_and_stage_call_args(s, e, false);
                 let dst = if mty == MirType::Void {
                     NO_VREG
                 } else {
@@ -3195,7 +3210,7 @@ fn lower_hir_func(
         });
     }
 
-    flatten_blocks_into_mir_func(
+    let mut mf = flatten_blocks_into_mir_func(
         hf.name.clone(),
         hf.exec_space,
         hf.linkage,
@@ -3208,7 +3223,9 @@ fn lower_hir_func(
         builder.inline_asms,
         builder.blocks_insts,
         builder.call_symbols,
-    )
+    );
+    mf.has_sret = hf.has_sret && !hf.params.is_empty();
+    mf
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3266,6 +3283,7 @@ fn flatten_blocks_into_mir_func(
         blocks,
         call_symbols,
         liveness: None,
+        has_sret: false,
     }
 }
 

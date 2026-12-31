@@ -35,6 +35,10 @@ const R13: u8 = 13;
 const R14: u8 = 14;
 const R15: u8 = 15;
 
+/// SysV AMD64 integer argument registers. A function returning a class in memory
+/// (`MirFunc::has_sret`) receives the hidden result-buffer pointer as MIR parameter `0`, i.e.
+/// in `%rdi` with the explicit parameters shifted to `%rsi`..., and returns that pointer through
+/// its ordinary `Ret` in `%rax` (§3.2.3), so no special casing is needed in this backend.
 const SYSV_INT_ARGS: &[u8] = &[RDI, RSI, RDX, RCX, R8, R9];
 
 const CALLER_GPRS: &[u8] = &[];

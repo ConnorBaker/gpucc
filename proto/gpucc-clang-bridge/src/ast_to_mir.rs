@@ -5210,6 +5210,7 @@ fn flatten_mir_func(
         shared_vars: Vec::new(),
         inline_asms: Vec::new(),
         liveness: None,
+        has_sret: false,
     }
 }
 

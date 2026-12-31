@@ -1065,6 +1065,7 @@ impl RawMirEmitter {
             blocks,
             call_symbols: self.call_symbols,
             liveness: None,
+            has_sret: false,
         }
     }
 }
