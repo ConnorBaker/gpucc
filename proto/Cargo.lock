@@ -25,5 +25,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpucc-preproc"
+version = "0.1.0"
+dependencies = [
+ "gpucc-driver",
+]
+
+[[package]]
 name = "gpucc-vk"
 version = "0.1.0"

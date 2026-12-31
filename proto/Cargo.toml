@@ -6,5 +6,6 @@ members = [
     "gpucc-vk",
     "gpucc-driver",
     "gpucc-ng",
+    "gpucc-preproc",
 ]
 

@@ -1,0 +1,2983 @@
+//! Translation Phases 2–4 Lexer, Blue-Paint (C11 §6.10.3.4) Macro Expander, & String/Paste Engine.
+//!
+//! Capabilities:
+//! - **Phase 2+3 Streaming Scanner (`Phase2Cursor`)**:
+//!   - Transparent `\<LF>` and `\<CRLF>` line splicing with exact 1-based physical line tracking.
+//!   - `//` and `/* ... */` comment stripping replaced by a single space (never fusing adjacent
+//!     tokens such as `int/*c*/x` -> `int x`).
+//!   - String (`"..."`), character (`'...'`), and C++11/20 raw string (`R"delim(...)delim"`)
+//!     preservation (reverting Phase 2 splicing inside raw strings per `[lex.phases]`).
+//! - **Full C11 / C++20 / GNU / CUDA Macro Expander**:
+//!   - Object-like & function-like `#define` (`FOO(a)` requires adjacent `(`, whereas invocation
+//!     `FOO \n (1)` allows arbitrary whitespace and newlines before `(`).
+//!   - Variadic macros (`...` -> `__VA_ARGS__`), GNU named variadics (`args...`), C++20
+//!     `__VA_OPT__(tokens)`, and GNU comma elision (`, ## __VA_ARGS__`).
+//!   - `#param` & `#__VA_OPT__(...)` stringification (escaping `\` and `"` inside string/char
+//!     literals and collapsing internal whitespace runs to single spaces per C11 §6.10.3.2).
+//!   - `lhs ## rhs` placemarker token pasting (C11 §6.10.3.3).
+//!   - Dave Prosser / C11 §6.10.3.4 Hide-Set ("blue paint") recursion prevention.
+//!   - `__FILE__`, `__LINE__`, `__COUNTER__`, and `_Pragma("...")`.
+//!   - Hard `MAX_EXPANSION_TOKENS = 4_194_304` cap against billion-laughs macro bombs.
+
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::cond_dyck::{CondDirective, CondDirectiveKind, CondError};
+use crate::expr_eval::{ExprError, is_known_builtin};
+
+/// Hard expansion token budget protecting against exponential billion-laughs macro bombs.
+pub const MAX_EXPANSION_TOKENS: usize = 4_194_304;
+
+/// Preprocessing token kind (C11 §6.4 `preprocessing-token`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PpTokenKind {
+    Ident(String),
+    PpNumber(String),
+    StringLit(String),
+    CharLit(String),
+    Punct(String),
+    Other(String),
+}
+
+/// Persistent `O(1)`-insert functional hide-set ("blue paint", C11 §6.10.3.4).
+#[derive(Debug, Clone, Default)]
+pub struct HideSet(Option<Arc<HideNode>>);
+
+#[derive(Debug)]
+struct HideNode {
+    name: Arc<str>,
+    next: Option<Arc<HideNode>>,
+}
+
+impl PartialEq for HideSet {
+    fn eq(&self, other: &Self) -> bool {
+        // Set equality: every element of `self` is in `other` and vice versa.
+        let mut cur = self.0.as_deref();
+        while let Some(node) = cur {
+            if !other.contains(&node.name) {
+                return false;
+            }
+            cur = node.next.as_deref();
+        }
+        let mut cur_o = other.0.as_deref();
+        while let Some(node) = cur_o {
+            if !self.contains(&node.name) {
+                return false;
+            }
+            cur_o = node.next.as_deref();
+        }
+        true
+    }
+}
+
+impl Eq for HideSet {}
+
+impl HideSet {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+
+    #[inline]
+    pub fn contains(&self, target: &str) -> bool {
+        let mut cur = self.0.as_deref();
+        while let Some(node) = cur {
+            if node.name.as_ref() == target {
+                return true;
+            }
+            cur = node.next.as_deref();
+        }
+        false
+    }
+
+    #[inline]
+    pub fn with_inserted(&self, name: &Arc<str>) -> Self {
+        if self.contains(name) {
+            return self.clone();
+        }
+        Self(Some(Arc::new(HideNode {
+            name: Arc::clone(name),
+            next: self.0.clone(),
+        })))
+    }
+
+    #[inline]
+    pub fn union_with(&self, other: &Self) -> Self {
+        if self.0.is_none() {
+            return other.clone();
+        }
+        if other.0.is_none() {
+            return self.clone();
+        }
+        let mut acc = other.clone();
+        let mut cur = self.0.as_deref();
+        while let Some(node) = cur {
+            acc = acc.with_inserted(&node.name);
+            cur = node.next.as_deref();
+        }
+        acc
+    }
+
+    pub fn intersect(&self, other: &Self) -> Self {
+        if self.0.is_none() || other.0.is_none() {
+            return Self::empty();
+        }
+        let mut acc = Self::empty();
+        let mut cur = self.0.as_deref();
+        while let Some(node) = cur {
+            if other.contains(&node.name) {
+                acc = acc.with_inserted(&node.name);
+            }
+            cur = node.next.as_deref();
+        }
+        acc
+    }
+}
+
+/// Preprocessing token annotated with spacing, physical line origin, and C11 §6.10.3.4 hide-set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PpToken {
+    pub kind: PpTokenKind,
+    /// True if preceded by horizontal whitespace, a stripped comment, or a newline.
+    pub leading_space: bool,
+    /// True if preceded by at least one newline before this token.
+    pub starts_line: bool,
+    /// 1-based physical line number where this token originated.
+    pub line: u32,
+    /// Hide-set ("blue paint"): persistent set of macro names forbidden from re-expanding on this token.
+    pub hide_set: HideSet,
+}
+
+impl PpToken {
+    pub fn new(kind: PpTokenKind, leading_space: bool, starts_line: bool, line: u32) -> Self {
+        Self {
+            kind,
+            leading_space,
+            starts_line,
+            line,
+            hide_set: HideSet::empty(),
+        }
+    }
+
+    #[inline]
+    pub fn is_painted(&self, macro_name: &str) -> bool {
+        self.hide_set.contains(macro_name)
+    }
+
+    #[inline]
+    pub fn union_hide_set(&mut self, extra: &HideSet) {
+        self.hide_set = self.hide_set.union_with(extra);
+    }
+
+    #[inline]
+    pub fn spelling(&self) -> &str {
+        match &self.kind {
+            PpTokenKind::Ident(s)
+            | PpTokenKind::PpNumber(s)
+            | PpTokenKind::StringLit(s)
+            | PpTokenKind::CharLit(s)
+            | PpTokenKind::Punct(s)
+            | PpTokenKind::Other(s) => s.as_str(),
+        }
+    }
+
+    #[inline]
+    pub fn is_punct(&self, p: &str) -> bool {
+        matches!(&self.kind, PpTokenKind::Punct(s) if s == p)
+    }
+
+    #[inline]
+    pub fn as_ident(&self) -> Option<&str> {
+        match &self.kind {
+            PpTokenKind::Ident(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// Kind of non-fatal diagnostic emitted during preprocessing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarningKind {
+    WarningDirective,
+    MacroRedefined,
+    InvalidTokenPaste,
+    ExtraTokensAfterDirective,
+}
+
+/// Collected non-fatal preprocessor warning (`#warning`, macro redefinition, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreprocWarning {
+    pub file: String,
+    pub line: u32,
+    pub kind: WarningKind,
+    pub message: String,
+}
+
+impl fmt::Display for PreprocWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}: warning: {}", self.file, self.line, self.message)
+    }
+}
+
+/// Preprocessor fatal error with source file and line provenance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreprocError {
+    IoError {
+        path: PathBuf,
+        message: String,
+    },
+    UnterminatedComment {
+        file: String,
+        line: u32,
+    },
+    UnterminatedLiteral {
+        file: String,
+        line: u32,
+    },
+    UnterminatedRawString {
+        file: String,
+        line: u32,
+    },
+    ConditionalNesting {
+        file: String,
+        error: CondError,
+    },
+    InvalidDirective {
+        file: String,
+        line: u32,
+        message: String,
+    },
+    InvalidMacroDef {
+        file: String,
+        line: u32,
+        message: String,
+    },
+    MacroInvocationError {
+        file: String,
+        line: u32,
+        macro_name: String,
+        message: String,
+    },
+    InvalidExpr {
+        file: String,
+        line: u32,
+        error: ExprError,
+    },
+    ErrorDirective {
+        file: String,
+        line: u32,
+        message: String,
+    },
+    IncludeNotFound {
+        file: String,
+        line: u32,
+        header: String,
+        angled: bool,
+        is_next: bool,
+    },
+    IncludeDepthExceeded {
+        file: String,
+        line: u32,
+        max: usize,
+        header: String,
+    },
+    ExpansionLimitExceeded {
+        file: String,
+        line: u32,
+        max: usize,
+    },
+}
+
+impl fmt::Display for PreprocError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::IoError { path, message } => {
+                write!(f, "I/O error reading `{}`: {message}", path.display())
+            }
+            Self::UnterminatedComment { file, line } => {
+                write!(f, "{file}:{line}: unterminated `/*` block comment")
+            }
+            Self::UnterminatedLiteral { file, line } => {
+                write!(f, "{file}:{line}: unterminated string or character literal")
+            }
+            Self::UnterminatedRawString { file, line } => {
+                write!(
+                    f,
+                    "{file}:{line}: malformed or unterminated raw string literal"
+                )
+            }
+            Self::ConditionalNesting { file, error } => {
+                write!(f, "{file}:{error}")
+            }
+            Self::InvalidDirective {
+                file,
+                line,
+                message,
+            } => {
+                write!(f, "{file}:{line}: invalid preprocessing directive: {message}")
+            }
+            Self::InvalidMacroDef {
+                file,
+                line,
+                message,
+            } => {
+                write!(f, "{file}:{line}: invalid `#define`: {message}")
+            }
+            Self::MacroInvocationError {
+                file,
+                line,
+                macro_name,
+                message,
+            } => {
+                write!(
+                    f,
+                    "{file}:{line}: in invocation of macro `{macro_name}`: {message}"
+                )
+            }
+            Self::InvalidExpr { file, line, error } => {
+                write!(f, "{file}:{line}: {error}")
+            }
+            Self::ErrorDirective {
+                file,
+                line,
+                message,
+            } => {
+                write!(f, "{file}:{line}: #error {message}")
+            }
+            Self::IncludeNotFound {
+                file,
+                line,
+                header,
+                angled,
+                is_next,
+            } => {
+                let dir_kw = if *is_next { "#include_next" } else { "#include" };
+                let (l, r) = if *angled { ('<', '>') } else { ('"', '"') };
+                write!(
+                    f,
+                    "{file}:{line}: {dir_kw} {l}{header}{r}: file not found"
+                )
+            }
+            Self::IncludeDepthExceeded {
+                file,
+                line,
+                max,
+                header,
+            } => {
+                write!(
+                    f,
+                    "{file}:{line}: `#include` nesting depth exceeded maximum of {max} while including `{header}`"
+                )
+            }
+            Self::ExpansionLimitExceeded { file, line, max } => {
+                write!(
+                    f,
+                    "{file}:{line}: macro expansion exceeded safety budget of {max} tokens"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PreprocError {}
+
+/// Parsed `#include` / `#include_next` header operand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncludeHeaderSpec {
+    /// `#include "path"`
+    Quoted(String),
+    /// `#include <path>`
+    Angled(String),
+    /// `#include MACRO_EXPR` (C11 §6.10.2p4 computed include)
+    Computed(Vec<PpToken>),
+}
+
+/// Pre-parsed Phase 3 preprocessing directive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectiveKind {
+    If(Vec<PpToken>),
+    Ifdef(String),
+    Ifndef(String),
+    Elif(Vec<PpToken>),
+    Elifdef(String),
+    Elifndef(String),
+    Else,
+    Endif,
+    Define(MacroDef),
+    Undef(String),
+    Include {
+        spec: IncludeHeaderSpec,
+        is_next: bool,
+    },
+    Error(String),
+    Warning(String),
+    Line(Vec<PpToken>),
+    PragmaOnce,
+    PragmaOther(Vec<PpToken>),
+    Null,
+    /// Unrecognized directive `#foo` — ignored inside false `#if 0` blocks, error if active!
+    Unknown {
+        name: String,
+    },
+}
+
+impl DirectiveKind {
+    pub fn as_cond_kind(&self) -> Option<CondDirectiveKind> {
+        match self {
+            Self::If(_) => Some(CondDirectiveKind::If),
+            Self::Ifdef(_) => Some(CondDirectiveKind::Ifdef),
+            Self::Ifndef(_) => Some(CondDirectiveKind::Ifndef),
+            Self::Elif(_) => Some(CondDirectiveKind::Elif),
+            Self::Elifdef(_) => Some(CondDirectiveKind::Elifdef),
+            Self::Elifndef(_) => Some(CondDirectiveKind::Elifndef),
+            Self::Else => Some(CondDirectiveKind::Else),
+            Self::Endif => Some(CondDirectiveKind::Endif),
+            _ => None,
+        }
+    }
+}
+
+/// One pre-sliced logical element of a header or source file (cacheable across TUs!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogicalItem {
+    Directive {
+        line: u32,
+        kind: DirectiveKind,
+        /// Deferred `#define` parse error if malformed (only fatal when executed in active branch!).
+        deferred_err: Option<String>,
+    },
+    CodeTokens(Vec<PpToken>),
+}
+
+/// Object-like or function-like macro signature.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MacroKind {
+    ObjectLike,
+    FunctionLike {
+        params: Vec<String>,
+        /// `None` if non-variadic; `Some("__VA_ARGS__")` for `...`; `Some(name)` for GNU `name...`.
+        variadic_param: Option<String>,
+    },
+}
+
+/// Complete `#define` macro definition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroDef {
+    pub name: String,
+    pub name_arc: Arc<str>,
+    pub kind: MacroKind,
+    pub body: Vec<PpToken>,
+    pub def_file: Arc<str>,
+    pub def_line: u32,
+}
+
+impl MacroDef {
+    /// C11 §6.10.3p2 benign redefinition equality check (parameter names, kind, spelling, and
+    /// internal token spacing match).
+    pub fn is_benign_redefinition_of(&self, other: &Self) -> bool {
+        if self.name != other.name || self.kind != other.kind || self.body.len() != other.body.len()
+        {
+            return false;
+        }
+        for (i, (a, b)) in self.body.iter().zip(other.body.iter()).enumerate() {
+            if a.kind != b.kind {
+                return false;
+            }
+            if i > 0 && a.leading_space != b.leading_space {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ============================================================================
+// Phase 2 + Phase 3 Streaming Cursor & Tokenizer
+// ============================================================================
+
+struct Phase2Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: u32,
+}
+
+impl<'a> Phase2Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        // Strip optional UTF-8 BOM at byte 0.
+        let pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3
+        } else {
+            0
+        };
+        Self {
+            bytes,
+            pos,
+            line: 1,
+        }
+    }
+
+    /// Resolve any `\<LF>` or `\<CRLF>` splices starting at `(pos, line)`.
+    #[inline]
+    fn resolve_splices(&self, mut pos: usize, mut line: u32) -> (usize, u32) {
+        let b = self.bytes;
+        while pos < b.len() && b[pos] == b'\\' {
+            if pos + 1 < b.len() && b[pos + 1] == b'\n' {
+                pos += 2;
+                line += 1;
+            } else if pos + 2 < b.len() && b[pos + 1] == b'\r' && b[pos + 2] == b'\n' {
+                pos += 3;
+                line += 1;
+            } else {
+                break;
+            }
+        }
+        (pos, line)
+    }
+
+    #[inline]
+    fn skip_splices_in_place(&mut self) {
+        let (p, l) = self.resolve_splices(self.pos, self.line);
+        self.pos = p;
+        self.line = l;
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<(u8, u32)> {
+        let (p, l) = self.resolve_splices(self.pos, self.line);
+        self.bytes.get(p).map(|&ch| (ch, l))
+    }
+
+    /// Peek `n` spliced bytes ahead (`n = 0` equals `peek()`).
+    fn peek_nth(&self, n: usize) -> Option<u8> {
+        let (mut p, mut l) = self.resolve_splices(self.pos, self.line);
+        for _ in 0..n {
+            if p >= self.bytes.len() {
+                return None;
+            }
+            if self.bytes[p] == b'\n' {
+                l += 1;
+            }
+            p += 1;
+            (p, l) = self.resolve_splices(p, l);
+        }
+        self.bytes.get(p).copied()
+    }
+
+    #[inline]
+    fn advance(&mut self) -> Option<(u8, u32)> {
+        self.skip_splices_in_place();
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        let ch = self.bytes[self.pos];
+        let ch_line = self.line;
+        self.pos += 1;
+        if ch == b'\n' {
+            self.line += 1;
+        }
+        Some((ch, ch_line))
+    }
+}
+
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
+}
+
+#[inline]
+fn is_ident_continue(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
+}
+
+#[inline]
+fn is_horizontal_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+/// Detect C++11/20 raw string literal prefix (`R"`, `LR"`, `uR"`, `UR"`, `u8R"`) or normal
+/// encoded literal prefix (`L"`, `u"`, `U"`, `u8"`, `L'`, `u'`, `U'`, `u8'`).
+enum LiteralPrefix {
+    RawString(&'static str),
+    NormalString(&'static str),
+    NormalChar(&'static str),
+}
+
+fn check_literal_prefix(cur: &Phase2Cursor<'_>) -> Option<LiteralPrefix> {
+    let b0 = cur.peek_nth(0)?;
+    let b1 = cur.peek_nth(1)?;
+    match b0 {
+        b'R' if b1 == b'"' => Some(LiteralPrefix::RawString("R")),
+        b'L' => match b1 {
+            b'"' => Some(LiteralPrefix::NormalString("L")),
+            b'\'' => Some(LiteralPrefix::NormalChar("L")),
+            b'R' if cur.peek_nth(2) == Some(b'"') => Some(LiteralPrefix::RawString("LR")),
+            _ => None,
+        },
+        b'U' => match b1 {
+            b'"' => Some(LiteralPrefix::NormalString("U")),
+            b'\'' => Some(LiteralPrefix::NormalChar("U")),
+            b'R' if cur.peek_nth(2) == Some(b'"') => Some(LiteralPrefix::RawString("UR")),
+            _ => None,
+        },
+        b'u' => match b1 {
+            b'"' => Some(LiteralPrefix::NormalString("u")),
+            b'\'' => Some(LiteralPrefix::NormalChar("u")),
+            b'R' if cur.peek_nth(2) == Some(b'"') => Some(LiteralPrefix::RawString("uR")),
+            b'8' => match cur.peek_nth(2) {
+                Some(b'"') => Some(LiteralPrefix::NormalString("u8")),
+                Some(b'\'') => Some(LiteralPrefix::NormalChar("u8")),
+                Some(b'R') if cur.peek_nth(3) == Some(b'"') => {
+                    Some(LiteralPrefix::RawString("u8R"))
+                }
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Scan C++11/20 raw string literal `PREFIX"delim(...)delim"` after consuming `PREFIX` and opening `"`.
+///
+/// Inside raw strings, Phase 2 line splicing does NOT occur (raw bytes from `cur.bytes` are kept verbatim).
+fn scan_raw_string_after_open_quote(
+    cur: &mut Phase2Cursor<'_>,
+    prefix: &str,
+    file: &str,
+    tok_line: u32,
+) -> Result<PpTokenKind, PreprocError> {
+    let raw = cur.bytes;
+    let start_pos = cur.pos;
+    let mut p = start_pos;
+
+    // 1. Scan delimiter up to `(`.
+    while p < raw.len() && raw[p] != b'(' {
+        let c = raw[p];
+        if (p - start_pos) >= 16
+            || matches!(
+                c,
+                b' ' | b')' | b'\\' | b'\t' | b'\x0b' | b'\x0c' | b'\r' | b'\n'
+            )
+        {
+            return Err(PreprocError::UnterminatedRawString {
+                file: file.to_string(),
+                line: tok_line,
+            });
+        }
+        p += 1;
+    }
+    if p >= raw.len() {
+        return Err(PreprocError::UnterminatedRawString {
+            file: file.to_string(),
+            line: tok_line,
+        });
+    }
+    let delim = &raw[start_pos..p];
+    p += 1; // skip `(`
+
+    // 2. Scan body until `)delim"`.
+    loop {
+        if p >= raw.len() {
+            return Err(PreprocError::UnterminatedRawString {
+                file: file.to_string(),
+                line: tok_line,
+            });
+        }
+        let c = raw[p];
+        if c == b'\n' {
+            cur.line += 1;
+        }
+        if c == b')' {
+            let after_rparen = p + 1;
+            let end_quote = after_rparen + delim.len();
+            if end_quote < raw.len()
+                && &raw[after_rparen..end_quote] == delim
+                && raw[end_quote] == b'"'
+            {
+                let full_inner = String::from_utf8_lossy(&raw[start_pos..=end_quote]);
+                cur.pos = end_quote + 1;
+                return Ok(PpTokenKind::StringLit(format!("{prefix}\"{full_inner}")));
+            }
+        }
+        p += 1;
+    }
+}
+
+/// Check if a `'` at `cur`'s current position has a matching closing `'` on the same logical line.
+fn has_closing_single_quote_on_line(cur: &Phase2Cursor<'_>) -> bool {
+    let mut sim = Phase2Cursor {
+        bytes: cur.bytes,
+        pos: cur.pos,
+        line: cur.line,
+    };
+    // Consume opening `'`.
+    if sim.advance().map(|(b, _)| b) != Some(b'\'') {
+        return false;
+    }
+    while let Some((b, _)) = sim.advance() {
+        match b {
+            b'\'' => return true,
+            b'\n' => return false,
+            b'\\' => {
+                // Consume escaped char unless it's an unescaped newline.
+                if let Some((esc, _)) = sim.advance() {
+                    if esc == b'\n' {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Scan a normal quoted `"..."` or `'...'` literal after the opening quote has been consumed.
+fn scan_quoted_literal_body(
+    cur: &mut Phase2Cursor<'_>,
+    prefix: &str,
+    quote: u8,
+    file: &str,
+    tok_line: u32,
+) -> Result<String, PreprocError> {
+    let mut buf: Vec<u8> = Vec::with_capacity(32);
+    buf.extend_from_slice(prefix.as_bytes());
+    buf.push(quote);
+
+    while let Some((b, _)) = cur.advance() {
+        if b == b'\n' {
+            return Err(PreprocError::UnterminatedLiteral {
+                file: file.to_string(),
+                line: tok_line,
+            });
+        }
+        if b == b'\r' {
+            continue;
+        }
+        buf.push(b);
+        if b == quote {
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+        if b == b'\\' {
+            let Some((esc, _)) = cur.advance() else {
+                return Err(PreprocError::UnterminatedLiteral {
+                    file: file.to_string(),
+                    line: tok_line,
+                });
+            };
+            if esc == b'\n' {
+                return Err(PreprocError::UnterminatedLiteral {
+                    file: file.to_string(),
+                    line: tok_line,
+                });
+            }
+            buf.push(esc);
+        }
+    }
+
+    Err(PreprocError::UnterminatedLiteral {
+        file: file.to_string(),
+        line: tok_line,
+    })
+}
+
+/// Skip a `/* ... */` block comment after `/*` has already been consumed.
+fn skip_block_comment(
+    cur: &mut Phase2Cursor<'_>,
+    file: &str,
+    open_line: u32,
+) -> Result<(), PreprocError> {
+    while let Some((b, _)) = cur.advance() {
+        if b == b'*' && cur.peek().map(|(n, _)| n) == Some(b'/') {
+            let _ = cur.advance();
+            return Ok(());
+        }
+    }
+    Err(PreprocError::UnterminatedComment {
+        file: file.to_string(),
+        line: open_line,
+    })
+}
+
+/// Skip a `// ...` line comment up to (but NOT consuming!) the terminating unescaped `\n`.
+fn skip_line_comment(cur: &mut Phase2Cursor<'_>) {
+    while let Some((b, _)) = cur.peek() {
+        if b == b'\n' {
+            break;
+        }
+        let _ = cur.advance();
+    }
+}
+
+/// Scan a C11 / C++20 `pp-number` starting with `first_byte` (either `[0-9]` or `.` before `[0-9]`).
+fn scan_pp_number(cur: &mut Phase2Cursor<'_>, first_byte: u8) -> String {
+    let mut buf = Vec::with_capacity(16);
+    buf.push(first_byte);
+
+    while let Some((b, _)) = cur.peek() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
+            let _ = cur.advance();
+            buf.push(b);
+            if matches!(b, b'e' | b'E' | b'p' | b'P')
+                && matches!(cur.peek().map(|(n, _)| n), Some(b'+' | b'-'))
+            {
+                let (sign, _) = cur.advance().unwrap();
+                buf.push(sign);
+            }
+        } else if b == b'\''
+            && cur
+                .peek_nth(1)
+                .is_some_and(|n| n.is_ascii_alphanumeric() || n == b'_')
+        {
+            // C++14 / C23 digit separator `'`: consume `'` and following digit/alnum.
+            let _ = cur.advance();
+            let (next_d, _) = cur.advance().unwrap();
+            buf.push(b'\'');
+            buf.push(next_d);
+        } else {
+            break;
+        }
+    }
+
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Scan a multi-character or single-character punctuator starting with `first` (after comments
+/// starting with `//` and `/*` have already been ruled out).
+fn scan_punct_or_other(cur: &mut Phase2Cursor<'_>, first: u8) -> PpTokenKind {
+    let next1 = cur.peek_nth(0);
+    let next2 = cur.peek_nth(1);
+    let next3 = cur.peek_nth(2);
+
+    // 4-char digraph `%:%:` -> `##`? Keep exact spelling or `%:%:` -> let's handle `...`, `<<=`, `>>=`, `<=>`, `->*`, `%:%:`.
+    if first == b'%' && next1 == Some(b':') && next2 == Some(b'%') && next3 == Some(b':') {
+        let _ = cur.advance();
+        let _ = cur.advance();
+        let _ = cur.advance();
+        return PpTokenKind::Punct("##".to_string());
+    }
+
+    // 3-char punctuators.
+    match (first, next1, next2) {
+        (b'.', Some(b'.'), Some(b'.')) => {
+            let _ = cur.advance();
+            let _ = cur.advance();
+            return PpTokenKind::Punct("...".to_string());
+        }
+        (b'<', Some(b'<'), Some(b'=')) => {
+            let _ = cur.advance();
+            let _ = cur.advance();
+            return PpTokenKind::Punct("<<=".to_string());
+        }
+        (b'>', Some(b'>'), Some(b'=')) => {
+            let _ = cur.advance();
+            let _ = cur.advance();
+            return PpTokenKind::Punct(">>=".to_string());
+        }
+        (b'<', Some(b'='), Some(b'>')) => {
+            let _ = cur.advance();
+            let _ = cur.advance();
+            return PpTokenKind::Punct("<=>".to_string());
+        }
+        (b'-', Some(b'>'), Some(b'*')) => {
+            let _ = cur.advance();
+            let _ = cur.advance();
+            return PpTokenKind::Punct("->*".to_string());
+        }
+        _ => {}
+    }
+
+    // 2-char punctuators.
+    let two: Option<&'static str> = match (first, next1) {
+        (b'#', Some(b'#')) => Some("##"),
+        (b'%', Some(b':')) => Some("#"),
+        (b'<', Some(b'<')) => Some("<<"),
+        (b'>', Some(b'>')) => Some(">>"),
+        (b'<', Some(b'=')) => Some("<="),
+        (b'>', Some(b'=')) => Some(">="),
+        (b'=', Some(b'=')) => Some("=="),
+        (b'!', Some(b'=')) => Some("!="),
+        (b'&', Some(b'&')) => Some("&&"),
+        (b'|', Some(b'|')) => Some("||"),
+        (b'+', Some(b'+')) => Some("++"),
+        (b'-', Some(b'-')) => Some("--"),
+        (b'-', Some(b'>')) => Some("->"),
+        (b':', Some(b':')) => Some("::"),
+        (b'.', Some(b'*')) => Some(".*"),
+        (b'+', Some(b'=')) => Some("+="),
+        (b'-', Some(b'=')) => Some("-="),
+        (b'*', Some(b'=')) => Some("*="),
+        (b'/', Some(b'=')) => Some("/="),
+        (b'%', Some(b'=')) => Some("%="),
+        (b'&', Some(b'=')) => Some("&="),
+        (b'|', Some(b'=')) => Some("|="),
+        (b'^', Some(b'=')) => Some("^="),
+        _ => None,
+    };
+
+    if let Some(p) = two {
+        let _ = cur.advance();
+        return PpTokenKind::Punct(p.to_string());
+    }
+
+    // 1-char standard punctuators.
+    if matches!(
+        first,
+        b'#' | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'.'
+            | b','
+            | b';'
+            | b':'
+            | b'?'
+            | b'~'
+            | b'!'
+            | b'+'
+            | b'-'
+            | b'*'
+            | b'/'
+            | b'%'
+            | b'^'
+            | b'&'
+            | b'|'
+            | b'<'
+            | b'>'
+            | b'='
+    ) {
+        return PpTokenKind::Punct((first as char).to_string());
+    }
+
+    // Multi-byte UTF-8 or stray non-whitespace single char (`@`, `` ` ``, `\`).
+    let mut other = vec![first];
+    if first >= 0x80 {
+        while let Some((cont, _)) = cur.peek() {
+            if (cont & 0xC0) == 0x80 {
+                let _ = cur.advance();
+                other.push(cont);
+            } else {
+                break;
+            }
+        }
+    }
+    PpTokenKind::Other(String::from_utf8_lossy(&other).into_owned())
+}
+
+/// Scan the next preprocessing token on the current line (or across lines when `stop_at_newline`
+/// is `false`). Returns `Ok(None)` at EOF or (when `stop_at_newline == true`) right before `\n`.
+fn next_pp_token(
+    cur: &mut Phase2Cursor<'_>,
+    file: &str,
+    stop_at_newline: bool,
+    had_space: &mut bool,
+    had_newline: &mut bool,
+) -> Result<Option<PpToken>, PreprocError> {
+    loop {
+        let Some((b, b_line)) = cur.peek() else {
+            return Ok(None);
+        };
+
+        if b == b'\n' {
+            if stop_at_newline {
+                return Ok(None);
+            }
+            let _ = cur.advance();
+            *had_space = true;
+            *had_newline = true;
+            continue;
+        }
+
+        if is_horizontal_ws(b) {
+            let _ = cur.advance();
+            *had_space = true;
+            continue;
+        }
+
+        // Check `//` and `/*` comments.
+        if b == b'/' {
+            match cur.peek_nth(1) {
+                Some(b'/') => {
+                    let _ = cur.advance();
+                    let _ = cur.advance();
+                    skip_line_comment(cur);
+                    *had_space = true;
+                    continue;
+                }
+                Some(b'*') => {
+                    let _ = cur.advance();
+                    let _ = cur.advance();
+                    skip_block_comment(cur, file, b_line)?;
+                    *had_space = true;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let leading_space = *had_space;
+        let starts_line = *had_newline;
+        *had_space = false;
+        *had_newline = false;
+
+        // Check literal prefixes (`R"`, `u8R"`, `L"`, `u8'`, etc.) before generic identifiers.
+        if let Some(prefix_kind) = check_literal_prefix(cur) {
+            match prefix_kind {
+                LiteralPrefix::RawString(pfx) => {
+                    for _ in 0..pfx.len() {
+                        let _ = cur.advance();
+                    }
+                    let _ = cur.advance(); // opening `"`
+                    let kind = scan_raw_string_after_open_quote(cur, pfx, file, b_line)?;
+                    return Ok(Some(PpToken::new(kind, leading_space, starts_line, b_line)));
+                }
+                LiteralPrefix::NormalString(pfx) => {
+                    for _ in 0..pfx.len() {
+                        let _ = cur.advance();
+                    }
+                    let _ = cur.advance(); // opening `"`
+                    let lit = scan_quoted_literal_body(cur, pfx, b'"', file, b_line)?;
+                    return Ok(Some(PpToken::new(
+                        PpTokenKind::StringLit(lit),
+                        leading_space,
+                        starts_line,
+                        b_line,
+                    )));
+                }
+                LiteralPrefix::NormalChar(pfx) => {
+                    for _ in 0..pfx.len() {
+                        let _ = cur.advance();
+                    }
+                    if has_closing_single_quote_on_line(cur) {
+                        let _ = cur.advance(); // opening `'`
+                        let lit = scan_quoted_literal_body(cur, pfx, b'\'', file, b_line)?;
+                        return Ok(Some(PpToken::new(
+                            PpTokenKind::CharLit(lit),
+                            leading_space,
+                            starts_line,
+                            b_line,
+                        )));
+                    } else {
+                        return Ok(Some(PpToken::new(
+                            PpTokenKind::Ident(pfx.to_string()),
+                            leading_space,
+                            starts_line,
+                            b_line,
+                        )));
+                    }
+                }
+            }
+        }
+
+        if b == b'"' {
+            let _ = cur.advance();
+            let lit = scan_quoted_literal_body(cur, "", b'"', file, b_line)?;
+            return Ok(Some(PpToken::new(
+                PpTokenKind::StringLit(lit),
+                leading_space,
+                starts_line,
+                b_line,
+            )));
+        }
+
+        if b == b'\'' {
+            if has_closing_single_quote_on_line(cur) {
+                let _ = cur.advance();
+                let lit = scan_quoted_literal_body(cur, "", b'\'', file, b_line)?;
+                return Ok(Some(PpToken::new(
+                    PpTokenKind::CharLit(lit),
+                    leading_space,
+                    starts_line,
+                    b_line,
+                )));
+            } else {
+                let _ = cur.advance();
+                return Ok(Some(PpToken::new(
+                    PpTokenKind::Other("'".to_string()),
+                    leading_space,
+                    starts_line,
+                    b_line,
+                )));
+            }
+        }
+
+        if is_ident_start(b) {
+            let _ = cur.advance();
+            let mut ident = Vec::with_capacity(16);
+            ident.push(b);
+            while let Some((c, _)) = cur.peek() {
+                if is_ident_continue(c) {
+                    let _ = cur.advance();
+                    ident.push(c);
+                } else {
+                    break;
+                }
+            }
+            return Ok(Some(PpToken::new(
+                PpTokenKind::Ident(String::from_utf8_lossy(&ident).into_owned()),
+                leading_space,
+                starts_line,
+                b_line,
+            )));
+        }
+
+        if b.is_ascii_digit() || (b == b'.' && cur.peek_nth(1).is_some_and(|n| n.is_ascii_digit()))
+        {
+            let _ = cur.advance();
+            let num = scan_pp_number(cur, b);
+            return Ok(Some(PpToken::new(
+                PpTokenKind::PpNumber(num),
+                leading_space,
+                starts_line,
+                b_line,
+            )));
+        }
+
+        let _ = cur.advance();
+        let kind = scan_punct_or_other(cur, b);
+        return Ok(Some(PpToken::new(kind, leading_space, starts_line, b_line)));
+    }
+}
+
+/// Lex a standalone snippet (e.g. `-DFOO=VAL` or pasted `lhs ## rhs` token) into `Vec<PpToken>`.
+pub fn lex_tokens_from_str(src: &str, file: &str) -> Result<Vec<PpToken>, PreprocError> {
+    let mut cur = Phase2Cursor::new(src.as_bytes());
+    let mut tokens = Vec::new();
+    let mut had_space = false;
+    let mut had_newline = false;
+    while let Some(tok) = next_pp_token(&mut cur, file, false, &mut had_space, &mut had_newline)? {
+        tokens.push(tok);
+    }
+    Ok(tokens)
+}
+
+/// Skip horizontal spaces and comments on the current directive line (never crossing `\n`).
+fn skip_directive_inline_ws(cur: &mut Phase2Cursor<'_>, file: &str) -> Result<(), PreprocError> {
+    loop {
+        let Some((b, b_line)) = cur.peek() else {
+            return Ok(());
+        };
+        if is_horizontal_ws(b) {
+            let _ = cur.advance();
+            continue;
+        }
+        if b == b'/' {
+            match cur.peek_nth(1) {
+                Some(b'/') => {
+                    let _ = cur.advance();
+                    let _ = cur.advance();
+                    skip_line_comment(cur);
+                    return Ok(());
+                }
+                Some(b'*') => {
+                    let _ = cur.advance();
+                    let _ = cur.advance();
+                    skip_block_comment(cur, file, b_line)?;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        return Ok(());
+    }
+}
+
+/// Read the raw text remainder of an `#error` or `#warning` line (stripping comments and splicing
+/// `\<LF>`, without failing on unmatched apostrophes like `Don't`).
+fn scan_diagnostic_line_message(
+    cur: &mut Phase2Cursor<'_>,
+    file: &str,
+) -> Result<String, PreprocError> {
+    skip_directive_inline_ws(cur, file)?;
+    let mut out: Vec<u8> = Vec::new();
+    while let Some((b, b_line)) = cur.peek() {
+        if b == b'\n' {
+            break;
+        }
+        if b == b'\r' {
+            let _ = cur.advance();
+            continue;
+        }
+        if b == b'/' {
+            match cur.peek_nth(1) {
+                Some(b'/') => {
+                    let _ = cur.advance();
+                    let _ = cur.advance();
+                    skip_line_comment(cur);
+                    break;
+                }
+                Some(b'*') => {
+                    let _ = cur.advance();
+                    let _ = cur.advance();
+                    skip_block_comment(cur, file, b_line)?;
+                    out.push(b' ');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let _ = cur.advance();
+        out.push(b);
+    }
+    Ok(String::from_utf8_lossy(&out).trim().to_string())
+}
+
+/// Scan an `#include` or `#include_next` operand directly from the directive line per C11 §6.10.2.
+fn scan_include_operand(
+    cur: &mut Phase2Cursor<'_>,
+    file: &str,
+    dir_line: u32,
+) -> Result<IncludeHeaderSpec, PreprocError> {
+    skip_directive_inline_ws(cur, file)?;
+    match cur.peek().map(|(b, _)| b) {
+        Some(b'<') => {
+            let _ = cur.advance();
+            let mut hdr = Vec::new();
+            let mut closed = false;
+            while let Some((b, _)) = cur.advance() {
+                if b == b'\n' {
+                    break;
+                }
+                if b == b'>' {
+                    closed = true;
+                    break;
+                }
+                if b != b'\r' {
+                    hdr.push(b);
+                }
+            }
+            if !closed {
+                return Err(PreprocError::InvalidDirective {
+                    file: file.to_string(),
+                    line: dir_line,
+                    message: "unterminated `<...>` header name in `#include`".to_string(),
+                });
+            }
+            // Consume any trailing comments/whitespace on the directive line.
+            let mut hs = false;
+            let mut hn = false;
+            while next_pp_token(cur, file, true, &mut hs, &mut hn)?.is_some() {}
+            Ok(IncludeHeaderSpec::Angled(
+                String::from_utf8_lossy(&hdr).into_owned(),
+            ))
+        }
+        Some(b'"') => {
+            let _ = cur.advance();
+            let mut hdr = Vec::new();
+            let mut closed = false;
+            while let Some((b, _)) = cur.advance() {
+                if b == b'\n' {
+                    break;
+                }
+                if b == b'"' {
+                    closed = true;
+                    break;
+                }
+                if b != b'\r' {
+                    hdr.push(b);
+                }
+            }
+            if !closed {
+                return Err(PreprocError::InvalidDirective {
+                    file: file.to_string(),
+                    line: dir_line,
+                    message: "unterminated `\"...\"` header name in `#include`".to_string(),
+                });
+            }
+            let mut hs = false;
+            let mut hn = false;
+            while next_pp_token(cur, file, true, &mut hs, &mut hn)?.is_some() {}
+            Ok(IncludeHeaderSpec::Quoted(
+                String::from_utf8_lossy(&hdr).into_owned(),
+            ))
+        }
+        _ => {
+            let mut toks = Vec::new();
+            let mut hs = false;
+            let mut hn = false;
+            while let Some(tok) = next_pp_token(cur, file, true, &mut hs, &mut hn)? {
+                toks.push(tok);
+            }
+            Ok(IncludeHeaderSpec::Computed(toks))
+        }
+    }
+}
+
+/// Parse `#define` tokens (everything after the `define` keyword on the directive line).
+pub fn parse_define_from_tokens(
+    tokens: &[PpToken],
+    def_file: &Arc<str>,
+    def_line: u32,
+) -> Result<MacroDef, String> {
+    let Some(first) = tokens.first() else {
+        return Err("missing macro name after `#define`".to_string());
+    };
+    let Some(name) = first.as_ident() else {
+        return Err(format!(
+            "macro name must be an identifier, found `{}`",
+            first.spelling()
+        ));
+    };
+    if name == "defined" {
+        return Err("`defined` cannot be used as a macro name".to_string());
+    }
+
+    // Function-like iff `(` immediately follows `NAME` with NO leading space!
+    if let Some(second) = tokens.get(1)
+        && second.is_punct("(")
+        && !second.leading_space
+        && !second.starts_line
+    {
+        let mut idx = 2usize;
+        let mut params: Vec<String> = Vec::new();
+        let mut variadic_param: Option<String> = None;
+
+        if idx < tokens.len() && tokens[idx].is_punct(")") {
+            idx += 1;
+        } else {
+            loop {
+                if idx >= tokens.len() {
+                    return Err("unterminated parameter list in `#define`".to_string());
+                }
+                if tokens[idx].is_punct("...") {
+                    variadic_param = Some("__VA_ARGS__".to_string());
+                    idx += 1;
+                    if idx >= tokens.len() || !tokens[idx].is_punct(")") {
+                        return Err("`...` must be the last parameter in `#define`".to_string());
+                    }
+                    idx += 1;
+                    break;
+                }
+                let Some(pname) = tokens[idx].as_ident() else {
+                    return Err(format!(
+                        "invalid parameter `{}` in `#define {name}`",
+                        tokens[idx].spelling()
+                    ));
+                };
+                idx += 1;
+
+                // Check GNU named variadic `args...`!
+                if idx < tokens.len() && tokens[idx].is_punct("...") {
+                    if params.iter().any(|p| p == pname) {
+                        return Err(format!("duplicate parameter `{pname}` in `#define {name}`"));
+                    }
+                    variadic_param = Some(pname.to_string());
+                    idx += 1;
+                    if idx >= tokens.len() || !tokens[idx].is_punct(")") {
+                        return Err(
+                            "GNU named variadic `...` must be the last parameter in `#define`"
+                                .to_string(),
+                        );
+                    }
+                    idx += 1;
+                    break;
+                }
+
+                if params.iter().any(|p| p == pname) {
+                    return Err(format!("duplicate parameter `{pname}` in `#define {name}`"));
+                }
+                params.push(pname.to_string());
+
+                if idx < tokens.len() && tokens[idx].is_punct(",") {
+                    idx += 1;
+                    continue;
+                } else if idx < tokens.len() && tokens[idx].is_punct(")") {
+                    idx += 1;
+                    break;
+                } else {
+                    return Err(format!("expected `,` or `)` in `#define {name}`"));
+                }
+            }
+        }
+
+        let mut body = tokens[idx..].to_vec();
+        if let Some(b0) = body.first_mut() {
+            b0.leading_space = false;
+            b0.starts_line = false;
+        }
+        validate_macro_body(&body, Some((&params, variadic_param.as_deref())))?;
+
+        Ok(MacroDef {
+            name: name.to_string(),
+            name_arc: Arc::from(name),
+            kind: MacroKind::FunctionLike {
+                params,
+                variadic_param,
+            },
+            body,
+            def_file: Arc::clone(def_file),
+            def_line,
+        })
+    } else {
+        let mut body = tokens[1..].to_vec();
+        if let Some(b0) = body.first_mut() {
+            b0.leading_space = false;
+            b0.starts_line = false;
+        }
+        validate_macro_body(&body, None)?;
+        Ok(MacroDef {
+            name: name.to_string(),
+            name_arc: Arc::from(name),
+            kind: MacroKind::ObjectLike,
+            body,
+            def_file: Arc::clone(def_file),
+            def_line,
+        })
+    }
+}
+
+fn validate_macro_body(
+    body: &[PpToken],
+    fn_sig: Option<(&[String], Option<&str>)>,
+) -> Result<(), String> {
+    if let Some(first) = body.first()
+        && first.is_punct("##")
+    {
+        return Err("`##` cannot appear at beginning of macro replacement list".to_string());
+    }
+    if let Some(last) = body.last()
+        && last.is_punct("##")
+    {
+        return Err("`##` cannot appear at end of macro replacement list".to_string());
+    }
+
+    if let Some((params, va_param)) = fn_sig {
+        let is_param = |id: &str| params.iter().any(|p| p == id) || va_param == Some(id);
+        let mut i = 0;
+        while i < body.len() {
+            if body[i].is_punct("#") {
+                let Some(next) = body.get(i + 1) else {
+                    return Err(
+                        "`#` at end of function-like macro is not followed by a macro parameter"
+                            .to_string(),
+                    );
+                };
+                match next.as_ident() {
+                    Some("__VA_OPT__") if va_param.is_some() => {}
+                    Some(id) if is_param(id) => {}
+                    _ => {
+                        return Err(format!(
+                            "`#` is not followed by a macro parameter (found `{}`)",
+                            next.spelling()
+                        ));
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Parse a CLI `-D` specification (`"NAME"`, `"NAME=VAL"`, or `"FOO(x)=(x+1)"`) into a [`MacroDef`].
+pub fn parse_cli_define(spec: &str) -> Result<MacroDef, PreprocError> {
+    let (sig, val) = match spec.find('=') {
+        Some(eq) => (&spec[..eq], &spec[eq + 1..]),
+        None => (spec, "1"),
+    };
+    let combined = format!("{sig} {val}");
+    let toks = lex_tokens_from_str(&combined, "<command-line>")?;
+    let def_file: Arc<str> = Arc::from("<command-line>");
+    parse_define_from_tokens(&toks, &def_file, 1).map_err(|message| PreprocError::InvalidMacroDef {
+        file: "<command-line>".to_string(),
+        line: 1,
+        message,
+    })
+}
+
+/// Pre-slice a source or header file into cacheable [`LogicalItem`]s + located conditional
+/// directives for [`crate::cond_dyck::CondMaskMonoid`].
+pub fn slice_logical_items(
+    bytes: &[u8],
+    file_label: &str,
+) -> Result<(Vec<LogicalItem>, Vec<(usize, CondDirective)>), PreprocError> {
+    let def_file: Arc<str> = Arc::from(file_label);
+    let mut cur = Phase2Cursor::new(bytes);
+    let mut items: Vec<LogicalItem> = Vec::new();
+    let mut cond_dirs: Vec<(usize, CondDirective)> = Vec::new();
+    let mut current_code: Vec<PpToken> = Vec::new();
+
+    let mut at_bol = true;
+    let mut had_space = false;
+    let mut had_newline = false;
+
+    while let Some(tok) = next_pp_token(&mut cur, file_label, false, &mut had_space, &mut had_newline)?
+    {
+        let tok_starts_bol = at_bol || tok.starts_line;
+        if tok_starts_bol && tok.is_punct("#") {
+            if !current_code.is_empty() {
+                items.push(LogicalItem::CodeTokens(std::mem::take(&mut current_code)));
+            }
+            let dir_line = tok.line;
+            let (kind, deferred_err) = parse_directive_line(&mut cur, &def_file, dir_line)?;
+            let item_idx = items.len();
+            if let Some(cond_kind) = kind.as_cond_kind() {
+                cond_dirs.push((
+                    item_idx,
+                    CondDirective {
+                        kind: cond_kind,
+                        line: dir_line,
+                    },
+                ));
+            }
+            items.push(LogicalItem::Directive {
+                line: dir_line,
+                kind,
+                deferred_err,
+            });
+            // If a newline terminates the directive line, consume it cleanly and mark `at_bol`.
+            if cur.peek().map(|(b, _)| b) == Some(b'\n') {
+                let _ = cur.advance();
+            }
+            at_bol = true;
+            had_space = false;
+            had_newline = true;
+        } else {
+            at_bol = false;
+            current_code.push(tok);
+        }
+    }
+
+    if !current_code.is_empty() {
+        items.push(LogicalItem::CodeTokens(current_code));
+    }
+
+    Ok((items, cond_dirs))
+}
+
+fn parse_directive_line(
+    cur: &mut Phase2Cursor<'_>,
+    def_file: &Arc<str>,
+    dir_line: u32,
+) -> Result<(DirectiveKind, Option<String>), PreprocError> {
+    let file = def_file.as_ref();
+    let mut hs = false;
+    let mut hn = false;
+    let Some(kw_tok) = next_pp_token(cur, file, true, &mut hs, &mut hn)? else {
+        return Ok((DirectiveKind::Null, None));
+    };
+
+    let Some(kw) = kw_tok.as_ident() else {
+        return Ok((
+            DirectiveKind::Unknown {
+                name: kw_tok.spelling().to_string(),
+            },
+            None,
+        ));
+    };
+
+    match kw {
+        "include" | "include_next" => {
+            let is_next = kw == "include_next";
+            let spec = scan_include_operand(cur, file, dir_line)?;
+            Ok((DirectiveKind::Include { spec, is_next }, None))
+        }
+        "error" => {
+            let msg = scan_diagnostic_line_message(cur, file)?;
+            Ok((DirectiveKind::Error(msg), None))
+        }
+        "warning" => {
+            let msg = scan_diagnostic_line_message(cur, file)?;
+            Ok((DirectiveKind::Warning(msg), None))
+        }
+        _ => {
+            let mut rest = Vec::new();
+            let mut rhs = false;
+            let mut rhn = false;
+            while let Some(t) = next_pp_token(cur, file, true, &mut rhs, &mut rhn)? {
+                rest.push(t);
+            }
+
+            match kw {
+                "if" => Ok((DirectiveKind::If(rest), None)),
+                "elif" => Ok((DirectiveKind::Elif(rest), None)),
+                "ifdef" => match rest.first().and_then(PpToken::as_ident) {
+                    Some(id) => Ok((DirectiveKind::Ifdef(id.to_string()), None)),
+                    None => Ok((
+                        DirectiveKind::Ifdef(String::new()),
+                        Some("expected identifier after `#ifdef`".to_string()),
+                    )),
+                },
+                "ifndef" => match rest.first().and_then(PpToken::as_ident) {
+                    Some(id) => Ok((DirectiveKind::Ifndef(id.to_string()), None)),
+                    None => Ok((
+                        DirectiveKind::Ifndef(String::new()),
+                        Some("expected identifier after `#ifndef`".to_string()),
+                    )),
+                },
+                "elifdef" => match rest.first().and_then(PpToken::as_ident) {
+                    Some(id) => Ok((DirectiveKind::Elifdef(id.to_string()), None)),
+                    None => Ok((
+                        DirectiveKind::Elifdef(String::new()),
+                        Some("expected identifier after `#elifdef`".to_string()),
+                    )),
+                },
+                "elifndef" => match rest.first().and_then(PpToken::as_ident) {
+                    Some(id) => Ok((DirectiveKind::Elifndef(id.to_string()), None)),
+                    None => Ok((
+                        DirectiveKind::Elifndef(String::new()),
+                        Some("expected identifier after `#elifndef`".to_string()),
+                    )),
+                },
+                "else" => Ok((DirectiveKind::Else, None)),
+                "endif" => Ok((DirectiveKind::Endif, None)),
+                "define" => match parse_define_from_tokens(&rest, def_file, dir_line) {
+                    Ok(def) => Ok((DirectiveKind::Define(def), None)),
+                    Err(err_msg) => Ok((
+                        DirectiveKind::Define(MacroDef {
+                            name: String::new(),
+                            name_arc: Arc::from(""),
+                            kind: MacroKind::ObjectLike,
+                            body: Vec::new(),
+                            def_file: Arc::clone(def_file),
+                            def_line: dir_line,
+                        }),
+                        Some(err_msg),
+                    )),
+                },
+                "undef" => match rest.first().and_then(PpToken::as_ident) {
+                    Some(id) if id != "defined" => Ok((DirectiveKind::Undef(id.to_string()), None)),
+                    _ => Ok((
+                        DirectiveKind::Undef(String::new()),
+                        Some("expected valid macro identifier after `#undef`".to_string()),
+                    )),
+                },
+                "line" => Ok((DirectiveKind::Line(rest), None)),
+                "pragma" => {
+                    if rest.len() == 1 && rest[0].as_ident() == Some("once") {
+                        Ok((DirectiveKind::PragmaOnce, None))
+                    } else {
+                        Ok((DirectiveKind::PragmaOther(rest), None))
+                    }
+                }
+                other => Ok((
+                    DirectiveKind::Unknown {
+                        name: other.to_string(),
+                    },
+                    None,
+                )),
+            }
+        }
+    }
+}
+
+// ============================================================================
+// C11 §6.10.3.2 Stringification, §6.10.3.3 Token Pasting, & §6.10.3.4 Expander
+// ============================================================================
+
+/// Escape a raw string content as a valid C string literal `"..."`.
+pub fn make_c_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// C11 §6.10.3.2 `#param` stringification over raw unexpanded argument tokens.
+pub fn stringify_tokens(raw_tokens: &[PpToken], line: u32, leading_space: bool) -> PpToken {
+    let mut out = String::with_capacity(32);
+    out.push('"');
+    for (idx, tok) in raw_tokens.iter().enumerate() {
+        if idx > 0 && tok.leading_space {
+            out.push(' ');
+        }
+        match &tok.kind {
+            PpTokenKind::StringLit(s) | PpTokenKind::CharLit(s) => {
+                for ch in s.chars() {
+                    if ch == '"' || ch == '\\' {
+                        out.push('\\');
+                    }
+                    out.push(ch);
+                }
+            }
+            _ => {
+                for ch in tok.spelling().chars() {
+                    if ch == '\\' {
+                        out.push_str("\\\\");
+                    } else if ch == '"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+        }
+    }
+    out.push('"');
+    PpToken::new(PpTokenKind::StringLit(out), leading_space, false, line)
+}
+
+/// Destringize a `_Pragma("...")` string literal token per C11 §6.10.9p3.
+pub fn destringize_pragma_literal(lit: &str) -> Option<String> {
+    let body = lit
+        .strip_prefix("u8\"")
+        .or_else(|| lit.strip_prefix("L\""))
+        .or_else(|| lit.strip_prefix("u\""))
+        .or_else(|| lit.strip_prefix("U\""))
+        .or_else(|| lit.strip_prefix('"'))?;
+    let inner = body.strip_suffix('"')?;
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+#[derive(Debug, Clone)]
+enum SubstItem {
+    Tok(PpToken),
+    Placemarker { leading_space: bool, line: u32 },
+    PasteOp,
+}
+
+/// Mutable state for macro expansion within a single translation unit.
+pub struct MacroExpander {
+    pub macros: HashMap<String, MacroDef>,
+    pub counter: u64,
+    pub expanded_token_budget_used: usize,
+    pub warnings: Vec<PreprocWarning>,
+}
+
+/// Per-file expansion context (`__FILE__`, `__LINE__` offset, `_Pragma("once")` callback, and
+/// `#if` pseudo-operator callbacks).
+pub struct ExpandContext<'a> {
+    pub logical_file: &'a str,
+    pub line_delta: i64,
+    pub in_if_expr: bool,
+    pub on_pragma_once: &'a mut dyn FnMut(),
+    pub has_include: &'a mut dyn FnMut(&IncludeHeaderSpec, bool) -> bool,
+}
+
+impl Default for MacroExpander {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MacroExpander {
+    pub fn new() -> Self {
+        Self {
+            macros: HashMap::new(),
+            counter: 0,
+            expanded_token_budget_used: 0,
+            warnings: Vec::new(),
+        }
+    }
+
+    /// Check whether `name` is defined (including special builtin macros & `#if` operators).
+    pub fn is_defined(&self, name: &str) -> bool {
+        self.macros.contains_key(name)
+            || matches!(
+                name,
+                "__FILE__"
+                    | "__LINE__"
+                    | "__COUNTER__"
+                    | "__has_include"
+                    | "__has_include_next"
+                    | "__has_builtin"
+            )
+    }
+
+    #[inline]
+    fn charge_tokens(&mut self, n: usize, file: &str, line: u32) -> Result<(), PreprocError> {
+        self.expanded_token_budget_used = self.expanded_token_budget_used.saturating_add(n);
+        if self.expanded_token_budget_used > MAX_EXPANSION_TOKENS {
+            return Err(PreprocError::ExpansionLimitExceeded {
+                file: file.to_string(),
+                line,
+                max: MAX_EXPANSION_TOKENS,
+            });
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn effective_line(phys_line: u32, line_delta: i64) -> u32 {
+        ((phys_line as i64) + line_delta).max(1) as u32
+    }
+
+    /// Define a macro, emitting a non-fatal warning on non-benign redefinition.
+    pub fn define_macro(&mut self, def: MacroDef, warn_file: &str, warn_line: u32) {
+        if let Some(existing) = self.macros.get(&def.name)
+            && !def.is_benign_redefinition_of(existing)
+        {
+            self.warnings.push(PreprocWarning {
+                file: warn_file.to_string(),
+                line: warn_line,
+                kind: WarningKind::MacroRedefined,
+                message: format!(
+                    "`{}` redefined (previous definition at {}:{})",
+                    def.name, existing.def_file, existing.def_line
+                ),
+            });
+        }
+        self.macros.insert(def.name.clone(), def);
+    }
+
+    pub fn undef_macro(&mut self, name: &str) {
+        self.macros.remove(name);
+    }
+
+    /// Expand a sequence of tokens to fixed point respecting C11 §6.10.3.4 blue-paint hide-sets.
+    pub fn expand_tokens(
+        &mut self,
+        input: &[PpToken],
+        ctx: &mut ExpandContext<'_>,
+    ) -> Result<Vec<PpToken>, PreprocError> {
+        let mut queue: VecDeque<PpToken> = input.iter().cloned().collect();
+        let mut output: Vec<PpToken> = Vec::with_capacity(input.len());
+
+        while let Some(tok) = queue.pop_front() {
+            let eff_line = Self::effective_line(tok.line, ctx.line_delta);
+
+            let Some(ident) = tok.as_ident() else {
+                output.push(tok);
+                continue;
+            };
+
+            // 1. In `#if` / `#elif` expressions, evaluate `defined`, `__has_include`,
+            //    `__has_include_next`, and `__has_builtin` before expanding their operands.
+            if ctx.in_if_expr {
+                match ident {
+                    "defined" => {
+                        let is_def = self.consume_defined_operand(
+                            &mut queue,
+                            ctx.logical_file,
+                            eff_line,
+                        )?;
+                        output.push(PpToken::new(
+                            PpTokenKind::PpNumber(if is_def { "1" } else { "0" }.to_string()),
+                            tok.leading_space,
+                            tok.starts_line,
+                            tok.line,
+                        ));
+                        continue;
+                    }
+                    "__has_include" | "__has_include_next" => {
+                        let is_next = ident == "__has_include_next";
+                        let found = self.consume_has_include_operand(
+                            &mut queue,
+                            is_next,
+                            ctx,
+                            eff_line,
+                        )?;
+                        output.push(PpToken::new(
+                            PpTokenKind::PpNumber(if found { "1" } else { "0" }.to_string()),
+                            tok.leading_space,
+                            tok.starts_line,
+                            tok.line,
+                        ));
+                        continue;
+                    }
+                    "__has_builtin" => {
+                        let found = self.consume_has_builtin_operand(
+                            &mut queue,
+                            ctx,
+                            eff_line,
+                        )?;
+                        output.push(PpToken::new(
+                            PpTokenKind::PpNumber(if found { "1" } else { "0" }.to_string()),
+                            tok.leading_space,
+                            tok.starts_line,
+                            tok.line,
+                        ));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            // 2. C11 §6.10.9 `_Pragma("...")` operator.
+            if ident == "_Pragma" && queue.front().is_some_and(|n| n.is_punct("(")) {
+                let _lparen = queue.pop_front();
+                let Some(str_tok) = queue.pop_front() else {
+                    return Err(PreprocError::MacroInvocationError {
+                        file: ctx.logical_file.to_string(),
+                        line: eff_line,
+                        macro_name: "_Pragma".to_string(),
+                        message: "expected string literal inside `_Pragma(...)`".to_string(),
+                    });
+                };
+                let PpTokenKind::StringLit(ref raw_lit) = str_tok.kind else {
+                    return Err(PreprocError::MacroInvocationError {
+                        file: ctx.logical_file.to_string(),
+                        line: eff_line,
+                        macro_name: "_Pragma".to_string(),
+                        message: format!(
+                            "expected string literal inside `_Pragma(...)`, found `{}`",
+                            str_tok.spelling()
+                        ),
+                    });
+                };
+                let Some(rparen) = queue.pop_front() else {
+                    return Err(PreprocError::MacroInvocationError {
+                        file: ctx.logical_file.to_string(),
+                        line: eff_line,
+                        macro_name: "_Pragma".to_string(),
+                        message: "missing closing `)` in `_Pragma(...)`".to_string(),
+                    });
+                };
+                if !rparen.is_punct(")") {
+                    return Err(PreprocError::MacroInvocationError {
+                        file: ctx.logical_file.to_string(),
+                        line: eff_line,
+                        macro_name: "_Pragma".to_string(),
+                        message: "expected `)` after string literal in `_Pragma(...)`".to_string(),
+                    });
+                }
+                if let Some(destr) = destringize_pragma_literal(raw_lit) {
+                    let pragma_toks = lex_tokens_from_str(&destr, ctx.logical_file)?;
+                    if pragma_toks.len() == 1 && pragma_toks[0].as_ident() == Some("once") {
+                        (ctx.on_pragma_once)();
+                    } else if !ctx.in_if_expr && !pragma_toks.is_empty() {
+                        // Emit `#pragma <tokens>` on its own line in preprocessed output.
+                        let mut hash_tok =
+                            PpToken::new(PpTokenKind::Punct("#".to_string()), false, true, tok.line);
+                        hash_tok.starts_line = true;
+                        output.push(hash_tok);
+                        output.push(PpToken::new(
+                            PpTokenKind::Ident("pragma".to_string()),
+                            false,
+                            false,
+                            tok.line,
+                        ));
+                        for (idx, mut pt) in pragma_toks.into_iter().enumerate() {
+                            if idx == 0 {
+                                pt.leading_space = true;
+                            }
+                            pt.starts_line = false;
+                            output.push(pt);
+                        }
+                        if let Some(next_q) = queue.front_mut() {
+                            next_q.starts_line = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // 3. Dynamic builtin macros (`__FILE__`, `__LINE__`, `__COUNTER__`).
+            match ident {
+                "__FILE__" if !tok.is_painted("__FILE__") => {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    output.push(PpToken::new(
+                        PpTokenKind::StringLit(make_c_string_literal(ctx.logical_file)),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                "__LINE__" if !tok.is_painted("__LINE__") => {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    output.push(PpToken::new(
+                        PpTokenKind::PpNumber(eff_line.to_string()),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                "__COUNTER__" if !tok.is_painted("__COUNTER__") => {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    let c = self.counter;
+                    self.counter += 1;
+                    output.push(PpToken::new(
+                        PpTokenKind::PpNumber(c.to_string()),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                _ => {}
+            }
+
+            // 4. C11 §6.10.3.4 blue-paint check!
+            if tok.is_painted(ident) {
+                output.push(tok);
+                continue;
+            }
+
+            let Some(def) = self.macros.get(ident).cloned() else {
+                output.push(tok);
+                continue;
+            };
+
+            match &def.kind {
+                MacroKind::ObjectLike => {
+                    let new_hs = tok.hide_set.with_inserted(&def.name_arc);
+
+                    let substituted = self.substitute_body(
+                        &def.body,
+                        None,
+                        ctx,
+                        tok.line,
+                        eff_line,
+                    )?;
+                    self.charge_tokens(substituted.len().max(1), ctx.logical_file, eff_line)?;
+
+                    if substituted.is_empty() {
+                        // Preserve leading space/newline onto the next token when macro expands to empty!
+                        if let Some(next_tok) = queue.front_mut() {
+                            next_tok.leading_space |= tok.leading_space;
+                            next_tok.starts_line |= tok.starts_line;
+                        }
+                    } else {
+                        for (i, mut st) in substituted.into_iter().enumerate().rev() {
+                            st.union_hide_set(&new_hs);
+                            st.line = tok.line;
+                            if i == 0 {
+                                st.leading_space = tok.leading_space;
+                                st.starts_line = tok.starts_line;
+                            }
+                            queue.push_front(st);
+                        }
+                    }
+                }
+                MacroKind::FunctionLike {
+                    params,
+                    variadic_param,
+                } => {
+                    // Function-like macro only triggers if the next token (across any whitespace/newlines) is `(`.
+                    if !queue.front().is_some_and(|n| n.is_punct("(")) {
+                        output.push(tok);
+                        continue;
+                    }
+
+                    let (raw_args, va_raw, close_hs) = self.collect_macro_args(
+                        &mut queue,
+                        &def.name,
+                        params.len(),
+                        variadic_param.is_some(),
+                        ctx.logical_file,
+                        eff_line,
+                    )?;
+
+                    // Prosser's hide-set intersection rule: `(open_hs ∩ close_hs) ∪ { def.name }`.
+                    let new_hs = tok
+                        .hide_set
+                        .intersect(&close_hs)
+                        .with_inserted(&def.name_arc);
+
+                    // Pre-expand only parameters that are actually referenced in non-`#`, non-`##` positions
+                    // (or `__VA_OPT__` which inspects expanded variadic tokens per C++20 `[cpp.replace]`).
+                    let mut pre_expanded_fixed: Vec<Option<Vec<PpToken>>> =
+                        vec![None; raw_args.len()];
+                    for (p_idx, p_name) in params.iter().enumerate() {
+                        if body_needs_expanded_param(&def.body, p_name) {
+                            pre_expanded_fixed[p_idx] =
+                                Some(self.expand_tokens(&raw_args[p_idx], ctx)?);
+                        }
+                    }
+                    let expanded_va = if let Some(va_name) = variadic_param.as_deref() {
+                        if body_needs_expanded_va(&def.body, va_name) {
+                            Some(self.expand_tokens(&va_raw, ctx)?)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let fn_env = FnSubstEnv {
+                        params,
+                        raw_fixed: &raw_args,
+                        exp_fixed: &pre_expanded_fixed,
+                        variadic_param: variadic_param.as_deref(),
+                        raw_va: &va_raw,
+                        exp_va: expanded_va.as_deref(),
+                    };
+
+                    let substituted = self.substitute_body(
+                        &def.body,
+                        Some(&fn_env),
+                        ctx,
+                        tok.line,
+                        eff_line,
+                    )?;
+                    self.charge_tokens(substituted.len().max(1), ctx.logical_file, eff_line)?;
+
+                    if substituted.is_empty() {
+                        if let Some(next_tok) = queue.front_mut() {
+                            next_tok.leading_space |= tok.leading_space;
+                            next_tok.starts_line |= tok.starts_line;
+                        }
+                    } else {
+                        for (i, mut st) in substituted.into_iter().enumerate().rev() {
+                            st.union_hide_set(&new_hs);
+                            st.line = tok.line;
+                            if i == 0 {
+                                st.leading_space = tok.leading_space;
+                                st.starts_line = tok.starts_line;
+                            }
+                            queue.push_front(st);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(output)
+    }
+
+    fn consume_defined_operand(
+        &self,
+        queue: &mut VecDeque<PpToken>,
+        file: &str,
+        line: u32,
+    ) -> Result<bool, PreprocError> {
+        let Some(first) = queue.pop_front() else {
+            return Err(PreprocError::InvalidDirective {
+                file: file.to_string(),
+                line,
+                message: "expected identifier or `(identifier)` after `defined`".to_string(),
+            });
+        };
+        if first.is_punct("(") {
+            let Some(id_tok) = queue.pop_front() else {
+                return Err(PreprocError::InvalidDirective {
+                    file: file.to_string(),
+                    line,
+                    message: "expected identifier inside `defined(...)`".to_string(),
+                });
+            };
+            let Some(id) = id_tok.as_ident() else {
+                return Err(PreprocError::InvalidDirective {
+                    file: file.to_string(),
+                    line,
+                    message: format!(
+                        "expected identifier inside `defined(...)`, found `{}`",
+                        id_tok.spelling()
+                    ),
+                });
+            };
+            let Some(rparen) = queue.pop_front() else {
+                return Err(PreprocError::InvalidDirective {
+                    file: file.to_string(),
+                    line,
+                    message: "missing closing `)` after `defined(ID`".to_string(),
+                });
+            };
+            if !rparen.is_punct(")") {
+                return Err(PreprocError::InvalidDirective {
+                    file: file.to_string(),
+                    line,
+                    message: "expected `)` after `defined(ID`".to_string(),
+                });
+            }
+            Ok(self.is_defined(id))
+        } else if let Some(id) = first.as_ident() {
+            Ok(self.is_defined(id))
+        } else {
+            Err(PreprocError::InvalidDirective {
+                file: file.to_string(),
+                line,
+                message: format!(
+                    "expected identifier after `defined`, found `{}`",
+                    first.spelling()
+                ),
+            })
+        }
+    }
+
+    fn consume_has_include_operand(
+        &mut self,
+        queue: &mut VecDeque<PpToken>,
+        is_next: bool,
+        ctx: &mut ExpandContext<'_>,
+        line: u32,
+    ) -> Result<bool, PreprocError> {
+        let op_name = if is_next {
+            "__has_include_next"
+        } else {
+            "__has_include"
+        };
+        let Some(lp) = queue.pop_front() else {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: format!("expected `(` after `{op_name}`"),
+            });
+        };
+        if !lp.is_punct("(") {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: format!("expected `(` after `{op_name}`"),
+            });
+        }
+
+        // Collect balanced tokens inside `(...)`.
+        let mut depth = 1usize;
+        let mut inner = Vec::new();
+        while let Some(t) = queue.pop_front() {
+            if t.is_punct("(") {
+                depth += 1;
+                inner.push(t);
+            } else if t.is_punct(")") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(t);
+            } else {
+                inner.push(t);
+            }
+        }
+        if depth != 0 {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: format!("unterminated `{op_name}(...)`"),
+            });
+        }
+
+        let spec = if inner.first().is_some_and(|t| t.is_punct("<"))
+            && inner.last().is_some_and(|t| t.is_punct(">"))
+            && inner.len() >= 2
+        {
+            IncludeHeaderSpec::Angled(reconstruct_header_tokens(&inner[1..inner.len() - 1]))
+        } else if inner.len() == 1
+            && let PpTokenKind::StringLit(ref s) = inner[0].kind
+        {
+            let unquoted = unquote_string_lit(s).ok_or_else(|| PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: format!("invalid string literal `{s}` in `{op_name}`"),
+            })?;
+            IncludeHeaderSpec::Quoted(unquoted)
+        } else {
+            // Macro-expand argument per C++17 `[cpp.cond]`.
+            let expanded = self.expand_tokens(&inner, ctx)?;
+            extract_header_spec_from_expanded(&expanded, ctx.logical_file, line)?
+        };
+
+        Ok((ctx.has_include)(&spec, is_next))
+    }
+
+    fn consume_has_builtin_operand(
+        &mut self,
+        queue: &mut VecDeque<PpToken>,
+        ctx: &mut ExpandContext<'_>,
+        line: u32,
+    ) -> Result<bool, PreprocError> {
+        let Some(lp) = queue.pop_front() else {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: "expected `(` after `__has_builtin`".to_string(),
+            });
+        };
+        if !lp.is_punct("(") {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: "expected `(` after `__has_builtin`".to_string(),
+            });
+        }
+        let mut depth = 1usize;
+        let mut inner = Vec::new();
+        while let Some(t) = queue.pop_front() {
+            if t.is_punct("(") {
+                depth += 1;
+                inner.push(t);
+            } else if t.is_punct(")") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+                inner.push(t);
+            } else {
+                inner.push(t);
+            }
+        }
+        if depth != 0 || inner.is_empty() {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: "expected builtin identifier inside `__has_builtin(...)`".to_string(),
+            });
+        }
+        if inner.len() == 1
+            && let Some(direct_name) = inner[0].as_ident()
+            && is_known_builtin(direct_name)
+        {
+            return Ok(true);
+        }
+        let expanded = self.expand_tokens(&inner, ctx)?;
+        if expanded.len() != 1 {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: "expected single identifier inside `__has_builtin(...)`".to_string(),
+            });
+        }
+        let Some(name) = expanded[0].as_ident() else {
+            return Err(PreprocError::InvalidDirective {
+                file: ctx.logical_file.to_string(),
+                line,
+                message: "expected identifier inside `__has_builtin(...)`".to_string(),
+            });
+        };
+        Ok(is_known_builtin(name))
+    }
+
+    /// Collect raw arguments of a function-like macro invocation starting at `(` on `queue`.
+    fn collect_macro_args(
+        &self,
+        queue: &mut VecDeque<PpToken>,
+        macro_name: &str,
+        num_fixed: usize,
+        is_variadic: bool,
+        file: &str,
+        line: u32,
+    ) -> Result<(Vec<Vec<PpToken>>, Vec<PpToken>, HideSet), PreprocError> {
+        let lp = queue.pop_front().expect("checked `(` at queue front");
+        debug_assert!(lp.is_punct("("));
+
+        let mut raw_comma_split: Vec<Vec<PpToken>> = Vec::new();
+        let mut curr_arg: Vec<PpToken> = Vec::new();
+        let mut depth = 1usize;
+        let mut close_hs: Option<HideSet> = None;
+
+        while let Some(mut t) = queue.pop_front() {
+            // Normalize newlines inside macro arguments into horizontal spaces!
+            if t.starts_line {
+                t.leading_space = true;
+                t.starts_line = false;
+            }
+            if t.is_punct("(") {
+                depth += 1;
+                curr_arg.push(t);
+            } else if t.is_punct(")") {
+                depth -= 1;
+                if depth == 0 {
+                    close_hs = Some(t.hide_set);
+                    break;
+                }
+                curr_arg.push(t);
+            } else if depth == 1 && t.is_punct(",") {
+                if let Some(f) = curr_arg.first_mut() {
+                    f.leading_space = false;
+                }
+                raw_comma_split.push(std::mem::take(&mut curr_arg));
+            } else {
+                curr_arg.push(t);
+            }
+        }
+
+        let Some(close_hs) = close_hs else {
+            return Err(PreprocError::MacroInvocationError {
+                file: file.to_string(),
+                line,
+                macro_name: macro_name.to_string(),
+                message: "unterminated function-like macro invocation (missing `)`)".to_string(),
+            });
+        };
+
+        if let Some(f) = curr_arg.first_mut() {
+            f.leading_space = false;
+        }
+        raw_comma_split.push(curr_arg);
+
+        // Reconcile comma-split slots against `(num_fixed, is_variadic)`.
+        if !is_variadic {
+            if num_fixed == 0 {
+                if raw_comma_split.len() == 1 && raw_comma_split[0].is_empty() {
+                    return Ok((Vec::new(), Vec::new(), close_hs));
+                }
+                return Err(PreprocError::MacroInvocationError {
+                    file: file.to_string(),
+                    line,
+                    macro_name: macro_name.to_string(),
+                    message: format!(
+                        "expected 0 arguments, found {}",
+                        raw_comma_split.len()
+                    ),
+                });
+            }
+            if raw_comma_split.len() != num_fixed {
+                return Err(PreprocError::MacroInvocationError {
+                    file: file.to_string(),
+                    line,
+                    macro_name: macro_name.to_string(),
+                    message: format!(
+                        "expected {num_fixed} arguments, found {}",
+                        raw_comma_split.len()
+                    ),
+                });
+            }
+            Ok((raw_comma_split, Vec::new(), close_hs))
+        } else {
+            // Variadic macro (`...` or `args...`).
+            if num_fixed == 0 {
+                if raw_comma_split.len() == 1 && raw_comma_split[0].is_empty() {
+                    return Ok((Vec::new(), Vec::new(), close_hs));
+                }
+                let joined_va = join_variadic_slots(&raw_comma_split, line);
+                Ok((Vec::new(), joined_va, close_hs))
+            } else {
+                // In GNU C / C++20 / CUDA, calling `LOG(fmt)` with `num_fixed` args (omitting `, ...`)
+                // is legal and binds `va_raw = []`!
+                if raw_comma_split.len() < num_fixed {
+                    return Err(PreprocError::MacroInvocationError {
+                        file: file.to_string(),
+                        line,
+                        macro_name: macro_name.to_string(),
+                        message: format!(
+                            "expected at least {num_fixed} arguments, found {}",
+                            raw_comma_split.len()
+                        ),
+                    });
+                }
+                let fixed = raw_comma_split[..num_fixed].to_vec();
+                let va = if raw_comma_split.len() == num_fixed {
+                    Vec::new()
+                } else {
+                    join_variadic_slots(&raw_comma_split[num_fixed..], line)
+                };
+                Ok((fixed, va, close_hs))
+            }
+        }
+    }
+
+    fn substitute_body(
+        &mut self,
+        body: &[PpToken],
+        fn_env: Option<&FnSubstEnv<'_>>,
+        ctx: &ExpandContext<'_>,
+        call_phys_line: u32,
+        eff_line: u32,
+    ) -> Result<Vec<PpToken>, PreprocError> {
+        let mut items: Vec<SubstItem> = Vec::with_capacity(body.len());
+        let mut carry_space = false;
+        let mut i = 0usize;
+
+        while i < body.len() {
+            let mut tok_space = body[i].leading_space || carry_space;
+            carry_space = false;
+            let tok = &body[i];
+
+            // 1. GNU comma elision: `, ## <va_param>`!
+            if let Some(env) = fn_env
+                && let Some(va_name) = env.variadic_param
+                && tok.is_punct(",")
+                && i + 2 < body.len()
+                && body[i + 1].is_punct("##")
+                && body[i + 2].as_ident() == Some(va_name)
+            {
+                if env.raw_va.is_empty() {
+                    // Elide `,`, `##`, and `__VA_ARGS__` completely!
+                    i += 3;
+                    continue;
+                } else {
+                    // Keep `,` as a normal comma token followed by expanded variadic tokens.
+                    let mut comma_tok = tok.clone();
+                    comma_tok.leading_space = tok_space;
+                    items.push(SubstItem::Tok(comma_tok));
+                    let va_toks = env.exp_va.unwrap_or(env.raw_va);
+                    for (idx, mut vt) in va_toks.iter().cloned().enumerate() {
+                        if idx == 0 {
+                            vt.leading_space = body[i + 2].leading_space;
+                        }
+                        items.push(SubstItem::Tok(vt));
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+
+            // 2. `#param` or `#__VA_OPT__(...)` stringification (in function-like macros).
+            if let Some(env) = fn_env
+                && tok.is_punct("#")
+                && let Some(next) = body.get(i + 1)
+            {
+                if next.as_ident() == Some("__VA_OPT__") && env.variadic_param.is_some() {
+                    let (va_opt_inner, next_idx) =
+                        parse_va_opt_slice(body, i + 1, ctx.logical_file, eff_line)?;
+                    let va_nonempty = !env.exp_va.unwrap_or(env.raw_va).is_empty();
+                    let inner_toks = if va_nonempty {
+                        self.substitute_body(va_opt_inner, Some(env), ctx, call_phys_line, eff_line)?
+                    } else {
+                        Vec::new()
+                    };
+                    items.push(SubstItem::Tok(stringify_tokens(
+                        &inner_toks,
+                        call_phys_line,
+                        tok_space,
+                    )));
+                    i = next_idx;
+                    continue;
+                } else if let Some(pname) = next.as_ident()
+                    && let Some(raw_slice) = env.lookup_raw(pname)
+                {
+                    items.push(SubstItem::Tok(stringify_tokens(
+                        raw_slice,
+                        call_phys_line,
+                        tok_space,
+                    )));
+                    i += 2;
+                    continue;
+                }
+            }
+
+            // 3. `##` token-paste operator.
+            if tok.is_punct("##") {
+                items.push(SubstItem::PasteOp);
+                i += 1;
+                continue;
+            }
+
+            let prev_is_paste = i > 0 && body[i - 1].is_punct("##");
+
+            // 4. C++20 `__VA_OPT__(...)` inside variadic macros.
+            if let Some(env) = fn_env
+                && env.variadic_param.is_some()
+                && tok.as_ident() == Some("__VA_OPT__")
+            {
+                let (va_opt_inner, next_idx) =
+                    parse_va_opt_slice(body, i, ctx.logical_file, eff_line)?;
+                let next_is_paste = body.get(next_idx).is_some_and(|t| t.is_punct("##"));
+                let adj_paste = prev_is_paste || next_is_paste;
+
+                let va_nonempty = !env.exp_va.unwrap_or(env.raw_va).is_empty();
+                let inner_toks = if va_nonempty {
+                    self.substitute_body(va_opt_inner, Some(env), ctx, call_phys_line, eff_line)?
+                } else {
+                    Vec::new()
+                };
+
+                if inner_toks.is_empty() {
+                    if adj_paste {
+                        items.push(SubstItem::Placemarker {
+                            leading_space: tok_space,
+                            line: call_phys_line,
+                        });
+                    } else if tok_space {
+                        carry_space = true;
+                    }
+                } else {
+                    for (idx, mut it) in inner_toks.into_iter().enumerate() {
+                        if idx == 0 {
+                            it.leading_space = tok_space;
+                        }
+                        items.push(SubstItem::Tok(it));
+                    }
+                }
+                i = next_idx;
+                continue;
+            }
+
+            // 5. Macro parameter substitution.
+            if let Some(env) = fn_env
+                && let Some(pname) = tok.as_ident()
+                && let Some(raw_slice) = env.lookup_raw(pname)
+            {
+                let next_is_paste = body.get(i + 1).is_some_and(|t| t.is_punct("##"));
+                let adj_paste = prev_is_paste || next_is_paste;
+                let chosen = if adj_paste {
+                    raw_slice
+                } else {
+                    env.lookup_expanded(pname).unwrap_or(raw_slice)
+                };
+
+                if chosen.is_empty() {
+                    if adj_paste {
+                        items.push(SubstItem::Placemarker {
+                            leading_space: tok_space,
+                            line: call_phys_line,
+                        });
+                    } else if tok_space {
+                        carry_space = true;
+                    }
+                } else {
+                    for (idx, mut at) in chosen.iter().cloned().enumerate() {
+                        if idx == 0 {
+                            at.leading_space = tok_space;
+                        }
+                        items.push(SubstItem::Tok(at));
+                    }
+                }
+                i += 1;
+                continue;
+            }
+
+            // 6. Ordinary literal token from macro replacement list.
+            let mut cloned = tok.clone();
+            if prev_is_paste {
+                tok_space = tok.leading_space;
+            }
+            cloned.leading_space = tok_space;
+            items.push(SubstItem::Tok(cloned));
+            i += 1;
+        }
+
+        // Evaluate `PasteOp`s left-to-right across `items`.
+        self.evaluate_pastes(items, ctx.logical_file, eff_line)
+    }
+
+    fn evaluate_pastes(
+        &mut self,
+        items: Vec<SubstItem>,
+        file: &str,
+        eff_line: u32,
+    ) -> Result<Vec<PpToken>, PreprocError> {
+        let mut stack: Vec<SubstItem> = Vec::with_capacity(items.len());
+        let mut iter = items.into_iter();
+
+        while let Some(item) = iter.next() {
+            if matches!(item, SubstItem::PasteOp) {
+                let Some(lhs) = stack.pop() else {
+                    continue;
+                };
+                let Some(rhs) = iter.next() else {
+                    stack.push(lhs);
+                    break;
+                };
+
+                match (lhs, rhs) {
+                    (
+                        SubstItem::Placemarker {
+                            leading_space,
+                            line,
+                        },
+                        SubstItem::Placemarker { .. },
+                    ) => {
+                        stack.push(SubstItem::Placemarker {
+                            leading_space,
+                            line,
+                        });
+                    }
+                    (SubstItem::Tok(t), SubstItem::Placemarker { .. }) => {
+                        stack.push(SubstItem::Tok(t));
+                    }
+                    (
+                        SubstItem::Placemarker { leading_space, .. },
+                        SubstItem::Tok(mut t),
+                    ) => {
+                        t.leading_space = leading_space;
+                        stack.push(SubstItem::Tok(t));
+                    }
+                    (SubstItem::Tok(l), SubstItem::Tok(r)) => {
+                        let combined_str = format!("{}{}", l.spelling(), r.spelling());
+                        let mut relexed = lex_tokens_from_str(&combined_str, file)?;
+                        let shared_hs = l.hide_set.intersect(&r.hide_set);
+
+                        if relexed.len() == 1 {
+                            let mut fused = relexed.pop().unwrap();
+                            fused.leading_space = l.leading_space;
+                            fused.starts_line = l.starts_line;
+                            fused.line = l.line;
+                            fused.hide_set = shared_hs;
+                            stack.push(SubstItem::Tok(fused));
+                        } else {
+                            self.warnings.push(PreprocWarning {
+                                file: file.to_string(),
+                                line: eff_line,
+                                kind: WarningKind::InvalidTokenPaste,
+                                message: format!(
+                                    "pasting `{}` and `{}` does not form a single valid preprocessing token",
+                                    l.spelling(),
+                                    r.spelling()
+                                ),
+                            });
+                            for (idx, mut rt) in relexed.into_iter().enumerate() {
+                                if idx == 0 {
+                                    rt.leading_space = l.leading_space;
+                                    rt.starts_line = l.starts_line;
+                                }
+                                rt.line = l.line;
+                                rt.hide_set = shared_hs.clone();
+                                stack.push(SubstItem::Tok(rt));
+                            }
+                        }
+                    }
+                    (other_l, other_r) => {
+                        stack.push(other_l);
+                        stack.push(other_r);
+                    }
+                }
+            } else {
+                stack.push(item);
+            }
+        }
+
+        let mut out = Vec::with_capacity(stack.len());
+        for item in stack {
+            if let SubstItem::Tok(t) = item {
+                out.push(t);
+            }
+        }
+        Ok(out)
+    }
+}
+
+struct FnSubstEnv<'a> {
+    params: &'a [String],
+    raw_fixed: &'a [Vec<PpToken>],
+    exp_fixed: &'a [Option<Vec<PpToken>>],
+    variadic_param: Option<&'a str>,
+    raw_va: &'a [PpToken],
+    exp_va: Option<&'a [PpToken]>,
+}
+
+impl<'a> FnSubstEnv<'a> {
+    fn lookup_raw(&self, name: &str) -> Option<&'a [PpToken]> {
+        if self.variadic_param == Some(name) {
+            return Some(self.raw_va);
+        }
+        let idx = self.params.iter().position(|p| p == name)?;
+        Some(&self.raw_fixed[idx])
+    }
+
+    fn lookup_expanded(&self, name: &str) -> Option<&'a [PpToken]> {
+        if self.variadic_param == Some(name) {
+            return self.exp_va;
+        }
+        let idx = self.params.iter().position(|p| p == name)?;
+        self.exp_fixed[idx].as_deref()
+    }
+}
+
+fn body_needs_expanded_param(body: &[PpToken], param: &str) -> bool {
+    for (i, tok) in body.iter().enumerate() {
+        if tok.as_ident() == Some(param) {
+            let after_hash = i > 0 && body[i - 1].is_punct("#");
+            let before_paste = body.get(i + 1).is_some_and(|t| t.is_punct("##"));
+            let after_paste = i > 0 && body[i - 1].is_punct("##");
+            if !after_hash && !before_paste && !after_paste {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn body_needs_expanded_va(body: &[PpToken], va_name: &str) -> bool {
+    for (i, tok) in body.iter().enumerate() {
+        if tok.as_ident() == Some("__VA_OPT__") {
+            return true;
+        }
+        if tok.as_ident() == Some(va_name) {
+            // `, ## __VA_ARGS__` ALSO uses expanded variadic args when non-empty!
+            if i >= 2 && body[i - 2].is_punct(",") && body[i - 1].is_punct("##") {
+                return true;
+            }
+            let after_hash = i > 0 && body[i - 1].is_punct("#");
+            let before_paste = body.get(i + 1).is_some_and(|t| t.is_punct("##"));
+            let after_paste = i > 0 && body[i - 1].is_punct("##");
+            if !after_hash && !before_paste && !after_paste {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_va_opt_slice<'a>(
+    body: &'a [PpToken],
+    va_opt_idx: usize,
+    file: &str,
+    line: u32,
+) -> Result<(&'a [PpToken], usize), PreprocError> {
+    let Some(lp) = body.get(va_opt_idx + 1) else {
+        return Err(PreprocError::MacroInvocationError {
+            file: file.to_string(),
+            line,
+            macro_name: "__VA_OPT__".to_string(),
+            message: "expected `(` after `__VA_OPT__`".to_string(),
+        });
+    };
+    if !lp.is_punct("(") {
+        return Err(PreprocError::MacroInvocationError {
+            file: file.to_string(),
+            line,
+            macro_name: "__VA_OPT__".to_string(),
+            message: "expected `(` after `__VA_OPT__`".to_string(),
+        });
+    }
+    let start = va_opt_idx + 2;
+    let mut idx = start;
+    let mut depth = 1usize;
+    while idx < body.len() {
+        if body[idx].is_punct("(") {
+            depth += 1;
+        } else if body[idx].is_punct(")") {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((&body[start..idx], idx + 1));
+            }
+        }
+        idx += 1;
+    }
+    Err(PreprocError::MacroInvocationError {
+        file: file.to_string(),
+        line,
+        macro_name: "__VA_OPT__".to_string(),
+        message: "unterminated `__VA_OPT__(...)`".to_string(),
+    })
+}
+
+fn join_variadic_slots(slots: &[Vec<PpToken>], line: u32) -> Vec<PpToken> {
+    let mut out = Vec::new();
+    for (s_idx, slot) in slots.iter().enumerate() {
+        if s_idx > 0 {
+            out.push(PpToken::new(
+                PpTokenKind::Punct(",".to_string()),
+                false,
+                false,
+                line,
+            ));
+        }
+        for (t_idx, mut tok) in slot.iter().cloned().enumerate() {
+            if s_idx > 0 && t_idx == 0 {
+                tok.leading_space = true;
+            }
+            out.push(tok);
+        }
+    }
+    out
+}
+
+pub fn unquote_string_lit(s: &str) -> Option<String> {
+    let inner = s.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
+}
+
+pub fn reconstruct_header_tokens(tokens: &[PpToken]) -> String {
+    let mut out = String::new();
+    for (i, t) in tokens.iter().enumerate() {
+        if i > 0 && t.leading_space {
+            out.push(' ');
+        }
+        out.push_str(t.spelling());
+    }
+    out
+}
+
+pub fn extract_header_spec_from_expanded(
+    expanded: &[PpToken],
+    file: &str,
+    line: u32,
+) -> Result<IncludeHeaderSpec, PreprocError> {
+    if expanded.len() == 1
+        && let PpTokenKind::StringLit(ref s) = expanded[0].kind
+        && let Some(unquoted) = unquote_string_lit(s)
+    {
+        return Ok(IncludeHeaderSpec::Quoted(unquoted));
+    }
+    if expanded.len() >= 3
+        && expanded.first().is_some_and(|t| t.is_punct("<"))
+        && expanded.last().is_some_and(|t| t.is_punct(">"))
+    {
+        return Ok(IncludeHeaderSpec::Angled(reconstruct_header_tokens(
+            &expanded[1..expanded.len() - 1],
+        )));
+    }
+    Err(PreprocError::InvalidDirective {
+        file: file.to_string(),
+        line,
+        message: "computed `#include` did not expand to `\"header\"` or `<header>`".to_string(),
+    })
+}
+
+/// Check whether emitting `prev` immediately adjacent to `curr` (with zero spaces) could
+/// accidentally fuse them into a different token if re-lexed.
+fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
+    let ps = prev.spelling();
+    let cs = curr.spelling();
+    let Some(p_last) = ps.bytes().last() else {
+        return false;
+    };
+    let Some(c_first) = cs.bytes().next() else {
+        return false;
+    };
+
+    // Two alphanumeric/ident/number tokens or `Ident` + literal quote (`L` + `"a"` -> `L"a"`).
+    if (is_ident_continue(p_last) || p_last == b'.')
+        && (is_ident_continue(c_first) || c_first == b'.' || c_first == b'"' || c_first == b'\'')
+    {
+        return true;
+    }
+    // Exponent sign fusion: `1e` + `+` -> `1e+`.
+    if matches!(prev.kind, PpTokenKind::PpNumber(_))
+        && matches!(p_last, b'e' | b'E' | b'p' | b'P')
+        && matches!(c_first, b'+' | b'-')
+    {
+        return true;
+    }
+    // Multi-char punctuator or comment fusion (`/` + `*`, `/` + `/`, `-` + `-`, `+` + `+`, `<` + `<`, etc.).
+    matches!(
+        (p_last, c_first),
+        (b'/', b'/' | b'*' | b'=')
+            | (b'+', b'+' | b'=')
+            | (b'-', b'-' | b'=' | b'>')
+            | (b'<', b'<' | b'=')
+            | (b'>', b'>' | b'=')
+            | (b'=', b'=')
+            | (b'!', b'=')
+            | (b'&', b'&' | b'=')
+            | (b'|', b'|' | b'=')
+            | (b'*' | b'%' | b'^', b'=')
+            | (b':', b':')
+            | (b'.', b'.' | b'*')
+            | (b'#', b'#')
+            | (b'%', b':')
+    )
+}
+
+/// Render an expanded preprocessing token stream into valid, token-fusion-safe C/C++/CUDA text.
+pub fn render_tokens_to_text(tokens: &[PpToken]) -> String {
+    if tokens.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(tokens.len() * 6);
+    let mut prev: Option<&PpToken> = None;
+
+    for tok in tokens {
+        if let Some(p) = prev {
+            if tok.starts_line {
+                out.push('\n');
+            } else if tok.leading_space || tokens_would_fuse(p, tok) {
+                out.push(' ');
+            }
+        }
+        out.push_str(tok.spelling());
+        prev = Some(tok);
+    }
+    out.push('\n');
+    out
+}
