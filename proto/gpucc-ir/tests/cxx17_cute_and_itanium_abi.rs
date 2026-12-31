@@ -10,12 +10,17 @@
 //!    order on block exit AND early `return`), and tiled `__global__` GEMM verified on BOTH
 //!    native ARM64 execution AND real NVIDIA `ptxas -arch=sm_90`.
 //! 4. Live bidirectional Itanium C++ ABI cross-linking between `gpucc-ir` `.o` and `/usr/bin/g++ -O2` `.o`
-//!    executing natively on ARM64 hardware.
+//!    executing natively on the host (`aarch64-linux` or `x86_64-linux`).
+//! 5. Red-Team regressions (`redteam_bug*`): indirect-result (`sret`) return and by-value passing of
+//!    non-trivial classes across `g++ -O2`, `break` / `continue` RAII unwinding, dependent-template and
+//!    `::std` substitution mangling, instantiation depth guard, partial-specialization ordering,
+//!    chained member access / implicit composite destructors, and declarator / `static_assert` parsing.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use gpucc_ir::algebra::{ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::itanium_mangle::{
@@ -40,9 +45,10 @@ fn find_ptxas() -> Option<PathBuf> {
     fb.exists().then_some(fb)
 }
 
+/// Per-test scratch directory under the platform temp dir (`$TMPDIR` inside a Nix sandbox).
 fn scratch_dir(name: &str) -> PathBuf {
-    let dir = PathBuf::from(format!(
-        "/tmp/gpucc-ir-cxx17-{}-{}",
+    let dir = std::env::temp_dir().join(format!(
+        "gpucc-ir-cxx17-{}-{}",
         std::process::id(),
         name
     ));
@@ -50,6 +56,117 @@ fn scratch_dir(name: &str) -> PathBuf {
     fs::create_dir_all(&dir).unwrap();
     dir
 }
+
+/// The architecture of the machine running the tests: objects that get linked with the host
+/// `gcc` / `g++` and executed must be emitted for it.
+fn host_target_arch() -> TargetArch {
+    if cfg!(target_arch = "x86_64") {
+        TargetArch::X86_64
+    } else {
+        TargetArch::AArch64
+    }
+}
+
+/// Run `cmd`, asserting success, and return its stdout.
+fn run_ok(cmd: &mut Command, what: &str) -> String {
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("failed to spawn {what}: {e}"));
+    assert!(
+        out.status.success(),
+        "{what} failed ({:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Compile `src` with the host `g++ -std=c++17 <flags> -c` into `dir/<stem>.o`.
+fn gxx_compile(dir: &Path, stem: &str, src: &str, flags: &[&str]) -> PathBuf {
+    let cpp = dir.join(format!("{stem}.cpp"));
+    let obj = dir.join(format!("{stem}.o"));
+    fs::write(&cpp, src).unwrap();
+    run_ok(
+        Command::new("g++")
+            .arg("-std=c++17")
+            .args(flags)
+            .arg("-c")
+            .arg(&cpp)
+            .arg("-o")
+            .arg(&obj),
+        &format!("g++ {flags:?} -c {stem}.cpp"),
+    );
+    obj
+}
+
+/// Compile `src` with `gpucc-ir` for the host into `dir/<stem>.o`.
+fn gpucc_compile(dir: &Path, stem: &str, src: &str) -> PathBuf {
+    let file = format!("{stem}.cpp");
+    let bytes = compile_to_target(&[(&file, src)], host_target_arch(), &SequentialBackend)
+        .unwrap_or_else(|e| panic!("gpucc-ir failed to compile {file}: {e}"));
+    let obj = dir.join(format!("{stem}.o"));
+    fs::write(&obj, bytes).unwrap();
+    obj
+}
+
+/// The error `gpucc-ir` reports for `src`, which must not compile.
+fn gpucc_compile_error(src: &str) -> String {
+    match compile_to_target(&[("rejected.cpp", src)], host_target_arch(), &SequentialBackend) {
+        Ok(_) => panic!("gpucc-ir unexpectedly accepted:\n{src}"),
+        Err(e) => e,
+    }
+}
+
+/// Link `objs` with the host `g++` into `dir/<exe>`, run it, and return its stdout (it must exit 0).
+fn link_and_run(dir: &Path, exe: &str, objs: &[&Path]) -> String {
+    let exe_path = dir.join(exe);
+    run_ok(
+        Command::new("g++").args(objs).arg("-o").arg(&exe_path),
+        &format!("g++ link of {exe}"),
+    );
+    run_ok(&mut Command::new(&exe_path), exe)
+}
+
+/// Names of the function symbols an object file defines (`nm --defined-only`, text / weak).
+fn nm_defined_functions(obj: &Path) -> BTreeSet<String> {
+    run_ok(
+        Command::new("nm").arg("--defined-only").arg(obj),
+        "nm --defined-only",
+    )
+    .lines()
+    .filter_map(|line| {
+        let mut it = line.split_whitespace();
+        let (_addr, kind, name) = (it.next()?, it.next()?, it.next()?);
+        matches!(kind, "T" | "W" | "t").then(|| name.to_string())
+    })
+    .collect()
+}
+
+/// Event-log driver shared by the RAII trace tests: `ev(code)` records, `expect(...)` compares the
+/// result and the exact event sequence, and `finish(tag)` prints `<tag>_OK` when nothing failed.
+const GXX_EVENT_LOG_PRELUDE: &str = r#"
+#include <cstdio>
+#include <vector>
+static std::vector<int> g_log;
+extern "C" void ev(int code) { g_log.push_back(code); }
+static int g_fail = 0;
+static void expect(const char* what, long got, long want, std::vector<int> want_log) {
+    if (!(got == want && g_log == want_log)) {
+        g_fail++;
+        std::printf("FAIL %s: got %ld want %ld; log:", what, got, want);
+        for (int e : g_log) std::printf(" %d", e);
+        std::printf(" | want log:");
+        for (int e : want_log) std::printf(" %d", e);
+        std::printf("\n");
+    }
+    g_log.clear();
+}
+static int finish(const char* tag) {
+    if (g_fail == 0) std::printf("%s_OK\n", tag);
+    return g_fail;
+}
+"#;
 
 fn cxxfilt_demangle(sym: &str) -> String {
     let out = Command::new("c++filt")
@@ -442,7 +559,7 @@ fn constexpr_eval_nttp_if_constexpr_pruning_and_static_assert() {
     let dir = scratch_dir("constexpr_run");
     let obj = compile_to_target(
         &[("valid_constexpr.cpp", valid_constexpr_cpp)],
-        TargetArch::AArch64,
+        host_target_arch(),
         &backend,
     )
     .expect("valid_constexpr.cpp compiled cleanly with pruned `if constexpr` branches");
@@ -687,8 +804,8 @@ fn cute_layout_partial_specialization_tiled_gemm_raii_and_ptxas_sm90() {
         assert_eq!(&cubin[0..4], b"\x7fELF");
     }
 
-    // 2. Verify native ARM64 host execution of CuTe GEMM + variadic fold + lambda + Euler-tour RAII!
-    let arm_obj = emit_target_artifact(&pipeline, TargetArch::AArch64).expect("AArch64 .o emitted");
+    // 2. Verify native host execution of CuTe GEMM + variadic fold + lambda + Euler-tour RAII!
+    let arm_obj = emit_target_artifact(&pipeline, host_target_arch()).expect("host .o emitted");
     let obj_path = dir.join("cute_host.o");
     fs::write(&obj_path, &arm_obj).unwrap();
 
@@ -894,7 +1011,7 @@ fn live_itanium_abi_cross_link_with_gxx_o2_on_arm64() {
     let backend = ParallelCpuBackend::with_threads(4);
     let gpucc_obj = compile_to_target(
         &[("gpucc_impl.cpp", gpucc_impl_cpp)],
-        TargetArch::AArch64,
+        host_target_arch(),
         &backend,
     )
     .expect("gpucc-ir compiled gpucc_impl.cpp");
@@ -1241,7 +1358,7 @@ fn cxx17_auto_references_lambda_captures_all_4_folds_and_nested_raii() {
     // Remove the unused C label line cleanly before compiling
     let clean_cpp = cpp_src.replace("let_unused_check:\n", "");
     let backend = ParallelCpuBackend::with_threads(4);
-    let obj = compile_to_target(&[("deep.cpp", &clean_cpp)], TargetArch::AArch64, &backend)
+    let obj = compile_to_target(&[("deep.cpp", &clean_cpp)], host_target_arch(), &backend)
         .expect("deep.cpp compiled");
     let obj_path = dir.join("deep.o");
     let exe_path = dir.join("deep_bin");
@@ -1352,5 +1469,966 @@ fn cli_end_to_end_cxx17_elf_linkage_and_ptx_targets() {
         );
     }
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// Red-Team regressions
+// ============================================================================
+
+/// Classes shared by the cross-ABI tests. `gpucc-ir` defines the special members (they log
+/// through `ev`); the `g++ -O2` translation unit only sees the declarations.
+const ABI_CLASS_DECLS: &str = r#"
+struct Scoped {
+    int v;
+    Scoped(int x);
+    ~Scoped();
+};
+struct Tracked {
+    int v;
+    Tracked(int x);
+    Tracked(const Tracked& o);
+    ~Tracked();
+};
+struct Wrapper {
+    Scoped inner;
+    int extra;
+};
+struct Big {
+    long a;
+    long b;
+    long c;
+};
+"#;
+
+const ABI_CLASS_DEFS: &str = r#"
+extern "C" void ev(int code);
+Scoped::Scoped(int x) : v(x) { ev(1000 + x); }
+Scoped::~Scoped() { ev(2000 + v); }
+Tracked::Tracked(int x) : v(x) { ev(3000 + x); }
+Tracked::Tracked(const Tracked& o) : v(o.v + 100) { ev(4000 + v); }
+Tracked::~Tracked() { ev(5000 + v); }
+"#;
+
+/// Bug #1: a non-trivial class (or a > 16-byte struct) is returned through the indirect-result
+/// buffer — AAPCS64 `x8`, SysV AMD64 hidden `%rdi` + pointer back in `%rax` — and is constructed
+/// directly in that buffer: exactly one constructor and one destructor per returned prvalue.
+#[test]
+fn redteam_bug01_sret_return_of_nontrivial_class_across_gxx_o2() {
+    let dir = scratch_dir("bug01_sret");
+
+    let gpucc_src = format!(
+        r#"{ABI_CLASS_DECLS}{ABI_CLASS_DEFS}
+Scoped gxx_ret_scoped(int v);
+Wrapper gxx_ret_wrapper(int v);
+Big gxx_ret_big(long a);
+
+// Called by g++ -O2.
+Scoped gpucc_make_scoped(int v) {{ return Scoped(v + 1); }}
+Scoped gpucc_make_scoped_named(int v) {{
+    Scoped s(v);
+    s.v += 2;
+    return s;
+}}
+Scoped gpucc_forward_scoped(int v) {{ return gxx_ret_scoped(v); }}
+Scoped gpucc_make8(int a, int b, int c, int d, int e, int f, int g, int h) {{
+    return Scoped(a + b + c + d + e + f + g + h);
+}}
+Scoped gpucc_pick(int which) {{
+    Scoped keep(70);
+    if (which == 0) {{
+        Scoped local(80);
+        return Scoped(90);
+    }}
+    return Scoped(91);
+}}
+Wrapper gpucc_ret_wrapper(int v) {{ return Wrapper{{Scoped(v), v + 1}}; }}
+Big gpucc_ret_big(long a) {{
+    Big b{{a, a * 2, a * 3}};
+    return b;
+}}
+
+// Calling g++ -O2.
+int gpucc_call_ret(int v) {{
+    Scoped s = gxx_ret_scoped(v);
+    return s.v;
+}}
+int gpucc_call_ret_auto(int v) {{
+    auto s = gxx_ret_scoped(v);
+    return s.v + 1;
+}}
+int gpucc_call_ret_member(int v) {{ return gxx_ret_scoped(v).v + 2; }}
+int gpucc_call_ret_wrapper(int v) {{
+    Wrapper w = gxx_ret_wrapper(v);
+    return w.inner.v * 100 + w.extra;
+}}
+long gpucc_call_big(long a) {{
+    Big b = gxx_ret_big(a);
+    return b.a + b.b + b.c;
+}}
+"#
+    );
+
+    let gxx_src = format!(
+        r#"{GXX_EVENT_LOG_PRELUDE}{ABI_CLASS_DECLS}
+Scoped gxx_ret_scoped(int v) {{ return Scoped(v * 2); }}
+Wrapper gxx_ret_wrapper(int v) {{ return Wrapper{{Scoped(v), v + 1}}; }}
+Big gxx_ret_big(long a) {{ return Big{{a, a * 2, a * 3}}; }}
+
+Scoped gpucc_make_scoped(int v);
+Scoped gpucc_make_scoped_named(int v);
+Scoped gpucc_forward_scoped(int v);
+Scoped gpucc_make8(int a, int b, int c, int d, int e, int f, int g, int h);
+Scoped gpucc_pick(int which);
+Wrapper gpucc_ret_wrapper(int v);
+Big gpucc_ret_big(long a);
+int gpucc_call_ret(int v);
+int gpucc_call_ret_auto(int v);
+int gpucc_call_ret_member(int v);
+int gpucc_call_ret_wrapper(int v);
+long gpucc_call_big(long a);
+
+int main() {{
+    long r;
+    // g++ -O2 calls gpucc-ir: the result object is built in g++'s buffer, destroyed once by g++.
+    {{ Scoped s = gpucc_make_scoped(20); r = s.v; }}
+    expect("gpucc_make_scoped(20)", r, 21, {{1021, 2021}});
+    // Named local: copied into the result (no user copy ctor => memberwise), then the local dies.
+    {{ Scoped s = gpucc_make_scoped_named(5); r = s.v; }}
+    expect("gpucc_make_scoped_named(5)", r, 7, {{1005, 2007, 2007}});
+    // The buffer is forwarded untouched to the nested g++ callee.
+    {{ Scoped s = gpucc_forward_scoped(3); r = s.v; }}
+    expect("gpucc_forward_scoped(3)", r, 6, {{1006, 2006}});
+    // Eight integer arguments fill x0..x7 / spill on x86-64; the result pointer stays separate.
+    {{ Scoped s = gpucc_make8(1, 2, 3, 4, 5, 6, 7, 8); r = s.v; }}
+    expect("gpucc_make8", r, 36, {{1036, 2036}});
+    // Locals die after the result is constructed, innermost first; the result itself survives.
+    {{ Scoped s = gpucc_pick(0); r = s.v; }}
+    expect("gpucc_pick(0)", r, 90, {{1070, 1080, 1090, 2080, 2070, 2090}});
+    {{ Scoped s = gpucc_pick(1); r = s.v; }}
+    expect("gpucc_pick(1)", r, 91, {{1070, 1091, 2070, 2091}});
+    {{ Wrapper w = gpucc_ret_wrapper(8); r = w.inner.v * 100 + w.extra; }}
+    expect("gpucc_ret_wrapper(8)", r, 809, {{1008, 2008}});
+    {{ Big b = gpucc_ret_big(2); r = b.a * 100 + b.b * 10 + b.c; }}
+    expect("gpucc_ret_big(2)", r, 246, {{}});
+
+    // gpucc-ir calls g++ -O2.
+    expect("gpucc_call_ret(20)", gpucc_call_ret(20), 40, {{1040, 2040}});
+    expect("gpucc_call_ret_auto(20)", gpucc_call_ret_auto(20), 41, {{1040, 2040}});
+    expect("gpucc_call_ret_member(4)", gpucc_call_ret_member(4), 10, {{1008, 2008}});
+    expect("gpucc_call_ret_wrapper(6)", gpucc_call_ret_wrapper(6), 607, {{1006, 2006}});
+    expect("gpucc_call_big(5)", gpucc_call_big(5), 30, {{}});
+    return finish("BUG01_SRET");
+}}
+"#
+    );
+
+    // The MIR carries the convention explicitly: the callee is flagged, and each call stages its
+    // result pointer as a marked first argument (`CallArg.src1 == 1`).
+    let pipeline = compile_pipeline(&[("bug01.cpp", gpucc_src.as_str())], &SequentialBackend)
+        .expect("gpucc-ir compiled bug01.cpp");
+    let host_funcs = &pipeline.split.host.funcs;
+    let func = |name: &str| {
+        host_funcs
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing MIR function `{name}`"))
+    };
+    let sret_call_args = |name: &str| {
+        func(name)
+            .insts
+            .iter()
+            .filter(|i| i.op == gpucc_ir::mir::MirOp::CallArg && i.src1 == 1)
+            .count()
+    };
+    assert!(func("_Z17gpucc_make_scopedi").has_sret);
+    assert!(func("_Z13gpucc_ret_bigl").has_sret);
+    assert!(func("_Z17gpucc_ret_wrapperi").has_sret);
+    assert!(!func("_Z14gpucc_call_reti").has_sret);
+    assert_eq!(sret_call_args("_Z14gpucc_call_reti"), 1);
+    assert_eq!(sret_call_args("_Z20gpucc_forward_scopedi"), 1);
+    assert_eq!(sret_call_args("_Z17gpucc_make_scopedi"), 0);
+    assert_eq!(std::mem::size_of::<gpucc_ir::mir::MirInst>(), 16);
+
+    let gpucc_o = gpucc_compile(&dir, "bug01_gpucc", &gpucc_src);
+    let gxx_o = gxx_compile(&dir, "bug01_gxx", &gxx_src, &["-O2", "-Wall", "-Wextra"]);
+    let stdout = link_and_run(&dir, "bug01_bin", &[&gxx_o, &gpucc_o]);
+    assert!(stdout.contains("BUG01_SRET_OK"), "unexpected output:\n{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bug #2: `break` / `continue` destroy exactly the RAII objects of the loop body scopes they
+/// leave (innermost first, reverse declaration order), `continue` in a `for` still runs the step,
+/// and a `for` init-statement object lives until the loop exits.
+#[test]
+fn redteam_bug02_break_continue_raii_event_trace() {
+    let dir = scratch_dir("bug02_loops");
+
+    let loops_src = r#"
+extern "C" void ev(int code);
+
+struct Guard {
+    int id;
+    Guard(int i);
+    ~Guard();
+};
+Guard::Guard(int i) : id(i) { ev(100 + i); }
+Guard::~Guard() { ev(200 + id); }
+
+int loop_trace(int n) {
+    int sum = 0;
+    Guard outer(50);
+    for (int i = 0; i < n; ++i) {
+        Guard a(i);
+        if (i == 1) {
+            Guard inner(60);
+            continue;
+        }
+        Guard b(10 + i);
+        if (i == 3) break;
+        sum += i;
+    }
+    ev(999);
+    return sum;
+}
+
+int for_init_guard(int n) {
+    int acc = 0;
+    for (Guard g(70); acc < n; acc += 2) {
+        Guard body(acc);
+        if (acc == 2) continue;
+        if (acc == 6) break;
+    }
+    ev(998);
+    return acc;
+}
+
+int while_trace() {
+    int i = 0;
+    int hits = 0;
+    while (i < 6) {
+        i += 1;
+        Guard g(i);
+        if (i % 2 == 0) continue;
+        if (i == 5) break;
+        hits += i;
+    }
+    return hits * 10 + i;
+}
+
+int nested(int n) {
+    int c = 0;
+    for (int i = 0; i < n; ++i) {
+        Guard o(i);
+        for (int j = 0; j < n; ++j) {
+            if (j == 2) break;
+            if (j == 0) continue;
+            c += 10;
+        }
+        c += 1;
+    }
+    return c;
+}
+
+int ret_in_loop(int n) {
+    Guard outer(40);
+    for (int i = 0; i < n; ++i) {
+        Guard a(i);
+        if (i == 2) return i * 7;
+    }
+    return -1;
+}
+
+constexpr int cx_sum(int n) {
+    int s = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i == 2) continue;
+        if (i == 5) break;
+        s += i;
+    }
+    return s;
+}
+static_assert(cx_sum(10) == 8, "constexpr for: continue runs the step, break stops");
+
+constexpr int cx_while(int n) {
+    int s = 0;
+    int i = 0;
+    while (true) {
+        i += 1;
+        if (i > n) break;
+        if (i % 2 == 0) continue;
+        s += i;
+    }
+    return s;
+}
+static_assert(cx_while(7) == 16, "constexpr while: break / continue");
+
+int cx_runtime() { return cx_sum(10) * 100 + cx_while(7); }
+"#;
+
+    let driver_src = format!(
+        r#"{GXX_EVENT_LOG_PRELUDE}
+int loop_trace(int n);
+int for_init_guard(int n);
+int while_trace();
+int nested(int n);
+int ret_in_loop(int n);
+int cx_runtime();
+
+int main() {{
+    expect("loop_trace", loop_trace(5), 2,
+           {{150, 100, 110, 210, 200, 101, 160, 260, 201, 102, 112, 212, 202,
+             103, 113, 213, 203, 999, 250}});
+    expect("for_init_guard", for_init_guard(100), 6,
+           {{170, 100, 200, 102, 202, 104, 204, 106, 206, 270, 998}});
+    expect("while_trace", while_trace(), 45,
+           {{101, 201, 102, 202, 103, 203, 104, 204, 105, 205}});
+    expect("nested", nested(3), 33, {{100, 200, 101, 201, 102, 202}});
+    expect("ret_in_loop", ret_in_loop(5), 14, {{140, 100, 200, 101, 201, 102, 202, 240}});
+    expect("cx_runtime", cx_runtime(), 816, {{}});
+    return finish("BUG02_LOOPS");
+}}
+"#
+    );
+
+    let driver_o = gxx_compile(&dir, "bug02_driver", &driver_src, &["-O2", "-Wall", "-Wextra"]);
+    // Same source through gpucc-ir and through g++ itself: both must produce the expected trace.
+    let gpucc_o = gpucc_compile(&dir, "bug02_gpucc", loops_src);
+    let gxx_ref_o = gxx_compile(&dir, "bug02_gxx_ref", loops_src, &["-O2"]);
+    let gpucc_out = link_and_run(&dir, "bug02_gpucc_bin", &[&driver_o, &gpucc_o]);
+    let gxx_out = link_and_run(&dir, "bug02_gxx_bin", &[&driver_o, &gxx_ref_o]);
+    assert!(gxx_out.contains("BUG02_LOOPS_OK"), "g++ reference disagrees:\n{gxx_out}");
+    assert!(gpucc_out.contains("BUG02_LOOPS_OK"), "unexpected output:\n{gpucc_out}");
+
+    // Jump statements outside a loop are rejected instead of being miscompiled.
+    let err = gpucc_compile_error("int f(int x) { if (x) break; return x; }");
+    assert!(err.contains("`break` statement is not inside a loop"), "{err}");
+    let err = gpucc_compile_error("int f(int x) { continue; return x; }");
+    assert!(err.contains("`continue` statement is not inside a loop"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bug #3: a by-value class parameter passed by invisible reference. A prvalue argument is the
+/// parameter object itself (one constructor, one destructor); an lvalue argument is copied
+/// through `T(const T&)` when the class declares one (two constructors, two destructors).
+#[test]
+fn redteam_bug03_by_value_class_argument_elision_and_copy_ctor_balance() {
+    let dir = scratch_dir("bug03_byval");
+
+    let gpucc_src = format!(
+        r#"{ABI_CLASS_DECLS}{ABI_CLASS_DEFS}
+int gxx_take_scoped_val(Scoped s, int k);
+int gxx_take_tracked(Tracked t);
+Scoped gxx_ret_scoped(int v);
+
+int gpucc_take_scoped(Scoped s, int k) {{ return s.v * k; }}
+int gpucc_take_tracked(Tracked t) {{ return t.v; }}
+
+int gpucc_call_take_prvalue() {{ return gxx_take_scoped_val(Scoped(12), 5); }}
+int gpucc_call_take_call_result() {{ return gxx_take_scoped_val(gxx_ret_scoped(4), 3); }}
+int gpucc_call_take_lvalue() {{
+    Scoped s(7);
+    return gxx_take_scoped_val(s, 3);
+}}
+int take_tracked(Tracked t) {{ return t.v; }}
+int gpucc_call_take_tracked() {{
+    Tracked t(1);
+    return gxx_take_tracked(t) * 1000 + take_tracked(t);
+}}
+int gpucc_call_take_tracked_prvalue() {{ return gxx_take_tracked(Tracked(6)); }}
+int gpucc_copy_init_tracked() {{
+    Tracked a(2);
+    Tracked b(a);
+    Tracked c = b;
+    return c.v;
+}}
+"#
+    );
+
+    let gxx_src = format!(
+        r#"{GXX_EVENT_LOG_PRELUDE}{ABI_CLASS_DECLS}
+int gxx_take_scoped_val(Scoped s, int k) {{ return s.v * k; }}
+int gxx_take_tracked(Tracked t) {{ return t.v; }}
+Scoped gxx_ret_scoped(int v) {{ return Scoped(v * 2); }}
+
+int gpucc_take_scoped(Scoped s, int k);
+int gpucc_take_tracked(Tracked t);
+int gpucc_call_take_prvalue();
+int gpucc_call_take_call_result();
+int gpucc_call_take_lvalue();
+int gpucc_call_take_tracked();
+int gpucc_call_take_tracked_prvalue();
+int gpucc_copy_init_tracked();
+
+int main() {{
+    long r;
+    // g++ -O2 owns the argument objects it passes to gpucc-ir (destroyed at the end of each
+    // full-expression, i.e. before `expect` looks at the log).
+    r = gpucc_take_scoped(Scoped(6), 7);
+    expect("gpucc_take_scoped(Scoped(6), 7)", r, 42, {{1006, 2006}});
+    r = gpucc_take_tracked(Tracked(9));
+    expect("gpucc_take_tracked(Tracked(9))", r, 9, {{3009, 5009}});
+    {{
+        Tracked t(3);
+        r = gpucc_take_tracked(t);
+        expect("gpucc_take_tracked(lvalue)", r, 103, {{3003, 4103, 5103}});
+    }}
+    expect("~Tracked of the g++ lvalue", 0, 0, {{5003}});
+
+    // Prvalue arguments: constructed once, straight into the parameter object.
+    expect("gxx_take_scoped_val(Scoped(12), 5)", gpucc_call_take_prvalue(), 60, {{1012, 2012}});
+    expect("gxx_take_scoped_val(gxx_ret_scoped(4), 3)", gpucc_call_take_call_result(), 24,
+           {{1008, 2008}});
+    expect("gxx_take_tracked(Tracked(6))", gpucc_call_take_tracked_prvalue(), 6, {{3006, 5006}});
+    // Lvalue without a user copy constructor: memberwise copy, both objects destroyed.
+    expect("gxx_take_scoped_val(s, 3)", gpucc_call_take_lvalue(), 21, {{1007, 2007, 2007}});
+    // Lvalue with `Tracked(const Tracked&)`: one copy construction per by-value pass, and every
+    // constructed object is destroyed exactly once (parameter objects first, `t` last).
+    expect("take_tracked(t)", gpucc_call_take_tracked(), 101101,
+           {{3001, 4101, 4101, 5101, 5101, 5001}});
+    // Copy-initialization from an lvalue runs the copy constructor too.
+    expect("Tracked b(a); Tracked c = b;", gpucc_copy_init_tracked(), 202,
+           {{3002, 4102, 4202, 5202, 5102, 5002}});
+    return finish("BUG03_BYVAL");
+}}
+"#
+    );
+
+    let gpucc_o = gpucc_compile(&dir, "bug03_gpucc", &gpucc_src);
+    let gxx_o = gxx_compile(&dir, "bug03_gxx", &gxx_src, &["-O2", "-Wall", "-Wextra"]);
+    let stdout = link_and_run(&dir, "bug03_bin", &[&gxx_o, &gpucc_o]);
+    assert!(stdout.contains("BUG03_BYVAL_OK"), "unexpected output:\n{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bugs #1 and #3, differentially: every constructor / copy constructor / destructor event of a
+/// mix of class prvalues (qualified `ns::S(...)` temporaries, by-value operator results, class
+/// templates, aggregates with non-trivial members, loops with `break` / `continue`) matches
+/// `g++ -std=c++17 -O2 -fno-elide-constructors` — i.e. C++17 guaranteed elision without NRVO —
+/// event for event. Constructor arguments are evaluated exactly once.
+#[test]
+fn redteam_bug01_03_class_prvalue_ctor_dtor_events_match_gxx() {
+    let dir = scratch_dir("bug01_03_differential");
+    let src = r#"
+extern "C" void ev(int code);
+namespace ns {
+struct S {
+    int v;
+    S(int x) : v(x) { ev(4000 + v); }
+    ~S() { ev(5000 + v); }
+};
+struct V2 {
+    int x;
+    int y;
+    V2(int a, int b) : x(a), y(b) { ev(6000 + x * 10 + y); }
+    V2(const V2& o) : x(o.x), y(o.y) { ev(7000 + x * 10 + y); }
+    ~V2() { ev(8000 + x * 10 + y); }
+    V2 operator+(const V2& r) const { return V2(x + r.x, y + r.y); }
+    V2 scaled(int k) const { return V2(x * k, y * k); }
+};
+S make_s(int v) { return ns::S(v); }
+}
+struct Big3 { long a; long b; long c; };
+struct Holder { ns::V2 v; ns::S s; int tag; };
+template<typename T> struct Cell {
+    T item;
+    int n;
+    Cell(int a, int b) : item(a), n(b) {}
+};
+template<typename T> T make_from(int v) { return T(v); }
+template<typename T> int item_of(Cell<T> c) { return c.item.v + c.n; }
+
+Big3 big_id(Big3 b) { return b; }
+Big3 big_make(long a) { return Big3{a, a + 1, a + 2}; }
+ns::V2 pick(bool first, const ns::V2& a, const ns::V2& b) {
+    if (first) return a;
+    return b;
+}
+Holder make_holder(int k) { return Holder{ns::V2(k, k + 1), ns::S(k + 2), k + 3}; }
+int sum_holder(Holder h) { return h.v.x + h.v.y + h.s.v + h.tag; }
+
+int scenario(int which) {
+    if (which == 0) { ns::S a = ns::make_s(1); return a.v; }
+    if (which == 1) { ns::V2 a(1, 2); ns::V2 b(3, 4); ns::V2 c = a + b; return c.x * 10 + c.y; }
+    if (which == 2) { ns::V2 a(1, 2); ns::V2 c = a.scaled(3); return c.x * 10 + c.y; }
+    if (which == 3) { ns::V2 a(1, 2); ns::V2 b(3, 4); ns::V2 c = pick(false, a, b); return c.x * 10 + c.y; }
+    if (which == 4) { Big3 b = big_id(big_make(5)); return (int)(b.a + b.b + b.c); }
+    if (which == 5) { Holder h = make_holder(1); return sum_holder(h); }
+    if (which == 6) { Cell<ns::S> c(7, 8); return item_of(c); }
+    if (which == 7) { auto s = make_from<ns::S>(9); return s.v; }
+    if (which == 8) { ns::S a = ns::S(ns::S(3)); return a.v; }
+    if (which == 9) {
+        int acc = 0;
+        int i = 0;
+        while (true) {
+            ns::S s = ns::make_s(i);
+            i += 1;
+            if (i == 2) continue;
+            if (i > 3) break;
+            acc += s.v;
+        }
+        return acc;
+    }
+    if (which == 10) { ns::V2 a(1, 1); ns::V2 b = a; ns::V2 c(b); return c.x + c.y; }
+    if (which == 11) { Holder h = make_holder(2); Holder h2 = h; return h2.v.x + h2.s.v; }
+    return -1;
+}
+"#;
+    let driver_src = r#"
+#include <cstdio>
+#include <vector>
+static std::vector<int> g_log;
+extern "C" void ev(int code) { g_log.push_back(code); }
+int scenario(int which);
+int main() {
+    for (int w = 0; w <= 11; ++w) {
+        int r = scenario(w);
+        std::printf("%d -> %d:", w, r);
+        for (int e : g_log) std::printf(" %d", e);
+        std::printf("\n");
+        g_log.clear();
+    }
+    return 0;
+}
+"#;
+    let driver_o = gxx_compile(&dir, "diff_driver", driver_src, &["-O2"]);
+    let gpucc_o = gpucc_compile(&dir, "diff_gpucc", src);
+    let gxx_ref_o = gxx_compile(&dir, "diff_gxx_ref", src, &["-O2", "-fno-elide-constructors"]);
+    let gpucc_out = link_and_run(&dir, "diff_gpucc_bin", &[&driver_o, &gpucc_o]);
+    let gxx_out = link_and_run(&dir, "diff_gxx_bin", &[&driver_o, &gxx_ref_o]);
+    assert_eq!(gpucc_out, gxx_out, "gpucc-ir and g++ disagree on the event traces");
+    // Spot checks so a g++ behavior change cannot silently redefine "expected".
+    for line in [
+        "0 -> 1: 4001 5001",
+        "1 -> 46: 6012 6034 6046 8046 8034 8012",
+        "5 -> 10: 6012 4003 7012 5003 8012 5003 8012",
+        "8 -> 3: 4003 5003",
+        "9 -> 2: 4000 5000 4001 5001 4002 5002 4003 5003",
+        "10 -> 2: 6011 7011 7011 8011 8011 8011",
+    ] {
+        assert!(gpucc_out.lines().any(|l| l == line), "missing `{line}` in:\n{gpucc_out}");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bugs #4 and #5: dependent class-template specializations in function-template signatures
+/// (`const ns::Box<T, -5>&` keeps `T` as `T_`) and substitution of `::std` prefixes, compared
+/// symbol-for-symbol against `g++` via `nm`.
+#[test]
+fn redteam_bug04_05_dependent_template_and_std_substitution_mangling_nm_differential() {
+    let dir = scratch_dir("bug04_05_mangle");
+
+    let src = r#"
+namespace ns { template<typename T, int N> struct Box { T v; }; }
+template<typename T> T unbox_dep(const ns::Box<T, -5>& b, const T* p) { return b.v + *p; }
+template<typename T, int N> T unbox_n(const ns::Box<T, N>& b) { return b.v; }
+template<typename T, int N> T two(const ns::Box<T, N>& a, ns::Box<long, N>* b, ns::Box<T, N>* c) { return a.v; }
+template<typename T> int ptrbox(ns::Box<T*, 3>* b, ns::Box<const T&, 3>* c) { return 0; }
+template int unbox_dep<int>(const ns::Box<int, -5>&, const int*);
+template int unbox_n<int, 7>(const ns::Box<int, 7>&);
+template int two<int, 7>(const ns::Box<int, 7>&, ns::Box<long, 7>*, ns::Box<int, 7>*);
+template int ptrbox<int>(ns::Box<int*, 3>*, ns::Box<const int&, 3>*);
+
+namespace std {
+    template<class A, class B> struct pair { A a; B b; };
+    namespace sub { struct Alpha { int a; }; struct Beta { int b; }; }
+}
+long sum_pairs(const std::pair<long, long>& a, const std::pair<long, long>& b) { return a.a + b.b; }
+long mix_pairs(const std::pair<long, long>& a, const std::pair<int, int>& b) { return a.a + b.b; }
+int sub_ab(const std::sub::Alpha& a, const std::sub::Beta& b) { return a.a + b.b; }
+int sub_many(int* p0, int** p1, const int* p2, const long* p3, long** p4,
+             const std::sub::Alpha& a, const std::sub::Beta& b) { return a.a + b.b; }
+namespace std {
+    int stdfn(const sub::Alpha& a, const sub::Beta& b, pair<int, int>* p, pair<long, int>* q) { return 0; }
+}
+"#;
+
+    let gxx_o = gxx_compile(&dir, "mangle_gxx", src, &["-O0"]);
+    let gpucc_o = gpucc_compile(&dir, "mangle_gpucc", src);
+    let gxx_syms = nm_defined_functions(&gxx_o);
+    let gpucc_syms = nm_defined_functions(&gpucc_o);
+    assert_eq!(
+        gpucc_syms, gxx_syms,
+        "gpucc-ir and g++ disagree on the mangled function symbols"
+    );
+
+    for expected in [
+        // Bug #4: byte-for-byte with g++.
+        "_Z9unbox_depIiET_RKN2ns3BoxIS0_Lin5EEEPKS0_",
+        "_Z7unbox_nIiLi7EET_RKN2ns3BoxIS0_XT0_EEE",
+        "_Z3twoIiLi7EET_RKN2ns3BoxIS0_XT0_EEEPNS2_IlXT0_EEEPS3_",
+        "_Z6ptrboxIiEiPN2ns3BoxIPT_Li3EEEPNS1_IRKS2_Li3EEE",
+        // Bug #5: a repeated `std::` entity is a substitution, not a second `St...`.
+        "_Z9sum_pairsRKSt4pairIllES2_",
+        "_Z9mix_pairsRKSt4pairIllERKS_IiiE",
+        "_Z6sub_abRKNSt3sub5AlphaERKNS_4BetaE",
+        "_Z8sub_manyPiPS_PKiPKlPPlRKNSt3sub5AlphaERKNS7_4BetaE",
+        "_ZSt5stdfnRKNSt3sub5AlphaERKNS_4BetaEPSt4pairIiiEPS6_IliE",
+    ] {
+        assert!(gxx_syms.contains(expected), "g++ lacks `{expected}`: {gxx_syms:?}");
+        assert!(gpucc_syms.contains(expected), "gpucc-ir lacks `{expected}`: {gpucc_syms:?}");
+    }
+    assert_eq!(
+        cxxfilt_demangle("_Z9unbox_depIiET_RKN2ns3BoxIS0_Lin5EEEPKS0_"),
+        "int unbox_dep<int>(ns::Box<int, -5> const&, int const*)"
+    );
+
+    // The mangler itself: `std::pair<long, long>` twice, and the dependent `X T0_ E` argument.
+    let pair_ll = || {
+        MangleType::LValueRef(Box::new(MangleType::Const(Box::new(MangleType::Named(vec![
+            NameSegment::ident("std"),
+            NameSegment::ident_with_targs(
+                "pair",
+                vec![
+                    MangleTemplateArg::Type(MangleType::Builtin(BuiltinType::Long)),
+                    MangleTemplateArg::Type(MangleType::Builtin(BuiltinType::Long)),
+                ],
+            ),
+        ])))))
+    };
+    let sum_pairs = mangle_function(&MangleFuncDecl {
+        linkage: AbiLinkage::CxxItanium,
+        path: vec![NameSegment::ident("sum_pairs")],
+        is_const_method: false,
+        is_volatile_method: false,
+        ret_ty: None,
+        param_tys: vec![pair_ll(), pair_ll()],
+    });
+    assert_eq!(sum_pairs, "_Z9sum_pairsRKSt4pairIllES2_");
+
+    let unbox_n = mangle_function(&MangleFuncDecl {
+        linkage: AbiLinkage::CxxItanium,
+        path: vec![NameSegment::ident_with_targs(
+            "unbox_n",
+            vec![
+                MangleTemplateArg::Type(MangleType::Builtin(BuiltinType::Int)),
+                MangleTemplateArg::Integral {
+                    ty: BuiltinType::Int,
+                    value: 7,
+                },
+            ],
+        )],
+        is_const_method: false,
+        is_volatile_method: false,
+        ret_ty: Some(MangleType::TemplateParam(0)),
+        param_tys: vec![MangleType::LValueRef(Box::new(MangleType::Const(Box::new(
+            MangleType::Named(vec![
+                NameSegment::ident("ns"),
+                NameSegment::ident_with_targs(
+                    "Box",
+                    vec![
+                        MangleTemplateArg::Type(MangleType::TemplateParam(0)),
+                        MangleTemplateArg::TemplateParamExpr(1),
+                    ],
+                ),
+            ]),
+        ))))],
+    });
+    assert_eq!(unbox_n, "_Z7unbox_nIiLi7EET_RKN2ns3BoxIS0_XT0_EEE");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bug #6: runaway template instantiation (`bad_tmpl<N>` -> `bad_tmpl<N + 1>` -> ...) stops at
+/// depth 128 with a clean error instead of overflowing the stack, in well under 100 ms; deep
+/// but finite recursion still compiles.
+#[test]
+fn redteam_bug06_template_instantiation_depth_guard() {
+    let expect_depth_error = |what: &str, src: &str| {
+        // Best of three, so a loaded test machine cannot fake a slow compile.
+        let mut best = Duration::MAX;
+        let mut err = String::new();
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            err = gpucc_compile_error(src);
+            best = best.min(t0.elapsed());
+        }
+        assert!(
+            err.contains("template instantiation depth exceeds maximum of 128"),
+            "{what}: unexpected error: {err}"
+        );
+        assert!(
+            best < Duration::from_millis(100),
+            "{what}: depth guard took {best:?} (expected < 100 ms)"
+        );
+        err
+    };
+
+    let err = expect_depth_error(
+        "constexpr function template",
+        r#"
+        template<int N> constexpr int bad_tmpl() { return bad_tmpl<N + 1>(); }
+        static_assert(bad_tmpl<0>() == 0, "never evaluated");
+        int main() { return 0; }
+        "#,
+    );
+    assert!(err.contains("bad_tmpl"), "{err}");
+    expect_depth_error(
+        "runtime function template",
+        r#"
+        template<int N> int bad_rt() { return bad_rt<N + 1>(); }
+        int main() { return bad_rt<0>(); }
+        "#,
+    );
+    expect_depth_error(
+        "class template",
+        r#"
+        template<int N> struct BadCls { static constexpr int value = BadCls<N + 1>::value; };
+        int main() { return BadCls<0>::value; }
+        "#,
+    );
+
+    // Finite recursion below the limit is unaffected (class, constexpr and runtime templates).
+    let dir = scratch_dir("bug06_depth");
+    let ok_o = gpucc_compile(
+        &dir,
+        "finite_depth",
+        r#"
+        template<int N> struct Fact { static constexpr long value = N * Fact<N - 1>::value; };
+        template<> struct Fact<0> { static constexpr long value = 1; };
+        template<int N> constexpr int down() {
+            if constexpr (N == 0) { return 0; } else { return 1 + down<N - 1>(); }
+        }
+        static_assert(Fact<15>::value == 1307674368000, "15!");
+        static_assert(down<100>() == 100, "100 nested constexpr instantiations");
+        template<int N> int rt_down() {
+            if constexpr (N == 0) { return 0; } else { return 1 + rt_down<N - 1>(); }
+        }
+        int main() { return rt_down<100>() - 100 + 42; }
+        "#,
+    );
+    let exe = dir.join("finite_depth_bin");
+    run_ok(
+        Command::new("gcc").arg(&ok_o).arg("-o").arg(&exe),
+        "gcc link of finite_depth",
+    );
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bug #7: partial specializations are ordered by `[temp.class.order]` two-way deduction —
+/// `SamePtr<T*, T*>` is more specialized than `SamePtr<T*, U*>` — and a match with no unique
+/// most-specialized candidate (`Amb<T, int>` vs `Amb<int, U>` on `Amb<int, int>`) is an error.
+#[test]
+fn redteam_bug07_partial_specialization_two_way_ordering_and_ambiguity() {
+    let dir = scratch_dir("bug07_partial");
+    let ok_o = gpucc_compile(
+        &dir,
+        "same_ptr",
+        r#"
+        template<typename A, typename B> struct SamePtr { static constexpr int value = 0; };
+        template<typename T, typename U> struct SamePtr<T*, U*> { static constexpr int value = 1; };
+        template<typename T> struct SamePtr<T*, T*> { static constexpr int value = 2; };
+        static_assert(SamePtr<int*, int*>::value == 2, "T*, T* is the most specialized");
+        static_assert(SamePtr<int*, long*>::value == 1, "only T*, U* matches");
+        static_assert(SamePtr<int, long*>::value == 0, "primary template");
+
+        // Declaration order must not matter.
+        template<typename A, typename B> struct Rev { static constexpr int value = 0; };
+        template<typename T> struct Rev<T*, T*> { static constexpr int value = 2; };
+        template<typename T, typename U> struct Rev<T*, U*> { static constexpr int value = 1; };
+        static_assert(Rev<char*, char*>::value == 2, "T*, T* wins regardless of order");
+
+        // Each partial specialization is still usable where it alone matches.
+        template<typename A, typename B> struct Amb { static constexpr int value = 0; };
+        template<typename T> struct Amb<T, int> { static constexpr int value = 1; };
+        template<typename U> struct Amb<int, U> { static constexpr int value = 2; };
+        static_assert(Amb<long, int>::value == 1, "Amb<T, int>");
+        static_assert(Amb<int, long>::value == 2, "Amb<int, U>");
+
+        int main() {
+            return SamePtr<int*, int*>::value * 10 + Rev<char*, char*>::value + Amb<long, int>::value;
+        }
+        "#,
+    );
+    let exe = dir.join("same_ptr_bin");
+    run_ok(
+        Command::new("gcc").arg(&ok_o).arg("-o").arg(&exe),
+        "gcc link of same_ptr",
+    );
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(23));
+
+    let err = gpucc_compile_error(
+        r#"
+        template<typename A, typename B> struct Amb { static constexpr int value = 0; };
+        template<typename T> struct Amb<T, int> { static constexpr int value = 1; };
+        template<typename U> struct Amb<int, U> { static constexpr int value = 2; };
+        int main() { return Amb<int, int>::value; }
+        "#,
+    );
+    assert!(
+        err.contains("ambiguous partial specializations"),
+        "expected an ambiguity error, got: {err}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bug #8: chained member / element access (`w.inner.v`, `arr[i].inner.v`) resolves through the
+/// sub-object's address, and a class whose member has a destructor gets an implicit destructor
+/// (members destroyed in reverse declaration order) and is non-trivial for calls, so it crosses
+/// `g++ -O2` by invisible reference exactly as g++ passes it.
+#[test]
+fn redteam_bug08_chained_member_access_and_implicit_composite_destructor() {
+    let dir = scratch_dir("bug08_composite");
+
+    let gpucc_src = format!(
+        r#"{ABI_CLASS_DECLS}{ABI_CLASS_DEFS}
+struct In {{ int v; int w; }};
+struct Mid {{ In inner; int z; }};
+struct Out {{ Mid m; In tail; }};
+
+int chain(int x) {{
+    Out o{{}};
+    o.m.inner.v = x;
+    o.m.inner.w = x + 1;
+    o.tail.v = 3;
+    Mid* p = &o.m;
+    p->inner.w += 10;
+    In arr[3];
+    arr[1].v = 5;
+    arr[2].w = arr[1].v + o.m.inner.w;
+    Mid ms[2];
+    ms[1].inner.v = 100;
+    ms[0].inner.w = ms[1].inner.v + 1;
+    int i = 1;
+    ms[i].inner.w = ms[i - 1].inner.w * 2;
+    return o.m.inner.v + o.m.inner.w + o.tail.v + arr[2].w + ms[0].inner.w + ms[i].inner.w + o.m.z;
+}}
+
+struct Pair2 {{ Scoped first; Scoped second; }};
+struct Nest {{ Pair2 pair; Scoped last; }};
+
+int gxx_take_wrapper(Wrapper w, int k);
+int gpucc_take_wrapper(Wrapper w, int k) {{ return w.inner.v * k + w.extra; }}
+int gpucc_call_wrapper() {{
+    Wrapper w{{Scoped(4), 9}};
+    w.inner.v += 1;
+    return gxx_take_wrapper(w, 2) + w.inner.v;
+}}
+int gpucc_call_wrapper_prvalue() {{ return gxx_take_wrapper(Wrapper{{Scoped(2), 1}}, 10); }}
+int gpucc_pair_order() {{
+    Pair2 p{{Scoped(1), Scoped(2)}};
+    return p.first.v * 10 + p.second.v;
+}}
+int gpucc_nest_order() {{
+    Nest n{{Pair2{{Scoped(1), Scoped(2)}}, Scoped(3)}};
+    return n.pair.first.v * 100 + n.pair.second.v * 10 + n.last.v;
+}}
+"#
+    );
+
+    let gxx_src = format!(
+        r#"{GXX_EVENT_LOG_PRELUDE}{ABI_CLASS_DECLS}
+int gxx_take_wrapper(Wrapper w, int k) {{ return w.inner.v * k + w.extra; }}
+int chain(int x);
+int gpucc_take_wrapper(Wrapper w, int k);
+int gpucc_call_wrapper();
+int gpucc_call_wrapper_prvalue();
+int gpucc_pair_order();
+int gpucc_nest_order();
+
+int main() {{
+    expect("chain(1)", chain(1), 1 + 12 + 3 + 17 + 101 + 202 + 0, {{}});
+    // g++ -O2 passes its `Wrapper` temporary by invisible reference and destroys it itself.
+    long r = gpucc_take_wrapper(Wrapper{{Scoped(3), 5}}, 4);
+    expect("gpucc_take_wrapper(Wrapper{{Scoped(3), 5}}, 4)", r, 17, {{1003, 2003}});
+    // gpucc-ir passes an lvalue `Wrapper`: memberwise copy, both composites destroyed.
+    expect("gpucc_call_wrapper", gpucc_call_wrapper(), 24, {{1004, 2005, 2005}});
+    // ...and a prvalue `Wrapper` with no copy at all.
+    expect("gpucc_call_wrapper_prvalue", gpucc_call_wrapper_prvalue(), 21, {{1002, 2002}});
+    // Implicit destructors destroy members in reverse declaration order, recursively.
+    expect("gpucc_pair_order", gpucc_pair_order(), 12, {{1001, 1002, 2002, 2001}});
+    expect("gpucc_nest_order", gpucc_nest_order(), 123, {{1001, 1002, 1003, 2003, 2002, 2001}});
+    return finish("BUG08_COMPOSITE");
+}}
+"#
+    );
+
+    let gpucc_o = gpucc_compile(&dir, "bug08_gpucc", &gpucc_src);
+    // The implicit destructors exist as (weak, inline-like) Itanium `D1` symbols.
+    let syms = nm_defined_functions(&gpucc_o);
+    for implicit_dtor in ["_ZN7WrapperD1Ev", "_ZN5Pair2D1Ev", "_ZN4NestD1Ev"] {
+        assert!(syms.contains(implicit_dtor), "missing `{implicit_dtor}` in {syms:?}");
+    }
+    let gxx_o = gxx_compile(&dir, "bug08_gxx", &gxx_src, &["-O2", "-Wall", "-Wextra"]);
+    let stdout = link_and_run(&dir, "bug08_bin", &[&gxx_o, &gpucc_o]);
+    assert!(stdout.contains("BUG08_COMPOSITE_OK"), "unexpected output:\n{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bugs #9 and #10: a parenthesized `>>` inside the template arguments of an out-of-line
+/// declarator (`Box<Inner<int, (32 >> 2)>>::get()`), and a `static_assert` whose condition has a
+/// top-level `<` (`Flag<4 < 8>::value`) before the `, "message"`.
+#[test]
+fn redteam_bug09_10_parenthesized_shift_declarator_and_static_assert_comma() {
+    let dir = scratch_dir("bug09_10_parse");
+    let src = r#"
+template<typename T, int N> struct Inner { static constexpr int value = N; };
+template<typename T> struct Box { int get(); };
+template<> struct Box<Inner<int, (32 >> 2)>> { int get(); };
+int Box<Inner<int, (32 >> 2)>>::get() { return Inner<int, (32 >> 2)>::value; }
+
+template<bool B> struct Flag { static constexpr bool value = B; };
+static_assert(Flag<4 < 8>::value, "msg");
+static_assert(Flag<((1 << 4) > 8)>::value, "parenthesized shift and greater-than");
+static_assert(!Flag<8 < 4>::value);
+static_assert(Inner<int, (64 >> 3)>::value == 8, "a, b: commas inside the message");
+
+int use_box() {
+    Box<Inner<int, (32 >> 2)>> b;
+    static_assert(Flag<4 < 8>::value, "block scope too");
+    return b.get();
+}
+int main() { return use_box() + 34; }
+"#;
+    let gpucc_o = gpucc_compile(&dir, "parse_gpucc", src);
+    let gxx_o = gxx_compile(&dir, "parse_gxx", src, &["-O0"]);
+    // Same out-of-line member symbol as g++ (`Box<Inner<int, 8>>::get()`).
+    let member = "_ZN3BoxI5InnerIiLi8EEE3getEv";
+    assert!(nm_defined_functions(&gxx_o).contains(member));
+    assert!(nm_defined_functions(&gpucc_o).contains(member));
+
+    let exe = dir.join("parse_bin");
+    run_ok(
+        Command::new("gcc").arg(&gpucc_o).arg("-o").arg(&exe),
+        "gcc link of parse_gpucc",
+    );
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
+
+    // A failing assertion still reports its message, commas and all.
+    let err = gpucc_compile_error(
+        r#"
+        template<bool B> struct Flag { static constexpr bool value = B; };
+        static_assert(Flag<8 < 4>::value, "eight, four");
+        "#,
+    );
+    assert!(err.contains("static_assert failed: eight, four"), "{err}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Bug #11: scratch space comes from the platform temp dir, and host-linked objects are emitted
+/// for the architecture the tests run on.
+#[test]
+fn redteam_bug11_host_portable_scratch_dir_and_target_arch() {
+    let dir = scratch_dir("bug11_portable");
+    assert!(dir.starts_with(std::env::temp_dir()), "{dir:?} is outside the temp dir");
+    assert!(dir.is_dir());
+
+    let expected_machine = if cfg!(target_arch = "x86_64") {
+        "X86-64"
+    } else {
+        "AArch64"
+    };
+    let obj = gpucc_compile(&dir, "host_probe", "int main() { return 42; }");
+    let header = run_ok(Command::new("readelf").arg("-h").arg(&obj), "readelf -h");
+    assert!(
+        header.contains(expected_machine),
+        "host object is not {expected_machine}:\n{header}"
+    );
+    let exe = dir.join("host_probe_bin");
+    run_ok(
+        Command::new("gcc").arg(&obj).arg("-o").arg(&exe),
+        "gcc link of host_probe",
+    );
+    assert_eq!(Command::new(&exe).status().unwrap().code(), Some(42));
     let _ = fs::remove_dir_all(&dir);
 }

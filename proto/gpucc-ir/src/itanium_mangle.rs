@@ -322,6 +322,9 @@ pub enum MangleTemplateArg {
     Integral { ty: BuiltinType, value: i128 },
     /// C++11/17 template argument pack (`J<template-arg>*E`).
     Pack(Vec<MangleTemplateArg>),
+    /// Dependent non-type argument naming the enclosing function template's own parameter
+    /// (`X<template-param>E`, e.g. `Box<T, N>` -> `3BoxIT_XT0_EE`). Never a substitution candidate.
+    TemplateParamExpr(u32),
 }
 
 /// One segment in a qualified C++ name path (e.g., `cute`, `Shape<4, 8>`, `operator()`).
@@ -513,14 +516,13 @@ impl Mangler {
     fn emit_name_path(&mut self, segs: &[NameSegment], register_final: bool) {
         assert!(!segs.is_empty(), "cannot mangle empty C++ name path");
 
-        // Standard `::std` prefix compression (`St`)!
         let mut start_idx = 0usize;
-        if Self::is_std_segment(&segs[0]) && segs.len() > 1 {
-            self.out.push_str("St");
-            start_idx = 1;
-        } else {
+        {
             // Find the longest already-registered prefix (or `<template-prefix>` of a segment)
             // so nested references like `NS_5ShapeILi4ELi8EEE` reuse `S_` (`cute`) automatically!
+            // This runs for `::std` paths too: a second `std::pair<int, int>` is `S_IiiE` and
+            // `std::sub::Beta` after `std::sub::Alpha` is `NS_4BetaE`. Bare `std` is never a
+            // substitution candidate, so it is never registered and never matched here.
             let max_check = if register_final {
                 segs.len()
             } else {
@@ -569,6 +571,10 @@ impl Mangler {
                 } else {
                     start_idx = consumed_len;
                 }
+            } else if Self::is_std_segment(&segs[0]) && segs.len() > 1 {
+                // Standard `::std` prefix compression (`St`), only when no longer prefix matched.
+                self.out.push_str("St");
+                start_idx = 1;
             }
         }
 
@@ -629,6 +635,11 @@ impl Mangler {
                 } else {
                     let _ = write!(self.out, "{value}");
                 }
+                self.out.push('E');
+            }
+            MangleTemplateArg::TemplateParamExpr(idx) => {
+                self.out.push_str("XT");
+                self.out.push_str(&format_seq_id(*idx as usize));
                 self.out.push('E');
             }
             MangleTemplateArg::Pack(elems) => {

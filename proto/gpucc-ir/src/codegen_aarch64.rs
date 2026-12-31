@@ -26,6 +26,8 @@ const CALLEE_GPRS: &[u8] = &[19, 20, 21, 22, 23, 24, 25, 26, 27, 28];
 const CALLER_FPRS: &[u8] = &[18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31];
 const CALLEE_FPRS: &[u8] = &[8, 9, 10, 11, 12, 13, 14, 15];
 
+/// AAPCS64 indirect result location register `x8` (XR): never allocated, never an argument.
+const INDIRECT_RESULT_REG: u8 = 8;
 const SCRATCH0: u8 = 16; // x16 / w16
 const SCRATCH1: u8 = 17; // x17 / w17
 const FSCRATCH0: u8 = 16; // s16
@@ -251,6 +253,10 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
                     cur_nsrn = 0;
                     cur_stack = 0;
                 }
+                if inst.src1 == 1 {
+                    // Indirect-result pointer: staged in `x8`, consumes no argument slot.
+                    continue;
+                }
                 if inst.ty.is_float() {
                     if cur_nsrn < 8 {
                         cur_nsrn += 1;
@@ -345,6 +351,12 @@ fn emit_aarch64_function(
     let mut nsaa_slots = 0u32;
 
     for (i, &pty) in func.param_tys.iter().enumerate() {
+        if func.has_sret && i == 0 {
+            // AAPCS64 §6.9: the indirect-result buffer address arrives in `x8` (XR) and does
+            // not consume `x0`; the explicit parameters still start at NGRN = 0.
+            param_locs.push(AArch64ParamLoc::Gpr(INDIRECT_RESULT_REG));
+            continue;
+        }
         if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
             if sz <= 16 {
                 let regs_needed = sz.div_ceil(8).max(1) as u8;
@@ -1028,6 +1040,13 @@ fn emit_aarch64_inst(
                 *call_ngrn = 0;
                 *call_nsrn = 0;
                 *call_stack_idx = 0;
+            }
+            if inst.src1 == 1 {
+                // Hidden indirect-result pointer of an `sret` call: stage in `x8`, leaving
+                // `x0..x7` for the explicit arguments that follow.
+                let rs = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+                push_u32(code, enc_mov_reg(true, INDIRECT_RESULT_REG, rs));
+                return Ok(());
             }
             if inst.ty.is_float() {
                 let fs = load_src_fpr(code, frame, inst.src0, FSCRATCH0);

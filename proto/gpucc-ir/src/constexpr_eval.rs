@@ -337,6 +337,17 @@ pub enum ConstStmt {
         message: String,
     },
     Return(Option<ConstExpr>),
+    /// `break;` out of the innermost enclosing `While` / `For`.
+    Break,
+    /// `continue;` the innermost enclosing `While` / `For` (a `For` still runs its `step`).
+    Continue,
+}
+
+/// How a `constexpr` statement left its enclosing block when it did not simply fall through.
+enum ConstFlow {
+    Break,
+    Continue,
+    Return(ConstVal),
 }
 
 /// Registered `constexpr` function or method definition.
@@ -705,7 +716,11 @@ impl ConstEnv {
         let ret = self.exec_block(&def.body, &mut frame, budget)?;
         budget.depth -= 1;
 
-        let out = ret.unwrap_or(ConstVal::Void);
+        let out = match ret {
+            Some(ConstFlow::Return(v)) => v,
+            // Falling off the end (or a stray `break` / `continue`) yields no value.
+            Some(ConstFlow::Break | ConstFlow::Continue) | None => ConstVal::Void,
+        };
         if let Some(rk) = def.ret_int_kind {
             out.cast_to_int(rk)
         } else {
@@ -718,11 +733,11 @@ impl ConstEnv {
         stmts: &[ConstStmt],
         frame: &mut HashMap<String, ConstVal>,
         budget: &mut EvalBudget,
-    ) -> Result<Option<ConstVal>, String> {
+    ) -> Result<Option<ConstFlow>, String> {
         for stmt in stmts {
             budget.tick()?;
-            if let Some(ret) = self.exec_stmt(stmt, frame, budget)? {
-                return Ok(Some(ret));
+            if let Some(flow) = self.exec_stmt(stmt, frame, budget)? {
+                return Ok(Some(flow));
             }
         }
         Ok(None)
@@ -733,7 +748,7 @@ impl ConstEnv {
         stmt: &ConstStmt,
         frame: &mut HashMap<String, ConstVal>,
         budget: &mut EvalBudget,
-    ) -> Result<Option<ConstVal>, String> {
+    ) -> Result<Option<ConstFlow>, String> {
         budget.tick()?;
         match stmt {
             ConstStmt::VarDecl { name, kind, init } => {
@@ -838,8 +853,10 @@ impl ConstEnv {
             ConstStmt::While { cond, body } => {
                 while self.eval_expr_inner(cond, frame, budget)?.as_bool()? {
                     budget.tick()?;
-                    if let Some(ret) = self.exec_block(body, frame, budget)? {
-                        return Ok(Some(ret));
+                    match self.exec_block(body, frame, budget)? {
+                        Some(ConstFlow::Break) => break,
+                        Some(ConstFlow::Continue) | None => {}
+                        Some(ret @ ConstFlow::Return(_)) => return Ok(Some(ret)),
                     }
                 }
                 Ok(None)
@@ -868,9 +885,14 @@ impl ConstEnv {
                     if !keep_going {
                         break;
                     }
-                    if let Some(ret) = self.exec_block(body, frame, budget)? {
-                        ret_val = Some(ret);
-                        break;
+                    match self.exec_block(body, frame, budget)? {
+                        Some(ConstFlow::Break) => break,
+                        // `continue` still runs the `step` below before re-testing `cond`.
+                        Some(ConstFlow::Continue) | None => {}
+                        Some(ret @ ConstFlow::Return(_)) => {
+                            ret_val = Some(ret);
+                            break;
+                        }
                     }
                     if let Some(s_stmt) = step {
                         let _ = self.exec_stmt(s_stmt, frame, budget)?;
@@ -896,9 +918,11 @@ impl ConstEnv {
                 Ok(None)
             }
             ConstStmt::Return(expr) => match expr {
-                Some(e) => Ok(Some(self.eval_expr_inner(e, frame, budget)?)),
-                None => Ok(Some(ConstVal::Void)),
+                Some(e) => Ok(Some(ConstFlow::Return(self.eval_expr_inner(e, frame, budget)?))),
+                None => Ok(Some(ConstFlow::Return(ConstVal::Void))),
             },
+            ConstStmt::Break => Ok(Some(ConstFlow::Break)),
+            ConstStmt::Continue => Ok(Some(ConstFlow::Continue)),
         }
     }
 }

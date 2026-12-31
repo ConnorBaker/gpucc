@@ -154,6 +154,9 @@ pub enum MirOp {
 
     // Function calls
     /// Stage call argument `aux` from `src0` immediately prior to `Call`.
+    /// `src1 == 1` marks the hidden indirect-result (`sret`) buffer pointer (always `aux == 0`):
+    /// AAPCS64 stages it in `x8` without consuming `x0`; SysV AMD64 and PTX pass it as the
+    /// ordinary first argument (`%rdi`).
     CallArg = 70,
     /// `dst = call symbols[src0](num_args = aux)`
     Call = 71,
@@ -311,6 +314,10 @@ pub struct MirFunc {
     pub blocks: Vec<MirBlock>,
     pub call_symbols: Vec<String>,
     pub liveness: Option<LivenessResult>,
+    /// Parameter `0` is the hidden indirect-result (`sret`) buffer pointer: incoming in AAPCS64
+    /// `x8` (explicit parameters still start at `x0`) or SysV AMD64 `%rdi`; the function returns
+    /// that pointer (`%rax`, as SysV AMD64 §3.2.3 requires).
+    pub has_sret: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -415,6 +422,8 @@ struct MirBuilder<'a> {
     cur_bb: usize,
     call_symbols: Vec<String>,
     call_sym_map: HashMap<String, u32>,
+    /// Innermost-last `(continue_target_bb, break_target_bb)` of the enclosing `While` loops.
+    loop_targets: Vec<(usize, usize)>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -696,7 +705,9 @@ impl<'a> MirBuilder<'a> {
                 });
 
                 self.cur_bb = body_bb;
+                self.loop_targets.push((header_bb, exit_bb));
                 self.lower_stmt_slice(*body_slice);
+                self.loop_targets.pop();
                 self.emit(MirInst {
                     op: MirOp::Br,
                     ty: MirType::Void,
@@ -707,6 +718,21 @@ impl<'a> MirBuilder<'a> {
                 });
 
                 self.cur_bb = exit_bb;
+            }
+            HirStmt::Break | HirStmt::Continue => {
+                // Outside any loop there is nothing to jump to; the statement is a no-op.
+                if let Some(&(continue_bb, break_bb)) = self.loop_targets.last() {
+                    let is_break = matches!(self.hf.stmts[sid.0 as usize], HirStmt::Break);
+                    let target = if is_break { break_bb } else { continue_bb };
+                    self.emit(MirInst {
+                        op: MirOp::Br,
+                        ty: MirType::Void,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: target as u32,
+                        src1: 0,
+                    });
+                }
             }
             HirStmt::Return(val) => {
                 let rv = val.map(|op| self.lower_op(op)).unwrap_or(NO_VREG);
@@ -1317,7 +1343,13 @@ impl<'a> MirBuilder<'a> {
                 callee,
                 args_start,
                 args_len,
+            }
+            | HirOpKind::CallSret {
+                callee,
+                args_start,
+                args_len,
             } => {
+                let is_sret_call = matches!(hop.kind, HirOpKind::CallSret { .. });
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
                 let mut arg_vregs = Vec::with_capacity(*args_len as usize);
@@ -1332,7 +1364,7 @@ impl<'a> MirBuilder<'a> {
                         aux: arg_i as u16,
                         dst: NO_VREG,
                         src0: av,
-                        src1: 0,
+                        src1: u32::from(is_sret_call && arg_i == 0),
                     });
                 }
                 let sym_id = self.intern_callee(callee);
@@ -1366,6 +1398,7 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         cur_bb: 0,
         call_symbols: Vec::new(),
         call_sym_map: HashMap::new(),
+        loop_targets: Vec::new(),
     };
 
     // Allocate virtual registers or stack slots for parameters and locals.
@@ -1460,7 +1493,7 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         });
     }
 
-    flatten_blocks_into_mir_func(
+    let mut mf = flatten_blocks_into_mir_func(
         hf.name.clone(),
         hf.exec_space,
         hf.linkage,
@@ -1471,7 +1504,9 @@ fn lower_hir_func(hf: &HirFunc, types: &HirTypeTable) -> MirFunc {
         builder.stack_slots,
         builder.blocks_insts,
         builder.call_symbols,
-    )
+    );
+    mf.has_sret = hf.has_sret && !hf.params.is_empty();
+    mf
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1525,6 +1560,7 @@ fn flatten_blocks_into_mir_func(
         blocks,
         call_symbols,
         liveness: None,
+        has_sret: false,
     }
 }
 

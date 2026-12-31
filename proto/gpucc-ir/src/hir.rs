@@ -345,6 +345,16 @@ pub enum HirOpKind {
         lhs: HirOpId,
         rhs: HirOpId,
     },
+    /// Call to a function that returns a class/struct in memory (`HirFunc::has_sret`): the first
+    /// staged argument is the caller-allocated result buffer and travels in the ABI's
+    /// indirect-result location (AAPCS64 `x8`, SysV AMD64 `%rdi`), not in the first argument
+    /// register. The op's value is the callee-returned buffer pointer (`%rax` on SysV; not
+    /// guaranteed by AAPCS64, so callers must not rely on it).
+    CallSret {
+        callee: String,
+        args_start: u32,
+        args_len: u16,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -392,6 +402,10 @@ pub enum HirStmt {
         body_slice: (u32, u32),
     },
     Return(Option<HirOpId>),
+    /// Leave the innermost enclosing `While` (jump to its exit).
+    Break,
+    /// Start the next iteration of the innermost enclosing `While` (jump to its condition).
+    Continue,
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +433,9 @@ pub struct HirFunc {
     pub body_slice: (u32, u32),
     /// Pass 4 Tarjan-Vishkin Euler-tour tree over the function's lexical scopes & declarations!
     pub scope_euler: EulerTree,
+    /// `params[0]` is the hidden indirect-result (`sret`) buffer pointer: it arrives in AAPCS64
+    /// `x8` / SysV `%rdi`, and the function returns that same pointer (SysV AMD64 `%rax`).
+    pub has_sret: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2360,5 +2377,6 @@ fn lower_function_body<B: ComputeBackend>(
         block_items: builder.block_items,
         body_slice,
         scope_euler,
+        has_sret: false,
     })
 }
