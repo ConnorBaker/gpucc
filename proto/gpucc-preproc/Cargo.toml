@@ -1,0 +1,9 @@
+[package]
+name = "gpucc-preproc"
+version = "0.1.0"
+edition = "2024"
+description = "Parallel algebraic C11/C++20/GNU/CUDA preprocessor, Dyck conditional monoid, blue-paint macro expander, and 128-bit content-hashed VFS header cache"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+gpucc-driver = { path = "../gpucc-driver" }
