@@ -184,8 +184,9 @@ impl VRegBitSet {
         self.inline[0]
     }
 
+    /// Set a bit, extending the explicit prefix only if the implicit bit changes.
     #[inline]
-    pub fn set(&mut self, bit: usize) {
+    pub fn set_bit(&mut self, bit: usize) {
         let w = bit / 64;
         let mask = 1u64 << (bit % 64);
         if w < INLINE_WORDS {
@@ -193,11 +194,19 @@ impl VRegBitSet {
         } else {
             let ow = w - INLINE_WORDS;
             if ow >= self.overflow.len() {
+                if self.tail_fill & mask != 0 {
+                    return;
+                }
                 self.overflow.resize(ow + 1, self.tail_fill);
             }
             self.overflow[ow] |= mask;
             self.trim_canonical();
         }
+    }
+
+    #[inline]
+    pub fn set(&mut self, bit: usize) {
+        self.set_bit(bit);
     }
 
     #[inline]
@@ -308,6 +317,12 @@ impl VRegBitSet {
         }
         self.tail_fill |= other.tail_fill;
         self.trim_canonical();
+    }
+
+    /// Set difference, including when either operand is co-finite.
+    #[inline]
+    pub fn and_not(&self, other: &Self) -> Self {
+        Self::empty().or_with_and_not(self, other)
     }
 
     /// Compute `self | (other & !not_mask)`.

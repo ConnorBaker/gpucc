@@ -703,3 +703,112 @@ fn morita_affine_semiring_endo_monoid_laws_and_10000_deep_right_left_and_mixed_s
         }
     }
 }
+
+#[test]
+fn parent_validation_rejects_cycles_and_reports_an_actual_cycle_member() {
+    for parents in [&[0][..], &[1, 0], &[1, 2, 0], &[NO_PARENT, 2, 3, 2]] {
+        assert!(matches!(
+            FlatForest::from_parents(parents),
+            Err(ForestError::NotTopologicalPreorder { .. })
+        ));
+        let Err(ForestError::CycleDetected { node }) =
+            FlatForest::from_arbitrary_parents_reordered(parents)
+        else {
+            panic!("expected a cycle for {parents:?}");
+        };
+        // Node 1 of the final input leads into the cycle, but is not on it.
+        let mut u = node;
+        for _ in 0..parents.len() {
+            u = parents[u] as usize;
+            if u == node {
+                break;
+            }
+        }
+        assert_eq!(u, node, "reported non-cycle member {node} for {parents:?}");
+    }
+    for p in [2, NO_PARENT - 1] {
+        let parents = [NO_PARENT, p];
+        let expected = ForestError::ParentOutOfBounds {
+            node: 1,
+            parent: p,
+            num_nodes: 2,
+        };
+        assert_eq!(FlatForest::from_parents(&parents), Err(expected.clone()));
+        assert_eq!(
+            FlatForest::from_arbitrary_parents_reordered(&parents),
+            Err(expected)
+        );
+    }
+}
+
+#[test]
+fn forest_scans_folds_and_contractions_on_empty_single_three_roots_and_deep_chain() {
+    fn check<B: ComputeBackend>(forest: &FlatForest, backend: &B) {
+        let n = forest.num_nodes();
+        let weights: Vec<_> = (0..n)
+            .map(|i| PolyHashEndo64::from_token(i as u64 + 1))
+            .collect();
+        let mut inclusive = Vec::new();
+        let mut exclusive = Vec::new();
+        for (i, &p) in forest.parent.iter().enumerate() {
+            let prefix = if p == NO_PARENT {
+                PolyHashEndo64::IDENTITY
+            } else {
+                inclusive[p as usize]
+            };
+            exclusive.push(prefix);
+            inclusive.push(prefix.combine(&weights[i]));
+        }
+        assert_eq!(forest.ancestral_prefix_scan(&weights, backend), inclusive);
+        assert_eq!(
+            forest.exclusive_ancestral_prefix_scan(&weights, backend),
+            exclusive
+        );
+        let sizes = forest.parallel_bottom_up_catamorphism(backend, |_, kids: &[&u32]| {
+            1 + kids.iter().map(|&&x| x).sum::<u32>()
+        });
+        assert_eq!(sizes, forest.subtree_size);
+
+        // Noncommuting coefficients distinguish left/right heavy children and
+        // ensure a segment accidentally carried across roots is observable.
+        let ops: Vec<_> = (0..n)
+            .map(|i| {
+                let x = i as u64 + 1;
+                let m = Mat2x2([1, x, x + 1, 1]);
+                match forest.children_of(i).len() {
+                    0 => SemiringTreeOp::Leaf(m),
+                    1 => SemiringTreeOp::Affine {
+                        mul: m,
+                        add: Mat2x2([x, 1, 0, 1]),
+                    },
+                    _ if forest.parent[i] == NO_PARENT => SemiringTreeOp::Mul,
+                    _ => SemiringTreeOp::Add,
+                }
+            })
+            .collect();
+        let reference = reference_eval_semiring_forest(forest, &ops);
+        assert_eq!(
+            linear_spine_tree_contraction(forest, &ops, backend),
+            reference
+        );
+    }
+
+    let three = vec![NO_PARENT, 0, 1, 1, 0, NO_PARENT, 5, 5, 7, NO_PARENT, 9, 9];
+    let deep = std::iter::once(NO_PARENT).chain(0..9999).collect();
+    for parents in [vec![], vec![NO_PARENT], three, deep] {
+        let forest = FlatForest::from_parents(&parents).unwrap();
+        let (reordered, perm) = FlatForest::from_arbitrary_parents_reordered(&parents).unwrap();
+        assert_eq!(reordered, forest);
+        assert!(perm.iter().copied().eq(0..parents.len() as u32));
+        check(&forest, &SequentialBackend);
+        check(&forest, &ParallelCpuBackend::with_threads_and_grain(3, 1));
+    }
+
+    // Interleaved input with a forward parent and three independent roots.
+    let (forest, permutation) =
+        FlatForest::from_arbitrary_parents_reordered(&[2, NO_PARENT, NO_PARENT, 1, NO_PARENT, 4])
+            .unwrap();
+    assert_eq!(forest.roots, [0, 2, 4]);
+    assert_eq!(forest.parent, [NO_PARENT, 0, NO_PARENT, 2, NO_PARENT, 4]);
+    assert_eq!(permutation, [3, 0, 2, 1, 4, 5]);
+}

@@ -425,19 +425,28 @@ fn const_affine_endo_satisfies_universal_star_semiring_and_2adic_fixed_point_law
         ConstAffineEndo::affine(-1, 0),
         ConstAffineEndo::affine(-1, 14), // fixed points at x = 7 and x = 7 ^ i64::MIN!
         ConstAffineEndo::affine(3, 0),   // fixed points at x = 0 and x = i64::MIN!
-        ConstAffineEndo::affine(3, -10), // unique fixed point at x = 5 (and 5 ^ i64::MIN)!
+        ConstAffineEndo::affine(3, -10), // fixed points at x = 5 and 5 ^ i64::MIN!
         ConstAffineEndo::affine(5, -12), // 4x = 12 => 4 fixed points mod 2^62!
-        ConstAffineEndo::affine(2, 9),   // even non-zero multiplier => sound TOP
+        ConstAffineEndo::affine(2, 9),   // exact image, widened on FlatConst
         ConstAffineEndo::point(7, 7),
         ConstAffineEndo::point(0, 99),
     ];
-    // Add derived joins (`add`) and compositions (`mul`) so `CosetAffine` with `log_mod` in
-    // `{0, 1, 2, ..., 63, 64}` are all directly tested in triples!
+    // Include derived guards and non-singleton image cosets.
     for i in 3..15 {
         let joined = base[i].add(&base[i + 1]);
         let starred = base[i].star();
         base.push(joined);
         base.push(starred);
+    }
+    for k in 0..64 {
+        let delta = 1i64 << k;
+        let guarded = ConstAffineEndo::ONE.add(&ConstAffineEndo::affine(
+            1i64.wrapping_add(delta),
+            delta.wrapping_mul(-7),
+        ));
+        assert_eq!(guarded.log_mod, 64 - k);
+        assert_eq!(guarded.image_coset(7), Some((64, 7)));
+        base.push(guarded);
     }
     for _ in 0..12 {
         let odd_mul = ((rng.next() as i64) | 1).wrapping_mul(if rng.below(2) == 0 { 1 } else { -1 });
@@ -795,4 +804,420 @@ fn gauss_jordan_kleene_matrix_equals_iterative_and_algebraic_dataflow_on_reducib
     let mut big_init = vec![ReachableBits64::Unreached; big_n];
     big_init[0] = ReachableBits64::Bits(0x1234_5678_9ABC_DEF0);
     verify_all_forward_solvers_agree(&big_cfg, &big_weights, &big_init);
+}
+
+#[test]
+fn affine_images_distinguish_congruent_constants_and_even_zero_divisors() {
+    use ConstAffineEndo as F;
+    use FlatConst::{Const, Top};
+
+    let four = F::constant(4);
+    let joined = four.add(&F::constant(12));
+    assert_eq!(joined.image_coset(0), Some((3, 4)));
+    assert_eq!(joined.image_coset(i64::MIN), Some((3, 4)));
+    assert_ne!(joined, F::TOP);
+    assert_eq!(joined.apply(Top), Top); // Still a *flat* lattice at this interface.
+    assert_eq!(joined.add(&F::constant(20)), joined);
+    assert_ne!(joined.add(&F::constant(8)), joined);
+    let guarded = F::ONE.add(&F::constant(12));
+    assert_eq!(guarded, F::point(12, 12));
+    assert_eq!(guarded.image_coset(4), Some((3, 4)));
+    assert_eq!(guarded.image_coset(12), Some((64, 12)));
+    let agree = F::ONE.add(&F::affine(9, 0));
+    assert_eq!(agree.image_coset(1), Some((3, 1)));
+    assert_eq!(agree.image_coset(8), Some((6, 8)));
+    assert_eq!(agree.image_coset(0), Some((64, 0)));
+
+    // A non-injective step widens on FlatConst, even when its exact image, or
+    // that of a product of zero divisors, is a singleton. Only an actual
+    // constant assignment can undo the widening on the flat lattice.
+    let twice = F::affine(2, 0);
+    let high = F::affine(i64::MIN, 0);
+    for product in [twice.mul(&high), high.mul(&twice)] {
+        assert_eq!(product.image_coset(17), Some((64, 0)));
+        assert_eq!(product.apply(Const(17)), Top);
+        assert_eq!(product.mul(&four), four);
+    }
+    assert_eq!(joined.mul(&twice).image_coset(0), Some((4, 8)));
+    assert_eq!(joined.mul(&high).image_coset(0), Some((64, 0)));
+    assert_eq!(F::TOP.mul(&twice).image_coset(0), Some((1, 0)));
+    assert_eq!(F::affine(0, 4), four);
+    assert_eq!(F::affine(-1, 0).apply(Const(i64::MIN)), Const(i64::MIN));
+    assert_eq!(F::offset(i64::MIN).apply(Const(i64::MIN)), Const(0));
+    assert_eq!(Const(i64::MIN).eval_affine(2, 0), Const(0));
+
+    // Matrix closure must preserve that distinction through parallel edges,
+    // a widening step and a subsequent constant overwrite.
+    let cfg = FlatCfg::from_edges(5, &[(0, 1), (0, 1), (1, 2), (2, 3), (3, 4)]).unwrap();
+    let weights = [four, F::constant(12), twice, high, four];
+    let mut init = [SelfAction(F::ZERO); 5];
+    init[0] = SelfAction(F::ONE);
+    let paths = verify_all_forward_solvers_agree(&cfg, &weights, &init);
+    assert_eq!(paths[1].0.image_coset(0), Some((3, 4)));
+    assert_eq!(paths[2].0.image_coset(0), Some((4, 8)));
+    assert_eq!(paths[3].0.image_coset(0), Some((64, 0)));
+    let mut states = [FlatConst::Bottom; 5];
+    states[0] = Const(0);
+    let flat = verify_all_forward_solvers_agree(&cfg, &weights, &states);
+    assert_eq!(flat, [Const(0), Top, Top, Top, Const(4)]);
+    for (p, d) in paths.iter().zip(flat) {
+        assert_eq!(p.0.apply(Const(0)), d);
+    }
+}
+
+#[test]
+fn solver_boundaries_and_irreducible_70_node_scc_with_dead_blocks() {
+    use KnownBitsEndo64 as F;
+    use ReachableBits64::{Bits, Unreached};
+
+    let check = |cfg: &FlatCfg, weights: &[F], init: &[ReachableBits64], backward| {
+        if backward {
+            let solved = solve_backward_dataflow(cfg, weights, init);
+            assert_eq!(solved, solve_backward_kleene_matrix(cfg, weights, init));
+            assert_eq!(
+                solved,
+                solve_forward_iterative_rpo(&cfg.reversed(), weights, init)
+            );
+            solved
+        } else {
+            verify_all_forward_solvers_agree(cfg, weights, init)
+        }
+    };
+    for backward in [false, true] {
+        let empty = FlatCfg::from_edges(0, &[]).unwrap();
+        assert!(check(&empty, &[], &[], backward).is_empty());
+        let single = FlatCfg::from_edges(1, &[]).unwrap();
+        assert_eq!(check(&single, &[], &[Bits(1)], backward), [Bits(1)]);
+        let loops = FlatCfg::from_edges(1, &[(0, 0), (0, 0)]).unwrap();
+        let weights = [F::bit_or(2), F::bit_or(4)];
+        assert_eq!(check(&loops, &weights, &[Bits(1)], backward), [Bits(7)]);
+        assert_eq!(check(&loops, &weights, &[Unreached], backward), [Unreached]);
+    }
+
+    // The descending ring is deliberately hostile to ascending node-ID sweeps.
+    // Two independent entrances from 0, two exits to 71, and a dead SCC (72, 73).
+    let mut edges = vec![(0, 70), (0, 35), (35, 71), (1, 71), (72, 73), (73, 72)];
+    edges.extend((2..=70).map(|u| (u, u - 1)));
+    edges.extend([(1, 70), (15, 15), (15, 15), (56, 56), (43, 18)]);
+    let cfg = FlatCfg::from_edges(74, &edges).unwrap();
+    let sccs = cfg.tarjan_sccs_topological();
+    let ring = sccs.iter().find(|c| c.len() == 70).unwrap();
+    assert!(ring.len() > GAUSS_JORDAN_SCC_LIMIT);
+    let rpo: Vec<_> = cfg
+        .reverse_postorder(&[])
+        .into_iter()
+        .filter(|u| (1..=70).contains(u))
+        .collect();
+    assert_eq!(ring, &rpo);
+    let mut loop_bit = 2;
+    let weights: Vec<_> = edges
+        .iter()
+        .map(|&(u, v)| match (u, v) {
+            (0, 70) => F::bit_or(1 << 9),
+            (0, 35) => F::bit_or(1 << 10),
+            (35, 71) => F::bit_or(1 << 11),
+            (1, 71) => F::bit_or(1 << 12),
+            (72 | 73, _) => F::constant(u64::MAX),
+            _ if u == v => {
+                loop_bit *= 2;
+                F::bit_or(loop_bit)
+            }
+            _ => F::ONE,
+        })
+        .collect();
+    for (start, end, backward) in [(0, 71, false), (71, 0, true)] {
+        let mut init = vec![Unreached; 74];
+        init[start] = Bits(1 << 8);
+        let solved = check(&cfg, &weights, &init, backward);
+        assert_eq!(solved[start], init[start]);
+        assert_eq!(solved[72..], [Unreached; 2]);
+        assert_eq!(solved[end], Bits(0x1f00 | 0x1c));
+        assert_eq!(
+            solved[1..=70],
+            [Bits((if backward { 0x1900 } else { 0x700 }) | 0x1c); 70]
+        );
+    }
+}
+
+#[test]
+fn generated_affine_triples_match_concrete_path_images_and_both_distributive_laws() {
+    use ConstAffineEndo as F;
+    type Map = (i64, i64);
+    fn eval((m, b): Map, x: i64) -> i64 {
+        m.wrapping_mul(x).wrapping_add(b)
+    }
+    // Independent oracle: take the shared low bits of enumerated concrete path
+    // results, without solving congruences or manipulating transfer fields.
+    fn hull(mut values: impl Iterator<Item = i64>) -> Option<(u8, u64)> {
+        let first = values.next()?;
+        let diff = values.fold(0, |d, y| d | (first ^ y));
+        let bits = diff.trailing_zeros();
+        Some((bits as u8, first as u64 & ((1u128 << bits) - 1) as u64))
+    }
+    fn summary(maps: &[Map]) -> F {
+        maps.iter()
+            .fold(F::ZERO, |f, &(m, b)| f.add(&F::affine(m, b)))
+    }
+    fn family(rng: &mut Rng, anchor: i64) -> Vec<Map> {
+        let m = match rng.below(10) {
+            0 => 0,
+            1 => 1,
+            2 => -1,
+            3 => 3,
+            4 => i64::MAX,
+            5 => 2,
+            6 => 4,
+            7 => i64::MIN,
+            _ => (rng.next() as i64 | 1) << rng.below(64),
+        };
+        let b = match rng.below(4) {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => 0,
+            _ => rng.next() as i64,
+        };
+        let delta = 1i64 << rng.below(64);
+        match rng.below(12) {
+            0 => vec![],               // ZERO
+            1 => vec![(0, 0), (0, 1)], // TOP
+            2 => vec![(0, b)],
+            3 => vec![(0, b), (0, b.wrapping_add(delta))],
+            4 => vec![(1, b.wrapping_sub(anchor)), (0, b)], // point
+            5..=7 => vec![
+                (m, b),
+                (
+                    m.wrapping_add(delta),
+                    b.wrapping_sub(delta.wrapping_mul(anchor)),
+                ),
+            ],
+            8 => vec![(m, b), (m.wrapping_add(2), b), (m, b.wrapping_add(delta))],
+            _ => vec![(m, b)],
+        }
+    }
+
+    let mut rng = Rng::new(0x2AD1_C5E7);
+    for _ in 0..5_000 {
+        let x = rng.next() as i64;
+        let paths = [
+            family(&mut rng, x),
+            family(&mut rng, x),
+            family(&mut rng, x),
+        ];
+        let [a, b, c] = paths.each_ref().map(|p| summary(p));
+        for f in [a, b, c] {
+            assert_eq!(f.add(&f), f);
+            assert_eq!(f.add(&F::ZERO), f);
+            assert_eq!(f.mul(&F::ZERO), F::ZERO);
+            assert_eq!(F::ZERO.mul(&f), F::ZERO);
+            assert_eq!(f.mul(&F::ONE), f);
+            assert_eq!(F::ONE.mul(&f), f);
+            let star = f.star();
+            assert_eq!(F::ONE.add(&f.mul(&star)), star);
+            assert_eq!(F::ONE.add(&star.mul(&f)), star);
+            assert_eq!(star.mul(&star), star);
+        }
+        assert_eq!(a.add(&b), b.add(&a));
+        assert_eq!(a.add(&b).add(&c), a.add(&b.add(&c)));
+        assert_eq!(a.mul(&b).mul(&c), a.mul(&b.mul(&c)));
+        assert_eq!(a.mul(&b.add(&c)), a.mul(&b).add(&a.mul(&c)));
+        assert_eq!(a.add(&b).mul(&c), a.mul(&c).add(&b.mul(&c)));
+
+        let [first, second, _] = &paths;
+        for input in [x, i64::MIN, rng.next() as i64] {
+            let values = first.iter().map(|&f| eval(f, input));
+            let joined = values.clone().chain(second.iter().map(|&g| eval(g, input)));
+            let composed = values
+                .clone()
+                .flat_map(|y| second.iter().map(move |&g| eval(g, y)));
+            let twice = values
+                .clone()
+                .flat_map(|y| first.iter().map(move |&f| eval(f, y)));
+            assert_eq!(a.add(&b).image_coset(input), hull(joined));
+            assert_eq!(a.mul(&b).image_coset(input), hull(composed));
+            assert_eq!(
+                a.star().image_coset(input),
+                hull([input].into_iter().chain(values).chain(twice))
+            );
+            let state = FlatConst::Const(input);
+            let collision = FlatConst::Const(input ^ i64::MIN);
+            assert_eq!(a.mul(&b).apply(state), b.apply(a.apply(state)));
+            assert_eq!(a.add(&b).apply(state), a.apply(state).join(&b.apply(state)));
+            assert_eq!(
+                a.apply(state.join(&collision)),
+                a.apply(state).join(&a.apply(collision))
+            );
+        }
+    }
+}
+
+#[test]
+fn cofinite_tail_canonical_equality_hash_and_boundary_updates() {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let hash = |set: &VRegBitSet| {
+        let mut hasher = DefaultHasher::new();
+        set.hash(&mut hasher);
+        hasher.finish()
+    };
+    for mut set in [VRegBitSet::empty(), VRegBitSet::universe()] {
+        let mut padded = set.clone();
+        padded.overflow.push(set.tail_fill);
+        assert_eq!(padded, set);
+        assert_eq!(hash(&padded), hash(&set));
+        padded.bit_or_assign(&VRegBitSet::empty());
+        assert!(padded.overflow.is_empty());
+
+        // Setting/clearing a bit already equal to its implicit tail must not
+        // allocate a large, immediately discarded explicit prefix.
+        let full = set.tail_fill != 0;
+        if full {
+            set.set(65535);
+        } else {
+            set.clear_bit(65535);
+        }
+        assert_eq!(set.overflow.capacity(), 0);
+        for i in [0, 63, 64, 65, 511, 512, 513, 1024] {
+            let mut changed = set.clone();
+            if full {
+                changed.clear_bit(i);
+            } else {
+                changed.set_bit(i);
+            }
+            assert_ne!(changed, set);
+            assert_eq!(changed.contains(i), !full);
+            assert_eq!(changed.contains(i + 1), full);
+            let mut padded = changed.clone();
+            padded.overflow.extend([set.tail_fill; 2]);
+            assert_eq!(padded, changed);
+            assert_eq!(hash(&padded), hash(&changed));
+            if full {
+                changed.set_bit(i);
+            } else {
+                changed.clear_bit(i);
+            }
+            assert_eq!(changed, set);
+            assert!(changed.overflow.is_empty());
+        }
+    }
+    let mut hole = VRegBitSet::universe();
+    for i in 512..576 {
+        hole.clear_bit(i);
+    }
+    assert_eq!(hole.overflow, [0]); // Zero is significant in a co-finite tail.
+    assert_ne!(hole, VRegBitSet::universe());
+}
+
+#[test]
+fn mixed_finite_cofinite_sets_and_transfers_match_boolean_truth_tables() {
+    let mut sets = vec![VRegBitSet::empty(), VRegBitSet::universe()];
+    for indices in [&[0, 63, 64, 511, 512][..], &[63, 65, 511, 513, 1024]] {
+        let mut finite = VRegBitSet::empty();
+        let mut cofinite = VRegBitSet::universe();
+        for &i in indices {
+            finite.set(i);
+            cofinite.clear_bit(i);
+        }
+        assert_eq!(VRegBitSet::universe().and_not(&finite), cofinite);
+        sets.extend([finite, cofinite]);
+    }
+    let mut transfers = Vec::new();
+    for a in &sets {
+        for b in &sets {
+            let union = a.bit_or(b);
+            let intersection = a.bit_and(b);
+            let difference = a.and_not(b);
+            let mut assigned = a.clone();
+            assigned.bit_or_assign(b);
+            assert_eq!(assigned, union);
+            for s in [&union, &intersection, &difference, &assigned] {
+                assert_ne!(s.overflow.last(), Some(&s.tail_fill));
+            }
+            for i in (0..1088).chain([usize::MAX]) {
+                let (x, y) = (a.contains(i), b.contains(i));
+                assert_eq!(union.contains(i), x | y);
+                assert_eq!(intersection.contains(i), x & y);
+                assert_eq!(difference.contains(i), x & !y);
+            }
+            transfers.push(LivenessTransfer::from_bitsets(a.clone(), b.clone()));
+        }
+    }
+    let zero = LivenessTransfer::zero();
+    assert_eq!(zero.kill_def, VRegBitSet::universe());
+    assert!(zero.as_gen_kill64().is_none());
+    for a in &transfers {
+        assert_eq!(a.add(&zero), *a);
+        assert_eq!(zero.combine(a), zero);
+        // The raw kill-all transfer retains upstream gen on the right. CFG
+        // edges use a distinct unreachable path with two-sided annihilation.
+        let edge = WithZero::Val(Opposite(a.clone()));
+        assert_eq!(edge.mul(&WithZero::Zero), WithZero::Zero);
+        assert_eq!(WithZero::Zero.mul(&edge), WithZero::Zero);
+        assert_eq!(a.star(), LivenessTransfer::one().add(a));
+        assert_eq!(a.star().mul(a), *a);
+        assert_eq!(a.mul(&a.star()), *a);
+        for b in &transfers {
+            let seq = a.combine(b);
+            let join = a.add(b);
+            for i in [0, 63, 64, 65, 511, 512, 513, 1024, 1025, usize::MAX] {
+                let (ga, ka) = (a.gen_use.contains(i), a.kill_def.contains(i));
+                let (gb, kb) = (b.gen_use.contains(i), b.kill_def.contains(i));
+                assert_eq!(seq.gen_use.contains(i), ga | (gb & !ka));
+                assert_eq!(seq.kill_def.contains(i), ka | kb);
+                assert_eq!(join.gen_use.contains(i), ga | gb);
+                assert_eq!(join.kill_def.contains(i), ka & kb);
+            }
+            for input in &sets {
+                assert_eq!(seq.apply(input), a.apply(&b.apply(input)));
+                assert_eq!(join.apply(input), a.apply(input).bit_or(&b.apply(input)));
+            }
+        }
+    }
+}
+
+#[test]
+fn scc_condensation_matches_mutual_reachability_and_dfs_order() {
+    // All directed four-node graphs without self-loops; self-loops never
+    // change the partition. Compute reachability independently by Warshall.
+    let arcs: Vec<_> = (0..4)
+        .flat_map(|u| (0..4).map(move |v| (u, v)))
+        .filter(|(u, v)| u != v)
+        .collect();
+    for mask in 0..(1 << arcs.len()) {
+        let edges: Vec<_> = arcs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &e)| (mask & (1 << i) != 0).then_some(e))
+            .collect();
+        let cfg = FlatCfg::from_edges(4, &edges).unwrap();
+        let mut reach = [[false; 4]; 4];
+        for (i, row) in reach.iter_mut().enumerate() {
+            row[i] = true;
+        }
+        for &(u, v) in &edges {
+            reach[u as usize][v as usize] = true;
+        }
+        for k in 0..4 {
+            for i in 0..4 {
+                for j in 0..4 {
+                    reach[i][j] |= reach[i][k] && reach[k][j];
+                }
+            }
+        }
+        let rpo = cfg.reverse_postorder(&[]);
+        let mut id = [usize::MAX; 4];
+        for (index, comp) in cfg.tarjan_sccs_topological().iter().enumerate() {
+            assert!(!comp.is_empty());
+            assert!(comp.iter().eq(rpo.iter().filter(|u| comp.contains(u))));
+            for &node in comp {
+                assert_eq!(id[node as usize], usize::MAX);
+                id[node as usize] = index;
+            }
+        }
+        for i in 0..4 {
+            assert_ne!(id[i], usize::MAX);
+            for j in 0..4 {
+                assert_eq!(id[i] == id[j], reach[i][j] && reach[j][i]);
+                assert!(!reach[i][j] || id[i] <= id[j]);
+            }
+        }
+    }
 }

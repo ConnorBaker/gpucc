@@ -51,7 +51,7 @@ pub enum ForestError {
     /// sibling or subsequent root (violating the Gibbon / Co-dfns contiguous `i..i+subtree_size[i]`
     /// preorder layout).
     NonContiguousSubtree { node: usize, parent: u32 },
-    /// Cycle detected in general parent-pointer graph.
+    /// `node` belongs to a cycle in the general parent-pointer graph.
     CycleDetected { node: usize },
     /// Euler-tour bracket stream has odd length or non-zero total depth delta.
     UnbalancedEulerTour { len: usize, final_depth: i32 },
@@ -212,7 +212,7 @@ impl FlatForest {
             }
         }
 
-        // Iterative preorder traversal from `roots`. Any node unvisited at the end lies in a cycle!
+        // Iterative preorder traversal from `roots`. Unvisited nodes lead into cycles.
         let mut old_to_new = vec![NO_PARENT; n];
         let mut new_parent = Vec::with_capacity(n);
         let mut stack: Vec<u32> = Vec::new();
@@ -241,12 +241,16 @@ impl FlatForest {
             }
         }
 
-        if new_parent.len() != n {
-            let cyc = old_to_new
-                .iter()
-                .position(|&id| id == NO_PARENT)
-                .unwrap_or(0);
-            return Err(ForestError::CycleDetected { node: cyc });
+        if new_parent.len() != n
+            && let Some(mut node) = old_to_new.iter().position(|&id| id == NO_PARENT)
+        {
+            // A descendant of a cycle can precede every cycle member. Its entire
+            // parent chain is unvisited; the first repeated node is on the cycle.
+            while old_to_new[node] == NO_PARENT {
+                old_to_new[node] = 0;
+                node = parent[node] as usize;
+            }
+            return Err(ForestError::CycleDetected { node });
         }
 
         let forest = Self::from_parents(&new_parent)?;
