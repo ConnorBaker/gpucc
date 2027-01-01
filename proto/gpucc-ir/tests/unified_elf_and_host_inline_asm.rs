@@ -357,3 +357,184 @@ fn elf64_object_builder_supports_shn_xindex_beyond_65280_sections() {
     assert_eq!(asm_tail_sym.st_shndx(LE), SHN_XINDEX);
     assert!(asm_tail_sec > count);
 }
+
+#[test]
+fn trap5_comdat_sht_group_with_relocs_local_aliases_weak_upgrade_and_shn_xindex() {
+    use gpucc_ir::hir::{HirSymbolAlias, SymVisibility};
+    use object::elf::{SHN_UNDEF, SHT_RELA, STB_GLOBAL, STB_WEAK, STT_FUNC};
+
+    let mut builder = Elf64ObjectBuilder::new(EM_AARCH64);
+    let count = (SHN_LORESERVE as usize) + 12; // > 65,280 sections -> SHN_XINDEX
+    for i in 0..count {
+        let (name, linkage) = if i == count - 2 {
+            ("weak_overridden_fn".to_string(), SymLinkage::Weak)
+        } else if i == count - 1 {
+            ("high_local_target".to_string(), SymLinkage::Local)
+        } else {
+            (format!("sec_fn_{i}"), SymLinkage::Local)
+        };
+        builder.push_func(FuncSection {
+            name,
+            linkage,
+            code: vec![0xc0, 0x03, 0x5f, 0xd6], // ret
+            relocs: Vec::new(),
+        });
+    }
+
+    // 1. STB_LOCAL alias targeting `high_local_target` at section >= 0xff00!
+    builder.symbol_aliases.push(HirSymbolAlias {
+        alias_name: "local_high_alias".to_string(),
+        target_name: "high_local_target".to_string(),
+        linkage: Some(SymLinkage::Local),
+        visibility: SymVisibility::Default,
+        is_symver: false,
+    });
+    // 2. Global alias targeting `weak_overridden_fn` (which top-level asm upgrades to STB_GLOBAL)!
+    builder.symbol_aliases.push(HirSymbolAlias {
+        alias_name: "alias_to_upgraded_fn".to_string(),
+        target_name: "weak_overridden_fn".to_string(),
+        linkage: Some(SymLinkage::Global),
+        visibility: SymVisibility::Default,
+        is_symver: false,
+    });
+
+    // 3. Fused `gpucc_as::Module` containing:
+    //    - A COMDAT `SHT_GROUP` section with a relocation (so `.group` lists BOTH member + `.rela`)
+    //    - A strong `.globl weak_overridden_fn` overriding C's weak definition
+    //    - An explicit `.local undef_local_probe` (`AsBinding::Local` + `Undefined`)
+    let asm_src = "\
+.local undef_local_probe
+.section .text.comdat_reloc,\"axG\",@progbits,comdat_reloc,comdat
+.weak comdat_reloc
+.type comdat_reloc, @function
+comdat_reloc:
+  bl high_local_target
+  bl undef_local_probe
+  ret
+.section .text.strong_override,\"ax\",@progbits
+.globl weak_overridden_fn
+.type weak_overridden_fn, @function
+weak_overridden_fn:
+  mov w0, #77
+  ret
+";
+    builder.add_asm_module(assemble_module(asm_src, AsArch::Aarch64).unwrap());
+
+    let bytes = builder.emit_bytes();
+    let ehdr = FileHeader64::<LE>::parse(bytes.as_slice()).expect("valid extended ELF64");
+    assert_eq!(ehdr.e_shnum(LE), 0);
+    assert_eq!(ehdr.e_shstrndx(LE), SHN_XINDEX);
+    let shdrs = ehdr.sections(LE, bytes.as_slice()).expect("sections");
+    let syms = shdrs.symbols(LE, bytes.as_slice(), SHT_SYMTAB).expect("symtab");
+
+    let symtab_idx = shdrs
+        .iter()
+        .position(|s| s.sh_type(LE) == SHT_SYMTAB)
+        .expect(".symtab index");
+    let first_non_local = shdrs.section(object::read::SectionIndex(symtab_idx)).unwrap().sh_info(LE) as usize;
+
+    // Verify strict STB_LOCAL partition (`idx < sh_info` <=> `STB_LOCAL`) across ALL symbols!
+    for (idx, sym) in syms.enumerate() {
+        if idx.0 < first_non_local {
+            assert_eq!(sym.st_bind(), STB_LOCAL, "expected STB_LOCAL at {}", idx.0);
+        } else {
+            assert_ne!(sym.st_bind(), STB_LOCAL, "expected non-local at {}", idx.0);
+        }
+    }
+
+    let lookup_sym = |want: &[u8]| -> (usize, &Sym64<LE>, Option<u32>) {
+        for (idx, sym) in syms.enumerate() {
+            if sym.name(LE, syms.strings()).unwrap() == want {
+                return (idx.0, sym, syms.shndx(LE, idx));
+            }
+        }
+        panic!("missing symbol {:?}", std::str::from_utf8(want));
+    };
+
+    // Verify `local_high_alias` is STB_LOCAL (< sh_info) and uses SHN_XINDEX matching `high_local_target`.
+    let (hi_idx, hi_sym, hi_sec) = lookup_sym(b"high_local_target");
+    let (al_idx, al_sym, al_sec) = lookup_sym(b"local_high_alias");
+    assert!(hi_idx < first_non_local && al_idx < first_non_local);
+    assert_eq!(hi_sym.st_shndx(LE), SHN_XINDEX);
+    assert_eq!(al_sym.st_shndx(LE), SHN_XINDEX);
+    assert_eq!(al_sec, hi_sec);
+
+    // Verify `.local undef_local_probe` stayed `STB_LOCAL` (< sh_info) with `SHN_UNDEF` and no duplicate!
+    let mut undef_local_matches = 0usize;
+    for (idx, sym) in syms.enumerate() {
+        if sym.name(LE, syms.strings()).unwrap() == b"undef_local_probe" {
+            undef_local_matches += 1;
+            assert!(idx.0 < first_non_local, "undef_local_probe must stay < sh_info");
+            assert_eq!(sym.st_bind(), STB_LOCAL);
+            assert_eq!(sym.st_shndx(LE), SHN_UNDEF);
+        }
+    }
+    assert_eq!(undef_local_matches, 1);
+
+    // Verify `weak_overridden_fn` upgraded from STB_WEAK to STB_GLOBAL at the asm section,
+    // AND `alias_to_upgraded_fn` points to that exact upgraded section!
+    let (_, strong_sym, strong_sec) = lookup_sym(b"weak_overridden_fn");
+    let (_, upg_al_sym, upg_al_sec) = lookup_sym(b"alias_to_upgraded_fn");
+    assert_eq!(strong_sym.st_bind(), STB_GLOBAL);
+    assert_ne!(strong_sym.st_bind(), STB_WEAK);
+    assert_eq!(strong_sym.st_type(), STT_FUNC);
+    assert_eq!(upg_al_sym.st_bind(), STB_GLOBAL);
+    assert_eq!(upg_al_sec, strong_sec);
+    assert!(strong_sec.unwrap() as usize > count);
+
+    // Verify COMDAT `SHT_GROUP` header links to `symtab_idx`, signature `comdat_reloc`, and
+    // carries `[GRP_COMDAT, member_sec_idx (> count), rela_sec_idx (> symtab_idx)]`!
+    let grp_sh = shdrs
+        .iter()
+        .find(|s| s.sh_type(LE) == SHT_GROUP)
+        .expect("SHT_GROUP present");
+    assert_eq!(grp_sh.sh_link(LE) as usize, symtab_idx);
+    let (comdat_sym_idx, _, comdat_sec) = lookup_sym(b"comdat_reloc");
+    assert_eq!(grp_sh.sh_info(LE) as usize, comdat_sym_idx);
+    let grp_bytes = grp_sh.data(LE, bytes.as_slice()).unwrap();
+    assert_eq!(grp_bytes.len(), 12, "expected GRP_COMDAT + member shndx + rela shndx");
+    let w0 = u32::from_le_bytes(grp_bytes[0..4].try_into().unwrap());
+    let w1 = u32::from_le_bytes(grp_bytes[4..8].try_into().unwrap());
+    let w2 = u32::from_le_bytes(grp_bytes[8..12].try_into().unwrap());
+    assert_eq!(w0, GRP_COMDAT);
+    assert_eq!(Some(w1), comdat_sec);
+    let rela_sh = shdrs.section(object::read::SectionIndex(w2 as usize)).unwrap();
+    assert_eq!(rela_sh.sh_type(LE), SHT_RELA);
+    assert_eq!(rela_sh.sh_info(LE), w1);
+
+    // Also verify duplicate COMDAT `SHT_GROUP` deduplication through `gpucc-ld` across two fused `.o`s!
+    let dup_asm = "\
+.section .text.shared_comdat,\"axG\",@progbits,shared_comdat,comdat
+.weak shared_comdat
+.type shared_comdat, @function
+shared_comdat:
+  mov w0, #19
+  ret
+";
+    let mut b1 = Elf64ObjectBuilder::new(EM_AARCH64);
+    b1.push_func(FuncSection {
+        name: "_start".to_string(),
+        linkage: SymLinkage::Global,
+        code: vec![0xc0, 0x03, 0x5f, 0xd6],
+        relocs: Vec::new(),
+    });
+    b1.add_asm_module(assemble_module(dup_asm, AsArch::Aarch64).unwrap());
+    let mut b2 = Elf64ObjectBuilder::new(EM_AARCH64);
+    b2.add_asm_module(assemble_module(dup_asm, AsArch::Aarch64).unwrap());
+
+    let specs = [
+        InputSpec {
+            input: MappedInput::from_vec("comdat_a.o", b1.emit_bytes()),
+            as_needed: None,
+            whole_archive: false,
+        },
+        InputSpec {
+            input: MappedInput::from_vec("comdat_b.o", b2.emit_bytes()),
+            as_needed: None,
+            whole_archive: false,
+        },
+    ];
+    let linked = link_input_specs(&specs, &LinkerConfig::default(), false)
+        .expect("gpucc-ld must deduplicate fused COMDAT SHT_GROUP across objects");
+    assert_eq!(&linked.bytes[0..4], b"\x7fELF");
+}

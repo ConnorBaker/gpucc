@@ -13,9 +13,12 @@ use gpucc_as::{Arch as AsArch, Module as AssembledModule, assemble_module};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::TargetArch;
+use crate::algebra::SequentialBackend;
 use crate::cuda_abi::PTX_INLINE_ASM_PREFIX;
+use crate::dyck::analyze_delimiters;
 use crate::elf_obj::{EM_AARCH64, EM_X86_64, Elf64ObjectBuilder};
 use crate::hir::{GlobalSectionKind, HirInlineAsm, HirModule};
+use crate::lexer::{TokKind, TokTable, lex_source};
 use crate::mir::{MirFunc, MirInlineAsm, MirModule, MirOp, MirType};
 
 /// Prefix for synthesized TU-local host inline-asm helper stubs (`STB_LOCAL`, `< sh_info`).
@@ -146,102 +149,410 @@ pub fn apply_asm_symbol_renames(
     Ok(())
 }
 
-fn is_asm_string_directive(head: &str) -> bool {
-    matches!(
-        head.to_ascii_lowercase().as_str(),
-        ".ascii" | ".asciz" | ".string" | ".section" | ".pushsection" | ".type" | ".file"
-            | ".ident" | ".err" | ".error" | ".warning" | ".title" | ".sbttl"
-    )
+fn skip_c_string_encoding_prefix(bytes: &[u8], i: usize) -> usize {
+    let rem = &bytes[i..];
+    if rem.starts_with(b"u8\"") || rem.starts_with(b"u8R\"(") {
+        i + 2
+    } else if matches!(rem.first(), Some(b'L' | b'u' | b'U'))
+        && (rem.get(1) == Some(&b'"') || rem.get(1..4) == Some(b"R\"("))
+    {
+        i + 1
+    } else {
+        i
+    }
 }
 
-fn match_adjacent_string_splice(bytes: &[u8], mut i: usize) -> Option<usize> {
+/// Unescape one or more C Phase-5/6 concatenated string literal segments (`"seg1" /*...*/ "seg2"`
+/// or `R"delim(...)delim"`) in a single state-machine pass: `\"` inside a literal unescapes to `"`,
+/// while an unescaped `"` closes the current literal and scans whitespace/comments to the next `"`.
+pub fn decode_concatenated_c_string_literals(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
     while i < bytes.len() {
-        match bytes[i] {
-            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                let end = bytes[i..].windows(2).position(|w| w == b"*/")?;
-                i += end + 2;
+        i = skip_c_string_encoding_prefix(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        // C++11 / GNU raw string literal `R"delim(...)delim"`
+        if bytes[i] == b'R'
+            && bytes.get(i + 1) == Some(&b'"')
+            && let Some(rel_lp) = bytes[i + 2..].iter().position(|&b| b == b'(')
+        {
+            let delim = &bytes[i + 2..i + 2 + rel_lp];
+            let body_start = i + 2 + rel_lp + 1;
+            let mut end_pat = Vec::with_capacity(delim.len() + 2);
+            end_pat.push(b')');
+            end_pat.extend_from_slice(delim);
+            end_pat.push(b'"');
+            if let Some(rel_end) = bytes[body_start..]
+                .windows(end_pat.len())
+                .position(|w| w == end_pat.as_slice())
+            {
+                buf.extend_from_slice(&bytes[body_start..body_start + rel_end]);
+                i = body_start + rel_end + end_pat.len();
+                continue;
             }
-            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+        }
+        if bytes[i] != b'"' {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
                 i += 2;
                 while i < bytes.len() && bytes[i] != b'\n' {
                     i += 1;
                 }
+            } else {
+                i += 1;
             }
-            b'"' => return Some(i + 1),
-            _ => return None,
+            continue;
         }
+
+        i += 1; // opening `"`
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                match bytes[i] {
+                    b'n' => {
+                        buf.push(b'\n');
+                        i += 1;
+                    }
+                    b't' => {
+                        buf.push(b'\t');
+                        i += 1;
+                    }
+                    b'r' => {
+                        buf.push(b'\r');
+                        i += 1;
+                    }
+                    b'a' => {
+                        buf.push(0x07);
+                        i += 1;
+                    }
+                    b'b' => {
+                        buf.push(0x08);
+                        i += 1;
+                    }
+                    b'f' => {
+                        buf.push(0x0c);
+                        i += 1;
+                    }
+                    b'v' => {
+                        buf.push(0x0b);
+                        i += 1;
+                    }
+                    b'e' | b'E' => {
+                        buf.push(0x1b);
+                        i += 1;
+                    }
+                    b'\\' => {
+                        buf.push(b'\\');
+                        i += 1;
+                    }
+                    b'"' => {
+                        buf.push(b'"');
+                        i += 1;
+                    }
+                    b'\'' => {
+                        buf.push(b'\'');
+                        i += 1;
+                    }
+                    b'?' => {
+                        buf.push(b'?');
+                        i += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let mut val = (bytes[i] - b'0') as u32;
+                        i += 1;
+                        for _ in 0..2 {
+                            if i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                                val = (val << 3) | ((bytes[i] - b'0') as u32);
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        buf.push((val & 0xff) as u8);
+                    }
+                    b'x' => {
+                        i += 1;
+                        let mut val = 0u32;
+                        let mut saw = false;
+                        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                            let d = (bytes[i] as char).to_digit(16).unwrap_or(0);
+                            val = (val << 4) | d;
+                            saw = true;
+                            i += 1;
+                        }
+                        if saw {
+                            buf.push((val & 0xff) as u8);
+                        } else {
+                            buf.push(b'x');
+                        }
+                    }
+                    b'u' | b'U' => {
+                        let digits = if bytes[i] == b'U' { 8 } else { 4 };
+                        if i + digits < bytes.len()
+                            && bytes[i + 1..=i + digits].iter().all(|c| c.is_ascii_hexdigit())
+                        {
+                            let hex_s = std::str::from_utf8(&bytes[i + 1..=i + digits]).unwrap_or("0");
+                            if let Ok(cp) = u32::from_str_radix(hex_s, 16)
+                                && let Some(ch) = char::from_u32(cp)
+                            {
+                                let mut tmp = [0u8; 4];
+                                buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                                i += 1 + digits;
+                                continue;
+                            }
+                        }
+                        buf.push(bytes[i]);
+                        i += 1;
+                    }
+                    other => {
+                        buf.push(other);
+                        i += 1;
+                    }
+                }
+            } else {
+                buf.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1; // closing `"`
+        }
+    }
+
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().into_iter().map(|b| b as char).collect(),
+    }
+}
+
+fn legacy_decode_c_string_token(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("R\"(")
+        && let Some(body) = rest.strip_suffix(")\"")
+    {
+        return body.to_string();
+    }
+    let inner = raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(raw);
+    let mut out = String::with_capacity(inner.len());
+    let b = inner.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let c = match b[i + 1] {
+                b'n' => '\n',
+                b't' => '\t',
+                b'r' => '\r',
+                b'0' => '\0',
+                b'\\' => '\\',
+                b'"' => '"',
+                other => other as char,
+            };
+            out.push(c);
+            i += 2;
+        } else {
+            out.push(b[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn extract_c_fn_header_name<'a>(
+    src: &'a str,
+    tokens: &TokTable,
+    dyck: &crate::dyck::DyckTree,
+    decl_start: usize,
+    lbrace: usize,
+) -> Option<&'a str> {
+    let is_skip_kw = |s: &str| {
+        matches!(
+            s,
+            "__attribute__"
+                | "__attribute"
+                | "__declspec"
+                | "_Alignas"
+                | "typeof"
+                | "__typeof"
+                | "__typeof__"
+        )
+    };
+    let mut k = decl_start;
+    while k < lbrace {
+        if dyck.depth[k] == 0 && tokens.kinds[k] == TokKind::Ident {
+            let ident = tokens.text(src, k);
+            if is_skip_kw(ident) && k + 1 < lbrace && tokens.kinds[k + 1] == TokKind::LParen {
+                k = (dyck.match_idx[k + 1] as usize) + 1;
+                continue;
+            }
+        }
+        if dyck.depth[k] == 0 && tokens.kinds[k] == TokKind::LParen {
+            if k > decl_start && tokens.kinds[k - 1] == TokKind::Ident {
+                return Some(tokens.text(src, k - 1));
+            }
+            let rp = (dyck.match_idx[k] as usize).min(lbrace);
+            let mut m = k + 1;
+            while m + 1 < rp {
+                if tokens.kinds[m] == TokKind::Ident && tokens.kinds[m + 1] == TokKind::LParen {
+                    let inner_id = tokens.text(src, m);
+                    if !is_skip_kw(inner_id) {
+                        return Some(inner_id);
+                    }
+                    m = (dyck.match_idx[m + 1] as usize) + 1;
+                    continue;
+                }
+                m += 1;
+            }
+            return None;
+        }
+        k += 1;
     }
     None
 }
 
-/// Repair C Phase-6 merged adjacent string literal boundaries (`"seg1" <ws/comments> "seg2"`)
-/// left as `seg1"<ws/comments>"seg2` by `cuda_abi::parse_inline_ptx_asm_spans` (e.g. UCX's
-/// `"ldaxrb %w0, [%1] \n"\n"wfe \n"`, `"dsb " "ish"`, `"isb " ""`), preserving directive strings.
-pub fn sanitize_merged_c_string_template(raw: &str) -> String {
-    if !raw.contains('"') {
-        return raw.to_string();
+/// Repair C11 `HirInlineAsm::template` strings directly from the raw `TokKind::StringLit` spans
+/// using [`decode_concatenated_c_string_literals`] before `\"` escapes inside single literals can
+/// collide with C Phase-6 adjacent string literal boundaries.
+pub fn repair_hir_c_inline_asm_templates(
+    hir: &mut HirModule,
+    sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
+) {
+    if !hir.funcs.iter().any(|f| !f.inline_asms.is_empty()) {
+        return;
     }
-    let bytes = raw.as_bytes();
-    let mut out = String::with_capacity(raw.len());
-    let (mut i, mut in_str, mut collecting_head) = (0usize, false, true);
-    let mut stmt_head = String::new();
+    struct FnAsmBlock {
+        fn_name: Option<String>,
+        asms: Vec<(String, String)>,
+        used: bool,
+    }
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            out.push(b as char);
-            if b == b'\\' && i + 1 < bytes.len() {
-                out.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
+    let seq = SequentialBackend;
+    let mut blocks: Vec<FnAsmBlock> = Vec::new();
+    for (tu_idx, &(_, src)) in sources.iter().enumerate() {
+        let owned_toks;
+        let tokens = match prelexed.and_then(|p| p.get(tu_idx)) {
+            Some(t) => t,
+            None => {
+                owned_toks = lex_source(src, &seq);
+                &owned_toks
             }
-            if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
+        };
+        let Ok(dyck) = analyze_delimiters(tokens, &seq) else {
             continue;
-        }
-        if b == b'\n' || b == b';' {
-            out.push(b as char);
-            stmt_head.clear();
-            collecting_head = true;
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            if let Some(after_q) = match_adjacent_string_splice(bytes, i + 1) {
-                let valid_end = matches!(
-                    bytes.get(after_q).copied(),
-                    None | Some(b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'/')
-                );
-                if !is_asm_string_directive(&stmt_head) || !valid_end {
-                    i = after_q;
+        };
+        let n = tokens.len();
+        let mut decl_start = 0usize;
+        let mut i = 0usize;
+        while i < n {
+            if dyck.depth[i] == 0 {
+                if tokens.kinds[i] == TokKind::Semi {
+                    decl_start = i + 1;
+                    i += 1;
+                    continue;
+                }
+                if tokens.kinds[i] == TokKind::LBrace {
+                    let rb = (dyck.match_idx[i] as usize).min(n);
+                    let mut cur = i + 1;
+                    let mut asms: Vec<(String, String)> = Vec::new();
+                    while cur < rb {
+                        if tokens.kinds[cur] == TokKind::KwAsm {
+                            let mut p = cur + 1;
+                            if p < rb && tokens.kinds[p] == TokKind::KwVolatile {
+                                p += 1;
+                            }
+                            if p < rb && tokens.kinds[p] == TokKind::LParen {
+                                let rp = (dyck.match_idx[p] as usize).min(rb);
+                                let mut s_idx = p + 1;
+                                let mut legacy = String::new();
+                                let mut clean = String::new();
+                                let mut saw = false;
+                                while s_idx < rp && tokens.kinds[s_idx] == TokKind::StringLit {
+                                    saw = true;
+                                    let raw = tokens.text(src, s_idx);
+                                    legacy.push_str(&legacy_decode_c_string_token(raw));
+                                    clean.push_str(&decode_concatenated_c_string_literals(raw));
+                                    s_idx += 1;
+                                }
+                                if saw && rp + 1 < rb && tokens.kinds[rp + 1] == TokKind::Semi {
+                                    asms.push((legacy, clean));
+                                    cur = rp + 2;
+                                    continue;
+                                }
+                            }
+                        }
+                        cur += 1;
+                    }
+                    if !asms.is_empty() {
+                        let fn_name = extract_c_fn_header_name(src, tokens, &dyck, decl_start, i)
+                            .map(str::to_string);
+                        blocks.push(FnAsmBlock {
+                            fn_name,
+                            asms,
+                            used: false,
+                        });
+                    }
+                    decl_start = rb + 1;
+                    i = rb + 1;
                     continue;
                 }
             }
-            in_str = true;
-            collecting_head = false;
-            out.push('"');
             i += 1;
+        }
+    }
+
+    for func in &mut hir.funcs {
+        if func.inline_asms.is_empty() {
             continue;
         }
-        if b.is_ascii_whitespace() {
-            if !stmt_head.is_empty() {
-                collecting_head = false;
-            }
-        } else if collecting_head {
-            if b == b':' {
-                stmt_head.clear();
-            } else {
-                stmt_head.push(b as char);
+        let exact_match = blocks
+            .iter()
+            .position(|b| {
+                !b.used
+                    && b.fn_name.as_deref() == Some(func.name.as_str())
+                    && b.asms.len() == func.inline_asms.len()
+                    && func
+                        .inline_asms
+                        .iter()
+                        .zip(&b.asms)
+                        .all(|(h, (leg, _))| h.template == *leg)
+            })
+            .or_else(|| {
+                blocks.iter().position(|b| {
+                    !b.used
+                        && b.asms.len() == func.inline_asms.len()
+                        && func
+                            .inline_asms
+                            .iter()
+                            .zip(&b.asms)
+                            .all(|(h, (leg, _))| h.template == *leg)
+                })
+            });
+        if let Some(bi) = exact_match {
+            blocks[bi].used = true;
+            for (h, (_, clean)) in func.inline_asms.iter_mut().zip(&blocks[bi].asms) {
+                h.template.clone_from(clean);
             }
         }
-        out.push(b as char);
-        i += 1;
     }
-    out
 }
 
 pub fn has_unlowered_inline_asms(host_mir: &MirModule) -> bool {
@@ -599,12 +910,11 @@ fn synthesize_inline_asm_stub(
                     prologue.push_str(&format!("  mov {ptr_saved}, {ptr_in}\n"));
                     if iasm.output_is_readwrite.get(j).copied().unwrap_or(false) {
                         let (ld, reg) = match oty {
-                            MirType::I8 => ("ldrsb", SCR_X[j]),
+                            MirType::I8 => ("ldrsb", SCR_W[j]),
                             MirType::U8 => ("ldrb", SCR_W[j]),
-                            MirType::I16 => ("ldrsh", SCR_X[j]),
+                            MirType::I16 => ("ldrsh", SCR_W[j]),
                             MirType::U16 => ("ldrh", SCR_W[j]),
-                            MirType::I32 => ("ldrsw", SCR_X[j]),
-                            MirType::U32 => ("ldr", SCR_W[j]),
+                            MirType::I32 | MirType::U32 => ("ldr", SCR_W[j]),
                             _ => ("ldr", SCR_X[j]),
                         };
                         prologue.push_str(&format!("  {ld} {reg}, [{ptr_saved}]\n"));
@@ -742,8 +1052,7 @@ fn synthesize_inline_asm_stub(
         }
     }
 
-    let clean_template = sanitize_merged_c_string_template(&iasm.template);
-    let expanded = expand_inline_template(&clean_template, arch, &operands)
+    let expanded = expand_inline_template(&iasm.template, arch, &operands)
         .map_err(|e| format!("inline asm template error in `{fn_name}`: {e}"))?;
 
     let mut out = format!(

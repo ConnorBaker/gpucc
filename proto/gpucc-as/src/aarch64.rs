@@ -1903,12 +1903,6 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
                     return Err("`ic` needs a 64-bit register".to_string());
                 }
                 r.zr()?
-            } else if a.p.eat(",") {
-                let r = a.reg()?;
-                if !r.is64() {
-                    return Err("`ic` needs a 64-bit register".to_string());
-                }
-                r.zr()?
             } else {
                 31
             };

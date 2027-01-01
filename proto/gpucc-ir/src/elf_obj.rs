@@ -518,9 +518,17 @@ impl Elf64ObjectBuilder {
                 if let AsSymbolSection::Section(si) = s.section
                     && let Some(elf_sec) = asm_sec_elf_idx[mod_i][si]
                 {
-                    defined_sym_meta
-                        .entry(s.name.clone())
-                        .or_insert((elf_sec, s.value, s.size, s.kind, map_as_binding(s.binding)));
+                    let bind = map_as_binding(s.binding);
+                    match defined_sym_meta.get_mut(&s.name) {
+                        Some(existing) if existing.4 == STB_WEAK && bind == STB_GLOBAL => {
+                            *existing = (elf_sec, s.value, s.size, s.kind, bind);
+                        }
+                        None => {
+                            defined_sym_meta
+                                .insert(s.name.clone(), (elf_sec, s.value, s.size, s.kind, bind));
+                        }
+                        Some(_) => {}
+                    }
                 }
             }
         }
@@ -632,6 +640,20 @@ impl Elf64ObjectBuilder {
                 let is_iasm = s.section != AsSymbolSection::Undefined
                     && s.name.starts_with(HOST_INLINE_ASM_STUB_PREFIX);
                 if s.binding != AsBinding::Local && !is_iasm {
+                    continue;
+                }
+                if s.section == AsSymbolSection::Undefined {
+                    if !s.name.is_empty() {
+                        if let Some(&existing_sid) = sym_index_by_name.get(&s.name) {
+                            asm_sym_elf_idx[mod_i][sym_k] = existing_sid;
+                        } else if !defined_sym_meta.contains_key(&s.name) {
+                            let sid = push_sym(
+                                &mut syms, s.name.clone(), sym_info(STB_LOCAL, s.kind),
+                                s.visibility & 3, Err(SHN_UNDEF), 0, 0,
+                            );
+                            asm_sym_elf_idx[mod_i][sym_k] = sid;
+                        }
+                    }
                     continue;
                 }
                 let Some(sec_opt) = conv_asm_sec(mod_i, s.section) else { continue };
@@ -836,9 +858,12 @@ impl Elf64ObjectBuilder {
                 }
             }
         }
-        for m in &self.asm_modules {
-            for s in &m.symbols {
-                if s.section == AsSymbolSection::Undefined && !s.name.is_empty() {
+        for (mod_i, m) in self.asm_modules.iter().enumerate() {
+            for (sym_k, s) in m.symbols.iter().enumerate() {
+                if s.section == AsSymbolSection::Undefined
+                    && !s.name.is_empty()
+                    && asm_sym_elf_idx[mod_i][sym_k] == 0
+                {
                     record_undef(
                         &s.name, s.kind, s.visibility & 3,
                         s.binding == AsBinding::Weak || self.weak_externs.contains(&s.name),
@@ -864,7 +889,10 @@ impl Elf64ObjectBuilder {
 
         for (mod_i, m) in self.asm_modules.iter().enumerate() {
             for (sym_k, s) in m.symbols.iter().enumerate() {
-                if s.section == AsSymbolSection::Undefined && !s.name.is_empty() {
+                if s.section == AsSymbolSection::Undefined
+                    && !s.name.is_empty()
+                    && asm_sym_elf_idx[mod_i][sym_k] == 0
+                {
                     asm_sym_elf_idx[mod_i][sym_k] = sym_index_by_name[&s.name];
                 }
             }

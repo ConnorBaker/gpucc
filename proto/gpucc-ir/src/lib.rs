@@ -123,7 +123,10 @@ pub fn compile_pipeline_with_options<B: ComputeBackend>(
             options,
         )?
     } else {
-        hir::lower_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend, options)?
+        let mut h =
+            hir::lower_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend, options)?;
+        host_inline_asm::repair_hir_c_inline_asm_templates(&mut h, sources, prelexed.as_deref());
+        h
     };
     let mir = lower_hir_to_mir(&hir, backend);
     let split = split_host_device(&mir);
