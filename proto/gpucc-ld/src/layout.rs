@@ -4,8 +4,10 @@
 //! ELF Thread-Local Storage (`PT_TLS`: `.tdata` + `.tbss`), Post-`.bss` `.nv_fatbin` High-VMA Segment,
 //! and Prefix-Scanned AArch64 `> 128 MiB` Range-Extension Veneers.
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::build_id::BuildIdStyle;
 use crate::dynlink::{
@@ -133,15 +135,18 @@ pub fn exclusive_scan_align(items: &[AlignAffine]) -> (Vec<AlignAffine>, AlignAf
     }
 
     const TILE: usize = 64;
+    let fold_tile = |chunk: &[AlignAffine]| -> AlignAffine {
+        chunk
+            .iter()
+            .copied()
+            .fold(AlignAffine::identity(), AlignAffine::combine)
+    };
     let n_tiles = n.div_ceil(TILE);
-    let mut tile_totals = vec![AlignAffine::identity(); n_tiles];
-    for (t, chunk) in items.chunks(TILE).enumerate() {
-        let mut acc = AlignAffine::identity();
-        for &m in chunk {
-            acc = acc.combine(m);
-        }
-        tile_totals[t] = acc;
-    }
+    let tile_totals: Vec<AlignAffine> = if n_tiles < 8 {
+        items.chunks(TILE).map(fold_tile).collect()
+    } else {
+        items.par_chunks(TILE).map(fold_tile).collect()
+    };
 
     let mut tile_prefixes = vec![AlignAffine::identity(); n_tiles];
     let mut grand_total = AlignAffine::identity();
@@ -151,13 +156,26 @@ pub fn exclusive_scan_align(items: &[AlignAffine]) -> (Vec<AlignAffine>, AlignAf
     }
 
     let mut prefixes = vec![AlignAffine::identity(); n];
-    for (t, chunk) in items.chunks(TILE).enumerate() {
-        let base = t * TILE;
-        let mut acc = tile_prefixes[t];
-        for (i, &m) in chunk.iter().enumerate() {
-            prefixes[base + i] = acc;
-            acc = acc.combine(m);
+    if n_tiles < 8 {
+        for (t, chunk) in items.chunks(TILE).enumerate() {
+            let mut acc = tile_prefixes[t];
+            for (dst, &m) in prefixes[t * TILE..t * TILE + chunk.len()].iter_mut().zip(chunk) {
+                *dst = acc;
+                acc = acc.combine(m);
+            }
         }
+    } else {
+        prefixes
+            .par_chunks_mut(TILE)
+            .zip(items.par_chunks(TILE))
+            .zip(tile_prefixes.par_iter())
+            .for_each(|((out_chunk, in_chunk), &init)| {
+                let mut acc = init;
+                for (dst, &m) in out_chunk.iter_mut().zip(in_chunk) {
+                    *dst = acc;
+                    acc = acc.combine(m);
+                }
+            });
     }
 
     (prefixes, grand_total)
@@ -195,7 +213,7 @@ pub struct LayoutOptions {
     /// file name).
     pub base_version_name: String,
     /// `--retain-symbols-file`: the only symbol names kept in `.symtab`.
-    pub retain_symbols: Option<HashSet<String>>,
+    pub retain_symbols: Option<FxHashSet<String>>,
     /// Relax General-Dynamic / Local-Dynamic `__tls_get_addr` sequences in executables
     /// (`--no-tls-optimize` keeps their `.got` `tls_index` pairs).
     pub tls_optimize: bool,
@@ -264,7 +282,7 @@ pub struct IfuncEntry {
 #[derive(Debug, Clone, Default)]
 pub struct IfuncPlan {
     pub entries: Vec<IfuncEntry>,
-    pub by_key: HashMap<IfuncKey, u32>,
+    pub by_key: FxHashMap<IfuncKey, u32>,
 }
 
 impl IfuncPlan {
@@ -400,7 +418,7 @@ pub enum GotKey {
 /// Allocate (or reuse) the 16-byte `.got` pair of `key`; `Some(head_slot)` if newly allocated.
 fn alloc_got_pair(
     got_entries: &mut Vec<GotKey>,
-    got_map: &mut HashMap<GotKey, u32>,
+    got_map: &mut FxHashMap<GotKey, u32>,
     key: GotKey,
 ) -> Option<u32> {
     if got_map.contains_key(&key) {
@@ -580,14 +598,14 @@ pub struct DynamicLinkPlan {
     pub interp_bytes: Vec<u8>,
     pub dynstr_bytes: Vec<u8>,
     pub dynsym_entries: Vec<DynSymEntryPlan>, // excludes [0] STN_UNDEF (so index in `.dynsym` is `1 + idx`)
-    pub gsym_to_dynsym: HashMap<u32, u32>,
+    pub gsym_to_dynsym: FxHashMap<u32, u32>,
     pub gnu_hash: Option<BuiltGnuHash>,
     pub plt_gsyms: Vec<u32>,
-    pub gsym_to_plt: HashMap<u32, u32>,
+    pub gsym_to_plt: FxHashMap<u32, u32>,
     /// Imports whose PLT slot is the canonical function address (`DynamicExec` only).
-    pub canonical_plt_gsyms: HashSet<u32>,
+    pub canonical_plt_gsyms: FxHashSet<u32>,
     pub copy_slots: Vec<CopySlotPlan>,
-    pub gsym_to_copy_slot: HashMap<u32, u32>,
+    pub gsym_to_copy_slot: FxHashMap<u32, u32>,
     pub rela_dyn_plans: Vec<DynRelaPlan>,
     pub relacount: usize,
     pub dyn_tags: Vec<DynTagKind>,
@@ -771,24 +789,24 @@ pub struct LinkLayout {
     pub verdef_vma: u64,
     pub verneed_vma: u64,
     /// `--retain-symbols-file`: the only symbol names kept in `.symtab` (`None`: keep all).
-    pub retain_symbols: Option<HashSet<String>>,
+    pub retain_symbols: Option<FxHashSet<String>>,
     /// Per global symbol: hidden by a `--version-script` `local:` pattern, so `.symtab` lists
     /// it as `STB_LOCAL` (empty: none).
     pub symtab_force_local: Vec<bool>,
     /// Global symbols defined as `name@@VERSION` (`.symver`): the version `.symtab` appends.
-    pub symtab_default_version: HashMap<u32, String>,
+    pub symtab_default_version: FxHashMap<u32, String>,
     /// TLS relocations rewritten to a cheaper access model, keyed by relocation ID.
-    pub tls_relax: HashMap<u32, TlsRelax>,
+    pub tls_relax: FxHashMap<u32, TlsRelax>,
     /// x86-64 executables: `R_X86_64_DTPOFF32` in code is a thread-pointer offset, because
     /// every Local-Dynamic base (`__tls_get_addr` call or `_TLS_MODULE_BASE_` descriptor) was
     /// relaxed to yield the thread pointer itself.
     pub tls_dtpoff_as_tpoff: bool,
     pub got_entries: Vec<GotKey>,
-    pub got_map: HashMap<GotKey, u32>,
+    pub got_map: FxHashMap<GotKey, u32>,
     pub dyn_plan: DynamicLinkPlan,
     pub copy_slot_vma: Vec<u64>,
     pub copy_slot_shndx: Vec<u16>,
-    pub reloc_veneer_vma: HashMap<u32, u64>,
+    pub reloc_veneer_vma: FxHashMap<u32, u64>,
     pub veneers_inserted: usize,
     pub global_sym_vma: Vec<u64>,
     pub global_sym_shndx: Vec<u16>,
@@ -798,36 +816,7 @@ pub struct LinkLayout {
     pub payload_file_end: u64,
 }
 
-// ============================================================
-// String Pool Helper for `.dynstr`
-// ============================================================
-struct DynStrTable {
-    bytes: Vec<u8>,
-    interned: HashMap<String, u32>,
-}
-
-impl DynStrTable {
-    fn new() -> Self {
-        Self {
-            bytes: vec![0],
-            interned: HashMap::new(),
-        }
-    }
-
-    fn intern(&mut self, s: &str) -> u32 {
-        if s.is_empty() {
-            return 0;
-        }
-        if let Some(&off) = self.interned.get(s) {
-            return off;
-        }
-        let off = self.bytes.len() as u32;
-        self.bytes.extend_from_slice(s.as_bytes());
-        self.bytes.push(0);
-        self.interned.insert(s.to_string(), off);
-        off
-    }
-}
+type DynStrTable = ElfStrtab;
 
 // ============================================================
 // Section Classification & Layout Construction
@@ -1209,7 +1198,7 @@ fn plan_ifuncs(
 /// Allocate (or reuse) the `.plt` stub of `g_idx`, returning its PLT index.
 fn alloc_plt_slot(
     plt_gsyms: &mut Vec<u32>,
-    gsym_to_plt: &mut HashMap<u32, u32>,
+    gsym_to_plt: &mut FxHashMap<u32, u32>,
     g_idx: u32,
 ) -> u32 {
     *gsym_to_plt.entry(g_idx).or_insert_with(|| {
@@ -1236,7 +1225,7 @@ fn copy_slot_align(st_value: Option<u64>, sec_align: u64, size: u64) -> u64 {
 /// Which TLS relocations of an executable are rewritten to Local-Exec / Initial-Exec.
 #[derive(Debug, Clone, Default)]
 pub struct TlsRelaxPlan {
-    pub by_reloc: HashMap<u32, TlsRelax>,
+    pub by_reloc: FxHashMap<u32, TlsRelax>,
     /// See [`LinkLayout::tls_dtpoff_as_tpoff`].
     pub dtpoff_as_tpoff: bool,
 }
@@ -1457,7 +1446,7 @@ fn normalize_eh_frame_abs32_section<'a>(
             &owned_parsed
         }
     };
-    let abs32_offsets: HashSet<u64> = (r_start..r_end)
+    let abs32_offsets: FxHashSet<u64> = (r_start..r_end)
         .filter_map(|rel_id| {
             let ri = rel_id as usize;
             is_eh_abs32_reloc(arch, store.relocs.r_type[ri]).then_some(store.relocs.r_offset[ri])
@@ -1576,7 +1565,7 @@ struct CoalescedEhPrePlan {
     /// Live input `.eh_frame` sections `(sec_id, is_terminator_only)` in link-line order.
     eh_sec_info: Vec<(u32, bool)>,
     /// Per-`sec_id` sorted record byte ranges `(cie/fde)` that survive GC/ICF filtering.
-    kept_ranges_by_sec: HashMap<u32, Vec<Range<u64>>>,
+    kept_ranges_by_sec: FxHashMap<u32, Vec<Range<u64>>>,
     eh_frame_sh_type: u32,
     eh_frame_size: u64,
     eh_hdr_size: u64,
@@ -1706,13 +1695,13 @@ fn try_plan_coalesced_eh_frame(
     let mut eh_frame_sh_type = SHT_PROGBITS;
     let mut any_input_terminator = false;
     let mut eh_sec_info: Vec<(u32, bool)> = Vec::with_capacity(eh_sec_ids.len());
-    let mut key_to_synth_addr: HashMap<PreEhTargetKey, u64> = HashMap::new();
+    let mut key_to_synth_addr: FxHashMap<PreEhTargetKey, u64> = FxHashMap::default();
     let mut next_synth_addr: u64 = 0x0010_0000;
     let mut per_sec_relocs: Vec<Vec<gpucc_ehframe::EhInputReloc>> =
         Vec::with_capacity(eh_sec_ids.len());
     let mut per_sec_bytes: Vec<std::borrow::Cow<'_, [u8]>> =
         Vec::with_capacity(eh_sec_ids.len());
-    let mut kept_ranges_by_sec: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
+    let mut kept_ranges_by_sec: FxHashMap<u32, Vec<Range<u64>>> = FxHashMap::default();
 
     for &sid in &eh_sec_ids {
         let si = sid as usize;
@@ -2096,7 +2085,7 @@ pub fn build_layout(
         icf,
         opts.eh_frame_hdr,
     )?;
-    let coalesced_eh_secs: HashSet<u32> = eh_pre_plan
+    let coalesced_eh_secs: FxHashSet<u32> = eh_pre_plan
         .as_ref()
         .map(|p| p.eh_sec_info.iter().map(|&(sid, _)| sid).collect())
         .unwrap_or_default();
@@ -2106,14 +2095,14 @@ pub fn build_layout(
     //    - Track live DSO usage for `--as-needed` (`DT_NEEDED`),
     //    - Allocate `.got` slots (`GotKey`), `.plt` stubs, and `.rela.dyn` relocation plans!
     let mut got_entries: Vec<GotKey> = Vec::new();
-    let mut got_map: HashMap<GotKey, u32> = HashMap::new();
+    let mut got_map: FxHashMap<GotKey, u32> = FxHashMap::default();
     let mut plt_gsyms: Vec<u32> = Vec::new();
-    let mut gsym_to_plt: HashMap<u32, u32> = HashMap::new();
+    let mut gsym_to_plt: FxHashMap<u32, u32> = FxHashMap::default();
 
     let mut dso_used_live = vec![false; store.shared_libs.len()];
     let mut imported_gsym_has_strong_ref = vec![false; global_syms.entries.len()];
     let mut imported_dynsym_gsyms: Vec<u32> = Vec::new();
-    let mut imported_dynsym_seen: HashMap<u32, bool> = HashMap::new();
+    let mut imported_dynsym_seen: FxHashMap<u32, bool> = FxHashMap::default();
     let mut has_static_tls_reloc = false;
     // Imports referenced by a TLS relocation are `STT_TLS` in `.dynsym`.
     let mut imported_gsym_is_tls = vec![false; global_syms.entries.len()];
@@ -2128,11 +2117,11 @@ pub fn build_layout(
     // Non-PIC `DynamicExec` direct (non-GOT) references to DSO symbols:
     // - `STT_FUNC`: canonical PLT stub (the PLT slot VMA *is* the function's address everywhere),
     // - `STT_OBJECT`: `.bss` COPY slot (the executable's copy *is* the object everywhere).
-    let mut canonical_plt_gsyms: HashSet<u32> = HashSet::new();
+    let mut canonical_plt_gsyms: FxHashSet<u32> = FxHashSet::default();
     let mut copy_slots: Vec<CopySlotPlan> = Vec::new();
-    let mut gsym_to_copy_slot: HashMap<u32, u32> = HashMap::new();
-    let mut copy_slot_by_addr: HashMap<(u32, u64), u32> = HashMap::new();
-    let mut shared_sym_index: Option<HashMap<(u32, &str), usize>> = None;
+    let mut gsym_to_copy_slot: FxHashMap<u32, u32> = FxHashMap::default();
+    let mut copy_slot_by_addr: FxHashMap<(u32, u64), u32> = FxHashMap::default();
+    let mut shared_sym_index: Option<FxHashMap<(u32, &str), usize>> = None;
 
     // Raw dynamic relocation intents collected before final `.dynsym` indices are assigned.
     enum RawDynRela {
@@ -2869,12 +2858,12 @@ pub fn build_layout(
     // strong symbols in some input. A library whose own `DT_NEEDED` are not all on the
     // command line is skipped: its missing symbols may live in those dependencies.
     if opts.report_unresolved_in_shlibs && !store.shared_libs.is_empty() {
-        let linked_sonames: HashSet<&str> = store
+        let linked_sonames: FxHashSet<&str> = store
             .shared_libs
             .iter()
             .map(|dso| dso.soname.as_str())
             .collect();
-        let dso_exports: HashSet<&str> = store
+        let dso_exports: FxHashSet<&str> = store
             .shared_syms
             .iter()
             .map(|ss| ss.name.as_str())
@@ -2917,7 +2906,7 @@ pub fn build_layout(
     // references are still exported from `.dynsym` so the DSO's own references reach the slot.
     let mut copy_alias_only: Vec<(usize, u32)> = Vec::new();
     if !copy_slots.is_empty() {
-        let mut alias_names_seen: HashSet<(u32, &str)> = HashSet::new();
+        let mut alias_names_seen: FxHashSet<(u32, &str)> = FxHashSet::default();
         for (ss_idx, ssym) in store.shared_syms.iter().enumerate() {
             // (`name@VERSION` duplicates exist only to resolve explicitly versioned references.)
             if ssym.st_type != STT_OBJECT || ssym.is_qualified {
@@ -3040,7 +3029,7 @@ pub fn build_layout(
         //   [1 .. symoffset) imported `SHN_UNDEF` symbols
         //   [symoffset .. 1 + dynsym_entries.len()) exported defined symbols ordered by `gnu_hash % nbuckets`!
         let mut dynsym_entries: Vec<DynSymEntryPlan> = Vec::new();
-        let mut gsym_to_dynsym: HashMap<u32, u32> = HashMap::new();
+        let mut gsym_to_dynsym: FxHashMap<u32, u32> = FxHashMap::default();
 
         for &g_idx in &imported_dynsym_gsyms {
             // COPY-relocated objects and canonical PLT functions must be findable by `ld.so`
@@ -3149,7 +3138,7 @@ pub fn build_layout(
         // The symbol each COPY relocation names: the largest `.dynsym` entry at that slot.
         let mut copy_reloc_sym: Vec<Option<(u64, u32)>> = vec![None; copy_slots.len()];
         // `.dynsym` position (0-based) -> `shared_syms` index of a COPY alias no object names.
-        let mut alias_shared_sym: HashMap<usize, usize> = HashMap::new();
+        let mut alias_shared_sym: FxHashMap<usize, usize> = FxHashMap::default();
         for ordered in &mut gnu_hash.ordered_exported_gsyms {
             let desc = export_descs[*ordered as usize];
             let dynsym_idx = (1 + dynsym_entries.len()) as u32;
@@ -3427,7 +3416,7 @@ pub fn build_layout(
         // Version indices: 1 is the base definition, `2..` the output's own definitions, then
         // one per required `(library, version)` in library order.
         let mut need_files: Vec<VerNeedFile> = Vec::new();
-        let mut need_ndx: HashMap<(u32, u32), u16> = HashMap::new();
+        let mut need_ndx: FxHashMap<(u32, u32), u16> = FxHashMap::default();
         let mut next_need_ndx = 2 + sym_export.verdefs.len();
         for dso in &store.shared_libs {
             let mut versions: Vec<VerNeedVersion> = Vec::new();
@@ -3666,10 +3655,10 @@ pub fn build_layout(
     // a symbol it defines (an ICF-folded section passes its symbols on to the kept copy).
     let n_secs_total = store.secs.len();
     let mut sec_order_prio: Vec<u32> = Vec::new();
-    let mut common_order_prio: HashMap<u32, u32> = HashMap::new();
+    let mut common_order_prio: FxHashMap<u32, u32> = FxHashMap::default();
     if !opts.symbol_ordering.is_empty() {
         sec_order_prio = vec![UNRANKED; n_secs_total];
-        let mut order_of: HashMap<&str, u32> = HashMap::new();
+        let mut order_of: FxHashMap<&str, u32> = FxHashMap::default();
         for (pos, name) in opts.symbol_ordering.iter().enumerate() {
             order_of.entry(name.as_str()).or_insert(pos as u32);
         }
@@ -4229,8 +4218,8 @@ pub fn build_layout(
     //    after it. A branch uses whichever is closer, so a section larger than the branch range
     //    still reaches a veneer from both of its ends.
     const MAX_VENEER_ROUNDS: usize = 64;
-    let mut veneers_by_island: HashMap<(u32, bool), Vec<VeneerTarget>> = HashMap::new();
-    let mut reloc_to_veneer: HashMap<u32, (u32, bool, u32)> = HashMap::new();
+    let mut veneers_by_island: FxHashMap<(u32, bool), Vec<VeneerTarget>> = FxHashMap::default();
+    let mut reloc_to_veneer: FxHashMap<u32, (u32, bool, u32)> = FxHashMap::default();
     let veneer_limit = opts.veneer_range_bytes.clamp(64, 0x0800_0000) as i128;
 
     let eh_sec_info_vec: Vec<(u32, bool)> = eh_pre_plan
@@ -4475,7 +4464,7 @@ pub fn build_layout(
     };
 
     if !reloc_to_veneer.is_empty() {
-        let mut island_vmas: HashMap<(u32, bool), u64> = HashMap::new();
+        let mut island_vmas: FxHashMap<(u32, bool), u64> = FxHashMap::default();
         for pc in &layout.placed_chunks {
             if let ChunkPayload::VeneerIsland {
                 caller_sec_id,
@@ -4561,7 +4550,7 @@ fn run_single_layout_pass(
     merged_strings: &MergedStringPool,
     icf: &IcfResult,
     got_entries: &[GotKey],
-    got_map: &HashMap<GotKey, u32>,
+    got_map: &FxHashMap<GotKey, u32>,
     dyn_plan: &DynamicLinkPlan,
     ifunc: &IfuncPlan,
     has_tls: bool,
@@ -4584,7 +4573,7 @@ fn run_single_layout_pass(
         };
         (c.seg_kind, c.out_sec_name.clone(), note_al)
     };
-    let mut max_out_align: HashMap<(SegmentKind, String, u64), u64> = HashMap::new();
+    let mut max_out_align: FxHashMap<(SegmentKind, String, u64), u64> = FxHashMap::default();
     for c in &pending {
         let entry = max_out_align.entry(out_sec_key(c)).or_insert(1);
         *entry = (*entry).max(c.align);
@@ -4610,7 +4599,7 @@ fn run_single_layout_pass(
     });
 
     // Promote first chunk of each coalesced `OutputSection` to max `sh_addralign`!
-    let mut seen_out_sec: HashMap<(SegmentKind, String, u64), bool> = HashMap::new();
+    let mut seen_out_sec: FxHashMap<(SegmentKind, String, u64), bool> = FxHashMap::default();
     for c in &mut pending {
         let key = out_sec_key(c);
         if !seen_out_sec.contains_key(&key) {
@@ -5010,7 +4999,7 @@ fn run_single_layout_pass(
     let mut build_id_file_offset = None;
     let mut interp_bounds = None;
     let mut dynamic_bounds = None;
-    let mut common_vma: HashMap<u32, (u64, u16)> = HashMap::new();
+    let mut common_vma: FxHashMap<u32, (u64, u16)> = FxHashMap::default();
     let mut copy_slot_vma = vec![0u64; dyn_plan.copy_slots.len()];
     let mut copy_slot_shndx = vec![SHN_UNDEF; dyn_plan.copy_slots.len()];
     let tls_base_vma = tls_segment.as_ref().map(|t| t.vaddr).unwrap_or(0);
@@ -5477,15 +5466,15 @@ fn run_single_layout_pass(
         verneed_vma,
         retain_symbols: None,
         symtab_force_local: Vec::new(),
-        symtab_default_version: HashMap::new(),
-        tls_relax: HashMap::new(),
+        symtab_default_version: FxHashMap::default(),
+        tls_relax: FxHashMap::default(),
         tls_dtpoff_as_tpoff: false,
         got_entries: got_entries.to_vec(),
         got_map: got_map.clone(),
         dyn_plan: dyn_plan.clone(),
         copy_slot_vma,
         copy_slot_shndx,
-        reloc_veneer_vma: HashMap::new(),
+        reloc_veneer_vma: FxHashMap::default(),
         veneers_inserted: 0,
         global_sym_vma,
         global_sym_shndx,

@@ -26,7 +26,7 @@
 //! `_Unwind_Resume` at the end of a cleanup pad — using a record without a landing pad for calls
 //! that have nothing to run.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 
 use crate::EhError;
@@ -243,7 +243,7 @@ impl LsdaBuilder {
 
         // Type table: one entry per distinct caught type, numbered from 1 in first-use order.
         let mut types: Vec<Option<&str>> = Vec::new();
-        let mut type_filters: HashMap<Option<&str>, i64> = HashMap::new();
+        let mut type_filters: FxHashMap<Option<&str>, i64> = FxHashMap::default();
         for handler in &self.declared_types {
             let key = match handler {
                 Some(Handler::Catch(symbol)) => Some(symbol.as_str()),
@@ -256,7 +256,7 @@ impl LsdaBuilder {
         }
         // Action table: one chain of records per distinct handler list.
         let mut actions: Vec<u8> = Vec::new();
-        let mut chains: HashMap<&[Handler], u64> = HashMap::new();
+        let mut chains: FxHashMap<&[Handler], u64> = FxHashMap::default();
         let mut call_site_table: Vec<u8> = Vec::new();
         for site in &call_sites {
             let action = if site.handlers.is_empty() {

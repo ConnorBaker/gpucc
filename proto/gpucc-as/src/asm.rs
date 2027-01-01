@@ -1,7 +1,12 @@
 //! Assembler core: statements, labels, directives, sections, symbols, fragment layout
 //! (with x86 branch relaxation) and fixup resolution.
 
-use std::collections::HashMap;
+pub(crate) use object::elf::{
+    SHT_FINI_ARRAY, SHT_INIT_ARRAY, SHT_NOBITS, SHT_NOTE, SHT_PREINIT_ARRAY, SHT_PROGBITS,
+    SHT_X86_64_UNWIND, STT_COMMON, STT_FILE, STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE, STT_OBJECT,
+    STT_TLS,
+};
+use rustc_hash::FxHashMap;
 
 use crate::expr::{Ctx, Expr, P, R, SymFlags, apply_bin};
 use crate::lex::{Stmt, Tok, lex};
@@ -10,31 +15,15 @@ use crate::{
     SymbolSection, aarch64, x86_64,
 };
 
-pub(crate) const SHT_PROGBITS: u32 = 1;
-pub(crate) const SHT_NOTE: u32 = 7;
-pub(crate) const SHT_NOBITS: u32 = 8;
-pub(crate) const SHT_INIT_ARRAY: u32 = 14;
-pub(crate) const SHT_FINI_ARRAY: u32 = 15;
-pub(crate) const SHT_PREINIT_ARRAY: u32 = 16;
-pub(crate) const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
-
-pub(crate) const SHF_WRITE: u64 = 0x1;
-pub(crate) const SHF_ALLOC: u64 = 0x2;
-pub(crate) const SHF_EXECINSTR: u64 = 0x4;
-pub(crate) const SHF_MERGE: u64 = 0x10;
-pub(crate) const SHF_STRINGS: u64 = 0x20;
-pub(crate) const SHF_GROUP: u64 = 0x200;
-pub(crate) const SHF_TLS: u64 = 0x400;
-pub(crate) const SHF_GNU_RETAIN: u64 = 0x20_0000;
-pub(crate) const SHF_EXCLUDE: u64 = 0x8000_0000;
-
-pub(crate) const STT_NOTYPE: u8 = 0;
-pub(crate) const STT_OBJECT: u8 = 1;
-pub(crate) const STT_FUNC: u8 = 2;
-pub(crate) const STT_FILE: u8 = 4;
-pub(crate) const STT_COMMON: u8 = 5;
-pub(crate) const STT_TLS: u8 = 6;
-pub(crate) const STT_GNU_IFUNC: u8 = 10;
+pub(crate) const SHF_WRITE: u64 = object::elf::SHF_WRITE as u64;
+pub(crate) const SHF_ALLOC: u64 = object::elf::SHF_ALLOC as u64;
+pub(crate) const SHF_EXECINSTR: u64 = object::elf::SHF_EXECINSTR as u64;
+pub(crate) const SHF_MERGE: u64 = object::elf::SHF_MERGE as u64;
+pub(crate) const SHF_STRINGS: u64 = object::elf::SHF_STRINGS as u64;
+pub(crate) const SHF_GROUP: u64 = object::elf::SHF_GROUP as u64;
+pub(crate) const SHF_TLS: u64 = object::elf::SHF_TLS as u64;
+pub(crate) const SHF_GNU_RETAIN: u64 = object::elf::SHF_GNU_RETAIN as u64;
+pub(crate) const SHF_EXCLUDE: u64 = object::elf::SHF_EXCLUDE as u64;
 
 /// Bit field of an A64 instruction that receives a PC-relative value.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -221,13 +210,13 @@ struct Lin {
 struct Asm {
     arch: Arch,
     secs: Vec<Sec>,
-    sec_idx: HashMap<(String, Option<String>), usize>,
+    sec_idx: FxHashMap<(String, Option<String>), usize>,
     cur: usize,
     prev: usize,
     stack: Vec<(usize, usize)>,
     syms: Vec<Sym>,
-    sym_idx: HashMap<String, usize>,
-    locals: HashMap<u32, u32>,
+    sym_idx: FxHashMap<String, usize>,
+    locals: FxHashMap<u32, u32>,
     fwd_locals: Vec<(String, u32, usize)>,
     ndot: usize,
     fixups: Vec<Placed>,
@@ -429,13 +418,13 @@ impl Asm {
         let mut a = Asm {
             arch,
             secs: Vec::new(),
-            sec_idx: HashMap::new(),
+            sec_idx: FxHashMap::default(),
             cur: 0,
             prev: 0,
             stack: Vec::new(),
             syms: Vec::new(),
-            sym_idx: HashMap::new(),
-            locals: HashMap::new(),
+            sym_idx: FxHashMap::default(),
+            locals: FxHashMap::default(),
             fwd_locals: Vec::new(),
             ndot: 0,
             fixups: Vec::new(),
@@ -2699,7 +2688,7 @@ impl Asm {
         // Symbol table: locals first, then globals; remember where each symbol went.
         let mut out: Vec<Symbol> = Vec::new();
         let mut globals: Vec<(usize, Symbol)> = Vec::new();
-        let mut index: HashMap<usize, usize> = HashMap::new();
+        let mut index: FxHashMap<usize, usize> = FxHashMap::default();
         if let Some(file) = &self.file {
             out.push(Symbol {
                 name: file.clone(),

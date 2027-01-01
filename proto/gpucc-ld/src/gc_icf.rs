@@ -2,12 +2,13 @@
 //! and 128-Bit Iterative Merkle Identical Code/Readonly Folding (`--icf=safe` / `--icf=all`).
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
+
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::elf::*;
-use crate::ingest::{worker_count, ColumnarStore};
+use crate::ingest::ColumnarStore;
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 use crate::version_script::{DynamicList, SymExportPlan, VersionScript, VersionVerdict};
 
@@ -399,7 +400,6 @@ pub fn run_gc_sections_with_exports(
     let mut bfs_rounds = 0usize;
     while !frontier.is_empty() {
         bfs_rounds += 1;
-        let n_threads = worker_count(frontier.len() / 16 + 1);
         let expand_one = |sec_id: u32, next_out: &mut Vec<u32>| {
             let si = sec_id as usize;
             // `.eh_frame` points backward to functions; never allow unwind tables to keep dead code alive.
@@ -440,30 +440,26 @@ pub fn run_gc_sections_with_exports(
             }
         };
 
-        if n_threads <= 1 {
-            let mut next_frontier = Vec::new();
+        let mut next_frontier: Vec<u32> = if frontier.len() < 32 {
+            let mut next = Vec::new();
             for &sec_id in &frontier {
-                expand_one(sec_id, &mut next_frontier);
+                expand_one(sec_id, &mut next);
             }
-            next_frontier.sort_unstable();
-            frontier = next_frontier;
+            next
         } else {
-            let chunk_size = frontier.len().div_ceil(n_threads);
-            let mut locals: Vec<Vec<u32>> =
-                (0..frontier.chunks(chunk_size).len()).map(|_| Vec::new()).collect();
-            thread::scope(|s| {
-                for (f_chunk, local_next) in frontier.chunks(chunk_size).zip(locals.iter_mut()) {
-                    s.spawn(move || {
-                        for &sec_id in f_chunk {
-                            expand_one(sec_id, local_next);
-                        }
-                    });
-                }
-            });
-            let mut next_frontier: Vec<u32> = locals.into_iter().flatten().collect();
-            next_frontier.sort_unstable();
-            frontier = next_frontier;
-        }
+            frontier
+                .par_chunks(32)
+                .flat_map_iter(|f_chunk| {
+                    let mut local_next = Vec::new();
+                    for &sec_id in f_chunk {
+                        expand_one(sec_id, &mut local_next);
+                    }
+                    local_next
+                })
+                .collect()
+        };
+        next_frontier.sort_unstable();
+        frontier = next_frontier;
     }
 
     let mut live_secs: Vec<bool> = live_atomic
@@ -628,7 +624,7 @@ pub struct MergedStringPool {
     pub data: Vec<u8>,
     pub align: u64,
     /// Per-section sorted table of placed NUL-terminated whole string records.
-    pub sec_records: HashMap<u32, Vec<StringRecord>>,
+    pub sec_records: FxHashMap<u32, Vec<StringRecord>>,
     pub is_merged_sec: Vec<bool>,
     pub strings_deduplicated: usize,
 }
@@ -797,7 +793,7 @@ pub fn build_merged_string_pool(
     let mut pool = MergedStringPool {
         data: Vec::new(),
         align: 1,
-        sec_records: HashMap::new(),
+        sec_records: FxHashMap::default(),
         is_merged_sec: vec![false; n_secs],
         strings_deduplicated: 0,
     };
@@ -806,7 +802,7 @@ pub fn build_merged_string_pool(
     }
 
     let arch = store.arch.unwrap_or(Arch::X86_64);
-    let mut raw_by_sec: HashMap<u32, Vec<RawRecord>> = HashMap::new();
+    let mut raw_by_sec: FxHashMap<u32, Vec<RawRecord>> = FxHashMap::default();
     for sec_id in 0..n_secs {
         if live_secs[sec_id] && is_merge_string_section(store, sec_id as u32) {
             pool.is_merged_sec[sec_id] = true;
@@ -913,8 +909,8 @@ pub fn build_merged_string_pool(
     // 3. Intern whole NUL-terminated records once, preserving alignment AND preventing any
     //    `<= 4096`-byte record from straddling a 4 KiB virtual page boundary (vital for paired
     //    AArch64 `ADRP (.rodata.str + start)` + `:lo12:(.rodata.str + start + k)`!).
-    let mut interned: HashMap<Vec<u8>, u64> = HashMap::new(); // whole_record_bytes -> pool_off
-    let mut placed_by_sec: HashMap<u32, Vec<StringRecord>> = HashMap::new();
+    let mut interned: FxHashMap<Vec<u8>, u64> = FxHashMap::default(); // whole_record_bytes -> pool_off
+    let mut placed_by_sec: FxHashMap<u32, Vec<StringRecord>> = FxHashMap::default();
     let mut page_padded = false;
 
     for (sec_id, r_idx, req_align) in demanded_recs {
@@ -1206,7 +1202,8 @@ pub fn run_merkle_icf_with_exports(
     });
 
     // Pre-normalize relocations and record single-callee `IcfCandidate` links for 8-hop chain lookahead.
-    let mut norm_relocs: HashMap<u32, Vec<NormReloc>> = HashMap::with_capacity(candidates.len());
+    let mut norm_relocs: FxHashMap<u32, Vec<NormReloc>> =
+        FxHashMap::with_capacity_and_hasher(candidates.len(), Default::default());
     let mut single_icf_callee: Vec<Option<(u32, i64)>> = vec![None; n_secs];
 
     for &sec_id in &candidates {
@@ -1462,22 +1459,11 @@ pub fn run_merkle_icf_with_exports(
                 (sec_id, h.finish())
             };
 
-            let n_threads = worker_count(candidates.len() / 64 + 1);
-            if n_threads <= 1 {
-                candidates.iter().map(|&sid| compute_digest(sid)).collect()
-            } else {
-                let chunk_size = candidates.len().div_ceil(n_threads);
-                let mut parts: Vec<Vec<(u32, u128)>> =
-                    (0..candidates.chunks(chunk_size).len()).map(|_| Vec::new()).collect();
-                thread::scope(|s| {
-                    for (c_chunk, out_part) in candidates.chunks(chunk_size).zip(parts.iter_mut()) {
-                        s.spawn(move || {
-                            *out_part = c_chunk.iter().map(|&sid| compute_digest(sid)).collect();
-                        });
-                    }
-                });
-                parts.into_iter().flatten().collect()
-            }
+            candidates
+                .par_iter()
+                .with_min_len(64)
+                .map(|&sid| compute_digest(sid))
+                .collect()
         };
 
         let mut unique_hashes = Vec::with_capacity(next_digests.len());
@@ -1506,7 +1492,7 @@ pub fn run_merkle_icf_with_exports(
     }
 
     // Group candidates by converged 128-bit Merkle digest, then verify exact structural equality.
-    let mut buckets: HashMap<u128, Vec<u32>> = HashMap::new();
+    let mut buckets: FxHashMap<u128, Vec<u32>> = FxHashMap::default();
     for &sec_id in &candidates {
         buckets
             .entry(digests[sec_id as usize])
@@ -1552,7 +1538,7 @@ pub fn run_merkle_icf_with_exports(
 
 fn sections_structurally_equal(
     store: &ColumnarStore,
-    norm_relocs: &HashMap<u32, Vec<NormReloc>>,
+    norm_relocs: &FxHashMap<u32, Vec<NormReloc>>,
     digests: &[u128],
     a: u32,
     b: u32,

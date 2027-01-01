@@ -19,16 +19,10 @@ use crate::leb128::{
     write_sleb128, write_uleb128,
 };
 
-pub const EM_X86_64: u16 = 62;
-pub const EM_AARCH64: u16 = 183;
-
-pub const R_X86_64_64: u32 = 1;
-pub const R_X86_64_PC32: u32 = 2;
-pub const R_AARCH64_ABS64: u32 = 257;
-pub const R_AARCH64_PREL32: u32 = 261;
-
-/// `sh_type` of `.eh_frame` on x86-64 (`SHT_X86_64_UNWIND`); AArch64 uses `SHT_PROGBITS`.
-pub const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
+pub use object::elf::{
+    EM_AARCH64, EM_X86_64, R_AARCH64_ABS64, R_AARCH64_PREL32, R_X86_64_64, R_X86_64_PC32,
+    SHT_X86_64_UNWIND,
+};
 
 /// Records are padded with `DW_CFA_nop` to this many bytes.
 pub const RECORD_ALIGN: usize = 8;

@@ -34,10 +34,11 @@ pub mod reloc;
 pub mod sym_resolve;
 pub mod version_script;
 
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+use rustc_hash::FxHashSet;
 
 pub use build_id::BuildIdStyle;
 pub use dynlink::{gnu_hash, resolve_library_in_dirs};
@@ -95,7 +96,7 @@ pub struct LinkerConfig {
     /// other reference from inside the library binds directly to the library's own definition.
     pub dynamic_list: Option<DynamicList>,
     /// `--retain-symbols-file`: the only symbol names kept in `.symtab`.
-    pub retain_symbols: Option<HashSet<String>>,
+    pub retain_symbols: Option<FxHashSet<String>>,
     /// Relax canonical General-Dynamic / Local-Dynamic `__tls_get_addr` sequences in
     /// executables to Local-Exec / Initial-Exec (default). `false` (`--no-tls-optimize`) keeps
     /// their `.got` `tls_index` pairs and calls. TLS descriptor sequences are always relaxed
@@ -586,7 +587,9 @@ fn write_linked_output(out_ref: &Path, bytes: &[u8]) -> Result<(), LinkError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(out_ref) {
+        if let Ok(meta) = fs::metadata(out_ref)
+            && meta.file_type().is_file()
+        {
             let mut perms = meta.permissions();
             perms.set_mode(0o755);
             let _ = fs::set_permissions(out_ref, perms);

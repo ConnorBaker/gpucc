@@ -150,177 +150,226 @@ impl ObjBuilder {
     }
 
     pub fn build(&self) -> Vec<u8> {
-        fn add_str(tab: &mut Vec<u8>, s: &str) -> u32 {
-            if s.is_empty() {
-                return 0;
-            }
-            let off = tab.len() as u32;
-            tab.extend_from_slice(s.as_bytes());
-            tab.push(0);
-            off
-        }
-
-        // Locals first (ELF `sh_info` partition); remember each user symbol's final index.
         let mut order: Vec<usize> = (0..self.syms.len()).collect();
         order.sort_by_key(|&i| (self.syms[i].bind != STB_LOCAL, i));
-        let mut final_idx = vec![0usize; self.syms.len()];
+        let mut final_idx = vec![0u32; self.syms.len()];
         for (pos, &i) in order.iter().enumerate() {
-            final_idx[i] = pos + 1;
+            final_idx[i] = (pos + 1) as u32;
         }
-        let n_local = 1 + order.iter().filter(|&&i| self.syms[i].bind == STB_LOCAL).count();
-
-        let mut strtab = vec![0u8];
-        let mut symtab = vec![0u8; 24];
-        for &i in &order {
-            let sym = &self.syms[i];
-            let name_off = add_str(&mut strtab, &sym.name);
-            symtab.extend_from_slice(&name_off.to_le_bytes());
-            symtab.push((sym.bind << 4) | (sym.st_type & 0xf));
-            symtab.push(sym.other);
-            let shndx = sym.sec.map(|s| (s + 1) as u16).unwrap_or(SHN_UNDEF);
-            symtab.extend_from_slice(&shndx.to_le_bytes());
-            symtab.extend_from_slice(&sym.value.to_le_bytes());
-            symtab.extend_from_slice(&sym.size.to_le_bytes());
-        }
-
-        // Section header plan: [0] null, user sections, `.rela*`, `.symtab`, `.strtab`, `.shstrtab`.
-        struct Hdr {
-            name: u32,
-            sh_type: u32,
-            flags: u64,
-            offset: u64,
-            size: u64,
-            link: u32,
-            info: u32,
-            align: u64,
-            entsize: u64,
-        }
-        let mut shstrtab = vec![0u8];
-        let mut body: Vec<u8> = vec![0u8; 64];
-        let mut hdrs: Vec<Hdr> = Vec::new();
-        let n_user = self.secs.len();
-        let rela_secs: Vec<usize> = (0..n_user).filter(|&i| !self.secs[i].relocs.is_empty()).collect();
-        let symtab_shndx = (1 + n_user + rela_secs.len()) as u32;
-
-        let place = |body: &mut Vec<u8>, data: &[u8], align: u64| -> u64 {
-            while body.len() as u64 % align.max(1) != 0 {
-                body.push(0);
-            }
-            let off = body.len() as u64;
-            body.extend_from_slice(data);
-            off
-        };
-
-        for sec in &self.secs {
-            let offset = place(&mut body, &sec.data, sec.align.min(16));
-            hdrs.push(Hdr {
-                name: add_str(&mut shstrtab, &sec.name),
-                sh_type: sec.sh_type,
-                flags: sec.sh_flags,
-                offset,
-                size: if sec.sh_type == SHT_NOBITS {
-                    sec.nobits_size
-                } else {
-                    sec.data.len() as u64
-                },
-                link: 0,
-                info: 0,
-                align: sec.align,
+        let secs: Vec<RawSecSpec<'_>> = self
+            .secs
+            .iter()
+            .map(|s| RawSecSpec {
+                name: &s.name,
+                sh_type: s.sh_type,
+                sh_flags: s.sh_flags,
+                align: s.align,
                 entsize: 0,
-            });
-        }
-        for &si in &rela_secs {
-            let mut data = Vec::new();
-            for r in &self.secs[si].relocs {
-                data.extend_from_slice(&r.offset.to_le_bytes());
-                let info = ((final_idx[r.sym] as u64) << 32) | r.r_type as u64;
-                data.extend_from_slice(&info.to_le_bytes());
-                data.extend_from_slice(&r.addend.to_le_bytes());
+                data: &s.data,
+                nobits_size: Some(s.nobits_size),
+                file_pad_cap: Some(16),
+            })
+            .collect();
+        let syms: Vec<RawSymSpec<'_>> = order
+            .iter()
+            .map(|&i| {
+                let sym = &self.syms[i];
+                RawSymSpec {
+                    name: &sym.name,
+                    bind: sym.bind,
+                    st_type: sym.st_type,
+                    st_other: sym.other,
+                    shndx: sym.sec.map(|s| (s + 1) as u16).unwrap_or(SHN_UNDEF),
+                    value: sym.value,
+                    size: sym.size,
+                }
+            })
+            .collect();
+        let mut relas = Vec::new();
+        for (si, sec) in self.secs.iter().enumerate() {
+            for r in &sec.relocs {
+                relas.push(RawRelaSpec {
+                    target_shndx: (si + 1) as u32,
+                    offset: r.offset,
+                    sym_idx: final_idx[r.sym],
+                    r_type: r.r_type,
+                    addend: r.addend,
+                });
             }
-            let offset = place(&mut body, &data, 8);
-            hdrs.push(Hdr {
-                name: add_str(&mut shstrtab, &format!(".rela{}", self.secs[si].name)),
-                sh_type: SHT_RELA,
-                flags: SHF_INFO_LINK,
-                offset,
-                size: data.len() as u64,
-                link: symtab_shndx,
-                info: (si + 1) as u32,
-                align: 8,
-                entsize: 24,
-            });
         }
-        let symtab_off = place(&mut body, &symtab, 8);
-        hdrs.push(Hdr {
-            name: add_str(&mut shstrtab, ".symtab"),
-            sh_type: SHT_SYMTAB,
-            flags: 0,
-            offset: symtab_off,
-            size: symtab.len() as u64,
-            link: symtab_shndx + 1,
-            info: n_local as u32,
-            align: 8,
-            entsize: 24,
-        });
-        let strtab_off = place(&mut body, &strtab, 1);
-        hdrs.push(Hdr {
-            name: add_str(&mut shstrtab, ".strtab"),
-            sh_type: SHT_STRTAB,
-            flags: 0,
-            offset: strtab_off,
-            size: strtab.len() as u64,
-            link: 0,
-            info: 0,
-            align: 1,
-            entsize: 0,
-        });
-        let shstr_name = add_str(&mut shstrtab, ".shstrtab");
-        let shstrtab_off = place(&mut body, &shstrtab, 1);
-        hdrs.push(Hdr {
-            name: shstr_name,
-            sh_type: SHT_STRTAB,
-            flags: 0,
-            offset: shstrtab_off,
-            size: shstrtab.len() as u64,
-            link: 0,
-            info: 0,
-            align: 1,
-            entsize: 0,
-        });
-
-        while body.len() % 8 != 0 {
-            body.push(0);
-        }
-        let shoff = body.len() as u64;
-        body.extend_from_slice(&[0u8; 64]);
-        for h in &hdrs {
-            body.extend_from_slice(&h.name.to_le_bytes());
-            body.extend_from_slice(&h.sh_type.to_le_bytes());
-            body.extend_from_slice(&h.flags.to_le_bytes());
-            body.extend_from_slice(&0u64.to_le_bytes());
-            body.extend_from_slice(&h.offset.to_le_bytes());
-            body.extend_from_slice(&h.size.to_le_bytes());
-            body.extend_from_slice(&h.link.to_le_bytes());
-            body.extend_from_slice(&h.info.to_le_bytes());
-            body.extend_from_slice(&h.align.to_le_bytes());
-            body.extend_from_slice(&h.entsize.to_le_bytes());
-        }
-
-        let shnum = (1 + hdrs.len()) as u16;
-        body[0..4].copy_from_slice(&ELFMAG);
-        body[4] = ELFCLASS64;
-        body[5] = ELFDATA2LSB;
-        body[6] = EV_CURRENT;
-        body[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
-        body[18..20].copy_from_slice(&self.machine.to_le_bytes());
-        body[20..24].copy_from_slice(&1u32.to_le_bytes());
-        body[40..48].copy_from_slice(&shoff.to_le_bytes());
-        body[52..54].copy_from_slice(&64u16.to_le_bytes());
-        body[58..60].copy_from_slice(&64u16.to_le_bytes());
-        body[60..62].copy_from_slice(&shnum.to_le_bytes());
-        body[62..64].copy_from_slice(&(shnum - 1).to_le_bytes());
-        body
+        serialize_et_rel(self.machine, &secs, &syms, &relas)
     }
+}
+
+pub struct RawSecSpec<'a> {
+    pub name: &'a str,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub align: u64,
+    pub entsize: u64,
+    pub data: &'a [u8],
+    pub nobits_size: Option<u64>,
+    pub file_pad_cap: Option<u64>,
+}
+
+pub struct RawSymSpec<'a> {
+    pub name: &'a str,
+    pub bind: u8,
+    pub st_type: u8,
+    pub st_other: u8,
+    pub shndx: u16,
+    pub value: u64,
+    pub size: u64,
+}
+
+pub struct RawRelaSpec {
+    pub target_shndx: u32,
+    pub offset: u64,
+    pub sym_idx: u32,
+    pub r_type: u32,
+    pub addend: i64,
+}
+
+/// Shared `object::elf`-backed ELF64 `ET_REL` serializer for integration-test `ObjBuilder`s.
+pub fn serialize_et_rel(
+    e_machine: u16,
+    sections: &[RawSecSpec<'_>],
+    symbols: &[RawSymSpec<'_>],
+    relas: &[RawRelaSpec],
+) -> Vec<u8> {
+    let mut rela_by_sec: std::collections::BTreeMap<u32, Vec<Elf64Rela>> =
+        std::collections::BTreeMap::new();
+    for r in relas {
+        rela_by_sec.entry(r.target_shndx).or_default().push(Elf64Rela {
+            r_offset: U64::new(LittleEndian, r.offset),
+            r_info: U64::new(LittleEndian, ((r.sym_idx as u64) << 32) | (r.r_type as u64)),
+            r_addend: I64::new(LittleEndian, r.addend),
+        });
+    }
+
+    let mut strtab = ElfStrtab::new();
+    let first_global = 1 + symbols.iter().filter(|s| s.bind == STB_LOCAL).count() as u32;
+    let mut raw_syms = Vec::with_capacity(1 + symbols.len());
+    raw_syms.push(Elf64Sym {
+        st_name: U32::new(LittleEndian, 0),
+        st_info: 0,
+        st_other: 0,
+        st_shndx: U16::new(LittleEndian, SHN_UNDEF),
+        st_value: U64::new(LittleEndian, 0),
+        st_size: U64::new(LittleEndian, 0),
+    });
+    for sym in symbols {
+        raw_syms.push(Elf64Sym {
+            st_name: U32::new(LittleEndian, strtab.push(sym.name)),
+            st_info: (sym.bind << 4) | (sym.st_type & 0xf),
+            st_other: sym.st_other,
+            st_shndx: U16::new(LittleEndian, sym.shndx),
+            st_value: U64::new(LittleEndian, sym.value),
+            st_size: U64::new(LittleEndian, sym.size),
+        });
+    }
+    let symtab = bytes_of_slice(&raw_syms);
+
+    let symtab_shndx = (1 + sections.len() + rela_by_sec.len()) as u32;
+    let strtab_shndx = symtab_shndx + 1;
+    let shstrtab_shndx = strtab_shndx + 1;
+    let mut shstrtab = ElfStrtab::new();
+    let mut buf = vec![0u8; ELF64_EHDR_SIZE];
+    let pad_to = |buf: &mut Vec<u8>, align: u64| {
+        let a = align.max(1) as usize;
+        let pad = (a - (buf.len() % a)) % a;
+        buf.resize(buf.len() + pad, 0);
+    };
+    let mk_shdr = |name, sh_type, sh_flags, sh_offset, sh_size, sh_link, sh_info, align, ent| {
+        Elf64Shdr {
+            sh_name: U32::new(LittleEndian, name),
+            sh_type: U32::new(LittleEndian, sh_type),
+            sh_flags: U64::new(LittleEndian, sh_flags),
+            sh_addr: U64::new(LittleEndian, 0),
+            sh_offset: U64::new(LittleEndian, sh_offset),
+            sh_size: U64::new(LittleEndian, sh_size),
+            sh_link: U32::new(LittleEndian, sh_link),
+            sh_info: U32::new(LittleEndian, sh_info),
+            sh_addralign: U64::new(LittleEndian, align),
+            sh_entsize: U64::new(LittleEndian, ent),
+        }
+    };
+
+    let mut shdrs = Vec::with_capacity(shstrtab_shndx as usize + 1);
+    shdrs.push(mk_shdr(0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0));
+
+    for sec in sections {
+        let nm = shstrtab.push(sec.name);
+        let pad_al = sec.file_pad_cap.map_or(sec.align, |cap| sec.align.min(cap));
+        pad_to(&mut buf, pad_al);
+        let off = buf.len() as u64;
+        if sec.sh_type != SHT_NOBITS {
+            buf.extend_from_slice(sec.data);
+        }
+        let sz = if sec.sh_type == SHT_NOBITS {
+            sec.nobits_size.unwrap_or(sec.data.len() as u64)
+        } else {
+            sec.data.len() as u64
+        };
+        shdrs.push(mk_shdr(nm, sec.sh_type, sec.sh_flags, off, sz, 0, 0, sec.align.max(1), sec.entsize));
+    }
+    for (&target_shndx, rlist) in &rela_by_sec {
+        let sec_nm = sections
+            .get((target_shndx as usize).wrapping_sub(1))
+            .map_or(".sec", |s| s.name);
+        let nm = shstrtab.push(&format!(".rela{sec_nm}"));
+        pad_to(&mut buf, 8);
+        let off = buf.len() as u64;
+        let rbytes = bytes_of_slice(rlist);
+        buf.extend_from_slice(rbytes);
+        shdrs.push(mk_shdr(nm, SHT_RELA, SHF_INFO_LINK, off, rbytes.len() as u64, symtab_shndx, target_shndx, 8, ELF64_RELA_SIZE as u64));
+    }
+    let sym_nm = shstrtab.push(".symtab");
+    pad_to(&mut buf, 8);
+    let sym_off = buf.len() as u64;
+    buf.extend_from_slice(symtab);
+    shdrs.push(mk_shdr(sym_nm, SHT_SYMTAB, 0, sym_off, symtab.len() as u64, strtab_shndx, first_global, 8, ELF64_SYM_SIZE as u64));
+
+    let str_nm = shstrtab.push(".strtab");
+    let str_off = buf.len() as u64;
+    buf.extend_from_slice(&strtab.bytes);
+    shdrs.push(mk_shdr(str_nm, SHT_STRTAB, 0, str_off, strtab.bytes.len() as u64, 0, 0, 1, 0));
+
+    let shstr_nm = shstrtab.push(".shstrtab");
+    let shstr_off = buf.len() as u64;
+    buf.extend_from_slice(&shstrtab.bytes);
+    shdrs.push(mk_shdr(shstr_nm, SHT_STRTAB, 0, shstr_off, shstrtab.bytes.len() as u64, 0, 0, 1, 0));
+
+    pad_to(&mut buf, 8);
+    let shoff = buf.len() as u64;
+    buf.extend_from_slice(bytes_of_slice(&shdrs));
+
+    let ehdr = Elf64Ehdr {
+        e_ident: Ident {
+            magic: ELFMAG,
+            class: ELFCLASS64,
+            data: ELFDATA2LSB,
+            version: EV_CURRENT,
+            os_abi: 0,
+            abi_version: 0,
+            padding: [0; 7],
+        },
+        e_type: U16::new(LittleEndian, ET_REL),
+        e_machine: U16::new(LittleEndian, e_machine),
+        e_version: U32::new(LittleEndian, EV_CURRENT as u32),
+        e_entry: U64::new(LittleEndian, 0),
+        e_phoff: U64::new(LittleEndian, 0),
+        e_shoff: U64::new(LittleEndian, shoff),
+        e_flags: U32::new(LittleEndian, 0),
+        e_ehsize: U16::new(LittleEndian, ELF64_EHDR_SIZE as u16),
+        e_phentsize: U16::new(LittleEndian, 0),
+        e_phnum: U16::new(LittleEndian, 0),
+        e_shentsize: U16::new(LittleEndian, ELF64_SHDR_SIZE as u16),
+        e_shnum: U16::new(LittleEndian, shdrs.len() as u16),
+        e_shstrndx: U16::new(LittleEndian, shstrtab_shndx as u16),
+    };
+    buf[..ELF64_EHDR_SIZE].copy_from_slice(bytes_of(&ehdr));
+    buf
 }
 
 // ============================================================

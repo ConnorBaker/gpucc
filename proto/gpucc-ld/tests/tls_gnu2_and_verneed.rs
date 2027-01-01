@@ -176,151 +176,45 @@ impl ObjBuilder {
     }
 
     fn finish(self) -> Vec<u8> {
-        fn push_str(tab: &mut Vec<u8>, s: &str) -> u32 {
-            if s.is_empty() {
-                return 0;
-            }
-            let off = tab.len() as u32;
-            tab.extend_from_slice(s.as_bytes());
-            tab.push(0);
-            off
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn shdr(
-            name: u32,
-            sh_type: u32,
-            flags: u64,
-            off: u64,
-            size: u64,
-            link: u32,
-            info: u32,
-            align: u64,
-            entsize: u64,
-        ) -> [u8; ELF64_SHDR_SIZE] {
-            let mut sh = [0u8; ELF64_SHDR_SIZE];
-            write_u32_le(&mut sh, 0, name);
-            write_u32_le(&mut sh, 4, sh_type);
-            write_u64_le(&mut sh, 8, flags);
-            write_u64_le(&mut sh, 24, off);
-            write_u64_le(&mut sh, 32, size);
-            write_u32_le(&mut sh, 40, link);
-            write_u32_le(&mut sh, 44, info);
-            write_u64_le(&mut sh, 48, align);
-            write_u64_le(&mut sh, 56, entsize);
-            sh
-        }
-        let pad_to = |buf: &mut Vec<u8>, align: u64| {
-            while !(buf.len() as u64).is_multiple_of(align.max(1)) {
-                buf.push(0);
-            }
-        };
-
-        let mut rela_secs: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
-        for &(target, offset, sym, r_type, addend) in &self.relas {
-            let bytes = rela_secs.entry(target).or_default();
-            bytes.extend_from_slice(&offset.to_le_bytes());
-            bytes.extend_from_slice(&(((sym as u64) << 32) | r_type as u64).to_le_bytes());
-            bytes.extend_from_slice(&addend.to_le_bytes());
-        }
-
-        let mut strtab = vec![0u8];
-        let first_global = 1 + self.symbols.iter().filter(|s| s.bind == STB_LOCAL).count() as u32;
-        let mut symtab = vec![0u8; ELF64_SYM_SIZE];
-        for sym in &self.symbols {
-            let mut entry = [0u8; ELF64_SYM_SIZE];
-            write_u32_le(&mut entry, 0, push_str(&mut strtab, &sym.name));
-            entry[4] = (sym.bind << 4) | (sym.st_type & 0xf);
-            write_u16_le(&mut entry, 6, sym.shndx);
-            write_u64_le(&mut entry, 8, sym.value);
-            write_u64_le(&mut entry, 16, sym.size);
-            symtab.extend_from_slice(&entry);
-        }
-
-        let symtab_shndx = (1 + self.sections.len() + rela_secs.len()) as u32;
-        let strtab_shndx = symtab_shndx + 1;
-        let shstrtab_shndx = strtab_shndx + 1;
-
-        let mut shstrtab = vec![0u8];
-        let mut buf = vec![0u8; ELF64_EHDR_SIZE];
-        let mut shdrs: Vec<[u8; ELF64_SHDR_SIZE]> = vec![[0u8; ELF64_SHDR_SIZE]];
-        for sec in &self.sections {
-            let nm = push_str(&mut shstrtab, &sec.name);
-            pad_to(&mut buf, sec.align);
-            let off = buf.len() as u64;
-            if sec.sh_type != SHT_NOBITS {
-                buf.extend_from_slice(&sec.data);
-            }
-            shdrs.push(shdr(
-                nm,
-                sec.sh_type,
-                sec.sh_flags,
-                off,
-                sec.data.len() as u64,
-                0,
-                0,
-                sec.align.max(1),
-                0,
-            ));
-        }
-        for (target, rbytes) in &rela_secs {
-            let nm = push_str(&mut shstrtab, ".rela.sec");
-            pad_to(&mut buf, 8);
-            let off = buf.len() as u64;
-            buf.extend_from_slice(rbytes);
-            shdrs.push(shdr(
-                nm,
-                SHT_RELA,
-                SHF_INFO_LINK,
-                off,
-                rbytes.len() as u64,
-                symtab_shndx,
-                *target as u32,
-                8,
-                ELF64_RELA_SIZE as u64,
-            ));
-        }
-        let sym_nm = push_str(&mut shstrtab, ".symtab");
-        pad_to(&mut buf, 8);
-        let sym_off = buf.len() as u64;
-        buf.extend_from_slice(&symtab);
-        shdrs.push(shdr(
-            sym_nm,
-            SHT_SYMTAB,
-            0,
-            sym_off,
-            symtab.len() as u64,
-            strtab_shndx,
-            first_global,
-            8,
-            ELF64_SYM_SIZE as u64,
-        ));
-        let str_nm = push_str(&mut shstrtab, ".strtab");
-        let str_off = buf.len() as u64;
-        buf.extend_from_slice(&strtab);
-        shdrs.push(shdr(str_nm, SHT_STRTAB, 0, str_off, strtab.len() as u64, 0, 0, 1, 0));
-        let shstr_nm = push_str(&mut shstrtab, ".shstrtab");
-        let shstr_off = buf.len() as u64;
-        buf.extend_from_slice(&shstrtab);
-        shdrs.push(shdr(shstr_nm, SHT_STRTAB, 0, shstr_off, shstrtab.len() as u64, 0, 0, 1, 0));
-
-        pad_to(&mut buf, 8);
-        let shoff = buf.len() as u64;
-        for sh in &shdrs {
-            buf.extend_from_slice(sh);
-        }
-        buf[0..4].copy_from_slice(&ELFMAG);
-        buf[4] = ELFCLASS64;
-        buf[5] = ELFDATA2LSB;
-        buf[6] = EV_CURRENT;
-        write_u16_le(&mut buf, 16, ET_REL);
-        write_u16_le(&mut buf, 18, self.e_machine);
-        write_u32_le(&mut buf, 20, EV_CURRENT as u32);
-        write_u64_le(&mut buf, 40, shoff);
-        write_u16_le(&mut buf, 52, ELF64_EHDR_SIZE as u16);
-        write_u16_le(&mut buf, 58, ELF64_SHDR_SIZE as u16);
-        write_u16_le(&mut buf, 60, shdrs.len() as u16);
-        write_u16_le(&mut buf, 62, shstrtab_shndx as u16);
-        buf
+        let secs: Vec<common::elfkit::RawSecSpec<'_>> = self
+            .sections
+            .iter()
+            .map(|s| common::elfkit::RawSecSpec {
+                name: &s.name,
+                sh_type: s.sh_type,
+                sh_flags: s.sh_flags,
+                align: s.align,
+                entsize: 0,
+                data: &s.data,
+                nobits_size: None,
+                file_pad_cap: None,
+            })
+            .collect();
+        let syms: Vec<common::elfkit::RawSymSpec<'_>> = self
+            .symbols
+            .iter()
+            .map(|s| common::elfkit::RawSymSpec {
+                name: &s.name,
+                bind: s.bind,
+                st_type: s.st_type,
+                st_other: STV_DEFAULT,
+                shndx: s.shndx,
+                value: s.value,
+                size: s.size,
+            })
+            .collect();
+        let relas: Vec<common::elfkit::RawRelaSpec> = self
+            .relas
+            .iter()
+            .map(|&(target, offset, sym_idx, r_type, addend)| common::elfkit::RawRelaSpec {
+                target_shndx: target as u32,
+                offset,
+                sym_idx,
+                r_type,
+                addend,
+            })
+            .collect();
+        common::elfkit::serialize_et_rel(self.e_machine, &secs, &syms, &relas)
     }
 }
 
