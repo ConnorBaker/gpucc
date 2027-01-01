@@ -18,7 +18,7 @@ use crate::expr_ansv::{
 use crate::hir::{
     DataReloc, GlobalSectionKind, HirAggLayoutAttr, HirAggMemberRef, HirAggMemberSpec, HirGlobalVar,
     HirType,
-    HirTypeTable, StructId, SymLinkage, TypeId,
+    HirTypeTable, StructId, SymLinkage, TlsLayout, TypeId,
 };
 use crate::lexer::{TokKind, TokTable};
 
@@ -334,6 +334,9 @@ fn parse_abstract_or_named_param_specs(
     let mut depth = 0i32;
     let mut i = inner_start;
     while i <= inner_end {
+        if i < inner_end && depth == 0 && is_tls_specifier(src, tokens, i) {
+            return None;
+        }
         let is_sep = i == inner_end || (tokens.kinds[i] == TokKind::Comma && depth == 0);
         if is_sep {
             if i <= seg_start {
@@ -586,8 +589,8 @@ pub struct GlobalStorage {
 
 impl GlobalStorage {
     /// Scan the declaration specifiers up to the first declarator. Ignore nested
-    /// tokens (e.g. an inline struct body, parameter list or attribute) and the
-    /// initializer. Storage classes can occur *after* the type specifier.
+    /// tokens (e.g. an inline struct body, parameter list or attribute). Storage
+    /// classes can occur *after* the type, but not within a declarator.
     pub(crate) fn parse(
         src: &str,
         tokens: &TokTable,
@@ -600,19 +603,35 @@ impl GlobalStorage {
         let mut has_extern = false;
         let mut is_tls = false;
         let mut incompatible = false;
+        let mut in_declarator = false;
         let mut i = start;
         while i < end {
             match tokens.kinds[i] {
-                TokKind::Assign | TokKind::Comma | TokKind::Star | TokKind::Semi => break,
+                TokKind::Semi => break,
+                TokKind::Assign | TokKind::Comma | TokKind::Star => in_declarator = true,
                 TokKind::LBrace | TokKind::LParen | TokKind::LBracket => {
                     i = dyck.match_idx[i] as usize;
                 }
-                TokKind::KwStatic => is_static = true,
-                TokKind::KwExtern => has_extern = true,
+                _ if in_declarator => {
+                    if is_tls_specifier(src, tokens, i) {
+                        return Err("misplaced thread-local storage specifier".into());
+                    }
+                }
+                TokKind::KwStatic => {
+                    incompatible |= is_static;
+                    is_static = true;
+                }
+                TokKind::KwExtern => {
+                    incompatible |= has_extern;
+                    has_extern = true;
+                }
                 TokKind::KwShared | TokKind::KwTypedef => incompatible = true,
                 TokKind::Ident if is_tls_specifier(src, tokens, i) => {
                     if is_tls {
                         return Err("duplicate thread-local storage specifier".into());
+                    }
+                    if i + 1 == end || matches!(tokens.kinds[i + 1], TokKind::Comma | TokKind::Assign) {
+                        return Err("missing declarator after thread-local storage specifier".into());
                     }
                     is_tls = true;
                 }
@@ -1237,6 +1256,12 @@ pub fn parse_c99_param_declarator(
         return Ok(None);
     }
 
+    // The lexer represents TLS keywords as identifiers. Don't interpret
+    // `int _Thread_local` as a parameter named `_Thread_local`.
+    if (start..end).any(|i| dyck.depth[i] == dyck.depth[start] && is_tls_specifier(src, tokens, i)) {
+        return Err("thread-local storage is not allowed on a parameter".into());
+    }
+
     // Check trailing `[...]` dimensions first so C99 §6.7.5.3p7 `[__restrict]` / `[static N]` is
     // handled before generic `parse_c99_declarator` or `try_parse_type_slice` tries to evaluate
     // `__restrict` as an integer constant expression!
@@ -1448,6 +1473,9 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
     let close_brace = dyck.match_idx[open_brace] as usize;
     let inner_d = dyck.depth[open_brace] + 1;
     let mut f_idx = open_brace + 1;
+    if (f_idx..close_brace).any(|i| dyck.depth[i] == inner_d && is_tls_specifier(src, tokens, i)) {
+        return Err("thread-local storage is not allowed on a struct or union member".into());
+    }
     let mut members = Vec::new();
 
     while f_idx < close_brace {
@@ -2403,6 +2431,9 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
     // to the end of the declaration by `gpucc-ng`'s GNU normalizer).
     {
         let semi = find_top_semi(tokens, dyck, typedef_tok + 1, limit, base_d)?;
+        if (typedef_tok + 1..semi).any(|i| dyck.depth[i] == base_d && is_tls_specifier(src, tokens, i)) {
+            return Err("thread-local storage is not allowed on a typedef".into());
+        }
         if semi >= typedef_tok + 3
             && tokens.kinds[semi - 1] == TokKind::Ident
             && let Some(n_text) = tokens
@@ -4597,24 +4628,15 @@ pub(crate) fn eval_const_node(
                     let v = eval_const_node(src, tokens, dyck, tree, rhs, types, sym_ty)?;
                     Ok(ConstVal::int32(i64::from(!v.truthy())))
                 }
-                UnaryExprOp::SizeofExpr => {
+                UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr => {
                     let mut tmp_types = types.clone();
                     let ety = infer_const_sizeof_expr_type(
                         src, tokens, dyck, tree, rhs, &mut tmp_types, sym_ty,
                     )?;
-                    let sz = if ety == HirTypeTable::VOID {
-                        1
-                    } else {
-                        tmp_types.size_of(ety) as i64
-                    };
-                    Ok(ConstVal::int(sz, true, true))
-                }
-                UnaryExprOp::AlignofExpr => {
-                    let mut tmp_types = types.clone();
-                    let ety = infer_const_sizeof_expr_type(
-                        src, tokens, dyck, tree, rhs, &mut tmp_types, sym_ty,
+                    let val = tmp_types.expr_layout(
+                        &tree.kinds[rhs as usize], ety, *uop == UnaryExprOp::AlignofExpr,
                     )?;
-                    Ok(ConstVal::int(tmp_types.align_of(ety) as i64, true, true))
+                    Ok(ConstVal::int(i64::from(val), true, true))
                 }
                 _ => Err(format!("unsupported unary op `{uop:?}` in constant expression")),
             }
@@ -5386,14 +5408,35 @@ fn parse_one_global(
         decl.name = format!("{pref}{}", decl.name);
     }
 
+    let has_linkage = mangle_prefix.is_none() || has_extern;
+    let previous = if is_tls && has_linkage {
+        types.linked_tls_layout(&orig_decl_name)
+    } else {
+        None
+    };
     // Resolve unsized array `T arr[]`:
+    let mut incomplete = false;
     if let Some(elem_ty) = decl.unsized_array_elem {
         if let Some(eq) = eq_pos {
             let len =
                 deduce_unsized_array_bound(src, tokens, dyck, eq + 1, semi, elem_ty, types)?;
             decl.ty = types.intern_array(elem_ty, len);
         } else if has_extern || decl_attrs.alias_target.is_some() {
-            decl.ty = types.intern_array(elem_ty, 1);
+            // Do not turn an incomplete extern TLS declaration into a one-element
+            // definition or discard the bound of an earlier declaration.
+            let len = if !is_tls {
+                1
+            } else if let Some(old) = previous
+                && !old.incomplete
+                && let HirType::Array { elem, len } = types.get(old.ty)
+                && *elem == elem_ty
+            {
+                *len
+            } else {
+                incomplete = true;
+                0
+            };
+            decl.ty = types.intern_array(elem_ty, len);
         } else {
             return Err(format!("tentative unsized array `{}` missing bound", decl.name));
         }
@@ -5404,7 +5447,18 @@ fn parse_one_global(
         .align_of(decl.ty)
         .max(1)
         .max(decl_attrs.aligned.unwrap_or(1))
-        .max(extra_align.unwrap_or(1));
+        .max(extra_align.unwrap_or(1))
+        .max(previous.map_or(1, |old| old.align));
+
+    if let Some(old) = previous
+        && !old.incomplete && !incomplete && decl.ty != old.ty
+    {
+        return Err(format!("conflicting declarations of thread-local `{}`", decl.name));
+    }
+    if is_tls || mangle_prefix.is_some() {
+        let layout = is_tls.then_some(TlsLayout { ty: decl.ty, align, incomplete, has_linkage });
+        types.bind_tls_layout(&orig_decl_name, layout, mangle_prefix.is_some());
+    }
 
     if decl_attrs.alias_target.is_some() && eq_pos.is_some() {
         return Err(format!(
@@ -5480,7 +5534,11 @@ fn parse_one_global(
         )?;
         if let Some(ls) = local_static_syms {
             for rel in &mut relocs {
-                if let Some((mangled, _)) = ls.get(&rel.symbol) {
+                // An object's own name is in scope in its initializer. Preserve
+                // the true ELF target so TLS validation also sees `p = &p`.
+                if rel.symbol == orig_name {
+                    rel.symbol = own_name.to_owned();
+                } else if let Some((mangled, _)) = ls.get(&rel.symbol) {
                     rel.symbol = mangled.clone();
                 }
             }

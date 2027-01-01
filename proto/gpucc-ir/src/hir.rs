@@ -207,6 +207,16 @@ pub struct HirStructDef {
     pub member_order: Vec<HirAggMemberRef>,
 }
 
+/// Object properties needed for unevaluated TLS expressions. An incomplete
+/// extern array is distinct from a GNU zero-length array.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TlsLayout {
+    pub ty: TypeId,
+    pub align: u32,
+    pub incomplete: bool,
+    pub has_linkage: bool,
+}
+
 /// Interned flat type table across a `HirModule`.
 #[derive(Clone, Debug)]
 pub struct HirTypeTable {
@@ -230,6 +240,10 @@ pub struct HirTypeTable {
     fn_ptr_cache: FxHashMap<HirFnSig, TypeId>,
     /// Declared value symbols (globals / in-scope locals) mapped to their `TypeId` for unevaluated `sizeof(expr)` inside compile-time constant expressions.
     pub value_sym_types: FxHashMap<String, TypeId>,
+    tls_layouts: FxHashMap<String, TlsLayout>,
+    /// Only bindings introducing or hiding TLS need undo records. Each
+    /// function gets its own type table for constant-expression evaluation.
+    tls_shadows: Vec<(String, Option<TypeId>, Option<TlsLayout>)>,
     /// Declared function return types for unevaluated `sizeof(fn(...))` inside constant expressions.
     pub func_ret_types: FxHashMap<String, TypeId>,
     /// AAPCS64 32-byte `struct __va_list` (`void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs;`).
@@ -318,6 +332,8 @@ impl HirTypeTable {
             vector_cache: FxHashMap::default(),
             fn_ptr_cache: FxHashMap::default(),
             value_sym_types: FxHashMap::default(),
+            tls_layouts: FxHashMap::default(),
+            tls_shadows: Vec::new(),
             func_ret_types: FxHashMap::default(),
             va_list_aarch64_ty: Self::VOID,
             va_list_x86_64_ty: Self::VOID,
@@ -1428,6 +1444,77 @@ impl HirTypeTable {
             HirType::Array { elem, .. } => self.align_of(*elem),
             HirType::Vector { elem, lanes } => (self.size_of(*elem) * (*lanes as u32)).max(16),
         }
+    }
+
+    /// A block `extern` may refer back to an object hidden by an automatic
+    /// variable or block static. Never inherit a bound from a shadowing array.
+    pub(crate) fn linked_tls_layout(&self, name: &str) -> Option<TlsLayout> {
+        self.tls_layouts
+            .get(name)
+            .copied()
+            .filter(|layout| layout.has_linkage)
+            .or_else(|| {
+                self.tls_shadows.iter().rev().find_map(|(id, _, old)| {
+                    old.filter(|layout| layout.has_linkage && id == name)
+                })
+            })
+    }
+
+    /// Keep object alignment separate from type alignment. Bind before
+    /// evaluating an initializer, where the declared name is already visible.
+    pub(crate) fn bind_tls_layout(&mut self, name: &str, layout: Option<TlsLayout>, local: bool) {
+        if layout.is_none() && self.tls_layouts.is_empty() {
+            return;
+        }
+        let prev = match layout {
+            Some(info) => self.tls_layouts.insert(name.to_owned(), info),
+            None => self.tls_layouts.remove(name),
+        };
+        if local && (layout.is_some() || prev.is_some()) {
+            self.tls_shadows.push((name.to_owned(), self.value_sym_types.get(name).copied(), prev));
+        }
+    }
+
+    fn restore_tls_layouts(&mut self, mark: usize) {
+        for (name, ty, layout) in self.tls_shadows.drain(mark..).rev() {
+            if let Some(info) = layout {
+                self.tls_layouts.insert(name.clone(), info);
+            } else {
+                self.tls_layouts.remove(&name);
+            }
+            if let Some(ty) = ty {
+                self.value_sym_types.insert(name, ty);
+            } else {
+                self.value_sym_types.remove(&name);
+            }
+        }
+    }
+
+    /// Both constant folding and function lowering use the declaration's
+    /// alignment for GNU `__alignof__(object)`, not the alignment of its type.
+    pub(crate) fn expr_layout(
+        &self,
+        expr: &ExprNodeKind,
+        ty: TypeId,
+        align: bool,
+    ) -> Result<u32, String> {
+        if let ExprNodeKind::Ident(name) = expr
+            && let Some(info) = self.tls_layouts.get(name)
+        {
+            if align {
+                return Ok(info.align);
+            }
+            if info.incomplete {
+                return Err(format!("incomplete thread-local array `{name}`"));
+            }
+        }
+        Ok(if align {
+            self.align_of(ty)
+        } else if ty == Self::VOID {
+            1
+        } else {
+            self.size_of(ty)
+        })
     }
 
     pub fn is_float(&self, id: TypeId) -> bool {
@@ -2899,7 +2986,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     // Block-scope extern declarations join the module during function lowering.
     // Validate them before removing redundant extern declarations, including aliases.
     if globals.iter().any(|g| g.section.is_tls()) {
-        validate_tls_declarations(&mut globals)?;
+        validate_tls_declarations(&mut globals, &types, &attr_book.symbol_aliases)?;
     }
     let mut seen_ext_globals = FxHashSet::default();
     globals.retain(|g| {
@@ -2950,16 +3037,38 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
 /// All declarations of a TLS object must agree on storage duration (C11
 /// 6.7.1p3). As for ordinary objects, a file-scope tentative definition may be
 /// repeated or superseded by a single initialized definition (6.9.2p2).
-fn validate_tls_declarations(globals: &mut Vec<HirGlobalVar>) -> Result<(), String> {
+fn validate_tls_declarations(
+    globals: &mut Vec<HirGlobalVar>,
+    types: &HirTypeTable,
+    aliases: &[HirSymbolAlias],
+) -> Result<(), String> {
     let mut tls = FxHashMap::<&str, usize>::default();
     let mut redundant = FxHashSet::default();
     for (i, g) in globals.iter().enumerate().filter(|(_, g)| g.section.is_tls()) {
+        if types.func_ret_types.contains_key(&g.name) {
+            return Err(format!("thread-local `{}` also declared as a function", g.name));
+        }
         let prev = tls.entry(&g.name).or_insert(i);
+        if *prev == i {
+            continue;
+        }
         let old = &globals[*prev];
+        // An incomplete extern array accepts a later bound, but all complete
+        // declarations (including block externs) must agree.
+        let compatible = g.ty == old.ty || matches!(
+            (types.get(old.ty), types.get(g.ty)),
+            (HirType::Array { elem: a, len: x }, HirType::Array { elem: b, len: y })
+                if a == b && (*x == 0 || *y == 0)
+        );
+        if !compatible || (g.linkage == SymLinkage::Local && old.linkage != SymLinkage::Local) {
+            return Err(format!("conflicting declarations of thread-local `{}`", g.name));
+        }
         if old.section.is_extern() {
-            *prev = i;
-        } else if *prev != i && !g.section.is_extern() {
-            if g.ty != old.ty || g.linkage != old.linkage {
+            if !matches!(types.get(g.ty), HirType::Array { len: 0, .. }) {
+                *prev = i;
+            }
+        } else if !g.section.is_extern() {
+            if g.linkage != old.linkage {
                 return Err(format!("conflicting definitions of thread-local `{}`", g.name));
             }
             if g.init_bytes.is_empty() {
@@ -2970,6 +3079,14 @@ fn validate_tls_declarations(globals: &mut Vec<HirGlobalVar>) -> Result<(), Stri
             } else {
                 return Err(format!("redefinition of thread-local `{}`", g.name));
             }
+        }
+    }
+    for alias in aliases {
+        if !alias.is_symver
+            && tls.contains_key(alias.alias_name.as_str())
+            && !tls.contains_key(alias.target_name.as_str())
+        {
+            return Err(format!("thread-local alias `{}` requires a TLS target", alias.alias_name));
         }
     }
     for g in &*globals {
@@ -2987,6 +3104,11 @@ fn validate_tls_declarations(globals: &mut Vec<HirGlobalVar>) -> Result<(), Stri
     globals.retain_mut(|g| {
         if g.section == GlobalSectionKind::Tbss {
             g.init_bytes = Vec::new();
+        }
+        // Retain the strongest alignment even if the declaration carrying it
+        // was a tentative definition or an extern that will be dropped.
+        if let Some(info) = types.tls_layouts.get(&g.name) {
+            g.align = g.align.max(info.align);
         }
         let keep = !redundant.contains(&idx);
         idx += 1;
@@ -4434,6 +4556,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             storage,
         });
         if !name.is_empty() {
+            self.ctx.types.bind_tls_layout(&name, None, true);
             self.ctx.types.value_sym_types.insert(name.clone(), ty);
             self.scope_decls[scope.0 as usize].insert(name, sym);
         }
@@ -5030,6 +5153,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         if tk == TokKind::LBrace {
             let rbrace = self.dyck.match_idx[cursor] as usize;
             let inner_scope = self.push_scope(Some(scope));
+            let mark = self.ctx.types.tls_shadows.len();
             let mut ids = Vec::new();
             let mut c = cursor + 1;
             while c < rbrace {
@@ -5041,6 +5165,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 ids.extend(sub);
                 c = next_c;
             }
+            self.ctx.types.restore_tls_layouts(mark);
             return Ok((ids, rbrace + 1));
         }
 
@@ -5446,12 +5571,20 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let for_scope = self.push_scope(Some(scope));
+            let mark = self.ctx.types.tls_shadows.len();
 
             let semi1 = self.find_semi(lparen + 1, rparen)?;
             let semi2 = self.find_semi(semi1 + 1, rparen)?;
 
             let mut out_stmts = Vec::new();
             if lparen + 1 < semi1 {
+                // C11 6.8.5p3: a for-init declaration may only have automatic storage.
+                if (lparen + 1..semi1).any(|k| {
+                    self.dyck.depth[k] == self.dyck.depth[lparen] + 1
+                        && is_tls_specifier(self.src, self.tokens, k)
+                }) {
+                    return Err("thread-local declaration in a for initializer".into());
+                }
                 let (init_ids, _) = self.parse_simple_decl_or_expr(lparen + 1, semi1, for_scope)?;
                 out_stmts.extend(init_ids);
             }
@@ -5481,6 +5614,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 for_scope,
             );
             out_stmts.push(f_id);
+            self.ctx.types.restore_tls_layouts(mark);
             return Ok((out_stmts, after_body));
         }
 
@@ -5519,6 +5653,39 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok((ids, semi + 1))
     }
 
+    // Mangle only distinct block objects: redeclaring a no-linkage object in
+    // the same scope is not shadowing. Two compatible externs are still legal.
+    fn check_block_tls_binding(
+        &self,
+        name: &str,
+        scope: HirScopeId,
+        is_tls: bool,
+        is_extern: bool,
+    ) -> Result<(), String> {
+        let idx = scope.0 as usize;
+        if let Some((symbol, _)) = self.local_static_scopes[idx].get(name) {
+            let was_extern = symbol == name;
+            if is_extern && was_extern {
+                return Ok(()); // Checked by validate_tls_declarations after type remapping.
+            }
+            if is_tls || self.ctx.local_static_globals.iter().any(|g| {
+                g.name == *symbol && g.section.is_tls()
+            }) {
+                return Err(format!("conflicting block declarations of `{name}`"));
+            }
+        }
+        // The function-body block shares C scope with its parameters, which
+        // the HIR represents in the root scope immediately above it.
+        let parent = self.ast_parents[idx];
+        if is_tls && (self.scope_decls[idx].contains_key(name)
+            || (parent != NO_NODE && self.ast_parents[parent as usize] == NO_NODE
+                && self.scope_decls[parent as usize].contains_key(name)))
+        {
+            return Err(format!("conflicting block declarations of `{name}`"));
+        }
+        Ok(())
+    }
+
     /// Both block extern and static objects use lexical lookup with a global
     /// symbol. Only statics get a unique internal name.
     fn parse_block_global(
@@ -5552,6 +5719,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             self.ctx.types,
             self.ctx.local_static_globals,
         )?;
+        self.check_block_tls_binding(&name, scope, storage.is_tls, storage.has_extern)?;
         self.register_local_static_var(name, symbol, ty, scope);
         Ok(())
     }
@@ -7118,6 +7286,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         init_range: Option<(usize, usize)>,
         scope: HirScopeId,
     ) -> Result<Vec<HirStmtId>, String> {
+        self.check_block_tls_binding(&var_name, scope, false, false)?;
         if let Some(elem_ty) = unsized_elem {
             let Some((is, ie)) = init_range else {
                 return Err(format!("unsized local array `{var_name}` requires an initializer"));
@@ -8616,17 +8785,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         let (expr_ty, is_bitfield) = self.lower_unevaluated(|fb| {
                             fb.lower_cartesian_node_raw(tree, rhs_node, scope)
                         })?;
-                        let val = if is_align {
-                            self.ctx.types.align_of(expr_ty) as i64
-                        } else if expr_ty == HirTypeTable::VOID {
-                            1
-                        } else {
-                            self.ctx.types.size_of(expr_ty) as i64
-                        };
+                        let val = self.ctx.types.expr_layout(
+                            &tree.kinds[rhs_node as usize], expr_ty, is_align,
+                        )?;
                         if is_bitfield {
                             return Err("cannot apply `sizeof` or `_Alignof` to a bit-field".to_string());
                         }
-                        Ok(self.push_op(HirOpKind::ConstInt(val), HirTypeTable::U64))
+                        Ok(self.push_op(HirOpKind::ConstInt(i64::from(val)), HirTypeTable::U64))
                     }
                     UnaryExprOp::PreInc | UnaryExprOp::PreDec => {
                         let is_inc = *uop == UnaryExprOp::PreInc;
@@ -9785,6 +9950,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     ) -> Result<HirOpId, String> {
         let rbrace = self.dyck.match_idx[lbrace] as usize;
         let se_scope = self.push_scope(Some(enclosing_scope));
+        let mark = self.ctx.types.tls_shadows.len();
         let saved_pending = std::mem::take(&mut self.pending_pre_stmts);
         let mut se_stmts = Vec::new();
         let mut cursor = lbrace + 1;
@@ -9797,6 +9963,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             se_stmts.extend(sids);
             cursor = next_c;
         }
+        self.ctx.types.restore_tls_layouts(mark);
         self.pending_pre_stmts = saved_pending;
 
         if let Some(&last_sid) = se_stmts.last()

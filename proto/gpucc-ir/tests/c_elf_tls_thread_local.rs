@@ -267,18 +267,104 @@ fn reject_invalid_storage_and_runtime_initializers() {
         "int f(_Thread_local int x);",
         "void f(__thread int x);",
         "void f(int _Thread_local x) {}",
+        "void f(int _Thread_local);",
+        "void f(int __thread[static 3]);",
+        "void f(int (*cb)(int _Thread_local));",
         "typedef __thread int X;",
         "__thread typedef int T;",
+        "typedef int _Thread_local;",
+        "struct S { int __thread; };",
         "struct Bad { __thread int x; };",
         "union Bad { _Thread_local int x; };",
         "extern int x; int f(void) { extern __thread int x; return x; }",
         "__thread int x; thread_local int *p = &x;",
         "int f(void); _Thread_local int x = f();",
+        "int f(void) { static __thread void *p = &p; return p != 0; }",
+        "int f(void) { for (static __thread int x = 0; x < 2; ++x) {} return 0; }",
+        "static static _Thread_local int x;",
+        "__thread int * __thread p;",
+        "int x, __thread y;",
+        "__thread int x, __thread y;",
+        "int x __thread;",
+        "int f(void) { extern __thread int x[]; return sizeof(x); }",
     ] {
         assert!(
             compile_pipeline_for_target(&[("bad.c", bad)], TARGETS[0], &SequentialBackend).is_err(),
             "{bad}"
         );
+    }
+}
+
+#[test]
+fn tls_redeclarations_require_compatible_types_and_linkage() {
+    for bad in [
+        "extern __thread int x; __thread long x;",
+        "__thread int x; extern __thread long x;",
+        "extern __thread int x; extern _Thread_local int *x;",
+        "__thread int x[4]; extern __thread int x[3];",
+        "__thread int x[4]; extern __thread int x[0];",
+        "extern __thread int x; static __thread int x;",
+        "__thread int x; int x(void);",
+        "__thread int x; int f(void) { extern __thread long x; return x; }",
+        "int f(void) { static __thread int x; static __thread int x; return x; }",
+        "int f(void) { extern __thread int x; static __thread int x; return x; }",
+        "int f(void) { static __thread int x; int x; return x; }",
+        "int f(int x) { static __thread int x; return x; }",
+        "int x; extern __thread int y __attribute__((alias(\"x\")));",
+    ] {
+        assert!(
+            compile_pipeline_for_target(&[("bad.c", bad)], TARGETS[0], &SequentialBackend).is_err(),
+            "{bad}"
+        );
+    }
+    let valid = r#"
+        static __thread int y;
+        extern _Thread_local int y;
+        extern __thread int x[];
+        __thread int x[4];
+        extern _Thread_local int x[];
+        _Static_assert(sizeof(x) == 16, "extern must retain complete type");
+        int f(void) {
+            extern __thread int y;
+            extern _Thread_local int y;
+            { static __thread int y = 2; y++; }
+            return y + x[3];
+        }
+    "#;
+    let bytes = object(valid, TARGETS[0], true, false);
+    let elf = common::parse_elf64(&bytes);
+    assert_eq!(elf.defined_symbol("x").unwrap().size, 16);
+    assert_eq!(elf.defined_symbol("y").unwrap().bind, STB_LOCAL);
+    assert!(elf.defined_symbol("__gpucc_lstat_f_0_y").is_some());
+}
+
+#[test]
+fn tls_alignment_is_a_property_of_the_object_not_the_type() {
+    let src = r#"
+        _Alignas(32) _Thread_local int t;
+        _Thread_local int t = 9;
+        _Static_assert(_Alignof(t) == 32, "declaration alignment");
+        _Static_assert(sizeof(t) == 4 && _Alignof(int) == 4, "type layout");
+        int check(void) {
+            { static __thread short t __attribute__((aligned(16))) = _Alignof(t);
+              _Static_assert(_Alignof(t) == 16, "shadowing TLS object");
+              { extern __thread int t;
+                _Static_assert(_Alignof(t) == 32, "extern names file-scope object"); } }
+            { char t; _Static_assert(_Alignof(t) == 1, "shadowing auto"); }
+            _Static_assert(_Alignof(t) == 32 && sizeof(t) == 4, "file-scope layout restored");
+            return __alignof__(t) + sizeof(t);
+        }
+    "#;
+    for arch in TARGETS {
+        let bytes = object(src, arch, true, true);
+        let file = ElfFile64::<object::LittleEndian>::parse(bytes.as_slice()).unwrap();
+        assert_eq!(file.section_by_name(".tdata.t").unwrap().align(), 32);
+        let local = file
+            .section_by_name(".tdata.__gpucc_lstat_check_0_t")
+            .unwrap();
+        assert_eq!(local.align(), 16);
+        assert_eq!(local.data().unwrap(), &[16, 0]);
+        assert!(file.section_by_name(".rela.text.check").is_none());
     }
 }
 
@@ -384,7 +470,7 @@ __thread int bind_policy = 2;
 struct State { int n, tag; };
 _Thread_local static struct State state = { 13, 31 };
 static thread_local int lane[3] = { 7, 8, 9 };
-static __thread int scratch[16384];
+_Alignas(16) static __thread int scratch[16384];
 static int initial = 17;
 static _Thread_local int *address = &initial;
 int *indent_addr(void) { return &ucc_log_current_indent; }
@@ -403,12 +489,15 @@ int stack_live(int a, int b, int c) {
     return keep[0] - keep[1] + keep[2] + counter + ticks;
 }
 int change(int prev, int next) {
-    static __thread int counter = 7, ticks;
+    _Alignas(16) static __thread int counter = 7;
+    static __thread int ticks;
     if (ucc_log_current_indent != prev || bind_policy != 2 + prev) return 11;
     if (state.n != 13 + prev || state.tag != 31) return 12;
     if (lane[1] != 8 + prev || scratch[16383] != prev) return 13;
     if (counter != 7 + prev || ticks != prev || *address != 17) return 14;
     if (sizeof(ucc_log_current_indent) != 4 || _Alignof(ucc_log_current_indent) != 4) return 17;
+    if (_Alignof(counter) != 16 || __alignof__(scratch) != 16 || sizeof(scratch) != 65536) return 18;
+    if (((unsigned long)&counter % 16) || ((unsigned long)scratch % 16)) return 19;
     int delta = next - prev;
     ucc_log_current_indent = next;
     bind_policy += delta;
