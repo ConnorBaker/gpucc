@@ -329,6 +329,9 @@ pub fn run_gc_sections_with_exports(
     for ext_sym in &store.extern_syms {
         seed_named_root(ext_sym);
     }
+    for if_sym in &store.init_fini_syms {
+        seed_named_root(if_sym);
+    }
 
     if output_kind.is_dynamic() {
         let export_all = output_kind == OutputKind::SharedLib || export_dynamic;
@@ -1098,6 +1101,15 @@ pub fn run_merkle_icf_with_exports(
     // relocation across live non-unwind sections.
     let mut address_taken = vec![false; n_secs];
     if icf_mode == IcfMode::Safe {
+        for if_sym in &store.init_fini_syms {
+            if let Some(&gi) = global_syms.by_name.get(if_sym.as_str())
+                && let SymResolution::StrongDef(d) | SymResolution::WeakDef(d) =
+                    global_syms.entries[gi].resolution
+                && let Some(tsec) = d.sec_id
+            {
+                address_taken[tsec as usize] = true;
+            }
+        }
         for (caller_sec, &is_live) in live_secs.iter().enumerate() {
             if !is_live
                 || is_unwind_metadata_section(

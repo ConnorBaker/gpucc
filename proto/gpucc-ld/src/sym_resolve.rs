@@ -435,6 +435,12 @@ pub fn resolve_symbols_with_policy(
         .filter(|s| !s.is_empty())
         .map(|s| (s.clone(), hash128_bytes(s.as_bytes())))
         .collect();
+    let init_fini_roots: Vec<(String, u128)> = store
+        .init_fini_syms
+        .iter()
+        .filter(|s| !s.is_empty())
+        .map(|s| (s.clone(), hash128_bytes(s.as_bytes())))
+        .collect();
     let mut archive_rounds = 0usize;
     let mut extracted_archive_members = 0usize;
 
@@ -488,6 +494,14 @@ pub fn resolve_symbols_with_policy(
                 candidates.push(SymCandidate {
                     name_hash_128: *ext_hash,
                     name: ext_sym.as_str(),
+                    candidate: SymResolution::Undefined { ref_obj: 0 },
+                });
+            }
+            for (if_sym, if_hash) in &init_fini_roots {
+                strong_undef_names.insert(if_sym.as_str());
+                candidates.push(SymCandidate {
+                    name_hash_128: *if_hash,
+                    name: if_sym.as_str(),
                     candidate: SymResolution::Undefined { ref_obj: 0 },
                 });
             }

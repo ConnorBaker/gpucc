@@ -392,3 +392,94 @@ fn cuda_host_device_only_subcommands_queries_and_blake3_digests() {
     streaming.update(b"{ return 0; }\n");
     assert_eq!(streaming.finalize(), d1);
 }
+
+#[test]
+fn init_and_fini_flags_across_wl_xlinker_nix_ldflags_and_top_level() {
+    // 1. Standard libnuma `-Wl,-init,numa_init -Wl,-fini,numa_fini`.
+    let DriverParseOutcome::Command(cmd) = parse_driver_command_with_env_and_cwd(
+        &sv(&[
+            "gcc",
+            "-shared",
+            "-fPIC",
+            "libnuma.o",
+            "-Wl,-init,numa_init",
+            "-Wl,-fini,numa_fini",
+            "-o",
+            "libnuma.so",
+        ]),
+        &DriverEnv::default(),
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected Command");
+    };
+    assert_eq!(cmd.hosted.init_symbol.as_deref(), Some("numa_init"));
+    assert_eq!(cmd.hosted.fini_symbol.as_deref(), Some("numa_fini"));
+
+    // 2. `$NIX_LDFLAGS_BEFORE` / `$NIX_LDFLAGS`, `-Xlinker`, `=`, and `--init` / `--fini`
+    //    with last-flag-wins semantics.
+    let env = DriverEnv {
+        nix_ldflags_before: Some("-init before_init --fini=before_fini".to_string()),
+        nix_ldflags: Some("--init=nix_tail_init".to_string()),
+        ..DriverEnv::default()
+    };
+    let DriverParseOutcome::Command(cmd2) = parse_driver_command_with_env_and_cwd(
+        &sv(&[
+            "gcc",
+            "-shared",
+            "a.o",
+            "-Wl,-init=cli_init",
+            "-Xlinker",
+            "-fini",
+            "-Xlinker",
+            "cli_fini",
+        ]),
+        &env,
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected Command");
+    };
+    // `$NIX_LDFLAGS` runs after user CLI, so `nix_tail_init` overrides `cli_init`, while `cli_fini`
+    // overrides `$NIX_LDFLAGS_BEFORE`'s `before_fini`.
+    assert_eq!(cmd2.hosted.init_symbol.as_deref(), Some("nix_tail_init"));
+    assert_eq!(cmd2.hosted.fini_symbol.as_deref(), Some("cli_fini"));
+
+    // 3. Direct top-level `-init` / `--init` / `-fini` / `--fini`.
+    let DriverParseOutcome::Command(cmd3) = parse_driver_command_with_env_and_cwd(
+        &sv(&[
+            "gpucc-ng",
+            "-shared",
+            "a.o",
+            "-init",
+            "first_init",
+            "--init=final_init",
+            "-fini=first_fini",
+            "--fini",
+            "final_fini",
+        ]),
+        &DriverEnv::default(),
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected Command");
+    };
+    assert_eq!(cmd3.hosted.init_symbol.as_deref(), Some("final_init"));
+    assert_eq!(cmd3.hosted.fini_symbol.as_deref(), Some("final_fini"));
+
+    // 4. Missing or empty values fail cleanly with `MissingFlagValue`.
+    for bad in [
+        &["gcc", "-shared", "a.o", "-Wl,-init"][..],
+        &["gcc", "-shared", "a.o", "-Wl,-init="],
+        &["gcc", "-shared", "a.o", "-fini"],
+        &["gcc", "-shared", "a.o", "--fini="],
+    ] {
+        assert!(matches!(
+            parse_driver_command_with_env_and_cwd(&sv(bad), &DriverEnv::default(), None),
+            Err(CliError::MissingFlagValue { .. })
+        ));
+    }
+}

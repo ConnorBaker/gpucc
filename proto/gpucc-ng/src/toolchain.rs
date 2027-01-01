@@ -19,7 +19,7 @@ pub use gpucc_driver::{
 use gpucc_driver::{
     DriverParseOutcome, DriverPersona, LanguageFamily, LanguageStandard, LinkIcfMode,
     LinkSymbolicMode, LinkUnresolvedPolicy, NVCC_PERSONA_DEFAULT_SM, NVCC_PERSONA_VERSION,
-    NvccToolkitLayout, NvccVerboseJob, ParsedCommand, TargetArch as CliTargetArch,
+    NvccToolkitLayout, NvccVerboseJob, NvccVersion, ParsedCommand, TargetArch as CliTargetArch,
     format_nvcc_verbose_preamble, format_nvcc_verbose_trace, format_nvcc_version_banner,
     parse_driver_command_with_env_and_cwd,
 };
@@ -219,6 +219,63 @@ fn split_env_colon_paths(var_name: &str) -> Vec<PathBuf> {
 fn gcc_version_key(name: &str) -> Option<Vec<u32>> {
     let parts: Option<Vec<u32>> = name.split('.').map(|p| p.parse::<u32>().ok()).collect();
     parts.filter(|v| !v.is_empty())
+}
+
+/// Fast single-line byte matcher for `#define CUDART_VERSION <decimal>` or
+/// `#define CUDA_VERSION <decimal>` tolerating arbitrary spaces/tabs and trailing comments.
+fn parse_header_version_define_bytes(line: &[u8], macro_name: &[u8]) -> Option<u32> {
+    fn trim_ws(mut b: &[u8]) -> &[u8] {
+        while let Some((&(b' ' | b'\t'), rest)) = b.split_first() {
+            b = rest;
+        }
+        b
+    }
+    let s = trim_ws(line);
+    let after_hash = s.strip_prefix(b"#")?;
+    let after_hash = trim_ws(after_hash);
+    let after_def = after_hash.strip_prefix(b"define")?;
+    if !matches!(after_def.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let after_def = trim_ws(after_def);
+    let after_name = after_def.strip_prefix(macro_name)?;
+    if !matches!(after_name.first(), Some(b' ' | b'\t')) {
+        return None;
+    }
+    let val_part = trim_ws(after_name);
+    let digits_len = val_part.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits_len == 0 {
+        return None;
+    }
+    let tail = &val_part[digits_len..];
+    let tail_ok = tail.is_empty()
+        || matches!(tail.first(), Some(b' ' | b'\t' | b'\r' | b'\n'))
+        || tail.starts_with(b"//")
+        || tail.starts_with(b"/*");
+    if !tail_ok {
+        return None;
+    }
+    let ver_str = std::str::from_utf8(&val_part[..digits_len]).ok()?;
+    let ver = ver_str.parse::<u32>().ok()?;
+    (7_000..100_000).contains(&ver).then_some(ver)
+}
+
+/// Scan `path` line-by-line (early-exiting on the first match without loading the entire file)
+/// for `#define <macro_name> <decimal>` (`7_000 <= ver < 100_000`).
+fn scan_header_file_version_define(path: &Path, macro_name: &[u8]) -> Option<u32> {
+    use std::io::{BufRead, BufReader};
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf).ok()? == 0 {
+            return None;
+        }
+        if let Some(ver) = parse_header_version_define_bytes(&buf, macro_name) {
+            return Some(ver);
+        }
+    }
 }
 
 /// Discover all ordered CRT & library directories for `target` without shelling out when
@@ -838,6 +895,54 @@ pub fn build_tu_preproc_config_in_cwd(
         }
     }
 
+    // Auto-detect CUDA toolkit version (`CUDART_VERSION` in `cuda_runtime_api.h`, fallback
+    // `CUDA_VERSION` in `cuda.h`) across the finalized include search tiers so CCCL's
+    // `_CCCL_CUDACC_EQUAL((CUDART_VERSION / 1000), (CUDART_VERSION % 1000) / 10)` check matches
+    // any toolkit release (e.g. Nixpkgs CUDA 13.4 vs default 13.5.37) even when `<cuda/std/...>`
+    // is included before `<cuda_runtime.h>`.
+    let mut effective_nvcc_version = NVCC_PERSONA_VERSION;
+    let mut detected_cudart_version: Option<u32> = None;
+    if (pp_lang.is_cuda() || parsed.persona.is_nvcc()) && !cfg.nostdinc {
+        let search_tiers = [
+            &cfg.quote_dirs,
+            &cfg.include_dirs,
+            &cfg.system_dirs,
+            &cfg.builtin_system_dirs,
+            &cfg.after_dirs,
+        ];
+        detected_cudart_version = search_tiers
+            .into_iter()
+            .flat_map(|tier| tier.iter())
+            .find_map(|dir| {
+                scan_header_file_version_define(&dir.join("cuda_runtime_api.h"), b"CUDART_VERSION")
+            });
+        let detected_ver = detected_cudart_version.or_else(|| {
+            search_tiers
+                .into_iter()
+                .flat_map(|tier| tier.iter())
+                .find_map(|dir| {
+                    scan_header_file_version_define(&dir.join("cuda.h"), b"CUDA_VERSION")
+                })
+        });
+        if let Some(ver) = detected_ver {
+            let major = ver / 1000;
+            let minor = (ver % 1000) / 10;
+            let build = if (major, minor)
+                == (NVCC_PERSONA_VERSION.major, NVCC_PERSONA_VERSION.minor)
+            {
+                NVCC_PERSONA_VERSION.build
+            } else {
+                ver % 10
+            };
+            effective_nvcc_version = NvccVersion {
+                major,
+                minor,
+                build,
+            };
+            cfg = cfg.with_cuda_version(major, minor, build);
+        }
+    }
+
     cfg.source_date_epoch = Some(
         env.source_date_epoch
             .as_deref()
@@ -882,12 +987,20 @@ pub fn build_tu_preproc_config_in_cwd(
         }
     }
     if parsed.persona.is_nvcc() && !pp_lang.is_cuda() {
-        for (k, v) in NVCC_PERSONA_VERSION.predefined_macros() {
+        for (k, v) in effective_nvcc_version.predefined_macros() {
             cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
                 name: k.to_string(),
                 value: v,
             });
         }
+    }
+    if pp_lang.is_cuda()
+        && let Some(ver) = detected_cudart_version
+    {
+        cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
+            name: "CUDART_VERSION".to_string(),
+            value: ver.to_string(),
+        });
     }
     if effective_pic {
         cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
@@ -1277,6 +1390,8 @@ pub fn build_link_plan(
     let mut config = LinkerConfig {
         output_kind,
         entry_symbol,
+        init_symbol: h.init_symbol.clone(),
+        fini_symbol: h.fini_symbol.clone(),
         base_addr: h.base_addr.unwrap_or(gpucc_ld::DEFAULT_BASE_ADDR),
         gc_sections: h.gc_sections,
         icf: inv.icf,

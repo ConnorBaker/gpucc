@@ -294,6 +294,9 @@ pub struct ColumnarStore {
     /// used in dynamic executables (without `--export-dynamic`) to export interposing/callback symbols.
     pub dso_sym_names: FxHashSet<String>,
     pub extern_syms: Vec<String>,
+    /// `-init <sym>` / `-fini <sym>` symbols: trigger `.a` archive extraction and `--gc-sections`
+    /// root retention without emitting `SHN_UNDEF` into `.symtab`/`.dynsym` or failing `-z defs`.
+    pub init_fini_syms: Vec<String>,
     /// Explicit versions of defined non-local input symbols, keyed by symbol ID.
     pub sym_versions: FxHashMap<u32, ObjSymVersion>,
 }
@@ -668,6 +671,7 @@ pub fn ingest_input_specs(
         shared_syms: Vec::new(),
         dso_sym_names: FxHashSet::default(),
         extern_syms,
+        init_fini_syms: Vec::new(),
         sym_versions: FxHashMap::default(),
     };
 

@@ -1053,3 +1053,616 @@ int main(void) {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ============================================================================
+// 6. ELF `-init` / `-fini` (`DT_INIT` / `DT_FINI`) Override, `--gc-sections`
+//    Root Protection, and Live Hosted ARM64 DSO Execution
+// ============================================================================
+
+fn parse_elf64_dynamic_tags(bytes: &[u8]) -> Vec<(u64, u64)> {
+    let shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let shentsize = u16::from_le_bytes(bytes[58..60].try_into().unwrap()) as usize;
+    let shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+    for idx in 0..shnum {
+        let sh = shoff + idx * shentsize;
+        let sh_type = u32::from_le_bytes(bytes[sh + 4..sh + 8].try_into().unwrap());
+        // SHT_DYNAMIC == 6
+        if sh_type == 6 {
+            let off = u64::from_le_bytes(bytes[sh + 24..sh + 32].try_into().unwrap()) as usize;
+            let sz = u64::from_le_bytes(bytes[sh + 32..sh + 40].try_into().unwrap()) as usize;
+            let mut tags = Vec::new();
+            let mut cur = off;
+            while cur + 16 <= off + sz {
+                let d_tag = u64::from_le_bytes(bytes[cur..cur + 8].try_into().unwrap());
+                let d_val = u64::from_le_bytes(bytes[cur + 8..cur + 16].try_into().unwrap());
+                if d_tag == 0 {
+                    break;
+                }
+                tags.push((d_tag, d_val));
+                cur += 16;
+            }
+            return tags;
+        }
+    }
+    Vec::new()
+}
+
+#[test]
+fn elf_init_and_fini_custom_dso_gc_sections_and_live_arm64_execution() {
+    const DT_INIT_TAG: u64 = 12;
+    const DT_FINI_TAG: u64 = 13;
+
+    let dir = scratch("elf_custom_init_fini");
+
+    // 1. Pure-sandbox verification across BOTH `aarch64` and `x86_64` (`-nostdlib -shared -fPIC`):
+    //    `crti_stub.s` defines `.init` (`_init`) and `.fini` (`_fini`), `dso_init.c` defines
+    //    non-exported `my_dso_init` and `my_dso_fini` in `.text`, and `dso_dead.c` defines
+    //    `dead_unreferenced_fn` (all hidden by `--version-script` `local: *;`).
+    let ver_map = dir.join("custom_init.map");
+    fs::write(
+        &ver_map,
+        "CUSTOM_INIT_1.0 {\n  global:\n    custom_read_state;\n  local:\n    *;\n};\n",
+    )
+    .unwrap();
+
+    let dso_api_c = dir.join("dso_api.c");
+    let dso_init_c = dir.join("dso_init.c");
+    let dso_dead_c = dir.join("dso_dead.c");
+    fs::write(
+        &dso_api_c,
+        r#"
+int g_custom_dso_state = 10;
+
+int custom_read_state(void) {
+    return g_custom_dso_state;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &dso_init_c,
+        r#"
+extern int g_custom_dso_state;
+
+void my_dso_init(void) {
+    g_custom_dso_state = g_custom_dso_state * 4 + 2;
+}
+
+void my_dso_fini(void) {
+    g_custom_dso_state = 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &dso_dead_c,
+        "int dead_unreferenced_fn(int x) { return x + 999; }\n",
+    )
+    .unwrap();
+
+    for (arch, ret_insn) in [("aarch64", "ret"), ("x86_64", "retq")] {
+        let crti_s = dir.join(format!("crti_stub_{arch}.s"));
+        fs::write(
+            &crti_s,
+            format!(
+                ".section .init,\"ax\",@progbits\n.globl _init\n.type _init, @function\n_init:\n  {ret_insn}\n\
+                 .section .fini,\"ax\",@progbits\n.globl _fini\n.type _fini, @function\n_fini:\n  {ret_insn}\n"
+            ),
+        )
+        .unwrap();
+        let pure_so = dir.join(format!("libcustom_init_pure_{arch}.so"));
+        run_driver_argv(&[
+            "gcc".to_string(),
+            format!("--target={arch}"),
+            "-nostdlib".to_string(),
+            "-shared".to_string(),
+            "-fPIC".to_string(),
+            "-Wl,--gc-sections".to_string(),
+            format!("-Wl,--version-script={}", ver_map.display()),
+            "-Wl,-init,my_dso_init".to_string(),
+            "-Wl,-fini,my_dso_fini".to_string(),
+            crti_s.to_string_lossy().into_owned(),
+            dso_api_c.to_string_lossy().into_owned(),
+            dso_init_c.to_string_lossy().into_owned(),
+            dso_dead_c.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            pure_so.to_string_lossy().into_owned(),
+        ])
+        .expect("pure-sandbox -shared -Wl,-init,my_dso_init -Wl,-fini,my_dso_fini");
+
+        let so_bytes = fs::read(&pure_so).unwrap();
+        let elf = common::parse_elf64(&so_bytes);
+        let tags = parse_elf64_dynamic_tags(&so_bytes);
+        let sym_init = elf
+            .defined_symbol("my_dso_init")
+            .expect("my_dso_init must survive --gc-sections");
+        let sym_fini = elf
+            .defined_symbol("my_dso_fini")
+            .expect("my_dso_fini must survive --gc-sections");
+        let sym_crti_init = elf
+            .defined_symbol("_init")
+            .expect("_init from .init section must exist");
+        let sym_crti_fini = elf
+            .defined_symbol("_fini")
+            .expect("_fini from .fini section must exist");
+        assert!(
+            elf.defined_symbol("dead_unreferenced_fn").is_none(),
+            "--gc-sections must still strip dead_unreferenced_fn"
+        );
+        assert_ne!(sym_init.value, sym_crti_init.value);
+        assert_ne!(sym_fini.value, sym_crti_fini.value);
+        assert_eq!(
+            tags.iter().find(|&&(t, _)| t == DT_INIT_TAG).map(|&(_, v)| v),
+            Some(sym_init.value),
+            "DT_INIT must point to my_dso_init ({:#x}), not _init ({:#x})",
+            sym_init.value,
+            sym_crti_init.value
+        );
+        assert_eq!(
+            tags.iter().find(|&&(t, _)| t == DT_FINI_TAG).map(|&(_, v)| v),
+            Some(sym_fini.value),
+            "DT_FINI must point to my_dso_fini ({:#x}), not _fini ({:#x})",
+            sym_fini.value,
+            sym_crti_fini.value
+        );
+    }
+
+    // 2. Live hosted execution with real `crti.o` / `crtn.o` / `libc.so` on Linux ARM64 / x86-64!
+    let Some(tc) = discover_host_nix_toolchain() else {
+        common::skip_note(
+            "elf_init_and_fini_custom_dso_gc_sections_and_live_arm64_execution",
+            "pure sandbox or no host Nix glibc/gcc CRT discovered (skipping live hosted exec)",
+        );
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    };
+
+    let sys_inc = format!("{}:{}", tc.gcc_inc.display(), tc.glibc_inc.display());
+    let crt_dirs = format!("{}:{}", tc.glibc_lib_dir.display(), tc.gcc_crt_dir.display());
+    let lib_dirs = format!(
+        "{}:{}:{}",
+        tc.gcc_crt_dir.display(),
+        tc.gcc_lib_dir.display(),
+        tc.glibc_lib_dir.display()
+    );
+
+    let hosted_init_c = dir.join("hosted_dso_init.c");
+    fs::write(
+        &hosted_init_c,
+        r#"
+#include <stdio.h>
+
+extern int g_custom_dso_state;
+
+void my_dso_init(void) {
+    /* 10 * 4 + 2 == 42, executed by ld.so via DT_INIT before main()! */
+    g_custom_dso_state = g_custom_dso_state * 4 + 2;
+}
+
+void my_dso_fini(void) {
+    puts("CUSTOM_DSO_FINI_OK");
+    fflush(stdout);
+}
+"#,
+    )
+    .unwrap();
+
+    let hosted_so = dir.join("libcustom_init.so");
+    let build_so = Command::new(ng_bin())
+        .env("GPUCC_SYSTEM_INCLUDES", &sys_inc)
+        .env("GPUCC_CRT_DIR", &crt_dirs)
+        .env("GPUCC_LIB_DIRS", &lib_dirs)
+        .env("GPUCC_DYNAMIC_LINKER", &tc.dynamic_linker)
+        .args([
+            "-std=c11",
+            "-shared",
+            "-fPIC",
+            "-Wl,-soname,libcustom_init.so",
+            "-Wl,--gc-sections",
+            &format!("-Wl,--version-script={}", ver_map.display()),
+            "-Wl,-init,my_dso_init",
+            "-Wl,-fini,my_dso_fini",
+            dso_api_c.to_str().unwrap(),
+            hosted_init_c.to_str().unwrap(),
+            dso_dead_c.to_str().unwrap(),
+            "-o",
+            hosted_so.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build hosted libcustom_init.so");
+    assert!(
+        build_so.status.success(),
+        "hosted libcustom_init.so failed:\n{}",
+        String::from_utf8_lossy(&build_so.stderr)
+    );
+
+    let hosted_so_bytes = fs::read(&hosted_so).unwrap();
+    let hosted_elf = common::parse_elf64(&hosted_so_bytes);
+    let hosted_tags = parse_elf64_dynamic_tags(&hosted_so_bytes);
+    let h_init = hosted_elf
+        .defined_symbol("my_dso_init")
+        .expect("hosted my_dso_init must survive --gc-sections");
+    let h_fini = hosted_elf
+        .defined_symbol("my_dso_fini")
+        .expect("hosted my_dso_fini must survive --gc-sections");
+    assert!(
+        hosted_elf.has_section(".init"),
+        "hosted DSO must link real crti.o .init alongside .text my_dso_init"
+    );
+    if let Some(crti_init) = hosted_elf.defined_symbol("_init") {
+        assert_ne!(h_init.value, crti_init.value);
+    }
+    assert_eq!(
+        hosted_tags
+            .iter()
+            .find(|&&(t, _)| t == DT_INIT_TAG)
+            .map(|&(_, v)| v),
+        Some(h_init.value),
+        "hosted libcustom_init.so DT_INIT must point to my_dso_init"
+    );
+    assert_eq!(
+        hosted_tags
+            .iter()
+            .find(|&&(t, _)| t == DT_FINI_TAG)
+            .map(|&(_, v)| v),
+        Some(h_fini.value),
+        "hosted libcustom_init.so DT_FINI must point to my_dso_fini"
+    );
+
+    let app_c = dir.join("app_custom_init.c");
+    let app_exe = dir.join("app_custom_init");
+    fs::write(
+        &app_c,
+        r#"
+#include <stdio.h>
+
+extern int custom_read_state(void);
+
+int main(void) {
+    int st = custom_read_state();
+    printf("MAIN_OBSERVED=%d\n", st);
+    fflush(stdout);
+    return (st == 42) ? 0 : 1;
+}
+"#,
+    )
+    .unwrap();
+
+    let build_app = Command::new(ng_bin())
+        .env("GPUCC_SYSTEM_INCLUDES", &sys_inc)
+        .env("GPUCC_CRT_DIR", &crt_dirs)
+        .env("GPUCC_LIB_DIRS", &lib_dirs)
+        .env("GPUCC_DYNAMIC_LINKER", &tc.dynamic_linker)
+        .args([
+            "-std=c11",
+            app_c.to_str().unwrap(),
+            &format!("-L{}", dir.display()),
+            "-lcustom_init",
+            &format!("-Wl,-rpath,{}", dir.display()),
+            "-o",
+            app_exe.to_str().unwrap(),
+        ])
+        .output()
+        .expect("build hosted app_custom_init");
+    assert!(
+        build_app.status.success(),
+        "hosted app_custom_init link failed:\n{}",
+        String::from_utf8_lossy(&build_app.stderr)
+    );
+
+    let run = Command::new(&app_exe).output().expect("run app_custom_init");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "my_dso_init must mutate g_custom_dso_state to 42 before main(): stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout),
+        "MAIN_OBSERVED=42\nCUSTOM_DSO_FINI_OK\n"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// ============================================================================
+// 7. Automatic CUDA Toolkit Version Detection (`CUDART_VERSION` / `CUDA_VERSION`),
+//    CCCL Pre-Include Invariant, Zero Redefinition Warnings, & `(13, 5, 37)` Fallback
+// ============================================================================
+
+#[test]
+fn cuda_toolkit_version_autodetect_cccl_pre_and_post_include_and_fallback() {
+    use std::sync::Arc;
+    use gpucc_driver::{DriverEnv, SourceInputKind};
+    use gpucc_ng::toolchain::{build_tu_preproc_config_in_cwd, parse_driver_argv_with_env_and_cwd};
+    use gpucc_preproc::{HeaderCache, Preprocessor};
+
+    let dir = scratch("ctk_version_autodetect");
+    let ctk_134_inc = dir.join("cuda_13_4/include");
+    let cccl_dir = ctk_134_inc.join("cuda/std/__cccl");
+    fs::create_dir_all(&cccl_dir).unwrap();
+
+    // Synthetic CUDA 13.4 `cuda_runtime_api.h` with multiple spaces (matching NVIDIA's header).
+    fs::write(
+        ctk_134_inc.join("cuda_runtime_api.h"),
+        "/* synthetic CUDA 13.4 header */\n\
+         #ifndef __CUDA_RUNTIME_API_H__\n\
+         #define __CUDA_RUNTIME_API_H__\n\
+         #define CUDART_VERSION  13040\n\
+         #endif\n",
+    )
+    .unwrap();
+
+    // Synthetic CCCL `<cuda/std/__cccl/cuda_toolkit.h>` mirroring real CCCL:
+    // skips `#include <cuda_runtime_api.h>` when `defined(__CUDACC__)` and enforces
+    // `(__CUDACC_VER_MAJOR__, __CUDACC_VER_MINOR__) == (CUDART_VERSION / 1000, (CUDART_VERSION % 1000) / 10)`.
+    fs::write(
+        cccl_dir.join("cuda_toolkit.h"),
+        "#ifndef __CCCL_CUDA_TOOLKIT_H\n\
+         #define __CCCL_CUDA_TOOLKIT_H\n\
+         #if !defined(__CUDACC__)\n\
+         #  include <cuda_runtime_api.h>\n\
+         #endif\n\
+         #if defined(__CUDACC__)\n\
+         #  if (__CUDACC_VER_MAJOR__ != (CUDART_VERSION / 1000)) || (__CUDACC_VER_MINOR__ != ((CUDART_VERSION % 1000) / 10))\n\
+         #    error \"CUDA compiler and CUDA toolkit headers are incompatible, please check your include paths\"\n\
+         #  endif\n\
+         #endif\n\
+         #endif\n",
+    )
+    .unwrap();
+
+    // Case A: CCCL `cuda_toolkit.h` included BEFORE `cuda_runtime_api.h` (CUTLASS CuTe order!).
+    let cu_before = dir.join("cccl_before_cudart.cu");
+    fs::write(
+        &cu_before,
+        r#"
+#include <cuda/std/__cccl/cuda_toolkit.h>
+#include <cuda_runtime_api.h>
+
+#if __CUDACC_VER_MAJOR__ != 13 || __CUDACC_VER_MINOR__ != 4 || CUDART_VERSION != 13040
+#  error "unexpected CUDA 13.4 macro values"
+#endif
+
+extern "C" int query_ctk_before(void) {
+    return __CUDACC_VER_MAJOR__ * 1000 + __CUDACC_VER_MINOR__ * 10 + (CUDART_VERSION == 13040 ? 1 : 0);
+}
+"#,
+    )
+    .unwrap();
+
+    // Case B: `cuda_runtime_api.h` included BEFORE CCCL `cuda_toolkit.h`.
+    let cu_after = dir.join("cccl_after_cudart.cu");
+    fs::write(
+        &cu_after,
+        r#"
+#include <cuda_runtime_api.h>
+#include <cuda/std/__cccl/cuda_toolkit.h>
+
+#if __CUDACC_VER_MAJOR__ != 13 || __CUDACC_VER_MINOR__ != 4 || CUDART_VERSION != 13040
+#  error "unexpected CUDA 13.4 macro values"
+#endif
+
+int main() {
+    return (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ == 4 && CUDART_VERSION == 13040) ? 42 : 1;
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. Verify BOTH `nvcc -c` object builds succeed AND produce 0 preprocessor macro-redefinition warnings!
+    let empty_sys = dir.join("empty_sys_inc");
+    fs::create_dir_all(&empty_sys).unwrap();
+    let hermetic_env = DriverEnv {
+        gpucc_system_includes: Some(empty_sys.to_string_lossy().into_owned()),
+        ..DriverEnv::default()
+    };
+
+    for (label, src_cu) in [("before", &cu_before), ("after", &cu_after)] {
+        let obj_out = dir.join(format!("ctk_134_{label}.o"));
+        let argv = vec![
+            "nvcc".to_string(),
+            "-c".to_string(),
+            format!("-I{}", ctk_134_inc.display()),
+            src_cu.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            obj_out.to_string_lossy().into_owned(),
+        ];
+
+        let inv = parse_driver_argv_with_env_and_cwd(&argv, &hermetic_env, None)
+            .expect("parse nvcc argv")
+            .expect("expected compile invocation");
+        let (pp_cfg, _) = build_tu_preproc_config_in_cwd(
+            &inv,
+            &hermetic_env,
+            None,
+            src_cu,
+            SourceInputKind::Cuda,
+            None,
+            90,
+            false,
+        );
+        let pp_out = Preprocessor::new(pp_cfg, Arc::new(HeaderCache::new()))
+            .preprocess_file(src_cu)
+            .expect("preprocess CUDA 13.4 CCCL TU");
+        assert!(
+            pp_out.warnings.is_empty(),
+            "ISO C11 benign identical CUDART_VERSION redefinition must emit 0 warnings ({label}): {:?}",
+            pp_out.warnings
+        );
+
+        run_driver_argv(&argv).unwrap_or_else(|e| panic!("nvcc -c ({label}) failed: {e}"));
+        assert!(obj_out.is_file());
+    }
+
+    // Also link & execute `cu_after` on ARM64 freestanding to verify runtime values!
+    let arm_cu_exe = dir.join("ctk_134_arm64");
+    run_driver_argv(&[
+        "nvcc".to_string(),
+        "--target=aarch64".to_string(),
+        "--freestanding".to_string(),
+        format!("-I{}", ctk_134_inc.display()),
+        cu_after.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        arm_cu_exe.to_string_lossy().into_owned(),
+    ])
+    .expect("nvcc freestanding CUDA 13.4 link");
+    if cfg!(target_arch = "aarch64") {
+        assert_eq!(exec_status(&arm_cu_exe).code(), Some(42));
+    }
+
+    // 2. Verify `cuda.h` (`#define CUDA_VERSION\t12080`) fallback when `cuda_runtime_api.h` is absent,
+    //    and verify `nvcc` persona on a `.cpp` host TU also picks up detected `NvccVersion`.
+    let ctk_128_inc = dir.join("cuda_12_8/include");
+    fs::create_dir_all(&ctk_128_inc).unwrap();
+    fs::write(
+        ctk_128_inc.join("cuda.h"),
+        "  #\tdefine\tCUDA_VERSION\t12080 /* driver-only toolkit */\n",
+    )
+    .unwrap();
+    let probe_cu = dir.join("probe_128.cu");
+    fs::write(
+        &probe_cu,
+        "#if __CUDACC_VER_MAJOR__ != 12 || __CUDACC_VER_MINOR__ != 8 || __CUDACC_VER_BUILD__ != 0 || defined(CUDART_VERSION)\n\
+         #  error \"expected (12, 8, 0) without predefined CUDART_VERSION when only cuda.h exists\"\n\
+         #endif\n\
+         int ok_128(void) { return 1; }\n",
+    )
+    .unwrap();
+    let inv_128 = parse_driver_argv_with_env_and_cwd(
+        &[
+            "nvcc".to_string(),
+            "-c".to_string(),
+            format!("-I{}", ctk_128_inc.display()),
+            probe_cu.to_string_lossy().into_owned(),
+        ],
+        &hermetic_env,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (cfg_128, _) = build_tu_preproc_config_in_cwd(
+        &inv_128,
+        &hermetic_env,
+        None,
+        &probe_cu,
+        SourceInputKind::Cuda,
+        None,
+        90,
+        false,
+    );
+    Preprocessor::new(cfg_128, Arc::new(HeaderCache::new()))
+        .preprocess_file(&probe_cu)
+        .expect("cuda.h 12.8 fallback must succeed");
+
+    let host_cpp = dir.join("nvcc_host.cpp");
+    fs::write(
+        &host_cpp,
+        "#if __CUDACC_VER_MAJOR__ != 13 || __CUDACC_VER_MINOR__ != 4\n\
+         #  error \"nvcc persona on .cpp must report detected toolkit 13.4\"\n\
+         #endif\n\
+         int host_ok(void) { return 1; }\n",
+    )
+    .unwrap();
+    let inv_host = parse_driver_argv_with_env_and_cwd(
+        &[
+            "nvcc".to_string(),
+            "-c".to_string(),
+            format!("-I{}", ctk_134_inc.display()),
+            host_cpp.to_string_lossy().into_owned(),
+        ],
+        &hermetic_env,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (cfg_host, _) = build_tu_preproc_config_in_cwd(
+        &inv_host,
+        &hermetic_env,
+        None,
+        &host_cpp,
+        SourceInputKind::Cxx,
+        None,
+        90,
+        false,
+    );
+    Preprocessor::new(cfg_host, Arc::new(HeaderCache::new()))
+        .preprocess_file(&host_cpp)
+        .expect("nvcc persona on .cpp with CUDA 13.4 include dir");
+
+    // 3. Explicit user `-DCUDART_VERSION=99999` still wins over auto-predefined `CUDART_VERSION`!
+    let user_override_cu = dir.join("user_override.cu");
+    fs::write(
+        &user_override_cu,
+        "#if CUDART_VERSION != 99999\n#error \"user -DCUDART_VERSION must win\"\n#endif\nint u(void){return 0;}\n",
+    )
+    .unwrap();
+    let inv_ovr = parse_driver_argv_with_env_and_cwd(
+        &[
+            "nvcc".to_string(),
+            "-c".to_string(),
+            format!("-I{}", ctk_134_inc.display()),
+            "-DCUDART_VERSION=99999".to_string(),
+            user_override_cu.to_string_lossy().into_owned(),
+        ],
+        &hermetic_env,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (cfg_ovr, _) = build_tu_preproc_config_in_cwd(
+        &inv_ovr,
+        &hermetic_env,
+        None,
+        &user_override_cu,
+        SourceInputKind::Cuda,
+        None,
+        90,
+        false,
+    );
+    Preprocessor::new(cfg_ovr, Arc::new(HeaderCache::new()))
+        .preprocess_file(&user_override_cu)
+        .expect("explicit user -DCUDART_VERSION must override predefined CUDART_VERSION");
+
+    // 4. Fallback to `NVCC_PERSONA_VERSION` (`13, 5, 37`) and `CUDART_VERSION` undefined when no
+    //    `cuda_runtime_api.h` or `cuda.h` exists in any include search directory!
+    let fallback_cu = dir.join("fallback_default.cu");
+    fs::write(
+        &fallback_cu,
+        "#if __CUDACC_VER_MAJOR__ != 13 || __CUDACC_VER_MINOR__ != 5 || __CUDACC_VER_BUILD__ != 37\n\
+         #  error \"expected fallback to NVCC_PERSONA_VERSION (13, 5, 37)\"\n\
+         #endif\n\
+         #ifdef CUDART_VERSION\n\
+         #  error \"CUDART_VERSION must NOT be predefined when no toolkit header is found\"\n\
+         #endif\n\
+         int fb_ok(void) { return 0; }\n",
+    )
+    .unwrap();
+    let inv_fb = parse_driver_argv_with_env_and_cwd(
+        &[
+            "nvcc".to_string(),
+            "-c".to_string(),
+            fallback_cu.to_string_lossy().into_owned(),
+        ],
+        &hermetic_env,
+        None,
+    )
+    .unwrap()
+    .unwrap();
+    let (cfg_fb, _) = build_tu_preproc_config_in_cwd(
+        &inv_fb,
+        &hermetic_env,
+        None,
+        &fallback_cu,
+        SourceInputKind::Cuda,
+        None,
+        90,
+        false,
+    );
+    Preprocessor::new(cfg_fb, Arc::new(HeaderCache::new()))
+        .preprocess_file(&fallback_cu)
+        .expect("fallback to (13, 5, 37) without CUDART_VERSION must succeed");
+
+    let _ = fs::remove_dir_all(&dir);
+}

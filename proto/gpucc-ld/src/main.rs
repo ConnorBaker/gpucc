@@ -19,6 +19,7 @@ fn print_usage() {
          \x20 -pie / -no-pie            Emit position-independent (ET_DYN) or fixed-base (ET_EXEC) executable\n\
          \x20 -static                   Force static linking (search only lib<name>.a, omit PT_INTERP)\n\
          \x20 -e, --entry <sym>         Entry point symbol (default: _start)\n\
+         \x20 -init <sym>, -fini <sym>  Set DT_INIT / DT_FINI initializer and finalizer symbol names\n\
          \x20 -u, --undefined <sym>     Force symbol to enter link as an undefined root\n\
          \x20 -L <dir>, -l<lib>         Search lib<lib>.so then lib<lib>.a (or lib<lib>.a under -static)\n\
          \x20 --as-needed               Emit DT_NEEDED only for .so libraries resolving live symbols\n\
@@ -308,6 +309,20 @@ fn run() -> Result<(), String> {
                 }
                 config.entry_symbol = args[i].clone();
             }
+            "-init" | "--init" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.init_symbol = Some(args[i].clone());
+            }
+            "-fini" | "--fini" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.fini_symbol = Some(args[i].clone());
+            }
             "-u" | "--undefined" | "-undefined" => {
                 i += 1;
                 if i >= args.len() || args[i].is_empty() {
@@ -453,6 +468,20 @@ fn run() -> Result<(), String> {
             }
             _ if arg.starts_with("--entry=") => {
                 config.entry_symbol = arg["--entry=".len()..].to_string();
+            }
+            _ if arg.starts_with("-init=") || arg.starts_with("--init=") => {
+                let (_, sym) = arg.split_once('=').unwrap_or((arg, ""));
+                if sym.is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.init_symbol = Some(sym.to_string());
+            }
+            _ if arg.starts_with("-fini=") || arg.starts_with("--fini=") => {
+                let (_, sym) = arg.split_once('=').unwrap_or((arg, ""));
+                if sym.is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.fini_symbol = Some(sym.to_string());
             }
             _ if arg.starts_with("-rpath=") => {
                 config.rpaths.push(arg["-rpath=".len()..].to_string());

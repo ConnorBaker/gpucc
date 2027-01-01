@@ -335,6 +335,8 @@ pub struct HostedOptions {
     pub icf: LinkIcfMode,
     pub merge_strings: bool,
     pub entry_symbol: Option<String>,
+    pub init_symbol: Option<String>,
+    pub fini_symbol: Option<String>,
     pub ptxas_bin: Option<PathBuf>,
     pub use_vulkan_lex_prescan: bool,
     pub print_stats: bool,
@@ -399,6 +401,8 @@ impl Default for HostedOptions {
             icf: LinkIcfMode::Safe,
             merge_strings: true,
             entry_symbol: None,
+            init_symbol: None,
+            fini_symbol: None,
             ptxas_bin: None,
             use_vulkan_lex_prescan: false,
             print_stats: false,
@@ -717,6 +721,16 @@ pub fn try_ingest_linker_arg(
         _ if let Some(inl) = match_valued_flag(tok, &["--entry"]) => {
             hosted.entry_symbol = Some(valued_flag_value(tokens, i, inl)?);
         }
+        _ if let Some(inl) = match_valued_flag(tok, &["-init", "--init"]) => {
+            let flag_name = tok.split('=').next().unwrap_or("-init").to_string();
+            let sym = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.init_symbol = Some(sym);
+        }
+        _ if let Some(inl) = match_valued_flag(tok, &["-fini", "--fini"]) => {
+            let flag_name = tok.split('=').next().unwrap_or("-fini").to_string();
+            let sym = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.fini_symbol = Some(sym);
+        }
         _ if let Some(inl) = match_valued_flag(
             tok,
             if ld_only {
@@ -953,8 +967,6 @@ pub fn try_ingest_linker_arg(
                     "-hash-style",
                     "--compress-debug-sections",
                     "--orphan-handling",
-                    "-init",
-                    "-fini",
                     "-y",
                     "--trace-symbol",
                     "--defsym",
