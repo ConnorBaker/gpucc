@@ -27,7 +27,8 @@
 
 use std::fmt;
 use std::ops::Mul;
-use std::thread;
+
+use rayon::prelude::*;
 
 /// Conditional preprocessing directive kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -447,17 +448,11 @@ pub fn parallel_cond_prefix_scan(
 
     let chunk_size = n.div_ceil(num_workers);
 
-    // Phase 1: Parallel local prefix scan within each chunk.
-    let mut local_scans: Vec<Vec<CondMaskMonoid>> = thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in elements.chunks(chunk_size) {
-            handles.push(s.spawn(move || sequential_cond_prefix_scan(chunk)));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("cond prefix scan worker panicked"))
-            .collect()
-    });
+    // Phase 1: Parallel local prefix scan within each chunk on Rayon's work-stealing pool.
+    let mut local_scans: Vec<Vec<CondMaskMonoid>> = elements
+        .par_chunks(chunk_size)
+        .map(sequential_cond_prefix_scan)
+        .collect();
 
     // Phase 2: Sequential prefix scan over chunk totals (at most `num_workers` totals).
     let mut chunk_prefixes = Vec::with_capacity(local_scans.len());
@@ -470,22 +465,15 @@ pub fn parallel_cond_prefix_scan(
     }
 
     // Phase 3: Parallel left-multiplication of each chunk's elements by its incoming carry.
-    thread::scope(|s| {
-        for (chunk_idx, (chunk_vec, prefix)) in local_scans
-            .iter_mut()
-            .zip(chunk_prefixes.iter())
-            .enumerate()
-        {
-            if chunk_idx == 0 {
-                continue;
+    local_scans
+        .par_iter_mut()
+        .zip(chunk_prefixes.par_iter())
+        .skip(1)
+        .for_each(|(chunk_vec, prefix)| {
+            for elem in chunk_vec.iter_mut() {
+                *elem = prefix.combine(elem);
             }
-            s.spawn(move || {
-                for elem in chunk_vec.iter_mut() {
-                    *elem = prefix.combine(elem);
-                }
-            });
-        }
-    });
+        });
 
     let mut flat = Vec::with_capacity(n);
     for chunk_vec in local_scans {
@@ -510,22 +498,16 @@ pub fn parallel_cond_reduce(elements: &[CondMaskMonoid], workers: usize) -> Cond
     }
 
     let chunk_size = n.div_ceil(num_workers);
-    let partials: Vec<CondMaskMonoid> = thread::scope(|s| {
-        let mut handles = Vec::new();
-        for chunk in elements.chunks(chunk_size) {
-            handles.push(s.spawn(move || {
-                let mut acc = CondMaskMonoid::identity();
-                for elem in chunk {
-                    acc = acc.combine(elem);
-                }
-                acc
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("cond reduce worker panicked"))
-            .collect()
-    });
+    let partials: Vec<CondMaskMonoid> = elements
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            let mut acc = CondMaskMonoid::identity();
+            for elem in chunk {
+                acc = acc.combine(elem);
+            }
+            acc
+        })
+        .collect();
 
     let mut total = CondMaskMonoid::identity();
     for part in &partials {

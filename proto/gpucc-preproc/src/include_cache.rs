@@ -26,7 +26,6 @@
 //!   - Records ordered deduplicated `IncludedHeader { path, is_system, digest }` entries for exact
 //!     `-MD` (all headers) vs `-MMD` (non-system headers only) Makefile dependency generation.
 
-use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -35,12 +34,14 @@ use gpucc_driver::{
     ContentDigest128, ContentHashedVfs, DepInclude, IncludeTier, MacroDirective, ParsedCommand,
     VfsBlob,
 };
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cond_dyck::{CondError, CondMaskMonoid, build_cond_jump_table};
 use crate::expr_eval::{IfEvalEnv, eval_if_tokens};
 use crate::macro_expand::{
-    DirectiveKind, ExpandContext, IncludeHeaderSpec, LogicalItem, MacroDef, MacroExpander,
-    MacroKind, PpToken, PpTokenKind, PreprocError, PreprocWarning,
+    DirectiveKind, ExpandContext, FileId, IncludeHeaderSpec, LogicalItem, MacroDef, MacroExpander,
+    MacroKind, MacroTable, PpToken, PpTokenKind, PreprocError, PreprocWarning, dump_macros_dm,
     extract_header_spec_from_expanded, parse_cli_define, render_tokens_to_text,
     slice_logical_items, unquote_string_lit,
 };
@@ -436,11 +437,14 @@ pub struct HeaderCacheStats {
     pub include_guard_skips: u64,
 }
 
+type PredefCacheKey = (PreprocTarget, LangMode, PredefOptions);
+
 /// Thread-safe 128-bit content-hashed header index & MIOPT cache (`Arc`-shareable across 64+ TUs).
 pub struct HeaderCache {
     vfs: ContentHashedVfs,
-    units_by_digest: RwLock<HashMap<ContentDigest128, Arc<CachedHeaderUnit>>>,
-    virtual_files: RwLock<HashMap<PathBuf, Arc<VfsBlob>>>,
+    units_by_digest: RwLock<FxHashMap<ContentDigest128, Arc<CachedHeaderUnit>>>,
+    virtual_files: RwLock<FxHashMap<PathBuf, Arc<VfsBlob>>>,
+    predef_macros: RwLock<FxHashMap<PredefCacheKey, Arc<Vec<MacroDef>>>>,
     unit_cache_hits: AtomicU64,
     unit_cache_misses: AtomicU64,
     pragma_once_skips: AtomicU64,
@@ -461,13 +465,48 @@ impl HeaderCache {
     pub fn with_vfs(vfs: ContentHashedVfs) -> Self {
         Self {
             vfs,
-            units_by_digest: RwLock::new(HashMap::new()),
-            virtual_files: RwLock::new(HashMap::new()),
+            units_by_digest: RwLock::new(FxHashMap::default()),
+            virtual_files: RwLock::new(FxHashMap::default()),
+            predef_macros: RwLock::new(FxHashMap::default()),
             unit_cache_hits: AtomicU64::new(0),
             unit_cache_misses: AtomicU64::new(0),
             pragma_once_skips: AtomicU64::new(0),
             include_guard_skips: AtomicU64::new(0),
         }
+    }
+
+    /// Retrieve or build the pre-lexed target & language predefined [`MacroDef`] list.
+    pub(crate) fn get_or_build_predefined_macros(
+        &self,
+        target: PreprocTarget,
+        lang: LangMode,
+        options: PredefOptions,
+    ) -> Result<Arc<Vec<MacroDef>>, PreprocError> {
+        let key = (target, lang, options);
+        {
+            let rguard = self
+                .predef_macros
+                .read()
+                .expect("HeaderCache predef_macros lock poisoned");
+            if let Some(existing) = rguard.get(&key).cloned() {
+                return Ok(existing);
+            }
+        }
+
+        let raw_pairs = build_predefined_macros_with(target, lang, options);
+        let mut parsed_defs = Vec::with_capacity(raw_pairs.len());
+        for (sig, val) in raw_pairs {
+            let spec = format!("{sig}={val}");
+            parsed_defs.push(parse_cli_define(&spec)?);
+        }
+        let arc_defs = Arc::new(parsed_defs);
+
+        let mut wguard = self
+            .predef_macros
+            .write()
+            .expect("HeaderCache predef_macros lock poisoned");
+        let entry = wguard.entry(key).or_insert_with(|| Arc::clone(&arc_defs));
+        Ok(Arc::clone(entry))
     }
 
     /// Underlying 128-bit content-addressed VFS blob store.
@@ -835,22 +874,282 @@ pub struct IncludedHeader {
     pub digest: ContentDigest128,
 }
 
-/// Complete output of preprocessing a translation unit.
+/// Metadata for a source file or `#line`-remapped logical file referenced by [`PpToken::file_id`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFileEntry {
+    pub id: FileId,
+    /// Logical file spelling active when tokens were emitted (equals `physical_path` unless
+    /// overridden by `#line N "logical_name"`).
+    pub logical_name: String,
+    /// Underlying physical or virtual VFS path of the translation unit or header, if any.
+    pub physical_path: Option<PathBuf>,
+    /// True if entered via a system header tier (`-isystem`, builtin resource, builtin system,
+    /// `-idirafter`, or relative `"..."` include from a system header).
+    pub is_system_header: bool,
+    /// 128-bit VFS content digest of the underlying file, if backed by a VFS blob.
+    pub digest: Option<ContentDigest128>,
+}
+
+/// Per-TU table mapping [`FileId`] handles on [`PpToken`]s to [`SourceFileEntry`] provenance.
+///
+/// Index `0` is permanently reserved for [`FileId::SYNTHETIC`] (`"<synthetic>"`), so tokens
+/// constructed via [`PpToken::new`] always resolve cleanly without bounds panics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceFileTable {
+    entries: Vec<SourceFileEntry>,
+    index_by_key: FxHashMap<(String, Option<PathBuf>, bool), FileId>,
+}
+
+impl Default for SourceFileTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SourceFileTable {
+    pub fn new() -> Self {
+        let synthetic = SourceFileEntry {
+            id: FileId::SYNTHETIC,
+            logical_name: "<synthetic>".to_string(),
+            physical_path: None,
+            is_system_header: false,
+            digest: None,
+        };
+        let mut index_by_key = FxHashMap::default();
+        index_by_key.insert(
+            ("<synthetic>".to_string(), None, false),
+            FileId::SYNTHETIC,
+        );
+        Self {
+            entries: vec![synthetic],
+            index_by_key,
+        }
+    }
+
+    /// Intern a `(logical_name, physical_path, is_system_header)` file provenance tuple and
+    /// return its compact [`FileId`].
+    pub fn intern(
+        &mut self,
+        logical_name: &str,
+        physical_path: Option<&Path>,
+        is_system_header: bool,
+        digest: Option<ContentDigest128>,
+    ) -> FileId {
+        let key = (
+            logical_name.to_string(),
+            physical_path.map(Path::to_path_buf),
+            is_system_header,
+        );
+        if let Some(&existing_id) = self.index_by_key.get(&key) {
+            if digest.is_some() && self.entries[existing_id.index()].digest.is_none() {
+                self.entries[existing_id.index()].digest = digest;
+            }
+            return existing_id;
+        }
+        let id = FileId(self.entries.len() as u32);
+        self.entries.push(SourceFileEntry {
+            id,
+            logical_name: key.0.clone(),
+            physical_path: key.1.clone(),
+            is_system_header,
+            digest,
+        });
+        self.index_by_key.insert(key, id);
+        id
+    }
+
+    #[inline]
+    pub fn get(&self, id: FileId) -> Option<&SourceFileEntry> {
+        self.entries.get(id.index())
+    }
+
+    /// Look up `id`, falling back to [`FileId::SYNTHETIC`] if `id` is out of range.
+    #[inline]
+    pub fn entry(&self, id: FileId) -> &SourceFileEntry {
+        self.entries.get(id.index()).unwrap_or(&self.entries[0])
+    }
+
+    #[inline]
+    pub fn logical_name(&self, id: FileId) -> &str {
+        &self.entry(id).logical_name
+    }
+
+    #[inline]
+    pub fn physical_path(&self, id: FileId) -> Option<&Path> {
+        self.entry(id).physical_path.as_deref()
+    }
+
+    #[inline]
+    pub fn is_system_header(&self, id: FileId) -> bool {
+        self.entry(id).is_system_header
+    }
+
+    #[inline]
+    pub fn entries(&self) -> &[SourceFileEntry] {
+        &self.entries
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Zero-text-serialization preprocessed token stream for direct C/C++/CUDA frontend ingestion.
+///
+/// Avoids allocating and serializing a multi-megabyte C/C++ text buffer (`-E` string) when
+/// compiling directly to `gpucc-ir`, while retaining exact `(FileId, line, col, is_system_header,
+/// leading_space, starts_line, kind)` provenance for every token alongside [`SourceFileTable`].
 #[derive(Debug, Clone)]
-pub struct PreprocOutput {
-    /// Comment-stripped, macro-expanded C/C++/CUDA source text.
-    pub text: String,
-    /// Expanded preprocessing token stream.
+pub struct PreprocTokenStream {
+    /// Expanded preprocessing token stream in translation order.
     pub tokens: Vec<PpToken>,
+    /// Per-TU file provenance table indexed by [`PpToken::file_id`].
+    pub files: SourceFileTable,
     /// Ordered, deduplicated list of included headers (`-MD` / `-MMD`).
     pub includes: Vec<IncludedHeader>,
     /// Collected `#warning` and preprocessor warnings.
     pub warnings: Vec<PreprocWarning>,
-    /// Final macro symbol table after preprocessing.
-    pub macros: HashMap<String, MacroDef>,
+    /// Final macro symbol table after preprocessing (`FxHashMap<String, MacroDef>`).
+    pub macros: MacroTable,
+}
+
+impl PreprocTokenStream {
+    #[inline]
+    pub fn as_slice(&self) -> &[PpToken] {
+        &self.tokens
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.tokens.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
+
+    /// Resolve a [`FileId`] to its [`SourceFileEntry`].
+    #[inline]
+    pub fn file_entry(&self, id: FileId) -> &SourceFileEntry {
+        self.files.entry(id)
+    }
+
+    /// Resolve a token's [`PpToken::file_id`] to its [`SourceFileEntry`].
+    #[inline]
+    pub fn token_file(&self, tok: &PpToken) -> &SourceFileEntry {
+        self.files.entry(tok.file_id)
+    }
+
+    /// Lazily render this token stream into token-fusion-safe C/C++/CUDA text (`-E` format).
+    pub fn render_text(&self) -> String {
+        render_tokens_to_text(&self.tokens)
+    }
+
+    /// Materialize a full [`PreprocOutput`] by rendering `text` once without cloning `tokens`,
+    /// `files`, `includes`, `warnings`, or `macros`.
+    pub fn into_output(self) -> PreprocOutput {
+        let text = render_tokens_to_text(&self.tokens);
+        PreprocOutput {
+            text,
+            tokens: self.tokens,
+            files: self.files,
+            includes: self.includes,
+            warnings: self.warnings,
+            macros: self.macros,
+        }
+    }
+
+    /// All included header paths (`-MD` / `-M`), in deterministic discovery order.
+    pub fn md_dependencies(&self) -> Vec<PathBuf> {
+        self.includes.iter().map(|i| i.path.clone()).collect()
+    }
+
+    /// Non-system included header paths only (`-MMD` / `-MM`), in deterministic discovery order.
+    pub fn mmd_dependencies(&self) -> Vec<PathBuf> {
+        self.includes
+            .iter()
+            .filter(|i| !i.is_system)
+            .map(|i| i.path.clone())
+            .collect()
+    }
+
+    /// Convert recorded headers into [`gpucc_driver::DepInclude`] entries for `format_depfile`.
+    pub fn to_driver_dep_includes(&self) -> Vec<DepInclude> {
+        self.includes
+            .iter()
+            .map(|inc| DepInclude {
+                path: inc.path.to_string_lossy().into_owned(),
+                is_system: inc.is_system,
+            })
+            .collect()
+    }
+
+    /// Return all active [`MacroDef`]s sorted lexicographically by macro name.
+    pub fn sorted_macros(&self) -> Vec<&MacroDef> {
+        let mut defs: Vec<&MacroDef> = self.macros.values().collect();
+        defs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        defs
+    }
+
+    /// Render a deterministic, lexicographically sorted `-dM` `#define` dump.
+    pub fn dump_macros_dm(&self) -> String {
+        dump_macros_dm(&self.macros)
+    }
+}
+
+/// Complete output of preprocessing a translation unit (including rendered `-E` text).
+///
+/// When text serialization is not needed (e.g. direct `PpToken` ingestion into `gpucc-ir`), use
+/// [`Preprocessor::preprocess_tokens`] / [`Preprocessor::preprocess_tokens_str`] returning
+/// [`PreprocTokenStream`].
+#[derive(Debug, Clone)]
+pub struct PreprocOutput {
+    /// Comment-stripped, macro-expanded C/C++/CUDA source text.
+    pub text: String,
+    /// Expanded preprocessing token stream with `(FileId, line, col, is_system_header)` provenance.
+    pub tokens: Vec<PpToken>,
+    /// Per-TU file provenance table indexed by [`PpToken::file_id`].
+    pub files: SourceFileTable,
+    /// Ordered, deduplicated list of included headers (`-MD` / `-MMD`).
+    pub includes: Vec<IncludedHeader>,
+    /// Collected `#warning` and preprocessor warnings.
+    pub warnings: Vec<PreprocWarning>,
+    /// Final macro symbol table after preprocessing (`FxHashMap<String, MacroDef>`).
+    pub macros: MacroTable,
 }
 
 impl PreprocOutput {
+    /// Resolve a [`FileId`] to its [`SourceFileEntry`].
+    #[inline]
+    pub fn file_entry(&self, id: FileId) -> &SourceFileEntry {
+        self.files.entry(id)
+    }
+
+    /// Resolve a token's [`PpToken::file_id`] to its [`SourceFileEntry`].
+    #[inline]
+    pub fn token_file(&self, tok: &PpToken) -> &SourceFileEntry {
+        self.files.entry(tok.file_id)
+    }
+
+    /// Drop the rendered `text` string and convert into a [`PreprocTokenStream`] without cloning
+    /// `tokens`, `files`, `includes`, `warnings`, or `macros`.
+    pub fn into_token_stream(self) -> PreprocTokenStream {
+        PreprocTokenStream {
+            tokens: self.tokens,
+            files: self.files,
+            includes: self.includes,
+            warnings: self.warnings,
+            macros: self.macros,
+        }
+    }
+
     /// All included header paths (`-MD` / `-M`).
     pub fn md_dependencies(&self) -> Vec<PathBuf> {
         self.includes.iter().map(|i| i.path.clone()).collect()
@@ -875,6 +1174,79 @@ impl PreprocOutput {
             })
             .collect()
     }
+
+    /// Return all active [`MacroDef`]s sorted lexicographically by macro name.
+    pub fn sorted_macros(&self) -> Vec<&MacroDef> {
+        let mut defs: Vec<&MacroDef> = self.macros.values().collect();
+        defs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+        defs
+    }
+
+    /// Render a deterministic, lexicographically sorted `-dM` `#define` dump.
+    pub fn dump_macros_dm(&self) -> String {
+        dump_macros_dm(&self.macros)
+    }
+}
+
+/// Source payload for a single translation unit in [`preprocess_batch`] / [`preprocess_tokens_batch`].
+#[derive(Debug, Clone, Copy)]
+pub enum BatchTuSource<'a> {
+    /// Read source from [`HeaderCache`] virtual overlay, builtin tier, or filesystem path.
+    File(&'a Path),
+    /// Preprocess in-memory source string as if located at `virtual_path`.
+    InMemory {
+        source: &'a str,
+        virtual_path: &'a Path,
+    },
+}
+
+/// Per-TU preprocessing job pairing a [`PreprocConfig`] with a [`BatchTuSource`].
+#[derive(Debug, Clone)]
+pub struct BatchTuJob<'a> {
+    pub config: PreprocConfig,
+    pub source: BatchTuSource<'a>,
+}
+
+/// Preprocess multiple heterogeneous translation units in parallel on Rayon's work-stealing pool
+/// sharing one `Arc<HeaderCache>`, returning [`PreprocTokenStream`]s (zero text serialization)
+/// in deterministic `0..jobs.len()` index order.
+pub fn preprocess_tokens_batch(
+    cache: &Arc<HeaderCache>,
+    jobs: &[BatchTuJob<'_>],
+) -> Vec<Result<PreprocTokenStream, PreprocError>> {
+    jobs.par_iter()
+        .map(|job| {
+            let pp = Preprocessor::new(job.config.clone(), Arc::clone(cache));
+            match job.source {
+                BatchTuSource::File(path) => pp.preprocess_tokens_file(path),
+                BatchTuSource::InMemory {
+                    source,
+                    virtual_path,
+                } => pp.preprocess_tokens_str(source, virtual_path),
+            }
+        })
+        .collect()
+}
+
+/// Preprocess multiple heterogeneous translation units in parallel on Rayon's work-stealing pool
+/// sharing one `Arc<HeaderCache>`, returning full [`PreprocOutput`]s in deterministic
+/// `0..jobs.len()` index order.
+pub fn preprocess_batch(
+    cache: &Arc<HeaderCache>,
+    jobs: &[BatchTuJob<'_>],
+) -> Vec<Result<PreprocOutput, PreprocError>> {
+    jobs.par_iter()
+        .map(|job| {
+            let pp = Preprocessor::new(job.config.clone(), Arc::clone(cache));
+            match job.source {
+                BatchTuSource::File(path) => pp.preprocess_file(path),
+                BatchTuSource::InMemory {
+                    source,
+                    virtual_path,
+                } => pp.preprocess_str(source, virtual_path),
+            }
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -888,6 +1260,7 @@ struct ActiveUnitFrame {
     unit: Arc<CachedHeaderUnit>,
     physical_path: PathBuf,
     logical_file: String,
+    file_id: FileId,
     is_system: bool,
     search_idx: Option<usize>,
     depth: usize,
@@ -921,10 +1294,36 @@ impl Preprocessor {
         &self.cache
     }
 
+    /// Preprocess a source file into a direct [`PreprocTokenStream`] without text serialization.
+    pub fn preprocess_tokens(&self, root_path: &Path) -> Result<PreprocTokenStream, PreprocError> {
+        self.preprocess_tokens_file(root_path)
+    }
+
+    /// Preprocess a source file on disk (or in [`HeaderCache::insert_virtual_file`]) directly into
+    /// a [`PreprocTokenStream`] with zero `-E` text serialization.
+    pub fn preprocess_tokens_file(
+        &self,
+        root_path: &Path,
+    ) -> Result<PreprocTokenStream, PreprocError> {
+        let blob = self.cache.read_blob(root_path)?;
+        self.run_tu_tokens(root_path, blob)
+    }
+
+    /// Preprocess an in-memory source string as if located at `virtual_path` directly into a
+    /// [`PreprocTokenStream`] with zero `-E` text serialization.
+    pub fn preprocess_tokens_str(
+        &self,
+        source: &str,
+        virtual_path: &Path,
+    ) -> Result<PreprocTokenStream, PreprocError> {
+        let blob = self.cache.vfs().ingest_bytes(source.as_bytes());
+        self.run_tu_tokens(virtual_path, blob)
+    }
+
     /// Preprocess a source file on disk (or registered in [`HeaderCache::insert_virtual_file`]).
     pub fn preprocess_file(&self, root_path: &Path) -> Result<PreprocOutput, PreprocError> {
-        let blob = self.cache.read_blob(root_path)?;
-        self.run_tu(root_path, blob)
+        self.preprocess_tokens_file(root_path)
+            .map(PreprocTokenStream::into_output)
     }
 
     /// Preprocess an in-memory source string as if located at `virtual_path` (resolving relative
@@ -934,14 +1333,70 @@ impl Preprocessor {
         source: &str,
         virtual_path: &Path,
     ) -> Result<PreprocOutput, PreprocError> {
-        let blob = self.cache.vfs().ingest_bytes(source.as_bytes());
-        self.run_tu(virtual_path, blob)
+        self.preprocess_tokens_str(source, virtual_path)
+            .map(PreprocTokenStream::into_output)
     }
 
-    fn run_tu(&self, root_path: &Path, root_blob: Arc<VfsBlob>) -> Result<PreprocOutput, PreprocError> {
+    /// Preprocess a batch of source file paths in parallel via Rayon using the shared
+    /// `Arc<HeaderCache>`, preserving deterministic `0..paths.len()` TU ordering.
+    pub fn preprocess_files_batch<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+    ) -> Vec<Result<PreprocOutput, PreprocError>> {
+        paths
+            .par_iter()
+            .map(|p| self.preprocess_file(p.as_ref()))
+            .collect()
+    }
+
+    /// Preprocess a batch of source file paths in parallel via Rayon directly into
+    /// [`PreprocTokenStream`]s (zero text serialization), preserving deterministic TU ordering.
+    pub fn preprocess_tokens_files_batch<P: AsRef<Path> + Sync>(
+        &self,
+        paths: &[P],
+    ) -> Vec<Result<PreprocTokenStream, PreprocError>> {
+        paths
+            .par_iter()
+            .map(|p| self.preprocess_tokens_file(p.as_ref()))
+            .collect()
+    }
+
+    /// Preprocess a batch of `(source, virtual_path)` pairs in parallel via Rayon, preserving
+    /// deterministic `0..inputs.len()` TU ordering.
+    pub fn preprocess_strs_batch(
+        &self,
+        inputs: &[(&str, &Path)],
+    ) -> Vec<Result<PreprocOutput, PreprocError>> {
+        inputs
+            .par_iter()
+            .map(|(src, vpath)| self.preprocess_str(src, vpath))
+            .collect()
+    }
+
+    /// Preprocess a batch of `(source, virtual_path)` pairs in parallel via Rayon directly into
+    /// [`PreprocTokenStream`]s (zero text serialization), preserving deterministic TU ordering.
+    pub fn preprocess_tokens_strs_batch(
+        &self,
+        inputs: &[(&str, &Path)],
+    ) -> Vec<Result<PreprocTokenStream, PreprocError>> {
+        inputs
+            .par_iter()
+            .map(|(src, vpath)| self.preprocess_tokens_str(src, vpath))
+            .collect()
+    }
+
+    fn run_tu_tokens(
+        &self,
+        root_path: &Path,
+        root_blob: Arc<VfsBlob>,
+    ) -> Result<PreprocTokenStream, PreprocError> {
         let mut session = TuSession::new(&self.config, Arc::clone(&self.cache))?;
         let root_label = root_path.to_string_lossy().into_owned();
         session.expander.set_base_file(root_label.clone());
+        let root_file_id =
+            session
+                .file_table
+                .intern(&root_label, Some(root_path), false, Some(root_blob.digest));
         let root_dir = root_path.parent();
 
         // 1. Process `-include <path>` pre-included files in CLI order before the main TU.
@@ -973,6 +1428,7 @@ impl Preprocessor {
             unit: root_unit,
             physical_path: root_path.to_path_buf(),
             logical_file: root_label,
+            file_id: root_file_id,
             is_system: false,
             search_idx: None,
             depth: 0,
@@ -983,10 +1439,9 @@ impl Preprocessor {
         }];
         session.drain_frame_stack(&mut frame_stack)?;
 
-        let text = render_tokens_to_text(&session.output_tokens);
-        Ok(PreprocOutput {
-            text,
+        Ok(PreprocTokenStream {
             tokens: session.output_tokens,
+            files: session.file_table,
             includes: session.recorded_includes,
             warnings: session.expander.warnings,
             macros: session.expander.macros,
@@ -1004,29 +1459,32 @@ struct TuSession {
     /// (`mod_a/init.h` and `mod_b/init.h`, each `#pragma once` + `#include "local_defs.h"`) are
     /// different files and must each be included once; the digest keeps a file that was
     /// rewritten in place from being skipped on the strength of its old contents.
-    pragma_once_files: HashSet<(PathBuf, ContentDigest128)>,
-    identity_paths: HashMap<PathBuf, PathBuf>,
+    pragma_once_files: FxHashSet<(PathBuf, ContentDigest128)>,
+    identity_paths: FxHashMap<PathBuf, PathBuf>,
     if_env: IfEvalEnv,
-    per_tu_blobs: HashMap<PathBuf, Arc<VfsBlob>>,
+    per_tu_blobs: FxHashMap<PathBuf, Arc<VfsBlob>>,
     recorded_includes: Vec<IncludedHeader>,
-    seen_include_paths: HashSet<PathBuf>,
+    seen_include_paths: FxHashSet<PathBuf>,
+    file_table: SourceFileTable,
     output_tokens: Vec<PpToken>,
 }
 
 impl TuSession {
     fn new(config: &PreprocConfig, cache: Arc<HeaderCache>) -> Result<Self, PreprocError> {
-        let mut expander = MacroExpander::new();
-        if let Some(epoch) = config.source_date_epoch {
-            expander.set_source_date_epoch(epoch);
-        }
+        let mut expander = match config.source_date_epoch {
+            Some(epoch) => MacroExpander::with_source_date_epoch(epoch),
+            None => MacroExpander::new(),
+        };
 
-        // 1. Populate target & language predefined macros.
-        let predefs =
-            build_predefined_macros_with(config.target, config.lang, config.predef_options());
-        for (sig, val) in predefs {
-            let spec = format!("{sig}={val}");
-            let def = parse_cli_define(&spec)?;
-            expander.macros.insert(def.name.clone(), def);
+        // 1. Populate target & language predefined macros from `HeaderCache` pre-parsed table.
+        let predefs = cache.get_or_build_predefined_macros(
+            config.target,
+            config.lang,
+            config.predef_options(),
+        )?;
+        expander.macros.reserve(predefs.len() + config.cli_macros.len());
+        for def in predefs.iter() {
+            expander.macros.insert(def.name.clone(), def.clone());
         }
 
         // 2. Apply CLI `-D` and `-U` directives in exact left-to-right order.
@@ -1051,12 +1509,13 @@ impl TuSession {
             cache,
             search_dirs: config.build_search_table(),
             expander,
-            pragma_once_files: HashSet::new(),
-            identity_paths: HashMap::new(),
+            pragma_once_files: FxHashSet::default(),
+            identity_paths: FxHashMap::default(),
             if_env: IfEvalEnv::new(config.target, config.lang),
-            per_tu_blobs: HashMap::new(),
+            per_tu_blobs: FxHashMap::default(),
             recorded_includes: Vec::new(),
-            seen_include_paths: HashSet::new(),
+            seen_include_paths: FxHashSet::default(),
+            file_table: SourceFileTable::new(),
             output_tokens: Vec::new(),
         })
     }
@@ -1228,10 +1687,18 @@ impl TuSession {
             });
         }
 
+        let file_id = self.file_table.intern(
+            &label,
+            Some(&resolved.path),
+            resolved.is_system,
+            Some(digest),
+        );
+
         frame_stack.push(ActiveUnitFrame {
             unit,
             physical_path: resolved.path.clone(),
             logical_file: label,
+            file_id,
             is_system: resolved.is_system,
             search_idx: resolved.search_idx,
             depth: next_depth,
@@ -1243,9 +1710,11 @@ impl TuSession {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn flush_pending_code(
         &mut self,
         pending: &mut Vec<PpToken>,
+        file_id: FileId,
         logical_file: &str,
         line_delta: i64,
         unit_digest: ContentDigest128,
@@ -1288,6 +1757,11 @@ impl TuSession {
         if saw_pragma_once {
             let once_key = self.pragma_once_key(physical_path, unit_digest);
             self.pragma_once_files.insert(once_key);
+        }
+        for tok in &mut expanded {
+            tok.file_id = file_id;
+            tok.line = ((tok.line as i64) + line_delta).max(1) as u32;
+            tok.is_system_header = current_is_system;
         }
         if let Some(first) = expanded.first_mut()
             && !self.output_tokens.is_empty()
@@ -1364,6 +1838,7 @@ impl TuSession {
                 let mut pending = finished.pending_code;
                 self.flush_pending_code(
                     &mut pending,
+                    finished.file_id,
                     &finished.logical_file,
                     finished.line_delta,
                     finished.unit.digest,
@@ -1390,10 +1865,12 @@ impl TuSession {
                 }
                 LogicalItem::Directive {
                     line: dir_phys_line,
+                    end_line: dir_end_line,
                     kind,
                     deferred_err,
                 } => {
                     let dir_phys_line = *dir_phys_line;
+                    let dir_end_line = *dir_end_line;
                     let eff_line = ((dir_phys_line as i64) + top.line_delta).max(1) as u32;
                     let is_cond = kind.as_cond_kind().is_some();
 
@@ -1402,6 +1879,7 @@ impl TuSession {
 
                     if should_flush && !top.pending_code.is_empty() {
                         let mut pending = std::mem::take(&mut top.pending_code);
+                        let file_id = top.file_id;
                         let logical_file = top.logical_file.clone();
                         let line_delta = top.line_delta;
                         let digest = unit.digest;
@@ -1410,6 +1888,7 @@ impl TuSession {
                         let s_idx = top.search_idx;
                         self.flush_pending_code(
                             &mut pending,
+                            file_id,
                             &logical_file,
                             line_delta,
                             digest,
@@ -1692,37 +2171,56 @@ impl TuSession {
                                     message: "missing line number in `#line` directive".to_string(),
                                 });
                             };
-                            let new_line: u32 = num_tok
-                                .spelling()
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|&n| n >= 1)
-                                .ok_or_else(|| PreprocError::InvalidDirective {
-                                    file: logical_file_snapshot.clone(),
+                            if expanded.len() > 2 {
+                                return Err(PreprocError::InvalidDirective {
+                                    file: logical_file_snapshot,
                                     line: eff_line,
                                     message: format!(
-                                        "invalid line number `{}` in `#line` directive",
-                                        num_tok.spelling()
+                                        "unexpected extra token `{}` at end of `#line` directive",
+                                        expanded[2].spelling()
                                     ),
-                                })?;
+                                });
+                            }
+                            let new_line: u32 = match &num_tok.kind {
+                                PpTokenKind::PpNumber(digits)
+                                    if digits.bytes().all(|b| b.is_ascii_digit()) =>
+                                {
+                                    digits.parse::<u32>().ok().filter(|&n| n >= 1)
+                                }
+                                _ => None,
+                            }
+                            .ok_or_else(|| PreprocError::InvalidDirective {
+                                file: logical_file_snapshot.clone(),
+                                line: eff_line,
+                                message: format!(
+                                    "invalid line number `{}` in `#line` directive",
+                                    num_tok.spelling()
+                                ),
+                            })?;
 
                             let top = frame_stack.last_mut().unwrap();
                             if let Some(file_tok) = expanded.get(1) {
-                                let PpTokenKind::StringLit(ref s) = file_tok.kind else {
-                                    return Err(PreprocError::InvalidDirective {
-                                        file: logical_file_snapshot,
-                                        line: eff_line,
-                                        message: format!(
-                                            "expected filename string literal in `#line`, found `{}`",
-                                            file_tok.spelling()
-                                        ),
-                                    });
-                                };
-                                if let Some(unquoted) = unquote_c_string_unescape(s) {
-                                    top.logical_file = unquoted;
+                                let unquoted = match &file_tok.kind {
+                                    PpTokenKind::StringLit(s) => unquote_c_string_unescape(s),
+                                    _ => None,
                                 }
+                                .ok_or_else(|| PreprocError::InvalidDirective {
+                                    file: logical_file_snapshot,
+                                    line: eff_line,
+                                    message: format!(
+                                        "expected narrow filename string literal in `#line`, found `{}`",
+                                        file_tok.spelling()
+                                    ),
+                                })?;
+                                top.logical_file = unquoted;
+                                top.file_id = self.file_table.intern(
+                                    &top.logical_file,
+                                    Some(&top.physical_path),
+                                    top.is_system,
+                                    Some(top.unit.digest),
+                                );
                             }
-                            top.line_delta = (new_line as i64) - ((dir_phys_line as i64) + 1);
+                            top.line_delta = (new_line as i64) - ((dir_end_line as i64) + 1);
                             top.idx += 1;
                         }
                         DirectiveKind::PragmaOnce => {
@@ -1732,21 +2230,29 @@ impl TuSession {
                             self.pragma_once_files.insert(once_key);
                         }
                         DirectiveKind::PragmaOther(pragma_toks) => {
+                            let pragma_file_id = top.file_id;
+                            let pragma_is_sys = top.is_system;
                             top.idx += 1;
                             if !pragma_toks.is_empty() {
-                                let mut hash_tok = PpToken::new(
+                                let mut hash_tok = PpToken::with_provenance(
                                     PpTokenKind::Punct("#".to_string()),
                                     false,
                                     !self.output_tokens.is_empty(),
-                                    dir_phys_line,
+                                    pragma_file_id,
+                                    eff_line,
+                                    1,
+                                    pragma_is_sys,
                                 );
                                 hash_tok.pragma_line = true;
                                 self.output_tokens.push(hash_tok);
-                                let mut kw_tok = PpToken::new(
+                                let mut kw_tok = PpToken::with_provenance(
                                     PpTokenKind::Ident("pragma".to_string()),
                                     false,
                                     false,
-                                    dir_phys_line,
+                                    pragma_file_id,
+                                    eff_line,
+                                    2,
+                                    pragma_is_sys,
                                 );
                                 kw_tok.pragma_line = true;
                                 self.output_tokens.push(kw_tok);
@@ -1755,6 +2261,9 @@ impl TuSession {
                                         pt.leading_space = true;
                                     }
                                     pt.starts_line = false;
+                                    pt.file_id = pragma_file_id;
+                                    pt.line = eff_line;
+                                    pt.is_system_header = pragma_is_sys;
                                     pt.pragma_line = true;
                                     self.output_tokens.push(pt);
                                 }
@@ -1798,6 +2307,7 @@ impl TuSession {
                 line: branch_phys_line,
                 ref kind,
                 ref deferred_err,
+                ..
             } = unit.items[next_idx]
             else {
                 unreachable!("jump_table always targets conditional directives");
@@ -1917,10 +2427,7 @@ fn probe_include_stateless(
     }
 }
 
-fn has_incomplete_fn_macro_call(
-    pending: &[PpToken],
-    macros: &HashMap<String, MacroDef>,
-) -> bool {
+fn has_incomplete_fn_macro_call(pending: &[PpToken], macros: &MacroTable) -> bool {
     if pending.is_empty() {
         return false;
     }

@@ -103,7 +103,7 @@ impl LangMode {
 pub const DEFAULT_CUDA_VERSION: (u32, u32, u32) = (13, 5, 0);
 
 /// Knobs of the predefined-macro set that are independent of target and language standard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PredefOptions {
     /// `(major, minor, build)` reported through `__CUDACC_VER_*__` in CUDA modes.
     pub cuda_version: (u32, u32, u32),
