@@ -17,7 +17,9 @@
 //!   before `sh_info`), `STB_GLOBAL` for normal functions, and `STB_WEAK` for C++
 //!   monomorphized template instantiations.
 
-use crate::hir::{GlobalSectionKind, HirGlobalVar, SymLinkage};
+use crate::hir::{
+    GlobalSectionKind, HirGlobalVar, HirInitFiniEntry, HirSymbolAlias, SymLinkage, SymVisibility,
+};
 
 pub const EM_X86_64: u16 = 62;
 pub const EM_AARCH64: u16 = 183;
@@ -47,6 +49,7 @@ const SHT_STRTAB: u32 = 3;
 const SHT_RELA: u32 = 4;
 pub const SHT_NOBITS: u32 = 8;
 pub const SHT_INIT_ARRAY: u32 = 14;
+pub const SHT_FINI_ARRAY: u32 = 15;
 
 pub const SHF_WRITE: u64 = 0x1;
 pub const SHF_ALLOC: u64 = 0x2;
@@ -153,6 +156,10 @@ pub struct Elf64ObjectBuilder {
     pub globals: Vec<HirGlobalVar>,
     pub externs: Vec<String>,
     pub init_array_funcs: Vec<String>,
+    pub ctors: Vec<HirInitFiniEntry>,
+    pub dtors: Vec<HirInitFiniEntry>,
+    pub symbol_aliases: Vec<HirSymbolAlias>,
+    pub sym_visibilities: std::collections::HashMap<String, SymVisibility>,
     pub embedded_fatbin: Option<EmbeddedFatbin>,
     /// Sections emitted after the built-in data sections, each with a section symbol.
     pub extra_sections: Vec<ExtraSection>,
@@ -172,6 +179,10 @@ impl Elf64ObjectBuilder {
             globals: Vec::new(),
             externs: Vec::new(),
             init_array_funcs: Vec::new(),
+            ctors: Vec::new(),
+            dtors: Vec::new(),
+            symbol_aliases: Vec::new(),
+            sym_visibilities: std::collections::HashMap::new(),
             embedded_fatbin: None,
             extra_sections: Vec::new(),
             weak_externs: std::collections::HashSet::new(),
@@ -291,7 +302,121 @@ impl Elf64ObjectBuilder {
         // (optional) `.rela.init_array`
         // (optional) `.rela.nvFatBinSegment`
         // `.shstrtab`
-        let has_init_array = !self.init_array_funcs.is_empty();
+        // Materialize prioritized & unprioritized `.init_array*` / `.fini_array*` sections in exact
+        // ascending priority order (`.init_array.<prio:05>` before `.init_array`,
+        // `.fini_array.<prio:05>` before `.fini_array`) so both GNU `ld` and `gpucc-ld` preserve
+        // exact GNU constructor / destructor priority ordering!
+        let abs64_r_type = self.abs64_reloc_type();
+        let has_prioritized_or_fini = !self.ctors.is_empty() || !self.dtors.is_empty();
+        let mut effective_extra_sections: Vec<ExtraSection> = Vec::new();
+        if has_prioritized_or_fini {
+            let mut prio_ctors: std::collections::BTreeMap<u16, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut default_ctors: Vec<String> = Vec::new();
+            for c in &self.ctors {
+                match c.priority {
+                    Some(p) => prio_ctors.entry(p).or_default().push(c.func_name.clone()),
+                    None => default_ctors.push(c.func_name.clone()),
+                }
+            }
+            for f in &self.init_array_funcs {
+                default_ctors.push(f.clone());
+            }
+            for (prio, fns) in prio_ctors {
+                let relocs = fns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sym)| ExtraReloc {
+                        offset: (i as u64) * 8,
+                        r_type: abs64_r_type,
+                        target: ExtraRelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    })
+                    .collect();
+                effective_extra_sections.push(ExtraSection {
+                    name: format!(".init_array.{prio:05}"),
+                    sh_type: SHT_INIT_ARRAY,
+                    sh_flags: SHF_ALLOC | SHF_WRITE,
+                    align: 8,
+                    bytes: vec![0u8; fns.len() * 8],
+                    relocs,
+                });
+            }
+            if !default_ctors.is_empty() {
+                let relocs = default_ctors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sym)| ExtraReloc {
+                        offset: (i as u64) * 8,
+                        r_type: abs64_r_type,
+                        target: ExtraRelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    })
+                    .collect();
+                effective_extra_sections.push(ExtraSection {
+                    name: ".init_array".to_string(),
+                    sh_type: SHT_INIT_ARRAY,
+                    sh_flags: SHF_ALLOC | SHF_WRITE,
+                    align: 8,
+                    bytes: vec![0u8; default_ctors.len() * 8],
+                    relocs,
+                });
+            }
+
+            let mut prio_dtors: std::collections::BTreeMap<u16, Vec<String>> =
+                std::collections::BTreeMap::new();
+            let mut default_dtors: Vec<String> = Vec::new();
+            for d in &self.dtors {
+                match d.priority {
+                    Some(p) => prio_dtors.entry(p).or_default().push(d.func_name.clone()),
+                    None => default_dtors.push(d.func_name.clone()),
+                }
+            }
+            for (prio, fns) in prio_dtors {
+                let relocs = fns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sym)| ExtraReloc {
+                        offset: (i as u64) * 8,
+                        r_type: abs64_r_type,
+                        target: ExtraRelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    })
+                    .collect();
+                effective_extra_sections.push(ExtraSection {
+                    name: format!(".fini_array.{prio:05}"),
+                    sh_type: SHT_FINI_ARRAY,
+                    sh_flags: SHF_ALLOC | SHF_WRITE,
+                    align: 8,
+                    bytes: vec![0u8; fns.len() * 8],
+                    relocs,
+                });
+            }
+            if !default_dtors.is_empty() {
+                let relocs = default_dtors
+                    .iter()
+                    .enumerate()
+                    .map(|(i, sym)| ExtraReloc {
+                        offset: (i as u64) * 8,
+                        r_type: abs64_r_type,
+                        target: ExtraRelocTarget::Symbol(sym.clone()),
+                        addend: 0,
+                    })
+                    .collect();
+                effective_extra_sections.push(ExtraSection {
+                    name: ".fini_array".to_string(),
+                    sh_type: SHT_FINI_ARRAY,
+                    sh_flags: SHF_ALLOC | SHF_WRITE,
+                    align: 8,
+                    bytes: vec![0u8; default_dtors.len() * 8],
+                    relocs,
+                });
+            }
+        }
+        effective_extra_sections.extend(self.extra_sections.iter().cloned());
+        let extra_sections = &effective_extra_sections;
+
+        let has_init_array = !has_prioritized_or_fini && !self.init_array_funcs.is_empty();
         let has_fatbin = self.embedded_fatbin.is_some();
         let has_fatbin_mod_id = self.embedded_fatbin.as_ref().is_some_and(|fb| fb.rdc);
         let num_funcs = self.funcs.len();
@@ -365,9 +490,9 @@ impl Elf64ObjectBuilder {
         let fatbin_seg_sec_idx = alloc_sec(has_fatbin);
 
         let extra_sec_base: u16 = sec_cursor;
-        sec_cursor += self.extra_sections.len() as u16;
-        let extras_with_relocs: Vec<usize> = (0..self.extra_sections.len())
-            .filter(|&i| !self.extra_sections[i].relocs.is_empty())
+        sec_cursor += extra_sections.len() as u16;
+        let extras_with_relocs: Vec<usize> = (0..extra_sections.len())
+            .filter(|&i| !extra_sections[i].relocs.is_empty())
             .collect();
 
         let gnustack_sec_idx: u16 = sec_cursor;
@@ -466,8 +591,8 @@ impl Elf64ObjectBuilder {
         }
 
         // Section symbols of the extra sections.
-        let mut extra_sec_sym_ids: Vec<u32> = Vec::with_capacity(self.extra_sections.len());
-        for k in 0..self.extra_sections.len() {
+        let mut extra_sec_sym_ids: Vec<u32> = Vec::with_capacity(extra_sections.len());
+        for k in 0..extra_sections.len() {
             push_elf64_sym(
                 &mut symtab_bytes,
                 0,
@@ -500,21 +625,28 @@ impl Elf64ObjectBuilder {
         }
 
         // `static` (`SymLinkage::Local`) defined functions (`STB_LOCAL | STT_FUNC`)
+        // Record `(sec_idx, offset, size, st_type, bind)` for every defined symbol so
+        // `__attribute__((alias("target")))` and `.symver` can target static OR global definitions!
         let mut defined_set = std::collections::HashSet::new();
+        let mut defined_sym_meta: std::collections::HashMap<String, (u16, u64, u64, u8, u8)> =
+            std::collections::HashMap::new();
         for (f_idx, f) in self.funcs.iter().enumerate() {
             if f.linkage == SymLinkage::Local {
+                let sec = func_sec_base + f_idx as u16;
+                let sz = f.code.len() as u64;
                 let name_off = strtab.intern(&f.name);
                 push_elf64_sym(
                     &mut symtab_bytes,
                     name_off,
                     sym_info(STB_LOCAL, STT_FUNC),
                     0,
-                    func_sec_base + f_idx as u16,
+                    sec,
                     0,
-                    f.code.len() as u64,
+                    sz,
                 );
                 sym_index_by_name.insert(f.name.clone(), next_sym_idx);
                 defined_set.insert(f.name.clone());
+                defined_sym_meta.insert(f.name.clone(), (sec, 0, sz, STT_FUNC, STB_LOCAL));
                 next_sym_idx += 1;
             }
         }
@@ -534,6 +666,10 @@ impl Elf64ObjectBuilder {
                 );
                 sym_index_by_name.insert(pg.g.name.clone(), next_sym_idx);
                 defined_set.insert(pg.g.name.clone());
+                defined_sym_meta.insert(
+                    pg.g.name.clone(),
+                    (pg.sec_idx, pg.offset, pg.g.size as u64, STT_OBJECT, STB_LOCAL),
+                );
                 next_sym_idx += 1;
             }
         }
@@ -615,18 +751,26 @@ impl Elf64ObjectBuilder {
                 SymLinkage::Weak => STB_WEAK,
                 SymLinkage::Local => unreachable!(),
             };
+            let vis = self
+                .sym_visibilities
+                .get(&f.name)
+                .copied()
+                .unwrap_or_default() as u8;
+            let sec = func_sec_base + f_idx as u16;
+            let sz = f.code.len() as u64;
             let name_off = strtab.intern(&f.name);
             push_elf64_sym(
                 &mut symtab_bytes,
                 name_off,
                 sym_info(bind, STT_FUNC),
+                vis,
+                sec,
                 0,
-                func_sec_base + f_idx as u16,
-                0,
-                f.code.len() as u64,
+                sz,
             );
             sym_index_by_name.insert(f.name.clone(), next_sym_idx);
             defined_set.insert(f.name.clone());
+            defined_sym_meta.insert(f.name.clone(), (sec, 0, sz, STT_FUNC, bind));
             next_sym_idx += 1;
         }
 
@@ -639,19 +783,112 @@ impl Elf64ObjectBuilder {
                 SymLinkage::Weak => STB_WEAK,
                 SymLinkage::Local => unreachable!(),
             };
+            let vis = self
+                .sym_visibilities
+                .get(&pg.g.name)
+                .copied()
+                .unwrap_or_default() as u8;
             let name_off = strtab.intern(&pg.g.name);
             push_elf64_sym(
                 &mut symtab_bytes,
                 name_off,
                 sym_info(bind, STT_OBJECT),
-                0,
+                vis,
                 pg.sec_idx,
                 pg.offset,
                 pg.g.size as u64,
             );
             sym_index_by_name.insert(pg.g.name.clone(), next_sym_idx);
             defined_set.insert(pg.g.name.clone());
+            defined_sym_meta.insert(
+                pg.g.name.clone(),
+                (pg.sec_idx, pg.offset, pg.g.size as u64, STT_OBJECT, bind),
+            );
             next_sym_idx += 1;
+        }
+
+        // Emit `__attribute__((alias("target")))` and defined `.symver` / `__attribute__((symver))`
+        // aliases transitively (e.g. `symver` -> `alias` -> `impl`), matching GNU `gcc` `.symtab`
+        // (`st_shndx`, `st_value`, `st_size`, `st_type`, `st_bind`, `st_other`) byte-for-byte!
+        let mut symver_undef_renames: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        if !self.symbol_aliases.is_empty() {
+            let alias_map: std::collections::HashMap<&str, &HirSymbolAlias> = self
+                .symbol_aliases
+                .iter()
+                .filter(|a| !a.is_symver)
+                .map(|a| (a.alias_name.as_str(), a))
+                .collect();
+
+            for al in &self.symbol_aliases {
+                let mut cur_target = al.target_name.as_str();
+                let mut inherited_weak = false;
+                let mut resolved_meta = None;
+                for _ in 0..16 {
+                    if let Some(&meta) = defined_sym_meta.get(cur_target) {
+                        resolved_meta = Some(meta);
+                        break;
+                    }
+                    if let Some(next_al) = alias_map.get(cur_target) {
+                        if next_al.linkage == Some(SymLinkage::Weak) {
+                            inherited_weak = true;
+                        }
+                        cur_target = next_al.target_name.as_str();
+                    } else {
+                        break;
+                    }
+                }
+
+                if let Some((sec_idx, offset, size, st_type, target_bind)) = resolved_meta {
+                    let emit_name = if al.is_symver && al.alias_name.contains("@@@") {
+                        al.alias_name.replacen("@@@", "@@", 1)
+                    } else {
+                        al.alias_name.clone()
+                    };
+                    if defined_set.contains(&emit_name) {
+                        continue;
+                    }
+                    let bind = match al.linkage {
+                        Some(SymLinkage::Weak) => STB_WEAK,
+                        Some(SymLinkage::Global) => STB_GLOBAL,
+                        Some(SymLinkage::Local) => STB_LOCAL,
+                        None if al.is_symver && (target_bind == STB_WEAK || inherited_weak) => {
+                            STB_WEAK
+                        }
+                        None => STB_GLOBAL,
+                    };
+                    let vis = if al.visibility != SymVisibility::Default {
+                        al.visibility as u8
+                    } else {
+                        self.sym_visibilities
+                            .get(&emit_name)
+                            .copied()
+                            .unwrap_or_default() as u8
+                    };
+                    let name_off = strtab.intern(&emit_name);
+                    push_elf64_sym(
+                        &mut symtab_bytes,
+                        name_off,
+                        sym_info(bind, st_type),
+                        vis,
+                        sec_idx,
+                        offset,
+                        size,
+                    );
+                    sym_index_by_name.insert(emit_name.clone(), next_sym_idx);
+                    defined_set.insert(emit_name.clone());
+                    defined_sym_meta
+                        .insert(emit_name, (sec_idx, offset, size, st_type, bind));
+                    next_sym_idx += 1;
+                } else if al.is_symver {
+                    let undef_ver = if al.alias_name.contains("@@@") {
+                        al.alias_name.replacen("@@@", "@", 1)
+                    } else {
+                        al.alias_name.clone()
+                    };
+                    symver_undef_renames.insert(al.target_name.clone(), undef_ver);
+                }
+            }
         }
 
         if let (Some(seg_sec), Some(fb)) = (fatbin_seg_sec_idx, &self.embedded_fatbin)
@@ -696,12 +933,14 @@ impl Elf64ObjectBuilder {
                 all_externs.push(s.clone());
             }
         }
-        for ctor in &self.init_array_funcs {
-            if !defined_set.contains(ctor) && seen_externs.insert(ctor.clone()) {
-                all_externs.push(ctor.clone());
+        if has_init_array {
+            for ctor in &self.init_array_funcs {
+                if !defined_set.contains(ctor) && seen_externs.insert(ctor.clone()) {
+                    all_externs.push(ctor.clone());
+                }
             }
         }
-        for sec in &self.extra_sections {
+        for sec in extra_sections {
             for r in &sec.relocs {
                 if let ExtraRelocTarget::Symbol(ref s) = r.target {
                     if !defined_set.contains(s) && seen_externs.insert(s.clone()) {
@@ -714,17 +953,26 @@ impl Elf64ObjectBuilder {
             if defined_set.contains(ext) || sym_index_by_name.contains_key(ext) {
                 continue;
             }
-            let name_off = strtab.intern(ext);
+            let symtab_label = symver_undef_renames
+                .get(ext)
+                .map(|s| s.as_str())
+                .unwrap_or(ext.as_str());
+            let name_off = strtab.intern(symtab_label);
             let bind = if self.weak_externs.contains(ext) {
                 STB_WEAK
             } else {
                 STB_GLOBAL
             };
+            let vis = self
+                .sym_visibilities
+                .get(ext)
+                .copied()
+                .unwrap_or_default() as u8;
             push_elf64_sym(
                 &mut symtab_bytes,
                 name_off,
                 sym_info(bind, STT_NOTYPE),
-                0,
+                vis,
                 SHN_UNDEF,
                 0,
                 0,
@@ -774,7 +1022,6 @@ impl Elf64ObjectBuilder {
         }
 
         // Optional `.rela.init_array`
-        let abs64_r_type = self.abs64_reloc_type();
         let mut init_array_rela_bytes = Vec::new();
         if has_init_array {
             init_array_rela_bytes.reserve(self.init_array_funcs.len() * 24);
@@ -803,7 +1050,7 @@ impl Elf64ObjectBuilder {
         // `.rela<extra>` payloads
         let mut extra_rela_payloads: Vec<Vec<u8>> = Vec::with_capacity(extras_with_relocs.len());
         for &k in &extras_with_relocs {
-            let sec = &self.extra_sections[k];
+            let sec = &extra_sections[k];
             let mut rbytes = Vec::with_capacity(sec.relocs.len() * 24);
             for r in &sec.relocs {
                 let sym_idx = match &r.target {
@@ -819,8 +1066,7 @@ impl Elf64ObjectBuilder {
                         1 + f_idx as u32
                     }
                     ExtraRelocTarget::Section(name) => {
-                        let e_idx = self
-                            .extra_sections
+                        let e_idx = extra_sections
                             .iter()
                             .position(|e| &e.name == name)
                             .expect("extra-section relocation against an unknown section");
@@ -887,14 +1133,13 @@ impl Elf64ObjectBuilder {
         } else {
             0
         };
-        let sh_name_extras: Vec<u32> = self
-            .extra_sections
+        let sh_name_extras: Vec<u32> = extra_sections
             .iter()
             .map(|sec| shstrtab.intern(&sec.name))
             .collect();
         let sh_name_extra_relas: Vec<u32> = extras_with_relocs
             .iter()
-            .map(|&k| shstrtab.intern(&format!(".rela{}", self.extra_sections[k].name)))
+            .map(|&k| shstrtab.intern(&format!(".rela{}", extra_sections[k].name)))
             .collect();
         let sh_name_shstrtab = shstrtab.intern(".shstrtab");
 
@@ -973,8 +1218,8 @@ impl Elf64ObjectBuilder {
             0
         };
 
-        let mut extra_offsets: Vec<u64> = Vec::with_capacity(self.extra_sections.len());
-        for sec in &self.extra_sections {
+        let mut extra_offsets: Vec<u64> = Vec::with_capacity(extra_sections.len());
+        for sec in extra_sections {
             align_vec(&mut out, sec.align.max(1) as usize);
             extra_offsets.push(out.len() as u64);
             out.extend_from_slice(&sec.bytes);
@@ -1196,8 +1441,13 @@ impl Elf64ObjectBuilder {
             );
         }
 
-        // Extra sections (`.gcc_except_table`, `.eh_frame`)
-        for (k, sec) in self.extra_sections.iter().enumerate() {
+        // Extra sections (`.init_array*`, `.fini_array*`, `.gcc_except_table`, `.eh_frame`)
+        for (k, sec) in extra_sections.iter().enumerate() {
+            let entsize = if matches!(sec.sh_type, SHT_INIT_ARRAY | SHT_FINI_ARRAY) {
+                8
+            } else {
+                0
+            };
             push_elf64_shdr(
                 &mut out,
                 sh_name_extras[k],
@@ -1209,7 +1459,7 @@ impl Elf64ObjectBuilder {
                 0,
                 0,
                 sec.align.max(1),
-                0,
+                entsize,
             );
         }
 

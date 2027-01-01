@@ -37,7 +37,10 @@ use crate::hir::{
 use crate::itanium_mangle::{mangle_global_var, AbiLinkage, NameSegment};
 use crate::lexer::{lex_source, TokTable};
 
-use self::ast::{CxxConstantVarAst, CxxExpr, CxxParsedUnit, UnaryOp};
+use self::ast::{
+    BinOp, CxxConstantVarAst, CxxExpr, CxxFuncAst, CxxGlobalVarAst, CxxParsedUnit, CxxQualName,
+    CxxStmt, CxxTypeExpr, FuncSpecialKind, UnaryOp,
+};
 use self::cursor::{cxx_token_dialect, has_cxx17_tokens, join_ns_name, lex_cxx_source, TokCursor};
 use self::parser_decl::CxxParser;
 use self::types::{CxxCompiler, CxxType, FuncInstanceId, TemplateSubstEnv};
@@ -182,6 +185,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     // Phase 2: Parse all C++17 / CUDA C++17 translation units into `CxxParsedUnit`.
     let mut all_global_consts = Vec::new();
+    let mut all_global_vars: Vec<CxxGlobalVarAst> = Vec::new();
+    let mut all_fn_ctor_dtor_attrs = Vec::new();
     let mut all_constant_vars: Vec<CxxConstantVarAst> = Vec::new();
     let mut all_enums = Vec::new();
     let mut all_static_asserts = Vec::new();
@@ -232,6 +237,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         }
         all_enums.extend(unit.enums);
         all_global_consts.extend(unit.global_consts);
+        all_global_vars.extend(unit.global_vars);
+        all_fn_ctor_dtor_attrs.extend(unit.fn_ctor_dtor_attrs);
         all_constant_vars.extend(unit.constant_vars);
         all_static_asserts.extend(unit.static_asserts);
         all_explicit_insts.extend(unit.explicit_insts);
@@ -299,6 +306,66 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     for cvar in &all_constant_vars {
         register_cxx_constant_var(&mut compiler, cvar, &empty_env)?;
+    }
+
+    let mut pending_dyn_init_stmts: Vec<(Vec<String>, CxxStmt)> = Vec::new();
+    let mut anon_str_counter = 0u32;
+    for gvar in &all_global_vars {
+        register_cxx_global_var(
+            &mut compiler,
+            gvar,
+            &empty_env,
+            &mut anon_str_counter,
+            &mut pending_dyn_init_stmts,
+        )?;
+    }
+    if !pending_dyn_init_stmts.is_empty() {
+        for (k, (ns_path, init_stmt)) in pending_dyn_init_stmts.into_iter().enumerate() {
+            let init_fn_name = format!("__cxx_global_var_init_{k}");
+            let idx = compiler.func_asts.len();
+            compiler
+                .func_by_short_name
+                .entry(init_fn_name.clone())
+                .or_default()
+                .push(idx);
+            compiler.func_asts.push(CxxFuncAst {
+                tu_idx: 0,
+                ns_path: ns_path.clone(),
+                enclosing_class: None,
+                tparams: Vec::new(),
+                requires_clause: None,
+                linkage: crate::itanium_mangle::AbiLinkage::ExternC,
+                is_static: true,
+                is_constexpr: false,
+                is_const_method: false,
+                ref_qual: crate::itanium_mangle::FnRefQual::None,
+                is_c_variadic: false,
+                is_inline: false,
+                in_class: false,
+                is_explicit: false,
+                is_virtual: false,
+                is_pure_virtual: false,
+                is_override: false,
+                is_final: false,
+                is_deleted: false,
+                is_defaulted: false,
+                is_noexcept: true,
+                noexcept_expr: None,
+                exec_space: crate::hir::ExecSpace::Host,
+                has_explicit_exec_space: false,
+                launch_bounds: None,
+                name: init_fn_name.clone(),
+                special: FuncSpecialKind::Normal,
+                ret_ty: CxxTypeExpr::Builtin(crate::itanium_mangle::BuiltinType::Void),
+                params: Vec::new(),
+                body: Some(vec![init_stmt]),
+            });
+            let _ = compiler.get_or_queue_func_instance(idx, None, &[])?;
+            compiler.ctors.push(crate::hir::HirInitFiniEntry {
+                func_name: init_fn_name,
+                priority: None,
+            });
+        }
     }
 
     for (ns, sa_cond, sa_msg) in &all_static_asserts {
@@ -401,6 +468,53 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         .extern_funcs
         .retain(|ef| !defined_syms.contains(&ef.name));
 
+    let defined_global_syms: HashSet<String> = compiler
+        .globals
+        .iter()
+        .filter(|g| g.section != crate::hir::GlobalSectionKind::Extern)
+        .map(|g| g.name.clone())
+        .collect();
+    let mut seen_ext_g = HashSet::new();
+    compiler.globals.retain(|g| {
+        if g.section == crate::hir::GlobalSectionKind::Extern {
+            !defined_global_syms.contains(&g.name) && seen_ext_g.insert(g.name.clone())
+        } else {
+            true
+        }
+    });
+
+    // Resolve `__attribute__((constructor[(prio)]))` / `__attribute__((destructor[(prio)]))`
+    // on concrete C++ free functions to their lowered ELF symbol names.
+    for (ns_path, short_name, ctors, dtors) in all_fn_ctor_dtor_attrs {
+        if let Some(inst) = compiler.func_instances.iter().find(|fi| {
+            let ast = &compiler.func_asts[fi.ast_idx];
+            ast.enclosing_class.is_none()
+                && ast.ns_path == ns_path
+                && ast.name == short_name
+                && defined_syms.contains(&fi.mangled_name)
+        }) {
+            let sym = inst.mangled_name.clone();
+            for prio in ctors {
+                let entry = crate::hir::HirInitFiniEntry {
+                    func_name: sym.clone(),
+                    priority: prio,
+                };
+                if !compiler.ctors.contains(&entry) {
+                    compiler.ctors.push(entry);
+                }
+            }
+            for prio in dtors {
+                let entry = crate::hir::HirInitFiniEntry {
+                    func_name: sym.clone(),
+                    priority: prio,
+                };
+                if !compiler.dtors.contains(&entry) {
+                    compiler.dtors.push(entry);
+                }
+            }
+        }
+    }
+
     // Phase 5: Propagate GPU device reachability & topologically order `HirModule::funcs`!
     propagate_device_exec_space(&mut compiler.lowered_funcs);
     let ordered_funcs = topo_sort_hir_funcs(compiler.lowered_funcs);
@@ -421,6 +535,11 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         has_cuda_launches: compiler.has_cuda_launches,
         monomorph_stats,
         unwind_tables: true,
+        symbol_aliases: Vec::new(),
+        sym_visibilities: HashMap::new(),
+        weak_externs: std::collections::HashSet::new(),
+        ctors: compiler.ctors,
+        dtors: compiler.dtors,
     })
 }
 
@@ -537,6 +656,370 @@ fn register_cxx_constant_var<B: ComputeBackend + Clone>(
     });
     compiler.constant_var_cxx_tys.push(var_cxx_ty);
     compiler.constant_var_by_fq.insert(fq, idx);
+    Ok(())
+}
+
+fn mangle_cxx_namespace_var_symbol(ns: &[String], name: &str) -> String {
+    if ns.is_empty() {
+        return name.to_string();
+    }
+    let mut s = String::from("_ZN");
+    for seg in ns {
+        s.push_str(&format!("{}{}", seg.len(), seg));
+    }
+    s.push_str(&format!("{}{}E", name.len(), name));
+    s
+}
+
+fn extract_cxx_string_lit(mut expr: &CxxExpr) -> Option<&str> {
+    loop {
+        match expr {
+            CxxExpr::StringLit(s) => return Some(s.as_str()),
+            CxxExpr::InitList(items) if items.len() == 1 => expr = &items[0],
+            CxxExpr::Cast { expr: inner, .. } => expr = inner,
+            _ => return None,
+        }
+    }
+}
+
+fn emit_anon_cxx_rodata_cstr<B: ComputeBackend + Clone>(
+    compiler: &mut CxxCompiler<B>,
+    s: &str,
+    anon_str_counter: &mut u32,
+) -> String {
+    let id = *anon_str_counter;
+    *anon_str_counter += 1;
+    let sym = format!(".Lcxx.str.{id}");
+    let mut raw = crate::expr_ansv::string_literal_bytes(s);
+    raw.push(0);
+    let len = raw.len() as u32;
+    let arr_ty = compiler.types.intern_array(HirTypeTable::I8, len);
+    compiler.globals.push(crate::hir::HirGlobalVar {
+        name: sym.clone(),
+        ty: arr_ty,
+        linkage: SymLinkage::Local,
+        section: crate::hir::GlobalSectionKind::Rodata,
+        size: len,
+        align: 1,
+        init_bytes: raw,
+        relocs: Vec::new(),
+    });
+    sym
+}
+
+fn register_cxx_global_var<B: ComputeBackend + Clone>(
+    compiler: &mut CxxCompiler<B>,
+    gvar: &CxxGlobalVarAst,
+    env: &TemplateSubstEnv,
+    anon_str_counter: &mut u32,
+    pending_dyn_init_stmts: &mut Vec<(Vec<String>, CxxStmt)>,
+) -> Result<(), String> {
+    let mut cxx_ty = compiler.resolve_type_expr(&gvar.ty, &gvar.ns_path, None, env)?;
+    let is_top_const = cxx_ty.is_const_qualified();
+
+    // Deduce unsized outer array bound `T arr[] = ...` (preserving `Const` on element/array).
+    if let CxxType::Array(elem_box, 0) = cxx_ty.unqualified().clone() {
+        let deduced_len = match &gvar.init {
+            Some(init_e) => {
+                if let Some(s) = extract_cxx_string_lit(init_e)
+                    && matches!(
+                        elem_box.unqualified(),
+                        CxxType::Builtin(
+                            crate::itanium_mangle::BuiltinType::Char
+                                | crate::itanium_mangle::BuiltinType::SChar
+                                | crate::itanium_mangle::BuiltinType::UChar
+                        )
+                    )
+                {
+                    (crate::expr_ansv::string_literal_bytes(s).len() + 1) as u32
+                } else if let CxxExpr::InitList(items) = init_e {
+                    items.len().max(1) as u32
+                } else {
+                    1
+                }
+            }
+            None if gvar.is_extern => 1,
+            None => {
+                return Err(format!(
+                    "definition of unsized array `{}` requires an initializer",
+                    gvar.name
+                ))
+            }
+        };
+        let sized = CxxType::Array(elem_box, deduced_len);
+        cxx_ty = if is_top_const {
+            sized.with_const()
+        } else {
+            sized
+        };
+    }
+
+    let fq = join_ns_name(&gvar.ns_path, &gvar.name);
+    let sym_name = match gvar.linkage {
+        crate::itanium_mangle::AbiLinkage::ExternC => gvar.name.clone(),
+        crate::itanium_mangle::AbiLinkage::CxxItanium => {
+            mangle_cxx_namespace_var_symbol(&gvar.ns_path, &gvar.name)
+        }
+    };
+
+    // Per ISO C++ `[expr.const]/3`, a `const`-qualified integral/enumeration variable initialized
+    // by a constant expression is usable in constant expressions too!
+    if is_top_const
+        && let Some(ref init_e) = gvar.init
+        && let Some(ik) = cxx_ty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64)
+    {
+        let scalar_e = match init_e {
+            CxxExpr::InitList(items) if items.len() == 1 => &items[0],
+            other => other,
+        };
+        if let Ok(mut cv) =
+            compiler.eval_cxx_constexpr(scalar_e, &gvar.ns_path, None, env, &HashMap::new())
+            && let Ok(casted) = cv.cast_to_int(ik)
+        {
+            cv = casted;
+            compiler.const_env.insert_const(fq.clone(), cv);
+        }
+    }
+
+    let hir_ty = cxx_ty.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
+    let size = compiler.types.size_of(hir_ty).max(1);
+    let align = compiler.types.align_of(hir_ty).max(1);
+
+    if let Some(&existing_idx) = compiler.cxx_global_var_by_fq.get(&fq) {
+        if gvar.is_extern && gvar.init.is_none() {
+            return Ok(());
+        }
+        compiler.cxx_global_vars[existing_idx as usize] =
+            (sym_name.clone(), cxx_ty.clone(), hir_ty);
+    } else {
+        let gidx = compiler.cxx_global_vars.len() as u32;
+        compiler
+            .cxx_global_vars
+            .push((sym_name.clone(), cxx_ty.clone(), hir_ty));
+        compiler.cxx_global_var_by_fq.insert(fq.clone(), gidx);
+    }
+
+    if gvar.is_extern && gvar.init.is_none() {
+        compiler.globals.push(crate::hir::HirGlobalVar {
+            name: sym_name,
+            ty: hir_ty,
+            linkage: SymLinkage::Global,
+            section: crate::hir::GlobalSectionKind::Extern,
+            size: 0,
+            align,
+            init_bytes: Vec::new(),
+            relocs: Vec::new(),
+        });
+        return Ok(());
+    }
+
+    let linkage = if gvar.is_static || (!gvar.is_extern && !gvar.is_inline && is_top_const) {
+        SymLinkage::Local
+    } else if gvar.is_inline {
+        SymLinkage::Weak
+    } else {
+        SymLinkage::Global
+    };
+
+    let Some(ref init_e) = gvar.init else {
+        compiler.globals.push(crate::hir::HirGlobalVar {
+            name: sym_name,
+            ty: hir_ty,
+            linkage,
+            section: crate::hir::GlobalSectionKind::Bss,
+            size,
+            align,
+            init_bytes: Vec::new(),
+            relocs: Vec::new(),
+        });
+        return Ok(());
+    };
+
+    // Case 1: Pointer initialized from a string literal (`char const* info_compiler = "INFO:...";`)
+    if matches!(cxx_ty.unqualified(), CxxType::Ptr(_))
+        && let Some(s) = extract_cxx_string_lit(init_e)
+    {
+        let str_sym = emit_anon_cxx_rodata_cstr(compiler, s, anon_str_counter);
+        compiler.globals.push(crate::hir::HirGlobalVar {
+            name: sym_name,
+            ty: hir_ty,
+            linkage,
+            section: crate::hir::GlobalSectionKind::Data,
+            size: 8,
+            align: 8,
+            init_bytes: vec![0u8; 8],
+            relocs: vec![crate::hir::DataReloc {
+                offset: 0,
+                symbol: str_sym,
+                addend: 0,
+            }],
+        });
+        return Ok(());
+    }
+
+    // Case 2: Character array initialized from a string literal (`const char s[] = "hello";`)
+    if let CxxType::Array(elem_box, _) = cxx_ty.unqualified()
+        && matches!(
+            elem_box.unqualified(),
+            CxxType::Builtin(
+                crate::itanium_mangle::BuiltinType::Char
+                    | crate::itanium_mangle::BuiltinType::SChar
+                    | crate::itanium_mangle::BuiltinType::UChar
+            )
+        )
+        && let Some(s) = extract_cxx_string_lit(init_e)
+    {
+        let raw = crate::expr_ansv::string_literal_bytes(s);
+        let mut bytes = vec![0u8; size as usize];
+        let copy_n = raw.len().min(bytes.len());
+        bytes[..copy_n].copy_from_slice(&raw[..copy_n]);
+        let section = if is_top_const {
+            crate::hir::GlobalSectionKind::Rodata
+        } else {
+            crate::hir::GlobalSectionKind::Data
+        };
+        compiler.globals.push(crate::hir::HirGlobalVar {
+            name: sym_name,
+            ty: hir_ty,
+            linkage,
+            section,
+            size,
+            align,
+            init_bytes: bytes,
+            relocs: Vec::new(),
+        });
+        return Ok(());
+    }
+
+    // Case 3: Array initialized from `{ item0, item1, ... }` (e.g. `CMakeCXXCompilerABI.cpp`
+    // `char const info_sizeof_dptr[] = { 'I', 'N', ..., ('0' + (sizeof(void*) % 10)), ']', '\0' };`)
+    if let (CxxType::Array(elem_box, _), CxxExpr::InitList(items)) = (cxx_ty.unqualified(), init_e) {
+        let elem_hir =
+            elem_box.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
+        let elem_sz = compiler.types.size_of(elem_hir).max(1) as usize;
+        let mut bytes = vec![0u8; size as usize];
+        let mut relocs = Vec::new();
+        let mut all_const = true;
+        for (idx, item) in items.iter().enumerate() {
+            let off = idx * elem_sz;
+            if off + elem_sz > bytes.len() {
+                break;
+            }
+            if matches!(elem_box.unqualified(), CxxType::Ptr(_))
+                && let Some(s) = extract_cxx_string_lit(item)
+            {
+                let str_sym = emit_anon_cxx_rodata_cstr(compiler, s, anon_str_counter);
+                relocs.push(crate::hir::DataReloc {
+                    offset: off as u64,
+                    symbol: str_sym,
+                    addend: 0,
+                });
+            } else if write_const_elem_bytes(
+                compiler,
+                item,
+                &gvar.ns_path,
+                env,
+                elem_hir,
+                &mut bytes[off..off + elem_sz],
+            )
+            .is_err()
+            {
+                all_const = false;
+                break;
+            }
+        }
+        if all_const {
+            let section = if is_top_const && relocs.is_empty() {
+                crate::hir::GlobalSectionKind::Rodata
+            } else {
+                crate::hir::GlobalSectionKind::Data
+            };
+            compiler.globals.push(crate::hir::HirGlobalVar {
+                name: sym_name,
+                ty: hir_ty,
+                linkage,
+                section,
+                size,
+                align,
+                init_bytes: bytes,
+                relocs,
+            });
+            return Ok(());
+        }
+    }
+
+    // Case 4: Scalar constant expression (`int g = 42;`, `const char* p = nullptr;`, `int g{};`)
+    if !matches!(cxx_ty.unqualified(), CxxType::Array(..) | CxxType::Class(_)) {
+        let mut bytes = vec![0u8; size as usize];
+        let scalar_res = match init_e {
+            CxxExpr::InitList(items) if items.is_empty() => Ok(()),
+            CxxExpr::InitList(items) if items.len() == 1 => write_const_elem_bytes(
+                compiler,
+                &items[0],
+                &gvar.ns_path,
+                env,
+                hir_ty,
+                &mut bytes,
+            ),
+            other if matches!(other, CxxExpr::Nullptr) => Ok(()),
+            other => write_const_elem_bytes(
+                compiler,
+                other,
+                &gvar.ns_path,
+                env,
+                hir_ty,
+                &mut bytes,
+            ),
+        };
+        if scalar_res.is_ok() {
+            let all_zero = bytes.iter().all(|&b| b == 0);
+            let section = if all_zero && !is_top_const {
+                crate::hir::GlobalSectionKind::Bss
+            } else if is_top_const {
+                crate::hir::GlobalSectionKind::Rodata
+            } else {
+                crate::hir::GlobalSectionKind::Data
+            };
+            compiler.globals.push(crate::hir::HirGlobalVar {
+                name: sym_name,
+                ty: hir_ty,
+                linkage,
+                section,
+                size,
+                align,
+                init_bytes: if section == crate::hir::GlobalSectionKind::Bss {
+                    Vec::new()
+                } else {
+                    bytes
+                },
+                relocs: Vec::new(),
+            });
+            return Ok(());
+        }
+    }
+
+    // Case 5: Dynamic C++ initializer (`int g = runtime_fn();`) — emit `.bss` storage and run
+    // assignment inside a synthesized `.init_array` constructor before `main()`!
+    compiler.globals.push(crate::hir::HirGlobalVar {
+        name: sym_name,
+        ty: hir_ty,
+        linkage,
+        section: crate::hir::GlobalSectionKind::Bss,
+        size,
+        align,
+        init_bytes: Vec::new(),
+        relocs: Vec::new(),
+    });
+    let rhs_expr = match init_e {
+        CxxExpr::InitList(items) if items.len() == 1 => items[0].clone(),
+        other => other.clone(),
+    };
+    let assign_stmt = CxxStmt::Expr(CxxExpr::Binary {
+        op: BinOp::Assign,
+        lhs: Box::new(CxxExpr::Name(CxxQualName::simple(gvar.name.clone()))),
+        rhs: Box::new(rhs_expr),
+    });
+    pending_dyn_init_stmts.push((gvar.ns_path.clone(), assign_stmt));
     Ok(())
 }
 

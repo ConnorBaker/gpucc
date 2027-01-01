@@ -469,6 +469,32 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         "__builtin_is_constant_evaluated" => {
                             return Ok(ConstExpr::Lit(ConstVal::Bool(true)));
                         }
+                        "__builtin_assume_aligned" => {
+                            let expanded_args = self.expand_call_args(args, env)?;
+                            if expanded_args.len() != 2 && expanded_args.len() != 3 {
+                                return Err(
+                                    "`__builtin_assume_aligned` expects 2 or 3 arguments"
+                                        .to_string(),
+                                );
+                            }
+                            let _ = self.lower_to_const_expr(&expanded_args[1], ns, cur_class, env)?;
+                            if expanded_args.len() == 3 {
+                                let _ = self.lower_to_const_expr(
+                                    &expanded_args[2],
+                                    ns,
+                                    cur_class,
+                                    env,
+                                )?;
+                            }
+                            return self.lower_to_const_expr(&expanded_args[0], ns, cur_class, env);
+                        }
+                        "__builtin_assume" => {
+                            let expanded_args = self.expand_call_args(args, env)?;
+                            if expanded_args.len() != 1 {
+                                return Err("`__builtin_assume` expects 1 argument".to_string());
+                            }
+                            return Ok(ConstExpr::Lit(ConstVal::Void));
+                        }
                         "__builtin_is_corresponding_member"
                         | "__builtin_is_pointer_interconvertible_with_class" => {
                             return Ok(ConstExpr::Lit(ConstVal::Bool(false)));

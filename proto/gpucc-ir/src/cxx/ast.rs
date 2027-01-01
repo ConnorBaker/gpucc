@@ -754,8 +754,21 @@ pub(super) struct CxxEnumAst {
     pub(super) ns_path: Vec<String>,
     pub(super) name: String,
     pub(super) is_scoped: bool,
+    pub(super) is_packed: bool,
     pub(super) underlying_ty: Option<CxxTypeExpr>,
     pub(super) enumerators: Vec<(String, Option<CxxExpr>)>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CxxGlobalVarAst {
+    pub(super) ns_path: Vec<String>,
+    pub(super) name: String,
+    pub(super) ty: CxxTypeExpr,
+    pub(super) linkage: AbiLinkage,
+    pub(super) is_static: bool,
+    pub(super) is_extern: bool,
+    pub(super) is_inline: bool,
+    pub(super) init: Option<CxxExpr>,
 }
 
 #[derive(Clone, Debug)]
@@ -829,6 +842,8 @@ pub(super) struct ExplicitFuncInstAst {
 #[derive(Default)]
 pub(super) struct CxxParsedUnit {
     pub(super) global_consts: Vec<(Vec<String>, String, CxxTypeExpr, CxxExpr)>,
+    pub(super) global_vars: Vec<CxxGlobalVarAst>,
+    pub(super) fn_ctor_dtor_attrs: Vec<(Vec<String>, String, Vec<Option<u16>>, Vec<Option<u16>>)>,
     pub(super) var_templates: Vec<CxxVarTemplateAst>,
     pub(super) concepts: Vec<CxxConceptAst>,
     pub(super) constant_vars: Vec<CxxConstantVarAst>,

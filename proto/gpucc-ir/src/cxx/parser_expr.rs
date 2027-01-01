@@ -1425,8 +1425,12 @@ impl CxxParser {
                 return Ok(CxxExpr::CharLit(ch));
             }
             Some(TokKind::StringLit) => {
-                let s = decode_str_lit(cur.peek_text());
+                let mut s = decode_str_lit(cur.peek_text());
                 cur.advance();
+                while cur.peek_kind() == Some(TokKind::StringLit) {
+                    s.push_str(&decode_str_lit(cur.peek_text()));
+                    cur.advance();
+                }
                 return Ok(CxxExpr::StringLit(s));
             }
             _ => {}

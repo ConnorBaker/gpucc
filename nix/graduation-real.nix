@@ -50,6 +50,10 @@ let
       bzip2 = pkgs.bzip2.override { stdenv = targetStdenv; };
       xz = pkgs.xz.override { stdenv = targetStdenv; };
       zstd = pkgs.zstd.override { stdenv = targetStdenv; };
+      zstd-c = pkgs.zstd.override {
+        stdenv = targetStdenv;
+        buildContrib = false;
+      };
       numactl = pkgs.numactl.override { stdenv = targetStdenv; };
     }
     // lib.optionalAttrs hasLinuxRdma {
@@ -148,6 +152,7 @@ EOF
       "bzip2"
       "xz"
       "zstd"
+      "zstd-c"
       "numactl"
     ]
     ++ lib.optionals hasLinuxRdma [

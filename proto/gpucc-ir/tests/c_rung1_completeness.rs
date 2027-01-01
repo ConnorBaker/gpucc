@@ -684,11 +684,18 @@ fn rung1_layout_markers_keep_exact_layout_or_are_rejected() {
              }\n",
             arch,
         );
-        // A packed member that would sit at an unaligned offset needs unaligned loads/stores.
-        must_reject(
-            "packed struct with misaligned int",
+        // Unaligned packed scalar members compile natively on host AArch64 and x86-64,
+        // while remaining rejected inside GPU device kernels.
+        must_compile(
+            "packed struct with misaligned int on host",
             "struct Pkt { __gpucc_struct_packed__; char a; int b; };\n\
-             int f(struct Pkt *p) { return p->b; }\n",
+             int f(struct Pkt *p) { return p->b + (int)sizeof(struct Pkt); }\n",
+            arch,
+        );
+        must_reject(
+            "packed struct with misaligned int in GPU kernel",
+            "struct Pkt { __gpucc_struct_packed__; char a; int b; };\n\
+             __global__ void k(struct Pkt *p, int *out) { *out = p->b; }\n",
             arch,
             "packed",
         );

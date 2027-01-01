@@ -445,6 +445,66 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             continue;
         }
 
+        // C99 / C11 / C23 / C++ encoding-prefixed string & character literals:
+        // `L"..."`, `u"..."`, `U"..."`, `u8"..."`, `L'...'`, `u'...'`, `U'...'`, `u8'...'`,
+        // plus prefixed raw strings `LR"(...)"`, `uR"(...)"`, `UR"(...)"`, `u8R"(...)"`.
+        let enc_prefix_len = if matches!(b, b'L' | b'u' | b'U')
+            && matches!(next, Some(b'"') | Some(b'\''))
+        {
+            Some(1usize)
+        } else if b == b'u'
+            && next == Some(b'8')
+            && matches!(next2, Some(b'"') | Some(b'\''))
+        {
+            Some(2usize)
+        } else if matches!(b, b'L' | b'u' | b'U')
+            && next == Some(b'R')
+            && next2 == Some(b'"')
+            && bytes.get(i + 3) == Some(&b'(')
+        {
+            Some(1usize)
+        } else if b == b'u'
+            && next == Some(b'8')
+            && next2 == Some(b'R')
+            && bytes.get(i + 3) == Some(&b'"')
+            && bytes.get(i + 4) == Some(&b'(')
+        {
+            Some(2usize)
+        } else {
+            None
+        };
+        if let Some(plen) = enc_prefix_len {
+            let start = i;
+            let quote_b = bytes[i + plen];
+            i += plen + 1;
+            while i < n && states[i] != LexState::NormalCode {
+                i += 1;
+            }
+            if quote_b == b'\'' {
+                table.push(TokKind::CharLit, start, i - start, TOK_FLAG_LITERAL);
+            } else if quote_b == b'R' {
+                table.push(
+                    TokKind::StringLit,
+                    start,
+                    i - start,
+                    TOK_FLAG_LITERAL | TOK_FLAG_RAW_STRING,
+                );
+            } else {
+                if let Some(last) = table.kinds.len().checked_sub(1) {
+                    let prev_start = table.offsets[last] as usize;
+                    if table.kinds[last] == TokKind::StringLit
+                        && table.flags[last] & TOK_FLAG_RAW_STRING == 0
+                        && i - prev_start <= u16::MAX as usize
+                    {
+                        table.lengths[last] = (i - prev_start) as u16;
+                        continue;
+                    }
+                }
+                table.push(TokKind::StringLit, start, i - start, TOK_FLAG_LITERAL);
+            }
+            continue;
+        }
+
         // Identifiers & keywords
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -698,5 +758,47 @@ fn classify_ident_or_keyword(word: &str) -> (TokKind, u16) {
         "__constant__" => (TokKind::KwConstant, TOK_FLAG_KEYWORD | TOK_FLAG_CUDA_QUAL),
         "asm" | "__asm" | "__asm__" => (TokKind::KwAsm, TOK_FLAG_KEYWORD),
         _ => (TokKind::Ident, 0),
+    }
+}
+
+/// In C / CUDA C-subset mode (`hir.rs`), `template`, `typename`, and `class` are only keywords
+/// inside a top-level `template < ... >` header; everywhere else (e.g. `char *template;`) they
+/// are ordinary C identifiers.
+pub(crate) fn demote_non_template_cxx_keywords(
+    tokens: &mut TokTable,
+    dyck: &crate::dyck::DyckTree,
+) {
+    let n = tokens.len();
+    let mut in_tmpl_params = false;
+    let mut angle_depth = 0i32;
+    let mut i = 0usize;
+    while i < n {
+        let tk = tokens.kinds[i];
+        if !in_tmpl_params {
+            if dyck.depth[i] == 0
+                && tk == TokKind::KwTemplate
+                && i + 1 < n
+                && tokens.kinds[i + 1] == TokKind::Lt
+            {
+                in_tmpl_params = true;
+                angle_depth = 0;
+                i += 1;
+                continue;
+            }
+            if matches!(tk, TokKind::KwTemplate | TokKind::KwTypename | TokKind::KwClass) {
+                tokens.kinds[i] = TokKind::Ident;
+                tokens.flags[i] &= !TOK_FLAG_KEYWORD;
+            }
+        } else if dyck.depth[i] == 0 {
+            if tk == TokKind::Lt {
+                angle_depth += 1;
+            } else if tk == TokKind::Gt {
+                angle_depth -= 1;
+                if angle_depth <= 0 {
+                    in_tmpl_params = false;
+                }
+            }
+        }
+        i += 1;
     }
 }

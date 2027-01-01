@@ -412,6 +412,230 @@ pub fn is_gnu_attribute_at(
     None
 }
 
+/// Declaration-level GNU attributes extracted from `__attribute__((...))` blocks.
+#[derive(Clone, Debug, Default)]
+pub struct ParsedGnuDeclAttrs {
+    pub is_weak: bool,
+    pub is_gnu_inline: bool,
+    pub is_packed: bool,
+    pub aligned: Option<u32>,
+    pub alias_target: Option<String>,
+    pub symvers: Vec<String>,
+    pub symver_pairs: Vec<(String, String)>,
+    pub visibility: Option<crate::hir::SymVisibility>,
+    pub ctors: Vec<Option<u16>>,
+    pub dtors: Vec<Option<u16>>,
+}
+
+fn strip_gnu_attr_underscores(s: &str) -> &str {
+    if s.len() > 4 && s.starts_with("__") && s.ends_with("__") {
+        &s[2..s.len() - 2]
+    } else {
+        s
+    }
+}
+
+fn parse_attr_string_arg(
+    src: &str,
+    tokens: &TokTable,
+    start: usize,
+    end: usize,
+) -> Result<String, String> {
+    if start >= end {
+        return Err("expected string literal argument in GNU attribute".to_string());
+    }
+    let mut out = String::new();
+    for k in start..end {
+        if tokens.kinds[k] != TokKind::StringLit {
+            return Err(format!(
+                "expected string literal in GNU attribute, found `{}`",
+                tokens.text(src, k)
+            ));
+        }
+        out.push_str(&crate::expr_ansv::decode_string_literal(tokens.text(src, k)));
+    }
+    Ok(out)
+}
+
+/// Parse one `__attribute__((...))` block starting at `attr_idx` (`__attribute__` / `__attribute`)
+/// and merge symbol/module attributes into `out`.
+pub fn parse_gnu_decl_attr_at(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    attr_idx: usize,
+    out: &mut ParsedGnuDeclAttrs,
+) -> Result<usize, String> {
+    let lp_outer = attr_idx + 1;
+    let rp_outer = dyck.match_idx[lp_outer] as usize;
+    let (mut s, mut e) = (lp_outer + 1, rp_outer);
+    while s + 1 < e
+        && tokens.kinds[s] == TokKind::LParen
+        && dyck.match_idx[s] as usize == e - 1
+    {
+        s += 1;
+        e -= 1;
+    }
+
+    let mut k = s;
+    while k < e {
+        if tokens.kinds[k] == TokKind::Comma {
+            k += 1;
+            continue;
+        }
+        // Accept both identifiers AND keywords (`const`, `default`, ...) as attribute names.
+        let raw_name = tokens.text(src, k);
+        let canon = strip_gnu_attr_underscores(raw_name);
+        let mut next_k = k + 1;
+        let args_range = if next_k < e && tokens.kinds[next_k] == TokKind::LParen {
+            let arg_rp = dyck.match_idx[next_k] as usize;
+            let r = (next_k + 1, arg_rp);
+            next_k = arg_rp + 1;
+            Some(r)
+        } else {
+            None
+        };
+
+        match canon {
+            "weak" => out.is_weak = true,
+            "gnu_inline" => out.is_gnu_inline = true,
+            "packed" => out.is_packed = true,
+            "aligned" => {
+                let al: u64 = if let Some((mut as_s, mut as_e)) = args_range {
+                    while as_s + 1 < as_e
+                        && tokens.kinds[as_s] == TokKind::LParen
+                        && dyck.match_idx[as_s] as usize == as_e - 1
+                    {
+                        as_s += 1;
+                        as_e -= 1;
+                    }
+                    if as_s == as_e {
+                        16
+                    } else if as_s + 1 == as_e && tokens.kinds[as_s] == TokKind::IntLit {
+                        crate::expr_ansv::parse_int_literal(tokens.text(src, as_s))?.bits
+                    } else {
+                        return Err(
+                            "`aligned` attribute argument must be a power-of-two integer constant <= 16"
+                                .to_string(),
+                        );
+                    }
+                } else {
+                    16
+                };
+                if al == 0 || !al.is_power_of_two() || al > 16 {
+                    return Err(format!(
+                        "unsupported `aligned({al})` attribute: only power-of-two alignments <= 16 are supported"
+                    ));
+                }
+                out.aligned = Some(out.aligned.unwrap_or(1).max(al as u32));
+            }
+            "alias" => {
+                let (as_s, as_e) = args_range
+                    .ok_or_else(|| "`alias` attribute requires a target symbol string".to_string())?;
+                let target = parse_attr_string_arg(src, tokens, as_s, as_e)?;
+                if target.is_empty() {
+                    return Err("empty target symbol in `alias` attribute".to_string());
+                }
+                out.alias_target = Some(target);
+            }
+            "symver" => {
+                let (as_s, as_e) = args_range
+                    .ok_or_else(|| "`symver` attribute requires a `name@VER` string".to_string())?;
+                let ver = parse_attr_string_arg(src, tokens, as_s, as_e)?;
+                if !ver.contains('@') {
+                    return Err(format!("invalid `symver(\"{ver}\")` (missing `@`)"));
+                }
+                out.symvers.push(ver);
+            }
+            "symver_pair" => {
+                let (as_s, as_e) = args_range
+                    .ok_or_else(|| "`__symver_pair__` expects two string arguments".to_string())?;
+                let inner_d = dyck.depth[as_s - 1] + 1;
+                let comma = (as_s..as_e)
+                    .find(|&p| dyck.depth[p] == inner_d && tokens.kinds[p] == TokKind::Comma)
+                    .ok_or_else(|| "`__symver_pair__` expects `(orig, ver)`".to_string())?;
+                let orig = parse_attr_string_arg(src, tokens, as_s, comma)?;
+                let ver = parse_attr_string_arg(src, tokens, comma + 1, as_e)?;
+                out.symver_pairs.push((orig, ver));
+            }
+            "visibility" => {
+                let (as_s, as_e) = args_range.ok_or_else(|| {
+                    "`visibility` attribute requires a visibility string".to_string()
+                })?;
+                let vstr = parse_attr_string_arg(src, tokens, as_s, as_e)?;
+                out.visibility = Some(match vstr.as_str() {
+                    "default" => crate::hir::SymVisibility::Default,
+                    "hidden" => crate::hir::SymVisibility::Hidden,
+                    "protected" => crate::hir::SymVisibility::Protected,
+                    "internal" => crate::hir::SymVisibility::Internal,
+                    other => return Err(format!("unknown ELF visibility `{other}`")),
+                });
+            }
+            "constructor" | "destructor" => {
+                let prio = if let Some((mut ps, mut pe)) = args_range {
+                    while ps + 1 < pe
+                        && tokens.kinds[ps] == TokKind::LParen
+                        && dyck.match_idx[ps] as usize == pe - 1
+                    {
+                        ps += 1;
+                        pe -= 1;
+                    }
+                    if ps == pe {
+                        None
+                    } else if ps + 1 == pe && tokens.kinds[ps] == TokKind::IntLit {
+                        let v = crate::expr_ansv::parse_int_literal(tokens.text(src, ps))?.bits;
+                        if v > u16::MAX as u64 {
+                            return Err(format!(
+                                "`{canon}` priority {v} exceeds maximum 65535"
+                            ));
+                        }
+                        Some(v as u16)
+                    } else {
+                        return Err(format!(
+                            "`{canon}` priority must be an integer constant in 0..=65535"
+                        ));
+                    }
+                } else {
+                    None
+                };
+                if canon == "constructor" {
+                    out.ctors.push(prio);
+                } else {
+                    out.dtors.push(prio);
+                }
+            }
+            _ => {}
+        }
+        k = next_k;
+    }
+
+    Ok(rp_outer + 1)
+}
+
+/// Scan all top-level (`dyck.depth[idx] == base_depth`) `__attribute__((...))` blocks within
+/// `tokens[start..end]` and accumulate their declaration attributes.
+pub fn scan_gnu_decl_attrs_in_range(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    base_depth: u32,
+) -> Result<ParsedGnuDeclAttrs, String> {
+    let mut out = ParsedGnuDeclAttrs::default();
+    let mut i = start;
+    while i < end {
+        if dyck.depth[i] == base_depth
+            && let Some(_after) = is_gnu_attribute_at(src, tokens, dyck, i)
+        {
+            i = parse_gnu_decl_attr_at(src, tokens, dyck, i, &mut out)?;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
 /// Extract any `vector_size(N)` / `__vector_size__(N)` byte count inside `__attribute__((...))`
 /// starting at `attr_idx` (`__attribute__`).
 pub fn extract_vector_size_from_attr(
@@ -1004,7 +1228,9 @@ pub fn try_lower_simd_builtin_call(
     }
 
     if !name.starts_with("__gpucc_v128_") {
-        return Ok(None);
+        // Check ARM ACLE `<arm_neon.h>` zero-cost reinterprets, 64-bit D-vector helpers,
+        // and immediate shift-insert / compare-zero / bit-test intrinsics (`zstd_lazy.c`, `zstd_compress.c`).
+        return try_lower_neon_direct_builtin(name, args, ops, types, &mut coerce_fn);
     }
 
     let suffix = &name["__gpucc_v128_".len()..];
@@ -1399,4 +1625,356 @@ fn expect_lane_imm(name: &str, ops: &[HirOp], op: HirOpId, max_lanes: u8) -> Res
         ));
     }
     Ok(idx as u8)
+}
+
+/// Register ARM ACLE `<arm_neon.h>` 64-bit D-vector typedefs (`uint8x8_t`, `uint16x4_t`, ...)
+/// and multi-vector tuple structs (`uint8x16x2_t`, `uint8x16x4_t`, `uint16x8x2_t`, ...) so
+/// standard NEON translation units (`zstd_compress.c`, `zstd_lazy.c`, ...) work seamlessly
+/// alongside `gpucc-preproc`'s builtin `<arm_neon.h>`.
+pub fn register_builtin_neon_types(types: &mut HirTypeTable) {
+    // 128-bit Q-vector typedefs (if not yet registered by `<arm_neon.h>`):
+    let q_specs: &[(&str, SimdLaneKind)] = &[
+        ("int8x16_t", SimdLaneKind::I8x16),
+        ("poly8x16_t", SimdLaneKind::U8x16),
+        ("uint8x16_t", SimdLaneKind::U8x16),
+        ("int16x8_t", SimdLaneKind::I16x8),
+        ("poly16x8_t", SimdLaneKind::U16x8),
+        ("uint16x8_t", SimdLaneKind::U16x8),
+        ("int32x4_t", SimdLaneKind::I32x4),
+        ("uint32x4_t", SimdLaneKind::U32x4),
+        ("int64x2_t", SimdLaneKind::I64x2),
+        ("poly64x2_t", SimdLaneKind::U64x2),
+        ("uint64x2_t", SimdLaneKind::U64x2),
+        ("float32x4_t", SimdLaneKind::F32x4),
+        ("float64x2_t", SimdLaneKind::F64x2),
+    ];
+    let mut q_tids: std::collections::HashMap<&str, TypeId> = std::collections::HashMap::new();
+    for &(tname, kind) in q_specs {
+        let vty = kind.intern_hir_type(types);
+        types.typedefs.entry(tname.to_string()).or_insert(vty);
+        q_tids.insert(tname, vty);
+    }
+
+    // 64-bit D-vector typedefs (modeled as 64-bit `U64` SWAR register values: `sizeof == 8`, `alignof == 8`):
+    for dname in [
+        "int8x8_t",
+        "poly8x8_t",
+        "uint8x8_t",
+        "int16x4_t",
+        "poly16x4_t",
+        "uint16x4_t",
+        "int32x2_t",
+        "uint32x2_t",
+        "int64x1_t",
+        "poly64x1_t",
+        "uint64x1_t",
+        "float32x2_t",
+        "float64x1_t",
+    ] {
+        types
+            .typedefs
+            .entry(dname.to_string())
+            .or_insert(HirTypeTable::U64);
+    }
+
+    // Multi-vector Q-tuple structs (`typedef struct { <vec> val[K]; } <vec>x<K>_t;`):
+    let seq_be = crate::algebra::SequentialBackend;
+    for &(base_name, base_q) in &[
+        ("int8x16", "int8x16_t"),
+        ("uint8x16", "uint8x16_t"),
+        ("int16x8", "int16x8_t"),
+        ("uint16x8", "uint16x8_t"),
+        ("int32x4", "int32x4_t"),
+        ("uint32x4", "uint32x4_t"),
+        ("int64x2", "int64x2_t"),
+        ("uint64x2", "uint64x2_t"),
+        ("float32x4", "float32x4_t"),
+        ("float64x2", "float64x2_t"),
+    ] {
+        let vty = q_tids[base_q];
+        for count in [2u32, 3, 4] {
+            let tuple_td = format!("{base_name}x{count}_t");
+            if !types.typedefs.contains_key(&tuple_td) {
+                let arr_ty = types.intern_array(vty, count);
+                let struct_tag = format!("__neon_{tuple_td}");
+                let sid_ty = types.register_struct_with_members(
+                    struct_tag,
+                    vec![crate::hir::HirAggMemberSpec::Regular(
+                        "val".to_string(),
+                        arr_ty,
+                    )],
+                    &seq_be,
+                );
+                types.typedefs.insert(tuple_td, sid_ty);
+            }
+        }
+    }
+}
+
+fn neon_q_suffix_kind(suf: &str) -> Option<SimdLaneKind> {
+    match suf {
+        "s8" => Some(SimdLaneKind::I8x16),
+        "u8" | "p8" => Some(SimdLaneKind::U8x16),
+        "s16" => Some(SimdLaneKind::I16x8),
+        "u16" | "p16" => Some(SimdLaneKind::U16x8),
+        "s32" => Some(SimdLaneKind::I32x4),
+        "u32" => Some(SimdLaneKind::U32x4),
+        "s64" => Some(SimdLaneKind::I64x2),
+        "u64" | "p64" => Some(SimdLaneKind::U64x2),
+        "f32" => Some(SimdLaneKind::F32x4),
+        "f64" => Some(SimdLaneKind::F64x2),
+        _ => None,
+    }
+}
+
+fn neon_d_suffix_elem(suf: &str) -> Option<(TypeId, u8, u8)> {
+    // Returns `(scalar_TypeId, lane_bits, num_lanes)` for 64-bit D-vectors.
+    match suf {
+        "s8" => Some((HirTypeTable::I8, 8, 8)),
+        "u8" | "p8" => Some((HirTypeTable::U8, 8, 8)),
+        "s16" => Some((HirTypeTable::I16, 16, 4)),
+        "u16" | "p16" => Some((HirTypeTable::U16, 16, 4)),
+        "s32" => Some((HirTypeTable::I32, 32, 2)),
+        "u32" => Some((HirTypeTable::U32, 32, 2)),
+        "s64" => Some((HirTypeTable::I64, 64, 1)),
+        "u64" | "p64" => Some((HirTypeTable::U64, 64, 1)),
+        _ => None,
+    }
+}
+
+fn try_lower_neon_direct_builtin(
+    name: &str,
+    args: &[HirOpId],
+    ops: &mut Vec<HirOp>,
+    types: &mut HirTypeTable,
+    coerce_fn: &mut impl FnMut(&mut Vec<HirOp>, &mut HirTypeTable, HirOpId, TypeId) -> HirOpId,
+) -> Result<Option<HirOpId>, String> {
+    let push = |ops: &mut Vec<HirOp>, k: HirOpKind, t: TypeId| -> HirOpId {
+        let id = HirOpId(ops.len() as u32);
+        ops.push(HirOp { kind: k, ty: t });
+        id
+    };
+
+    // 1. `vreinterpretq_<dst>_<src>(v)`: zero-cost 128-bit vector bitcast across all lane kinds!
+    if let Some(rest) = name.strip_prefix("vreinterpretq_")
+        && let Some((dst_s, src_s)) = rest.split_once('_')
+        && let (Some(dst_k), Some(_src_k)) = (neon_q_suffix_kind(dst_s), neon_q_suffix_kind(src_s))
+    {
+        if args.len() != 1 {
+            return Err(format!("`{name}` expects 1 argument"));
+        }
+        let dst_ty = dst_k.intern_hir_type(types);
+        return Ok(Some(coerce_fn(ops, types, args[0], dst_ty)));
+    }
+
+    // 2. `vreinterpret_<dst>_<src>(dvec)`: zero-cost 64-bit D-vector bitcast (`U64`)!
+    if let Some(rest) = name.strip_prefix("vreinterpret_")
+        && let Some((dst_s, src_s)) = rest.split_once('_')
+        && (neon_d_suffix_elem(dst_s).is_some() || matches!(dst_s, "f32" | "f64"))
+        && (neon_d_suffix_elem(src_s).is_some() || matches!(src_s, "f32" | "f64"))
+    {
+        if args.len() != 1 {
+            return Err(format!("`{name}` expects 1 argument"));
+        }
+        return Ok(Some(coerce_fn(ops, types, args[0], HirTypeTable::U64)));
+    }
+
+    // 3. `vget_lane_<ty>(dvec, imm_lane)`: extract lane from 64-bit D-vector!
+    if let Some(suf) = name.strip_prefix("vget_lane_")
+        && let Some((elem_ty, lane_bits, max_lanes)) = neon_d_suffix_elem(suf)
+    {
+        if args.len() != 2 {
+            return Err(format!("`{name}` expects (vec64, imm_lane)"));
+        }
+        let lane = expect_lane_imm(name, ops, args[1], max_lanes)?;
+        let v64 = coerce_fn(ops, types, args[0], HirTypeTable::U64);
+        let shifted = if lane == 0 {
+            v64
+        } else {
+            let sh = push(
+                ops,
+                HirOpKind::ConstInt(i64::from(lane) * i64::from(lane_bits)),
+                HirTypeTable::U64,
+            );
+            push(
+                ops,
+                HirOpKind::Binary {
+                    op: crate::hir::HirBinOp::Shr,
+                    lhs: v64,
+                    rhs: sh,
+                },
+                HirTypeTable::U64,
+            )
+        };
+        return Ok(Some(coerce_fn(ops, types, shifted, elem_ty)));
+    }
+
+    // 4. `vsli_n_u8(uint8x8_t dst, uint8x8_t src, int n)` (`1 <= n <= 7`): 64-bit SWAR shift-left-and-insert!
+    if name == "vsli_n_u8" || name == "vsli_n_s8" {
+        if args.len() != 3 {
+            return Err(format!("`{name}` expects (dst, src, imm_n)"));
+        }
+        let n = eval_const_hir_int(ops, args[2])
+            .ok_or_else(|| format!("`{name}` shift count must be an integer constant"))?;
+        if !(1..=7).contains(&n) {
+            return Err(format!("`{name}` shift count {n} out of range 1..=7"));
+        }
+        let dst = coerce_fn(ops, types, args[0], HirTypeTable::U64);
+        let src = coerce_fn(ops, types, args[1], HirTypeTable::U64);
+        let keep_byte = ((1u64 << n) - 1) & 0xFF;
+        let src_pre_mask_byte = (0xFFu64 >> n) & 0xFF;
+        let keep_mask = (0x0101_0101_0101_0101u64.wrapping_mul(keep_byte)) as i64;
+        let src_mask = (0x0101_0101_0101_0101u64.wrapping_mul(src_pre_mask_byte)) as i64;
+
+        let km_op = push(ops, HirOpKind::ConstInt(keep_mask), HirTypeTable::U64);
+        let sm_op = push(ops, HirOpKind::ConstInt(src_mask), HirTypeTable::U64);
+        let sh_op = push(ops, HirOpKind::ConstInt(n), HirTypeTable::U64);
+
+        let dst_kept = push(
+            ops,
+            HirOpKind::Binary {
+                op: crate::hir::HirBinOp::BitAnd,
+                lhs: dst,
+                rhs: km_op,
+            },
+            HirTypeTable::U64,
+        );
+        let src_masked = push(
+            ops,
+            HirOpKind::Binary {
+                op: crate::hir::HirBinOp::BitAnd,
+                lhs: src,
+                rhs: sm_op,
+            },
+            HirTypeTable::U64,
+        );
+        let src_shifted = push(
+            ops,
+            HirOpKind::Binary {
+                op: crate::hir::HirBinOp::Shl,
+                lhs: src_masked,
+                rhs: sh_op,
+            },
+            HirTypeTable::U64,
+        );
+        return Ok(Some(push(
+            ops,
+            HirOpKind::Binary {
+                op: crate::hir::HirBinOp::BitOr,
+                lhs: dst_kept,
+                rhs: src_shifted,
+            },
+            HirTypeTable::U64,
+        )));
+    }
+
+    // 5. `vsriq_n_u8(uint8x16_t dst, uint8x16_t src, int n)` (`1 <= n <= 8`): 128-bit shift-right-and-insert!
+    if name == "vsriq_n_u8" || name == "vsriq_n_s8" {
+        if args.len() != 3 {
+            return Err(format!("`{name}` expects (dst, src, imm_n)"));
+        }
+        let n = eval_const_hir_int(ops, args[2])
+            .ok_or_else(|| format!("`{name}` shift count must be an integer constant"))?;
+        if !(1..=8).contains(&n) {
+            return Err(format!("`{name}` shift count {n} out of range 1..=8"));
+        }
+        let u8_vty = SimdLaneKind::U8x16.intern_hir_type(types);
+        let dst = coerce_fn(ops, types, args[0], u8_vty);
+        let src = coerce_fn(ops, types, args[1], u8_vty);
+        if n == 8 {
+            return Ok(Some(coerce_fn(ops, types, dst, ops[args[0].0 as usize].ty)));
+        }
+        let upper_keep = ((0xFFu32 << (8 - n)) & 0xFF) as i64;
+        let ub_op = push(ops, HirOpKind::ConstInt(upper_keep), HirTypeTable::U8);
+        let mask_v = push(
+            ops,
+            HirOpKind::Simd(HirSimdOp::Splat {
+                scalar: ub_op,
+                kind: SimdLaneKind::U8x16,
+            }),
+            u8_vty,
+        );
+        let cnt_op = push(ops, HirOpKind::ConstInt(n), HirTypeTable::I32);
+        let shifted_src = push(
+            ops,
+            HirOpKind::Simd(HirSimdOp::Binary {
+                op: SimdBinOp::ShrScalar,
+                lhs: src,
+                rhs: cnt_op,
+                kind: SimdLaneKind::U8x16,
+            }),
+            u8_vty,
+        );
+        let bsl = push(
+            ops,
+            HirOpKind::Simd(HirSimdOp::Ternary {
+                op: SimdTernaryOp::BitSelect,
+                acc_or_mask: mask_v,
+                src0: dst,
+                src1: shifted_src,
+                kind: SimdLaneKind::U8x16,
+            }),
+            u8_vty,
+        );
+        return Ok(Some(coerce_fn(ops, types, bsl, ops[args[0].0 as usize].ty)));
+    }
+
+    // 6. `vcgtzq_{s8,s16,s32,s64}(v)` -> `v > 0` mask (`uint*x*_t`)!
+    if let Some(suf) = name.strip_prefix("vcgtzq_")
+        && let Some(src_k) = neon_q_suffix_kind(suf)
+    {
+        if args.len() != 1 {
+            return Err(format!("`{name}` expects 1 argument"));
+        }
+        let src_vty = src_k.intern_hir_type(types);
+        let v = coerce_fn(ops, types, args[0], src_vty);
+        let zero = push(ops, HirOpKind::Simd(HirSimdOp::Zero), src_vty);
+        let (ckind, cty) =
+            lower_vector_binary_op(crate::hir::HirBinOp::Gt, v, zero, ops, types, &mut *coerce_fn)?;
+        let cmp_op = push(ops, ckind, cty);
+        let u_kind = match src_k {
+            SimdLaneKind::I8x16 | SimdLaneKind::U8x16 => SimdLaneKind::U8x16,
+            SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => SimdLaneKind::U16x8,
+            SimdLaneKind::I32x4 | SimdLaneKind::U32x4 | SimdLaneKind::F32x4 => SimdLaneKind::U32x4,
+            SimdLaneKind::I64x2 | SimdLaneKind::U64x2 | SimdLaneKind::F64x2 => SimdLaneKind::U64x2,
+        };
+        let dst_ty = u_kind.intern_hir_type(types);
+        return Ok(Some(coerce_fn(ops, types, cmp_op, dst_ty)));
+    }
+
+    // 7. `vtstq_{u8,s8,u16,s16,u32,s32}(a, b)` -> `((a & b) != 0)` per-lane mask (`uint*x*_t`)!
+    if let Some(suf) = name.strip_prefix("vtstq_")
+        && let Some(src_k) = neon_q_suffix_kind(suf)
+        && !src_k.is_float()
+    {
+        if args.len() != 2 {
+            return Err(format!("`{name}` expects 2 arguments"));
+        }
+        let src_vty = src_k.intern_hir_type(types);
+        let a = coerce_fn(ops, types, args[0], src_vty);
+        let b = coerce_fn(ops, types, args[1], src_vty);
+        let (and_k, and_ty) =
+            lower_vector_binary_op(crate::hir::HirBinOp::BitAnd, a, b, ops, types, &mut *coerce_fn)?;
+        let and_op = push(ops, and_k, and_ty);
+        let zero = push(ops, HirOpKind::Simd(HirSimdOp::Zero), and_ty);
+        let (ne_k, ne_ty) = lower_vector_binary_op(
+            crate::hir::HirBinOp::Ne,
+            and_op,
+            zero,
+            ops,
+            types,
+            &mut *coerce_fn,
+        )?;
+        let ne_op = push(ops, ne_k, ne_ty);
+        let u_kind = match src_k {
+            SimdLaneKind::I8x16 | SimdLaneKind::U8x16 => SimdLaneKind::U8x16,
+            SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => SimdLaneKind::U16x8,
+            SimdLaneKind::I32x4 | SimdLaneKind::U32x4 => SimdLaneKind::U32x4,
+            _ => SimdLaneKind::U64x2,
+        };
+        let dst_ty = u_kind.intern_hir_type(types);
+        return Ok(Some(coerce_fn(ops, types, ne_op, dst_ty)));
+    }
+
+    Ok(None)
 }

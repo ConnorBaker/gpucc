@@ -434,10 +434,14 @@ pub(super) fn decode_str_lit(raw: &str) -> String {
 }
 
 pub(super) fn decode_char_lit(raw: &str) -> i8 {
-    let inner = raw
+    let stripped = raw
+        .strip_prefix("u8")
+        .or_else(|| raw.strip_prefix(['L', 'u', 'U']))
+        .unwrap_or(raw);
+    let inner = stripped
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
-        .unwrap_or(raw);
+        .unwrap_or(stripped);
     let bytes = inner.as_bytes();
     if bytes.is_empty() {
         0

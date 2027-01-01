@@ -163,6 +163,7 @@ impl CxxParser {
         while !cur.is_eof() {
             self.current_ns = ns_stack.clone();
             self.err_pos_hint = 0;
+            let pre_attr_pos = cur.pos;
             cur.skip_attributes();
             if cur.is_eof() {
                 break;
@@ -493,16 +494,48 @@ impl CxxParser {
                     .push((ns_stack.clone(), cname, ty, init));
                 continue;
             }
-            // Skip `extern` non-function variable declarations or out-of-line static data member redeclarations (`const bool numeric_limits<bool>::is_specialized;`)
-            if (quals.is_extern && !quals.extern_c && !quals.extern_cxx && self.looks_like_non_func_var_decl(cur))
-                || self.looks_like_out_of_line_static_member_redecl(cur)
-            {
+            // Skip out-of-line static data member redeclarations (`const bool numeric_limits<bool>::is_specialized;`)
+            if self.looks_like_out_of_line_static_member_redecl(cur) {
                 self.skip_to_top_level_semi(cur)?;
+                continue;
+            }
+            // File-scope / namespace-scope global variable declarations & definitions
+            // (e.g. CMake's `char const* info_compiler = "INFO" ":" "compiler[GNU]";`,
+            // `char const info_sizeof_dptr[] = { ... };`, `extern int g;`, `int g = 42;`)!
+            if self.looks_like_non_func_var_decl(cur) {
+                let var_linkage = if quals.extern_c {
+                    AbiLinkage::ExternC
+                } else if quals.extern_cxx {
+                    AbiLinkage::CxxItanium
+                } else {
+                    ambient_linkage
+                };
+                self.parse_global_var_decls_into_unit(cur, ns_stack, &quals, var_linkage, out)?;
                 continue;
             }
             *cur = saved;
             let fn_ast =
                 self.parse_func_or_method_decl(cur, ns_stack, None, Vec::new(), ambient_linkage)?;
+            if fn_ast.tparams.is_empty() && fn_ast.enclosing_class.is_none() {
+                let header_end = cur.pos.min(cur.tokens.len());
+                let base_d = cur.dyck.depth.get(pre_attr_pos).copied().unwrap_or(0);
+                if let Ok(da) = crate::simd::scan_gnu_decl_attrs_in_range(
+                    cur.src,
+                    cur.tokens,
+                    cur.dyck,
+                    pre_attr_pos,
+                    header_end,
+                    base_d,
+                ) && (!da.ctors.is_empty() || !da.dtors.is_empty())
+                {
+                    out.fn_ctor_dtor_attrs.push((
+                        ns_stack.clone(),
+                        fn_ast.name.clone(),
+                        da.ctors,
+                        da.dtors,
+                    ));
+                }
+            }
             out.funcs.push(fn_ast);
         }
         Ok(())
@@ -550,6 +583,7 @@ impl CxxParser {
         ns_stack: &[String],
         known_tps: &[String],
     ) -> Result<CxxEnumAst, String> {
+        let enum_start = cur.pos;
         if !cur.eat_word("enum") {
             return Err("expected `enum`".to_string());
         }
@@ -560,6 +594,7 @@ impl CxxParser {
         } else {
             format!("__anon_enum_{}", cur.pos)
         };
+        cur.skip_attributes();
         let underlying_ty = if cur.eat_kind(TokKind::Colon) {
             Some(self.parse_type_expr(cur, known_tps)?)
         } else {
@@ -572,6 +607,7 @@ impl CxxParser {
                 ns_path: ns_stack.to_vec(),
                 name,
                 is_scoped,
+                is_packed: false,
                 underlying_ty,
                 enumerators: Vec::new(),
             });
@@ -602,11 +638,24 @@ impl CxxParser {
             }
         }
         cur.pos = rbrace + 1;
+        cur.skip_attributes();
+        let base_d = cur.dyck.depth.get(enum_start).copied().unwrap_or(0);
+        let is_packed = crate::simd::scan_gnu_decl_attrs_in_range(
+            cur.src,
+            cur.tokens,
+            cur.dyck,
+            enum_start,
+            cur.pos,
+            base_d,
+        )
+        .map(|da| da.is_packed)
+        .unwrap_or(false);
         let _ = cur.eat_kind(TokKind::Semi);
         Ok(CxxEnumAst {
             ns_path: ns_stack.to_vec(),
             name,
             is_scoped,
+            is_packed,
             underlying_ty,
             enumerators,
         })
@@ -770,6 +819,7 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         ns_stack: &[String],
     ) -> Result<CxxEnumAst, String> {
+        let enum_start = cur.pos;
         cur.advance(); // enum
         let is_scoped = cur.eat_kind(TokKind::KwClass) || cur.eat_kind(TokKind::KwStruct);
         cur.skip_attributes();
@@ -778,13 +828,19 @@ impl CxxParser {
         } else {
             format!("__anon_enum_{}", cur.pos)
         };
+        cur.skip_attributes();
         self.register_type_name(ns_stack, &name, false);
         let lbrace = cur.pos;
         let rbrace = cur.dyck.match_idx[lbrace] as usize;
         let mut ecur = cur.sub_cursor(lbrace + 1, rbrace);
         let mut enumerators = Vec::new();
         while !ecur.is_eof() {
+            ecur.skip_attributes();
+            if ecur.is_eof() {
+                break;
+            }
             let ename = self.expect_ident(&mut ecur)?;
+            ecur.skip_attributes();
             let einit = if ecur.eat_kind(TokKind::Assign) {
                 Some(self.parse_expr_prec(&mut ecur, &[], 2, false)?)
             } else {
@@ -796,10 +852,23 @@ impl CxxParser {
             }
         }
         cur.pos = rbrace + 1;
+        cur.skip_attributes();
+        let base_d = cur.dyck.depth.get(enum_start).copied().unwrap_or(0);
+        let is_packed = crate::simd::scan_gnu_decl_attrs_in_range(
+            cur.src,
+            cur.tokens,
+            cur.dyck,
+            enum_start,
+            cur.pos,
+            base_d,
+        )
+        .map(|da| da.is_packed)
+        .unwrap_or(false);
         Ok(CxxEnumAst {
             ns_path: ns_stack.to_vec(),
             name,
             is_scoped,
+            is_packed,
             underlying_ty: None,
             enumerators,
         })
@@ -967,17 +1036,60 @@ impl CxxParser {
 
     fn looks_like_non_func_var_decl(&mut self, cur: &TokCursor<'_>) -> bool {
         let mut probe = *cur;
-        if self.parse_type_expr(&mut probe, &[]).is_err() {
+        let Ok((_ty, Some(_name), false)) =
+            self.parse_declarator_type_and_name(&mut probe, &[], true)
+        else {
             return false;
-        }
-        if probe.peek_kind() != Some(TokKind::Ident) {
-            return false;
-        }
-        probe.advance();
+        };
+        probe.skip_attributes();
         matches!(
             probe.peek_kind(),
-            Some(TokKind::Semi | TokKind::LBracket | TokKind::Assign | TokKind::Comma)
+            Some(TokKind::Semi | TokKind::Assign | TokKind::LBrace | TokKind::Comma)
         )
+    }
+
+    fn parse_global_var_decls_into_unit(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        ns_stack: &[String],
+        quals: &DeclQuals,
+        linkage: AbiLinkage,
+        out: &mut CxxParsedUnit,
+    ) -> Result<(), String> {
+        let base_spec = self.parse_base_type_spec(cur, &[])?;
+        loop {
+            let (ty, opt_name, _) = self.apply_declarator_ops(base_spec.clone(), cur, &[], true)?;
+            let name = opt_name.ok_or_else(|| "expected global variable identifier".to_string())?;
+            cur.skip_attributes();
+            let init = if cur.eat_kind(TokKind::Assign) {
+                if cur.peek_kind() == Some(TokKind::LBrace) {
+                    Some(self.parse_init_list_expr(cur, &[])?)
+                } else {
+                    Some(self.parse_expr_prec(cur, &[], 2, false)?)
+                }
+            } else if cur.peek_kind() == Some(TokKind::LBrace) {
+                Some(self.parse_init_list_expr(cur, &[])?)
+            } else {
+                None
+            };
+            cur.skip_attributes();
+            out.global_vars.push(CxxGlobalVarAst {
+                ns_path: ns_stack.to_vec(),
+                name,
+                ty,
+                linkage,
+                is_static: quals.is_static,
+                is_extern: quals.is_extern && !quals.extern_c && !quals.extern_cxx
+                    || (quals.is_extern && init.is_none()),
+                is_inline: quals.is_inline_kw,
+                init,
+            });
+            if !cur.eat_kind(TokKind::Comma) {
+                break;
+            }
+        }
+        cur.expect_kind(TokKind::Semi)?;
+        Ok(())
     }
 
     pub(super) fn parse_decl_quals(

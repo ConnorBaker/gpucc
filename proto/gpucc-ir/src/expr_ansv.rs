@@ -70,6 +70,14 @@ pub enum ParsedTypeSpec {
     Named(String),
     Ptr(Box<ParsedTypeSpec>),
     Array(Box<ParsedTypeSpec>, u32),
+    /// Abstract array declarator with a general C integer constant-expression bound
+    /// (e.g. `sizeof(char[(c) ? 1 : -1])`, `sizeof(int[ENUM_CONST])`).
+    ArrayExpr {
+        elem: Box<ParsedTypeSpec>,
+        bound_src: String,
+    },
+    /// GNU `typeof(expr)` / `__typeof__(expr)` / `__typeof(expr)` evaluated against `HirTypeTable`.
+    TypeofExpr(String),
     VectorBytes(Box<ParsedTypeSpec>, u32),
     FnPtr {
         ret: Box<ParsedTypeSpec>,
@@ -168,6 +176,13 @@ pub enum ExprNodeKind {
     /// literal's decimal or hexadecimal spelling for both `long double` formats.
     LongDoubleLit(LongDoubleLitVal),
     StringLit(String),
+    /// Wide / UTF-16 / UTF-32 string literal (`L"..."` / `U"..."` -> `unit_bytes = 4`,
+    /// `u"..."` -> `unit_bytes = 2`). `bytes` holds the little-endian encoded code units
+    /// WITHOUT the trailing NUL code unit (which is appended on `.rodata` emission).
+    WideStringLit {
+        unit_bytes: u8,
+        bytes: Vec<u8>,
+    },
     Ident(String),
     TemplateIdent {
         name: String,
@@ -424,7 +439,107 @@ pub fn try_parse_type_slice(
         }
         TokKind::Ident => {
             let ident = tokens.text(src, i);
-            if known_type_names.iter().any(|t| t == ident)
+            if matches!(ident, "typeof" | "__typeof" | "__typeof__")
+                && i + 1 < end
+                && tokens.kinds[i + 1] == TokKind::LParen
+            {
+                let mut d = 0i32;
+                let mut rp = None;
+                for k in (i + 1)..end {
+                    match tokens.kinds[k] {
+                        TokKind::LParen => d += 1,
+                        TokKind::RParen => {
+                            d -= 1;
+                            if d == 0 {
+                                rp = Some(k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let rp = rp?;
+                if i + 2 >= rp {
+                    return None;
+                }
+                let inner_spec = if let Some(ts) =
+                    try_parse_type_slice(src, tokens, i + 2, rp, known_type_names)
+                {
+                    ts
+                } else {
+                    let b0 = tokens.offsets[i + 2] as usize;
+                    let b1 = tokens.offsets[rp - 1] as usize + tokens.lengths[rp - 1] as usize;
+                    ParsedTypeSpec::TypeofExpr(src[b0..b1].to_string())
+                };
+                i = rp + 1;
+                let mut spec = inner_spec;
+                let mut array_dims: Vec<Result<u32, String>> = Vec::new();
+                while i < end {
+                    match tokens.kinds[i] {
+                        TokKind::Star if array_dims.is_empty() => {
+                            spec = ParsedTypeSpec::Ptr(Box::new(spec));
+                            i += 1;
+                        }
+                        TokKind::KwConst | TokKind::KwVolatile => {
+                            i += 1;
+                        }
+                        TokKind::Ident
+                            if matches!(tokens.text(src, i), "__attribute__" | "__attribute") =>
+                        {
+                            let (after_attr, opt_vb) = skip_inline_gnu_attr(src, tokens, i, end)?;
+                            if let Some(vb) = opt_vb {
+                                vec_attr_bytes = Some(vb);
+                            }
+                            i = after_attr;
+                        }
+                        TokKind::LBracket => {
+                            let mut d = 0i32;
+                            let mut rbr = None;
+                            for k in i..end {
+                                match tokens.kinds[k] {
+                                    TokKind::LBracket => d += 1,
+                                    TokKind::RBracket => {
+                                        d -= 1;
+                                        if d == 0 {
+                                            rbr = Some(k);
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let rbr = rbr?;
+                            if i + 1 >= rbr {
+                                return None;
+                            }
+                            if let Some(dim) = eval_type_slice_array_bound(src, tokens, i + 1, rbr)
+                            {
+                                array_dims.push(Ok(dim));
+                            } else {
+                                let b0 = tokens.offsets[i + 1] as usize;
+                                let b1 = tokens.offsets[rbr - 1] as usize
+                                    + tokens.lengths[rbr - 1] as usize;
+                                array_dims.push(Err(src[b0..b1].to_string()));
+                            }
+                            i = rbr + 1;
+                        }
+                        _ => return None,
+                    }
+                }
+                for dim_res in array_dims.into_iter().rev() {
+                    spec = match dim_res {
+                        Ok(dim) => ParsedTypeSpec::Array(Box::new(spec), dim),
+                        Err(bound_src) => ParsedTypeSpec::ArrayExpr {
+                            elem: Box::new(spec),
+                            bound_src,
+                        },
+                    };
+                }
+                if let Some(vb) = vec_attr_bytes {
+                    spec = ParsedTypeSpec::VectorBytes(Box::new(spec), vb);
+                }
+                return Some(spec);
+            } else if known_type_names.iter().any(|t| t == ident)
                 || crate::c99_ext::is_builtin_c99_typedef(ident)
                 || builtin_cuda_runtime_typedef(ident).is_some()
             {
@@ -443,7 +558,7 @@ pub fn try_parse_type_slice(
         Some(builtin) if !known_type_names.iter().any(|t| *t == base_name) => builtin,
         _ => ParsedTypeSpec::Named(base_name),
     };
-    let mut array_dims: Vec<u32> = Vec::new();
+    let mut array_dims: Vec<Result<u32, String>> = Vec::new();
     while i < end {
         match tokens.kinds[i] {
             TokKind::Star if array_dims.is_empty() => {
@@ -461,7 +576,8 @@ pub fn try_parse_type_slice(
                 i = after_attr;
             }
             TokKind::LBracket => {
-                // Fixed-size array suffix e.g. `sizeof(int[8])` or `sizeof(int[2][4])` or `sizeof(char[2 * 4])`
+                // Fixed-size or constant-expression array suffix e.g. `sizeof(int[8])`,
+                // `sizeof(int[2][4])`, `sizeof(char[(c) ? 1 : -1])`, `sizeof(int[ENUM_CONST])`.
                 let mut d = 0i32;
                 let mut rbr = None;
                 for k in i..end {
@@ -478,15 +594,29 @@ pub fn try_parse_type_slice(
                     }
                 }
                 let rbr = rbr?;
-                let dim = eval_type_slice_array_bound(src, tokens, i + 1, rbr)?;
-                array_dims.push(dim);
+                if i + 1 >= rbr {
+                    return None;
+                }
+                if let Some(dim) = eval_type_slice_array_bound(src, tokens, i + 1, rbr) {
+                    array_dims.push(Ok(dim));
+                } else {
+                    let b0 = tokens.offsets[i + 1] as usize;
+                    let b1 = tokens.offsets[rbr - 1] as usize + tokens.lengths[rbr - 1] as usize;
+                    array_dims.push(Err(src[b0..b1].to_string()));
+                }
                 i = rbr + 1;
             }
             _ => return None,
         }
     }
-    for &dim in array_dims.iter().rev() {
-        spec = ParsedTypeSpec::Array(Box::new(spec), dim);
+    for dim_res in array_dims.into_iter().rev() {
+        spec = match dim_res {
+            Ok(dim) => ParsedTypeSpec::Array(Box::new(spec), dim),
+            Err(bound_src) => ParsedTypeSpec::ArrayExpr {
+                elem: Box::new(spec),
+                bound_src,
+            },
+        };
     }
     if let Some(vb) = vec_attr_bytes {
         spec = ParsedTypeSpec::VectorBytes(Box::new(spec), vb);
@@ -1266,12 +1396,15 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 t += 1;
             }
             TokKind::CharLit => {
-                let val = parse_char_literal(tokens.text(src, t));
+                let raw_ch = tokens.text(src, t);
+                let is_wide_ch =
+                    raw_ch.starts_with('L') || raw_ch.starts_with('U') || raw_ch.starts_with("u'");
+                let val = parse_char_literal(raw_ch);
                 kinds.push(ExprNodeKind::IntLit(IntLitVal {
                     bits: val as u64,
-                    is_unsigned: false,
+                    is_unsigned: raw_ch.starts_with("u'"),
                     is_long: false,
-                    is_char: true,
+                    is_char: !is_wide_ch,
                 }));
                 keys.push(AnsvKey {
                     depth: eff_depth,
@@ -1330,13 +1463,22 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 t += 1;
             }
             TokKind::StringLit => {
+                let mut unit_w = string_literal_unit_width(tokens.text(src, t));
                 let mut s = decode_string_literal(tokens.text(src, t));
                 t += 1;
                 while t < tok_end && tokens.kinds[t] == TokKind::StringLit {
+                    unit_w = unit_w.max(string_literal_unit_width(tokens.text(src, t)));
                     s.push_str(&decode_string_literal(tokens.text(src, t)));
                     t += 1;
                 }
-                kinds.push(ExprNodeKind::StringLit(s));
+                if unit_w > 1 {
+                    kinds.push(ExprNodeKind::WideStringLit {
+                        unit_bytes: unit_w,
+                        bytes: encode_wide_string_units(&s, unit_w),
+                    });
+                } else {
+                    kinds.push(ExprNodeKind::StringLit(s));
+                }
                 keys.push(AnsvKey {
                     depth: eff_depth,
                     prec: 15,
@@ -1775,27 +1917,117 @@ fn decode_c_escape(bytes: &[u8], i: usize) -> (u8, usize) {
     }
 }
 
-/// Value of a character constant as a *signed* `char` byte widened to `int` (`'\xff' == -1`);
-/// the HIR lowering re-interprets it as `unsigned char` on targets whose plain `char` is unsigned.
+/// Value of a character constant as a *signed* `char` byte widened to `int` (`'\xff' == -1`)
+/// for narrow/UTF-8 character literals, or codepoint value for `L'...'` / `u'...'` / `U'...'`.
 fn parse_char_literal(raw: &str) -> i64 {
-    let inner = raw
+    let is_wide = raw.starts_with("L'") || raw.starts_with("u'") || raw.starts_with("U'");
+    let stripped = raw
+        .strip_prefix("u8")
+        .or_else(|| raw.strip_prefix(['L', 'u', 'U']))
+        .unwrap_or(raw);
+    let inner = stripped
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
-        .unwrap_or(raw);
+        .unwrap_or(stripped);
     let bytes = inner.as_bytes();
-    let byte = match bytes.first().copied() {
-        Some(b'\\') => decode_c_escape(bytes, 0).0,
-        Some(b) => b,
-        None => 0,
-    };
-    byte as i8 as i64
+    if bytes.first().copied() == Some(b'\\') {
+        let b = decode_c_escape(bytes, 0).0;
+        if is_wide {
+            i64::from(b)
+        } else {
+            b as i8 as i64
+        }
+    } else if is_wide {
+        inner.chars().next().map_or(0, |c| i64::from(c as u32))
+    } else {
+        bytes.first().copied().unwrap_or(0) as i8 as i64
+    }
+}
+
+/// Inspect a raw string literal token (which may span Phase-6 concatenated segments) and return
+/// its character unit byte width on LP64 Linux (`1` for `"..."`/`u8"..."`, `2` for `u"..."`,
+/// `4` for `L"..."`/`U"..."`).
+pub(crate) fn string_literal_unit_width(raw: &str) -> u8 {
+    let bytes = raw.as_bytes();
+    let mut width = 1u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if matches!(bytes[i], b'L' | b'U')
+            && (bytes.get(i + 1) == Some(&b'"')
+                || (bytes.get(i + 1) == Some(&b'R') && bytes.get(i + 2) == Some(&b'"')))
+        {
+            width = width.max(4);
+        } else if bytes[i] == b'u'
+            && (bytes.get(i + 1) == Some(&b'"')
+                || (bytes.get(i + 1) == Some(&b'R') && bytes.get(i + 2) == Some(&b'"')))
+        {
+            width = width.max(2);
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    width
+}
+
+/// Encode the decoded execution-charset string `decoded` into little-endian 2-byte UTF-16 (`unit_bytes == 2`)
+/// or 4-byte UTF-32 (`unit_bytes == 4`) code units (without trailing NUL).
+pub(crate) fn encode_wide_string_units(decoded: &str, unit_bytes: u8) -> Vec<u8> {
+    let raw_bytes = string_literal_bytes(decoded);
+    let mut out = Vec::with_capacity(raw_bytes.len() * (unit_bytes as usize));
+    if let Ok(utf8_str) = std::str::from_utf8(&raw_bytes) {
+        if unit_bytes == 2 {
+            for u in utf8_str.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+        } else {
+            for ch in utf8_str.chars() {
+                out.extend_from_slice(&(ch as u32).to_le_bytes());
+            }
+        }
+    } else if unit_bytes == 2 {
+        for b in raw_bytes {
+            out.extend_from_slice(&u16::from(b).to_le_bytes());
+        }
+    } else {
+        for b in raw_bytes {
+            out.extend_from_slice(&u32::from(b).to_le_bytes());
+        }
+    }
+    out
 }
 
 /// Decode a string literal token into its execution-charset bytes. The result is carried through the
 /// IR as a Latin-1 `String` (one `char` in `U+0000..=U+00FF` per output byte) so arbitrary bytes such
 /// as `"\xff"` or raw UTF-8 source bytes survive; use [`string_literal_bytes`] to get the bytes back.
 pub(crate) fn decode_string_literal(raw: &str) -> String {
-    if let Some(rest) = raw.strip_prefix("R\"(") {
+    let raw_no_enc = raw
+        .strip_prefix("u8")
+        .or_else(|| raw.strip_prefix(['L', 'u', 'U']))
+        .unwrap_or(raw);
+    if let Some(rest) = raw_no_enc.strip_prefix("R\"(") {
         if let Some(body) = rest.strip_suffix(")\"") {
             return body.bytes().map(|b| b as char).collect();
         }
