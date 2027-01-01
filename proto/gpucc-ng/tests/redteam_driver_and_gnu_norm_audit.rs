@@ -649,21 +649,46 @@ int main(void) {
 fn trap1_packed_aligned_alignas_pragma_pack_and_string_comment_safety() {
     let dir = scratch("trap1_attrs_and_strings");
 
+    let supported_c_packed_cases: &[(&str, &str)] = &[
+        (
+            "attr_packed_prefix.c",
+            "struct __attribute__((packed)) Pkt { char a; int b; };\nint f(void) { return sizeof(char[sizeof(struct Pkt) == 5 ? 1 : -1]); }\n",
+        ),
+        (
+            "attr_packed_suffix.c",
+            "struct Pkt { char a; int b; } __attribute__((__packed__));\nint f(void) { return sizeof(char[sizeof(struct Pkt) == 5 ? 1 : -1]); }\n",
+        ),
+        (
+            "cxx23_packed.c",
+            "struct [[gnu::packed]] Pkt { char a; int b; };\nint f(void) { return sizeof(char[sizeof(struct Pkt) == 5 ? 1 : -1]); }\n",
+        ),
+    ];
+    for &(fname, src) in supported_c_packed_cases {
+        let p = dir.join(fname);
+        fs::write(&p, src).unwrap();
+        let res = run_driver_argv(&[
+            "gcc".to_string(),
+            native_target_flag().to_string(),
+            "-fsyntax-only".to_string(),
+            "-nostdinc".to_string(),
+            p.to_string_lossy().into_owned(),
+        ]);
+        assert!(
+            res.is_ok(),
+            "`{fname}` C packed struct with sizeof == 5 should succeed, got {res:?}"
+        );
+    }
+
     let hazard_cases: &[(&str, &str, &str)] = &[
         (
-            "gcc",
-            "attr_packed_prefix.c",
-            "struct __attribute__((packed)) Pkt { char a; int b; };\nint f(void) { return (int)sizeof(struct Pkt); }\n",
+            "g++",
+            "cxx_packed_struct.cpp",
+            "struct __attribute__((packed)) Pkt { char a; int b; };\n",
         ),
         (
             "gcc",
-            "attr_packed_suffix.c",
-            "struct Pkt { char a; int b; } __attribute__((__packed__));\n",
-        ),
-        (
-            "gcc",
-            "cxx23_packed.c",
-            "struct [[gnu::packed]] Pkt { char a; int b; };\n",
+            "packed_forward_decl.c",
+            "struct __attribute__((packed)) ForwardOnly;\n",
         ),
         (
             "gcc",

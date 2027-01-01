@@ -306,6 +306,37 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         let mut exp_args = self.compiler.expand_call_args(raw_args, &self.subst_env)?;
+        if let CxxExpr::Name(qn) = callee_e
+            && qn.as_single_ident() == Some("__builtin_assume")
+        {
+            let names_local = self.lookup_local("__builtin_assume", scope).is_some();
+            if !names_local {
+                if exp_args.len() != 1 {
+                    return Err("`__builtin_assume` expects 1 argument".to_string());
+                }
+                let local_tys = self.collect_local_var_types(scope);
+                let (arg_ty, _, _) = self.compiler.infer_expr_unevaluated_ext(
+                    &exp_args[0],
+                    &local_tys,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                )?;
+                if arg_ty.is_void() {
+                    return Err(
+                        "`__builtin_assume` argument must be contextually convertible to `bool`"
+                            .to_string(),
+                    );
+                }
+                let op = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID);
+                return Ok(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::void(),
+                    is_lval: false,
+                    lval: None,
+                });
+            }
+        }
         // A braced argument initializes its parameter: when the overload set pins that
         // parameter's type, build the argument as `ParamType{elems...}` (converting each
         // element, and handling `{}`), instead of guessing a type from the first element.
@@ -838,6 +869,77 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     lval: None,
                 }))
             }
+            "__builtin_assume_aligned" => {
+                if args.len() != 2 && args.len() != 3 {
+                    return Err("`__builtin_assume_aligned` expects 2 or 3 arguments".to_string());
+                }
+                if !matches!(
+                    args[0].cxx_ty.non_ref().decay().unqualified(),
+                    CxxType::Ptr(_) | CxxType::Builtin(BuiltinType::Nullptr)
+                ) {
+                    return Err(
+                        "`__builtin_assume_aligned` first argument must be a pointer".to_string(),
+                    );
+                }
+                let vp_cxx = CxxType::Ptr(Box::new(CxxType::void()));
+                let vp_hir = self.compiler.types.intern_ptr(HirTypeTable::VOID);
+                let p = self.coerce_cxx_scalar(&args[0], &vp_cxx);
+                let mut seq =
+                    self.coerce_cxx_scalar(&args[1], &CxxType::Builtin(BuiltinType::ULong));
+                if args.len() == 3 {
+                    let mis =
+                        self.coerce_cxx_scalar(&args[2], &CxxType::Builtin(BuiltinType::ULong));
+                    seq = self.push_op(
+                        HirOpKind::Comma { lhs: seq, rhs: mis },
+                        HirTypeTable::U64,
+                    );
+                }
+                let op = self.push_op(HirOpKind::Comma { lhs: seq, rhs: p }, vp_hir);
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: vp_cxx,
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            "__builtin_assume" => {
+                if args.len() != 1 {
+                    return Err("`__builtin_assume` expects 1 argument".to_string());
+                }
+                let op = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID);
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::void(),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
+                if self.compiler.seen_externs.insert("abort".to_string()) {
+                    self.compiler.extern_funcs.push(crate::hir::HirExternFunc {
+                        name: "abort".to_string(),
+                        exec_space: crate::hir::ExecSpace::Host,
+                        ret_ty: HirTypeTable::VOID,
+                        param_tys: Vec::new(),
+                        variadic: false,
+                    });
+                }
+                let args_start = self.call_args.len() as u32;
+                let op = self.push_op(
+                    HirOpKind::Call {
+                        callee: "abort".to_string(),
+                        args_start,
+                        args_len: 0,
+                    },
+                    HirTypeTable::VOID,
+                );
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::void(),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
             "__builtin_is_constant_evaluated"
             | "__builtin_is_corresponding_member"
             | "__builtin_is_pointer_interconvertible_with_class" => {
@@ -891,15 +993,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 Ok(Some(LoweredVal {
                     op,
                     cxx_ty: CxxType::Builtin(BuiltinType::Double),
-                    is_lval: false,
-                    lval: None,
-                }))
-            }
-            "__builtin_unreachable" | "__builtin_trap" => {
-                let op = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
-                Ok(Some(LoweredVal {
-                    op,
-                    cxx_ty: CxxType::void(),
                     is_lval: false,
                     lval: None,
                 }))

@@ -1252,8 +1252,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if let Some(cidx) = self.resolve_constant_var_fq(ns, s, false) {
                 return Ok(Some(self.constant_var_cxx_tys[cidx as usize].clone()));
             }
+            if let Some(gidx) = self.resolve_cxx_global_var_fq(ns, s, false) {
+                return Ok(Some(self.cxx_global_vars[gidx as usize].1.clone()));
+            }
         }
         if qn.segments.len() >= 2 {
+            let rel = qn
+                .segments
+                .iter()
+                .map(|(seg, _)| seg.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            if let Some(gidx) = self.resolve_cxx_global_var_fq(ns, &rel, qn.global_root) {
+                return Ok(Some(self.cxx_global_vars[gidx as usize].1.clone()));
+            }
             let prefix_len = qn.segments.len() - 1;
             let prefix_te = CxxTypeExpr::Named(CxxQualName {
                 global_root: qn.global_root,
@@ -2283,6 +2295,42 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             ValueCat::PrValue,
                             false,
                         ));
+                    }
+                    "__builtin_assume_aligned" => {
+                        if arg_tys.len() != 2 && arg_tys.len() != 3 {
+                            return Err(
+                                "`__builtin_assume_aligned` expects 2 or 3 arguments".to_string()
+                            );
+                        }
+                        if !matches!(
+                            arg_tys[0].non_ref().decay().unqualified(),
+                            CxxType::Ptr(_) | CxxType::Builtin(BuiltinType::Nullptr)
+                        ) {
+                            return Err(
+                                "`__builtin_assume_aligned` first argument must be a pointer"
+                                    .to_string(),
+                            );
+                        }
+                        return Ok((
+                            CxxType::Ptr(Box::new(CxxType::void())),
+                            ValueCat::PrValue,
+                            false,
+                        ));
+                    }
+                    "__builtin_assume" => {
+                        if arg_tys.len() != 1 {
+                            return Err("`__builtin_assume` expects 1 argument".to_string());
+                        }
+                        if arg_tys[0].is_void() {
+                            return Err(
+                                "`__builtin_assume` argument must be contextually convertible to `bool`"
+                                    .to_string(),
+                            );
+                        }
+                        return Ok((CxxType::void(), ValueCat::PrValue, false));
+                    }
+                    "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
+                        return Ok((CxxType::void(), ValueCat::PrValue, false));
                     }
                     "__builtin_is_constant_evaluated"
                     | "__builtin_is_corresponding_member"

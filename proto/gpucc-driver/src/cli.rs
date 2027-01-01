@@ -476,6 +476,7 @@ pub enum CliError {
     StdinRequiresPreprocessOrLanguage,
     InvalidDaemonSubcommand { message: String },
     InvalidLinkerFlag { message: String },
+    UnrecognizedOption { option: String },
 }
 
 impl fmt::Display for CliError {
@@ -519,6 +520,9 @@ impl fmt::Display for CliError {
             }
             Self::InvalidDaemonSubcommand { message }
             | Self::InvalidLinkerFlag { message } => f.write_str(message),
+            Self::UnrecognizedOption { option } => {
+                write!(f, "unrecognized command-line option '{option}'")
+            }
         }
     }
 }
@@ -1516,6 +1520,11 @@ impl CliParserState {
                 && !self.try_ingest_attached_or_positional(args, &mut i)?
             {
                 let a = args[i].as_str();
+                if is_rejected_foreign_compiler_flag(self.cmd.persona, a) {
+                    return Err(CliError::UnrecognizedOption {
+                        option: a.to_string(),
+                    });
+                }
                 record_if_abi_flag(&mut self.cmd.codegen_abi_flags, a);
                 self.nvcc_forwardable_flags.push(a.to_string());
             }
@@ -1903,6 +1912,19 @@ impl CliParserState {
                     push_undef_directive(&mut self.cmd, &name);
                 }
             }
+            _ if self.cmd.persona.is_nvcc()
+                && let Some(inl) = match_valued_flag(
+                    arg,
+                    &[
+                        "--diag-suppress",
+                        "-diag-suppress",
+                        "--diag_suppress",
+                        "-diag_suppress",
+                    ],
+                ) =>
+            {
+                let _ = valued_flag_value(args, i, inl)?;
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -2245,6 +2267,58 @@ fn split_xcompiler_tokens(raw: &str) -> Result<Vec<String>, CliError> {
     }
 
     Ok(tokens)
+}
+
+fn is_rejected_foreign_compiler_flag(persona: DriverPersona, arg: &str) -> bool {
+    // EDG / Intel / PGI / NVCC-only options probed by Autoconf/CMake against host GCC/Clang drivers.
+    if !persona.is_nvcc()
+        && (matches!(
+            arg,
+            "--display_error_number"
+                | "-display_error_number"
+                | "--no_exceptions"
+                | "-no_exceptions"
+                | "--diag_suppress"
+                | "-diag_suppress"
+                | "--diag-suppress"
+                | "-diag-suppress"
+        ) || arg.starts_with("--diag_suppress=")
+            || arg.starts_with("-diag_suppress=")
+            || arg.starts_with("--diag-suppress=")
+            || arg.starts_with("-diag-suppress="))
+    {
+        return true;
+    }
+
+    // Clang-only options probed by CMake / gnulib `gl_WARN_ADD` against `gcc` / `g++` personas
+    // (where stock GCC exits non-zero with `unrecognized command-line option '...'`).
+    if matches!(persona, DriverPersona::Gcc | DriverPersona::Gxx)
+        && (arg == "-Qunused-arguments"
+            || arg.starts_with("-fmax-type-align=")
+            || matches!(
+                arg,
+                "-Weverything"
+                    | "-Warray-bounds-pointer-arithmetic"
+                    | "-Wassign-enum"
+                    | "-Wc11-extensions"
+                    | "-Wc2x-compat"
+                    | "-Wc2x-extensions"
+                    | "-Wc99-compat"
+                    | "-Wconditional-uninitialized"
+                    | "-Wdocumentation"
+                    | "-Wduplicate-enum"
+                    | "-Wempty-translation-unit"
+                    | "-Wextra-semi-stmt"
+                    | "-Wflexible-array-extensions"
+                    | "-Wnewline-eof"
+                    | "-Wshift-sign-overflow"
+                    | "-Wstring-conversion"
+            ))
+    {
+        return true;
+    }
+
+    false
 }
 
 fn apply_single_host_compiler_flag(hosted: &mut HostedOptions, tok: &str) -> bool {

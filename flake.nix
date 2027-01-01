@@ -188,6 +188,7 @@
           graduation-real-bzip2 = pkgs.gpucc-graduation-real.bzip2;
           graduation-real-xz = pkgs.gpucc-graduation-real.xz;
           graduation-real-zstd = pkgs.gpucc-graduation-real.zstd;
+          graduation-real-zstd-c = pkgs.gpucc-graduation-real.zstd-c;
           graduation-real-numactl = pkgs.gpucc-graduation-real.numactl;
           graduation-real-opencv4 = pkgs.gpucc-graduation-real.opencv4;
           graduation-real-census-zlib = pkgs.gpucc-graduation-real.census.zlib;
@@ -195,6 +196,7 @@
           graduation-real-census-bzip2 = pkgs.gpucc-graduation-real.census.bzip2;
           graduation-real-census-xz = pkgs.gpucc-graduation-real.census.xz;
           graduation-real-census-zstd = pkgs.gpucc-graduation-real.census.zstd;
+          graduation-real-census-zstd-c = pkgs.gpucc-graduation-real.census.zstd-c;
           graduation-real-census-numactl = pkgs.gpucc-graduation-real.census.numactl;
           graduation-real-census-opencv4 = pkgs.gpucc-graduation-real.census.opencv4;
         }

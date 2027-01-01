@@ -989,6 +989,37 @@ struct PendingChunk {
 
 const UNRANKED: u32 = u32::MAX;
 
+/// GNU `ld` `SORT_BY_INIT_PRIORITY` key for `.init_array*`, `.fini_array*`, `.preinit_array*`,
+/// `.ctors*`, and `.dtors*` input sections:
+/// - `.init_array.<N>` / `.fini_array.<N>` / `.preinit_array.<N>` -> ascending `0..=65535`
+/// - `.ctors.<M>` / `.dtors.<M>` -> `65535 - M` (`0..=65535`)
+/// - Unprioritized `.init_array` / `.fini_array` / `.preinit_array` / `.ctors` / `.dtors` -> `UNRANKED` (`u32::MAX`)
+#[inline]
+fn init_fini_priority_key(name: &str) -> u32 {
+    if let Some(rest) = name
+        .strip_prefix(".init_array.")
+        .or_else(|| name.strip_prefix(".fini_array."))
+        .or_else(|| name.strip_prefix(".preinit_array."))
+    {
+        return rest
+            .trim()
+            .parse::<u16>()
+            .map(u32::from)
+            .unwrap_or(u32::from(u16::MAX));
+    }
+    if let Some(rest) = name
+        .strip_prefix(".ctors.")
+        .or_else(|| name.strip_prefix(".dtors."))
+    {
+        return rest
+            .trim()
+            .parse::<u16>()
+            .map(|m| u32::from(u16::MAX - m))
+            .unwrap_or(u32::from(u16::MAX));
+    }
+    UNRANKED
+}
+
 #[inline]
 pub fn compute_static_tls_tprel(
     arch: Arch,
@@ -3775,12 +3806,17 @@ pub fn build_layout(
                 }
                 SegmentKind::RwData | SegmentKind::RwLarge => SHF_ALLOC | SHF_WRITE,
             };
-        // Startup / teardown code and the constructor arrays keep their link order.
-        let order_prio = if sh_type == SHT_NOTE
-            || matches!(
-                out_name.as_str(),
-                ".init" | ".fini" | ".init_array" | ".fini_array" | ".preinit_array" | ".eh_frame"
-            ) {
+        // Startup / teardown code and `.eh_frame` keep link order, while `.init_array.*` /
+        // `.fini_array.*` / `.preinit_array.*` / `.ctors.*` / `.dtors.*` implement GNU ld's
+        // `SORT_BY_INIT_PRIORITY` (ascending priority `0..=65535` ahead of unprioritized `UNRANKED`,
+        // preserving `(obj_id, orig_shndx)` link order within each priority bucket).
+        let order_prio = if matches!(
+            out_name.as_str(),
+            ".init_array" | ".fini_array" | ".preinit_array"
+        ) {
+            init_fini_priority_key(name)
+        } else if sh_type == SHT_NOTE || matches!(out_name.as_str(), ".init" | ".fini" | ".eh_frame")
+        {
             UNRANKED
         } else {
             order_prio_of(sec_id)

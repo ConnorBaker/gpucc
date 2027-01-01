@@ -286,10 +286,133 @@ struct ParsedAttrEffects {
     packed: bool,
     /// `aligned(N)` with a literal power-of-two `N <= 16` (bare `aligned` is the ABI maximum, 16).
     aligned: Option<u64>,
+    /// Preserved declaration/module attributes forwarded in canonical `__attribute__((...))` form to `gpucc-ir`.
+    is_weak: bool,
+    is_gnu_inline: bool,
+    alias_target: Option<String>,
+    symvers: Vec<String>,
+    visibility: Option<String>,
+    ctors: Vec<Option<u16>>,
+    dtors: Vec<Option<u16>>,
     /// A layout attribute `gpucc-ir` cannot lower at all (`aligned(64)`, `vector_size(32)`, `mode(TI)`).
     other_layout_hazard: bool,
     layout_hazard: Option<String>,
     hard_error: Option<String>,
+}
+
+impl ParsedAttrEffects {
+    fn emit_preserved_decl_attr_tokens(
+        &self,
+        is_cxx: bool,
+        after_c_record_kw: bool,
+        emit_c_var_align: bool,
+    ) -> Vec<PpToken> {
+        let mut items: Vec<Vec<PpToken>> = Vec::new();
+        if !is_cxx {
+            if self.keep_vector_size_16 && self.layout_hazard.is_none() {
+                items.push(vec![
+                    mk_ident("__vector_size__", false),
+                    mk_punct("(", false),
+                    mk_num("16", false),
+                    mk_punct(")", false),
+                ]);
+            }
+            if emit_c_var_align
+                && !after_c_record_kw
+                && !self.other_layout_hazard
+                && !self.packed
+                && let Some(al) = self.aligned
+            {
+                items.push(vec![
+                    mk_ident("__aligned__", false),
+                    mk_punct("(", false),
+                    mk_num(&al.to_string(), false),
+                    mk_punct(")", false),
+                ]);
+            }
+            if self.is_weak {
+                items.push(vec![mk_ident("__weak__", false)]);
+            }
+            if self.is_gnu_inline {
+                items.push(vec![mk_ident("__gnu_inline__", false)]);
+            }
+            if let Some(ref target) = self.alias_target {
+                items.push(vec![
+                    mk_ident("__alias__", false),
+                    mk_punct("(", false),
+                    mk_str_lit(target, false),
+                    mk_punct(")", false),
+                ]);
+            }
+            for sv in &self.symvers {
+                items.push(vec![
+                    mk_ident("__symver__", false),
+                    mk_punct("(", false),
+                    mk_str_lit(sv, false),
+                    mk_punct(")", false),
+                ]);
+            }
+            if !after_c_record_kw
+                && let Some(ref vis) = self.visibility
+            {
+                items.push(vec![
+                    mk_ident("__visibility__", false),
+                    mk_punct("(", false),
+                    mk_str_lit(vis, false),
+                    mk_punct(")", false),
+                ]);
+            }
+        }
+        for &prio_opt in &self.ctors {
+            let mut v = vec![mk_ident("__constructor__", false)];
+            if let Some(p) = prio_opt {
+                v.push(mk_punct("(", false));
+                v.push(mk_num(&p.to_string(), false));
+                v.push(mk_punct(")", false));
+            }
+            items.push(v);
+        }
+        for &prio_opt in &self.dtors {
+            let mut v = vec![mk_ident("__destructor__", false)];
+            if let Some(p) = prio_opt {
+                v.push(mk_punct("(", false));
+                v.push(mk_num(&p.to_string(), false));
+                v.push(mk_punct(")", false));
+            }
+            items.push(v);
+        }
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let mut out = vec![
+            mk_ident("__attribute__", true),
+            mk_punct("(", false),
+            mk_punct("(", false),
+        ];
+        for (idx, item) in items.into_iter().enumerate() {
+            if idx > 0 {
+                out.push(mk_punct(",", false));
+            }
+            out.extend(item);
+        }
+        out.push(mk_punct(")", false));
+        out.push(mk_punct(")", false));
+        out
+    }
+}
+
+fn decode_attr_string_tokens(args: &[PpToken]) -> Option<String> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for t in args {
+        let PpTokenKind::StringLit(lit) = &t.kind else {
+            return None;
+        };
+        out.push_str(&decode_c_string_literal(lit));
+    }
+    Some(out)
 }
 
 fn strip_attr_underscores(s: &str) -> &str {
@@ -419,9 +542,58 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                     );
                 }
             }
-            "alias" | "weakref" => {
-                eff.hard_error =
-                    Some(format!("unsupported symbol `{canon}` attribute"));
+            "weakref" => {
+                eff.hard_error = Some("unsupported symbol `weakref` attribute".to_string());
+            }
+            "weak" => {
+                eff.is_weak = true;
+            }
+            "gnu_inline" => {
+                eff.is_gnu_inline = true;
+            }
+            "alias" => match args_opt.and_then(decode_attr_string_tokens) {
+                Some(t) if !t.is_empty() => eff.alias_target = Some(t),
+                _ => {
+                    eff.hard_error =
+                        Some("`alias` attribute requires a non-empty target symbol string".to_string());
+                }
+            },
+            "symver" => match args_opt.and_then(decode_attr_string_tokens) {
+                Some(sv) if sv.contains('@') => eff.symvers.push(sv),
+                _ => {
+                    eff.hard_error =
+                        Some("`symver` attribute requires a `name@VERSION` string".to_string());
+                }
+            },
+            "visibility" => match args_opt.and_then(decode_attr_string_tokens) {
+                Some(v) if matches!(v.as_str(), "default" | "hidden" | "protected" | "internal") => {
+                    eff.visibility = Some(v);
+                }
+                _ => {
+                    eff.hard_error = Some("invalid `visibility` attribute argument".to_string());
+                }
+            },
+            "constructor" | "destructor" => {
+                let prio_res: Result<Option<u16>, String> = match args_opt {
+                    None => Ok(None),
+                    Some(args) if args.is_empty() => Ok(None),
+                    Some(args) => match parse_simple_u64(args) {
+                        Some(p) if p <= u16::MAX as u64 => Ok(Some(p as u16)),
+                        _ => Err(format!(
+                            "`{canon}` attribute priority must be an integer constant in 0..=65535"
+                        )),
+                    },
+                };
+                match prio_res {
+                    Ok(p) => {
+                        if canon == "constructor" {
+                            eff.ctors.push(p);
+                        } else {
+                            eff.dtors.push(p);
+                        }
+                    }
+                    Err(msg) => eff.hard_error = Some(msg),
+                }
             }
             "mode" => {
                 if let Some(args) = args_opt
@@ -658,6 +830,50 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
         return Ok(inner.to_vec());
     }
 
+    // 1b. Split any depth-0 `::` punctuator tokens after the template string into two `:` tokens
+    //     so `asm("..." :: [in] "r"(x) : "memory")` and `asm("..." ::: "memory")` normalize cleanly.
+    let mut expanded_inner: Vec<PpToken>;
+    let inner: &[PpToken] = {
+        let mut has_double_colon = false;
+        let mut d0 = 0i32;
+        for t in inner.iter().skip(pos) {
+            if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+                d0 += 1;
+            } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+                d0 = (d0 - 1).max(0);
+            } else if d0 == 0 && t.is_punct("::") {
+                has_double_colon = true;
+                break;
+            }
+        }
+        if has_double_colon {
+            expanded_inner = Vec::with_capacity(inner.len() + 2);
+            expanded_inner.extend_from_slice(&inner[..pos]);
+            let mut d = 0i32;
+            for t in inner.iter().skip(pos) {
+                if t.is_punct("(") || t.is_punct("[") || t.is_punct("{") {
+                    d += 1;
+                    expanded_inner.push(t.clone());
+                } else if t.is_punct(")") || t.is_punct("]") || t.is_punct("}") {
+                    d = (d - 1).max(0);
+                    expanded_inner.push(t.clone());
+                } else if d == 0 && t.is_punct("::") {
+                    let mut c1 = t.clone();
+                    c1.kind = PpTokenKind::Punct(":".to_string());
+                    let mut c2 = c1.clone();
+                    c2.leading_space = false;
+                    expanded_inner.push(c1);
+                    expanded_inner.push(c2);
+                } else {
+                    expanded_inner.push(t.clone());
+                }
+            }
+            &expanded_inner
+        } else {
+            inner
+        }
+    };
+
     // 2. Scan `: outputs : inputs [: clobbers]` at depth 0 for `[name] "constraint"(expr)`.
     let mut depth = 0i32;
     let mut colon_positions = Vec::new();
@@ -813,13 +1029,20 @@ struct LayoutAttrPlacer {
     brace_open_p1: Vec<usize>,
     /// Per open `{`: `true` unless it opens a `struct` / `union` body at file scope.
     brace_not_record: Vec<bool>,
+    /// Per open `{`: `Some(enum_kw_p1_idx)` when this `{` opens an `enum` body.
+    brace_enum_kw_p1: Vec<Option<usize>>,
     /// Per open `{`: index in `p1` where the member declaration being read starts.
     member_start_p1: Vec<usize>,
     /// `(index of "{", p1.len() just after "}")` of the `struct` / `union` body closed last in the
     /// current declaration.
     last_closed_record: Option<(usize, usize)>,
+    /// `(p1 index of `enum` keyword, p1.len() just after "}")` of the `enum` body closed last in
+    /// the current declaration (`typedef enum { ... } __attribute__((packed)) ucs_status_t;`).
+    last_closed_enum: Option<(usize, usize)>,
     /// Attributes read between `struct` / `union` [Tag] and the body's `{`.
     pending_record: Vec<(bool, Option<u64>)>,
+    /// `packed` read between `enum` [Tag] and the body's `{`.
+    pending_enum_packed: bool,
     /// Attributes read inside the member declaration being read.
     pending_field: Vec<(bool, Option<u64>)>,
     /// `aligned(N)` read inside a body-less file-scope `typedef`.
@@ -828,7 +1051,59 @@ struct LayoutAttrPlacer {
     file_typedef_open: bool,
 }
 
+fn enum_packed_attr_tokens() -> Vec<PpToken> {
+    vec![
+        mk_ident("__attribute__", true),
+        mk_punct("(", false),
+        mk_punct("(", false),
+        mk_ident("__packed__", false),
+        mk_punct(")", false),
+        mk_punct(")", false),
+    ]
+}
+
 impl LayoutAttrPlacer {
+    /// Try to bind `__attribute__((packed))` onto an `enum` definition (works in both C and C++).
+    fn try_place_enum_packed(
+        &mut self,
+        p1: &mut Vec<PpToken>,
+        cur_decl_tokens: &[PpToken],
+        paren_depth: i32,
+        bracket_depth: i32,
+    ) -> Option<Option<(usize, usize)>> {
+        if paren_depth != 0 || bracket_depth != 0 {
+            return None;
+        }
+        // 1. Directly after `}` of an `enum` body (`typedef enum { ... } __attribute__((packed)) ucs_status_t;`).
+        if let Some((enum_kw_idx, after)) = self.last_closed_enum
+            && after == p1.len()
+        {
+            let toks = enum_packed_attr_tokens();
+            let len = toks.len();
+            let insert_at = enum_kw_idx + 1;
+            p1.splice(insert_at..insert_at, toks);
+            self.last_closed_enum = Some((enum_kw_idx, after + len));
+            return Some(Some((insert_at, len)));
+        }
+        // 2. Between `enum` [class|struct] [Tag] and `{`.
+        let n = cur_decl_tokens.len();
+        if n >= 1
+            && (is_ident(&cur_decl_tokens[n - 1], "enum")
+                || (n >= 2
+                    && is_ident(&cur_decl_tokens[n - 2], "enum")
+                    && matches!(cur_decl_tokens[n - 1].kind, PpTokenKind::Ident(_)))
+                || (n >= 3
+                    && is_ident(&cur_decl_tokens[n - 3], "enum")
+                    && (is_ident(&cur_decl_tokens[n - 2], "class")
+                        || is_ident(&cur_decl_tokens[n - 2], "struct"))
+                    && matches!(cur_decl_tokens[n - 1].kind, PpTokenKind::Ident(_))))
+        {
+            self.pending_enum_packed = true;
+            return Some(None);
+        }
+        None
+    }
+
     /// Try to bind one attribute. `Some(insertion)` when consumed, where `insertion` is the
     /// `(index, count)` of marker tokens spliced into `p1` (if any).
     fn place(
@@ -845,7 +1120,14 @@ impl LayoutAttrPlacer {
         if paren_depth != 0 || bracket_depth != 0 {
             return None;
         }
-        // 1. Directly after the `}` of a struct/union body: binds to that type.
+        if packed
+            && aligned.is_none()
+            && let Some(ins) =
+                self.try_place_enum_packed(p1, cur_decl_tokens, paren_depth, bracket_depth)
+        {
+            return Some(ins);
+        }
+        // 1. Directly after the `}` of a struct/union body (`typedef struct { ... } __attribute__((packed)) Alias;`).
         if let Some((open, after)) = self.last_closed_record
             && after == p1.len()
         {
@@ -1023,24 +1305,29 @@ pub fn normalize_tokens_for_ir_with_arch(
             if let Some(mode) = eff.mode {
                 apply_gnu_mode_to_decl(&mut p1, decl_p1_start, mode);
             }
-            if eff.keep_vector_size_16 && eff.layout_hazard.is_none() {
-                let vs_toks = [
-                    mk_ident("__attribute__", true),
-                    mk_punct("(", false),
-                    mk_punct("(", false),
-                    mk_ident("__vector_size__", false),
-                    mk_punct("(", false),
-                    mk_num("16", false),
-                    mk_punct(")", false),
-                    mk_punct(")", false),
-                    mk_punct(")", false),
-                ];
-                for vt in vs_toks {
-                    cur_decl_tokens.push(vt.clone());
-                    p1.push(vt);
+            let after_c_record_kw = !is_cxx
+                && cur_decl_tokens
+                    .last()
+                    .is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
+            let mut layout_placed = false;
+            if is_cxx
+                && !eff.other_layout_hazard
+                && eff.packed
+                && eff.aligned.is_none()
+                && let Some(inserted) = placer.try_place_enum_packed(
+                    &mut p1,
+                    &cur_decl_tokens,
+                    paren_depth,
+                    bracket_depth,
+                )
+            {
+                if let Some((at, len)) = inserted
+                    && decl_p1_start >= at
+                {
+                    decl_p1_start += len;
                 }
-            }
-            if !is_cxx
+                layout_placed = true;
+            } else if !is_cxx
                 && !eff.other_layout_hazard
                 && (eff.packed || eff.aligned.is_some())
                 && let Some(inserted) = placer.place(
@@ -1058,10 +1345,23 @@ pub fn normalize_tokens_for_ir_with_arch(
                 {
                     decl_p1_start += len;
                 }
-                i = close + 1;
-                continue;
+                layout_placed = true;
             }
-            if let Some(haz) = eff.layout_hazard
+            let c_var_align_ok = !is_cxx
+                && !layout_placed
+                && !after_c_record_kw
+                && !eff.other_layout_hazard
+                && !eff.packed
+                && eff.aligned.is_some()
+                && !placer.file_typedef_open
+                && !matches!(brace_stack.last(), Some(BraceContext::Aggregate { .. }));
+            for vt in eff.emit_preserved_decl_attr_tokens(is_cxx, after_c_record_kw, c_var_align_ok) {
+                cur_decl_tokens.push(vt.clone());
+                p1.push(vt);
+            }
+            if !layout_placed
+                && !c_var_align_ok
+                && let Some(haz) = eff.layout_hazard
                 && cur_decl_hazard.is_none()
             {
                 cur_decl_hazard = Some(haz);
@@ -1083,7 +1383,29 @@ pub fn normalize_tokens_for_ir_with_arch(
             if let Some(err) = eff.hard_error {
                 return Err(err);
             }
-            if !is_cxx
+            let after_c_record_kw = !is_cxx
+                && cur_decl_tokens
+                    .last()
+                    .is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
+            let mut layout_placed = false;
+            if is_cxx
+                && !eff.other_layout_hazard
+                && eff.packed
+                && eff.aligned.is_none()
+                && let Some(inserted) = placer.try_place_enum_packed(
+                    &mut p1,
+                    &cur_decl_tokens,
+                    paren_depth,
+                    bracket_depth,
+                )
+            {
+                if let Some((at, len)) = inserted
+                    && decl_p1_start >= at
+                {
+                    decl_p1_start += len;
+                }
+                layout_placed = true;
+            } else if !is_cxx
                 && !eff.other_layout_hazard
                 && (eff.packed || eff.aligned.is_some())
                 && let Some(inserted) = placer.place(
@@ -1101,10 +1423,23 @@ pub fn normalize_tokens_for_ir_with_arch(
                 {
                     decl_p1_start += len;
                 }
-                i = outer_close + 1;
-                continue;
+                layout_placed = true;
             }
-            if let Some(haz) = eff.layout_hazard
+            let c_var_align_ok = !is_cxx
+                && !layout_placed
+                && !after_c_record_kw
+                && !eff.other_layout_hazard
+                && !eff.packed
+                && eff.aligned.is_some()
+                && !placer.file_typedef_open
+                && !matches!(brace_stack.last(), Some(BraceContext::Aggregate { .. }));
+            for vt in eff.emit_preserved_decl_attr_tokens(is_cxx, after_c_record_kw, c_var_align_ok) {
+                cur_decl_tokens.push(vt.clone());
+                p1.push(vt);
+            }
+            if !layout_placed
+                && !c_var_align_ok
+                && let Some(haz) = eff.layout_hazard
                 && cur_decl_hazard.is_none()
             {
                 cur_decl_hazard = Some(haz);
@@ -1206,8 +1541,42 @@ pub fn normalize_tokens_for_ir_with_arch(
                             );
                         }
                         let asm_body = decode_pure_strings();
-                        if !asm_body.trim().is_empty() {
-                            top_level_asms.push(asm_body);
+                        let mut rem_asm_lines: Vec<&str> = Vec::new();
+                        for raw_stmt in asm_body.split(['\n', ';']) {
+                            let stmt = raw_stmt.trim();
+                            if stmt.is_empty() {
+                                continue;
+                            }
+                            if let Some(rest) = stmt.strip_prefix(".symver")
+                                && rest.starts_with(char::is_whitespace)
+                            {
+                                let parts: Vec<&str> = rest.trim().splitn(3, ',').collect();
+                                if parts.len() >= 2 {
+                                    let orig = parts[0].trim();
+                                    let ver = parts[1].trim();
+                                    if !orig.is_empty() && ver.contains('@') && !is_cxx {
+                                        p1.extend([
+                                            mk_ident("__attribute__", true),
+                                            mk_punct("(", false),
+                                            mk_punct("(", false),
+                                            mk_ident("__symver_pair__", false),
+                                            mk_punct("(", false),
+                                            mk_str_lit(orig, false),
+                                            mk_punct(",", false),
+                                            mk_str_lit(ver, false),
+                                            mk_punct(")", false),
+                                            mk_punct(")", false),
+                                            mk_punct(")", false),
+                                            mk_punct(";", false),
+                                        ]);
+                                        continue;
+                                    }
+                                }
+                            }
+                            rem_asm_lines.push(stmt);
+                        }
+                        if !rem_asm_lines.is_empty() {
+                            top_level_asms.push(rem_asm_lines.join("\n"));
                         }
                         i = close_paren + 1;
                         if i < n && tokens[i].is_punct(";") {
@@ -1519,22 +1888,47 @@ pub fn normalize_tokens_for_ir_with_arch(
             };
 
             // A `struct` / `union` (not `enum`) body: the last record keyword decides.
-            let opens_record = matches!(bctx, BraceContext::Aggregate { .. })
-                && cur_decl_tokens
-                    .iter()
+            let last_agg_kw = if matches!(bctx, BraceContext::Aggregate { .. }) {
+                cur_decl_tokens.iter().rev().find(|t| {
+                    is_ident(t, "struct")
+                        || is_ident(t, "union")
+                        || is_ident(t, "class")
+                        || is_ident(t, "enum")
+                })
+            } else {
+                None
+            };
+            let opens_record =
+                last_agg_kw.is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
+            let opens_enum = last_agg_kw.is_some_and(|t| is_ident(t, "enum"));
+            let enum_kw_p1_idx = if opens_enum {
+                (decl_p1_start..p1.len())
                     .rev()
-                    .find(|t| {
-                        is_ident(t, "struct")
-                            || is_ident(t, "union")
-                            || is_ident(t, "class")
-                            || is_ident(t, "enum")
-                    })
-                    .is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
+                    .find(|&k| is_ident(&p1[k], "enum"))
+            } else {
+                None
+            };
             brace_stack.push(bctx);
             p1.push(tok.clone());
-            placer.brace_open_p1.push(p1.len() - 1);
+            let mut open_brace_p1_idx = p1.len() - 1;
+            if std::mem::take(&mut placer.pending_enum_packed) {
+                if let Some(ekw) = enum_kw_p1_idx {
+                    let toks = enum_packed_attr_tokens();
+                    let len = toks.len();
+                    p1.splice(ekw + 1..ekw + 1, toks);
+                    open_brace_p1_idx += len;
+                } else {
+                    return Err(
+                        "unsupported placement of `packed` attribute (expected `enum` definition)"
+                            .to_string(),
+                    );
+                }
+            }
+            placer.brace_open_p1.push(open_brace_p1_idx);
             placer.brace_not_record.push(!opens_record);
+            placer.brace_enum_kw_p1.push(enum_kw_p1_idx);
             placer.last_closed_record = None;
+            placer.last_closed_enum = None;
             if !placer.pending_record.is_empty() {
                 if !opens_record {
                     return Err(
@@ -1569,6 +1963,7 @@ pub fn normalize_tokens_for_ir_with_arch(
             p1.push(tok.clone());
             let open_p1 = placer.brace_open_p1.pop();
             let not_record = placer.brace_not_record.pop().unwrap_or(true);
+            let enum_kw_p1 = placer.brace_enum_kw_p1.pop().flatten();
             placer.member_start_p1.pop();
             if !placer.pending_field.is_empty() {
                 return Err(
@@ -1580,6 +1975,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                 (Some(open), false) => Some((open, p1.len())),
                 _ => None,
             };
+            placer.last_closed_enum = enum_kw_p1.map(|ekw| (ekw, p1.len()));
             if brace_stack.is_empty() && !matches!(popped, Some(BraceContext::Aggregate { .. })) {
                 placer.file_typedef_open = false;
             }
@@ -1610,9 +2006,10 @@ pub fn normalize_tokens_for_ir_with_arch(
             p1.push(tok.clone());
 
             // Bind pending C `packed` / `aligned(N)` attributes of the declaration just closed.
-            if !placer.pending_record.is_empty() {
+            if !placer.pending_record.is_empty() || placer.pending_enum_packed {
+                placer.pending_enum_packed = false;
                 return Err(
-                    "unsupported placement of a `packed` / `aligned` attribute (on a `struct` / `union` reference without a body)"
+                    "unsupported placement of a `packed` / `aligned` attribute (on a `struct` / `union` / `enum` reference without a body)"
                         .to_string(),
                 );
             }
@@ -1650,6 +2047,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                 p1.insert(at, mk_ident(&format!("__gpucc_typedef_aligned_{n}__"), true));
             }
             placer.last_closed_record = None;
+            placer.last_closed_enum = None;
             if brace_stack.is_empty() {
                 placer.file_typedef_open = false;
             }
@@ -2844,10 +3242,11 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     Ok(out)
 }
 
-/// GCC / Clang AArch64 builtin vector types `gpucc-ir` has no representation for: the fixed
-/// 128-bit AdvSIMD `__Float32x4_t` / `__Float64x2_t` and the sizeless SVE `__SV*_t` family.
+/// GCC / Clang AArch64 builtin vector & ACLE opaque register types `gpucc-ir` has no
+/// representation for: fixed 128-bit AdvSIMD `__Float32x4_t` / `__Float64x2_t`, sizeless SVE
+/// `__SV*_t`, and `<arm_acle.h>` 512-bit `__arm_data512_t`.
 fn is_unrepresentable_builtin_vector_type(name: &str) -> bool {
-    matches!(name, "__Float32x4_t" | "__Float64x2_t")
+    matches!(name, "__Float32x4_t" | "__Float64x2_t" | "__arm_data512_t")
         || (name.starts_with("__SV") && name.ends_with("_t"))
 }
 

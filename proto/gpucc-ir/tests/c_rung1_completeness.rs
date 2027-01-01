@@ -684,20 +684,33 @@ fn rung1_layout_markers_keep_exact_layout_or_are_rejected() {
              }\n",
             arch,
         );
-        // A packed member that would sit at an unaligned offset needs unaligned loads/stores.
-        must_reject(
-            "packed struct with misaligned int",
+        // Unaligned packed scalar members compile natively on host AArch64 and x86-64,
+        // while remaining rejected inside GPU device kernels.
+        must_compile(
+            "packed struct with misaligned int on host",
             "struct Pkt { __gpucc_struct_packed__; char a; int b; };\n\
-             int f(struct Pkt *p) { return p->b; }\n",
+             int f(struct Pkt *p) { return p->b + (int)sizeof(struct Pkt); }\n",
+            arch,
+        );
+        must_reject(
+            "packed struct with misaligned int in GPU kernel",
+            "struct Pkt { __gpucc_struct_packed__; char a; int b; };\n\
+             __global__ void k(struct Pkt *p, int *out) { *out = p->b; }\n",
             arch,
             "packed",
         );
-        must_reject(
-            "packed struct with bit-fields",
+        must_compile(
+            "packed struct with bit-fields and by-value ABI on host",
             "struct Pb { __gpucc_struct_packed__; unsigned a : 3; unsigned b : 9; };\n\
-             int f(struct Pb *p) { return p->a; }\n",
+             struct Pb f(struct Pb v) { v.b += v.a; return v; }\n",
             arch,
-            "",
+        );
+        must_reject(
+            "packed struct with bit-fields in GPU kernel",
+            "struct Pb { __gpucc_struct_packed__; unsigned a : 3; unsigned b : 9; };\n\
+             __global__ void k(struct Pb *p, int *out) { *out = (int)p->b; }\n",
+            arch,
+            "packed",
         );
         // Exact layout, but no by-value calling convention for layout-altered aggregates.
         must_reject(

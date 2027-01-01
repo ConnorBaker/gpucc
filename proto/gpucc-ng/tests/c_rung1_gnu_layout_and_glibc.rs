@@ -123,36 +123,20 @@ fn rung1_unimplemented_layout_attribute_uses_stay_rejected() {
     let dir = scratch("layout_reject");
     let cases: &[(&str, &str)] = &[
         (
-            "packed_moves_member.c",
-            "struct __attribute__((packed)) Pkt { char a; int b; };\nint f(struct Pkt *p) { return p->b; }\n",
-        ),
-        (
-            "field_packed_moves_member.c",
-            "struct S { char a; int b __attribute__((packed)); };\nint f(struct S *p) { return p->b; }\n",
-        ),
-        (
-            "packed_by_value_return.c",
-            "typedef struct { unsigned u; } __attribute__((packed)) un32;\nun32 f(un32 *p) { return *p; }\n",
-        ),
-        (
-            "packed_by_value_param.c",
-            "typedef struct { unsigned u; } __attribute__((packed)) un32;\nunsigned f(un32 v) { return v.u; }\n",
-        ),
-        (
             "aligned_by_value_param.c",
             "struct A { long x; } __attribute__((aligned(16)));\nlong f(struct A v) { return v.x; }\n",
         ),
         (
-            "packed_bitfield.c",
-            "struct __attribute__((packed)) B { unsigned a : 3; unsigned b : 13; };\nint f(struct B *p) { return p->a; }\n",
+            "aligned_bitfield.c",
+            "struct B { unsigned a : 3; unsigned b : 13 __attribute__((aligned(8))); };\nint f(struct B *p) { return p->a; }\n",
         ),
         (
             "aligned_64_struct.c",
             "struct A { long x; } __attribute__((aligned(64)));\nlong f(struct A *p) { return p->x; }\n",
         ),
         (
-            "aligned_variable.c",
-            "static int x __attribute__((aligned(16)));\nint f(void) { return x; }\n",
+            "aligned_64_variable.c",
+            "static int x __attribute__((aligned(64)));\nint f(void) { return x; }\n",
         ),
         (
             "int128_arithmetic.c",

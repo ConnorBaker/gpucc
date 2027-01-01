@@ -107,9 +107,19 @@ pub fn emit_x86_64_elf_full<B: ComputeBackend>(
             local_syms.insert(g.name.as_str());
         }
     }
+    for al in &module.symbol_aliases {
+        if !al.is_symver && al.linkage == Some(SymLinkage::Local) {
+            local_syms.insert(al.alias_name.as_str());
+        }
+    }
     if !emit_freestanding_start {
         obj.init_array_funcs = module.init_array_funcs.clone();
+        obj.ctors = module.ctors.clone();
+        obj.dtors = module.dtors.clone();
     }
+    obj.symbol_aliases = module.symbol_aliases.clone();
+    obj.sym_visibilities = module.sym_visibilities.clone();
+    obj.weak_externs.extend(module.weak_externs.iter().cloned());
     obj.embedded_fatbin = module.embedded_fatbin.clone();
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
@@ -279,6 +289,7 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                 let (sz, _, abi) = inst.call_arg_struct_abi();
                 if let SysVStructArg::StackWords(words) = classify_sysv_struct_arg(
                     sz,
+                    abi.sysv_memory,
                     abi.sysv_eb0_sse,
                     abi.sysv_eb1_sse,
                     &mut cur_int,
@@ -350,13 +361,14 @@ fn emit_x86_small_struct_call_capture(
 
 fn classify_sysv_struct_arg(
     byte_size: u32,
+    sysv_memory: bool,
     eb0_sse: bool,
     eb1_sse: bool,
     int_i: &mut usize,
     xmm_i: &mut u8,
 ) -> SysVStructArg {
     let words = byte_size.div_ceil(8).max(1) as usize;
-    if words > 2 {
+    if sysv_memory || words > 2 {
         return SysVStructArg::StackWords(words as u32);
     }
     let need_int = usize::from(!eb0_sse) + usize::from(words == 2 && !eb1_sse);
@@ -461,6 +473,7 @@ fn emit_x86_64_function(
             let abi = pty.decode_struct_param_abi(sz);
             match classify_sysv_struct_arg(
                 sz,
+                abi.sysv_memory,
                 abi.sysv_eb0_sse,
                 abi.sysv_eb1_sse,
                 &mut int_i,
@@ -1390,6 +1403,45 @@ fn emit_x86_64_inst(
                 }
             }
         }
+        MirOp::AtomicFetchAdd if inst.aux == crate::mir::ATOMIC_RMW_CAS => {
+            let rptr = x86_load_gpr(code, frame, inst.src0, R10);
+            let rdes = x86_load_gpr(code, frame, inst.src1, RCX);
+            if rdes != RCX {
+                emit_mov_reg(code, is64, RCX, rdes);
+            }
+            let rexp = x86_load_gpr(code, frame, inst.dst, RAX);
+            if rexp != RAX {
+                emit_mov_reg(code, is64, RAX, rexp);
+            }
+            code.push(0xF0); // lock
+            if matches!(inst.ty, MirType::I8 | MirType::U8) {
+                let b = (rptr >> 3) & 1;
+                if b != 0 {
+                    code.push(0x40 | b);
+                }
+                code.extend_from_slice(&[0x0F, 0xB0]); // cmpxchg %cl, (rptr)
+                emit_mem_modrm(code, RCX, rptr, 0);
+            } else {
+                if matches!(inst.ty, MirType::I16 | MirType::U16) {
+                    code.push(0x66);
+                }
+                emit_rex(code, is64, RCX, rptr);
+                code.extend_from_slice(&[0x0F, 0xB1]); // cmpxchg %cx/%ecx/%rcx, (rptr)
+                emit_mem_modrm(code, RCX, rptr, 0);
+            }
+            match inst.ty {
+                MirType::I8 => emit_ext_rr(code, false, 0xBE, RAX, RAX),
+                MirType::U8 => emit_ext_rr(code, false, 0xB6, RAX, RAX),
+                MirType::I16 => emit_ext_rr(code, false, 0xBF, RAX, RAX),
+                MirType::U16 => emit_ext_rr(code, false, 0xB7, RAX, RAX),
+                _ => {}
+            }
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if rd != RAX {
+                emit_mov_reg(code, is64, rd, RAX);
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::AtomicFetchAdd if inst.aux == crate::mir::ATOMIC_RMW_XCHG => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
             let rv = x86_load_gpr(code, frame, inst.src1, R11);
@@ -1424,11 +1476,84 @@ fn emit_x86_64_inst(
             }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
+        MirOp::AtomicFetchAdd
+            if matches!(
+                inst.aux,
+                crate::mir::ATOMIC_RMW_AND
+                    | crate::mir::ATOMIC_RMW_OR
+                    | crate::mir::ATOMIC_RMW_XOR
+                    | crate::mir::ATOMIC_RMW_NAND
+            ) =>
+        {
+            let rptr = x86_load_gpr(code, frame, inst.src0, R10);
+            let rv = x86_load_gpr(code, frame, inst.src1, R11);
+            if rv != R11 {
+                emit_mov_reg(code, is64, R11, rv);
+            }
+            // Initial load of `*rptr` into `%rax`:
+            match inst.ty {
+                MirType::I8 | MirType::U8 => emit_ext_mem_load(code, 0xB6, RAX, rptr),
+                MirType::I16 | MirType::U16 => emit_ext_mem_load(code, 0xB7, RAX, rptr),
+                MirType::I32 | MirType::U32 => emit_mem_load(code, false, RAX, rptr, 0),
+                _ => emit_mem_load(code, true, RAX, rptr, 0),
+            }
+            // `loop: mov %rax, %rcx; <op> %r11, %rcx; lock cmpxchg %rcx{b,w,d,}, (rptr); jne loop`
+            let loop_off = code.len();
+            emit_mov_reg(code, is64, RCX, RAX);
+            match inst.aux {
+                crate::mir::ATOMIC_RMW_AND => emit_alu_rr(code, is64, 0x21, RCX, R11),
+                crate::mir::ATOMIC_RMW_OR => emit_alu_rr(code, is64, 0x09, RCX, R11),
+                crate::mir::ATOMIC_RMW_XOR => emit_alu_rr(code, is64, 0x31, RCX, R11),
+                crate::mir::ATOMIC_RMW_NAND => {
+                    emit_alu_rr(code, is64, 0x21, RCX, R11);
+                    if is64 {
+                        code.push(0x48);
+                    }
+                    code.extend_from_slice(&[0xF7, 0xD1]); // not %rcx/%ecx
+                }
+                _ => unreachable!(),
+            }
+            code.push(0xF0); // lock
+            if matches!(inst.ty, MirType::I8 | MirType::U8) {
+                let b = (rptr >> 3) & 1;
+                if b != 0 {
+                    code.push(0x40 | b);
+                }
+                code.extend_from_slice(&[0x0F, 0xB0]); // cmpxchg r8, r/m8 (`%cl`)
+                emit_mem_modrm(code, RCX, rptr, 0);
+            } else {
+                if matches!(inst.ty, MirType::I16 | MirType::U16) {
+                    code.push(0x66);
+                }
+                emit_rex(code, is64, RCX, rptr);
+                code.extend_from_slice(&[0x0F, 0xB1]); // cmpxchg r{16,32,64}, r/m
+                emit_mem_modrm(code, RCX, rptr, 0);
+            }
+            let rel8 = (loop_off as isize - (code.len() as isize + 2)) as i8;
+            code.extend_from_slice(&[0x75, rel8 as u8]); // jne loop
+
+            match inst.ty {
+                MirType::I8 => emit_ext_rr(code, false, 0xBE, RAX, RAX),
+                MirType::U8 => emit_ext_rr(code, false, 0xB6, RAX, RAX),
+                MirType::I16 => emit_ext_rr(code, false, 0xBF, RAX, RAX),
+                MirType::U16 => emit_ext_rr(code, false, 0xB7, RAX, RAX),
+                _ => {}
+            }
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if rd != RAX {
+                emit_mov_reg(code, is64, rd, RAX);
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::AtomicFetchAdd => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
             let rv = x86_load_gpr(code, frame, inst.src1, R11);
             if rv != R11 {
                 emit_mov_reg(code, is64, R11, rv);
+            }
+            if inst.aux == crate::mir::ATOMIC_RMW_SUB {
+                emit_rex(code, is64, 0, R11);
+                code.extend_from_slice(&[0xF7, 0xD8 | (R11 & 7)]); // neg %r11
             }
             code.push(0xF0); // lock prefix
             if matches!(inst.ty, MirType::I8 | MirType::U8) {
@@ -1443,6 +1568,13 @@ fn emit_x86_64_inst(
                 emit_rex(code, is64, R11, rptr);
                 code.extend_from_slice(&[0x0F, 0xC1]); // xadd
                 emit_mem_modrm(code, R11, rptr, 0);
+            }
+            match inst.ty {
+                MirType::I8 => emit_ext_rr(code, false, 0xBE, R11, R11),
+                MirType::U8 => emit_ext_rr(code, false, 0xB6, R11, R11),
+                MirType::I16 => emit_ext_rr(code, false, 0xBF, R11, R11),
+                MirType::U16 => emit_ext_rr(code, false, 0xB7, R11, R11),
+                _ => {}
             }
             let rd = x86_dst_gpr(frame, inst.dst, R10);
             if rd != R11 {
@@ -1512,6 +1644,7 @@ fn emit_x86_64_inst(
             let src_ptr = x86_load_gpr(code, frame, inst.src0, R10);
             match classify_sysv_struct_arg(
                 sz,
+                abi.sysv_memory,
                 abi.sysv_eb0_sse,
                 abi.sysv_eb1_sse,
                 call_int_i,

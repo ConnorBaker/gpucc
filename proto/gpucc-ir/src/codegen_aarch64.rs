@@ -93,9 +93,19 @@ pub fn emit_aarch64_elf_full<B: ComputeBackend>(
             local_syms.insert(g.name.as_str());
         }
     }
+    for al in &module.symbol_aliases {
+        if !al.is_symver && al.linkage == Some(SymLinkage::Local) {
+            local_syms.insert(al.alias_name.as_str());
+        }
+    }
     if !emit_freestanding_start {
         obj.init_array_funcs = module.init_array_funcs.clone();
+        obj.ctors = module.ctors.clone();
+        obj.dtors = module.dtors.clone();
     }
+    obj.symbol_aliases = module.symbol_aliases.clone();
+    obj.sym_visibilities = module.sym_visibilities.clone();
+    obj.weak_externs.extend(module.weak_externs.iter().cloned());
     obj.embedded_fatbin = module.embedded_fatbin.clone();
 
     let mut rodata_str_ids = Vec::with_capacity(module.rodata_strings.len());
@@ -1606,6 +1616,62 @@ fn emit_aarch64_inst(
                 (size_bits << 30) | 0x089F_FC00 | ((rptr as u32) << 5) | (rv as u32), // stlr{b,h,}
             );
         }
+        MirOp::AtomicFetchAdd if inst.aux == crate::mir::ATOMIC_RMW_CAS => {
+            let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rdes = load_src_gpr(code, frame, inst.src1, SCRATCH1);
+            if rptr != SCRATCH0 {
+                push_u32(code, enc_mov_reg(true, SCRATCH0, rptr));
+            }
+            if rdes != SCRATCH1 {
+                push_u32(code, enc_mov_reg(is64, SCRATCH1, rdes));
+            }
+            let rexp = load_src_gpr(code, frame, inst.dst, 2);
+            if rexp != 2 {
+                push_u32(code, enc_mov_reg(is64, 2, rexp));
+            }
+            match inst.ty {
+                MirType::I8 | MirType::U8 => push_u32(code, 0x1200_1C42), // and w2, w2, #0xff
+                MirType::I16 | MirType::U16 => push_u32(code, 0x1200_3C42), // and w2, w2, #0xffff
+                _ => {}
+            }
+            let size_bits: u32 = match inst.ty {
+                MirType::I8 | MirType::U8 => 0,
+                MirType::I16 | MirType::U16 => 1,
+                MirType::I32 | MirType::U32 => 2,
+                _ => 3,
+            };
+            let sf = if is64 { 1u32 << 31 } else { 0 };
+            // 1. `loop: ldaxr{b,h,} x8/w8, [x16]`
+            push_u32(
+                code,
+                (size_bits << 30) | 0x085F_FC00 | ((SCRATCH0 as u32) << 5) | 8,
+            );
+            // 2. `cmp x8/w8, x2/w2`
+            push_u32(code, sf | 0x6B00_001F | (2 << 16) | (8 << 5));
+            // 3. `b.ne done` (+3 words)
+            push_u32(code, 0x5400_0001 | (3 << 5));
+            // 4. `stlxr{b,h,} w1, x17/w17, [x16]`
+            push_u32(
+                code,
+                (size_bits << 30)
+                    | 0x0800_FC00
+                    | (1 << 16)
+                    | ((SCRATCH0 as u32) << 5)
+                    | (SCRATCH1 as u32),
+            );
+            // 5. `cbnz w1, loop` (-4 words)
+            let back4 = (-4i32 as u32) & 0x7_FFFF;
+            push_u32(code, 0x3500_0000 | (back4 << 5) | 1);
+            // 6. `done:` sign-extend narrow signed loads.
+            match inst.ty {
+                MirType::I8 => push_u32(code, 0x1300_1C00 | (8 << 5) | 8),
+                MirType::I16 => push_u32(code, 0x1300_3C00 | (8 << 5) | 8),
+                _ => {}
+            }
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            push_u32(code, enc_mov_reg(is64, rd, 8));
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::AtomicFetchAdd if inst.aux == crate::mir::ATOMIC_RMW_XCHG => {
             let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             let rv = load_src_gpr(code, frame, inst.src1, SCRATCH1);
@@ -1664,21 +1730,49 @@ fn emit_aarch64_inst(
                 _ => 3,
             };
             let sf = if is64 { 1u32 << 31 } else { 0 };
-            // 1. `loop: ldaxr x8/w8, [x16]`
+            // 1. `loop: ldaxr{b,h,} x8/w8, [x16]`
             push_u32(
                 code,
                 (size_bits << 30) | 0x085F_FC00 | ((SCRATCH0 as u32) << 5) | 8,
             );
-            // 2. `add x0/w0, x8/w8, x17/w17`
-            push_u32(code, sf | 0x0B00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
-            // 3. `stlxr w1, x0/w0, [x16]`
+            // 2. Compute new value into `x0/w0`:
+            let mut loop_words = 3i32;
+            match inst.aux {
+                crate::mir::ATOMIC_RMW_SUB => {
+                    push_u32(code, sf | 0x4B00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+                }
+                crate::mir::ATOMIC_RMW_AND => {
+                    push_u32(code, sf | 0x0A00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+                }
+                crate::mir::ATOMIC_RMW_OR => {
+                    push_u32(code, sf | 0x2A00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+                }
+                crate::mir::ATOMIC_RMW_XOR => {
+                    push_u32(code, sf | 0x4A00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+                }
+                crate::mir::ATOMIC_RMW_NAND => {
+                    push_u32(code, sf | 0x0A00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+                    push_u32(code, sf | 0x2A20_0000 | (31 << 5)); // mvn x0/w0, x0/w0
+                    loop_words = 4;
+                }
+                _ => {
+                    // `ATOMIC_RMW_ADD` (`0`)
+                    push_u32(code, sf | 0x0B00_0000 | ((SCRATCH1 as u32) << 16) | (8 << 5));
+                }
+            }
+            // 3. `stlxr{b,h,} w1, x0/w0, [x16]`
             push_u32(
                 code,
                 (size_bits << 30) | 0x0800_FC00 | (1 << 16) | ((SCRATCH0 as u32) << 5),
             );
-            // 4. `cbnz w1, #-12` (-3 words)
-            let back3 = (-3i32 as u32) & 0x7_FFFF;
-            push_u32(code, 0x3500_0000 | (back3 << 5) | 1);
+            // 4. `cbnz w1, #-(loop_words * 4)`
+            let back = ((-loop_words) as u32) & 0x7_FFFF;
+            push_u32(code, 0x3500_0000 | (back << 5) | 1);
+            match inst.ty {
+                MirType::I8 => push_u32(code, 0x1300_1C00 | (8 << 5) | 8),
+                MirType::I16 => push_u32(code, 0x1300_3C00 | (8 << 5) | 8),
+                _ => {}
+            }
 
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
             push_u32(code, enc_mov_reg(is64, rd, 8));

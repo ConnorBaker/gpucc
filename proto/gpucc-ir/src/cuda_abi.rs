@@ -482,21 +482,39 @@ pub fn parse_inline_ptx_asm_spans(
         return Err("expected string literal template inside `asm(...)`".to_string());
     }
 
-    // Split optional `: outputs : inputs : clobbers` sections at `inner_d`.
+    // Split optional `: outputs : inputs : clobbers` sections at `inner_d`, including
+    // adjacent colons lexed as `TokKind::ColonColon` (e.g. `asm volatile ("dmb ish" ::: "memory")`
+    // or `asm volatile ("dc cvau, %0" :: "r"(ptr) : "memory")`).
     let mut colon_sections: Vec<(usize, usize)> = Vec::new();
     if pos < rparen {
-        if tokens.kinds[pos] != TokKind::Colon {
-            return Err("expected `:` or `)` after `asm` template string".to_string());
+        let first_colons = match tokens.kinds[pos] {
+            TokKind::Colon => 1usize,
+            TokKind::ColonColon => 2usize,
+            _ => return Err("expected `:` or `)` after `asm` template string".to_string()),
+        };
+        if first_colons == 2 {
+            colon_sections.push((pos + 1, pos + 1));
         }
         let mut sec_start = pos + 1;
         let mut k = pos + 1;
-        while k <= rparen {
-            if k == rparen || (dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Colon) {
-                colon_sections.push((sec_start, k));
-                sec_start = k + 1;
+        while k < rparen {
+            if dyck.depth[k] == inner_d {
+                match tokens.kinds[k] {
+                    TokKind::Colon => {
+                        colon_sections.push((sec_start, k));
+                        sec_start = k + 1;
+                    }
+                    TokKind::ColonColon => {
+                        colon_sections.push((sec_start, k));
+                        colon_sections.push((k + 1, k + 1));
+                        sec_start = k + 1;
+                    }
+                    _ => {}
+                }
             }
             k += 1;
         }
+        colon_sections.push((sec_start, rparen));
     }
     if colon_sections.len() > 3 {
         return Err("too many `:` sections in inline `asm` statement".to_string());

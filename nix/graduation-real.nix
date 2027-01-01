@@ -180,6 +180,10 @@ let
       bzip2 = pkgs.bzip2.override { stdenv = targetStdenv; };
       xz = pkgs.xz.override { stdenv = targetStdenv; };
       zstd = pkgs.zstd.override { stdenv = targetStdenv; };
+      zstd-c = pkgs.zstd.override {
+        stdenv = targetStdenv;
+        buildContrib = false;
+      };
       numactl = pkgs.numactl.override { stdenv = targetStdenv; };
 
       # Rung 3c OpenCV 4 (self-contained CPU C++17 core, universal SIMD intrinsics & multi-ISA dispatch).
@@ -885,6 +889,7 @@ let
     "bzip2"
     "xz"
     "zstd"
+    "zstd-c"
     "numactl"
   ]
   ++ lib.optionals hasLinuxRdma [

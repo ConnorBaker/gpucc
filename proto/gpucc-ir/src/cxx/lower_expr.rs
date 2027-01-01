@@ -677,6 +677,24 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
 
+            if let Some(gidx) =
+                self.compiler
+                    .resolve_cxx_global_var_fq(&self.ns_path, single, false)
+            {
+                let (ref gsym, ref g_cxx_ty, g_hir_ty) =
+                    self.compiler.cxx_global_vars[gidx as usize];
+                let sym = gsym.clone();
+                let cxx_ty = g_cxx_ty.clone();
+                let is_arr = matches!(cxx_ty.unqualified(), CxxType::Array(..));
+                let op = self.push_op(HirOpKind::GlobalVar(sym.clone()), g_hir_ty);
+                return Ok(LoweredVal {
+                    op,
+                    cxx_ty,
+                    is_lval: !is_arr,
+                    lval: (!is_arr).then(|| HirLValue::GlobalVar(sym)),
+                });
+            }
+
             if let Some(cidx) = self.compiler.resolve_constant_var_fq(&self.ns_path, single, false)
             {
                 let cv = &self.compiler.constant_vars[cidx as usize];
@@ -789,6 +807,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             .map(|(s, _)| s.as_str())
             .collect::<Vec<_>>()
             .join("::");
+        if let Some(gidx) =
+            self.compiler
+                .resolve_cxx_global_var_fq(&self.ns_path, &rel, qn.global_root)
+        {
+            let (ref gsym, ref g_cxx_ty, g_hir_ty) =
+                self.compiler.cxx_global_vars[gidx as usize];
+            let sym = gsym.clone();
+            let cxx_ty = g_cxx_ty.clone();
+            let is_arr = matches!(cxx_ty.unqualified(), CxxType::Array(..));
+            let op = self.push_op(HirOpKind::GlobalVar(sym.clone()), g_hir_ty);
+            return Ok(LoweredVal {
+                op,
+                cxx_ty,
+                is_lval: !is_arr,
+                lval: (!is_arr).then(|| HirLValue::GlobalVar(sym)),
+            });
+        }
         if let Some(cidx) =
             self.compiler
                 .resolve_constant_var_fq(&self.ns_path, &rel, qn.global_root)

@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::constexpr_eval::{ConstEnv, ConstIntKind, ConstVal};
 use crate::hir::{
-    ExecSpace, HirConstantVar, HirExternFunc, HirFnSig, HirFunc, HirGlobalVar, HirTypeTable,
-    StructId, SymLinkage, TypeId,
+    ExecSpace, HirConstantVar, HirExternFunc, HirFnSig, HirFunc, HirGlobalVar, HirInitFiniEntry,
+    HirTypeTable, StructId, SymLinkage, TypeId,
 };
 use crate::itanium_mangle::{BuiltinType, FnRefQual, MangleTemplateArg, MangleType, NameSegment};
 
@@ -715,6 +715,10 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) const_env: ConstEnv,
     pub(super) rodata_strings: Vec<String>,
     pub(super) globals: Vec<HirGlobalVar>,
+    pub(super) ctors: Vec<HirInitFiniEntry>,
+    pub(super) dtors: Vec<HirInitFiniEntry>,
+    pub(super) cxx_global_vars: Vec<(String, CxxType, TypeId)>,
+    pub(super) cxx_global_var_by_fq: HashMap<String, u32>,
     pub(super) constant_vars: Vec<HirConstantVar>,
     pub(super) constant_var_cxx_tys: Vec<CxxType>,
     pub(super) constant_var_by_fq: HashMap<String, u32>,
@@ -782,6 +786,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             const_env: ConstEnv::new(),
             rodata_strings: Vec::new(),
             globals: Vec::new(),
+            ctors: Vec::new(),
+            dtors: Vec::new(),
+            cxx_global_vars: Vec::new(),
+            cxx_global_var_by_fq: HashMap::new(),
             constant_vars: Vec::new(),
             constant_var_cxx_tys: Vec::new(),
             constant_var_by_fq: HashMap::new(),
@@ -981,6 +989,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         for pfx in self.search_namespaces(ns) {
             let cand = join_ns_name(&pfx, rel);
             if let Some(&idx) = self.constant_var_by_fq.get(&cand) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    pub(super) fn resolve_cxx_global_var_fq(
+        &self,
+        ns: &[String],
+        rel: &str,
+        global_root: bool,
+    ) -> Option<u32> {
+        if global_root {
+            return self.cxx_global_var_by_fq.get(rel).copied();
+        }
+        for pfx in self.search_namespaces(ns) {
+            let cand = join_ns_name(&pfx, rel);
+            if let Some(&idx) = self.cxx_global_var_by_fq.get(&cand) {
                 return Some(idx);
             }
         }
@@ -1282,6 +1308,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         .as_i64()?;
                     if n <= 0 {
                         return Err(format!("non-positive array bound {n}"));
+                    }
+                    if n > i64::from(i32::MAX) {
+                        return Err(format!("array bound {n} is too large"));
+                    }
+                    let elem_hir = elem.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                    let elem_sz = u64::from(self.types.size_of(elem_hir).max(1));
+                    if elem_sz.saturating_mul(n as u64) > u64::from(i32::MAX as u32) {
+                        return Err(format!("size of array of {n} elements is too large"));
                     }
                     n as u32
                 } else {

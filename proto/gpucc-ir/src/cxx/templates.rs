@@ -168,6 +168,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let mut next_val: i128 = 0;
         let mut enumerators = HashMap::with_capacity(enum_ast.enumerators.len());
 
+        let mut raw_vals: Vec<i128> = Vec::with_capacity(enum_ast.enumerators.len());
         for (ename, opt_expr) in &enum_ast.enumerators {
             let raw_val = if let Some(init_e) = opt_expr {
                 self.eval_cxx_constexpr(
@@ -181,6 +182,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             } else {
                 next_val
             };
+            raw_vals.push(raw_val);
             let cv = ConstVal::typed_int(raw_val, ck);
             next_val = cv.as_i128()? + 1;
             locals.insert(ename.clone(), cv.clone());
@@ -207,6 +209,39 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     self.const_env.insert_const(fq, cv);
                 }
             }
+        }
+
+        if enum_ast.is_packed && enum_ast.underlying_ty.is_none() {
+            let has_neg = raw_vals.iter().any(|&v| v < 0);
+            let packed_bt = if !has_neg {
+                if raw_vals.iter().all(|&v| v <= i128::from(u8::MAX)) {
+                    BuiltinType::UChar
+                } else if raw_vals.iter().all(|&v| v <= i128::from(u16::MAX)) {
+                    BuiltinType::UShort
+                } else if raw_vals.iter().all(|&v| v <= i128::from(u32::MAX)) {
+                    BuiltinType::UInt
+                } else {
+                    BuiltinType::ULong
+                }
+            } else if raw_vals
+                .iter()
+                .all(|&v| v >= i128::from(i8::MIN) && v <= i128::from(i8::MAX))
+            {
+                BuiltinType::SChar
+            } else if raw_vals
+                .iter()
+                .all(|&v| v >= i128::from(i16::MIN) && v <= i128::from(i16::MAX))
+            {
+                BuiltinType::Short
+            } else if raw_vals
+                .iter()
+                .all(|&v| v >= i128::from(i32::MIN) && v <= i128::from(i32::MAX))
+            {
+                BuiltinType::Int
+            } else {
+                BuiltinType::Long
+            };
+            self.enums[eid.0 as usize].underlying_ty = packed_bt;
         }
 
         self.enums[eid.0 as usize].enumerators = enumerators;
