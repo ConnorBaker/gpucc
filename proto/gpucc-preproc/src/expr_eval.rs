@@ -12,8 +12,8 @@
 //! - Character literals (`'a'`, `'\n'`, `'\x41'`, `'\101'`, `L'x'`, `u8'x'`, `\uXXXX`, `\UXXXXXXXX`)
 //!   typed per target and language ([`IfEvalEnv`]): plain `char` signedness, unsigned
 //!   `char16_t` / `char32_t` / `char8_t`.
-//! - `__has_cpp_attribute` / `__has_attribute` value tables ([`has_cpp_attribute_value`],
-//!   [`has_gnu_attribute_value`]).
+//! - `__has_c_attribute`, `__has_cpp_attribute`, and `__has_attribute` value tables
+//!   ([`has_c_attribute_value`], [`has_cpp_attribute_value`], [`has_gnu_attribute_value`]).
 //! - Unknown remaining identifiers evaluate to `0` per C11 §6.10.1 (`true` -> `1` in C++ modes).
 
 use std::fmt;
@@ -327,6 +327,42 @@ pub fn is_known_gnu_attribute(name: &str) -> bool {
             | "weak"
             | "weakref"
     )
+}
+
+/// Evaluate C23 `__has_c_attribute(name)` or `__has_c_attribute(scope::name)`.
+/// ISO/IEC 9899:2024 §6.7.13 gives *all* supported standard attributes the
+/// revision 202311L, not the earlier dates used by pre-publication drafts.
+pub fn has_c_attribute_value(scope: Option<&str>, name: &str) -> u32 {
+    if let Some(scope) = scope {
+        return scoped_c_attribute_value(scope, name, false);
+    }
+    match canonical_attribute_name(name) {
+        "deprecated" | "fallthrough" | "maybe_unused" | "nodiscard" | "noreturn" | "_Noreturn"
+        | "unsequenced" | "reproducible" => 202311,
+        _ => 0,
+    }
+}
+
+/// GCC exposes `__has_c_attribute` in C++ too, using the C++ standard
+/// revisions but *not* `__has_cpp_attribute`'s unscoped GNU fallback.
+pub(crate) fn has_c_attribute_in_cxx(scope: Option<&str>, name: &str) -> u32 {
+    if let Some(scope) = scope {
+        return scoped_c_attribute_value(scope, name, true);
+    }
+    standard_cpp_attribute_value(canonical_attribute_name(name))
+}
+
+fn scoped_c_attribute_value(scope: &str, name: &str, is_cxx: bool) -> u32 {
+    if canonical_attribute_name(scope) != "gnu" {
+        return 0;
+    }
+    // The shared GNU/Clang attribute table also contains names that GCC
+    // doesn't accept in the `gnu::` namespace, or accepts only in C++.
+    match canonical_attribute_name(name) {
+        "nodiscard" | "diagnose_if" => 0,
+        "abi_tag" | "init_priority" => u32::from(is_cxx),
+        _ => u32::from(is_known_gnu_attribute(name)),
+    }
 }
 
 /// Evaluate `__has_cpp_attribute(scope::name)` / `__has_cpp_attribute(name)`.

@@ -7,8 +7,8 @@
 //!    jump-table construction.
 //! 2. [`expr_eval`]: Full 64-bit C11 / C++20 `#if` / `#elif` constant-expression parser and
 //!    short-circuiting evaluator (`defined`, `__has_include`, `__has_builtin`,
-//!    `__has_cpp_attribute`, `__has_attribute`, `&&`, `||`, `?:`, target-typed character
-//!    literals ([`IfEvalEnv`]), digit separators `1'000`, hex/binary/octal/unsigned literals).
+//!    `__has_c_attribute`, `__has_cpp_attribute`, `__has_attribute`, `&&`, `||`, `?:`, target-typed
+//!    character literals ([`IfEvalEnv`]), digit separators `1'000`, hex/binary/octal/unsigned literals).
 //! 3. [`macro_expand`]: Phase 2+3 line-splicing/comment-stripping/raw-string lexer and C11
 //!    §6.10.3.4 blue-paint macro expander with GCC / Clang active-expansion-stack rescanning,
 //!    supporting variadics, GNU `args...`, C++20 `__VA_OPT__`, GNU `, ## __VA_ARGS__` comma
@@ -22,8 +22,9 @@
 //!    Optimization (MIOPT). Default system include directories are probed on the host
 //!    ([`default_builtin_system_dirs`]).
 //! 5. [`predefs`]: Configurable [`PreprocTarget`] (`AArch64Linux`, `X86_64Linux`, `Nvptx64`) and
-//!    [`LangMode`] (`C11`, `Cxx17`, `Cxx20`, `CudaHost`, `CudaDevice`) predefined LP64 & CUDA macros,
-//!    with the CUDA toolkit version and GNU / strict-ISO dialect set through [`PredefOptions`].
+//!    [`LangMode`] (`C11`, `C23`, `Cxx17`, `Cxx20`, `CudaHost`, `CudaDevice`) predefined LP64 &
+//!    CUDA macros, with the CUDA toolkit version and GNU / strict-ISO dialect set through
+//!    [`PredefOptions`].
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +45,7 @@ pub use cond_dyck::{
     sequential_cond_prefix_scan,
 };
 pub use expr_eval::{
-    ExprError, IfEvalEnv, IntVal, eval_if_tokens, has_cpp_attribute_value,
+    ExprError, IfEvalEnv, IntVal, eval_if_tokens, has_c_attribute_value, has_cpp_attribute_value,
     has_gnu_attribute_value, is_known_builtin, is_known_gnu_attribute, parse_char_literal,
     parse_int_literal,
 };
