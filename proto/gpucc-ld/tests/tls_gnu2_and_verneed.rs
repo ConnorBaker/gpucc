@@ -1269,7 +1269,7 @@ mod aarch64_live {
             "-o",
             s(out),
         ]);
-        run_ok(linker, &args);
+        crate::common::elfkit::run_ok(linker, &args);
     }
 
     const GD_LIB_C: &str = r#"
