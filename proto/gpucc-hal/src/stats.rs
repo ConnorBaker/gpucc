@@ -15,7 +15,7 @@ use std::time::Duration;
 /// The monoid types gpucc-algebra / gpucc-ir passes hand to a `ComputeBackend`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MonoidClass {
-    /// Zero-copy `gpucc_algebra::LexEndo16` (or `gpucc_algebra::DfaEndo`), 16-state `u64` nibble endomorphism.
+    /// Pass 1's packed `gpucc_algebra::LexEndo16` and its `gpucc_algebra::DfaEndo` wrapper.
     LexEndo16,
     /// Zero-copy `gpucc_algebra::AffineAlign`, Pass 4 struct/section layout.
     AffineAlign,

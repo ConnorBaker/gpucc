@@ -870,6 +870,52 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 }
 
 #[test]
+fn lexical_states_describe_the_context_before_each_byte() {
+    use LexState::*;
+
+    // Independent of both the transition builder and the prefix-scan implementation.
+    let cases: &[(&[u8], &[LexState])] = &[
+        (b"", &[]),
+        (b"{", &[NormalCode]),
+        (b"\"a\"", &[NormalCode, StringLit, StringLit]),
+        (
+            b"/*x*/{",
+            &[
+                NormalCode,
+                BlockCommentOpen,
+                BlockComment,
+                BlockComment,
+                BlockCommentStar,
+                NormalCode,
+            ],
+        ),
+        (
+            b"1'000",
+            &[NormalCode, InPpNumber, InPpNumber, InPpNumber, InPpNumber],
+        ),
+        (
+            b"u8'a'",
+            &[NormalCode, InIdentifier, InIdentifier, CharLit, CharLit],
+        ),
+    ];
+    let parallel = ParallelCpuBackend::with_threads(4);
+    let hal = HybridBackend::cpu_only(parallel);
+    for &(src, entering) in cases {
+        assert_eq!(
+            scan_lexical_states(src, &SequentialBackend),
+            entering,
+            "sequential: {src:?}"
+        );
+        assert_eq!(
+            scan_lexical_states(src, &parallel),
+            entering,
+            "parallel: {src:?}"
+        );
+        assert_eq!(scan_lexical_states(src, &hal), entering, "HAL: {src:?}");
+    }
+}
+
+#[test]
 fn lexer_scan_uses_the_direct_lex_endo16_grain_and_class() {
     let _vk_guard = lock_vk_test();
     let src = b"1e+'5 /* comment */ u8'x' R\"(raw)\"";
@@ -913,6 +959,10 @@ fn monoid_classes_track_gpucc_ir_type_names() {
     // `MonoidClass::of` uses `TypeId` for concrete types and `from_type_name` for open families;
     // verify both paths agree on every `gpucc-ir` monoid name.
     assert_eq!(MonoidClass::of::<LexEndo16>(), MonoidClass::LexEndo16);
+    assert_eq!(
+        MonoidClass::of::<gpucc_algebra::DfaEndo>(),
+        MonoidClass::LexEndo16
+    );
     assert_eq!(MonoidClass::of::<AffineAlign>(), MonoidClass::AffineAlign);
     assert_eq!(MonoidClass::of::<Bicyclic>(), MonoidClass::Bicyclic);
     assert_eq!(MonoidClass::of::<ProductBicyclic>(), MonoidClass::ProductBicyclic);
@@ -997,6 +1047,7 @@ fn trait_path_census_of_the_compile_pipeline() {
 
     // The monolithic TU exceeds the direct LexEndo16 grain on hardware GPUs.
     let monolith = round3_monolithic();
+    assert!(monolith.total_bytes() > 128 * 1024);
     assert!(monolith.total_bytes() > GrainTable::MEASURED_GB10.lex_endo16);
     hal.reset_stats();
     let _ = compile_corpus(&monolith, hal);

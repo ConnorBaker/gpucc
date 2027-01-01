@@ -53,7 +53,8 @@ impl Kernel {
 pub enum KernelDispatch {
     /// Zero-copy `LexEndo16` (`8 B` `#[repr(C)]`).
     LexEndo16,
-    /// Zero-copy `#[repr(transparent)]` `gpucc_algebra::DfaEndo(LexEndo16)`.
+    /// `gpucc_algebra::DfaEndo(LexEndo16)` uses the same in-place kernel, but
+    /// unwraps and rewraps each element when transferring to and from the slab.
     AlgebraDfaEndo,
     /// Zero-copy `AffineAlign` (`16 B` `#[repr(C, align(16))]`).
     AffineAlign,
