@@ -459,6 +459,49 @@ fn rung1_atomic_exchange_rejects_non_scalar_pointees() {
 }
 
 // ================================================================================================
+// Flexible / zero-length array members (glibc `struct file_handle` under `_GNU_SOURCE`: bzip2)
+// ================================================================================================
+
+#[test]
+fn rung1_flexible_and_zero_length_array_members_are_zero_sized_arrays() {
+    differential(
+        "flex_array",
+        include_str!("c_rung1/flex_array.c"),
+        GENERIC_DRIVER,
+        Arches::Both,
+        &[
+            "size 8 8 8 1 8 8 16",
+            "off 8 8 4 1 8 8 8",
+            "use 15000045 3000009 flexible T 9 90 0 2.5 7 e 24 26",
+        ],
+    );
+    // Initializing the flexible elements (a GNU extension that grows the object) is rejected.
+    for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+        must_reject(
+            "static flexible array member initializer",
+            "struct flex { int n; long tail[]; };\n\
+             static struct flex g = { 2, { 1, 2 } };\n\
+             long f(void) { return g.tail[1]; }\n",
+            arch,
+            "flexible",
+        );
+        must_reject(
+            "automatic zero-length array member initializer",
+            "struct s { int n; char z[0]; };\n\
+             int f(void) { struct s l = { 2, \"ab\" }; return l.n; }\n",
+            arch,
+            "flexible",
+        );
+        must_reject(
+            "negative array bound",
+            "struct s { int n; char z[-1]; };\nint f(struct s *p) { return p->n; }\n",
+            arch,
+            "negative",
+        );
+    }
+}
+
+// ================================================================================================
 // `long double`
 // ================================================================================================
 

@@ -793,8 +793,10 @@ fn parse_c99_declarator_core(
             array_dims.push(None);
         } else {
             let len_val = eval_const_int_tokens(src, tokens, dyck, lbr + 1, rbr, types)?;
-            if len_val <= 0 {
-                return Err(format!("array dimension must be positive, got {len_val}"));
+            // `T x[0]` is the GNU zero-length array (the pre-C99 flexible array member idiom,
+            // e.g. glibc's `struct file_handle::f_handle[0]`): a zero-sized array.
+            if len_val < 0 {
+                return Err(format!("array dimension must not be negative, got {len_val}"));
             }
             array_dims.push(Some(len_val as u32));
         }
@@ -1115,7 +1117,13 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                             slice_tokens_text(src, tokens, f_idx, semi)
                         )
                     })?;
-                members.push(HirAggMemberSpec::Regular(decl.name, decl.ty));
+                // C99 §6.7.2.1p16 flexible array member `T tail[];`: an array of unknown length
+                // that contributes its alignment but no storage (NOT a member of type `T`).
+                let member_ty = match decl.unsized_array_elem {
+                    Some(elem) => types.intern_array(elem, 0),
+                    None => decl.ty,
+                };
+                members.push(HirAggMemberSpec::Regular(decl.name, member_ty));
             } else {
                 // Multi-field declaration `BaseType a, *b, arr[4];`: extract base type before first field name!
                 let first_end = commas[0];
@@ -1150,7 +1158,11 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     .ok_or_else(|| "invalid base type in multi-field struct decl".to_string())?;
                 let base_ty = types.resolve_parsed_type(&base_spec, type_subst)?;
 
-                members.push(HirAggMemberSpec::Regular(first_decl.name, first_decl.ty));
+                let first_ty = match first_decl.unsized_array_elem {
+                    Some(elem) => types.intern_array(elem, 0),
+                    None => first_decl.ty,
+                };
+                members.push(HirAggMemberSpec::Regular(first_decl.name, first_ty));
                 for (ci, &cpos) in commas.iter().enumerate() {
                     let seg_s = cpos + 1;
                     let seg_e = commas.get(ci + 1).copied().unwrap_or(semi);
@@ -1392,9 +1404,14 @@ fn parse_sub_declarator_core(
             return Err(format!("unexpected token after `{name}`"));
         }
         let rbr = dyck.match_idx[i] as usize;
-        let len_val = eval_const_int_tokens(src, tokens, dyck, i + 1, rbr, types)?;
-        if len_val <= 0 {
-            return Err(format!("array size must be > 0 on `{name}`"));
+        // `T a, tail[];` / `T a, tail[0];`: flexible / zero-length array member (zero-sized).
+        let len_val = if i + 1 == rbr {
+            0
+        } else {
+            eval_const_int_tokens(src, tokens, dyck, i + 1, rbr, types)?
+        };
+        if len_val < 0 {
+            return Err(format!("array size must not be negative on `{name}`"));
         }
         dims.push(len_val as u32);
         i = rbr + 1;
@@ -3874,6 +3891,18 @@ fn eval_const_long_double_bits(
     })
 }
 
+/// Initializing the elements of a flexible / zero-length array member is a GNU extension that
+/// grows the object past `sizeof`; it is rejected rather than dropped.
+pub const FLEXIBLE_ARRAY_INIT_ERR: &str =
+    "unsupported: initializer for the elements of a flexible / zero-length array member";
+
+/// `true` for the initializer `{}` / `{ }` (tokens `[start, end)`).
+pub fn is_empty_brace_initializer(tokens: &TokTable, dyck: &DyckTree, start: usize, end: usize) -> bool {
+    end == start + 2
+        && tokens.kinds[start] == TokKind::LBrace
+        && dyck.match_idx[start] as usize == start + 1
+}
+
 fn pack_const_initializer(
     src: &str,
     tokens: &TokTable,
@@ -3892,6 +3921,9 @@ fn pack_const_initializer(
     }
     match types.get(ty).clone() {
         HirType::Array { elem, len } => {
+            if len == 0 && !is_empty_brace_initializer(tokens, dyck, start, end) {
+                return Err(FLEXIBLE_ARRAY_INIT_ERR.to_string());
+            }
             let is_char_elem = matches!(types.get(elem), HirType::I8 | HirType::U8);
             if is_char_elem
                 && let Some(s) = decode_concatenated_string_tokens(src, tokens, start, end)

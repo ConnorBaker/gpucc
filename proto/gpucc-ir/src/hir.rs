@@ -5129,6 +5129,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         }
         match self.ctx.types.get(ty).clone() {
             HirType::Array { elem, len } => {
+                if len == 0
+                    && !crate::c99_ext::is_empty_brace_initializer(self.tokens, self.dyck, start, end)
+                {
+                    return Err(crate::c99_ext::FLEXIBLE_ARRAY_INIT_ERR.to_string());
+                }
                 let is_char_elem = matches!(self.ctx.types.get(elem), HirType::I8 | HirType::U8);
                 let str_opt = if is_char_elem {
                     decode_concatenated_string_tokens(self.src, self.tokens, start, end).or_else(
