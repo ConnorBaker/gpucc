@@ -146,12 +146,12 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
     let f_u16 = AffineAlign::field(2, 2);
     let f_u32 = AffineAlign::field(4, 4);
     assert_eq!(
-        f_char.combine(f_u16).combine(f_u32),
-        f_char.combine(f_u16.combine(f_u32))
+        f_char.combine(&f_u16).combine(&f_u32),
+        f_char.combine(&f_u16.combine(&f_u32))
     );
-    assert_eq!(f_u16.combine(f_u32), AffineAlign::new(2, 4, 4));
+    assert_eq!(f_u16.combine(&f_u32), AffineAlign::new(2, 4, 4));
     let _wrapped_aff =
-        AffineAlign::new(7, 16, u64::MAX - 5).combine(AffineAlign::new(15, 32, 1024));
+        AffineAlign::new(7, 16, u64::MAX - 5).combine(&AffineAlign::new(15, 32, 1024));
 
     // 2. BicyclicDyck delimiter & `#if...#endif` cancellation semantics
     let expr = b"((a + b) * {c - [d]})";
@@ -165,12 +165,12 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
     assert_eq!(total_dyck.net_depth(), Some(0));
 
     // Unmatched `)` followed by `(` yields `(closes: 1, opens: 1)` — never falsely cancels!
-    let bad = BicyclicDyck::CLOSE.combine(BicyclicDyck::OPEN);
+    let bad = BicyclicDyck::CLOSE.combine(&BicyclicDyck::OPEN);
     assert_eq!(bad, BicyclicDyck::new(1, 1));
     assert!(!bad.is_balanced());
     assert_eq!(bad.net_depth(), None);
     assert_eq!(
-        BicyclicDyck::OPEN.combine(BicyclicDyck::CLOSE),
+        BicyclicDyck::OPEN.combine(&BicyclicDyck::CLOSE),
         BicyclicDyck::IDENTITY
     );
 
@@ -207,7 +207,7 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
             let direct_sub = corpus[l..r]
                 .iter()
                 .fold(PolyHashEndo64::IDENTITY, |acc, &b| {
-                    acc.combine(PolyHashEndo64::from_byte(b))
+                    acc.combine(&PolyHashEndo64::from_byte(b))
                 });
             assert_eq!(
                 o1_sub, direct_sub,
@@ -239,36 +239,36 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
         assert_eq!(odd.wrapping_mul(invert_odd_u64(odd).unwrap()), 1);
 
         // AffineAlign
-        let a = AffineAlign::field(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
-        let b = AffineAlign::field(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
-        let c = AffineAlign::field(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
-        assert_eq!(a.combine(b).combine(c), a.combine(b.combine(c)));
-        assert_eq!(a.combine(AffineAlign::IDENTITY), a);
-        assert_eq!(AffineAlign::IDENTITY.combine(a), a);
+        let a = AffineAlign::field_u64(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
+        let b = AffineAlign::field_u64(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
+        let c = AffineAlign::field_u64(1u32 << ((next_u64() % 7) as u32), next_u64() % 37);
+        assert_eq!(a.combine(&b).combine(&c), a.combine(&b.combine(&c)));
+        assert_eq!(a.combine(&AffineAlign::IDENTITY), a);
+        assert_eq!(AffineAlign::IDENTITY.combine(&a), a);
 
         // LexEndo16
         let la = LexEndo16::from_source_byte((next_u64() & 0x7F) as u8);
         let lb = LexEndo16::from_source_byte((next_u64() & 0x7F) as u8);
         let lc = LexEndo16::from_source_byte((next_u64() & 0x7F) as u8);
-        assert_eq!(la.combine(lb).combine(lc), la.combine(lb.combine(lc)));
-        assert_eq!(la.combine(LexEndo16::IDENTITY), la);
-        assert_eq!(LexEndo16::IDENTITY.combine(la), la);
+        assert_eq!(la.combine(&lb).combine(&lc), la.combine(&lb.combine(&lc)));
+        assert_eq!(la.combine(&LexEndo16::IDENTITY), la);
+        assert_eq!(LexEndo16::IDENTITY.combine(&la), la);
 
         // BicyclicDyck
         let da = BicyclicDyck::new((next_u64() % 50_000) as u32, (next_u64() % 50_000) as u32);
         let db = BicyclicDyck::new((next_u64() % 50_000) as u32, (next_u64() % 50_000) as u32);
         let dc = BicyclicDyck::new((next_u64() % 50_000) as u32, (next_u64() % 50_000) as u32);
-        assert_eq!(da.combine(db).combine(dc), da.combine(db.combine(dc)));
-        assert_eq!(da.combine(BicyclicDyck::IDENTITY), da);
-        assert_eq!(BicyclicDyck::IDENTITY.combine(da), da);
+        assert_eq!(da.combine(&db).combine(&dc), da.combine(&db.combine(&dc)));
+        assert_eq!(da.combine(&BicyclicDyck::IDENTITY), da);
+        assert_eq!(BicyclicDyck::IDENTITY.combine(&da), da);
 
         // PolyHashEndo64 (unconditionally associative over all 2^128 bit patterns!)
         let ha = PolyHashEndo64::new(next_u64(), next_u64());
         let hb = PolyHashEndo64::new(next_u64(), next_u64());
         let hc = PolyHashEndo64::new(next_u64(), next_u64());
-        assert_eq!(ha.combine(hb).combine(hc), ha.combine(hb.combine(hc)));
-        assert_eq!(ha.combine(PolyHashEndo64::IDENTITY), ha);
-        assert_eq!(PolyHashEndo64::IDENTITY.combine(ha), ha);
+        assert_eq!(ha.combine(&hb).combine(&hc), ha.combine(&hb.combine(&hc)));
+        assert_eq!(ha.combine(&PolyHashEndo64::IDENTITY), ha);
+        assert_eq!(PolyHashEndo64::IDENTITY.combine(&ha), ha);
     }
 }
 
@@ -410,7 +410,7 @@ fn strict_vulkan14_rejection_drop_order_and_8_thread_concurrency() {
                 }
                 1 => {
                     let inp: Vec<AffineAlign> = (0..n)
-                        .map(|i| AffineAlign::field(1u32 << (i % 6), ((i % 17) + 1) as u64))
+                        .map(|i| AffineAlign::field_u64(1u32 << (i % 6), ((i % 17) + 1) as u64))
                         .collect();
                     let exp = cpu_exclusive_scan(&inp).0;
                     for _ in 0..3 {
@@ -623,7 +623,7 @@ fn all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe() {
             .map(|i| {
                 let a = aligns[(i * 11 + 5) % aligns.len()];
                 let s = ((i * 13 + 1) % 29) as u64 + 1;
-                AffineAlign::field(a, s)
+                AffineAlign::field_u64(a, s)
             })
             .collect();
         let dyck_src: Vec<BicyclicDyck> = (0..n)
@@ -667,7 +667,7 @@ fn all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe() {
                 let gpu_sub = PolyHashEndo64::slice_from_prefixes(u_hash[l], u_hash[r]).unwrap();
                 let expected_sub = hash_src[l..r]
                     .iter()
-                    .fold(PolyHashEndo64::IDENTITY, |acc, &x| acc.combine(x));
+                    .fold(PolyHashEndo64::IDENTITY, |acc, x| acc.combine(x));
                 assert_eq!(gpu_sub, expected_sub);
             }
         }

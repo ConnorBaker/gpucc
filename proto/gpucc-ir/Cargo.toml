@@ -14,8 +14,10 @@ name = "gpucc_ir"
 path = "src/lib.rs"
 
 [dependencies]
+gpucc-algebra = { path = "../gpucc-algebra" }
+gpucc-as = { path = "../gpucc-as" }
 gpucc-ehframe = { path = "../gpucc-ehframe" }
-rayon.workspace = true
+object.workspace = true
 rustc-hash.workspace = true
 
 [dev-dependencies]

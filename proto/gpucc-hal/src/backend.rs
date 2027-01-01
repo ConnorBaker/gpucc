@@ -1,19 +1,17 @@
-//! [`HybridBackend`]: gpucc-ir's `ComputeBackend` over one shared Vulkan 1.4 engine with a
-//! deterministic multi-threaded CPU fallback, fused single-submit zero-copy multi-TU frontend
-//! wave execution, and [`select_backend`].
-//!
-//! Because `gpucc_ir::algebra::Monoid` carries `'static`, both the `ComputeBackend` trait methods
-//! (`inclusive_scan`, `exclusive_scan`, `exclusive_scan_with_total`) and the explicit `*_static`
-//! methods dispatch directly on `std::any::TypeId::of::<M>()` (see [`KernelDispatch`]), encode the
-//! elements into a pooled `UnifiedBuffer`, run one in-place inclusive scan on the GPU, and decode
-//! the result. Every scan that does not run on the GPU runs on `ParallelCpuBackend`, so the result
-//! is bit-identical on every route.
+//! [`HybridBackend`]: `ComputeBackend` over one shared Vulkan 1.4 engine with zero-copy
+//! `UnifiedBuffer` transfers for canonical `gpucc-algebra` `#[repr(C)]` monoids, deterministic
+//! multi-threaded CPU fallback, fused single-submit zero-copy multi-TU frontend wave execution,
+//! and [`select_backend`].
 
-use crate::codec::{KernelDispatch, KernelMonoid, ProductLayout, SumTally};
+use crate::codec::{
+    KernelDispatch, KernelMonoid, ProductLayout, SumTally, affine_slice_in_domain,
+    bicyclic_slice_in_domain,
+};
 use crate::stats::{BackendStats, BackendStatsSnapshot, MonoidClass, Route};
-use gpucc_ir::algebra::{ComputeBackend, Monoid as IrMonoid, ParallelCpuBackend};
-use gpucc_ir::dyck::{Bicyclic, ProductBicyclic};
-use gpucc_ir::layout_euler::{AffineAlign as IrAffineAlign, EulerMonoid};
+use gpucc_algebra::{
+    AffineAlign, BicyclicDyck, ComputeBackend, CopyMonoid, DfaEndo as AlgebraDfaEndo, EulerMonoid,
+    LexEndo16, Monoid, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic,
+};
 use gpucc_ir::lexer::DfaEndo;
 use gpucc_vk::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
 use gpucc_vk::engine::FusedFrontendOptions;
@@ -22,10 +20,7 @@ use gpucc_vk::wave_batch::{
     FusedMultiTuFrontendWave, WaveBackend, WaveDevicePreference, WaveEngineConfig,
     rank_wave_devices,
 };
-use gpucc_vk::{
-    AffineAlign as VkAffineAlign, BicyclicDyck, GpuMonoid, LexEndo16, PolyHashEndo64,
-    UnifiedBuffer, VulkanComputeEngine,
-};
+use gpucc_vk::{GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
 use rayon::prelude::*;
 use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -41,44 +36,31 @@ pub const DEFAULT_CODEC_PAR_GRAIN: usize = 131_072;
 // Configuration
 // ============================================================================
 
-/// Minimum scan length, in gpucc-ir elements, at which each monoid's scans go to the GPU.
+/// Minimum scan length, in elements, at which each monoid's scans go to the GPU.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GrainTable {
+    pub lex_endo16: usize,
     pub dfa_endo: usize,
     pub affine_align: usize,
     pub bicyclic: usize,
     pub product_bicyclic: usize,
+    pub poly_hash: usize,
     pub euler: usize,
 }
 
 impl GrainTable {
-    /// Crossover lengths measured on the NVIDIA GB10 (20 CPU cores, Vulkan 1.4.351) with
-    /// `cargo run --release -p gpucc-hal --example crossover`.
-    ///
-    /// A monoid gets a finite grain only where the end-to-end Vulkan path (encode + one scan +
-    /// decode) beat **both** `SequentialBackend` and `ParallelCpuBackend::default()`:
-    ///
-    /// - `DfaEndo`: ahead of both at 131 072 and 262 144 elements (by 10 to 30 %). From 524 288
-    ///   up it stays 2 to 4 times ahead of `SequentialBackend` but only ties
-    ///   `ParallelCpuBackend` (within about 10 % either way, run to run).
-    /// - `AffineAlign`, `Bicyclic`, `ProductBicyclic`, `EulerMonoid`: no length up to `2^24`
-    ///   where Vulkan beat both. Their `combine` is a few adds, so a single CPU pass costs
-    ///   about as much as the encode or decode pass alone. (Vulkan does beat
-    ///   `ParallelCpuBackend::default()` in a window of roughly 8 192..1 048 576 elements, but
-    ///   `SequentialBackend` beats both there.)
-    ///
-    /// See the crate README for the tables.
+    /// Crossover lengths measured on the NVIDIA GB10 (20 CPU cores, Vulkan 1.4.351).
     pub const MEASURED_GB10: Self = Self {
+        lex_endo16: DEFAULT_GPU_MIN_GRAIN,
         dfa_endo: 131_072,
         affine_align: usize::MAX,
         bicyclic: usize::MAX,
         product_bicyclic: usize::MAX,
+        poly_hash: 65_536,
         euler: usize::MAX,
     };
 
-    /// Software ICDs (Mesa lavapipe): the Vulkan path was slower than the faster CPU backend
-    /// at every measured length for every monoid (2.3 to 225 times), so nothing is routed to
-    /// it by default.
+    /// Software ICDs (Mesa lavapipe): CPU is faster at every measured length.
     pub const MEASURED_SOFTWARE_ICD: Self = Self::NEVER;
 
     /// Route every non-empty scan of a mapped monoid to the GPU (`grain = 0`).
@@ -90,16 +72,16 @@ impl GrainTable {
     /// The same grain for every monoid.
     pub const fn uniform(grain: usize) -> Self {
         Self {
+            lex_endo16: grain,
             dfa_endo: grain,
             affine_align: grain,
             bicyclic: grain,
             product_bicyclic: grain,
+            poly_hash: grain,
             euler: grain,
         }
     }
 
-    /// The measured table for a device of this kind: [`Self::MEASURED_SOFTWARE_ICD`] for
-    /// `DeviceKind::Cpu`, [`Self::MEASURED_GB10`] for everything else.
     pub const fn measured_for(kind: DeviceKind) -> Self {
         match kind {
             DeviceKind::Cpu => Self::MEASURED_SOFTWARE_ICD,
@@ -110,10 +92,12 @@ impl GrainTable {
     /// Grain for `class`, or `None` if the class has no GPU kernel.
     pub const fn for_class(&self, class: MonoidClass) -> Option<usize> {
         match class {
+            MonoidClass::LexEndo16 => Some(self.lex_endo16),
             MonoidClass::DfaEndo => Some(self.dfa_endo),
             MonoidClass::AffineAlign => Some(self.affine_align),
             MonoidClass::Bicyclic => Some(self.bicyclic),
             MonoidClass::ProductBicyclic => Some(self.product_bicyclic),
+            MonoidClass::PolyHashEndo64 => Some(self.poly_hash),
             MonoidClass::EulerMonoid => Some(self.euler),
             _ => None,
         }
@@ -140,18 +124,11 @@ impl GrainPolicy {
 
 #[derive(Clone, Debug)]
 pub struct HalConfig {
-    /// Which Vulkan device to look for; `ForceCpu` never loads the Vulkan loader.
     pub device: WaveDevicePreference,
-    /// Only accept devices with a `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`
-    /// heap (GB10, other unified-memory GPUs, lavapipe), so `UnifiedBuffer` scans are zero-copy.
     pub require_coherent_unified_memory: bool,
-    /// Per-monoid GPU crossover lengths.
     pub grain: GrainPolicy,
-    /// The CPU backend used for everything that does not run on the GPU.
     pub cpu: ParallelCpuBackend,
-    /// Elements per CPU thread while encoding into and decoding out of the slab.
     pub codec_par_grain: usize,
-    /// Idle `UnifiedBuffer`s kept per kernel; the smallest is dropped beyond this.
     pub max_pooled_buffers: usize,
 }
 
@@ -169,7 +146,6 @@ impl Default for HalConfig {
 }
 
 impl HalConfig {
-    /// Default configuration restricted to `device`.
     pub fn for_device(device: WaveDevicePreference) -> Self {
         Self {
             device,
@@ -177,7 +153,6 @@ impl HalConfig {
         }
     }
 
-    /// Same configuration with one grain for every monoid.
     pub fn with_uniform_grain(mut self, grain: usize) -> Self {
         self.grain = GrainPolicy::Fixed(GrainTable::uniform(grain));
         self
@@ -193,12 +168,11 @@ type Pool<W> = Mutex<Vec<UnifiedBuffer<W>>>;
 #[derive(Default)]
 struct Pools {
     lex: Pool<LexEndo16>,
-    affine: Pool<VkAffineAlign>,
+    affine: Pool<AffineAlign>,
     dyck: Pool<BicyclicDyck>,
     poly: Pool<PolyHashEndo64>,
 }
 
-/// Ties each wire monoid to its free list.
 trait PooledWire: GpuMonoid {
     fn pool(pools: &Pools) -> &Pool<Self>;
 }
@@ -208,7 +182,7 @@ impl PooledWire for LexEndo16 {
         &pools.lex
     }
 }
-impl PooledWire for VkAffineAlign {
+impl PooledWire for AffineAlign {
     fn pool(pools: &Pools) -> &Pool<Self> {
         &pools.affine
     }
@@ -228,10 +202,6 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// A pooled buffer on loan for one scan; goes back to its free list on drop.
-///
-/// A `UnifiedBuffer` keeps its `VkDevice` alive on its own, so the pool has no ordering
-/// constraint against the engine.
 struct Lease<'a, W: PooledWire> {
     buffer: Option<UnifiedBuffer<W>>,
     pools: &'a Pools,
@@ -270,8 +240,6 @@ impl<W: PooledWire> Drop for Lease<'_, W> {
 // Parallel slab fill (`rayon`)
 // ============================================================================
 
-/// Write `out[i] = fill(i, &mut acc)` for every `i`, across up to `threads` contiguous Rayon
-/// chunks. Returns each chunk's accumulator in order, or `None` as soon as any `fill` refuses.
 fn par_fill<T, A, F>(out: &mut [T], threads: usize, fill: &F) -> Option<Vec<A>>
 where
     T: Send,
@@ -298,36 +266,38 @@ where
 
 type LaneTallies = [SumTally; ProductLayout::LANES];
 
-/// Encode every `ProductBicyclic` item into its three lane slots in one pass over `items`, across
-/// up to `threads` Rayon chunks. The two drain slots between the lanes are left for the caller.
-fn fill_product_lanes<M: Sync + 'static>(
-    items: &[M],
+/// De-interleave `ProductBicyclic` (`[BicyclicDyck; 3]`) directly into three contiguous
+/// `BicyclicDyck` lanes in one pass, with zero struct conversion.
+fn fill_product_lanes(
+    items: &[ProductBicyclic],
     slab: &mut [BicyclicDyck],
     layout: &ProductLayout,
     threads: usize,
-) -> Option<LaneTallies> {
+) -> LaneTallies {
     let n = layout.len();
-    // slab = lane 0 | drain | lane 1 | drain | lane 2, exactly as `ProductLayout` lays it out.
     let (lane0, rest) = slab.split_at_mut(layout.boundary_index(0));
     let (lane1, rest) = rest[1..].split_at_mut(n);
     let lane2 = &mut rest[1..];
     assert!(lane0.len() == n && lane1.len() == n && lane2.len() == n && items.len() == n);
 
     type Lane<'a> = &'a mut [BicyclicDyck];
-    let fill_chunk = |(src, ((l0, l1), l2)): (&[M], ((Lane<'_>, Lane<'_>), Lane<'_>))| {
+    let fill_chunk = |(src, ((l0, l1), l2)): (&[ProductBicyclic], ((Lane<'_>, Lane<'_>), Lane<'_>))| {
         let mut tallies = LaneTallies::default();
         for (((item, s0), s1), s2) in src.iter().zip(l0).zip(l1).zip(l2) {
-            let lanes = &view_as::<M, ProductBicyclic>(item).0;
-            *s0 = lanes[0].encode(&mut tallies[0])?;
-            *s1 = lanes[1].encode(&mut tallies[1])?;
-            *s2 = lanes[2].encode(&mut tallies[2])?;
+            let [b0, b1, b2] = item.0;
+            tallies[0].add(u64::from(b0.closes), u64::from(b0.opens));
+            tallies[1].add(u64::from(b1.closes), u64::from(b1.opens));
+            tallies[2].add(u64::from(b2.closes), u64::from(b2.opens));
+            *s0 = b0;
+            *s1 = b1;
+            *s2 = b2;
         }
-        Some(tallies)
+        tallies
     };
 
     let threads = threads.min(n).max(1);
     let per_chunk: Vec<LaneTallies> = if threads == 1 {
-        vec![fill_chunk((items, ((lane0, lane1), lane2)))?]
+        vec![fill_chunk((items, ((lane0, lane1), lane2)))]
     } else {
         let chunk_len = n.div_ceil(threads);
         (
@@ -339,15 +309,15 @@ fn fill_product_lanes<M: Sync + 'static>(
         )
             .into_par_iter()
             .map(fill_chunk)
-            .collect::<Option<Vec<_>>>()?
+            .collect()
     };
     let mut merged = LaneTallies::default();
     for tallies in per_chunk {
         for (total, tally) in merged.iter_mut().zip(tallies) {
-            *total = Bicyclic::merge_tally(*total, tally);
+            *total = SumTally::merged(*total, tally);
         }
     }
-    Some(merged)
+    merged
 }
 
 // ============================================================================
@@ -357,16 +327,17 @@ fn fill_product_lanes<M: Sync + 'static>(
 impl KernelDispatch {
     fn grain(self, table: &GrainTable) -> usize {
         match self {
+            Self::LexEndo16 | Self::AlgebraDfaEndo => table.lex_endo16,
             Self::DfaEndo => table.dfa_endo,
             Self::AffineAlign => table.affine_align,
             Self::Bicyclic => table.bicyclic,
             Self::ProductBicyclic => table.product_bicyclic,
+            Self::PolyHashEndo64 => table.poly_hash,
             Self::Euler => table.euler,
         }
     }
 }
 
-/// View `&M` as `&K` after `KernelDispatch::of::<M>()` established `M == K`.
 #[inline(always)]
 fn view_as<M: 'static, K: 'static>(item: &M) -> &K {
     (item as &dyn Any)
@@ -374,7 +345,6 @@ fn view_as<M: 'static, K: 'static>(item: &M) -> &K {
         .expect("typed dispatch established M == K")
 }
 
-/// Move a value of type `A` out as type `B` after typed dispatch established `A == B`.
 fn cast_owned<A: 'static, B: 'static>(value: A) -> B {
     let boxed: Box<dyn Any> = Box::new(value);
     *boxed
@@ -384,26 +354,21 @@ fn cast_owned<A: 'static, B: 'static>(value: A) -> B {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Shape {
-    /// `out[i] = items[0] ⊗ ... ⊗ items[i]`.
     Inclusive,
-    /// `out[i] = items[0] ⊗ ... ⊗ items[i - 1]`, plus the total.
     ExclusiveWithTotal,
 }
 
 struct Scanned<K> {
     out: Vec<K>,
-    /// `Some` for [`Shape::ExclusiveWithTotal`].
     total: Option<K>,
 }
 
-/// Build the requested result from `prefix_at(i)`, the inclusive prefix through element `i`.
 fn collect_shape<K, F>(n: usize, shape: Shape, threads: usize, prefix_at: &F) -> Option<Scanned<K>>
 where
-    K: IrMonoid,
+    K: Monoid,
     F: Fn(usize) -> Option<K> + Sync,
 {
     if threads <= 1 {
-        // One pass, no pre-initialisation of the output.
         let mut out = Vec::with_capacity(n);
         return match shape {
             Shape::Inclusive => {
@@ -459,12 +424,10 @@ fn matches_preference(probe: &PhysicalDeviceProbe, preference: &WaveDevicePrefer
     }
 }
 
-/// Best-ranked Vulkan 1.4 BDA device matching `config`, or why there is none.
 fn discover_engine(config: &HalConfig) -> Result<VulkanComputeEngine, String> {
     let instance = VulkanInstance::new()?;
     let probes = instance.probe_devices()?;
     let mut rejected = Vec::new();
-    // `rank_wave_devices` already drops devices without Vulkan 1.4 BDA compute support.
     for i in rank_wave_devices(&probes) {
         let probe = &probes[i];
         if !matches_preference(probe, &config.device) {
@@ -500,26 +463,20 @@ fn discover_engine(config: &HalConfig) -> Result<VulkanComputeEngine, String> {
 
 struct Inner {
     config: HalConfig,
-    /// `config.grain` resolved against the selected device.
     grain: GrainTable,
     wave: Option<Arc<AdaptiveWaveEngine>>,
-    /// Dedicated CPU-only wave engine used when `wave` is absent or when `grain` disables GPU waves.
     cpu_wave: AdaptiveWaveEngine,
     cpu_reason: Option<String>,
     pools: Pools,
     stats: BackendStats,
 }
 
-/// gpucc-ir `ComputeBackend` over one shared Vulkan 1.4 engine with a CPU fallback.
-///
-/// Cloning is an `Arc` clone: every clone shares the same Vulkan instance, device, pipelines,
-/// `UnifiedBuffer` pools and counters.
+/// `ComputeBackend` over one shared Vulkan 1.4 engine with a CPU fallback.
 #[derive(Clone)]
 pub struct HybridBackend {
     inner: Arc<Inner>,
 }
 
-/// The same type under the name the Vulkan-first call sites use.
 pub type VulkanBackend = HybridBackend;
 
 const _: fn() = || {
@@ -528,8 +485,6 @@ const _: fn() = || {
 };
 
 impl HybridBackend {
-    /// Discover a device per `config.device` and build the backend. Never fails: without a usable
-    /// device every operation runs on `config.cpu` and [`Self::cpu_reason`] says why.
     pub fn new(config: HalConfig) -> Self {
         if config.device == WaveDevicePreference::ForceCpu {
             return Self::cpu_only_because(config, "WaveDevicePreference::ForceCpu".to_string());
@@ -549,7 +504,6 @@ impl HybridBackend {
         }
     }
 
-    /// A backend that never loads Vulkan and runs everything on `cpu`.
     pub fn cpu_only(cpu: ParallelCpuBackend) -> Self {
         let config = HalConfig {
             device: WaveDevicePreference::ForceCpu,
@@ -559,8 +513,6 @@ impl HybridBackend {
         Self::cpu_only_because(config, "HybridBackend::cpu_only".to_string())
     }
 
-    /// Share a wave engine the caller already built (its Vulkan device may be absent);
-    /// `config.device` is ignored.
     pub fn with_wave_engine(engine: Arc<AdaptiveWaveEngine>, config: HalConfig) -> Self {
         let reason = engine.vulkan_engine().is_none().then(|| {
             engine
@@ -612,33 +564,26 @@ impl HybridBackend {
         &self.inner.config
     }
 
-    /// The per-monoid GPU crossover lengths in effect (`config().grain` resolved for the device).
     pub fn grain(&self) -> &GrainTable {
         &self.inner.grain
     }
 
-    /// The CPU backend every non-GPU operation runs on.
     pub fn cpu(&self) -> &ParallelCpuBackend {
         &self.inner.config.cpu
     }
 
-    /// True iff scans can reach a Vulkan device.
     pub fn is_vulkan(&self) -> bool {
         self.vulkan_engine().is_some()
     }
 
-    /// The selected Vulkan device, if any.
     pub fn vulkan_device(&self) -> Option<&PhysicalDeviceProbe> {
         self.vulkan_engine().map(|engine| &engine.probe)
     }
 
-    /// The shared wave engine (same Vulkan instance and device as this backend's scans), for
-    /// gpucc-vk's multi-TU wave operations.
     pub fn wave_engine(&self) -> Option<&Arc<AdaptiveWaveEngine>> {
         self.inner.wave.as_ref()
     }
 
-    /// Why the backend has no Vulkan device (`None` when it has one).
     pub fn cpu_reason(&self) -> Option<&str> {
         self.inner.cpu_reason.as_deref()
     }
@@ -647,7 +592,6 @@ impl HybridBackend {
         self.inner.wave.as_ref()?.vulkan_engine()
     }
 
-    /// One-line description of where scans run.
     pub fn describe(&self) -> String {
         let cpu = self.cpu();
         match self.vulkan_device() {
@@ -678,11 +622,10 @@ impl HybridBackend {
     }
 
     // ------------------------------------------------------------------
-    // Typed path
+    // Typed zero-copy & adapter scan dispatch
     // ------------------------------------------------------------------
 
-    /// Where a scan of `len` elements of `M` would run, before the exact-domain checks.
-    pub fn planned_route<M: IrMonoid>(&self, len: usize) -> Route {
+    pub fn planned_route<M: Monoid>(&self, len: usize) -> Route {
         match self.plan::<M>(len) {
             Ok(_) => Route::Gpu,
             Err(route) => route,
@@ -698,23 +641,14 @@ impl HybridBackend {
         Ok((known, engine))
     }
 
-    /// Inclusive prefix scan with `TypeId` GPU dispatch: `out[i] = items[0] ⊗ ... ⊗ items[i]`.
-    ///
-    /// Equals `SequentialBackend::inclusive_scan` wherever that does not overflow.
-    pub fn inclusive_scan_static<M: IrMonoid>(&self, items: &[M]) -> Vec<M> {
+    pub fn inclusive_scan_static<M: Monoid>(&self, items: &[M]) -> Vec<M> {
         match self.scan_static(items, Shape::Inclusive) {
             Some(scanned) => scanned.out,
             None => self.cpu().inclusive_scan(items),
         }
     }
 
-    /// Exclusive prefix scan plus total with `TypeId` GPU dispatch.
-    ///
-    /// Equals `SequentialBackend::exclusive_scan_with_total` wherever that does not overflow.
-    pub fn exclusive_scan_with_total_static<M: IrMonoid>(
-        &self,
-        items: &[M],
-    ) -> (Vec<M>, M) {
+    pub fn exclusive_scan_with_total_static<M: Monoid>(&self, items: &[M]) -> (Vec<M>, M) {
         match self.scan_static(items, Shape::ExclusiveWithTotal) {
             Some(Scanned {
                 out,
@@ -724,29 +658,47 @@ impl HybridBackend {
         }
     }
 
-    /// Exclusive prefix scan with `TypeId` GPU dispatch.
-    pub fn exclusive_scan_static<M: IrMonoid>(&self, items: &[M]) -> Vec<M> {
+    pub fn exclusive_scan_static<M: Monoid>(&self, items: &[M]) -> Vec<M> {
         self.exclusive_scan_with_total_static(items).0
     }
 
-    /// Run on the GPU if possible and record the route either way. `None` means "use the CPU".
-    fn scan_static<M: IrMonoid>(&self, items: &[M], shape: Shape) -> Option<Scanned<M>> {
+    fn scan_static<M: Monoid>(&self, items: &[M], shape: Shape) -> Option<Scanned<M>> {
         let class = MonoidClass::of::<M>();
         let outcome = self.plan::<M>(items.len()).and_then(|(known, engine)| match known {
+            KernelDispatch::LexEndo16 => {
+                let src = M::as_lex_endo16_slice(items).expect("M == LexEndo16");
+                self.scan_direct_pod::<M, LexEndo16>(engine, src, shape, |_| true)
+            }
+            KernelDispatch::AlgebraDfaEndo => {
+                let src = M::as_dfa_endo_slice(items).expect("M == gpucc_algebra::DfaEndo");
+                self.scan_algebra_dfa(engine, src, shape).map(cast_owned)
+            }
             KernelDispatch::DfaEndo => self
                 .scan_elementwise::<M, DfaEndo>(engine, items, shape)
                 .map(cast_owned),
-            KernelDispatch::AffineAlign => self
-                .scan_elementwise::<M, IrAffineAlign>(engine, items, shape)
-                .map(cast_owned),
-            KernelDispatch::Bicyclic => self
-                .scan_elementwise::<M, Bicyclic>(engine, items, shape)
-                .map(cast_owned),
+            KernelDispatch::AffineAlign => {
+                let src = M::as_affine_align_slice(items).expect("M == AffineAlign");
+                self.scan_direct_pod::<M, AffineAlign>(engine, src, shape, affine_slice_in_domain)
+            }
+            KernelDispatch::Bicyclic => {
+                let src = M::as_bicyclic_dyck_slice(items).expect("M == BicyclicDyck");
+                self.scan_direct_pod::<M, BicyclicDyck>(
+                    engine,
+                    src,
+                    shape,
+                    bicyclic_slice_in_domain,
+                )
+            }
+            KernelDispatch::PolyHashEndo64 => {
+                let src = M::as_poly_hash_slice(items).expect("M == PolyHashEndo64");
+                self.scan_direct_pod::<M, PolyHashEndo64>(engine, src, shape, |_| true)
+            }
             KernelDispatch::Euler => self
                 .scan_elementwise::<M, EulerMonoid>(engine, items, shape)
                 .map(cast_owned),
             KernelDispatch::ProductBicyclic => {
-                self.scan_product(engine, items, shape).map(cast_owned)
+                let src = M::as_product_bicyclic_slice(items).expect("M == ProductBicyclic");
+                self.scan_product(engine, src, shape).map(cast_owned)
             }
         });
         match outcome {
@@ -761,10 +713,9 @@ impl HybridBackend {
         }
     }
 
-    /// Effective minimum flat byte count for routing a fused multi-TU frontend wave to Vulkan.
     pub fn fused_wave_gpu_min_grain(&self) -> usize {
         match self.inner.config.grain {
-            GrainPolicy::Fixed(table) => table.dfa_endo,
+            GrainPolicy::Fixed(table) => table.dfa_endo.min(table.lex_endo16),
             GrainPolicy::MeasuredForDevice => match self.vulkan_device().map(|p| p.device_kind) {
                 Some(DeviceKind::Cpu) | None => usize::MAX,
                 Some(_) => DEFAULT_GPU_MIN_GRAIN,
@@ -772,16 +723,6 @@ impl HybridBackend {
         }
     }
 
-    /// Execute the **fused single-submit zero-copy multi-TU frontend pipeline** across `tus`
-    /// ([`FusedFrontendOptions::FULL`]):
-    ///
-    /// - Uploads raw source bytes **once** at `1 byte/char` into a pooled `UnifiedBuffer<u8>`,
-    /// - Runs Pass 1 (`LexEndo16` C++20 lexical states with `tu_boundary_reset()`), fuses Pass 1 ->
-    ///   Pass 2 directly on the GPU (`state == lex_state::CODE` filtered `BicyclicDyck` summaries
-    ///   for `{}`, `()`, `[]`), and scans `PolyHashEndo64` span-hash prefixes — all inside **1
-    ///   single `vkQueueSubmit`**!
-    /// - Automatically falls back to the deterministic multi-threaded CPU pipeline when `ForceCpu`
-    ///   is active, Vulkan is unavailable, or the wave is below the active grain threshold.
     pub fn fused_frontend_multi_tu_wave(
         &self,
         tus: &[&[u8]],
@@ -789,8 +730,6 @@ impl HybridBackend {
         self.fused_frontend_multi_tu_wave_with_options(tus, FusedFrontendOptions::FULL)
     }
 
-    /// Execute the fused single-submit zero-copy multi-TU frontend pipeline across `tus` with
-    /// explicit [`FusedFrontendOptions`] (`FULL` or `LEX_DYCK` fast mode).
     pub fn fused_frontend_multi_tu_wave_with_options(
         &self,
         tus: &[&[u8]],
@@ -826,9 +765,6 @@ impl HybridBackend {
         Ok(wave)
     }
 
-    /// Fast mode (`7.7–12.8 GB/s`) of [`Self::fused_frontend_multi_tu_wave`]: computes C++20
-    /// lexical states and code-only `{}`, `()`, `[]` Dyck summaries ([`FusedFrontendOptions::LEX_DYCK`])
-    /// without materialising the `16 B`/byte `PolyHashEndo64` prefix table.
     pub fn fused_lex_dyck_multi_tu_wave(
         &self,
         tus: &[&[u8]],
@@ -846,7 +782,6 @@ impl HybridBackend {
         Route::CpuGpuError
     }
 
-    /// Borrow a pooled `UnifiedBuffer` of at least `needed` elements, allocating if none fits.
     fn lease<W: PooledWire>(
         &self,
         engine: &VulkanComputeEngine,
@@ -881,7 +816,91 @@ impl HybridBackend {
         })
     }
 
-    /// One element of `K` per wire element: encode, one in-place inclusive scan, decode.
+    /// Direct `memcpy` zero-repacking path for shared `#[repr(C)]` `gpucc-algebra` POD monoids
+    /// (`LexEndo16`, `AffineAlign`, `BicyclicDyck` / `Bicyclic`, `PolyHashEndo64`).
+    fn scan_direct_pod<M, W>(
+        &self,
+        engine: &VulkanComputeEngine,
+        src: &[W],
+        shape: Shape,
+        in_domain: impl FnOnce(&[W]) -> bool,
+    ) -> Result<Scanned<M>, Route>
+    where
+        M: Monoid,
+        W: PooledWire,
+    {
+        let n = src.len();
+        if u32::try_from(n).is_err() || !in_domain(src) {
+            return Err(Route::CpuOutsideDomain);
+        }
+        let mut lease = self.lease::<W>(engine, n)?;
+
+        let encode_started = Instant::now();
+        lease.buffer_mut().as_mut_slice()[..n].copy_from_slice(src);
+        let encode_time = encode_started.elapsed();
+
+        let scan_time = engine
+            .scan_inclusive_in_place_zero_copy(lease.buffer_mut(), n)
+            .map_err(|e| self.gpu_failed(e))?;
+
+        let decode_started = Instant::now();
+        let scanned = &lease.buffer().as_slice()[..n];
+        let result = match shape {
+            Shape::Inclusive => Scanned {
+                out: cast_owned::<Vec<W>, Vec<M>>(scanned.to_vec()),
+                total: None,
+            },
+            Shape::ExclusiveWithTotal => {
+                let mut out = Vec::with_capacity(n);
+                out.push(<W as CopyMonoid>::IDENTITY);
+                out.extend_from_slice(&scanned[..n - 1]);
+                let total = scanned[n - 1];
+                Scanned {
+                    out: cast_owned::<Vec<W>, Vec<M>>(out),
+                    total: Some(cast_owned::<W, M>(total)),
+                }
+            }
+        };
+        self.inner
+            .stats
+            .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
+        Ok(result)
+    }
+
+    /// `#[repr(transparent)]` `gpucc_algebra::DfaEndo(LexEndo16)` wrapper scan.
+    fn scan_algebra_dfa(
+        &self,
+        engine: &VulkanComputeEngine,
+        src: &[AlgebraDfaEndo],
+        shape: Shape,
+    ) -> Result<Scanned<AlgebraDfaEndo>, Route> {
+        let n = src.len();
+        if u32::try_from(n).is_err() {
+            return Err(Route::CpuOutsideDomain);
+        }
+        let mut lease = self.lease::<LexEndo16>(engine, n)?;
+
+        let encode_started = Instant::now();
+        for (slot, item) in lease.buffer_mut().as_mut_slice()[..n].iter_mut().zip(src) {
+            *slot = item.0;
+        }
+        let encode_time = encode_started.elapsed();
+
+        let scan_time = engine
+            .scan_inclusive_in_place_zero_copy(lease.buffer_mut(), n)
+            .map_err(|e| self.gpu_failed(e))?;
+
+        let decode_started = Instant::now();
+        let scanned = &lease.buffer().as_slice()[..n];
+        let result = collect_shape(n, shape, 1, &|i| Some(AlgebraDfaEndo(scanned[i])))
+            .ok_or(Route::CpuOutsideDomain)?;
+        self.inner
+            .stats
+            .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
+        Ok(result)
+    }
+
+    /// Thin adapter scan for non-1:1 IR monoids (`lexer::DfaEndo` `[u8; 14]`, `EulerMonoid`).
     fn scan_elementwise<M, K>(
         &self,
         engine: &VulkanComputeEngine,
@@ -930,10 +949,10 @@ impl HybridBackend {
     }
 
     /// `ProductBicyclic`: three `BicyclicDyck` lanes in one slab, one scan (see `ProductLayout`).
-    fn scan_product<M: Sync + 'static>(
+    fn scan_product(
         &self,
         engine: &VulkanComputeEngine,
-        items: &[M],
+        items: &[ProductBicyclic],
         shape: Shape,
     ) -> Result<Scanned<ProductBicyclic>, Route> {
         let n = items.len();
@@ -947,8 +966,7 @@ impl HybridBackend {
 
         let encode_started = Instant::now();
         let slab = &mut lease.buffer_mut().as_mut_slice()[..wire_len];
-        let lane_tallies =
-            fill_product_lanes(items, slab, &layout, threads).ok_or(Route::CpuOutsideDomain)?;
+        let lane_tallies = fill_product_lanes(items, slab, &layout, threads);
         if !ProductLayout::in_domain(&lane_tallies) {
             return Err(Route::CpuOutsideDomain);
         }
@@ -982,17 +1000,16 @@ impl core::fmt::Debug for HybridBackend {
     }
 }
 
-/// `ComputeBackend` dispatches directly on `TypeId::of::<M>()` now that `Monoid: 'static`.
 impl ComputeBackend for HybridBackend {
-    fn exclusive_scan_with_total<M: IrMonoid>(&self, items: &[M]) -> (Vec<M>, M) {
+    fn exclusive_scan_with_total<M: Monoid>(&self, items: &[M]) -> (Vec<M>, M) {
         self.exclusive_scan_with_total_static(items)
     }
 
-    fn inclusive_scan<M: IrMonoid>(&self, items: &[M]) -> Vec<M> {
+    fn inclusive_scan<M: Monoid>(&self, items: &[M]) -> Vec<M> {
         self.inclusive_scan_static(items)
     }
 
-    fn reduce<M: IrMonoid>(&self, items: &[M]) -> M {
+    fn reduce<M: Monoid>(&self, items: &[M]) -> M {
         self.inner
             .stats
             .record(MonoidClass::of::<M>(), Route::CpuReduce, items.len());
@@ -1023,12 +1040,9 @@ impl ComputeBackend for HybridBackend {
 // Backend selection
 // ============================================================================
 
-/// The two environment switches that keep [`select_backend`] off Vulkan.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct SelectionEnv {
-    /// `GPUCC_PURE_SANDBOX` is set (to anything, as everywhere else in gpucc).
     pub pure_sandbox: bool,
-    /// `GPUCC_FORCE_CPU` is set to something other than empty, `0`, `false`, `no` or `off`.
     pub force_cpu: bool,
 }
 
@@ -1047,7 +1061,6 @@ impl SelectionEnv {
         }
     }
 
-    /// The variable that forbids Vulkan, if any.
     pub fn forbids_vulkan(&self) -> Option<&'static str> {
         if self.pure_sandbox {
             Some(Self::PURE_SANDBOX_VAR)
@@ -1059,10 +1072,6 @@ impl SelectionEnv {
     }
 }
 
-/// The process-wide backend: Vulkan when a Vulkan 1.4 BDA device with coherent cached unified
-/// memory is present and neither `GPUCC_PURE_SANDBOX` nor `GPUCC_FORCE_CPU` is set, else CPU.
-///
-/// Selection happens once; every call returns a clone sharing the same engine and instance.
 pub fn select_backend() -> HybridBackend {
     static SHARED: OnceLock<HybridBackend> = OnceLock::new();
     SHARED
@@ -1070,9 +1079,6 @@ pub fn select_backend() -> HybridBackend {
         .clone()
 }
 
-/// [`select_backend`] with an explicit configuration and environment; builds a fresh backend.
-///
-/// When `env` forbids Vulkan the Vulkan loader is never opened.
 pub fn select_backend_with(config: HalConfig, env: SelectionEnv) -> HybridBackend {
     match env.forbids_vulkan() {
         Some(var) => HybridBackend::cpu_only_because(config, format!("{var} is set")),
@@ -1083,7 +1089,7 @@ pub fn select_backend_with(config: HalConfig, env: SelectionEnv) -> HybridBacken
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpucc_ir::algebra::SequentialBackend;
+    use gpucc_algebra::SequentialBackend;
 
     #[test]
     fn par_fill_matches_sequential_fill_for_every_thread_count() {
@@ -1114,31 +1120,67 @@ mod tests {
 
     #[test]
     fn collect_shape_builds_inclusive_and_exclusive_results() {
-        let prefix = |i: usize| Some(Bicyclic { closes: 0, opens: i as u32 + 1 });
+        let prefix = |i: usize| {
+            Some(BicyclicDyck {
+                closes: 0,
+                opens: i as u32 + 1,
+            })
+        };
         let inclusive = collect_shape(4, Shape::Inclusive, 2, &prefix).unwrap();
-        assert_eq!(inclusive.out.iter().map(|b| b.opens).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        assert_eq!(
+            inclusive.out.iter().map(|b| b.opens).collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
         assert!(inclusive.total.is_none());
         let exclusive = collect_shape(4, Shape::ExclusiveWithTotal, 2, &prefix).unwrap();
-        assert_eq!(exclusive.out.iter().map(|b| b.opens).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert_eq!(
+            exclusive.out.iter().map(|b| b.opens).collect::<Vec<_>>(),
+            [0, 1, 2, 3]
+        );
         assert_eq!(exclusive.total.unwrap().opens, 4);
         let single = collect_shape(1, Shape::ExclusiveWithTotal, 1, &prefix).unwrap();
         assert_eq!((single.out[0].opens, single.total.unwrap().opens), (0, 1));
     }
 
     #[test]
-    fn typed_dispatch_knows_exactly_the_codec_types() {
-        assert_eq!(KernelDispatch::of::<DfaEndo>(), Some(KernelDispatch::DfaEndo));
-        assert_eq!(KernelDispatch::of::<IrAffineAlign>(), Some(KernelDispatch::AffineAlign));
-        assert_eq!(KernelDispatch::of::<Bicyclic>(), Some(KernelDispatch::Bicyclic));
+    fn typed_dispatch_knows_all_shared_zero_copy_and_adapter_types() {
+        assert_eq!(
+            KernelDispatch::of::<LexEndo16>(),
+            Some(KernelDispatch::LexEndo16)
+        );
+        assert_eq!(
+            KernelDispatch::of::<AlgebraDfaEndo>(),
+            Some(KernelDispatch::AlgebraDfaEndo)
+        );
+        assert_eq!(
+            KernelDispatch::of::<DfaEndo>(),
+            Some(KernelDispatch::DfaEndo)
+        );
+        assert_eq!(
+            KernelDispatch::of::<AffineAlign>(),
+            Some(KernelDispatch::AffineAlign)
+        );
+        assert_eq!(
+            KernelDispatch::of::<BicyclicDyck>(),
+            Some(KernelDispatch::Bicyclic)
+        );
         assert_eq!(
             KernelDispatch::of::<ProductBicyclic>(),
             Some(KernelDispatch::ProductBicyclic)
         );
-        assert_eq!(KernelDispatch::of::<EulerMonoid>(), Some(KernelDispatch::Euler));
+        assert_eq!(
+            KernelDispatch::of::<PolyHashEndo64>(),
+            Some(KernelDispatch::PolyHashEndo64)
+        );
+        assert_eq!(
+            KernelDispatch::of::<EulerMonoid>(),
+            Some(KernelDispatch::Euler)
+        );
         assert_eq!(KernelDispatch::of::<gpucc_ir::dyck::DyckMonoid>(), None);
-        assert_eq!(KernelDispatch::of::<gpucc_ir::algebra::Opposite<Bicyclic>>(), None);
-        // The wire types themselves are gpucc-vk monoids, not gpucc-ir ones.
-        assert_eq!(KernelDispatch::of::<LexEndo16>(), None);
+        assert_eq!(
+            KernelDispatch::of::<gpucc_algebra::Opposite<BicyclicDyck>>(),
+            None
+        );
     }
 
     #[test]
@@ -1147,14 +1189,24 @@ mod tests {
         assert!(!backend.is_vulkan());
         assert!(backend.wave_engine().is_none());
         assert_eq!(backend.cpu_reason(), Some("HybridBackend::cpu_only"));
-        let items: Vec<Bicyclic> = (0..5000u32)
-            .map(|i| Bicyclic { closes: i % 2, opens: (i + 1) % 2 })
+        let items: Vec<BicyclicDyck> = (0..5000u32)
+            .map(|i| BicyclicDyck {
+                closes: i % 2,
+                opens: (i + 1) % 2,
+            })
             .collect();
         let expect = SequentialBackend.exclusive_scan_with_total(&items);
         assert_eq!(backend.exclusive_scan_with_total_static(&items), expect);
         assert_eq!(backend.exclusive_scan_with_total(&items), expect);
-        assert_eq!(backend.planned_route::<Bicyclic>(usize::MAX), Route::CpuNoDevice);
-        assert_eq!(backend.planned_route::<Bicyclic>(1), Route::CpuNoDevice);
+        assert_eq!(
+            backend.planned_route::<BicyclicDyck>(usize::MAX),
+            Route::CpuNoDevice
+        );
+        assert_eq!(
+            backend.planned_route::<LexEndo16>(usize::MAX),
+            Route::CpuNoDevice
+        );
+        assert_eq!(backend.planned_route::<BicyclicDyck>(1), Route::CpuNoDevice);
         assert_eq!(
             backend.planned_route::<gpucc_ir::dyck::DyckMonoid>(usize::MAX),
             Route::CpuNoKernel
@@ -1162,14 +1214,32 @@ mod tests {
         let stats = backend.stats();
         assert_eq!(stats.gpu_scans(), 0);
         assert_eq!(stats.class(MonoidClass::Bicyclic).total_calls(), 2);
+
+        let lex_items: Vec<LexEndo16> = b"int x = /* c */ 1;"
+            .iter()
+            .map(|&b| LexEndo16::from_source_byte(b))
+            .collect();
+        assert_eq!(
+            ComputeBackend::inclusive_scan(&backend, &lex_items),
+            SequentialBackend.inclusive_scan(&lex_items)
+        );
     }
 
     #[test]
     fn selection_env_switches_keep_the_backend_off_vulkan() {
         for env in [
-            SelectionEnv { pure_sandbox: true, force_cpu: false },
-            SelectionEnv { pure_sandbox: false, force_cpu: true },
-            SelectionEnv { pure_sandbox: true, force_cpu: true },
+            SelectionEnv {
+                pure_sandbox: true,
+                force_cpu: false,
+            },
+            SelectionEnv {
+                pure_sandbox: false,
+                force_cpu: true,
+            },
+            SelectionEnv {
+                pure_sandbox: true,
+                force_cpu: true,
+            },
         ] {
             let backend = select_backend_with(HalConfig::default(), env);
             assert!(!backend.is_vulkan());

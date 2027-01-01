@@ -19,7 +19,7 @@
 //! All arithmetic is exact and position-independent, so the result is bit-identical across
 //! NVIDIA GB10, Mesa `lavapipe`, and the CPU reference.
 
-use crate::monoid::{LexEndo16, Monoid, PolyHashEndo64, lex_state};
+use crate::monoid::{LexEndo16, PolyHashEndo64, lex_state};
 use crate::spirv_emit::*;
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex, OnceLock};

@@ -11,87 +11,7 @@
 
 use crate::algebra::{ComputeBackend, Monoid};
 
-/// Round `x` up to the next multiple of power-of-two `align` (overflow-checked in all build profiles).
-#[inline]
-pub const fn align_up(x: u32, align: u32) -> u32 {
-    debug_assert!(align.is_power_of_two());
-    let mask = align - 1;
-    match x.checked_add(mask) {
-        Some(sum) => sum & !mask,
-        None => panic!("align_up u32 arithmetic overflow"),
-    }
-}
-
-/// Canonical 3-parameter closed-form Power-of-Two Affine Alignment Monoid element:
-/// `F(x) = align_up(x + pre_pad, align) + post_size`, with `align = 2^k` and `0 <= pre_pad < align`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AffineAlign {
-    pub align: u32,
-    pub pre_pad: u32,
-    pub post_size: u32,
-}
-
-impl AffineAlign {
-    /// Construct the transfer function `x -> align_up(x, align) + size` for a single struct field.
-    #[inline]
-    pub fn field(align: u32, size: u32) -> Self {
-        assert!(
-            align.is_power_of_two(),
-            "AffineAlign requires power-of-two alignment, got {align}"
-        );
-        Self {
-            align,
-            pre_pad: 0,
-            post_size: size,
-        }
-    }
-
-    /// Evaluate `F(x) = align_up(x + pre_pad, align) + post_size` (overflow-checked).
-    #[inline]
-    pub fn apply(&self, x: u32) -> u32 {
-        let shifted = x
-            .checked_add(self.pre_pad)
-            .expect("AffineAlign::apply pre_pad overflow");
-        align_up(shifted, self.align)
-            .checked_add(self.post_size)
-            .expect("AffineAlign::apply post_size overflow")
-    }
-}
-
-impl Monoid for AffineAlign {
-    #[inline]
-    fn identity() -> Self {
-        Self {
-            align: 1,
-            pre_pad: 0,
-            post_size: 0,
-        }
-    }
-
-    /// Compose `self` followed by `other`: `(other o self)(x) = other.apply(self.apply(x))`.
-    #[inline]
-    fn combine(&self, other: &Self) -> Self {
-        if self.align >= other.align {
-            // `other.align` divides `self.align`, so `align_up(x + p1, a1)` is already a multiple of `a2`.
-            Self {
-                align: self.align,
-                pre_pad: self.pre_pad,
-                post_size: align_up(self.post_size + other.pre_pad, other.align) + other.post_size,
-            }
-        } else {
-            // `self.align` divides `other.align`:
-            // align_up(align_up(x + p1, a1) + s1 + p2, a2) == align_up(x + p1 + align_up(s1 + p2, a1), a2).
-            let t = self.pre_pad + align_up(self.post_size + other.pre_pad, self.align);
-            let new_pre_pad = t & (other.align - 1);
-            let carry = t & !(other.align - 1);
-            Self {
-                align: other.align,
-                pre_pad: new_pre_pad,
-                post_size: carry + other.post_size,
-            }
-        }
-    }
-}
+pub use gpucc_algebra::{AffineAlign, AffineLayoutMonoid, EulerMonoid, align_up, align_up_u64};
 
 /// Computed C ABI struct layout.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,49 +58,6 @@ pub fn layout_struct<B: ComputeBackend>(fields: &[(u32, u32)], backend: &B) -> S
 }
 
 pub const NO_NODE: u32 = u32::MAX;
-
-/// Monoid scanned over the `2*N` Euler tour edge array (`Enter` = `(+1, 1)`, `Exit` = `(-1, 0)`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct EulerMonoid {
-    pub delta_depth: i32,
-    pub enter_count: u32,
-}
-
-impl Monoid for EulerMonoid {
-    #[inline]
-    fn identity() -> Self {
-        Self {
-            delta_depth: 0,
-            enter_count: 0,
-        }
-    }
-
-    #[inline]
-    fn combine(&self, other: &Self) -> Self {
-        Self {
-            delta_depth: self.delta_depth + other.delta_depth,
-            enter_count: self.enter_count + other.enter_count,
-        }
-    }
-}
-
-impl EulerMonoid {
-    #[inline]
-    pub fn enter() -> Self {
-        Self {
-            delta_depth: 1,
-            enter_count: 1,
-        }
-    }
-
-    #[inline]
-    pub fn exit() -> Self {
-        Self {
-            delta_depth: -1,
-            enter_count: 0,
-        }
-    }
-}
 
 /// Flat Euler-tour tree index over `N` scope/AST nodes.
 #[derive(Clone, Debug)]

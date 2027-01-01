@@ -1360,6 +1360,10 @@ impl Asm {
                         Some(Tok::Str(s)) => {
                             p.i += 1;
                             self.emit(s);
+                            while let Some(Tok::Str(more)) = p.peek() {
+                                p.i += 1;
+                                self.emit(more);
+                            }
                             if name != ".ascii" {
                                 self.emit(&[0]);
                             }

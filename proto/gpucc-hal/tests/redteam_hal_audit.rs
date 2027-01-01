@@ -7,7 +7,10 @@ use gpucc_hal::{
     DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
     SelectionEnv, WaveBackend, WaveDevicePreference,
 };
-use gpucc_ir::algebra::{ComputeBackend, Monoid, Opposite, ParallelCpuBackend, SequentialBackend};
+use gpucc_ir::algebra::{
+    ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
+    SequentialBackend,
+};
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic};
 use gpucc_ir::layout_euler::{AffineAlign, EulerMonoid};
 use gpucc_ir::lexer::{DfaEndo, TokKind};
@@ -119,6 +122,15 @@ fn sample_dfa(rng: &mut Rng) -> DfaEndo {
     const B: &[u8] = b"/*\"'\\\nR(x)01{}+-";
     let p = |r: &mut Rng| B[r.below(B.len() as u64) as usize];
     DfaEndo::from_bytes(p(rng), Some(p(rng)), Some(p(rng)))
+}
+
+fn sample_lex_endo16(rng: &mut Rng) -> LexEndo16 {
+    const B: &[u8] = b"/*\"'\\\nR(x)01{}+-";
+    LexEndo16::from_source_byte(B[rng.below(B.len() as u64) as usize])
+}
+
+fn sample_poly_hash(rng: &mut Rng) -> PolyHashEndo64 {
+    PolyHashEndo64::from_byte(rng.below(256) as u8)
 }
 
 fn sample_affine(rng: &mut Rng) -> AffineAlign {
@@ -243,10 +255,12 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
                 if codec_grain == 1 && len > 257 {
                     continue;
                 }
+                verify_compute_backend_methods(&label, &hal, len, sample_lex_endo16);
                 verify_compute_backend_methods(&label, &hal, len, sample_dfa);
                 verify_compute_backend_methods(&label, &hal, len, sample_affine);
                 verify_compute_backend_methods(&label, &hal, len, sample_bicyclic);
                 verify_compute_backend_methods(&label, &hal, len, sample_product);
+                verify_compute_backend_methods(&label, &hal, len, sample_poly_hash);
                 verify_compute_backend_methods(&label, &hal, len, sample_euler);
                 // CPU-fallback monoids (no GPU kernel) must also work seamlessly at all edge lengths:
                 let cap_len = len.min(4_096);
@@ -262,10 +276,12 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
             assert!(stats.last_gpu_error.is_none(), "{label}:\n{stats}");
             if hal.is_vulkan() {
                 for gpu_class in [
+                    MonoidClass::LexEndo16,
                     MonoidClass::DfaEndo,
                     MonoidClass::AffineAlign,
                     MonoidClass::Bicyclic,
                     MonoidClass::ProductBicyclic,
+                    MonoidClass::PolyHashEndo64,
                     MonoidClass::EulerMonoid,
                 ] {
                     // `len == 0` (3 scan calls) takes CpuBelowGrain; every non-empty length runs on Gpu!
@@ -598,7 +614,7 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
     let _vk_guard = lock_vk_test();
     use gpucc_hal::codec::KernelMonoid;
     use gpucc_ir::lexer::N_STATES;
-    use gpucc_vk::{LexEndo16, Monoid as VkMonoid};
+    use gpucc_vk::LexEndo16;
 
     assert!(N_STATES >= 9 && N_STATES <= 16);
 
@@ -650,7 +666,7 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
             );
         }
         for bad_nibble in (N_STATES as u64)..16 {
-            let cleared = <LexEndo16 as VkMonoid>::IDENTITY.0 & !(0xFu64 << (pos * 4));
+            let cleared = LexEndo16::IDENTITY.0 & !(0xFu64 << (pos * 4));
             let wire = LexEndo16(cleared | (bad_nibble << (pos * 4)));
             assert_eq!(
                 DfaEndo::decode(wire),
@@ -679,6 +695,219 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
                 ComputeBackend::inclusive_scan(&hal, &seq14),
                 SequentialBackend.inclusive_scan(&seq14),
                 "{dev_name} 14-state DfaEndo scan len={len}"
+            );
+        }
+    }
+}
+
+#[test]
+fn trap1_direct_pod_cpu_vs_spirv_bit_exactness_64bit_affine_dyck_field_order_and_poly_hash() {
+    let _vk_guard = lock_vk_test();
+    use gpucc_algebra::{
+        CondMaskMonoid, DfaEndo as AlgebraDfaEndo, LivenessGenKill,
+    };
+
+    let aligns = [1u32, 2, 4, 8, 16, 64, 4096, 1u32 << 31];
+    let big_sizes = [
+        0u64,
+        1,
+        7,
+        u64::from(u32::MAX),
+        u64::from(u32::MAX) + 1,
+        (1u64 << 40) + 19,
+        u64::MAX - 4097,
+        u64::MAX,
+    ];
+
+    for (dev_name, hal) in build_backends(GrainPolicy::all_zero(), 128) {
+        hal.reset_stats();
+
+        // 1A. AffineAlign with `post_size > u32::MAX` (and wrapping `u64::MAX`), `pre_pad > 0`,
+        // `align` in `{1, 2, 4, 8, 16, 64, 4096, 2^31}`, and `IDENTITY (0, 1, 0)` across single-tile
+        // and multi-tile lengths (`257` and `1025`).
+        let mut rng = Rng(0xA116_6400_2027);
+        for &len in &[1usize, 3, 257, 1025] {
+            let aff: Vec<AffineAlign> = (0..len)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        AffineAlign::IDENTITY
+                    } else {
+                        let al = aligns[(rng.next() as usize) % aligns.len()];
+                        let pad = if al == 1 {
+                            0
+                        } else {
+                            (rng.next() as u32) % al
+                        };
+                        let sz = big_sizes[(rng.next() as usize) % big_sizes.len()];
+                        AffineAlign::new(pad, al, sz)
+                    }
+                })
+                .collect();
+            assert_eq!(
+                ComputeBackend::inclusive_scan(&hal, &aff),
+                SequentialBackend.inclusive_scan(&aff),
+                "{dev_name} 64-bit AffineAlign inclusive_scan mismatch at len={len}"
+            );
+            assert_eq!(
+                ComputeBackend::exclusive_scan_with_total(&hal, &aff),
+                SequentialBackend.exclusive_scan_with_total(&aff),
+                "{dev_name} 64-bit AffineAlign exclusive_scan_with_total mismatch at len={len}"
+            );
+        }
+
+        // Verify out-of-domain AffineAlign (`align = 3` or `pre_pad >= align`) routes cleanly to
+        // `Route::CpuOutsideDomain` on Vulkan devices without panicking in debug mode!
+        let out_of_domain_aff = vec![
+            AffineAlign::field(8, 4),
+            AffineAlign {
+                pre_pad: 0,
+                align: 3,
+                post_size: 9,
+            },
+            AffineAlign {
+                pre_pad: 4,
+                align: 4,
+                post_size: 1,
+            },
+        ];
+        assert_eq!(
+            ComputeBackend::inclusive_scan(&hal, &out_of_domain_aff),
+            SequentialBackend.inclusive_scan(&out_of_domain_aff),
+            "{dev_name} out-of-domain AffineAlign CPU fallback mismatch"
+        );
+        if hal.is_vulkan() {
+            assert_eq!(
+                hal.stats()
+                    .class(MonoidClass::AffineAlign)
+                    .calls(Route::CpuOutsideDomain),
+                1,
+                "{dev_name} expected CpuOutsideDomain on invalid AffineAlign"
+            );
+        }
+
+        // 1B. BicyclicDyck `(closes, opens)` field-0 vs field-1 non-commutative asymmetry:
+        // `CLOSE * OPEN = (1, 1)` whereas `OPEN * CLOSE = (0, 0)`. Any `(closes, opens)` swap
+        // in SPIR-V struct layout or `emit_combine_val` immediately breaks this!
+        let asym_dyck: Vec<Bicyclic> = (0..1025)
+            .map(|i| match i % 5 {
+                0 => Bicyclic::CLOSE,
+                1 => Bicyclic::OPEN,
+                2 => Bicyclic::new(3, 5),
+                3 => Bicyclic::new(2, 1),
+                _ => Bicyclic::IDENTITY,
+            })
+            .collect();
+        assert_eq!(asym_dyck[0].combine(&asym_dyck[1]), Bicyclic::new(1, 1));
+        assert_eq!(asym_dyck[1].combine(&asym_dyck[0]), Bicyclic::IDENTITY);
+        assert_eq!(
+            ComputeBackend::inclusive_scan(&hal, &asym_dyck),
+            SequentialBackend.inclusive_scan(&asym_dyck),
+            "{dev_name} BicyclicDyck (closes, opens) field-order check failed"
+        );
+        assert_eq!(
+            ComputeBackend::exclusive_scan_with_total(&hal, &asym_dyck),
+            SequentialBackend.exclusive_scan_with_total(&asym_dyck),
+            "{dev_name} BicyclicDyck exclusive_scan_with_total failed"
+        );
+
+        // 1C. PolyHashEndo64 left-to-right `(m1, h1) * (m2, h2) = (m1*m2, h1*m2 + h2)` composition
+        // across arbitrary 128-bit values (odd, even, zero, and wrapping u64::MAX multipliers):
+        let poly_hard: Vec<PolyHashEndo64> = (0..1025)
+            .map(|i| match i % 4 {
+                0 => PolyHashEndo64::new(rng.next(), rng.next()),
+                1 => PolyHashEndo64::new(0, rng.next()),
+                2 => PolyHashEndo64::new(u64::MAX, u64::MAX - (i as u64)),
+                _ => PolyHashEndo64::IDENTITY,
+            })
+            .collect();
+        assert_eq!(
+            ComputeBackend::inclusive_scan(&hal, &poly_hard),
+            SequentialBackend.inclusive_scan(&poly_hard),
+            "{dev_name} PolyHashEndo64 full-domain 128-bit scan mismatch"
+        );
+        assert_eq!(
+            ComputeBackend::exclusive_scan_with_total(&hal, &poly_hard),
+            SequentialBackend.exclusive_scan_with_total(&poly_hard),
+            "{dev_name} PolyHashEndo64 exclusive_scan_with_total mismatch"
+        );
+
+        // 1D. Arbitrary 64-bit `LexEndo16` & `gpucc_algebra::DfaEndo` plus CPU-routed
+        // `CondMaskMonoid` & `LivenessGenKill`:
+        let raw_lex: Vec<LexEndo16> = (0..1025).map(|_| LexEndo16(rng.next())).collect();
+        let raw_alg_dfa: Vec<AlgebraDfaEndo> =
+            raw_lex.iter().copied().map(AlgebraDfaEndo).collect();
+        assert_eq!(
+            ComputeBackend::inclusive_scan(&hal, &raw_lex),
+            SequentialBackend.inclusive_scan(&raw_lex),
+            "{dev_name} raw 64-bit LexEndo16 mismatch"
+        );
+        assert_eq!(
+            ComputeBackend::exclusive_scan_with_total(&hal, &raw_alg_dfa),
+            SequentialBackend.exclusive_scan_with_total(&raw_alg_dfa),
+            "{dev_name} gpucc_algebra::DfaEndo mismatch"
+        );
+
+        let cond_vec: Vec<CondMaskMonoid> = (0..257)
+            .map(|_| CondMaskMonoid::new(rng.next(), rng.next()))
+            .collect();
+        let gk_vec: Vec<LivenessGenKill> = (0..257)
+            .map(|_| LivenessGenKill::new(rng.next(), rng.next()))
+            .collect();
+        assert_eq!(
+            ComputeBackend::inclusive_scan(&hal, &cond_vec),
+            SequentialBackend.inclusive_scan(&cond_vec)
+        );
+        assert_eq!(
+            ComputeBackend::exclusive_scan_with_total(&hal, &gk_vec),
+            SequentialBackend.exclusive_scan_with_total(&gk_vec)
+        );
+    }
+}
+
+#[test]
+fn trap3_heterogeneous_pooled_unified_buffer_reuse_across_monoid_sizes_and_edge_lengths() {
+    let _vk_guard = lock_vk_test();
+    use gpucc_algebra::DfaEndo as AlgebraDfaEndo;
+
+    // Exercise back-to-back scans alternating 8B -> 16B -> 8B -> 16B -> 14B -> 24B -> 8B monoids
+    // across all edge lengths (first descending from 65_537 so large pooled UnifiedBuffers and
+    // multi-level GPU spine arenas carry stale tail words into smaller unaligned scans, then ascending!).
+    const LENS_DESC_ASC: &[usize] = &[
+        65_537, 1_025, 1_024, 257, 256, 255, 3, 2, 1, 0, 1, 2, 3, 255, 256, 257, 1_024, 1_025,
+        65_537,
+    ];
+
+    for (dev_name, hal) in build_backends(GrainPolicy::all_zero(), 2_048) {
+        hal.reset_stats();
+        for &len in LENS_DESC_ASC {
+            let tag = format!("{dev_name} [heterogeneous pool len={len}]");
+            verify_compute_backend_methods(&tag, &hal, len, sample_lex_endo16); // 8 B direct
+            verify_compute_backend_methods(&tag, &hal, len, sample_affine); // 16 B direct
+            verify_compute_backend_methods(&tag, &hal, len, sample_bicyclic); // 8 B direct
+            verify_compute_backend_methods(&tag, &hal, len, sample_poly_hash); // 16 B direct
+            verify_compute_backend_methods(&tag, &hal, len, sample_dfa); // 14 B -> 8 B
+            verify_compute_backend_methods(&tag, &hal, len, |r| {
+                AlgebraDfaEndo(sample_lex_endo16(r))
+            }); // 8 B transparent
+            verify_compute_backend_methods(&tag, &hal, len, sample_product); // 24 B -> 3x8 B
+            verify_compute_backend_methods(&tag, &hal, len, sample_euler); // 8 B -> 16 B
+        }
+
+        let stats = hal.stats();
+        assert!(stats.last_gpu_error.is_none(), "{dev_name}:\n{stats}");
+        if hal.is_vulkan() {
+            // 4 wire pools exist (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`):
+            // at `len = 65_537`, the 4 direct monoids allocate `131_072` each (4 allocs) and
+            // `ProductBicyclic` (`wire_len = 3 * 65_537 + 2 = 196_613 > 131_072`) allocates a
+            // second `262_144` slab in the `BicyclicDyck` pool (5 allocs total), after which all
+            // remaining 427 GPU scans reuse those 5 pooled `UnifiedBuffer`s via `take_best_fit`!
+            assert_eq!(
+                stats.unified_buffer_allocations, 5,
+                "{dev_name} expected exactly 5 initial UnifiedBuffer allocations:\n{stats}"
+            );
+            assert_eq!(
+                stats.unified_buffer_reuses, 427,
+                "{dev_name} expected 427 pooled UnifiedBuffer reuses:\n{stats}"
             );
         }
     }

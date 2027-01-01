@@ -38,7 +38,7 @@ fn make_affine_input(n: usize) -> Vec<AffineAlign> {
     let sizes = [1u64, 2, 3, 4, 5, 8, 12, 16, 7, 24, 32, 9];
     (0..n)
         .map(|i| {
-            AffineAlign::field(
+            AffineAlign::field_u64(
                 aligns[(i * 7 + 3) % aligns.len()],
                 sizes[(i * 5 + 1) % sizes.len()],
             )
