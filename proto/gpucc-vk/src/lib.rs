@@ -15,3 +15,7 @@ pub use engine::{
     BdaBuffer, BdaPod, BufferMemoryRole, GpuMonoid, ScanMonoid, UnifiedBuffer, VulkanComputeEngine,
 };
 pub use monoid::{AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64};
+pub use wave_batch::{
+    FusedMultiTuFrontendWave, FusedWaveReport, MultiTuHashIndex, TuCodeDyckSummaries,
+    TuDyckSummary, WaveBackend,
+};

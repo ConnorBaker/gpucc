@@ -13,23 +13,19 @@ eprintln!("{}\n{}", backend.describe(), backend.stats());   // per-monoid routin
 
 ## What runs on the GPU today
 
-**Through the `ComputeBackend` trait: nothing.** Every scan, reduction, `parallel_map` and
-`parallel_compile_items` call that gpucc-ir makes on a `HybridBackend` runs on
-`ParallelCpuBackend`. The backend still classifies and counts each call, so the stats say
-exactly what would move.
+**Through `ComputeBackend` (`TypeId` dispatch): five monoids.** Because
+`gpucc_ir::algebra::Monoid` carries `'static`, `HybridBackend`'s `ComputeBackend` implementation
+dispatches directly on `std::any::TypeId::of::<M>()` (`KernelDispatch::of::<M>()`) — identical to
+`inclusive_scan_static`, `exclusive_scan_static`, and `exclusive_scan_with_total_static` — and runs
+one zero-copy in-place Vulkan scan when the length reaches the monoid's grain.
 
-The reason is one missing bound. gpucc-ir declares `pub trait Monoid: Clone + Send + Sync`
-(`gpucc-ir/src/algebra.rs:18`) with no `'static`, and the trait methods are generic over
-`M: Monoid`. Inside `fn exclusive_scan_with_total<M: Monoid>(&self, items: &[M])` safe Rust
-cannot call `TypeId::of::<M>()` or view an element as `&dyn Any` (error E0310), so the adapter
-has no way to read a `DfaEndo` out of `&[M]`, and this crate forbids `unsafe`. It can name the
-type (`core::any::type_name`), which is what the counters use.
-
-**Through the typed methods: five monoids.** `HybridBackend::inclusive_scan_static`,
-`exclusive_scan_static` and `exclusive_scan_with_total_static` take `M: Monoid + 'static`,
-dispatch on `TypeId`, and run one in-place Vulkan scan when the length reaches the monoid's
-grain. Nothing in gpucc-ir calls them yet; the tests do, on the element sequences that the
-gpucc-ir passes build.
+**Through `HybridBackend::fused_frontend_multi_tu_wave`: fused multi-pass multi-TU frontend.**
+Raw source bytes of `K` translation units are copied **once** at `1 byte/char` into a pooled
+`UnifiedBuffer<u8>`, and a single Vulkan 1.4 `VkCommandBuffer` submission (`1` `vkQueueSubmit`)
+generates `LexEndo16` endomorphisms on the GPU, runs Pass 1 (`LexEndo16`), fuses Pass 1 -> Pass 2
+directly on the GPU (`state == lex_state::CODE` comment/string/raw-string-filtered `BicyclicDyck`
+summaries for `{}`, `()`, `[]`), and scans `PolyHashEndo64` span-hash prefixes — with `0`
+`UnifiedBuffer` allocations after warmup and a deterministic multi-threaded CPU fallback.
 
 | gpucc-ir pass (call site) | Monoid | Trait path today | Typed path |
 |---|---|---|---|

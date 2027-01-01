@@ -161,6 +161,8 @@ pub const VK_ACCESS_2_SHADER_READ_BIT: VkAccessFlags2 = 0x0000_0020;
 pub const VK_ACCESS_2_SHADER_WRITE_BIT: VkAccessFlags2 = 0x0000_0040;
 pub const VK_ACCESS_2_HOST_READ_BIT: VkAccessFlags2 = 0x0000_2000;
 pub const VK_ACCESS_2_HOST_WRITE_BIT: VkAccessFlags2 = 0x0000_4000;
+pub const VK_ACCESS_2_SHADER_STORAGE_READ_BIT: VkAccessFlags2 = 0x0000_0002_0000_0000;
+pub const VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT: VkAccessFlags2 = 0x0000_0004_0000_0000;
 
 #[repr(C)]
 #[derive(Copy, Clone)]

@@ -11,7 +11,8 @@ use gpucc_vk::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, PolyHashEndo64, cpu_exclusive_scan, cpu_inclusive_scan,
 };
 use gpucc_vk::spirv_emit::{
-    MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
+    FusedFrontendStage, MonoidKind, ScanKernelStage, emit_fused_frontend_spirv,
+    emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
 use std::time::{Duration, Instant};
 
@@ -140,7 +141,7 @@ fn run_probe() -> Result<(), String> {
 
 fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
     println!(
-        "=== 1. Validating All 12 Pure-Rust Direct Binary SPIR-V 1.6 Kernels (`spirv-val --target-env vulkan1.4`) ==="
+        "=== 1. Validating All 15 Pure-Rust Direct Binary SPIR-V 1.6 Kernels (`spirv-val --target-env vulkan1.4`) ==="
     );
     for kind in MonoidKind::ALL {
         for stage in ScanKernelStage::ALL {
@@ -148,6 +149,11 @@ fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
             let msg = validate_spirv_vulkan14(&spv)?;
             println!("  [{kind:?}::{stage:?}] {msg}");
         }
+    }
+    for stage in FusedFrontendStage::ALL {
+        let spv = emit_fused_frontend_spirv(stage);
+        let msg = validate_spirv_vulkan14(&spv)?;
+        println!("  [FusedFrontendStage::{stage:?}] {msg}");
     }
     println!();
 

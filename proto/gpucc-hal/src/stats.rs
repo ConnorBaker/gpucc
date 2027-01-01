@@ -1,6 +1,13 @@
 //! Lock-free routing counters: which monoid was scanned how often, how large, and where it ran.
 
 use crate::codec::Kernel;
+use gpucc_ir::algebra::Opposite;
+use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic};
+use gpucc_ir::expr_ansv::MinAnsvKey;
+use gpucc_ir::layout_euler::{AffineAlign as IrAffineAlign, EulerMonoid};
+use gpucc_ir::lexer::DfaEndo;
+use gpucc_ir::liveness::LivenessTransfer;
+use std::any::TypeId;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -55,9 +62,32 @@ impl MonoidClass {
         Self::Other,
     ];
 
-    /// Classify a monoid type by its `type_name`.
-    pub fn of<M: ?Sized>() -> Self {
-        Self::from_type_name(std::any::type_name::<M>())
+    /// Classify a monoid type primarily by `TypeId::of::<M>()` for all concrete `gpucc-ir`
+    /// monoids, falling back to `from_type_name` only for generic `FlaggedMonoid<T>` / `Opposite<T>`
+    /// wrappers.
+    pub fn of<M: 'static>() -> Self {
+        let id = TypeId::of::<M>();
+        if id == TypeId::of::<DfaEndo>() {
+            Self::DfaEndo
+        } else if id == TypeId::of::<IrAffineAlign>() {
+            Self::AffineAlign
+        } else if id == TypeId::of::<Bicyclic>() {
+            Self::Bicyclic
+        } else if id == TypeId::of::<ProductBicyclic>() {
+            Self::ProductBicyclic
+        } else if id == TypeId::of::<EulerMonoid>() {
+            Self::EulerMonoid
+        } else if id == TypeId::of::<DyckMonoid>() {
+            Self::DyckMonoid
+        } else if id == TypeId::of::<LivenessTransfer>() {
+            Self::LivenessTransfer
+        } else if id == TypeId::of::<Opposite<LivenessTransfer>>() {
+            Self::OppositeLivenessTransfer
+        } else if id == TypeId::of::<MinAnsvKey>() {
+            Self::MinAnsvKey
+        } else {
+            Self::from_type_name(std::any::type_name::<M>())
+        }
     }
 
     pub fn from_type_name(name: &str) -> Self {
@@ -190,6 +220,9 @@ pub struct BackendStats {
     compile_items: AtomicU64,
     unified_buffer_allocations: AtomicU64,
     unified_buffer_reuses: AtomicU64,
+    fused_waves: AtomicU64,
+    fused_gpu_waves: AtomicU64,
+    fused_source_bytes: AtomicU64,
     gpu_encode_nanos: AtomicU64,
     gpu_scan_nanos: AtomicU64,
     gpu_decode_nanos: AtomicU64,
@@ -228,6 +261,29 @@ impl BackendStats {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(crate) fn record_fused_wave(
+        &self,
+        on_gpu: bool,
+        source_bytes: usize,
+        allocs: u32,
+        reuses: u32,
+    ) {
+        self.fused_waves.fetch_add(1, Ordering::Relaxed);
+        if on_gpu {
+            self.fused_gpu_waves.fetch_add(1, Ordering::Relaxed);
+        }
+        self.fused_source_bytes
+            .fetch_add(source_bytes as u64, Ordering::Relaxed);
+        if allocs > 0 {
+            self.unified_buffer_allocations
+                .fetch_add(u64::from(allocs), Ordering::Relaxed);
+        }
+        if reuses > 0 {
+            self.unified_buffer_reuses
+                .fetch_add(u64::from(reuses), Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn record_gpu_times(&self, encode: Duration, scan: Duration, decode: Duration) {
         self.gpu_encode_nanos.fetch_add(nanos(encode), Ordering::Relaxed);
         self.gpu_scan_nanos.fetch_add(nanos(scan), Ordering::Relaxed);
@@ -255,6 +311,9 @@ impl BackendStats {
             &self.compile_items,
             &self.unified_buffer_allocations,
             &self.unified_buffer_reuses,
+            &self.fused_waves,
+            &self.fused_gpu_waves,
+            &self.fused_source_bytes,
             &self.gpu_encode_nanos,
             &self.gpu_scan_nanos,
             &self.gpu_decode_nanos,
@@ -285,6 +344,9 @@ impl BackendStats {
             compile_items: load(&self.compile_items),
             unified_buffer_allocations: load(&self.unified_buffer_allocations),
             unified_buffer_reuses: load(&self.unified_buffer_reuses),
+            fused_waves: load(&self.fused_waves),
+            fused_gpu_waves: load(&self.fused_gpu_waves),
+            fused_source_bytes: load(&self.fused_source_bytes),
             gpu_encode_time: Duration::from_nanos(load(&self.gpu_encode_nanos)),
             gpu_scan_time: Duration::from_nanos(load(&self.gpu_scan_nanos)),
             gpu_decode_time: Duration::from_nanos(load(&self.gpu_decode_nanos)),
@@ -338,6 +400,10 @@ pub struct BackendStatsSnapshot {
     pub unified_buffer_allocations: u64,
     /// GPU scans served from an already pooled `UnifiedBuffer`.
     pub unified_buffer_reuses: u64,
+    /// Multi-TU fused frontend waves executed, how many ran on Vulkan, and total raw source bytes.
+    pub fused_waves: u64,
+    pub fused_gpu_waves: u64,
+    pub fused_source_bytes: u64,
     /// CPU time encoding into the slab, submit-to-fence time, and CPU time decoding out of it.
     pub gpu_encode_time: Duration,
     pub gpu_scan_time: Duration,
