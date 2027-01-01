@@ -26,7 +26,8 @@ use gpucc_ir::layout_euler::{
     AffineAlign, EulerMonoid, NO_NODE, align_up, build_euler_tour, layout_struct,
 };
 use gpucc_ir::lexer::{
-    LexState, TokKind, lex_endo_from_bytes, lex_endo_from_window, lex_source, scan_lexical_states,
+    LexState, N_STATES, TokKind, lex_endo_from_bytes, lex_endo_from_window, lex_source,
+    scan_lexical_states,
 };
 use gpucc_ir::liveness::LivenessTransfer;
 use gpucc_ir::{EmitOptions, TargetArch, compile_pipeline, emit_target_artifact_with_backend};
@@ -870,6 +871,44 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 }
 
 #[test]
+fn ir_lexer_generators_use_the_kernel_slice_directly() {
+    let lookaheads = [
+        None,
+        Some(b'/'),
+        Some(b'*'),
+        Some(b'"'),
+        Some(b'('),
+        Some(b'\n'),
+        Some(b'\''),
+        Some(b'0'),
+        Some(b'a'),
+        Some(b'\\'),
+    ];
+    let mut generators = Vec::new();
+    for byte in 0u8..=255 {
+        for next in lookaheads {
+            for next2 in [None, Some(b'('), Some(b'\'')] {
+                generators.push(lex_endo_from_bytes(byte, next, next2));
+            }
+        }
+    }
+    generators.push(lex_endo_from_window(b"1e+'5", 2));
+    generators.sort_unstable_by_key(|g| g.0);
+    generators.dedup();
+    let wire = Monoid::as_lex_endo16_slice(&generators).unwrap();
+    assert!(std::ptr::eq(wire, generators.as_slice()));
+    assert_eq!(size_of::<LexEndo16>(), 8);
+    for a in wire {
+        for b in wire {
+            let ab = a.combine(b);
+            for q in 0..N_STATES as u8 {
+                assert_eq!(ab.eval(q), b.eval(a.eval(q)));
+            }
+        }
+    }
+}
+
+#[test]
 fn lexical_states_describe_the_context_before_each_byte() {
     use LexState::*;
 
@@ -956,13 +995,8 @@ fn lexer_scan_uses_the_direct_lex_endo16_grain_and_class() {
 
 #[test]
 fn monoid_classes_track_gpucc_ir_type_names() {
-    // `MonoidClass::of` uses `TypeId` for concrete types and `from_type_name` for open families;
-    // verify both paths agree on every `gpucc-ir` monoid name.
+    // Shared monoids have the canonical TypeId; frontend-local types use the name fallback.
     assert_eq!(MonoidClass::of::<LexEndo16>(), MonoidClass::LexEndo16);
-    assert_eq!(
-        MonoidClass::of::<gpucc_algebra::DfaEndo>(),
-        MonoidClass::LexEndo16
-    );
     assert_eq!(MonoidClass::of::<AffineAlign>(), MonoidClass::AffineAlign);
     assert_eq!(MonoidClass::of::<Bicyclic>(), MonoidClass::Bicyclic);
     assert_eq!(MonoidClass::of::<ProductBicyclic>(), MonoidClass::ProductBicyclic);

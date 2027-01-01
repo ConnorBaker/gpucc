@@ -1,8 +1,7 @@
 //! Zero-copy `TypeId` GPU kernel dispatch and thin algebraic embeddings for `gpucc-hal`.
 //!
-//! Because `gpucc-algebra` defines the canonical `#[repr(C)]` monoids shared directly between
-//! `gpucc-ir` and `gpucc-vk`, the four SPIR-V 1.6 kernel monoids require **zero element-by-element
-//! repacking**:
+//! `gpucc-vk` uses `gpucc-algebra`'s canonical `#[repr(C)]` monoids directly, so the four
+//! SPIR-V 1.6 kernel monoids require **zero element-by-element repacking**:
 //!
 //! | Monoid | gpucc-vk kernel | Transfer into `UnifiedBuffer` | Domain check |
 //! |---|---|---|---|
@@ -53,9 +52,6 @@ impl Kernel {
 pub enum KernelDispatch {
     /// Zero-copy `LexEndo16` (`8 B` `#[repr(C)]`).
     LexEndo16,
-    /// `gpucc_algebra::DfaEndo(LexEndo16)` uses the same in-place kernel, but
-    /// unwraps and rewraps each element when transferring to and from the slab.
-    AlgebraDfaEndo,
     /// Zero-copy `AffineAlign` (`16 B` `#[repr(C, align(16))]`).
     AffineAlign,
     /// Zero-copy `BicyclicDyck` / `Bicyclic` (`8 B` `#[repr(C, align(8))]`).
@@ -75,8 +71,6 @@ impl KernelDispatch {
         let id = TypeId::of::<M>();
         if id == TypeId::of::<LexEndo16>() {
             Some(Self::LexEndo16)
-        } else if id == TypeId::of::<gpucc_algebra::DfaEndo>() {
-            Some(Self::AlgebraDfaEndo)
         } else if id == TypeId::of::<AffineAlign>() {
             Some(Self::AffineAlign)
         } else if id == TypeId::of::<BicyclicDyck>() {
@@ -95,7 +89,7 @@ impl KernelDispatch {
     #[inline]
     pub const fn kernel(self) -> Kernel {
         match self {
-            Self::LexEndo16 | Self::AlgebraDfaEndo => Kernel::LexEndo16,
+            Self::LexEndo16 => Kernel::LexEndo16,
             Self::AffineAlign => Kernel::AffineAlign,
             Self::Bicyclic | Self::ProductBicyclic => Kernel::BicyclicDyck,
             Self::PolyHashEndo64 | Self::Euler => Kernel::PolyHashEndo64,
@@ -407,63 +401,23 @@ mod tests {
     }
 
     #[test]
-    fn shared_repr_c_monoids_have_identical_type_ids_across_ir_and_vk() {
+    fn shared_repr_c_monoids_have_identical_type_ids_across_algebra_and_vk() {
         assert_eq!(
-            TypeId::of::<gpucc_ir::algebra::LexEndo16>(),
+            TypeId::of::<LexEndo16>(),
             TypeId::of::<gpucc_vk::LexEndo16>()
         );
         assert_eq!(
-            TypeId::of::<gpucc_ir::layout_euler::AffineAlign>(),
+            TypeId::of::<AffineAlign>(),
             TypeId::of::<gpucc_vk::AffineAlign>()
         );
         assert_eq!(
-            TypeId::of::<gpucc_ir::dyck::Bicyclic>(),
+            TypeId::of::<gpucc_algebra::Bicyclic>(),
             TypeId::of::<gpucc_vk::BicyclicDyck>()
         );
         assert_eq!(
-            TypeId::of::<gpucc_ir::algebra::PolyHashEndo64>(),
+            TypeId::of::<PolyHashEndo64>(),
             TypeId::of::<gpucc_vk::PolyHashEndo64>()
         );
-    }
-
-    #[test]
-    fn ir_lexer_generators_use_the_kernel_slice_directly() {
-        use gpucc_ir::lexer::{N_STATES, lex_endo_from_bytes, lex_endo_from_window};
-
-        let lookaheads = [
-            None,
-            Some(b'/'),
-            Some(b'*'),
-            Some(b'"'),
-            Some(b'('),
-            Some(b'\n'),
-            Some(b'\''),
-            Some(b'0'),
-            Some(b'a'),
-            Some(b'\\'),
-        ];
-        let mut generators = Vec::new();
-        for byte in 0u8..=255 {
-            for next in lookaheads {
-                for next2 in [None, Some(b'('), Some(b'\'')] {
-                    generators.push(lex_endo_from_bytes(byte, next, next2));
-                }
-            }
-        }
-        generators.push(lex_endo_from_window(b"1e+'5", 2));
-        generators.sort_unstable_by_key(|g| g.0);
-        generators.dedup();
-        let wire = Monoid::as_lex_endo16_slice(&generators).unwrap();
-        assert!(std::ptr::eq(wire, generators.as_slice()));
-        assert_eq!(size_of::<LexEndo16>(), 8);
-        for a in wire {
-            for b in wire {
-                let ab = a.combine(b);
-                for q in 0..N_STATES as u8 {
-                    assert_eq!(ab.eval(q), b.eval(a.eval(q)));
-                }
-            }
-        }
     }
 
     #[test]

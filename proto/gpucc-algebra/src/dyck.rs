@@ -1,5 +1,7 @@
-//! `BicyclicDyck` (`Bicyclic`), `ProductBicyclic`, & `CondMaskMonoid`:
-//! Canonical `#[repr(C)]` delimiter nesting and preprocessor conditional-mask monoids (RFC-0001 §3.2).
+//! Delimiter nesting and preprocessor conditional-mask monoids (RFC-0001 §3.2).
+//!
+//! [`BicyclicDyck`] and [`ProductBicyclic`] count unmatched delimiters on CPU or GPU.
+//! [`DyckMonoid`] also checks that matched delimiters have the same kind, at arbitrary depth.
 
 use crate::{CopyMonoid, Monoid};
 
@@ -165,6 +167,185 @@ impl Monoid for ProductBicyclic {
 
 impl CopyMonoid for ProductBicyclic {
     const IDENTITY: Self = Self::IDENTITY;
+}
+
+/// The 3 delimiter families in C/CUDA.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DelimKind {
+    Brace = 0,   // { }
+    Paren = 1,   // ( )
+    Bracket = 2, // [ ]
+}
+
+impl DelimKind {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Brace,
+            1 => Self::Paren,
+            _ => Self::Bracket,
+        }
+    }
+}
+
+/// Compact sequence of 2-bit `DelimKind` tags: stores up to 64 levels inline in `u128`
+/// with zero heap allocation, spilling into `overflow` only if nesting depth exceeds 64.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TagSeq {
+    len: usize,
+    inline: u128,
+    overflow: Vec<DelimKind>,
+}
+
+impl TagSeq {
+    pub const INLINE_CAP: usize = 64;
+
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn singleton(k: DelimKind) -> Self {
+        let mut s = Self::new();
+        s.push(k);
+        s
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> DelimKind {
+        assert!(idx < self.len());
+        if idx < Self::INLINE_CAP {
+            let bits = ((self.inline >> (idx * 2)) & 0b11) as u8;
+            DelimKind::from_u8(bits)
+        } else {
+            self.overflow[idx - Self::INLINE_CAP]
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, k: DelimKind) {
+        let idx = self.len;
+        if idx < Self::INLINE_CAP {
+            self.inline |= (k as u128) << (idx * 2);
+        } else {
+            self.overflow.push(k);
+        }
+        self.len += 1;
+    }
+
+    pub fn truncate(&mut self, new_len: usize) {
+        if new_len >= self.len() {
+            return;
+        }
+        if new_len < Self::INLINE_CAP {
+            self.overflow.clear();
+            // Keep unused bits zero for subsequent pushes and structural equality.
+            self.inline &= (1u128 << (new_len * 2)) - 1;
+        } else {
+            self.overflow.truncate(new_len - Self::INLINE_CAP);
+        }
+        self.len = new_len;
+    }
+
+    pub fn extend_slice_from(&mut self, other: &Self, start: usize) {
+        for idx in start..other.len() {
+            self.push(other.get(idx));
+        }
+    }
+}
+
+/// Tagged Dyck monoid (polycyclic monoid `P₃`). A reduced word consists of unmatched
+/// closes followed by unmatched opens, both in source order. Adjacent open/close pairs
+/// of the same kind cancel; a different kind produces the absorbing `Mismatch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DyckMonoid {
+    Valid { closes: TagSeq, opens: TagSeq },
+    Mismatch,
+}
+
+impl DyckMonoid {
+    pub fn open(kind: DelimKind) -> Self {
+        Self::Valid {
+            closes: TagSeq::new(),
+            opens: TagSeq::singleton(kind),
+        }
+    }
+
+    pub fn close(kind: DelimKind) -> Self {
+        Self::Valid {
+            closes: TagSeq::singleton(kind),
+            opens: TagSeq::new(),
+        }
+    }
+
+    /// Forget delimiter kinds. A mismatch or a count outside the `u32` wire domain
+    /// has no [`Bicyclic`] representation.
+    pub fn bicyclic_projection(&self) -> Option<Bicyclic> {
+        match self {
+            Self::Valid { closes, opens } => Some(Bicyclic {
+                closes: closes.len().try_into().ok()?,
+                opens: opens.len().try_into().ok()?,
+            }),
+            Self::Mismatch => None,
+        }
+    }
+}
+
+impl Monoid for DyckMonoid {
+    fn identity() -> Self {
+        Self::Valid {
+            closes: TagSeq::new(),
+            opens: TagSeq::new(),
+        }
+    }
+
+    fn combine(&self, other: &Self) -> Self {
+        let (
+            Self::Valid {
+                closes: left_closes,
+                opens: left_opens,
+            },
+            Self::Valid {
+                closes: right_closes,
+                opens: right_opens,
+            },
+        ) = (self, other)
+        else {
+            return Self::Mismatch;
+        };
+
+        // Only pairs across the join can cancel, from the inside out.
+        let cancel = left_opens.len().min(right_closes.len());
+        for i in 0..cancel {
+            if left_opens.get(left_opens.len() - 1 - i) != right_closes.get(i) {
+                return Self::Mismatch;
+            }
+        }
+
+        let mut closes = left_closes.clone();
+        closes.extend_slice_from(right_closes, cancel);
+        let opens = if cancel == left_opens.len() {
+            right_opens.clone()
+        } else {
+            let mut remaining = left_opens.clone();
+            remaining.truncate(left_opens.len() - cancel);
+            remaining.extend_slice_from(right_opens, 0);
+            remaining
+        };
+        Self::Valid { closes, opens }
+    }
 }
 
 /// Per-level 3-state conditional compilation automaton state for [`CondMaskMonoid`]:

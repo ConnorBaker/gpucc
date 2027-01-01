@@ -1,8 +1,9 @@
 # gpucc-hal
 
-A `gpucc_ir::algebra::ComputeBackend` that owns one Vulkan 1.4 engine (gpucc-vk's
+A `gpucc_algebra::ComputeBackend` that owns one Vulkan 1.4 engine (gpucc-vk's
 `AdaptiveWaveEngine`, zero-copy `UnifiedBuffer` slabs) and falls back to the shared
-`gpucc_algebra::ParallelCpuBackend`. The crate forbids `unsafe` code.
+`gpucc_algebra::ParallelCpuBackend`. The crate forbids `unsafe` code. Only the integration
+tests and examples depend on `gpucc-ir`.
 
 ```rust
 let backend = gpucc_hal::select_backend();          // process-wide, cheap to clone (Arc)
@@ -14,7 +15,7 @@ eprintln!("{}\n{}", backend.describe(), backend.stats());   // per-monoid routin
 ## What runs on the GPU today
 
 **Through `ComputeBackend` (`TypeId` dispatch): four kernels.** Because
-`gpucc_ir::algebra::Monoid` carries `'static`, `HybridBackend`'s `ComputeBackend` implementation
+`gpucc_algebra::Monoid` carries `'static`, `HybridBackend`'s `ComputeBackend` implementation
 dispatches directly on `std::any::TypeId::of::<M>()` (`KernelDispatch::of::<M>()`) — identical to
 `inclusive_scan_static`, `exclusive_scan_static`, and `exclusive_scan_with_total_static` — and runs
 one zero-copy in-place Vulkan scan when the length reaches the monoid's grain.

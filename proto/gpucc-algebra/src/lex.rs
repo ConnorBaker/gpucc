@@ -1,4 +1,4 @@
-//! `LexEndo16` & `DfaEndo`: 16-state 4-bit nibble-packed `u64` lexical DFA endomorphism monoid
+//! `LexEndo16`: 16-state 4-bit nibble-packed `u64` lexical DFA endomorphism monoid
 //! (`#[repr(C)]`, 8 bytes) and C++20 Phase-2 splice + raw-string lexical prepass (RFC-0001 §3.1).
 
 use crate::{CopyMonoid, Monoid, cpu_inclusive_scan};
@@ -288,108 +288,6 @@ impl Monoid for LexEndo16 {
 }
 
 impl CopyMonoid for LexEndo16 {
-    const IDENTITY: Self = Self::IDENTITY;
-}
-
-/// Thin 8-byte `#[repr(transparent)]` wrapper around [`LexEndo16`] embedding any `N <= 16`-state
-/// lexical DFA (`[u8; N]`) into `LexEndo16`'s 16 nibbles with unused nibbles `N..16` held as fixed
-/// points (`q -> q`), so `DfaEndo::IDENTITY == DfaEndo(LexEndo16::IDENTITY)`.
-#[repr(transparent)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DfaEndo(pub LexEndo16);
-
-const _: () = assert!(core::mem::size_of::<DfaEndo>() == 8);
-const _: () = assert!(core::mem::align_of::<DfaEndo>() == 8);
-
-impl DfaEndo {
-    pub const IDENTITY: Self = Self(LexEndo16::IDENTITY);
-
-    #[inline(always)]
-    pub const fn pad_nibbles<const N: usize>() -> u64 {
-        assert!(N <= 16, "DfaEndo state count N must be <= 16");
-        let mut pad = 0u64;
-        let mut q = N;
-        while q < 16 {
-            pad |= (q as u64) << (q * 4);
-            q += 1;
-        }
-        pad
-    }
-
-    #[inline(always)]
-    pub const fn state_mask<const N: usize>() -> u64 {
-        assert!(N <= 16, "DfaEndo state count N must be <= 16");
-        if N == 16 {
-            u64::MAX
-        } else {
-            (1u64 << (N * 4)) - 1
-        }
-    }
-
-    /// Pack an `N`-state `[u8; N]` transition table (`N <= 16`) into `LexEndo16`, returning `None`
-    /// if any entry is `>= N`.
-    #[inline]
-    pub fn pack_table<const N: usize>(table: &[u8; N]) -> Option<LexEndo16> {
-        let mut packed = Self::pad_nibbles::<N>();
-        let mut bad = 0u8;
-        for (q, &dst) in table.iter().enumerate() {
-            bad |= u8::from(dst >= N as u8);
-            packed |= u64::from(dst & 0xF) << (q * 4);
-        }
-        (bad == 0).then_some(LexEndo16(packed))
-    }
-
-    /// Unpack a `LexEndo16` back into an `N`-state `[u8; N]` table (`N <= 16`), returning `None`
-    /// if any unused nibble `N..16` moved from its fixed point or any active nibble is `>= N`.
-    #[inline]
-    pub fn unpack_table<const N: usize>(wire: LexEndo16) -> Option<[u8; N]> {
-        if (wire.0 & !Self::state_mask::<N>()) != Self::pad_nibbles::<N>() {
-            return None;
-        }
-        let mut table = [0u8; N];
-        let mut bad = 0u8;
-        for (q, slot) in table.iter_mut().enumerate() {
-            let dst = wire.eval(q as u8);
-            bad |= u8::from(dst >= N as u8);
-            *slot = dst;
-        }
-        (bad == 0).then_some(table)
-    }
-
-    #[inline]
-    pub fn from_table<const N: usize>(table: &[u8; N]) -> Option<Self> {
-        Self::pack_table(table).map(Self)
-    }
-
-    #[inline]
-    pub fn to_table<const N: usize>(self) -> Option<[u8; N]> {
-        Self::unpack_table(self.0)
-    }
-
-    #[inline(always)]
-    pub const fn eval(self, q: u8) -> u8 {
-        self.0.eval(q)
-    }
-}
-
-impl Monoid for DfaEndo {
-    #[inline(always)]
-    fn identity() -> Self {
-        Self::IDENTITY
-    }
-
-    #[inline(always)]
-    fn combine(&self, other: &Self) -> Self {
-        Self(self.0.combine_const(other.0))
-    }
-
-    #[inline(always)]
-    fn as_dfa_endo_slice(items: &[Self]) -> Option<&[DfaEndo]> {
-        Some(items)
-    }
-}
-
-impl CopyMonoid for DfaEndo {
     const IDENTITY: Self = Self::IDENTITY;
 }
 

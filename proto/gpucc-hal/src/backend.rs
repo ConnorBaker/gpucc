@@ -322,7 +322,7 @@ fn fill_product_lanes(
 impl KernelDispatch {
     fn grain(self, table: &GrainTable) -> usize {
         match self {
-            Self::LexEndo16 | Self::AlgebraDfaEndo => table.lex_endo16,
+            Self::LexEndo16 => table.lex_endo16,
             Self::AffineAlign => table.affine_align,
             Self::Bicyclic => table.bicyclic,
             Self::ProductBicyclic => table.product_bicyclic,
@@ -663,10 +663,6 @@ impl HybridBackend {
                 let src = M::as_lex_endo16_slice(items).expect("M == LexEndo16");
                 self.scan_direct_pod::<M, LexEndo16>(engine, src, shape, |_| true)
             }
-            KernelDispatch::AlgebraDfaEndo => {
-                let src = M::as_dfa_endo_slice(items).expect("M == gpucc_algebra::DfaEndo");
-                self.scan_algebra_dfa(engine, src, shape).map(cast_owned)
-            }
             KernelDispatch::AffineAlign => {
                 let src = M::as_affine_align_slice(items).expect("M == AffineAlign");
                 self.scan_direct_pod::<M, AffineAlign>(engine, src, shape, affine_slice_in_domain)
@@ -846,39 +842,6 @@ impl HybridBackend {
                 }
             }
         };
-        self.inner
-            .stats
-            .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
-        Ok(result)
-    }
-
-    /// `#[repr(transparent)]` `gpucc_algebra::DfaEndo(LexEndo16)` wrapper scan.
-    fn scan_algebra_dfa(
-        &self,
-        engine: &VulkanComputeEngine,
-        src: &[gpucc_algebra::DfaEndo],
-        shape: Shape,
-    ) -> Result<Scanned<gpucc_algebra::DfaEndo>, Route> {
-        let n = src.len();
-        if u32::try_from(n).is_err() {
-            return Err(Route::CpuOutsideDomain);
-        }
-        let mut lease = self.lease::<LexEndo16>(engine, n)?;
-
-        let encode_started = Instant::now();
-        for (slot, item) in lease.buffer_mut().as_mut_slice()[..n].iter_mut().zip(src) {
-            *slot = item.0;
-        }
-        let encode_time = encode_started.elapsed();
-
-        let scan_time = engine
-            .scan_inclusive_in_place_zero_copy(lease.buffer_mut(), n)
-            .map_err(|e| self.gpu_failed(e))?;
-
-        let decode_started = Instant::now();
-        let scanned = &lease.buffer().as_slice()[..n];
-        let result = collect_shape(n, shape, 1, &|i| Some(gpucc_algebra::DfaEndo(scanned[i])))
-            .ok_or(Route::CpuOutsideDomain)?;
         self.inner
             .stats
             .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
@@ -1074,7 +1037,7 @@ pub fn select_backend_with(config: HalConfig, env: SelectionEnv) -> HybridBacken
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpucc_algebra::SequentialBackend;
+    use gpucc_algebra::{DyckMonoid, MinAnsvKey, SequentialBackend};
 
     #[test]
     fn par_fill_matches_sequential_fill_for_every_thread_count() {
@@ -1134,10 +1097,6 @@ mod tests {
             Some(KernelDispatch::LexEndo16)
         );
         assert_eq!(
-            KernelDispatch::of::<gpucc_algebra::DfaEndo>(),
-            Some(KernelDispatch::AlgebraDfaEndo)
-        );
-        assert_eq!(
             KernelDispatch::of::<AffineAlign>(),
             Some(KernelDispatch::AffineAlign)
         );
@@ -1157,7 +1116,8 @@ mod tests {
             KernelDispatch::of::<EulerMonoid>(),
             Some(KernelDispatch::Euler)
         );
-        assert_eq!(KernelDispatch::of::<gpucc_ir::dyck::DyckMonoid>(), None);
+        assert_eq!(KernelDispatch::of::<DyckMonoid>(), None);
+        assert_eq!(KernelDispatch::of::<MinAnsvKey>(), None);
         assert_eq!(
             KernelDispatch::of::<gpucc_algebra::Opposite<BicyclicDyck>>(),
             None
@@ -1189,7 +1149,11 @@ mod tests {
         );
         assert_eq!(backend.planned_route::<BicyclicDyck>(1), Route::CpuNoDevice);
         assert_eq!(
-            backend.planned_route::<gpucc_ir::dyck::DyckMonoid>(usize::MAX),
+            backend.planned_route::<DyckMonoid>(usize::MAX),
+            Route::CpuNoKernel
+        );
+        assert_eq!(
+            backend.planned_route::<MinAnsvKey>(usize::MAX),
             Route::CpuNoKernel
         );
         let stats = backend.stats();
