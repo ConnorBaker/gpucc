@@ -18,23 +18,25 @@
 
 #![forbid(unsafe_code)]
 
+pub mod daemon;
 pub mod gnu_norm;
 pub mod inline_asm;
 pub mod toolchain;
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use gpucc_as::assemble_module;
 use gpucc_driver::{
     ContentDigest128, DepInclude, FatbinImage, FatbinImageKind, FatbinPackOptions, GencodeSpec,
     HostElfArch, LanguageFamily, NvccPhase, ParsedCommand, TargetArch as CliTargetArch,
-    build_fatbin_container, derive_depfile_output_path, device_link_rdc_elf_objects,
-    format_depfile, link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
+    build_fatbin_container, device_link_rdc_elf_objects, format_depfile,
+    link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
 };
 use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
@@ -51,7 +53,7 @@ use gpucc_ld::{
     IcfMode, InputSpec, LinkStats, MappedInput, SealedMemfd, link_input_specs_named,
     resolve_library_in_dirs,
 };
-use gpucc_preproc::{HeaderCache, PpToken, Preprocessor};
+use gpucc_preproc::{HeaderCache, PpToken, Preprocessor, render_tokens_to_text};
 use gpucc_vk::VulkanComputeEngine;
 use gpucc_vk::device::VulkanInstance;
 use gpucc_vk::monoid::LexEndo16;
@@ -65,9 +67,9 @@ use crate::inline_asm::{
     synthesize_weak_cudart_registration_stub,
 };
 use crate::toolchain::{
-    DriverEarlyOutcome, NgDriverInvocation, OrderedDriverItem, SourceInputKind, build_link_plan,
-    build_tu_preproc_config, invocation_from_legacy_options, parse_driver_argv,
-    record_nix_store_rpath_for_lib, resolve_effective_standard,
+    DriverEarlyOutcome, DriverEnv, NgDriverInvocation, OrderedDriverItem, SourceInputKind,
+    build_link_plan, build_tu_preproc_config_in_cwd, invocation_from_legacy_options,
+    parse_driver_argv, record_nix_store_rpath_for_lib, resolve_effective_standard,
 };
 
 #[derive(Debug, Clone)]
@@ -96,7 +98,7 @@ pub struct NgBuildReport {
     pub total_wall_us: u64,
 }
 
-fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArch, HostElfArch), String> {
+pub(crate) fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArch, HostElfArch), String> {
     match cli_target {
         CliTargetArch::AArch64 => Ok((IrTargetArch::AArch64, HostElfArch::AArch64)),
         CliTargetArch::X86_64 => Ok((IrTargetArch::X86_64, HostElfArch::X86_64)),
@@ -107,7 +109,7 @@ fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArch, HostElfA
     }
 }
 
-fn effective_gencode_specs(parsed: &ParsedCommand) -> Vec<GencodeSpec> {
+pub(crate) fn effective_gencode_specs(parsed: &ParsedCommand) -> Vec<GencodeSpec> {
     if !parsed.gencode_specs.is_empty() {
         return parsed.gencode_specs.clone();
     }
@@ -172,6 +174,8 @@ pub fn device_link_rdc_object_files(
         .map_err(|e| format!("failed writing RDC device-link object `{}`: {e}", dlink_out.display()))
 }
 
+static PTX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn try_assemble_ptx_with_ptxas(
     ptxas_bin: &Path,
     ptx_bytes: &[u8],
@@ -179,11 +183,12 @@ fn try_assemble_ptx_with_ptxas(
     rdc: bool,
 ) -> Result<Vec<u8>, String> {
     let pid = std::process::id();
+    let seq = PTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!("gpucc_ng_ptx_{pid}_{nanos}_{sm_arch}"));
+    let base = std::env::temp_dir().join(format!("gpucc_ng_ptx_{pid}_{seq}_{nanos}_{sm_arch}"));
     let ptx_path = base.with_extension("ptx");
     let cubin_path = base.with_extension("cubin");
 
@@ -276,18 +281,25 @@ pub fn print_vk_probe() -> Result<(), String> {
 }
 
 /// Run a full multi-call `argv` (including `argv[0]`), handling personas, query flags,
-/// `expand-response-params`, preprocessing (`-E`), `-fsyntax-only`, `-c`, and hosted or
-/// freestanding `gpucc-ld` linking.
+/// `expand-response-params`, `--daemon` / `--daemon-stop`, transparent `GPUCC_SOCKET` routing,
+/// preprocessing (`-E`), `-fsyntax-only`, `-c`, and hosted or freestanding `gpucc-ld` linking.
 pub fn run_driver_argv(argv: &[String]) -> Result<Option<NgBuildReport>, String> {
-    match parse_driver_argv(argv)? {
+    run_driver_argv_with_code(argv).map_err(|(_, msg)| msg)
+}
+
+/// Like [`run_driver_argv`], returning `(exit_code, message)` on failure so `main` preserves
+/// remote daemon exit codes verbatim.
+pub fn run_driver_argv_with_code(argv: &[String]) -> Result<Option<NgBuildReport>, (i32, String)> {
+    match parse_driver_argv(argv).map_err(|e| (1, e))? {
         Err(DriverEarlyOutcome::ExpandResponseParams(expanded)) => {
             let mut out = std::io::stdout().lock();
             for arg in &expanded {
                 out.write_all(arg.as_bytes())
                     .and_then(|()| out.write_all(&[0u8]))
-                    .map_err(|e| format!("stdout write error: {e}"))?;
+                    .map_err(|e| (1, format!("stdout write error: {e}")))?;
             }
-            out.flush().map_err(|e| format!("stdout flush error: {e}"))?;
+            out.flush()
+                .map_err(|e| (1, format!("stdout flush error: {e}")))?;
             Ok(None)
         }
         Err(DriverEarlyOutcome::PrintStdout(text)) => {
@@ -301,10 +313,23 @@ pub fn run_driver_argv(argv: &[String]) -> Result<Option<NgBuildReport>, String>
             Ok(None)
         }
         Err(DriverEarlyOutcome::VulkanProbe) => {
-            print_vk_probe()?;
+            print_vk_probe().map_err(|e| (1, e))?;
             Ok(None)
         }
-        Ok(inv) => execute_invocation(&inv).map(Some),
+        Err(DriverEarlyOutcome::RunDaemon(opts)) => {
+            daemon::run_daemon_blocking(&opts).map_err(|e| (1, e))?;
+            Ok(None)
+        }
+        Err(DriverEarlyOutcome::StopDaemon { socket_path }) => {
+            daemon::stop_daemon(socket_path.as_deref()).map_err(|e| (1, e))?;
+            Ok(None)
+        }
+        Ok(inv) => {
+            if let Some(routed) = daemon::try_route_compile_via_env_socket(&inv, argv) {
+                return routed.map(Some);
+            }
+            execute_invocation(&inv).map(Some).map_err(|e| (1, e))
+        }
     }
 }
 
@@ -316,15 +341,251 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
 }
 
 #[derive(Debug)]
-struct PreprocessedTuEntry {
-    order_idx: usize,
-    path: PathBuf,
-    kind: SourceInputKind,
-    is_cxx: bool,
-    digest: ContentDigest128,
-    raw_preproc_text: String,
-    preproc_tokens: Option<Vec<PpToken>>,
-    dep_includes: Vec<DepInclude>,
+pub(crate) struct PreprocessedTuEntry {
+    pub(crate) order_idx: usize,
+    pub(crate) path: PathBuf,
+    pub(crate) kind: SourceInputKind,
+    pub(crate) is_cxx: bool,
+    pub(crate) digest: ContentDigest128,
+    pub(crate) raw_preproc_text: String,
+    pub(crate) preproc_tokens: Option<Vec<PpToken>>,
+    pub(crate) dep_includes: Vec<DepInclude>,
+}
+
+pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
+    tu: &PreprocessedTuEntry,
+    ir_arch: IrTargetArch,
+    fe_opts: &FrontendOptions,
+    backend: &B,
+) -> Result<(), String> {
+    let is_aarch64_target = ir_arch == IrTargetArch::AArch64;
+    if tu.kind.is_assembly() {
+        let as_arch = map_as_arch(ir_arch)?;
+        let _ = assemble_module(&tu.raw_preproc_text, as_arch)
+            .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
+    } else {
+        let label = tu.path.to_string_lossy();
+        let norm = match &tu.preproc_tokens {
+            Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
+                .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
+            None => normalize_text_for_ir_with_arch(
+                &tu.raw_preproc_text,
+                &label,
+                tu.is_cxx,
+                is_aarch64_target,
+            )
+            .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
+        };
+        let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
+        let mut pipe = compile_pipeline_with_options(
+            &[(virt_name.as_str(), norm.source.as_str())],
+            backend,
+            fe_opts,
+        )
+        .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
+        if ir_arch != IrTargetArch::Ptx {
+            let _ = materialize_tu_host_asm_object(
+                &pipe.hir,
+                &mut pipe.split.host,
+                &norm.top_level_asms,
+                ir_arch,
+                &label,
+            )?;
+            apply_asm_symbol_renames(
+                &mut pipe.split.host,
+                &norm.asm_symbol_renames,
+                &norm.cxx_asm_symbol_renames,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
+    tus: &[PreprocessedTuEntry],
+    nvcc_phase: NvccPhase,
+    gencodes: &[GencodeSpec],
+    ptxas_bin: Option<&Path>,
+    gpu_rdc: bool,
+    backend: &B,
+) -> Result<(Vec<u8>, usize, &'static str), String> {
+    let mut norm_holder: Vec<(String, String)> = Vec::with_capacity(tus.len());
+    for tu in tus {
+        if tu.kind.is_assembly() {
+            return Err(format!(
+                "cannot compile host assembly `{}` in NVPTX device-only mode",
+                tu.path.display()
+            ));
+        }
+        let norm = match &tu.preproc_tokens {
+            Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, false)
+                .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+            None => normalize_text_for_ir_with_arch(
+                &tu.raw_preproc_text,
+                &tu.path.to_string_lossy(),
+                tu.is_cxx,
+                false,
+            )
+            .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+        };
+        let virt = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
+        norm_holder.push((virt, norm.source));
+    }
+    let refs: Vec<(&str, &str)> = norm_holder
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend)?;
+
+    match nvcc_phase {
+        NvccPhase::Fatbin => {
+            let imgs =
+                build_fatbin_images_for_device_mir(&pipe.split.device, gencodes, ptxas_bin, gpu_rdc)?;
+            let count = imgs.len();
+            let fb_bytes = build_fatbin_container(&imgs, true)
+                .map_err(|e| format!("fatbin container error: {e}"))?;
+            Ok((fb_bytes, count, "a.fatbin"))
+        }
+        NvccPhase::Cubin => {
+            let ptxas =
+                ptxas_bin.ok_or_else(|| "`-cubin` requires `--ptxas` or `PTXAS`".to_string())?;
+            let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
+            let cubin = try_assemble_ptx_with_ptxas(
+                ptxas,
+                ptx.as_bytes(),
+                &gencodes[0].real_code,
+                gpu_rdc,
+            )?;
+            Ok((cubin, 1, "a.cubin"))
+        }
+        _ => {
+            let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
+            Ok((ptx.into_bytes(), 0, "a.ptx"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
+    tu: &PreprocessedTuEntry,
+    tu_idx: usize,
+    ir_arch: IrTargetArch,
+    host_elf_arch: HostElfArch,
+    fe_opts: &FrontendOptions,
+    effective_pic: bool,
+    freestanding: bool,
+    gpu_rdc: bool,
+    gencodes: &[GencodeSpec],
+    ptxas_bin: Option<&Path>,
+    backend: &B,
+) -> Result<(Vec<u8>, usize), String> {
+    let is_aarch64_target = ir_arch == IrTargetArch::AArch64;
+    if tu.kind.is_assembly() {
+        let as_arch = map_as_arch(ir_arch)?;
+        let out = gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
+            .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?;
+        return Ok((out, 0));
+    }
+
+    let real_name = tu.path.to_string_lossy();
+    let norm = match &tu.preproc_tokens {
+        Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
+            .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+        None => normalize_text_for_ir_with_arch(
+            &tu.raw_preproc_text,
+            &real_name,
+            tu.is_cxx,
+            is_aarch64_target,
+        )
+        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+    };
+    let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
+    let mut pipe = compile_pipeline_with_options(
+        &[(virt_name.as_str(), norm.source.as_str())],
+        backend,
+        fe_opts,
+    )?;
+    let asm_seed = format!("{real_name}#{tu_idx}");
+    let extra_asm_obj = materialize_tu_host_asm_object(
+        &pipe.hir,
+        &mut pipe.split.host,
+        &norm.top_level_asms,
+        ir_arch,
+        &asm_seed,
+    )?;
+    apply_asm_symbol_renames(
+        &mut pipe.split.host,
+        &norm.asm_symbol_renames,
+        &norm.cxx_asm_symbol_renames,
+    )?;
+    prune_unreferenced_host_externs(&mut pipe.split.host);
+
+    let emit_opts = EmitOptions {
+        freestanding,
+        pic: effective_pic,
+        gpu_arch: gencodes[0].real_code.clone(),
+    };
+    let has_cuda = !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
+    let mut fatbin_imgs = 0usize;
+
+    let base_obj = if has_cuda {
+        let imgs =
+            build_fatbin_images_for_device_mir(&pipe.split.device, gencodes, ptxas_bin, gpu_rdc)?;
+        fatbin_imgs += imgs.len();
+        let has_global_kernel = pipe
+            .split
+            .device
+            .funcs
+            .iter()
+            .any(|f| f.exec_space == gpucc_ir::hir::ExecSpace::GlobalKernel);
+        if pipe.split.host.funcs.is_empty()
+            && pipe.hir.constant_vars.is_empty()
+            && (freestanding || !has_global_kernel)
+        {
+            pack_fatbin_elf_object(
+                &imgs,
+                &FatbinPackOptions {
+                    host_arch: host_elf_arch,
+                    rdc: gpu_rdc,
+                    ..FatbinPackOptions::default()
+                },
+            )
+            .map_err(|e| format!("fatbin packaging error: {e}"))?
+        } else {
+            let fb_bytes = build_fatbin_container(&imgs, true)
+                .map_err(|e| format!("fatbin container error: {e}"))?;
+            let cuda_cfg = CudaAbiConfig {
+                fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                module_id: deterministic_cuda_module_id(&real_name),
+                rdc: gpu_rdc,
+                embedded_fatbin_bytes: Some(fb_bytes),
+                global_embedded_wrapper: false,
+                export_constant_shadows: false,
+            };
+            emit_cuda_host_elf_with_pic(
+                &pipe,
+                ir_arch,
+                &cuda_cfg,
+                freestanding,
+                effective_pic,
+                backend,
+            )?
+        }
+    } else if extra_asm_obj.is_some()
+        && pipe.split.host.funcs.is_empty()
+        && pipe.split.host.globals.is_empty()
+    {
+        Vec::new()
+    } else {
+        emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, backend)?
+    };
+
+    let merged = match (base_obj.is_empty(), extra_asm_obj) {
+        (true, Some(pure_asm)) => pure_asm,
+        (false, Some(asm_elf)) => merge_relocatable_elf64_objects(&base_obj, &asm_elf)?,
+        (_, None) => base_obj,
+    };
+    Ok((merged, fatbin_imgs))
 }
 
 /// Construct a virtual filename matching the resolved dialect so `gpucc_ir::cxx_frontend::classify_and_prelex`
@@ -345,6 +606,10 @@ fn virtual_ir_filename(real_path: &Path, kind: SourceInputKind, is_cxx: bool) ->
 
 /// Execute a parsed [`NgDriverInvocation`] end-to-end completely in-process.
 pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, String> {
+    if let Some(ref banner) = inv.verbose_banner {
+        eprint!("{banner}");
+        let _ = std::io::stderr().flush();
+    }
     let t0 = Instant::now();
     let parsed = &inv.parsed;
     if inv.ordered_items.is_empty() {
@@ -387,16 +652,32 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         }
     }
 
+    // If `-` (standard input) appears among source inputs, ingest stdin once into the virtual
+    // `HeaderCache` overlay so `-x c -c -`, `-E -`, `-fsyntax-only -`, and `-x c - -o app` work
+    // identically to disk files.
+    if source_specs.iter().any(|(_, sp, _, _)| sp == Path::new("-")) {
+        let mut stdin_bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut stdin_bytes)
+            .map_err(|e| format!("failed reading standard input `-`: {e}"))?;
+        header_cache.insert_virtual_file(Path::new("-"), &stdin_bytes);
+    }
+
+    let driver_env = DriverEnv::from_process_env();
+    let proc_cwd = std::env::current_dir().ok();
+
     // 1. Ingest & run `gpucc-preproc` in parallel across all source TUs using shared `HeaderCache`!
     let preproc_results: Vec<Result<PreprocessedTuEntry, String>> = std::thread::scope(|s| {
+        let driver_env = &driver_env;
+        let proc_cwd = proc_cwd.as_deref();
         let handles: Vec<_> = source_specs
             .iter()
             .map(|(order_idx, sp, kind, exp_lang)| {
                 let hc = Arc::clone(&header_cache);
                 s.spawn(move || -> Result<PreprocessedTuEntry, String> {
                     let blob = hc
-                        .vfs()
-                        .ingest_file(sp)
+                        .read_blob(sp)
                         .map_err(|e| format!("cannot read input `{}`: {e}", sp.display()))?;
                     let eff_std =
                         resolve_effective_standard(parsed, sp, *kind, exp_lang.as_deref());
@@ -405,8 +686,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                         || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
 
                     if kind.needs_preproc() {
-                        let pp_cfg = build_tu_preproc_config(
+                        let (pp_cfg, path_mapper) = build_tu_preproc_config_in_cwd(
                             inv,
+                            driver_env,
+                            None,
                             sp,
                             *kind,
                             exp_lang.as_deref(),
@@ -414,10 +697,23 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                             effective_pic,
                         );
                         let pp = Preprocessor::new(pp_cfg, hc);
-                        let pp_out = pp.preprocess_file(sp).map_err(|e| {
+                        let mut pp_out = pp.preprocess_file(sp).map_err(|e| {
                             format!("preprocessor error in `{}`: {e}", sp.display())
                         })?;
-                        let dep_includes = pp_out.to_driver_dep_includes();
+                        if !path_mapper.rel_pre_includes().is_empty()
+                            && let Some(cwd_p) = proc_cwd
+                            && daemon::strip_daemon_cwd_from_file_tokens(
+                                cwd_p,
+                                sp,
+                                &path_mapper,
+                                &blob.bytes,
+                                &mut pp_out.tokens,
+                            )
+                        {
+                            pp_out.text = render_tokens_to_text(&pp_out.tokens);
+                        }
+                        let dep_includes =
+                            path_mapper.map_dep_includes(&pp_out.to_driver_dep_includes());
                         let raw_preproc_text = if *kind == SourceInputKind::AsmWithCpp {
                             render_asm_tokens_to_text(&pp_out.tokens)
                         } else {
@@ -481,9 +777,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 && parsed.output.is_none()
             {
                 print!("{dep_text}");
-            } else if let Some(dep_out) =
-                derive_depfile_output_path(&parsed.depfile, &tu.path, parsed.output.as_deref())
-            {
+            } else if let Some(dep_out) = daemon::effective_depfile_output_path(
+                &parsed.depfile,
+                &tu.path,
+                parsed.output.as_deref(),
+            ) {
                 if let Some((_, existing)) = dep_files.iter_mut().find(|(p, _)| *p == dep_out) {
                     existing.push_str(&dep_text);
                 } else {
@@ -492,12 +790,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             }
         }
         for (dep_out, combined_dep) in dep_files {
-            if let Some(parent) = dep_out.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(&dep_out, combined_dep)
+            daemon::write_artifact_atomic(&dep_out, combined_dep.as_bytes())
                 .map_err(|e| format!("failed writing depfile `{}`: {e}", dep_out.display()))?;
         }
         if parsed.depfile.preprocess_only {
@@ -584,45 +877,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
     if inv.syntax_only {
         for tu in &tus {
-            if tu.kind.is_assembly() {
-                let as_arch = map_as_arch(ir_arch)?;
-                let _ = assemble_module(&tu.raw_preproc_text, as_arch)
-                    .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
-            } else {
-                let label = tu.path.to_string_lossy();
-                let norm = match &tu.preproc_tokens {
-                    Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
-                        .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
-                    None => normalize_text_for_ir_with_arch(
-                        &tu.raw_preproc_text,
-                        &label,
-                        tu.is_cxx,
-                        is_aarch64_target,
-                    )
-                    .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
-                };
-                let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
-                let mut pipe = compile_pipeline_with_options(
-                    &[(virt_name.as_str(), norm.source.as_str())],
-                    &backend,
-                    &fe_opts,
-                )
-                .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
-                if ir_arch != IrTargetArch::Ptx {
-                    let _ = materialize_tu_host_asm_object(
-                        &pipe.hir,
-                        &mut pipe.split.host,
-                        &norm.top_level_asms,
-                        ir_arch,
-                        &label,
-                    )?;
-                    apply_asm_symbol_renames(
-                        &mut pipe.split.host,
-                        &norm.asm_symbol_renames,
-                        &norm.cxx_asm_symbol_renames,
-                    )?;
-                }
-            }
+            validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend)?;
         }
         return Ok(NgBuildReport {
             output_path: PathBuf::new(),
@@ -642,116 +897,31 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     if ir_arch == IrTargetArch::Ptx
         || matches!(parsed.nvcc_phase, NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin)
     {
-        let mut norm_holder: Vec<(String, String)> = Vec::with_capacity(tus.len());
-        for tu in &tus {
-            if tu.kind.is_assembly() {
-                return Err(format!(
-                    "cannot compile host assembly `{}` in NVPTX device-only mode",
-                    tu.path.display()
-                ));
-            }
-            let norm = match &tu.preproc_tokens {
-                Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, false)
-                    .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
-                None => normalize_text_for_ir_with_arch(
-                    &tu.raw_preproc_text,
-                    &tu.path.to_string_lossy(),
-                    tu.is_cxx,
-                    false,
-                )
-                .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
-            };
-            let virt = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
-            norm_holder.push((virt, norm.source));
-        }
-        let refs: Vec<(&str, &str)> = norm_holder
-            .iter()
-            .map(|(n, s)| (n.as_str(), s.as_str()))
-            .collect();
-        let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, &backend)?;
-
-        match parsed.nvcc_phase {
-            NvccPhase::Fatbin => {
-                let imgs = build_fatbin_images_for_device_mir(
-                    &pipe.split.device,
-                    &gencodes,
-                    inv.ptxas_bin.as_deref(),
-                    parsed.gpu_rdc,
-                )?;
-                let fb_bytes = build_fatbin_container(&imgs, true)
-                    .map_err(|e| format!("fatbin container error: {e}"))?;
-                let out_path = parsed
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("a.fatbin"));
-                fs::write(&out_path, fb_bytes)
-                    .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
-                return Ok(NgBuildReport {
-                    output_path: out_path,
-                    compiled_source_tus: tus.len(),
-                    external_link_inputs: 0,
-                    sealed_memfd_objects: 0,
-                    fatbin_images_packed: imgs.len(),
-                    vulkan_prescan_bytes,
-                    vulkan_device_name,
-                    vfs_content_digests: vfs_digests,
-                    link_stats: None,
-                    total_wall_us: t0.elapsed().as_micros() as u64,
-                });
-            }
-            NvccPhase::Cubin => {
-                let ptxas = inv
-                    .ptxas_bin
-                    .as_deref()
-                    .ok_or_else(|| "`-cubin` requires `--ptxas` or `PTXAS`".to_string())?;
-                let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
-                let cubin = try_assemble_ptx_with_ptxas(
-                    ptxas,
-                    ptx.as_bytes(),
-                    &gencodes[0].real_code,
-                    parsed.gpu_rdc,
-                )?;
-                let out_path = parsed
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("a.cubin"));
-                fs::write(&out_path, cubin)
-                    .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
-                return Ok(NgBuildReport {
-                    output_path: out_path,
-                    compiled_source_tus: tus.len(),
-                    external_link_inputs: 0,
-                    sealed_memfd_objects: 0,
-                    fatbin_images_packed: 1,
-                    vulkan_prescan_bytes,
-                    vulkan_device_name,
-                    vfs_content_digests: vfs_digests,
-                    link_stats: None,
-                    total_wall_us: t0.elapsed().as_micros() as u64,
-                });
-            }
-            _ => {
-                let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
-                let out_path = parsed
-                    .output
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("a.ptx"));
-                fs::write(&out_path, ptx)
-                    .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
-                return Ok(NgBuildReport {
-                    output_path: out_path,
-                    compiled_source_tus: tus.len(),
-                    external_link_inputs: 0,
-                    sealed_memfd_objects: 0,
-                    fatbin_images_packed: 0,
-                    vulkan_prescan_bytes,
-                    vulkan_device_name,
-                    vfs_content_digests: vfs_digests,
-                    link_stats: None,
-                    total_wall_us: t0.elapsed().as_micros() as u64,
-                });
-            }
-        }
+        let (out_bytes, fatbin_images_packed, default_name) = emit_device_phase_tus(
+            &tus,
+            parsed.nvcc_phase,
+            &gencodes,
+            inv.ptxas_bin.as_deref(),
+            parsed.gpu_rdc,
+            &backend,
+        )?;
+        let out_path = parsed
+            .output
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(default_name));
+        daemon::write_artifact_atomic(&out_path, &out_bytes)?;
+        return Ok(NgBuildReport {
+            output_path: out_path,
+            compiled_source_tus: tus.len(),
+            external_link_inputs: 0,
+            sealed_memfd_objects: 0,
+            fatbin_images_packed,
+            vulkan_prescan_bytes,
+            vulkan_device_name,
+            vfs_content_digests: vfs_digests,
+            link_stats: None,
+            total_wall_us: t0.elapsed().as_micros() as u64,
+        });
     }
 
     // 7. `-c` Compile / Assemble-Only Mode (`ET_REL` `.o` emission).
@@ -764,114 +934,20 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         let mut total_fatbin_imgs = 0usize;
         let mut last_written_out = PathBuf::from(".");
         for (idx, tu) in tus.iter().enumerate() {
-            let out_bytes = if tu.kind.is_assembly() {
-                let as_arch = map_as_arch(ir_arch)?;
-                gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
-                    .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?
-            } else {
-                let real_name = tu.path.to_string_lossy();
-                let norm = match &tu.preproc_tokens {
-                    Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
-                        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
-                    None => normalize_text_for_ir_with_arch(
-                        &tu.raw_preproc_text,
-                        &real_name,
-                        tu.is_cxx,
-                        is_aarch64_target,
-                    )
-                    .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
-                };
-                let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
-                let mut pipe = compile_pipeline_with_options(
-                    &[(virt_name.as_str(), norm.source.as_str())],
-                    &backend,
-                    &fe_opts,
-                )?;
-                let asm_seed = format!("{real_name}#{idx}");
-                let extra_asm_obj = materialize_tu_host_asm_object(
-                    &pipe.hir,
-                    &mut pipe.split.host,
-                    &norm.top_level_asms,
-                    ir_arch,
-                    &asm_seed,
-                )?;
-                apply_asm_symbol_renames(
-                    &mut pipe.split.host,
-                    &norm.asm_symbol_renames,
-                    &norm.cxx_asm_symbol_renames,
-                )?;
-                prune_unreferenced_host_externs(&mut pipe.split.host);
-
-                let emit_opts = EmitOptions {
-                    freestanding: parsed.freestanding,
-                    pic: effective_pic,
-                    gpu_arch: gencodes[0].real_code.clone(),
-                };
-                let has_cuda =
-                    !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
-
-                let base_obj = if has_cuda {
-                    let imgs = build_fatbin_images_for_device_mir(
-                        &pipe.split.device,
-                        &gencodes,
-                        inv.ptxas_bin.as_deref(),
-                        parsed.gpu_rdc,
-                    )?;
-                    total_fatbin_imgs += imgs.len();
-                    let has_global_kernel = pipe
-                        .split
-                        .device
-                        .funcs
-                        .iter()
-                        .any(|f| f.exec_space == gpucc_ir::hir::ExecSpace::GlobalKernel);
-                    if pipe.split.host.funcs.is_empty()
-                        && pipe.hir.constant_vars.is_empty()
-                        && (parsed.freestanding || !has_global_kernel)
-                    {
-                        pack_fatbin_elf_object(
-                            &imgs,
-                            &FatbinPackOptions {
-                                host_arch: host_elf_arch,
-                                rdc: parsed.gpu_rdc,
-                                ..FatbinPackOptions::default()
-                            },
-                        )
-                        .map_err(|e| format!("fatbin packaging error: {e}"))?
-                    } else {
-                        let fb_bytes = build_fatbin_container(&imgs, true)
-                            .map_err(|e| format!("fatbin container error: {e}"))?;
-                        let cuda_cfg = CudaAbiConfig {
-                            fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
-                            module_id: deterministic_cuda_module_id(&real_name),
-                            rdc: parsed.gpu_rdc,
-                            embedded_fatbin_bytes: Some(fb_bytes),
-                            global_embedded_wrapper: false,
-                            export_constant_shadows: false,
-                        };
-                        emit_cuda_host_elf_with_pic(
-                            &pipe,
-                            ir_arch,
-                            &cuda_cfg,
-                            parsed.freestanding,
-                            effective_pic,
-                            &backend,
-                        )?
-                    }
-                } else if extra_asm_obj.is_some()
-                    && pipe.split.host.funcs.is_empty()
-                    && pipe.split.host.globals.is_empty()
-                {
-                    Vec::new()
-                } else {
-                    emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &backend)?
-                };
-
-                match (base_obj.is_empty(), extra_asm_obj) {
-                    (true, Some(pure_asm)) => pure_asm,
-                    (false, Some(asm_elf)) => merge_relocatable_elf64_objects(&base_obj, &asm_elf)?,
-                    (_, None) => base_obj,
-                }
-            };
+            let (out_bytes, fb_imgs) = compile_single_tu_object(
+                tu,
+                idx,
+                ir_arch,
+                host_elf_arch,
+                &fe_opts,
+                effective_pic,
+                parsed.freestanding,
+                parsed.gpu_rdc,
+                &gencodes,
+                inv.ptxas_bin.as_deref(),
+                &backend,
+            )?;
+            total_fatbin_imgs += fb_imgs;
 
             let out_path = if let Some(explicit) = &parsed.output {
                 explicit.clone()
@@ -883,13 +959,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                     .unwrap_or_else(|| format!("out_{idx}"));
                 PathBuf::from(format!("{stem}.o"))
             };
-            if let Some(parent) = out_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(&out_path, &out_bytes)
-                .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
+            daemon::write_artifact_atomic(&out_path, &out_bytes)?;
             last_written_out = out_path;
         }
         let reported_out = if let Some(explicit) = &parsed.output {
@@ -1311,50 +1381,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     )
     .map_err(|e| format!("gpucc-ld link error: {e}"))?;
 
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
     // Stage into a sibling temporary file, set `0755`, close the write fd, and atomically rename
-    // over `out_path` (matching `mold`/`lld` so rebuilding an active executable never hits `ETXTBSY`).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_out = out_path.with_file_name(format!(
-        ".{}.gpucc_tmp_{}_{}",
-        out_name.as_deref().unwrap_or("a.out"),
-        std::process::id(),
-        nanos
-    ));
-    if fs::write(&tmp_out, &linked.bytes).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(&tmp_out) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&tmp_out, perms);
-            }
-        }
-        if let Err(e) = fs::rename(&tmp_out, &out_path) {
-            let _ = fs::remove_file(&tmp_out);
-            return Err(format!("failed renaming output `{}`: {e}", out_path.display()));
-        }
-    } else {
-        fs::write(&out_path, &linked.bytes)
-            .map_err(|e| format!("failed writing output `{}`: {e}", out_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(&out_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&out_path, perms);
-            }
-        }
-    }
+    // over `out_path` (matching `mold`/`lld` so rebuilding an active executable never hits `ETXTBSY`,
+    // while writing directly in-place for character devices / FIFOs / symlinks to `/dev/null`).
+    daemon::write_artifact_atomic_with_mode(&out_path, &linked.bytes, true)?;
 
     let total_wall_us = t0.elapsed().as_micros() as u64;
     if inv.print_stats {

@@ -16,6 +16,7 @@ use gpucc_ir::dyck::{Bicyclic, ProductBicyclic};
 use gpucc_ir::layout_euler::{AffineAlign as IrAffineAlign, EulerMonoid};
 use gpucc_ir::lexer::DfaEndo;
 use gpucc_vk::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
+use gpucc_vk::engine::FusedFrontendOptions;
 use gpucc_vk::wave_batch::{
     AdaptiveWaveEngine, DEFAULT_GPU_MIN_GRAIN, DEFAULT_MAX_POOLED_BUFFERS,
     FusedMultiTuFrontendWave, WaveBackend, WaveDevicePreference, WaveEngineConfig,
@@ -785,7 +786,7 @@ impl HybridBackend {
     }
 
     /// Effective minimum flat byte count for routing a fused multi-TU frontend wave to Vulkan.
-    fn fused_wave_gpu_min_grain(&self) -> usize {
+    pub fn fused_wave_gpu_min_grain(&self) -> usize {
         match self.inner.config.grain {
             GrainPolicy::Fixed(table) => table.dfa_endo,
             GrainPolicy::MeasuredForDevice => match self.vulkan_device().map(|p| p.device_kind) {
@@ -795,7 +796,8 @@ impl HybridBackend {
         }
     }
 
-    /// Execute the **fused single-submit zero-copy multi-TU frontend pipeline** across `tus`:
+    /// Execute the **fused single-submit zero-copy multi-TU frontend pipeline** across `tus`
+    /// ([`FusedFrontendOptions::FULL`]):
     ///
     /// - Uploads raw source bytes **once** at `1 byte/char` into a pooled `UnifiedBuffer<u8>`,
     /// - Runs Pass 1 (`LexEndo16` C++20 lexical states with `tu_boundary_reset()`), fuses Pass 1 ->
@@ -808,20 +810,54 @@ impl HybridBackend {
         &self,
         tus: &[&[u8]],
     ) -> Result<FusedMultiTuFrontendWave, String> {
+        self.fused_frontend_multi_tu_wave_with_options(tus, FusedFrontendOptions::FULL)
+    }
+
+    /// Execute the fused single-submit zero-copy multi-TU frontend pipeline across `tus` with
+    /// explicit [`FusedFrontendOptions`] (`FULL` or `LEX_DYCK` fast mode).
+    pub fn fused_frontend_multi_tu_wave_with_options(
+        &self,
+        tus: &[&[u8]],
+        options: FusedFrontendOptions,
+    ) -> Result<FusedMultiTuFrontendWave, String> {
         let min_grain = self.fused_wave_gpu_min_grain();
         let wave = match self.wave_engine() {
             Some(engine) if self.is_vulkan() => {
-                engine.fused_frontend_multi_tu_wave_with_grain(tus, min_grain)?
+                let w = engine
+                    .fused_frontend_multi_tu_wave_with_grain_and_options(tus, min_grain, options)?;
+                if w.report.backend == WaveBackend::Cpu
+                    && w.report.flat_elements > 0
+                    && w.report.flat_elements >= min_grain
+                    && u32::try_from(w.report.flat_elements).is_ok()
+                    && let Some(err) = engine.stats().last_vulkan_error
+                {
+                    self.inner.stats.record_gpu_error(err);
+                }
+                w
             }
-            _ => self.inner.cpu_wave.fused_frontend_multi_tu_wave(tus)?,
+            _ => self
+                .inner
+                .cpu_wave
+                .fused_frontend_multi_tu_wave_with_options(tus, options)?,
         };
         self.inner.stats.record_fused_wave(
             wave.report.backend == WaveBackend::Vulkan,
+            !options.compute_hash_index,
             wave.report.total_source_bytes,
             wave.report.unified_buffer_allocations,
             wave.report.unified_buffer_reuses,
         );
         Ok(wave)
+    }
+
+    /// Fast mode (`7.7–12.8 GB/s`) of [`Self::fused_frontend_multi_tu_wave`]: computes C++20
+    /// lexical states and code-only `{}`, `()`, `[]` Dyck summaries ([`FusedFrontendOptions::LEX_DYCK`])
+    /// without materialising the `16 B`/byte `PolyHashEndo64` prefix table.
+    pub fn fused_lex_dyck_multi_tu_wave(
+        &self,
+        tus: &[&[u8]],
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        self.fused_frontend_multi_tu_wave_with_options(tus, FusedFrontendOptions::LEX_DYCK)
     }
 
     fn codec_threads(&self, elements: usize) -> usize {
