@@ -256,6 +256,45 @@ fn all_canonical_monoids_satisfy_laws_and_parallel_scan_equivalence() {
 }
 
 #[test]
+fn tag_seq_truncation_and_slice_extension_cross_the_spill_boundary() {
+    use DelimKind::{Brace, Bracket, Paren};
+
+    let mut tags = TagSeq::new();
+    for _ in 0..63 {
+        tags.push(Paren);
+    }
+    let prefix = tags.clone();
+    tags.push(Bracket); // The high bit of the final inline slot is set.
+    let inline = tags.clone();
+    tags.push(Paren);
+    tags.push(Brace);
+    assert_eq!(tags.get(63), Bracket);
+    assert_eq!(tags.get(64), Paren);
+
+    let source = tags.clone();
+    tags.truncate(64);
+    assert_eq!(tags, inline);
+    tags.extend_slice_from(&source, 64);
+    assert_eq!(tags, source);
+    tags.truncate(63);
+    assert_eq!(tags, prefix);
+    tags.push(Brace); // A zero tag must not inherit the old high bit.
+    assert_eq!(tags.get(63), Brace);
+
+    // Read through the source spill while writing across a different destination boundary.
+    tags.truncate(63);
+    tags.extend_slice_from(&source, 62);
+    assert_eq!(tags.len(), 67);
+    for (i, kind) in [Paren, Bracket, Paren, Brace].into_iter().enumerate() {
+        assert_eq!(tags.get(63 + i), kind);
+    }
+    tags.truncate(0);
+    assert_eq!(tags, TagSeq::new());
+    tags.push(Brace);
+    assert_eq!(tags.get(0), Brace);
+}
+
+#[test]
 fn tagged_dyck_laws_across_inline_and_overflow_nesting() {
     use DelimKind::{Brace, Bracket, Paren};
     use DyckMonoid::Mismatch;
