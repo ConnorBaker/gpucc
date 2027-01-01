@@ -29,12 +29,14 @@ pub const F_SEAL_SHRINK: i32 = SealFlags::SHRINK.bits() as i32;
 pub const F_SEAL_GROW: i32 = SealFlags::GROW.bits() as i32;
 pub const F_SEAL_WRITE: i32 = SealFlags::WRITE.bits() as i32;
 
-/// All three content-immutability seals required before `SealedMemfd::from_sealed_fd` will
+/// All four immutability + seal-lock seals required before `SealedMemfd::from_sealed_fd` will
 /// trust an external file descriptor for shared zero-copy `&[u8]` mapping.
-pub const REQUIRED_IMMUTABLE_SEALS: i32 = F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
+pub const REQUIRED_IMMUTABLE_SEALS: i32 =
+    F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE;
 
 #[cfg(target_os = "linux")]
-const REQUIRED_SEAL_FLAGS: SealFlags = SealFlags::SHRINK
+const REQUIRED_SEAL_FLAGS: SealFlags = SealFlags::SEAL
+    .union(SealFlags::SHRINK)
     .union(SealFlags::GROW)
     .union(SealFlags::WRITE);
 
@@ -133,7 +135,7 @@ impl fmt::Debug for MappedBytes {
 // `SealedMemfd`: Kernel-Verified Immutable `memfd` Buffer
 // ============================================================
 /// An anonymous Linux `memfd` verified at the kernel boundary via `fcntl(F_GET_SEALS)` to carry
-/// `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE` and mapped zero-copy with `PROT_READ, MAP_SHARED`.
+/// `F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE` and mapped zero-copy with `PROT_READ, MAP_SHARED`.
 #[derive(Debug)]
 pub struct SealedMemfd {
     fd: OwnedFd,
@@ -180,7 +182,7 @@ impl SealedMemfd {
     }
 
     /// Adversarially verify that `fd` is a sealed Linux `memfd` carrying at least
-    /// `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE` before mapping it `PROT_READ, MAP_SHARED`.
+    /// `F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE` before mapping it `PROT_READ, MAP_SHARED`.
     #[cfg(target_os = "linux")]
     pub fn from_sealed_fd(fd: OwnedFd) -> Result<Self, LinkError> {
         let seals = fcntl_get_seals(&fd)
@@ -188,7 +190,7 @@ impl SealedMemfd {
 
         if !seals.contains(REQUIRED_SEAL_FLAGS) {
             return Err(LinkError::Parse(format!(
-                "rejected unsealed or partially-sealed memfd: seals=0x{:x}, required F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE (0x{REQUIRED_IMMUTABLE_SEALS:x})",
+                "rejected unsealed or partially-sealed memfd: seals=0x{:x}, required F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE (0x{REQUIRED_IMMUTABLE_SEALS:x})",
                 seals.bits()
             )));
         }
@@ -294,12 +296,27 @@ mod tests {
         let size_only = make_raw_memfd_with_seals(b"hello", SealFlags::SHRINK | SealFlags::GROW);
         assert!(SealedMemfd::from_sealed_fd(size_only).is_err());
 
-        let no_grow = make_raw_memfd_with_seals(b"hello", SealFlags::SHRINK | SealFlags::WRITE);
+        let no_grow = make_raw_memfd_with_seals(
+            b"hello",
+            SealFlags::SEAL | SealFlags::SHRINK | SealFlags::WRITE,
+        );
         assert!(SealedMemfd::from_sealed_fd(no_grow).is_err());
 
+        let no_seal_lock = make_raw_memfd_with_seals(
+            b"hello",
+            SealFlags::SHRINK | SealFlags::GROW | SealFlags::WRITE,
+        );
+        assert!(SealedMemfd::from_sealed_fd(no_seal_lock).is_err());
+
         let valid = make_raw_memfd_with_seals(b"sealed_ok", REQUIRED_SEAL_FLAGS);
-        let accepted = SealedMemfd::from_sealed_fd(valid).expect("all 3 required seals present");
+        let accepted = SealedMemfd::from_sealed_fd(valid).expect("all 4 required seals present");
         assert_eq!(accepted.as_bytes(), b"sealed_ok");
         assert!(accepted.mapped_bytes().is_mmap_backed());
+
+        let empty_valid = make_raw_memfd_with_seals(b"", REQUIRED_SEAL_FLAGS);
+        let empty_accepted =
+            SealedMemfd::from_sealed_fd(empty_valid).expect("0-byte sealed memfd avoids mmap EINVAL");
+        assert!(empty_accepted.is_empty());
+        assert!(!empty_accepted.mapped_bytes().is_mmap_backed());
     }
 }

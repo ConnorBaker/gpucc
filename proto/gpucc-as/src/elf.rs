@@ -8,9 +8,9 @@ use std::mem::size_of;
 
 use object::elf::{
     ELFCLASS64, ELFDATA2LSB, ELFMAG, EM_AARCH64, EM_X86_64, ET_REL, EV_CURRENT, FileHeader64,
-    GRP_COMDAT, Ident, Rela64, SectionHeader64, SHN_ABS, SHN_COMMON, SHN_UNDEF, SHT_GROUP,
-    SHT_NOBITS, SHT_NULL, SHT_PROGBITS, SHT_RELA, SHT_STRTAB, SHT_SYMTAB, STB_GLOBAL, STB_LOCAL,
-    STB_WEAK, STT_FILE, STT_SECTION, Sym64,
+    GRP_COMDAT, Ident, Rela64, SectionHeader64, SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_UNDEF,
+    SHN_XINDEX, SHT_GROUP, SHT_NOBITS, SHT_NULL, SHT_PROGBITS, SHT_RELA, SHT_STRTAB, SHT_SYMTAB,
+    SHT_SYMTAB_SHNDX, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FILE, STT_SECTION, Sym64,
 };
 use object::pod::{bytes_of, bytes_of_slice};
 use object::{I64, LittleEndian as LE, U16, U32, U64};
@@ -112,29 +112,39 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
         next += 1;
     }
     let symtab_ndx = next as u32;
-    let strtab_ndx = symtab_ndx + 1;
 
     // --- symbol table (deferred st_name so string table insertion order matches syms) ---
-    let mut syms: Vec<(&str, Sym64<LE>)> = vec![("", sym64(0, 0, 0, SHN_UNDEF, 0, 0))];
-    let conv = |s: &crate::Symbol| -> Sym64<LE> {
+    let mut syms: Vec<(&str, Sym64<LE>, u32)> = vec![("", sym64(0, 0, 0, SHN_UNDEF, 0, 0), 0)];
+    let encode_shndx = |sec_ndx: usize| -> (u16, u32) {
+        if sec_ndx >= SHN_LORESERVE as usize {
+            (SHN_XINDEX, sec_ndx as u32)
+        } else {
+            (sec_ndx as u16, 0)
+        }
+    };
+    let conv = |s: &crate::Symbol| -> (Sym64<LE>, u32) {
         let bind = match s.binding {
             Binding::Local => STB_LOCAL,
             Binding::Global => STB_GLOBAL,
             Binding::Weak => STB_WEAK,
         };
-        let sh = match s.section {
-            SymbolSection::Undefined => SHN_UNDEF,
-            SymbolSection::Absolute => SHN_ABS,
-            SymbolSection::Common => SHN_COMMON,
-            SymbolSection::Section(i) => shndx[i] as u16,
+        let (sh, xsh) = match s.section {
+            SymbolSection::Undefined => (SHN_UNDEF, 0),
+            SymbolSection::Absolute => (SHN_ABS, 0),
+            SymbolSection::Common => (SHN_COMMON, 0),
+            SymbolSection::Section(i) => encode_shndx(shndx[i]),
         };
-        sym64(0, (bind << 4) | (s.kind & 0xf), s.visibility & 3, sh, s.value, s.size)
+        (
+            sym64(0, (bind << 4) | (s.kind & 0xf), s.visibility & 3, sh, s.value, s.size),
+            xsh,
+        )
     };
     let mut sym_index = vec![0u32; m.symbols.len()];
     for (i, s) in m.symbols.iter().enumerate() {
         if s.binding == Binding::Local && s.kind == STT_FILE {
             sym_index[i] = syms.len() as u32;
-            syms.push((&s.name, conv(s)));
+            let (sym, xsh) = conv(s);
+            syms.push((&s.name, sym, xsh));
         }
     }
     let mut sec_sym = vec![0u32; m.sections.len()];
@@ -144,14 +154,16 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
                 && sec_sym[i] == 0
             {
                 sec_sym[i] = syms.len() as u32;
-                syms.push(("", sym64(0, STT_SECTION, 0, shndx[i] as u16, 0, 0)));
+                let (sh, xsh) = encode_shndx(shndx[i]);
+                syms.push(("", sym64(0, STT_SECTION, 0, sh, 0, 0), xsh));
             }
         }
     }
     for (i, s) in m.symbols.iter().enumerate() {
         if s.binding == Binding::Local && s.kind != STT_FILE {
             sym_index[i] = syms.len() as u32;
-            syms.push((&s.name, conv(s)));
+            let (sym, xsh) = conv(s);
+            syms.push((&s.name, sym, xsh));
         }
     }
     let mut group_sym = Vec::with_capacity(groups.len());
@@ -160,7 +172,8 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
             Some(i) => group_sym.push(Err(i)),
             None => {
                 group_sym.push(Ok(syms.len() as u32));
-                syms.push((*g, sym64(0, 0, 0, (1 + gi) as u16, 0, 0)));
+                let (sh, xsh) = encode_shndx(1 + gi);
+                syms.push((*g, sym64(0, 0, 0, sh, 0, 0), xsh));
             }
         }
     }
@@ -168,15 +181,31 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
     for (i, s) in m.symbols.iter().enumerate() {
         if s.binding != Binding::Local {
             sym_index[i] = syms.len() as u32;
-            syms.push((&s.name, conv(s)));
+            let (sym, xsh) = conv(s);
+            syms.push((&s.name, sym, xsh));
         }
     }
 
+    let need_symtab_shndx = syms.iter().any(|&(_, _, xsh)| xsh != 0);
+    let strtab_ndx = if need_symtab_shndx {
+        symtab_ndx + 2
+    } else {
+        symtab_ndx + 1
+    };
+
     let mut strtab = Strtab::new();
+    let mut xindex_words: Vec<U32<LE>> = if need_symtab_shndx {
+        Vec::with_capacity(syms.len())
+    } else {
+        Vec::new()
+    };
     let raw_syms: Vec<Sym64<LE>> = syms
         .into_iter()
-        .map(|(nm, mut sym)| {
+        .map(|(nm, mut sym, xsh)| {
             sym.st_name = U32::new(LE, strtab.add(nm));
+            if need_symtab_shndx {
+                xindex_words.push(U32::new(LE, xsh));
+            }
             sym
         })
         .collect();
@@ -263,6 +292,23 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
         ),
         symtab,
     ));
+    if need_symtab_shndx {
+        let xndx_nm = shstr.add(".symtab_shndx");
+        let xndx_bytes = bytes_of_slice(&xindex_words).to_vec();
+        shdrs.push((
+            shdr64(
+                xndx_nm,
+                SHT_SYMTAB_SHNDX,
+                0,
+                symtab_ndx,
+                0,
+                4,
+                4,
+                xndx_bytes.len() as u64,
+            ),
+            xndx_bytes,
+        ));
+    }
     let str_nm = shstr.add(".strtab");
     shdrs.push((
         shdr64(str_nm, SHT_STRTAB, 0, 0, 0, 1, 0, strtab.data.len() as u64),
@@ -291,6 +337,20 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
         }
         raw_shdrs.push(sh);
     }
+    let total_shdrs = raw_shdrs.len();
+    let shstr_idx = total_shdrs - 1;
+    let e_shnum = if total_shdrs >= SHN_LORESERVE as usize {
+        raw_shdrs[0].sh_size = U64::new(LE, total_shdrs as u64);
+        0
+    } else {
+        total_shdrs as u16
+    };
+    let e_shstrndx = if shstr_idx >= SHN_LORESERVE as usize {
+        raw_shdrs[0].sh_link = U32::new(LE, shstr_idx as u32);
+        SHN_XINDEX
+    } else {
+        shstr_idx as u16
+    };
     let pad = (8 - out.len() % 8) % 8;
     out.resize(out.len() + pad, 0);
     let shoff = out.len() as u64;
@@ -323,8 +383,8 @@ pub(crate) fn write(m: &Module) -> Vec<u8> {
         e_phentsize: U16::new(LE, 0),
         e_phnum: U16::new(LE, 0),
         e_shentsize: U16::new(LE, size_of::<SectionHeader64<LE>>() as u16),
-        e_shnum: U16::new(LE, raw_shdrs.len() as u16),
-        e_shstrndx: U16::new(LE, raw_shdrs.len() as u16 - 1),
+        e_shnum: U16::new(LE, e_shnum),
+        e_shstrndx: U16::new(LE, e_shstrndx),
     };
     out[..size_of::<FileHeader64<LE>>()].copy_from_slice(bytes_of(&ehdr));
     out

@@ -911,7 +911,9 @@ pub fn apply_export_control(
         }
     }
 
-    // Global symbols whose winning definition carries an explicit version.
+    // Global symbols whose winning definition carries an explicit version (sorted by
+    // `(gsym_idx, sym_id)` so tie-breaking never depends on `FxHashMap` bucket order).
+    let mut raw_obj_vers: Vec<(u32, ObjectSymVersion)> = Vec::new();
     for (&sym_id, ver) in &store.sym_versions {
         let si = sym_id as usize;
         if !store.objs.active[store.syms.obj_id[si] as usize] {
@@ -927,15 +929,19 @@ pub fn apply_export_control(
             && def.value == store.syms.st_value[si]
             && !matches!(def.st_other & 0x3, STV_HIDDEN | STV_INTERNAL)
         {
-            plan.object_versions.push(ObjectSymVersion {
-                gsym_idx: g_idx as u32,
-                version: ver.version.clone(),
-                is_default: ver.is_default,
-            });
+            raw_obj_vers.push((
+                sym_id,
+                ObjectSymVersion {
+                    gsym_idx: g_idx as u32,
+                    version: ver.version.clone(),
+                    is_default: ver.is_default,
+                },
+            ));
         }
     }
-    plan.object_versions.sort_by_key(|v| v.gsym_idx);
-    plan.object_versions.dedup_by_key(|v| v.gsym_idx);
+    raw_obj_vers.sort_unstable_by_key(|(sym_id, v)| (v.gsym_idx, *sym_id));
+    raw_obj_vers.dedup_by_key(|(_, v)| v.gsym_idx);
+    plan.object_versions = raw_obj_vers.into_iter().map(|(_, v)| v).collect();
 
     let any_excluded = excluded_by_archive.iter().any(|&b| b);
     let any_hidden_weak = hidden_weak_undef.iter().any(|&b| b);

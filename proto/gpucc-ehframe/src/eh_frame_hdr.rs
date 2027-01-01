@@ -20,7 +20,6 @@
 //! DW_EH_PE_udata4` (`0x03`), `table_enc = DW_EH_PE_datarel | DW_EH_PE_sdata4` (`0x3b`).
 
 use std::ops::Range;
-use std::thread;
 
 pub use object::elf::{PT_GNU_EH_FRAME, R_AARCH64_PREL64, R_X86_64_PC64};
 use rayon::prelude::*;
@@ -55,7 +54,7 @@ const SMALL_BUCKET: usize = 64;
 
 /// The number of worker threads to use when the caller passes `threads == 0`.
 pub fn default_threads() -> usize {
-    thread::available_parallelism().map_or(1, |count| count.get())
+    rayon::current_num_threads().max(1)
 }
 
 /// Thread count for `items` units of work: 1 below the threshold, otherwise the request

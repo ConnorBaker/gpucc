@@ -10,7 +10,9 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 pub use object::elf::gnu_hash;
-use object::elf::{GnuHashHeader, VER_FLG_BASE, VERSYM_HIDDEN, VERSYM_VERSION, Versym};
+use object::elf::{
+    GnuHashHeader, VER_FLG_BASE, VER_NDX_LOCAL, VERSYM_HIDDEN, VERSYM_VERSION, Versym,
+};
 use object::read::elf::{FileHeader as _, ProgramHeader as _, SectionHeader as _, Sym as _};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -610,12 +612,21 @@ pub fn parse_elf64_shared_object(
         ))
     })?;
 
-    let raw_shdrs = ehdr.section_headers(LittleEndian, buf).unwrap_or(&[]);
-    let linked_strtab = |sh: &Elf64Shdr| -> Option<&[u8]> {
+    let raw_shdrs = ehdr
+        .section_headers(LittleEndian, buf)
+        .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+    let linked_strtab = |sh: &Elf64Shdr, ctx_sec: &str| -> Result<Option<&[u8]>, LinkError> {
         let link = sh.sh_link(LittleEndian) as usize;
-        raw_shdrs
-            .get(link)
-            .and_then(|s| s.data(LittleEndian, buf).ok())
+        if link == 0 {
+            return Ok(None);
+        }
+        let str_sh = raw_shdrs.get(link).ok_or_else(|| {
+            LinkError::Parse(format!("{obj_name}: {ctx_sec} sh_link {link} out of range"))
+        })?;
+        str_sh
+            .data(LittleEndian, buf)
+            .map(Some)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {ctx_sec} string table: {e}")))
     };
 
     let mut dynsyms: Option<&[Elf64Sym]> = None;
@@ -630,18 +641,30 @@ pub fn parse_elf64_shared_object(
         sec_aligns.push(sh.sh_addralign(LittleEndian));
         match sh.sh_type(LittleEndian) {
             SHT_DYNSYM => {
-                dynsyms = sh.data_as_array(LittleEndian, buf).ok();
-                dynstr_slice = linked_strtab(sh);
+                dynsyms = Some(
+                    sh.data_as_array(LittleEndian, buf)
+                        .map_err(|e| LinkError::Parse(format!("{obj_name}: .dynsym: {e}")))?,
+                );
+                dynstr_slice = linked_strtab(sh, ".dynsym")?;
             }
             SHT_DYNAMIC => {
-                dynamic_entries = sh.data_as_array(LittleEndian, buf).ok();
-                dyn_str_for_dynamic = linked_strtab(sh);
+                dynamic_entries = Some(
+                    sh.data_as_array(LittleEndian, buf)
+                        .map_err(|e| LinkError::Parse(format!("{obj_name}: .dynamic: {e}")))?,
+                );
+                dyn_str_for_dynamic = linked_strtab(sh, ".dynamic")?;
             }
             SHT_GNU_VERSYM => {
-                versyms = sh.data_as_array(LittleEndian, buf).ok();
+                versyms = Some(
+                    sh.data_as_array(LittleEndian, buf)
+                        .map_err(|e| LinkError::Parse(format!("{obj_name}: .gnu.version: {e}")))?,
+                );
             }
             SHT_GNU_VERDEF => {
-                if let (Ok(defs), Some(strs)) = (sh.data(LittleEndian, buf), linked_strtab(sh)) {
+                let defs = sh
+                    .data(LittleEndian, buf)
+                    .map_err(|e| LinkError::Parse(format!("{obj_name}: .gnu.version_d: {e}")))?;
+                if let Some(strs) = linked_strtab(sh, ".gnu.version_d")? {
                     verdef_slices = Some((defs, strs));
                 }
             }
@@ -649,10 +672,17 @@ pub fn parse_elf64_shared_object(
         }
     }
 
+    let phdrs = ehdr
+        .program_headers(LittleEndian, buf)
+        .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+    if raw_shdrs.is_empty() && phdrs.is_empty() {
+        return Err(LinkError::Parse(format!(
+            "{obj_name}: missing both section headers and program headers"
+        )));
+    }
+
     // Fallback to `PT_DYNAMIC` + `PT_LOAD` VMA-to-offset mapping if `.dynamic` section header was stripped.
-    if dynamic_entries.is_none()
-        && let Ok(phdrs) = ehdr.program_headers(LittleEndian, buf)
-    {
+    if dynamic_entries.is_none() && !phdrs.is_empty() {
         let mut loads: Vec<(u64, u64, u64)> = Vec::new();
         for ph in phdrs {
             let p_type = ph.p_type(LittleEndian);
@@ -662,9 +692,10 @@ pub fn parse_elf64_shared_object(
                     ph.p_filesz(LittleEndian),
                     ph.p_offset(LittleEndian),
                 ));
-            } else if p_type == PT_DYNAMIC
-                && let Ok(dbytes) = ph.data(LittleEndian, buf)
-            {
+            } else if p_type == PT_DYNAMIC {
+                let dbytes = ph
+                    .data(LittleEndian, buf)
+                    .map_err(|_| LinkError::Parse(format!("{obj_name}: PT_DYNAMIC out of bounds")))?;
                 let count = dbytes.len() / ELF64_DYN_SIZE;
                 dynamic_entries = slice_from_bytes::<Elf64Dyn>(dbytes, count)
                     .ok()
@@ -689,9 +720,18 @@ pub fn parse_elf64_shared_object(
             }
             if let (Some(vma), Some(sz)) = (strtab_vma, strsz) {
                 for &(lv, lfsz, loff) in &loads {
-                    if vma >= lv && vma < lv + lfsz {
-                        let foff = (loff + (vma - lv)) as usize;
-                        dynstr_slice = buf.get(foff..foff.saturating_add(sz));
+                    if let Some(lv_end) = lv.checked_add(lfsz)
+                        && vma >= lv
+                        && vma < lv_end
+                        && let Some(foff_u64) = loff.checked_add(vma - lv)
+                        && let Ok(foff) = usize::try_from(foff_u64)
+                    {
+                        let fend = foff.checked_add(sz).ok_or_else(|| {
+                            LinkError::Parse(format!("{obj_name}: DT_STRTAB size overflow"))
+                        })?;
+                        dynstr_slice = Some(buf.get(foff..fend).ok_or_else(|| {
+                            LinkError::Parse(format!("{obj_name}: DT_STRTAB out of bounds"))
+                        })?);
                         break;
                     }
                 }
@@ -700,6 +740,7 @@ pub fn parse_elf64_shared_object(
     }
 
     let eff_dynstr = dynstr_slice.or(dyn_str_for_dynamic).unwrap_or(&[]);
+    let has_dynstr = dynstr_slice.is_some() || dyn_str_for_dynamic.is_some();
     let mut soname = None;
     let mut needed: Vec<String> = Vec::new();
     if let Some(dyns) = dynamic_entries {
@@ -710,12 +751,12 @@ pub fn parse_elf64_shared_object(
             if tag == DT_NULL {
                 break;
             }
-            if tag == DT_SONAME && val < dyn_strs.len() {
+            if tag == DT_SONAME && has_dynstr {
                 let s = read_cstr(dyn_strs, val)?;
                 if !s.is_empty() {
                     soname = Some(s.to_string());
                 }
-            } else if tag == DT_NEEDED && val < dyn_strs.len() {
+            } else if tag == DT_NEEDED && has_dynstr {
                 let s = read_cstr(dyn_strs, val)?;
                 if !s.is_empty() {
                     needed.push(s.to_string());
@@ -731,35 +772,45 @@ pub fn parse_elf64_shared_object(
         let mut off = 0usize;
         for _ in 0..=defs.len() / size_of::<Elf64Verdef>() {
             let Some(tail) = defs.get(off..) else {
-                break;
+                return Err(LinkError::Parse(format!(
+                    "{obj_name}: .gnu.version_d vd_next out of bounds"
+                )));
             };
-            let Ok((vd, _)) = from_bytes::<Elf64Verdef>(tail) else {
+            if tail.is_empty() {
                 break;
+            }
+            let Ok((vd, _)) = from_bytes::<Elf64Verdef>(tail) else {
+                return Err(LinkError::Parse(format!(
+                    "{obj_name}: truncated Elf64_Verdef in .gnu.version_d"
+                )));
             };
             let vd_flags = vd.vd_flags.get(LittleEndian);
             let vd_ndx = vd.vd_ndx.get(LittleEndian) & VERSYM_VERSION;
             let vd_cnt = vd.vd_cnt.get(LittleEndian);
             let vd_aux = vd.vd_aux.get(LittleEndian) as usize;
             let vd_next = vd.vd_next.get(LittleEndian) as usize;
-            if (vd_flags & VER_FLG_BASE) == 0
-                && vd_ndx > 1
-                && vd_cnt > 0
-                && let Some(aux_slice) = tail.get(vd_aux..)
-                && let Ok((vda, _)) = from_bytes::<Elf64Verdaux>(aux_slice)
-            {
+            if (vd_flags & VER_FLG_BASE) == 0 && vd_ndx > 1 && vd_cnt > 0 {
+                let aux_slice = tail.get(vd_aux..).ok_or_else(|| {
+                    LinkError::Parse(format!("{obj_name}: .gnu.version_d vd_aux out of bounds"))
+                })?;
+                let (vda, _) = from_bytes::<Elf64Verdaux>(aux_slice).map_err(|_| {
+                    LinkError::Parse(format!(
+                        "{obj_name}: truncated Elf64_Verdaux in .gnu.version_d"
+                    ))
+                })?;
                 let vda_name = vda.vda_name.get(LittleEndian) as usize;
-                if vda_name < strs.len() {
-                    let name = read_cstr(strs, vda_name)?;
-                    if !name.is_empty() {
-                        ver_ndx_to_name.insert(vd_ndx, version_names.len() as u32);
-                        version_names.push(name.to_string());
-                    }
+                let name = read_cstr(strs, vda_name)?;
+                if !name.is_empty() {
+                    ver_ndx_to_name.insert(vd_ndx, version_names.len() as u32);
+                    version_names.push(name.to_string());
                 }
             }
             if vd_next == 0 {
                 break;
             }
-            off = off.saturating_add(vd_next);
+            off = off.checked_add(vd_next).ok_or_else(|| {
+                LinkError::Parse(format!("{obj_name}: .gnu.version_d vd_next overflow"))
+            })?;
         }
     }
 
@@ -768,20 +819,10 @@ pub fn parse_elf64_shared_object(
     let mut strong_undefined_syms = Vec::new();
     if let Some(syms) = dynsyms {
         for (s_idx, sym) in syms.iter().enumerate().skip(1) {
-            let mut is_hidden_version = false;
-            let mut ver_idx: Option<u32> = None;
-            if let Some(vs) = versyms
-                && let Some(v) = vs.get(s_idx)
-            {
-                let ver = v.0.get(LittleEndian);
-                is_hidden_version = (ver & VERSYM_HIDDEN) != 0;
-                ver_idx = ver_ndx_to_name.get(&(ver & VERSYM_VERSION)).copied();
-            }
-            if is_hidden_version && ver_idx.is_none() {
-                continue;
-            }
-
             let st_name = sym.st_name(LittleEndian) as usize;
+            if st_name != 0 {
+                let _ = read_cstr(eff_dynstr, st_name)?;
+            }
             let st_bind = sym.st_bind();
             let st_type = sym.st_type();
             let vis = sym.st_other() & 0x3;
@@ -800,6 +841,24 @@ pub fn parse_elf64_shared_object(
                         strong_undefined_syms.push(name.to_string());
                     }
                 }
+                continue;
+            }
+
+            let mut is_hidden_version = false;
+            let mut ver_idx: Option<u32> = None;
+            if let Some(vs) = versyms
+                && let Some(v) = vs.get(s_idx)
+            {
+                let ver = v.0.get(LittleEndian);
+                let ver_num = ver & VERSYM_VERSION;
+                // `VER_NDX_LOCAL` (0) marks a DSO-internal symbol: never export for linking!
+                if ver_num == VER_NDX_LOCAL {
+                    continue;
+                }
+                is_hidden_version = (ver & VERSYM_HIDDEN) != 0;
+                ver_idx = ver_ndx_to_name.get(&ver_num).copied();
+            }
+            if is_hidden_version && ver_idx.is_none() {
                 continue;
             }
             if matches!(vis, STV_HIDDEN | STV_INTERNAL) {

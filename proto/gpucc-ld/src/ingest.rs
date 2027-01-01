@@ -1044,8 +1044,13 @@ fn parse_gnu_symtab_32(
     body: &[u8],
     out: &mut Vec<(String, u64)>,
 ) -> Result<(), LinkError> {
-    if body.len() < 4 {
+    if body.is_empty() {
         return Ok(());
+    }
+    if body.len() < 4 {
+        return Err(LinkError::Parse(format!(
+            "{archive_name}: truncated GNU ar `/` symbol table header"
+        )));
     }
     let count = read_u32_be(body, 0)? as usize;
     let offsets_end = 4usize
@@ -1062,6 +1067,11 @@ fn parse_gnu_symtab_32(
     for i in 0..count {
         let member_off = read_u32_be(body, 4 + i * 4)? as u64;
         let sym_name = read_cstr(body, str_pos)?.to_string();
+        if body.get(str_pos + sym_name.len()) != Some(&0) {
+            return Err(LinkError::Parse(format!(
+                "{archive_name}: unterminated symbol name in GNU ar `/` symbol table"
+            )));
+        }
         str_pos += sym_name.len() + 1;
         out.push((sym_name, member_off));
     }
@@ -1073,8 +1083,13 @@ fn parse_gnu_symtab_64(
     body: &[u8],
     out: &mut Vec<(String, u64)>,
 ) -> Result<(), LinkError> {
-    if body.len() < 8 {
+    if body.is_empty() {
         return Ok(());
+    }
+    if body.len() < 8 {
+        return Err(LinkError::Parse(format!(
+            "{archive_name}: truncated GNU ar `/SYM64/` symbol table header"
+        )));
     }
     let count = read_u64_be(body, 0)? as usize;
     let offsets_end = 8usize
@@ -1091,6 +1106,11 @@ fn parse_gnu_symtab_64(
     for i in 0..count {
         let member_off = read_u64_be(body, 8 + i * 8)?;
         let sym_name = read_cstr(body, str_pos)?.to_string();
+        if body.get(str_pos + sym_name.len()) != Some(&0) {
+            return Err(LinkError::Parse(format!(
+                "{archive_name}: unterminated symbol name in GNU ar `/SYM64/` symbol table"
+            )));
+        }
         str_pos += sym_name.len() + 1;
         out.push((sym_name, member_off));
     }
@@ -1121,19 +1141,38 @@ fn scan_one_member_defined_syms(
     out: &mut Vec<LazyArchiveCandidate>,
 ) -> Result<(), LinkError> {
     let buf = slot.bytes();
-    let Ok(ehdr) = Elf64Ehdr::parse(buf) else {
-        return Ok(());
-    };
+    let ehdr = Elf64Ehdr::parse(buf)
+        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
     if !ehdr.is_little_endian() {
+        return Err(LinkError::Parse(format!(
+            "{}: expected 64-bit little-endian ELF64",
+            slot.display_name
+        )));
+    }
+    let raw_shdrs = ehdr
+        .section_headers(LittleEndian, buf)
+        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+    if raw_shdrs.is_empty() {
+        return Err(LinkError::Parse(format!(
+            "{}: missing section header table",
+            slot.display_name
+        )));
+    }
+    let sections = SectionTable::<Elf64Ehdr>::new(raw_shdrs, StringTable::default());
+    let symtab = sections
+        .symbols(LittleEndian, buf, SHT_SYMTAB)
+        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+    if symtab.is_empty() {
         return Ok(());
     }
-    let Ok(raw_shdrs) = ehdr.section_headers(LittleEndian, buf) else {
-        return Ok(());
-    };
-    let sections = SectionTable::<Elf64Ehdr>::new(raw_shdrs, StringTable::default());
-    let Ok(symtab) = sections.symbols(LittleEndian, buf, SHT_SYMTAB) else {
-        return Ok(());
-    };
+    if symtab.string_section().0 != 0 {
+        let str_sh = sections
+            .section(symtab.string_section())
+            .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+        let _ = str_sh
+            .data(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{}: .strtab: {e}", slot.display_name)))?;
+    }
     let sh_info = sections
         .section(symtab.section())
         .map(|s| s.sh_info(LittleEndian) as usize)
@@ -1143,11 +1182,15 @@ fn scan_one_member_defined_syms(
         let st_bind = sym.st_bind();
         if (st_bind == STB_GLOBAL || st_bind == STB_WEAK) && sym.st_shndx(LittleEndian) != SHN_UNDEF
         {
-            let raw_name = std::str::from_utf8(
-                sym.name(LittleEndian, strings)
-                    .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?,
-            )
-            .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+            let raw_name = if sym.st_name(LittleEndian) == 0 {
+                ""
+            } else {
+                std::str::from_utf8(
+                    sym.name(LittleEndian, strings)
+                        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?,
+                )
+                .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?
+            };
             for name in lazy_candidate_names(raw_name) {
                 out.push(LazyArchiveCandidate {
                     name_hash_128: hash128_bytes(name.as_bytes()),
@@ -1214,9 +1257,19 @@ fn parse_elf64_relocatable(
             "{obj_name}: missing section header table"
         )));
     }
-    let shstrtab = if ehdr.e_shstrndx(LittleEndian) == 0 {
+    let has_shstrtab = ehdr.e_shstrndx(LittleEndian) != 0;
+    let shstrtab = if !has_shstrtab {
         StringTable::default()
     } else {
+        let shstr_idx = ehdr
+            .section_strings_index(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+        let shstr_sh = raw_shdrs.get(shstr_idx.0).ok_or_else(|| {
+            LinkError::Parse(format!("{obj_name}: invalid e_shstrndx {}", shstr_idx.0))
+        })?;
+        let _ = shstr_sh
+            .data(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: .shstrtab: {e}")))?;
         ehdr.section_strings(LittleEndian, buf, raw_shdrs)
             .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?
     };
@@ -1231,13 +1284,17 @@ fn parse_elf64_relocatable(
             SHT_NULL | SHT_SYMTAB | SHT_SYMTAB_SHNDX | SHT_STRTAB | SHT_RELA | SHT_REL
             | SHT_GROUP => {}
             _ => {
-                let sec_name = std::str::from_utf8(
-                    sections_tab
-                        .section_name(LittleEndian, sh)
-                        .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?,
-                )
-                .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?
-                .to_string();
+                let sec_name = if !has_shstrtab && sh.sh_name(LittleEndian) == 0 {
+                    String::new()
+                } else {
+                    std::str::from_utf8(
+                        sections_tab
+                            .section_name(LittleEndian, sh)
+                            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?,
+                    )
+                    .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?
+                    .to_string()
+                };
                 let sh_size = sh.sh_size(LittleEndian);
                 let data = if sh_type == SHT_NOBITS || sh_size == 0 {
                     Vec::new()
@@ -1268,6 +1325,14 @@ fn parse_elf64_relocatable(
     let symtab = sections_tab
         .symbols(LittleEndian, buf, SHT_SYMTAB)
         .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+    if symtab.string_section().0 != 0 {
+        let str_sh = sections_tab
+            .section(symtab.string_section())
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+        let _ = str_sh
+            .data(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: .strtab: {e}")))?;
+    }
     let mut symbols: Vec<LocalSymbol> = Vec::with_capacity(symtab.len());
     let sym_strings = symtab.strings();
     for (sym_idx, sym) in symtab.enumerate() {
@@ -1279,9 +1344,30 @@ fn parse_elf64_relocatable(
         let st_size = sym.st_size(LittleEndian);
 
         let resolved_shndx = if st_shndx == SHN_XINDEX {
-            symtab.shndx(LittleEndian, sym_idx).map(|x| x as usize)
+            let x = symtab.shndx(LittleEndian, sym_idx).ok_or_else(|| {
+                LinkError::Parse(format!(
+                    "{obj_name}: symbol {} uses SHN_XINDEX without SHT_SYMTAB_SHNDX entry",
+                    sym_idx.0
+                ))
+            })? as usize;
+            if x >= raw_shdrs.len() {
+                return Err(LinkError::Parse(format!(
+                    "{obj_name}: symbol {} extended section index {x} out of bounds ({})",
+                    sym_idx.0,
+                    raw_shdrs.len()
+                )));
+            }
+            Some(x)
         } else if st_shndx != SHN_UNDEF && st_shndx < SHN_LORESERVE {
-            Some(st_shndx as usize)
+            let idx = st_shndx as usize;
+            if idx >= raw_shdrs.len() {
+                return Err(LinkError::Parse(format!(
+                    "{obj_name}: symbol {} section index {idx} out of bounds ({})",
+                    sym_idx.0,
+                    raw_shdrs.len()
+                )));
+            }
+            Some(idx)
         } else {
             None
         };
@@ -1357,13 +1443,19 @@ fn parse_elf64_relocatable(
         if sh_type != SHT_RELA {
             continue;
         }
-        let target_shndx = sh.sh_info(LittleEndian) as usize;
-        let Some(Some(local_sec)) = shndx_to_local.get(target_shndx).copied() else {
-            continue;
-        };
         let relas: &[Elf64Rela] = sh.data_as_array(LittleEndian, buf).map_err(|e| {
             LinkError::Parse(format!("{obj_name}: SHT_RELA section {i}: {e}"))
         })?;
+        let target_shndx = sh.sh_info(LittleEndian) as usize;
+        let target_slot = shndx_to_local.get(target_shndx).ok_or_else(|| {
+            LinkError::Parse(format!(
+                "{obj_name}: SHT_RELA section {i} sh_info {target_shndx} out of bounds ({})",
+                raw_shdrs.len()
+            ))
+        })?;
+        let Some(local_sec) = *target_slot else {
+            continue;
+        };
         let dst_relocs = &mut sections[local_sec as usize].relocs;
         dst_relocs.reserve(relas.len());
         for rela in relas {

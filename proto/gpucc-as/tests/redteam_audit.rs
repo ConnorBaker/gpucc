@@ -433,3 +433,111 @@ fn multi_numeric_local_labels_dangling_1f_comdat_groups_and_equiv() {
         "mov wsp, w29; mov x29, x30"
     );
 }
+
+#[test]
+fn elf64_extended_section_numbering_shn_xindex_above_65280_sections() {
+    use object::LittleEndian;
+    use object::elf::{FileHeader64, SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_XINDEX, SHT_SYMTAB};
+    use object::read::elf::{FileHeader as _, SectionTable, Sym as _};
+
+    // Generate 65,530 sections (`> SHN_LORESERVE = 0xff00`, crossing `0xfff1 = SHN_ABS` and
+    // `0xfff2 = SHN_COMMON` and `0xffff = SHN_XINDEX`) plus symbols at `0xfff1`, `0xfff2`, and
+    // `65299` to prove `gpucc-as` emits `e_shnum = 0` (`shdr[0].sh_size`), `e_shstrndx = SHN_XINDEX`
+    // (`shdr[0].sh_link`), and `SHT_SYMTAB_SHNDX` without colliding with `SHN_ABS`/`SHN_COMMON`!
+    let total_user_secs = 65_530usize;
+    let mut src = String::with_capacity(total_user_secs * 36);
+    src.push_str(".equiv k_abs_const, 0x42\n.globl k_abs_const\n.comm g_common_sym, 16, 8\n");
+    for i in 0..total_user_secs {
+        use std::fmt::Write as _;
+        let _ = writeln!(src, ".section .rodata.s{i},\"a\",@progbits");
+        if matches!(i, 0xfff1 | 0xfff2 | 65_299) {
+            let _ = writeln!(src, ".globl sym_at_{i}\nsym_at_{i}: .byte {}", (i & 0xff));
+        }
+    }
+
+    let elf_bytes = assemble(&src, Arch::Aarch64).expect("assemble > 65,280 sections");
+    let ehdr = FileHeader64::<LittleEndian>::parse(elf_bytes.as_slice()).expect("valid ELF64");
+    assert_eq!(ehdr.e_shnum(LittleEndian), 0, "extended e_shnum must use shdr[0].sh_size");
+    assert_eq!(
+        ehdr.e_shstrndx(LittleEndian),
+        SHN_XINDEX,
+        "extended e_shstrndx must use SHN_XINDEX + shdr[0].sh_link"
+    );
+
+    let raw_shdrs = ehdr
+        .section_headers(LittleEndian, elf_bytes.as_slice())
+        .expect("read > 65,280 section headers");
+    assert!(raw_shdrs.len() > SHN_LORESERVE as usize);
+    let shstr = ehdr
+        .section_strings(LittleEndian, elf_bytes.as_slice(), raw_shdrs)
+        .expect("extended .shstrtab");
+    let sec_tab = SectionTable::<FileHeader64<LittleEndian>>::new(raw_shdrs, shstr);
+    let symtab = sec_tab
+        .symbols(LittleEndian, elf_bytes.as_slice(), SHT_SYMTAB)
+        .expect("read .symtab + .symtab_shndx");
+    assert_ne!(symtab.shndx_section().0, 0, "must emit SHT_SYMTAB_SHNDX");
+
+    let mut saw_abs = false;
+    let mut saw_com = false;
+    let mut saw_high = [false; 3];
+    for (idx, sym) in symtab.enumerate() {
+        let nm = std::str::from_utf8(sym.name(LittleEndian, symtab.strings()).unwrap()).unwrap();
+        match nm {
+            "k_abs_const" => {
+                assert_eq!(sym.st_shndx(LittleEndian), SHN_ABS);
+                saw_abs = true;
+            }
+            "g_common_sym" => {
+                assert_eq!(sym.st_shndx(LittleEndian), SHN_COMMON);
+                saw_com = true;
+            }
+            "sym_at_65521" | "sym_at_65522" | "sym_at_65299" => {
+                assert_eq!(sym.st_shndx(LittleEndian), SHN_XINDEX);
+                let ext = symtab.shndx(LittleEndian, idx).expect("extended shndx") as usize;
+                let sec_nm = std::str::from_utf8(
+                    sec_tab.section_name(LittleEndian, &raw_shdrs[ext]).unwrap(),
+                )
+                .unwrap();
+                let suffix = &nm["sym_at_".len()..];
+                assert_eq!(sec_nm, format!(".rodata.s{suffix}"));
+                match suffix {
+                    "65521" => saw_high[0] = true,
+                    "65522" => saw_high[1] = true,
+                    "65299" => saw_high[2] = true,
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_abs && saw_com && saw_high.into_iter().all(|b| b));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_output_to_dev_null_and_symlink_to_dev_null_preserves_symlink() {
+    use std::os::unix::fs::{FileTypeExt as _, symlink};
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_gpucc-as");
+    let dir = scratch("rt-as-devnull");
+    let src_p = dir.join("nop.s");
+    std::fs::write(&src_p, "nop\n").unwrap();
+    let sym_p = dir.join("sym_to_devnull.o");
+    let _ = std::fs::remove_file(&sym_p);
+    symlink("/dev/null", &sym_p).unwrap();
+
+    for out_p in [std::path::Path::new("/dev/null"), sym_p.as_path()] {
+        let st = Command::new(bin)
+            .args(["--target=aarch64", "-o"])
+            .arg(out_p)
+            .arg(&src_p)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "{}", String::from_utf8_lossy(&st.stderr));
+    }
+    assert!(std::fs::metadata("/dev/null").unwrap().file_type().is_char_device());
+    assert!(std::fs::symlink_metadata(&sym_p).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&sym_p).unwrap(), std::path::Path::new("/dev/null"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

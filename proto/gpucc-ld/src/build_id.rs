@@ -111,9 +111,22 @@ impl BuildIdStyle {
         let Some(desc_len) = self.descriptor_len() else {
             return;
         };
-        let desc_start = note_file_offset + BUILD_ID_NOTE_HDR_SIZE;
-        let desc_end = desc_start + desc_len;
-        image[desc_start..desc_end].fill(0);
+        let Some(note_sz) = self.note_section_size().map(|n| n as usize) else {
+            return;
+        };
+        let Some(desc_start) = note_file_offset.checked_add(BUILD_ID_NOTE_HDR_SIZE) else {
+            return;
+        };
+        let Some(desc_end) = desc_start.checked_add(desc_len) else {
+            return;
+        };
+        let Some(note_end) = note_file_offset.checked_add(note_sz) else {
+            return;
+        };
+        if note_end > image.len() {
+            return;
+        }
+        image[desc_start..note_end].fill(0);
 
         match self {
             Self::None => {}

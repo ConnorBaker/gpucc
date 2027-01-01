@@ -2,8 +2,35 @@
 //! `c++filt --no-verbose` spelling for `extern "C++" { ... }` version scripts and dynamic lists.
 
 use std::borrow::Cow;
+use std::fmt;
 
-use cpp_demangle::{DemangleOptions, Symbol};
+use cpp_demangle::{DemangleOptions, ParseOptions, Symbol};
+
+/// Upper bound on accepted mangled input symbol byte length (`16 KiB`).
+pub const MAX_MANGLED_SYMBOL_LEN: usize = 16 * 1024;
+/// Upper bound on demangled output text length (`64 KiB`) to defeat exponential `S_` / `S0_`
+/// back-reference substitution bombs (`O(2^N)` expansion at shallow AST depth).
+pub const MAX_DEMANGLED_OUTPUT_LEN: usize = 64 * 1024;
+/// Upper bound on `cpp_demangle` AST parse and demangle recursion depth.
+const MAX_DEMANGLE_RECURSION: u32 = 96;
+/// Upper bound on chained `_ZT*` thunk prefixes.
+const MAX_THUNK_PREFIXES: usize = 16;
+
+struct BoundedDemangleWriter {
+    out: String,
+    max_len: usize,
+}
+
+impl fmt::Write for BoundedDemangleWriter {
+    #[inline]
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        if self.out.len().saturating_add(s.len()) > self.max_len {
+            return Err(fmt::Error);
+        }
+        self.out.push_str(s);
+        Ok(())
+    }
+}
 
 fn eat_call_offset(s: &str) -> Option<&str> {
     if let Some(rest) = s.strip_prefix('h') {
@@ -132,7 +159,9 @@ fn rewrite_cast_int_literals(s: &str) -> String {
     ];
     let mut out = s.to_string();
     for (cast, suffix) in CASTS {
-        while let Some(pos) = out.find(cast) {
+        let mut cursor = 0usize;
+        while let Some(rel) = out[cursor..].find(cast) {
+            let pos = cursor + rel;
             let after = pos + cast.len();
             let tail = out[after..].as_bytes();
             let mut n = usize::from(tail.first() == Some(&b'-'));
@@ -141,19 +170,24 @@ fn rewrite_cast_int_literals(s: &str) -> String {
                 n += 1;
             }
             if n == d_start {
-                break;
+                cursor = after;
+                continue;
             }
-            let num = out[after..after + n].to_string();
-            out.replace_range(pos..after + n, &format!("{num}{suffix}"));
+            let replacement = format!("{}{suffix}", &out[after..after + n]);
+            let rep_len = replacement.len();
+            out.replace_range(pos..after + n, &replacement);
+            cursor = pos + rep_len;
         }
     }
     out
 }
 
-fn fix_nested_sub_qualifiers(mut s: String) -> String {
+fn fix_nested_sub_qualifiers(mut s: String) -> Option<String> {
     for qual in [" const&", " const*", "&&", "&", "*"] {
         let needle = format!("{qual}::");
-        while let Some(pos) = s.find(&needle) {
+        let mut cursor = 0usize;
+        while let Some(rel) = s[cursor..].find(&needle) {
+            let pos = cursor + rel;
             let after_colons = pos + qual.len() + 2;
             let tail = s[after_colons..].as_bytes();
             let mut len = 0usize;
@@ -168,16 +202,21 @@ fn fix_nested_sub_qualifiers(mut s: String) -> String {
                 len += 1;
             }
             if len == 0 {
-                break;
+                cursor = after_colons;
+                continue;
             }
-            let member = s[pos + qual.len()..after_colons + len].to_string();
-            s.replace_range(pos..after_colons + len, &format!("{member}{qual}"));
+            let replacement = format!("{}{qual}", &s[pos + qual.len()..after_colons + len]);
+            s.replace_range(pos..after_colons + len, &replacement);
+            if s.len() > MAX_DEMANGLED_OUTPUT_LEN {
+                return None;
+            }
+            cursor = pos;
         }
     }
-    s
+    Some(s)
 }
 
-fn normalize_gnu_cxxfilt(sym: &str, mut s: String) -> String {
+fn normalize_gnu_cxxfilt(sym: &str, mut s: String) -> Option<String> {
     if let Some(inner) = s.strip_prefix("{vtable(").and_then(|t| t.strip_suffix(")}")) {
         s = format!("vtable for {inner}");
     } else if let Some(inner) = s.strip_prefix("{vtt(").and_then(|t| t.strip_suffix(")}")) {
@@ -191,7 +230,7 @@ fn normalize_gnu_cxxfilt(sym: &str, mut s: String) -> String {
         s = rewrite_cast_int_literals(&s);
     }
     if s.contains("&::") || s.contains("*::") {
-        s = fix_nested_sub_qualifiers(s);
+        s = fix_nested_sub_qualifiers(s)?;
     }
 
     const EXP_STRING: &str =
@@ -208,6 +247,9 @@ fn normalize_gnu_cxxfilt(sym: &str, mut s: String) -> String {
     ] {
         if s.contains(from) {
             s = s.replace(from, to);
+            if s.len() > MAX_DEMANGLED_OUTPUT_LEN {
+                return None;
+            }
         }
     }
 
@@ -226,39 +268,77 @@ fn normalize_gnu_cxxfilt(sym: &str, mut s: String) -> String {
                 .replace("\x01DTOR\x01", &keep_dtor);
         }
     }
-    s
+    (s.len() <= MAX_DEMANGLED_OUTPUT_LEN).then_some(s)
 }
 
 /// Demangle an Itanium C++ ABI symbol (`_Z...`) to the text `c++filt --no-verbose` prints (the
 /// spelling GNU `ld` matches `extern "C++"` version-script patterns against), or `None` if `sym`
-/// is not a valid Itanium C++ mangled symbol.
+/// is not a valid Itanium C++ mangled symbol or exceeds resource bounds.
 pub fn demangle_itanium(sym: &str) -> Option<String> {
-    let body = sym.strip_prefix("_Z")?;
-    if body.starts_with('T') {
+    if sym.len() > MAX_MANGLED_SYMBOL_LEN {
+        return None;
+    }
+    let mut body = sym.strip_prefix("_Z")?;
+    let mut thunk_prefix = String::new();
+    let mut thunk_depth = 0usize;
+    while body.starts_with('T') {
         if let Some(rest) = eat_call_offset(&body[1..]) {
+            thunk_depth += 1;
+            if thunk_depth > MAX_THUNK_PREFIXES {
+                return None;
+            }
             let prefix = if body.as_bytes().get(1) == Some(&b'h') {
                 "non-virtual thunk to "
             } else {
                 "virtual thunk to "
             };
-            let target = demangle_itanium(&format!("_Z{rest}"))?;
-            return Some(format!("{prefix}{target}"));
-        }
-        if let Some(after_c) = body.strip_prefix("Tc") {
+            thunk_prefix.push_str(prefix);
+            body = rest;
+        } else if let Some(after_c) = body.strip_prefix("Tc") {
+            thunk_depth += 1;
+            if thunk_depth > MAX_THUNK_PREFIXES {
+                return None;
+            }
             let after_first = eat_call_offset(after_c)?;
             let rest = eat_call_offset(after_first)?;
-            let target = demangle_itanium(&format!("_Z{rest}"))?;
-            return Some(format!("covariant return thunk to {target}"));
+            thunk_prefix.push_str("covariant return thunk to ");
+            body = rest;
+        } else {
+            break;
         }
     }
 
-    let eff = patch_templated_ctor_dtor(sym);
-    let parsed = Symbol::new(eff.as_bytes()).ok()?;
-    let mut out = parsed.demangle_with_options(&DemangleOptions::new()).ok()?;
+    let target_owned: String;
+    let target_sym = if thunk_depth == 0 {
+        sym
+    } else {
+        target_owned = format!("_Z{body}");
+        target_owned.as_str()
+    };
+
+    let eff = patch_templated_ctor_dtor(target_sym);
+    let parse_opts = ParseOptions::default().recursion_limit(MAX_DEMANGLE_RECURSION);
+    let parsed = Symbol::new_with_options(eff.as_bytes(), &parse_opts).ok()?;
+    let demangle_opts = DemangleOptions::new().recursion_limit(MAX_DEMANGLE_RECURSION);
+    let mut writer = BoundedDemangleWriter {
+        out: String::new(),
+        max_len: MAX_DEMANGLED_OUTPUT_LEN,
+    };
+    parsed.structured_demangle(&mut writer, &demangle_opts).ok()?;
+    let mut out = writer.out;
     if matches!(eff, Cow::Owned(_))
         && let Some(stripped) = out.strip_prefix("void ")
     {
         out = stripped.to_string();
     }
-    Some(normalize_gnu_cxxfilt(sym, out))
+    let normalized = normalize_gnu_cxxfilt(target_sym, out)?;
+    if thunk_prefix.is_empty() {
+        Some(normalized)
+    } else {
+        if thunk_prefix.len().saturating_add(normalized.len()) > MAX_DEMANGLED_OUTPUT_LEN {
+            return None;
+        }
+        thunk_prefix.push_str(&normalized);
+        Some(thunk_prefix)
+    }
 }
