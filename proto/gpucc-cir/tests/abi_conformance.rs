@@ -1,0 +1,421 @@
+#![forbid(unsafe_code)]
+
+use gpucc_cir::*;
+use gpucc_cir::{
+    AbiArgPlan::{DirectReg, StackMemory},
+    AbiRegClass as Reg, CirTypeTable as T, EightbyteClass as Eb, RecordMemberSpec as M,
+    RecordSpec as R,
+};
+
+fn signature(ret_ty: CirTypeId, params: Vec<CirTypeId>) -> FuncSig {
+    FuncSig {
+        ret_ty,
+        params,
+        is_variadic: false,
+    }
+}
+
+fn homogeneous(t: &T, ty: CirTypeId, expected: Reg, count: u8) {
+    let plan = Aapcs64Abi.classify_function(t, &signature(ty, vec![ty, T::F32]));
+    assert_eq!(plan.ret, AbiReturnPlan::DirectReg(expected));
+    assert_eq!(plan.args[0], DirectReg(expected));
+    assert_eq!(plan.arg_reg_indices, [Some(0), Some(count)]);
+    assert_eq!(plan.total_stack_arg_bytes, 0);
+}
+
+#[test]
+fn aapcs_nested_hfa_hva_count_leaves_not_top_level_members() {
+    let mut t = T::new(TargetLayoutConfig::aapcs64());
+    let v64 = t.intern_vector(T::F32, 2);
+    let v128 = t.intern_vector(T::I32, 4);
+    for elem in [T::F16, T::F32, T::F64, T::F128, v64, v128] {
+        let bits = (t.size_of(elem) * 8) as u16;
+        let class = |count| {
+            if elem == v64 || elem == v128 {
+                Reg::Hva {
+                    elem_bits: bits,
+                    count,
+                }
+            } else {
+                Reg::Hfa {
+                    elem_bits: bits,
+                    count,
+                }
+            }
+        };
+        let (_, one) = t
+            .register_record(R::c_struct(None, vec![M::field("x", elem)]))
+            .unwrap();
+        homogeneous(&t, one, class(1), 1);
+        let row = t.intern_array(elem, Some(2));
+        let matrix = t.intern_array(row, Some(2));
+        let (_, mat) = t
+            .register_record(R::c_struct(None, vec![M::field("rows", matrix)]))
+            .unwrap();
+        homogeneous(&t, mat, class(4), 4);
+        let (_, nested) = t
+            .register_record(R::c_struct(
+                None,
+                vec![M::field("row", row), M::field("last", one)],
+            ))
+            .unwrap();
+        homogeneous(&t, nested, class(3), 3);
+        let (_, u) = t
+            .register_record(R::c_union(
+                None,
+                vec![M::field("one", one), M::field("row", row)],
+            ))
+            .unwrap();
+        homogeneous(&t, u, class(2), 2);
+        let five = t.intern_array(elem, Some(5));
+        let (_, not_homogeneous) = t
+            .register_record(R::c_struct(None, vec![M::field("x", five)]))
+            .unwrap();
+        let p =
+            Aapcs64Abi.classify_function(&t, &signature(not_homogeneous, vec![not_homogeneous]));
+        assert!(!matches!(
+            p.args[0],
+            DirectReg(Reg::Hfa { .. } | Reg::Hva { .. })
+        ));
+    }
+}
+
+#[test]
+fn aapcs_base_type_is_fp_or_vector_width_not_source_format() {
+    let mut t = T::new(TargetLayoutConfig::aapcs64());
+    let v1 = t.intern_vector(T::I32, 2);
+    let v2 = t.intern_vector(T::F32, 2);
+    for (x, y, class) in [
+        (
+            T::F16,
+            T::BF16,
+            Reg::Hfa {
+                elem_bits: 16,
+                count: 2,
+            },
+        ),
+        (
+            v1,
+            v2,
+            Reg::Hva {
+                elem_bits: 64,
+                count: 2,
+            },
+        ),
+    ] {
+        let (_, ty) = t
+            .register_record(R::c_struct(None, vec![M::field("x", x), M::field("y", y)]))
+            .unwrap();
+        homogeneous(&t, ty, class, 2);
+    }
+    let short = t.intern_vector(T::I16, 2);
+    for members in [
+        vec![M::field("d", T::F64), M::field("v", v1)],
+        vec![M::field("tiny", short)],
+        vec![M::field("a", T::F32), M::field("b", T::F64)],
+    ] {
+        let (_, ty) = t.register_record(R::c_struct(None, members)).unwrap();
+        let p = Aapcs64Abi.classify_function(&t, &signature(ty, vec![ty]));
+        assert!(matches!(p.args[0], DirectReg(Reg::Gpr | Reg::GprPair)));
+    }
+}
+
+#[test]
+fn aapcs_hfa_stack_copy_is_rounded_to_slots_and_uses_base_alignment() {
+    let mut t = T::new(TargetLayoutConfig::aapcs64());
+    let triple = t.intern_array(T::F32, Some(3));
+    let (_, f3) = t
+        .register_record(R::c_struct(None, vec![M::field("x", triple)]))
+        .unwrap();
+    let quad = t.intern_array(T::F64, Some(4));
+    let mut spec = R::c_struct(None, vec![M::field("d", quad)]);
+    spec.align = Some(AlignSpec::GnuAligned(32));
+    let (_, d4) = t.register_record(spec).unwrap();
+    let mut params = vec![T::F64; 6];
+    params.extend([f3, T::F64, d4]);
+    let p = Aapcs64Abi.classify_function(&t, &signature(T::VOID, params));
+    assert_eq!(p.args[6], StackMemory { size: 16, align: 8 });
+    assert_eq!(p.args[8], StackMemory { size: 32, align: 8 });
+    assert_eq!(p.stack_arg_offsets[6..], [Some(0), Some(16), Some(24)]);
+    assert_eq!(p.total_stack_arg_bytes, 64);
+}
+
+#[test]
+fn sysv_padding_is_no_class_and_integer_can_cover_both_x87_halves() {
+    let mut t = T::default();
+    let (r, ty) = t
+        .register_record(R::c_struct(
+            None,
+            vec![M::bitfield(None, T::I64, 64), M::field("d", T::F64)],
+        ))
+        .unwrap();
+    assert_eq!(
+        SysvAmd64Abi::classify_aggregate_eightbytes(&t, r),
+        [Eb::NoClass, Eb::Sse]
+    );
+    let plan = SysvAmd64Abi.classify_function(&t, &signature(T::VOID, vec![T::F32, ty]));
+    assert_eq!(plan.arg_reg_indices, [Some(0), Some(1)]);
+    let longs = t.intern_array(T::I64, Some(2));
+    let doubles = t.intern_array(T::F64, Some(2));
+    for (types, expected) in [
+        ([T::F80_X87, longs, doubles], [Eb::Integer, Eb::Integer]),
+        ([longs, T::F80_X87, doubles], [Eb::Integer, Eb::Integer]),
+        // MEMORY already formed by the first two fields is absorbing.
+        ([T::F80_X87, doubles, longs], [Eb::Memory, Eb::NoClass]),
+    ] {
+        let (r, _) = t
+            .register_record(R::c_union(
+                None,
+                types
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, ty)| M::field(format!("v{i}"), ty))
+                    .collect(),
+            ))
+            .unwrap();
+        assert_eq!(SysvAmd64Abi::classify_aggregate_eightbytes(&t, r), expected);
+    }
+    let (r, _) = t
+        .register_record(R::c_union(
+            None,
+            vec![M::field("x", T::F80_X87), M::field("y", T::I64)],
+        ))
+        .unwrap();
+    assert_eq!(
+        SysvAmd64Abi::classify_aggregate_eightbytes(&t, r),
+        [Eb::Memory, Eb::NoClass]
+    );
+}
+
+#[test]
+fn linux_variadic_calls_continue_both_register_banks_after_named_parameters() {
+    // void v(float f, int i, ...); v(1.f, 1, x, 2, ..., x, 9);
+    let mut sig = signature(T::VOID, vec![T::F32, T::I32]);
+    let unnamed = [T::F32, T::I16].repeat(8);
+    let targets: [(&dyn TargetAbi, _, usize); 2] = [
+        (&Aapcs64Abi, TargetLayoutConfig::aapcs64(), 8),
+        (&SysvAmd64Abi, TargetLayoutConfig::sysv_amd64(), 6),
+    ];
+    for (abi, cfg, gp) in targets {
+        let t = T::new(cfg);
+        sig.is_variadic = false;
+        assert!(abi.classify_call(&t, &sig, &unnamed).is_none());
+        sig.is_variadic = true;
+        let decl = abi.classify_function(&t, &sig);
+        assert_eq!(
+            decl.args,
+            [DirectReg(Reg::FpScalar { bits: 32 }), DirectReg(Reg::Gpr)]
+        );
+        let p = abi.classify_call(&t, &sig, &unnamed).unwrap();
+        assert_eq!(p.args[..2], decl.args);
+        assert_eq!(p.args.len(), 18);
+        for i in 0..8 {
+            let fp = 2 * i;
+            assert_eq!(p.arg_reg_indices[fp], Some(i as u8));
+            if i != 0 {
+                assert_eq!(p.args[fp], DirectReg(Reg::FpScalar { bits: 64 }));
+            }
+            if i < gp {
+                assert_eq!(p.arg_reg_indices[fp + 1], Some(i as u8));
+            }
+        }
+        let expected: Vec<_> = if gp == 8 {
+            vec![0, 8]
+        } else {
+            vec![0, 8, 16, 24]
+        };
+        assert_eq!(
+            p.stack_arg_offsets
+                .iter()
+                .copied()
+                .flatten()
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(p.total_stack_arg_bytes, if gp == 8 { 16 } else { 32 });
+        assert_eq!(p.sysv_variadic_xmm_count, (gp == 6).then_some(8));
+        assert_eq!(p.args[16], StackMemory { size: 8, align: 8 });
+        assert_eq!(p.args[17], StackMemory { size: 8, align: 8 });
+    }
+}
+
+#[test]
+fn sysv_mixed_eightbytes_are_atomic_in_either_order() {
+    let mut t = T::default();
+    for (first, second, classes) in [
+        (T::I64, T::F64, [Eb::Integer, Eb::Sse]),
+        (T::F64, T::I64, [Eb::Sse, Eb::Integer]),
+    ] {
+        let (rid, mixed) = t
+            .register_record(R::c_struct(
+                None,
+                vec![M::field("x", first), M::field("y", second)],
+            ))
+            .unwrap();
+        assert_eq!(
+            SysvAmd64Abi::classify_aggregate_eightbytes(&t, rid),
+            classes
+        );
+        for gp in [0u8, 5, 6] {
+            for fp in [0u8, 7, 8] {
+                let mut params = vec![T::I32; usize::from(gp)];
+                params.extend(vec![T::F64; usize::from(fp)]);
+                let index = params.len();
+                let sig = FuncSig {
+                    ret_ty: T::VOID,
+                    params,
+                    is_variadic: true,
+                };
+                let p = SysvAmd64Abi
+                    .classify_call(&t, &sig, &[mixed, T::I64, T::F32])
+                    .unwrap();
+                let fits = gp < 6 && fp < 8;
+                let consumed = u8::from(fits);
+                if fits {
+                    assert_eq!(p.args[index], DirectReg(Reg::SysvEightbytes(classes)));
+                    assert_eq!(
+                        p.sysv_eightbyte_reg_indices[index],
+                        classes.map(|c| Some(if c == Eb::Sse { fp } else { gp }))
+                    );
+                    assert_eq!(p.stack_arg_offsets[index], None);
+                } else {
+                    assert_eq!(p.args[index], StackMemory { size: 16, align: 8 });
+                    assert_eq!(p.sysv_eightbyte_reg_indices[index], [None; 2]);
+                    assert_eq!(p.stack_arg_offsets[index], Some(0));
+                    assert_eq!(p.arg_reg_indices[index], None);
+                }
+                // The following scalars prove there was no partial allocation or leak.
+                assert_eq!(
+                    p.arg_reg_indices[index + 1],
+                    (gp + consumed < 6).then_some(gp + consumed)
+                );
+                assert_eq!(
+                    p.arg_reg_indices[index + 2],
+                    (fp + consumed < 8).then_some(fp + consumed)
+                );
+                assert_eq!(p.sysv_variadic_xmm_count, Some((fp + consumed + 1).min(8)));
+            }
+        }
+    }
+}
+
+#[test]
+fn sysv_sseup_shares_xmm_and_hidden_sret_reserves_a_gpr() {
+    let mut t = T::default();
+    let v = t.intern_vector(T::F32, 4);
+    let (_, wrapper) = t
+        .register_record(R::c_struct(None, vec![M::field("v", v)]))
+        .unwrap();
+    let longs = t.intern_array(T::I64, Some(3));
+    let (_, big) = t
+        .register_record(R::c_struct(None, vec![M::field("a", longs)]))
+        .unwrap();
+    let sig = FuncSig {
+        ret_ty: big,
+        params: vec![T::I32; 5],
+        is_variadic: true,
+    };
+    let p = SysvAmd64Abi
+        .classify_call(&t, &sig, &[wrapper, T::I32, T::F32])
+        .unwrap();
+    assert_eq!(
+        p.arg_reg_indices,
+        [
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(0),
+            None,
+            Some(1)
+        ]
+    );
+    assert_eq!(p.sysv_eightbyte_reg_indices[5], [Some(0), Some(0)]);
+    assert_eq!(p.sysv_variadic_xmm_count, Some(2));
+    assert_eq!(p.stack_arg_offsets[6], Some(0));
+}
+
+#[test]
+fn typechecked_variadic_call_and_declaration_keep_distinct_promotions() {
+    let mut t = T::new(TargetLayoutConfig::aapcs64());
+    let mut a = CirArena::new();
+    let s = Span::DUMMY;
+    let sig = FuncSig {
+        ret_ty: T::VOID,
+        params: vec![T::F32],
+        is_variadic: true,
+    };
+    let (sid, func_ty) = t.intern_func(sig.clone());
+    let name = a.intern_str("v");
+    let decl = a.push_decl(CirDecl::Function {
+        name,
+        sig: sid,
+        func_ty,
+        params: vec![],
+        body: None,
+        exec_space: ExecSpace::Host,
+        linkage: Linkage::External,
+        span: s,
+    });
+    let callee = a.push_untyped_expr(CirExprKind::GlobalRef(decl), s);
+    let (record, rt) = t
+        .register_record(R::c_struct(None, vec![M::bitfield(Some("n"), T::U32, 5)]))
+        .unwrap();
+    let v = a.fresh_temp_var("bits", rt, s);
+    let base = a.push_untyped_expr(CirExprKind::VarRef(v), s);
+    let bf = a.push_untyped_expr(
+        CirExprKind::BitfieldAccess {
+            record,
+            base,
+            bitfield_idx: 0,
+            is_arrow: false,
+        },
+        s,
+    );
+    let f = a.f32_lit(1.5, s);
+    let half = a.push_expr(CirExpr {
+        kind: CirExprKind::FloatLit(0),
+        ty: T::F16,
+        span: s,
+        value_cat: ValueCat::PRValue,
+    });
+    let null = a.push_untyped_expr(CirExprKind::NullPtrLit, s);
+    let args = a.push_expr_slice(&[f, f, bf, half, null]);
+    let call = a.push_untyped_expr(CirExprKind::Call { callee, args }, s);
+    TypeChecker::new(&mut t, false).synth(&mut a, call).unwrap();
+    let CirExprKind::Call { args, .. } = a.expr(call).kind else {
+        panic!()
+    };
+    let actual: Vec<_> = a
+        .get_expr_slice(args)
+        .iter()
+        .map(|&id| a.expr(id).ty)
+        .collect();
+    assert_eq!(
+        actual,
+        [T::F32, T::F64, T::I32, T::F16, t.intern_ptr(T::VOID)]
+    );
+    let site = Aapcs64Abi.classify_call(&t, &sig, &actual[1..]).unwrap();
+    assert_eq!(
+        site.arg_reg_indices,
+        [Some(0), Some(1), Some(0), Some(2), Some(1)]
+    );
+    assert_eq!(site.args[3], DirectReg(Reg::FpScalar { bits: 16 }));
+    let va = Aapcs64Abi.register_va_list_type(&mut t);
+    let layout = t.record_layout(t.as_record_id(va).unwrap()).unwrap();
+    assert_eq!(
+        layout
+            .fields
+            .iter()
+            .map(|f| (f.name.as_deref().unwrap(), f.byte_offset))
+            .collect::<Vec<_>>(),
+        [
+            ("__stack", 0),
+            ("__gr_top", 8),
+            ("__vr_top", 16),
+            ("__gr_offs", 24),
+            ("__vr_offs", 28)
+        ]
+    );
+}

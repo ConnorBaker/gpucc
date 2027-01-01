@@ -1,0 +1,1084 @@
+//! Unboxed Flat-Arena `CIR` Dialect ([`CirArena`], [`ExprId`], [`StmtId`], [`DeclId`]).
+//!
+//! Inspired by **MLIR / ClangIR (`CIR`)**, **Carbon's `SemIR`**, and **Vollmer et al.'s `Gibbon`
+//! (*PLDI 2017*)**:
+//! - **Zero `Box<Expr>` / `Box<Stmt>` pointer chasing**: every [`CirExpr`] and [`CirStmt`] is a
+//!   fixed-size `Copy` value residing in contiguous `Vec` pools indexed by 32-bit newtype IDs.
+//! - Variable-arity argument lists, compound block statements, initializer lists, SIMD shuffle
+//!   masks, switch cases, catch clauses, and scope cleanups live in flat side-pools referenced via
+//!   `(start: u32, len: u32)` slice handles.
+//! - Preserves high-level structured control flow, explicit [`CastKind`] conversions, GNU
+//!   statement expressions (`({ ... })`), temporary bindings ([`CirExprKind::LetTmp`]), and unified
+//!   RAII / `__attribute__((cleanup))` / EH landing-pad scopes ([`CirStmtKind::Scope`]).
+
+use rustc_hash::FxHashMap;
+
+use crate::types::{AddrSpace, CirTypeId, CirTypeTable, FuncSigId, RecordId};
+
+/// Compact 12-byte source provenance ready for `gpucc_preproc::PreprocTokenStream`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Span {
+    pub file_id: u32,
+    pub line: u32,
+    pub col: u32,
+}
+
+impl Span {
+    pub const DUMMY: Self = Self {
+        file_id: 0,
+        line: 0,
+        col: 0,
+    };
+
+    #[inline]
+    pub const fn new(file_id: u32, line: u32, col: u32) -> Self {
+        Self { file_id, line, col }
+    }
+}
+
+/// Index into [`CirArena::exprs`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ExprId(pub u32);
+
+/// Index into [`CirArena::stmts`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StmtId(pub u32);
+
+/// Index into [`CirArena::decls`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DeclId(pub u32);
+
+/// Index into [`CirArena::vars`] (parameters, local variables, and `LetTmp` temporaries).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VarId(pub u32);
+
+/// Interned identifier/symbol string index into [`CirArena::strings`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StrId(pub u32);
+
+/// Interned byte-array literal index into [`CirArena::byte_literals`].
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BytesId(pub u32);
+
+/// Contiguous slice of [`ExprId`]s inside [`CirArena::expr_lists`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ExprSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ExprSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Alias for call & builtin argument slices inside [`CirArena::expr_lists`].
+pub type ArgSlice = ExprSlice;
+
+/// Contiguous slice of [`StmtId`]s inside [`CirArena::stmt_lists`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct StmtSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl StmtSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Contiguous slice of [`CleanupAction`]s inside [`CirArena::cleanups`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CleanupSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl CleanupSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.len == 0
+    }
+}
+
+/// Contiguous slice of [`SwitchCase`]s inside [`CirArena::switch_cases`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct SwitchCaseSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl SwitchCaseSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+}
+
+/// Contiguous slice of [`CatchClause`]s inside [`CirArena::catch_clauses`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CatchSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl CatchSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+}
+
+/// Contiguous slice of [`InitElem`]s inside [`CirArena::init_elems`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InitElemSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl InitElemSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+}
+
+/// Contiguous slice of `i32` lane indices inside [`CirArena::shuffle_masks`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ShuffleMaskSlice {
+    pub start: u32,
+    pub len: u32,
+}
+
+impl ShuffleMaskSlice {
+    pub const EMPTY: Self = Self { start: 0, len: 0 };
+}
+
+/// C11 / C++20 expression value category.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ValueCat {
+    #[default]
+    PRValue,
+    LValue,
+    XValue,
+}
+
+impl ValueCat {
+    #[inline]
+    pub const fn is_glvalue(self) -> bool {
+        matches!(self, Self::LValue | Self::XValue)
+    }
+}
+
+/// Explicit high-level `CIR` conversion kinds inserted by bidirectional checking or casts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CastKind {
+    IntegralExtend,
+    IntegralTrunc,
+    FloatExtend,
+    FloatTrunc,
+    IntToFloat,
+    FloatToInt,
+    BitCast,
+    PtrToInt,
+    IntToPtr,
+    /// Construct a null pointer or `nullptr_t` value, not an integer reinterpretation.
+    NullToPointer,
+    /// Semantic null member pointer (Itanium data: `-1`; function: null function
+    /// component, with an unspecified adjustment), not a bitcast of `nullptr`.
+    NullToMemberPointer,
+    ArrayToPtrDecay,
+    FuncToPtrDecay,
+    LValueToRValue,
+    VectorSplat,
+    DerivedToBase,
+    ToBool,
+    AddrSpaceCast,
+}
+
+/// Binary operators in `CIR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    LogicalAnd,
+    LogicalOr,
+    Comma,
+}
+
+impl BinOp {
+    #[inline]
+    pub const fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            Self::Eq | Self::Ne | Self::Lt | Self::Le | Self::Gt | Self::Ge
+        )
+    }
+
+    #[inline]
+    pub const fn is_bitwise_or_shift(self) -> bool {
+        matches!(
+            self,
+            Self::BitAnd | Self::BitOr | Self::BitXor | Self::Shl | Self::Shr
+        )
+    }
+}
+
+/// Unary operators in `CIR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UnaryOp {
+    Plus,
+    Neg,
+    BitNot,
+    LogicalNot,
+    AddrOf,
+    Deref,
+    PreInc,
+    PreDec,
+    PostInc,
+    PostDec,
+}
+
+impl UnaryOp {
+    #[inline]
+    pub const fn is_inc_dec(self) -> bool {
+        matches!(
+            self,
+            Self::PreInc | Self::PreDec | Self::PostInc | Self::PostDec
+        )
+    }
+}
+
+/// Simple and compound assignment operators in `CIR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
+}
+
+impl AssignOp {
+    /// Decompose a compound assignment `op=` into its underlying [`BinOp`] (`None` for plain `=`).
+    #[inline]
+    pub const fn compound_bin_op(self) -> Option<BinOp> {
+        match self {
+            Self::Assign => None,
+            Self::AddAssign => Some(BinOp::Add),
+            Self::SubAssign => Some(BinOp::Sub),
+            Self::MulAssign => Some(BinOp::Mul),
+            Self::DivAssign => Some(BinOp::Div),
+            Self::RemAssign => Some(BinOp::Rem),
+            Self::BitAndAssign => Some(BinOp::BitAnd),
+            Self::BitOrAssign => Some(BinOp::BitOr),
+            Self::BitXorAssign => Some(BinOp::BitXor),
+            Self::ShlAssign => Some(BinOp::Shl),
+            Self::ShrAssign => Some(BinOp::Shr),
+        }
+    }
+}
+
+/// Target-independent GCC / Clang / CUDA builtin identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BuiltinId {
+    Clz,
+    Clzll,
+    Ctz,
+    Ctzll,
+    Popcount,
+    Popcountll,
+    Ffs,
+    Bswap16,
+    Bswap32,
+    Bswap64,
+    Expect,
+    ConstantP,
+    Unreachable,
+    Trap,
+    Memcpy,
+    Memmove,
+    Memset,
+    Fabs,
+    Fabsf,
+    Sqrt,
+    Sqrtf,
+    Fma,
+    Fmaf,
+    Inf,
+    Inff,
+    Nan,
+    Nanf,
+    VaStart,
+    VaEnd,
+    VaCopy,
+    AtomicLoad,
+    AtomicStore,
+    AtomicExchange,
+    AtomicFetchAdd,
+    AtomicFetchSub,
+    AtomicCompareExchange,
+    CudaSyncThreads,
+    CudaSyncWarp,
+    CudaWarpShfl,
+    Custom(StrId),
+}
+
+impl BuiltinId {
+    /// True iff calling this builtin has no observable memory, control-flow, or synchronization side effects.
+    #[inline]
+    pub const fn is_pure(self) -> bool {
+        matches!(
+            self,
+            Self::Clz
+                | Self::Clzll
+                | Self::Ctz
+                | Self::Ctzll
+                | Self::Popcount
+                | Self::Popcountll
+                | Self::Ffs
+                | Self::Bswap16
+                | Self::Bswap32
+                | Self::Bswap64
+                | Self::Expect
+                | Self::ConstantP
+                | Self::Fabs
+                | Self::Fabsf
+                | Self::Sqrt
+                | Self::Sqrtf
+                | Self::Fma
+                | Self::Fmaf
+                | Self::Inf
+                | Self::Inff
+                | Self::Nan
+                | Self::Nanf
+        )
+    }
+}
+
+/// Optional C99/C++20 initializer-list designator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InitDesignator {
+    #[default]
+    Positional,
+    Field(u32),
+    Bitfield(u32),
+    ArrayIndex(u64),
+}
+
+/// Single element inside [`CirExprKind::InitList`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InitElem {
+    pub designator: InitDesignator,
+    pub value: ExprId,
+}
+
+/// Unboxed `Copy` high-level `CIR` expression payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CirExprKind {
+    /// Two's-complement bit-exact integer literal (interpreted via `CirExpr::ty`).
+    IntLit(u128),
+    /// IEEE / x87 bit-exact floating-point literal (`f32::to_bits() as u128`, `f64::to_bits() as u128`, `binary128`).
+    FloatLit(u128),
+    BoolLit(bool),
+    NullPtrLit,
+    StringLit(BytesId),
+    VarRef(VarId),
+    GlobalRef(DeclId),
+    Cast {
+        kind: CastKind,
+        src: ExprId,
+        target_ty: CirTypeId,
+    },
+    Binary {
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    /// C/C++ pointer subtraction in *elements*: signed byte difference divided
+    /// exactly by the nonzero `stride` (`sizeof(*lhs)`, or 1 for GNU void pointers).
+    PtrDiff {
+        lhs: ExprId,
+        rhs: ExprId,
+        stride: u64,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: ExprId,
+    },
+    Assign {
+        op: AssignOp,
+        lhs: ExprId,
+        rhs: ExprId,
+    },
+    Call {
+        callee: ExprId,
+        args: ArgSlice,
+    },
+    MemberAccess {
+        base: ExprId,
+        record: RecordId,
+        field_idx: u32,
+        is_arrow: bool,
+    },
+    BitfieldAccess {
+        base: ExprId,
+        record: RecordId,
+        bitfield_idx: u32,
+        is_arrow: bool,
+    },
+    Subscript {
+        base: ExprId,
+        index: ExprId,
+    },
+    VectorSubscript {
+        vec_expr: ExprId,
+        lane_index: ExprId,
+    },
+    /// Functional vector lane replacement returning a new vector with `lane_index` set to `value`.
+    VectorInsertLane {
+        vec_expr: ExprId,
+        lane_index: ExprId,
+        value: ExprId,
+    },
+    VectorShuffle {
+        lhs: ExprId,
+        rhs: ExprId,
+        mask: ShuffleMaskSlice,
+    },
+    Select {
+        cond: ExprId,
+        then_expr: ExprId,
+        else_expr: ExprId,
+    },
+    InitList {
+        elems: InitElemSlice,
+    },
+    CompoundLiteral {
+        ty: CirTypeId,
+        init: ExprId,
+    },
+    /// GNU statement expression `({ body; result; })`.
+    StmtExpr {
+        body: StmtId,
+        result: Option<ExprId>,
+    },
+    /// Scoped temporary binding (`let tmp_var = init in body`) used by Nanopass desugarings to
+    /// evaluate side-effectful lvalue addresses/indices once.
+    LetTmp {
+        tmp_var: VarId,
+        init: ExprId,
+        body: ExprId,
+    },
+    SizeOfType(CirTypeId),
+    SizeOfExpr(ExprId),
+    AlignOfType(CirTypeId),
+    AlignOfExpr(ExprId),
+    OffsetOf {
+        record: RecordId,
+        field_idx: u32,
+    },
+    VaArg {
+        list: ExprId,
+        arg_ty: CirTypeId,
+    },
+    Builtin(BuiltinId, ArgSlice),
+}
+
+/// Fixed-size `Copy` expression node stored in [`CirArena::exprs`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CirExpr {
+    pub kind: CirExprKind,
+    pub ty: CirTypeId,
+    pub value_cat: ValueCat,
+    pub span: Span,
+}
+
+/// Scope-exit cleanup descriptor unifying C++ RAII destructors, GNU `__attribute__((cleanup))`,
+/// and exception unwind landing pads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CleanupAction {
+    /// C++ RAII destructor (`dtor(&var)`), invoked on normal scope exit and exceptional unwind.
+    RaiiDtor {
+        var: VarId,
+        dtor: DeclId,
+    },
+    /// GNU C `__attribute__((cleanup(cleanup_fn)))` (`cleanup_fn(&var)`), invoked on scope exit.
+    AttrCleanup {
+        var: VarId,
+        cleanup_fn: DeclId,
+    },
+    /// Exception-only unwind landing-pad handler statement.
+    UnwindLandingPad {
+        handler: StmtId,
+    },
+}
+
+/// One `case V:` (`Some(V)`) or `default:` (`None`) arm inside [`CirStmtKind::Switch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SwitchCase {
+    pub value: Option<i128>,
+    pub body: StmtSlice,
+}
+
+/// One `catch (T var) { ... }` (`Some(ty)`) or `catch (...) { ... }` (`None`) arm inside [`CirStmtKind::TryCatch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CatchClause {
+    pub catch_ty: Option<CirTypeId>,
+    pub catch_var: Option<VarId>,
+    pub body: StmtId,
+}
+
+/// Unboxed `Copy` structured control-flow & cleanup statement payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CirStmtKind {
+    /// Unified lexical block + LIFO cleanup / RAII / EH landing-pad scope (`cir.scope`).
+    Scope {
+        body: StmtSlice,
+        cleanups: CleanupSlice,
+    },
+    VarDecl {
+        var: VarId,
+        init: Option<ExprId>,
+    },
+    Expr(ExprId),
+    If {
+        cond: ExprId,
+        then_branch: StmtId,
+        else_branch: Option<StmtId>,
+    },
+    While {
+        cond: ExprId,
+        body: StmtId,
+        is_do_while: bool,
+    },
+    For {
+        init: Option<StmtId>,
+        cond: Option<ExprId>,
+        step: Option<ExprId>,
+        body: StmtId,
+    },
+    Switch {
+        cond: ExprId,
+        cases: SwitchCaseSlice,
+    },
+    Return(Option<ExprId>),
+    Break,
+    Continue,
+    TryCatch {
+        try_body: StmtId,
+        catches: CatchSlice,
+    },
+    Throw(Option<ExprId>),
+}
+
+/// Fixed-size `Copy` statement node stored in [`CirArena::stmts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CirStmt {
+    pub kind: CirStmtKind,
+    pub span: Span,
+}
+
+/// CUDA / host execution space annotation on declarations.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExecSpace {
+    #[default]
+    Host,
+    Device,
+    HostDevice,
+    GlobalKernel,
+}
+
+/// Symbol linkage kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Linkage {
+    #[default]
+    External,
+    Internal,
+    WeakODR,
+    LinkOnceODR,
+    Common,
+}
+
+/// Local variable, function parameter, or compiler-synthesized `LetTmp` temporary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CirVar {
+    pub name: StrId,
+    pub ty: CirTypeId,
+    pub addr_space: AddrSpace,
+    pub is_param: bool,
+    pub is_temporary: bool,
+    pub align_override: Option<u32>,
+    pub span: Span,
+}
+
+/// Top-level module declaration (function or global/device/constant variable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CirDecl {
+    Function {
+        name: StrId,
+        sig: FuncSigId,
+        func_ty: CirTypeId,
+        params: Vec<VarId>,
+        body: Option<StmtId>,
+        exec_space: ExecSpace,
+        linkage: Linkage,
+        span: Span,
+    },
+    GlobalVar {
+        name: StrId,
+        ty: CirTypeId,
+        addr_space: AddrSpace,
+        init: Option<ExprId>,
+        is_const: bool,
+        linkage: Linkage,
+        align_override: Option<u32>,
+        span: Span,
+    },
+}
+
+/// Flat unboxed `CIR` arena storing all expressions, statements, declarations, variables,
+/// side-slices, and interned strings/bytes in contiguous `Vec` buffers.
+#[derive(Clone, Debug, Default)]
+pub struct CirArena {
+    pub exprs: Vec<CirExpr>,
+    pub stmts: Vec<CirStmt>,
+    pub decls: Vec<CirDecl>,
+    pub vars: Vec<CirVar>,
+    pub expr_lists: Vec<ExprId>,
+    pub stmt_lists: Vec<StmtId>,
+    pub cleanups: Vec<CleanupAction>,
+    pub switch_cases: Vec<SwitchCase>,
+    pub catch_clauses: Vec<CatchClause>,
+    pub init_elems: Vec<InitElem>,
+    pub shuffle_masks: Vec<i32>,
+    strings: Vec<String>,
+    string_map: FxHashMap<String, StrId>,
+    byte_literals: Vec<Vec<u8>>,
+    pub(crate) next_tmp_id: u32,
+}
+
+impl CirArena {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Intern an identifier / symbol name into an `O(1)` `Copy` [`StrId`].
+    pub fn intern_str(&mut self, s: &str) -> StrId {
+        if let Some(&id) = self.string_map.get(s) {
+            return id;
+        }
+        let id = StrId(self.strings.len() as u32);
+        let owned = s.to_owned();
+        self.strings.push(owned.clone());
+        self.string_map.insert(owned, id);
+        id
+    }
+
+    #[inline]
+    pub fn get_str(&self, id: StrId) -> &str {
+        &self.strings[id.0 as usize]
+    }
+
+    pub fn push_bytes(&mut self, bytes: Vec<u8>) -> BytesId {
+        let id = BytesId(self.byte_literals.len() as u32);
+        self.byte_literals.push(bytes);
+        id
+    }
+
+    #[inline]
+    pub fn get_bytes(&self, id: BytesId) -> &[u8] {
+        &self.byte_literals[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn push_expr(&mut self, expr: CirExpr) -> ExprId {
+        let id = ExprId(self.exprs.len() as u32);
+        self.exprs.push(expr);
+        id
+    }
+
+    #[inline]
+    pub fn push_untyped_expr(&mut self, kind: CirExprKind, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind,
+            ty: CirTypeId::UNKNOWN,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn int_lit(&mut self, val: i128, ty: CirTypeId, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind: CirExprKind::IntLit(val as u128),
+            ty,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn uint_lit(&mut self, val: u128, ty: CirTypeId, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind: CirExprKind::IntLit(val),
+            ty,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn f32_lit(&mut self, val: f32, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind: CirExprKind::FloatLit(u128::from(val.to_bits())),
+            ty: CirTypeTable::F32,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn f64_lit(&mut self, val: f64, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind: CirExprKind::FloatLit(u128::from(val.to_bits())),
+            ty: CirTypeTable::F64,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn bool_lit(&mut self, val: bool, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind: CirExprKind::BoolLit(val),
+            ty: CirTypeTable::BOOL,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn expr(&self, id: ExprId) -> CirExpr {
+        self.exprs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn expr_mut(&mut self, id: ExprId) -> &mut CirExpr {
+        &mut self.exprs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn push_stmt(&mut self, kind: CirStmtKind, span: Span) -> StmtId {
+        let id = StmtId(self.stmts.len() as u32);
+        self.stmts.push(CirStmt { kind, span });
+        id
+    }
+
+    #[inline]
+    pub fn stmt(&self, id: StmtId) -> CirStmt {
+        self.stmts[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn stmt_mut(&mut self, id: StmtId) -> &mut CirStmt {
+        &mut self.stmts[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn push_var(&mut self, var: CirVar) -> VarId {
+        let id = VarId(self.vars.len() as u32);
+        self.vars.push(var);
+        id
+    }
+
+    /// Allocate a fresh compiler-synthesized temporary [`VarId`] (e.g. for `LetTmp` bindings).
+    pub fn fresh_temp_var(&mut self, prefix: &str, ty: CirTypeId, span: Span) -> VarId {
+        let n = self.next_tmp_id;
+        self.next_tmp_id += 1;
+        let name = self.intern_str(&format!("__cir_tmp_{prefix}_{n}"));
+        self.push_var(CirVar {
+            name,
+            ty,
+            addr_space: AddrSpace::Default,
+            is_param: false,
+            is_temporary: true,
+            align_override: None,
+            span,
+        })
+    }
+
+    #[inline]
+    pub fn var(&self, id: VarId) -> CirVar {
+        self.vars[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn push_decl(&mut self, decl: CirDecl) -> DeclId {
+        let id = DeclId(self.decls.len() as u32);
+        self.decls.push(decl);
+        id
+    }
+
+    #[inline]
+    pub fn decl(&self, id: DeclId) -> &CirDecl {
+        &self.decls[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn decl_mut(&mut self, id: DeclId) -> &mut CirDecl {
+        &mut self.decls[id.0 as usize]
+    }
+
+    pub fn push_expr_slice(&mut self, items: &[ExprId]) -> ExprSlice {
+        if items.is_empty() {
+            return ExprSlice::EMPTY;
+        }
+        let start = self.expr_lists.len() as u32;
+        self.expr_lists.extend_from_slice(items);
+        ExprSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_expr_slice(&self, slice: ExprSlice) -> &[ExprId] {
+        let s = slice.start as usize;
+        &self.expr_lists[s..s + slice.len as usize]
+    }
+
+    pub fn push_stmt_slice(&mut self, items: &[StmtId]) -> StmtSlice {
+        if items.is_empty() {
+            return StmtSlice::EMPTY;
+        }
+        let start = self.stmt_lists.len() as u32;
+        self.stmt_lists.extend_from_slice(items);
+        StmtSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_stmt_slice(&self, slice: StmtSlice) -> &[StmtId] {
+        let s = slice.start as usize;
+        &self.stmt_lists[s..s + slice.len as usize]
+    }
+
+    pub fn push_cleanup_slice(&mut self, items: &[CleanupAction]) -> CleanupSlice {
+        if items.is_empty() {
+            return CleanupSlice::EMPTY;
+        }
+        let start = self.cleanups.len() as u32;
+        self.cleanups.extend_from_slice(items);
+        CleanupSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_cleanup_slice(&self, slice: CleanupSlice) -> &[CleanupAction] {
+        let s = slice.start as usize;
+        &self.cleanups[s..s + slice.len as usize]
+    }
+
+    pub fn push_switch_cases(&mut self, items: &[SwitchCase]) -> SwitchCaseSlice {
+        if items.is_empty() {
+            return SwitchCaseSlice::EMPTY;
+        }
+        let start = self.switch_cases.len() as u32;
+        self.switch_cases.extend_from_slice(items);
+        SwitchCaseSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_switch_cases(&self, slice: SwitchCaseSlice) -> &[SwitchCase] {
+        let s = slice.start as usize;
+        &self.switch_cases[s..s + slice.len as usize]
+    }
+
+    pub fn push_catch_clauses(&mut self, items: &[CatchClause]) -> CatchSlice {
+        if items.is_empty() {
+            return CatchSlice::EMPTY;
+        }
+        let start = self.catch_clauses.len() as u32;
+        self.catch_clauses.extend_from_slice(items);
+        CatchSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_catch_clauses(&self, slice: CatchSlice) -> &[CatchClause] {
+        let s = slice.start as usize;
+        &self.catch_clauses[s..s + slice.len as usize]
+    }
+
+    pub fn push_init_elems(&mut self, items: &[InitElem]) -> InitElemSlice {
+        if items.is_empty() {
+            return InitElemSlice::EMPTY;
+        }
+        let start = self.init_elems.len() as u32;
+        self.init_elems.extend_from_slice(items);
+        InitElemSlice {
+            start,
+            len: items.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_init_elems(&self, slice: InitElemSlice) -> &[InitElem] {
+        let s = slice.start as usize;
+        &self.init_elems[s..s + slice.len as usize]
+    }
+
+    pub fn push_shuffle_mask(&mut self, mask: &[i32]) -> ShuffleMaskSlice {
+        if mask.is_empty() {
+            return ShuffleMaskSlice::EMPTY;
+        }
+        let start = self.shuffle_masks.len() as u32;
+        self.shuffle_masks.extend_from_slice(mask);
+        ShuffleMaskSlice {
+            start,
+            len: mask.len() as u32,
+        }
+    }
+
+    #[inline]
+    pub fn get_shuffle_mask(&self, slice: ShuffleMaskSlice) -> &[i32] {
+        let s = slice.start as usize;
+        &self.shuffle_masks[s..s + slice.len as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unboxed_copy_nodes_and_scope_cleanups() {
+        // Compile-time proof that `CirExpr` and `CirStmt` are 100% unboxed `Copy` values!
+        fn assert_copy<T: Copy>() {}
+        assert_copy::<CirExpr>();
+        assert_copy::<CirStmt>();
+
+        let mut types = CirTypeTable::default();
+        let mut arena = CirArena::new();
+        let span = Span::new(1, 42, 8);
+
+        let i32_ptr = types.intern_ptr(CirTypeTable::I32);
+        let dtor_sig = types.intern_func_sig(crate::types::FuncSig {
+            ret_ty: CirTypeTable::VOID,
+            params: vec![i32_ptr],
+            is_variadic: false,
+        });
+        let dtor_fn_ty = types.intern(crate::types::CirType::Func(dtor_sig));
+        let dtor_name = arena.intern_str("_ZN5GuardD1Ev");
+        let dtor_decl = arena.push_decl(CirDecl::Function {
+            name: dtor_name,
+            sig: dtor_sig,
+            func_ty: dtor_fn_ty,
+            params: vec![],
+            body: None,
+            exec_space: ExecSpace::Host,
+            linkage: Linkage::External,
+            span,
+        });
+
+        let g_name = arena.intern_str("g");
+        let g_var = arena.push_var(CirVar {
+            name: g_name,
+            ty: CirTypeTable::I32,
+            addr_space: AddrSpace::Default,
+            is_param: false,
+            is_temporary: false,
+            align_override: None,
+            span,
+        });
+
+        let init_v = arena.int_lit(7, CirTypeTable::I32, span);
+        let decl_stmt = arena.push_stmt(
+            CirStmtKind::VarDecl {
+                var: g_var,
+                init: Some(init_v),
+            },
+            span,
+        );
+        let ret_ref = arena.push_expr(CirExpr {
+            kind: CirExprKind::VarRef(g_var),
+            ty: CirTypeTable::I32,
+            value_cat: ValueCat::LValue,
+            span,
+        });
+        let ret_rval = arena.push_expr(CirExpr {
+            kind: CirExprKind::Cast {
+                kind: CastKind::LValueToRValue,
+                src: ret_ref,
+                target_ty: CirTypeTable::I32,
+            },
+            ty: CirTypeTable::I32,
+            value_cat: ValueCat::PRValue,
+            span,
+        });
+        let ret_stmt = arena.push_stmt(CirStmtKind::Return(Some(ret_rval)), span);
+
+        let body_slice = arena.push_stmt_slice(&[decl_stmt, ret_stmt]);
+        let cleanup_slice =
+            arena.push_cleanup_slice(&[CleanupAction::RaiiDtor { var: g_var, dtor: dtor_decl }]);
+        let scope_stmt = arena.push_stmt(
+            CirStmtKind::Scope {
+                body: body_slice,
+                cleanups: cleanup_slice,
+            },
+            span,
+        );
+
+        let loaded = arena.stmt(scope_stmt);
+        match loaded.kind {
+            CirStmtKind::Scope { body, cleanups } => {
+                assert_eq!(arena.get_stmt_slice(body).len(), 2);
+                assert_eq!(
+                    arena.get_cleanup_slice(cleanups),
+                    &[CleanupAction::RaiiDtor {
+                        var: g_var,
+                        dtor: dtor_decl
+                    }]
+                );
+            }
+            _ => panic!("expected Scope"),
+        }
+    }
+}

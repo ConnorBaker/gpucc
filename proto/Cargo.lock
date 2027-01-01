@@ -211,6 +211,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpucc-cir"
+version = "0.1.0"
+dependencies = [
+ "gpucc-algebra",
+ "rustc-hash",
+]
+
+[[package]]
 name = "gpucc-codegen"
 version = "0.1.0"
 dependencies = [
