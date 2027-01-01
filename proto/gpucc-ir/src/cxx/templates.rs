@@ -82,6 +82,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             // Register `Enum::Enumerator` for both `enum` and `enum class`.
             self.const_env
                 .insert_const(format!("{canonical_key}::{ename}"), cv.clone());
+            self.const_decl_tys
+                .insert(format!("{canonical_key}::{ename}"), CxxType::Enum(eid));
 
             // For unscoped `enum`, also inject `Enumerator` into enclosing class or namespace!
             if !enum_ast.is_scoped {
@@ -93,8 +95,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         .static_consts
                         .insert(ename.clone(), (CxxType::Enum(eid), cv));
                 } else {
-                    self.const_env
-                        .insert_const(join_ns_name(&enum_ast.ns_path, ename), cv);
+                    let fq = join_ns_name(&enum_ast.ns_path, ename);
+                    self.const_decl_tys.insert(fq.clone(), CxxType::Enum(eid));
+                    self.const_env.insert_const(fq, cv);
                 }
             }
         }
@@ -530,6 +533,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     self.find_out_of_line_method_def(&cls_ast.ns_path, &cls_ast.name, &m_ast)
                 {
                     m_ast.body = ool_body_and_inits.0;
+                    // Defined outside the class: inline only if either declaration says so.
+                    m_ast.in_class = false;
+                    m_ast.is_inline |= ool_body_and_inits.2;
                     if let Some(inits) = ool_body_and_inits.1 {
                         m_ast.special = FuncSpecialKind::Constructor { inits };
                     }
@@ -807,6 +813,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 is_const_method: false,
                 ref_qual: crate::itanium_mangle::FnRefQual::None,
                 is_c_variadic: false,
+                is_inline: true,
+                in_class: false,
                 is_explicit: false,
                 is_virtual: base_has_virt_dtor,
                 is_pure_virtual: false,
@@ -1541,7 +1549,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         cls_ns: &[String],
         cls_name: &str,
         decl: &CxxFuncAst,
-    ) -> Option<(Option<Vec<CxxStmt>>, Option<Vec<MemberInit>>)> {
+    ) -> Option<(Option<Vec<CxxStmt>>, Option<Vec<MemberInit>>, bool)> {
         let mut arity_match: Option<&CxxFuncAst> = None;
         for f in &self.func_asts {
             if f.body.is_none() {
@@ -1597,7 +1605,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             FuncSpecialKind::Constructor { inits } => Some(inits.clone()),
             _ => None,
         };
-        Some((f.body.clone(), inits))
+        Some((f.body.clone(), inits, f.is_inline))
     }
 
     pub(super) fn bind_single_tparam(

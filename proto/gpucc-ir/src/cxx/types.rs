@@ -738,6 +738,12 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) global_class_consts: HashMap<String, (CxxType, CxxExpr)>,
     /// Return type of the constexpr function body currently being bridged (`return {};`).
     pub(super) constexpr_ret_ty: Option<CxxType>,
+    /// Declared type of `const_env` constants whose type is not implied by their value
+    /// (enumerators keep their enumeration type for overload resolution).
+    pub(super) const_decl_tys: HashMap<String, CxxType>,
+    /// Classes with no linkage (lambda closure types): anything instantiated over them is
+    /// TU-local, because another TU can hold a different type under the same internal name.
+    pub(super) tu_local_classes: HashSet<ClassId>,
 
     // Concrete monomorphized entities
     pub(super) classes: Vec<ConcreteClass>,
@@ -791,6 +797,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             using_funcs: HashMap::new(),
             global_class_consts: HashMap::new(),
             constexpr_ret_ty: None,
+            const_decl_tys: HashMap::new(),
+            tu_local_classes: HashSet::new(),
             classes: Vec::new(),
             class_cache: HashMap::new(),
             enums: Vec::new(),
@@ -974,6 +982,42 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     }
 
     /// True when `base_cid == derived_cid` or `base_cid` is an ancestor base of `derived_cid`.
+    /// `true` when `cid` is a closure type or a template instance over TU-local arguments.
+    pub(super) fn class_is_tu_local(&self, cid: ClassId) -> bool {
+        self.tu_local_classes.contains(&cid)
+            || self.classes[cid.0 as usize]
+                .targs
+                .as_deref()
+                .is_some_and(|ta| self.targs_are_tu_local(ta))
+    }
+
+    pub(super) fn targs_are_tu_local(&self, targs: &[ConcreteTemplateArg]) -> bool {
+        targs.iter().any(|a| match a {
+            ConcreteTemplateArg::Type(t) => self.type_is_tu_local(t),
+            ConcreteTemplateArg::Int { .. } => false,
+        })
+    }
+
+    pub(super) fn type_is_tu_local(&self, ty: &CxxType) -> bool {
+        match ty {
+            CxxType::Builtin(_) | CxxType::Enum(_) => false,
+            CxxType::Class(cid) => self.class_is_tu_local(*cid),
+            CxxType::Const(i)
+            | CxxType::Volatile(i)
+            | CxxType::Ptr(i)
+            | CxxType::LValueRef(i)
+            | CxxType::RValueRef(i)
+            | CxxType::Array(i, _) => self.type_is_tu_local(i),
+            CxxType::Function(f) => {
+                self.type_is_tu_local(&f.ret) || f.params.iter().any(|p| self.type_is_tu_local(p))
+            }
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => self.type_is_tu_local(class_ty) || self.type_is_tu_local(member_ty),
+        }
+    }
+
     pub(super) fn is_same_or_base_of(&self, base_cid: ClassId, derived_cid: ClassId) -> bool {
         let mut cur = Some(derived_cid);
         while let Some(c) = cur {

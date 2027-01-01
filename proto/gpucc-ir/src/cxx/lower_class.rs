@@ -1224,6 +1224,11 @@ fn collect_uniform_return_ident(
                     return false;
                 }
             }
+            CxxStmt::Switch { body, .. } => {
+                if !collect_uniform_return_ident(body, ident, saw_return) {
+                    return false;
+                }
+            }
             _ => {}
         }
     }
@@ -1249,6 +1254,7 @@ fn stmt_declares_var_named(stmt: &CxxStmt, target: &str) -> bool {
         CxxStmt::While { body, .. } | CxxStmt::DoWhile { body, .. } => {
             stmt_declares_var_named(body, target)
         }
+        CxxStmt::Switch { body, .. } => body.iter().any(|s| stmt_declares_var_named(s, target)),
         CxxStmt::For { init, body, .. } => {
             init.as_ref()
                 .is_some_and(|i| stmt_declares_var_named(i, target))
@@ -1275,6 +1281,7 @@ fn stmt_contains_return(stmt: &CxxStmt) -> bool {
         CxxStmt::While { body, .. }
         | CxxStmt::DoWhile { body, .. }
         | CxxStmt::For { body, .. } => stmt_contains_return(body),
+        CxxStmt::Switch { body, .. } => body.iter().any(stmt_contains_return),
         _ => false,
     }
 }

@@ -93,6 +93,8 @@ pub(super) struct RaiiEntry {
 #[derive(Clone)]
 pub(super) struct LoopCtx {
     pub(super) body_scope: HirScopeId,
+    /// `switch` body: a `break` target, transparent to `continue`.
+    pub(super) is_switch: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -978,14 +980,117 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         )
     }
 
+    /// `switch`: the condition (after integral promotion) is evaluated once into a temporary,
+    /// its own temporaries are destroyed, and each `case` constant is converted to the promoted
+    /// condition type before the HIR dispatch table is built.
+    pub(super) fn lower_switch_stmt(
+        &mut self,
+        cond: &CxxExpr,
+        body: &[CxxStmt],
+        cases: &[(CxxExpr, u32)],
+        default_idx: Option<u32>,
+        scope: HirScopeId,
+    ) -> Result<Vec<HirStmtId>, String> {
+        let mut out = Vec::new();
+        let cond_scope = self.push_scope(Some(scope));
+        let cond_val = self.lower_expr(cond, cond_scope, &mut out)?;
+        let cond_cxx = cond_val.cxx_ty.non_ref().unqualified().clone();
+        let Some(ik) =
+            cond_cxx.const_int_kind_for_target(&self.compiler.enums, self.compiler.is_aarch64)
+        else {
+            return Err("`switch` condition must have integral or enumeration type".to_string());
+        };
+        let (prom_ty, prom_kind) = match ik {
+            ConstIntKind::U32 => (CxxType::Builtin(BuiltinType::UInt), ConstIntKind::U32),
+            ConstIntKind::I64 => (CxxType::Builtin(BuiltinType::Long), ConstIntKind::I64),
+            ConstIntKind::U64 => (CxxType::Builtin(BuiltinType::ULong), ConstIntKind::U64),
+            _ => (CxxType::i32_ty(), ConstIntKind::I32),
+        };
+        let cond_op = self.coerce_cxx_scalar(&cond_val, &prom_ty);
+        let cond_hir = self.ops[cond_op.0 as usize].ty;
+        let cname = self.fresh_tmp_name("switch_cond");
+        let csym = self.declare_raw_sym(cname, cond_hir, scope, false);
+        out.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: csym,
+                init: Some(cond_op),
+            },
+            scope,
+        ));
+        self.emit_scope_exit_raii(cond_scope, &mut out);
+        let disc = self.push_op(HirOpKind::Var(csym), cond_hir);
+
+        let locals = self.collect_constexpr_locals(scope);
+        let mut label_vals: Vec<(i64, u32)> = Vec::with_capacity(cases.len());
+        for (ce, at) in cases {
+            let v = self
+                .compiler
+                .eval_cxx_constexpr(ce, &self.ns_path, self.enclosing_class, &self.subst_env, &locals)
+                .map_err(|e| format!("`case` label is not a constant expression: {e}"))?
+                .cast_to_int(prom_kind)?
+                .as_i64()?;
+            if label_vals.iter().any(|&(prev, _)| prev == v) {
+                return Err(format!("duplicate `case {v}:` label in `switch`"));
+            }
+            label_vals.push((v, *at));
+        }
+
+        let sw_scope = self.push_scope(Some(scope));
+        self.loop_stack.push(LoopCtx {
+            body_scope: sw_scope,
+            is_switch: true,
+        });
+        let mut body_ids: Vec<HirStmtId> = Vec::new();
+        // HIR statement offset at which AST statement `i` of the body starts.
+        let mut starts: Vec<u32> = Vec::with_capacity(body.len() + 1);
+        let mut res = Ok(());
+        for st in body {
+            starts.push(body_ids.len() as u32);
+            match self.lower_stmt(st, sw_scope) {
+                Ok(ids) => body_ids.extend(ids),
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        self.loop_stack.pop();
+        res?;
+        starts.push(body_ids.len() as u32);
+        self.emit_scope_exit_raii(sw_scope, &mut body_ids);
+
+        let hir_cases: Vec<(i64, u32)> = label_vals
+            .iter()
+            .map(|&(v, at)| (v, starts[at as usize]))
+            .collect();
+        let default_offset = default_idx.map(|at| starts[at as usize]);
+        let body_slice = self.pack_slice(&body_ids);
+        out.push(self.push_stmt(
+            HirStmt::Switch {
+                cond: disc,
+                body_slice,
+                cases: hir_cases,
+                default_offset,
+            },
+            scope,
+        ));
+        Ok(out)
+    }
+
     pub(super) fn lower_loop_jump(
         &mut self,
         is_break: bool,
         scope: HirScopeId,
     ) -> Result<Vec<HirStmtId>, String> {
         let what = if is_break { "break" } else { "continue" };
-        let Some(ctx) = self.loop_stack.last().cloned() else {
-            return Err(format!("`{what}` statement is not inside a loop"));
+        let Some(ctx) = self
+            .loop_stack
+            .iter()
+            .rev()
+            .find(|c| is_break || !c.is_switch)
+            .cloned()
+        else {
+            return Err(format!("`{what}` statement is not inside a loop or `switch`"));
         };
         let mut out = Vec::new();
         let mut s = scope;
@@ -1318,7 +1423,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     !cond_pre.is_empty() || !self.scope_raii[cond_scope.0 as usize].is_empty();
 
                 let body_scope = self.push_scope(Some(scope));
-                self.loop_stack.push(LoopCtx { body_scope });
+                self.loop_stack.push(LoopCtx {
+                    body_scope,
+                    is_switch: false,
+                });
                 let body_res = self.lower_Single_or_block_in_scope(body, body_scope);
                 self.loop_stack.pop();
                 let mut body_ids = body_res?;
@@ -1368,9 +1476,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     scope,
                 )])
             }
+            CxxStmt::Switch {
+                cond,
+                body,
+                cases,
+                default_idx,
+            } => self.lower_switch_stmt(cond, body, cases, *default_idx, scope),
             CxxStmt::DoWhile { body, cond } => {
                 let body_scope = self.push_scope(Some(scope));
-                self.loop_stack.push(LoopCtx { body_scope });
+                self.loop_stack.push(LoopCtx {
+                    body_scope,
+                    is_switch: false,
+                });
                 let body_res = self.lower_Single_or_block_in_scope(body, body_scope);
                 self.loop_stack.pop();
                 let mut body_ids = body_res?;
@@ -1446,7 +1563,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     !cond_pre.is_empty() || !self.scope_raii[cond_scope.0 as usize].is_empty();
 
                 let body_scope = self.push_scope(Some(for_scope));
-                self.loop_stack.push(LoopCtx { body_scope });
+                self.loop_stack.push(LoopCtx {
+                    body_scope,
+                    is_switch: false,
+                });
                 let body_res = self.lower_Single_or_block_in_scope(body, body_scope);
                 self.loop_stack.pop();
                 let mut body_ids = body_res?;

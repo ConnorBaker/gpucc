@@ -184,6 +184,57 @@ impl CxxParser {
             });
         }
 
+        if cur.is_word("switch") && cur.next_kind() == Some(TokKind::LParen) {
+            cur.advance();
+            let cond = self.parse_paren_cond(cur, local_tps)?;
+            if cur.peek_kind() != Some(TokKind::LBrace) {
+                return Err("`switch` body must be a `{ ... }` block".to_string());
+            }
+            let lb = cur.pos;
+            let rb = cur.dyck.match_idx[lb] as usize;
+            let mut bcur = cur.sub_cursor(lb + 1, rb);
+            let mut body_tps = local_tps.clone();
+            let mut body = Vec::new();
+            let mut cases = Vec::new();
+            let mut default_idx = None;
+            while !bcur.is_eof() {
+                bcur.skip_attributes();
+                if bcur.is_eof() {
+                    break;
+                }
+                if bcur.eat_kind(TokKind::Semi) {
+                    continue;
+                }
+                if bcur.eat_word("case") {
+                    let k = self.parse_expr_prec(&mut bcur, &body_tps, 2, false)?;
+                    if bcur.is_ellipsis() {
+                        return Err("GNU `case lo ... hi:` ranges are not supported".to_string());
+                    }
+                    bcur.expect_kind(TokKind::Colon)?;
+                    cases.push((k, body.len() as u32));
+                    continue;
+                }
+                if bcur.is_word("default") && bcur.next_kind() == Some(TokKind::Colon)
+                {
+                    bcur.advance();
+                    bcur.advance();
+                    if default_idx.is_some() {
+                        return Err("multiple `default:` labels in one `switch`".to_string());
+                    }
+                    default_idx = Some(body.len() as u32);
+                    continue;
+                }
+                body.push(self.parse_stmt(&mut bcur, &mut body_tps)?);
+            }
+            cur.pos = rb + 1;
+            return Ok(CxxStmt::Switch {
+                cond,
+                body,
+                cases,
+                default_idx,
+            });
+        }
+
         if cur.eat_kind(TokKind::KwWhile) {
             let cond = self.parse_paren_cond(cur, local_tps)?;
             let mut body_tps = local_tps.clone();
@@ -738,6 +789,8 @@ impl CxxParser {
                                 is_const_method: false,
                                 ref_qual: crate::itanium_mangle::FnRefQual::None,
                                 is_c_variadic: false,
+                                is_inline: false,
+                                in_class: false,
                                 is_explicit: false,
                                 is_virtual: false,
                                 is_pure_virtual: false,

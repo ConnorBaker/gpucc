@@ -679,7 +679,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             for pfx in self.compiler.search_namespaces(&self.ns_path) {
                 let cand = join_ns_name(&pfx, single);
                 if let Some(cv) = self.compiler.const_env.get_const(&cand).cloned() {
-                    return Ok(self.const_val_to_lowered(&cv));
+                    return Ok(self.named_const_to_lowered(&cand, &cv));
                 }
             }
 
@@ -791,13 +791,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
         if qn.global_root {
             if let Some(cv) = self.compiler.const_env.get_const(&rel).cloned() {
-                return Ok(self.const_val_to_lowered(&cv));
+                return Ok(self.named_const_to_lowered(&rel, &cv));
             }
         } else {
             for pfx in self.compiler.search_namespaces(&self.ns_path) {
                 let cand = join_ns_name(&pfx, &rel);
                 if let Some(cv) = self.compiler.const_env.get_const(&cand).cloned() {
-                    return Ok(self.const_val_to_lowered(&cv));
+                    return Ok(self.named_const_to_lowered(&cand, &cv));
                 }
             }
         }
@@ -812,6 +812,26 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         Err(format!("undefined C++ identifier `{rel}`"))
+    }
+
+    /// A named constant from `const_env`, typed with its declared type when one is recorded
+    /// (an enumerator is a prvalue of its enumeration, not of the underlying integer type).
+    fn named_const_to_lowered(&mut self, key: &str, cv: &ConstVal) -> LoweredVal {
+        let Some(decl_ty) = self.compiler.const_decl_tys.get(key).cloned() else {
+            return self.const_val_to_lowered(cv);
+        };
+        let hty = decl_ty.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        let op = self.const_val_to_hir_op(cv, hty);
+        LoweredVal {
+            op,
+            cxx_ty: decl_ty,
+            is_lval: false,
+            lval: None,
+        }
     }
 
     fn lookup_global_class_const(&self, qn: &CxxQualName) -> Option<(CxxType, CxxExpr)> {

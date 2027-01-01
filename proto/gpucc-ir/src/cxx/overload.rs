@@ -581,6 +581,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if !self.func_instances[existing.0 as usize].has_body && ast.body.is_some() {
                 self.func_instances[existing.0 as usize].ast_idx = ast_idx;
                 self.func_instances[existing.0 as usize].has_body = true;
+                // The defining declaration decides: `inline R C::f() { ... }` after a plain
+                // in-class declaration is still an inline function.
+                if (ast.is_inline || ast.in_class)
+                    && self.func_instances[existing.0 as usize].linkage == SymLinkage::Global
+                {
+                    self.func_instances[existing.0 as usize].linkage = SymLinkage::Weak;
+                }
                 self.pending_func_queue.push(existing);
             }
             return Ok(existing);
@@ -592,9 +599,17 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     .map(|cid| self.classes[cid.0 as usize].targs.is_some())
                     .unwrap_or(false);
 
-            let linkage = if ast.is_static {
+            // Inline functions (declared `inline`/`constexpr`, defined or defaulted inside their
+            // class) have vague linkage like template instances: every TU that uses one emits
+            // it, and the linker keeps a single copy. A `static` MEMBER function has external
+            // linkage; only a namespace-scope `static` function is TU-local.
+            let is_inline_fn = ast.is_inline
+                || (ast.in_class && (ast.body.is_some() || ast.is_defaulted));
+            let tu_local = self.targs_are_tu_local(&complete_fn_targs)
+                || enclosing_class.is_some_and(|cid| self.class_is_tu_local(cid));
+            let linkage = if (ast.is_static && enclosing_class.is_none()) || tu_local {
                 SymLinkage::Local
-            } else if is_template_or_friend {
+            } else if is_template_or_friend || is_inline_fn {
                 SymLinkage::Weak
             } else {
                 SymLinkage::Global
@@ -1076,6 +1091,19 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return Ok(Some(r));
                     }
                 }
+                CxxStmt::Switch { body, .. } => {
+                    let mut sub = local_tys.clone();
+                    if let Some(r) = self.deduce_return_in_stmts(
+                        body,
+                        &mut sub,
+                        ns,
+                        cur_class,
+                        env,
+                        preserve_decltype,
+                    )? {
+                        return Ok(Some(r));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1408,14 +1436,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     .map(|(s, _)| s.as_str())
                     .collect::<Vec<_>>()
                     .join("::");
-                let has_const = if qn.global_root {
-                    self.const_env.get_const(&rel).is_some()
+                let const_key = if qn.global_root {
+                    self.const_env.get_const(&rel).is_some().then(|| rel.clone())
                 } else {
                     self.search_namespaces(ns)
                         .into_iter()
-                        .any(|p| self.const_env.get_const(&join_ns_name(&p, &rel)).is_some())
+                        .map(|p| join_ns_name(&p, &rel))
+                        .find(|k| self.const_env.get_const(k).is_some())
                 };
-                if has_const {
+                if let Some(key) = const_key {
+                    if let Some(decl_ty) = self.const_decl_tys.get(&key) {
+                        return Ok((decl_ty.clone(), ValueCat::PrValue, false));
+                    }
                     return Ok((CxxType::i32_ty(), ValueCat::LValue, false));
                 }
                 if let Some(fn_ty) = self.try_resolve_named_func_type(qn, ns, cur_class, env)? {

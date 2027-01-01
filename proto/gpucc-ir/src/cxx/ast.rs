@@ -641,6 +641,14 @@ pub(super) enum CxxStmt {
         cond: CxxExpr,
         body: Box<CxxStmt>,
     },
+    /// `switch (cond) { ... }`: `cases` / `default_idx` give, for each label, the index in
+    /// `body` of the statement it precedes (`body.len()` for a label at the closing brace).
+    Switch {
+        cond: CxxExpr,
+        body: Vec<CxxStmt>,
+        cases: Vec<(CxxExpr, u32)>,
+        default_idx: Option<u32>,
+    },
     DoWhile {
         body: Box<CxxStmt>,
         cond: CxxExpr,
@@ -690,6 +698,11 @@ pub(super) struct CxxFuncAst {
     pub(super) is_const_method: bool,
     pub(super) ref_qual: FnRefQual,
     pub(super) is_c_variadic: bool,
+    /// Declared `inline` / `constexpr` (an inline function: vague linkage, one definition per
+    /// program merged by the linker).
+    pub(super) is_inline: bool,
+    /// Declaration written inside a class body (with a body it is implicitly inline).
+    pub(super) in_class: bool,
     /// `explicit` constructor / conversion function (never used for implicit conversions).
     pub(super) is_explicit: bool,
     pub(super) is_virtual: bool,

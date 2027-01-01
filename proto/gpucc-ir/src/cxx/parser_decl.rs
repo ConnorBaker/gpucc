@@ -32,6 +32,8 @@ pub(super) struct DeclQuals {
     pub(super) extern_c: bool,
     pub(super) extern_cxx: bool,
     pub(super) is_inline: bool,
+    /// A real `inline` specifier (not `__noinline__`).
+    pub(super) is_inline_kw: bool,
     pub(super) is_constexpr: bool,
     pub(super) is_virtual: bool,
     pub(super) is_friend: bool,
@@ -1014,8 +1016,10 @@ impl CxxParser {
                 || cur.eat_word("__inline__")
                 || cur.eat_word("__inline")
                 || cur.eat_word("__forceinline__")
-                || cur.eat_word("__noinline__")
             {
+                q.is_inline = true;
+                q.is_inline_kw = true;
+            } else if cur.eat_word("__noinline__") {
                 q.is_inline = true;
             } else if cur.eat_word("constexpr") {
                 q.is_constexpr = true;
@@ -1855,6 +1859,8 @@ impl CxxParser {
                 is_const_method: false,
                 ref_qual,
                 is_c_variadic,
+                is_inline: quals.is_inline_kw || quals.is_constexpr,
+                in_class: true,
                 is_explicit: quals.is_explicit,
                 is_virtual: quals.is_virtual || is_override || is_pure_virtual,
                 is_pure_virtual,
@@ -1919,6 +1925,8 @@ impl CxxParser {
                 is_const_method: false,
                 ref_qual,
                 is_c_variadic,
+                is_inline: quals.is_inline_kw || quals.is_constexpr,
+                in_class: true,
                 is_explicit: quals.is_explicit,
                 is_virtual: false,
                 is_pure_virtual: false,
@@ -1981,6 +1989,8 @@ impl CxxParser {
                 is_const_method,
                 ref_qual,
                 is_c_variadic,
+                is_inline: quals.is_inline_kw || quals.is_constexpr,
+                in_class: true,
                 is_explicit: quals.is_explicit,
                 is_virtual: quals.is_virtual || is_override || is_pure_virtual,
                 is_pure_virtual,
@@ -2079,6 +2089,8 @@ impl CxxParser {
             is_const_method,
             ref_qual,
             is_c_variadic,
+            is_inline: quals.is_inline_kw || quals.is_constexpr,
+            in_class: true,
             is_explicit: quals.is_explicit,
             is_virtual: quals.is_virtual || is_override || is_pure_virtual,
             is_pure_virtual,
@@ -2222,6 +2234,8 @@ impl CxxParser {
                 is_const_method: false,
                 ref_qual,
                 is_c_variadic,
+                is_inline: quals.is_inline_kw || quals.is_constexpr,
+                in_class: false,
                 is_explicit: quals.is_explicit,
                 is_virtual: quals.is_virtual,
                 is_pure_virtual: false,
@@ -2344,6 +2358,8 @@ impl CxxParser {
                     is_const_method,
                     ref_qual,
                     is_c_variadic,
+                    is_inline: quals.is_inline_kw || quals.is_constexpr,
+                    in_class: false,
                     is_explicit: quals.is_explicit,
                     is_virtual: quals.is_virtual || is_override || is_pure_virtual,
                     is_pure_virtual,
@@ -2444,6 +2460,8 @@ impl CxxParser {
             is_const_method,
             ref_qual,
             is_c_variadic,
+            is_inline: quals.is_inline_kw || quals.is_constexpr,
+            in_class: false,
             is_explicit: quals.is_explicit,
             is_virtual: quals.is_virtual || is_override || is_pure_virtual,
             is_pure_virtual,

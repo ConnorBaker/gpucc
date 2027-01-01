@@ -1635,6 +1635,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             hir_fields.push(("__empty_pad".to_string(), HirTypeTable::I8));
         }
         let cid = ClassId(self.compiler.classes.len() as u32);
+        self.compiler.tu_local_classes.insert(cid);
         let hir_struct_ty = self.compiler.types.register_struct(
             format!("cxx_{}_{}", cid.0, closure_name),
             hir_fields,
@@ -1668,6 +1669,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_const_method: !is_mutable,
             ref_qual: crate::itanium_mangle::FnRefQual::None,
             is_c_variadic: false,
+            is_inline: false,
+            in_class: false,
             is_explicit: false,
             is_virtual: false,
             is_pure_virtual: false,
@@ -2350,6 +2353,15 @@ pub(super) fn collect_referenced_idents_in_stmts(
                         out,
                     );
                 }
+            }
+            CxxStmt::Switch {
+                cond, body, cases, ..
+            } => {
+                collect_referenced_idents_in_expr(cond, &local_bound, out);
+                for (ce, _) in cases {
+                    collect_referenced_idents_in_expr(ce, &local_bound, out);
+                }
+                collect_referenced_idents_in_stmts(body, &local_bound, out);
             }
             CxxStmt::While { cond, body } | CxxStmt::DoWhile { body, cond } => {
                 collect_referenced_idents_in_expr(cond, &local_bound, out);

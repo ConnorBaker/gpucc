@@ -969,6 +969,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 };
                 out.push(ConstStmt::Return(ce));
             }
+            CxxStmt::Switch { .. } => {
+                return Err("`switch` cannot be evaluated in `constexpr` yet".to_string());
+            }
             CxxStmt::Break => out.push(ConstStmt::Break),
             CxxStmt::Continue => out.push(ConstStmt::Continue),
             CxxStmt::Expr(e) => {
