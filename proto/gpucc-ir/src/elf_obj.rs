@@ -19,7 +19,7 @@ pub use object::elf::{
 };
 use object::elf::{
     ET_REL, Rela64, SHN_ABS, SHN_COMMON, SHN_UNDEF, SHT_PROGBITS, SHT_RELA, STB_GLOBAL,
-    STB_LOCAL, STB_WEAK, STT_FILE, STT_FUNC, STT_NOTYPE, STT_OBJECT, STT_SECTION,
+    STB_LOCAL, STB_WEAK, STT_FILE, STT_FUNC, STT_NOTYPE, STT_OBJECT, STT_SECTION, STT_TLS,
 };
 use object::write::StringId;
 use object::write::elf::{
@@ -147,6 +147,7 @@ pub struct Elf64ObjectBuilder {
     rodata_has_embedded_nul: bool,
     pub funcs: Vec<FuncSection>,
     pub globals: Vec<HirGlobalVar>,
+    pub data_sections: bool,
     pub externs: Vec<String>,
     pub init_array_funcs: Vec<String>,
     pub ctors: Vec<HirInitFiniEntry>,
@@ -168,6 +169,7 @@ impl Elf64ObjectBuilder {
             rodata_has_embedded_nul: false,
             funcs: Vec::new(),
             globals: Vec::new(),
+            data_sections: false,
             externs: Vec::new(),
             init_array_funcs: Vec::new(),
             ctors: Vec::new(),
@@ -232,7 +234,15 @@ impl Elf64ObjectBuilder {
         let mut data_relocs: Vec<(u64, String, i64)> = Vec::new();
         let (mut bss_size, mut bss_align) = (0u64, 1u64);
         let mut bss_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
-        let mut extern_globals: Vec<String> = Vec::new();
+        let abs64_r_type = self.abs64_reloc_type();
+        let mut effective_extra_sections: Vec<ExtraSection> = Vec::new();
+        // Use the extra-section relocation path for pointers in the TLS image.
+        let mut tls_globals = Vec::new();
+        // TLS occupies the leading extra section slots. Track logical sizes separately
+        // so a .tbss section requires no backing bytes, even during layout.
+        let mut tls_sizes = Vec::new();
+        let mut tls_sections = [None; 2];
+        let object_type = |g: &HirGlobalVar| if g.section.is_tls() { STT_TLS } else { STT_OBJECT };
 
         for g in &self.globals {
             let al = (g.align.max(1) as usize).next_power_of_two();
@@ -265,14 +275,42 @@ impl Elf64ObjectBuilder {
                     bss_size += g.size.max(1) as u64;
                     bss_globals.push((g, off));
                 }
-                GlobalSectionKind::Extern => extern_globals.push(g.name.clone()),
+                GlobalSectionKind::Extern | GlobalSectionKind::TlsExtern => {}
+                GlobalSectionKind::Tdata | GlobalSectionKind::Tbss => {
+                    let bss = g.section == GlobalSectionKind::Tbss;
+                    let slot = &mut tls_sections[usize::from(bss)];
+                    if self.data_sections { *slot = None; }
+                    let idx = *slot.get_or_insert_with(|| {
+                        let base = if bss { ".tbss" } else { ".tdata" };
+                        effective_extra_sections.push(ExtraSection {
+                            name: if self.data_sections { format!("{base}.{}", g.name) } else { base.into() },
+                            sh_type: if bss { SHT_NOBITS } else { SHT_PROGBITS },
+                            sh_flags: SHF_ALLOC | SHF_WRITE | u64::from(object::elf::SHF_TLS),
+                            align: 1, bytes: Vec::new(), relocs: Vec::new(),
+                        });
+                        tls_sizes.push(0u64);
+                        tls_sizes.len() - 1
+                    });
+                    let sec = &mut effective_extra_sections[idx];
+                    sec.align = sec.align.max(al as u64);
+                    let off = tls_sizes[idx].next_multiple_of(al as u64);
+                    tls_sizes[idx] = off + u64::from(g.size);
+                    if !bss {
+                        sec.bytes.resize(off as usize, 0);
+                        sec.bytes.extend_from_slice(&g.init_bytes);
+                        sec.bytes.resize(tls_sizes[idx] as usize, 0);
+                        sec.relocs.extend(g.relocs.iter().map(|r| ExtraReloc {
+                            offset: off + r.offset, r_type: abs64_r_type,
+                            target: ExtraRelocTarget::Symbol(r.symbol.clone()), addend: r.addend,
+                        }));
+                    }
+                    tls_globals.push((g, idx, off));
+                }
             }
         }
 
         // 2. Materialize prioritized `.init_array*` / `.fini_array*` sections in ascending priority order.
-        let abs64_r_type = self.abs64_reloc_type();
         let has_prioritized_or_fini = !self.ctors.is_empty() || !self.dtors.is_empty();
-        let mut effective_extra_sections: Vec<ExtraSection> = Vec::new();
         if has_prioritized_or_fini {
             let mut emit_ptr_array_group =
                 |entries: &[HirInitFiniEntry], tail_defaults: &[String], base: &str, sh_type: u32| {
@@ -532,9 +570,15 @@ impl Elf64ObjectBuilder {
 
         let extra_sec_ids: Vec<SectionIndex> = extra_sections
             .iter()
-            .map(|sec| {
+            .enumerate()
+            .map(|(idx, sec)| {
                 let entsize = if matches!(sec.sh_type, SHT_INIT_ARRAY | SHT_FINI_ARRAY) { 8 } else { 0 };
-                let bytes = (sec.sh_type != SHT_NOBITS).then_some(Cow::Borrowed(sec.bytes.as_slice()));
+                let size = sec.bytes.len() as u64;
+                let (sh_size, bytes) = if sec.sh_type == SHT_NOBITS {
+                    (tls_sizes.get(idx).copied().unwrap_or(size), None)
+                } else {
+                    (size, Some(Cow::Borrowed(sec.bytes.as_slice())))
+                };
                 push_reg_sec(
                     &mut pre_secs,
                     Cow::Borrowed(&sec.name),
@@ -542,11 +586,14 @@ impl Elf64ObjectBuilder {
                     sec.sh_flags,
                     sec.align,
                     entsize,
-                    sec.bytes.len() as u64,
+                    sh_size,
                     bytes,
                 )
             })
             .collect();
+        for (g, idx, offset) in tls_globals {
+            placed_globals.push(PlacedGlobal { g, sec_idx: extra_sec_ids[idx], offset });
+        }
 
         let mut asm_group_sec_ids = Vec::with_capacity(asm_groups.len());
         for group_idx in 0..asm_groups.len() {
@@ -694,7 +741,7 @@ impl Elf64ObjectBuilder {
         for pg in &placed_globals {
             defined_sym_meta.insert(
                 pg.g.name.clone(),
-                (pg.sec_idx, pg.offset, pg.g.size as u64, STT_OBJECT, map_linkage(pg.g.linkage)),
+                (pg.sec_idx, pg.offset, pg.g.size as u64, object_type(pg.g), map_linkage(pg.g.linkage)),
             );
         }
         for (mod_i, m) in self.asm_modules.iter().enumerate() {
@@ -797,7 +844,7 @@ impl Elf64ObjectBuilder {
         for pg in &placed_globals {
             if pg.g.linkage == SymLinkage::Local {
                 let sid = push_sym(
-                    &mut syms, pg.g.name.clone(), sym_info(STB_LOCAL, STT_OBJECT),
+                    &mut syms, pg.g.name.clone(), sym_info(STB_LOCAL, object_type(pg.g)),
                     0, Ok(pg.sec_idx), pg.offset, pg.g.size as u64,
                 );
                 sym_index_by_name.insert(pg.g.name.clone(), sid);
@@ -924,7 +971,7 @@ impl Elf64ObjectBuilder {
             }
             let vis = self.sym_visibilities.get(&pg.g.name).copied().unwrap_or_default() as u8;
             let sid = push_sym(
-                &mut syms, pg.g.name.clone(), sym_info(map_linkage(pg.g.linkage), STT_OBJECT),
+                &mut syms, pg.g.name.clone(), sym_info(map_linkage(pg.g.linkage), object_type(pg.g)),
                 vis, Ok(pg.sec_idx), pg.offset, pg.g.size as u64,
             );
             sym_index_by_name.insert(pg.g.name.clone(), sid);
@@ -1016,8 +1063,12 @@ impl Elf64ObjectBuilder {
             }
         };
 
-        for ext in self.externs.iter().chain(extern_globals.iter()) {
+        for ext in &self.externs {
             record_undef(ext, STT_NOTYPE, 0, self.weak_externs.contains(ext));
+        }
+        for g in self.globals.iter().filter(|g| g.section.is_extern()) {
+            let kind = if g.section.is_tls() { STT_TLS } else { STT_NOTYPE };
+            record_undef(&g.name, kind, 0, self.weak_externs.contains(&g.name));
         }
         for f in &self.funcs {
             for r in &f.relocs {
