@@ -2318,6 +2318,7 @@ pub fn build_link_plan(
         dynamic_list: None,
         retain_symbols: None,
         tls_optimize: inv.tls_optimize,
+        ..LinkerConfig::default()
     };
 
     if let Some(vs) = &inv.version_script {
