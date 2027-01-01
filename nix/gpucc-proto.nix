@@ -45,6 +45,7 @@ rustPlatform.buildRustPackage {
       ../proto/gpucc-cir
       ../proto/gpucc-driver
       ../proto/gpucc-preproc
+      ../proto/gpucc-fe
       ../proto/gpucc-ir
       ../proto/gpucc-ld
       ../proto/gpucc-vk

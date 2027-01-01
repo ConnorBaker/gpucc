@@ -249,6 +249,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpucc-fe"
+version = "0.1.0"
+dependencies = [
+ "gpucc-ir",
+ "gpucc-preproc",
+ "rustc-hash",
+]
+
+[[package]]
 name = "gpucc-hal"
 version = "0.1.0"
 dependencies = [
@@ -294,6 +303,7 @@ version = "0.1.0"
 dependencies = [
  "gpucc-as",
  "gpucc-driver",
+ "gpucc-fe",
  "gpucc-hal",
  "gpucc-ir",
  "gpucc-ld",

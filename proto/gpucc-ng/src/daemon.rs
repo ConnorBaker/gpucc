@@ -29,6 +29,7 @@
 //!      **seamlessly and silently** to normal in-process compilation when unset or unreachable.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -43,8 +44,8 @@ use rayon::prelude::*;
 
 use gpucc_driver::{
     AbiWaveKey, CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer,
-    CoalescerServerHandle, CompileRequest, ContentDigest128, DepfileOptions, LanguageFamily,
-    NvccPhase, TargetArch as CliTargetArch, TuCompileResult, compute_abi_flags_digest,
+    CoalescerServerHandle, CompileRequest, ContentDigest128, DepfileOptions, NvccPhase,
+    TargetArch as CliTargetArch, TuCompileResult, compute_abi_flags_digest,
     derive_depfile_output_path, format_depfile,
 };
 use gpucc_hal::{
@@ -53,19 +54,16 @@ use gpucc_hal::{
 use gpucc_ir::TargetArch as IrTargetArch;
 use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ir::hir::FrontendOptions;
-use gpucc_preproc::{
-    HeaderCache, HeaderCacheStats, PpTokenKind, Preprocessor, render_tokens_to_text,
-};
+use gpucc_preproc::{HeaderCache, HeaderCacheStats, PpTokenKind};
 
-use crate::gnu_norm::render_asm_tokens_to_text;
 use crate::toolchain::{
     CwdPathMapper, DaemonCliOptions, DriverEarlyOutcome, DriverEnv, NgDriverInvocation,
-    OrderedDriverItem, SourceInputKind, build_tu_preproc_config_in_cwd,
-    join_cwd_preserving_curdir, parse_driver_argv_with_env_and_cwd, resolve_effective_standard,
+    OrderedDriverItem, SourceInputKind, join_cwd_preserving_curdir,
+    parse_driver_argv_with_env_and_cwd,
 };
 use crate::{
-    NgBuildReport, PreprocessedTuEntry, compile_single_tu_object, effective_gencode_specs,
-    emit_device_phase_tus, map_host_targets, validate_single_tu_syntax,
+    NgBuildReport, PreprocessedTuEntry, TuPreprocessor, compile_single_tu_object,
+    effective_gencode_specs, emit_device_phase_tus, map_host_targets, validate_single_tu_syntax,
 };
 
 /// Environment variable pointing compiler driver invocations at a live resident daemon socket.
@@ -392,10 +390,6 @@ fn available_worker_threads() -> usize {
         .unwrap_or(4)
 }
 
-fn resolve_path_in_cwd(cwd: &Path, path: &Path) -> PathBuf {
-    join_cwd_preserving_curdir(cwd, path)
-}
-
 fn resolve_program_in_cwd_and_path(
     cwd: &Path,
     prog: &Path,
@@ -448,18 +442,18 @@ pub(crate) fn strip_daemon_cwd_from_file_tokens(
     mapper: &CwdPathMapper,
     raw_root_bytes: &[u8],
     tokens: &mut [gpucc_preproc::PpToken],
-) -> bool {
+) {
     let cwd_str = cwd.to_string_lossy();
     let trimmed = cwd_str.trim_end_matches('/');
     if trimmed.is_empty() {
-        return false;
+        return;
     }
     let cwd_slash = format!("{trimmed}/");
     if raw_root_bytes
         .windows(cwd_slash.len())
         .any(|w| w == cwd_slash.as_bytes())
     {
-        return false;
+        return;
     }
     let quoted_prefix = format!("\"{}", escape_c_string_prefix(&cwd_slash));
     let protected_abs_source = logical_source.is_absolute().then(|| {
@@ -478,7 +472,6 @@ pub(crate) fn strip_daemon_cwd_from_file_tokens(
         })
         .collect();
 
-    let mut changed = false;
     for tok in tokens.iter_mut() {
         if let PpTokenKind::StringLit(ref mut lit) = tok.kind {
             if protected_abs_source.as_deref() == Some(lit.as_str()) {
@@ -492,11 +485,9 @@ pub(crate) fn strip_daemon_cwd_from_file_tokens(
             }
             if let Some(rest) = lit.strip_prefix(&quoted_prefix) {
                 *lit = format!("\"{rest}");
-                changed = true;
             }
         }
     }
-    changed
 }
 
 struct ParsedDaemonJob {
@@ -513,7 +504,33 @@ struct ParsedDaemonJob {
 struct PreprocessedDaemonJob {
     job: ParsedDaemonJob,
     tu: PreprocessedTuEntry,
+    prescan_len: usize,
     depfile_bytes: Option<Vec<u8>>,
+}
+
+/// The HAL wave API takes one contiguous byte slice per TU. Only stage bytes when a
+/// wave qualifies; borrow preprocessed files directly and release scratch before codegen.
+fn prescan_inputs(jobs: &[PreprocessedDaemonJob], min_grain: usize) -> Vec<Cow<'_, [u8]>> {
+    let inputs = jobs.iter().filter(|job| !job.tu.kind.is_assembly());
+    let mut eligible = inputs.clone();
+    let Some(first) = eligible.next() else {
+        return Vec::new();
+    };
+    if first.prescan_len < min_grain && eligible.next().is_none() {
+        return Vec::new();
+    }
+    inputs
+        .map(|job| {
+            if job.tu.preproc_tokens.is_none() {
+                return Cow::Borrowed(job.tu.raw_preproc_text.as_bytes());
+            }
+            let mut bytes = Vec::with_capacity(job.prescan_len);
+            for chunk in job.tu.prescan_chunks() {
+                bytes.extend_from_slice(chunk.as_bytes());
+            }
+            Cow::Owned(bytes)
+        })
+        .collect()
 }
 
 fn parse_single_daemon_request(
@@ -738,7 +755,7 @@ fn execute_coalesced_wave(
                         #[cfg(test)]
                         maybe_trigger_test_panic(1, &req.source_path);
                         match parse_single_daemon_request(req_idx, req) {
-                            Ok(job) => preprocess_daemon_job(job, Arc::clone(header_cache)),
+                            Ok(job) => preprocess_daemon_job(job, header_cache),
                             Err(early_or_err) => Err((req_idx, early_or_err)),
                         }
                     })) {
@@ -800,21 +817,18 @@ fn execute_coalesced_wave(
         // Stage 2: Coalesced multi-TU `fused_lex_dyck_multi_tu_wave` prescan (`7.7–12.8 GB/s`
         // `LEX_DYCK` fast mode) on the resident `HybridBackend` whenever `wave_tus >= 2` or
         // `total_bytes >= gpu_min_grain`.
-        let prescan_slices: Vec<&[u8]> = ready_jobs
-            .iter()
-            .filter(|j| !j.tu.kind.is_assembly())
-            .map(|j| j.tu.raw_preproc_text.as_bytes())
-            .collect();
-        let total_prescan_bytes: usize = prescan_slices.iter().map(|s| s.len()).sum();
-        if !prescan_slices.is_empty()
-            && (prescan_slices.len() >= 2
-                || total_prescan_bytes >= backend.fused_wave_gpu_min_grain())
-            && let Ok(wave) = backend.fused_lex_dyck_multi_tu_wave(&prescan_slices)
         {
-            counters.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
-            counters
-                .fused_prescan_bytes
-                .fetch_add(wave.report.total_source_bytes as u64, Ordering::Relaxed);
+            let inputs = prescan_inputs(&ready_jobs, backend.fused_wave_gpu_min_grain());
+            if !inputs.is_empty()
+                && let Ok(wave) = backend.fused_lex_dyck_multi_tu_wave(
+                    &inputs.iter().map(Cow::as_ref).collect::<Vec<_>>(),
+                )
+            {
+                counters.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .fused_prescan_bytes
+                    .fetch_add(wave.report.total_source_bytes as u64, Ordering::Relaxed);
+            }
         }
 
         // Stage 3: Parallel per-TU compilation to `.o` (or `-fsyntax-only` / PTX / fatbin / cubin)
@@ -839,8 +853,7 @@ fn execute_coalesced_wave(
                             #[cfg(test)]
                             maybe_trigger_test_panic(3, &src_label);
                             let use_hal = use_hal_for_single
-                                || (backend.is_vulkan()
-                                    && ready.tu.raw_preproc_text.len() >= gpu_dfa_grain);
+                                || (backend.is_vulkan() && ready.prescan_len >= gpu_dfa_grain);
                             if use_hal {
                                 compile_daemon_job(ready, &**backend)
                             } else {
@@ -877,7 +890,7 @@ fn execute_coalesced_wave(
 
 fn preprocess_daemon_job(
     job: ParsedDaemonJob,
-    hc: Arc<HeaderCache>,
+    hc: &Arc<HeaderCache>,
 ) -> Result<PreprocessedDaemonJob, (usize, TuCompileResult)> {
     let req_idx = job.req_idx;
     let parsed = &job.inv.parsed;
@@ -890,116 +903,42 @@ fn preprocess_daemon_job(
         && (h.shared || h.pie_override == Some(true));
     let effective_pic = h.pic_override.unwrap_or(default_pic);
 
-    let fs_source = resolve_path_in_cwd(&job.cwd, &job.logical_source);
-    let blob = match hc.read_blob(&fs_source) {
-        Ok(b) => b,
-        Err(e) => {
-            let msg = format!("cannot read input `{}`: {e}", job.logical_source.display());
-            return Err((
-                req_idx,
-                format_tu_error(&job.prog_name, job.inv.verbose_banner.as_deref(), &msg),
-            ));
-        }
-    };
-
-    let eff_std = resolve_effective_standard(
-        parsed,
+    let tu = TuPreprocessor {
+        inv: &job.inv,
+        env: &job.env,
+        cwd: Some(&job.cwd),
+        cache: hc,
+        sm_number,
+        effective_pic,
+    }
+    .ingest(
+        0,
         &job.logical_source,
         job.source_kind,
         job.explicit_lang.as_deref(),
-    );
-    let is_cxx = job.source_kind.is_cuda()
-        || matches!(
-            job.source_kind,
-            SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx
+    )
+    .map_err(|e| {
+        (
+            req_idx,
+            format_tu_error(&job.prog_name, job.inv.verbose_banner.as_deref(), &e),
         )
-        || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
-
-    let (raw_preproc_text, preproc_tokens, dep_includes) = if job.source_kind.needs_preproc() {
-        let (pp_cfg, path_mapper) = build_tu_preproc_config_in_cwd(
-            &job.inv,
-            &job.env,
-            Some(&job.cwd),
-            &job.logical_source,
-            job.source_kind,
-            job.explicit_lang.as_deref(),
-            sm_number,
-            effective_pic,
-        );
-        let pp = Preprocessor::new(pp_cfg, hc);
-        let mut pp_out = match pp.preprocess_file(&fs_source) {
-            Ok(out) => out,
-            Err(e) => {
-                let msg = format!(
-                    "preprocessor error in `{}`: {e}",
-                    job.logical_source.display()
-                );
-                return Err((
-                    req_idx,
-                    format_tu_error(&job.prog_name, job.inv.verbose_banner.as_deref(), &msg),
-                ));
-            }
-        };
-
-        if strip_daemon_cwd_from_file_tokens(
-            &job.cwd,
-            &job.logical_source,
-            &path_mapper,
-            &blob.bytes,
-            &mut pp_out.tokens,
-        ) {
-            pp_out.text = render_tokens_to_text(&pp_out.tokens);
-        }
-
-        let mapped_deps = path_mapper.map_dep_includes(&pp_out.to_driver_dep_includes());
-        let text = if job.source_kind == SourceInputKind::AsmWithCpp {
-            render_asm_tokens_to_text(&pp_out.tokens)
-        } else {
-            pp_out.text
-        };
-        (text, Some(pp_out.tokens), mapped_deps)
-    } else {
-        let text = match std::str::from_utf8(&blob.bytes) {
-            Ok(s) => s.to_string(),
-            Err(e) => {
-                let msg = format!(
-                    "input `{}` is not valid UTF-8: {e}",
-                    job.logical_source.display()
-                );
-                return Err((
-                    req_idx,
-                    format_tu_error(&job.prog_name, job.inv.verbose_banner.as_deref(), &msg),
-                ));
-            }
-        };
-        (text, None, Vec::new())
-    };
+    })?;
 
     let depfile_bytes = if parsed.depfile.enabled {
         let dep_text = format_depfile(
             &parsed.depfile,
             &job.logical_source,
             parsed.output.as_deref(),
-            &dep_includes,
+            &tu.dep_includes,
         );
         Some(dep_text.into_bytes())
     } else {
         None
     };
 
-    let tu = PreprocessedTuEntry {
-        order_idx: 0,
-        path: job.logical_source.clone(),
-        kind: job.source_kind,
-        is_cxx,
-        digest: blob.digest,
-        raw_preproc_text,
-        preproc_tokens,
-        dep_includes,
-    };
-
     Ok(PreprocessedDaemonJob {
         job,
+        prescan_len: tu.prescan_chunks().map(str::len).sum(),
         tu,
         depfile_bytes,
     })
@@ -1405,6 +1344,119 @@ pub fn try_route_compile_via_env_socket(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    fn preprocess(cache: &Arc<HeaderCache>, src: &str, flags: &[&str]) -> PreprocessedDaemonJob {
+        let env = DriverEnv {
+            nix_cc_wrapper_active: true,
+            args_preexpanded: true,
+            ..DriverEnv::default()
+        };
+        let mut argv = vec!["gcc".to_string()];
+        argv.extend(env.encode_to_synthetic_args());
+        argv.push("--freestanding".to_string());
+        argv.extend(flags.iter().map(|s| s.to_string()));
+        argv.push(src.to_string());
+        let req = CompileRequest {
+            cwd: "/client".into(),
+            source_path: src.into(),
+            output_path: "test.o".into(),
+            target_arch: CliTargetArch::host_default().canonical_name().to_string(),
+            codegen_abi_flags_digest: ContentDigest128::ZERO,
+            tu_closure_digest: ContentDigest128::ZERO,
+            argv,
+        };
+        let job = parse_single_daemon_request(0, &req).unwrap();
+        preprocess_daemon_job(job, cache).unwrap()
+    }
+
+    #[test]
+    fn daemon_ingests_tokens_and_only_stages_eligible_prescans() {
+        let cache = Arc::new(HeaderCache::new());
+        cache.insert_virtual_file(
+            "/client/test.c",
+            br#"#include "test.h"
+const char *file = __FILE__;
+int n = 1+PLUS 2;
+"#,
+        );
+        cache.insert_virtual_file("/client/test.h", b"#define PLUS +\n#pragma pack(pop)\n");
+        cache.insert_virtual_file("/client/text.i", b"int raw;\n");
+        cache.insert_virtual_file("/client/start.S", b"#define SYM main\n.text\n.globl SYM\n");
+        let c = preprocess(&cache, "test.c", &["-c", "-MD"]);
+        let expected = b"#pragma pack(pop)\nconst char *file = \"test.c\";\nint n = 1+ + 2;\n";
+        assert_eq!(c.tu.raw_preproc_text.capacity(), 0);
+        let stream = c.tu.preproc_tokens.as_ref().unwrap();
+        assert!(stream.macros.is_empty());
+        assert!(
+            stream
+                .token_file(&stream.tokens[0])
+                .logical_name
+                .ends_with("test.h")
+        );
+        assert_eq!(c.prescan_len, expected.len());
+        assert!(prescan_inputs(std::slice::from_ref(&c), c.prescan_len + 1).is_empty());
+        assert_eq!(
+            prescan_inputs(std::slice::from_ref(&c), c.prescan_len)[0].as_ref(),
+            expected
+        );
+
+        let deps = preprocess(&cache, "test.c", &["-M"]);
+        assert!(deps.tu.raw_preproc_text.is_empty() && deps.tu.preproc_tokens.is_none());
+        assert_eq!(deps.depfile_bytes, c.depfile_bytes);
+        let e = preprocess(&cache, "test.c", &["-E"]);
+        assert_eq!(e.tu.raw_preproc_text.as_bytes(), expected);
+        assert!(e.tu.preproc_tokens.is_none());
+        let asm = preprocess(&cache, "start.S", &["-c"]);
+        assert_eq!(asm.tu.raw_preproc_text, ".text\n.globl main\n");
+        assert!(asm.tu.preproc_tokens.is_none());
+        let text = preprocess(&cache, "text.i", &["-c"]);
+        let jobs = [c, asm, text];
+        let inputs = prescan_inputs(&jobs, usize::MAX);
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].as_ref(), expected);
+        assert!(matches!(inputs[1], Cow::Borrowed(b"int raw;\n")));
+    }
+
+    #[test]
+    fn compiler_diagnostics_refer_to_input_tokens_instead_of_normalized_bytes() {
+        let cache = Arc::new(HeaderCache::new());
+        for (source, mode, broken, expected) in [
+            (
+                "main.c",
+                "-c",
+                "int f(void) { return missing; }",
+                "77:22: undefined identifier",
+            ),
+            (
+                "main.cpp",
+                "-fsyntax-only",
+                "__extension__ int n =     ;",
+                "77:27: expected",
+            ),
+            ("main.c", "-fsyntax-only", "int next( ;", "77:9:"),
+            (
+                "main.c",
+                "-c",
+                "#pragma pack(push, 1)",
+                "77:1: unsupported `#pragma pack",
+            ),
+            ("kernel.cu", "-ptx", "__global__ void k() { ] }", "77:23:"),
+        ] {
+            cache.insert_virtual_file(format!("/client/{source}"), b"#include \"bad.h\"\n");
+            let header = format!("#line 77 \"virtual.h\"\n{broken}\n");
+            cache.insert_virtual_file("/client/bad.h", header.as_bytes());
+            let job = preprocess(&cache, source, &[mode]);
+            let result = compile_daemon_job(job, &gpucc_ir::algebra::SequentialBackend);
+            assert_ne!(result.exit_code, 0);
+            assert!(
+                result
+                    .diagnostics
+                    .contains(&format!("virtual.h:{expected}")),
+                "{}",
+                result.diagnostics
+            );
+        }
+    }
 
     struct PanicInjectorReset;
     impl Drop for PanicInjectorReset {
