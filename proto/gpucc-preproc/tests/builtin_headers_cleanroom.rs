@@ -327,9 +327,9 @@ fn neon_tuple_and_reinterpret_surface_in_c11_and_cxx17() {
             .preprocess_str("#include <arm_neon.h>\n", Path::new(file))
             .unwrap();
         assert!(out.warnings.is_empty(), "{:?}", out.warnings);
-        for name in out.macros.keys() {
-            assert!(!name.starts_with("__GPUCC_NEON_"), "leaked macro {name}");
-        }
+        let dump = out.dump_macros_dm();
+        assert!(dump.contains("#define _GPUCC_ARM_NEON_H"));
+        assert!(!dump.contains("__GPUCC_NEON_"), "leaked generator in -dM");
         assert!(!out.text.contains("__GPUCC_NEON_"), "unexpanded generator");
         let defs = neon_definitions(&out.text);
         let check = |ret: &str, name: String, params: String| {
@@ -367,11 +367,13 @@ fn neon_tuple_and_reinterpret_surface_in_c11_and_cxx17() {
                 }
             }
             for (src, from, _, _) in NEON_Q_TYPES {
-                check(
-                    &vec,
-                    format!("vreinterpretq_{s}_{src}"),
-                    format!("{from}_t __a"),
-                );
+                let name = format!("vreinterpretq_{s}_{src}");
+                if src == s {
+                    assert!(!defs.contains_key(name.as_str()), "unexpected {name}");
+                    assert!(!out.macros.contains_key(name.as_str()), "unexpected {name}");
+                } else {
+                    check(&vec, name, format!("{from}_t __a"));
+                }
             }
         }
     }
@@ -551,7 +553,7 @@ fn neon_tuple_source(header: &str) -> String {
 
 // Compare object representations, not floating-point values or a checksum.
 // Use separate store inputs so that reciprocal load/store bugs cannot cancel.
-fn neon_tuple_driver(native: bool) -> String {
+fn neon_tuple_driver() -> String {
     let mut src = String::from(
         r#"
 #include <stdio.h>
@@ -569,11 +571,15 @@ static void dump(const char *name, const void *data, unsigned size) {
     type input; \
     __builtin_memcpy(input.val, bits, sizeof input.val); \
     __builtin_memset(out, 0xa5, sizeof out); \
-    name(out + 1, input); \
+    name(dst, input); \
     dump(#name, out, sizeof out); \
 } while (0)
 int main(int argc, char **argv) {
     (void)argv;
+    uint8x16_t first = {23}, second = {35};
+    uint8x16x2_t pair = {{first, second}};
+    struct uint8x16x2_t tagged = pair;
+    if (tagged.val[0][0] != 23 || tagged.val[1][0] != 35) return 1;
     unsigned char bits[64];
     for (unsigned i = 0; i < sizeof bits; ++i) bits[i] = (unsigned char)(37*i + argc);
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -588,26 +594,31 @@ int main(int argc, char **argv) {
 "#,
     );
     for (s, base, elem, lanes) in NEON_Q_TYPES {
-        // Offset by one scalar from a vector boundary. The entire store
-        // destination, including the guard regions, is compared with GCC.
-        let count = 4 * lanes + 2;
+        // Exercise every byte offset modulo 16, with guards on both sides.
+        // Use a byte-aligned scalar typedef for the pointer conversion: an
+        // ordinary cast from bytes to a misaligned T* is itself UB in C11.
         writeln!(
             src,
             "{{
-                {elem} in[{count}] __attribute__((aligned(16)));
-                {elem} out[{count}] __attribute__((aligned(16)));
-                __builtin_memcpy(in + 1, bits, sizeof bits);
                 {base}_t a, b;
                 __builtin_memcpy(&a, bits, 16);
-                __builtin_memcpy(&b, bits + 16, 16);"
+                __builtin_memcpy(&b, bits + 16, 16);
+                typedef {elem} unaligned_t __attribute__((__aligned__(1)));
+                unsigned char in[sizeof bits + 16 + 1] __attribute__((aligned(16)));
+                unsigned char out[sizeof in] __attribute__((aligned(16)));
+                for (unsigned offset = 1; offset <= 16; ++offset) {{
+                    __builtin_memcpy(in + offset, bits, sizeof bits);
+                    const {elem} *src = (const unaligned_t *)(in + offset);
+                    {elem} *dst = (unaligned_t *)(out + offset);"
         )
         .unwrap();
         for k in 2..=4 {
             for op in [format!("1q_{s}_x{k}"), format!("{k}q_{s}")] {
-                writeln!(src, "CHECK({base}x{k}_t, vld{op}, vld{op}(in + 1));").unwrap();
+                writeln!(src, "CHECK({base}x{k}_t, vld{op}, vld{op}(src));").unwrap();
                 writeln!(src, "STORE({base}x{k}_t, vst{op});").unwrap();
             }
         }
+        src.push_str("}\n");
         for op in ["vzip", "vuzp", "vtrn"] {
             for part in 1..=2 {
                 let name = format!("{op}{part}q_{s}");
@@ -619,16 +630,10 @@ int main(int argc, char **argv) {
             }
         }
         for (dst, to, _, _) in NEON_Q_TYPES {
-            let name = format!("vreinterpretq_{dst}_{s}");
-            // GCC 13 and 16 don't expose diagonal names. Use two native
-            // bitcasts via another type as the oracle for just those ten.
-            let expr = if native && dst == s {
-                let via = if s == "u8" { "s8" } else { "u8" };
-                format!("vreinterpretq_{s}_{via}(vreinterpretq_{via}_{s}(a))")
-            } else {
-                format!("{name}(a)")
-            };
-            writeln!(src, "CHECK({to}_t, {name}, {expr});").unwrap();
+            if s != dst {
+                let name = format!("vreinterpretq_{dst}_{s}");
+                writeln!(src, "CHECK({to}_t, {name}, {name}(a));").unwrap();
+            }
         }
         src.push_str("}\n");
     }
@@ -644,7 +649,14 @@ fn run_neon_program(compiler: &str, standard: &str, file: &str, src: &str) -> St
     let source = dir.join(file);
     std::fs::write(&source, src).unwrap();
     let build = Command::new(compiler)
-        .args([standard, "-O2", "-Werror"])
+        .args([
+            standard,
+            "-O2",
+            "-fstrict-aliasing",
+            "-fsanitize=alignment",
+            "-fsanitize-undefined-trap-on-error",
+            "-Werror",
+        ])
         .arg(&source)
         .arg("-o")
         .arg(&exe)
@@ -657,7 +669,12 @@ fn run_neon_program(compiler: &str, standard: &str, file: &str, src: &str) -> St
     );
     let run = Command::new(exe).output().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
-    assert!(run.status.success(), "{compiler}: {run:?}");
+    assert!(
+        run.status.success(),
+        "{compiler}: {}: {}",
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
     String::from_utf8(run.stdout).unwrap()
 }
 
@@ -678,16 +695,18 @@ fn neon_tuples_and_reinterprets_vs_native_gcc_in_c11_and_cxx17() {
         let out = pp
             .preprocess_str("#include <arm_neon.h>\n", Path::new(file))
             .unwrap();
-        let candidate = neon_tuple_source(&out.text) + &neon_tuple_driver(false);
-        let reference = String::from("#include <arm_neon.h>\n") + &neon_tuple_driver(true);
+        let driver = neon_tuple_driver();
+        let candidate = neon_tuple_source(&out.text) + &driver;
+        let reference = String::from("#include <arm_neon.h>\n") + &driver;
         let actual = run_neon_program(compiler, std, file, &candidate);
         let expected = run_neon_program(compiler, std, file, &reference);
-        // Two passes over 120 transfers, 60 single shuffles, 21 paired
-        // shuffles, and the complete 100-entry reinterpret matrix.
-        assert_eq!(actual.lines().count(), 2 * 301);
-        assert_eq!(expected.lines().count(), 2 * 301);
-        for (a, b) in actual.lines().zip(expected.lines()) {
-            assert_eq!(a, b, "{compiler} {std}: NEON vs native");
+        // Two passes over 120 transfers at 16 offsets, 60 single and 21
+        // paired shuffles, and the 90 distinct-type ACLE reinterprets.
+        let cases = 2 * (120 * 16 + 60 + 21 + 90);
+        assert_eq!(actual.lines().count(), cases);
+        assert_eq!(expected.lines().count(), cases);
+        for (i, (a, b)) in actual.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(a, b, "{compiler} {std}: NEON vs native, case {i}");
         }
     }
 }

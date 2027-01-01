@@ -765,25 +765,44 @@ static __inline__ float32x4_t vcvtq_f32_u32(uint32x4_t __a)  { return __gpucc_v1
 static __inline__ int32x4_t   vcvtq_s32_f32(float32x4_t __a) { return __gpucc_v128_cvt_f32_s32(__a); }
 static __inline__ uint32x4_t  vcvtq_u32_f32(float32x4_t __a) { return __gpucc_v128_cvt_f32_u32(__a); }
 
-/* All Q types have the same size, so a vector cast preserves all 128 bits. */
-#define __GPUCC_NEON_REINTERPRET(__dst, __type, __src, __vec) \
-    static __inline__ __type vreinterpretq_##__dst##_##__src(__vec##_t __a) { \
-        return (__type)__a; \
-    }
-#define __GPUCC_NEON_REINTERPRET_FROM(__s, __v, __t, __n) \
-    __GPUCC_NEON_REINTERPRET(s8,  int8x16_t,   __s, __v) \
-    __GPUCC_NEON_REINTERPRET(u8,  uint8x16_t,  __s, __v) \
-    __GPUCC_NEON_REINTERPRET(s16, int16x8_t,   __s, __v) \
-    __GPUCC_NEON_REINTERPRET(u16, uint16x8_t,  __s, __v) \
-    __GPUCC_NEON_REINTERPRET(s32, int32x4_t,   __s, __v) \
-    __GPUCC_NEON_REINTERPRET(u32, uint32x4_t,  __s, __v) \
-    __GPUCC_NEON_REINTERPRET(s64, int64x2_t,   __s, __v) \
-    __GPUCC_NEON_REINTERPRET(u64, uint64x2_t,  __s, __v) \
-    __GPUCC_NEON_REINTERPRET(f32, float32x4_t, __s, __v) \
-    __GPUCC_NEON_REINTERPRET(f64, float64x2_t, __s, __v)
-__GPUCC_NEON_Q_TYPES(__GPUCC_NEON_REINTERPRET_FROM)
-#undef __GPUCC_NEON_REINTERPRET_FROM
-#undef __GPUCC_NEON_REINTERPRET
+/* ACLE defines both directions of each distinct-type pair, but no
+ * identity reinterprets. Equal-size vector casts preserve all 128 bits. */
+#define __GPUCC_NEON_CAST_PAIR(__s1, __v1, __s2, __v2) \
+    static __inline__ __v1 vreinterpretq_##__s1##_##__s2(__v2 __a) { return (__v1)__a; } \
+    static __inline__ __v2 vreinterpretq_##__s2##_##__s1(__v1 __a) { return (__v2)__a; }
+#define __GPUCC_NEON_WITH_8(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s8, int8x16_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u8, uint8x16_t)
+#define __GPUCC_NEON_WITH_8_16(__s, __v) \
+    __GPUCC_NEON_WITH_8(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s16, int16x8_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u16, uint16x8_t)
+#define __GPUCC_NEON_WITH_8_32(__s, __v) \
+    __GPUCC_NEON_WITH_8_16(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s32, int32x4_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u32, uint32x4_t)
+#define __GPUCC_NEON_WITH_INTS(__s, __v) \
+    __GPUCC_NEON_WITH_8_32(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s64, int64x2_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u64, uint64x2_t)
+__GPUCC_NEON_CAST_PAIR(s8, int8x16_t, u8, uint8x16_t)
+__GPUCC_NEON_WITH_8(s16, int16x8_t)
+__GPUCC_NEON_WITH_8(u16, uint16x8_t)
+__GPUCC_NEON_CAST_PAIR(s16, int16x8_t, u16, uint16x8_t)
+__GPUCC_NEON_WITH_8_16(s32, int32x4_t)
+__GPUCC_NEON_WITH_8_16(u32, uint32x4_t)
+__GPUCC_NEON_CAST_PAIR(s32, int32x4_t, u32, uint32x4_t)
+__GPUCC_NEON_WITH_8_32(s64, int64x2_t)
+__GPUCC_NEON_WITH_8_32(u64, uint64x2_t)
+__GPUCC_NEON_CAST_PAIR(s64, int64x2_t, u64, uint64x2_t)
+__GPUCC_NEON_WITH_INTS(f32, float32x4_t)
+__GPUCC_NEON_WITH_INTS(f64, float64x2_t)
+__GPUCC_NEON_CAST_PAIR(f32, float32x4_t, f64, float64x2_t)
+#undef __GPUCC_NEON_WITH_INTS
+#undef __GPUCC_NEON_WITH_8_32
+#undef __GPUCC_NEON_WITH_8_16
+#undef __GPUCC_NEON_WITH_8
+#undef __GPUCC_NEON_CAST_PAIR
 
 /* --- Byte table lookup (TBL) / extension (TBX) ---
  * A TBL is a TBX with a zero destination. Read the object representations
@@ -917,70 +936,72 @@ __GPUCC_NEON_Q_8_32(__GPUCC_NEON_PAIRS)
 #undef __GPUCC_NEON_PAIRS
 #undef __GPUCC_NEON_PAIR
 
-/* LD1/ST1 with multiple registers transfer whole vectors consecutively. */
-#define __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, __k) \
+/* Compute offsets in bytes, never in a potentially unaligned scalar array.
+ * LD1/ST1 with multiple registers transfer whole vectors consecutively. */
+#define __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __k) \
     static __inline__ __v##x##__k##_t vld1q_##__s##_x##__k(const __t *__p) { \
+        const unsigned char *__in = (const unsigned char *)__p; \
         __v##x##__k##_t __r; \
         for (unsigned __i = 0; __i < __k; ++__i) \
-            __r.val[__i] = vld1q_##__s(__p + __i * __n); \
+            __r.val[__i] = (__v##_t)vld1q_u8(__in + 16 * __i); \
         return __r; \
     } \
     static __inline__ void vst1q_##__s##_x##__k(__t *__p, __v##x##__k##_t __a) { \
+        unsigned char *__out = (unsigned char *)__p; \
         for (unsigned __i = 0; __i < __k; ++__i) \
-            vst1q_##__s(__p + __i * __n, __a.val[__i]); \
+            vst1q_u8(__out + 16 * __i, (uint8x16_t)__a.val[__i]); \
     }
 
 /* LD2/ST2 are even/odd splits and their inverse, including for 64-bit lanes. */
-#define __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t, __n) \
+#define __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t) \
     static __inline__ __v##x2_t vld2q_##__s(const __t *__p) { \
-        __v##_t __a = vld1q_##__s(__p); \
-        __v##_t __b = vld1q_##__s(__p + __n); \
+        __v##x2_t __a = vld1q_##__s##_x2(__p); \
         __v##x2_t __r; \
-        __r.val[0] = vuzp1q_##__s(__a, __b); \
-        __r.val[1] = vuzp2q_##__s(__a, __b); \
+        __r.val[0] = vuzp1q_##__s(__a.val[0], __a.val[1]); \
+        __r.val[1] = vuzp2q_##__s(__a.val[0], __a.val[1]); \
         return __r; \
     } \
     static __inline__ void vst2q_##__s(__t *__p, __v##x2_t __a) { \
-        vst1q_##__s(__p, vzip1q_##__s(__a.val[0], __a.val[1])); \
-        vst1q_##__s(__p + __n, vzip2q_##__s(__a.val[0], __a.val[1])); \
+        __v##x2_t __r; \
+        __r.val[0] = vzip1q_##__s(__a.val[0], __a.val[1]); \
+        __r.val[1] = vzip2q_##__s(__a.val[0], __a.val[1]); \
+        vst1q_##__s##_x2(__p, __r); \
     }
 
 /* For LD3/LD4 and ST3/ST4, lane i of vector j belongs to element k*i+j.
- * Copy the representation (including floating-point payloads) through bytes:
- * no alignment assumptions and no dependency on libc in freestanding code. */
-#define __GPUCC_NEON_COPY_LANE(__dst, __src, __t) \
-    for (unsigned __b = 0; __b < sizeof(__t); ++__b) \
-        ((unsigned char *)(__dst))[__b] = ((const unsigned char *)(__src))[__b]
+ * Copy object representations (including floating-point payloads) through
+ * unsigned char, without depending on libc in freestanding code. */
 #define __GPUCC_NEON_STRIDED(__s, __v, __t, __n, __k) \
     static __inline__ __v##x##__k##_t vld##__k##q_##__s(const __t *__p) { \
+        const unsigned char *__in = (const unsigned char *)__p; \
         __v##x##__k##_t __r; \
-        __t __buf[__n]; \
         for (unsigned __j = 0; __j < __k; ++__j) { \
+            unsigned char *__out = (unsigned char *)&__r.val[__j]; \
             for (unsigned __i = 0; __i < __n; ++__i) \
-                __GPUCC_NEON_COPY_LANE(__buf + __i, __p + __k * __i + __j, __t); \
-            __r.val[__j] = vld1q_##__s(__buf); \
+                for (unsigned __b = 0; __b < sizeof(__t); ++__b) \
+                    __out[__i * sizeof(__t) + __b] = __in[(__k * __i + __j) * sizeof(__t) + __b]; \
         } \
         return __r; \
     } \
     static __inline__ void vst##__k##q_##__s(__t *__p, __v##x##__k##_t __a) { \
-        __t __buf[__n]; \
+        unsigned char *__out = (unsigned char *)__p; \
         for (unsigned __j = 0; __j < __k; ++__j) { \
-            vst1q_##__s(__buf, __a.val[__j]); \
+            const unsigned char *__in = (const unsigned char *)&__a.val[__j]; \
             for (unsigned __i = 0; __i < __n; ++__i) \
-                __GPUCC_NEON_COPY_LANE(__p + __k * __i + __j, __buf + __i, __t); \
+                for (unsigned __b = 0; __b < sizeof(__t); ++__b) \
+                    __out[(__k * __i + __j) * sizeof(__t) + __b] = __in[__i * sizeof(__t) + __b]; \
         } \
     }
 #define __GPUCC_NEON_TRANSFERS(__s, __v, __t, __n) \
-    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, 2) \
-    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, 3) \
-    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, 4) \
-    __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t, __n) \
+    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, 2) \
+    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, 3) \
+    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, 4) \
+    __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t) \
     __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 3) \
     __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 4)
 __GPUCC_NEON_Q_TYPES(__GPUCC_NEON_TRANSFERS)
 #undef __GPUCC_NEON_TRANSFERS
 #undef __GPUCC_NEON_STRIDED
-#undef __GPUCC_NEON_COPY_LANE
 #undef __GPUCC_NEON_INTERLEAVED_2
 #undef __GPUCC_NEON_CONTIGUOUS
 #undef __GPUCC_NEON_Q_TYPES
