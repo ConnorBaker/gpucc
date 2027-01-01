@@ -1644,14 +1644,6 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     members.push(bf);
                 }
             } else if commas.is_empty() {
-                if field_stmt_attrs.is_packed {
-                    members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
-                }
-                if let Some(al) = eff_field_align {
-                    members.push(HirAggMemberSpec::LayoutAttr(
-                        HirAggLayoutAttr::FieldAlign(al),
-                    ));
-                }
                 let decl = parse_c99_declarator(src, tokens, dyck, f_idx, semi, types, type_subst)?
                     .ok_or_else(|| {
                         format!(
@@ -1665,6 +1657,18 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     Some(elem) => types.intern_array(elem, 0),
                     None => decl.ty,
                 };
+                let nat_al = types.align_of(member_ty).max(1);
+                let is_underaligned_td = !field_stmt_attrs.is_packed
+                    && field_stmt_attrs.aligned.is_none()
+                    && eff_field_align.is_some_and(|al| al < nat_al);
+                if field_stmt_attrs.is_packed || is_underaligned_td {
+                    members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
+                }
+                if let Some(al) = eff_field_align {
+                    members.push(HirAggMemberSpec::LayoutAttr(
+                        HirAggLayoutAttr::FieldAlign(al),
+                    ));
+                }
                 members.push(HirAggMemberSpec::Regular(decl.name, member_ty));
             } else {
                 // Multi-field declaration `BaseType a, *b, arr[4];`: extract base type before first field name!
@@ -1704,7 +1708,10 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     Some(elem) => types.intern_array(elem, 0),
                     None => first_decl.ty,
                 };
-                if field_stmt_attrs.is_packed {
+                let first_underaligned_td = !field_stmt_attrs.is_packed
+                    && field_stmt_attrs.aligned.is_none()
+                    && eff_field_align.is_some_and(|al| al < types.align_of(first_ty).max(1));
+                if field_stmt_attrs.is_packed || first_underaligned_td {
                     members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
                 }
                 if let Some(al) = eff_field_align {
@@ -1716,7 +1723,10 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                 for (ci, &cpos) in commas.iter().enumerate() {
                     let seg_s = cpos + 1;
                     let seg_e = commas.get(ci + 1).copied().unwrap_or(semi);
-                    if field_stmt_attrs.is_packed {
+                    let sub_underaligned_td = !field_stmt_attrs.is_packed
+                        && field_stmt_attrs.aligned.is_none()
+                        && eff_field_align.is_some_and(|al| al < types.align_of(base_ty).max(1));
+                    if field_stmt_attrs.is_packed || sub_underaligned_td {
                         members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
                     }
                     if let Some(al) = eff_field_align {
@@ -3372,6 +3382,34 @@ fn infer_stmt_expr_type_unevaluated(
             };
 
         if !shadowed_expr && decl_s + 1 < semi {
+            // Block-scope `[extern] Ret fn(Params...);` function prototype declaration!
+            if tokens.kinds[semi - 1] == TokKind::RParen {
+                let open_p = dyck.match_idx[semi - 1] as usize;
+                if open_p >= decl_s + 2 && tokens.kinds[open_p - 1] == TokKind::Ident {
+                    let name_tok = open_p - 1;
+                    let known = local_types.known_type_names();
+                    if let Some(rspec) =
+                        try_parse_type_slice(src, tokens, decl_s, name_tok, &known)
+                        && crate::hir::parse_param_list(
+                            src,
+                            tokens,
+                            dyck,
+                            open_p,
+                            &mut local_types,
+                            &empty_subst,
+                        )
+                        .is_ok()
+                    {
+                        let rty = local_types.resolve_parsed_type(&rspec, &empty_subst)?;
+                        let fn_name = tokens.text(src, name_tok).to_string();
+                        local_types.func_ret_types.insert(fn_name, rty);
+                        last_ty = HirTypeTable::VOID;
+                        cur = semi + 1;
+                        continue;
+                    }
+                }
+            }
+
             let commas: Vec<usize> = (decl_s..semi)
                 .filter(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma)
                 .collect();
@@ -4134,7 +4172,12 @@ pub(crate) fn eval_const_node(
         ExprNodeKind::SizeofType(spec) => {
             let mut tmp_types = types.clone();
             let tid = tmp_types.resolve_parsed_type(spec, &FxHashMap::default())?;
-            Ok(ConstVal::int(tmp_types.size_of(tid) as i64, true, true))
+            let sz = if tid == HirTypeTable::VOID {
+                1
+            } else {
+                tmp_types.size_of(tid) as i64
+            };
+            Ok(ConstVal::int(sz, true, true))
         }
         ExprNodeKind::AlignofType(spec) => {
             let mut tmp_types = types.clone();
@@ -4143,7 +4186,7 @@ pub(crate) fn eval_const_node(
             if let ParsedTypeSpec::Named(nm) = spec
                 && let Some(&td_al) = tmp_types.typedef_alignments.get(nm)
             {
-                al = al.max(td_al);
+                al = td_al;
             }
             Ok(ConstVal::int(al as i64, true, true))
         }
@@ -4455,7 +4498,12 @@ pub(crate) fn eval_const_node(
                     let ety = infer_const_sizeof_expr_type(
                         src, tokens, dyck, tree, rhs, &mut tmp_types, sym_ty,
                     )?;
-                    Ok(ConstVal::int(tmp_types.size_of(ety) as i64, true, true))
+                    let sz = if ety == HirTypeTable::VOID {
+                        1
+                    } else {
+                        tmp_types.size_of(ety) as i64
+                    };
+                    Ok(ConstVal::int(sz, true, true))
                 }
                 UnaryExprOp::AlignofExpr => {
                     let mut tmp_types = types.clone();

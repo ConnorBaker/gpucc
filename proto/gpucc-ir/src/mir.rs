@@ -657,7 +657,7 @@ impl MirInst {
         (
             uses,
             defs,
-            matches!(self.op, MirOp::Call | MirOp::CallIndirect),
+            matches!(self.op, MirOp::Call | MirOp::CallIndirect | MirOp::EhPad),
         )
     }
 }

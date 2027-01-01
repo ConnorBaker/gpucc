@@ -511,7 +511,7 @@ pub fn parse_c11_alignas_at(
                 if let ParsedTypeSpec::Named(ref nm) = spec
                     && let Some(&td_al) = tmp.typedef_alignments.get(nm)
                 {
-                    al = al.max(td_al);
+                    al = td_al;
                 }
                 out.aligned = Some(out.aligned.unwrap_or(1).max(al));
                 return Ok(rp + 1);

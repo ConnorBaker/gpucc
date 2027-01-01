@@ -1182,6 +1182,9 @@ impl CxxParser {
         let mut segments = Vec::new();
         loop {
             let _ = cur.eat_kind(TokKind::KwTemplate);
+            if matches!(cur.peek_text(), "operator" | "new" | "delete" | "throw") {
+                return Err(format!("`{}` cannot appear in a type name", cur.peek_text()));
+            }
             let seg = self.expect_ident(cur)?;
             let targs = if cur.peek_kind() == Some(TokKind::Lt) {
                 Some(self.parse_template_arg_list(cur, known_tps)?)
@@ -1208,6 +1211,18 @@ impl CxxParser {
         let mut segments = Vec::new();
         loop {
             let _ = cur.eat_kind(TokKind::KwTemplate);
+            if cur.is_word("operator") {
+                let fname = self.parse_func_or_operator_unqualified_name(cur)?.0;
+                let targs = if cur.peek_kind() == Some(TokKind::Lt)
+                    && self.can_parse_template_args_in_expr(cur, &fname, known_tps)
+                {
+                    Some(self.parse_template_arg_list(cur, known_tps)?)
+                } else {
+                    None
+                };
+                segments.push((fname, targs));
+                break;
+            }
             let seg = self.expect_ident(cur)?;
             let targs = if cur.peek_kind() == Some(TokKind::Lt)
                 && self.can_parse_template_args_in_expr(cur, &seg, known_tps)

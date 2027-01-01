@@ -107,7 +107,7 @@ impl CxxParser {
                 if cur.eat_kind(TokKind::Assign) {
                     let mut target = self.parse_type_expr(cur, local_tps)?;
                     target = peel_type_attrs(target, &mut u_attrs);
-                    let had_vec = u_attrs.vector_bytes.is_some();
+                    let _had_vec = u_attrs.vector_bytes.is_some();
                     if let Some(vb) = u_attrs.vector_bytes.take() {
                         target = CxxTypeExpr::VectorBytes {
                             elem: Box::new(target),
@@ -116,11 +116,12 @@ impl CxxParser {
                     }
                     cur.expect_kind(TokKind::Semi)?;
                     local_tps.push(name.clone());
+                    let has_align = !u_attrs.align_specs.is_empty();
                     return Ok(CxxStmt::UsingAlias {
                         name,
                         target,
                         align_specs: u_attrs.align_specs,
-                        allow_underalign: had_vec || u_attrs.is_packed,
+                        allow_underalign: has_align || u_attrs.is_packed,
                     });
                 }
             }
@@ -146,7 +147,7 @@ impl CxxParser {
             };
             target = peel_type_attrs(target, &mut t_attrs);
             t_attrs.merge(self.parse_cxx_attrs(cur, local_tps, true)?);
-            let had_vec = t_attrs.vector_bytes.is_some();
+            let _had_vec = t_attrs.vector_bytes.is_some();
             if let Some(vb) = t_attrs.vector_bytes.take() {
                 target = CxxTypeExpr::VectorBytes {
                     elem: Box::new(target),
@@ -155,11 +156,12 @@ impl CxxParser {
             }
             cur.expect_kind(TokKind::Semi)?;
             local_tps.push(name.clone());
+            let has_align = !t_attrs.align_specs.is_empty();
             return Ok(CxxStmt::UsingAlias {
                 name,
                 target,
                 align_specs: t_attrs.align_specs,
-                allow_underalign: had_vec || t_attrs.is_packed,
+                allow_underalign: has_align || t_attrs.is_packed,
             });
         }
 
@@ -694,7 +696,17 @@ impl CxxParser {
             && !has_shared
             && (matches!(
                 cur.peek_text(),
-                "true" | "false" | "nullptr" | "this" | "sizeof" | "alignof" | "__alignof__"
+                "true"
+                    | "false"
+                    | "nullptr"
+                    | "this"
+                    | "sizeof"
+                    | "alignof"
+                    | "__alignof__"
+                    | "operator"
+                    | "new"
+                    | "delete"
+                    | "throw"
             ) || (cur.is_builtin_call_head()
                 && TypeTraitKind::from_builtin_name(cur.peek_text()).is_some()))
         {
@@ -1554,6 +1566,9 @@ impl CxxParser {
                 | TokKind::Plus
                 | TokKind::Bang
                 | TokKind::Tilde
+                | TokKind::PlusPlus
+                | TokKind::MinusMinus
+                | TokKind::KwSizeof
         )
     }
 
@@ -1762,6 +1777,49 @@ impl CxxParser {
             }
             let e = self.parse_prefix_expr(cur, known_tps, false)?;
             return Ok(CxxExpr::AlignofExpr(Box::new(e)));
+        }
+
+        // `__builtin_offsetof(Type, member.sub[idx]...)` (`<cstddef>` `offsetof(T, m)` in C++)
+        if cur.eat_word("__builtin_offsetof") {
+            if cur.peek_kind() != Some(TokKind::LParen) {
+                return Err("expected `(` after `__builtin_offsetof`".to_string());
+            }
+            let lp = cur.pos;
+            let rp = cur.dyck.match_idx[lp] as usize;
+            cur.pos = rp + 1;
+            let inner_d = cur.dyck.depth[lp] + 1;
+            let comma_pos = ((lp + 1)..rp)
+                .find(|&k| cur.dyck.depth[k] == inner_d && cur.tokens.kinds[k] == TokKind::Comma)
+                .ok_or_else(|| "`__builtin_offsetof` expects `(type, member)`".to_string())?;
+            let mut tcur = cur.sub_cursor(lp + 1, comma_pos);
+            let ty = self.parse_type_expr(&mut tcur, known_tps)?;
+            if !tcur.is_eof() {
+                return Err("unexpected tokens after type in `__builtin_offsetof`".to_string());
+            }
+            let mut dcur = cur.sub_cursor(comma_pos + 1, rp);
+            let first_field = self.expect_ident(&mut dcur)?;
+            let mut steps = vec![CxxOffsetofStep::Field(first_field)];
+            while !dcur.is_eof() {
+                if dcur.eat_kind(TokKind::Dot) {
+                    steps.push(CxxOffsetofStep::Field(self.expect_ident(&mut dcur)?));
+                } else if dcur.peek_kind() == Some(TokKind::LBracket) {
+                    let lb = dcur.pos;
+                    let rb = dcur.dyck.match_idx[lb] as usize;
+                    let mut icur = dcur.sub_cursor(lb + 1, rb);
+                    dcur.pos = rb + 1;
+                    let idx_e = self.parse_expr(&mut icur, known_tps)?;
+                    steps.push(CxxOffsetofStep::Index(Box::new(idx_e)));
+                } else {
+                    return Err(format!(
+                        "unexpected token `{}` in `__builtin_offsetof` designator",
+                        dcur.peek_text()
+                    ));
+                }
+            }
+            return Ok(CxxExpr::Offsetof {
+                ty: Box::new(ty),
+                steps,
+            });
         }
 
         // C++ named casts: `static_cast<T>(e)`, `reinterpret_cast<T>(e)`, `const_cast<T>(e)`, `dynamic_cast<T>(e)`

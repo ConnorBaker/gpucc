@@ -615,7 +615,7 @@ fn register_cxx_constant_var<B: ComputeBackend + Clone>(
             .map(|s| NameSegment::ident(s.clone()))
             .collect();
         segs.push(NameSegment::ident(cvar.name.clone()));
-        mangle_global_var(AbiLinkage::CxxItanium, &segs)
+        types::postprocess_vector_mangling(mangle_global_var(AbiLinkage::CxxItanium, &segs))
     };
     let fq = join_ns_name(&cvar.ns_path, &cvar.name);
 

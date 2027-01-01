@@ -181,6 +181,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     self.resolve_type_with_effective_align(te, ns, cur_class, env)?;
                 Ok(ConstExpr::Lit(ConstVal::u64(u64::from(eff_al.max(1)))))
             }
+            CxxExpr::Offsetof { ty, steps } => {
+                let root_ty = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                let off = self.eval_cxx_offsetof_steps(&root_ty, steps, ns, cur_class, env)?;
+                Ok(ConstExpr::Lit(ConstVal::u64(off)))
+            }
             CxxExpr::AlignofExpr(inner) => {
                 let local_tys: FxHashMap<String, CxxType> = match &self.fn_param_scope {
                     Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
@@ -1181,6 +1186,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxExpr::SizeofType(ty) | CxxExpr::AlignofType(ty) => {
                 Self::type_expr_mentions_pack(ty, env)
             }
+            CxxExpr::Offsetof { ty, steps } => {
+                Self::type_expr_mentions_pack(ty, env)
+                    || steps.iter().any(|s| match s {
+                        CxxOffsetofStep::Field(_) => false,
+                        CxxOffsetofStep::Index(e) => Self::expr_mentions_pack(e, env),
+                    })
+            }
             CxxExpr::TypeTrait { args, .. } => {
                 args.iter().any(|t| Self::type_expr_mentions_pack(t, env))
             }
@@ -1274,6 +1286,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }),
             CxxExpr::SizeofType(ty) | CxxExpr::AlignofType(ty) => {
                 Self::find_type_pack_arity(ty, env)
+            }
+            CxxExpr::Offsetof { ty, steps } => {
+                Self::find_type_pack_arity(ty, env).or_else(|| {
+                    steps.iter().find_map(|s| match s {
+                        CxxOffsetofStep::Field(_) => None,
+                        CxxOffsetofStep::Index(e) => Self::find_pack_arity(e, env),
+                    })
+                })
             }
             CxxExpr::TypeTrait { args, .. } => {
                 args.iter().find_map(|t| Self::find_type_pack_arity(t, env))
@@ -1492,6 +1512,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxExpr::AlignofType(ty) => {
                 CxxExpr::AlignofType(self.subst_type_pack_elem(ty, elem_idx, env))
             }
+            CxxExpr::Offsetof { ty, steps } => CxxExpr::Offsetof {
+                ty: Box::new(self.subst_type_pack_elem(ty, elem_idx, env)),
+                steps: steps
+                    .iter()
+                    .map(|s| match s {
+                        CxxOffsetofStep::Field(f) => CxxOffsetofStep::Field(f.clone()),
+                        CxxOffsetofStep::Index(e) => {
+                            CxxOffsetofStep::Index(Box::new(self.subst_pack_elem(e, elem_idx, env)))
+                        }
+                    })
+                    .collect(),
+            },
             CxxExpr::AlignofExpr(e) => {
                 CxxExpr::AlignofExpr(Box::new(self.subst_pack_elem(e, elem_idx, env)))
             }
@@ -1662,5 +1694,81 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
         }
         Ok(out)
+    }
+
+    /// Evaluate `__builtin_offsetof(Type, member.sub[idx]...)` across C++ records, base subobjects,
+    /// and fixed-size array members while rejecting bit-field designators.
+    pub(super) fn eval_cxx_offsetof_steps(
+        &mut self,
+        root_ty: &CxxType,
+        steps: &[CxxOffsetofStep],
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<u64, String> {
+        if steps.is_empty() {
+            return Err("empty member designator in `__builtin_offsetof`".to_string());
+        }
+        let mut cur_ty = root_ty.non_ref().unqualified().clone();
+        let mut total_off: u64 = 0;
+        let locals = env.to_constexpr_locals();
+        for step in steps {
+            match step {
+                CxxOffsetofStep::Field(fname) => {
+                    let CxxType::Class(cid) = *cur_ty.unqualified() else {
+                        return Err(
+                            "`__builtin_offsetof` target is not a class, struct, or union"
+                                .to_string(),
+                        );
+                    };
+                    let Some((owner_cid, hir_fidx, fty)) =
+                        self.find_field_in_hierarchy(cid, fname)
+                    else {
+                        return Err(format!(
+                            "no member named `{fname}` in `{}` for `__builtin_offsetof`",
+                            self.classes[cid.0 as usize].canonical_key
+                        ));
+                    };
+                    if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                        return Err(format!(
+                            "cannot apply `__builtin_offsetof` to bit-field `{fname}`"
+                        ));
+                    }
+                    let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
+                    let owner_sid = self.classes[owner_cid.0 as usize].struct_id;
+                    let field_off =
+                        self.types.structs[owner_sid.0 as usize].layout.field_offsets[hir_fidx as usize];
+                    total_off = total_off
+                        .checked_add(u64::from(base_off) + u64::from(field_off))
+                        .ok_or_else(|| "`__builtin_offsetof` byte offset overflow".to_string())?;
+                    cur_ty = fty;
+                }
+                CxxOffsetofStep::Index(idx_expr) => {
+                    let CxxType::Array(elem_ty, _) = cur_ty.unqualified().clone() else {
+                        return Err(
+                            "`[...]` in `__builtin_offsetof` applied to non-array member"
+                                .to_string(),
+                        );
+                    };
+                    let idx_val = self
+                        .eval_cxx_constexpr(idx_expr, ns, cur_class, env, &locals)?
+                        .as_i64()?;
+                    if idx_val < 0 {
+                        return Err("negative array index in `__builtin_offsetof`".to_string());
+                    }
+                    let elem_hir =
+                        elem_ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                    let stride = u64::from(self.types.size_of(elem_hir));
+                    let delta = (idx_val as u64)
+                        .checked_mul(stride)
+                        .ok_or_else(|| "`__builtin_offsetof` array offset overflow".to_string())?;
+                    total_off = total_off
+                        .checked_add(delta)
+                        .ok_or_else(|| "`__builtin_offsetof` byte offset overflow".to_string())?;
+                    cur_ty = *elem_ty;
+                }
+            }
+        }
+        Ok(total_off)
     }
 }

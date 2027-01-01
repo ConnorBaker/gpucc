@@ -740,15 +740,21 @@ fn emit_aarch64_function(
     let mut fixups: Vec<BranchFixup> = Vec::new();
 
     // --- Emit Prologue (elided completely for frameless leaf functions!) ---
+    let mut frame_alloc_off = 0u32;
+    let mut fp_save_off = 0u32;
+    let mut fp_setup_off = 0u32;
     if !frame.is_frameless_leaf {
         emit_adjust_sp(&mut code, true, frame.total_frame_size);
+        frame_alloc_off = code.len() as u32;
         if frame.fp_lr_off <= 504 {
             push_u32(&mut code, enc_stp_u64(29, 30, 31, frame.fp_lr_off));
         } else {
             emit_sp_str_u64(&mut code, 29, frame.fp_lr_off, SCRATCH0);
             emit_sp_str_u64(&mut code, 30, frame.fp_lr_off + 8, SCRATCH0);
         }
+        fp_save_off = code.len() as u32;
         emit_add_sp_offset(&mut code, 29, frame.fp_lr_off);
+        fp_setup_off = code.len() as u32;
 
         for (idx, &reg) in frame.reg_plan.used_callee_saved.iter().enumerate() {
             let off = frame.callee_gpr_off + (idx as u32) * 8;
@@ -915,9 +921,9 @@ fn emit_aarch64_function(
             .map(|(i, &reg)| (64 + u16::from(reg), (frame.callee_fpr_off + 8 * i as u32) as i32 - total))
             .collect();
         plan.prologue = PrologueOffsets {
-            frame_alloc: 4,
-            fp_save: 8,
-            fp_setup: 12,
+            frame_alloc: frame_alloc_off,
+            fp_save: fp_save_off,
+            fp_setup: fp_setup_off,
             callee_saves: prologue_end,
         };
     }

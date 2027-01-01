@@ -706,16 +706,20 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     return self.emit_call_to_func_instance(fid, None, &lowered_args, scope, out);
                 }
                 Err(user_err) => {
-                    if qn.segments.len() == 1
-                        && qn.segments[0].1.is_none()
-                        && let Some(cval) = self.try_lower_builtin_cudart_host_call(
+                    if qn.segments.len() == 1 && qn.segments[0].1.is_none() {
+                        if let Some(cval) = self.try_lower_builtin_cudart_host_call(
                             &qn.segments[0].0,
                             &lowered_args,
                             scope,
                             out,
-                        )?
-                    {
-                        return Ok(cval);
+                        )? {
+                            return Ok(cval);
+                        }
+                        if let Some(aval) =
+                            self.try_lower_implicit_global_alloc_call(&qn.segments[0].0, &lowered_args)?
+                        {
+                            return Ok(aval);
+                        }
                     }
                     return Err(user_err);
                 }
@@ -1260,6 +1264,80 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_lval: false,
             lval: None,
         }))
+    }
+
+    fn try_lower_implicit_global_alloc_call(
+        &mut self,
+        name: &str,
+        args: &[LoweredVal],
+    ) -> Result<Option<LoweredVal>, String> {
+        let void_ptr = self.compiler.types.intern_ptr(HirTypeTable::VOID);
+        let void_ptr_cxx = CxxType::Ptr(Box::new(CxxType::void()));
+        match (name, args.len()) {
+            ("operator new" | "operator new[]", 1)
+                if CxxCompiler::<B>::type_is_integral(args[0].cxx_ty.non_ref().unqualified()) =>
+            {
+                let sym = if name == "operator new[]" {
+                    "_Znam"
+                } else {
+                    "_Znwm"
+                };
+                let sz = self.coerce_hir_op(args[0].op, HirTypeTable::U64);
+                let call = self.emit_runtime_call(sym, void_ptr, &[HirTypeTable::U64], &[sz]);
+                Ok(Some(LoweredVal {
+                    op: call,
+                    cxx_ty: void_ptr_cxx,
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            ("operator delete" | "operator delete[]", 1 | 2) => {
+                let p0_ok = matches!(
+                    args[0].cxx_ty.non_ref().decay().unqualified(),
+                    CxxType::Ptr(_) | CxxType::Builtin(BuiltinType::Nullptr)
+                );
+                let p1_ok = args.len() == 1
+                    || CxxCompiler::<B>::type_is_integral(args[1].cxx_ty.non_ref().unqualified());
+                if !p0_ok || !p1_ok {
+                    return Ok(None);
+                }
+                let p_void = self.coerce_hir_op(args[0].op, void_ptr);
+                let call = match (name == "operator delete[]", args.len()) {
+                    (false, 1) => {
+                        self.emit_runtime_call("_ZdlPv", HirTypeTable::VOID, &[void_ptr], &[p_void])
+                    }
+                    (true, 1) => {
+                        self.emit_runtime_call("_ZdaPv", HirTypeTable::VOID, &[void_ptr], &[p_void])
+                    }
+                    (false, 2) => {
+                        let sz = self.coerce_hir_op(args[1].op, HirTypeTable::U64);
+                        self.emit_runtime_call(
+                            "_ZdlPvm",
+                            HirTypeTable::VOID,
+                            &[void_ptr, HirTypeTable::U64],
+                            &[p_void, sz],
+                        )
+                    }
+                    (true, 2) => {
+                        let sz = self.coerce_hir_op(args[1].op, HirTypeTable::U64);
+                        self.emit_runtime_call(
+                            "_ZdaPvm",
+                            HirTypeTable::VOID,
+                            &[void_ptr, HirTypeTable::U64],
+                            &[p_void, sz],
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                Ok(Some(LoweredVal {
+                    op: call,
+                    cxx_ty: CxxType::void(),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn try_lower_builtin_cudart_host_call(
@@ -2671,6 +2749,13 @@ pub(super) fn collect_referenced_idents_in_expr(
         | CxxExpr::AlignofExpr(e)
         | CxxExpr::NoexceptExpr(e)
         | CxxExpr::IntegerPack(e) => collect_referenced_idents_in_expr(e, bound, out),
+        CxxExpr::Offsetof { steps, .. } => {
+            for s in steps {
+                if let CxxOffsetofStep::Index(e) = s {
+                    collect_referenced_idents_in_expr(e, bound, out);
+                }
+            }
+        }
         CxxExpr::Binary { lhs, rhs, .. } | CxxExpr::Index { base: lhs, index: rhs } => {
             collect_referenced_idents_in_expr(lhs, bound, out);
             collect_referenced_idents_in_expr(rhs, bound, out);

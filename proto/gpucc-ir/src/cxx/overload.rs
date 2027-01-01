@@ -1404,6 +1404,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
                 Ok((CxxType::Builtin(BuiltinType::ULong), ValueCat::PrValue, false))
             }
+            CxxExpr::Offsetof { ty, steps } => {
+                let root_ty = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                let _ = self.eval_cxx_offsetof_steps(&root_ty, steps, ns, cur_class, env)?;
+                Ok((CxxType::Builtin(BuiltinType::ULong), ValueCat::PrValue, false))
+            }
             CxxExpr::SizeofExpr(inner) | CxxExpr::AlignofExpr(inner) => {
                 let (ty, _, _) =
                     self.infer_expr_unevaluated_ext(inner, local_tys, ns, cur_class, env)?;
@@ -2485,9 +2490,39 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     Ok((rty, nt)) => {
                         return Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || !nt));
                     }
-                    Err(e) => super::types::sfinae_trace(|| {
-                        format!("unevaluated call `{}` rejected: {e}", qn.segments.last().unwrap().0)
-                    }),
+                    Err(e) => {
+                        if qn.segments.len() == 1 && qn.segments[0].1.is_none() {
+                            match (qn.segments[0].0.as_str(), arg_tys.len()) {
+                                ("operator new" | "operator new[]", 1)
+                                    if Self::type_is_integral(arg_tys[0].non_ref().unqualified()) =>
+                                {
+                                    return Ok((
+                                        CxxType::Ptr(Box::new(CxxType::void())),
+                                        ValueCat::PrValue,
+                                        true,
+                                    ));
+                                }
+                                ("operator delete" | "operator delete[]", 1 | 2)
+                                    if matches!(
+                                        arg_tys[0].non_ref().decay().unqualified(),
+                                        CxxType::Ptr(_) | CxxType::Builtin(BuiltinType::Nullptr)
+                                    ) && (arg_tys.len() == 1
+                                        || Self::type_is_integral(
+                                            arg_tys[1].non_ref().unqualified(),
+                                        )) =>
+                                {
+                                    return Ok((CxxType::void(), ValueCat::PrValue, args_throw));
+                                }
+                                _ => {}
+                            }
+                        }
+                        super::types::sfinae_trace(|| {
+                            format!(
+                                "unevaluated call `{}` rejected: {e}",
+                                qn.segments.last().unwrap().0
+                            )
+                        });
+                    }
                 }
             }
         }

@@ -1417,6 +1417,21 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return Ok(Some(resolved));
                 }
             }
+            let owner_fq = join_ns_name(
+                &self.classes[c.0 as usize].ns_path,
+                &self.classes[c.0 as usize].name,
+            );
+            let nested_fq = format!("{owner_fq}::{member_name}");
+            if self.class_groups.contains_key(&nested_fq) {
+                let nested_cid = self.instantiate_or_get_class(
+                    &nested_fq,
+                    raw_targs,
+                    caller_ns,
+                    caller_class,
+                    caller_env,
+                )?;
+                return Ok(Some(CxxType::Class(nested_cid)));
+            }
             cur = self.classes[c.0 as usize].base_class;
         }
         Ok(None)

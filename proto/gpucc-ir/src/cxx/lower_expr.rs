@@ -322,6 +322,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     lval: None,
                 })
             }
+            CxxExpr::Offsetof { ty, steps } => {
+                let root_ty = self.resolve_local_or_global_type(ty, scope)?;
+                let off = self.compiler.eval_cxx_offsetof_steps(
+                    &root_ty,
+                    steps,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                )?;
+                let op = self.push_op(HirOpKind::ConstInt(off as i64), HirTypeTable::U64);
+                Ok(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::Builtin(BuiltinType::ULong),
+                    is_lval: false,
+                    lval: None,
+                })
+            }
             CxxExpr::AlignofExpr(inner) => {
                 let local_tys = self.collect_local_var_types(scope);
                 let (ty, _, _) = self.compiler.infer_expr_unevaluated_ext(

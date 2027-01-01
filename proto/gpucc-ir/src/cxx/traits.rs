@@ -367,7 +367,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         })
     }
 
-    fn type_is_integral(ty: &CxxType) -> bool {
+    pub(super) fn type_is_integral(ty: &CxxType) -> bool {
         !ty.is_ref()
             && matches!(
                 ty.unqualified(),

@@ -493,10 +493,15 @@ impl HirTypeTable {
         if n == nat {
             return base;
         }
-        // Unaligned SIMD vector typedefs (`typedef float v4sf_u __attribute__((vector_size(16), aligned(1)));`)
-        // already lower to unaligned `ldr q` / `movdqu` loads and stores in host codegen.
-        if n < nat && matches!(self.get(base), HirType::Vector { .. }) && !self.is_long_double(base)
+        // Non-aggregate scalar & SIMD vector typedefs (`typedef uint16_t unalign16 __attribute__((aligned(1)));`,
+        // `typedef float v4sf_u __attribute__((vector_size(16), aligned(1)));`, `typedef int a64 __attribute__((aligned(64)));`)
+        // lower to unaligned-safe host loads/stores and record `typedef_alignments[alias] = n`
+        // so `_Alignof(alias)` and struct fields declared with `alias` match GCC byte-for-byte.
+        if n.is_power_of_two()
+            && !matches!(self.get(base), HirType::Struct(_))
+            && !self.is_long_double(base)
         {
+            self.typedef_alignments.insert(alias.to_string(), n);
             return base;
         }
         if let HirType::Struct(sid) = *self.get(base)
@@ -532,10 +537,6 @@ impl HirTypeTable {
             self.types.push(HirType::Struct(new_sid));
             self.struct_type_ids.insert(new_sid, tid);
             return tid;
-        }
-        if n > nat && n.is_power_of_two() && !matches!(self.get(base), HirType::Struct(_)) {
-            self.typedef_alignments.insert(alias.to_string(), n);
-            return base;
         }
         self.poisoned_typedefs.insert(
             alias.to_string(),
@@ -1264,11 +1265,14 @@ impl HirTypeTable {
         self.collect_struct_leaves(sid, 0, &mut leaves);
 
         let is_aligned_fp = |off: u32, ty: &HirType| -> bool {
-            (*ty == HirType::F32 && off % 4 == 0) || (*ty == HirType::F64 && off % 8 == 0)
+            (*ty == HirType::F32 && off % 4 == 0)
+                || (*ty == HirType::F64 && off % 8 == 0)
+                || (matches!(ty, HirType::Vector { .. }) && off == 0)
         };
         let mut saw_eb0 = false;
         let mut eb0_all_fp = true;
         let mut saw_eb1 = false;
+        let mut saw_nonvec_eb1 = false;
         let mut eb1_all_fp = true;
         for &(off, ref ty) in &leaves {
             if off < 8 {
@@ -1278,14 +1282,20 @@ impl HirTypeTable {
                 }
                 if matches!(ty, HirType::Vector { .. }) {
                     saw_eb1 = true;
-                    eb1_all_fp = false;
                 }
             } else {
                 saw_eb1 = true;
+                saw_nonvec_eb1 = true;
                 if !is_aligned_fp(off, ty) {
                     eb1_all_fp = false;
                 }
             }
+        }
+        // System V AMD64 §3.2.3: a 128-bit `Vector` contributes `(SSE, SSEUP)`; when merged with
+        // aligned `F32`/`F64` leaves in eightbyte 1 (e.g. `union { __m128 v; float f[4]; }` or
+        // `union { __m128i v; double d[2]; }`), `SSEUP + SSE = SSE` (`(%xmm0, %xmm1)`).
+        if saw_eb1 && !saw_nonvec_eb1 {
+            eb1_all_fp = false;
         }
         let sysv_eb0_sse = saw_eb0 && eb0_all_fp;
         let sysv_eb1_sse = size > 8 && saw_eb1 && eb1_all_fp;
@@ -4152,7 +4162,7 @@ fn parse_top_level_constant_var(
     })
 }
 
-fn parse_param_list(
+pub(crate) fn parse_param_list(
     src: &str,
     tokens: &TokTable,
     dyck: &DyckTree,
@@ -5720,10 +5730,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 .map(Some);
         }
 
-        // Block-scope `extern Ret fn(Params...);` function prototype declaration!
-        if has_extern && self.tokens.kinds[end - 1] == TokKind::RParen {
+        // Block-scope `[extern] Ret fn(Params...);` function prototype declaration!
+        if (has_extern || !has_static) && self.tokens.kinds[end - 1] == TokKind::RParen {
             let open_p = self.dyck.match_idx[end - 1] as usize;
-            if open_p > cur_start + 1 && self.tokens.kinds[open_p - 1] == TokKind::Ident {
+            if open_p >= cur_start + 2 && self.tokens.kinds[open_p - 1] == TokKind::Ident {
                 let name_tok = open_p - 1;
                 if let Some(rspec) = try_parse_type_slice(
                     self.src,
@@ -5732,29 +5742,41 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     name_tok,
                     &self.known_types,
                 ) {
-                    let fn_name = self.tokens.text(self.src, name_tok).to_string();
                     let rty = self.ctx.types.resolve_parsed_type(&rspec, self.type_subst)?;
-                    let (params, variadic) = parse_param_list(
-                        self.src,
-                        self.tokens,
-                        self.dyck,
-                        open_p,
-                        self.ctx.types,
-                        self.type_subst,
-                    )?;
-                    let ptys: Vec<TypeId> = params.into_iter().map(|(_, t)| t).collect();
-                    self.ctx.types.func_ret_types.insert(fn_name.clone(), rty);
-                    self.ctx
-                        .extra_func_sigs
-                        .insert(fn_name.clone(), (rty, ptys.clone(), ExecSpace::Host, variadic));
-                    self.ctx.auto_externs.push(HirExternFunc {
-                        name: fn_name,
-                        exec_space: ExecSpace::Host,
-                        ret_ty: rty,
-                        param_tys: ptys,
-                        variadic,
-                    });
-                    return Ok(Some(Vec::new()));
+                    let is_dim3_ctor = !has_extern
+                        && self
+                            .ctx
+                            .types
+                            .dim3_struct_and_type()
+                            .is_some_and(|(_, dt)| rty == dt)
+                        && !(open_p + 2 == end - 1
+                            && self.tokens.kinds[open_p + 1] == TokKind::KwVoid);
+                    if !is_dim3_ctor
+                        && let Ok((params, variadic)) = parse_param_list(
+                            self.src,
+                            self.tokens,
+                            self.dyck,
+                            open_p,
+                            self.ctx.types,
+                            self.type_subst,
+                        )
+                    {
+                        let fn_name = self.tokens.text(self.src, name_tok).to_string();
+                        let ptys: Vec<TypeId> = params.into_iter().map(|(_, t)| t).collect();
+                        self.ctx.types.func_ret_types.insert(fn_name.clone(), rty);
+                        self.ctx.extra_func_sigs.insert(
+                            fn_name.clone(),
+                            (rty, ptys.clone(), ExecSpace::Host, variadic),
+                        );
+                        self.ctx.auto_externs.push(HirExternFunc {
+                            name: fn_name,
+                            exec_space: ExecSpace::Host,
+                            ret_ty: rty,
+                            param_tys: ptys,
+                            variadic,
+                        });
+                        return Ok(Some(Vec::new()));
+                    }
                 }
             }
         }
@@ -6542,6 +6564,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let snap_strs = self.ctx.rodata_strings.len();
         let snap_insts = self.ctx.instantiation_requests.len();
         let snap_auto_ext = self.ctx.auto_externs.len();
+        let snap_extra_sigs = self.ctx.extra_func_sigs.clone();
+        let snap_fn_rets = self.ctx.types.func_ret_types.clone();
         let snap_tcalls = *self.ctx.total_template_calls;
 
         if let Ok(op) = self.lower_expr_span(start, end, scope)
@@ -6564,6 +6588,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.ctx.rodata_strings.truncate(snap_strs);
         self.ctx.instantiation_requests.truncate(snap_insts);
         self.ctx.auto_externs.truncate(snap_auto_ext);
+        *self.ctx.extra_func_sigs = snap_extra_sigs;
+        self.ctx.types.func_ret_types = snap_fn_rets;
         *self.ctx.total_template_calls = snap_tcalls;
         None
     }
@@ -7939,6 +7965,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let snap_lstats = self.ctx.local_static_globals.len();
         let snap_insts = self.ctx.instantiation_requests.len();
         let snap_auto_ext = self.ctx.auto_externs.len();
+        let snap_extra_sigs = self.ctx.extra_func_sigs.clone();
+        let snap_fn_rets = self.ctx.types.func_ret_types.clone();
         let snap_tcalls = *self.ctx.total_template_calls;
         let snap_labels = self.labels.clone();
         let snap_inline_asms = self.inline_asms.len();
@@ -7966,6 +7994,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.ctx.local_static_globals.truncate(snap_lstats);
         self.ctx.instantiation_requests.truncate(snap_insts);
         self.ctx.auto_externs.truncate(snap_auto_ext);
+        *self.ctx.extra_func_sigs = snap_extra_sigs;
+        self.ctx.types.func_ret_types = snap_fn_rets;
         *self.ctx.total_template_calls = snap_tcalls;
         self.labels = snap_labels;
         self.inline_asms.truncate(snap_inline_asms);
@@ -8318,7 +8348,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         self.ctx.types.structs[sid.0 as usize].name
                     ));
                 }
-                let sz = self.ctx.types.size_of(target_ty) as i64;
+                let sz = if target_ty == HirTypeTable::VOID {
+                    1
+                } else {
+                    self.ctx.types.size_of(target_ty) as i64
+                };
                 Ok(self.push_op(HirOpKind::ConstInt(sz), HirTypeTable::U64))
             }
             ExprNodeKind::AlignofType(spec) => {
@@ -8327,7 +8361,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 if let ParsedTypeSpec::Named(nm) = spec
                     && let Some(&td_al) = self.ctx.types.typedef_alignments.get(nm)
                 {
-                    al = al.max(td_al);
+                    al = td_al;
                 }
                 Ok(self.push_op(HirOpKind::ConstInt(al as i64), HirTypeTable::U64))
             }
@@ -8522,6 +8556,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         })?;
                         let val = if is_align {
                             self.ctx.types.align_of(expr_ty) as i64
+                        } else if expr_ty == HirTypeTable::VOID {
+                            1
                         } else {
                             self.ctx.types.size_of(expr_ty) as i64
                         };

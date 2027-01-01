@@ -320,7 +320,7 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                     cur_xmm = 0;
                     cur_stack = 0;
                 }
-                let (sz, _, abi) = inst.call_arg_struct_abi();
+                let (sz, al, abi) = inst.call_arg_struct_abi();
                 if let SysVStructArg::StackWords(words) = classify_sysv_struct_arg(
                     sz,
                     abi.sysv_memory,
@@ -329,6 +329,7 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                     &mut cur_int,
                     &mut cur_xmm,
                 ) {
+                    cur_stack = align_up(cur_stack, al.max(8) / 8);
                     cur_stack += words;
                 }
                 max_stack = max_stack.max(cur_stack);
@@ -503,7 +504,7 @@ fn emit_x86_64_function(
     let mut stack_m = 0u32;
 
     for (i, &pty) in func.param_tys.iter().enumerate() {
-        if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
+        if let Some((sz, al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
             let abi = pty.decode_struct_param_abi(sz);
             match classify_sysv_struct_arg(
                 sz,
@@ -517,6 +518,7 @@ fn emit_x86_64_function(
                     param_locs.push(X86ParamLoc::StructRegs { eb0, eb1 });
                 }
                 SysVStructArg::StackWords(words) => {
+                    stack_m = align_up(stack_m, al.max(8) / 8);
                     param_locs.push(X86ParamLoc::Stack(stack_m));
                     stack_m += words;
                 }
@@ -1674,7 +1676,7 @@ fn emit_x86_64_inst(
             // `src0` addresses a caller-owned copy padded to whole zero-filled 8-byte words, so
             // full 64-bit loads below never read past the struct. SysV argument registers are
             // never allocated to vregs, so loading them one by one cannot clobber `src_ptr`.
-            let (sz, _al, abi) = inst.call_arg_struct_abi();
+            let (sz, al, abi) = inst.call_arg_struct_abi();
             let src_ptr = x86_load_gpr(code, frame, inst.src0, R10);
             match classify_sysv_struct_arg(
                 sz,
@@ -1699,6 +1701,7 @@ fn emit_x86_64_inst(
                     }
                 }
                 SysVStructArg::StackWords(words) => {
+                    *call_stack_m = align_up(*call_stack_m, al.max(8) / 8);
                     for w in 0..words {
                         let sp_disp = ((*call_stack_m + w) as i32) * 8;
                         emit_mem_load(code, true, R11, src_ptr, (w as i32) * 8);

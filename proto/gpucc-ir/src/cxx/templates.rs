@@ -1030,17 +1030,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let nat_f_align = self.types.align_of(hir_fty).max(1);
                 let f_exp_align =
                     self.eval_align_specs(&f.align_specs, &cls_ast.ns_path, Some(cid), &subst_env)?;
-                if f.is_packed {
+                let underaligned_alias = !cls_ast.is_packed
+                    && !f.is_packed
+                    && f_exp_align.is_none()
+                    && f_alias_align < nat_f_align;
+                if f.is_packed || underaligned_alias {
                     member_specs.push(HirAggMemberSpec::LayoutAttr(
                         crate::hir::HirAggLayoutAttr::FieldPacked,
                     ));
                 }
-                let eff_field_align = match (f_exp_align, f.is_packed || cls_ast.is_packed) {
-                    (Some(ea), true) => Some(ea),
-                    (Some(ea), false) => Some(ea.max(f_alias_align)),
-                    (None, false) if f_alias_align > nat_f_align => Some(f_alias_align),
-                    _ => None,
-                };
+                let eff_field_align =
+                    match (f_exp_align, f.is_packed || cls_ast.is_packed || underaligned_alias) {
+                        (Some(ea), true) => Some(ea),
+                        (Some(ea), false) => Some(ea.max(f_alias_align)),
+                        (None, true) if underaligned_alias => Some(f_alias_align),
+                        (None, false) if f_alias_align > nat_f_align => Some(f_alias_align),
+                        _ => None,
+                    };
                 if let Some(fa) = eff_field_align {
                     member_specs.push(HirAggMemberSpec::LayoutAttr(
                         crate::hir::HirAggLayoutAttr::FieldAlign(fa),
@@ -4000,6 +4006,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxExpr::AlignofType(te) => {
                 format!("alignof({})", Self::format_type_for_constraint(te, param_map))
+            }
+            CxxExpr::Offsetof { ty, steps } => {
+                format!(
+                    "offsetof({},{steps:?})",
+                    Self::format_type_for_constraint(ty, param_map)
+                )
             }
             CxxExpr::Unary { op, expr: e } => {
                 format!("({op:?} {})", Self::format_expr_for_constraint(e, param_map))

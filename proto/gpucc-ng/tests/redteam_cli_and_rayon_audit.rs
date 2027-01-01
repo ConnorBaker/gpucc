@@ -34,6 +34,22 @@ use gpucc_ng::toolchain::{
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Execute a freshly linked binary inside a multi-threaded test process, retrying transient
+/// Linux `ETXTBSY` (`ErrorKind::ExecutableFileBusy`) caused when a sibling test thread's
+/// `Command::spawn` `fork()` briefly inherits an open write descriptor before `execve`.
+fn exec_exit_code(exe: &Path) -> Option<i32> {
+    for attempt in 0..50 {
+        match Command::new(exe).status() {
+            Ok(st) => return st.code(),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 49 => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => panic!("failed executing `{}`: {e}", exe.display()),
+        }
+    }
+    unreachable!()
+}
+
 struct TempDir(PathBuf);
 
 impl TempDir {
@@ -273,9 +289,8 @@ fn trap1_rayon_num_threads_1_daemon_plus_par_iter_clients_and_multi_tu_compile_n
     link_argv.push(bin_path.to_string_lossy().into_owned());
 
     run_driver_argv(&link_argv).expect("multi-TU link under RAYON_NUM_THREADS=1");
-    let status = Command::new(&bin_path).status().expect("execute linked binary");
     // (1 + 2 + 3 + 4 + 5 + 6) + 21 == 42
-    assert_eq!(status.code(), Some(42));
+    assert_eq!(exec_exit_code(&bin_path), Some(42));
 
     daemon.shutdown();
 }
@@ -350,7 +365,7 @@ fn trap2_e2e_double_dash_nix_cflags_daemon_and_positional_c_then_cxx_link() {
         strange_bin.to_str().unwrap(),
     ]))
     .unwrap();
-    assert_eq!(Command::new(&strange_bin).status().unwrap().code(), Some(37));
+    assert_eq!(exec_exit_code(&strange_bin), Some(37));
     daemon.shutdown();
 
     // 2. Positional `bar.c -x c++ foo.c` (WITHOUT trailing `-x none`!):
@@ -391,7 +406,7 @@ fn trap2_e2e_double_dash_nix_cflags_daemon_and_positional_c_then_cxx_link() {
         mixed_bin.to_str().unwrap(),
     ]))
     .expect("compile & link `bar.c -x c++ foo.c`");
-    assert_eq!(Command::new(&mixed_bin).status().unwrap().code(), Some(23));
+    assert_eq!(exec_exit_code(&mixed_bin), Some(23));
 }
 
 // ============================================================================
@@ -490,7 +505,7 @@ fn trap3_e2e_archive_groups_undefined_roots_ordering_map_muldefs_zdefs_and_scrip
     ]))
     .expect("circular archive link with --start-group / -u / --symbol-ordering-file / -Map");
 
-    assert_eq!(Command::new(&grouped_out).status().unwrap().code(), Some(25));
+    assert_eq!(exec_exit_code(&grouped_out), Some(25));
     let map_text = fs::read_to_string(&map_file).expect("link map file written");
     assert!(map_text.contains("alpha") && map_text.contains("beta") && map_text.contains("keep_via_dash_u"));
 
@@ -529,7 +544,7 @@ fn trap3_e2e_archive_groups_undefined_roots_ordering_map_muldefs_zdefs_and_scrip
         script_out.to_str().unwrap(),
     ]))
     .expect("link via -L + -Wl,-T,circular.ld");
-    assert_eq!(Command::new(&script_out).status().unwrap().code(), Some(25));
+    assert_eq!(exec_exit_code(&script_out), Some(25));
 
     // 3. `-Wl,-z,muldefs` (first definition wins) vs duplicate symbol rejection without it.
     let dup1 = dir.join("dup1.c");
@@ -559,7 +574,7 @@ fn trap3_e2e_archive_groups_undefined_roots_ordering_map_muldefs_zdefs_and_scrip
         dup_ok.to_str().unwrap(),
     ]))
     .expect("link with -Wl,-z,muldefs");
-    assert_eq!(Command::new(&dup_ok).status().unwrap().code(), Some(11));
+    assert_eq!(exec_exit_code(&dup_ok), Some(11));
 
     // 4. `-shared -Wl,-z,defs` rejects unresolved object reference, while `-Wl,-z,defs,-z,nodefs` succeeds!
     let shlib_c = dir.join("shlib.c");
@@ -725,7 +740,7 @@ fn trap4_e2e_gpucc_ngxx_default_libstdcxx_vs_nostdlib_and_joined_preinclude_depf
     ]))
     .expect("gpucc-ng++ compile .c as C++ with -include= and -include<joined>");
 
-    assert_eq!(Command::new(&out_bin).status().unwrap().code(), Some(29));
+    assert_eq!(exec_exit_code(&out_bin), Some(29));
     let dep_contents = fs::read_to_string(&dep_d).unwrap();
     assert!(dep_contents.starts_with("custom_target.o:"));
     assert!(dep_contents.contains("pre1.h") && dep_contents.contains("pre2.h"));
@@ -819,7 +834,7 @@ fn trap5_warm_daemon_detects_subms_same_size_same_inode_mtime1_header_overwrite(
             bin.to_str().unwrap(),
         ]))
         .unwrap();
-        Command::new(&bin).status().unwrap().code().unwrap()
+        exec_exit_code(&bin).unwrap()
     };
 
     assert_eq!(compile_and_run("v1"), 17);

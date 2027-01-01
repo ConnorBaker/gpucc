@@ -520,6 +520,12 @@ pub(super) struct CxxInlineAsmAst {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) enum CxxOffsetofStep {
+    Field(String),
+    Index(Box<CxxExpr>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxExpr {
     IntLit {
         val: i128,
@@ -538,6 +544,10 @@ pub(super) enum CxxExpr {
     SizeofExpr(Box<CxxExpr>),
     AlignofType(CxxTypeExpr),
     AlignofExpr(Box<CxxExpr>),
+    Offsetof {
+        ty: Box<CxxTypeExpr>,
+        steps: Vec<CxxOffsetofStep>,
+    },
     TypeTrait {
         kind: TypeTraitKind,
         args: Vec<CxxTypeExpr>,
