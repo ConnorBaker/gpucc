@@ -72,7 +72,9 @@ pub fn emit_aarch64_elf_full<B: ComputeBackend>(
 ) -> Result<Vec<u8>, String> {
     let mut obj = Elf64ObjectBuilder::new(EM_AARCH64);
     for ext in &module.externs {
-        obj.externs.push(ext.name.clone());
+        if !ext.name.starts_with("__gpucc_") {
+            obj.externs.push(ext.name.clone());
+        }
     }
     for g in &module.globals {
         obj.push_global(g.clone());
@@ -167,6 +169,12 @@ struct FramePlan {
     callee_fpr_off: u32,
     spill_base_off: u32,
     slot_offsets: Vec<u32>,
+    va_vr_save_off: u32,
+    va_gr_save_off: u32,
+    named_ngrn: u32,
+    named_nsrn: u32,
+    named_nsaa_slots: u32,
+    is_variadic_fn: bool,
     total_frame_size: u32,
     is_frameless_leaf: bool,
 }
@@ -387,23 +395,23 @@ fn emit_aarch64_small_struct_call_capture(
     match desc.aapcs {
         AapcsSmallRet::Gprs(num_regs) => {
             for w in 0..num_regs {
-                push_u32(code, enc_str_u64(w, 31, off + u32::from(w) * 8));
+                emit_sp_str_u64(code, w, off + u32::from(w) * 8, SCRATCH1);
             }
         }
         AapcsSmallRet::HfaF32(count) => {
             for k in 0..count {
-                push_u32(code, enc_str_f32(k, 31, off + u32::from(k) * 4));
+                emit_sp_str_f32(code, k, off + u32::from(k) * 4, SCRATCH1);
             }
         }
         AapcsSmallRet::HfaF64(count) => {
             for k in 0..count {
-                push_u32(code, enc_str_f64(k, 31, off + u32::from(k) * 8));
+                emit_sp_str_f64(code, k, off + u32::from(k) * 8, SCRATCH1);
             }
         }
     }
     if inst.dst != NO_VREG {
         let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-        push_u32(code, enc_add_imm(true, rd, 31, off));
+        emit_add_sp_offset(code, rd, off);
         store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
     }
 }
@@ -531,10 +539,12 @@ fn emit_aarch64_function(
         }
     }
 
-    let has_calls = func
-        .insts
-        .iter()
-        .any(|i| matches!(i.op, MirOp::Call | MirOp::CallIndirect));
+    let is_variadic_fn = func.call_symbols.iter().any(|s| s == "__gpucc_va_start");
+    let has_calls = is_variadic_fn
+        || func
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, MirOp::Call | MirOp::CallIndirect));
     let is_frameless_leaf = !has_calls
         && nsaa_slots == 0
         && func.stack_slots.is_empty()
@@ -566,17 +576,23 @@ fn emit_aarch64_function(
         slot_offsets.push(cursor);
         cursor += slot.size.max(4);
     }
+
+    let (va_vr_save_off, va_gr_save_off) = if is_variadic_fn {
+        cursor = align_up(cursor, 16);
+        let vr_off = cursor;
+        cursor += 128; // q0..q7 (8 * 16B)
+        let gr_off = cursor;
+        cursor += 64; // x0..x7 (8 * 8B)
+        (vr_off, gr_off)
+    } else {
+        (0, 0)
+    };
+
     let total_frame_size = if is_frameless_leaf {
         0
     } else {
         align_up(cursor.max(16), 16)
     };
-    if total_frame_size > 3800 {
-        return Err(format!(
-            "function `{}` stack frame ({total_frame_size} B) exceeds immediate offset limit",
-            func.name
-        ));
-    }
 
     let frame = FramePlan {
         reg_plan,
@@ -586,6 +602,12 @@ fn emit_aarch64_function(
         callee_fpr_off,
         spill_base_off,
         slot_offsets,
+        va_vr_save_off,
+        va_gr_save_off,
+        named_ngrn: u32::from(ngrn.min(8)),
+        named_nsrn: u32::from(nsrn.min(8)),
+        named_nsaa_slots: nsaa_slots,
+        is_variadic_fn,
         total_frame_size,
         is_frameless_leaf,
     };
@@ -597,17 +619,40 @@ fn emit_aarch64_function(
 
     // --- Emit Prologue (elided completely for frameless leaf functions!) ---
     if !frame.is_frameless_leaf {
-        push_u32(&mut code, enc_sub_imm(true, 31, 31, frame.total_frame_size));
-        push_u32(&mut code, enc_stp_u64(29, 30, 31, frame.fp_lr_off));
-        push_u32(&mut code, enc_add_imm(true, 29, 31, frame.fp_lr_off));
+        emit_adjust_sp(&mut code, true, frame.total_frame_size);
+        if frame.fp_lr_off <= 504 {
+            push_u32(&mut code, enc_stp_u64(29, 30, 31, frame.fp_lr_off));
+        } else {
+            emit_sp_str_u64(&mut code, 29, frame.fp_lr_off, SCRATCH0);
+            emit_sp_str_u64(&mut code, 30, frame.fp_lr_off + 8, SCRATCH0);
+        }
+        emit_add_sp_offset(&mut code, 29, frame.fp_lr_off);
 
         for (idx, &reg) in frame.reg_plan.used_callee_saved.iter().enumerate() {
             let off = frame.callee_gpr_off + (idx as u32) * 8;
-            push_u32(&mut code, enc_str_u64(reg, 31, off));
+            emit_sp_str_u64(&mut code, reg, off, SCRATCH0);
         }
         for (idx, &freg) in frame.callee_fprs_saved.iter().enumerate() {
             let off = frame.callee_fpr_off + (idx as u32) * 8;
-            push_u32(&mut code, enc_str_f64(freg, 31, off));
+            emit_sp_str_f64(&mut code, freg, off, SCRATCH0);
+        }
+        if frame.is_variadic_fn {
+            for r in (frame.named_ngrn as u8)..8 {
+                emit_sp_str_u64(
+                    &mut code,
+                    r,
+                    frame.va_gr_save_off + u32::from(r) * 8,
+                    SCRATCH0,
+                );
+            }
+            for fr in (frame.named_nsrn as u8)..8 {
+                emit_sp_str_q(
+                    &mut code,
+                    fr,
+                    frame.va_vr_save_off + u32::from(fr) * 16,
+                    SCRATCH0,
+                );
+            }
         }
     }
 
@@ -954,19 +999,19 @@ fn emit_aarch64_inst(
                 if inst.ty.is_fp_or_simd() {
                     let fd = dst_fpr(frame, inst.dst, FSCRATCH0);
                     if inst.ty == MirType::V128 {
-                        push_u32(code, enc_ldr_q(fd, 31, byte_off));
+                        emit_sp_ldr_q(code, fd, byte_off, SCRATCH1);
                     } else if inst.ty == MirType::F64 {
-                        push_u32(code, enc_ldr_f64(fd, 31, byte_off));
+                        emit_sp_ldr_f64(code, fd, byte_off, SCRATCH1);
                     } else {
-                        push_u32(code, enc_ldr_f32(fd, 31, byte_off));
+                        emit_sp_ldr_f32(code, fd, byte_off, SCRATCH1);
                     }
                     store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = dst_gpr(frame, inst.dst, SCRATCH0);
                     if is64 {
-                        push_u32(code, enc_ldr_u64(rd, 31, byte_off));
+                        emit_sp_ldr_u64(code, rd, byte_off);
                     } else {
-                        push_u32(code, enc_ldr_u32(rd, 31, byte_off));
+                        emit_sp_ldr_u32(code, rd, byte_off);
                         match inst.ty {
                             MirType::I8 => push_u32(code, 0x1300_1C00 | ((rd as u32) << 5) | (rd as u32)),
                             MirType::U8 => push_u32(code, 0x5300_1C00 | ((rd as u32) << 5) | (rd as u32)),
@@ -997,24 +1042,24 @@ fn emit_aarch64_inst(
                     let words = sz.div_ceil(8);
                     for w in 0..words {
                         let s_off = frame.total_frame_size + (slot_m + w) * 8;
-                        push_u32(code, enc_ldr_u64(SCRATCH1, 31, s_off));
-                        push_u32(code, enc_str_u64(SCRATCH1, dst_ptr, w * 8));
+                        emit_sp_ldr_u64(code, SCRATCH1, s_off);
+                        emit_ptr_str_u64(code, SCRATCH1, dst_ptr, w * 8, 0);
                     }
                 }
                 AArch64ParamLoc::StructIndirectGpr(ptr_reg) => {
                     let words = sz.div_ceil(8);
                     for w in 0..words {
-                        push_u32(code, enc_ldr_u64(SCRATCH1, ptr_reg, w * 8));
-                        push_u32(code, enc_str_u64(SCRATCH1, dst_ptr, w * 8));
+                        emit_ptr_ldr_u64(code, SCRATCH1, ptr_reg, w * 8);
+                        emit_ptr_str_u64(code, SCRATCH1, dst_ptr, w * 8, 0);
                     }
                 }
                 AArch64ParamLoc::StructIndirectStack(slot_m) => {
                     let s_off = frame.total_frame_size + slot_m * 8;
-                    push_u32(code, enc_ldr_u64(SCRATCH1, 31, s_off));
+                    emit_sp_ldr_u64(code, SCRATCH1, s_off);
                     let words = sz.div_ceil(8);
                     for w in 0..words {
-                        push_u32(code, enc_ldr_u64(0, SCRATCH1, w * 8));
-                        push_u32(code, enc_str_u64(0, dst_ptr, w * 8));
+                        emit_ptr_ldr_u64(code, 0, SCRATCH1, w * 8);
+                        emit_ptr_str_u64(code, 0, dst_ptr, w * 8, SCRATCH0);
                     }
                 }
                 _ => return Err("invalid param location for ParamStructCopy".to_string()),
@@ -1023,7 +1068,7 @@ fn emit_aarch64_inst(
         MirOp::StackAddr => {
             let off = frame.slot_offsets[inst.src0 as usize];
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-            push_u32(code, enc_add_imm(true, rd, 31, off));
+            emit_add_sp_offset(code, rd, off);
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Copy => {
@@ -1491,14 +1536,14 @@ fn emit_aarch64_inst(
                     }
                     let off = (*call_stack_idx) * 8;
                     *call_stack_idx += 2;
-                    push_u32(code, enc_str_q(fs, 31, off));
+                    emit_sp_str_q(code, fs, off, SCRATCH1);
                 } else {
                     let off = (*call_stack_idx) * 8;
                     *call_stack_idx += 1;
                     if inst.ty == MirType::F64 {
-                        push_u32(code, enc_str_f64(fs, 31, off));
+                        emit_sp_str_f64(code, fs, off, SCRATCH1);
                     } else {
-                        push_u32(code, enc_str_f32(fs, 31, off));
+                        emit_sp_str_f32(code, fs, off, SCRATCH1);
                     }
                 }
             } else {
@@ -1513,9 +1558,9 @@ fn emit_aarch64_inst(
                     let off = (*call_stack_idx) * 8;
                     *call_stack_idx += 1;
                     if inst.ty.is_64bit() {
-                        push_u32(code, enc_str_u64(rs, 31, off));
+                        emit_sp_str_u64(code, rs, off, SCRATCH1);
                     } else {
-                        push_u32(code, enc_str_u32(rs, 31, off));
+                        emit_sp_str_u32(code, rs, off, SCRATCH1);
                     }
                 }
             }
@@ -1542,8 +1587,8 @@ fn emit_aarch64_inst(
                     *call_ngrn = 8;
                     for w in 0..words {
                         let off = (*call_stack_idx + w) * 8;
-                        push_u32(code, enc_ldr_u64(SCRATCH1, src_ptr, w * 8));
-                        push_u32(code, enc_str_u64(SCRATCH1, 31, off));
+                        emit_ptr_ldr_u64(code, SCRATCH1, src_ptr, w * 8);
+                        emit_sp_str_u64(code, SCRATCH1, off, SCRATCH0);
                     }
                     *call_stack_idx += words;
                 }
@@ -1555,7 +1600,7 @@ fn emit_aarch64_inst(
                 AArch64StructArg::IndirectStack => {
                     let off = (*call_stack_idx) * 8;
                     *call_stack_idx += 1;
-                    push_u32(code, enc_str_u64(src_ptr, 31, off));
+                    emit_sp_str_u64(code, src_ptr, off, SCRATCH1);
                 }
             }
         }
@@ -1564,6 +1609,26 @@ fn emit_aarch64_inst(
             *call_nsrn = 0;
             *call_stack_idx = 0;
             let callee = &func.call_symbols[inst.src0 as usize];
+            if callee == "__gpucc_va_start" {
+                // `x0` holds `ap_ptr` (`struct __va_list *` 32B): initialize all 5 AAPCS64 fields inline!
+                emit_add_sp_offset(
+                    code,
+                    SCRATCH0,
+                    frame.total_frame_size + frame.named_nsaa_slots * 8,
+                );
+                push_u32(code, enc_str_u64(SCRATCH0, 0, 0)); // ap->__stack (+0)
+                emit_add_sp_offset(code, SCRATCH0, frame.va_gr_save_off + 64);
+                push_u32(code, enc_str_u64(SCRATCH0, 0, 8)); // ap->__gr_top (+8)
+                emit_add_sp_offset(code, SCRATCH0, frame.va_vr_save_off + 128);
+                push_u32(code, enc_str_u64(SCRATCH0, 0, 16)); // ap->__vr_top (+16)
+                let gr_offs: i32 = -(((8 - frame.named_ngrn) as i32) * 8);
+                emit_load_imm64(code, SCRATCH0, (gr_offs as u32) as u64, false);
+                push_u32(code, enc_str_u32(SCRATCH0, 0, 24)); // ap->__gr_offs (+24)
+                let vr_offs: i32 = -(((8 - frame.named_nsrn) as i32) * 16);
+                emit_load_imm64(code, SCRATCH0, (vr_offs as u32) as u64, false);
+                push_u32(code, enc_str_u32(SCRATCH0, 0, 28)); // ap->__vr_offs (+28)
+                return Ok(());
+            }
             let bl_off = code.len() as u64;
             push_u32(code, 0x9400_0000);
             relocs.push(TextReloc {
@@ -1713,14 +1778,19 @@ fn emit_aarch64_inst(
             if !frame.is_frameless_leaf {
                 for (idx, &freg) in frame.callee_fprs_saved.iter().enumerate() {
                     let off = frame.callee_fpr_off + (idx as u32) * 8;
-                    push_u32(code, enc_ldr_f64(freg, 31, off));
+                    emit_sp_ldr_f64(code, freg, off, SCRATCH0);
                 }
                 for (idx, &reg) in frame.reg_plan.used_callee_saved.iter().enumerate() {
                     let off = frame.callee_gpr_off + (idx as u32) * 8;
-                    push_u32(code, enc_ldr_u64(reg, 31, off));
+                    emit_sp_ldr_u64(code, reg, off);
                 }
-                push_u32(code, enc_ldp_u64(29, 30, 31, frame.fp_lr_off));
-                push_u32(code, enc_add_imm(true, 31, 31, frame.total_frame_size));
+                if frame.fp_lr_off <= 504 {
+                    push_u32(code, enc_ldp_u64(29, 30, 31, frame.fp_lr_off));
+                } else {
+                    emit_sp_ldr_u64(code, 29, frame.fp_lr_off);
+                    emit_sp_ldr_u64(code, 30, frame.fp_lr_off + 8);
+                }
+                emit_adjust_sp(code, false, frame.total_frame_size);
             }
             push_u32(code, 0xD65F_03C0); // ret
         }
@@ -1752,7 +1822,7 @@ fn load_src_gpr(code: &mut Vec<u8>, frame: &FramePlan, vreg: u32, scratch: u8) -
         PhysLoc::Reg(r) => r,
         PhysLoc::Spill(slot) => {
             let off = frame.spill_base_off + slot * 8;
-            push_u32(code, enc_ldr_u64(scratch, 31, off));
+            emit_sp_ldr_u64(code, scratch, off);
             scratch
         }
         PhysLoc::FloatReg(_) => unreachable!("expected GPR for integer/ptr vreg"),
@@ -1770,7 +1840,8 @@ fn dst_gpr(frame: &FramePlan, vreg: u32, scratch: u8) -> u8 {
 fn store_dst_gpr_if_spilled(code: &mut Vec<u8>, frame: &FramePlan, vreg: u32, reg: u8) {
     if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
         let off = frame.spill_base_off + slot * 8;
-        push_u32(code, enc_str_u64(reg, 31, off));
+        let addr_scratch = if reg == SCRATCH0 { SCRATCH1 } else { SCRATCH0 };
+        emit_sp_str_u64(code, reg, off, addr_scratch);
     }
 }
 
@@ -1786,9 +1857,9 @@ fn load_src_fpr(
         PhysLoc::Spill(slot) => {
             let off = frame.spill_base_off + slot * 8;
             match func.vreg_types[vreg as usize] {
-                MirType::V128 => push_u32(code, enc_ldr_q(scratch, 31, off)),
-                MirType::F64 => push_u32(code, enc_ldr_f64(scratch, 31, off)),
-                _ => push_u32(code, enc_ldr_f32(scratch, 31, off)),
+                MirType::V128 => emit_sp_ldr_q(code, scratch, off, SCRATCH1),
+                MirType::F64 => emit_sp_ldr_f64(code, scratch, off, SCRATCH1),
+                _ => emit_sp_ldr_f32(code, scratch, off, SCRATCH1),
             }
             scratch
         }
@@ -1814,10 +1885,190 @@ fn store_dst_fpr_if_spilled(
     if let PhysLoc::Spill(slot) = frame.reg_plan.locs[vreg as usize] {
         let off = frame.spill_base_off + slot * 8;
         match func.vreg_types[vreg as usize] {
-            MirType::V128 => push_u32(code, enc_str_q(freg, 31, off)),
-            MirType::F64 => push_u32(code, enc_str_f64(freg, 31, off)),
-            _ => push_u32(code, enc_str_f32(freg, 31, off)),
+            MirType::V128 => emit_sp_str_q(code, freg, off, SCRATCH1),
+            MirType::F64 => emit_sp_str_f64(code, freg, off, SCRATCH1),
+            _ => emit_sp_str_f32(code, freg, off, SCRATCH1),
         }
+    }
+}
+
+/// Adjust `sp = sp -/+ bytes` for arbitrary frame sizes (`> 4095` B supported via `sh=1` `imm12 << 12`)
+/// without touching any general-purpose scratch register!
+fn emit_adjust_sp(code: &mut Vec<u8>, is_sub: bool, mut bytes: u32) {
+    let sh1_opc = if is_sub { 0xD140_0000 } else { 0x9140_0000 };
+    while bytes >= 4096 {
+        let hi = (bytes >> 12).min(4095);
+        push_u32(code, sh1_opc | ((hi & 0xFFF) << 10) | (31 << 5) | 31);
+        bytes -= hi << 12;
+    }
+    if bytes > 0 {
+        let word = if is_sub {
+            enc_sub_imm(true, 31, 31, bytes)
+        } else {
+            enc_add_imm(true, 31, 31, bytes)
+        };
+        push_u32(code, word);
+    }
+}
+
+/// Compute `xD = sp + byte_off` (`rd != 31`) for arbitrary frame offsets (`0 .. 2^32`).
+fn emit_add_sp_offset(code: &mut Vec<u8>, rd: u8, byte_off: u32) {
+    if byte_off <= 4095 {
+        push_u32(code, enc_add_imm(true, rd, 31, byte_off));
+    } else if (byte_off >> 12) <= 4095 {
+        let hi = byte_off >> 12;
+        let lo = byte_off & 0xFFF;
+        push_u32(
+            code,
+            0x9140_0000 | ((hi & 0xFFF) << 10) | (31 << 5) | (rd as u32),
+        );
+        if lo != 0 {
+            push_u32(code, enc_add_imm(true, rd, rd, lo));
+        }
+    } else {
+        emit_load_imm64(code, rd, u64::from(byte_off), true);
+        // `add xD, sp, xD, uxtx #0` (`0x8B20_63E0`)
+        push_u32(
+            code,
+            0x8B20_63E0 | ((rd as u32) << 16) | (rd as u32),
+        );
+    }
+}
+
+fn emit_add_base_offset(code: &mut Vec<u8>, rd: u8, rn: u8, byte_off: u32) {
+    if rn == 31 {
+        emit_add_sp_offset(code, rd, byte_off);
+    } else if byte_off <= 4095 {
+        push_u32(code, enc_add_imm(true, rd, rn, byte_off));
+    } else if (byte_off >> 12) <= 4095 {
+        let hi = byte_off >> 12;
+        let lo = byte_off & 0xFFF;
+        push_u32(
+            code,
+            0x9140_0000 | ((hi & 0xFFF) << 10) | ((rn as u32) << 5) | (rd as u32),
+        );
+        if lo != 0 {
+            push_u32(code, enc_add_imm(true, rd, rd, lo));
+        }
+    } else {
+        emit_load_imm64(code, rd, u64::from(byte_off), true);
+        push_u32(
+            code,
+            0x8B00_0000 | ((rd as u32) << 16) | ((rn as u32) << 5) | (rd as u32),
+        );
+    }
+}
+
+fn emit_sp_ldr_u64(code: &mut Vec<u8>, rt: u8, byte_off: u32) {
+    if byte_off % 8 == 0 && (byte_off / 8) <= 4095 {
+        push_u32(code, enc_ldr_u64(rt, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, rt, byte_off);
+        push_u32(code, enc_ldr_u64(rt, rt, 0));
+    }
+}
+
+fn emit_sp_str_u64(code: &mut Vec<u8>, rt: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 8 == 0 && (byte_off / 8) <= 4095 {
+        push_u32(code, enc_str_u64(rt, 31, byte_off));
+    } else {
+        debug_assert_ne!(rt, addr_scratch);
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_str_u64(rt, addr_scratch, 0));
+    }
+}
+
+fn emit_ptr_ldr_u64(code: &mut Vec<u8>, rt: u8, rn: u8, byte_off: u32) {
+    if byte_off % 8 == 0 && (byte_off / 8) <= 4095 {
+        push_u32(code, enc_ldr_u64(rt, rn, byte_off));
+    } else {
+        debug_assert_ne!(rt, rn);
+        emit_add_base_offset(code, rt, rn, byte_off);
+        push_u32(code, enc_ldr_u64(rt, rt, 0));
+    }
+}
+
+fn emit_ptr_str_u64(code: &mut Vec<u8>, rt: u8, rn: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 8 == 0 && (byte_off / 8) <= 4095 {
+        push_u32(code, enc_str_u64(rt, rn, byte_off));
+    } else {
+        debug_assert_ne!(rt, addr_scratch);
+        debug_assert_ne!(rn, addr_scratch);
+        emit_add_base_offset(code, addr_scratch, rn, byte_off);
+        push_u32(code, enc_str_u64(rt, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_ldr_u32(code: &mut Vec<u8>, rt: u8, byte_off: u32) {
+    if byte_off % 4 == 0 && (byte_off / 4) <= 4095 {
+        push_u32(code, enc_ldr_u32(rt, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, rt, byte_off);
+        push_u32(code, enc_ldr_u32(rt, rt, 0));
+    }
+}
+
+fn emit_sp_str_u32(code: &mut Vec<u8>, rt: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 4 == 0 && (byte_off / 4) <= 4095 {
+        push_u32(code, enc_str_u32(rt, 31, byte_off));
+    } else {
+        debug_assert_ne!(rt, addr_scratch);
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_str_u32(rt, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_ldr_f32(code: &mut Vec<u8>, ft: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 4 == 0 && (byte_off / 4) <= 4095 {
+        push_u32(code, enc_ldr_f32(ft, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_ldr_f32(ft, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_str_f32(code: &mut Vec<u8>, ft: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 4 == 0 && (byte_off / 4) <= 4095 {
+        push_u32(code, enc_str_f32(ft, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_str_f32(ft, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_ldr_f64(code: &mut Vec<u8>, ft: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 8 == 0 && (byte_off / 8) <= 4095 {
+        push_u32(code, enc_ldr_f64(ft, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_ldr_f64(ft, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_str_f64(code: &mut Vec<u8>, ft: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 8 == 0 && (byte_off / 8) <= 4095 {
+        push_u32(code, enc_str_f64(ft, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_str_f64(ft, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_ldr_q(code: &mut Vec<u8>, qt: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 16 == 0 && (byte_off / 16) <= 4095 {
+        push_u32(code, enc_ldr_q(qt, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_ldr_q(qt, addr_scratch, 0));
+    }
+}
+
+fn emit_sp_str_q(code: &mut Vec<u8>, qt: u8, byte_off: u32, addr_scratch: u8) {
+    if byte_off % 16 == 0 && (byte_off / 16) <= 4095 {
+        push_u32(code, enc_str_q(qt, 31, byte_off));
+    } else {
+        emit_add_sp_offset(code, addr_scratch, byte_off);
+        push_u32(code, enc_str_q(qt, addr_scratch, 0));
     }
 }
 

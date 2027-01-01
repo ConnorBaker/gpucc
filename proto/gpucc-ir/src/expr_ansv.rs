@@ -27,6 +27,7 @@ pub enum UnaryExprOp {
     PreInc,
     PreDec,
     SizeofExpr,
+    AlignofExpr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +108,18 @@ pub enum ExprNodeKind {
         lbrace_tok: usize,
     },
     SizeofType(ParsedTypeSpec),
+    AlignofType(ParsedTypeSpec),
+    VaArg {
+        ap_range: (usize, usize),
+        ty: ParsedTypeSpec,
+    },
+    Offsetof {
+        ty: ParsedTypeSpec,
+        designator_range: (usize, usize),
+    },
+    StmtExpr {
+        lbrace_tok: usize,
+    },
     Binary(BinExprOp),
     /// Ternary `?`: `left` = condition, `right` = `TernaryColon` node.
     TernaryCond,
@@ -268,6 +281,19 @@ pub fn try_parse_type_slice(
         }
         TokKind::KwStruct => {
             i += 1;
+            while i < end {
+                if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+                    i += 1;
+                } else if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end)
+                {
+                    if let Some(vb) = opt_vb {
+                        vec_attr_bytes = Some(vb);
+                    }
+                    i = after_attr;
+                } else {
+                    break;
+                }
+            }
             if i >= end || tokens.kinds[i] != TokKind::Ident {
                 return None;
             }
@@ -277,6 +303,19 @@ pub fn try_parse_type_slice(
         }
         TokKind::KwUnion => {
             i += 1;
+            while i < end {
+                if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+                    i += 1;
+                } else if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end)
+                {
+                    if let Some(vb) = opt_vb {
+                        vec_attr_bytes = Some(vb);
+                    }
+                    i = after_attr;
+                } else {
+                    break;
+                }
+            }
             if i >= end || tokens.kinds[i] != TokKind::Ident {
                 return None;
             }
@@ -286,6 +325,19 @@ pub fn try_parse_type_slice(
         }
         TokKind::KwEnum => {
             i += 1;
+            while i < end {
+                if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+                    i += 1;
+                } else if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end)
+                {
+                    if let Some(vb) = opt_vb {
+                        vec_attr_bytes = Some(vb);
+                    }
+                    i = after_attr;
+                } else {
+                    break;
+                }
+            }
             if i >= end || tokens.kinds[i] != TokKind::Ident {
                 return None;
             }
@@ -314,9 +366,10 @@ pub fn try_parse_type_slice(
         Some(builtin) if !known_type_names.iter().any(|t| *t == base_name) => builtin,
         _ => ParsedTypeSpec::Named(base_name),
     };
+    let mut array_dims: Vec<u32> = Vec::new();
     while i < end {
         match tokens.kinds[i] {
-            TokKind::Star => {
+            TokKind::Star if array_dims.is_empty() => {
                 spec = ParsedTypeSpec::Ptr(Box::new(spec));
                 i += 1;
             }
@@ -331,20 +384,32 @@ pub fn try_parse_type_slice(
                 i = after_attr;
             }
             TokKind::LBracket => {
-                // Fixed-size array suffix e.g. `sizeof(int[8])`
-                if i + 2 < end
-                    && tokens.kinds[i + 1] == TokKind::IntLit
-                    && tokens.kinds[i + 2] == TokKind::RBracket
-                {
-                    let lit = parse_int_literal(tokens.text(src, i + 1)).ok()?;
-                    spec = ParsedTypeSpec::Array(Box::new(spec), lit.bits as u32);
-                    i += 3;
-                } else {
-                    return None;
+                // Fixed-size array suffix e.g. `sizeof(int[8])` or `sizeof(int[2][4])` or `sizeof(char[2 * 4])`
+                let mut d = 0i32;
+                let mut rbr = None;
+                for k in i..end {
+                    match tokens.kinds[k] {
+                        TokKind::LBracket => d += 1,
+                        TokKind::RBracket => {
+                            d -= 1;
+                            if d == 0 {
+                                rbr = Some(k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                let rbr = rbr?;
+                let dim = eval_type_slice_array_bound(src, tokens, i + 1, rbr)?;
+                array_dims.push(dim);
+                i = rbr + 1;
             }
             _ => return None,
         }
+    }
+    for &dim in array_dims.iter().rev() {
+        spec = ParsedTypeSpec::Array(Box::new(spec), dim);
     }
     if let Some(vb) = vec_attr_bytes {
         spec = ParsedTypeSpec::VectorBytes(Box::new(spec), vb);
@@ -579,6 +644,147 @@ fn builtin_cuda_runtime_typedef(ident: &str) -> Option<ParsedTypeSpec> {
     }
 }
 
+/// Evaluate a simple arithmetic constant expression `tokens[start..end]` inside a type-slice
+/// array bound (`sizeof(char[2 * 4])`, `sizeof(int[(1 << 3)])`) without requiring a `DyckTree`.
+fn eval_type_slice_array_bound(
+    src: &str,
+    tokens: &TokTable,
+    start: usize,
+    end: usize,
+) -> Option<u32> {
+    fn parse_add(src: &str, t: &TokTable, pos: &mut usize, end: usize) -> Option<i64> {
+        let mut v = parse_mul(src, t, pos, end)?;
+        while *pos < end {
+            match t.kinds[*pos] {
+                TokKind::Plus => {
+                    *pos += 1;
+                    v = v.checked_add(parse_mul(src, t, pos, end)?)?;
+                }
+                TokKind::Minus => {
+                    *pos += 1;
+                    v = v.checked_sub(parse_mul(src, t, pos, end)?)?;
+                }
+                TokKind::Shl => {
+                    *pos += 1;
+                    v = v.checked_shl(parse_mul(src, t, pos, end)? as u32)?;
+                }
+                TokKind::Shr => {
+                    *pos += 1;
+                    v = v.checked_shr(parse_mul(src, t, pos, end)? as u32)?;
+                }
+                _ => break,
+            }
+        }
+        Some(v)
+    }
+    fn parse_mul(src: &str, t: &TokTable, pos: &mut usize, end: usize) -> Option<i64> {
+        let mut v = parse_atom(src, t, pos, end)?;
+        while *pos < end {
+            match t.kinds[*pos] {
+                TokKind::Star => {
+                    *pos += 1;
+                    v = v.checked_mul(parse_atom(src, t, pos, end)?)?;
+                }
+                TokKind::Slash => {
+                    *pos += 1;
+                    let r = parse_atom(src, t, pos, end)?;
+                    if r == 0 {
+                        return None;
+                    }
+                    v = v.checked_div(r)?;
+                }
+                _ => break,
+            }
+        }
+        Some(v)
+    }
+    fn parse_atom(src: &str, t: &TokTable, pos: &mut usize, end: usize) -> Option<i64> {
+        if *pos >= end {
+            return None;
+        }
+        match t.kinds[*pos] {
+            TokKind::Plus => {
+                *pos += 1;
+                parse_atom(src, t, pos, end)
+            }
+            TokKind::Minus => {
+                *pos += 1;
+                parse_atom(src, t, pos, end)?.checked_neg()
+            }
+            TokKind::LParen => {
+                *pos += 1;
+                let v = parse_add(src, t, pos, end)?;
+                if *pos >= end || t.kinds[*pos] != TokKind::RParen {
+                    return None;
+                }
+                *pos += 1;
+                Some(v)
+            }
+            TokKind::IntLit => {
+                let lit = parse_int_literal(t.text(src, *pos)).ok()?;
+                *pos += 1;
+                Some(lit.bits as i64)
+            }
+            _ => None,
+        }
+    }
+
+    if start >= end {
+        return None;
+    }
+    let mut pos = start;
+    let val = parse_add(src, tokens, &mut pos, end)?;
+    if pos == end && val > 0 && val <= u32::MAX as i64 {
+        Some(val as u32)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `tokens[idx]` can syntactically begin a C99 §6.5.4 `cast-expression`
+/// (or `{` for a C99 compound literal `(Type){ ... }`).
+#[inline]
+fn can_start_cast_operand(tk: TokKind) -> bool {
+    matches!(
+        tk,
+        TokKind::Ident
+            | TokKind::IntLit
+            | TokKind::FloatLit
+            | TokKind::StringLit
+            | TokKind::CharLit
+            | TokKind::LParen
+            | TokKind::LBrace
+            | TokKind::KwSizeof
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Amp
+            | TokKind::Tilde
+            | TokKind::Bang
+            | TokKind::PlusPlus
+            | TokKind::MinusMinus
+    )
+}
+
+#[inline]
+fn is_alignof_ident(s: &str) -> bool {
+    matches!(s, "_Alignof" | "__alignof__" | "__alignof" | "alignof")
+}
+
+/// Split `( arg0 , arg1 )` at `lparen..rparen` on its single top-level comma.
+fn split_two_top_args(tokens: &TokTable, dyck: &DyckTree, lparen: usize, rparen: usize) -> Option<usize> {
+    let inner_d = dyck.depth[lparen] + 1;
+    let mut found = None;
+    for k in (lparen + 1)..rparen {
+        if dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k);
+        }
+    }
+    found
+}
 
 /// Parse an expression token span `tok_start..tok_end` into a flat `ExprCartesianTree`
 /// using depth-weighted precedence and parallel ANSV (zero operator stack).
@@ -597,125 +803,43 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
     }
 
     let span_len = tok_end - tok_start;
-    // O(1)-depth parallel local token-pair classification:
-    // Token `t` is in a binary/postfix (`after_value`) position iff `t > tok_start` and
-    // `tokens[t - 1]` terminates a value operand (identifier, literal, `]`, `++`/`--`,
-    // non-cast `)`, or template-arg `>` right before `(`).
-    let after_value_flags: Vec<bool> = backend.parallel_map(span_len, |offset| {
-        if offset == 0 {
-            return false;
-        }
-        let t = tok_start + offset;
-        let prev = t - 1;
-        match tokens.kinds[prev] {
-            TokKind::PlusPlus | TokKind::MinusMinus => {
-                // `++` / `--` terminate a value operand ONLY when postfix (`++` after `x`), NOT prefix (`++x`)!
-                // Note: if `prev` is `++`/`--`, check whether the token before `prev` was a value or if `prev` is followed by an operator/close!
-                // Actually: in valid C, prefix `++` is ALWAYS followed by an lvalue operand (`x`, `*p`, `(`), NEVER a binary operator,
-                // while postfix `++` is ALWAYS followed by a binary/postfix operator or end/delimiter!
-                // Wait: what about `++*p`?! In `++*p`, `prev` is `++` and `t` is `*`! `*` MUST be prefix `Deref` (`!after_value`), NOT binary `Mul`!!
-                // Look how easy `O(1)` disambiguation of `prev == ++/--` is: `prev` was postfix iff `prev > tok_start` and `tokens.kinds[prev - 1]` was `Ident | RBracket | RParen`!
-                if prev > tok_start {
-                    matches!(
-                        tokens.kinds[prev - 1],
-                        TokKind::Ident | TokKind::RBracket | TokKind::RParen
-                    )
-                } else {
-                    false
-                }
-            }
-            TokKind::Ident
-            | TokKind::IntLit
-            | TokKind::FloatLit
-            | TokKind::StringLit
-            | TokKind::CharLit
-            | TokKind::RBracket
-            | TokKind::RBrace => true,
-            TokKind::RParen => {
-                let open = dyck.match_idx[prev] as usize;
-                if open >= tok_start && open < prev {
-                    if open > tok_start && tokens.kinds[open - 1] == TokKind::KwSizeof {
-                        true
-                    } else {
-                        // `(Type)` is a prefix C-style cast, NOT a value operand!
-                        try_parse_type_slice(src, tokens, open + 1, prev, known_types).is_none()
-                    }
-                } else {
-                    true
-                }
-            }
-            TokKind::Gt => {
-                if tokens.kinds[t] != TokKind::LParen || known_templates.is_empty() {
-                    false
-                } else {
-                    let d = dyck.depth[prev];
-                    let mut scan = prev;
-                    let mut found_lt = None;
-                    while scan > tok_start {
-                        scan -= 1;
-                        if dyck.depth[scan] < d {
-                            break;
-                        }
-                        if dyck.depth[scan] == d {
-                            if tokens.kinds[scan] == TokKind::Lt {
-                                found_lt = Some(scan);
-                                break;
-                            }
-                            if tokens.kinds[scan] == TokKind::Gt {
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(lt_idx) = found_lt
-                        && lt_idx > tok_start
-                        && tokens.kinds[lt_idx - 1] == TokKind::Ident
-                        && known_templates
-                            .iter()
-                            .any(|k| k == tokens.text(src, lt_idx - 1))
-                    {
-                        try_parse_template_args(src, tokens, dyck, lt_idx, tok_end, known_types)
-                            .is_some_and(|(_, after_gt)| after_gt == t)
-                    } else {
-                        false
-                    }
-                }
-            }
-            _ => false,
-        }
-    });
-
     let base_depth = dyck.depth[tok_start];
     let mut kinds: Vec<ExprNodeKind> = Vec::with_capacity(span_len);
     let mut keys: Vec<AnsvKey> = Vec::with_capacity(span_len);
     let mut ternary_depths: Vec<u32> = Vec::new();
+    let mut after_value = false;
 
     let mut t = tok_start;
 
     while t < tok_end {
-        let after_value = after_value_flags[t - tok_start];
         let rel_depth = dyck.depth[t].saturating_sub(base_depth);
         let eff_depth = rel_depth + (ternary_depths.len() as u32);
         let tk = tokens.kinds[t];
         let idx = kinds.len() as u32;
 
-        // 0. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
+        // Skip GNU `__extension__` prefix markers inside expressions.
+        if tk == TokKind::Ident && !after_value && tokens.text(src, t) == "__extension__" {
+            t += 1;
+            continue;
+        }
+
+        // 0a. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
         if tk == TokKind::KwSizeof && !after_value {
             if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
                 let close = dyck.match_idx[t + 1] as usize;
-                if close < tok_end {
-                    if let Some(ty) =
-                        try_parse_type_slice(src, tokens, t + 2, close, known_types)
-                    {
-                        kinds.push(ExprNodeKind::SizeofType(ty));
-                        keys.push(AnsvKey {
-                            depth: eff_depth,
-                            prec: 15,
-                            tie: idx,
-                            index: idx,
-                        });
-                        t = close + 1;
-                        continue;
-                    }
+                if close < tok_end
+                    && let Some(ty) = try_parse_type_slice(src, tokens, t + 2, close, known_types)
+                {
+                    kinds.push(ExprNodeKind::SizeofType(ty));
+                    keys.push(AnsvKey {
+                        depth: eff_depth,
+                        prec: 15,
+                        tie: idx,
+                        index: idx,
+                    });
+                    after_value = true;
+                    t = close + 1;
+                    continue;
                 }
             }
             kinds.push(ExprNodeKind::Unary(UnaryExprOp::SizeofExpr));
@@ -725,67 +849,187 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 tie: idx,
                 index: idx,
             });
+            after_value = false;
             t += 1;
             continue;
         }
 
-        // 1. Check for C99 compound literal `(Type){ ... }` or C-style cast `(Type)expr` when not following a value.
-        if tk == TokKind::LParen && !after_value {
-            let close = dyck.match_idx[t] as usize;
-            if close < tok_end && close + 1 < tok_end {
-                if let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types) {
-                    if tokens.kinds[close + 1] == TokKind::LBrace {
-                        let lbrace = close + 1;
-                        let rbrace = dyck.match_idx[lbrace] as usize;
-                        if rbrace < tok_end {
-                            kinds.push(ExprNodeKind::CompoundLit {
-                                ty,
-                                lbrace_tok: lbrace,
-                            });
-                            keys.push(AnsvKey {
-                                depth: eff_depth,
-                                prec: 15,
-                                tie: idx,
-                                index: idx,
-                            });
-                            t = rbrace + 1;
-                            continue;
-                        }
-                    }
-                    kinds.push(ExprNodeKind::Cast(ty));
-                    // Prefix unary: prec 13, right-associative (`tie = idx`).
-                    keys.push(AnsvKey {
-                        depth: eff_depth,
-                        prec: 13,
-                        tie: idx,
-                        index: idx,
-                    });
-                    t = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // 2. Check for explicit template function call `name<T1, T2>(...)`.
-        if tk == TokKind::Ident && t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::Lt {
-            let ident_name = tokens.text(src, t);
-            if known_templates.iter().any(|k| k == ident_name) {
-                if let Some((type_args, after_gt)) =
-                    try_parse_template_args(src, tokens, dyck, t + 1, tok_end, known_types)
+        // 0b. `_Alignof(Type)` / `__alignof__(Type)` / `__alignof__(expr)`
+        if tk == TokKind::Ident && !after_value && is_alignof_ident(tokens.text(src, t)) {
+            if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
+                let close = dyck.match_idx[t + 1] as usize;
+                if close < tok_end
+                    && let Some(ty) = try_parse_type_slice(src, tokens, t + 2, close, known_types)
                 {
-                    kinds.push(ExprNodeKind::TemplateIdent {
-                        name: ident_name.to_string(),
-                        type_args,
-                    });
+                    kinds.push(ExprNodeKind::AlignofType(ty));
                     keys.push(AnsvKey {
                         depth: eff_depth,
                         prec: 15,
                         tie: idx,
                         index: idx,
                     });
-                    t = after_gt;
+                    after_value = true;
+                    t = close + 1;
                     continue;
                 }
+            }
+            kinds.push(ExprNodeKind::Unary(UnaryExprOp::AlignofExpr));
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 13,
+                tie: idx,
+                index: idx,
+            });
+            after_value = false;
+            t += 1;
+            continue;
+        }
+
+        // 0c. `__builtin_va_arg(ap_expr, Type)`
+        if tk == TokKind::Ident
+            && !after_value
+            && tokens.text(src, t) == "__builtin_va_arg"
+            && t + 1 < tok_end
+            && tokens.kinds[t + 1] == TokKind::LParen
+        {
+            let lp = t + 1;
+            let rp = dyck.match_idx[lp] as usize;
+            if rp >= tok_end {
+                return Err("unclosed `__builtin_va_arg(...)`".to_string());
+            }
+            let comma = split_two_top_args(tokens, dyck, lp, rp)
+                .ok_or_else(|| "`__builtin_va_arg` expects `(ap, type)`".to_string())?;
+            if lp + 1 >= comma || comma + 1 >= rp {
+                return Err("empty argument in `__builtin_va_arg(ap, type)`".to_string());
+            }
+            let ty = try_parse_type_slice(src, tokens, comma + 1, rp, known_types)
+                .ok_or_else(|| "invalid type name in `__builtin_va_arg(ap, type)`".to_string())?;
+            kinds.push(ExprNodeKind::VaArg {
+                ap_range: (lp + 1, comma),
+                ty,
+            });
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 15,
+                tie: idx,
+                index: idx,
+            });
+            after_value = true;
+            t = rp + 1;
+            continue;
+        }
+
+        // 0d. `__builtin_offsetof(Type, member_designator)`
+        if tk == TokKind::Ident
+            && !after_value
+            && tokens.text(src, t) == "__builtin_offsetof"
+            && t + 1 < tok_end
+            && tokens.kinds[t + 1] == TokKind::LParen
+        {
+            let lp = t + 1;
+            let rp = dyck.match_idx[lp] as usize;
+            if rp >= tok_end {
+                return Err("unclosed `__builtin_offsetof(...)`".to_string());
+            }
+            let comma = split_two_top_args(tokens, dyck, lp, rp)
+                .ok_or_else(|| "`__builtin_offsetof` expects `(type, member)`".to_string())?;
+            if lp + 1 >= comma || comma + 1 >= rp {
+                return Err("empty argument in `__builtin_offsetof(type, member)`".to_string());
+            }
+            let ty = try_parse_type_slice(src, tokens, lp + 1, comma, known_types)
+                .ok_or_else(|| "invalid type name in `__builtin_offsetof(type, member)`".to_string())?;
+            kinds.push(ExprNodeKind::Offsetof {
+                ty,
+                designator_range: (comma + 1, rp),
+            });
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 15,
+                tie: idx,
+                index: idx,
+            });
+            after_value = true;
+            t = rp + 1;
+            continue;
+        }
+
+        // 1. GNU statement expression `({ ... })`, C99 compound literal `(Type){ ... }`, or C-style cast `(Type)expr`.
+        if tk == TokKind::LParen && !after_value {
+            let close = dyck.match_idx[t] as usize;
+            if close < tok_end
+                && t + 1 < close
+                && tokens.kinds[t + 1] == TokKind::LBrace
+                && (dyck.match_idx[t + 1] as usize) + 1 == close
+            {
+                kinds.push(ExprNodeKind::StmtExpr { lbrace_tok: t + 1 });
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 15,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = true;
+                t = close + 1;
+                continue;
+            }
+            if close < tok_end
+                && close + 1 < tok_end
+                && can_start_cast_operand(tokens.kinds[close + 1])
+                && let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types)
+            {
+                if tokens.kinds[close + 1] == TokKind::LBrace {
+                    let lbrace = close + 1;
+                    let rbrace = dyck.match_idx[lbrace] as usize;
+                    if rbrace < tok_end {
+                        kinds.push(ExprNodeKind::CompoundLit {
+                            ty,
+                            lbrace_tok: lbrace,
+                        });
+                        keys.push(AnsvKey {
+                            depth: eff_depth,
+                            prec: 15,
+                            tie: idx,
+                            index: idx,
+                        });
+                        after_value = true;
+                        t = rbrace + 1;
+                        continue;
+                    }
+                }
+                kinds.push(ExprNodeKind::Cast(ty));
+                // Prefix unary: prec 13, right-associative (`tie = idx`).
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 13,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = false;
+                t = close + 1;
+                continue;
+            }
+        }
+
+        // 2. Check for explicit template function call `name<T1, T2>(...)`.
+        if tk == TokKind::Ident && !after_value && t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::Lt {
+            let ident_name = tokens.text(src, t);
+            if known_templates.iter().any(|k| k == ident_name)
+                && let Some((type_args, after_gt)) =
+                    try_parse_template_args(src, tokens, dyck, t + 1, tok_end, known_types)
+            {
+                kinds.push(ExprNodeKind::TemplateIdent {
+                    name: ident_name.to_string(),
+                    type_args,
+                });
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 15,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = true;
+                t = after_gt;
+                continue;
             }
         }
 
@@ -801,10 +1045,12 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                         index: idx,
                     });
                 }
-                // Grouping `(` emits no AST node; Pass 2 Dyck depth already weighted its interior!
+                // Grouping or call `(` opens a fresh sub-expression context.
+                after_value = false;
                 t += 1;
             }
             TokKind::RParen | TokKind::RBracket => {
+                after_value = true;
                 t += 1;
             }
             TokKind::LBracket => {
@@ -816,6 +1062,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: u32::MAX - idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             TokKind::Comma => {
@@ -826,6 +1073,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: u32::MAX - idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             TokKind::Question if after_value => {
@@ -837,6 +1085,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     index: idx,
                 });
                 ternary_depths.push(rel_depth);
+                after_value = false;
                 t += 1;
             }
             TokKind::Colon => {
@@ -852,6 +1101,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             TokKind::IntLit => {
@@ -863,6 +1113,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::CharLit => {
@@ -879,6 +1130,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::FloatLit => {
@@ -893,8 +1145,6 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                         .map_err(|e| format!("invalid floating literal `{raw}`: {e}"))?
                 };
                 if is_f32 {
-                    // Decimal `f` constants are rounded directly to `float` (no double rounding);
-                    // hex floats are exact in `double` first, which rounds identically.
                     let fv: f32 = if is_hex {
                         val as f32
                     } else {
@@ -911,10 +1161,16 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::StringLit => {
-                let s = decode_string_literal(tokens.text(src, t));
+                let mut s = decode_string_literal(tokens.text(src, t));
+                t += 1;
+                while t < tok_end && tokens.kinds[t] == TokKind::StringLit {
+                    s.push_str(&decode_string_literal(tokens.text(src, t)));
+                    t += 1;
+                }
                 kinds.push(ExprNodeKind::StringLit(s));
                 keys.push(AnsvKey {
                     depth: eff_depth,
@@ -922,7 +1178,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
-                t += 1;
+                after_value = true;
             }
             TokKind::Ident => {
                 kinds.push(ExprNodeKind::Ident(tokens.text(src, t).to_string()));
@@ -932,6 +1188,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::PlusPlus | TokKind::MinusMinus if after_value => {
@@ -944,6 +1201,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: u32::MAX - idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             _ if !after_value => {
@@ -977,6 +1235,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             _ => {
@@ -1029,6 +1288,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
         }

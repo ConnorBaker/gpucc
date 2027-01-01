@@ -131,7 +131,7 @@ typedef struct {
 #endif
 
 #ifndef offsetof
-#define offsetof(type, member) ((size_t)(&(((type *)0)->member)))
+#define offsetof(type, member) __builtin_offsetof(type, member)
 #endif
 
 #if defined(__cplusplus) && __cplusplus >= 201103L
@@ -172,13 +172,23 @@ typedef __builtin_va_list __gnuc_va_list;
 #else
 #ifndef _GPUCC_STDARG_H
 #define _GPUCC_STDARG_H
+#ifndef _STDARG_H
+#define _STDARG_H
+#endif
+#ifndef _ANSI_STDARG_H_
+#define _ANSI_STDARG_H_
+#endif
 
 #ifndef _VA_LIST_DEFINED
 #define _VA_LIST_DEFINED
 typedef __gnuc_va_list va_list;
 #endif
 
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 202311L
+#define va_start(ap, ...)   __builtin_c23_va_start(ap, ##__VA_ARGS__)
+#else
 #define va_start(ap, param) __builtin_va_start(ap, param)
+#endif
 #define va_end(ap)          __builtin_va_end(ap)
 #define va_arg(ap, type)    __builtin_va_arg(ap, type)
 #define va_copy(dst, src)   __builtin_va_copy(dst, src)

@@ -242,9 +242,19 @@ pub fn normalize_text_for_ir(
     file_label: &str,
     is_cxx: bool,
 ) -> Result<NormalizedIrSource, String> {
+    normalize_text_for_ir_with_arch(raw_text, file_label, is_cxx, cfg!(target_arch = "aarch64"))
+}
+
+/// Target-ABI-aware variant of [`normalize_text_for_ir`] (`is_aarch64` selects AAPCS64 vs SysV AMD64 `__builtin_va_list`).
+pub fn normalize_text_for_ir_with_arch(
+    raw_text: &str,
+    file_label: &str,
+    is_cxx: bool,
+    is_aarch64: bool,
+) -> Result<NormalizedIrSource, String> {
     let tokens = lex_tokens_from_str(raw_text, file_label)
         .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
-    normalize_tokens_for_ir(&tokens, is_cxx)
+    normalize_tokens_for_ir_with_arch(&tokens, is_cxx, is_aarch64)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -272,6 +282,8 @@ enum GnuModeReplacement {
 struct ParsedAttrEffects {
     mode: Option<GnuModeReplacement>,
     keep_vector_size_16: bool,
+    has_packed_attr: bool,
+    has_non_packed_layout_hazard: bool,
     layout_hazard: Option<String>,
     hard_error: Option<String>,
 }
@@ -352,6 +364,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
 
         match canon {
             "packed" => {
+                eff.has_packed_attr = true;
                 eff.layout_hazard = Some(
                     "unsupported layout-altering attribute `packed`: `gpucc-ir` does not yet emit unaligned packed aggregate layouts"
                         .to_string(),
@@ -379,6 +392,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                     }
                 };
                 if !is_noop_align {
+                    eff.has_non_packed_layout_hazard = true;
                     eff.layout_hazard = Some(
                         "unsupported layout-altering attribute `aligned`: over-aligned types and objects are not yet supported by `gpucc-ir`"
                             .to_string(),
@@ -389,6 +403,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                 if args_opt.and_then(parse_simple_u64) == Some(16) {
                     eff.keep_vector_size_16 = true;
                 } else {
+                    eff.has_non_packed_layout_hazard = true;
                     eff.layout_hazard = Some(
                         "unsupported SIMD `vector_size` attribute (only 16-byte C SIMD vectors are supported)"
                             .to_string(),
@@ -412,6 +427,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                         "HF" | "SF" => eff.mode = Some(GnuModeReplacement::Float4),
                         "DF" | "XF" | "TF" | "KF" => eff.mode = Some(GnuModeReplacement::Float8),
                         "TI" => {
+                            eff.has_non_packed_layout_hazard = true;
                             eff.layout_hazard =
                                 Some("unsupported 128-bit integer `__mode__(TI)`".to_string());
                         }
@@ -761,16 +777,107 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
     Ok(rebuilt)
 }
 
+/// Check whether a `packed` C aggregate declaration is a pure 1-field scalar `struct`
+/// (`typedef struct { U32 u32; } __attribute__((packed)) LZ4_unalign32;`) or a scalar-only `union`
+/// (`typedef union { U32 u32; U64 u64; } __attribute__((packed)) unalign64;`) whose `sizeof` and
+/// offset-0 field layout are 100% identical to its unpacked counterpart on ARM64 & x86-64.
+fn is_safe_c_unaligned_scalar_wrapper(
+    decl_tokens: &[PpToken],
+    existing_wrappers: &HashSet<String>,
+) -> bool {
+    let Some(agg_pos) = decl_tokens
+        .iter()
+        .position(|t| is_ident(t, "struct") || is_ident(t, "union"))
+    else {
+        return false;
+    };
+    let is_union = is_ident(&decl_tokens[agg_pos], "union");
+    let open_b = if decl_tokens.get(agg_pos + 1).is_some_and(|t| t.is_punct("{")) {
+        agg_pos + 1
+    } else if decl_tokens
+        .get(agg_pos + 1)
+        .is_some_and(|t| matches!(t.kind, PpTokenKind::Ident(_)))
+        && decl_tokens.get(agg_pos + 2).is_some_and(|t| t.is_punct("{"))
+    {
+        agg_pos + 2
+    } else {
+        return false;
+    };
+    let Some(close_b) = find_matching_close(decl_tokens, open_b, "{", "}") else {
+        return false;
+    };
+    let body = &decl_tokens[open_b + 1..close_b];
+    if body.is_empty() {
+        return false;
+    }
+    let mut field_count = 0usize;
+    let mut f_start = 0usize;
+    for (idx, tok) in body.iter().enumerate() {
+        // Reject nested aggregates, bitfields, arrays, function pointers, or comma-separated multi-fields.
+        if tok.is_punct("{")
+            || tok.is_punct("}")
+            || tok.is_punct("[")
+            || tok.is_punct("]")
+            || tok.is_punct(":")
+            || tok.is_punct(",")
+            || tok.is_punct("(")
+            || tok.is_punct(")")
+        {
+            return false;
+        }
+        if tok.is_punct(";") {
+            let fslice = &body[f_start..idx];
+            if fslice.len() < 2 || !matches!(fslice.last().unwrap().kind, PpTokenKind::Ident(_)) {
+                return false;
+            }
+            let has_star = fslice[..fslice.len() - 1].iter().any(|t| t.is_punct("*"));
+            if !has_star {
+                // Reject nested `struct`/`union` by-value members or nested packed wrappers.
+                for st in &fslice[..fslice.len() - 1] {
+                    if is_ident(st, "struct") || is_ident(st, "union") {
+                        return false;
+                    }
+                    if let PpTokenKind::Ident(id) = &st.kind
+                        && existing_wrappers.contains(id)
+                    {
+                        return false;
+                    }
+                }
+            }
+            field_count += 1;
+            f_start = idx + 1;
+        }
+    }
+    if f_start != body.len() || field_count == 0 {
+        return false;
+    }
+    if !is_union && field_count != 1 {
+        return false;
+    }
+    true
+}
+
 /// Normalize `gpucc-preproc` `PpToken` stream into canonical C99 / C++17 text for `gpucc-ir`.
 pub fn normalize_tokens_for_ir(
     tokens: &[PpToken],
     is_cxx: bool,
+) -> Result<NormalizedIrSource, String> {
+    normalize_tokens_for_ir_with_arch(tokens, is_cxx, cfg!(target_arch = "aarch64"))
+}
+
+/// Target-ABI-aware variant of [`normalize_tokens_for_ir`].
+pub fn normalize_tokens_for_ir_with_arch(
+    tokens: &[PpToken],
+    is_cxx: bool,
+    is_aarch64: bool,
 ) -> Result<NormalizedIrSource, String> {
     let mut p1: Vec<PpToken> = Vec::with_capacity(tokens.len());
     let mut top_level_asms: Vec<String> = Vec::new();
     let mut asm_symbol_renames: HashMap<String, String> = HashMap::new();
     let mut cxx_asm_symbol_renames: Vec<(String, String)> = Vec::new();
     let mut tainted_layout_idents: HashMap<String, String> = HashMap::new();
+    let mut tainted_system_fields: HashMap<String, String> = HashMap::new();
+    let mut packed_unalign_wrappers: HashSet<String> = HashSet::new();
 
     let mut brace_stack: Vec<BraceContext> = Vec::new();
     let mut paren_depth = 0i32;
@@ -781,6 +888,7 @@ pub fn normalize_tokens_for_ir(
     let mut cur_decl_tokens: Vec<PpToken> = Vec::new();
     let mut decl_p1_start: usize = 0;
     let mut cur_decl_hazard: Option<String> = None;
+    let mut cur_decl_packed_only = false;
     let mut cur_stmt_saw_register = false;
     let mut cur_stmt_starts_with_extern = false;
     let mut extern_c_single_decl = false;
@@ -893,6 +1001,11 @@ pub fn normalize_tokens_for_ir(
                     p1.push(vt);
                 }
             }
+            if eff.has_non_packed_layout_hazard {
+                cur_decl_packed_only = false;
+            } else if eff.has_packed_attr && cur_decl_hazard.is_none() {
+                cur_decl_packed_only = true;
+            }
             if let Some(haz) = eff.layout_hazard
                 && cur_decl_hazard.is_none()
             {
@@ -915,6 +1028,11 @@ pub fn normalize_tokens_for_ir(
             if let Some(err) = eff.hard_error {
                 return Err(err);
             }
+            if eff.has_non_packed_layout_hazard {
+                cur_decl_packed_only = false;
+            } else if eff.has_packed_attr && cur_decl_hazard.is_none() {
+                cur_decl_packed_only = true;
+            }
             if let Some(haz) = eff.layout_hazard
                 && cur_decl_hazard.is_none()
             {
@@ -931,11 +1049,14 @@ pub fn normalize_tokens_for_ir(
             && let Some(close) = find_matching_close(tokens, i + 1, "(", ")")
         {
             let args = &tokens[i + 2..close];
-            if parse_simple_u64(args) != Some(1) && cur_decl_hazard.is_none() {
-                cur_decl_hazard = Some(format!(
-                    "unsupported `{}` alignment specifier: over-aligned types and objects are not yet supported by `gpucc-ir`",
-                    tok.spelling()
-                ));
+            if parse_simple_u64(args) != Some(1) {
+                cur_decl_packed_only = false;
+                if cur_decl_hazard.is_none() {
+                    cur_decl_hazard = Some(format!(
+                        "unsupported `{}` alignment specifier: over-aligned types and objects are not yet supported by `gpucc-ir`",
+                        tok.spelling()
+                    ));
+                }
             }
             i = close + 1;
             continue;
@@ -1111,12 +1232,25 @@ pub fn normalize_tokens_for_ir(
         if let PpTokenKind::Ident(ident) = &tok.kind {
             match ident.as_str() {
                 "__builtin_va_list" => {
-                    let v = mk_ident("void", tok.leading_space);
-                    let s = mk_punct("*", true);
-                    cur_decl_tokens.push(v.clone());
-                    cur_decl_tokens.push(s.clone());
-                    p1.push(v);
-                    p1.push(s);
+                    if is_cxx {
+                        let v = mk_ident("void", tok.leading_space);
+                        let s = mk_punct("*", true);
+                        cur_decl_tokens.push(v.clone());
+                        cur_decl_tokens.push(s.clone());
+                        p1.push(v);
+                        p1.push(s);
+                    } else {
+                        let va_ty = mk_ident(
+                            if is_aarch64 {
+                                "__gpucc_aarch64_va_list"
+                            } else {
+                                "__gpucc_x86_64_va_list"
+                            },
+                            tok.leading_space,
+                        );
+                        cur_decl_tokens.push(va_ty.clone());
+                        p1.push(va_ty);
+                    }
                     i += 1;
                     continue;
                 }
@@ -1256,7 +1390,11 @@ pub fn normalize_tokens_for_ir(
                     None
                 });
                 if let Some(haz) = cur_decl_hazard.take() {
-                    if let Some(ref tn) = agg_tag {
+                    if !is_cxx && cur_decl_packed_only {
+                        // Defer validation until `;` so 1-field scalar / scalar-union unaligned wrappers
+                        // (`struct __attribute__((packed)) Unalign32 { uint32_t v; };`) can be checked!
+                        cur_decl_hazard = Some(haz);
+                    } else if let Some(ref tn) = agg_tag {
                         if is_system_reserved_ident(tn) {
                             tainted_layout_idents.insert(tn.clone(), haz);
                         } else {
@@ -1308,6 +1446,7 @@ pub fn normalize_tokens_for_ir(
                     cur_decl_tokens.clear();
                     decl_p1_start = p1.len();
                     cur_decl_hazard = None;
+                    cur_decl_packed_only = false;
                     cur_stmt_saw_register = false;
                     cur_stmt_starts_with_extern = false;
                     if brace_stack.iter().all(|b| {
@@ -1325,6 +1464,7 @@ pub fn normalize_tokens_for_ir(
             cur_decl_tokens.push(tok.clone());
             p1.push(tok.clone());
 
+            let was_packed_only = std::mem::replace(&mut cur_decl_packed_only, false);
             if let Some(haz) = cur_decl_hazard.take() {
                 let inside_sys_agg = matches!(
                     brace_stack.last(),
@@ -1333,10 +1473,24 @@ pub fn normalize_tokens_for_ir(
                     })
                 );
                 let decl_names = extract_declared_names(&cur_decl_tokens);
-                let all_sys_reserved = inside_sys_agg
-                    || (!decl_names.is_empty()
-                        && decl_names.iter().all(|dn| is_system_reserved_ident(dn)));
-                if all_sys_reserved {
+                if !is_cxx
+                    && was_packed_only
+                    && !inside_sys_agg
+                    && is_safe_c_unaligned_scalar_wrapper(
+                        &cur_decl_tokens,
+                        &packed_unalign_wrappers,
+                    )
+                {
+                    for dn in decl_names {
+                        packed_unalign_wrappers.insert(dn);
+                    }
+                } else if inside_sys_agg {
+                    for dn in decl_names {
+                        tainted_system_fields.insert(dn, haz.clone());
+                    }
+                } else if !decl_names.is_empty()
+                    && decl_names.iter().all(|dn| is_system_reserved_ident(dn))
+                {
                     for dn in decl_names {
                         tainted_layout_idents.insert(dn, haz.clone());
                     }
@@ -1375,10 +1529,86 @@ pub fn normalize_tokens_for_ir(
         }
         for (tname, reason) in &tainted_layout_idents {
             if counts.get(tname.as_str()).copied().unwrap_or(0) > 1 {
-                return Err(format!(
-                    "cannot use `{tname}`: {reason}"
-                ));
+                return Err(format!("cannot use `{tname}`: {reason}"));
             }
+        }
+    }
+
+    // Verify no tainted system-internal struct field (e.g. `__reserved` with `aligned(16)` in `<bits/sigcontext.h>`)
+    // was actually accessed via `.field`, `->field`, or `offsetof(..., field)`!
+    if !tainted_system_fields.is_empty() {
+        for idx in 1..p1.len() {
+            if let PpTokenKind::Ident(id) = &p1[idx].kind
+                && let Some(reason) = tainted_system_fields.get(id.as_str())
+                && (p1[idx - 1].is_punct(".") || p1[idx - 1].is_punct("->"))
+            {
+                return Err(format!("cannot access system field `{id}`: {reason}"));
+            }
+        }
+    }
+
+    // Verify 1-field scalar / scalar-union `__attribute__((packed))` unaligned-access wrappers
+    // are never queried with `_Alignof` or embedded by value inside another struct/union!
+    if !packed_unalign_wrappers.is_empty() {
+        let mut idx = 0usize;
+        while idx < p1.len() {
+            if is_any_alignof_kw(&p1[idx])
+                && idx + 1 < p1.len()
+                && p1[idx + 1].is_punct("(")
+                && let Some(rp) = find_matching_close(&p1, idx + 1, "(", ")")
+            {
+                for sub in &p1[idx + 2..rp] {
+                    if let PpTokenKind::Ident(id) = &sub.kind
+                        && packed_unalign_wrappers.contains(id)
+                    {
+                        return Err(format!(
+                            "cannot query `_Alignof` on packed wrapper `{id}`: packed alignment overrides are not supported"
+                        ));
+                    }
+                }
+            }
+            if (is_ident(&p1[idx], "struct") || is_ident(&p1[idx], "union"))
+                && let Some(ob) = if p1.get(idx + 1).is_some_and(|t| t.is_punct("{")) {
+                    Some(idx + 1)
+                } else if p1
+                    .get(idx + 1)
+                    .is_some_and(|t| matches!(t.kind, PpTokenKind::Ident(_)))
+                    && p1.get(idx + 2).is_some_and(|t| t.is_punct("{"))
+                {
+                    Some(idx + 2)
+                } else {
+                    None
+                }
+                && let Some(cb) = find_matching_close(&p1, ob, "{", "}")
+            {
+                // Scan direct `;`-terminated fields of this outer aggregate for by-value wrapper usage.
+                let body = &p1[ob + 1..cb];
+                let mut fs = 0usize;
+                let mut bd = 0i32;
+                for (bi, bt) in body.iter().enumerate() {
+                    if bt.is_punct("{") || bt.is_punct("(") || bt.is_punct("[") {
+                        bd += 1;
+                    } else if bt.is_punct("}") || bt.is_punct(")") || bt.is_punct("]") {
+                        bd = (bd - 1).max(0);
+                    } else if bd == 0 && bt.is_punct(";") {
+                        let fslice = &body[fs..bi];
+                        let has_star = fslice.iter().any(|t| t.is_punct("*"));
+                        if !has_star {
+                            for ft in fslice {
+                                if let PpTokenKind::Ident(id) = &ft.kind
+                                    && packed_unalign_wrappers.contains(id)
+                                {
+                                    return Err(format!(
+                                        "cannot embed packed type `{id}` by value inside an outer aggregate"
+                                    ));
+                                }
+                            }
+                        }
+                        fs = bi + 1;
+                    }
+                }
+            }
+            idx += 1;
         }
     }
 
@@ -1994,15 +2224,17 @@ fn verify_no_nonzero_bitfield_initializers(
     let n = tokens.len();
     let mut i = 0usize;
     while i < n {
-        // Match `struct Tag var = { ... }` / `union Tag var = { ... }` or `(struct Tag){ ... }`.
-        let matched_bf_type = if (is_ident(&tokens[i], "struct") || is_ident(&tokens[i], "union"))
+        // Match `struct Tag var = { ... }` / `union Tag var = { ... }` / `class Tag var = { ... }` or `Tag var = { ... }`.
+        let matched_bf_type = if (is_ident(&tokens[i], "struct")
+            || is_ident(&tokens[i], "union")
+            || is_ident(&tokens[i], "class"))
             && i + 1 < n
             && let PpTokenKind::Ident(tag) = &tokens[i + 1].kind
             && bf_tags.contains(tag)
         {
             Some((tag.as_str(), i + 2))
         } else if let PpTokenKind::Ident(alias) = &tokens[i].kind
-            && bf_typedefs.contains(alias)
+            && (bf_typedefs.contains(alias) || bf_tags.contains(alias))
         {
             Some((alias.as_str(), i + 1))
         } else {
@@ -2418,47 +2650,17 @@ fn normalize_cxx_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     Ok(out)
 }
 
-/// C99/C11 normalizations for `gpucc_ir::hir` (`glibc.dev` `<stdint.h>`, `<stdio.h>`, `<stdlib.h>`):
-/// 1. Forward `struct Tag;` / `union Tag;`: elided if defined later in the TU, or emitted once as an
-///    opaque 1-byte `{ char __gpucc_opaque; }` definition if never defined (`struct _IO_marker;`).
-/// 2. Self-referential pointer fields `struct Tag *field` inside `struct Tag { ... }`: rewritten to
-///    `void *field` (identical 8-byte LP64 pointer layout, avoiding premature `struct_by_name` lookup).
-/// 3. Nested inline `struct/union [InnerTag] { ... } field;` inside an enclosing `struct`/`union`:
-///    hoisted to a top-level `struct/union __gpucc_inline_agg_N { ... };` immediately preceding the
-///    enclosing top-level declaration (`__mbstate_t` in `<stdio.h>`).
-/// 4. Bitfields `Type field : W;` inside `struct`/`union`: packed into hidden LP64 SysV/AAPCS64
-///    storage-unit backing fields (`__gpucc_bf_pad_N`) so `sizeof` and `alignof` match the target
-///    ABI while rejecting unmasked field accesses and non-zero positional initializers.
-/// 5. Unnamed array parameters in prototypes `(char[20])` (`tmpnam` in `<stdio.h>`): named `(char __gpucc_arr_p[20])`.
+/// C99/C11 normalizations for `gpucc_ir::hir`:
+/// - Forward `struct Tag;` / `union Tag;` / `typedef struct Tag Alias;`, inline nested aggregates,
+///   and LP64 C bitfields are now lowered natively by `gpucc_ir::hir` & `gpucc_ir::c99_ext`!
+/// - Rewrites bare function-type typedefs `typedef Ret FnName(Params...);` ->
+///   `typedef Ret (*FnName)(Params...);` (collapsing `FnName *` -> `FnName`), and
+/// - Names unnamed array parameters in function prototypes (`extern char *tmpnam(char[20]);`).
 fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     let n = tokens.len();
-    let mut defined_structs: HashSet<String> = HashSet::new();
-    let mut defined_unions: HashSet<String> = HashSet::new();
-
-    for idx in 0..n.saturating_sub(2) {
-        if is_ident(&tokens[idx], "struct")
-            && let PpTokenKind::Ident(tag) = &tokens[idx + 1].kind
-            && tokens[idx + 2].is_punct("{")
-        {
-            defined_structs.insert(tag.clone());
-        } else if is_ident(&tokens[idx], "union")
-            && let PpTokenKind::Ident(tag) = &tokens[idx + 1].kind
-            && tokens[idx + 2].is_punct("{")
-        {
-            defined_unions.insert(tag.clone());
-        }
-    }
-
-    let mut emitted_opaque_structs: HashSet<String> = HashSet::new();
-    let mut emitted_opaque_unions: HashSet<String> = HashSet::new();
-    let mut completed_structs: HashSet<String> = HashSet::new();
-    let mut completed_unions: HashSet<String> = HashSet::new();
     let mut fn_type_typedefs: HashSet<String> = HashSet::new();
-    let mut deferred_tag_typedefs: Vec<(bool, String, Vec<PpToken>)> = Vec::new();
-    let mut inline_agg_counter = 0u32;
-    let mut bf_tracker = BitfieldSafetyTracker::default();
+    let mut out: Vec<PpToken> = Vec::with_capacity(n + 32);
 
-    let mut out: Vec<PpToken> = Vec::with_capacity(n + 64);
     let mut stmt_start = 0usize;
     let mut i = 0usize;
     let mut brace_d = 0i32;
@@ -2491,40 +2693,14 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
             if brace_d == 0 && paren_d == 0 && bracket_d == 0 && saw_func_body_at_top {
                 saw_func_body_at_top = false;
                 let end = i + 1;
-                process_c_top_item(
-                    &tokens[stmt_start..end],
-                    &defined_structs,
-                    &defined_unions,
-                    &mut emitted_opaque_structs,
-                    &mut emitted_opaque_unions,
-                    &mut completed_structs,
-                    &mut completed_unions,
-                    &mut fn_type_typedefs,
-                    &mut deferred_tag_typedefs,
-                    &mut inline_agg_counter,
-                    &mut bf_tracker,
-                    &mut out,
-                )?;
+                process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
                 stmt_start = end;
                 i = end;
                 continue;
             }
         } else if brace_d == 0 && paren_d == 0 && bracket_d == 0 && tok.is_punct(";") {
             let end = i + 1;
-            process_c_top_item(
-                &tokens[stmt_start..end],
-                &defined_structs,
-                &defined_unions,
-                &mut emitted_opaque_structs,
-                &mut emitted_opaque_unions,
-                &mut completed_structs,
-                &mut completed_unions,
-                &mut fn_type_typedefs,
-                &mut deferred_tag_typedefs,
-                &mut inline_agg_counter,
-                &mut bf_tracker,
-                &mut out,
-            )?;
+            process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
             stmt_start = end;
             i = end;
             continue;
@@ -2533,52 +2709,19 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     }
 
     if stmt_start < n {
-        process_c_top_item(
-            &tokens[stmt_start..n],
-            &defined_structs,
-            &defined_unions,
-            &mut emitted_opaque_structs,
-            &mut emitted_opaque_unions,
-            &mut completed_structs,
-            &mut completed_unions,
-            &mut fn_type_typedefs,
-            &mut deferred_tag_typedefs,
-            &mut inline_agg_counter,
-            &mut bf_tracker,
-            &mut out,
-        )?;
+        process_c_top_item(&tokens[stmt_start..n], &mut fn_type_typedefs, &mut out);
     }
-
-    for (_, _, leftover) in deferred_tag_typedefs {
-        out.extend(leftover);
-    }
-
-    verify_no_nonzero_bitfield_initializers(
-        &out,
-        &bf_tracker.bitfield_tags,
-        &bf_tracker.bitfield_typedefs,
-    )?;
 
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_c_top_item(
     raw_item: &[PpToken],
-    defined_structs: &HashSet<String>,
-    defined_unions: &HashSet<String>,
-    emitted_opaque_structs: &mut HashSet<String>,
-    emitted_opaque_unions: &mut HashSet<String>,
-    completed_structs: &mut HashSet<String>,
-    completed_unions: &mut HashSet<String>,
     fn_type_typedefs: &mut HashSet<String>,
-    deferred_tag_typedefs: &mut Vec<(bool, String, Vec<PpToken>)>,
-    inline_agg_counter: &mut u32,
-    bf_tracker: &mut BitfieldSafetyTracker,
     out: &mut Vec<PpToken>,
-) -> Result<(), String> {
+) {
     if raw_item.is_empty() {
-        return Ok(());
+        return;
     }
 
     let collapsed_buf: Vec<PpToken>;
@@ -2604,26 +2747,8 @@ fn process_c_top_item(
         raw_item
     };
 
-    // Record simple integer `typedef ... Alias;` metrics for subsequent bitfields (`uint32_t a : 3;`).
-    if item.len() >= 4
-        && is_ident(&item[0], "typedef")
-        && item.last().is_some_and(|t| t.is_punct(";"))
-        && let PpTokenKind::Ident(alias) = &item[item.len() - 2].kind
-    {
-        if let Some(im) = resolve_int_type_metrics(&item[1..item.len() - 2], &bf_tracker.int_typedefs)
-        {
-            bf_tracker.int_typedefs.insert(alias.clone(), im);
-        }
-        if item.len() == 5
-            && (is_ident(&item[1], "struct") || is_ident(&item[1], "union"))
-            && let PpTokenKind::Ident(tag) = &item[2].kind
-            && bf_tracker.bitfield_tags.contains(tag)
-        {
-            bf_tracker.bitfield_typedefs.insert(alias.clone());
-        }
-    }
-
-    // 0a. Bare function-type typedef `typedef Ret FnName(Params...);` -> `typedef Ret (*FnName)(Params...);`.
+    // Bare function-type typedef `typedef Ret FnName(Params...);` (or `typedef Ret (FnName)(Params...);`)
+    // -> `typedef Ret (*FnName)(Params...);`.
     if item.len() >= 6
         && is_ident(&item[0], "typedef")
         && item.last().is_some_and(|t| t.is_punct(";"))
@@ -2640,582 +2765,67 @@ fn process_c_top_item(
                 d = (d - 1).max(0);
             }
         }
-        if let Some(lp) = first_lp
-            && lp >= 3
-            && let PpTokenKind::Ident(fn_alias) = &item[lp - 1].kind
-            && !matches!(
-                fn_alias.as_str(),
-                "__attribute__"
-                    | "__attribute"
-                    | "typeof"
-                    | "__typeof__"
-                    | "__typeof"
-                    | "_Alignas"
-                    | "alignas"
-            )
-            && let Some(rp) = find_matching_close(item, lp, "(", ")")
-            && rp + 2 == item.len()
-        {
-            ensure_opaque_forward_tags_in_slice(
-                item,
-                defined_structs,
-                defined_unions,
-                emitted_opaque_structs,
-                emitted_opaque_unions,
-                out,
-            );
-            fn_type_typedefs.insert(fn_alias.clone());
-            let mut proto_like = Vec::with_capacity(item.len() + 3);
-            proto_like.extend_from_slice(&item[..lp - 1]);
-            proto_like.push(mk_punct("(", true));
-            proto_like.push(mk_punct("*", false));
-            proto_like.push(mk_ident(fn_alias, false));
-            proto_like.push(mk_punct(")", false));
-            let norm_tail = normalize_prototype_unnamed_array_params(&item[lp - 1..]);
-            proto_like.extend_from_slice(&norm_tail[1..]);
-            out.extend(proto_like);
-            return Ok(());
+        if let Some(lp) = first_lp {
+            // Form A: `typedef Ret FnName(Params...);`
+            if lp >= 3
+                && let PpTokenKind::Ident(fn_alias) = &item[lp - 1].kind
+                && !matches!(
+                    fn_alias.as_str(),
+                    "__attribute__"
+                        | "__attribute"
+                        | "typeof"
+                        | "__typeof__"
+                        | "__typeof"
+                        | "_Alignas"
+                        | "alignas"
+                )
+                && let Some(rp) = find_matching_close(item, lp, "(", ")")
+                && rp + 2 == item.len()
+            {
+                fn_type_typedefs.insert(fn_alias.clone());
+                let mut proto_like = Vec::with_capacity(item.len() + 3);
+                proto_like.extend_from_slice(&item[..lp - 1]);
+                proto_like.push(mk_punct("(", true));
+                proto_like.push(mk_punct("*", false));
+                proto_like.push(mk_ident(fn_alias, false));
+                proto_like.push(mk_punct(")", false));
+                let norm_tail = normalize_prototype_unnamed_array_params(&item[lp - 1..]);
+                proto_like.extend_from_slice(&norm_tail[1..]);
+                out.extend(proto_like);
+                return;
+            }
+            // Form B: `typedef Ret (FnName)(Params...);`
+            if lp >= 2
+                && lp + 3 < item.len()
+                && let PpTokenKind::Ident(fn_alias) = &item[lp + 1].kind
+                && item[lp + 2].is_punct(")")
+                && item[lp + 3].is_punct("(")
+                && let Some(rp2) = find_matching_close(item, lp + 3, "(", ")")
+                && rp2 + 2 == item.len()
+            {
+                fn_type_typedefs.insert(fn_alias.clone());
+                let mut proto_like = Vec::with_capacity(item.len() + 2);
+                proto_like.extend_from_slice(&item[..lp]);
+                proto_like.push(mk_punct("(", true));
+                proto_like.push(mk_punct("*", false));
+                proto_like.push(mk_ident(fn_alias, false));
+                proto_like.push(mk_punct(")", false));
+                let mut synth = Vec::with_capacity(1 + (item.len() - (lp + 3)));
+                synth.push(mk_ident(fn_alias, true));
+                synth.extend_from_slice(&item[lp + 3..]);
+                let norm_tail = normalize_prototype_unnamed_array_params(&synth);
+                proto_like.extend_from_slice(&norm_tail[1..]);
+                out.extend(proto_like);
+                return;
+            }
         }
     }
 
-    // 0. Forward `typedef struct Tag [*...] Alias;` where `struct Tag { ... }` is defined later.
-    if item.len() >= 5
-        && is_ident(&item[0], "typedef")
-        && (is_ident(&item[1], "struct") || is_ident(&item[1], "union"))
-        && let PpTokenKind::Ident(tag) = &item[2].kind
-        && !item[3].is_punct("{")
-        && item.last().is_some_and(|t| t.is_punct(";"))
-    {
-        let is_u = is_ident(&item[1], "union");
-        let defined_later = if is_u {
-            defined_unions.contains(tag) && !completed_unions.contains(tag)
-        } else {
-            defined_structs.contains(tag) && !completed_structs.contains(tag)
-        };
-        if defined_later {
-            deferred_tag_typedefs.push((is_u, tag.clone(), item.to_vec()));
-            return Ok(());
-        }
-    }
-
-    // 1. Bare forward declaration `struct Tag;` or `union Tag;`.
-    if item.len() == 3
-        && (is_ident(&item[0], "struct") || is_ident(&item[0], "union"))
-        && let PpTokenKind::Ident(tag) = &item[1].kind
-        && item[2].is_punct(";")
-    {
-        let is_union = is_ident(&item[0], "union");
-        let is_defined = if is_union {
-            defined_unions.contains(tag)
-        } else {
-            defined_structs.contains(tag)
-        };
-        if is_defined {
-            return Ok(());
-        }
-        let seen = if is_union {
-            emitted_opaque_unions
-        } else {
-            emitted_opaque_structs
-        };
-        if seen.insert(tag.clone()) {
-            out.push(mk_ident(if is_union { "union" } else { "struct" }, true));
-            out.push(mk_ident(tag, true));
-            out.push(mk_punct("{", true));
-            out.push(mk_ident("char", true));
-            out.push(mk_ident("__gpucc_opaque", true));
-            out.push(mk_punct(";", false));
-            out.push(mk_punct("}", true));
-            out.push(mk_punct(";", false));
-        }
-        return Ok(());
-    }
-
-    // 2. Top-level aggregate `{ ... }` definition (`struct S { ... };` or `typedef struct [S] { ... } Alias;`).
     let is_func_def = item.last().is_some_and(|t| t.is_punct("}"));
-    if !is_func_def
-        && let Some(agg_kw_pos) = item
-            .iter()
-            .position(|t| is_ident(t, "struct") || is_ident(t, "union"))
-    {
-        let self_tag = if agg_kw_pos + 2 < item.len()
-            && let PpTokenKind::Ident(tag) = &item[agg_kw_pos + 1].kind
-            && item[agg_kw_pos + 2].is_punct("{")
-        {
-            Some((
-                is_ident(&item[agg_kw_pos], "union"),
-                tag.as_str(),
-                agg_kw_pos + 2,
-            ))
-        } else if agg_kw_pos + 1 < item.len() && item[agg_kw_pos + 1].is_punct("{") {
-            Some((is_ident(&item[agg_kw_pos], "union"), "", agg_kw_pos + 1))
-        } else {
-            None
-        };
-
-        if let Some((self_is_union, self_name, open_b)) = self_tag
-            && let Some(close_b) = find_matching_close(item, open_b, "{", "}")
-        {
-            let mut hoisted: Vec<PpToken> = Vec::new();
-            let (norm_body, had_bf) = normalize_c_aggregate_body(
-                &item[open_b + 1..close_b],
-                self_is_union,
-                self_name,
-                defined_structs,
-                defined_unions,
-                completed_structs,
-                completed_unions,
-                emitted_opaque_structs,
-                emitted_opaque_unions,
-                inline_agg_counter,
-                bf_tracker,
-                &mut hoisted,
-            )?;
-            if had_bf {
-                if !self_name.is_empty() {
-                    bf_tracker.bitfield_tags.insert(self_name.to_string());
-                }
-                if is_ident(&item[0], "typedef")
-                    && item.len() >= close_b + 3
-                    && let PpTokenKind::Ident(td_alias) = &item[item.len() - 2].kind
-                {
-                    bf_tracker.bitfield_typedefs.insert(td_alias.clone());
-                }
-            }
-            out.extend(hoisted);
-            out.extend_from_slice(&item[..=open_b]);
-            out.extend(norm_body);
-            out.extend_from_slice(&item[close_b..]);
-            if !self_name.is_empty() {
-                if self_is_union {
-                    completed_unions.insert(self_name.to_string());
-                } else {
-                    completed_structs.insert(self_name.to_string());
-                }
-                let mut remaining = Vec::with_capacity(deferred_tag_typedefs.len());
-                for (is_u, tname, td_toks) in deferred_tag_typedefs.drain(..) {
-                    if is_u == self_is_union && tname == self_name {
-                        if had_bf
-                            && td_toks.len() == 5
-                            && let PpTokenKind::Ident(td_alias) = &td_toks[3].kind
-                        {
-                            bf_tracker.bitfield_typedefs.insert(td_alias.clone());
-                        }
-                        out.extend(td_toks);
-                    } else {
-                        remaining.push((is_u, tname, td_toks));
-                    }
-                }
-                *deferred_tag_typedefs = remaining;
-            }
-            return Ok(());
-        }
-    }
-
-    // 3. Function definition (ends with `}`): also normalize any function-local `struct`/`union`
-    //    definitions containing bitfields so local bitfield structs cannot silently miscompile!
-    ensure_opaque_forward_tags_in_slice(
-        item,
-        defined_structs,
-        defined_unions,
-        emitted_opaque_structs,
-        emitted_opaque_unions,
-        out,
-    );
-
     if !is_func_def {
         out.extend(normalize_prototype_unnamed_array_params(item));
     } else {
-        let norm_fn = normalize_local_aggregates_in_func(
-            item,
-            defined_structs,
-            defined_unions,
-            completed_structs,
-            completed_unions,
-            emitted_opaque_structs,
-            emitted_opaque_unions,
-            inline_agg_counter,
-            bf_tracker,
-            out,
-        )?;
-        out.extend(norm_fn);
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-fn normalize_local_aggregates_in_func(
-    fn_item: &[PpToken],
-    defined_structs: &HashSet<String>,
-    defined_unions: &HashSet<String>,
-    completed_structs: &HashSet<String>,
-    completed_unions: &HashSet<String>,
-    emitted_opaque_structs: &mut HashSet<String>,
-    emitted_opaque_unions: &mut HashSet<String>,
-    inline_agg_counter: &mut u32,
-    bf_tracker: &mut BitfieldSafetyTracker,
-    top_hoisted_out: &mut Vec<PpToken>,
-) -> Result<Vec<PpToken>, String> {
-    let mut res = Vec::with_capacity(fn_item.len());
-    let n = fn_item.len();
-    let mut i = 0usize;
-    while i < n {
-        if (is_ident(&fn_item[i], "struct") || is_ident(&fn_item[i], "union"))
-            && let is_u = is_ident(&fn_item[i], "union")
-            && let Some((tag_name, open_b)) = if i + 2 < n
-                && let PpTokenKind::Ident(tn) = &fn_item[i + 1].kind
-                && fn_item[i + 2].is_punct("{")
-            {
-                Some((tn.as_str(), i + 2))
-            } else if i + 1 < n && fn_item[i + 1].is_punct("{") {
-                Some(("", i + 1))
-            } else {
-                None
-            }
-            && let Some(close_b) = find_matching_close(fn_item, open_b, "{", "}")
-        {
-            let (norm_body, had_bf) = normalize_c_aggregate_body(
-                &fn_item[open_b + 1..close_b],
-                is_u,
-                tag_name,
-                defined_structs,
-                defined_unions,
-                completed_structs,
-                completed_unions,
-                emitted_opaque_structs,
-                emitted_opaque_unions,
-                inline_agg_counter,
-                bf_tracker,
-                top_hoisted_out,
-            )?;
-            if had_bf && !tag_name.is_empty() {
-                bf_tracker.bitfield_tags.insert(tag_name.to_string());
-            }
-            res.extend_from_slice(&fn_item[i..=open_b]);
-            res.extend(norm_body);
-            res.push(fn_item[close_b].clone());
-            i = close_b + 1;
-            continue;
-        }
-        res.push(fn_item[i].clone());
-        i += 1;
-    }
-    Ok(res)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn normalize_c_aggregate_body(
-    body: &[PpToken],
-    self_is_union: bool,
-    self_name: &str,
-    defined_structs: &HashSet<String>,
-    defined_unions: &HashSet<String>,
-    completed_structs: &HashSet<String>,
-    completed_unions: &HashSet<String>,
-    emitted_opaque_structs: &mut HashSet<String>,
-    emitted_opaque_unions: &mut HashSet<String>,
-    inline_agg_counter: &mut u32,
-    bf_tracker: &mut BitfieldSafetyTracker,
-    hoisted: &mut Vec<PpToken>,
-) -> Result<(Vec<PpToken>, bool), String> {
-    enum CAggFieldSlot {
-        Regular {
-            tokens: Vec<PpToken>,
-            metrics: Option<(usize, usize)>,
-        },
-        Bitfields(Vec<ParsedBitfieldItem>),
-    }
-
-    let mut slots: Vec<CAggFieldSlot> = Vec::new();
-    let mut saw_any_bf = false;
-    let mut f_start = 0usize;
-    let mut idx = 0usize;
-    let mut d = 0i32;
-
-    while idx < body.len() {
-        if body[idx].is_punct("{") || body[idx].is_punct("(") || body[idx].is_punct("[") {
-            d += 1;
-        } else if body[idx].is_punct("}") || body[idx].is_punct(")") || body[idx].is_punct("]") {
-            d = (d - 1).max(0);
-        } else if d == 0 && body[idx].is_punct(";") {
-            let field = &body[f_start..=idx];
-            if field.len() > 1 {
-                // 1. Nested inline `struct [Tag] { ... } field_decl;` or `union [Tag] { ... } field_decl;`
-                if (is_ident(&field[0], "struct") || is_ident(&field[0], "union"))
-                    && let Some((inner_is_union, inner_tag, open_b)) =
-                        if field.get(1).is_some_and(|t| t.is_punct("{")) {
-                            Some((is_ident(&field[0], "union"), None, 1usize))
-                        } else if field.len() > 2
-                            && matches!(&field[1].kind, PpTokenKind::Ident(_))
-                            && field[2].is_punct("{")
-                        {
-                            let PpTokenKind::Ident(ref t) = field[1].kind else {
-                                unreachable!()
-                            };
-                            Some((is_ident(&field[0], "union"), Some(t.clone()), 2usize))
-                        } else {
-                            None
-                        }
-                    && let Some(close_b) = find_matching_close(field, open_b, "{", "}")
-                {
-                    let helper_tag = inner_tag.unwrap_or_else(|| {
-                        let id = *inline_agg_counter;
-                        *inline_agg_counter += 1;
-                        format!("__gpucc_inline_agg_{id}")
-                    });
-                    let (inner_norm, inner_bf) = normalize_c_aggregate_body(
-                        &field[open_b + 1..close_b],
-                        inner_is_union,
-                        &helper_tag,
-                        defined_structs,
-                        defined_unions,
-                        completed_structs,
-                        completed_unions,
-                        emitted_opaque_structs,
-                        emitted_opaque_unions,
-                        inline_agg_counter,
-                        bf_tracker,
-                        hoisted,
-                    )?;
-                    if inner_bf {
-                        bf_tracker.bitfield_tags.insert(helper_tag.clone());
-                    }
-                    let kw = if inner_is_union { "union" } else { "struct" };
-                    hoisted.push(mk_ident(kw, true));
-                    hoisted.push(mk_ident(&helper_tag, true));
-                    hoisted.push(mk_punct("{", true));
-                    hoisted.extend(inner_norm);
-                    hoisted.push(mk_punct("}", true));
-                    hoisted.push(mk_punct(";", false));
-
-                    let mut repl = Vec::new();
-                    repl.push(mk_ident(kw, true));
-                    repl.push(mk_ident(&helper_tag, true));
-                    if close_b + 1 < field.len() && field[close_b + 1].is_punct(";") {
-                        let anon_id = *inline_agg_counter;
-                        *inline_agg_counter += 1;
-                        repl.push(mk_ident(&format!("__gpucc_anon_f_{anon_id}"), true));
-                        repl.push(mk_punct(";", false));
-                    } else {
-                        repl.extend_from_slice(&field[close_b + 1..]);
-                    }
-                    slots.push(CAggFieldSlot::Regular {
-                        tokens: repl,
-                        metrics: None,
-                    });
-                    f_start = idx + 1;
-                    idx += 1;
-                    continue;
-                }
-
-                // 2. Ensure opaque tags referenced by pointer inside fields exist, and rewrite
-                //    self-referential `struct SelfName *` to `void *`.
-                ensure_opaque_forward_tags_in_slice(
-                    field,
-                    defined_structs,
-                    defined_unions,
-                    emitted_opaque_structs,
-                    emitted_opaque_unions,
-                    hoisted,
-                );
-
-                let mut rewritten: Vec<PpToken> = Vec::with_capacity(field.len());
-                let mut k = 0usize;
-                while k < field.len() {
-                    let is_s = is_ident(&field[k], "struct");
-                    let is_u = is_ident(&field[k], "union");
-                    if (is_s || is_u)
-                        && k + 2 < field.len()
-                        && let PpTokenKind::Ident(ref ftag) = field[k + 1].kind
-                        && field[k + 2].is_punct("*")
-                    {
-                        let is_self =
-                            !self_name.is_empty() && (is_u == self_is_union) && ftag == self_name;
-                        let is_not_yet_defined = if is_u {
-                            defined_unions.contains(ftag) && !completed_unions.contains(ftag)
-                        } else {
-                            defined_structs.contains(ftag) && !completed_structs.contains(ftag)
-                        };
-                        if is_self || is_not_yet_defined {
-                            rewritten.push(mk_ident("void", true));
-                            rewritten.push(mk_punct("*", true));
-                            k += 3;
-                            continue;
-                        }
-                    }
-                    rewritten.push(field[k].clone());
-                    k += 1;
-                }
-
-                let no_semi = &rewritten[..rewritten.len() - 1];
-                if let Some(bfs) = try_parse_bitfield_member(no_semi, &bf_tracker.int_typedefs)? {
-                    saw_any_bf = true;
-                    slots.push(CAggFieldSlot::Bitfields(bfs));
-                } else {
-                    let metrics = estimate_regular_field_metrics(no_semi, &bf_tracker.int_typedefs);
-                    slots.push(CAggFieldSlot::Regular {
-                        tokens: rewritten,
-                        metrics,
-                    });
-                }
-            }
-            f_start = idx + 1;
-        }
-        idx += 1;
-    }
-
-    let mut norm = Vec::with_capacity(body.len());
-    let mut byte_cursor = 0usize;
-    let mut emitted_max_align = 1usize;
-    let mut required_bf_align = 1usize;
-
-    let mut si = 0usize;
-    while si < slots.len() {
-        match &slots[si] {
-            CAggFieldSlot::Regular { tokens, metrics } => {
-                if let Some((sz, al)) = *metrics {
-                    byte_cursor = align_up_usize(byte_cursor, al) + sz;
-                    emitted_max_align = emitted_max_align.max(al);
-                } else {
-                    byte_cursor = align_up_usize(byte_cursor, 8);
-                    emitted_max_align = emitted_max_align.max(8);
-                }
-                norm.extend_from_slice(tokens);
-                si += 1;
-            }
-            CAggFieldSlot::Bitfields(_) => {
-                if self_is_union {
-                    let CAggFieldSlot::Bitfields(bfs) = &slots[si] else {
-                        unreachable!()
-                    };
-                    for bf in bfs {
-                        if bf.width == 0 {
-                            continue;
-                        }
-                        let pid = bf_tracker.pad_counter;
-                        bf_tracker.pad_counter += 1;
-                        if bf.name.is_some() {
-                            push_unsigned_backing_field(&mut norm, bf.metrics.align, 1, pid);
-                            emitted_max_align = emitted_max_align.max(bf.metrics.align);
-                        } else {
-                            let bytes = (bf.width as usize).div_ceil(8);
-                            push_unsigned_backing_field(&mut norm, 1, bytes, pid);
-                        }
-                    }
-                    si += 1;
-                } else {
-                    let run_start_byte = byte_cursor;
-                    let mut bit_pos = run_start_byte * 8;
-                    let mut run_named_align = 1usize;
-                    while si < slots.len() {
-                        let CAggFieldSlot::Bitfields(bfs) = &slots[si] else {
-                            break;
-                        };
-                        for bf in bfs {
-                            let unit_bits = bf.metrics.bytes * 8;
-                            if bf.width == 0 {
-                                bit_pos = align_up_usize(bit_pos, unit_bits);
-                            } else {
-                                let w = bf.width as usize;
-                                if (bit_pos / unit_bits) != ((bit_pos + w - 1) / unit_bits) {
-                                    bit_pos = align_up_usize(bit_pos, unit_bits);
-                                }
-                                bit_pos += w;
-                                if bf.name.is_some() {
-                                    run_named_align = run_named_align.max(bf.metrics.align);
-                                    required_bf_align = required_bf_align.max(bf.metrics.align);
-                                }
-                            }
-                        }
-                        si += 1;
-                    }
-                    let occupied_end_byte = bit_pos.div_ceil(8);
-                    let occupied_bytes = occupied_end_byte.saturating_sub(run_start_byte);
-                    if occupied_bytes > 0 {
-                        let next_field_align = slots[si..].iter().find_map(|s| match s {
-                            CAggFieldSlot::Regular { metrics, .. } => {
-                                Some(metrics.map(|(_, a)| a).unwrap_or(8))
-                            }
-                            _ => None,
-                        });
-                        let shares_tail_with_narrow_next = next_field_align.is_some_and(|na| {
-                            na < run_named_align && occupied_end_byte % run_named_align != 0
-                        });
-                        let pid = bf_tracker.pad_counter;
-                        bf_tracker.pad_counter += 1;
-                        if !shares_tail_with_narrow_next && run_start_byte % run_named_align == 0 {
-                            let units =
-                                align_up_usize(occupied_bytes, run_named_align) / run_named_align;
-                            push_unsigned_backing_field(&mut norm, run_named_align, units, pid);
-                            byte_cursor = run_start_byte + units * run_named_align;
-                            emitted_max_align = emitted_max_align.max(run_named_align);
-                        } else {
-                            push_unsigned_backing_field(&mut norm, 1, occupied_bytes, pid);
-                            byte_cursor = occupied_end_byte;
-                        }
-                    } else {
-                        byte_cursor = occupied_end_byte;
-                    }
-                }
-            }
-        }
-    }
-
-    if f_start < body.len() {
-        norm.extend_from_slice(&body[f_start..]);
-    }
-
-    if saw_any_bf
-        && !self_is_union
-        && required_bf_align > emitted_max_align
-        && !is_system_reserved_ident(self_name)
-    {
-        return Err(format!(
-            "unsupported mixed narrow/bitfield alignment layout in `struct {self_name}`"
-        ));
-    }
-
-    Ok((norm, saw_any_bf))
-}
-
-fn ensure_opaque_forward_tags_in_slice(
-    slice: &[PpToken],
-    defined_structs: &HashSet<String>,
-    defined_unions: &HashSet<String>,
-    emitted_opaque_structs: &mut HashSet<String>,
-    emitted_opaque_unions: &mut HashSet<String>,
-    hoisted_out: &mut Vec<PpToken>,
-) {
-    for idx in 0..slice.len().saturating_sub(2) {
-        let is_s = is_ident(&slice[idx], "struct");
-        let is_u = is_ident(&slice[idx], "union");
-        if (is_s || is_u)
-            && let PpTokenKind::Ident(tag) = &slice[idx + 1].kind
-            && !slice[idx + 2].is_punct("{")
-        {
-            let already_def = if is_u {
-                defined_unions.contains(tag)
-            } else {
-                defined_structs.contains(tag)
-            };
-            if !already_def {
-                let seen = if is_u {
-                    &mut *emitted_opaque_unions
-                } else {
-                    &mut *emitted_opaque_structs
-                };
-                if seen.insert(tag.clone()) {
-                    hoisted_out.push(mk_ident(if is_u { "union" } else { "struct" }, true));
-                    hoisted_out.push(mk_ident(tag, true));
-                    hoisted_out.push(mk_punct("{", true));
-                    hoisted_out.push(mk_ident("char", true));
-                    hoisted_out.push(mk_ident("__gpucc_opaque", true));
-                    hoisted_out.push(mk_punct(";", false));
-                    hoisted_out.push(mk_punct("}", true));
-                    hoisted_out.push(mk_punct(";", false));
-                }
-            }
-        }
+        out.extend_from_slice(item);
     }
 }
 

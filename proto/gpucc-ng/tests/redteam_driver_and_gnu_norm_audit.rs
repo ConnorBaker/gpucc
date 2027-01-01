@@ -340,40 +340,32 @@ int main() {
     let st_cxx = exec_status(&cxx_exe);
     assert_eq!(st_cxx.code(), Some(42));
 
-    // 2. Verify every bitfield read, write, pointer access, non-zero brace init, and invalid width
-    //    is REJECTED cleanly with an error — NEVER silently miscompiled without bit-masking!
-    let must_reject_cases = [
+    // 2. Verify invalid bitfield widths/names (and C++ non-zero bitfield brace init) are REJECTED,
+    //    while valid C bitfield reads, writes, compound-assigns, and non-zero initializers execute
+    //    with exact LP64 bit-masking and sign-extension!
+    let must_reject_cases: &[(&str, &str, &str)] = &[
         (
-            "bf_write.c",
-            "struct S { unsigned a : 3; unsigned b : 5; };\nint main(void) { struct S s = { 0 }; s.a = 9; return 0; }\n",
-        ),
-        (
-            "bf_read.c",
-            "struct S { unsigned a : 3; unsigned b : 5; };\nint f(struct S *p) { return (int)p->b; }\n",
-        ),
-        (
-            "bf_nonzero_init.c",
-            "struct S { unsigned a : 3; unsigned b : 5; };\nint main(void) { struct S s = { 9, 1 }; return (int)sizeof(s); }\n",
-        ),
-        (
-            "bf_typedef_nonzero_init.c",
-            "typedef struct { unsigned a : 3; unsigned b : 5; } ST;\nint main(void) { ST s = { 5 }; return (int)sizeof(s); }\n",
-        ),
-        (
+            "gcc",
             "bf_overwide.c",
             "struct Bad { unsigned a : 33; };\nint main(void) { return (int)sizeof(struct Bad); }\n",
         ),
         (
+            "gcc",
             "bf_named_zero.c",
             "struct BadZ { int named_zero : 0; };\nint main(void) { return 0; }\n",
         ),
+        (
+            "g++",
+            "bf_cxx_nonzero.cpp",
+            "struct S { unsigned a : 3; unsigned b : 5; };\nint main() { S s = { 9, 1 }; return sizeof(s); }\n",
+        ),
     ];
 
-    for (fname, src) in must_reject_cases {
+    for &(drv, fname, src) in must_reject_cases {
         let p = dir.join(fname);
         fs::write(&p, src).unwrap();
         let res = run_driver_argv(&[
-            "gcc".to_string(),
+            drv.to_string(),
             native_target_flag().to_string(),
             "-fsyntax-only".to_string(),
             "-nostdinc".to_string(),
@@ -384,6 +376,47 @@ int main() {
             "case `{fname}` MUST be rejected instead of silently miscompiling, got Ok"
         );
     }
+
+    let bf_exec_c = dir.join("bf_exec_exact.c");
+    let bf_exec_exe = dir.join("bf_exec_exact");
+    fs::write(
+        &bf_exec_c,
+        r#"
+typedef struct {
+    unsigned a : 3;
+    unsigned b : 5;
+    int s : 4;
+    _Bool flag : 1;
+} ST;
+
+int read_b(const ST *p) { return (int)p->b; }
+
+int main(void) {
+    ST x = { 9, 19, -3, 7 };
+    /* 9 & 7 == 1, 19 & 31 == 19, -3 in 4-bit signed == -3, 7 != 0 == 1 */
+    if (x.a != 1 || read_b(&x) != 19 || x.s != -3 || x.flag != 1) return 31;
+    int assigned = (x.a = 13); /* 13 & 7 == 5 */
+    if (assigned != 5 || x.a != 5) return 32;
+    x.s -= 6; /* -3 - 6 = -9 -> 0b0111 in 4-bit signed == +7 */
+    if (x.s != 7) return 33;
+    ST d = { .s = -1, .b = 31 };
+    if (d.a != 0 || d.b != 31 || d.s != -1 || d.flag != 0) return 34;
+    return 42;
+}
+"#,
+    )
+    .unwrap();
+    run_driver_argv(&[
+        "gcc".to_string(),
+        native_target_flag().to_string(),
+        "--freestanding".to_string(),
+        bf_exec_c.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        bf_exec_exe.to_string_lossy().into_owned(),
+    ])
+    .expect("compile C bitfield exact execution verification");
+    let st_bf = exec_status(&bf_exec_exe);
+    assert_eq!(st_bf.code(), Some(42));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -86,7 +86,9 @@ pub fn emit_x86_64_elf_full<B: ComputeBackend>(
 ) -> Result<Vec<u8>, String> {
     let mut obj = Elf64ObjectBuilder::new(EM_X86_64);
     for ext in &module.externs {
-        obj.externs.push(ext.name.clone());
+        if !ext.name.starts_with("__gpucc_") {
+            obj.externs.push(ext.name.clone());
+        }
     }
     for g in &module.globals {
         obj.push_global(g.clone());
@@ -172,6 +174,11 @@ struct X86Frame {
     reg_plan: RegAllocPlan,
     spill_rbp_base: i32,
     slot_rbp_offs: Vec<i32>,
+    va_reg_save_rbp_disp: i32,
+    named_int_i: u32,
+    named_xmm_i: u32,
+    named_stack_m: u32,
+    is_variadic_fn: bool,
     sub_rsp_bytes: u32,
 }
 
@@ -357,29 +364,7 @@ fn emit_x86_64_function(
         CALLEE_FPRS,
     );
 
-    let callee_bytes = (reg_plan.used_callee_saved.len() as u32) * 8;
-    let mut cursor = callee_bytes;
-    let spill_rbp_base = (cursor + 8) as i32;
-    cursor += reg_plan.spill_slots * 8;
-
-    let mut slot_rbp_offs = Vec::with_capacity(func.stack_slots.len());
-    for slot in &func.stack_slots {
-        cursor += slot.size.max(4);
-        cursor = align_up(cursor, slot.align.max(4));
-        slot_rbp_offs.push(-(cursor as i32));
-    }
-
-    let max_out_stack = count_max_outgoing_stack_args_x86(func);
-    let out_args_bytes = align_up(max_out_stack * 8, 16);
-    let total_below_rbp = align_up(cursor + out_args_bytes, 16);
-    let sub_rsp_bytes = total_below_rbp - callee_bytes;
-
-    let frame = X86Frame {
-        reg_plan,
-        spill_rbp_base,
-        slot_rbp_offs,
-        sub_rsp_bytes,
-    };
+    let is_variadic_fn = func.call_symbols.iter().any(|s| s == "__gpucc_va_start");
 
     let mut param_locs: Vec<X86ParamLoc> = Vec::with_capacity(func.param_tys.len());
     let mut int_i = 0usize;
@@ -427,6 +412,43 @@ fn emit_x86_64_function(
         }
     }
 
+    let callee_bytes = (reg_plan.used_callee_saved.len() as u32) * 8;
+    let mut cursor = callee_bytes;
+    let spill_rbp_base = (cursor + 8) as i32;
+    cursor += reg_plan.spill_slots * 8;
+
+    let mut slot_rbp_offs = Vec::with_capacity(func.stack_slots.len());
+    for slot in &func.stack_slots {
+        cursor += slot.size.max(4);
+        cursor = align_up(cursor, slot.align.max(4));
+        slot_rbp_offs.push(-(cursor as i32));
+    }
+
+    let va_reg_save_rbp_disp = if is_variadic_fn {
+        cursor += 176; // 6 * 8B GPRs + 8 * 16B XMMs
+        cursor = align_up(cursor, 16);
+        -(cursor as i32)
+    } else {
+        0
+    };
+
+    let max_out_stack = count_max_outgoing_stack_args_x86(func);
+    let out_args_bytes = align_up(max_out_stack * 8, 16);
+    let total_below_rbp = align_up(cursor + out_args_bytes, 16);
+    let sub_rsp_bytes = total_below_rbp - callee_bytes;
+
+    let frame = X86Frame {
+        reg_plan,
+        spill_rbp_base,
+        slot_rbp_offs,
+        va_reg_save_rbp_disp,
+        named_int_i: (int_i.min(SYSV_INT_ARGS.len())) as u32,
+        named_xmm_i: u32::from(xmm_i.min(8)),
+        named_stack_m: stack_m,
+        is_variadic_fn,
+        sub_rsp_bytes,
+    };
+
     let mut code: Vec<u8> = Vec::with_capacity(func.insts.len() * 8 + 64);
     let mut relocs: Vec<TextReloc> = Vec::new();
     let mut bb_offs = vec![0usize; func.blocks.len()];
@@ -440,6 +462,35 @@ fn emit_x86_64_function(
     }
     if frame.sub_rsp_bytes > 0 {
         emit_sub_rsp_imm32(&mut code, frame.sub_rsp_bytes);
+    }
+    if frame.is_variadic_fn {
+        for idx in (frame.named_int_i as usize)..SYSV_INT_ARGS.len() {
+            emit_mem_store(
+                &mut code,
+                true,
+                SYSV_INT_ARGS[idx],
+                RBP,
+                frame.va_reg_save_rbp_disp + (idx as i32) * 8,
+            );
+        }
+        if frame.named_xmm_i < 8 {
+            code.extend_from_slice(&[0x84, 0xC0]); // test %al, %al
+            code.push(0x74); // jz +rel8
+            let jz_rel8_pos = code.len();
+            code.push(0);
+            let xmm_save_start = code.len();
+            for x in (frame.named_xmm_i as u8)..8 {
+                emit_movdqu_store(
+                    &mut code,
+                    x,
+                    RBP,
+                    frame.va_reg_save_rbp_disp + 48 + i32::from(x) * 16,
+                );
+            }
+            let skip_len = code.len() - xmm_save_start;
+            debug_assert!(skip_len <= 127);
+            code[jz_rel8_pos] = skip_len as u8;
+        }
     }
 
     let mut call_int_i = 0usize;
@@ -1300,8 +1351,20 @@ fn emit_x86_64_inst(
             *call_int_i = 0;
             *call_xmm_i = 0;
             *call_stack_m = 0;
-            emit_mov_imm(code, false, RAX, al_xmm as i64);
             let callee = &func.call_symbols[inst.src0 as usize];
+            if callee == "__gpucc_va_start" {
+                // `%rdi` holds `ap_ptr` (`__va_list_tag *` 24B): initialize all 4 SysV AMD64 fields inline!
+                emit_mov_imm(code, false, R10, i64::from(frame.named_int_i * 8));
+                emit_mem_store(code, false, R10, RDI, 0); // ap->gp_offset (+0)
+                emit_mov_imm(code, false, R10, i64::from(48 + frame.named_xmm_i * 16));
+                emit_mem_store(code, false, R10, RDI, 4); // ap->fp_offset (+4)
+                emit_lea_rbp_disp(code, R10, 16 + (frame.named_stack_m as i32) * 8);
+                emit_mem_store(code, true, R10, RDI, 8); // ap->overflow_arg_area (+8)
+                emit_lea_rbp_disp(code, R10, frame.va_reg_save_rbp_disp);
+                emit_mem_store(code, true, R10, RDI, 16); // ap->reg_save_area (+16)
+                return Ok(());
+            }
+            emit_mov_imm(code, false, RAX, al_xmm as i64);
             code.push(0xE8);
             let disp_off = code.len() as u64;
             code.extend_from_slice(&0i32.to_le_bytes());
