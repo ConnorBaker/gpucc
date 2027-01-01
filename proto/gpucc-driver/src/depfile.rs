@@ -12,8 +12,9 @@
 //! - `-MM` / `-MMD` exclude system headers (`-isystem`, builtin resource-dir, `-idirafter`).
 //! - `-MP` emits empty phony targets for all dependency headers (excluding the primary source TU).
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+
+use rustc_hash::FxHashSet;
 
 /// Explicit Makefile target entry specified via `-MT` (raw/literal) or `-MQ` (Makefile-quoted).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,7 +176,8 @@ pub fn format_depfile(
 
     // 2. Collect ordered, deduplicated prerequisites (primary source file first, then headers).
     let primary_src = source_path.to_string_lossy();
-    let mut seen: HashSet<String> = HashSet::with_capacity(includes.len() + 1);
+    let mut seen: FxHashSet<String> =
+        FxHashSet::with_capacity_and_hasher(includes.len() + 1, Default::default());
     let mut escaped_deps: Vec<String> = Vec::with_capacity(includes.len() + 1);
 
     seen.insert(primary_src.as_ref().to_string());

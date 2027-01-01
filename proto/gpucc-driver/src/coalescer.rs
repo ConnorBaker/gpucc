@@ -21,7 +21,6 @@
 //!    sockets concurrently via `std::thread::scope` so a paused client on a multi-MiB `.o`
 //!    (`> SO_SNDBUF`) never blocks sibling clients or stalls subsequent waves!
 
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -29,6 +28,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use rustc_hash::FxHashMap;
 
 use crate::cli::MAX_ARGS;
 use crate::vfs_hash::{ContentDigest128, SipHasher13_128};
@@ -431,7 +432,7 @@ fn dispatch_partitioned_waves(
 ) {
     // Deterministically group by `(target_arch, codegen_abi_flags_digest)` in arrival order.
     let mut group_order: Vec<AbiWaveKey> = Vec::new();
-    let mut groups: HashMap<AbiWaveKey, Vec<EnqueuedRequest>> = HashMap::new();
+    let mut groups: FxHashMap<AbiWaveKey, Vec<EnqueuedRequest>> = FxHashMap::default();
 
     for item in drained {
         let key = AbiWaveKey {

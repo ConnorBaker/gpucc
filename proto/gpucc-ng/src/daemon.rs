@@ -33,9 +33,11 @@ use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
 
 use gpucc_driver::{
     AbiWaveKey, CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer,
@@ -372,76 +374,6 @@ fn available_worker_threads() -> usize {
         .unwrap_or(4)
 }
 
-/// Execute `f` over every item of `items` using at most `max_workers` OS threads via an atomic
-/// work-stealing index, preserving deterministic input order without spawning `> cores` threads.
-fn parallel_work_queue<T, R, F>(items: Vec<T>, max_workers: usize, f: F) -> Vec<R>
-where
-    T: Send,
-    R: Send,
-    F: Fn(T) -> R + Sync,
-{
-    let n = items.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let workers = max_workers.clamp(1, n);
-    if workers == 1 {
-        return items.into_iter().map(f).collect();
-    }
-
-    let slots_in: Vec<Mutex<Option<T>>> = items.into_iter().map(|it| Mutex::new(Some(it))).collect();
-    let slots_out: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    let next_idx = AtomicUsize::new(0);
-
-    std::thread::scope(|s| {
-        for _ in 0..(workers - 1) {
-            let slots_in = &slots_in;
-            let slots_out = &slots_out;
-            let next_idx = &next_idx;
-            let f = &f;
-            s.spawn(move || {
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    if let Some(item) = slots_in[i]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
-                        let res = f(item);
-                        *slots_out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                    }
-                }
-            });
-        }
-        // Participate on the calling batch thread as worker #workers (`1` fewer OS thread spawn).
-        loop {
-            let i = next_idx.fetch_add(1, Ordering::Relaxed);
-            if i >= n {
-                break;
-            }
-            if let Some(item) = slots_in[i]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let res = f(item);
-                *slots_out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-            }
-        }
-    });
-
-    slots_out
-        .into_iter()
-        .map(|m| {
-            m.into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .expect("every work-queue slot populated")
-        })
-        .collect()
-}
 fn resolve_path_in_cwd(cwd: &Path, path: &Path) -> PathBuf {
     join_cwd_preserving_curdir(cwd, path)
 }
@@ -609,10 +541,10 @@ fn parse_single_daemon_request(
         }
     };
 
-    let prog_name = inv.prog_name.clone();
+    let prog_name = inv.parsed.prog_name.clone();
     let banner = inv.verbose_banner.as_deref();
 
-    if inv.ordered_items.is_empty() {
+    if inv.parsed.ordered_items.is_empty() {
         return Err(format_tu_error(
             &prog_name,
             banner,
@@ -629,7 +561,7 @@ fn parse_single_daemon_request(
     if !inv.parsed.compile_only
         && !inv.parsed.preprocess_only
         && !inv.parsed.depfile.preprocess_only
-        && !inv.syntax_only
+        && !inv.parsed.hosted.syntax_only
         && inv.parsed.target != CliTargetArch::Nvptx64
         && !matches!(
             inv.parsed.nvcc_phase,
@@ -642,7 +574,7 @@ fn parse_single_daemon_request(
             "resident coalescing daemon handles single-TU `-c`, `-S`, `-E`, and `-fsyntax-only` requests (not multi-file link steps)",
         ));
     }
-    if inv.ordered_items.len() != 1 {
+    if inv.parsed.ordered_items.len() != 1 {
         return Err(format_tu_error(
             &prog_name,
             banner,
@@ -650,7 +582,7 @@ fn parse_single_daemon_request(
         ));
     }
 
-    let (logical_source, source_kind, explicit_lang) = match &inv.ordered_items[0] {
+    let (logical_source, source_kind, explicit_lang) = match &inv.parsed.ordered_items[0] {
         OrderedDriverItem::Source {
             path,
             kind,
@@ -719,14 +651,15 @@ fn execute_coalesced_wave(
     let hw_threads = available_worker_threads();
 
     // Stage 1: Fused parallel CLI/env parsing + `Arc<HeaderCache>` preprocessing strictly relative
-    // to each client's `req.cwd`!
+    // to each client's `req.cwd` over `rayon`'s resident worker pool!
     let preproc_outcomes: Vec<Result<PreprocessedDaemonJob, (usize, TuCompileResult)>> =
-        parallel_work_queue(active_reqs, hw_threads, |(req_idx, req)| {
-            match parse_single_daemon_request(req_idx, req) {
+        active_reqs
+            .into_par_iter()
+            .map(|(req_idx, req)| match parse_single_daemon_request(req_idx, req) {
                 Ok(job) => preprocess_daemon_job(job, Arc::clone(header_cache)),
                 Err(early_or_err) => Err((req_idx, early_or_err)),
-            }
-        });
+            })
+            .collect();
 
     let mut ready_jobs: Vec<PreprocessedDaemonJob> = Vec::with_capacity(preproc_outcomes.len());
     for outcome in preproc_outcomes {
@@ -799,8 +732,9 @@ fn execute_coalesced_wave(
         let gpu_dfa_grain = backend.grain().dfa_endo;
         let use_hal_for_single = ready_jobs.len() == 1;
 
-        let compiled_outcomes: Vec<(usize, TuCompileResult)> =
-            parallel_work_queue(ready_jobs, outer_workers, |ready| {
+        let compiled_outcomes: Vec<(usize, TuCompileResult)> = ready_jobs
+            .into_par_iter()
+            .map(|ready| {
                 let req_idx = ready.job.req_idx;
                 let use_hal = use_hal_for_single
                     || (backend.is_vulkan() && ready.tu.raw_preproc_text.len() >= gpu_dfa_grain);
@@ -813,7 +747,8 @@ fn execute_coalesced_wave(
                     counters.compiled_tus.fetch_add(1, Ordering::Relaxed);
                 }
                 (req_idx, res)
-            });
+            })
+            .collect();
 
         for (req_idx, res) in compiled_outcomes {
             final_results[req_idx] = Some(res);
@@ -832,13 +767,14 @@ fn preprocess_daemon_job(
 ) -> Result<PreprocessedDaemonJob, (usize, TuCompileResult)> {
     let req_idx = job.req_idx;
     let parsed = &job.inv.parsed;
+    let h = &parsed.hosted;
     let gencodes = effective_gencode_specs(parsed);
     let sm_number = gencodes[0].sm_number;
     let default_pic = !parsed.compile_only
         && !parsed.preprocess_only
-        && !job.inv.syntax_only
-        && (job.inv.shared || job.inv.pie_override == Some(true));
-    let effective_pic = job.inv.pic_override.unwrap_or(default_pic);
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
 
     let fs_source = resolve_path_in_cwd(&job.cwd, &job.logical_source);
     let blob = match hc.read_blob(&fs_source) {
@@ -961,6 +897,7 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
 ) -> TuCompileResult {
     let inv = &ready.job.inv;
     let parsed = &inv.parsed;
+    let h = &parsed.hosted;
     let banner = inv.verbose_banner.as_deref();
 
     let (ir_arch, host_elf_arch) = match map_host_targets(parsed.target) {
@@ -971,19 +908,19 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
     let gencodes = effective_gencode_specs(parsed);
     let default_pic = !parsed.compile_only
         && !parsed.preprocess_only
-        && !inv.syntax_only
-        && (inv.shared || inv.pie_override == Some(true));
-    let effective_pic = inv.pic_override.unwrap_or(default_pic);
-    let char_is_unsigned = inv
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
+    let char_is_unsigned = h
         .char_unsigned_override
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
-    let resolved_ptxas = inv.ptxas_bin.as_deref().map(|p| {
+    let resolved_ptxas = h.ptxas_bin.as_deref().map(|p| {
         resolve_program_in_cwd_and_path(&ready.job.cwd, p, ready.job.env.path.as_deref())
     });
 
-    if inv.syntax_only {
+    if h.syntax_only {
         return match validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend) {
             Ok(()) => TuCompileResult {
                 exit_code: 0,
@@ -1050,19 +987,20 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
 /// so mixed-ISA or mixed-PIC/RDC invocations partition cleanly while compatible C, C++, and CUDA
 /// `-c` invocations coalesce into one shared compilation wave.
 pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, ContentDigest128) {
+    let h = &inv.parsed.hosted;
     let target_str = inv.parsed.target.canonical_name().to_string();
     let default_pic = !inv.parsed.compile_only
         && !inv.parsed.preprocess_only
-        && !inv.syntax_only
-        && (inv.shared || inv.pie_override == Some(true));
-    let effective_pic = inv.pic_override.unwrap_or(default_pic);
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
     let gencodes = effective_gencode_specs(&inv.parsed);
 
     let mut abi_flags = Vec::with_capacity(inv.parsed.codegen_abi_flags.len() + 6);
     abi_flags.push(format!("pic={effective_pic}"));
     abi_flags.push(format!("freestanding={}", inv.parsed.freestanding));
     abi_flags.push(format!("rdc={}", inv.parsed.gpu_rdc));
-    if let Some(cu) = inv.char_unsigned_override {
+    if let Some(cu) = h.char_unsigned_override {
         abi_flags.push(format!("uchar={cu}"));
     }
     for g in &gencodes {
@@ -1091,12 +1029,13 @@ pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, Cont
 
 fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
     let parsed = &inv.parsed;
+    let h = &parsed.hosted;
     if !parsed.compile_only
         || parsed.preprocess_only
         || parsed.depfile.preprocess_only
         || parsed.assemble_only
-        || inv.syntax_only
-        || inv.use_vulkan_lex_prescan
+        || h.syntax_only
+        || h.use_vulkan_lex_prescan
         || parsed.dry_run
         || parsed.target == CliTargetArch::Nvptx64
         || matches!(
@@ -1106,10 +1045,10 @@ fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
     {
         return None;
     }
-    if parsed.output.as_deref() == Some(Path::new("-")) || inv.ordered_items.len() != 1 {
+    if parsed.output.as_deref() == Some(Path::new("-")) || parsed.ordered_items.len() != 1 {
         return None;
     }
-    match &inv.ordered_items[0] {
+    match &parsed.ordered_items[0] {
         OrderedDriverItem::Source { path, .. } if path != Path::new("-") => Some(path.as_path()),
         _ => None,
     }
@@ -1264,15 +1203,15 @@ pub fn try_route_compile_via_env_socket(
     let argv0 = raw_argv
         .first()
         .cloned()
-        .unwrap_or_else(|| inv.prog_name.clone());
+        .unwrap_or_else(|| inv.parsed.prog_name.clone());
     let mut env = DriverEnv::from_process_env();
     env.args_preexpanded = true;
     let synth_env = env.encode_to_synthetic_args();
     let mut forwarded_argv =
-        Vec::with_capacity(1 + synth_env.len() + inv.expanded_cli_args.len());
+        Vec::with_capacity(1 + synth_env.len() + inv.parsed.expanded_cli_args.len());
     forwarded_argv.push(argv0);
     forwarded_argv.extend(synth_env);
-    forwarded_argv.extend(inv.expanded_cli_args.iter().cloned());
+    forwarded_argv.extend(inv.parsed.expanded_cli_args.iter().cloned());
 
     let req = CompileRequest {
         cwd: cwd.to_string_lossy().into_owned(),
@@ -1294,7 +1233,7 @@ pub fn try_route_compile_via_env_socket(
         } else {
             1
         };
-        let clean_msg = strip_prog_error_envelope(&inv.prog_name, &resp.diagnostics);
+        let clean_msg = strip_prog_error_envelope(&inv.parsed.prog_name, &resp.diagnostics);
         return Some(Err((code, clean_msg)));
     }
 

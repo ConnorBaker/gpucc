@@ -17,3 +17,5 @@ gpucc-hal = { path = "../gpucc-hal" }
 gpucc-driver = { path = "../gpucc-driver" }
 gpucc-preproc = { path = "../gpucc-preproc" }
 gpucc-as = { path = "../gpucc-as" }
+rayon.workspace = true
+rustc-hash.workspace = true

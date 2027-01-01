@@ -31,6 +31,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use gpucc_as::assemble_module;
 use gpucc_driver::{
     ContentDigest128, DepInclude, FatbinImage, FatbinImageKind, FatbinPackOptions, GencodeSpec,
@@ -612,7 +614,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     }
     let t0 = Instant::now();
     let parsed = &inv.parsed;
-    if inv.ordered_items.is_empty() {
+    let h = &parsed.hosted;
+    if parsed.ordered_items.is_empty() {
         return Err("no input files provided".to_string());
     }
     if parsed.assemble_only && parsed.target != CliTargetArch::Nvptx64 {
@@ -627,9 +630,9 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let sm_number = gencodes[0].sm_number;
     let default_pic = !parsed.compile_only
         && !parsed.preprocess_only
-        && !inv.syntax_only
-        && (inv.shared || inv.pie_override == Some(true));
-    let effective_pic = inv.pic_override.unwrap_or(default_pic);
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
     let backend = ParallelCpuBackend::default();
 
     // Shared 128-bit content-hashed `HeaderCache` across all translation units in this invocation!
@@ -637,7 +640,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
     let mut source_specs: Vec<(usize, PathBuf, SourceInputKind, Option<String>)> = Vec::new();
     let mut external_count = 0usize;
-    for (order_idx, item) in inv.ordered_items.iter().enumerate() {
+    for (order_idx, item) in parsed.ordered_items.iter().enumerate() {
         match item {
             OrderedDriverItem::Source {
                 path,
@@ -667,90 +670,79 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let driver_env = DriverEnv::from_process_env();
     let proc_cwd = std::env::current_dir().ok();
 
-    // 1. Ingest & run `gpucc-preproc` in parallel across all source TUs using shared `HeaderCache`!
-    let preproc_results: Vec<Result<PreprocessedTuEntry, String>> = std::thread::scope(|s| {
-        let driver_env = &driver_env;
-        let proc_cwd = proc_cwd.as_deref();
-        let handles: Vec<_> = source_specs
-            .iter()
-            .map(|(order_idx, sp, kind, exp_lang)| {
-                let hc = Arc::clone(&header_cache);
-                s.spawn(move || -> Result<PreprocessedTuEntry, String> {
-                    let blob = hc
-                        .read_blob(sp)
-                        .map_err(|e| format!("cannot read input `{}`: {e}", sp.display()))?;
-                    let eff_std =
-                        resolve_effective_standard(parsed, sp, *kind, exp_lang.as_deref());
-                    let is_cxx = kind.is_cuda()
-                        || matches!(kind, SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx)
-                        || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
+    // 1. Ingest & run `gpucc-preproc` in parallel across all source TUs using `rayon` + shared `HeaderCache`!
+    let preproc_results: Vec<Result<PreprocessedTuEntry, String>> = source_specs
+        .par_iter()
+        .map(|(order_idx, sp, kind, exp_lang)| -> Result<PreprocessedTuEntry, String> {
+            let hc = Arc::clone(&header_cache);
+            let blob = hc
+                .read_blob(sp)
+                .map_err(|e| format!("cannot read input `{}`: {e}", sp.display()))?;
+            let eff_std = resolve_effective_standard(parsed, sp, *kind, exp_lang.as_deref());
+            let is_cxx = kind.is_cuda()
+                || matches!(kind, SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx)
+                || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
 
-                    if kind.needs_preproc() {
-                        let (pp_cfg, path_mapper) = build_tu_preproc_config_in_cwd(
-                            inv,
-                            driver_env,
-                            None,
-                            sp,
-                            *kind,
-                            exp_lang.as_deref(),
-                            sm_number,
-                            effective_pic,
-                        );
-                        let pp = Preprocessor::new(pp_cfg, hc);
-                        let mut pp_out = pp.preprocess_file(sp).map_err(|e| {
-                            format!("preprocessor error in `{}`: {e}", sp.display())
-                        })?;
-                        if !path_mapper.rel_pre_includes().is_empty()
-                            && let Some(cwd_p) = proc_cwd
-                            && daemon::strip_daemon_cwd_from_file_tokens(
-                                cwd_p,
-                                sp,
-                                &path_mapper,
-                                &blob.bytes,
-                                &mut pp_out.tokens,
-                            )
-                        {
-                            pp_out.text = render_tokens_to_text(&pp_out.tokens);
-                        }
-                        let dep_includes =
-                            path_mapper.map_dep_includes(&pp_out.to_driver_dep_includes());
-                        let raw_preproc_text = if *kind == SourceInputKind::AsmWithCpp {
-                            render_asm_tokens_to_text(&pp_out.tokens)
-                        } else {
-                            pp_out.text
-                        };
-                        Ok(PreprocessedTuEntry {
-                            order_idx: *order_idx,
-                            path: sp.clone(),
-                            kind: *kind,
-                            is_cxx,
-                            digest: blob.digest,
-                            raw_preproc_text,
-                            preproc_tokens: Some(pp_out.tokens),
-                            dep_includes,
-                        })
-                    } else {
-                        let text = std::str::from_utf8(&blob.bytes)
-                            .map_err(|e| {
-                                format!("input `{}` is not valid UTF-8: {e}", sp.display())
-                            })?
-                            .to_string();
-                        Ok(PreprocessedTuEntry {
-                            order_idx: *order_idx,
-                            path: sp.clone(),
-                            kind: *kind,
-                            is_cxx,
-                            digest: blob.digest,
-                            raw_preproc_text: text,
-                            preproc_tokens: None,
-                            dep_includes: Vec::new(),
-                        })
-                    }
+            if kind.needs_preproc() {
+                let (pp_cfg, path_mapper) = build_tu_preproc_config_in_cwd(
+                    inv,
+                    &driver_env,
+                    None,
+                    sp,
+                    *kind,
+                    exp_lang.as_deref(),
+                    sm_number,
+                    effective_pic,
+                );
+                let pp = Preprocessor::new(pp_cfg, hc);
+                let mut pp_out = pp
+                    .preprocess_file(sp)
+                    .map_err(|e| format!("preprocessor error in `{}`: {e}", sp.display()))?;
+                if !path_mapper.rel_pre_includes().is_empty()
+                    && let Some(cwd_p) = proc_cwd.as_deref()
+                    && daemon::strip_daemon_cwd_from_file_tokens(
+                        cwd_p,
+                        sp,
+                        &path_mapper,
+                        &blob.bytes,
+                        &mut pp_out.tokens,
+                    )
+                {
+                    pp_out.text = render_tokens_to_text(&pp_out.tokens);
+                }
+                let dep_includes = path_mapper.map_dep_includes(&pp_out.to_driver_dep_includes());
+                let raw_preproc_text = if *kind == SourceInputKind::AsmWithCpp {
+                    render_asm_tokens_to_text(&pp_out.tokens)
+                } else {
+                    pp_out.text
+                };
+                Ok(PreprocessedTuEntry {
+                    order_idx: *order_idx,
+                    path: sp.clone(),
+                    kind: *kind,
+                    is_cxx,
+                    digest: blob.digest,
+                    raw_preproc_text,
+                    preproc_tokens: Some(pp_out.tokens),
+                    dep_includes,
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+            } else {
+                let text = std::str::from_utf8(&blob.bytes)
+                    .map_err(|e| format!("input `{}` is not valid UTF-8: {e}", sp.display()))?
+                    .to_string();
+                Ok(PreprocessedTuEntry {
+                    order_idx: *order_idx,
+                    path: sp.clone(),
+                    kind: *kind,
+                    is_cxx,
+                    digest: blob.digest,
+                    raw_preproc_text: text,
+                    preproc_tokens: None,
+                    dep_includes: Vec::new(),
+                })
+            }
+        })
+        .collect();
 
     let mut tus: Vec<PreprocessedTuEntry> = Vec::with_capacity(preproc_results.len());
     let mut vfs_digests: Vec<ContentDigest128> = Vec::with_capacity(preproc_results.len());
@@ -856,7 +848,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
     // 4. Optional zero-copy Vulkan 1.4 `UnifiedBuffer<LexEndo16>` lexical prescan.
     let (vulkan_prescan_bytes, vulkan_device_name) =
-        if inv.use_vulkan_lex_prescan && !tus.is_empty() {
+        if h.use_vulkan_lex_prescan && !tus.is_empty() {
             let pairs: Vec<(String, String)> = tus
                 .iter()
                 .map(|t| (t.path.to_string_lossy().into_owned(), t.raw_preproc_text.clone()))
@@ -867,7 +859,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             (0, None)
         };
 
-    let char_is_unsigned = inv
+    let char_is_unsigned = h
         .char_unsigned_override
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
@@ -875,7 +867,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let is_aarch64_target = ir_arch == IrTargetArch::AArch64;
 
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
-    if inv.syntax_only {
+    if h.syntax_only {
         for tu in &tus {
             validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend)?;
         }
@@ -901,7 +893,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             &tus,
             parsed.nvcc_phase,
             &gencodes,
-            inv.ptxas_bin.as_deref(),
+            h.ptxas_bin.as_deref(),
             parsed.gpu_rdc,
             &backend,
         )?;
@@ -944,7 +936,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 parsed.freestanding,
                 parsed.gpu_rdc,
                 &gencodes,
-                inv.ptxas_bin.as_deref(),
+                h.ptxas_bin.as_deref(),
                 &backend,
             )?;
             total_fatbin_imgs += fb_imgs;
@@ -994,176 +986,160 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         has_cuda_launches: bool,
     }
 
-    let compiled_slots: Vec<Result<CompiledOrderSlot, String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = tus
-            .iter()
-            .enumerate()
-            .map(|(tu_idx, tu)| {
-                let gencodes_cl = gencodes.clone();
-                let rdc = parsed.gpu_rdc;
-                let want_freestanding = parsed.freestanding;
-                let ptxas_bin = inv.ptxas_bin.as_deref();
-                s.spawn(move || -> Result<CompiledOrderSlot, String> {
-                    let label_base = tu.path.to_string_lossy().into_owned();
-                    if tu.kind.is_assembly() {
-                        let as_arch = map_as_arch(ir_arch)?;
-                        let elf = gpucc_as::assemble(&tu.raw_preproc_text, as_arch).map_err(|e| {
-                            format!("assembly error in `{}`: {e}", tu.path.display())
-                        })?;
-                        return Ok(CompiledOrderSlot {
-                            order_idx: tu.order_idx,
-                            objects: vec![(format!("{label_base}.o"), elf)],
-                            merged_fatbin_imgs: Vec::new(),
-                            embedded_fatbin_count: 0,
-                            is_cxx: false,
-                            has_cuda_registration: false,
-                            has_cuda_launches: false,
-                        });
-                    }
+    let rdc = parsed.gpu_rdc;
+    let want_freestanding = parsed.freestanding;
+    let ptxas_bin = h.ptxas_bin.as_deref();
+    let compiled_slots: Vec<Result<CompiledOrderSlot, String>> = tus
+        .par_iter()
+        .enumerate()
+        .map(|(tu_idx, tu)| -> Result<CompiledOrderSlot, String> {
+            let label_base = tu.path.to_string_lossy().into_owned();
+            if tu.kind.is_assembly() {
+                let as_arch = map_as_arch(ir_arch)?;
+                let elf = gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
+                    .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?;
+                return Ok(CompiledOrderSlot {
+                    order_idx: tu.order_idx,
+                    objects: vec![(format!("{label_base}.o"), elf)],
+                    merged_fatbin_imgs: Vec::new(),
+                    embedded_fatbin_count: 0,
+                    is_cxx: false,
+                    has_cuda_registration: false,
+                    has_cuda_launches: false,
+                });
+            }
 
-                    let local_be = ParallelCpuBackend::default();
-                    let norm = match &tu.preproc_tokens {
-                        Some(toks) => {
-                            normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
-                                .map_err(|e| {
-                                    format!("compile error in `{}`: {e}", tu.path.display())
-                                })?
-                        }
-                        None => normalize_text_for_ir_with_arch(
-                            &tu.raw_preproc_text,
-                            &label_base,
-                            tu.is_cxx,
-                            is_aarch64_target,
-                        )
-                        .map_err(|e| {
-                            format!("compile error in `{}`: {e}", tu.path.display())
-                        })?,
+            let local_be = ParallelCpuBackend::default();
+            let norm = match &tu.preproc_tokens {
+                Some(toks) => {
+                    normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
+                        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?
+                }
+                None => normalize_text_for_ir_with_arch(
+                    &tu.raw_preproc_text,
+                    &label_base,
+                    tu.is_cxx,
+                    is_aarch64_target,
+                )
+                .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+            };
+            let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
+            let mut pipe = compile_pipeline_with_options(
+                &[(virt_name.as_str(), norm.source.as_str())],
+                &local_be,
+                &fe_opts,
+            )
+            .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
+
+            let asm_seed = format!("{label_base}#{tu_idx}");
+            let extra_asm_obj = materialize_tu_host_asm_object(
+                &pipe.hir,
+                &mut pipe.split.host,
+                &norm.top_level_asms,
+                ir_arch,
+                &asm_seed,
+            )?;
+            apply_asm_symbol_renames(
+                &mut pipe.split.host,
+                &norm.asm_symbol_renames,
+                &norm.cxx_asm_symbol_renames,
+            )?;
+            prune_unreferenced_host_externs(&mut pipe.split.host);
+
+            let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
+            let emit_opts = EmitOptions {
+                freestanding: want_freestanding && has_main,
+                pic: effective_pic,
+                gpu_arch: gencodes[0].real_code.clone(),
+            };
+            let has_cuda =
+                !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
+            let has_cuda_reg = !want_freestanding && has_cuda;
+            let has_cuda_launches = pipe.hir.has_cuda_launches;
+
+            let dev_imgs = if has_cuda {
+                build_fatbin_images_for_device_mir(&pipe.split.device, &gencodes, ptxas_bin, rdc)?
+            } else {
+                Vec::new()
+            };
+
+            let mut objs: Vec<(String, Vec<u8>)> = Vec::with_capacity(2);
+            let mut merged_imgs = Vec::new();
+            let mut embedded_cnt = 0usize;
+
+            if has_cuda && !want_freestanding {
+                if rdc {
+                    let cuda_cfg = CudaAbiConfig {
+                        fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                        module_id: deterministic_cuda_module_id(&label_base),
+                        rdc: false,
+                        embedded_fatbin_bytes: None,
+                        global_embedded_wrapper: false,
+                        export_constant_shadows: true,
                     };
-                    let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
-                    let mut pipe = compile_pipeline_with_options(
-                        &[(virt_name.as_str(), norm.source.as_str())],
-                        &local_be,
-                        &fe_opts,
-                    )
-                    .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
-
-                    let asm_seed = format!("{label_base}#{tu_idx}");
-                    let extra_asm_obj = materialize_tu_host_asm_object(
-                        &pipe.hir,
-                        &mut pipe.split.host,
-                        &norm.top_level_asms,
+                    let host_obj = emit_cuda_host_elf_with_pic(
+                        &pipe,
                         ir_arch,
-                        &asm_seed,
+                        &cuda_cfg,
+                        false,
+                        effective_pic,
+                        &local_be,
                     )?;
-                    apply_asm_symbol_renames(
-                        &mut pipe.split.host,
-                        &norm.asm_symbol_renames,
-                        &norm.cxx_asm_symbol_renames,
+                    objs.push((format!("{label_base}.o"), host_obj));
+                    merged_imgs = dev_imgs;
+                } else {
+                    embedded_cnt = dev_imgs.len();
+                    let fb_bytes = build_fatbin_container(&dev_imgs, true)
+                        .map_err(|e| format!("fatbin container error: {e}"))?;
+                    let cuda_cfg = CudaAbiConfig {
+                        fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                        module_id: deterministic_cuda_module_id(&label_base),
+                        rdc: false,
+                        embedded_fatbin_bytes: Some(fb_bytes),
+                        global_embedded_wrapper: false,
+                        export_constant_shadows: false,
+                    };
+                    let host_obj = emit_cuda_host_elf_with_pic(
+                        &pipe,
+                        ir_arch,
+                        &cuda_cfg,
+                        false,
+                        effective_pic,
+                        &local_be,
                     )?;
-                    prune_unreferenced_host_externs(&mut pipe.split.host);
+                    objs.push((format!("{label_base}.o"), host_obj));
+                }
+            } else {
+                merged_imgs = dev_imgs;
+                if !pipe.split.host.funcs.is_empty()
+                    || !pipe.split.host.globals.is_empty()
+                    || !pipe.hir.constant_vars.is_empty()
+                {
+                    let host_obj = emit_target_artifact_with_backend(
+                        &pipe, ir_arch, &emit_opts, &local_be,
+                    )?;
+                    objs.push((format!("{label_base}.o"), host_obj));
+                }
+            }
 
-                    let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
-                    let emit_opts = EmitOptions {
-                        freestanding: want_freestanding && has_main,
-                        pic: effective_pic,
-                        gpu_arch: gencodes_cl[0].real_code.clone(),
-                    };
-                    let has_cuda = !pipe.split.device.funcs.is_empty()
-                        || !pipe.hir.constant_vars.is_empty();
-                    let has_cuda_reg = !want_freestanding && has_cuda;
-                    let has_cuda_launches = pipe.hir.has_cuda_launches;
+            if let Some(asm_elf) = extra_asm_obj {
+                objs.push((format!("{label_base}.inline_asm.o"), asm_elf));
+            }
 
-                    let dev_imgs = if has_cuda {
-                        build_fatbin_images_for_device_mir(
-                            &pipe.split.device,
-                            &gencodes_cl,
-                            ptxas_bin,
-                            rdc,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
-
-                    let mut objs: Vec<(String, Vec<u8>)> = Vec::with_capacity(2);
-                    let mut merged_imgs = Vec::new();
-                    let mut embedded_cnt = 0usize;
-
-                    if has_cuda && !want_freestanding {
-                        if rdc {
-                            let cuda_cfg = CudaAbiConfig {
-                                fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
-                                module_id: deterministic_cuda_module_id(&label_base),
-                                rdc: false,
-                                embedded_fatbin_bytes: None,
-                                global_embedded_wrapper: false,
-                                export_constant_shadows: true,
-                            };
-                            let host_obj = emit_cuda_host_elf_with_pic(
-                                &pipe,
-                                ir_arch,
-                                &cuda_cfg,
-                                false,
-                                effective_pic,
-                                &local_be,
-                            )?;
-                            objs.push((format!("{label_base}.o"), host_obj));
-                            merged_imgs = dev_imgs;
-                        } else {
-                            embedded_cnt = dev_imgs.len();
-                            let fb_bytes = build_fatbin_container(&dev_imgs, true)
-                                .map_err(|e| format!("fatbin container error: {e}"))?;
-                            let cuda_cfg = CudaAbiConfig {
-                                fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
-                                module_id: deterministic_cuda_module_id(&label_base),
-                                rdc: false,
-                                embedded_fatbin_bytes: Some(fb_bytes),
-                                global_embedded_wrapper: false,
-                                export_constant_shadows: false,
-                            };
-                            let host_obj = emit_cuda_host_elf_with_pic(
-                                &pipe,
-                                ir_arch,
-                                &cuda_cfg,
-                                false,
-                                effective_pic,
-                                &local_be,
-                            )?;
-                            objs.push((format!("{label_base}.o"), host_obj));
-                        }
-                    } else {
-                        merged_imgs = dev_imgs;
-                        if !pipe.split.host.funcs.is_empty()
-                            || !pipe.split.host.globals.is_empty()
-                            || !pipe.hir.constant_vars.is_empty()
-                        {
-                            let host_obj = emit_target_artifact_with_backend(
-                                &pipe, ir_arch, &emit_opts, &local_be,
-                            )?;
-                            objs.push((format!("{label_base}.o"), host_obj));
-                        }
-                    }
-
-                    if let Some(asm_elf) = extra_asm_obj {
-                        objs.push((format!("{label_base}.inline_asm.o"), asm_elf));
-                    }
-
-                    Ok(CompiledOrderSlot {
-                        order_idx: tu.order_idx,
-                        objects: objs,
-                        merged_fatbin_imgs: merged_imgs,
-                        embedded_fatbin_count: embedded_cnt,
-                        is_cxx: tu.is_cxx,
-                        has_cuda_registration: has_cuda_reg,
-                        has_cuda_launches,
-                    })
-                })
+            Ok(CompiledOrderSlot {
+                order_idx: tu.order_idx,
+                objects: objs,
+                merged_fatbin_imgs: merged_imgs,
+                embedded_fatbin_count: embedded_cnt,
+                is_cxx: tu.is_cxx,
+                has_cuda_registration: has_cuda_reg,
+                has_cuda_launches,
             })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+        })
+        .collect();
 
     let mut slots_by_order: Vec<Option<Vec<(String, SealedMemfd)>>> =
-        (0..inv.ordered_items.len()).map(|_| None).collect();
+        (0..parsed.ordered_items.len()).map(|_| None).collect();
     let mut all_sealed_count = 0usize;
     let mut merged_fatbin_images: Vec<FatbinImage> = Vec::new();
     let mut embedded_images = 0usize;
@@ -1196,7 +1172,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let mut final_fatbin_rdc = parsed.gpu_rdc;
     if parsed.gpu_rdc
         && !merged_fatbin_images.is_empty()
-        && let Some(nvlink) = resolve_nvlink_bin(inv.ptxas_bin.as_deref())
+        && let Some(nvlink) = resolve_nvlink_bin(h.ptxas_bin.as_deref())
     {
         let mut linked_images: Vec<FatbinImage> = Vec::new();
         for spec in &gencodes {
@@ -1271,7 +1247,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         }
     }
 
-    for (order_idx, item) in inv.ordered_items.iter().enumerate() {
+    for (order_idx, item) in parsed.ordered_items.iter().enumerate() {
         match item {
             OrderedDriverItem::Source { .. } => {
                 if let Some(fds) = &slots_by_order[order_idx] {
@@ -1363,7 +1339,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     }
 
     let out_path = parsed.output.clone().unwrap_or_else(|| {
-        if inv.shared {
+        if h.shared {
             PathBuf::from("a.so")
         } else {
             PathBuf::from("a.out")
@@ -1387,7 +1363,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     daemon::write_artifact_atomic_with_mode(&out_path, &linked.bytes, true)?;
 
     let total_wall_us = t0.elapsed().as_micros() as u64;
-    if inv.print_stats {
+    if h.print_stats {
         let st = &linked.stats;
         let hc_stats = header_cache.stats();
         eprintln!(
@@ -1454,100 +1430,88 @@ pub fn compile_sources_to_link_objects(
     let mut embedded_images = 0usize;
 
     type TuOut = (String, Vec<u8>, Option<Vec<u8>>, Vec<FatbinImage>, usize);
-    let compiled_tus: Vec<Result<TuOut, String>> = std::thread::scope(|s| {
-        let handles: Vec<_> = loaded_sources
-            .iter()
-            .enumerate()
-            .map(|(tu_idx, (name, src))| {
-                let gencodes_cl = gencodes.clone();
-                let rdc = parsed.gpu_rdc;
-                let want_freestanding = parsed.freestanding;
-                s.spawn(move || -> Result<TuOut, String> {
-                    if name.ends_with(".s") || name.ends_with(".S") {
-                        let as_arch = map_as_arch(ir_arch)?;
-                        let elf = gpucc_as::assemble(src, as_arch)
-                            .map_err(|e| format!("assembly error in `{name}`: {e}"))?;
-                        return Ok((name.clone(), elf, None, Vec::new(), 0));
-                    }
-                    let local_be = ParallelCpuBackend::default();
-                    let mut pipe = compile_pipeline_for_target(
-                        &[(name.as_str(), src.as_str())],
-                        ir_arch,
-                        &local_be,
-                    )?;
-                    let asm_seed = format!("{name}#{tu_idx}");
-                    let extra_asm = materialize_tu_host_asm_object(
-                        &pipe.hir,
-                        &mut pipe.split.host,
-                        &[],
-                        ir_arch,
-                        &asm_seed,
-                    )?;
-                    prune_unreferenced_host_externs(&mut pipe.split.host);
+    let rdc = parsed.gpu_rdc;
+    let want_freestanding = parsed.freestanding;
+    let compiled_tus: Vec<Result<TuOut, String>> = loaded_sources
+        .par_iter()
+        .enumerate()
+        .map(|(tu_idx, (name, src))| -> Result<TuOut, String> {
+            if name.ends_with(".s") || name.ends_with(".S") {
+                let as_arch = map_as_arch(ir_arch)?;
+                let elf = gpucc_as::assemble(src, as_arch)
+                    .map_err(|e| format!("assembly error in `{name}`: {e}"))?;
+                return Ok((name.clone(), elf, None, Vec::new(), 0));
+            }
+            let local_be = ParallelCpuBackend::default();
+            let mut pipe = compile_pipeline_for_target(
+                &[(name.as_str(), src.as_str())],
+                ir_arch,
+                &local_be,
+            )?;
+            let asm_seed = format!("{name}#{tu_idx}");
+            let extra_asm = materialize_tu_host_asm_object(
+                &pipe.hir,
+                &mut pipe.split.host,
+                &[],
+                ir_arch,
+                &asm_seed,
+            )?;
+            prune_unreferenced_host_externs(&mut pipe.split.host);
 
-                    let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
-                    let emit_opts = EmitOptions {
-                        freestanding: want_freestanding && has_main,
-                        pic,
-                        gpu_arch: gencodes_cl[0].real_code.clone(),
+            let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
+            let emit_opts = EmitOptions {
+                freestanding: want_freestanding && has_main,
+                pic,
+                gpu_arch: gencodes[0].real_code.clone(),
+            };
+            let has_cuda =
+                !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
+            let dev_imgs = if has_cuda {
+                build_fatbin_images_for_device_mir(&pipe.split.device, &gencodes, ptxas_bin, rdc)?
+            } else {
+                Vec::new()
+            };
+            if has_cuda && !want_freestanding {
+                if rdc {
+                    let cuda_cfg = CudaAbiConfig {
+                        fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                        module_id: deterministic_cuda_module_id(name),
+                        rdc: false,
+                        embedded_fatbin_bytes: None,
+                        global_embedded_wrapper: false,
+                        export_constant_shadows: true,
                     };
-                    let has_cuda = !pipe.split.device.funcs.is_empty()
-                        || !pipe.hir.constant_vars.is_empty();
-                    let dev_imgs = if has_cuda {
-                        build_fatbin_images_for_device_mir(
-                            &pipe.split.device,
-                            &gencodes_cl,
-                            ptxas_bin,
-                            rdc,
-                        )?
-                    } else {
-                        Vec::new()
-                    };
-                    if has_cuda && !want_freestanding {
-                        if rdc {
-                            let cuda_cfg = CudaAbiConfig {
-                                fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
-                                module_id: deterministic_cuda_module_id(name),
-                                rdc: false,
-                                embedded_fatbin_bytes: None,
-                                global_embedded_wrapper: false,
-                                export_constant_shadows: true,
-                            };
-                            let host_obj = emit_cuda_host_elf_with_pic(
-                                &pipe, ir_arch, &cuda_cfg, false, pic, &local_be,
-                            )?;
-                            return Ok((name.clone(), host_obj, extra_asm, dev_imgs, 0));
-                        }
-                        let embedded = dev_imgs.len();
-                        let fb_bytes = build_fatbin_container(&dev_imgs, true)
-                            .map_err(|e| format!("fatbin container error: {e}"))?;
-                        let cuda_cfg = CudaAbiConfig {
-                            fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
-                            module_id: deterministic_cuda_module_id(name),
-                            rdc: false,
-                            embedded_fatbin_bytes: Some(fb_bytes),
-                            global_embedded_wrapper: false,
-                            export_constant_shadows: false,
-                        };
-                        let host_obj = emit_cuda_host_elf_with_pic(
-                            &pipe, ir_arch, &cuda_cfg, false, pic, &local_be,
-                        )?;
-                        return Ok((name.clone(), host_obj, extra_asm, Vec::new(), embedded));
-                    }
-                    let host_obj = if !pipe.split.host.funcs.is_empty()
-                        || !pipe.split.host.globals.is_empty()
-                        || !pipe.hir.constant_vars.is_empty()
-                    {
-                        emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &local_be)?
-                    } else {
-                        Vec::new()
-                    };
-                    Ok((name.clone(), host_obj, extra_asm, dev_imgs, 0))
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+                    let host_obj = emit_cuda_host_elf_with_pic(
+                        &pipe, ir_arch, &cuda_cfg, false, pic, &local_be,
+                    )?;
+                    return Ok((name.clone(), host_obj, extra_asm, dev_imgs, 0));
+                }
+                let embedded = dev_imgs.len();
+                let fb_bytes = build_fatbin_container(&dev_imgs, true)
+                    .map_err(|e| format!("fatbin container error: {e}"))?;
+                let cuda_cfg = CudaAbiConfig {
+                    fatbin_wrapper_symbol: DEFAULT_FATBIN_WRAPPER_SYMBOL.to_string(),
+                    module_id: deterministic_cuda_module_id(name),
+                    rdc: false,
+                    embedded_fatbin_bytes: Some(fb_bytes),
+                    global_embedded_wrapper: false,
+                    export_constant_shadows: false,
+                };
+                let host_obj =
+                    emit_cuda_host_elf_with_pic(&pipe, ir_arch, &cuda_cfg, false, pic, &local_be)?;
+                return Ok((name.clone(), host_obj, extra_asm, Vec::new(), embedded));
+            }
+            let host_obj = if !pipe.split.host.funcs.is_empty()
+                || !pipe.split.host.globals.is_empty()
+                || !pipe.hir.constant_vars.is_empty()
+            {
+                emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &local_be)?
+            } else {
+                Vec::new()
+            };
+            Ok((name.clone(), host_obj, extra_asm, dev_imgs, 0))
+        })
+        .collect();
 
     for res in compiled_tus {
         let (name, host_obj, extra_asm, dev_imgs, embedded) = res?;
