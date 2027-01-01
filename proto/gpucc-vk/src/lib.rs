@@ -19,7 +19,10 @@ pub use engine::{
     FUSED_TILE_WORDS_PER_THREAD_WITH_HASH, FusedFrontendOptions, GpuMonoid, ScanMonoid,
     UnifiedBuffer, VulkanComputeEngine,
 };
-pub use monoid::{AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64};
+pub use monoid::{
+    AffineAlign, Bicyclic, BicyclicDyck, CondDirectiveOp, CondMaskMonoid, CopyMonoid, DfaEndo,
+    EulerMonoid, LexEndo16, LivenessGenKill, Monoid, PolyHashEndo64, ProductBicyclic,
+};
 pub use wave_batch::{
     FusedMultiTuFrontendWave, FusedWaveReport, MultiTuHashIndex, TuCodeDyckSummaries,
     TuDyckSummary, WaveBackend,

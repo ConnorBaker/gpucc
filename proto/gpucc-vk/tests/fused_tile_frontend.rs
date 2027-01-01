@@ -175,8 +175,8 @@ fn build_reference(tus: &[&[u8]]) -> Reference {
     for tu in tus {
         let mut own = PolyHashEndo64::IDENTITY;
         for &b in *tu {
-            acc = acc.combine(PolyHashEndo64::from_byte(b));
-            own = own.combine(PolyHashEndo64::from_byte(b));
+            acc = acc.combine(&PolyHashEndo64::from_byte(b));
+            own = own.combine(&PolyHashEndo64::from_byte(b));
             hash_prefixes.push(acc);
         }
         tu_hashes.push(own.hash);
@@ -701,7 +701,7 @@ fn direct_submit_with_options_honours_the_hash_output_contract() {
         let mut acc = PolyHashEndo64::IDENTITY;
         let mut want_hashes = vec![acc];
         for &b in b"{(}][" {
-            acc = acc.combine(PolyHashEndo64::from_byte(b));
+            acc = acc.combine(&PolyHashEndo64::from_byte(b));
             want_hashes.push(acc);
         }
         assert_eq!(hashes.as_slice(), want_hashes.as_slice());

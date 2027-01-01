@@ -203,7 +203,7 @@ fn model_wave(wave: &FlatWave) -> Expected {
         for g in tu_start..tu_end {
             st = model_generator(wave, g, tu_start, tu_end).eval(st);
             states[g] = st;
-            acc = acc.combine(PolyHashEndo64::from_byte(wave.raw[g]));
+            acc = acc.combine(&PolyHashEndo64::from_byte(wave.raw[g]));
             hashes.push(acc);
             if st != lex_state::CODE {
                 continue;
@@ -668,7 +668,7 @@ fn per_tu_reference(tus: &[&[u8]]) -> TuReference {
     let mut acc = PolyHashEndo64::IDENTITY;
     let mut hash_prefixes = vec![acc];
     for &b in tus.iter().flat_map(|tu| tu.iter()) {
-        acc = acc.combine(PolyHashEndo64::from_byte(b));
+        acc = acc.combine(&PolyHashEndo64::from_byte(b));
         hash_prefixes.push(acc);
     }
     TuReference {

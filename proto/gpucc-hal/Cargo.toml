@@ -10,6 +10,7 @@ name = "gpucc_hal"
 path = "src/lib.rs"
 
 [dependencies]
+gpucc-algebra = { path = "../gpucc-algebra" }
 gpucc-ir = { path = "../gpucc-ir" }
 gpucc-vk = { path = "../gpucc-vk" }
 rayon.workspace = true

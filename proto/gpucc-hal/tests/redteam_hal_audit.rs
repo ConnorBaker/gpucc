@@ -7,7 +7,10 @@ use gpucc_hal::{
     DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
     SelectionEnv, WaveBackend, WaveDevicePreference,
 };
-use gpucc_ir::algebra::{ComputeBackend, Monoid, Opposite, ParallelCpuBackend, SequentialBackend};
+use gpucc_ir::algebra::{
+    ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
+    SequentialBackend,
+};
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic};
 use gpucc_ir::layout_euler::{AffineAlign, EulerMonoid};
 use gpucc_ir::lexer::{DfaEndo, TokKind};
@@ -119,6 +122,15 @@ fn sample_dfa(rng: &mut Rng) -> DfaEndo {
     const B: &[u8] = b"/*\"'\\\nR(x)01{}+-";
     let p = |r: &mut Rng| B[r.below(B.len() as u64) as usize];
     DfaEndo::from_bytes(p(rng), Some(p(rng)), Some(p(rng)))
+}
+
+fn sample_lex_endo16(rng: &mut Rng) -> LexEndo16 {
+    const B: &[u8] = b"/*\"'\\\nR(x)01{}+-";
+    LexEndo16::from_source_byte(B[rng.below(B.len() as u64) as usize])
+}
+
+fn sample_poly_hash(rng: &mut Rng) -> PolyHashEndo64 {
+    PolyHashEndo64::from_byte(rng.below(256) as u8)
 }
 
 fn sample_affine(rng: &mut Rng) -> AffineAlign {
@@ -243,10 +255,12 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
                 if codec_grain == 1 && len > 257 {
                     continue;
                 }
+                verify_compute_backend_methods(&label, &hal, len, sample_lex_endo16);
                 verify_compute_backend_methods(&label, &hal, len, sample_dfa);
                 verify_compute_backend_methods(&label, &hal, len, sample_affine);
                 verify_compute_backend_methods(&label, &hal, len, sample_bicyclic);
                 verify_compute_backend_methods(&label, &hal, len, sample_product);
+                verify_compute_backend_methods(&label, &hal, len, sample_poly_hash);
                 verify_compute_backend_methods(&label, &hal, len, sample_euler);
                 // CPU-fallback monoids (no GPU kernel) must also work seamlessly at all edge lengths:
                 let cap_len = len.min(4_096);
@@ -262,10 +276,12 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
             assert!(stats.last_gpu_error.is_none(), "{label}:\n{stats}");
             if hal.is_vulkan() {
                 for gpu_class in [
+                    MonoidClass::LexEndo16,
                     MonoidClass::DfaEndo,
                     MonoidClass::AffineAlign,
                     MonoidClass::Bicyclic,
                     MonoidClass::ProductBicyclic,
+                    MonoidClass::PolyHashEndo64,
                     MonoidClass::EulerMonoid,
                 ] {
                     // `len == 0` (3 scan calls) takes CpuBelowGrain; every non-empty length runs on Gpu!
@@ -598,7 +614,7 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
     let _vk_guard = lock_vk_test();
     use gpucc_hal::codec::KernelMonoid;
     use gpucc_ir::lexer::N_STATES;
-    use gpucc_vk::{LexEndo16, Monoid as VkMonoid};
+    use gpucc_vk::LexEndo16;
 
     assert!(N_STATES >= 9 && N_STATES <= 16);
 
@@ -650,7 +666,7 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
             );
         }
         for bad_nibble in (N_STATES as u64)..16 {
-            let cleared = <LexEndo16 as VkMonoid>::IDENTITY.0 & !(0xFu64 << (pos * 4));
+            let cleared = LexEndo16::IDENTITY.0 & !(0xFu64 << (pos * 4));
             let wire = LexEndo16(cleared | (bad_nibble << (pos * 4)));
             assert_eq!(
                 DfaEndo::decode(wire),

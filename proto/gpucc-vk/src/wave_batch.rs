@@ -63,65 +63,6 @@ const MIN_HOST_POOL_ELEMS: usize = 1_024;
 const LEX_PREPASS_GRAIN_DIVISOR: usize = 16;
 
 // ============================================================================
-// Boundary elements
-// ============================================================================
-
-impl LexEndo16 {
-    /// State-resetting TU boundary sentinel: the constant endomorphism `f(s) = CODE (0)` for all
-    /// 16 states, which is the all-zero nibble table `LexEndo16(0)`.
-    ///
-    /// `prev.combine(reset) == reset` for every `prev`, so an unsegmented scan over
-    /// `tu_0 ++ [reset] ++ tu_1 ++ ...` restarts each TU in `CODE` regardless of how the previous
-    /// TU ended.
-    #[inline(always)]
-    pub const fn tu_boundary_reset() -> Self {
-        Self(0)
-    }
-
-    /// True iff `self` followed by the TU boundary sentinel maps every state to `CODE`.
-    /// This holds for every bit pattern of `self`; it exists so callers can check the law.
-    #[inline]
-    pub fn is_reset_by_tu_boundary(self) -> bool {
-        let after = self.combine(Self::tu_boundary_reset());
-        after == Self::tu_boundary_reset() && (0u8..16).all(|s| after.eval(s) == lex_state::CODE)
-    }
-}
-
-const _: () = {
-    let reset = LexEndo16::tu_boundary_reset();
-    assert!(reset.0 == LexEndo16::constant(lex_state::CODE).0);
-    let mut s = 0u8;
-    while s < 16 {
-        assert!(reset.eval(s) == lex_state::CODE);
-        s += 1;
-    }
-};
-
-impl AffineAlign {
-    /// Alignment of [`AffineAlign::group_boundary_rebase`]: the largest power of two an
-    /// `AffineAlign` can carry, so every element's alignment divides it.
-    pub const GROUP_BOUNDARY_ALIGN: u32 = 1 << 31;
-
-    /// Group boundary element `(pre_pad 0, align 2^31, size 0)`: rounds the running offset up to a
-    /// multiple of `2^31`. The group that follows then lays out exactly as it would from offset 0,
-    /// shifted by that multiple (mod `2^64`).
-    #[inline(always)]
-    pub const fn group_boundary_rebase() -> Self {
-        Self::new(0, Self::GROUP_BOUNDARY_ALIGN, 0)
-    }
-}
-
-impl BicyclicDyck {
-    /// TU boundary element `(closes = preceding_tu_len, opens = 0)`. A TU of `preceding_tu_len`
-    /// bytes leaves at most that many unmatched opens, so composing this after it always leaves
-    /// `opens == 0` for the next TU.
-    #[inline(always)]
-    pub const fn tu_boundary_drain(preceding_tu_len: u32) -> Self {
-        Self::new(preceding_tu_len, 0)
-    }
-}
-
-// ============================================================================
 // Configuration, backend & statistics
 // ============================================================================
 
@@ -488,17 +429,17 @@ where
         .collect()
 }
 
-fn seq_inclusive_scan_in_place<M: Monoid>(data: &mut [M]) {
-    let mut acc = M::IDENTITY;
+fn seq_inclusive_scan_in_place<M: Monoid + Copy>(data: &mut [M]) {
+    let mut acc = M::identity();
     for x in data {
-        acc = acc.combine(*x);
+        acc = acc.combine(x);
         *x = acc;
     }
 }
 
 /// In-place inclusive prefix scan across up to `threads` Rayon chunks:
 /// `data[i] = data[0] ⊗ ... ⊗ data[i]`.
-pub fn cpu_par_inclusive_scan_in_place<M: Monoid>(data: &mut [M], threads: usize) {
+pub fn cpu_par_inclusive_scan_in_place<M: Monoid + Copy>(data: &mut [M], threads: usize) {
     let n = data.len();
     let chunks = threads.min(n / 2);
     if chunks <= 1 {
@@ -511,15 +452,15 @@ pub fn cpu_par_inclusive_scan_in_place<M: Monoid>(data: &mut [M], threads: usize
         .par_chunks_mut(chunk_len)
         .map(|chunk| {
             seq_inclusive_scan_in_place(chunk);
-            chunk.last().copied().unwrap_or(M::IDENTITY)
+            chunk.last().copied().unwrap_or_else(M::identity)
         })
         .collect();
 
     let mut carries = Vec::with_capacity(totals.len());
-    let mut acc = M::IDENTITY;
+    let mut acc = M::identity();
     for total in totals {
         carries.push(acc);
-        acc = acc.combine(total);
+        acc = acc.combine(&total);
     }
 
     (data.par_chunks_mut(chunk_len), carries.into_par_iter())
@@ -527,7 +468,7 @@ pub fn cpu_par_inclusive_scan_in_place<M: Monoid>(data: &mut [M], threads: usize
         .skip(1)
         .for_each(|(chunk, carry)| {
             for x in chunk {
-                *x = carry.combine(*x);
+                *x = carry.combine(x);
             }
         });
 }
@@ -848,12 +789,12 @@ pub fn cpu_code_only_dyck_summaries(tu: &[u8], states: &[u8]) -> TuCodeDyckSumma
     for (&b, &st) in tu.iter().zip(states) {
         if st == lex_state::CODE {
             match b {
-                b'{' => acc[0] = acc[0].combine(BicyclicDyck::OPEN),
-                b'}' => acc[0] = acc[0].combine(BicyclicDyck::CLOSE),
-                b'(' => acc[1] = acc[1].combine(BicyclicDyck::OPEN),
-                b')' => acc[1] = acc[1].combine(BicyclicDyck::CLOSE),
-                b'[' => acc[2] = acc[2].combine(BicyclicDyck::OPEN),
-                b']' => acc[2] = acc[2].combine(BicyclicDyck::CLOSE),
+                b'{' => acc[0] = acc[0].combine(&BicyclicDyck::OPEN),
+                b'}' => acc[0] = acc[0].combine(&BicyclicDyck::CLOSE),
+                b'(' => acc[1] = acc[1].combine(&BicyclicDyck::OPEN),
+                b')' => acc[1] = acc[1].combine(&BicyclicDyck::CLOSE),
+                b'[' => acc[2] = acc[2].combine(&BicyclicDyck::OPEN),
+                b']' => acc[2] = acc[2].combine(&BicyclicDyck::CLOSE),
                 _ => {}
             }
         }
@@ -1424,7 +1365,7 @@ impl AdaptiveWaveEngine {
             let base = if g == 0 {
                 0
             } else {
-                scanned[start - 1].apply(0)
+                scanned[start - 1].apply_u64(0)
             };
             if (base & boundary_mask) != 0 {
                 return Err(format!(
@@ -1438,14 +1379,14 @@ impl AdaptiveWaveEngine {
                 .zip(group)
                 .map(|(prefix, elem)| {
                     prefix
-                        .apply(0)
+                        .apply_u64(0)
                         .wrapping_sub(elem.post_size())
                         .wrapping_sub(base)
                 })
                 .collect();
             let end_offset = body
                 .last()
-                .map_or(0, |prefix| prefix.apply(0).wrapping_sub(base));
+                .map_or(0, |prefix| prefix.apply_u64(0).wrapping_sub(base));
             Ok(GroupLayout {
                 offsets,
                 end_offset,

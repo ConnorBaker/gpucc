@@ -1,0 +1,12 @@
+[package]
+name = "gpucc-algebra"
+version = "0.1.0"
+edition = "2024"
+description = "Zero-dependency canonical #[repr(C)] algebraic compiler and linker monoids shared across CPU and Vulkan 1.4 SPIR-V backends"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gpucc_algebra"
+path = "src/lib.rs"
+
+[dependencies]
