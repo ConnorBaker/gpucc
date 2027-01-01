@@ -31,20 +31,25 @@ fn ls64_encodings_match_gnu_as() {
     for (insn, word) in [
         ("ld64b x0, [x1]", 0xf83f_d020),
         ("ld64b x2, [x3, 0]", 0xf83f_d062),
+        ("LD64B X8, [X1]", 0xf83f_d028),
         ("ld64b x8, [sp]", 0xf83f_d3e8),
         ("ld64b x16, [x24, #0]", 0xf83f_d310),
         ("ld64b x22, [x22]", 0xf83f_d2d6),
         ("st64b x0, [x1]", 0xf83f_9020),
         ("st64b x2, [x3, 0]", 0xf83f_9062),
+        ("ST64B X8, [X1]", 0xf83f_9028),
         ("st64b x8, [sp]", 0xf83f_93e8),
+        ("st64b x8, [sp, #0]", 0xf83f_93e8),
         ("st64b x16, [x24, #0]", 0xf83f_9310),
         ("st64b x22, [x22]", 0xf83f_92d6),
         ("st64bv x0, x0, [x1]", 0xf820_b020),
+        ("ST64BV XZR, X0, [X1]", 0xf83f_b020),
         ("st64bv x30, x2, [x3, 0]", 0xf83e_b062),
         ("st64bv x9, x8, [sp]", 0xf829_b3e8),
         ("st64bv x24, x16, [x24, #0]", 0xf838_b310),
         ("st64bv xzr, x22, [x22]", 0xf83f_b2d6),
         ("st64bv0 x0, x0, [x1]", 0xf820_a020),
+        ("ST64BV0 XZR, X0, [X1]", 0xf83f_a020),
         ("st64bv0 x30, x2, [x3, 0]", 0xf83e_a062),
         ("st64bv0 x9, x8, [sp]", 0xf829_a3e8),
         ("st64bv0 x24, x16, [x24, #0]", 0xf838_a310),
@@ -113,13 +118,16 @@ fn ls64_rejects_invalid_registers_and_addresses() {
     };
     for prefix in ["ld64b", "st64b", "st64bv x0,", "st64bv0 x0,"] {
         // Xt must be even; x24 would include XZR in the eight-register transfer.
-        for rt in ["w8", "sp", "xzr", "x1", "x23", "x24", "x25", "x26"] {
+        for rt in [
+            "w8", "sp", "xzr", "x1", "x9", "x23", "x24", "x25", "x26", "x28", "x30",
+        ] {
             reject(&format!("{prefix} {rt}, [x1]"));
         }
         for addr in [
             "[w1]",
             "[xzr]",
             "[x1, #8]",
+            "[x1, #64]",
             "[x1, x2]",
             "[x1, #0]!",
             "[x1], #0",
@@ -128,8 +136,9 @@ fn ls64_rejects_invalid_registers_and_addresses() {
         }
     }
     for op in ["st64bv", "st64bv0"] {
+        // Register 31 is XZR for Xs, not SP as it is for the address base.
         for rs in ["w0", "wzr", "sp", "x31"] {
-            reject(&format!("{op} {rs}, x8, [x1]"));
+            reject(&format!("{op} {rs}, x0, [x1]"));
         }
         reject(&format!("{op} x8, [x1]"));
     }
