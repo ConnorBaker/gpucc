@@ -1018,6 +1018,54 @@ pub fn compute_static_tls_tprel(
     }
 }
 
+/// 64-bit TP-relative offset GNU `ld.bfd` writes into an Initial-Exec `.got` slot (`GOTTPREL` /
+/// `GOTTPOFF`) for an unsatisfied weak undefined TLS symbol in a static executable:
+/// - With `PT_TLS`: BFD evaluates `tpoff(S = 0)`:
+///   * AArch64 (Variant I): `align_up(16, tls.align) - tls.vaddr + addend`
+///   * x86-64 (Variant II): `-(tls.vaddr + align_up(tls.memsz, tls.align)) + addend`
+/// - Without `PT_TLS`: `0 + addend` (avoiding GNU `ld.bfd`'s null-`tls_sec` crash on AArch64).
+#[inline]
+pub fn compute_weak_undef_static_tls_tprel(
+    arch: Arch,
+    tls: Option<&TlsSegmentPlan>,
+    addend: i64,
+) -> i64 {
+    match (arch, tls) {
+        (Arch::AArch64, Some(t)) => (align_up(16, t.align) as i64)
+            .wrapping_sub(t.vaddr as i64)
+            .wrapping_add(addend),
+        (Arch::X86_64, Some(t)) => {
+            addend.wrapping_sub((t.vaddr + align_up(t.memsz, t.align)) as i64)
+        }
+        (_, None) => addend,
+    }
+}
+
+/// Immediate TP-relative offset for Local-Exec (`TLSLE` / `TPOFF32`) and relaxed Local-Exec
+/// (`GdToLe` / `DescToLe`) relocations against an unsatisfied weak undefined TLS symbol in a
+/// static executable:
+/// - AArch64: `0 + addend` (clamped non-negative for unsigned 24/32-bit `ADD`/`MOVZ`, matching GNU `ld.bfd`).
+/// - x86-64: `compute_weak_undef_static_tls_tprel` when it fits in signed 32 bits (matching GNU `ld.bfd`),
+///   else `addend`.
+#[inline]
+pub fn compute_weak_undef_static_tls_le_tprel(
+    arch: Arch,
+    tls: Option<&TlsSegmentPlan>,
+    addend: i64,
+) -> i64 {
+    match arch {
+        Arch::AArch64 => addend.max(0),
+        Arch::X86_64 => {
+            let v = compute_weak_undef_static_tls_tprel(arch, tls, addend);
+            if i32::try_from(v).is_ok() {
+                v
+            } else {
+                addend
+            }
+        }
+    }
+}
+
 fn is_global_sym_preemptible(
     output_kind: OutputKind,
     res: &SymResolution,
@@ -1244,6 +1292,7 @@ fn plan_tls_relaxations(
         match global_syms.entries[g_idx].resolution {
             SymResolution::StrongDef(_) | SymResolution::WeakDef(_) => TlsBinding::ThisOutput,
             _ if sname == TLS_MODULE_BASE_SYMBOL => TlsBinding::ThisOutput,
+            SymResolution::WeakUndefined { .. } if !is_dynamic => TlsBinding::ThisOutput,
             SymResolution::SharedDef(_) | SymResolution::WeakUndefined { .. } if is_dynamic => {
                 TlsBinding::Import
             }
@@ -2036,6 +2085,13 @@ pub fn build_layout(
         }
     };
 
+    let has_live_nv_fatbin = gc.live_secs.iter().enumerate().any(|(sec_id, &is_live)| {
+        is_live
+            && icf.canonical_sec[sec_id] == sec_id as u32
+            && (store.secs.name[sec_id] == ".nv_fatbin"
+                || store.secs.name[sec_id].starts_with(".nv_fatbin."))
+    });
+
     for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
         if !is_live
             || merged_strings.is_merged_sec[sec_id]
@@ -2542,7 +2598,16 @@ pub fn build_layout(
                                     addend: got_target_addend,
                                 });
                             } else if output_kind.is_pic_or_dso() {
-                                let is_abs = matches!(*res, SymResolution::WeakUndefined { .. })
+                                let is_unplaced_linker_sym = matches!(
+                                    sname,
+                                    "__nv_fatbin_start"
+                                        | "__nv_fatbin_end"
+                                        | RELA_IPLT_START_SYMBOL
+                                        | RELA_IPLT_END_SYMBOL
+                                ) && (sname.starts_with("__rela_iplt_")
+                                    || !has_live_nv_fatbin);
+                                let is_abs = (matches!(*res, SymResolution::WeakUndefined { .. })
+                                    && (!is_linker_defined_symbol(sname) || is_unplaced_linker_sym))
                                     || matches!(
                                         *res,
                                         SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
@@ -2587,7 +2652,15 @@ pub fn build_layout(
                         // Non-PIC `DynamicExec`: an unresolved weak reference from a read-only
                         // section binds statically to `0` (no dynamic relocation is created).
                     } else if output_kind.is_pic_or_dso() {
-                        let is_abs = matches!(*res, SymResolution::WeakUndefined { .. })
+                        let is_unplaced_linker_sym = matches!(
+                            sname,
+                            "__nv_fatbin_start"
+                                | "__nv_fatbin_end"
+                                | RELA_IPLT_START_SYMBOL
+                                | RELA_IPLT_END_SYMBOL
+                        ) && (sname.starts_with("__rela_iplt_") || !has_live_nv_fatbin);
+                        let is_abs = (matches!(*res, SymResolution::WeakUndefined { .. })
+                            && (!is_linker_defined_symbol(sname) || is_unplaced_linker_sym))
                             || matches!(
                                 *res,
                                 SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
@@ -4906,10 +4979,44 @@ fn run_single_layout_pass(
             .map(|(i, os)| (os.vma, os.vma + os.size, (i + 1) as u16))
     };
 
+    let rx_end_vma = segments
+        .iter()
+        .find(|s| s.kind == SegmentKind::RxCode)
+        .or_else(|| segments.first())
+        .map(|s| s.vaddr + s.filesz)
+        .unwrap_or(base_addr);
+    let pre_large_file_end_vma = segments
+        .iter()
+        .rev()
+        .find(|s| {
+            matches!(
+                s.kind,
+                SegmentKind::RwData
+                    | SegmentKind::RoData
+                    | SegmentKind::RoHeaderData
+                    | SegmentKind::RxCode
+            )
+        })
+        .map(|s| s.vaddr + s.filesz)
+        .unwrap_or(cur_vma_end);
     let rw_file_end_vma = segments
         .iter()
         .find(|s| s.kind == SegmentKind::RwData)
         .map(|s| s.vaddr + s.filesz)
+        .unwrap_or(pre_large_file_end_vma);
+    let small_image_end_vma = segments
+        .iter()
+        .rev()
+        .find(|s| {
+            matches!(
+                s.kind,
+                SegmentKind::RwData
+                    | SegmentKind::RoData
+                    | SegmentKind::RoHeaderData
+                    | SegmentKind::RxCode
+            )
+        })
+        .map(|s| s.vaddr + s.memsz)
         .unwrap_or(cur_vma_end);
     let data_bounds = find_sec_bounds(".data");
     let bss_bounds = find_sec_bounds(".bss");
@@ -5022,10 +5129,11 @@ fn run_single_layout_pass(
                 if let Some(synth_vma) = resolve_linker_defined_symbol(
                     &entry.name,
                     base_addr,
+                    rx_end_vma,
                     eff_got_sym_vma,
                     dynamic_vma,
                     rw_file_end_vma,
-                    cur_vma_end,
+                    small_image_end_vma,
                     large_data_end,
                     data_bounds,
                     bss_bounds,
@@ -5216,11 +5324,19 @@ pub fn is_linker_defined_symbol(name: &str) -> bool {
             | "__dso_handle"
             | "__ehdr_start"
             | "__executable_start"
+            | "etext"
+            | "_etext"
+            | "__etext"
             | "__data_start"
             | "data_start"
             | "__TMC_END__"
-            | "__bss_start"
+            | "edata"
             | "_edata"
+            | "__bss_start"
+            | "__bss_start__"
+            | "_bss_end__"
+            | "__bss_end__"
+            | "__end__"
             | "_end"
             | "end"
             | "__preinit_array_start"
@@ -5240,6 +5356,7 @@ pub fn is_linker_defined_symbol(name: &str) -> bool {
 fn resolve_linker_defined_symbol(
     name: &str,
     base_addr: u64,
+    rx_end_vma: u64,
     got_vma: u64,
     dynamic_vma: u64,
     rw_file_end_vma: u64,
@@ -5261,10 +5378,13 @@ fn resolve_linker_defined_symbol(
                 .unwrap_or(base_addr),
         ),
         "__ehdr_start" | "__executable_start" => Some(base_addr),
+        "etext" | "_etext" | "__etext" => Some(rx_end_vma),
         "__data_start" | "data_start" => Some(data.map(|d| d.0).unwrap_or(rw_file_end_vma)),
-        "__TMC_END__" | "_edata" => Some(rw_file_end_vma),
-        "__bss_start" => Some(bss.map(|b| b.0).unwrap_or(rw_file_end_vma)),
-        "_end" | "end" => Some(bss.map(|b| b.1).unwrap_or(end_vma).max(large_data_end)),
+        "__TMC_END__" | "edata" | "_edata" => Some(rw_file_end_vma),
+        "__bss_start" | "__bss_start__" => Some(bss.map(|b| b.0).unwrap_or(rw_file_end_vma)),
+        "_end" | "end" | "_bss_end__" | "__bss_end__" | "__end__" => {
+            Some(bss.map(|b| b.1).unwrap_or(end_vma).max(large_data_end))
+        }
         "__preinit_array_start" => Some(preinit_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
         "__preinit_array_end" => Some(preinit_arr.map(|b| b.1).unwrap_or(rw_file_end_vma)),
         "__init_array_start" => Some(init_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),

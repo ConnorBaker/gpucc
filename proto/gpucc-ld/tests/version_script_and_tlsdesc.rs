@@ -1485,15 +1485,49 @@ fn test_aarch64_tlsdesc_got_descriptors_in_shared_and_local_exec_relaxation_in_e
         assert_eq!(app.sec(".got").size, 16);
     }
 
-    // A static executable cannot reference TLS it does not define through a descriptor.
+    // An unsatisfied weak undefined TLS symbol in a static executable relaxes cleanly to a zero
+    // Local-Exec offset (matching `ld.lld -static` / x86-64 `ld.bfd -static`, without crashing
+    // when no `PT_TLS` segment exists), whereas a TLSDESC reference against a defined non-TLS
+    // symbol (`STT_OBJECT` in `.data`) is rejected.
+    let mut bweak = ObjBuilder::new(EM_AARCH64);
+    let s_wtext = 1u16;
+    bweak.add_symbol("_start", STB_GLOBAL, STT_FUNC, STV_DEFAULT, s_wtext, 0, 20);
+    let sym_weak = bweak.add_symbol("missing_tls", STB_WEAK, STT_TLS, STV_DEFAULT, SHN_UNDEF, 0, 0);
+    let mut weak_code = Vec::new();
+    push_a64_tlsdesc_sequence(&mut bweak, &mut weak_code, s_wtext, sym_weak);
+    weak_code.extend_from_slice(&A64_RET.to_le_bytes());
+    bweak.add_section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, weak_code);
+    let weak_obj = dir.join("a64weak_tls.o");
+    let weak_out_path = dir.join("a64weak_static");
+    fs::write(&weak_obj, bweak.finish()).unwrap();
+    link_files(
+        &[&weak_obj],
+        &weak_out_path,
+        &LinkerConfig {
+            output_kind: OutputKind::StaticExec,
+            ..LinkerConfig::default()
+        },
+    )
+    .expect("static TLSDESC against an unsatisfied weak undefined TLS symbol relaxes cleanly");
+    let weak_app = OutElf::load(&weak_out_path);
+    let weak_insns: Vec<u32> = (0..4).map(|k| weak_app.u32_at(".text", 4 * k)).collect();
+    assert_eq!(
+        weak_insns,
+        [A64_NOP, A64_NOP, a64_movz_x0(0), a64_movk_x0_lsl16(0)],
+        "unsatisfied weak static TLSDESC relaxes to zero TP offset"
+    );
+
     let mut bbad = ObjBuilder::new(EM_AARCH64);
     let s_btext = 1u16;
+    let s_bdata = 2u16;
     bbad.add_symbol("_start", STB_GLOBAL, STT_FUNC, STV_DEFAULT, s_btext, 0, 20);
-    let sym_weak = bbad.add_symbol("missing_tls", STB_WEAK, STT_TLS, STV_DEFAULT, SHN_UNDEF, 0, 0);
+    let sym_non_tls =
+        bbad.add_symbol("not_a_tls_sym", STB_GLOBAL, STT_OBJECT, STV_DEFAULT, s_bdata, 0, 8);
     let mut bad_code = Vec::new();
-    push_a64_tlsdesc_sequence(&mut bbad, &mut bad_code, s_btext, sym_weak);
+    push_a64_tlsdesc_sequence(&mut bbad, &mut bad_code, s_btext, sym_non_tls);
     bad_code.extend_from_slice(&A64_RET.to_le_bytes());
     bbad.add_section(".text", SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 4, bad_code);
+    bbad.add_section(".data", SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 8, vec![0u8; 8]);
     let bad_obj = dir.join("a64bad.o");
     fs::write(&bad_obj, bbad.finish()).unwrap();
     let err = link_files(
@@ -1504,9 +1538,9 @@ fn test_aarch64_tlsdesc_got_descriptors_in_shared_and_local_exec_relaxation_in_e
             ..LinkerConfig::default()
         },
     )
-    .expect_err("static TLSDESC against an undefined weak TLS symbol must be rejected")
+    .expect_err("static TLSDESC against a non-TLS symbol must be rejected")
     .to_string();
-    assert!(err.contains("missing_tls"), "{err}");
+    assert!(err.contains("not_a_tls_sym"), "{err}");
 }
 
 // ============================================================

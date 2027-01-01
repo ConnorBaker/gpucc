@@ -606,7 +606,10 @@ fn test_x86_64_two_hop_merkle_icf_and_shf_merge_stt_section_pc32() {
     // 1) `SHF_MERGE | SHF_STRINGS` with `STT_SECTION` + `R_X86_64_PC32` (`r_addend = str_off - 4`)!
     // 2) 2-hop Merkle ICF: `wrap_a -> leaf_a` and `wrap_b -> leaf_b` MUST fold,
     //    whereas `wrap_c -> leaf_other` (identical `.text` bytes in `wrap_c`!) MUST NOT fold!
-    // 3) Unreferenced `UND` symbol `ghost_in_archive` MUST NOT pull `ghost.o` from `libghost.a`!
+    // 3) GNU `ld` archive extraction semantics: a strong (`STB_GLOBAL`) `.symtab` `UND`
+    //    `ghost_in_archive` extracts `ghost.o` from `libghost.a` (and `--gc-sections` then
+    //    prunes its unreferenced `.text.ghost`), whereas a weak (`STB_WEAK`) `UND`
+    //    `weak_ghost_in_archive` MUST NOT pull `weak_ghost.o` from `libghost.a`!
     let mut b_main = Elf64ObjBuilder::new();
 
     // `.rodata.str1.1`: "alpha\0beta_shared\0" ("beta_shared\0" starts at offset 6!)
@@ -702,8 +705,11 @@ fn test_x86_64_two_hop_merkle_icf_and_shf_merge_stt_section_pc32() {
     let sym_wrap_a = b_main.add_symbol("wrap_a", STB_GLOBAL, STT_FUNC, s_wrap_a, 0, 6);
     let sym_wrap_b = b_main.add_symbol("wrap_b", STB_GLOBAL, STT_FUNC, s_wrap_b, 0, 6);
     let sym_wrap_c = b_main.add_symbol("wrap_c", STB_GLOBAL, STT_FUNC, s_wrap_c, 0, 6);
-    // Unreferenced `UND` symbol matching an archive member -> MUST NOT extract `ghost.o`!
+    // Strong `.symtab` `UND` extracts `ghost.o` (subsequently pruned by `--gc-sections`),
+    // while weak `.symtab` `UND` MUST NOT extract `weak_ghost.o`!
     let _sym_ghost_und = b_main.add_symbol("ghost_in_archive", STB_GLOBAL, STT_NOTYPE, SHN_UNDEF, 0, 0);
+    let _sym_weak_ghost_und =
+        b_main.add_symbol("weak_ghost_in_archive", STB_WEAK, STT_NOTYPE, SHN_UNDEF, 0, 0);
 
     // `r_addend = 6 - 4 = 2` for `"beta_shared\0"` at offset 6 via `STT_SECTION` + `R_X86_64_PC32`!
     b_main.add_rela(s_start, 3, sym_sec_str1, R_X86_64_PC32, 2);
@@ -730,15 +736,36 @@ fn test_x86_64_two_hop_merkle_icf_and_shf_merge_stt_section_pc32() {
     b_ghost.add_symbol("ghost_in_archive", STB_GLOBAL, STT_FUNC, s_ghost, 0, 1);
     let ghost_obj = b_ghost.finish();
 
-    let mut ar_bytes = b"!<arch>\n".to_vec();
-    let hdr = format!(
-        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
-        "ghost.o/", "0", "0", "0", "100644", ghost_obj.len()
+    let mut b_weak_ghost = Elf64ObjBuilder::new();
+    let s_weak_ghost = b_weak_ghost.add_section(
+        ".text.weak_ghost",
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+        16,
+        0,
+        vec![0xc3],
     );
-    ar_bytes.extend_from_slice(hdr.as_bytes());
-    ar_bytes.extend_from_slice(&ghost_obj);
-    if ghost_obj.len() & 1 == 1 {
-        ar_bytes.push(b'\n');
+    b_weak_ghost.add_symbol(
+        "weak_ghost_in_archive",
+        STB_GLOBAL,
+        STT_FUNC,
+        s_weak_ghost,
+        0,
+        1,
+    );
+    let weak_ghost_obj = b_weak_ghost.finish();
+
+    let mut ar_bytes = b"!<arch>\n".to_vec();
+    for (member_name, obj_bytes) in [("ghost.o/", &ghost_obj), ("weak_ghost.o/", &weak_ghost_obj)] {
+        let hdr = format!(
+            "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            member_name, "0", "0", "0", "100644", obj_bytes.len()
+        );
+        ar_bytes.extend_from_slice(hdr.as_bytes());
+        ar_bytes.extend_from_slice(obj_bytes);
+        if obj_bytes.len() & 1 == 1 {
+            ar_bytes.push(b'\n');
+        }
     }
 
     let linked = link_raw_inputs(
@@ -760,8 +787,10 @@ fn test_x86_64_two_hop_merkle_icf_and_shf_merge_stt_section_pc32() {
     )
     .unwrap();
 
-    // Verify `ghost.o` was NOT extracted despite unreferenced `UND` `ghost_in_archive`!
-    assert_eq!(linked.stats.extracted_archive_members, 0);
+    // Verify strong `.symtab` `UND` extracted `ghost.o` (and `--gc-sections` removed its dead
+    // section!), while weak `UND` `weak_ghost_in_archive` did NOT extract `weak_ghost.o`!
+    assert_eq!(linked.stats.extracted_archive_members, 1);
+    assert_eq!(linked.stats.gc_dead_sections_removed, 1);
     // Both `leaf_b -> leaf_a` AND 2nd-hop `wrap_b -> wrap_a` folded (2 sections folded)!
     assert_eq!(linked.stats.icf_folded_sections, 2);
 

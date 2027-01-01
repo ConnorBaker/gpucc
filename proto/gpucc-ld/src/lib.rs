@@ -105,6 +105,9 @@ pub struct LinkerConfig {
     /// defining them come first inside their output section, in this order; names that match
     /// no live definition are ignored.
     pub symbol_ordering: Vec<String>,
+    /// `-u <sym>` / `--undefined=<sym>`: explicit undefined root symbols that force `.a`
+    /// archive extraction and remain live under `--gc-sections`.
+    pub undefined_symbols: Vec<String>,
     /// `--unresolved-symbols=<mode>`.
     pub unresolved_symbols: UnresolvedSymbolsPolicy,
     /// `-z defs` / `--no-undefined`: an unresolved reference from an object file is an error
@@ -213,6 +216,7 @@ impl Default for LinkerConfig {
             retain_symbols: None,
             tls_optimize: true,
             symbol_ordering: Vec::new(),
+            undefined_symbols: Vec::new(),
             unresolved_symbols: UnresolvedSymbolsPolicy::Default,
             no_undefined: false,
             allow_shlib_undefined: None,
@@ -285,6 +289,11 @@ pub fn link_input_specs_named(
         sysroot: config.sysroot.clone(),
     };
     let mut store = ingest::ingest_input_specs(specs, &ingest_opts)?;
+    for sym in &config.undefined_symbols {
+        if !sym.is_empty() {
+            store.extern_syms.push(sym.clone());
+        }
+    }
     let t1 = Instant::now();
 
     // Auto-promote `StaticExec -> DynamicExec` when dynamic inputs (`.so`) or `--dynamic-linker`

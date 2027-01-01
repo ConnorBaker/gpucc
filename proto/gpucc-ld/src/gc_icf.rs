@@ -298,26 +298,35 @@ pub fn run_gc_sections_with_exports(
     let mut frontier: Vec<u32> = Vec::new();
     let mut total_alloc_candidates = 0usize;
 
-    // 1. Seed root sections: entry symbol section (+ exported dynamic symbols in `-shared`,
-    //    `--export-dynamic`, `--dynamic-list`, `--version-script`, or DSO-interposing symbols)
-    //    + `.init_array` / `.fini_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
-    if !entry_symbol.is_empty()
-        && let Some(&entry_idx) = global_syms.by_name.get(entry_symbol)
-    {
-        match global_syms.entries[entry_idx].resolution {
-            SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
-                if let Some(sec_id) = def.sec_id {
-                    let si = sec_id as usize;
-                    if !store.secs.discarded[si] && !live_atomic[si].swap(true, Ordering::Relaxed) {
-                        frontier.push(sec_id);
+    // 1. Seed root sections: entry symbol section + explicit `-u` / `EXTERN(...)` roots (+ exported
+    //    dynamic symbols in `-shared`, `--export-dynamic`, `--dynamic-list`, `--version-script`, or
+    //    DSO-interposing symbols) + `.init_array` / `.fini_array` + `SHT_NOTE` + `.nv_fatbin`/`.gpu_ptx`.
+    let mut seed_named_root = |sym_name: &str| {
+        if !sym_name.is_empty()
+            && let Some(&sym_idx) = global_syms.by_name.get(sym_name)
+        {
+            match global_syms.entries[sym_idx].resolution {
+                SymResolution::StrongDef(def) | SymResolution::WeakDef(def) => {
+                    if let Some(sec_id) = def.sec_id {
+                        let si = sec_id as usize;
+                        if !store.secs.discarded[si]
+                            && (store.secs.sh_flags[si] & SHF_ALLOC) != 0
+                            && !live_atomic[si].swap(true, Ordering::Relaxed)
+                        {
+                            frontier.push(sec_id);
+                        }
                     }
                 }
+                SymResolution::CommonDef { .. } => {
+                    common_atomic[sym_idx].store(true, Ordering::Relaxed);
+                }
+                _ => {}
             }
-            SymResolution::CommonDef { .. } => {
-                common_atomic[entry_idx].store(true, Ordering::Relaxed);
-            }
-            _ => {}
         }
+    };
+    seed_named_root(entry_symbol);
+    for ext_sym in &store.extern_syms {
+        seed_named_root(ext_sym);
     }
 
     if output_kind.is_dynamic() {

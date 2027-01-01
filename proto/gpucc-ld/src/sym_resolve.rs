@@ -496,7 +496,8 @@ pub fn resolve_symbols_with_policy(
             }
 
             // Gather non-local symbols from all active objects (skipping COMDAT-discarded sections
-            // and unreferenced `SHN_UNDEF` prototype symbols).
+            // and unreferenced `STB_WEAK` `SHN_UNDEF` symbols, while every strong `STB_GLOBAL`
+            // `SHN_UNDEF` `.symtab` entry triggers matching `.a` archive extraction as in GNU `ld`).
             for obj_id in 0..store.objs.len() {
                 if !store.objs.active[obj_id] {
                     continue;
@@ -520,15 +521,16 @@ pub fn resolve_symbols_with_policy(
 
                     let shndx = store.syms.st_shndx[si];
                     let cand = if shndx == SHN_UNDEF {
-                        if !sym_referenced[si] {
-                            continue;
-                        }
-                        referenced_undef_names.insert(name);
                         if bind == STB_WEAK {
+                            if !sym_referenced[si] {
+                                continue;
+                            }
+                            referenced_undef_names.insert(name);
                             SymResolution::WeakUndefined {
                                 ref_obj: obj_id as u32,
                             }
                         } else {
+                            referenced_undef_names.insert(name);
                             SymResolution::Undefined {
                                 ref_obj: obj_id as u32,
                             }

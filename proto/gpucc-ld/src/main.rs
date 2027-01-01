@@ -19,6 +19,7 @@ fn print_usage() {
          \x20 -pie / -no-pie            Emit position-independent (ET_DYN) or fixed-base (ET_EXEC) executable\n\
          \x20 -static                   Force static linking (search only lib<name>.a, omit PT_INTERP)\n\
          \x20 -e, --entry <sym>         Entry point symbol (default: _start)\n\
+         \x20 -u, --undefined <sym>     Force symbol to enter link as an undefined root\n\
          \x20 -L <dir>, -l<lib>         Search lib<lib>.so then lib<lib>.a (or lib<lib>.a under -static)\n\
          \x20 --as-needed               Emit DT_NEEDED only for .so libraries resolving live symbols\n\
          \x20 --no-as-needed            Always emit DT_NEEDED for linked .so libraries\n\
@@ -298,6 +299,13 @@ fn run() -> Result<(), String> {
                 }
                 config.entry_symbol = args[i].clone();
             }
+            "-u" | "--undefined" | "-undefined" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.undefined_symbols.push(args[i].clone());
+            }
             "--gc-sections" => config.gc_sections = true,
             "--no-gc-sections" => config.gc_sections = false,
             "--icf" | "--icf=all" => config.icf = IcfMode::All,
@@ -406,6 +414,20 @@ fn run() -> Result<(), String> {
             _ if arg.starts_with("--unresolved-symbols=") => {
                 config.unresolved_symbols =
                     UnresolvedSymbolsPolicy::parse(&arg["--unresolved-symbols=".len()..])?;
+            }
+            _ if arg.starts_with("-unresolved-symbols=") => {
+                config.unresolved_symbols =
+                    UnresolvedSymbolsPolicy::parse(&arg["-unresolved-symbols=".len()..])?;
+            }
+            _ if arg.starts_with("--undefined=") || arg.starts_with("-undefined=") => {
+                let (_, sym) = arg.split_once('=').unwrap_or((arg, ""));
+                if sym.is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.undefined_symbols.push(sym.to_string());
+            }
+            _ if arg.starts_with("-u") && arg.len() > 2 => {
+                config.undefined_symbols.push(arg[2..].to_string());
             }
             _ if arg.starts_with("-Map=") || arg.starts_with("--Map=") => {
                 let (_, path) = arg.split_once('=').unwrap_or((arg, ""));
