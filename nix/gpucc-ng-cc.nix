@@ -22,11 +22,32 @@ let
   baseGccPkg = targetCCWrapper.cc;
   baseGccLib = baseGccPkg.lib or baseGccPkg;
 
-  ptxasPath =
+  cudaNvccBin =
     if enableCudaTools && cudaPackages != null && (cudaPackages ? cuda_nvcc) then
-      "${cudaPackages.cuda_nvcc}/bin/ptxas"
+      lib.getBin cudaPackages.cuda_nvcc
     else
-      "";
+      null;
+
+  ptxasPath = if cudaNvccBin != null then "${cudaNvccBin}/bin/ptxas" else "";
+
+  cudaSystemIncludeDirs = lib.optionals (enableCudaTools && cudaPackages != null) (
+    lib.optional (cudaPackages ? cuda_nvcc) "${lib.getInclude cudaPackages.cuda_nvcc}/include"
+    ++ lib.optional (cudaPackages ? cuda_crt) "${lib.getInclude cudaPackages.cuda_crt}/include"
+    ++ lib.optional (cudaPackages ? cuda_cudart) "${lib.getInclude cudaPackages.cuda_cudart}/include"
+    ++ lib.optional (cudaPackages ? cccl) "${lib.getInclude cudaPackages.cccl}/include"
+    ++ lib.optional (
+      !(cudaPackages ? cccl) && (cudaPackages ? cuda_cccl)
+    ) "${lib.getInclude cudaPackages.cuda_cccl}/include"
+  );
+
+  cudaSystemLibDirs =
+    lib.optionals (enableCudaTools && cudaPackages != null && (cudaPackages ? cuda_cudart))
+      (
+        [ "${lib.getLib cudaPackages.cuda_cudart}/lib" ]
+        ++ lib.optional (builtins.elem "stubs" (
+          cudaPackages.cuda_cudart.outputs or [ ]
+        )) "${lib.getOutput "stubs" cudaPackages.cuda_cudart}/lib/stubs"
+      );
 
   unwrapped = stdenv.mkDerivation {
     pname = "gpucc-ng-cc-unwrapped";
@@ -42,96 +63,116 @@ let
     ];
 
     installPhase = ''
-      runHook preInstall
-      mkdir -p "$out/bin"
+            runHook preInstall
+            mkdir -p "$out/bin"
 
-      _gcc_crt_dir="$(dirname "$(find "${baseGccPkg}/lib/gcc" -name crtbegin.o | head -n1)")"
-      _dyn_linker="$(tr -d '\n' < "${targetCCWrapper}/nix-support/dynamic-linker")"
+            _gcc_crt_dir="$(dirname "$(find "${baseGccPkg}/lib/gcc" -name crtbegin.o | head -n1)")"
+            _dyn_linker="$(tr -d '\n' < "${targetCCWrapper}/nix-support/dynamic-linker")"
 
-      _c_sys_inc="$_gcc_crt_dir/include"
-      if [ -d "$_gcc_crt_dir/include-fixed" ]; then
-        _c_sys_inc="$_c_sys_inc:$_gcc_crt_dir/include-fixed"
-      fi
-      _c_sys_inc="$_c_sys_inc:${targetLibcDev}/include"
+            _c_sys_inc="$_gcc_crt_dir/include"
+            if [ -d "$_gcc_crt_dir/include-fixed" ]; then
+              _c_sys_inc="$_c_sys_inc:$_gcc_crt_dir/include-fixed"
+            fi
+            _c_sys_inc="$_c_sys_inc:${targetLibcDev}/include"
+            for _cuda_inc in ${lib.escapeShellArgs cudaSystemIncludeDirs}; do
+              if [ -d "$_cuda_inc" ]; then
+                _c_sys_inc="$_c_sys_inc:$_cuda_inc"
+              fi
+            done
 
-      _cxx_sys_inc=""
-      if [ -d "${baseGccPkg}/include/c++" ]; then
-        _cxx_ver_dir="$(find "${baseGccPkg}/include/c++" -mindepth 1 -maxdepth 1 -type d | head -n1)"
-        if [ -n "$_cxx_ver_dir" ]; then
-          _cxx_sys_inc="$_cxx_ver_dir"
-          _cxx_cfg="$(find "$_cxx_ver_dir" -maxdepth 3 -name 'c++config.h' | head -n1)"
-          if [ -n "$_cxx_cfg" ]; then
-            _cxx_triple_dir="$(dirname "$(dirname "$_cxx_cfg")")"
-            _cxx_sys_inc="$_cxx_sys_inc:$_cxx_triple_dir"
-          fi
-          if [ -d "$_cxx_ver_dir/backward" ]; then
-            _cxx_sys_inc="$_cxx_sys_inc:$_cxx_ver_dir/backward"
-          fi
-        fi
-      fi
+            _cxx_sys_inc=""
+            if [ -d "${baseGccPkg}/include/c++" ]; then
+              _cxx_ver_dir="$(find "${baseGccPkg}/include/c++" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+              if [ -n "$_cxx_ver_dir" ]; then
+                _cxx_sys_inc="$_cxx_ver_dir"
+                _cxx_cfg="$(find "$_cxx_ver_dir" -maxdepth 3 -name 'c++config.h' | head -n1)"
+                if [ -n "$_cxx_cfg" ]; then
+                  _cxx_triple_dir="$(dirname "$(dirname "$_cxx_cfg")")"
+                  _cxx_sys_inc="$_cxx_sys_inc:$_cxx_triple_dir"
+                fi
+                if [ -d "$_cxx_ver_dir/backward" ]; then
+                  _cxx_sys_inc="$_cxx_sys_inc:$_cxx_ver_dir/backward"
+                fi
+              fi
+            fi
 
-      _crt_dirs="${targetLibc}/lib:$_gcc_crt_dir"
-      _lib_dirs="$_gcc_crt_dir:${baseGccLib}/lib:${targetLibc}/lib"
+            _crt_dirs="${targetLibc}/lib:$_gcc_crt_dir"
+            _lib_dirs="$_gcc_crt_dir:${baseGccLib}/lib:${targetLibc}/lib"
+            for _cuda_lib in ${lib.escapeShellArgs cudaSystemLibDirs}; do
+              if [ -d "$_cuda_lib" ]; then
+                _lib_dirs="$_lib_dirs:$_cuda_lib"
+              fi
+            done
 
-      _write_driver_launcher() {
-        local _name="$1"
-        local _persona="$2"
-        local _extra_flag="$3"
-        cat > "$out/bin/$_name" <<EOF
-#!${runtimeShell}
-export GPUCC_DRIVER_PERSONA="\''${GPUCC_DRIVER_PERSONA:-$_persona}"
-export GPUCC_CRT_DIR="\''${GPUCC_CRT_DIR:-$_crt_dirs}"
-export GPUCC_LIB_DIRS="\''${GPUCC_LIB_DIRS:-$_lib_dirs}"
-export GPUCC_DYNAMIC_LINKER="\''${GPUCC_DYNAMIC_LINKER:-$_dyn_linker}"
-export GPUCC_SYSTEM_INCLUDES="\''${GPUCC_SYSTEM_INCLUDES:-$_c_sys_inc}"
-export GPUCC_CXX_SYSTEM_INCLUDES="\''${GPUCC_CXX_SYSTEM_INCLUDES:-$_cxx_sys_inc}"
-export GPUCC_BINTOOLS_DIR="\''${GPUCC_BINTOOLS_DIR:-$out/bin:${targetBintools.bintools}/bin}"
-${lib.optionalString (ptxasPath != "") ''export PTXAS="\''${PTXAS:-${ptxasPath}}"''}
-exec -a "$_name" "${gpucc-proto}/bin/gpucc-ng" $_extra_flag "\$@"
-EOF
-        chmod 0755 "$out/bin/$_name"
-      }
+            _write_driver_launcher() {
+              local _name="$1"
+              local _persona="$2"
+              local _extra_flag="$3"
+              cat > "$out/bin/$_name" <<EOF
+      #!${runtimeShell}
+      export GPUCC_DRIVER_PERSONA="\''${GPUCC_DRIVER_PERSONA:-$_persona}"
+      export GPUCC_CRT_DIR="\''${GPUCC_CRT_DIR:-$_crt_dirs}"
+      export GPUCC_LIB_DIRS="\''${GPUCC_LIB_DIRS:-$_lib_dirs}"
+      export GPUCC_DYNAMIC_LINKER="\''${GPUCC_DYNAMIC_LINKER:-$_dyn_linker}"
+      export GPUCC_SYSTEM_INCLUDES="\''${GPUCC_SYSTEM_INCLUDES:-$_c_sys_inc}"
+      export GPUCC_CXX_SYSTEM_INCLUDES="\''${GPUCC_CXX_SYSTEM_INCLUDES:-$_cxx_sys_inc}"
+      export GPUCC_BINTOOLS_DIR="\''${GPUCC_BINTOOLS_DIR:-$out/bin:${targetBintools.bintools}/bin}"
+      ${lib.optionalString (ptxasPath != "") ''export PTXAS="\''${PTXAS:-${ptxasPath}}"''}
+      exec -a "$_name" "${gpucc-proto}/bin/gpucc-ng" $_extra_flag "\$@"
+      EOF
+              chmod 0755 "$out/bin/$_name"
+            }
 
-      for _c_entry in gpucc-ng-cc cc gcc; do
-        _write_driver_launcher "$_c_entry" "gcc" ""
+            for _c_entry in gpucc-ng-cc cc gcc; do
+              _write_driver_launcher "$_c_entry" "gcc" ""
+            done
+            _write_driver_launcher "clang" "clang" ""
+            _write_driver_launcher "gpucc-ng" "gpucc-ng" ""
+
+            for _cxx_entry in gpucc-ng-c++ c++ g++; do
+              _write_driver_launcher "$_cxx_entry" "g++" ""
+            done
+            _write_driver_launcher "clang++" "clang++" ""
+
+            for _nvcc_entry in nvcc gpucc-nvcc; do
+              _write_driver_launcher "$_nvcc_entry" "nvcc" ""
+            done
+
+            # Expose ONLY external PTX->SASS / device-link / fatbin binary assemblers when `enableCudaTools`
+            # is active — NEVER NVIDIA's proprietary `nvcc`, `.nvcc-wrapped`, `cudafe++`, or `cicc`!
+            ${lib.optionalString (cudaNvccBin != null) ''
+              for _cuda_asm in ptxas nvlink fatbinary bin2c; do
+                if [ -e "${cudaNvccBin}/bin/$_cuda_asm" ]; then
+                  ln -s "${cudaNvccBin}/bin/$_cuda_asm" "$out/bin/$_cuda_asm"
+                fi
+              done
+            ''}
+
+            # Standalone C preprocessor entrypoint (`$CPP`) backed directly by `gpucc-ng -E` (`gpucc-preproc`).
+            _write_driver_launcher "cpp" "gcc" "-E"
+
+            # Native clean-room assembler (`gpucc-as`) and parallel ELF64 linker (`gpucc-ld`).
+            ln -s "${gpucc-proto}/bin/gpucc-as" "$out/bin/gpucc-as"
+            ln -s "${gpucc-proto}/bin/gpucc-as" "$out/bin/as"
+            ln -s "${gpucc-proto}/bin/gpucc-ld" "$out/bin/gpucc-ld"
+            cat > "$out/bin/ld" <<EOF
+      #!${runtimeShell}
+      for _a in "\$@"; do
+        case "\$_a" in
+          -v | --version)
+            echo "GNU ld (gpucc-ld ${gpucc-proto.version}) 2.42"
+            exit 0
+            ;;
+        esac
       done
-      _write_driver_launcher "clang" "clang" ""
-      _write_driver_launcher "gpucc-ng" "gpucc-ng" ""
+      exec "${gpucc-proto}/bin/gpucc-ld" "\$@"
+      EOF
+            chmod 0755 "$out/bin/ld"
 
-      for _cxx_entry in gpucc-ng-c++ c++ g++; do
-        _write_driver_launcher "$_cxx_entry" "g++" ""
-      done
-      _write_driver_launcher "clang++" "clang++" ""
-
-      for _nvcc_entry in nvcc gpucc-nvcc; do
-        _write_driver_launcher "$_nvcc_entry" "nvcc" ""
-      done
-
-      # Standalone C preprocessor entrypoint (`$CPP`) backed directly by `gpucc-ng -E` (`gpucc-preproc`).
-      _write_driver_launcher "cpp" "gcc" "-E"
-
-      # Native clean-room assembler (`gpucc-as`) and parallel ELF64 linker (`gpucc-ld`).
-      ln -s "${gpucc-proto}/bin/gpucc-as" "$out/bin/gpucc-as"
-      ln -s "${gpucc-proto}/bin/gpucc-as" "$out/bin/as"
-      ln -s "${gpucc-proto}/bin/gpucc-ld" "$out/bin/gpucc-ld"
-      cat > "$out/bin/ld" <<EOF
-#!${runtimeShell}
-for _a in "\$@"; do
-  case "\$_a" in
-    -v | --version)
-      echo "GNU ld (gpucc-ld ${gpucc-proto.version}) 2.42"
-      exit 0
-      ;;
-  esac
-done
-exec "${gpucc-proto}/bin/gpucc-ld" "\$@"
-EOF
-      chmod 0755 "$out/bin/ld"
-
-      # Cycle-safe NUL-delimited `@response` expander invoked by Nixpkgs `cc-wrapper`
-      # (symlink directly to the ELF binary `.gpucc-ng-unwrapped` so Linux preserves `argv[0]`).
-      ln -s "${gpucc-proto}/bin/.gpucc-ng-unwrapped" "$out/bin/expand-response-params"
-      runHook postInstall
+            # Cycle-safe NUL-delimited `@response` expander invoked by Nixpkgs `cc-wrapper`
+            # (symlink directly to the ELF binary `.gpucc-ng-unwrapped` so Linux preserves `argv[0]`).
+            ln -s "${gpucc-proto}/bin/.gpucc-ng-unwrapped" "$out/bin/expand-response-params"
+            runHook postInstall
     '';
 
     passthru = {
@@ -199,10 +240,15 @@ EOF
         ln -sf g++ "$out/bin/gpucc-ng-c++"
       fi
       for _tool in gpucc-ng nvcc gpucc-nvcc gpucc-as gpucc-ld as ld; do
-        if [ ! -e "$out/bin/$_tool" ]; then
-          ln -sf "${unwrapped}/bin/$_tool" "$out/bin/$_tool"
-        fi
+        ln -sf "${unwrapped}/bin/$_tool" "$out/bin/$_tool"
       done
+      ${lib.optionalString (cudaNvccBin != null) ''
+        for _cuda_asm in ptxas nvlink fatbinary bin2c; do
+          if [ -e "${unwrapped}/bin/$_cuda_asm" ] && [ ! -e "$out/bin/$_cuda_asm" ]; then
+            ln -sf "${unwrapped}/bin/$_cuda_asm" "$out/bin/$_cuda_asm"
+          fi
+        done
+      ''}
     '';
     nixSupport = {
       cc-cflags = [ ];

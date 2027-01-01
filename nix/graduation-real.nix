@@ -25,7 +25,10 @@ let
   hasCuda = hasLinuxRdma && pkgs ? cudaPackages;
   hasCudaUcc = hasCuda && (lib.functionArgs pkgs.ucc.override) ? enableCuda;
 
-  cudaPackages = pkgs.cudaPackages_13_4 or pkgs.cudaPackages;
+  # Align with `gpucc-ng`'s `NVCC_PERSONA_VERSION` (`13.5.37`, `__CUDACC_VER_MAJOR__=13`,
+  # `__CUDACC_VER_MINOR__=5`) so CCCL's `_CCCL_CUDACC_EQUAL(CUDART_VERSION / 1000, ...)`
+  # toolkit compatibility check passes on every CUDA 13.5 translation unit.
+  cudaPackages = pkgs.cudaPackages_13_5 or pkgs.cudaPackages;
 
   hasCudaCutlass = hasCuda && cudaPackages ? cutlass;
   hasCudaNccl = hasCuda && cudaPackages ? nccl;
@@ -67,6 +70,57 @@ let
     else
       baseCudaStdenv;
 
+  cudaToolkitIncludeDirs = lib.optionals hasCuda (
+    lib.optional (cudaPackages ? cuda_nvcc) "${lib.getInclude cudaPackages.cuda_nvcc}/include"
+    ++ lib.optional (cudaPackages ? cuda_crt) "${lib.getInclude cudaPackages.cuda_crt}/include"
+    ++ lib.optional (cudaPackages ? cuda_cudart) "${lib.getInclude cudaPackages.cuda_cudart}/include"
+  );
+
+  # Clean-room CUDA toolkit package for direct `gpuccNgStdenv` graduation builds (`nativeCudaTools = true`):
+  # - `bin/nvcc` is `${ccCuda}/bin/nvcc` (`gpucc-ng` `nvcc` persona — NEVER NVIDIA's `cuda_nvcc/bin/nvcc`!).
+  # - `cudafe++`, `cicc`, and `.nvcc-wrapped` are omitted completely so no build can ever invoke
+  #   NVIDIA's proprietary CUDA C++ frontend or LLVM `cicc` middle-end!
+  # - Only external binary PTX->SASS / device-link / fatbin assemblers (`ptxas`, `nvlink`,
+  #   `fatbinary`, `bin2c`), toolkit headers, `nvvm/libdevice` bitcode data, and a `setupCudaHook`
+  #   bound to `effectiveCudaBackendStdenv` (`ccCuda`) are provided.
+  mkNativeCudaNvcc =
+    effectiveCudaBackendStdenv:
+    let
+      realNvccBin = lib.getBin cudaPackages.cuda_nvcc;
+      nativeSetupCudaHook =
+        if cudaPackages ? setupCudaHook then
+          cudaPackages.setupCudaHook.override { backendStdenv = effectiveCudaBackendStdenv; }
+        else
+          null;
+    in
+    pkgs.runCommand "gpucc-ng-cuda-nvcc-${proto.version}" { } ''
+      mkdir -p "$out/bin" "$out/include" "$out/nix-support"
+      ln -s "${ccCuda}/bin/nvcc" "$out/bin/nvcc"
+      for tool in ptxas nvlink fatbinary bin2c; do
+        if [ -e "${realNvccBin}/bin/$tool" ]; then
+          ln -s "${realNvccBin}/bin/$tool" "$out/bin/$tool"
+        fi
+      done
+      for inc_dir in ${lib.escapeShellArgs cudaToolkitIncludeDirs}; do
+        if [ -d "$inc_dir" ]; then
+          for entry in "$inc_dir"/*; do
+            ename="$(basename "$entry")"
+            if [ ! -e "$out/include/$ename" ]; then
+              ln -s "$entry" "$out/include/$ename"
+            fi
+          done
+        fi
+      done
+      if [ -e "${realNvccBin}/nvvm/libdevice" ]; then
+        mkdir -p "$out/nvvm"
+        ln -s "${realNvccBin}/nvvm/libdevice" "$out/nvvm/libdevice"
+      fi
+      echo "cuda_nvcc-out" > "$out/nix-support/include-in-cudatoolkit-root"
+      ${lib.optionalString (nativeSetupCudaHook != null) ''
+        echo "${nativeSetupCudaHook}" > "$out/nix-support/propagated-build-inputs"
+      ''}
+    '';
+
   cutlassRepresentativeKernels = lib.concatStringsSep "," [
     "cutlass_simt_sgemm_128x128_8x2_nn_align1"
     "cutlass_tensorop_s16816gemm_f16_256x128_32x3_nn_align8"
@@ -104,6 +158,21 @@ let
     }:
     let
       effectiveCudaBackendStdenv = mkCudaBackendStdenv cudaTargetStdenv;
+      nativeCudaNvcc =
+        if nativeCudaTools && hasCuda then mkNativeCudaNvcc effectiveCudaBackendStdenv else null;
+      effectiveCudaPackages =
+        cudaPackages
+        // {
+          backendStdenv = effectiveCudaBackendStdenv;
+        }
+        // lib.optionalAttrs (nativeCudaNvcc != null) {
+          cuda_nvcc = nativeCudaNvcc;
+        }
+        // lib.optionalAttrs (nativeCudaTools && hasCuda && cudaPackages ? setupCudaHook) {
+          setupCudaHook = cudaPackages.setupCudaHook.override {
+            backendStdenv = effectiveCudaBackendStdenv;
+          };
+        };
     in
     {
       zlib = pkgs.zlib.override { stdenv = targetStdenv; };
@@ -189,9 +258,7 @@ let
       ucc-cuda =
         (pkgs.ucc.override {
           stdenv = effectiveCudaBackendStdenv;
-          cudaPackages = cudaPackages // {
-            backendStdenv = effectiveCudaBackendStdenv;
-          };
+          cudaPackages = effectiveCudaPackages;
           enableCuda = true;
           enableNccl = false;
         }).overrideAttrs
@@ -199,6 +266,9 @@ let
             old:
             lib.optionalAttrs nativeCudaTools {
               dontSetupCUDAToolkitCompilers = true;
+              env = (old.env or { }) // {
+                NVCC = "${ccCuda}/bin/nvcc";
+              };
               makeFlags = (old.makeFlags or [ ]) ++ [ "NVCC=${ccCuda}/bin/nvcc" ];
             }
           );
@@ -209,10 +279,15 @@ let
       # here we enable `CUTLASS_ENABLE_TOOLS`, `CUTLASS_ENABLE_LIBRARY`, and `CUTLASS_ENABLE_PROFILER`
       # across representative CUTLASS 2.x SIMT/TensorOp and CUTLASS 3.x CuTe Hopper TMA/WGMMA kernels.
       cutlass =
-        (cudaPackages.cutlass.override {
-          backendStdenv = effectiveCudaBackendStdenv;
-          pythonSupport = false;
-        }).overrideAttrs
+        (cudaPackages.cutlass.override (
+          {
+            backendStdenv = effectiveCudaBackendStdenv;
+            pythonSupport = false;
+          }
+          // lib.optionalAttrs (nativeCudaNvcc != null) {
+            cuda_nvcc = nativeCudaNvcc;
+          }
+        )).overrideAttrs
           (
             old:
             {
@@ -233,6 +308,7 @@ let
                 ]
                 ++ lib.optionals nativeCudaTools [
                   (lib.cmakeFeature "CMAKE_CUDA_COMPILER" "${ccCuda}/bin/nvcc")
+                  (lib.cmakeFeature "CUDAToolkit_NVCC_EXECUTABLE" "${ccCuda}/bin/nvcc")
                   (lib.cmakeFeature "CMAKE_CUDA_HOST_COMPILER" "${ccCuda}/bin/g++")
                   (lib.cmakeFeature "CUDA_HOST_COMPILER" "${ccCuda}/bin/g++")
                 ];
@@ -245,10 +321,15 @@ let
     // lib.optionalAttrs hasCudaNccl {
       # Rung 3b NVIDIA NCCL 2.x (C++17 host runtime + multi-TU `-dc`/`-dw` relocatable CUDA collectives).
       nccl =
-        (cudaPackages.nccl.override {
-          backendStdenv = effectiveCudaBackendStdenv;
-          withGdrcopy = false;
-        }).overrideAttrs
+        (cudaPackages.nccl.override (
+          {
+            backendStdenv = effectiveCudaBackendStdenv;
+            withGdrcopy = false;
+          }
+          // lib.optionalAttrs (nativeCudaNvcc != null) {
+            cuda_nvcc = nativeCudaNvcc;
+          }
+        )).overrideAttrs
           (
             old:
             {
@@ -263,6 +344,9 @@ let
             }
             // lib.optionalAttrs nativeCudaTools {
               dontSetupCUDAToolkitCompilers = true;
+              disallowedRequisites =
+                (old.disallowedRequisites or [ ])
+                ++ lib.optional (cudaPackages ? cuda_nvcc) (lib.getBin cudaPackages.cuda_nvcc);
             }
           );
     }
@@ -272,9 +356,7 @@ let
       opencv4-cuda =
         (pkgs.opencv4.override {
           stdenv = effectiveCudaBackendStdenv;
-          cudaPackages = cudaPackages // {
-            backendStdenv = effectiveCudaBackendStdenv;
-          };
+          cudaPackages = effectiveCudaPackages;
           enableContrib = true;
           enableCuda = true;
           enableCublas = false;
@@ -310,6 +392,9 @@ let
           (
             old:
             {
+              preConfigure = ''
+                cmakeFlagsArray+=("-DOPENCV_EXTRA_MODULES_PATH=$NIX_BUILD_TOP/${old.src.name}/opencv_contrib")
+              '';
               buildInputs = [
                 pkgs.zlib
                 cudaPackages.cuda_cudart
@@ -333,7 +418,8 @@ let
                   (lib.cmakeFeature "CUDA_ARCH_BIN" "80;90")
                   (lib.cmakeFeature "CUDA_ARCH_PTX" "90")
                 ]
-                ++ lib.optionals nativeCudaTools [
+                ++ lib.optionals (nativeCudaTools && nativeCudaNvcc != null) [
+                  (lib.cmakeFeature "CUDA_TOOLKIT_ROOT_DIR" "${nativeCudaNvcc}")
                   (lib.cmakeFeature "CMAKE_CUDA_COMPILER" "${ccCuda}/bin/nvcc")
                   (lib.cmakeFeature "CUDA_NVCC_EXECUTABLE" "${ccCuda}/bin/nvcc")
                   (lib.cmakeFeature "CMAKE_CUDA_HOST_COMPILER" "${ccCuda}/bin/g++")
@@ -354,6 +440,9 @@ let
 
   shadowDriverScript = pkgs.writeText "gpucc-graduation-shadow-driver.sh" ''
     real="$GPUCC_SHADOW_REAL"
+    if [ "''${GPUCC_SHADOW_ACTIVE:-0}" = "1" ]; then
+      exec "$real" "$@"
+    fi
     log="''${GPUCC_SHADOW_LOG:-''${NIX_BUILD_TOP:-/tmp}/gpucc-shadow.tsv}"
     cu="$GPUCC_SHADOW_COREUTILS/bin"
 
@@ -383,13 +472,20 @@ let
         -V | --version | -h | --help | -dryrun | --dryrun | __cmake_determine_cuda) shadow=0 ;;
         -dlink | --device-link | -lib | --lib | -ptx | --ptx | -cubin | --cubin | -fatbin | --fatbin | -run | --run) shadow=0 ;;
         --generate-dependencies | --generate-nonsystem-dependencies) shadow=0 ;;
-        -fpreprocessed | *.cudafe1.* | */link.stub | -DFATBINFILE=* | *.fatbin.c)
+        */tmpxft_*.cudafe1.* | */bin/crt/link.stub | -D__CUDA_INCLUDE_COMPILER_INTERNAL_HEADERS__)
           if [ "$is_nvcc" -eq 0 ]; then shadow=0; fi
           sargs+=("$a")
           ;;
         -c | --compile) has_c=1 ;;
         -dc | --device-c | -dw | --device-w)
           has_c=1
+          sargs+=("$a")
+          ;;
+        -optf | --options-file | -ccbin | --compiler-bindir | -include | -imacros | -isystem | -iquote | -idirafter | --include-path | --system-include | -I | -D | -U | -B | -L | --define-macro | --undefine-macro | -isysroot | --param | -Xcompiler | --compiler-options | -Xptxas | --ptxas-options | -Xfatbin | --fatbin-options | -Xlinker | --linker-options | -Xcudafe | -Xcicc | -Xnvlink | --keep-dir | -keep-dir | -arch | --gpu-architecture | -code | --gpu-code | -gencode | --generate-code | --threads | -t | --split-compile | -split-compile | -rdc | --relocatable-device-code | --diag-suppress | -diag-suppress)
+          i=$((i + 1))
+          sargs+=("$a" "''${!i}")
+          ;;
+        -optf=* | --options-file=* | -objtemp)
           sargs+=("$a")
           ;;
         -o | --output-file)
@@ -399,13 +495,12 @@ let
         --output-file=*)
           real_out="''${a#*=}"
           ;;
-        -MF | -MT | -MQ | --dependency-output) i=$((i + 1)) ;;
-        --dependency-output=*) ;;
-        -MD | -MMD | -MP | --generate-dependencies-with-compile | --generate-nonsystem-dependencies-with-compile) ;;
-        -optf | --options-file | -ccbin | --compiler-bindir | -include | -imacros | -isystem | -iquote | -idirafter | --include-path | --system-include | -Xcompiler | --compiler-options | -Xptxas | --ptxas-options | -Xfatbin | --fatbin-options | -Xlinker | --linker-options | -Xcudafe | -Xcicc | -Xnvlink | --keep-dir | -keep-dir | -arch | --gpu-architecture | -code | --gpu-code | -gencode | --generate-code)
-          i=$((i + 1))
-          sargs+=("$a" "''${!i}")
+        -o?*)
+          real_out="''${a#-o}"
           ;;
+        -MF | -MT | -MQ | --dependency-output) i=$((i + 1)) ;;
+        --dependency-output=* | -MF* | -MT* | -MQ*) ;;
+        -MD | -MMD | -MP | --generate-dependencies-with-compile | --generate-nonsystem-dependencies-with-compile) ;;
         -x)
           i=$((i + 1))
           sargs+=("$a" "''${!i}")
@@ -443,7 +538,7 @@ let
     done
 
     if [ "$shadow" -eq 0 ] || [ "''${#sources[@]}" -ne 1 ]; then
-      exec "$real" "$@"
+      GPUCC_SHADOW_ACTIVE=1 exec "$real" "$@"
     fi
 
     src="''${sources[0]}"
@@ -452,13 +547,13 @@ let
       > /dev/null 2> "$tmp/err"
     shadow_rc=$?
 
-    "$real" "$@" 2> "$tmp/real.err"
+    GPUCC_SHADOW_ACTIVE=1 "$real" "$@" 2> "$tmp/real.err"
     real_rc=$?
     "$cu/cat" "$tmp/real.err" >&2
 
     kind="tu"
     case "$PWD/$src" in
-      *conftest* | *CMakeScratch* | *CompilerId* | *ztest* | *TryCompile* | *CheckFunctionExists* | *CheckIncludeFile* | *cmake/checks/* | *empty.cu) kind="probe" ;;
+      *conftest* | *CMakeScratch* | *CMakeTmp* | *CompilerId* | *ztest* | *TryCompile* | *CheckFunctionExists* | *CheckIncludeFile* | *cmake/checks/* | *empty.cu) kind="probe" ;;
     esac
 
     detail=""
@@ -494,7 +589,7 @@ let
         verdict="uncompared"
       elif [ "$shadow_rc" -eq 0 ]; then
         verdict="accepts-invalid"
-        detail="stock compiler: $("$GPUCC_SHADOW_SED" -n -e '/error/{' -e 's/^[^ ]*: \(fatal \)\?error: //' \
+        detail="stock compiler: $("$GPUCC_SHADOW_SED" -n -e '/\(error\|fatal\)/{' -e 's/^[^ ]*: \(fatal \)\?error: //' -e 's/^nvcc fatal[[:space:]]*: //' \
           -e 's|/nix/store/[a-z0-9]\{32\}-|/nix/store/…-|g' -e 'p;q' -e '}' "$tmp/real.err" | "$cu/cut" -c1-200)"
       else
         verdict="agree-fail"
@@ -627,6 +722,15 @@ let
       }
       report_kind("tu", "package translation units")
       report_kind("probe", "configure / CMake probes")
+      any_inv = 0
+      for (i = 1; i <= npkgs; i++) if (ninvalid[pkgs[i]]) any_inv = 1
+      if (any_inv) {
+        printf "\n== compiles gpucc-ng accepts although the stock compiler rejects them ==\n"
+        for (i = 1; i <= npkgs; i++) {
+          p = pkgs[i]
+          if (ninvalid[p]) printf "%-14s %d%s\n", p, ninvalid[p], invalid[p]
+        }
+      }
     }
   '';
 
@@ -637,48 +741,58 @@ let
     }:
     let
       shadowGpucc = if withCuda then ccCuda else cc;
-      realNvccPkg = if withCuda && cudaPackages ? cuda_nvcc then lib.getBin cudaPackages.cuda_nvcc else null;
+      realNvccPkg =
+        if withCuda && cudaPackages ? cuda_nvcc then lib.getBin cudaPackages.cuda_nvcc else null;
     in
     pkgs.runCommand "gpucc-ng-shadow-cc-${proto.version}" { } ''
-      mkdir -p "$out/bin"
-      for name in gcc cc g++ c++; do
-        cat > "$out/bin/$name" <<EOF
-#!${pkgs.runtimeShell}
-export GPUCC_SHADOW_NAME=$name
-export GPUCC_SHADOW_REAL=${realCC}/bin/$name
-export GPUCC_SHADOW_CC=${shadowGpucc}/bin/$name
-export GPUCC_SHADOW_NM=${realCC.bintools}/bin/nm
-export GPUCC_SHADOW_COREUTILS=${pkgs.coreutils}
-export GPUCC_SHADOW_SED=${pkgs.gnused}/bin/sed
-source ${shadowDriverScript}
-EOF
-        chmod 0755 "$out/bin/$name"
-      done
-      ${lib.optionalString (realNvccPkg != null) ''
-        for sub in include nvvm; do
-          if [ -e "${realNvccPkg}/$sub" ]; then
-            ln -s "${realNvccPkg}/$sub" "$out/$sub"
-          fi
-        done
-        for tool in "${realNvccPkg}"/bin/*; do
-          tname="$(basename "$tool")"
-          case "$tname" in
-            nvcc | .nvcc-wrapped) ;;
-            *) ln -s "$tool" "$out/bin/$tname" ;;
-          esac
-        done
-        cat > "$out/bin/nvcc" <<EOF
-#!${pkgs.runtimeShell}
-export GPUCC_SHADOW_NAME=nvcc
-export GPUCC_SHADOW_REAL=${realNvccPkg}/bin/nvcc
-export GPUCC_SHADOW_CC=${ccCuda}/bin/nvcc
-export GPUCC_SHADOW_NM=${realCC.bintools}/bin/nm
-export GPUCC_SHADOW_COREUTILS=${pkgs.coreutils}
-export GPUCC_SHADOW_SED=${pkgs.gnused}/bin/sed
-source ${shadowDriverScript}
-EOF
-        chmod 0755 "$out/bin/nvcc"
-      ''}
+            mkdir -p "$out/bin"
+            for name in gcc cc g++ c++; do
+              cat > "$out/bin/$name" <<EOF
+      #!${pkgs.runtimeShell}
+      export GPUCC_SHADOW_NAME=$name
+      export GPUCC_SHADOW_REAL=${realCC}/bin/$name
+      export GPUCC_SHADOW_CC=${shadowGpucc}/bin/$name
+      export GPUCC_SHADOW_NM=${realCC.bintools}/bin/nm
+      export GPUCC_SHADOW_COREUTILS=${pkgs.coreutils}
+      export GPUCC_SHADOW_SED=${pkgs.gnused}/bin/sed
+      source ${shadowDriverScript}
+      EOF
+              chmod 0755 "$out/bin/$name"
+            done
+            ${lib.optionalString (realNvccPkg != null) ''
+                      mkdir -p "$out/include"
+                      for inc_dir in ${lib.escapeShellArgs cudaToolkitIncludeDirs}; do
+                        if [ -d "$inc_dir" ]; then
+                          for entry in "$inc_dir"/*; do
+                            ename="$(basename "$entry")"
+                            if [ ! -e "$out/include/$ename" ]; then
+                              ln -s "$entry" "$out/include/$ename"
+                            fi
+                          done
+                        fi
+                      done
+                      if [ -e "${realNvccPkg}/nvvm" ]; then
+                        ln -s "${realNvccPkg}/nvvm" "$out/nvvm"
+                      fi
+                      for tool in "${realNvccPkg}"/bin/*; do
+                        tname="$(basename "$tool")"
+                        case "$tname" in
+                          nvcc | .nvcc-wrapped) ;;
+                          *) ln -s "$tool" "$out/bin/$tname" ;;
+                        esac
+                      done
+                      cat > "$out/bin/nvcc" <<EOF
+              #!${pkgs.runtimeShell}
+              export GPUCC_SHADOW_NAME=nvcc
+              export GPUCC_SHADOW_REAL=${realNvccPkg}/bin/nvcc
+              export GPUCC_SHADOW_CC=${ccCuda}/bin/nvcc
+              export GPUCC_SHADOW_NM=${realCC.bintools}/bin/nm
+              export GPUCC_SHADOW_COREUTILS=${pkgs.coreutils}
+              export GPUCC_SHADOW_SED=${pkgs.gnused}/bin/sed
+              source ${shadowDriverScript}
+              EOF
+                      chmod 0755 "$out/bin/nvcc"
+            ''}
     '';
 
   shadowCC = mkShadowCC {
@@ -709,70 +823,79 @@ EOF
       "nccl"
     ];
 
-  census = lib.mapAttrs (
-    name: drv:
-    let
-      withCuda = hasCuda && isCudaTargetName name;
-      drvShadowCC = mkShadowCC {
-        realCC = drv.stdenv.cc;
-        inherit withCuda;
-      };
-    in
-    drv.overrideAttrs (
-      old:
-      {
-        postUnpack = (old.postUnpack or "") + ''
-          export PATH="${drvShadowCC}/bin:$PATH"
-          ${lib.optionalString withCuda ''export CUDACXX="${drvShadowCC}/bin/nvcc"''}
-          export GPUCC_SHADOW_LOG="$NIX_BUILD_TOP/gpucc-shadow.tsv"
-          : > "$GPUCC_SHADOW_LOG"
-        '';
-        postPhases = (old.postPhases or [ ]) ++ [ "gpuccShadowCollectPhase" ];
-        gpuccShadowCollectPhase = ''
-          mkdir -p "$out/share/gpucc-shadow"
-          ${pkgs.gnused}/bin/sed 's|/nix/store/[a-z0-9]\{32\}-|/nix/store/…-|g' \
-            "$GPUCC_SHADOW_LOG" > "$out/share/gpucc-shadow/census.tsv"
-          cp "$out/share/gpucc-shadow/census.tsv" "$NIX_BUILD_TOP/${name}.tsv"
-          ${pkgs.gawk}/bin/gawk -f ${shadowSummaryAwk} "$NIX_BUILD_TOP/${name}.tsv" \
-            | tee "$out/share/gpucc-shadow/summary.txt"
-        '';
-      }
-      // lib.optionalAttrs (withCuda && isMakeCudaTargetName name) {
-        makeFlags = (old.makeFlags or [ ]) ++ [ "NVCC=${drvShadowCC}/bin/nvcc" ];
-      }
-      // lib.optionalAttrs (withCuda && isCmakeCudaTargetName name) {
-        cmakeFlags = (old.cmakeFlags or [ ]) ++ [
-          (lib.cmakeFeature "CMAKE_CUDA_COMPILER" "${drvShadowCC}/bin/nvcc")
-          (lib.cmakeFeature "CUDA_NVCC_EXECUTABLE" "${drvShadowCC}/bin/nvcc")
-        ];
-      }
-    )
-  ) (
-    mkTargets {
-      targetStdenv = pkgs.stdenv;
-      cudaTargetStdenv = if hasCuda && cudaPackages ? backendStdenv then cudaPackages.backendStdenv else pkgs.stdenv;
-      nativeCudaTools = false;
-    }
-  );
+  census =
+    lib.mapAttrs
+      (
+        name: drv:
+        let
+          withCuda = hasCuda && isCudaTargetName name;
+          drvShadowCC = mkShadowCC {
+            realCC = drv.stdenv.cc;
+            inherit withCuda;
+          };
+        in
+        drv.overrideAttrs (
+          old:
+          {
+            postUnpack = (old.postUnpack or "") + ''
+              export PATH="${drvShadowCC}/bin:$PATH"
+              ${lib.optionalString withCuda ''export CUDACXX="${drvShadowCC}/bin/nvcc"''}
+              export GPUCC_SHADOW_LOG="$NIX_BUILD_TOP/gpucc-shadow.tsv"
+              : > "$GPUCC_SHADOW_LOG"
+            '';
+            postPhases = (old.postPhases or [ ]) ++ [ "gpuccShadowCollectPhase" ];
+            gpuccShadowCollectPhase = ''
+              mkdir -p "$out/share/gpucc-shadow"
+              ${pkgs.gnused}/bin/sed 's|/nix/store/[a-z0-9]\{32\}-|/nix/store/…-|g' \
+                "$GPUCC_SHADOW_LOG" > "$out/share/gpucc-shadow/census.tsv"
+              cp "$out/share/gpucc-shadow/census.tsv" "$NIX_BUILD_TOP/${name}.tsv"
+              ${pkgs.gawk}/bin/gawk -f ${shadowSummaryAwk} "$NIX_BUILD_TOP/${name}.tsv" \
+                | tee "$out/share/gpucc-shadow/summary.txt"
+            '';
+          }
+          // lib.optionalAttrs (withCuda && isMakeCudaTargetName name) {
+            env = (old.env or { }) // {
+              NVCC = "${drvShadowCC}/bin/nvcc";
+            };
+            makeFlags = (old.makeFlags or [ ]) ++ [ "NVCC=${drvShadowCC}/bin/nvcc" ];
+          }
+          // lib.optionalAttrs (withCuda && isCmakeCudaTargetName name) {
+            cmakeFlags =
+              (old.cmakeFlags or [ ])
+              ++ [
+                (lib.cmakeFeature "CMAKE_CUDA_COMPILER" "${drvShadowCC}/bin/nvcc")
+                (lib.cmakeFeature "CUDA_NVCC_EXECUTABLE" "${drvShadowCC}/bin/nvcc")
+              ]
+              ++ lib.optional (name == "opencv4-cuda") (
+                lib.cmakeFeature "CUDA_TOOLKIT_ROOT_DIR" "${drvShadowCC}"
+              );
+          }
+        )
+      )
+      (mkTargets {
+        targetStdenv = pkgs.stdenv;
+        cudaTargetStdenv =
+          if hasCuda && cudaPackages ? backendStdenv then cudaPackages.backendStdenv else pkgs.stdenv;
+        nativeCudaTools = false;
+      });
 
-  order =
-    [
-      "zlib"
-      "lz4"
-      "bzip2"
-      "xz"
-      "zstd"
-      "numactl"
-    ]
-    ++ lib.optionals hasLinuxRdma [
-      "ucx"
-      "ucc"
-    ]
-    ++ lib.optional hasCudaUcc "ucc-cuda"
-    ++ lib.optional hasCudaCutlass "cutlass"
-    ++ lib.optional hasCudaNccl "nccl"
-    ++ [ "opencv4" ]
-    ++ lib.optional hasCudaOpencv "opencv4-cuda";
+  order = [
+    "zlib"
+    "lz4"
+    "bzip2"
+    "xz"
+    "zstd"
+    "numactl"
+  ]
+  ++ lib.optionals hasLinuxRdma [
+    "ucx"
+    "ucc"
+  ]
+  ++ lib.optional hasCudaUcc "ucc-cuda"
+  ++ lib.optional hasCudaCutlass "cutlass"
+  ++ lib.optional hasCudaNccl "nccl"
+  ++ [ "opencv4" ]
+  ++ lib.optional hasCudaOpencv "opencv4-cuda";
 in
 assert lib.attrNames targets == lib.sort lib.lessThan order;
 targets
