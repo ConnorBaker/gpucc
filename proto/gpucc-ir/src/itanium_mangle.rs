@@ -142,7 +142,16 @@ pub enum OperatorKind {
     Call,         // cl (operator())
     Index,        // ix (operator[])
     Arrow,        // pt (operator->)
+    ArrowStar,    // pm (operator->*)
     Comma,        // cm (operator,)
+}
+
+/// Method / function-type reference qualifier (`&` / `&&` in Itanium ABI `<ref-qualifier>`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FnRefQual {
+    None,
+    LValue, // R (&)
+    RValue, // O (&&)
 }
 
 impl OperatorKind {
@@ -190,6 +199,7 @@ impl OperatorKind {
             Self::Call => "cl",
             Self::Index => "ix",
             Self::Arrow => "pt",
+            Self::ArrowStar => "pm",
             Self::Comma => "cm",
         }
     }
@@ -236,6 +246,7 @@ impl OperatorKind {
             "()" => Some(Self::Call),
             "[]" => Some(Self::Index),
             "->" => Some(Self::Arrow),
+            "->*" => Some(Self::ArrowStar),
             "," => Some(Self::Comma),
             _ => None,
         }
@@ -293,6 +304,8 @@ pub enum UnqualifiedName {
     Ctor(CtorVariant),
     Dtor(DtorVariant),
     Operator(OperatorKind),
+    /// User-defined conversion operator `operator T()` (`cv <type>`).
+    ConversionOp(Box<MangleType>),
 }
 
 impl UnqualifiedName {
@@ -309,6 +322,10 @@ impl UnqualifiedName {
             Self::Ctor(v) => out.push_str(v.mangle_code()),
             Self::Dtor(v) => out.push_str(v.mangle_code()),
             Self::Operator(op) => out.push_str(op.mangle_code()),
+            Self::ConversionOp(ty) => {
+                out.push_str("cv");
+                out.push_str(&mangle_type_str(ty));
+            }
         }
     }
 }
@@ -394,6 +411,26 @@ pub enum MangleType {
     LValueRef(Box<MangleType>),
     /// `O<type>` (`T&&`)
     RValueRef(Box<MangleType>),
+    /// `A<len>_<type>` or `A_<type>` (`T[N]` / `T[]`)
+    Array {
+        elem: Box<MangleType>,
+        len: Option<u32>,
+    },
+    /// `[V][K][Do]F<ret><params...>[z][R|O]E` (`R(Args...) [cv] [ref] [noexcept]`)
+    Function {
+        ret: Box<MangleType>,
+        params: Vec<MangleType>,
+        is_variadic: bool,
+        is_const: bool,
+        is_volatile: bool,
+        ref_qual: FnRefQual,
+        is_noexcept: bool,
+    },
+    /// `M<class><member>` (`T C::*` or `R (C::*)(Args...) [cv] [ref] [noexcept]`)
+    MemberPtr {
+        class_ty: Box<MangleType>,
+        member_ty: Box<MangleType>,
+    },
     /// `Dp<type>` (C++11/17 parameter pack expansion `Ts...`)
     PackExpansion(Box<MangleType>),
     /// `T_`, `T0_`, `T1_`, ... (0-based function template parameter reference in template signatures)
@@ -421,8 +458,10 @@ pub struct MangleFuncDecl {
     pub path: Vec<NameSegment>,
     pub is_const_method: bool,
     pub is_volatile_method: bool,
+    pub ref_qual: FnRefQual,
+    pub is_c_variadic: bool,
     /// Return type; encoded in Itanium ABI iff the function itself is a template instantiation
-    /// (`path.last().template_args.is_some()`) and is not a constructor or destructor.
+    /// (`path.last().template_args.is_some()`) and is not a constructor, destructor, or conversion op.
     pub ret_ty: Option<MangleType>,
     pub param_tys: Vec<MangleType>,
 }
@@ -708,6 +747,81 @@ impl Mangler {
                 self.emit_type(inner);
                 self.register_subst(key);
             }
+            MangleType::Array { elem, len } => {
+                self.out.push('A');
+                if let Some(n) = len {
+                    let _ = write!(self.out, "{n}");
+                }
+                self.out.push('_');
+                self.emit_type(elem);
+                self.register_subst(key);
+            }
+            MangleType::Function {
+                ret,
+                params,
+                is_variadic,
+                is_const,
+                is_volatile,
+                ref_qual,
+                is_noexcept,
+            } => {
+                if *is_volatile {
+                    self.out.push('V');
+                }
+                if *is_const {
+                    self.out.push('K');
+                }
+                if *is_noexcept {
+                    self.out.push_str("Do");
+                }
+                self.out.push('F');
+                self.emit_type(ret);
+                if params.is_empty() && !*is_variadic {
+                    self.out.push('v');
+                } else {
+                    for p in params {
+                        self.emit_type(p.strip_top_level_cv());
+                    }
+                    if *is_variadic {
+                        self.out.push('z');
+                    }
+                }
+                match ref_qual {
+                    FnRefQual::None => {}
+                    FnRefQual::LValue => self.out.push('R'),
+                    FnRefQual::RValue => self.out.push('O'),
+                }
+                self.out.push('E');
+                if *is_const || *is_volatile || *is_noexcept {
+                    let bare_fn = MangleType::Function {
+                        ret: ret.clone(),
+                        params: params.clone(),
+                        is_variadic: *is_variadic,
+                        is_const: false,
+                        is_volatile: false,
+                        ref_qual: *ref_qual,
+                        is_noexcept: false,
+                    };
+                    self.register_subst(SubstKey::from_type(&bare_fn));
+                    if *is_noexcept && (*is_const || *is_volatile) {
+                        let nx_fn = MangleType::Function {
+                            is_noexcept: true,
+                            ..bare_fn
+                        };
+                        self.register_subst(SubstKey::from_type(&nx_fn));
+                    }
+                }
+                self.register_subst(key);
+            }
+            MangleType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                self.out.push('M');
+                self.emit_type(class_ty);
+                self.emit_type(member_ty);
+                self.register_subst(key);
+            }
             MangleType::PackExpansion(inner) => {
                 self.out.push_str("Dp");
                 self.emit_type(inner);
@@ -754,7 +868,8 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
     let mut m = Mangler::new();
     m.out.push_str("_Z");
 
-    let has_method_cv = decl.is_const_method || decl.is_volatile_method;
+    let has_method_cv =
+        decl.is_const_method || decl.is_volatile_method || decl.ref_qual != FnRefQual::None;
     let is_direct_std_fn =
         !has_method_cv && decl.path.len() == 2 && Mangler::is_std_segment(&decl.path[0]);
 
@@ -765,7 +880,7 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
         // `std::foo(...)` -> `_ZSt3foo...` (no `N ... E` wrapper when `::std` is the sole scope).
         m.emit_name_path(&decl.path, false);
     } else {
-        // `<nested-name> ::= N [<CV-qualifiers>] <prefix> <unqualified-name> E`
+        // `<nested-name> ::= N [<CV-qualifiers>] [<ref-qualifier>] <prefix> <unqualified-name> E`
         m.out.push('N');
         if decl.is_volatile_method {
             m.out.push('V');
@@ -773,12 +888,30 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
         if decl.is_const_method {
             m.out.push('K');
         }
-        m.emit_name_path(&decl.path, false);
+        match decl.ref_qual {
+            FnRefQual::None => {}
+            FnRefQual::LValue => m.out.push('R'),
+            FnRefQual::RValue => m.out.push('O'),
+        }
+        if let UnqualifiedName::ConversionOp(ref conv_ty) = decl.path.last().unwrap().name {
+            if decl.path.len() > 1 {
+                m.emit_name_path(&decl.path[..decl.path.len() - 1], true);
+            }
+            m.out.push_str("cv");
+            m.emit_type(conv_ty);
+            if let Some(ref targs) = decl.path.last().unwrap().template_args {
+                m.emit_template_args(targs);
+            }
+        } else {
+            m.emit_name_path(&decl.path, false);
+        }
         m.out.push('E');
     }
 
-    // Encode return type iff the function itself is a template instantiation and not a ctor/dtor!
-    let encode_ret = last.template_args.is_some() && !last.name.is_ctor_or_dtor();
+    // Encode return type iff the function itself is a template instantiation and not a ctor/dtor/conversion op!
+    let encode_ret = last.template_args.is_some()
+        && !last.name.is_ctor_or_dtor()
+        && !matches!(last.name, UnqualifiedName::ConversionOp(_));
     if encode_ret {
         let rty = decl
             .ret_ty
@@ -789,11 +922,14 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
 
     // `<bare-function-type>`: empty parameter list mangles as `v` (`void`),
     // and top-level CV-qualifiers on parameters are stripped (`const int` -> `i`).
-    if decl.param_tys.is_empty() {
+    if decl.param_tys.is_empty() && !decl.is_c_variadic {
         m.out.push('v');
     } else {
         for pty in &decl.param_tys {
             m.emit_type(pty.strip_top_level_cv());
+        }
+        if decl.is_c_variadic {
+            m.out.push('z');
         }
     }
 

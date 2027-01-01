@@ -38,6 +38,56 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         out: &mut Vec<HirStmtId>,
     ) -> Result<(), String> {
         let exp_args = self.compiler.expand_call_args(raw_args, &self.subst_env)?;
+
+        // Compiler-backed `std::initializer_list<E>` construction (`{ e1, e2, ... }` -> temporary
+        // backing array `const E[N]` + `{ _M_array, _M_len }`)!
+        if let Some(elem_ty) = self.compiler.is_std_initializer_list_class(cid) {
+            if exp_args.len() == 1 && !is_brace {
+                let only_val = self.lower_expr(&exp_args[0], scope, out)?;
+                if only_val.cxx_ty.decay() == CxxType::Class(cid) {
+                    return self.copy_construct_class_at(dest_ptr, cid, &only_val, scope, out);
+                }
+            }
+            let backing_scope = self.var_decl_backing_scope.unwrap_or(scope);
+            let mut flat_exprs = Vec::with_capacity(exp_args.len());
+            for e in &exp_args {
+                if let CxxExpr::PackExpand(pat) = e {
+                    flat_exprs.extend(
+                        self.compiler
+                            .expand_pack_pattern_expr(pat, &self.subst_env)?,
+                    );
+                } else {
+                    flat_exprs.push(e.clone());
+                }
+            }
+            if flat_exprs.len() == 1 {
+                let v0 = self.lower_expr(&flat_exprs[0], scope, out)?;
+                if v0.cxx_ty.decay() == CxxType::Class(cid) {
+                    return self.copy_construct_class_at(dest_ptr, cid, &v0, scope, out);
+                }
+                return self.populate_std_initializer_list_at(
+                    dest_ptr,
+                    cid,
+                    &elem_ty,
+                    &[v0],
+                    backing_scope,
+                    out,
+                );
+            }
+            let mut lowered_vals = Vec::with_capacity(flat_exprs.len());
+            for fe in &flat_exprs {
+                lowered_vals.push(self.lower_expr(fe, scope, out)?);
+            }
+            return self.populate_std_initializer_list_at(
+                dest_ptr,
+                cid,
+                &elem_ty,
+                &lowered_vals,
+                backing_scope,
+                out,
+            );
+        }
+
         if !self.compiler.class_has_user_ctors(cid) {
             return self.aggregate_init_class_at(dest_ptr, cid, &exp_args, is_brace, scope, out);
         }
@@ -403,7 +453,43 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
     }
 
+    pub(super) fn to_cond_op_in_scope(
+        &mut self,
+        val: &LoweredVal,
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<HirOpId, String> {
+        if matches!(val.cxx_ty.non_ref().unqualified(), CxxType::Class(_))
+            && let Some(conv) =
+                self.try_apply_user_conversion_op(val, &CxxType::bool_ty(), scope, out)?
+        {
+            return Ok(self.to_cond_op(&conv));
+        }
+        if val.cxx_ty.is_member_fn_ptr() {
+            let (p_ptr, p_adj) = self.extract_pmf_fields(val, scope, out);
+            return Ok(self.pmf_nonnull_cond_from_fields(p_ptr, p_adj));
+        }
+        Ok(self.to_cond_op(val))
+    }
+
     pub(super) fn to_cond_op(&mut self, val: &LoweredVal) -> HirOpId {
+        if val.cxx_ty.is_member_data_ptr() {
+            let l = self.coerce_hir_op(val.op, HirTypeTable::I64);
+            let neg_one = self.push_op(HirOpKind::ConstInt(-1), HirTypeTable::I64);
+            return self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::Ne,
+                    lhs: l,
+                    rhs: neg_one,
+                },
+                HirTypeTable::I32,
+            );
+        }
+        if val.cxx_ty.is_member_fn_ptr() {
+            let mut discard = Vec::new();
+            let (p_ptr, p_adj) = self.extract_pmf_fields(val, HirScopeId(0), &mut discard);
+            return self.pmf_nonnull_cond_from_fields(p_ptr, p_adj);
+        }
         let ty = self.ops[val.op.0 as usize].ty;
         if ty == HirTypeTable::I32 {
             return val.op;
@@ -592,7 +678,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     }
 }
 
-pub(super) fn inspect_auto_qualifiers(mut ty: &CxxTypeExpr) -> (bool, bool, bool, bool) {
+pub(super) fn inspect_auto_qualifiers(
+    mut ty: &CxxTypeExpr,
+) -> (bool, bool, bool, bool, Option<CxxQualName>) {
     let mut is_lref = false;
     let mut is_rref = false;
     let mut is_const = false;
@@ -613,8 +701,11 @@ pub(super) fn inspect_auto_qualifiers(mut ty: &CxxTypeExpr) -> (bool, bool, bool
             CxxTypeExpr::Volatile(i) => {
                 ty = i;
             }
-            CxxTypeExpr::Auto => return (true, is_lref, is_rref, is_const),
-            _ => return (false, false, false, false),
+            CxxTypeExpr::Auto => return (true, is_lref, is_rref, is_const, None),
+            CxxTypeExpr::AutoConstrained(qn) => {
+                return (true, is_lref, is_rref, is_const, Some(qn.clone()));
+            }
+            _ => return (false, false, false, false, None),
         }
     }
 }
@@ -754,6 +845,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             result_slots: Vec::new(),
             next_slot_offer: 0,
             tmp_counter: 0,
+            var_decl_backing_scope: None,
         };
 
         let root_scope = lowerer.push_scope(None);

@@ -317,6 +317,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         // 1. Explicit member method call `obj.method(args...)` / `ptr->method<T>(args...)` / `ptr->Base::method(...)`
+        //    OR pseudo-destructor / explicit destructor call `obj.~T()` / `ptr->~T()`!
         if let CxxExpr::Member {
             base,
             qualifier,
@@ -325,6 +326,42 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             template_args,
         } = callee_e
         {
+            if field.starts_with('~') {
+                let base_val = self.lower_expr(base, scope, out)?;
+                let (obj_ty, obj_ptr) = if *is_arrow {
+                    let CxxType::Ptr(inner) = base_val.cxx_ty.non_ref().unqualified() else {
+                        return Err("`->~T()` base is not a pointer".to_string());
+                    };
+                    ((**inner).clone(), Some(base_val.op))
+                } else {
+                    let ptr = self.struct_addr_op(&base_val).ok();
+                    (base_val.cxx_ty.non_ref().clone(), ptr)
+                };
+                if let CxxType::Class(cid) = *obj_ty.unqualified()
+                    && let Some(dtor_sym) =
+                        self.compiler.classes[cid.0 as usize].dtor_mangled_d1.clone()
+                    && let Some(this_p) = obj_ptr
+                {
+                    let astart = self.call_args.len() as u32;
+                    self.call_args.push(this_p);
+                    let cop = self.push_op(
+                        HirOpKind::Call {
+                            callee: dtor_sym,
+                            args_start: astart,
+                            args_len: 1,
+                        },
+                        HirTypeTable::VOID,
+                    );
+                    out.push(self.push_stmt(HirStmt::Expr(cop), scope));
+                }
+                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                return Ok(LoweredVal {
+                    op: z,
+                    cxx_ty: CxxType::void(),
+                    is_lval: false,
+                    lval: None,
+                });
+            }
             let base_val = self.lower_expr(base, scope, out)?;
             let (cid, base_ptr, allows_nc) = if *is_arrow {
                 let CxxType::Ptr(inner) = base_val.cxx_ty.non_ref().unqualified() else {
@@ -397,6 +434,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 this_ptr,
                 &lowered_args,
                 virtual_callee,
+                scope,
+                out,
+            );
+        }
+
+        // 1b. Pointer-to-member-function call `(obj.*pmf)(args...)` / `(ptr->*pmf)(args...)`!
+        if let CxxExpr::MemberPtrAccess {
+            base,
+            member_ptr,
+            is_arrow,
+        } = callee_e
+        {
+            return self.lower_pmf_call_expr(
+                base,
+                member_ptr,
+                *is_arrow,
+                &lowered_args,
                 scope,
                 out,
             );
@@ -592,8 +646,20 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
         }
 
-        // 3. Arbitrary functor expression `expr(args...)` (e.g. `Layout<...>{}(i, j)` or `([=](int x){...})(5)`)!
+        // 3. Arbitrary functor expression `expr(args...)` OR function pointer / reference `fn_ptr(args...)`!
         let obj_val = self.lower_expr(callee_e, scope, out)?;
+        if let CxxType::Ptr(inner) = obj_val.cxx_ty.decay()
+            && let CxxType::Function(ft) = inner.unqualified()
+        {
+            return self.emit_indirect_cxx_fn_type_call(
+                obj_val.op,
+                ft.clone(),
+                None,
+                &lowered_args,
+                scope,
+                out,
+            );
+        }
         if let CxxType::Class(cid) = *obj_val.cxx_ty.non_ref().unqualified() {
             let allows_nc = !obj_val.cxx_ty.non_ref().is_const_qualified();
             let fid = self.compiler.resolve_method_call_with_lvals(
@@ -729,11 +795,59 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     lval: None,
                 }))
             }
-            "__builtin_is_constant_evaluated" => {
+            "__builtin_is_constant_evaluated"
+            | "__builtin_is_corresponding_member"
+            | "__builtin_is_pointer_interconvertible_with_class" => {
                 let op = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
                 Ok(Some(LoweredVal {
                     op,
                     cxx_ty: CxxType::bool_ty(),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            "__builtin_huge_valf" | "__builtin_inff" => {
+                let op = self.push_op(HirOpKind::ConstFloat(f32::INFINITY), HirTypeTable::F32);
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::Builtin(BuiltinType::Float),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            "__builtin_huge_val"
+            | "__builtin_huge_vall"
+            | "__builtin_huge_valf128"
+            | "__builtin_inf"
+            | "__builtin_infl"
+            | "__builtin_inff128" => {
+                let op = self.push_op(HirOpKind::ConstDouble(f64::INFINITY), HirTypeTable::F64);
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::Builtin(BuiltinType::Double),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            "__builtin_nanf" | "__builtin_nansf" => {
+                let op = self.push_op(HirOpKind::ConstFloat(f32::NAN), HirTypeTable::F32);
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::Builtin(BuiltinType::Float),
+                    is_lval: false,
+                    lval: None,
+                }))
+            }
+            "__builtin_nan"
+            | "__builtin_nanl"
+            | "__builtin_nanf128"
+            | "__builtin_nans"
+            | "__builtin_nansl"
+            | "__builtin_nansf128" => {
+                let op = self.push_op(HirOpKind::ConstDouble(f64::NAN), HirTypeTable::F64);
+                Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: CxxType::Builtin(BuiltinType::Double),
                     is_lval: false,
                     lval: None,
                 }))
@@ -1127,8 +1241,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         // 3. Marshal user arguments according to `ParamAbi`!
+        let fixed_count = fi.param_cxx_tys.len();
         for ((arg_val, p_cxx_ty), p_abi) in args
             .iter()
+            .take(fixed_count)
             .zip(fi.param_cxx_tys.iter())
             .zip(fi.param_abis.iter())
         {
@@ -1139,11 +1255,21 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             self.take_address_for_reference(arg_val, p_cxx_ty, scope, out)?;
                         staged_hir_args.push(ptr);
                     } else {
-                        staged_hir_args.push(self.coerce_cxx_scalar(arg_val, p_cxx_ty));
+                        let mut av = arg_val.clone();
+                        if let Some(conv) =
+                            self.try_apply_user_conversion_op(&av, p_cxx_ty, scope, out)?
+                        {
+                            av = conv;
+                        }
+                        staged_hir_args.push(self.coerce_cxx_scalar(&av, p_cxx_ty));
                     }
                 }
                 ParamAbi::TrivialByValStruct(struct_ty) => {
-                    if arg_val.cxx_ty.decay() == p_cxx_ty.decay() {
+                    if p_cxx_ty.is_member_fn_ptr() {
+                        let pmf_v =
+                            self.coerce_or_materialize_pmf(arg_val, p_cxx_ty, scope, out)?;
+                        staged_hir_args.push(pmf_v.op);
+                    } else if arg_val.cxx_ty.decay() == p_cxx_ty.decay() {
                         staged_hir_args.push(arg_val.op);
                     } else {
                         let cname = self.fresh_tmp_name("triv_arg");
@@ -1188,6 +1314,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     self.register_raii_if_needed(scope, csym, p_cxx_ty);
                     staged_hir_args.push(self.addr_of_sym(csym));
                 }
+            }
+        }
+        // Marshal any trailing C-style variadic (`...`) arguments with default C promotions!
+        for var_arg in args.iter().skip(fixed_count) {
+            if var_arg.cxx_ty.is_float() {
+                staged_hir_args.push(
+                    self.coerce_cxx_scalar(var_arg, &CxxType::Builtin(BuiltinType::Double)),
+                );
+            } else {
+                staged_hir_args.push(var_arg.op);
             }
         }
 
@@ -1285,10 +1421,22 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         },
                         scope,
                     ));
-                    let CxxType::Class(rcid) = *fi.ret_cxx_ty.unqualified() else {
-                        unreachable!()
-                    };
-                    return Ok(self.class_val_at(dest_ptr, rcid, false));
+                    if let CxxType::Class(rcid) = *fi.ret_cxx_ty.unqualified() {
+                        return Ok(self.class_val_at(dest_ptr, rcid, false));
+                    }
+                    let op = self.push_op(
+                        HirOpKind::Unary {
+                            op: HirUnaryOp::Deref,
+                            arg: dest_ptr,
+                        },
+                        struct_ty,
+                    );
+                    return Ok(LoweredVal {
+                        op,
+                        cxx_ty: fi.ret_cxx_ty.decay(),
+                        is_lval: false,
+                        lval: Some(HirLValue::Deref(dest_ptr)),
+                    });
                 }
                 let sname = self.fresh_tmp_name("ret_reg_out");
                 let ssym = self.declare_raw_sym(sname, struct_ty, scope, false);
@@ -1499,10 +1647,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             ns_path: self.ns_path.clone(),
             enclosing_class: Some(CxxQualName::simple(closure_name.clone())),
             tparams: Vec::new(),
+            requires_clause: None,
             linkage: AbiLinkage::CxxItanium,
             is_static: false,
             is_constexpr,
             is_const_method: !is_mutable,
+            ref_qual: crate::itanium_mangle::FnRefQual::None,
+            is_c_variadic: false,
             is_virtual: false,
             is_pure_virtual: false,
             is_override: false,
@@ -1510,6 +1661,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_deleted: false,
             is_defaulted: false,
             is_noexcept: false,
+            noexcept_expr: None,
             exec_space: lam_exec,
             has_explicit_exec_space: explicit_exec.is_some(),
             launch_bounds: None,
@@ -1618,6 +1770,506 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_lval: false,
             lval: Some(HirLValue::Var(ctmp_sym)),
         })
+    }
+
+    /// Lower `(obj.*pmf)(args...)` / `(ptr->*pmf)(args...)` across both ARM64 (IHI0059 §3.2.1)
+    /// and x86-64 (Itanium C++ ABI §2.3) for both non-virtual and virtual member functions!
+    pub(super) fn lower_pmf_call_expr(
+        &mut self,
+        base_e: &CxxExpr,
+        pmf_e: &CxxExpr,
+        is_arrow: bool,
+        lowered_args: &[LoweredVal],
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<LoweredVal, String> {
+        let base_val = self.lower_expr(base_e, scope, out)?;
+        let pmf_val = self.lower_expr(pmf_e, scope, out)?;
+        let CxxType::MemberPtr {
+            class_ty,
+            member_ty,
+        } = pmf_val.cxx_ty.decay()
+        else {
+            return Err("callee of `.*` / `->*` is not a pointer-to-member".to_string());
+        };
+        let CxxType::Function(ft) = (*member_ty).clone() else {
+            return Err("callee of `(obj.*pm)(...)` is not a member function pointer".to_string());
+        };
+        let CxxType::Class(pmf_owner_cid) = *class_ty.unqualified() else {
+            return Err("invalid PMF owner class".to_string());
+        };
+        let (obj_cid, raw_ptr) = if is_arrow {
+            let CxxType::Ptr(inner) = base_val.cxx_ty.non_ref().unqualified() else {
+                return Err("`->*` base is not a pointer".to_string());
+            };
+            let CxxType::Class(cid) = *inner.unqualified() else {
+                return Err("`->*` pointer target is not a class".to_string());
+            };
+            (cid, base_val.op)
+        } else {
+            let CxxType::Class(cid) = *base_val.cxx_ty.non_ref().unqualified() else {
+                return Err("`.*` base is not a class".to_string());
+            };
+            (cid, self.struct_addr_op(&base_val)?)
+        };
+
+        let owner_ptr = self.base_subobject_ptr(raw_ptr, obj_cid, pmf_owner_cid);
+        let (pmf_ptr_i64, pmf_adj_i64) = self.extract_pmf_fields(&pmf_val, scope, out);
+
+        // Compute `adj_this = (char*)owner_ptr + this_delta` and `is_virt`:
+        // - ARM64 (IHI0059 §3.2.1): `this_delta = pmf.adj >> 1`, `is_virt = (pmf.adj & 1) != 0`, `vbyte_off = pmf.ptr`.
+        // - x86-64 (Itanium §2.3):  `this_delta = pmf.adj`,      `is_virt = (pmf.ptr & 1) != 0`, `vbyte_off = pmf.ptr - 1`.
+        let one64 = self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I64);
+        let zero64 = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I64);
+        let this_delta = if self.compiler.is_aarch64 {
+            self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::Shr,
+                    lhs: pmf_adj_i64,
+                    rhs: one64,
+                },
+                HirTypeTable::I64,
+            )
+        } else {
+            pmf_adj_i64
+        };
+
+        let i8_ptr = self.compiler.types.intern_ptr(HirTypeTable::I8);
+        let owner_i8 = self.coerce_hir_op(owner_ptr, i8_ptr);
+        let adj_byte = self.push_op(
+            HirOpKind::Index {
+                base: owner_i8,
+                index: this_delta,
+            },
+            HirTypeTable::I8,
+        );
+        let adj_this_raw = self.push_op(
+            HirOpKind::Unary {
+                op: HirUnaryOp::AddrOf,
+                arg: adj_byte,
+            },
+            i8_ptr,
+        );
+        let owner_struct_ty = self.compiler.classes[pmf_owner_cid.0 as usize].hir_ty;
+        let owner_ptr_ty = self.compiler.types.intern_ptr(owner_struct_ty);
+        let adj_this_sym = self.declare_raw_sym(
+            self.fresh_tmp_name("pmf_this"),
+            owner_ptr_ty,
+            scope,
+            false,
+        );
+        let adj_this_init = self.coerce_hir_op(adj_this_raw, owner_ptr_ty);
+        out.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: adj_this_sym,
+                init: Some(adj_this_init),
+            },
+            scope,
+        ));
+
+        // Build target `HirFnSig` (including hidden `sret` and `this`)!
+        let ret_abi = self.compiler.compute_ret_abi(&ft.ret);
+        let mut sig_params = Vec::new();
+        let hir_ret_ty = match ret_abi {
+            RetAbi::Void => HirTypeTable::VOID,
+            RetAbi::Scalar(t) => t,
+            RetAbi::RegStruct { struct_ty } => struct_ty,
+            RetAbi::SretPtr { struct_ty } => {
+                let sp = self.compiler.types.intern_ptr(struct_ty);
+                sig_params.push(sp);
+                sp
+            }
+        };
+        sig_params.push(owner_ptr_ty);
+        let mut param_abis = Vec::with_capacity(ft.params.len());
+        for pty in &ft.params {
+            let pabi = self.compiler.compute_param_abi(pty, false);
+            match pabi {
+                ParamAbi::Scalar(t) | ParamAbi::TrivialByValStruct(t) => sig_params.push(t),
+                ParamAbi::IndirectStruct { struct_ty } => {
+                    sig_params.push(self.compiler.types.intern_ptr(struct_ty));
+                }
+            }
+            param_abis.push(pabi);
+        }
+        let fn_ptr_ty = self.compiler.types.intern_fn_ptr(HirFnSig {
+            ret: hir_ret_ty,
+            params: sig_params,
+            variadic: ft.is_variadic,
+        });
+
+        let fn_sym = self.declare_raw_sym(self.fresh_tmp_name("pmf_fn"), fn_ptr_ty, scope, false);
+        out.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: fn_sym,
+                init: None,
+            },
+            scope,
+        ));
+
+        let is_virt_cond = if self.compiler.is_aarch64 {
+            let bit = self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::BitAnd,
+                    lhs: pmf_adj_i64,
+                    rhs: one64,
+                },
+                HirTypeTable::I64,
+            );
+            self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::Ne,
+                    lhs: bit,
+                    rhs: zero64,
+                },
+                HirTypeTable::I32,
+            )
+        } else {
+            let bit = self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::BitAnd,
+                    lhs: pmf_ptr_i64,
+                    rhs: one64,
+                },
+                HirTypeTable::I64,
+            );
+            self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::Ne,
+                    lhs: bit,
+                    rhs: zero64,
+                },
+                HirTypeTable::I32,
+            )
+        };
+
+        // Virtual branch: `fn_sym = *(FnPtr*)(*(i8**)adj_this + vbyte_off)`
+        let mut virt_stmts = Vec::new();
+        let i8_ptr_ptr = self.compiler.types.intern_ptr(i8_ptr);
+        let adj_this_v = self.push_op(HirOpKind::Var(adj_this_sym), owner_ptr_ty);
+        let vptr_slot = self.coerce_hir_op(adj_this_v, i8_ptr_ptr);
+        let vtable_i8 = self.push_op(
+            HirOpKind::Unary {
+                op: HirUnaryOp::Deref,
+                arg: vptr_slot,
+            },
+            i8_ptr,
+        );
+        let vbyte_off = if self.compiler.is_aarch64 {
+            pmf_ptr_i64
+        } else {
+            self.push_op(
+                HirOpKind::Binary {
+                    op: HirBinOp::Sub,
+                    lhs: pmf_ptr_i64,
+                    rhs: one64,
+                },
+                HirTypeTable::I64,
+            )
+        };
+        let slot_byte = self.push_op(
+            HirOpKind::Index {
+                base: vtable_i8,
+                index: vbyte_off,
+            },
+            HirTypeTable::I8,
+        );
+        let slot_addr_i8 = self.push_op(
+            HirOpKind::Unary {
+                op: HirUnaryOp::AddrOf,
+                arg: slot_byte,
+            },
+            i8_ptr,
+        );
+        let fn_ptr_ptr = self.compiler.types.intern_ptr(fn_ptr_ty);
+        let typed_slot_ptr = self.coerce_hir_op(slot_addr_i8, fn_ptr_ptr);
+        let loaded_vfn = self.push_op(
+            HirOpKind::Unary {
+                op: HirUnaryOp::Deref,
+                arg: typed_slot_ptr,
+            },
+            fn_ptr_ty,
+        );
+        virt_stmts.push(self.push_stmt(
+            HirStmt::Assign {
+                target: HirLValue::Var(fn_sym),
+                value: loaded_vfn,
+            },
+            scope,
+        ));
+
+        // Direct branch: `fn_sym = (FnPtr)pmf_ptr_i64`
+        let mut dir_stmts = Vec::new();
+        let dir_fn = self.coerce_hir_op(pmf_ptr_i64, fn_ptr_ty);
+        dir_stmts.push(self.push_stmt(
+            HirStmt::Assign {
+                target: HirLValue::Var(fn_sym),
+                value: dir_fn,
+            },
+            scope,
+        ));
+
+        let then_slice = self.pack_slice(&virt_stmts);
+        let else_slice = self.pack_slice(&dir_stmts);
+        out.push(self.push_stmt(
+            HirStmt::If {
+                cond: is_virt_cond,
+                then_slice,
+                else_slice,
+            },
+            scope,
+        ));
+
+        let fn_op = self.push_op(HirOpKind::Var(fn_sym), fn_ptr_ty);
+        let this_op = self.push_op(HirOpKind::Var(adj_this_sym), owner_ptr_ty);
+        self.emit_indirect_cxx_fn_type_call(fn_op, ft, Some(this_op), lowered_args, scope, out)
+    }
+
+    pub(super) fn emit_indirect_cxx_fn_type_call(
+        &mut self,
+        callee_fn_op: HirOpId,
+        ft: CxxFnType,
+        this_ptr: Option<HirOpId>,
+        args: &[LoweredVal],
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<LoweredVal, String> {
+        let ret_abi = self.compiler.compute_ret_abi(&ft.ret);
+        let mut staged_hir_args = Vec::new();
+
+        let mut sret_in_place: Option<HirOpId> = None;
+        let sret_tmp_sym = if let RetAbi::SretPtr { struct_ty } = ret_abi {
+            if let Some(dest_ptr) = self.take_result_slot(struct_ty) {
+                staged_hir_args.push(dest_ptr);
+                sret_in_place = Some(dest_ptr);
+                None
+            } else {
+                let tname = self.fresh_tmp_name("sret_ind");
+                let tsym = self.declare_raw_sym(tname, struct_ty, scope, false);
+                out.push(self.push_stmt(
+                    HirStmt::VarDecl {
+                        sym: tsym,
+                        init: None,
+                    },
+                    scope,
+                ));
+                staged_hir_args.push(self.addr_of_sym(tsym));
+                Some(tsym)
+            }
+        } else {
+            None
+        };
+
+        if let Some(tp) = this_ptr {
+            staged_hir_args.push(tp);
+        }
+
+        let fixed_count = ft.params.len();
+        for (arg_val, p_cxx_ty) in args.iter().take(fixed_count).zip(ft.params.iter()) {
+            let p_abi = self.compiler.compute_param_abi(p_cxx_ty, false);
+            match p_abi {
+                ParamAbi::Scalar(_) => {
+                    if p_cxx_ty.is_ref() {
+                        let ptr = self.take_address_for_reference(arg_val, p_cxx_ty, scope, out)?;
+                        staged_hir_args.push(ptr);
+                    } else {
+                        let mut av = arg_val.clone();
+                        if let Some(conv) =
+                            self.try_apply_user_conversion_op(&av, p_cxx_ty, scope, out)?
+                        {
+                            av = conv;
+                        }
+                        staged_hir_args.push(self.coerce_cxx_scalar(&av, p_cxx_ty));
+                    }
+                }
+                ParamAbi::TrivialByValStruct(struct_ty) => {
+                    if p_cxx_ty.is_member_fn_ptr() {
+                        let pmf_v =
+                            self.coerce_or_materialize_pmf(arg_val, p_cxx_ty, scope, out)?;
+                        staged_hir_args.push(pmf_v.op);
+                    } else if arg_val.cxx_ty.decay() == p_cxx_ty.decay() {
+                        staged_hir_args.push(arg_val.op);
+                    } else {
+                        let cname = self.fresh_tmp_name("triv_ind_arg");
+                        let csym = self.declare_raw_sym(cname, struct_ty, scope, false);
+                        self.symbols[csym.0 as usize].address_taken = true;
+                        out.push(self.push_stmt(
+                            HirStmt::VarDecl {
+                                sym: csym,
+                                init: None,
+                            },
+                            scope,
+                        ));
+                        let dest_ptr = self.addr_of_sym(csym);
+                        if let CxxType::Class(pcid) = p_cxx_ty.decay() {
+                            self.convert_construct_class_at(dest_ptr, pcid, arg_val, scope, out)?;
+                        }
+                        staged_hir_args.push(self.push_op(HirOpKind::Var(csym), struct_ty));
+                    }
+                }
+                ParamAbi::IndirectStruct { struct_ty } => {
+                    let cname = self.fresh_tmp_name("ind_arg_copy");
+                    let csym = self.declare_raw_sym(cname, struct_ty, scope, false);
+                    self.symbols[csym.0 as usize].address_taken = true;
+                    out.push(self.push_stmt(
+                        HirStmt::VarDecl {
+                            sym: csym,
+                            init: None,
+                        },
+                        scope,
+                    ));
+                    let dest_ptr = self.addr_of_sym(csym);
+                    if let CxxType::Class(pcid) = p_cxx_ty.decay() {
+                        self.convert_construct_class_at(dest_ptr, pcid, arg_val, scope, out)?;
+                    }
+                    self.register_raii_if_needed(scope, csym, p_cxx_ty);
+                    staged_hir_args.push(self.addr_of_sym(csym));
+                }
+            }
+        }
+        for var_arg in args.iter().skip(fixed_count) {
+            if var_arg.cxx_ty.is_float() {
+                staged_hir_args.push(
+                    self.coerce_cxx_scalar(var_arg, &CxxType::Builtin(BuiltinType::Double)),
+                );
+            } else {
+                staged_hir_args.push(var_arg.op);
+            }
+        }
+
+        let call_ret_hir = match ret_abi {
+            RetAbi::Void => HirTypeTable::VOID,
+            RetAbi::SretPtr { struct_ty } => self.compiler.types.intern_ptr(struct_ty),
+            RetAbi::RegStruct { struct_ty } => struct_ty,
+            RetAbi::Scalar(t) => t,
+        };
+        let args_start = self.call_args.len() as u32;
+        let args_len = staged_hir_args.len() as u16;
+        self.call_args.extend(staged_hir_args);
+
+        let is_sret = matches!(ret_abi, RetAbi::SretPtr { .. });
+        let raw_call = self.push_op(
+            if is_sret {
+                HirOpKind::CallIndirectSret {
+                    callee: callee_fn_op,
+                    args_start,
+                    args_len,
+                }
+            } else {
+                HirOpKind::CallIndirect {
+                    callee: callee_fn_op,
+                    args_start,
+                    args_len,
+                }
+            },
+            call_ret_hir,
+        );
+
+        let ret_cxx_ty = (*ft.ret).clone();
+        match ret_abi {
+            RetAbi::Void => {
+                out.push(self.push_stmt(HirStmt::Expr(raw_call), scope));
+                Ok(LoweredVal {
+                    op: raw_call,
+                    cxx_ty: CxxType::void(),
+                    is_lval: false,
+                    lval: None,
+                })
+            }
+            RetAbi::Scalar(_) => {
+                if ret_cxx_ty.is_ref() {
+                    let rsym = self.declare_raw_sym(
+                        self.fresh_tmp_name("ind_ret_ref"),
+                        call_ret_hir,
+                        scope,
+                        false,
+                    );
+                    out.push(self.push_stmt(
+                        HirStmt::VarDecl {
+                            sym: rsym,
+                            init: Some(raw_call),
+                        },
+                        scope,
+                    ));
+                    let ptr_var = self.push_op(HirOpKind::Var(rsym), call_ret_hir);
+                    let mut derefed = self.deref_reference_ptr(ptr_var, &ret_cxx_ty);
+                    if ret_cxx_ty.is_rvalue_ref() {
+                        derefed.is_lval = false;
+                    }
+                    Ok(derefed)
+                } else {
+                    let rsym = self.declare_raw_sym(
+                        self.fresh_tmp_name("ind_ret_val"),
+                        call_ret_hir,
+                        scope,
+                        false,
+                    );
+                    out.push(self.push_stmt(
+                        HirStmt::VarDecl {
+                            sym: rsym,
+                            init: Some(raw_call),
+                        },
+                        scope,
+                    ));
+                    Ok(LoweredVal {
+                        op: self.push_op(HirOpKind::Var(rsym), call_ret_hir),
+                        cxx_ty: ret_cxx_ty,
+                        is_lval: false,
+                        lval: None,
+                    })
+                }
+            }
+            RetAbi::RegStruct { struct_ty } => {
+                let ssym = self.declare_raw_sym(
+                    self.fresh_tmp_name("ind_ret_reg"),
+                    struct_ty,
+                    scope,
+                    false,
+                );
+                self.symbols[ssym.0 as usize].address_taken = true;
+                out.push(self.push_stmt(
+                    HirStmt::VarDecl {
+                        sym: ssym,
+                        init: Some(raw_call),
+                    },
+                    scope,
+                ));
+                self.prvalue_temps.insert(ssym);
+                Ok(LoweredVal {
+                    op: self.push_op(HirOpKind::Var(ssym), struct_ty),
+                    cxx_ty: ret_cxx_ty.decay(),
+                    is_lval: false,
+                    lval: Some(HirLValue::Var(ssym)),
+                })
+            }
+            RetAbi::SretPtr { struct_ty } => {
+                out.push(self.push_stmt(HirStmt::Expr(raw_call), scope));
+                if let Some(dest_ptr) = sret_in_place {
+                    let op = self.push_op(
+                        HirOpKind::Unary {
+                            op: HirUnaryOp::Deref,
+                            arg: dest_ptr,
+                        },
+                        struct_ty,
+                    );
+                    return Ok(LoweredVal {
+                        op,
+                        cxx_ty: ret_cxx_ty.decay(),
+                        is_lval: false,
+                        lval: Some(HirLValue::Deref(dest_ptr)),
+                    });
+                }
+                let ssym = sret_tmp_sym.unwrap();
+                self.register_raii_if_needed(scope, ssym, &ret_cxx_ty);
+                self.prvalue_temps.insert(ssym);
+                Ok(LoweredVal {
+                    op: self.push_op(HirOpKind::Var(ssym), struct_ty),
+                    cxx_ty: ret_cxx_ty.decay(),
+                    is_lval: false,
+                    lval: Some(HirLValue::Var(ssym)),
+                })
+            }
+        }
     }
 }
 
@@ -1734,6 +2386,16 @@ pub(super) fn collect_referenced_idents_in_stmts(
                     collect_referenced_idents_in_expr(e, &local_bound, out);
                 }
             }
+            CxxStmt::TryCatch { try_body, catches } => {
+                collect_referenced_idents_in_stmts(try_body, &local_bound, out);
+                for c in catches {
+                    let mut c_bound = local_bound.clone();
+                    if let Some((_, Some(ref nm))) = c.param {
+                        c_bound.insert(nm.clone());
+                    }
+                    collect_referenced_idents_in_stmts(&c.body, &c_bound, out);
+                }
+            }
             CxxStmt::Return(None)
             | CxxStmt::UsingAlias { .. }
             | CxxStmt::Break
@@ -1817,6 +2479,26 @@ pub(super) fn collect_referenced_idents_in_expr(
                     }
                 }
             }
+        }
+        CxxExpr::MemberPtrAccess {
+            base: lhs,
+            member_ptr: rhs,
+            ..
+        } => {
+            collect_referenced_idents_in_expr(lhs, bound, out);
+            collect_referenced_idents_in_expr(rhs, bound, out);
+        }
+        CxxExpr::Throw(Some(e)) | CxxExpr::PackExpand(e) => {
+            collect_referenced_idents_in_expr(e, bound, out);
+        }
+        CxxExpr::PackIndex {
+            pack_name,
+            index: e,
+        } => {
+            if !bound.contains(pack_name) && !out.iter().any(|x| x == pack_name) {
+                out.push(pack_name.clone());
+            }
+            collect_referenced_idents_in_expr(e, bound, out);
         }
         CxxExpr::InitList(elems) => {
             for e in elems {

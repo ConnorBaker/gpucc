@@ -31,8 +31,8 @@ use std::collections::{HashMap, HashSet};
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::dyck::{analyze_delimiters, DyckTree};
 use crate::hir::{
-    ExecSpace, HirConstantVar, HirFunc, HirModule, HirOpKind, HirType, HirTypeTable,
-    MonomorphStats, SymLinkage, TypeId,
+    ExecSpace, FrontendOptions, HirConstantVar, HirFunc, HirModule, HirOpKind, HirType,
+    HirTypeTable, MonomorphStats, SymLinkage, TypeId,
 };
 use crate::itanium_mangle::{mangle_global_var, AbiLinkage, NameSegment};
 use crate::lexer::{lex_source, TokTable};
@@ -110,18 +110,33 @@ pub(crate) fn lower_cxx_sources_to_hir_prelexed<B: ComputeBackend>(
     prelexed: Option<&[TokTable]>,
     backend: &B,
 ) -> Result<HirModule, String> {
+    let default_opts = FrontendOptions {
+        char_is_unsigned: cfg!(target_arch = "aarch64"),
+    };
+    lower_cxx_sources_to_hir_prelexed_with_options(sources, prelexed, backend, &default_opts)
+}
+
+pub(crate) fn lower_cxx_sources_to_hir_prelexed_with_options<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    prelexed: Option<&[TokTable]>,
+    backend: &B,
+    options: &FrontendOptions,
+) -> Result<HirModule, String> {
+    let is_aarch64 = options.char_is_unsigned;
     std::thread::scope(|scope| {
         let spawned = std::thread::Builder::new()
             .name("gpucc-cxx-frontend".to_string())
             .stack_size(CXX_FRONTEND_STACK_BYTES)
             .spawn_scoped(scope, || {
-                lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend)
+                lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend, is_aarch64)
             });
         match spawned {
             Ok(handle) => handle
                 .join()
                 .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
-            Err(_) => lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend),
+            Err(_) => {
+                lower_cxx_sources_to_hir_on_this_thread(sources, prelexed, backend, is_aarch64)
+            }
         }
     })
 }
@@ -130,6 +145,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     sources: &[(&str, &str)],
     prelexed: Option<&[TokTable]>,
     backend: &B,
+    is_aarch64: bool,
 ) -> Result<HirModule, String> {
     struct RawTu<'a> {
         src: &'a str,
@@ -162,7 +178,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
 
-    let mut compiler = CxxCompiler::new(SequentialBackend);
+    let mut compiler = CxxCompiler::new_with_target(SequentialBackend, is_aarch64);
 
     // Phase 2: Parse all C++17 / CUDA C++17 translation units into `CxxParsedUnit`.
     let mut all_global_consts = Vec::new();
@@ -181,6 +197,16 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         for alias in unit.aliases {
             let fq = join_ns_name(&alias.ns_path, &alias.name);
             compiler.alias_asts.insert(fq, alias);
+        }
+        for concept in unit.concepts {
+            let fq = join_ns_name(&concept.ns_path, &concept.name);
+            compiler.concept_asts.insert(fq, concept);
+        }
+        for vt in unit.var_templates {
+            let fq = join_ns_name(&vt.ns_path, &vt.name);
+            let idx = compiler.var_template_asts.len();
+            compiler.var_template_asts.push(vt);
+            compiler.var_template_groups.entry(fq).or_default().push(idx);
         }
         for (ns, target_ns) in unit.using_namespaces {
             compiler
@@ -211,6 +237,14 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         all_explicit_insts.extend(unit.explicit_insts);
     }
 
+    for (cur_ns, target_ns, fn_name) in parser.using_funcs {
+        compiler
+            .using_funcs
+            .entry(cur_ns.join("::"))
+            .or_default()
+            .push((target_ns, fn_name));
+    }
+
     // Phase 3: Instantiate enums, global `constexpr` constants, concrete structs/classes,
     // CUDA `__constant__` variables, and top-level/namespace `static_assert`s!
     let empty_env = TemplateSubstEnv::default();
@@ -222,7 +256,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     for (ns, cname, cty_e, cinit) in &all_global_consts {
         let cty = compiler.resolve_type_expr(cty_e, ns, None, &empty_env)?;
         let mut val = compiler.eval_cxx_constexpr(cinit, ns, None, &empty_env, &HashMap::new())?;
-        if let Some(ik) = cty.const_int_kind_with_enums(&compiler.enums) {
+        if let Some(ik) = cty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64) {
             val = val.cast_to_int(ik)?;
         }
         let fq = join_ns_name(ns, cname);

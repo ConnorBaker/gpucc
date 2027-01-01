@@ -51,7 +51,42 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ))),
             CxxExpr::Nullptr => Ok(ConstExpr::Lit(ConstVal::u64(0))),
             CxxExpr::IsConstantEvaluated => Ok(ConstExpr::Lit(ConstVal::Bool(true))),
-            CxxExpr::NoexceptExpr(_) => Ok(ConstExpr::Lit(ConstVal::Bool(true))),
+            CxxExpr::NoexceptExpr(inner) => {
+                let empty_locals = HashMap::new();
+                let (_, _, can_throw) =
+                    self.infer_expr_unevaluated_ext(inner, &empty_locals, ns, cur_class, env)?;
+                Ok(ConstExpr::Lit(ConstVal::Bool(!can_throw)))
+            }
+            CxxExpr::Requires { params, reqs } => {
+                let ok = self.eval_requires_expr(params, reqs, ns, cur_class, env);
+                Ok(ConstExpr::Lit(ConstVal::Bool(ok)))
+            }
+            CxxExpr::PackIndex { pack_name, index } => {
+                let locals = env.to_constexpr_locals();
+                let idx = self
+                    .eval_cxx_constexpr(index, ns, cur_class, env, &locals)?
+                    .as_i64()?;
+                if idx < 0 {
+                    return Err(format!("negative pack index {idx}"));
+                }
+                let idx_u = idx as usize;
+                if let Some(vars) = env.pack_vars.get(pack_name) {
+                    let v = vars
+                        .get(idx_u)
+                        .ok_or_else(|| format!("pack index {idx_u} out of bounds"))?;
+                    return Ok(ConstExpr::Var(v.clone()));
+                }
+                if let Some(nvals) = env.nttp_packs.get(pack_name) {
+                    let &(bty, val) = nvals
+                        .get(idx_u)
+                        .ok_or_else(|| format!("pack index {idx_u} out of bounds"))?;
+                    let ck = CxxType::Builtin(bty)
+                        .const_int_kind_for_target(&self.enums, self.is_aarch64)
+                        .unwrap_or(ConstIntKind::I64);
+                    return Ok(ConstExpr::Lit(ConstVal::typed_int(val, ck)));
+                }
+                Err(format!("unknown value pack `{pack_name}` in pack indexing"))
+            }
             CxxExpr::TypeTrait { kind, args } => {
                 let res = self.eval_type_trait(*kind, args, ns, cur_class, env)?;
                 Ok(ConstExpr::Lit(ConstVal::Bool(res)))
@@ -111,6 +146,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok(ConstExpr::Lit(ConstVal::u64(al)))
             }
             CxxExpr::Name(qn) => {
+                // 0. Check C++20 `concept` (`Concept<Args...>`) and C++17 variable template (`is_same_v<T, U>`)!
+                if qn.segments.last().is_some_and(|(_, ta)| ta.is_some()) {
+                    if let Some(concept_res) = self.try_eval_concept_id(qn, ns, cur_class, env) {
+                        return Ok(ConstExpr::Lit(ConstVal::Bool(concept_res?)));
+                    }
+                    if let Some(vt_res) = self.try_eval_var_template(qn, ns, cur_class, env) {
+                        return Ok(ConstExpr::Lit(vt_res?.1));
+                    }
+                }
                 // 1. Check `TypeOrAliasOrEnum::member` (`Size<Shape<4, 8>>::value`, `Color::Red`, `Derived::kInherited`)!
                 if qn.segments.len() >= 2 {
                     let prefix_len = qn.segments.len() - 1;
@@ -190,6 +234,46 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok(ConstExpr::Var(rel))
             }
             CxxExpr::Unary { op, expr: inner } => {
+                if *op == UnaryOp::AddrOf
+                    && let CxxExpr::Name(qn) = inner.as_ref()
+                    && qn.segments.len() >= 2
+                {
+                    let prefix_len = qn.segments.len() - 1;
+                    let prefix_te = CxxTypeExpr::Named(CxxQualName {
+                        global_root: qn.global_root,
+                        segments: qn.segments[..prefix_len].to_vec(),
+                    });
+                    if let Ok(pty) = self.resolve_type_expr(&prefix_te, ns, cur_class, env)
+                        && let CxxType::Class(cid) = *pty.unqualified()
+                    {
+                        let member = &qn.segments.last().unwrap().0;
+                        if let Some((owner_cid, hir_fidx, _)) =
+                            self.find_field_in_hierarchy(cid, member)
+                        {
+                            let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
+                            let sid = self.classes[owner_cid.0 as usize].struct_id;
+                            let field_off =
+                                self.types.structs[sid.0 as usize].layout.field_offsets
+                                    [hir_fidx as usize];
+                            let total_off = i64::from(base_off + field_off);
+                            return Ok(ConstExpr::Lit(ConstVal::i64(total_off)));
+                        }
+                    }
+                }
+                if *op == UnaryOp::LogNot {
+                    let empty_locals = HashMap::new();
+                    if let Ok(inner_ty) =
+                        self.infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
+                        && inner_ty.is_member_data_ptr()
+                    {
+                        let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env)?);
+                        return Ok(ConstExpr::Binary {
+                            op: ConstBinOp::Eq,
+                            lhs: arg,
+                            rhs: Box::new(ConstExpr::Lit(ConstVal::i64(-1))),
+                        });
+                    }
+                }
                 let cop = match op {
                     UnaryOp::Plus => ConstUnaryOp::Plus,
                     UnaryOp::Neg => ConstUnaryOp::Neg,
@@ -206,6 +290,29 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let cop = op
                     .to_const_binop()
                     .ok_or_else(|| format!("unsupported binary `{op:?}` in constexpr"))?;
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let empty_locals = HashMap::new();
+                    let lhs_pdm = self
+                        .infer_expr_type_light(lhs, &empty_locals, ns, cur_class, env)
+                        .is_ok_and(|t| t.is_member_data_ptr());
+                    let rhs_pdm = self
+                        .infer_expr_type_light(rhs, &empty_locals, ns, cur_class, env)
+                        .is_ok_and(|t| t.is_member_data_ptr());
+                    if lhs_pdm && matches!(rhs.as_ref(), CxxExpr::Nullptr) {
+                        return Ok(ConstExpr::Binary {
+                            op: cop,
+                            lhs: Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env)?),
+                            rhs: Box::new(ConstExpr::Lit(ConstVal::i64(-1))),
+                        });
+                    }
+                    if rhs_pdm && matches!(lhs.as_ref(), CxxExpr::Nullptr) {
+                        return Ok(ConstExpr::Binary {
+                            op: cop,
+                            lhs: Box::new(ConstExpr::Lit(ConstVal::i64(-1))),
+                            rhs: Box::new(self.lower_to_const_expr(rhs, ns, cur_class, env)?),
+                        });
+                    }
+                }
                 Ok(ConstExpr::Binary {
                     op: cop,
                     lhs: Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env)?),
@@ -223,12 +330,26 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }),
             CxxExpr::Cast { ty, expr: inner } => {
                 let cty = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                if cty.is_member_data_ptr() && matches!(inner.as_ref(), CxxExpr::Nullptr) {
+                    return Ok(ConstExpr::Lit(ConstVal::i64(-1)));
+                }
                 let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env)?);
                 if cty.is_bool() {
+                    let empty_locals = HashMap::new();
+                    if self
+                        .infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
+                        .is_ok_and(|t| t.is_member_data_ptr())
+                    {
+                        return Ok(ConstExpr::Binary {
+                            op: ConstBinOp::Ne,
+                            lhs: arg,
+                            rhs: Box::new(ConstExpr::Lit(ConstVal::i64(-1))),
+                        });
+                    }
                     Ok(ConstExpr::CastBool(arg))
                 } else if cty.is_float() {
                     Ok(ConstExpr::CastFloat(arg))
-                } else if let Some(ik) = cty.const_int_kind_with_enums(&self.enums) {
+                } else if let Some(ik) = cty.const_int_kind_for_target(&self.enums, self.is_aarch64) {
                     Ok(ConstExpr::CastInt { arg, kind: ik })
                 } else {
                     Ok(*arg)
@@ -287,9 +408,38 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxExpr::Call { callee, args } => {
                 if let CxxExpr::Name(qn) = callee.as_ref()
-                    && qn.as_single_ident() == Some("__builtin_is_constant_evaluated")
+                    && let Some(bname) = qn.as_single_ident()
                 {
-                    return Ok(ConstExpr::Lit(ConstVal::Bool(true)));
+                    match bname {
+                        "__builtin_is_constant_evaluated" => {
+                            return Ok(ConstExpr::Lit(ConstVal::Bool(true)));
+                        }
+                        "__builtin_is_corresponding_member"
+                        | "__builtin_is_pointer_interconvertible_with_class" => {
+                            return Ok(ConstExpr::Lit(ConstVal::Bool(false)));
+                        }
+                        "__builtin_huge_val"
+                        | "__builtin_huge_valf"
+                        | "__builtin_huge_vall"
+                        | "__builtin_huge_valf128"
+                        | "__builtin_inf"
+                        | "__builtin_inff"
+                        | "__builtin_infl"
+                        | "__builtin_inff128" => {
+                            return Ok(ConstExpr::Lit(ConstVal::Float(f32::INFINITY)));
+                        }
+                        "__builtin_nan"
+                        | "__builtin_nanf"
+                        | "__builtin_nanl"
+                        | "__builtin_nanf128"
+                        | "__builtin_nans"
+                        | "__builtin_nansf"
+                        | "__builtin_nansl"
+                        | "__builtin_nansf128" => {
+                            return Ok(ConstExpr::Lit(ConstVal::Float(f32::NAN)));
+                        }
+                        _ => {}
+                    }
                 }
                 let expanded_args = self.expand_call_args(args, env)?;
                 let mut c_args = Vec::with_capacity(expanded_args.len());
@@ -430,6 +580,47 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 } else {
                     Ok(ConstExpr::Lit(ConstVal::i32(0)))
                 }
+            }
+            CxxExpr::MemberPtrAccess {
+                base,
+                member_ptr,
+                is_arrow: false,
+            } => {
+                let b = self.lower_to_const_expr(base, ns, cur_class, env)?;
+                let empty_locals = HashMap::new();
+                let mty =
+                    self.infer_expr_type_light(member_ptr, &empty_locals, ns, cur_class, env)?;
+                if let CxxType::MemberPtr { class_ty, .. } = mty.unqualified()
+                    && let CxxType::Class(cid) = *class_ty.unqualified()
+                {
+                    let locals = env.to_constexpr_locals();
+                    let byte_off = self
+                        .eval_cxx_constexpr(member_ptr, ns, cur_class, env, &locals)?
+                        .as_i64()?;
+                    if byte_off < 0 {
+                        return Err("dereferencing null pointer-to-data-member in constexpr".to_string());
+                    }
+                    let mut cur = Some(cid);
+                    while let Some(c) = cur {
+                        let base_off = i64::from(self.cumulative_base_offset(cid, c).unwrap_or(0));
+                        let cls = &self.classes[c.0 as usize];
+                        let sid = cls.struct_id;
+                        for (fidx, (fname, _, _)) in cls.fields.iter().enumerate() {
+                            let h_idx = (cls.first_own_hir_field_idx as usize) + fidx;
+                            let f_off = i64::from(
+                                self.types.structs[sid.0 as usize].layout.field_offsets[h_idx],
+                            );
+                            if base_off + f_off == byte_off {
+                                return Ok(ConstExpr::Field {
+                                    base: Box::new(b),
+                                    field: fname.clone(),
+                                });
+                            }
+                        }
+                        cur = cls.base_class;
+                    }
+                }
+                Err("could not resolve `.*` field in constexpr".to_string())
             }
             CxxExpr::Member {
                 base,
@@ -693,8 +884,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxStmt::Expr(e) => {
                 self.lower_expr_stmt_to_const(e, ns, cur_class, env, out)?;
             }
-            CxxStmt::InlineAsm(_) => {
-                return Err("inline `asm` cannot be evaluated in `constexpr`".to_string());
+            CxxStmt::InlineAsm(_) | CxxStmt::TryCatch { .. } => {
+                return Err("`asm` / `try` cannot be evaluated in `constexpr`".to_string());
             }
         }
         Ok(())
@@ -772,22 +963,67 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     // --- Variadic Parameter Pack Expansion Helpers ---
 
+    fn qname_mentions_pack(qn: &CxxQualName, env: &TemplateSubstEnv) -> bool {
+        if !qn.global_root && qn.segments[0].1.is_none() {
+            let s = qn.segments[0].0.as_str();
+            if env.pack_vars.contains_key(s)
+                || env.nttp_packs.contains_key(s)
+                || env.type_packs.contains_key(s)
+            {
+                return true;
+            }
+        }
+        qn.segments.iter().any(|(_, ta)| {
+            ta.as_ref().is_some_and(|list| {
+                list.iter().any(|a| match a {
+                    CxxTemplateArgExpr::Type(t) => Self::type_expr_mentions_pack(t, env),
+                    CxxTemplateArgExpr::Expr(e) => Self::expr_mentions_pack(e, env),
+                    CxxTemplateArgExpr::PackExpand(_) => false,
+                })
+            })
+        })
+    }
+
+    fn qname_pack_arity(qn: &CxxQualName, env: &TemplateSubstEnv) -> Option<usize> {
+        if !qn.global_root && qn.segments[0].1.is_none() {
+            let s = qn.segments[0].0.as_str();
+            if let Some(v) = env.pack_vars.get(s) {
+                return Some(v.len());
+            }
+            if let Some(v) = env.nttp_packs.get(s) {
+                return Some(v.len());
+            }
+            if let Some(v) = env.type_packs.get(s) {
+                return Some(v.len());
+            }
+        }
+        qn.segments.iter().find_map(|(_, ta)| {
+            ta.as_ref().and_then(|list| {
+                list.iter().find_map(|a| match a {
+                    CxxTemplateArgExpr::Type(t) => Self::find_type_pack_arity(t, env),
+                    CxxTemplateArgExpr::Expr(e) => Self::find_pack_arity(e, env),
+                    CxxTemplateArgExpr::PackExpand(_) => None,
+                })
+            })
+        })
+    }
+
     pub(super) fn expr_mentions_pack(expr: &CxxExpr, env: &TemplateSubstEnv) -> bool {
         match expr {
-            CxxExpr::Name(qn) => qn
-                .as_single_ident()
-                .map(|s| {
-                    env.pack_vars.contains_key(s)
-                        || env.nttp_packs.contains_key(s)
-                        || env.type_packs.contains_key(s)
-                })
-                .unwrap_or(false),
+            CxxExpr::Name(qn) => Self::qname_mentions_pack(qn, env),
             CxxExpr::Unary { expr: e, .. }
             | CxxExpr::Cast { expr: e, .. }
-            | CxxExpr::Member { base: e, .. } => Self::expr_mentions_pack(e, env),
-            CxxExpr::Binary { lhs, rhs, .. } | CxxExpr::Index { base: lhs, index: rhs } => {
-                Self::expr_mentions_pack(lhs, env) || Self::expr_mentions_pack(rhs, env)
-            }
+            | CxxExpr::Member { base: e, .. }
+            | CxxExpr::NoexceptExpr(e)
+            | CxxExpr::SizeofExpr(e)
+            | CxxExpr::AlignofExpr(e) => Self::expr_mentions_pack(e, env),
+            CxxExpr::Binary { lhs, rhs, .. }
+            | CxxExpr::Index { base: lhs, index: rhs }
+            | CxxExpr::MemberPtrAccess {
+                base: lhs,
+                member_ptr: rhs,
+                ..
+            } => Self::expr_mentions_pack(lhs, env) || Self::expr_mentions_pack(rhs, env),
             CxxExpr::Ternary {
                 cond,
                 then_e,
@@ -848,29 +1084,42 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::RValueRef(i)
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
-            | CxxTypeExpr::UnderlyingType(i) => Self::type_expr_mentions_pack(i, env),
+            | CxxTypeExpr::UnderlyingType(i)
+            | CxxTypeExpr::TypeTransform { arg: i, .. } => Self::type_expr_mentions_pack(i, env),
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                Self::type_expr_mentions_pack(class_ty, env)
+                    || Self::type_expr_mentions_pack(member_ty, env)
+            }
+            CxxTypeExpr::Function { ret, params, .. } => {
+                Self::type_expr_mentions_pack(ret, env)
+                    || params
+                        .iter()
+                        .any(|p| Self::type_expr_mentions_pack(p, env))
+            }
+            CxxTypeExpr::Decltype { expr, .. } => Self::expr_mentions_pack(expr, env),
             _ => false,
         }
     }
 
     pub(super) fn find_pack_arity(expr: &CxxExpr, env: &TemplateSubstEnv) -> Option<usize> {
         match expr {
-            CxxExpr::Name(qn) => {
-                let s = qn.as_single_ident()?;
-                if let Some(v) = env.pack_vars.get(s) {
-                    Some(v.len())
-                } else if let Some(v) = env.nttp_packs.get(s) {
-                    Some(v.len())
-                } else {
-                    env.type_packs.get(s).map(|v| v.len())
-                }
-            }
+            CxxExpr::Name(qn) => Self::qname_pack_arity(qn, env),
             CxxExpr::Unary { expr: e, .. }
             | CxxExpr::Cast { expr: e, .. }
-            | CxxExpr::Member { base: e, .. } => Self::find_pack_arity(e, env),
-            CxxExpr::Binary { lhs, rhs, .. } | CxxExpr::Index { base: lhs, index: rhs } => {
-                Self::find_pack_arity(lhs, env).or_else(|| Self::find_pack_arity(rhs, env))
-            }
+            | CxxExpr::Member { base: e, .. }
+            | CxxExpr::NoexceptExpr(e)
+            | CxxExpr::SizeofExpr(e)
+            | CxxExpr::AlignofExpr(e) => Self::find_pack_arity(e, env),
+            CxxExpr::Binary { lhs, rhs, .. }
+            | CxxExpr::Index { base: lhs, index: rhs }
+            | CxxExpr::MemberPtrAccess {
+                base: lhs,
+                member_ptr: rhs,
+                ..
+            } => Self::find_pack_arity(lhs, env).or_else(|| Self::find_pack_arity(rhs, env)),
             CxxExpr::Ternary {
                 cond,
                 then_e,
@@ -930,8 +1179,57 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::RValueRef(i)
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
-            | CxxTypeExpr::UnderlyingType(i) => Self::find_type_pack_arity(i, env),
+            | CxxTypeExpr::UnderlyingType(i)
+            | CxxTypeExpr::TypeTransform { arg: i, .. } => Self::find_type_pack_arity(i, env),
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => Self::find_type_pack_arity(class_ty, env)
+                .or_else(|| Self::find_type_pack_arity(member_ty, env)),
+            CxxTypeExpr::Function { ret, params, .. } => Self::find_type_pack_arity(ret, env)
+                .or_else(|| params.iter().find_map(|p| Self::find_type_pack_arity(p, env))),
+            CxxTypeExpr::Decltype { expr, .. } => Self::find_pack_arity(expr, env),
             _ => None,
+        }
+    }
+
+    fn subst_qname_pack_elem(
+        &self,
+        qn: &CxxQualName,
+        elem_idx: usize,
+        env: &TemplateSubstEnv,
+    ) -> CxxQualName {
+        let mut global_root = qn.global_root;
+        let mut out_segs: Vec<(String, Option<Vec<CxxTemplateArgExpr>>)> = Vec::new();
+        let mut start_idx = 0usize;
+        if !qn.global_root
+            && qn.segments[0].1.is_none()
+            && let Some(ts) = env.type_packs.get(&qn.segments[0].0)
+            && let CxxTypeExpr::Named(type_qn) = self.cxx_type_to_expr(&ts[elem_idx])
+        {
+            global_root = type_qn.global_root;
+            out_segs.extend(type_qn.segments);
+            start_idx = 1;
+        }
+        for (seg_nm, seg_ta) in &qn.segments[start_idx..] {
+            let new_ta = seg_ta.as_ref().map(|list| {
+                list.iter()
+                    .map(|a| match a {
+                        CxxTemplateArgExpr::Type(t) => {
+                            CxxTemplateArgExpr::Type(self.subst_type_pack_elem(t, elem_idx, env))
+                        }
+                        CxxTemplateArgExpr::Expr(e) => {
+                            CxxTemplateArgExpr::Expr(self.subst_pack_elem(e, elem_idx, env))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect()
+            });
+            out_segs.push((seg_nm.clone(), new_ta));
+        }
+        CxxQualName {
+            global_root,
+            segments: out_segs,
         }
     }
 
@@ -952,7 +1250,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return CxxExpr::IntLit { val, builtin: bty };
                     }
                 }
-                expr.clone()
+                CxxExpr::Name(self.subst_qname_pack_elem(qn, elem_idx, env))
             }
             CxxExpr::Unary { op, expr: e } => CxxExpr::Unary {
                 op: *op,
@@ -1024,9 +1322,27 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxExpr::SizeofType(ty) => {
                 CxxExpr::SizeofType(self.subst_type_pack_elem(ty, elem_idx, env))
             }
+            CxxExpr::SizeofExpr(e) => {
+                CxxExpr::SizeofExpr(Box::new(self.subst_pack_elem(e, elem_idx, env)))
+            }
             CxxExpr::AlignofType(ty) => {
                 CxxExpr::AlignofType(self.subst_type_pack_elem(ty, elem_idx, env))
             }
+            CxxExpr::AlignofExpr(e) => {
+                CxxExpr::AlignofExpr(Box::new(self.subst_pack_elem(e, elem_idx, env)))
+            }
+            CxxExpr::NoexceptExpr(e) => {
+                CxxExpr::NoexceptExpr(Box::new(self.subst_pack_elem(e, elem_idx, env)))
+            }
+            CxxExpr::MemberPtrAccess {
+                base,
+                member_ptr,
+                is_arrow,
+            } => CxxExpr::MemberPtrAccess {
+                base: Box::new(self.subst_pack_elem(base, elem_idx, env)),
+                member_ptr: Box::new(self.subst_pack_elem(member_ptr, elem_idx, env)),
+                is_arrow: *is_arrow,
+            },
             CxxExpr::TypeTrait { kind, args } => CxxExpr::TypeTrait {
                 kind: *kind,
                 args: args
@@ -1098,6 +1414,44 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxTypeExpr::UnderlyingType(i) => {
                 CxxTypeExpr::UnderlyingType(Box::new(self.subst_type_pack_elem(i, elem_idx, env)))
             }
+            CxxTypeExpr::TypeTransform { kind, arg } => CxxTypeExpr::TypeTransform {
+                kind: *kind,
+                arg: Box::new(self.subst_type_pack_elem(arg, elem_idx, env)),
+            },
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => CxxTypeExpr::MemberPtr {
+                class_ty: Box::new(self.subst_type_pack_elem(class_ty, elem_idx, env)),
+                member_ty: Box::new(self.subst_type_pack_elem(member_ty, elem_idx, env)),
+            },
+            CxxTypeExpr::Function {
+                ret,
+                params,
+                is_variadic,
+                is_const,
+                is_volatile,
+                ref_qual,
+                is_noexcept,
+            } => CxxTypeExpr::Function {
+                ret: Box::new(self.subst_type_pack_elem(ret, elem_idx, env)),
+                params: params
+                    .iter()
+                    .map(|p| self.subst_type_pack_elem(p, elem_idx, env))
+                    .collect(),
+                is_variadic: *is_variadic,
+                is_const: *is_const,
+                is_volatile: *is_volatile,
+                ref_qual: *ref_qual,
+                is_noexcept: *is_noexcept,
+            },
+            CxxTypeExpr::Decltype {
+                expr,
+                is_parenthesized_id,
+            } => CxxTypeExpr::Decltype {
+                expr: Box::new(self.subst_pack_elem(expr, elem_idx, env)),
+                is_parenthesized_id: *is_parenthesized_id,
+            },
             other => other.clone(),
         }
     }

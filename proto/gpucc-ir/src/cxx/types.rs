@@ -2,13 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::algebra::ComputeBackend;
+use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::constexpr_eval::{ConstEnv, ConstIntKind, ConstVal};
 use crate::hir::{
-    ExecSpace, HirConstantVar, HirExternFunc, HirFunc, HirGlobalVar, HirTypeTable, StructId,
-    SymLinkage, TypeId,
+    ExecSpace, HirConstantVar, HirExternFunc, HirFnSig, HirFunc, HirGlobalVar, HirTypeTable,
+    StructId, SymLinkage, TypeId,
 };
-use crate::itanium_mangle::{BuiltinType, MangleTemplateArg, MangleType, NameSegment};
+use crate::itanium_mangle::{BuiltinType, FnRefQual, MangleTemplateArg, MangleType, NameSegment};
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -70,6 +70,17 @@ impl ConcreteTemplateArg {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct CxxFnType {
+    pub(super) ret: Box<CxxType>,
+    pub(super) params: Vec<CxxType>,
+    pub(super) is_variadic: bool,
+    pub(super) is_const: bool,
+    pub(super) is_volatile: bool,
+    pub(super) ref_qual: FnRefQual,
+    pub(super) is_noexcept: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum CxxType {
     Builtin(BuiltinType),
     Class(ClassId),
@@ -80,6 +91,13 @@ pub(super) enum CxxType {
     LValueRef(Box<CxxType>),
     RValueRef(Box<CxxType>),
     Array(Box<CxxType>, u32),
+    /// Bare function type `R(Args...) [cv] [ref] [noexcept]`.
+    Function(CxxFnType),
+    /// Pointer-to-member data (`T C::*`) or member function (`R (C::*)(Args...) [cv] [ref] [noexcept]`).
+    MemberPtr {
+        class_ty: Box<CxxType>,
+        member_ty: Box<CxxType>,
+    },
 }
 
 impl CxxType {
@@ -113,8 +131,38 @@ impl CxxType {
     pub(super) fn decay(&self) -> CxxType {
         match self.non_ref().unqualified() {
             CxxType::Array(elem, _) => CxxType::Ptr(elem.clone()),
+            f @ CxxType::Function(_) => CxxType::Ptr(Box::new(f.clone())),
             other => other.clone(),
         }
+    }
+
+    pub(super) fn is_member_ptr(&self) -> bool {
+        matches!(self.unqualified(), CxxType::MemberPtr { .. })
+    }
+
+    pub(super) fn is_member_fn_ptr(&self) -> bool {
+        matches!(
+            self.unqualified(),
+            CxxType::MemberPtr { member_ty, .. } if matches!(member_ty.as_ref(), CxxType::Function(_))
+        )
+    }
+
+    pub(super) fn is_member_data_ptr(&self) -> bool {
+        matches!(
+            self.unqualified(),
+            CxxType::MemberPtr { member_ty, .. } if !matches!(member_ty.as_ref(), CxxType::Function(_))
+        )
+    }
+
+    /// True if `self` can have an lvalue/rvalue reference formed to it (`[defns.referenceable]`).
+    pub(super) fn is_referenceable(&self) -> bool {
+        if self.is_void() {
+            return false;
+        }
+        if let CxxType::Function(ft) = self {
+            return !ft.is_const && !ft.is_volatile && ft.ref_qual == FnRefQual::None;
+        }
+        true
     }
 
     pub(super) fn is_ref(&self) -> bool {
@@ -152,9 +200,10 @@ impl CxxType {
     }
 
     /// Apply top-level `const` in canonical form (`Const(Volatile(T))`, propagating into `Array(elem, N)`
-    /// per ISO C++17 `[dcl.array]/5` and ignoring `cv` on references per `[dcl.ref]/1`).
+    /// per ISO C++17 `[dcl.array]/5`, ignoring `cv` on references per `[dcl.ref]/1`, and ignoring
+    /// `cv` on function types per `[dcl.fct]/7`).
     pub(super) fn with_const(self) -> Self {
-        if self.is_ref() || self.is_const_qualified() {
+        if self.is_ref() || self.is_const_qualified() || matches!(self, CxxType::Function(_)) {
             return self;
         }
         match self {
@@ -164,9 +213,10 @@ impl CxxType {
     }
 
     /// Apply top-level `volatile` in canonical form (`Const(Volatile(T))`, propagating into `Array(elem, N)`
-    /// per ISO C++17 `[dcl.array]/5` and ignoring `cv` on references per `[dcl.ref]/1`).
+    /// per ISO C++17 `[dcl.array]/5`, ignoring `cv` on references per `[dcl.ref]/1`, and ignoring
+    /// `cv` on function types per `[dcl.fct]/7`).
     pub(super) fn with_volatile(self) -> Self {
-        if self.is_ref() || self.is_volatile_qualified() {
+        if self.is_ref() || self.is_volatile_qualified() || matches!(self, CxxType::Function(_)) {
             return self;
         }
         match self {
@@ -244,17 +294,30 @@ impl CxxType {
     }
 
     pub(super) fn const_int_kind(&self) -> Option<ConstIntKind> {
-        Self::const_int_kind_with_enums(self, &[])
+        Self::const_int_kind_for_target(self, &[], false)
     }
 
     pub(super) fn const_int_kind_with_enums(&self, enums: &[ConcreteEnum]) -> Option<ConstIntKind> {
+        Self::const_int_kind_for_target(self, enums, false)
+    }
+
+    pub(super) fn const_int_kind_for_target(
+        &self,
+        enums: &[ConcreteEnum],
+        char_is_unsigned: bool,
+    ) -> Option<ConstIntKind> {
         match self.non_ref().unqualified() {
-            CxxType::Enum(eid) => enums
-                .get(eid.0 as usize)
-                .and_then(|e| CxxType::Builtin(e.underlying_ty).const_int_kind()),
+            CxxType::Enum(eid) => enums.get(eid.0 as usize).and_then(|e| {
+                CxxType::Builtin(e.underlying_ty).const_int_kind_for_target(&[], char_is_unsigned)
+            }),
             CxxType::Builtin(b) => match b {
                 BuiltinType::Bool => Some(ConstIntKind::Bool),
-                BuiltinType::Char | BuiltinType::SChar => Some(ConstIntKind::I8),
+                BuiltinType::Char => Some(if char_is_unsigned {
+                    ConstIntKind::U8
+                } else {
+                    ConstIntKind::I8
+                }),
+                BuiltinType::SChar => Some(ConstIntKind::I8),
                 BuiltinType::UChar => Some(ConstIntKind::U8),
                 BuiltinType::Short => Some(ConstIntKind::I16),
                 BuiltinType::UShort | BuiltinType::Char16 => Some(ConstIntKind::U16),
@@ -272,6 +335,17 @@ impl CxxType {
         }
     }
 
+    pub(super) fn pmf_hir_type(types: &mut HirTypeTable) -> TypeId {
+        types.register_struct(
+            "__cxx_pmf16".to_string(),
+            vec![
+                ("__ptr".to_string(), HirTypeTable::I64),
+                ("__adj".to_string(), HirTypeTable::I64),
+            ],
+            &SequentialBackend,
+        )
+    }
+
     pub(super) fn to_hir_type(
         &self,
         types: &mut HirTypeTable,
@@ -283,12 +357,45 @@ impl CxxType {
                 inner.to_hir_type(types, classes, enums)
             }
             CxxType::Ptr(inner) | CxxType::LValueRef(inner) | CxxType::RValueRef(inner) => {
+                if let CxxType::Function(ft) = inner.unqualified() {
+                    let ret = ft.ret.to_hir_type(types, classes, enums);
+                    let params = ft
+                        .params
+                        .iter()
+                        .map(|p| p.to_hir_type(types, classes, enums))
+                        .collect();
+                    return types.intern_fn_ptr(HirFnSig {
+                        ret,
+                        params,
+                        variadic: ft.is_variadic,
+                    });
+                }
                 let inner_hir = if inner.is_void() {
                     HirTypeTable::I8
                 } else {
                     inner.to_hir_type(types, classes, enums)
                 };
                 types.intern_ptr(inner_hir)
+            }
+            CxxType::Function(ft) => {
+                let ret = ft.ret.to_hir_type(types, classes, enums);
+                let params = ft
+                    .params
+                    .iter()
+                    .map(|p| p.to_hir_type(types, classes, enums))
+                    .collect();
+                types.intern_fn_ptr(HirFnSig {
+                    ret,
+                    params,
+                    variadic: ft.is_variadic,
+                })
+            }
+            CxxType::MemberPtr { member_ty, .. } => {
+                if matches!(member_ty.as_ref(), CxxType::Function(_)) {
+                    Self::pmf_hir_type(types)
+                } else {
+                    HirTypeTable::I64
+                }
             }
             CxxType::Array(elem, len) => {
                 let eh = elem.to_hir_type(types, classes, enums);
@@ -333,9 +440,33 @@ impl CxxType {
             CxxType::Volatile(inner) => {
                 MangleType::Volatile(Box::new(inner.to_mangle_type(classes, enums)))
             }
-            CxxType::Ptr(inner) | CxxType::Array(inner, _) => {
+            CxxType::Ptr(inner) => {
                 MangleType::Ptr(Box::new(inner.to_mangle_type(classes, enums)))
             }
+            CxxType::Array(inner, len) => MangleType::Array {
+                len: (*len > 0).then_some(u64::from(*len)),
+                elem: Box::new(inner.to_mangle_type(classes, enums)),
+            },
+            CxxType::Function(ft) => MangleType::Function {
+                ret: Box::new(ft.ret.to_mangle_type(classes, enums)),
+                params: ft
+                    .params
+                    .iter()
+                    .map(|p| p.to_mangle_type(classes, enums))
+                    .collect(),
+                is_variadic: ft.is_variadic,
+                is_const: ft.is_const,
+                is_volatile: ft.is_volatile,
+                ref_qual: ft.ref_qual,
+                is_noexcept: ft.is_noexcept,
+            },
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => MangleType::MemberPtr {
+                class_ty: Box::new(class_ty.to_mangle_type(classes, enums)),
+                member_ty: Box::new(member_ty.to_mangle_type(classes, enums)),
+            },
             CxxType::LValueRef(inner) => {
                 MangleType::LValueRef(Box::new(inner.to_mangle_type(classes, enums)))
             }
@@ -376,6 +507,35 @@ impl CxxType {
             CxxType::LValueRef(inner) => format!("{}&", inner.display_key(classes, enums)),
             CxxType::RValueRef(inner) => format!("{}&&", inner.display_key(classes, enums)),
             CxxType::Array(inner, len) => format!("{}[{len}]", inner.display_key(classes, enums)),
+            CxxType::Function(ft) => {
+                let ps: Vec<String> = ft
+                    .params
+                    .iter()
+                    .map(|p| p.display_key(classes, enums))
+                    .collect();
+                let var = if ft.is_variadic { ",..." } else { "" };
+                let c = if ft.is_const { " const" } else { "" };
+                let v = if ft.is_volatile { " volatile" } else { "" };
+                let rq = match ft.ref_qual {
+                    FnRefQual::None => "",
+                    FnRefQual::LValue => " &",
+                    FnRefQual::RValue => " &&",
+                };
+                let ne = if ft.is_noexcept { " noexcept" } else { "" };
+                format!(
+                    "{}({}{var}){c}{v}{rq}{ne}",
+                    ft.ret.display_key(classes, enums),
+                    ps.join(",")
+                )
+            }
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => format!(
+                "{} {}::*",
+                member_ty.display_key(classes, enums),
+                class_ty.display_key(classes, enums)
+            ),
         }
     }
 }
@@ -549,6 +709,8 @@ pub(super) struct FuncInstance {
 
 pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) backend: B,
+    /// Target C++ ABI flag (`true` on `aarch64-linux` IHI0059 + unsigned `char`; `false` on `x86_64-linux` SysV + signed `char`).
+    pub(super) is_aarch64: bool,
     pub(super) types: HirTypeTable,
     pub(super) const_env: ConstEnv,
     pub(super) rodata_strings: Vec<String>,
@@ -563,9 +725,15 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) class_groups: HashMap<String, Vec<usize>>, // fq_name -> indices in `class_asts`
     pub(super) func_asts: Vec<CxxFuncAst>,
     pub(super) func_by_short_name: HashMap<String, Vec<usize>>,
+    pub(super) func_friend_class: HashMap<usize, ClassId>,
     pub(super) alias_asts: HashMap<String, CxxAliasAst>,
     pub(super) resolved_aliases: HashMap<String, CxxType>,
+    pub(super) concept_asts: HashMap<String, CxxConceptAst>,
+    pub(super) var_template_asts: Vec<CxxVarTemplateAst>,
+    pub(super) var_template_groups: HashMap<String, Vec<usize>>,
+    pub(super) var_template_cache: HashMap<(String, Vec<ConcreteTemplateArg>), (CxxType, ConstVal)>,
     pub(super) using_namespaces: HashMap<String, Vec<Vec<String>>>,
+    pub(super) using_funcs: HashMap<String, Vec<(Vec<String>, String)>>,
 
     // Concrete monomorphized entities
     pub(super) classes: Vec<ConcreteClass>,
@@ -592,9 +760,10 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
 }
 
 impl<B: ComputeBackend + Clone> CxxCompiler<B> {
-    pub(super) fn new(backend: B) -> Self {
+    pub(super) fn new_with_target(backend: B, is_aarch64: bool) -> Self {
         Self {
             backend,
+            is_aarch64,
             types: HirTypeTable::new(),
             const_env: ConstEnv::new(),
             rodata_strings: Vec::new(),
@@ -607,9 +776,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             class_groups: HashMap::new(),
             func_asts: Vec::new(),
             func_by_short_name: HashMap::new(),
+            func_friend_class: HashMap::new(),
             alias_asts: HashMap::new(),
             resolved_aliases: HashMap::new(),
+            concept_asts: HashMap::new(),
+            var_template_asts: Vec::new(),
+            var_template_groups: HashMap::new(),
+            var_template_cache: HashMap::new(),
             using_namespaces: HashMap::new(),
+            using_funcs: HashMap::new(),
             classes: Vec::new(),
             class_cache: HashMap::new(),
             enums: Vec::new(),
@@ -982,7 +1157,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     ) -> Result<CxxType, String> {
         match texpr {
             CxxTypeExpr::Builtin(b) => Ok(CxxType::Builtin(*b)),
-            CxxTypeExpr::Auto => Err("`auto` requires initializer or return deduction".to_string()),
+            CxxTypeExpr::Auto | CxxTypeExpr::DecltypeAuto | CxxTypeExpr::AutoConstrained(_) => {
+                Err("`auto` / `decltype(auto)` requires initializer or return deduction".to_string())
+            }
             CxxTypeExpr::Const(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
                 Ok(t.with_const())
@@ -997,6 +1174,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxTypeExpr::LValueRef(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                if !t.is_referenceable() {
+                    return Err("cannot form reference to `void` or abominable function type".to_string());
+                }
                 match t {
                     CxxType::LValueRef(_) => Ok(t),
                     CxxType::RValueRef(x) => Ok(CxxType::LValueRef(x)),
@@ -1005,6 +1185,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxTypeExpr::RValueRef(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
+                if !t.is_referenceable() {
+                    return Err("cannot form reference to `void` or abominable function type".to_string());
+                }
                 match t {
                     CxxType::LValueRef(_) | CxxType::RValueRef(_) => Ok(t),
                     other => Ok(CxxType::RValueRef(Box::new(other))),
@@ -1012,13 +1195,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxTypeExpr::Array(elem_e, opt_len_e) => {
                 let elem = self.resolve_type_expr(elem_e, ns, cur_class, env)?;
+                if elem.is_void() || elem.is_ref() || matches!(elem, CxxType::Function(_)) {
+                    return Err("cannot form array of void, reference, or function type".to_string());
+                }
                 let len = if let Some(len_e) = opt_len_e {
                     let locals = env.to_constexpr_locals();
                     let n = self
                         .eval_cxx_constexpr(len_e, ns, cur_class, env, &locals)?
                         .as_i64()?;
-                    if n < 0 {
-                        return Err(format!("negative array bound {n}"));
+                    if n <= 0 {
+                        return Err(format!("non-positive array bound {n}"));
                     }
                     n as u32
                 } else {
@@ -1026,17 +1212,98 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 };
                 Ok(CxxType::Array(Box::new(elem), len))
             }
+            CxxTypeExpr::Function {
+                ret,
+                params,
+                is_variadic,
+                is_const,
+                is_volatile,
+                ref_qual,
+                is_noexcept,
+            } => {
+                let ret_ty = self.resolve_type_expr(ret, ns, cur_class, env)?;
+                if matches!(ret_ty, CxxType::Array(_, _) | CxxType::Function(_)) {
+                    return Err("function cannot return an array or function type".to_string());
+                }
+                let mut resolved_params = Vec::with_capacity(params.len());
+                for p in params {
+                    if let CxxTypeExpr::PackExpand(inner_p) = p {
+                        let mut expanded = Vec::new();
+                        self.expand_template_arg_pack(
+                            &CxxTemplateArgExpr::Type((**inner_p).clone()),
+                            ns,
+                            cur_class,
+                            env,
+                            &mut expanded,
+                        )?;
+                        for item in expanded {
+                            if let CxxTemplateArgExpr::Type(pte) = item {
+                                let pt = self.resolve_type_expr(&pte, ns, cur_class, env)?;
+                                resolved_params.push(Self::normalize_fn_param_type(pt)?);
+                            }
+                        }
+                    } else {
+                        let pt = self.resolve_type_expr(p, ns, cur_class, env)?;
+                        if pt.is_void() && params.len() == 1 {
+                            continue;
+                        }
+                        resolved_params.push(Self::normalize_fn_param_type(pt)?);
+                    }
+                }
+                Ok(CxxType::Function(CxxFnType {
+                    ret: Box::new(ret_ty),
+                    params: resolved_params,
+                    is_variadic: *is_variadic,
+                    is_const: *is_const,
+                    is_volatile: *is_volatile,
+                    ref_qual: *ref_qual,
+                    is_noexcept: *is_noexcept,
+                }))
+            }
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                let c_ty = self.resolve_type_expr(class_ty, ns, cur_class, env)?;
+                if c_ty.is_ref() || !matches!(c_ty.unqualified(), CxxType::Class(_)) {
+                    return Err("pointer-to-member class type must name a class or union".to_string());
+                }
+                let m_ty = self.resolve_type_expr(member_ty, ns, cur_class, env)?;
+                if m_ty.is_void() || m_ty.is_ref() {
+                    return Err("cannot form pointer-to-member to `void` or reference type".to_string());
+                }
+                Ok(CxxType::MemberPtr {
+                    class_ty: Box::new(c_ty.unqualified().clone()),
+                    member_ty: Box::new(m_ty),
+                })
+            }
             CxxTypeExpr::PackExpand(inner) => self.resolve_type_expr(inner, ns, cur_class, env),
             CxxTypeExpr::UnderlyingType(inner) => {
                 let t = self.resolve_type_expr(inner, ns, cur_class, env)?;
                 match *t.unqualified() {
-                    CxxType::Enum(eid) => Ok(CxxType::Builtin(self.enums[eid.0 as usize].underlying_ty)),
+                    CxxType::Enum(eid) => {
+                        Ok(CxxType::Builtin(self.enums[eid.0 as usize].underlying_ty))
+                    }
                     _ => Err("`__underlying_type(T)` requires an enumeration type `T`".to_string()),
                 }
             }
-            CxxTypeExpr::Decltype(expr) => {
+            CxxTypeExpr::TypeTransform { kind, arg } => {
+                let t = self.resolve_type_expr(arg, ns, cur_class, env)?;
+                self.apply_type_transform(*kind, t)
+            }
+            CxxTypeExpr::Decltype {
+                expr,
+                is_parenthesized_id,
+            } => {
                 let empty_locals = HashMap::new();
-                self.infer_expr_type_light(expr, &empty_locals, ns, cur_class, env)
+                self.infer_decltype_unevaluated(
+                    expr,
+                    *is_parenthesized_id,
+                    &empty_locals,
+                    ns,
+                    cur_class,
+                    env,
+                )
             }
             CxxTypeExpr::Named(qn) => {
                 if let Some(single) = qn.as_single_ident() {
@@ -1387,9 +1654,186 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::RValueRef(i)
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
-            | CxxTypeExpr::UnderlyingType(i) => Self::first_type_pack_in_texpr(i, env),
+            | CxxTypeExpr::UnderlyingType(i)
+            | CxxTypeExpr::TypeTransform { arg: i, .. } => Self::first_type_pack_in_texpr(i, env),
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => Self::first_type_pack_in_texpr(class_ty, env)
+                .or_else(|| Self::first_type_pack_in_texpr(member_ty, env)),
+            CxxTypeExpr::Function { ret, params, .. } => Self::first_type_pack_in_texpr(ret, env)
+                .or_else(|| params.iter().find_map(|p| Self::first_type_pack_in_texpr(p, env))),
             _ => None,
         }
+    }
+
+    pub(super) fn normalize_fn_param_type(pt: CxxType) -> Result<CxxType, String> {
+        if pt.is_void() {
+            return Err("`void` is not a valid function parameter type".to_string());
+        }
+        if pt.is_ref() {
+            return Ok(pt);
+        }
+        match pt.unqualified() {
+            CxxType::Array(elem, _) => Ok(CxxType::Ptr(elem.clone())),
+            f @ CxxType::Function(_) => Ok(CxxType::Ptr(Box::new(f.clone()))),
+            other => Ok(other.clone()),
+        }
+    }
+
+    pub(super) fn remove_top_cv(mut ty: CxxType) -> CxxType {
+        if ty.is_ref() {
+            return ty;
+        }
+        if let Some(s) = ty.strip_top_const() {
+            ty = s;
+        }
+        if let Some(s) = ty.strip_top_volatile() {
+            ty = s;
+        }
+        ty
+    }
+
+    pub(super) fn apply_type_transform(
+        &self,
+        kind: TypeTransformKind,
+        ty: CxxType,
+    ) -> Result<CxxType, String> {
+        Ok(match kind {
+            TypeTransformKind::RemoveConst => {
+                if ty.is_ref() {
+                    ty
+                } else {
+                    ty.strip_top_const().unwrap_or(ty)
+                }
+            }
+            TypeTransformKind::RemoveVolatile => {
+                if ty.is_ref() {
+                    ty
+                } else {
+                    ty.strip_top_volatile().unwrap_or(ty)
+                }
+            }
+            TypeTransformKind::RemoveCv => Self::remove_top_cv(ty),
+            TypeTransformKind::RemoveReference => ty.non_ref().clone(),
+            TypeTransformKind::RemoveCvRef => Self::remove_top_cv(ty.non_ref().clone()),
+            TypeTransformKind::RemovePointer => {
+                if !ty.is_ref()
+                    && let CxxType::Ptr(inner) = ty.unqualified()
+                {
+                    (**inner).clone()
+                } else {
+                    ty
+                }
+            }
+            TypeTransformKind::RemoveExtent => match ty {
+                CxxType::Array(elem, _) => *elem,
+                other => other,
+            },
+            TypeTransformKind::RemoveAllExtents => {
+                let mut cur = ty;
+                while let CxxType::Array(elem, _) = cur {
+                    cur = *elem;
+                }
+                cur
+            }
+            TypeTransformKind::AddLValueReference => {
+                if !ty.is_referenceable() {
+                    ty
+                } else {
+                    match ty {
+                        CxxType::LValueRef(_) => ty,
+                        CxxType::RValueRef(inner) => CxxType::LValueRef(inner),
+                        other => CxxType::LValueRef(Box::new(other)),
+                    }
+                }
+            }
+            TypeTransformKind::AddRValueReference => {
+                if !ty.is_referenceable() {
+                    ty
+                } else {
+                    match ty {
+                        CxxType::LValueRef(_) | CxxType::RValueRef(_) => ty,
+                        other => CxxType::RValueRef(Box::new(other)),
+                    }
+                }
+            }
+            TypeTransformKind::AddPointer => {
+                if ty.is_referenceable() || ty.is_void() {
+                    CxxType::Ptr(Box::new(ty.non_ref().clone()))
+                } else {
+                    ty
+                }
+            }
+            TypeTransformKind::Decay => {
+                let u = ty.non_ref().clone();
+                match u {
+                    CxxType::Array(elem, _) => CxxType::Ptr(elem),
+                    f @ CxxType::Function(_) => CxxType::Ptr(Box::new(f)),
+                    other => Self::remove_top_cv(other),
+                }
+            }
+            TypeTransformKind::MakeUnsigned | TypeTransformKind::MakeSigned => {
+                if ty.is_ref() {
+                    return Err("`make_signed`/`make_unsigned` cannot be applied to reference type".to_string());
+                }
+                let has_c = ty.is_const_qualified();
+                let has_v = ty.is_volatile_qualified();
+                let want_unsigned = kind == TypeTransformKind::MakeUnsigned;
+                let base_b = match ty.unqualified() {
+                    CxxType::Builtin(b) => *b,
+                    CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
+                    _ => return Err("`make_signed`/`make_unsigned` requires an integral or enum type".to_string()),
+                };
+                let mapped = match (base_b, want_unsigned) {
+                    (BuiltinType::Char | BuiltinType::SChar | BuiltinType::UChar, true) => {
+                        BuiltinType::UChar
+                    }
+                    (BuiltinType::Char | BuiltinType::SChar | BuiltinType::UChar, false) => {
+                        BuiltinType::SChar
+                    }
+                    (BuiltinType::Short | BuiltinType::UShort | BuiltinType::Char16, true) => {
+                        BuiltinType::UShort
+                    }
+                    (BuiltinType::Short | BuiltinType::UShort | BuiltinType::Char16, false) => {
+                        BuiltinType::Short
+                    }
+                    (
+                        BuiltinType::Int
+                        | BuiltinType::UInt
+                        | BuiltinType::WChar
+                        | BuiltinType::Char32,
+                        true,
+                    ) => BuiltinType::UInt,
+                    (
+                        BuiltinType::Int
+                        | BuiltinType::UInt
+                        | BuiltinType::WChar
+                        | BuiltinType::Char32,
+                        false,
+                    ) => BuiltinType::Int,
+                    (BuiltinType::Long | BuiltinType::ULong, true) => BuiltinType::ULong,
+                    (BuiltinType::Long | BuiltinType::ULong, false) => BuiltinType::Long,
+                    (BuiltinType::LongLong | BuiltinType::ULongLong, true) => {
+                        BuiltinType::ULongLong
+                    }
+                    (BuiltinType::LongLong | BuiltinType::ULongLong, false) => {
+                        BuiltinType::LongLong
+                    }
+                    (BuiltinType::Int128 | BuiltinType::UInt128, true) => BuiltinType::UInt128,
+                    (BuiltinType::Int128 | BuiltinType::UInt128, false) => BuiltinType::Int128,
+                    _ => return Err("`make_signed`/`make_unsigned` disallows `bool` and non-integers".to_string()),
+                };
+                let mut res = CxxType::Builtin(mapped);
+                if has_v {
+                    res = res.with_volatile();
+                }
+                if has_c {
+                    res = res.with_const();
+                }
+                res
+            }
+        })
     }
 
     pub(super) fn cxx_type_to_expr(&self, ty: &CxxType) -> CxxTypeExpr {
@@ -1402,11 +1846,31 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxType::RValueRef(i) => CxxTypeExpr::RValueRef(Box::new(self.cxx_type_to_expr(i))),
             CxxType::Array(i, len) => CxxTypeExpr::Array(
                 Box::new(self.cxx_type_to_expr(i)),
-                Some(Box::new(CxxExpr::IntLit {
-                    val: i128::from(*len),
-                    builtin: BuiltinType::ULong,
-                })),
+                if *len > 0 {
+                    Some(Box::new(CxxExpr::IntLit {
+                        val: i128::from(*len),
+                        builtin: BuiltinType::ULong,
+                    }))
+                } else {
+                    None
+                },
             ),
+            CxxType::Function(ft) => CxxTypeExpr::Function {
+                ret: Box::new(self.cxx_type_to_expr(&ft.ret)),
+                params: ft.params.iter().map(|p| self.cxx_type_to_expr(p)).collect(),
+                is_variadic: ft.is_variadic,
+                is_const: ft.is_const,
+                is_volatile: ft.is_volatile,
+                ref_qual: ft.ref_qual,
+                is_noexcept: ft.is_noexcept,
+            },
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => CxxTypeExpr::MemberPtr {
+                class_ty: Box::new(self.cxx_type_to_expr(class_ty)),
+                member_ty: Box::new(self.cxx_type_to_expr(member_ty)),
+            },
             CxxType::Enum(eid) => {
                 let en = &self.enums[eid.0 as usize];
                 let mut segs: Vec<(String, Option<Vec<CxxTemplateArgExpr>>)> = en
