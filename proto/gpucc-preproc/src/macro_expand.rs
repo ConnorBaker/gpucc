@@ -31,8 +31,10 @@ use std::sync::Arc;
 
 use crate::cond_dyck::{CondDirective, CondDirectiveKind, CondError};
 use crate::expr_eval::{
-    ExprError, has_cpp_attribute_value, has_gnu_attribute_value, is_known_builtin,
+    ExprError, IfEvalEnv, eval_if_tokens, has_cpp_attribute_value, has_gnu_attribute_value,
+    is_known_builtin, parse_int_literal,
 };
+use crate::predefs::{LangMode, PreprocTarget, UtcCivilTimestamp, resolve_source_date_epoch};
 
 /// Hard expansion token budget protecting against exponential billion-laughs macro bombs.
 pub const MAX_EXPANSION_TOKENS: usize = 4_194_304;
@@ -1812,6 +1814,14 @@ pub struct MacroExpander {
     active_macros: HashSet<Arc<str>>,
     /// Nesting depth of [`MacroExpander::expand_tokens`] (argument pre-expansion recurses).
     expand_depth: usize,
+    /// Formatted ISO C `__DATE__` string literal (`"\"Mmm dd yyyy\""`).
+    date_literal: String,
+    /// Formatted ISO C `__TIME__` string literal (`"\"hh:mm:ss\""`).
+    time_literal: String,
+    /// Formatted GNU C/C++ `__TIMESTAMP__` string literal (`"\"Ddd Mmm dd hh:mm:ss yyyy\""`).
+    timestamp_literal: String,
+    /// Root translation unit filename backing `__BASE_FILE__`.
+    base_file: Option<String>,
 }
 
 /// Per-file expansion context (`__FILE__`, `__LINE__` offset, `_Pragma("once")` callback, and
@@ -1842,6 +1852,7 @@ impl Default for MacroExpander {
 
 impl MacroExpander {
     pub fn new() -> Self {
+        let ts = UtcCivilTimestamp::from_unix_seconds(resolve_source_date_epoch());
         Self {
             macros: HashMap::new(),
             counter: 0,
@@ -1849,7 +1860,63 @@ impl MacroExpander {
             warnings: Vec::new(),
             active_macros: HashSet::new(),
             expand_depth: 0,
+            date_literal: ts.date_literal(),
+            time_literal: ts.time_literal(),
+            timestamp_literal: ts.timestamp_literal(),
+            base_file: None,
         }
+    }
+
+    /// Override the UTC Unix timestamp (in seconds) backing `__DATE__`, `__TIME__`, and `__TIMESTAMP__`.
+    pub fn set_source_date_epoch(&mut self, epoch_secs: u64) {
+        let ts = UtcCivilTimestamp::from_unix_seconds(epoch_secs);
+        self.date_literal = ts.date_literal();
+        self.time_literal = ts.time_literal();
+        self.timestamp_literal = ts.timestamp_literal();
+    }
+
+    /// Set the root translation unit filename reported by `__BASE_FILE__`.
+    pub fn set_base_file<S: Into<String>>(&mut self, base_file: S) {
+        self.base_file = Some(base_file.into());
+    }
+
+    /// Return the effective integer value of `__STDC_VERSION__` in the active macro table, if
+    /// defined as a non-negative integer constant expression (e.g. `202311L` -> `Some(202311)`).
+    pub fn active_stdc_version(&self) -> Option<u64> {
+        let def = self.macros.get("__STDC_VERSION__")?;
+        if !matches!(def.kind, MacroKind::ObjectLike) || def.body.is_empty() {
+            return None;
+        }
+        if def.body.len() == 1
+            && let PpTokenKind::PpNumber(ref num) = def.body[0].kind
+        {
+            let val = parse_int_literal(num).ok()?;
+            return (val.is_unsigned || val.as_i64() >= 0).then_some(val.bits);
+        }
+        let mut toks = def.body.clone();
+        for _ in 0..8 {
+            let mut changed = false;
+            let mut next = Vec::with_capacity(toks.len());
+            for t in toks {
+                if let Some(id) = t.as_ident()
+                    && id != "__STDC_VERSION__"
+                    && let Some(m) = self.macros.get(id)
+                    && matches!(m.kind, MacroKind::ObjectLike)
+                {
+                    next.extend(m.body.iter().cloned());
+                    changed = true;
+                } else {
+                    next.push(t);
+                }
+            }
+            toks = next;
+            if !changed {
+                break;
+            }
+        }
+        let env = IfEvalEnv::new(PreprocTarget::X86_64Linux, LangMode::C11);
+        let val = eval_if_tokens(&toks, env).ok()?;
+        (val.is_unsigned || val.as_i64() >= 0).then_some(val.bits)
     }
 
     /// Check whether `name` is defined (including special builtin macros & `#if` operators).
@@ -1860,6 +1927,10 @@ impl MacroExpander {
                 "__FILE__"
                     | "__LINE__"
                     | "__COUNTER__"
+                    | "__DATE__"
+                    | "__TIME__"
+                    | "__TIMESTAMP__"
+                    | "__BASE_FILE__"
                     | "__has_include"
                     | "__has_include_next"
                     | "__has_builtin"
@@ -2102,7 +2173,8 @@ impl MacroExpander {
                 continue;
             }
 
-            // 4. Dynamic builtin macros (`__FILE__`, `__LINE__`, `__COUNTER__`).
+            // 4. Dynamic builtin macros (`__FILE__`, `__LINE__`, `__COUNTER__`, `__DATE__`,
+            //    `__TIME__`, `__TIMESTAMP__`, `__BASE_FILE__`).
             match ident {
                 "__FILE__" if !tok.is_painted("__FILE__") => {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
@@ -2130,6 +2202,57 @@ impl MacroExpander {
                     self.counter += 1;
                     output.push(PpToken::new(
                         PpTokenKind::PpNumber(c.to_string()),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                "__DATE__"
+                    if !tok.is_painted("__DATE__") && !self.macros.contains_key("__DATE__") =>
+                {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    output.push(PpToken::new(
+                        PpTokenKind::StringLit(self.date_literal.clone()),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                "__TIME__"
+                    if !tok.is_painted("__TIME__") && !self.macros.contains_key("__TIME__") =>
+                {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    output.push(PpToken::new(
+                        PpTokenKind::StringLit(self.time_literal.clone()),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                "__TIMESTAMP__"
+                    if !tok.is_painted("__TIMESTAMP__")
+                        && !self.macros.contains_key("__TIMESTAMP__") =>
+                {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    output.push(PpToken::new(
+                        PpTokenKind::StringLit(self.timestamp_literal.clone()),
+                        tok.leading_space,
+                        tok.starts_line,
+                        tok.line,
+                    ));
+                    continue;
+                }
+                "__BASE_FILE__"
+                    if !tok.is_painted("__BASE_FILE__")
+                        && !self.macros.contains_key("__BASE_FILE__") =>
+                {
+                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
+                    let base = self.base_file.as_deref().unwrap_or(ctx.logical_file);
+                    output.push(PpToken::new(
+                        PpTokenKind::StringLit(make_c_string_literal(base)),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
