@@ -19,10 +19,11 @@
 
 use rustc_hash::FxHashMap;
 
+use crate::bidir::{common_arithmetic_type, promoted_expr_type};
 use crate::dialect::{
-    AssignOp, BinOp, CastKind, CatchClause, CatchSlice, CirArena, CirDecl, CirExpr, CirExprKind,
-    CirStmtKind, CleanupAction, CleanupSlice, ExprId, ExprSlice, InitElem, InitElemSlice, Span,
-    StmtId, StmtSlice, SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat, VarId,
+    AssignOp, BinOp, BuiltinId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl, CirExpr,
+    CirExprKind, CirStmtKind, CleanupAction, CleanupSlice, ExprId, ExprSlice, InitElem,
+    InitElemSlice, Span, StmtId, StmtSlice, SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat, VarId,
 };
 use crate::types::{CirType, CirTypeId, CirTypeTable, FloatFormat, TypeQuals};
 
@@ -321,6 +322,11 @@ pub fn walk_fold_expr<F: CirFolder + ?Sized>(
             lhs: folder.fold_expr(arena, lhs),
             rhs: folder.fold_expr(arena, rhs),
         },
+        CirExprKind::PtrDiff { lhs, rhs, stride } => CirExprKind::PtrDiff {
+            lhs: folder.fold_expr(arena, lhs),
+            rhs: folder.fold_expr(arena, rhs),
+            stride,
+        },
         CirExprKind::Unary { op, operand } => CirExprKind::Unary {
             op,
             operand: folder.fold_expr(arena, operand),
@@ -568,6 +574,11 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                     lhs: self.copy_expr(lhs),
                     rhs: self.copy_expr(rhs),
                 },
+                CirExprKind::PtrDiff { lhs, rhs, stride } => CirExprKind::PtrDiff {
+                    lhs: self.copy_expr(lhs),
+                    rhs: self.copy_expr(rhs),
+                    stride,
+                },
                 CirExprKind::Unary { op, operand } => CirExprKind::Unary {
                     op,
                     operand: self.copy_expr(operand),
@@ -689,6 +700,12 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                     arg_ty,
                 },
                 CirExprKind::Builtin(bid, args) => {
+                    let bid = match bid {
+                        BuiltinId::Custom(name) => {
+                            BuiltinId::Custom(self.dst.intern_str(self.src.get_str(name)))
+                        }
+                        other => other,
+                    };
                     let new_args = self.copy_expr_slice(args);
                     CirExprKind::Builtin(bid, new_args)
                 }
@@ -831,6 +848,8 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
         stmt_cache: FxHashMap::default(),
     };
 
+    // Existing temporary names are retained; never reuse their suffixes.
+    comp.dst.next_tmp_id = src.next_tmp_id;
     for v in &src.vars {
         let name = comp.dst.intern_str(src.get_str(v.name));
         comp.dst.push_var(crate::dialect::CirVar { name, ..*v });
@@ -918,7 +937,7 @@ pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId)
             CirDecl::Function { .. } => false,
         },
         CirExprKind::Cast { src, .. } => expr_has_side_effects(arena, types, src),
-        CirExprKind::Binary { lhs, rhs, .. } => {
+        CirExprKind::Binary { lhs, rhs, .. } | CirExprKind::PtrDiff { lhs, rhs, .. } => {
             expr_has_side_effects(arena, types, lhs) || expr_has_side_effects(arena, types, rhs)
         }
         CirExprKind::Unary { op, operand } => {
@@ -1091,7 +1110,8 @@ impl ConstVal {
 
     fn materialize(self, arena: &mut CirArena, ty: CirTypeId, span: Span) -> ExprId {
         match self {
-            Self::Bool(b) => arena.bool_lit(b, span),
+            Self::Bool(b) if ty == CirTypeTable::BOOL => arena.bool_lit(b, span),
+            Self::Bool(b) => arena.uint_lit(u128::from(b), ty, span),
             Self::Int { raw, .. } => arena.push_expr(CirExpr {
                 kind: CirExprKind::IntLit(raw),
                 ty,
@@ -1406,7 +1426,13 @@ fn eval_const_binary(
                     ru as u32
                 };
                 if op == BinOp::Shl {
-                    let shifted = (l_raw & ConstVal::mask_for_bits(l_bits)) << shift_amt;
+                    // Without a language-version flag, only fold signed shifts
+                    // defined even in ISO C11. Unsigned results wrap at l_bits.
+                    if l_signed && l_raw > (ConstVal::mask_for_bits(l_bits) >> 1) >> shift_amt {
+                        return None;
+                    }
+                    let shifted =
+                        (l_raw & ConstVal::mask_for_bits(l_bits)).checked_shl(shift_amt)?;
                     return Some(ConstVal::new_int(shifted, l_bits, l_signed));
                 } else if l_signed {
                     let ls = ConstVal::to_signed_i128(l_raw, l_bits);
@@ -1438,14 +1464,11 @@ fn eval_const_binary(
                     BinOp::Add => check_range(l.checked_add(r)?),
                     BinOp::Sub => check_range(l.checked_sub(r)?),
                     BinOp::Mul => check_range(l.checked_mul(r)?),
-                    BinOp::Div => {
-                        if r == 0 {
-                            return None;
-                        }
-                        check_range(l.checked_div(r)?)
-                    }
+                    BinOp::Div => check_range(l.checked_div(r)?),
                     BinOp::Rem => {
-                        if r == 0 {
+                        // C11 §6.5.5p6: `%` is also undefined if the quotient does
+                        // not fit the *source* type, even when i128 can hold it.
+                        if r == -1 && l_raw == 1u128 << (bits - 1) {
                             return None;
                         }
                         check_range(l.checked_rem(r)?)
@@ -1469,8 +1492,8 @@ fn eval_const_binary(
                     BinOp::Add => Some(ConstVal::new_int(l.wrapping_add(r), bits, false)),
                     BinOp::Sub => Some(ConstVal::new_int(l.wrapping_sub(r), bits, false)),
                     BinOp::Mul => Some(ConstVal::new_int(l.wrapping_mul(r), bits, false)),
-                    BinOp::Div => (r != 0).then(|| ConstVal::new_int(l / r, bits, false)),
-                    BinOp::Rem => (r != 0).then(|| ConstVal::new_int(l % r, bits, false)),
+                    BinOp::Div => Some(ConstVal::new_int(l.checked_div(r)?, bits, false)),
+                    BinOp::Rem => Some(ConstVal::new_int(l.checked_rem(r)?, bits, false)),
                     BinOp::BitAnd => Some(ConstVal::new_int(l & r, bits, false)),
                     BinOp::BitOr => Some(ConstVal::new_int(l | r, bits, false)),
                     BinOp::BitXor => Some(ConstVal::new_int(l ^ r, bits, false)),
@@ -1945,16 +1968,17 @@ impl<'a> DesugarCompoundOpPass<'a> {
         run_mapper_module(self, arena);
     }
 
-    fn ensure_rvalue(arena: &mut CirArena, expr_id: ExprId) -> ExprId {
+    fn ensure_rvalue(&self, arena: &mut CirArena, expr_id: ExprId) -> ExprId {
         let e = arena.expr(expr_id);
         if e.value_cat.is_glvalue() {
+            let ty = self.types.non_ref_unqualified(e.ty);
             arena.push_expr(CirExpr {
                 kind: CirExprKind::Cast {
                     kind: CastKind::LValueToRValue,
                     src: expr_id,
-                    target_ty: e.ty,
+                    target_ty: ty,
                 },
-                ty: e.ty,
+                ty,
                 value_cat: ValueCat::PRValue,
                 span: e.span,
             })
@@ -2034,95 +2058,16 @@ impl<'a> DesugarCompoundOpPass<'a> {
         })
     }
 
-    fn compute_arithmetic_type(&mut self, lhs_ty: CirTypeId, rhs_ty: CirTypeId, bin_op: BinOp) -> CirTypeId {
-        let lu = self.types.non_ref_unqualified(lhs_ty);
-        let ru = self.types.non_ref_unqualified(rhs_ty);
-        if self.types.is_pointer(lu) || self.types.is_vector(lu) {
-            return lu;
-        }
-        let promote = |tbl: &CirTypeTable, t: CirTypeId| -> CirTypeId {
-            match *tbl.get(t) {
-                CirType::Bool => CirTypeTable::I32,
-                CirType::Int { bits, .. } if bits < 32 => CirTypeTable::I32,
-                CirType::Enum(eid) => {
-                    let under = tbl.unqualified(tbl.enum_def(eid).underlying_ty);
-                    match *tbl.get(under) {
-                        CirType::Bool => CirTypeTable::I32,
-                        CirType::Int { bits, .. } if bits < 32 => CirTypeTable::I32,
-                        _ => under,
-                    }
-                }
-                _ => t,
-            }
-        };
-        let lp = promote(self.types, lu);
-        if matches!(bin_op, BinOp::Shl | BinOp::Shr) {
-            return lp;
-        }
-        let rp = promote(self.types, ru);
-        if lp == rp {
-            return lp;
-        }
-        match (*self.types.get(lp), *self.types.get(rp)) {
-            (
-                CirType::Float {
-                    bits: lb,
-                    format: lf,
-                },
-                CirType::Float {
-                    bits: rb,
-                    format: rf,
-                },
-            ) => {
-                if lb == 16 && rb == 16 && lf != rf {
-                    CirTypeTable::F32
-                } else if lb >= rb {
-                    lp
-                } else {
-                    rp
-                }
-            }
-            (CirType::Float { .. }, _) => lp,
-            (_, CirType::Float { .. }) => rp,
-            (
-                CirType::Int {
-                    bits: lb,
-                    signed: ls,
-                },
-                CirType::Int {
-                    bits: rb,
-                    signed: rs,
-                },
-            ) => {
-                if ls == rs {
-                    if lb >= rb { lp } else { rp }
-                } else if !ls && lb >= rb {
-                    lp
-                } else if !rs && rb >= lb {
-                    rp
-                } else if ls && lb > rb {
-                    lp
-                } else if rs && rb > lb {
-                    rp
-                } else {
-                    let max_b = lb.max(rb);
-                    self.types.intern_int(max_b, false)
-                }
-            }
-            _ => lp,
-        }
-    }
-
     fn build_updated_value(
         &mut self,
         arena: &mut CirArena,
         bin_op: BinOp,
         old_rval: ExprId,
         rhs_rval: ExprId,
-        lhs_ty: CirTypeId,
+        lhs: ExprId,
         span: Span,
     ) -> ExprId {
-        let lhs_u = self.types.non_ref_unqualified(lhs_ty);
+        let lhs_u = self.types.non_ref_unqualified(arena.expr(old_rval).ty);
         let rhs_u = self.types.non_ref_unqualified(arena.expr(rhs_rval).ty);
 
         if self.types.is_pointer(lhs_u) {
@@ -2166,10 +2111,12 @@ impl<'a> DesugarCompoundOpPass<'a> {
             });
         }
 
-        let comp_ty = self.compute_arithmetic_type(lhs_u, rhs_u, bin_op);
+        let lp = promoted_expr_type(self.types, arena, lhs, lhs_u);
+        let rp = promoted_expr_type(self.types, arena, rhs_rval, rhs_u);
+        let comp_ty = common_arithmetic_type(self.types, lp, rp, bin_op).unwrap_or(lp);
         let lhs_conv = self.scalar_cast(arena, old_rval, comp_ty, span);
         let rhs_conv = if matches!(bin_op, BinOp::Shl | BinOp::Shr) {
-            rhs_rval
+            self.scalar_cast(arena, rhs_rval, rp, span)
         } else {
             self.scalar_cast(arena, rhs_rval, comp_ty, span)
         };
@@ -2210,12 +2157,13 @@ impl<'a> DesugarCompoundOpPass<'a> {
                     span,
                 })
             }
+            CirType::Ptr { .. } => arena.int_lit(1, CirTypeTable::I64, span),
             _ => arena.int_lit(1, CirTypeTable::I32, span),
         }
     }
 
     fn mask_to_bitfield_width(
-        &self,
+        &mut self,
         arena: &mut CirArena,
         val: ExprId,
         record: crate::types::RecordId,
@@ -2227,7 +2175,6 @@ impl<'a> DesugarCompoundOpPass<'a> {
             .types
             .record_layout(record)
             .and_then(|l| l.bitfields.get(bitfield_idx as usize))
-            .cloned()
         else {
             return val;
         };
@@ -2260,47 +2207,182 @@ impl<'a> DesugarCompoundOpPass<'a> {
         if bf.bit_width == 0 || bf.bit_width >= storage_bits {
             return val;
         }
-        if bf.is_signed {
-            let shift = i128::from(storage_bits - bf.bit_width);
-            let sh_amt1 = arena.int_lit(shift, CirTypeTable::I32, span);
-            let shl = arena.push_expr(CirExpr {
+        let width = bf.bit_width;
+        let signed = bf.is_signed;
+        // Use unsigned shifts to avoid signed overflow, including for negative
+        // inputs. Work at least at int width so re-checking cannot change the
+        // shift width via integer promotion. The right shift is arithmetic.
+        let bits = storage_bits.max(32);
+        let unsigned_ty = self.types.intern_int(bits, false);
+        let unsigned = self.scalar_cast(arena, val, unsigned_ty, span);
+        let normalized = if signed {
+            let shift = arena.int_lit(i128::from(bits - width), CirTypeTable::I32, span);
+            let shifted = arena.push_expr(CirExpr {
                 kind: CirExprKind::Binary {
                     op: BinOp::Shl,
-                    lhs: val,
-                    rhs: sh_amt1,
+                    lhs: unsigned,
+                    rhs: shift,
                 },
-                ty: lhs_ty,
+                ty: unsigned_ty,
                 value_cat: ValueCat::PRValue,
                 span,
             });
-            let sh_amt2 = arena.int_lit(shift, CirTypeTable::I32, span);
+            let signed_ty = self.types.intern_int(bits, true);
+            let sign_bit = self.scalar_cast(arena, shifted, signed_ty, span);
             arena.push_expr(CirExpr {
                 kind: CirExprKind::Binary {
                     op: BinOp::Shr,
-                    lhs: shl,
-                    rhs: sh_amt2,
+                    lhs: sign_bit,
+                    rhs: shift,
                 },
-                ty: lhs_ty,
+                ty: signed_ty,
                 value_cat: ValueCat::PRValue,
                 span,
             })
         } else {
-            let mask_val = (1u128 << bf.bit_width) - 1;
-            let mask_lit = arena.uint_lit(mask_val, lhs_ty, span);
+            let mask = arena.uint_lit(ConstVal::mask_for_bits(width), unsigned_ty, span);
             arena.push_expr(CirExpr {
                 kind: CirExprKind::Binary {
                     op: BinOp::BitAnd,
-                    lhs: val,
-                    rhs: mask_lit,
+                    lhs: unsigned,
+                    rhs: mask,
                 },
-                ty: lhs_ty,
+                ty: unsigned_ty,
                 value_cat: ValueCat::PRValue,
                 span,
             })
-        }
+        };
+        self.scalar_cast(arena, normalized, lhs_ty, span)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Ordinary and bitfield updates have identical sequencing. Bind the
+    /// containing object, not the (non-addressable) bitfield, in the latter case.
+    fn desugar_addressable_update(
+        &mut self,
+        arena: &mut CirArena,
+        lhs: ExprId,
+        bin_op: BinOp,
+        rhs_rval: ExprId,
+        is_post: bool,
+        result: CirExpr,
+    ) -> ExprId {
+        let span = result.span;
+        let lhs_expr = arena.expr(lhs);
+        let object_ty = if lhs_expr.ty.is_known() {
+            lhs_expr.ty
+        } else {
+            result.ty
+        };
+        let lhs_ty = self.types.non_ref_unqualified(object_ty);
+        let (object, arrow, field) = match lhs_expr.kind {
+            CirExprKind::BitfieldAccess {
+                base,
+                is_arrow,
+                record,
+                bitfield_idx,
+            } => (base, is_arrow, Some((record, bitfield_idx))),
+            _ => (lhs, false, None),
+        };
+        let base = arena.expr(object);
+        let (ptr_ty, addr_init) = if arrow {
+            let ptr = self.ensure_rvalue(arena, object);
+            (arena.expr(ptr).ty, ptr)
+        } else {
+            let addr_space = match base.kind {
+                CirExprKind::VarRef(v) => arena.var(v).addr_space,
+                CirExprKind::GlobalRef(d) => match *arena.decl(d) {
+                    CirDecl::GlobalVar { addr_space, .. } => addr_space,
+                    _ => Default::default(),
+                },
+                _ => Default::default(),
+            };
+            let ptr_ty = self
+                .types
+                .intern_ptr_ext(base.ty, addr_space, TypeQuals::NONE);
+            let addr = arena.push_expr(CirExpr {
+                kind: CirExprKind::Unary {
+                    op: UnaryOp::AddrOf,
+                    operand: object,
+                },
+                ty: ptr_ty,
+                value_cat: ValueCat::PRValue,
+                span,
+            });
+            (ptr_ty, addr)
+        };
+        let ptr_tmp = arena.fresh_temp_var("lv_ptr", ptr_ty, span);
+        let ptr = Self::var_rval(arena, ptr_tmp, ptr_ty, span);
+        let lv = arena.push_expr(CirExpr {
+            kind: match field {
+                Some((record, bitfield_idx)) => CirExprKind::BitfieldAccess {
+                    base: ptr,
+                    record,
+                    bitfield_idx,
+                    is_arrow: true,
+                },
+                None => CirExprKind::Unary {
+                    op: UnaryOp::Deref,
+                    operand: ptr,
+                },
+            },
+            ty: object_ty,
+            value_cat: ValueCat::LValue,
+            span,
+        });
+        let normalize = |pass: &mut Self, arena: &mut CirArena, value| match field {
+            Some((record, index)) => {
+                pass.mask_to_bitfield_width(arena, value, record, index, lhs_ty, span)
+            }
+            None => value,
+        };
+        let loaded = self.ensure_rvalue(arena, lv);
+        let old = normalize(self, arena, loaded);
+        // Snapshot only after truncation/sign extension, before either the store
+        // or the computation. Both consumers use the same single load.
+        let old_tmp = is_post.then(|| arena.fresh_temp_var("post_old", lhs_ty, span));
+        let input = old_tmp.map_or(old, |tmp| Self::var_rval(arena, tmp, lhs_ty, span));
+        let computed = self.build_updated_value(arena, bin_op, input, rhs_rval, lhs, span);
+        let new = normalize(self, arena, computed);
+        let store = arena.push_expr(CirExpr {
+            kind: CirExprKind::Assign {
+                op: AssignOp::Assign,
+                lhs: lv,
+                rhs: new,
+            },
+            ..result
+        });
+        let body = if let Some(tmp_var) = old_tmp {
+            let saved = Self::var_rval(arena, tmp_var, lhs_ty, span);
+            let comma = arena.push_expr(CirExpr {
+                kind: CirExprKind::Binary {
+                    op: BinOp::Comma,
+                    lhs: store,
+                    rhs: saved,
+                },
+                ..result
+            });
+            arena.push_expr(CirExpr {
+                kind: CirExprKind::LetTmp {
+                    tmp_var,
+                    init: old,
+                    body: comma,
+                },
+                ..result
+            })
+        } else {
+            // Assignment yields the stored value in C, the modified lvalue in C++.
+            store
+        };
+        arena.push_expr(CirExpr {
+            kind: CirExprKind::LetTmp {
+                tmp_var: ptr_tmp,
+                init: addr_init,
+                body,
+            },
+            ..result
+        })
+    }
+
     fn desugar_lvalue_update(
         &mut self,
         arena: &mut CirArena,
@@ -2308,162 +2390,18 @@ impl<'a> DesugarCompoundOpPass<'a> {
         bin_op: BinOp,
         rhs_rval: ExprId,
         is_post: bool,
-        out_ty: CirTypeId,
-        span: Span,
+        result: CirExpr,
     ) -> ExprId {
+        let span = result.span;
         let lhs_expr = arena.expr(lhs);
         let lhs_ty = self.types.non_ref_unqualified(if lhs_expr.ty.is_known() {
             lhs_expr.ty
         } else {
-            out_ty
+            result.ty
         });
 
         match lhs_expr.kind {
-            // Case 1: Bitfield lvalue (`base.bf` or `base->bf`) — bind `&base` (or `base`) once!
-            CirExprKind::BitfieldAccess {
-                base,
-                record,
-                bitfield_idx,
-                is_arrow,
-            } => {
-                let rec_ty = self.types.record_type_id(record);
-                let rec_ptr_ty = if is_arrow && arena.expr(base).ty.is_known() {
-                    self.types.non_ref_unqualified(arena.expr(base).ty)
-                } else {
-                    let base_as = match *self.types.get(self.types.non_ref_unqualified(
-                        if arena.expr(base).ty.is_known() {
-                            arena.expr(base).ty
-                        } else {
-                            rec_ty
-                        },
-                    )) {
-                        CirType::Ptr { addr_space, .. } => addr_space,
-                        _ => crate::types::AddrSpace::Default,
-                    };
-                    self.types.intern_ptr_ext(rec_ty, base_as, TypeQuals::NONE)
-                };
-
-                let addr_init = if is_arrow {
-                    Self::ensure_rvalue(arena, base)
-                } else {
-                    arena.push_expr(CirExpr {
-                        kind: CirExprKind::Unary {
-                            op: UnaryOp::AddrOf,
-                            operand: base,
-                        },
-                        ty: rec_ptr_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    })
-                };
-
-                let ptr_tmp = arena.fresh_temp_var("bf_ptr", rec_ptr_ty, span);
-                let make_bf_lv = |ar: &mut CirArena| -> ExprId {
-                    let pr = Self::var_rval(ar, ptr_tmp, rec_ptr_ty, span);
-                    ar.push_expr(CirExpr {
-                        kind: CirExprKind::BitfieldAccess {
-                            base: pr,
-                            record,
-                            bitfield_idx,
-                            is_arrow: true,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::LValue,
-                        span,
-                    })
-                };
-
-                let bf_lv_read = make_bf_lv(arena);
-                let old_rval = Self::ensure_rvalue(arena, bf_lv_read);
-
-                let body = if is_post {
-                    let old_tmp = arena.fresh_temp_var("bf_old", lhs_ty, span);
-                    let old_tmp_rv1 = Self::var_rval(arena, old_tmp, lhs_ty, span);
-                    let raw_new_val = self.build_updated_value(
-                        arena,
-                        bin_op,
-                        old_tmp_rv1,
-                        rhs_rval,
-                        lhs_ty,
-                        span,
-                    );
-                    let new_val = self.mask_to_bitfield_width(
-                        arena,
-                        raw_new_val,
-                        record,
-                        bitfield_idx,
-                        lhs_ty,
-                        span,
-                    );
-                    let bf_lv_write = make_bf_lv(arena);
-                    let store = arena.push_expr(CirExpr {
-                        kind: CirExprKind::Assign {
-                            op: AssignOp::Assign,
-                            lhs: bf_lv_write,
-                            rhs: new_val,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    });
-                    let old_tmp_rv2 = Self::var_rval(arena, old_tmp, lhs_ty, span);
-                    let comma = arena.push_expr(CirExpr {
-                        kind: CirExprKind::Binary {
-                            op: BinOp::Comma,
-                            lhs: store,
-                            rhs: old_tmp_rv2,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    });
-                    arena.push_expr(CirExpr {
-                        kind: CirExprKind::LetTmp {
-                            tmp_var: old_tmp,
-                            init: old_rval,
-                            body: comma,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    })
-                } else {
-                    let raw_new_val =
-                        self.build_updated_value(arena, bin_op, old_rval, rhs_rval, lhs_ty, span);
-                    let new_val = self.mask_to_bitfield_width(
-                        arena,
-                        raw_new_val,
-                        record,
-                        bitfield_idx,
-                        lhs_ty,
-                        span,
-                    );
-                    let bf_lv_write = make_bf_lv(arena);
-                    arena.push_expr(CirExpr {
-                        kind: CirExprKind::Assign {
-                            op: AssignOp::Assign,
-                            lhs: bf_lv_write,
-                            rhs: new_val,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    })
-                };
-
-                arena.push_expr(CirExpr {
-                    kind: CirExprKind::LetTmp {
-                        tmp_var: ptr_tmp,
-                        init: addr_init,
-                        body,
-                    },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
-                })
-            }
-
-            // Case 2: SIMD vector-lane lvalue (`vec[idx]`) — bind BOTH `&vec` and `idx` once,
+            // SIMD vector-lane lvalue (`vec[idx]`) — bind BOTH `&vec` and `idx` once,
             // then perform functional lane update `*vec_ptr = VectorInsertLane(*vec_ptr, idx_tmp, new_val)`.
             CirExprKind::VectorSubscript {
                 vec_expr,
@@ -2471,7 +2409,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
             } => {
                 let vec_ty = self.types.non_ref_unqualified(arena.expr(vec_expr).ty);
                 let vec_ptr_ty = self.types.intern_ptr(vec_ty);
-                let idx_rval_init = Self::ensure_rvalue(arena, lane_index);
+                let idx_rval_init = self.ensure_rvalue(arena, lane_index);
                 let idx_ty = self.types.non_ref_unqualified(arena.expr(idx_rval_init).ty);
 
                 let addr_init = arena.push_expr(CirExpr {
@@ -2511,22 +2449,16 @@ impl<'a> DesugarCompoundOpPass<'a> {
                     value_cat: ValueCat::LValue,
                     span,
                 });
-                let old_lane_rv = Self::ensure_rvalue(arena, lane_lv);
+                let old_lane_rv = self.ensure_rvalue(arena, lane_lv);
                 let old_tmp = arena.fresh_temp_var("lane_old", lhs_ty, span);
 
                 let old_tmp_rv1 = Self::var_rval(arena, old_tmp, lhs_ty, span);
-                let computed_new = self.build_updated_value(
-                    arena,
-                    bin_op,
-                    old_tmp_rv1,
-                    rhs_rval,
-                    lhs_ty,
-                    span,
-                );
+                let computed_new =
+                    self.build_updated_value(arena, bin_op, old_tmp_rv1, rhs_rval, lhs, span);
                 let new_tmp = arena.fresh_temp_var("lane_new", lhs_ty, span);
 
                 let vec_lv_read = deref_vec_lv(arena);
-                let vec_rv_read = Self::ensure_rvalue(arena, vec_lv_read);
+                let vec_rv_read = self.ensure_rvalue(arena, vec_lv_read);
                 let idx_rv_2 = Self::var_rval(arena, idx_tmp, idx_ty, span);
                 let new_tmp_rv1 = Self::var_rval(arena, new_tmp, lhs_ty, span);
                 let inserted_vec = arena.push_expr(CirExpr {
@@ -2553,6 +2485,8 @@ impl<'a> DesugarCompoundOpPass<'a> {
 
                 let yielded = if is_post {
                     Self::var_rval(arena, old_tmp, lhs_ty, span)
+                } else if result.value_cat.is_glvalue() {
+                    lane_lv
                 } else {
                     Self::var_rval(arena, new_tmp, lhs_ty, span)
                 };
@@ -2562,9 +2496,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                         lhs: vec_store,
                         rhs: yielded,
                     },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
+                    ..result
                 });
                 let let_new = arena.push_expr(CirExpr {
                     kind: CirExprKind::LetTmp {
@@ -2572,9 +2504,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                         init: computed_new,
                         body: comma,
                     },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
+                    ..result
                 });
                 let let_old = arena.push_expr(CirExpr {
                     kind: CirExprKind::LetTmp {
@@ -2582,9 +2512,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                         init: old_lane_rv,
                         body: let_new,
                     },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
+                    ..result
                 });
                 let let_idx = arena.push_expr(CirExpr {
                     kind: CirExprKind::LetTmp {
@@ -2592,9 +2520,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                         init: idx_rval_init,
                         body: let_old,
                     },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
+                    ..result
                 });
                 arena.push_expr(CirExpr {
                     kind: CirExprKind::LetTmp {
@@ -2602,112 +2528,11 @@ impl<'a> DesugarCompoundOpPass<'a> {
                         init: addr_init,
                         body: let_idx,
                     },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
+                    ..result
                 })
             }
 
-            // Case 3: General addressable lvalue (`x`, `*p`, `arr[f()]`, `s.field`, `p->field`)
-            // — bind `ptr_tmp = &lhs` once via `LetTmp`!
-            _ => {
-                let ptr_ty = self.types.intern_ptr(lhs_ty);
-                let addr_init = arena.push_expr(CirExpr {
-                    kind: CirExprKind::Unary {
-                        op: UnaryOp::AddrOf,
-                        operand: lhs,
-                    },
-                    ty: ptr_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
-                });
-                let ptr_tmp = arena.fresh_temp_var("lv_ptr", ptr_ty, span);
-                let make_deref_lv = |ar: &mut CirArena| -> ExprId {
-                    let pr = Self::var_rval(ar, ptr_tmp, ptr_ty, span);
-                    ar.push_expr(CirExpr {
-                        kind: CirExprKind::Unary {
-                            op: UnaryOp::Deref,
-                            operand: pr,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::LValue,
-                        span,
-                    })
-                };
-
-                let deref_read = make_deref_lv(arena);
-                let old_rval = Self::ensure_rvalue(arena, deref_read);
-
-                let body = if is_post {
-                    let old_tmp = arena.fresh_temp_var("post_old", lhs_ty, span);
-                    let old_tmp_rv1 = Self::var_rval(arena, old_tmp, lhs_ty, span);
-                    let new_val = self.build_updated_value(
-                        arena,
-                        bin_op,
-                        old_tmp_rv1,
-                        rhs_rval,
-                        lhs_ty,
-                        span,
-                    );
-                    let deref_write = make_deref_lv(arena);
-                    let store = arena.push_expr(CirExpr {
-                        kind: CirExprKind::Assign {
-                            op: AssignOp::Assign,
-                            lhs: deref_write,
-                            rhs: new_val,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    });
-                    let old_tmp_rv2 = Self::var_rval(arena, old_tmp, lhs_ty, span);
-                    let comma = arena.push_expr(CirExpr {
-                        kind: CirExprKind::Binary {
-                            op: BinOp::Comma,
-                            lhs: store,
-                            rhs: old_tmp_rv2,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    });
-                    arena.push_expr(CirExpr {
-                        kind: CirExprKind::LetTmp {
-                            tmp_var: old_tmp,
-                            init: old_rval,
-                            body: comma,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    })
-                } else {
-                    let new_val =
-                        self.build_updated_value(arena, bin_op, old_rval, rhs_rval, lhs_ty, span);
-                    let deref_write = make_deref_lv(arena);
-                    arena.push_expr(CirExpr {
-                        kind: CirExprKind::Assign {
-                            op: AssignOp::Assign,
-                            lhs: deref_write,
-                            rhs: new_val,
-                        },
-                        ty: lhs_ty,
-                        value_cat: ValueCat::PRValue,
-                        span,
-                    })
-                };
-
-                arena.push_expr(CirExpr {
-                    kind: CirExprKind::LetTmp {
-                        tmp_var: ptr_tmp,
-                        init: addr_init,
-                        body,
-                    },
-                    ty: lhs_ty,
-                    value_cat: ValueCat::PRValue,
-                    span,
-                })
-            }
+            _ => self.desugar_addressable_update(arena, lhs, bin_op, rhs_rval, is_post, result),
         }
     }
 }
@@ -2720,8 +2545,8 @@ impl CirMapper for DesugarCompoundOpPass<'_> {
                 let Some(bin_op) = op.compound_bin_op() else {
                     return id;
                 };
-                let rhs_rv = Self::ensure_rvalue(arena, rhs);
-                self.desugar_lvalue_update(arena, lhs, bin_op, rhs_rv, false, expr.ty, expr.span)
+                let rhs_rv = self.ensure_rvalue(arena, rhs);
+                self.desugar_lvalue_update(arena, lhs, bin_op, rhs_rv, false, expr)
             }
             CirExprKind::Unary {
                 op:
@@ -2740,7 +2565,7 @@ impl CirMapper for DesugarCompoundOpPass<'_> {
                     expr.ty
                 };
                 let one = self.unit_delta(arena, lhs_ty, expr.span);
-                self.desugar_lvalue_update(arena, operand, bin_op, one, is_post, expr.ty, expr.span)
+                self.desugar_lvalue_update(arena, operand, bin_op, one, is_post, expr)
             }
             _ => id,
         }
@@ -3065,6 +2890,7 @@ mod tests {
             | CirExprKind::BitfieldAccess { base: src, .. }
             | CirExprKind::CompoundLiteral { init: src, .. } => count_calls(arena, src),
             CirExprKind::Binary { lhs, rhs, .. }
+            | CirExprKind::PtrDiff { lhs, rhs, .. }
             | CirExprKind::Assign { lhs, rhs, .. }
             | CirExprKind::Subscript {
                 base: lhs,
@@ -3115,6 +2941,7 @@ mod tests {
                 has_any_compound_or_incdec(arena, src)
             }
             CirExprKind::Binary { lhs, rhs, .. }
+            | CirExprKind::PtrDiff { lhs, rhs, .. }
             | CirExprKind::Subscript {
                 base: lhs,
                 index: rhs,

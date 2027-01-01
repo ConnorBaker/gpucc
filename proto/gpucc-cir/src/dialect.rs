@@ -189,6 +189,11 @@ pub enum CastKind {
     BitCast,
     PtrToInt,
     IntToPtr,
+    /// Construct a null pointer or `nullptr_t` value, not an integer reinterpretation.
+    NullToPointer,
+    /// Semantic null member pointer (Itanium data: `-1`; function: null function
+    /// component, with an unspecified adjustment), not a bitcast of `nullptr`.
+    NullToMemberPointer,
     ArrayToPtrDecay,
     FuncToPtrDecay,
     LValueToRValue,
@@ -416,6 +421,13 @@ pub enum CirExprKind {
         op: BinOp,
         lhs: ExprId,
         rhs: ExprId,
+    },
+    /// C/C++ pointer subtraction in *elements*: signed byte difference divided
+    /// exactly by the nonzero `stride` (`sizeof(*lhs)`, or 1 for GNU void pointers).
+    PtrDiff {
+        lhs: ExprId,
+        rhs: ExprId,
+        stride: u64,
     },
     Unary {
         op: UnaryOp,
@@ -670,7 +682,7 @@ pub struct CirArena {
     strings: Vec<String>,
     string_map: FxHashMap<String, StrId>,
     byte_literals: Vec<Vec<u8>>,
-    next_tmp_id: u32,
+    pub(crate) next_tmp_id: u32,
 }
 
 impl CirArena {

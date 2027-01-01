@@ -21,7 +21,7 @@ use crate::dialect::{
     AssignOp, BinOp, BuiltinId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind, CirStmtKind,
     CleanupAction, DeclId, ExprId, InitDesignator, Span, StmtId, UnaryOp, ValueCat, VarId,
 };
-use crate::types::{AddrSpace, CirType, CirTypeId, CirTypeTable, FloatFormat, RecordId, TypeQuals};
+use crate::types::{AddrSpace, CirType, CirTypeId, CirTypeTable, RecordId, TypeQuals};
 
 /// Evaluation mode distinguishing potentially-evaluated runtime code from unevaluated type queries.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,6 +71,10 @@ pub enum TypeError {
         span: Span,
     },
     PointerArithmeticOnIncompleteType {
+        pointee: CirTypeId,
+        span: Span,
+    },
+    PointerArithmeticOnZeroSizeType {
         pointee: CirTypeId,
         span: Span,
     },
@@ -132,11 +136,104 @@ impl core::fmt::Display for TypeError {
 
 impl std::error::Error for TypeError {}
 
+/// Shared with update lowering: compute the promotions before an lvalue is
+/// hidden behind a temporary or a bitfield-width normalization expression.
+pub(crate) fn promoted_expr_type(
+    types: &CirTypeTable,
+    arena: &CirArena,
+    expr_id: ExprId,
+    ty: CirTypeId,
+) -> CirTypeId {
+    let mut cur = expr_id;
+    if let CirExprKind::Cast {
+        kind: CastKind::LValueToRValue,
+        src,
+        ..
+    } = arena.expr(cur).kind
+    {
+        cur = src;
+    }
+    if let CirExprKind::BitfieldAccess {
+        record,
+        bitfield_idx,
+        ..
+    } = arena.expr(cur).kind
+        && let Some(bf) = types
+            .record_layout(record)
+            .and_then(|l| l.bitfields.get(bitfield_idx as usize))
+    {
+        if bf.is_bool || bf.bit_width < 32 || (bf.bit_width == 32 && bf.is_signed) {
+            return CirTypeTable::I32;
+        }
+        if bf.bit_width == 32 && !bf.is_signed {
+            return CirTypeTable::U32;
+        }
+    }
+    types.integer_promotion(ty)
+}
+
+/// Usual scalar arithmetic conversions after integer promotion. Shifts take
+/// the promoted left operand type independently of the count type.
+pub(crate) fn common_arithmetic_type(
+    types: &CirTypeTable,
+    lp: CirTypeId,
+    rp: CirTypeId,
+    op: BinOp,
+) -> Option<CirTypeId> {
+    if matches!(op, BinOp::Shl | BinOp::Shr) {
+        return Some(lp);
+    }
+    if lp == rp {
+        return Some(lp);
+    }
+
+    match (*types.get(lp), *types.get(rp)) {
+        (
+            CirType::Float {
+                bits: lb,
+                format: lf,
+            },
+            CirType::Float {
+                bits: rb,
+                format: rf,
+            },
+        ) => {
+            if lb == 16 && rb == 16 && lf != rf {
+                Some(CirTypeTable::F32)
+            } else if lb >= rb {
+                Some(lp)
+            } else {
+                Some(rp)
+            }
+        }
+        (CirType::Float { .. }, _) => Some(lp),
+        (_, CirType::Float { .. }) => Some(rp),
+        (
+            CirType::Int {
+                bits: lb,
+                signed: ls,
+            },
+            CirType::Int {
+                bits: rb,
+                signed: rs,
+            },
+        ) => {
+            // Rank is width for the supported fixed-width integers. A wider
+            // signed operand represents every value of the narrower unsigned
+            // operand. For equal widths, the unsigned type wins.
+            Some(if (lb, !ls) >= (rb, !rs) { lp } else { rp })
+        }
+        _ => None,
+    }
+}
+
 /// Pure bidirectional typechecker over `(&mut CirTypeTable, &mut CirArena)`.
 pub struct TypeChecker<'a> {
     pub types: &'a mut CirTypeTable,
     /// True when enforcing C++17/20 rules (e.g. conditional lvalue preservation, strict `void*`, `decltype`).
     pub cxx_mode: bool,
+    /// Opt in to GNU `void*` arithmetic with a one-byte stride (off in ISO mode).
+    pub gnu_void_pointer_arithmetic: bool,
     mode: EvalMode,
     current_return_ty: Option<CirTypeId>,
     odr_used_decls: FxHashSet<DeclId>,
@@ -148,6 +245,7 @@ impl<'a> TypeChecker<'a> {
         Self {
             types,
             cxx_mode,
+            gnu_void_pointer_arithmetic: false,
             mode: EvalMode::PotentiallyEvaluated,
             current_return_ty: None,
             odr_used_decls: FxHashSet::default(),
@@ -238,20 +336,7 @@ impl<'a> TypeChecker<'a> {
     /// C11 §6.3.1.1 / C++20 `[conv.prom]` integer promotion (`bool`, `i8`, `u8`, `i16`, `u16`, and
     /// small enums promote to `I32`).
     pub fn integer_promote_type(&self, ty: CirTypeId) -> CirTypeId {
-        let u = self.types.non_ref_unqualified(ty);
-        match *self.types.get(u) {
-            CirType::Bool => CirTypeTable::I32,
-            CirType::Int { bits, .. } if bits < 32 => CirTypeTable::I32,
-            CirType::Enum(eid) => {
-                let under = self.types.unqualified(self.types.enum_def(eid).underlying_ty);
-                match *self.types.get(under) {
-                    CirType::Bool => CirTypeTable::I32,
-                    CirType::Int { bits, .. } if bits < 32 => CirTypeTable::I32,
-                    _ => under,
-                }
-            }
-            _ => u,
-        }
+        self.types.integer_promotion(ty)
     }
 
     /// Expression-sensitive C11 §6.3.1.1p2 / C++20 `[conv.prom]/3` integer promotion, promoting
@@ -262,33 +347,7 @@ impl<'a> TypeChecker<'a> {
         expr_id: ExprId,
         ty: CirTypeId,
     ) -> CirTypeId {
-        let mut cur = expr_id;
-        if let CirExprKind::Cast {
-            kind: CastKind::LValueToRValue,
-            src,
-            ..
-        } = arena.expr(cur).kind
-        {
-            cur = src;
-        }
-        if let CirExprKind::BitfieldAccess {
-            record,
-            bitfield_idx,
-            ..
-        } = arena.expr(cur).kind
-            && let Some(bf) = self
-                .types
-                .record_layout(record)
-                .and_then(|l| l.bitfields.get(bitfield_idx as usize))
-        {
-            if bf.is_bool || bf.bit_width < 32 || (bf.bit_width == 32 && bf.is_signed) {
-                return CirTypeTable::I32;
-            }
-            if bf.bit_width == 32 && !bf.is_signed {
-                return CirTypeTable::U32;
-            }
-        }
-        self.integer_promote_type(ty)
+        promoted_expr_type(self.types, arena, expr_id, ty)
     }
 
     /// Pure C11 §6.3.1.8 / C++20 `[expr.arith.conv]` + GNU SIMD vector-scalar broadcast type computation.
@@ -376,65 +435,12 @@ impl<'a> TypeChecker<'a> {
                 span,
             });
         }
-        if matches!(op, BinOp::Shl | BinOp::Shr) {
-            return Ok(lp);
-        }
-        if lp == rp {
-            return Ok(lp);
-        }
-
-        match (*self.types.get(lp), *self.types.get(rp)) {
-            (
-                CirType::Float {
-                    bits: lb,
-                    format: lf,
-                },
-                CirType::Float {
-                    bits: rb,
-                    format: rf,
-                },
-            ) => {
-                if lb == 16 && rb == 16 && lf != rf {
-                    Ok(CirTypeTable::F32)
-                } else if lb >= rb {
-                    Ok(lp)
-                } else {
-                    Ok(rp)
-                }
-            }
-            (CirType::Float { .. }, _) => Ok(lp),
-            (_, CirType::Float { .. }) => Ok(rp),
-            (
-                CirType::Int {
-                    bits: lb,
-                    signed: ls,
-                },
-                CirType::Int {
-                    bits: rb,
-                    signed: rs,
-                },
-            ) => {
-                if ls == rs {
-                    Ok(if lb >= rb { lp } else { rp })
-                } else if !ls && lb >= rb {
-                    Ok(lp)
-                } else if !rs && rb >= lb {
-                    Ok(rp)
-                } else if ls && lb > rb {
-                    Ok(lp)
-                } else if rs && rb > lb {
-                    Ok(rp)
-                } else {
-                    Ok(self.types.intern_int(lb.max(rb), false))
-                }
-            }
-            _ => Err(TypeError::InvalidBinaryOperands {
-                op,
-                lhs: lhs_ty,
-                rhs: rhs_ty,
-                span,
-            }),
-        }
+        common_arithmetic_type(self.types, lp, rp, op).ok_or(TypeError::InvalidBinaryOperands {
+            op,
+            lhs: lhs_ty,
+            rhs: rhs_ty,
+            span,
+        })
     }
 
     fn vector_comparison_mask_type(&mut self, vec_ty: CirTypeId) -> CirTypeId {
@@ -449,7 +455,7 @@ impl<'a> TypeChecker<'a> {
     }
 
     /// Pointer element stride in bytes (`sizeof(*ptr)`), rejecting pointer arithmetic on
-    /// incomplete or `void` pointees!
+    /// incomplete or zero-size objects. Only the explicit GNU extension permits `void*`.
     pub fn pointer_elem_stride(&self, ptr_ty: CirTypeId, span: Span) -> Result<u64, TypeError> {
         let u = self.types.non_ref_unqualified(ptr_ty);
         let CirType::Ptr { pointee, .. } = *self.types.get(u) else {
@@ -458,10 +464,73 @@ impl<'a> TypeChecker<'a> {
                 span,
             });
         };
+        if self.gnu_void_pointer_arithmetic && self.types.is_void(pointee) {
+            return Ok(1);
+        }
         if !self.types.is_complete(pointee) {
             return Err(TypeError::PointerArithmeticOnIncompleteType { pointee, span });
         }
-        Ok(self.types.size_of(pointee))
+        let stride = self.types.size_of(pointee);
+        if stride == 0 {
+            return Err(TypeError::PointerArithmeticOnZeroSizeType { pointee, span });
+        }
+        Ok(stride)
+    }
+
+    fn pointer_difference_stride(
+        &self,
+        lhs: CirTypeId,
+        rhs: CirTypeId,
+        span: Span,
+    ) -> Result<u64, TypeError> {
+        if let (
+            CirType::Ptr {
+                pointee: l,
+                addr_space: ls,
+                ..
+            },
+            CirType::Ptr {
+                pointee: r,
+                addr_space: rs,
+                ..
+            },
+        ) = (*self.types.get(lhs), *self.types.get(rhs))
+            && ls == rs
+            && self.types.unqualified(l) == self.types.unqualified(r)
+        {
+            return self.pointer_elem_stride(lhs, span);
+        }
+        Err(TypeError::InvalidBinaryOperands {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+            span,
+        })
+    }
+
+    fn is_pointer_like(&self, ty: CirTypeId) -> bool {
+        matches!(
+            *self.types.get(ty),
+            CirType::Ptr { .. }
+                | CirType::NullPtr
+                | CirType::MemberDataPtr { .. }
+                | CirType::MemberFuncPtr { .. }
+        )
+    }
+
+    fn check_pointer_comparison(
+        &self,
+        op: BinOp,
+        lhs: CirTypeId,
+        rhs: CirTypeId,
+        span: Span,
+    ) -> Result<(), TypeError> {
+        if !matches!(op, BinOp::Eq | BinOp::Ne)
+            && !(self.types.is_pointer(lhs) && self.types.is_pointer(rhs))
+        {
+            return Err(TypeError::InvalidBinaryOperands { op, lhs, rhs, span });
+        }
+        Ok(())
     }
 
     fn decay_type(&mut self, ty: CirTypeId) -> CirTypeId {
@@ -474,11 +543,9 @@ impl<'a> TypeChecker<'a> {
     }
 
     fn is_null_pointer_constant(&self, arena: &CirArena, expr_id: ExprId, ty: CirTypeId) -> bool {
-        if matches!(*self.types.get(self.types.non_ref_unqualified(ty)), CirType::NullPtr) {
-            return true;
-        }
-        matches!(arena.expr(expr_id).kind, CirExprKind::NullPtrLit | CirExprKind::IntLit(0))
-            && (self.types.is_integer(ty) || !ty.is_known())
+        self.types.non_ref_unqualified(ty) == CirTypeTable::NULLPTR
+            || (matches!(arena.expr(expr_id).kind, CirExprKind::IntLit(0))
+                && self.types.is_integer(ty))
     }
 
     fn emit_cast(&self, arena: &mut CirArena, kind: CastKind, src: ExprId, target_ty: CirTypeId, span: Span) -> ExprId {
@@ -596,19 +663,20 @@ impl<'a> TypeChecker<'a> {
 
         // 2. Null-pointer constant to pointer / member-pointer / `nullptr_t` conversion.
         let dst_u = self.types.non_ref_unqualified(expected_ty);
-        if self.is_null_pointer_constant(arena, expr_id, actual_ty) {
-            match *self.types.get(dst_u) {
-                CirType::NullPtr => return Ok(expr_id),
-                CirType::Ptr { .. } => {
-                    let rval = self.ensure_rvalue_mut(arena, expr_id);
-                    return Ok(self.emit_cast(arena, CastKind::IntToPtr, rval, dst_u, span));
-                }
-                CirType::MemberDataPtr { .. } | CirType::MemberFuncPtr { .. } => {
-                    let rval = self.ensure_rvalue_mut(arena, expr_id);
-                    return Ok(self.emit_cast(arena, CastKind::BitCast, rval, dst_u, span));
-                }
-                _ => {}
+        if self.is_null_pointer_constant(arena, expr_id, actual_ty) && self.is_pointer_like(dst_u) {
+            let rval = self.ensure_rvalue_mut(arena, expr_id);
+            let src_u = self.types.non_ref_unqualified(arena.expr(rval).ty);
+            if src_u == dst_u {
+                return Ok(rval);
             }
+            let kind = match *self.types.get(dst_u) {
+                CirType::MemberDataPtr { .. } | CirType::MemberFuncPtr { .. } => {
+                    CastKind::NullToMemberPointer
+                }
+                CirType::Ptr { .. } if self.types.is_integer(src_u) => CastKind::IntToPtr,
+                _ => CastKind::NullToPointer,
+            };
+            return Ok(self.emit_cast(arena, kind, rval, dst_u, span));
         }
 
         // 3. Decay / lvalue-to-rvalue conversion.
@@ -1160,23 +1228,31 @@ impl<'a> TypeChecker<'a> {
                         let u = self.types.non_ref_unqualified(op_ty);
                         if self.types.is_pointer(u) {
                             let _ = self.pointer_elem_stride(u, span)?;
-                        } else if !self.types.is_arithmetic(u) && !self.types.is_vector(u) {
+                        } else if (self.cxx_mode && self.types.is_bool(u))
+                            || (!self.types.is_arithmetic(u) && !self.types.is_vector(u))
+                        {
                             return Err(TypeError::InvalidUnaryOperand {
                                 op,
                                 operand: op_ty,
                                 span,
                             });
                         }
-                        let cat = if self.cxx_mode
-                            && matches!(op, UnaryOp::PreInc | UnaryOp::PreDec)
-                        {
-                            ValueCat::LValue
-                        } else {
-                            ValueCat::PRValue
-                        };
-                        (u, cat)
+                        let cat =
+                            if self.cxx_mode && matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
+                                ValueCat::LValue
+                            } else {
+                                ValueCat::PRValue
+                            };
+                        (if cat == ValueCat::LValue { op_ty } else { u }, cat)
                     }
                 }
+            }
+            CirExprKind::PtrDiff { lhs, rhs, .. } => {
+                let lt = self.synth(arena, lhs)?;
+                let rt = self.synth(arena, rhs)?;
+                let stride = self.pointer_difference_stride(lt, rt, span)?;
+                arena.expr_mut(expr_id).kind = CirExprKind::PtrDiff { lhs, rhs, stride };
+                (CirTypeTable::I64, ValueCat::PRValue)
             }
             CirExprKind::Binary { op, lhs, rhs } => {
                 let _raw_lt = self.synth(arena, lhs)?;
@@ -1266,32 +1342,17 @@ impl<'a> TypeChecker<'a> {
                         && self.types.is_pointer(lt)
                         && self.types.is_pointer(rt)
                     {
-                        let _ = self.pointer_elem_stride(lt, span)?;
-                        let (CirType::Ptr { pointee: p1, .. }, CirType::Ptr { pointee: p2, .. }) =
-                            (*self.types.get(lt), *self.types.get(rt))
-                        else {
-                            unreachable!()
-                        };
-                        if self.types.unqualified(p1) != self.types.unqualified(p2) {
-                            return Err(TypeError::InvalidBinaryOperands {
-                                op,
-                                lhs: lt,
-                                rhs: rt,
-                                span,
-                            });
-                        }
-                        arena.expr_mut(expr_id).kind = CirExprKind::Binary {
-                            op,
+                        let stride = self.pointer_difference_stride(lt, rt, span)?;
+                        arena.expr_mut(expr_id).kind = CirExprKind::PtrDiff {
                             lhs: l_rv,
                             rhs: r_rv,
+                            stride,
                         };
                         (CirTypeTable::I64, ValueCat::PRValue)
                     } else if op.is_comparison()
-                        && (self.types.is_pointer(lt)
-                            || self.types.is_pointer(rt)
-                            || matches!(*self.types.get(lt), CirType::NullPtr)
-                            || matches!(*self.types.get(rt), CirType::NullPtr))
+                        && (self.is_pointer_like(lt) || self.is_pointer_like(rt))
                     {
+                        self.check_pointer_comparison(op, lt, rt, span)?;
                         let common_ptr =
                             self.common_pointer_type(arena, l_rv, lt, r_rv, rt, span)?;
                         let cl = self.coerce(arena, l_rv, lt, common_ptr)?;
@@ -1323,8 +1384,7 @@ impl<'a> TypeChecker<'a> {
                         let cr = if matches!(op, BinOp::Shl | BinOp::Shr)
                             && !self.types.is_vector(common)
                         {
-                            let r_prom = self.integer_promote_type(rt);
-                            self.coerce(arena, r_rv, rt, r_prom)?
+                            self.coerce(arena, r_rv, rt, r_eff)?
                         } else {
                             self.coerce(arena, r_rv, rt, common)?
                         };
@@ -1392,7 +1452,7 @@ impl<'a> TypeChecker<'a> {
                 } else {
                     ValueCat::PRValue
                 };
-                (lhs_u, cat)
+                (if cat == ValueCat::LValue { lt } else { lhs_u }, cat)
             }
             CirExprKind::Call { callee, args } => {
                 let raw_callee_ty = self.synth(arena, callee)?;
@@ -1443,21 +1503,18 @@ impl<'a> TypeChecker<'a> {
                     let new_aid = if i < sig.params.len() {
                         self.check(arena, aid, sig.params[i])?
                     } else {
-                        // Default argument promotions for C/C++ variadic `...` arguments:
-                        // integer promotion + `float`/`fp16`/`bf16` -> `double` (`F64`).
-                        let _ = self.synth(arena, aid)?;
+                        // Default promotions apply only after the last named parameter.
+                        self.synth(arena, aid)?;
                         let rv = self.ensure_rvalue_mut(arena, aid);
-                        let rv_ty = self.types.non_ref_unqualified(arena.expr(rv).ty);
-                        match *self.types.get(rv_ty) {
-                            CirType::Float { bits, .. } if bits <= 32 => {
-                                self.coerce(arena, rv, rv_ty, CirTypeTable::F64)?
-                            }
-                            _ if self.types.is_integral_or_unscoped_enum(rv_ty) => {
-                                let prom = self.integer_promote_type(rv_ty);
-                                self.coerce(arena, rv, rv_ty, prom)?
-                            }
-                            _ => rv,
-                        }
+                        let ty = self.types.non_ref_unqualified(arena.expr(rv).ty);
+                        let promoted = if ty == CirTypeTable::NULLPTR {
+                            self.types.intern_ptr(CirTypeTable::VOID)
+                        } else if self.types.is_integral_or_unscoped_enum(ty) {
+                            self.integer_promote_expr_type(arena, rv, ty)
+                        } else {
+                            self.types.default_argument_promotion(ty)
+                        };
+                        self.coerce(arena, rv, ty, promoted)?
                     };
                     args_changed |= new_aid != aid;
                     checked_args.push(new_aid);
@@ -1724,11 +1781,7 @@ impl<'a> TypeChecker<'a> {
                         && (self.types.is_arithmetic(u2) || self.types.is_vector(u2))
                     {
                         self.usual_arithmetic_type(u1, u2, span, BinOp::Add)?
-                    } else if self.types.is_pointer(u1)
-                        || self.types.is_pointer(u2)
-                        || matches!(*self.types.get(u1), CirType::NullPtr)
-                        || matches!(*self.types.get(u2), CirType::NullPtr)
-                    {
+                    } else if self.is_pointer_like(u1) || self.is_pointer_like(u2) {
                         self.common_pointer_type(arena, t_rv, u1, e_rv, u2, span)?
                     } else {
                         return Err(TypeError::IncompatibleConditionalBranches {
@@ -1873,10 +1926,10 @@ impl<'a> TypeChecker<'a> {
         if n1 && n2 {
             return Ok(CirTypeTable::NULLPTR);
         }
-        if n1 && self.types.is_pointer(t2) {
+        if (n1 || t1 == t2) && self.is_pointer_like(t2) {
             return Ok(t2);
         }
-        if n2 && self.types.is_pointer(t1) {
+        if n2 && self.is_pointer_like(t1) {
             return Ok(t1);
         }
         let (
@@ -2026,7 +2079,7 @@ impl<'a> TypeChecker<'a> {
                         let res = if self.types.is_vector(dt) {
                             dt
                         } else {
-                            self.integer_promote_type(dt)
+                            self.integer_promote_expr_type(arena, operand, dt)
                         };
                         Ok((res, ValueCat::PRValue))
                     }
@@ -2038,18 +2091,32 @@ impl<'a> TypeChecker<'a> {
                         },
                         ValueCat::PRValue,
                     )),
-                    UnaryOp::PreInc | UnaryOp::PreDec => Ok((
-                        self.types.non_ref_unqualified(ot),
-                        if self.cxx_mode {
-                            ValueCat::LValue
+                    UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
+                        let u = self.types.non_ref_unqualified(ot);
+                        if self.types.is_pointer(u) {
+                            self.pointer_elem_stride(u, span)?;
+                        } else if (self.cxx_mode && self.types.is_bool(u))
+                            || (!self.types.is_arithmetic(u) && !self.types.is_vector(u))
+                        {
+                            return Err(TypeError::InvalidUnaryOperand {
+                                op,
+                                operand: ot,
+                                span,
+                            });
+                        }
+                        if self.cxx_mode && matches!(op, UnaryOp::PreInc | UnaryOp::PreDec) {
+                            Ok((ot, ValueCat::LValue))
                         } else {
-                            ValueCat::PRValue
-                        },
-                    )),
-                    UnaryOp::PostInc | UnaryOp::PostDec => {
-                        Ok((self.types.non_ref_unqualified(ot), ValueCat::PRValue))
+                            Ok((u, ValueCat::PRValue))
+                        }
                     }
                 }
+            }
+            CirExprKind::PtrDiff { lhs, rhs, .. } => {
+                let (lt, _) = self.synth_pure_inner(arena, lhs)?;
+                let (rt, _) = self.synth_pure_inner(arena, rhs)?;
+                self.pointer_difference_stride(lt, rt, span)?;
+                Ok((CirTypeTable::I64, ValueCat::PRValue))
             }
             CirExprKind::Binary { op, lhs, rhs } => {
                 let (lt_raw, _) = self.synth_pure_inner(arena, lhs)?;
@@ -2075,19 +2142,27 @@ impl<'a> TypeChecker<'a> {
                 }
                 let lt = self.decay_type(lt_raw);
                 let rt = self.decay_type(rt_raw);
-                if op == BinOp::Add && self.types.is_pointer(lt) {
-                    return Ok((lt, ValueCat::PRValue));
-                }
-                if op == BinOp::Add && self.types.is_pointer(rt) {
-                    return Ok((rt, ValueCat::PRValue));
-                }
                 if op == BinOp::Sub && self.types.is_pointer(lt) && self.types.is_pointer(rt) {
+                    self.pointer_difference_stride(lt, rt, span)?;
                     return Ok((CirTypeTable::I64, ValueCat::PRValue));
                 }
-                if op == BinOp::Sub && self.types.is_pointer(lt) {
+                if matches!(op, BinOp::Add | BinOp::Sub)
+                    && self.types.is_pointer(lt)
+                    && self.types.is_integral_or_unscoped_enum(rt)
+                {
+                    self.pointer_elem_stride(lt, span)?;
                     return Ok((lt, ValueCat::PRValue));
                 }
-                if op.is_comparison() && (self.types.is_pointer(lt) || self.types.is_pointer(rt)) {
+                if op == BinOp::Add
+                    && self.types.is_pointer(rt)
+                    && self.types.is_integral_or_unscoped_enum(lt)
+                {
+                    self.pointer_elem_stride(rt, span)?;
+                    return Ok((rt, ValueCat::PRValue));
+                }
+                if op.is_comparison() && (self.is_pointer_like(lt) || self.is_pointer_like(rt)) {
+                    self.check_pointer_comparison(op, lt, rt, span)?;
+                    self.common_pointer_type(arena, lhs, lt, rhs, rt, span)?;
                     return Ok((
                         if self.cxx_mode {
                             CirTypeTable::BOOL
@@ -2097,7 +2172,9 @@ impl<'a> TypeChecker<'a> {
                         ValueCat::PRValue,
                     ));
                 }
-                let common = self.usual_arithmetic_type(lt, rt, span, op)?;
+                let lp = self.integer_promote_expr_type(arena, lhs, lt);
+                let rp = self.integer_promote_expr_type(arena, rhs, rt);
+                let common = self.usual_arithmetic_type(lp, rp, span, op)?;
                 if op.is_comparison() {
                     if self.types.is_vector(common) {
                         Ok((self.vector_comparison_mask_type(common), ValueCat::PRValue))
@@ -2118,7 +2195,11 @@ impl<'a> TypeChecker<'a> {
             CirExprKind::Assign { lhs, .. } => {
                 let (lt, _) = self.synth_pure_inner(arena, lhs)?;
                 Ok((
-                    self.types.non_ref_unqualified(lt),
+                    if self.cxx_mode {
+                        lt
+                    } else {
+                        self.types.non_ref_unqualified(lt)
+                    },
                     if self.cxx_mode {
                         ValueCat::LValue
                     } else {
@@ -2205,7 +2286,16 @@ impl<'a> TypeChecker<'a> {
                 let (it_raw, _) = self.synth_pure_inner(arena, index)?;
                 let bt = self.decay_type(bt_raw);
                 let it = self.decay_type(it_raw);
-                let ptr_ty = if self.types.is_pointer(bt) { bt } else { it };
+                let ptr_ty = if self.types.is_pointer(bt)
+                    && self.types.is_integral_or_unscoped_enum(it)
+                {
+                    bt
+                } else if self.types.is_pointer(it) && self.types.is_integral_or_unscoped_enum(bt) {
+                    it
+                } else {
+                    return Err(TypeError::InvalidSubscriptBase { base_ty: bt, span });
+                };
+                self.pointer_elem_stride(ptr_ty, span)?;
                 let CirType::Ptr { pointee, .. } = *self.types.get(ptr_ty) else {
                     return Err(TypeError::InvalidSubscriptBase { base_ty: bt, span });
                 };
@@ -2416,7 +2506,7 @@ impl<'a> TypeChecker<'a> {
             CirStmtKind::Switch { cond, cases } => {
                 let raw_ct = self.synth(arena, cond)?;
                 let c_rv = self.ensure_rvalue_mut(arena, cond);
-                let prom = self.integer_promote_type(raw_ct);
+                let prom = self.integer_promote_expr_type(arena, c_rv, raw_ct);
                 let c_prom = self.coerce(arena, c_rv, arena.expr(c_rv).ty, prom)?;
                 if c_prom != cond {
                     arena.stmt_mut(stmt_id).kind = CirStmtKind::Switch {
@@ -2521,9 +2611,6 @@ impl<'a> TypeChecker<'a> {
         Ok(())
     }
 }
-
-#[allow(unused_imports)]
-use FloatFormat as _;
 
 #[cfg(test)]
 mod tests {

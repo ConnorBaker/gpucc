@@ -159,6 +159,8 @@ pub struct TargetLayoutConfig {
     /// Whether zero-width bitfields (`int : 0;`) contribute their storage-unit alignment to the enclosing record
     /// (`true` per AAPCS64 §8.1.8.2; `false` per SysV AMD64 §3.1.2).
     pub zero_width_bitfield_affects_align: bool,
+    /// Largest integer alignment used for an oversized C++ bitfield (Itanium §2.4).
+    pub max_wide_bitfield_align: u32,
 }
 
 impl TargetLayoutConfig {
@@ -171,6 +173,7 @@ impl TargetLayoutConfig {
             long_double: (128, FloatFormat::Ieee),
             unnamed_bitfield_affects_align: true,
             zero_width_bitfield_affects_align: true,
+            max_wide_bitfield_align: 16,
         }
     }
 
@@ -183,6 +186,7 @@ impl TargetLayoutConfig {
             long_double: (80, FloatFormat::X87Extended),
             unnamed_bitfield_affects_align: false,
             zero_width_bitfield_affects_align: false,
+            max_wide_bitfield_align: 8,
         }
     }
 
@@ -195,6 +199,7 @@ impl TargetLayoutConfig {
             long_double: (64, FloatFormat::Ieee),
             unnamed_bitfield_affects_align: false,
             zero_width_bitfield_affects_align: false,
+            max_wide_bitfield_align: 8,
         }
     }
 }
@@ -215,14 +220,14 @@ pub enum LayoutError {
     },
     IncompleteMemberType(CirTypeId),
     IncompleteBaseRecord(RecordId),
+    DuplicateBaseRecord(RecordId),
     UnionCannotHaveBases,
     UnionCannotBePolymorphic,
     FlexibleArrayNotLastMember,
     FlexibleArrayInUnion,
-    BitfieldInvalidWidth {
-        bit_width: u16,
-        storage_bits: u16,
-    },
+    FlexibleArrayInAggregate(CirTypeId),
+    NamedZeroWidthBitfield,
+    BitfieldInvalidWidth { bit_width: u16, storage_bits: u16 },
     BitfieldNonIntegralType(CirTypeId),
     OverAlignedArrayElement {
         elem_size: u64,
@@ -246,6 +251,7 @@ impl core::fmt::Display for LayoutError {
             Self::IncompleteBaseRecord(rid) => {
                 write!(f, "base class `{rid:?}` is incomplete")
             }
+            Self::DuplicateBaseRecord(rid) => write!(f, "duplicate direct base class `{rid:?}`"),
             Self::UnionCannotHaveBases => write!(f, "a `union` cannot inherit from base classes"),
             Self::UnionCannotBePolymorphic => {
                 write!(f, "a `union` cannot declare virtual functions")
@@ -256,6 +262,11 @@ impl core::fmt::Display for LayoutError {
             Self::FlexibleArrayInUnion => {
                 write!(f, "flexible array member is not permitted directly inside a union")
             }
+            Self::FlexibleArrayInAggregate(ty) => write!(
+                f,
+                "type `{ty:?}` contains a flexible array and cannot be an array element or structure member"
+            ),
+            Self::NamedZeroWidthBitfield => write!(f, "a zero-width bitfield must be unnamed"),
             Self::BitfieldInvalidWidth {
                 bit_width,
                 storage_bits,
@@ -394,7 +405,10 @@ pub struct RecordSpecialMembers {
     pub has_nontrivial_move_ctor: bool,
     pub has_nontrivial_dtor: bool,
     /// Whether this record is "POD for the purpose of layout" under Itanium C++ ABI §2.2
-    /// (`true` => derived classes do NOT reuse tail padding; `false` => derived classes reuse `data_size`).
+    /// (`true` reserves `total_size`; otherwise a derived class uses `non_virtual_size`,
+    /// which excludes tail padding and virtual bases). Set this to `false` for
+    /// non-POD properties not represented in `RecordSpec`, e.g. a user-provided
+    /// default constructor. Dynamic classes are recognized automatically.
     pub is_pod_for_layout: bool,
 }
 
@@ -609,30 +623,168 @@ pub struct BaseSubobjectLayout {
 /// Authoritative computed layout for a complete `struct`, `class`, or `union`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordLayout {
-    /// Non-virtual data size (`nvsize` / `dsize`) before tail padding (`0` for empty C++ classes).
+    /// Occupied bytes before final tail padding (`0` for empty C++ classes). For a POD
+    /// base, Itanium §2.2 reserves the full `total_size` even if this value is smaller.
     pub data_size: u64,
-    /// `sizeof(T)`: aligned total byte size (`1` for empty C++ classes, `0` for empty GNU C structs).
+    /// Itanium §2.4 `nvsize` and `nvalign`: extent and alignment when embedded as a
+    /// non-empty base, excluding virtual bases allocated by the most-derived class.
+    pub non_virtual_size: u64,
+    pub non_virtual_align: u32,
+    /// `sizeof(T)`: aligned total byte size (at least `1` for C++ classes, `0` for empty GNU C structs).
     pub total_size: u64,
     /// `_Alignof(T)` (power of two `>= 1`).
     pub align: u32,
+    /// Maximum top-level member alignment before a record-wide alignment override
+    /// (AAPCS64 §5.9 natural alignment of a composite).
+    pub member_align: u32,
     /// Maximum natural alignment across all non-bitfield scalar leaves inside this record.
     pub max_natural_leaf_align: u32,
     /// Closed-form [`AffineAlign`] monoid transfer function `x -> align_up(x, align) + total_size`.
     pub affine_monoid: AffineAlign,
-    /// `Some(0)` when polymorphic (either via own `vptr` or shared primary base `vptr`).
+    /// `Some(0)` for dynamic classes (own `vptr` or shared primary base `vptr`).
     pub vptr_offset: Option<u64>,
     pub introduces_own_vptr: bool,
+    /// Direct bases, indexed in declaration order.
     pub bases: Vec<BaseSubobjectLayout>,
+    /// All virtual bases in inheritance graph order, each at its complete-object offset.
+    pub virtual_bases: Vec<BaseSubobjectLayout>,
     pub fields: Vec<FieldLayout>,
     pub bitfields: Vec<BitfieldLayout>,
     pub member_order: Vec<RecordMemberIndex>,
+    /// Direct flexible array member, or a union containing such a record.
     pub has_flexible_array: bool,
     /// True iff at least one non-bitfield member (directly or transitively) resides at a non-naturally-aligned offset.
     pub has_unaligned_fields: bool,
-    /// True iff this is a C++ class with zero data/vptr/non-zero-bitfields (`sizeof == 1`, `NO_CLASS` on SysV).
+    /// C++ class with no nonempty bases, data members, vptr, or nonzero bitfields.
+    /// Its size can exceed one byte due to alignment or empty-base conflicts.
     pub is_empty_cxx_record: bool,
     /// Placed empty C++ subobjects `(RecordId, byte_offset)` used for Itanium EBO conflict detection.
     pub empty_subobject_offsets: Vec<(RecordId, u64)>,
+    /// Prefix of `empty_subobject_offsets` belonging to the non-virtual part.
+    pub non_virtual_empty_count: usize,
+}
+
+/// The location of an indirect primary is relative to its first owner in graph
+/// order, not necessarily the first base allocated. A virtual owner may even
+/// follow its primary in the list of bases.
+#[derive(Clone, Copy)]
+enum BaseRoot {
+    Direct(usize),
+    Virtual(RecordId),
+}
+
+#[derive(Default)]
+struct VirtualBaseGraph {
+    order: Vec<RecordId>,
+    owners: FxHashMap<RecordId, (BaseRoot, u64)>,
+}
+
+impl VirtualBaseGraph {
+    fn visit(&mut self, types: &CirTypeTable, id: RecordId, root: BaseRoot, rel: u64) {
+        let l = types.record_layout(id).unwrap();
+        if l.virtual_bases.is_empty() {
+            return;
+        }
+        if let Some(primary) = l.virtual_bases.iter().find(|v| v.is_primary) {
+            self.owners.entry(primary.record).or_insert((root, rel));
+        }
+        for b in &l.bases {
+            if b.is_virtual {
+                self.visit_virtual(types, b.record);
+            } else {
+                self.visit(types, b.record, root, rel + b.byte_offset);
+            }
+        }
+    }
+
+    fn visit_virtual(&mut self, types: &CirTypeTable, id: RecordId) {
+        if !self.order.contains(&id) {
+            self.order.push(id);
+            self.visit(types, id, BaseRoot::Virtual(id), 0);
+        }
+    }
+
+    fn offset(
+        &self,
+        mut id: RecordId,
+        direct: &[Option<BaseSubobjectLayout>],
+        offsets: &FxHashMap<RecordId, u64>,
+    ) -> u64 {
+        let mut off = 0;
+        loop {
+            if let Some(&absolute) = offsets.get(&id) {
+                return off + absolute;
+            }
+            let (owner, rel) = self.owners[&id];
+            off += rel;
+            match owner {
+                BaseRoot::Direct(index) => return off + direct[index].unwrap().byte_offset,
+                BaseRoot::Virtual(parent) => id = parent,
+            }
+        }
+    }
+}
+
+/// Placement state shared by the non-virtual and virtual base allocation phases.
+#[derive(Default)]
+struct Placement {
+    bit_cursor: u64,
+    align: u32,
+    leaf_align: u32,
+    unaligned: bool,
+    empty: Vec<(RecordId, u64)>,
+    empty_extent: u64,
+}
+
+impl Placement {
+    fn conflicts(&self, offset: u64, components: &[(RecordId, u64)]) -> bool {
+        components
+            .iter()
+            .any(|&(r, rel)| self.empty.contains(&(r, offset + rel)))
+    }
+
+    fn place(
+        &mut self,
+        record: RecordId,
+        layout: &RecordLayout,
+        is_primary: bool,
+        is_virtual: bool,
+    ) -> BaseSubobjectLayout {
+        let align = layout.non_virtual_align;
+        let empty = layout.is_empty_cxx_record;
+        let components = &layout.empty_subobject_offsets[..layout.non_virtual_empty_count];
+        let conflicts = |offset| {
+            (empty && self.empty.contains(&(record, offset))) || self.conflicts(offset, components)
+        };
+        let mut offset = 0;
+        if !empty || conflicts(0) {
+            offset = align_up_u64(self.bit_cursor.div_ceil(8), u64::from(align));
+            while conflicts(offset) {
+                offset += u64::from(align);
+            }
+        }
+        self.align = self.align.max(align);
+        self.leaf_align = self.leaf_align.max(layout.max_natural_leaf_align);
+        if empty {
+            // An empty base contributes to sizeof but *never* advances dsize,
+            // including when a same-type conflict forced a nonzero address.
+            self.empty.push((record, offset));
+            self.empty_extent = self.empty_extent.max(offset + layout.non_virtual_size);
+        } else {
+            self.unaligned |= layout.has_unaligned_fields
+                || !offset.is_multiple_of(u64::from(layout.max_natural_leaf_align));
+            self.bit_cursor = (offset + layout.non_virtual_size) * 8;
+        }
+        self.empty
+            .extend(components.iter().map(|&(r, rel)| (r, offset + rel)));
+        BaseSubobjectLayout {
+            record,
+            byte_offset: offset,
+            is_primary,
+            is_empty_optimized: empty,
+            is_virtual,
+        }
+    }
 }
 
 /// Stored record definition (either forward-declared incomplete or completed with [`RecordLayout`]).
@@ -893,7 +1045,7 @@ impl CirTypeTable {
         })
     }
 
-    /// Intern an array type `elem[len]` (validating that complete element size is a multiple of its alignment).
+    /// Intern an array type `elem[len]` without validation (see [`Self::try_intern_array`]).
     pub fn intern_array(&mut self, elem: CirTypeId, len: Option<u64>) -> CirTypeId {
         self.intern_raw(CirType::Array { elem, len })
     }
@@ -906,6 +1058,9 @@ impl CirTypeTable {
     ) -> Result<CirTypeId, LayoutError> {
         if !self.is_complete(elem) {
             return Err(LayoutError::IncompleteMemberType(elem));
+        }
+        if self.contains_flexible_array(elem) {
+            return Err(LayoutError::FlexibleArrayInAggregate(elem));
         }
         let elem_size = self.size_of(elem);
         let elem_align = self.align_of(elem);
@@ -1038,7 +1193,10 @@ impl CirTypeTable {
         base_ty: CirTypeId,
         align_bytes: u32,
     ) -> Result<CirTypeId, LayoutError> {
-        if align_bytes == 0 || !align_bytes.is_power_of_two() {
+        if align_bytes == 0 {
+            return Ok(base_ty); // C11 §6.7.5p6 / [dcl.align]: no effect.
+        }
+        if !align_bytes.is_power_of_two() {
             return Err(LayoutError::InvalidAlignmentPowerOfTwo(align_bytes));
         }
         let natural = self.natural_align_of(base_ty);
@@ -1153,7 +1311,8 @@ impl CirTypeTable {
         backend: &B,
     ) -> Result<&RecordLayout, LayoutError> {
         if let Some(a) = spec.align
-            && (a.bytes() == 0 || !a.bytes().is_power_of_two())
+            && a != AlignSpec::IsoAlignas(0)
+            && !a.bytes().is_power_of_two()
         {
             return Err(LayoutError::InvalidAlignmentPowerOfTwo(a.bytes()));
         }
@@ -1165,32 +1324,107 @@ impl CirTypeTable {
                 return Err(LayoutError::UnionCannotBePolymorphic);
             }
         }
-        for b in &spec.bases {
+        for (i, b) in spec.bases.iter().enumerate() {
+            if spec.bases[..i].iter().any(|prev| prev.record == b.record) {
+                return Err(LayoutError::DuplicateBaseRecord(b.record));
+            }
             if !self.records[b.record.0 as usize].is_complete() {
                 return Err(LayoutError::IncompleteBaseRecord(b.record));
             }
         }
 
-        let mut nontrivial_for_calls = spec.special_members.is_nontrivial_for_calls();
+        // A dynamic class cannot have a trivial copy constructor. Do not depend on the
+        // caller manually overriding the default POD flag after adding virtual functions.
+        let mut nontrivial_for_calls = spec.special_members.is_nontrivial_for_calls()
+            || spec.declares_virtual
+            || spec.bases.iter().any(|b| b.is_virtual);
         for b in &spec.bases {
             nontrivial_for_calls |= self.records[b.record.0 as usize].has_nontrivial_copy_or_dtor;
         }
-        for m in &spec.members {
-            if let RecordMemberSpec::Field { ty, .. } = m {
-                nontrivial_for_calls |= self.type_has_nontrivial_copy_or_dtor(*ty);
+        let mut special_members = spec.special_members;
+        let mut has_named_member = false;
+        let mut contains_fam = false;
+        for (i, m) in spec.members.iter().enumerate() {
+            match m {
+                RecordMemberSpec::Field { name, ty, .. } => {
+                    if let CirType::Array { elem, len: None } = *self.get(self.unqualified(*ty)) {
+                        if spec.kind.is_union() {
+                            return Err(LayoutError::FlexibleArrayInUnion);
+                        }
+                        if !has_named_member || name.is_none() || i + 1 != spec.members.len() {
+                            return Err(LayoutError::FlexibleArrayNotLastMember);
+                        }
+                        if !self.is_complete(elem) {
+                            return Err(LayoutError::IncompleteMemberType(elem));
+                        }
+                    }
+                    nontrivial_for_calls |= self.type_has_nontrivial_copy_or_dtor(*ty);
+                    // Members of anonymous structures/unions count as members of the
+                    // enclosing record (C11 §6.7.2.1). Unnamed padding does not.
+                    has_named_member |= name.is_some()
+                        || self.as_record_id(*ty).is_some_and(|r| {
+                            self.record_layout(r).is_some_and(|l| {
+                                l.fields.iter().any(|f| f.name.is_some())
+                                    || l.bitfields.iter().any(|b| b.name.is_some())
+                            })
+                        });
+                    let mut elem = self.unqualified(*ty);
+                    while let CirType::Array { elem: inner, .. } = *self.get(elem) {
+                        elem = self.unqualified(inner);
+                    }
+                    if self.contains_flexible_array(elem) {
+                        // C11 §6.7.2.1p3: a union may contain this type directly,
+                        // but neither that union nor the structure can be array
+                        // elements or members of another structure.
+                        if !spec.kind.is_union() || elem != self.unqualified(*ty) {
+                            return Err(LayoutError::FlexibleArrayInAggregate(elem));
+                        }
+                        contains_fam = true;
+                    }
+                    if matches!(self.get(elem), CirType::Ref { .. }) {
+                        special_members.is_pod_for_layout = false;
+                    }
+                    if let Some(id) = self.as_record_id(elem) {
+                        special_members.is_pod_for_layout &=
+                            self.record_def(id).special_members.is_pod_for_layout;
+                    }
+                }
+                RecordMemberSpec::Bitfield {
+                    name,
+                    bit_width,
+                    storage_ty,
+                    ..
+                } => {
+                    // Itanium §2.2 excludes classes with oversized bitfields
+                    // from the set of PODs for layout.
+                    special_members.is_pod_for_layout &=
+                        u64::from(*bit_width) <= self.size_of(*storage_ty) * 8;
+                    if *bit_width == 0 && name.is_some() {
+                        return Err(LayoutError::NamedZeroWidthBitfield);
+                    }
+                    has_named_member |= name.is_some();
+                }
             }
         }
+        special_members.is_pod_for_layout &= !nontrivial_for_calls && spec.bases.is_empty();
 
-        let layout = if spec.kind.is_union() {
+        let mut layout = if spec.kind.is_union() {
             self.compute_union_layout(&spec)?
         } else {
             self.compute_struct_or_class_layout(&spec, backend)?
         };
 
+        layout.has_flexible_array |= contains_fam;
+        if layout.vptr_offset.is_some() {
+            special_members.has_nontrivial_copy_ctor = true;
+        }
+        if special_members.is_pod_for_layout || layout.is_empty_cxx_record {
+            layout.non_virtual_size = layout.total_size;
+        }
         let rec = &mut self.records[rid.0 as usize];
         rec.name = spec.name;
         rec.kind = spec.kind;
-        rec.special_members = spec.special_members;
+        rec.special_members = special_members;
         rec.has_nontrivial_copy_or_dtor = nontrivial_for_calls;
         rec.layout = Some(layout);
         Ok(rec.layout.as_ref().unwrap())
@@ -1205,6 +1439,7 @@ impl CirTypeTable {
     ) -> Result<u32, LayoutError> {
         let packed = member_packed || record_packed;
         match member_align {
+            Some(AlignSpec::IsoAlignas(0)) => Ok(if packed { 1 } else { type_align }),
             Some(AlignSpec::IsoAlignas(n)) => {
                 if n == 0 || !n.is_power_of_two() {
                     return Err(LayoutError::InvalidAlignmentPowerOfTwo(n));
@@ -1243,6 +1478,7 @@ impl CirTypeTable {
         record_align: Option<AlignSpec>,
     ) -> Result<u32, LayoutError> {
         match record_align {
+            Some(AlignSpec::IsoAlignas(0)) => Ok(computed_align),
             Some(AlignSpec::IsoAlignas(n)) => {
                 if n == 0 || !n.is_power_of_two() {
                     return Err(LayoutError::InvalidAlignmentPowerOfTwo(n));
@@ -1265,11 +1501,24 @@ impl CirTypeTable {
         }
     }
 
-    fn validate_bitfield_storage(
+    /// Shared by structures (running cursor) and unions (fresh cursor at zero).
+    fn place_bitfield(
         &self,
-        storage_ty: CirTypeId,
-        bit_width: u16,
-    ) -> Result<(u64, u32, bool, bool), LayoutError> {
+        spec: &RecordSpec,
+        member: &RecordMemberSpec,
+        cursor: &mut u64,
+        max_align: &mut u32,
+    ) -> Result<Option<BitfieldLayout>, LayoutError> {
+        let RecordMemberSpec::Bitfield {
+            ref name,
+            storage_ty,
+            bit_width,
+            packed,
+            align,
+        } = *member
+        else {
+            unreachable!("bitfield member")
+        };
         let u = self.unqualified(storage_ty);
         let (bits, is_signed, is_bool) = match *self.get(u) {
             CirType::Bool => (8u16, false, true),
@@ -1284,67 +1533,126 @@ impl CirTypeTable {
             }
             _ => return Err(LayoutError::BitfieldNonIntegralType(storage_ty)),
         };
-        let max_logical_bits = if is_bool { 8 } else { bits };
-        if bit_width > max_logical_bits {
+        let max_logical_bits = if is_bool { 1 } else { bits };
+        if !spec.kind.is_cxx() && bit_width > max_logical_bits {
             return Err(LayoutError::BitfieldInvalidWidth {
                 bit_width,
                 storage_bits: max_logical_bits,
             });
         }
-        let unit_bytes = u64::from(bits / 8).max(1);
         let unit_align = self.align_of(storage_ty);
-        Ok((unit_bytes, unit_align, is_signed, is_bool))
+        let wide = bit_width > bits;
+        let is_packed = (packed || spec.packed) && bit_width != 0 && !wide;
+        let mut eff_align = Self::resolve_member_align(
+            self.natural_align_of(storage_ty),
+            unit_align,
+            is_packed,
+            false,
+            align,
+        )?;
+        if wide {
+            // C++ permits excess padding bits. Itanium §2.4: start on a fresh
+            // boundary for the largest standard integral type that fits.
+            eff_align = 1
+                << (u32::from(bit_width) / 8)
+                    .min(self.config.max_wide_bitfield_align)
+                    .max(1)
+                    .ilog2();
+        }
+        let affects_align = if bit_width == 0 {
+            self.config.zero_width_bitfield_affects_align
+        } else {
+            name.is_some() || self.config.unnamed_bitfield_affects_align || wide
+        };
+        if affects_align {
+            *max_align = (*max_align).max(eff_align);
+        }
+        // Even in a packed aggregate, `: 0` forces the next natural unit boundary.
+        if bit_width == 0 || wide || align.is_some_and(|a| a.bytes() != 0) {
+            *cursor = align_up_u64(*cursor, u64::from(eff_align) * 8);
+        }
+        if bit_width == 0 {
+            return Ok(None);
+        }
+        let width = u64::from(bit_width);
+        let boundary = u64::from(unit_align) * 8;
+        if !is_packed && !wide && *cursor % boundary + width > u64::from(bits) {
+            *cursor = align_up_u64(*cursor, boundary);
+        }
+        let lsb_byte_offset = *cursor / 8;
+        let bit_offset_in_byte = (*cursor % 8) as u8;
+        let byte_offset = if is_packed || wide {
+            lsb_byte_offset
+        } else {
+            (*cursor / boundary) * u64::from(unit_align)
+        };
+        let bit_offset_in_unit = (*cursor - 8 * byte_offset) as u16;
+        let packed_byte_span = if is_packed {
+            (u64::from(bit_offset_in_byte) + width).div_ceil(8) as u8
+        } else {
+            bits.div_ceil(8) as u8
+        };
+        *cursor += width;
+        Ok(Some(BitfieldLayout {
+            name: name.clone(),
+            storage_ty,
+            byte_offset,
+            bit_offset_in_unit,
+            lsb_byte_offset,
+            bit_offset_in_byte,
+            bit_width,
+            packed_byte_span,
+            is_packed,
+            is_signed,
+            is_bool,
+        }))
     }
 
-    fn has_empty_subobject_conflict(
-        &self,
-        placed: &[(RecordId, u64)],
-        candidate_off: u64,
-        sub_rid: RecordId,
-    ) -> bool {
-        let sub_layout = self.records[sub_rid.0 as usize]
-            .layout
-            .as_ref()
-            .expect("complete subobject record");
-        if sub_layout.is_empty_cxx_record
-            && placed
-                .iter()
-                .any(|&(r, off)| r == sub_rid && off == candidate_off)
-        {
-            return true;
+    /// Fields, unlike bases, are complete objects. Propagate their nested empty
+    /// subobjects even on a field-only layout path. Arrays repeat at sizeof stride.
+    fn empty_field_elements(&self, mut ty: CirTypeId) -> Option<(RecordId, &RecordLayout, u64)> {
+        let mut count = 1u64;
+        while let CirType::Array { elem, len } = *self.get(self.unqualified(ty)) {
+            count = count.checked_mul(len?)?;
+            ty = elem;
         }
-        for &(erid, rel_off) in &sub_layout.empty_subobject_offsets {
-            let target_off = candidate_off + rel_off;
-            if placed
-                .iter()
-                .any(|&(r, off)| r == erid && off == target_off)
+        let id = self.as_record_id(ty)?;
+        let l = self.record_layout(id)?;
+        (count != 0 && (l.is_empty_cxx_record || !l.empty_subobject_offsets.is_empty()))
+            .then_some((id, l, count))
+    }
+
+    fn place_field_empties(
+        &self,
+        state: &mut Placement,
+        ty: CirTypeId,
+        mut off: u64,
+        align: u32,
+        union: bool,
+    ) -> u64 {
+        if let Some((id, l, count)) = self.empty_field_elements(ty) {
+            let offsets = |start| (0..count).map(move |i| start + i * l.total_size);
+            while !union
+                && !state.empty.is_empty()
+                && offsets(off).any(|offset| {
+                    (l.is_empty_cxx_record && state.empty.contains(&(id, offset)))
+                        || state.conflicts(offset, &l.empty_subobject_offsets)
+                })
             {
-                return true;
+                off += u64::from(align);
+            }
+            for offset in offsets(off) {
+                if l.is_empty_cxx_record {
+                    state.empty.push((id, offset));
+                }
+                state.empty.extend(
+                    l.empty_subobject_offsets
+                        .iter()
+                        .map(|&(r, rel)| (r, offset + rel)),
+                );
             }
         }
-        false
-    }
-
-    fn record_placed_empty_subobjects(
-        &self,
-        placed: &mut Vec<(RecordId, u64)>,
-        base_off: u64,
-        sub_rid: RecordId,
-        min_sizeof_for_empty: &mut u64,
-    ) {
-        let sub_layout = self.records[sub_rid.0 as usize]
-            .layout
-            .as_ref()
-            .expect("complete subobject record");
-        if sub_layout.is_empty_cxx_record {
-            placed.push((sub_rid, base_off));
-            *min_sizeof_for_empty = (*min_sizeof_for_empty).max(base_off + 1);
-        }
-        for &(erid, rel_off) in &sub_layout.empty_subobject_offsets {
-            let abs_off = base_off + rel_off;
-            placed.push((erid, abs_off));
-            *min_sizeof_for_empty = (*min_sizeof_for_empty).max(abs_off + 1);
-        }
+        off
     }
 
     fn compute_union_layout(&self, spec: &RecordSpec) -> Result<RecordLayout, LayoutError> {
@@ -1356,6 +1664,7 @@ impl CirTypeTable {
         let mut max_size: u64 = 0;
         let mut has_unaligned_fields = false;
         let mut saw_real_data = false;
+        let mut state = Placement::default();
 
         for m in &spec.members {
             match m {
@@ -1365,9 +1674,6 @@ impl CirTypeTable {
                     packed,
                     align,
                 } => {
-                    if self.is_flexible_array(*ty) {
-                        return Err(LayoutError::FlexibleArrayInUnion);
-                    }
                     if !self.is_complete(*ty) {
                         return Err(LayoutError::IncompleteMemberType(*ty));
                     }
@@ -1382,6 +1688,9 @@ impl CirTypeTable {
                         *align,
                     )?;
                     let f_size = self.size_of(*ty);
+                    // Alternatives can overlap one another, but an enclosing
+                    // class still needs every potential empty-member address.
+                    self.place_field_empties(&mut state, *ty, 0, eff_align, true);
                     let f_unaligned = self.type_has_unaligned_fields(*ty);
                     has_unaligned_fields |= f_unaligned;
                     max_align = max_align.max(eff_align);
@@ -1402,67 +1711,15 @@ impl CirTypeTable {
                     });
                     member_order.push(RecordMemberIndex::Field(idx));
                 }
-                RecordMemberSpec::Bitfield {
-                    name,
-                    storage_ty,
-                    bit_width,
-                    packed,
-                    align,
-                } => {
-                    let (unit_bytes, unit_align, is_signed, is_bool) =
-                        self.validate_bitfield_storage(*storage_ty, *bit_width)?;
-                    let bf_packed = *packed || spec.packed;
-                    let eff_align = Self::resolve_member_align(
-                        self.natural_align_of(*storage_ty),
-                        unit_align,
-                        *packed,
-                        spec.packed,
-                        *align,
-                    )?;
-                    if *bit_width > 0 {
+                RecordMemberSpec::Bitfield { .. } => {
+                    let mut cursor = 0;
+                    if let Some(bf) = self.place_bitfield(spec, m, &mut cursor, &mut max_align)? {
                         saw_real_data = true;
-                        if bf_packed {
-                            max_align = max_align.max(eff_align);
-                            let span = u64::from(*bit_width).div_ceil(8);
-                            max_size = max_size.max(span);
-                            let idx = bitfields.len() as u32;
-                            bitfields.push(BitfieldLayout {
-                                name: name.clone(),
-                                storage_ty: *storage_ty,
-                                byte_offset: 0,
-                                bit_offset_in_unit: 0,
-                                lsb_byte_offset: 0,
-                                bit_offset_in_byte: 0,
-                                bit_width: *bit_width,
-                                packed_byte_span: span as u8,
-                                is_packed: true,
-                                is_signed,
-                                is_bool,
-                            });
-                            member_order.push(RecordMemberIndex::Bitfield(idx));
-                        } else {
-                            if name.is_some() || self.config.unnamed_bitfield_affects_align {
-                                max_align = max_align.max(eff_align);
-                            }
-                            max_size = max_size.max(unit_bytes);
-                            let idx = bitfields.len() as u32;
-                            bitfields.push(BitfieldLayout {
-                                name: name.clone(),
-                                storage_ty: *storage_ty,
-                                byte_offset: 0,
-                                bit_offset_in_unit: 0,
-                                lsb_byte_offset: 0,
-                                bit_offset_in_byte: 0,
-                                bit_width: *bit_width,
-                                packed_byte_span: unit_bytes as u8,
-                                is_packed: false,
-                                is_signed,
-                                is_bool,
-                            });
-                            member_order.push(RecordMemberIndex::Bitfield(idx));
-                        }
-                    } else if !bf_packed && self.config.zero_width_bitfield_affects_align {
-                        max_align = max_align.max(eff_align);
+                        // The used bits determine the extent. Final rounding supplies the
+                        // storage-unit padding only if that unit contributes alignment.
+                        max_size = max_size.max(cursor.div_ceil(8));
+                        member_order.push(RecordMemberIndex::Bitfield(bitfields.len() as u32));
+                        bitfields.push(bf);
                     }
                 }
             }
@@ -1479,10 +1736,15 @@ impl CirTypeTable {
             data_size,
             total_size,
             align: final_align,
+            member_align: max_align,
             max_natural_leaf_align,
             affine_monoid,
             vptr_offset: None,
             introduces_own_vptr: false,
+            non_virtual_size: data_size,
+            non_virtual_align: final_align,
+            virtual_bases: Vec::new(),
+            non_virtual_empty_count: state.empty.len(),
             bases: Vec::new(),
             fields,
             bitfields,
@@ -1490,7 +1752,7 @@ impl CirTypeTable {
             has_flexible_array: false,
             has_unaligned_fields,
             is_empty_cxx_record: is_empty_cxx,
-            empty_subobject_offsets: Vec::new(),
+            empty_subobject_offsets: state.empty,
         })
     }
 
@@ -1504,7 +1766,7 @@ impl CirTypeTable {
         let can_use_direct_affine_scan = spec.bases.is_empty()
             && !spec.declares_virtual
             && spec.members.iter().all(|m| match m {
-                RecordMemberSpec::Field { ty, .. } => !self.is_empty_cxx_record_type(*ty),
+                RecordMemberSpec::Field { ty, .. } => self.empty_field_elements(*ty).is_none(),
                 RecordMemberSpec::Bitfield { .. } => false,
             });
 
@@ -1512,147 +1774,84 @@ impl CirTypeTable {
             return self.compute_pure_affine_struct_layout(spec, backend);
         }
 
-        let mut bases_out: Vec<BaseSubobjectLayout> = Vec::with_capacity(spec.bases.len());
-        let mut fields: Vec<FieldLayout> = Vec::new();
-        let mut bitfields: Vec<BitfieldLayout> = Vec::new();
-        let mut member_order: Vec<RecordMemberIndex> = Vec::with_capacity(spec.members.len());
-        let mut empty_subobjects: Vec<(RecordId, u64)> = Vec::new();
-        let mut min_sizeof_for_empty: u64 = 0;
-
-        let mut bit_cursor: u64 = 0;
-        let mut max_align: u32 = 1;
-        let mut max_natural_leaf_align: u32 = 1;
-        let mut has_unaligned_fields = false;
+        let mut fields = Vec::new();
+        let mut bitfields = Vec::new();
+        let mut member_order = Vec::with_capacity(spec.members.len());
+        let mut state = Placement {
+            align: 1,
+            leaf_align: 1,
+            ..Placement::default()
+        };
         let mut has_flexible_array = false;
         let mut saw_nonempty_data = false;
 
-        // 1. Itanium C++ ABI §2.4 primary base & `vptr` placement at offset 0.
-        let primary_base_idx = spec.bases.iter().position(|b| {
-            !b.is_virtual && self.records[b.record.0 as usize].is_polymorphic()
-        });
-        let is_polymorphic = spec.declares_virtual || primary_base_idx.is_some();
-        let introduces_own_vptr = spec.declares_virtual && primary_base_idx.is_none();
-
-        if introduces_own_vptr {
-            let ptr_bytes = u64::from(self.config.pointer_bytes);
-            let vptr_align = if spec.packed { 1 } else { self.config.pointer_bytes };
-            max_align = max_align.max(vptr_align);
-            max_natural_leaf_align = max_natural_leaf_align.max(self.config.pointer_bytes);
-            bit_cursor = ptr_bytes * 8;
-            saw_nonempty_data = true;
-        }
-
-        // Pre-allocate `bases_out` slots in declaration order so `bases[i]` matches `spec.bases[i]`.
-        let mut ordered_bases: Vec<Option<BaseSubobjectLayout>> = vec![None; spec.bases.len()];
-
-        if let Some(pidx) = primary_base_idx {
-            let bspec = spec.bases[pidx];
-            let b_rec = &self.records[bspec.record.0 as usize];
-            let b_lay = b_rec.layout.as_ref().unwrap();
-            let b_align = if spec.packed { 1 } else { b_lay.align };
-            max_align = max_align.max(b_align);
-            max_natural_leaf_align = max_natural_leaf_align.max(b_lay.max_natural_leaf_align);
-            has_unaligned_fields |= b_lay.has_unaligned_fields;
-            let b_extent = if b_rec.special_members.is_pod_for_layout {
-                b_lay.total_size
+        // Itanium §2.4: graph preorder with each virtual base allocated once, even
+        // when reached via several paths. Keep direct bases in declaration order.
+        let mut graph = VirtualBaseGraph::default();
+        for (index, b) in spec.bases.iter().enumerate() {
+            if b.is_virtual {
+                graph.visit_virtual(self, b.record);
             } else {
-                b_lay.data_size
+                graph.visit(self, b.record, BaseRoot::Direct(index), 0);
+            }
+        }
+        let primary = spec
+            .bases
+            .iter()
+            .position(|b| !b.is_virtual && self.record_def(b.record).is_polymorphic());
+        let dynamic = spec.declares_virtual || primary.is_some() || !graph.order.is_empty();
+        let virtual_primary = if primary.is_none() {
+            // Prefer a nearly empty virtual base that isn't an indirect primary.
+            graph
+                .order
+                .iter()
+                .copied()
+                .filter(|&r| {
+                    let l = self.record_layout(r).unwrap();
+                    l.vptr_offset.is_some()
+                        && l.non_virtual_size == u64::from(self.config.pointer_bytes)
+                })
+                .min_by_key(|r| graph.owners.contains_key(r))
+        } else {
+            None
+        };
+        let introduces_own_vptr = dynamic && primary.is_none() && virtual_primary.is_none();
+        let mut virtual_offsets = FxHashMap::default();
+        if introduces_own_vptr {
+            state.align = if spec.packed {
+                1
+            } else {
+                self.config.pointer_bytes
             };
-            bit_cursor = b_extent * 8;
-            saw_nonempty_data = true;
-            self.record_placed_empty_subobjects(
-                &mut empty_subobjects,
-                0,
-                bspec.record,
-                &mut min_sizeof_for_empty,
-            );
-            ordered_bases[pidx] = Some(BaseSubobjectLayout {
-                record: bspec.record,
-                byte_offset: 0,
-                is_primary: true,
-                is_empty_optimized: false,
-                is_virtual: false,
-            });
+            state.leaf_align = self.config.pointer_bytes;
+            state.bit_cursor = 8 * u64::from(self.config.pointer_bytes);
+        } else if let Some(r) = virtual_primary {
+            state.place(r, self.record_layout(r).unwrap(), true, true);
+            virtual_offsets.insert(r, 0);
         }
 
-        // 2. Secondary & non-polymorphic base subobjects (with Empty-Base Optimization!).
-        for (bidx, bspec) in spec.bases.iter().enumerate() {
-            if Some(bidx) == primary_base_idx {
+        // Allocate the primary first, followed by other direct non-virtual bases.
+        let mut ordered_bases = vec![None; spec.bases.len()];
+        for index in primary
+            .into_iter()
+            .chain((0..spec.bases.len()).filter(|&i| Some(i) != primary))
+        {
+            let b = spec.bases[index];
+            if b.is_virtual {
                 continue;
             }
-            let b_rec = &self.records[bspec.record.0 as usize];
-            let b_lay = b_rec.layout.as_ref().unwrap();
-            let b_align = if spec.packed { 1 } else { b_lay.align };
-            max_align = max_align.max(b_align);
-            max_natural_leaf_align = max_natural_leaf_align.max(b_lay.max_natural_leaf_align);
-
-            if b_lay.is_empty_cxx_record && !bspec.is_virtual {
-                let placed_off = if !self.has_empty_subobject_conflict(
-                    &empty_subobjects,
-                    0,
-                    bspec.record,
-                ) {
-                    0
-                } else {
-                    let mut cand =
-                        align_up_u64(bit_cursor.div_ceil(8).max(1), u64::from(b_align));
-                    while self.has_empty_subobject_conflict(&empty_subobjects, cand, bspec.record) {
-                        cand += u64::from(b_align);
-                    }
-                    bit_cursor = bit_cursor.max(cand * 8);
-                    cand
-                };
-                self.record_placed_empty_subobjects(
-                    &mut empty_subobjects,
-                    placed_off,
-                    bspec.record,
-                    &mut min_sizeof_for_empty,
-                );
-                ordered_bases[bidx] = Some(BaseSubobjectLayout {
-                    record: bspec.record,
-                    byte_offset: placed_off,
-                    is_primary: bidx == 0 && placed_off == 0 && !is_polymorphic,
-                    is_empty_optimized: true,
-                    is_virtual: false,
-                });
-            } else {
-                let cur_bytes = bit_cursor.div_ceil(8);
-                let step = AffineAlign::field_u64(b_align, 0);
-                let off = step.apply_u64(cur_bytes);
-                if !off.is_multiple_of(u64::from(b_lay.max_natural_leaf_align))
-                    || b_lay.has_unaligned_fields
-                {
-                    has_unaligned_fields = true;
-                }
-                let b_extent = if b_rec.special_members.is_pod_for_layout {
-                    b_lay.total_size
-                } else {
-                    b_lay.data_size
-                };
-                self.record_placed_empty_subobjects(
-                    &mut empty_subobjects,
-                    off,
-                    bspec.record,
-                    &mut min_sizeof_for_empty,
-                );
-                bit_cursor = (off + b_extent) * 8;
-                saw_nonempty_data = true;
-                ordered_bases[bidx] = Some(BaseSubobjectLayout {
-                    record: bspec.record,
-                    byte_offset: off,
-                    is_primary: bidx == 0 && off == 0,
-                    is_empty_optimized: false,
-                    is_virtual: bspec.is_virtual,
-                });
-            }
-        }
-        for slot in ordered_bases {
-            bases_out.push(slot.unwrap());
+            let placed = state.place(
+                b.record,
+                self.record_layout(b.record).unwrap(),
+                Some(index) == primary,
+                false,
+            );
+            saw_nonempty_data |= !placed.is_empty_optimized;
+            ordered_bases[index] = Some(placed);
         }
 
         // 3. Data fields, bitfields, and flexible array members.
-        let num_members = spec.members.len();
-        for (midx, m) in spec.members.iter().enumerate() {
+        for m in &spec.members {
             match m {
                 RecordMemberSpec::Field {
                     name,
@@ -1662,9 +1861,6 @@ impl CirTypeTable {
                 } => {
                     let is_fam = self.is_flexible_array(*ty);
                     if is_fam {
-                        if midx + 1 != num_members || (fields.is_empty() && bitfields.is_empty() && !saw_nonempty_data) {
-                            return Err(LayoutError::FlexibleArrayNotLastMember);
-                        }
                         has_flexible_array = true;
                     } else if !self.is_complete(*ty) {
                         return Err(LayoutError::IncompleteMemberType(*ty));
@@ -1682,28 +1878,18 @@ impl CirTypeTable {
                     )?;
                     let f_size = if is_fam { 0 } else { self.size_of(*ty) };
 
-                    let mut off = AffineAlign::field_u64(eff_align, 0).apply_u64(bit_cursor.div_ceil(8));
-                    if let Some(sub_rid) = self.as_record_id(*ty) {
-                        while self.has_empty_subobject_conflict(&empty_subobjects, off, sub_rid) {
-                            off += u64::from(eff_align);
-                        }
-                        self.record_placed_empty_subobjects(
-                            &mut empty_subobjects,
-                            off,
-                            sub_rid,
-                            &mut min_sizeof_for_empty,
-                        );
-                    }
-
+                    let off = AffineAlign::field_u64(eff_align, 0)
+                        .apply_u64(state.bit_cursor.div_ceil(8));
+                    let off = self.place_field_empties(&mut state, *ty, off, eff_align, false);
                     let f_unaligned = !off.is_multiple_of(u64::from(leaf_nat))
                         || self.type_has_unaligned_fields(*ty);
-                    has_unaligned_fields |= f_unaligned;
-                    max_align = max_align.max(eff_align);
-                    max_natural_leaf_align = max_natural_leaf_align.max(leaf_nat);
-                    if !self.is_empty_cxx_record_type(*ty) && (f_size > 0 || is_fam) {
+                    state.unaligned |= f_unaligned;
+                    state.align = state.align.max(eff_align);
+                    state.leaf_align = state.leaf_align.max(leaf_nat);
+                    if f_size > 0 || is_fam {
                         saw_nonempty_data = true;
                     }
-                    bit_cursor = (off + f_size) * 8;
+                    state.bit_cursor = (off + f_size) * 8;
 
                     let idx = fields.len() as u32;
                     fields.push(FieldLayout {
@@ -1717,128 +1903,81 @@ impl CirTypeTable {
                     });
                     member_order.push(RecordMemberIndex::Field(idx));
                 }
-                RecordMemberSpec::Bitfield {
-                    name,
-                    storage_ty,
-                    bit_width,
-                    packed,
-                    align,
-                } => {
-                    let (unit_bytes, unit_align, is_signed, is_bool) =
-                        self.validate_bitfield_storage(*storage_ty, *bit_width)?;
-                    let unit_bits = unit_bytes * 8;
-                    let bf_packed = *packed || spec.packed;
-                    let eff_align = Self::resolve_member_align(
-                        self.natural_align_of(*storage_ty),
-                        unit_align,
-                        *packed,
-                        spec.packed,
-                        *align,
-                    )?;
-
-                    if bf_packed {
-                        max_align = max_align.max(eff_align);
-                        if *bit_width == 0 {
-                            bit_cursor = align_up_u64(bit_cursor, unit_bits);
-                            continue;
-                        }
-                        if align.is_some() {
-                            bit_cursor = align_up_u64(bit_cursor, u64::from(eff_align) * 8);
-                        }
-                        let w = u64::from(*bit_width);
-                        let lsb_byte_offset = bit_cursor / 8;
-                        let bit_offset_in_byte = (bit_cursor % 8) as u8;
-                        let span_bytes =
-                            ((u64::from(bit_offset_in_byte) + w).div_ceil(8)) as u8;
-                        bit_cursor += w;
+                RecordMemberSpec::Bitfield { .. } => {
+                    if let Some(bf) =
+                        self.place_bitfield(spec, m, &mut state.bit_cursor, &mut state.align)?
+                    {
                         saw_nonempty_data = true;
-
-                        let idx = bitfields.len() as u32;
-                        bitfields.push(BitfieldLayout {
-                            name: name.clone(),
-                            storage_ty: *storage_ty,
-                            byte_offset: lsb_byte_offset,
-                            bit_offset_in_unit: u16::from(bit_offset_in_byte),
-                            lsb_byte_offset,
-                            bit_offset_in_byte,
-                            bit_width: *bit_width,
-                            packed_byte_span: span_bytes,
-                            is_packed: true,
-                            is_signed,
-                            is_bool,
-                        });
-                        member_order.push(RecordMemberIndex::Bitfield(idx));
-                    } else {
-                        if name.is_some()
-                            || (*bit_width > 0 && self.config.unnamed_bitfield_affects_align)
-                            || (*bit_width == 0 && self.config.zero_width_bitfield_affects_align)
-                        {
-                            max_align = max_align.max(eff_align);
-                        }
-                        if *bit_width == 0 {
-                            bit_cursor = align_up_u64(bit_cursor, unit_bits);
-                            continue;
-                        }
-                        if align.is_some() {
-                            bit_cursor = align_up_u64(bit_cursor, u64::from(eff_align) * 8);
-                        }
-                        let w = u64::from(*bit_width);
-                        let unit_align_bits = u64::from(eff_align) * 8;
-                        let container_bits = unit_bits.max(unit_align_bits);
-                        if (bit_cursor / unit_bits) != ((bit_cursor + w - 1) / unit_bits) {
-                            bit_cursor = align_up_u64(bit_cursor, container_bits.min(unit_bits));
-                        }
-                        let container_byte_off = (bit_cursor / unit_bits) * unit_bytes;
-                        let bit_offset_in_unit = (bit_cursor - container_byte_off * 8) as u16;
-                        let lsb_byte_offset = bit_cursor / 8;
-                        let bit_offset_in_byte = (bit_cursor % 8) as u8;
-                        bit_cursor += w;
-                        saw_nonempty_data = true;
-
-                        let idx = bitfields.len() as u32;
-                        bitfields.push(BitfieldLayout {
-                            name: name.clone(),
-                            storage_ty: *storage_ty,
-                            byte_offset: container_byte_off,
-                            bit_offset_in_unit,
-                            lsb_byte_offset,
-                            bit_offset_in_byte,
-                            bit_width: *bit_width,
-                            packed_byte_span: unit_bytes as u8,
-                            is_packed: false,
-                            is_signed,
-                            is_bool,
-                        });
-                        member_order.push(RecordMemberIndex::Bitfield(idx));
+                        member_order.push(RecordMemberIndex::Bitfield(bitfields.len() as u32));
+                        bitfields.push(bf);
                     }
                 }
             }
         }
 
-        let final_align = Self::resolve_record_final_align(max_align, spec.packed, spec.align)?;
-        let is_empty_cxx = spec.kind.is_cxx() && !is_polymorphic && !saw_nonempty_data;
-        let raw_bytes = bit_cursor.div_ceil(8).max(min_sizeof_for_empty);
-        let data_size = if is_empty_cxx { 0 } else { raw_bytes };
-        let sized_raw = if is_empty_cxx { raw_bytes.max(1) } else { raw_bytes };
-        let total_size = align_up_u64(sized_raw, u64::from(final_align));
-        let affine_monoid = AffineAlign::field_u64(final_align, total_size);
+        let is_empty_cxx = spec.kind.is_cxx() && !dynamic && !saw_nonempty_data;
+        let non_virtual_size = state
+            .bit_cursor
+            .div_ceil(8)
+            .max(state.empty_extent)
+            .max(u64::from(is_empty_cxx));
+        let non_virtual_align =
+            Self::resolve_record_final_align(state.align, spec.packed, spec.align)?;
+        let non_virtual_empty_count = state.empty.len();
 
+        // Virtual bases follow all fields. A base's own virtual offsets are relative
+        // to that *complete* object and must not be copied into a derived class.
+        for &id in &graph.order {
+            if Some(id) != virtual_primary && !graph.owners.contains_key(&id) {
+                let v = state.place(id, self.record_layout(id).unwrap(), false, true);
+                virtual_offsets.insert(id, v.byte_offset);
+            }
+        }
+        let mut virtual_bases = Vec::with_capacity(graph.order.len());
+        for &record in &graph.order {
+            let v = BaseSubobjectLayout {
+                record,
+                byte_offset: graph.offset(record, &ordered_bases, &virtual_offsets),
+                is_primary: Some(record) == virtual_primary,
+                is_empty_optimized: self.record_layout(record).unwrap().is_empty_cxx_record,
+                is_virtual: true,
+            };
+            if let Some(i) = spec
+                .bases
+                .iter()
+                .position(|b| b.is_virtual && b.record == record)
+            {
+                ordered_bases[i] = Some(v);
+            }
+            virtual_bases.push(v);
+        }
+        let final_align = Self::resolve_record_final_align(state.align, spec.packed, spec.align)?;
+        let data_size = state.bit_cursor.div_ceil(8);
+        let total_size = align_up_u64(
+            data_size.max(state.empty_extent).max(non_virtual_size),
+            u64::from(final_align),
+        );
         Ok(RecordLayout {
             data_size,
+            non_virtual_size,
+            non_virtual_align,
+            non_virtual_empty_count,
             total_size,
             align: final_align,
-            max_natural_leaf_align,
-            affine_monoid,
-            vptr_offset: is_polymorphic.then_some(0),
+            member_align: state.align,
+            max_natural_leaf_align: state.leaf_align,
+            affine_monoid: AffineAlign::field_u64(final_align, total_size),
+            vptr_offset: dynamic.then_some(0),
             introduces_own_vptr,
-            bases: bases_out,
+            bases: ordered_bases.into_iter().map(Option::unwrap).collect(),
+            virtual_bases,
             fields,
             bitfields,
             member_order,
             has_flexible_array,
-            has_unaligned_fields,
+            has_unaligned_fields: state.unaligned,
             is_empty_cxx_record: is_empty_cxx,
-            empty_subobject_offsets: empty_subobjects,
+            empty_subobject_offsets: state.empty,
         })
     }
 
@@ -1855,7 +1994,7 @@ impl CirTypeTable {
         let mut max_align: u32 = 1;
         let mut max_natural_leaf_align: u32 = 1;
 
-        for (i, m) in spec.members.iter().enumerate() {
+        for m in &spec.members {
             let RecordMemberSpec::Field {
                 name,
                 ty,
@@ -1867,9 +2006,6 @@ impl CirTypeTable {
             };
             let is_fam = self.is_flexible_array(*ty);
             if is_fam {
-                if i + 1 != n || i == 0 {
-                    return Err(LayoutError::FlexibleArrayNotLastMember);
-                }
                 has_flexible_array = true;
             } else if !self.is_complete(*ty) {
                 return Err(LayoutError::IncompleteMemberType(*ty));
@@ -1924,10 +2060,15 @@ impl CirTypeTable {
             data_size,
             total_size,
             align: final_align,
+            member_align: max_align,
             max_natural_leaf_align,
             affine_monoid,
             vptr_offset: None,
             introduces_own_vptr: false,
+            non_virtual_size: data_size,
+            non_virtual_align: final_align,
+            virtual_bases: Vec::new(),
+            non_virtual_empty_count: 0,
             bases: Vec::new(),
             fields,
             bitfields: Vec::new(),
@@ -1962,21 +2103,38 @@ impl CirTypeTable {
         }
     }
 
-    /// Find the byte offset of direct or transitive base `target_base` inside `derived` (`Some(offset)`).
+    /// Find an unambiguous base subobject. Visit each virtual root once at the
+    /// most-derived offset, not at its placement in a standalone intermediate base.
     pub fn derived_to_base_offset(&self, derived: RecordId, target_base: RecordId) -> Option<u64> {
+        fn visit(
+            types: &CirTypeTable,
+            id: RecordId,
+            target: RecordId,
+            off: u64,
+            found: &mut Option<u64>,
+        ) -> Option<()> {
+            if id == target {
+                if found.replace(off).is_some() {
+                    return None; // ambiguous
+                }
+            } else {
+                for b in &types.record_layout(id)?.bases {
+                    if !b.is_virtual {
+                        visit(types, b.record, target, off + b.byte_offset, found)?;
+                    }
+                }
+            }
+            Some(())
+        }
         if derived == target_base {
             return Some(0);
         }
-        let lay = self.record_layout(derived)?;
-        for b in &lay.bases {
-            if b.record == target_base {
-                return Some(b.byte_offset);
-            }
-            if let Some(sub_off) = self.derived_to_base_offset(b.record, target_base) {
-                return Some(b.byte_offset + sub_off);
-            }
+        let mut found = None;
+        visit(self, derived, target_base, 0, &mut found)?;
+        for v in &self.record_layout(derived)?.virtual_bases {
+            visit(self, v.record, target_base, v.byte_offset, &mut found)?;
         }
-        None
+        found
     }
 
     #[inline]
@@ -1984,6 +2142,14 @@ impl CirTypeTable {
         self.record_layout(record)
             .and_then(|l| l.fields.get(field_idx as usize))
             .map(|f| f.byte_offset)
+    }
+
+    fn contains_flexible_array(&self, ty: CirTypeId) -> bool {
+        match *self.get(self.unqualified(ty)) {
+            CirType::Record(r) => self.record_layout(r).is_some_and(|l| l.has_flexible_array),
+            CirType::Array { elem, .. } => self.contains_flexible_array(elem),
+            _ => false,
+        }
     }
 
     #[inline]
@@ -2155,6 +2321,29 @@ impl CirTypeTable {
             CirType::Bool | CirType::Int { .. } => true,
             CirType::Enum(eid) => !self.enums[eid.0 as usize].is_scoped,
             _ => false,
+        }
+    }
+
+    /// C11 §6.3.1.1 / C++ [conv.prom], for the fixed-width LP64 integer model.
+    pub(crate) fn integer_promotion(&self, ty: CirTypeId) -> CirTypeId {
+        let u = self.non_ref_unqualified(ty);
+        match *self.get(u) {
+            CirType::Bool | CirType::Int { bits: 1..32, .. } => Self::I32,
+            CirType::Enum(eid) if !self.enum_def(eid).is_scoped => {
+                self.integer_promotion(self.enum_def(eid).underlying_ty)
+            }
+            _ => u,
+        }
+    }
+
+    /// Default promotions after lvalue conversion and decay. Only `float` promotes
+    /// to `double`; `_Float16` and `__bf16` are distinct extended types.
+    pub(crate) fn default_argument_promotion(&self, ty: CirTypeId) -> CirTypeId {
+        let u = self.non_ref_unqualified(ty);
+        if u == Self::F32 {
+            Self::F64
+        } else {
+            self.integer_promotion(u)
         }
     }
 

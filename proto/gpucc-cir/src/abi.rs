@@ -6,11 +6,11 @@
 //! - **AArch64 Linux (`Aapcs64Abi`)**: Arm AAPCS64 (`IHI0055`) + Arm Itanium C++64 ABI (`IHI0059`),
 //!   including `x8` indirect result (`IndirectSret { via_x8: true }`), HFA (`1..=4` `fp16`/`f32`/`f64`/`binary128`
 //!   in `h0..h3` / `s0..s3` / `d0..d3` / `q0..q3`), HVA (`1..=4` 64-bit / 128-bit SIMD vectors such
-//!   as OpenCV `cv::v_float32x4`), even-register GPR-pair alignment for 16B-aligned composites,
+//!   as OpenCV `cv::v_float32x4`), even-register GPR-pair alignment for naturally 16B-aligned composites,
 //!   1-byte GPR passing of trivially copyable empty C++ classes, caller-copied `IndirectByRef` for
 //!   `> 16`B non-HFA/non-HVA aggregates, and 32-byte `struct __va_list` ([`VaListLayout::Aapcs64VaList`]).
 //! - **x86-64 Linux (`SysvAmd64Abi`)**: System V AMD64 psABI 1.0 §3.2.3 + Itanium C++ ABI,
-//!   modeling eightbyte classification via the bounded join-semilattice [`EightbyteClass::merge`],
+//!   order-sensitive field classification with a conservative [`EightbyteClass::merge`] join,
 //!   hidden `%rdi` indirect return (`IndirectSret { via_x8: false }`), `[NoClass, NoClass]` zero-register
 //!   passing of trivial empty C++ structs, `[Sse, SseUp]` single-XMM passing of 128-bit SIMD vector
 //!   wrappers (`cv::v_float32x4`) vs `[Sse, Sse]` dual-XMM passing of `alignas(16) Float4`,
@@ -23,7 +23,8 @@
 use gpucc_algebra::align_up_u64;
 
 use crate::types::{
-    CirType, CirTypeId, CirTypeTable, FloatFormat, FuncSig, RecordId, RecordMemberSpec, RecordSpec,
+    CirType, CirTypeId, CirTypeTable, FloatFormat, FuncSig, RecordId, RecordMemberIndex,
+    RecordMemberSpec, RecordSpec,
 };
 
 /// System V AMD64 ABI §3.2.3 eightbyte register-class join-semilattice ($\bot = \text{NoClass}$,
@@ -40,13 +41,9 @@ pub enum EightbyteClass {
 }
 
 impl EightbyteClass {
-    /// Associative, commutative, idempotent System V AMD64 §3.2.3(4) eightbyte class join-semilattice.
-    ///
-    /// Note: placing `(X87 | X87Up, _) => Memory` ahead of `(Integer, _) => Integer` makes `merge`
-    /// strictly associative across all $7^3 = 343$ triples (`NoClass < {Sse, SseUp} < Integer < Memory`
-    /// with incomparable atoms `X87, X87Up < Memory`), while yielding the exact same post-merger ABI
-    /// classification as psABI §3.2.3(4)–(5) (since any 16B `long double` union merging `X87` with
-    /// `INTEGER` leaves `X87UP` unpreceded by `X87`, which rule 5(b) maps to `MEMORY`).
+    /// Conservative, associative class join for parallel reductions. The exact
+    /// psABI field merger is order-sensitive for `INTEGER`/`X87`/`SSE` triples;
+    /// `SysvAmd64Abi` uses the exact rule when classifying the members of a real object.
     #[inline]
     pub const fn merge(self, other: Self) -> Self {
         use EightbyteClass::*;
@@ -57,6 +54,18 @@ impl EightbyteClass {
             (X87 | X87Up, _) | (_, X87 | X87Up) => Memory,
             (Integer, _) | (_, Integer) => Integer,
             (_, _) => Sse,
+        }
+    }
+
+    /// §3.2.3(4): INTEGER takes precedence over X87 and X87UP. An integer
+    /// array in a union can cover both halves of a `long double`, in which
+    /// case there is no orphan X87UP left for post-merger cleanup.
+    fn merge_field(self, other: Self) -> Self {
+        use EightbyteClass::*;
+        match (self, other) {
+            (Memory, _) | (_, Memory) => Memory,
+            (Integer, _) | (_, Integer) => Integer,
+            _ => self.merge(other),
         }
     }
 }
@@ -160,6 +169,13 @@ pub struct AbiFunctionPlan {
     /// Starting hardware register index (`0..8`) for each argument carried in register(s)
     /// (including `IndirectByRef` pointers when a GPR is available), or `None` when on stack / `NoClass`.
     pub arg_reg_indices: Vec<Option<u8>>,
+    /// On SysV AMD64, the register of each aggregate eightbyte in its own bank.
+    /// `SseUp` shares the previous XMM. Both entries are `None` for a spill,
+    /// scalars and invisible references. Empty on other targets.
+    pub sysv_eightbyte_reg_indices: Vec<[Option<u8>; 2]>,
+    /// SysV `%al` for a variadic call (XMMs consumed, including fixed arguments).
+    /// A declaration-only plan counts just the named arguments.
+    pub sysv_variadic_xmm_count: Option<u8>,
     /// Outgoing stack / `.param` byte offset for each stack-resident argument (including spilled `IndirectByRef` pointers).
     pub stack_arg_offsets: Vec<Option<u64>>,
     /// Total 16-byte-aligned outgoing stack frame bytes required for stack parameters.
@@ -172,7 +188,35 @@ pub struct AbiFunctionPlan {
 pub trait TargetAbi {
     fn target_name(&self) -> &'static str;
     fn va_list_layout(&self) -> VaListLayout;
+    /// Classify the declaration's named parameters. `is_variadic` does not
+    /// imply that any of the declared `params` undergo default promotions.
     fn classify_function(&self, types: &CirTypeTable, sig: &FuncSig) -> AbiFunctionPlan;
+
+    /// Classify a call with `unnamed` additional argument types after the fixed
+    /// parameters. The caller should supply checked rvalue types (in particular
+    /// for bitfields); default scalar promotions are idempotent. Linux AAPCS64
+    /// and SysV allocate both parts in one pass, with no register-bank reset.
+    /// `None` indicates extra arguments to a non-variadic declaration.
+    fn classify_call(
+        &self,
+        types: &CirTypeTable,
+        sig: &FuncSig,
+        unnamed: &[CirTypeId],
+    ) -> Option<AbiFunctionPlan> {
+        if unnamed.is_empty() {
+            return Some(self.classify_function(types, sig));
+        }
+        if !sig.is_variadic {
+            return None;
+        }
+        let mut call = sig.clone();
+        call.params.extend(
+            unnamed
+                .iter()
+                .map(|&ty| types.default_argument_promotion(ty)),
+        );
+        Some(self.classify_function(types, &call))
+    }
 
     /// Construct and intern the exact C/C++ `va_list` [`CirTypeId`] for this target inside `types`.
     fn register_va_list_type(&self, types: &mut CirTypeTable) -> CirTypeId {
@@ -230,13 +274,13 @@ pub struct Aapcs64Abi;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AapcsHomogeneousKind {
-    Fp { elem_bits: u16, format: FloatFormat },
+    Fp { elem_bits: u16 },
     Vec { vec_bits: u16 },
 }
 
 impl Aapcs64Abi {
     /// AAPCS64 §5.9.5 Homogeneous Floating-Point / Short-Vector Aggregate check:
-    /// `1..=4` identical FP scalars (`fp16`, `bf16`, `f32`, `f64`, `binary128`) or `64`/`128`-bit
+    /// `1..=4` identical FP fundamental types (half formats count as one type) or `64`/`128`-bit
     /// short vectors with **zero padding** (`total_size == count * elem_bytes`), supporting nested
     /// structs, arrays, and homogeneous unions while rejecting bitfields and empty structs.
     fn classify_homogeneous_aggregate(
@@ -310,7 +354,7 @@ impl Aapcs64Abi {
             return None;
         }
         let elem_bytes = match kind {
-            AapcsHomogeneousKind::Fp { elem_bits, .. } => u64::from(elem_bits / 8),
+            AapcsHomogeneousKind::Fp { elem_bits } => u64::from(elem_bits / 8),
             AapcsHomogeneousKind::Vec { vec_bits } => u64::from(vec_bits / 8),
         };
         if lay.total_size != u64::from(total_count) * elem_bytes {
@@ -327,7 +371,7 @@ impl Aapcs64Abi {
             CirType::Float { bits, format }
                 if matches!(bits, 16 | 32 | 64 | 128) && format != FloatFormat::X87Extended =>
             {
-                Some((AapcsHomogeneousKind::Fp { elem_bits: bits, format }, 1))
+                Some((AapcsHomogeneousKind::Fp { elem_bits: bits }, 1))
             }
             CirType::Vector { .. } => {
                 let sz = types.size_of(ty);
@@ -401,7 +445,7 @@ impl Aapcs64Abi {
                 }
                 if let Some((hkind, count)) = Self::classify_homogeneous_aggregate(types, rid) {
                     return match hkind {
-                        AapcsHomogeneousKind::Fp { elem_bits, .. } => {
+                        AapcsHomogeneousKind::Fp { elem_bits } => {
                             AbiReturnPlan::DirectReg(AbiRegClass::Hfa { elem_bits, count })
                         }
                         AapcsHomogeneousKind::Vec { vec_bits } => {
@@ -556,7 +600,7 @@ impl TargetAbi for Aapcs64Abi {
                         stack_arg_offsets.push(None);
                     } else {
                         let sz = u64::from(bits / 8).max(8);
-                        let al = types.align_of(raw_pty).max(8);
+                        let al = types.natural_align_of(resolved_ty).max(8);
                         let off = alloc_stack(&mut nsaa, sz, al);
                         args.push(AbiArgPlan::StackMemory {
                             size: sz,
@@ -568,7 +612,7 @@ impl TargetAbi for Aapcs64Abi {
                 }
                 CirType::Vector { .. } => {
                     let sz = types.size_of(resolved_ty);
-                    let al = types.align_of(raw_pty);
+                    let al = types.natural_align_of(resolved_ty);
                     if sz <= 16 {
                         if nsrn < 8 {
                             let r = nsrn;
@@ -623,15 +667,20 @@ impl TargetAbi for Aapcs64Abi {
                         continue;
                     }
 
+                    // Stage B.6: use the top-level member alignment *before*
+                    // any record-wide alignas, not the alignment of the original.
+                    let al = rec
+                        .layout
+                        .as_ref()
+                        .map_or(8, |l| l.member_align.clamp(8, 16));
                     // Stage B.2 / C.1–C.3: HFA / HVA check BEFORE `> 16`B check!
                     if let Some((hkind, count)) = Self::classify_homogeneous_aggregate(types, rid) {
-                        let sz = types.size_of(resolved_ty);
-                        let al = types.align_of(raw_pty).max(8);
+                        let sz = align_up_u64(types.size_of(resolved_ty), 8);
                         if nsrn + count <= 8 {
                             let r = nsrn;
                             nsrn += count;
                             let reg_cls = match hkind {
-                                AapcsHomogeneousKind::Fp { elem_bits, .. } => {
+                                AapcsHomogeneousKind::Fp { elem_bits } => {
                                     AbiRegClass::Hfa { elem_bits, count }
                                 }
                                 AapcsHomogeneousKind::Vec { vec_bits } => AbiRegClass::Hva {
@@ -657,7 +706,6 @@ impl TargetAbi for Aapcs64Abi {
                     }
 
                     let sz = types.size_of(resolved_ty);
-                    let al = types.align_of(raw_pty);
 
                     // Stage B.4: non-HFA/non-HVA composite > 16 bytes -> caller-allocated copy by reference!
                     if sz > 16 {
@@ -719,6 +767,8 @@ impl TargetAbi for Aapcs64Abi {
             ret,
             args,
             arg_reg_indices,
+            sysv_eightbyte_reg_indices: Vec::new(),
+            sysv_variadic_xmm_count: None,
             stack_arg_offsets,
             total_stack_arg_bytes: align_up_u64(nsaa, 16),
             is_variadic: sig.is_variadic,
@@ -757,15 +807,15 @@ impl SysvAmd64Abi {
                 } else {
                     EightbyteClass::Integer
                 };
-                eb[(base_off / 8) as usize] = eb[(base_off / 8) as usize].merge(cls);
+                eb[(base_off / 8) as usize] = eb[(base_off / 8) as usize].merge_field(cls);
             }
             CirType::MemberFuncPtr { .. } => {
                 if !base_off.is_multiple_of(8) {
                     eb[0] = EightbyteClass::Memory;
                     eb[1] = EightbyteClass::Memory;
                 } else {
-                    eb[0] = eb[0].merge(EightbyteClass::Integer);
-                    eb[1] = eb[1].merge(EightbyteClass::Integer);
+                    eb[0] = eb[0].merge_field(EightbyteClass::Integer);
+                    eb[1] = eb[1].merge_field(EightbyteClass::Integer);
                 }
             }
             CirType::Enum(eid) => {
@@ -784,11 +834,11 @@ impl SysvAmd64Abi {
                 }
                 if bits <= 64 {
                     eb[(base_off / 8) as usize] =
-                        eb[(base_off / 8) as usize].merge(EightbyteClass::Integer);
+                        eb[(base_off / 8) as usize].merge_field(EightbyteClass::Integer);
                 } else {
                     // `__int128`: two `INTEGER` eightbytes when 16-byte aligned at offset 0.
-                    eb[0] = eb[0].merge(EightbyteClass::Integer);
-                    eb[1] = eb[1].merge(EightbyteClass::Integer);
+                    eb[0] = eb[0].merge_field(EightbyteClass::Integer);
+                    eb[1] = eb[1].merge_field(EightbyteClass::Integer);
                 }
             }
             CirType::Float { bits, format } => match format {
@@ -796,8 +846,8 @@ impl SysvAmd64Abi {
                     if !base_off.is_multiple_of(16) {
                         eb[0] = EightbyteClass::Memory;
                     } else {
-                        eb[0] = eb[0].merge(EightbyteClass::X87);
-                        eb[1] = eb[1].merge(EightbyteClass::X87Up);
+                        eb[0] = eb[0].merge_field(EightbyteClass::X87);
+                        eb[1] = eb[1].merge_field(EightbyteClass::X87Up);
                     }
                 }
                 FloatFormat::Ieee | FloatFormat::BFloat16 => {
@@ -806,11 +856,11 @@ impl SysvAmd64Abi {
                         eb[0] = EightbyteClass::Memory;
                     } else if bits <= 64 {
                         eb[(base_off / 8) as usize] =
-                            eb[(base_off / 8) as usize].merge(EightbyteClass::Sse);
+                            eb[(base_off / 8) as usize].merge_field(EightbyteClass::Sse);
                     } else {
                         // `__float128` / `_Float128`: `[Sse, SseUp]`.
-                        eb[0] = eb[0].merge(EightbyteClass::Sse);
-                        eb[1] = eb[1].merge(EightbyteClass::SseUp);
+                        eb[0] = eb[0].merge_field(EightbyteClass::Sse);
+                        eb[1] = eb[1].merge_field(EightbyteClass::SseUp);
                     }
                 }
             },
@@ -820,11 +870,11 @@ impl SysvAmd64Abi {
                     eb[0] = EightbyteClass::Memory;
                 } else if sz <= 8 {
                     eb[(base_off / 8) as usize] =
-                        eb[(base_off / 8) as usize].merge(EightbyteClass::Sse);
+                        eb[(base_off / 8) as usize].merge_field(EightbyteClass::Sse);
                 } else {
                     // 128-bit SIMD vector (`__m128` / `cv::v_float32x4`): `[Sse, SseUp]` (single XMM)!
-                    eb[0] = eb[0].merge(EightbyteClass::Sse);
-                    eb[1] = eb[1].merge(EightbyteClass::SseUp);
+                    eb[0] = eb[0].merge_field(EightbyteClass::Sse);
+                    eb[1] = eb[1].merge_field(EightbyteClass::SseUp);
                 }
             }
             CirType::Array {
@@ -878,27 +928,39 @@ impl SysvAmd64Abi {
                 return;
             }
             eb[(abs_vptr / 8) as usize] =
-                eb[(abs_vptr / 8) as usize].merge(EightbyteClass::Integer);
+                eb[(abs_vptr / 8) as usize].merge_field(EightbyteClass::Integer);
         }
 
         for b in &lay.bases {
             Self::classify_record_into_eightbytes(types, b.record, base_off + b.byte_offset, eb);
         }
 
-        for f in &lay.fields {
-            if types.is_empty_cxx_record_type(f.ty) {
-                continue;
-            }
-            Self::classify_type_into_eightbytes(types, f.ty, base_off + f.byte_offset, eb);
-        }
-
-        // Bitfields (both normal and packed) contribute `INTEGER` to every eightbyte they touch!
-        for bf in &lay.bitfields {
-            if bf.bit_width == 0 {
+        // The psABI merge is order-sensitive. In particular, do not move all
+        // bitfields to the end of a union containing both X87 and SSE members.
+        for member in &lay.member_order {
+            let bf = match *member {
+                RecordMemberIndex::Field(index) => {
+                    let f = &lay.fields[index as usize];
+                    if f.size != 0 && !types.is_empty_cxx_record_type(f.ty) {
+                        Self::classify_type_into_eightbytes(
+                            types,
+                            f.ty,
+                            base_off + f.byte_offset,
+                            eb,
+                        );
+                    }
+                    continue;
+                }
+                RecordMemberIndex::Bitfield(index) => &lay.bitfields[index as usize],
+            };
+            // Unnamed bitfields are padding (NO_CLASS). Named fields contribute
+            // INTEGER to every eightbyte containing value bits, including packed ones.
+            if bf.name.is_none() || bf.bit_width == 0 {
                 continue;
             }
             let first_bit = (base_off + bf.lsb_byte_offset) * 8 + u64::from(bf.bit_offset_in_byte);
-            let last_bit = first_bit + u64::from(bf.bit_width) - 1;
+            let value_bits = u64::from(bf.bit_width).min(8 * types.size_of(bf.storage_ty));
+            let last_bit = first_bit + value_bits - 1;
             let first_eb = (first_bit / 64) as usize;
             let last_eb = (last_bit / 64) as usize;
             if last_eb >= 2 {
@@ -906,7 +968,7 @@ impl SysvAmd64Abi {
                 return;
             }
             for slot in &mut eb[first_eb..=last_eb] {
-                *slot = slot.merge(EightbyteClass::Integer);
+                *slot = slot.merge_field(EightbyteClass::Integer);
             }
         }
     }
@@ -1030,6 +1092,7 @@ impl TargetAbi for SysvAmd64Abi {
         // SysV AMD64 has 6 integer GPRs (`%rdi, %rsi, %rdx, %rcx, %r8, %r9`) and 8 SSE regs (`%xmm0..%xmm7`).
         let mut gpr_used: u8 = u8::from(sret_consumes_rdi);
         let mut xmm_used: u8 = 0;
+        let mut sysv_eightbyte_reg_indices = vec![[None; 2]; sig.params.len()];
         let mut stack_cursor: u64 = 0;
 
         let mut args = Vec::with_capacity(sig.params.len());
@@ -1043,7 +1106,7 @@ impl TargetAbi for SysvAmd64Abi {
             off
         };
 
-        for &raw_pty in &sig.params {
+        for (index, &raw_pty) in sig.params.iter().enumerate() {
             let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
             if decayed_to_ptr {
                 if gpr_used < 6 {
@@ -1231,29 +1294,28 @@ impl TargetAbi for SysvAmd64Abi {
                         continue;
                     }
 
-                    // Count GPRs and XMMs required across `[eb0, eb1]` (note `[Sse, SseUp]` needs only 1 XMM!).
-                    let mut need_gpr = 0u8;
-                    let mut need_xmm = 0u8;
-                    for &c in &eb {
-                        match c {
-                            EightbyteClass::Integer => need_gpr += 1,
-                            EightbyteClass::Sse => need_xmm += 1,
-                            EightbyteClass::SseUp | EightbyteClass::NoClass => {}
-                            _ => unreachable!(),
+                    // Tentatively allocate both eightbytes. Commit neither bank
+                    // unless *both* fit; a later argument may use the remaining slot.
+                    let (mut gp, mut fp) = (gpr_used, xmm_used);
+                    let regs = eb.map(|class| match class {
+                        EightbyteClass::Integer => {
+                            gp += 1;
+                            Some(gp - 1)
                         }
-                    }
-
-                    // Atomic availability check: if ANY eightbyte lacks a register, whole struct goes to stack!
-                    if gpr_used + need_gpr <= 6 && xmm_used + need_xmm <= 8 {
-                        let first_reg = match eb[0] {
-                            EightbyteClass::Integer => Some(gpr_used),
-                            EightbyteClass::Sse => Some(xmm_used),
-                            _ => None,
-                        };
-                        gpr_used += need_gpr;
-                        xmm_used += need_xmm;
+                        EightbyteClass::Sse => {
+                            fp += 1;
+                            Some(fp - 1)
+                        }
+                        EightbyteClass::SseUp => Some(fp - 1),
+                        EightbyteClass::NoClass => None,
+                        _ => unreachable!(),
+                    });
+                    if gp <= 6 && fp <= 8 {
+                        gpr_used = gp;
+                        xmm_used = fp;
+                        sysv_eightbyte_reg_indices[index] = regs;
                         args.push(AbiArgPlan::DirectReg(AbiRegClass::SysvEightbytes(eb)));
-                        arg_reg_indices.push(first_reg);
+                        arg_reg_indices.push(regs[0].or(regs[1]));
                         stack_arg_offsets.push(None);
                     } else {
                         let off = alloc_stack(&mut stack_cursor, sz, al);
@@ -1277,6 +1339,8 @@ impl TargetAbi for SysvAmd64Abi {
             ret,
             args,
             arg_reg_indices,
+            sysv_eightbyte_reg_indices,
+            sysv_variadic_xmm_count: sig.is_variadic.then_some(xmm_used),
             stack_arg_offsets,
             total_stack_arg_bytes: align_up_u64(stack_cursor, 16),
             is_variadic: sig.is_variadic,
@@ -1437,6 +1501,8 @@ impl TargetAbi for NvptxAbi {
             ret,
             args,
             arg_reg_indices,
+            sysv_eightbyte_reg_indices: Vec::new(),
+            sysv_variadic_xmm_count: None,
             stack_arg_offsets,
             total_stack_arg_bytes: align_up_u64(param_cursor, 16),
             is_variadic: sig.is_variadic,
@@ -1574,7 +1640,7 @@ mod tests {
         );
 
         // `struct alignas(16) PaddedFloat2 { float x, y; };` (8B data padded to 16B -> NOT an HFA on AAPCS64,
-        // requires even-numbered GPR pair `(x2, x3)` when `x0` is taken!).
+        // natural member alignment is 4, so B.6 permits `(x1, x2)` when `x0` is taken).
         let mut f2_spec = RecordSpec::cxx_class(
             Some("PaddedFloat2"),
             vec![],
@@ -1603,7 +1669,34 @@ mod tests {
             aapcs_padded.args[1],
             AbiArgPlan::DirectReg(AbiRegClass::GprPair)
         );
-        assert_eq!(aapcs_padded.arg_reg_indices[1], Some(2)); // skips `x1` -> `(x2, x3)`!
+        assert_eq!(aapcs_padded.arg_reg_indices[1], Some(1)); // `(x1, x2)`
+
+        // In contrast, an alignment on a member *does* change natural alignment.
+        let (_, member_aligned) = types
+            .register_record(RecordSpec::cxx_class(
+                None,
+                vec![],
+                vec![
+                    RecordMemberSpec::Field {
+                        name: Some("x".into()),
+                        ty: CirTypeTable::F32,
+                        packed: false,
+                        align: Some(AlignSpec::IsoAlignas(16)),
+                    },
+                    RecordMemberSpec::field("y", CirTypeTable::F32),
+                ],
+            ))
+            .unwrap();
+        let aligned = Aapcs64Abi.classify_function(
+            &types,
+            &FuncSig {
+                ret_ty: CirTypeTable::VOID,
+                params: vec![CirTypeTable::I32, member_aligned],
+                is_variadic: false,
+            },
+        );
+        assert_eq!(aligned.args[1], AbiArgPlan::DirectReg(AbiRegClass::GprPair));
+        assert_eq!(aligned.arg_reg_indices[1], Some(2)); // skips `x1` -> `(x2, x3)`
     }
 
     #[test]
