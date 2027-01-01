@@ -57,9 +57,9 @@ pub use fatbin::{
 };
 pub use hosted::{
     DaemonCliOptions, DriverEnv, DriverParseOutcome, HostedOptions, LinkIcfMode, LinkSymbolicMode,
-    LinkerStreamState, OrderedDriverItem, SourceInputKind, classify_input_path,
-    ingest_linker_tokens, join_cwd_preserving_curdir, nix_cc_wrapper_already_active,
-    parse_daemon_subcommand, parse_shell_words_str,
+    LinkUnresolvedPolicy, LinkerStreamState, OrderedDriverItem, SourceInputKind,
+    classify_input_path, ingest_linker_tokens, join_cwd_preserving_curdir,
+    nix_cc_wrapper_already_active, parse_daemon_subcommand, parse_shell_words_str,
 };
 pub use nvcc_persona::{
     ARCH_ACCELERATED_SM_TARGETS, AcceleratedGeneration, DriverPersona, NVCC_PERSONA_BUILT_ON,

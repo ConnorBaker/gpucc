@@ -250,12 +250,12 @@ impl ParsedCommand {
         kind: SourceInputKind,
         per_input_lang: Option<&str>,
     ) -> Option<LanguageStandard> {
-        if per_input_lang.is_some()
-            && let Some(s) = self.effective_language_standard_with_lang(source_path, per_input_lang)
-        {
-            return Some(s);
-        }
-        if let Some(s) = self.effective_language_standard(source_path) {
+        let effective_lang = if self.ordered_items.is_empty() {
+            per_input_lang.or(self.explicit_language.as_deref())
+        } else {
+            per_input_lang
+        };
+        if let Some(s) = self.effective_language_standard_with_lang(source_path, effective_lang) {
             return Some(s);
         }
         match kind {
@@ -349,17 +349,18 @@ impl ParsedCommand {
             }
         }
         if !env.nix_cc_wrapper_active && !self.freestanding {
+            let mut state = CliParserState::from_existing(std::mem::take(self));
+            state.cur_x_lang = None;
             let before_ld = parse_shell_words_str(env.nix_ldflags_before.as_deref());
-            let mut before_lstate = LinkerStreamState::new();
+            let mut before_ld_items = Vec::new();
             let _ = ingest_linker_tokens(
                 &before_ld,
-                &mut self.hosted,
-                &mut self.ordered_items,
-                &mut before_lstate,
-                false,
+                &mut state.cmd.hosted,
+                &mut before_ld_items,
+                &mut state.lstate,
+                true,
             );
 
-            let mut state = CliParserState::from_existing(std::mem::take(self));
             for raw in [
                 env.nix_cflags_compile_before.as_deref(),
                 env.nix_cflags_compile.as_deref(),
@@ -367,13 +368,18 @@ impl ParsedCommand {
                 let toks = parse_shell_words_str(raw);
                 let _ = state.ingest_segment(&toks);
             }
+            let is_linking = command_is_linking(&state.cmd);
+            if is_linking && !before_ld_items.is_empty() {
+                before_ld_items.append(&mut state.cmd.ordered_items);
+                state.cmd.ordered_items = before_ld_items;
+            }
             let after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
             let _ = ingest_linker_tokens(
                 &after_ld,
                 &mut state.cmd.hosted,
                 &mut state.cmd.ordered_items,
                 &mut state.lstate,
-                true,
+                is_linking,
             );
             *self = state.cmd;
         }
@@ -469,6 +475,7 @@ pub enum CliError {
     UnsupportedDriverMode { value: String },
     StdinRequiresPreprocessOrLanguage,
     InvalidDaemonSubcommand { message: String },
+    InvalidLinkerFlag { message: String },
 }
 
 impl fmt::Display for CliError {
@@ -510,7 +517,8 @@ impl fmt::Display for CliError {
             Self::StdinRequiresPreprocessOrLanguage => {
                 write!(f, "-E or -x required when input is from standard input")
             }
-            Self::InvalidDaemonSubcommand { message } => f.write_str(message),
+            Self::InvalidDaemonSubcommand { message }
+            | Self::InvalidLinkerFlag { message } => f.write_str(message),
         }
     }
 }
@@ -552,15 +560,29 @@ fn expand_arg_stream(
     out: &mut Vec<String>,
 ) -> Result<(), CliError> {
     let mut i = 0usize;
+    let mut after_double_dash = false;
     while i < args.len() {
         let arg = args[i].as_str();
-        let (options_files, consumed) = match match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
-            Some(Some(inline)) => (Some(inline), 1),
-            Some(None) => match args.get(i + 1) {
-                Some(next) => (Some(next.as_str()), 2),
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            if out.len() >= MAX_ARGS {
+                return Err(CliError::TooManyArguments { limit: MAX_ARGS });
+            }
+            out.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        let (options_files, consumed) = if after_double_dash {
+            (None, 1)
+        } else {
+            match match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
+                Some(Some(inline)) => (Some(inline), 1),
+                Some(None) => match args.get(i + 1) {
+                    Some(next) => (Some(next.as_str()), 2),
+                    None => (None, 1),
+                },
                 None => (None, 1),
-            },
-            None => (None, 1),
+            }
         };
         match options_files {
             Some(list) => {
@@ -847,12 +869,14 @@ pub fn parse_driver_command_with_env_and_cwd(
 
     let wrapper_active = env.nix_cc_wrapper_active;
     let before_cflags = if !wrapper_active {
-        parse_shell_words_str(env.nix_cflags_compile_before.as_deref())
+        let raw = parse_shell_words_str(env.nix_cflags_compile_before.as_deref());
+        expand_response_args_in_cwd(&raw, cwd)?
     } else {
         Vec::new()
     };
     let after_cflags = if !wrapper_active {
-        parse_shell_words_str(env.nix_cflags_compile.as_deref())
+        let raw = parse_shell_words_str(env.nix_cflags_compile.as_deref());
+        expand_response_args_in_cwd(&raw, cwd)?
     } else {
         Vec::new()
     };
@@ -865,14 +889,16 @@ pub fn parse_driver_command_with_env_and_cwd(
     let mut state = CliParserState::new(persona, clean_base.to_string());
     state.cmd.hosted.ptxas_bin = env.ptxas.as_ref().map(PathBuf::from);
 
+    let mut before_ld_items = Vec::new();
     if !wrapper_active {
-        let before_ld = parse_shell_words_str(env.nix_ldflags_before.as_deref());
+        let raw_before_ld = parse_shell_words_str(env.nix_ldflags_before.as_deref());
+        let before_ld = expand_response_args_in_cwd(&raw_before_ld, cwd)?;
         ingest_linker_tokens(
             &before_ld,
             &mut state.cmd.hosted,
-            &mut state.cmd.ordered_items,
-            &mut LinkerStreamState::new(),
-            false,
+            &mut before_ld_items,
+            &mut state.lstate,
+            true,
         )?;
     }
 
@@ -884,14 +910,20 @@ pub fn parse_driver_command_with_env_and_cwd(
         state.ingest_segment(&after_cflags)?;
     }
 
+    let is_linking = command_is_linking(&state.cmd);
     if !wrapper_active {
-        let after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
+        if is_linking && !before_ld_items.is_empty() {
+            before_ld_items.append(&mut state.cmd.ordered_items);
+            state.cmd.ordered_items = before_ld_items;
+        }
+        let raw_after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
+        let after_ld = expand_response_args_in_cwd(&raw_after_ld, cwd)?;
         ingest_linker_tokens(
             &after_ld,
             &mut state.cmd.hosted,
             &mut state.cmd.ordered_items,
             &mut state.lstate,
-            true,
+            is_linking,
         )?;
     }
 
@@ -982,6 +1014,8 @@ struct CliParserState {
     cmd: ParsedCommand,
     lstate: LinkerStreamState,
     pending_linker_tokens: Vec<String>,
+    pending_xcompiler_tokens: Vec<String>,
+    pending_xpreprocessor_tokens: Vec<String>,
     cur_x_lang: Option<String>,
     explicit_dash_e: bool,
     saw_capital_v: bool,
@@ -999,6 +1033,8 @@ impl CliParserState {
             },
             lstate: LinkerStreamState::new(),
             pending_linker_tokens: Vec::new(),
+            pending_xcompiler_tokens: Vec::new(),
+            pending_xpreprocessor_tokens: Vec::new(),
             cur_x_lang: None,
             explicit_dash_e: false,
             saw_capital_v: false,
@@ -1014,6 +1050,8 @@ impl CliParserState {
             cmd,
             lstate: LinkerStreamState::new(),
             pending_linker_tokens: Vec::new(),
+            pending_xcompiler_tokens: Vec::new(),
+            pending_xpreprocessor_tokens: Vec::new(),
             cur_x_lang,
             explicit_dash_e,
             saw_capital_v: false,
@@ -1034,6 +1072,312 @@ impl CliParserState {
             )?;
         }
         Ok(())
+    }
+
+    fn flush_pending_xpreprocessor_tokens(&mut self) -> Result<(), CliError> {
+        if self.pending_xpreprocessor_tokens.is_empty() {
+            return Ok(());
+        }
+        let tokens = std::mem::take(&mut self.pending_xpreprocessor_tokens);
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            match tok {
+                "-M" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MM" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MD" => {
+                    // In GNU `cc1` (`-Wp,-MD,dep.d`), `-MD` takes the output depfile directly!
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                    if let Some(next) = tokens.get(idx + 1)
+                        && !next.starts_with('-')
+                    {
+                        idx += 1;
+                        self.cmd.depfile.output_file = Some(PathBuf::from(next));
+                    }
+                }
+                "-MMD" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                    if let Some(next) = tokens.get(idx + 1)
+                        && !next.starts_with('-')
+                    {
+                        idx += 1;
+                        self.cmd.depfile.output_file = Some(PathBuf::from(next));
+                    }
+                }
+                "-MP" => self.cmd.depfile.phony_targets = true,
+                "-nostdinc" => self.cmd.hosted.nostdinc = true,
+                "-nostdinc++" => self.cmd.hosted.nostdincxx = true,
+                "-nobuiltininc" => self.cmd.hosted.nobuiltininc = true,
+                "-nostdlibinc" => self.cmd.hosted.nostdlibinc = true,
+                _ if let Some(inl) = match_valued_flag(tok, &["-include", "--include"]) => {
+                    let inc = valued_flag_value(&tokens, &mut idx, inl)?;
+                    self.cmd.hosted.pre_includes.push(PathBuf::from(inc));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MF"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.output_file = Some(PathBuf::from(p));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MT"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::LiteralMt(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MQ"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::QuotedMq(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-iquote"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Iquote,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-isystem", "-cxx-isystem"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Isystem,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-idirafter"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Idirafter,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-I"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Include,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-D"]) => {
+                    let spec = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_define_directive(&mut self.cmd, &spec);
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-U"]) => {
+                    let name = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_undef_directive(&mut self.cmd, &name);
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_xcompiler_tokens(&mut self) -> Result<(), CliError> {
+        if self.pending_xcompiler_tokens.is_empty() {
+            return Ok(());
+        }
+        let tokens = std::mem::take(&mut self.pending_xcompiler_tokens);
+        let mut idx = 0usize;
+        let mut in_unquoted_wl = false;
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            if tok == "-Wl" {
+                in_unquoted_wl = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(wl_rest) = tok.strip_prefix("-Wl,") {
+                self.pending_linker_tokens
+                    .extend(wl_rest.split(',').filter(|p| !p.is_empty()).map(String::from));
+                idx += 1;
+                continue;
+            }
+            if let Some(inl) = match_valued_flag(tok, &["-Xlinker", "--linker-options"]) {
+                let val = valued_flag_value(&tokens, &mut idx, inl)?;
+                if !val.is_empty() {
+                    self.pending_linker_tokens.push(val);
+                }
+                idx += 1;
+                continue;
+            }
+            self.flush_pending_linker_tokens()?;
+
+            if in_unquoted_wl {
+                let _ = try_ingest_linker_arg(
+                    &tokens,
+                    &mut idx,
+                    &mut self.cmd.hosted,
+                    &mut self.cmd.ordered_items,
+                    &mut self.lstate,
+                    false,
+                    true,
+                )?;
+                idx += 1;
+                continue;
+            }
+
+            match tok {
+                "-M" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MM" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MD" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                }
+                "-MMD" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                }
+                "-MP" => self.cmd.depfile.phony_targets = true,
+                "-nostdinc" => self.cmd.hosted.nostdinc = true,
+                "-nostdinc++" => self.cmd.hosted.nostdincxx = true,
+                "-nobuiltininc" => self.cmd.hosted.nobuiltininc = true,
+                "-nostdlibinc" => self.cmd.hosted.nostdlibinc = true,
+                "-nostdlib" => self.cmd.hosted.nostdlib = true,
+                "-nostartfiles" => self.cmd.hosted.nostartfiles = true,
+                "-nodefaultlibs" => self.cmd.hosted.nodefaultlibs = true,
+                "-ffreestanding" => {
+                    self.cmd.freestanding = true;
+                    self.cmd.codegen_abi_flags.push("--freestanding".to_string());
+                }
+                "-ansi" => {
+                    self.cmd.ansi = true;
+                    self.cmd.language_standard = None;
+                    self.cmd.codegen_abi_flags.push("-ansi".to_string());
+                }
+                "-rdynamic" | "--export-dynamic" | "-export-dynamic" => {
+                    self.cmd.hosted.export_dynamic = true;
+                }
+                "-shared" | "--shared" => {
+                    self.cmd.hosted.shared = true;
+                    self.cmd.hosted.static_link = false;
+                    self.lstate.allow_shared = true;
+                }
+                "-pie" | "--pie" => {
+                    self.cmd.hosted.pie_override = Some(true);
+                    self.cmd.hosted.static_link = false;
+                    self.lstate.allow_shared = true;
+                }
+                "-no-pie" | "--no-pie" => self.cmd.hosted.pie_override = Some(false),
+                "-static" | "--static" | "-static-pie" => {
+                    self.cmd.hosted.static_link = true;
+                    self.lstate.allow_shared = false;
+                }
+                _ if let Some(inl) = match_valued_flag(tok, &["-std", "--std"]) => {
+                    let value = valued_flag_value(&tokens, &mut idx, inl)?;
+                    let standard = LanguageStandard::parse(&value)
+                        .ok_or(CliError::UnsupportedLanguageStandard { value })?;
+                    self.cmd.language_standard = Some(standard);
+                    self.cmd.ansi = false;
+                    self.cmd.codegen_abi_flags.push(standard.canonical_flag());
+                }
+                _ if let Some(inl) = match_valued_flag(tok, &["-include", "--include"]) => {
+                    let inc = valued_flag_value(&tokens, &mut idx, inl)?;
+                    self.cmd.hosted.pre_includes.push(PathBuf::from(inc));
+                }
+                _ if tok.starts_with("-include")
+                    && !tok.starts_with("-include-pch")
+                    && tok.len() > "-include".len() =>
+                {
+                    self.cmd
+                        .hosted
+                        .pre_includes
+                        .push(PathBuf::from(&tok["-include".len()..]));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-iquote"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Iquote,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-isystem", "-cxx-isystem"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Isystem,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-idirafter"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Idirafter,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MF"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.output_file = Some(PathBuf::from(p));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MT"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::LiteralMt(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MQ"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::QuotedMq(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-I"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Include,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-B"]) => {
+                    let dir = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.hosted.b_dirs.push(PathBuf::from(dir));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-L"]) => {
+                    let dir = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.hosted.search_dirs.push(PathBuf::from(dir));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-l"]) => {
+                    let spec = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.lstate
+                        .push_library(&self.cmd.hosted, &mut self.cmd.ordered_items, spec);
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-D"]) => {
+                    let spec = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_define_directive(&mut self.cmd, &spec);
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-U"]) => {
+                    let name = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_undef_directive(&mut self.cmd, &name);
+                }
+                _ => {
+                    apply_xcompiler_host_flag(&mut self.cmd.hosted, tok);
+                    record_if_abi_flag(&mut self.cmd.codegen_abi_flags, tok);
+                }
+            }
+            idx += 1;
+        }
+        self.flush_pending_linker_tokens()
     }
 
     fn push_positional_input(&mut self, raw: &str) -> Result<(), CliError> {
@@ -1077,6 +1421,44 @@ impl CliParserState {
         while i < args.len() {
             let arg = args[i].as_str();
 
+            if let Some(inline) = match_valued_flag(arg, &["-Xcompiler", "--compiler-options"]) {
+                self.flush_pending_xpreprocessor_tokens()?;
+                self.flush_pending_linker_tokens()?;
+                let value = valued_flag_value(args, &mut i, inline)?;
+                let toks = split_xcompiler_tokens(&value)?;
+                self.cmd.host_compiler_args.extend(toks.iter().cloned());
+                self.pending_xcompiler_tokens.extend(toks);
+                i += 1;
+                continue;
+            }
+            self.flush_pending_xcompiler_tokens()?;
+
+            if let Some(wp_rest) = arg.strip_prefix("-Wp,") {
+                self.flush_pending_linker_tokens()?;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+                self.pending_xpreprocessor_tokens
+                    .extend(wp_rest.split(',').filter(|p| !p.is_empty()).map(String::from));
+                i += 1;
+                continue;
+            }
+            if let Some(inline) = match_valued_flag(arg, &["-Xpreprocessor"]) {
+                self.flush_pending_linker_tokens()?;
+                let orig = arg.to_string();
+                let value = valued_flag_value(args, &mut i, inline)?;
+                if inline.is_some() {
+                    self.nvcc_forwardable_flags.push(orig);
+                } else {
+                    self.nvcc_forwardable_flags.push(orig);
+                    self.nvcc_forwardable_flags.push(value.clone());
+                }
+                if !value.is_empty() {
+                    self.pending_xpreprocessor_tokens.push(value);
+                }
+                i += 1;
+                continue;
+            }
+            self.flush_pending_xpreprocessor_tokens()?;
+
             if let Some(wl_rest) = arg.strip_prefix("-Wl,") {
                 self.nvcc_forwardable_flags.push(arg.to_string());
                 self.pending_linker_tokens
@@ -1085,8 +1467,27 @@ impl CliParserState {
                 continue;
             }
             if let Some(inline) = match_valued_flag(arg, &["-Xlinker", "--linker-options"]) {
+                let is_gcc_clang_xlinker = arg.starts_with("-Xlinker")
+                    && matches!(
+                        self.cmd.persona,
+                        DriverPersona::Gcc
+                            | DriverPersona::Gxx
+                            | DriverPersona::Clang
+                            | DriverPersona::Clangxx
+                    );
                 let value = valued_flag_value(args, &mut i, inline)?;
-                let toks = split_xcompiler_tokens(&value)?;
+                let toks = if is_gcc_clang_xlinker
+                    || (!value.starts_with('-')
+                        && pending_linker_flag_awaits_value(self.pending_linker_tokens.last()))
+                {
+                    if value.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![value]
+                    }
+                } else {
+                    split_xcompiler_tokens(&value)?
+                };
                 self.cmd.host_linker_args.extend(toks.iter().cloned());
                 self.pending_linker_tokens.extend(toks);
                 i += 1;
@@ -1120,7 +1521,13 @@ impl CliParserState {
             }
             i += 1;
         }
-        self.flush_pending_linker_tokens()
+        self.flush_pending_xcompiler_tokens()?;
+        self.flush_pending_xpreprocessor_tokens()?;
+        self.flush_pending_linker_tokens()?;
+        // Never allow `-x <lang>` at the end of `$NIX_CFLAGS_COMPILE_BEFORE` or user CLI to leak
+        // across segment boundaries into subsequent segments!
+        self.cur_x_lang = None;
+        Ok(())
     }
 
     fn try_ingest_exact_or_valued_flag(
@@ -1301,7 +1708,7 @@ impl CliParserState {
                 self.cmd.hosted.pie_override = Some(false);
                 self.nvcc_forwardable_flags.push(arg.to_string());
             }
-            "-static" | "-static-pie" => {
+            "-static" | "--static" | "-static-pie" => {
                 self.cmd.hosted.static_link = true;
                 self.lstate.allow_shared = false;
                 self.nvcc_forwardable_flags.push(arg.to_string());
@@ -1434,7 +1841,6 @@ impl CliParserState {
             {
                 let value = valued_flag_value(args, i, inl)?;
                 match tool {
-                    ToolOptions::HostCompiler => ingest_xcompiler_value(&mut self.cmd, &value)?,
                     ToolOptions::Ptxas => {
                         self.cmd.ptxas_args.extend(split_xcompiler_tokens(&value)?);
                     }
@@ -1509,7 +1915,17 @@ impl CliParserState {
     ) -> Result<bool, CliError> {
         let arg = args[*i].as_str();
         // Multi-char attached prefixes first, then single-char attached prefixes, then positional.
-        if let Some(att) = match_attached_flag(arg, &["-iquote"]) {
+        if arg.starts_with("-include")
+            && !arg.starts_with("-include=")
+            && !arg.starts_with("-include-pch")
+            && arg.len() > "-include".len()
+        {
+            self.nvcc_forwardable_flags.push(arg.to_string());
+            self.cmd
+                .hosted
+                .pre_includes
+                .push(PathBuf::from(&arg["-include".len()..]));
+        } else if let Some(att) = match_attached_flag(arg, &["-iquote"]) {
             self.cmd.include_dirs.push(IncludeDir {
                 tier: IncludeTier::Iquote,
                 path: PathBuf::from(valued_flag_value(args, i, att)?),
@@ -1583,7 +1999,10 @@ impl CliParserState {
     }
 
     fn finish(mut self) -> Result<ParsedCommand, CliError> {
+        self.flush_pending_xcompiler_tokens()?;
+        self.flush_pending_xpreprocessor_tokens()?;
         self.flush_pending_linker_tokens()?;
+        self.lstate.ensure_groups_closed()?;
 
         if self.saw_capital_v {
             if self.cmd.persona.is_nvcc() {
@@ -1616,7 +2035,6 @@ impl CliParserState {
 
 #[derive(Copy, Clone)]
 enum ToolOptions {
-    HostCompiler,
     Ptxas,
     Fatbin,
     Cudafe,
@@ -1624,14 +2042,89 @@ enum ToolOptions {
     Nvlink,
 }
 
-const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 6] = [
-    (&["-Xcompiler", "--compiler-options"], ToolOptions::HostCompiler),
+const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 5] = [
     (&["-Xptxas", "--ptxas-options"], ToolOptions::Ptxas),
     (&["-Xfatbin", "--fatbin-options"], ToolOptions::Fatbin),
     (&["-Xcudafe"], ToolOptions::Cudafe),
     (&["-Xcicc"], ToolOptions::Cicc),
     (&["-Xnvlink", "--nvlink-options"], ToolOptions::Nvlink),
 ];
+
+fn command_is_linking(cmd: &ParsedCommand) -> bool {
+    let is_cmake_nvcc_dummy = cmd.persona.is_nvcc()
+        && cmd.ordered_items.len() == 1
+        && matches!(
+            &cmd.ordered_items[0],
+            OrderedDriverItem::ExternalObject { path, .. }
+                if path == Path::new("__cmake_determine_cuda")
+        );
+    let has_real_inputs = !cmd.ordered_items.is_empty() && !is_cmake_nvcc_dummy;
+    has_real_inputs
+        && !cmd.compile_only
+        && !cmd.assemble_only
+        && !cmd.preprocess_only
+        && !cmd.depfile.preprocess_only
+        && !cmd.hosted.syntax_only
+        && !cmd.cuda_device_only
+        && !matches!(
+            cmd.nvcc_phase,
+            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
+        )
+}
+
+fn pending_linker_flag_awaits_value(last: Option<&String>) -> bool {
+    let Some(tok) = last.map(String::as_str) else {
+        return false;
+    };
+    matches!(
+        tok,
+        "-rpath"
+            | "--rpath"
+            | "-rpath-link"
+            | "--rpath-link"
+            | "-soname"
+            | "--soname"
+            | "-h"
+            | "--dynamic-linker"
+            | "-dynamic-linker"
+            | "--sysroot"
+            | "-e"
+            | "--entry"
+            | "-u"
+            | "--undefined"
+            | "-undefined"
+            | "-T"
+            | "--script"
+            | "-z"
+            | "-Map"
+            | "--Map"
+            | "-L"
+            | "-l"
+            | "--base-addr"
+            | "--veneer-range"
+            | "--version-script"
+            | "-version-script"
+            | "--dynamic-list"
+            | "-dynamic-list"
+            | "--retain-symbols-file"
+            | "-retain-symbols-file"
+            | "--symbol-ordering-file"
+            | "-symbol-ordering-file"
+            | "--exclude-libs"
+            | "-exclude-libs"
+            | "--unresolved-symbols"
+            | "-unresolved-symbols"
+            | "-m"
+            | "-O"
+            | "--thread-count"
+            | "-plugin"
+            | "--plugin"
+            | "-plugin-opt"
+            | "--plugin-opt"
+            | "--hash-style"
+            | "-hash-style"
+    )
+}
 
 fn set_device_compile(cmd: &mut ParsedCommand, relocatable: bool) {
     cmd.gpu_rdc = relocatable;
@@ -1792,64 +2285,10 @@ fn apply_xcompiler_host_flag(hosted: &mut HostedOptions, tok: &str) {
                 hosted.static_link = false;
             }
             "-no-pie" | "--no-pie" => hosted.pie_override = Some(false),
-            "-static" | "-static-pie" => hosted.static_link = true,
+            "-static" | "--static" | "-static-pie" => hosted.static_link = true,
             _ => {}
         }
     }
-}
-
-fn ingest_xcompiler_value(cmd: &mut ParsedCommand, raw: &str) -> Result<(), CliError> {
-    let tokens = split_xcompiler_tokens(raw)?;
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = &tokens[idx];
-        cmd.host_compiler_args.push(tok.clone());
-        if tok == "-D"
-            && let Some(spec) = tokens.get(idx + 1)
-        {
-            cmd.host_compiler_args.push(spec.clone());
-            push_define_directive(cmd, spec);
-            idx += 2;
-            continue;
-        } else if tok == "-U"
-            && let Some(name) = tokens.get(idx + 1)
-        {
-            cmd.host_compiler_args.push(name.clone());
-            push_undef_directive(cmd, name);
-            idx += 2;
-            continue;
-        } else if let Some(spec) = tok.strip_prefix("-D")
-            && !spec.is_empty()
-        {
-            push_define_directive(cmd, spec);
-            idx += 1;
-            continue;
-        } else if let Some(name) = tok.strip_prefix("-U")
-            && !name.is_empty()
-        {
-            push_undef_directive(cmd, name);
-            idx += 1;
-            continue;
-        } else if let Some(wl_rest) = tok.strip_prefix("-Wl,") {
-            let parts: Vec<String> = wl_rest
-                .split(',')
-                .filter(|p| !p.is_empty())
-                .map(String::from)
-                .collect();
-            ingest_linker_tokens(
-                &parts,
-                &mut cmd.hosted,
-                &mut cmd.ordered_items,
-                &mut LinkerStreamState::new(),
-                true,
-            )?;
-        } else {
-            apply_xcompiler_host_flag(&mut cmd.hosted, tok);
-        }
-        record_if_abi_flag(&mut cmd.codegen_abi_flags, tok);
-        idx += 1;
-    }
-    Ok(())
 }
 
 fn record_if_abi_flag(abi_flags: &mut Vec<String>, flag: &str) {

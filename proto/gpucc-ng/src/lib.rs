@@ -649,9 +649,12 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             } => {
                 source_specs.push((order_idx, path.clone(), *kind, explicit_lang.clone()));
             }
-            OrderedDriverItem::ExternalObject { .. } | OrderedDriverItem::Library { .. } => {
+            OrderedDriverItem::ExternalObject { .. }
+            | OrderedDriverItem::Library { .. }
+            | OrderedDriverItem::LinkerScript { .. } => {
                 external_count += 1;
             }
+            OrderedDriverItem::StartGroup | OrderedDriverItem::EndGroup => {}
         }
     }
 
@@ -989,6 +992,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let rdc = parsed.gpu_rdc;
     let want_freestanding = parsed.freestanding;
     let ptxas_bin = h.ptxas_bin.as_deref();
+    let hw_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 64))
+        .unwrap_or(4);
+    let outer_workers = tus.len().min(hw_threads).max(1);
+    let inner_cpu_threads = (hw_threads / outer_workers).max(1);
     let compiled_slots: Vec<Result<CompiledOrderSlot, String>> = tus
         .par_iter()
         .enumerate()
@@ -1009,7 +1017,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 });
             }
 
-            let local_be = ParallelCpuBackend::default();
+            let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
             let norm = match &tu.preproc_tokens {
                 Some(toks) => {
                     normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
@@ -1231,32 +1239,60 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     }
 
     // Assemble ordered `InputSpec` list:
-    // `[CRT prologue]` -> `[CLI positional sources (SealedMemfd), .o/.a/.so, -l<lib>]`
+    // `[CRT prologue]` -> `[CLI positional sources (SealedMemfd), .o/.a/.so, -l<lib>, -T <script>, -( ... -)]`
     // -> `[merged fatbin & weak cudart SealedMemfds]` -> `[default libs]` -> `[CRT epilogue]`.
     let mut link_specs: Vec<InputSpec> = Vec::new();
+    let mut input_groups: Vec<Option<u32>> = Vec::new();
+    let mut push_link_spec = |spec: InputSpec, gid: Option<u32>| {
+        link_specs.push(spec);
+        input_groups.push(gid);
+    };
 
     if !plan.prologue_crt_files.is_empty() {
         let mapped = gpucc_ld::ingest::map_inputs_parallel(&plan.prologue_crt_files)
             .map_err(|e| format!("failed mapping prologue CRT object: {e}"))?;
         for input in mapped {
-            link_specs.push(InputSpec {
-                input,
-                as_needed: None,
-                whole_archive: false,
-            });
+            push_link_spec(
+                InputSpec {
+                    input,
+                    as_needed: None,
+                    whole_archive: false,
+                },
+                None,
+            );
         }
     }
 
+    let mut group_depth = 0usize;
+    let mut next_group_id = 0u32;
+    let mut cur_group_id: Option<u32> = None;
+
     for (order_idx, item) in parsed.ordered_items.iter().enumerate() {
         match item {
+            OrderedDriverItem::StartGroup => {
+                if group_depth == 0 {
+                    cur_group_id = Some(next_group_id);
+                    next_group_id += 1;
+                }
+                group_depth += 1;
+            }
+            OrderedDriverItem::EndGroup => {
+                group_depth = group_depth.saturating_sub(1);
+                if group_depth == 0 {
+                    cur_group_id = None;
+                }
+            }
             OrderedDriverItem::Source { .. } => {
                 if let Some(fds) = &slots_by_order[order_idx] {
                     for (label, memfd) in fds {
-                        link_specs.push(InputSpec {
-                            input: MappedInput::from_sealed_memfd(label.as_str(), memfd),
-                            as_needed: None,
-                            whole_archive: false,
-                        });
+                        push_link_spec(
+                            InputSpec {
+                                input: MappedInput::from_sealed_memfd(label.as_str(), memfd),
+                                as_needed: None,
+                                whole_archive: false,
+                            },
+                            cur_group_id,
+                        );
                     }
                 }
             }
@@ -1275,11 +1311,14 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 }
                 let input = MappedInput::from_file(path)
                     .map_err(|e| format!("failed mapping linker input `{}`: {e}", path.display()))?;
-                link_specs.push(InputSpec {
-                    input,
-                    as_needed: *as_needed,
-                    whole_archive: *whole_archive,
-                });
+                push_link_spec(
+                    InputSpec {
+                        input,
+                        as_needed: *as_needed,
+                        whole_archive: *whole_archive,
+                    },
+                    cur_group_id,
+                );
             }
             OrderedDriverItem::Library {
                 spec,
@@ -1299,44 +1338,83 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 let input = MappedInput::from_file(&resolved).map_err(|e| {
                     format!("failed mapping resolved library `{}`: {e}", resolved.display())
                 })?;
-                link_specs.push(InputSpec {
-                    input,
-                    as_needed: *as_needed,
-                    whole_archive: *whole_archive,
-                });
+                push_link_spec(
+                    InputSpec {
+                        input,
+                        as_needed: *as_needed,
+                        whole_archive: *whole_archive,
+                    },
+                    cur_group_id,
+                );
+            }
+            OrderedDriverItem::LinkerScript { path, as_needed } => {
+                let resolved_script = if path.is_file() {
+                    path.clone()
+                } else if path.is_relative() {
+                    plan.config
+                        .search_dirs
+                        .iter()
+                        .map(|d| d.join(path))
+                        .find(|cand| cand.is_file())
+                        .unwrap_or_else(|| path.clone())
+                } else {
+                    path.clone()
+                };
+                let input = MappedInput::from_file(&resolved_script).map_err(|e| {
+                    format!("failed mapping linker script `{}`: {e}", path.display())
+                })?;
+                push_link_spec(
+                    InputSpec {
+                        input,
+                        as_needed: *as_needed,
+                        whole_archive: false,
+                    },
+                    cur_group_id,
+                );
             }
         }
     }
 
     for (label, memfd) in &extra_tail_memfds {
-        link_specs.push(InputSpec {
-            input: MappedInput::from_sealed_memfd(label.as_str(), memfd),
-            as_needed: None,
-            whole_archive: false,
-        });
+        push_link_spec(
+            InputSpec {
+                input: MappedInput::from_sealed_memfd(label.as_str(), memfd),
+                as_needed: None,
+                whole_archive: false,
+            },
+            None,
+        );
     }
 
     for (lib_path, as_needed) in &plan.default_tail_libs {
         let input = MappedInput::from_file(lib_path)
             .map_err(|e| format!("failed mapping default library `{}`: {e}", lib_path.display()))?;
-        link_specs.push(InputSpec {
-            input,
-            as_needed: *as_needed,
-            whole_archive: false,
-        });
+        push_link_spec(
+            InputSpec {
+                input,
+                as_needed: *as_needed,
+                whole_archive: false,
+            },
+            None,
+        );
     }
 
     if !plan.epilogue_crt_files.is_empty() {
         let mapped = gpucc_ld::ingest::map_inputs_parallel(&plan.epilogue_crt_files)
             .map_err(|e| format!("failed mapping epilogue CRT object: {e}"))?;
         for input in mapped {
-            link_specs.push(InputSpec {
-                input,
-                as_needed: None,
-                whole_archive: false,
-            });
+            push_link_spec(
+                InputSpec {
+                    input,
+                    as_needed: None,
+                    whole_archive: false,
+                },
+                None,
+            );
         }
     }
+
+    plan.config.input_groups = input_groups;
 
     let out_path = parsed.output.clone().unwrap_or_else(|| {
         if h.shared {
@@ -1361,6 +1439,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     // over `out_path` (matching `mold`/`lld` so rebuilding an active executable never hits `ETXTBSY`,
     // while writing directly in-place for character devices / FIFOs / symlinks to `/dev/null`).
     daemon::write_artifact_atomic_with_mode(&out_path, &linked.bytes, true)?;
+    if let (Some(map_path), Some(map_text)) =
+        (plan.config.map_file.as_deref(), linked.map.as_deref())
+    {
+        daemon::write_artifact_atomic(map_path, map_text.as_bytes())?;
+    }
 
     let total_wall_us = t0.elapsed().as_micros() as u64;
     if h.print_stats {
@@ -1432,6 +1515,11 @@ pub fn compile_sources_to_link_objects(
     type TuOut = (String, Vec<u8>, Option<Vec<u8>>, Vec<FatbinImage>, usize);
     let rdc = parsed.gpu_rdc;
     let want_freestanding = parsed.freestanding;
+    let hw_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, 64))
+        .unwrap_or(4);
+    let outer_workers = loaded_sources.len().min(hw_threads).max(1);
+    let inner_cpu_threads = (hw_threads / outer_workers).max(1);
     let compiled_tus: Vec<Result<TuOut, String>> = loaded_sources
         .par_iter()
         .enumerate()
@@ -1442,7 +1530,7 @@ pub fn compile_sources_to_link_objects(
                     .map_err(|e| format!("assembly error in `{name}`: {e}"))?;
                 return Ok((name.clone(), elf, None, Vec::new(), 0));
             }
-            let local_be = ParallelCpuBackend::default();
+            let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
             let mut pipe = compile_pipeline_for_target(
                 &[(name.as_str(), src.as_str())],
                 ir_arch,

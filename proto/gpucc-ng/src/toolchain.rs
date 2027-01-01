@@ -18,12 +18,14 @@ pub use gpucc_driver::{
 };
 use gpucc_driver::{
     DriverParseOutcome, DriverPersona, LanguageFamily, LanguageStandard, LinkIcfMode,
-    LinkSymbolicMode, NVCC_PERSONA_DEFAULT_SM, NVCC_PERSONA_VERSION, NvccToolkitLayout,
-    NvccVerboseJob, ParsedCommand, TargetArch as CliTargetArch, format_nvcc_verbose_preamble,
-    format_nvcc_verbose_trace, format_nvcc_version_banner, parse_driver_command_with_env_and_cwd,
+    LinkSymbolicMode, LinkUnresolvedPolicy, NVCC_PERSONA_DEFAULT_SM, NVCC_PERSONA_VERSION,
+    NvccToolkitLayout, NvccVerboseJob, ParsedCommand, TargetArch as CliTargetArch,
+    format_nvcc_verbose_preamble, format_nvcc_verbose_trace, format_nvcc_version_banner,
+    parse_driver_command_with_env_and_cwd,
 };
 use gpucc_ld::{
-    BuildIdStyle, IcfMode, LinkerConfig, OutputKind, SymbolicMode, resolve_library_in_dirs,
+    BuildIdStyle, IcfMode, LinkerConfig, OutputKind, SymbolicMode, UnresolvedSymbolsPolicy,
+    resolve_library_in_dirs,
 };
 use gpucc_preproc::{
     CliMacroOp, LangMode, PreprocConfig, PreprocTarget, default_builtin_system_dirs,
@@ -157,6 +159,16 @@ fn map_link_symbolic(sym: LinkSymbolicMode) -> SymbolicMode {
         LinkSymbolicMode::None => SymbolicMode::None,
         LinkSymbolicMode::Functions => SymbolicMode::Functions,
         LinkSymbolicMode::All => SymbolicMode::All,
+    }
+}
+
+fn map_link_unresolved(pol: LinkUnresolvedPolicy) -> UnresolvedSymbolsPolicy {
+    match pol {
+        LinkUnresolvedPolicy::Default => UnresolvedSymbolsPolicy::Default,
+        LinkUnresolvedPolicy::IgnoreAll => UnresolvedSymbolsPolicy::IgnoreAll,
+        LinkUnresolvedPolicy::ReportAll => UnresolvedSymbolsPolicy::ReportAll,
+        LinkUnresolvedPolicy::IgnoreInObjectFiles => UnresolvedSymbolsPolicy::IgnoreInObjectFiles,
+        LinkUnresolvedPolicy::IgnoreInSharedLibs => UnresolvedSymbolsPolicy::IgnoreInSharedLibs,
     }
 }
 
@@ -1291,6 +1303,12 @@ pub fn build_link_plan(
         dynamic_list: None,
         retain_symbols: None,
         tls_optimize: h.tls_optimize,
+        undefined_symbols: h.undefined_symbols.clone(),
+        unresolved_symbols: map_link_unresolved(h.unresolved_symbols),
+        no_undefined: h.no_undefined,
+        allow_shlib_undefined: h.allow_shlib_undefined,
+        allow_multiple_definition: h.allow_multiple_definition,
+        map_file: h.map_file.clone(),
         ..LinkerConfig::default()
     };
 
@@ -1308,6 +1326,14 @@ pub fn build_link_plan(
         config
             .load_retain_symbols_file(rs)
             .map_err(|e| format!("failed loading `--retain-symbols-file {}`: {e}", rs.display()))?;
+    }
+    if let Some(sof) = &h.symbol_ordering_file {
+        config.load_symbol_ordering_file(sof).map_err(|e| {
+            format!(
+                "failed loading `--symbol-ordering-file {}`: {e}",
+                sof.display()
+            )
+        })?;
     }
 
     Ok(ResolvedLinkPlan {

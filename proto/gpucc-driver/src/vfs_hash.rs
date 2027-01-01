@@ -53,6 +53,12 @@ impl ContentDigest128 {
         Self(out)
     }
 
+    /// Compute the deterministic 128-bit `blake3` digest over a raw byte slice in one shot.
+    #[inline]
+    pub fn of_bytes(bytes: &[u8]) -> Self {
+        Self::from_blake3(blake3::hash(bytes))
+    }
+
     pub fn to_hex(self) -> String {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut out = String::with_capacity(32);
@@ -201,7 +207,7 @@ impl ContentHashedVfs {
     /// Intern an in-memory byte slice into the content-addressed blob pool.
     pub fn ingest_bytes(&self, bytes: &[u8]) -> Arc<VfsBlob> {
         let digest = hash128_domain(b"gpucc.vfs.blob.v1", bytes);
-        let mut guard = self.inner.write().expect("VFS lock poisoned");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.files_read += 1;
         if let Some(existing) = guard.blobs_by_digest.get(&digest).cloned() {
             guard.blob_dedup_hits += 1;
@@ -258,7 +264,7 @@ impl ContentHashedVfs {
 
     /// Look up a cached compiled/preprocessed artifact by its 128-bit closure digest.
     pub fn get_closure_artifact(&self, closure_digest: ContentDigest128) -> Option<Arc<[u8]>> {
-        let mut guard = self.inner.write().expect("VFS lock poisoned");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(hit) = guard.closure_artifacts.get(&closure_digest).cloned() {
             guard.closure_cache_hits += 1;
             Some(hit)
@@ -270,14 +276,14 @@ impl ContentHashedVfs {
 
     /// Insert an artifact under its exact 128-bit transitive closure digest.
     pub fn put_closure_artifact(&self, closure_digest: ContentDigest128, artifact: Vec<u8>) {
-        let mut guard = self.inner.write().expect("VFS lock poisoned");
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard
             .closure_artifacts
             .insert(closure_digest, Arc::from(artifact));
     }
 
     pub fn stats(&self) -> VfsStats {
-        let guard = self.inner.read().expect("VFS lock poisoned");
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
         VfsStats {
             files_read: guard.files_read,
             unique_blobs: guard.blobs_by_digest.len(),

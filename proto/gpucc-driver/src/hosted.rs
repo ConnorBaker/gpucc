@@ -274,6 +274,12 @@ pub enum OrderedDriverItem {
         allow_shared: bool,
         whole_archive: bool,
     },
+    LinkerScript {
+        path: PathBuf,
+        as_needed: Option<bool>,
+    },
+    StartGroup,
+    EndGroup,
 }
 
 /// Identical Code Folding mode parsed from `--icf` / `-Wl,--icf=...`.
@@ -292,6 +298,34 @@ pub enum LinkSymbolicMode {
     None,
     Functions,
     All,
+}
+
+/// Unresolved-symbol reporting policy parsed from `--unresolved-symbols=<mode>` and `-z defs`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default)]
+pub enum LinkUnresolvedPolicy {
+    #[default]
+    Default,
+    IgnoreAll,
+    ReportAll,
+    IgnoreInObjectFiles,
+    IgnoreInSharedLibs,
+}
+
+impl LinkUnresolvedPolicy {
+    pub fn parse(mode: &str) -> Result<Self, CliError> {
+        match mode {
+            "ignore-all" => Ok(Self::IgnoreAll),
+            "report-all" => Ok(Self::ReportAll),
+            "ignore-in-object-files" => Ok(Self::IgnoreInObjectFiles),
+            "ignore-in-shared-libs" => Ok(Self::IgnoreInSharedLibs),
+            _ => Err(CliError::InvalidLinkerFlag {
+                message: format!(
+                    "unsupported --unresolved-symbols mode '{mode}' (expected ignore-all, \
+                     report-all, ignore-in-object-files, or ignore-in-shared-libs)"
+                ),
+            }),
+        }
+    }
 }
 
 /// Hosted toolchain, preprocessor-search, query, PIC/PIE, and ELF64 linker options.
@@ -337,6 +371,13 @@ pub struct HostedOptions {
     pub version_script: Option<PathBuf>,
     pub dynamic_list: Option<PathBuf>,
     pub retain_symbols_file: Option<PathBuf>,
+    pub symbol_ordering_file: Option<PathBuf>,
+    pub undefined_symbols: Vec<String>,
+    pub no_undefined: bool,
+    pub allow_shlib_undefined: Option<bool>,
+    pub unresolved_symbols: LinkUnresolvedPolicy,
+    pub allow_multiple_definition: bool,
+    pub map_file: Option<PathBuf>,
     pub eh_frame_hdr_override: Option<bool>,
     pub exclude_libs: Vec<String>,
     pub export_dynamic: bool,
@@ -394,6 +435,13 @@ impl Default for HostedOptions {
             version_script: None,
             dynamic_list: None,
             retain_symbols_file: None,
+            symbol_ordering_file: None,
+            undefined_symbols: Vec::new(),
+            no_undefined: false,
+            allow_shlib_undefined: None,
+            unresolved_symbols: LinkUnresolvedPolicy::Default,
+            allow_multiple_definition: false,
+            map_file: None,
             eh_frame_hdr_override: None,
             exclude_libs: Vec::new(),
             export_dynamic: false,
@@ -403,9 +451,55 @@ impl Default for HostedOptions {
             query_dumpmachine: false,
             query_dumpversion: false,
             query_print_search_dirs: false,
-            query_print_multiarch: false,
+            query_print_multiarch: bool::default(),
             query_print_prog_name: None,
             query_print_file_name: None,
+        }
+    }
+}
+
+impl HostedOptions {
+    /// `-z defs` / `--no-undefined`: report unresolved references in object files, overriding the
+    /// object-file half of any earlier `--unresolved-symbols=ignore-*` (matching GNU `ld`).
+    pub fn set_no_undefined(&mut self) {
+        self.no_undefined = true;
+        self.unresolved_symbols = match self.unresolved_symbols {
+            LinkUnresolvedPolicy::IgnoreAll => LinkUnresolvedPolicy::IgnoreInSharedLibs,
+            LinkUnresolvedPolicy::IgnoreInObjectFiles => LinkUnresolvedPolicy::ReportAll,
+            other => other,
+        };
+    }
+
+    /// `-z undefs` / `-z nodefs`: allow unresolved object references in `-shared` links again.
+    pub fn set_allow_undefined_in_objects(&mut self) {
+        self.no_undefined = false;
+        self.unresolved_symbols = match self.unresolved_symbols {
+            LinkUnresolvedPolicy::ReportAll => LinkUnresolvedPolicy::IgnoreInObjectFiles,
+            LinkUnresolvedPolicy::IgnoreInSharedLibs => LinkUnresolvedPolicy::IgnoreAll,
+            other => other,
+        };
+    }
+
+    /// `--[no-]allow-shlib-undefined`: adjust the shared-library half of unresolved reporting.
+    pub fn set_allow_shlib_undefined(&mut self, allow: bool) {
+        self.allow_shlib_undefined = Some(allow);
+        self.unresolved_symbols = match (self.unresolved_symbols, allow) {
+            (LinkUnresolvedPolicy::ReportAll, true) => LinkUnresolvedPolicy::IgnoreInSharedLibs,
+            (LinkUnresolvedPolicy::IgnoreInObjectFiles, true) => LinkUnresolvedPolicy::IgnoreAll,
+            (LinkUnresolvedPolicy::IgnoreAll, false) => LinkUnresolvedPolicy::IgnoreInObjectFiles,
+            (LinkUnresolvedPolicy::IgnoreInSharedLibs, false) => LinkUnresolvedPolicy::ReportAll,
+            (other, _) => other,
+        };
+    }
+
+    pub fn apply_z_keyword(&mut self, keyword: &str) {
+        match keyword {
+            "now" => self.bind_now = true,
+            "lazy" => self.bind_now = false,
+            "defs" => self.set_no_undefined(),
+            "undefs" | "nodefs" => self.set_allow_undefined_in_objects(),
+            "muldefs" => self.allow_multiple_definition = true,
+            _ => {}
         }
     }
 }
@@ -422,12 +516,14 @@ pub enum DriverParseOutcome {
 }
 
 /// Mutable positional linker stream state tracking `--as-needed`, `-Bstatic`/`-Bdynamic`,
-/// `--whole-archive`, and `--push-state`/`--pop-state` across positional libraries & objects.
+/// `--whole-archive`, `--start-group`/`--end-group`, and `--push-state`/`--pop-state` across
+/// positional libraries & objects.
 #[derive(Debug, Clone)]
 pub struct LinkerStreamState {
     pub cur_as_needed: Option<bool>,
     pub allow_shared: bool,
     pub whole_archive: bool,
+    pub group_depth: usize,
     stack: Vec<(Option<bool>, bool, bool)>,
 }
 
@@ -443,6 +539,7 @@ impl LinkerStreamState {
             cur_as_needed: Some(false),
             allow_shared: true,
             whole_archive: false,
+            group_depth: 0,
             stack: Vec::new(),
         }
     }
@@ -460,6 +557,45 @@ impl LinkerStreamState {
         }
     }
 
+    pub fn start_group(
+        &mut self,
+        items: &mut Vec<OrderedDriverItem>,
+        record_positional: bool,
+    ) {
+        self.group_depth += 1;
+        if record_positional {
+            items.push(OrderedDriverItem::StartGroup);
+        }
+    }
+
+    pub fn end_group(
+        &mut self,
+        flag: &str,
+        items: &mut Vec<OrderedDriverItem>,
+        record_positional: bool,
+    ) -> Result<(), CliError> {
+        if self.group_depth == 0 {
+            return Err(CliError::InvalidLinkerFlag {
+                message: format!("unmatched '{flag}' without preceding --start-group / -("),
+            });
+        }
+        self.group_depth -= 1;
+        if record_positional {
+            items.push(OrderedDriverItem::EndGroup);
+        }
+        Ok(())
+    }
+
+    pub fn ensure_groups_closed(&self) -> Result<(), CliError> {
+        if self.group_depth != 0 {
+            return Err(CliError::InvalidLinkerFlag {
+                message: "unclosed --start-group / -( without matching --end-group / -)"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn push_library(&self, hosted: &HostedOptions, items: &mut Vec<OrderedDriverItem>, spec: String) {
         items.push(OrderedDriverItem::Library {
             spec,
@@ -468,6 +604,15 @@ impl LinkerStreamState {
             whole_archive: self.whole_archive,
         });
     }
+}
+
+fn require_nonempty_flag_val(flag: &str, val: String) -> Result<String, CliError> {
+    if val.is_empty() {
+        return Err(CliError::MissingFlagValue {
+            flag: flag.to_string(),
+        });
+    }
+    Ok(val)
 }
 
 pub fn push_exclude_libs_spec(out: &mut Vec<String>, spec: &str) {
@@ -515,6 +660,8 @@ pub fn try_ingest_linker_arg(
         "--pop-state" => lstate.pop_state(),
         "--whole-archive" => lstate.whole_archive = true,
         "--no-whole-archive" => lstate.whole_archive = false,
+        "--start-group" | "-(" => lstate.start_group(ordered_items, record_positional),
+        "--end-group" | "-)" => lstate.end_group(tok, ordered_items, record_positional)?,
         "--eh-frame-hdr" => hosted.eh_frame_hdr_override = Some(true),
         "--no-eh-frame-hdr" => hosted.eh_frame_hdr_override = Some(false),
         "--build-id" => hosted.build_id = Some("sha1".to_string()),
@@ -528,12 +675,28 @@ pub fn try_ingest_linker_arg(
         "--tls-optimize" => hosted.tls_optimize = true,
         "--no-tls-optimize" => hosted.tls_optimize = false,
         "--stats" => hosted.print_stats = true,
+        "--no-undefined" => hosted.set_no_undefined(),
+        "--allow-shlib-undefined" => hosted.set_allow_shlib_undefined(true),
+        "--no-allow-shlib-undefined" => hosted.set_allow_shlib_undefined(false),
+        "--allow-multiple-definition" => hosted.allow_multiple_definition = true,
         "-e" => hosted.entry_symbol = Some(valued_flag_value(tokens, i, None)?),
-        "-z" => match valued_flag_value(tokens, i, None)?.as_str() {
-            "now" => hosted.bind_now = true,
-            "lazy" => hosted.bind_now = false,
-            _ => {}
-        },
+        "-u" => {
+            let sym = require_nonempty_flag_val("-u", valued_flag_value(tokens, i, None)?)?;
+            hosted.undefined_symbols.push(sym);
+        }
+        "-T" => {
+            let sc = require_nonempty_flag_val("-T", valued_flag_value(tokens, i, None)?)?;
+            if record_positional {
+                ordered_items.push(OrderedDriverItem::LinkerScript {
+                    path: PathBuf::from(sc),
+                    as_needed: lstate.cur_as_needed,
+                });
+            }
+        }
+        "-z" => {
+            let kw = valued_flag_value(tokens, i, None)?;
+            hosted.apply_z_keyword(&kw);
+        }
         _ if let Some(inl) = match_valued_flag(tok, &["-rpath", "--rpath"]) => {
             hosted.rpaths.push(valued_flag_value(tokens, i, inl)?);
         }
@@ -554,6 +717,62 @@ pub fn try_ingest_linker_arg(
         _ if let Some(inl) = match_valued_flag(tok, &["--entry"]) => {
             hosted.entry_symbol = Some(valued_flag_value(tokens, i, inl)?);
         }
+        _ if let Some(inl) = match_valued_flag(
+            tok,
+            if ld_only {
+                &["--undefined", "-undefined"][..]
+            } else {
+                &["--undefined"][..]
+            },
+        ) =>
+        {
+            let flag_name = tok.split('=').next().unwrap_or("--undefined").to_string();
+            let sym = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.undefined_symbols.push(sym);
+        }
+        _ if let Some(inl) = match_valued_flag(
+            tok,
+            if ld_only {
+                &["--script", "-T"][..]
+            } else {
+                &["--script"][..]
+            },
+        ) =>
+        {
+            let flag_name = tok.split('=').next().unwrap_or("--script").to_string();
+            let sc = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            if record_positional {
+                ordered_items.push(OrderedDriverItem::LinkerScript {
+                    path: PathBuf::from(sc),
+                    as_needed: lstate.cur_as_needed,
+                });
+            }
+        }
+        _ if let Some(inl) = match_valued_flag(
+            tok,
+            if ld_only {
+                &["-Map", "--Map"][..]
+            } else {
+                &["--Map"][..]
+            },
+        ) =>
+        {
+            let flag_name = tok.split('=').next().unwrap_or("-Map").to_string();
+            let mp = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.map_file = Some(PathBuf::from(mp));
+        }
+        _ if let Some(inl) = match_valued_flag(
+            tok,
+            if ld_only {
+                &["--unresolved-symbols", "-unresolved-symbols"][..]
+            } else {
+                &["--unresolved-symbols"][..]
+            },
+        ) =>
+        {
+            let mode = valued_flag_value(tokens, i, inl)?;
+            hosted.unresolved_symbols = LinkUnresolvedPolicy::parse(&mode)?;
+        }
         _ if let Some(inl) = match_valued_flag(tok, &["--base-addr"]) => {
             let v = valued_flag_value(tokens, i, inl)?;
             hosted.base_addr = Some(parse_u64_flag("--base-addr", &v)?);
@@ -571,7 +790,9 @@ pub fn try_ingest_linker_arg(
             },
         ) =>
         {
-            hosted.version_script = Some(PathBuf::from(valued_flag_value(tokens, i, inl)?));
+            let flag_name = tok.split('=').next().unwrap_or("--version-script").to_string();
+            let p = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.version_script = Some(PathBuf::from(p));
         }
         _ if let Some(inl) = match_valued_flag(
             tok,
@@ -582,7 +803,9 @@ pub fn try_ingest_linker_arg(
             },
         ) =>
         {
-            hosted.dynamic_list = Some(PathBuf::from(valued_flag_value(tokens, i, inl)?));
+            let flag_name = tok.split('=').next().unwrap_or("--dynamic-list").to_string();
+            let p = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.dynamic_list = Some(PathBuf::from(p));
         }
         _ if let Some(inl) = match_valued_flag(
             tok,
@@ -593,7 +816,30 @@ pub fn try_ingest_linker_arg(
             },
         ) =>
         {
-            hosted.retain_symbols_file = Some(PathBuf::from(valued_flag_value(tokens, i, inl)?));
+            let flag_name = tok
+                .split('=')
+                .next()
+                .unwrap_or("--retain-symbols-file")
+                .to_string();
+            let p = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.retain_symbols_file = Some(PathBuf::from(p));
+        }
+        _ if let Some(inl) = match_valued_flag(
+            tok,
+            if ld_only {
+                &["--symbol-ordering-file", "-symbol-ordering-file"][..]
+            } else {
+                &["--symbol-ordering-file"][..]
+            },
+        ) =>
+        {
+            let flag_name = tok
+                .split('=')
+                .next()
+                .unwrap_or("--symbol-ordering-file")
+                .to_string();
+            let p = require_nonempty_flag_val(&flag_name, valued_flag_value(tokens, i, inl)?)?;
+            hosted.symbol_ordering_file = Some(PathBuf::from(p));
         }
         _ if let Some(inl) = match_valued_flag(
             tok,
@@ -609,6 +855,33 @@ pub fn try_ingest_linker_arg(
         _ if let Some(v) = tok.strip_prefix("--build-id=") => {
             hosted.build_id = Some(v.to_string());
         }
+        _ if tok.starts_with("-u")
+            && tok.len() > 2
+            && tok != "-undef"
+            && !tok.starts_with("-undefined")
+            && !tok.starts_with("-unresolved-symbols") =>
+        {
+            hosted.undefined_symbols.push(tok[2..].to_string());
+        }
+        _ if tok.starts_with("-T")
+            && tok.len() > 2
+            && !tok.starts_with("-Ttext")
+            && !tok.starts_with("-Tdata")
+            && !tok.starts_with("-Tbss") =>
+        {
+            let sc = tok[2..].strip_prefix('=').unwrap_or(&tok[2..]);
+            if sc.is_empty() {
+                return Err(CliError::MissingFlagValue {
+                    flag: "-T".to_string(),
+                });
+            }
+            if record_positional {
+                ordered_items.push(OrderedDriverItem::LinkerScript {
+                    path: PathBuf::from(sc),
+                    as_needed: lstate.cur_as_needed,
+                });
+            }
+        }
         _ if ld_only => match tok {
             "-Bshareable" => {
                 hosted.shared = true;
@@ -621,22 +894,36 @@ pub fn try_ingest_linker_arg(
                 lstate.allow_shared = true;
             }
             "-no-pie" | "--no-pie" => hosted.pie_override = Some(false),
-            "-static" => {
-                hosted.static_link = true;
+            // In GNU `ld` streams (`-Wl,-static ... -Wl,-Bdynamic`), `-static` is an exact
+            // positional synonym for `-Bstatic` (affecting subsequent `-l` searches until
+            // `-Bdynamic`), without permanently forcing `hosted.static_link`!
+            "-static" | "--static" | "-Bstatic" | "-dn" | "-non_shared" => {
                 lstate.allow_shared = false;
             }
-            "-Bstatic" | "-dn" | "-non_shared" => lstate.allow_shared = false,
             "-Bdynamic" | "-dy" | "-call_shared" => lstate.allow_shared = true,
             "-as-needed" => lstate.cur_as_needed = Some(true),
             "-no-as-needed" => lstate.cur_as_needed = Some(false),
+            "-push-state" => lstate.push_state(),
+            "-pop-state" => lstate.pop_state(),
             "-whole-archive" => lstate.whole_archive = true,
             "-no-whole-archive" => lstate.whole_archive = false,
-            "-E" | "--export-dynamic" | "-export-dynamic" => hosted.export_dynamic = true,
-            "--no-export-dynamic" => hosted.export_dynamic = false,
-            "-Bsymbolic" => hosted.symbolic = LinkSymbolicMode::All,
-            "-Bsymbolic-functions" => hosted.symbolic = LinkSymbolicMode::Functions,
-            "-Bno-symbolic" => hosted.symbolic = LinkSymbolicMode::None,
-            "-h" => hosted.soname = Some(valued_flag_value(tokens, i, None)?),
+            "-start-group" => lstate.start_group(ordered_items, record_positional),
+            "-end-group" => lstate.end_group(tok, ordered_items, record_positional)?,
+            "-no-undefined" => hosted.set_no_undefined(),
+            "-allow-shlib-undefined" => hosted.set_allow_shlib_undefined(true),
+            "-no-allow-shlib-undefined" => hosted.set_allow_shlib_undefined(false),
+            "-allow-multiple-definition" => hosted.allow_multiple_definition = true,
+            "-eh-frame-hdr" => hosted.eh_frame_hdr_override = Some(true),
+            "-build-id" => hosted.build_id = Some("sha1".to_string()),
+            "-E" | "--export-dynamic" | "-export-dynamic" | "-rdynamic" => {
+                hosted.export_dynamic = true;
+            }
+            "--no-export-dynamic" | "-no-export-dynamic" => hosted.export_dynamic = false,
+            "-Bsymbolic" | "--Bsymbolic" => hosted.symbolic = LinkSymbolicMode::All,
+            "-Bsymbolic-functions" | "--Bsymbolic-functions" => {
+                hosted.symbolic = LinkSymbolicMode::Functions;
+            }
+            "-Bno-symbolic" | "--no-Bsymbolic" => hosted.symbolic = LinkSymbolicMode::None,
             "-L" => hosted
                 .search_dirs
                 .push(PathBuf::from(valued_flag_value(tokens, i, None)?)),
@@ -646,17 +933,46 @@ pub fn try_ingest_linker_arg(
                     lstate.push_library(hosted, ordered_items, spec);
                 }
             }
-            "-m" | "-Map" | "--Map" | "-plugin" | "-plugin-opt" => {
-                let _ = valued_flag_value(tokens, i, None)?;
+            _ if let Some(inl) = match_valued_flag(tok, &["-h"]) => {
+                hosted.soname = Some(valued_flag_value(tokens, i, inl)?);
+            }
+            _ if let Some(v) = tok.strip_prefix("-build-id=") => {
+                hosted.build_id = Some(v.to_string());
+            }
+            _ if let Some(inl) = match_valued_flag(
+                tok,
+                &[
+                    "-m",
+                    "-O",
+                    "--thread-count",
+                    "-plugin",
+                    "--plugin",
+                    "-plugin-opt",
+                    "--plugin-opt",
+                    "--hash-style",
+                    "-hash-style",
+                    "--compress-debug-sections",
+                    "--orphan-handling",
+                    "-init",
+                    "-fini",
+                    "-y",
+                    "--trace-symbol",
+                    "--defsym",
+                    "-defsym",
+                ],
+            ) =>
+            {
+                let _ = valued_flag_value(tokens, i, inl)?;
             }
             _ if tok.starts_with("-e") && tok.len() > 2 => {
                 hosted.entry_symbol = Some(tok[2..].to_string());
             }
-            _ if let Some(kw) = tok.strip_prefix("-z") => match kw {
-                "now" => hosted.bind_now = true,
-                "lazy" => hosted.bind_now = false,
-                _ => {}
-            },
+            _ if tok.starts_with("-h") && tok.len() > 2 && !tok.starts_with("-hash-style") => {
+                hosted.soname = Some(tok[2..].to_string());
+            }
+            _ if let Some(kw) = tok.strip_prefix("-z") => {
+                hosted.apply_z_keyword(kw);
+            }
             _ if let Some(dir) = tok.strip_prefix("-L") => {
                 hosted.search_dirs.push(PathBuf::from(dir));
             }
@@ -690,11 +1006,28 @@ pub fn ingest_linker_tokens(
     lstate: &mut LinkerStreamState,
     record_positional: bool,
 ) -> Result<(), CliError> {
+    let mut flat: Vec<String> = Vec::with_capacity(tokens.len());
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let t = tokens[idx].as_str();
+        if let Some(wl_rest) = t.strip_prefix("-Wl,") {
+            flat.extend(wl_rest.split(',').filter(|p| !p.is_empty()).map(String::from));
+        } else if let Some(inl) = match_valued_flag(t, &["-Xlinker", "--linker-options"]) {
+            let val = valued_flag_value(tokens, &mut idx, inl)?;
+            if !val.is_empty() {
+                flat.push(val);
+            }
+        } else if !t.is_empty() {
+            flat.push(tokens[idx].clone());
+        }
+        idx += 1;
+    }
+
     let mut i = 0usize;
-    while i < tokens.len() {
-        if !tokens[i].is_empty() {
+    while i < flat.len() {
+        if !flat[i].is_empty() {
             try_ingest_linker_arg(
-                tokens,
+                &flat,
                 &mut i,
                 hosted,
                 ordered_items,
