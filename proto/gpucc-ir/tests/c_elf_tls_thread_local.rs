@@ -265,8 +265,12 @@ fn reject_invalid_storage_and_runtime_initializers() {
         "__thread int x; int f(void) { extern int x; return x; }",
         "__thread int x = 0; thread_local int x = 1;",
         "int f(_Thread_local int x);",
+        "void f(__thread int x);",
+        "void f(int _Thread_local x) {}",
         "typedef __thread int X;",
+        "__thread typedef int T;",
         "struct Bad { __thread int x; };",
+        "union Bad { _Thread_local int x; };",
         "extern int x; int f(void) { extern __thread int x; return x; }",
         "__thread int x; thread_local int *p = &x;",
         "int f(void); _Thread_local int x = f();",
@@ -384,12 +388,27 @@ static __thread int scratch[16384];
 static int initial = 17;
 static _Thread_local int *address = &initial;
 int *indent_addr(void) { return &ucc_log_current_indent; }
+int get_indent(int delta) { return ucc_log_current_indent + delta; }
+int add_tls_and_args(int a, int b) {
+    return a + b + ucc_log_current_indent + bind_policy;
+}
+int add_tls_and_three_args(int a, int b, int c) {
+    return a + b + c + ucc_log_current_indent + bind_policy;
+}
+int stack_live(int a, int b, int c) {
+    int keep[3] = {a, b, c};
+    static __thread int counter = 7, ticks;
+    counter += 3;
+    ticks += 1;
+    return keep[0] - keep[1] + keep[2] + counter + ticks;
+}
 int change(int prev, int next) {
-    static __thread int counter = 5;
+    static __thread int counter = 7, ticks;
     if (ucc_log_current_indent != prev || bind_policy != 2 + prev) return 11;
     if (state.n != 13 + prev || state.tag != 31) return 12;
     if (lane[1] != 8 + prev || scratch[16383] != prev) return 13;
-    if (counter != 5 + prev || *address != 17) return 14;
+    if (counter != 7 + prev || ticks != prev || *address != 17) return 14;
+    if (sizeof(ucc_log_current_indent) != 4 || _Alignof(ucc_log_current_indent) != 4) return 17;
     int delta = next - prev;
     ucc_log_current_indent = next;
     bind_policy += delta;
@@ -397,9 +416,60 @@ int change(int prev, int next) {
     lane[1] += delta;
     scratch[16383] = next;
     counter += delta;
+    ticks += delta;
     return 0;
 }
 "#;
+
+#[test]
+fn pic_leaf_frames_and_function_local_symbols() {
+    for arch in TARGETS {
+        for split in [false, true] {
+            let bytes = object(DSO, arch, true, split);
+            let elf = common::parse_elf64(&bytes);
+            for (id, local, base) in [(0, "counter", ".tdata"), (1, "ticks", ".tbss")] {
+                let locals = ["stack_live", "change"].map(|func| {
+                    let name = format!("__gpucc_lstat_{func}_{id}_{local}");
+                    let sym = elf.defined_symbol(&name).unwrap();
+                    assert_eq!((sym.sym_type, sym.bind), (STT_TLS, STB_LOCAL));
+                    let section = &elf.sections[sym.shndx as usize];
+                    assert_eq!(
+                        section.name,
+                        if split {
+                            format!("{base}.{name}")
+                        } else {
+                            base.into()
+                        }
+                    );
+                    assert!(
+                        elf.relocs
+                            .iter()
+                            .any(|r| r.section == format!(".rela.text.{func}") && r.symbol == name)
+                    );
+                    (sym.shndx, sym.value)
+                });
+                assert_ne!(locals[0], locals[1]);
+            }
+            // No ordinary call triggers a save here. The descriptor itself must
+            // preserve the return path even when external execution is unavailable.
+            let section = elf.section(".text.get_indent").unwrap();
+            let code = &bytes[section.offset..section.offset + section.size];
+            if arch == TargetArch::AArch64 {
+                let mut words = code
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+                for insn in [0xa9007bfd, 0xd63f0020, 0xa9407bfd, 0xd65f03c0] {
+                    // stp x29,x30,[sp]; blr x1; ldp x29,x30,[sp]; ret
+                    assert!(words.any(|word| word == insn), "missing {insn:#x}");
+                }
+            } else {
+                assert!(code.starts_with(&[0x55, 0x48, 0x89, 0xe5])); // push rbp; mov rbp,rsp
+                assert!(code.windows(2).any(|b| b == [0xff, 0x10])); // call *(%rax)
+                assert!(code.ends_with(&[0x5d, 0xc3])); // pop rbp; ret
+            }
+        }
+    }
+}
 
 #[test]
 fn shared_tls_image_and_dynamic_resolvers() {
@@ -461,16 +531,32 @@ const HARNESS: &str = r#"
 #include <dlfcn.h>
 static int *(*indent_addr)(void);
 static int (*change)(int, int);
+static int (*get_indent)(int);
+static int (*add_tls_and_args)(int, int);
+static int (*add_tls_and_three_args)(int, int, int);
+static int (*stack_live)(int, int, int);
 #else
 extern int *indent_addr(void);
 extern int change(int, int);
+extern int get_indent(int);
+extern int add_tls_and_args(int, int);
+extern int add_tls_and_three_args(int, int, int);
+extern int stack_live(int, int, int);
 extern int from_app(int, int, int *);
 extern __thread int ucc_log_current_indent, bind_policy, app;
 __thread int gcc_tls = 56;
 #endif
 static pthread_barrier_t barrier;
 static int *addresses[5];
+static int calls[5];
 static void check(int prev, int next, int slot) {
+    // Keep live arguments across the very first (dynamic allocation) resolver,
+    // then exercise the same functions with distinct per-thread TLS values.
+    if (add_tls_and_args(103, -71) != 34 + 2*prev) _exit(40);
+    if (add_tls_and_three_args(-17, slot, 53) != 38 + slot + 2*prev) _exit(41);
+    if (get_indent(-23) != prev - 23) _exit(42);
+    if (stack_live(73, -4, slot) != 84 + slot + 4*++calls[slot]) _exit(43);
+    if (!addresses[slot]) addresses[slot] = indent_addr();
     int err = change(prev, next);
     if (err) _exit(err);
     if (addresses[slot] != indent_addr() || *addresses[slot] != next) _exit(15);
@@ -484,7 +570,6 @@ static void check(int prev, int next, int slot) {
 static void *worker(void *arg) {
     int i = (int)(intptr_t)arg;
     pthread_barrier_wait(&barrier);
-    addresses[i] = indent_addr();
     check(0, i, i);
     pthread_barrier_wait(&barrier);
     pthread_barrier_wait(&barrier);
@@ -503,9 +588,13 @@ int main(void) {
     if (!dso) return 33;
     indent_addr = dlsym(dso, "indent_addr");
     change = dlsym(dso, "change");
-    if (!indent_addr || !change) return 34;
+    get_indent = dlsym(dso, "get_indent");
+    add_tls_and_args = dlsym(dso, "add_tls_and_args");
+    add_tls_and_three_args = dlsym(dso, "add_tls_and_three_args");
+    stack_live = dlsym(dso, "stack_live");
+    if (!indent_addr || !change || !get_indent || !add_tls_and_args ||
+        !add_tls_and_three_args || !stack_live) return 34;
 #endif
-    addresses[0] = indent_addr();
     check(0, 41, 0);
     pthread_barrier_wait(&barrier);
     pthread_barrier_wait(&barrier);
