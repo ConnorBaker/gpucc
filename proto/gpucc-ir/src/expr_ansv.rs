@@ -1385,6 +1385,11 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 after_value = false;
                 t += 1;
             }
+            // A quote can also form an actual character token next to a
+            // number (`1'.'5`). These are operands, not digit separators.
+            TokKind::IntLit | TokKind::FloatLit | TokKind::CharLit if after_value => {
+                return Err(format!("missing operator before `{}`", tokens.text(src, t)));
+            }
             TokKind::IntLit => {
                 let val = parse_int_literal(tokens.text(src, t))?;
                 kinds.push(ExprNodeKind::IntLit(val));
@@ -1401,7 +1406,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 let raw_ch = tokens.text(src, t);
                 let is_wide_ch =
                     raw_ch.starts_with('L') || raw_ch.starts_with('U') || raw_ch.starts_with("u'");
-                let val = parse_char_literal(raw_ch);
+                let val = parse_char_literal(raw_ch)?;
                 kinds.push(ExprNodeKind::IntLit(IntLitVal {
                     bits: val as u64,
                     is_unsigned: raw_ch.starts_with("u'"),
@@ -1422,7 +1427,9 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 let is_hex = raw_tok.starts_with("0x") || raw_tok.starts_with("0X");
                 let is_f32 = raw_tok.ends_with('f') || raw_tok.ends_with('F');
                 let is_long_double = raw_tok.ends_with('l') || raw_tok.ends_with('L');
-                let raw = raw_tok.trim_end_matches(['f', 'F', 'l', 'L']);
+                let raw = raw_tok
+                    .strip_suffix(['f', 'F', 'l', 'L'])
+                    .unwrap_or(&raw_tok);
                 if is_long_double {
                     kinds.push(ExprNodeKind::LongDoubleLit(LongDoubleLitVal {
                         binary128: f128_bits_from_literal(raw)?,
@@ -1812,19 +1819,31 @@ fn strip_digit_separators(raw: &str, mut radix: u32) -> Result<Cow<'_, str>, Str
         return Ok(Cow::Borrowed(raw));
     }
     let bytes = raw.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if radix == 16 && matches!(b, b'p' | b'P') {
-            // A hexadecimal float's binary exponent is written in decimal.
-            radix = 10;
-        } else if b == b'\''
-            && (i == 0
+    let prefix = if matches!(radix, 2 | 16) { 2 } else { 0 };
+    let mut in_suffix = false;
+    for (i, &b) in bytes.iter().enumerate().skip(prefix) {
+        if b == b'\'' {
+            if in_suffix {
+                return Err(format!("invalid digit separator in suffix of `{raw}`"));
+            }
+            if i == 0
                 || i + 1 == bytes.len()
                 || !char::from(bytes[i - 1]).is_digit(radix)
-                || !char::from(bytes[i + 1]).is_digit(radix))
+                || !char::from(bytes[i + 1]).is_digit(radix)
+            {
+                return Err(format!(
+                    "invalid digit separator in `{raw}`: expected a digit of base {radix} on each side"
+                ));
+            }
+        } else if radix == 16 && matches!(b, b'p' | b'P') {
+            // A hexadecimal float's binary exponent is written in decimal.
+            radix = 10;
+        } else if (b.is_ascii_alphabetic() || b == b'_')
+            && !char::from(b).is_digit(radix)
+            && !matches!(b, b'e' | b'E')
         {
-            return Err(format!(
-                "invalid digit separator in `{raw}`: expected a digit of base {radix} on each side"
-            ));
+            // Width suffixes (e.g. `f16`) contain digits but no digit sequence.
+            in_suffix = true;
         }
     }
     Ok(Cow::Owned(raw.replace('\'', "")))
@@ -1846,19 +1865,20 @@ pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
     };
     // The leading `0` of an octal literal is a digit too (`0'755`).
     let clean = strip_digit_separators(raw, radix)?;
-    let mut end = clean.len();
-    let bytes = clean.as_bytes();
-    let mut is_unsigned = false;
-    let mut is_long = false;
-    while end > 0 && matches!(bytes[end - 1], b'u' | b'U' | b'l' | b'L') {
-        match bytes[end - 1] {
-            b'u' | b'U' => is_unsigned = true,
-            b'l' | b'L' => is_long = true,
-            _ => {}
-        }
-        end -= 1;
-    }
-    let bits = u64::from_str_radix(&clean[prefix..end], radix)
+    let digits = clean.trim_end_matches(['u', 'U', 'l', 'L']);
+    let suffix = &clean[digits.len()..];
+    // A single unsigned marker may appear before or after the width suffix.
+    let width = suffix
+        .strip_prefix(['u', 'U'])
+        .or_else(|| suffix.strip_suffix(['u', 'U']))
+        .unwrap_or(suffix);
+    let mut is_unsigned = width.len() != suffix.len();
+    let mut is_long = match width {
+        "" => false,
+        "l" | "L" | "ll" | "LL" => true,
+        _ => return Err(format!("invalid integer suffix in `{raw}`")),
+    };
+    let bits = u64::from_str_radix(&digits[prefix..], radix)
         .map_err(|e| format!("invalid {base} literal `{raw}`: {e}"))?;
     let base_is_non_decimal = radix != 10;
 
@@ -1941,7 +1961,7 @@ fn decode_c_escape(bytes: &[u8], i: usize) -> (u8, usize) {
 
 /// Value of a character constant as a *signed* `char` byte widened to `int` (`'\xff' == -1`)
 /// for narrow/UTF-8 character literals, or codepoint value for `L'...'` / `u'...'` / `U'...'`.
-fn parse_char_literal(raw: &str) -> i64 {
+fn parse_char_literal(raw: &str) -> Result<i64, String> {
     let is_wide = raw.starts_with("L'") || raw.starts_with("u'") || raw.starts_with("U'");
     let stripped = raw
         .strip_prefix("u8")
@@ -1950,9 +1970,17 @@ fn parse_char_literal(raw: &str) -> i64 {
     let inner = stripped
         .strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
-        .unwrap_or(stripped);
+        .ok_or_else(|| format!("unterminated character literal `{raw}`"))?;
+    // An escaped final quote does not close the token. The lexer also
+    // returns the span up to EOF for an unterminated character literal.
+    if inner.bytes().rev().take_while(|&b| b == b'\\').count() % 2 != 0 {
+        return Err(format!("unterminated character literal `{raw}`"));
+    }
+    if inner.is_empty() {
+        return Err("empty character literal".to_string());
+    }
     let bytes = inner.as_bytes();
-    if bytes.first().copied() == Some(b'\\') {
+    let value = if bytes[0] == b'\\' {
         let b = decode_c_escape(bytes, 0).0;
         if is_wide {
             i64::from(b)
@@ -1962,8 +1990,9 @@ fn parse_char_literal(raw: &str) -> i64 {
     } else if is_wide {
         inner.chars().next().map_or(0, |c| i64::from(c as u32))
     } else {
-        bytes.first().copied().unwrap_or(0) as i8 as i64
-    }
+        bytes[0] as i8 as i64
+    };
+    Ok(value)
 }
 
 /// Inspect a raw string literal token (which may span Phase-6 concatenated segments) and return

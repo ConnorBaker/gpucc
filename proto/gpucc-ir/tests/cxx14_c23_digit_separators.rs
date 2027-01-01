@@ -9,12 +9,14 @@ use gpucc_ir::expr_ansv::{
     ExprNodeKind, f128_bits_from_literal, parse_expr_ansv, parse_hex_float, parse_int_literal,
     strip_float_digit_separators, x87_const_from_literal,
 };
-use gpucc_ir::lexer::{DfaEndo, LexState, TokKind, lex_source, scan_lexical_states};
+use gpucc_ir::lexer::{DfaEndo, LexState, N_STATES, TokKind, lex_source, scan_lexical_states};
 use gpucc_ir::{TargetArch, compile_pipeline, compile_to_target};
 
-const MIXED: &str = r#"#warning Don't count 1'000 }
+const MIXED: &str = r#"#warning 1'000 don't }
+#define COUNT(x) ((x) + 1'000) \
+    /* don't } */ + 0xA'B
 {1'000,0x0000'FFFF,0b1010'0101,0'755,1'000'000.0,.1'25f,0x1.8'0p+1'0}
-/* don't 1'000 } */u8'a' u8'\'' L'x' u'x' U'x' 'x' // 1'000' }
+/* 1'000 don't */u8'a' u8'\'' L'x' u'x' U'x' 'x' // 1'000 don't }
 R"(1'000 })" u8R"(1'000 " })" "1'000" ident8'{' 1'0+'1'
 {1'000/* don't } */+10'000// 1'000'
 +100'000}
@@ -50,12 +52,22 @@ fn dfa_laws_across_random_and_adversarial_streams() {
     }
     // Every triple of distinct byte actions present, not just a prefix sample.
     let id = DfaEndo::identity();
+    assert_eq!(N_STATES, 16);
+    let states = (0..N_STATES as u8).map(LexState::from_u8);
+    for (q, state) in states.clone().enumerate() {
+        assert_eq!(state as usize, q);
+        assert_eq!(id.apply(state), state);
+    }
     for a in &generators {
         assert_eq!(id.combine(a), *a);
         assert_eq!(a.combine(&id), *a);
         for b in &generators {
+            let ab = a.combine(b);
+            for q in states.clone() {
+                assert_eq!(ab.apply(q), b.apply(a.apply(q)));
+            }
             for c in &generators {
-                assert_eq!(a.combine(b).combine(c), a.combine(&b.combine(c)));
+                assert_eq!(ab.combine(c), a.combine(&b.combine(c)));
             }
         }
     }
@@ -100,6 +112,72 @@ fn dfa_distinguishes_identifiers_from_pp_numbers() {
             assert_eq!(states[quote], LexState::InPpNumber, "{s}");
             assert_eq!(states[quote + 1], LexState::InPpNumber, "{s}");
         }
+    }
+}
+
+#[test]
+fn pp_number_signs_and_character_literal_boundaries_agree_in_both_passes() {
+    use TokKind::{CharLit, Ellipsis, FloatLit, Ident, IntLit, Minus, Plus};
+    // A sign after e/E/p/P belongs to the pp-number before radix validation.
+    for (s, kind) in [
+        ("1.5e+1'0", FloatLit),
+        ("0x1.f'fp-1'0f", FloatLit),
+        ("1e+'5", FloatLit),
+        ("0x1'ee+1", IntLit),
+        ("1p-1", IntLit),
+        ("1'000_u8_value", IntLit),
+        ("1'000u8_var", IntLit),
+    ] {
+        let states = scan_lexical_states(s.as_bytes(), &SequentialBackend);
+        assert!(
+            states[1..].iter().all(|&q| q == LexState::InPpNumber),
+            "{s}: {states:?}"
+        );
+        let tokens = lex_source(s, &SequentialBackend);
+        assert_eq!(tokens.kinds, [kind], "{s}");
+        assert_eq!(tokens.text(s, 0), s);
+    }
+
+    // But the `'e` in `0x1'e` is a single `'` nondigit production: a following
+    // sign is an operator, not part of the number. Keep the next quote intact.
+    for (lead, kind, op, op_kind, ch) in [
+        ("0x1'e", IntLit, "+", Plus, "'5'"),
+        ("0x1'E", IntLit, "-", Minus, "u8'0'"),
+        ("1'000", IntLit, "...", Ellipsis, "'5'"),
+        ("1'000", IntLit, "...", Ellipsis, "u8'0'"),
+        ("u8", Ident, "+", Plus, "'0'"),
+        ("u8_var", Ident, "-", Minus, "U'0'"),
+        ("u8_value", Ident, "+", Plus, "'0'"),
+    ] {
+        let s = format!("{lead}{op}{ch}");
+        let states = scan_lexical_states(s.as_bytes(), &SequentialBackend);
+        let inner = s.len() - ch.len() + ch.find('\'').unwrap() + 1;
+        assert_eq!(states[inner], LexState::CharLit, "{s}");
+        let t = lex_source(&s, &SequentialBackend);
+        assert_eq!(t.kinds, [kind, op_kind, CharLit], "{s}");
+        assert_eq!(
+            [t.text(&s, 0), t.text(&s, 1), t.text(&s, 2)],
+            [lead, op, ch]
+        );
+    }
+}
+
+#[test]
+fn encoded_character_constants_are_not_numbers() {
+    for (s, value) in [
+        ("u8'x'", b'x'),
+        (r"u8'\''", b'\''),
+        (r"u8'\\'", b'\\'),
+        ("u8'0'", b'0'),
+        ("u'0'", b'0'),
+        ("U'0'", b'0'),
+        ("L'0'", b'0'),
+        ("'0'", b'0'),
+    ] {
+        let ExprNodeKind::IntLit(v) = literal(s, TokKind::CharLit) else {
+            panic!("expected character constant value for {s}");
+        };
+        assert_eq!(v.bits, u64::from(value), "{s}");
     }
 }
 
@@ -154,6 +232,15 @@ fn literal(s: &str, expected: TokKind) -> ExprNodeKind {
 fn integers_preserve_radix_suffix_and_lp64_type() {
     for (s, bits) in [
         ("1'000", 1000),
+        ("1'000ULL", 1000),
+        ("1'000llU", 1000),
+        ("0xA'BLLU", 0xab),
+        ("0'7'7", 0o77),
+        ("0b1'0'1'0", 10),
+        ("0xdead'beef", 0xdeadbeef),
+        ("0xA'B'C'D", 0xabcd),
+        ("0x1'a2'b3", 0x1a2b3),
+        ("0xFFFF'FFFF'FFFF'FFFFULL", u64::MAX),
         ("0'755", 0o755),
         ("07'7u", 0o77),
         ("0b1010'0101", 0xa5),
@@ -183,8 +270,17 @@ fn float_digit_sequences_and_rounding_in_all_formats() {
         strip_float_digit_separators("1.5"),
         Ok(Cow::Borrowed("1.5"))
     ));
+    assert_eq!(
+        strip_float_digit_separators("1'000.5f16").unwrap(),
+        "1000.5f16"
+    );
     for (s, expected) in [
         (".1'25f", FloatLit(0.125)),
+        ("1'000.000'1", DoubleLit(1000.0001)),
+        (".123'456", DoubleLit(0.123456)),
+        ("1e1'0", DoubleLit(1e10)),
+        ("1.5e+1'0", DoubleLit(1.5e10)),
+        ("0x1.f'fp-1'0f", FloatLit(511.0 / 262144.0)),
         ("1'000'000.0", DoubleLit(1_000_000.0)),
         ("0'9.8'75", DoubleLit(9.875)),
         ("1'0E-0'1F", FloatLit(1.0)),
@@ -200,6 +296,7 @@ fn float_digit_sequences_and_rounding_in_all_formats() {
         assert_eq!(literal(s, TokKind::FloatLit), expected, "{s}");
     }
     for s in [
+        "1'000.5",
         "0x1.0000'0000'0000'0800'001p+0'0",
         "1'000.000'000'000'000'000'01e-0'3",
     ] {
@@ -217,6 +314,51 @@ fn float_digit_sequences_and_rounding_in_all_formats() {
         assert_eq!(ld.binary128, binary128);
         assert_eq!(ld.x87, x87);
     }
+}
+
+#[test]
+fn macro_expansion_preserves_pp_numbers_and_adjacent_characters() {
+    use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
+    use std::path::Path;
+    let src = r#"
+        #define COUNT 1'000
+        #define ADD(x, y) ((x) + (y))
+        #define MASK 0xDEAD'BEEFu
+        #if COUNT != 1000
+        #error wrong separated integer value
+        #endif
+        unsigned f() { return ADD(COUNT, u8'0') & MASK; } // 1'000 don't }
+        double g() { return ADD(1.5e+1'0, /* 1'000 don't } */ 0x1.f'fp-1'0f); }
+    "#;
+    let cfg = PreprocConfig::new(PreprocTarget::host_linux(), LangMode::Cxx17).with_nostdinc(true);
+    let pp = Preprocessor::with_new_cache(cfg);
+    let file = "expanded.cpp";
+    let text = pp.preprocess_str(src, Path::new(file)).unwrap().text;
+    let t = lex_source(&text, &SequentialBackend);
+    let literals: Vec<_> = (0..t.len())
+        .filter(|&i| {
+            matches!(
+                t.kinds[i],
+                TokKind::IntLit | TokKind::FloatLit | TokKind::CharLit
+            )
+        })
+        .map(|i| t.text(&text, i))
+        .collect();
+    assert_eq!(
+        literals,
+        [
+            "1'000",
+            "u8'0'",
+            "0xDEAD'BEEFu",
+            "1.5e+1'0",
+            "0x1.f'fp-1'0f"
+        ]
+    );
+    let plain = "unsigned f() { return ((1000) + (u8'0')) & 0xDEADBEEFu; }
+                 double g() { return ((1.5e+10) + (0x1.ffp-10f)); }";
+    let compile =
+        |s: &str| compile_to_target(&[(file, s)], TargetArch::X86_64, &SequentialBackend).unwrap();
+    assert_eq!(compile(&text), compile(plain));
 }
 
 #[test]
@@ -269,14 +411,77 @@ fn c23_and_cuda_cxx17_emit_identical_artifacts_to_plain_digits() {
 }
 
 #[test]
+fn leading_apostrophes_are_not_numeric_separators_or_valid_characters() {
+    // A leading quote is not part of a pp-number. Neither the expression
+    // parser nor the full compiler may accept an unterminated character token.
+    for bad in [". '5", "'1.5", "u8'0", r"u8'\'"] {
+        let t = lex_source(bad, &SequentialBackend);
+        let dyck = analyze_delimiters(&t, &SequentialBackend).unwrap();
+        assert!(
+            parse_expr_ansv(bad, &t, &dyck, 0, t.len(), &[], &[], &SequentialBackend).is_err(),
+            "{bad}"
+        );
+        for file in ["bad.c", "bad.cpp"] {
+            let src = format!("double f() {{ return {bad}; }}");
+            assert!(
+                compile_pipeline(&[(file, &src)], &SequentialBackend).is_err(),
+                "{file}: {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn separators_do_not_mask_invalid_suffixes_or_adjacent_operands() {
+    for bad in [
+        "1'000UU", "1'000Ll", "1'000LUL", "0xA'BUU", "0'8f", "1'000f",
+    ] {
+        assert!(parse_int_literal(bad).is_err(), "{bad}");
+        for file in ["bad.c", "bad.cpp"] {
+            let src = format!("double f() {{ return {bad}; }}");
+            assert!(
+                compile_pipeline(&[(file, &src)], &SequentialBackend).is_err(),
+                "{file}: {bad}"
+            );
+        }
+    }
+    for bad in ["1'000.FF", "1e1'0LF", "1'.'5", "1' '5", "''"] {
+        let src = format!("double f() {{ return {bad}; }}");
+        assert!(
+            compile_pipeline(&[("bad.c", &src)], &SequentialBackend).is_err(),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn malformed_separators_are_diagnosed_before_codegen() {
     let bad_ints = [
         "1''000", "1'''000", "0x'FF", "0'xFF", "0b'10", "0'B11", "100'u", "100U'1", "0b10'2",
-        "07'8", "12'A", "1'_", "123'", "0xAA'ul",
+        "07'8", "0'8", "0b1'2", "12'a", "12'A", "1'_", "123'", "0xAA'ul",
     ];
     let bad_floats = [
-        "1.'5", "1'.5", "1'e5", "1e'5", "1e+'5", "1.0'f", ".1''5", "1.0'", "1.0f'2", "0x1.'Fp0",
-        "0x1'P0", "0xA.p-'1", "0x1p1'A", "0x1p1'F",
+        "1.'5",
+        "1'.5",
+        "1'e5",
+        "1e'5",
+        "1e+'5",
+        "1.0'f",
+        ".1''5",
+        "1.0'",
+        "1.0f'2",
+        "0x1.'Fp0",
+        "1.5'",
+        "1.5'f",
+        "0x'1.0p0",
+        "0x1.0'p0",
+        "0x1.0p'0",
+        "0x1'P0",
+        "0xA.p-'1",
+        "0x1p1'A",
+        "0x1p1'F",
+        "1.5f1'6",
+        "0xA'Bp0f1'28",
     ];
     for bad in bad_ints {
         assert!(parse_int_literal(bad).is_err(), "{bad}");

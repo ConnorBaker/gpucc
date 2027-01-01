@@ -610,47 +610,39 @@ fn trap3_missing_loader_and_broken_icd_seamlessly_fallback_to_rayon_cpu_in_hal()
 }
 
 #[test]
-fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_domain() {
+fn trap4_dfa_endo_nibble_codec_preserves_9_and_16_states_and_rejects_out_of_domain() {
     let _vk_guard = lock_vk_test();
     use gpucc_hal::codec::KernelMonoid;
     use gpucc_ir::lexer::N_STATES;
     use gpucc_vk::LexEndo16;
 
-    assert!(N_STATES >= 9 && N_STATES <= 16);
+    assert_eq!(N_STATES, 16);
+    assert_eq!(DfaEndo::identity().to_wire(), Some(LexEndo16::IDENTITY));
 
-    // 1. Every state in `0..9` (and `0..N_STATES` = `0..14`) placed at every single table slot
-    // round-trips bit-identically through `LexEndo16` and composes identically to `DfaEndo::combine`.
-    let mut nine_state_endos = Vec::with_capacity(64);
-    for s in 0u8..9 {
-        let mut tbl = [0u8; N_STATES];
-        for (q, slot) in tbl.iter_mut().enumerate() {
-            *slot = ((q as u8) + s) % 9;
+    // 1. Exercise both the nine-state subset and the full sixteen-state domain.
+    // Vary the offset so every slot takes every output in its respective range.
+    let make_endos = |states: u8, stride: u8| {
+        (0..states)
+            .map(|s| DfaEndo {
+                table: std::array::from_fn(|q| (q as u8 * stride + s) % states),
+            })
+            .collect::<Vec<_>>()
+    };
+    let nine_state_endos = make_endos(9, 1);
+    let full_state_endos = make_endos(N_STATES as u8, 3);
+    let endos = nine_state_endos.iter().chain(&full_state_endos);
+    for a in endos.clone() {
+        let wa = a.to_wire().unwrap();
+        for (q, &dst) in a.table.iter().enumerate() {
+            assert_eq!(wa.eval(q as u8), dst);
         }
-        let dfa = DfaEndo { table: tbl };
-        let wire = dfa.to_wire().expect("0..9 DfaEndo must encode");
-        for q in 0..9 {
-            assert_eq!(wire.eval(q as u8), dfa.table[q]);
+        assert_eq!(DfaEndo::decode(wa), Some(*a));
+        for b in endos.clone() {
+            let ab = a.combine(b);
+            let wire = wa.combine(&b.to_wire().unwrap());
+            assert_eq!(ab.to_wire(), Some(wire));
+            assert_eq!(DfaEndo::decode(wire), Some(ab));
         }
-        assert_eq!(DfaEndo::decode(wire), Some(dfa));
-        nine_state_endos.push(dfa);
-    }
-
-    let mut full_state_endos = Vec::with_capacity(64);
-    for s in 0..(N_STATES as u8) {
-        let mut tbl = [0u8; N_STATES];
-        for (q, slot) in tbl.iter_mut().enumerate() {
-            *slot = ((q as u8).wrapping_mul(3).wrapping_add(s)) % (N_STATES as u8);
-        }
-        let dfa = DfaEndo { table: tbl };
-        let wire = dfa.to_wire().expect("0..N_STATES DfaEndo must encode");
-        for q in 0..N_STATES {
-            assert_eq!(wire.eval(q as u8), dfa.table[q]);
-        }
-        for q in N_STATES..16 {
-            assert_eq!(wire.eval(q as u8), q as u8);
-        }
-        assert_eq!(DfaEndo::decode(wire), Some(dfa));
-        full_state_endos.push(dfa);
     }
 
     // 2. Exhaustive out-of-domain state validation (`N_STATES..=255` at every table slot) rejects
@@ -663,15 +655,6 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
                 bad.to_wire(),
                 None,
                 "DfaEndo with out-of-range state {bad_state} at slot {pos} must return None"
-            );
-        }
-        for bad_nibble in (N_STATES as u64)..16 {
-            let cleared = LexEndo16::IDENTITY.0 & !(0xFu64 << (pos * 4));
-            let wire = LexEndo16(cleared | (bad_nibble << (pos * 4)));
-            assert_eq!(
-                DfaEndo::decode(wire),
-                None,
-                "LexEndo16 with out-of-range nibble {bad_nibble} at slot {pos} must decode to None"
             );
         }
     }
@@ -688,13 +671,13 @@ fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_d
                 SequentialBackend.inclusive_scan(&seq9),
                 "{dev_name} 9-state DfaEndo scan len={len}"
             );
-            let seq14: Vec<DfaEndo> = (0..len)
+            let seq16: Vec<DfaEndo> = (0..len)
                 .map(|i| full_state_endos[(i * 7 + 3) % full_state_endos.len()])
                 .collect();
             assert_eq!(
-                ComputeBackend::inclusive_scan(&hal, &seq14),
-                SequentialBackend.inclusive_scan(&seq14),
-                "{dev_name} 14-state DfaEndo scan len={len}"
+                ComputeBackend::inclusive_scan(&hal, &seq16),
+                SequentialBackend.inclusive_scan(&seq16),
+                "{dev_name} 16-state DfaEndo scan len={len}"
             );
         }
     }
@@ -885,7 +868,7 @@ fn trap3_heterogeneous_pooled_unified_buffer_reuse_across_monoid_sizes_and_edge_
             verify_compute_backend_methods(&tag, &hal, len, sample_affine); // 16 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_bicyclic); // 8 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_poly_hash); // 16 B direct
-            verify_compute_backend_methods(&tag, &hal, len, sample_dfa); // 14 B -> 8 B
+            verify_compute_backend_methods(&tag, &hal, len, sample_dfa); // 16 B -> 8 B
             verify_compute_backend_methods(&tag, &hal, len, |r| {
                 AlgebraDfaEndo(sample_lex_endo16(r))
             }); // 8 B transparent

@@ -900,7 +900,7 @@ impl HybridBackend {
         Ok(result)
     }
 
-    /// Thin adapter scan for non-1:1 IR monoids (`lexer::DfaEndo` `[u8; 14]`, `EulerMonoid`).
+    /// Thin adapter scan for IR monoids with distinct wire layouts (`lexer::DfaEndo` `[u8; 16]`, `EulerMonoid`).
     fn scan_elementwise<M, K>(
         &self,
         engine: &VulkanComputeEngine,

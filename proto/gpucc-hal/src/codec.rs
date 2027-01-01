@@ -11,7 +11,7 @@
 //! | `BicyclicDyck` / `Bicyclic` (`(u32, u32)`, 8 B) | `BicyclicDyck` | Direct `copy_from_slice` (`memcpy`) | `sum(closes) <= u32::MAX && sum(opens) <= u32::MAX` |
 //! | `PolyHashEndo64` (`(u64, u64)`, 16 B) | `PolyHashEndo64` | Direct `copy_from_slice` (`memcpy`) | Unconditional (`2^128`) |
 //!
-//! Only the non-1:1 IR types (`gpucc_ir::lexer::DfaEndo` `[u8; 14]`, `ProductBicyclic` 3-lane slab,
+//! Only IR types with different layouts (`gpucc_ir::lexer::DfaEndo` `[u8; 16]`, `ProductBicyclic` 3-lane slab,
 //! and `EulerMonoid` `(i32, u32)` -> `PolyHashEndo64 { mul: 1, .. }`) use a thin homomorphic adapter.
 
 use gpucc_algebra::{
@@ -57,7 +57,7 @@ pub enum KernelDispatch {
     LexEndo16,
     /// Zero-copy `#[repr(transparent)]` `gpucc_algebra::DfaEndo(LexEndo16)`.
     AlgebraDfaEndo,
-    /// `gpucc_ir::lexer::DfaEndo` (`[u8; 14]`) packed via `gpucc_algebra::DfaEndo`.
+    /// `gpucc_ir::lexer::DfaEndo` (`[u8; 16]`) packed via `gpucc_algebra::DfaEndo`.
     DfaEndo,
     /// Zero-copy `AffineAlign` (`16 B` `#[repr(C, align(16))]`).
     AffineAlign,
@@ -148,7 +148,7 @@ pub fn bicyclic_slice_in_domain(items: &[BicyclicDyck]) -> bool {
 }
 
 /// A monoid whose representation differs from its target `GpuMonoid` wire type (`lexer::DfaEndo`
-/// `[u8; 14]` -> `LexEndo16`, and `EulerMonoid` `(i32, u32)` -> `PolyHashEndo64`).
+/// `[u8; 16]` -> `LexEndo16`, and `EulerMonoid` `(i32, u32)` -> `PolyHashEndo64`).
 pub trait KernelMonoid: Monoid + Copy {
     type Wire: GpuMonoid;
     type Tally: Copy + Default + Send;
@@ -167,7 +167,7 @@ pub trait KernelMonoid: Monoid + Copy {
 }
 
 // ============================================================================
-// lexer::DfaEndo ([u8; 14])  <->  LexEndo16 (via gpucc_algebra::DfaEndo)
+// lexer::DfaEndo ([u8; 16])  <->  LexEndo16 (via gpucc_algebra::DfaEndo)
 // ============================================================================
 
 const _: () = assert!(N_STATES <= 16, "DfaEndo must fit LexEndo16's 16 nibbles");
@@ -473,58 +473,79 @@ mod tests {
     fn dfa_endo_embeds_exactly_into_lex_endo16() {
         check_embedding_laws(0xD0FA, random_dfa);
         check_scan_equivalence(0xD0FB, random_dfa);
+        // With no unused nibbles, the inverse must also round-trip arbitrary
+        // wire words, not just the outputs of the encoder.
+        let mut rng = Rng(0xD0FC);
+        for _ in 0..20_000 {
+            let wire = LexEndo16(rng.next());
+            assert_eq!(DfaEndo::decode(wire).unwrap().to_wire(), Some(wire));
+        }
     }
 
     #[test]
     fn dfa_endo_generators_from_every_source_byte_round_trip_and_compose() {
-        let lookaheads = [None, Some(b'/'), Some(b'*'), Some(b'"'), Some(b'('), Some(b'\n')];
+        let lookaheads = [
+            None,
+            Some(b'/'),
+            Some(b'*'),
+            Some(b'"'),
+            Some(b'('),
+            Some(b'\n'),
+            Some(b'\''),
+            Some(b'0'),
+            Some(b'a'),
+            Some(b'\\'),
+        ];
         let mut generators = Vec::new();
         for byte in 0u8..=255 {
             for next in lookaheads {
-                for next2 in [None, Some(b'(')] {
+                for next2 in [None, Some(b'('), Some(b'\'')] {
                     generators.push(DfaEndo::from_bytes(byte, next, next2));
                 }
             }
         }
+        generators.push(DfaEndo::from_window(b"1e+'5", 2));
+        generators.sort_unstable_by_key(|g| g.table);
         generators.dedup();
         let wires: Vec<LexEndo16> = generators.iter().map(|g| g.to_wire().unwrap()).collect();
-        for (generator, &wire) in generators.iter().zip(&wires) {
-            assert_eq!(DfaEndo::decode(wire), Some(*generator));
-            assert_eq!(wire.0 >> 56, 0xFE, "pad nibbles must stay fixed points");
-        }
-        let mut rng = Rng(0x1E7);
-        for _ in 0..50_000 {
-            let i = rng.below(generators.len() as u64) as usize;
-            let j = rng.below(generators.len() as u64) as usize;
-            assert_eq!(
-                DfaEndo::decode(wires[i].combine(&wires[j])),
-                Some(generators[i].combine(&generators[j]))
-            );
+        for (a, &wa) in generators.iter().zip(&wires) {
+            assert_eq!(DfaEndo::decode(wa), Some(*a));
+            for (q, &dst) in a.table.iter().enumerate() {
+                assert_eq!(wa.eval(q as u8), dst);
+            }
+            for (b, &wb) in generators.iter().zip(&wires) {
+                assert_eq!(DfaEndo::decode(wa.combine(&wb)), Some(a.combine(b)));
+            }
         }
     }
 
     #[test]
-    fn dfa_endo_codec_rejects_values_outside_the_embedding() {
-        for position in 0..N_STATES {
-            for value in [N_STATES as u8, 15, 16, 0x7F, 0x80, 0xFF] {
-                let mut bad = DfaEndo::identity();
-                bad.table[position] = value;
-                assert_eq!(bad.to_wire(), None, "table[{position}] = {value}");
-            }
+    fn dfa_endo_codec_uses_every_nibble_and_rejects_only_out_of_range_bytes() {
+        assert_eq!(N_STATES, 16);
+        assert_eq!(AlgebraDfaEndo::pad_nibbles::<N_STATES>(), 0);
+        for value in 0..N_STATES as u8 {
+            let wire = LexEndo16::constant(value);
+            let dfa = DfaEndo {
+                table: [value; N_STATES],
+            };
+            assert_eq!(DfaEndo::decode(wire), Some(dfa));
+            assert_eq!(dfa.to_wire(), Some(wire));
         }
         for position in 0..N_STATES {
-            for nibble in [14u64, 15] {
-                let cleared = LexEndo16::IDENTITY.0 & !(0xF << (position * 4));
-                let wire = LexEndo16(cleared | (nibble << (position * 4)));
-                assert_eq!(DfaEndo::decode(wire), None, "nibble {position} = {nibble}");
+            let shift = position * 4;
+            let cleared = LexEndo16::IDENTITY.0 & !(0xF << shift);
+            for value in 0..=u8::MAX {
+                let mut dfa = DfaEndo::identity();
+                dfa.table[position] = value;
+                if value < N_STATES as u8 {
+                    let wire = LexEndo16(cleared | (u64::from(value) << shift));
+                    assert_eq!(DfaEndo::decode(wire), Some(dfa));
+                    assert_eq!(dfa.to_wire(), Some(wire));
+                } else {
+                    assert_eq!(dfa.to_wire(), None, "table[{position}] = {value}");
+                }
             }
         }
-        assert_eq!(DfaEndo::decode(LexEndo16(LexEndo16::IDENTITY.0 | 0xF)), None);
-        assert_eq!(DfaEndo::decode(LexEndo16::constant(0)), None);
-        assert_eq!(
-            DfaEndo::decode(LexEndo16(AlgebraDfaEndo::pad_nibbles::<N_STATES>())),
-            Some(DfaEndo { table: [0; N_STATES] })
-        );
     }
 
     #[test]

@@ -81,13 +81,26 @@ fn starts_number(b: u8, next: Option<u8>) -> bool {
 #[inline]
 fn continues_number(b: u8, next: Option<u8>, next2: Option<u8>) -> bool {
     match b {
-        b'.' | b'_' => true,
+        // Preserve the existing `1...` integer/ellipsis boundary in both passes.
+        b'.' => next != Some(b'.'),
+        b'_' => true,
         b'\'' if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') => true,
         // Keep misplaced/trailing quotes (`1''0`, `1'.5`, `1'`) for a numeric
         // diagnostic, but not an actual character literal like `'{'` or `'\n'`.
         b'\'' => next == Some(b'\'') || (next != Some(b'\\') && next2 != Some(b'\'')),
         _ => b.is_ascii_alphanumeric(),
     }
+}
+
+/// A pp-number consumes an exponent sign even before we know the literal's
+/// radix. But in `0x1'e+'5'`, `'e` is one separator/nondigit production:
+/// the `+` is an operator and the next quote starts a character literal.
+#[inline]
+fn pp_number_sign(src: &[u8], i: usize) -> bool {
+    matches!(src[i], b'+' | b'-')
+        && i > 0
+        && matches!(src[i - 1], b'e' | b'E' | b'p' | b'P')
+        && (i < 2 || src[i - 2] != b'\'')
 }
 
 /// Finite transformation monoid element in `S^S` (`[u8; N_STATES]`).
@@ -132,14 +145,7 @@ impl DfaEndo {
         let next = src.get(i + 1).copied();
         let next2 = src.get(i + 2).copied();
         let mut action = Self::from_bytes(b, next, next2);
-        // A sign normally ends the run; a following exponent digit starts it
-        // again. Recover `1e+'5` as one bad number, without mistaking `1+'5'`
-        // or `value+'5'` for numbers. Only the pp-number transition changes.
-        if matches!(b, b'+' | b'-')
-            && next == Some(b'\'')
-            && i > 0
-            && matches!(src[i - 1], b'e' | b'E' | b'p' | b'P')
-        {
+        if pp_number_sign(src, i) {
             action.table[LexState::InPpNumber as usize] = LexState::InPpNumber as u8;
         }
         action
@@ -585,31 +591,28 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             let hex = b == b'0' && matches!(next, Some(b'x' | b'X'));
             let binary = b == b'0' && matches!(next, Some(b'b' | b'B'));
             let mut is_float = b == b'.';
-            i += 1;
+            let mut in_suffix = false;
+            i += if hex || binary { 2 } else { 1 };
             while i < n {
                 let c = bytes[i];
-                let after = bytes.get(i + 1).copied();
-                // Preserve the existing `1...` integer/ellipsis boundary.
-                if (c == b'.' && after == Some(b'.'))
-                    || !continues_number(c, after, bytes.get(i + 2).copied())
+                if !continues_number(c, bytes.get(i + 1).copied(), bytes.get(i + 2).copied())
+                    && !pp_number_sign(bytes, i)
                 {
                     break;
                 }
-                i += 1;
-                // `e` and `f` are hex digits; only `p` starts a hex exponent.
-                let exponent = if hex {
-                    matches!(c, b'p' | b'P')
-                } else {
-                    !binary && matches!(c, b'e' | b'E')
-                };
-                if exponent {
-                    is_float = true;
-                    if matches!(after, Some(b'+' | b'-')) {
-                        i += 1;
+                // Only the numeric core determines the kind. An `e` or `f` in
+                // a suffix (`1'000_u8_value`) must not turn an integer into a
+                // float. Hex `e` and `f` are digits; only `p` starts its exponent.
+                if !is_float && !in_suffix {
+                    match c {
+                        b'.' => is_float = true,
+                        b'p' | b'P' if hex => is_float = true,
+                        b'e' | b'E' if !hex && !binary => is_float = true,
+                        _ if hex && c.is_ascii_hexdigit() => {}
+                        _ => in_suffix = starts_identifier(c),
                     }
-                } else if c == b'.' || (!hex && !binary && matches!(c, b'f' | b'F')) {
-                    is_float = true;
                 }
+                i += 1;
             }
             let kind = if is_float {
                 TokKind::FloatLit

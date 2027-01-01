@@ -100,7 +100,7 @@ and a decoded wire scan is compared with `SequentialBackend` on random sequences
 
 | gpucc-ir | gpucc-vk kernel monoid | Encoding | Exact when |
 |---|---|---|---|
-| `lexer::DfaEndo` (14 states, `[u8; 14]`) | `LexEndo16` (16 nibbles in a `u64`) | nibble `q` = `table[q]`; unused states 14 and 15 map to themselves | always |
+| `lexer::DfaEndo` (16 states, `[u8; 16]`) | `LexEndo16` (16 nibbles in a `u64`) | nibble `q` = `table[q]`; no padding, every wire value decodes | all `table[q] < 16` |
 | `layout_euler::AffineAlign` (`u32` x 3, overflow-checked) | `AffineAlign` (`u32, u32, u64`, wrapping) | field for field, `post_size` widened | no scanned `post_size` exceeds `u32::MAX` (checked on decode) |
 | `dyck::Bicyclic` | `BicyclicDyck` | field for field | sums of closes and of opens each `<= u32::MAX` |
 | `dyck::ProductBicyclic` | `BicyclicDyck` | three lanes in one slab, separated by drain elements (`ProductLayout`, `3n + 2` wire elements) | closes plus opens over all lanes `<= u32::MAX` |
