@@ -113,10 +113,15 @@ pub(crate) fn open_vfs_bytes(path: &Path) -> io::Result<(VfsBytes, Option<(u64, 
         return Ok((VfsBytes::from_slice(&[]), None));
     }
 
-    if file_len >= VFS_MMAP_MIN_FILE_SIZE
+    let is_immutable_file =
+        meta.permissions().readonly() || path.starts_with(Path::new("/nix/store"));
+    if is_immutable_file
+        && file_len >= VFS_MMAP_MIN_FILE_SIZE
         && let Ok(len) = usize::try_from(file_len)
     {
-        // SAFETY: Mapping an open, non-empty regular file read-only (`PROT_READ, MAP_SHARED`).
+        // SAFETY: Mapping an open, non-empty read-only/Nix-store regular file (`PROT_READ`).
+        // Writable build-tree files fall back to `Inline(Arc<[u8]>)` below so concurrent
+        // in-place `O_TRUNC` overwrites can never trigger `SIGBUS` on surviving `VfsBlob` handles.
         if let Ok(mmap) = unsafe { MmapOptions::new().len(len).map(&file) } {
             #[cfg(unix)]
             let file_id = Some((meta.dev(), meta.ino()));
