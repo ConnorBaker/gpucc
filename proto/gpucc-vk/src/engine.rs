@@ -17,8 +17,11 @@ use crate::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, lex_cpp20_source_states_with,
 };
 use crate::spirv_emit::{
-    FusedFrontendStage, FusedPushConstantsBda, MonoidKind, PushConstantsBda, ScanKernelStage,
-    WORKGROUP_SIZE, emit_fused_frontend_spirv, emit_monoid_kernel_spirv,
+    MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, emit_monoid_kernel_spirv,
+};
+use crate::spirv_fused_tile::{
+    FUSED_TILE_SIDE_WORDS, FUSED_TU_SIDE_ELEMS, FusedTileConfig, FusedTilePushConstants,
+    FusedTileStage, emit_fused_tile_spirv,
 };
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -29,6 +32,55 @@ use std::time::{Duration, Instant};
 
 const MIN_ARENA_SLAB_BYTES: usize = 256 * 1024;
 const SPINE_SUBALLOC_ALIGN: usize = 256;
+
+/// Raw `u32` source words each thread of the fused tile kernels processes in registers for a
+/// [`FusedFrontendOptions::LEX_DYCK`] wave (`K = 4 * words` bytes/thread, `256 * K` bytes per
+/// workgroup tile). Measured on NVIDIA GB10: `K = 8` beats both `K = 4` and `K = 16`.
+pub const FUSED_TILE_WORDS_PER_THREAD: u32 = 2;
+
+/// Words per thread for a [`FusedFrontendOptions::FULL`] wave. That wave is bound by the
+/// `16 B`-per-source-byte `PolyHashEndo64` table it writes, and `K = 4` (one 64-byte run of
+/// prefixes per thread) measured ~20% faster on NVIDIA GB10 than `K = 8` or `K = 16`.
+pub const FUSED_TILE_WORDS_PER_THREAD_WITH_HASH: u32 = 1;
+
+/// Selects which outputs the fused multi-TU frontend wave materialises.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FusedFrontendOptions {
+    /// Materialise the per-byte `PolyHashEndo64` prefix table (`16 B` per source byte). Disabling it
+    /// leaves only the lexical states and the code-only Dyck summaries.
+    pub compute_hash_index: bool,
+}
+
+impl FusedFrontendOptions {
+    /// Lexical states + Dyck summaries + `PolyHashEndo64` prefix table.
+    pub const FULL: Self = Self {
+        compute_hash_index: true,
+    };
+    /// Lexical states + Dyck summaries only.
+    pub const LEX_DYCK: Self = Self {
+        compute_hash_index: false,
+    };
+
+    /// Kernel geometry the engine runs this mode with.
+    #[inline]
+    pub const fn tile_config(self) -> FusedTileConfig {
+        FusedTileConfig::new(
+            if self.compute_hash_index {
+                FUSED_TILE_WORDS_PER_THREAD_WITH_HASH
+            } else {
+                FUSED_TILE_WORDS_PER_THREAD
+            },
+            self.compute_hash_index,
+        )
+    }
+}
+
+impl Default for FusedFrontendOptions {
+    #[inline]
+    fn default() -> Self {
+        Self::FULL
+    }
+}
 
 /// Marker, safe-initialization, and domain-validation trait for plain-old-data types transferable
 /// across host-mapped `BdaBuffer`s and `UnifiedBuffer<T>`s.
@@ -358,8 +410,15 @@ struct ExecutionContext {
     upload_arena: Option<BdaBuffer>,
     readback_arena: Option<BdaBuffer>,
     spine_arena: Option<BdaBuffer>,
-    fused_lex_arena: Option<BdaBuffer>,
-    fused_dyck_arena: Option<BdaBuffer>,
+    fused_arena: Option<BdaBuffer>,
+}
+
+/// The three fused tile pipelines of one [`FusedFrontendOptions`] mode.
+struct FusedTilePipelines {
+    cfg: FusedTileConfig,
+    reduce: OwnedPipeline,
+    propagate: OwnedPipeline,
+    finalize: OwnedPipeline,
 }
 
 /// Compute 2D workgroup dispatch dimensions `(groups_x, groups_y)` respecting `maxComputeWorkGroupCount`.
@@ -389,7 +448,8 @@ pub struct VulkanComputeEngine {
     exec: Mutex<ExecutionContext>,
     pipelines: [MonoidPipelines; 4],
     pipeline_layout: OwnedPipelineLayout,
-    fused_pipelines: [OwnedPipeline; 3],
+    /// Indexed by `FusedFrontendOptions::compute_hash_index as usize`.
+    fused_tile: [FusedTilePipelines; 2],
     fused_pipeline_layout: OwnedPipelineLayout,
     core: Arc<DeviceCore>,
 }
@@ -424,7 +484,7 @@ impl VulkanComputeEngine {
             }
         }
         let min_pc = std::mem::size_of::<PushConstantsBda>()
-            .max(std::mem::size_of::<FusedPushConstantsBda>()) as u32;
+            .max(std::mem::size_of::<FusedTilePushConstants>()) as u32;
         if probe.max_push_constants_size < min_pc {
             return Err(format!(
                 "Device '{}' maxPushConstantsSize ({}) < {}",
@@ -558,7 +618,7 @@ impl VulkanComputeEngine {
             let fused_pc_range = VkPushConstantRange {
                 stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
                 offset: 0,
-                size: std::mem::size_of::<FusedPushConstantsBda>() as u32,
+                size: std::mem::size_of::<FusedTilePushConstants>() as u32,
             };
             let fused_pl_info = VkPipelineLayoutCreateInfo {
                 sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
@@ -584,24 +644,16 @@ impl VulkanComputeEngine {
                 handle: raw_fused_layout,
             };
 
-            let fused_pipelines = [
-                Self::compile_spirv_words_pipeline(
+            let fused_tile = [
+                Self::compile_fused_tile_pipelines(
                     &core,
                     fused_pipeline_layout.handle,
-                    &emit_fused_frontend_spirv(FusedFrontendStage::LexGenerate),
-                    "FusedFrontend::LexGenerate",
+                    FusedFrontendOptions::LEX_DYCK.tile_config(),
                 )?,
-                Self::compile_spirv_words_pipeline(
+                Self::compile_fused_tile_pipelines(
                     &core,
                     fused_pipeline_layout.handle,
-                    &emit_fused_frontend_spirv(FusedFrontendStage::BridgeStatesDyckHash),
-                    "FusedFrontend::BridgeStatesDyckHash",
-                )?,
-                Self::compile_spirv_words_pipeline(
-                    &core,
-                    fused_pipeline_layout.handle,
-                    &emit_fused_frontend_spirv(FusedFrontendStage::SummarizeDyck),
-                    "FusedFrontend::SummarizeDyck",
+                    FusedFrontendOptions::FULL.tile_config(),
                 )?,
             ];
 
@@ -659,12 +711,11 @@ impl VulkanComputeEngine {
                     upload_arena: None,
                     readback_arena: None,
                     spine_arena: None,
-                    fused_lex_arena: None,
-                    fused_dyck_arena: None,
+                    fused_arena: None,
                 }),
                 pipelines,
                 pipeline_layout,
-                fused_pipelines,
+                fused_tile,
                 fused_pipeline_layout,
                 core,
             })
@@ -720,6 +771,24 @@ impl VulkanComputeEngine {
         Ok(OwnedPipeline {
             core: Arc::clone(core),
             handle: raw_pipe,
+        })
+    }
+
+    unsafe fn compile_fused_tile_pipelines(
+        core: &Arc<DeviceCore>,
+        layout: VkPipelineLayout,
+        cfg: FusedTileConfig,
+    ) -> Result<FusedTilePipelines, String> {
+        let compile = |stage: FusedTileStage| -> Result<OwnedPipeline, String> {
+            let words = emit_fused_tile_spirv(stage, cfg);
+            let label = format!("FusedTile::{stage:?}({cfg:?})");
+            unsafe { Self::compile_spirv_words_pipeline(core, layout, &words, &label) }
+        };
+        Ok(FusedTilePipelines {
+            cfg,
+            reduce: compile(FusedTileStage::TileReduce)?,
+            propagate: compile(FusedTileStage::TilePropagate)?,
+            finalize: compile(FusedTileStage::Finalize)?,
         })
     }
 
@@ -1077,17 +1146,16 @@ impl VulkanComputeEngine {
         }
     }
 
-    unsafe fn emit_dispatch_fused_push_2d(
+    unsafe fn emit_dispatch_fused_tile_2d(
         &self,
         cmd_buf: VkCommandBuffer,
-        stage: FusedFrontendStage,
-        mut pc: FusedPushConstantsBda,
+        pipeline: VkPipeline,
+        mut pc: FusedTilePushConstants,
         total_groups: u32,
     ) -> Result<(), String> {
         let (groups_x, groups_y) =
             compute_dispatch_grid_2d(total_groups, self.probe.max_compute_work_group_count)?;
         pc.stride_x = groups_x;
-        let pipeline = self.fused_pipelines[stage as usize].handle;
         unsafe {
             (self.core.fns.cmd_bind_pipeline)(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
             (self.core.fns.cmd_push_constants)(
@@ -1095,8 +1163,8 @@ impl VulkanComputeEngine {
                 self.fused_pipeline_layout.handle,
                 VK_SHADER_STAGE_COMPUTE_BIT,
                 0,
-                std::mem::size_of::<FusedPushConstantsBda>() as u32,
-                (&pc as *const FusedPushConstantsBda).cast(),
+                std::mem::size_of::<FusedTilePushConstants>() as u32,
+                (&pc as *const FusedTilePushConstants).cast(),
             );
             (self.core.fns.cmd_dispatch)(cmd_buf, groups_x, groups_y, 1);
         }
@@ -1580,19 +1648,20 @@ impl VulkanComputeEngine {
     /// guarantees `closes <= 8 * total_bytes <= u32::MAX` across all 3 lanes plus TU and lane drains.
     pub const MAX_FUSED_FRONTEND_SOURCE_BYTES: u32 = u32::MAX / 8;
 
+    /// Source bytes one 256-thread workgroup of the fused tile kernels covers in `options` mode.
+    #[inline]
+    pub fn fused_tile_bytes(&self, options: FusedFrontendOptions) -> u32 {
+        self.fused_tile[usize::from(options.compute_hash_index)]
+            .cfg
+            .tile_bytes()
+    }
+
     /// Execute the entire zero-copy multi-TU frontend pipeline inside **one single `VkCommandBuffer`
-    /// submission (`1` `vkQueueSubmit` + `1` `vkWaitForFences`)**:
+    /// submission (`1` `vkQueueSubmit` + `1` `vkWaitForFences`)**, producing lexical states,
+    /// code-only Dyck summaries and the `PolyHashEndo64` prefix table.
     ///
-    /// 1. `FusedFrontendStage::LexGenerate`: maps `raw_buf` (`1 byte/char`) + `meta_buf` (`tu_starts`
-    ///    & sparse raw-string spans) directly into `LexEndo16` endomorphisms in `DeviceScratch`.
-    /// 2. In-place 3-stage `LexEndo16` inclusive scan in `DeviceScratch`.
-    /// 3. `FusedFrontendStage::BridgeStatesDyckHash`: writes compact `u8` lexical states into
-    ///    `states_out`, generates **code-only** (`state == CODE`) 3-lane `BicyclicDyck` elements
-    ///    (`{}`, `()`, `[]`) in `DeviceScratch`, and populates `hash_out` (`PolyHashEndo64`).
-    /// 4. In-place 3-stage `BicyclicDyck` inclusive scan over all 3 delimiter lanes in `DeviceScratch`.
-    /// 5. In-place 3-stage `PolyHashEndo64` inclusive scan over `hash_out` (`total_bytes + 1`).
-    /// 6. `FusedFrontendStage::SummarizeDyck`: reduces per-TU `(unmatched_closes, unmatched_opens,
-    ///    max_depth)` summaries for `{}`, `()`, `[]` into `summaries_out` (zeroed automatically).
+    /// No per-byte monoid element ever reaches DRAM; see
+    /// [`Self::submit_fused_multi_tu_frontend_zero_copy_with_options`] for the passes.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fused_multi_tu_frontend_zero_copy(
         &self,
@@ -1605,12 +1674,66 @@ impl VulkanComputeEngine {
         tu_count: u32,
         total_bytes: u32,
     ) -> Result<Duration, String> {
+        self.submit_fused_multi_tu_frontend_zero_copy_with_options(
+            raw_buf,
+            meta_buf,
+            states_out,
+            summaries_out,
+            Some(hash_out),
+            n_flat,
+            tu_count,
+            total_bytes,
+            FusedFrontendOptions::FULL,
+        )
+    }
+
+    /// [`Self::submit_fused_multi_tu_frontend_zero_copy`] with explicit [`FusedFrontendOptions`].
+    ///
+    /// `hash_out` must be `Some` exactly when `options.compute_hash_index` is set. The submission
+    /// records, with `K` bytes per thread and `256 * K` bytes per tile
+    /// ([`FusedFrontendOptions::tile_config`]):
+    ///
+    /// 1. `FusedTileStage::TileReduce`: each thread maps `K` raw bytes (+ `meta_buf` TU offsets and
+    ///    sparse raw-string spans) to `LexEndo16` generators in registers and composes them; the
+    ///    workgroup scans its 256 thread elements in shared memory and writes **one** `LexEndo16`
+    ///    (and one `PolyHashEndo64`) per tile plus each thread's in-tile exclusive prefix.
+    /// 2. Exclusive scans of the `LexEndo16` (and `PolyHashEndo64`) tile spines.
+    /// 3. `FusedTileStage::TilePropagate`: recomputes the generators, evaluates the exact lexical
+    ///    state of every byte in registers, writes `states_out` once, writes every `hash_out`
+    ///    prefix once, and reduces code-only 3-lane `BicyclicDyck` tile summaries + depth maxima.
+    /// 4. Exclusive scan of the 3-lane `BicyclicDyck` tile spine.
+    /// 5. `FusedTileStage::Finalize`: per-tile depth maxima (one `OpAtomicUMax` per tile and lane)
+    ///    and per-TU `(unmatched_closes, unmatched_opens, base_opens)` into `summaries_out`
+    ///    (zeroed automatically).
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_fused_multi_tu_frontend_zero_copy_with_options(
+        &self,
+        raw_buf: &UnifiedBuffer<u8>,
+        meta_buf: &UnifiedBuffer<u32>,
+        states_out: &mut UnifiedBuffer<u8>,
+        summaries_out: &mut UnifiedBuffer<u32>,
+        mut hash_out: Option<&mut UnifiedBuffer<PolyHashEndo64>>,
+        n_flat: u32,
+        tu_count: u32,
+        total_bytes: u32,
+        options: FusedFrontendOptions,
+    ) -> Result<Duration, String> {
+        let with_hash = options.compute_hash_index;
+        if with_hash != hash_out.is_some() {
+            return Err(format!(
+                "submit_fused_multi_tu_frontend_zero_copy: compute_hash_index={with_hash} but \
+                 hash_out is {}",
+                if hash_out.is_some() { "Some" } else { "None" }
+            ));
+        }
         for same_dev in [
             Arc::ptr_eq(&raw_buf.inner.core, &self.core),
             Arc::ptr_eq(&meta_buf.inner.core, &self.core),
             Arc::ptr_eq(&states_out.inner.core, &self.core),
             Arc::ptr_eq(&summaries_out.inner.core, &self.core),
-            Arc::ptr_eq(&hash_out.inner.core, &self.core),
+            hash_out
+                .as_ref()
+                .is_none_or(|h| Arc::ptr_eq(&h.inner.core, &self.core)),
         ] {
             if !same_dev {
                 return Err(
@@ -1643,7 +1766,9 @@ impl VulkanComputeEngine {
                 summaries_out.len()
             ));
         }
-        if hash_out.len() < (hash_len as usize) {
+        if let Some(hash_out) = hash_out.as_ref()
+            && hash_out.len() < (hash_len as usize)
+        {
             return Err(format!(
                 "hash_out UnifiedBuffer length ({}) < required ({hash_len})",
                 hash_out.len()
@@ -1658,7 +1783,9 @@ impl VulkanComputeEngine {
                 ));
             }
             summaries_out.as_mut_slice()[..sum_words_needed].fill(0);
-            hash_out.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
+            if let Some(hash_out) = hash_out.as_mut() {
+                hash_out.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
+            }
             return Ok(Duration::ZERO);
         }
 
@@ -1743,30 +1870,59 @@ impl VulkanComputeEngine {
         }
 
         // Always zero `summaries_out[..sum_words_needed]` prior to the `HOST_WRITE -> COMPUTE`
-        // barrier so `SummarizeDyck`'s `OpAtomicUMax` and empty-TU slots never observe stale data
-        // from a reused pooled `UnifiedBuffer<u32>`.
+        // barrier so the `OpAtomicUMax` depth maxima and empty-TU slots never observe stale data
+        // from a reused pooled `UnifiedBuffer<u32>`. Prefix slot 0 of the hash table is the
+        // identity; the kernels write slots `1..=total_bytes`.
         summaries_out.as_mut_slice()[..sum_words_needed].fill(0);
+        if let Some(hash_out) = hash_out.as_mut() {
+            hash_out.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
+        }
 
-        let dyck_n3 = n_flat
+        // Tile geometry and the one `DeviceScratch` arena holding every tile / TU side slab.
+        let pipes = &self.fused_tile[usize::from(with_hash)];
+        let n_tiles = n_flat.div_ceil(pipes.cfg.tile_bytes());
+        let n_tiles_usize = n_tiles as usize;
+        let n_threads = n_tiles_usize
+            .checked_mul(WORKGROUP_SIZE as usize)
+            .ok_or_else(|| "fused tile thread count overflow".to_string())?;
+        let dyck_len = n_tiles
             .checked_mul(3)
-            .ok_or_else(|| "3 * n_flat exceeds u32::MAX".to_string())?;
-        let dyck_len = dyck_n3
-            .checked_add(2)
-            .ok_or_else(|| "3 * n_flat + 2 exceeds u32::MAX".to_string())?;
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| "3 * n_tiles + 2 exceeds u32::MAX".to_string())?;
 
-        let lex_bytes = n_flat_usize
-            .checked_mul(std::mem::size_of::<LexEndo16>())
-            .ok_or_else(|| "lex scratch byte overflow".to_string())?;
-        let dyck_bytes = (dyck_len as usize)
-            .checked_mul(std::mem::size_of::<BicyclicDyck>())
-            .ok_or_else(|| "dyck scratch byte overflow".to_string())?;
+        let lex_size = std::mem::size_of::<LexEndo16>();
+        let dyck_size = std::mem::size_of::<BicyclicDyck>();
+        let hash_size = std::mem::size_of::<PolyHashEndo64>();
+        let mut scratch_bytes = 0usize;
+        let mut reserve = |elems: usize, elem_size: usize| -> Result<u64, String> {
+            let off = scratch_bytes;
+            let bytes = elems
+                .checked_mul(elem_size)
+                .map(|b| b.next_multiple_of(SPINE_SUBALLOC_ALIGN))
+                .ok_or_else(|| "fused scratch byte overflow".to_string())?;
+            scratch_bytes = scratch_bytes
+                .checked_add(bytes)
+                .ok_or_else(|| "fused scratch offset overflow".to_string())?;
+            Ok(off as u64)
+        };
+        let lex_spine_off = reserve(n_tiles_usize, lex_size)?;
+        let lex_pref_off = reserve(n_threads, lex_size)?;
+        let hash_spine_off = reserve(if with_hash { n_tiles_usize } else { 0 }, hash_size)?;
+        let hash_pref_off = reserve(if with_hash { n_threads } else { 0 }, hash_size)?;
+        let dyck_spine_off = reserve(dyck_len as usize, dyck_size)?;
+        let tile_side_off = reserve(
+            n_tiles_usize,
+            (FUSED_TILE_SIDE_WORDS as usize) * std::mem::size_of::<u32>(),
+        )?;
+        let tu_side_off = reserve(tu_count_usize, (FUSED_TU_SIDE_ELEMS as usize) * dyck_size)?;
 
-        let (lex_sp_bytes, lex_sp_offs) =
-            Self::plan_spine_suballocations(n_flat, std::mem::size_of::<LexEndo16>())?;
-        let (dyck_sp_bytes, dyck_sp_offs) =
-            Self::plan_spine_suballocations(dyck_len, std::mem::size_of::<BicyclicDyck>())?;
-        let (hash_sp_bytes, hash_sp_offs) =
-            Self::plan_spine_suballocations(hash_len, std::mem::size_of::<PolyHashEndo64>())?;
+        let (lex_sp_bytes, lex_sp_offs) = Self::plan_spine_suballocations(n_tiles, lex_size)?;
+        let (hash_sp_bytes, hash_sp_offs) = if with_hash {
+            Self::plan_spine_suballocations(n_tiles, hash_size)?
+        } else {
+            (0, Vec::new())
+        };
+        let (dyck_sp_bytes, dyck_sp_offs) = Self::plan_spine_suballocations(dyck_len, dyck_size)?;
         let max_sp_bytes = lex_sp_bytes.max(dyck_sp_bytes).max(hash_sp_bytes);
 
         let mut exec = self
@@ -1774,21 +1930,13 @@ impl VulkanComputeEngine {
             .lock()
             .map_err(|_| "ExecutionContext mutex poisoned".to_string())?;
 
-        let lex_addr = Self::ensure_arena_capacity(
+        let scratch_addr = Self::ensure_arena_capacity(
             &self.core,
-            &mut exec.fused_lex_arena,
-            lex_bytes,
+            &mut exec.fused_arena,
+            scratch_bytes,
             BufferMemoryRole::DeviceScratch,
         )?
         .dev_addr;
-        let dyck_addr = Self::ensure_arena_capacity(
-            &self.core,
-            &mut exec.fused_dyck_arena,
-            dyck_bytes,
-            BufferMemoryRole::DeviceScratch,
-        )?
-        .dev_addr;
-
         let spine_base = if max_sp_bytes > 0 {
             Self::ensure_arena_capacity(
                 &self.core,
@@ -1810,30 +1958,36 @@ impl VulkanComputeEngine {
                 .collect()
         };
         let lex_spines = to_levels(lex_sp_offs);
-        let dyck_spines = to_levels(dyck_sp_offs);
         let hash_spines = to_levels(hash_sp_offs);
+        let dyck_spines = to_levels(dyck_sp_offs);
 
         let cmd_buf = exec.cmd_buf;
         let queue = exec.queue;
         let fence_handle = exec.fence.handle;
 
-        let base_pc = FusedPushConstantsBda {
+        let lex_spine_addr = scratch_addr + lex_spine_off;
+        let hash_spine_addr = scratch_addr + hash_spine_off;
+        let dyck_spine_addr = scratch_addr + dyck_spine_off;
+        let pc = FusedTilePushConstants {
             raw_ptr: raw_buf.dev_addr(),
             meta_ptr: meta_buf.dev_addr(),
-            lex_ptr: lex_addr,
             states_ptr: states_out.dev_addr(),
-            dyck_ptr: dyck_addr,
-            hash_or_sum_ptr: hash_out.dev_addr(),
+            hash_out_ptr: hash_out.as_ref().map_or(0, |h| h.dev_addr()),
+            summaries_ptr: summaries_out.dev_addr(),
+            lex_spine_ptr: lex_spine_addr,
+            lex_pref_ptr: scratch_addr + lex_pref_off,
+            hash_spine_ptr: hash_spine_addr,
+            hash_pref_ptr: scratch_addr + hash_pref_off,
+            dyck_spine_ptr: dyck_spine_addr,
+            tile_side_ptr: scratch_addr + tile_side_off,
+            tu_side_ptr: scratch_addr + tu_side_off,
             n_flat,
             tu_count,
             total_bytes,
+            n_tiles,
             stride_x: 0,
+            _pad: 0,
         };
-        let sum_pc = FusedPushConstantsBda {
-            hash_or_sum_ptr: summaries_out.dev_addr(),
-            ..base_pc
-        };
-
         unsafe {
             let rc = (self.core.fns.reset_command_buffer)(cmd_buf, 0);
             if rc != VK_SUCCESS {
@@ -1850,7 +2004,7 @@ impl VulkanComputeEngine {
                 return Err(format!("vkBeginCommandBuffer failed: {rc}"));
             }
 
-            // Host writes (`raw_buf`, `meta_buf`, zeroed `summaries_out`) -> Compute Shader.
+            // Host writes (`raw_buf`, `meta_buf`, zeroed `summaries_out`, `hash_out[0]`) -> Compute.
             self.emit_memory_barrier2(
                 cmd_buf,
                 VK_PIPELINE_STAGE_2_HOST_BIT,
@@ -1862,67 +2016,66 @@ impl VulkanComputeEngine {
                     | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             );
 
-            // Stage 1: Generate `LexEndo16` directly from `raw_buf` + `meta_buf` on GPU.
-            self.emit_dispatch_fused_push_2d(
+            // Pass A: one `LexEndo16` (+ `PolyHashEndo64`) per tile, in-tile thread prefixes.
+            self.emit_dispatch_fused_tile_2d(
                 cmd_buf,
-                FusedFrontendStage::LexGenerate,
-                base_pc,
-                n_flat.div_ceil(WORKGROUP_SIZE),
+                pipes.reduce.handle,
+                pc,
+                n_tiles,
             )?;
             self.emit_compute_barrier(cmd_buf);
 
-            // Stage 2: Pass-1 3-stage `LexEndo16` inclusive scan in `DeviceScratch`.
+            // Exclusive scans of the tiny tile spines.
             self.record_recursive_scan(
                 cmd_buf,
                 &self.pipelines[MonoidKind::LexEndo16 as usize],
-                lex_addr,
-                lex_addr,
-                n_flat,
-                false,
+                lex_spine_addr,
+                lex_spine_addr,
+                n_tiles,
+                true,
                 &lex_spines,
             )?;
             self.emit_compute_barrier(cmd_buf);
+            if with_hash {
+                self.record_recursive_scan(
+                    cmd_buf,
+                    &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
+                    hash_spine_addr,
+                    hash_spine_addr,
+                    n_tiles,
+                    true,
+                    &hash_spines,
+                )?;
+                self.emit_compute_barrier(cmd_buf);
+            }
 
-            // Stage 3: Fused Pass 1 -> Pass 2 bridge (pack `states_out`, generate code-only
-            // 3-lane `BicyclicDyck` in `DeviceScratch`, and generate `PolyHashEndo64` in `hash_out`).
-            self.emit_dispatch_fused_push_2d(
+            // Pass B: exact states, hash prefixes, code-only Dyck tile summaries + depth maxima.
+            self.emit_dispatch_fused_tile_2d(
                 cmd_buf,
-                FusedFrontendStage::BridgeStatesDyckHash,
-                base_pc,
-                n_flat.div_ceil(WORKGROUP_SIZE),
+                pipes.propagate.handle,
+                pc,
+                n_tiles,
             )?;
             self.emit_compute_barrier(cmd_buf);
 
-            // Stage 4: Pass-2a 3-stage `BicyclicDyck` inclusive scan across `{}` / `()` / `[]`.
+            // Exclusive scan of the 3-lane `BicyclicDyck` tile spine.
             self.record_recursive_scan(
                 cmd_buf,
                 &self.pipelines[MonoidKind::BicyclicDyck as usize],
-                dyck_addr,
-                dyck_addr,
+                dyck_spine_addr,
+                dyck_spine_addr,
                 dyck_len,
-                false,
+                true,
                 &dyck_spines,
             )?;
             self.emit_compute_barrier(cmd_buf);
 
-            // Stage 5: Pass-2b 3-stage `PolyHashEndo64` inclusive scan over `hash_out`.
-            self.record_recursive_scan(
+            // Per-tile depth maxima + per-TU totals into `summaries_out`.
+            self.emit_dispatch_fused_tile_2d(
                 cmd_buf,
-                &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
-                hash_out.dev_addr(),
-                hash_out.dev_addr(),
-                hash_len,
-                false,
-                &hash_spines,
-            )?;
-            self.emit_compute_barrier(cmd_buf);
-
-            // Stage 6: Reduce per-TU code-only Dyck summaries for `{}` / `()` / `[]`.
-            self.emit_dispatch_fused_push_2d(
-                cmd_buf,
-                FusedFrontendStage::SummarizeDyck,
-                sum_pc,
-                dyck_n3.div_ceil(WORKGROUP_SIZE),
+                pipes.finalize.handle,
+                pc,
+                n_tiles.max(tu_count).div_ceil(WORKGROUP_SIZE),
             )?;
 
             // Compute Shader writes (`states_out`, `summaries_out`, `hash_out`) -> Host reads.

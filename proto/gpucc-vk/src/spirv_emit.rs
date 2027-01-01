@@ -59,6 +59,10 @@ pub struct FusedPushConstantsBda {
 const _: () = assert!(std::mem::size_of::<FusedPushConstantsBda>() == 64);
 
 /// Generator / bridge / reduction stages for the single-submit zero-copy multi-TU frontend pipeline.
+///
+/// This is the original per-byte formulation (one monoid element per source byte in DRAM). It is
+/// kept as the reference emitter; `VulkanComputeEngine` now runs the register-coarsened
+/// tile-summary kernels of [`crate::spirv_fused_tile`], which produce bit-identical outputs.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(usize)]
 pub enum FusedFrontendStage {
@@ -120,101 +124,101 @@ impl ScanKernelStage {
 }
 
 // SPIR-V 1.6 Binary Constants (`spirv.h` & `GLSL.std.450.h` 1.4.363.0)
-const SPV_MAGIC: u32 = 0x0723_0203;
-const SPV_VERSION_1_6: u32 = 0x0001_0600;
-const SPV_GENERATOR_GPUCC: u32 = 0x0000_0000;
+pub(crate) const SPV_MAGIC: u32 = 0x0723_0203;
+pub(crate) const SPV_VERSION_1_6: u32 = 0x0001_0600;
+pub(crate) const SPV_GENERATOR_GPUCC: u32 = 0x0000_0000;
 
-const CAP_SHADER: u32 = 1;
-const CAP_INT64: u32 = 11;
-const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
+pub(crate) const CAP_SHADER: u32 = 1;
+pub(crate) const CAP_INT64: u32 = 11;
+pub(crate) const CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES: u32 = 5347;
 
-const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
-const MEM_MODEL_GLSL450: u32 = 1;
-const EXEC_MODEL_GLCOMPUTE: u32 = 5;
-const EXEC_MODE_LOCAL_SIZE: u32 = 17;
+pub(crate) const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
+pub(crate) const MEM_MODEL_GLSL450: u32 = 1;
+pub(crate) const EXEC_MODEL_GLCOMPUTE: u32 = 5;
+pub(crate) const EXEC_MODE_LOCAL_SIZE: u32 = 17;
 
-const SC_INPUT: u32 = 1;
-const SC_WORKGROUP: u32 = 4;
-const SC_PUSH_CONSTANT: u32 = 9;
-const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
+pub(crate) const SC_INPUT: u32 = 1;
+pub(crate) const SC_WORKGROUP: u32 = 4;
+pub(crate) const SC_PUSH_CONSTANT: u32 = 9;
+pub(crate) const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 
-const DEC_BLOCK: u32 = 2;
-const DEC_ARRAY_STRIDE: u32 = 6;
-const DEC_BUILTIN: u32 = 11;
-const DEC_OFFSET: u32 = 35;
+pub(crate) const DEC_BLOCK: u32 = 2;
+pub(crate) const DEC_ARRAY_STRIDE: u32 = 6;
+pub(crate) const DEC_BUILTIN: u32 = 11;
+pub(crate) const DEC_OFFSET: u32 = 35;
 
-const BUILTIN_WORKGROUP_ID: u32 = 26;
-const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
+pub(crate) const BUILTIN_WORKGROUP_ID: u32 = 26;
+pub(crate) const BUILTIN_LOCAL_INVOCATION_ID: u32 = 27;
 
-const SCOPE_DEVICE: u32 = 1;
-const SCOPE_WORKGROUP: u32 = 2;
-const SEM_RELAXED: u32 = 0;
-const SEM_ACQ_REL_WORKGROUP: u32 = 0x0000_0008 | 0x0000_0100;
-const MEM_ACCESS_ALIGNED: u32 = 0x0000_0002;
-const GLSL_STD_450_UMIN: u32 = 38;
+pub(crate) const SCOPE_DEVICE: u32 = 1;
+pub(crate) const SCOPE_WORKGROUP: u32 = 2;
+pub(crate) const SEM_RELAXED: u32 = 0;
+pub(crate) const SEM_ACQ_REL_WORKGROUP: u32 = 0x0000_0008 | 0x0000_0100;
+pub(crate) const MEM_ACCESS_ALIGNED: u32 = 0x0000_0002;
+pub(crate) const GLSL_STD_450_UMIN: u32 = 38;
 
 // Opcodes
-const OP_NAME: u16 = 5;
-const OP_EXTENSION: u16 = 10;
-const OP_EXT_INST_IMPORT: u16 = 11;
-const OP_EXT_INST: u16 = 12;
-const OP_MEMORY_MODEL: u16 = 14;
-const OP_ENTRY_POINT: u16 = 15;
-const OP_EXECUTION_MODE: u16 = 16;
-const OP_CAPABILITY: u16 = 17;
-const OP_TYPE_VOID: u16 = 19;
-const OP_TYPE_BOOL: u16 = 20;
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_VECTOR: u16 = 23;
-const OP_TYPE_ARRAY: u16 = 28;
-const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
-const OP_TYPE_STRUCT: u16 = 30;
-const OP_TYPE_POINTER: u16 = 32;
-const OP_TYPE_FUNCTION: u16 = 33;
-const OP_CONSTANT_TRUE: u16 = 41;
-const OP_CONSTANT_FALSE: u16 = 42;
-const OP_CONSTANT: u16 = 43;
-const OP_FUNCTION: u16 = 54;
-const OP_FUNCTION_END: u16 = 56;
-const OP_VARIABLE: u16 = 59;
-const OP_LOAD: u16 = 61;
-const OP_STORE: u16 = 62;
-const OP_ACCESS_CHAIN: u16 = 65;
-const OP_DECORATE: u16 = 71;
-const OP_MEMBER_DECORATE: u16 = 72;
-const OP_COMPOSITE_CONSTRUCT: u16 = 80;
-const OP_COMPOSITE_EXTRACT: u16 = 81;
-const OP_UCONVERT: u16 = 113;
-const OP_CONVERT_U_TO_PTR: u16 = 120;
-const OP_IADD: u16 = 128;
-const OP_ISUB: u16 = 130;
-const OP_IMUL: u16 = 132;
-const OP_LOGICAL_OR: u16 = 166;
-const OP_LOGICAL_AND: u16 = 167;
-const OP_LOGICAL_NOT: u16 = 168;
-const OP_SELECT: u16 = 169;
-const OP_IEQUAL: u16 = 170;
-const OP_INOT_EQUAL: u16 = 171;
-const OP_UGREATER_THAN: u16 = 172;
-const OP_UGREATER_THAN_EQUAL: u16 = 174;
-const OP_ULESS_THAN: u16 = 176;
-const OP_ULESS_THAN_EQUAL: u16 = 178;
-const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
-const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
-const OP_BITWISE_OR: u16 = 197;
-const OP_BITWISE_AND: u16 = 199;
-const OP_NOT: u16 = 200;
-const OP_CONTROL_BARRIER: u16 = 224;
-const OP_ATOMIC_UMAX: u16 = 239;
-const OP_PHI: u16 = 245;
-const OP_LOOP_MERGE: u16 = 246;
-const OP_SELECTION_MERGE: u16 = 247;
-const OP_LABEL: u16 = 248;
-const OP_BRANCH: u16 = 249;
-const OP_BRANCH_CONDITIONAL: u16 = 250;
-const OP_RETURN: u16 = 253;
+pub(crate) const OP_NAME: u16 = 5;
+pub(crate) const OP_EXTENSION: u16 = 10;
+pub(crate) const OP_EXT_INST_IMPORT: u16 = 11;
+pub(crate) const OP_EXT_INST: u16 = 12;
+pub(crate) const OP_MEMORY_MODEL: u16 = 14;
+pub(crate) const OP_ENTRY_POINT: u16 = 15;
+pub(crate) const OP_EXECUTION_MODE: u16 = 16;
+pub(crate) const OP_CAPABILITY: u16 = 17;
+pub(crate) const OP_TYPE_VOID: u16 = 19;
+pub(crate) const OP_TYPE_BOOL: u16 = 20;
+pub(crate) const OP_TYPE_INT: u16 = 21;
+pub(crate) const OP_TYPE_VECTOR: u16 = 23;
+pub(crate) const OP_TYPE_ARRAY: u16 = 28;
+pub(crate) const OP_TYPE_RUNTIME_ARRAY: u16 = 29;
+pub(crate) const OP_TYPE_STRUCT: u16 = 30;
+pub(crate) const OP_TYPE_POINTER: u16 = 32;
+pub(crate) const OP_TYPE_FUNCTION: u16 = 33;
+pub(crate) const OP_CONSTANT_TRUE: u16 = 41;
+pub(crate) const OP_CONSTANT_FALSE: u16 = 42;
+pub(crate) const OP_CONSTANT: u16 = 43;
+pub(crate) const OP_FUNCTION: u16 = 54;
+pub(crate) const OP_FUNCTION_END: u16 = 56;
+pub(crate) const OP_VARIABLE: u16 = 59;
+pub(crate) const OP_LOAD: u16 = 61;
+pub(crate) const OP_STORE: u16 = 62;
+pub(crate) const OP_ACCESS_CHAIN: u16 = 65;
+pub(crate) const OP_DECORATE: u16 = 71;
+pub(crate) const OP_MEMBER_DECORATE: u16 = 72;
+pub(crate) const OP_COMPOSITE_CONSTRUCT: u16 = 80;
+pub(crate) const OP_COMPOSITE_EXTRACT: u16 = 81;
+pub(crate) const OP_UCONVERT: u16 = 113;
+pub(crate) const OP_CONVERT_U_TO_PTR: u16 = 120;
+pub(crate) const OP_IADD: u16 = 128;
+pub(crate) const OP_ISUB: u16 = 130;
+pub(crate) const OP_IMUL: u16 = 132;
+pub(crate) const OP_LOGICAL_OR: u16 = 166;
+pub(crate) const OP_LOGICAL_AND: u16 = 167;
+pub(crate) const OP_LOGICAL_NOT: u16 = 168;
+pub(crate) const OP_SELECT: u16 = 169;
+pub(crate) const OP_IEQUAL: u16 = 170;
+pub(crate) const OP_INOT_EQUAL: u16 = 171;
+pub(crate) const OP_UGREATER_THAN: u16 = 172;
+pub(crate) const OP_UGREATER_THAN_EQUAL: u16 = 174;
+pub(crate) const OP_ULESS_THAN: u16 = 176;
+pub(crate) const OP_ULESS_THAN_EQUAL: u16 = 178;
+pub(crate) const OP_SHIFT_RIGHT_LOGICAL: u16 = 194;
+pub(crate) const OP_SHIFT_LEFT_LOGICAL: u16 = 196;
+pub(crate) const OP_BITWISE_OR: u16 = 197;
+pub(crate) const OP_BITWISE_AND: u16 = 199;
+pub(crate) const OP_NOT: u16 = 200;
+pub(crate) const OP_CONTROL_BARRIER: u16 = 224;
+pub(crate) const OP_ATOMIC_UMAX: u16 = 239;
+pub(crate) const OP_PHI: u16 = 245;
+pub(crate) const OP_LOOP_MERGE: u16 = 246;
+pub(crate) const OP_SELECTION_MERGE: u16 = 247;
+pub(crate) const OP_LABEL: u16 = 248;
+pub(crate) const OP_BRANCH: u16 = 249;
+pub(crate) const OP_BRANCH_CONDITIONAL: u16 = 250;
+pub(crate) const OP_RETURN: u16 = 253;
 
-fn push_inst(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
+pub(crate) fn push_inst(buf: &mut Vec<u32>, opcode: u16, operands: &[u32]) {
     let wc = (1 + operands.len()) as u32;
     buf.push((wc << 16) | (opcode as u32));
     buf.extend_from_slice(operands);
@@ -230,50 +234,52 @@ fn encode_spv_str(s: &str) -> Vec<u32> {
 }
 
 /// Section-structured binary SPIR-V 1.6 module builder guaranteeing §2.4 layout ordering.
-struct SpirvBuilder {
-    next_id: u32,
-    capabilities: Vec<u32>,
-    extensions: Vec<u32>,
-    ext_inst_imports: Vec<u32>,
-    memory_model: Vec<u32>,
-    entry_points: Vec<u32>,
-    execution_modes: Vec<u32>,
-    names: Vec<u32>,
-    decorations: Vec<u32>,
-    types_consts_globals: Vec<u32>,
-    functions: Vec<u32>,
+pub(crate) struct SpirvBuilder {
+    pub(crate) next_id: u32,
+    pub(crate) capabilities: Vec<u32>,
+    pub(crate) extensions: Vec<u32>,
+    pub(crate) ext_inst_imports: Vec<u32>,
+    pub(crate) memory_model: Vec<u32>,
+    pub(crate) entry_points: Vec<u32>,
+    pub(crate) execution_modes: Vec<u32>,
+    pub(crate) names: Vec<u32>,
+    pub(crate) decorations: Vec<u32>,
+    pub(crate) types_consts_globals: Vec<u32>,
+    pub(crate) functions: Vec<u32>,
 
-    glsl450_id: Option<u32>,
-    ty_void: u32,
-    ty_bool: u32,
-    ty_u32: u32,
-    ty_u64: u32,
-    ty_uvec3: u32,
-    ty_fn_void: u32,
+    pub(crate) glsl450_id: Option<u32>,
+    pub(crate) ty_void: u32,
+    pub(crate) ty_bool: u32,
+    pub(crate) ty_u32: u32,
+    pub(crate) ty_u64: u32,
+    pub(crate) ty_uvec3: u32,
+    pub(crate) ty_fn_void: u32,
 
-    u32_consts: BTreeMap<u32, u32>,
-    u64_consts: BTreeMap<u64, u32>,
-    bool_consts: [Option<u32>; 2],
+    pub(crate) u32_consts: BTreeMap<u32, u32>,
+    pub(crate) u64_consts: BTreeMap<u64, u32>,
+    pub(crate) bool_consts: [Option<u32>; 2],
+    /// Label of the basic block currently being emitted (tracked by [`Self::emit_op`]).
+    pub(crate) cur_block: u32,
 }
 
 /// Generic multi-scalar SSA tuple representing a monoid value in registers (1..=3 scalar SSA IDs).
 #[derive(Clone)]
-struct SpvVal(Vec<u32>);
+pub(crate) struct SpvVal(pub(crate) Vec<u32>);
 
 /// Unified memory & Structure-of-Arrays shared-memory layout for any `MonoidKind`.
-struct MonoidLayout {
-    kind: MonoidKind,
-    field_tys: Vec<u32>,
-    ty_elem_mem: u32,
-    ty_ptr_psb_block: u32,
-    ty_ptr_psb_elem: u32,
-    align_bytes: u32,
-    shared_vars: Vec<u32>,
-    shared_elem_ptrs: Vec<u32>,
+pub(crate) struct MonoidLayout {
+    pub(crate) kind: MonoidKind,
+    pub(crate) field_tys: Vec<u32>,
+    pub(crate) ty_elem_mem: u32,
+    pub(crate) ty_ptr_psb_block: u32,
+    pub(crate) ty_ptr_psb_elem: u32,
+    pub(crate) align_bytes: u32,
+    pub(crate) shared_vars: Vec<u32>,
+    pub(crate) shared_elem_ptrs: Vec<u32>,
 }
 
 impl SpirvBuilder {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut b = Self {
             next_id: 1,
             capabilities: Vec::new(),
@@ -296,6 +302,7 @@ impl SpirvBuilder {
             u32_consts: BTreeMap::new(),
             u64_consts: BTreeMap::new(),
             bool_consts: [None, None],
+            cur_block: 0,
         };
 
         for cap in [CAP_SHADER, CAP_INT64, CAP_PHYSICAL_STORAGE_BUFFER_ADDRESSES] {
@@ -336,13 +343,13 @@ impl SpirvBuilder {
     }
 
     #[inline]
-    fn alloc_id(&mut self) -> u32 {
+    pub(crate) fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
-    fn glsl450(&mut self) -> u32 {
+    pub(crate) fn glsl450(&mut self) -> u32 {
         if let Some(id) = self.glsl450_id {
             return id;
         }
@@ -354,27 +361,27 @@ impl SpirvBuilder {
         id
     }
 
-    fn name(&mut self, id: u32, label: &str) {
+    pub(crate) fn name(&mut self, id: u32, label: &str) {
         let mut ops = vec![id];
         ops.extend(encode_spv_str(label));
         push_inst(&mut self.names, OP_NAME, &ops);
     }
 
-    fn decorate(&mut self, target: u32, dec: u32, literals: &[u32]) {
+    pub(crate) fn decorate(&mut self, target: u32, dec: u32, literals: &[u32]) {
         let mut ops = Vec::with_capacity(2 + literals.len());
         ops.extend_from_slice(&[target, dec]);
         ops.extend_from_slice(literals);
         push_inst(&mut self.decorations, OP_DECORATE, &ops);
     }
 
-    fn member_decorate(&mut self, struct_ty: u32, member: u32, dec: u32, literals: &[u32]) {
+    pub(crate) fn member_decorate(&mut self, struct_ty: u32, member: u32, dec: u32, literals: &[u32]) {
         let mut ops = Vec::with_capacity(3 + literals.len());
         ops.extend_from_slice(&[struct_ty, member, dec]);
         ops.extend_from_slice(literals);
         push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &ops);
     }
 
-    fn const_bool(&mut self, val: bool) -> u32 {
+    pub(crate) fn const_bool(&mut self, val: bool) -> u32 {
         let slot = usize::from(val);
         if let Some(id) = self.bool_consts[slot] {
             return id;
@@ -390,7 +397,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn const_u32(&mut self, val: u32) -> u32 {
+    pub(crate) fn const_u32(&mut self, val: u32) -> u32 {
         if let Some(&id) = self.u32_consts.get(&val) {
             return id;
         }
@@ -404,7 +411,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn const_u64(&mut self, val: u64) -> u32 {
+    pub(crate) fn const_u64(&mut self, val: u64) -> u32 {
         if let Some(&id) = self.u64_consts.get(&val) {
             return id;
         }
@@ -418,7 +425,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn type_pointer(&mut self, storage_class: u32, pointee: u32) -> u32 {
+    pub(crate) fn type_pointer(&mut self, storage_class: u32, pointee: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
@@ -428,7 +435,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn type_struct(&mut self, members: &[u32]) -> u32 {
+    pub(crate) fn type_struct(&mut self, members: &[u32]) -> u32 {
         let id = self.alloc_id();
         let mut ops = Vec::with_capacity(1 + members.len());
         ops.push(id);
@@ -437,7 +444,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn type_array(&mut self, elem_ty: u32, len_const_id: u32) -> u32 {
+    pub(crate) fn type_array(&mut self, elem_ty: u32, len_const_id: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
@@ -447,7 +454,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn type_runtime_array(&mut self, elem_ty: u32) -> u32 {
+    pub(crate) fn type_runtime_array(&mut self, elem_ty: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
@@ -457,7 +464,7 @@ impl SpirvBuilder {
         id
     }
 
-    fn global_var(&mut self, ptr_ty: u32, storage_class: u32) -> u32 {
+    pub(crate) fn global_var(&mut self, ptr_ty: u32, storage_class: u32) -> u32 {
         let id = self.alloc_id();
         push_inst(
             &mut self.types_consts_globals,
@@ -467,11 +474,14 @@ impl SpirvBuilder {
         id
     }
 
-    fn emit_op(&mut self, opcode: u16, operands: &[u32]) {
+    pub(crate) fn emit_op(&mut self, opcode: u16, operands: &[u32]) {
+        if opcode == OP_LABEL {
+            self.cur_block = operands[0];
+        }
         push_inst(&mut self.functions, opcode, operands);
     }
 
-    fn emit_res(&mut self, opcode: u16, res_ty: u32, operands: &[u32]) -> u32 {
+    pub(crate) fn emit_res(&mut self, opcode: u16, res_ty: u32, operands: &[u32]) -> u32 {
         let id = self.alloc_id();
         let mut all = Vec::with_capacity(2 + operands.len());
         all.extend_from_slice(&[res_ty, id]);
@@ -480,13 +490,13 @@ impl SpirvBuilder {
         id
     }
 
-    fn emit_barrier_workgroup(&mut self) {
+    pub(crate) fn emit_barrier_workgroup(&mut self) {
         let scope_wg = self.const_u32(SCOPE_WORKGROUP);
         let sem = self.const_u32(SEM_ACQ_REL_WORKGROUP);
         self.emit_op(OP_CONTROL_BARRIER, &[scope_wg, scope_wg, sem]);
     }
 
-    fn setup_monoid_layout(&mut self, kind: MonoidKind, need_shared: bool) -> MonoidLayout {
+    pub(crate) fn setup_monoid_layout(&mut self, kind: MonoidKind, need_shared: bool) -> MonoidLayout {
         let (field_tys, offsets, stride, align_bytes, struct_name): (
             Vec<u32>,
             &[u32],
@@ -565,7 +575,7 @@ impl SpirvBuilder {
         }
     }
 
-    fn identity_val(&mut self, kind: MonoidKind) -> SpvVal {
+    pub(crate) fn identity_val(&mut self, kind: MonoidKind) -> SpvVal {
         SpvVal(match kind {
             MonoidKind::LexEndo16 => vec![self.const_u64(LexEndo16::IDENTITY.0)],
             MonoidKind::AffineAlign => {
@@ -587,7 +597,7 @@ impl SpirvBuilder {
         })
     }
 
-    fn emit_psb_load(&mut self, ml: &MonoidLayout, base_u64: u32, idx_u32: u32) -> SpvVal {
+    pub(crate) fn emit_psb_load(&mut self, ml: &MonoidLayout, base_u64: u32, idx_u32: u32) -> SpvVal {
         let zero = self.const_u32(0);
         let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, ml.ty_ptr_psb_block, &[base_u64]);
         let elem_ptr = self.emit_res(
@@ -613,7 +623,7 @@ impl SpirvBuilder {
         }
     }
 
-    fn emit_psb_store(&mut self, ml: &MonoidLayout, base_u64: u32, idx_u32: u32, val: &SpvVal) {
+    pub(crate) fn emit_psb_store(&mut self, ml: &MonoidLayout, base_u64: u32, idx_u32: u32, val: &SpvVal) {
         let zero = self.const_u32(0);
         let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, ml.ty_ptr_psb_block, &[base_u64]);
         let elem_ptr = self.emit_res(
@@ -632,7 +642,7 @@ impl SpirvBuilder {
         );
     }
 
-    fn emit_shared_store(&mut self, ml: &MonoidLayout, idx_u32: u32, val: &SpvVal) {
+    pub(crate) fn emit_shared_store(&mut self, ml: &MonoidLayout, idx_u32: u32, val: &SpvVal) {
         for ((&var, &ptr_ty), &v) in ml
             .shared_vars
             .iter()
@@ -644,7 +654,7 @@ impl SpirvBuilder {
         }
     }
 
-    fn emit_shared_load(&mut self, ml: &MonoidLayout, idx_u32: u32) -> SpvVal {
+    pub(crate) fn emit_shared_load(&mut self, ml: &MonoidLayout, idx_u32: u32) -> SpvVal {
         let fields = ml
             .shared_vars
             .iter()
@@ -658,7 +668,7 @@ impl SpirvBuilder {
         SpvVal(fields)
     }
 
-    fn emit_select_val(&mut self, ml: &MonoidLayout, cond: u32, t: &SpvVal, f: &SpvVal) -> SpvVal {
+    pub(crate) fn emit_select_val(&mut self, ml: &MonoidLayout, cond: u32, t: &SpvVal, f: &SpvVal) -> SpvVal {
         let fields = ml
             .field_tys
             .iter()
@@ -668,7 +678,7 @@ impl SpirvBuilder {
         SpvVal(fields)
     }
 
-    fn emit_phi_val(
+    pub(crate) fn emit_phi_val(
         &mut self,
         ml: &MonoidLayout,
         va: &SpvVal,
@@ -686,7 +696,7 @@ impl SpirvBuilder {
     }
 
     /// Diagram-order composition `(lhs ⊗ rhs)` specialized per algebraic monoid.
-    fn emit_combine_val(&mut self, kind: MonoidKind, lhs: &SpvVal, rhs: &SpvVal) -> SpvVal {
+    pub(crate) fn emit_combine_val(&mut self, kind: MonoidKind, lhs: &SpvVal, rhs: &SpvVal) -> SpvVal {
         match kind {
             MonoidKind::LexEndo16 => {
                 let (l, r) = (lhs.0[0], rhs.0[0]);
@@ -785,7 +795,7 @@ impl SpirvBuilder {
     }
 
     /// Emit overflow-free 2D workgroup bounds check `(in_bounds, gid_or_tile_id)`.
-    fn emit_2d_bounds_check(&mut self, flat_wgid: u32, lid: u32, limit: u32) -> (u32, u32) {
+    pub(crate) fn emit_2d_bounds_check(&mut self, flat_wgid: u32, lid: u32, limit: u32) -> (u32, u32) {
         let c1 = self.const_u32(1);
         let c8 = self.const_u32(8);
         let lim_m1 = self.emit_res(OP_ISUB, self.ty_u32, &[limit, c1]);
@@ -798,7 +808,7 @@ impl SpirvBuilder {
         (in_bounds, gid)
     }
 
-    fn finish(self, main_fn_id: u32, interface_vars: &[u32]) -> Vec<u32> {
+    pub(crate) fn finish(self, main_fn_id: u32, interface_vars: &[u32]) -> Vec<u32> {
         let mut ep_ops = vec![EXEC_MODEL_GLCOMPUTE, main_fn_id];
         ep_ops.extend(encode_spv_str("main"));
         ep_ops.extend_from_slice(interface_vars);
@@ -1041,13 +1051,13 @@ pub fn emit_monoid_kernel_spirv(kind: MonoidKind, stage: ScanKernelStage) -> Vec
     b.finish(fn_main, &interface_vars)
 }
 
-struct PsbU32Layout {
-    ty_ptr_block: u32,
-    ty_ptr_elem: u32,
+pub(crate) struct PsbU32Layout {
+    pub(crate) ty_ptr_block: u32,
+    pub(crate) ty_ptr_elem: u32,
 }
 
 impl SpirvBuilder {
-    fn setup_psb_u32_layout(&mut self) -> PsbU32Layout {
+    pub(crate) fn setup_psb_u32_layout(&mut self) -> PsbU32Layout {
         let rt_arr = self.type_runtime_array(self.ty_u32);
         self.decorate(rt_arr, DEC_ARRAY_STRIDE, &[4]);
         let blk = self.type_struct(&[rt_arr]);
@@ -1062,7 +1072,7 @@ impl SpirvBuilder {
         }
     }
 
-    fn emit_u32_psb_ptr(&mut self, layout: &PsbU32Layout, base_u64: u32, idx_u32: u32) -> u32 {
+    pub(crate) fn emit_u32_psb_ptr(&mut self, layout: &PsbU32Layout, base_u64: u32, idx_u32: u32) -> u32 {
         let zero = self.const_u32(0);
         let blk_ptr = self.emit_res(OP_CONVERT_U_TO_PTR, layout.ty_ptr_block, &[base_u64]);
         self.emit_res(
@@ -1072,12 +1082,12 @@ impl SpirvBuilder {
         )
     }
 
-    fn emit_u32_psb_load(&mut self, layout: &PsbU32Layout, base_u64: u32, idx_u32: u32) -> u32 {
+    pub(crate) fn emit_u32_psb_load(&mut self, layout: &PsbU32Layout, base_u64: u32, idx_u32: u32) -> u32 {
         let ptr = self.emit_u32_psb_ptr(layout, base_u64, idx_u32);
         self.emit_res(OP_LOAD, self.ty_u32, &[ptr, MEM_ACCESS_ALIGNED, 4])
     }
 
-    fn emit_u32_psb_store(
+    pub(crate) fn emit_u32_psb_store(
         &mut self,
         layout: &PsbU32Layout,
         base_u64: u32,
@@ -1090,7 +1100,7 @@ impl SpirvBuilder {
 
     /// Load a single byte `0..=255` as `u32` from an aligned `PhysicalStorageBuffer64` byte slab
     /// using 32-bit little-endian word loads (requiring zero `Int8` / `StorageBuffer8BitAccess`).
-    fn emit_raw_byte_load(
+    pub(crate) fn emit_raw_byte_load(
         &mut self,
         layout: &PsbU32Layout,
         raw_ptr_u64: u32,
@@ -1110,7 +1120,7 @@ impl SpirvBuilder {
     /// Binary search `meta[0..=tu_count]` for `tu_idx` with `meta[tu_idx] <= idx < meta[tu_idx + 1]`.
     /// Leaves the builder positioned in the loop exit block and returns
     /// `(tu_idx, tu_start, tu_end, is_boundary)`.
-    fn emit_bsearch_tu(
+    pub(crate) fn emit_bsearch_tu(
         &mut self,
         u32_layout: &PsbU32Layout,
         lbl_pre: u32,
@@ -1190,7 +1200,7 @@ impl SpirvBuilder {
 
     /// Branchless register-only `LexEndo16::from_source_byte(b)` matching `monoid.rs` for all
     /// `b in 0..=255`. Returns `(endo_u64_id, is_ident_start_bool_id)`.
-    fn emit_lex_endo16_from_byte(&mut self, b: u32) -> (u32, u32) {
+    pub(crate) fn emit_lex_endo16_from_byte(&mut self, b: u32) -> (u32, u32) {
         use crate::monoid::lex_state::*;
         let ty_u32 = self.ty_u32;
         let ty_u64 = self.ty_u64;

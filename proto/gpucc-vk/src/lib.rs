@@ -9,10 +9,13 @@ pub mod engine;
 pub mod ffi;
 pub mod monoid;
 pub mod spirv_emit;
+pub mod spirv_fused_tile;
 pub mod wave_batch;
 
 pub use engine::{
-    BdaBuffer, BdaPod, BufferMemoryRole, GpuMonoid, ScanMonoid, UnifiedBuffer, VulkanComputeEngine,
+    BdaBuffer, BdaPod, BufferMemoryRole, FUSED_TILE_WORDS_PER_THREAD,
+    FUSED_TILE_WORDS_PER_THREAD_WITH_HASH, FusedFrontendOptions, GpuMonoid, ScanMonoid,
+    UnifiedBuffer, VulkanComputeEngine,
 };
 pub use monoid::{AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64};
 pub use wave_batch::{

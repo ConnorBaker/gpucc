@@ -14,6 +14,8 @@ use gpucc_vk::spirv_emit::{
     FusedFrontendStage, MonoidKind, ScanKernelStage, emit_fused_frontend_spirv,
     emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
+use gpucc_vk::spirv_fused_tile::{FusedTileStage, emit_fused_tile_spirv};
+use gpucc_vk::FusedFrontendOptions;
 use std::time::{Duration, Instant};
 
 const SYNTHETIC_SNIPPET: &[u8] = br#"/* header comment */
@@ -141,7 +143,7 @@ fn run_probe() -> Result<(), String> {
 
 fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
     println!(
-        "=== 1. Validating All 15 Pure-Rust Direct Binary SPIR-V 1.6 Kernels (`spirv-val --target-env vulkan1.4`) ==="
+        "=== 1. Validating All 21 Pure-Rust Direct Binary SPIR-V 1.6 Kernels (`spirv-val --target-env vulkan1.4`) ==="
     );
     for kind in MonoidKind::ALL {
         for stage in ScanKernelStage::ALL {
@@ -154,6 +156,18 @@ fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
         let spv = emit_fused_frontend_spirv(stage);
         let msg = validate_spirv_vulkan14(&spv)?;
         println!("  [FusedFrontendStage::{stage:?}] {msg}");
+    }
+    for options in [FusedFrontendOptions::FULL, FusedFrontendOptions::LEX_DYCK] {
+        let cfg = options.tile_config();
+        for stage in FusedTileStage::ALL {
+            let spv = emit_fused_tile_spirv(stage, cfg);
+            let msg = validate_spirv_vulkan14(&spv)?;
+            println!(
+                "  [FusedTileStage::{stage:?}, {} B/thread, hash={}] {msg}",
+                cfg.bytes_per_thread(),
+                cfg.compute_hash_index
+            );
+        }
     }
     println!();
 

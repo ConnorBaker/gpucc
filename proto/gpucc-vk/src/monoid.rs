@@ -72,6 +72,17 @@ pub mod lex_state {
     pub const CHR_ESC: u8 = 15;
 }
 
+/// `LexEndo16::from_source_byte` for every byte value, evaluated at compile time.
+static LEX_SOURCE_BYTE_TABLE: [LexEndo16; 256] = {
+    let mut table = [LexEndo16(0); 256];
+    let mut b = 0usize;
+    while b < 256 {
+        table[b] = LexEndo16::build_from_source_byte(b as u8);
+        b += 1;
+    }
+    table
+};
+
 impl LexEndo16 {
     /// Evaluate endomorphism on incoming state `q in 0..16`.
     #[inline(always)]
@@ -94,8 +105,15 @@ impl LexEndo16 {
         Self(cleared | (((dst_q & 0xF) as u64) << shift))
     }
 
-    /// Build packed `LexEndo16` transition table for a single source byte `b` (RFC-0001 §3.1).
+    /// Packed `LexEndo16` transition table for a single source byte `b` (RFC-0001 §3.1): one load
+    /// from a 256-entry table built at compile time by [`Self::build_from_source_byte`].
+    #[inline(always)]
     pub const fn from_source_byte(b: u8) -> Self {
+        LEX_SOURCE_BYTE_TABLE[b as usize]
+    }
+
+    /// Build packed `LexEndo16` transition table for a single source byte `b` (RFC-0001 §3.1).
+    const fn build_from_source_byte(b: u8) -> Self {
         use lex_state::*;
         let is_digit = b.is_ascii_digit();
         let is_alpha = b.is_ascii_alphabetic() || b == b'_' || b == b'$';
@@ -501,18 +519,51 @@ fn has_raw_string_open_prefix(raw: &[u8], raw_quote_open: usize) -> bool {
 /// Uses a bounded `<= 17`-byte `d-char-seq(` lookahead per candidate quote so TUs with thousands
 /// of unclosed `// R"(` patterns in comments still finish in strict $O(N)$ linear time, while
 /// rejecting 99.99% of C/C++ translation units in one byte pass without touching CPU lexer state.
+///
+/// The pass itself is SWAR: `"` bytes are located 32 bytes per step with an exact (carry-free)
+/// zero-byte mask, and only those positions run the `R` / splice / `d-char-seq(` checks.
 pub fn has_cpp20_raw_string_candidate(raw: &[u8]) -> bool {
-    let mut i = 1usize;
-    while i < raw.len() {
-        if raw[i] == b'"'
+    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const QUOTES: u64 = 0x0101_0101_0101_0101 * (b'"' as u64);
+    /// `0x80` in exactly the byte lanes of `word` that equal `"`.
+    #[inline(always)]
+    fn quote_mask(word: u64) -> u64 {
+        let x = word ^ QUOTES;
+        !(((x & LOW7) + LOW7) | x | LOW7)
+    }
+    let is_candidate = |i: usize| -> bool {
+        i >= 1
             && (raw[i - 1] == b'R' || raw[i - 1] == b'\n')
             && has_raw_string_open_prefix(raw, i)
-        {
-            return true;
+    };
+
+    let mut chunks = raw.chunks_exact(32);
+    let mut base = 0usize;
+    for chunk in &mut chunks {
+        let mut masks = [0u64; 4];
+        for (mask, word) in masks.iter_mut().zip(chunk.chunks_exact(8)) {
+            let mut le = [0u8; 8];
+            le.copy_from_slice(word);
+            *mask = quote_mask(u64::from_le_bytes(le));
         }
-        i += 1;
+        if (masks[0] | masks[1] | masks[2] | masks[3]) != 0 {
+            for (w, &mask) in masks.iter().enumerate() {
+                let mut m = mask;
+                while m != 0 {
+                    if is_candidate(base + w * 8 + (m.trailing_zeros() as usize) / 8) {
+                        return true;
+                    }
+                    m &= m - 1;
+                }
+            }
+        }
+        base += 32;
     }
-    false
+    chunks
+        .remainder()
+        .iter()
+        .enumerate()
+        .any(|(j, &b)| b == b'"' && is_candidate(base + j))
 }
 
 /// Extract the exact sorted, pairwise-disjoint physical `(open_quote_byte, close_quote_byte)`
