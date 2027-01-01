@@ -1,37 +1,38 @@
 //! Lock-free routing counters: which monoid was scanned how often, how large, and where it ran.
 
 use crate::codec::Kernel;
-use gpucc_ir::algebra::Opposite;
-use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic};
+use gpucc_algebra::{
+    AffineAlign, BicyclicDyck, DfaEndo as AlgebraDfaEndo, EulerMonoid, LexEndo16, LivenessTransfer,
+    Opposite, PolyHashEndo64, ProductBicyclic,
+};
+use gpucc_ir::dyck::DyckMonoid;
 use gpucc_ir::expr_ansv::MinAnsvKey;
-use gpucc_ir::layout_euler::{AffineAlign as IrAffineAlign, EulerMonoid};
 use gpucc_ir::lexer::DfaEndo;
-use gpucc_ir::liveness::LivenessTransfer;
 use std::any::TypeId;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// The monoid types gpucc-ir's passes hand to a `ComputeBackend`, as far as the HAL can tell.
-///
-/// Classification is by `std::any::type_name` and is used **only for these counters**, never to
-/// convert data, so a rename in gpucc-ir can at worst move a count into [`MonoidClass::Other`]
-/// (`tests/hal_bit_exact.rs` pins the names).
+/// The monoid types gpucc-algebra / gpucc-ir passes hand to a `ComputeBackend`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MonoidClass {
-    /// `gpucc_ir::lexer::DfaEndo`, Pass 1 lexical states.
+    /// Zero-copy `gpucc_algebra::LexEndo16` (or `gpucc_algebra::DfaEndo`), 16-state `u64` nibble endomorphism.
+    LexEndo16,
+    /// `gpucc_ir::lexer::DfaEndo`, Pass 1 `[u8; 14]` lexical states.
     DfaEndo,
-    /// `gpucc_ir::layout_euler::AffineAlign`, Pass 4 struct layout.
+    /// Zero-copy `gpucc_algebra::AffineAlign`, Pass 4 struct/section layout.
     AffineAlign,
-    /// `gpucc_ir::dyck::Bicyclic`.
+    /// Zero-copy `gpucc_algebra::BicyclicDyck` (`gpucc_ir::dyck::Bicyclic`).
     Bicyclic,
-    /// `gpucc_ir::dyck::ProductBicyclic`, Pass 2 per-family delimiter depths.
+    /// `gpucc_algebra::ProductBicyclic`, Pass 2 per-family delimiter depths.
     ProductBicyclic,
-    /// `gpucc_ir::layout_euler::EulerMonoid`, Pass 4 Euler-tour depth and subtree size.
+    /// Zero-copy `gpucc_algebra::PolyHashEndo64`, 64-bit polynomial rolling hash.
+    PolyHashEndo64,
+    /// `gpucc_algebra::EulerMonoid`, Pass 4 Euler-tour depth and subtree size.
     EulerMonoid,
     /// `gpucc_ir::dyck::DyckMonoid`, Pass 2 tagged delimiter validation. No GPU kernel.
     DyckMonoid,
-    /// `gpucc_ir::liveness::LivenessTransfer`, Pass 5 block summaries. No GPU kernel.
+    /// `gpucc_algebra::LivenessTransfer`, Pass 5 block summaries. No GPU kernel.
     LivenessTransfer,
     /// `Opposite<LivenessTransfer>`, Pass 5 backward suffix scans. No GPU kernel.
     OppositeLivenessTransfer,
@@ -46,12 +47,14 @@ pub enum MonoidClass {
 }
 
 impl MonoidClass {
-    pub const COUNT: usize = 12;
+    pub const COUNT: usize = 14;
     pub const ALL: [Self; Self::COUNT] = [
+        Self::LexEndo16,
         Self::DfaEndo,
         Self::AffineAlign,
         Self::Bicyclic,
         Self::ProductBicyclic,
+        Self::PolyHashEndo64,
         Self::EulerMonoid,
         Self::DyckMonoid,
         Self::LivenessTransfer,
@@ -62,19 +65,22 @@ impl MonoidClass {
         Self::Other,
     ];
 
-    /// Classify a monoid type primarily by `TypeId::of::<M>()` for all concrete `gpucc-ir`
-    /// monoids, falling back to `from_type_name` only for generic `FlaggedMonoid<T>` / `Opposite<T>`
-    /// wrappers.
+    /// Classify a monoid type primarily by `TypeId::of::<M>()` for all concrete monoids,
+    /// falling back to `from_type_name` only for generic `FlaggedMonoid<T>` / `Opposite<T>` wrappers.
     pub fn of<M: 'static>() -> Self {
         let id = TypeId::of::<M>();
-        if id == TypeId::of::<DfaEndo>() {
+        if id == TypeId::of::<LexEndo16>() || id == TypeId::of::<AlgebraDfaEndo>() {
+            Self::LexEndo16
+        } else if id == TypeId::of::<DfaEndo>() {
             Self::DfaEndo
-        } else if id == TypeId::of::<IrAffineAlign>() {
+        } else if id == TypeId::of::<AffineAlign>() {
             Self::AffineAlign
-        } else if id == TypeId::of::<Bicyclic>() {
+        } else if id == TypeId::of::<BicyclicDyck>() {
             Self::Bicyclic
         } else if id == TypeId::of::<ProductBicyclic>() {
             Self::ProductBicyclic
+        } else if id == TypeId::of::<PolyHashEndo64>() {
+            Self::PolyHashEndo64
         } else if id == TypeId::of::<EulerMonoid>() {
             Self::EulerMonoid
         } else if id == TypeId::of::<DyckMonoid>() {
@@ -92,19 +98,48 @@ impl MonoidClass {
 
     pub fn from_type_name(name: &str) -> Self {
         match name {
+            "gpucc_algebra::lex::LexEndo16"
+            | "gpucc_algebra::LexEndo16"
+            | "gpucc_algebra::lex::DfaEndo"
+            | "gpucc_algebra::DfaEndo"
+            | "gpucc_vk::monoid::LexEndo16" => Self::LexEndo16,
             "gpucc_ir::lexer::DfaEndo" => Self::DfaEndo,
-            "gpucc_ir::layout_euler::AffineAlign" => Self::AffineAlign,
-            "gpucc_ir::dyck::Bicyclic" => Self::Bicyclic,
-            "gpucc_ir::dyck::ProductBicyclic" => Self::ProductBicyclic,
-            "gpucc_ir::layout_euler::EulerMonoid" => Self::EulerMonoid,
+            "gpucc_algebra::layout::AffineAlign"
+            | "gpucc_algebra::AffineAlign"
+            | "gpucc_ir::layout_euler::AffineAlign" => Self::AffineAlign,
+            "gpucc_algebra::dyck::BicyclicDyck"
+            | "gpucc_algebra::BicyclicDyck"
+            | "gpucc_ir::dyck::Bicyclic" => Self::Bicyclic,
+            "gpucc_algebra::dyck::ProductBicyclic"
+            | "gpucc_algebra::ProductBicyclic"
+            | "gpucc_ir::dyck::ProductBicyclic" => Self::ProductBicyclic,
+            "gpucc_algebra::hash::PolyHashEndo64"
+            | "gpucc_algebra::PolyHashEndo64"
+            | "gpucc_vk::monoid::PolyHashEndo64" => Self::PolyHashEndo64,
+            "gpucc_algebra::layout::EulerMonoid"
+            | "gpucc_algebra::EulerMonoid"
+            | "gpucc_ir::layout_euler::EulerMonoid" => Self::EulerMonoid,
             "gpucc_ir::dyck::DyckMonoid" => Self::DyckMonoid,
-            "gpucc_ir::liveness::LivenessTransfer" => Self::LivenessTransfer,
+            "gpucc_algebra::liveness::LivenessTransfer"
+            | "gpucc_algebra::LivenessTransfer"
+            | "gpucc_ir::liveness::LivenessTransfer" => Self::LivenessTransfer,
             "gpucc_ir::expr_ansv::MinAnsvKey" => Self::MinAnsvKey,
-            "gpucc_ir::algebra::Opposite<gpucc_ir::liveness::LivenessTransfer>" => {
+            "gpucc_ir::algebra::Opposite<gpucc_ir::liveness::LivenessTransfer>"
+            | "gpucc_algebra::Opposite<gpucc_algebra::liveness::LivenessTransfer>" => {
                 Self::OppositeLivenessTransfer
             }
-            other if other.starts_with("gpucc_ir::algebra::FlaggedMonoid<") => Self::Flagged,
-            other if other.starts_with("gpucc_ir::algebra::Opposite<") => Self::Opposite,
+            other
+                if other.starts_with("gpucc_ir::algebra::FlaggedMonoid<")
+                    || other.starts_with("gpucc_algebra::FlaggedMonoid<") =>
+            {
+                Self::Flagged
+            }
+            other
+                if other.starts_with("gpucc_ir::algebra::Opposite<")
+                    || other.starts_with("gpucc_algebra::Opposite<") =>
+            {
+                Self::Opposite
+            }
             _ => Self::Other,
         }
     }
@@ -112,10 +147,10 @@ impl MonoidClass {
     /// The gpucc-vk kernel this monoid's scans can run on, if any.
     pub const fn kernel(self) -> Option<Kernel> {
         match self {
-            Self::DfaEndo => Some(Kernel::LexEndo16),
+            Self::LexEndo16 | Self::DfaEndo => Some(Kernel::LexEndo16),
             Self::AffineAlign => Some(Kernel::AffineAlign),
             Self::Bicyclic | Self::ProductBicyclic => Some(Kernel::BicyclicDyck),
-            Self::EulerMonoid => Some(Kernel::PolyHashEndo64),
+            Self::PolyHashEndo64 | Self::EulerMonoid => Some(Kernel::PolyHashEndo64),
             Self::DyckMonoid
             | Self::LivenessTransfer
             | Self::OppositeLivenessTransfer
@@ -128,10 +163,12 @@ impl MonoidClass {
 
     pub const fn label(self) -> &'static str {
         match self {
+            Self::LexEndo16 => "algebra::LexEndo16",
             Self::DfaEndo => "lexer::DfaEndo",
             Self::AffineAlign => "layout_euler::AffineAlign",
             Self::Bicyclic => "dyck::Bicyclic",
             Self::ProductBicyclic => "dyck::ProductBicyclic",
+            Self::PolyHashEndo64 => "algebra::PolyHashEndo64",
             Self::EulerMonoid => "layout_euler::EulerMonoid",
             Self::DyckMonoid => "dyck::DyckMonoid",
             Self::LivenessTransfer => "liveness::LivenessTransfer",
@@ -151,24 +188,13 @@ impl MonoidClass {
 /// Where one scan or reduction ran, and why.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Route {
-    /// One zero-copy in-place Vulkan scan over a pooled `UnifiedBuffer`.
     Gpu,
-    /// CPU: a device is present, but the scan has fewer elements than this monoid's grain.
     CpuBelowGrain,
-    /// CPU: the monoid has no gpucc-vk kernel.
     CpuNoKernel,
-    /// CPU: the monoid has a kernel, the scan is large enough and a device is present, but the
-    /// call came through `ComputeBackend`'s generic methods, whose `M: Monoid` bound (no
-    /// `'static`) gives safe code no way to read the elements. These are the scans that would
-    /// move to the GPU with the gpucc-ir API change described in the README.
     CpuOpaqueType,
-    /// CPU: the monoid has a kernel but the backend has no Vulkan device (whatever the length).
     CpuNoDevice,
-    /// CPU: the input left the codec's exact domain (see `codec`).
     CpuOutsideDomain,
-    /// CPU: Vulkan reported an error for this scan; see `BackendStatsSnapshot::last_gpu_error`.
     CpuGpuError,
-    /// CPU: reductions always run on the CPU (gpucc-vk has scan kernels only).
     CpuReduce,
 }
 
@@ -371,7 +397,6 @@ impl BackendStats {
 pub struct ClassStats {
     calls: [u64; Route::COUNT],
     elements: [u64; Route::COUNT],
-    /// Largest single scan or reduction seen, in elements.
     pub max_len: u64,
 }
 
@@ -397,23 +422,16 @@ impl ClassStats {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackendStatsSnapshot {
     classes: [ClassStats; MonoidClass::COUNT],
-    /// `ComputeBackend::parallel_map` calls and elements (always CPU).
     pub parallel_map_calls: u64,
     pub parallel_map_elements: u64,
-    /// `ComputeBackend::parallel_compile_items` batches and items (always CPU).
     pub compile_batches: u64,
     pub compile_items: u64,
-    /// `UnifiedBuffer`s allocated because no pooled one was large enough.
     pub unified_buffer_allocations: u64,
-    /// GPU scans served from an already pooled `UnifiedBuffer`.
     pub unified_buffer_reuses: u64,
-    /// Multi-TU fused frontend waves executed, how many ran on Vulkan, how many used `LEX_DYCK`
-    /// fast mode, and total raw source bytes.
     pub fused_waves: u64,
     pub fused_gpu_waves: u64,
     pub fused_lex_dyck_waves: u64,
     pub fused_source_bytes: u64,
-    /// CPU time encoding into the slab, submit-to-fence time, and CPU time decoding out of it.
     pub gpu_encode_time: Duration,
     pub gpu_scan_time: Duration,
     pub gpu_decode_time: Duration,
@@ -425,17 +443,14 @@ impl BackendStatsSnapshot {
         &self.classes[class.index()]
     }
 
-    /// Calls routed to `route`, summed over every monoid class.
     pub fn calls(&self, route: Route) -> u64 {
         self.classes.iter().map(|class| class.calls(route)).sum()
     }
 
-    /// Elements routed to `route`, summed over every monoid class.
     pub fn elements(&self, route: Route) -> u64 {
         self.classes.iter().map(|class| class.elements(route)).sum()
     }
 
-    /// Scans that ran on Vulkan.
     pub fn gpu_scans(&self) -> u64 {
         self.calls(Route::Gpu)
     }
@@ -444,17 +459,14 @@ impl BackendStatsSnapshot {
         self.elements(Route::Gpu)
     }
 
-    /// Scans of monoids that have no GPU kernel, which therefore ran on the CPU.
     pub fn cpu_no_kernel_scans(&self) -> u64 {
         self.calls(Route::CpuNoKernel)
     }
 
-    /// Scans that could have run on the GPU but arrived through the type-opaque trait methods.
     pub fn cpu_opaque_type_scans(&self) -> u64 {
         self.calls(Route::CpuOpaqueType)
     }
 
-    /// Every scan and reduction that ran on the CPU, for whatever reason.
     pub fn cpu_calls(&self) -> u64 {
         Route::ALL
             .iter()
@@ -469,7 +481,6 @@ impl BackendStatsSnapshot {
 }
 
 impl core::fmt::Display for BackendStatsSnapshot {
-    /// One line per `(monoid, route)` pair that was used, then the totals.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         writeln!(
             f,
@@ -553,10 +564,16 @@ mod tests {
         assert_eq!(snap.cpu_no_kernel_scans(), 1);
         assert_eq!(snap.cpu_calls(), 1);
         assert_eq!(snap.total_calls(), 3);
-        assert_eq!((snap.unified_buffer_allocations, snap.unified_buffer_reuses), (1, 1));
+        assert_eq!(
+            (snap.unified_buffer_allocations, snap.unified_buffer_reuses),
+            (1, 1)
+        );
         assert_eq!(snap.last_gpu_error.as_deref(), Some("boom"));
         let text = snap.to_string();
-        assert!(text.contains("lexer::DfaEndo") && text.contains("cpu:no-kernel"), "{text}");
+        assert!(
+            text.contains("lexer::DfaEndo") && text.contains("cpu:no-kernel"),
+            "{text}"
+        );
         stats.reset();
         assert_eq!(stats.snapshot(), BackendStatsSnapshot::default());
     }

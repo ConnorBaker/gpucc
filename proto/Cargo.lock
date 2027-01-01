@@ -175,6 +175,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpucc-algebra"
+version = "0.1.0"
+
+[[package]]
 name = "gpucc-as"
 version = "0.1.0"
 dependencies = [
@@ -204,6 +208,7 @@ dependencies = [
 name = "gpucc-hal"
 version = "0.1.0"
 dependencies = [
+ "gpucc-algebra",
  "gpucc-ir",
  "gpucc-vk",
  "rayon",
@@ -213,6 +218,7 @@ dependencies = [
 name = "gpucc-ir"
 version = "0.1.0"
 dependencies = [
+ "gpucc-algebra",
  "gpucc-driver",
  "gpucc-ehframe",
  "gpucc-ld",
@@ -264,6 +270,7 @@ name = "gpucc-vk"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "gpucc-algebra",
  "rayon",
  "rustc-hash",
 ]

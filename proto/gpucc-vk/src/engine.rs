@@ -16,7 +16,7 @@ use crate::device::{
     VK_API_VERSION_1_4, VulkanInstance,
 };
 use crate::monoid::{
-    AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, lex_cpp20_source_states_with,
+    AffineAlign, BicyclicDyck, CopyMonoid, LexEndo16, PolyHashEndo64, lex_cpp20_source_states_with,
 };
 use crate::spirv_emit::{
     MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, cached_monoid_kernel_spirv,
@@ -130,8 +130,8 @@ unsafe impl BdaPod for PolyHashEndo64 {
     const SAFE_INIT: Self = Self::IDENTITY;
 }
 
-/// Trait binding an algebraic `Monoid + BdaPod` element type to its Vulkan 1.4 SPIR-V 1.6 pipeline family.
-pub trait GpuMonoid: Monoid + BdaPod {
+/// Trait binding an algebraic `CopyMonoid + BdaPod` element type to its Vulkan 1.4 SPIR-V 1.6 pipeline family.
+pub trait GpuMonoid: CopyMonoid + BdaPod {
     const KIND: MonoidKind;
 }
 

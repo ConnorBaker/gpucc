@@ -147,9 +147,11 @@ fn build_layout_groups(group_count: usize, seed: u64) -> Vec<Vec<AffineAlign>> {
                         // Elements with a non-zero pre-pad (already-composed sub-layouts).
                         5 => AffineAlign::new((rng.next() % u64::from(align)) as u32, align, size),
                         // Sizes that wrap the 64-bit offset.
-                        7 if f % 3 == 0 => AffineAlign::field(align, u64::MAX - (rng.next() % 4096)),
-                        7 => AffineAlign::field(align, 1u64 << 63),
-                        _ => AffineAlign::field(align, size),
+                        7 if f % 3 == 0 => {
+                            AffineAlign::field_u64(align, u64::MAX - (rng.next() % 4096))
+                        }
+                        7 => AffineAlign::field_u64(align, 1u64 << 63),
+                        _ => AffineAlign::field_u64(align, size),
                     }
                 })
                 .collect()
@@ -168,8 +170,8 @@ fn reference_layout(group: &[AffineAlign]) -> GroupLayout {
         .iter()
         .zip(&exclusive)
         .map(|(elem, prefix)| {
-            let before = prefix.apply(0);
-            let offset = elem.apply(before).wrapping_sub(elem.post_size());
+            let before = prefix.apply_u64(0);
+            let offset = elem.apply_u64(before).wrapping_sub(elem.post_size());
             // Second oracle: a plain sequential layout cursor.
             assert_eq!(before, cursor);
             let placed = align_up_u64(
@@ -184,10 +186,10 @@ fn reference_layout(group: &[AffineAlign]) -> GroupLayout {
             offset
         })
         .collect();
-    assert_eq!(total.apply(0), cursor);
+    assert_eq!(total.apply_u64(0), cursor);
     GroupLayout {
         offsets,
-        end_offset: total.apply(0),
+        end_offset: total.apply_u64(0),
     }
 }
 
@@ -218,7 +220,7 @@ fn reference_span_hash(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .fold(PolyHashEndo64::IDENTITY, |acc, &b| {
-            acc.combine(PolyHashEndo64::from_byte(b))
+            acc.combine(&PolyHashEndo64::from_byte(b))
         })
         .hash
 }
@@ -228,7 +230,7 @@ fn reference_hash_prefixes(tus: &[&[u8]]) -> Vec<PolyHashEndo64> {
     let mut acc = PolyHashEndo64::IDENTITY;
     for tu in tus {
         for &b in *tu {
-            acc = acc.combine(PolyHashEndo64::from_byte(b));
+            acc = acc.combine(&PolyHashEndo64::from_byte(b));
             prefixes.push(acc);
         }
     }
@@ -469,15 +471,15 @@ fn tu_boundary_reset_is_the_constant_code_endomorphism_and_other_boundary_laws()
     }
 
     let assert_reset_law = |endo: LexEndo16| {
-        // any_endo.combine(LexEndo16(0)).eval(s) == 0 for all s
-        let after = endo.combine(reset);
+        // any_endo.combine(&LexEndo16(0)).eval(s) == 0 for all s
+        let after = endo.combine(&reset);
         for s in 0u8..16 {
             assert_eq!(after.eval(s), lex_state::CODE, "{endo:?} state {s}");
         }
         assert_eq!(after, reset);
         assert!(endo.is_reset_by_tu_boundary());
         // What follows the boundary sees only CODE, whatever came before it.
-        let resumed = reset.combine(endo);
+        let resumed = reset.combine(&endo);
         for s in 0u8..16 {
             assert_eq!(resumed.eval(s), endo.eval(lex_state::CODE));
         }
@@ -497,7 +499,7 @@ fn tu_boundary_reset_is_the_constant_code_endomorphism_and_other_boundary_laws()
     for _ in 0..20_000 {
         // Arbitrary 64-bit nibble tables, and long prefix products of real source bytes.
         assert_reset_law(LexEndo16(rng.next()));
-        running = running.combine(LexEndo16::from_source_byte(rng.next() as u8));
+        running = running.combine(&LexEndo16::from_source_byte(rng.next() as u8));
         assert_reset_law(running);
     }
 
@@ -510,15 +512,19 @@ fn tu_boundary_reset_is_the_constant_code_endomorphism_and_other_boundary_laws()
             let align = 1u32 << rng.below(32);
             AffineAlign::new((rng.next() % u64::from(align)) as u32, align, rng.next())
         };
-        let before = random_elem(&mut rng).combine(random_elem(&mut rng));
+        let before = random_elem(&mut rng).combine(&random_elem(&mut rng));
         let group = random_elem(&mut rng)
-            .combine(random_elem(&mut rng))
-            .combine(random_elem(&mut rng));
-        let base = before.combine(rebase).apply(0);
+            .combine(&random_elem(&mut rng))
+            .combine(&random_elem(&mut rng));
+        let base = before.combine(&rebase).apply_u64(0);
         assert_eq!(base & ((1u64 << 31) - 1), 0);
         assert_eq!(
-            before.combine(rebase).combine(group).apply(0).wrapping_sub(base),
-            group.apply(0)
+            before
+                .combine(&rebase)
+                .combine(&group)
+                .apply_u64(0)
+                .wrapping_sub(base),
+            group.apply_u64(0)
         );
     }
 
@@ -527,10 +533,10 @@ fn tu_boundary_reset_is_the_constant_code_endomorphism_and_other_boundary_laws()
         let len = (rng.next() % 100_000) as u32;
         let opens = (rng.next() % (u64::from(len) + 1)) as u32;
         let before = BicyclicDyck::new((rng.next() % 100_000) as u32, opens);
-        let drained = before.combine(BicyclicDyck::tu_boundary_drain(len));
+        let drained = before.combine(&BicyclicDyck::tu_boundary_drain(len));
         assert_eq!(drained.opens, 0);
         let next_tu = BicyclicDyck::new((rng.next() % 1_000) as u32, (rng.next() % 1_000) as u32);
-        let after = drained.combine(next_tu);
+        let after = drained.combine(&next_tu);
         assert_eq!(after.closes - drained.closes, next_tu.closes);
         assert_eq!(after.opens, next_tu.opens);
     }
@@ -947,7 +953,7 @@ fn cpu_fallback_is_deterministic_for_every_thread_count() {
     let hash_in: Vec<PolyHashEndo64> = text.iter().map(|&b| PolyHashEndo64::from_byte(b)).collect();
     let affine_in: Vec<AffineAlign> = build_layout_groups(200, 0x9999_0000_2222_0007).concat();
 
-    fn check<M: Monoid>(input: &[M]) {
+    fn check<M: Monoid + Copy>(input: &[M]) {
         for n in [0usize, 1, 2, 3, 7, 64, 1_000, input.len()] {
             let n = n.min(input.len());
             let expected = cpu_inclusive_scan(&input[..n]);

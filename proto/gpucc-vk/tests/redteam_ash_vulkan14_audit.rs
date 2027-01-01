@@ -725,7 +725,7 @@ fn trap4_tail_remainders_zero_1byte_multi_tile_and_over_65535_workgroups_parity(
         let mut h_acc = PolyHashEndo64::IDENTITY;
         for &tu in &tus {
             for &b in tu {
-                h_acc = h_acc.combine(PolyHashEndo64::from_byte(b));
+                h_acc = h_acc.combine(&PolyHashEndo64::from_byte(b));
                 ref_hashes.push(h_acc);
             }
         }

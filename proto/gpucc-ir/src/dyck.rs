@@ -31,51 +31,9 @@ impl DelimKind {
     }
 }
 
-/// Classical Bicyclic Monoid `<p, q | p q = 1>` normal form `(closes, opens)` (`q^closes p^opens`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Bicyclic {
-    pub closes: u32,
-    pub opens: u32,
-}
-
-impl Monoid for Bicyclic {
-    #[inline]
-    fn identity() -> Self {
-        Self {
-            closes: 0,
-            opens: 0,
-        }
-    }
-
-    #[inline]
-    fn combine(&self, other: &Self) -> Self {
-        let cancel = self.opens.min(other.closes);
-        Self {
-            closes: self.closes + (other.closes - cancel),
-            opens: (self.opens - cancel) + other.opens,
-        }
-    }
-}
-
-/// Product of 3 Bicyclic monoids tracking `{}` / `()` / `[]` balance independently.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ProductBicyclic(pub [Bicyclic; 3]);
-
-impl Monoid for ProductBicyclic {
-    #[inline]
-    fn identity() -> Self {
-        Self([Bicyclic::identity(); 3])
-    }
-
-    #[inline]
-    fn combine(&self, other: &Self) -> Self {
-        Self([
-            self.0[0].combine(&other.0[0]),
-            self.0[1].combine(&other.0[1]),
-            self.0[2].combine(&other.0[2]),
-        ])
-    }
-}
+pub use gpucc_algebra::{
+    Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, ProductBicyclic,
+};
 
 /// Compact sequence of 2-bit `DelimKind` tags: stores up to 64 levels inline in `u128`
 /// with zero heap allocation, spilling into `overflow` only if nesting depth exceeds 64.

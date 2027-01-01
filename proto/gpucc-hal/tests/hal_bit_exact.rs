@@ -17,7 +17,10 @@ use gpucc_hal::{
     MonoidClass, Route, SelectionEnv, TuCodeDyckSummaries, TuDyckSummary, WaveBackend,
     WaveDevicePreference, select_backend,
 };
-use gpucc_ir::algebra::{ComputeBackend, Monoid, Opposite, ParallelCpuBackend, SequentialBackend};
+use gpucc_ir::algebra::{
+    ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
+    SequentialBackend,
+};
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic, analyze_delimiters};
 use gpucc_ir::layout_euler::{
     AffineAlign, EulerMonoid, NO_NODE, align_up, build_euler_tour, layout_struct,
@@ -706,6 +709,15 @@ fn random_euler(rng: &mut Rng) -> EulerMonoid {
     }
 }
 
+fn random_lex_endo16(rng: &mut Rng) -> LexEndo16 {
+    const BYTES: &[u8] = b"/*\"'\\\nR(x)01{}+-#";
+    LexEndo16::from_source_byte(BYTES[rng.below(BYTES.len() as u64) as usize])
+}
+
+fn random_poly_hash(rng: &mut Rng) -> PolyHashEndo64 {
+    PolyHashEndo64::from_byte(rng.below(256) as u8)
+}
+
 fn check_scans<M>(label: &str, hal: &HybridBackend, len: usize, sample: fn(&mut Rng) -> M) -> u64
 where
     M: Monoid + PartialEq + core::fmt::Debug + 'static,
@@ -732,10 +744,12 @@ const RANDOM_LENGTHS: [usize; 11] =
 fn check_all_monoids(label: &str, hal: &HybridBackend) -> u64 {
     let mut scans = 0;
     for len in RANDOM_LENGTHS {
+        scans += check_scans(label, hal, len, random_lex_endo16);
         scans += check_scans(label, hal, len, random_dfa);
         scans += check_scans(label, hal, len, random_affine);
         scans += check_scans(label, hal, len, random_bicyclic);
         scans += check_scans(label, hal, len, random_product);
+        scans += check_scans(label, hal, len, random_poly_hash);
         scans += check_scans(label, hal, len, random_euler);
     }
     // Empty inputs take the CPU route and must still be right.
@@ -872,7 +886,14 @@ fn monoid_classes_track_gpucc_ir_type_names() {
         MonoidClass::Flagged
     );
     assert_eq!(MonoidClass::of::<Opposite<Bicyclic>>(), MonoidClass::Opposite);
-    assert_eq!(MonoidClass::of::<gpucc_vk::LexEndo16>(), MonoidClass::Other);
+    assert_eq!(
+        MonoidClass::of::<gpucc_vk::LexEndo16>(),
+        MonoidClass::LexEndo16
+    );
+    assert_eq!(
+        MonoidClass::of::<gpucc_vk::PolyHashEndo64>(),
+        MonoidClass::PolyHashEndo64
+    );
     assert_eq!(
         MonoidClass::from_type_name("gpucc_ir::lexer::DfaEndo"),
         MonoidClass::DfaEndo

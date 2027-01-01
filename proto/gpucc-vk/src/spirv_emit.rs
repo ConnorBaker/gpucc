@@ -9,7 +9,7 @@
 //!   3. `MonoidKind::BicyclicDyck`   — Delimiter & `#if..#endif` Nesting Monoid (`(u32, u32)`, 8 B)
 //!   4. `MonoidKind::PolyHashEndo64` — Modular Polynomial Rolling Hash Endomorphism (`(u64, u64)`, 16 B)
 
-use crate::monoid::{AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64};
+use crate::monoid::{AffineAlign, BicyclicDyck, LexEndo16, PolyHashEndo64};
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 

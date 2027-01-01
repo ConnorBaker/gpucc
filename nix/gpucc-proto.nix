@@ -40,6 +40,7 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.difference (lib.fileset.unions [
       ../proto/Cargo.toml
       ../proto/Cargo.lock
+      ../proto/gpucc-algebra
       ../proto/gpucc-driver
       ../proto/gpucc-preproc
       ../proto/gpucc-ir
