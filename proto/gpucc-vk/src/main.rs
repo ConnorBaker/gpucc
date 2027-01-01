@@ -1,21 +1,21 @@
 //! CLI entry point for `gpucc-vk`:
 //!   - `gpucc-vk probe`: Enumerate all Vulkan 1.4 ICDs & print exact hardware feature matrix.
-//!   - `gpucc-vk bench-scan`: Validate all 12 SPIR-V 1.6 kernels with `spirv-val --target-env vulkan1.4`
-//!     and benchmark BOTH Staged (`&[M] -> Vec<M>`) and Zero-Copy (`UnifiedBuffer<M>`) prefix scans
-//!     across all 4 algebraic monoids (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`)
-//!     on all Vulkan 1.4 BDA devices, verifying 100% bit-exact equality against pure-Rust CPU scans.
+//!   - `gpucc-vk bench-scan`: Validate all 18 active SPIR-V 1.6 kernels (`12` monoid scan kernels
+//!     + `6` fused-tile frontend kernels) with `spirv-val --target-env vulkan1.4` and benchmark
+//!     BOTH Staged (`&[M] -> Vec<M>`) and Zero-Copy (`UnifiedBuffer<M>`) prefix scans across all 4
+//!     algebraic monoids (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) on all
+//!     Vulkan 1.4 BDA devices, verifying 100% bit-exact equality against pure-Rust CPU scans.
 
+use gpucc_vk::FusedFrontendOptions;
 use gpucc_vk::device::{VulkanInstance, format_probe_report};
 use gpucc_vk::engine::{GpuMonoid, VulkanComputeEngine};
 use gpucc_vk::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, PolyHashEndo64, cpu_exclusive_scan, cpu_inclusive_scan,
 };
 use gpucc_vk::spirv_emit::{
-    FusedFrontendStage, MonoidKind, ScanKernelStage, emit_fused_frontend_spirv,
-    emit_monoid_kernel_spirv, validate_spirv_vulkan14,
+    MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
 use gpucc_vk::spirv_fused_tile::{FusedTileStage, emit_fused_tile_spirv};
-use gpucc_vk::FusedFrontendOptions;
 use std::time::{Duration, Instant};
 
 const SYNTHETIC_SNIPPET: &[u8] = br#"/* header comment */
@@ -143,7 +143,7 @@ fn run_probe() -> Result<(), String> {
 
 fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
     println!(
-        "=== 1. Validating All 21 Pure-Rust Direct Binary SPIR-V 1.6 Kernels (`spirv-val --target-env vulkan1.4`) ==="
+        "=== 1. Validating All 18 Active Pure-Rust Direct Binary SPIR-V 1.6 Kernels (`spirv-val --target-env vulkan1.4`) ==="
     );
     for kind in MonoidKind::ALL {
         for stage in ScanKernelStage::ALL {
@@ -151,11 +151,6 @@ fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
             let msg = validate_spirv_vulkan14(&spv)?;
             println!("  [{kind:?}::{stage:?}] {msg}");
         }
-    }
-    for stage in FusedFrontendStage::ALL {
-        let spv = emit_fused_frontend_spirv(stage);
-        let msg = validate_spirv_vulkan14(&spv)?;
-        println!("  [FusedFrontendStage::{stage:?}] {msg}");
     }
     for options in [FusedFrontendOptions::FULL, FusedFrontendOptions::LEX_DYCK] {
         let cfg = options.tile_config();
@@ -224,7 +219,7 @@ fn run_bench_scan(sizes: &[usize]) -> Result<(), String> {
         }
     }
 
-    println!("\nALL 12 VULKAN 1.4 STAGED & ZERO-COPY UNIFIED MEMORY KERNELS PASSED BIT-EXACT!");
+    println!("\nALL 18 VULKAN 1.4 STAGED, ZERO-COPY & FUSED-TILE KERNELS PASSED BIT-EXACT!");
     Ok(())
 }
 

@@ -32,6 +32,7 @@ const CONCURRENT_8T_TEST: &str =
 fn expect_dual_default_icds() -> bool {
     std::path::Path::new("/dev/nvidia0").exists()
         && SelectionEnv::from_process_env().forbids_vulkan().is_none()
+        && std::env::var_os("VULKAN_LIB").is_none()
         && std::env::var_os("VK_DRIVER_FILES").is_none()
         && std::env::var_os("VK_ICD_FILENAMES").is_none()
 }
@@ -469,4 +470,216 @@ fn trap5_concurrent_and_edge_hal_is_clean_under_khronos_sync_validation() {
         output.status.success() && text.contains("test result: ok. 2 passed"),
         "HAL validation child failed:\n{text}"
     );
+}
+
+const HAL_TRAP3_CHILD_ENV: &str = "GPUCC_REDTEAM_HAL_TRAP3_CHILD";
+
+fn run_hal_trap3_fallback_assertions() {
+    let hal = HybridBackend::new(HalConfig {
+        grain: GrainPolicy::all_zero(),
+        cpu: ParallelCpuBackend::with_threads(4),
+        ..HalConfig::default()
+    });
+    assert!(!hal.is_vulkan(), "expected CPU fallback when loader/ICD is broken");
+    assert!(hal.cpu_reason().is_some());
+
+    // 1. Verify `ComputeBackend::inclusive_scan` and `exclusive_scan_with_total` route cleanly to
+    // the multi-core CPU backend across all mapped + unmapped monoids at multi-core size (`33,333`).
+    let n = 33_333usize;
+    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_dfa);
+    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_affine);
+    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_bicyclic);
+    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_product);
+    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_euler);
+    verify_compute_backend_methods("trap3_fallback", &hal, 2_049, sample_dyck_monoid);
+    verify_compute_backend_methods("trap3_fallback", &hal, 2_049, sample_liveness);
+
+    // 2. Verify BOTH `FULL` and `LEX_DYCK` fused frontend batches route seamlessly to the `rayon`
+    // multi-core CPU backend with 100% bit-exact results across non-multiple-of-4/8 and 1-byte TUs!
+    let mut big_tu = Vec::with_capacity(9_999);
+    for i in 0..175usize {
+        big_tu.extend_from_slice(
+            format!("/* {{ [ ( */ int fn_{i}(int a) {{ int v[2] = {{a, (a + {i})}}; return v[0]; }}\n")
+                .as_bytes(),
+        );
+    }
+    big_tu.extend_from_slice(b"int tail = 7;"); // non-multiple of 4 & 8
+    let tus: [&[u8]; 6] = [
+        b"{",
+        b"",
+        b"}",
+        b"auto raw = u8\\\nR\"d({([ )d\"; int ok = (1);",
+        big_tu.as_slice(),
+        b"// trailing comment without newline",
+    ];
+
+    let full_wave = hal
+        .fused_frontend_multi_tu_wave(&tus)
+        .expect("trap3 CPU fallback FULL fused wave");
+    let fast_wave = hal
+        .fused_lex_dyck_multi_tu_wave(&tus)
+        .expect("trap3 CPU fallback LEX_DYCK fused wave");
+    assert_eq!(full_wave.report.backend, WaveBackend::Cpu);
+    assert_eq!(fast_wave.report.backend, WaveBackend::Cpu);
+    assert_eq!(full_wave.report.queue_submits, 0);
+    assert_eq!(fast_wave.report.queue_submits, 0);
+    assert!(full_wave.has_hash_index());
+    assert!(!fast_wave.has_hash_index());
+    assert_eq!(fast_wave.hash_tu(0), None);
+
+    for (i, &tu) in tus.iter().enumerate() {
+        let exp_states = cpu_lex_cpp20_source_states(tu);
+        let exp_dyck = cpu_code_only_dyck_summaries(tu, &exp_states);
+        assert_eq!(full_wave.tu_states(i).unwrap(), exp_states.as_slice());
+        assert_eq!(fast_wave.tu_states(i).unwrap(), exp_states.as_slice());
+        assert_eq!(full_wave.tu_dyck(i), Some(&exp_dyck));
+        assert_eq!(fast_wave.tu_dyck(i), Some(&exp_dyck));
+        assert!(full_wave.hash_tu(i).is_some());
+    }
+
+    let stats = hal.stats();
+    assert_eq!(stats.gpu_scans(), 0);
+    assert_eq!(stats.fused_waves, 2);
+    assert_eq!(stats.fused_gpu_waves, 0);
+    assert_eq!(stats.fused_lex_dyck_waves, 1);
+}
+
+#[test]
+fn trap3_missing_loader_and_broken_icd_seamlessly_fallback_to_rayon_cpu_in_hal() {
+    if std::env::var_os(HAL_TRAP3_CHILD_ENV).is_some() {
+        run_hal_trap3_fallback_assertions();
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    for (scenario, envs) in [
+        (
+            "missing_loader",
+            vec![
+                ("LD_LIBRARY_PATH", ""),
+                ("VULKAN_LIB", "/nonexistent/gpucc_hal_missing_libvulkan.so.1"),
+            ],
+        ),
+        (
+            "broken_icd",
+            vec![
+                ("VK_ICD_FILENAMES", "/nonexistent/gpucc_hal_missing_icd.json"),
+                ("VK_DRIVER_FILES", "/nonexistent/gpucc_hal_missing_icd.json"),
+            ],
+        ),
+    ] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args([
+            "trap3_missing_loader_and_broken_icd_seamlessly_fallback_to_rayon_cpu_in_hal",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(HAL_TRAP3_CHILD_ENV, scenario)
+        .env_remove("GPUCC_PURE_SANDBOX")
+        .env_remove("GPUCC_FORCE_CPU");
+        if scenario == "broken_icd" {
+            cmd.env_remove("VULKAN_LIB");
+        }
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("spawn HAL Trap 3 child");
+        assert!(
+            out.status.success(),
+            "HAL Trap 3 scenario `{scenario}` failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn trap4_dfa_endo_nibble_codec_preserves_0_to_9_and_0_to_14_and_rejects_out_of_domain() {
+    let _vk_guard = lock_vk_test();
+    use gpucc_hal::codec::KernelMonoid;
+    use gpucc_ir::lexer::N_STATES;
+    use gpucc_vk::{LexEndo16, Monoid as VkMonoid};
+
+    assert!(N_STATES >= 9 && N_STATES <= 16);
+
+    // 1. Every state in `0..9` (and `0..N_STATES` = `0..14`) placed at every single table slot
+    // round-trips bit-identically through `LexEndo16` and composes identically to `DfaEndo::combine`.
+    let mut nine_state_endos = Vec::with_capacity(64);
+    for s in 0u8..9 {
+        let mut tbl = [0u8; N_STATES];
+        for (q, slot) in tbl.iter_mut().enumerate() {
+            *slot = ((q as u8) + s) % 9;
+        }
+        let dfa = DfaEndo { table: tbl };
+        let wire = dfa.to_wire().expect("0..9 DfaEndo must encode");
+        for q in 0..9 {
+            assert_eq!(wire.eval(q as u8), dfa.table[q]);
+        }
+        assert_eq!(DfaEndo::decode(wire), Some(dfa));
+        nine_state_endos.push(dfa);
+    }
+
+    let mut full_state_endos = Vec::with_capacity(64);
+    for s in 0..(N_STATES as u8) {
+        let mut tbl = [0u8; N_STATES];
+        for (q, slot) in tbl.iter_mut().enumerate() {
+            *slot = ((q as u8).wrapping_mul(3).wrapping_add(s)) % (N_STATES as u8);
+        }
+        let dfa = DfaEndo { table: tbl };
+        let wire = dfa.to_wire().expect("0..N_STATES DfaEndo must encode");
+        for q in 0..N_STATES {
+            assert_eq!(wire.eval(q as u8), dfa.table[q]);
+        }
+        for q in N_STATES..16 {
+            assert_eq!(wire.eval(q as u8), q as u8);
+        }
+        assert_eq!(DfaEndo::decode(wire), Some(dfa));
+        full_state_endos.push(dfa);
+    }
+
+    // 2. Exhaustive out-of-domain state validation (`N_STATES..=255` at every table slot) rejects
+    // safely (`None`) with zero UB, shift overflow, or out-of-bounds indexing!
+    for pos in 0..N_STATES {
+        for bad_state in (N_STATES as u8)..=255 {
+            let mut bad = DfaEndo::identity();
+            bad.table[pos] = bad_state;
+            assert_eq!(
+                bad.to_wire(),
+                None,
+                "DfaEndo with out-of-range state {bad_state} at slot {pos} must return None"
+            );
+        }
+        for bad_nibble in (N_STATES as u64)..16 {
+            let cleared = <LexEndo16 as VkMonoid>::IDENTITY.0 & !(0xFu64 << (pos * 4));
+            let wire = LexEndo16(cleared | (bad_nibble << (pos * 4)));
+            assert_eq!(
+                DfaEndo::decode(wire),
+                None,
+                "LexEndo16 with out-of-range nibble {bad_nibble} at slot {pos} must decode to None"
+            );
+        }
+    }
+
+    // 3. Scan both `0..9`-only and `0..N_STATES` `DfaEndo` streams at unaligned tail lengths
+    // (`1`, `3`, `7`, `257`, `1,029`) across NVIDIA GB10, Mesa `lavapipe`, and `ForceCpu`!
+    for (dev_name, hal) in build_backends(GrainPolicy::all_zero(), 64) {
+        for &len in &[1usize, 3, 7, 257, 1_029] {
+            let seq9: Vec<DfaEndo> = (0..len)
+                .map(|i| nine_state_endos[(i * 5 + 1) % nine_state_endos.len()])
+                .collect();
+            assert_eq!(
+                ComputeBackend::inclusive_scan(&hal, &seq9),
+                SequentialBackend.inclusive_scan(&seq9),
+                "{dev_name} 9-state DfaEndo scan len={len}"
+            );
+            let seq14: Vec<DfaEndo> = (0..len)
+                .map(|i| full_state_endos[(i * 7 + 3) % full_state_endos.len()])
+                .collect();
+            assert_eq!(
+                ComputeBackend::inclusive_scan(&hal, &seq14),
+                SequentialBackend.inclusive_scan(&seq14),
+                "{dev_name} 14-state DfaEndo scan len={len}"
+            );
+        }
+    }
 }

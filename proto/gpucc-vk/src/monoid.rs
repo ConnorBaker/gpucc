@@ -84,10 +84,11 @@ static LEX_SOURCE_BYTE_TABLE: [LexEndo16; 256] = {
 };
 
 impl LexEndo16 {
-    /// Evaluate endomorphism on incoming state `q in 0..16`.
+    /// Evaluate endomorphism on incoming state `q in 0..16` (masked with `& 0xF` so out-of-range
+    /// `u8` inputs never overflow the 64-bit shift).
     #[inline(always)]
     pub const fn eval(self, q: u8) -> u8 {
-        ((self.0 >> ((q as u32) * 4)) & 0xF) as u8
+        ((self.0 >> (((q & 0xF) as u32) * 4)) & 0xF) as u8
     }
 
     /// Constant endomorphism mapping every state `q in 0..16` to `target_state`.
@@ -100,7 +101,7 @@ impl LexEndo16 {
     /// Return a copy of `self` with incoming state `src_q` redirected to `dst_q`.
     #[inline(always)]
     pub const fn with_override(self, src_q: u8, dst_q: u8) -> Self {
-        let shift = (src_q as u32) * 4;
+        let shift = ((src_q & 0xF) as u32) * 4;
         let cleared = self.0 & !(0xFu64 << shift);
         Self(cleared | (((dst_q & 0xF) as u64) << shift))
     }

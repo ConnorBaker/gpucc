@@ -41,6 +41,7 @@ use crate::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, cpu_lex_cpp20_source_states,
     extract_cpp20_raw_string_spans, lex_cpp20_source_states_with, lex_state,
 };
+use rayon::prelude::*;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -389,14 +390,8 @@ impl WaveMonoid for PolyHashEndo64 {
 }
 
 // ============================================================================
-// Deterministic multi-threaded CPU helpers
+// Deterministic multi-threaded CPU helpers (`rayon`)
 // ============================================================================
-
-fn join_propagating_panic<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
-    handle
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-}
 
 /// Split `weights` into at most `parts` contiguous, non-empty index ranges of similar total weight.
 fn partition_segments(weights: &[usize], parts: usize) -> Vec<Range<usize>> {
@@ -444,7 +439,7 @@ where
 }
 
 /// Cut `flat` into consecutive segments of `seg_lens` elements and call `fill(i, segment_i)` for
-/// each, on up to `threads` threads. Results come back in segment order.
+/// each across up to `threads` Rayon work chunks. Results come back in segment order.
 fn par_fill_segments<T, R, F>(flat: &mut [T], seg_lens: &[usize], threads: usize, fill: &F) -> Vec<R>
 where
     T: Send,
@@ -460,35 +455,24 @@ where
     if ranges.len() <= 1 {
         return fill_segment_range(0..seg_lens.len(), flat, seg_lens, fill);
     }
-    // The calling thread fills the last range itself: one spawn fewer, and it is busy instead of
-    // parked while the workers run.
-    std::thread::scope(|scope| {
-        let mut rest = flat;
-        let mut handles = Vec::with_capacity(ranges.len() - 1);
-        let mut own: Option<(Range<usize>, &mut [T])> = None;
-        let last = ranges.len() - 1;
-        for (r, range) in ranges.into_iter().enumerate() {
+    let mut rest = flat;
+    let regions: Vec<(Range<usize>, &mut [T])> = ranges
+        .into_iter()
+        .map(|range| {
             let take: usize = seg_lens[range.clone()].iter().sum();
             let (region, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
-            if r == last {
-                own = Some((range, region));
-            } else {
-                handles
-                    .push(scope.spawn(move || fill_segment_range(range, region, seg_lens, fill)));
-            }
-        }
-        let own_out = own.map(|(range, region)| fill_segment_range(range, region, seg_lens, fill));
-        handles
-            .into_iter()
-            .flat_map(join_propagating_panic)
-            .chain(own_out.into_iter().flatten())
-            .collect()
-    })
+            (range, region)
+        })
+        .collect();
+    regions
+        .into_par_iter()
+        .flat_map_iter(|(range, region)| fill_segment_range(range, region, seg_lens, fill))
+        .collect()
 }
 
-/// Call `map(i)` for every segment index on up to `threads` threads, balanced by `weights`.
-/// Results come back in index order.
+/// Call `map(i)` for every segment index across up to `threads` Rayon work chunks, balanced by
+/// `weights`. Results come back in index order.
 fn par_map_segments<R, F>(weights: &[usize], threads: usize, map: &F) -> Vec<R>
 where
     R: Send,
@@ -498,16 +482,10 @@ where
     if ranges.len() <= 1 {
         return (0..weights.len()).map(map).collect();
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = ranges
-            .into_iter()
-            .map(|range| scope.spawn(move || range.map(map).collect::<Vec<R>>()))
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(join_propagating_panic)
-            .collect()
-    })
+    ranges
+        .into_par_iter()
+        .flat_map_iter(|range| range.map(map))
+        .collect()
 }
 
 fn seq_inclusive_scan_in_place<M: Monoid>(data: &mut [M]) {
@@ -518,12 +496,8 @@ fn seq_inclusive_scan_in_place<M: Monoid>(data: &mut [M]) {
     }
 }
 
-/// In-place inclusive prefix scan on up to `threads` threads:
+/// In-place inclusive prefix scan across up to `threads` Rayon chunks:
 /// `data[i] = data[0] ⊗ ... ⊗ data[i]`.
-///
-/// Two passes over fixed chunks: scan each chunk locally, fold the chunk totals left to right,
-/// then left-multiply every later chunk by its carry-in. For an associative `combine` the result
-/// equals the sequential `cpu_inclusive_scan` bit for bit, whatever `threads` is.
 pub fn cpu_par_inclusive_scan_in_place<M: Monoid>(data: &mut [M], threads: usize) {
     let n = data.len();
     let chunks = threads.min(n / 2);
@@ -533,18 +507,13 @@ pub fn cpu_par_inclusive_scan_in_place<M: Monoid>(data: &mut [M], threads: usize
     }
     let chunk_len = n.div_ceil(chunks);
 
-    let totals: Vec<M> = std::thread::scope(|scope| {
-        let handles: Vec<_> = data
-            .chunks_mut(chunk_len)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    seq_inclusive_scan_in_place(chunk);
-                    chunk.last().copied().unwrap_or(M::IDENTITY)
-                })
-            })
-            .collect();
-        handles.into_iter().map(join_propagating_panic).collect()
-    });
+    let totals: Vec<M> = data
+        .par_chunks_mut(chunk_len)
+        .map(|chunk| {
+            seq_inclusive_scan_in_place(chunk);
+            chunk.last().copied().unwrap_or(M::IDENTITY)
+        })
+        .collect();
 
     let mut carries = Vec::with_capacity(totals.len());
     let mut acc = M::IDENTITY;
@@ -553,15 +522,14 @@ pub fn cpu_par_inclusive_scan_in_place<M: Monoid>(data: &mut [M], threads: usize
         acc = acc.combine(total);
     }
 
-    std::thread::scope(|scope| {
-        for (chunk, carry) in data.chunks_mut(chunk_len).zip(carries).skip(1) {
-            scope.spawn(move || {
-                for x in chunk {
-                    *x = carry.combine(*x);
-                }
-            });
-        }
-    });
+    (data.par_chunks_mut(chunk_len), carries.into_par_iter())
+        .into_par_iter()
+        .skip(1)
+        .for_each(|(chunk, carry)| {
+            for x in chunk {
+                *x = carry.combine(*x);
+            }
+        });
 }
 
 // ============================================================================

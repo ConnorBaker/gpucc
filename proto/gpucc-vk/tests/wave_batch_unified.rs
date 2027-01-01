@@ -257,11 +257,16 @@ fn build_reference(tus: &[&[u8]], groups: &[&[AffineAlign]]) -> Reference {
 // Backends under test
 // ============================================================================
 
+fn pure_sandbox() -> bool {
+    std::env::var_os("GPUCC_PURE_SANDBOX").is_some()
+}
+
 /// Same convention as `vulkan_validate.rs`: on a machine with an NVIDIA device node and no ICD
 /// overrides, both the NVIDIA GPU and Mesa `lavapipe` must be present.
 fn expect_dual_default_icds() -> bool {
     std::path::Path::new("/dev/nvidia0").exists()
-        && std::env::var_os("GPUCC_PURE_SANDBOX").is_none()
+        && !pure_sandbox()
+        && std::env::var_os("VULKAN_LIB").is_none()
         && std::env::var_os("VK_DRIVER_FILES").is_none()
         && std::env::var_os("VK_ICD_FILENAMES").is_none()
 }
@@ -278,31 +283,35 @@ fn engine_with(device: WaveDevicePreference, gpu_min_grain: usize) -> AdaptiveWa
 /// non-empty wave (`gpu_min_grain = 1`).
 fn parity_engines() -> Vec<(String, AdaptiveWaveEngine)> {
     let mut engines = Vec::new();
-    for (label, preference) in [
-        ("NVIDIA GPU", WaveDevicePreference::NameContains("nvidia".to_string())),
-        ("Mesa lavapipe", WaveDevicePreference::Kind(DeviceKind::Cpu)),
-    ] {
-        let engine = engine_with(preference, 1);
-        match engine.vulkan_device() {
-            Some(probe) => {
-                let name = format!(
-                    "{} (Vulkan {})",
-                    probe.device_name,
-                    probe.api_version_string()
-                );
-                assert_eq!(engine.backend_for(1), WaveBackend::Vulkan);
-                engines.push((name, engine));
-            }
-            None => {
-                assert!(
-                    !expect_dual_default_icds(),
-                    "expected a live {label} Vulkan 1.4 device: {}",
-                    engine.vulkan_unavailable_reason().unwrap_or("no reason")
-                );
-                eprintln!(
-                    "SKIP {label}: {}",
-                    engine.vulkan_unavailable_reason().unwrap_or("no reason")
-                );
+    if pure_sandbox() {
+        eprintln!("SKIP Vulkan engines: GPUCC_PURE_SANDBOX is set (CPU fallback only)");
+    } else {
+        for (label, preference) in [
+            ("NVIDIA GPU", WaveDevicePreference::NameContains("nvidia".to_string())),
+            ("Mesa lavapipe", WaveDevicePreference::Kind(DeviceKind::Cpu)),
+        ] {
+            let engine = engine_with(preference, 1);
+            match engine.vulkan_device() {
+                Some(probe) => {
+                    let name = format!(
+                        "{} (Vulkan {})",
+                        probe.device_name,
+                        probe.api_version_string()
+                    );
+                    assert_eq!(engine.backend_for(1), WaveBackend::Vulkan);
+                    engines.push((name, engine));
+                }
+                None => {
+                    assert!(
+                        !expect_dual_default_icds(),
+                        "expected a live {label} Vulkan 1.4 device: {}",
+                        engine.vulkan_unavailable_reason().unwrap_or("no reason")
+                    );
+                    eprintln!(
+                        "SKIP {label}: {}",
+                        engine.vulkan_unavailable_reason().unwrap_or("no reason")
+                    );
+                }
             }
         }
     }
@@ -659,11 +668,17 @@ fn adaptive_dispatch_honours_gpu_min_grain_and_falls_back_to_cpu() {
     let small_bytes: usize = small.iter().map(|tu| tu.len()).sum();
     assert!(small_bytes + 1 < DEFAULT_GPU_MIN_GRAIN);
 
-    let auto = AdaptiveWaveEngine::auto();
+    let auto = if pure_sandbox() {
+        engine_with(WaveDevicePreference::ForceCpu, DEFAULT_GPU_MIN_GRAIN)
+    } else {
+        AdaptiveWaveEngine::auto()
+    };
     println!("Auto engine: {}", auto.describe());
 
     // Auto must pick the top-ranked device, and a unified-memory GPU must outrank software ICDs.
-    if let Ok(instance) = VulkanInstance::new() {
+    if !pure_sandbox()
+        && let Ok(instance) = VulkanInstance::new()
+    {
         let probes = instance.probe_devices().expect("probe_devices");
         let ranked = rank_wave_devices(&probes);
         match (ranked.first(), auto.vulkan_device()) {
@@ -743,15 +758,24 @@ fn adaptive_dispatch_honours_gpu_min_grain_and_falls_back_to_cpu() {
             .unwrap()
             .contains("ForceCpu")
     );
-    assert!(
-        missing
-            .vulkan_unavailable_reason()
-            .unwrap()
-            .contains("no-such-vulkan-device")
-    );
+    let missing_reason = missing.vulkan_unavailable_reason().unwrap();
+    if !pure_sandbox()
+        && VulkanInstance::new()
+            .and_then(|inst| inst.probe_devices())
+            .is_ok()
+    {
+        assert!(
+            missing_reason.contains("no-such-vulkan-device"),
+            "unexpected missing-device reason: {missing_reason}"
+        );
+    } else {
+        assert!(!missing_reason.is_empty());
+    }
 
     // A caller-built VulkanComputeEngine can be wrapped directly.
-    if let Ok(instance) = VulkanInstance::new() {
+    if !pure_sandbox()
+        && let Ok(instance) = VulkanInstance::new()
+    {
         let probes = instance.probe_devices().unwrap();
         if let Some(&worst) = rank_wave_devices(&probes).last() {
             let raw = VulkanComputeEngine::new(&instance, &probes[worst]).unwrap();
@@ -1075,6 +1099,10 @@ fn resident_engine_runs_back_to_back_32_to_128_tu_waves_from_pooled_buffers() {
 fn wave_parity_holds_under_khronos_validation_with_sync_validation() {
     let _vk_guard = lock_vk_test();
     if std::env::var_os(VALIDATION_CHILD_ENV).is_some() {
+        return;
+    }
+    if pure_sandbox() {
+        eprintln!("SKIP: GPUCC_PURE_SANDBOX is set");
         return;
     }
     if VulkanInstance::new().is_err() {

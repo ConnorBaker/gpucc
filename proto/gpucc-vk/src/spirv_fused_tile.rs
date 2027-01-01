@@ -1,15 +1,14 @@
 //! Register-coarsened, tile-summary SPIR-V 1.6 kernels for the fused multi-TU frontend.
 //!
-//! The first fused pipeline materialised one `LexEndo16` (8 B), three `BicyclicDyck` (24 B) and one
-//! `PolyHashEndo64` (16 B) element per source byte in DRAM and ran a three-pass tiled scan over each
-//! slab. These kernels keep every per-byte monoid element in registers or workgroup shared memory
-//! instead and only ever write **one summary per tile** to DRAM:
+//! Every per-byte monoid element (`LexEndo16`, 3-lane `BicyclicDyck`, and optional `PolyHashEndo64`)
+//! stays in registers or workgroup shared memory, and only **one summary per 256-thread tile** is
+//! ever written to DRAM:
 //!
 //! 1. [`FusedTileStage::TileReduce`] — every thread coarsens `K = 4 * words_per_thread` raw bytes
 //!    into one `LexEndo16` (and one `PolyHashEndo64`) in registers, the workgroup runs a
 //!    work-efficient exclusive scan over its 256 thread elements in shared memory, writes the tile
 //!    total to a tiny *spine* and each thread's in-tile exclusive prefix to a `1/K`-density side slab.
-//! 2. The spines (one element per tile) are scanned with the ordinary monoid scan kernels.
+//! 2. The spines (one element per tile) are scanned with the general monoid scan kernels.
 //! 3. [`FusedTileStage::TilePropagate`] — recomputes the generators, evaluates the exact lexical
 //!    state of every byte in registers from `spine[tile] ⊗ prefix[thread]`, writes `states_out`
 //!    exactly once, writes every `PolyHashEndo64` prefix exactly once, and reduces code-only 3-lane
@@ -17,15 +16,13 @@
 //! 4. The 3-lane `BicyclicDyck` spine is scanned, and [`FusedTileStage::Finalize`] turns the tile
 //!    maxima and the per-TU end/base captures into the final per-TU summaries.
 //!
-//! All arithmetic is exact and position-independent, so the result is bit-identical to the
-//! per-byte pipeline, to Mesa `lavapipe` and to the CPU reference.
+//! All arithmetic is exact and position-independent, so the result is bit-identical across
+//! NVIDIA GB10, Mesa `lavapipe`, and the CPU reference.
 
 use crate::monoid::{LexEndo16, Monoid, PolyHashEndo64, lex_state};
 use crate::spirv_emit::*;
-
-const OP_CONSTANT_COMPOSITE: u16 = 44;
-const SC_PRIVATE: u32 = 6;
-const GLSL_STD_450_UMAX: u32 = 41;
+use rustc_hash::FxHashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Bias that maps the signed running net depth `opens - closes` onto `u32` order.
 const NET_DEPTH_BIAS: u32 = 0x8000_0000;
@@ -136,90 +133,6 @@ pub struct FusedTilePushConstants {
 
 const _: () = assert!(std::mem::size_of::<FusedTilePushConstants>() == 120);
 
-// ============================================================================
-// Small typed instruction helpers
-// ============================================================================
-
-impl SpirvBuilder {
-    #[inline]
-    fn k(&mut self, v: u32) -> u32 {
-        self.const_u32(v)
-    }
-    #[inline]
-    fn k64(&mut self, v: u64) -> u32 {
-        self.const_u64(v)
-    }
-    /// `u32`-typed binary instruction.
-    #[inline]
-    fn u(&mut self, op: u16, a: u32, b: u32) -> u32 {
-        self.emit_res(op, self.ty_u32, &[a, b])
-    }
-    /// `u64`-typed binary instruction.
-    #[inline]
-    fn q(&mut self, op: u16, a: u32, b: u32) -> u32 {
-        self.emit_res(op, self.ty_u64, &[a, b])
-    }
-    /// `bool`-typed binary instruction (comparison or logical connective).
-    #[inline]
-    fn t(&mut self, op: u16, a: u32, b: u32) -> u32 {
-        self.emit_res(op, self.ty_bool, &[a, b])
-    }
-    #[inline]
-    fn and(&mut self, a: u32, b: u32) -> u32 {
-        self.t(OP_LOGICAL_AND, a, b)
-    }
-    #[inline]
-    fn or(&mut self, a: u32, b: u32) -> u32 {
-        self.t(OP_LOGICAL_OR, a, b)
-    }
-    #[inline]
-    fn not(&mut self, a: u32) -> u32 {
-        self.emit_res(OP_LOGICAL_NOT, self.ty_bool, &[a])
-    }
-    #[inline]
-    fn sel(&mut self, c: u32, a: u32, b: u32) -> u32 {
-        self.emit_res(OP_SELECT, self.ty_u32, &[c, a, b])
-    }
-    #[inline]
-    fn sel64(&mut self, c: u32, a: u32, b: u32) -> u32 {
-        self.emit_res(OP_SELECT, self.ty_u64, &[c, a, b])
-    }
-    #[inline]
-    fn selb(&mut self, c: u32, a: u32, b: u32) -> u32 {
-        self.emit_res(OP_SELECT, self.ty_bool, &[c, a, b])
-    }
-    #[inline]
-    fn umin(&mut self, a: u32, b: u32) -> u32 {
-        let glsl = self.glsl450();
-        self.emit_res(OP_EXT_INST, self.ty_u32, &[glsl, GLSL_STD_450_UMIN, a, b])
-    }
-    #[inline]
-    fn umax(&mut self, a: u32, b: u32) -> u32 {
-        let glsl = self.glsl450();
-        self.emit_res(OP_EXT_INST, self.ty_u32, &[glsl, GLSL_STD_450_UMAX, a, b])
-    }
-    #[inline]
-    fn to64(&mut self, a: u32) -> u32 {
-        self.emit_res(OP_UCONVERT, self.ty_u64, &[a])
-    }
-    #[inline]
-    fn to32(&mut self, a: u32) -> u32 {
-        self.emit_res(OP_UCONVERT, self.ty_u32, &[a])
-    }
-    /// Relaxed device-scope `OpAtomicUMax` on a `PhysicalStorageBuffer` `u32` pointer.
-    fn atomic_umax(&mut self, ptr: u32, val: u32) {
-        let scope = self.k(SCOPE_DEVICE);
-        let sem = self.k(SEM_RELAXED);
-        let _ = self.emit_res(OP_ATOMIC_UMAX, self.ty_u32, &[ptr, scope, sem, val]);
-    }
-    /// Relaxed workgroup-scope `OpAtomicUMax` on a `Workgroup` shared-memory `u32` pointer.
-    fn atomic_umax_wg(&mut self, ptr: u32, val: u32) {
-        let scope = self.k(SCOPE_WORKGROUP);
-        let sem = self.k(SEM_RELAXED);
-        let _ = self.emit_res(OP_ATOMIC_UMAX, self.ty_u32, &[ptr, scope, sem, val]);
-    }
-}
-
 /// `if cond { body }` with one `OpPhi` per `(ty, else_val)` merging the values `body` returns.
 fn if_then(
     b: &mut SpirvBuilder,
@@ -245,7 +158,7 @@ fn if_then(
         .collect()
 }
 
-/// One workgroup shared-memory array of 256 scalars.
+/// One workgroup shared-memory array of scalars.
 struct Smem {
     var: u32,
     ptr_elem: u32,
@@ -316,6 +229,7 @@ fn lex_lut_load(b: &mut SpirvBuilder, lut: &LexLut, byte: u32) -> u32 {
     b.emit_res(OP_LOAD, b.ty_u64, &[ptr])
 }
 
+#[inline]
 fn lex_combine(b: &mut SpirvBuilder, lhs: u32, rhs: u32) -> u32 {
     b.emit_combine_val(
         MonoidKind::LexEndo16,
@@ -325,34 +239,35 @@ fn lex_combine(b: &mut SpirvBuilder, lhs: u32, rhs: u32) -> u32 {
     .0[0]
 }
 
-/// `(closes, opens)` bicyclic product.
+/// `(closes, opens)` bicyclic product via shared [`SpirvBuilder::emit_combine_val`].
+#[inline]
 fn dyck_combine(b: &mut SpirvBuilder, lhs: (u32, u32), rhs: (u32, u32)) -> (u32, u32) {
-    let matched = b.umin(lhs.1, rhs.0);
-    let closes_sum = b.u(OP_IADD, lhs.0, rhs.0);
-    let closes = b.u(OP_ISUB, closes_sum, matched);
-    let opens_sum = b.u(OP_IADD, rhs.1, lhs.1);
-    let opens = b.u(OP_ISUB, opens_sum, matched);
-    (closes, opens)
+    let v = b.emit_combine_val(
+        MonoidKind::BicyclicDyck,
+        &SpvVal(vec![lhs.0, lhs.1]),
+        &SpvVal(vec![rhs.0, rhs.1]),
+    );
+    (v.0[0], v.0[1])
 }
 
-/// `(mul, hash)` rolling-hash product.
+/// `(mul, hash)` rolling-hash product via shared [`SpirvBuilder::emit_combine_val`].
+#[inline]
 fn hash_combine(b: &mut SpirvBuilder, lhs: (u32, u32), rhs: (u32, u32)) -> (u32, u32) {
-    let mul = b.q(OP_IMUL, lhs.0, rhs.0);
-    let scaled = b.q(OP_IMUL, lhs.1, rhs.0);
-    let hash = b.q(OP_IADD, scaled, rhs.1);
-    (mul, hash)
+    let v = b.emit_combine_val(
+        MonoidKind::PolyHashEndo64,
+        &SpvVal(vec![lhs.0, lhs.1]),
+        &SpvVal(vec![rhs.0, rhs.1]),
+    );
+    (v.0[0], v.0[1])
 }
 
 /// Append one source byte to a running `(mul, hash)` prefix.
 fn hash_push_byte(b: &mut SpirvBuilder, acc: (u32, u32), byte: u32) -> (u32, u32) {
     let c_base = b.k64(PolyHashEndo64::DEFAULT_BASE);
     let c1 = b.k64(1);
-    let mul = b.q(OP_IMUL, acc.0, c_base);
-    let scaled = b.q(OP_IMUL, acc.1, c_base);
     let b64 = b.to64(byte);
     let tok = b.q(OP_IADD, b64, c1);
-    let hash = b.q(OP_IADD, scaled, tok);
-    (mul, hash)
+    hash_combine(b, acc, (c_base, tok))
 }
 
 /// Work-efficient (Blelloch) exclusive scan over the 256 lanes of a workgroup.
@@ -494,7 +409,7 @@ struct ThreadCtx {
     slots: Vec<Slot>,
 }
 
-/// Backward `ud-suffix` walk over chained line splices, identical to `LexGenerate`.
+/// Backward `ud-suffix` walk over chained line splices.
 /// Returns `bool`: the nearest unspliced byte before `g` inside the TU is `"` or `'`.
 fn emit_ud_slow_loop(
     b: &mut SpirvBuilder,
@@ -670,8 +585,7 @@ fn emit_span_bsearch(
 }
 
 /// Emit the `K` per-slot generators of this thread: TU / raw-span context, line splices,
-/// `ud-suffix` guard and the `LexEndo16` element of every slot, exactly as `LexGenerate` defines
-/// them per flat index.
+/// `ud-suffix` guard and the `LexEndo16` element of every slot.
 fn emit_thread_slots(
     b: &mut SpirvBuilder,
     p: &Pre,
@@ -948,7 +862,10 @@ fn emit_tile_reduce(
     let mut identity = vec![b.k64(LexEndo16::IDENTITY.0)];
     let mut arrays = vec![smem_array(b, ty_u64, WORKGROUP_SIZE, iface)];
     if with_hash {
-        let mut h = (b.k64(PolyHashEndo64::IDENTITY.mul), b.k64(PolyHashEndo64::IDENTITY.hash));
+        let mut h = (
+            b.k64(PolyHashEndo64::IDENTITY.mul),
+            b.k64(PolyHashEndo64::IDENTITY.hash),
+        );
         identity.push(h.0);
         identity.push(h.1);
         for slot in &ctx.slots {
@@ -1263,8 +1180,6 @@ fn emit_tile_propagate(
         let post_now = post_max;
         if_then(b, rare, &[], &[], |b| {
             if_then(b, slot.bnd, &[], &[], |b| {
-                // Flush the exact running-depth maximum of the TU that ends here, and capture the
-                // in-tile prefix at the boundary as the base of the TU that starts after it.
                 let next_tu = b.u(OP_IADD, slot.tu_idx, c1);
                 let next_base = b.u(OP_IMUL, next_tu, c6);
                 for lane in 0..3u32 {
@@ -1278,7 +1193,6 @@ fn emit_tile_propagate(
                 Vec::new()
             });
             if_then(b, last, &[], &[], |b| {
-                // Last byte of a TU: capture the in-tile prefix at the TU end.
                 let tu_base = b.u(OP_IMUL, slot.tu_idx, c6);
                 for lane in 0..3u32 {
                     let off = b.k(lane);
@@ -1483,108 +1397,67 @@ pub fn emit_fused_tile_spirv(stage: FusedTileStage, cfg: FusedTileConfig) -> Vec
         cfg.words_per_thread
     );
     let mut b = SpirvBuilder::new();
-
-    // FusedTilePushConstants (120 bytes): 12 x u64 pointers + 6 x u32 dimensions.
-    let mut members = vec![b.ty_u64; 12];
-    members.extend_from_slice(&[b.ty_u32; 6]);
-    let ty_push = b.type_struct(&members);
-    b.name(ty_push, "FusedTilePushConstants");
-    b.decorate(ty_push, DEC_BLOCK, &[]);
-    for idx in 0..12u32 {
-        b.member_decorate(ty_push, idx, DEC_OFFSET, &[idx * 8]);
-    }
-    for idx in 0..6u32 {
-        b.member_decorate(ty_push, 12 + idx, DEC_OFFSET, &[96 + idx * 4]);
-    }
-    let ty_ptr_push = b.type_pointer(SC_PUSH_CONSTANT, ty_push);
-    let ty_ptr_push_u64 = b.type_pointer(SC_PUSH_CONSTANT, b.ty_u64);
-    let ty_ptr_push_u32 = b.type_pointer(SC_PUSH_CONSTANT, b.ty_u32);
-    let var_push = b.global_var(ty_ptr_push, SC_PUSH_CONSTANT);
-    b.name(var_push, "fused_tile_push_constants");
-
-    let ty_ptr_input_uvec3 = b.type_pointer(SC_INPUT, b.ty_uvec3);
-    let var_wgid = b.global_var(ty_ptr_input_uvec3, SC_INPUT);
-    b.name(var_wgid, "gl_WorkGroupID");
-    b.decorate(var_wgid, DEC_BUILTIN, &[BUILTIN_WORKGROUP_ID]);
-    let var_lid = b.global_var(ty_ptr_input_uvec3, SC_INPUT);
-    b.name(var_lid, "gl_LocalInvocationID");
-    b.decorate(var_lid, DEC_BUILTIN, &[BUILTIN_LOCAL_INVOCATION_ID]);
-
+    let iface = b.declare_compute_interface(
+        "FusedTilePushConstants",
+        "fused_tile_push_constants",
+        12,
+        6,
+    );
     let psb = b.setup_psb_u32_layout();
-    let mut iface = vec![var_push, var_wgid, var_lid];
-
-    let fn_main = b.alloc_id();
-    b.name(fn_main, "main");
-    b.emit_op(OP_FUNCTION, &[b.ty_void, fn_main, 0, b.ty_fn_void]);
-    let lbl_entry = b.alloc_id();
-    b.emit_op(OP_LABEL, &[lbl_entry]);
-
-    let load_u64 = |b: &mut SpirvBuilder, field: u32| -> u32 {
-        let c_field = b.const_u32(field);
-        let ptr = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u64, &[var_push, c_field]);
-        b.emit_res(OP_LOAD, b.ty_u64, &[ptr])
-    };
-    let load_u32 = |b: &mut SpirvBuilder, field: u32| -> u32 {
-        let c_field = b.const_u32(field);
-        let ptr = b.emit_res(OP_ACCESS_CHAIN, ty_ptr_push_u32, &[var_push, c_field]);
-        b.emit_res(OP_LOAD, b.ty_u32, &[ptr])
-    };
-
-    let raw_ptr = load_u64(&mut b, 0);
-    let meta_ptr = load_u64(&mut b, 1);
-    let states_ptr = load_u64(&mut b, 2);
-    let hash_out_ptr = load_u64(&mut b, 3);
-    let summaries_ptr = load_u64(&mut b, 4);
-    let lex_spine_ptr = load_u64(&mut b, 5);
-    let lex_pref_ptr = load_u64(&mut b, 6);
-    let hash_spine_ptr = load_u64(&mut b, 7);
-    let hash_pref_ptr = load_u64(&mut b, 8);
-    let dyck_spine_ptr = load_u64(&mut b, 9);
-    let tile_side_ptr = load_u64(&mut b, 10);
-    let tu_side_ptr = load_u64(&mut b, 11);
-    let n_flat = load_u32(&mut b, 12);
-    let tu_count = load_u32(&mut b, 13);
-    let total_bytes = load_u32(&mut b, 14);
-    let n_tiles = load_u32(&mut b, 15);
-    let stride_x = load_u32(&mut b, 16);
-
-    let wgid_vec = b.emit_res(OP_LOAD, b.ty_uvec3, &[var_wgid]);
-    let wgid_x = b.emit_res(OP_COMPOSITE_EXTRACT, b.ty_u32, &[wgid_vec, 0]);
-    let wgid_y = b.emit_res(OP_COMPOSITE_EXTRACT, b.ty_u32, &[wgid_vec, 1]);
-    let row_base = b.u(OP_IMUL, wgid_y, stride_x);
-    let flat_wgid = b.u(OP_IADD, row_base, wgid_x);
-    let lid_vec = b.emit_res(OP_LOAD, b.ty_uvec3, &[var_lid]);
-    let lid = b.emit_res(OP_COMPOSITE_EXTRACT, b.ty_u32, &[lid_vec, 0]);
+    let mut pro = b.begin_compute_main(&iface);
 
     let pre = Pre {
-        raw_ptr,
-        meta_ptr,
-        states_ptr,
-        hash_out_ptr,
-        summaries_ptr,
-        lex_spine_ptr,
-        lex_pref_ptr,
-        hash_spine_ptr,
-        hash_pref_ptr,
-        dyck_spine_ptr,
-        tile_side_ptr,
-        tu_side_ptr,
-        n_flat,
-        tu_count,
-        total_bytes,
-        n_tiles,
-        flat_wgid,
-        lid,
+        raw_ptr: pro.pc_u64[0],
+        meta_ptr: pro.pc_u64[1],
+        states_ptr: pro.pc_u64[2],
+        hash_out_ptr: pro.pc_u64[3],
+        summaries_ptr: pro.pc_u64[4],
+        lex_spine_ptr: pro.pc_u64[5],
+        lex_pref_ptr: pro.pc_u64[6],
+        hash_spine_ptr: pro.pc_u64[7],
+        hash_pref_ptr: pro.pc_u64[8],
+        dyck_spine_ptr: pro.pc_u64[9],
+        tile_side_ptr: pro.pc_u64[10],
+        tu_side_ptr: pro.pc_u64[11],
+        n_flat: pro.pc_u32[0],
+        tu_count: pro.pc_u32[1],
+        total_bytes: pro.pc_u32[2],
+        n_tiles: pro.pc_u32[3],
+        flat_wgid: pro.flat_wgid,
+        lid: pro.lid,
     };
 
     match stage {
-        FusedTileStage::TileReduce => emit_tile_reduce(&mut b, &pre, cfg, &psb, &mut iface),
-        FusedTileStage::TilePropagate => emit_tile_propagate(&mut b, &pre, cfg, &psb, &mut iface),
+        FusedTileStage::TileReduce => {
+            emit_tile_reduce(&mut b, &pre, cfg, &psb, &mut pro.interface_vars)
+        }
+        FusedTileStage::TilePropagate => {
+            emit_tile_propagate(&mut b, &pre, cfg, &psb, &mut pro.interface_vars)
+        }
         FusedTileStage::Finalize => emit_finalize(&mut b, &pre, cfg, &psb),
     }
 
     b.emit_op(OP_FUNCTION_END, &[]);
-    b.finish(fn_main, &iface)
+    b.finish(pro.fn_main, &pro.interface_vars)
+}
+
+/// Process-wide `FxHashMap`-backed cache of emitted tile-summary fused frontend SPIR-V 1.6 modules.
+pub fn cached_fused_tile_spirv(stage: FusedTileStage, cfg: FusedTileConfig) -> Arc<[u32]> {
+    assert!(
+        cfg.is_valid(),
+        "FusedTileConfig::words_per_thread must be 1, 2 or 4 (got {})",
+        cfg.words_per_thread
+    );
+    static CACHE: OnceLock<Mutex<FxHashMap<(FusedTileStage, FusedTileConfig), Arc<[u32]>>>> =
+        OnceLock::new();
+    let mutex = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));
+    let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(words) = guard.get(&(stage, cfg)) {
+        return Arc::clone(words);
+    }
+    let words: Arc<[u32]> = Arc::from(emit_fused_tile_spirv(stage, cfg));
+    guard.insert((stage, cfg), Arc::clone(&words));
+    words
 }
 
 #[cfg(test)]
@@ -1606,8 +1479,9 @@ mod tests {
                 let cfg = FusedTileConfig::new(words_per_thread, compute_hash_index);
                 for stage in FusedTileStage::ALL {
                     let words = emit_fused_tile_spirv(stage, cfg);
-                    assert_eq!(words[0], 0x0723_0203);
-                    assert_eq!(words[1], 0x0001_0600);
+                    assert_eq!(words.as_slice(), &*cached_fused_tile_spirv(stage, cfg));
+                    assert_eq!(words[0], SPV_MAGIC);
+                    assert_eq!(words[1], SPV_VERSION_1_6);
                     if have_spirv_val {
                         validate_spirv_vulkan14(&words).unwrap_or_else(|e| {
                             panic!("{stage:?} {cfg:?} failed spirv-val: {e}")

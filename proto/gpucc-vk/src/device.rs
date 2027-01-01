@@ -1,13 +1,112 @@
 //! Vulkan 1.4 Physical Device Enumeration & Feature Matrix Probe (`gpucc-vk probe`).
 //!
 //! Enforces `VK_API_VERSION_1_4` as the strict minimum for both the Vulkan loader/instance and
-//! physical devices (`PhysicalStorageBuffer64` + `synchronization2` + `maintenance4` + `maintenance5`).
+//! physical devices (`PhysicalStorageBuffer64` + `synchronization2` + `maintenance4` + `maintenance5`),
+//! backed by `ash`'s runtime `dlopen` loader (`ash::Entry::load`).
 
-use crate::ffi::*;
-use crate::spirv_emit::{FusedPushConstantsBda, PushConstantsBda};
-use std::ffi::CStr;
-use std::ptr;
+use crate::spirv_emit::PushConstantsBda;
+use crate::spirv_fused_tile::FusedTilePushConstants;
+use ash::vk;
+use std::ffi::c_void;
 use std::sync::Arc;
+
+/// Strict Vulkan 1.4 minimum API version required by `gpucc-vk`.
+pub const VK_API_VERSION_1_4: u32 = vk::make_api_version(0, 1, 4, 0);
+
+/// Minimum `maxPushConstantsSize` required across general monoid scans (`32 B`) and
+/// register-coarsened tile-summary fused frontend waves (`120 B`).
+pub const MIN_REQUIRED_PUSH_CONSTANTS_BYTES: u32 = {
+    let a = std::mem::size_of::<PushConstantsBda>();
+    let b = std::mem::size_of::<FusedTilePushConstants>();
+    (if a > b { a } else { b }) as u32
+};
+
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES = 55` (`vulkan_core.h` 1.4.363.0).
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: vk::StructureType =
+    vk::StructureType::from_raw(55);
+
+/// `VkPhysicalDeviceVulkan14Features` (`vulkan_core.h` 1.4.363.0).
+///
+/// `ash 0.38` was generated from `vk.xml 1.3.281`; defining the core Vulkan 1.4 feature struct
+/// directly lets `VK_API_VERSION_1_4` devices query and enable `maintenance5` without any KHR
+/// extension string and with zero `VK_LAYER_KHRONOS_validation` warnings.
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+pub struct PhysicalDeviceVulkan14Features {
+    pub s_type: vk::StructureType,
+    pub p_next: *mut c_void,
+    pub global_priority_query: vk::Bool32,
+    pub shader_subgroup_rotate: vk::Bool32,
+    pub shader_subgroup_rotate_clustered: vk::Bool32,
+    pub shader_float_controls2: vk::Bool32,
+    pub shader_expect_assume: vk::Bool32,
+    pub rectangular_lines: vk::Bool32,
+    pub bresenham_lines: vk::Bool32,
+    pub smooth_lines: vk::Bool32,
+    pub stippled_rectangular_lines: vk::Bool32,
+    pub stippled_bresenham_lines: vk::Bool32,
+    pub stippled_smooth_lines: vk::Bool32,
+    pub vertex_attribute_instance_rate_divisor: vk::Bool32,
+    pub vertex_attribute_instance_rate_zero_divisor: vk::Bool32,
+    pub index_type_uint8: vk::Bool32,
+    pub dynamic_rendering_local_read: vk::Bool32,
+    pub maintenance5: vk::Bool32,
+    pub maintenance6: vk::Bool32,
+    pub pipeline_protected_access: vk::Bool32,
+    pub pipeline_robustness: vk::Bool32,
+    pub host_image_copy: vk::Bool32,
+    pub push_descriptor: vk::Bool32,
+}
+
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<PhysicalDeviceVulkan14Features>() == 104);
+    assert!(align_of::<PhysicalDeviceVulkan14Features>() == 8);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, s_type) == 0);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, p_next) == 8);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, global_priority_query) == 16);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_subgroup_rotate) == 20);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_subgroup_rotate_clustered) == 24);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_float_controls2) == 28);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_expect_assume) == 32);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, rectangular_lines) == 36);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, bresenham_lines) == 40);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, smooth_lines) == 44);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, stippled_rectangular_lines) == 48);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, stippled_bresenham_lines) == 52);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, stippled_smooth_lines) == 56);
+    assert!(
+        offset_of!(
+            PhysicalDeviceVulkan14Features,
+            vertex_attribute_instance_rate_divisor
+        ) == 60
+    );
+    assert!(
+        offset_of!(
+            PhysicalDeviceVulkan14Features,
+            vertex_attribute_instance_rate_zero_divisor
+        ) == 64
+    );
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, index_type_uint8) == 68);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, dynamic_rendering_local_read) == 72);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, maintenance5) == 76);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, maintenance6) == 80);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, pipeline_protected_access) == 84);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, pipeline_robustness) == 88);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, host_image_copy) == 92);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, push_descriptor) == 96);
+};
+
+impl Default for PhysicalDeviceVulkan14Features {
+    fn default() -> Self {
+        let mut s: Self = unsafe { std::mem::zeroed() };
+        s.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
+        s
+    }
+}
+
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for PhysicalDeviceVulkan14Features {}
+unsafe impl vk::ExtendsDeviceCreateInfo for PhysicalDeviceVulkan14Features {}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
@@ -19,13 +118,13 @@ pub enum DeviceKind {
 }
 
 impl DeviceKind {
-    pub fn from_vk(raw: u32) -> Self {
-        match raw {
-            VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => Self::DiscreteGpu,
-            VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => Self::IntegratedGpu,
-            VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => Self::VirtualGpu,
-            VK_PHYSICAL_DEVICE_TYPE_CPU => Self::Cpu,
-            other => Self::Other(other),
+    pub fn from_vk(ty: vk::PhysicalDeviceType) -> Self {
+        match ty {
+            vk::PhysicalDeviceType::DISCRETE_GPU => Self::DiscreteGpu,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => Self::IntegratedGpu,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => Self::VirtualGpu,
+            vk::PhysicalDeviceType::CPU => Self::Cpu,
+            other => Self::Other(other.as_raw() as u32),
         }
     }
 
@@ -50,7 +149,7 @@ impl DeviceKind {
 #[derive(Clone, Debug)]
 pub struct PhysicalDeviceProbe {
     pub index: usize,
-    pub handle: VkPhysicalDevice,
+    pub handle: vk::PhysicalDevice,
     pub device_name: String,
     pub vendor_id: u32,
     pub device_id: u32,
@@ -96,38 +195,36 @@ impl PhysicalDeviceProbe {
     pub fn api_version_string(&self) -> String {
         format!(
             "{}.{}.{}",
-            vk_api_version_major(self.api_version),
-            vk_api_version_minor(self.api_version),
-            vk_api_version_patch(self.api_version)
+            vk::api_version_major(self.api_version),
+            vk::api_version_minor(self.api_version),
+            vk::api_version_patch(self.api_version)
         )
     }
 
     pub fn subgroup_ops_list(&self) -> Vec<&'static str> {
         let ops = self.subgroup_supported_operations;
         let table = [
-            (VK_SUBGROUP_FEATURE_BASIC_BIT, "BASIC"),
-            (VK_SUBGROUP_FEATURE_VOTE_BIT, "VOTE"),
-            (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT, "ARITHMETIC"),
-            (VK_SUBGROUP_FEATURE_BALLOT_BIT, "BALLOT"),
-            (VK_SUBGROUP_FEATURE_SHUFFLE_BIT, "SHUFFLE"),
-            (VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT, "SHUFFLE_REL"),
-            (VK_SUBGROUP_FEATURE_CLUSTERED_BIT, "CLUSTERED"),
-            (VK_SUBGROUP_FEATURE_QUAD_BIT, "QUAD"),
-            (VK_SUBGROUP_FEATURE_PARTITIONED_BIT_NV, "PARTITIONED_NV"),
-            (VK_SUBGROUP_FEATURE_ROTATE_BIT, "ROTATE"),
-            (VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT, "ROTATE_CLUSTERED"),
+            (vk::SubgroupFeatureFlags::BASIC.as_raw(), "BASIC"),
+            (vk::SubgroupFeatureFlags::VOTE.as_raw(), "VOTE"),
+            (vk::SubgroupFeatureFlags::ARITHMETIC.as_raw(), "ARITHMETIC"),
+            (vk::SubgroupFeatureFlags::BALLOT.as_raw(), "BALLOT"),
+            (vk::SubgroupFeatureFlags::SHUFFLE.as_raw(), "SHUFFLE"),
+            (vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE.as_raw(), "SHUFFLE_REL"),
+            (vk::SubgroupFeatureFlags::CLUSTERED.as_raw(), "CLUSTERED"),
+            (vk::SubgroupFeatureFlags::QUAD.as_raw(), "QUAD"),
+            (0x0000_0100, "PARTITIONED_NV"),
+            (0x0000_0200, "ROTATE"),
+            (0x0000_0400, "ROTATE_CLUSTERED"),
         ];
         table
             .iter()
-            .filter_map(|&(bit, name)| if (ops & bit) != 0 { Some(name) } else { None })
+            .filter_map(|&(bit, name)| ((ops & bit) != 0).then_some(name))
             .collect()
     }
 
     /// SPIR-V 1.6 `PhysicalStorageBuffer64` + `PushConstant` + `maintenance5` + `synchronization2`
-    /// compute requires Vulkan 1.4+.
+    /// compute requires Vulkan 1.4+ and at least [`MIN_REQUIRED_PUSH_CONSTANTS_BYTES`] (`120 B`).
     pub fn supports_gpucc_bda_compute(&self) -> bool {
-        let min_pc = std::mem::size_of::<PushConstantsBda>()
-            .max(std::mem::size_of::<FusedPushConstantsBda>()) as u32;
         self.api_version >= VK_API_VERSION_1_4
             && self.compute_queue_family.is_some()
             && self.shader_int64
@@ -135,7 +232,7 @@ impl PhysicalDeviceProbe {
             && self.synchronization2
             && self.maintenance4
             && self.maintenance5
-            && self.max_push_constants_size >= min_pc
+            && self.max_push_constants_size >= MIN_REQUIRED_PUSH_CONSTANTS_BYTES
     }
 
     /// True when the device exposes a cache-coherent unified memory heap
@@ -147,227 +244,221 @@ impl PhysicalDeviceProbe {
     }
 }
 
-/// Reference-counted Vulkan 1.4 instance & loader handle.
-/// Drop order invariant: `instance` is destroyed in `Drop` BEFORE `loader` drops (`dlclose`).
+fn load_vulkan_entry() -> Result<(ash::Entry, String), String> {
+    if let Some(env_lib) = std::env::var_os("VULKAN_LIB") {
+        let is_blank = env_lib
+            .to_str()
+            .is_some_and(|s| s.trim().is_empty())
+            || env_lib.is_empty();
+        if !is_blank {
+            return match env_lib.to_str() {
+                Some(utf8) => {
+                    let trimmed = utf8.trim();
+                    match unsafe { ash::Entry::load_from(trimmed) } {
+                        Ok(entry) => Ok((entry, trimmed.to_string())),
+                        Err(e) => Err(format!("Failed to load VULKAN_LIB `{trimmed}`: {e}")),
+                    }
+                }
+                None => match unsafe { ash::Entry::load_from(&env_lib) } {
+                    Ok(entry) => Ok((entry, env_lib.to_string_lossy().into_owned())),
+                    Err(e) => Err(format!(
+                        "Failed to load VULKAN_LIB `{}`: {e}",
+                        env_lib.to_string_lossy()
+                    )),
+                },
+            };
+        }
+    }
+
+    let mut errors = Vec::new();
+    match unsafe { ash::Entry::load() } {
+        Ok(entry) => return Ok((entry, "libvulkan.so.1".to_string())),
+        Err(e) => errors.push(format!("libvulkan.so.1: {e}")),
+    }
+
+    // Fallback paths when linked against a Nix store glibc whose `dlopen("libvulkan.so.1")`
+    // ignores `/etc/ld.so.cache` under an empty `LD_LIBRARY_PATH`.
+    for cand in [
+        "/run/opengl-driver/lib/libvulkan.so.1",
+        "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+    ] {
+        match unsafe { ash::Entry::load_from(cand) } {
+            Ok(entry) => return Ok((entry, cand.to_string())),
+            Err(e) => errors.push(format!("{cand}: {e}")),
+        }
+    }
+    Err(format!(
+        "Failed to load libvulkan.so.1:\n  {}",
+        errors.join("\n  ")
+    ))
+}
+
+/// Reference-counted Vulkan 1.4 instance & `ash::Entry` handle.
+///
+/// Drop order invariant: `instance.destroy_instance(None)` executes in `Drop` BEFORE `entry`
+/// drops (closing `libvulkan.so.1`).
 pub struct VulkanInstance {
     pub instance_api_version: u32,
-    pub instance: VkInstance,
-    pub fns: InstanceFns,
-    pub loader: VulkanLoader,
+    pub loaded_path: String,
+    pub instance: ash::Instance,
+    pub entry: ash::Entry,
 }
 
 impl VulkanInstance {
     pub fn new() -> Result<Arc<Self>, String> {
-        let loader = VulkanLoader::load()?;
-        let enum_ver = loader
-            .enumerate_instance_version
-            .ok_or_else(|| "Vulkan loader missing vkEnumerateInstanceVersion (Vulkan 1.4 required)".to_string())?;
-        let mut instance_api = 0u32;
-        let rc = unsafe { enum_ver(&mut instance_api) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkEnumerateInstanceVersion failed with VkResult = {rc}"));
-        }
+        let (entry, loaded_path) = load_vulkan_entry()?;
+        let instance_api = unsafe { entry.try_enumerate_instance_version() }
+            .map_err(|e| format!("vkEnumerateInstanceVersion failed: {e}"))?
+            .ok_or_else(|| {
+                "Vulkan loader missing vkEnumerateInstanceVersion (Vulkan 1.4 required)"
+                    .to_string()
+            })?;
         if instance_api < VK_API_VERSION_1_4 {
             return Err(format!(
                 "Vulkan loader supports Instance API {}.{}.{}, but gpucc-vk requires Vulkan >= 1.4",
-                vk_api_version_major(instance_api),
-                vk_api_version_minor(instance_api),
-                vk_api_version_patch(instance_api),
+                vk::api_version_major(instance_api),
+                vk::api_version_minor(instance_api),
+                vk::api_version_patch(instance_api),
             ));
         }
 
-        let app_info = VkApplicationInfo {
-            sType: VK_STRUCTURE_TYPE_APPLICATION_INFO,
-            pNext: ptr::null(),
-            pApplicationName: c"gpucc-vk".as_ptr(),
-            applicationVersion: vk_make_api_version(0, 0, 1, 0),
-            pEngineName: c"gpucc-v2-hal".as_ptr(),
-            engineVersion: vk_make_api_version(0, 0, 1, 0),
-            apiVersion: VK_API_VERSION_1_4,
-        };
-        let create_info = VkInstanceCreateInfo {
-            sType: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
-            pNext: ptr::null(),
-            flags: 0,
-            pApplicationInfo: &app_info,
-            enabledLayerCount: 0,
-            ppEnabledLayerNames: ptr::null(),
-            enabledExtensionCount: 0,
-            ppEnabledExtensionNames: ptr::null(),
-        };
+        let app_info = vk::ApplicationInfo::default()
+            .application_name(c"gpucc-vk")
+            .application_version(vk::make_api_version(0, 0, 1, 0))
+            .engine_name(c"gpucc-v2-hal")
+            .engine_version(vk::make_api_version(0, 0, 1, 0))
+            .api_version(VK_API_VERSION_1_4);
+        let create_info = vk::InstanceCreateInfo::default().application_info(&app_info);
 
-        let mut instance: VkInstance = VK_NULL_HANDLE;
-        let rc = unsafe { (loader.create_instance)(&create_info, ptr::null(), &mut instance) };
-        if rc != VK_SUCCESS || instance == VK_NULL_HANDLE {
-            return Err(format!("vkCreateInstance failed with VkResult = {rc}"));
-        }
-
-        let fns = match unsafe { InstanceFns::load(&loader, instance) } {
-            Ok(f) => f,
-            Err(e) => {
-                if let Ok(destroy) = unsafe {
-                    loader.load_instance_fn::<PFN_vkDestroyInstance>(instance, c"vkDestroyInstance")
-                } {
-                    unsafe { destroy(instance, ptr::null()) };
-                }
-                return Err(e);
-            }
-        };
+        let instance = unsafe { entry.create_instance(&create_info, None) }
+            .map_err(|e| format!("vkCreateInstance failed: {e}"))?;
 
         Ok(Arc::new(Self {
             instance_api_version: instance_api,
+            loaded_path,
             instance,
-            fns,
-            loader,
+            entry,
         }))
     }
 
     pub fn probe_devices(&self) -> Result<Vec<PhysicalDeviceProbe>, String> {
-        let mut count = 0u32;
-        let rc = unsafe {
-            (self.fns.enumerate_physical_devices)(self.instance, &mut count, ptr::null_mut())
-        };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkEnumeratePhysicalDevices(count) failed: {rc}"));
-        }
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let mut handles = vec![VK_NULL_HANDLE; count as usize];
-        let rc = unsafe {
-            (self.fns.enumerate_physical_devices)(self.instance, &mut count, handles.as_mut_ptr())
-        };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkEnumeratePhysicalDevices(list) failed: {rc}"));
-        }
-        handles.truncate(count as usize);
-
+        let handles = unsafe { self.instance.enumerate_physical_devices() }
+            .map_err(|e| format!("vkEnumeratePhysicalDevices failed: {e}"))?;
         Ok(handles
-            .iter()
+            .into_iter()
             .enumerate()
-            .map(|(index, &pdev)| self.probe_single_device(index, pdev))
+            .map(|(index, pdev)| self.probe_single_device(index, pdev))
             .collect())
     }
 
-    fn probe_single_device(&self, index: usize, pdev: VkPhysicalDevice) -> PhysicalDeviceProbe {
+    fn probe_single_device(&self, index: usize, pdev: vk::PhysicalDevice) -> PhysicalDeviceProbe {
         unsafe {
-            let mut subgroup_props: VkPhysicalDeviceSubgroupProperties = std::mem::zeroed();
-            subgroup_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+            let mut subgroup_props = vk::PhysicalDeviceSubgroupProperties::default();
+            let mut props2 =
+                vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup_props);
+            self.instance
+                .get_physical_device_properties2(pdev, &mut props2);
 
-            let mut props2: VkPhysicalDeviceProperties2 = std::mem::zeroed();
-            props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-            props2.pNext = (&mut subgroup_props as *mut VkPhysicalDeviceSubgroupProperties).cast();
-            (self.fns.get_physical_device_properties2)(pdev, &mut props2);
+            let mut vk14_feats = PhysicalDeviceVulkan14Features::default();
+            let mut vk13_feats = vk::PhysicalDeviceVulkan13Features::default();
+            let mut vk12_feats = vk::PhysicalDeviceVulkan12Features::default();
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut vk14_feats)
+                .push_next(&mut vk13_feats)
+                .push_next(&mut vk12_feats);
+            self.instance
+                .get_physical_device_features2(pdev, &mut feats2);
 
-            let mut vk14_feats = VkPhysicalDeviceVulkan14Features::default();
-            let mut vk13_feats = VkPhysicalDeviceVulkan13Features {
-                pNext: (&mut vk14_feats as *mut VkPhysicalDeviceVulkan14Features).cast(),
-                ..VkPhysicalDeviceVulkan13Features::default()
-            };
-            let mut vk12_feats = VkPhysicalDeviceVulkan12Features {
-                pNext: (&mut vk13_feats as *mut VkPhysicalDeviceVulkan13Features).cast(),
-                ..VkPhysicalDeviceVulkan12Features::default()
-            };
-            let mut feats2: VkPhysicalDeviceFeatures2 = std::mem::zeroed();
-            feats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-            feats2.pNext = (&mut vk12_feats as *mut VkPhysicalDeviceVulkan12Features).cast();
-            (self.fns.get_physical_device_features2)(pdev, &mut feats2);
-
-            let mut qf_count = 0u32;
-            (self.fns.get_physical_device_queue_family_properties)(
-                pdev,
-                &mut qf_count,
-                ptr::null_mut(),
-            );
-            let mut qfs = vec![std::mem::zeroed::<VkQueueFamilyProperties>(); qf_count as usize];
-            if qf_count > 0 {
-                (self.fns.get_physical_device_queue_family_properties)(
-                    pdev,
-                    &mut qf_count,
-                    qfs.as_mut_ptr(),
-                );
-            }
+            let qfs = self
+                .instance
+                .get_physical_device_queue_family_properties(pdev);
             let compute_queue_family = qfs
                 .iter()
                 .enumerate()
-                .find(|(_, q)| q.queueCount > 0 && (q.queueFlags & VK_QUEUE_COMPUTE_BIT) != 0)
+                .find(|(_, q)| {
+                    q.queue_count > 0 && q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                })
                 .map(|(i, _)| i as u32);
 
-            let mut mem_props: VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
-            (self.fns.get_physical_device_memory_properties)(pdev, &mut mem_props);
+            let mem_props = self.instance.get_physical_device_memory_properties(pdev);
 
             let mut total_device_local_bytes = 0u64;
-            for h in 0..(mem_props.memoryHeapCount as usize) {
-                if (mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 {
+            for h in 0..(mem_props.memory_heap_count as usize) {
+                if mem_props.memory_heaps[h]
+                    .flags
+                    .contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+                {
                     total_device_local_bytes =
-                        total_device_local_bytes.saturating_add(mem_props.memoryHeaps[h].size);
+                        total_device_local_bytes.saturating_add(mem_props.memory_heaps[h].size);
                 }
             }
 
-            let unified_mask = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
-                | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            let cached_unified_mask = unified_mask | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            let unified_mask = vk::MemoryPropertyFlags::DEVICE_LOCAL
+                | vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT;
+            let cached_unified_mask = unified_mask | vk::MemoryPropertyFlags::HOST_CACHED;
             let mut has_unified = false;
             let mut has_cached_unified = false;
             let mut max_unified_heap_bytes = 0u64;
             let mut max_cached_unified_heap_bytes = 0u64;
-            for t in 0..(mem_props.memoryTypeCount as usize) {
-                let mt = mem_props.memoryTypes[t];
-                let heap_idx = mt.heapIndex as usize;
-                let heap_size = if heap_idx < (mem_props.memoryHeapCount as usize) {
-                    mem_props.memoryHeaps[heap_idx].size
+            for t in 0..(mem_props.memory_type_count as usize) {
+                let mt = mem_props.memory_types[t];
+                let heap_idx = mt.heap_index as usize;
+                let heap_size = if heap_idx < (mem_props.memory_heap_count as usize) {
+                    mem_props.memory_heaps[heap_idx].size
                 } else {
                     0
                 };
-                if (mt.propertyFlags & unified_mask) == unified_mask {
+                if mt.property_flags.contains(unified_mask) {
                     has_unified = true;
                     max_unified_heap_bytes = max_unified_heap_bytes.max(heap_size);
                 }
-                if (mt.propertyFlags & cached_unified_mask) == cached_unified_mask {
+                if mt.property_flags.contains(cached_unified_mask) {
                     has_cached_unified = true;
                     max_cached_unified_heap_bytes = max_cached_unified_heap_bytes.max(heap_size);
                 }
             }
 
             let p = &props2.properties;
-            let device_name = CStr::from_ptr(p.deviceName.as_ptr())
-                .to_string_lossy()
-                .into_owned();
+            let device_name = p
+                .device_name_as_c_str()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
 
             PhysicalDeviceProbe {
                 index,
                 handle: pdev,
                 device_name,
-                vendor_id: p.vendorID,
-                device_id: p.deviceID,
-                api_version: p.apiVersion,
-                driver_version: p.driverVersion,
-                device_kind: DeviceKind::from_vk(p.deviceType),
-                max_push_constants_size: p.limits.maxPushConstantsSize,
-                max_compute_shared_memory_size: p.limits.maxComputeSharedMemorySize,
-                max_compute_work_group_size: p.limits.maxComputeWorkGroupSize,
-                max_compute_work_group_invocations: p.limits.maxComputeWorkGroupInvocations,
-                max_compute_work_group_count: p.limits.maxComputeWorkGroupCount,
-                subgroup_size: subgroup_props.subgroupSize,
-                subgroup_supported_stages: subgroup_props.supportedStages,
-                subgroup_supported_operations: subgroup_props.supportedOperations,
-                shader_int64: feats2.features.shaderInt64 == VK_TRUE,
-                shader_int16: feats2.features.shaderInt16 == VK_TRUE,
-                shader_int8: vk12_feats.shaderInt8 == VK_TRUE,
-                buffer_device_address: vk12_feats.bufferDeviceAddress == VK_TRUE,
-                vulkan_memory_model: vk12_feats.vulkanMemoryModel == VK_TRUE,
-                vulkan_memory_model_device_scope: vk12_feats.vulkanMemoryModelDeviceScope
-                    == VK_TRUE,
-                shader_buffer_int64_atomics: vk12_feats.shaderBufferInt64Atomics == VK_TRUE,
-                shader_shared_int64_atomics: vk12_feats.shaderSharedInt64Atomics == VK_TRUE,
-                storage_push_constant8: vk12_feats.storagePushConstant8 == VK_TRUE,
-                storage_buffer_8bit_access: vk12_feats.storageBuffer8BitAccess == VK_TRUE,
-                scalar_block_layout: vk12_feats.scalarBlockLayout == VK_TRUE,
-                timeline_semaphore: vk12_feats.timelineSemaphore == VK_TRUE,
-                synchronization2: vk13_feats.synchronization2 == VK_TRUE,
-                maintenance4: vk13_feats.maintenance4 == VK_TRUE,
-                maintenance5: vk14_feats.maintenance5 == VK_TRUE,
+                vendor_id: p.vendor_id,
+                device_id: p.device_id,
+                api_version: p.api_version,
+                driver_version: p.driver_version,
+                device_kind: DeviceKind::from_vk(p.device_type),
+                max_push_constants_size: p.limits.max_push_constants_size,
+                max_compute_shared_memory_size: p.limits.max_compute_shared_memory_size,
+                max_compute_work_group_size: p.limits.max_compute_work_group_size,
+                max_compute_work_group_invocations: p.limits.max_compute_work_group_invocations,
+                max_compute_work_group_count: p.limits.max_compute_work_group_count,
+                subgroup_size: subgroup_props.subgroup_size,
+                subgroup_supported_stages: subgroup_props.supported_stages.as_raw(),
+                subgroup_supported_operations: subgroup_props.supported_operations.as_raw(),
+                shader_int64: feats2.features.shader_int64 == vk::TRUE,
+                shader_int16: feats2.features.shader_int16 == vk::TRUE,
+                shader_int8: vk12_feats.shader_int8 == vk::TRUE,
+                buffer_device_address: vk12_feats.buffer_device_address == vk::TRUE,
+                vulkan_memory_model: vk12_feats.vulkan_memory_model == vk::TRUE,
+                vulkan_memory_model_device_scope: vk12_feats.vulkan_memory_model_device_scope
+                    == vk::TRUE,
+                shader_buffer_int64_atomics: vk12_feats.shader_buffer_int64_atomics == vk::TRUE,
+                shader_shared_int64_atomics: vk12_feats.shader_shared_int64_atomics == vk::TRUE,
+                storage_push_constant8: vk12_feats.storage_push_constant8 == vk::TRUE,
+                storage_buffer_8bit_access: vk12_feats.storage_buffer8_bit_access == vk::TRUE,
+                scalar_block_layout: vk12_feats.scalar_block_layout == vk::TRUE,
+                timeline_semaphore: vk12_feats.timeline_semaphore == vk::TRUE,
+                synchronization2: vk13_feats.synchronization2 == vk::TRUE,
+                maintenance4: vk13_feats.maintenance4 == vk::TRUE,
+                maintenance5: vk14_feats.maintenance5 == vk::TRUE,
                 compute_queue_family,
                 has_unified_device_local_host_visible: has_unified,
                 has_coherent_cached_unified_memory: has_cached_unified,
@@ -381,10 +472,8 @@ impl VulkanInstance {
 
 impl Drop for VulkanInstance {
     fn drop(&mut self) {
-        if self.instance != VK_NULL_HANDLE {
-            unsafe {
-                (self.fns.destroy_instance)(self.instance, ptr::null());
-            }
+        unsafe {
+            self.instance.destroy_instance(None);
         }
     }
 }
@@ -394,10 +483,10 @@ pub fn format_probe_report(inst: &VulkanInstance, devices: &[PhysicalDeviceProbe
     let mut out = String::new();
     out.push_str(&format!(
         "Vulkan Loader: {} (Instance API {}.{}.{})\n",
-        inst.loader.loaded_path,
-        vk_api_version_major(inst.instance_api_version),
-        vk_api_version_minor(inst.instance_api_version),
-        vk_api_version_patch(inst.instance_api_version),
+        inst.loaded_path,
+        vk::api_version_major(inst.instance_api_version),
+        vk::api_version_minor(inst.instance_api_version),
+        vk::api_version_patch(inst.instance_api_version),
     ));
     out.push_str(&format!("Detected Physical Devices: {}\n\n", devices.len()));
 

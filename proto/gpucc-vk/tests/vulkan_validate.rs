@@ -15,17 +15,16 @@
 //!      `PolyHashEndo64`) on both Staged and Zero-Copy `UnifiedBuffer<T>` (out-of-place & in-place),
 //!      plus 2D workgroup tiling at `N = 16_780_000` (`> 65,535 * 256`).
 
-use gpucc_vk::device::{DeviceKind, VulkanInstance};
+use gpucc_vk::device::{DeviceKind, VK_API_VERSION_1_4, VulkanInstance};
 use gpucc_vk::engine::{BufferMemoryRole, GpuMonoid, VulkanComputeEngine, compute_dispatch_grid_2d};
-use gpucc_vk::ffi::{VK_API_VERSION_1_4, vk_make_api_version};
 use gpucc_vk::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, align_up_u64,
     cpu_exclusive_scan, cpu_inclusive_scan, cpu_lex_cpp20_source_states, invert_odd_u64, lex_state,
 };
 use gpucc_vk::spirv_emit::{
-    FusedFrontendStage, MonoidKind, ScanKernelStage, emit_fused_frontend_spirv,
-    emit_monoid_kernel_spirv, validate_spirv_vulkan14,
+    MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
+use gpucc_vk::vk;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
@@ -39,11 +38,64 @@ fn lock_vk_test() -> MutexGuard<'static, ()> {
     VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn pure_sandbox() -> bool {
+    std::env::var_os("GPUCC_PURE_SANDBOX").is_some()
+}
+
 fn expect_dual_default_icds() -> bool {
     std::path::Path::new("/dev/nvidia0").exists()
-        && std::env::var_os("GPUCC_PURE_SANDBOX").is_none()
+        && !pure_sandbox()
+        && std::env::var_os("VULKAN_LIB").is_none()
         && std::env::var_os("VK_DRIVER_FILES").is_none()
         && std::env::var_os("VK_ICD_FILENAMES").is_none()
+}
+
+fn open_live_instance_and_devices(
+    what: &str,
+) -> Option<(Arc<VulkanInstance>, Vec<gpucc_vk::device::PhysicalDeviceProbe>)> {
+    if pure_sandbox() {
+        eprintln!("[SKIP] {what}: GPUCC_PURE_SANDBOX is set");
+        return None;
+    }
+    let inst = match VulkanInstance::new() {
+        Ok(inst) => inst,
+        Err(e) => {
+            assert!(
+                !expect_dual_default_icds(),
+                "Failed to initialize Vulkan 1.4 loader/instance in {what}: {e}"
+            );
+            eprintln!("[SKIP] {what}: Vulkan 1.4 loader/instance unavailable: {e}");
+            return None;
+        }
+    };
+    let devices = match inst.probe_devices() {
+        Ok(devices) if !devices.is_empty() => devices,
+        Ok(_) => {
+            assert!(
+                !expect_dual_default_icds(),
+                "No Vulkan physical devices enumerated in {what}"
+            );
+            eprintln!("[SKIP] {what}: 0 Vulkan physical devices enumerated");
+            return None;
+        }
+        Err(e) => {
+            assert!(
+                !expect_dual_default_icds(),
+                "probe_devices failed in {what}: {e}"
+            );
+            eprintln!("[SKIP] {what}: probe_devices failed: {e}");
+            return None;
+        }
+    };
+    if !devices.iter().any(|d| d.supports_gpucc_bda_compute()) {
+        assert!(
+            !expect_dual_default_icds(),
+            "Expected >= 1 Vulkan 1.4 BDA compute device in {what}"
+        );
+        eprintln!("[SKIP] {what}: no Vulkan 1.4 BDA compute device among enumerated ICDs");
+        return None;
+    }
+    Some((inst, devices))
 }
 
 #[test]
@@ -77,23 +129,8 @@ fn spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels() {
             validated_count += 1;
         }
     }
-    for stage in FusedFrontendStage::ALL {
-        let words = emit_fused_frontend_spirv(stage);
-        assert_eq!(words[0], 0x0723_0203, "Invalid SPIR-V magic");
-        assert_eq!(words[1], 0x0001_0600, "Expected SPIR-V 1.6 header version");
-        if !have_spirv_val {
-            continue;
-        }
-        let res_14 = validate_spirv_vulkan14(&words);
-        assert!(
-            res_14.is_ok(),
-            "spirv-val --target-env vulkan1.4 failed for FusedFrontendStage::{stage:?}: {:?}",
-            res_14.err()
-        );
-        validated_count += 1;
-    }
     if have_spirv_val {
-        assert_eq!(validated_count, 15);
+        assert_eq!(validated_count, 12);
     }
 }
 
@@ -238,16 +275,19 @@ fn algebraic_monoids_associativity_dyck_nesting_and_o1_poly_substring_hashes() {
 #[test]
 fn strict_vulkan14_rejection_drop_order_and_8_thread_concurrency() {
     let _vk_guard = lock_vk_test();
-    let synthetic_vk13 = vk_make_api_version(0, 1, 3, 290);
+    let synthetic_vk13 = vk::make_api_version(0, 1, 3, 290);
 
     // Exploit 5.1: Drop `Arc<VulkanInstance>` BEFORE `VulkanComputeEngine`!
+    let Some((inst, mut devices)) =
+        open_live_instance_and_devices("strict_vulkan14_rejection_drop_order_and_8_thread_concurrency")
+    else {
+        return;
+    };
     let engine = {
-        let inst = VulkanInstance::new().expect("VulkanInstance::new");
         assert!(
             inst.instance_api_version >= VK_API_VERSION_1_4,
             "Expected Vulkan 1.4+ loader instance API"
         );
-        let mut devices = inst.probe_devices().expect("probe_devices");
         assert!(!devices.is_empty());
 
         // Strict Vulkan 1.4 minimum check: reject synthetic Vulkan 1.3 probe!
@@ -413,8 +453,11 @@ fn strict_vulkan14_rejection_drop_order_and_8_thread_concurrency() {
 #[test]
 fn redteam_lexical_polarity_breaks_4a_to_4d_on_gb10_and_lavapipe() {
     let _vk_guard = lock_vk_test();
-    let inst = VulkanInstance::new().expect("VulkanInstance");
-    let devices = inst.probe_devices().expect("probe_devices");
+    let Some((inst, devices)) =
+        open_live_instance_and_devices("redteam_lexical_polarity_breaks_4a_to_4d_on_gb10_and_lavapipe")
+    else {
+        return;
+    };
     let engines: Vec<VulkanComputeEngine> = devices
         .iter()
         .filter(|d| d.supports_gpucc_bda_compute())
@@ -507,9 +550,11 @@ fn all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe() {
         (65_535, 2)
     );
 
-    let inst = VulkanInstance::new().expect("Failed to initialize Vulkan 1.4 loader/instance");
-    let devices = inst.probe_devices().expect("probe_devices");
-    assert!(!devices.is_empty());
+    let Some((inst, devices)) = open_live_instance_and_devices(
+        "all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe",
+    ) else {
+        return;
+    };
 
     if expect_dual_default_icds() {
         let has_gpu = devices.iter().any(|d| {
@@ -686,4 +731,76 @@ fn all_four_monoids_staged_zero_copy_and_2d_tiling_on_gb10_and_lavapipe() {
             eng.probe.device_name
         );
     }
+}
+
+const VK_VALIDATE_CHILD_ENV: &str = "GPUCC_VK_VALIDATE_SYNC_CHILD";
+
+#[test]
+fn khronos_sync_validation_clean_across_drop_order_concurrency_and_polarity_breaks() {
+    let _vk_guard = lock_vk_test();
+    if std::env::var_os(VK_VALIDATE_CHILD_ENV).is_some() {
+        return;
+    }
+    if pure_sandbox() {
+        eprintln!("[SKIP] vulkan_validate Khronos validation child: GPUCC_PURE_SANDBOX is set");
+        return;
+    }
+    if VulkanInstance::new().is_err() {
+        eprintln!("[SKIP] vulkan_validate Khronos validation child: no Vulkan 1.4 loader");
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current_exe");
+    let output = std::process::Command::new(exe)
+        .args([
+            "strict_vulkan14_rejection_drop_order_and_8_thread_concurrency",
+            "redteam_lexical_polarity_breaks_4a_to_4d_on_gb10_and_lavapipe",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(VK_VALIDATE_CHILD_ENV, "1")
+        .env("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation")
+        .env("VK_LAYER_VALIDATE_SYNC", "1")
+        .env("VK_LAYER_REPORT_FLAGS", "info,warn,perf,error")
+        .output()
+        .expect("spawn vulkan_validate Khronos validation child");
+
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if !text.contains("Current Validation Enabled") {
+        assert!(
+            std::env::var_os("VK_LAYER_PATH").is_none(),
+            "VK_LAYER_PATH is set but VK_LAYER_KHRONOS_validation did not load:\n{text}"
+        );
+        eprintln!("[SKIP] VK_LAYER_KHRONOS_validation is not installed (set VK_LAYER_PATH)");
+        return;
+    }
+    assert!(
+        text.contains("- Synchronization"),
+        "synchronization validation was not enabled:\n{text}"
+    );
+    let findings: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            line.contains("Validation Error")
+                || line.contains("Validation Warning")
+                || line.contains("Validation Performance Warning")
+                || line.contains("VUID-")
+                || line.contains("SYNC-HAZARD")
+        })
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "Khronos validation layer reported {} finding(s):\n{}\n--- full child output ---\n{text}",
+        findings.len(),
+        findings.join("\n")
+    );
+    assert!(
+        output.status.success() && text.contains("test result: ok. 2 passed"),
+        "vulkan_validate Khronos validation child failed:\n{text}"
+    );
 }
