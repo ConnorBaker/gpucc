@@ -1127,15 +1127,19 @@ fn test_cli_whole_archive_push_pop_state_and_start_end_group() {
             "--whole-archive",
             "-leager",
             "--no-whole-archive",
+            "-(",
             libping_a.to_str().unwrap(),
             libpong_a.to_str().unwrap(),
+            "-)",
         ],
         vec![
             "--whole-archive",
             script_path.to_str().unwrap(),
             "--no-whole-archive",
+            "-(",
             libping_a.to_str().unwrap(),
             libpong_a.to_str().unwrap(),
+            "-)",
         ],
     ]
     .into_iter()

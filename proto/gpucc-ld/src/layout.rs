@@ -1072,7 +1072,7 @@ fn is_global_sym_preemptible(
     sym_name: &str,
     for_call: bool,
 ) -> bool {
-    if !output_kind.is_dynamic() || is_linker_defined_symbol(sym_name) {
+    if !output_kind.is_dynamic() || is_synthesized_linker_symbol(sym_name, res) {
         return false;
     }
     match *res {
@@ -1405,10 +1405,19 @@ fn plan_tls_relaxations(
     plan
 }
 
+fn is_eh_abs32_reloc(arch: Arch, r_type: u32) -> bool {
+    matches!(
+        (arch, r_type),
+        (Arch::X86_64, R_X86_64_32 | R_X86_64_32S) | (Arch::AArch64, R_AARCH64_ABS32)
+    )
+}
+
 fn eh_reloc_kind_from_elf(arch: Arch, r_type: u32) -> Option<gpucc_ehframe::EhRelocKind> {
     match (arch, r_type) {
-        (Arch::AArch64, R_AARCH64_PREL32)
-        | (Arch::X86_64, R_X86_64_PC32 | R_X86_64_PLT32) => Some(gpucc_ehframe::EhRelocKind::Pc32),
+        (Arch::AArch64, R_AARCH64_PREL32 | R_AARCH64_ABS32)
+        | (Arch::X86_64, R_X86_64_PC32 | R_X86_64_PLT32 | R_X86_64_32 | R_X86_64_32S) => {
+            Some(gpucc_ehframe::EhRelocKind::Pc32)
+        }
         (Arch::AArch64, R_AARCH64_PREL64) | (Arch::X86_64, R_X86_64_PC64) => {
             Some(gpucc_ehframe::EhRelocKind::Pc64)
         }
@@ -1417,6 +1426,142 @@ fn eh_reloc_kind_from_elf(arch: Arch, r_type: u32) -> Option<gpucc_ehframe::EhRe
         }
         _ => None,
     }
+}
+
+/// Upgrade 4-byte absolute `DW_EH_PE_udata4` (`0x03`) / `DW_EH_PE_sdata4` (`0x0b`) CIE pointer
+/// encodings (emitted by `g++ -fno-pie` on x86-64 with `R_X86_64_32` / `R_X86_64_32S`) to
+/// `DW_EH_PE_pcrel | DW_EH_PE_sdata4` (`0x1b`, preserving `DW_EH_PE_indirect`), matching the
+/// `EhRelocKind::Pc32` relocation rewrite with identical 4-byte field widths.
+fn normalize_eh_frame_abs32_section<'a>(
+    arch: Arch,
+    store: &'a ColumnarStore,
+    sid: u32,
+    parsed_opt: Option<&gpucc_ehframe::ParsedEhFrame>,
+) -> std::borrow::Cow<'a, [u8]> {
+    let si = sid as usize;
+    let data = store.secs.data[si].as_slice();
+    let (r_start, r_end) = store.secs.reloc_range[si];
+    let has_abs32 = (r_start..r_end)
+        .any(|rel_id| is_eh_abs32_reloc(arch, store.relocs.r_type[rel_id as usize]));
+    if !has_abs32 {
+        return std::borrow::Cow::Borrowed(data);
+    }
+    let owned_parsed;
+    let parsed = match parsed_opt {
+        Some(p) => p,
+        None => {
+            let Ok(p) = gpucc_ehframe::parse_eh_frame(data, 0, 1) else {
+                return std::borrow::Cow::Borrowed(data);
+            };
+            owned_parsed = p;
+            &owned_parsed
+        }
+    };
+    let abs32_offsets: HashSet<u64> = (r_start..r_end)
+        .filter_map(|rel_id| {
+            let ri = rel_id as usize;
+            is_eh_abs32_reloc(arch, store.relocs.r_type[ri]).then_some(store.relocs.r_offset[ri])
+        })
+        .collect();
+
+    let mut patched = data.to_vec();
+    for (cie_idx, cie) in parsed.cies.iter().enumerate() {
+        if !cie.has_augmentation_data {
+            continue;
+        }
+        let id_off = if read_u32_le(data, cie.offset).ok() == Some(u32::MAX) {
+            cie.offset + 12
+        } else {
+            cie.offset + 4
+        };
+        let mut pos = id_off + 4;
+        let Some(&version) = data.get(pos) else {
+            continue;
+        };
+        pos += 1 + cie.augmentation.len() + 1;
+        if version == 4 {
+            pos += 2;
+        }
+        if cie.augmentation.as_bytes().starts_with(b"eh") {
+            pos += 8;
+        }
+        if gpucc_ehframe::leb128::read_uleb128(data, &mut pos).is_err()
+            || gpucc_ehframe::leb128::read_sleb128(data, &mut pos).is_err()
+        {
+            continue;
+        }
+        if version == 1 {
+            pos += 1;
+        } else if gpucc_ehframe::leb128::read_uleb128(data, &mut pos).is_err() {
+            continue;
+        }
+        let Ok(aug_len) = gpucc_ehframe::leb128::read_uleb128(data, &mut pos) else {
+            continue;
+        };
+        let aug_end = pos.saturating_add(aug_len as usize).min(cie.offset + cie.size);
+
+        for &ch in &cie.augmentation.as_bytes()[1..] {
+            if pos >= aug_end {
+                break;
+            }
+            match ch {
+                b'R' => {
+                    let enc = patched[pos];
+                    if (enc & 0x70) == 0x00
+                        && matches!(enc & 0x0f, 0x03 | 0x0b)
+                        && parsed
+                            .fdes
+                            .iter()
+                            .filter(|f| f.cie_index == cie_idx)
+                            .all(|f| abs32_offsets.contains(&(f.pc_begin_offset as u64)))
+                    {
+                        patched[pos] = (enc & 0x80) | 0x1b;
+                    }
+                    pos += 1;
+                }
+                b'L' => {
+                    let enc = patched[pos];
+                    if (enc & 0x70) == 0x00
+                        && matches!(enc & 0x0f, 0x03 | 0x0b)
+                        && parsed
+                            .fdes
+                            .iter()
+                            .filter(|f| f.cie_index == cie_idx)
+                            .all(|f| {
+                                f.lsda_offset.is_none_or(|lo| {
+                                    abs32_offsets.contains(&(lo as u64))
+                                        || data.get(lo..lo + 4) == Some(&[0, 0, 0, 0])
+                                })
+                            })
+                    {
+                        patched[pos] = (enc & 0x80) | 0x1b;
+                    }
+                    pos += 1;
+                }
+                b'P' => {
+                    let enc = patched[pos];
+                    let Ok(Some(ptr_sz)) = gpucc_ehframe::leb128::encoded_pointer_size(enc) else {
+                        break;
+                    };
+                    let field = pos + 1;
+                    if field + ptr_sz > aug_end {
+                        break;
+                    }
+                    if (enc & 0x70) == 0x00
+                        && matches!(enc & 0x0f, 0x03 | 0x0b)
+                        && (abs32_offsets.contains(&(field as u64))
+                            || data.get(field..field + 4) == Some(&[0, 0, 0, 0]))
+                    {
+                        patched[pos] = (enc & 0x80) | 0x1b;
+                    }
+                    pos = field + ptr_sz;
+                }
+                b'S' | b'B' | b'G' => {}
+                _ => break,
+            }
+        }
+    }
+    std::borrow::Cow::Owned(patched)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1545,7 +1690,6 @@ fn try_plan_coalesced_eh_frame(
         .filter(|&sid| {
             let si = sid as usize;
             gc.live_secs[si]
-                && !store.secs.data[si].is_empty()
                 && is_unwind_metadata_section(&store.secs.name[si], store.secs.sh_type[si])
         })
         .collect();
@@ -1566,6 +1710,8 @@ fn try_plan_coalesced_eh_frame(
     let mut next_synth_addr: u64 = 0x0010_0000;
     let mut per_sec_relocs: Vec<Vec<gpucc_ehframe::EhInputReloc>> =
         Vec::with_capacity(eh_sec_ids.len());
+    let mut per_sec_bytes: Vec<std::borrow::Cow<'_, [u8]>> =
+        Vec::with_capacity(eh_sec_ids.len());
     let mut kept_ranges_by_sec: HashMap<u32, Vec<Range<u64>>> = HashMap::new();
 
     for &sid in &eh_sec_ids {
@@ -1580,7 +1726,15 @@ fn try_plan_coalesced_eh_frame(
         if parsed.terminator.is_some() {
             any_input_terminator = true;
         }
-        eh_sec_info.push((sid, parsed.fdes.is_empty()));
+        let is_term_only =
+            parsed.fdes.is_empty() && parsed.cies.is_empty() && parsed.terminator.is_some();
+        eh_sec_info.push((sid, is_term_only));
+        per_sec_bytes.push(normalize_eh_frame_abs32_section(
+            arch,
+            store,
+            sid,
+            Some(&parsed),
+        ));
 
         let (r_start, r_end) = store.secs.reloc_range[si];
         let mut rels = Vec::with_capacity((r_end - r_start) as usize);
@@ -1651,11 +1805,11 @@ fn try_plan_coalesced_eh_frame(
         per_sec_relocs.push(rels);
     }
 
-    let eh_inputs: Vec<gpucc_ehframe::EhFrameInput<'_>> = eh_sec_ids
+    let eh_inputs: Vec<gpucc_ehframe::EhFrameInput<'_>> = per_sec_bytes
         .iter()
         .zip(per_sec_relocs.iter())
-        .map(|(&sid, rels)| gpucc_ehframe::EhFrameInput {
-            data: &store.secs.data[sid as usize],
+        .map(|(data, rels)| gpucc_ehframe::EhFrameInput {
+            data: data.as_ref(),
             relocs: rels,
         })
         .collect();
@@ -1829,11 +1983,15 @@ fn link_final_eh_frame_sections(
         per_sec_relocs.push(rels);
     }
 
-    let eh_inputs: Vec<gpucc_ehframe::EhFrameInput<'_>> = eh_sec_info
+    let per_sec_bytes: Vec<std::borrow::Cow<'_, [u8]>> = eh_sec_info
+        .iter()
+        .map(|&(sid, _)| normalize_eh_frame_abs32_section(arch, store, sid, None))
+        .collect();
+    let eh_inputs: Vec<gpucc_ehframe::EhFrameInput<'_>> = per_sec_bytes
         .iter()
         .zip(per_sec_relocs.iter())
-        .map(|(&(sid, _), rels)| gpucc_ehframe::EhFrameInput {
-            data: &store.secs.data[sid as usize],
+        .map(|(data, rels)| gpucc_ehframe::EhFrameInput {
+            data: data.as_ref(),
             relocs: rels,
         })
         .collect();
@@ -2364,7 +2522,7 @@ pub fn build_layout(
                         demanded_by: Some(ref_obj),
                         ..
                     } => {
-                        if !is_linker_defined_symbol(sname) {
+                        if !is_synthesized_linker_symbol(sname, res) {
                             if opts.report_unresolved_in_objects {
                                 return Err(LinkError::UndefinedSymbol {
                                     symbol: sname.to_string(),
@@ -2382,18 +2540,20 @@ pub fn build_layout(
                         }
                     }
                     SymResolution::SharedDef(sdef) => {
-                        if (sdef.dso_id as usize) < dso_used_live.len() {
-                            dso_used_live[sdef.dso_id as usize] = true;
-                        }
-                        if is_dynamic && !imported_dynsym_seen.contains_key(&(g_idx as u32)) {
-                            imported_dynsym_seen.insert(g_idx as u32, true);
-                            imported_dynsym_gsyms.push(g_idx as u32);
+                        if !is_synthesized_linker_symbol(sname, res) {
+                            if (sdef.dso_id as usize) < dso_used_live.len() {
+                                dso_used_live[sdef.dso_id as usize] = true;
+                            }
+                            if is_dynamic && !imported_dynsym_seen.contains_key(&(g_idx as u32)) {
+                                imported_dynsym_seen.insert(g_idx as u32, true);
+                                imported_dynsym_gsyms.push(g_idx as u32);
+                            }
                         }
                     }
                     SymResolution::WeakUndefined { .. } => {
                         if is_dynamic
                             && !sym_export.binds_locally(g_idx)
-                            && !is_linker_defined_symbol(sname)
+                            && !is_synthesized_linker_symbol(sname, res)
                             && !imported_dynsym_seen.contains_key(&(g_idx as u32))
                         {
                             imported_dynsym_seen.insert(g_idx as u32, true);
@@ -2407,7 +2567,7 @@ pub fn build_layout(
                 // the DSO symbol's type, NEVER treating data (`STT_OBJECT` / `STT_TLS`) as callable.
                 if is_dynamic
                     && let SymResolution::SharedDef(sdef) = *res
-                    && !is_linker_defined_symbol(sname)
+                    && !is_synthesized_linker_symbol(sname, res)
                     && !is_reg_got
                     && !is_tls_got
                     && !reloc_is_any_tls(arch, r_type)
@@ -2684,6 +2844,27 @@ pub fn build_layout(
         }
     }
 
+    // Explicit `-u <sym>` / `EXTERN(<sym>)` resolving to a needed shared library enters `.dynsym`
+    // as an undefined dynamic symbol (matching GNU `ld`), without forcing `--as-needed` DSOs live.
+    if is_dynamic {
+        for ext_sym in &store.extern_syms {
+            if let Some(&g_idx) = global_syms.by_name.get(ext_sym.as_str())
+                && let SymResolution::SharedDef(sdef) = global_syms.entries[g_idx].resolution
+                && !is_synthesized_linker_symbol(ext_sym, &global_syms.entries[g_idx].resolution)
+            {
+                let dso_needed = store
+                    .shared_libs
+                    .get(sdef.dso_id as usize)
+                    .is_some_and(|dso| !dso.as_needed || dso_used_live[sdef.dso_id as usize]);
+                if dso_needed && !imported_dynsym_seen.contains_key(&(g_idx as u32)) {
+                    imported_gsym_has_strong_ref[g_idx] = true;
+                    imported_dynsym_seen.insert(g_idx as u32, true);
+                    imported_dynsym_gsyms.push(g_idx as u32);
+                }
+            }
+        }
+    }
+
     // `--no-allow-shlib-undefined`: a linked shared library must find each of its undefined
     // strong symbols in some input. A library whose own `DT_NEEDED` are not all on the
     // command line is skipped: its missing symbols may live in those dependencies.
@@ -2918,7 +3099,7 @@ pub fn build_layout(
         let mut export_descs: Vec<Result<u32, usize>> = Vec::new();
         let mut export_candidates: Vec<(u32, &str)> = Vec::new();
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
-            if is_linker_defined_symbol(&entry.name) {
+            if is_synthesized_linker_symbol(&entry.name, &entry.resolution) {
                 continue;
             }
             let explicit_dyn_export = export_all
@@ -5352,6 +5533,23 @@ pub fn is_linker_defined_symbol(name: &str) -> bool {
     )
 }
 
+/// `true` when `name` is synthesized by the linker (`_GLOBAL_OFFSET_TABLE_`, `_DYNAMIC`,
+/// `_TLS_MODULE_BASE_`, or a `PROVIDE(...)` boundary symbol that was NOT overridden by an
+/// explicit user/object definition).
+#[inline]
+pub fn is_synthesized_linker_symbol(name: &str, res: &SymResolution) -> bool {
+    is_linker_defined_symbol(name)
+        && (matches!(
+            name,
+            "_GLOBAL_OFFSET_TABLE_" | "_DYNAMIC" | TLS_MODULE_BASE_SYMBOL
+        ) || !matches!(
+            res,
+            SymResolution::StrongDef(_)
+                | SymResolution::WeakDef(_)
+                | SymResolution::CommonDef { .. }
+        ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_linker_defined_symbol(
     name: &str,
@@ -5383,7 +5581,7 @@ fn resolve_linker_defined_symbol(
         "__TMC_END__" | "edata" | "_edata" => Some(rw_file_end_vma),
         "__bss_start" | "__bss_start__" => Some(bss.map(|b| b.0).unwrap_or(rw_file_end_vma)),
         "_end" | "end" | "_bss_end__" | "__bss_end__" | "__end__" => {
-            Some(bss.map(|b| b.1).unwrap_or(end_vma).max(large_data_end))
+            Some(bss.map(|b| b.1).unwrap_or(0).max(end_vma).max(large_data_end))
         }
         "__preinit_array_start" => Some(preinit_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
         "__preinit_array_end" => Some(preinit_arr.map(|b| b.1).unwrap_or(rw_file_end_vma)),

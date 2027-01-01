@@ -158,6 +158,8 @@ fn run() -> Result<(), String> {
     let mut cur_as_needed: Option<bool> = None;
     let mut cur_whole_archive = false;
     let mut group_depth: usize = 0;
+    let mut next_group_id: u32 = 0;
+    let mut cur_group_id: Option<u32> = None;
     let mut state_stack: Vec<(Option<bool>, bool, bool)> = Vec::new();
 
     let mut i = 0usize;
@@ -215,6 +217,10 @@ fn run() -> Result<(), String> {
                 cur_whole_archive = false;
             }
             "--start-group" | "-start-group" | "-(" => {
+                if group_depth == 0 {
+                    cur_group_id = Some(next_group_id);
+                    next_group_id += 1;
+                }
                 group_depth += 1;
             }
             "--end-group" | "-end-group" | "-)" => {
@@ -222,6 +228,9 @@ fn run() -> Result<(), String> {
                     return Err(format!("unmatched '{arg}' without preceding --start-group / -("));
                 }
                 group_depth -= 1;
+                if group_depth == 0 {
+                    cur_group_id = None;
+                }
             }
             "--exclude-libs" | "-exclude-libs" => {
                 i += 1;
@@ -516,6 +525,7 @@ fn run() -> Result<(), String> {
                     path: resolved,
                     as_needed: cur_as_needed,
                     whole_archive: cur_whole_archive,
+                    group_id: cur_group_id,
                 });
             }
             _ if arg.starts_with('-') => {
@@ -526,6 +536,7 @@ fn run() -> Result<(), String> {
                     path: PathBuf::from(arg),
                     as_needed: cur_as_needed,
                     whole_archive: cur_whole_archive,
+                    group_id: cur_group_id,
                 });
             }
         }

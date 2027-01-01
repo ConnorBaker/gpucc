@@ -150,6 +150,8 @@ pub fn emit_executable(
         |name: &str| name == RELA_IPLT_START_SYMBOL || name == RELA_IPLT_END_SYMBOL;
     let is_force_local =
         |g_idx: usize| layout.symtab_force_local.get(g_idx).copied().unwrap_or(false);
+    let extern_sym_set: std::collections::HashSet<&str> =
+        store.extern_syms.iter().map(String::as_str).collect();
     let mut symtab_first_global = out_syms.len() as u32;
     for demote_pass in [true, false] {
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
@@ -160,8 +162,28 @@ pub fn emit_executable(
                     entry.resolution,
                     SymResolution::StrongDef(_) | SymResolution::WeakDef(_)
                 );
+            if shndx == SHN_UNDEF {
+                // GNU `ld` `-u <sym>` / `EXTERN(<sym>)`: enter explicit undefined symbols into
+                // `.symtab` as `STB_GLOBAL` `STT_NOTYPE` `SHN_UNDEF` when unsatisfied or DSO-bound.
+                if !demote_pass
+                    && !is_force_local(g_idx)
+                    && !linker_hidden
+                    && extern_sym_set.contains(entry.name.as_str())
+                    && retained(&entry.name)
+                {
+                    let st_name = strtab.push(&entry.name);
+                    out_syms.push(OutSym {
+                        st_name,
+                        st_info: (STB_GLOBAL << 4) | STT_NOTYPE,
+                        st_other: STV_DEFAULT,
+                        st_shndx: SHN_UNDEF,
+                        st_value: 0,
+                        st_size: 0,
+                    });
+                }
+                continue;
+            }
             if (is_force_local(g_idx) || linker_hidden) != demote_pass
-                || shndx == SHN_UNDEF
                 || !retained(&entry.name)
             {
                 continue;
@@ -1645,7 +1667,7 @@ fn scatter_one_chunk(
                             sym_tls_off,
                             0,
                         ) as u64;
-                    } else if !layout.output_kind.is_dynamic()
+                    } else if layout.output_kind.is_executable()
                         && g_idx_opt.is_some_and(|gi| {
                             matches!(
                                 global_syms.entries[gi].resolution,
@@ -1658,8 +1680,9 @@ fn scatter_one_chunk(
                         s_vma = compute_weak_undef_static_tls_le_tprel(
                             layout.arch,
                             layout.tls_segment.as_ref(),
-                            0,
+                            eff_addend,
                         ) as u64;
+                        eff_addend = 0;
                     } else {
                         return Err(LinkError::RelocOverflow {
                             object: obj_name.to_string(),

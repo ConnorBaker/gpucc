@@ -446,8 +446,10 @@ pub fn resolve_symbols_with_policy(
     let mut archive_rounds = 0usize;
     let mut extracted_archive_members = 0usize;
 
-    let (mut entries, discarded_comdat_groups) = loop {
-        archive_rounds += 1;
+    let run_one_round = |store: &mut ColumnarStore,
+                         active_lazy_stage: Option<u32>,
+                         max_dso_stage: u32|
+     -> (Vec<ResolvedSymbol>, usize) {
         let discarded_comdats = deduplicate_active_comdats(store);
         bind_refs_to_default_versions(store);
 
@@ -472,14 +474,16 @@ pub fn resolve_symbols_with_policy(
 
         let reduced = {
             let mut candidates: Vec<SymCandidate<'_>> = Vec::with_capacity(
-                store.syms.len() / 2 + store.lazy_archive_syms.len() + 4,
+                store.syms.len() / 2 + store.lazy_archive_syms.len() / 4 + 4,
             );
             let mut referenced_undef_names: HashSet<&str> = HashSet::new();
+            let mut strong_undef_names: HashSet<&str> = HashSet::new();
 
-            // Seed entry symbol (`_start` / `-e <sym>`) as a root demand so archives providing
-            // `_start` are automatically extracted in Round 1 (skipped for `-shared` unless requested).
+            // Seed entry symbol (`_start` / `-e <sym>`) and `-u` / `EXTERN(...)` roots so
+            // archives providing them are automatically extracted when visited.
             if demand_entry_symbol && !entry_symbol.is_empty() {
                 referenced_undef_names.insert(entry_symbol);
+                strong_undef_names.insert(entry_symbol);
                 candidates.push(SymCandidate {
                     name_hash_128: entry_hash,
                     name: entry_symbol,
@@ -488,6 +492,7 @@ pub fn resolve_symbols_with_policy(
             }
             for (ext_sym, ext_hash) in &extern_roots {
                 referenced_undef_names.insert(ext_sym.as_str());
+                strong_undef_names.insert(ext_sym.as_str());
                 candidates.push(SymCandidate {
                     name_hash_128: *ext_hash,
                     name: ext_sym.as_str(),
@@ -531,6 +536,7 @@ pub fn resolve_symbols_with_policy(
                             }
                         } else {
                             referenced_undef_names.insert(name);
+                            strong_undef_names.insert(name);
                             SymResolution::Undefined {
                                 ref_obj: obj_id as u32,
                             }
@@ -569,13 +575,28 @@ pub fn resolve_symbols_with_policy(
                 }
             }
 
-            // Gather lazy archive candidates for all NOT-yet-active archive members,
-            // tracking each symbol's earliest CLI archive ordinal for `.a`-before-`.so` precedence.
+            // Gather lazy archive candidates for NOT-yet-active archive members belonging to the
+            // current positional stage / `--start-group` (`active_lazy_stage`) that match an
+            // active strong `Undefined` symbol, so `WeakUndefined` never extracts an archive
+            // member and never loses its `WeakUndefined` resolution.
             let mut earliest_lazy_order: HashMap<&str, u32> = HashMap::new();
-            for lazy in &store.lazy_archive_syms {
-                if !store.objs.active[lazy.obj_id as usize] {
+            if let Some(stage) = active_lazy_stage {
+                for lazy in &store.lazy_archive_syms {
+                    if store
+                        .archive_stages
+                        .get(lazy.archive_id as usize)
+                        .copied()
+                        .flatten()
+                        != Some(stage)
+                        || store.objs.active[lazy.obj_id as usize]
+                    {
+                        continue;
+                    }
                     let s = lazy.name.as_str();
-                    if !store.shared_syms.is_empty() && referenced_undef_names.contains(s) {
+                    if !strong_undef_names.contains(s) {
+                        continue;
+                    }
+                    if !store.shared_syms.is_empty() {
                         earliest_lazy_order
                             .entry(s)
                             .and_modify(|ord| *ord = (*ord).min(lazy.cli_order))
@@ -593,10 +614,18 @@ pub fn resolve_symbols_with_policy(
                 }
             }
 
-            // Gather exported `ET_DYN` `.so` definitions (`SharedDef`) for referenced symbols,
-            // yielding to any static `.a` archive that preceded the `.so` on the CLI link line.
+            // Gather exported `ET_DYN` `.so` definitions (`SharedDef`) seen up to `max_dso_stage`
+            // for referenced symbols, yielding to any static `.a` archive in this stage that
+            // preceded the `.so` on the CLI link line.
             if !store.shared_syms.is_empty() && !referenced_undef_names.is_empty() {
                 for ssym in &store.shared_syms {
+                    if store
+                        .dso_stages
+                        .get(ssym.dso_id as usize)
+                        .is_some_and(|&ds| ds > max_dso_stage)
+                    {
+                        continue;
+                    }
                     let s = ssym.name.as_str();
                     if !referenced_undef_names.contains(s) {
                         continue;
@@ -624,29 +653,87 @@ pub fn resolve_symbols_with_policy(
             segmented_reduce_candidates(candidates)
         };
 
-        // Check for demanded `.a` archive members (`Undefined ⊔ LazyArchiveMember`).
-        let mut demanded: Vec<(u32, u32)> = Vec::new();
-        for entry in &reduced {
-            if let SymResolution::LazyArchiveMember {
-                archive_id,
-                member_id,
-                demanded_by: Some(_),
-            } = entry.resolution
-            {
-                demanded.push((archive_id, member_id));
+        (reduced, discarded_comdats)
+    };
+
+    let mut lazy_stages: Vec<u32> = store.archive_stages.iter().flatten().copied().collect();
+    lazy_stages.sort_unstable();
+    lazy_stages.dedup();
+
+    let (mut entries, discarded_comdat_groups) = if lazy_stages.is_empty()
+        || store.lazy_archive_syms.is_empty()
+    {
+        archive_rounds += 1;
+        run_one_round(store, None, u32::MAX)
+    } else {
+        // Temporarily deactivate eager objects placed after earlier lazy archives so positional
+        // single-pass `.a` scanning matches GNU `ld` while `--start-group` / `GROUP(...)` shares a stage.
+        for obj_id in 0..store.objs.len() {
+            if store.objs.eager.get(obj_id).copied().unwrap_or(false) {
+                store.objs.active[obj_id] = false;
             }
         }
 
-        if demanded.is_empty() {
-            break (reduced, discarded_comdats);
+        let mut last_reduced = Vec::new();
+        let mut last_discarded = 0usize;
+        let mut had_stale_lazy = false;
+
+        for &stage in &lazy_stages {
+            for obj_id in 0..store.objs.len() {
+                if store.objs.eager.get(obj_id).copied().unwrap_or(false)
+                    && store.objs.stage.get(obj_id).copied().unwrap_or(0) <= stage
+                {
+                    store.objs.active[obj_id] = true;
+                }
+            }
+            loop {
+                archive_rounds += 1;
+                let (reduced, discarded_comdats) = run_one_round(store, Some(stage), stage);
+                let mut demanded: Vec<(u32, u32)> = Vec::new();
+                for entry in &reduced {
+                    if let SymResolution::LazyArchiveMember {
+                        archive_id,
+                        member_id,
+                        demanded_by: Some(_),
+                    } = entry.resolution
+                    {
+                        demanded.push((archive_id, member_id));
+                    }
+                }
+                last_reduced = reduced;
+                last_discarded = discarded_comdats;
+                if demanded.is_empty() {
+                    had_stale_lazy = false;
+                    break;
+                }
+                demanded.sort_unstable();
+                demanded.dedup();
+                let newly_activated = store.activate_archive_members(&demanded)?;
+                extracted_archive_members += newly_activated;
+                if newly_activated == 0 {
+                    had_stale_lazy = true;
+                    break;
+                }
+            }
         }
 
-        demanded.sort_unstable();
-        demanded.dedup();
-        let newly_activated = store.activate_archive_members(&demanded)?;
-        extracted_archive_members += newly_activated;
-        if newly_activated == 0 {
-            break (reduced, discarded_comdats);
+        let last_stage = *lazy_stages.last().unwrap();
+        let mut any_trailing_input = false;
+        for obj_id in 0..store.objs.len() {
+            if store.objs.eager.get(obj_id).copied().unwrap_or(false) && !store.objs.active[obj_id]
+            {
+                store.objs.active[obj_id] = true;
+                any_trailing_input = true;
+            }
+        }
+        if store.dso_stages.iter().any(|&ds| ds > last_stage) {
+            any_trailing_input = true;
+        }
+        if any_trailing_input || had_stale_lazy {
+            archive_rounds += 1;
+            run_one_round(store, None, u32::MAX)
+        } else {
+            (last_reduced, last_discarded)
         }
     };
 
