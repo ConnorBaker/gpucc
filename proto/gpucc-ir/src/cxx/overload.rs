@@ -1,6 +1,5 @@
 //! Overload Resolution, `libstdc++` Type-Trait Intrinsics & Itanium Mangling Bridge.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::algebra::ComputeBackend;
@@ -3572,18 +3571,22 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         explicit_raw_targs: Option<&[CxxTemplateArgExpr]>,
         arg_tys: &[CxxType],
         arg_is_lval: &[bool],
-        _obj_allows_nonconst: bool,
+        obj_allows_nonconst: bool,
         caller_ns: &[String],
         caller_class: Option<ClassId>,
         caller_env: &TemplateSubstEnv,
     ) -> Result<(usize, Vec<ConcreteTemplateArg>, CxxType, bool), String> {
-        let mut best: Option<(
-            (u32, u8, Reverse<u32>, u8),
-            usize,
-            Vec<ConcreteTemplateArg>,
-            CxxType,
-            bool,
-        )> = None;
+        struct ViableCand {
+            ast_idx: usize,
+            concrete_targs: Vec<ConcreteTemplateArg>,
+            exp_param_tys: Vec<CxxType>,
+            ret_ty: CxxType,
+            is_nothrow: bool,
+            total_cost: u32,
+            is_template: bool,
+            body_penalty: u8,
+        }
+        let mut viable_cands: Vec<ViableCand> = Vec::new();
 
         for &ast_idx in candidates {
             let ast = self.func_asts[ast_idx].clone();
@@ -3879,17 +3882,22 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 ast.is_noexcept
             };
 
-            let tmpl_penalty = u8::from(!ast.tparams.is_empty());
-            let c_score = self.constraint_specificity_score(&ast);
+            let is_template = !ast.tparams.is_empty();
             let body_penalty =
                 u8::from(ast.body.is_none() && !ast.is_pure_virtual && !ast.is_deleted);
-            let key = (total_cost, tmpl_penalty, Reverse(c_score), body_penalty);
-            if best.as_ref().is_none_or(|(bk, _, _, _, _)| key < *bk) {
-                best = Some((key, ast_idx, concrete_targs, ret_ty, is_nothrow));
-            }
+            viable_cands.push(ViableCand {
+                ast_idx,
+                concrete_targs,
+                exp_param_tys,
+                ret_ty,
+                is_nothrow,
+                total_cost,
+                is_template,
+                body_penalty,
+            });
         }
 
-        let Some((_, best_idx, best_targs, ret_ty, is_nothrow)) = best else {
+        if viable_cands.is_empty() {
             let sample_name = candidates
                 .first()
                 .map(|&i| self.func_asts[i].name.as_str())
@@ -3898,8 +3906,169 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 "no matching C++ function overload for `{sample_name}` with {} arguments",
                 arg_tys.len()
             ));
+        }
+
+        // `[over.ics.rank]/3.2.6`: reference binding with less cv-qualification (`T&` vs `const T&`,
+        // including the implicit object parameter `C&` vs `const C&` on non-const objects!) wins
+        // when conversion costs tie!
+        let ref_cv_strictly_better = |a: &ViableCand, b: &ViableCand| -> bool {
+            let mut any_better = false;
+            if enclosing_class.is_some() && obj_allows_nonconst {
+                let fa = &self.func_asts[a.ast_idx];
+                let fb = &self.func_asts[b.ast_idx];
+                if !fa.is_static && !fb.is_static {
+                    if fa.is_const_method && !fb.is_const_method {
+                        return false;
+                    }
+                    if !fa.is_const_method && fb.is_const_method {
+                        any_better = true;
+                    }
+                }
+            }
+            for (i, &is_lv) in arg_is_lval.iter().enumerate() {
+                if !is_lv {
+                    continue;
+                }
+                let (Some(pa), Some(pb)) = (a.exp_param_tys.get(i), b.exp_param_tys.get(i)) else {
+                    continue;
+                };
+                if let (CxxType::LValueRef(ia), CxxType::LValueRef(ib)) = (pa, pb)
+                    && ia.unqualified() == ib.unqualified()
+                {
+                    let ca = u8::from(ia.is_const_qualified())
+                        + u8::from(ia.is_volatile_qualified()) * 2;
+                    let cb = u8::from(ib.is_const_qualified())
+                        + u8::from(ib.is_volatile_qualified()) * 2;
+                    if (ca & !cb) != 0 {
+                        return false;
+                    }
+                    if ca != cb && (cb & !ca) != 0 {
+                        any_better = true;
+                    }
+                }
+            }
+            any_better
         };
-        Ok((best_idx, best_targs, ret_ty, is_nothrow))
+
+        // Pairwise ISO C++ `[over.match.best]` comparison: returns `Ordering::Less` when `a` beats `b`.
+        let compare_cands = |a: &ViableCand, b: &ViableCand| -> Option<std::cmp::Ordering> {
+            if a.total_cost != b.total_cost {
+                return Some(a.total_cost.cmp(&b.total_cost));
+            }
+            let a_ref_better = ref_cv_strictly_better(a, b);
+            let b_ref_better = ref_cv_strictly_better(b, a);
+            match (a_ref_better, b_ref_better) {
+                (true, false) => return Some(std::cmp::Ordering::Less),
+                (false, true) => return Some(std::cmp::Ordering::Greater),
+                _ => {}
+            }
+            if a.is_template != b.is_template {
+                return Some(a.is_template.cmp(&b.is_template));
+            }
+            if a.is_template && b.is_template {
+                let a_ge_b = self.func_template_at_least_as_specialized(
+                    a.ast_idx,
+                    b.ast_idx,
+                    arg_tys.len(),
+                );
+                let b_ge_a = self.func_template_at_least_as_specialized(
+                    b.ast_idx,
+                    a.ast_idx,
+                    arg_tys.len(),
+                );
+                match (a_ge_b, b_ge_a) {
+                    (true, false) => return Some(std::cmp::Ordering::Less),
+                    (false, true) => return Some(std::cmp::Ordering::Greater),
+                    _ => {}
+                }
+            }
+            let a_sub_b = self.func_constraints_subsume(a.ast_idx, b.ast_idx);
+            let b_sub_a = self.func_constraints_subsume(b.ast_idx, a.ast_idx);
+            match (a_sub_b, b_sub_a) {
+                (true, false) => return Some(std::cmp::Ordering::Less),
+                (false, true) => return Some(std::cmp::Ordering::Greater),
+                _ => {}
+            }
+            None
+        };
+
+        let is_same_redecl = |a: &ViableCand, b: &ViableCand| -> bool {
+            let fa = &self.func_asts[a.ast_idx];
+            let fb = &self.func_asts[b.ast_idx];
+            fa.ns_path == fb.ns_path
+                && fa.enclosing_class == fb.enclosing_class
+                && fa.name == fb.name
+                && fa.is_const_method == fb.is_const_method
+                && fa.ref_qual == fb.ref_qual
+                && fa.tparams.len() == fb.tparams.len()
+                && fa.params.len() == fb.params.len()
+                && a.exp_param_tys == b.exp_param_tys
+                && fa
+                    .params
+                    .iter()
+                    .zip(fb.params.iter())
+                    .all(|(pa, pb)| pa.ty == pb.ty && pa.is_pack == pb.is_pack)
+                && fa.requires_clause == fb.requires_clause
+                && fa
+                    .tparams
+                    .iter()
+                    .zip(fb.tparams.iter())
+                    .all(|(ta, tb)| match (ta, tb) {
+                        (
+                            CxxTemplateParam::Type {
+                                is_pack: pa,
+                                constraint: ca,
+                                ..
+                            },
+                            CxxTemplateParam::Type {
+                                is_pack: pb,
+                                constraint: cb,
+                                ..
+                            },
+                        ) => pa == pb && ca == cb,
+                        (
+                            CxxTemplateParam::NonType {
+                                is_pack: pa,
+                                ty: tya,
+                                ..
+                            },
+                            CxxTemplateParam::NonType {
+                                is_pack: pb,
+                                ty: tyb,
+                                ..
+                            },
+                        ) => pa == pb && tya == tyb,
+                        _ => false,
+                    })
+        };
+
+        let winner_pos = (0..viable_cands.len()).find(|&i| {
+            (0..viable_cands.len()).all(|j| {
+                if i == j {
+                    return true;
+                }
+                match compare_cands(&viable_cands[i], &viable_cands[j]) {
+                    Some(std::cmp::Ordering::Less) => true,
+                    Some(_) => false,
+                    None => {
+                        is_same_redecl(&viable_cands[i], &viable_cands[j])
+                            && (viable_cands[i].body_penalty < viable_cands[j].body_penalty
+                                || (viable_cands[i].body_penalty == viable_cands[j].body_penalty
+                                    && i < j))
+                    }
+                }
+            })
+        });
+
+        let Some(w) = winner_pos else {
+            let sample_name = self.func_asts[viable_cands[0].ast_idx].name.as_str();
+            return Err(format!(
+                "ambiguous C++ function overload for `{sample_name}` with {} arguments",
+                arg_tys.len()
+            ));
+        };
+        let win = viable_cands.swap_remove(w);
+        Ok((win.ast_idx, win.concrete_targs, win.ret_ty, win.is_nothrow))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4084,17 +4253,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     is_pack: false,
                     default,
                 } => {
-                    if let Some(&(bty, val)) = env.nttps.get(name) {
+                    let p_ty = self
+                        .resolve_type_expr(p_ty_e, &ast.ns_path, enclosing_class, &env)
+                        .ok()?;
+                    let bty = match *p_ty.unqualified() {
+                        CxxType::Builtin(b) => b,
+                        CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
+                        _ => BuiltinType::Int,
+                    };
+                    if let Some(&(_, val)) = env.nttps.get(name) {
+                        env.nttps.insert(name.clone(), (bty, val));
                         out.push(ConcreteTemplateArg::Int { ty: bty, val });
                     } else if let Some(def_e) = default {
-                        let p_ty = self
-                            .resolve_type_expr(p_ty_e, &ast.ns_path, enclosing_class, &env)
-                            .unwrap_or_else(|_| CxxType::i32_ty());
-                        let bty = match *p_ty.unqualified() {
-                            CxxType::Builtin(b) => b,
-                            CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
-                            _ => BuiltinType::Int,
-                        };
                         let locals = env.to_constexpr_locals();
                         let val = self
                             .eval_cxx_constexpr(def_e, &ast.ns_path, enclosing_class, &env, &locals)

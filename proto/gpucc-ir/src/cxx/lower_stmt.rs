@@ -107,16 +107,28 @@ pub(super) enum RaiiAction {
     },
     /// Exit an active `catch` handler (`__cxa_end_catch()`), executed on both normal exit and unwind.
     EndCatch,
+    /// Destroy element `index` of automatic local array `arr_sym` (`dtor(&arr_sym[index])`),
+    /// executed on both normal scope exit and exception unwind.
+    ArrayElemDtor {
+        arr_sym: HirSymId,
+        arr_hir: TypeId,
+        elem_hir: TypeId,
+        index: u32,
+        dtor: String,
+    },
 }
 
 impl RaiiAction {
     pub(super) fn runs_on_normal_exit(&self) -> bool {
-        matches!(self, Self::LocalDtor { .. } | Self::EndCatch)
+        matches!(
+            self,
+            Self::LocalDtor { .. } | Self::ArrayElemDtor { .. } | Self::EndCatch
+        )
     }
 
     pub(super) fn local_sym(&self) -> Option<HirSymId> {
         match self {
-            Self::LocalDtor { sym, .. } => Some(*sym),
+            Self::LocalDtor { sym, .. } | Self::ArrayElemDtor { arr_sym: sym, .. } => Some(*sym),
             _ => None,
         }
     }
@@ -217,6 +229,35 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             cond_flag: None,
             born_after_stmt,
         });
+    }
+
+    /// Record an unwind-only destructor `dtor(sub_ptr)` in `unwind_scope` for an already-constructed
+    /// base, member, or array-element subobject (`[except.ctor]/2`) so if a subsequent subobject
+    /// initializer throws, all completed subobjects unwind in reverse construction order.
+    pub(super) fn push_subobject_unwind_dtor(
+        &mut self,
+        unwind_scope: HirScopeId,
+        sub_ptr: HirOpId,
+        dtor: String,
+        out: &mut Vec<HirStmtId>,
+    ) {
+        let ptr_ty = self.ops[sub_ptr.0 as usize].ty;
+        let tname = self.fresh_tmp_name("sub_eh_ptr");
+        let ptr_sym = self.declare_raw_sym(tname, ptr_ty, unwind_scope, false);
+        out.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: ptr_sym,
+                init: Some(sub_ptr),
+            },
+            unwind_scope,
+        ));
+        self.push_raii_action(
+            unwind_scope,
+            RaiiAction::UnwindOnlyPtrCall {
+                ptr_sym,
+                callee: dtor,
+            },
+        );
     }
 
     pub(super) fn register_raii_if_needed(
@@ -980,14 +1021,22 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             scope,
         ));
         if info.nontrivial {
+            let sub_eh_scope = self.push_scope(Some(scope));
             let src_ptr = self.struct_addr_op(src)?;
-            if let Some(bcid) = self.compiler.classes[cid.0 as usize].base_class
-                && self.compiler.class_copy_info(bcid).nontrivial
-            {
+            if let Some(bcid) = self.compiler.classes[cid.0 as usize].base_class {
                 let b_dest = self.base_subobject_ptr(dest_ptr, cid, bcid);
-                let b_src = self.base_subobject_ptr(src_ptr, cid, bcid);
-                let b_val = self.class_val_at(b_src, bcid, src.is_lval);
-                self.copy_construct_class_at(b_dest, bcid, &b_val, scope, out)?;
+                if self.compiler.class_copy_info(bcid).nontrivial {
+                    let b_src = self.base_subobject_ptr(src_ptr, cid, bcid);
+                    let b_val = self.class_val_at(b_src, bcid, src.is_lval);
+                    self.copy_construct_class_at(b_dest, bcid, &b_val, scope, out)?;
+                }
+                if let Some(base_dtor) = self.compiler.classes[bcid.0 as usize]
+                    .dtor_mangled_d2
+                    .clone()
+                    .or_else(|| self.compiler.classes[bcid.0 as usize].dtor_mangled_d1.clone())
+                {
+                    self.push_subobject_unwind_dtor(sub_eh_scope, b_dest, base_dtor, out);
+                }
             }
             // Stamp `cid`'s own vtable pointer so polymorphic slicing (`Base b = derived;`)
             // binds `b`'s dynamic type to `Base`, not `Derived`!
@@ -1004,9 +1053,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let CxxType::Class(fcid) = *fty.unqualified() else {
                     continue;
                 };
-                if !self.compiler.class_copy_info(fcid).nontrivial {
-                    continue;
-                }
                 let f_hir = self.compiler.classes[fcid.0 as usize].hir_ty;
                 let field_of = |base: HirOpId| HirLValue::Field {
                     base,
@@ -1015,10 +1061,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     is_arrow: true,
                 };
                 let f_dest = self.address_of_lvalue(&field_of(dest_ptr), f_hir);
-                let f_src = self.address_of_lvalue(&field_of(src_ptr), f_hir);
-                let f_val = self.class_val_at(f_src, fcid, src.is_lval);
-                self.copy_construct_class_at(f_dest, fcid, &f_val, scope, out)?;
+                if self.compiler.class_copy_info(fcid).nontrivial {
+                    let f_src = self.address_of_lvalue(&field_of(src_ptr), f_hir);
+                    let f_val = self.class_val_at(f_src, fcid, src.is_lval);
+                    self.copy_construct_class_at(f_dest, fcid, &f_val, scope, out)?;
+                }
+                if let Some(f_dtor) = self.compiler.classes[fcid.0 as usize].dtor_mangled_d1.clone()
+                {
+                    self.push_subobject_unwind_dtor(sub_eh_scope, f_dest, f_dtor, out);
+                }
             }
+            self.close_scope_raii(sub_eh_scope, out, false);
         }
         Ok(())
     }
@@ -1110,6 +1163,36 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         callee: "__cxa_end_catch".to_string(),
                         args_start: astart,
                         args_len: 0,
+                    },
+                    HirTypeTable::VOID,
+                );
+                out.push(self.push_stmt(HirStmt::Expr(cop), scope));
+            }
+            RaiiAction::ArrayElemDtor {
+                arr_sym,
+                arr_hir,
+                elem_hir,
+                index,
+                dtor,
+            } => {
+                let arr_op = self.push_op(HirOpKind::Var(*arr_sym), *arr_hir);
+                let idx_op = self.push_op(HirOpKind::ConstInt(i64::from(*index)), HirTypeTable::I64);
+                let elem_addr = self.address_of_lvalue(
+                    &HirLValue::Index {
+                        base: arr_op,
+                        index: idx_op,
+                    },
+                    *elem_hir,
+                );
+                let ptr_ty = self.compiler.types.intern_ptr(*elem_hir);
+                self.ensure_cxxabi_extern(dtor, HirTypeTable::VOID, vec![ptr_ty]);
+                let astart = self.call_args.len() as u32;
+                self.call_args.push(elem_addr);
+                let cop = self.push_op(
+                    HirOpKind::Call {
+                        callee: dtor.clone(),
+                        args_start: astart,
+                        args_len: 1,
                     },
                     HirTypeTable::VOID,
                 );
@@ -2586,6 +2669,60 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             out.push(self.push_stmt(HirStmt::VarDecl { sym, init: None }, scope));
 
             if storage == CxxVarStorage::Auto
+                && resolved_dims.len() == 1
+                && !elem_ty.is_ref()
+                && let CxxType::Class(ecid) = *elem_ty.unqualified()
+            {
+                self.symbols[sym.0 as usize].address_taken = true;
+                let total_len = resolved_dims[0] as usize;
+                let (elems, is_brace_init): (Vec<CxxExpr>, bool) = match init {
+                    VarInit::Copy(CxxExpr::InitList(raw_elems)) => {
+                        (self.expand_init_list_elems(raw_elems)?, true)
+                    }
+                    VarInit::DirectBraces(args) => {
+                        (self.compiler.expand_call_args(args, &self.subst_env)?, true)
+                    }
+                    VarInit::None => (Vec::new(), false),
+                    _ => (Vec::new(), false),
+                };
+                for idx in 0..total_len {
+                    let elem_scope = self.push_scope(Some(scope));
+                    let base_op = self.push_op(HirOpKind::Var(sym), cur_hir);
+                    let idx_op = self.push_op(HirOpKind::ConstInt(idx as i64), HirTypeTable::I64);
+                    let elem_lv = HirLValue::Index {
+                        base: base_op,
+                        index: idx_op,
+                    };
+                    let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
+                    if let Some(item_e) = elems.get(idx) {
+                        self.init_class_at(e_addr, ecid, item_e, elem_scope, &mut out)?;
+                    } else {
+                        self.construct_class_at(
+                            e_addr,
+                            ecid,
+                            &[],
+                            is_brace_init,
+                            elem_scope,
+                            &mut out,
+                        )?;
+                    }
+                    self.emit_scope_exit_raii(elem_scope, &mut out);
+                    if let Some(dtor) =
+                        self.compiler.classes[ecid.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        self.push_raii_action(
+                            scope,
+                            RaiiAction::ArrayElemDtor {
+                                arr_sym: sym,
+                                arr_hir: cur_hir,
+                                elem_hir,
+                                index: idx as u32,
+                                dtor,
+                            },
+                        );
+                    }
+                }
+            } else if storage == CxxVarStorage::Auto
                 && let VarInit::Copy(CxxExpr::InitList(raw_elems)) = init
             {
                 let elems = self.expand_init_list_elems(raw_elems)?;
@@ -2804,7 +2941,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 return Err(format!("`auto` variable `{name}` requires `= expr` initializer"));
             };
             let init_expr_scope = self.push_scope(Some(scope));
-            let prev_backing = self.var_decl_backing_scope.replace(scope);
+            let prev_backing = if matches!(init_e, CxxExpr::InitList(_)) {
+                self.var_decl_backing_scope.replace(scope)
+            } else {
+                self.var_decl_backing_scope.take()
+            };
             let rhs_res = self.lower_expr(init_e, init_expr_scope, &mut out);
             self.var_decl_backing_scope = prev_backing;
             let rhs = rhs_res?;
@@ -2948,7 +3089,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             };
             let init_expr_scope = self.push_scope(Some(scope));
-            let rhs = self.lower_expr(init_e, init_expr_scope, &mut out)?;
+            let extends_il_backing = match var_ty.non_ref().unqualified() {
+                CxxType::Class(rcid) => self.compiler.is_std_initializer_list_class(*rcid).is_some(),
+                _ => false,
+            };
+            let prev_backing = if extends_il_backing {
+                self.var_decl_backing_scope.replace(scope)
+            } else {
+                self.var_decl_backing_scope.take()
+            };
+            let rhs_res = self.lower_expr(init_e, init_expr_scope, &mut out);
+            self.var_decl_backing_scope = prev_backing;
+            let rhs = rhs_res?;
             let ptr_op = self.take_address_for_reference(&rhs, &var_ty, scope, &mut out)?;
             self.emit_scope_exit_raii(init_expr_scope, &mut out);
             let ptr_hir = var_ty.to_hir_type(
@@ -3061,7 +3213,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             self.symbols[sym.0 as usize].address_taken = true;
             let init_expr_scope = self.push_scope(Some(scope));
 
-            let prev_backing = self.var_decl_backing_scope.replace(scope);
+            let prev_backing = if self.compiler.is_std_initializer_list_class(cid).is_some() {
+                self.var_decl_backing_scope.replace(scope)
+            } else {
+                self.var_decl_backing_scope.take()
+            };
             let init_res = (|| -> Result<(), String> {
                 match init {
                     VarInit::None => {

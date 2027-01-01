@@ -158,16 +158,19 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok(ConstExpr::Lit(ConstVal::u64(u64::from(sz))))
             }
             CxxExpr::SizeofExpr(inner) => {
-                let empty_locals = HashMap::new();
-                let sz = if let Ok(ty) =
-                    self.infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
-                {
+                let sz = if let CxxExpr::StringLit(s) = inner.as_ref() {
+                    (s.len() + 1) as u64
+                } else {
+                    let local_tys: HashMap<String, CxxType> = match &self.fn_param_scope {
+                        Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
+                        _ => HashMap::new(),
+                    };
+                    let (ty, _, _) =
+                        self.infer_expr_unevaluated_ext(inner, &local_tys, ns, cur_class, env)?;
                     let hty = ty
-                        .decay()
+                        .non_ref()
                         .to_hir_type(&mut self.types, &self.classes, &self.enums);
                     u64::from(self.types.size_of(hty))
-                } else {
-                    4
                 };
                 Ok(ConstExpr::Lit(ConstVal::u64(sz)))
             }
@@ -180,17 +183,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok(ConstExpr::Lit(ConstVal::u64(u64::from(al))))
             }
             CxxExpr::AlignofExpr(inner) => {
-                let empty_locals = HashMap::new();
-                let al = if let Ok(ty) =
-                    self.infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
-                {
-                    let hty = ty
-                        .non_ref()
-                        .to_hir_type(&mut self.types, &self.classes, &self.enums);
-                    u64::from(self.types.align_of(hty).max(1))
-                } else {
-                    4
+                let local_tys: HashMap<String, CxxType> = match &self.fn_param_scope {
+                    Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
+                    _ => HashMap::new(),
                 };
+                let (ty, _, _) =
+                    self.infer_expr_unevaluated_ext(inner, &local_tys, ns, cur_class, env)?;
+                let hty = ty
+                    .non_ref()
+                    .to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let al = u64::from(self.types.align_of(hty).max(1));
                 Ok(ConstExpr::Lit(ConstVal::u64(al)))
             }
             CxxExpr::Name(qn) => {

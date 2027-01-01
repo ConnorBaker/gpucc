@@ -1,6 +1,6 @@
 //! Class Template Monomorphizer, Inheritance/Vtable Layout, `[temp.class.order]` & `constexpr` Bridge.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::{ConstIntKind, ConstVal};
@@ -13,6 +13,113 @@ use super::ast::*;
 use super::cursor::join_ns_name;
 use super::parser_type::fallback_std_alias_builtin;
 use super::types::*;
+
+#[derive(Clone, Debug)]
+pub(super) enum NormConstraint {
+    True,
+    Atom(String),
+    And(Box<NormConstraint>, Box<NormConstraint>),
+    Or(Box<NormConstraint>, Box<NormConstraint>),
+}
+
+impl NormConstraint {
+    const MAX_CLAUSES: usize = 256;
+
+    pub(super) fn and(lhs: Self, rhs: Self) -> Self {
+        match (lhs, rhs) {
+            (Self::True, other) | (other, Self::True) => other,
+            (l, r) => Self::And(Box::new(l), Box::new(r)),
+        }
+    }
+
+    pub(super) fn or(lhs: Self, rhs: Self) -> Self {
+        match (lhs, rhs) {
+            (Self::True, _) | (_, Self::True) => Self::True,
+            (l, r) => Self::Or(Box::new(l), Box::new(r)),
+        }
+    }
+
+    pub(super) fn to_dnf(&self) -> Vec<BTreeSet<String>> {
+        match self {
+            Self::True => vec![BTreeSet::new()],
+            Self::Atom(a) => {
+                let mut s = BTreeSet::new();
+                s.insert(a.clone());
+                vec![s]
+            }
+            Self::Or(l, r) => {
+                let mut out = l.to_dnf();
+                if out.len() < Self::MAX_CLAUSES {
+                    for c in r.to_dnf() {
+                        if out.len() >= Self::MAX_CLAUSES {
+                            break;
+                        }
+                        out.push(c);
+                    }
+                }
+                out
+            }
+            Self::And(l, r) => {
+                let dl = l.to_dnf();
+                let dr = r.to_dnf();
+                let mut out = Vec::with_capacity((dl.len() * dr.len()).min(Self::MAX_CLAUSES));
+                'outer: for cl in &dl {
+                    for cr in &dr {
+                        if out.len() >= Self::MAX_CLAUSES {
+                            break 'outer;
+                        }
+                        let mut merged = cl.clone();
+                        merged.extend(cr.iter().cloned());
+                        out.push(merged);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    pub(super) fn to_cnf(&self) -> Vec<BTreeSet<String>> {
+        match self {
+            Self::True => Vec::new(),
+            Self::Atom(a) => {
+                let mut s = BTreeSet::new();
+                s.insert(a.clone());
+                vec![s]
+            }
+            Self::And(l, r) => {
+                let mut out = l.to_cnf();
+                if out.len() < Self::MAX_CLAUSES {
+                    for c in r.to_cnf() {
+                        if out.len() >= Self::MAX_CLAUSES {
+                            break;
+                        }
+                        out.push(c);
+                    }
+                }
+                out
+            }
+            Self::Or(l, r) => {
+                let cl = l.to_cnf();
+                let cr = r.to_cnf();
+                if cl.is_empty() || cr.is_empty() {
+                    return Vec::new();
+                }
+                let mut out = Vec::with_capacity((cl.len() * cr.len()).min(Self::MAX_CLAUSES));
+                'outer: for a in &cl {
+                    for b in &cr {
+                        if out.len() >= Self::MAX_CLAUSES {
+                            break 'outer;
+                        }
+                        let mut merged = a.clone();
+                        merged.extend(b.iter().cloned());
+                        out.push(merged);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
 
 impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     /// Instantiate an unscoped or `enum class` enumeration at namespace or class scope.
@@ -1523,8 +1630,17 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 match (a_ge_b, b_ge_a) {
                     (true, false) => true,
                     (true, true) => {
-                        !self.partial_spec_has_pack_expansion(a)
-                            || self.partial_spec_has_pack_expansion(b)
+                        let a_no_pack = !self.partial_spec_has_pack_expansion(a);
+                        let b_has_pack = self.partial_spec_has_pack_expansion(b);
+                        if a_no_pack && b_has_pack {
+                            return true;
+                        }
+                        if !a_no_pack && !b_has_pack {
+                            return false;
+                        }
+                        let a_sub_b = self.class_partial_constraints_subsume(a, b);
+                        let b_sub_a = self.class_partial_constraints_subsume(b, a);
+                        a_sub_b && !b_sub_a
                     }
                     _ => false,
                 }
@@ -2032,11 +2148,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     is_pack: false,
                     default,
                 } => {
+                    let p_ty = self.resolve_type_expr(p_ty_e, spec_ns, None, &env).ok()?;
                     if !env.nttps.contains_key(name) {
                         let def_e = default.as_ref()?;
-                        let p_ty = self
-                            .resolve_type_expr(p_ty_e, spec_ns, None, &env)
-                            .unwrap_or_else(|_| CxxType::i32_ty());
                         let bty = match *p_ty.unqualified() {
                             CxxType::Builtin(b) => b,
                             CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
@@ -2722,9 +2836,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         default: Some(def_e),
                         ..
                     } => {
-                        let p_ty = self
-                            .resolve_type_expr(p_ty_e, &concept.ns_path, None, &tmp_env)
-                            .unwrap_or_else(|_| CxxType::i32_ty());
+                        let Ok(p_ty) =
+                            self.resolve_type_expr(p_ty_e, &concept.ns_path, None, &tmp_env)
+                        else {
+                            return Ok(false);
+                        };
                         let bty = match *p_ty.unqualified() {
                             CxxType::Builtin(b) => b,
                             CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
@@ -2852,53 +2968,616 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         true
     }
 
-    /// Score how constrained a template declaration is (counting atomic clauses across
-    /// `tparams` type-constraints and `requires_clause`, expanding referenced concepts) so
-    /// `[temp.func.order]` prefers more-specific constrained overloads (`SignedIntegral` > `Integral` > `typename`).
-    pub(super) fn constraint_specificity_score(&self, ast: &CxxFuncAst) -> u32 {
-        let mut score = 0u32;
-        for tp in &ast.tparams {
+    /// C++20 `[temp.constr.normal]` & `[temp.constr.order]` DNF/CNF constraint normalization and
+    /// subsumption (`P` subsumes `Q` iff every disjunctive clause of `DNF(P)` intersects every
+    /// conjunctive clause of `CNF(Q)`), plus `[temp.func.order]` function template partial ordering!
+    pub(super) fn func_constraints_subsume(&self, a_idx: usize, b_idx: usize) -> bool {
+        let a = &self.func_asts[a_idx];
+        let b = &self.func_asts[b_idx];
+        let p = self.normalize_decl_constraints(
+            &a.ns_path,
+            &a.tparams,
+            a.requires_clause.as_ref(),
+            &format!("fn:{a_idx}"),
+            None,
+        );
+        let q = self.normalize_decl_constraints(
+            &b.ns_path,
+            &b.tparams,
+            b.requires_clause.as_ref(),
+            &format!("fn:{b_idx}"),
+            None,
+        );
+        Self::norm_constraint_subsumes(&p, &q)
+    }
+
+    pub(super) fn class_partial_constraints_subsume(&self, a_idx: usize, b_idx: usize) -> bool {
+        let a = &self.class_asts[a_idx];
+        let b = &self.class_asts[b_idx];
+        let mut b_map: Option<HashMap<String, String>> = None;
+        if let (Some(ap), Some(bp)) = (&a.spec_pattern, &b.spec_pattern) {
+            let p_side = PatternSide {
+                ns: &b.ns_path,
+                tparams: &b.tparams,
+            };
+            let a_side = PatternSide {
+                ns: &a.ns_path,
+                tparams: &a.tparams,
+            };
+            let mut bindings = HashMap::new();
+            if self.unify_pattern_lists(&p_side, bp, &a_side, ap, &mut bindings) {
+                let a_pos = Self::positional_param_map(&a.tparams);
+                b_map = Some(Self::mapped_param_map(&b.tparams, &bindings, &a_pos));
+            }
+        }
+        let p = self.normalize_decl_constraints(
+            &a.ns_path,
+            &a.tparams,
+            a.requires_clause.as_ref(),
+            &format!("cls:{a_idx}"),
+            None,
+        );
+        let q = self.normalize_decl_constraints(
+            &b.ns_path,
+            &b.tparams,
+            b.requires_clause.as_ref(),
+            &format!("cls:{b_idx}"),
+            b_map.as_ref(),
+        );
+        Self::norm_constraint_subsumes(&p, &q)
+    }
+
+    pub(super) fn var_partial_constraints_subsume(&self, a_idx: usize, b_idx: usize) -> bool {
+        let a = &self.var_template_asts[a_idx];
+        let b = &self.var_template_asts[b_idx];
+        let mut b_map: Option<HashMap<String, String>> = None;
+        if let (Some(ap), Some(bp)) = (&a.spec_pattern, &b.spec_pattern) {
+            let p_side = PatternSide {
+                ns: &b.ns_path,
+                tparams: &b.tparams,
+            };
+            let a_side = PatternSide {
+                ns: &a.ns_path,
+                tparams: &a.tparams,
+            };
+            let mut bindings = HashMap::new();
+            if self.unify_pattern_lists(&p_side, bp, &a_side, ap, &mut bindings) {
+                let a_pos = Self::positional_param_map(&a.tparams);
+                b_map = Some(Self::mapped_param_map(&b.tparams, &bindings, &a_pos));
+            }
+        }
+        let p = self.normalize_decl_constraints(
+            &a.ns_path,
+            &a.tparams,
+            a.requires_clause.as_ref(),
+            &format!("vt:{a_idx}"),
+            None,
+        );
+        let q = self.normalize_decl_constraints(
+            &b.ns_path,
+            &b.tparams,
+            b.requires_clause.as_ref(),
+            &format!("vt:{b_idx}"),
+            b_map.as_ref(),
+        );
+        Self::norm_constraint_subsumes(&p, &q)
+    }
+
+    /// ISO C++ `[temp.func.order]` / `[temp.deduct.partial]`: returns `true` if function template `a_idx`
+    /// is at least as specialized as function template `b_idx` for a call with `n_call_args` arguments.
+    pub(super) fn func_template_at_least_as_specialized(
+        &self,
+        a_idx: usize,
+        b_idx: usize,
+        n_call_args: usize,
+    ) -> bool {
+        let a = &self.func_asts[a_idx];
+        let b = &self.func_asts[b_idx];
+        if a.tparams.is_empty() || b.tparams.is_empty() {
+            return false;
+        }
+        let a_has_pack = a.params.last().is_some_and(|p| p.is_pack);
+        let b_has_pack = b.params.last().is_some_and(|p| p.is_pack);
+        let n_fixed_a = if a_has_pack {
+            a.params.len() - 1
+        } else {
+            a.params.len()
+        };
+        let n_fixed_b = if b_has_pack {
+            b.params.len() - 1
+        } else {
+            b.params.len()
+        };
+        let n_cmp = if !a_has_pack && !b_has_pack {
+            n_call_args.min(a.params.len()).min(b.params.len())
+        } else {
+            n_call_args.max(n_fixed_a).max(n_fixed_b)
+        };
+
+        let p_side = PatternSide {
+            ns: &b.ns_path,
+            tparams: &b.tparams,
+        };
+        let a_side = PatternSide {
+            ns: &a.ns_path,
+            tparams: &a.tparams,
+        };
+        let mut bindings: HashMap<String, Vec<CxxTemplateArgExpr>> = HashMap::new();
+        let mut b_used_params: Vec<&CxxTypeExpr> = Vec::new();
+
+        for i in 0..n_cmp {
+            let b_p = if i < n_fixed_b {
+                Some((&b.params[i].ty, false))
+            } else if b_has_pack {
+                Some((&b.params.last().unwrap().ty, true))
+            } else {
+                None
+            };
+            let a_p = if i < n_fixed_a {
+                Some((&a.params[i].ty, false))
+            } else if a_has_pack {
+                Some((&a.params.last().unwrap().ty, true))
+            } else {
+                None
+            };
+            let (Some((b_te, b_is_pack)), Some((a_te, a_is_pack))) = (b_p, a_p) else {
+                return false;
+            };
+            b_used_params.push(b_te);
+            if a_is_pack && !b_is_pack {
+                // `A` takes a pack where `B` takes a fixed parameter: `A` is NOT more specialized than `B`.
+                return false;
+            }
+            if b_is_pack && !a_is_pack {
+                // `B` has a trailing parameter pack matching `A`'s remaining fixed argument(s).
+                let (_, _, b_inner) = Self::peel_ref_for_partial_order(b_te);
+                let (_, _, a_inner) = Self::peel_ref_for_partial_order(a_te);
+                let mut elem_bind: HashMap<String, Vec<CxxTemplateArgExpr>> = HashMap::new();
+                let single_p_params: Vec<CxxTemplateParam> = b
+                    .tparams
+                    .iter()
+                    .map(|tp| match tp {
+                        CxxTemplateParam::Type {
+                            name,
+                            default,
+                            constraint,
+                            ..
+                        } => CxxTemplateParam::Type {
+                            name: name.clone(),
+                            is_pack: false,
+                            default: default.clone(),
+                            constraint: constraint.clone(),
+                        },
+                        CxxTemplateParam::NonType {
+                            name, ty, default, ..
+                        } => CxxTemplateParam::NonType {
+                            name: name.clone(),
+                            ty: ty.clone(),
+                            is_pack: false,
+                            default: default.clone(),
+                        },
+                    })
+                    .collect();
+                let single_b_side = PatternSide {
+                    ns: &b.ns_path,
+                    tparams: &single_p_params,
+                };
+                if !self.unify_pattern_type(
+                    &single_b_side,
+                    b_inner,
+                    &a_side,
+                    a_inner,
+                    &mut elem_bind,
+                ) {
+                    return false;
+                }
+                for (k, v) in elem_bind {
+                    let is_b_pack = b.tparams.iter().any(|tp| tp.name() == k && tp.is_pack());
+                    if is_b_pack {
+                        bindings.entry(k).or_default().extend(v);
+                    } else if let Some(prev) = bindings.get(&k) {
+                        if *prev != v {
+                            return false;
+                        }
+                    } else {
+                        bindings.insert(k, v);
+                    }
+                }
+                continue;
+            }
+            if b_is_pack && a_is_pack {
+                let (_, _, b_inner) = Self::peel_ref_for_partial_order(b_te);
+                let (_, _, a_inner) = Self::peel_ref_for_partial_order(a_te);
+                let single_b: Vec<CxxTemplateParam> =
+                    Self::depack_tparams_for_partial_order(&b.tparams);
+                let single_a: Vec<CxxTemplateParam> =
+                    Self::depack_tparams_for_partial_order(&a.tparams);
+                let sb_side = PatternSide {
+                    ns: &b.ns_path,
+                    tparams: &single_b,
+                };
+                let sa_side = PatternSide {
+                    ns: &a.ns_path,
+                    tparams: &single_a,
+                };
+                if !self.unify_pattern_type(&sb_side, b_inner, &sa_side, a_inner, &mut bindings) {
+                    return false;
+                }
+                break;
+            }
+
+            // `[temp.deduct.partial]/7-9`: reference & top-level cv handling!
+            let (b_lref, b_rref, b_stripped) = Self::peel_ref_for_partial_order(b_te);
+            let (a_lref, a_rref, a_stripped) = Self::peel_ref_for_partial_order(a_te);
+            let b_was_ref = b_lref || b_rref;
+            let a_was_ref = a_lref || a_rref;
+            if b_was_ref && a_was_ref {
+                // `[temp.deduct.partial]/9`: lvalue reference `T&` is more specialized than rvalue
+                // reference `T&&` (so `B = T&` does NOT match `A = T&&`!).
+                if b_lref && a_rref {
+                    return false;
+                }
+                if !self.unify_pattern_type(&p_side, b_stripped, &a_side, a_stripped, &mut bindings)
+                {
+                    return false;
+                }
+            } else {
+                let b_unqual = Self::strip_top_cv_type_expr(b_stripped);
+                let a_unqual = Self::strip_top_cv_type_expr(a_stripped);
+                if !self.unify_pattern_type(&p_side, b_unqual, &a_side, a_unqual, &mut bindings) {
+                    return false;
+                }
+            }
+        }
+
+        // Handle trailing empty pack in `B` when `n_cmp == n_fixed_b` (`f(T)` vs `f(T, Ts...)` on 1 arg)!
+        if b_has_pack && n_cmp == n_fixed_b {
+            b_used_params.push(&b.params.last().unwrap().ty);
+            for tp in &b.tparams {
+                if tp.is_pack()
+                    && Self::type_expr_mentions_fn_tparam(
+                        &b.params.last().unwrap().ty,
+                        std::slice::from_ref(tp),
+                    )
+                {
+                    bindings.entry(tp.name().to_string()).or_default();
+                }
+            }
+        }
+
+        // `[temp.deduct.partial]/11`: every template parameter of `B` that is actually used in the
+        // compared function parameter types must have been deduced!
+        for tp in &b.tparams {
+            let used = b_used_params
+                .iter()
+                .any(|pte| Self::type_expr_mentions_fn_tparam(pte, std::slice::from_ref(tp)));
+            if used && !bindings.contains_key(tp.name()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn peel_ref_for_partial_order(te: &CxxTypeExpr) -> (bool, bool, &CxxTypeExpr) {
+        match te {
+            CxxTypeExpr::LValueRef(inner) => (true, false, inner),
+            CxxTypeExpr::RValueRef(inner) => (false, true, inner),
+            other => (false, false, other),
+        }
+    }
+
+    fn strip_top_cv_type_expr(mut te: &CxxTypeExpr) -> &CxxTypeExpr {
+        while let CxxTypeExpr::Const(i) | CxxTypeExpr::Volatile(i) = te {
+            te = i;
+        }
+        te
+    }
+
+    fn depack_tparams_for_partial_order(tparams: &[CxxTemplateParam]) -> Vec<CxxTemplateParam> {
+        tparams
+            .iter()
+            .map(|tp| match tp {
+                CxxTemplateParam::Type {
+                    name,
+                    default,
+                    constraint,
+                    ..
+                } => CxxTemplateParam::Type {
+                    name: name.clone(),
+                    is_pack: false,
+                    default: default.clone(),
+                    constraint: constraint.clone(),
+                },
+                CxxTemplateParam::NonType {
+                    name, ty, default, ..
+                } => CxxTemplateParam::NonType {
+                    name: name.clone(),
+                    ty: ty.clone(),
+                    is_pack: false,
+                    default: default.clone(),
+                },
+            })
+            .collect()
+    }
+
+    fn positional_param_map(tparams: &[CxxTemplateParam]) -> HashMap<String, String> {
+        tparams
+            .iter()
+            .enumerate()
+            .map(|(i, tp)| (tp.name().to_string(), format!("$TP{i}")))
+            .collect()
+    }
+
+    fn mapped_param_map(
+        b_tparams: &[CxxTemplateParam],
+        bindings: &HashMap<String, Vec<CxxTemplateArgExpr>>,
+        a_map: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        for (i, tp) in b_tparams.iter().enumerate() {
+            let mapped = if let Some(args) = bindings.get(tp.name()) {
+                args.iter()
+                    .map(|arg| Self::format_targ_for_constraint(arg, a_map))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            } else {
+                format!("$TP{i}")
+            };
+            out.insert(tp.name().to_string(), mapped);
+        }
+        out
+    }
+
+    fn normalize_decl_constraints(
+        &self,
+        ns: &[String],
+        tparams: &[CxxTemplateParam],
+        requires_clause: Option<&CxxExpr>,
+        decl_tag: &str,
+        override_map: Option<&HashMap<String, String>>,
+    ) -> NormConstraint {
+        let owned_map;
+        let param_map = if let Some(m) = override_map {
+            m
+        } else {
+            owned_map = Self::positional_param_map(tparams);
+            &owned_map
+        };
+        let mut acc = NormConstraint::True;
+        for tp in tparams {
             if let CxxTemplateParam::Type {
+                name,
                 constraint: Some(cqn),
                 ..
             } = tp
             {
-                score += self.count_concept_atoms(&ast.ns_path, cqn, 0);
+                let mut full_qn = cqn.clone();
+                let arg_te = CxxTypeExpr::Named(CxxQualName::simple(name));
+                let last = full_qn.segments.last_mut().unwrap();
+                match &mut last.1 {
+                    Some(existing) => existing.insert(0, CxxTemplateArgExpr::Type(arg_te)),
+                    None => last.1 = Some(vec![CxxTemplateArgExpr::Type(arg_te)]),
+                }
+                let sub = self.normalize_constraint_expr(
+                    ns,
+                    &CxxExpr::Name(full_qn),
+                    decl_tag,
+                    param_map,
+                    0,
+                );
+                acc = NormConstraint::and(acc, sub);
             }
         }
-        if let Some(ref req) = ast.requires_clause {
-            score += self.count_expr_atoms(&ast.ns_path, req, 0);
+        if let Some(req) = requires_clause {
+            let sub = self.normalize_constraint_expr(ns, req, decl_tag, param_map, 0);
+            acc = NormConstraint::and(acc, sub);
         }
-        score
+        acc
     }
 
-    fn count_concept_atoms(&self, ns: &[String], qn: &CxxQualName, depth: u32) -> u32 {
-        if depth > 16 {
-            return 1;
+    fn normalize_constraint_expr(
+        &self,
+        ns: &[String],
+        expr: &CxxExpr,
+        origin_tag: &str,
+        param_map: &HashMap<String, String>,
+        depth: u32,
+    ) -> NormConstraint {
+        if depth > 24 {
+            return NormConstraint::Atom(format!(
+                "{origin_tag}:{}",
+                Self::format_expr_for_constraint(expr, param_map)
+            ));
         }
-        if let Some(fq) = self.resolve_concept_fq(ns, qn)
-            && let Some(c) = self.concept_asts.get(&fq)
-        {
-            return 1 + self.count_expr_atoms(&c.ns_path, &c.expr, depth + 1);
-        }
-        1
-    }
-
-    fn count_expr_atoms(&self, ns: &[String], expr: &CxxExpr, depth: u32) -> u32 {
         match expr {
             CxxExpr::Binary {
                 op: BinOp::LogAnd,
                 lhs,
                 rhs,
-            } => {
-                self.count_expr_atoms(ns, lhs, depth) + self.count_expr_atoms(ns, rhs, depth)
-            }
+            } => NormConstraint::and(
+                self.normalize_constraint_expr(ns, lhs, origin_tag, param_map, depth),
+                self.normalize_constraint_expr(ns, rhs, origin_tag, param_map, depth),
+            ),
+            CxxExpr::Binary {
+                op: BinOp::LogOr,
+                lhs,
+                rhs,
+            } => NormConstraint::or(
+                self.normalize_constraint_expr(ns, lhs, origin_tag, param_map, depth),
+                self.normalize_constraint_expr(ns, rhs, origin_tag, param_map, depth),
+            ),
             CxxExpr::Name(qn) if qn.segments.last().is_some_and(|(_, ta)| ta.is_some()) => {
-                self.count_concept_atoms(ns, qn, depth)
+                if let Some(fq) = self.resolve_concept_fq(ns, qn)
+                    && let Some(concept) = self.concept_asts.get(&fq)
+                {
+                    let raw_targs = qn.segments.last().unwrap().1.as_deref().unwrap_or(&[]);
+                    let mut sub_map = HashMap::new();
+                    for (idx, tp) in concept.tparams.iter().enumerate() {
+                        if tp.is_pack() {
+                            let rest = raw_targs[idx.min(raw_targs.len())..]
+                                .iter()
+                                .map(|a| Self::format_targ_for_constraint(a, param_map))
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            sub_map.insert(tp.name().to_string(), rest);
+                            break;
+                        } else if let Some(arg) = raw_targs.get(idx) {
+                            sub_map.insert(
+                                tp.name().to_string(),
+                                Self::format_targ_for_constraint(arg, param_map),
+                            );
+                        } else {
+                            sub_map.insert(tp.name().to_string(), format!("$DEF{idx}"));
+                        }
+                    }
+                    return self.normalize_constraint_expr(
+                        &concept.ns_path,
+                        &concept.expr,
+                        &format!("concept:{fq}"),
+                        &sub_map,
+                        depth + 1,
+                    );
+                }
+                NormConstraint::Atom(format!(
+                    "{origin_tag}:{}",
+                    Self::format_expr_for_constraint(expr, param_map)
+                ))
             }
-            CxxExpr::Requires { reqs, .. } => (reqs.len() as u32).max(1),
-            _ => 1,
+            _ => NormConstraint::Atom(format!(
+                "{origin_tag}:{}",
+                Self::format_expr_for_constraint(expr, param_map)
+            )),
         }
+    }
+
+    fn format_targ_for_constraint(
+        arg: &CxxTemplateArgExpr,
+        param_map: &HashMap<String, String>,
+    ) -> String {
+        match arg {
+            CxxTemplateArgExpr::Type(te) => Self::format_type_for_constraint(te, param_map),
+            CxxTemplateArgExpr::Expr(e) => Self::format_expr_for_constraint(e, param_map),
+            CxxTemplateArgExpr::PackExpand(inner) => {
+                format!("{}...", Self::format_targ_for_constraint(inner, param_map))
+            }
+        }
+    }
+
+    fn format_type_for_constraint(
+        te: &CxxTypeExpr,
+        param_map: &HashMap<String, String>,
+    ) -> String {
+        match te {
+            CxxTypeExpr::Builtin(b) => format!("{b:?}"),
+            CxxTypeExpr::Named(qn) => {
+                if let Some(single) = qn.as_single_ident()
+                    && let Some(mapped) = param_map.get(single)
+                {
+                    return mapped.clone();
+                }
+                Self::format_qname_for_constraint(qn, param_map)
+            }
+            CxxTypeExpr::Const(i) => format!("const({})", Self::format_type_for_constraint(i, param_map)),
+            CxxTypeExpr::Volatile(i) => format!("vol({})", Self::format_type_for_constraint(i, param_map)),
+            CxxTypeExpr::Ptr(i) => format!("{}*", Self::format_type_for_constraint(i, param_map)),
+            CxxTypeExpr::LValueRef(i) => format!("{}&", Self::format_type_for_constraint(i, param_map)),
+            CxxTypeExpr::RValueRef(i) => format!("{}&&", Self::format_type_for_constraint(i, param_map)),
+            CxxTypeExpr::Array(i, n) => format!(
+                "{}[{}]",
+                Self::format_type_for_constraint(i, param_map),
+                n.as_ref()
+                    .map_or_else(String::new, |e| Self::format_expr_for_constraint(e, param_map))
+            ),
+            CxxTypeExpr::PackExpand(i) => format!("{}...", Self::format_type_for_constraint(i, param_map)),
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn format_qname_for_constraint(
+        qn: &CxxQualName,
+        param_map: &HashMap<String, String>,
+    ) -> String {
+        let mut s = if qn.global_root {
+            String::from("::")
+        } else {
+            String::new()
+        };
+        for (idx, (seg, targs)) in qn.segments.iter().enumerate() {
+            if idx > 0 {
+                s.push_str("::");
+            }
+            if idx == 0
+                && !qn.global_root
+                && targs.is_none()
+                && let Some(mapped) = param_map.get(seg)
+            {
+                s.push_str(mapped);
+            } else {
+                s.push_str(seg);
+            }
+            if let Some(args) = targs {
+                s.push('<');
+                for (ai, a) in args.iter().enumerate() {
+                    if ai > 0 {
+                        s.push(',');
+                    }
+                    s.push_str(&Self::format_targ_for_constraint(a, param_map));
+                }
+                s.push('>');
+            }
+        }
+        s
+    }
+
+    fn format_expr_for_constraint(
+        expr: &CxxExpr,
+        param_map: &HashMap<String, String>,
+    ) -> String {
+        match expr {
+            CxxExpr::Name(qn) => Self::format_qname_for_constraint(qn, param_map),
+            CxxExpr::IntLit { val, .. } => val.to_string(),
+            CxxExpr::BoolLit(b) => b.to_string(),
+            CxxExpr::SizeofType(te) => {
+                format!("sizeof({})", Self::format_type_for_constraint(te, param_map))
+            }
+            CxxExpr::AlignofType(te) => {
+                format!("alignof({})", Self::format_type_for_constraint(te, param_map))
+            }
+            CxxExpr::Unary { op, expr: e } => {
+                format!("({op:?} {})", Self::format_expr_for_constraint(e, param_map))
+            }
+            CxxExpr::Binary { op, lhs, rhs } => format!(
+                "({} {op:?} {})",
+                Self::format_expr_for_constraint(lhs, param_map),
+                Self::format_expr_for_constraint(rhs, param_map)
+            ),
+            CxxExpr::Requires { params, reqs } => {
+                let mut p_map: BTreeMap<String, String> =
+                    param_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                let mut ps = Vec::with_capacity(params.len());
+                for (pi, p) in params.iter().enumerate() {
+                    let pt = Self::format_type_for_constraint(&p.ty, param_map);
+                    ps.push(pt);
+                    if !p.name.is_empty() {
+                        p_map.insert(p.name.clone(), format!("$RP{pi}"));
+                    }
+                }
+                format!("req({ps:?}:{reqs:?}:{p_map:?})")
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn norm_constraint_subsumes(p: &NormConstraint, q: &NormConstraint) -> bool {
+        let cnf_q = q.to_cnf();
+        if cnf_q.is_empty() {
+            // `Q` is unconstrained (`True`); `P` strictly subsumes `Q` iff `P` is constrained!
+            return !matches!(p, NormConstraint::True);
+        }
+        let dnf_p = p.to_dnf();
+        dnf_p
+            .iter()
+            .all(|pi| cnf_q.iter().all(|qj| !pi.is_disjoint(qj)))
     }
 
     /// Evaluate a C++20 `requires [(Params...)] { RequiresItem... }` expression (`[expr.prim.req]`).
@@ -3097,9 +3776,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             default: Some(def_e),
                             ..
                         } => {
-                            let p_ty = self
-                                .resolve_type_expr(p_ty_e, &p_ast.ns_path, None, &tmp_env)
-                                .unwrap_or_else(|_| CxxType::i32_ty());
+                            let p_ty =
+                                self.resolve_type_expr(p_ty_e, &p_ast.ns_path, None, &tmp_env)?;
                             let bty = match *p_ty.unqualified() {
                                 CxxType::Builtin(b) => b,
                                 CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
@@ -3202,7 +3880,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         let mut b2 = HashMap::new();
                         let b_ge_a = self.unify_pattern_lists(&a_side, ap, &p_side, bp, &mut b2)
                             && a.tparams.iter().all(|tp| b2.contains_key(tp.name()));
-                        a_ge_b && !b_ge_a
+                        match (a_ge_b, b_ge_a) {
+                            (true, false) => true,
+                            (true, true) => {
+                                let ai = partial_matches[i].0;
+                                let bj = partial_matches[j].0;
+                                self.var_partial_constraints_subsume(ai, bj)
+                                    && !self.var_partial_constraints_subsume(bj, ai)
+                            }
+                            _ => false,
+                        }
                     })
                 });
                 if let Some(w) = winner.or((partial_matches.len() == 1).then_some(0)) {

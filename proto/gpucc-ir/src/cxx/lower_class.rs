@@ -42,13 +42,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         // Compiler-backed `std::initializer_list<E>` construction (`{ e1, e2, ... }` -> temporary
         // backing array `const E[N]` + `{ _M_array, _M_len }`)!
         if let Some(elem_ty) = self.compiler.is_std_initializer_list_class(cid) {
+            let backing_scope = self.var_decl_backing_scope.take().unwrap_or(scope);
             if exp_args.len() == 1 && !is_brace {
                 let only_val = self.lower_expr(&exp_args[0], scope, out)?;
                 if only_val.cxx_ty.decay() == CxxType::Class(cid) {
                     return self.copy_construct_class_at(dest_ptr, cid, &only_val, scope, out);
                 }
             }
-            let backing_scope = self.var_decl_backing_scope.unwrap_or(scope);
             let mut flat_exprs = Vec::with_capacity(exp_args.len());
             for e in &exp_args {
                 if let CxxExpr::PackExpand(pat) = e {
@@ -61,28 +61,28 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
             if flat_exprs.len() == 1 {
-                let v0 = self.lower_expr(&flat_exprs[0], scope, out)?;
-                if v0.cxx_ty.decay() == CxxType::Class(cid) {
+                let local_tys = self.collect_local_var_types(scope);
+                let copies_existing_il = self
+                    .compiler
+                    .infer_expr_unevaluated_ext(
+                        &flat_exprs[0],
+                        &local_tys,
+                        &self.ns_path,
+                        self.enclosing_class,
+                        &self.subst_env,
+                    )
+                    .is_ok_and(|(t, _, _)| t.decay() == CxxType::Class(cid));
+                if copies_existing_il {
+                    let v0 = self.lower_expr(&flat_exprs[0], scope, out)?;
                     return self.copy_construct_class_at(dest_ptr, cid, &v0, scope, out);
                 }
-                return self.populate_std_initializer_list_at(
-                    dest_ptr,
-                    cid,
-                    &elem_ty,
-                    &[v0],
-                    backing_scope,
-                    out,
-                );
             }
-            let mut lowered_vals = Vec::with_capacity(flat_exprs.len());
-            for fe in &flat_exprs {
-                lowered_vals.push(self.lower_expr(fe, scope, out)?);
-            }
-            return self.populate_std_initializer_list_at(
+            return self.populate_std_initializer_list_from_exprs_at(
                 dest_ptr,
                 cid,
                 &elem_ty,
-                &lowered_vals,
+                &flat_exprs,
+                scope,
                 backing_scope,
                 out,
             );
@@ -119,29 +119,25 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 && let Some((il_cid, elem_ty)) =
                     self.compiler.find_initializer_list_ctor(cid, &elem_tys)
             {
-                let backing_scope = self.var_decl_backing_scope.unwrap_or(scope);
-                let mut vals = Vec::with_capacity(exp_args.len());
-                for e in &exp_args {
-                    vals.push(self.lower_expr(e, scope, out)?);
-                }
                 let il_hir = self.compiler.classes[il_cid.0 as usize].hir_ty;
                 let il_name = self.fresh_tmp_name("list_init");
-                let il_sym = self.declare_raw_sym(il_name, il_hir, backing_scope, false);
+                let il_sym = self.declare_raw_sym(il_name, il_hir, scope, false);
                 self.symbols[il_sym.0 as usize].address_taken = true;
                 out.push(self.push_stmt(
                     HirStmt::VarDecl {
                         sym: il_sym,
                         init: None,
                     },
-                    backing_scope,
+                    scope,
                 ));
                 let il_ptr = self.addr_of_sym(il_sym);
-                self.populate_std_initializer_list_at(
+                self.populate_std_initializer_list_from_exprs_at(
                     il_ptr,
                     il_cid,
                     &elem_ty,
-                    &vals,
-                    backing_scope,
+                    &exp_args,
+                    scope,
+                    scope,
                     out,
                 )?;
                 let il_val = LoweredVal {
@@ -215,6 +211,31 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         scope: HirScopeId,
         out: &mut Vec<HirStmtId>,
     ) -> Result<(), String> {
+        let sub_eh_scope = self.push_scope(Some(scope));
+        self.aggregate_init_class_at_inner(
+            dest_ptr,
+            cid,
+            exp_args,
+            is_brace,
+            scope,
+            sub_eh_scope,
+            out,
+        )?;
+        self.close_scope_raii(sub_eh_scope, out, false);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn aggregate_init_class_at_inner(
+        &mut self,
+        dest_ptr: HirOpId,
+        cid: ClassId,
+        exp_args: &[CxxExpr],
+        is_brace: bool,
+        scope: HirScopeId,
+        sub_eh_scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<(), String> {
         let own = CxxType::Class(cid);
         let sty = self.compiler.classes[cid.0 as usize].hir_ty;
         let sid = self.compiler.classes[cid.0 as usize].struct_id;
@@ -279,6 +300,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let bcid = base_cid_opt.unwrap();
             let base_ptr = self.base_subobject_ptr(dest_ptr, cid, bcid);
             self.construct_class_at(base_ptr, bcid, &[], is_brace, scope, out)?;
+            if let Some(base_dtor) = self.compiler.classes[bcid.0 as usize]
+                .dtor_mangled_d2
+                .clone()
+                .or_else(|| self.compiler.classes[bcid.0 as usize].dtor_mangled_d1.clone())
+            {
+                self.push_subobject_unwind_dtor(sub_eh_scope, base_ptr, base_dtor, out);
+            }
             if is_poly {
                 self.emit_store_vptr(dest_ptr, cid, scope, out);
             }
@@ -299,8 +327,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 {
                     let f_addr0 = self.address_of_lvalue(&field_lv0, f_hir0);
                     self.convert_construct_class_at(f_addr0, fcid0, &val, scope, out)?;
+                    if let Some(fdtor) =
+                        self.compiler.classes[fcid0.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        self.push_subobject_unwind_dtor(sub_eh_scope, f_addr0, fdtor, out);
+                    }
                 } else {
-                    let coerced = self.coerce_cxx_scalar(&val, fty0);
+                    let coerced = self.coerce_nonclass_val(&val, fty0, scope, out)?;
                     out.push(self.push_stmt(
                         HirStmt::Assign {
                             target: field_lv0,
@@ -310,9 +343,27 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     ));
                 }
                 for (fidx, (_, fty, def_init)) in cls_fields.iter().enumerate().skip(1) {
+                    let hir_fidx = first_own + (fidx as u16);
                     self.init_aggregate_trailing_field(
-                        dest_ptr, sid, first_own + (fidx as u16), fty, def_init.as_ref(), is_brace, scope, out,
+                        dest_ptr, sid, hir_fidx, fty, def_init.as_ref(), is_brace, scope, out,
                     )?;
+                    if !fty.is_ref()
+                        && let CxxType::Class(fcid) = *fty.unqualified()
+                        && let Some(fdtor) =
+                            self.compiler.classes[fcid.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        let fh = self.compiler.classes[fcid.0 as usize].hir_ty;
+                        let fa = self.address_of_lvalue(
+                            &HirLValue::Field {
+                                base: dest_ptr,
+                                struct_id: sid,
+                                field_idx: hir_fidx,
+                                is_arrow: true,
+                            },
+                            fh,
+                        );
+                        self.push_subobject_unwind_dtor(sub_eh_scope, fa, fdtor, out);
+                    }
                 }
                 return Ok(());
             }
@@ -330,8 +381,35 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     sub_elems.iter().cloned().map(CxxCallArg::Single).collect();
                 self.construct_class_at(base_ptr, bcid, &cargs, true, scope, out)?;
                 field_args = &field_args[1..];
+            } else if is_brace && !field_args.is_empty() && {
+                let local_tys = self.collect_local_var_types(scope);
+                let arg0_is_base = self
+                    .compiler
+                    .infer_expr_unevaluated_ext(
+                        &field_args[0],
+                        &local_tys,
+                        &self.ns_path,
+                        self.enclosing_class,
+                        &self.subst_env,
+                    )
+                    .ok()
+                    .is_some_and(|(t, _, _)| match t.decay() {
+                        CxxType::Class(acid) => self.compiler.is_same_or_base_of(bcid, acid),
+                        _ => false,
+                    });
+                arg0_is_base || field_args.len() > cls_fields.len()
+            } {
+                self.init_class_at(base_ptr, bcid, &field_args[0], scope, out)?;
+                field_args = &field_args[1..];
             } else {
                 self.construct_class_at(base_ptr, bcid, &[], is_brace, scope, out)?;
+            }
+            if let Some(base_dtor) = self.compiler.classes[bcid.0 as usize]
+                .dtor_mangled_d2
+                .clone()
+                .or_else(|| self.compiler.classes[bcid.0 as usize].dtor_mangled_d1.clone())
+            {
+                self.push_subobject_unwind_dtor(sub_eh_scope, base_ptr, base_dtor, out);
             }
         }
 
@@ -389,6 +467,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let f_addr = self.address_of_lvalue(&field_lv, f_hir);
                     if matches!(e, CxxExpr::InitList(_)) {
                         self.init_class_at(f_addr, fcid, e, scope, out)?;
+                        if let Some(fdtor) =
+                            self.compiler.classes[fcid.0 as usize].dtor_mangled_d1.clone()
+                        {
+                            self.push_subobject_unwind_dtor(sub_eh_scope, f_addr, fdtor, out);
+                        }
                         continue;
                     }
                     let f_sty = self.compiler.classes[fcid.0 as usize].hir_ty;
@@ -407,10 +490,20 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             self.convert_construct_class_at(f_addr, fcid, &val, scope, out)?;
                         }
                     }
+                    if let Some(fdtor) =
+                        self.compiler.classes[fcid.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        self.push_subobject_unwind_dtor(sub_eh_scope, f_addr, fdtor, out);
+                    }
                 }
                 (Some(fcid), None) => {
                     let f_addr = self.address_of_lvalue(&field_lv, f_hir);
                     self.construct_class_at(f_addr, fcid, &[], is_brace, scope, out)?;
+                    if let Some(fdtor) =
+                        self.compiler.classes[fcid.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        self.push_subobject_unwind_dtor(sub_eh_scope, f_addr, fdtor, out);
+                    }
                 }
                 (None, Some(CxxExpr::InitList(raw_elems))) if matches!(fty.unqualified(), CxxType::Array(..)) => {
                     let f_addr = self.address_of_lvalue(&field_lv, f_hir);
@@ -421,7 +514,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     self.init_array_at(f_addr, fty, &[], scope, out)?;
                 }
                 (None, Some(e)) => {
-                    let val = if whole_object_candidate {
+                    let value = if whole_object_candidate {
                         let (val, used) =
                             self.lower_expr_into_slots(e, &[(dest_ptr, sty)], scope, out)?;
                         if used.is_some() {
@@ -430,11 +523,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         if val.cxx_ty.decay() == own {
                             return self.copy_construct_class_at(dest_ptr, cid, &val, scope, out);
                         }
-                        val
+                        self.coerce_nonclass_val(&val, fty, scope, out)?
                     } else {
-                        self.lower_expr(e, scope, out)?
+                        self.lower_and_coerce_nonclass_init(e, fty, scope, out)?
                     };
-                    let value = self.coerce_cxx_scalar(&val, fty);
                     out.push(self.push_stmt(
                         HirStmt::Assign {
                             target: field_lv,
@@ -445,7 +537,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
                 (None, None) => {
                     if is_brace {
-                        let value = self.zero_op_for_hir(f_hir);
+                        let value = self.value_init_nonclass_op(fty, f_hir, scope, out);
                         out.push(self.push_stmt(
                             HirStmt::Assign {
                                 target: field_lv,
@@ -517,6 +609,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             );
             out.push(self.push_stmt(HirStmt::Expr(ms), scope));
         }
+        let sub_eh_scope = self.push_scope(Some(scope));
         let n_explicit = elems.len();
         for idx in 0..len as usize {
             let base = self.push_op(HirOpKind::Var(psym), elem_ptr_hir);
@@ -524,12 +617,24 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let elem_lv = HirLValue::Index { base, index };
             match (elem_ty.unqualified(), elems.get(idx)) {
                 (CxxType::Class(ecid), Some(e)) if !elem_ty.is_ref() => {
+                    let ecid = *ecid;
                     let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
-                    self.init_class_at(e_addr, *ecid, e, scope, out)?;
+                    self.init_class_at(e_addr, ecid, e, scope, out)?;
+                    if let Some(edtor) =
+                        self.compiler.classes[ecid.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        self.push_subobject_unwind_dtor(sub_eh_scope, e_addr, edtor, out);
+                    }
                 }
                 (CxxType::Class(ecid), None) if !elem_ty.is_ref() => {
+                    let ecid = *ecid;
                     let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
-                    self.construct_class_at(e_addr, *ecid, &[], true, scope, out)?;
+                    self.construct_class_at(e_addr, ecid, &[], true, scope, out)?;
+                    if let Some(edtor) =
+                        self.compiler.classes[ecid.0 as usize].dtor_mangled_d1.clone()
+                    {
+                        self.push_subobject_unwind_dtor(sub_eh_scope, e_addr, edtor, out);
+                    }
                 }
                 (CxxType::Array(..), Some(CxxExpr::InitList(sub))) => {
                     let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
@@ -539,8 +644,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     return Err("nested array elements need a braced initializer".to_string());
                 }
                 (_, Some(e)) => {
-                    let v = self.lower_expr(e, scope, out)?;
-                    let value = self.coerce_cxx_scalar(&v, &elem_ty);
+                    let value = self.lower_and_coerce_nonclass_init(e, &elem_ty, scope, out)?;
                     out.push(self.push_stmt(
                         HirStmt::Assign {
                             target: elem_lv,
@@ -549,14 +653,25 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         scope,
                     ));
                 }
-                // Already zeroed by the `memset` above.
+                // Trailing value-initialized elements: `-1` for `T C::*` data-member pointers,
+                // otherwise already zeroed by the `memset` above.
                 (_, None) => {
-                    if idx >= n_explicit {
+                    if elem_ty.is_member_data_ptr() {
+                        let neg_one = self.push_op(HirOpKind::ConstInt(-1), HirTypeTable::I64);
+                        out.push(self.push_stmt(
+                            HirStmt::Assign {
+                                target: elem_lv,
+                                value: neg_one,
+                            },
+                            scope,
+                        ));
+                    } else if idx >= n_explicit {
                         break;
                     }
                 }
             }
         }
+        self.close_scope_raii(sub_eh_scope, out, false);
         Ok(())
     }
 
@@ -593,8 +708,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.construct_class_at(f_addr, fcid, &[], is_brace, scope, out)?;
             }
         } else if let Some(de) = def_init {
-            let v = self.lower_expr(de, scope, out)?;
-            let coerced = self.coerce_cxx_scalar(&v, fty);
+            let coerced = self.lower_and_coerce_nonclass_init(de, fty, scope, out)?;
             out.push(self.push_stmt(
                 HirStmt::Assign {
                     target: field_lv,
@@ -603,7 +717,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 scope,
             ));
         } else if is_brace {
-            let value = self.zero_op_for_hir(f_hir);
+            let value = self.value_init_nonclass_op(fty, f_hir, scope, out);
             out.push(self.push_stmt(
                 HirStmt::Assign {
                     target: field_lv,
@@ -613,6 +727,71 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             ));
         }
         Ok(())
+    }
+
+    /// Coerce a lowered non-class initializer value to `target_ty` (handling 16-byte `__cxx_pmf16`
+    /// member-function pointers — including `nullptr` `{0, 0}` and `Base -> Derived` `this` adjustment —
+    /// as well as `-1` `nullptr` data-member pointers and scalars).
+    pub(super) fn coerce_nonclass_val(
+        &mut self,
+        val: &LoweredVal,
+        target_ty: &CxxType,
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<HirOpId, String> {
+        if target_ty.is_member_fn_ptr() {
+            return Ok(self
+                .coerce_or_materialize_pmf(val, target_ty, scope, out)?
+                .op);
+        }
+        Ok(self.coerce_cxx_scalar(val, target_ty))
+    }
+
+    /// Lower expression `e` as an initializer for non-class `target_ty` (resolving overloaded
+    /// `&Class::method` against expected PMF signature when applicable) and coerce to `target_ty`.
+    pub(super) fn lower_and_coerce_nonclass_init(
+        &mut self,
+        e: &CxxExpr,
+        target_ty: &CxxType,
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<HirOpId, String> {
+        if let CxxType::MemberPtr { member_ty, .. } = target_ty.unqualified()
+            && let CxxType::Function(exp_ft) = member_ty.as_ref()
+            && let CxxExpr::Unary {
+                op: UnaryOp::AddrOf,
+                expr: inner,
+            } = e
+            && let CxxExpr::Name(qn) = inner.as_ref()
+            && let Some(mp_v) =
+                self.try_lower_member_ptr_literal(qn, Some(exp_ft), scope, out)?
+        {
+            return Ok(self
+                .coerce_or_materialize_pmf(&mp_v, target_ty, scope, out)?
+                .op);
+        }
+        let val = self.lower_expr(e, scope, out)?;
+        self.coerce_nonclass_val(&val, target_ty, scope, out)
+    }
+
+    /// Value-initialize a non-class subobject (`-1` for `T C::*`, `{0, 0}` for `R (C::*)(Args...)`,
+    /// `0` / `0.0` for arithmetic and object/function pointers).
+    pub(super) fn value_init_nonclass_op(
+        &mut self,
+        ty: &CxxType,
+        hir_ty: TypeId,
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> HirOpId {
+        if ty.is_member_data_ptr() {
+            return self.push_op(HirOpKind::ConstInt(-1), HirTypeTable::I64);
+        }
+        if ty.is_member_fn_ptr() {
+            let z0 = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I64);
+            let z1 = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I64);
+            return self.materialize_pmf_pair(z0, z1, ty.decay(), scope, out).op;
+        }
+        self.zero_op_for_hir(hir_ty)
     }
 
     pub(super) fn zero_op_for_hir(&mut self, hir_ty: TypeId) -> HirOpId {
@@ -1284,9 +1463,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         .compiler
                         .expand_call_args(&minit.args, &lowerer.subst_env)?;
                     let rhs_op = if let Some(first_e) = exp.first() {
-                        let val =
-                            lowerer.lower_expr(first_e, init_scope, &mut prologue_stmts)?;
                         if fty.is_ref() {
+                            let val =
+                                lowerer.lower_expr(first_e, init_scope, &mut prologue_stmts)?;
                             lowerer.take_address_for_reference(
                                 &val,
                                 fty,
@@ -1294,7 +1473,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 &mut prologue_stmts,
                             )?
                         } else {
-                            lowerer.coerce_cxx_scalar(&val, fty)
+                            lowerer.lower_and_coerce_nonclass_init(
+                                first_e,
+                                fty,
+                                init_scope,
+                                &mut prologue_stmts,
+                            )?
                         }
                     } else {
                         let f_hir = fty.to_hir_type(
@@ -1302,7 +1486,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             &lowerer.compiler.classes,
                             &lowerer.compiler.enums,
                         );
-                        lowerer.zero_op_for_hir(f_hir)
+                        lowerer.value_init_nonclass_op(fty, f_hir, init_scope, &mut prologue_stmts)
                     };
                     prologue_stmts.push(lowerer.push_stmt(
                         HirStmt::Assign {
@@ -1317,8 +1501,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         root_scope,
                     ));
                 } else if let Some(de) = def_e {
-                    let val = lowerer.lower_expr(de, init_scope, &mut prologue_stmts)?;
-                    let rhs_op = lowerer.coerce_cxx_scalar(&val, fty);
+                    let rhs_op = lowerer.lower_and_coerce_nonclass_init(
+                        de,
+                        fty,
+                        init_scope,
+                        &mut prologue_stmts,
+                    )?;
                     prologue_stmts.push(lowerer.push_stmt(
                         HirStmt::Assign {
                             target: HirLValue::Field {

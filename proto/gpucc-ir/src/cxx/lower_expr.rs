@@ -284,33 +284,26 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 })
             }
             CxxExpr::SizeofExpr(inner) => {
-                // Unevaluated operand: snapshot state so `sizeof(Temp(1))` or `sizeof(i++)` emits zero code & zero RAII!
-                let snap_ops = self.ops.len();
-                let snap_args = self.call_args.len();
-                let snap_stmts = self.stmts.len();
-                let snap_items = self.block_items.len();
-                let snap_syms = self.symbols.len();
-                let snap_strs = self.compiler.rodata_strings.len();
-                let snap_eh_slots = self.eh_slots;
-                let snap_eh_filters = self.eh_type_filters.len();
-                let discard_scope = self.push_scope(Some(scope));
-                let mut discard = Vec::new();
-                let lv = self.lower_expr(inner, discard_scope, &mut discard)?;
-                let hty = lv.cxx_ty.non_ref().to_hir_type(
-                    &mut self.compiler.types,
-                    &self.compiler.classes,
-                    &self.compiler.enums,
-                );
-                let sz = self.compiler.types.size_of(hty);
-                self.scope_raii[discard_scope.0 as usize].clear();
-                self.ops.truncate(snap_ops);
-                self.call_args.truncate(snap_args);
-                self.stmts.truncate(snap_stmts);
-                self.block_items.truncate(snap_items);
-                self.symbols.truncate(snap_syms);
-                self.compiler.rodata_strings.truncate(snap_strs);
-                self.eh_slots = snap_eh_slots;
-                self.eh_type_filters.truncate(snap_eh_filters);
+                // Unevaluated operand (`[expr.sizeof]/1`): deduce the static type without ODR-using
+                // any referenced functions (e.g. `std::declval<T>()` or undefined SFINAE probes)!
+                let sz = if let CxxExpr::StringLit(s) = inner.as_ref() {
+                    (s.len() + 1) as u32
+                } else {
+                    let local_tys = self.collect_local_var_types(scope);
+                    let (ty, _, _) = self.compiler.infer_expr_unevaluated_ext(
+                        inner,
+                        &local_tys,
+                        &self.ns_path,
+                        self.enclosing_class,
+                        &self.subst_env,
+                    )?;
+                    let hty = ty.non_ref().to_hir_type(
+                        &mut self.compiler.types,
+                        &self.compiler.classes,
+                        &self.compiler.enums,
+                    );
+                    self.compiler.types.size_of(hty)
+                };
                 let op = self.push_op(HirOpKind::ConstInt(i64::from(sz)), HirTypeTable::U64);
                 Ok(LoweredVal {
                     op,
@@ -336,30 +329,20 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 })
             }
             CxxExpr::AlignofExpr(inner) => {
-                let snap_ops = self.ops.len();
-                let snap_args = self.call_args.len();
-                let snap_stmts = self.stmts.len();
-                let snap_items = self.block_items.len();
-                let snap_syms = self.symbols.len();
-                let snap_eh_slots = self.eh_slots;
-                let snap_eh_filters = self.eh_type_filters.len();
-                let discard_scope = self.push_scope(Some(scope));
-                let mut discard = Vec::new();
-                let lv = self.lower_expr(inner, discard_scope, &mut discard)?;
-                let hty = lv.cxx_ty.non_ref().to_hir_type(
+                let local_tys = self.collect_local_var_types(scope);
+                let (ty, _, _) = self.compiler.infer_expr_unevaluated_ext(
+                    inner,
+                    &local_tys,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                )?;
+                let hty = ty.non_ref().to_hir_type(
                     &mut self.compiler.types,
                     &self.compiler.classes,
                     &self.compiler.enums,
                 );
                 let al = self.compiler.types.align_of(hty).max(1);
-                self.scope_raii[discard_scope.0 as usize].clear();
-                self.ops.truncate(snap_ops);
-                self.call_args.truncate(snap_args);
-                self.stmts.truncate(snap_stmts);
-                self.block_items.truncate(snap_items);
-                self.symbols.truncate(snap_syms);
-                self.eh_slots = snap_eh_slots;
-                self.eh_type_filters.truncate(snap_eh_filters);
                 let op = self.push_op(HirOpKind::ConstInt(i64::from(al)), HirTypeTable::U64);
                 Ok(LoweredVal {
                     op,
@@ -3912,9 +3895,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if !self.compiler.class_groups.contains_key("std::initializer_list") || elems.is_empty() {
             return Err("initializer list requires target type context".to_string());
         }
-        let backing_scope = self.var_decl_backing_scope.unwrap_or(scope);
-        let first_val = self.lower_expr(&elems[0], scope, out)?;
-        let elem_ty = first_val.cxx_ty.decay();
+        let backing_scope = self.var_decl_backing_scope.take().unwrap_or(scope);
+        let local_tys = self.collect_local_var_types(scope);
+        let (first_ty, _, _) = self.compiler.infer_expr_unevaluated_ext(
+            &elems[0],
+            &local_tys,
+            &self.ns_path,
+            self.enclosing_class,
+            &self.subst_env,
+        )?;
+        let elem_ty = first_ty.decay();
         let elem_te = self.compiler.cxx_type_to_expr(&elem_ty);
         let cid = self.compiler.instantiate_or_get_class(
             "std::initializer_list",
@@ -3935,15 +3925,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             backing_scope,
         ));
         let dest_ptr = self.addr_of_sym(il_sym);
-        let mut pre_eval = vec![first_val];
-        for e in &elems[1..] {
-            pre_eval.push(self.lower_expr(e, scope, out)?);
-        }
-        self.populate_std_initializer_list_at(
+        self.populate_std_initializer_list_from_exprs_at(
             dest_ptr,
             cid,
             &elem_ty,
-            &pre_eval,
+            &elems,
+            scope,
             backing_scope,
             out,
         )?;
@@ -3955,12 +3942,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         })
     }
 
-    pub(super) fn populate_std_initializer_list_at(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn populate_std_initializer_list_from_exprs_at(
         &mut self,
         dest_ptr: HirOpId,
         il_cid: ClassId,
         elem_ty: &CxxType,
-        vals: &[LoweredVal],
+        exprs: &[CxxExpr],
+        eval_scope: HirScopeId,
         backing_scope: HirScopeId,
         out: &mut Vec<HirStmtId>,
     ) -> Result<(), String> {
@@ -3972,7 +3961,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             &self.compiler.enums,
         );
         let ptr_ty = self.compiler.types.intern_ptr(elem_hir);
-        let count = vals.len();
+        let count = exprs.len();
 
         let array_ptr_op = if count == 0 {
             self.push_op(HirOpKind::ConstInt(0), ptr_ty)
@@ -3988,7 +3977,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 },
                 backing_scope,
             ));
-            for (i, v) in vals.iter().enumerate() {
+            let elem_dtor = match elem_ty.unqualified() {
+                CxxType::Class(ecid) => {
+                    self.compiler.classes[ecid.0 as usize].dtor_mangled_d1.clone()
+                }
+                _ => None,
+            };
+            for (i, fe) in exprs.iter().enumerate() {
+                let elem_scope = self.push_scope(Some(eval_scope));
                 let arr_op = self.push_op(HirOpKind::Var(asym), arr_hir);
                 let idx_op = self.push_op(HirOpKind::ConstInt(i as i64), HirTypeTable::I64);
                 let elem_lv = HirLValue::Index {
@@ -3997,9 +3993,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 };
                 if let CxxType::Class(ecid) = *elem_ty.unqualified() {
                     let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
-                    self.convert_construct_class_at(e_addr, ecid, v, backing_scope, out)?;
+                    self.init_class_at(e_addr, ecid, fe, elem_scope, out)?;
                 } else {
-                    let coerced = self.coerce_cxx_scalar(v, elem_ty);
+                    let coerced =
+                        self.lower_and_coerce_nonclass_init(fe, elem_ty, elem_scope, out)?;
                     out.push(self.push_stmt(
                         HirStmt::Assign {
                             target: elem_lv,
@@ -4007,6 +4004,19 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         },
                         backing_scope,
                     ));
+                }
+                self.emit_scope_exit_raii(elem_scope, out);
+                if let Some(ref dtor) = elem_dtor {
+                    self.push_raii_action(
+                        backing_scope,
+                        super::lower_stmt::RaiiAction::ArrayElemDtor {
+                            arr_sym: asym,
+                            arr_hir,
+                            elem_hir,
+                            index: i as u32,
+                            dtor: dtor.clone(),
+                        },
+                    );
                 }
             }
             let arr_op = self.push_op(HirOpKind::Var(asym), arr_hir);
