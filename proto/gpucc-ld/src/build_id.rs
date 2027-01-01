@@ -2,14 +2,13 @@
 //!
 //! Supports `--build-id` styles:
 //! - `none`: omit `.note.gnu.build-id`,
-//! - `fast` / `tree`: 16-byte parallel SIMD BLAKE3 Merkle digest over 64 KiB output chunks,
+//! - `fast` / `tree`: 16-byte parallel SIMD BLAKE3 1 KiB-chunk RFC Merkle digest over the output image,
 //! - `md5`: 16-byte RFC 1321 MD5 digest over the output image (`md-5` crate),
 //! - `sha1` (and bare `--build-id`): 20-byte FIPS 180-4 SHA-1 digest over the output image (`sha1` crate),
 //! - `uuid`: 16-byte deterministic RFC 4122 v5 (SHA-1 content-derived) UUID over the output image,
 //! - `0x<hex>`: exact caller-supplied bytes (allowing `-` or `:` byte separators).
 
 use md5::{Digest as _, Md5};
-use rayon::prelude::*;
 use sha1::Sha1;
 
 use crate::elf::{align_up, bytes_of, Elf64Nhdr, LittleEndian, NT_GNU_BUILD_ID, U32};
@@ -166,21 +165,11 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Thread-count-invariant parallel 128-bit BLAKE3 Merkle digest over 64 KiB fixed blocks.
+/// Thread-count-invariant parallel 128-bit canonical RFC BLAKE3 1 KiB-chunk SIMD Merkle digest.
 pub fn fast_merkle_digest(data: &[u8]) -> [u8; 16] {
-    const BLOCK_SIZE: usize = 64 * 1024;
-    let leaf_hashes: Vec<blake3::Hash> = if data.is_empty() {
-        vec![blake3::hash(&[])]
-    } else {
-        data.par_chunks(BLOCK_SIZE).map(blake3::hash).collect()
-    };
-
-    let mut root = blake3::Hasher::new();
-    root.update(&(data.len() as u64).to_le_bytes());
-    for h in &leaf_hashes {
-        root.update(h.as_bytes());
-    }
-    let full = root.finalize();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_rayon(data);
+    let full = hasher.finalize();
     let mut out = [0u8; 16];
     out.copy_from_slice(&full.as_bytes()[..16]);
     out
@@ -261,5 +250,19 @@ mod tests {
         assert!(BuildIdStyle::parse("0x123").is_err());
         assert!(BuildIdStyle::parse("0xzz").is_err());
         assert!(BuildIdStyle::parse("blake3").is_err());
+    }
+
+    #[test]
+    fn fast_merkle_digest_matches_canonical_rfc_blake3() {
+        for len in [0usize, 63, 1024, 1025, 65_536, 320 * 1024] {
+            let buf: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(37) & 0xff) as u8).collect();
+            let got = fast_merkle_digest(&buf);
+            let full = blake3::hash(&buf);
+            assert_eq!(
+                &got[..],
+                &full.as_bytes()[..16],
+                "canonical RFC BLAKE3 mismatch at len={len}"
+            );
+        }
     }
 }

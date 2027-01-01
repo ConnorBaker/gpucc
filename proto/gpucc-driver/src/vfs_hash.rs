@@ -8,12 +8,17 @@
 //!   exact same path and inode.
 
 use std::fmt;
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use rustc_hash::FxHashMap;
+
+use crate::mmap_blob::{VfsBytes, open_vfs_bytes};
+
+/// Byte-length threshold (`128 KiB`) above which `blake3::Hasher::update_rayon` parallelizes the
+/// canonical 1 KiB-chunk SIMD Merkle tree across Rayon workers.
+pub const BLAKE3_RAYON_MIN_BYTES: usize = 131_072;
 
 /// 128-bit deterministic content digest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
@@ -53,10 +58,17 @@ impl ContentDigest128 {
         Self(out)
     }
 
-    /// Compute the deterministic 128-bit `blake3` digest over a raw byte slice in one shot.
+    /// Compute the deterministic 128-bit `blake3` digest over a raw byte slice in one shot,
+    /// dispatching to `blake3::Hasher::update_rayon` for inputs `>= 128 KiB`.
     #[inline]
     pub fn of_bytes(bytes: &[u8]) -> Self {
-        Self::from_blake3(blake3::hash(bytes))
+        if bytes.len() >= BLAKE3_RAYON_MIN_BYTES {
+            let mut h = blake3::Hasher::new();
+            h.update_rayon(bytes);
+            Self::from_blake3(h.finalize())
+        } else {
+            Self::from_blake3(blake3::hash(bytes))
+        }
     }
 
     pub fn to_hex(self) -> String {
@@ -103,7 +115,11 @@ impl Blake3Hasher128 {
 
     #[inline]
     pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
+        if bytes.len() >= BLAKE3_RAYON_MIN_BYTES {
+            self.0.update_rayon(bytes);
+        } else {
+            self.0.update(bytes);
+        }
     }
 
     #[inline]
@@ -131,7 +147,7 @@ impl Blake3Hasher128 {
 /// Compute deterministic 128-bit `blake3` digest over raw bytes.
 #[inline]
 pub fn hash128_bytes(bytes: &[u8]) -> ContentDigest128 {
-    ContentDigest128::from_blake3(blake3::hash(bytes))
+    ContentDigest128::of_bytes(bytes)
 }
 
 /// Compute domain-separated deterministic 128-bit `blake3` digest (`H(len(domain) || domain || len(payload) || payload)`).
@@ -147,7 +163,7 @@ pub fn hash128_domain(domain: &[u8], payload: &[u8]) -> ContentDigest128 {
 #[derive(Debug, Clone)]
 pub struct VfsBlob {
     pub digest: ContentDigest128,
-    pub bytes: Arc<[u8]>,
+    pub bytes: VfsBytes,
 }
 
 /// One resolved `#include` dependency participating in a TU's transitive include-closure digest.
@@ -175,6 +191,9 @@ pub struct VfsStats {
 struct VfsInner {
     /// Content-addressed blob store keyed **exclusively** by 128-bit content digest.
     blobs_by_digest: FxHashMap<ContentDigest128, Arc<VfsBlob>>,
+    /// Tracks the latest observed content digest per `(dev, ino)` for `mmap`-backed files so any
+    /// in-place same-inode file overwrite or truncation immediately evicts the older mapping.
+    mapped_inode_digests: FxHashMap<(u64, u64), ContentDigest128>,
     /// Cached TU artifacts (e.g. preprocessed token stream or `.o` output) keyed strictly by
     /// 128-bit transitive closure digest `(abi_digest, root_bytes_digest, include_closure_digests)`.
     closure_artifacts: FxHashMap<ContentDigest128, Arc<[u8]>>,
@@ -195,27 +214,42 @@ impl ContentHashedVfs {
         Self::default()
     }
 
-    /// Read `path` directly from disk and intern its bytes by 128-bit content hash.
+    /// Read or zero-copy `mmap` (`>= 16 KiB` regular files) `path` directly from disk and intern
+    /// its bytes by 128-bit content hash.
     ///
     /// Never short-circuits on `(path, mtime, size, ino)` metadata, guaranteeing 100% immunity to
     /// Nix `/build/source` `mtime == 1` collisions and CMake `try_compile` same-path overwrites.
     pub fn ingest_file(&self, path: &Path) -> io::Result<Arc<VfsBlob>> {
-        let raw = fs::read(path)?;
-        Ok(self.ingest_bytes(&raw))
+        let (vfs_bytes, mapped_inode) = open_vfs_bytes(path)?;
+        Ok(self.intern_vfs_bytes(vfs_bytes, mapped_inode))
     }
 
     /// Intern an in-memory byte slice into the content-addressed blob pool.
     pub fn ingest_bytes(&self, bytes: &[u8]) -> Arc<VfsBlob> {
-        let digest = hash128_domain(b"gpucc.vfs.blob.v1", bytes);
+        self.intern_vfs_bytes(VfsBytes::from_slice(bytes), None)
+    }
+
+    fn intern_vfs_bytes(
+        &self,
+        vfs_bytes: VfsBytes,
+        mapped_inode: Option<(u64, u64)>,
+    ) -> Arc<VfsBlob> {
+        let digest = hash128_domain(b"gpucc.vfs.blob.v1", &vfs_bytes);
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         guard.files_read += 1;
+        if let Some(ino_key) = mapped_inode
+            && let Some(prev_digest) = guard.mapped_inode_digests.insert(ino_key, digest)
+            && prev_digest != digest
+        {
+            guard.blobs_by_digest.remove(&prev_digest);
+        }
         if let Some(existing) = guard.blobs_by_digest.get(&digest).cloned() {
             guard.blob_dedup_hits += 1;
             return existing;
         }
         let blob = Arc::new(VfsBlob {
             digest,
-            bytes: Arc::from(bytes),
+            bytes: vfs_bytes,
         });
         guard.blobs_by_digest.insert(digest, Arc::clone(&blob));
         blob

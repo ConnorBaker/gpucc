@@ -15,12 +15,12 @@ members = [
 
 [workspace.dependencies]
 ash = { version = "0.38", default-features = false, features = ["loaded", "debug"] }
-blake3 = "1.8"
+blake3 = { version = "1.8", features = ["rayon", "mmap"] }
 cpp_demangle = "0.5"
 md-5 = "0.10"
 memmap2 = "0.9"
-object = { version = "0.38", default-features = false, features = ["elf", "read_core", "unaligned"] }
+object = { version = "0.38", default-features = false, features = ["elf", "read_core", "unaligned", "archive", "write_std"] }
 rayon = "1.10"
 rustc-hash = "2.1"
-rustix = { version = "1.1", default-features = false, features = ["std", "fs", "mm"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "fs"] }
 sha1 = "0.10"

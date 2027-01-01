@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use object::read::StringTable;
+use object::read::archive::ArchiveFile;
 use object::read::elf::{FileHeader as _, SectionHeader as _, SectionTable, Sym as _};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -22,7 +23,15 @@ use crate::elf::*;
 use crate::mmap_io::{MappedBytes, SealedMemfd};
 use crate::version_script::split_versioned_name;
 
-pub const GNU_AR_MAGIC: &[u8; 8] = b"!<arch>\n";
+pub const GNU_AR_MAGIC: &[u8; 8] = &object::archive::MAGIC;
+pub const THIN_AR_MAGIC: &[u8; 8] = &object::archive::THIN_MAGIC;
+
+#[inline]
+pub fn is_archive_magic(buf: &[u8]) -> bool {
+    buf.starts_with(&object::archive::MAGIC)
+        || buf.starts_with(&object::archive::THIN_MAGIC)
+        || buf.starts_with(&object::archive::AIX_BIG_MAGIC)
+}
 
 /// Raw owned input buffer supplied by in-memory tests or callers.
 #[derive(Debug, Clone)]
@@ -536,12 +545,12 @@ pub fn ingest_input_specs(
         let stage = cur_stage;
         let cli_order = cli_idx as u32;
         let input_slice: &[u8] = input.bytes.as_slice();
-        if input_slice.starts_with(GNU_AR_MAGIC) {
+        if is_archive_magic(input_slice) {
             let archive_id = next_archive_id;
             next_archive_id += 1;
             archive_names.push(input.name.clone());
             archive_stages.push((!whole_archive).then_some(stage));
-            let parsed_ar = parse_gnu_archive(&input.name, archive_id, input_slice)?;
+            let parsed_ar = parse_archive(&input.name, &input.bytes, input_slice)?;
 
             if whole_archive {
                 // `--whole-archive`: eagerly include and parse ALL archive object members in parallel,
@@ -562,7 +571,7 @@ pub fn ingest_input_specs(
                     direct_jobs.push((
                         obj_id,
                         display_name,
-                        Arc::clone(&input.bytes),
+                        mem.backing,
                         Some(mem.byte_range),
                     ));
                 }
@@ -592,7 +601,7 @@ pub fn ingest_input_specs(
                         archive_id,
                         member_id,
                         display_name,
-                        backing: Arc::clone(&input.bytes),
+                        backing: mem.backing,
                         byte_range: mem.byte_range,
                     });
                 }
@@ -886,11 +895,12 @@ impl ColumnarStore {
 }
 
 // ============================================================
-// GNU `.a` Archive Parser (`!<arch>\n`, `/`, `/SYM64/`, `//`)
+// `.a` Archive Parser (`object::read::archive::ArchiveFile`: GNU, `/SYM64/`, BSD, Thin)
 // ============================================================
 struct RawArchiveMember {
     header_offset: u64,
     name: String,
+    backing: Arc<MappedBytes>,
     byte_range: Range<usize>,
 }
 
@@ -900,120 +910,88 @@ struct ParsedArchive {
     members: Vec<RawArchiveMember>,
 }
 
-fn parse_gnu_archive(
+fn parse_archive(
     archive_name: &str,
-    _archive_id: u32,
+    archive_backing: &Arc<MappedBytes>,
     buf: &[u8],
 ) -> Result<ParsedArchive, LinkError> {
-    if !buf.starts_with(GNU_AR_MAGIC) {
-        return Err(LinkError::Parse(format!(
-            "{archive_name}: invalid GNU ar magic"
-        )));
-    }
+    let archive = ArchiveFile::parse(buf)
+        .map_err(|e| LinkError::Parse(format!("{archive_name}: {e}")))?;
 
-    let mut pos = 8usize;
-    let mut ext_strtab: &[u8] = &[];
     let mut has_symtab = false;
     let mut sym_entries = Vec::new();
+    if let Some(sym_iter) = archive
+        .symbols()
+        .map_err(|e| LinkError::Parse(format!("{archive_name}: {e}")))?
+    {
+        has_symtab = true;
+        for sym_res in sym_iter {
+            let sym = sym_res.map_err(|e| LinkError::Parse(format!("{archive_name}: {e}")))?;
+            let sym_name = std::str::from_utf8(sym.name())
+                .map_err(|e| LinkError::Parse(format!("{archive_name}: invalid UTF-8 symbol name: {e}")))?
+                .to_string();
+            sym_entries.push((sym_name, sym.offset().0));
+        }
+    }
+
+    let base_addr = buf.as_ptr() as usize;
+    let ar_parent = Path::new(archive_name)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty());
     let mut members = Vec::new();
 
-    while pos < buf.len() {
-        if pos & 1 == 1 {
-            pos += 1;
-            if pos >= buf.len() {
-                break;
-            }
-        }
-        // Tolerate trailing newline padding at EOF
-        if buf[pos..].iter().all(|&b| b == b'\n' || b == 0) {
-            break;
-        }
-        if pos + 60 > buf.len() {
-            return Err(LinkError::Parse(format!(
-                "{archive_name}: truncated 60-byte ar member header at 0x{pos:x}"
-            )));
-        }
+    for member_res in archive.members() {
+        let member = member_res.map_err(|e| LinkError::Parse(format!("{archive_name}: {e}")))?;
+        let raw_name = member.name();
+        let header_offset = if let Some(h) = member.header() {
+            (bytes_of(h).as_ptr() as usize - base_addr) as u64
+        } else if let Some(ah) = member.aix_header() {
+            (bytes_of(ah).as_ptr() as usize - base_addr) as u64
+        } else {
+            member.file_range().0
+        };
 
-        let header_offset = pos as u64;
-        let hdr = &buf[pos..pos + 60];
-        if &hdr[58..60] != b"`\n" {
-            return Err(LinkError::Parse(format!(
-                "{archive_name}: invalid ar header terminator at 0x{pos:x}"
-            )));
-        }
-
-        let raw_name = std::str::from_utf8(&hdr[0..16])
-            .map_err(|_| LinkError::Parse(format!("{archive_name}: non-UTF8 ar member name")))?
-            .trim_end_matches(' ');
-        let size_str = std::str::from_utf8(&hdr[48..58])
-            .map_err(|_| LinkError::Parse(format!("{archive_name}: non-UTF8 ar member size")))?
-            .trim();
-        let size: usize = size_str.parse().map_err(|_| {
-            LinkError::Parse(format!(
-                "{archive_name}: invalid ar member size '{size_str}' at 0x{pos:x}"
-            ))
-        })?;
-
-        let data_start = pos + 60;
-        let data_end = data_start.checked_add(size).ok_or_else(|| {
-            LinkError::Parse(format!("{archive_name}: ar member size overflow"))
-        })?;
-        if data_end > buf.len() {
-            return Err(LinkError::Parse(format!(
-                "{archive_name}: ar member at 0x{pos:x} extends past EOF"
-            )));
-        }
-        let body = &buf[data_start..data_end];
-        pos = data_end;
-
-        if raw_name == "/" {
-            has_symtab = true;
-            parse_gnu_symtab_32(archive_name, body, &mut sym_entries)?;
-        } else if raw_name == "/SYM64/" {
-            has_symtab = true;
-            parse_gnu_symtab_64(archive_name, body, &mut sym_entries)?;
-        } else if raw_name == "//" {
-            // Extended filename string table; Note: `gpucc --emit-archive` can emit multiple `//`
-            // blocks across appended compilation waves, so updating `ext_strtab` handles both!
-            ext_strtab = body;
-        } else if let Some(bsd_len_str) = raw_name.strip_prefix("#1/") {
-            let name_len: usize = bsd_len_str.parse().map_err(|_| {
-                LinkError::Parse(format!("{archive_name}: invalid BSD #1/ length"))
-            })?;
-            if name_len > body.len() {
-                return Err(LinkError::Parse(format!(
-                    "{archive_name}: BSD extended name exceeds member size"
-                )));
-            }
-            let mname = std::str::from_utf8(&body[..name_len])
-                .unwrap_or("<member>")
-                .trim_end_matches('\0')
+        if member.is_thin() {
+            let name_str = std::str::from_utf8(raw_name)
+                .map_err(|e| LinkError::Parse(format!("{archive_name}: non-UTF8 thin member path: {e}")))?
                 .to_string();
-            let payload = &body[name_len..];
-            if payload.starts_with(&ELFMAG) {
+            let rel_path = Path::new(&name_str);
+            let ext_path = if rel_path.is_absolute() {
+                rel_path.to_path_buf()
+            } else if let Some(parent) = ar_parent {
+                parent.join(rel_path)
+            } else {
+                rel_path.to_path_buf()
+            };
+            let ext_bytes = Arc::new(MappedBytes::open_file(&ext_path)?);
+            if ext_bytes.as_slice().starts_with(&ELFMAG) {
+                let len = ext_bytes.len();
                 members.push(RawArchiveMember {
                     header_offset,
-                    name: mname,
-                    byte_range: (data_start + name_len)..data_end,
+                    name: name_str,
+                    backing: ext_bytes,
+                    byte_range: 0..len,
                 });
             }
         } else {
-            let resolved_name = if let Some(off_str) = raw_name.strip_prefix('/') {
-                let off: usize = off_str.parse().map_err(|_| {
-                    LinkError::Parse(format!(
-                        "{archive_name}: invalid extended name offset '/{off_str}'"
-                    ))
-                })?;
-                resolve_gnu_ext_name(ext_strtab, off)?
-            } else {
-                raw_name.trim_end_matches('/').to_string()
-            };
-
+            let body = member
+                .data(buf)
+                .map_err(|e| LinkError::Parse(format!("{archive_name}: {e}")))?;
+            if matches!(raw_name, b"/" | b"//" | b"/SYM64/") {
+                continue;
+            }
             if body.starts_with(&ELFMAG) {
+                let name_str = std::str::from_utf8(raw_name)
+                    .map_err(|e| LinkError::Parse(format!("{archive_name}: non-UTF8 ar member name: {e}")))?
+                    .to_string();
+                let (off, sz) = member.file_range();
+                let start = off as usize;
+                let end = start + (sz as usize);
                 members.push(RawArchiveMember {
                     header_offset,
-                    name: resolved_name,
-                    byte_range: data_start..data_end,
+                    name: name_str,
+                    backing: Arc::clone(archive_backing),
+                    byte_range: start..end,
                 });
             }
         }
@@ -1024,101 +1002,6 @@ fn parse_gnu_archive(
         sym_entries,
         members,
     })
-}
-
-fn resolve_gnu_ext_name(ext_strtab: &[u8], off: usize) -> Result<String, LinkError> {
-    if off >= ext_strtab.len() {
-        return Err(LinkError::Parse(format!(
-            "extended ar filename offset {off} out of range ({})",
-            ext_strtab.len()
-        )));
-    }
-    let tail = &ext_strtab[off..];
-    let end = tail
-        .iter()
-        .position(|&b| b == b'\n' || b == 0)
-        .unwrap_or(tail.len());
-    let s = std::str::from_utf8(&tail[..end])
-        .map_err(|e| LinkError::Parse(format!("invalid UTF-8 in ar // table: {e}")))?;
-    Ok(s.trim_end_matches('\r').trim_end_matches('/').to_string())
-}
-
-fn parse_gnu_symtab_32(
-    archive_name: &str,
-    body: &[u8],
-    out: &mut Vec<(String, u64)>,
-) -> Result<(), LinkError> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    if body.len() < 4 {
-        return Err(LinkError::Parse(format!(
-            "{archive_name}: truncated GNU ar `/` symbol table header"
-        )));
-    }
-    let count = read_u32_be(body, 0)? as usize;
-    let offsets_end = 4usize
-        .checked_add(count.checked_mul(4).ok_or_else(|| {
-            LinkError::Parse(format!("{archive_name}: ar symtab count overflow"))
-        })?)
-        .ok_or_else(|| LinkError::Parse(format!("{archive_name}: ar symtab size overflow")))?;
-    if offsets_end > body.len() {
-        return Err(LinkError::Parse(format!(
-            "{archive_name}: truncated GNU ar `/` symbol table"
-        )));
-    }
-    let mut str_pos = offsets_end;
-    for i in 0..count {
-        let member_off = read_u32_be(body, 4 + i * 4)? as u64;
-        let sym_name = read_cstr(body, str_pos)?.to_string();
-        if body.get(str_pos + sym_name.len()) != Some(&0) {
-            return Err(LinkError::Parse(format!(
-                "{archive_name}: unterminated symbol name in GNU ar `/` symbol table"
-            )));
-        }
-        str_pos += sym_name.len() + 1;
-        out.push((sym_name, member_off));
-    }
-    Ok(())
-}
-
-fn parse_gnu_symtab_64(
-    archive_name: &str,
-    body: &[u8],
-    out: &mut Vec<(String, u64)>,
-) -> Result<(), LinkError> {
-    if body.is_empty() {
-        return Ok(());
-    }
-    if body.len() < 8 {
-        return Err(LinkError::Parse(format!(
-            "{archive_name}: truncated GNU ar `/SYM64/` symbol table header"
-        )));
-    }
-    let count = read_u64_be(body, 0)? as usize;
-    let offsets_end = 8usize
-        .checked_add(count.checked_mul(8).ok_or_else(|| {
-            LinkError::Parse(format!("{archive_name}: ar SYM64 count overflow"))
-        })?)
-        .ok_or_else(|| LinkError::Parse(format!("{archive_name}: ar SYM64 size overflow")))?;
-    if offsets_end > body.len() {
-        return Err(LinkError::Parse(format!(
-            "{archive_name}: truncated GNU ar `/SYM64/` symbol table"
-        )));
-    }
-    let mut str_pos = offsets_end;
-    for i in 0..count {
-        let member_off = read_u64_be(body, 8 + i * 8)?;
-        let sym_name = read_cstr(body, str_pos)?.to_string();
-        if body.get(str_pos + sym_name.len()) != Some(&0) {
-            return Err(LinkError::Parse(format!(
-                "{archive_name}: unterminated symbol name in GNU ar `/SYM64/` symbol table"
-            )));
-        }
-        str_pos += sym_name.len() + 1;
-        out.push((sym_name, member_off));
-    }
-    Ok(())
 }
 
 fn scan_archive_syms_parallel(
