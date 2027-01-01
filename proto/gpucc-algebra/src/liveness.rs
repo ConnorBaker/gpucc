@@ -28,6 +28,16 @@ impl LivenessGenKill {
         kill_def: 0,
     };
 
+    /// Additive $\oplus$-identity (kills all 64 slots, generates none):
+    /// `ZERO.join(x) == x == x.join(ZERO)` and `ZERO.combine_const(x) == ZERO`.
+    pub const ZERO: Self = Self {
+        gen_use: 0,
+        kill_def: u64::MAX,
+    };
+
+    /// Multiplicative $\otimes$-identity (`(0, 0)`).
+    pub const ONE: Self = Self::IDENTITY;
+
     #[inline(always)]
     pub const fn new(gen_use: u64, kill_def: u64) -> Self {
         Self { gen_use, kill_def }
@@ -93,23 +103,25 @@ impl CopyMonoid for LivenessGenKill {
 
 pub const INLINE_WORDS: usize = 8; // 512 vregs inline with zero heap allocation!
 
-/// Arbitrary-width canonical bitset for virtual register liveness.
+/// Arbitrary-width canonical bitset for virtual register liveness (closed under finite and
+/// co-finite set algebra via `tail_fill`: `0` for finite sets, `u64::MAX` for co-finite sets).
 #[derive(Clone, Debug, Eq)]
 pub struct VRegBitSet {
     pub inline: [u64; INLINE_WORDS],
     pub overflow: Vec<u64>,
+    pub tail_fill: u64,
 }
 
 impl PartialEq for VRegBitSet {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        if self.inline != other.inline {
+        if self.inline != other.inline || self.tail_fill != other.tail_fill {
             return false;
         }
         let max_o = self.overflow.len().max(other.overflow.len());
         for k in 0..max_o {
-            let a = self.overflow.get(k).copied().unwrap_or(0);
-            let b = other.overflow.get(k).copied().unwrap_or(0);
+            let a = self.overflow.get(k).copied().unwrap_or(self.tail_fill);
+            let b = other.overflow.get(k).copied().unwrap_or(other.tail_fill);
             if a != b {
                 return false;
             }
@@ -122,10 +134,11 @@ impl core::hash::Hash for VRegBitSet {
     #[inline]
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.inline.hash(state);
+        self.tail_fill.hash(state);
         let eff_len = self
             .overflow
             .iter()
-            .rposition(|&w| w != 0)
+            .rposition(|&w| w != self.tail_fill)
             .map_or(0, |idx| idx + 1);
         self.overflow[..eff_len].hash(state);
     }
@@ -144,6 +157,18 @@ impl VRegBitSet {
         Self {
             inline: [0; INLINE_WORDS],
             overflow: Vec::new(),
+            tail_fill: 0,
+        }
+    }
+
+    /// Universal virtual-register set ($\mathbb{N}$: every bit `0..` set to `1`), serving as
+    /// the exact identity element for arbitrary-width [`Self::bit_and`] intersection.
+    #[inline]
+    pub const fn universe() -> Self {
+        Self {
+            inline: [u64::MAX; INLINE_WORDS],
+            overflow: Vec::new(),
+            tail_fill: u64::MAX,
         }
     }
 
@@ -168,9 +193,29 @@ impl VRegBitSet {
         } else {
             let ow = w - INLINE_WORDS;
             if ow >= self.overflow.len() {
-                self.overflow.resize(ow + 1, 0);
+                self.overflow.resize(ow + 1, self.tail_fill);
             }
             self.overflow[ow] |= mask;
+            self.trim_canonical();
+        }
+    }
+
+    #[inline]
+    pub fn clear_bit(&mut self, bit: usize) {
+        let w = bit / 64;
+        let mask = 1u64 << (bit % 64);
+        if w < INLINE_WORDS {
+            self.inline[w] &= !mask;
+        } else {
+            let ow = w - INLINE_WORDS;
+            if ow >= self.overflow.len() {
+                if self.tail_fill == 0 {
+                    return;
+                }
+                self.overflow.resize(ow + 1, self.tail_fill);
+            }
+            self.overflow[ow] &= !mask;
+            self.trim_canonical();
         }
     }
 
@@ -182,12 +227,12 @@ impl VRegBitSet {
             (self.inline[w] & mask) != 0
         } else {
             let ow = w - INLINE_WORDS;
-            self.overflow.get(ow).copied().unwrap_or(0) & mask != 0
+            self.overflow.get(ow).copied().unwrap_or(self.tail_fill) & mask != 0
         }
     }
 
     fn trim_canonical(&mut self) {
-        while self.overflow.last() == Some(&0) {
+        while self.overflow.last() == Some(&self.tail_fill) {
             self.overflow.pop();
         }
     }
@@ -204,13 +249,44 @@ impl VRegBitSet {
         let mut overflow = Vec::new();
         if max_o > 0 {
             overflow.resize(max_o, 0);
-            for k in 0..max_o {
-                let a = self.overflow.get(k).copied().unwrap_or(0);
-                let b = other.overflow.get(k).copied().unwrap_or(0);
-                overflow[k] = a | b;
+            for (k, slot) in overflow.iter_mut().enumerate() {
+                let a = self.overflow.get(k).copied().unwrap_or(self.tail_fill);
+                let b = other.overflow.get(k).copied().unwrap_or(other.tail_fill);
+                *slot = a | b;
             }
         }
-        let mut res = Self { inline, overflow };
+        let mut res = Self {
+            inline,
+            overflow,
+            tail_fill: self.tail_fill | other.tail_fill,
+        };
+        res.trim_canonical();
+        res
+    }
+
+    #[inline]
+    pub fn bit_and(&self, other: &Self) -> Self {
+        let mut inline = [0u64; INLINE_WORDS];
+        let mut i = 0;
+        while i < INLINE_WORDS {
+            inline[i] = self.inline[i] & other.inline[i];
+            i += 1;
+        }
+        let max_o = self.overflow.len().max(other.overflow.len());
+        let mut overflow = Vec::new();
+        if max_o > 0 {
+            overflow.resize(max_o, 0);
+            for (k, slot) in overflow.iter_mut().enumerate() {
+                let a = self.overflow.get(k).copied().unwrap_or(self.tail_fill);
+                let b = other.overflow.get(k).copied().unwrap_or(other.tail_fill);
+                *slot = a & b;
+            }
+        }
+        let mut res = Self {
+            inline,
+            overflow,
+            tail_fill: self.tail_fill & other.tail_fill,
+        };
         res.trim_canonical();
         res
     }
@@ -220,14 +296,17 @@ impl VRegBitSet {
         for i in 0..INLINE_WORDS {
             self.inline[i] |= other.inline[i];
         }
-        if !other.overflow.is_empty() {
-            if self.overflow.len() < other.overflow.len() {
-                self.overflow.resize(other.overflow.len(), 0);
+        let max_o = self.overflow.len().max(other.overflow.len());
+        if max_o > 0 {
+            if self.overflow.len() < max_o {
+                self.overflow.resize(max_o, self.tail_fill);
             }
-            for (k, &v) in other.overflow.iter().enumerate() {
-                self.overflow[k] |= v;
+            for (k, slot) in self.overflow.iter_mut().enumerate() {
+                let b = other.overflow.get(k).copied().unwrap_or(other.tail_fill);
+                *slot |= b;
             }
         }
+        self.tail_fill |= other.tail_fill;
         self.trim_canonical();
     }
 
@@ -240,18 +319,30 @@ impl VRegBitSet {
             inline[i] = self.inline[i] | (other.inline[i] & !not_mask.inline[i]);
             i += 1;
         }
-        let max_o = self.overflow.len().max(other.overflow.len());
+        let max_o = self
+            .overflow
+            .len()
+            .max(other.overflow.len())
+            .max(not_mask.overflow.len());
         let mut overflow = Vec::new();
         if max_o > 0 {
             overflow.resize(max_o, 0);
-            for k in 0..max_o {
-                let a = self.overflow.get(k).copied().unwrap_or(0);
-                let b = other.overflow.get(k).copied().unwrap_or(0);
-                let c = not_mask.overflow.get(k).copied().unwrap_or(0);
-                overflow[k] = a | (b & !c);
+            for (k, slot) in overflow.iter_mut().enumerate() {
+                let a = self.overflow.get(k).copied().unwrap_or(self.tail_fill);
+                let b = other.overflow.get(k).copied().unwrap_or(other.tail_fill);
+                let c = not_mask
+                    .overflow
+                    .get(k)
+                    .copied()
+                    .unwrap_or(not_mask.tail_fill);
+                *slot = a | (b & !c);
             }
         }
-        let mut res = Self { inline, overflow };
+        let mut res = Self {
+            inline,
+            overflow,
+            tail_fill: self.tail_fill | (other.tail_fill & !not_mask.tail_fill),
+        };
         res.trim_canonical();
         res
     }
@@ -321,7 +412,9 @@ impl LivenessTransfer {
     /// Extract a 16-byte [`LivenessGenKill`] when all set bits fit inside `0..64`.
     #[inline]
     pub fn as_gen_kill64(&self) -> Option<LivenessGenKill> {
-        if self.gen_use.overflow.iter().all(|&w| w == 0)
+        if self.gen_use.tail_fill == 0
+            && self.kill_def.tail_fill == 0
+            && self.gen_use.overflow.iter().all(|&w| w == 0)
             && self.kill_def.overflow.iter().all(|&w| w == 0)
             && self.gen_use.inline[1..].iter().all(|&w| w == 0)
             && self.kill_def.inline[1..].iter().all(|&w| w == 0)
@@ -333,6 +426,31 @@ impl LivenessTransfer {
         } else {
             None
         }
+    }
+
+    /// Semiring additive branch-join `self ⊕ other = (g1 | g2, k1 & k2)`:
+    /// `(self ⊕ other).apply(X) == self.apply(X) | other.apply(X)`.
+    #[inline]
+    pub fn join(&self, other: &Self) -> Self {
+        Self {
+            gen_use: self.gen_use.bit_or(&other.gen_use),
+            kill_def: self.kill_def.bit_and(&other.kill_def),
+        }
+    }
+
+    /// 0-trip `while` Kleene closure `L* = 1 ⊕ L = (gen_use, ∅)`.
+    #[inline]
+    pub fn kleene_star(&self) -> Self {
+        Self {
+            gen_use: self.gen_use.clone(),
+            kill_def: VRegBitSet::empty(),
+        }
+    }
+
+    /// 1+-trip `do-while` Kleene-plus closure `L+ = L ⊗ L* = L`.
+    #[inline]
+    pub fn kleene_plus(&self) -> Self {
+        self.clone()
     }
 
     /// Evaluate `live_in = gen_use | (live_out & !kill_def)`.
