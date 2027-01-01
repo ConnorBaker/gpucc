@@ -189,6 +189,8 @@ pub struct LayoutOptions {
     pub output_kind: OutputKind,
     pub base_addr: u64,
     pub entry_symbol: String,
+    pub init_symbol: Option<String>,
+    pub fini_symbol: Option<String>,
     pub soname: Option<String>,
     pub rpaths: Vec<String>,
     pub dynamic_linker: Option<String>,
@@ -3529,7 +3531,7 @@ pub fn build_layout(
             global_syms.by_name.get(sym_name).and_then(|&gi| {
                 match global_syms.entries[gi].resolution {
                     SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
-                        if d.sec_id.is_some_and(|s| gc.live_secs[s as usize]) =>
+                        if d.sec_id.is_none_or(|s| gc.live_secs[s as usize]) =>
                     {
                         Some(gi as u32)
                     }
@@ -3548,10 +3550,18 @@ pub fn build_layout(
         if let Some(roff) = runpath_off {
             dyn_tags.push(DynTagKind::Const(DT_RUNPATH, roff as u64));
         }
-        if has_init_sec && let Some(gi) = live_def_gsym("_init") {
+        if let Some(ref init_sym) = opts.init_symbol {
+            if let Some(gi) = live_def_gsym(init_sym) {
+                dyn_tags.push(DynTagKind::InitVma(gi));
+            }
+        } else if has_init_sec && let Some(gi) = live_def_gsym("_init") {
             dyn_tags.push(DynTagKind::InitVma(gi));
         }
-        if has_fini_sec && let Some(gi) = live_def_gsym("_fini") {
+        if let Some(ref fini_sym) = opts.fini_symbol {
+            if let Some(gi) = live_def_gsym(fini_sym) {
+                dyn_tags.push(DynTagKind::FiniVma(gi));
+            }
+        } else if has_fini_sec && let Some(gi) = live_def_gsym("_fini") {
             dyn_tags.push(DynTagKind::FiniVma(gi));
         }
         if has_init_array {

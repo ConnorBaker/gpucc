@@ -1083,6 +1083,520 @@ fn cli_build_system_flags() {
     assert!(gpucc_ld_err(&["--definitely-not-an-option", s(&order), "-o", s(&out("x"))]).contains("unrecognized option"));
 }
 
+/// Build a minimal symbol-table-less GNU `.a` archive (`!<arch>\n` + 60-byte member headers).
+fn build_plain_archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut ar = b"!<arch>\n".to_vec();
+    for &(name, data) in members {
+        if ar.len() % 2 != 0 {
+            ar.push(b'\n');
+        }
+        let ident = format!("{name}/");
+        let hdr = format!(
+            "{ident:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "0", "0", "0", "100644", data.len()
+        );
+        assert_eq!(hdr.len(), 60);
+        ar.extend_from_slice(hdr.as_bytes());
+        ar.extend_from_slice(data);
+    }
+    ar
+}
+
+#[test]
+fn dt_init_and_dt_fini_override_gc_roots_archive_extraction_and_cli() {
+    use gpucc_ld::VersionScript;
+
+    // `crti.o`-like object providing `.init` (`_init`) and `.fini` (`_fini`).
+    let mut crti = ObjBuilder::aarch64();
+    let s_init = crti.sec(".init", AX, 4, &a64(&[A64_RET]));
+    let s_fini = crti.sec(".fini", AX, 4, &a64(&[A64_RET]));
+    crti.def("_init", STB_GLOBAL, STT_FUNC, s_init, 0, 4);
+    crti.def("_fini", STB_GLOBAL, STT_FUNC, s_fini, 0, 4);
+    let crti_bytes = crti.build();
+
+    // `numa.o`-like object: exported `numa_available`, STV_HIDDEN `numa_init` in `.text.numa_init`,
+    // version-script-hidden `numa_fini` in `.text.numa_fini`, and unreferenced `dead_helper`.
+    let mut numa = ObjBuilder::aarch64();
+    let s_api = numa.sec(".text.numa_available", AX, 4, &a64(&[A64_RET]));
+    let s_ninit = numa.sec(".text.numa_init", AX, 4, &a64(&[A64_NOP, A64_RET]));
+    let s_nfini = numa.sec(".text.numa_fini", AX, 4, &a64(&[A64_NOP, A64_NOP, A64_RET]));
+    let s_dead = numa.sec(".text.dead_helper", AX, 4, &a64(&[A64_NOP, A64_NOP, A64_NOP, A64_RET]));
+    numa.def("numa_available", STB_GLOBAL, STT_FUNC, s_api, 0, 4);
+    let sym_ninit = numa.def("numa_init", STB_GLOBAL, STT_FUNC, s_ninit, 0, 8);
+    numa.set_visibility(sym_ninit, STV_HIDDEN);
+    numa.def("numa_fini", STB_GLOBAL, STT_FUNC, s_nfini, 0, 12);
+    let sym_dead = numa.def("dead_helper", STB_GLOBAL, STT_FUNC, s_dead, 0, 16);
+    numa.set_visibility(sym_dead, STV_HIDDEN);
+    let numa_bytes = numa.build();
+
+    let vs = VersionScript::parse(
+        "libnuma.ver",
+        b"libnuma_1.1 { global: numa_available; local: *; };",
+    )
+    .unwrap();
+
+    // 1. Default (`init_symbol = None`, `fini_symbol = None`): `DT_INIT` = `_init`, `DT_FINI` = `_fini`,
+    //    and `--gc-sections` strips unreferenced hidden `numa_init`, `numa_fini`, and `dead_helper`.
+    let default_cfg = LinkerConfig {
+        output_kind: OutputKind::SharedLib,
+        gc_sections: true,
+        icf: IcfMode::Safe,
+        version_script: Some(vs.clone()),
+        ..LinkerConfig::default()
+    };
+    let (_, def_elf) = link_ok(
+        &[raw("crti.o", crti_bytes.clone()), raw("numa.o", numa_bytes.clone())],
+        &default_cfg,
+    );
+    let def_dyn = def_elf.dynamic();
+    assert_eq!(
+        def_dyn.iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(def_elf.sym("_init").value)
+    );
+    assert_eq!(
+        def_dyn.iter().find(|&&(t, _)| t == DT_FINI).map(|&(_, v)| v),
+        Some(def_elf.sym("_fini").value)
+    );
+    assert!(def_elf.try_sym("numa_init").is_none(), "unreferenced without -init");
+    assert!(def_elf.try_sym("numa_fini").is_none(), "unreferenced without -fini");
+
+    // 2. `-init numa_init -fini numa_fini` with `--gc-sections` + `--icf=safe` + `--version-script`:
+    //    keeps `numa_init` and `numa_fini` alive, strips `dead_helper`, and overrides `_init`/`_fini`!
+    let custom_cfg = LinkerConfig {
+        init_symbol: Some("numa_init".to_string()),
+        fini_symbol: Some("numa_fini".to_string()),
+        ..default_cfg.clone()
+    };
+    let (_, cust_elf) = link_ok(
+        &[raw("crti.o", crti_bytes.clone()), raw("numa.o", numa_bytes.clone())],
+        &custom_cfg,
+    );
+    let cust_dyn = cust_elf.dynamic();
+    let vma_ninit = cust_elf.sym("numa_init").value;
+    let vma_nfini = cust_elf.sym("numa_fini").value;
+    assert_ne!(vma_ninit, cust_elf.sym("_init").value);
+    assert_ne!(vma_nfini, cust_elf.sym("_fini").value);
+    assert_eq!(
+        cust_dyn.iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(vma_ninit)
+    );
+    assert_eq!(
+        cust_dyn.iter().find(|&&(t, _)| t == DT_FINI).map(|&(_, v)| v),
+        Some(vma_nfini)
+    );
+    assert!(cust_elf.try_sym("dead_helper").is_none(), "dead_helper must still be GC'd");
+
+    // 3. Works WITHOUT `.init` / `.fini` sections (`-nostartfiles` / no `crti.o`).
+    let (_, no_crti_elf) = link_ok(&[raw("numa.o", numa_bytes.clone())], &custom_cfg);
+    let no_crti_dyn = no_crti_elf.dynamic();
+    assert!(no_crti_elf.sec(".init").is_none() && no_crti_elf.sec(".fini").is_none());
+    assert_eq!(
+        no_crti_dyn.iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(no_crti_elf.sym("numa_init").value)
+    );
+    assert_eq!(
+        no_crti_dyn.iter().find(|&&(t, _)| t == DT_FINI).map(|&(_, v)| v),
+        Some(no_crti_elf.sym("numa_fini").value)
+    );
+
+    // 4. Archive extraction: `-init ar_init_fn` extracts `ar_init.o` from `.a` without pulling `ar_unused.o`.
+    let ar_init_bytes = func_obj("ar_init_fn", None, 1).build();
+    let ar_unused_bytes = func_obj("ar_unused_fn", None, 2).build();
+    let ar_bytes = build_plain_archive(&[
+        ("ar_init.o", &ar_init_bytes),
+        ("ar_unused.o", &ar_unused_bytes),
+    ]);
+    let ar_cfg = LinkerConfig {
+        output_kind: OutputKind::SharedLib,
+        gc_sections: true,
+        init_symbol: Some("ar_init_fn".to_string()),
+        ..LinkerConfig::default()
+    };
+    let (ar_out, ar_elf) = link_ok(
+        &[raw("numa.o", numa_bytes.clone()), raw("libinit.a", ar_bytes)],
+        &ar_cfg,
+    );
+    assert_eq!(ar_out.stats.extracted_archive_members, 1);
+    assert!(ar_elf.try_sym("ar_unused_fn").is_none());
+    assert_eq!(
+        ar_elf.dynamic().iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(ar_elf.sym("ar_init_fn").value)
+    );
+
+    // 5. Missing `-init` / `-fini` symbol under `-z defs`: does NOT error, omits `DT_INIT`/`DT_FINI`,
+    //    and does NOT emit `SHN_UNDEF` entries into `.symtab` or `.dynsym`.
+    let missing_cfg = LinkerConfig {
+        output_kind: OutputKind::SharedLib,
+        no_undefined: true,
+        init_symbol: Some("nonexistent_init".to_string()),
+        fini_symbol: Some("nonexistent_fini".to_string()),
+        ..LinkerConfig::default()
+    };
+    let (_, miss_elf) = link_ok(
+        &[raw("crti.o", crti_bytes.clone()), raw("numa.o", numa_bytes.clone())],
+        &missing_cfg,
+    );
+    assert!(!miss_elf.dynamic().iter().any(|&(t, _)| t == DT_INIT || t == DT_FINI));
+    assert!(miss_elf.try_sym("nonexistent_init").is_none());
+    assert!(miss_elf.try_dynsym("nonexistent_init").is_none());
+
+    // 6. `gpucc-ld` CLI flag spellings (`-init`, `-init=`, `--init`, `--init=`, `-fini`, `-fini=`,
+    //    `--fini`, `--fini=`) with last-flag-wins semantics.
+    let dir = test_dir(SUITE, "init-fini-cli");
+    let crti_p = dir.join("crti.o");
+    let numa_p = dir.join("numa.o");
+    fs::write(&crti_p, &crti_bytes).unwrap();
+    fs::write(&numa_p, &numa_bytes).unwrap();
+    let so1 = dir.join("cli1.so");
+    let so2 = dir.join("cli2.so");
+    gpucc_ld(&[
+        "-shared",
+        "--gc-sections",
+        "-init",
+        "overridden_a",
+        "-init=overridden_b",
+        "--init",
+        "overridden_c",
+        "--init=numa_init",
+        "-fini=overridden_x",
+        "--fini=overridden_y",
+        "-fini",
+        "overridden_z",
+        "--fini",
+        "numa_fini",
+        s(&crti_p),
+        s(&numa_p),
+        "-o",
+        s(&so1),
+    ]);
+    gpucc_ld(&[
+        "-shared",
+        "--gc-sections",
+        "-init",
+        "numa_init",
+        "-fini",
+        "numa_fini",
+        s(&crti_p),
+        s(&numa_p),
+        "-o",
+        s(&so2),
+    ]);
+    let cli_bytes = fs::read(&so1).unwrap();
+    assert_eq!(cli_bytes, fs::read(&so2).unwrap());
+    let cli_elf = Elf::parse(&cli_bytes);
+    assert_eq!(
+        cli_elf.dynamic().iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(cli_elf.sym("numa_init").value)
+    );
+    assert_eq!(
+        cli_elf.dynamic().iter().find(|&&(t, _)| t == DT_FINI).map(|&(_, v)| v),
+        Some(cli_elf.sym("numa_fini").value)
+    );
+    for bad in [&["-init"][..], &["-init="], &["--fini"], &["--fini="]] {
+        let mut args = vec!["-shared", s(&numa_p), "-o", s(&so2)];
+        args.extend_from_slice(bad);
+        assert!(gpucc_ld_err(&args).contains("requires a symbol name"));
+    }
+}
+
+/// Build a GNU `.a` archive WITH an explicit `/` 32-bit big-endian symbol index (`!<arch>\n` + `/`).
+fn build_gnu_symtab_archive(members: &[(&str, &[u8], &[&str])]) -> Vec<u8> {
+    let mut str_bytes = Vec::new();
+    let mut sym_count = 0u32;
+    for &(_, _, syms) in members {
+        for &sym in syms {
+            str_bytes.extend_from_slice(sym.as_bytes());
+            str_bytes.push(0);
+            sym_count += 1;
+        }
+    }
+    let symtab_body_len = 4 + (sym_count as usize) * 4 + str_bytes.len();
+    let mut first_member_off = 8 + 60 + symtab_body_len;
+    if first_member_off % 2 != 0 {
+        first_member_off += 1;
+    }
+
+    let mut member_offsets = Vec::with_capacity(members.len());
+    let mut cur_off = first_member_off;
+    for &(_, data, _) in members {
+        if cur_off % 2 != 0 {
+            cur_off += 1;
+        }
+        member_offsets.push(cur_off as u32);
+        cur_off += 60 + data.len();
+    }
+
+    let mut symtab_body = Vec::with_capacity(symtab_body_len);
+    symtab_body.extend_from_slice(&sym_count.to_be_bytes());
+    for (m_idx, &(_, _, syms)) in members.iter().enumerate() {
+        for _ in syms {
+            symtab_body.extend_from_slice(&member_offsets[m_idx].to_be_bytes());
+        }
+    }
+    symtab_body.extend_from_slice(&str_bytes);
+
+    let mut ar = b"!<arch>\n".to_vec();
+    let sym_hdr = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        "/", "0", "0", "0", "0", symtab_body.len()
+    );
+    assert_eq!(sym_hdr.len(), 60);
+    ar.extend_from_slice(sym_hdr.as_bytes());
+    ar.extend_from_slice(&symtab_body);
+
+    for (m_idx, &(name, data, _)) in members.iter().enumerate() {
+        if ar.len() % 2 != 0 {
+            ar.push(b'\n');
+        }
+        assert_eq!(ar.len() as u32, member_offsets[m_idx]);
+        let ident = format!("{name}/");
+        let hdr = format!(
+            "{ident:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+            "0", "0", "0", "100644", data.len()
+        );
+        assert_eq!(hdr.len(), 60);
+        ar.extend_from_slice(hdr.as_bytes());
+        ar.extend_from_slice(data);
+    }
+    ar
+}
+
+#[test]
+fn redteam_init_fini_libnuma_symver_icf_all_positional_archives_pie_and_weak_undef() {
+    use gpucc_ld::VersionScript;
+
+    // 1. TRAP 1 (`libnuma.so` `.symver` + `--version-script` `local: *;` + `STV_HIDDEN` +
+    //    `--gc-sections` + `--icf=all`):
+    let mut crti = ObjBuilder::aarch64();
+    let s_init = crti.sec(".init", AX, 4, &a64(&[A64_RET]));
+    let s_fini = crti.sec(".fini", AX, 4, &a64(&[A64_RET]));
+    crti.def("_init", STB_GLOBAL, STT_FUNC, s_init, 0, 4);
+    crti.def("_fini", STB_GLOBAL, STT_FUNC, s_fini, 0, 4);
+    let crti_bytes = crti.build();
+
+    let mut numa = ObjBuilder::aarch64();
+    let s_avail = numa.sec(".text.numa_available", AX, 4, &a64(&[A64_RET]));
+    let s_v1 = numa.sec(".text.sched_v1", AX, 4, &a64(&[A64_NOP, A64_RET]));
+    let s_v2 = numa.sec(".text.sched_v2", AX, 4, &a64(&[A64_NOP, A64_NOP, A64_RET]));
+    // Identical body to `s_twin` so `--icf=all` actively folds `s_ninit` with `s_twin`!
+    let init_body = a64(&[0xd280_0540, A64_RET]); // mov x0, #42; ret
+    let s_ninit = numa.sec(".text.numa_init", AX, 4, &init_body);
+    let s_twin = numa.sec(".text.exported_twin", AX, 4, &init_body);
+    let s_nfini = numa.sec(".text.numa_fini", AX, 4, &a64(&[0xd280_0000, A64_RET]));
+    let s_dead = numa.sec(".text.dead_fn", AX, 4, &a64(&[A64_NOP, A64_NOP, A64_NOP, A64_RET]));
+
+    numa.def("numa_available", STB_GLOBAL, STT_FUNC, s_avail, 0, 4);
+    numa.def(
+        "numa_sched_getaffinity@libnuma_1.1",
+        STB_GLOBAL,
+        STT_FUNC,
+        s_v1,
+        0,
+        8,
+    );
+    numa.def(
+        "numa_sched_getaffinity@@libnuma_1.2",
+        STB_GLOBAL,
+        STT_FUNC,
+        s_v2,
+        0,
+        12,
+    );
+    numa.def("exported_twin", STB_GLOBAL, STT_FUNC, s_twin, 0, 8);
+    let sym_ninit = numa.def("numa_init", STB_GLOBAL, STT_FUNC, s_ninit, 0, 8);
+    numa.set_visibility(sym_ninit, STV_HIDDEN);
+    // `numa_fini` starts `STV_DEFAULT`, demoted strictly by `local: *;` in `--version-script`.
+    numa.def("numa_fini", STB_GLOBAL, STT_FUNC, s_nfini, 0, 8);
+    numa.def("dead_fn", STB_GLOBAL, STT_FUNC, s_dead, 0, 16);
+    let numa_bytes = numa.build();
+
+    let vs = VersionScript::parse(
+        "versions.ldscript",
+        b"libnuma_1.1 {\n  global:\n    numa_available;\n    exported_twin;\n    numa_sched_getaffinity;\n  local:\n    *;\n};\n\
+          libnuma_1.2 {\n  global:\n    numa_sched_getaffinity;\n} libnuma_1.1;\n",
+    )
+    .unwrap();
+
+    let icf_all_cfg = LinkerConfig {
+        output_kind: OutputKind::SharedLib,
+        gc_sections: true,
+        icf: IcfMode::All,
+        init_symbol: Some("numa_init".to_string()),
+        fini_symbol: Some("numa_fini".to_string()),
+        version_script: Some(vs),
+        ..LinkerConfig::default()
+    };
+    let (numa_out, numa_elf) = link_ok(
+        &[raw("crti.o", crti_bytes.clone()), raw("numa.o", numa_bytes)],
+        &icf_all_cfg,
+    );
+    assert!(
+        numa_out.stats.icf_folded_sections >= 1,
+        "--icf=all must fold identical .text.numa_init and .text.exported_twin"
+    );
+    // Neither `numa_init` nor `numa_fini` may leak into `.dynsym`!
+    assert!(
+        numa_elf.try_dynsym("numa_init").is_none(),
+        "STV_HIDDEN numa_init must NOT appear in .dynsym"
+    );
+    assert!(
+        numa_elf.try_dynsym("numa_fini").is_none(),
+        "version-script local:* numa_fini must NOT appear in .dynsym"
+    );
+    assert!(numa_elf.try_dynsym("numa_available").is_some());
+    assert_eq!(
+        numa_elf.dynsym.iter().filter(|s| s.name == "numa_sched_getaffinity").count(),
+        2,
+        "both @libnuma_1.1 and @@libnuma_1.2 .symver definitions must be exported in .dynsym"
+    );
+    // In `.symtab`, `STV_HIDDEN` `numa_init` stays `STB_GLOBAL` + `STV_HIDDEN` (matching GNU `ld`
+    // / `lld`), while `STV_DEFAULT` `numa_fini` demoted by `--version-script` `local: *;` becomes `STB_LOCAL`.
+    let sym_ni = numa_elf.sym("numa_init");
+    let sym_nf = numa_elf.sym("numa_fini");
+    assert_eq!(sym_ni.bind(), STB_GLOBAL);
+    assert_eq!(sym_ni.other & 0x3, STV_HIDDEN);
+    assert_eq!(sym_nf.bind(), STB_LOCAL);
+    assert!(numa_elf.try_sym("dead_fn").is_none());
+    let dyn_tags = numa_elf.dynamic();
+    assert_eq!(
+        dyn_tags.iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(sym_ni.value)
+    );
+    assert_eq!(
+        dyn_tags.iter().find(|&&(t, _)| t == DT_FINI).map(|&(_, v)| v),
+        Some(sym_nf.value)
+    );
+    // Verify zero dynamic relocations overwrite `.dynamic` (ld.so adds load bias `l_addr` once).
+    let dyn_sh = numa_elf.sec(".dynamic").expect(".dynamic section");
+    for r in numa_elf.all_relas() {
+        assert!(
+            r.offset < dyn_sh.addr || r.offset >= dyn_sh.addr + dyn_sh.size,
+            "unexpected dynamic relocation at {:#x} inside .dynamic ({:#x}..{:#x})",
+            r.offset,
+            dyn_sh.addr,
+            dyn_sh.addr + dyn_sh.size
+        );
+    }
+
+    // 2. TRAP 2A: Positional single-pass `.a` archive extraction WITHOUT `--start-group`:
+    //    `[libinit.a, libhelper.a, main.o]` where `libinit.a` precedes `main.o` at Stage 0 and
+    //    `arch_init.o` inside `libinit.a` references `arch_helper` inside `libhelper.a` at Stage 1!
+    let mut arch_init_obj = ObjBuilder::aarch64();
+    let s_ai = arch_init_obj.sec(".text.arch_init", AX, 4, &a64(&[A64_BL, A64_RET]));
+    arch_init_obj.def("arch_init", STB_GLOBAL, STT_FUNC, s_ai, 0, 8);
+    let u_helper = arch_init_obj.undef("arch_helper", STB_GLOBAL);
+    arch_init_obj.reloc(s_ai, 0, u_helper, R_AARCH64_CALL26, 0);
+    let arch_init_b = arch_init_obj.build();
+
+    let arch_unused_b = func_obj("arch_unused", None, 1).build();
+    let arch_helper_b = func_obj("arch_helper", None, 2).build();
+    let arch_fini_b = func_obj("arch_fini", None, 3).build();
+
+    let libinit_ar = build_gnu_symtab_archive(&[
+        ("arch_init.o", &arch_init_b, &["arch_init"]),
+        ("arch_unused.o", &arch_unused_b, &["arch_unused"]),
+    ]);
+    let libhelper_ar = build_gnu_symtab_archive(&[
+        ("arch_helper.o", &arch_helper_b, &["arch_helper"]),
+        ("arch_fini.o", &arch_fini_b, &["arch_fini"]),
+    ]);
+
+    let mut pie_main = ObjBuilder::aarch64();
+    let s_start = pie_main.sec(".text._start", AX, 4, &a64(&[A64_RET]));
+    pie_main.def("_start", STB_GLOBAL, STT_FUNC, s_start, 0, 4);
+    let pie_main_b = pie_main.build();
+
+    // 2B: Link as `-pie` (`OutputKind::PieExec`, `ET_DYN`) with positional archives BEFORE `_start`!
+    let pie_cfg = LinkerConfig {
+        output_kind: OutputKind::PieExec,
+        gc_sections: true,
+        no_undefined: true,
+        init_symbol: Some("arch_init".to_string()),
+        fini_symbol: Some("arch_fini".to_string()),
+        ..LinkerConfig::default()
+    };
+    let (pie_out, pie_elf) = link_ok(
+        &[
+            raw("libinit.a", libinit_ar),
+            raw("libhelper.a", libhelper_ar),
+            raw("crti.o", crti_bytes),
+            raw("main.o", pie_main_b),
+        ],
+        &pie_cfg,
+    );
+    assert_eq!(pie_elf.e_type(), ET_DYN);
+    assert_eq!(
+        pie_out.stats.extracted_archive_members, 3,
+        "must extract arch_init.o, arch_helper.o, and arch_fini.o without pulling arch_unused.o"
+    );
+    assert!(pie_elf.try_sym("arch_unused").is_none());
+    assert!(pie_elf.try_sym("arch_helper").is_some());
+    let pie_dyn = pie_elf.dynamic();
+    assert_eq!(
+        pie_dyn.iter().find(|&&(t, _)| t == DT_INIT).map(|&(_, v)| v),
+        Some(pie_elf.sym("arch_init").value)
+    );
+    assert_eq!(
+        pie_dyn.iter().find(|&&(t, _)| t == DT_FINI).map(|&(_, v)| v),
+        Some(pie_elf.sym("arch_fini").value)
+    );
+    let pie_dyn_sh = pie_elf.sec(".dynamic").expect("PIE .dynamic");
+    for r in pie_elf.all_relas() {
+        assert!(
+            r.offset < pie_dyn_sh.addr || r.offset >= pie_dyn_sh.addr + pie_dyn_sh.size,
+            "PIE must NOT emit dynamic relocation inside .dynamic ({:#x})",
+            r.offset
+        );
+    }
+
+    // 3. Bug #4 Regression: unsatisfied `STB_WEAK` `SHN_UNDEF` reference to `opt_weak_init` in an
+    //    active `.o` combined with `-init opt_weak_init` MUST NOT upgrade `WeakUndefined` to a
+    //    strong `Undefined` error under `PieExec` / `-z defs`, and MUST preserve `STB_WEAK` in
+    //    `-shared` `.dynsym`!
+    let mut weak_caller = ObjBuilder::aarch64();
+    let s_wc = weak_caller.sec(".text", AX, 4, &a64(&[A64_BL, A64_RET]));
+    weak_caller.def("_start", STB_GLOBAL, STT_FUNC, s_wc, 0, 8);
+    let w_sym = weak_caller.undef("opt_weak_init", STB_WEAK);
+    weak_caller.reloc(s_wc, 0, w_sym, R_AARCH64_CALL26, 0);
+    let weak_caller_b = weak_caller.build();
+
+    let (_, weak_pie) = link_ok(
+        &[raw("weak_caller.o", weak_caller_b.clone())],
+        &LinkerConfig {
+            output_kind: OutputKind::PieExec,
+            no_undefined: true,
+            init_symbol: Some("opt_weak_init".to_string()),
+            ..LinkerConfig::default()
+        },
+    );
+    assert!(
+        !weak_pie.dynamic().iter().any(|&(t, _)| t == DT_INIT),
+        "unsatisfied weak -init symbol must omit DT_INIT"
+    );
+    let weak_dynsym = weak_pie
+        .try_dynsym("opt_weak_init")
+        .expect("preemptible weak undef in dynamic pie enters .dynsym as STB_WEAK");
+    assert_eq!(
+        weak_dynsym.bind(),
+        STB_WEAK,
+        "-init opt_weak_init must NOT upgrade STB_WEAK undefined reference to STB_GLOBAL"
+    );
+
+    let (_, weak_shlib_zdefs) = link_ok(
+        &[raw("weak_caller.o", weak_caller_b)],
+        &LinkerConfig {
+            output_kind: OutputKind::SharedLib,
+            no_undefined: true,
+            init_symbol: Some("opt_weak_init".to_string()),
+            ..LinkerConfig::default()
+        },
+    );
+    assert_eq!(
+        weak_shlib_zdefs.try_dynsym("opt_weak_init").unwrap().bind(),
+        STB_WEAK
+    );
+}
+
 const PICK_FIRST_C: &str = "int pick(void) { return 11; }\n";
 const PICK_SECOND_C: &str = "int pick(void) { return 22; }\n";
 const PICK_MAIN_C: &str = "int pick(void);\nint run_checks(void) { return pick(); }\n";

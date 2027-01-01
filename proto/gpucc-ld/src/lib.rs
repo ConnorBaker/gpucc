@@ -63,6 +63,10 @@ pub const DEFAULT_VENEER_RANGE_BYTES: u64 = 0x0800_0000; // 128 MiB
 pub struct LinkerConfig {
     pub output_kind: OutputKind,
     pub entry_symbol: String,
+    /// `-init <sym>`: override `DT_INIT` symbol (default `None` uses `_init` when `.init` exists).
+    pub init_symbol: Option<String>,
+    /// `-fini <sym>`: override `DT_FINI` symbol (default `None` uses `_fini` when `.fini` exists).
+    pub fini_symbol: Option<String>,
     pub base_addr: u64,
     pub gc_sections: bool,
     pub icf: IcfMode,
@@ -197,6 +201,8 @@ impl Default for LinkerConfig {
         Self {
             output_kind: OutputKind::StaticExec,
             entry_symbol: DEFAULT_ENTRY_SYMBOL.to_string(),
+            init_symbol: None,
+            fini_symbol: None,
             base_addr: DEFAULT_BASE_ADDR,
             gc_sections: false,
             icf: IcfMode::None,
@@ -300,6 +306,11 @@ pub fn link_input_specs_named(
             store.extern_syms.push(sym.clone());
         }
     }
+    for sym in [&config.init_symbol, &config.fini_symbol].into_iter().flatten() {
+        if !sym.is_empty() {
+            store.init_fini_syms.push(sym.clone());
+        }
+    }
     let t1 = Instant::now();
 
     // Auto-promote `StaticExec -> DynamicExec` when dynamic inputs (`.so`) or `--dynamic-linker`
@@ -367,6 +378,8 @@ pub fn link_input_specs_named(
         output_kind: eff_output_kind,
         base_addr: config.base_addr,
         entry_symbol: config.entry_symbol.clone(),
+        init_symbol: config.init_symbol.clone(),
+        fini_symbol: config.fini_symbol.clone(),
         soname: config.soname.clone(),
         rpaths: config.rpaths.clone(),
         dynamic_linker: config.dynamic_linker.clone(),
