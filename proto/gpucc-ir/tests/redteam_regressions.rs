@@ -12,7 +12,7 @@
 //! - `[HIGH-4]` & `[MEDIUM-2]`: `static` (`STB_LOCAL`), `template` (`STB_WEAK`), per-function `.text.<fn>`,
 //!   `SHF_MERGE | SHF_STRINGS` `.rodata.str1.1`, and `--freestanding` on AArch64 & x86-64
 //! - `[HIGH-5]`: PTX generic vs `.global` pointer spaces & divergent-safe `call`
-//! - `[MEDIUM-1]`: `#warning Don't` preprocessor apostrophes & `// comment \` line splicing in `DfaEndo`
+//! - `[MEDIUM-1]`: `#warning Don't` preprocessor apostrophes & `// comment \` line splicing in `LexEndo16`
 //! - `[LOW-1]`: Overflow-checked `align_up` / `AffineAlign::apply` & configurable `--gpu-arch`
 
 mod common;
@@ -23,7 +23,7 @@ use std::process::Command;
 
 use gpucc_ir::algebra::{ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::layout_euler::AffineAlign;
-use gpucc_ir::lexer::{lex_source, TokKind};
+use gpucc_ir::lexer::{LexState, TokKind, lex_endo_from_bytes, lex_source};
 use gpucc_ir::{
     compile_pipeline, compile_to_target, emit_target_artifact_with_options, EmitOptions, TargetArch,
 };
@@ -69,6 +69,15 @@ fn medium1_lexer_preproc_apostrophe_and_backslash_newline_splicing() {
     assert_eq!(t_par.text(preproc_src, 1), "alive");
 
     // 2. `// comment \` + `\n` and `// comment \` + `\r\n` must splice the next line into LineComment!
+    let line = LexState::LineComment as u8;
+    let escaped = LexState::LineCommentEsc as u8;
+    let backslash = lex_endo_from_bytes(b'\\', Some(b'\r'), Some(b'\n'));
+    let cr = lex_endo_from_bytes(b'\r', Some(b'\n'), None);
+    let lf = lex_endo_from_bytes(b'\n', None, None);
+    assert_eq!(backslash.eval(line), escaped);
+    assert_eq!(cr.eval(escaped), escaped);
+    assert_eq!(lf.eval(escaped), line);
+    assert_eq!(lf.eval(line), LexState::NormalCode as u8);
     let spliced_src =
         "// comment with backslash \\\nTHIS_MUST_STAY_COMMENTED\n// crlf splice \\\r\nALSO_COMMENTED\nint ok = 1;\n";
     let ts = lex_source(spliced_src, &backend);

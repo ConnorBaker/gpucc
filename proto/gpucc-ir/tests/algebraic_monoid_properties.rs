@@ -1,6 +1,7 @@
 //! Exhaustive algebraic property tests & adversarial red-team verification for all 5 monoids
 //! and parallel scan backends (`SequentialBackend`, `ParallelCpuBackend`, Blelloch tree scan).
 
+use gpucc_algebra::LexEndo16;
 use gpucc_ir::algebra::{
     blelloch_tree_exclusive_scan, ComputeBackend, Monoid, Opposite, ParallelCpuBackend,
     SequentialBackend,
@@ -16,7 +17,7 @@ use gpucc_ir::hir::lower_sources_to_hir;
 use gpucc_ir::layout_euler::{
     align_up, build_euler_tour, layout_struct, AffineAlign, EulerMonoid, NO_NODE,
 };
-use gpucc_ir::lexer::{lex_source, scan_lexical_states, DfaEndo, TokKind, N_STATES};
+use gpucc_ir::lexer::{TokKind, lex_endo_from_window, lex_source, scan_lexical_states};
 use gpucc_ir::liveness::{linear_scan_alloc, LivenessTransfer, VRegBitSet};
 use gpucc_ir::mir::lower_hir_to_mir;
 
@@ -97,7 +98,7 @@ fn verify_monoid_laws_and_backends<M: Monoid + PartialEq + std::fmt::Debug>(samp
 }
 
 // ============================================================================
-// Pass 1: Extended Lexical DFA Endomorphism Monoid (`DfaEndo`)
+// Pass 1: Extended Lexical DFA Endomorphism Monoid (`LexEndo16`)
 // ============================================================================
 
 #[test]
@@ -105,19 +106,13 @@ fn pass1_dfa_monoid_laws_and_parallel_equivalence() {
     let tricky_bytes = br#"/* comment */ "str \" /* not */" R"(raw "/* )" + 1)" // line
     'a' '\'' 123 4.5f /*/ /**/ __global__ template<typename T>"#;
 
-    let mut samples: Vec<DfaEndo> = (0..tricky_bytes.len())
-        .map(|i| DfaEndo::from_window(tricky_bytes, i))
+    let mut samples: Vec<LexEndo16> = (0..tricky_bytes.len())
+        .map(|i| lex_endo_from_window(tricky_bytes, i))
         .collect();
 
     // Add arbitrary random endomorphisms from S^S to verify full transformation monoid laws.
     let mut rng = Rng::new(0xDFA0_1234);
-    for _ in 0..40 {
-        let mut table = [0u8; N_STATES];
-        for slot in &mut table {
-            *slot = rng.gen_range(N_STATES) as u8;
-        }
-        samples.push(DfaEndo { table });
-    }
+    samples.extend((0..40).map(|_| LexEndo16(rng.next_u64())));
 
     verify_monoid_laws_and_backends(&samples);
 }

@@ -1,4 +1,4 @@
-//! Measure the CPU / Vulkan crossover length of every mapped monoid.
+//! Measure CPU / Vulkan crossover lengths for the IR passes.
 //!
 //! ```text
 //! cargo run --release -p gpucc-hal --example crossover            # best device (GB10 first)
@@ -9,18 +9,18 @@
 //!
 //! For each monoid and length it times one exclusive scan with total, best of several runs, on
 //! `SequentialBackend`, on `ParallelCpuBackend::default()` and on the typed Vulkan path
-//! (encode into a pooled `UnifiedBuffer` + one in-place scan + decode), and checks that all three
+//! (fill a pooled `UnifiedBuffer` + one in-place scan + collect), and checks that all three
 //! agree. Two crossovers are printed per monoid, each the smallest measured length from which the
 //! Vulkan path is faster at that and every larger measured length:
 //!
-//! - **vs any CPU**: faster than both CPU backends (what `GrainTable::MEASURED_GB10` records);
+//! - **vs any CPU**: faster than both CPU backends;
 //! - **vs ParallelCpuBackend**: faster than the backend's own CPU fallback.
 
+use gpucc_algebra::{ComputeBackend, LexEndo16, Monoid, ParallelCpuBackend, SequentialBackend};
 use gpucc_hal::{DeviceKind, HalConfig, HybridBackend, WaveDevicePreference};
-use gpucc_ir::algebra::{ComputeBackend, Monoid, ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::dyck::{Bicyclic, ProductBicyclic};
 use gpucc_ir::layout_euler::{AffineAlign, EulerMonoid};
-use gpucc_ir::lexer::DfaEndo;
+use gpucc_ir::lexer::lex_endo_from_window;
 use std::time::{Duration, Instant};
 
 struct Rng(u64);
@@ -38,16 +38,16 @@ impl Rng {
     }
 }
 
-/// C-like source text, so the `DfaEndo` scan sees comments, strings and code.
+/// C-like source text, so the `LexEndo16` scan sees comments, strings and code.
 fn source_bytes(len: usize) -> Vec<u8> {
     const SNIPPET: &[u8] = b"int f_0(int x, int y) { /* mix */ int acc = x * 3 + y; // tail\n  \
         const char* s = \"a\\\"b\"; while (acc < 16) { acc = acc + (x - 'c'); } return acc; }\n";
     SNIPPET.iter().copied().cycle().take(len).collect()
 }
 
-fn dfa_items(len: usize, _rng: &mut Rng) -> Vec<DfaEndo> {
+fn lex_items(len: usize, _rng: &mut Rng) -> Vec<LexEndo16> {
     let src = source_bytes(len);
-    (0..len).map(|i| DfaEndo::from_window(&src, i)).collect()
+    (0..len).map(|i| lex_endo_from_window(&src, i)).collect()
 }
 
 fn affine_items(len: usize, rng: &mut Rng) -> Vec<AffineAlign> {
@@ -229,7 +229,10 @@ fn main() {
     );
 
     let results = [
-        ("dfa_endo", measure("lexer::DfaEndo -> LexEndo16", &hal, max_log2, dfa_items)),
+        (
+            "lex_endo16",
+            measure("LexEndo16 (IR lexer)", &hal, max_log2, lex_items),
+        ),
         (
             "affine_align",
             measure("layout_euler::AffineAlign -> AffineAlign", &hal, max_log2, affine_items),

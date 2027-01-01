@@ -3,13 +3,16 @@
 
 use std::borrow::Cow;
 
+use gpucc_algebra::LexEndo16;
 use gpucc_ir::algebra::{Monoid, ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::dyck::analyze_delimiters;
 use gpucc_ir::expr_ansv::{
     ExprNodeKind, f128_bits_from_literal, parse_expr_ansv, parse_hex_float, parse_int_literal,
     strip_float_digit_separators, x87_const_from_literal,
 };
-use gpucc_ir::lexer::{DfaEndo, LexState, N_STATES, TokKind, lex_source, scan_lexical_states};
+use gpucc_ir::lexer::{
+    LexState, N_STATES, TokKind, lex_endo_from_window, lex_source, scan_lexical_states,
+};
 use gpucc_ir::{TargetArch, compile_pipeline, compile_to_target};
 
 const MIXED: &str = r#"#warning 1'000 don't }
@@ -43,28 +46,27 @@ fn dfa_laws_across_random_and_adversarial_streams() {
         let mut state = LexState::NormalCode;
         for (i, &entering) in seq.iter().enumerate() {
             assert_eq!(entering, state);
-            let f = DfaEndo::from_window(src, i);
-            state = f.apply(state);
+            let f = lex_endo_from_window(src, i);
+            state = LexState::from_u8(f.eval(state as u8));
             if !generators.contains(&f) {
                 generators.push(f);
             }
         }
     }
     // Every triple of distinct byte actions present, not just a prefix sample.
-    let id = DfaEndo::identity();
+    let id = LexEndo16::IDENTITY;
     assert_eq!(N_STATES, 16);
-    let states = (0..N_STATES as u8).map(LexState::from_u8);
-    for (q, state) in states.clone().enumerate() {
-        assert_eq!(state as usize, q);
-        assert_eq!(id.apply(state), state);
+    for q in 0..N_STATES as u8 {
+        assert_eq!(LexState::from_u8(q) as u8, q);
+        assert_eq!(id.eval(q), q);
     }
     for a in &generators {
         assert_eq!(id.combine(a), *a);
         assert_eq!(a.combine(&id), *a);
         for b in &generators {
             let ab = a.combine(b);
-            for q in states.clone() {
-                assert_eq!(ab.apply(q), b.apply(a.apply(q)));
+            for q in 0..N_STATES as u8 {
+                assert_eq!(ab.eval(q), b.eval(a.eval(q)));
             }
             for c in &generators {
                 assert_eq!(ab.combine(c), a.combine(&b.combine(c)));
