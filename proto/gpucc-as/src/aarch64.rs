@@ -357,6 +357,7 @@ const SYSREGS: &[(&str, u32, u32, u32, u32, u32)] = &[
     ("id_aa64zfr0_el1", 3, 0, 0, 4, 4),
     ("id_aa64smfr0_el1", 3, 0, 0, 4, 5),
     ("id_aa64dfr0_el1", 3, 0, 0, 5, 0),
+    ("id_aa64isar0_el1", 3, 0, 0, 6, 0),
     ("id_aa64isar1_el1", 3, 0, 0, 6, 1),
     ("id_aa64isar2_el1", 3, 0, 0, 6, 2),
     ("id_aa64mmfr0_el1", 3, 0, 0, 7, 0),
@@ -1824,6 +1825,149 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
                 return Err("`msr` needs a 64-bit register".to_string());
             }
             w(0xd500_0000 | sr | rt.zr()?)
+        }
+        "sys" | "sysl" => {
+            let rt_first = if m == "sysl" {
+                let r = a.reg_c()?;
+                if !r.is64() {
+                    return Err("`sysl` needs a 64-bit register".to_string());
+                }
+                Some(r.zr()?)
+            } else {
+                None
+            };
+            let op1 = a.imm_in(0, 7, "op1")?;
+            a.comma()?;
+            let parse_creg = |a: &mut A, label: &str| -> R<u32> {
+                let s = a.p.ident()?.to_ascii_lowercase();
+                let n = s
+                    .strip_prefix('c')
+                    .and_then(|d| d.parse::<u32>().ok())
+                    .filter(|&n| n < 16)
+                    .ok_or_else(|| format!("expected `{label}` (`c0`..`c15`), got `{s}`"))?;
+                Ok(n)
+            };
+            let crn = parse_creg(a, "CRn")?;
+            a.comma()?;
+            let crm = parse_creg(a, "CRm")?;
+            a.comma()?;
+            let op2 = a.imm_in(0, 7, "op2")?;
+            let rt = if let Some(r) = rt_first {
+                r
+            } else if a.p.eat(",") {
+                let r = a.reg()?;
+                if !r.is64() {
+                    return Err("`sys` needs a 64-bit register".to_string());
+                }
+                r.zr()?
+            } else {
+                31
+            };
+            let base = if m == "sysl" { 0xd528_0000 } else { 0xd508_0000 };
+            w(base | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt)
+        }
+        "dc" => {
+            let op = a.p.ident()?.to_ascii_lowercase();
+            let (op1, crm, op2) = match op.as_str() {
+                "ivac" => (0, 6, 1),
+                "isw" => (0, 6, 2),
+                "csw" => (0, 10, 2),
+                "cisw" => (0, 14, 2),
+                "zva" => (3, 4, 1),
+                "cvac" => (3, 10, 1),
+                "cvau" => (3, 11, 1),
+                "cvap" => (3, 12, 1),
+                "cvadp" => (3, 13, 1),
+                "civac" => (3, 14, 1),
+                _ => return Err(format!("unknown `dc` operation `{op}`")),
+            };
+            a.comma()?;
+            let rt = a.reg()?;
+            if !rt.is64() {
+                return Err("`dc` needs a 64-bit register".to_string());
+            }
+            w(0xd508_7000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt.zr()?)
+        }
+        "ic" => {
+            let op = a.p.ident()?.to_ascii_lowercase();
+            let (op1, crm, op2, needs_reg) = match op.as_str() {
+                "ialluis" => (0, 1, 0, false),
+                "iallu" => (0, 5, 0, false),
+                "ivau" => (3, 5, 1, true),
+                _ => return Err(format!("unknown `ic` operation `{op}`")),
+            };
+            let rt = if needs_reg {
+                a.comma()?;
+                let r = a.reg()?;
+                if !r.is64() {
+                    return Err("`ic` needs a 64-bit register".to_string());
+                }
+                r.zr()?
+            } else {
+                31
+            };
+            w(0xd508_7000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt)
+        }
+        "at" => {
+            let op = a.p.ident()?.to_ascii_lowercase();
+            let (op1, crm, op2) = match op.as_str() {
+                "s1e1r" => (0, 8, 0),
+                "s1e1w" => (0, 8, 1),
+                "s1e0r" => (0, 8, 2),
+                "s1e0w" => (0, 8, 3),
+                "s1e1rp" => (0, 9, 0),
+                "s1e1wp" => (0, 9, 1),
+                "s1e2r" => (4, 8, 0),
+                "s1e2w" => (4, 8, 1),
+                "s12e1r" => (4, 8, 4),
+                "s12e1w" => (4, 8, 5),
+                "s12e0r" => (4, 8, 6),
+                "s12e0w" => (4, 8, 7),
+                _ => return Err(format!("unknown `at` operation `{op}`")),
+            };
+            a.comma()?;
+            let rt = a.reg()?;
+            if !rt.is64() {
+                return Err("`at` needs a 64-bit register".to_string());
+            }
+            w(0xd508_7000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt.zr()?)
+        }
+        "tlbi" => {
+            let op = a.p.ident()?.to_ascii_lowercase();
+            let (op1, crm, op2, needs_reg) = match op.as_str() {
+                "vmalle1is" => (0, 3, 0, false),
+                "vae1is" => (0, 3, 1, true),
+                "aside1is" => (0, 3, 2, true),
+                "vaae1is" => (0, 3, 3, true),
+                "vale1is" => (0, 3, 5, true),
+                "vaale1is" => (0, 3, 7, true),
+                "vmalle1" => (0, 7, 0, false),
+                "vae1" => (0, 7, 1, true),
+                "aside1" => (0, 7, 2, true),
+                "vaae1" => (0, 7, 3, true),
+                "vale1" => (0, 7, 5, true),
+                "vaale1" => (0, 7, 7, true),
+                "alle2is" => (4, 3, 0, false),
+                "vae2is" => (4, 3, 1, true),
+                "alle1is" => (4, 3, 4, false),
+                "vale2is" => (4, 3, 5, true),
+                "alle2" => (4, 7, 0, false),
+                "vae2" => (4, 7, 1, true),
+                "alle1" => (4, 7, 4, false),
+                "vale2" => (4, 7, 5, true),
+                _ => return Err(format!("unknown `tlbi` operation `{op}`")),
+            };
+            let rt = if needs_reg {
+                a.comma()?;
+                let r = a.reg()?;
+                if !r.is64() {
+                    return Err("`tlbi` needs a 64-bit register".to_string());
+                }
+                r.zr()?
+            } else {
+                31
+            };
+            w(0xd508_8000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt)
         }
         "fmov" => fmov(a),
         "fcmp" | "fcmpe" => {

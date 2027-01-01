@@ -20,7 +20,6 @@
 
 pub mod daemon;
 pub mod gnu_norm;
-pub mod inline_asm;
 pub mod toolchain;
 
 use std::fs;
@@ -44,12 +43,16 @@ use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
-    emit_cuda_host_elf_with_pic,
 };
 use gpucc_ir::hir::FrontendOptions;
+use gpucc_ir::host_inline_asm::{
+    apply_asm_symbol_renames, lower_tu_host_asm_module, map_as_arch,
+    prune_unreferenced_host_externs, synthesize_weak_cudart_registration_stub,
+};
 use gpucc_ir::{
     EmitOptions, TargetArch as IrTargetArch, compile_pipeline_for_target,
-    compile_pipeline_with_options, emit_target_artifact_with_backend,
+    compile_pipeline_with_options, emit_cuda_host_elf_with_asm,
+    emit_target_artifact_with_asm_and_backend,
 };
 use gpucc_ld::{
     IcfMode, InputSpec, LinkStats, MappedInput, SealedMemfd, link_input_specs_named,
@@ -62,11 +65,6 @@ use gpucc_vk::monoid::LexEndo16;
 
 use crate::gnu_norm::{
     normalize_text_for_ir_with_arch, normalize_tokens_for_ir_with_arch, render_asm_tokens_to_text,
-};
-use crate::inline_asm::{
-    apply_asm_symbol_renames, map_as_arch, materialize_tu_host_asm_object,
-    merge_relocatable_elf64_objects, prune_unreferenced_host_externs,
-    synthesize_weak_cudart_registration_stub,
 };
 use crate::toolchain::{
     DriverEarlyOutcome, DriverEnv, NgDriverInvocation, OrderedDriverItem, SourceInputKind,
@@ -386,8 +384,8 @@ pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
         )
         .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
         if ir_arch != IrTargetArch::Ptx {
-            let _ = materialize_tu_host_asm_object(
-                &pipe.hir,
+            let _ = lower_tu_host_asm_module(
+                Some(&pipe.hir),
                 &mut pipe.split.host,
                 &norm.top_level_asms,
                 ir_arch,
@@ -508,8 +506,8 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
         fe_opts,
     )?;
     let asm_seed = format!("{real_name}#{tu_idx}");
-    let extra_asm_obj = materialize_tu_host_asm_object(
-        &pipe.hir,
+    let asm_module = lower_tu_host_asm_module(
+        Some(&pipe.hir),
         &mut pipe.split.host,
         &norm.top_level_asms,
         ir_arch,
@@ -530,7 +528,7 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
     let has_cuda = !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
     let mut fatbin_imgs = 0usize;
 
-    let base_obj = if has_cuda {
+    let out_obj = if has_cuda {
         let imgs =
             build_fatbin_images_for_device_mir(&pipe.split.device, gencodes, ptxas_bin, gpu_rdc)?;
         fatbin_imgs += imgs.len();
@@ -542,6 +540,7 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
             .any(|f| f.exec_space == gpucc_ir::hir::ExecSpace::GlobalKernel);
         if pipe.split.host.funcs.is_empty()
             && pipe.hir.constant_vars.is_empty()
+            && asm_module.is_none()
             && (freestanding || !has_global_kernel)
         {
             pack_fatbin_elf_object(
@@ -564,30 +563,27 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
                 global_embedded_wrapper: false,
                 export_constant_shadows: false,
             };
-            emit_cuda_host_elf_with_pic(
+            emit_cuda_host_elf_with_asm(
                 &pipe,
                 ir_arch,
                 &cuda_cfg,
                 freestanding,
                 effective_pic,
+                asm_module.as_ref(),
                 backend,
             )?
         }
-    } else if extra_asm_obj.is_some()
-        && pipe.split.host.funcs.is_empty()
-        && pipe.split.host.globals.is_empty()
-    {
-        Vec::new()
     } else {
-        emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, backend)?
+        emit_target_artifact_with_asm_and_backend(
+            &pipe,
+            ir_arch,
+            &emit_opts,
+            asm_module.as_ref(),
+            backend,
+        )?
     };
 
-    let merged = match (base_obj.is_empty(), extra_asm_obj) {
-        (true, Some(pure_asm)) => pure_asm,
-        (false, Some(asm_elf)) => merge_relocatable_elf64_objects(&base_obj, &asm_elf)?,
-        (_, None) => base_obj,
-    };
-    Ok((merged, fatbin_imgs))
+    Ok((out_obj, fatbin_imgs))
 }
 
 /// Construct a virtual filename matching the resolved dialect so `gpucc_ir::cxx_frontend::classify_and_prelex`
@@ -1040,8 +1036,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
 
             let asm_seed = format!("{label_base}#{tu_idx}");
-            let extra_asm_obj = materialize_tu_host_asm_object(
-                &pipe.hir,
+            let asm_module = lower_tu_host_asm_module(
+                Some(&pipe.hir),
                 &mut pipe.split.host,
                 &norm.top_level_asms,
                 ir_arch,
@@ -1071,7 +1067,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 Vec::new()
             };
 
-            let mut objs: Vec<(String, Vec<u8>)> = Vec::with_capacity(2);
+            let mut objs: Vec<(String, Vec<u8>)> = Vec::with_capacity(1);
             let mut merged_imgs = Vec::new();
             let mut embedded_cnt = 0usize;
 
@@ -1085,12 +1081,13 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                         global_embedded_wrapper: false,
                         export_constant_shadows: true,
                     };
-                    let host_obj = emit_cuda_host_elf_with_pic(
+                    let host_obj = emit_cuda_host_elf_with_asm(
                         &pipe,
                         ir_arch,
                         &cuda_cfg,
                         false,
                         effective_pic,
+                        asm_module.as_ref(),
                         &local_be,
                     )?;
                     objs.push((format!("{label_base}.o"), host_obj));
@@ -1107,12 +1104,13 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                         global_embedded_wrapper: false,
                         export_constant_shadows: false,
                     };
-                    let host_obj = emit_cuda_host_elf_with_pic(
+                    let host_obj = emit_cuda_host_elf_with_asm(
                         &pipe,
                         ir_arch,
                         &cuda_cfg,
                         false,
                         effective_pic,
+                        asm_module.as_ref(),
                         &local_be,
                     )?;
                     objs.push((format!("{label_base}.o"), host_obj));
@@ -1122,16 +1120,20 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 if !pipe.split.host.funcs.is_empty()
                     || !pipe.split.host.globals.is_empty()
                     || !pipe.hir.constant_vars.is_empty()
+                    || !pipe.split.host.ctors.is_empty()
+                    || !pipe.split.host.dtors.is_empty()
+                    || !pipe.split.host.init_array_funcs.is_empty()
+                    || asm_module.is_some()
                 {
-                    let host_obj = emit_target_artifact_with_backend(
-                        &pipe, ir_arch, &emit_opts, &local_be,
+                    let host_obj = emit_target_artifact_with_asm_and_backend(
+                        &pipe,
+                        ir_arch,
+                        &emit_opts,
+                        asm_module.as_ref(),
+                        &local_be,
                     )?;
                     objs.push((format!("{label_base}.o"), host_obj));
                 }
-            }
-
-            if let Some(asm_elf) = extra_asm_obj {
-                objs.push((format!("{label_base}.inline_asm.o"), asm_elf));
             }
 
             Ok(CompiledOrderSlot {
@@ -1512,7 +1514,7 @@ pub fn compile_sources_to_link_objects(
     let mut fatbin_images: Vec<FatbinImage> = Vec::new();
     let mut embedded_images = 0usize;
 
-    type TuOut = (String, Vec<u8>, Option<Vec<u8>>, Vec<FatbinImage>, usize);
+    type TuOut = (String, Vec<u8>, Vec<FatbinImage>, usize);
     let rdc = parsed.gpu_rdc;
     let want_freestanding = parsed.freestanding;
     let hw_threads = std::thread::available_parallelism()
@@ -1528,7 +1530,7 @@ pub fn compile_sources_to_link_objects(
                 let as_arch = map_as_arch(ir_arch)?;
                 let elf = gpucc_as::assemble(src, as_arch)
                     .map_err(|e| format!("assembly error in `{name}`: {e}"))?;
-                return Ok((name.clone(), elf, None, Vec::new(), 0));
+                return Ok((name.clone(), elf, Vec::new(), 0));
             }
             let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
             let mut pipe = compile_pipeline_for_target(
@@ -1537,8 +1539,8 @@ pub fn compile_sources_to_link_objects(
                 &local_be,
             )?;
             let asm_seed = format!("{name}#{tu_idx}");
-            let extra_asm = materialize_tu_host_asm_object(
-                &pipe.hir,
+            let asm_module = lower_tu_host_asm_module(
+                Some(&pipe.hir),
                 &mut pipe.split.host,
                 &[],
                 ir_arch,
@@ -1569,10 +1571,16 @@ pub fn compile_sources_to_link_objects(
                         global_embedded_wrapper: false,
                         export_constant_shadows: true,
                     };
-                    let host_obj = emit_cuda_host_elf_with_pic(
-                        &pipe, ir_arch, &cuda_cfg, false, pic, &local_be,
+                    let host_obj = emit_cuda_host_elf_with_asm(
+                        &pipe,
+                        ir_arch,
+                        &cuda_cfg,
+                        false,
+                        pic,
+                        asm_module.as_ref(),
+                        &local_be,
                     )?;
-                    return Ok((name.clone(), host_obj, extra_asm, dev_imgs, 0));
+                    return Ok((name.clone(), host_obj, dev_imgs, 0));
                 }
                 let embedded = dev_imgs.len();
                 let fb_bytes = build_fatbin_container(&dev_imgs, true)
@@ -1585,29 +1593,43 @@ pub fn compile_sources_to_link_objects(
                     global_embedded_wrapper: false,
                     export_constant_shadows: false,
                 };
-                let host_obj =
-                    emit_cuda_host_elf_with_pic(&pipe, ir_arch, &cuda_cfg, false, pic, &local_be)?;
-                return Ok((name.clone(), host_obj, extra_asm, Vec::new(), embedded));
+                let host_obj = emit_cuda_host_elf_with_asm(
+                    &pipe,
+                    ir_arch,
+                    &cuda_cfg,
+                    false,
+                    pic,
+                    asm_module.as_ref(),
+                    &local_be,
+                )?;
+                return Ok((name.clone(), host_obj, Vec::new(), embedded));
             }
             let host_obj = if !pipe.split.host.funcs.is_empty()
                 || !pipe.split.host.globals.is_empty()
                 || !pipe.hir.constant_vars.is_empty()
+                || !pipe.split.host.ctors.is_empty()
+                || !pipe.split.host.dtors.is_empty()
+                || !pipe.split.host.init_array_funcs.is_empty()
+                || asm_module.is_some()
             {
-                emit_target_artifact_with_backend(&pipe, ir_arch, &emit_opts, &local_be)?
+                emit_target_artifact_with_asm_and_backend(
+                    &pipe,
+                    ir_arch,
+                    &emit_opts,
+                    asm_module.as_ref(),
+                    &local_be,
+                )?
             } else {
                 Vec::new()
             };
-            Ok((name.clone(), host_obj, extra_asm, dev_imgs, 0))
+            Ok((name.clone(), host_obj, dev_imgs, 0))
         })
         .collect();
 
     for res in compiled_tus {
-        let (name, host_obj, extra_asm, dev_imgs, embedded) = res?;
+        let (name, host_obj, dev_imgs, embedded) = res?;
         if !host_obj.is_empty() {
             per_tu_obj_bytes.push((format!("{name}.o"), host_obj));
-        }
-        if let Some(asm_obj) = extra_asm {
-            per_tu_obj_bytes.push((format!("{name}.inline_asm.o"), asm_obj));
         }
         fatbin_images.extend(dev_imgs);
         embedded_images += embedded;
