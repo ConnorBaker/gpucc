@@ -584,6 +584,9 @@ impl DirectiveKind {
 pub enum LogicalItem {
     Directive {
         line: u32,
+        /// 1-based physical line where this directive ends (after any `\<LF>` / `\<CRLF>` splices
+        /// or multi-line `/* ... */` comments on the directive).
+        end_line: u32,
         kind: DirectiveKind,
         /// Deferred `#define` parse error if malformed (only fatal when executed in active branch!).
         deferred_err: Option<String>,
@@ -1703,6 +1706,8 @@ pub fn slice_logical_items(
             }
             let dir_line = tok.line;
             let (kind, deferred_err) = parse_directive_line(&mut cur, &def_file, dir_line)?;
+            cur.skip_splices_in_place();
+            let dir_end_line = cur.line;
             let item_idx = items.len();
             if let Some(cond_kind) = kind.as_cond_kind() {
                 cond_dirs.push((
@@ -1715,6 +1720,7 @@ pub fn slice_logical_items(
             }
             items.push(LogicalItem::Directive {
                 line: dir_line,
+                end_line: dir_end_line,
                 kind,
                 deferred_err,
             });
@@ -2005,7 +2011,13 @@ impl Default for MacroExpander {
 
 impl MacroExpander {
     pub fn new() -> Self {
-        let ts = UtcCivilTimestamp::from_unix_seconds(resolve_source_date_epoch());
+        Self::with_source_date_epoch(resolve_source_date_epoch())
+    }
+
+    /// Construct a [`MacroExpander`] with an explicit UTC Unix timestamp (in seconds) for
+    /// `__DATE__`, `__TIME__`, and `__TIMESTAMP__` without reading `SOURCE_DATE_EPOCH`.
+    pub fn with_source_date_epoch(epoch_secs: u64) -> Self {
+        let ts = UtcCivilTimestamp::from_unix_seconds(epoch_secs);
         Self {
             macros: FxHashMap::with_capacity_and_hasher(128, Default::default()),
             counter: 0,
@@ -3205,12 +3217,18 @@ impl MacroExpander {
                     }
                     (SubstItem::Tok(l), SubstItem::Tok(r)) => {
                         let combined_str = format!("{}{}", l.spelling(), r.spelling());
-                        let mut relexed = lex_tokens_from_str(&combined_str, file)?;
+                        let valid_single = match lex_tokens_from_str(&combined_str, file) {
+                            Ok(mut relexed)
+                                if relexed.len() == 1 && relexed[0].spelling() == combined_str =>
+                            {
+                                relexed.pop()
+                            }
+                            _ => None,
+                        };
 
-                        if relexed.len() == 1 {
+                        if let Some(mut fused) = valid_single {
                             // A pasted token is a brand-new token: it carries no paint and is
                             // painted during rescan only if it names a macro disabled then.
-                            let mut fused = relexed.pop().unwrap();
                             fused.leading_space = l.leading_space;
                             fused.starts_line = l.starts_line;
                             fused.line = l.line;
@@ -3227,27 +3245,14 @@ impl MacroExpander {
                                     r.spelling()
                                 ),
                             });
-                            // The operands stay separate tokens: keep each one's own paint.
-                            let last_idx = relexed.len().saturating_sub(1);
-                            for (idx, mut rt) in relexed.into_iter().enumerate() {
-                                if idx == 0 {
-                                    rt.leading_space = l.leading_space;
-                                    rt.starts_line = l.starts_line;
-                                    if rt.kind == l.kind {
-                                        rt.hide_set = l.hide_set.clone();
-                                    }
-                                }
-                                if idx == last_idx && idx > 0 && rt.kind == r.kind {
-                                    rt.hide_set = r.hide_set.clone();
-                                }
-                                rt.line = l.line;
-                                rt.col = if idx == last_idx && idx > 0 {
-                                    r.col
-                                } else {
-                                    l.col
-                                };
-                                stack.push(SubstItem::Tok(rt));
-                            }
+                            // Keep the two original operand tokens separate (with zero intervening
+                            // whitespace), preserving each operand's own blue-paint hide-set and
+                            // location without Phase 3 comment stripping (`/*`, `//`) or errors.
+                            let mut r_adj = r;
+                            r_adj.leading_space = false;
+                            r_adj.starts_line = false;
+                            stack.push(SubstItem::Tok(l));
+                            stack.push(SubstItem::Tok(r_adj));
                         }
                     }
                     (other_l, other_r) => {
@@ -3451,8 +3456,21 @@ pub fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
         return false;
     };
 
-    // `%:` + `%:` would re-lex as the single digraph `%:%:`.
-    if ps == "%:" && cs.starts_with("%:") {
+    // Multi-character digraph / C++ operator continuations depending on more than `p_last`:
+    // - `%:` + `%:` would re-lex as the single digraph `%:%:`.
+    // - `->` + `*` (or `*=`) would re-lex as C++ `->*`.
+    // - `<=` + `>` (or `>=`, `>>`, `>>=`) would re-lex as C++20 `<=>`.
+    if (ps == "%:" && cs.starts_with("%:"))
+        || (ps == "->" && c_first == b'*')
+        || (ps == "<=" && c_first == b'>')
+    {
+        return true;
+    }
+    // Any `pp-number` (including one ending in an exponent sign such as `0x1p+` or `1e-`) greedily
+    // absorbs trailing `[0-9A-Za-z_.]`, digit-separator `'`, or string/char quotes.
+    if matches!(prev.kind, PpTokenKind::PpNumber(_))
+        && (is_ident_continue(c_first) || c_first == b'.' || c_first == b'"' || c_first == b'\'')
+    {
         return true;
     }
     // Two alphanumeric/ident/number tokens or `Ident` + literal quote (`L` + `"a"` -> `L"a"`).

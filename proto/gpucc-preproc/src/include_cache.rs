@@ -1471,10 +1471,10 @@ struct TuSession {
 
 impl TuSession {
     fn new(config: &PreprocConfig, cache: Arc<HeaderCache>) -> Result<Self, PreprocError> {
-        let mut expander = MacroExpander::new();
-        if let Some(epoch) = config.source_date_epoch {
-            expander.set_source_date_epoch(epoch);
-        }
+        let mut expander = match config.source_date_epoch {
+            Some(epoch) => MacroExpander::with_source_date_epoch(epoch),
+            None => MacroExpander::new(),
+        };
 
         // 1. Populate target & language predefined macros from `HeaderCache` pre-parsed table.
         let predefs = cache.get_or_build_predefined_macros(
@@ -1865,10 +1865,12 @@ impl TuSession {
                 }
                 LogicalItem::Directive {
                     line: dir_phys_line,
+                    end_line: dir_end_line,
                     kind,
                     deferred_err,
                 } => {
                     let dir_phys_line = *dir_phys_line;
+                    let dir_end_line = *dir_end_line;
                     let eff_line = ((dir_phys_line as i64) + top.line_delta).max(1) as u32;
                     let is_cond = kind.as_cond_kind().is_some();
 
@@ -2169,43 +2171,56 @@ impl TuSession {
                                     message: "missing line number in `#line` directive".to_string(),
                                 });
                             };
-                            let new_line: u32 = num_tok
-                                .spelling()
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|&n| n >= 1)
-                                .ok_or_else(|| PreprocError::InvalidDirective {
-                                    file: logical_file_snapshot.clone(),
+                            if expanded.len() > 2 {
+                                return Err(PreprocError::InvalidDirective {
+                                    file: logical_file_snapshot,
                                     line: eff_line,
                                     message: format!(
-                                        "invalid line number `{}` in `#line` directive",
-                                        num_tok.spelling()
+                                        "unexpected extra token `{}` at end of `#line` directive",
+                                        expanded[2].spelling()
                                     ),
-                                })?;
+                                });
+                            }
+                            let new_line: u32 = match &num_tok.kind {
+                                PpTokenKind::PpNumber(digits)
+                                    if digits.bytes().all(|b| b.is_ascii_digit()) =>
+                                {
+                                    digits.parse::<u32>().ok().filter(|&n| n >= 1)
+                                }
+                                _ => None,
+                            }
+                            .ok_or_else(|| PreprocError::InvalidDirective {
+                                file: logical_file_snapshot.clone(),
+                                line: eff_line,
+                                message: format!(
+                                    "invalid line number `{}` in `#line` directive",
+                                    num_tok.spelling()
+                                ),
+                            })?;
 
                             let top = frame_stack.last_mut().unwrap();
                             if let Some(file_tok) = expanded.get(1) {
-                                let PpTokenKind::StringLit(ref s) = file_tok.kind else {
-                                    return Err(PreprocError::InvalidDirective {
-                                        file: logical_file_snapshot,
-                                        line: eff_line,
-                                        message: format!(
-                                            "expected filename string literal in `#line`, found `{}`",
-                                            file_tok.spelling()
-                                        ),
-                                    });
-                                };
-                                if let Some(unquoted) = unquote_c_string_unescape(s) {
-                                    top.logical_file = unquoted;
-                                    top.file_id = self.file_table.intern(
-                                        &top.logical_file,
-                                        Some(&top.physical_path),
-                                        top.is_system,
-                                        Some(top.unit.digest),
-                                    );
+                                let unquoted = match &file_tok.kind {
+                                    PpTokenKind::StringLit(s) => unquote_c_string_unescape(s),
+                                    _ => None,
                                 }
+                                .ok_or_else(|| PreprocError::InvalidDirective {
+                                    file: logical_file_snapshot,
+                                    line: eff_line,
+                                    message: format!(
+                                        "expected narrow filename string literal in `#line`, found `{}`",
+                                        file_tok.spelling()
+                                    ),
+                                })?;
+                                top.logical_file = unquoted;
+                                top.file_id = self.file_table.intern(
+                                    &top.logical_file,
+                                    Some(&top.physical_path),
+                                    top.is_system,
+                                    Some(top.unit.digest),
+                                );
                             }
-                            top.line_delta = (new_line as i64) - ((dir_phys_line as i64) + 1);
+                            top.line_delta = (new_line as i64) - ((dir_end_line as i64) + 1);
                             top.idx += 1;
                         }
                         DirectiveKind::PragmaOnce => {
@@ -2292,6 +2307,7 @@ impl TuSession {
                 line: branch_phys_line,
                 ref kind,
                 ref deferred_err,
+                ..
             } = unit.items[next_idx]
             else {
                 unreachable!("jump_table always targets conditional directives");
