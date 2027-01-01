@@ -14,8 +14,8 @@ use std::process::Command;
 use std::sync::Arc;
 
 use gpucc_preproc::{
-    HeaderCache, LangMode, PpToken, PreprocConfig, PreprocTarget, Preprocessor, UtcCivilTimestamp,
-    build_predefined_macros, has_c_attribute_value,
+    HeaderCache, LangMode, PpToken, PreprocConfig, PreprocError, PreprocTarget, Preprocessor,
+    UtcCivilTimestamp, build_predefined_macros, has_c_attribute_value,
 };
 
 fn hermetic_preproc(cfg: PreprocConfig) -> Preprocessor {
@@ -71,20 +71,20 @@ fn c23_has_c_attribute_values_and_autoconf_probe() {
 #define ATTR nodiscard
 #define NS __gnu__
 #define C_PROBE(x) __has_c_attribute(x)
-#if __has_c_attribute(ATTR) == 202003L && C_PROBE(NS::__unused__) == 1
+#if __has_c_attribute(ATTR) == 202311L && C_PROBE(NS::__unused__) == 1
 probe_ok
 #endif
 #endif
 __has_c_attribute(__nodiscard__) __has_c_attribute(ATTR) C_PROBE(ATTR)
 __has_cpp_attribute(ATTR) __has_attribute(ATTR)
 "#;
-    // GCC makes the operator visible even in older C modes and C++.
-    for lang in [LangMode::C11, LangMode::C23, LangMode::Cxx17] {
+    // GNU C also allows these probes in ordinary text and older C dialects.
+    for lang in [LangMode::C11, LangMode::C23] {
         let pp = hermetic_preproc(PreprocConfig::new(PreprocTarget::AArch64Linux, lang));
         let out = pp.preprocess_str(probe, Path::new("conftest.c")).unwrap();
         assert_eq!(
             spell(&out.tokens),
-            "probe_ok 202003L 202003L 202003L 201907L 1",
+            "probe_ok 202311L 202311L 202311L 201907L 1",
             "{lang:?}"
         );
     }
@@ -94,20 +94,28 @@ __has_cpp_attribute(ATTR) __has_attribute(ATTR)
         LangMode::C23,
     ));
     for (attr, expected) in [
-        ("deprecated", "201904L"),
-        ("fallthrough", "201904L"),
-        ("maybe_unused", "201904L"),
-        ("nodiscard", "202003L"),
-        ("noreturn", "202202L"),
-        ("_Noreturn", "202202L"),
+        ("deprecated", "202311L"),
+        ("fallthrough", "202311L"),
+        ("maybe_unused", "202311L"),
+        ("nodiscard", "202311L"),
+        ("noreturn", "202311L"),
+        ("_Noreturn", "202311L"),
         ("unsequenced", "202311L"),
         ("__reproducible__", "202311L"),
+        (" __nodiscard__ ", "202311L"),
+        ("gnu :: aligned", "1"),
+        ("__gnu__ :: __packed__", "1"),
         ("gnu::noinline", "1"),
         ("__gnu__::__deprecated__", "1"),
         ("noinline", "0"),
         ("likely", "0"),
         ("unknown", "0"),
         ("gnu::unknown", "0"),
+        ("gnu::nodiscard", "0"),
+        ("gnu::diagnose_if", "0"),
+        ("gnu::init_priority", "0"),
+        ("gnu::abi_tag", "0"),
+        ("vendor::unknown", "0"),
         ("vendor::nodiscard", "0"),
     ] {
         let out = pp
@@ -115,8 +123,93 @@ __has_cpp_attribute(ATTR) __has_attribute(ATTR)
             .unwrap();
         assert_eq!(spell(&out.tokens), expected, "{attr}");
     }
-    assert_eq!(has_c_attribute_value(None, "__nodiscard__"), 202003);
+    assert_eq!(has_c_attribute_value(None, "__nodiscard__"), 202311);
     assert_eq!(has_c_attribute_value(Some("__gnu__"), "__cold__"), 1);
+}
+
+#[test]
+fn strict_c23_has_c_attribute_conditional_inclusion() {
+    let src = r#"
+#ifndef __has_c_attribute
+#define __has_c_attribute(x) 0
+#endif
+#ifdef __has_c_attribute
+ifdef_ok
+#endif
+#if defined __has_c_attribute && defined(__has_c_attribute)
+defined_ok
+#endif
+#if 0
+#elifndef __has_c_attribute
+#error unexpected fallback
+#elifdef __has_c_attribute
+elif_ok
+#endif
+#define PACK __gnu__ :: __packed__
+#define CHECK(x) __has_c_attribute(x)
+#if CHECK( __nodiscard__ ) == 202311L && CHECK(PACK) && __has_c_attribute(gnu :: aligned)
+attribute_ok
+#endif
+#if __has_c_attribute(vendor::unknown) || __has_c_attribute(vendor::defined)
+#error unknown attribute
+#endif
+"#;
+    let path = Path::new("strict.c");
+    for cfg in [
+        PreprocConfig::new(PreprocTarget::AArch64Linux, LangMode::C23),
+        PreprocConfig::new(PreprocTarget::AArch64Linux, LangMode::C11)
+            .define_kv("__STDC_VERSION__", "202311L"),
+    ] {
+        let pp = hermetic_preproc(cfg.with_gnu_extensions(false));
+        let out = pp.preprocess_str(src, path).unwrap();
+        assert_eq!(
+            spell(&out.tokens),
+            "ifdef_ok defined_ok elif_ok attribute_ok"
+        );
+        for bad in [
+            "__has_c_attribute(nodiscard)",
+            "#define __has_c_attribute(x) 0",
+            "#undef __has_c_attribute",
+        ] {
+            let err = pp.preprocess_str(bad, path).unwrap_err();
+            assert!(err.to_string().contains("__has_c_attribute"), "{err}");
+        }
+    }
+}
+
+#[test]
+fn has_c_attribute_cpp_and_cuda_use_cpp_revisions() {
+    // GCC exposes both operators, even in C++. libstdc++ <tuple> and CCCL
+    // <cuda/std/__cccl/attributes.h> independently probe __has_cpp_attribute.
+    let src = r#"
+#if !defined __has_c_attribute || !defined(__has_cpp_attribute)
+#error missing attribute operator
+#endif
+#if __has_cpp_attribute(__no_unique_address__)
+tuple_ok
+#endif
+#define CPP_ATTR(x) __has_cpp_attribute(x)
+#if CPP_ATTR(nodiscard) == 201907L && CPP_ATTR(maybe_unused) == 201603L
+cccl_ok
+#endif
+__has_c_attribute( __nodiscard__ ) __has_c_attribute(likely) __has_c_attribute(noreturn)
+__has_c_attribute(_Noreturn) __has_c_attribute(unsequenced) __has_c_attribute(reproducible)
+__has_c_attribute(noinline) __has_c_attribute(gnu :: noinline) __has_c_attribute(gnu::abi_tag)
+"#;
+    for lang in [
+        LangMode::Cxx17,
+        LangMode::Cxx20,
+        LangMode::CudaHost { sm_arch: 90 },
+        LangMode::CudaDevice { sm_arch: 90 },
+    ] {
+        let pp = hermetic_preproc(PreprocConfig::new(PreprocTarget::AArch64Linux, lang));
+        let out = pp.preprocess_str(src, Path::new("attr.cpp")).unwrap();
+        assert_eq!(
+            spell(&out.tokens),
+            "tuple_ok cccl_ok 201907L 201803L 200809L 0 0 0 0 1 1",
+            "{lang:?}"
+        );
+    }
 }
 
 #[test]
@@ -125,11 +218,32 @@ fn has_c_attribute_diagnoses_malformed_operands() {
         PreprocTarget::AArch64Linux,
         LangMode::C23,
     ));
-    for operand in ["", "()", "(1)", "(gnu::)", "(nodiscard, likely)", "(unused"] {
+    for operand in [
+        "",
+        "(",
+        "()",
+        "(1)",
+        "(1::name)",
+        "(gnu::)",
+        "(gnu : : aligned)",
+        "(gnu::a::b)",
+        "(nodiscard, likely)",
+        "(unused",
+        "((nodiscard)",
+    ] {
         let src = format!("#if __has_c_attribute{operand}\n#endif\n");
         let err = pp.preprocess_str(&src, Path::new("bad.c")).unwrap_err();
+        assert!(
+            matches!(err, PreprocError::InvalidDirective { line: 1, .. }),
+            "{err}"
+        );
         assert!(err.to_string().contains("__has_c_attribute"), "{err}");
     }
+    // The outer conditional can itself be unfinished at EOF.
+    assert!(
+        pp.preprocess_str("#if __has_c_attribute(", Path::new("eof.c"))
+            .is_err()
+    );
 }
 
 #[test]

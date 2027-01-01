@@ -22,8 +22,9 @@
 //!    Optimization (MIOPT). Default system include directories are probed on the host
 //!    ([`default_builtin_system_dirs`]).
 //! 5. [`predefs`]: Configurable [`PreprocTarget`] (`AArch64Linux`, `X86_64Linux`, `Nvptx64`) and
-//!    [`LangMode`] (`C11`, `Cxx17`, `Cxx20`, `CudaHost`, `CudaDevice`) predefined LP64 & CUDA macros,
-//!    with the CUDA toolkit version and GNU / strict-ISO dialect set through [`PredefOptions`].
+//!    [`LangMode`] (`C11`, `C23`, `Cxx17`, `Cxx20`, `CudaHost`, `CudaDevice`) predefined LP64 &
+//!    CUDA macros, with the CUDA toolkit version and GNU / strict-ISO dialect set through
+//!    [`PredefOptions`].
 
 #![forbid(unsafe_code)]
 

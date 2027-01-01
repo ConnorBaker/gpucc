@@ -33,8 +33,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cond_dyck::{CondDirective, CondDirectiveKind, CondError};
 use crate::expr_eval::{
-    ExprError, IfEvalEnv, eval_if_tokens, has_c_attribute_value, has_cpp_attribute_value,
-    has_gnu_attribute_value, is_known_builtin, parse_int_literal,
+    ExprError, IfEvalEnv, eval_if_tokens, has_c_attribute_in_cxx, has_c_attribute_value,
+    has_cpp_attribute_value, has_gnu_attribute_value, is_known_builtin, parse_int_literal,
 };
 use crate::predefs::{LangMode, PreprocTarget, UtcCivilTimestamp, resolve_source_date_epoch};
 
@@ -1964,8 +1964,9 @@ type AttributeProbe = fn(Option<&str>, &str) -> u32;
 
 /// GCC exposes both language probes in all modes. Use the same set for `defined`
 /// and expansion so feature detection always agrees with the available operators.
-fn attribute_probe(name: &str) -> Option<AttributeProbe> {
+fn attribute_probe(name: &str, lang: LangMode) -> Option<AttributeProbe> {
     match name {
+        "__has_c_attribute" if lang.is_cxx() => Some(has_c_attribute_in_cxx),
         "__has_c_attribute" => Some(has_c_attribute_value),
         "__has_cpp_attribute" => Some(has_cpp_attribute_value),
         "__has_attribute" => Some(has_gnu_attribute_value),
@@ -1975,6 +1976,9 @@ fn attribute_probe(name: &str) -> Option<AttributeProbe> {
 
 /// Mutable state for macro expansion within a single translation unit.
 pub struct MacroExpander {
+    // Translation-unit policy, independent of user -D/-U changes to __cplusplus.
+    pub(crate) lang: LangMode,
+    pub(crate) strict_c23: bool,
     pub macros: MacroTable,
     pub counter: u64,
     pub expanded_token_budget_used: usize,
@@ -2032,6 +2036,8 @@ impl MacroExpander {
     pub fn with_source_date_epoch(epoch_secs: u64) -> Self {
         let ts = UtcCivilTimestamp::from_unix_seconds(epoch_secs);
         Self {
+            lang: LangMode::C11,
+            strict_c23: false,
             macros: FxHashMap::with_capacity_and_hasher(128, Default::default()),
             counter: 0,
             expanded_token_budget_used: 0,
@@ -2113,7 +2119,7 @@ impl MacroExpander {
                     | "__has_include_next"
                     | "__has_builtin"
             )
-            || attribute_probe(name).is_some()
+            || attribute_probe(name, self.lang).is_some()
     }
 
     #[inline]
@@ -2324,8 +2330,16 @@ impl MacroExpander {
                 }
             }
 
-            // 2. Attribute probes. Outside `#if` a bare name without `(` is left alone.
-            if let Some(probe) = attribute_probe(ident)
+            // 2. C23 §6.10.2p11 reserves __has_c_attribute for conditional inclusion.
+            // In GNU modes allow calls in ordinary text too, as GCC and Clang do.
+            if ident == "__has_c_attribute" && self.strict_c23 && !ctx.in_if_expr {
+                return Err(PreprocError::InvalidDirective {
+                    file: ctx.logical_file.to_string(),
+                    line: eff_line,
+                    message: "`__has_c_attribute` outside a conditional directive".to_string(),
+                });
+            }
+            if let Some(probe) = attribute_probe(ident, self.lang)
                 && (ctx.in_if_expr || self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")))
             {
                 let value =
@@ -2856,7 +2870,16 @@ impl MacroExpander {
                 format!("unterminated `{op_name}(...)`"),
             ));
         };
-        let expanded = self.expand_tokens(&inner, ctx)?;
+        // This is an attribute token, not another controlling expression. In
+        // particular, `vendor::defined` contains a name, not a unary operator.
+        let mut operand_ctx = ExpandContext {
+            logical_file: ctx.logical_file,
+            line_delta: ctx.line_delta,
+            in_if_expr: false,
+            on_pragma_once: ctx.on_pragma_once,
+            has_include: ctx.has_include,
+        };
+        let expanded = self.expand_tokens(&inner, &mut operand_ctx)?;
 
         let (scope, name) = match expanded.as_slice() {
             [name] => (None, name.as_ident()),

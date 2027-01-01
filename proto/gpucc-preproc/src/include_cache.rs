@@ -1505,6 +1505,14 @@ impl TuSession {
             }
         }
 
+        // gpucc-ng selects C23 via the initial __STDC_VERSION__ override
+        // on LangMode::C11. Resolve that once, not from an included header.
+        expander.lang = config.lang;
+        expander.strict_c23 = !config.gnu_extensions
+            && (config.lang == LangMode::C23
+                || (config.lang == LangMode::C11
+                    && expander.active_stdc_version().is_some_and(|v| v >= 202311)));
+
         Ok(Self {
             cache,
             search_dirs: config.build_search_table(),
@@ -2027,6 +2035,17 @@ impl TuSession {
                         DirectiveKind::Endif => {
                             top.active_cond_depth = top.active_cond_depth.saturating_sub(1);
                             top.idx += 1;
+                        }
+                        // C23 §6.10.10.1p2. Check only active directives so a
+                        // guarded fallback for older implementations is fine.
+                        DirectiveKind::Define(MacroDef { name, .. }) | DirectiveKind::Undef(name)
+                            if self.expander.strict_c23 && name == "__has_c_attribute" =>
+                        {
+                            return Err(PreprocError::InvalidDirective {
+                                file: top.logical_file.clone(),
+                                line: eff_line,
+                                message: "cannot define or undefine `__has_c_attribute`".to_string(),
+                            });
                         }
                         DirectiveKind::Define(def) => {
                             let logical_file = top.logical_file.clone();

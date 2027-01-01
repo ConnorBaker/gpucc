@@ -753,7 +753,8 @@ static __inline__ uint32x4_t  vreinterpretq_u32_u8(uint8x16_t __a)   { return (u
 
 /* --- Byte table lookup (TBL) / extension (TBX) ---
  * A TBL is a TBX with a zero destination. Read the object representations
- * through unsigned char so the same loop handles packed D and vector Q values. */
+ * through unsigned char so that even legacy signed indices (vtbl1_s8 and
+ * vtbx1_s8) are interpreted as 0..255 before the bounds check. */
 static __inline__ void __gpucc_neon_tbx(uint8_t *__d, const uint8_t *__t, const uint8_t *__idx,
                                        unsigned __lanes, unsigned __size) {
     for (unsigned __i = 0; __i < __lanes; ++__i) {
@@ -934,15 +935,22 @@ __GPUCC_NEON_PADDL(vpaddlq_s32, int32x4_t,  int64x2_t,  uint64x2_t, 32)
 #define vsetq_lane_s64(__x, __v, __i) __gpucc_v128_set_lane((int64x2_t)(__v), (__x), (__i))
 #define vsetq_lane_u64(__x, __v, __i) __gpucc_v128_set_lane((uint64x2_t)(__v), (__x), (__i))
 
-#define vextq_f32(__a, __b, __n) __gpucc_v128_ext_bytes((float32x4_t)(__a), (float32x4_t)(__b), (__n) * 4)
-#define vextq_s64(__a, __b, __n) __gpucc_v128_ext_bytes((int64x2_t)(__a), (int64x2_t)(__b), (__n) * 8)
-#define vextq_u64(__a, __b, __n) __gpucc_v128_ext_bytes((uint64x2_t)(__a), (uint64x2_t)(__b), (__n) * 8)
-#define vextq_s32(__a, __b, __n) __gpucc_v128_ext_bytes((int32x4_t)(__a), (int32x4_t)(__b), (__n) * 4)
-#define vextq_u32(__a, __b, __n) __gpucc_v128_ext_bytes((uint32x4_t)(__a), (uint32x4_t)(__b), (__n) * 4)
-#define vextq_s16(__a, __b, __n) __gpucc_v128_ext_bytes((int16x8_t)(__a), (int16x8_t)(__b), (__n) * 2)
-#define vextq_u16(__a, __b, __n) __gpucc_v128_ext_bytes((uint16x8_t)(__a), (uint16x8_t)(__b), (__n) * 2)
-#define vextq_s8(__a, __b, __n)  __gpucc_v128_ext_bytes((int8x16_t)(__a), (int8x16_t)(__b), (__n))
-#define vextq_u8(__a, __b, __n)  __gpucc_v128_ext_bytes((uint8x16_t)(__a), (uint8x16_t)(__b), (__n))
+/* The shared extract builtin permits a byte offset of 16 (the entire
+ * second input), but ACLE requires an immediate in [0, lanes). Check the
+ * lane before scaling, without evaluating either vector more than once. */
+#define __gpucc_neon_ext(__type, __a, __b, __n, __bytes) \
+    ((void)sizeof(char[(unsigned long)__n < 16 / (__bytes) ? 1 : -1]), \
+     __gpucc_v128_ext_bytes((__type)__a, (__type)__b, __n * __bytes))
+#define vextq_f32(__a, __b, __n) __gpucc_neon_ext(float32x4_t, (__a), (__b), (__n), 4)
+#define vextq_f64(__a, __b, __n) __gpucc_neon_ext(float64x2_t, (__a), (__b), (__n), 8)
+#define vextq_s64(__a, __b, __n) __gpucc_neon_ext(int64x2_t, (__a), (__b), (__n), 8)
+#define vextq_u64(__a, __b, __n) __gpucc_neon_ext(uint64x2_t, (__a), (__b), (__n), 8)
+#define vextq_s32(__a, __b, __n) __gpucc_neon_ext(int32x4_t, (__a), (__b), (__n), 4)
+#define vextq_u32(__a, __b, __n) __gpucc_neon_ext(uint32x4_t, (__a), (__b), (__n), 4)
+#define vextq_s16(__a, __b, __n) __gpucc_neon_ext(int16x8_t, (__a), (__b), (__n), 2)
+#define vextq_u16(__a, __b, __n) __gpucc_neon_ext(uint16x8_t, (__a), (__b), (__n), 2)
+#define vextq_s8(__a, __b, __n)  __gpucc_neon_ext(int8x16_t, (__a), (__b), (__n), 1)
+#define vextq_u8(__a, __b, __n)  __gpucc_neon_ext(uint8x16_t, (__a), (__b), (__n), 1)
 
 #define vshlq_n_s8(__v, __n)  ((int8x16_t)(__v) << (__n))
 #define vshlq_n_u8(__v, __n)  ((uint8x16_t)(__v) << (__n))
