@@ -1,0 +1,17 @@
+[package]
+name = "gpucc-codegen"
+version = "0.1.0"
+edition = "2024"
+description = "Target-parameterized register allocator, EhPad-safe frame lowerer, ISLE-inspired algebraic term-rewriting peephole engine, and deterministic rayon parallel codegen scheduler"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gpucc_codegen"
+path = "src/lib.rs"
+
+[dependencies]
+gpucc-algebra = { path = "../gpucc-algebra" }
+gpucc-ehframe = { path = "../gpucc-ehframe" }
+object.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
