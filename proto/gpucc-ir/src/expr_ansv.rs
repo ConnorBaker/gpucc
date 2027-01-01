@@ -11,6 +11,8 @@
 //! 3. By the Cartesian Tree <-> ANSV theorem, `parent[i] = argmax_{L[i], R[i]} Key`
 //!    directly links every operator and operand into a flat `ExprForest` in one pass.
 
+use std::borrow::Cow;
+
 use crate::algebra::{ComputeBackend, Monoid};
 use crate::dyck::DyckTree;
 use crate::lexer::{TokKind, TokTable};
@@ -1416,7 +1418,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 t += 1;
             }
             TokKind::FloatLit => {
-                let raw_tok = tokens.text(src, t);
+                let raw_tok = strip_float_digit_separators(tokens.text(src, t))?;
                 let is_hex = raw_tok.starts_with("0x") || raw_tok.starts_with("0X");
                 let is_f32 = raw_tok.ends_with('f') || raw_tok.ends_with('F');
                 let is_long_double = raw_tok.ends_with('l') || raw_tok.ends_with('L');
@@ -1801,9 +1803,51 @@ fn try_parse_template_args(
     None
 }
 
-pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
-    let mut end = raw.len();
+/// The pp-number grammar is deliberately broader than the literal grammar:
+/// each separator must actually lie between digits of the *same* sequence.
+/// Keep prefixes and suffixes in `raw` while checking so errors retain the
+/// original spelling, and borrow the usual separator-free case.
+fn strip_digit_separators(raw: &str, mut radix: u32) -> Result<Cow<'_, str>, String> {
+    if !raw.contains('\'') {
+        return Ok(Cow::Borrowed(raw));
+    }
     let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if radix == 16 && matches!(b, b'p' | b'P') {
+            // A hexadecimal float's binary exponent is written in decimal.
+            radix = 10;
+        } else if b == b'\''
+            && (i == 0
+                || i + 1 == bytes.len()
+                || !char::from(bytes[i - 1]).is_digit(radix)
+                || !char::from(bytes[i + 1]).is_digit(radix))
+        {
+            return Err(format!(
+                "invalid digit separator in `{raw}`: expected a digit of base {radix} on each side"
+            ));
+        }
+    }
+    Ok(Cow::Owned(raw.replace('\'', "")))
+}
+
+/// Validate and remove C++14 / C23 digit separators from a decimal or
+/// hexadecimal floating literal. The suffix, if supplied, is preserved.
+pub fn strip_float_digit_separators(raw: &str) -> Result<Cow<'_, str>, String> {
+    let hex = raw.starts_with("0x") || raw.starts_with("0X");
+    strip_digit_separators(raw, if hex { 16 } else { 10 })
+}
+
+pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
+    let (radix, prefix, base) = match raw.as_bytes() {
+        [b'0', b'x' | b'X', ..] => (16, 2, "hex"),
+        [b'0', b'b' | b'B', ..] => (2, 2, "binary"),
+        [b'0', _, ..] => (8, 0, "octal"),
+        _ => (10, 0, "decimal"),
+    };
+    // The leading `0` of an octal literal is a digit too (`0'755`).
+    let clean = strip_digit_separators(raw, radix)?;
+    let mut end = clean.len();
+    let bytes = clean.as_bytes();
     let mut is_unsigned = false;
     let mut is_long = false;
     while end > 0 && matches!(bytes[end - 1], b'u' | b'U' | b'l' | b'L') {
@@ -1814,31 +1858,9 @@ pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
         }
         end -= 1;
     }
-    let digits = &raw[..end];
-    let (bits, base_is_non_decimal) = if let Some(hex) = digits
-        .strip_prefix("0x")
-        .or_else(|| digits.strip_prefix("0X"))
-    {
-        let v = u64::from_str_radix(hex, 16)
-            .map_err(|e| format!("invalid hex literal `{raw}`: {e}"))?;
-        (v, true)
-    } else if let Some(bin) = digits
-        .strip_prefix("0b")
-        .or_else(|| digits.strip_prefix("0B"))
-    {
-        let v = u64::from_str_radix(bin, 2)
-            .map_err(|e| format!("invalid binary literal `{raw}`: {e}"))?;
-        (v, true)
-    } else if digits.len() > 1 && digits.starts_with('0') {
-        let v = u64::from_str_radix(&digits[1..], 8)
-            .map_err(|e| format!("invalid octal literal `{raw}`: {e}"))?;
-        (v, true)
-    } else {
-        let v = digits
-            .parse::<u64>()
-            .map_err(|e| format!("invalid decimal literal `{raw}`: {e}"))?;
-        (v, false)
-    };
+    let bits = u64::from_str_radix(&clean[prefix..end], radix)
+        .map_err(|e| format!("invalid {base} literal `{raw}`: {e}"))?;
+    let base_is_non_decimal = radix != 10;
 
     // C99 §6.4.4.1 (LP64): the type of an integer constant is the FIRST of the following that can
     // represent its value:
@@ -2083,6 +2105,7 @@ pub fn string_literal_bytes(s: &str) -> Vec<u8> {
 
 /// Parse a C99 §6.4.4.2 hexadecimal floating constant body (`0x1.8p3`, `0X.8P-2`, no suffix) exactly.
 pub fn parse_hex_float(raw: &str) -> Result<f64, String> {
+    let raw = strip_float_digit_separators(raw)?;
     let body = raw
         .strip_prefix("0x")
         .or_else(|| raw.strip_prefix("0X"))
@@ -2345,6 +2368,8 @@ enum ExactLiteral {
 /// Parse a C floating literal body (suffix already removed): decimal (`12.5e-3`) or hexadecimal
 /// (`0x1.8p+3`).
 fn parse_exact_float_literal(raw: &str) -> Result<ExactLiteral, String> {
+    let clean = strip_float_digit_separators(raw)?;
+    let raw = clean.as_ref();
     let bad = || format!("invalid `long double` literal `{raw}`");
     let (is_hex, body) = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
         Some(b) => (true, b),
