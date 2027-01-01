@@ -26,6 +26,7 @@
               "cuda_cuobjdump"
               "cuda_crt"
               "cuda_cccl"
+              "cuda_nvml_dev"
               "cccl"
               "libnvvm"
             ];
@@ -179,8 +180,27 @@
           graduation-real-zlib = pkgs.gpucc-graduation-real.zlib;
           graduation-real-lz4 = pkgs.gpucc-graduation-real.lz4;
           graduation-real-bzip2 = pkgs.gpucc-graduation-real.bzip2;
+          graduation-real-xz = pkgs.gpucc-graduation-real.xz;
+          graduation-real-zstd = pkgs.gpucc-graduation-real.zstd;
+          graduation-real-numactl = pkgs.gpucc-graduation-real.numactl;
           graduation-real-census-zlib = pkgs.gpucc-graduation-real.census.zlib;
           graduation-real-census-lz4 = pkgs.gpucc-graduation-real.census.lz4;
+          graduation-real-census-bzip2 = pkgs.gpucc-graduation-real.census.bzip2;
+          graduation-real-census-xz = pkgs.gpucc-graduation-real.census.xz;
+          graduation-real-census-zstd = pkgs.gpucc-graduation-real.census.zstd;
+          graduation-real-census-numactl = pkgs.gpucc-graduation-real.census.numactl;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? ucx) {
+          graduation-real-ucx = pkgs.gpucc-graduation-real.ucx;
+          graduation-real-census-ucx = pkgs.gpucc-graduation-real.census.ucx;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? ucc) {
+          graduation-real-ucc = pkgs.gpucc-graduation-real.ucc;
+          graduation-real-census-ucc = pkgs.gpucc-graduation-real.census.ucc;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? ucc-cuda) {
+          graduation-real-ucc-cuda = pkgs.gpucc-graduation-real.ucc-cuda;
+          graduation-real-census-ucc-cuda = pkgs.gpucc-graduation-real.census.ucc-cuda;
         }
       );
 
