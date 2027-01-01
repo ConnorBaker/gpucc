@@ -4,7 +4,7 @@
 //! physical devices (`PhysicalStorageBuffer64` + `synchronization2` + `maintenance4` + `maintenance5`).
 
 use crate::ffi::*;
-use crate::spirv_emit::PushConstantsBda;
+use crate::spirv_emit::{FusedPushConstantsBda, PushConstantsBda};
 use std::ffi::CStr;
 use std::ptr;
 use std::sync::Arc;
@@ -126,6 +126,8 @@ impl PhysicalDeviceProbe {
     /// SPIR-V 1.6 `PhysicalStorageBuffer64` + `PushConstant` + `maintenance5` + `synchronization2`
     /// compute requires Vulkan 1.4+.
     pub fn supports_gpucc_bda_compute(&self) -> bool {
+        let min_pc = std::mem::size_of::<PushConstantsBda>()
+            .max(std::mem::size_of::<FusedPushConstantsBda>()) as u32;
         self.api_version >= VK_API_VERSION_1_4
             && self.compute_queue_family.is_some()
             && self.shader_int64
@@ -133,7 +135,7 @@ impl PhysicalDeviceProbe {
             && self.synchronization2
             && self.maintenance4
             && self.maintenance5
-            && self.max_push_constants_size >= (std::mem::size_of::<PushConstantsBda>() as u32)
+            && self.max_push_constants_size >= min_pc
     }
 
     /// True when the device exposes a cache-coherent unified memory heap

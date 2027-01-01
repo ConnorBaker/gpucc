@@ -27,6 +27,7 @@ use gpucc_vk::{
     AffineAlign as VkAffineAlign, BicyclicDyck, GpuMonoid, LexEndo16, Monoid as VkMonoid,
     PolyHashEndo64,
 };
+use std::any::TypeId;
 use std::ops::Range;
 
 /// The four gpucc-vk SPIR-V scan kernels.
@@ -56,6 +57,47 @@ impl Kernel {
     }
 }
 
+/// Closed `TypeId` dispatch table over the five `gpucc-ir` monoid types with GPU embeddings.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KernelDispatch {
+    DfaEndo,
+    AffineAlign,
+    Bicyclic,
+    ProductBicyclic,
+    Euler,
+}
+
+impl KernelDispatch {
+    /// Resolve `M` directly via `std::any::TypeId::of::<M>()` (zero string matching).
+    #[inline]
+    pub fn of<M: 'static>() -> Option<Self> {
+        let id = TypeId::of::<M>();
+        if id == TypeId::of::<DfaEndo>() {
+            Some(Self::DfaEndo)
+        } else if id == TypeId::of::<IrAffineAlign>() {
+            Some(Self::AffineAlign)
+        } else if id == TypeId::of::<Bicyclic>() {
+            Some(Self::Bicyclic)
+        } else if id == TypeId::of::<ProductBicyclic>() {
+            Some(Self::ProductBicyclic)
+        } else if id == TypeId::of::<EulerMonoid>() {
+            Some(Self::Euler)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub const fn kernel(self) -> Kernel {
+        match self {
+            Self::DfaEndo => Kernel::LexEndo16,
+            Self::AffineAlign => Kernel::AffineAlign,
+            Self::Bicyclic | Self::ProductBicyclic => Kernel::BicyclicDyck,
+            Self::Euler => Kernel::PolyHashEndo64,
+        }
+    }
+}
+
 /// A gpucc-ir monoid with an exact element-wise embedding into one gpucc-vk kernel monoid.
 ///
 /// Laws (property-tested in this module):
@@ -65,7 +107,7 @@ impl Kernel {
 ///   whole sequence passes [`KernelMonoid::tally_in_domain`].
 ///
 /// The set of implementors is closed: the backend dispatches on `TypeId` over exactly these types.
-pub trait KernelMonoid: IrMonoid + Copy + PartialEq + core::fmt::Debug + 'static {
+pub trait KernelMonoid: IrMonoid + Copy {
     /// The gpucc-vk monoid the scan actually runs on.
     type Wire: GpuMonoid;
     /// Per-sequence accumulator deciding whether the whole scan stays inside the exact domain.

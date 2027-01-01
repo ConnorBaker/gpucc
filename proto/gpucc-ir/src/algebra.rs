@@ -15,7 +15,7 @@ pub const DEFAULT_MIN_GRAIN: usize = 4096;
 /// - `identity().combine(&x) == x`
 /// - `x.combine(&identity()) == x`
 /// - `a.combine(&b).combine(&c) == a.combine(&b.combine(&c))`
-pub trait Monoid: Clone + Send + Sync {
+pub trait Monoid: Clone + core::fmt::Debug + PartialEq + Eq + Send + Sync + 'static {
     fn identity() -> Self;
     fn combine(&self, other: &Self) -> Self;
 }

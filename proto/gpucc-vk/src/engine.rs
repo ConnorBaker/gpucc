@@ -17,7 +17,8 @@ use crate::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, lex_cpp20_source_states_with,
 };
 use crate::spirv_emit::{
-    MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, emit_monoid_kernel_spirv,
+    FusedFrontendStage, FusedPushConstantsBda, MonoidKind, PushConstantsBda, ScanKernelStage,
+    WORKGROUP_SIZE, emit_fused_frontend_spirv, emit_monoid_kernel_spirv,
 };
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -357,6 +358,8 @@ struct ExecutionContext {
     upload_arena: Option<BdaBuffer>,
     readback_arena: Option<BdaBuffer>,
     spine_arena: Option<BdaBuffer>,
+    fused_lex_arena: Option<BdaBuffer>,
+    fused_dyck_arena: Option<BdaBuffer>,
 }
 
 /// Compute 2D workgroup dispatch dimensions `(groups_x, groups_y)` respecting `maxComputeWorkGroupCount`.
@@ -386,6 +389,8 @@ pub struct VulkanComputeEngine {
     exec: Mutex<ExecutionContext>,
     pipelines: [MonoidPipelines; 4],
     pipeline_layout: OwnedPipelineLayout,
+    fused_pipelines: [OwnedPipeline; 3],
+    fused_pipeline_layout: OwnedPipelineLayout,
     core: Arc<DeviceCore>,
 }
 
@@ -418,12 +423,14 @@ impl VulkanComputeEngine {
                 ));
             }
         }
-        if probe.max_push_constants_size < (std::mem::size_of::<PushConstantsBda>() as u32) {
+        let min_pc = std::mem::size_of::<PushConstantsBda>()
+            .max(std::mem::size_of::<FusedPushConstantsBda>()) as u32;
+        if probe.max_push_constants_size < min_pc {
             return Err(format!(
                 "Device '{}' maxPushConstantsSize ({}) < {}",
                 probe.device_name,
                 probe.max_push_constants_size,
-                std::mem::size_of::<PushConstantsBda>()
+                min_pc
             ));
         }
 
@@ -548,6 +555,56 @@ impl VulkanComputeEngine {
                 Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::PolyHashEndo64)?,
             ];
 
+            let fused_pc_range = VkPushConstantRange {
+                stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
+                offset: 0,
+                size: std::mem::size_of::<FusedPushConstantsBda>() as u32,
+            };
+            let fused_pl_info = VkPipelineLayoutCreateInfo {
+                sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                pNext: ptr::null(),
+                flags: 0,
+                setLayoutCount: 0,
+                pSetLayouts: ptr::null(),
+                pushConstantRangeCount: 1,
+                pPushConstantRanges: &fused_pc_range,
+            };
+            let mut raw_fused_layout: VkPipelineLayout = VK_NULL_HANDLE;
+            let rc = (core.fns.create_pipeline_layout)(
+                core.device,
+                &fused_pl_info,
+                ptr::null(),
+                &mut raw_fused_layout,
+            );
+            if rc != VK_SUCCESS || raw_fused_layout == VK_NULL_HANDLE {
+                return Err(format!("vkCreatePipelineLayout(fused) failed: {rc}"));
+            }
+            let fused_pipeline_layout = OwnedPipelineLayout {
+                core: Arc::clone(&core),
+                handle: raw_fused_layout,
+            };
+
+            let fused_pipelines = [
+                Self::compile_spirv_words_pipeline(
+                    &core,
+                    fused_pipeline_layout.handle,
+                    &emit_fused_frontend_spirv(FusedFrontendStage::LexGenerate),
+                    "FusedFrontend::LexGenerate",
+                )?,
+                Self::compile_spirv_words_pipeline(
+                    &core,
+                    fused_pipeline_layout.handle,
+                    &emit_fused_frontend_spirv(FusedFrontendStage::BridgeStatesDyckHash),
+                    "FusedFrontend::BridgeStatesDyckHash",
+                )?,
+                Self::compile_spirv_words_pipeline(
+                    &core,
+                    fused_pipeline_layout.handle,
+                    &emit_fused_frontend_spirv(FusedFrontendStage::SummarizeDyck),
+                    "FusedFrontend::SummarizeDyck",
+                )?,
+            ];
+
             let pool_info = VkCommandPoolCreateInfo {
                 sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
                 pNext: ptr::null(),
@@ -602,9 +659,13 @@ impl VulkanComputeEngine {
                     upload_arena: None,
                     readback_arena: None,
                     spine_arena: None,
+                    fused_lex_arena: None,
+                    fused_dyck_arena: None,
                 }),
                 pipelines,
                 pipeline_layout,
+                fused_pipelines,
+                fused_pipeline_layout,
                 core,
             })
         }
@@ -612,13 +673,12 @@ impl VulkanComputeEngine {
 
     /// Compile a compute pipeline via Vulkan 1.4 `maintenance5` inline `VkShaderModuleCreateInfo`
     /// (`stage.module = VK_NULL_HANDLE` — zero `VkShaderModule` handle creation or cleanup!).
-    unsafe fn compile_stage_pipeline(
+    unsafe fn compile_spirv_words_pipeline(
         core: &Arc<DeviceCore>,
         layout: VkPipelineLayout,
-        kind: MonoidKind,
-        stage: ScanKernelStage,
+        words: &[u32],
+        label: &str,
     ) -> Result<OwnedPipeline, String> {
-        let words = emit_monoid_kernel_spirv(kind, stage);
         let sm_info = VkShaderModuleCreateInfo {
             sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             pNext: ptr::null(),
@@ -655,14 +715,23 @@ impl VulkanComputeEngine {
             )
         };
         if rc != VK_SUCCESS || raw_pipe == VK_NULL_HANDLE {
-            return Err(format!(
-                "vkCreateComputePipelines({kind:?}, {stage:?}) failed: {rc}"
-            ));
+            return Err(format!("vkCreateComputePipelines({label}) failed: {rc}"));
         }
         Ok(OwnedPipeline {
             core: Arc::clone(core),
             handle: raw_pipe,
         })
+    }
+
+    unsafe fn compile_stage_pipeline(
+        core: &Arc<DeviceCore>,
+        layout: VkPipelineLayout,
+        kind: MonoidKind,
+        stage: ScanKernelStage,
+    ) -> Result<OwnedPipeline, String> {
+        let words = emit_monoid_kernel_spirv(kind, stage);
+        let label = format!("{kind:?}, {stage:?}");
+        unsafe { Self::compile_spirv_words_pipeline(core, layout, &words, &label) }
     }
 
     unsafe fn compile_monoid_pipelines(
@@ -998,11 +1067,40 @@ impl VulkanComputeEngine {
             self.emit_memory_barrier2(
                 cmd_buf,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_WRITE_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT
+                    | VK_ACCESS_2_SHADER_WRITE_BIT
+                    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
             );
         }
+    }
+
+    unsafe fn emit_dispatch_fused_push_2d(
+        &self,
+        cmd_buf: VkCommandBuffer,
+        stage: FusedFrontendStage,
+        mut pc: FusedPushConstantsBda,
+        total_groups: u32,
+    ) -> Result<(), String> {
+        let (groups_x, groups_y) =
+            compute_dispatch_grid_2d(total_groups, self.probe.max_compute_work_group_count)?;
+        pc.stride_x = groups_x;
+        let pipeline = self.fused_pipelines[stage as usize].handle;
+        unsafe {
+            (self.core.fns.cmd_bind_pipeline)(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+            (self.core.fns.cmd_push_constants)(
+                cmd_buf,
+                self.fused_pipeline_layout.handle,
+                VK_SHADER_STAGE_COMPUTE_BIT,
+                0,
+                std::mem::size_of::<FusedPushConstantsBda>() as u32,
+                (&pc as *const FusedPushConstantsBda).cast(),
+            );
+            (self.core.fns.cmd_dispatch)(cmd_buf, groups_x, groups_y, 1);
+        }
+        Ok(())
     }
 
     unsafe fn emit_dispatch_push_2d(
@@ -1476,5 +1574,330 @@ impl VulkanComputeEngine {
             let (scanned, _) = self.scan_staged(endos, false, 1)?;
             Ok(scanned)
         })
+    }
+
+    /// Execute the entire zero-copy multi-TU frontend pipeline inside **one single `VkCommandBuffer`
+    /// submission (`1` `vkQueueSubmit` + `1` `vkWaitForFences`)**:
+    ///
+    /// 1. `FusedFrontendStage::LexGenerate`: maps `raw_buf` (`1 byte/char`) + `meta_buf` (`tu_starts`
+    ///    & sparse raw-string spans) directly into `LexEndo16` endomorphisms in `DeviceScratch`.
+    /// 2. In-place 3-stage `LexEndo16` inclusive scan in `DeviceScratch`.
+    /// 3. `FusedFrontendStage::BridgeStatesDyckHash`: writes compact `u8` lexical states into
+    ///    `states_out`, generates **code-only** (`state == CODE`) 3-lane `BicyclicDyck` elements
+    ///    (`{}`, `()`, `[]`) in `DeviceScratch`, and populates `hash_out` (`PolyHashEndo64`).
+    /// 4. In-place 3-stage `BicyclicDyck` inclusive scan over all 3 delimiter lanes in `DeviceScratch`.
+    /// 5. In-place 3-stage `PolyHashEndo64` inclusive scan over `hash_out` (`total_bytes + 1`).
+    /// 6. `FusedFrontendStage::SummarizeDyck`: reduces per-TU `(unmatched_closes, unmatched_opens,
+    ///    max_depth)` summaries for `{}`, `()`, `[]` into pre-zeroed `summaries_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_fused_multi_tu_frontend_zero_copy(
+        &self,
+        raw_buf: &UnifiedBuffer<u8>,
+        meta_buf: &UnifiedBuffer<u32>,
+        states_out: &mut UnifiedBuffer<u8>,
+        summaries_out: &mut UnifiedBuffer<u32>,
+        hash_out: &mut UnifiedBuffer<PolyHashEndo64>,
+        n_flat: u32,
+        tu_count: u32,
+        total_bytes: u32,
+    ) -> Result<Duration, String> {
+        for same_dev in [
+            Arc::ptr_eq(&raw_buf.inner.core, &self.core),
+            Arc::ptr_eq(&meta_buf.inner.core, &self.core),
+            Arc::ptr_eq(&states_out.inner.core, &self.core),
+            Arc::ptr_eq(&summaries_out.inner.core, &self.core),
+            Arc::ptr_eq(&hash_out.inner.core, &self.core),
+        ] {
+            if !same_dev {
+                return Err(
+                    "UnifiedBuffer belongs to a different VkDevice / VulkanComputeEngine"
+                        .to_string(),
+                );
+            }
+        }
+
+        let n_flat_usize = n_flat as usize;
+        let tu_count_usize = tu_count as usize;
+        let sum_words_needed = tu_count_usize
+            .checked_mul(12)
+            .ok_or_else(|| "tu_count * 12 overflow".to_string())?;
+        let hash_len = total_bytes
+            .checked_add(1)
+            .ok_or_else(|| "total_bytes + 1 exceeds u32::MAX".to_string())?;
+        if summaries_out.len() < sum_words_needed {
+            return Err(format!(
+                "summaries_out UnifiedBuffer length ({}) < required ({sum_words_needed})",
+                summaries_out.len()
+            ));
+        }
+        if hash_out.len() < (hash_len as usize) {
+            return Err(format!(
+                "hash_out UnifiedBuffer length ({}) < required ({hash_len})",
+                hash_out.len()
+            ));
+        }
+
+        if n_flat == 0 {
+            summaries_out.as_mut_slice()[..sum_words_needed].fill(0);
+            hash_out.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
+            return Ok(Duration::ZERO);
+        }
+
+        if tu_count == 0 {
+            return Err("submit_fused_multi_tu_frontend_zero_copy: n_flat > 0 with tu_count == 0".into());
+        }
+        if raw_buf.len() < n_flat_usize || states_out.len() < n_flat_usize {
+            return Err(format!(
+                "raw_buf ({}) / states_out ({}) shorter than n_flat ({n_flat_usize})",
+                raw_buf.len(),
+                states_out.len()
+            ));
+        }
+        let min_meta = tu_count_usize
+            .checked_add(2)
+            .ok_or_else(|| "meta_buf length overflow".to_string())?;
+        if meta_buf.len() < min_meta {
+            return Err(format!(
+                "meta_buf length ({}) < tu_count + 2 ({min_meta})",
+                meta_buf.len()
+            ));
+        }
+        let num_raw_spans = meta_buf.as_slice()[tu_count_usize + 1] as usize;
+        let full_meta = min_meta
+            .checked_add(num_raw_spans.saturating_mul(2))
+            .ok_or_else(|| "meta_buf raw-span length overflow".to_string())?;
+        if meta_buf.len() < full_meta {
+            return Err(format!(
+                "meta_buf length ({}) < required with raw spans ({full_meta})",
+                meta_buf.len()
+            ));
+        }
+
+        let dyck_n3 = n_flat
+            .checked_mul(3)
+            .ok_or_else(|| "3 * n_flat exceeds u32::MAX".to_string())?;
+        let dyck_len = dyck_n3
+            .checked_add(2)
+            .ok_or_else(|| "3 * n_flat + 2 exceeds u32::MAX".to_string())?;
+
+        let lex_bytes = n_flat_usize
+            .checked_mul(std::mem::size_of::<LexEndo16>())
+            .ok_or_else(|| "lex scratch byte overflow".to_string())?;
+        let dyck_bytes = (dyck_len as usize)
+            .checked_mul(std::mem::size_of::<BicyclicDyck>())
+            .ok_or_else(|| "dyck scratch byte overflow".to_string())?;
+
+        let (lex_sp_bytes, lex_sp_offs) =
+            Self::plan_spine_suballocations(n_flat, std::mem::size_of::<LexEndo16>())?;
+        let (dyck_sp_bytes, dyck_sp_offs) =
+            Self::plan_spine_suballocations(dyck_len, std::mem::size_of::<BicyclicDyck>())?;
+        let (hash_sp_bytes, hash_sp_offs) =
+            Self::plan_spine_suballocations(hash_len, std::mem::size_of::<PolyHashEndo64>())?;
+        let max_sp_bytes = lex_sp_bytes.max(dyck_sp_bytes).max(hash_sp_bytes);
+
+        let mut exec = self
+            .exec
+            .lock()
+            .map_err(|_| "ExecutionContext mutex poisoned".to_string())?;
+
+        let lex_addr = Self::ensure_arena_capacity(
+            &self.core,
+            &mut exec.fused_lex_arena,
+            lex_bytes,
+            BufferMemoryRole::DeviceScratch,
+        )?
+        .dev_addr;
+        let dyck_addr = Self::ensure_arena_capacity(
+            &self.core,
+            &mut exec.fused_dyck_arena,
+            dyck_bytes,
+            BufferMemoryRole::DeviceScratch,
+        )?
+        .dev_addr;
+
+        let spine_base = if max_sp_bytes > 0 {
+            Self::ensure_arena_capacity(
+                &self.core,
+                &mut exec.spine_arena,
+                max_sp_bytes,
+                BufferMemoryRole::DeviceScratch,
+            )?
+            .dev_addr
+        } else {
+            0
+        };
+        let to_levels = |offs: Vec<(usize, usize, u32)>| -> Vec<SpineLevelAddrs> {
+            offs.into_iter()
+                .map(|(sums_off, exc_off, g)| SpineLevelAddrs {
+                    sums_addr: spine_base + (sums_off as u64),
+                    exc_addr: spine_base + (exc_off as u64),
+                    g,
+                })
+                .collect()
+        };
+        let lex_spines = to_levels(lex_sp_offs);
+        let dyck_spines = to_levels(dyck_sp_offs);
+        let hash_spines = to_levels(hash_sp_offs);
+
+        let cmd_buf = exec.cmd_buf;
+        let queue = exec.queue;
+        let fence_handle = exec.fence.handle;
+
+        let base_pc = FusedPushConstantsBda {
+            raw_ptr: raw_buf.dev_addr(),
+            meta_ptr: meta_buf.dev_addr(),
+            lex_ptr: lex_addr,
+            states_ptr: states_out.dev_addr(),
+            dyck_ptr: dyck_addr,
+            hash_or_sum_ptr: hash_out.dev_addr(),
+            n_flat,
+            tu_count,
+            total_bytes,
+            stride_x: 0,
+        };
+        let sum_pc = FusedPushConstantsBda {
+            hash_or_sum_ptr: summaries_out.dev_addr(),
+            ..base_pc
+        };
+
+        unsafe {
+            let rc = (self.core.fns.reset_command_buffer)(cmd_buf, 0);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkResetCommandBuffer failed: {rc}"));
+            }
+            let begin_info = VkCommandBufferBeginInfo {
+                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                pNext: ptr::null(),
+                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+                pInheritanceInfo: ptr::null(),
+            };
+            let rc = (self.core.fns.begin_command_buffer)(cmd_buf, &begin_info);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkBeginCommandBuffer failed: {rc}"));
+            }
+
+            // Host writes (`raw_buf`, `meta_buf`, zeroed `summaries_out`) -> Compute Shader.
+            self.emit_memory_barrier2(
+                cmd_buf,
+                VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_ACCESS_2_HOST_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_READ_BIT
+                    | VK_ACCESS_2_SHADER_WRITE_BIT
+                    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
+                    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            );
+
+            // Stage 1: Generate `LexEndo16` directly from `raw_buf` + `meta_buf` on GPU.
+            self.emit_dispatch_fused_push_2d(
+                cmd_buf,
+                FusedFrontendStage::LexGenerate,
+                base_pc,
+                n_flat.div_ceil(WORKGROUP_SIZE),
+            )?;
+            self.emit_compute_barrier(cmd_buf);
+
+            // Stage 2: Pass-1 3-stage `LexEndo16` inclusive scan in `DeviceScratch`.
+            self.record_recursive_scan(
+                cmd_buf,
+                &self.pipelines[MonoidKind::LexEndo16 as usize],
+                lex_addr,
+                lex_addr,
+                n_flat,
+                false,
+                &lex_spines,
+            )?;
+            self.emit_compute_barrier(cmd_buf);
+
+            // Stage 3: Fused Pass 1 -> Pass 2 bridge (pack `states_out`, generate code-only
+            // 3-lane `BicyclicDyck` in `DeviceScratch`, and generate `PolyHashEndo64` in `hash_out`).
+            self.emit_dispatch_fused_push_2d(
+                cmd_buf,
+                FusedFrontendStage::BridgeStatesDyckHash,
+                base_pc,
+                n_flat.div_ceil(WORKGROUP_SIZE),
+            )?;
+            self.emit_compute_barrier(cmd_buf);
+
+            // Stage 4: Pass-2a 3-stage `BicyclicDyck` inclusive scan across `{}` / `()` / `[]`.
+            self.record_recursive_scan(
+                cmd_buf,
+                &self.pipelines[MonoidKind::BicyclicDyck as usize],
+                dyck_addr,
+                dyck_addr,
+                dyck_len,
+                false,
+                &dyck_spines,
+            )?;
+            self.emit_compute_barrier(cmd_buf);
+
+            // Stage 5: Pass-2b 3-stage `PolyHashEndo64` inclusive scan over `hash_out`.
+            self.record_recursive_scan(
+                cmd_buf,
+                &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
+                hash_out.dev_addr(),
+                hash_out.dev_addr(),
+                hash_len,
+                false,
+                &hash_spines,
+            )?;
+            self.emit_compute_barrier(cmd_buf);
+
+            // Stage 6: Reduce per-TU code-only Dyck summaries for `{}` / `()` / `[]`.
+            self.emit_dispatch_fused_push_2d(
+                cmd_buf,
+                FusedFrontendStage::SummarizeDyck,
+                sum_pc,
+                dyck_n3.div_ceil(WORKGROUP_SIZE),
+            )?;
+
+            // Compute Shader writes (`states_out`, `summaries_out`, `hash_out`) -> Host reads.
+            self.emit_memory_barrier2(
+                cmd_buf,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_HOST_BIT,
+                VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
+            );
+
+            let rc = (self.core.fns.end_command_buffer)(cmd_buf);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkEndCommandBuffer failed: {rc}"));
+            }
+            let rc = (self.core.fns.reset_fences)(self.core.device, 1, &fence_handle);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkResetFences failed: {rc}"));
+            }
+
+            let submit = VkSubmitInfo {
+                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                pNext: ptr::null(),
+                waitSemaphoreCount: 0,
+                pWaitSemaphores: ptr::null(),
+                pWaitDstStageMask: ptr::null(),
+                commandBufferCount: 1,
+                pCommandBuffers: &cmd_buf,
+                signalSemaphoreCount: 0,
+                pSignalSemaphores: ptr::null(),
+            };
+
+            let t0 = Instant::now();
+            let rc = (self.core.fns.queue_submit)(queue, 1, &submit, fence_handle);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkQueueSubmit failed: {rc}"));
+            }
+            let rc = (self.core.fns.wait_for_fences)(
+                self.core.device,
+                1,
+                &fence_handle,
+                VK_TRUE,
+                u64::MAX,
+            );
+            let elapsed = t0.elapsed();
+            if rc != VK_SUCCESS {
+                return Err(format!("vkWaitForFences failed: {rc}"));
+            }
+            Ok(elapsed)
+        }
     }
 }

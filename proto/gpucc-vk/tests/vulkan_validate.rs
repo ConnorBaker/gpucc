@@ -23,7 +23,8 @@ use gpucc_vk::monoid::{
     cpu_exclusive_scan, cpu_inclusive_scan, cpu_lex_cpp20_source_states, invert_odd_u64, lex_state,
 };
 use gpucc_vk::spirv_emit::{
-    MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
+    FusedFrontendStage, MonoidKind, ScanKernelStage, emit_fused_frontend_spirv,
+    emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -76,8 +77,23 @@ fn spirv_val_vulkan14_accepts_all_12_emitted_bda_compute_kernels() {
             validated_count += 1;
         }
     }
+    for stage in FusedFrontendStage::ALL {
+        let words = emit_fused_frontend_spirv(stage);
+        assert_eq!(words[0], 0x0723_0203, "Invalid SPIR-V magic");
+        assert_eq!(words[1], 0x0001_0600, "Expected SPIR-V 1.6 header version");
+        if !have_spirv_val {
+            continue;
+        }
+        let res_14 = validate_spirv_vulkan14(&words);
+        assert!(
+            res_14.is_ok(),
+            "spirv-val --target-env vulkan1.4 failed for FusedFrontendStage::{stage:?}: {:?}",
+            res_14.err()
+        );
+        validated_count += 1;
+    }
     if have_spirv_val {
-        assert_eq!(validated_count, 12);
+        assert_eq!(validated_count, 15);
     }
 }
 

@@ -1,19 +1,15 @@
 //! [`HybridBackend`]: gpucc-ir's `ComputeBackend` over one shared Vulkan 1.4 engine with a
-//! deterministic multi-threaded CPU fallback, plus [`select_backend`].
+//! deterministic multi-threaded CPU fallback, fused single-submit zero-copy multi-TU frontend
+//! wave execution, and [`select_backend`].
 //!
-//! Two entry paths lead into the same routing logic:
-//!
-//! - the **typed path** (`*_static` methods, `M: Monoid + 'static`) dispatches on `TypeId`, encodes
-//!   the elements straight into a pooled `UnifiedBuffer`, runs one in-place inclusive scan on the
-//!   GPU and decodes the result (see `codec`);
-//! - the **trait path** (`impl ComputeBackend`) receives `M: Monoid` *without* `'static`. Safe
-//!   Rust cannot identify or read such an `M` (`TypeId::of::<M>()` is rejected with E0310), so
-//!   these calls run on `ParallelCpuBackend` and are counted by monoid and reason.
-//!
-//! Every scan that does not run on the GPU, for any reason, runs on `ParallelCpuBackend`, so the
-//! result is the same on every route.
+//! Because `gpucc_ir::algebra::Monoid` carries `'static`, both the `ComputeBackend` trait methods
+//! (`inclusive_scan`, `exclusive_scan`, `exclusive_scan_with_total`) and the explicit `*_static`
+//! methods dispatch directly on `std::any::TypeId::of::<M>()` (see [`KernelDispatch`]), encode the
+//! elements into a pooled `UnifiedBuffer`, run one in-place inclusive scan on the GPU, and decode
+//! the result. Every scan that does not run on the GPU runs on `ParallelCpuBackend`, so the result
+//! is bit-identical on every route.
 
-use crate::codec::{KernelMonoid, ProductLayout, SumTally};
+use crate::codec::{KernelDispatch, KernelMonoid, ProductLayout, SumTally};
 use crate::stats::{BackendStats, BackendStatsSnapshot, MonoidClass, Route};
 use gpucc_ir::algebra::{ComputeBackend, Monoid as IrMonoid, ParallelCpuBackend};
 use gpucc_ir::dyck::{Bicyclic, ProductBicyclic};
@@ -21,14 +17,15 @@ use gpucc_ir::layout_euler::{AffineAlign as IrAffineAlign, EulerMonoid};
 use gpucc_ir::lexer::DfaEndo;
 use gpucc_vk::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
 use gpucc_vk::wave_batch::{
-    AdaptiveWaveEngine, DEFAULT_MAX_POOLED_BUFFERS, WaveDevicePreference, WaveEngineConfig,
+    AdaptiveWaveEngine, DEFAULT_GPU_MIN_GRAIN, DEFAULT_MAX_POOLED_BUFFERS,
+    FusedMultiTuFrontendWave, WaveBackend, WaveDevicePreference, WaveEngineConfig,
     rank_wave_devices,
 };
 use gpucc_vk::{
     AffineAlign as VkAffineAlign, BicyclicDyck, GpuMonoid, LexEndo16, PolyHashEndo64,
     UnifiedBuffer, VulkanComputeEngine,
 };
-use std::any::{Any, TypeId};
+use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
@@ -366,37 +363,10 @@ fn fill_product_lanes<M: Sync + 'static>(
 }
 
 // ============================================================================
-// Typed dispatch
+// Typed dispatch (`std::any::TypeId`)
 // ============================================================================
 
-/// The gpucc-ir monoid types the typed path can put on the GPU.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum KnownKernel {
-    DfaEndo,
-    AffineAlign,
-    Bicyclic,
-    ProductBicyclic,
-    Euler,
-}
-
-impl KnownKernel {
-    fn of<M: 'static>() -> Option<Self> {
-        let id = TypeId::of::<M>();
-        if id == TypeId::of::<DfaEndo>() {
-            Some(Self::DfaEndo)
-        } else if id == TypeId::of::<IrAffineAlign>() {
-            Some(Self::AffineAlign)
-        } else if id == TypeId::of::<Bicyclic>() {
-            Some(Self::Bicyclic)
-        } else if id == TypeId::of::<ProductBicyclic>() {
-            Some(Self::ProductBicyclic)
-        } else if id == TypeId::of::<EulerMonoid>() {
-            Some(Self::Euler)
-        } else {
-            None
-        }
-    }
-
+impl KernelDispatch {
     fn grain(self, table: &GrainTable) -> usize {
         match self {
             Self::DfaEndo => table.dfa_endo,
@@ -408,7 +378,7 @@ impl KnownKernel {
     }
 }
 
-/// View `&M` as `&K` after `KnownKernel::of::<M>()` established `M == K`.
+/// View `&M` as `&K` after `KernelDispatch::of::<M>()` established `M == K`.
 #[inline(always)]
 fn view_as<M: 'static, K: 'static>(item: &M) -> &K {
     (item as &dyn Any)
@@ -545,6 +515,8 @@ struct Inner {
     /// `config.grain` resolved against the selected device.
     grain: GrainTable,
     wave: Option<Arc<AdaptiveWaveEngine>>,
+    /// Dedicated CPU-only wave engine used when `wave` is absent or when `grain` disables GPU waves.
+    cpu_wave: AdaptiveWaveEngine,
     cpu_reason: Option<String>,
     pools: Pools,
     stats: BackendStats,
@@ -629,11 +601,18 @@ impl HybridBackend {
             (GrainPolicy::MeasuredForDevice, Some(kind)) => GrainTable::measured_for(kind),
             (GrainPolicy::MeasuredForDevice, None) => GrainTable::NEVER,
         };
+        let cpu_wave = AdaptiveWaveEngine::new(WaveEngineConfig {
+            device: WaveDevicePreference::ForceCpu,
+            cpu_threads: config.cpu.num_threads,
+            max_pooled_buffers: config.max_pooled_buffers,
+            ..WaveEngineConfig::default()
+        });
         Self {
             inner: Arc::new(Inner {
                 config,
                 grain,
                 wave,
+                cpu_wave,
                 cpu_reason,
                 pools: Pools::default(),
                 stats: BackendStats::default(),
@@ -714,16 +693,16 @@ impl HybridBackend {
     // Typed path
     // ------------------------------------------------------------------
 
-    /// Where a typed scan of `len` elements of `M` would run, before the exact-domain checks.
-    pub fn planned_route<M: IrMonoid + 'static>(&self, len: usize) -> Route {
+    /// Where a scan of `len` elements of `M` would run, before the exact-domain checks.
+    pub fn planned_route<M: IrMonoid>(&self, len: usize) -> Route {
         match self.plan::<M>(len) {
             Ok(_) => Route::Gpu,
             Err(route) => route,
         }
     }
 
-    fn plan<M: 'static>(&self, len: usize) -> Result<(KnownKernel, &VulkanComputeEngine), Route> {
-        let known = KnownKernel::of::<M>().ok_or(Route::CpuNoKernel)?;
+    fn plan<M: 'static>(&self, len: usize) -> Result<(KernelDispatch, &VulkanComputeEngine), Route> {
+        let known = KernelDispatch::of::<M>().ok_or(Route::CpuNoKernel)?;
         let engine = self.vulkan_engine().ok_or(Route::CpuNoDevice)?;
         if len == 0 || len < known.grain(&self.inner.grain) {
             return Err(Route::CpuBelowGrain);
@@ -731,20 +710,20 @@ impl HybridBackend {
         Ok((known, engine))
     }
 
-    /// Inclusive prefix scan with typed GPU dispatch: `out[i] = items[0] ⊗ ... ⊗ items[i]`.
+    /// Inclusive prefix scan with `TypeId` GPU dispatch: `out[i] = items[0] ⊗ ... ⊗ items[i]`.
     ///
     /// Equals `SequentialBackend::inclusive_scan` wherever that does not overflow.
-    pub fn inclusive_scan_static<M: IrMonoid + 'static>(&self, items: &[M]) -> Vec<M> {
+    pub fn inclusive_scan_static<M: IrMonoid>(&self, items: &[M]) -> Vec<M> {
         match self.scan_static(items, Shape::Inclusive) {
             Some(scanned) => scanned.out,
             None => self.cpu().inclusive_scan(items),
         }
     }
 
-    /// Exclusive prefix scan plus total with typed GPU dispatch.
+    /// Exclusive prefix scan plus total with `TypeId` GPU dispatch.
     ///
     /// Equals `SequentialBackend::exclusive_scan_with_total` wherever that does not overflow.
-    pub fn exclusive_scan_with_total_static<M: IrMonoid + 'static>(
+    pub fn exclusive_scan_with_total_static<M: IrMonoid>(
         &self,
         items: &[M],
     ) -> (Vec<M>, M) {
@@ -757,28 +736,28 @@ impl HybridBackend {
         }
     }
 
-    /// Exclusive prefix scan with typed GPU dispatch.
-    pub fn exclusive_scan_static<M: IrMonoid + 'static>(&self, items: &[M]) -> Vec<M> {
+    /// Exclusive prefix scan with `TypeId` GPU dispatch.
+    pub fn exclusive_scan_static<M: IrMonoid>(&self, items: &[M]) -> Vec<M> {
         self.exclusive_scan_with_total_static(items).0
     }
 
     /// Run on the GPU if possible and record the route either way. `None` means "use the CPU".
-    fn scan_static<M: IrMonoid + 'static>(&self, items: &[M], shape: Shape) -> Option<Scanned<M>> {
+    fn scan_static<M: IrMonoid>(&self, items: &[M], shape: Shape) -> Option<Scanned<M>> {
         let class = MonoidClass::of::<M>();
         let outcome = self.plan::<M>(items.len()).and_then(|(known, engine)| match known {
-            KnownKernel::DfaEndo => self
+            KernelDispatch::DfaEndo => self
                 .scan_elementwise::<M, DfaEndo>(engine, items, shape)
                 .map(cast_owned),
-            KnownKernel::AffineAlign => self
+            KernelDispatch::AffineAlign => self
                 .scan_elementwise::<M, IrAffineAlign>(engine, items, shape)
                 .map(cast_owned),
-            KnownKernel::Bicyclic => self
+            KernelDispatch::Bicyclic => self
                 .scan_elementwise::<M, Bicyclic>(engine, items, shape)
                 .map(cast_owned),
-            KnownKernel::Euler => self
+            KernelDispatch::Euler => self
                 .scan_elementwise::<M, EulerMonoid>(engine, items, shape)
                 .map(cast_owned),
-            KnownKernel::ProductBicyclic => {
+            KernelDispatch::ProductBicyclic => {
                 self.scan_product(engine, items, shape).map(cast_owned)
             }
         });
@@ -792,6 +771,46 @@ impl HybridBackend {
                 None
             }
         }
+    }
+
+    /// Effective minimum flat byte count for routing a fused multi-TU frontend wave to Vulkan.
+    fn fused_wave_gpu_min_grain(&self) -> usize {
+        match self.inner.config.grain {
+            GrainPolicy::Fixed(table) => table.dfa_endo,
+            GrainPolicy::MeasuredForDevice => match self.vulkan_device().map(|p| p.device_kind) {
+                Some(DeviceKind::Cpu) | None => usize::MAX,
+                Some(_) => DEFAULT_GPU_MIN_GRAIN,
+            },
+        }
+    }
+
+    /// Execute the **fused single-submit zero-copy multi-TU frontend pipeline** across `tus`:
+    ///
+    /// - Uploads raw source bytes **once** at `1 byte/char` into a pooled `UnifiedBuffer<u8>`,
+    /// - Runs Pass 1 (`LexEndo16` C++20 lexical states with `tu_boundary_reset()`), fuses Pass 1 ->
+    ///   Pass 2 directly on the GPU (`state == lex_state::CODE` filtered `BicyclicDyck` summaries
+    ///   for `{}`, `()`, `[]`), and scans `PolyHashEndo64` span-hash prefixes — all inside **1
+    ///   single `vkQueueSubmit`**!
+    /// - Automatically falls back to the deterministic multi-threaded CPU pipeline when `ForceCpu`
+    ///   is active, Vulkan is unavailable, or the wave is below the active grain threshold.
+    pub fn fused_frontend_multi_tu_wave(
+        &self,
+        tus: &[&[u8]],
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        let min_grain = self.fused_wave_gpu_min_grain();
+        let wave = match self.wave_engine() {
+            Some(engine) if self.is_vulkan() => {
+                engine.fused_frontend_multi_tu_wave_with_grain(tus, min_grain)?
+            }
+            _ => self.inner.cpu_wave.fused_frontend_multi_tu_wave(tus)?,
+        };
+        self.inner.stats.record_fused_wave(
+            wave.report.backend == WaveBackend::Vulkan,
+            wave.report.total_source_bytes,
+            wave.report.unified_buffer_allocations,
+            wave.report.unified_buffer_reuses,
+        );
+        Ok(wave)
     }
 
     fn codec_threads(&self, elements: usize) -> usize {
@@ -929,22 +948,6 @@ impl HybridBackend {
             .record_gpu_times(encode_time, scan_time, decode_started.elapsed());
         Ok(result)
     }
-
-    // ------------------------------------------------------------------
-    // Trait path
-    // ------------------------------------------------------------------
-
-    /// Record a scan that arrived through the type-opaque trait methods.
-    fn record_opaque_scan<M>(&self, len: usize) {
-        let class = MonoidClass::of::<M>();
-        let route = match self.inner.grain.for_class(class) {
-            None => Route::CpuNoKernel,
-            Some(_) if !self.is_vulkan() => Route::CpuNoDevice,
-            Some(grain) if len == 0 || len < grain => Route::CpuBelowGrain,
-            Some(_) => Route::CpuOpaqueType,
-        };
-        self.inner.stats.record(class, route, len);
-    }
 }
 
 impl core::fmt::Debug for HybridBackend {
@@ -956,18 +959,14 @@ impl core::fmt::Debug for HybridBackend {
     }
 }
 
-/// The trait path. `M: Monoid` carries no `'static` bound here, so the elements are opaque to
-/// safe code: every call runs on [`HybridBackend::cpu`] and is counted by monoid class (see
-/// [`Route::CpuOpaqueType`]). Results are therefore exactly `ParallelCpuBackend`'s.
+/// `ComputeBackend` dispatches directly on `TypeId::of::<M>()` now that `Monoid: 'static`.
 impl ComputeBackend for HybridBackend {
     fn exclusive_scan_with_total<M: IrMonoid>(&self, items: &[M]) -> (Vec<M>, M) {
-        self.record_opaque_scan::<M>(items.len());
-        self.cpu().exclusive_scan_with_total(items)
+        self.exclusive_scan_with_total_static(items)
     }
 
     fn inclusive_scan<M: IrMonoid>(&self, items: &[M]) -> Vec<M> {
-        self.record_opaque_scan::<M>(items.len());
-        self.cpu().inclusive_scan(items)
+        self.inclusive_scan_static(items)
     }
 
     fn reduce<M: IrMonoid>(&self, items: &[M]) -> M {
@@ -1105,15 +1104,18 @@ mod tests {
 
     #[test]
     fn typed_dispatch_knows_exactly_the_codec_types() {
-        assert_eq!(KnownKernel::of::<DfaEndo>(), Some(KnownKernel::DfaEndo));
-        assert_eq!(KnownKernel::of::<IrAffineAlign>(), Some(KnownKernel::AffineAlign));
-        assert_eq!(KnownKernel::of::<Bicyclic>(), Some(KnownKernel::Bicyclic));
-        assert_eq!(KnownKernel::of::<ProductBicyclic>(), Some(KnownKernel::ProductBicyclic));
-        assert_eq!(KnownKernel::of::<EulerMonoid>(), Some(KnownKernel::Euler));
-        assert_eq!(KnownKernel::of::<gpucc_ir::dyck::DyckMonoid>(), None);
-        assert_eq!(KnownKernel::of::<gpucc_ir::algebra::Opposite<Bicyclic>>(), None);
+        assert_eq!(KernelDispatch::of::<DfaEndo>(), Some(KernelDispatch::DfaEndo));
+        assert_eq!(KernelDispatch::of::<IrAffineAlign>(), Some(KernelDispatch::AffineAlign));
+        assert_eq!(KernelDispatch::of::<Bicyclic>(), Some(KernelDispatch::Bicyclic));
+        assert_eq!(
+            KernelDispatch::of::<ProductBicyclic>(),
+            Some(KernelDispatch::ProductBicyclic)
+        );
+        assert_eq!(KernelDispatch::of::<EulerMonoid>(), Some(KernelDispatch::Euler));
+        assert_eq!(KernelDispatch::of::<gpucc_ir::dyck::DyckMonoid>(), None);
+        assert_eq!(KernelDispatch::of::<gpucc_ir::algebra::Opposite<Bicyclic>>(), None);
         // The wire types themselves are gpucc-vk monoids, not gpucc-ir ones.
-        assert_eq!(KnownKernel::of::<LexEndo16>(), None);
+        assert_eq!(KernelDispatch::of::<LexEndo16>(), None);
     }
 
     #[test]

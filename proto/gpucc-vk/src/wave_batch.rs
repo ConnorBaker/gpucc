@@ -36,10 +36,10 @@
 //! to physical bytes). Removing the second run needs a split prepare/finish API in `monoid.rs`.
 
 use crate::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
-use crate::engine::{GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
+use crate::engine::{BdaPod, GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
 use crate::monoid::{
-    AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, lex_cpp20_source_states_with,
-    lex_state,
+    AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, cpu_lex_cpp20_source_states,
+    extract_cpp20_raw_string_spans, lex_cpp20_source_states_with, lex_state,
 };
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -213,19 +213,19 @@ fn pooled_len(needed: usize, floor: usize) -> usize {
     wanted.checked_next_power_of_two().unwrap_or(wanted)
 }
 
-enum Backing<M: GpuMonoid> {
-    Unified(UnifiedBuffer<M>),
-    Host(Vec<M>),
+enum Backing<T: BdaPod> {
+    Unified(UnifiedBuffer<T>),
+    Host(Vec<T>),
 }
 
 /// Free lists of full-length buffers. A buffer serves any wave no longer than itself.
-struct SlabPool<M: GpuMonoid> {
-    unified: Mutex<Vec<UnifiedBuffer<M>>>,
-    host: Mutex<Vec<Vec<M>>>,
+struct SlabPool<T: BdaPod> {
+    unified: Mutex<Vec<UnifiedBuffer<T>>>,
+    host: Mutex<Vec<Vec<T>>>,
     max_pooled: usize,
 }
 
-impl<M: GpuMonoid> SlabPool<M> {
+impl<T: BdaPod> SlabPool<T> {
     fn new(max_pooled: usize) -> Arc<Self> {
         Arc::new(Self {
             unified: Mutex::new(Vec::new()),
@@ -263,24 +263,24 @@ impl<M: GpuMonoid> SlabPool<M> {
         &self,
         engine: &VulkanComputeEngine,
         needed: usize,
-    ) -> Result<(UnifiedBuffer<M>, bool), String> {
+    ) -> Result<(UnifiedBuffer<T>, bool), String> {
         let pooled =
             Self::take_best_fit(&mut lock_ignoring_poison(&self.unified), needed, |b| b.len());
         match pooled {
             Some(buf) => Ok((buf, true)),
             None => {
                 let len = pooled_len(needed, MIN_UNIFIED_POOL_ELEMS);
-                Ok((engine.alloc_unified_buffer::<M>(len)?, false))
+                Ok((engine.alloc_unified_buffer::<T>(len)?, false))
             }
         }
     }
 
-    fn acquire_host(&self, needed: usize) -> Vec<M> {
+    fn acquire_host(&self, needed: usize) -> Vec<T> {
         let pooled = Self::take_best_fit(&mut lock_ignoring_poison(&self.host), needed, Vec::len);
-        pooled.unwrap_or_else(|| vec![M::IDENTITY; pooled_len(needed, MIN_HOST_POOL_ELEMS)])
+        pooled.unwrap_or_else(|| vec![T::SAFE_INIT; pooled_len(needed, MIN_HOST_POOL_ELEMS)])
     }
 
-    fn release(&self, backing: Backing<M>) {
+    fn release(&self, backing: Backing<T>) {
         match backing {
             Backing::Unified(buf) => Self::put_back(
                 &mut lock_ignoring_poison(&self.unified),
@@ -302,14 +302,14 @@ impl<M: GpuMonoid> SlabPool<M> {
 ///
 /// A pooled `UnifiedBuffer` keeps its `VkDevice` alive on its own, so a slab may outlive the
 /// [`AdaptiveWaveEngine`] it came from.
-struct WaveSlab<M: GpuMonoid> {
-    backing: Option<Backing<M>>,
+struct WaveSlab<T: BdaPod> {
+    backing: Option<Backing<T>>,
     len: usize,
-    pool: Arc<SlabPool<M>>,
+    pool: Arc<SlabPool<T>>,
 }
 
-impl<M: GpuMonoid> WaveSlab<M> {
-    fn as_slice(&self) -> &[M] {
+impl<T: BdaPod> WaveSlab<T> {
+    fn as_slice(&self) -> &[T] {
         match self.backing.as_ref() {
             Some(Backing::Unified(buf)) => &buf.as_slice()[..self.len],
             Some(Backing::Host(buf)) => &buf[..self.len],
@@ -317,11 +317,25 @@ impl<M: GpuMonoid> WaveSlab<M> {
         }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [M] {
+    fn as_mut_slice(&mut self) -> &mut [T] {
         match self.backing.as_mut() {
             Some(Backing::Unified(buf)) => &mut buf.as_mut_slice()[..self.len],
             Some(Backing::Host(buf)) => &mut buf[..self.len],
             None => &mut [],
+        }
+    }
+
+    fn unified_ref(&self) -> Result<&UnifiedBuffer<T>, String> {
+        match self.backing.as_ref() {
+            Some(Backing::Unified(buf)) => Ok(buf),
+            _ => Err("wave slab lost its UnifiedBuffer".to_string()),
+        }
+    }
+
+    fn unified_mut(&mut self) -> Result<&mut UnifiedBuffer<T>, String> {
+        match self.backing.as_mut() {
+            Some(Backing::Unified(buf)) => Ok(buf),
+            _ => Err("wave slab lost its UnifiedBuffer".to_string()),
         }
     }
 
@@ -337,7 +351,7 @@ impl<M: GpuMonoid> WaveSlab<M> {
     }
 }
 
-impl<M: GpuMonoid> Drop for WaveSlab<M> {
+impl<T: BdaPod> Drop for WaveSlab<T> {
     fn drop(&mut self) {
         if let Some(backing) = self.backing.take() {
             self.pool.release(backing);
@@ -688,6 +702,186 @@ pub struct TuDyckSummary {
     pub is_balanced: bool,
 }
 
+/// Code-only (comment-, string-, char-, and C++20 raw-string-filtered) delimiter balance
+/// and max nesting depth of one TU across all three C/C++ delimiter families.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TuCodeDyckSummaries {
+    /// `{` and `}` in `lex_state::CODE`.
+    pub braces: TuDyckSummary,
+    /// `(` and `)` in `lex_state::CODE`.
+    pub parens: TuDyckSummary,
+    /// `[` and `]` in `lex_state::CODE`.
+    pub brackets: TuDyckSummary,
+}
+
+impl TuCodeDyckSummaries {
+    #[inline]
+    pub const fn as_array(&self) -> [TuDyckSummary; 3] {
+        [self.braces, self.parens, self.brackets]
+    }
+
+    #[inline]
+    pub const fn is_all_balanced(&self) -> bool {
+        self.braces.is_balanced && self.parens.is_balanced && self.brackets.is_balanced
+    }
+}
+
+/// Execution & zero-copy telemetry for one fused multi-pass frontend wave.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct FusedWaveReport {
+    pub backend: WaveBackend,
+    pub total_source_bytes: usize,
+    pub flat_elements: usize,
+    pub raw_string_spans: usize,
+    /// Vulkan `vkQueueSubmit` calls issued for the whole multi-pass wave (`1` on Vulkan, `0` on CPU).
+    pub queue_submits: u32,
+    /// Fresh `UnifiedBuffer` allocations required (`0` once the engine's pools are warm).
+    pub unified_buffer_allocations: u32,
+    /// Pooled `UnifiedBuffer`s reused without allocation.
+    pub unified_buffer_reuses: u32,
+    /// Submit-to-fence GPU execution time on Vulkan, or parallel compute time on CPU.
+    pub compute_time: Duration,
+    /// Total end-to-end wall time including source upload and summary extraction.
+    pub wall_time: Duration,
+}
+
+/// Zero-copy output of [`AdaptiveWaveEngine::fused_frontend_multi_tu_wave`]:
+///
+/// 1. Pass-1 C++20 lexical states for every physical byte of every TU (resident directly in a
+///    pooled `UnifiedBuffer<u8>` on Vulkan — zero host expansion or per-TU `Vec<u8>` copies!).
+/// 2. Pass-2 **code-only** (`state == lex_state::CODE`) `BicyclicDyck` delimiter summaries for
+///    `{}` (`braces`), `()` (`parens`), and `[]` (`brackets`), fused directly from Pass-1 states
+///    on the GPU with zero CPU round-trip.
+/// 3. `O(1)` substring hash index ([`MultiTuHashIndex`], backed by a pooled
+///    `UnifiedBuffer<PolyHashEndo64>`).
+pub struct FusedMultiTuFrontendWave {
+    states: WaveSlab<u8>,
+    tu_starts: Vec<usize>,
+    tu_lens: Vec<usize>,
+    dyck: Vec<TuCodeDyckSummaries>,
+    pub hashes: MultiTuHashIndex,
+    pub report: FusedWaveReport,
+}
+
+impl FusedMultiTuFrontendWave {
+    #[inline]
+    pub fn tu_count(&self) -> usize {
+        self.tu_lens.len()
+    }
+
+    #[inline]
+    pub fn tu_len(&self, tu_idx: usize) -> Option<usize> {
+        self.tu_lens.get(tu_idx).copied()
+    }
+
+    /// Zero-copy `&[u8]` slice of Pass-1 C++20 lexical states for TU `tu_idx`, identical to
+    /// `cpu_lex_cpp20_source_states` run on that TU alone.
+    #[inline]
+    pub fn tu_states(&self, tu_idx: usize) -> Option<&[u8]> {
+        let len = *self.tu_lens.get(tu_idx)?;
+        let start = self.tu_starts[tu_idx];
+        Some(&self.states.as_slice()[start..start + len])
+    }
+
+    /// Lexical state after the last byte of TU `tu_idx` (`CODE` for an empty TU).
+    #[inline]
+    pub fn tu_end_state(&self, tu_idx: usize) -> Option<u8> {
+        self.tu_states(tu_idx)
+            .map(|s| s.last().copied().unwrap_or(lex_state::CODE))
+    }
+
+    /// Materialize owned per-TU state vectors if an owned `Vec<Vec<u8>>` is desired.
+    pub fn to_all_tu_states(&self) -> Vec<Vec<u8>> {
+        (0..self.tu_count())
+            .map(|i| self.tu_states(i).unwrap_or(&[]).to_vec())
+            .collect()
+    }
+
+    /// Code-only (`state == CODE`) delimiter summaries (`{}`, `()`, `[]`) for TU `tu_idx`.
+    #[inline]
+    pub fn tu_dyck(&self, tu_idx: usize) -> Option<&TuCodeDyckSummaries> {
+        self.dyck.get(tu_idx)
+    }
+
+    #[inline]
+    pub fn all_tu_dyck(&self) -> &[TuCodeDyckSummaries] {
+        &self.dyck
+    }
+
+    /// `O(1)` 64-bit polynomial hash of bytes `byte_start..byte_end` of TU `tu_idx`.
+    #[inline]
+    pub fn hash_tu_span(&self, tu_idx: usize, byte_start: usize, byte_end: usize) -> Option<u64> {
+        self.hashes.hash_tu_span(tu_idx, byte_start, byte_end)
+    }
+
+    /// `O(1)` 64-bit polynomial hash of the entire TU `tu_idx`.
+    #[inline]
+    pub fn hash_tu(&self, tu_idx: usize) -> Option<u64> {
+        self.hashes.hash_tu(tu_idx)
+    }
+
+    #[inline]
+    pub fn hash_index(&self) -> &MultiTuHashIndex {
+        &self.hashes
+    }
+
+    /// True when both the lexical states slab and hash index live in Vulkan `UnifiedBuffer`s.
+    #[inline]
+    pub fn is_unified_buffer_backed(&self) -> bool {
+        self.states.is_unified() && self.hashes.is_unified_buffer_backed()
+    }
+
+    /// True when both `UnifiedBuffer`s reside in `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`.
+    #[inline]
+    pub fn is_zero_copy_coherent_cached(&self) -> bool {
+        self.states.is_zero_copy_coherent_cached() && self.hashes.is_zero_copy_coherent_cached()
+    }
+}
+
+impl core::fmt::Debug for FusedMultiTuFrontendWave {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FusedMultiTuFrontendWave")
+            .field("tu_count", &self.tu_count())
+            .field("unified_buffer_backed", &self.is_unified_buffer_backed())
+            .field("report", &self.report)
+            .finish()
+    }
+}
+
+/// Compute code-only (`state == lex_state::CODE`) `TuCodeDyckSummaries` for a single TU on CPU.
+pub fn cpu_code_only_dyck_summaries(tu: &[u8], states: &[u8]) -> TuCodeDyckSummaries {
+    debug_assert_eq!(tu.len(), states.len());
+    let mut acc = [BicyclicDyck::IDENTITY; 3];
+    let mut max_d = [0u32; 3];
+    for (&b, &st) in tu.iter().zip(states) {
+        if st == lex_state::CODE {
+            match b {
+                b'{' => acc[0] = acc[0].combine(BicyclicDyck::OPEN),
+                b'}' => acc[0] = acc[0].combine(BicyclicDyck::CLOSE),
+                b'(' => acc[1] = acc[1].combine(BicyclicDyck::OPEN),
+                b')' => acc[1] = acc[1].combine(BicyclicDyck::CLOSE),
+                b'[' => acc[2] = acc[2].combine(BicyclicDyck::OPEN),
+                b']' => acc[2] = acc[2].combine(BicyclicDyck::CLOSE),
+                _ => {}
+            }
+        }
+        max_d[0] = max_d[0].max(acc[0].opens);
+        max_d[1] = max_d[1].max(acc[1].opens);
+        max_d[2] = max_d[2].max(acc[2].opens);
+    }
+    let build = |lane: usize| TuDyckSummary {
+        unmatched_closes: acc[lane].closes,
+        unmatched_opens: acc[lane].opens,
+        max_depth: max_d[lane],
+        is_balanced: acc[lane].is_balanced(),
+    };
+    TuCodeDyckSummaries {
+        braces: build(0),
+        parens: build(1),
+        brackets: build(2),
+    }
+}
+
 /// `O(1)` substring hashes over every TU of a wave, backed by the scanned prefix slab itself.
 ///
 /// On the Vulkan path the prefixes stay in the pooled `UnifiedBuffer` the GPU wrote them into; the
@@ -881,6 +1075,8 @@ pub struct AdaptiveWaveEngine {
     cpu_threads: usize,
     vulkan: Option<VulkanComputeEngine>,
     vulkan_unavailable_reason: Option<String>,
+    byte_pool: Arc<SlabPool<u8>>,
+    u32_pool: Arc<SlabPool<u32>>,
     lex_pool: Arc<SlabPool<LexEndo16>>,
     layout_pool: Arc<SlabPool<AffineAlign>>,
     dyck_pool: Arc<SlabPool<BicyclicDyck>>,
@@ -892,6 +1088,7 @@ const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<AdaptiveWaveEngine>();
     assert_send_sync::<MultiTuHashIndex>();
+    assert_send_sync::<FusedMultiTuFrontendWave>();
 };
 
 impl AdaptiveWaveEngine {
@@ -928,15 +1125,17 @@ impl AdaptiveWaveEngine {
         } else {
             config.cpu_threads
         };
-        let max_pooled = config.max_pooled_buffers;
+        let max_pooled = config.max_pooled_buffers.max(4);
         Self {
             cpu_threads,
             vulkan,
             vulkan_unavailable_reason,
-            lex_pool: SlabPool::new(max_pooled),
-            layout_pool: SlabPool::new(max_pooled),
-            dyck_pool: SlabPool::new(max_pooled),
-            hash_pool: SlabPool::new(max_pooled),
+            byte_pool: SlabPool::new(max_pooled),
+            u32_pool: SlabPool::new(max_pooled),
+            lex_pool: SlabPool::new(config.max_pooled_buffers),
+            layout_pool: SlabPool::new(config.max_pooled_buffers),
+            dyck_pool: SlabPool::new(config.max_pooled_buffers),
+            hash_pool: SlabPool::new(config.max_pooled_buffers),
             stats: Mutex::new(WaveEngineStats::default()),
             config,
         }
@@ -970,17 +1169,22 @@ impl AdaptiveWaveEngine {
         self.vulkan_unavailable_reason.as_deref()
     }
 
-    /// Where a wave of `total_elements` flat elements will be scanned.
     #[inline]
-    pub fn backend_for(&self, total_elements: usize) -> WaveBackend {
+    fn backend_for_with_grain(&self, total_elements: usize, gpu_min_grain: usize) -> WaveBackend {
         let fits_gpu = total_elements > 0
-            && total_elements >= self.config.gpu_min_grain
+            && total_elements >= gpu_min_grain
             && u32::try_from(total_elements).is_ok();
         if self.vulkan.is_some() && fits_gpu {
             WaveBackend::Vulkan
         } else {
             WaveBackend::Cpu
         }
+    }
+
+    /// Where a wave of `total_elements` flat elements will be scanned.
+    #[inline]
+    pub fn backend_for(&self, total_elements: usize) -> WaveBackend {
+        self.backend_for_with_grain(total_elements, self.config.gpu_min_grain)
     }
 
     pub fn stats(&self) -> WaveEngineStats {
@@ -1379,6 +1583,425 @@ impl AdaptiveWaveEngine {
             prefixes: wave.slab,
             tu_offsets,
             report: wave.report,
+        })
+    }
+
+    // ------------------------------------------------------------------
+    // Fused single-submit zero-copy multi-TU frontend pipeline
+    // ------------------------------------------------------------------
+
+    /// Maximum total source bytes in a single fused 3-lane `BicyclicDyck` wave (`~512 MiB`):
+    /// guarantees `closes <= 8 * total_bytes <= u32::MAX` across all 3 lanes plus TU and lane drains.
+    pub const MAX_FUSED_WAVE_SOURCE_BYTES: usize = (u32::MAX as usize) / 8;
+
+    fn acquire_unified_slab<T: BdaPod>(
+        pool: &Arc<SlabPool<T>>,
+        engine: &VulkanComputeEngine,
+        alloc_len: usize,
+        logical_len: usize,
+        allocs: &mut u32,
+        reuses: &mut u32,
+    ) -> Result<WaveSlab<T>, String> {
+        let (buf, reused) = pool.acquire_unified(engine, alloc_len)?;
+        if reused {
+            *reuses += 1;
+        } else {
+            *allocs += 1;
+        }
+        Ok(WaveSlab {
+            backing: Some(Backing::Unified(buf)),
+            len: logical_len,
+            pool: Arc::clone(pool),
+        })
+    }
+
+    fn vulkan_fused_frontend(
+        &self,
+        engine: &VulkanComputeEngine,
+        tus: &[&[u8]],
+        seg_lens: &[usize],
+        starts: &[usize],
+        tu_offsets: &[usize],
+        total_bytes: usize,
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        let wall_t0 = Instant::now();
+        let n_flat = starts[tus.len()];
+        let padded_bytes = n_flat.next_multiple_of(4).max(4);
+        let mut allocs = 0u32;
+        let mut reuses = 0u32;
+
+        let mut raw_slab = Self::acquire_unified_slab(
+            &self.byte_pool,
+            engine,
+            padded_bytes,
+            padded_bytes,
+            &mut allocs,
+            &mut reuses,
+        )?;
+        let mut states_slab = Self::acquire_unified_slab(
+            &self.byte_pool,
+            engine,
+            padded_bytes,
+            n_flat,
+            &mut allocs,
+            &mut reuses,
+        )?;
+
+        // Copy raw source bytes ONCE at 1 byte/char into `raw_slab` and extract any sparse C++20
+        // raw-string intervals (`0` allocations on normal TUs!).
+        let threads = self.fill_threads(n_flat);
+        let per_tu_raw_spans: Vec<Vec<(u32, u32)>> = {
+            let raw_body = &mut raw_slab.as_mut_slice()[..n_flat];
+            par_fill_segments(raw_body, seg_lens, threads, &|i, seg: &mut [u8]| {
+                let tu = tus[i];
+                let (body, sentinel) = seg.split_at_mut(tu.len());
+                body.copy_from_slice(tu);
+                if let Some(slot) = sentinel.first_mut() {
+                    *slot = 0;
+                }
+                extract_cpp20_raw_string_spans(tu)
+            })
+        };
+        if padded_bytes > n_flat {
+            raw_slab.as_mut_slice()[n_flat..padded_bytes].fill(0);
+        }
+
+        let raw_span_count: usize = per_tu_raw_spans.iter().map(Vec::len).sum();
+        let meta_len = tus
+            .len()
+            .checked_add(2)
+            .and_then(|v| v.checked_add(raw_span_count.saturating_mul(2)))
+            .ok_or_else(|| "fused meta_len overflow".to_string())?;
+        let mut meta_slab = Self::acquire_unified_slab(
+            &self.u32_pool,
+            engine,
+            meta_len,
+            meta_len,
+            &mut allocs,
+            &mut reuses,
+        )?;
+        {
+            let meta = meta_slab.as_mut_slice();
+            for (dst, &st) in meta[..=tus.len()].iter_mut().zip(starts) {
+                *dst = st as u32;
+            }
+            meta[tus.len() + 1] = raw_span_count as u32;
+            let mut cursor = tus.len() + 2;
+            for (i, spans) in per_tu_raw_spans.iter().enumerate() {
+                let base = starts[i] as u32;
+                for &(r_open, r_close) in spans {
+                    meta[cursor] = base + r_open;
+                    meta[cursor + 1] = base + r_close;
+                    cursor += 2;
+                }
+            }
+        }
+
+        let sum_words = tus.len() * 12;
+        let sum_alloc = sum_words.max(4);
+        let mut sum_slab = Self::acquire_unified_slab(
+            &self.u32_pool,
+            engine,
+            sum_alloc,
+            sum_words,
+            &mut allocs,
+            &mut reuses,
+        )?;
+        sum_slab.as_mut_slice().fill(0);
+
+        let hash_len = total_bytes + 1;
+        let mut hash_slab = Self::acquire_unified_slab(
+            &self.hash_pool,
+            engine,
+            hash_len,
+            hash_len,
+            &mut allocs,
+            &mut reuses,
+        )?;
+
+        let gpu_time = engine.submit_fused_multi_tu_frontend_zero_copy(
+            raw_slab.unified_ref()?,
+            meta_slab.unified_ref()?,
+            states_slab.unified_mut()?,
+            sum_slab.unified_mut()?,
+            hash_slab.unified_mut()?,
+            n_flat as u32,
+            tus.len() as u32,
+            total_bytes as u32,
+        );
+
+        // Record buffer allocations/reuses regardless of whether execution succeeded.
+        {
+            let mut stats = lock_ignoring_poison(&self.stats);
+            stats.unified_buffer_allocations += u64::from(allocs);
+            stats.unified_buffer_reuses += u64::from(reuses);
+        }
+        let gpu_time = gpu_time?;
+
+        let sum_slice = sum_slab.as_slice();
+        let mut dyck = Vec::with_capacity(tus.len());
+        for i in 0..tus.len() {
+            let decode_lane = |lane: usize| -> Result<TuDyckSummary, String> {
+                let off = (i * 3 + lane) * 4;
+                let unmatched_closes = sum_slice[off];
+                let unmatched_opens = sum_slice[off + 1];
+                let max_depth = sum_slice[off + 2];
+                let base_opens = sum_slice[off + 3];
+                if base_opens != 0 {
+                    return Err(format!(
+                        "TU #{i} lane {lane} entered with {base_opens} undrained opens"
+                    ));
+                }
+                Ok(TuDyckSummary {
+                    unmatched_closes,
+                    unmatched_opens,
+                    max_depth,
+                    is_balanced: unmatched_closes == 0 && unmatched_opens == 0,
+                })
+            };
+            dyck.push(TuCodeDyckSummaries {
+                braces: decode_lane(0)?,
+                parens: decode_lane(1)?,
+                brackets: decode_lane(2)?,
+            });
+        }
+
+        // Return temporary input/summary UnifiedBuffers to their pools immediately; `states_slab`
+        // and `hash_slab` remain zero-copy resident inside `FusedMultiTuFrontendWave`.
+        drop((raw_slab, meta_slab, sum_slab));
+
+        let wall_time = wall_t0.elapsed();
+        let hashes = MultiTuHashIndex {
+            prefixes: hash_slab,
+            tu_offsets: tu_offsets.to_vec(),
+            report: WaveReport {
+                backend: WaveBackend::Vulkan,
+                flat_elements: hash_len,
+                scan_dispatches: 1,
+                scan_time: gpu_time,
+            },
+        };
+
+        Ok(FusedMultiTuFrontendWave {
+            states: states_slab,
+            tu_starts: starts[..tus.len()].to_vec(),
+            tu_lens: tus.iter().map(|tu| tu.len()).collect(),
+            dyck,
+            hashes,
+            report: FusedWaveReport {
+                backend: WaveBackend::Vulkan,
+                total_source_bytes: total_bytes,
+                flat_elements: n_flat,
+                raw_string_spans: raw_span_count,
+                queue_submits: 1,
+                unified_buffer_allocations: allocs,
+                unified_buffer_reuses: reuses,
+                compute_time: gpu_time,
+                wall_time,
+            },
+        })
+    }
+
+    /// Execute the **fused single-submit zero-copy multi-TU frontend pipeline** across `tus`:
+    ///
+    /// - Uploads raw source bytes **once** at `1 byte/char` into a pooled `UnifiedBuffer<u8>`,
+    /// - Runs Pass 1 (`LexEndo16` C++20 lexical states with `tu_boundary_reset()`), fuses Pass 1 ->
+    ///   Pass 2 **directly on the GPU** (`state == lex_state::CODE` filtered `BicyclicDyck`
+    ///   summaries for `{}`, `()`, `[]`), and scans `PolyHashEndo64` span-hash prefixes — all inside
+    ///   **one single `VkCommandBuffer` submission (`1` `vkQueueSubmit` + `1` fence wait total)**!
+    /// - Automatically falls back to an exact, deterministic multi-threaded CPU pipeline when
+    ///   `ForceCpu` is selected, Vulkan is unavailable, or `flat_elements < gpu_min_grain`.
+    pub fn fused_frontend_multi_tu_wave(
+        &self,
+        tus: &[&[u8]],
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        self.fused_frontend_multi_tu_wave_with_grain(tus, self.config.gpu_min_grain)
+    }
+
+    /// [`Self::fused_frontend_multi_tu_wave`] with an explicit per-call `gpu_min_grain` override.
+    pub fn fused_frontend_multi_tu_wave_with_grain(
+        &self,
+        tus: &[&[u8]],
+        gpu_min_grain: usize,
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        let total_bytes: usize = tus
+            .iter()
+            .try_fold(0usize, |acc, tu| acc.checked_add(tu.len()))
+            .ok_or_else(|| "fused_frontend_multi_tu_wave: total byte count overflow".to_string())?;
+        if total_bytes > Self::MAX_FUSED_WAVE_SOURCE_BYTES || u32::try_from(tus.len()).is_err() {
+            return Err(format!(
+                "fused_frontend_multi_tu_wave: wave ({total_bytes} B across {} TUs) exceeds the \
+                 3-lane BicyclicDyck u32 associativity domain; split the wave",
+                tus.len()
+            ));
+        }
+
+        let seg_lens = separated_segment_lens(tus.iter().map(|tu| tu.len()));
+        let starts = segment_starts(&seg_lens)?;
+        let n_flat = starts[tus.len()];
+        if n_flat > 0 {
+            let fits_dyck_u32 = n_flat
+                .checked_mul(3)
+                .and_then(|v| v.checked_add(2))
+                .and_then(|v| u32::try_from(v).ok())
+                .is_some();
+            if !fits_dyck_u32 {
+                return Err(format!(
+                    "fused_frontend_multi_tu_wave: 3-lane slab for n_flat={n_flat} exceeds \
+                     BicyclicDyck u32 associativity domain; split the wave"
+                ));
+            }
+        }
+
+        let mut tu_offsets = Vec::with_capacity(tus.len() + 1);
+        let mut off_acc = 0usize;
+        tu_offsets.push(0);
+        for tu in tus {
+            off_acc += tu.len();
+            tu_offsets.push(off_acc);
+        }
+
+        if let (WaveBackend::Vulkan, Some(engine)) = (
+            self.backend_for_with_grain(n_flat, gpu_min_grain),
+            self.vulkan.as_ref(),
+        ) {
+            match self.vulkan_fused_frontend(
+                engine,
+                tus,
+                &seg_lens,
+                &starts,
+                &tu_offsets,
+                total_bytes,
+            ) {
+                Ok(wave) => {
+                    let mut stats = lock_ignoring_poison(&self.stats);
+                    stats.waves += 1;
+                    stats.vulkan_waves += 1;
+                    stats.elements_scanned += n_flat as u64;
+                    stats.vulkan_scan_time += wave.report.compute_time;
+                    return Ok(wave);
+                }
+                Err(e) => {
+                    let mut stats = lock_ignoring_poison(&self.stats);
+                    stats.vulkan_fallbacks += 1;
+                    stats.last_vulkan_error = Some(e);
+                }
+            }
+        }
+
+        // Deterministic multi-threaded CPU fallback producing bit-identical outputs.
+        let wall_t0 = Instant::now();
+        let compute_t0 = Instant::now();
+        let mut states_slab = WaveSlab {
+            backing: Some(Backing::Host(self.byte_pool.acquire_host(n_flat))),
+            len: n_flat,
+            pool: Arc::clone(&self.byte_pool),
+        };
+        let lex_grain = (self.config.cpu_par_min_grain / LEX_PREPASS_GRAIN_DIVISOR).max(1);
+        let lex_threads = self.threads_for(n_flat, lex_grain);
+
+        let per_tu: Vec<(TuCodeDyckSummaries, usize)> = if tus.is_empty() {
+            Vec::new()
+        } else {
+            par_fill_segments(
+                states_slab.as_mut_slice(),
+                &seg_lens,
+                lex_threads,
+                &|i, seg: &mut [u8]| {
+                    let tu = tus[i];
+                    let (body, sentinel) = seg.split_at_mut(tu.len());
+                    let st = cpu_lex_cpp20_source_states(tu);
+                    body.copy_from_slice(&st);
+                    if let Some(slot) = sentinel.first_mut() {
+                        *slot = lex_state::CODE;
+                    }
+                    let dyck = cpu_code_only_dyck_summaries(tu, body);
+                    let raw_spans = extract_cpp20_raw_string_spans(tu).len();
+                    (dyck, raw_spans)
+                },
+            )
+        };
+
+        let mut dyck = Vec::with_capacity(per_tu.len());
+        let mut raw_span_count = 0usize;
+        for (d, sp) in per_tu {
+            dyck.push(d);
+            raw_span_count += sp;
+        }
+
+        let hash_len = total_bytes + 1;
+        let hash_threads = self.fill_threads(hash_len);
+        let mut hash_slab = WaveSlab {
+            backing: Some(Backing::Host(self.hash_pool.acquire_host(hash_len))),
+            len: hash_len,
+            pool: Arc::clone(&self.hash_pool),
+        };
+        if tus.is_empty() {
+            hash_slab.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
+        } else {
+            let hash_seg_lens: Vec<usize> = tus
+                .iter()
+                .enumerate()
+                .map(|(i, tu)| tu.len() + usize::from(i == 0))
+                .collect();
+            par_fill_segments(
+                hash_slab.as_mut_slice(),
+                &hash_seg_lens,
+                hash_threads,
+                &|i, segment: &mut [PolyHashEndo64]| {
+                    let body = if i == 0 {
+                        let (id_slot, rest) = segment.split_at_mut(1);
+                        id_slot[0] = PolyHashEndo64::IDENTITY;
+                        rest
+                    } else {
+                        segment
+                    };
+                    for (slot, &b) in body.iter_mut().zip(tus[i]) {
+                        *slot = PolyHashEndo64::from_byte(b);
+                    }
+                },
+            );
+            cpu_par_inclusive_scan_in_place(hash_slab.as_mut_slice(), hash_threads);
+        }
+
+        let compute_time = compute_t0.elapsed();
+        let wall_time = wall_t0.elapsed();
+        {
+            let mut stats = lock_ignoring_poison(&self.stats);
+            stats.waves += 1;
+            stats.cpu_waves += 1;
+            stats.elements_scanned += n_flat as u64;
+            stats.cpu_scan_time += compute_time;
+        }
+
+        let hashes = MultiTuHashIndex {
+            prefixes: hash_slab,
+            tu_offsets,
+            report: WaveReport {
+                backend: WaveBackend::Cpu,
+                flat_elements: hash_len,
+                scan_dispatches: 0,
+                scan_time: compute_time,
+            },
+        };
+
+        Ok(FusedMultiTuFrontendWave {
+            states: states_slab,
+            tu_starts: starts[..tus.len()].to_vec(),
+            tu_lens: tus.iter().map(|tu| tu.len()).collect(),
+            dyck,
+            hashes,
+            report: FusedWaveReport {
+                backend: WaveBackend::Cpu,
+                total_source_bytes: total_bytes,
+                flat_elements: n_flat,
+                raw_string_spans: raw_span_count,
+                queue_submits: 0,
+                unified_buffer_allocations: 0,
+                unified_buffer_reuses: 0,
+                compute_time,
+                wall_time,
+            },
         })
     }
 }

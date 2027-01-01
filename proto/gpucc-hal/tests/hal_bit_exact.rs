@@ -14,7 +14,8 @@
 
 use gpucc_hal::{
     DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
-    SelectionEnv, WaveDevicePreference, select_backend,
+    SelectionEnv, TuCodeDyckSummaries, TuDyckSummary, WaveBackend, WaveDevicePreference,
+    select_backend,
 };
 use gpucc_ir::algebra::{ComputeBackend, Monoid, Opposite, ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic, analyze_delimiters};
@@ -295,6 +296,7 @@ const REPLAY_TEST: &str = "pass_scans_replayed_on_vulkan_match_the_cpu_passes";
 const RANDOM_TEST: &str = "randomized_typed_scans_match_sequential_on_every_backend";
 const CONCURRENT_TEST: &str = "concurrent_typed_scans_share_one_engine_and_stay_exact";
 const SELECT_TEST: &str = "select_backend_follows_the_environment_and_device_rules";
+const FUSED_HAL_TEST: &str = "fused_multi_tu_frontend_wave_through_hal_is_bit_exact";
 
 /// Same convention as gpucc-vk's tests: on a machine with an NVIDIA device node and no ICD
 /// overrides, both the NVIDIA GPU and Mesa lavapipe must be present.
@@ -442,11 +444,18 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
         rows.push((corpus, bytes, times));
     }
 
-    // Through `ComputeBackend`'s generic methods no scan can reach the device (see the README);
-    // if this ever changes, the README's GPU/CPU pass list has to change with it.
+    // Now that `gpucc_ir::algebra::Monoid: 'static`, `ComputeBackend` dispatches directly on
+    // `TypeId::of::<M>()`: on real GPUs the 155 kB monolithic TU's Pass-1 `DfaEndo` scan runs on
+    // Vulkan, while software ICDs (`MEASURED_SOFTWARE_ICD == NEVER`) stay on CPU by default.
     for (name, backend) in &devices {
         let stats = backend.stats();
-        assert_eq!(stats.gpu_scans(), 0, "{name}:\n{stats}");
+        let expected_gpu = u64::from(
+            backend
+                .vulkan_device()
+                .is_some_and(|probe| probe.device_kind != DeviceKind::Cpu),
+        );
+        assert_eq!(stats.gpu_scans(), expected_gpu, "{name}:\n{stats}");
+        assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
         assert!(stats.total_calls() > 0 && stats.compile_batches > 0, "{name}:\n{stats}");
         assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
     }
@@ -805,10 +814,10 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
         let stats = hal.stats();
         let bicyclic = stats.class(MonoidClass::Bicyclic);
         if on_device {
-            // Typed and trait call of `few`; typed `many` on the device; trait `many` opaque.
+            // Typed and trait call of `few` stay below grain; BOTH typed and trait `many` run on GPU!
             assert_eq!(bicyclic.calls(Route::CpuBelowGrain), 2, "{name}:\n{stats}");
-            assert_eq!(bicyclic.calls(Route::Gpu), 1, "{name}:\n{stats}");
-            assert_eq!(bicyclic.calls(Route::CpuOpaqueType), 1, "{name}:\n{stats}");
+            assert_eq!(bicyclic.calls(Route::Gpu), 2, "{name}:\n{stats}");
+            assert_eq!(bicyclic.calls(Route::CpuOpaqueType), 0, "{name}:\n{stats}");
         } else {
             // Without a device the length is irrelevant: all four scans report "no device".
             assert_eq!(bicyclic.calls(Route::CpuNoDevice), 4, "{name}:\n{stats}");
@@ -822,14 +831,15 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
         assert_eq!(stats.cpu_no_kernel_scans(), 4, "{name}:\n{stats}");
         let euler_route = if on_device { Route::CpuOutsideDomain } else { Route::CpuNoDevice };
         assert_eq!(stats.class(MonoidClass::EulerMonoid).calls(euler_route), 1, "{name}:\n{stats}");
-        assert_eq!(stats.gpu_scans(), u64::from(on_device), "{name}:\n{stats}");
+        assert_eq!(stats.gpu_scans(), 2 * u64::from(on_device), "{name}:\n{stats}");
         assert!(stats.parallel_map_calls >= 2, "segmented scan maps twice");
     }
 }
 
 #[test]
 fn monoid_classes_track_gpucc_ir_type_names() {
-    // `MonoidClass::of` matches on `type_name`; this pins the names it relies on.
+    // `MonoidClass::of` uses `TypeId` for concrete types and `from_type_name` for open families;
+    // verify both paths agree on every `gpucc-ir` monoid name.
     assert_eq!(MonoidClass::of::<DfaEndo>(), MonoidClass::DfaEndo);
     assert_eq!(MonoidClass::of::<AffineAlign>(), MonoidClass::AffineAlign);
     assert_eq!(MonoidClass::of::<Bicyclic>(), MonoidClass::Bicyclic);
@@ -851,6 +861,10 @@ fn monoid_classes_track_gpucc_ir_type_names() {
     );
     assert_eq!(MonoidClass::of::<Opposite<Bicyclic>>(), MonoidClass::Opposite);
     assert_eq!(MonoidClass::of::<gpucc_vk::LexEndo16>(), MonoidClass::Other);
+    assert_eq!(
+        MonoidClass::from_type_name("gpucc_ir::lexer::DfaEndo"),
+        MonoidClass::DfaEndo
+    );
     for class in MonoidClass::ALL {
         assert_eq!(
             class.kernel().is_some(),
@@ -860,8 +874,7 @@ fn monoid_classes_track_gpucc_ir_type_names() {
     }
 }
 
-/// Which backend operations each corpus drives through the trait, by monoid. This is the
-/// measurement behind the README's "what runs where today" table.
+/// Which backend operations each corpus drives through `ComputeBackend`, by monoid.
 #[test]
 fn trait_path_census_of_the_compile_pipeline() {
     let mut backends = device_backends(GrainPolicy::default());
@@ -870,12 +883,21 @@ fn trait_path_census_of_the_compile_pipeline() {
         backends.push(("CPU only".to_string(), cpu_only_hybrid()));
     }
     let (name, hal) = &backends[0];
+    let is_real_gpu = hal
+        .vulkan_device()
+        .is_some_and(|probe| probe.device_kind != DeviceKind::Cpu);
     for corpus in corpora() {
         hal.reset_stats();
         let _ = compile_corpus(&corpus, hal);
         let stats = hal.stats();
         println!("\n[{name}] trait-path census: {}\n{stats}", corpus.name);
-        assert_eq!(stats.gpu_scans(), 0, "{}:\n{stats}", corpus.name);
+        let expected_gpu = u64::from(
+            is_real_gpu
+                && corpus.tus.len() == 1
+                && corpus.total_bytes() >= GrainTable::MEASURED_GB10.dfa_endo,
+        );
+        assert_eq!(stats.gpu_scans(), expected_gpu, "{}:\n{stats}", corpus.name);
+        assert_eq!(stats.cpu_opaque_type_scans(), 0, "{}:\n{stats}", corpus.name);
         assert!(stats.compile_batches >= 3, "{}:\n{stats}", corpus.name);
 
         let lexer = stats.class(MonoidClass::DfaEndo);
@@ -893,8 +915,8 @@ fn trait_path_census_of_the_compile_pipeline() {
         }
     }
 
-    // The monolithic TU's lexer scan is longer than the measured GB10 grain: on a GPU it is the
-    // one scan of the corpora that the trait's missing `'static` bound keeps off the device.
+    // The monolithic TU's lexer scan is longer than the measured GB10 grain: with `'static` on
+    // `Monoid`, `ComputeBackend` dispatches it directly to Vulkan on real GPUs!
     let monolith = round3_monolithic();
     assert!(monolith.total_bytes() > GrainTable::MEASURED_GB10.dfa_endo);
     hal.reset_stats();
@@ -902,10 +924,47 @@ fn trait_path_census_of_the_compile_pipeline() {
     let lexer = *hal.stats().class(MonoidClass::DfaEndo);
     let expected = match hal.vulkan_device().map(|probe| probe.device_kind) {
         Some(DeviceKind::Cpu) => Route::CpuBelowGrain,
-        Some(_) => Route::CpuOpaqueType,
+        Some(_) => Route::Gpu,
         None => Route::CpuNoDevice,
     };
     assert_eq!(lexer.calls(expected), 1, "{name}: {:?}", hal.stats());
+}
+
+#[test]
+fn fused_multi_tu_frontend_wave_through_hal_is_bit_exact() {
+    let tus: [&[u8]; 4] = [
+        b"// unmatched { ( [\n/* unmatched { ( [ */ int f(int x) { int a[2] = {x, (x + 1)}; return a[0]; }\n",
+        b"const char* s = \"unmatched { ( [\"; char c = '{'; auto r = R\"raw({([ )raw\"; int ok = (1); // dangling {",
+        b"/* unterminated block comment with { ( [",
+        b"int clean_after_leak(int y) { return ((y + 1) * {2}); }\n",
+    ];
+    let cpu_hal = cpu_only_hybrid();
+    let cpu_wave = cpu_hal.fused_frontend_multi_tu_wave(&tus).expect("cpu fused wave");
+    assert_eq!(cpu_wave.report.backend, WaveBackend::Cpu);
+    assert_eq!(cpu_wave.report.queue_submits, 0);
+    assert_eq!(
+        cpu_wave.tu_dyck(0),
+        Some(&TuCodeDyckSummaries {
+            braces: TuDyckSummary { unmatched_closes: 0, unmatched_opens: 0, max_depth: 2, is_balanced: true },
+            parens: TuDyckSummary { unmatched_closes: 0, unmatched_opens: 0, max_depth: 1, is_balanced: true },
+            brackets: TuDyckSummary { unmatched_closes: 0, unmatched_opens: 0, max_depth: 1, is_balanced: true },
+        })
+    );
+    assert!(cpu_wave.tu_dyck(1).unwrap().is_all_balanced());
+    assert!(cpu_wave.tu_dyck(2).unwrap().is_all_balanced());
+    assert!(cpu_wave.tu_dyck(3).unwrap().is_all_balanced());
+
+    for (name, hal) in device_backends(everything_on_gpu()) {
+        let gpu_wave = hal.fused_frontend_multi_tu_wave(&tus).expect("gpu fused wave");
+        assert_eq!(gpu_wave.report.backend, WaveBackend::Vulkan, "{name}");
+        assert_eq!(gpu_wave.report.queue_submits, 1, "{name}");
+        assert!(gpu_wave.is_unified_buffer_backed(), "{name}");
+        assert!(gpu_wave.is_zero_copy_coherent_cached(), "{name}");
+        assert_eq!(gpu_wave.to_all_tu_states(), cpu_wave.to_all_tu_states(), "{name}");
+        assert_eq!(gpu_wave.all_tu_dyck(), cpu_wave.all_tu_dyck(), "{name}");
+        assert_eq!(gpu_wave.hash_index().prefixes(), cpu_wave.hash_index().prefixes(), "{name}");
+        assert_eq!(hal.stats().fused_gpu_waves, 1, "{name}");
+    }
 }
 
 // ============================================================================
@@ -1106,7 +1165,7 @@ fn typed_scans_are_clean_under_khronos_validation() {
         return;
     }
     let (ok, text) = run_child(
-        &[RANDOM_TEST, CONCURRENT_TEST],
+        &[RANDOM_TEST, CONCURRENT_TEST, FUSED_HAL_TEST],
         &[
             ("VK_INSTANCE_LAYERS", "VK_LAYER_KHRONOS_validation"),
             ("VK_LAYER_VALIDATE_SYNC", "1"),
@@ -1139,7 +1198,7 @@ fn typed_scans_are_clean_under_khronos_validation() {
         findings.len(),
         findings.join("\n")
     );
-    assert!(ok && text.contains("test result: ok. 2 passed"), "validation child failed:\n{text}");
+    assert!(ok && text.contains("test result: ok. 3 passed"), "validation child failed:\n{text}");
     println!(
         "Khronos validation (core + synchronization) active on {} Vulkan instance(s): 0 errors, \
          0 warnings across the randomised and concurrent typed-scan tests",
