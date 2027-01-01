@@ -975,3 +975,167 @@ fn rescan_across_replacements_input_and_conditional_blocks() {
     assert!(toks[6..9].iter().all(|tok| tok.pragma_line));
     assert!(toks[9].starts_line && !toks[9].pragma_line);
 }
+
+// Expected output checked against GCC 16.2 -E -P in all three modes. Keep the
+// same checks in the pure sandbox without requiring a host preprocessor.
+fn assert_iso_expansion(src: &str, expected: &str) {
+    for lang in [LangMode::C11, LangMode::C23, LangMode::Cxx20] {
+        let pp = Preprocessor::with_new_cache(
+            PreprocConfig::new(PreprocTarget::X86_64Linux, lang)
+                .with_nostdinc(true)
+                .with_gnu_extensions(false),
+        );
+        let stream = pp.preprocess_tokens_str(src, Path::new("/test.c")).unwrap();
+        assert_eq!(stream.render_text(), expected, "{lang:?}");
+    }
+}
+
+#[test]
+fn rescan_retires_enclosing_macros_before_and_during_argument_collection() {
+    let src = concat!(
+        "#define ADD(a, b) ((a) + (b))\n",
+        "#define FN_NAME ADD\n",
+        "FN_NAME (10, 20)\n",
+        "#undef FN_NAME\n",
+        "#define ID(x, y) x + y\n",
+        "#define FN_NAME ID\n",
+        "FN_NAME(FN_NAME, 1)\n",
+        "#define ALIAS FN_NAME\n",
+        "ALIAS(ALIAS(2, 3), 4)\n",
+        "FN_NAME;\n", // Failed lookahead must not consume the semicolon.
+        // The opening parenthesis and first argument are in START's replacement.
+        // APPLY is disabled there but must be re-enabled for the second argument.
+        "#define APPLY(f) f()\n",
+        "#define START() ID(APPLY(left),\n",
+        "#define left() wrong\n",
+        "#define right() ok\n",
+        "APPLY(START) APPLY(right))\n",
+    );
+    assert_iso_expansion(
+        src,
+        "((10) + (20))\nID + 1\n2 + 3 + 4\nID;\nAPPLY(left) + ok\n",
+    );
+}
+
+#[test]
+fn defined_consumes_unexpanded_operands_only_in_conditional_expressions() {
+    let src = concat!(
+        "#define FOO __COUNTER__\n",
+        "#if defined FOO && defined(FOO) && defined __LINE__ && defined(__COUNTER__)\n",
+        "defined FOO defined(FOO)\n", // Ordinary identifiers here; first two counter uses.
+        "#endif\n",
+        "#if defined MISSING || defined(MISSING)\n",
+        "#error undefined name\n",
+        "#elif defined(FOO)\n",
+        "FOO\n",
+        "#endif\n",
+    );
+    assert_iso_expansion(src, "defined 0 defined(1)\n2\n");
+}
+
+#[test]
+fn streamed_macro_tokens_use_the_remapped_call_site_across_include_frames() {
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::Cxx20)
+            .with_nostdinc(true)
+            .add_include_dir("/user")
+            .add_isystem("/sys"),
+    );
+    let src = concat!(
+        "#define USER(x) from_user x __FILE__\n",
+        "#line 100 \"root.inc\"\n",
+        "#include <lib.h>\n",
+        "  SYS(__LINE__)\n",
+    );
+    pp.cache().insert_virtual_file(
+        "/sys/lib.h",
+        concat!(
+            "#define SYS(x) from_sys x __FILE__\n",
+            "#line 200 \"same.inc\"\n",
+            " USER(__LINE__)\n",
+            "#include <nested.h>\n",
+            "    USER(__LINE__)\n",
+        )
+        .as_bytes(),
+    );
+    // Same logical name, but a user header with a negative line delta.
+    pp.cache().insert_virtual_file(
+        "/user/nested.h",
+        b"#line 1 \"same.inc\"\n   SYS(__LINE__)\n",
+    );
+    let stream = pp
+        .preprocess_tokens_str(src, Path::new("/main.cpp"))
+        .unwrap();
+    assert_eq!(
+        stream.render_text(),
+        concat!(
+            "from_user 200 \"same.inc\"\n",
+            "from_sys 1 \"same.inc\"\n",
+            "from_user 202 \"same.inc\"\n",
+            "from_sys 101 \"root.inc\"\n",
+        )
+    );
+    // Check the replacement token, pre-expanded argument and dynamic builtin alike.
+    let origins = [
+        (4, 200, 2, true, "/sys/lib.h"),
+        (6, 1, 4, false, "/user/nested.h"),
+        (4, 202, 5, true, "/sys/lib.h"),
+        (2, 101, 3, false, "/main.cpp"),
+    ];
+    assert_eq!(stream.len(), 3 * origins.len());
+    for (tokens, (id, line, col, is_system_header, path)) in
+        stream.tokens.chunks_exact(3).zip(origins)
+    {
+        let file_id = FileId(id);
+        let entry = stream.file_entry(file_id);
+        assert_eq!(entry.physical_path.as_deref(), Some(Path::new(path)));
+        assert_eq!(entry.is_system_header, is_system_header);
+        for (i, tok) in tokens.iter().enumerate() {
+            assert_eq!(
+                tok.location(),
+                TokenLocation {
+                    file_id,
+                    line,
+                    col,
+                    is_system_header,
+                }
+            );
+            assert!(tok.leading_space);
+            assert_eq!(tok.starts_line, i == 0);
+        }
+    }
+}
+
+#[test]
+fn mid_line_pragma_starts_exactly_one_new_line_in_the_remaining_input() {
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::C23).with_nostdinc(true),
+    );
+    let src = concat!(
+        "#define unroll 99\n",
+        "#define OP _Pragma\n",
+        "#define P() _Pragma(\"unroll 4\")\n",
+        "#line 50 \"mid.c\"\n",
+        "x _Pragma(\"unroll 4\")y z\n",
+        "x OP(\"unroll 4\")y z\n",
+        "x P()y z\n",
+    );
+    let stream = pp
+        .preprocess_tokens_str(src, Path::new("/pragma.c"))
+        .unwrap();
+    assert_eq!(stream.render_text(), "x\n#pragma unroll 4\ny z\n".repeat(3));
+    assert_eq!(stream.len(), 21);
+    for (tokens, (line, y_col)) in stream
+        .tokens
+        .chunks_exact(7)
+        .zip([(50, 22), (51, 17), (52, 6)])
+    {
+        let cols = [1, 3, 3, 3, 3, y_col, y_col + 2];
+        for (i, tok) in tokens.iter().enumerate() {
+            assert_eq!((tok.file_id, tok.line, tok.col), (FileId(2), line, cols[i]));
+            assert_eq!(tok.pragma_line, (1..5).contains(&i), "{tok:?}");
+            assert_eq!(tok.starts_line, matches!(i, 0 | 1 | 5), "{tok:?}");
+        }
+        assert!(!tokens[5].leading_space && tokens[6].leading_space);
+    }
+}
