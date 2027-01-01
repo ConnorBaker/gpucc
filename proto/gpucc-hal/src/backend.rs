@@ -822,8 +822,19 @@ impl HybridBackend {
     ) -> Result<FusedMultiTuFrontendWave, String> {
         let min_grain = self.fused_wave_gpu_min_grain();
         let wave = match self.wave_engine() {
-            Some(engine) if self.is_vulkan() => engine
-                .fused_frontend_multi_tu_wave_with_grain_and_options(tus, min_grain, options)?,
+            Some(engine) if self.is_vulkan() => {
+                let w = engine
+                    .fused_frontend_multi_tu_wave_with_grain_and_options(tus, min_grain, options)?;
+                if w.report.backend == WaveBackend::Cpu
+                    && w.report.flat_elements > 0
+                    && w.report.flat_elements >= min_grain
+                    && u32::try_from(w.report.flat_elements).is_ok()
+                    && let Some(err) = engine.stats().last_vulkan_error
+                {
+                    self.inner.stats.record_gpu_error(err);
+                }
+                w
+            }
             _ => self
                 .inner
                 .cpu_wave

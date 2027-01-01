@@ -30,7 +30,8 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -38,8 +39,8 @@ use std::time::{Duration, Instant};
 
 use gpucc_driver::{
     AbiWaveKey, CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer,
-    CoalescerServerHandle, CompileRequest, ContentDigest128, LanguageFamily, NvccPhase,
-    TargetArch as CliTargetArch, TuCompileResult, compute_abi_flags_digest,
+    CoalescerServerHandle, CompileRequest, ContentDigest128, DepfileOptions, LanguageFamily,
+    NvccPhase, TargetArch as CliTargetArch, TuCompileResult, compute_abi_flags_digest,
     derive_depfile_output_path, format_depfile,
 };
 use gpucc_hal::{
@@ -54,9 +55,9 @@ use gpucc_preproc::{
 
 use crate::gnu_norm::render_asm_tokens_to_text;
 use crate::toolchain::{
-    DaemonCliOptions, DriverEarlyOutcome, DriverEnv, NgDriverInvocation, OrderedDriverItem,
-    SourceInputKind, build_tu_preproc_config_in_cwd, parse_driver_argv_with_env_and_cwd,
-    resolve_effective_standard,
+    CwdPathMapper, DaemonCliOptions, DriverEarlyOutcome, DriverEnv, NgDriverInvocation,
+    OrderedDriverItem, SourceInputKind, build_tu_preproc_config_in_cwd,
+    join_cwd_preserving_curdir, parse_driver_argv_with_env_and_cwd, resolve_effective_standard,
 };
 use crate::{
     NgBuildReport, PreprocessedTuEntry, compile_single_tu_object, effective_gencode_specs,
@@ -185,9 +186,52 @@ impl Drop for ResidentDaemonHandle {
     }
 }
 
+/// Verify `socket_path` is not actively bound by a live daemon or occupied by a non-socket file,
+/// recovering cleanly by unlinking `socket_path` ONLY when it is a dead/stale Unix domain socket
+/// (`ECONNREFUSED`).
+fn prepare_daemon_socket_path(socket_path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(socket_path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "failed inspecting daemon socket path `{}`: {e}",
+            socket_path.display()
+        )),
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(format!(
+                    "refusing to bind daemon socket `{}`: path already exists and is not a Unix domain socket",
+                    socket_path.display()
+                ));
+            }
+            match UnixStream::connect(socket_path) {
+                Ok(_live_stream) => Err(format!(
+                    "resident daemon is already running and listening on `{}`",
+                    socket_path.display()
+                )),
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    fs::remove_file(socket_path).map_err(|rm_err| {
+                        format!(
+                            "failed removing stale daemon socket `{}`: {rm_err}",
+                            socket_path.display()
+                        )
+                    })
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(format!(
+                    "refusing to replace active or inaccessible daemon socket `{}`: {e}",
+                    socket_path.display()
+                )),
+            }
+        }
+    }
+}
+
 /// Start a resident warm `gpucc-ng` coalescing daemon in background threads and return its handle.
 pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHandle, String> {
     let socket_path = resolve_daemon_socket_path(opts.socket_path.as_deref());
+    // Refuse immediately if a live daemon is already listening (before spending time opening Vulkan).
+    prepare_daemon_socket_path(&socket_path)?;
+
     let mut cfg = CoalescerConfig::new(&socket_path);
     if let Some(ms) = opts.window_ms {
         cfg.window_ms = ms;
@@ -210,6 +254,10 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
     let backend = Arc::new(backend);
     let counters = Arc::new(DaemonCounters::default());
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+
+    // Re-check immediately prior to `CoalescerServer::start` so a concurrent daemon startup during
+    // Vulkan warmup can never unlink a newly live listener's socket.
+    prepare_daemon_socket_path(&socket_path)?;
 
     let hc_cb = Arc::clone(&header_cache);
     let be_cb = Arc::clone(&backend);
@@ -395,11 +443,38 @@ where
         .collect()
 }
 fn resolve_path_in_cwd(cwd: &Path, path: &Path) -> PathBuf {
-    if path.is_relative() {
-        cwd.join(path)
-    } else {
-        path.to_path_buf()
+    join_cwd_preserving_curdir(cwd, path)
+}
+
+fn resolve_program_in_cwd_and_path(
+    cwd: &Path,
+    prog: &Path,
+    client_path_env: Option<&str>,
+) -> PathBuf {
+    if prog.is_absolute() {
+        return prog.to_path_buf();
     }
+    let prog_s = prog.to_string_lossy();
+    if prog_s.contains('/') {
+        return join_cwd_preserving_curdir(cwd, prog);
+    }
+    if let Some(path_str) = client_path_env {
+        for dir in std::env::split_paths(path_str) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let base_dir = if dir.is_relative() {
+                join_cwd_preserving_curdir(cwd, &dir)
+            } else {
+                dir
+            };
+            let cand = base_dir.join(prog);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+    prog.to_path_buf()
 }
 
 fn escape_c_string_prefix(s: &str) -> String {
@@ -414,11 +489,13 @@ fn escape_c_string_prefix(s: &str) -> String {
     out
 }
 
-/// Strip `<cwd>/` from `__FILE__`-expanded string literal tokens when the source file was compiled
-/// via a relative path and the raw source bytes did not literally contain `<cwd>/`, guaranteeing
+/// Strip `<cwd>/` from `__FILE__`-expanded string literal tokens originating from relative source
+/// or relative include/pre-include paths (while preserving explicit absolute paths), guaranteeing
 /// byte-for-byte `.o` `.rodata` identity with standalone in-cwd compilation even under `assert()`.
-fn strip_daemon_cwd_from_file_tokens(
+pub(crate) fn strip_daemon_cwd_from_file_tokens(
     cwd: &Path,
+    logical_source: &Path,
+    mapper: &CwdPathMapper,
     raw_root_bytes: &[u8],
     tokens: &mut [gpucc_preproc::PpToken],
 ) -> bool {
@@ -435,13 +512,38 @@ fn strip_daemon_cwd_from_file_tokens(
         return false;
     }
     let quoted_prefix = format!("\"{}", escape_c_string_prefix(&cwd_slash));
+    let protected_abs_source = logical_source.is_absolute().then(|| {
+        format!(
+            "\"{}\"",
+            escape_c_string_prefix(&logical_source.to_string_lossy())
+        )
+    });
+    let protected_abs_dirs: Vec<String> = mapper
+        .explicit_abs_dirs()
+        .iter()
+        .map(|d| {
+            let ds = d.to_string_lossy();
+            let d_slash = format!("{}/", ds.trim_end_matches('/'));
+            format!("\"{}", escape_c_string_prefix(&d_slash))
+        })
+        .collect();
+
     let mut changed = false;
     for tok in tokens.iter_mut() {
-        if let PpTokenKind::StringLit(ref mut lit) = tok.kind
-            && let Some(rest) = lit.strip_prefix(&quoted_prefix)
-        {
-            *lit = format!("\"{rest}");
-            changed = true;
+        if let PpTokenKind::StringLit(ref mut lit) = tok.kind {
+            if protected_abs_source.as_deref() == Some(lit.as_str()) {
+                continue;
+            }
+            if protected_abs_dirs
+                .iter()
+                .any(|abs_pfx| lit.starts_with(abs_pfx))
+            {
+                continue;
+            }
+            if let Some(rest) = lit.strip_prefix(&quoted_prefix) {
+                *lit = format!("\"{rest}");
+                changed = true;
+            }
         }
     }
     changed
@@ -789,9 +891,13 @@ fn preprocess_daemon_job(
             }
         };
 
-        if job.logical_source.is_relative()
-            && strip_daemon_cwd_from_file_tokens(&job.cwd, &blob.bytes, &mut pp_out.tokens)
-        {
+        if strip_daemon_cwd_from_file_tokens(
+            &job.cwd,
+            &job.logical_source,
+            &path_mapper,
+            &blob.bytes,
+            &mut pp_out.tokens,
+        ) {
             pp_out.text = render_tokens_to_text(&pp_out.tokens);
         }
 
@@ -873,10 +979,9 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
-    let resolved_ptxas = inv
-        .ptxas_bin
-        .as_deref()
-        .map(|p| resolve_path_in_cwd(&ready.job.cwd, p));
+    let resolved_ptxas = inv.ptxas_bin.as_deref().map(|p| {
+        resolve_program_in_cwd_and_path(&ready.job.cwd, p, ready.job.env.path.as_deref())
+    });
 
     if inv.syntax_only {
         return match validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend) {
@@ -991,6 +1096,7 @@ fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
         || parsed.depfile.preprocess_only
         || parsed.assemble_only
         || inv.syntax_only
+        || inv.use_vulkan_lex_prescan
         || parsed.dry_run
         || parsed.target == CliTargetArch::Nvptx64
         || matches!(
@@ -1009,6 +1115,19 @@ fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
     }
 }
 
+/// Derive the `.d` depfile output path, mapping `-MMD -o /dev/null` (without `-MF`) to `/dev/null`
+/// per GCC `HOST_BIT_BUCKET` instead of attempting to create `/dev/null.d`.
+pub(crate) fn effective_depfile_output_path(
+    opts: &DepfileOptions,
+    source_path: &Path,
+    compile_output: Option<&Path>,
+) -> Option<PathBuf> {
+    if opts.output_file.is_none() && compile_output == Some(Path::new("/dev/null")) {
+        return opts.enabled.then(|| PathBuf::from("/dev/null"));
+    }
+    derive_depfile_output_path(opts, source_path, compile_output)
+}
+
 fn derive_single_tu_object_output(inv: &NgDriverInvocation, source_path: &Path) -> PathBuf {
     if let Some(explicit) = &inv.parsed.output {
         explicit.clone()
@@ -1022,9 +1141,17 @@ fn derive_single_tu_object_output(inv: &NgDriverInvocation, source_path: &Path) 
 }
 
 /// Write `bytes` to `target` atomically via a sibling temporary file + `fs::rename`, while
-/// safely writing directly to character devices / FIFOs (such as `-o /dev/null`) without replacing
-/// the device node.
+/// safely writing directly to character devices / FIFOs / symlinks-to-devices (such as
+/// `-o /dev/null`) without unlinking, replacing, or `chmod`-ing the device node.
 pub fn write_artifact_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_artifact_atomic_with_mode(target, bytes, false)
+}
+
+pub fn write_artifact_atomic_with_mode(
+    target: &Path,
+    bytes: &[u8],
+    executable: bool,
+) -> Result<(), String> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1036,9 +1163,10 @@ pub fn write_artifact_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> 
         })?;
     }
 
+    // `fs::metadata` follows symlinks, so `/dev/null`, `/dev/stdout`, FIFOs, sockets, and symlinks
+    // pointing to special device nodes are all written in-place without `unlink`/`rename`/`chmod`.
     let is_special_existing = target == Path::new("/dev/null")
-        || fs::symlink_metadata(target)
-            .is_ok_and(|m| !m.file_type().is_file() && !m.file_type().is_symlink());
+        || fs::metadata(target).is_ok_and(|m| !m.file_type().is_file());
     if is_special_existing {
         return fs::write(target, bytes)
             .map_err(|e| format!("failed writing `{}`: {e}", target.display()));
@@ -1061,13 +1189,34 @@ pub fn write_artifact_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> 
     ));
 
     if fs::write(&tmp_path, bytes).is_ok() {
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&tmp_path) {
+                let mut perms = meta.permissions();
+                perms.set_mode(0o755);
+                let _ = fs::set_permissions(&tmp_path, perms);
+            }
+        }
         if fs::rename(&tmp_path, target).is_ok() {
             return Ok(());
         }
         let _ = fs::remove_file(&tmp_path);
     }
 
-    fs::write(target, bytes).map_err(|e| format!("failed writing `{}`: {e}", target.display()))
+    fs::write(target, bytes).map_err(|e| format!("failed writing `{}`: {e}", target.display()))?;
+    #[cfg(unix)]
+    if executable {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(target)
+            && meta.file_type().is_file()
+        {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = fs::set_permissions(target, perms);
+        }
+    }
+    Ok(())
 }
 
 fn strip_prog_error_envelope(prog_name: &str, raw_diag: &str) -> String {
@@ -1116,7 +1265,8 @@ pub fn try_route_compile_via_env_socket(
         .first()
         .cloned()
         .unwrap_or_else(|| inv.prog_name.clone());
-    let env = DriverEnv::from_process_env();
+    let mut env = DriverEnv::from_process_env();
+    env.args_preexpanded = true;
     let synth_env = env.encode_to_synthetic_args();
     let mut forwarded_argv =
         Vec::with_capacity(1 + synth_env.len() + inv.expanded_cli_args.len());
@@ -1155,7 +1305,7 @@ pub fn try_route_compile_via_env_socket(
 
     if inv.parsed.depfile.enabled
         && let Some(dep_bytes) = &resp.depfile_bytes
-        && let Some(dep_out) = derive_depfile_output_path(
+        && let Some(dep_out) = effective_depfile_output_path(
             &inv.parsed.depfile,
             source_path,
             inv.parsed.output.as_deref(),

@@ -24,7 +24,7 @@ pub mod inline_asm;
 pub mod toolchain;
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -35,8 +35,8 @@ use gpucc_as::assemble_module;
 use gpucc_driver::{
     ContentDigest128, DepInclude, FatbinImage, FatbinImageKind, FatbinPackOptions, GencodeSpec,
     HostElfArch, LanguageFamily, NvccPhase, ParsedCommand, TargetArch as CliTargetArch,
-    build_fatbin_container, derive_depfile_output_path, device_link_rdc_elf_objects,
-    format_depfile, link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
+    build_fatbin_container, device_link_rdc_elf_objects, format_depfile,
+    link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
 };
 use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
@@ -53,7 +53,7 @@ use gpucc_ld::{
     IcfMode, InputSpec, LinkStats, MappedInput, SealedMemfd, link_input_specs_named,
     resolve_library_in_dirs,
 };
-use gpucc_preproc::{HeaderCache, PpToken, Preprocessor};
+use gpucc_preproc::{HeaderCache, PpToken, Preprocessor, render_tokens_to_text};
 use gpucc_vk::VulkanComputeEngine;
 use gpucc_vk::device::VulkanInstance;
 use gpucc_vk::monoid::LexEndo16;
@@ -67,9 +67,9 @@ use crate::inline_asm::{
     synthesize_weak_cudart_registration_stub,
 };
 use crate::toolchain::{
-    DriverEarlyOutcome, NgDriverInvocation, OrderedDriverItem, SourceInputKind, build_link_plan,
-    build_tu_preproc_config, invocation_from_legacy_options, parse_driver_argv,
-    record_nix_store_rpath_for_lib, resolve_effective_standard,
+    DriverEarlyOutcome, DriverEnv, NgDriverInvocation, OrderedDriverItem, SourceInputKind,
+    build_link_plan, build_tu_preproc_config_in_cwd, invocation_from_legacy_options,
+    parse_driver_argv, record_nix_store_rpath_for_lib, resolve_effective_standard,
 };
 
 #[derive(Debug, Clone)]
@@ -652,16 +652,32 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         }
     }
 
+    // If `-` (standard input) appears among source inputs, ingest stdin once into the virtual
+    // `HeaderCache` overlay so `-x c -c -`, `-E -`, `-fsyntax-only -`, and `-x c - -o app` work
+    // identically to disk files.
+    if source_specs.iter().any(|(_, sp, _, _)| sp == Path::new("-")) {
+        let mut stdin_bytes = Vec::new();
+        std::io::stdin()
+            .lock()
+            .read_to_end(&mut stdin_bytes)
+            .map_err(|e| format!("failed reading standard input `-`: {e}"))?;
+        header_cache.insert_virtual_file(Path::new("-"), &stdin_bytes);
+    }
+
+    let driver_env = DriverEnv::from_process_env();
+    let proc_cwd = std::env::current_dir().ok();
+
     // 1. Ingest & run `gpucc-preproc` in parallel across all source TUs using shared `HeaderCache`!
     let preproc_results: Vec<Result<PreprocessedTuEntry, String>> = std::thread::scope(|s| {
+        let driver_env = &driver_env;
+        let proc_cwd = proc_cwd.as_deref();
         let handles: Vec<_> = source_specs
             .iter()
             .map(|(order_idx, sp, kind, exp_lang)| {
                 let hc = Arc::clone(&header_cache);
                 s.spawn(move || -> Result<PreprocessedTuEntry, String> {
                     let blob = hc
-                        .vfs()
-                        .ingest_file(sp)
+                        .read_blob(sp)
                         .map_err(|e| format!("cannot read input `{}`: {e}", sp.display()))?;
                     let eff_std =
                         resolve_effective_standard(parsed, sp, *kind, exp_lang.as_deref());
@@ -670,8 +686,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                         || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
 
                     if kind.needs_preproc() {
-                        let pp_cfg = build_tu_preproc_config(
+                        let (pp_cfg, path_mapper) = build_tu_preproc_config_in_cwd(
                             inv,
+                            driver_env,
+                            None,
                             sp,
                             *kind,
                             exp_lang.as_deref(),
@@ -679,10 +697,23 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                             effective_pic,
                         );
                         let pp = Preprocessor::new(pp_cfg, hc);
-                        let pp_out = pp.preprocess_file(sp).map_err(|e| {
+                        let mut pp_out = pp.preprocess_file(sp).map_err(|e| {
                             format!("preprocessor error in `{}`: {e}", sp.display())
                         })?;
-                        let dep_includes = pp_out.to_driver_dep_includes();
+                        if !path_mapper.rel_pre_includes().is_empty()
+                            && let Some(cwd_p) = proc_cwd
+                            && daemon::strip_daemon_cwd_from_file_tokens(
+                                cwd_p,
+                                sp,
+                                &path_mapper,
+                                &blob.bytes,
+                                &mut pp_out.tokens,
+                            )
+                        {
+                            pp_out.text = render_tokens_to_text(&pp_out.tokens);
+                        }
+                        let dep_includes =
+                            path_mapper.map_dep_includes(&pp_out.to_driver_dep_includes());
                         let raw_preproc_text = if *kind == SourceInputKind::AsmWithCpp {
                             render_asm_tokens_to_text(&pp_out.tokens)
                         } else {
@@ -746,9 +777,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 && parsed.output.is_none()
             {
                 print!("{dep_text}");
-            } else if let Some(dep_out) =
-                derive_depfile_output_path(&parsed.depfile, &tu.path, parsed.output.as_deref())
-            {
+            } else if let Some(dep_out) = daemon::effective_depfile_output_path(
+                &parsed.depfile,
+                &tu.path,
+                parsed.output.as_deref(),
+            ) {
                 if let Some((_, existing)) = dep_files.iter_mut().find(|(p, _)| *p == dep_out) {
                     existing.push_str(&dep_text);
                 } else {
@@ -757,12 +790,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             }
         }
         for (dep_out, combined_dep) in dep_files {
-            if let Some(parent) = dep_out.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(&dep_out, combined_dep)
+            daemon::write_artifact_atomic(&dep_out, combined_dep.as_bytes())
                 .map_err(|e| format!("failed writing depfile `{}`: {e}", dep_out.display()))?;
         }
         if parsed.depfile.preprocess_only {
@@ -881,8 +909,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             .output
             .clone()
             .unwrap_or_else(|| PathBuf::from(default_name));
-        fs::write(&out_path, out_bytes)
-            .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
+        daemon::write_artifact_atomic(&out_path, &out_bytes)?;
         return Ok(NgBuildReport {
             output_path: out_path,
             compiled_source_tus: tus.len(),
@@ -932,13 +959,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                     .unwrap_or_else(|| format!("out_{idx}"));
                 PathBuf::from(format!("{stem}.o"))
             };
-            if let Some(parent) = out_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-            fs::write(&out_path, &out_bytes)
-                .map_err(|e| format!("failed writing `{}`: {e}", out_path.display()))?;
+            daemon::write_artifact_atomic(&out_path, &out_bytes)?;
             last_written_out = out_path;
         }
         let reported_out = if let Some(explicit) = &parsed.output {
@@ -1360,50 +1381,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     )
     .map_err(|e| format!("gpucc-ld link error: {e}"))?;
 
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        let _ = fs::create_dir_all(parent);
-    }
     // Stage into a sibling temporary file, set `0755`, close the write fd, and atomically rename
-    // over `out_path` (matching `mold`/`lld` so rebuilding an active executable never hits `ETXTBSY`).
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_out = out_path.with_file_name(format!(
-        ".{}.gpucc_tmp_{}_{}",
-        out_name.as_deref().unwrap_or("a.out"),
-        std::process::id(),
-        nanos
-    ));
-    if fs::write(&tmp_out, &linked.bytes).is_ok() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(&tmp_out) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&tmp_out, perms);
-            }
-        }
-        if let Err(e) = fs::rename(&tmp_out, &out_path) {
-            let _ = fs::remove_file(&tmp_out);
-            return Err(format!("failed renaming output `{}`: {e}", out_path.display()));
-        }
-    } else {
-        fs::write(&out_path, &linked.bytes)
-            .map_err(|e| format!("failed writing output `{}`: {e}", out_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(&out_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&out_path, perms);
-            }
-        }
-    }
+    // over `out_path` (matching `mold`/`lld` so rebuilding an active executable never hits `ETXTBSY`,
+    // while writing directly in-place for character devices / FIFOs / symlinks to `/dev/null`).
+    daemon::write_artifact_atomic_with_mode(&out_path, &linked.bytes, true)?;
 
     let total_wall_us = t0.elapsed().as_micros() as u64;
     if inv.print_stats {

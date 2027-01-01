@@ -4,6 +4,8 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,11 +39,14 @@ pub struct DaemonCliOptions {
 pub struct DriverEnv {
     pub driver_persona: Option<String>,
     pub nix_cc_wrapper_active: bool,
+    pub args_preexpanded: bool,
     pub nix_cflags_compile_before: Option<String>,
     pub nix_cflags_compile: Option<String>,
     pub nix_ldflags_before: Option<String>,
     pub nix_ldflags: Option<String>,
     pub ptxas: Option<String>,
+    pub path: Option<String>,
+    pub source_date_epoch: Option<String>,
     pub c_include_path: Option<String>,
     pub cplus_include_path: Option<String>,
     pub gpucc_system_includes: Option<String>,
@@ -64,11 +69,14 @@ impl DriverEnv {
         Self {
             driver_persona: get("GPUCC_DRIVER_PERSONA"),
             nix_cc_wrapper_active: nix_cc_wrapper_already_active(),
+            args_preexpanded: false,
             nix_cflags_compile_before: get("NIX_CFLAGS_COMPILE_BEFORE"),
             nix_cflags_compile: get("NIX_CFLAGS_COMPILE"),
             nix_ldflags_before: get("NIX_LDFLAGS_BEFORE"),
             nix_ldflags: get("NIX_LDFLAGS"),
             ptxas: get("PTXAS"),
+            path: get("PATH"),
+            source_date_epoch: get("SOURCE_DATE_EPOCH"),
             c_include_path: get("C_INCLUDE_PATH"),
             cplus_include_path: get("CPLUS_INCLUDE_PATH"),
             gpucc_system_includes: get("GPUCC_SYSTEM_INCLUDES"),
@@ -80,10 +88,13 @@ impl DriverEnv {
 
     /// Encode this environment snapshot into synthetic internal CLI arguments for `CompileRequest.argv`.
     pub fn encode_to_synthetic_args(&self) -> Vec<String> {
-        let mut out = Vec::with_capacity(14);
+        let mut out = Vec::with_capacity(18);
         out.push(SYNTH_ENV_PRESENT.to_string());
         if self.nix_cc_wrapper_active {
             out.push("--__gpucc-env-nix-wrapped=1".to_string());
+        }
+        if self.args_preexpanded {
+            out.push("--__gpucc-env-preexpanded=1".to_string());
         }
         let mut push_opt = |key: &str, val: &Option<String>| {
             if let Some(v) = val {
@@ -96,6 +107,8 @@ impl DriverEnv {
         push_opt("nix-ldflags-before", &self.nix_ldflags_before);
         push_opt("nix-ldflags", &self.nix_ldflags);
         push_opt("ptxas", &self.ptxas);
+        push_opt("path", &self.path);
+        push_opt("source-date-epoch", &self.source_date_epoch);
         push_opt("c-inc", &self.c_include_path);
         push_opt("cplus-inc", &self.cplus_include_path);
         push_opt("sys-inc", &self.gpucc_system_includes);
@@ -135,6 +148,8 @@ impl DriverEnv {
                 saw_env = true;
                 if rest == "nix-wrapped=1" {
                     env.nix_cc_wrapper_active = true;
+                } else if rest == "preexpanded=1" {
+                    env.args_preexpanded = true;
                 } else if let Some((k, v)) = rest.split_once('=') {
                     let val = (!v.is_empty()).then(|| v.to_string());
                     match k {
@@ -144,6 +159,8 @@ impl DriverEnv {
                         "nix-ldflags-before" => env.nix_ldflags_before = val,
                         "nix-ldflags" => env.nix_ldflags = val,
                         "ptxas" => env.ptxas = val,
+                        "path" => env.path = val,
+                        "source-date-epoch" => env.source_date_epoch = val,
                         "c-inc" => env.c_include_path = val,
                         "cplus-inc" => env.cplus_include_path = val,
                         "sys-inc" => env.gpucc_system_includes = val,
@@ -161,6 +178,24 @@ impl DriverEnv {
     }
 }
 
+/// Join `rel` onto `base` while preserving explicit leading `./` segments (unlike `Path::join`,
+/// which drops a leading `Component::CurDir` and would strip `./` from `__FILE__` and `.d` paths).
+pub fn join_cwd_preserving_curdir(base: &Path, rel: &Path) -> PathBuf {
+    if !rel.is_relative() {
+        return rel.to_path_buf();
+    }
+    let rel_s = rel.to_string_lossy();
+    if rel_s.starts_with("./") || rel_s == "." {
+        let base_s = base.to_string_lossy();
+        let trimmed = base_s.trim_end_matches('/');
+        if trimmed.is_empty() {
+            return PathBuf::from(format!("/{rel_s}"));
+        }
+        return PathBuf::from(format!("{trimmed}/{rel_s}"));
+    }
+    base.join(rel)
+}
+
 /// Maps daemon-resolved filesystem paths (`<cwd>/<rel>`) back to exact CLI-relative spellings
 /// for `.d` Makefile dependency generation without mutating process-global `cwd`.
 #[derive(Debug, Clone, Default)]
@@ -173,13 +208,28 @@ pub struct CwdPathMapper {
 }
 
 impl CwdPathMapper {
+    pub fn explicit_abs_dirs(&self) -> &[PathBuf] {
+        &self.explicit_abs_dirs
+    }
+
+    pub fn rel_pre_includes(&self) -> &[(PathBuf, PathBuf)] {
+        &self.rel_pre_includes
+    }
+
     pub fn map_included_path(&self, inc_path: &Path) -> String {
         for (abs_p, rel_p) in &self.rel_pre_includes {
             if inc_path == abs_p {
                 return rel_p.to_string_lossy().into_owned();
             }
         }
+        let inc_str = inc_path.to_string_lossy();
         for (abs_d, rel_d) in &self.rel_dir_mappings {
+            let abs_s = abs_d.to_string_lossy();
+            let pfx = format!("{}/", abs_s.trim_end_matches('/'));
+            if let Some(tail) = inc_str.strip_prefix(&pfx) {
+                let rel_s = rel_d.to_string_lossy();
+                return format!("{}/{tail}", rel_s.trim_end_matches('/'));
+            }
             if let Ok(tail) = inc_path.strip_prefix(abs_d) {
                 return rel_d.join(tail).to_string_lossy().into_owned();
             }
@@ -189,12 +239,20 @@ impl CwdPathMapper {
             .iter()
             .any(|abs_d| inc_path.starts_with(abs_d))
         {
-            return inc_path.to_string_lossy().into_owned();
+            return inc_str.into_owned();
         }
-        if let Some(base) = &self.base_dir
-            && let Ok(tail) = inc_path.strip_prefix(base)
-        {
-            return tail.to_string_lossy().into_owned();
+        if let Some(base) = &self.base_dir {
+            let base_s = base.to_string_lossy();
+            let base_trimmed = base_s.trim_end_matches('/');
+            if !base_trimmed.is_empty() {
+                let pfx = format!("{base_trimmed}/");
+                if let Some(tail) = inc_str.strip_prefix(&pfx) {
+                    return tail.to_string();
+                }
+            }
+            if let Ok(tail) = inc_path.strip_prefix(base) {
+                return tail.to_string_lossy().into_owned();
+            }
         }
         for (abs_d, rel_d) in &self.dot_dir_mappings {
             if let Ok(tail) = inc_path.strip_prefix(abs_d) {
@@ -1139,27 +1197,139 @@ fn parse_daemon_subcommand(args: &[String]) -> Result<DriverEarlyOutcome, String
     }
 }
 
-fn rewrite_relative_at_files(raw_args: &[String], cwd: Option<&Path>) -> Vec<String> {
+/// Cycle-safe, `MAX_ARGS`-bounded `@response` and `-optf` / `--options-file` expander that
+/// resolves every top-level and recursively nested relative response file against `cwd` when
+/// `cwd` is `Some(base)` (never relying on process-global `cwd`).
+pub fn expand_response_args_in_cwd(
+    raw_args: &[String],
+    cwd: Option<&Path>,
+) -> Result<Vec<String>, String> {
     let Some(base) = cwd else {
-        return raw_args.to_vec();
+        return expand_response_args(raw_args).map_err(|e| e.to_string());
     };
-    raw_args
-        .iter()
-        .map(|arg| {
-            if let Some(rest) = arg.strip_prefix('@')
-                && !rest.is_empty()
-            {
-                let p = Path::new(rest);
-                if p.is_relative() {
-                    let joined = base.join(p);
-                    if joined.is_file() {
-                        return format!("@{}", joined.display());
+    if raw_args.len() > gpucc_driver::MAX_ARGS {
+        return Err(format!(
+            "expanded argument count exceeded MAX_ARGS ({})",
+            gpucc_driver::MAX_ARGS
+        ));
+    }
+    let mut out = Vec::with_capacity(raw_args.len());
+    let mut ancestors: HashSet<(u64, u64)> = HashSet::new();
+    expand_stream_in_cwd(raw_args, base, &mut ancestors, &mut out)?;
+    Ok(out)
+}
+
+fn expand_stream_in_cwd(
+    args: &[String],
+    base: &Path,
+    ancestors: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (optf_list, consumed) = if arg == "-optf" || arg == "--options-file" {
+            match args.get(i + 1) {
+                Some(next) => (Some(next.as_str()), 2),
+                None => (None, 1),
+            }
+        } else if let Some(v) = arg
+            .strip_prefix("-optf=")
+            .or_else(|| arg.strip_prefix("--options-file="))
+        {
+            (Some(v), 1)
+        } else {
+            (None, 1)
+        };
+
+        if let Some(list) = optf_list {
+            for file in list.split(',').filter(|f| !f.is_empty()) {
+                let resolved = join_cwd_preserving_curdir(base, Path::new(file));
+                let meta = fs::metadata(&resolved).map_err(|e| {
+                    format!("failed reading @response file '{}': {e}", file)
+                })?;
+                if !meta.is_file() {
+                    return Err(format!(
+                        "failed reading @response file '{}': options file is not a regular file",
+                        file
+                    ));
+                }
+                expand_rsp_file_in_cwd(&resolved, file, (meta.dev(), meta.ino()), base, ancestors, out)?;
+            }
+        } else if let Some(file_part) = arg.strip_prefix('@')
+            && !file_part.is_empty()
+        {
+            let resolved = join_cwd_preserving_curdir(base, Path::new(file_part));
+            match fs::metadata(&resolved) {
+                Ok(meta) if meta.is_file() => {
+                    expand_rsp_file_in_cwd(
+                        &resolved,
+                        file_part,
+                        (meta.dev(), meta.ino()),
+                        base,
+                        ancestors,
+                        out,
+                    )?;
+                }
+                Ok(_) => {
+                    if out.len() >= gpucc_driver::MAX_ARGS {
+                        return Err(format!(
+                            "expanded argument count exceeded MAX_ARGS ({})",
+                            gpucc_driver::MAX_ARGS
+                        ));
                     }
+                    out.push(arg.to_string());
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    if out.len() >= gpucc_driver::MAX_ARGS {
+                        return Err(format!(
+                            "expanded argument count exceeded MAX_ARGS ({})",
+                            gpucc_driver::MAX_ARGS
+                        ));
+                    }
+                    out.push(arg.to_string());
+                }
+                Err(e) => {
+                    return Err(format!("failed reading @response file '{file_part}': {e}"));
                 }
             }
-            arg.clone()
-        })
-        .collect()
+        } else {
+            if out.len() >= gpucc_driver::MAX_ARGS {
+                return Err(format!(
+                    "expanded argument count exceeded MAX_ARGS ({})",
+                    gpucc_driver::MAX_ARGS
+                ));
+            }
+            out.push(arg.to_string());
+        }
+        i += consumed;
+    }
+    Ok(())
+}
+
+fn expand_rsp_file_in_cwd(
+    fs_path: &Path,
+    display_label: &str,
+    key: (u64, u64),
+    base: &Path,
+    ancestors: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    if !ancestors.insert(key) {
+        return Err(format!(
+            "cycle detected in @response file '{display_label}' (dev={}, ino={})",
+            key.0, key.1
+        ));
+    }
+    let res = (|| {
+        let content = fs::read_to_string(fs_path)
+            .map_err(|e| format!("failed reading @response file '{display_label}': {e}"))?;
+        let budget = gpucc_driver::MAX_ARGS.saturating_sub(out.len());
+        let tokens = tokenize_libiberty_buildargv(&content, budget).map_err(|e| e.to_string())?;
+        expand_stream_in_cwd(&tokens, base, ancestors, out)
+    })();
+    ancestors.remove(&key);
+    res
 }
 
 /// Parse a full multi-call driver `argv` (including `argv[0]`), returning either an early query
@@ -1188,8 +1358,8 @@ pub fn parse_driver_argv_with_env_and_cwd(
         .and_then(|b| b.strip_suffix("-wrapped"))
         .unwrap_or(prog_base);
     if clean_base == "expand-response-params" {
-        let raw_tail = rewrite_relative_at_files(&argv[1..], cwd);
-        let expanded = expand_response_args(&raw_tail).unwrap_or_else(|_| argv[1..].to_vec());
+        let expanded =
+            expand_response_args_in_cwd(&argv[1..], cwd).unwrap_or_else(|_| argv[1..].to_vec());
         return Ok(Err(DriverEarlyOutcome::ExpandResponseParams(expanded)));
     }
 
@@ -1198,8 +1368,11 @@ pub fn parse_driver_argv_with_env_and_cwd(
         return Ok(Err(DriverEarlyOutcome::PrintStdout(usage_banner().to_string())));
     }
 
-    let at_rewritten = rewrite_relative_at_files(raw_args, cwd);
-    let expanded_cli = expand_response_args(&at_rewritten).map_err(|e| e.to_string())?;
+    let expanded_cli = if env.args_preexpanded {
+        raw_args.to_vec()
+    } else {
+        expand_response_args_in_cwd(raw_args, cwd)?
+    };
     if expanded_cli.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(Err(DriverEarlyOutcome::PrintStdout(usage_banner().to_string())));
     }
@@ -1785,7 +1958,10 @@ pub fn parse_driver_argv_with_env_and_cwd(
             {
                 query_print_file = Some(file.to_string());
             }
-            _ if let Some(inc) = a.strip_prefix("--include=") => {
+            _ if let Some(inc) = a
+                .strip_prefix("--include=")
+                .or_else(|| a.strip_prefix("-include=")) =>
+            {
                 inv.pre_includes.push(PathBuf::from(inc));
             }
             _ if let Some(dir) = a.strip_prefix("-B") => {
@@ -1839,7 +2015,31 @@ pub fn parse_driver_argv_with_env_and_cwd(
             }
             _ => {
                 let p = PathBuf::from(a);
-                if let Some(sk) = classify_input_path(&p, cur_x_lang.as_deref(), persona) {
+                let resolved_kind = classify_input_path(&p, cur_x_lang.as_deref(), persona)
+                    .or_else(|| {
+                        if a == "-" {
+                            let has_preproc_only = full_args
+                                .iter()
+                                .take_while(|arg| arg.as_str() != "--")
+                                .any(|arg| {
+                                    matches!(arg.as_str(), "-E" | "--preprocess" | "-M" | "-MM")
+                                });
+                            if has_preproc_only {
+                                return Some(if persona.is_cxx_driver() {
+                                    SourceInputKind::Cxx
+                                } else {
+                                    SourceInputKind::C
+                                });
+                            }
+                        }
+                        None
+                    });
+                if a == "-" && resolved_kind.is_none() {
+                    return Err(
+                        "-E or -x required when input is from standard input".to_string()
+                    );
+                }
+                if let Some(sk) = resolved_kind {
                     inv.ordered_items.push(OrderedDriverItem::Source {
                         path: p,
                         kind: sk,
@@ -2129,7 +2329,7 @@ pub fn build_tu_preproc_config_in_cwd(
             for d in dirs.iter_mut() {
                 if d.is_relative() {
                     let orig = d.clone();
-                    let abs = base.join(&orig);
+                    let abs = join_cwd_preserving_curdir(base, &orig);
                     if orig == Path::new(".") {
                         mapper.dot_dir_mappings.push((abs.clone(), orig));
                     } else {
@@ -2147,19 +2347,54 @@ pub fn build_tu_preproc_config_in_cwd(
         resolve_dirs(&mut cfg.builtin_system_dirs);
         resolve_dirs(&mut cfg.after_dirs);
 
+        // GCC `-include <file>` searches the compiler's working directory FIRST; if `<cwd>/<file>`
+        // does not exist, leave `<file>` relative so `Preprocessor` searches `-iquote` -> `-I` ->
+        // `-isystem` -> builtin -> `-idirafter`!
         for p in &mut cfg.pre_includes {
             if p.is_relative() {
                 let orig = p.clone();
-                let abs = base.join(&orig);
+                let abs = join_cwd_preserving_curdir(base, &orig);
+                if abs.is_file() {
+                    mapper.rel_pre_includes.push((abs.clone(), orig));
+                    *p = abs;
+                }
+            }
+        }
+    } else if source_path
+        .parent()
+        .is_some_and(|parent| !parent.as_os_str().is_empty())
+        && let Ok(proc_cwd) = std::env::current_dir()
+    {
+        // Standalone parity when compiling `sub/foo.c` with `-include rel_pre.h` located in `.`:
+        // resolve `rel_pre.h` against process `cwd` before `Preprocessor` checks `sub/`.
+        for p in &mut cfg.pre_includes {
+            if p.is_relative() && p.is_file() {
+                let orig = p.clone();
+                let abs = join_cwd_preserving_curdir(&proc_cwd, &orig);
                 mapper.rel_pre_includes.push((abs.clone(), orig));
                 *p = abs;
             }
         }
     }
 
-    // Prepend language-standard, assembler, PIC/PIE, char-signedness, and `-pthread` predefs
-    // BEFORE user CLI `-D`/`-U` directives so explicit user `-D`/`-U` always win!
+    // Prepend C11 `__DATE__` / `__TIME__` / `__TIMESTAMP__` (`SOURCE_DATE_EPOCH`-aware per client),
+    // language-standard, assembler, PIC/PIE, char-signedness, and `-pthread` predefs BEFORE user
+    // CLI `-D`/`-U` directives so explicit user `-D`/`-U` always win!
     let user_macros = std::mem::take(&mut cfg.cli_macros);
+    let (date_lit, time_lit, ts_lit) =
+        format_c_date_time_macros(env.source_date_epoch.as_deref());
+    cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
+        name: "__DATE__".to_string(),
+        value: date_lit,
+    });
+    cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
+        name: "__TIME__".to_string(),
+        value: time_lit,
+    });
+    cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
+        name: "__TIMESTAMP__".to_string(),
+        value: ts_lit,
+    });
     if kind == SourceInputKind::AsmWithCpp {
         cfg.cli_macros.push(CliMacroOp::DefineKeyVal {
             name: "__ASSEMBLER__".to_string(),
@@ -2238,6 +2473,50 @@ pub fn build_tu_preproc_config_in_cwd(
     cfg.cli_macros.extend(user_macros);
 
     (cfg, mapper)
+}
+
+/// Format C11 `__DATE__`, `__TIME__`, and GNU `__TIMESTAMP__` string literal macro values in UTC
+/// from `SOURCE_DATE_EPOCH` (if set and valid non-negative integer seconds) or current wall UTC.
+pub fn format_c_date_time_macros(source_date_epoch: Option<&str>) -> (String, String, String) {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+    let epoch_secs = source_date_epoch
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        });
+
+    let secs_of_day = epoch_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let min = (secs_of_day % 3_600) / 60;
+    let sec = secs_of_day % 60;
+
+    let days = (epoch_secs / 86_400) as i64;
+    let wday = WEEKDAYS[(4 + days).rem_euclid(7) as usize];
+
+    // Howard Hinnant `civil_from_days` proleptic Gregorian UTC conversion.
+    let z = days + 719_468;
+    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    let mon_str = MONTHS[(month as usize - 1).min(11)];
+
+    let date_lit = format!("\"{mon_str} {day:2} {year:04}\"");
+    let time_lit = format!("\"{hour:02}:{min:02}:{sec:02}\"");
+    let ts_lit = format!("\"{wday} {mon_str} {day:2} {hour:02}:{min:02}:{sec:02} {year:04}\"");
+    (date_lit, time_lit, ts_lit)
 }
 
 pub fn resolve_effective_standard(
