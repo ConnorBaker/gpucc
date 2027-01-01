@@ -43,6 +43,7 @@ fn values(a: &CirArena, id: ExprId) -> [f64; 2] {
 #[test]
 fn corresponding_real_layout_including_long_double_and_bit_exact_projection() {
     for (target, bits, format, elem, size, align) in [
+        (TargetLayoutConfig::aapcs64(), 16, Ieee, T::F16, 4, 2),
         (TargetLayoutConfig::sysv_amd64(), 32, Ieee, T::F32, 8, 4),
         (TargetLayoutConfig::aapcs64(), 64, Ieee, T::F64, 16, 8),
         (
@@ -97,6 +98,37 @@ fn corresponding_real_layout_including_long_double_and_bit_exact_projection() {
 }
 
 #[test]
+fn complex_formation_rejects_invalid_formats_including_inferred_bfloat16() {
+    let mut t = T::default();
+    let mut a = CirArena::new();
+    for (elem_bits, format) in [
+        (16, FloatFormat::BFloat16),
+        (32, FloatFormat::BFloat16),
+        (32, FloatFormat::X87Extended),
+        (0, Ieee),
+        (24, Ieee),
+        (80, Ieee),
+    ] {
+        let n = t.len();
+        assert_eq!(
+            t.try_intern_complex(elem_bits, format),
+            Err(LayoutError::InvalidComplexFormat { elem_bits, format })
+        );
+        assert_eq!(t.len(), n);
+        let elem = t.intern_float_with_format(elem_bits, format);
+        let n = t.len();
+        let real = var(&mut a, elem);
+        let imag = var(&mut a, elem);
+        let z = a.push_untyped_expr(E::ComplexMake { real, imag }, S);
+        let mut tc = TypeChecker::new(&mut t, false);
+        let error = TypeError::InvalidComplexComponent { ty: elem, span: S };
+        assert_eq!(tc.typeof_expr(&a, z), Err(error.clone()));
+        assert_eq!(tc.synth(&mut a, z), Err(error));
+        assert_eq!(t.len(), n);
+    }
+}
+
+#[test]
 fn lvalue_projections_preserve_qualifiers_and_unevaluated_queries_are_pure() {
     let mut t = T::default();
     let z = t.intern_complex(32, Ieee);
@@ -136,6 +168,10 @@ fn lvalue_projections_preserve_qualifiers_and_unevaluated_queries_are_pure() {
             );
             if q.is_const() {
                 assert!(matches!(
+                    tc.typeof_expr(&a, store),
+                    Err(TypeError::AssignToConstLValue { .. })
+                ));
+                assert!(matches!(
                     tc.synth(&mut a, store),
                     Err(TypeError::AssignToConstLValue { .. })
                 ));
@@ -158,10 +194,24 @@ fn lvalue_projections_preserve_qualifiers_and_unevaluated_queries_are_pure() {
                 }
             ));
             let bad_addr = unary(&mut a, UnaryOp::AddrOf, part);
-            assert!(matches!(
-                tc.synth(&mut a, bad_addr),
-                Err(TypeError::NotAnLValue { .. })
-            ));
+            let bad_store = a.push_untyped_expr(
+                E::Assign {
+                    op: AssignOp::Assign,
+                    lhs: part,
+                    rhs: one,
+                },
+                S,
+            );
+            for invalid in [bad_addr, bad_store] {
+                assert!(matches!(
+                    tc.typeof_expr(&a, invalid),
+                    Err(TypeError::NotAnLValue { .. })
+                ));
+                assert!(matches!(
+                    tc.synth(&mut a, invalid),
+                    Err(TypeError::NotAnLValue { .. })
+                ));
+            }
         }
     }
 }
@@ -223,6 +273,38 @@ fn usual_arithmetic_conversions_choose_common_precision_and_reject_non_complex_o
     ] {
         assert!(tc.usual_arithmetic_type(z32, z32, S, op).is_err());
         assert!(tc.usual_arithmetic_type(T::I32, z32, S, op).is_err());
+        for (lt, rt) in [(z32, z64), (T::F32, z32), (z64, T::I32)] {
+            let mut a = CirArena::new();
+            let lhs = var(&mut a, lt);
+            let rhs = var(&mut a, rt);
+            let bad = a.push_untyped_expr(E::Binary { op, lhs, rhs }, S);
+            assert!(matches!(
+                tc.typeof_expr(&a, bad),
+                Err(TypeError::InvalidBinaryOperands { .. })
+            ));
+            assert!(matches!(
+                tc.synth(&mut a, bad),
+                Err(TypeError::InvalidBinaryOperands { .. })
+            ));
+        }
+    }
+    for op in [
+        AssignOp::RemAssign,
+        AssignOp::ShlAssign,
+        AssignOp::BitAndAssign,
+    ] {
+        let mut a = CirArena::new();
+        let lhs = var(&mut a, z32);
+        let rhs = a.int_lit(1, T::I32, S);
+        let bad = a.push_untyped_expr(E::Assign { op, lhs, rhs }, S);
+        assert!(matches!(
+            tc.typeof_expr(&a, bad),
+            Err(TypeError::InvalidBinaryOperands { .. })
+        ));
+        assert!(matches!(
+            tc.synth(&mut a, bad),
+            Err(TypeError::InvalidBinaryOperands { .. })
+        ));
     }
     for other in [vec, ptr, T::VOID] {
         assert!(tc.usual_arithmetic_type(other, z32, S, BinOp::Add).is_err());
@@ -402,6 +484,49 @@ fn division_scales_finite_operands_and_does_not_fold_zero_divisor() {
     }
 }
 
+#[test]
+fn division_on_either_axis_preserves_tiny_components_and_rejects_signed_zero() {
+    let mut t = T::default();
+    let mut a = CirArena::new();
+    for (bits, tiny, max) in [
+        (32, f64::from(f32::from_bits(1)), f64::from(f32::MAX)),
+        (64, f64::from_bits(1), f64::MAX),
+    ] {
+        let ty = t.intern_complex(bits, Ieee);
+        for (x, c, d, expected) in [
+            (max, 1., 0., Some([max, tiny])),
+            (2., 0., -1., Some([-tiny, 2.])),
+            (2., 1., tiny, Some([2., -tiny])),
+            (2., -0., 0., None),
+            (2., 0., -0., None),
+            (2., -0., -0., None),
+        ] {
+            let lhs = make(&mut a, x, tiny);
+            a.expr_mut(lhs).ty = ty;
+            let rhs = make(&mut a, c, d);
+            a.expr_mut(rhs).ty = ty;
+            let div = a.push_untyped_expr(
+                E::Binary {
+                    op: BinOp::Div,
+                    lhs,
+                    rhs,
+                },
+                S,
+            );
+            assert_eq!(TypeChecker::new(&mut t, false).synth(&mut a, div), Ok(ty));
+            let lowered = DesugarCompoundOpPass::new(&mut t).run_expr(&mut a, div);
+            for root in [div, lowered] {
+                let folded = ConstFoldPass::new(&t).fold_expr(&mut a, root);
+                if let Some(parts) = expected {
+                    assert_eq!(values(&a, folded), parts);
+                } else {
+                    assert!(!matches!(a.expr(folded).kind, E::ComplexMake { .. }));
+                }
+            }
+        }
+    }
+}
+
 fn call(a: &mut CirArena, t: &mut T, ret_ty: CirTypeId) -> ExprId {
     let (_, f) = t.intern_func(FuncSig {
         ret_ty,
@@ -509,6 +634,86 @@ fn lowering_evaluates_each_call_once_including_casts_and_compound_updates() {
 }
 
 #[test]
+fn mixed_compound_assignments_load_once_compute_in_common_type_and_convert_for_store() {
+    struct Load {
+        lhs: ExprId,
+        initial: ExprId,
+        count: usize,
+    }
+    impl CirMapper for Load {
+        fn map_expr(&mut self, a: &mut CirArena, id: ExprId) -> ExprId {
+            if let E::Cast {
+                kind: CastKind::LValueToRValue,
+                src,
+                ..
+            } = a.expr(id).kind
+                && src == self.lhs
+            {
+                self.count += 1;
+                return self.initial;
+            }
+            id
+        }
+    }
+    let mut t = T::default();
+    let z = t.intern_complex(64, Ieee);
+    let mut a = CirArena::new();
+    let old = make(&mut a, 3., 4.);
+    let w = make(&mut a, 1., -2.);
+    let real = a.f64_lit(2., S);
+    let int = a.int_lit(3, T::I32, S);
+    for (initial, op, rhs, expected) in [
+        (old, AssignOp::AddAssign, w, [4., 2.]),
+        (old, AssignOp::AddAssign, int, [6., 4.]),
+        (old, AssignOp::MulAssign, real, [6., 8.]),
+        (old, AssignOp::DivAssign, w, [-1., 2.]),
+        (real, AssignOp::AddAssign, w, [3., 0.]),
+        // Divide by the full complex value *before* discarding the imaginary part.
+        (real, AssignOp::DivAssign, w, [0.4, 0.]),
+    ] {
+        let ty = TypeChecker::new(&mut t, false)
+            .synth(&mut a, initial)
+            .unwrap();
+        let ptr = t.intern_ptr(ty);
+        let address = call(&mut a, &mut t, ptr);
+        let lhs = unary(&mut a, UnaryOp::Deref, address);
+        let update = a.push_untyped_expr(E::Assign { op, lhs, rhs }, S);
+        let mut tc = TypeChecker::new(&mut t, false);
+        assert_eq!(tc.typeof_expr(&a, update), Ok(ty));
+        assert_eq!(tc.synth(&mut a, update), Ok(ty));
+        let out = DesugarCompoundOpPass::new(&mut t).run_expr(&mut a, update);
+        let mut uses = Uses::default();
+        run_mapper_expr(&mut uses, &mut a, out);
+        assert_eq!((uses.calls, uses.stores, uses.complex_ops), (1, 1, 0));
+        let E::LetTmp { body, .. } = a.expr(out).kind else {
+            panic!()
+        };
+        let E::Assign { lhs, rhs, .. } = a.expr(body).kind else {
+            panic!()
+        };
+        assert_eq!(a.expr(rhs).ty, ty);
+        // Substitute the one load from the saved address, then evaluate the
+        // actual scalar CIR that computes the stored value.
+        let mut load = Load {
+            lhs,
+            initial,
+            count: 0,
+        };
+        let value = run_mapper_expr(&mut load, &mut a, rhs);
+        assert_eq!(load.count, 1);
+        let folded = ConstFoldPass::new(&t).fold_expr(&mut a, value);
+        if ty == z {
+            assert_eq!(values(&a, folded), expected);
+        } else {
+            assert_eq!(
+                a.expr(folded).kind,
+                E::FloatLit(expected[0].to_bits().into())
+            );
+        }
+    }
+}
+
+#[test]
 fn tls_storage_and_complex_children_survive_module_checking_passes_and_compaction() {
     let mut t = T::default();
     let z = t.intern_complex(64, Ieee);
@@ -525,17 +730,19 @@ fn tls_storage_and_complex_children_survive_module_checking_passes_and_compactio
         S,
     );
     let storage = [
-        ("external", true, Linkage::External),
-        ("static", true, Linkage::Internal),
-        ("ordinary", false, Linkage::Internal),
+        ("external", true, Linkage::External, true),
+        ("static", true, Linkage::Internal, true),
+        ("ordinary", false, Linkage::Internal, true),
+        ("zero_init", true, Linkage::Internal, false),
+        ("declaration", true, Linkage::External, false),
     ];
-    let decls = storage.map(|(name, is_tls, linkage)| {
+    let decls = storage.map(|(name, is_tls, linkage, initialized)| {
         let name = a.intern_str(name);
         a.push_decl(CirDecl::GlobalVar {
             name,
             ty: z,
             addr_space: AddrSpace::Default,
-            init: Some(product),
+            init: initialized.then_some(product),
             is_const: false,
             is_tls,
             linkage,
@@ -557,15 +764,17 @@ fn tls_storage_and_complex_children_survive_module_checking_passes_and_compactio
             name,
             linkage,
             is_tls,
-            init: Some(id),
+            init,
             align_override: Some(16),
             ..
         } = *c.decl(d)
         else {
             panic!()
         };
-        assert_eq!((c.get_str(name), is_tls, linkage), expected);
-        assert_eq!(values(&c, id), [4., -6.]);
+        assert_eq!((c.get_str(name), is_tls, linkage, init.is_some()), expected);
+        if let Some(id) = init {
+            assert_eq!(values(&c, id), [4., -6.]);
+        }
     }
 }
 

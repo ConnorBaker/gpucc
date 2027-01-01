@@ -257,24 +257,20 @@ pub trait TargetAbi {
     }
 }
 
-/// A GNU transparent union uses the first member's calling convention, even
-/// when another member determines the union's alignment. Apply only at a call
-/// boundary: an embedded union is still a union for layout and classification.
-fn call_abi_type(types: &CirTypeTable, mut ty: CirTypeId) -> CirTypeId {
-    while let Some(layout) = types.transparent_union_layout(ty) {
-        ty = layout
-            .member_type(0)
-            .expect("validated non-empty transparent union");
-    }
-    ty
-}
-
-/// Normalize a parameter type per C/C++ parameter adjustment rules (`T[N] -> T*`, `R(A) -> R(*)(A)`).
-fn normalize_param_abi_type(types: &CirTypeTable, ty: CirTypeId) -> (CirTypeId, bool) {
-    let u = types.unqualified(ty);
-    match *types.get(u) {
-        CirType::Ref { .. } | CirType::Array { .. } | CirType::Func(_) => (u, true),
-        _ => (u, false),
+/// Adjust a declared parameter, retaining any alignment override for stack
+/// placement. `None` denotes a pointer (array/function adjustment or reference).
+/// GNU `transparent_union` passes the first member *as stored*: it is not a
+/// new parameter, so neither array decay nor transparency applies recursively.
+/// Return values and embedded unions use the ordinary aggregate convention.
+fn param_abi_type(types: &CirTypeTable, ty: CirTypeId) -> Option<CirTypeId> {
+    match types.get(types.unqualified(ty)) {
+        CirType::Ref { .. } | CirType::Array { .. } | CirType::Func(_) => None,
+        _ => Some(
+            types
+                .transparent_union_layout(ty)
+                .and_then(|layout| layout.member_type(0))
+                .unwrap_or(ty),
+        ),
     }
 }
 
@@ -425,7 +421,7 @@ impl Aapcs64Abi {
     }
 
     fn classify_return_type(types: &CirTypeTable, ret_ty: CirTypeId) -> AbiReturnPlan {
-        let u = types.unqualified(call_abi_type(types, ret_ty));
+        let u = types.unqualified(ret_ty);
         match *types.get(u) {
             CirType::Void => AbiReturnPlan::Void,
             CirType::Ref { .. }
@@ -521,9 +517,7 @@ impl TargetAbi for Aapcs64Abi {
         };
 
         for &raw_pty in &sig.params {
-            let raw_pty = call_abi_type(types, raw_pty);
-            let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
-            if decayed_to_ptr {
+            let Some(raw_pty) = param_abi_type(types, raw_pty) else {
                 if ngrn < 8 {
                     let r = ngrn;
                     ngrn += 1;
@@ -537,8 +531,9 @@ impl TargetAbi for Aapcs64Abi {
                     stack_arg_offsets.push(Some(off));
                 }
                 continue;
-            }
+            };
 
+            let pty = types.unqualified(raw_pty);
             let resolved_ty = match *types.get(pty) {
                 CirType::Enum(eid) => types.unqualified(types.enum_def(eid).underlying_ty),
                 _ => pty,
@@ -669,7 +664,7 @@ impl TargetAbi for Aapcs64Abi {
                         }
                     }
                 }
-                CirType::Record(_) | CirType::Complex { .. } => {
+                CirType::Record(_) | CirType::Complex { .. } | CirType::Array { .. } => {
                     // Stage B.1 / Itanium C++ ABI §3.1.1: non-trivial copy/move/dtor -> invisible reference!
                     if types.type_has_nontrivial_copy_or_dtor(resolved_ty) {
                         args.push(AbiArgPlan::IndirectByRef { caller_copy: true });
@@ -1017,7 +1012,7 @@ impl SysvAmd64Abi {
         types: &CirTypeTable,
         rid: RecordId,
     ) -> [EightbyteClass; 2] {
-        Self::classify_value_eightbytes(types, call_abi_type(types, types.record_type_id(rid)))
+        Self::classify_value_eightbytes(types, types.record_type_id(rid))
     }
 
     fn classify_value_eightbytes(types: &CirTypeTable, ty: CirTypeId) -> [EightbyteClass; 2] {
@@ -1046,7 +1041,7 @@ impl SysvAmd64Abi {
     }
 
     fn classify_return_type(types: &CirTypeTable, ret_ty: CirTypeId) -> (AbiReturnPlan, bool) {
-        let u = types.unqualified(call_abi_type(types, ret_ty));
+        let u = types.unqualified(ret_ty);
         match *types.get(u) {
             CirType::Void => (AbiReturnPlan::Void, false),
             CirType::Ref { .. }
@@ -1144,9 +1139,7 @@ impl TargetAbi for SysvAmd64Abi {
         };
 
         for (index, &raw_pty) in sig.params.iter().enumerate() {
-            let raw_pty = call_abi_type(types, raw_pty);
-            let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
-            if decayed_to_ptr {
+            let Some(raw_pty) = param_abi_type(types, raw_pty) else {
                 if gpr_used < 6 {
                     let r = gpr_used;
                     gpr_used += 1;
@@ -1160,8 +1153,9 @@ impl TargetAbi for SysvAmd64Abi {
                     stack_arg_offsets.push(Some(off));
                 }
                 continue;
-            }
+            };
 
+            let pty = types.unqualified(raw_pty);
             let resolved_ty = match *types.get(pty) {
                 CirType::Enum(eid) => types.unqualified(types.enum_def(eid).underlying_ty),
                 _ => pty,
@@ -1288,7 +1282,7 @@ impl TargetAbi for SysvAmd64Abi {
                         stack_arg_offsets.push(Some(off));
                     }
                 }
-                CirType::Record(_) | CirType::Complex { .. } => {
+                CirType::Record(_) | CirType::Complex { .. } | CirType::Array { .. } => {
                     // Itanium C++ ABI §3.1.1: non-trivial copy/move/dtor -> caller copy by invisible reference!
                     if types.type_has_nontrivial_copy_or_dtor(resolved_ty) {
                         args.push(AbiArgPlan::IndirectByRef { caller_copy: true });
@@ -1403,7 +1397,7 @@ impl TargetAbi for NvptxAbi {
     }
 
     fn classify_function(&self, types: &CirTypeTable, sig: &FuncSig) -> AbiFunctionPlan {
-        let ret_ty = call_abi_type(types, sig.ret_ty);
+        let ret_ty = sig.ret_ty;
         let ret_u = types.unqualified(ret_ty);
         let ret = match *types.get(ret_u) {
             CirType::Void => AbiReturnPlan::Void,
@@ -1461,17 +1455,16 @@ impl TargetAbi for NvptxAbi {
         }
 
         for (idx, &raw_pty) in sig.params.iter().enumerate() {
-            let raw_pty = call_abi_type(types, raw_pty);
-            let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
-            if decayed_to_ptr {
+            let Some(raw_pty) = param_abi_type(types, raw_pty) else {
                 let off = align_up_u64(param_cursor, 8);
                 param_cursor = off + 8;
                 args.push(AbiArgPlan::DirectReg(AbiRegClass::Gpr));
                 arg_reg_indices.push(Some(idx.min(255) as u8));
                 stack_arg_offsets.push(Some(off));
                 continue;
-            }
+            };
 
+            let pty = types.unqualified(raw_pty);
             let resolved_ty = match *types.get(pty) {
                 CirType::Enum(eid) => types.unqualified(types.enum_def(eid).underlying_ty),
                 _ => pty,

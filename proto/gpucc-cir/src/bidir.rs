@@ -18,7 +18,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::dialect::{
-    AssignOp, BinOp, BuiltinId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind, CirStmtKind,
+    BinOp, BuiltinId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind, CirStmtKind,
     CleanupAction, DeclId, ExprId, InitDesignator, Span, StmtId, UnaryOp, ValueCat, VarId,
 };
 use crate::types::{AddrSpace, CirType, CirTypeId, CirTypeTable, RecordId, TypeQuals};
@@ -199,7 +199,7 @@ pub(crate) fn common_arithmetic_type(
         let CirType::Float { bits, format } = *types.get(common) else {
             return None;
         };
-        return Some(types.intern_complex(bits, format));
+        return types.try_intern_complex(bits, format).ok();
     }
     if matches!(op, BinOp::Shl | BinOp::Shr) {
         return Some(lp);
@@ -557,6 +557,45 @@ impl<'a> TypeChecker<'a> {
             rhs: rhs_ty,
             span,
         })
+    }
+
+    /// These constraints also apply in unevaluated contexts. In particular,
+    /// `__real__` / `__imag__` may project a const lvalue or a prvalue.
+    fn modifiable_lvalue_type(
+        &self,
+        expr: ExprId,
+        ty: CirTypeId,
+        cat: ValueCat,
+        span: Span,
+    ) -> Result<CirTypeId, TypeError> {
+        if cat != ValueCat::LValue {
+            return Err(TypeError::NotAnLValue { expr, span });
+        }
+        if self.types.top_quals(ty).is_const() {
+            return Err(TypeError::AssignToConstLValue { expr, span });
+        }
+        Ok(self.types.non_ref_unqualified(ty))
+    }
+
+    /// Validate `lhs op= rhs` without prematurely converting `rhs` to `lhs`.
+    /// The desugaring pass performs the usual arithmetic conversions on the
+    /// saved load and RHS, then converts the result for the store (§6.5.16.2).
+    fn compound_rhs_type(
+        &mut self,
+        op: BinOp,
+        lhs: CirTypeId,
+        rhs: CirTypeId,
+        span: Span,
+    ) -> Result<CirTypeId, TypeError> {
+        if matches!(op, BinOp::Add | BinOp::Sub) && self.types.is_pointer(lhs) {
+            if !self.types.is_integral_or_unscoped_enum(rhs) {
+                return Err(TypeError::InvalidBinaryOperands { op, lhs, rhs, span });
+            }
+            self.pointer_elem_stride(lhs, span)?;
+            return Ok(CirTypeTable::I64);
+        }
+        self.usual_arithmetic_type(lhs, rhs, span, op)?;
+        Ok(rhs)
     }
 
     fn vector_comparison_mask_type(&mut self, vec_ty: CirTypeId) -> CirTypeId {
@@ -979,7 +1018,11 @@ impl<'a> TypeChecker<'a> {
         let CirType::Float { bits, format } = *self.types.get(elem) else {
             unreachable!()
         };
-        Ok((self.types.intern_complex(bits, format), elem))
+        let ty = self
+            .types
+            .try_intern_complex(bits, format)
+            .map_err(|_| TypeError::InvalidComplexComponent { ty: elem, span })?;
+        Ok((ty, elem))
     }
 
     fn complex_unary_type(
@@ -1456,20 +1499,12 @@ impl<'a> TypeChecker<'a> {
                         (out_ty, ValueCat::PRValue)
                     }
                     UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
-                        let op_expr = arena.expr(operand);
-                        if op_expr.value_cat != ValueCat::LValue {
-                            return Err(TypeError::NotAnLValue {
-                                expr: operand,
-                                span,
-                            });
-                        }
-                        if self.types.top_quals(op_ty).is_const() {
-                            return Err(TypeError::AssignToConstLValue {
-                                expr: operand,
-                                span,
-                            });
-                        }
-                        let u = self.types.non_ref_unqualified(op_ty);
+                        let u = self.modifiable_lvalue_type(
+                            operand,
+                            op_ty,
+                            arena.expr(operand).value_cat,
+                            span,
+                        )?;
                         if self.types.is_pointer(u) {
                             let _ = self.pointer_elem_stride(u, span)?;
                         } else if (self.cxx_mode && self.types.is_bool(u))
@@ -1654,35 +1689,16 @@ impl<'a> TypeChecker<'a> {
             }
             CirExprKind::Assign { op, lhs, rhs } => {
                 let lt = self.synth(arena, lhs)?;
-                if arena.expr(lhs).value_cat != ValueCat::LValue {
-                    return Err(TypeError::NotAnLValue { expr: lhs, span });
-                }
-                if self.types.top_quals(lt).is_const() {
-                    return Err(TypeError::AssignToConstLValue { expr: lhs, span });
-                }
-                let lhs_u = self.types.non_ref_unqualified(lt);
-                let checked_rhs = if op == AssignOp::Assign {
-                    self.check(arena, rhs, lhs_u)?
-                } else {
-                    let bin_op = op.compound_bin_op().unwrap();
-                    let rt = self.synth(arena, rhs)?;
+                let lhs_u =
+                    self.modifiable_lvalue_type(lhs, lt, arena.expr(lhs).value_cat, span)?;
+                let checked_rhs = if let Some(bin_op) = op.compound_bin_op() {
+                    self.synth(arena, rhs)?;
                     let r_rv = self.ensure_rvalue_mut(arena, rhs);
                     let rt_u = self.types.non_ref_unqualified(arena.expr(r_rv).ty);
-                    if matches!(bin_op, BinOp::Add | BinOp::Sub) && self.types.is_pointer(lhs_u) {
-                        if !self.types.is_integral_or_unscoped_enum(rt_u) {
-                            return Err(TypeError::InvalidBinaryOperands {
-                                op: bin_op,
-                                lhs: lhs_u,
-                                rhs: rt,
-                                span,
-                            });
-                        }
-                        let _ = self.pointer_elem_stride(lhs_u, span)?;
-                        self.coerce(arena, r_rv, rt_u, CirTypeTable::I64)?
-                    } else {
-                        let _ = self.usual_arithmetic_type(lhs_u, rt_u, span, bin_op)?;
-                        r_rv
-                    }
+                    let target = self.compound_rhs_type(bin_op, lhs_u, rt_u, span)?;
+                    self.coerce(arena, r_rv, rt_u, target)?
+                } else {
+                    self.check(arena, rhs, lhs_u)?
                 };
                 if checked_rhs != rhs {
                     arena.expr_mut(expr_id).kind = CirExprKind::Assign {
@@ -2345,7 +2361,7 @@ impl<'a> TypeChecker<'a> {
                         ValueCat::PRValue,
                     )),
                     UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
-                        let u = self.types.non_ref_unqualified(ot);
+                        let u = self.modifiable_lvalue_type(operand, ot, ocat, span)?;
                         if self.types.is_pointer(u) {
                             self.pointer_elem_stride(u, span)?;
                         } else if (self.cxx_mode && self.types.is_bool(u))
@@ -2445,20 +2461,19 @@ impl<'a> TypeChecker<'a> {
                     Ok((common, ValueCat::PRValue))
                 }
             }
-            CirExprKind::Assign { lhs, .. } => {
-                let (lt, _) = self.synth_pure_inner(arena, lhs)?;
-                Ok((
-                    if self.cxx_mode {
-                        lt
-                    } else {
-                        self.types.non_ref_unqualified(lt)
-                    },
-                    if self.cxx_mode {
-                        ValueCat::LValue
-                    } else {
-                        ValueCat::PRValue
-                    },
-                ))
+            CirExprKind::Assign { op, lhs, rhs } => {
+                let (lt, cat) = self.synth_pure_inner(arena, lhs)?;
+                let lhs_u = self.modifiable_lvalue_type(lhs, lt, cat, span)?;
+                if let Some(bin_op) = op.compound_bin_op() {
+                    let (rt, _) = self.synth_pure_inner(arena, rhs)?;
+                    let rt_u = self.decay_type(rt);
+                    self.compound_rhs_type(bin_op, lhs_u, rt_u, span)?;
+                }
+                Ok(if self.cxx_mode {
+                    (lt, ValueCat::LValue)
+                } else {
+                    (lhs_u, ValueCat::PRValue)
+                })
             }
             CirExprKind::Call { callee, .. } => {
                 let (ct, _) = self.synth_pure_inner(arena, callee)?;

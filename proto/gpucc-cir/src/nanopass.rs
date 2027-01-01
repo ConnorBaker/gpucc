@@ -1526,7 +1526,11 @@ fn eval_const_binary(
         let scale = match (lhs, rhs) {
             (ConstVal::C32([a, b]), ConstVal::C32([c, d])) => {
                 let m = c.abs().max(d.abs());
-                let h = if m < 2.0 && m < a.abs().max(b.abs()) {
+                let h = if c != 0.0
+                    && d != 0.0
+                    && m < 2.0
+                    && m * (f32::MAX / 2.0) < a.abs().max(b.abs())
+                {
                     4.0
                 } else {
                     1.0
@@ -1535,7 +1539,11 @@ fn eval_const_binary(
             }
             (ConstVal::C64([a, b]), ConstVal::C64([c, d])) => {
                 let m = c.abs().max(d.abs());
-                let h = if m < 2.0 && m < a.abs().max(b.abs()) {
+                let h = if c != 0.0
+                    && d != 0.0
+                    && m < 2.0
+                    && m * (f64::MAX / 2.0) < a.abs().max(b.abs())
+                {
                     4.0
                 } else {
                     1.0
@@ -2299,34 +2307,39 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 let divisor = Self::max_abs(arena, r, elem, span);
                 let m_tmp = arena.fresh_temp_var("complex_scale", elem, span);
                 let m = arena.temp_value(m_tmp, span);
-                // If m >= 2 or the quotient has magnitude near one or less,
-                // each term in the sum fits in MAX/2. Otherwise allow extra
-                // headroom. Avoid unconditional scaling of tiny quotients.
+                // Match eval_const_binary: leave headroom only if an addition
+                // could overflow. For an axis divisor each sum has just one
+                // nonzero term. Even dividing by 1+i0 can otherwise round a
+                // subnormal component to zero before multiplying back by 4.
                 let [one, two, four] = [1, 2, 4].map(|v| {
                     let i = arena.int_lit(v, CirTypeTable::I32, span);
                     self.scalar_cast(arena, i, elem, span)
                 });
                 let numerator = Self::max_abs(arena, l, elem, span);
-                let [small, larger] = [two, numerator].map(|rhs| {
-                    arena.prvalue(
-                        CirExprKind::Binary {
-                            op: BinOp::Lt,
-                            lhs: m,
-                            rhs,
-                        },
-                        CirTypeTable::BOOL,
-                        span,
-                    )
-                });
-                let cond = arena.prvalue(
-                    CirExprKind::Binary {
-                        op: BinOp::LogicalAnd,
-                        lhs: small,
-                        rhs: larger,
-                    },
-                    CirTypeTable::BOOL,
-                    span,
-                );
+                // MAX/2: decrement the largest finite exponent by one,
+                // retaining every significand bit (including the x87 integer bit).
+                let half_max = match elem {
+                    CirTypeTable::F16 => 0x77ff,
+                    CirTypeTable::F32 => u128::from((f32::MAX / 2.0).to_bits()),
+                    CirTypeTable::F64 => u128::from((f64::MAX / 2.0).to_bits()),
+                    CirTypeTable::F80_X87 => 0x7ffd_ffff_ffff_ffff_ffff,
+                    CirTypeTable::F128 => 0x7ffd_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+                    _ => unreachable!("validated complex element"),
+                };
+                let half_max = arena.prvalue(CirExprKind::FloatLit(half_max), elem, span);
+                let zero = arena.prvalue(CirExprKind::FloatLit(0), elem, span);
+                let mut binary = |op, lhs, rhs, ty| {
+                    arena.prvalue(CirExprKind::Binary { op, lhs, rhs }, ty, span)
+                };
+                let boolean = CirTypeTable::BOOL;
+                let [c, d] = r.map(|v| binary(BinOp::Ne, v, zero, boolean));
+                let both = binary(BinOp::LogicalAnd, c, d, boolean);
+                let small = binary(BinOp::Lt, m, two, boolean);
+                let check = binary(BinOp::LogicalAnd, both, small, boolean);
+                // Short circuit m >= 2 so computing the bound cannot overflow.
+                let bound = binary(BinOp::Mul, m, half_max, elem);
+                let large = binary(BinOp::Lt, bound, numerator, boolean);
+                let cond = binary(BinOp::LogicalAnd, check, large, boolean);
                 let headroom = arena.prvalue(
                     CirExprKind::Select {
                         cond,

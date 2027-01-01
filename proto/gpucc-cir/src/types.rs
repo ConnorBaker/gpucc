@@ -218,6 +218,10 @@ pub enum LayoutError {
         requested: u32,
         natural: u32,
     },
+    InvalidComplexFormat {
+        elem_bits: u16,
+        format: FloatFormat,
+    },
     IncompleteMemberType(CirTypeId),
     IncompleteBaseRecord(RecordId),
     DuplicateBaseRecord(RecordId),
@@ -251,6 +255,12 @@ impl core::fmt::Display for LayoutError {
                 f,
                 "ISO `alignas({requested})` cannot weaken natural alignment `{natural}`"
             ),
+            Self::InvalidComplexFormat { elem_bits, format } => {
+                write!(
+                    f,
+                    "unsupported `_Complex` element: {elem_bits}-bit {format:?}"
+                )
+            }
             Self::IncompleteMemberType(ty) => {
                 write!(f, "record member has incomplete type `{ty:?}`")
             }
@@ -533,7 +543,7 @@ impl RecordMemberSpec {
 pub struct RecordSpec {
     pub name: Option<String>,
     pub kind: RecordKind,
-    /// GNU `transparent_union`: normal union storage, first-member calling convention.
+    /// GNU `transparent_union`: ordinary union layout and return, first-member parameter ABI.
     pub is_transparent_union: bool,
     pub bases: Vec<BaseSpec>,
     pub members: Vec<RecordMemberSpec>,
@@ -830,7 +840,7 @@ impl Placement {
 pub struct RecordDef {
     pub name: Option<String>,
     pub kind: RecordKind,
-    /// GNU `transparent_union`: normal union storage, first-member calling convention.
+    /// GNU `transparent_union`: ordinary union layout and return, first-member parameter ABI.
     pub is_transparent_union: bool,
     pub special_members: RecordSpecialMembers,
     /// True if this record or any base/field transitively has non-trivial copy/move/dtor for ABI calls.
@@ -1048,11 +1058,27 @@ impl CirTypeTable {
         self.intern_raw(CirType::Float { bits, format })
     }
 
-    /// Intern the real counterpart as well so layout, ABI and read-only passes
-    /// can project either component without mutating the type table.
+    /// Intern a known-valid complex type. Panics on invalid format/width pairs;
+    /// for source-derived types use [`Self::try_intern_complex`].
     pub fn intern_complex(&mut self, elem_bits: u16, format: FloatFormat) -> CirTypeId {
-        self.intern_float_with_format(elem_bits, format);
-        self.intern_raw(CirType::Complex { elem_bits, format })
+        self.try_intern_complex(elem_bits, format)
+            .expect("invalid `_Complex` element type")
+    }
+
+    /// Validate the *pair*, not just the width. `_Float16 _Complex` is a GNU
+    /// extension; `__bf16` is a real scalar but not a supported complex element.
+    /// All corresponding real types are pre-interned by [`Self::new`].
+    pub fn try_intern_complex(
+        &mut self,
+        elem_bits: u16,
+        format: FloatFormat,
+    ) -> Result<CirTypeId, LayoutError> {
+        match (elem_bits, format) {
+            (16 | 32 | 64 | 128, FloatFormat::Ieee) | (80, FloatFormat::X87Extended) => {
+                Ok(self.intern_raw(CirType::Complex { elem_bits, format }))
+            }
+            _ => Err(LayoutError::InvalidComplexFormat { elem_bits, format }),
+        }
     }
 
     /// Unqualified corresponding real type (C11 §6.2.5p12).

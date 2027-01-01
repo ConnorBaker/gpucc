@@ -515,3 +515,77 @@ fn transparent_union_wraps_only_call_arguments_preferring_exact_member() {
         }
     }
 }
+
+#[test]
+fn transparent_socket_union_accepts_c_null_arguments_and_preserves_pointer_choice() {
+    let mut t = T::default();
+    let members = ["sockaddr", "sockaddr_in", "sockaddr_un"].map(|tag| {
+        let (_, ty) = t.declare_record(Some(tag.into()), RecordKind::CStruct);
+        t.intern_ptr(ty)
+    });
+    let mut u = RecordSpec::c_union(
+        Some("__SOCKADDR_ARG"),
+        members
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| RecordMemberSpec::field(format!("s{i}"), ty))
+            .collect(),
+    );
+    u.is_transparent_union = true;
+    let (_, addr) = t.register_record(u).unwrap();
+    let len = t.intern_ptr(T::U32);
+    let void_ptr = t.intern_ptr(T::VOID);
+    let (_, f) = t.intern_func(FuncSig {
+        ret_ty: T::I32,
+        params: vec![T::I32, addr, len],
+        is_variadic: false,
+    });
+    let mut a = CirArena::new();
+    let callee = var(&mut a, t.intern_ptr(f));
+    let fd = var(&mut a, T::I32);
+    let zero = a.int_lit(0, T::I32, S);
+    let void_zero = a.push_untyped_expr(
+        E::Cast {
+            kind: CastKind::IntToPtr,
+            src: zero,
+            target_ty: void_ptr,
+        },
+        S,
+    );
+    let nullptr = a.push_untyped_expr(E::NullPtrLit, S);
+    let un = var(&mut a, members[2]);
+    let mut tc = TypeChecker::new(&mut t, false);
+    // accept(fd, 0, 0), accept(fd, (void *)0, 0), and C23 nullptr.
+    for (arg, index) in [(zero, 0), (void_zero, 0), (nullptr, 0), (un, 2)] {
+        let args = a.push_expr_slice(&[fd, arg, zero]);
+        let call = a.push_untyped_expr(E::Call { callee, args }, S);
+        assert_eq!(tc.synth(&mut a, call), Ok(T::I32));
+        let E::Call { args, .. } = a.expr(call).kind else {
+            panic!()
+        };
+        let args = a.get_expr_slice(args);
+        let E::Cast {
+            kind: CastKind::TransparentUnionWrap { member_index },
+            src,
+            target_ty,
+        } = a.expr(args[1]).kind
+        else {
+            panic!()
+        };
+        assert_eq!((member_index, target_ty), (index, addr));
+        assert_eq!(a.expr(src).ty, members[index as usize]);
+        assert_eq!(a.expr(src).value_cat, ValueCat::PRValue);
+        assert_eq!(a.expr(args[2]).ty, len);
+    }
+    for arg in [
+        a.int_lit(1, T::I32, S),
+        var(&mut a, T::I32),
+        var(&mut a, len),
+    ] {
+        let args = a.push_expr_slice(&[fd, arg, zero]);
+        let call = a.push_untyped_expr(E::Call { callee, args }, S);
+        assert!(
+            matches!(tc.synth(&mut a, call), Err(TypeError::InvalidConversion { to, .. }) if to == addr)
+        );
+    }
+}
