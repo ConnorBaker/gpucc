@@ -594,6 +594,12 @@ fn write_link_map(config: &LinkerConfig, linked: &LinkOutput) -> Result<(), Link
 }
 
 fn write_linked_output(out_ref: &Path, bytes: &[u8]) -> Result<(), LinkError> {
+    if out_ref
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_file())
+    {
+        let _ = fs::remove_file(out_ref);
+    }
     fs::write(out_ref, bytes)
         .map_err(|e| LinkError::Io(out_ref.to_string_lossy().into_owned(), e))?;
 
