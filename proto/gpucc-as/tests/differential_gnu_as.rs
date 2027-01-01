@@ -167,6 +167,55 @@ fn describe_differences(mine: &Obj, gnu: &Obj) -> Vec<String> {
     out
 }
 
+/// AArch64 GNU as 2.46 keeps local STT_FUNC names where 2.42 and gpucc-as
+/// use `.text.* + offset`. Translate only the GNU reference to the older spelling;
+/// gpucc-as must still emit the exact section-relative tuple and symbol table.
+fn canonicalize_gnu_local_functions(gnu: &mut Obj) {
+    use object::elf::{R_AARCH64_ABS64, R_AARCH64_CALL26, STB_LOCAL, STT_FUNC};
+
+    for sec in &mut gnu.sections {
+        for (_, ty, name, addend) in &mut sec.relocs {
+            if matches!(*ty, R_AARCH64_ABS64 | R_AARCH64_CALL26)
+                && let Some(sym) = gnu.symbols.iter().find(|s| {
+                    s.bind == STB_LOCAL
+                        && s.ty == STT_FUNC
+                        && s.name == *name
+                        && s.section.starts_with(".text.")
+                })
+            {
+                name.clone_from(&sym.section);
+                *addend = addend.wrapping_add(sym.value as i64);
+            }
+        }
+    }
+}
+
+#[test]
+fn aarch64_local_function_relocation_spelling() {
+    let mut obj = ours(
+        r#"
+        .section .text.f,"ax",@progbits
+        nop
+        .type f,%function
+    f:  ret
+        .globl g
+        .type g,%function
+    g:  ret
+        .data
+        .quad f+2, g
+        "#,
+        Arch::Aarch64,
+    )
+    .unwrap();
+    let data = obj.sections.iter().position(|s| s.name == ".data").unwrap();
+    let expected = [(0, 257, ".text.f".to_owned(), 6), (8, 257, "g".to_owned(), 0)];
+    assert_eq!(obj.sections[data].relocs, expected);
+    // Simulate 2.46 with a nonzero symbol value and addend. The global must not change.
+    obj.sections[data].relocs[0] = (0, 257, "f".to_owned(), 2);
+    canonicalize_gnu_local_functions(&mut obj);
+    assert_eq!(obj.sections[data].relocs, expected);
+}
+
 /// Whole translation units: sections, relocations and the symbol table must agree.
 fn programs(arch: Arch, suffix: &str, tag: &str) {
     let Some(tool) = gnu_as(arch) else {
@@ -174,6 +223,8 @@ fn programs(arch: Arch, suffix: &str, tag: &str) {
         return;
     };
     let dir = scratch(tag);
+    let named_local_functions =
+        arch == Arch::Aarch64 && gnu_as_version(&tool).is_some_and(|v| v >= (2, 46));
     let mut count = 0;
     let mut entries: Vec<_> = std::fs::read_dir(corpus_path("programs"))
         .expect("programs directory")
@@ -184,8 +235,11 @@ fn programs(arch: Arch, suffix: &str, tag: &str) {
     for path in entries {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         let src = std::fs::read_to_string(&path).expect("read program");
-        let gnu = run_gnu_as(&tool, &dir, "prog", &src)
+        let mut gnu = run_gnu_as(&tool, &dir, "prog", &src)
             .unwrap_or_else(|e| panic!("GNU as rejected {name}: {e}"));
+        if named_local_functions {
+            canonicalize_gnu_local_functions(&mut gnu);
+        }
         let mine = ours(&src, arch).unwrap_or_else(|e| panic!("gpucc-as rejected {name}:\n{e}"));
         let diffs = describe_differences(&mine, &gnu);
         assert!(diffs.is_empty(), "{name} differs from {}:\n{}", tool.display(), diffs.join("\n"));
