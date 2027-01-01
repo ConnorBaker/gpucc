@@ -24,6 +24,7 @@
 //!   - Digraphs `%:` / `%:%:` keep their spelling but act as `#` / `##`.
 //!   - Hard `MAX_EXPANSION_TOKENS = 4_194_304` cap against billion-laughs macro bombs.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
@@ -2020,6 +2021,18 @@ enum WorkItem {
     EndExpansion(Arc<str>),
 }
 
+/// Physical input is shared with the header cache. Only replacement lists and their
+/// end markers need owned storage; `overlay` stays unallocated for ordinary code.
+struct TokenQueue<'a> {
+    input: &'a [PpToken],
+    input_pos: usize,
+    overlay: VecDeque<WorkItem>,
+    // Empty replacements and `_Pragma` can affect the following token's spacing.
+    // Defer that edit until pop so even the next input token can be peeked by reference.
+    carry_space: bool,
+    carry_newline: bool,
+}
+
 impl Default for MacroExpander {
     fn default() -> Self {
         Self::new()
@@ -2105,21 +2118,25 @@ impl MacroExpander {
 
     /// Check whether `name` is defined (including special builtin macros & `#if` operators).
     pub fn is_defined(&self, name: &str) -> bool {
-        self.macros.contains_key(name)
-            || matches!(
-                name,
-                "__FILE__"
-                    | "__LINE__"
-                    | "__COUNTER__"
-                    | "__DATE__"
-                    | "__TIME__"
-                    | "__TIMESTAMP__"
-                    | "__BASE_FILE__"
-                    | "__has_include"
-                    | "__has_include_next"
-                    | "__has_builtin"
-            )
-            || attribute_probe(name, self.lang).is_some()
+        if self.macros.contains_key(name) {
+            return true;
+        }
+        if name.as_bytes().first() != Some(&b'_') {
+            return false;
+        }
+        matches!(
+            name,
+            "__FILE__"
+                | "__LINE__"
+                | "__COUNTER__"
+                | "__DATE__"
+                | "__TIME__"
+                | "__TIMESTAMP__"
+                | "__BASE_FILE__"
+                | "__has_include"
+                | "__has_include_next"
+                | "__has_builtin"
+        ) || attribute_probe(name, self.lang).is_some()
     }
 
     #[inline]
@@ -2175,9 +2192,28 @@ impl MacroExpander {
         input: &[PpToken],
         ctx: &mut ExpandContext<'_>,
     ) -> Result<Vec<PpToken>, PreprocError> {
+        let mut output = Vec::with_capacity(input.len());
+        self.expand_tokens_into(input, ctx, |tok| output.push(tok))?;
+        Ok(output)
+    }
+
+    /// Emit in order without constructing an intermediate vector. The TU sink stamps
+    /// provenance; nested argument expansions keep physical lines until the final emit.
+    pub(crate) fn expand_tokens_into(
+        &mut self,
+        input: &[PpToken],
+        ctx: &mut ExpandContext<'_>,
+        mut emit: impl FnMut(PpToken),
+    ) -> Result<(), PreprocError> {
         let outermost = self.expand_depth == 0;
         self.expand_depth += 1;
-        let result = self.expand_token_queue(input, ctx);
+        // A pragma in a macro argument can acquire its follower only after substitution.
+        let mut after_pragma = false;
+        let result = self.expand_token_queue(input, ctx, &mut |mut tok| {
+            tok.starts_line |= after_pragma && !tok.pragma_line;
+            after_pragma = tok.pragma_line;
+            emit(tok);
+        });
         self.expand_depth -= 1;
         if outermost {
             // Every marker is consumed on success; an error may leave some behind.
@@ -2187,29 +2223,42 @@ impl MacroExpander {
     }
 
     /// Pop the next token, retiring any end-of-expansion markers in front of it.
-    fn pop_token(&mut self, queue: &mut VecDeque<WorkItem>) -> Option<PpToken> {
-        loop {
-            match queue.pop_front()? {
-                WorkItem::Tok(tok) => return Some(tok),
+    #[inline]
+    fn pop_token<'a>(&mut self, queue: &mut TokenQueue<'a>) -> Option<Cow<'a, PpToken>> {
+        let mut tok = loop {
+            if queue.overlay.is_empty() {
+                let tok = queue.input.get(queue.input_pos)?;
+                queue.input_pos += 1;
+                break Cow::Borrowed(tok);
+            }
+            match queue.overlay.pop_front()? {
+                WorkItem::Tok(tok) => break Cow::Owned(tok),
                 WorkItem::EndExpansion(name) => {
                     self.active_macros.remove(&name);
                 }
             }
+        };
+        if queue.carry_space || queue.carry_newline {
+            let next = tok.to_mut();
+            next.leading_space |= std::mem::take(&mut queue.carry_space);
+            next.starts_line |= std::mem::take(&mut queue.carry_newline);
         }
+        Some(tok)
     }
 
-    /// Peek the next token, retiring any end-of-expansion markers in front of it. Looking past
-    /// the end of a replacement list re-enables that macro, which is what lets a function-like
-    /// macro name at the end of one expansion pick up its `(` from the tokens that follow.
-    fn peek_token<'q>(&mut self, queue: &'q mut VecDeque<WorkItem>) -> Option<&'q mut PpToken> {
-        while let Some(WorkItem::EndExpansion(_)) = queue.front() {
-            if let Some(WorkItem::EndExpansion(name)) = queue.pop_front() {
-                self.active_macros.remove(&name);
-            }
+    /// Look for an opening parenthesis past any end-of-expansion markers. This
+    /// re-enables the enclosing macros even when the `(` comes from the input slice.
+    fn next_is_lparen(&mut self, queue: &mut TokenQueue<'_>) -> bool {
+        while let Some(WorkItem::EndExpansion(name)) = queue.overlay.front() {
+            self.active_macros.remove(name);
+            queue.overlay.pop_front();
         }
-        match queue.front_mut() {
-            Some(WorkItem::Tok(tok)) => Some(tok),
-            _ => None,
+        match queue.overlay.front() {
+            Some(WorkItem::Tok(tok)) => tok.is_punct("("),
+            _ => queue
+                .input
+                .get(queue.input_pos)
+                .is_some_and(|tok| tok.is_punct("(")),
         }
     }
 
@@ -2226,20 +2275,20 @@ impl MacroExpander {
     /// onto the front of `queue` and disable the macro until the marker is reached.
     fn push_expansion(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         name_tok: &PpToken,
         def_name: &Arc<str>,
         substituted: Vec<PpToken>,
     ) {
         if substituted.is_empty() {
             // Preserve leading space/newline onto the next token when macro expands to empty!
-            if let Some(next_tok) = self.peek_token(queue) {
-                next_tok.leading_space |= name_tok.leading_space;
-                next_tok.starts_line |= name_tok.starts_line;
-            }
+            queue.carry_space |= name_tok.leading_space;
+            queue.carry_newline |= name_tok.starts_line;
             return;
         }
-        queue.push_front(WorkItem::EndExpansion(Arc::clone(def_name)));
+        queue
+            .overlay
+            .push_front(WorkItem::EndExpansion(Arc::clone(def_name)));
         for (i, mut st) in substituted.into_iter().enumerate().rev() {
             st.line = name_tok.line;
             st.col = name_tok.col;
@@ -2248,239 +2297,154 @@ impl MacroExpander {
                 // `|=`: a `#pragma` line produced by `_Pragma` in an argument keeps its own line.
                 st.starts_line |= name_tok.starts_line;
             }
-            queue.push_front(WorkItem::Tok(st));
+            queue.overlay.push_front(WorkItem::Tok(st));
         }
         self.active_macros.insert(Arc::clone(def_name));
+    }
+
+    /// Explicit definitions can override the date/time and base-file defaults,
+    /// but not __FILE__, __LINE__ or __COUNTER__.
+    fn dynamic_builtin(
+        &mut self,
+        ident: &str,
+        file: &str,
+        line: u32,
+    ) -> Result<Option<PpTokenKind>, PreprocError> {
+        let kind = match ident {
+            "__FILE__" => PpTokenKind::StringLit(make_c_string_literal(file)),
+            "__LINE__" => PpTokenKind::PpNumber(line.to_string()),
+            "__COUNTER__" => PpTokenKind::PpNumber(self.counter.to_string()),
+            "__DATE__" if !self.macros.contains_key(ident) => {
+                PpTokenKind::StringLit(self.date_literal.clone())
+            }
+            "__TIME__" if !self.macros.contains_key(ident) => {
+                PpTokenKind::StringLit(self.time_literal.clone())
+            }
+            "__TIMESTAMP__" if !self.macros.contains_key(ident) => {
+                PpTokenKind::StringLit(self.timestamp_literal.clone())
+            }
+            "__BASE_FILE__" if !self.macros.contains_key(ident) => {
+                let base = self.base_file.as_deref().unwrap_or(file);
+                PpTokenKind::StringLit(make_c_string_literal(base))
+            }
+            _ => return Ok(None),
+        };
+        self.charge_tokens(1, file, line)?;
+        if ident == "__COUNTER__" {
+            self.counter += 1;
+        }
+        Ok(Some(kind))
     }
 
     fn expand_token_queue(
         &mut self,
         input: &[PpToken],
         ctx: &mut ExpandContext<'_>,
-    ) -> Result<Vec<PpToken>, PreprocError> {
-        let mut queue: VecDeque<WorkItem> = input.iter().cloned().map(WorkItem::Tok).collect();
-        let mut output: Vec<PpToken> = Vec::with_capacity(input.len());
+        emit: &mut impl FnMut(PpToken),
+    ) -> Result<(), PreprocError> {
+        let mut queue = TokenQueue {
+            input,
+            input_pos: 0,
+            overlay: VecDeque::new(),
+            carry_space: false,
+            carry_newline: false,
+        };
 
-        while let Some(mut tok) = self.pop_token(&mut queue) {
-            let eff_line = Self::effective_line(tok.line, ctx.line_delta);
-
-            // Tokens of an already-emitted `#pragma` line are never replaced.
-            if tok.pragma_line {
-                output.push(tok);
-                continue;
-            }
-
-            let Some(ident) = tok.as_ident() else {
-                output.push(tok);
+        while let Some(tok) = self.pop_token(&mut queue) {
+            // Already-emitted pragma lines and non-identifiers pass straight through.
+            let Some(ident) = tok.as_ident().filter(|_| !tok.pragma_line) else {
+                emit(tok.into_owned());
                 continue;
             };
+            let builtin =
+                |kind| PpToken::new_at(kind, tok.leading_space, tok.starts_line, tok.line, tok.col);
 
-            // 1. In `#if` / `#elif` expressions, evaluate `defined`, `__has_include`,
-            //    `__has_include_next`, and `__has_builtin` before expanding their operands.
+            // In `#if` / `#elif` expressions, evaluate operators before expanding operands.
             if ctx.in_if_expr {
-                match ident {
+                let line = Self::effective_line(tok.line, ctx.line_delta);
+                let value = match ident {
                     "defined" => {
-                        let is_def = self.consume_defined_operand(
-                            &mut queue,
-                            ctx.logical_file,
-                            eff_line,
-                        )?;
-                        output.push(PpToken::new_at(
-                            PpTokenKind::PpNumber(if is_def { "1" } else { "0" }.to_string()),
-                            tok.leading_space,
-                            tok.starts_line,
-                            tok.line,
-                            tok.col,
-                        ));
-                        continue;
+                        Some(self.consume_defined_operand(&mut queue, ctx.logical_file, line)?)
                     }
                     "__has_include" | "__has_include_next" => {
-                        let is_next = ident == "__has_include_next";
-                        let found = self.consume_has_include_operand(
+                        Some(self.consume_has_include_operand(
                             &mut queue,
-                            is_next,
+                            ident == "__has_include_next",
                             ctx,
-                            eff_line,
-                        )?;
-                        output.push(PpToken::new_at(
-                            PpTokenKind::PpNumber(if found { "1" } else { "0" }.to_string()),
-                            tok.leading_space,
-                            tok.starts_line,
-                            tok.line,
-                            tok.col,
-                        ));
-                        continue;
+                            line,
+                        )?)
                     }
                     "__has_builtin" => {
-                        let found = self.consume_has_builtin_operand(
-                            &mut queue,
-                            ctx,
-                            eff_line,
-                        )?;
-                        output.push(PpToken::new_at(
-                            PpTokenKind::PpNumber(if found { "1" } else { "0" }.to_string()),
-                            tok.leading_space,
-                            tok.starts_line,
-                            tok.line,
-                            tok.col,
-                        ));
-                        continue;
+                        Some(self.consume_has_builtin_operand(&mut queue, ctx, line)?)
                     }
-                    _ => {}
-                }
-            }
-
-            // 2. C23 §6.10.2p11 reserves __has_c_attribute for conditional inclusion.
-            // In GNU modes allow calls in ordinary text too, as GCC and Clang do.
-            if ident == "__has_c_attribute" && self.strict_c23 && !ctx.in_if_expr {
-                return Err(PreprocError::InvalidDirective {
-                    file: ctx.logical_file.to_string(),
-                    line: eff_line,
-                    message: "`__has_c_attribute` outside a conditional directive".to_string(),
-                });
-            }
-            if let Some(probe) = attribute_probe(ident, self.lang)
-                && (ctx.in_if_expr || self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")))
-            {
-                let value =
-                    self.consume_has_attribute_operand(&mut queue, ident, probe, ctx, eff_line)?;
-                // Standard feature-test values are `long` literals (`201907L`); plain yes/no
-                // answers stay `1` / `0`.
-                let spelled = if value > 1 {
-                    format!("{value}L")
-                } else {
-                    value.to_string()
+                    _ => None,
                 };
-                output.push(PpToken::new_at(
-                    PpTokenKind::PpNumber(spelled),
-                    tok.leading_space,
-                    tok.starts_line,
-                    tok.line,
-                    tok.col,
-                ));
-                continue;
+                if let Some(value) = value {
+                    emit(builtin(PpTokenKind::PpNumber(
+                        if value { "1" } else { "0" }.into(),
+                    )));
+                    continue;
+                }
             }
 
-            // 3. C11 §6.10.9 `_Pragma("...")` operator.
-            if ident == "_Pragma" && self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")) {
-                self.execute_pragma_operator(&mut queue, &tok, ctx, eff_line, &mut output)?;
-                continue;
+            // Outside controlling expressions all special names start with `_`.
+            if ident.as_bytes().first() == Some(&b'_') {
+                let line = Self::effective_line(tok.line, ctx.line_delta);
+                // C23 §6.10.2p11 reserves __has_c_attribute for conditional inclusion.
+                // In GNU modes allow ordinary calls too, as GCC and Clang do.
+                if ident == "__has_c_attribute" && self.strict_c23 && !ctx.in_if_expr {
+                    return Err(PreprocError::InvalidDirective {
+                        file: ctx.logical_file.to_string(),
+                        line,
+                        message: "`__has_c_attribute` outside a conditional directive".to_string(),
+                    });
+                }
+                if let Some(probe) = attribute_probe(ident, self.lang)
+                    && (ctx.in_if_expr || self.next_is_lparen(&mut queue))
+                {
+                    let value =
+                        self.consume_has_attribute_operand(&mut queue, ident, probe, ctx, line)?;
+                    // Standard feature-test values are `long` literals; plain yes/no stay `1` / `0`.
+                    let spelled = if value > 1 {
+                        format!("{value}L")
+                    } else {
+                        value.to_string()
+                    };
+                    emit(builtin(PpTokenKind::PpNumber(spelled)));
+                    continue;
+                }
+
+                if ident == "_Pragma" && self.next_is_lparen(&mut queue) {
+                    self.execute_pragma_operator(&mut queue, &tok, ctx, line, emit)?;
+                    continue;
+                }
+
+                if !tok.is_painted(ident)
+                    && let Some(kind) = self.dynamic_builtin(ident, ctx.logical_file, line)?
+                {
+                    emit(builtin(kind));
+                    continue;
+                }
             }
 
-            // 4. Dynamic builtin macros (`__FILE__`, `__LINE__`, `__COUNTER__`, `__DATE__`,
-            //    `__TIME__`, `__TIMESTAMP__`, `__BASE_FILE__`).
-            match ident {
-                "__FILE__" if !tok.is_painted("__FILE__") => {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new_at(
-                        PpTokenKind::StringLit(make_c_string_literal(ctx.logical_file)),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                "__LINE__" if !tok.is_painted("__LINE__") => {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new_at(
-                        PpTokenKind::PpNumber(eff_line.to_string()),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                "__COUNTER__" if !tok.is_painted("__COUNTER__") => {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    let c = self.counter;
-                    self.counter += 1;
-                    output.push(PpToken::new_at(
-                        PpTokenKind::PpNumber(c.to_string()),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                "__DATE__"
-                    if !tok.is_painted("__DATE__") && !self.macros.contains_key("__DATE__") =>
-                {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new_at(
-                        PpTokenKind::StringLit(self.date_literal.clone()),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                "__TIME__"
-                    if !tok.is_painted("__TIME__") && !self.macros.contains_key("__TIME__") =>
-                {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new_at(
-                        PpTokenKind::StringLit(self.time_literal.clone()),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                "__TIMESTAMP__"
-                    if !tok.is_painted("__TIMESTAMP__")
-                        && !self.macros.contains_key("__TIMESTAMP__") =>
-                {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new_at(
-                        PpTokenKind::StringLit(self.timestamp_literal.clone()),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                "__BASE_FILE__"
-                    if !tok.is_painted("__BASE_FILE__")
-                        && !self.macros.contains_key("__BASE_FILE__") =>
-                {
-                    self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    let base = self.base_file.as_deref().unwrap_or(ctx.logical_file);
-                    output.push(PpToken::new_at(
-                        PpTokenKind::StringLit(make_c_string_literal(base)),
-                        tok.leading_space,
-                        tok.starts_line,
-                        tok.line,
-                        tok.col,
-                    ));
-                    continue;
-                }
-                _ => {}
-            }
-
-            // 5. C11 §6.10.3.4p2 blue paint: a painted identifier is never replaced again.
-            if tok.is_painted(ident) {
-                output.push(tok);
-                continue;
-            }
-
-            let Some(def) = self.macros.get(ident).cloned() else {
-                output.push(tok);
+            let Some(def) = self.macros.get(ident) else {
+                emit(tok.into_owned());
                 continue;
             };
-
-            // The macro's own replacement list is being rescanned: paint this occurrence.
+            // C11 §6.10.3.4p2 blue paint: a painted identifier is never replaced again.
+            if tok.is_painted(ident) {
+                emit(tok.into_owned());
+                continue;
+            }
             if self.active_macros.contains(ident) {
+                let mut tok = tok.into_owned();
                 tok.hide_set = tok.hide_set.with_inserted(&def.name_arc);
-                output.push(tok);
+                emit(tok);
                 continue;
             }
 
+            let eff_line = Self::effective_line(tok.line, ctx.line_delta);
+            let def = def.clone();
             match &def.kind {
                 MacroKind::ObjectLike => {
                     let substituted = self.substitute_body(
@@ -2499,8 +2463,8 @@ impl MacroExpander {
                 } => {
                     // Function-like macro only triggers if the next token (across any
                     // whitespace/newlines, and past the end of enclosing expansions) is `(`.
-                    if !self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")) {
-                        output.push(tok);
+                    if !self.next_is_lparen(&mut queue) {
+                        emit(tok.into_owned());
                         continue;
                     }
 
@@ -2556,25 +2520,18 @@ impl MacroExpander {
             }
         }
 
-        // Whatever follows a `#pragma` line starts a new line, even when the pragma came from a
-        // `_Pragma` inside a macro argument and the follower only arrived after substitution.
-        for i in 1..output.len() {
-            if output[i - 1].pragma_line && !output[i].pragma_line {
-                output[i].starts_line = true;
-            }
-        }
-
-        Ok(output)
+        Ok(())
     }
 
     /// Collect the balanced operand tokens of `OP ( ... )` (the `(` is at the queue front),
     /// excluding the outer parentheses. Returns `None` when the closing `)` is missing.
-    fn collect_paren_operand(&mut self, queue: &mut VecDeque<WorkItem>) -> Option<Vec<PpToken>> {
+    fn collect_paren_operand(&mut self, queue: &mut TokenQueue<'_>) -> Option<Vec<PpToken>> {
         let lp = self.pop_token(queue)?;
         debug_assert!(lp.is_punct("("));
         let mut depth = 1usize;
         let mut inner = Vec::new();
-        while let Some(mut t) = self.pop_token(queue) {
+        while let Some(t) = self.pop_token(queue) {
+            let mut t = t.into_owned();
             if !t.pragma_line {
                 if t.is_punct("(") {
                     depth += 1;
@@ -2598,11 +2555,11 @@ impl MacroExpander {
     /// directive on a logical line of its own.
     fn execute_pragma_operator(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         pragma_tok: &PpToken,
         ctx: &mut ExpandContext<'_>,
         eff_line: u32,
-        output: &mut Vec<PpToken>,
+        emit: &mut impl FnMut(PpToken),
     ) -> Result<(), PreprocError> {
         let pragma_err = |file: &str, message: String| PreprocError::MacroInvocationError {
             file: file.to_string(),
@@ -2657,7 +2614,7 @@ impl MacroExpander {
                 pragma_tok.col,
             );
             hash_tok.pragma_line = true;
-            output.push(hash_tok);
+            emit(hash_tok);
             let mut kw_tok = PpToken::new_at(
                 PpTokenKind::Ident("pragma".to_string()),
                 false,
@@ -2666,7 +2623,7 @@ impl MacroExpander {
                 pragma_tok.col,
             );
             kw_tok.pragma_line = true;
-            output.push(kw_tok);
+            emit(kw_tok);
             for (idx, mut pt) in pragma_toks.into_iter().enumerate() {
                 if idx == 0 {
                     pt.leading_space = true;
@@ -2675,18 +2632,16 @@ impl MacroExpander {
                 pt.line = pragma_tok.line;
                 pt.col = pragma_tok.col;
                 pt.pragma_line = true;
-                output.push(pt);
+                emit(pt);
             }
-            if let Some(next_q) = self.peek_token(queue) {
-                next_q.starts_line = true;
-            }
+            queue.carry_newline = true;
         }
         Ok(())
     }
 
     fn consume_defined_operand(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         file: &str,
         line: u32,
     ) -> Result<bool, PreprocError> {
@@ -2746,7 +2701,7 @@ impl MacroExpander {
 
     fn consume_has_include_operand(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         is_next: bool,
         ctx: &mut ExpandContext<'_>,
         line: u32,
@@ -2756,7 +2711,7 @@ impl MacroExpander {
         } else {
             "__has_include"
         };
-        if !self.peek_token(queue).is_some_and(|t| t.is_punct("(")) {
+        if !self.next_is_lparen(queue) {
             return Err(PreprocError::InvalidDirective {
                 file: ctx.logical_file.to_string(),
                 line,
@@ -2798,11 +2753,11 @@ impl MacroExpander {
 
     fn consume_has_builtin_operand(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         ctx: &mut ExpandContext<'_>,
         line: u32,
     ) -> Result<bool, PreprocError> {
-        if !self.peek_token(queue).is_some_and(|t| t.is_punct("(")) {
+        if !self.next_is_lparen(queue) {
             return Err(PreprocError::InvalidDirective {
                 file: ctx.logical_file.to_string(),
                 line,
@@ -2847,7 +2802,7 @@ impl MacroExpander {
     /// `scope::name`.
     fn consume_has_attribute_operand(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         op_name: &str,
         probe: AttributeProbe,
         ctx: &mut ExpandContext<'_>,
@@ -2858,7 +2813,7 @@ impl MacroExpander {
             line,
             message,
         };
-        if !self.peek_token(queue).is_some_and(|t| t.is_punct("(")) {
+        if !self.next_is_lparen(queue) {
             return Err(invalid(
                 ctx.logical_file,
                 format!("expected `(` after `{op_name}`"),
@@ -2903,7 +2858,7 @@ impl MacroExpander {
     /// macro that is still disabled at the point it is read is painted, as in GCC `collect_args`.
     fn collect_macro_args(
         &mut self,
-        queue: &mut VecDeque<WorkItem>,
+        queue: &mut TokenQueue<'_>,
         macro_name: &str,
         num_fixed: usize,
         is_variadic: bool,
@@ -2918,7 +2873,8 @@ impl MacroExpander {
         let mut depth = 1usize;
         let mut closed = false;
 
-        while let Some(mut t) = self.pop_token(queue) {
+        while let Some(t) = self.pop_token(queue) {
+            let mut t = t.into_owned();
             // Normalize newlines inside macro arguments into horizontal spaces (an emitted
             // `#pragma` line keeps its own line).
             if t.starts_line && !t.pragma_line {

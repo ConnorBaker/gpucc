@@ -843,3 +843,299 @@ fn rayon_batch_preprocessing_parity_determinism_and_shared_header_cache_hits() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn cached_cxx17_template_header_token_equivalence_and_throughput() {
+    use std::fmt::Write;
+    use std::time::{Duration, Instant};
+
+    const HEADER: &str = "/sys/traits.hpp";
+    const LINES: usize = 5_000;
+    const TUS: usize = 32;
+
+    let mut header = String::new();
+    for i in 0..LINES {
+        writeln!(
+            header,
+            "template<class T> inline constexpr bool matches_{i} = sizeof(T) == (BASE + {i});"
+        )
+        .unwrap();
+    }
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::Cxx17)
+            .with_nostdinc(true)
+            .with_source_date_epoch(1_700_000_000)
+            .add_isystem("/sys"),
+    );
+    let cache = pp.cache();
+    cache.insert_virtual_file(HEADER, header.as_bytes());
+    let blob = cache.read_blob(Path::new(HEADER)).unwrap();
+    cache.get_or_parse_unit(&blob, HEADER).unwrap();
+    let before = cache.stats();
+
+    // Independent oracle: lex the header without the expander. Substituting a single
+    // pp-number for BASE preserves its location, whitespace and all other tokens.
+    let mut expected = gpucc_preproc::lex_tokens_from_str(&header, HEADER).unwrap();
+    let mut slots = Vec::new();
+    for (i, tok) in expected.iter_mut().enumerate() {
+        tok.file_id = FileId(2);
+        tok.is_system_header = true;
+        if tok.as_ident() == Some("BASE") {
+            slots.push(i);
+        }
+    }
+    assert_eq!(slots.len(), LINES);
+    assert!(expected.len() >= 100_000);
+
+    // Time just token production, one TU at a time to bound memory and avoid
+    // conflating expansion speed with the number of available Rayon workers.
+    let mut elapsed = Duration::ZERO;
+    let mut count = 0;
+    for tu in 0..TUS {
+        let base = (1024 + tu).to_string();
+        let src = format!("#define BASE {base}\n#include <traits.hpp>\n");
+        let path = PathBuf::from(format!("/src/tu_{tu}.cpp"));
+        let start = Instant::now();
+        let stream = pp.preprocess_tokens_str(&src, &path).unwrap();
+        elapsed += start.elapsed();
+        count += stream.len();
+
+        assert!(stream.warnings.is_empty());
+        assert_eq!(stream.file_entry(FileId(2)).logical_name, HEADER);
+        assert_eq!(stream.len(), expected.len());
+        for &slot in &slots {
+            expected[slot].kind = PpTokenKind::PpNumber(base.clone());
+        }
+        for (i, (got, want)) in stream.tokens.iter().zip(&expected).enumerate() {
+            assert_eq!(got, want, "TU {tu}, token {i}");
+        }
+    }
+    // Each root has unique content; only the header can hit the cache.
+    assert_eq!(
+        cache.stats().unit_cache_hits - before.unit_cache_hits,
+        TUS as u64
+    );
+    assert!(count > 200_000);
+    eprintln!(
+        "cached C++17 header: {count} tokens across {TUS} TUs in {elapsed:?} ({:.0} tokens/sec)",
+        count as f64 / elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+fn rescan_across_replacements_input_and_conditional_blocks() {
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::Cxx17).with_nostdinc(true),
+    );
+    pp.cache()
+        .insert_virtual_file("/included.hpp", b"between\n");
+    let src = concat!(
+        "#define ID(x) x\n",
+        "#define ALIAS ID\n",
+        "#define DROP()\n",
+        "#define PREFIX DROP()inner\n",
+        "before\n",
+        "#line 400 \"mapped.hpp\"\n",
+        "DROP()name DROP()next ALIAS(1)\n",
+        "ID(\n",
+        "#if 0\n",
+        "ignored\n",
+        "#else\n",
+        "ALIAS(2)\n",
+        "#endif\n",
+        ") PREFIX\n",
+        "_Pragma(\"unroll\")DROP()tail\n",
+        // A pending function-like name without `(` must flush before an include
+        // and at EOF, even if a conditional skips every intervening code block.
+        "ID\n#if 0\n(never)\n#endif\n",
+        "#include \"included.hpp\"\n",
+        "ID\n#if 0\n(never)\n#endif\n",
+    );
+    let stream = pp
+        .preprocess_tokens_str(src, Path::new("/main.cpp"))
+        .unwrap();
+    let toks = stream.as_slice();
+    assert_eq!(
+        toks.iter().map(PpToken::spelling).collect::<Vec<_>>(),
+        [
+            "before", "name", "next", "1", "2", "inner", "#", "pragma", "unroll", "tail", "ID",
+            "between", "ID"
+        ]
+    );
+    assert_eq!(toks[0].file_id, FileId(1));
+    assert!(toks[1..11].iter().all(|tok| tok.file_id == FileId(2)));
+    assert_eq!(toks[11].file_id, FileId(3));
+    assert_eq!(toks[12].file_id, FileId(2));
+    assert_eq!((toks[1].line, toks[1].col), (400, 7));
+    assert!(toks[1].starts_line);
+    assert!(toks[2].leading_space && !toks[2].starts_line);
+    assert_eq!((toks[3].line, toks[3].col), (400, 23));
+    assert_eq!((toks[4].line, toks[4].col), (401, 1));
+    assert!(toks[5].leading_space && !toks[5].starts_line);
+    assert!(toks[6..9].iter().all(|tok| tok.pragma_line));
+    assert!(toks[9].starts_line && !toks[9].pragma_line);
+}
+
+// Expected output checked against GCC 16.2 -E -P in all three modes. Keep the
+// same checks in the pure sandbox without requiring a host preprocessor.
+fn assert_iso_expansion(src: &str, expected: &str) {
+    for lang in [LangMode::C11, LangMode::C23, LangMode::Cxx20] {
+        let pp = Preprocessor::with_new_cache(
+            PreprocConfig::new(PreprocTarget::X86_64Linux, lang)
+                .with_nostdinc(true)
+                .with_gnu_extensions(false),
+        );
+        let stream = pp.preprocess_tokens_str(src, Path::new("/test.c")).unwrap();
+        assert_eq!(stream.render_text(), expected, "{lang:?}");
+    }
+}
+
+#[test]
+fn rescan_retires_enclosing_macros_before_and_during_argument_collection() {
+    let src = concat!(
+        "#define ADD(a, b) ((a) + (b))\n",
+        "#define FN_NAME ADD\n",
+        "FN_NAME (10, 20)\n",
+        "#undef FN_NAME\n",
+        "#define ID(x, y) x + y\n",
+        "#define FN_NAME ID\n",
+        "FN_NAME(FN_NAME, 1)\n",
+        "#define ALIAS FN_NAME\n",
+        "ALIAS(ALIAS(2, 3), 4)\n",
+        "FN_NAME;\n", // Failed lookahead must not consume the semicolon.
+        // The opening parenthesis and first argument are in START's replacement.
+        // APPLY is disabled there but must be re-enabled for the second argument.
+        "#define APPLY(f) f()\n",
+        "#define START() ID(APPLY(left),\n",
+        "#define left() wrong\n",
+        "#define right() ok\n",
+        "APPLY(START) APPLY(right))\n",
+    );
+    assert_iso_expansion(
+        src,
+        "((10) + (20))\nID + 1\n2 + 3 + 4\nID;\nAPPLY(left) + ok\n",
+    );
+}
+
+#[test]
+fn defined_consumes_unexpanded_operands_only_in_conditional_expressions() {
+    let src = concat!(
+        "#define FOO __COUNTER__\n",
+        "#if defined FOO && defined(FOO) && defined __LINE__ && defined(__COUNTER__)\n",
+        "defined FOO defined(FOO)\n", // Ordinary identifiers here; first two counter uses.
+        "#endif\n",
+        "#if defined MISSING || defined(MISSING)\n",
+        "#error undefined name\n",
+        "#elif defined(FOO)\n",
+        "FOO\n",
+        "#endif\n",
+    );
+    assert_iso_expansion(src, "defined 0 defined(1)\n2\n");
+}
+
+#[test]
+fn streamed_macro_tokens_use_the_remapped_call_site_across_include_frames() {
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::Cxx20)
+            .with_nostdinc(true)
+            .add_include_dir("/user")
+            .add_isystem("/sys"),
+    );
+    let src = concat!(
+        "#define USER(x) from_user x __FILE__\n",
+        "#line 100 \"root.inc\"\n",
+        "#include <lib.h>\n",
+        "  SYS(__LINE__)\n",
+    );
+    pp.cache().insert_virtual_file(
+        "/sys/lib.h",
+        concat!(
+            "#define SYS(x) from_sys x __FILE__\n",
+            "#line 200 \"same.inc\"\n",
+            " USER(__LINE__)\n",
+            "#include <nested.h>\n",
+            "    USER(__LINE__)\n",
+        )
+        .as_bytes(),
+    );
+    // Same logical name, but a user header with a negative line delta.
+    pp.cache().insert_virtual_file(
+        "/user/nested.h",
+        b"#line 1 \"same.inc\"\n   SYS(__LINE__)\n",
+    );
+    let stream = pp
+        .preprocess_tokens_str(src, Path::new("/main.cpp"))
+        .unwrap();
+    assert_eq!(
+        stream.render_text(),
+        concat!(
+            "from_user 200 \"same.inc\"\n",
+            "from_sys 1 \"same.inc\"\n",
+            "from_user 202 \"same.inc\"\n",
+            "from_sys 101 \"root.inc\"\n",
+        )
+    );
+    // Check the replacement token, pre-expanded argument and dynamic builtin alike.
+    let origins = [
+        (4, 200, 2, true, "/sys/lib.h"),
+        (6, 1, 4, false, "/user/nested.h"),
+        (4, 202, 5, true, "/sys/lib.h"),
+        (2, 101, 3, false, "/main.cpp"),
+    ];
+    assert_eq!(stream.len(), 3 * origins.len());
+    for (tokens, (id, line, col, is_system_header, path)) in
+        stream.tokens.chunks_exact(3).zip(origins)
+    {
+        let file_id = FileId(id);
+        let entry = stream.file_entry(file_id);
+        assert_eq!(entry.physical_path.as_deref(), Some(Path::new(path)));
+        assert_eq!(entry.is_system_header, is_system_header);
+        for (i, tok) in tokens.iter().enumerate() {
+            assert_eq!(
+                tok.location(),
+                TokenLocation {
+                    file_id,
+                    line,
+                    col,
+                    is_system_header,
+                }
+            );
+            assert!(tok.leading_space);
+            assert_eq!(tok.starts_line, i == 0);
+        }
+    }
+}
+
+#[test]
+fn mid_line_pragma_starts_exactly_one_new_line_in_the_remaining_input() {
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::C23).with_nostdinc(true),
+    );
+    let src = concat!(
+        "#define unroll 99\n",
+        "#define OP _Pragma\n",
+        "#define P() _Pragma(\"unroll 4\")\n",
+        "#line 50 \"mid.c\"\n",
+        "x _Pragma(\"unroll 4\")y z\n",
+        "x OP(\"unroll 4\")y z\n",
+        "x P()y z\n",
+    );
+    let stream = pp
+        .preprocess_tokens_str(src, Path::new("/pragma.c"))
+        .unwrap();
+    assert_eq!(stream.render_text(), "x\n#pragma unroll 4\ny z\n".repeat(3));
+    assert_eq!(stream.len(), 21);
+    for (tokens, (line, y_col)) in stream
+        .tokens
+        .chunks_exact(7)
+        .zip([(50, 22), (51, 17), (52, 6)])
+    {
+        let cols = [1, 3, 3, 3, 3, y_col, y_col + 2];
+        for (i, tok) in tokens.iter().enumerate() {
+            assert_eq!((tok.file_id, tok.line, tok.col), (FileId(2), line, cols[i]));
+            assert_eq!(tok.pragma_line, (1..5).contains(&i), "{tok:?}");
+            assert_eq!(tok.starts_line, matches!(i, 0 | 1 | 5), "{tok:?}");
+        }
+        assert!(!tokens[5].leading_space && tokens[6].leading_space);
+    }
+}

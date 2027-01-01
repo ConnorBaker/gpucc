@@ -1265,7 +1265,6 @@ struct ActiveUnitFrame {
     search_idx: Option<usize>,
     depth: usize,
     line_delta: i64,
-    pending_code: Vec<PpToken>,
     active_cond_depth: usize,
     idx: usize,
 }
@@ -1433,7 +1432,6 @@ impl Preprocessor {
             search_idx: None,
             depth: 0,
             line_delta: 0,
-            pending_code: Vec::new(),
             active_cond_depth: 0,
             idx: 0,
         }];
@@ -1711,34 +1709,21 @@ impl TuSession {
             search_idx: resolved.search_idx,
             depth: next_depth,
             line_delta: 0,
-            pending_code: Vec::new(),
             active_cond_depth: 0,
             idx: 0,
         });
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn flush_pending_code(
+    fn expand_code(
         &mut self,
-        pending: &mut Vec<PpToken>,
-        file_id: FileId,
-        logical_file: &str,
-        line_delta: i64,
-        unit_digest: ContentDigest128,
-        physical_path: &Path,
-        current_is_system: bool,
-        current_search_idx: Option<usize>,
+        frame: &ActiveUnitFrame,
+        raw_code: &[PpToken],
     ) -> Result<(), PreprocError> {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let current_dir = physical_path.parent();
-        let raw_code = std::mem::take(pending);
         let mut saw_pragma_once = false;
         let search_dirs = &self.search_dirs;
         let cache = &self.cache;
-
+        let current_dir = frame.physical_path.parent();
         let mut on_once = || {
             saw_pragma_once = true;
         };
@@ -1749,34 +1734,34 @@ impl TuSession {
                 spec,
                 is_next,
                 current_dir,
-                current_is_system,
-                current_search_idx,
+                frame.is_system,
+                frame.search_idx,
             )
         };
         let mut exp_ctx = ExpandContext {
-            logical_file,
-            line_delta,
+            logical_file: &frame.logical_file,
+            line_delta: frame.line_delta,
             in_if_expr: false,
             on_pragma_once: &mut on_once,
             has_include: &mut probe_inc,
         };
 
-        let mut expanded = self.expander.expand_tokens(&raw_code, &mut exp_ctx)?;
+        // Reserve in the TU buffer itself. Only the final emission applies #line and
+        // provenance; nested argument expansions still operate on physical locations.
+        self.output_tokens.reserve(raw_code.len());
+        let mut force_newline = !self.output_tokens.is_empty();
+        self.expander
+            .expand_tokens_into(raw_code, &mut exp_ctx, |mut tok| {
+                tok.file_id = frame.file_id;
+                tok.line = ((tok.line as i64) + frame.line_delta).max(1) as u32;
+                tok.is_system_header = frame.is_system;
+                tok.starts_line |= std::mem::take(&mut force_newline);
+                self.output_tokens.push(tok);
+            })?;
         if saw_pragma_once {
-            let once_key = self.pragma_once_key(physical_path, unit_digest);
+            let once_key = self.pragma_once_key(&frame.physical_path, frame.unit.digest);
             self.pragma_once_files.insert(once_key);
         }
-        for tok in &mut expanded {
-            tok.file_id = file_id;
-            tok.line = ((tok.line as i64) + line_delta).max(1) as u32;
-            tok.is_system_header = current_is_system;
-        }
-        if let Some(first) = expanded.first_mut()
-            && !self.output_tokens.is_empty()
-        {
-            first.starts_line = true;
-        }
-        self.output_tokens.append(&mut expanded);
         Ok(())
     }
 
@@ -1840,21 +1825,18 @@ impl TuSession {
         &mut self,
         frame_stack: &mut Vec<ActiveUnitFrame>,
     ) -> Result<(), PreprocError> {
+        // Only a function-like invocation split by conditional directives needs
+        // buffering. Non-conditional directives (including #include) always flush it,
+        // so a single, initially unallocated scratch buffer suffices for the stack.
+        let mut pending = Vec::new();
         while let Some(top) = frame_stack.last_mut() {
             if top.idx >= top.unit.items.len() {
-                let finished = frame_stack.pop().unwrap();
-                let mut pending = finished.pending_code;
-                self.flush_pending_code(
-                    &mut pending,
-                    finished.file_id,
-                    &finished.logical_file,
-                    finished.line_delta,
-                    finished.unit.digest,
-                    &finished.physical_path,
-                    finished.is_system,
-                    finished.search_idx,
-                )?;
-                debug_assert_eq!(finished.active_cond_depth, 0);
+                if !pending.is_empty() {
+                    self.expand_code(top, &pending)?;
+                    pending.clear();
+                }
+                debug_assert_eq!(top.active_cond_depth, 0);
+                frame_stack.pop();
                 continue;
             }
 
@@ -1862,14 +1844,30 @@ impl TuSession {
             let unit = Arc::clone(&top.unit);
             match &unit.items[idx] {
                 LogicalItem::CodeTokens(toks) => {
-                    for (t_idx, mut t) in toks.iter().cloned().enumerate() {
-                        if t_idx == 0 && !top.pending_code.is_empty() {
-                            t.starts_line = true;
-                            t.leading_space = true;
-                        }
-                        top.pending_code.push(t);
-                    }
                     top.idx += 1;
+                    // slice_logical_items coalesces all code up to the next directive.
+                    // Expand complete blocks directly from the shared cache.
+                    let before_cond = matches!(
+                        unit.items.get(top.idx),
+                        Some(LogicalItem::Directive { kind, .. }) if kind.as_cond_kind().is_some()
+                    );
+                    let code = if pending.is_empty() {
+                        toks.as_slice()
+                    } else {
+                        let start = pending.len();
+                        pending.extend_from_slice(toks);
+                        pending[start].starts_line = true;
+                        pending[start].leading_space = true;
+                        &pending
+                    };
+                    if before_cond && has_incomplete_fn_macro_call(code, &self.expander.macros) {
+                        if pending.is_empty() {
+                            pending.extend_from_slice(toks);
+                        }
+                    } else {
+                        self.expand_code(top, code)?;
+                        pending.clear();
+                    }
                 }
                 LogicalItem::Directive {
                     line: dir_phys_line,
@@ -1880,33 +1878,13 @@ impl TuSession {
                     let dir_phys_line = *dir_phys_line;
                     let dir_end_line = *dir_end_line;
                     let eff_line = ((dir_phys_line as i64) + top.line_delta).max(1) as u32;
-                    let is_cond = kind.as_cond_kind().is_some();
-
-                    let should_flush = !is_cond
-                        || !has_incomplete_fn_macro_call(&top.pending_code, &self.expander.macros);
-
-                    if should_flush && !top.pending_code.is_empty() {
-                        let mut pending = std::mem::take(&mut top.pending_code);
-                        let file_id = top.file_id;
-                        let logical_file = top.logical_file.clone();
-                        let line_delta = top.line_delta;
-                        let digest = unit.digest;
-                        let physical_path = top.physical_path.clone();
-                        let is_sys = top.is_system;
-                        let s_idx = top.search_idx;
-                        self.flush_pending_code(
-                            &mut pending,
-                            file_id,
-                            &logical_file,
-                            line_delta,
-                            digest,
-                            &physical_path,
-                            is_sys,
-                            s_idx,
-                        )?;
+                    // A conditional may skip straight to another directive, without
+                    // visiting a code block to complete the buffered invocation.
+                    if !pending.is_empty() && kind.as_cond_kind().is_none() {
+                        self.expand_code(top, &pending)?;
+                        pending.clear();
                     }
 
-                    let top = frame_stack.last_mut().unwrap();
                     if let Some(err_msg) = deferred_err {
                         let file_err = top.logical_file.clone();
                         return Err(if matches!(kind, DirectiveKind::Define(_)) {
