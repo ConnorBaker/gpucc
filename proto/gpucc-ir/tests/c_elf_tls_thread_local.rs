@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use gpucc_ir::algebra::SequentialBackend;
+use gpucc_ir::host_inline_asm::prune_unreferenced_host_externs;
 use gpucc_ir::mir::MirInst;
 use gpucc_ir::{
     EmitOptions, TargetArch, compile_pipeline_for_target, emit_target_artifact_with_options,
@@ -142,6 +143,111 @@ fn storage_duration_and_elf_layout() {
             }
             // The anonymous object for a string initializer is *not* TLS.
             assert!(elf.has_section(".rodata"));
+        }
+    }
+}
+
+#[test]
+fn tls_nobits_layout_and_pointer_relocations() {
+    let src = r#"
+        int global_x;
+        __thread char zero;
+        _Alignas(32) __thread int buf[16384];
+        __thread char tag = 1;
+        static __thread int *p = &global_x;
+    "#;
+    for arch in TARGETS {
+        for split in [false, true] {
+            let bytes = object(src, arch, true, split);
+            let elf = common::parse_elf64(&bytes);
+            let file = ElfFile64::<object::LittleEndian>::parse(bytes.as_slice()).unwrap();
+            let buf = elf.defined_symbol("buf").unwrap();
+            let p = elf.defined_symbol("p").unwrap();
+            let bss = &elf.sections[buf.shndx as usize];
+            let data = &elf.sections[p.shndx as usize];
+            assert_eq!(buf.value, if split { 0 } else { 32 });
+            assert_eq!(p.value, if split { 0 } else { 8 });
+            assert_eq!(p.bind, STB_LOCAL);
+            for (section, name, kind, size, align) in [
+                (
+                    bss,
+                    if split { ".tbss.buf" } else { ".tbss" },
+                    SHT_NOBITS,
+                    buf.value + 65536,
+                    32,
+                ),
+                (
+                    data,
+                    if split { ".tdata.p" } else { ".tdata" },
+                    SHT_PROGBITS,
+                    p.value + 8,
+                    8,
+                ),
+            ] {
+                assert_eq!(section.name, name);
+                assert_eq!(section.sh_type, kind);
+                assert_eq!(section.flags, u64::from(SHF_TLS | SHF_ALLOC | SHF_WRITE));
+                let sec = file.section_by_name(name).unwrap();
+                assert_eq!((sec.size(), sec.align()), (size, align));
+                assert_eq!(
+                    sec.data().unwrap().len() as u64,
+                    if kind == SHT_NOBITS { 0 } else { size }
+                );
+            }
+            // NOBITS does not consume any file bytes, not even for the alignment
+            // gap between `zero` and `buf`. The next PROGBITS starts right here.
+            let tag = elf.defined_symbol("tag").unwrap();
+            assert_eq!(bss.offset, elf.sections[tag.shndx as usize].offset);
+            let rela = format!(".rela{}", data.name);
+            assert_eq!(elf.section(&rela).unwrap().info, u32::from(p.shndx));
+            let abs = if arch == TargetArch::AArch64 {
+                R_AARCH64_ABS64
+            } else {
+                R_X86_64_64
+            };
+            assert!(elf.relocs.iter().any(|r| r.section == rela
+                && r.offset == p.value
+                && r.symbol == "global_x"
+                && r.r_type == abs
+                && r.addend == 0));
+        }
+    }
+}
+
+#[test]
+fn prune_unused_extern_tls_like_ordinary_externs() {
+    let src = r#"
+        extern __thread int unused_tls;
+        extern __thread int used_tls;
+        extern int unused;
+        extern int used;
+        int f(void) { return used_tls + used; }
+        int layout(void) { return sizeof(unused_tls) + _Alignof(unused_tls); }
+    "#;
+    for arch in TARGETS {
+        let mut p =
+            compile_pipeline_for_target(&[("tls.c", src)], arch, &SequentialBackend).unwrap();
+        assert_eq!(p.split.host.globals.len(), 4);
+        prune_unreferenced_host_externs(&mut p.split.host);
+        for pic in [false, true] {
+            let bytes = emit_target_artifact_with_options(
+                &p,
+                arch,
+                &EmitOptions {
+                    pic,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let elf = common::parse_elf64(&bytes);
+            assert!(!elf.has_symbol("unused"));
+            assert!(!elf.has_symbol("unused_tls"));
+            for (name, kind) in [("used", STT_NOTYPE), ("used_tls", STT_TLS)] {
+                let sym = elf.symbol(name).unwrap();
+                assert_eq!((sym.sym_type, sym.shndx), (kind, SHN_UNDEF));
+                assert!(elf.has_reloc_against(name));
+            }
+            assert!(!elf.has_section(".rela.text.layout"));
         }
     }
 }

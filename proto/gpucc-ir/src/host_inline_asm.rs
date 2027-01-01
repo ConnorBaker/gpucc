@@ -17,7 +17,7 @@ use crate::algebra::SequentialBackend;
 use crate::cuda_abi::PTX_INLINE_ASM_PREFIX;
 use crate::dyck::analyze_delimiters;
 use crate::elf_obj::{EM_AARCH64, EM_X86_64, Elf64ObjectBuilder};
-use crate::hir::{GlobalSectionKind, HirInlineAsm, HirModule};
+use crate::hir::{HirInlineAsm, HirModule};
 use crate::lexer::{TokKind, TokTable, lex_source};
 use crate::mir::{MirFunc, MirInlineAsm, MirModule, MirOp, MirType};
 
@@ -1065,7 +1065,7 @@ fn synthesize_inline_asm_stub(
     Ok(out)
 }
 
-/// Prune unreferenced `MirModule::externs` and `GlobalSectionKind::Extern` entries before ELF64
+/// Prune unreferenced function and object externs (including TLS) before ELF64
 /// object emission so unused header prototypes do not emit phantom `SHN_UNDEF` symbols.
 pub fn prune_unreferenced_host_externs(host_mir: &mut MirModule) {
     let mut referenced: FxHashSet<String> = FxHashSet::default();
@@ -1082,7 +1082,7 @@ pub fn prune_unreferenced_host_externs(host_mir: &mut MirModule) {
     host_mir.externs.retain(|e| referenced.contains(&e.name));
     host_mir
         .globals
-        .retain(|g| g.section != GlobalSectionKind::Extern || referenced.contains(&g.name));
+        .retain(|g| !g.section.is_extern() || referenced.contains(&g.name));
 }
 
 /// Synthesize a structured [`gpucc_as::Module`] providing `STB_WEAK` passive fatbin-registration
