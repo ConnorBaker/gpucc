@@ -557,7 +557,8 @@ impl CxxParser {
             && (matches!(
                 cur.peek_text(),
                 "true" | "false" | "nullptr" | "this" | "sizeof" | "alignof" | "__alignof__"
-            ) || TypeTraitKind::from_builtin_name(cur.peek_text()).is_some())
+            ) || (cur.is_builtin_call_head()
+                && TypeTraitKind::from_builtin_name(cur.peek_text()).is_some()))
         {
             *cur = saved;
             return Ok(None);
@@ -799,6 +800,7 @@ impl CxxParser {
                                 is_const_method: false,
                                 ref_qual: crate::itanium_mangle::FnRefQual::None,
                                 is_c_variadic: false,
+                                is_explicit: false,
                                 is_virtual: false,
                                 is_pure_virtual: false,
                                 is_override: false,
@@ -1367,8 +1369,7 @@ impl CxxParser {
         }
 
         // Compiler type-trait builtins (`__is_same`, `__is_trivial`, `__is_constructible`, ...)
-        if cur.peek_kind() == Some(TokKind::Ident)
-            && !cur.split_shr
+        if cur.is_builtin_call_head()
             && let Some(trait_kind) = TypeTraitKind::from_builtin_name(cur.peek_text())
         {
             cur.advance();
@@ -1516,6 +1517,22 @@ impl CxxParser {
                 });
             }
             return Err(format!("unexpected builtin type `{bty:?}` in expression"));
+        }
+
+        // `typename T::type{...}` / `typename T::type(...)`: functional cast to a dependent type.
+        if cur.eat_kind(TokKind::KwTypename) {
+            let tqn = self.parse_qual_name_in_type(cur, known_tps)?;
+            let (open, is_brace) = match cur.peek_kind() {
+                Some(TokKind::LBrace) => (TokKind::LBrace, true),
+                Some(TokKind::LParen) => (TokKind::LParen, false),
+                _ => return Err("expected `(` or `{` after `typename T::type` in expression".to_string()),
+            };
+            let args = self.parse_call_args_delimited(cur, open, known_tps)?;
+            return Ok(CxxExpr::Construct {
+                ty: CxxTypeExpr::Named(tqn),
+                args,
+                is_brace,
+            });
         }
 
         // Qualified/unqualified identifier, pack indexing `Pack...[idx]`, temporary construction `Type{...}`, or variable/fn reference!

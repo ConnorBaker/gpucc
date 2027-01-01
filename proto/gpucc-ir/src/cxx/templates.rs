@@ -518,6 +518,29 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 .insert(en_ast.name.clone(), eid);
         }
 
+        // 1b. Register inline methods (plus any out-of-line methods belonging to this class) BEFORE
+        //     member aliases, so `typedef decltype(__test<_From, _To>(0)) type;` can see them!
+        let mut method_ids = Vec::new();
+        for mut m_ast in cls_ast.methods {
+            if matches!(m_ast.special, FuncSpecialKind::Destructor) && base_has_virt_dtor {
+                m_ast.is_virtual = true;
+            }
+            if m_ast.body.is_none() && !m_ast.is_deleted && !m_ast.is_defaulted && !m_ast.is_pure_virtual {
+                if let Some(ool_body_and_inits) =
+                    self.find_out_of_line_method_def(&cls_ast.ns_path, &cls_ast.name, &m_ast)
+                {
+                    m_ast.body = ool_body_and_inits.0;
+                    if let Some(inits) = ool_body_and_inits.1 {
+                        m_ast.special = FuncSpecialKind::Constructor { inits };
+                    }
+                }
+            }
+            let mid = self.func_asts.len();
+            self.func_asts.push(m_ast);
+            method_ids.push(mid);
+        }
+        self.classes[cid.0 as usize].method_ast_ids = method_ids.clone();
+
         // 2. Resolve member `using` / `typedef` type aliases.
         for (alias_name, alias_expr) in &cls_ast.type_aliases {
             let resolved =
@@ -635,28 +658,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 });
             }
         }
-
-        // 6. Register inline methods (plus any out-of-line methods belonging to this class)!
-        let mut method_ids = Vec::new();
-        for mut m_ast in cls_ast.methods {
-            if matches!(m_ast.special, FuncSpecialKind::Destructor) && base_has_virt_dtor {
-                m_ast.is_virtual = true;
-            }
-            if m_ast.body.is_none() && !m_ast.is_deleted && !m_ast.is_defaulted && !m_ast.is_pure_virtual {
-                if let Some(ool_body_and_inits) =
-                    self.find_out_of_line_method_def(&cls_ast.ns_path, &cls_ast.name, &m_ast)
-                {
-                    m_ast.body = ool_body_and_inits.0;
-                    if let Some(inits) = ool_body_and_inits.1 {
-                        m_ast.special = FuncSpecialKind::Constructor { inits };
-                    }
-                }
-            }
-            let mid = self.func_asts.len();
-            self.func_asts.push(m_ast);
-            method_ids.push(mid);
-        }
-        self.classes[cid.0 as usize].method_ast_ids = method_ids.clone();
 
         // Register inline `friend` functions declared inside this class (associating them with `cid`
         // for template parameter substitution & ADL while keeping `enclosing_class = None`)!
@@ -786,6 +787,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 is_const_method: false,
                 ref_qual: crate::itanium_mangle::FnRefQual::None,
                 is_c_variadic: false,
+                is_explicit: false,
                 is_virtual: base_has_virt_dtor,
                 is_pure_virtual: false,
                 is_override: false,
@@ -2199,6 +2201,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let CxxType::Array(elem_a, act_len) = actual else {
                     return false;
                 };
+                // `T[]` only matches arrays of unknown bound, `T[N]` only bounded ones.
+                if opt_len_p.is_none() != (*act_len == 0) {
+                    return false;
+                }
                 if let Some(len_e) = opt_len_p {
                     if let CxxExpr::Name(qn) = len_e.as_ref()
                         && let Some(nm) = qn.as_single_ident()

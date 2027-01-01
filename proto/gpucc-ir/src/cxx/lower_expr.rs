@@ -335,7 +335,29 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     lval: None,
                 })
             }
-            CxxExpr::Name(qn) => self.lower_name_expr(qn, scope),
+            CxxExpr::Name(qn) => match self.lower_name_expr(qn, scope) {
+                Ok(v) => Ok(v),
+                Err(e) => {
+                    let Some((cty, cinit)) = self.lookup_global_class_const(qn) else {
+                        return Err(e);
+                    };
+                    match cinit {
+                        CxxExpr::InitList(items) => {
+                            let ty_e = self.compiler.cxx_type_to_expr(&cty);
+                            self.lower_expr_inner(
+                                &CxxExpr::Construct {
+                                    ty: ty_e,
+                                    args: items.into_iter().map(CxxCallArg::Single).collect(),
+                                    is_brace: true,
+                                },
+                                scope,
+                                out,
+                            )
+                        }
+                        other => self.lower_expr_inner(&other, scope, out),
+                    }
+                }
+            },
             CxxExpr::Cast { ty, expr: inner } => {
                 let target_ty = self.resolve_local_or_global_type(ty, scope)?;
                 let mut val = self.lower_expr(inner, scope, out)?;
@@ -790,6 +812,30 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         Err(format!("undefined C++ identifier `{rel}`"))
+    }
+
+    fn lookup_global_class_const(&self, qn: &CxxQualName) -> Option<(CxxType, CxxExpr)> {
+        if qn.segments.iter().any(|(_, ta)| ta.is_some()) {
+            return None;
+        }
+        let rel = qn
+            .segments
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join("::");
+        if qn.global_root {
+            return self.compiler.global_class_consts.get(&rel).cloned();
+        }
+        self.compiler
+            .search_namespaces(&self.ns_path)
+            .into_iter()
+            .find_map(|pfx| {
+                self.compiler
+                    .global_class_consts
+                    .get(&join_ns_name(&pfx, &rel))
+                    .cloned()
+            })
     }
 
     pub(super) fn const_val_to_lowered(&mut self, cv: &ConstVal) -> LoweredVal {

@@ -1668,6 +1668,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_const_method: !is_mutable,
             ref_qual: crate::itanium_mangle::FnRefQual::None,
             is_c_variadic: false,
+            is_explicit: false,
             is_virtual: false,
             is_pure_virtual: false,
             is_override: false,

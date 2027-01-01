@@ -687,6 +687,8 @@ pub(super) struct CxxFuncAst {
     pub(super) is_const_method: bool,
     pub(super) ref_qual: FnRefQual,
     pub(super) is_c_variadic: bool,
+    /// `explicit` constructor / conversion function (never used for implicit conversions).
+    pub(super) is_explicit: bool,
     pub(super) is_virtual: bool,
     pub(super) is_pure_virtual: bool,
     pub(super) is_override: bool,

@@ -2568,6 +2568,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 {
                     return Some(c);
                 }
+                if allow_udc
+                    && let CxxType::Class(tcid) = target_base
+                    && let Some(c) = self.try_converting_ctor_cost(*tcid, from_ty, from_is_lval)
+                {
+                    return Some(c);
+                }
                 return None;
             }
         }
@@ -2600,6 +2606,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if allow_udc
                 && let CxxType::Class(fcid) = &from_d
                 && let Some(c) = self.try_conversion_op_cost(*fcid, !from_is_const, to_ty)
+            {
+                return Some(c);
+            }
+            if allow_udc
+                && let CxxType::Class(tcid) = target_base
+                && let Some(c) = self.try_converting_ctor_cost(*tcid, from_ty, from_is_lval)
             {
                 return Some(c);
             }
@@ -2716,7 +2728,52 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Some(c);
         }
 
+        if allow_udc
+            && let CxxType::Class(tcid) = &to_d
+            && let Some(c) = self.try_converting_ctor_cost(*tcid, from_ty, from_is_lval)
+        {
+            return Some(c);
+        }
+
         None
+    }
+
+    /// Implicit conversion `From -> To` through a non-`explicit`, non-template converting
+    /// constructor of `To` (`[class.conv.ctor]`); its argument may only use a standard conversion.
+    fn try_converting_ctor_cost(
+        &self,
+        tcid: ClassId,
+        from_ty: &CxxType,
+        from_is_lval: bool,
+    ) -> Option<u32> {
+        let cls = &self.classes[tcid.0 as usize];
+        let mut best: Option<u32> = None;
+        for &mid in &cls.method_ast_ids {
+            let m = &self.func_asts[mid];
+            if m.is_deleted
+                || m.is_explicit
+                || m.is_c_variadic
+                || !m.tparams.is_empty()
+                || !matches!(m.special, FuncSpecialKind::Constructor { .. })
+                || m.params.is_empty()
+                || m.params[0].is_pack
+                || m.params.iter().skip(1).any(|p| p.default.is_none())
+            {
+                continue;
+            }
+            let Some(pty) = self.peek_resolved_type_immutable(&m.params[0].ty, tcid) else {
+                continue;
+            };
+            // Copy / move constructors are not conversions from another type.
+            if pty.non_ref().unqualified() == &CxxType::Class(tcid) {
+                continue;
+            }
+            if let Some(sub) = self.conversion_cost_inner(from_ty, from_is_lval, &pty, false) {
+                let c = 5 + sub;
+                best = Some(best.map_or(c, |b| b.min(c)));
+            }
+        }
+        best
     }
 
     fn fn_type_convertible(from: &CxxFnType, to: &CxxFnType) -> bool {
@@ -2780,16 +2837,50 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 self.peek_resolved_type_immutable(i, cid)?,
             ))),
             CxxTypeExpr::Named(qn) => {
-                let s = qn.as_single_ident()?;
-                if let Some(t) = self.classes[cid.0 as usize].subst_env.types.get(s) {
-                    return Some(t.clone());
-                }
-                let mut walk = Some(cid);
-                while let Some(wc) = walk {
-                    if let Some(t) = self.classes[wc.0 as usize].type_aliases.get(s) {
+                if let Some(s) = qn.as_single_ident() {
+                    if let Some(t) = self.classes[cid.0 as usize].subst_env.types.get(s) {
                         return Some(t.clone());
                     }
-                    walk = self.classes[wc.0 as usize].base_class;
+                    let mut walk = Some(cid);
+                    while let Some(wc) = walk {
+                        if let Some(t) = self.classes[wc.0 as usize].type_aliases.get(s) {
+                            return Some(t.clone());
+                        }
+                        walk = self.classes[wc.0 as usize].base_class;
+                    }
+                    if s == self.classes[cid.0 as usize].name {
+                        return Some(CxxType::Class(cid)); // injected-class-name
+                    }
+                }
+                // Already-instantiated non-template classes, enums and plain aliases.
+                if qn.segments.iter().any(|(_, ta)| ta.is_some()) {
+                    return None;
+                }
+                let ns = &self.classes[cid.0 as usize].ns_path;
+                if let Some(fq) = self.resolve_class_group_fq(ns, qn, qn.segments.len())
+                    && let Some(&found) = self.class_cache.get(&(fq, None))
+                {
+                    return Some(CxxType::Class(found));
+                }
+                let rel = qn
+                    .segments
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if let Some(eid) = self.resolve_enum_fq(ns, &rel, qn.global_root) {
+                    return Some(CxxType::Enum(eid));
+                }
+                for pfx in self.search_namespaces(ns) {
+                    if let Some(t) = self.resolved_aliases.get(&join_ns_name(&pfx, &rel)) {
+                        return Some(t.clone());
+                    }
+                }
+                if qn.segments.len() == 1 || (qn.segments.len() == 2 && qn.segments[0].0 == "std") {
+                    let short = qn.segments.last().unwrap().0.as_str();
+                    if let Some(b) = super::parser_type::fallback_std_alias_builtin(short) {
+                        return Some(CxxType::Builtin(b));
+                    }
                 }
                 None
             }

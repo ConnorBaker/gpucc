@@ -230,6 +230,21 @@ impl<'a> TokCursor<'a> {
         }
     }
 
+    /// Kind of the token after the current one (no `>>` splitting awareness).
+    #[inline]
+    pub(super) fn next_kind(&self) -> Option<TokKind> {
+        (self.pos + 1 < self.limit).then(|| self.tokens.kinds[self.pos + 1])
+    }
+
+    /// `true` when the current identifier is used as a builtin call `__name(`; libstdc++ also
+    /// declares ordinary templates with such names (`struct __make_unsigned<_Tp>`).
+    #[inline]
+    pub(super) fn is_builtin_call_head(&self) -> bool {
+        self.peek_kind() == Some(TokKind::Ident)
+            && !self.split_shr
+            && self.next_kind() == Some(TokKind::LParen)
+    }
+
     #[inline]
     pub(super) fn advance(&mut self) {
         if self.split_shr {

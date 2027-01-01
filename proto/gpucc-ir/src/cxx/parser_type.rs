@@ -337,8 +337,7 @@ impl CxxParser {
             let inner = self.parse_type_expr(&mut ucur, known_tps)?;
             CxxTypeExpr::UnderlyingType(Box::new(inner))
         } else if !elaborated_record
-            && cur.peek_kind() == Some(TokKind::Ident)
-            && !cur.split_shr
+            && cur.is_builtin_call_head()
             && let Some(tf_kind) = TypeTransformKind::from_builtin_name(cur.peek_text())
         {
             cur.advance();
@@ -994,8 +993,7 @@ impl CxxParser {
             || cur.is_word("__underlying_type")
             || cur.is_word("decltype")
             || cur.is_word("__decltype")
-            || (cur.peek_kind() == Some(TokKind::Ident)
-                && !cur.split_shr
+            || (cur.is_builtin_call_head()
                 && TypeTransformKind::from_builtin_name(cur.peek_text()).is_some())
             || self.is_builtin_type_start(cur);
 
@@ -1031,7 +1029,8 @@ impl CxxParser {
             && !cur.is_word("alignof")
             && !cur.is_word("__alignof__")
             && !cur.is_word("noexcept")
-            && TypeTraitKind::from_builtin_name(cur.peek_text()).is_none()
+            && !(cur.is_builtin_call_head()
+                && TypeTraitKind::from_builtin_name(cur.peek_text()).is_some())
         {
             let saved = *cur;
             if let Ok(ty) = self.parse_type_expr(cur, known_tps)

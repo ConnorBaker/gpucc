@@ -581,6 +581,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let tmp_name = self.fresh_tmp_name("ref_tmp");
         let tmp_sym = self.declare_raw_sym(tmp_name, target_hir, scope, false);
         self.symbols[tmp_sym.0 as usize].address_taken = true;
+        if let CxxType::Class(tcid) = *target_base.unqualified()
+            && val.cxx_ty.decay() != target_base
+        {
+            // `const T&` / `T&&` bound to a temporary `T` converted from another type
+            // (converting constructor, conversion function or derived-to-base slice).
+            out.push(self.push_stmt(
+                HirStmt::VarDecl {
+                    sym: tmp_sym,
+                    init: None,
+                },
+                scope,
+            ));
+            let dest = self.addr_of_sym(tmp_sym);
+            self.convert_construct_class_at(dest, tcid, val, scope, out)?;
+            self.register_raii_if_needed(scope, tmp_sym, &target_base);
+            return Ok(self.addr_of_sym(tmp_sym));
+        }
         let init_op = if matches!(target_base.unqualified(), CxxType::Class(_)) {
             val.op
         } else {

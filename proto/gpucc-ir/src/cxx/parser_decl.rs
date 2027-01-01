@@ -20,6 +20,9 @@ pub(super) struct CxxParser {
     pub(super) local_func_protos: Vec<CxxFuncAst>,
     pub(super) pending_nested_classes: Vec<CxxClassAst>,
     pub(super) using_funcs: Vec<(Vec<String>, Vec<String>, String)>,
+    pub(super) anon_record_counter: u32,
+    /// Byte offset of the class member being parsed (diagnostics only).
+    pub(super) err_pos_hint: usize,
 }
 
 #[derive(Clone, Default)]
@@ -76,6 +79,8 @@ impl CxxParser {
             local_func_protos: Vec::new(),
             pending_nested_classes: Vec::new(),
             using_funcs: Vec::new(),
+            anon_record_counter: 0,
+            err_pos_hint: 0,
         }
     }
 
@@ -134,9 +139,28 @@ impl CxxParser {
         ambient_linkage: AbiLinkage,
         out: &mut CxxParsedUnit,
     ) -> Result<(), String> {
+        self.parse_namespace_items_inner(cur, ns_stack, ambient_linkage, out)
+            .map_err(|e| {
+                if e.contains(" at byte ") {
+                    e
+                } else {
+                    let here = cur.byte_offset() as usize;
+                    format!("{e} at byte {}", here.max(self.err_pos_hint))
+                }
+            })
+    }
+
+    fn parse_namespace_items_inner(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        ns_stack: &mut Vec<String>,
+        ambient_linkage: AbiLinkage,
+        out: &mut CxxParsedUnit,
+    ) -> Result<(), String> {
         self.current_ns = ns_stack.clone();
         while !cur.is_eof() {
             self.current_ns = ns_stack.clone();
+            self.err_pos_hint = 0;
             cur.skip_attributes();
             if cur.is_eof() {
                 break;
@@ -438,11 +462,19 @@ impl CxxParser {
                 out.constant_vars.push(cvar);
                 continue;
             }
-            if quals.is_constexpr && self.looks_like_var_const_decl(cur) {
+            if quals.is_constexpr && self.looks_like_constexpr_var_decl(cur) {
                 let ty = self.parse_type_expr(cur, &[])?;
                 let cname = self.expect_ident(cur)?;
-                cur.expect_kind(TokKind::Assign)?;
-                let init = self.parse_expr(cur, &[])?;
+                cur.skip_attributes();
+                // `constexpr T x = e;`, `constexpr T x = {..};`, `constexpr T x{..};`, `constexpr T x;`
+                let has_assign = cur.eat_kind(TokKind::Assign);
+                let init = if cur.peek_kind() == Some(TokKind::LBrace) {
+                    self.parse_init_list_expr(cur, &[])?
+                } else if has_assign {
+                    self.parse_expr(cur, &[])?
+                } else {
+                    CxxExpr::InitList(Vec::new())
+                };
                 cur.expect_kind(TokKind::Semi)?;
                 out.global_consts
                     .push((ns_stack.clone(), cname, ty, init));
@@ -818,6 +850,9 @@ impl CxxParser {
         let mut probe = *cur;
         probe.advance(); // struct/class/union
         probe.skip_attributes();
+        if probe.peek_kind() == Some(TokKind::LBrace) {
+            return true; // unnamed record definition
+        }
         if probe.peek_kind() != Some(TokKind::Ident) {
             return false;
         }
@@ -903,6 +938,22 @@ impl CxxParser {
         }
         probe.advance();
         probe.peek_kind() == Some(TokKind::Assign)
+    }
+
+    fn looks_like_constexpr_var_decl(&mut self, cur: &TokCursor<'_>) -> bool {
+        let mut probe = *cur;
+        if self.parse_type_expr(&mut probe, &[]).is_err() {
+            return false;
+        }
+        if probe.peek_kind() != Some(TokKind::Ident) {
+            return false;
+        }
+        probe.advance();
+        probe.skip_attributes();
+        matches!(
+            probe.peek_kind(),
+            Some(TokKind::Assign | TokKind::LBrace | TokKind::Semi)
+        )
     }
 
     fn looks_like_static_const_integral_decl(&mut self, cur: &TokCursor<'_>) -> bool {
@@ -1090,7 +1141,20 @@ impl CxxParser {
             if cur.eat_kind(TokKind::KwTemplate) && cur.peek_kind() == Some(TokKind::Lt) {
                 let _ = self.parse_template_param_list(cur)?;
             }
-            if matches!(cur.peek_kind(), Some(TokKind::KwTypename | TokKind::KwClass)) {
+            // `typename enable_if<C, bool>::type = true` is an unnamed NON-type parameter whose
+            // type merely starts with `typename`; a type parameter's name is never followed by
+            // `::` or `<`.
+            let typename_starts_nttp_type = cur.peek_kind() == Some(TokKind::KwTypename)
+                && (cur.next_kind() == Some(TokKind::ColonColon)
+                    || (cur.next_kind() == Some(TokKind::Ident)
+                        && cur.pos + 2 < cur.limit
+                        && matches!(
+                            cur.tokens.kinds[cur.pos + 2],
+                            TokKind::ColonColon | TokKind::Lt
+                        )));
+            if !typename_starts_nttp_type
+                && matches!(cur.peek_kind(), Some(TokKind::KwTypename | TokKind::KwClass))
+            {
                 cur.advance();
                 let is_pack = cur.eat_ellipsis();
                 let name = if cur.peek_kind() == Some(TokKind::Ident) {
@@ -1203,7 +1267,13 @@ impl CxxParser {
         }
         cur.advance();
         cur.skip_attributes();
-        let name = self.expect_ident(cur)?;
+        // Unnamed `struct { ... } member;` gets a unique synthetic tag.
+        let name = if cur.peek_kind() == Some(TokKind::LBrace) {
+            self.anon_record_counter += 1;
+            format!("__gpucc_anon_record_{}_{}", self.tu_idx, self.anon_record_counter)
+        } else {
+            self.expect_ident(cur)?
+        };
         cur.skip_attributes();
         let tp_names: Vec<String> = tparams.iter().map(|p| p.name().to_string()).collect();
 
@@ -1246,11 +1316,14 @@ impl CxxParser {
         if cur.eat_kind(TokKind::Colon) {
             loop {
                 cur.skip_attributes();
-                while cur.eat_word("public")
-                    || cur.eat_word("protected")
-                    || cur.eat_word("private")
-                    || cur.eat_word("virtual")
-                {}
+                while cur.eat_word("public") || cur.eat_word("protected") || cur.eat_word("private") {
+                    cur.skip_attributes();
+                }
+                if cur.is_word("virtual") {
+                    return Err(format!(
+                        "virtual base classes are not supported yet (in `{name}`)"
+                    ));
+                }
                 let base_ty = self.parse_type_expr(cur, &tp_names)?;
                 let _ = cur.eat_ellipsis();
                 bases.push(base_ty);
@@ -1282,6 +1355,7 @@ impl CxxParser {
         let class_qname = CxxQualName::simple(name.clone());
 
         while !body_cur.is_eof() {
+            self.err_pos_hint = body_cur.byte_offset() as usize;
             body_cur.skip_attributes();
             if body_cur.is_eof() {
                 break;
@@ -1345,9 +1419,44 @@ impl CxxParser {
                 let mut nested_ns = ns_stack.to_vec();
                 nested_ns.push(name.clone());
                 let nested_cls = self.parse_class_decl(&mut body_cur, &nested_ns, Vec::new())?;
-                local_tp_names.push(nested_cls.name.clone());
+                let nested_name = nested_cls.name.clone();
+                let nested_is_anon = nested_name.starts_with("__gpucc_anon_record_");
+                local_tp_names.push(nested_name.clone());
                 if !is_tmpl {
                     self.pending_nested_classes.push(nested_cls);
+                }
+                // `struct T { ... } a, *b;`: member declarators of the just-defined record type.
+                // Only when the record's `}` was not directly followed by `;`.
+                let ended_at_rbrace = body_cur.pos > 0
+                    && body_cur.tokens.kinds[body_cur.pos - 1] == TokKind::RBrace;
+                body_cur.skip_attributes();
+                if ended_at_rbrace
+                    && matches!(body_cur.peek_kind(), Some(TokKind::Ident | TokKind::Star))
+                {
+                    let nested_ty = CxxTypeExpr::Named(CxxQualName::simple(nested_name));
+                    loop {
+                        let (fty, fname, _) = self.apply_declarator_ops(
+                            nested_ty.clone(),
+                            &mut body_cur,
+                            &local_tp_names,
+                            true,
+                        )?;
+                        let fname = fname
+                            .ok_or_else(|| format!("expected member name after nested record in `{name}`"))?;
+                        fields.push(CxxFieldAst {
+                            name: fname,
+                            ty: fty,
+                            default_init: None,
+                        });
+                        if !body_cur.eat_kind(TokKind::Comma) {
+                            break;
+                        }
+                    }
+                    body_cur.expect_kind(TokKind::Semi)?;
+                } else if nested_is_anon && !is_tmpl {
+                    return Err(format!(
+                        "anonymous struct/union members are not supported yet (in `{name}`)"
+                    ));
                 }
                 continue;
             }
@@ -1746,6 +1855,7 @@ impl CxxParser {
                 is_const_method: false,
                 ref_qual,
                 is_c_variadic,
+                is_explicit: quals.is_explicit,
                 is_virtual: quals.is_virtual || is_override || is_pure_virtual,
                 is_pure_virtual,
                 is_override,
@@ -1809,6 +1919,7 @@ impl CxxParser {
                 is_const_method: false,
                 ref_qual,
                 is_c_variadic,
+                is_explicit: quals.is_explicit,
                 is_virtual: false,
                 is_pure_virtual: false,
                 is_override: false,
@@ -1870,6 +1981,7 @@ impl CxxParser {
                 is_const_method,
                 ref_qual,
                 is_c_variadic,
+                is_explicit: quals.is_explicit,
                 is_virtual: quals.is_virtual || is_override || is_pure_virtual,
                 is_pure_virtual,
                 is_override,
@@ -1967,6 +2079,7 @@ impl CxxParser {
             is_const_method,
             ref_qual,
             is_c_variadic,
+            is_explicit: quals.is_explicit,
             is_virtual: quals.is_virtual || is_override || is_pure_virtual,
             is_pure_virtual,
             is_override,
@@ -2109,6 +2222,7 @@ impl CxxParser {
                 is_const_method: false,
                 ref_qual,
                 is_c_variadic,
+                is_explicit: quals.is_explicit,
                 is_virtual: quals.is_virtual,
                 is_pure_virtual: false,
                 is_override: false,
@@ -2230,6 +2344,7 @@ impl CxxParser {
                     is_const_method,
                     ref_qual,
                     is_c_variadic,
+                    is_explicit: quals.is_explicit,
                     is_virtual: quals.is_virtual || is_override || is_pure_virtual,
                     is_pure_virtual,
                     is_override,
@@ -2329,6 +2444,7 @@ impl CxxParser {
             is_const_method,
             ref_qual,
             is_c_variadic,
+            is_explicit: quals.is_explicit,
             is_virtual: quals.is_virtual || is_override || is_pure_virtual,
             is_pure_virtual,
             is_override,
@@ -2480,8 +2596,7 @@ impl CxxParser {
         if cur.eat_word("false") {
             return Ok(CxxExpr::BoolLit(false));
         }
-        if cur.peek_kind() == Some(TokKind::Ident)
-            && !cur.split_shr
+        if cur.is_builtin_call_head()
             && TypeTraitKind::from_builtin_name(cur.peek_text()).is_some()
         {
             return self.parse_primary_expr(cur, known_tps);

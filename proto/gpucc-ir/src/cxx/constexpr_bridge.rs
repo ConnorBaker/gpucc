@@ -183,7 +183,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 _ => {}
                             }
                         }
-                        Err(e) if self.resolve_class_group_fq(ns, qn, prefix_len).is_some() => {
+                        // `Cls<..>::member_alias::value`: the prefix names a class (possibly
+                        // through member aliases), so its failure is the real diagnostic.
+                        Err(e)
+                            if (1..=prefix_len)
+                                .any(|k| self.resolve_class_group_fq(ns, qn, k).is_some()) =>
+                        {
                             return Err(e);
                         }
                         Err(_) => {}

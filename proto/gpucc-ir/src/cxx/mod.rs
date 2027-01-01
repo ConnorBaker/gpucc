@@ -255,12 +255,27 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     for (ns, cname, cty_e, cinit) in &all_global_consts {
         let cty = compiler.resolve_type_expr(cty_e, ns, None, &empty_env)?;
-        let mut val = compiler.eval_cxx_constexpr(cinit, ns, None, &empty_env, &HashMap::new())?;
+        let fq_name = join_ns_name(ns, cname);
+        if matches!(cty.unqualified(), CxxType::Class(_)) {
+            // Class-type constant (`inline constexpr in_place_t in_place{};`): materialized at each use.
+            compiler
+                .global_class_consts
+                .insert(fq_name, (cty.clone(), cinit.clone()));
+            continue;
+        }
+        let scalar_init = match cinit {
+            CxxExpr::InitList(items) if items.len() == 1 => &items[0],
+            other => other,
+        };
+        let mut val = if matches!(scalar_init, CxxExpr::InitList(items) if items.is_empty()) {
+            crate::constexpr_eval::ConstVal::Int { val: 0, kind: crate::constexpr_eval::ConstIntKind::I32 }
+        } else {
+            compiler.eval_cxx_constexpr(scalar_init, ns, None, &empty_env, &HashMap::new())?
+        };
         if let Some(ik) = cty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64) {
             val = val.cast_to_int(ik)?;
         }
-        let fq = join_ns_name(ns, cname);
-        compiler.const_env.insert_const(fq, val);
+        compiler.const_env.insert_const(fq_name, val);
     }
 
     let top_level_func_count = compiler.func_asts.len();

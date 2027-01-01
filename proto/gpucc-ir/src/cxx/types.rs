@@ -734,6 +734,8 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) var_template_cache: HashMap<(String, Vec<ConcreteTemplateArg>), (CxxType, ConstVal)>,
     pub(super) using_namespaces: HashMap<String, Vec<Vec<String>>>,
     pub(super) using_funcs: HashMap<String, Vec<(Vec<String>, String)>>,
+    /// Namespace-scope `constexpr` objects of class type: fq name -> (type, initializer).
+    pub(super) global_class_consts: HashMap<String, (CxxType, CxxExpr)>,
 
     // Concrete monomorphized entities
     pub(super) classes: Vec<ConcreteClass>,
@@ -785,6 +787,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             var_template_cache: HashMap::new(),
             using_namespaces: HashMap::new(),
             using_funcs: HashMap::new(),
+            global_class_consts: HashMap::new(),
             classes: Vec::new(),
             class_cache: HashMap::new(),
             enums: Vec::new(),
@@ -1387,7 +1390,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         global_root: qn.global_root,
                         segments: qn.segments[..prefix_len].to_vec(),
                     });
-                    if let Ok(prefix_ty) = self.resolve_type_expr(&prefix_te, ns, cur_class, env)
+                    let prefix_res = self.resolve_type_expr(&prefix_te, ns, cur_class, env);
+                    if let Err(e) = &prefix_res
+                        && !e.starts_with("unknown C++ type")
+                        && self.resolve_class_group_fq(ns, qn, prefix_len).is_some()
+                    {
+                        // The prefix names a class whose instantiation failed: report why.
+                        return Err(e.clone());
+                    }
+                    if let Ok(prefix_ty) = prefix_res
                         && let CxxType::Class(cid) = *prefix_ty.unqualified()
                     {
                         let (member_name, member_targs) = qn.segments.last().unwrap();
