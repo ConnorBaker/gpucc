@@ -42,8 +42,10 @@ rustPlatform.buildRustPackage {
       ../proto/Cargo.lock
       ../proto/gpucc-algebra
       ../proto/gpucc-codegen
+      ../proto/gpucc-cir
       ../proto/gpucc-driver
       ../proto/gpucc-preproc
+      ../proto/gpucc-fe
       ../proto/gpucc-ir
       ../proto/gpucc-ld
       ../proto/gpucc-vk

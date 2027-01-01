@@ -11,14 +11,12 @@
 //! | `BicyclicDyck` / `Bicyclic` (`(u32, u32)`, 8 B) | `BicyclicDyck` | Direct `copy_from_slice` (`memcpy`) | `sum(closes) <= u32::MAX && sum(opens) <= u32::MAX` |
 //! | `PolyHashEndo64` (`(u64, u64)`, 16 B) | `PolyHashEndo64` | Direct `copy_from_slice` (`memcpy`) | Unconditional (`2^128`) |
 //!
-//! Only the non-1:1 IR types (`gpucc_ir::lexer::DfaEndo` `[u8; 14]`, `ProductBicyclic` 3-lane slab,
-//! and `EulerMonoid` `(i32, u32)` -> `PolyHashEndo64 { mul: 1, .. }`) use a thin homomorphic adapter.
+//! Only `ProductBicyclic` (3-lane slab) and `EulerMonoid` (`(i32, u32)` ->
+//! `PolyHashEndo64 { mul: 1, .. }`) need a change of layout.
 
 use gpucc_algebra::{
-    AffineAlign, BicyclicDyck, DfaEndo as AlgebraDfaEndo, EulerMonoid, LexEndo16, Monoid,
-    PolyHashEndo64, ProductBicyclic,
+    AffineAlign, BicyclicDyck, EulerMonoid, LexEndo16, Monoid, PolyHashEndo64, ProductBicyclic,
 };
-use gpucc_ir::lexer::{DfaEndo, N_STATES};
 use gpucc_vk::GpuMonoid;
 use std::any::TypeId;
 use std::ops::Range;
@@ -55,10 +53,9 @@ impl Kernel {
 pub enum KernelDispatch {
     /// Zero-copy `LexEndo16` (`8 B` `#[repr(C)]`).
     LexEndo16,
-    /// Zero-copy `#[repr(transparent)]` `gpucc_algebra::DfaEndo(LexEndo16)`.
+    /// `gpucc_algebra::DfaEndo(LexEndo16)` uses the same in-place kernel, but
+    /// unwraps and rewraps each element when transferring to and from the slab.
     AlgebraDfaEndo,
-    /// `gpucc_ir::lexer::DfaEndo` (`[u8; 14]`) packed via `gpucc_algebra::DfaEndo`.
-    DfaEndo,
     /// Zero-copy `AffineAlign` (`16 B` `#[repr(C, align(16))]`).
     AffineAlign,
     /// Zero-copy `BicyclicDyck` / `Bicyclic` (`8 B` `#[repr(C, align(8))]`).
@@ -78,10 +75,8 @@ impl KernelDispatch {
         let id = TypeId::of::<M>();
         if id == TypeId::of::<LexEndo16>() {
             Some(Self::LexEndo16)
-        } else if id == TypeId::of::<AlgebraDfaEndo>() {
+        } else if id == TypeId::of::<gpucc_algebra::DfaEndo>() {
             Some(Self::AlgebraDfaEndo)
-        } else if id == TypeId::of::<DfaEndo>() {
-            Some(Self::DfaEndo)
         } else if id == TypeId::of::<AffineAlign>() {
             Some(Self::AffineAlign)
         } else if id == TypeId::of::<BicyclicDyck>() {
@@ -100,7 +95,7 @@ impl KernelDispatch {
     #[inline]
     pub const fn kernel(self) -> Kernel {
         match self {
-            Self::LexEndo16 | Self::AlgebraDfaEndo | Self::DfaEndo => Kernel::LexEndo16,
+            Self::LexEndo16 | Self::AlgebraDfaEndo => Kernel::LexEndo16,
             Self::AffineAlign => Kernel::AffineAlign,
             Self::Bicyclic | Self::ProductBicyclic => Kernel::BicyclicDyck,
             Self::PolyHashEndo64 | Self::Euler => Kernel::PolyHashEndo64,
@@ -147,8 +142,8 @@ pub fn bicyclic_slice_in_domain(items: &[BicyclicDyck]) -> bool {
     tally.first <= u64::from(u32::MAX) && tally.second <= u64::from(u32::MAX)
 }
 
-/// A monoid whose representation differs from its target `GpuMonoid` wire type (`lexer::DfaEndo`
-/// `[u8; 14]` -> `LexEndo16`, and `EulerMonoid` `(i32, u32)` -> `PolyHashEndo64`).
+/// A monoid whose representation differs from its target `GpuMonoid` wire type,
+/// e.g. `EulerMonoid` `(i32, u32)` -> `PolyHashEndo64`.
 pub trait KernelMonoid: Monoid + Copy {
     type Wire: GpuMonoid;
     type Tally: Copy + Default + Send;
@@ -163,36 +158,6 @@ pub trait KernelMonoid: Monoid + Copy {
         let mut tally = Self::Tally::default();
         let wire = self.encode(&mut tally)?;
         Self::tally_in_domain(&tally).then_some(wire)
-    }
-}
-
-// ============================================================================
-// lexer::DfaEndo ([u8; 14])  <->  LexEndo16 (via gpucc_algebra::DfaEndo)
-// ============================================================================
-
-const _: () = assert!(N_STATES <= 16, "DfaEndo must fit LexEndo16's 16 nibbles");
-
-impl KernelMonoid for DfaEndo {
-    type Wire = LexEndo16;
-    type Tally = ();
-    const KERNEL: Kernel = Kernel::LexEndo16;
-
-    #[inline]
-    fn encode(&self, _tally: &mut ()) -> Option<LexEndo16> {
-        AlgebraDfaEndo::pack_table::<N_STATES>(&self.table)
-    }
-
-    #[inline]
-    fn merge_tally(_a: (), _b: ()) {}
-
-    #[inline]
-    fn tally_in_domain(_tally: &()) -> bool {
-        true
-    }
-
-    #[inline]
-    fn decode(wire: LexEndo16) -> Option<Self> {
-        AlgebraDfaEndo::unpack_table::<N_STATES>(wire).map(|table| Self { table })
     }
 }
 
@@ -381,14 +346,6 @@ mod tests {
         }
     }
 
-    fn random_dfa(rng: &mut Rng) -> DfaEndo {
-        let mut table = [0u8; N_STATES];
-        for slot in &mut table {
-            *slot = rng.below(N_STATES as u64) as u8;
-        }
-        DfaEndo { table }
-    }
-
     fn random_bicyclic(rng: &mut Rng) -> BicyclicDyck {
         BicyclicDyck {
             closes: rng.below(4) as u32,
@@ -470,61 +427,43 @@ mod tests {
     }
 
     #[test]
-    fn dfa_endo_embeds_exactly_into_lex_endo16() {
-        check_embedding_laws(0xD0FA, random_dfa);
-        check_scan_equivalence(0xD0FB, random_dfa);
-    }
+    fn ir_lexer_generators_use_the_kernel_slice_directly() {
+        use gpucc_ir::lexer::{N_STATES, lex_endo_from_bytes, lex_endo_from_window};
 
-    #[test]
-    fn dfa_endo_generators_from_every_source_byte_round_trip_and_compose() {
-        let lookaheads = [None, Some(b'/'), Some(b'*'), Some(b'"'), Some(b'('), Some(b'\n')];
+        let lookaheads = [
+            None,
+            Some(b'/'),
+            Some(b'*'),
+            Some(b'"'),
+            Some(b'('),
+            Some(b'\n'),
+            Some(b'\''),
+            Some(b'0'),
+            Some(b'a'),
+            Some(b'\\'),
+        ];
         let mut generators = Vec::new();
         for byte in 0u8..=255 {
             for next in lookaheads {
-                for next2 in [None, Some(b'(')] {
-                    generators.push(DfaEndo::from_bytes(byte, next, next2));
+                for next2 in [None, Some(b'('), Some(b'\'')] {
+                    generators.push(lex_endo_from_bytes(byte, next, next2));
                 }
             }
         }
+        generators.push(lex_endo_from_window(b"1e+'5", 2));
+        generators.sort_unstable_by_key(|g| g.0);
         generators.dedup();
-        let wires: Vec<LexEndo16> = generators.iter().map(|g| g.to_wire().unwrap()).collect();
-        for (generator, &wire) in generators.iter().zip(&wires) {
-            assert_eq!(DfaEndo::decode(wire), Some(*generator));
-            assert_eq!(wire.0 >> 56, 0xFE, "pad nibbles must stay fixed points");
-        }
-        let mut rng = Rng(0x1E7);
-        for _ in 0..50_000 {
-            let i = rng.below(generators.len() as u64) as usize;
-            let j = rng.below(generators.len() as u64) as usize;
-            assert_eq!(
-                DfaEndo::decode(wires[i].combine(&wires[j])),
-                Some(generators[i].combine(&generators[j]))
-            );
-        }
-    }
-
-    #[test]
-    fn dfa_endo_codec_rejects_values_outside_the_embedding() {
-        for position in 0..N_STATES {
-            for value in [N_STATES as u8, 15, 16, 0x7F, 0x80, 0xFF] {
-                let mut bad = DfaEndo::identity();
-                bad.table[position] = value;
-                assert_eq!(bad.to_wire(), None, "table[{position}] = {value}");
+        let wire = Monoid::as_lex_endo16_slice(&generators).unwrap();
+        assert!(std::ptr::eq(wire, generators.as_slice()));
+        assert_eq!(size_of::<LexEndo16>(), 8);
+        for a in wire {
+            for b in wire {
+                let ab = a.combine(b);
+                for q in 0..N_STATES as u8 {
+                    assert_eq!(ab.eval(q), b.eval(a.eval(q)));
+                }
             }
         }
-        for position in 0..N_STATES {
-            for nibble in [14u64, 15] {
-                let cleared = LexEndo16::IDENTITY.0 & !(0xF << (position * 4));
-                let wire = LexEndo16(cleared | (nibble << (position * 4)));
-                assert_eq!(DfaEndo::decode(wire), None, "nibble {position} = {nibble}");
-            }
-        }
-        assert_eq!(DfaEndo::decode(LexEndo16(LexEndo16::IDENTITY.0 | 0xF)), None);
-        assert_eq!(DfaEndo::decode(LexEndo16::constant(0)), None);
-        assert_eq!(
-            DfaEndo::decode(LexEndo16(AlgebraDfaEndo::pad_nibbles::<N_STATES>())),
-            Some(DfaEndo { table: [0; N_STATES] })
-        );
     }
 
     #[test]

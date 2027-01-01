@@ -722,6 +722,22 @@ pub(super) struct VirtualSlot {
     pub(super) target_inst: Option<FuncInstanceId>,
 }
 
+/// Location of a possibly injected member within its declaring class. The
+/// final HIR field index (including the bitfield tag) belongs to `record`,
+/// not necessarily to the outer class used for lookup and member pointers.
+#[derive(Clone, Copy)]
+pub(super) struct FieldLocation {
+    pub(super) record: ClassId,
+    pub(super) record_offset: u32,
+    pub(super) index: u16,
+}
+
+impl FieldLocation {
+    pub(super) fn is_bitfield(self) -> bool {
+        self.index & crate::hir::BITFIELD_MEMBER_FLAG != 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ConcreteClass {
     pub(super) ns_path: Vec<String>,
@@ -729,12 +745,18 @@ pub(super) struct ConcreteClass {
     pub(super) name: String,
     pub(super) is_union: bool,
     pub(super) is_final: bool,
+    /// Non-primary direct base subobjects in declaration order, with byte
+    /// offsets. Dynamic multiple inheritance needs secondary vtables and is
+    /// diagnosed before layout. Empty bases need no HIR storage.
+    pub(super) secondary_bases: Vec<(ClassId, u32)>,
+    pub(super) nonpublic_bases: Vec<ClassId>,
+    /// The virtual bases of an imported specialization are placed once,
+    /// after the non-virtual portion of the complete object (Itanium §2.4).
+    pub(super) virtual_bases: Vec<(ClassId, u32)>,
     pub(super) base_class: Option<ClassId>,
     /// Byte offset of `base_class` inside `hir_ty` (`0` under EBO or shared `vptr`, `8` when
     /// `Derived` introduces the first `vptr` at offset `0` above a non-empty non-polymorphic `Base`).
     pub(super) base_byte_offset: u32,
-    /// `Some(field_idx)` in `HirStructDef` when `base_class` occupies non-zero storage in `hir_ty`.
-    pub(super) base_hir_field_idx: Option<u16>,
     /// First `HirStructDef` field index of this class's own `fields` (after optional `__vptr` and `__base`).
     pub(super) first_own_hir_field_idx: u16,
     pub(super) is_polymorphic: bool,
@@ -755,12 +777,14 @@ pub(super) struct ConcreteClass {
     pub(super) has_bitfields: bool,
     pub(super) static_consts: FxHashMap<String, (CxxType, ConstVal)>,
     pub(super) type_aliases: FxHashMap<String, CxxType>,
+    pub(super) deferred_aliases: FxHashMap<String, CxxTypeExpr>,
     pub(super) member_alias_alignments: FxHashMap<String, (u32, bool)>,
     pub(super) alias_templates: Vec<(Vec<CxxTemplateParam>, String, CxxTypeExpr)>,
     pub(super) member_enums: FxHashMap<String, EnumId>,
     pub(super) dtor_inst: Option<FuncInstanceId>,
     pub(super) dtor_mangled_d1: Option<String>,
     pub(super) dtor_mangled_d2: Option<String>,
+    pub(super) using_members: Vec<String>,
     pub(super) method_ast_ids: Vec<usize>,
     pub(super) subst_env: TemplateSubstEnv,
     /// Members and methods are fully registered (special-member facts may be cached).
@@ -781,11 +805,40 @@ pub(super) struct ClassCopyInfo {
 }
 
 impl ConcreteClass {
+    pub(super) fn direct_base_offsets(&self) -> impl DoubleEndedIterator<Item = (ClassId, u32)> + '_ {
+        self.base_class.into_iter().map(|id| (id, self.base_byte_offset))
+            .chain(self.secondary_bases.iter().copied())
+    }
+
+    pub(super) fn direct_bases(&self) -> impl DoubleEndedIterator<Item = ClassId> + '_ {
+        self.direct_base_offsets().map(|(id, _)| id)
+    }
+
     pub(super) fn mangle_segments(
         &self,
         classes: &[ConcreteClass],
         enums: &[ConcreteEnum],
     ) -> Vec<NameSegment> {
+        // Itanium §5.1.8 standard substitutions for concrete narrow streams.
+        // Use the same escaped ABI token as for the vector type spelling.
+        if self.ns_path == ["std"]
+            && let Some([ConcreteTemplateArg::Type(CxxType::Builtin(BuiltinType::Char)),
+                ConcreteTemplateArg::Type(CxxType::Class(traits))]) = self.targs.as_deref()
+            && let traits = &classes[traits.0 as usize]
+            && traits.name == "char_traits" && traits.ns_path == ["std"]
+            && matches!(traits.targs.as_deref(), Some([ConcreteTemplateArg::Type(
+                CxxType::Builtin(BuiltinType::Char))]))
+        {
+            let short = match self.name.as_str() {
+                "basic_ostream" => Some("So"),
+                "basic_istream" => Some("Si"),
+                "basic_iostream" => Some("Sd"),
+                _ => None,
+            };
+            if let Some(code) = short {
+                return vec![NameSegment::ident(format!("\x01{code}\x02"))];
+            }
+        }
         let mut segs: Vec<NameSegment> = if let Some(ecid) = self.enclosing_class {
             classes[ecid.0 as usize].mangle_segments(classes, enums)
         } else {
@@ -799,6 +852,15 @@ impl ConcreteClass {
                 .iter()
                 .map(|a| a.to_mangle_arg(classes, enums))
                 .collect();
+            if self.ns_path == ["std"] && self.name == "allocator" && targs.len() == 1 {
+                if let ConcreteTemplateArg::Type(CxxType::Builtin(elem)) = targs[0] {
+                    // The standard abbreviation `Sa` is not itself a
+                    // substitution candidate. Register just the complete type.
+                    let code = elem.mangle_code();
+                    return vec![NameSegment::ident(format!("\x01SaI{code}E\x02"))];
+                }
+                return vec![NameSegment::ident_with_targs("\x01Sa\x02", margs)];
+            }
             segs.push(NameSegment::ident_with_targs(self.name.clone(), margs));
         } else {
             segs.push(NameSegment::ident(self.name.clone()));
@@ -863,6 +925,7 @@ pub(super) struct FuncInstance {
 
 pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) backend: B,
+    pub(super) substitutions: Vec<Option<Box<super::substitution::Checkpoint>>>,
     /// Target C++ ABI flag (`true` on `aarch64-linux` IHI0059 + unsigned `char`; `false` on `x86_64-linux` SysV + signed `char`).
     pub(super) is_aarch64: bool,
     pub(super) types: HirTypeTable,
@@ -873,6 +936,7 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) dtors: Vec<HirInitFiniEntry>,
     pub(super) cxx_global_vars: Vec<(String, CxxType, TypeId)>,
     pub(super) cxx_global_var_by_fq: FxHashMap<String, u32>,
+    pub(super) pending_extern_vars: FxHashMap<String, CxxGlobalVarAst>,
     pub(super) constant_vars: Vec<HirConstantVar>,
     pub(super) constant_var_cxx_tys: Vec<CxxType>,
     pub(super) constant_var_by_fq: FxHashMap<String, u32>,
@@ -881,6 +945,11 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     // Parsed AST repositories
     pub(super) class_asts: Vec<CxxClassAst>,
     pub(super) class_groups: FxHashMap<String, Vec<usize>>, // fq_name -> indices in `class_asts`
+    // Nested class templates are scoped to an enclosing *specialization*.
+    pub(super) class_template_owners: FxHashMap<String, ClassId>,
+    pub(super) func_specializations: FxHashMap<String, Vec<(usize, Option<Vec<CxxTemplateArgExpr>>)>>,
+    pub(super) extern_functions: FxHashMap<String, Vec<ExplicitFuncInstAst>>,
+    pub(super) extern_classes: Vec<(Vec<String>, CxxQualName)>,
     pub(super) func_asts: Vec<CxxFuncAst>,
     pub(super) func_by_short_name: FxHashMap<String, Vec<usize>>,
     pub(super) func_friend_class: FxHashMap<usize, ClassId>,
@@ -910,6 +979,9 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
 
     // Concrete monomorphized entities
     pub(super) classes: Vec<ConcreteClass>,
+    /// Imported virtual-base classes named through pointers by a base while
+    /// that base is still incomplete. Finish their layout when it completes.
+    pub(super) pending_base_layouts: FxHashMap<ClassId, Vec<(ClassId, Vec<crate::hir::HirAggMemberSpec>)>>,
     pub(super) class_cache: FxHashMap<(String, Option<Vec<ConcreteTemplateArg>>), ClassId>,
     pub(super) enums: Vec<ConcreteEnum>,
     pub(super) enum_by_fq: FxHashMap<String, EnumId>,
@@ -939,6 +1011,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         types.char_is_unsigned = is_aarch64;
         let mut this = Self {
             backend,
+            substitutions: Vec::new(),
             is_aarch64,
             types,
             const_env: ConstEnv::new(),
@@ -948,12 +1021,17 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             dtors: Vec::new(),
             cxx_global_vars: Vec::new(),
             cxx_global_var_by_fq: FxHashMap::default(),
+            pending_extern_vars: FxHashMap::default(),
             constant_vars: Vec::new(),
             constant_var_cxx_tys: Vec::new(),
             constant_var_by_fq: FxHashMap::default(),
             has_cuda_launches: false,
             class_asts: Vec::new(),
             class_groups: FxHashMap::default(),
+            class_template_owners: FxHashMap::default(),
+            func_specializations: FxHashMap::default(),
+            extern_functions: FxHashMap::default(),
+            extern_classes: Vec::new(),
             func_asts: Vec::new(),
             func_by_short_name: FxHashMap::default(),
             func_friend_class: FxHashMap::default(),
@@ -972,6 +1050,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             tu_local_classes: FxHashSet::default(),
             fn_param_scope: None,
             classes: Vec::new(),
+            pending_base_layouts: FxHashMap::default(),
             class_cache: FxHashMap::default(),
             enums: Vec::new(),
             enum_by_fq: FxHashMap::default(),
@@ -1082,9 +1161,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     name: tuple_td.clone(),
                     is_union: false,
                     is_final: false,
+                    secondary_bases: Vec::new(),
+                    nonpublic_bases: Vec::new(),
+                    virtual_bases: Vec::new(),
                     base_class: None,
                     base_byte_offset: 0,
-                    base_hir_field_idx: None,
                     first_own_hir_field_idx: 0,
                     is_polymorphic: false,
                     has_virtual_dtor: false,
@@ -1106,12 +1187,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     has_bitfields: false,
                     static_consts: FxHashMap::default(),
                     type_aliases: FxHashMap::default(),
+                    deferred_aliases: FxHashMap::default(),
                     member_alias_alignments: FxHashMap::default(),
                     alias_templates: Vec::new(),
                     member_enums: FxHashMap::default(),
                     dtor_inst: None,
                     dtor_mangled_d1: None,
                     dtor_mangled_d2: None,
+                    using_members: Vec::new(),
                     method_ast_ids: Vec::new(),
                     subst_env: TemplateSubstEnv::default(),
                     is_complete: true,
@@ -1145,9 +1228,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             name: "dim3".to_string(),
             is_union: false,
             is_final: false,
+            secondary_bases: Vec::new(),
+            nonpublic_bases: Vec::new(),
+            virtual_bases: Vec::new(),
             base_class: None,
             base_byte_offset: 0,
-            base_hir_field_idx: None,
             first_own_hir_field_idx: 0,
             is_polymorphic: false,
             has_virtual_dtor: false,
@@ -1169,12 +1254,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             has_bitfields: false,
             static_consts: FxHashMap::default(),
             type_aliases: FxHashMap::default(),
+            deferred_aliases: FxHashMap::default(),
             member_alias_alignments: FxHashMap::default(),
             alias_templates: Vec::new(),
             member_enums: FxHashMap::default(),
             dtor_inst: None,
             dtor_mangled_d1: None,
             dtor_mangled_d2: None,
+            using_members: Vec::new(),
             method_ast_ids: Vec::new(),
             subst_env: TemplateSubstEnv::default(),
             is_complete: true,
@@ -1223,14 +1310,21 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             .map(|(s, _)| s.as_str())
             .collect();
         let rel = rel_parts.join("::");
-        if qname.global_root {
-            return self.class_groups.contains_key(&rel).then_some(rel);
-        }
-        let searched = self.search_namespaces(ns);
+        let searched = if qname.global_root { vec![Vec::new()] } else { self.search_namespaces(ns) };
         for pfx in &searched {
             let cand = join_ns_name(pfx, &rel);
             if self.class_groups.contains_key(&cand) {
                 return Some(cand);
+            }
+            if let Some((parent, member)) = cand.rsplit_once("::")
+                && let Some(imports) = self.using_namespaces.get(parent)
+            {
+                for imported in imports {
+                    let candidate = join_ns_name(imported, member);
+                    if self.class_groups.contains_key(&candidate) {
+                        return Some(candidate);
+                    }
+                }
             }
         }
         // Using-declarations naming a class template (`using std::pair;` then `pair<int, int>`).
@@ -1293,21 +1387,31 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     }
 
     pub(super) fn resolve_cxx_global_var_fq(
-        &self,
+        &mut self,
         ns: &[String],
         rel: &str,
         global_root: bool,
-    ) -> Option<u32> {
-        if global_root {
-            return self.cxx_global_var_by_fq.get(rel).copied();
-        }
-        for pfx in self.search_namespaces(ns) {
+    ) -> Result<Option<u32>, String> {
+        let search = if global_root { vec![Vec::new()] } else { self.search_namespaces(ns) };
+        for pfx in search {
             let cand = join_ns_name(&pfx, rel);
             if let Some(&idx) = self.cxx_global_var_by_fq.get(&cand) {
-                return Some(idx);
+                return Ok(Some(idx));
+            }
+            if self.pending_extern_vars.contains_key(&cand) {
+                self.before_declaration();
+                let var = self.pending_extern_vars.remove(&cand).unwrap();
+                let result = super::register_cxx_global_var(
+                    self, &var, &TemplateSubstEnv::default(), &mut 0, &mut Vec::new(),
+                );
+                if let Err(e) = result {
+                    self.pending_extern_vars.insert(cand.clone(), var);
+                    return Err(format!("in extern declaration `{cand}`: {e}"));
+                }
+                return Ok(self.cxx_global_var_by_fq.get(&cand).copied());
             }
         }
-        None
+        Ok(None)
     }
 
     /// True when `base_cid == derived_cid` or `base_cid` is an ancestor base of `derived_cid`.
@@ -1347,15 +1451,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
     }
 
-    pub(super) fn is_same_or_base_of(&self, base_cid: ClassId, derived_cid: ClassId) -> bool {
-        let mut cur = Some(derived_cid);
-        while let Some(c) = cur {
-            if c == base_cid {
-                return true;
+    pub(super) fn class_lookup_order(&self, cid: ClassId) -> Vec<ClassId> {
+        let mut pending = vec![cid];
+        let mut result = Vec::new();
+        while let Some(id) = pending.pop() {
+            if result.contains(&id) {
+                continue;
             }
-            cur = self.classes[c.0 as usize].base_class;
+            result.push(id);
+            let cls = &self.classes[id.0 as usize];
+            pending.extend(cls.virtual_bases.iter().rev().map(|b| b.0));
+            pending.extend(cls.direct_bases().rev());
         }
-        false
+        result
+    }
+
+    pub(super) fn is_same_or_base_of(&self, base_cid: ClassId, derived_cid: ClassId) -> bool {
+        self.cumulative_base_offset(derived_cid, base_cid).is_some()
     }
 
     /// Byte offset of ancestor `base_cid` inside `derived_cid` (`None` if not a base).
@@ -1364,16 +1476,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         derived_cid: ClassId,
         base_cid: ClassId,
     ) -> Option<u32> {
-        let mut off = 0u32;
-        let mut cur = Some(derived_cid);
-        while let Some(c) = cur {
-            if c == base_cid {
-                return Some(off);
-            }
-            off += self.classes[c.0 as usize].base_byte_offset;
-            cur = self.classes[c.0 as usize].base_class;
+        if derived_cid == base_cid {
+            return Some(0);
         }
-        None
+        let cls = &self.classes[derived_cid.0 as usize];
+        for &(vbase, offset) in &cls.virtual_bases {
+            if let Some(off) = self.cumulative_base_offset(vbase, base_cid) {
+                return Some(offset + off);
+            }
+        }
+        if let Some(primary) = cls.base_class
+            && let Some(off) = self.cumulative_base_offset(primary, base_cid)
+        {
+            return Some(cls.base_byte_offset + off);
+        }
+        cls.secondary_bases.iter().find_map(|&(id, offset)| {
+            self.cumulative_base_offset(id, base_cid).map(|off| offset + off)
+        })
     }
 
     /// Look up a member type alias, alias template, or member enum on `cid` or any of its base classes.
@@ -1391,6 +1510,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if raw_targs.is_none() {
                 if let Some(ty) = self.classes[c.0 as usize].type_aliases.get(member_name) {
                     return Ok(Some(ty.clone()));
+                }
+                if self.classes[c.0 as usize].deferred_aliases.contains_key(member_name) {
+                    self.before_declaration();
+                    let expr = self.classes[c.0 as usize].deferred_aliases.remove(member_name).unwrap();
+                    let ns = self.classes[c.0 as usize].ns_path.clone();
+                    let env = self.classes[c.0 as usize].subst_env.clone();
+                    let result = self.resolve_type_expr(&expr, &ns, Some(c), &env);
+                    let cls = &mut self.classes[c.0 as usize];
+                    match result {
+                        Ok(ty) => {
+                            cls.type_aliases.insert(member_name.to_string(), ty.clone());
+                            return Ok(Some(ty));
+                        }
+                        Err(e) => {
+                            cls.deferred_aliases.insert(member_name.to_string(), expr);
+                            return Err(e);
+                        }
+                    }
                 }
                 if let Some(&eid) = self.classes[c.0 as usize].member_enums.get(member_name) {
                     return Ok(Some(CxxType::Enum(eid)));
@@ -1417,10 +1554,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return Ok(Some(resolved));
                 }
             }
-            let owner_fq = join_ns_name(
-                &self.classes[c.0 as usize].ns_path,
-                &self.classes[c.0 as usize].name,
-            );
+            let owner_fq = &self.classes[c.0 as usize].canonical_key;
             let nested_fq = format!("{owner_fq}::{member_name}");
             if self.class_groups.contains_key(&nested_fq) {
                 let nested_cid = self.instantiate_or_get_class(
@@ -1431,6 +1565,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     caller_env,
                 )?;
                 return Ok(Some(CxxType::Class(nested_cid)));
+            }
+            let cls = &self.classes[c.0 as usize];
+            let extra = cls.secondary_bases.iter().chain(&cls.virtual_bases)
+                .map(|&(id, _)| id).collect::<Vec<_>>();
+            for extra_id in extra {
+                if let Some(ty) = self.lookup_class_member_type(extra_id, member_name, raw_targs,
+                    caller_ns, caller_class, caller_env)? {
+                    return Ok(Some(ty));
+                }
             }
             cur = self.classes[c.0 as usize].base_class;
         }
@@ -1512,6 +1655,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 cur_align.max(req_align)
             };
             if new_align != cur_align {
+                self.before_declaration();
                 let mut cloned_hir = self.types.structs[cur_sid.0 as usize].clone();
                 cloned_hir.name = format!("{}_al{new_align}", cloned_hir.name);
                 cloned_hir.layout.align = new_align;
@@ -1801,14 +1945,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         caller_class: Option<ClassId>,
         caller_env: &TemplateSubstEnv,
     ) -> Result<Option<CxxType>, String> {
-        let candidates = if global_root {
-            vec![single_or_rel.to_string()]
-        } else {
-            self.search_namespaces(ns)
-                .into_iter()
-                .map(|p| join_ns_name(&p, single_or_rel))
-                .collect()
-        };
+        let mut candidates = Vec::new();
+        let paths = if global_root { vec![Vec::new()] } else { self.search_namespaces(ns) };
+        for prefix in paths {
+            candidates.push(join_ns_name(&prefix, single_or_rel));
+            if raw_targs.is_some()
+                && let Some(list) = self.using_funcs.get(&prefix.join("::"))
+            {
+                for (owner, name) in list {
+                    if name == single_or_rel {
+                        candidates.push(join_ns_name(owner, name));
+                    }
+                }
+            }
+        }
         for cand in candidates {
             if raw_targs.is_none()
                 && let Some(ty) = self.resolved_aliases.get(&cand)
@@ -2116,7 +2266,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return Ok(bound.clone());
                     }
                     // 2. Enclosing class self-name, inherited member `using`/`typedef` alias, or member enum
-                    if let Some(cid) = cur_class {
+                    let mut class = cur_class;
+                    while let Some(cid) = class {
                         if self.classes[cid.0 as usize].name == single {
                             return Ok(CxxType::Class(cid));
                         }
@@ -2125,6 +2276,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         {
                             return Ok(mty);
                         }
+                        class = self.classes[cid.0 as usize].enclosing_class;
                     }
                     // 3. Namespace/global `using` / `typedef` alias or enum
                     if let Some(aty) =
@@ -2223,6 +2375,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return Ok(CxxType::Class(cid));
                 }
 
+                // libstdc++'s GNU locale ABI unconditionally names this glibc
+                // opaque pointer even when strict feature macros hide the typedef.
+                if qn.as_single_ident() == Some("__locale_t") {
+                    return Ok(CxxType::Ptr(Box::new(CxxType::void())));
+                }
                 // Fallback standard LP64 `<cstddef>` / `<cstdint>` fixed-width typedefs (`size_t`, `std::size_t`, `uint64_t`, ...)
                 // when no explicit header `typedef` / `using` was declared in the TU!
                 if qn.segments.iter().all(|(_, ta)| ta.is_none()) {
@@ -2737,11 +2894,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxType::Class(cid) => {
                 let cls = &self.classes[cid.0 as usize];
-                let mut segs: Vec<(String, Option<Vec<CxxTemplateArgExpr>>)> = cls
-                    .ns_path
-                    .iter()
-                    .map(|s| (s.clone(), None))
-                    .collect();
+                let mut segs = if let Some(owner) = cls.enclosing_class {
+                    let CxxTypeExpr::Named(qn) = self.cxx_type_to_expr(&CxxType::Class(owner)) else {
+                        unreachable!()
+                    };
+                    qn.segments
+                } else {
+                    cls.ns_path.iter().map(|s| (s.clone(), None)).collect()
+                };
                 let targs = cls.targs.as_ref().map(|ta| {
                     ta.iter()
                         .map(|a| match a {
@@ -2787,6 +2947,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     ) -> Result<(BuiltinType, i128), String> {
         let expr = match rarg {
             CxxTemplateArgExpr::Expr(e) => e.clone(),
+            // `T::pred<U>()` is syntactically ambiguous until the parameter
+            // kind is known. A function type cannot supply an integral NTTP.
+            CxxTemplateArgExpr::Type(CxxTypeExpr::Function { ret, params, .. })
+                if params.is_empty() && matches!(ret.as_ref(), CxxTypeExpr::Named(_)) =>
+            {
+                let CxxTypeExpr::Named(name) = ret.as_ref() else { unreachable!() };
+                CxxExpr::Call { callee: Box::new(CxxExpr::Name(name.clone())), args: Vec::new() }
+            }
             CxxTemplateArgExpr::Type(CxxTypeExpr::Named(qn)) => CxxExpr::Name(qn.clone()),
             other => {
                 return Err(format!(

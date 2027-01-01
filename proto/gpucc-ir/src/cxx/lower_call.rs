@@ -307,6 +307,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         let mut exp_args = self.compiler.expand_call_args(raw_args, &self.subst_env)?;
         if let CxxExpr::Name(qn) = callee_e
+            && qn.as_single_ident() == Some("__builtin_constant_p")
+        {
+            let [arg] = exp_args.as_slice() else {
+                return Err("`__builtin_constant_p` expects one argument".into());
+            };
+            // The operand is unevaluated. Never execute its side effects.
+            let known = self.eval_constexpr_in_scope(arg, scope).is_ok();
+            let op = self.push_op(HirOpKind::ConstInt(i64::from(known)), HirTypeTable::I32);
+            return Ok(LoweredVal { op, cxx_ty: CxxType::i32_ty(), is_lval: false, lval: None });
+        }
+        if let CxxExpr::Name(qn) = callee_e
             && qn.as_single_ident() == Some("__builtin_assume")
         {
             let names_local = self.lookup_local("__builtin_assume", scope).is_some();
@@ -424,6 +435,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             let base_val = self.lower_expr(base, scope, out)?;
             let (cid, base_ptr, allows_nc) = if *is_arrow {
+                let base_val = self.lower_arrow_receiver(base_val, scope, out)?;
                 let CxxType::Ptr(inner) = base_val.cxx_ty.non_ref().unqualified() else {
                     return Err("`->` method call base is not a pointer".to_string());
                 };
@@ -435,7 +447,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             } else {
                 let nc = !base_val.cxx_ty.non_ref().is_const_qualified();
                 let CxxType::Class(cid) = *base_val.cxx_ty.non_ref().unqualified() else {
-                    return Err("`.` method call base is not a struct/class".to_string());
+                    return Err(format!("`.` method call base for `{field}` is not a struct/class"));
                 };
                 let ptr = self.struct_addr_op(&base_val)?;
                 (cid, ptr, nc)
@@ -459,6 +471,24 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 cid
             };
 
+            // A named member may itself be a callable object. Use the
+            // already-evaluated receiver; don't repeat any side effects.
+            if template_args.is_none()
+                && let Some((owner, index, ty)) = self.compiler.find_field_in_hierarchy(lookup_cid, field)
+                && let CxxType::Class(callable) = ty.decay()
+            {
+                let obj = self.base_subobject_ptr(base_ptr, cid, owner);
+                let member = self.access_struct_field(obj, index, ty, true)?;
+                let fid = self.compiler.resolve_method_call_with_lvals(
+                    callable, "operator()", None, &arg_tys, &arg_lvals,
+                    allows_nc && !member.cxx_ty.non_ref().is_const_qualified(),
+                    &self.ns_path, self.enclosing_class, &self.subst_env,
+                )?;
+                let ptr = self.struct_addr_op(&member)?;
+                let target = self.compiler.func_instances[fid.0 as usize].enclosing_class.unwrap_or(callable);
+                let ptr = self.base_subobject_ptr(ptr, callable, target);
+                return self.emit_call_to_func_instance(fid, Some(ptr), &lowered_args, scope, out);
+            }
             let fid = self.compiler.resolve_method_call_with_lvals(
                 lookup_cid,
                 field,
@@ -771,8 +801,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     }
 
     fn class_hierarchy_has_method_named(&self, cid: ClassId, name: &str) -> bool {
-        let mut cur = Some(cid);
-        while let Some(c) = cur {
+        for c in self.compiler.class_lookup_order(cid) {
             if self.compiler.classes[c.0 as usize]
                 .method_ast_ids
                 .iter()
@@ -780,7 +809,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             {
                 return true;
             }
-            cur = self.compiler.classes[c.0 as usize].base_class;
         }
         false
     }
@@ -817,6 +845,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         )
     }
 
+    /// Keep scalar calls and atomics sequenced even when discarded, and
+    /// avoid emitting them twice when a result has multiple consumers.
+    fn materialize_builtin(
+        &mut self, op: HirOpId, ty: TypeId, scope: HirScopeId, out: &mut Vec<HirStmtId>,
+    ) -> HirOpId {
+        let name = self.fresh_tmp_name("builtin_result");
+        let sym = self.declare_raw_sym(name, ty, scope, false);
+        out.push(self.push_stmt(HirStmt::VarDecl { sym, init: Some(op) }, scope));
+        self.push_op(HirOpKind::Var(sym), ty)
+    }
+
     fn try_lower_cxx_compiler_builtin(
         &mut self,
         qn: &CxxQualName,
@@ -827,12 +866,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     ) -> Result<Option<LoweredVal>, String> {
         let is_std_addressof = qn.segments.len() == 2
             && qn.segments[0].0 == "std"
-            && qn.segments[1].0 == "addressof"
-            && self
-                .compiler
-                .func_by_short_name
-                .get("addressof")
-                .is_none_or(|v| v.is_empty());
+            && matches!(qn.segments[1].0.as_str(), "addressof" | "__addressof");
         let bname = if is_std_addressof {
             "__builtin_addressof"
         } else if qn.segments.len() == 1 && qn.segments[0].1.is_none() {
@@ -913,6 +947,114 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         match bname {
+            "fileno" if args.len() == 1 && self.compiler.alias_asts.contains_key("FILE")
+                && !self.compiler.func_by_short_name.contains_key(bname) => {
+                let ty = self.compiler.resolve_type_expr(
+                    &CxxTypeExpr::Named(CxxQualName::simple("FILE")), &[], None,
+                    &TemplateSubstEnv::default(),
+                )?;
+                if !matches!(args[0].cxx_ty.decay(), CxxType::Ptr(ref p) if p.unqualified() == &ty) {
+                    return Err("fileno expects a FILE pointer".into());
+                }
+                let pty = self.ops[args[0].op.0 as usize].ty;
+                let op = self.emit_runtime_call("fileno", HirTypeTable::I32, &[pty], &[args[0].op]);
+                Ok(Some(LoweredVal { op, cxx_ty: CxxType::i32_ty(), is_lval: false, lval: None }))
+            }
+            "__atomic_thread_fence" if args.len() == 1 => {
+                let op = self.push_op(HirOpKind::Fence, HirTypeTable::VOID);
+                out.push(self.push_stmt(HirStmt::Expr(op), scope));
+                Ok(Some(LoweredVal { op, cxx_ty: CxxType::void(), is_lval: false, lval: None }))
+            }
+            "__atomic_load_n" | "__atomic_fetch_add" | "__atomic_fetch_sub" | "__atomic_store_n"
+            | "__atomic_compare_exchange_n" | "__atomic_exchange_n" => {
+                let count = match bname {
+                    "__atomic_load_n" => 2,
+                    "__atomic_compare_exchange_n" => 6,
+                    _ => 3,
+                };
+                if args.len() != count {
+                    return Err(format!("`{bname}` expects {count} arguments"));
+                }
+                let CxxType::Ptr(pointee) = args[0].cxx_ty.decay() else {
+                    return Err(format!("`{bname}` expects a pointer"));
+                };
+                let ty = pointee.unqualified().clone();
+                let hir = ty.to_hir_type(&mut self.compiler.types, &self.compiler.classes, &self.compiler.enums);
+                let ptr = args[0].op;
+                if !matches!(self.compiler.types.get(hir), HirType::I8 | HirType::U8 | HirType::Bool
+                    | HirType::I16 | HirType::U16 | HirType::I32 | HirType::U32 | HirType::I64
+                    | HirType::U64 | HirType::Ptr(_))
+                {
+                    return Err(format!("`{bname}` requires an integer or pointer object"));
+                }
+                if bname == "__atomic_compare_exchange_n" {
+                    // Strong CAS is permitted for the weak form. As in the
+                    // C frontend, write back the observed value only on failure.
+                    if !matches!(args[1].cxx_ty.decay(), CxxType::Ptr(t) if t.unqualified() == &ty) {
+                        return Err("expected pointer to expected value in compare-exchange".into());
+                    }
+                    let address = args[1].op;
+                    let load = self.push_op(HirOpKind::Unary { op: HirUnaryOp::Deref, arg: address }, hir);
+                    let expected = self.materialize_builtin(load, hir, scope, out);
+                    let desired = self.coerce_cxx_scalar(&args[2], &ty);
+                    let cas = self.push_op(HirOpKind::AtomicCas { ptr, expected, desired }, hir);
+                    let old = self.materialize_builtin(cas, hir, scope, out);
+                    let cond = self.push_op(HirOpKind::Binary {
+                        op: HirBinOp::Eq, lhs: old, rhs: expected,
+                    }, HirTypeTable::I32);
+                    let write = self.push_stmt(HirStmt::Assign {
+                        target: HirLValue::Deref(address), value: old,
+                    }, scope);
+                    let else_slice = self.pack_slice(&[write]);
+                    out.push(self.push_stmt(HirStmt::If { cond, then_slice: (0, 0), else_slice }, scope));
+                    let op = self.coerce_hir_op(cond, HirTypeTable::I8);
+                    return Ok(Some(LoweredVal { op, cxx_ty: CxxType::bool_ty(), is_lval: false, lval: None }));
+                }
+                let kind = if bname == "__atomic_load_n" {
+                    HirOpKind::AtomicLoad { ptr }
+                } else {
+                    let val = self.coerce_cxx_scalar(&args[1], &ty);
+                    match bname {
+                        "__atomic_store_n" => {
+                            let op = self.push_op(HirOpKind::AtomicStore { ptr, val }, HirTypeTable::VOID);
+                            out.push(self.push_stmt(HirStmt::Expr(op), scope));
+                            return Ok(Some(LoweredVal { op, cxx_ty: CxxType::void(), is_lval: false, lval: None }));
+                        }
+                        "__atomic_exchange_n" => HirOpKind::AtomicXchg { ptr, val },
+                        "__atomic_fetch_sub" => HirOpKind::AtomicRmw { rmw_op: crate::mir::ATOMIC_RMW_SUB, ptr, val },
+                        _ => HirOpKind::AtomicFetchAdd { ptr, val },
+                    }
+                };
+                let call = self.push_op(kind, hir);
+                let op = self.materialize_builtin(call, hir, scope, out);
+                Ok(Some(LoweredVal { op, cxx_ty: ty, is_lval: false, lval: None }))
+            }
+            "__builtin_strlen" | "__builtin_memcpy" | "__builtin_memmove"
+            | "__builtin_memset" | "__builtin_memcmp" | "__builtin_memchr" => {
+                let ptr = self.compiler.types.intern_ptr(HirTypeTable::I8);
+                let mut params = vec![ptr];
+                if bname != "__builtin_strlen" {
+                    let fill = matches!(bname, "__builtin_memset" | "__builtin_memchr");
+                    params.push(if fill { HirTypeTable::I32 } else { ptr });
+                    params.push(HirTypeTable::U64);
+                }
+                if args.len() != params.len() {
+                    return Err(format!("`{bname}` expects {} arguments", params.len()));
+                }
+                let ty = match bname {
+                    "__builtin_strlen" => CxxType::Builtin(BuiltinType::ULong),
+                    "__builtin_memcmp" => CxxType::i32_ty(),
+                    _ => CxxType::Ptr(Box::new(CxxType::Builtin(BuiltinType::Void))),
+                };
+                let ret = ty.to_hir_type(&mut self.compiler.types, &self.compiler.classes, &self.compiler.enums);
+                let ops: Vec<_> = args.iter().zip(&params)
+                    .map(|(arg, &dest)| self.coerce_hir_op(arg.op, dest)).collect();
+                let call = self.emit_runtime_call(&bname["__builtin_".len()..], ret, &params, &ops);
+                // The result is often discarded, e.g. during vector relocation.
+                // Materialize the call exactly once even in an expression statement.
+                let op = self.materialize_builtin(call, ret, scope, out);
+                Ok(Some(LoweredVal { op, cxx_ty: ty, is_lval: false, lval: None }))
+            }
             "__builtin_addressof" => {
                 if args.len() != 1 {
                     return Err("`__builtin_addressof` expects 1 argument".to_string());
@@ -1505,6 +1647,49 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         out: &mut Vec<HirStmtId>,
     ) -> Result<LoweredVal, String> {
         let fi = self.compiler.func_instances[fid.0 as usize].clone();
+        // [dcl.fct.default] Evaluate omitted trailing arguments at each
+        // call, with names and template parameters bound at the declaration.
+        // In particular std::string::find defaults pos to 0 and substr/erase
+        // default their count to npos; dropping those arguments is an ABI bug.
+        let mut completed = Vec::new();
+        let args = if args.len() < fi.param_cxx_tys.len() {
+            completed.extend_from_slice(args);
+            let ast = &self.compiler.func_asts[fi.ast_idx];
+            let defaults: Vec<_> = ast.params.iter().skip(args.len())
+                .map(|p| p.default.clone()).collect();
+            let saved_ns = std::mem::replace(&mut self.ns_path, ast.ns_path.clone());
+            let saved_env = std::mem::replace(&mut self.subst_env, fi.subst_env.clone());
+            let saved_class = std::mem::replace(&mut self.enclosing_class, fi.enclosing_class);
+            let saved_this = self.this_sym.take();
+            let saved_default = std::mem::replace(&mut self.in_default_argument, true);
+            let result = defaults.iter().try_for_each(|arg| {
+                let expr = arg.as_ref().ok_or_else(|| format!("missing argument to `{}`", fi.mangled_name))?;
+                let init;
+                let expr = if let CxxExpr::InitList(items) = expr {
+                    let target = fi.param_cxx_tys[completed.len()].decay();
+                    init = CxxExpr::Construct {
+                        ty: self.compiler.cxx_type_to_expr(&target),
+                        args: items.iter().cloned().map(CxxCallArg::Single).collect(),
+                        is_brace: true,
+                    };
+                    &init
+                } else {
+                    expr
+                };
+                let value = self.lower_expr(expr, scope, out)?;
+                completed.push(value);
+                Ok::<_, String>(())
+            });
+            self.in_default_argument = saved_default;
+            self.this_sym = saved_this;
+            self.enclosing_class = saved_class;
+            self.subst_env = saved_env;
+            self.ns_path = saved_ns;
+            result?;
+            completed.as_slice()
+        } else {
+            args
+        };
         let mut staged_hir_args: Vec<HirOpId> = Vec::new();
 
         // 1. Hidden `__sret` pointer if `RetAbi::SretPtr`!
@@ -1860,7 +2045,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         }
                     }
                 }
-                LambdaCaptureItem::This => {}
+                LambdaCaptureItem::This => {
+                    let outer = self.lower_expr(&CxxExpr::This, scope, out)?;
+                    cap_fields.push(("this".into(), outer.cxx_ty, None));
+                    cap_init_ops.push(outer.op);
+                }
             }
         }
 
@@ -1979,15 +2168,21 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         let field_hir_indices: Vec<u16> = (0..cap_fields.len() as u16).collect();
         let canonical_key = join_ns_name(&self.ns_path, &closure_name);
+        // Pack substitution round-trips concrete types through type-ids.
+        // Closure types have no class template group: resolve their unique
+        // TU-local synthetic name back to the same ClassId.
+        self.compiler.resolved_aliases.insert(canonical_key.clone(), CxxType::Class(cid));
         self.compiler.classes.push(ConcreteClass {
             ns_path: self.ns_path.clone(),
             enclosing_class: None,
             name: closure_name.clone(),
             is_union: false,
             is_final: true,
+            secondary_bases: Vec::new(),
+            nonpublic_bases: Vec::new(),
+            virtual_bases: Vec::new(),
             base_class: None,
             base_byte_offset: 0,
-            base_hir_field_idx: None,
             first_own_hir_field_idx: 0,
             is_polymorphic: false,
             has_virtual_dtor: false,
@@ -2005,6 +2200,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             has_bitfields: false,
             static_consts: FxHashMap::default(),
             type_aliases: FxHashMap::default(),
+            deferred_aliases: FxHashMap::default(),
             member_alias_alignments: FxHashMap::default(),
             alias_templates: Vec::new(),
             member_enums: FxHashMap::default(),
@@ -2013,6 +2209,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             dtor_mangled_d2: None,
             is_complete: true,
             copy_info: None,
+            using_members: Vec::new(),
             method_ast_ids: vec![op_ast_idx],
             subst_env: self.subst_env.clone(),
         });

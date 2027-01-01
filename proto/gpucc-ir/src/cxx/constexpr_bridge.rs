@@ -255,16 +255,38 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             .unwrap_or(ConstIntKind::I32);
                         return Ok(ConstExpr::Lit(ConstVal::typed_int(v, ck)));
                     }
-                    if let Some(cid) = cur_class
-                        && let Some((_, val)) = self.find_static_const_in_hierarchy(cid, single)
-                    {
-                        return Ok(ConstExpr::Lit(val));
+                    let mut owner = cur_class;
+                    while let Some(cid) = owner {
+                        if let Some((_, val)) = self.find_static_const_in_hierarchy(cid, single) {
+                            return Ok(ConstExpr::Lit(val));
+                        }
+                        owner = self.classes[cid.0 as usize].enclosing_class;
                     }
                     for pfx in self.search_namespaces(ns) {
                         let cand = join_ns_name(&pfx, single);
                         if let Some(v) = self.const_env.get_const(&cand) {
                             return Ok(ConstExpr::Lit(v.clone()));
                         }
+                    }
+                    for prefix in self.search_namespaces(ns) {
+                        if let Some(imports) = self.using_funcs.get(&prefix.join("::")) {
+                            for (target, name) in imports {
+                                if name == single
+                                    && let Some(v) = self.const_env.get_const(&join_ns_name(target, name))
+                                {
+                                    return Ok(ConstExpr::Lit(v.clone()));
+                                }
+                            }
+                        }
+                    }
+                    // Both LP64 host targets have native atomics through 64 bits.
+                    // Preprocessed input can retain these GCC built-in constants.
+                    if let Some(kind) = single.strip_prefix("__GCC_ATOMIC_")
+                        .and_then(|s| s.strip_suffix("_LOCK_FREE"))
+                        && matches!(kind, "BOOL" | "CHAR" | "CHAR16_T" | "CHAR32_T" | "WCHAR_T"
+                            | "SHORT" | "INT" | "LONG" | "LLONG" | "POINTER")
+                    {
+                        return Ok(ConstExpr::Lit(ConstVal::i32(2)));
                     }
                     if let Some((bval, _)) = lookup_builtin_cuda_constant(single) {
                         return Ok(ConstExpr::Lit(ConstVal::i32(bval as i32)));
@@ -309,16 +331,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         if let Some((owner_cid, hir_fidx, _)) =
                             self.find_field_in_hierarchy(cid, member)
                         {
-                            if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                            if hir_fidx.is_bitfield() {
                                 return Err(
                                     "cannot form pointer-to-member to bit-field".to_string()
                                 );
                             }
                             let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
-                            let sid = self.classes[owner_cid.0 as usize].struct_id;
-                            let field_off =
-                                self.types.structs[sid.0 as usize].layout.field_offsets
-                                    [hir_fidx as usize];
+                            let field_off = self.field_byte_offset(hir_fidx);
                             let total_off = i64::from(base_off + field_off);
                             return Ok(ConstExpr::Lit(ConstVal::i64(total_off)));
                         }
@@ -354,6 +373,27 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let cop = op
                     .to_const_binop()
                     .ok_or_else(|| format!("unsupported binary `{op:?}` in constexpr"))?;
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne)
+                    && matches!(&**lhs, CxxExpr::Construct { .. } | CxxExpr::Call { .. })
+                    && let Some(opk) = op.to_operator_kind()
+                    && let Some(left) = self.approx_constexpr_class(lhs, ns, cur_class, env)
+                    && let Some(right) = self.approx_constexpr_class(rhs, ns, cur_class, env)
+                {
+                    let name = CxxQualName::simple(super::lower_expr::operator_func_name(opk));
+                    let args = [CxxType::Class(left), CxxType::Class(right)];
+                    let inst = self.resolve_free_or_static_call(
+                        &name, &args, &[false, false], ns, cur_class, env,
+                    )?;
+                    self.ensure_constexpr_func_registered(inst)?;
+                    let callee = self.func_instances[inst.0 as usize].mangled_name.clone();
+                    return Ok(ConstExpr::Call {
+                        callee,
+                        args: vec![
+                            self.lower_to_const_expr(lhs, ns, cur_class, env)?,
+                            self.lower_to_const_expr(rhs, ns, cur_class, env)?,
+                        ],
+                    });
+                }
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
                     let empty_locals = FxHashMap::default();
                     let lhs_pdm = self
@@ -392,7 +432,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 then_expr: Box::new(self.lower_to_const_expr(then_e, ns, cur_class, env)?),
                 else_expr: Box::new(self.lower_to_const_expr(else_e, ns, cur_class, env)?),
             }),
-            CxxExpr::Cast { ty, expr: inner } => {
+            CxxExpr::Cast { ty, expr: inner, .. } => {
                 let cty = self.resolve_type_expr(ty, ns, cur_class, env)?;
                 if cty.is_member_data_ptr() && matches!(inner.as_ref(), CxxExpr::Nullptr) {
                     return Ok(ConstExpr::Lit(ConstVal::i64(-1)));
@@ -629,6 +669,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxExpr::Construct { ty, args, .. } => {
                 let cty = self.resolve_type_expr(ty, ns, cur_class, env)?;
                 if let CxxType::Class(cid) = cty.unqualified() {
+                    if let [CxxCallArg::Single(arg)] = args.as_slice()
+                        && self.approx_constexpr_class(arg, ns, cur_class, env) == Some(*cid)
+                        && !self.class_copy_info(*cid).nontrivial
+                    {
+                        return self.lower_to_const_expr(arg, ns, cur_class, env);
+                    }
                     return self.const_struct_init(*cid, args, ns, cur_class, env);
                 }
                 if let Some(first) = args.first() {
@@ -721,6 +767,17 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         env: &TemplateSubstEnv,
     ) -> Option<ClassId> {
         match expr {
+            CxxExpr::Call { .. } | CxxExpr::Name(_) => {
+                let params = match &self.fn_param_scope {
+                    Some((owner, locals)) if *owner == cur_class => locals.clone(),
+                    _ => FxHashMap::default(),
+                };
+                let ty = self.infer_expr_type_light(expr, &params, ns, cur_class, env).ok()?;
+                match ty.decay() {
+                    CxxType::Class(cid) => Some(cid),
+                    _ => None,
+                }
+            }
             CxxExpr::Construct { ty, .. } => {
                 match self.resolve_type_expr(ty, ns, cur_class, env).ok()?.unqualified() {
                     CxxType::Class(cid) => Some(*cid),
@@ -792,6 +849,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(());
         }
         self.enter_instantiation(&sym)?;
+        self.before_declaration();
         let res = self.register_constexpr_func_body(inst_id, sym);
         self.inst_nest_depth -= 1;
         res
@@ -822,20 +880,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         });
         let mut c_stmts = Vec::new();
         let saved_ret = self.constexpr_ret_ty.replace(fi.ret_cxx_ty.clone());
-        for st in body_stmts {
-            if let Err(e) = self.lower_stmt_to_const(
-                st,
-                &ast.ns_path,
-                fi.enclosing_class,
-                &fi.subst_env,
-                &mut c_stmts,
-            ) {
-                self.constexpr_ret_ty = saved_ret;
-                self.const_env.funcs.remove(&sym);
-                return Err(e);
+        let locals = fi.expanded_param_names.iter().cloned()
+            .zip(fi.param_cxx_tys.iter().cloned()).collect();
+        let saved = self.fn_param_scope.replace((fi.enclosing_class, locals));
+        let mut env = fi.subst_env.clone();
+        let result = body_stmts.iter().try_for_each(|st| {
+            if let CxxStmt::UsingAlias { name, target, .. } = st {
+                let ty = self.resolve_type_expr(target, &ast.ns_path, fi.enclosing_class, &env)?;
+                env.types.insert(name.clone(), ty);
+                return Ok(());
             }
-        }
+            self.lower_stmt_to_const(st, &ast.ns_path, fi.enclosing_class, &env, &mut c_stmts)
+        });
+        self.fn_param_scope = saved;
         self.constexpr_ret_ty = saved_ret;
+        if let Err(e) = result {
+            self.const_env.funcs.remove(&sym);
+            return Err(e);
+        }
         self.const_env.register_func(ConstFuncDef {
             symbol: sym,
             params: c_params,
@@ -1368,6 +1430,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             let new_ta = seg_ta.as_ref().map(|list| {
                 list.iter()
                     .map(|a| match a {
+                        CxxTemplateArgExpr::Type(CxxTypeExpr::Named(qn))
+                            if qn.as_single_ident().is_some_and(|id| env.nttp_packs.contains_key(id)) =>
+                        {
+                            // A bare identifier in an ambiguous template argument
+                            // was parsed as a type. `get<I>(t)...` expands I as
+                            // the value of the corresponding non-type parameter.
+                            CxxTemplateArgExpr::Expr(self.subst_pack_elem(
+                                &CxxExpr::Name(qn.clone()), elem_idx, env,
+                            ))
+                        }
                         CxxTemplateArgExpr::Type(t) => {
                             CxxTemplateArgExpr::Type(self.subst_type_pack_elem(t, elem_idx, env))
                         }
@@ -1423,9 +1495,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 then_e: Box::new(self.subst_pack_elem(then_e, elem_idx, env)),
                 else_e: Box::new(self.subst_pack_elem(else_e, elem_idx, env)),
             },
-            CxxExpr::Cast { ty, expr: e } => {
+            CxxExpr::Cast { kind, ty, expr: e } => {
                 let sub_ty = self.subst_type_pack_elem(ty, elem_idx, env);
                 CxxExpr::Cast {
+                    kind: *kind,
                     ty: sub_ty,
                     expr: Box::new(self.subst_pack_elem(e, elem_idx, env)),
                 }
@@ -1729,15 +1802,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             self.classes[cid.0 as usize].canonical_key
                         ));
                     };
-                    if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                    if hir_fidx.is_bitfield() {
                         return Err(format!(
                             "cannot apply `__builtin_offsetof` to bit-field `{fname}`"
                         ));
                     }
                     let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
-                    let owner_sid = self.classes[owner_cid.0 as usize].struct_id;
-                    let field_off =
-                        self.types.structs[owner_sid.0 as usize].layout.field_offsets[hir_fidx as usize];
+                    let field_off = self.field_byte_offset(hir_fidx);
                     total_off = total_off
                         .checked_add(u64::from(base_off) + u64::from(field_off))
                         .ok_or_else(|| "`__builtin_offsetof` byte offset overflow".to_string())?;

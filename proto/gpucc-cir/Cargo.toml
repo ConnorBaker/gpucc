@@ -1,0 +1,14 @@
+[package]
+name = "gpucc-cir"
+version = "0.1.0"
+edition = "2024"
+description = "MLIR/ClangIR-inspired unboxed C/C++/CUDA high-level IR dialect, unified AffineAlign record layout algebra, bidirectional typechecker, nanopass framework, and declarative TargetAbi classifier"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "gpucc_cir"
+path = "src/lib.rs"
+
+[dependencies]
+gpucc-algebra = { path = "../gpucc-algebra" }
+rustc-hash.workspace = true

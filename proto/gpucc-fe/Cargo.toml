@@ -1,0 +1,11 @@
+[package]
+name = "gpucc-fe"
+version = "0.1.0"
+edition = "2024"
+description = "Token-stream GNU C, C++ and CUDA frontend for gpucc-ir"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+gpucc-preproc = { path = "../gpucc-preproc" }
+gpucc-ir = { path = "../gpucc-ir" }
+rustc-hash.workspace = true

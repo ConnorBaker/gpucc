@@ -186,17 +186,25 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
         let arg_tys: Vec<CxxType> = lowered_args.iter().map(|v| v.cxx_ty.clone()).collect();
         let arg_lvals: Vec<bool> = lowered_args.iter().map(|v| v.is_lval).collect();
-        let ctor_fid = self
-            .compiler
-            .resolve_constructor_call(
-                cid,
-                &arg_tys,
-                &arg_lvals,
-                &self.ns_path,
-                self.enclosing_class,
-                &self.subst_env,
+        let selected = self.compiler.resolve_constructor_call(
+            cid, &arg_tys, &arg_lvals, &self.ns_path, self.enclosing_class, &self.subst_env,
+        );
+        // A wrapper with `using Base::Base` and no other subobjects can
+        // directly initialize its sole base with the inherited constructor.
+        let cls = &self.compiler.classes[cid.0 as usize];
+        if matches!(&selected, Err(e) if e.starts_with("no matching"))
+            && cls.fields.is_empty() && cls.secondary_bases.is_empty() && !cls.is_polymorphic
+            && let Some(base) = cls.base_class
+            && cls.using_members.contains(&self.compiler.classes[base.0 as usize].name)
+            && let Some(inherited) = self.compiler.resolve_constructor_call(
+                base, &arg_tys, &arg_lvals, &self.ns_path, self.enclosing_class, &self.subst_env,
             )?
-            .ok_or_else(|| "class declares constructors but none was found".to_string())?;
+        {
+            let ptr = self.base_subobject_ptr(dest_ptr, cid, base);
+            self.emit_call_to_func_instance(inherited, Some(ptr), &lowered_args, scope, out)?;
+            return Ok(());
+        }
+        let ctor_fid = selected?.ok_or_else(|| "class declares constructors but none was found".to_string())?;
         let _ =
             self.emit_call_to_func_instance(ctor_fid, Some(dest_ptr), &lowered_args, scope, out)?;
         Ok(())
@@ -240,7 +248,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let sty = self.compiler.classes[cid.0 as usize].hir_ty;
         let sid = self.compiler.classes[cid.0 as usize].struct_id;
         let base_cid_opt = self.compiler.classes[cid.0 as usize].base_class;
-        let base_hir_fidx = self.compiler.classes[cid.0 as usize].base_hir_field_idx;
         let is_poly = self.compiler.classes[cid.0 as usize].is_polymorphic;
         let cls_field_indices = self.compiler.classes[cid.0 as usize].field_hir_indices.clone();
         let cls_fields = self.compiler.classes[cid.0 as usize].fields.clone();
@@ -268,21 +275,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             if is_poly {
                 self.emit_store_vptr(dest_ptr, cid, scope, out);
-            } else {
-                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
-                out.push(self.push_stmt(
-                    HirStmt::Assign {
-                        target: HirLValue::Field {
-                            base: dest_ptr,
-                            struct_id: sid,
-                            field_idx: 0,
-                            is_arrow: true,
-                        },
-                        value: z,
-                    },
-                    scope,
-                ));
             }
+            // The dummy HIR byte gives complete empty objects a distinct
+            // address; it must never be written through an overlapping base.
             return Ok(());
         }
 
@@ -371,7 +366,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         // 1. Initialize base subobject first (if any)!
         let mut field_args = exp_args;
-        if let Some(bcid) = base_cid_opt {
+        let bases: Vec<_> = self.compiler.classes[cid.0 as usize].direct_bases().collect();
+        for bcid in bases {
             let base_ptr = self.base_subobject_ptr(dest_ptr, cid, bcid);
             if is_brace && !field_args.is_empty() && matches!(field_args[0], CxxExpr::InitList(_)) {
                 let CxxExpr::InitList(ref sub_elems) = field_args[0] else {
@@ -416,20 +412,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         // 2. Initialize primary `vptr` to `&_ZTV<cid> + 16`!
         if is_poly {
             self.emit_store_vptr(dest_ptr, cid, scope, out);
-        } else if cls_fields.is_empty() && base_hir_fidx.is_none() {
-            let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
-            out.push(self.push_stmt(
-                HirStmt::Assign {
-                    target: HirLValue::Field {
-                        base: dest_ptr,
-                        struct_id: sid,
-                        field_idx: 0,
-                        is_arrow: true,
-                    },
-                    value: z,
-                },
-                scope,
-            ));
         }
 
         if !is_brace && field_args.len() > cls_fields.len() {
@@ -442,7 +424,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         // 3. Initialize own fields!
         let single_field_arg = field_args.len() == 1 && base_cid_opt.is_none();
+        let is_union = self.compiler.classes[cid.0 as usize].is_union;
+        let active = if is_union && field_args.is_empty() {
+            cls_fields.iter().position(|(_, _, def)| def.is_some()).unwrap_or(0)
+        } else {
+            0
+        };
         for (fidx, (_fname, fty, def_init)) in cls_fields.iter().enumerate() {
+            // [dcl.init.aggr] Do not zero-initialize a second variant over
+            // the member selected by the initializer.
+            if is_union && fidx != active {
+                continue;
+            }
             let f_hir = fty.to_hir_type(
                 &mut self.compiler.types,
                 &self.compiler.classes,
@@ -729,6 +722,64 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         Ok(())
     }
 
+    /// A mem-initializer can name an injected member directly. Select the
+    /// active union variant before recursively initializing anonymous structs
+    /// in declaration order, not mem-initializer-list order.
+    fn init_anonymous_members(
+        &mut self,
+        ptr: HirOpId,
+        cid: ClassId,
+        inits: &[MemberInit],
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<(), String> {
+        let cls = &self.compiler.classes[cid.0 as usize];
+        let fields = cls.fields.clone();
+        let indices = cls.field_hir_indices.clone();
+        let sid = cls.struct_id;
+        let mut active = None;
+        if cls.is_union {
+            for (i, (name, ty, _)) in fields.iter().enumerate() {
+                let selected = inits.iter().any(|init| {
+                    let Some(n) = init.target.as_single_ident() else { return false };
+                    name == n || (name.is_empty() && matches!(ty.unqualified(), CxxType::Class(inner)
+                        if self.compiler.find_field_in_hierarchy(*inner, n).is_some()))
+                });
+                if selected && active.replace(i).is_some() {
+                    return Err("multiple initializers for anonymous union".into());
+                }
+            }
+            active = active.or_else(|| fields.iter().position(|(_, _, def)| def.is_some()));
+            if active.is_none() { return Ok(()); }
+        }
+        for (i, (name, ty, def)) in fields.iter().enumerate() {
+            if active.is_some_and(|idx| idx != i) { continue; }
+            let init = inits.iter().find(|mi| mi.target.as_single_ident() == Some(name.as_str()));
+            let init_scope = self.push_scope(Some(scope));
+            if let CxxType::Class(child) = *ty.unqualified() {
+                let lv = HirLValue::Field { base: ptr, struct_id: sid, field_idx: indices[i], is_arrow: true };
+                let addr = self.address_of_lvalue(&lv, self.compiler.classes[child.0 as usize].hir_ty);
+                if name.is_empty() {
+                    self.init_anonymous_members(addr, child, inits, init_scope, out)?;
+                } else if let Some(mi) = init {
+                    self.construct_class_at(addr, child, &mi.args, mi.is_brace, init_scope, out)?;
+                } else if let Some(e) = def {
+                    self.init_class_at(addr, child, e, init_scope, out)?;
+                } else {
+                    self.construct_class_at(addr, child, &[], false, init_scope, out)?;
+                }
+            } else {
+                let args = init.map(|mi| self.compiler.expand_call_args(&mi.args, &self.subst_env)).transpose()?;
+                let expr = args.as_ref().map(|a| CxxExpr::InitList(a.clone()));
+                self.init_aggregate_trailing_field(
+                    ptr, sid, indices[i], ty, expr.as_ref().or(def.as_ref()), false, init_scope, out,
+                )?;
+            }
+            self.emit_scope_exit_raii(init_scope, out);
+        }
+        Ok(())
+    }
+
     /// Coerce a lowered non-class initializer value to `target_ty` (handling 16-byte `__cxx_pmf16`
     /// member-function pointers — including `nullptr` `{0, 0}` and `Base -> Derived` `this` adjustment —
     /// as well as `-1` `nullptr` data-member pointers and scalars).
@@ -775,6 +826,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         {
             let elems = self.expand_init_list_elems(raw_elems)?;
             return self.build_cxx_vector_init_op(target_ty, &elems, true, scope, out);
+        }
+        if let CxxExpr::InitList(items) = e {
+            return match items.as_slice() {
+                [] => {
+                    let hir = target_ty.to_hir_type(
+                        &mut self.compiler.types, &self.compiler.classes, &self.compiler.enums,
+                    );
+                    Ok(self.value_init_nonclass_op(target_ty, hir, scope, out))
+                }
+                [single] => self.lower_and_coerce_nonclass_init(single, target_ty, scope, out),
+                _ => Err("too many initializers for a scalar".into()),
+            };
         }
         let val = self.lower_expr(e, scope, out)?;
         self.coerce_nonclass_val(&val, target_ty, scope, out)
@@ -1243,11 +1306,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         let is_destructor_fn = matches!(ast.special, FuncSpecialKind::Destructor);
 
+        let lexical_class = fi.enclosing_class.or_else(|| self.func_friend_class.get(&fi.ast_idx).copied());
         let mut lowerer = FuncLowerer {
             compiler: self,
             inst_id: fid,
             ns_path: ast.ns_path.clone(),
-            enclosing_class: fi.enclosing_class,
+            enclosing_class: lexical_class,
             func_exec_space: fi.exec_space,
             is_destructor_fn,
             subst_env: fi.subst_env.clone(),
@@ -1256,6 +1320,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             hir_ret_ty,
             sret_sym: None,
             this_sym: None,
+            in_default_argument: false,
             body_root_scope: None,
             nrvo_candidate,
             nrvo_active: false,
@@ -1364,14 +1429,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             && let (Some(cid), Some(tsym)) = (fi.enclosing_class, lowerer.this_sym)
         {
             let sid = lowerer.compiler.classes[cid.0 as usize].struct_id;
-            let base_cid_opt = lowerer.compiler.classes[cid.0 as usize].base_class;
+            let bases: Vec<_> = lowerer.compiler.classes[cid.0 as usize].direct_bases().collect();
             let cls_field_indices =
                 lowerer.compiler.classes[cid.0 as usize].field_hir_indices.clone();
             let cls_fields = lowerer.compiler.classes[cid.0 as usize].fields.clone();
             let this_pty = lowerer.symbols[tsym.0 as usize].ty;
 
             // (1) Base subobject constructor chaining!
-            if let Some(base_cid) = base_cid_opt {
+            for base_cid in bases {
                 let base_name = lowerer.compiler.classes[base_cid.0 as usize].name.clone();
                 let base_init = inits.iter().find(|mi| {
                     let is_own_field = mi
@@ -1381,7 +1446,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if is_own_field {
                         return false;
                     }
-                    if mi.target.segments.last().map(|(s, _)| s.as_str()) == Some(base_name.as_str())
+                    if mi.target.as_single_ident() == Some(base_name.as_str())
                     {
                         return true;
                     }
@@ -1457,6 +1522,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         },
                         sub_hir,
                     );
+                    if fname.is_empty() {
+                        lowerer.init_anonymous_members(sub_addr, sub_cid, inits, init_scope, &mut prologue_stmts)?;
+                        lowerer.emit_scope_exit_raii(init_scope, &mut prologue_stmts);
+                        continue;
+                    }
                     match (mem_init, def_e) {
                         (None, Some(de)) => lowerer.init_class_at(
                             sub_addr,

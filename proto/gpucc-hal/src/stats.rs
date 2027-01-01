@@ -2,12 +2,11 @@
 
 use crate::codec::Kernel;
 use gpucc_algebra::{
-    AffineAlign, BicyclicDyck, DfaEndo as AlgebraDfaEndo, EulerMonoid, LexEndo16, LivenessTransfer,
-    Opposite, PolyHashEndo64, ProductBicyclic,
+    AffineAlign, BicyclicDyck, EulerMonoid, LexEndo16, LivenessTransfer, Opposite, PolyHashEndo64,
+    ProductBicyclic,
 };
 use gpucc_ir::dyck::DyckMonoid;
 use gpucc_ir::expr_ansv::MinAnsvKey;
-use gpucc_ir::lexer::DfaEndo;
 use std::any::TypeId;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,10 +15,8 @@ use std::time::Duration;
 /// The monoid types gpucc-algebra / gpucc-ir passes hand to a `ComputeBackend`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MonoidClass {
-    /// Zero-copy `gpucc_algebra::LexEndo16` (or `gpucc_algebra::DfaEndo`), 16-state `u64` nibble endomorphism.
+    /// Pass 1's packed `gpucc_algebra::LexEndo16` and its `gpucc_algebra::DfaEndo` wrapper.
     LexEndo16,
-    /// `gpucc_ir::lexer::DfaEndo`, Pass 1 `[u8; 14]` lexical states.
-    DfaEndo,
     /// Zero-copy `gpucc_algebra::AffineAlign`, Pass 4 struct/section layout.
     AffineAlign,
     /// Zero-copy `gpucc_algebra::BicyclicDyck` (`gpucc_ir::dyck::Bicyclic`).
@@ -47,10 +44,9 @@ pub enum MonoidClass {
 }
 
 impl MonoidClass {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 13;
     pub const ALL: [Self; Self::COUNT] = [
         Self::LexEndo16,
-        Self::DfaEndo,
         Self::AffineAlign,
         Self::Bicyclic,
         Self::ProductBicyclic,
@@ -69,10 +65,8 @@ impl MonoidClass {
     /// falling back to `from_type_name` only for generic `FlaggedMonoid<T>` / `Opposite<T>` wrappers.
     pub fn of<M: 'static>() -> Self {
         let id = TypeId::of::<M>();
-        if id == TypeId::of::<LexEndo16>() || id == TypeId::of::<AlgebraDfaEndo>() {
+        if id == TypeId::of::<LexEndo16>() || id == TypeId::of::<gpucc_algebra::DfaEndo>() {
             Self::LexEndo16
-        } else if id == TypeId::of::<DfaEndo>() {
-            Self::DfaEndo
         } else if id == TypeId::of::<AffineAlign>() {
             Self::AffineAlign
         } else if id == TypeId::of::<BicyclicDyck>() {
@@ -103,7 +97,6 @@ impl MonoidClass {
             | "gpucc_algebra::lex::DfaEndo"
             | "gpucc_algebra::DfaEndo"
             | "gpucc_vk::monoid::LexEndo16" => Self::LexEndo16,
-            "gpucc_ir::lexer::DfaEndo" => Self::DfaEndo,
             "gpucc_algebra::layout::AffineAlign"
             | "gpucc_algebra::AffineAlign"
             | "gpucc_ir::layout_euler::AffineAlign" => Self::AffineAlign,
@@ -147,7 +140,7 @@ impl MonoidClass {
     /// The gpucc-vk kernel this monoid's scans can run on, if any.
     pub const fn kernel(self) -> Option<Kernel> {
         match self {
-            Self::LexEndo16 | Self::DfaEndo => Some(Kernel::LexEndo16),
+            Self::LexEndo16 => Some(Kernel::LexEndo16),
             Self::AffineAlign => Some(Kernel::AffineAlign),
             Self::Bicyclic | Self::ProductBicyclic => Some(Kernel::BicyclicDyck),
             Self::PolyHashEndo64 | Self::EulerMonoid => Some(Kernel::PolyHashEndo64),
@@ -164,7 +157,6 @@ impl MonoidClass {
     pub const fn label(self) -> &'static str {
         match self {
             Self::LexEndo16 => "algebra::LexEndo16",
-            Self::DfaEndo => "lexer::DfaEndo",
             Self::AffineAlign => "layout_euler::AffineAlign",
             Self::Bicyclic => "dyck::Bicyclic",
             Self::ProductBicyclic => "dyck::ProductBicyclic",
@@ -551,8 +543,8 @@ mod tests {
     #[test]
     fn record_snapshot_and_reset() {
         let stats = BackendStats::default();
-        stats.record(MonoidClass::DfaEndo, Route::Gpu, 100);
-        stats.record(MonoidClass::DfaEndo, Route::Gpu, 40);
+        stats.record(MonoidClass::LexEndo16, Route::Gpu, 100);
+        stats.record(MonoidClass::LexEndo16, Route::Gpu, 40);
         stats.record(MonoidClass::DyckMonoid, Route::CpuNoKernel, 7);
         stats.record_buffer(false);
         stats.record_buffer(true);
@@ -560,7 +552,7 @@ mod tests {
         let snap = stats.snapshot();
         assert_eq!(snap.gpu_scans(), 2);
         assert_eq!(snap.gpu_elements(), 140);
-        assert_eq!(snap.class(MonoidClass::DfaEndo).max_len, 100);
+        assert_eq!(snap.class(MonoidClass::LexEndo16).max_len, 100);
         assert_eq!(snap.cpu_no_kernel_scans(), 1);
         assert_eq!(snap.cpu_calls(), 1);
         assert_eq!(snap.total_calls(), 3);
@@ -571,7 +563,7 @@ mod tests {
         assert_eq!(snap.last_gpu_error.as_deref(), Some("boom"));
         let text = snap.to_string();
         assert!(
-            text.contains("lexer::DfaEndo") && text.contains("cpu:no-kernel"),
+            text.contains("algebra::LexEndo16") && text.contains("cpu:no-kernel"),
             "{text}"
         );
         stats.reset();

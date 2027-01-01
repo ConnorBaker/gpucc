@@ -625,8 +625,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if cls.is_union || cls.is_polymorphic || !cls.fields.is_empty() {
             return false;
         }
-        cls.base_class
-            .is_none_or(|bc| self.type_is_empty(&CxxType::Class(bc)))
+        cls.direct_bases().all(|bc| self.type_is_empty(&CxxType::Class(bc)))
     }
 
     fn type_has_trivial_destructor(&self, ty: &CxxType) -> bool {
@@ -719,9 +718,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if cinfo.copy_deleted && cinfo.move_deleted && copy_assign_del && move_assign_del {
                     return false;
                 }
-                if let Some(bcid) = self.classes[cid.0 as usize].base_class
-                    && !self.type_is_trivially_copyable(&CxxType::Class(bcid))
-                {
+                let bases: Vec<_> = self.classes[cid.0 as usize].direct_bases().collect();
+                if bases.into_iter().any(|b| !self.type_is_trivially_copyable(&CxxType::Class(b))) {
                     return false;
                 }
                 for (_, fty, _) in self.classes[cid.0 as usize].fields.clone() {
@@ -782,9 +780,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return false;
                     }
                 }
-                if let Some(bcid) = self.classes[cid.0 as usize].base_class
-                    && !self.type_is_trivially_default_constructible(&CxxType::Class(bcid))
-                {
+                let bases: Vec<_> = self.classes[cid.0 as usize].direct_bases().collect();
+                if bases.into_iter().any(|b| !self.type_is_trivially_default_constructible(&CxxType::Class(b))) {
                     return false;
                 }
                 for (_, fty, _) in self.classes[cid.0 as usize].fields.clone() {
@@ -800,18 +797,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     fn type_is_trivial(&mut self, ty: &CxxType) -> bool {
         self.type_is_trivially_copyable(ty) && self.type_is_trivially_default_constructible(ty)
-    }
-
-    fn count_classes_with_own_fields_in_hierarchy(&self, cid: ClassId) -> usize {
-        let mut count = 0usize;
-        let mut cur = Some(cid);
-        while let Some(c) = cur {
-            if !self.classes[c.0 as usize].fields.is_empty() {
-                count += 1;
-            }
-            cur = self.classes[c.0 as usize].base_class;
-        }
-        count
     }
 
     fn type_is_standard_layout(&self, ty: &CxxType) -> bool {
@@ -830,11 +815,28 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if cls.is_polymorphic {
                     return false;
                 }
-                if self.count_classes_with_own_fields_in_hierarchy(*cid) > 1 {
-                    return false;
+                // [class.prop] All data members must originate in a single
+                // class, and there may be at most one base of a given type.
+                let mut seen = Vec::new();
+                let mut has_data = !cls.fields.is_empty();
+                for base in cls.direct_bases() {
+                    if !self.type_is_standard_layout(&CxxType::Class(base)) {
+                        return false;
+                    }
+                    for ancestor in self.class_lookup_order(base) {
+                        if seen.contains(&ancestor) {
+                            return false;
+                        }
+                        seen.push(ancestor);
+                        if !self.classes[ancestor.0 as usize].fields.is_empty() {
+                            if has_data { return false; }
+                            has_data = true;
+                        }
+                    }
                 }
-                if let Some(bcid) = cls.base_class
-                    && !self.type_is_standard_layout(&CxxType::Class(bcid))
+                if let Some((_, ty, _)) = cls.fields.first()
+                    && let CxxType::Class(first) = ty.unqualified()
+                    && seen.contains(first)
                 {
                     return false;
                 }
@@ -872,8 +874,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return false;
                 }
                 let mut leaf_bits = 0u64;
-                let mut cur = Some(cid);
-                while let Some(c) = cur {
+                for c in self.class_lookup_order(cid) {
                     let sid = self.classes[c.0 as usize].struct_id;
                     let f_indices = self.classes[c.0 as usize].field_hir_indices.clone();
                     for (idx, (_, fty, _)) in self.classes[c.0 as usize].fields.clone().into_iter().enumerate() {
@@ -889,7 +890,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             leaf_bits += u64::from(self.types.size_of(fh)) * 8;
                         }
                     }
-                    cur = self.classes[c.0 as usize].base_class;
                 }
                 let total_sz = self.types.size_of(self.classes[cid.0 as usize].hir_ty);
                 leaf_bits > 0 && leaf_bits == u64::from(total_sz) * 8
@@ -1200,6 +1200,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     }
 
     fn pick_best_candidate_raw(
+        &mut self,
+        candidates: &[usize],
+        enclosing_class: Option<ClassId>,
+        arg_tys: &[CxxType],
+        arg_is_lval: &[bool],
+    ) -> Option<usize> {
+        self.probe_only(|this| {
+            this.trait_candidate(candidates, enclosing_class, arg_tys, arg_is_lval)
+        })
+    }
+
+    fn trait_candidate(
         &mut self,
         candidates: &[usize],
         enclosing_class: Option<ClassId>,

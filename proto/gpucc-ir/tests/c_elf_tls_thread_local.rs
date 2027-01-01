@@ -699,7 +699,17 @@ int main(void) {
 "#;
 
 fn checked(cmd: &mut Command) -> Output {
-    let out = cmd.output().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
+    let mut tries = 0u32;
+    let out = loop {
+        match cmd.output() {
+            Ok(out) => break out,
+            Err(e) if e.raw_os_error() == Some(26) && tries < 40 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => panic!("{cmd:?}: {e}"),
+        }
+    };
     assert!(
         out.status.success(),
         "{cmd:?}: {}\n{}",

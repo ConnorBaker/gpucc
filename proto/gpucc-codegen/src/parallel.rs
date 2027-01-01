@@ -22,6 +22,7 @@ use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
 use crate::isa::{IsaId, TargetIsa};
+use crate::spirv16::{SpirvKernel, emit_spirv16};
 
 /// Default Itanium C++ ABI personality routine symbol.
 pub const DEFAULT_CXX_PERSONALITY: &str = "__gxx_personality_v0";
@@ -240,6 +241,12 @@ pub fn assemble_module_artifacts(
     personality_symbol: Option<&str>,
     functions: Vec<CompiledFunction>,
 ) -> Result<AssembledModuleCodegen, ParallelCodegenError<String>> {
+    if isa.isa_id() == IsaId::Spirv16 {
+        return Err(ParallelCodegenError {
+            func_index: 0,
+            error: "SPIR-V modules have independent ID spaces; use compile_spirv_kernels".into(),
+        });
+    }
     let total_code_est: usize = functions.iter().map(|f| f.code.len() + 16).sum();
     let total_reloc_est: usize = functions.iter().map(|f| f.relocs.len()).sum();
 
@@ -399,8 +406,25 @@ fn append_arch_nop_padding(buf: &mut Vec<u8>, isa_id: IsaId, mut pad_bytes: usiz
             }
             buf.resize(buf.len() + pad_bytes, 0);
         }
+        IsaId::Spirv16 => unreachable!("SPIR-V has no native .text section"),
         IsaId::Nvptx64 => {
             buf.resize(buf.len() + pad_bytes, 0);
         }
     }
+}
+
+/// Emit one self-contained Vulkan module per kernel, in declaration order.
+/// Each emitter owns a fresh ID space; modules are never concatenated as text.
+pub fn compile_spirv_kernels(
+    kernels: &[SpirvKernel],
+) -> Result<Vec<Vec<u32>>, ParallelCodegenError<String>> {
+    compile_functions_parallel(kernels, |_, kernel| emit_spirv16(kernel))
+}
+
+/// As [`compile_spirv_kernels`], using an isolated Rayon pool.
+pub fn compile_spirv_kernels_with_threads(
+    num_threads: usize,
+    kernels: &[SpirvKernel],
+) -> Result<Vec<Vec<u32>>, ParallelCodegenError<String>> {
+    compile_functions_with_threads(num_threads, kernels, |_, kernel| emit_spirv16(kernel))
 }

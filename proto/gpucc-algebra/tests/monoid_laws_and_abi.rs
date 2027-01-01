@@ -555,6 +555,7 @@ fn redteam_liveness_gen_kill_semiring_distributivity_kleene_star_and_vreg_canoni
     let lt_dirty = LivenessTransfer::from_bitsets(dirty.clone(), VRegBitSet {
         inline: [7, 0, 0, 0, 0, 0, 0, 0],
         overflow: vec![0],
+        tail_fill: 0,
     });
     assert_eq!(
         lt_dirty.as_gen_kill64(),

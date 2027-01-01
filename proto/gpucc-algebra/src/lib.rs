@@ -12,6 +12,8 @@ pub mod hash;
 pub mod layout;
 pub mod lex;
 pub mod liveness;
+pub mod semiring;
+pub mod tree_hom;
 
 pub use dyck::{
     Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, ProductBicyclic,
@@ -24,6 +26,20 @@ pub use lex::{
     lex_state,
 };
 pub use liveness::{INLINE_WORDS, LivenessGenKill, LivenessTransfer, VRegBitSet};
+pub use semiring::{
+    AddMonoid, CfgError, ConstAffineEndo, FlatCfg, FlatConst, GAUSS_JORDAN_SCC_LIMIT,
+    JoinSemilattice, KnownBits64, KnownBitsEndo64, LivenessState, LivenessState64, MulMonoid,
+    ReachableBits64, SelfAction, Semiring, SemiringAction, StarSemiring, WithZero,
+    build_cfg_adjacency_matrix, kleene_closure_gauss_jordan, reduce_basic_blocks,
+    scan_straight_line_exclusive, scan_straight_line_inclusive, solve_backward_dataflow,
+    solve_backward_kleene_matrix, solve_backward_liveness_gen_kill,
+    solve_backward_liveness_transfer, solve_forward_dataflow, solve_forward_iterative_rpo,
+    solve_forward_kleene_matrix,
+};
+pub use tree_hom::{
+    AffineSemiringEndo, BilinearSemiringEndo, EulerBracket, FlatForest, ForestError, NO_PARENT,
+    SemiringTreeOp, contract_affine_spine, linear_spine_tree_contraction,
+};
 
 use std::thread;
 

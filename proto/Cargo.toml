@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "gpucc-algebra",
     "gpucc-codegen",
+    "gpucc-cir",
     "gpucc-ir",
     "gpucc-ld",
     "gpucc-vk",
     "gpucc-driver",
+    "gpucc-fe",
     "gpucc-ng",
     "gpucc-preproc",
     "gpucc-ehframe",
