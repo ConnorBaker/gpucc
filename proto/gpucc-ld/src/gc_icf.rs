@@ -997,6 +997,11 @@ pub struct IcfResult {
     pub merkle_rounds: usize,
 }
 
+/// Section flags two sections must share to fold. `SHF_X86_64_LARGE` is included so a
+/// large-model section (placed in the far post-`.bss` segment, reached only by 64-bit
+/// relocations) never becomes the canonical copy of a small-model one.
+const ICF_IDENTITY_FLAGS: u64 = SHF_ALLOC | SHF_EXECINSTR | SHF_X86_64_LARGE;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NormRelocTarget {
     SelfSection(i64),
@@ -1123,6 +1128,24 @@ pub fn run_merkle_icf_with_exports(
         }
     }
 
+    // A section defining an `STT_GNU_IFUNC` symbol holds a resolver whose identity matters
+    // (its `.iplt` stub, `IRELATIVE` relocation and `.dynsym` entry name exactly it): never fold.
+    let mut defines_ifunc = vec![false; n_secs];
+    for obj_id in 0..store.objs.len() {
+        if !store.objs.active[obj_id] {
+            continue;
+        }
+        let (s_start, s_end) = store.objs.sym_range[obj_id];
+        for sym_id in s_start..s_end {
+            let si = sym_id as usize;
+            if store.syms.st_type[si] == STT_GNU_IFUNC
+                && let Some(sec) = store.syms.sec_id[si]
+            {
+                defines_ifunc[sec as usize] = true;
+            }
+        }
+    }
+
     // Identify ICF-eligible sections:
     // - `IcfMode::All`: live, allocatable, non-writable `SHT_PROGBITS` (both `.text.*` and `.rodata.*`).
     // - `IcfMode::Safe`: ONLY `SHF_EXECINSTR` code sections with `!address_taken[sec_id]`.
@@ -1148,6 +1171,7 @@ pub fn run_merkle_icf_with_exports(
             && (flags & SHF_ALLOC) != 0
             && (flags & (SHF_WRITE | SHF_TLS)) == 0
             && !store.secs.data[sec_id].is_empty()
+            && !defines_ifunc[sec_id]
             && !is_gc_root_section(name, stype, flags)
             && !is_unwind_metadata_section(name, stype)
         {
@@ -1192,7 +1216,16 @@ pub fn run_merkle_icf_with_exports(
             let sym_id = store.relocs.sym_id[ri] as usize;
             let bind = store.syms.st_bind[sym_id];
 
-            let target = if bind == STB_LOCAL {
+            let target = if bind == STB_LOCAL && store.syms.st_type[sym_id] == STT_GNU_IFUNC {
+                // A reference to an IFUNC means "whatever its resolver returns" (reached
+                // through its own `.iplt` stub), never "the bytes at the resolver's address":
+                // key it by symbol identity so it never compares equal to a plain reference
+                // to the resolver function or to another IFUNC sharing that resolver.
+                NormRelocTarget::Unresolved {
+                    gsym_idx: u32::MAX - (sym_id as u32),
+                    addend: r_addend,
+                }
+            } else if bind == STB_LOCAL {
                 if let Some(tsec) = store.syms.sec_id[sym_id] {
                     if let Some((pool_off, res_add)) = merged_strings.resolve_reloc_target(
                         arch,
@@ -1243,9 +1276,10 @@ pub fn run_merkle_icf_with_exports(
                         // symbol identity: two sections referencing distinct preemptible symbols
                         // must never fold, even when the symbols' own definitions are identical.
                         SymResolution::StrongDef(def) | SymResolution::WeakDef(def)
-                            if output_kind == OutputKind::SharedLib
-                                && (def.st_other & 0x3) == STV_DEFAULT
-                                && !sym_export.binds_locally(g_idx) =>
+                            if def.st_type == STT_GNU_IFUNC
+                                || (output_kind == OutputKind::SharedLib
+                                    && (def.st_other & 0x3) == STV_DEFAULT
+                                    && !sym_export.binds_locally(g_idx)) =>
                         {
                             NormRelocTarget::Unresolved {
                                 gsym_idx: g_idx as u32,
@@ -1329,7 +1363,7 @@ pub fn run_merkle_icf_with_exports(
     for &sec_id in &candidates {
         let si = sec_id as usize;
         let mut h = Hasher128::new(0x4943_465f_4c45_4146); // "ICF_LEAF"
-        h.write_u64(store.secs.sh_flags[si] & (SHF_ALLOC | SHF_EXECINSTR));
+        h.write_u64(store.secs.sh_flags[si] & ICF_IDENTITY_FLAGS);
         h.write_bytes(&store.secs.data[si]);
         h.write_u64(norm_relocs[&sec_id].len() as u64);
         digests[si] = h.finish();
@@ -1350,7 +1384,7 @@ pub fn run_merkle_icf_with_exports(
                 let mut h = Hasher128::new(0x4943_465f_4d52_4b4c); // "ICF_MRKL"
                 // Mix previous round's digest to guarantee strict partition refinement!
                 h.write_u128(digests[si]);
-                h.write_u64(store.secs.sh_flags[si] & (SHF_ALLOC | SHF_EXECINSTR));
+                h.write_u64(store.secs.sh_flags[si] & ICF_IDENTITY_FLAGS);
                 h.write_bytes(&store.secs.data[si]);
                 let rels = &norm_relocs[&sec_id];
                 h.write_u64(rels.len() as u64);
@@ -1516,8 +1550,7 @@ fn sections_structurally_equal(
 ) -> bool {
     let ai = a as usize;
     let bi = b as usize;
-    if (store.secs.sh_flags[ai] & (SHF_ALLOC | SHF_EXECINSTR))
-        != (store.secs.sh_flags[bi] & (SHF_ALLOC | SHF_EXECINSTR))
+    if (store.secs.sh_flags[ai] & ICF_IDENTITY_FLAGS) != (store.secs.sh_flags[bi] & ICF_IDENTITY_FLAGS)
     {
         return false;
     }

@@ -28,6 +28,7 @@ pub mod emit;
 pub mod gc_icf;
 pub mod ingest;
 pub mod layout;
+pub mod map_file;
 pub mod mmap_io;
 pub mod reloc;
 pub mod sym_resolve;
@@ -40,7 +41,7 @@ use std::time::Instant;
 
 pub use build_id::BuildIdStyle;
 pub use dynlink::{gnu_hash, resolve_library_in_dirs};
-pub use elf::{Arch, LinkError, OutputKind, SymbolicMode};
+pub use elf::{Arch, LinkError, OutputKind, SymbolicMode, UnresolvedSymbolsPolicy};
 pub use gc_icf::IcfMode;
 pub use ingest::{IngestOptions, InputSpec, MappedInput, RawInput};
 pub use layout::{exclusive_scan_align, AlignAffine, LayoutOptions};
@@ -49,8 +50,8 @@ pub use sym_resolve::{
     segmented_reduce_candidates, DefInfo, SharedDefInfo, SymCandidate, SymResolution,
 };
 pub use version_script::{
-    elf_hash, glob_match, is_archive_excluded, parse_retain_symbols_file, push_exclude_libs,
-    split_versioned_name, DynamicList, VersionNode, VersionPattern, VersionScript, VersionVerdict,
+    elf_hash, glob_match, is_archive_excluded, parse_retain_symbols_file,
+    parse_symbol_ordering_file, push_exclude_libs, split_versioned_name, DynamicList, VersionNode, VersionPattern, VersionScript, VersionVerdict,
 };
 
 pub const DEFAULT_BASE_ADDR: u64 = 0x0040_0000;
@@ -100,9 +101,62 @@ pub struct LinkerConfig {
     /// their `.got` `tls_index` pairs and calls. TLS descriptor sequences are always relaxed
     /// in executables.
     pub tls_optimize: bool,
+    /// `--symbol-ordering-file`: symbol names in layout priority order. The input sections
+    /// defining them come first inside their output section, in this order; names that match
+    /// no live definition are ignored.
+    pub symbol_ordering: Vec<String>,
+    /// `--unresolved-symbols=<mode>`.
+    pub unresolved_symbols: UnresolvedSymbolsPolicy,
+    /// `-z defs` / `--no-undefined`: an unresolved reference from an object file is an error
+    /// even in a `-shared` link.
+    pub no_undefined: bool,
+    /// `--allow-shlib-undefined` (`Some(true)`) / `--no-allow-shlib-undefined` (`Some(false)`:
+    /// an undefined symbol of a linked shared library that no input defines is an error).
+    /// `None`: allow.
+    pub allow_shlib_undefined: Option<bool>,
+    /// `-z muldefs` / `--allow-multiple-definition`: the first definition of a symbol wins
+    /// instead of a duplicate-definition error.
+    pub allow_multiple_definition: bool,
+    /// `-Map=<path>`: write a deterministic link map there (the file-writing entry points);
+    /// [`LinkOutput::map`] carries its text.
+    pub map_file: Option<PathBuf>,
 }
 
 impl LinkerConfig {
+    /// An unresolved strong reference from an input object is an error.
+    pub fn reports_unresolved_in_objects(&self, output_kind: OutputKind) -> bool {
+        match self.unresolved_symbols {
+            UnresolvedSymbolsPolicy::IgnoreAll | UnresolvedSymbolsPolicy::IgnoreInObjectFiles => {
+                false
+            }
+            UnresolvedSymbolsPolicy::ReportAll | UnresolvedSymbolsPolicy::IgnoreInSharedLibs => {
+                true
+            }
+            UnresolvedSymbolsPolicy::Default => output_kind.is_executable() || self.no_undefined,
+        }
+    }
+
+    /// An undefined strong symbol of a linked shared library that no input defines is an error.
+    pub fn reports_unresolved_in_shlibs(&self) -> bool {
+        match self.unresolved_symbols {
+            UnresolvedSymbolsPolicy::ReportAll | UnresolvedSymbolsPolicy::IgnoreInObjectFiles => {
+                true
+            }
+            UnresolvedSymbolsPolicy::IgnoreAll | UnresolvedSymbolsPolicy::IgnoreInSharedLibs => {
+                false
+            }
+            UnresolvedSymbolsPolicy::Default => self.allow_shlib_undefined == Some(false),
+        }
+    }
+
+    /// Load a `--symbol-ordering-file` (one symbol per line, `#` comments).
+    pub fn load_symbol_ordering_file(&mut self, path: impl AsRef<Path>) -> Result<(), LinkError> {
+        let path = path.as_ref();
+        let bytes = Self::read_option_file(path)?;
+        self.symbol_ordering = parse_symbol_ordering_file(&path.to_string_lossy(), &bytes)?;
+        Ok(())
+    }
+
     fn read_option_file(path: &Path) -> Result<Vec<u8>, LinkError> {
         fs::read(path).map_err(|e| LinkError::Io(path.to_string_lossy().into_owned(), e))
     }
@@ -158,6 +212,12 @@ impl Default for LinkerConfig {
             dynamic_list: None,
             retain_symbols: None,
             tls_optimize: true,
+            symbol_ordering: Vec::new(),
+            unresolved_symbols: UnresolvedSymbolsPolicy::Default,
+            no_undefined: false,
+            allow_shlib_undefined: None,
+            allow_multiple_definition: false,
+            map_file: None,
         }
     }
 }
@@ -195,6 +255,8 @@ pub struct LinkOutput {
     pub bytes: Vec<u8>,
     pub entry_vma: u64,
     pub stats: LinkStats,
+    /// `-Map` text (only generated when [`LinkerConfig::map_file`] is set).
+    pub map: Option<String>,
 }
 
 /// Link `InputSpec`s (each carrying an optional positional `--as-needed` override) into an ELF64
@@ -238,10 +300,11 @@ pub fn link_input_specs_named(
 
     let demand_entry = eff_output_kind != OutputKind::SharedLib
         || (!config.entry_symbol.is_empty() && config.entry_symbol != DEFAULT_ENTRY_SYMBOL);
-    let mut global_syms = sym_resolve::resolve_symbols_with_options(
+    let mut global_syms = sym_resolve::resolve_symbols_with_policy(
         &mut store,
         &config.entry_symbol,
         demand_entry,
+        config.allow_multiple_definition,
     )?;
     // `--exclude-libs`, `--version-script` `local:`, `--dynamic-list`, and `-Bsymbolic`
     // run before `--gc-sections` picks export roots and before PLT / GOT / relocation planning.
@@ -305,6 +368,9 @@ pub fn link_input_specs_named(
         base_version_name: output_name.unwrap_or("a.out").to_string(),
         retain_symbols: config.retain_symbols.clone(),
         tls_optimize: config.tls_optimize,
+        symbol_ordering: config.symbol_ordering.clone(),
+        report_unresolved_in_objects: config.reports_unresolved_in_objects(eff_output_kind),
+        report_unresolved_in_shlibs: config.reports_unresolved_in_shlibs(),
     };
     let layout = layout::build_layout(
         &store,
@@ -315,6 +381,10 @@ pub fn link_input_specs_named(
         &layout_opts,
     )?;
     let bytes = emit::emit_executable(&store, &global_syms, &gc, &merged_strings, &layout)?;
+    let map = config
+        .map_file
+        .is_some()
+        .then(|| map_file::render_link_map(&store, &global_syms, &gc, &layout));
     let t4 = Instant::now();
 
     let stats = LinkStats {
@@ -348,6 +418,7 @@ pub fn link_input_specs_named(
         bytes,
         entry_vma: layout.entry_vma,
         stats,
+        map,
     })
 }
 
@@ -423,6 +494,7 @@ pub fn link_files(
         output_file_name(out_path.as_ref()).as_deref(),
     )?;
     write_linked_output(out_path.as_ref(), &linked.bytes)?;
+    write_link_map(config, &linked)?;
     Ok(linked.stats)
 }
 
@@ -469,6 +541,7 @@ pub fn link_cli_file_specs(
         output_file_name(out_path.as_ref()).as_deref(),
     )?;
     write_linked_output(out_path.as_ref(), &linked.bytes)?;
+    write_link_map(config, &linked)?;
     Ok(linked.stats)
 }
 
@@ -476,6 +549,14 @@ fn output_file_name(out_path: &Path) -> Option<String> {
     out_path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
+}
+
+/// Write the `-Map` file of a finished link (a no-op without [`LinkerConfig::map_file`]).
+fn write_link_map(config: &LinkerConfig, linked: &LinkOutput) -> Result<(), LinkError> {
+    if let (Some(path), Some(text)) = (config.map_file.as_deref(), linked.map.as_deref()) {
+        fs::write(path, text).map_err(|e| LinkError::Io(path.to_string_lossy().into_owned(), e))?;
+    }
+    Ok(())
 }
 
 fn write_linked_output(out_ref: &Path, bytes: &[u8]) -> Result<(), LinkError> {

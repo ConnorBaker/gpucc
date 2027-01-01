@@ -11,6 +11,7 @@ pub const ELFCLASS64: u8 = 2;
 pub const ELFDATA2LSB: u8 = 1;
 pub const EV_CURRENT: u8 = 1;
 pub const ELFOSABI_NONE: u8 = 0;
+pub const ELFOSABI_GNU: u8 = 3;
 
 pub const ET_REL: u16 = 1;
 pub const ET_EXEC: u16 = 2;
@@ -59,6 +60,7 @@ pub const SHF_INFO_LINK: u64 = 0x40;
 pub const SHF_GROUP: u64 = 0x200;
 pub const SHF_TLS: u64 = 0x400;
 pub const SHF_GNU_RETAIN: u64 = 0x0020_0000;
+pub const SHF_X86_64_LARGE: u64 = 0x1000_0000;
 
 // Section Group Flags
 pub const GRP_COMDAT: u32 = 0x1;
@@ -74,6 +76,7 @@ pub const SHN_XINDEX: u16 = 0xffff;
 pub const STB_LOCAL: u8 = 0;
 pub const STB_GLOBAL: u8 = 1;
 pub const STB_WEAK: u8 = 2;
+pub const STB_GNU_UNIQUE: u8 = 10;
 
 // Symbol Type (ELF64_ST_TYPE = st_info & 0xf)
 pub const STT_NOTYPE: u8 = 0;
@@ -172,9 +175,16 @@ pub const R_X86_64_DTPOFF32: u32 = 21;
 pub const R_X86_64_GOTTPOFF: u32 = 22;
 pub const R_X86_64_TPOFF32: u32 = 23;
 pub const R_X86_64_PC64: u32 = 24;
+pub const R_X86_64_GOTOFF64: u32 = 25;
+pub const R_X86_64_GOTPC32: u32 = 26;
+pub const R_X86_64_GOT64: u32 = 27;
+pub const R_X86_64_GOTPCREL64: u32 = 28;
+pub const R_X86_64_GOTPC64: u32 = 29;
+pub const R_X86_64_PLTOFF64: u32 = 31;
 pub const R_X86_64_GOTPC32_TLSDESC: u32 = 34;
 pub const R_X86_64_TLSDESC_CALL: u32 = 35;
 pub const R_X86_64_TLSDESC: u32 = 36;
+pub const R_X86_64_IRELATIVE: u32 = 37;
 pub const R_X86_64_GOTPCRELX: u32 = 41;
 pub const R_X86_64_REX_GOTPCRELX: u32 = 42;
 
@@ -218,6 +228,7 @@ pub const R_AARCH64_TLS_DTPMOD: u32 = 1028;
 pub const R_AARCH64_TLS_DTPREL: u32 = 1029;
 pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
 pub const R_AARCH64_TLSDESC: u32 = 1031;
+pub const R_AARCH64_IRELATIVE: u32 = 1032;
 
 // ============================================================
 // Target Architecture
@@ -285,6 +296,44 @@ pub enum SymbolicMode {
     /// `-Bsymbolic`: bind references to all defined default-visibility symbols locally inside
     /// `-shared` outputs and emit `DT_SYMBOLIC` / `DF_SYMBOLIC`.
     All,
+}
+
+// ============================================================
+// Unresolved Symbol Policy (`--unresolved-symbols=...`, `-z defs`, `--no-undefined`)
+// ============================================================
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UnresolvedSymbolsPolicy {
+    /// Standard ELF default: report unresolved symbols from regular object files in executables
+    /// (`StaticExec`, `DynamicExec`, `PieExec`), allow them in `-shared`.
+    #[default]
+    Default,
+    /// `--unresolved-symbols=ignore-all`: ignore unresolved symbols in both regular object files
+    /// and shared libraries.
+    IgnoreAll,
+    /// `--unresolved-symbols=report-all`: report unresolved symbols in both regular object files
+    /// (including `-shared`) and shared libraries.
+    ReportAll,
+    /// `--unresolved-symbols=ignore-in-object-files`: ignore in regular object files, report in
+    /// shared libraries.
+    IgnoreInObjectFiles,
+    /// `--unresolved-symbols=ignore-in-shared-libs`: report in regular object files (including
+    /// `-shared`), ignore in shared libraries.
+    IgnoreInSharedLibs,
+}
+
+impl UnresolvedSymbolsPolicy {
+    pub fn parse(mode: &str) -> Result<Self, String> {
+        match mode {
+            "ignore-all" => Ok(Self::IgnoreAll),
+            "report-all" => Ok(Self::ReportAll),
+            "ignore-in-object-files" => Ok(Self::IgnoreInObjectFiles),
+            "ignore-in-shared-libs" => Ok(Self::IgnoreInSharedLibs),
+            _ => Err(format!(
+                "unsupported --unresolved-symbols mode '{mode}' (expected ignore-all, report-all, \
+                 ignore-in-object-files, or ignore-in-shared-libs)"
+            )),
+        }
+    }
 }
 
 // ============================================================

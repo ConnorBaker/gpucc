@@ -227,6 +227,11 @@ pub struct SharedLibRecord {
     /// Names of the library's version definitions (`.gnu.version_d`), indexed by
     /// [`SharedSymCandidate::ver_idx`].
     pub version_names: Vec<String>,
+    /// The library's own `DT_NEEDED` sonames.
+    pub needed: Vec<String>,
+    /// `STB_GLOBAL` `SHN_UNDEF` names of the library's `.dynsym`
+    /// (checked by `--no-allow-shlib-undefined`).
+    pub strong_undefined_syms: Vec<String>,
 }
 
 /// The explicit version of a symbol an input object defines as `foo@VER` / `foo@@VER`
@@ -670,6 +675,8 @@ pub fn ingest_input_specs(
             arch: dso.arch,
             as_needed: dso.as_needed,
             version_names: dso.version_names,
+            needed: dso.needed,
+            strong_undefined_syms: dso.strong_undefined_syms,
         });
         for undef in dso.undefined_syms {
             store.dso_sym_names.insert(undef);

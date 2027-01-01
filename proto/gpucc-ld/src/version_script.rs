@@ -715,6 +715,31 @@ pub fn parse_retain_symbols_file(bytes: &[u8]) -> HashSet<String> {
         .collect()
 }
 
+/// Parse a `--symbol-ordering-file`: newline-delimited symbol names, trimming leading/trailing
+/// whitespace, skipping empty lines and `#` comments, and deduplicating repeated symbol names
+/// while keeping first-appearance priority.
+pub fn parse_symbol_ordering_file(file_name: &str, bytes: &[u8]) -> Result<Vec<String>, LinkError> {
+    let text = std::str::from_utf8(bytes).map_err(|e| {
+        script_err(
+            file_name,
+            format!("invalid UTF-8 in symbol ordering file: {e}"),
+        )
+    })?;
+    let mut seen = HashSet::new();
+    let mut ordered = Vec::new();
+    for raw_line in text.lines() {
+        let without_comment = raw_line.split('#').next().unwrap_or("");
+        let sym = without_comment.trim();
+        if sym.is_empty() {
+            continue;
+        }
+        if seen.insert(sym.to_string()) {
+            ordered.push(sym.to_string());
+        }
+    }
+    Ok(ordered)
+}
+
 /// One named version definition of the output (`.gnu.version_d` entry `2 + index`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerDefPlan {

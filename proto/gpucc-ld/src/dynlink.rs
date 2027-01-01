@@ -546,6 +546,10 @@ pub struct ParsedSharedObject {
     pub exports: Vec<SharedExportSym>,
     /// Undefined global/weak symbol names (`SHN_UNDEF`) appearing in the DSO's `.dynsym`.
     pub undefined_syms: Vec<String>,
+    /// The `STB_GLOBAL` subset of `undefined_syms`: what `--no-allow-shlib-undefined` checks.
+    pub strong_undefined_syms: Vec<String>,
+    /// `DT_NEEDED` sonames of the DSO itself.
+    pub needed: Vec<String>,
     /// Names of the version definitions (`.gnu.version_d`) the exports refer to.
     pub version_names: Vec<String>,
 }
@@ -710,6 +714,7 @@ pub fn parse_elf64_shared_object(
 
     let eff_dynstr = dynstr_slice.or(dyn_str_for_dynamic).unwrap_or(&[]);
     let mut soname = None;
+    let mut needed: Vec<String> = Vec::new();
     if let Some(dbytes) = dynamic_slice {
         let dyn_strs = dyn_str_for_dynamic.unwrap_or(eff_dynstr);
         let count = dbytes.len() / ELF64_DYN_SIZE;
@@ -723,6 +728,12 @@ pub fn parse_elf64_shared_object(
                 let s = read_cstr(dyn_strs, val as usize)?;
                 if !s.is_empty() {
                     soname = Some(s.to_string());
+                }
+            }
+            if tag == DT_NEEDED && (val as usize) < dyn_strs.len() {
+                let s = read_cstr(dyn_strs, val as usize)?;
+                if !s.is_empty() {
+                    needed.push(s.to_string());
                 }
             }
         }
@@ -769,6 +780,7 @@ pub fn parse_elf64_shared_object(
 
     let mut exports = Vec::new();
     let mut undefined_syms = Vec::new();
+    let mut strong_undefined_syms = Vec::new();
     if let Some(sym_bytes) = dynsym_slice {
         let n_syms = sym_bytes.len() / ELF64_SYM_SIZE;
         for s_idx in 1..n_syms {
@@ -806,6 +818,9 @@ pub fn parse_elf64_shared_object(
                 let name = read_cstr(eff_dynstr, st_name)?;
                 if !name.is_empty() {
                     undefined_syms.push(name.to_string());
+                    if st_bind == STB_GLOBAL {
+                        strong_undefined_syms.push(name.to_string());
+                    }
                 }
                 continue;
             }
@@ -856,6 +871,8 @@ pub fn parse_elf64_shared_object(
         as_needed,
         exports,
         undefined_syms,
+        strong_undefined_syms,
+        needed,
         version_names,
     })
 }
@@ -1194,6 +1211,63 @@ pub fn encode_plt_section(
             Ok(())
         }
     }
+}
+
+/// Size of one `.iplt` stub (`STT_GNU_IFUNC` call trampoline) on both architectures.
+pub const IPLT_ENTRY_SIZE: u64 = 16;
+
+/// VMA of `.iplt` stub `iplt_idx`.
+#[inline]
+pub const fn iplt_entry_vma(iplt_base_vma: u64, iplt_idx: u32) -> u64 {
+    iplt_base_vma + (iplt_idx as u64) * IPLT_ENTRY_SIZE
+}
+
+/// Encode the `.iplt` section: one header-less 16-byte stub per non-preemptible
+/// `STT_GNU_IFUNC` symbol, each jumping through its own `.igot.plt` slot (filled at startup
+/// by an `IRELATIVE` relocation with the resolver's result).
+///
+/// - `EM_AARCH64`: `adrp x16, Page(slot); ldr x17, [x16, :lo12:slot]; add x16, x16, :lo12:slot; br x17`
+/// - `EM_X86_64`: `jmpq *slot(%rip)` + `int3` padding
+pub fn encode_iplt_section(
+    arch: Arch,
+    iplt_vma: u64,
+    igot_vma: u64,
+    n_iplt: usize,
+    dst: &mut [u8],
+) -> Result<(), LinkError> {
+    for i in 0..n_iplt {
+        let off = i * IPLT_ENTRY_SIZE as usize;
+        let entry_vma = iplt_vma + off as u64;
+        let slot_vma = igot_vma + (i as u64) * 8;
+        match arch {
+            Arch::AArch64 => {
+                let adrp = encode_aarch64_adrp_x16(entry_vma, slot_vma)?;
+                let ldr = 0xf940_0211 | ((((slot_vma & 0xfff) >> 3) as u32) << 10);
+                let add = 0x9100_0210 | (((slot_vma & 0xfff) as u32) << 10);
+                write_u32_le(dst, off, adrp);
+                write_u32_le(dst, off + 4, ldr);
+                write_u32_le(dst, off + 8, add);
+                write_u32_le(dst, off + 12, 0xd61f_0220); // br x17
+            }
+            Arch::X86_64 => {
+                let diff = (slot_vma as i128) - ((entry_vma + 6) as i128);
+                if diff < i32::MIN as i128 || diff > i32::MAX as i128 {
+                    return Err(LinkError::RelocOverflow {
+                        object: "<synthesized-iplt>".to_string(),
+                        section: ".iplt".to_string(),
+                        offset: entry_vma,
+                        r_type: R_X86_64_PC32,
+                        detail: format!("x86_64 IPLT RIP-relative overflow: {diff:#x}"),
+                    });
+                }
+                dst[off] = 0xff;
+                dst[off + 1] = 0x25;
+                write_u32_le(dst, off + 2, (diff as i32) as u32);
+                dst[off + 6..off + 16].fill(0xcc); // int3
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Encode `.got.plt` (`3 + n_plt` 8-byte slots: `[0] = _DYNAMIC`, `[1..2] = 0`, `[3+i] = lazy target`).

@@ -9,7 +9,8 @@ use std::ops::Range;
 
 use crate::build_id::BuildIdStyle;
 use crate::dynlink::{
-    build_gnu_hash_section, plt_slot_vma, plt_total_size, BuiltGnuHash,
+    build_gnu_hash_section, iplt_entry_vma, plt_slot_vma, plt_total_size, BuiltGnuHash,
+    IPLT_ENTRY_SIZE,
 };
 use crate::elf::*;
 use crate::gc_icf::{
@@ -33,6 +34,10 @@ use crate::version_script::{
 /// module's TLS block, defined by the linker.
 pub const TLS_MODULE_BASE_SYMBOL: &str = "_TLS_MODULE_BASE_";
 const TLS_GET_ADDR_SYMBOL: &str = "__tls_get_addr";
+/// Hidden linker-defined bounds of `.rela.iplt` (the `IRELATIVE` relocations a static
+/// executable applies to itself at startup).
+pub const RELA_IPLT_START_SYMBOL: &str = "__rela_iplt_start";
+pub const RELA_IPLT_END_SYMBOL: &str = "__rela_iplt_end";
 
 // ============================================================
 // Power-of-Two Affine Alignment Monoid (`AlignAffine`)
@@ -194,6 +199,16 @@ pub struct LayoutOptions {
     /// Relax General-Dynamic / Local-Dynamic `__tls_get_addr` sequences in executables
     /// (`--no-tls-optimize` keeps their `.got` `tls_index` pairs).
     pub tls_optimize: bool,
+    /// `--symbol-ordering-file`: symbol names in priority order. The input sections defining
+    /// them are placed first inside their output section, in this order.
+    pub symbol_ordering: Vec<String>,
+    /// An unresolved strong reference from an input object is an error (the default for
+    /// executables; `-z defs` / `--no-undefined` for `-shared`; `--unresolved-symbols=...`).
+    /// When `false` it becomes a dynamic import (dynamic outputs) or resolves to 0 (static).
+    pub report_unresolved_in_objects: bool,
+    /// `--no-allow-shlib-undefined`: an undefined strong symbol of a linked shared library
+    /// that no input defines is an error (only for libraries whose `DT_NEEDED` are all linked).
+    pub report_unresolved_in_shlibs: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -206,8 +221,12 @@ pub enum SegmentKind {
     RoData,
     /// `PF_R | PF_W` writable data (with RELRO prefix + max-page-size split in dynamic outputs).
     RwData,
-    /// `PF_R` trailing high-VMA post-`.bss` segment for `.nv_fatbin` & `__nv_relfatbin`!
+    /// `PF_R` trailing high-VMA post-`.bss` segment for `.nv_fatbin` & `__nv_relfatbin`, and
+    /// for x86-64 `SHF_X86_64_LARGE` read-only data (`.lrodata`).
     RoFatbin,
+    /// `PF_R | PF_W` last high-VMA segment for x86-64 `SHF_X86_64_LARGE` writable data
+    /// (`.ldata` + `.lbss`), reached only through 64-bit relocations.
+    RwLarge,
 }
 
 impl SegmentKind {
@@ -215,8 +234,115 @@ impl SegmentKind {
         match self {
             SegmentKind::RxCode => PF_R | PF_X,
             SegmentKind::RoHeaderData | SegmentKind::RoData | SegmentKind::RoFatbin => PF_R,
-            SegmentKind::RwData => PF_R | PF_W,
+            SegmentKind::RwData | SegmentKind::RwLarge => PF_R | PF_W,
         }
+    }
+}
+
+/// Identity of a non-preemptible `STT_GNU_IFUNC` definition of the output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum IfuncKey {
+    /// Global symbol index.
+    Global(u32),
+    /// Input symbol ID of an `STB_LOCAL` IFUNC.
+    Local(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IfuncEntry {
+    pub key: IfuncKey,
+    /// The symbol's address is taken by a relocation that can be satisfied neither through a
+    /// `.got` slot nor by an `IRELATIVE` relocation at the place (`adrp`/`add`, `lea`, any
+    /// absolute word of a non-PIC output, ...). Its `.iplt` stub then *is* the function's
+    /// address for the whole process: the symbol becomes an `STT_FUNC` located at the stub,
+    /// so `&f` compares equal everywhere.
+    pub canonical: bool,
+}
+
+/// Every non-preemptible IFUNC some live relocation references. Entry `i` owns `.iplt` stub
+/// `i`, `.igot.plt` slot `i` and one `IRELATIVE` relocation on that slot.
+#[derive(Debug, Clone, Default)]
+pub struct IfuncPlan {
+    pub entries: Vec<IfuncEntry>,
+    pub by_key: HashMap<IfuncKey, u32>,
+}
+
+impl IfuncPlan {
+    #[inline]
+    pub fn global(&self, gsym_idx: usize) -> Option<(u32, IfuncEntry)> {
+        self.lookup(IfuncKey::Global(gsym_idx as u32))
+    }
+
+    #[inline]
+    pub fn local(&self, sym_id: usize) -> Option<(u32, IfuncEntry)> {
+        self.lookup(IfuncKey::Local(sym_id as u32))
+    }
+
+    #[inline]
+    fn lookup(&self, key: IfuncKey) -> Option<(u32, IfuncEntry)> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        self.by_key
+            .get(&key)
+            .map(|&idx| (idx, self.entries[idx as usize]))
+    }
+}
+
+/// How a relocation against a non-preemptible IFUNC is satisfied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfuncRefKind {
+    /// `R_*_NONE`: nothing to do.
+    None,
+    /// Call / jump: branches to the `.iplt` stub.
+    Branch,
+    /// `.got`-generating with a zero slot addend: reads the `.igot.plt` slot (the resolved
+    /// address) unless the symbol is canonical, in which case a regular `.got` slot holds
+    /// the `.iplt` stub address.
+    Got,
+    /// 64-bit absolute word with a zero addend in a writable section of a
+    /// position-independent output: an `IRELATIVE` relocation at the place unless the symbol
+    /// is canonical.
+    AbsWord,
+    /// Anything else: forces the symbol canonical.
+    Direct,
+}
+
+/// Classify the relocation `r_type` (with `.got` slot addend `got_target_addend` and
+/// relocation addend `r_addend`) against a non-preemptible IFUNC symbol.
+///
+/// `&ifunc + addend` with a non-zero addend cannot be an `IRELATIVE` relocation: its
+/// `r_addend` is the address `ld.so` *calls*, so the offset would move the resolver's entry
+/// point instead of the result. Such a word forces the canonical `.iplt` address.
+pub fn classify_ifunc_ref(
+    arch: Arch,
+    output_kind: OutputKind,
+    r_type: u32,
+    got_target_addend: i64,
+    r_addend: i64,
+    sec_is_writable: bool,
+) -> IfuncRefKind {
+    if reloc_is_none(arch, r_type) {
+        IfuncRefKind::None
+    } else if reloc_is_explicit_branch(arch, r_type) {
+        IfuncRefKind::Branch
+    } else if reloc_needs_got_slot(arch, r_type) {
+        if got_target_addend == 0 {
+            IfuncRefKind::Got
+        } else {
+            IfuncRefKind::Direct
+        }
+    } else if output_kind.is_pic_or_dso()
+        && sec_is_writable
+        && r_addend == 0
+        && matches!(
+            (arch, r_type),
+            (Arch::AArch64, R_AARCH64_ABS64) | (Arch::X86_64, R_X86_64_64)
+        )
+    {
+        IfuncRefKind::AbsWord
+    } else {
+        IfuncRefKind::Direct
     }
 }
 
@@ -385,6 +511,16 @@ pub enum DynRelaPlan {
         dynsym_idx: u32,
         addend: i64,
     },
+    /// `R_*_IRELATIVE` at `.igot.plt` slot `ifunc_idx` (`r_addend` = the resolver's address).
+    IRelativeIgot {
+        ifunc_idx: u32,
+    },
+    /// `R_*_IRELATIVE` at a 64-bit word of a writable section that holds `&ifunc`.
+    IRelativeAtSec {
+        place_sec_id: u32,
+        place_offset: u64,
+        ifunc_idx: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -469,6 +605,10 @@ pub struct DynamicLinkPlan {
     /// Per global symbol: a data reference from inside the output may be bound by `ld.so` to
     /// another module's definition (so its `.got` slot is filled by a dynamic relocation).
     pub gsym_data_preemptible: Vec<bool>,
+    /// Number of `.igot.plt` `IRELATIVE` relocations that end `.rela.plt` (`DT_JMPREL`),
+    /// after every `JUMP_SLOT`: all of them when the output has a `.plt`, else 0 (they then
+    /// end `.rela.dyn`).
+    pub rela_plt_irelative: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -508,7 +648,14 @@ pub enum ChunkPayload {
     VerNeed,
     RelaDyn,
     RelaPlt,
+    /// Static executables: `.rela.iplt`, the `IRELATIVE` relocations the startup code applies
+    /// (`__rela_iplt_start` .. `__rela_iplt_end`).
+    RelaIplt,
     Plt,
+    /// `.iplt`: one stub per non-preemptible IFUNC.
+    Iplt,
+    /// `.igot.plt`: one slot per non-preemptible IFUNC (the resolved address).
+    IgotPlt,
     Dynamic,
     Got,
     GotPlt,
@@ -597,6 +744,21 @@ pub struct LinkLayout {
     pub got_plt_out_shndx: u16,
     pub plt_vma: u64,
     pub plt_out_shndx: u16,
+    /// Non-preemptible `STT_GNU_IFUNC` symbols and their `.iplt` / `.igot.plt` entries.
+    pub ifunc: IfuncPlan,
+    pub iplt_vma: u64,
+    pub iplt_out_shndx: u16,
+    pub igot_vma: u64,
+    pub igot_out_shndx: u16,
+    /// VMA of the resolver function of each IFUNC entry (the `IRELATIVE` addend). The symbol
+    /// itself (`global_sym_vma` / `input_sym_vma`) is located at its `.iplt` stub.
+    pub ifunc_resolver_vma: Vec<u64>,
+    /// The output contains an `STT_GNU_IFUNC` symbol or an `IRELATIVE` relocation, which only
+    /// a GNU-compatible loader understands (`EI_OSABI = ELFOSABI_GNU`).
+    pub has_gnu_ifunc: bool,
+    /// `GOT` of the x86-64 `GOTOFF64` / `GOTPC32` / `GOTPC64` / `GOT64` / `PLTOFF64`
+    /// relocations: the value of `_GLOBAL_OFFSET_TABLE_`.
+    pub got_base_vma: u64,
     pub dynamic_vma: u64,
     pub gnu_hash_vma: u64,
     pub dynsym_vma: u64,
@@ -674,7 +836,18 @@ fn is_fatbin_high_section(name: &str) -> bool {
     name == ".nv_fatbin" || name.starts_with(".nv_fatbin.") || name == "__nv_relfatbin"
 }
 
+/// `true` for an x86-64 large-model data section (`-mcmodel=medium` / `large`: `.lrodata`,
+/// `.ldata`, `.lbss`), which lives in a far post-`.bss` segment. Large *code* and large TLS
+/// stay with their small-model counterparts (any placement is valid for 64-bit addressing).
+#[inline]
+pub fn is_x86_64_large_data_section(arch: Arch, sh_flags: u64) -> bool {
+    arch == Arch::X86_64
+        && (sh_flags & SHF_X86_64_LARGE) != 0
+        && (sh_flags & (SHF_EXECINSTR | SHF_TLS)) == 0
+}
+
 fn classify_input_section(
+    arch: Arch,
     name: &str,
     sh_type: u32,
     sh_flags: u64,
@@ -686,6 +859,17 @@ fn classify_input_section(
     } else {
         SegmentKind::RoData
     };
+
+    if is_x86_64_large_data_section(arch, sh_flags) && sh_type != SHT_NOTE {
+        return if sh_type == SHT_NOBITS {
+            (SegmentKind::RwLarge, ".lbss".to_string(), 25)
+        } else if (sh_flags & SHF_WRITE) != 0 {
+            (SegmentKind::RwLarge, ".ldata".to_string(), 22)
+        } else {
+            // Ahead of `.nv_fatbin` (rank 30) in the read-only post-`.bss` segment.
+            (SegmentKind::RoFatbin, ".lrodata".to_string(), 29)
+        };
+    }
 
     if (sh_flags & SHF_TLS) != 0 {
         if sh_type == SHT_NOBITS {
@@ -778,6 +962,22 @@ fn classify_input_section(
     }
 }
 
+/// `ld.so` can only apply a load-time relocation to memory mapped `PF_W` (the `RwData` and
+/// `RwLarge` segments, including the RELRO prefix, which is write-protected only after
+/// relocation).
+fn section_is_load_time_writable(
+    arch: Arch,
+    is_dynamic: bool,
+    name: &str,
+    sh_type: u32,
+    sh_flags: u64,
+) -> bool {
+    matches!(
+        classify_input_section(arch, name, sh_type, sh_flags, is_dynamic, false).0,
+        SegmentKind::RwData | SegmentKind::RwLarge
+    )
+}
+
 #[derive(Clone)]
 struct PendingChunk {
     seg_kind: SegmentKind,
@@ -789,9 +989,14 @@ struct PendingChunk {
     align: u64,
     size: u64,
     is_nobits: bool,
+    /// `--symbol-ordering-file` priority (`u32::MAX`: unranked). Ranked chunks precede the
+    /// unranked ones of the same output section.
+    order_prio: u32,
     sort_key: (u32, u32, u8),
     payload: ChunkPayload,
 }
+
+const UNRANKED: u32 = u32::MAX;
 
 #[inline]
 pub fn compute_static_tls_tprel(
@@ -844,6 +1049,113 @@ fn is_global_sym_preemptible(
         SymResolution::CommonDef { .. } => output_kind == OutputKind::SharedLib,
         SymResolution::Bottom | SymResolution::DuplicateError { .. } => false,
     }
+}
+
+/// Find every non-preemptible `STT_GNU_IFUNC` definition a live relocation references and
+/// decide which of them need a canonical address (see [`IfuncEntry::canonical`]).
+#[allow(clippy::too_many_arguments)]
+fn plan_ifuncs(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    icf: &IcfResult,
+    arch: Arch,
+    output_kind: OutputKind,
+    sym_export: &SymExportPlan,
+) -> IfuncPlan {
+    let mut plan = IfuncPlan::default();
+    // Fast exit: no IFUNC symbol anywhere (the overwhelmingly common link).
+    let any_ifunc = (0..store.objs.len()).any(|obj_id| {
+        store.objs.active[obj_id] && {
+            let (s_start, s_end) = store.objs.sym_range[obj_id];
+            (s_start..s_end).any(|s| store.syms.st_type[s as usize] == STT_GNU_IFUNC)
+        }
+    });
+    if !any_ifunc {
+        return plan;
+    }
+    let is_dynamic = output_kind.is_dynamic();
+
+    for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
+        if !is_live
+            || merged_strings.is_merged_sec[sec_id]
+            || icf.canonical_sec[sec_id] != sec_id as u32
+            || is_unwind_metadata_section(&store.secs.name[sec_id], store.secs.sh_type[sec_id])
+        {
+            continue;
+        }
+        let caller_bytes = &store.secs.data[sec_id];
+        let caller_is_exec = (store.secs.sh_flags[sec_id] & SHF_EXECINSTR) != 0;
+        let sec_is_writable = section_is_load_time_writable(
+            arch,
+            is_dynamic,
+            &store.secs.name[sec_id],
+            store.secs.sh_type[sec_id],
+            store.secs.sh_flags[sec_id],
+        );
+        let (r_start, r_end) = store.secs.reloc_range[sec_id];
+        for rel_id in r_start..r_end {
+            let ri = rel_id as usize;
+            let sym_id = store.relocs.sym_id[ri] as usize;
+            let key = if store.syms.st_bind[sym_id] == STB_LOCAL {
+                if store.syms.st_type[sym_id] != STT_GNU_IFUNC
+                    || store.syms.sec_id[sym_id].is_none()
+                {
+                    continue;
+                }
+                IfuncKey::Local(sym_id as u32)
+            } else {
+                let sname = store.syms.name[sym_id].as_str();
+                let Some(&g_idx) = global_syms.by_name.get(sname) else {
+                    continue;
+                };
+                let res = &global_syms.entries[g_idx].resolution;
+                let (SymResolution::StrongDef(def) | SymResolution::WeakDef(def)) = *res else {
+                    continue;
+                };
+                if def.st_type != STT_GNU_IFUNC
+                    || def.sec_id.is_none()
+                    || (!sym_export.binds_locally(g_idx)
+                        && is_global_sym_preemptible(output_kind, res, sname, true))
+                {
+                    continue;
+                }
+                IfuncKey::Global(g_idx as u32)
+            };
+            let r_type = store.relocs.r_type[ri];
+            let (got_target_addend, _) = decompose_got_addend(
+                arch,
+                caller_is_exec,
+                caller_bytes,
+                store.relocs.r_offset[ri],
+                r_type,
+                store.relocs.r_addend[ri],
+            );
+            let kind = classify_ifunc_ref(
+                arch,
+                output_kind,
+                r_type,
+                got_target_addend,
+                store.relocs.r_addend[ri],
+                sec_is_writable,
+            );
+            if kind == IfuncRefKind::None {
+                continue;
+            }
+            let idx = *plan.by_key.entry(key).or_insert_with(|| {
+                plan.entries.push(IfuncEntry {
+                    key,
+                    canonical: false,
+                });
+                (plan.entries.len() - 1) as u32
+            });
+            if kind == IfuncRefKind::Direct {
+                plan.entries[idx as usize].canonical = true;
+            }
+        }
+    }
+    plan
 }
 
 /// Allocate (or reuse) the `.plt` stub of `g_idx`, returning its PLT index.
@@ -1674,6 +1986,56 @@ pub fn build_layout(
     let mut raw_relas_relative: Vec<RawDynRela> = Vec::new();
     let mut raw_relas_other: Vec<RawDynRela> = Vec::new();
 
+    // Non-preemptible IFUNCs: `.iplt` stub + `.igot.plt` slot + `IRELATIVE` per symbol.
+    let ifunc = plan_ifuncs(
+        store,
+        global_syms,
+        gc,
+        merged_strings,
+        icf,
+        arch,
+        output_kind,
+        sym_export,
+    );
+    // `IRELATIVE` relocations at data words (position-independent outputs only).
+    let mut ifunc_data_relas: Vec<DynRelaPlan> = Vec::new();
+    // `Some(idx)`: this reference to non-canonical IFUNC `idx` is satisfied by its
+    // `.igot.plt` slot or an `IRELATIVE` at the place, so the regular paths are skipped.
+    let mut claim_ifunc_ref = |found: Option<(u32, IfuncEntry)>,
+                               r_type: u32,
+                               got_target_addend: i64,
+                               sec_is_writable: bool,
+                               sec_id: usize,
+                               r_offset: u64,
+                               r_addend: i64|
+     -> bool {
+        let Some((ifunc_idx, entry)) = found else {
+            return false;
+        };
+        if entry.canonical {
+            return false;
+        }
+        match classify_ifunc_ref(
+            arch,
+            output_kind,
+            r_type,
+            got_target_addend,
+            r_addend,
+            sec_is_writable,
+        ) {
+            IfuncRefKind::Got => true,
+            IfuncRefKind::AbsWord => {
+                ifunc_data_relas.push(DynRelaPlan::IRelativeAtSec {
+                    place_sec_id: sec_id as u32,
+                    place_offset: r_offset,
+                    ifunc_idx,
+                });
+                true
+            }
+            IfuncRefKind::None | IfuncRefKind::Branch | IfuncRefKind::Direct => false,
+        }
+    };
+
     for (sec_id, &is_live) in gc.live_secs.iter().enumerate() {
         if !is_live
             || merged_strings.is_merged_sec[sec_id]
@@ -1687,14 +2049,13 @@ pub fn build_layout(
             is_unwind_metadata_section(&store.secs.name[sec_id], store.secs.sh_type[sec_id]);
         // `ld.so` can only apply a load-time relocation to memory mapped `PF_W` (the `RwData`
         // segment, including its RELRO prefix, which is write-protected only after relocation).
-        let sec_is_writable = classify_input_section(
+        let sec_is_writable = section_is_load_time_writable(
+            arch,
+            is_dynamic,
             &store.secs.name[sec_id],
             store.secs.sh_type[sec_id],
             store.secs.sh_flags[sec_id],
-            is_dynamic,
-            false,
-        )
-        .0 == SegmentKind::RwData;
+        );
         let (r_start, r_end) = store.secs.reloc_range[sec_id];
 
         for rel_id in r_start..r_end {
@@ -1787,6 +2148,19 @@ pub fn build_layout(
             );
 
             if bind == STB_LOCAL {
+                if !is_eh_frame
+                    && claim_ifunc_ref(
+                        ifunc.local(sym_id),
+                        r_type,
+                        got_target_addend,
+                        sec_is_writable,
+                        sec_id,
+                        r_offset,
+                        r_addend,
+                    )
+                {
+                    continue;
+                }
                 if is_reg_got {
                     let key = GotKey::LocalSym {
                         obj_id: store.syms.obj_id[sym_id],
@@ -1884,6 +2258,42 @@ pub fn build_layout(
                 };
                 let res = &global_syms.entries[g_idx].resolution;
 
+                if !is_eh_frame
+                    && claim_ifunc_ref(
+                        ifunc.global(g_idx),
+                        r_type,
+                        got_target_addend,
+                        sec_is_writable,
+                        sec_id,
+                        r_offset,
+                        r_addend,
+                    )
+                {
+                    continue;
+                }
+                // An interposable IFUNC of a `-shared` output is bound by `ld.so` (which runs
+                // the resolver): only a call, a `.got` load or a data pointer can name it.
+                if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) = *res
+                    && def.st_type == STT_GNU_IFUNC
+                    && def.sec_id.is_some()
+                    && !is_eh_frame
+                    && preemptible(g_idx, res, sname, true)
+                    && !reloc_is_none(arch, r_type)
+                    && !reloc_is_plt_branch(arch, r_type, caller_is_exec)
+                    && !is_reg_got
+                    && !is_abs64
+                {
+                    return Err(LinkError::NonPicSharedRef {
+                        object: store.objs.name[store.secs.obj_id[sec_id] as usize].clone(),
+                        section: store.secs.name[sec_id].clone(),
+                        offset: r_offset,
+                        r_type,
+                        symbol: sname.to_string(),
+                        detail: "direct address of an interposable STT_GNU_IFUNC symbol"
+                            .to_string(),
+                    });
+                }
+
                 if bind == STB_GLOBAL && store.syms.st_shndx[sym_id] == SHN_UNDEF {
                     imported_gsym_has_strong_ref[g_idx] = true;
                 }
@@ -1899,15 +2309,20 @@ pub fn build_layout(
                         ..
                     } => {
                         if !is_linker_defined_symbol(sname) {
-                            if output_kind != OutputKind::SharedLib {
+                            if opts.report_unresolved_in_objects {
                                 return Err(LinkError::UndefinedSymbol {
                                     symbol: sname.to_string(),
                                     referenced_by: store.objs.name[ref_obj as usize].clone(),
                                 });
-                            } else if !imported_dynsym_seen.contains_key(&(g_idx as u32)) {
+                            } else if is_dynamic
+                                && !imported_dynsym_seen.contains_key(&(g_idx as u32))
+                            {
+                                // Left for `ld.so` to bind (`-shared` without `-z defs`,
+                                // `--unresolved-symbols=ignore-*`).
                                 imported_dynsym_seen.insert(g_idx as u32, true);
                                 imported_dynsym_gsyms.push(g_idx as u32);
                             }
+                            // A static executable resolves an ignored reference to 0.
                         }
                     }
                     SymResolution::SharedDef(sdef) => {
@@ -2196,6 +2611,52 @@ pub fn build_layout(
         }
     }
 
+    // `--no-allow-shlib-undefined`: a linked shared library must find each of its undefined
+    // strong symbols in some input. A library whose own `DT_NEEDED` are not all on the
+    // command line is skipped: its missing symbols may live in those dependencies.
+    if opts.report_unresolved_in_shlibs && !store.shared_libs.is_empty() {
+        let linked_sonames: HashSet<&str> = store
+            .shared_libs
+            .iter()
+            .map(|dso| dso.soname.as_str())
+            .collect();
+        let dso_exports: HashSet<&str> = store
+            .shared_syms
+            .iter()
+            .map(|ss| ss.name.as_str())
+            .collect();
+        for dso in &store.shared_libs {
+            if !dso
+                .needed
+                .iter()
+                .all(|n| linked_sonames.contains(n.as_str()))
+            {
+                continue;
+            }
+            for name in &dso.strong_undefined_syms {
+                let defined_by_object =
+                    global_syms.by_name.get(name.as_str()).is_some_and(|&gi| {
+                        matches!(
+                            global_syms.entries[gi].resolution,
+                            SymResolution::StrongDef(_)
+                                | SymResolution::WeakDef(_)
+                                | SymResolution::CommonDef { .. }
+                                | SymResolution::SharedDef(_)
+                        )
+                    });
+                if !defined_by_object
+                    && !dso_exports.contains(name.as_str())
+                    && !is_linker_defined_symbol(name)
+                {
+                    return Err(LinkError::UndefinedSymbol {
+                        symbol: name.clone(),
+                        referenced_by: dso.path_name.clone(),
+                    });
+                }
+            }
+        }
+    }
+
     // Every other name the DSO gives a COPY-relocated object (`environ` / `__environ` / `_environ`)
     // must bind to the same `.bss` slot, or the DSO and the executable would each keep updating
     // their own copy. Aliases referenced by an input object share the slot; aliases nobody
@@ -2471,6 +2932,12 @@ pub fn build_layout(
                             }
                         }
                         _ => (STB_GLOBAL, STT_NOTYPE, STV_DEFAULT, 0),
+                    };
+                    // A canonical IFUNC is exported as the plain function its `.iplt` stub is,
+                    // so every module agrees on its address.
+                    let (st_type, st_size) = match ifunc.global(g_idx as usize) {
+                        Some((_, ie)) if ie.canonical => (STT_FUNC, 0),
+                        _ => (st_type, st_size),
                     };
                     gsym_to_dynsym.insert(g_idx, dynsym_idx);
                     DynSymEntryPlan {
@@ -2774,6 +3241,20 @@ pub fn build_layout(
                 dynsym_idx: slot.reloc_dynsym_idx,
             });
         }
+        // `IRELATIVE` last: a resolver may rely on every other relocation of the output.
+        // With a `.plt`, the `.igot.plt` ones go behind the `JUMP_SLOT`s of `.rela.plt` (as
+        // GNU ld places them): `ld.so` relocates `DT_RELA` before `DT_JMPREL`, so a resolver
+        // run from `.rela.dyn` that calls an imported function would go through a `.got.plt`
+        // slot that is not rebased (PIE / `-shared`) or not bound (`-z now`) yet.
+        let rela_plt_irelative = if plt_gsyms.is_empty() {
+            for ifunc_idx in 0..ifunc.entries.len() as u32 {
+                rela_dyn_plans.push(DynRelaPlan::IRelativeIgot { ifunc_idx });
+            }
+            0
+        } else {
+            ifunc.entries.len() as u32
+        };
+        rela_dyn_plans.append(&mut ifunc_data_relas);
 
         // Check whether `.init_array`, `.fini_array`, `_init`, `_fini` exist for `.dynamic` tags.
         let mut has_init_array = false;
@@ -2785,6 +3266,7 @@ pub fn build_layout(
                 continue;
             }
             let (_, out_nm, _) = classify_input_section(
+                arch,
                 &store.secs.name[sec_id],
                 store.secs.sh_type[sec_id],
                 store.secs.sh_flags[sec_id],
@@ -2910,6 +3392,7 @@ pub fn build_layout(
         dyn_plan.gsym_to_dynsym = gsym_to_dynsym;
         dyn_plan.gnu_hash = Some(gnu_hash);
         dyn_plan.plt_gsyms = plt_gsyms;
+        dyn_plan.rela_plt_irelative = rela_plt_irelative;
         dyn_plan.gsym_to_plt = gsym_to_plt;
         dyn_plan.canonical_plt_gsyms = canonical_plt_gsyms;
         dyn_plan.copy_slots = copy_slots;
@@ -2924,6 +3407,59 @@ pub fn build_layout(
             .map(|(g_idx, entry)| preemptible(g_idx, &entry.resolution, &entry.name, false))
             .collect();
     }
+
+    // `--symbol-ordering-file`: priority of each input section = the smallest file position of
+    // a symbol it defines (an ICF-folded section passes its symbols on to the kept copy).
+    let n_secs_total = store.secs.len();
+    let mut sec_order_prio: Vec<u32> = Vec::new();
+    let mut common_order_prio: HashMap<u32, u32> = HashMap::new();
+    if !opts.symbol_ordering.is_empty() {
+        sec_order_prio = vec![UNRANKED; n_secs_total];
+        let mut order_of: HashMap<&str, u32> = HashMap::new();
+        for (pos, name) in opts.symbol_ordering.iter().enumerate() {
+            order_of.entry(name.as_str()).or_insert(pos as u32);
+        }
+        for obj_id in 0..store.objs.len() {
+            if !store.objs.active[obj_id] {
+                continue;
+            }
+            let (s_start, s_end) = store.objs.sym_range[obj_id];
+            for sym_id in s_start..s_end {
+                let si = sym_id as usize;
+                let Some(sid) = store.syms.sec_id[si] else {
+                    continue;
+                };
+                let name = store.syms.name[si].as_str();
+                let Some(&pos) = order_of.get(name) else {
+                    continue;
+                };
+                // Only the definition that won symbol resolution places its section.
+                if store.syms.st_bind[si] != STB_LOCAL {
+                    let wins = global_syms.by_name.get(name).is_some_and(|&gi| {
+                        matches!(
+                            global_syms.entries[gi].resolution,
+                            SymResolution::StrongDef(d) | SymResolution::WeakDef(d)
+                                if d.sec_id == Some(sid)
+                        )
+                    });
+                    if !wins {
+                        continue;
+                    }
+                }
+                let canon = icf.canonical_sec[sid as usize] as usize;
+                sec_order_prio[canon] = sec_order_prio[canon].min(pos);
+            }
+        }
+        for (g_idx, entry) in global_syms.entries.iter().enumerate() {
+            if matches!(entry.resolution, SymResolution::CommonDef { .. })
+                && let Some(&pos) = order_of.get(entry.name.as_str())
+            {
+                common_order_prio.insert(g_idx as u32, pos);
+            }
+        }
+    }
+    let order_prio_of =
+        |sec_id: usize| -> u32 { sec_order_prio.get(sec_id).copied().unwrap_or(UNRANKED) };
 
     // 4. Collect base `PendingChunk`s (plus separate `.tbss` list so `.tbss` overlays in `PT_TLS`
     //    without breaking `RwData` `PT_LOAD` VMA/file-offset congruence!).
@@ -2963,6 +3499,7 @@ pub fn build_layout(
                 align: eff_align,
                 size,
                 is_nobits: false,
+                order_prio: order_prio_of(sec_id),
                 sort_key: (store.secs.obj_id[sec_id], store.secs.orig_shndx[sec_id], 0),
                 payload: ChunkPayload::TDataSec(sec_id as u32),
             });
@@ -2970,12 +3507,30 @@ pub fn build_layout(
         }
 
         let (seg_kind, out_name, rank) =
-            classify_input_section(name, sh_type, sh_flags, is_dynamic, use_post_bss_fatbin);
+            classify_input_section(arch, name, sh_type, sh_flags, is_dynamic, use_post_bss_fatbin);
         let is_nobits = sh_type == SHT_NOBITS;
-        let norm_flags = match seg_kind {
-            SegmentKind::RxCode => SHF_ALLOC | SHF_EXECINSTR,
-            SegmentKind::RoHeaderData | SegmentKind::RoData | SegmentKind::RoFatbin => SHF_ALLOC,
-            SegmentKind::RwData => SHF_ALLOC | SHF_WRITE,
+        let large_flag = if is_x86_64_large_data_section(arch, sh_flags) && sh_type != SHT_NOTE {
+            SHF_X86_64_LARGE
+        } else {
+            0
+        };
+        let norm_flags = large_flag
+            | match seg_kind {
+                SegmentKind::RxCode => SHF_ALLOC | SHF_EXECINSTR,
+                SegmentKind::RoHeaderData | SegmentKind::RoData | SegmentKind::RoFatbin => {
+                    SHF_ALLOC
+                }
+                SegmentKind::RwData | SegmentKind::RwLarge => SHF_ALLOC | SHF_WRITE,
+            };
+        // Startup / teardown code and the constructor arrays keep their link order.
+        let order_prio = if sh_type == SHT_NOTE
+            || matches!(
+                out_name.as_str(),
+                ".init" | ".fini" | ".init_array" | ".fini_array" | ".preinit_array" | ".eh_frame"
+            ) {
+            UNRANKED
+        } else {
+            order_prio_of(sec_id)
         };
         let norm_type = if is_nobits {
             SHT_NOBITS
@@ -3011,6 +3566,7 @@ pub fn build_layout(
             align: eff_align,
             size,
             is_nobits,
+            order_prio,
             // Sub-order 1: a pre-section veneer island sorts at 0, a post-section island at 2.
             sort_key: (store.secs.obj_id[sec_id], store.secs.orig_shndx[sec_id], 1),
             payload: if is_nobits {
@@ -3021,11 +3577,65 @@ pub fn build_layout(
         });
     }
 
+    if !sec_order_prio.is_empty() {
+        // Stable: unranked `.tbss` inputs keep their link order behind the ranked ones.
+        tbss_sec_ids.sort_by_key(|&sid| sec_order_prio[sid as usize]);
+    }
+
     let ro_seg_for_synth = if is_dynamic {
         SegmentKind::RoHeaderData
     } else {
         SegmentKind::RoData
     };
+    // IFUNC machinery: `.iplt` stubs, their `.igot.plt` slots and, in a static executable,
+    // the `.rela.iplt` table the startup code walks (`__rela_iplt_start` .. `__rela_iplt_end`).
+    let n_ifunc = ifunc.entries.len() as u64;
+    if n_ifunc > 0 {
+        base_pending.push(PendingChunk {
+            seg_kind: SegmentKind::RxCode,
+            order_rank: 1,
+            out_sec_name: ".iplt".to_string(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_EXECINSTR,
+            entsize: IPLT_ENTRY_SIZE,
+            align: 16,
+            size: n_ifunc * IPLT_ENTRY_SIZE,
+            is_nobits: false,
+            order_prio: UNRANKED,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::Iplt,
+        });
+        base_pending.push(PendingChunk {
+            seg_kind: SegmentKind::RwData,
+            order_rank: 16, // Inside the RELRO prefix: final once the resolvers have run.
+            out_sec_name: ".igot.plt".to_string(),
+            sh_type: SHT_PROGBITS,
+            sh_flags: SHF_ALLOC | SHF_WRITE,
+            entsize: 8,
+            align: 8,
+            size: n_ifunc * 8,
+            is_nobits: false,
+            order_prio: UNRANKED,
+            sort_key: (0, 0, 0),
+            payload: ChunkPayload::IgotPlt,
+        });
+        if !is_dynamic {
+            base_pending.push(PendingChunk {
+                seg_kind: SegmentKind::RoData,
+                order_rank: 7,
+                out_sec_name: ".rela.iplt".to_string(),
+                sh_type: SHT_RELA,
+                sh_flags: SHF_ALLOC | SHF_INFO_LINK,
+                entsize: ELF64_RELA_SIZE as u64,
+                align: 8,
+                size: n_ifunc * (ELF64_RELA_SIZE as u64),
+                is_nobits: false,
+                order_prio: UNRANKED,
+                sort_key: (0, 0, 0),
+                payload: ChunkPayload::RelaIplt,
+            });
+        }
+    }
     if let Some(note_sz) = opts.build_id.note_section_size() {
         base_pending.push(PendingChunk {
             seg_kind: ro_seg_for_synth,
@@ -3037,6 +3647,7 @@ pub fn build_layout(
             align: 4,
             size: note_sz,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::BuildIdNote,
         });
@@ -3055,6 +3666,7 @@ pub fn build_layout(
                 align: 4,
                 size: eh_plan.eh_hdr_size,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::EhFrameHdr,
             });
@@ -3069,6 +3681,7 @@ pub fn build_layout(
             align: 8,
             size: eh_plan.eh_frame_size,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::EhFrame,
         });
@@ -3087,6 +3700,7 @@ pub fn build_layout(
                 align: 1,
                 size: dyn_plan.interp_bytes.len() as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::Interp,
             });
@@ -3102,6 +3716,7 @@ pub fn build_layout(
                 align: 8,
                 size: gh.bytes.len() as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::GnuHash,
             });
@@ -3117,6 +3732,7 @@ pub fn build_layout(
             align: 8,
             size: (dynsym_count * ELF64_SYM_SIZE) as u64,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::DynSym,
         });
@@ -3130,6 +3746,7 @@ pub fn build_layout(
             align: 1,
             size: dyn_plan.dynstr_bytes.len() as u64,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::DynStr,
         });
@@ -3146,6 +3763,7 @@ pub fn build_layout(
                 align: 2,
                 size: (dyn_plan.versym.len() * 2) as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::VerSym,
             });
@@ -3161,6 +3779,7 @@ pub fn build_layout(
                 align: 8,
                 size: dyn_plan.verdef_bytes.len() as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::VerDef,
             });
@@ -3176,6 +3795,7 @@ pub fn build_layout(
                 align: 8,
                 size: dyn_plan.verneed_bytes.len() as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::VerNeed,
             });
@@ -3191,6 +3811,7 @@ pub fn build_layout(
                 align: 8,
                 size: (dyn_plan.rela_dyn_plans.len() * ELF64_RELA_SIZE) as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::RelaDyn,
             });
@@ -3205,8 +3826,9 @@ pub fn build_layout(
                 sh_flags: SHF_ALLOC | SHF_INFO_LINK,
                 entsize: ELF64_RELA_SIZE as u64,
                 align: 8,
-                size: (n_plt * ELF64_RELA_SIZE) as u64,
+                size: ((n_plt + dyn_plan.rela_plt_irelative as usize) * ELF64_RELA_SIZE) as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::RelaPlt,
             });
@@ -3220,6 +3842,7 @@ pub fn build_layout(
                 align: 16,
                 size: plt_total_size(arch, n_plt),
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::Plt,
             });
@@ -3235,6 +3858,7 @@ pub fn build_layout(
                 align: 8,
                 size: ((3 + n_plt) * 8) as u64,
                 is_nobits: false,
+                order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
                 payload: ChunkPayload::GotPlt,
             });
@@ -3249,6 +3873,7 @@ pub fn build_layout(
             align: 8,
             size: (dyn_plan.dyn_tags.len() * ELF64_DYN_SIZE) as u64,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::Dynamic,
         });
@@ -3265,6 +3890,7 @@ pub fn build_layout(
             align: slot.align,
             size: slot.size,
             is_nobits: true,
+            order_prio: UNRANKED,
             sort_key: (0, slot_idx as u32, 0),
             payload: ChunkPayload::CopyRel(slot_idx as u32),
         });
@@ -3286,6 +3912,7 @@ pub fn build_layout(
             align: normalize_pow2_align(merged_strings.align),
             size: merged_strings.data.len() as u64,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::MergedStrings,
         });
@@ -3302,6 +3929,7 @@ pub fn build_layout(
             align: 8,
             size: (got_entries.len() as u64) * 8,
             is_nobits: false,
+            order_prio: UNRANKED,
             sort_key: (0, 0, 0),
             payload: ChunkPayload::Got,
         });
@@ -3328,6 +3956,10 @@ pub fn build_layout(
                 align: normalize_pow2_align(max_align),
                 size: max_size,
                 is_nobits: true,
+                order_prio: common_order_prio
+                    .get(&(g_idx as u32))
+                    .copied()
+                    .unwrap_or(UNRANKED),
                 sort_key: (min_obj, g_idx as u32, 0),
                 payload: ChunkPayload::CommonSym(g_idx as u32),
             });
@@ -3367,6 +3999,7 @@ pub fn build_layout(
                 }
                 let si = caller_sec_id as usize;
                 let (_, out_nm, rank) = classify_input_section(
+                    arch,
                     &store.secs.name[si],
                     store.secs.sh_type[si],
                     store.secs.sh_flags[si],
@@ -3383,6 +4016,8 @@ pub fn build_layout(
                     align: 16,
                     size: (stubs.len() as u64) * 16,
                     is_nobits: false,
+                    // Stays glued to its caller section wherever that is ranked.
+                    order_prio: order_prio_of(si),
                     sort_key: (
                         store.secs.obj_id[si],
                         store.secs.orig_shndx[si],
@@ -3409,6 +4044,7 @@ pub fn build_layout(
                 &got_entries,
                 &got_map,
                 &dyn_plan,
+                &ifunc,
                 has_tls,
                 max_tls_align,
                 &tbss_sec_ids,
@@ -3642,6 +4278,19 @@ pub fn build_layout(
         .collect();
     layout.tls_dtpoff_as_tpoff = tls_relax.dtpoff_as_tpoff;
     layout.tls_relax = tls_relax.by_reloc;
+    // An `STT_GNU_IFUNC` symbol of the output (even one nothing references) needs a loader
+    // that knows the GNU extension.
+    layout.has_gnu_ifunc = layout.has_gnu_ifunc
+        || (0..store.objs.len()).any(|obj_id| {
+            store.objs.active[obj_id] && {
+                let (s_start, s_end) = store.objs.sym_range[obj_id];
+                (s_start..s_end).any(|s| {
+                    store.syms.st_type[s as usize] == STT_GNU_IFUNC
+                        && store.syms.sec_id[s as usize]
+                            .is_some_and(|sid| gc.live_secs[sid as usize])
+                })
+            }
+        });
 
     Ok(layout)
 }
@@ -3660,6 +4309,7 @@ fn run_single_layout_pass(
     got_entries: &[GotKey],
     got_map: &HashMap<GotKey, u32>,
     dyn_plan: &DynamicLinkPlan,
+    ifunc: &IfuncPlan,
     has_tls: bool,
     max_tls_align: u64,
     tbss_sec_ids: &[u32],
@@ -3701,6 +4351,7 @@ fn run_single_layout_pass(
         (a.seg_kind, a.is_nobits, a.order_rank, note_al_a)
             .cmp(&(b.seg_kind, b.is_nobits, b.order_rank, note_al_b))
             .then_with(|| a.out_sec_name.cmp(&b.out_sec_name))
+            .then_with(|| a.order_prio.cmp(&b.order_prio))
             .then_with(|| a.sort_key.cmp(&b.sort_key))
     });
 
@@ -3743,6 +4394,7 @@ fn run_single_layout_pass(
             SegmentKind::RxCode,
             SegmentKind::RwData,
             SegmentKind::RoFatbin,
+            SegmentKind::RwLarge,
         ]
     } else {
         &[
@@ -3750,6 +4402,7 @@ fn run_single_layout_pass(
             SegmentKind::RoData,
             SegmentKind::RwData,
             SegmentKind::RoFatbin,
+            SegmentKind::RwLarge,
         ]
     };
 
@@ -4081,6 +4734,11 @@ fn run_single_layout_pass(
     let mut got_plt_out_shndx = 0u16;
     let mut plt_vma = 0u64;
     let mut plt_out_shndx = 0u16;
+    let mut iplt_vma = 0u64;
+    let mut iplt_out_shndx = 0u16;
+    let mut igot_vma = 0u64;
+    let mut igot_out_shndx = 0u16;
+    let mut rela_iplt_bounds = (0u64, 0u64);
     let mut dynamic_vma = 0u64;
     let mut gnu_hash_vma = 0u64;
     let mut dynsym_vma = 0u64;
@@ -4202,6 +4860,15 @@ fn run_single_layout_pass(
             }
             ChunkPayload::RelaDyn => rela_dyn_vma = pc.vma,
             ChunkPayload::RelaPlt => rela_plt_vma = pc.vma,
+            ChunkPayload::RelaIplt => rela_iplt_bounds = (pc.vma, pc.vma + pc.size),
+            ChunkPayload::Iplt => {
+                iplt_vma = pc.vma;
+                iplt_out_shndx = elf_shndx;
+            }
+            ChunkPayload::IgotPlt => {
+                igot_vma = pc.vma;
+                igot_out_shndx = elf_shndx;
+            }
             ChunkPayload::VerSym => versym_vma = pc.vma,
             ChunkPayload::VerDef => verdef_vma = pc.vma,
             ChunkPayload::VerNeed => verneed_vma = pc.vma,
@@ -4250,10 +4917,26 @@ fn run_single_layout_pass(
     let init_arr_bounds = find_sec_bounds(".init_array");
     let fini_arr_bounds = find_sec_bounds(".fini_array");
     let fatbin_bounds = find_sec_bounds(".nv_fatbin");
+    // End of the x86-64 large data (`.lrodata` / `.ldata` / `.lbss`), 0 without any: `_end`
+    // lies behind it, as in GNU ld's layout (`_end` users take everything below it as the
+    // program's data and everything above it as free).
+    let large_data_end = output_sections
+        .iter()
+        .filter(|os| (os.sh_flags & (SHF_ALLOC | SHF_X86_64_LARGE)) == (SHF_ALLOC | SHF_X86_64_LARGE))
+        .map(|os| os.vma + os.size)
+        .max()
+        .unwrap_or(0);
+    // `_GLOBAL_OFFSET_TABLE_`: `.got.plt`, else `.got`. Without either it is still the anchor
+    // of the x86-64 `GOTOFF64` / `GOTPC*` relocations, so it stays inside the image (the
+    // start of the writable segment), within 32-bit PC-relative reach of the code.
     let eff_got_sym_vma = if got_plt_vma != 0 {
         got_plt_vma
-    } else {
+    } else if got_vma != 0 {
         got_vma
+    } else if arch == Arch::X86_64 {
+        rw_seg_bounds.map(|(_, vma)| vma).unwrap_or(base_addr)
+    } else {
+        0
     };
 
     // Assign final VMAs & TLS offsets for all global symbols.
@@ -4311,6 +4994,16 @@ fn run_single_layout_pass(
                     global_sym_shndx[g_idx] = SHN_UNDEF;
                 }
             }
+            // Bounds of the `IRELATIVE` table a static executable's startup code applies
+            // (equal, i.e. an empty table, when `ld.so` relocates the output).
+            _ if entry.name == RELA_IPLT_START_SYMBOL || entry.name == RELA_IPLT_END_SYMBOL => {
+                global_sym_vma[g_idx] = if entry.name == RELA_IPLT_START_SYMBOL {
+                    rela_iplt_bounds.0
+                } else {
+                    rela_iplt_bounds.1
+                };
+                global_sym_shndx[g_idx] = SHN_ABS;
+            }
             // `_TLS_MODULE_BASE_`: offset 0 of this module's TLS block. Where Local-Dynamic is
             // relaxed (x86-64 executables) it is instead the end of the static TLS block,
             // whose thread-pointer offset is 0, and every `DTPOFF32` becomes a `TPOFF32`.
@@ -4333,6 +5026,7 @@ fn run_single_layout_pass(
                     dynamic_vma,
                     rw_file_end_vma,
                     cur_vma_end,
+                    large_data_end,
                     data_bounds,
                     bss_bounds,
                     preinit_arr_bounds,
@@ -4346,6 +5040,20 @@ fn run_single_layout_pass(
                     global_sym_vma[g_idx] = 0;
                     global_sym_shndx[g_idx] = SHN_UNDEF;
                 }
+            }
+        }
+    }
+
+    // A referenced non-preemptible IFUNC is located at its `.iplt` stub (what calls and
+    // canonical address references use); the resolver's own address feeds `IRELATIVE`.
+    let mut ifunc_resolver_vma = vec![0u64; ifunc.entries.len()];
+    for (idx, ie) in ifunc.entries.iter().enumerate() {
+        if let IfuncKey::Global(g) = ie.key {
+            let gi = g as usize;
+            ifunc_resolver_vma[idx] = global_sym_vma[gi];
+            global_sym_vma[gi] = iplt_entry_vma(iplt_vma, idx as u32);
+            if ie.canonical {
+                global_sym_shndx[gi] = iplt_out_shndx;
             }
         }
     }
@@ -4396,6 +5104,14 @@ fn run_single_layout_pass(
                     input_sym_tls_offset[si] = global_sym_tls_offset[g_idx];
                 }
             }
+        }
+    }
+
+    for (idx, ie) in ifunc.entries.iter().enumerate() {
+        if let IfuncKey::Local(sym_id) = ie.key {
+            let si = sym_id as usize;
+            ifunc_resolver_vma[idx] = input_sym_vma[si];
+            input_sym_vma[si] = iplt_entry_vma(iplt_vma, idx as u32);
         }
     }
 
@@ -4451,6 +5167,14 @@ fn run_single_layout_pass(
         got_plt_out_shndx,
         plt_vma,
         plt_out_shndx,
+        ifunc: ifunc.clone(),
+        iplt_vma,
+        iplt_out_shndx,
+        igot_vma,
+        igot_out_shndx,
+        ifunc_resolver_vma,
+        has_gnu_ifunc: !ifunc.entries.is_empty(),
+        got_base_vma: eff_got_sym_vma,
         dynamic_vma,
         gnu_hash_vma,
         dynsym_vma,
@@ -4507,6 +5231,8 @@ pub fn is_linker_defined_symbol(name: &str) -> bool {
             | "__fini_array_end"
             | "__nv_fatbin_start"
             | "__nv_fatbin_end"
+            | RELA_IPLT_START_SYMBOL
+            | RELA_IPLT_END_SYMBOL
     )
 }
 
@@ -4518,6 +5244,7 @@ fn resolve_linker_defined_symbol(
     dynamic_vma: u64,
     rw_file_end_vma: u64,
     end_vma: u64,
+    large_data_end: u64,
     data: Option<(u64, u64, u16)>,
     bss: Option<(u64, u64, u16)>,
     preinit_arr: Option<(u64, u64, u16)>,
@@ -4537,7 +5264,7 @@ fn resolve_linker_defined_symbol(
         "__data_start" | "data_start" => Some(data.map(|d| d.0).unwrap_or(rw_file_end_vma)),
         "__TMC_END__" | "_edata" => Some(rw_file_end_vma),
         "__bss_start" => Some(bss.map(|b| b.0).unwrap_or(rw_file_end_vma)),
-        "_end" | "end" => Some(bss.map(|b| b.1).unwrap_or(end_vma)),
+        "_end" | "end" => Some(bss.map(|b| b.1).unwrap_or(end_vma).max(large_data_end)),
         "__preinit_array_start" => Some(preinit_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
         "__preinit_array_end" => Some(preinit_arr.map(|b| b.1).unwrap_or(rw_file_end_vma)),
         "__init_array_start" => Some(init_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),

@@ -10,6 +10,8 @@ pub fn reloc_needs_got_slot(arch: Arch, r_type: u32) -> bool {
         Arch::X86_64 => matches!(
             r_type,
             R_X86_64_GOT32
+                | R_X86_64_GOT64
+                | R_X86_64_GOTPCREL64
                 | R_X86_64_GOTPCREL
                 | R_X86_64_GOTPCRELX
                 | R_X86_64_REX_GOTPCRELX
@@ -209,21 +211,25 @@ pub fn reloc_is_any_tls(arch: Arch, r_type: u32) -> bool {
     reloc_is_static_tls(arch, r_type) || reloc_tls_dyn_kind(arch, r_type).is_some()
 }
 
-/// Returns `true` if `r_type` is a direct call/jump relocation eligible for PLT redirection.
+/// Returns `true` if `r_type` is a direct call/jump (or PLTOFF64) relocation eligible for PLT redirection.
 #[inline]
 pub fn reloc_is_plt_branch(arch: Arch, r_type: u32, caller_is_exec: bool) -> bool {
     match arch {
-        Arch::X86_64 => r_type == R_X86_64_PLT32 || (caller_is_exec && r_type == R_X86_64_PC32),
+        Arch::X86_64 => {
+            matches!(r_type, R_X86_64_PLT32 | R_X86_64_PLTOFF64)
+                || (caller_is_exec && r_type == R_X86_64_PC32)
+        }
         Arch::AArch64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
     }
 }
 
-/// Returns `true` if `r_type` can only be a call/jump (`PLT32` / `CALL26` / `JUMP26`), unlike the
-/// ambiguous x86-64 `PC32`, which is also what `lea sym(%rip)` / `mov sym(%rip)` produce.
+/// Returns `true` if `r_type` can only be a call/jump/PLT reference (`PLT32` / `PLTOFF64` /
+/// `CALL26` / `JUMP26`), unlike the ambiguous x86-64 `PC32`, which is also what `lea sym(%rip)` /
+/// `mov sym(%rip)` produce.
 #[inline]
 pub fn reloc_is_explicit_branch(arch: Arch, r_type: u32) -> bool {
     match arch {
-        Arch::X86_64 => r_type == R_X86_64_PLT32,
+        Arch::X86_64 => matches!(r_type, R_X86_64_PLT32 | R_X86_64_PLTOFF64),
         Arch::AArch64 => matches!(r_type, R_AARCH64_CALL26 | R_AARCH64_JUMP26),
     }
 }
@@ -319,6 +325,50 @@ fn apply_x86_64(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkEr
         R_X86_64_PC64 => {
             check_slice(sec_buf, off, 8, ctx)?;
             let val = (s + a - p) as u64;
+            write_u64_le(sec_buf, off, val);
+            Ok(())
+        }
+        R_X86_64_GOTOFF64 | R_X86_64_PLTOFF64 => {
+            check_slice(sec_buf, off, 8, ctx)?;
+            let val = (s + a - (ctx.got_base as i128)) as u64;
+            write_u64_le(sec_buf, off, val);
+            Ok(())
+        }
+        R_X86_64_GOTPC32 => {
+            check_slice(sec_buf, off, 4, ctx)?;
+            let disp = check_i32_range((ctx.got_base as i128) + a - p, ctx)?;
+            write_u32_le(sec_buf, off, disp as u32);
+            Ok(())
+        }
+        R_X86_64_GOTPC64 => {
+            check_slice(sec_buf, off, 8, ctx)?;
+            let val = ((ctx.got_base as i128) + a - p) as u64;
+            write_u64_le(sec_buf, off, val);
+            Ok(())
+        }
+        R_X86_64_GOT64 => {
+            check_slice(sec_buf, off, 8, ctx)?;
+            let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
+                object: ctx.obj_name.to_string(),
+                section: ctx.sec_name.to_string(),
+                offset: ctx.r_offset,
+                r_type: ctx.r_type,
+                detail: "missing .got slot allocation for R_X86_64_GOT64".to_string(),
+            })? as i128;
+            let val = (g + a - (ctx.got_base as i128)) as u64;
+            write_u64_le(sec_buf, off, val);
+            Ok(())
+        }
+        R_X86_64_GOTPCREL64 => {
+            check_slice(sec_buf, off, 8, ctx)?;
+            let g = ctx.g.ok_or_else(|| LinkError::RelocOverflow {
+                object: ctx.obj_name.to_string(),
+                section: ctx.sec_name.to_string(),
+                offset: ctx.r_offset,
+                r_type: ctx.r_type,
+                detail: "missing .got slot allocation for R_X86_64_GOTPCREL64".to_string(),
+            })? as i128;
+            let val = (g + a - p) as u64;
             write_u64_le(sec_buf, off, val);
             Ok(())
         }

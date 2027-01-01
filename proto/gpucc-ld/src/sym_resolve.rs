@@ -424,6 +424,18 @@ pub fn resolve_symbols_with_options(
     entry_symbol: &str,
     demand_entry_symbol: bool,
 ) -> Result<GlobalSymTable, LinkError> {
+    resolve_symbols_with_policy(store, entry_symbol, demand_entry_symbol, false)
+}
+
+/// [`resolve_symbols_with_options`] with `-z muldefs` / `--allow-multiple-definition`: when
+/// `allow_multiple_definition` is set, several strong definitions of one symbol are not an
+/// error; the first one in link order (the smallest `DefInfo`, i.e. lowest `obj_id`) is used.
+pub fn resolve_symbols_with_policy(
+    store: &mut ColumnarStore,
+    entry_symbol: &str,
+    demand_entry_symbol: bool,
+    allow_multiple_definition: bool,
+) -> Result<GlobalSymTable, LinkError> {
     let entry_hash = hash128_bytes(entry_symbol.as_bytes());
     let extern_roots: Vec<(String, u128)> = store
         .extern_syms
@@ -434,7 +446,7 @@ pub fn resolve_symbols_with_options(
     let mut archive_rounds = 0usize;
     let mut extracted_archive_members = 0usize;
 
-    let (entries, discarded_comdat_groups) = loop {
+    let (mut entries, discarded_comdat_groups) = loop {
         archive_rounds += 1;
         let discarded_comdats = deduplicate_active_comdats(store);
         bind_refs_to_default_versions(store);
@@ -642,8 +654,13 @@ pub fn resolve_symbols_with_options(
 
     // Verify no duplicate strong symbol errors exist.
     let mut by_name = HashMap::with_capacity(entries.len());
-    for (idx, sym) in entries.iter().enumerate() {
+    for (idx, sym) in entries.iter_mut().enumerate() {
         if let SymResolution::DuplicateError { first, second } = sym.resolution {
+            if allow_multiple_definition {
+                sym.resolution = SymResolution::StrongDef(first);
+                by_name.insert(sym.name.clone(), idx);
+                continue;
+            }
             return Err(LinkError::DuplicateSymbol {
                 symbol: sym.name.clone(),
                 first_obj: store.objs.name[first.obj_id as usize].clone(),
