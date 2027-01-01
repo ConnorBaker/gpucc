@@ -1,7 +1,7 @@
 //! `gpucc-as` — clean-room GNU-`as`-compatible assembler subset for gpucc.
 //!
 //! Turns `.s` / preprocessed `.S` sources and GNU inline-asm bodies into ELF64 relocatable
-//! objects for AArch64 (A64 integer, LSE atomics, system, scalar FP and AdvSIMD/NEON) and
+//! objects for AArch64 (A64 integer, LSE/LS64 atomics, system, scalar FP and AdvSIMD/NEON) and
 //! x86-64 (integer, SSE..SSE4.1, AVX/AVX2 and FMA3 in AT&T syntax), including PIC-safe
 //! `.eh_frame` unwind tables generated from `.cfi_*` directives.
 //!
