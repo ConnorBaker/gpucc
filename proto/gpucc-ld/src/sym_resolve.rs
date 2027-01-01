@@ -435,11 +435,11 @@ pub fn resolve_symbols_with_policy(
         .filter(|s| !s.is_empty())
         .map(|s| (s.clone(), hash128_bytes(s.as_bytes())))
         .collect();
-    let init_fini_roots: Vec<(String, u128)> = store
+    let init_fini_set: FxHashSet<String> = store
         .init_fini_syms
         .iter()
         .filter(|s| !s.is_empty())
-        .map(|s| (s.clone(), hash128_bytes(s.as_bytes())))
+        .cloned()
         .collect();
     let mut archive_rounds = 0usize;
     let mut extracted_archive_members = 0usize;
@@ -494,14 +494,6 @@ pub fn resolve_symbols_with_policy(
                 candidates.push(SymCandidate {
                     name_hash_128: *ext_hash,
                     name: ext_sym.as_str(),
-                    candidate: SymResolution::Undefined { ref_obj: 0 },
-                });
-            }
-            for (if_sym, if_hash) in &init_fini_roots {
-                strong_undef_names.insert(if_sym.as_str());
-                candidates.push(SymCandidate {
-                    name_hash_128: *if_hash,
-                    name: if_sym.as_str(),
                     candidate: SymResolution::Undefined { ref_obj: 0 },
                 });
             }
@@ -599,7 +591,8 @@ pub fn resolve_symbols_with_policy(
                         continue;
                     }
                     let s = lazy.name.as_str();
-                    if !strong_undef_names.contains(s) {
+                    let demanded_by_init_fini = init_fini_set.contains(s);
+                    if !strong_undef_names.contains(s) && !demanded_by_init_fini {
                         continue;
                     }
                     if !store.shared_syms.is_empty() {
@@ -614,7 +607,7 @@ pub fn resolve_symbols_with_policy(
                         candidate: SymResolution::LazyArchiveMember {
                             archive_id: lazy.archive_id,
                             member_id: lazy.member_id,
-                            demanded_by: None,
+                            demanded_by: demanded_by_init_fini.then_some(0),
                         },
                     });
                 }

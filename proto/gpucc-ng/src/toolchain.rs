@@ -221,38 +221,47 @@ fn gcc_version_key(name: &str) -> Option<Vec<u32>> {
     parts.filter(|v| !v.is_empty())
 }
 
-/// Fast single-line byte matcher for `#define CUDART_VERSION <decimal>` or
-/// `#define CUDA_VERSION <decimal>` tolerating arbitrary spaces/tabs and trailing comments.
-fn parse_header_version_define_bytes(line: &[u8], macro_name: &[u8]) -> Option<u32> {
-    fn trim_ws(mut b: &[u8]) -> &[u8] {
-        while let Some((&(b' ' | b'\t'), rest)) = b.split_first() {
+#[inline]
+fn is_pp_horiz_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\x0b' | b'\x0c')
+}
+
+fn trim_pp_horiz_ws(mut b: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = b.split_first() {
+        if is_pp_horiz_ws(first) {
             b = rest;
+        } else {
+            break;
         }
-        b
     }
-    let s = trim_ws(line);
+    b
+}
+
+/// Fast single-line byte matcher for `#define CUDART_VERSION <decimal>` or
+/// `#define CUDA_VERSION <decimal>` on a Phase 2+3 line-spliced, comment-stripped logical line.
+fn parse_clean_version_define_line(clean_line: &[u8], macro_name: &[u8]) -> Option<u32> {
+    let s = trim_pp_horiz_ws(clean_line);
     let after_hash = s.strip_prefix(b"#")?;
-    let after_hash = trim_ws(after_hash);
+    let after_hash = trim_pp_horiz_ws(after_hash);
     let after_def = after_hash.strip_prefix(b"define")?;
-    if !matches!(after_def.first(), Some(b' ' | b'\t')) {
+    if !after_def.first().is_some_and(|&b| is_pp_horiz_ws(b)) {
         return None;
     }
-    let after_def = trim_ws(after_def);
+    let after_def = trim_pp_horiz_ws(after_def);
     let after_name = after_def.strip_prefix(macro_name)?;
-    if !matches!(after_name.first(), Some(b' ' | b'\t')) {
+    if !after_name.first().is_some_and(|&b| is_pp_horiz_ws(b)) {
         return None;
     }
-    let val_part = trim_ws(after_name);
+    let val_part = trim_pp_horiz_ws(after_name);
     let digits_len = val_part.iter().take_while(|b| b.is_ascii_digit()).count();
     if digits_len == 0 {
         return None;
     }
     let tail = &val_part[digits_len..];
-    let tail_ok = tail.is_empty()
-        || matches!(tail.first(), Some(b' ' | b'\t' | b'\r' | b'\n'))
-        || tail.starts_with(b"//")
-        || tail.starts_with(b"/*");
-    if !tail_ok {
+    if !tail
+        .iter()
+        .all(|&b| is_pp_horiz_ws(b) || matches!(b, b'\r' | b'\n'))
+    {
         return None;
     }
     let ver_str = std::str::from_utf8(&val_part[..digits_len]).ok()?;
@@ -260,19 +269,101 @@ fn parse_header_version_define_bytes(line: &[u8], macro_name: &[u8]) -> Option<u
     (7_000..100_000).contains(&ver).then_some(ver)
 }
 
-/// Scan `path` line-by-line (early-exiting on the first match without loading the entire file)
-/// for `#define <macro_name> <decimal>` (`7_000 <= ver < 100_000`).
+/// Stream `path` logical-line-by-logical-line over raw bytes (early-exiting on the first match and
+/// tolerating arbitrary non-UTF-8 bytes such as Latin-1 `0xa9` copyright banners), performing C
+/// Phase 2 `\`-newline splicing and stateful Phase 3 `/* ... */` + `//` comment stripping before
+/// matching `#define <macro_name> <decimal>` (`7_000 <= ver < 100_000`).
 fn scan_header_file_version_define(path: &Path, macro_name: &[u8]) -> Option<u32> {
     use std::io::{BufRead, BufReader};
     let file = fs::File::open(path).ok()?;
     let mut reader = BufReader::new(file);
-    let mut buf = Vec::with_capacity(256);
+    let mut first_read = true;
+    let mut in_block_comment = false;
+    let mut logical_buf = Vec::with_capacity(256);
+    let mut clean_buf = Vec::with_capacity(256);
+
     loop {
-        buf.clear();
-        if reader.read_until(b'\n', &mut buf).ok()? == 0 {
+        logical_buf.clear();
+        let mut saw_any_bytes = false;
+        loop {
+            let n = reader.read_until(b'\n', &mut logical_buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            saw_any_bytes = true;
+            if first_read {
+                first_read = false;
+                if logical_buf.starts_with(b"\xEF\xBB\xBF") {
+                    logical_buf.drain(..3);
+                }
+            }
+            let mut content_end = logical_buf.len();
+            if logical_buf.get(content_end.wrapping_sub(1)) == Some(&b'\n') {
+                content_end -= 1;
+                if logical_buf.get(content_end.wrapping_sub(1)) == Some(&b'\r') {
+                    content_end -= 1;
+                }
+                if content_end > 0
+                    && logical_buf[content_end - 1] == b'\\'
+                    && logical_buf.len() <= 65_536
+                {
+                    logical_buf.truncate(content_end - 1);
+                    continue;
+                }
+            }
+            break;
+        }
+        if !saw_any_bytes {
             return None;
         }
-        if let Some(ver) = parse_header_version_define_bytes(&buf, macro_name) {
+
+        clean_buf.clear();
+        let bytes = logical_buf.as_slice();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if in_block_comment {
+                if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    clean_buf.push(b' ');
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            match bytes[i] {
+                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                    in_block_comment = true;
+                    clean_buf.push(b' ');
+                    i += 2;
+                }
+                b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                    clean_buf.push(b' ');
+                    break;
+                }
+                q @ (b'"' | b'\'') => {
+                    clean_buf.push(q);
+                    i += 1;
+                    while i < bytes.len() {
+                        let c = bytes[i];
+                        clean_buf.push(c);
+                        i += 1;
+                        if c == b'\\' && i < bytes.len() {
+                            clean_buf.push(bytes[i]);
+                            i += 1;
+                        } else if c == q {
+                            break;
+                        }
+                    }
+                }
+                other => {
+                    clean_buf.push(other);
+                    i += 1;
+                }
+            }
+        }
+
+        if let Some(ver) = parse_clean_version_define_line(&clean_buf, macro_name) {
             return Some(ver);
         }
     }
@@ -902,12 +993,16 @@ pub fn build_tu_preproc_config_in_cwd(
     // is included before `<cuda_runtime.h>`.
     let mut effective_nvcc_version = NVCC_PERSONA_VERSION;
     let mut detected_cudart_version: Option<u32> = None;
-    if (pp_lang.is_cuda() || parsed.persona.is_nvcc()) && !cfg.nostdinc {
-        let search_tiers = [
-            &cfg.quote_dirs,
+    if pp_lang.is_cuda() || parsed.persona.is_nvcc() {
+        let builtin_slice: &[PathBuf] = if cfg.nostdinc {
+            &[]
+        } else {
+            &cfg.builtin_system_dirs
+        };
+        let search_tiers: [&[PathBuf]; 4] = [
             &cfg.include_dirs,
             &cfg.system_dirs,
-            &cfg.builtin_system_dirs,
+            builtin_slice,
             &cfg.after_dirs,
         ];
         detected_cudart_version = search_tiers
@@ -994,7 +1089,7 @@ pub fn build_tu_preproc_config_in_cwd(
             });
         }
     }
-    if pp_lang.is_cuda()
+    if (pp_lang.is_cuda() || parsed.persona.is_nvcc())
         && let Some(ver) = detected_cudart_version
     {
         cfg.cli_macros.push(CliMacroOp::DefineKeyVal {

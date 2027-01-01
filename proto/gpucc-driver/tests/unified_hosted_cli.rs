@@ -470,7 +470,33 @@ fn init_and_fini_flags_across_wl_xlinker_nix_ldflags_and_top_level() {
     assert_eq!(cmd3.hosted.init_symbol.as_deref(), Some("final_init"));
     assert_eq!(cmd3.hosted.fini_symbol.as_deref(), Some("final_fini"));
 
-    // 4. Missing or empty values fail cleanly with `MissingFlagValue`.
+    // 4. `nvcc` / `gpucc-ng` `-Xlinker` & `--linker-options` separate-token `-init` / `-fini`
+    //    (`pending_linker_flag_awaits_value` regression check).
+    let DriverParseOutcome::Command(cmd_nvcc) = parse_driver_command_with_env_and_cwd(
+        &sv(&[
+            "nvcc",
+            "-shared",
+            "a.o",
+            "-Xlinker",
+            "-init",
+            "-Xlinker",
+            "nvcc_custom_init",
+            "--linker-options",
+            "--fini",
+            "--linker-options",
+            "nvcc_custom_fini",
+        ]),
+        &DriverEnv::default(),
+        None,
+    )
+    .unwrap()
+    else {
+        panic!("expected Command");
+    };
+    assert_eq!(cmd_nvcc.hosted.init_symbol.as_deref(), Some("nvcc_custom_init"));
+    assert_eq!(cmd_nvcc.hosted.fini_symbol.as_deref(), Some("nvcc_custom_fini"));
+
+    // 5. Missing or empty values fail cleanly with `MissingFlagValue`.
     for bad in [
         &["gcc", "-shared", "a.o", "-Wl,-init"][..],
         &["gcc", "-shared", "a.o", "-Wl,-init="],
