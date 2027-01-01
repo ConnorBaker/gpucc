@@ -15,11 +15,12 @@
 //! - [`DesugarCompoundOpPass`] lowers all compound assignments (`a += b`, ...) and pre/post
 //!   increments/decrements (`++a`, `a++`, `--a`, `a--`) — including **bitfield** and **SIMD
 //!   vector-lane** lvalues — into canonical load-compute-store `CIR` evaluating lvalue addresses
-//!   and indices **strictly once** via [`CirExprKind::LetTmp`].
+//!   and indices **strictly once** via [`CirExprKind::LetTmp`]. The same pass lowers `_Complex`
+//!   arithmetic and equality to scalar operations with one snapshot of each operand.
 
 use rustc_hash::FxHashMap;
 
-use crate::bidir::{common_arithmetic_type, promoted_expr_type};
+use crate::bidir::{common_arithmetic_type, convert_arithmetic, promoted_expr_type};
 use crate::dialect::{
     AssignOp, BinOp, BuiltinId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl, CirExpr,
     CirExprKind, CirStmtKind, CleanupAction, CleanupSlice, ExprId, ExprSlice, InitElem,
@@ -317,6 +318,10 @@ pub fn walk_fold_expr<F: CirFolder + ?Sized>(
             src: folder.fold_expr(arena, src),
             target_ty,
         },
+        CirExprKind::ComplexMake { real, imag } => CirExprKind::ComplexMake {
+            real: folder.fold_expr(arena, real),
+            imag: folder.fold_expr(arena, imag),
+        },
         CirExprKind::Binary { op, lhs, rhs } => CirExprKind::Binary {
             op,
             lhs: folder.fold_expr(arena, lhs),
@@ -568,6 +573,10 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                     kind,
                     src: self.copy_expr(src),
                     target_ty,
+                },
+                CirExprKind::ComplexMake { real, imag } => CirExprKind::ComplexMake {
+                    real: self.copy_expr(real),
+                    imag: self.copy_expr(imag),
                 },
                 CirExprKind::Binary { op, lhs, rhs } => CirExprKind::Binary {
                     op,
@@ -886,6 +895,7 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                 addr_space,
                 init,
                 is_const,
+                is_tls,
                 linkage,
                 align_override,
                 span,
@@ -898,6 +908,7 @@ pub fn compact_arena(src: &CirArena) -> CirArena {
                     addr_space: *addr_space,
                     init: ni,
                     is_const: *is_const,
+                    is_tls: *is_tls,
                     linkage: *linkage,
                     align_override: *align_override,
                     span: *span,
@@ -937,7 +948,12 @@ pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId)
             CirDecl::Function { .. } => false,
         },
         CirExprKind::Cast { src, .. } => expr_has_side_effects(arena, types, src),
-        CirExprKind::Binary { lhs, rhs, .. } | CirExprKind::PtrDiff { lhs, rhs, .. } => {
+        CirExprKind::ComplexMake {
+            real: lhs,
+            imag: rhs,
+        }
+        | CirExprKind::Binary { lhs, rhs, .. }
+        | CirExprKind::PtrDiff { lhs, rhs, .. } => {
             expr_has_side_effects(arena, types, lhs) || expr_has_side_effects(arena, types, rhs)
         }
         CirExprKind::Unary { op, operand } => {
@@ -1066,6 +1082,8 @@ enum ConstVal {
     Int { raw: u128, bits: u16, signed: bool },
     F32(f32),
     F64(f64),
+    C32([f32; 2]),
+    C64([f64; 2]),
 }
 
 impl ConstVal {
@@ -1099,17 +1117,53 @@ impl ConstVal {
         }
     }
 
+    // Do not round binary128 or x87 through a host double. Their bit-exact
+    // projections still fold directly in ConstFoldPass.
+    fn complex(parts: [Self; 2]) -> Option<Self> {
+        match parts {
+            [Self::F32(r), Self::F32(i)] => Some(Self::C32([r, i])),
+            [Self::F64(r), Self::F64(i)] => Some(Self::C64([r, i])),
+            _ => None,
+        }
+    }
+
+    fn components(self) -> Option<[Self; 2]> {
+        match self {
+            Self::C32(parts) => Some(parts.map(Self::F32)),
+            Self::C64(parts) => Some(parts.map(Self::F64)),
+            _ => None,
+        }
+    }
+
+    fn finite_float(self) -> bool {
+        match self {
+            Self::F32(x) => x.is_finite(),
+            Self::F64(x) => x.is_finite(),
+            _ => false,
+        }
+    }
+
     fn as_truthy(self) -> bool {
         match self {
             Self::Bool(b) => b,
             Self::Int { raw, bits, .. } => (raw & Self::mask_for_bits(bits)) != 0,
             Self::F32(v) => v != 0.0,
             Self::F64(v) => v != 0.0,
+            Self::C32([r, i]) => r != 0.0 || i != 0.0,
+            Self::C64([r, i]) => r != 0.0 || i != 0.0,
         }
     }
 
     fn materialize(self, arena: &mut CirArena, ty: CirTypeId, span: Span) -> ExprId {
         match self {
+            Self::C32(parts) => {
+                let [real, imag] = parts.map(|v| arena.f32_lit(v, span));
+                arena.prvalue(CirExprKind::ComplexMake { real, imag }, ty, span)
+            }
+            Self::C64(parts) => {
+                let [real, imag] = parts.map(|v| arena.f64_lit(v, span));
+                arena.prvalue(CirExprKind::ComplexMake { real, imag }, ty, span)
+            }
             Self::Bool(b) if ty == CirTypeTable::BOOL => arena.bool_lit(b, span),
             Self::Bool(b) => arena.uint_lit(u128::from(b), ty, span),
             Self::Int { raw, .. } => arena.push_expr(CirExpr {
@@ -1141,6 +1195,10 @@ fn extract_const_val(arena: &CirArena, types: &CirTypeTable, id: ExprId) -> Opti
     }
     let u = types.non_ref_unqualified(e.ty);
     match e.kind {
+        CirExprKind::ComplexMake { real, imag } => ConstVal::complex([
+            extract_const_val(arena, types, real)?,
+            extract_const_val(arena, types, imag)?,
+        ]),
         CirExprKind::BoolLit(b) => Some(ConstVal::Bool(b)),
         CirExprKind::IntLit(raw) => match *types.get(u) {
             CirType::Bool => Some(ConstVal::Bool(raw != 0)),
@@ -1254,29 +1312,31 @@ fn eval_const_cast(val: ConstVal, kind: CastKind, types: &CirTypeTable, target_t
             _ => None,
         },
         CastKind::IntToFloat => {
-            let as_f64 = match val {
-                ConstVal::Bool(b) => f64::from(u8::from(b)),
+            // Round once at the actual component precision, not via f64 for
+            // large integers being converted to float (including float _Complex).
+            let (as_f32, as_f64) = match val {
+                ConstVal::Bool(b) => (f32::from(u8::from(b)), f64::from(u8::from(b))),
                 ConstVal::Int {
                     raw,
                     bits,
                     signed: true,
-                } => ConstVal::to_signed_i128(raw, bits) as f64,
+                } => {
+                    let n = ConstVal::to_signed_i128(raw, bits);
+                    (n as f32, n as f64)
+                }
                 ConstVal::Int {
                     raw,
                     bits,
                     signed: false,
-                } => (raw & ConstVal::mask_for_bits(bits)) as f64,
+                } => {
+                    let n = raw & ConstVal::mask_for_bits(bits);
+                    (n as f32, n as f64)
+                }
                 _ => return None,
             };
-            match *types.get(dst) {
-                CirType::Float {
-                    bits: 32,
-                    format: FloatFormat::Ieee,
-                } => Some(ConstVal::F32(as_f64 as f32)),
-                CirType::Float {
-                    bits: 64,
-                    format: FloatFormat::Ieee,
-                } => Some(ConstVal::F64(as_f64)),
+            match dst {
+                CirTypeTable::F32 => Some(ConstVal::F32(as_f32)),
+                CirTypeTable::F64 => Some(ConstVal::F64(as_f64)),
                 _ => None,
             }
         }
@@ -1333,6 +1393,12 @@ fn eval_const_cast(val: ConstVal, kind: CastKind, types: &CirTypeTable, target_t
 fn eval_const_unary(op: UnaryOp, val: ConstVal) -> Option<ConstVal> {
     match (op, val) {
         (UnaryOp::Plus, v) => Some(v),
+        (UnaryOp::ComplexReal, v) => Some(v.components()?[0]),
+        (UnaryOp::ComplexImag, v) => Some(v.components()?[1]),
+        (UnaryOp::Neg, ConstVal::C32([r, i])) => Some(ConstVal::C32([-r, -i])),
+        (UnaryOp::Neg, ConstVal::C64([r, i])) => Some(ConstVal::C64([-r, -i])),
+        (UnaryOp::ComplexConj, ConstVal::C32([r, i])) => Some(ConstVal::C32([r, -i])),
+        (UnaryOp::ComplexConj, ConstVal::C64([r, i])) => Some(ConstVal::C64([r, -i])),
         (
             UnaryOp::Neg,
             ConstVal::Int {
@@ -1370,6 +1436,53 @@ fn eval_const_unary(op: UnaryOp, val: ConstVal) -> Option<ConstVal> {
     }
 }
 
+/// The same component arithmetic is interpreted by the constant folder and
+/// emitted as scalar CIR during lowering. Division first scales both operands
+/// by max(|c|,|d|), so c²+d² cannot spuriously overflow or round to zero for
+/// a finite nonzero divisor. `binary` can decline unsafe constant operations.
+fn complex_arithmetic<T: Copy>(
+    op: BinOp,
+    [mut a, mut b]: [T; 2],
+    [mut c, mut d]: [T; 2],
+    scale: Option<(T, T)>,
+    mut binary: impl FnMut(BinOp, T, T) -> Option<T>,
+) -> Option<[T; 2]> {
+    use BinOp::*;
+    if matches!(op, Add | Sub) {
+        return Some([binary(op, a, c)?, binary(op, b, d)?]);
+    }
+    if op == Div {
+        let (m, headroom) = scale?;
+        c = binary(Div, c, m)?;
+        d = binary(Div, d, m)?;
+        // Leave two exponent bits for the products and sum if the
+        // numerator could overflow. Scale the divisor (not a or b) by
+        // a power of two so even subnormal inputs retain their precision.
+        let denom = binary(Mul, m, headroom)?;
+        a = binary(Div, a, denom)?;
+        b = binary(Div, b, denom)?;
+    }
+    let ac = binary(Mul, a, c)?;
+    let bd = binary(Mul, b, d)?;
+    let ad = binary(Mul, a, d)?;
+    let bc = binary(Mul, b, c)?;
+    match op {
+        Mul => Some([binary(Sub, ac, bd)?, binary(Add, ad, bc)?]),
+        Div => {
+            let (_, headroom) = scale?;
+            let cc = binary(Mul, c, c)?;
+            let dd = binary(Mul, d, d)?;
+            let norm = binary(Add, cc, dd)?;
+            let re = binary(Add, ac, bd)?;
+            let im = binary(Sub, bc, ad)?;
+            let real = binary(Div, re, norm)?;
+            let imag = binary(Div, im, norm)?;
+            Some([binary(Mul, real, headroom)?, binary(Mul, imag, headroom)?])
+        }
+        _ => None,
+    }
+}
+
 fn eval_const_binary(
     op: BinOp,
     lhs: ConstVal,
@@ -1396,6 +1509,55 @@ fn eval_const_binary(
     }
     if op == BinOp::Comma {
         return Some(rhs);
+    }
+
+    // C11 §6.5.5p5: without a specific IEC 60559 environment do not invent
+    // a result for division by zero, including in lowered complex LetTmps.
+    if op == BinOp::Div && !rhs.as_truthy() {
+        return None;
+    }
+    if let (Some(l), Some(r)) = (lhs.components(), rhs.components()) {
+        if matches!(op, BinOp::Eq | BinOp::Ne) {
+            return wrap_cmp((op == BinOp::Eq) == (l == r));
+        }
+        if !l.into_iter().chain(r).all(ConstVal::finite_float) {
+            return None;
+        }
+        let scale = match (lhs, rhs) {
+            (ConstVal::C32([a, b]), ConstVal::C32([c, d])) => {
+                let m = c.abs().max(d.abs());
+                let h = if c != 0.0
+                    && d != 0.0
+                    && m < 2.0
+                    && m * (f32::MAX / 2.0) < a.abs().max(b.abs())
+                {
+                    4.0
+                } else {
+                    1.0
+                };
+                (ConstVal::F32(m), ConstVal::F32(h))
+            }
+            (ConstVal::C64([a, b]), ConstVal::C64([c, d])) => {
+                let m = c.abs().max(d.abs());
+                let h = if c != 0.0
+                    && d != 0.0
+                    && m < 2.0
+                    && m * (f64::MAX / 2.0) < a.abs().max(b.abs())
+                {
+                    4.0
+                } else {
+                    1.0
+                };
+                (ConstVal::F64(m), ConstVal::F64(h))
+            }
+            _ => return None,
+        };
+        let elem = types.complex_element_ty(res_ty)?;
+        let parts = complex_arithmetic(op, l, r, Some(scale), |op, x, y| {
+            let v = eval_const_binary(op, x, y, types, elem)?;
+            v.finite_float().then_some(v)
+        })?;
+        return ConstVal::complex(parts);
     }
 
     match (lhs, rhs) {
@@ -1544,13 +1706,12 @@ fn eval_const_binary(
     }
 }
 
-/// Evaluate a pure hermetic GNU statement expression `({ ...; result; })` in an isolated local
-/// variable map, returning `None` immediately if any external state, cleanup, or impure operation
-/// is touched (guaranteeing **zero side-effect leakage**).
-fn try_eval_pure_stmt_expr(
+/// Evaluate a hermetic statement expression or `LetTmp` in an isolated local
+/// variable map, returning `None` if any external state, cleanup, or impure
+/// operation is touched (guaranteeing **zero side-effect leakage**).
+fn try_eval_pure_expr(
     arena: &CirArena,
     types: &CirTypeTable,
-    body_stmt: StmtId,
     result_expr: ExprId,
 ) -> Option<ConstVal> {
     struct LocalEvaluator<'a> {
@@ -1626,6 +1787,9 @@ fn try_eval_pure_stmt_expr(
             }
             match e.kind {
                 CirExprKind::VarRef(v) => self.locals.get(&v).and_then(|slot| *slot),
+                CirExprKind::ComplexMake { real, imag } => {
+                    ConstVal::complex([self.eval_expr(real)?, self.eval_expr(imag)?])
+                }
                 CirExprKind::Cast {
                     kind,
                     src,
@@ -1704,8 +1868,14 @@ fn try_eval_pure_stmt_expr(
                     body,
                 } => {
                     let iv = self.eval_expr(init)?;
-                    self.locals.insert(tmp_var, Some(iv));
-                    self.eval_expr(body)
+                    let previous = self.locals.insert(tmp_var, Some(iv));
+                    let result = self.eval_expr(body);
+                    if let Some(slot) = previous {
+                        self.locals.insert(tmp_var, slot);
+                    } else {
+                        self.locals.remove(&tmp_var);
+                    }
+                    result
                 }
                 CirExprKind::StmtExpr {
                     body,
@@ -1725,7 +1895,6 @@ fn try_eval_pure_stmt_expr(
         locals: FxHashMap::default(),
         fuel: 4096,
     };
-    ev.exec_stmt(body_stmt)?;
     ev.eval_expr(result_expr)
 }
 
@@ -1815,6 +1984,19 @@ impl CirFolder for ConstFoldPass<'_> {
                 walked_id
             }
             CirExprKind::Unary { op, operand } => {
+                // This also works for x87/binary128. Never discard an impure
+                // initializer, even when only the other component is requested.
+                if matches!(op, UnaryOp::ComplexReal | UnaryOp::ComplexImag)
+                    && let CirExprKind::ComplexMake { real, imag } = arena.expr(operand).kind
+                    && matches!(arena.expr(real).kind, CirExprKind::FloatLit(_))
+                    && matches!(arena.expr(imag).kind, CirExprKind::FloatLit(_))
+                {
+                    return if op == UnaryOp::ComplexReal {
+                        real
+                    } else {
+                        imag
+                    };
+                }
                 if let Some(v) = extract_const_val(arena, self.types, operand)
                     && let Some(folded) = eval_const_unary(op, v)
                 {
@@ -1912,10 +2094,12 @@ impl CirFolder for ConstFoldPass<'_> {
                 walked_id
             }
             CirExprKind::StmtExpr {
-                body,
-                result: Some(res),
-            } => {
-                if let Some(cv) = try_eval_pure_stmt_expr(arena, self.types, body, res) {
+                result: Some(_), ..
+            }
+            | CirExprKind::LetTmp { .. }
+                if expr.value_cat == ValueCat::PRValue =>
+            {
+                if let Some(cv) = try_eval_pure_expr(arena, self.types, walked_id) {
                     return cv.materialize(arena, expr.ty, expr.span);
                 }
                 walked_id
@@ -1946,7 +2130,8 @@ impl Nanopass for OwnedConstFoldPass {
 /// Nanopass 2: Desugars all compound assignments (`a += b`, `a <<= b`, ...) and pre/post
 /// increment/decrement (`++a`, `--a`, `a++`, `a--`) — including **bitfield** and **vector-lane**
 /// lvalues — into canonical load-compute-store `CIR` evaluating `a`'s address (and lane index)
-/// **once** via [`CirExprKind::LetTmp`].
+/// **once** via [`CirExprKind::LetTmp`]. It also expands complex operators,
+/// including those introduced by `op=`, to projections and scalar arithmetic.
 pub struct DesugarCompoundOpPass<'a> {
     pub types: &'a mut CirTypeTable,
 }
@@ -1987,75 +2172,205 @@ impl<'a> DesugarCompoundOpPass<'a> {
         }
     }
 
-    fn var_rval(arena: &mut CirArena, var: VarId, ty: CirTypeId, span: Span) -> ExprId {
-        let lv = arena.push_expr(CirExpr {
-            kind: CirExprKind::VarRef(var),
-            ty,
-            value_cat: ValueCat::LValue,
-            span,
-        });
-        arena.push_expr(CirExpr {
-            kind: CirExprKind::Cast {
-                kind: CastKind::LValueToRValue,
-                src: lv,
-                target_ty: ty,
-            },
-            ty,
-            value_cat: ValueCat::PRValue,
-            span,
+    fn scalar_cast(
+        &self,
+        arena: &mut CirArena,
+        src: ExprId,
+        dst_ty: CirTypeId,
+        span: Span,
+    ) -> ExprId {
+        let dst = self.types.non_ref_unqualified(dst_ty);
+        convert_arithmetic(self.types, arena, src, dst, span).unwrap_or_else(|| {
+            arena.prvalue(
+                CirExprKind::Cast {
+                    kind: CastKind::BitCast,
+                    src,
+                    target_ty: dst,
+                },
+                dst,
+                span,
+            )
         })
     }
 
-    fn scalar_cast(&mut self, arena: &mut CirArena, src: ExprId, dst_ty: CirTypeId, span: Span) -> ExprId {
-        let src_ty = self.types.non_ref_unqualified(arena.expr(src).ty);
-        let dst_u = self.types.non_ref_unqualified(dst_ty);
-        if src_ty == dst_u {
-            return src;
-        }
-        if self.types.is_bool(dst_u) {
-            return arena.push_expr(CirExpr {
-                kind: CirExprKind::Cast {
-                    kind: CastKind::ToBool,
-                    src,
-                    target_ty: dst_u,
+    /// Only project the saved prvalue. In particular, neither a volatile
+    /// complex load nor a function call may be repeated for the second part.
+    fn save_complex(
+        &self,
+        arena: &mut CirArena,
+        value: ExprId,
+        span: Span,
+    ) -> (VarId, [ExprId; 2]) {
+        let ty = self.types.non_ref_unqualified(arena.expr(value).ty);
+        let elem = self.types.complex_element_ty(ty).unwrap();
+        let tmp = arena.fresh_temp_var("complex", ty, span);
+        let operand = arena.temp_value(tmp, span);
+        let parts = [UnaryOp::ComplexReal, UnaryOp::ComplexImag]
+            .map(|op| arena.prvalue(CirExprKind::Unary { op, operand }, elem, span));
+        (tmp, parts)
+    }
+
+    /// Scalar max(|c|, |d|) for division. Use real arithmetic rather than
+    /// narrowing a long double through a host-sized `fabs` builtin.
+    fn max_abs(arena: &mut CirArena, [c, d]: [ExprId; 2], elem: CirTypeId, span: Span) -> ExprId {
+        let zero = arena.prvalue(CirExprKind::FloatLit(0), elem, span);
+        let [x, y] = [c, d].map(|v| {
+            let cond = arena.prvalue(
+                CirExprKind::Binary {
+                    op: BinOp::Lt,
+                    lhs: v,
+                    rhs: zero,
                 },
-                ty: dst_u,
-                value_cat: ValueCat::PRValue,
+                CirTypeTable::BOOL,
                 span,
-            });
-        }
-        let kind = match (*self.types.get(src_ty), *self.types.get(dst_u)) {
-            (CirType::Bool, CirType::Int { .. }) => CastKind::IntegralExtend,
-            (CirType::Int { bits: sb, .. }, CirType::Int { bits: db, .. }) => {
-                if db > sb {
-                    CastKind::IntegralExtend
-                } else if db < sb {
-                    CastKind::IntegralTrunc
-                } else {
-                    CastKind::BitCast
-                }
-            }
-            (CirType::Float { bits: sb, .. }, CirType::Float { bits: db, .. }) => {
-                if db >= sb {
-                    CastKind::FloatExtend
-                } else {
-                    CastKind::FloatTrunc
-                }
-            }
-            (CirType::Bool | CirType::Int { .. }, CirType::Float { .. }) => CastKind::IntToFloat,
-            (CirType::Float { .. }, CirType::Int { .. }) => CastKind::FloatToInt,
-            _ => CastKind::BitCast,
-        };
-        arena.push_expr(CirExpr {
-            kind: CirExprKind::Cast {
-                kind,
-                src,
-                target_ty: dst_u,
+            );
+            let neg = arena.prvalue(
+                CirExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    operand: v,
+                },
+                elem,
+                span,
+            );
+            arena.prvalue(
+                CirExprKind::Select {
+                    cond,
+                    then_expr: neg,
+                    else_expr: v,
+                },
+                elem,
+                span,
+            )
+        });
+        let cond = arena.prvalue(
+            CirExprKind::Binary {
+                op: BinOp::Gt,
+                lhs: x,
+                rhs: y,
             },
-            ty: dst_u,
-            value_cat: ValueCat::PRValue,
+            CirTypeTable::BOOL,
             span,
-        })
+        );
+        arena.prvalue(
+            CirExprKind::Select {
+                cond,
+                then_expr: x,
+                else_expr: y,
+            },
+            elem,
+            span,
+        )
+    }
+
+    fn complex_binary(
+        &self,
+        arena: &mut CirArena,
+        op: BinOp,
+        lhs: ExprId,
+        rhs: ExprId,
+        result: CirTypeId,
+        span: Span,
+    ) -> ExprId {
+        let (lt, l) = self.save_complex(arena, lhs, span);
+        let (rt, r) = self.save_complex(arena, rhs, span);
+        let elem = arena.expr(l[0]).ty;
+        let body = if matches!(op, BinOp::Eq | BinOp::Ne) {
+            // Both operands are evaluated before either short-circuit test.
+            let [real, imag] = [0, 1].map(|i| {
+                let cmp = arena.prvalue(
+                    CirExprKind::Binary {
+                        op,
+                        lhs: l[i],
+                        rhs: r[i],
+                    },
+                    result,
+                    span,
+                );
+                self.scalar_cast(arena, cmp, CirTypeTable::BOOL, span)
+            });
+            let op = if op == BinOp::Eq {
+                BinOp::LogicalAnd
+            } else {
+                BinOp::LogicalOr
+            };
+            arena.prvalue(
+                CirExprKind::Binary {
+                    op,
+                    lhs: real,
+                    rhs: imag,
+                },
+                result,
+                span,
+            )
+        } else {
+            let scale = (op == BinOp::Div).then(|| {
+                let divisor = Self::max_abs(arena, r, elem, span);
+                let m_tmp = arena.fresh_temp_var("complex_scale", elem, span);
+                let m = arena.temp_value(m_tmp, span);
+                // Match eval_const_binary: leave headroom only if an addition
+                // could overflow. For an axis divisor each sum has just one
+                // nonzero term. Even dividing by 1+i0 can otherwise round a
+                // subnormal component to zero before multiplying back by 4.
+                let [one, two, four] = [1, 2, 4].map(|v| {
+                    let i = arena.int_lit(v, CirTypeTable::I32, span);
+                    self.scalar_cast(arena, i, elem, span)
+                });
+                let numerator = Self::max_abs(arena, l, elem, span);
+                // MAX/2: decrement the largest finite exponent by one,
+                // retaining every significand bit (including the x87 integer bit).
+                let half_max = match elem {
+                    CirTypeTable::F16 => 0x77ff,
+                    CirTypeTable::F32 => u128::from((f32::MAX / 2.0).to_bits()),
+                    CirTypeTable::F64 => u128::from((f64::MAX / 2.0).to_bits()),
+                    CirTypeTable::F80_X87 => 0x7ffd_ffff_ffff_ffff_ffff,
+                    CirTypeTable::F128 => 0x7ffd_ffff_ffff_ffff_ffff_ffff_ffff_ffff,
+                    _ => unreachable!("validated complex element"),
+                };
+                let half_max = arena.prvalue(CirExprKind::FloatLit(half_max), elem, span);
+                let zero = arena.prvalue(CirExprKind::FloatLit(0), elem, span);
+                let mut binary = |op, lhs, rhs, ty| {
+                    arena.prvalue(CirExprKind::Binary { op, lhs, rhs }, ty, span)
+                };
+                let boolean = CirTypeTable::BOOL;
+                let [c, d] = r.map(|v| binary(BinOp::Ne, v, zero, boolean));
+                let both = binary(BinOp::LogicalAnd, c, d, boolean);
+                let small = binary(BinOp::Lt, m, two, boolean);
+                let check = binary(BinOp::LogicalAnd, both, small, boolean);
+                // Short circuit m >= 2 so computing the bound cannot overflow.
+                let bound = binary(BinOp::Mul, m, half_max, elem);
+                let large = binary(BinOp::Lt, bound, numerator, boolean);
+                let cond = binary(BinOp::LogicalAnd, check, large, boolean);
+                let headroom = arena.prvalue(
+                    CirExprKind::Select {
+                        cond,
+                        then_expr: four,
+                        else_expr: one,
+                    },
+                    elem,
+                    span,
+                );
+                let h_tmp = arena.fresh_temp_var("complex_headroom", elem, span);
+                (
+                    (m_tmp, divisor),
+                    (h_tmp, headroom),
+                    (m, arena.temp_value(h_tmp, span)),
+                )
+            });
+            let [real, imag] =
+                complex_arithmetic(op, l, r, scale.map(|(_, _, v)| v), |op, lhs, rhs| {
+                    Some(arena.prvalue(CirExprKind::Binary { op, lhs, rhs }, elem, span))
+                })
+                .expect("checked complex arithmetic");
+            let make = arena.prvalue(CirExprKind::ComplexMake { real, imag }, result, span);
+            if let Some(((m, divisor), (h, headroom), _)) = scale {
+                let body = arena.let_tmp(h, headroom, make, span);
+                arena.let_tmp(m, divisor, body, span)
+            } else {
+                make
+            }
+        };
+        let body = arena.let_tmp(rt, rhs, body, span);
+        arena.let_tmp(lt, lhs, body, span)
     }
 
     fn build_updated_value(
@@ -2120,16 +2435,19 @@ impl<'a> DesugarCompoundOpPass<'a> {
         } else {
             self.scalar_cast(arena, rhs_rval, comp_ty, span)
         };
-        let computed = arena.push_expr(CirExpr {
-            kind: CirExprKind::Binary {
-                op: bin_op,
-                lhs: lhs_conv,
-                rhs: rhs_conv,
-            },
-            ty: comp_ty,
-            value_cat: ValueCat::PRValue,
-            span,
-        });
+        let computed = if self.types.is_complex(comp_ty) {
+            self.complex_binary(arena, bin_op, lhs_conv, rhs_conv, comp_ty, span)
+        } else {
+            arena.prvalue(
+                CirExprKind::Binary {
+                    op: bin_op,
+                    lhs: lhs_conv,
+                    rhs: rhs_conv,
+                },
+                comp_ty,
+                span,
+            )
+        };
         self.scalar_cast(arena, computed, lhs_u, span)
     }
 
@@ -2311,7 +2629,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
             (ptr_ty, addr)
         };
         let ptr_tmp = arena.fresh_temp_var("lv_ptr", ptr_ty, span);
-        let ptr = Self::var_rval(arena, ptr_tmp, ptr_ty, span);
+        let ptr = arena.temp_value(ptr_tmp, span);
         let lv = arena.push_expr(CirExpr {
             kind: match field {
                 Some((record, bitfield_idx)) => CirExprKind::BitfieldAccess {
@@ -2340,7 +2658,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
         // Snapshot only after truncation/sign extension, before either the store
         // or the computation. Both consumers use the same single load.
         let old_tmp = is_post.then(|| arena.fresh_temp_var("post_old", lhs_ty, span));
-        let input = old_tmp.map_or(old, |tmp| Self::var_rval(arena, tmp, lhs_ty, span));
+        let input = old_tmp.map_or(old, |tmp| arena.temp_value(tmp, span));
         let computed = self.build_updated_value(arena, bin_op, input, rhs_rval, lhs, span);
         let new = normalize(self, arena, computed);
         let store = arena.push_expr(CirExpr {
@@ -2352,7 +2670,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
             ..result
         });
         let body = if let Some(tmp_var) = old_tmp {
-            let saved = Self::var_rval(arena, tmp_var, lhs_ty, span);
+            let saved = arena.temp_value(tmp_var, span);
             let comma = arena.push_expr(CirExpr {
                 kind: CirExprKind::Binary {
                     op: BinOp::Comma,
@@ -2426,7 +2744,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 let idx_tmp = arena.fresh_temp_var("lane_idx", idx_ty, span);
 
                 let deref_vec_lv = |ar: &mut CirArena| -> ExprId {
-                    let pr = Self::var_rval(ar, vec_ptr_tmp, vec_ptr_ty, span);
+                    let pr = ar.temp_value(vec_ptr_tmp, span);
                     ar.push_expr(CirExpr {
                         kind: CirExprKind::Unary {
                             op: UnaryOp::Deref,
@@ -2439,7 +2757,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 };
 
                 let vec_lv_1 = deref_vec_lv(arena);
-                let idx_rv_1 = Self::var_rval(arena, idx_tmp, idx_ty, span);
+                let idx_rv_1 = arena.temp_value(idx_tmp, span);
                 let lane_lv = arena.push_expr(CirExpr {
                     kind: CirExprKind::VectorSubscript {
                         vec_expr: vec_lv_1,
@@ -2452,15 +2770,15 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 let old_lane_rv = self.ensure_rvalue(arena, lane_lv);
                 let old_tmp = arena.fresh_temp_var("lane_old", lhs_ty, span);
 
-                let old_tmp_rv1 = Self::var_rval(arena, old_tmp, lhs_ty, span);
+                let old_tmp_rv1 = arena.temp_value(old_tmp, span);
                 let computed_new =
                     self.build_updated_value(arena, bin_op, old_tmp_rv1, rhs_rval, lhs, span);
                 let new_tmp = arena.fresh_temp_var("lane_new", lhs_ty, span);
 
                 let vec_lv_read = deref_vec_lv(arena);
                 let vec_rv_read = self.ensure_rvalue(arena, vec_lv_read);
-                let idx_rv_2 = Self::var_rval(arena, idx_tmp, idx_ty, span);
-                let new_tmp_rv1 = Self::var_rval(arena, new_tmp, lhs_ty, span);
+                let idx_rv_2 = arena.temp_value(idx_tmp, span);
+                let new_tmp_rv1 = arena.temp_value(new_tmp, span);
                 let inserted_vec = arena.push_expr(CirExpr {
                     kind: CirExprKind::VectorInsertLane {
                         vec_expr: vec_rv_read,
@@ -2484,11 +2802,11 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 });
 
                 let yielded = if is_post {
-                    Self::var_rval(arena, old_tmp, lhs_ty, span)
+                    arena.temp_value(old_tmp, span)
                 } else if result.value_cat.is_glvalue() {
                     lane_lv
                 } else {
-                    Self::var_rval(arena, new_tmp, lhs_ty, span)
+                    arena.temp_value(new_tmp, span)
                 };
                 let comma = arena.push_expr(CirExpr {
                     kind: CirExprKind::Binary {
@@ -2541,6 +2859,43 @@ impl CirMapper for DesugarCompoundOpPass<'_> {
     fn map_expr(&mut self, arena: &mut CirArena, id: ExprId) -> ExprId {
         let expr = arena.expr(id);
         match expr.kind {
+            CirExprKind::Binary { op, lhs, rhs }
+                if matches!(
+                    op,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Eq | BinOp::Ne
+                ) && arena.expr(lhs).ty.is_known()
+                    && self.types.is_complex(arena.expr(lhs).ty)
+                    && arena.expr(lhs).ty == arena.expr(rhs).ty =>
+            {
+                self.complex_binary(arena, op, lhs, rhs, expr.ty, expr.span)
+            }
+            CirExprKind::Unary {
+                op: op @ (UnaryOp::Plus | UnaryOp::Neg | UnaryOp::ComplexConj),
+                operand,
+            } if expr.ty.is_known() && self.types.is_complex(expr.ty) => {
+                if op == UnaryOp::Plus {
+                    return self.ensure_rvalue(arena, operand);
+                }
+                let (tmp, [mut real, imag]) = self.save_complex(arena, operand, expr.span);
+                let elem = arena.expr(real).ty;
+                let neg = |ar: &mut CirArena, operand| {
+                    ar.prvalue(
+                        CirExprKind::Unary {
+                            op: UnaryOp::Neg,
+                            operand,
+                        },
+                        elem,
+                        expr.span,
+                    )
+                };
+                if op == UnaryOp::Neg {
+                    real = neg(arena, real);
+                }
+                let imag = neg(arena, imag);
+                let body =
+                    arena.prvalue(CirExprKind::ComplexMake { real, imag }, expr.ty, expr.span);
+                arena.let_tmp(tmp, operand, body, expr.span)
+            }
             CirExprKind::Assign { op, lhs, rhs } => {
                 let Some(bin_op) = op.compound_bin_op() else {
                     return id;

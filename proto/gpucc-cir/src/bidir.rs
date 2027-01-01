@@ -18,7 +18,7 @@
 use rustc_hash::FxHashSet;
 
 use crate::dialect::{
-    AssignOp, BinOp, BuiltinId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind, CirStmtKind,
+    BinOp, BuiltinId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind, CirStmtKind,
     CleanupAction, DeclId, ExprId, InitDesignator, Span, StmtId, UnaryOp, ValueCat, VarId,
 };
 use crate::types::{AddrSpace, CirType, CirTypeId, CirTypeTable, RecordId, TypeQuals};
@@ -36,6 +36,10 @@ pub enum EvalMode {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeError {
     CannotSynthesizeUntypedInitList {
+        span: Span,
+    },
+    InvalidComplexComponent {
+        ty: CirTypeId,
         span: Span,
     },
     InvalidConversion {
@@ -175,11 +179,28 @@ pub(crate) fn promoted_expr_type(
 /// Usual scalar arithmetic conversions after integer promotion. Shifts take
 /// the promoted left operand type independently of the count type.
 pub(crate) fn common_arithmetic_type(
-    types: &CirTypeTable,
+    types: &mut CirTypeTable,
     lp: CirTypeId,
     rp: CirTypeId,
     op: BinOp,
 ) -> Option<CirTypeId> {
+    // §6.3.1.8: find the common *real* type first, then the domain. In
+    // particular, an integer does not force float _Complex to double.
+    if types.is_complex(lp) || types.is_complex(rp) {
+        if !matches!(
+            op,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Eq | BinOp::Ne
+        ) {
+            return None;
+        }
+        let l = types.complex_element_ty(lp).unwrap_or(lp);
+        let r = types.complex_element_ty(rp).unwrap_or(rp);
+        let common = common_arithmetic_type(types, l, r, op)?;
+        let CirType::Float { bits, format } = *types.get(common) else {
+            return None;
+        };
+        return types.try_intern_complex(bits, format).ok();
+    }
     if matches!(op, BinOp::Shl | BinOp::Shr) {
         return Some(lp);
     }
@@ -225,6 +246,101 @@ pub(crate) fn common_arithmetic_type(
         }
         _ => None,
     }
+}
+
+/// Arithmetic conversion on an already loaded value. Shared with compound
+/// assignment lowering so the computation and the final store use exactly
+/// the same conversions as an ordinary expression. No reinterpretation of
+/// complex objects as equally wide scalars (C11 §6.3.1.2, §6.3.1.6–7).
+pub(crate) fn convert_arithmetic(
+    types: &CirTypeTable,
+    arena: &mut CirArena,
+    src: ExprId,
+    dst: CirTypeId,
+    span: Span,
+) -> Option<ExprId> {
+    let from = types.non_ref_unqualified(arena.expr(src).ty);
+    if from == dst {
+        return Some(src);
+    }
+    let dest_elem = types.complex_element_ty(dst);
+    if let Some(elem) = types.complex_element_ty(from) {
+        // Converting to a non-bool real discards the imaginary part, but
+        // the entire operand (including the imaginary initializer) is evaluated.
+        if dest_elem.is_none() && !types.is_bool(dst) {
+            let real = arena.prvalue(
+                CirExprKind::Unary {
+                    op: UnaryOp::ComplexReal,
+                    operand: src,
+                },
+                elem,
+                span,
+            );
+            return convert_arithmetic(types, arena, real, dst, span);
+        }
+        // Two projections require one snapshot even for a volatile lvalue.
+        let tmp = arena.fresh_temp_var("complex_cast", from, span);
+        let operand = arena.temp_value(tmp, span);
+        let mut component = |op| {
+            let part = arena.prvalue(CirExprKind::Unary { op, operand }, elem, span);
+            convert_arithmetic(types, arena, part, dest_elem.unwrap_or(dst), span)
+        };
+        let real = component(UnaryOp::ComplexReal)?;
+        let imag = component(UnaryOp::ComplexImag)?;
+        let body = if dest_elem.is_some() {
+            arena.prvalue(CirExprKind::ComplexMake { real, imag }, dst, span)
+        } else {
+            // Both scalar ToBool conversions compare against zero. Unlike
+            // conversion to another real type, a nonzero imaginary part counts.
+            let either = arena.prvalue(
+                CirExprKind::Binary {
+                    op: BinOp::LogicalOr,
+                    lhs: real,
+                    rhs: imag,
+                },
+                CirTypeTable::I32,
+                span,
+            );
+            convert_arithmetic(types, arena, either, dst, span)?
+        };
+        return Some(arena.let_tmp(tmp, src, body, span));
+    }
+    if let Some(elem) = dest_elem {
+        let real = convert_arithmetic(types, arena, src, elem, span)?;
+        // Positive zero in every supported floating-point format, including x87.
+        let imag = arena.prvalue(CirExprKind::FloatLit(0), elem, span);
+        return Some(arena.prvalue(CirExprKind::ComplexMake { real, imag }, dst, span));
+    }
+    let underlying = |ty| match *types.get(ty) {
+        CirType::Enum(eid) => types.unqualified(types.enum_def(eid).underlying_ty),
+        _ => ty,
+    };
+    let kind = match (*types.get(underlying(from)), *types.get(underlying(dst))) {
+        (_, CirType::Bool) => CastKind::ToBool,
+        (CirType::Bool, CirType::Int { .. }) => CastKind::IntegralExtend,
+        (CirType::Int { bits: sb, .. }, CirType::Int { bits: db, .. }) => match sb.cmp(&db) {
+            std::cmp::Ordering::Less => CastKind::IntegralExtend,
+            std::cmp::Ordering::Greater => CastKind::IntegralTrunc,
+            std::cmp::Ordering::Equal => CastKind::BitCast,
+        },
+        (CirType::Float { bits: sb, .. }, CirType::Float { bits: db, .. }) => match sb.cmp(&db) {
+            std::cmp::Ordering::Less => CastKind::FloatExtend,
+            std::cmp::Ordering::Greater => CastKind::FloatTrunc,
+            std::cmp::Ordering::Equal => CastKind::BitCast,
+        },
+        (CirType::Bool | CirType::Int { .. }, CirType::Float { .. }) => CastKind::IntToFloat,
+        (CirType::Float { .. }, CirType::Int { .. }) => CastKind::FloatToInt,
+        _ => return None,
+    };
+    Some(arena.prvalue(
+        CirExprKind::Cast {
+            kind,
+            src,
+            target_ty: dst,
+        },
+        dst,
+        span,
+    ))
 }
 
 /// Pure bidirectional typechecker over `(&mut CirTypeTable, &mut CirArena)`.
@@ -383,7 +499,7 @@ impl<'a> TypeChecker<'a> {
                     span,
                 });
             }
-            (CirType::Vector { elem, .. }, _) if self.types.is_arithmetic(ru) => {
+            (CirType::Vector { elem, .. }, _) if self.types.is_real(ru) => {
                 if op.is_bitwise_or_shift() && !self.types.is_integer(elem) {
                     return Err(TypeError::InvalidBinaryOperands {
                         op,
@@ -394,7 +510,7 @@ impl<'a> TypeChecker<'a> {
                 }
                 return Ok(lu);
             }
-            (_, CirType::Vector { elem, .. }) if self.types.is_arithmetic(lu) => {
+            (_, CirType::Vector { elem, .. }) if self.types.is_real(lu) => {
                 if op.is_bitwise_or_shift() && !self.types.is_integer(elem) {
                     return Err(TypeError::InvalidBinaryOperands {
                         op,
@@ -441,6 +557,45 @@ impl<'a> TypeChecker<'a> {
             rhs: rhs_ty,
             span,
         })
+    }
+
+    /// These constraints also apply in unevaluated contexts. In particular,
+    /// `__real__` / `__imag__` may project a const lvalue or a prvalue.
+    fn modifiable_lvalue_type(
+        &self,
+        expr: ExprId,
+        ty: CirTypeId,
+        cat: ValueCat,
+        span: Span,
+    ) -> Result<CirTypeId, TypeError> {
+        if cat != ValueCat::LValue {
+            return Err(TypeError::NotAnLValue { expr, span });
+        }
+        if self.types.top_quals(ty).is_const() {
+            return Err(TypeError::AssignToConstLValue { expr, span });
+        }
+        Ok(self.types.non_ref_unqualified(ty))
+    }
+
+    /// Validate `lhs op= rhs` without prematurely converting `rhs` to `lhs`.
+    /// The desugaring pass performs the usual arithmetic conversions on the
+    /// saved load and RHS, then converts the result for the store (§6.5.16.2).
+    fn compound_rhs_type(
+        &mut self,
+        op: BinOp,
+        lhs: CirTypeId,
+        rhs: CirTypeId,
+        span: Span,
+    ) -> Result<CirTypeId, TypeError> {
+        if matches!(op, BinOp::Add | BinOp::Sub) && self.types.is_pointer(lhs) {
+            if !self.types.is_integral_or_unscoped_enum(rhs) {
+                return Err(TypeError::InvalidBinaryOperands { op, lhs, rhs, span });
+            }
+            self.pointer_elem_stride(lhs, span)?;
+            return Ok(CirTypeTable::I64);
+        }
+        self.usual_arithmetic_type(lhs, rhs, span, op)?;
+        Ok(rhs)
     }
 
     fn vector_comparison_mask_type(&mut self, vec_ty: CirTypeId) -> CirTypeId {
@@ -687,58 +842,31 @@ impl<'a> TypeChecker<'a> {
         }
 
         // 4. Boolean conversion (`ToBool`).
-        if self.types.is_bool(dst_u) && self.types.is_scalar(src_u) {
+        if self.types.is_bool(dst_u) && self.types.is_scalar(src_u) && !self.types.is_complex(src_u)
+        {
             return Ok(self.emit_cast(arena, CastKind::ToBool, rval_id, dst_u, span));
         }
 
         // 5. Vector-scalar broadcast (`scalar -> Vector { elem, lanes }`).
         if let CirType::Vector { elem, .. } = *self.types.get(dst_u)
-            && self.types.is_arithmetic(src_u)
+            && self.types.is_real(src_u)
         {
             let elem_casted = self.coerce(arena, rval_id, src_u, elem)?;
             return Ok(self.emit_cast(arena, CastKind::VectorSplat, elem_casted, dst_u, span));
         }
 
-        // 6. Scalar arithmetic conversions (`IntegralExtend`, `IntegralTrunc`, `FloatExtend`,
-        //    `FloatTrunc`, `IntToFloat`, `FloatToInt`, `BitCast`).
-        if self.types.is_arithmetic(src_u) && self.types.is_arithmetic(dst_u) {
-            let src_arith = match *self.types.get(src_u) {
-                CirType::Enum(eid) => self.types.unqualified(self.types.enum_def(eid).underlying_ty),
-                _ => src_u,
-            };
-            let kind = match (*self.types.get(src_arith), *self.types.get(dst_u)) {
-                (CirType::Bool, CirType::Int { .. }) => CastKind::IntegralExtend,
-                (CirType::Int { bits: sb, .. }, CirType::Int { bits: db, .. }) => {
-                    if db > sb {
-                        CastKind::IntegralExtend
-                    } else if db < sb {
-                        CastKind::IntegralTrunc
-                    } else {
-                        CastKind::BitCast
-                    }
-                }
-                (CirType::Float { bits: sb, .. }, CirType::Float { bits: db, .. }) => {
-                    if db > sb {
-                        CastKind::FloatExtend
-                    } else if db < sb {
-                        CastKind::FloatTrunc
-                    } else {
-                        CastKind::BitCast
-                    }
-                }
-                (CirType::Bool | CirType::Int { .. }, CirType::Float { .. }) => {
-                    CastKind::IntToFloat
-                }
-                (CirType::Float { .. }, CirType::Int { .. }) => CastKind::FloatToInt,
-                _ => {
-                    return Err(TypeError::InvalidConversion {
-                        from: actual_ty,
-                        to: expected_ty,
-                        span,
-                    });
-                }
-            };
-            return Ok(self.emit_cast(arena, kind, rval_id, dst_u, span));
+        // 6. Real and complex arithmetic conversions.
+        if self.types.is_arithmetic(src_u)
+            && self.types.is_arithmetic(dst_u)
+            && !matches!(self.types.get(dst_u), CirType::Enum(_))
+        {
+            return convert_arithmetic(self.types, arena, rval_id, dst_u, span).ok_or(
+                TypeError::InvalidConversion {
+                    from: actual_ty,
+                    to: expected_ty,
+                    span,
+                },
+            );
         }
 
         // 7. Pointer conversions (`Derived* -> Base*`, `T* -> cv void*`, `void* -> T*` in C,
@@ -802,6 +930,123 @@ impl<'a> TypeChecker<'a> {
             to: expected_ty,
             span,
         })
+    }
+
+    /// Only *arguments* have the GNU member-to-union conversion. Ordinary
+    /// assignments, return statements, etc. still require the union itself.
+    fn check_argument(
+        &mut self,
+        arena: &mut CirArena,
+        arg: ExprId,
+        param: CirTypeId,
+    ) -> Result<ExprId, TypeError> {
+        let Some(layout) = self.types.transparent_union_layout(param) else {
+            return self.check(arena, arg, param);
+        };
+        if matches!(arena.expr(arg).kind, CirExprKind::InitList { .. }) {
+            return self.check(arena, arg, param);
+        }
+        let member_count = layout.member_order.len();
+        // Synthesize, decay and load once. Prefer an exact match even if an
+        // earlier member would accept a lossy conversion (e.g. float -> int).
+        self.synth(arena, arg)?;
+        let rv = self.ensure_rvalue_mut(arena, arg);
+        let ty = self.types.non_ref_unqualified(arena.expr(rv).ty);
+        let union = self.types.unqualified(param);
+        if ty == union {
+            return Ok(rv);
+        }
+        let span = arena.expr(arg).span;
+        for exact in [true, false] {
+            for i in 0..member_count {
+                let member = self
+                    .types
+                    .transparent_union_layout(union)
+                    .unwrap()
+                    .member_type(i)
+                    .unwrap();
+                if (self.types.unqualified(member) == ty) != exact {
+                    continue;
+                }
+                if let Ok(src) = self.coerce(arena, rv, ty, member) {
+                    let kind = CastKind::TransparentUnionWrap {
+                        member_index: i as u32,
+                    };
+                    return Ok(self.emit_cast(arena, kind, src, union, span));
+                }
+            }
+        }
+        Err(TypeError::InvalidConversion {
+            from: ty,
+            to: param,
+            span,
+        })
+    }
+
+    /// Infer a constructor's component precision, or honor an explicitly
+    /// annotated complex type. Components must be real arithmetic expressions.
+    fn complex_make_type(
+        &mut self,
+        annotated: CirTypeId,
+        real: CirTypeId,
+        imag: CirTypeId,
+        span: Span,
+    ) -> Result<(CirTypeId, CirTypeId), TypeError> {
+        for from in [real, imag] {
+            if !self.types.is_real(from) {
+                return Err(TypeError::InvalidComplexComponent { ty: from, span });
+            }
+        }
+        if annotated.is_known() {
+            let ty = self.types.unqualified(annotated);
+            let elem = self
+                .types
+                .complex_element_ty(ty)
+                .ok_or(TypeError::InvalidConversion {
+                    from: real,
+                    to: ty,
+                    span,
+                })?;
+            return Ok((ty, elem));
+        }
+        let common = self.usual_arithmetic_type(real, imag, span, BinOp::Add)?;
+        let elem = if self.types.is_float(common) {
+            common
+        } else {
+            CirTypeTable::F64
+        };
+        let CirType::Float { bits, format } = *self.types.get(elem) else {
+            unreachable!()
+        };
+        let ty = self
+            .types
+            .try_intern_complex(bits, format)
+            .map_err(|_| TypeError::InvalidComplexComponent { ty: elem, span })?;
+        Ok((ty, elem))
+    }
+
+    fn complex_unary_type(
+        &mut self,
+        op: UnaryOp,
+        operand: CirTypeId,
+        cat: ValueCat,
+        span: Span,
+    ) -> Result<(CirTypeId, ValueCat), TypeError> {
+        let elem = self
+            .types
+            .complex_element_ty(operand)
+            .ok_or(TypeError::InvalidUnaryOperand { op, operand, span })?;
+        if matches!(op, UnaryOp::ComplexReal | UnaryOp::ComplexImag) {
+            let ty = if cat.is_glvalue() {
+                self.types
+                    .intern_qualified(elem, self.types.top_quals(operand))
+            } else {
+                elem
+            };
+            Ok((ty, cat))
+        } else {
+            Ok((self.types.non_ref_unqualified(operand), ValueCat::PRValue))
+        }
     }
 
     /// Top-down bidirectional **checking** judgment ($\Gamma \vdash e \Leftarrow A$):
@@ -988,6 +1233,15 @@ impl<'a> TypeChecker<'a> {
                 };
                 (ty, ValueCat::PRValue)
             }
+            CirExprKind::ComplexMake { real, imag } => {
+                let rt = self.synth(arena, real)?;
+                let it = self.synth(arena, imag)?;
+                let (ty, elem) = self.complex_make_type(e.ty, rt, it, span)?;
+                let real = self.coerce(arena, real, rt, elem)?;
+                let imag = self.coerce(arena, imag, it, elem)?;
+                arena.expr_mut(expr_id).kind = CirExprKind::ComplexMake { real, imag };
+                (ty, ValueCat::PRValue)
+            }
             CirExprKind::BoolLit(_) => (CirTypeTable::BOOL, ValueCat::PRValue),
             CirExprKind::NullPtrLit => (CirTypeTable::NULLPTR, ValueCat::PRValue),
             CirExprKind::StringLit(bid) => {
@@ -1027,13 +1281,28 @@ impl<'a> TypeChecker<'a> {
                 src,
                 target_ty,
             } => {
-                let _ = self.synth(arena, src)?;
+                let src_ty = self.synth(arena, src)?;
+                // An explicit C cast involving a complex type uses the same
+                // numeric conversions as assignment, not a storage bitcast.
+                if !matches!(
+                    kind,
+                    CastKind::LValueToRValue | CastKind::TransparentUnionWrap { .. }
+                ) && (self.types.is_complex(src_ty) || self.types.is_complex(target_ty))
+                    && !self.types.is_void(target_ty)
+                    && !matches!(self.types.get(target_ty), CirType::Ref { .. })
+                {
+                    let converted = self.coerce(arena, src, src_ty, target_ty)?;
+                    *arena.expr_mut(expr_id) = CirExpr {
+                        span,
+                        ..arena.expr(converted)
+                    };
+                    return Ok(arena.expr(expr_id).ty);
+                }
                 let cat = match *self.types.get(target_ty) {
                     CirType::Ref {
                         referent,
                         is_rvalue: false,
                     } => {
-                        let _ = kind;
                         arena.expr_mut(expr_id).ty = referent;
                         arena.expr_mut(expr_id).value_cat = ValueCat::LValue;
                         return Ok(referent);
@@ -1138,6 +1407,24 @@ impl<'a> TypeChecker<'a> {
                         }
                         (pointee, ValueCat::LValue)
                     }
+                    UnaryOp::ComplexReal | UnaryOp::ComplexImag => {
+                        self.complex_unary_type(op, op_ty, arena.expr(operand).value_cat, span)?
+                    }
+                    UnaryOp::ComplexConj | UnaryOp::BitNot if self.types.is_complex(op_ty) => {
+                        let rv = self.ensure_rvalue_mut(arena, operand);
+                        arena.expr_mut(expr_id).kind = CirExprKind::Unary {
+                            op: UnaryOp::ComplexConj,
+                            operand: rv,
+                        };
+                        (self.types.non_ref_unqualified(op_ty), ValueCat::PRValue)
+                    }
+                    UnaryOp::ComplexConj => {
+                        return Err(TypeError::InvalidUnaryOperand {
+                            op,
+                            operand: op_ty,
+                            span,
+                        });
+                    }
                     UnaryOp::Plus | UnaryOp::Neg => {
                         let rv = self.ensure_rvalue_mut(arena, operand);
                         let rv_ty = self.types.non_ref_unqualified(arena.expr(rv).ty);
@@ -1212,24 +1499,16 @@ impl<'a> TypeChecker<'a> {
                         (out_ty, ValueCat::PRValue)
                     }
                     UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
-                        let op_expr = arena.expr(operand);
-                        if op_expr.value_cat != ValueCat::LValue {
-                            return Err(TypeError::NotAnLValue {
-                                expr: operand,
-                                span,
-                            });
-                        }
-                        if self.types.top_quals(op_ty).is_const() {
-                            return Err(TypeError::AssignToConstLValue {
-                                expr: operand,
-                                span,
-                            });
-                        }
-                        let u = self.types.non_ref_unqualified(op_ty);
+                        let u = self.modifiable_lvalue_type(
+                            operand,
+                            op_ty,
+                            arena.expr(operand).value_cat,
+                            span,
+                        )?;
                         if self.types.is_pointer(u) {
                             let _ = self.pointer_elem_stride(u, span)?;
                         } else if (self.cxx_mode && self.types.is_bool(u))
-                            || (!self.types.is_arithmetic(u) && !self.types.is_vector(u))
+                            || (!self.types.is_real(u) && !self.types.is_vector(u))
                         {
                             return Err(TypeError::InvalidUnaryOperand {
                                 op,
@@ -1410,35 +1689,16 @@ impl<'a> TypeChecker<'a> {
             }
             CirExprKind::Assign { op, lhs, rhs } => {
                 let lt = self.synth(arena, lhs)?;
-                if arena.expr(lhs).value_cat != ValueCat::LValue {
-                    return Err(TypeError::NotAnLValue { expr: lhs, span });
-                }
-                if self.types.top_quals(lt).is_const() {
-                    return Err(TypeError::AssignToConstLValue { expr: lhs, span });
-                }
-                let lhs_u = self.types.non_ref_unqualified(lt);
-                let checked_rhs = if op == AssignOp::Assign {
-                    self.check(arena, rhs, lhs_u)?
-                } else {
-                    let bin_op = op.compound_bin_op().unwrap();
-                    let rt = self.synth(arena, rhs)?;
+                let lhs_u =
+                    self.modifiable_lvalue_type(lhs, lt, arena.expr(lhs).value_cat, span)?;
+                let checked_rhs = if let Some(bin_op) = op.compound_bin_op() {
+                    self.synth(arena, rhs)?;
                     let r_rv = self.ensure_rvalue_mut(arena, rhs);
                     let rt_u = self.types.non_ref_unqualified(arena.expr(r_rv).ty);
-                    if matches!(bin_op, BinOp::Add | BinOp::Sub) && self.types.is_pointer(lhs_u) {
-                        if !self.types.is_integral_or_unscoped_enum(rt_u) {
-                            return Err(TypeError::InvalidBinaryOperands {
-                                op: bin_op,
-                                lhs: lhs_u,
-                                rhs: rt,
-                                span,
-                            });
-                        }
-                        let _ = self.pointer_elem_stride(lhs_u, span)?;
-                        self.coerce(arena, r_rv, rt_u, CirTypeTable::I64)?
-                    } else {
-                        let _ = self.usual_arithmetic_type(lhs_u, rt_u, span, bin_op)?;
-                        r_rv
-                    }
+                    let target = self.compound_rhs_type(bin_op, lhs_u, rt_u, span)?;
+                    self.coerce(arena, r_rv, rt_u, target)?
+                } else {
+                    self.check(arena, rhs, lhs_u)?
                 };
                 if checked_rhs != rhs {
                     arena.expr_mut(expr_id).kind = CirExprKind::Assign {
@@ -1501,7 +1761,7 @@ impl<'a> TypeChecker<'a> {
                 let mut args_changed = false;
                 for (i, &aid) in arg_ids.iter().enumerate() {
                     let new_aid = if i < sig.params.len() {
-                        self.check(arena, aid, sig.params[i])?
+                        self.check_argument(arena, aid, sig.params[i])?
                     } else {
                         // Default promotions apply only after the last named parameter.
                         self.synth(arena, aid)?;
@@ -2008,6 +2268,12 @@ impl<'a> TypeChecker<'a> {
                 },
                 ValueCat::PRValue,
             )),
+            CirExprKind::ComplexMake { real, imag } => {
+                let (rt, _) = self.synth_pure_inner(arena, real)?;
+                let (it, _) = self.synth_pure_inner(arena, imag)?;
+                let (ty, _) = self.complex_make_type(e.ty, rt, it, span)?;
+                Ok((ty, ValueCat::PRValue))
+            }
             CirExprKind::BoolLit(_) => Ok((CirTypeTable::BOOL, ValueCat::PRValue)),
             CirExprKind::NullPtrLit => Ok((CirTypeTable::NULLPTR, ValueCat::PRValue)),
             CirExprKind::StringLit(bid) => {
@@ -2074,6 +2340,9 @@ impl<'a> TypeChecker<'a> {
                         };
                         Ok((pointee, ValueCat::LValue))
                     }
+                    UnaryOp::ComplexReal | UnaryOp::ComplexImag | UnaryOp::ComplexConj => {
+                        self.complex_unary_type(op, ot, ocat, span)
+                    }
                     UnaryOp::Plus | UnaryOp::Neg | UnaryOp::BitNot => {
                         let dt = self.decay_type(ot);
                         let res = if self.types.is_vector(dt) {
@@ -2092,11 +2361,11 @@ impl<'a> TypeChecker<'a> {
                         ValueCat::PRValue,
                     )),
                     UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => {
-                        let u = self.types.non_ref_unqualified(ot);
+                        let u = self.modifiable_lvalue_type(operand, ot, ocat, span)?;
                         if self.types.is_pointer(u) {
                             self.pointer_elem_stride(u, span)?;
                         } else if (self.cxx_mode && self.types.is_bool(u))
-                            || (!self.types.is_arithmetic(u) && !self.types.is_vector(u))
+                            || (!self.types.is_real(u) && !self.types.is_vector(u))
                         {
                             return Err(TypeError::InvalidUnaryOperand {
                                 op,
@@ -2192,20 +2461,19 @@ impl<'a> TypeChecker<'a> {
                     Ok((common, ValueCat::PRValue))
                 }
             }
-            CirExprKind::Assign { lhs, .. } => {
-                let (lt, _) = self.synth_pure_inner(arena, lhs)?;
-                Ok((
-                    if self.cxx_mode {
-                        lt
-                    } else {
-                        self.types.non_ref_unqualified(lt)
-                    },
-                    if self.cxx_mode {
-                        ValueCat::LValue
-                    } else {
-                        ValueCat::PRValue
-                    },
-                ))
+            CirExprKind::Assign { op, lhs, rhs } => {
+                let (lt, cat) = self.synth_pure_inner(arena, lhs)?;
+                let lhs_u = self.modifiable_lvalue_type(lhs, lt, cat, span)?;
+                if let Some(bin_op) = op.compound_bin_op() {
+                    let (rt, _) = self.synth_pure_inner(arena, rhs)?;
+                    let rt_u = self.decay_type(rt);
+                    self.compound_rhs_type(bin_op, lhs_u, rt_u, span)?;
+                }
+                Ok(if self.cxx_mode {
+                    (lt, ValueCat::LValue)
+                } else {
+                    (lhs_u, ValueCat::PRValue)
+                })
             }
             CirExprKind::Call { callee, .. } => {
                 let (ct, _) = self.synth_pure_inner(arena, callee)?;
@@ -2249,7 +2517,16 @@ impl<'a> TypeChecker<'a> {
                 field_idx,
                 is_arrow,
             } => {
-                let (_, bcat) = self.synth_pure_inner(arena, base)?;
+                let (bt, bcat) = self.synth_pure_inner(arena, base)?;
+                let (object, cat) = if is_arrow {
+                    let decayed = self.decay_type(bt);
+                    let CirType::Ptr { pointee, .. } = *self.types.get(decayed) else {
+                        return Err(TypeError::InvalidSubscriptBase { base_ty: bt, span });
+                    };
+                    (pointee, ValueCat::LValue)
+                } else {
+                    (bt, bcat)
+                };
                 let fty = self
                     .types
                     .record_layout(record)
@@ -2260,7 +2537,8 @@ impl<'a> TypeChecker<'a> {
                         field_idx,
                         span,
                     })?;
-                Ok((fty, if is_arrow { ValueCat::LValue } else { bcat }))
+                let quals = self.types.top_quals(object);
+                Ok((self.types.intern_qualified(fty, quals), cat))
             }
             CirExprKind::BitfieldAccess {
                 base,
