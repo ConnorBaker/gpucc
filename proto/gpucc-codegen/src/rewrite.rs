@@ -6,6 +6,7 @@
 //! Every algebraic rule preserves exact modular two's-complement semantics over $\mathbb{Z}_{2^W}$
 //! (`W in {32, 64}`) for **all** boundary bit patterns (`0, 1, -1, i64::MIN, i64::MAX, u64::MAX`),
 //! and strictly reduces a well-founded term-complexity measure in a single forward SSA DAG sweep.
+//! See [`crate::dataflow::rewrite_cfg`] for path-merged facts at joins and loop headers.
 
 use rustc_hash::FxHashMap;
 
@@ -98,6 +99,35 @@ impl KnownBits {
             known_zeros: (self.known_zeros & m) | (!m),
             known_ones: self.known_ones & m,
         }
+    }
+
+    /// Combine two independent proofs about the *same* value (not a path merge).
+    pub(crate) fn refine(self, other: Self) -> Self {
+        let bits = Self {
+            known_zeros: self.known_zeros | other.known_zeros,
+            known_ones: self.known_ones | other.known_ones,
+        };
+        debug_assert_eq!(bits.known_zeros & bits.known_ones, 0);
+        bits
+    }
+
+    fn sext32(self, width: IntWidth) -> Self {
+        let mut bits = self.truncate_to(IntWidth::I32);
+        if width == IntWidth::I64 {
+            let sign = 1 << 31;
+            if self.known_zeros & sign == 0 {
+                bits.known_zeros &= IntWidth::I32.mask();
+            }
+            if self.known_ones & sign != 0 {
+                bits.known_ones |= !IntWidth::I32.mask();
+            }
+        }
+        bits
+    }
+
+    /// Largest guaranteed power-of-two alignment exponent (64 for zero).
+    pub const fn min_alignment_log2(self) -> u32 {
+        self.known_zeros.trailing_ones()
     }
 
     /// Returns `Some(c)` when every bit within `width` is statically known.
@@ -250,6 +280,10 @@ pub enum RewriteOp {
     LShr(u32, u32),
     AShr(u32, u32),
     Copy(u32),
+    /// Zero-extend the low 32 bits to the destination width.
+    ZExt32(u32),
+    /// Sign-extend the low 32 bits to the destination width.
+    SExt32(u32),
     Load {
         addr: AddrMode,
         access_bytes: u32,
@@ -384,6 +418,10 @@ pub fn rewrite_function(
     num_vregs: usize,
     isa: Option<&dyn TargetIsa>,
 ) -> RewriteResult {
+    rewrite_with_facts(insts, count_vregs(insts, num_vregs), isa, &[], &[])
+}
+
+pub(crate) fn count_vregs(insts: &[RewriteInst], num_vregs: usize) -> usize {
     let mut max_vreg = num_vregs;
     for inst in insts {
         if let Some(d) = inst.dst {
@@ -403,7 +441,9 @@ pub fn rewrite_function(
             | RewriteOp::AShr(a, b) => {
                 max_vreg = max_vreg.max((a as usize).max(b as usize) + 1);
             }
-            RewriteOp::Copy(a) => max_vreg = max_vreg.max((a as usize) + 1),
+            RewriteOp::Copy(a) | RewriteOp::ZExt32(a) | RewriteOp::SExt32(a) => {
+                max_vreg = max_vreg.max((a as usize) + 1);
+            }
             RewriteOp::Load { addr, .. } => max_vreg = max_vreg.max(max_addr_vreg(addr) + 1),
             RewriteOp::Store { val, addr, .. } => {
                 max_vreg = max_vreg.max((val as usize).max(max_addr_vreg(addr)) + 1);
@@ -412,6 +452,18 @@ pub fn rewrite_function(
         }
     }
 
+    max_vreg
+}
+
+/// Import only value facts. Expression trees, copy links, and synthesized constants
+/// are block-local: no definition in a different block is assumed to dominate.
+pub(crate) fn rewrite_with_facts(
+    insts: &[RewriteInst],
+    max_vreg: usize,
+    isa: Option<&dyn TargetIsa>,
+    entry: &[KnownBits],
+    outputs: &[Option<KnownBits>],
+) -> RewriteResult {
     // Track remaining future definitions per vreg: a vreg `v` is immutable from the current
     // program point onward iff `remaining_defs[v] == 0`, making copy-propagation and tree
     // rewriting 100% sound on BOTH pure SSA and non-SSA mutable-register instruction streams!
@@ -424,6 +476,7 @@ pub fn rewrite_function(
 
     let mut defs = vec![ExprDef::Unknown; max_vreg];
     let mut kb = vec![KnownBits::UNKNOWN; max_vreg];
+    kb[..entry.len()].copy_from_slice(entry);
     let mut const_pool: FxHashMap<(IntWidth, i64), u32> = FxHashMap::default();
     let mut next_fresh_vreg = max_vreg as u32;
     let mut out = Vec::with_capacity(insts.len() + 8);
@@ -478,7 +531,7 @@ pub fn rewrite_function(
         v
     };
 
-    for &inst in insts {
+    for (index, &inst) in insts.iter().enumerate() {
         let width = inst.width;
         let all_ones = width.trunc_const(-1);
 
@@ -558,6 +611,30 @@ pub fn rewrite_function(
                     RewriteOp::ConstInt(c)
                 } else {
                     RewriteOp::Copy(s)
+                }
+            }
+            RewriteOp::ZExt32(src) | RewriteOp::SExt32(src) => {
+                // Forwarding through a narrow copy on the strength of the low word
+                // alone would make a subsequent I64 identity replacement unsound.
+                let s = resolve_copy(src, width, &defs, &kb, &mut stats);
+                let bits = get_kb(s, &kb);
+                let high = !IntWidth::I32.mask();
+                let redundant = match inst.op {
+                    RewriteOp::ZExt32(_) => bits.known_zeros & high == high,
+                    _ => {
+                        // For sign extension the sign bit must agree with *all*
+                        // high bits. Zero high word alone is insufficient.
+                        let mask = high | (1 << 31);
+                        bits.known_zeros & mask == mask || bits.known_ones & mask == mask
+                    }
+                };
+                if width == IntWidth::I32 || redundant {
+                    stats.known_bits_simplifications += 1;
+                    RewriteOp::Copy(s)
+                } else if matches!(inst.op, RewriteOp::ZExt32(_)) {
+                    RewriteOp::ZExt32(s)
+                } else {
+                    RewriteOp::SExt32(s)
                 }
             }
             RewriteOp::Load { addr, access_bytes } => {
@@ -1215,8 +1292,11 @@ pub fn rewrite_function(
             kb.resize(dst_idx + 1, KnownBits::UNKNOWN);
         }
 
+        let (raw_def, mut new_kb) = classify_rewritten_def(rewritten_op, width, &defs, &kb);
+        if let Some(&Some(proof)) = outputs.get(index) {
+            new_kb = new_kb.refine(proof);
+        }
         if is_immutable_after_def {
-            let (raw_def, new_kb) = classify_rewritten_def(rewritten_op, width, &defs, &kb);
             let new_def = sanitize_def_operands(raw_def, dst, &remaining_defs);
             // If `KnownBits` proves the entire output word is constant, fold directly to `ConstInt`!
             let final_op = if !matches!(rewritten_op, RewriteOp::ConstInt(_)) {
@@ -1239,7 +1319,9 @@ pub fn rewrite_function(
             out.push(RewriteInst::def(dst, width, final_op));
         } else {
             defs[dst_idx] = ExprDef::Unknown;
-            kb[dst_idx] = KnownBits::unknown(width);
+            // Only the fact about this value survives; never save a link to
+            // operands that could change before the next read.
+            kb[dst_idx] = new_kb;
             out.push(RewriteInst::def(dst, width, rewritten_op));
         }
     }
@@ -1292,6 +1374,11 @@ fn sanitize_def_operands(def: ExprDef, dst: u32, remaining_defs: &[u32]) -> Expr
     }
 }
 
+/// The CFG driver uses the same width-aware scalar semantics as the local pass.
+pub(crate) fn infer_known_bits(inst: RewriteInst, kb: &[KnownBits]) -> KnownBits {
+    classify_rewritten_def(inst.op, inst.width, &[], kb).1
+}
+
 fn classify_rewritten_def(
     op: RewriteOp,
     width: IntWidth,
@@ -1322,6 +1409,8 @@ fn classify_rewritten_def(
             )
         }
         RewriteOp::Copy(src) => (ExprDef::Copy { src, width }, get_kb(src)),
+        RewriteOp::ZExt32(src) => (ExprDef::Unknown, get_kb(src).truncate_to(IntWidth::I32)),
+        RewriteOp::SExt32(src) => (ExprDef::Unknown, get_kb(src).sext32(width)),
         RewriteOp::Add(a, b) => {
             let k = get_kb(a).add(get_kb(b), width);
             let d = if let Some(c) = get_c(b) {
@@ -1345,7 +1434,14 @@ fn classify_rewritten_def(
             } else {
                 ExprDef::SubReg { lhs: a, rhs: b, width }
             };
-            (d, KnownBits::unknown(width))
+            let bits = if a == b {
+                KnownBits::from_const(0, width)
+            } else if let Some(c) = get_c(b) {
+                get_kb(a).add(KnownBits::from_const(c.wrapping_neg() as u64, width), width)
+            } else {
+                KnownBits::unknown(width)
+            };
+            (d, bits)
         }
         RewriteOp::And(a, b) => {
             let k = get_kb(a).bit_and(get_kb(b));
@@ -1374,7 +1470,11 @@ fn classify_rewritten_def(
             (d, k)
         }
         RewriteOp::Xor(a, b) => {
-            let k = get_kb(a).bit_xor(get_kb(b), width);
+            let k = if a == b {
+                KnownBits::from_const(0, width)
+            } else {
+                get_kb(a).bit_xor(get_kb(b), width)
+            };
             let d = if let Some(c) = get_c(b) {
                 ExprDef::XorConst {
                     base: a,
@@ -1431,7 +1531,20 @@ fn classify_rewritten_def(
                 (ExprDef::Unknown, KnownBits::unknown(width))
             }
         }
-        RewriteOp::Mul(_, _) | RewriteOp::UDiv(_, _) | RewriteOp::URem(_, _) | RewriteOp::Load { .. } | RewriteOp::Store { .. } => {
+        RewriteOp::Mul(a, b) | RewriteOp::UDiv(a, b) | RewriteOp::URem(a, b) => {
+            let x = get_c(a).map(|v| width.to_unsigned(v));
+            let y = get_c(b).map(|v| width.to_unsigned(v));
+            let result = match (op, x, y) {
+                (RewriteOp::Mul(..), Some(x), Some(y)) => Some(x.wrapping_mul(y)),
+                (RewriteOp::Mul(..), _, Some(0)) | (RewriteOp::Mul(..), Some(0), _) => Some(0),
+                (RewriteOp::UDiv(..), Some(x), Some(y)) => x.checked_div(y),
+                (RewriteOp::URem(..), Some(x), Some(y)) => x.checked_rem(y),
+                _ => None,
+            };
+            let bits = result.map_or(KnownBits::unknown(width), |v| KnownBits::from_const(v, width));
+            (ExprDef::Unknown, bits)
+        }
+        RewriteOp::Load { .. } | RewriteOp::Store { .. } => {
             (ExprDef::Unknown, KnownBits::unknown(width))
         }
     }
@@ -1702,6 +1815,8 @@ pub fn eval_program(
                 let val_u64 = match op {
                     RewriteOp::ConstInt(c) => w.to_unsigned(c),
                     RewriteOp::Copy(s) => get(s, &regs),
+                    RewriteOp::ZExt32(s) => get(s, &regs) & IntWidth::I32.mask(),
+                    RewriteOp::SExt32(s) => w.to_unsigned(i64::from(get(s, &regs) as i32)),
                     RewriteOp::Add(a, b) => get(a, &regs).wrapping_add(get(b, &regs)) & w.mask(),
                     RewriteOp::Sub(a, b) => get(a, &regs).wrapping_sub(get(b, &regs)) & w.mask(),
                     RewriteOp::Mul(a, b) => get(a, &regs).wrapping_mul(get(b, &regs)) & w.mask(),

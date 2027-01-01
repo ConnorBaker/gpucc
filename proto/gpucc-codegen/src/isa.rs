@@ -1,5 +1,5 @@
 //! Declarative [`TargetIsa`] trait and architecture descriptors for `AArch64` (AAPCS64),
-//! `x86_64` (System V AMD64 psABI), `NVPTX` (`ptx64`), and `RISC-V` (`RV64GC` LP64D).
+//! `x86_64` (System V AMD64 psABI), `NVPTX` (`ptx64`), Vulkan SPIR-V 1.6, and `RISC-V` (`RV64GC` LP64D).
 
 use gpucc_ehframe::Arch as EhArch;
 use gpucc_ehframe::cie_fde::{aarch64 as dwarf_aarch64, x86_64 as dwarf_x86_64};
@@ -93,7 +93,11 @@ pub enum IsaId {
     X86_64,
     Nvptx64,
     Riscv64,
+    Spirv16,
 }
+
+/// Target family names, shared with the existing ABI descriptor interface.
+pub use IsaId as IsaKind;
 
 /// Stack-frame prologue/addressing discipline used by [`crate::regalloc::plan_stack_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -110,11 +114,17 @@ pub enum FrameModel {
 /// Declarative target architecture & ABI descriptor consumed by register allocation, stack-frame
 /// planning, `.eh_frame` CFI synthesis, and addressing-mode combination.
 pub trait TargetIsa: Send + Sync + core::fmt::Debug {
-    /// Short canonical target name (`"aarch64"`, `"x86_64"`, `"nvptx64"`, `"riscv64"`).
+    /// Short canonical target name (`"aarch64"`, `"x86_64"`, `"nvptx64"`, `"spirv16"`, `"riscv64"`).
     fn name(&self) -> &'static str;
 
     /// Architecture enum tag.
     fn isa_id(&self) -> IsaId;
+
+    /// True for a virtual SSA target whose backend bypasses physical register
+    /// allocation and delegates register placement to the device driver.
+    fn uses_virtual_ssa(&self) -> bool {
+        false
+    }
 
     /// ELF `e_machine` constant if this target emits ELF objects.
     fn elf_machine(&self) -> Option<u16>;
@@ -1565,6 +1575,174 @@ impl TargetIsa for Riscv64Isa {
     fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool {
         // RV64I signed 12-bit immediate `imm12(rs1)`.
         matches!(access_bytes, 1 | 2 | 4 | 8 | 16) && (-2048..=2047).contains(&offset)
+    }
+
+    fn supports_scaled_index(
+        &self,
+        _scale_shift: u8,
+        _offset: i64,
+        _has_base: bool,
+        _access_bytes: u32,
+    ) -> bool {
+        false
+    }
+}
+
+/// Vulkan 1.4 compute: `PhysicalStorageBuffer64` addresses, a single
+/// `PushConstant` parameter block and native four-lane i32/f32 vectors.
+/// There are no physical pools, stack, ELF or unwind ABI. [`crate::spirv16`]
+/// emits SSA result IDs directly rather than running the native allocator.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spirv16Isa;
+
+pub const SPIRV16_ISA: Spirv16Isa = Spirv16Isa;
+
+impl Spirv16Isa {
+    pub const ADDRESS_BITS: u32 = 64;
+    pub const VECTOR_BITS: u32 = 128;
+
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl TargetIsa for Spirv16Isa {
+    fn name(&self) -> &'static str {
+        "spirv16"
+    }
+
+    fn isa_id(&self) -> IsaId {
+        IsaId::Spirv16
+    }
+
+    fn uses_virtual_ssa(&self) -> bool {
+        true
+    }
+
+    fn elf_machine(&self) -> Option<u16> {
+        None
+    }
+
+    fn call_reloc_type(&self) -> Option<u32> {
+        None
+    }
+
+    fn eh_arch(&self) -> Option<EhArch> {
+        None
+    }
+
+    fn frame_model(&self) -> FrameModel {
+        FrameModel::SpRelative
+    }
+
+    fn stack_alignment(&self) -> u32 {
+        16
+    }
+
+    fn red_zone_bytes(&self) -> u32 {
+        0
+    }
+
+    fn supports_frameless_leaf(&self) -> bool {
+        true
+    }
+
+    fn caller_saved_gprs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn callee_saved_gprs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn scratch_gprs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn caller_saved_fp_simd(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn callee_saved_f64(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn callee_saved_v128(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn scratch_fp_simd(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn int_arg_regs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn fp_arg_regs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn int_ret_regs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn fp_ret_regs(&self) -> &'static [PhysReg] {
+        &[]
+    }
+
+    fn indirect_result_reg(&self) -> Option<PhysReg> {
+        None
+    }
+
+    fn eh_exception_regs(&self) -> Option<(PhysReg, PhysReg)> {
+        None
+    }
+
+    fn stack_pointer(&self) -> Option<PhysReg> {
+        None
+    }
+
+    fn frame_pointer(&self) -> Option<PhysReg> {
+        None
+    }
+
+    fn link_register(&self) -> Option<PhysReg> {
+        None
+    }
+
+    fn dwarf_gpr_regnum(&self, _reg: PhysReg) -> Option<u16> {
+        None
+    }
+
+    fn dwarf_fp_simd_regnum(&self, _reg: PhysReg) -> Option<u16> {
+        None
+    }
+
+    fn dwarf_fp_reg(&self) -> Option<u16> {
+        None
+    }
+
+    fn dwarf_sp_reg(&self) -> Option<u16> {
+        None
+    }
+
+    fn dwarf_ra_reg(&self) -> Option<u16> {
+        None
+    }
+
+    fn is_valid_base_reg(&self, _reg: PhysReg) -> bool {
+        false
+    }
+
+    fn is_valid_index_reg(&self, _reg: PhysReg) -> bool {
+        false
+    }
+
+    fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool {
+        // OpLoad/OpStore consume a single address. Offsets must be computed
+        // explicitly before the OpConvertUToPtr, not folded into the access.
+        offset == 0 && matches!(access_bytes, 1 | 2 | 4 | 8 | 16)
     }
 
     fn supports_scaled_index(
