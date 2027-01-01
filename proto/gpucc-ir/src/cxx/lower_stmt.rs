@@ -1631,8 +1631,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let rty = self.ret_cxx_ty.clone();
                     let pmf_v =
                         self.coerce_or_materialize_pmf(&val, &rty, ret_expr_scope, &mut out)?;
+                    let tmp_nm = self.fresh_tmp_name("ret_pmf");
                     let tmp_sym = self.declare_raw_sym(
-                        self.fresh_tmp_name("ret_pmf"),
+                        tmp_nm,
                         struct_ty,
                         scope,
                         false,

@@ -277,7 +277,7 @@ impl CxxParser {
             let seg = probe.peek_text().to_string();
             probe.advance();
             let targs = if probe.peek_kind() == Some(TokKind::Lt) {
-                self.parse_template_arg_list(&mut probe, known_tps).ok()?
+                Some(self.parse_template_arg_list(&mut probe, known_tps).ok()?)
             } else {
                 None
             };
@@ -461,6 +461,10 @@ impl CxxParser {
             let mut icur = cur.sub_cursor(lp + 1, rp);
             let (full_ty, name, is_pack) =
                 self.apply_declarator_ops(base, &mut icur, known_tps, allow_name)?;
+            if !icur.is_eof() {
+                // `f(*p, q)` is a call expression, never a parenthesized declarator.
+                return Err("trailing tokens inside parenthesized declarator".to_string());
+            }
             return Ok((full_ty, name, is_pack));
         }
 

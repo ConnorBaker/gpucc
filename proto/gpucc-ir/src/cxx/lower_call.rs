@@ -1852,8 +1852,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         );
         let owner_struct_ty = self.compiler.classes[pmf_owner_cid.0 as usize].hir_ty;
         let owner_ptr_ty = self.compiler.types.intern_ptr(owner_struct_ty);
+        let tmp_nm = self.fresh_tmp_name("pmf_this");
         let adj_this_sym = self.declare_raw_sym(
-            self.fresh_tmp_name("pmf_this"),
+            tmp_nm,
             owner_ptr_ty,
             scope,
             false,
@@ -1898,7 +1899,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             variadic: ft.is_variadic,
         });
 
-        let fn_sym = self.declare_raw_sym(self.fresh_tmp_name("pmf_fn"), fn_ptr_ty, scope, false);
+        let tmp_nm = self.fresh_tmp_name("pmf_fn");
+        let fn_sym = self.declare_raw_sym(tmp_nm, fn_ptr_ty, scope, false);
         out.push(self.push_stmt(
             HirStmt::VarDecl {
                 sym: fn_sym,
@@ -2178,8 +2180,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             RetAbi::Scalar(_) => {
                 if ret_cxx_ty.is_ref() {
+                    let tmp_nm = self.fresh_tmp_name("ind_ret_ref");
                     let rsym = self.declare_raw_sym(
-                        self.fresh_tmp_name("ind_ret_ref"),
+                        tmp_nm,
                         call_ret_hir,
                         scope,
                         false,
@@ -2198,8 +2201,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     }
                     Ok(derefed)
                 } else {
+                    let tmp_nm = self.fresh_tmp_name("ind_ret_val");
                     let rsym = self.declare_raw_sym(
-                        self.fresh_tmp_name("ind_ret_val"),
+                        tmp_nm,
                         call_ret_hir,
                         scope,
                         false,
@@ -2220,8 +2224,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
             RetAbi::RegStruct { struct_ty } => {
+                let tmp_nm = self.fresh_tmp_name("ind_ret_reg");
                 let ssym = self.declare_raw_sym(
-                    self.fresh_tmp_name("ind_ret_reg"),
+                    tmp_nm,
                     struct_ty,
                     scope,
                     false,

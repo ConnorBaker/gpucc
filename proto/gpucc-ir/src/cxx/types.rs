@@ -444,7 +444,7 @@ impl CxxType {
                 MangleType::Ptr(Box::new(inner.to_mangle_type(classes, enums)))
             }
             CxxType::Array(inner, len) => MangleType::Array {
-                len: (*len > 0).then_some(u64::from(*len)),
+                len: (*len > 0).then_some(*len),
                 elem: Box::new(inner.to_mangle_type(classes, enums)),
             },
             CxxType::Function(ft) => MangleType::Function {

@@ -458,8 +458,6 @@ pub struct MangleFuncDecl {
     pub path: Vec<NameSegment>,
     pub is_const_method: bool,
     pub is_volatile_method: bool,
-    pub ref_qual: FnRefQual,
-    pub is_c_variadic: bool,
     /// Return type; encoded in Itanium ABI iff the function itself is a template instantiation
     /// (`path.last().template_args.is_some()`) and is not a constructor, destructor, or conversion op.
     pub ret_ty: Option<MangleType>,
@@ -805,8 +803,13 @@ impl Mangler {
                     self.register_subst(SubstKey::from_type(&bare_fn));
                     if *is_noexcept && (*is_const || *is_volatile) {
                         let nx_fn = MangleType::Function {
+                            ret: ret.clone(),
+                            params: params.clone(),
+                            is_variadic: *is_variadic,
+                            is_const: false,
+                            is_volatile: false,
+                            ref_qual: *ref_qual,
                             is_noexcept: true,
-                            ..bare_fn
                         };
                         self.register_subst(SubstKey::from_type(&nx_fn));
                     }
@@ -846,6 +849,12 @@ impl Mangler {
 
 /// Mangle a C++ function, method, constructor, destructor, or operator under the Itanium C++ ABI.
 pub fn mangle_function(decl: &MangleFuncDecl) -> String {
+    mangle_function_ext(decl, FnRefQual::None, false)
+}
+
+/// `mangle_function` extended with a method `<ref-qualifier>` (`&` / `&&`) and a C-style variadic
+/// ellipsis (`z`); kept separate so the `MangleFuncDecl` descriptor stays source-compatible.
+pub fn mangle_function_ext(decl: &MangleFuncDecl, ref_qual: FnRefQual, is_c_variadic: bool) -> String {
     assert!(!decl.path.is_empty(), "function path must not be empty");
     let last = decl.path.last().unwrap();
 
@@ -869,7 +878,7 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
     m.out.push_str("_Z");
 
     let has_method_cv =
-        decl.is_const_method || decl.is_volatile_method || decl.ref_qual != FnRefQual::None;
+        decl.is_const_method || decl.is_volatile_method || ref_qual != FnRefQual::None;
     let is_direct_std_fn =
         !has_method_cv && decl.path.len() == 2 && Mangler::is_std_segment(&decl.path[0]);
 
@@ -888,7 +897,7 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
         if decl.is_const_method {
             m.out.push('K');
         }
-        match decl.ref_qual {
+        match ref_qual {
             FnRefQual::None => {}
             FnRefQual::LValue => m.out.push('R'),
             FnRefQual::RValue => m.out.push('O'),
@@ -922,13 +931,13 @@ pub fn mangle_function(decl: &MangleFuncDecl) -> String {
 
     // `<bare-function-type>`: empty parameter list mangles as `v` (`void`),
     // and top-level CV-qualifiers on parameters are stripped (`const int` -> `i`).
-    if decl.param_tys.is_empty() && !decl.is_c_variadic {
+    if decl.param_tys.is_empty() && !is_c_variadic {
         m.out.push('v');
     } else {
         for pty in &decl.param_tys {
             m.emit_type(pty.strip_top_level_cv());
         }
-        if decl.is_c_variadic {
+        if is_c_variadic {
             m.out.push('z');
         }
     }

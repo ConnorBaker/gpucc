@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use crate::algebra::ComputeBackend;
 use crate::hir::{ExecSpace, HirExternFunc, HirTypeTable, SymLinkage, TypeId};
 use crate::itanium_mangle::{
-    mangle_function, BuiltinType, CtorVariant, DtorVariant, FnRefQual, MangleFuncDecl,
+    mangle_function_ext, BuiltinType, CtorVariant, DtorVariant, FnRefQual, MangleFuncDecl,
     MangleTemplateArg, MangleType, NameSegment, UnqualifiedName,
 };
 
@@ -130,7 +130,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         .ok()
                         .and_then(|v| v.as_i64().ok())
                         .filter(|&n| n > 0)
-                        .map(|n| n as u64)
+                        .and_then(|n| u32::try_from(n).ok())
                 } else {
                     None
                 };
@@ -832,6 +832,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             )
         };
 
+        let (rq, cvar) = (ast.ref_qual, ast.is_c_variadic);
+        let mangle_fn = |d: &MangleFuncDecl| mangle_function_ext(d, rq, cvar);
         let make_decl = |last_seg: NameSegment, ret_override: Option<MangleType>| MangleFuncDecl {
             linkage: ast.linkage,
             path: {
@@ -841,8 +843,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             },
             is_const_method: ast.is_const_method,
             is_volatile_method: false,
-            ref_qual: ast.ref_qual,
-            is_c_variadic: ast.is_c_variadic,
             ret_ty: ret_override,
             param_tys: m_param_tys.clone(),
         };
@@ -853,19 +853,19 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 seg1.template_args = fn_mangle_targs.clone();
                 let mut seg2 = NameSegment::ctor(CtorVariant::Base);
                 seg2.template_args = fn_mangle_targs;
-                let c1 = mangle_function(&make_decl(seg1, None));
-                let c2 = mangle_function(&make_decl(seg2, None));
+                let c1 = mangle_fn(&make_decl(seg1, None));
+                let c2 = mangle_fn(&make_decl(seg2, None));
                 Ok((c1, Some(c2)))
             }
             FuncSpecialKind::Destructor => {
-                let d1 = mangle_function(&make_decl(NameSegment::dtor(DtorVariant::Complete), None));
-                let d2 = mangle_function(&make_decl(NameSegment::dtor(DtorVariant::Base), None));
+                let d1 = mangle_fn(&make_decl(NameSegment::dtor(DtorVariant::Complete), None));
+                let d2 = mangle_fn(&make_decl(NameSegment::dtor(DtorVariant::Base), None));
                 Ok((d1, Some(d2)))
             }
             FuncSpecialKind::Operator(opk) => {
                 let mut seg = NameSegment::operator(*opk);
                 seg.template_args = fn_mangle_targs;
-                let m = mangle_function(&make_decl(seg, m_ret_ty));
+                let m = mangle_fn(&make_decl(seg, m_ret_ty));
                 Ok((m, None))
             }
             FuncSpecialKind::ConversionOp(_) => {
@@ -874,7 +874,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     name: UnqualifiedName::ConversionOp(Box::new(conv_mty)),
                     template_args: fn_mangle_targs,
                 };
-                let m = mangle_function(&make_decl(seg, None));
+                let m = mangle_fn(&make_decl(seg, None));
                 Ok((m, None))
             }
             FuncSpecialKind::Normal => {
@@ -882,13 +882,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     name: UnqualifiedName::Identifier(ast.name.clone()),
                     template_args: fn_mangle_targs,
                 });
-                let m = mangle_function(&MangleFuncDecl {
+                let m = mangle_fn(&MangleFuncDecl {
                     linkage: ast.linkage,
                     path: prefix_segs,
                     is_const_method: ast.is_const_method,
                     is_volatile_method: false,
-                    ref_qual: ast.ref_qual,
-                    is_c_variadic: ast.is_c_variadic,
                     ret_ty: m_ret_ty,
                     param_tys: m_param_tys,
                 });
@@ -1581,7 +1579,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         }
                         match inner.decay() {
                             CxxType::Ptr(p) if !p.is_void() => {
-                                Ok(((**p).clone(), ValueCat::LValue, ith))
+                                Ok(((*p).clone(), ValueCat::LValue, ith))
                             }
                             _ => Err("cannot dereference non-pointer".to_string()),
                         }
@@ -2875,18 +2873,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         let (fn_short, explicit_raw_targs) = qn.segments.last().unwrap();
-        let req_ns_prefix: Option<Vec<String>> = if qn.segments.len() > 1 {
-            Some(
-                qn.segments[..qn.segments.len() - 1]
-                    .iter()
-                    .map(|(s, _)| s.clone())
-                    .collect(),
-            )
-        } else if qn.global_root {
-            Some(Vec::new())
-        } else {
-            None
-        };
 
         let candidate_indices: Vec<usize> = self
             .func_by_short_name

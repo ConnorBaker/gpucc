@@ -2068,8 +2068,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return Some(alias_ast.target.clone());
                     }
                     let mut map: HashMap<String, CxxTemplateArgExpr> = HashMap::new();
+                    // 1:1 syntactic mapping: a pack parameter must be fed by exactly one
+                    // pack-expansion argument (`index_sequence<Is...>`), a scalar one by a scalar.
                     if alias_ast.tparams.len() == targs.len()
-                        && alias_ast.tparams.iter().all(|tp| !tp.is_pack())
+                        && alias_ast.tparams.iter().zip(targs.iter()).all(|(tp, ta)| {
+                            tp.is_pack() == matches!(ta, CxxTemplateArgExpr::PackExpand(_))
+                        })
                     {
                         for (tp, ta) in alias_ast.tparams.iter().zip(targs.iter()) {
                             map.insert(tp.name().to_string(), ta.clone());

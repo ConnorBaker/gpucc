@@ -575,6 +575,17 @@ impl CxxParser {
             (t, nm)
         } else {
             *cur = after_storage;
+            // `T (*p)...` / `T (C::*p)...`: only a declaration when `T` really names a type;
+            // `ns::f(*p);` and `f(*p) = v;` are expression statements.
+            let mut probe = *cur;
+            if let Ok(base_ty) = self.parse_base_type_spec(&mut probe, known_tps)
+                && probe.peek_kind() == Some(TokKind::LParen)
+                && !is_constexpr
+                && !self.is_known_type_strict(&base_ty, known_tps)
+            {
+                *cur = saved;
+                return Ok(None);
+            }
             let Ok((t, Some(nm), _)) = self.parse_declarator_type_and_name(cur, known_tps, true)
             else {
                 *cur = saved;
@@ -840,6 +851,39 @@ impl CxxParser {
                 *cur = saved;
                 Ok(None)
             }
+        }
+    }
+
+    /// Stricter than `is_plausible_decl_type`: a qualified name must end in a registered type name.
+    pub(super) fn is_known_type_strict(&self, ty: &CxxTypeExpr, known_tps: &[String]) -> bool {
+        match ty {
+            CxxTypeExpr::Const(inner) | CxxTypeExpr::Volatile(inner) => {
+                self.is_known_type_strict(inner, known_tps)
+            }
+            CxxTypeExpr::Named(qn) => {
+                let (last, targs) = qn.segments.last().unwrap();
+                if targs.is_some() {
+                    return true;
+                }
+                let joined = qn
+                    .segments
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if qn.segments.len() > 1 {
+                    return self.known_type_names.contains(&joined)
+                        || self
+                            .known_type_names
+                            .iter()
+                            .any(|k| k.ends_with(&format!("::{joined}")))
+                        || known_tps.iter().any(|tp| *tp == qn.segments[0].0);
+                }
+                self.known_type_names.contains(last)
+                    || self.is_builtin_name(last)
+                    || known_tps.iter().any(|tp| tp == last)
+            }
+            _ => true,
         }
     }
 
