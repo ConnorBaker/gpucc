@@ -32,7 +32,7 @@ impl DelimKind {
 }
 
 pub use gpucc_algebra::{
-    Bicyclic, BicyclicDyck, CondDirectiveOp, CondMaskMonoid, ProductBicyclic,
+    Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, ProductBicyclic,
 };
 
 /// Compact sequence of 2-bit `DelimKind` tags: stores up to 64 levels inline in `u128`

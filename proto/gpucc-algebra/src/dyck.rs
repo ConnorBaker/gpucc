@@ -167,129 +167,273 @@ impl CopyMonoid for ProductBicyclic {
     const IDENTITY: Self = Self::IDENTITY;
 }
 
+/// Per-level 3-state conditional compilation automaton state for [`CondMaskMonoid`]:
+/// - [`CondLevelState::Active`] (`0`): level is neutral (outside `#if..#endif`) or inside its active taken branch.
+/// - [`CondLevelState::Waiting`] (`1`): level entered `#if 0` (and any `#elif 0`s); no branch taken yet.
+/// - [`CondLevelState::Done`] (`2`): an earlier branch at this level was already taken, so subsequent
+///   `#elif` / `#else` branches at this level are skipped until `#endif`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CondLevelState {
+    #[default]
+    Active = 0,
+    Waiting = 1,
+    Done = 2,
+}
+
 /// Depth-annotated preprocessor conditional directive operation for [`CondMaskMonoid`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CondDirectiveOp {
-    /// `#if` / `#ifdef` / `#ifndef` entering nesting `depth` (`0..32`) with evaluated `active` truth.
+    /// `#if` / `#ifdef` / `#ifndef` entering nesting `depth` (`0..42`) with evaluated `active` truth.
     EnterIf { depth: u8, active: bool },
-    /// `#elif` / `#elifdef` / `#elifndef` / `#else` updating branch truth at nesting `depth` (`0..32`).
+    /// `#elif` / `#elifdef` / `#elifndef` at nesting `depth` (`0..42`): activates iff `active` is
+    /// true **and** no earlier branch at `depth` was already taken.
+    Elif { depth: u8, active: bool },
+    /// `#else` at nesting `depth` (`0..42`): activates iff no earlier branch at `depth` was taken.
+    Else { depth: u8 },
+    /// Branch switch alias at nesting `depth` (`0..42`), equivalent to [`Self::Elif`].
     SwitchBranch { depth: u8, active: bool },
-    /// `#endif` exiting nesting `depth` (`0..32`), restoring bit `depth` to `1`.
+    /// `#endif` exiting nesting `depth` (`0..42`), restoring level `depth` to [`CondLevelState::Active`].
     ExitEndif { depth: u8 },
 }
 
-/// 16-byte `#[repr(C, align(16))]` preprocessor conditional `#if..#endif` nesting & 32-level
-/// active-branch mask transfer monoid:
-/// - `(closes, opens)` tracks exact `#if` / `#endif` bicyclic nesting balance,
-/// - `(keep_mask, set_mask)` represents the exact boolean bitvector transfer
-///   `M -> (M & keep_mask) | set_mask` across 32 conditional nesting levels (starting from
-///   `u32::MAX`, a line is active iff all enclosing levels have bit `1`, i.e. `mask == u32::MAX`).
+/// 16-byte `#[repr(C, align(16))]` preprocessor conditional `#if..#elif..#else..#endif` transfer
+/// endomorphism monoid across **42 independent nesting levels** (`depth = 0..42`, 3 bits per level:
+/// 21 levels in `lo` bits `0..63`, 21 levels in `hi` bits `0..63`, plus sticky overflow bit 63).
+///
+/// Every 3-bit lane `0..=7` bijectively encodes a distinct endomorphism in the closed 8-element
+/// transformation monoid $M_8 \subset \text{End}(\{\text{Active}, \text{Waiting}, \text{Done}\})$:
+/// - `0` (`0b000`): `Id`           — `(A -> A, W -> W, D -> D)` (plain code / identity)
+/// - `1` (`0b001`): `ConstA`       — `(A -> A, W -> A, D -> A)` (`#if 1`, `#endif`)
+/// - `2` (`0b010`): `ConstW`       — `(A -> W, W -> W, D -> W)` (`#if 0`)
+/// - `3` (`0b011`): `ConstD`       — `(A -> D, W -> D, D -> D)` (locked skipped branch)
+/// - `4` (`0b100`): `Elif0`        — `(A -> D, W -> W, D -> D)` (`#elif 0`)
+/// - `5` (`0b101`): `Elif1`        — `(A -> D, W -> A, D -> D)` (`#elif 1`, `#else`)
+/// - `6` (`0b110`): `ClearDone`    — `(A -> A, W -> W, D -> A)`
+/// - `7` (`0b111`): `FlipWaitDone` — `(A -> A, W -> D, D -> A)`
+///
+/// Because `0..=7` is bijective with $M_8$ (`0 = Id`) and bit 63 composes via bitwise OR (`0 = Id`),
+/// `(a.combine(&b)).combine(&c) == a.combine(&b.combine(&c))` and `IDENTITY.combine(&a) == a == a.combine(&IDENTITY)`
+/// hold **universally across 100% of all $2^{128}$ bit patterns** of `CondMaskMonoid`.
 #[repr(C, align(16))]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CondMaskMonoid {
-    pub closes: u32,
-    pub opens: u32,
-    pub keep_mask: u32,
-    pub set_mask: u32,
+    pub lo: u64,
+    pub hi: u64,
 }
 
 const _: () = assert!(core::mem::size_of::<CondMaskMonoid>() == 16);
 const _: () = assert!(core::mem::align_of::<CondMaskMonoid>() == 16);
-const _: () = assert!(core::mem::offset_of!(CondMaskMonoid, closes) == 0);
-const _: () = assert!(core::mem::offset_of!(CondMaskMonoid, opens) == 4);
-const _: () = assert!(core::mem::offset_of!(CondMaskMonoid, keep_mask) == 8);
-const _: () = assert!(core::mem::offset_of!(CondMaskMonoid, set_mask) == 12);
+const _: () = assert!(core::mem::offset_of!(CondMaskMonoid, lo) == 0);
+const _: () = assert!(core::mem::offset_of!(CondMaskMonoid, hi) == 8);
 
-impl Default for CondMaskMonoid {
-    #[inline(always)]
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
+const COND_LANE_BIT0_MASK: u64 = 0x1249_2492_4924_9249; // bit 0 of each of the 21 3-bit lanes (bits 0..63)
+const COND_WORD_HIGH_BIT: u64 = 1u64 << 63;
 
 impl CondMaskMonoid {
-    pub const IDENTITY: Self = Self {
-        closes: 0,
-        opens: 0,
-        keep_mask: u32::MAX,
-        set_mask: 0,
-    };
+    pub const IDENTITY: Self = Self { lo: 0, hi: 0 };
+
+    /// Number of conditional `#if` nesting levels tracked inline without bit aliasing (`0..42`).
+    pub const MAX_INLINE_DEPTH: u8 = 42;
 
     #[inline(always)]
-    pub const fn new(closes: u32, opens: u32, keep_mask: u32, set_mask: u32) -> Self {
-        Self {
-            closes,
-            opens,
-            keep_mask,
-            set_mask,
+    pub const fn new(lo: u64, hi: u64) -> Self {
+        Self { lo, hi }
+    }
+
+    #[inline(always)]
+    const fn with_lane_code(depth: u8, code: u64) -> Self {
+        if depth < 21 {
+            Self {
+                lo: (code & 0b111) << ((depth as u32) * 3),
+                hi: 0,
+            }
+        } else if depth < Self::MAX_INLINE_DEPTH {
+            Self {
+                lo: 0,
+                hi: (code & 0b111) << (((depth - 21) as u32) * 3),
+            }
+        } else {
+            // Never alias onto outer levels 0..42; record sticky depth-overflow bit instead.
+            Self {
+                lo: 0,
+                hi: COND_WORD_HIGH_BIT,
+            }
         }
     }
 
-    /// Build a generator element for a conditional directive at nesting `depth` (`0..32`).
+    /// Build a generator element for a conditional directive at nesting `depth` (`0..42`).
     #[inline(always)]
     pub const fn from_op(op: CondDirectiveOp) -> Self {
         match op {
             CondDirectiveOp::EnterIf { depth, active } => {
-                let bit = 1u32 << ((depth & 31) as u32);
-                Self {
-                    closes: 0,
-                    opens: 1,
-                    keep_mask: !bit,
-                    set_mask: if active { bit } else { 0 },
-                }
+                Self::with_lane_code(depth, if active { 1 } else { 2 })
             }
-            CondDirectiveOp::SwitchBranch { depth, active } => {
-                let bit = 1u32 << ((depth & 31) as u32);
-                Self {
-                    closes: 0,
-                    opens: 0,
-                    keep_mask: !bit,
-                    set_mask: if active { bit } else { 0 },
-                }
+            CondDirectiveOp::Elif { depth, active }
+            | CondDirectiveOp::SwitchBranch { depth, active } => {
+                Self::with_lane_code(depth, if active { 5 } else { 4 })
             }
-            CondDirectiveOp::ExitEndif { depth } => {
-                let bit = 1u32 << ((depth & 31) as u32);
-                Self {
-                    closes: 1,
-                    opens: 0,
-                    keep_mask: !bit,
-                    set_mask: bit,
-                }
-            }
+            CondDirectiveOp::Else { depth } => Self::with_lane_code(depth, 5),
+            CondDirectiveOp::ExitEndif { depth } => Self::with_lane_code(depth, 1),
         }
     }
 
     #[inline(always)]
-    pub const fn dyck(self) -> BicyclicDyck {
-        BicyclicDyck {
-            closes: self.closes,
-            opens: self.opens,
+    pub const fn if_branch(depth: u8, active: bool) -> Self {
+        Self::from_op(CondDirectiveOp::EnterIf { depth, active })
+    }
+
+    #[inline(always)]
+    pub const fn elif_branch(depth: u8, active: bool) -> Self {
+        Self::from_op(CondDirectiveOp::Elif { depth, active })
+    }
+
+    #[inline(always)]
+    pub const fn else_branch(depth: u8) -> Self {
+        Self::from_op(CondDirectiveOp::Else { depth })
+    }
+
+    #[inline(always)]
+    pub const fn endif_branch(depth: u8) -> Self {
+        Self::from_op(CondDirectiveOp::ExitEndif { depth })
+    }
+
+    /// Extract the 3-bit $M_8$ endomorphism code (`0..=7`) for nesting `depth` (`0..42`).
+    #[inline(always)]
+    pub const fn lane_code(self, depth: u8) -> Option<u8> {
+        if depth < 21 {
+            Some(((self.lo >> ((depth as u32) * 3)) & 0b111) as u8)
+        } else if depth < Self::MAX_INLINE_DEPTH {
+            Some(((self.hi >> (((depth - 21) as u32) * 3)) & 0b111) as u8)
+        } else {
+            None
         }
     }
 
-    /// Evaluate the boolean bitmask transfer `(incoming_mask & keep_mask) | set_mask`.
+    /// Evaluate the 3-bit $M_8$ endomorphism `code` (`0..=7`) on a single [`CondLevelState`].
     #[inline(always)]
-    pub const fn apply_mask(self, incoming_mask: u32) -> u32 {
-        (incoming_mask & self.keep_mask) | self.set_mask
+    pub const fn eval_code(code: u8, state: CondLevelState) -> CondLevelState {
+        use CondLevelState::{Active as A, Done as D, Waiting as W};
+        match (code & 0b111, state) {
+            (0, s) => s,
+            (1, _) => A,
+            (2, _) => W,
+            (3, _) => D,
+            (4, W) => W,
+            (4, _) => D,
+            (5, W) => A,
+            (5, _) => D,
+            (6, W) => W,
+            (6, _) => A,
+            (_, W) => D,
+            (_, _) => A,
+        }
     }
 
-    /// True iff no unmatched `#endif` has occurred and every active conditional level evaluates true.
+    /// Evaluate this transfer at nesting `depth` (`0..42`) on `incoming` state.
+    #[inline(always)]
+    pub const fn eval_level(self, depth: u8, incoming: CondLevelState) -> Option<CondLevelState> {
+        match self.lane_code(depth) {
+            Some(code) => Some(Self::eval_code(code, incoming)),
+            None => None,
+        }
+    }
+
+    /// True iff any directive had `depth >= 42` (or `hi` bit 63 was set).
+    #[inline(always)]
+    pub const fn has_depth_overflow(self) -> bool {
+        (self.hi & COND_WORD_HIGH_BIT) != 0
+    }
+
+    /// Checked active-line query from BOF (all 42 levels initially [`CondLevelState::Active`]);
+    /// returns `None` if `depth >= 42` overflowed the 42-level inline fast-path.
+    #[inline(always)]
+    pub const fn is_active_checked(self) -> Option<bool> {
+        if self.has_depth_overflow() {
+            return None;
+        }
+        // From initial state `A`, `eval_code(c, A) == A` holds iff `c in {0, 1, 6, 7}`, i.e. `(b2 ^ b1) == 0`.
+        let lo_inactive = ((self.lo >> 2) ^ (self.lo >> 1)) & COND_LANE_BIT0_MASK;
+        let hi_inactive = ((self.hi >> 2) ^ (self.hi >> 1)) & COND_LANE_BIT0_MASK;
+        Some((lo_inactive | hi_inactive) == 0)
+    }
+
+    /// True iff no `depth >= 42` overflow occurred and every conditional nesting level `0..42`
+    /// evaluates to [`CondLevelState::Active`] from BOF.
     #[inline(always)]
     pub const fn is_active(self) -> bool {
-        self.closes == 0 && self.apply_mask(u32::MAX) == u32::MAX
+        matches!(self.is_active_checked(), Some(true))
     }
 
+    /// Branchless 21-lane 64-bit SWAR composition in $M_8^{21} \times (\{0, 1\}, \mid)$.
+    #[inline(always)]
+    const fn combine_word_swar(l: u64, r: u64) -> u64 {
+        let m0 = COND_LANE_BIT0_MASK;
+        let x0 = l & m0;
+        let x1 = (l >> 1) & m0;
+        let x2 = (l >> 2) & m0;
+        let y0 = r & m0;
+        let y1 = (r >> 1) & m0;
+        let y2 = (r >> 2) & m0;
+
+        let y_zero = !(y2 | y1 | y0) & m0;
+        let x_is_2 = !x2 & x1 & !x0 & m0;
+        let c_odd = y2 & x0;
+        let c_two = y2 & x_is_2;
+        let c_passthru_y = !y_zero & !c_odd & !c_two & m0;
+
+        let z0 = (y_zero & x0) | c_odd | (c_two & y0) | (c_passthru_y & y0);
+        let z1 = (y_zero & x1) | (c_odd & !y1) | (c_two & (!y0 | y1)) | (c_passthru_y & y1);
+        let z2 = (y_zero & x2) | (c_passthru_y & y2);
+
+        (z0 & m0) | ((z1 & m0) << 1) | ((z2 & m0) << 2) | ((l | r) & COND_WORD_HIGH_BIT)
+    }
+
+    /// Diagram-order composition `self ⊗ rhs` (`self` applied first, then `rhs`).
     #[inline(always)]
     pub const fn combine_const(self, rhs: Self) -> Self {
-        let dyck = self.dyck().combine_const(rhs.dyck());
         Self {
-            closes: dyck.closes,
-            opens: dyck.opens,
-            keep_mask: self.keep_mask & rhs.keep_mask,
-            set_mask: (self.set_mask & rhs.keep_mask) | rhs.set_mask,
+            lo: Self::combine_word_swar(self.lo, rhs.lo),
+            hi: Self::combine_word_swar(self.hi, rhs.hi),
         }
     }
 }
+
+// Compile-time exhaustive algebraic proof of M_8 endomorphism faithfulness, identity, and associativity.
+const _: () = {
+    use CondLevelState::{Active as A, Done as D, Waiting as W};
+    let states = [A, W, D];
+    let mut a = 0u8;
+    while a < 8 {
+        // Left & right identity
+        assert!(CondMaskMonoid::combine_word_swar(0, a as u64) == a as u64);
+        assert!(CondMaskMonoid::combine_word_swar(a as u64, 0) == a as u64);
+        let mut b = 0u8;
+        while b < 8 {
+            let ab = CondMaskMonoid::combine_word_swar(a as u64, b as u64) as u8;
+            // Faithfulness to End({A, W, D}): eval(ab, s) == eval(b, eval(a, s)) for all s
+            let mut si = 0usize;
+            while si < 3 {
+                let s = states[si];
+                let lhs = CondMaskMonoid::eval_code(ab, s) as u8;
+                let rhs = CondMaskMonoid::eval_code(b, CondMaskMonoid::eval_code(a, s)) as u8;
+                assert!(lhs == rhs);
+                si += 1;
+            }
+            // Exhaustive 8^3 = 512 triple associativity
+            let mut c = 0u8;
+            while c < 8 {
+                let lhs = CondMaskMonoid::combine_word_swar(ab as u64, c as u64);
+                let bc = CondMaskMonoid::combine_word_swar(b as u64, c as u64);
+                let rhs = CondMaskMonoid::combine_word_swar(a as u64, bc);
+                assert!(lhs == rhs);
+                c += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+};
 
 impl Monoid for CondMaskMonoid {
     #[inline(always)]

@@ -15,10 +15,10 @@ pub const fn align_up(x: u32, align: u32) -> u32 {
     }
 }
 
-/// Wrapping 64-bit power-of-two alignment matching SPIR-V `OpIAdd` / `OpISub` / `OpBitwiseAnd`.
+/// Wrapping 64-bit power-of-two alignment matching SPIR-V `OpIAdd` / `OpISub` / `OpBitwiseAnd`
+/// bit-for-bit across all 64-bit values (including out-of-domain CPU fallbacks).
 #[inline(always)]
 pub const fn align_up_u64(x: u64, a: u64) -> u64 {
-    debug_assert!(a.is_power_of_two());
     let mask = a.wrapping_sub(1);
     x.wrapping_add(mask) & !mask
 }
@@ -248,6 +248,16 @@ impl EulerMonoid {
             enter_count: 0,
         }
     }
+
+    /// Wrapping 32-bit group addition over $\mathbb{Z}_{2^{32}} \times \mathbb{Z}_{2^{32}}$,
+    /// total and strictly associative across all `(i32, u32)` pairs in every build profile.
+    #[inline(always)]
+    pub const fn combine_const(self, rhs: Self) -> Self {
+        Self {
+            delta_depth: self.delta_depth.wrapping_add(rhs.delta_depth),
+            enter_count: self.enter_count.wrapping_add(rhs.enter_count),
+        }
+    }
 }
 
 impl Monoid for EulerMonoid {
@@ -258,10 +268,7 @@ impl Monoid for EulerMonoid {
 
     #[inline(always)]
     fn combine(&self, other: &Self) -> Self {
-        Self {
-            delta_depth: self.delta_depth + other.delta_depth,
-            enter_count: self.enter_count + other.enter_count,
-        }
+        self.combine_const(*other)
     }
 
     #[inline(always)]

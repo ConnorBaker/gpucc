@@ -3,10 +3,10 @@
 
 use core::mem::{align_of, offset_of, size_of};
 use gpucc_algebra::{
-    AffineAlign, BicyclicDyck, ComputeBackend, CondDirectiveOp, CondMaskMonoid, CopyMonoid,
-    DfaEndo, EulerMonoid, FlaggedMonoid, LexEndo16, LivenessGenKill, LivenessTransfer, Monoid,
-    Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend, VRegBitSet,
-    blelloch_tree_exclusive_scan, cpu_lex_cpp20_source_states,
+    AffineAlign, BicyclicDyck, ComputeBackend, CondDirectiveOp, CondLevelState, CondMaskMonoid,
+    CopyMonoid, DfaEndo, EulerMonoid, FlaggedMonoid, LexEndo16, LivenessGenKill, LivenessTransfer,
+    Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend,
+    VRegBitSet, blelloch_tree_exclusive_scan, cpu_lex_cpp20_source_states,
 };
 
 struct Rng(u64);
@@ -87,10 +87,8 @@ fn spirv_repr_c_sizes_alignments_and_field_offsets_are_exact() {
         (size_of::<CondMaskMonoid>(), align_of::<CondMaskMonoid>()),
         (16, 16)
     );
-    assert_eq!(offset_of!(CondMaskMonoid, closes), 0);
-    assert_eq!(offset_of!(CondMaskMonoid, opens), 4);
-    assert_eq!(offset_of!(CondMaskMonoid, keep_mask), 8);
-    assert_eq!(offset_of!(CondMaskMonoid, set_mask), 12);
+    assert_eq!(offset_of!(CondMaskMonoid, lo), 0);
+    assert_eq!(offset_of!(CondMaskMonoid, hi), 8);
 
     assert_eq!(
         (size_of::<PolyHashEndo64>(), align_of::<PolyHashEndo64>()),
@@ -168,24 +166,22 @@ fn all_canonical_monoids_satisfy_laws_and_parallel_scan_equivalence() {
     assert_monoid_laws_and_scans(&prod_samples);
 
     let cond_samples: Vec<CondMaskMonoid> = (0..32)
-        .map(|i| match i % 4 {
+        .map(|i| match i % 5 {
             0 => CondMaskMonoid::from_op(CondDirectiveOp::EnterIf {
-                depth: (rng.below(8) as u8),
+                depth: (rng.below(42) as u8),
                 active: rng.below(2) == 1,
             }),
-            1 => CondMaskMonoid::from_op(CondDirectiveOp::SwitchBranch {
-                depth: (rng.below(8) as u8),
+            1 => CondMaskMonoid::from_op(CondDirectiveOp::Elif {
+                depth: (rng.below(42) as u8),
                 active: rng.below(2) == 1,
             }),
-            2 => CondMaskMonoid::from_op(CondDirectiveOp::ExitEndif {
-                depth: (rng.below(8) as u8),
+            2 => CondMaskMonoid::from_op(CondDirectiveOp::Else {
+                depth: (rng.below(42) as u8),
             }),
-            _ => CondMaskMonoid::new(
-                rng.below(3) as u32,
-                rng.below(3) as u32,
-                rng.next() as u32,
-                rng.next() as u32,
-            ),
+            3 => CondMaskMonoid::from_op(CondDirectiveOp::ExitEndif {
+                depth: (rng.below(42) as u8),
+            }),
+            _ => CondMaskMonoid::new(rng.next(), rng.next()),
         })
         .collect();
     assert_monoid_laws_and_scans(&cond_samples);
@@ -277,8 +273,343 @@ fn cond_mask_monoid_nested_dead_branch_and_cpp20_lex_smoke() {
     let scanned = SequentialBackend.inclusive_scan(&ops);
     let active: Vec<bool> = scanned.iter().map(|m| m.is_active()).collect();
     assert_eq!(active, vec![true, false, false, false, true, true]);
-    assert!(scanned.last().unwrap().dyck().is_balanced());
 
     let states = cpu_lex_cpp20_source_states(b"auto r = R\"(\"/*)\"; int x = 1'000;");
     assert_eq!(*states.last().unwrap(), gpucc_algebra::lex_state::CODE);
+}
+
+// ============================================================================
+// RED-TEAM WAVE-2 EXHAUSTIVE PROPERTY & BOUNDARY REGRESSION SUITE
+// ============================================================================
+
+#[test]
+fn redteam_cond_mask_exhaustive_triples_4tuples_depth35_and_universal_128bit_laws() {
+    let id = CondMaskMonoid::identity();
+
+    // 1. Exhaustive 7 single-directive atoms (`#if 0`, `#if 1`, `#elif 0`, `#elif 1`, `#else`,
+    // `#endif`, plain code line) at every critical boundary depth (0, 1, 20, 21, 31, 32, 35, 41, 42):
+    // verify ALL 7^3 = 343 triples AND ALL 7^4 = 2,401 4-tuples across all 5 Catalan parenthesizations!
+    for depth in [0u8, 1, 20, 21, 31, 32, 33, 34, 35, 41, 42] {
+        let atoms = [
+            CondMaskMonoid::IDENTITY,
+            CondMaskMonoid::if_branch(depth, false),
+            CondMaskMonoid::if_branch(depth, true),
+            CondMaskMonoid::elif_branch(depth, false),
+            CondMaskMonoid::elif_branch(depth, true),
+            CondMaskMonoid::else_branch(depth),
+            CondMaskMonoid::endif_branch(depth),
+        ];
+
+        for a in &atoms {
+            assert_eq!(id.combine(a), *a, "left identity failed at depth={depth}");
+            assert_eq!(a.combine(&id), *a, "right identity failed at depth={depth}");
+            for b in &atoms {
+                let ab = a.combine(b);
+                for c in &atoms {
+                    let bc = b.combine(c);
+                    let ab_c = ab.combine(c);
+                    let a_bc = a.combine(&bc);
+                    assert_eq!(ab_c, a_bc, "triple associativity failed at depth={depth}");
+                    for d in &atoms {
+                        let cd = c.combine(d);
+                        let p1 = ab_c.combine(d); // ((a*b)*c)*d
+                        let p2 = a_bc.combine(d); // (a*(b*c))*d
+                        let p3 = ab.combine(&cd); // (a*b)*(c*d)
+                        let p4 = a.combine(&bc.combine(d)); // a*((b*c)*d)
+                        let p5 = a.combine(&b.combine(&cd)); // a*(b*(c*d))
+                        assert_eq!(p1, p2);
+                        assert_eq!(p1, p3);
+                        assert_eq!(p1, p4);
+                        assert_eq!(p1, p5);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Cross-depth mixed 4-tuple exhaustive check (combining unmatched `#elif`/`#else`/`#endif`
+    // fragments across depths 0, 20, 21, 31, 32, 35, and 42): 15^4 = 50,625 4-tuples!
+    let mixed = [
+        CondMaskMonoid::IDENTITY,
+        CondMaskMonoid::if_branch(0, false),
+        CondMaskMonoid::if_branch(0, true),
+        CondMaskMonoid::elif_branch(0, false),
+        CondMaskMonoid::elif_branch(0, true),
+        CondMaskMonoid::else_branch(0),
+        CondMaskMonoid::endif_branch(0),
+        CondMaskMonoid::if_branch(20, false),
+        CondMaskMonoid::else_branch(20),
+        CondMaskMonoid::if_branch(21, true),
+        CondMaskMonoid::elif_branch(31, true),
+        CondMaskMonoid::if_branch(32, false),
+        CondMaskMonoid::else_branch(32),
+        CondMaskMonoid::if_branch(35, true),
+        CondMaskMonoid::if_branch(42, false),
+    ];
+    for a in &mixed {
+        for b in &mixed {
+            let ab = a.combine(b);
+            for c in &mixed {
+                let bc = b.combine(c);
+                let ab_c = ab.combine(c);
+                let a_bc = a.combine(&bc);
+                assert_eq!(ab_c, a_bc);
+                for d in &mixed {
+                    let cd = c.combine(d);
+                    let p1 = ab_c.combine(d);
+                    let p3 = ab.combine(&cd);
+                    let p5 = a.combine(&b.combine(&cd));
+                    assert_eq!(p1, p3);
+                    assert_eq!(p1, p5);
+                }
+            }
+        }
+    }
+
+    // 3. Universal 128-bit bit-pattern associativity & identity (including u64::MAX and bit 63!).
+    let mut rng = Rng::new(0xC04D_AA55_1234_5678);
+    let mut raw_vals = vec![
+        CondMaskMonoid::new(0, 0),
+        CondMaskMonoid::new(u64::MAX, u64::MAX),
+        CondMaskMonoid::new(1u64 << 63, 0),
+        CondMaskMonoid::new(0, 1u64 << 63),
+        CondMaskMonoid::new(0x5555_5555_5555_5555, 0xAAAA_AAAA_AAAA_AAAA),
+    ];
+    for _ in 0..64 {
+        raw_vals.push(CondMaskMonoid::new(rng.next(), rng.next()));
+    }
+    for x in &raw_vals {
+        assert_eq!(id.combine(x), *x);
+        assert_eq!(x.combine(&id), *x);
+    }
+    for a in &raw_vals[..30] {
+        for b in &raw_vals[..30] {
+            let ab = a.combine(b);
+            for c in &raw_vals[..30] {
+                assert_eq!(ab.combine(c), a.combine(&b.combine(c)));
+            }
+        }
+    }
+
+    // 4. Exact C11/C++20 `#if..#elif..#else..#endif` branch-taken mutual exclusion at depths 0..=35:
+    for d in 0u8..=35 {
+        // `#if 1` -> `#elif 1` -> `#else` -> `#endif`: `[true, false, false, true]`
+        let s1 = SequentialBackend.inclusive_scan(&[
+            CondMaskMonoid::if_branch(d, true),
+            CondMaskMonoid::elif_branch(d, true),
+            CondMaskMonoid::else_branch(d),
+            CondMaskMonoid::endif_branch(d),
+        ]);
+        assert_eq!(
+            s1.iter().map(|m| m.is_active()).collect::<Vec<_>>(),
+            vec![true, false, false, true],
+            "mutual exclusion `#if 1; #elif 1; #else; #endif` failed at depth={d}"
+        );
+
+        // `#if 1` -> `#elif 0` -> `#else` -> `#endif`: `[true, false, false, true]`
+        let s2 = SequentialBackend.inclusive_scan(&[
+            CondMaskMonoid::if_branch(d, true),
+            CondMaskMonoid::elif_branch(d, false),
+            CondMaskMonoid::else_branch(d),
+            CondMaskMonoid::endif_branch(d),
+        ]);
+        assert_eq!(
+            s2.iter().map(|m| m.is_active()).collect::<Vec<_>>(),
+            vec![true, false, false, true],
+            "`#if 1; #elif 0; #else; #endif` failed at depth={d}"
+        );
+
+        // `#if 0` -> `#elif 0` -> `#else` -> `#endif`: `[false, false, true, true]`
+        let s3 = SequentialBackend.inclusive_scan(&[
+            CondMaskMonoid::if_branch(d, false),
+            CondMaskMonoid::elif_branch(d, false),
+            CondMaskMonoid::else_branch(d),
+            CondMaskMonoid::endif_branch(d),
+        ]);
+        assert_eq!(
+            s3.iter().map(|m| m.is_active()).collect::<Vec<_>>(),
+            vec![false, false, true, true],
+            "`#if 0; #elif 0; #else; #endif` failed at depth={d}"
+        );
+
+        // `#if 0` -> `#elif 1` -> `#elif 1` -> `#else` -> `#endif`: `[false, true, false, false, true]`
+        let s4 = SequentialBackend.inclusive_scan(&[
+            CondMaskMonoid::if_branch(d, false),
+            CondMaskMonoid::elif_branch(d, true),
+            CondMaskMonoid::elif_branch(d, true),
+            CondMaskMonoid::else_branch(d),
+            CondMaskMonoid::endif_branch(d),
+        ]);
+        assert_eq!(
+            s4.iter().map(|m| m.is_active()).collect::<Vec<_>>(),
+            vec![false, true, false, false, true],
+            "`#if 0; #elif 1; #elif 1; #else; #endif` failed at depth={d}"
+        );
+    }
+
+    // 5. 36-level deep `#if` nest (`depth = 0..=35`, crossing the 32-level boundary!):
+    // Outer `depth = 0` is `#if 0` (DEAD); inner `depth = 1..=35` are ALL `#if 1`!
+    // Must NEVER alias `depth = 32..=35` onto `depth = 0..=3`!
+    let mut deep_dead = Vec::new();
+    deep_dead.push(CondMaskMonoid::if_branch(0, false));
+    for d in 1u8..=35 {
+        deep_dead.push(CondMaskMonoid::if_branch(d, true));
+    }
+    for d in (1u8..=35).rev() {
+        deep_dead.push(CondMaskMonoid::endif_branch(d));
+    }
+    deep_dead.push(CondMaskMonoid::else_branch(0));
+    deep_dead.push(CondMaskMonoid::endif_branch(0));
+
+    let par = ParallelCpuBackend::with_threads_and_grain(4, 1);
+    let deep_scan = par.inclusive_scan(&deep_dead);
+    assert_eq!(deep_scan, SequentialBackend.inclusive_scan(&deep_dead));
+    // Every directive inside `#if 0` (1 + 35 enters + 35 exits = 71 prefixes) MUST remain inactive!
+    for (idx, m) in deep_scan[..71].iter().enumerate() {
+        assert!(
+            !m.is_active(),
+            "depth-35 `#if 0` nest leaked active=true at step {idx}: {m:?}"
+        );
+        assert_eq!(m.eval_level(0, CondLevelState::Active), Some(CondLevelState::Waiting));
+    }
+    // Outer `#else` and `#endif` at depth 0 become active again!
+    assert!(deep_scan[71].is_active());
+    assert!(deep_scan[72].is_active());
+    assert!(!deep_scan[72].has_depth_overflow());
+
+    // Depth >= 42 sets sticky overflow bit without corrupting levels 0..42:
+    let over = CondMaskMonoid::if_branch(42, false);
+    assert!(over.has_depth_overflow());
+    assert_eq!(over.is_active_checked(), None);
+    assert!(!over.is_active());
+}
+
+#[test]
+fn redteam_liveness_gen_kill_semiring_distributivity_kleene_star_and_vreg_canonical_eq() {
+    let id = LivenessGenKill::IDENTITY;
+
+    // 1. Exhaustive 2-bit universe (`2^2 * 2^2 = 16` elements -> 4,096 triples) covering every
+    // overlapping `(gen_use & kill_def) != 0` bit pattern!
+    let mut small = Vec::with_capacity(16);
+    for g in 0u64..4 {
+        for k in 0u64..4 {
+            small.push(LivenessGenKill::new(g, k));
+        }
+    }
+    for &x in &small {
+        assert_eq!(id.combine(&x), x);
+        assert_eq!(x.combine(&id), x);
+        assert_eq!(x.combine(&x), x, "combine diagonal idempotence");
+        assert_eq!(x.join(x), x, "join idempotence");
+
+        // Kleene-star fixed-point laws (both left & right!) and Kleene-plus:
+        let xs = x.kleene_star();
+        assert_eq!(id.join(x.combine(&xs)), xs, "1 + x * x* == x* failed for {x:?}");
+        assert_eq!(id.join(xs.combine(&x)), xs, "1 + x* * x == x* failed for {x:?}");
+        assert_eq!(xs.combine(&xs), xs, "x* * x* == x*");
+        assert_eq!(x.kleene_plus(), x);
+
+        for &y in &small {
+            assert_eq!(x.join(y), y.join(x), "join commutativity");
+            for live_out in 0u64..4 {
+                assert_eq!(x.join(y).apply(live_out), x.apply(live_out) | y.apply(live_out));
+                assert_eq!(x.combine(&y).apply(live_out), x.apply(y.apply(live_out)));
+            }
+            for &z in &small {
+                assert_eq!(x.combine(&y).combine(&z), x.combine(&y.combine(&z)));
+                assert_eq!(x.join(y).join(z), x.join(y.join(z)));
+                // Left & right distributivity of `combine` over `join`:
+                assert_eq!(
+                    x.combine(&y.join(z)),
+                    x.combine(&y).join(x.combine(&z)),
+                    "left distributivity failed on ({x:?}, {y:?}, {z:?})"
+                );
+                assert_eq!(
+                    x.join(y).combine(&z),
+                    x.combine(&z).join(y.combine(&z)),
+                    "right distributivity failed on ({x:?}, {y:?}, {z:?})"
+                );
+            }
+        }
+    }
+
+    // 2. Randomized full 64-bit `LivenessGenKill` semiring & Kleene fixed-point verification:
+    let mut rng = Rng::new(0x6E4B_1111_2027);
+    for _ in 0..2_000 {
+        let x = LivenessGenKill::new(rng.next(), rng.next());
+        let y = LivenessGenKill::new(rng.next(), rng.next());
+        let z = LivenessGenKill::new(rng.next(), rng.next());
+        let xs = x.kleene_star();
+        assert_eq!(id.join(x.combine(&xs)), xs);
+        assert_eq!(id.join(xs.combine(&x)), xs);
+        assert_eq!(x.combine(&y.join(z)), x.combine(&y).join(x.combine(&z)));
+        assert_eq!(x.join(y).combine(&z), x.combine(&z).join(y.combine(&z)));
+    }
+
+    // 3. Un-trimmed `VRegBitSet { overflow: vec![0, 0] }` canonical equality, hash & `LivenessTransfer` identity:
+    let mut dirty = VRegBitSet::from_u64(0xDEAD_BEEF);
+    dirty.overflow = vec![0, 0, 0];
+    let clean = VRegBitSet::from_u64(0xDEAD_BEEF);
+    assert_eq!(dirty, clean);
+
+    let lt_dirty = LivenessTransfer::from_bitsets(dirty.clone(), VRegBitSet {
+        inline: [7, 0, 0, 0, 0, 0, 0, 0],
+        overflow: vec![0],
+    });
+    assert_eq!(
+        lt_dirty.as_gen_kill64(),
+        Some(LivenessGenKill::new(0xDEAD_BEEF, 7))
+    );
+    assert_eq!(LivenessTransfer::identity().combine(&lt_dirty), lt_dirty);
+    assert_eq!(lt_dirty.combine(&LivenessTransfer::identity()), lt_dirty);
+}
+
+#[test]
+fn redteam_affine_align_64bit_overflow_and_euler_wrapping_group_laws() {
+    // 1. AffineAlign 64-bit domain (`post_size > u32::MAX` and near `u64::MAX`, `pre_pad > 0`,
+    // `align` in `{1, 2, 4, 8, 16, 64, 4096, 1 << 31}`) associativity + `apply_u64` homomorphism:
+    let aligns = [1u32, 2, 4, 8, 16, 64, 4096, 1u32 << 31];
+    let sizes = [
+        0u64,
+        1,
+        15,
+        u64::from(u32::MAX),
+        u64::from(u32::MAX) + 1,
+        (1u64 << 48) + 37,
+        u64::MAX - 8191,
+        u64::MAX,
+    ];
+    let mut elems = vec![AffineAlign::IDENTITY];
+    for &al in &aligns {
+        for &pad in &[0u32, al / 2, al - 1] {
+            if pad < al {
+                for &sz in &sizes {
+                    elems.push(AffineAlign::new(pad, al, sz));
+                }
+            }
+        }
+    }
+
+    let mut rng = Rng::new(0xAFF1_4E64);
+    for _ in 0..4_000 {
+        let a = elems[rng.below(elems.len() as u64) as usize];
+        let b = elems[rng.below(elems.len() as u64) as usize];
+        let c = elems[rng.below(elems.len() as u64) as usize];
+        let ab = a.combine(&b);
+        assert!(ab.is_valid());
+        assert_eq!(ab.combine(&c), a.combine(&b.combine(&c)));
+        for x in [0u64, 1, 7, u64::from(u32::MAX) + 13, u64::MAX - 3, u64::MAX] {
+            assert_eq!(ab.apply_u64(x), b.apply_u64(a.apply_u64(x)));
+        }
+    }
+
+    // 2. EulerMonoid total abelian group associativity across `i32::MAX` / `i32::MIN` / `u32::MAX`:
+    let extremes = [
+        EulerMonoid::IDENTITY,
+        EulerMonoid::new(i32::MAX, u32::MAX),
+        EulerMonoid::new(i32::MIN, 1),
+        EulerMonoid::new(1, u32::MAX),
+        EulerMonoid::new(-1, 0),
+    ];
+    assert_monoid_laws_and_scans(&extremes);
 }

@@ -20,8 +20,9 @@ pub use engine::{
     UnifiedBuffer, VulkanComputeEngine,
 };
 pub use monoid::{
-    AffineAlign, Bicyclic, BicyclicDyck, CondDirectiveOp, CondMaskMonoid, CopyMonoid, DfaEndo,
-    EulerMonoid, LexEndo16, LivenessGenKill, Monoid, PolyHashEndo64, ProductBicyclic,
+    AffineAlign, Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid,
+    CopyMonoid, DfaEndo, EulerMonoid, LexEndo16, LivenessGenKill, Monoid, PolyHashEndo64,
+    ProductBicyclic,
 };
 pub use wave_batch::{
     FusedMultiTuFrontendWave, FusedWaveReport, MultiTuHashIndex, TuCodeDyckSummaries,

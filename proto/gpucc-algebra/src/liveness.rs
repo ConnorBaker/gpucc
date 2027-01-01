@@ -94,10 +94,41 @@ impl CopyMonoid for LivenessGenKill {
 pub const INLINE_WORDS: usize = 8; // 512 vregs inline with zero heap allocation!
 
 /// Arbitrary-width canonical bitset for virtual register liveness.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Eq)]
 pub struct VRegBitSet {
     pub inline: [u64; INLINE_WORDS],
     pub overflow: Vec<u64>,
+}
+
+impl PartialEq for VRegBitSet {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        if self.inline != other.inline {
+            return false;
+        }
+        let max_o = self.overflow.len().max(other.overflow.len());
+        for k in 0..max_o {
+            let a = self.overflow.get(k).copied().unwrap_or(0);
+            let b = other.overflow.get(k).copied().unwrap_or(0);
+            if a != b {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl core::hash::Hash for VRegBitSet {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.inline.hash(state);
+        let eff_len = self
+            .overflow
+            .iter()
+            .rposition(|&w| w != 0)
+            .map_or(0, |idx| idx + 1);
+        self.overflow[..eff_len].hash(state);
+    }
 }
 
 impl Default for VRegBitSet {
@@ -196,8 +227,8 @@ impl VRegBitSet {
             for (k, &v) in other.overflow.iter().enumerate() {
                 self.overflow[k] |= v;
             }
-            self.trim_canonical();
         }
+        self.trim_canonical();
     }
 
     /// Compute `self | (other & !not_mask)`.
@@ -290,8 +321,8 @@ impl LivenessTransfer {
     /// Extract a 16-byte [`LivenessGenKill`] when all set bits fit inside `0..64`.
     #[inline]
     pub fn as_gen_kill64(&self) -> Option<LivenessGenKill> {
-        if self.gen_use.overflow.is_empty()
-            && self.kill_def.overflow.is_empty()
+        if self.gen_use.overflow.iter().all(|&w| w == 0)
+            && self.kill_def.overflow.iter().all(|&w| w == 0)
             && self.gen_use.inline[1..].iter().all(|&w| w == 0)
             && self.kill_def.inline[1..].iter().all(|&w| w == 0)
         {

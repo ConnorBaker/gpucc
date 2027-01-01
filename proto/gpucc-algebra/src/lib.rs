@@ -13,7 +13,9 @@ pub mod layout;
 pub mod lex;
 pub mod liveness;
 
-pub use dyck::{Bicyclic, BicyclicDyck, CondDirectiveOp, CondMaskMonoid, ProductBicyclic};
+pub use dyck::{
+    Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, ProductBicyclic,
+};
 pub use hash::{PolyHashEndo64, invert_odd_u64};
 pub use layout::{AffineAlign, AffineLayoutMonoid, EulerMonoid, align_up, align_up_u64};
 pub use lex::{
