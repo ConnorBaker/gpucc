@@ -28,14 +28,18 @@
 //!      writing `.o` and `.d` artifacts in the client's working directory, and fall back
 //!      **seamlessly and silently** to normal in-process compilation when unset or unreachable.
 
+use std::any::Any;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
 
 use gpucc_driver::{
     AbiWaveKey, CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer,
@@ -129,6 +133,7 @@ pub struct ResidentDaemonHandle {
     backend: Arc<HybridBackend>,
     counters: Arc<DaemonCounters>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
+    _daemon_pool: Option<Arc<rayon::ThreadPool>>,
     server: Option<CoalescerServerHandle>,
 }
 
@@ -254,6 +259,11 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
     let backend = Arc::new(backend);
     let counters = Arc::new(DaemonCounters::default());
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let daemon_pool = rayon::ThreadPoolBuilder::new()
+        .thread_name(|i| format!("gpucc-daemon-{i}"))
+        .build()
+        .ok()
+        .map(Arc::new);
 
     // Re-check immediately prior to `CoalescerServer::start` so a concurrent daemon startup during
     // Vulkan warmup can never unlink a newly live listener's socket.
@@ -263,9 +273,18 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
     let be_cb = Arc::clone(&backend);
     let cnt_cb = Arc::clone(&counters);
     let stop_cb = Arc::clone(&stop_signal);
+    let pool_cb = daemon_pool.clone();
 
     let server = CoalescerServer::start(cfg, move |abi_key, reqs| {
-        execute_coalesced_wave(abi_key, reqs, &hc_cb, &be_cb, &cnt_cb, &stop_cb)
+        execute_coalesced_wave(
+            abi_key,
+            reqs,
+            &hc_cb,
+            &be_cb,
+            &cnt_cb,
+            &stop_cb,
+            pool_cb.as_deref(),
+        )
     })
     .map_err(|e| {
         format!(
@@ -280,6 +299,7 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
         backend,
         counters,
         stop_signal,
+        _daemon_pool: daemon_pool,
         server: Some(server),
     })
 }
@@ -372,76 +392,6 @@ fn available_worker_threads() -> usize {
         .unwrap_or(4)
 }
 
-/// Execute `f` over every item of `items` using at most `max_workers` OS threads via an atomic
-/// work-stealing index, preserving deterministic input order without spawning `> cores` threads.
-fn parallel_work_queue<T, R, F>(items: Vec<T>, max_workers: usize, f: F) -> Vec<R>
-where
-    T: Send,
-    R: Send,
-    F: Fn(T) -> R + Sync,
-{
-    let n = items.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let workers = max_workers.clamp(1, n);
-    if workers == 1 {
-        return items.into_iter().map(f).collect();
-    }
-
-    let slots_in: Vec<Mutex<Option<T>>> = items.into_iter().map(|it| Mutex::new(Some(it))).collect();
-    let slots_out: Vec<Mutex<Option<R>>> = (0..n).map(|_| Mutex::new(None)).collect();
-    let next_idx = AtomicUsize::new(0);
-
-    std::thread::scope(|s| {
-        for _ in 0..(workers - 1) {
-            let slots_in = &slots_in;
-            let slots_out = &slots_out;
-            let next_idx = &next_idx;
-            let f = &f;
-            s.spawn(move || {
-                loop {
-                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        break;
-                    }
-                    if let Some(item) = slots_in[i]
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .take()
-                    {
-                        let res = f(item);
-                        *slots_out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-                    }
-                }
-            });
-        }
-        // Participate on the calling batch thread as worker #workers (`1` fewer OS thread spawn).
-        loop {
-            let i = next_idx.fetch_add(1, Ordering::Relaxed);
-            if i >= n {
-                break;
-            }
-            if let Some(item) = slots_in[i]
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .take()
-            {
-                let res = f(item);
-                *slots_out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(res);
-            }
-        }
-    });
-
-    slots_out
-        .into_iter()
-        .map(|m| {
-            m.into_inner()
-                .unwrap_or_else(|e| e.into_inner())
-                .expect("every work-queue slot populated")
-        })
-        .collect()
-}
 fn resolve_path_in_cwd(cwd: &Path, path: &Path) -> PathBuf {
     join_cwd_preserving_curdir(cwd, path)
 }
@@ -609,10 +559,10 @@ fn parse_single_daemon_request(
         }
     };
 
-    let prog_name = inv.prog_name.clone();
+    let prog_name = inv.parsed.prog_name.clone();
     let banner = inv.verbose_banner.as_deref();
 
-    if inv.ordered_items.is_empty() {
+    if inv.parsed.ordered_items.is_empty() {
         return Err(format_tu_error(
             &prog_name,
             banner,
@@ -629,7 +579,7 @@ fn parse_single_daemon_request(
     if !inv.parsed.compile_only
         && !inv.parsed.preprocess_only
         && !inv.parsed.depfile.preprocess_only
-        && !inv.syntax_only
+        && !inv.parsed.hosted.syntax_only
         && inv.parsed.target != CliTargetArch::Nvptx64
         && !matches!(
             inv.parsed.nvcc_phase,
@@ -642,7 +592,30 @@ fn parse_single_daemon_request(
             "resident coalescing daemon handles single-TU `-c`, `-S`, `-E`, and `-fsyntax-only` requests (not multi-file link steps)",
         ));
     }
-    if inv.ordered_items.len() != 1 {
+    let mut source_items = Vec::new();
+    let mut saw_external_object = false;
+    for item in &inv.parsed.ordered_items {
+        match item {
+            OrderedDriverItem::Source {
+                path,
+                kind,
+                explicit_lang,
+            } => source_items.push((path, *kind, explicit_lang)),
+            OrderedDriverItem::ExternalObject { .. } => saw_external_object = true,
+            OrderedDriverItem::Library { .. }
+            | OrderedDriverItem::LinkerScript { .. }
+            | OrderedDriverItem::StartGroup
+            | OrderedDriverItem::EndGroup => {}
+        }
+    }
+    if saw_external_object {
+        return Err(format_tu_error(
+            &prog_name,
+            banner,
+            "CompileRequest input is not a compilable disk source file",
+        ));
+    }
+    if source_items.len() != 1 {
         return Err(format_tu_error(
             &prog_name,
             banner,
@@ -650,12 +623,10 @@ fn parse_single_daemon_request(
         ));
     }
 
-    let (logical_source, source_kind, explicit_lang) = match &inv.ordered_items[0] {
-        OrderedDriverItem::Source {
-            path,
-            kind,
-            explicit_lang,
-        } if path != Path::new("-") => (path.clone(), *kind, explicit_lang.clone()),
+    let (logical_source, source_kind, explicit_lang) = match source_items[0] {
+        (path, kind, explicit_lang) if path != Path::new("-") => {
+            (path.clone(), kind, explicit_lang.clone())
+        }
         _ => {
             return Err(format_tu_error(
                 &prog_name,
@@ -677,6 +648,41 @@ fn parse_single_daemon_request(
     })
 }
 
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
+}
+
+fn run_in_daemon_pool<R: Send>(
+    pool: Option<&rayon::ThreadPool>,
+    op: impl FnOnce() -> R + Send,
+) -> R {
+    match pool {
+        Some(p) => p.install(op),
+        None => op(),
+    }
+}
+
+#[cfg(test)]
+static TEST_PANIC_INJECTOR: Mutex<Option<(u8, String)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn maybe_trigger_test_panic(stage: u8, source_label: &str) {
+    let guard = TEST_PANIC_INJECTOR.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((want_stage, ref needle)) = *guard
+        && want_stage == stage
+        && source_label.contains(needle.as_str())
+    {
+        drop(guard);
+        panic!("simulated stage-{stage} internal compiler panic on {source_label}");
+    }
+}
+
 fn execute_coalesced_wave(
     _abi_key: &AbiWaveKey,
     reqs: &[CompileRequest],
@@ -684,6 +690,7 @@ fn execute_coalesced_wave(
     backend: &Arc<HybridBackend>,
     counters: &Arc<DaemonCounters>,
     stop_signal: &Arc<(Mutex<bool>, Condvar)>,
+    daemon_pool: Option<&rayon::ThreadPool>,
 ) -> Vec<TuCompileResult> {
     let mut final_results: Vec<Option<TuCompileResult>> = vec![None; reqs.len()];
     let mut active_reqs: Vec<(usize, &CompileRequest)> = Vec::with_capacity(reqs.len());
@@ -719,13 +726,33 @@ fn execute_coalesced_wave(
     let hw_threads = available_worker_threads();
 
     // Stage 1: Fused parallel CLI/env parsing + `Arc<HeaderCache>` preprocessing strictly relative
-    // to each client's `req.cwd`!
+    // to each client's `req.cwd` over `daemon_pool` (isolated from any caller global `rayon` pool)
+    // with per-client `catch_unwind` so a panic in one TU never aborts sibling TUs in the wave!
     let preproc_outcomes: Vec<Result<PreprocessedDaemonJob, (usize, TuCompileResult)>> =
-        parallel_work_queue(active_reqs, hw_threads, |(req_idx, req)| {
-            match parse_single_daemon_request(req_idx, req) {
-                Ok(job) => preprocess_daemon_job(job, Arc::clone(header_cache)),
-                Err(early_or_err) => Err((req_idx, early_or_err)),
-            }
+        run_in_daemon_pool(daemon_pool, || {
+            active_reqs
+                .into_par_iter()
+                .map(|(req_idx, req)| {
+                    let prog_fb = prog_name_from_argv(&req.argv).to_string();
+                    match panic::catch_unwind(AssertUnwindSafe(|| {
+                        #[cfg(test)]
+                        maybe_trigger_test_panic(1, &req.source_path);
+                        match parse_single_daemon_request(req_idx, req) {
+                            Ok(job) => preprocess_daemon_job(job, Arc::clone(header_cache)),
+                            Err(early_or_err) => Err((req_idx, early_or_err)),
+                        }
+                    })) {
+                        Ok(res) => res,
+                        Err(payload) => {
+                            let msg = format!(
+                                "internal compiler panic during preprocess: {}",
+                                panic_payload_message(&*payload)
+                            );
+                            Err((req_idx, format_tu_error(&prog_fb, None, &msg)))
+                        }
+                    }
+                })
+                .collect()
         });
 
     let mut ready_jobs: Vec<PreprocessedDaemonJob> = Vec::with_capacity(preproc_outcomes.len());
@@ -800,19 +827,41 @@ fn execute_coalesced_wave(
         let use_hal_for_single = ready_jobs.len() == 1;
 
         let compiled_outcomes: Vec<(usize, TuCompileResult)> =
-            parallel_work_queue(ready_jobs, outer_workers, |ready| {
-                let req_idx = ready.job.req_idx;
-                let use_hal = use_hal_for_single
-                    || (backend.is_vulkan() && ready.tu.raw_preproc_text.len() >= gpu_dfa_grain);
-                let res = if use_hal {
-                    compile_daemon_job(ready, &**backend)
-                } else {
-                    compile_daemon_job(ready, &per_tu_cpu)
-                };
-                if res.exit_code == 0 {
-                    counters.compiled_tus.fetch_add(1, Ordering::Relaxed);
-                }
-                (req_idx, res)
+            run_in_daemon_pool(daemon_pool, || {
+                ready_jobs
+                    .into_par_iter()
+                    .map(|ready| {
+                        let req_idx = ready.job.req_idx;
+                        let prog_name = ready.job.prog_name.clone();
+                        let banner = ready.job.inv.verbose_banner.clone();
+                        let src_label = ready.job.logical_source.to_string_lossy().into_owned();
+                        let res = match panic::catch_unwind(AssertUnwindSafe(|| {
+                            #[cfg(test)]
+                            maybe_trigger_test_panic(3, &src_label);
+                            let use_hal = use_hal_for_single
+                                || (backend.is_vulkan()
+                                    && ready.tu.raw_preproc_text.len() >= gpu_dfa_grain);
+                            if use_hal {
+                                compile_daemon_job(ready, &**backend)
+                            } else {
+                                compile_daemon_job(ready, &per_tu_cpu)
+                            }
+                        })) {
+                            Ok(res) => res,
+                            Err(payload) => {
+                                let msg = format!(
+                                    "internal compiler panic during codegen of `{src_label}`: {}",
+                                    panic_payload_message(&*payload)
+                                );
+                                format_tu_error(&prog_name, banner.as_deref(), &msg)
+                            }
+                        };
+                        if res.exit_code == 0 {
+                            counters.compiled_tus.fetch_add(1, Ordering::Relaxed);
+                        }
+                        (req_idx, res)
+                    })
+                    .collect()
             });
 
         for (req_idx, res) in compiled_outcomes {
@@ -832,13 +881,14 @@ fn preprocess_daemon_job(
 ) -> Result<PreprocessedDaemonJob, (usize, TuCompileResult)> {
     let req_idx = job.req_idx;
     let parsed = &job.inv.parsed;
+    let h = &parsed.hosted;
     let gencodes = effective_gencode_specs(parsed);
     let sm_number = gencodes[0].sm_number;
     let default_pic = !parsed.compile_only
         && !parsed.preprocess_only
-        && !job.inv.syntax_only
-        && (job.inv.shared || job.inv.pie_override == Some(true));
-    let effective_pic = job.inv.pic_override.unwrap_or(default_pic);
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
 
     let fs_source = resolve_path_in_cwd(&job.cwd, &job.logical_source);
     let blob = match hc.read_blob(&fs_source) {
@@ -961,6 +1011,7 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
 ) -> TuCompileResult {
     let inv = &ready.job.inv;
     let parsed = &inv.parsed;
+    let h = &parsed.hosted;
     let banner = inv.verbose_banner.as_deref();
 
     let (ir_arch, host_elf_arch) = match map_host_targets(parsed.target) {
@@ -971,19 +1022,19 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
     let gencodes = effective_gencode_specs(parsed);
     let default_pic = !parsed.compile_only
         && !parsed.preprocess_only
-        && !inv.syntax_only
-        && (inv.shared || inv.pie_override == Some(true));
-    let effective_pic = inv.pic_override.unwrap_or(default_pic);
-    let char_is_unsigned = inv
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
+    let char_is_unsigned = h
         .char_unsigned_override
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
-    let resolved_ptxas = inv.ptxas_bin.as_deref().map(|p| {
+    let resolved_ptxas = h.ptxas_bin.as_deref().map(|p| {
         resolve_program_in_cwd_and_path(&ready.job.cwd, p, ready.job.env.path.as_deref())
     });
 
-    if inv.syntax_only {
+    if h.syntax_only {
         return match validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend) {
             Ok(()) => TuCompileResult {
                 exit_code: 0,
@@ -1050,19 +1101,20 @@ fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
 /// so mixed-ISA or mixed-PIC/RDC invocations partition cleanly while compatible C, C++, and CUDA
 /// `-c` invocations coalesce into one shared compilation wave.
 pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, ContentDigest128) {
+    let h = &inv.parsed.hosted;
     let target_str = inv.parsed.target.canonical_name().to_string();
     let default_pic = !inv.parsed.compile_only
         && !inv.parsed.preprocess_only
-        && !inv.syntax_only
-        && (inv.shared || inv.pie_override == Some(true));
-    let effective_pic = inv.pic_override.unwrap_or(default_pic);
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    let effective_pic = h.pic_override.unwrap_or(default_pic);
     let gencodes = effective_gencode_specs(&inv.parsed);
 
     let mut abi_flags = Vec::with_capacity(inv.parsed.codegen_abi_flags.len() + 6);
     abi_flags.push(format!("pic={effective_pic}"));
     abi_flags.push(format!("freestanding={}", inv.parsed.freestanding));
     abi_flags.push(format!("rdc={}", inv.parsed.gpu_rdc));
-    if let Some(cu) = inv.char_unsigned_override {
+    if let Some(cu) = h.char_unsigned_override {
         abi_flags.push(format!("uchar={cu}"));
     }
     for g in &gencodes {
@@ -1091,12 +1143,13 @@ pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, Cont
 
 fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
     let parsed = &inv.parsed;
+    let h = &parsed.hosted;
     if !parsed.compile_only
         || parsed.preprocess_only
         || parsed.depfile.preprocess_only
         || parsed.assemble_only
-        || inv.syntax_only
-        || inv.use_vulkan_lex_prescan
+        || h.syntax_only
+        || h.use_vulkan_lex_prescan
         || parsed.dry_run
         || parsed.target == CliTargetArch::Nvptx64
         || matches!(
@@ -1106,13 +1159,28 @@ fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
     {
         return None;
     }
-    if parsed.output.as_deref() == Some(Path::new("-")) || inv.ordered_items.len() != 1 {
+    if parsed.output.as_deref() == Some(Path::new("-")) {
         return None;
     }
-    match &inv.ordered_items[0] {
-        OrderedDriverItem::Source { path, .. } if path != Path::new("-") => Some(path.as_path()),
-        _ => None,
+    let mut single_source: Option<&Path> = None;
+    for item in &parsed.ordered_items {
+        match item {
+            OrderedDriverItem::Source { path, .. } if path != Path::new("-") => {
+                if single_source.is_some() {
+                    return None;
+                }
+                single_source = Some(path.as_path());
+            }
+            OrderedDriverItem::Source { .. } | OrderedDriverItem::ExternalObject { .. } => {
+                return None;
+            }
+            OrderedDriverItem::Library { .. }
+            | OrderedDriverItem::LinkerScript { .. }
+            | OrderedDriverItem::StartGroup
+            | OrderedDriverItem::EndGroup => {}
+        }
     }
+    single_source
 }
 
 /// Derive the `.d` depfile output path, mapping `-MMD -o /dev/null` (without `-MF`) to `/dev/null`
@@ -1264,15 +1332,15 @@ pub fn try_route_compile_via_env_socket(
     let argv0 = raw_argv
         .first()
         .cloned()
-        .unwrap_or_else(|| inv.prog_name.clone());
+        .unwrap_or_else(|| inv.parsed.prog_name.clone());
     let mut env = DriverEnv::from_process_env();
     env.args_preexpanded = true;
     let synth_env = env.encode_to_synthetic_args();
     let mut forwarded_argv =
-        Vec::with_capacity(1 + synth_env.len() + inv.expanded_cli_args.len());
+        Vec::with_capacity(1 + synth_env.len() + inv.parsed.expanded_cli_args.len());
     forwarded_argv.push(argv0);
     forwarded_argv.extend(synth_env);
-    forwarded_argv.extend(inv.expanded_cli_args.iter().cloned());
+    forwarded_argv.extend(inv.parsed.expanded_cli_args.iter().cloned());
 
     let req = CompileRequest {
         cwd: cwd.to_string_lossy().into_owned(),
@@ -1294,7 +1362,7 @@ pub fn try_route_compile_via_env_socket(
         } else {
             1
         };
-        let clean_msg = strip_prog_error_envelope(&inv.prog_name, &resp.diagnostics);
+        let clean_msg = strip_prog_error_envelope(&inv.parsed.prog_name, &resp.diagnostics);
         return Some(Err((code, clean_msg)));
     }
 
@@ -1331,4 +1399,162 @@ pub fn try_route_compile_via_env_socket(
         link_stats: None,
         total_wall_us: t0.elapsed().as_micros() as u64,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    struct PanicInjectorReset;
+    impl Drop for PanicInjectorReset {
+        fn drop(&mut self) {
+            *TEST_PANIC_INJECTOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    #[test]
+    fn rayon_panic_in_single_client_never_aborts_sibling_wave_clients_or_daemon() {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "gpucc-daemon-panic-iso-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create test dir");
+
+        for idx in 1..=4 {
+            fs::write(
+                dir.join(format!("client_{idx}.c")),
+                format!("int fn_{idx}(void) {{ return {}; }}\n", idx * 11),
+            )
+            .expect("write client TU");
+        }
+
+        let sock = dir.join("panic_iso.sock");
+        let daemon = start_resident_daemon(&DaemonCliOptions {
+            socket_path: Some(sock.clone()),
+            window_ms: Some(30),
+            max_batch: Some(16),
+        })
+        .expect("start resident daemon");
+
+        // Test BOTH Stage 1 (preprocess) and Stage 3 (codegen) per-client `rayon` panics on client #3!
+        for stage in [1u8, 3u8] {
+            let _reset = PanicInjectorReset;
+            *TEST_PANIC_INJECTOR.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((stage, "client_3.c".to_string()));
+
+            let barrier = Arc::new(Barrier::new(4));
+            let mut responses = Vec::new();
+            std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                for idx in 1..=4 {
+                    let bar = Arc::clone(&barrier);
+                    let sock_p = sock.clone();
+                    let cwd_s = dir.to_string_lossy().into_owned();
+                    handles.push(s.spawn(move || {
+                        let src = format!("client_{idx}.c");
+                        let out = format!("client_{idx}.o");
+                        let mut env = DriverEnv::default();
+                        env.nix_cc_wrapper_active = true;
+                        env.args_preexpanded = true;
+                        let mut argv = vec!["gcc".to_string()];
+                        argv.extend(env.encode_to_synthetic_args());
+                        argv.extend([
+                            "--freestanding".to_string(),
+                            "-c".to_string(),
+                            src.clone(),
+                            "-o".to_string(),
+                            out.clone(),
+                        ]);
+                        let inv = parse_driver_argv_with_env_and_cwd(
+                            &[
+                                "gcc".to_string(),
+                                "--freestanding".to_string(),
+                                "-c".to_string(),
+                                src.clone(),
+                                "-o".to_string(),
+                                out.clone(),
+                            ],
+                            &env,
+                            Some(Path::new(&cwd_s)),
+                        )
+                        .unwrap()
+                        .unwrap();
+                        let (target_arch, digest) = compute_invocation_wave_digest(&inv);
+                        let req = CompileRequest {
+                            cwd: cwd_s,
+                            source_path: src,
+                            output_path: out,
+                            target_arch,
+                            codegen_abi_flags_digest: digest,
+                            tu_closure_digest: ContentDigest128::ZERO,
+                            argv,
+                        };
+                        bar.wait();
+                        (idx, CoalescerClient::compile(&sock_p, &req).expect("RPC reply"))
+                    }));
+                }
+                for h in handles {
+                    responses.push(h.join().expect("client thread join"));
+                }
+            });
+
+            for (idx, resp) in &responses {
+                if *idx == 3 {
+                    assert_eq!(resp.exit_code, 1, "stage {stage}: client #3 must get exit_code 1");
+                    assert!(
+                        resp.diagnostics.contains("internal compiler panic"),
+                        "stage {stage}: expected panic diagnostic, got {:?}",
+                        resp.diagnostics
+                    );
+                    assert!(resp.output_bytes.is_empty());
+                } else {
+                    assert_eq!(
+                        resp.exit_code, 0,
+                        "stage {stage}: innocent sibling client #{idx} failed: {}",
+                        resp.diagnostics
+                    );
+                    assert!(
+                        resp.output_bytes.starts_with(b"\x7fELF"),
+                        "stage {stage}: sibling client #{idx} must receive valid ELF64 .o"
+                    );
+                }
+            }
+        }
+
+        // Clear panic injector and verify client #3 succeeds cleanly in a subsequent wave on the same daemon!
+        *TEST_PANIC_INJECTOR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut env = DriverEnv::default();
+        env.nix_cc_wrapper_active = true;
+        env.args_preexpanded = true;
+        let mut argv = vec!["gcc".to_string()];
+        argv.extend(env.encode_to_synthetic_args());
+        argv.extend([
+            "--freestanding".to_string(),
+            "-c".to_string(),
+            "client_3.c".to_string(),
+            "-o".to_string(),
+            "client_3.o".to_string(),
+        ]);
+        let follow_up = CoalescerClient::compile(
+            &sock,
+            &CompileRequest {
+                cwd: dir.to_string_lossy().into_owned(),
+                source_path: "client_3.c".to_string(),
+                output_path: "client_3.o".to_string(),
+                target_arch: CliTargetArch::host_default().canonical_name().to_string(),
+                codegen_abi_flags_digest: ContentDigest128::ZERO,
+                tu_closure_digest: ContentDigest128::ZERO,
+                argv,
+            },
+        )
+        .expect("post-panic wave RPC");
+        assert_eq!(follow_up.exit_code, 0, "{}", follow_up.diagnostics);
+        assert!(follow_up.output_bytes.starts_with(b"\x7fELF"));
+
+        daemon.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -21,14 +21,16 @@
 //!    sockets concurrently via `std::thread::scope` so a paused client on a multi-MiB `.o`
 //!    (`> SO_SNDBUF`) never blocks sibling clients or stalls subsequent waves!
 
-use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+use rustc_hash::FxHashMap;
 
 use crate::cli::MAX_ARGS;
 use crate::vfs_hash::{ContentDigest128, SipHasher13_128};
@@ -169,12 +171,15 @@ struct ActiveReaderGuard {
 
 impl ActiveReaderGuard {
     fn acquire(shared: &Arc<SharedState>, max_readers: usize) -> Option<Self> {
-        let mut count = shared.reader_slots.lock().expect("reader_slots poisoned");
+        let mut count = shared
+            .reader_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         while *count >= max_readers && !shared.shutdown_flag.load(Ordering::SeqCst) {
             count = shared
                 .reader_cv
                 .wait(count)
-                .expect("reader_cv wait poisoned");
+                .unwrap_or_else(|e| e.into_inner());
         }
         if shared.shutdown_flag.load(Ordering::SeqCst) {
             return None;
@@ -192,7 +197,7 @@ impl Drop for ActiveReaderGuard {
             .shared
             .reader_slots
             .lock()
-            .expect("reader_slots poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
         let now_zero = *count == 0;
         drop(count);
@@ -233,7 +238,7 @@ impl CoalescerServerHandle {
         self.shared
             .metrics
             .lock()
-            .expect("metrics lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -340,7 +345,7 @@ impl CoalescerServer {
             for h in reader_handles {
                 let _ = h.join();
             }
-            let mut q = shared_acc.queue.lock().expect("queue lock poisoned");
+            let mut q = shared_acc.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.accept_done = true;
             shared_acc.cv.notify_all();
         });
@@ -362,7 +367,7 @@ impl CoalescerServer {
 
 fn read_and_enqueue_client(mut stream: UnixStream, shared: &SharedState) {
     if let Ok(req) = read_request_frame(&mut stream) {
-        let mut q = shared.queue.lock().expect("queue lock poisoned");
+        let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
         q.window_opened_at.get_or_insert_with(Instant::now);
         q.items.push(EnqueuedRequest { req, stream });
         drop(q);
@@ -382,9 +387,9 @@ fn run_batcher_loop(
         prune_finished_handles(&mut reply_handles);
 
         let drained: Vec<EnqueuedRequest> = {
-            let mut q = shared.queue.lock().expect("queue lock poisoned");
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
             while q.items.is_empty() && !q.accept_done {
-                q = shared.cv.wait(q).expect("queue condvar poisoned");
+                q = shared.cv.wait(q).unwrap_or_else(|e| e.into_inner());
             }
             if q.items.is_empty() && q.accept_done {
                 break;
@@ -400,7 +405,10 @@ fn run_batcher_loop(
                     break;
                 }
                 let rem = deadline.saturating_duration_since(now);
-                let (next_q, _) = shared.cv.wait_timeout(q, rem).expect("condvar poisoned");
+                let (next_q, _) = shared
+                    .cv
+                    .wait_timeout(q, rem)
+                    .unwrap_or_else(|e| e.into_inner());
                 q = next_q;
             }
 
@@ -431,7 +439,7 @@ fn dispatch_partitioned_waves(
 ) {
     // Deterministically group by `(target_arch, codegen_abi_flags_digest)` in arrival order.
     let mut group_order: Vec<AbiWaveKey> = Vec::new();
-    let mut groups: HashMap<AbiWaveKey, Vec<EnqueuedRequest>> = HashMap::new();
+    let mut groups: FxHashMap<AbiWaveKey, Vec<EnqueuedRequest>> = FxHashMap::default();
 
     for item in drained {
         let key = AbiWaveKey {
@@ -455,7 +463,7 @@ fn dispatch_partitioned_waves(
         let tu_sources: Vec<String> = reqs.iter().map(|r| r.source_path.clone()).collect();
 
         {
-            let mut m = shared.metrics.lock().expect("metrics lock poisoned");
+            let mut m = shared.metrics.lock().unwrap_or_else(|e| e.into_inner());
             m.total_requests += reqs.len() as u64;
             m.total_waves += 1;
             m.waves.push(WaveRecord {
@@ -465,7 +473,27 @@ fn dispatch_partitioned_waves(
             });
         }
 
-        let results = compile_fn(&key, &reqs);
+        let results = match panic::catch_unwind(AssertUnwindSafe(|| compile_fn(&key, &reqs))) {
+            Ok(res) => res,
+            Err(payload) => {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic payload".to_string()
+                };
+                let diag = format!("internal coalescer wave panic: {msg}\n");
+                (0..reqs.len())
+                    .map(|_| TuCompileResult {
+                        exit_code: 1,
+                        diagnostics: diag.clone(),
+                        output_bytes: Vec::new(),
+                        depfile_bytes: None,
+                    })
+                    .collect()
+            }
+        };
 
         // Fan out per-client socket writes concurrently inside `std::thread::scope` (spawned on a
         // tracked wave-reply worker so 1 paused client on a multi-MiB `.o` > `SO_SNDBUF` NEVER

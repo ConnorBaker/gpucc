@@ -6,3 +6,5 @@ description = "Unified multi-target CLI, content-hashed VFS, 3ms micro-batch coa
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+blake3.workspace = true
+rustc-hash.workspace = true

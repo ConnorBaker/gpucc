@@ -83,7 +83,9 @@ impl DriverPersona {
                     .strip_suffix(tool)
                     .is_some_and(|prefix| prefix.ends_with('-'))
         };
-        if is_tool("gpucc-ng") || is_tool("gpucc") {
+        if is_tool("gpucc-ng++") || is_tool("gpucc++") {
+            Self::Gxx
+        } else if is_tool("gpucc-ng") || is_tool("gpucc") {
             Self::GpuccNg
         } else if is_tool("nvcc") {
             Self::Nvcc
@@ -100,11 +102,15 @@ impl DriverPersona {
         }
     }
 
-    /// Parse the value of `--driver-mode=`: `gcc`, `g++`, `nvcc`, `clang`, `clang++`, `gpucc-ng`.
+    /// Parse the value of `--driver-mode=`: `gcc`, `g++`, `gpucc-ng++`, `nvcc`, `clang`, `clang++`, `gpucc-ng`.
     pub fn from_driver_mode(value: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|persona| persona.canonical_name() == value)
+        match value {
+            "gpucc-ng++" | "gpucc++" | "c++" => Some(Self::Gxx),
+            "cc" => Some(Self::Gcc),
+            _ => Self::ALL
+                .into_iter()
+                .find(|persona| persona.canonical_name() == value),
+        }
     }
 
     /// Choose a persona from `argv[0]`, then let the last valid `--driver-mode=<mode>` in `args`

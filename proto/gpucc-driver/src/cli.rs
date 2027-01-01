@@ -1,43 +1,39 @@
-//! Cycle-Safe GNU `libiberty` `@response` Walker & Unified Multi-Target Clang/GCC/NVCC CLI Parser.
+//! Cycle-Safe GNU `libiberty` `@response` Walker & Unified Single-Pass Clang/GCC/NVCC/Hosted CLI Parser.
 //!
 //! Features:
-//! 1. **GNU `libiberty` `@response` Expansion**:
-//!    - Cycle-safe via a Unix `(dev, ino)` ancestor set (`std::os::unix::fs::MetadataExt`) that
-//!      detects direct, mutual, and symlink loops while permitting valid DAG reuse of shared
-//!      `@common.rsp` fragments.
+//! 1. **GNU `libiberty` `@response` & NVCC `-optf` Expansion (with Optional `cwd` Base)**:
+//!    - Cycle-safe via a Unix `(dev, ino)` ancestor set (`rustc_hash::FxHashSet`) that detects
+//!      direct, mutual, and symlink loops while permitting valid DAG reuse of shared `@common.rsp`.
 //!    - Hard-capped at [`MAX_ARGS`] (`262,144`) to defeat response-file expansion bombs.
-//!    - Matches `libiberty/argv.c` `buildargv` with hardened quote/splice semantics: backslash
-//!      escaping (`bsquote`) takes precedence even **inside single quotes** (`'foo\'bar'` ->
-//!      `foo'bar`), `\` + `\n` / `\r\n` line continuations splice cleanly without injecting
-//!      leading `'\n'`, trailing lone `\` at EOF never emits a phantom empty token, and unclosed
-//!      single/double quotes return [`CliError::UnterminatedQuote`].
-//!    - Non-existent `@file` tokens pass through literally untouched per GNU `expandargv`.
-//! 2. **Unified Multi-Target CLI Parser**:
-//!    - Supports `--target=aarch64|x86_64|nvptx64|spirv64` (plus full target triples),
-//!      `-c`, `-S`, `-E`, `-o`, 5-tier includes (`-iquote`, `-I`, `-isystem`, `-idirafter`),
-//!      `-D`, `-U`, `--freestanding`, `-fgpu-rdc` / `-rdc=true|false`,
-//!      `-gencode arch=compute_XX,code=sm_XX`, `-arch sm_XX` / `--cuda-gpu-arch`,
-//!      `--expt-extended-lambda`, `--expt-relaxed-constexpr`, quote-aware `-Xcompiler`,
-//!      GCC `.d` depfile options (`-M`..`-MP`), and `--daemon` / `--socket`.
-//! 3. **Language standards**: `-std=<val>`, `--std=<val>`, `-std <val>`, `-ansi` and `-x <lang>`
-//!    resolve to a [`LanguageStandard`] per input, which is folded into
-//!    [`ParsedCommand::abi_flags_digest`].
-//! 4. **`nvcc` persona**: [`parse_argv`] picks a [`DriverPersona`] from `argv[0]` (or
-//!    `--driver-mode=`), and the parser accepts `-optf` / `--options-file`, `-ccbin`, the
-//!    `-X<tool>` option lists, `-dc`, `-dw`, `-dlink`, `-fatbin`, `-ptx`, `-cubin` and
-//!    `--forward-unknown-to-host-compiler`.
+//!    - Resolves relative `@file` and `-optf` paths against an explicit `cwd: Option<&Path>`
+//!      (via [`join_cwd_preserving_curdir`]) so concurrent daemon workers never mutate global `cwd`.
+//! 2. **Unified Single-Pass Multi-Target Compiler + Hosted Linker CLI Parser**:
+//!    - Parses core Clang/GCC/NVCC flags, `-std=` / `-ansi` dialects, positional `-x <lang>`
+//!      overrides, stdin `"-"` rules, 5-tier include paths + `-include` + `-nostdinc*`, GCC `.d`
+//!      depfile flags (`-M`..`-MP`), PIC/PIE/char-signedness/pthreads/OpenMP/visibility, CUDA
+//!      (`-gencode`, `-arch`, `--cuda-gpu-arch`, `-rdc`, `-dc`, `-dw`, `-dlink`, `-fatbin`, `-ptx`,
+//!      `-cubin`, `--cuda-host-only`, `--cuda-device-only`, `-Xcompiler`, `-Xlinker`), and hosted
+//!      ELF64 linker streams (`-B`, `-L`, `-l`, `-Wl,*`, `--as-needed`, `--push-state`/`--pop-state`,
+//!      `--whole-archive`, `-shared`, `-pie`, `-no-pie`, `-static`, `-rdynamic`, `--version-script`,
+//!      `$NIX_CFLAGS_COMPILE*`, `$NIX_LDFLAGS*`) in **one authoritative pass**.
 
-use std::collections::HashSet;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use rustc_hash::FxHashSet;
+
 use crate::depfile::{DepTarget, DepfileOptions};
+use crate::hosted::{
+    DriverEnv, DriverParseOutcome, HostedOptions, LinkerStreamState, OrderedDriverItem,
+    SourceInputKind, classify_input_path, ingest_linker_tokens, join_cwd_preserving_curdir,
+    parse_daemon_subcommand, parse_shell_words_str, try_ingest_linker_arg,
+};
 use crate::nvcc_persona::{DriverPersona, NvccPhase};
 use crate::standards::LanguageStandard;
-use crate::vfs_hash::{ContentDigest128, SipHasher13_128};
+use crate::vfs_hash::{Blake3Hasher128, ContentDigest128};
 
 /// Hard expansion budget cap (`262,144` arguments) protecting against exponential `@response` DAGs.
 pub const MAX_ARGS: usize = 262_144;
@@ -70,8 +66,7 @@ impl TargetArch {
     }
 
     pub fn parse_triple_or_arch(raw: &str) -> Option<Self> {
-        let arch_prefix = raw.split('-').next().unwrap_or(raw);
-        match arch_prefix {
+        match raw.split('-').next().unwrap_or(raw) {
             "aarch64" | "arm64" => Some(Self::AArch64),
             "x86_64" | "amd64" => Some(Self::X86_64),
             "nvptx64" | "nvptx" => Some(Self::Nvptx64),
@@ -108,107 +103,88 @@ pub struct GencodeSpec {
     pub virtual_arch: String,
     pub real_code: String,
     pub sm_number: u32,
-    pub arch_accelerated: bool, // e.g., `sm_90a`, `sm_100a`, `sm_120a`
+    pub arch_accelerated: bool,
     pub emit_cubin: bool,
     pub emit_ptx: bool,
 }
 
-/// Complete parsed compiler / daemon invocation.
+/// Complete unified parsed compiler / linker / daemon invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCommand {
+    pub prog_name: String,
     pub target: TargetArch,
     pub compile_only: bool,
     pub assemble_only: bool,
     pub preprocess_only: bool,
     pub output: Option<PathBuf>,
     pub inputs: Vec<PathBuf>,
+    pub ordered_items: Vec<OrderedDriverItem>,
     pub include_dirs: Vec<IncludeDir>,
     pub macros: Vec<MacroDirective>,
     pub freestanding: bool,
     pub gpu_rdc: bool,
+    pub cuda_host_only: bool,
+    pub cuda_device_only: bool,
     pub gencode_specs: Vec<GencodeSpec>,
     pub expt_extended_lambda: bool,
     pub expt_relaxed_constexpr: bool,
     pub host_compiler_args: Vec<String>,
     pub depfile: DepfileOptions,
     pub daemon_mode: bool,
+    pub daemon_stop: bool,
     pub socket_path: Option<PathBuf>,
     pub daemon_window_ms: Option<u64>,
     pub daemon_max_batch: Option<usize>,
-    /// Canonical list of ISA / ABI / macro / codegen flags used to isolate ABI-incompatible waves
-    /// in the micro-batch coalescer.
     pub codegen_abi_flags: Vec<String>,
-    /// Driver this command line is written for: taken from `argv[0]` by [`parse_argv`], passed to
-    /// [`parse_cli_as`], or set by `--driver-mode=`.
     pub persona: DriverPersona,
-    /// The last `-std=` on the command line, or `None` when there is none or a later `-ansi`
-    /// replaced it. Use [`ParsedCommand::effective_language_standard`] for the dialect of an
-    /// input.
     pub language_standard: Option<LanguageStandard>,
-    /// `-ansi` is in effect: `c90` for C inputs and `c++98` for C++ inputs.
     pub ansi: bool,
-    /// The last `-x <language>`, or `None` when there is none or it was `-x none`. It applies to
-    /// every input, wherever it appears on the command line.
     pub explicit_language: Option<String>,
-    /// `-dlink`, `-fatbin`, `-ptx` or `-cubin`.
     pub nvcc_phase: NvccPhase,
-    /// `-ccbin` / `--compiler-bindir`: the host compiler, or the directory holding it.
     pub host_compiler_bindir: Option<PathBuf>,
-    /// `-Xlinker` / `--linker-options`.
     pub host_linker_args: Vec<String>,
-    /// `-Xptxas` / `--ptxas-options`.
     pub ptxas_args: Vec<String>,
-    /// `-Xfatbin` / `--fatbin-options`.
     pub fatbin_args: Vec<String>,
-    /// `-Xcudafe`.
     pub cudafe_args: Vec<String>,
-    /// `-Xcicc`.
     pub cicc_args: Vec<String>,
-    /// `-Xnvlink` / `--nvlink-options`.
     pub nvlink_args: Vec<String>,
-    /// `--forward-unknown-to-host-compiler` or `--forward-unknown-opts`: every unrecognised
-    /// `-flag` is appended to [`host_compiler_args`](Self::host_compiler_args).
     pub forward_unknown_to_host_compiler: bool,
-    /// `--forward-unknown-to-host-linker` or `--forward-unknown-opts`: every unrecognised
-    /// `-flag` is appended to [`host_linker_args`](Self::host_linker_args).
     pub forward_unknown_to_host_linker: bool,
-    /// `-optf` / `--options-file` values that reached [`parse_cli`] without being expanded.
-    /// [`expand_response_args`] expands them in place, so this is empty after
-    /// [`parse_cli_with_response_files`] or [`parse_argv`].
     pub options_files: Vec<PathBuf>,
-    /// `--version`, or `-V` under the `nvcc` persona.
     pub print_version: bool,
-    /// `-v` / `--verbose`.
     pub verbose: bool,
-    /// `--dryrun`: list the commands without running them.
     pub dry_run: bool,
-    /// `--keep` / `--save-temps`: keep intermediate files.
     pub keep_intermediates: bool,
-    /// `--keep-dir <dir>`: where intermediate files go.
     pub keep_dir: Option<PathBuf>,
-    /// `--threads <n>` / `-t <n>`: parallel compilation steps, where 0 means one per core.
     pub threads: Option<u32>,
+    pub hosted: HostedOptions,
+    pub expanded_cli_args: Vec<String>,
 }
 
 impl Default for ParsedCommand {
     fn default() -> Self {
         Self {
+            prog_name: DriverPersona::GpuccNg.canonical_name().to_string(),
             target: TargetArch::host_default(),
             compile_only: false,
             assemble_only: false,
             preprocess_only: false,
             output: None,
             inputs: Vec::new(),
+            ordered_items: Vec::new(),
             include_dirs: Vec::new(),
             macros: Vec::new(),
             freestanding: false,
             gpu_rdc: false,
+            cuda_host_only: false,
+            cuda_device_only: false,
             gencode_specs: Vec::new(),
             expt_extended_lambda: false,
             expt_relaxed_constexpr: false,
             host_compiler_args: Vec::new(),
             depfile: DepfileOptions::default(),
             daemon_mode: false,
+            daemon_stop: false,
             socket_path: None,
             daemon_window_ms: None,
             daemon_max_batch: None,
@@ -234,19 +210,20 @@ impl Default for ParsedCommand {
             keep_intermediates: false,
             keep_dir: None,
             threads: None,
+            hosted: HostedOptions::default(),
+            expanded_cli_args: Vec::new(),
         }
     }
 }
 
 impl ParsedCommand {
-    /// The dialect `input` is compiled as, or `None` when it is not a C, C++ or CUDA source.
-    ///
-    /// The language comes from `-x <language>` when given, otherwise from the file extension as
-    /// the [`persona`](Self::persona) reads it (`g++` compiles `.c` as C++). `-ansi` or `-std=`
-    /// then picks the dialect. A `-std=` for the other language is ignored, as GCC does when
-    /// `-std=c++17` meets a C file, and the input keeps its default.
-    pub fn effective_language_standard(&self, input: &Path) -> Option<LanguageStandard> {
-        let default = match &self.explicit_language {
+    /// Resolve the dialect of `input` given an explicit per-input `-x <language>` override.
+    pub fn effective_language_standard_with_lang(
+        &self,
+        input: &Path,
+        explicit_lang: Option<&str>,
+    ) -> Option<LanguageStandard> {
+        let default = match explicit_lang {
             Some(language) => LanguageStandard::default_for_extension(language)?,
             None => self
                 .persona
@@ -261,26 +238,156 @@ impl ParsedCommand {
         }
     }
 
+    /// The dialect `input` is compiled as, or `None` when it is not a C, C++ or CUDA source.
+    pub fn effective_language_standard(&self, input: &Path) -> Option<LanguageStandard> {
+        self.effective_language_standard_with_lang(input, self.explicit_language.as_deref())
+    }
+
+    /// Resolve the effective [`LanguageStandard`] for a classified [`SourceInputKind`].
+    pub fn resolve_input_standard(
+        &self,
+        source_path: &Path,
+        kind: SourceInputKind,
+        per_input_lang: Option<&str>,
+    ) -> Option<LanguageStandard> {
+        let effective_lang = if self.ordered_items.is_empty() {
+            per_input_lang.or(self.explicit_language.as_deref())
+        } else {
+            per_input_lang
+        };
+        if let Some(s) = self.effective_language_standard_with_lang(source_path, effective_lang) {
+            return Some(s);
+        }
+        match kind {
+            SourceInputKind::Cuda | SourceInputKind::PreprocessedCuda => {
+                Some(LanguageStandard::Cxx17)
+            }
+            SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx => {
+                Some(LanguageStandard::GnuCxx17)
+            }
+            SourceInputKind::C | SourceInputKind::PreprocessedC | SourceInputKind::AsmWithCpp => {
+                Some(LanguageStandard::Gnu23)
+            }
+            SourceInputKind::AsmRaw => None,
+        }
+    }
+
     /// The distinct dialects of all source inputs, sorted.
     pub fn effective_language_standards(&self) -> Vec<LanguageStandard> {
-        let mut standards: Vec<LanguageStandard> = self
-            .inputs
-            .iter()
-            .filter_map(|input| self.effective_language_standard(input))
-            .collect();
+        let mut standards: Vec<LanguageStandard> = if !self.ordered_items.is_empty() {
+            self.ordered_items
+                .iter()
+                .filter_map(|item| match item {
+                    OrderedDriverItem::Source {
+                        path,
+                        explicit_lang,
+                        ..
+                    } => {
+                        self.effective_language_standard_with_lang(path, explicit_lang.as_deref())
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            self.inputs
+                .iter()
+                .filter_map(|input| self.effective_language_standard(input))
+                .collect()
+        };
         standards.sort_unstable();
         standards.dedup();
         standards
     }
 
-    /// Deterministic 128-bit digest of target + ABI/ISA/macro/CUDA codegen flags for wave partitioning.
-    ///
-    /// The language dialect is part of it twice over: the explicit `-std=` / `-ansi` / `-x`
-    /// selection, and the dialect each input resolves to. Two commands therefore share a digest
-    /// only when their translation units agree on the dialect, so a header or template cache
-    /// built for `c11` is never reused for `c23`, nor one for `c++17` for `c++20`.
+    /// Populate `ordered_items` from `inputs` for callers that constructed [`ParsedCommand`] directly.
+    pub fn ensure_ordered_items_from_inputs(&mut self) {
+        if !self.ordered_items.is_empty() || self.inputs.is_empty() {
+            return;
+        }
+        self.ordered_items = self
+            .inputs
+            .iter()
+            .map(|p| {
+                if let Some(kind) =
+                    classify_input_path(p, self.explicit_language.as_deref(), self.persona)
+                {
+                    OrderedDriverItem::Source {
+                        path: p.clone(),
+                        kind,
+                        explicit_lang: self.explicit_language.clone(),
+                    }
+                } else {
+                    OrderedDriverItem::ExternalObject {
+                        path: p.clone(),
+                        as_needed: None,
+                        whole_archive: false,
+                    }
+                }
+            })
+            .collect();
+    }
+
+    /// Apply `$NIX_CFLAGS_COMPILE*` / `$NIX_LDFLAGS*` and any unharvested `host_*_args` on legacy
+    /// manually-built [`ParsedCommand`] instances through the unified parser.
+    pub fn apply_legacy_env_and_forwarded_args(&mut self, env: &DriverEnv) {
+        let was_manual = self.ordered_items.is_empty();
+        self.ensure_ordered_items_from_inputs();
+        if was_manual {
+            let mut lstate = LinkerStreamState::new();
+            if !self.host_linker_args.is_empty() {
+                let args = self.host_linker_args.clone();
+                let _ = ingest_linker_tokens(
+                    &args,
+                    &mut self.hosted,
+                    &mut self.ordered_items,
+                    &mut lstate,
+                    true,
+                );
+            }
+            for harg in &self.host_compiler_args {
+                apply_xcompiler_host_flag(&mut self.hosted, harg);
+            }
+        }
+        if !env.nix_cc_wrapper_active && !self.freestanding {
+            let mut state = CliParserState::from_existing(std::mem::take(self));
+            state.cur_x_lang = None;
+            let before_ld = parse_shell_words_str(env.nix_ldflags_before.as_deref());
+            let mut before_ld_items = Vec::new();
+            let _ = ingest_linker_tokens(
+                &before_ld,
+                &mut state.cmd.hosted,
+                &mut before_ld_items,
+                &mut state.lstate,
+                true,
+            );
+
+            for raw in [
+                env.nix_cflags_compile_before.as_deref(),
+                env.nix_cflags_compile.as_deref(),
+            ] {
+                let toks = parse_shell_words_str(raw);
+                let _ = state.ingest_segment(&toks);
+            }
+            let is_linking = command_is_linking(&state.cmd);
+            if is_linking && !before_ld_items.is_empty() {
+                before_ld_items.append(&mut state.cmd.ordered_items);
+                state.cmd.ordered_items = before_ld_items;
+            }
+            let after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
+            let _ = ingest_linker_tokens(
+                &after_ld,
+                &mut state.cmd.hosted,
+                &mut state.cmd.ordered_items,
+                &mut state.lstate,
+                is_linking,
+            );
+            *self = state.cmd;
+        }
+    }
+
+    /// Deterministic 128-bit `blake3` digest of target + ABI/ISA/macro/CUDA codegen flags for wave partitioning.
     pub fn abi_flags_digest(&self) -> ContentDigest128 {
-        let mut h = SipHasher13_128::new();
+        let mut h = Blake3Hasher128::new();
         h.update_len_prefixed(b"gpucc.cli.abi_flags.v3");
         h.update_len_prefixed(self.target.canonical_name().as_bytes());
         h.update(&[
@@ -319,7 +426,6 @@ impl ParsedCommand {
             h.update_len_prefixed(flag.as_bytes());
         }
 
-        // Language dialect: the explicit selection, then what each input resolves to.
         h.update(&[
             self.language_standard.map_or(0, LanguageStandard::abi_code),
             self.ansi as u8,
@@ -338,7 +444,6 @@ impl ParsedCommand {
             h.update(&[standard.abi_code()]);
         }
 
-        // Options for the device tools change the device code inside the object file.
         for tool_args in [
             &self.ptxas_args,
             &self.fatbin_args,
@@ -357,44 +462,20 @@ impl ParsedCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliError {
-    ResponseFileCycle {
-        path: PathBuf,
-        dev: u64,
-        ino: u64,
-    },
-    ResponseFileIo {
-        path: PathBuf,
-        message: String,
-    },
-    TooManyArguments {
-        limit: usize,
-    },
-    UnterminatedQuote {
-        quote: char,
-    },
-    MissingFlagValue {
-        flag: String,
-    },
-    UnsupportedTarget {
-        target: String,
-    },
-    InvalidBooleanFlag {
-        flag: String,
-        value: String,
-    },
-    InvalidGencodeSpec {
-        spec: String,
-    },
-    InvalidNumericFlag {
-        flag: String,
-        value: String,
-    },
-    UnsupportedLanguageStandard {
-        value: String,
-    },
-    UnsupportedDriverMode {
-        value: String,
-    },
+    ResponseFileCycle { path: PathBuf, dev: u64, ino: u64 },
+    ResponseFileIo { path: PathBuf, message: String },
+    TooManyArguments { limit: usize },
+    UnterminatedQuote { quote: char },
+    MissingFlagValue { flag: String },
+    UnsupportedTarget { target: String },
+    InvalidBooleanFlag { flag: String, value: String },
+    InvalidGencodeSpec { spec: String },
+    InvalidNumericFlag { flag: String, value: String },
+    UnsupportedLanguageStandard { value: String },
+    UnsupportedDriverMode { value: String },
+    StdinRequiresPreprocessOrLanguage,
+    InvalidDaemonSubcommand { message: String },
+    InvalidLinkerFlag { message: String },
 }
 
 impl fmt::Display for CliError {
@@ -405,13 +486,11 @@ impl fmt::Display for CliError {
                 "cycle detected in @response file '{}' (dev={dev}, ino={ino})",
                 path.display()
             ),
-            Self::ResponseFileIo { path, message } => {
-                write!(
-                    f,
-                    "failed reading @response file '{}': {message}",
-                    path.display()
-                )
-            }
+            Self::ResponseFileIo { path, message } => write!(
+                f,
+                "failed reading @response file '{}': {message}",
+                path.display()
+            ),
             Self::TooManyArguments { limit } => {
                 write!(f, "expanded argument count exceeded MAX_ARGS ({limit})")
             }
@@ -435,6 +514,11 @@ impl fmt::Display for CliError {
             Self::UnsupportedDriverMode { value } => {
                 write!(f, "unsupported '--driver-mode={value}'")
             }
+            Self::StdinRequiresPreprocessOrLanguage => {
+                write!(f, "-E or -x required when input is from standard input")
+            }
+            Self::InvalidDaemonSubcommand { message }
+            | Self::InvalidLinkerFlag { message } => f.write_str(message),
         }
     }
 }
@@ -445,139 +529,151 @@ impl std::error::Error for CliError {}
 // Cycle-Safe & Budget-Capped GNU `libiberty` `@response` Expander
 // ============================================================
 
-/// Expand recursive `@response` arguments according to GNU `libiberty` (`expandargv` + `buildargv`),
-/// enforcing `(dev, ino)` ancestor cycle detection and [`MAX_ARGS`] (`262,144`) total budget.
-///
-/// NVCC options files are expanded the same way: `-optf <file>,...`, `--options-file <file>,...`
-/// and their `=<file>` forms are replaced by the options the files contain. The files are split
-/// into options like `@response` files, may use `@response` and `-optf` themselves, and share the
-/// cycle detection and the budget. Unlike a missing `@file`, which stays a literal argument, a
-/// missing options file is an error, as it is for `nvcc`.
 pub fn expand_response_args(raw_args: &[String]) -> Result<Vec<String>, CliError> {
+    expand_response_args_in_cwd(raw_args, None)
+}
+
+pub fn expand_response_args_in_cwd(
+    raw_args: &[String],
+    cwd: Option<&Path>,
+) -> Result<Vec<String>, CliError> {
     if raw_args.len() > MAX_ARGS {
         return Err(CliError::TooManyArguments { limit: MAX_ARGS });
     }
     let mut out = Vec::with_capacity(raw_args.len());
-    let mut ancestors: HashSet<(u64, u64)> = HashSet::new();
-    expand_arg_stream(raw_args, &mut ancestors, &mut out)?;
+    let mut ancestors: FxHashSet<(u64, u64)> = FxHashSet::default();
+    expand_arg_stream(raw_args, cwd, &mut ancestors, &mut out)?;
     Ok(out)
 }
 
-/// Expand a run of arguments, replacing `-optf` / `--options-file` (with its value) and `@file`.
+fn resolve_rsp_path(raw: &Path, cwd: Option<&Path>) -> PathBuf {
+    match cwd {
+        Some(base) => join_cwd_preserving_curdir(base, raw),
+        None => raw.to_path_buf(),
+    }
+}
+
 fn expand_arg_stream(
     args: &[String],
-    ancestors: &mut HashSet<(u64, u64)>,
+    cwd: Option<&Path>,
+    ancestors: &mut FxHashSet<(u64, u64)>,
     out: &mut Vec<String>,
 ) -> Result<(), CliError> {
     let mut i = 0usize;
+    let mut after_double_dash = false;
     while i < args.len() {
         let arg = args[i].as_str();
-        let (options_files, consumed) = match match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
-            Some(Some(inline)) => (Some(inline), 1),
-            // A trailing `-optf` with no value stays as it is; `parse_cli` reports it.
-            Some(None) => match args.get(i + 1) {
-                Some(next) => (Some(next.as_str()), 2),
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            if out.len() >= MAX_ARGS {
+                return Err(CliError::TooManyArguments { limit: MAX_ARGS });
+            }
+            out.push(arg.to_string());
+            i += 1;
+            continue;
+        }
+        let (options_files, consumed) = if after_double_dash {
+            (None, 1)
+        } else {
+            match match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
+                Some(Some(inline)) => (Some(inline), 1),
+                Some(None) => match args.get(i + 1) {
+                    Some(next) => (Some(next.as_str()), 2),
+                    None => (None, 1),
+                },
                 None => (None, 1),
-            },
-            None => (None, 1),
+            }
         };
         match options_files {
             Some(list) => {
                 for file in list.split(',').filter(|file| !file.is_empty()) {
-                    expand_options_file(Path::new(file), ancestors, out)?;
+                    let raw_path = Path::new(file);
+                    let fs_path = resolve_rsp_path(raw_path, cwd);
+                    let meta = fs::metadata(&fs_path).map_err(|e| CliError::ResponseFileIo {
+                        path: raw_path.to_path_buf(),
+                        message: e.to_string(),
+                    })?;
+                    if !meta.is_file() {
+                        return Err(CliError::ResponseFileIo {
+                            path: raw_path.to_path_buf(),
+                            message: "options file is not a regular file".to_string(),
+                        });
+                    }
+                    expand_file_once(
+                        &fs_path,
+                        raw_path,
+                        (meta.dev(), meta.ino()),
+                        cwd,
+                        ancestors,
+                        out,
+                    )?;
                 }
             }
-            None => expand_one_arg(arg, ancestors, out)?,
+            None => {
+                if let Some(file_part) = arg.strip_prefix('@')
+                    && !file_part.is_empty()
+                {
+                    let raw_path = Path::new(file_part);
+                    let fs_path = resolve_rsp_path(raw_path, cwd);
+                    match fs::metadata(&fs_path) {
+                        Ok(meta) if meta.is_file() => {
+                            expand_file_once(
+                                &fs_path,
+                                raw_path,
+                                (meta.dev(), meta.ino()),
+                                cwd,
+                                ancestors,
+                                out,
+                            )?;
+                            i += consumed;
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(CliError::ResponseFileIo {
+                                path: raw_path.to_path_buf(),
+                                message: e.to_string(),
+                            });
+                        }
+                    }
+                }
+                if out.len() >= MAX_ARGS {
+                    return Err(CliError::TooManyArguments { limit: MAX_ARGS });
+                }
+                out.push(arg.to_string());
+            }
         }
         i += consumed;
     }
     Ok(())
 }
 
-fn expand_options_file(
-    path: &Path,
-    ancestors: &mut HashSet<(u64, u64)>,
-    out: &mut Vec<String>,
-) -> Result<(), CliError> {
-    let meta = fs::metadata(path).map_err(|e| CliError::ResponseFileIo {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    if !meta.is_file() {
-        return Err(CliError::ResponseFileIo {
-            path: path.to_path_buf(),
-            message: "options file is not a regular file".to_string(),
-        });
-    }
-    expand_file_once(path, (meta.dev(), meta.ino()), ancestors, out)
-}
-
-/// Expand one file, failing if it is already being expanded further up the include chain.
 fn expand_file_once(
-    path: &Path,
+    fs_path: &Path,
+    display_path: &Path,
     key: (u64, u64),
-    ancestors: &mut HashSet<(u64, u64)>,
+    cwd: Option<&Path>,
+    ancestors: &mut FxHashSet<(u64, u64)>,
     out: &mut Vec<String>,
 ) -> Result<(), CliError> {
     if !ancestors.insert(key) {
         return Err(CliError::ResponseFileCycle {
-            path: path.to_path_buf(),
+            path: display_path.to_path_buf(),
             dev: key.0,
             ino: key.1,
         });
     }
-    let result = expand_response_file(path, ancestors, out);
+    let result = (|| {
+        let content = fs::read_to_string(fs_path).map_err(|e| CliError::ResponseFileIo {
+            path: display_path.to_path_buf(),
+            message: e.to_string(),
+        })?;
+        let tokens = tokenize_libiberty_buildargv(&content, MAX_ARGS.saturating_sub(out.len()))?;
+        expand_arg_stream(&tokens, cwd, ancestors, out)
+    })();
     ancestors.remove(&key);
     result
-}
-
-fn expand_one_arg(
-    arg: &str,
-    ancestors: &mut HashSet<(u64, u64)>,
-    out: &mut Vec<String>,
-) -> Result<(), CliError> {
-    if let Some(file_part) = arg.strip_prefix('@') {
-        if !file_part.is_empty() {
-            let rsp_path = Path::new(file_part);
-            match fs::metadata(rsp_path) {
-                Ok(meta) if meta.is_file() => {
-                    return expand_file_once(rsp_path, (meta.dev(), meta.ino()), ancestors, out);
-                }
-                Ok(_) => {
-                    // Directory or special non-regular node: GNU `expandargv` leaves literal `@...`.
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    // Non-existent file: GNU `expandargv` leaves literal `@...` untouched.
-                }
-                Err(e) => {
-                    return Err(CliError::ResponseFileIo {
-                        path: rsp_path.to_path_buf(),
-                        message: e.to_string(),
-                    });
-                }
-            }
-        }
-    }
-
-    if out.len() >= MAX_ARGS {
-        return Err(CliError::TooManyArguments { limit: MAX_ARGS });
-    }
-    out.push(arg.to_string());
-    Ok(())
-}
-
-fn expand_response_file(
-    rsp_path: &Path,
-    ancestors: &mut HashSet<(u64, u64)>,
-    out: &mut Vec<String>,
-) -> Result<(), CliError> {
-    let content = fs::read_to_string(rsp_path).map_err(|e| CliError::ResponseFileIo {
-        path: rsp_path.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    let remaining_budget = MAX_ARGS.saturating_sub(out.len());
-    let tokens = tokenize_libiberty_buildargv(&content, remaining_budget)?;
-    expand_arg_stream(&tokens, ancestors, out)
 }
 
 #[inline]
@@ -585,7 +681,6 @@ fn is_libiberty_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
-/// Consume `\n` or `\r\n` immediately following a `\` line-continuation character.
 fn try_consume_line_continuation(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> bool {
     match chars.peek().copied() {
         Some('\n') => {
@@ -593,12 +688,8 @@ fn try_consume_line_continuation(chars: &mut std::iter::Peekable<std::str::Chars
             true
         }
         Some('\r') => {
-            let mut lookahead = chars.clone();
-            lookahead.next();
-            if lookahead.peek() == Some(&'\n') {
-                chars.next();
-                chars.next();
-            } else {
+            chars.next();
+            if chars.peek() == Some(&'\n') {
                 chars.next();
             }
             true
@@ -607,12 +698,7 @@ fn try_consume_line_continuation(chars: &mut std::iter::Peekable<std::str::Chars
     }
 }
 
-/// Tokenize response file text matching GNU `libiberty/argv.c` `buildargv()`:
-/// - `bsquote` (`\\`) is evaluated BEFORE `squote` (`'`) and `dquote` (`"`), so `\'` inside single
-///   quotes yields a literal `'` without terminating the single-quoted span;
-/// - `\` + `\n` / `\r\n` line continuations splice cleanly without injecting `'\n'`;
-/// - Trailing whitespace + lone `\` at EOF does not emit a phantom `""` token;
-/// - Unclosed single or double quotes return [`CliError::UnterminatedQuote`].
+/// Tokenize response file text matching GNU `libiberty/argv.c` `buildargv()`.
 pub fn tokenize_libiberty_buildargv(
     input: &str,
     max_tokens: usize,
@@ -625,21 +711,12 @@ pub fn tokenize_libiberty_buildargv(
             chars.next();
             continue;
         }
-        // Elide top-level `\<newline>` continuations between arguments and trailing lone `\` at EOF.
         if ch == '\\' {
             let mut lookahead = chars.clone();
             lookahead.next();
             match lookahead.peek().copied() {
-                None => {
-                    chars.next();
-                    break;
-                }
-                Some('\n') => {
-                    chars.next();
-                    chars.next();
-                    continue;
-                }
-                Some('\r') => {
+                None => break,
+                Some('\n' | '\r') => {
                     chars.next();
                     try_consume_line_continuation(&mut chars);
                     continue;
@@ -648,12 +725,8 @@ pub fn tokenize_libiberty_buildargv(
             }
         }
 
-        let mut arg = String::new();
-        let mut squote = false;
-        let mut dquote = false;
-        let mut bsquote = false;
-        let mut saw_quote = false;
-        let mut pushed_any = false;
+        let (mut arg, mut squote, mut dquote, mut bsquote) = (String::new(), false, false, false);
+        let (mut saw_quote, mut pushed_any) = (false, false);
 
         while let Some(c) = chars.next() {
             if is_libiberty_space(c) && !squote && !dquote && !bsquote {
@@ -700,7 +773,6 @@ pub fn tokenize_libiberty_buildargv(
         if dquote {
             return Err(CliError::UnterminatedQuote { quote: '"' });
         }
-
         if pushed_any || saw_quote {
             if args.len() >= max_tokens {
                 return Err(CliError::TooManyArguments { limit: MAX_ARGS });
@@ -713,303 +785,199 @@ pub fn tokenize_libiberty_buildargv(
 }
 
 // ============================================================
-// Unified Multi-Target Clang / GCC / NVCC CLI Parser
+// Unified Single-Pass Multi-Target Clang / GCC / NVCC / Hosted CLI Parser
 // ============================================================
 
-/// Expand `@response` files and parse the resulting unified CLI argument list.
-pub fn parse_cli_with_response_files(raw_args: &[String]) -> Result<ParsedCommand, CliError> {
-    let expanded = expand_response_args(raw_args)?;
-    parse_cli(&expanded)
+fn clean_prog_basename(argv0: &str) -> &str {
+    let prog_base = argv0.rsplit('/').next().unwrap_or(argv0);
+    prog_base
+        .strip_prefix('.')
+        .and_then(|b| b.strip_suffix("-wrapped"))
+        .unwrap_or(prog_base)
 }
 
-/// Parse a full `argv`, including `argv[0]`: pick the [`DriverPersona`] from the program name,
-/// expand `@response` and options files, then parse. A `--driver-mode=` argument overrides the
-/// persona taken from the name.
+fn resolve_driver_modes(
+    base: DriverPersona,
+    segments: &[&[String]],
+) -> Result<DriverPersona, CliError> {
+    let mut persona = base;
+    for seg in segments {
+        for arg in seg.iter().take_while(|a| a.as_str() != "--") {
+            if let Some(value) = arg.strip_prefix("--driver-mode=") {
+                persona = DriverPersona::from_driver_mode(value).ok_or_else(|| {
+                    CliError::UnsupportedDriverMode {
+                        value: value.to_string(),
+                    }
+                })?;
+            }
+        }
+    }
+    Ok(persona)
+}
+
+/// Parse a full multi-call driver `argv` (including `argv[0]` and synthetic `--__gpucc-env-*`).
+pub fn parse_driver_command(argv: &[String]) -> Result<DriverParseOutcome, CliError> {
+    let (clean_argv, encoded_env) = DriverEnv::strip_from_synthetic_args(argv);
+    let env = encoded_env.unwrap_or_else(DriverEnv::from_process_env);
+    parse_driver_command_with_env_and_cwd(&clean_argv, &env, None)
+}
+
+/// Parse a full multi-call driver `argv` against an explicit [`DriverEnv`] and optional non-global
+/// `cwd` in one single-pass invocation.
+pub fn parse_driver_command_with_env_and_cwd(
+    argv: &[String],
+    env: &DriverEnv,
+    cwd: Option<&Path>,
+) -> Result<DriverParseOutcome, CliError> {
+    let argv0 = argv.first().map(|s| s.as_str()).unwrap_or("gpucc-ng");
+    let clean_base = clean_prog_basename(argv0);
+
+    if clean_base == "expand-response-params" {
+        let raw_tail = argv.get(1..).unwrap_or(&[]);
+        let expanded =
+            expand_response_args_in_cwd(raw_tail, cwd).unwrap_or_else(|_| raw_tail.to_vec());
+        return Ok(DriverParseOutcome::ExpandResponseParams(expanded));
+    }
+
+    let raw_args = argv.get(1..).unwrap_or(&[]);
+    if raw_args.is_empty() && DriverPersona::from_argv0(argv0) == DriverPersona::GpuccNg {
+        return Ok(DriverParseOutcome::PrintHelp);
+    }
+
+    let expanded_cli = if env.args_preexpanded {
+        raw_args.to_vec()
+    } else {
+        expand_response_args_in_cwd(raw_args, cwd)?
+    };
+
+    let head = || expanded_cli.iter().take_while(|a| a.as_str() != "--");
+    if head().any(|a| a == "-h" || a == "--help") {
+        return Ok(DriverParseOutcome::PrintHelp);
+    }
+    if head().any(|a| a == "--vk-probe") {
+        return Ok(DriverParseOutcome::VulkanProbe);
+    }
+    if head().any(|a| a == "--daemon" || a == "--daemon-stop") {
+        return parse_daemon_subcommand(&expanded_cli);
+    }
+
+    let base_persona = env
+        .driver_persona
+        .as_deref()
+        .and_then(DriverPersona::from_driver_mode)
+        .unwrap_or_else(|| DriverPersona::from_argv0(argv0));
+
+    let wrapper_active = env.nix_cc_wrapper_active;
+    let before_cflags = if !wrapper_active {
+        let raw = parse_shell_words_str(env.nix_cflags_compile_before.as_deref());
+        expand_response_args_in_cwd(&raw, cwd)?
+    } else {
+        Vec::new()
+    };
+    let after_cflags = if !wrapper_active {
+        let raw = parse_shell_words_str(env.nix_cflags_compile.as_deref());
+        expand_response_args_in_cwd(&raw, cwd)?
+    } else {
+        Vec::new()
+    };
+
+    let persona = resolve_driver_modes(
+        base_persona,
+        &[&before_cflags, &expanded_cli, &after_cflags],
+    )?;
+
+    let mut state = CliParserState::new(persona, clean_base.to_string());
+    state.cmd.hosted.ptxas_bin = env.ptxas.as_ref().map(PathBuf::from);
+
+    let mut before_ld_items = Vec::new();
+    if !wrapper_active {
+        let raw_before_ld = parse_shell_words_str(env.nix_ldflags_before.as_deref());
+        let before_ld = expand_response_args_in_cwd(&raw_before_ld, cwd)?;
+        ingest_linker_tokens(
+            &before_ld,
+            &mut state.cmd.hosted,
+            &mut before_ld_items,
+            &mut state.lstate,
+            true,
+        )?;
+    }
+
+    if !before_cflags.is_empty() {
+        state.ingest_segment(&before_cflags)?;
+    }
+    state.ingest_segment(&expanded_cli)?;
+    if !after_cflags.is_empty() {
+        state.ingest_segment(&after_cflags)?;
+    }
+
+    let is_linking = command_is_linking(&state.cmd);
+    if !wrapper_active {
+        if is_linking && !before_ld_items.is_empty() {
+            before_ld_items.append(&mut state.cmd.ordered_items);
+            state.cmd.ordered_items = before_ld_items;
+        }
+        let raw_after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
+        let after_ld = expand_response_args_in_cwd(&raw_after_ld, cwd)?;
+        ingest_linker_tokens(
+            &after_ld,
+            &mut state.cmd.hosted,
+            &mut state.cmd.ordered_items,
+            &mut state.lstate,
+            is_linking,
+        )?;
+    }
+
+    let mut cmd = state.finish()?;
+    cmd.expanded_cli_args = expanded_cli;
+    if cmd.nvcc_phase == NvccPhase::Ptx || cmd.cuda_device_only {
+        if cmd.cuda_device_only && cmd.nvcc_phase == NvccPhase::Default {
+            cmd.nvcc_phase = if cmd.compile_only && !cmd.assemble_only {
+                NvccPhase::Fatbin
+            } else {
+                NvccPhase::Ptx
+            };
+        }
+        cmd.target = TargetArch::Nvptx64;
+    }
+
+    Ok(DriverParseOutcome::Command(Box::new(cmd)))
+}
+
+pub fn parse_cli_with_response_files(raw_args: &[String]) -> Result<ParsedCommand, CliError> {
+    let expanded = expand_response_args(raw_args)?;
+    let mut cmd = parse_cli(&expanded)?;
+    cmd.expanded_cli_args = expanded;
+    Ok(cmd)
+}
+
 pub fn parse_argv(argv: &[String]) -> Result<ParsedCommand, CliError> {
     let Some((argv0, rest)) = argv.split_first() else {
         return Ok(ParsedCommand::default());
     };
     let expanded = expand_response_args(rest)?;
-    parse_cli_as(DriverPersona::from_argv0(argv0), &expanded)
+    let persona = resolve_driver_modes(DriverPersona::from_argv0(argv0), &[&expanded])?;
+    let mut state = CliParserState::new(persona, clean_prog_basename(argv0).to_string());
+    state.ingest_segment(&expanded)?;
+    let mut cmd = state.finish()?;
+    cmd.expanded_cli_args = expanded;
+    Ok(cmd)
 }
 
-/// Parse an already-expanded CLI argument slice (excluding `argv[0]`).
 pub fn parse_cli(args: &[String]) -> Result<ParsedCommand, CliError> {
     parse_cli_as(DriverPersona::GpuccNg, args)
 }
 
-/// Parse an already-expanded CLI argument slice (excluding `argv[0]`) for a given persona.
 pub fn parse_cli_as(persona: DriverPersona, args: &[String]) -> Result<ParsedCommand, CliError> {
-    let mut cmd = ParsedCommand {
-        persona,
-        ..ParsedCommand::default()
-    };
-    let mut explicit_dash_e = false;
-    let mut saw_capital_v = false;
-    let mut unknown_flags: Vec<String> = Vec::new();
-    let mut i = 0usize;
-
-    let next_val = |idx: &mut usize, flag: &str| -> Result<String, CliError> {
-        *idx += 1;
-        args.get(*idx)
-            .cloned()
-            .ok_or_else(|| CliError::MissingFlagValue {
-                flag: flag.to_string(),
-            })
-    };
-
-    while i < args.len() {
-        let arg = args[i].as_str();
-        match arg {
-            "--" => {
-                for rest in &args[i + 1..] {
-                    cmd.inputs.push(PathBuf::from(rest));
-                }
-                break;
-            }
-            "-c" => cmd.compile_only = true,
-            "-S" => cmd.assemble_only = true,
-            "-E" => {
-                explicit_dash_e = true;
-                cmd.preprocess_only = true;
-            }
-            "-o" => {
-                cmd.output = Some(PathBuf::from(next_val(&mut i, "-o")?));
-            }
-            "--target" | "-target" => {
-                let val = next_val(&mut i, arg)?;
-                cmd.target = TargetArch::parse_triple_or_arch(&val)
-                    .ok_or(CliError::UnsupportedTarget { target: val })?;
-            }
-            "--freestanding" | "-ffreestanding" => {
-                cmd.freestanding = true;
-                cmd.codegen_abi_flags.push("--freestanding".to_string());
-            }
-            "-fgpu-rdc" => {
-                cmd.gpu_rdc = true;
-                cmd.codegen_abi_flags.push("-fgpu-rdc".to_string());
-            }
-            "-fno-gpu-rdc" => {
-                cmd.gpu_rdc = false;
-                cmd.codegen_abi_flags.push("-fno-gpu-rdc".to_string());
-            }
-            "-rdc" | "--relocatable-device-code" => {
-                let val = next_val(&mut i, arg)?;
-                cmd.gpu_rdc = parse_bool_flag(arg, &val)?;
-                cmd.codegen_abi_flags
-                    .push(format!("-rdc={}", cmd.gpu_rdc));
-            }
-            "--expt-extended-lambda" | "-expt-extended-lambda" | "--extended-lambda" => {
-                cmd.expt_extended_lambda = true;
-                cmd.codegen_abi_flags
-                    .push("--expt-extended-lambda".to_string());
-            }
-            "--expt-relaxed-constexpr" | "-expt-relaxed-constexpr" => {
-                cmd.expt_relaxed_constexpr = true;
-                cmd.codegen_abi_flags
-                    .push("--expt-relaxed-constexpr".to_string());
-            }
-            "-gencode" | "--generate-code" => {
-                let spec_str = next_val(&mut i, arg)?;
-                let parsed = parse_gencode_clause(&spec_str)?;
-                cmd.gencode_specs.extend(parsed);
-            }
-            "-arch" | "--gpu-architecture" | "--cuda-gpu-arch" => {
-                let sm_str = next_val(&mut i, arg)?;
-                let parsed = parse_shorthand_cuda_arch(&sm_str)?;
-                cmd.gencode_specs.push(parsed);
-            }
-            "--preprocess" => {
-                explicit_dash_e = true;
-                cmd.preprocess_only = true;
-            }
-            "-V" => saw_capital_v = true,
-            "--daemon" => cmd.daemon_mode = true,
-            "--socket" => {
-                cmd.socket_path = Some(PathBuf::from(next_val(&mut i, "--socket")?));
-            }
-            // Include directories (separate arg form)
-            "-iquote" => cmd.include_dirs.push(IncludeDir {
-                tier: IncludeTier::Iquote,
-                path: PathBuf::from(next_val(&mut i, "-iquote")?),
-            }),
-            "-I" => cmd.include_dirs.push(IncludeDir {
-                tier: IncludeTier::Include,
-                path: PathBuf::from(next_val(&mut i, "-I")?),
-            }),
-            "-isystem" | "-cxx-isystem" => cmd.include_dirs.push(IncludeDir {
-                tier: IncludeTier::Isystem,
-                path: PathBuf::from(next_val(&mut i, arg)?),
-            }),
-            "-idirafter" => cmd.include_dirs.push(IncludeDir {
-                tier: IncludeTier::Idirafter,
-                path: PathBuf::from(next_val(&mut i, "-idirafter")?),
-            }),
-            // Preprocessor macros (separate arg form)
-            "-D" => {
-                let spec = next_val(&mut i, "-D")?;
-                push_define_directive(&mut cmd, &spec);
-            }
-            "-U" => {
-                let name = next_val(&mut i, "-U")?;
-                push_undef_directive(&mut cmd, &name);
-            }
-            // GCC Makefile dependency flags
-            "-M" => {
-                cmd.depfile.enabled = true;
-                cmd.depfile.preprocess_only = true;
-                cmd.depfile.exclude_system = false;
-                cmd.preprocess_only = true;
-            }
-            "-MM" => {
-                cmd.depfile.enabled = true;
-                cmd.depfile.preprocess_only = true;
-                cmd.depfile.exclude_system = true;
-                cmd.preprocess_only = true;
-            }
-            "-MD" => {
-                cmd.depfile.enabled = true;
-                cmd.depfile.preprocess_only = false;
-                cmd.depfile.exclude_system = false;
-                cmd.preprocess_only = explicit_dash_e;
-            }
-            "-MMD" => {
-                cmd.depfile.enabled = true;
-                cmd.depfile.preprocess_only = false;
-                cmd.depfile.exclude_system = true;
-                cmd.preprocess_only = explicit_dash_e;
-            }
-            "-MP" => cmd.depfile.phony_targets = true,
-            "-MF" => {
-                cmd.depfile.output_file = Some(PathBuf::from(next_val(&mut i, "-MF")?));
-            }
-            "-MT" => {
-                cmd.depfile
-                    .targets
-                    .push(DepTarget::LiteralMt(next_val(&mut i, "-MT")?));
-            }
-            "-MQ" => {
-                cmd.depfile
-                    .targets
-                    .push(DepTarget::QuotedMq(next_val(&mut i, "-MQ")?));
-            }
-            _ => {
-                if parse_standard_or_nvcc_flag(&mut cmd, args, &mut i)? {
-                    // Consumed, along with its value if it takes one.
-                } else if let Some(val) = arg.strip_prefix("--target=") {
-                    cmd.target = TargetArch::parse_triple_or_arch(val).ok_or_else(|| {
-                        CliError::UnsupportedTarget {
-                            target: val.to_string(),
-                        }
-                    })?;
-                } else if let Some(val) = arg
-                    .strip_prefix("-rdc=")
-                    .or_else(|| arg.strip_prefix("--relocatable-device-code="))
-                {
-                    cmd.gpu_rdc = parse_bool_flag("-rdc", val)?;
-                    cmd.codegen_abi_flags
-                        .push(format!("-rdc={}", cmd.gpu_rdc));
-                } else if let Some(spec_str) = arg
-                    .strip_prefix("-gencode=")
-                    .or_else(|| arg.strip_prefix("--generate-code="))
-                {
-                    let parsed = parse_gencode_clause(spec_str)?;
-                    cmd.gencode_specs.extend(parsed);
-                } else if let Some(sm_str) = arg
-                    .strip_prefix("--cuda-gpu-arch=")
-                    .or_else(|| arg.strip_prefix("--gpu-architecture="))
-                    .or_else(|| arg.strip_prefix("-arch="))
-                {
-                    let parsed = parse_shorthand_cuda_arch(sm_str)?;
-                    cmd.gencode_specs.push(parsed);
-                } else if let Some(sock) = arg.strip_prefix("--socket=") {
-                    cmd.socket_path = Some(PathBuf::from(sock));
-                } else if let Some(ms_str) = arg.strip_prefix("--window-ms=") {
-                    let ms = ms_str
-                        .parse::<u64>()
-                        .map_err(|_| CliError::InvalidNumericFlag {
-                            flag: "--window-ms".to_string(),
-                            value: ms_str.to_string(),
-                        })?;
-                    cmd.daemon_window_ms = Some(ms);
-                } else if let Some(mb_str) = arg.strip_prefix("--max-batch=") {
-                    let mb =
-                        mb_str
-                            .parse::<usize>()
-                            .map_err(|_| CliError::InvalidNumericFlag {
-                                flag: "--max-batch".to_string(),
-                                value: mb_str.to_string(),
-                            })?;
-                    cmd.daemon_max_batch = Some(mb);
-                } else if let Some(rest) = arg.strip_prefix("-iquote") {
-                    cmd.include_dirs.push(IncludeDir {
-                        tier: IncludeTier::Iquote,
-                        path: PathBuf::from(rest),
-                    });
-                } else if let Some(rest) = arg.strip_prefix("-isystem") {
-                    cmd.include_dirs.push(IncludeDir {
-                        tier: IncludeTier::Isystem,
-                        path: PathBuf::from(rest),
-                    });
-                } else if let Some(rest) = arg.strip_prefix("-idirafter") {
-                    cmd.include_dirs.push(IncludeDir {
-                        tier: IncludeTier::Idirafter,
-                        path: PathBuf::from(rest),
-                    });
-                } else if let Some(rest) = arg.strip_prefix("-I") {
-                    cmd.include_dirs.push(IncludeDir {
-                        tier: IncludeTier::Include,
-                        path: PathBuf::from(rest),
-                    });
-                } else if let Some(rest) = arg.strip_prefix("-D") {
-                    push_define_directive(&mut cmd, rest);
-                } else if let Some(rest) = arg.strip_prefix("-U") {
-                    push_undef_directive(&mut cmd, rest);
-                } else if let Some(rest) = arg.strip_prefix("-MF") {
-                    cmd.depfile.output_file = Some(PathBuf::from(rest));
-                } else if let Some(rest) = arg.strip_prefix("-MT") {
-                    cmd.depfile.targets.push(DepTarget::LiteralMt(rest.to_string()));
-                } else if let Some(rest) = arg.strip_prefix("-MQ") {
-                    cmd.depfile.targets.push(DepTarget::QuotedMq(rest.to_string()));
-                } else if let Some(rest) = arg.strip_prefix("-o") {
-                    cmd.output = Some(PathBuf::from(rest));
-                } else if arg.starts_with('-') && arg.len() > 1 {
-                    record_if_abi_flag(&mut cmd.codegen_abi_flags, arg);
-                    unknown_flags.push(arg.to_string());
-                } else {
-                    cmd.inputs.push(PathBuf::from(arg));
-                }
-            }
-        }
-        i += 1;
-    }
-
-    // `-V` prints the version for `nvcc` only, whichever side of `--driver-mode=` it was on.
-    if saw_capital_v {
-        if cmd.persona.is_nvcc() {
-            cmd.print_version = true;
-        } else {
-            unknown_flags.push("-V".to_string());
-        }
-    }
-    // NVCC forwards every option it does not know, wherever the forwarding flag appears.
-    if cmd.forward_unknown_to_host_compiler {
-        cmd.host_compiler_args.extend(unknown_flags.iter().cloned());
-    }
-    if cmd.forward_unknown_to_host_linker {
-        cmd.host_linker_args.extend(unknown_flags);
-    }
-
-    Ok(cmd)
+    let resolved = resolve_driver_modes(persona, &[args])?;
+    let mut state = CliParserState::new(resolved, resolved.canonical_name().to_string());
+    state.ingest_segment(args)?;
+    state.finish()
 }
 
 /// `-optf` / `--options-file`, shared by the expander and the parser.
 const OPTIONS_FILE_FLAGS: [&str; 2] = ["-optf", "--options-file"];
 
-/// Match `arg` against flags that take a value, written either `flag value` or `flag=value`.
-/// Returns `Some(None)` for the bare flag, whose value is the next argument, and
-/// `Some(Some(value))` for the `=` form.
-fn match_valued_flag<'a>(arg: &'a str, names: &[&str]) -> Option<Option<&'a str>> {
+pub(crate) fn match_valued_flag<'a>(arg: &'a str, names: &[&str]) -> Option<Option<&'a str>> {
     names.iter().find_map(|name| {
         let rest = arg.strip_prefix(name)?;
         if rest.is_empty() {
@@ -1020,8 +988,14 @@ fn match_valued_flag<'a>(arg: &'a str, names: &[&str]) -> Option<Option<&'a str>
     })
 }
 
-/// The value of a flag matched by [`match_valued_flag`]: the inline one, or the next argument.
-fn valued_flag_value(
+fn match_attached_flag<'a>(arg: &'a str, prefixes: &[&str]) -> Option<Option<&'a str>> {
+    prefixes.iter().find_map(|pfx| {
+        let rest = arg.strip_prefix(pfx)?;
+        Some((!rest.is_empty()).then_some(rest))
+    })
+}
+
+pub(crate) fn valued_flag_value(
     args: &[String],
     i: &mut usize,
     inline: Option<&str>,
@@ -1036,11 +1010,1031 @@ fn valued_flag_value(
         .ok_or_else(|| CliError::MissingFlagValue { flag: flag.clone() })
 }
 
-/// The `-X<tool>` option lists of `nvcc` and the tool each one feeds.
+struct CliParserState {
+    cmd: ParsedCommand,
+    lstate: LinkerStreamState,
+    pending_linker_tokens: Vec<String>,
+    pending_xcompiler_tokens: Vec<String>,
+    pending_xpreprocessor_tokens: Vec<String>,
+    cur_x_lang: Option<String>,
+    explicit_dash_e: bool,
+    saw_capital_v: bool,
+    saw_untyped_stdin: bool,
+    nvcc_forwardable_flags: Vec<String>,
+}
+
+impl CliParserState {
+    fn new(persona: DriverPersona, prog_name: String) -> Self {
+        Self {
+            cmd: ParsedCommand {
+                prog_name,
+                persona,
+                ..ParsedCommand::default()
+            },
+            lstate: LinkerStreamState::new(),
+            pending_linker_tokens: Vec::new(),
+            pending_xcompiler_tokens: Vec::new(),
+            pending_xpreprocessor_tokens: Vec::new(),
+            cur_x_lang: None,
+            explicit_dash_e: false,
+            saw_capital_v: false,
+            saw_untyped_stdin: false,
+            nvcc_forwardable_flags: Vec::new(),
+        }
+    }
+
+    fn from_existing(cmd: ParsedCommand) -> Self {
+        let cur_x_lang = cmd.explicit_language.clone();
+        let explicit_dash_e = cmd.preprocess_only && !cmd.depfile.preprocess_only;
+        Self {
+            cmd,
+            lstate: LinkerStreamState::new(),
+            pending_linker_tokens: Vec::new(),
+            pending_xcompiler_tokens: Vec::new(),
+            pending_xpreprocessor_tokens: Vec::new(),
+            cur_x_lang,
+            explicit_dash_e,
+            saw_capital_v: false,
+            saw_untyped_stdin: false,
+            nvcc_forwardable_flags: Vec::new(),
+        }
+    }
+
+    fn flush_pending_linker_tokens(&mut self) -> Result<(), CliError> {
+        if !self.pending_linker_tokens.is_empty() {
+            let drained = std::mem::take(&mut self.pending_linker_tokens);
+            ingest_linker_tokens(
+                &drained,
+                &mut self.cmd.hosted,
+                &mut self.cmd.ordered_items,
+                &mut self.lstate,
+                true,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_xpreprocessor_tokens(&mut self) -> Result<(), CliError> {
+        if self.pending_xpreprocessor_tokens.is_empty() {
+            return Ok(());
+        }
+        let tokens = std::mem::take(&mut self.pending_xpreprocessor_tokens);
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            match tok {
+                "-M" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MM" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MD" => {
+                    // In GNU `cc1` (`-Wp,-MD,dep.d`), `-MD` takes the output depfile directly!
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                    if let Some(next) = tokens.get(idx + 1)
+                        && !next.starts_with('-')
+                    {
+                        idx += 1;
+                        self.cmd.depfile.output_file = Some(PathBuf::from(next));
+                    }
+                }
+                "-MMD" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                    if let Some(next) = tokens.get(idx + 1)
+                        && !next.starts_with('-')
+                    {
+                        idx += 1;
+                        self.cmd.depfile.output_file = Some(PathBuf::from(next));
+                    }
+                }
+                "-MP" => self.cmd.depfile.phony_targets = true,
+                "-nostdinc" => self.cmd.hosted.nostdinc = true,
+                "-nostdinc++" => self.cmd.hosted.nostdincxx = true,
+                "-nobuiltininc" => self.cmd.hosted.nobuiltininc = true,
+                "-nostdlibinc" => self.cmd.hosted.nostdlibinc = true,
+                _ if let Some(inl) = match_valued_flag(tok, &["-include", "--include"]) => {
+                    let inc = valued_flag_value(&tokens, &mut idx, inl)?;
+                    self.cmd.hosted.pre_includes.push(PathBuf::from(inc));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MF"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.output_file = Some(PathBuf::from(p));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MT"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::LiteralMt(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MQ"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::QuotedMq(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-iquote"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Iquote,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-isystem", "-cxx-isystem"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Isystem,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-idirafter"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Idirafter,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-I"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Include,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-D"]) => {
+                    let spec = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_define_directive(&mut self.cmd, &spec);
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-U"]) => {
+                    let name = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_undef_directive(&mut self.cmd, &name);
+                }
+                _ => {}
+            }
+            idx += 1;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_xcompiler_tokens(&mut self) -> Result<(), CliError> {
+        if self.pending_xcompiler_tokens.is_empty() {
+            return Ok(());
+        }
+        let tokens = std::mem::take(&mut self.pending_xcompiler_tokens);
+        let mut idx = 0usize;
+        let mut in_unquoted_wl = false;
+        while idx < tokens.len() {
+            let tok = tokens[idx].as_str();
+            if tok == "-Wl" {
+                in_unquoted_wl = true;
+                idx += 1;
+                continue;
+            }
+            if let Some(wl_rest) = tok.strip_prefix("-Wl,") {
+                self.pending_linker_tokens
+                    .extend(wl_rest.split(',').filter(|p| !p.is_empty()).map(String::from));
+                idx += 1;
+                continue;
+            }
+            if let Some(inl) = match_valued_flag(tok, &["-Xlinker", "--linker-options"]) {
+                let val = valued_flag_value(&tokens, &mut idx, inl)?;
+                if !val.is_empty() {
+                    self.pending_linker_tokens.push(val);
+                }
+                idx += 1;
+                continue;
+            }
+            self.flush_pending_linker_tokens()?;
+
+            if in_unquoted_wl {
+                let _ = try_ingest_linker_arg(
+                    &tokens,
+                    &mut idx,
+                    &mut self.cmd.hosted,
+                    &mut self.cmd.ordered_items,
+                    &mut self.lstate,
+                    false,
+                    true,
+                )?;
+                idx += 1;
+                continue;
+            }
+
+            match tok {
+                "-M" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MM" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = true;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = true;
+                }
+                "-MD" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = false;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                }
+                "-MMD" => {
+                    self.cmd.depfile.enabled = true;
+                    self.cmd.depfile.preprocess_only = false;
+                    self.cmd.depfile.exclude_system = true;
+                    self.cmd.preprocess_only = self.explicit_dash_e;
+                }
+                "-MP" => self.cmd.depfile.phony_targets = true,
+                "-nostdinc" => self.cmd.hosted.nostdinc = true,
+                "-nostdinc++" => self.cmd.hosted.nostdincxx = true,
+                "-nobuiltininc" => self.cmd.hosted.nobuiltininc = true,
+                "-nostdlibinc" => self.cmd.hosted.nostdlibinc = true,
+                "-nostdlib" => self.cmd.hosted.nostdlib = true,
+                "-nostartfiles" => self.cmd.hosted.nostartfiles = true,
+                "-nodefaultlibs" => self.cmd.hosted.nodefaultlibs = true,
+                "-ffreestanding" => {
+                    self.cmd.freestanding = true;
+                    self.cmd.codegen_abi_flags.push("--freestanding".to_string());
+                }
+                "-ansi" => {
+                    self.cmd.ansi = true;
+                    self.cmd.language_standard = None;
+                    self.cmd.codegen_abi_flags.push("-ansi".to_string());
+                }
+                "-rdynamic" | "--export-dynamic" | "-export-dynamic" => {
+                    self.cmd.hosted.export_dynamic = true;
+                }
+                "-shared" | "--shared" => {
+                    self.cmd.hosted.shared = true;
+                    self.cmd.hosted.static_link = false;
+                    self.lstate.allow_shared = true;
+                }
+                "-pie" | "--pie" => {
+                    self.cmd.hosted.pie_override = Some(true);
+                    self.cmd.hosted.static_link = false;
+                    self.lstate.allow_shared = true;
+                }
+                "-no-pie" | "--no-pie" => self.cmd.hosted.pie_override = Some(false),
+                "-static" | "--static" | "-static-pie" => {
+                    self.cmd.hosted.static_link = true;
+                    self.lstate.allow_shared = false;
+                }
+                _ if let Some(inl) = match_valued_flag(tok, &["-std", "--std"]) => {
+                    let value = valued_flag_value(&tokens, &mut idx, inl)?;
+                    let standard = LanguageStandard::parse(&value)
+                        .ok_or(CliError::UnsupportedLanguageStandard { value })?;
+                    self.cmd.language_standard = Some(standard);
+                    self.cmd.ansi = false;
+                    self.cmd.codegen_abi_flags.push(standard.canonical_flag());
+                }
+                _ if let Some(inl) = match_valued_flag(tok, &["-include", "--include"]) => {
+                    let inc = valued_flag_value(&tokens, &mut idx, inl)?;
+                    self.cmd.hosted.pre_includes.push(PathBuf::from(inc));
+                }
+                _ if tok.starts_with("-include")
+                    && !tok.starts_with("-include-pch")
+                    && tok.len() > "-include".len() =>
+                {
+                    self.cmd
+                        .hosted
+                        .pre_includes
+                        .push(PathBuf::from(&tok["-include".len()..]));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-iquote"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Iquote,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-isystem", "-cxx-isystem"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Isystem,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-idirafter"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Idirafter,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MF"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.output_file = Some(PathBuf::from(p));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MT"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::LiteralMt(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-MQ"]) => {
+                    let t = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.depfile.targets.push(DepTarget::QuotedMq(t));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-I"]) => {
+                    let p = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Include,
+                        path: PathBuf::from(p),
+                    });
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-B"]) => {
+                    let dir = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.hosted.b_dirs.push(PathBuf::from(dir));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-L"]) => {
+                    let dir = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.cmd.hosted.search_dirs.push(PathBuf::from(dir));
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-l"]) => {
+                    let spec = valued_flag_value(&tokens, &mut idx, att)?;
+                    self.lstate
+                        .push_library(&self.cmd.hosted, &mut self.cmd.ordered_items, spec);
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-D"]) => {
+                    let spec = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_define_directive(&mut self.cmd, &spec);
+                }
+                _ if let Some(att) = match_attached_flag(tok, &["-U"]) => {
+                    let name = valued_flag_value(&tokens, &mut idx, att)?;
+                    push_undef_directive(&mut self.cmd, &name);
+                }
+                _ => {
+                    apply_xcompiler_host_flag(&mut self.cmd.hosted, tok);
+                    record_if_abi_flag(&mut self.cmd.codegen_abi_flags, tok);
+                }
+            }
+            idx += 1;
+        }
+        self.flush_pending_linker_tokens()
+    }
+
+    fn push_positional_input(&mut self, raw: &str) -> Result<(), CliError> {
+        let p = PathBuf::from(raw);
+        self.cmd.inputs.push(p.clone());
+        if let Some(kind) = classify_input_path(&p, self.cur_x_lang.as_deref(), self.cmd.persona) {
+            self.cmd.ordered_items.push(OrderedDriverItem::Source {
+                path: p,
+                kind,
+                explicit_lang: self.cur_x_lang.clone(),
+            });
+        } else if raw == "-" {
+            if self.cur_x_lang.is_some() {
+                return Err(CliError::StdinRequiresPreprocessOrLanguage);
+            }
+            let kind = if self.cmd.persona.is_cxx_driver() {
+                SourceInputKind::Cxx
+            } else {
+                SourceInputKind::C
+            };
+            self.cmd.ordered_items.push(OrderedDriverItem::Source {
+                path: p,
+                kind,
+                explicit_lang: None,
+            });
+            self.saw_untyped_stdin = true;
+        } else {
+            self.cmd
+                .ordered_items
+                .push(OrderedDriverItem::ExternalObject {
+                    path: p,
+                    as_needed: self.lstate.cur_as_needed,
+                    whole_archive: self.lstate.whole_archive,
+                });
+        }
+        Ok(())
+    }
+
+    fn ingest_segment(&mut self, args: &[String]) -> Result<(), CliError> {
+        let mut i = 0usize;
+        while i < args.len() {
+            let arg = args[i].as_str();
+
+            if let Some(inline) = match_valued_flag(arg, &["-Xcompiler", "--compiler-options"]) {
+                self.flush_pending_xpreprocessor_tokens()?;
+                self.flush_pending_linker_tokens()?;
+                let value = valued_flag_value(args, &mut i, inline)?;
+                let toks = split_xcompiler_tokens(&value)?;
+                self.cmd.host_compiler_args.extend(toks.iter().cloned());
+                self.pending_xcompiler_tokens.extend(toks);
+                i += 1;
+                continue;
+            }
+            self.flush_pending_xcompiler_tokens()?;
+
+            if let Some(wp_rest) = arg.strip_prefix("-Wp,") {
+                self.flush_pending_linker_tokens()?;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+                self.pending_xpreprocessor_tokens
+                    .extend(wp_rest.split(',').filter(|p| !p.is_empty()).map(String::from));
+                i += 1;
+                continue;
+            }
+            if let Some(inline) = match_valued_flag(arg, &["-Xpreprocessor"]) {
+                self.flush_pending_linker_tokens()?;
+                let orig = arg.to_string();
+                let value = valued_flag_value(args, &mut i, inline)?;
+                if inline.is_some() {
+                    self.nvcc_forwardable_flags.push(orig);
+                } else {
+                    self.nvcc_forwardable_flags.push(orig);
+                    self.nvcc_forwardable_flags.push(value.clone());
+                }
+                if !value.is_empty() {
+                    self.pending_xpreprocessor_tokens.push(value);
+                }
+                i += 1;
+                continue;
+            }
+            self.flush_pending_xpreprocessor_tokens()?;
+
+            if let Some(wl_rest) = arg.strip_prefix("-Wl,") {
+                self.nvcc_forwardable_flags.push(arg.to_string());
+                self.pending_linker_tokens
+                    .extend(wl_rest.split(',').filter(|p| !p.is_empty()).map(String::from));
+                i += 1;
+                continue;
+            }
+            if let Some(inline) = match_valued_flag(arg, &["-Xlinker", "--linker-options"]) {
+                let is_gcc_clang_xlinker = arg.starts_with("-Xlinker")
+                    && matches!(
+                        self.cmd.persona,
+                        DriverPersona::Gcc
+                            | DriverPersona::Gxx
+                            | DriverPersona::Clang
+                            | DriverPersona::Clangxx
+                    );
+                let value = valued_flag_value(args, &mut i, inline)?;
+                let toks = if is_gcc_clang_xlinker
+                    || (!value.starts_with('-')
+                        && pending_linker_flag_awaits_value(self.pending_linker_tokens.last()))
+                {
+                    if value.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![value]
+                    }
+                } else {
+                    split_xcompiler_tokens(&value)?
+                };
+                self.cmd.host_linker_args.extend(toks.iter().cloned());
+                self.pending_linker_tokens.extend(toks);
+                i += 1;
+                continue;
+            }
+
+            self.flush_pending_linker_tokens()?;
+
+            if arg == "--" {
+                for rest in &args[i + 1..] {
+                    self.push_positional_input(rest)?;
+                }
+                break;
+            }
+
+            if !self.try_ingest_exact_or_valued_flag(args, &mut i)?
+                && !try_ingest_linker_arg(
+                    args,
+                    &mut i,
+                    &mut self.cmd.hosted,
+                    &mut self.cmd.ordered_items,
+                    &mut self.lstate,
+                    true,
+                    false,
+                )?
+                && !self.try_ingest_attached_or_positional(args, &mut i)?
+            {
+                let a = args[i].as_str();
+                record_if_abi_flag(&mut self.cmd.codegen_abi_flags, a);
+                self.nvcc_forwardable_flags.push(a.to_string());
+            }
+            i += 1;
+        }
+        self.flush_pending_xcompiler_tokens()?;
+        self.flush_pending_xpreprocessor_tokens()?;
+        self.flush_pending_linker_tokens()?;
+        // Never allow `-x <lang>` at the end of `$NIX_CFLAGS_COMPILE_BEFORE` or user CLI to leak
+        // across segment boundaries into subsequent segments!
+        self.cur_x_lang = None;
+        Ok(())
+    }
+
+    fn try_ingest_exact_or_valued_flag(
+        &mut self,
+        args: &[String],
+        i: &mut usize,
+    ) -> Result<bool, CliError> {
+        let arg = args[*i].as_str();
+        match arg {
+            "-c" | "--compile" => self.cmd.compile_only = true,
+            "-S" => self.cmd.assemble_only = true,
+            "-E" | "--preprocess" => {
+                self.explicit_dash_e = true;
+                self.cmd.preprocess_only = true;
+            }
+            "--freestanding" => {
+                self.cmd.freestanding = true;
+                self.cmd.codegen_abi_flags.push("--freestanding".to_string());
+            }
+            "-ffreestanding" => {
+                self.cmd.freestanding = true;
+                self.cmd.codegen_abi_flags.push("--freestanding".to_string());
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "--cuda-host-only" => {
+                self.cmd.cuda_host_only = true;
+                self.cmd.cuda_device_only = false;
+                self.cmd.codegen_abi_flags.push("--cuda-host-only".to_string());
+            }
+            "--cuda-device-only" => {
+                self.cmd.cuda_device_only = true;
+                self.cmd.cuda_host_only = false;
+                self.cmd
+                    .codegen_abi_flags
+                    .push("--cuda-device-only".to_string());
+            }
+            "--cuda-compile-host-device" => {
+                self.cmd.cuda_host_only = false;
+                self.cmd.cuda_device_only = false;
+            }
+            "--no-cuda-version-check" => {}
+            "-fgpu-rdc" => {
+                self.cmd.gpu_rdc = true;
+                self.cmd.codegen_abi_flags.push("-fgpu-rdc".to_string());
+            }
+            "-fno-gpu-rdc" => {
+                self.cmd.gpu_rdc = false;
+                self.cmd.codegen_abi_flags.push("-fno-gpu-rdc".to_string());
+            }
+            "--expt-extended-lambda" | "-expt-extended-lambda" | "--extended-lambda" => {
+                self.cmd.expt_extended_lambda = true;
+                self.cmd
+                    .codegen_abi_flags
+                    .push("--expt-extended-lambda".to_string());
+            }
+            "--expt-relaxed-constexpr" | "-expt-relaxed-constexpr" => {
+                self.cmd.expt_relaxed_constexpr = true;
+                self.cmd
+                    .codegen_abi_flags
+                    .push("--expt-relaxed-constexpr".to_string());
+            }
+            "-ansi" => {
+                self.cmd.ansi = true;
+                self.cmd.language_standard = None;
+                self.cmd.codegen_abi_flags.push("-ansi".to_string());
+            }
+            "-dc" | "--device-c" => set_device_compile(&mut self.cmd, true),
+            "-dw" | "--device-w" => set_device_compile(&mut self.cmd, false),
+            "-dlink" | "--device-link" => self.cmd.nvcc_phase = NvccPhase::DeviceLink,
+            "-fatbin" | "--fatbin" => self.cmd.nvcc_phase = NvccPhase::Fatbin,
+            "-ptx" | "--ptx" => self.cmd.nvcc_phase = NvccPhase::Ptx,
+            "-cubin" | "--cubin" => self.cmd.nvcc_phase = NvccPhase::Cubin,
+            "--forward-unknown-to-host-compiler" | "-forward-unknown-to-host-compiler" => {
+                self.cmd.forward_unknown_to_host_compiler = true;
+            }
+            "--forward-unknown-to-host-linker" | "-forward-unknown-to-host-linker" => {
+                self.cmd.forward_unknown_to_host_linker = true;
+            }
+            "--forward-unknown-opts" | "-forward-unknown-opts" => {
+                self.cmd.forward_unknown_to_host_compiler = true;
+                self.cmd.forward_unknown_to_host_linker = true;
+            }
+            "-V" => self.saw_capital_v = true,
+            "--version" => self.cmd.print_version = true,
+            "-v" | "--verbose" => self.cmd.verbose = true,
+            "--dryrun" | "-dryrun" => self.cmd.dry_run = true,
+            "--keep" | "-keep" | "--save-temps" | "-save-temps" => {
+                self.cmd.keep_intermediates = true;
+            }
+            "--daemon" => self.cmd.daemon_mode = true,
+            "--daemon-stop" => self.cmd.daemon_stop = true,
+            "--vk-accel" => self.cmd.hosted.use_vulkan_lex_prescan = true,
+            "-M" => {
+                self.cmd.depfile.enabled = true;
+                self.cmd.depfile.preprocess_only = true;
+                self.cmd.depfile.exclude_system = false;
+                self.cmd.preprocess_only = true;
+            }
+            "-MM" => {
+                self.cmd.depfile.enabled = true;
+                self.cmd.depfile.preprocess_only = true;
+                self.cmd.depfile.exclude_system = true;
+                self.cmd.preprocess_only = true;
+            }
+            "-MD" => {
+                self.cmd.depfile.enabled = true;
+                self.cmd.depfile.preprocess_only = false;
+                self.cmd.depfile.exclude_system = false;
+                self.cmd.preprocess_only = self.explicit_dash_e;
+            }
+            "-MMD" => {
+                self.cmd.depfile.enabled = true;
+                self.cmd.depfile.preprocess_only = false;
+                self.cmd.depfile.exclude_system = true;
+                self.cmd.preprocess_only = self.explicit_dash_e;
+            }
+            "-MP" => self.cmd.depfile.phony_targets = true,
+            // Host GCC/Clang query, standard-include, PIC/PIE, and linker mode flags
+            "-dumpmachine" | "--dumpmachine" => {
+                self.cmd.hosted.query_dumpmachine = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-dumpversion" | "--dumpversion" | "-dumpfullversion" | "--dumpfullversion" => {
+                self.cmd.hosted.query_dumpversion = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-print-search-dirs" | "--print-search-dirs" => {
+                self.cmd.hosted.query_print_search_dirs = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-print-multiarch" | "--print-multiarch" => {
+                self.cmd.hosted.query_print_multiarch = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-print-libgcc-file-name" | "--print-libgcc-file-name" => {
+                self.cmd.hosted.query_print_file_name = Some("libgcc.a".to_string());
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-fsyntax-only" => {
+                self.cmd.hosted.syntax_only = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nostdinc" => {
+                self.cmd.hosted.nostdinc = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nostdinc++" => {
+                self.cmd.hosted.nostdincxx = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nobuiltininc" => {
+                self.cmd.hosted.nobuiltininc = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nostdlibinc" => {
+                self.cmd.hosted.nostdlibinc = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nostdlib" => {
+                self.cmd.hosted.nostdlib = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nostartfiles" => {
+                self.cmd.hosted.nostartfiles = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-nodefaultlibs" => {
+                self.cmd.hosted.nodefaultlibs = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-pie" | "--pie" => {
+                self.cmd.hosted.pie_override = Some(true);
+                self.cmd.hosted.static_link = false;
+                self.lstate.allow_shared = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-no-pie" | "--no-pie" => {
+                self.cmd.hosted.pie_override = Some(false);
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-static" | "--static" | "-static-pie" => {
+                self.cmd.hosted.static_link = true;
+                self.lstate.allow_shared = false;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-rdynamic" | "--export-dynamic" | "-export-dynamic" => {
+                self.cmd.hosted.export_dynamic = true;
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            "-target" => {
+                let val = valued_flag_value(args, i, None)?;
+                self.cmd.target = TargetArch::parse_triple_or_arch(&val)
+                    .ok_or(CliError::UnsupportedTarget { target: val })?;
+            }
+            "--param" | "-param" | "-isysroot" | "-imacros" | "-aux-info" => {
+                let flag_s = arg.to_string();
+                let val = valued_flag_value(args, i, None)?;
+                self.nvcc_forwardable_flags.push(flag_s);
+                self.nvcc_forwardable_flags.push(val);
+            }
+            _ if apply_single_host_compiler_flag(&mut self.cmd.hosted, arg) => {
+                record_if_abi_flag(&mut self.cmd.codegen_abi_flags, arg);
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--target"]) => {
+                let val = valued_flag_value(args, i, inl)?;
+                self.cmd.target = TargetArch::parse_triple_or_arch(&val)
+                    .ok_or(CliError::UnsupportedTarget { target: val })?;
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["-rdc", "--relocatable-device-code"]) => {
+                let val = valued_flag_value(args, i, inl)?;
+                self.cmd.gpu_rdc = parse_bool_flag("-rdc", &val)?;
+                self.cmd
+                    .codegen_abi_flags
+                    .push(format!("-rdc={}", self.cmd.gpu_rdc));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["-gencode", "--generate-code"]) => {
+                let spec_str = valued_flag_value(args, i, inl)?;
+                self.cmd.gencode_specs.extend(parse_gencode_clause(&spec_str)?);
+            }
+            _ if let Some(inl) =
+                match_valued_flag(arg, &["-arch", "--gpu-architecture", "--cuda-gpu-arch"]) =>
+            {
+                let sm_str = valued_flag_value(args, i, inl)?;
+                self.cmd
+                    .gencode_specs
+                    .push(parse_shorthand_cuda_arch(&sm_str)?);
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--socket", "--daemon-sock"]) => {
+                self.cmd.socket_path = Some(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--window-ms", "--daemon-window-ms"]) => {
+                let v = valued_flag_value(args, i, inl)?;
+                self.cmd.daemon_window_ms =
+                    Some(v.parse::<u64>().map_err(|_| CliError::InvalidNumericFlag {
+                        flag: "--window-ms".to_string(),
+                        value: v,
+                    })?);
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--max-batch", "--daemon-max-batch"]) => {
+                let v = valued_flag_value(args, i, inl)?;
+                self.cmd.daemon_max_batch =
+                    Some(v.parse::<usize>().map_err(|_| CliError::InvalidNumericFlag {
+                        flag: "--max-batch".to_string(),
+                        value: v,
+                    })?);
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--ptxas"]) => {
+                self.cmd.hosted.ptxas_bin = Some(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["-include", "--include"]) => {
+                let orig_flag = arg.to_string();
+                let inc = valued_flag_value(args, i, inl)?;
+                if inl.is_some() {
+                    self.nvcc_forwardable_flags.push(orig_flag);
+                } else {
+                    self.nvcc_forwardable_flags.push(orig_flag);
+                    self.nvcc_forwardable_flags.push(inc.clone());
+                }
+                self.cmd.hosted.pre_includes.push(PathBuf::from(inc));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--library-path"]) => {
+                self.cmd
+                    .hosted
+                    .search_dirs
+                    .push(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--library"]) => {
+                let spec = valued_flag_value(args, i, inl)?;
+                self.lstate
+                    .push_library(&self.cmd.hosted, &mut self.cmd.ordered_items, spec);
+            }
+            _ if let Some(prog) = arg
+                .strip_prefix("-print-prog-name=")
+                .or_else(|| arg.strip_prefix("--print-prog-name=")) =>
+            {
+                self.cmd.hosted.query_print_prog_name = Some(prog.to_string());
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            _ if let Some(file) = arg
+                .strip_prefix("-print-file-name=")
+                .or_else(|| arg.strip_prefix("--print-file-name=")) =>
+            {
+                self.cmd.hosted.query_print_file_name = Some(file.to_string());
+                self.nvcc_forwardable_flags.push(arg.to_string());
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["-std", "--std"]) => {
+                let value = valued_flag_value(args, i, inl)?;
+                let standard = LanguageStandard::parse(&value)
+                    .ok_or(CliError::UnsupportedLanguageStandard { value })?;
+                self.cmd.language_standard = Some(standard);
+                self.cmd.ansi = false;
+                self.cmd.codegen_abi_flags.push(standard.canonical_flag());
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &OPTIONS_FILE_FLAGS) => {
+                let value = valued_flag_value(args, i, inl)?;
+                self.cmd.options_files.extend(
+                    value
+                        .split(',')
+                        .filter(|file| !file.is_empty())
+                        .map(PathBuf::from),
+                );
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["-ccbin", "--compiler-bindir"]) => {
+                self.cmd.host_compiler_bindir =
+                    Some(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some((inl, tool)) = TOOL_OPTION_FLAGS
+                .iter()
+                .find_map(|(names, tool)| Some((match_valued_flag(arg, names)?, *tool))) =>
+            {
+                let value = valued_flag_value(args, i, inl)?;
+                match tool {
+                    ToolOptions::Ptxas => {
+                        self.cmd.ptxas_args.extend(split_xcompiler_tokens(&value)?);
+                    }
+                    ToolOptions::Fatbin => {
+                        self.cmd.fatbin_args.extend(split_xcompiler_tokens(&value)?);
+                    }
+                    ToolOptions::Cudafe => {
+                        self.cmd.cudafe_args.extend(split_xcompiler_tokens(&value)?);
+                    }
+                    ToolOptions::Cicc => self.cmd.cicc_args.extend(split_xcompiler_tokens(&value)?),
+                    ToolOptions::Nvlink => {
+                        self.cmd.nvlink_args.extend(split_xcompiler_tokens(&value)?);
+                    }
+                }
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--keep-dir", "-keep-dir"]) => {
+                self.cmd.keep_dir = Some(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--threads"]) => {
+                let value = valued_flag_value(args, i, inl)?;
+                self.cmd.threads = Some(parse_thread_count("--threads", &value)?);
+            }
+            "-t" if args.get(*i + 1).is_some_and(|next| is_all_digits(next)) => {
+                *i += 1;
+                self.cmd.threads = Some(parse_thread_count("-t", &args[*i])?);
+            }
+            _ if let Some(value) = arg.strip_prefix("--driver-mode=") => {
+                self.cmd.persona = DriverPersona::from_driver_mode(value).ok_or_else(|| {
+                    CliError::UnsupportedDriverMode {
+                        value: value.to_string(),
+                    }
+                })?;
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--output-file"]) => {
+                self.cmd.output = Some(PathBuf::from(valued_flag_value(args, i, inl)?));
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--include-path"]) => {
+                for dir in split_nvcc_list(&valued_flag_value(args, i, inl)?) {
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Include,
+                        path: PathBuf::from(dir),
+                    });
+                }
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--system-include"]) => {
+                for dir in split_nvcc_list(&valued_flag_value(args, i, inl)?) {
+                    self.cmd.include_dirs.push(IncludeDir {
+                        tier: IncludeTier::Isystem,
+                        path: PathBuf::from(dir),
+                    });
+                }
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--define-macro"]) => {
+                for spec in split_nvcc_list(&valued_flag_value(args, i, inl)?) {
+                    push_define_directive(&mut self.cmd, &spec);
+                }
+            }
+            _ if let Some(inl) = match_valued_flag(arg, &["--undefine-macro"]) => {
+                for name in split_nvcc_list(&valued_flag_value(args, i, inl)?) {
+                    push_undef_directive(&mut self.cmd, &name);
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    fn try_ingest_attached_or_positional(
+        &mut self,
+        args: &[String],
+        i: &mut usize,
+    ) -> Result<bool, CliError> {
+        let arg = args[*i].as_str();
+        // Multi-char attached prefixes first, then single-char attached prefixes, then positional.
+        if arg.starts_with("-include")
+            && !arg.starts_with("-include=")
+            && !arg.starts_with("-include-pch")
+            && arg.len() > "-include".len()
+        {
+            self.nvcc_forwardable_flags.push(arg.to_string());
+            self.cmd
+                .hosted
+                .pre_includes
+                .push(PathBuf::from(&arg["-include".len()..]));
+        } else if let Some(att) = match_attached_flag(arg, &["-iquote"]) {
+            self.cmd.include_dirs.push(IncludeDir {
+                tier: IncludeTier::Iquote,
+                path: PathBuf::from(valued_flag_value(args, i, att)?),
+            });
+        } else if let Some(att) = match_attached_flag(arg, &["-isystem", "-cxx-isystem"]) {
+            self.cmd.include_dirs.push(IncludeDir {
+                tier: IncludeTier::Isystem,
+                path: PathBuf::from(valued_flag_value(args, i, att)?),
+            });
+        } else if let Some(att) = match_attached_flag(arg, &["-idirafter"]) {
+            self.cmd.include_dirs.push(IncludeDir {
+                tier: IncludeTier::Idirafter,
+                path: PathBuf::from(valued_flag_value(args, i, att)?),
+            });
+        } else if let Some(att) = match_attached_flag(arg, &["-MF"]) {
+            self.cmd.depfile.output_file = Some(PathBuf::from(valued_flag_value(args, i, att)?));
+        } else if let Some(att) = match_attached_flag(arg, &["-MT"]) {
+            self.cmd
+                .depfile
+                .targets
+                .push(DepTarget::LiteralMt(valued_flag_value(args, i, att)?));
+        } else if let Some(att) = match_attached_flag(arg, &["-MQ"]) {
+            self.cmd
+                .depfile
+                .targets
+                .push(DepTarget::QuotedMq(valued_flag_value(args, i, att)?));
+        } else if let Some(att) = match_attached_flag(arg, &["-I"]) {
+            self.cmd.include_dirs.push(IncludeDir {
+                tier: IncludeTier::Include,
+                path: PathBuf::from(valued_flag_value(args, i, att)?),
+            });
+        } else if let Some(att) = match_attached_flag(arg, &["-B"]) {
+            let orig = arg.to_string();
+            let dir = valued_flag_value(args, i, att)?;
+            if att.is_some() {
+                self.nvcc_forwardable_flags.push(orig);
+            } else {
+                self.nvcc_forwardable_flags.push(orig);
+                self.nvcc_forwardable_flags.push(dir.clone());
+            }
+            self.cmd.hosted.b_dirs.push(PathBuf::from(dir));
+        } else if let Some(att) = match_attached_flag(arg, &["-L"]) {
+            self.cmd
+                .hosted
+                .search_dirs
+                .push(PathBuf::from(valued_flag_value(args, i, att)?));
+        } else if let Some(att) = match_attached_flag(arg, &["-l"]) {
+            let spec = valued_flag_value(args, i, att)?;
+            self.lstate
+                .push_library(&self.cmd.hosted, &mut self.cmd.ordered_items, spec);
+        } else if let Some(att) = match_attached_flag(arg, &["-D"]) {
+            let spec = valued_flag_value(args, i, att)?;
+            push_define_directive(&mut self.cmd, &spec);
+        } else if let Some(att) = match_attached_flag(arg, &["-U"]) {
+            let name = valued_flag_value(args, i, att)?;
+            push_undef_directive(&mut self.cmd, &name);
+        } else if let Some(att) = match_attached_flag(arg, &["-o"]) {
+            self.cmd.output = Some(PathBuf::from(valued_flag_value(args, i, att)?));
+        } else if let Some(att) = match_attached_flag(arg, &["-x"]) {
+            let language = valued_flag_value(args, i, att)?;
+            self.cmd.codegen_abi_flags.push(format!("-x{language}"));
+            let active = (language != "none").then_some(language);
+            self.cur_x_lang = active.clone();
+            self.cmd.explicit_language = active;
+        } else if !arg.starts_with('-') || arg == "-" {
+            self.push_positional_input(arg)?;
+        } else {
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn finish(mut self) -> Result<ParsedCommand, CliError> {
+        self.flush_pending_xcompiler_tokens()?;
+        self.flush_pending_xpreprocessor_tokens()?;
+        self.flush_pending_linker_tokens()?;
+        self.lstate.ensure_groups_closed()?;
+
+        if self.saw_capital_v {
+            if self.cmd.persona.is_nvcc() {
+                self.cmd.print_version = true;
+            } else {
+                self.nvcc_forwardable_flags.push("-V".to_string());
+            }
+        }
+
+        if self.saw_untyped_stdin
+            && !(self.cmd.preprocess_only || self.cmd.depfile.preprocess_only)
+        {
+            return Err(CliError::StdinRequiresPreprocessOrLanguage);
+        }
+
+        if self.cmd.forward_unknown_to_host_compiler {
+            self.cmd
+                .host_compiler_args
+                .extend(self.nvcc_forwardable_flags.iter().cloned());
+        }
+        if self.cmd.forward_unknown_to_host_linker {
+            self.cmd
+                .host_linker_args
+                .extend(self.nvcc_forwardable_flags);
+        }
+
+        Ok(self.cmd)
+    }
+}
+
 #[derive(Copy, Clone)]
 enum ToolOptions {
-    HostCompiler,
-    HostLinker,
     Ptxas,
     Fatbin,
     Cudafe,
@@ -1048,9 +2042,7 @@ enum ToolOptions {
     Nvlink,
 }
 
-const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 7] = [
-    (&["-Xcompiler", "--compiler-options"], ToolOptions::HostCompiler),
-    (&["-Xlinker", "--linker-options"], ToolOptions::HostLinker),
+const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 5] = [
     (&["-Xptxas", "--ptxas-options"], ToolOptions::Ptxas),
     (&["-Xfatbin", "--fatbin-options"], ToolOptions::Fatbin),
     (&["-Xcudafe"], ToolOptions::Cudafe),
@@ -1058,49 +2050,80 @@ const TOOL_OPTION_FLAGS: [(&[&str], ToolOptions); 7] = [
     (&["-Xnvlink", "--nvlink-options"], ToolOptions::Nvlink),
 ];
 
-/// Parse `args[*i]` if it is a language-standard flag or an `nvcc` flag, consuming the following
-/// argument as well when the flag takes its value from there. Returns `false` when the argument
-/// is something else.
-fn parse_standard_or_nvcc_flag(
-    cmd: &mut ParsedCommand,
-    args: &[String],
-    i: &mut usize,
-) -> Result<bool, CliError> {
-    let arg = args[*i].as_str();
+fn command_is_linking(cmd: &ParsedCommand) -> bool {
+    let is_cmake_nvcc_dummy = cmd.persona.is_nvcc()
+        && cmd.ordered_items.len() == 1
+        && matches!(
+            &cmd.ordered_items[0],
+            OrderedDriverItem::ExternalObject { path, .. }
+                if path == Path::new("__cmake_determine_cuda")
+        );
+    let has_real_inputs = !cmd.ordered_items.is_empty() && !is_cmake_nvcc_dummy;
+    has_real_inputs
+        && !cmd.compile_only
+        && !cmd.assemble_only
+        && !cmd.preprocess_only
+        && !cmd.depfile.preprocess_only
+        && !cmd.hosted.syntax_only
+        && !cmd.cuda_device_only
+        && !matches!(
+            cmd.nvcc_phase,
+            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
+        )
+}
 
-    // Flags without a value.
-    match arg {
-        "-ansi" => {
-            cmd.ansi = true;
-            cmd.language_standard = None;
-            cmd.codegen_abi_flags.push("-ansi".to_string());
-        }
-        // NVCC documents `-dc` as `-rdc=true -c` and `-dw` as `-rdc=false -c`.
-        "-dc" | "--device-c" => set_device_compile(cmd, true),
-        "-dw" | "--device-w" => set_device_compile(cmd, false),
-        "-dlink" | "--device-link" => cmd.nvcc_phase = NvccPhase::DeviceLink,
-        "-fatbin" | "--fatbin" => cmd.nvcc_phase = NvccPhase::Fatbin,
-        "-ptx" | "--ptx" => cmd.nvcc_phase = NvccPhase::Ptx,
-        "-cubin" | "--cubin" => cmd.nvcc_phase = NvccPhase::Cubin,
-        // CMake writes these with a single dash (`-forward-unknown-to-host-compiler`).
-        "--forward-unknown-to-host-compiler" | "-forward-unknown-to-host-compiler" => {
-            cmd.forward_unknown_to_host_compiler = true;
-        }
-        "--forward-unknown-to-host-linker" | "-forward-unknown-to-host-linker" => {
-            cmd.forward_unknown_to_host_linker = true;
-        }
-        "--forward-unknown-opts" | "-forward-unknown-opts" => {
-            cmd.forward_unknown_to_host_compiler = true;
-            cmd.forward_unknown_to_host_linker = true;
-        }
-        "--version" => cmd.print_version = true,
-        "-v" | "--verbose" => cmd.verbose = true,
-        "--dryrun" | "-dryrun" => cmd.dry_run = true,
-        "--keep" | "-keep" | "--save-temps" | "-save-temps" => cmd.keep_intermediates = true,
-        "--compile" => cmd.compile_only = true,
-        _ => return parse_valued_standard_or_nvcc_flag(cmd, args, i),
-    }
-    Ok(true)
+fn pending_linker_flag_awaits_value(last: Option<&String>) -> bool {
+    let Some(tok) = last.map(String::as_str) else {
+        return false;
+    };
+    matches!(
+        tok,
+        "-rpath"
+            | "--rpath"
+            | "-rpath-link"
+            | "--rpath-link"
+            | "-soname"
+            | "--soname"
+            | "-h"
+            | "--dynamic-linker"
+            | "-dynamic-linker"
+            | "--sysroot"
+            | "-e"
+            | "--entry"
+            | "-u"
+            | "--undefined"
+            | "-undefined"
+            | "-T"
+            | "--script"
+            | "-z"
+            | "-Map"
+            | "--Map"
+            | "-L"
+            | "-l"
+            | "--base-addr"
+            | "--veneer-range"
+            | "--version-script"
+            | "-version-script"
+            | "--dynamic-list"
+            | "-dynamic-list"
+            | "--retain-symbols-file"
+            | "-retain-symbols-file"
+            | "--symbol-ordering-file"
+            | "-symbol-ordering-file"
+            | "--exclude-libs"
+            | "-exclude-libs"
+            | "--unresolved-symbols"
+            | "-unresolved-symbols"
+            | "-m"
+            | "-O"
+            | "--thread-count"
+            | "-plugin"
+            | "--plugin"
+            | "-plugin-opt"
+            | "--plugin-opt"
+            | "--hash-style"
+            | "-hash-style"
+    )
 }
 
 fn set_device_compile(cmd: &mut ParsedCommand, relocatable: bool) {
@@ -1109,99 +2132,6 @@ fn set_device_compile(cmd: &mut ParsedCommand, relocatable: bool) {
     cmd.codegen_abi_flags.push(format!("-rdc={relocatable}"));
 }
 
-fn parse_valued_standard_or_nvcc_flag(
-    cmd: &mut ParsedCommand,
-    args: &[String],
-    i: &mut usize,
-) -> Result<bool, CliError> {
-    let arg = args[*i].as_str();
-
-    if let Some(inline) = match_valued_flag(arg, &["-std", "--std"]) {
-        let value = valued_flag_value(args, i, inline)?;
-        let standard = LanguageStandard::parse(&value)
-            .ok_or(CliError::UnsupportedLanguageStandard { value })?;
-        cmd.language_standard = Some(standard);
-        cmd.ansi = false;
-        // The canonical spelling, so `-std=c18` and `-std=iso9899:2017` share a wave with `c17`.
-        cmd.codegen_abi_flags.push(standard.canonical_flag());
-    } else if let Some(inline) = match_valued_flag(arg, &OPTIONS_FILE_FLAGS) {
-        let value = valued_flag_value(args, i, inline)?;
-        cmd.options_files.extend(
-            value
-                .split(',')
-                .filter(|file| !file.is_empty())
-                .map(PathBuf::from),
-        );
-    } else if let Some(inline) = match_valued_flag(arg, &["-ccbin", "--compiler-bindir"]) {
-        cmd.host_compiler_bindir = Some(PathBuf::from(valued_flag_value(args, i, inline)?));
-    } else if let Some((inline, tool)) = TOOL_OPTION_FLAGS
-        .iter()
-        .find_map(|(names, tool)| Some((match_valued_flag(arg, names)?, *tool)))
-    {
-        let value = valued_flag_value(args, i, inline)?;
-        match tool {
-            ToolOptions::HostCompiler => ingest_xcompiler_value(cmd, &value)?,
-            ToolOptions::HostLinker => cmd.host_linker_args.extend(split_xcompiler_tokens(&value)?),
-            ToolOptions::Ptxas => cmd.ptxas_args.extend(split_xcompiler_tokens(&value)?),
-            ToolOptions::Fatbin => cmd.fatbin_args.extend(split_xcompiler_tokens(&value)?),
-            ToolOptions::Cudafe => cmd.cudafe_args.extend(split_xcompiler_tokens(&value)?),
-            ToolOptions::Cicc => cmd.cicc_args.extend(split_xcompiler_tokens(&value)?),
-            ToolOptions::Nvlink => cmd.nvlink_args.extend(split_xcompiler_tokens(&value)?),
-        }
-    } else if let Some(inline) = match_valued_flag(arg, &["--keep-dir", "-keep-dir"]) {
-        cmd.keep_dir = Some(PathBuf::from(valued_flag_value(args, i, inline)?));
-    } else if let Some(inline) = match_valued_flag(arg, &["--threads"]) {
-        let value = valued_flag_value(args, i, inline)?;
-        cmd.threads = Some(parse_thread_count("--threads", &value)?);
-    } else if arg == "-t" && args.get(*i + 1).is_some_and(|next| is_all_digits(next)) {
-        // `-t <n>` is nvcc's `--threads`. A `-t` not followed by a number is left alone.
-        *i += 1;
-        cmd.threads = Some(parse_thread_count("-t", &args[*i])?);
-    } else if let Some(value) = arg.strip_prefix("--driver-mode=") {
-        cmd.persona =
-            DriverPersona::from_driver_mode(value).ok_or_else(|| CliError::UnsupportedDriverMode {
-                value: value.to_string(),
-            })?;
-    } else if let Some(inline) = match_valued_flag(arg, &["--output-file"]) {
-        cmd.output = Some(PathBuf::from(valued_flag_value(args, i, inline)?));
-    } else if let Some(inline) = match_valued_flag(arg, &["--include-path"]) {
-        for dir in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
-            cmd.include_dirs.push(IncludeDir {
-                tier: IncludeTier::Include,
-                path: PathBuf::from(dir),
-            });
-        }
-    } else if let Some(inline) = match_valued_flag(arg, &["--system-include"]) {
-        for dir in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
-            cmd.include_dirs.push(IncludeDir {
-                tier: IncludeTier::Isystem,
-                path: PathBuf::from(dir),
-            });
-        }
-    } else if let Some(inline) = match_valued_flag(arg, &["--define-macro"]) {
-        for spec in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
-            push_define_directive(cmd, &spec);
-        }
-    } else if let Some(inline) = match_valued_flag(arg, &["--undefine-macro"]) {
-        for name in split_nvcc_list(&valued_flag_value(args, i, inline)?) {
-            push_undef_directive(cmd, &name);
-        }
-    } else if let Some(attached) = arg.strip_prefix("-x") {
-        // `-x <language>` or `-x<language>`. `-x none` goes back to choosing by extension.
-        let language = if attached.is_empty() {
-            valued_flag_value(args, i, None)?
-        } else {
-            attached.to_string()
-        };
-        cmd.codegen_abi_flags.push(format!("-x{language}"));
-        cmd.explicit_language = (language != "none").then_some(language);
-    } else {
-        return Ok(false);
-    }
-    Ok(true)
-}
-
-/// Split the `<value>,...` list of an nvcc long option on commas.
 fn split_nvcc_list(value: &str) -> Vec<String> {
     value
         .split(',')
@@ -1234,16 +2164,11 @@ fn parse_bool_flag(flag: &str, val: &str) -> Result<bool, CliError> {
     }
 }
 
-fn parse_define_spec(spec: &str) -> (String, String) {
-    if let Some((name, val)) = spec.split_once('=') {
-        (name.to_string(), val.to_string())
-    } else {
-        (spec.to_string(), "1".to_string())
-    }
-}
-
 fn push_define_directive(cmd: &mut ParsedCommand, spec: &str) {
-    let (name, value) = parse_define_spec(spec);
+    let (name, value) = match spec.split_once('=') {
+        Some((n, v)) => (n.to_string(), v.to_string()),
+        None => (spec.to_string(), "1".to_string()),
+    };
     cmd.codegen_abi_flags.push(format!("-D{name}={value}"));
     cmd.macros.push(MacroDirective::Define { name, value });
 }
@@ -1255,9 +2180,6 @@ fn push_undef_directive(cmd: &mut ParsedCommand, name: &str) {
     });
 }
 
-/// Quote-aware NVCC `-Xcompiler` scanner: splits on unquoted whitespace AND unquoted commas while
-/// keeping quoted substrings (such as `"-Wl,-rpath,/nix/store/foo"` or `-DMSG="hello, world"`)
-/// intact, and forwards every extracted host flag through ABI/macro tracking.
 fn split_xcompiler_tokens(raw: &str) -> Result<Vec<String>, CliError> {
     let mut tokens: Vec<String> = Vec::new();
     let mut chars = raw.chars().peekable();
@@ -1268,12 +2190,8 @@ fn split_xcompiler_tokens(raw: &str) -> Result<Vec<String>, CliError> {
             continue;
         }
 
-        let mut tok = String::new();
-        let mut squote = false;
-        let mut dquote = false;
-        let mut bsquote = false;
-        let mut saw_quote = false;
-        let mut pushed_any = false;
+        let (mut tok, mut squote, mut dquote, mut bsquote) = (String::new(), false, false, false);
+        let (mut saw_quote, mut pushed_any) = (false, false);
 
         for c in chars.by_ref() {
             if (is_libiberty_space(c) || c == ',') && !squote && !dquote && !bsquote {
@@ -1325,48 +2243,55 @@ fn split_xcompiler_tokens(raw: &str) -> Result<Vec<String>, CliError> {
     Ok(tokens)
 }
 
-fn ingest_xcompiler_value(cmd: &mut ParsedCommand, raw: &str) -> Result<(), CliError> {
-    let tokens = split_xcompiler_tokens(raw)?;
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = &tokens[idx];
-        cmd.host_compiler_args.push(tok.clone());
-        if tok == "-D" {
-            if let Some(spec) = tokens.get(idx + 1) {
-                cmd.host_compiler_args.push(spec.clone());
-                push_define_directive(cmd, spec);
-                idx += 2;
-                continue;
+fn apply_single_host_compiler_flag(hosted: &mut HostedOptions, tok: &str) -> bool {
+    match tok {
+        "-fPIC" | "-fpic" | "-fPIE" | "-fpie" => hosted.pic_override = Some(true),
+        "-fno-PIC" | "-fno-pic" => hosted.pic_override = Some(false),
+        "-fno-PIE" | "-fno-pie" => {
+            if hosted.pic_override.is_none() {
+                hosted.pic_override = Some(false);
             }
-        } else if tok == "-U" {
-            if let Some(name) = tokens.get(idx + 1) {
-                cmd.host_compiler_args.push(name.clone());
-                push_undef_directive(cmd, name);
-                idx += 2;
-                continue;
-            }
-        } else if let Some(spec) = tok.strip_prefix("-D") {
-            if !spec.is_empty() {
-                push_define_directive(cmd, spec);
-                idx += 1;
-                continue;
-            }
-        } else if let Some(name) = tok.strip_prefix("-U") {
-            if !name.is_empty() {
-                push_undef_directive(cmd, name);
-                idx += 1;
-                continue;
+            if hosted.pie_override.is_none() {
+                hosted.pie_override = Some(false);
             }
         }
-        record_if_abi_flag(&mut cmd.codegen_abi_flags, tok);
-        idx += 1;
+        "-funsigned-char" | "-fno-signed-char" => hosted.char_unsigned_override = Some(true),
+        "-fsigned-char" | "-fno-unsigned-char" => hosted.char_unsigned_override = Some(false),
+        "-pthread" => hosted.pthread = true,
+        "-fopenmp" => hosted.fopenmp = true,
+        "-fno-openmp" => hosted.fopenmp = false,
+        "-ffunction-sections" => hosted.function_sections = true,
+        "-fno-function-sections" => hosted.function_sections = false,
+        "-fdata-sections" => hosted.data_sections = true,
+        "-fno-data-sections" => hosted.data_sections = false,
+        _ if tok.starts_with("-fopenmp=") => hosted.fopenmp = true,
+        _ if let Some(vis) = tok.strip_prefix("-fvisibility=") => {
+            hosted.visibility = Some(vis.to_string());
+        }
+        _ => return false,
     }
-    Ok(())
+    true
+}
+
+fn apply_xcompiler_host_flag(hosted: &mut HostedOptions, tok: &str) {
+    if !apply_single_host_compiler_flag(hosted, tok) {
+        match tok {
+            "-shared" | "--shared" => {
+                hosted.shared = true;
+                hosted.static_link = false;
+            }
+            "-pie" | "--pie" => {
+                hosted.pie_override = Some(true);
+                hosted.static_link = false;
+            }
+            "-no-pie" | "--no-pie" => hosted.pie_override = Some(false),
+            "-static" | "--static" | "-static-pie" => hosted.static_link = true,
+            _ => {}
+        }
+    }
 }
 
 fn record_if_abi_flag(abi_flags: &mut Vec<String>, flag: &str) {
-    // Track ISA, optimization, PIC/PIE, exceptions/RTTI, char/enum/wchar ABI, sanitizers,
-    // pthreads, OpenMP, defines, and language-standard flags that govern wave ABI compatibility.
     let is_abi_relevant = flag.starts_with("-m")
         || flag.starts_with("-O")
         || flag.starts_with("-std=")
@@ -1412,27 +2337,17 @@ fn record_if_abi_flag(abi_flags: &mut Vec<String>, flag: &str) {
     }
 }
 
-/// Parse `-gencode arch=compute_90,code=sm_90` or `arch=compute_90,code=[sm_90,compute_90]`.
 fn parse_gencode_clause(spec: &str) -> Result<Vec<GencodeSpec>, CliError> {
     let mut virtual_arch: Option<String> = None;
     let mut saw_code = false;
     let mut code_items: Vec<String> = Vec::new();
 
-    // Split on commas outside `[...]` brackets, strictly rejecting unmatched `[` or `]`.
-    let mut parts = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
+    let (mut parts, mut depth, mut start) = (Vec::new(), 0usize, 0usize);
     for (idx, ch) in spec.char_indices() {
         match ch {
             '[' => depth += 1,
-            ']' => {
-                if depth == 0 {
-                    return Err(CliError::InvalidGencodeSpec {
-                        spec: spec.to_string(),
-                    });
-                }
-                depth -= 1;
-            }
+            ']' if depth > 0 => depth -= 1,
+            ']' => return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() }),
             ',' if depth == 0 => {
                 parts.push(&spec[start..idx]);
                 start = idx + 1;
@@ -1441,119 +2356,67 @@ fn parse_gencode_clause(spec: &str) -> Result<Vec<GencodeSpec>, CliError> {
         }
     }
     if depth != 0 {
-        return Err(CliError::InvalidGencodeSpec {
-            spec: spec.to_string(),
-        });
+        return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() });
     }
     parts.push(&spec[start..]);
 
     for part in parts {
         let Some((k, v)) = part.trim().split_once('=') else {
-            return Err(CliError::InvalidGencodeSpec {
-                spec: spec.to_string(),
-            });
+            return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() });
         };
         let v_clean = v.trim().trim_matches('"').trim_matches('\'');
         match k.trim() {
-            "arch" => {
-                if virtual_arch.is_some() {
-                    return Err(CliError::InvalidGencodeSpec {
-                        spec: spec.to_string(),
-                    });
-                }
-                virtual_arch = Some(v_clean.to_string());
-            }
-            "code" => {
-                if saw_code {
-                    return Err(CliError::InvalidGencodeSpec {
-                        spec: spec.to_string(),
-                    });
-                }
+            "arch" if virtual_arch.is_none() => virtual_arch = Some(v_clean.to_string()),
+            "code" if !saw_code => {
                 saw_code = true;
                 let inner = if v_clean.starts_with('[') || v_clean.ends_with(']') {
                     v_clean
                         .strip_prefix('[')
                         .and_then(|s| s.strip_suffix(']'))
-                        .ok_or_else(|| CliError::InvalidGencodeSpec {
-                            spec: spec.to_string(),
-                        })?
+                        .ok_or_else(|| CliError::InvalidGencodeSpec { spec: spec.to_string() })?
                 } else {
                     v_clean
                 };
                 if inner.contains('[') || inner.contains(']') {
-                    return Err(CliError::InvalidGencodeSpec {
-                        spec: spec.to_string(),
-                    });
+                    return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() });
                 }
-                for item in inner.split(',') {
-                    let t = item.trim();
-                    if !t.is_empty() {
-                        code_items.push(t.to_string());
-                    }
-                }
+                code_items.extend(
+                    inner
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                        .map(String::from),
+                );
             }
-            _ => {
-                return Err(CliError::InvalidGencodeSpec {
-                    spec: spec.to_string(),
-                });
-            }
+            _ => return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() }),
         }
     }
 
-    let Some(v_arch) = virtual_arch else {
-        return Err(CliError::InvalidGencodeSpec {
-            spec: spec.to_string(),
-        });
-    };
-    let Some(v_digits) = v_arch.strip_prefix("compute_") else {
-        return Err(CliError::InvalidGencodeSpec {
-            spec: spec.to_string(),
-        });
-    };
-    let Some((virtual_sm, _virtual_accel)) = parse_sm_digits(v_digits) else {
-        return Err(CliError::InvalidGencodeSpec {
-            spec: spec.to_string(),
-        });
-    };
+    let v_arch = virtual_arch.ok_or_else(|| CliError::InvalidGencodeSpec { spec: spec.to_string() })?;
+    let (virtual_sm, _) = v_arch
+        .strip_prefix("compute_")
+        .and_then(parse_sm_digits)
+        .ok_or_else(|| CliError::InvalidGencodeSpec { spec: spec.to_string() })?;
     if code_items.is_empty() {
-        return Err(CliError::InvalidGencodeSpec {
-            spec: spec.to_string(),
-        });
+        return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() });
     }
 
     let mut out = Vec::with_capacity(code_items.len());
     for code in code_items {
-        let (sm_num, accel, emit_cubin, emit_ptx) = if let Some(rest) = code.strip_prefix("sm_") {
-            let (num, acc) =
-                parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec {
-                    spec: spec.to_string(),
-                })?;
-            (num, acc, true, false)
-        } else if let Some(rest) = code.strip_prefix("compute_") {
-            let (num, acc) =
-                parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec {
-                    spec: spec.to_string(),
-                })?;
-            (num, acc, false, true)
-        } else if let Some(rest) = code.strip_prefix("lto_") {
-            let (num, acc) =
-                parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec {
-                    spec: spec.to_string(),
-                })?;
-            (num, acc, true, false)
+        let (rest, emit_cubin, emit_ptx) = if let Some(r) = code.strip_prefix("sm_") {
+            (r, true, false)
+        } else if let Some(r) = code.strip_prefix("compute_") {
+            (r, false, true)
+        } else if let Some(r) = code.strip_prefix("lto_") {
+            (r, true, false)
         } else {
-            return Err(CliError::InvalidGencodeSpec {
-                spec: spec.to_string(),
-            });
+            return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() });
         };
-
-        // NVCC rejects virtual compute capability exceeding real SM target (`compute_120,code=sm_50`).
+        let (sm_num, accel) =
+            parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec { spec: spec.to_string() })?;
         if virtual_sm > sm_num {
-            return Err(CliError::InvalidGencodeSpec {
-                spec: spec.to_string(),
-            });
+            return Err(CliError::InvalidGencodeSpec { spec: spec.to_string() });
         }
-
         out.push(GencodeSpec {
             virtual_arch: v_arch.clone(),
             real_code: code,
@@ -1568,9 +2431,8 @@ fn parse_gencode_clause(spec: &str) -> Result<Vec<GencodeSpec>, CliError> {
 
 fn parse_shorthand_cuda_arch(raw: &str) -> Result<GencodeSpec, CliError> {
     if let Some(rest) = raw.strip_prefix("sm_") {
-        let (num, accel) = parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec {
-            spec: raw.to_string(),
-        })?;
+        let (num, accel) =
+            parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec { spec: raw.to_string() })?;
         let suffix = if accel { "a" } else { "" };
         Ok(GencodeSpec {
             virtual_arch: format!("compute_{num}{suffix}"),
@@ -1581,9 +2443,8 @@ fn parse_shorthand_cuda_arch(raw: &str) -> Result<GencodeSpec, CliError> {
             emit_ptx: false,
         })
     } else if let Some(rest) = raw.strip_prefix("compute_") {
-        let (num, accel) = parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec {
-            spec: raw.to_string(),
-        })?;
+        let (num, accel) =
+            parse_sm_digits(rest).ok_or_else(|| CliError::InvalidGencodeSpec { spec: raw.to_string() })?;
         Ok(GencodeSpec {
             virtual_arch: raw.to_string(),
             real_code: raw.to_string(),
@@ -1593,9 +2454,7 @@ fn parse_shorthand_cuda_arch(raw: &str) -> Result<GencodeSpec, CliError> {
             emit_ptx: true,
         })
     } else {
-        Err(CliError::InvalidGencodeSpec {
-            spec: raw.to_string(),
-        })
+        Err(CliError::InvalidGencodeSpec { spec: raw.to_string() })
     }
 }
 
@@ -1610,9 +2469,5 @@ fn parse_sm_digits(s: &str) -> Option<(u32, bool)> {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let num = digits.parse::<u32>().ok()?;
-    if num == 0 {
-        return None;
-    }
-    Some((num, accel))
+    digits.parse::<u32>().ok().filter(|&n| n > 0).map(|n| (n, accel))
 }
