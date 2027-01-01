@@ -784,6 +784,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if let Some(fn_val) = self.try_lower_func_pointer_name(qn)? {
             return Ok(fn_val);
         }
+        // 5. `Class::static_fn` function-to-pointer decay.
+        if let Some(fn_val) = self.try_lower_static_method_name(qn, scope)? {
+            return Ok(fn_val);
+        }
 
         Err(format!("undefined C++ identifier `{rel}`"))
     }
@@ -1116,6 +1120,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let CxxType::Ptr(elem_cxx) = ptr_val.cxx_ty.decay() else {
                     return Err("cannot dereference non-pointer expression".to_string());
                 };
+                if matches!(elem_cxx.unqualified(), CxxType::Function(_)) {
+                    // `*fp` is a function lvalue that immediately decays back to `fp`
+                    // (`[conv.func]`); loading through it would read the callee's code bytes.
+                    return Ok(LoweredVal {
+                        op: ptr_val.op,
+                        cxx_ty: CxxType::Ptr(elem_cxx),
+                        is_lval: false,
+                        lval: None,
+                    });
+                }
                 let elem_hir = elem_cxx.to_hir_type(
                     &mut self.compiler.types,
                     &self.compiler.classes,
@@ -2050,6 +2064,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         let res_cxx = if then_v.cxx_ty.decay() == else_v.cxx_ty.decay() {
             then_v.cxx_ty.decay()
+        } else if let Some(cp) = self.composite_pointer_type(&then_v.cxx_ty, &else_v.cxx_ty) {
+            cp
         } else {
             common_cxx_numeric_type(&then_v.cxx_ty, &else_v.cxx_ty, &self.compiler.enums)
         };
@@ -2179,7 +2195,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
             self.prvalue_temps.insert(tmp_sym);
         } else {
-            let tv_op = self.coerce_cxx_scalar(&then_v, &res_cxx);
+            let tv_op = if res_cxx.is_member_fn_ptr() {
+                self.coerce_or_materialize_pmf(&then_v, &res_cxx, then_scope, &mut then_stmts)?
+                    .op
+            } else {
+                self.coerce_cxx_scalar(&then_v, &res_cxx)
+            };
             then_stmts.push(self.push_stmt(
                 HirStmt::Assign {
                     target: HirLValue::Var(tmp_sym),
@@ -2189,7 +2210,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             ));
             self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
 
-            let ev_op = self.coerce_cxx_scalar(&else_v, &res_cxx);
+            let ev_op = if res_cxx.is_member_fn_ptr() {
+                self.coerce_or_materialize_pmf(&else_v, &res_cxx, else_scope, &mut else_stmts)?
+                    .op
+            } else {
+                self.coerce_cxx_scalar(&else_v, &res_cxx)
+            };
             else_stmts.push(self.push_stmt(
                 HirStmt::Assign {
                     target: HirLValue::Var(tmp_sym),
@@ -2217,6 +2243,75 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_lval: false,
             lval: Some(HirLValue::Var(tmp_sym)),
         })
+    }
+
+    /// ISO C++ `[expr.type]/4` composite pointer type for `?:` / comparisons: `nullptr` against an
+    /// object, function or member pointer yields that pointer type, base/derived object pointers
+    /// yield the base pointer, and base/derived member pointers yield the derived member pointer.
+    pub(super) fn composite_pointer_type(&self, a: &CxxType, b: &CxxType) -> Option<CxxType> {
+        let (ad, bd) = (a.decay(), b.decay());
+        let is_null = |t: &CxxType| matches!(t, CxxType::Builtin(BuiltinType::Nullptr));
+        let is_ptr_like = |t: &CxxType| matches!(t, CxxType::Ptr(_) | CxxType::MemberPtr { .. });
+        if is_null(&ad) && is_ptr_like(&bd) {
+            return Some(bd.unqualified().clone());
+        }
+        if is_null(&bd) && is_ptr_like(&ad) {
+            return Some(ad.unqualified().clone());
+        }
+        match (ad.unqualified(), bd.unqualified()) {
+            (CxxType::Ptr(ai), CxxType::Ptr(bi)) => {
+                if ai.unqualified() == bi.unqualified() {
+                    // Same pointee up to cv: union of the qualifiers.
+                    let mut t = ai.unqualified().clone();
+                    if ai.is_const_qualified() || bi.is_const_qualified() {
+                        t = t.with_const();
+                    }
+                    if ai.is_volatile_qualified() || bi.is_volatile_qualified() {
+                        t = t.with_volatile();
+                    }
+                    return Some(CxxType::Ptr(Box::new(t)));
+                }
+                if ai.is_void() || bi.is_void() {
+                    let mut t = CxxType::void();
+                    if ai.is_const_qualified() || bi.is_const_qualified() {
+                        t = t.with_const();
+                    }
+                    return Some(CxxType::Ptr(Box::new(t)));
+                }
+                if let (CxxType::Class(ac), CxxType::Class(bc)) = (ai.unqualified(), bi.unqualified()) {
+                    let pick = if self.compiler.is_same_or_base_of(*ac, *bc) {
+                        Some(*ac)
+                    } else if self.compiler.is_same_or_base_of(*bc, *ac) {
+                        Some(*bc)
+                    } else {
+                        None
+                    };
+                    if let Some(base_c) = pick {
+                        let mut t = CxxType::Class(base_c);
+                        if ai.is_const_qualified() || bi.is_const_qualified() {
+                            t = t.with_const();
+                        }
+                        return Some(CxxType::Ptr(Box::new(t)));
+                    }
+                }
+                None
+            }
+            (
+                CxxType::MemberPtr { class_ty: ac, member_ty: am },
+                CxxType::MemberPtr { class_ty: bc, member_ty: bm },
+            ) if am == bm => {
+                if let (CxxType::Class(acid), CxxType::Class(bcid)) = (ac.unqualified(), bc.unqualified()) {
+                    if self.compiler.is_same_or_base_of(*acid, *bcid) {
+                        return Some(bd.unqualified().clone());
+                    }
+                    if self.compiler.is_same_or_base_of(*bcid, *acid) {
+                        return Some(ad.unqualified().clone());
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn lower_fold_expr(
@@ -2466,6 +2561,74 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         Ok(None)
     }
 
+    /// `Class::static_fn` (or an unqualified static method name inside its class) as a function pointer.
+    fn try_lower_static_method_name(
+        &mut self,
+        qn: &CxxQualName,
+        scope: HirScopeId,
+    ) -> Result<Option<LoweredVal>, String> {
+        let (member, mtargs) = qn.segments.last().unwrap();
+        if mtargs.is_some() {
+            return Ok(None);
+        }
+        let start_cid = if qn.segments.len() >= 2 {
+            let prefix_te = CxxTypeExpr::Named(CxxQualName {
+                global_root: qn.global_root,
+                segments: qn.segments[..qn.segments.len() - 1].to_vec(),
+            });
+            match self.resolve_local_or_global_type(&prefix_te, scope) {
+                Ok(t) => match *t.unqualified() {
+                    CxxType::Class(c) => c,
+                    _ => return Ok(None),
+                },
+                Err(_) => return Ok(None),
+            }
+        } else if let Some(c) = self.enclosing_class {
+            c
+        } else {
+            return Ok(None);
+        };
+        let mut walk = Some(start_cid);
+        while let Some(owner_cid) = walk {
+            let mids = self.compiler.classes[owner_cid.0 as usize]
+                .method_ast_ids
+                .clone();
+            for mid in mids {
+                let m = self.compiler.func_asts[mid].clone();
+                if &m.name != member || !m.is_static || !m.tparams.is_empty() || m.is_deleted {
+                    continue;
+                }
+                let fid = self
+                    .compiler
+                    .get_or_queue_func_instance(mid, Some(owner_cid), &[])?;
+                let fi = self.compiler.func_instances[fid.0 as usize].clone();
+                let fn_cxx = CxxType::Ptr(Box::new(CxxType::Function(CxxFnType {
+                    ret: Box::new(fi.ret_cxx_ty),
+                    params: fi.param_cxx_tys,
+                    is_variadic: m.is_c_variadic,
+                    is_const: false,
+                    is_volatile: false,
+                    ref_qual: crate::itanium_mangle::FnRefQual::None,
+                    is_noexcept: m.is_noexcept,
+                })));
+                let fn_hir = fn_cxx.to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let op = self.push_op(HirOpKind::FuncAddr(fi.mangled_name), fn_hir);
+                return Ok(Some(LoweredVal {
+                    op,
+                    cxx_ty: fn_cxx,
+                    is_lval: false,
+                    lval: None,
+                }));
+            }
+            walk = self.compiler.classes[owner_cid.0 as usize].base_class;
+        }
+        Ok(None)
+    }
+
     /// Lower `&Class::field` (Itanium 8-byte `ptrdiff_t` offset) or `&Class::method`
     /// (16-byte `{ ptr, adj }` with exact ARM64 IHI0059 vs x86-64 Itanium encoding!).
     pub(super) fn try_lower_member_ptr_literal(
@@ -2519,13 +2682,43 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 .clone();
             for mid in mids {
                 let m = self.compiler.func_asts[mid].clone();
-                if &m.name != member || m.is_static || !m.tparams.is_empty() || m.is_deleted {
+                if &m.name != member || !m.tparams.is_empty() || m.is_deleted {
                     continue;
                 }
                 let fid = self
                     .compiler
                     .get_or_queue_func_instance(mid, Some(owner_cid), &[])?;
                 let fi = self.compiler.func_instances[fid.0 as usize].clone();
+                if m.is_static {
+                    // `&Class::static_fn` is an ordinary function pointer (`[expr.unary.op]/3`).
+                    let sft = CxxFnType {
+                        ret: Box::new(fi.ret_cxx_ty.clone()),
+                        params: fi.param_cxx_tys.clone(),
+                        is_variadic: m.is_c_variadic,
+                        is_const: false,
+                        is_volatile: false,
+                        ref_qual: crate::itanium_mangle::FnRefQual::None,
+                        is_noexcept: m.is_noexcept,
+                    };
+                    if let Some(exp) = expected_fn
+                        && sft.params != exp.params
+                    {
+                        continue;
+                    }
+                    let fn_cxx = CxxType::Ptr(Box::new(CxxType::Function(sft)));
+                    let fn_hir = fn_cxx.to_hir_type(
+                        &mut self.compiler.types,
+                        &self.compiler.classes,
+                        &self.compiler.enums,
+                    );
+                    let op = self.push_op(HirOpKind::FuncAddr(fi.mangled_name), fn_hir);
+                    return Ok(Some(LoweredVal {
+                        op,
+                        cxx_ty: fn_cxx,
+                        is_lval: false,
+                        lval: None,
+                    }));
+                }
                 let cand_ft = CxxFnType {
                     ret: Box::new(fi.ret_cxx_ty.clone()),
                     params: fi.param_cxx_tys.clone(),

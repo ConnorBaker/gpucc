@@ -901,10 +901,31 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if qname.global_root {
             return self.class_groups.contains_key(&rel).then_some(rel);
         }
-        for pfx in self.search_namespaces(ns) {
-            let cand = join_ns_name(&pfx, &rel);
+        let searched = self.search_namespaces(ns);
+        for pfx in &searched {
+            let cand = join_ns_name(pfx, &rel);
             if self.class_groups.contains_key(&cand) {
                 return Some(cand);
+            }
+        }
+        // Using-declarations naming a class template (`using std::pair;` then `pair<int, int>`).
+        let first = rel_parts.first().copied().unwrap_or("");
+        for pfx in &searched {
+            let Some(decls) = self.using_funcs.get(&pfx.join("::")) else {
+                continue;
+            };
+            for (target_ns, name) in decls {
+                if name != first {
+                    continue;
+                }
+                for outer in self.search_namespaces(pfx) {
+                    let mut full = outer;
+                    full.extend(target_ns.iter().cloned());
+                    let cand = join_ns_name(&full, &rel);
+                    if self.class_groups.contains_key(&cand) {
+                        return Some(cand);
+                    }
+                }
             }
         }
         None

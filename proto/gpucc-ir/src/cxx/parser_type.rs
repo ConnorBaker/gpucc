@@ -420,7 +420,7 @@ impl CxxParser {
         self.apply_declarator_ops(base, cur, known_tps, allow_name)
     }
 
-    fn apply_declarator_ops(
+    pub(super) fn apply_declarator_ops(
         &mut self,
         mut base: CxxTypeExpr,
         cur: &mut TokCursor<'_>,
@@ -454,18 +454,22 @@ impl CxxParser {
         if cur.peek_kind() == Some(TokKind::LParen)
             && self.looks_like_paren_inner_declarator(cur, known_tps)
         {
+            let saved = *cur;
+            let outer_base = base.clone();
             let lp = cur.pos;
             let rp = cur.dyck.match_idx[lp] as usize;
             cur.pos = rp + 1;
             base = self.parse_postfix_type_suffixes(base, cur, known_tps, true)?;
             let mut icur = cur.sub_cursor(lp + 1, rp);
-            let (full_ty, name, is_pack) =
-                self.apply_declarator_ops(base, &mut icur, known_tps, allow_name)?;
-            if !icur.is_eof() {
-                // `f(*p, q)` is a call expression, never a parenthesized declarator.
-                return Err("trailing tokens inside parenthesized declarator".to_string());
+            match self.apply_declarator_ops(base, &mut icur, known_tps, allow_name) {
+                Ok(res) if icur.is_eof() => return Ok(res),
+                _ => {
+                    // `f(*p, q)` (a call) or a named declarator where only a type-id is allowed:
+                    // not a parenthesized declarator, so leave the `(` for the caller.
+                    *cur = saved;
+                    return Ok((outer_base, None, false));
+                }
             }
-            return Ok((full_ty, name, is_pack));
         }
 
         let mut is_pack = false;
@@ -565,6 +569,14 @@ impl CxxParser {
             }
         }
         Ok(base)
+    }
+
+    pub(super) fn parse_fn_type_suffix_for_typedef(
+        &mut self,
+        ret_ty: CxxTypeExpr,
+        cur: &mut TokCursor<'_>,
+    ) -> Result<CxxTypeExpr, String> {
+        self.try_parse_fn_type_suffix(ret_ty, cur, &[])
     }
 
     fn try_parse_fn_type_suffix(

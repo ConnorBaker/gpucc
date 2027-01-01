@@ -275,7 +275,8 @@ impl CxxParser {
                     {
                         let is_tmpl = self.known_class_templates.contains(&short_name);
                         self.register_type_name(ns_stack, &short_name, is_tmpl);
-                        if !ns_stack.is_empty() && !is_tmpl {
+                        // `using ns::T;` introduces `T` here (skip the `using ::T;` self-cycle).
+                        if (!ns_stack.is_empty() || qn.segments.len() >= 2) && !is_tmpl {
                             out.aliases.push(CxxAliasAst {
                                 ns_path: ns_stack.to_vec(),
                                 tparams: Vec::new(),
@@ -639,108 +640,17 @@ impl CxxParser {
 
     fn apply_typedef_tail(
         &mut self,
-        mut base: CxxTypeExpr,
+        base: CxxTypeExpr,
         cur: &mut TokCursor<'_>,
     ) -> Result<(CxxTypeExpr, Option<String>, bool), String> {
+        // One declarator grammar for `typedef int (*Fn)(double);`, `typedef int (C::*Pmf)(int) const;`,
+        // `typedef T A[3];`, `typedef T *B;` and function typedefs `typedef int F(int);`.
+        let (mut ty, name, is_pack) = self.apply_declarator_ops(base, cur, &[], true)?;
         cur.skip_attributes();
-        if cur.peek_kind() == Some(TokKind::LParen) {
-            let lp = cur.pos;
-            let rp = cur.dyck.match_idx[lp] as usize;
-            let mut pcur = cur.sub_cursor(lp + 1, rp);
-            pcur.skip_attributes();
-            if matches!(
-                pcur.peek_kind(),
-                Some(TokKind::Star | TokKind::Amp | TokKind::AmpAmp)
-            ) || self.try_eat_member_ptr_prefix(&mut pcur, &[]).is_some()
-            {
-                // Rewind and parse the whole parenthesized declarator cleanly!
-                let mut icur = cur.sub_cursor(lp + 1, rp);
-                cur.pos = rp + 1;
-                if cur.peek_kind() == Some(TokKind::LParen) {
-                    let (params, is_variadic) = self.parse_param_list_ext(cur, &[])?;
-                    let mut is_const = false;
-                    let mut is_volatile = false;
-                    let mut ref_qual = FnRefQual::None;
-                    let mut is_noexcept = false;
-                    let mut nx_expr = None;
-                    self.parse_method_post_quals_ext(
-                        cur,
-                        &[],
-                        &mut is_const,
-                        &mut is_volatile,
-                        &mut ref_qual,
-                        &mut false,
-                        &mut false,
-                        &mut false,
-                        &mut is_noexcept,
-                        &mut nx_expr,
-                    )?;
-                    base = CxxTypeExpr::Function {
-                        ret: Box::new(base),
-                        params: params.into_iter().map(|p| p.ty).collect(),
-                        is_variadic,
-                        is_const,
-                        is_volatile,
-                        ref_qual,
-                        is_noexcept,
-                    };
-                }
-                while cur.peek_kind() == Some(TokKind::LBracket) {
-                    let lb = cur.pos;
-                    let rb = cur.dyck.match_idx[lb] as usize;
-                    let len_e = if lb + 1 < rb {
-                        let mut lc = cur.sub_cursor(lb + 1, rb);
-                        Some(Box::new(self.parse_expr(&mut lc, &[])?))
-                    } else {
-                        None
-                    };
-                    cur.pos = rb + 1;
-                    base = CxxTypeExpr::Array(Box::new(base), len_e);
-                }
-                icur.skip_attributes();
-                if icur.eat_kind(TokKind::Star) {
-                    base = CxxTypeExpr::Ptr(Box::new(base));
-                } else if let Some(cls_qn) = self.try_eat_member_ptr_prefix(&mut icur, &[]) {
-                    base = CxxTypeExpr::MemberPtr {
-                        class_ty: Box::new(CxxTypeExpr::Named(cls_qn)),
-                        member_ty: Box::new(base),
-                    };
-                } else if icur.eat_kind(TokKind::Amp) {
-                    base = CxxTypeExpr::LValueRef(Box::new(base));
-                } else if icur.eat_kind(TokKind::AmpAmp) {
-                    base = CxxTypeExpr::RValueRef(Box::new(base));
-                }
-                icur.skip_attributes();
-                while icur.eat_kind(TokKind::KwConst) || icur.eat_word("volatile") {}
-                let nm = if icur.peek_kind() == Some(TokKind::Ident) {
-                    Some(self.expect_ident(&mut icur)?)
-                } else {
-                    None
-                };
-                return Ok((base, nm, false));
-            }
+        if name.is_some() && cur.peek_kind() == Some(TokKind::LParen) {
+            ty = self.parse_fn_type_suffix_for_typedef(ty, cur)?;
         }
-        while cur.eat_kind(TokKind::Star) {
-            base = CxxTypeExpr::Ptr(Box::new(base));
-            while cur.eat_kind(TokKind::KwConst) {
-                base = CxxTypeExpr::Const(Box::new(base));
-            }
-        }
-        cur.skip_attributes();
-        let alias_name = self.expect_ident(cur)?;
-        while cur.peek_kind() == Some(TokKind::LBracket) {
-            let lbr = cur.pos;
-            let rbr = cur.dyck.match_idx[lbr] as usize;
-            let len_e = if lbr + 1 < rbr {
-                let mut lcur = cur.sub_cursor(lbr + 1, rbr);
-                Some(Box::new(self.parse_expr(&mut lcur, &[])?))
-            } else {
-                None
-            };
-            cur.pos = rbr + 1;
-            base = CxxTypeExpr::Array(Box::new(base), len_e);
-        }
-        Ok((base, Some(alias_name), false))
+        Ok((ty, name, is_pack))
     }
 
     fn looks_like_inline_typedef_record(&self, cur: &TokCursor<'_>) -> bool {

@@ -469,6 +469,20 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             .is_some())
                 {
                     let obj_val = self.lower_name_expr(qn, scope)?;
+                    // A local / member function pointer (or reference to function) hides any
+                    // namespace-scope function of the same name: `int (*f)(int); f(1);`
+                    if let CxxType::Ptr(inner) = obj_val.cxx_ty.decay()
+                        && let CxxType::Function(ft) = inner.unqualified()
+                    {
+                        return self.emit_indirect_cxx_fn_type_call(
+                            obj_val.op,
+                            ft.clone(),
+                            None,
+                            &lowered_args,
+                            scope,
+                            out,
+                        );
+                    }
                     if let CxxType::Class(cid) = *obj_val.cxx_ty.non_ref().unqualified() {
                         let allows_nc = !obj_val.cxx_ty.non_ref().is_const_qualified();
                         let fid = self.compiler.resolve_method_call_with_lvals(
