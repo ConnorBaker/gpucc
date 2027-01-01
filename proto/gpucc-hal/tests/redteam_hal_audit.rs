@@ -7,6 +7,7 @@ use gpucc_algebra::{
     ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
     SequentialBackend,
 };
+use gpucc_algebra::{LivenessTransfer, VRegBitSet};
 use gpucc_hal::{
     DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
     SelectionEnv, WaveBackend, WaveDevicePreference,
@@ -14,7 +15,6 @@ use gpucc_hal::{
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic};
 use gpucc_ir::layout_euler::{AffineAlign, EulerMonoid};
 use gpucc_ir::lexer::{N_STATES, TokKind, lex_endo_from_bytes};
-use gpucc_ir::liveness::{LivenessTransfer, VRegBitSet};
 use gpucc_vk::monoid::{cpu_lex_cpp20_source_states, lex_state};
 use gpucc_vk::wave_batch::{AdaptiveWaveEngine, cpu_code_only_dyck_summaries};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
