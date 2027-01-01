@@ -2064,9 +2064,184 @@ fn trap5_build_id_uuid_rfc4122_bits_hex_none_and_multichunk_256kib_blake3() {
         let d_off = sh.offset as usize + BUILD_ID_NOTE_HDR_SIZE;
         zeroed[d_off..d_off + 16].fill(0);
         assert_eq!(desc_a.as_slice(), &fast_merkle_digest(&zeroed));
+        assert_eq!(
+            desc_a.as_slice(),
+            &blake3::hash(&zeroed).as_bytes()[..16],
+            "--build-id=fast/tree must match canonical RFC BLAKE3 [..16]"
+        );
     }
 
     let fast_b = run_cli_build_id(&obj_b_path, "fast", "8");
     let desc_b = extract_build_id_desc(&fast_b).unwrap();
     assert_ne!(desc_a, desc_b, "1-bit flip past 256 KiB must alter --build-id=fast");
+}
+
+#[test]
+fn trap6_thin_archive_external_member_resolution_and_sym64_index() {
+    use gpucc_ld::{IngestOptions, InputSpec, MappedInput, link_input_specs};
+
+    let dir = test_dir("rt-curated-unification", "trap6_thin_and_sym64");
+    let sub = dir.join("nested");
+    fs::create_dir_all(&sub).unwrap();
+
+    // `_start` calling `thin_used_fn`
+    let mut main_b = ObjBuilder::aarch64();
+    let s_main = main_b.sec(
+        ".text",
+        SHF_ALLOC | SHF_EXECINSTR,
+        4,
+        &[
+            0x00, 0x00, 0x00, 0x94, // bl thin_used_fn
+            0xc0, 0x03, 0x5f, 0xd6, // ret
+        ],
+    );
+    main_b.def("_start", STB_GLOBAL, STT_FUNC, s_main, 0, 8);
+    let sym_used = main_b.undef("thin_used_fn", STB_GLOBAL);
+    main_b.reloc(s_main, 0, sym_used, R_AARCH64_CALL26, 0);
+    let main_obj = main_b.build();
+
+    let mut used_b = ObjBuilder::aarch64();
+    let s_used = used_b.sec(
+        ".text.used",
+        SHF_ALLOC | SHF_EXECINSTR,
+        4,
+        &0xd65f_03c0u32.to_le_bytes(),
+    );
+    used_b.def("thin_used_fn", STB_GLOBAL, STT_FUNC, s_used, 0, 4);
+    let used_obj = used_b.build();
+
+    let mut unused_b = ObjBuilder::aarch64();
+    let s_unused = unused_b.sec(
+        ".text.unused",
+        SHF_ALLOC | SHF_EXECINSTR,
+        4,
+        &0xd65f_03c0u32.to_le_bytes(),
+    );
+    unused_b.def("thin_unused_fn", STB_GLOBAL, STT_FUNC, s_unused, 0, 4);
+    let unused_obj = unused_b.build();
+
+    let used_rel = "nested/very_long_thin_used_member.o";
+    let unused_rel = "nested/very_long_thin_unused_member.o";
+    fs::write(dir.join(used_rel), &used_obj).unwrap();
+    fs::write(dir.join(unused_rel), &unused_obj).unwrap();
+
+    // 1. Construct a GNU thin archive (`!<thin>\n`) with `/` symbol table and `//` extended paths.
+    let mut ext_tab = Vec::new();
+    let off_used = ext_tab.len();
+    ext_tab.extend_from_slice(used_rel.as_bytes());
+    ext_tab.extend_from_slice(b"/\n");
+    let off_unused = ext_tab.len();
+    ext_tab.extend_from_slice(unused_rel.as_bytes());
+    ext_tab.extend_from_slice(b"/\n");
+
+    let mut sym_names = Vec::new();
+    sym_names.extend_from_slice(b"thin_used_fn\0thin_unused_fn\0");
+    let sym_body_len = 4 + 2 * 4 + sym_names.len();
+    let hdr_after_sym = 8 + 60 + sym_body_len + (sym_body_len & 1);
+    let hdr_used = hdr_after_sym + 60 + ext_tab.len() + (ext_tab.len() & 1);
+    let hdr_unused = hdr_used + 60; // thin member headers carry no inline body!
+
+    let mut sym_body = Vec::with_capacity(sym_body_len);
+    sym_body.extend_from_slice(&2u32.to_be_bytes());
+    sym_body.extend_from_slice(&(hdr_used as u32).to_be_bytes());
+    sym_body.extend_from_slice(&(hdr_unused as u32).to_be_bytes());
+    sym_body.extend_from_slice(&sym_names);
+
+    let mut thin_ar = b"!<thin>\n".to_vec();
+    push_ar_header(&mut thin_ar, "/", sym_body.len());
+    thin_ar.extend_from_slice(&sym_body);
+    if thin_ar.len() & 1 == 1 {
+        thin_ar.push(b'\n');
+    }
+    push_ar_header(&mut thin_ar, "//", ext_tab.len());
+    thin_ar.extend_from_slice(&ext_tab);
+    if thin_ar.len() & 1 == 1 {
+        thin_ar.push(b'\n');
+    }
+    assert_eq!(thin_ar.len(), hdr_used);
+    push_ar_header(&mut thin_ar, &format!("/{off_used}"), used_obj.len());
+    assert_eq!(thin_ar.len(), hdr_unused);
+    push_ar_header(&mut thin_ar, &format!("/{off_unused}"), unused_obj.len());
+
+    let thin_ar_path = dir.join("libthin.a");
+    fs::write(&thin_ar_path, &thin_ar).unwrap();
+
+    // Lazy link: extracts `thin_used_fn`, skips `thin_unused_fn`.
+    let lazy_specs = [
+        InputSpec {
+            input: MappedInput::from_vec("main.o", main_obj.clone()),
+            as_needed: None,
+            whole_archive: false,
+        },
+        InputSpec {
+            input: MappedInput::from_file(&thin_ar_path).unwrap(),
+            as_needed: None,
+            whole_archive: false,
+        },
+    ];
+    let lazy_out = link_input_specs(&lazy_specs, &LinkerConfig::default(), false).unwrap();
+    let lazy_elf = Elf::parse(&lazy_out.bytes);
+    assert!(lazy_elf.symtab.iter().any(|s| s.name == "thin_used_fn"));
+    assert!(!lazy_elf.symtab.iter().any(|s| s.name == "thin_unused_fn"));
+
+    // `--whole-archive` on thin archive: eagerly includes BOTH external members!
+    let whole_specs = [
+        InputSpec {
+            input: MappedInput::from_vec("main.o", main_obj.clone()),
+            as_needed: None,
+            whole_archive: false,
+        },
+        InputSpec {
+            input: MappedInput::from_file(&thin_ar_path).unwrap(),
+            as_needed: None,
+            whole_archive: true,
+        },
+    ];
+    let whole_out = link_input_specs(&whole_specs, &LinkerConfig::default(), false).unwrap();
+    let whole_elf = Elf::parse(&whole_out.bytes);
+    assert!(whole_elf.symtab.iter().any(|s| s.name == "thin_used_fn"));
+    assert!(whole_elf.symtab.iter().any(|s| s.name == "thin_unused_fn"));
+
+    // 2. `/SYM64/` 64-bit big-endian symbol table archive verification via `ArchiveFile`.
+    let sym64_body_len = 8 + 8 + b"thin_used_fn\0".len();
+    let sym64_mem_hdr = 8 + 60 + sym64_body_len + (sym64_body_len & 1);
+    let mut sym64_body = Vec::with_capacity(sym64_body_len);
+    sym64_body.extend_from_slice(&1u64.to_be_bytes());
+    sym64_body.extend_from_slice(&(sym64_mem_hdr as u64).to_be_bytes());
+    sym64_body.extend_from_slice(b"thin_used_fn\0");
+
+    let mut sym64_ar = b"!<arch>\n".to_vec();
+    push_ar_header(&mut sym64_ar, "/SYM64/", sym64_body.len());
+    sym64_ar.extend_from_slice(&sym64_body);
+    if sym64_ar.len() & 1 == 1 {
+        sym64_ar.push(b'\n');
+    }
+    assert_eq!(sym64_ar.len(), sym64_mem_hdr);
+    push_ar_header(&mut sym64_ar, "used64.o/", used_obj.len());
+    sym64_ar.extend_from_slice(&used_obj);
+    if sym64_ar.len() & 1 == 1 {
+        sym64_ar.push(b'\n');
+    }
+
+    let _ = IngestOptions::default();
+    let sym64_out = link_raw_inputs(
+        &[
+            RawInput {
+                name: "main.o".to_string(),
+                bytes: main_obj,
+            },
+            RawInput {
+                name: "libsym64.a".to_string(),
+                bytes: sym64_ar,
+            },
+        ],
+        &LinkerConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        Elf::parse(&sym64_out.bytes)
+            .symtab
+            .iter()
+            .any(|s| s.name == "thin_used_fn")
+    );
 }

@@ -20,13 +20,14 @@
 //! 5. **`nvcc_persona`**: driver persona detection from `argv[0]` and the `nvcc --version` and
 //!    `nvcc -v` text CMake parses to identify `CMAKE_CUDA_COMPILER_ID="NVIDIA"`.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod cli;
 pub mod coalescer;
 pub mod depfile;
 pub mod fatbin;
 pub mod hosted;
+pub mod mmap_blob;
 pub mod nvcc_persona;
 pub mod standards;
 pub mod vfs_hash;
@@ -68,7 +69,8 @@ pub use nvcc_persona::{
     format_nvcc_version_banner, format_nvcc_version_banner_for,
 };
 pub use standards::{LanguageFamily, LanguageStandard, StandardFeatures};
+pub use mmap_blob::{VFS_MMAP_MIN_FILE_SIZE, VfsBytes};
 pub use vfs_hash::{
-    Blake3Hasher128, ClosureIncludeInput, ContentDigest128, ContentHashedVfs, SipHasher13_128,
-    VfsBlob, VfsStats, hash128_bytes, hash128_domain,
+    BLAKE3_RAYON_MIN_BYTES, Blake3Hasher128, ClosureIncludeInput, ContentDigest128,
+    ContentHashedVfs, SipHasher13_128, VfsBlob, VfsStats, hash128_bytes, hash128_domain,
 };

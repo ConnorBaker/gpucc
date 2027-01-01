@@ -49,14 +49,12 @@ fn is_gp_int_or_ptr(ty: MirType) -> bool {
     )
 }
 
-fn fnv1a_64(seed: &str, extra: u64) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    let extra_bytes = extra.to_le_bytes();
-    for &b in seed.as_bytes().iter().chain(extra_bytes.iter()) {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
+fn fx_fingerprint_64(seed: &str, extra: u64) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write(seed.as_bytes());
+    h.write_u64(extra);
+    h.finish()
 }
 
 fn itanium_symbol_matches_unqualified(sym: &str, unqual: &str) -> bool {
@@ -598,7 +596,7 @@ pub fn lower_tu_host_asm_module(
         return Ok(None);
     }
     let as_arch = map_as_arch(ir_arch)?;
-    let tu_hash = fnv1a_64(tu_seed, host_mir.content_fingerprint());
+    let tu_hash = fx_fingerprint_64(tu_seed, host_mir.content_fingerprint());
     let mut asm_src = String::new();
 
     for top in top_level_asms {

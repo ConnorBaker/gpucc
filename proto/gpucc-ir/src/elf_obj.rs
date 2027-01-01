@@ -1,7 +1,8 @@
 //! Unified standard ELF64 relocatable object (`.o`) emitter for `EM_AARCH64` (`183`) and
-//! `EM_X86_64` (`62`) backed by `object::elf` Pod headers/tables and direct structured
+//! `EM_X86_64` (`62`) backed by [`object::write::elf::Writer`] and direct structured
 //! [`gpucc_as::Module`] fusion (zero post-hoc ELF64 binary surgery).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 
@@ -9,20 +10,21 @@ use gpucc_as::{
     Binding as AsBinding, Module as AssembledModule, RelocTarget as AsRelocTarget,
     SymbolSection as AsSymbolSection,
 };
-use object::elf::{
-    ELFCLASS64, ELFDATA2LSB, ELFMAG, ET_REL, EV_CURRENT, FileHeader64, GRP_COMDAT, Ident, Rela64,
-    SHN_ABS, SHN_COMMON, SHN_LORESERVE, SHN_UNDEF, SHN_XINDEX, SHT_GROUP, SHT_NULL, SHT_PROGBITS,
-    SHT_RELA, SHT_STRTAB, SHT_SYMTAB, SHT_SYMTAB_SHNDX, STB_GLOBAL, STB_LOCAL, STB_WEAK, STT_FILE,
-    STT_FUNC, STT_NOTYPE, STT_OBJECT, STT_SECTION, STT_TLS, SectionHeader64, Sym64,
-};
+use object::Endianness;
 pub use object::elf::{
     ELFOSABI_GNU, ELFOSABI_NONE, EM_AARCH64, EM_X86_64, R_AARCH64_ABS64,
     R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
     R_AARCH64_CALL26, R_AARCH64_LD64_GOT_LO12_NC, R_X86_64_64, R_X86_64_GOTPCREL, R_X86_64_PC32,
     R_X86_64_PLT32, SHT_FINI_ARRAY, SHT_INIT_ARRAY, SHT_NOBITS,
 };
-use object::pod::{bytes_of, bytes_of_slice};
-use object::{I64, LittleEndian as LE, U16, U32, U64};
+use object::elf::{
+    ET_REL, Rela64, SHN_ABS, SHN_COMMON, SHN_UNDEF, SHT_PROGBITS, SHT_RELA, STB_GLOBAL,
+    STB_LOCAL, STB_WEAK, STT_FILE, STT_FUNC, STT_NOTYPE, STT_OBJECT, STT_SECTION, STT_TLS,
+};
+use object::write::StringId;
+use object::write::elf::{
+    FileHeader, Rel, SectionHeader, SectionIndex, Sym, SymbolIndex, Writer,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::hir::{
@@ -102,6 +104,38 @@ pub struct EmbeddedFatbin {
 struct RodataStrEntry {
     offset: u64,
     size: u64,
+}
+
+struct PendingSym {
+    name: String,
+    info: u8,
+    other: u8,
+    section: Option<SectionIndex>,
+    shndx: u16,
+    value: u64,
+    size: u64,
+}
+
+enum PreSymtabSec<'a> {
+    Regular {
+        name: Cow<'a, str>,
+        sh_type: u32,
+        sh_flags: u64,
+        align: u64,
+        entsize: u64,
+        sh_size: u64,
+        bytes: Option<Cow<'a, [u8]>>,
+    },
+    ComdatGroup {
+        group_idx: usize,
+    },
+}
+
+struct PlannedRela {
+    name: String,
+    target_sec: SectionIndex,
+    extra_flags: u64,
+    relocs: Vec<Rel>,
 }
 
 /// Builder for a standard Linux ELF64 `.o` relocatable object file.
@@ -188,7 +222,7 @@ impl Elf64ObjectBuilder {
     pub fn emit_bytes(&self) -> Vec<u8> {
         struct PlacedGlobal<'a> {
             g: &'a HirGlobalVar,
-            sec_idx: usize,
+            sec_idx: SectionIndex,
             offset: u64,
         }
 
@@ -204,7 +238,9 @@ impl Elf64ObjectBuilder {
         let mut effective_extra_sections: Vec<ExtraSection> = Vec::new();
         // Use the extra-section relocation path for pointers in the TLS image.
         let mut tls_globals = Vec::new();
-        let mut tls_sizes = Vec::new(); // logical sizes, including unmaterialized SHT_NOBITS
+        // TLS occupies the leading extra section slots. Track logical sizes separately
+        // so a .tbss section requires no backing bytes, even during layout.
+        let mut tls_sizes = Vec::new();
         let mut tls_sections = [None; 2];
         let object_type = |g: &HirGlobalVar| if g.section.is_tls() { STT_TLS } else { STT_OBJECT };
 
@@ -262,6 +298,7 @@ impl Elf64ObjectBuilder {
                     if !bss {
                         sec.bytes.resize(off as usize, 0);
                         sec.bytes.extend_from_slice(&g.init_bytes);
+                        sec.bytes.resize(tls_sizes[idx] as usize, 0);
                         sec.relocs.extend(g.relocs.iter().map(|r| ExtraReloc {
                             offset: off + r.offset, r_type: abs64_r_type,
                             target: ExtraRelocTarget::Symbol(r.symbol.clone()), addend: r.addend,
@@ -373,26 +410,93 @@ impl Elf64ObjectBuilder {
             asm_sec_needs_secsym.push(needs_secsym);
         }
 
-        // 4. Assign `usize` ELF section indices (`SHN_XINDEX` engages automatically >= `0xff00`).
+        // 4. Plan pre-`.symtab` sections in creation order (`SectionIndex(1..)`).
         let has_init_array = !has_prioritized_or_fini && !self.init_array_funcs.is_empty();
         let has_fatbin = self.embedded_fatbin.is_some();
-        let has_fatbin_mod_id = self.embedded_fatbin.as_ref().is_some_and(|fb| fb.rdc);
-        let num_funcs = self.funcs.len();
+        let fatbin_mod_bytes: Option<Vec<u8>> = self.embedded_fatbin.as_ref().and_then(|fb| {
+            if !fb.rdc {
+                return None;
+            }
+            let mut raw = fb.module_id.clone().unwrap_or_else(|| "_gpucc_rdc_mod".into()).into_bytes();
+            if !raw.ends_with(&[0]) {
+                raw.push(0);
+            }
+            Some(raw)
+        });
 
-        let func_sec_base: usize = 1;
-        let rodata_str_sec_idx: usize = func_sec_base + num_funcs;
-        let mut sec_cursor: usize = rodata_str_sec_idx + 1;
-        let mut alloc_sec = |present: bool| -> Option<usize> {
-            present.then(|| {
-                let idx = sec_cursor;
-                sec_cursor += 1;
-                idx
+        let mut pre_secs: Vec<PreSymtabSec<'_>> = Vec::new();
+
+        let func_sec_ids: Vec<SectionIndex> = self
+            .funcs
+            .iter()
+            .map(|f| {
+                push_reg_sec(
+                    &mut pre_secs,
+                    Cow::Owned(format!(".text.{}", f.name)),
+                    SHT_PROGBITS,
+                    SHF_ALLOC | SHF_EXECINSTR,
+                    16,
+                    0,
+                    f.code.len() as u64,
+                    Some(Cow::Borrowed(&f.code)),
+                )
             })
-        };
+            .collect();
 
-        let rodata_obj_sec_idx = alloc_sec(!rodata_globals.is_empty());
-        let data_sec_idx = alloc_sec(!data_globals.is_empty());
-        let bss_sec_idx = alloc_sec(!bss_globals.is_empty());
+        let (rstr_flags, rstr_ent) = if self.rodata_has_embedded_nul {
+            (SHF_ALLOC, 0)
+        } else {
+            (SHF_ALLOC | SHF_MERGE | SHF_STRINGS, 1)
+        };
+        let rodata_str_sec_idx = push_reg_sec(
+            &mut pre_secs,
+            Cow::Borrowed(".rodata.str1.1"),
+            SHT_PROGBITS,
+            rstr_flags,
+            1,
+            rstr_ent,
+            self.rodata_str.len() as u64,
+            Some(Cow::Borrowed(&self.rodata_str)),
+        );
+
+        let rodata_obj_sec_idx = (!rodata_globals.is_empty()).then(|| {
+            let sz = rodata_obj_bytes.len() as u64;
+            push_reg_sec(
+                &mut pre_secs,
+                Cow::Borrowed(".rodata"),
+                SHT_PROGBITS,
+                SHF_ALLOC,
+                rodata_obj_align,
+                0,
+                sz,
+                Some(Cow::Owned(rodata_obj_bytes)),
+            )
+        });
+        let data_sec_idx = (!data_globals.is_empty()).then(|| {
+            let sz = data_bytes.len() as u64;
+            push_reg_sec(
+                &mut pre_secs,
+                Cow::Borrowed(".data"),
+                SHT_PROGBITS,
+                SHF_ALLOC | SHF_WRITE,
+                data_align,
+                0,
+                sz,
+                Some(Cow::Owned(data_bytes)),
+            )
+        });
+        let bss_sec_idx = (!bss_globals.is_empty()).then(|| {
+            push_reg_sec(
+                &mut pre_secs,
+                Cow::Borrowed(".bss"),
+                SHT_NOBITS,
+                SHF_ALLOC | SHF_WRITE,
+                bss_align,
+                0,
+                bss_size,
+                None,
+            )
+        });
 
         let mut placed_globals: Vec<PlacedGlobal<'_>> = Vec::new();
         for (opt_idx, list) in [
@@ -407,61 +511,152 @@ impl Elf64ObjectBuilder {
             }
         }
 
-        let init_array_sec_idx = alloc_sec(has_init_array);
-        let fatbin_sec_idx = alloc_sec(has_fatbin);
-        let fatbin_mod_sec_idx = alloc_sec(has_fatbin_mod_id);
-        let fatbin_seg_sec_idx = alloc_sec(has_fatbin);
+        let init_array_sec_idx = has_init_array.then(|| {
+            let sz = self.init_array_funcs.len() * 8;
+            push_reg_sec(
+                &mut pre_secs,
+                Cow::Borrowed(".init_array"),
+                SHT_INIT_ARRAY,
+                SHF_ALLOC | SHF_WRITE,
+                8,
+                8,
+                sz as u64,
+                Some(Cow::Owned(vec![0u8; sz])),
+            )
+        });
 
-        let extra_sec_base: usize = sec_cursor;
-        for (g, idx, offset) in tls_globals {
-            placed_globals.push(PlacedGlobal { g, sec_idx: extra_sec_base + idx, offset });
-        }
-        sec_cursor += extra_sections.len();
-        let extras_with_relocs: Vec<usize> = (0..extra_sections.len())
-            .filter(|&i| !extra_sections[i].relocs.is_empty())
+        let (fatbin_sec_idx, fatbin_mod_sec_idx, fatbin_seg_sec_idx) =
+            if let Some(fb) = &self.embedded_fatbin {
+                let fb_nm = if fb.rdc { "__nv_relfatbin" } else { ".nv_fatbin" };
+                let fb_idx = push_reg_sec(
+                    &mut pre_secs,
+                    Cow::Borrowed(fb_nm),
+                    SHT_PROGBITS,
+                    SHF_ALLOC | SHF_GNU_RETAIN,
+                    8,
+                    0,
+                    fb.fatbin_bytes.len() as u64,
+                    Some(Cow::Borrowed(&fb.fatbin_bytes)),
+                );
+                let mod_idx = fatbin_mod_bytes.as_ref().map(|mb| {
+                    push_reg_sec(
+                        &mut pre_secs,
+                        Cow::Borrowed("__nv_module_id"),
+                        SHT_PROGBITS,
+                        SHF_ALLOC | SHF_GNU_RETAIN,
+                        32,
+                        0,
+                        mb.len() as u64,
+                        Some(Cow::Borrowed(mb)),
+                    )
+                });
+                let mut wrapper = vec![0u8; 24];
+                wrapper[0..4].copy_from_slice(&FATBINC_MAGIC.to_le_bytes());
+                wrapper[4..8].copy_from_slice(&FATBINC_VERSION.to_le_bytes());
+                let seg_idx = push_reg_sec(
+                    &mut pre_secs,
+                    Cow::Borrowed(".nvFatBinSegment"),
+                    SHT_PROGBITS,
+                    SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN,
+                    8,
+                    0,
+                    24,
+                    Some(Cow::Owned(wrapper)),
+                );
+                (Some(fb_idx), mod_idx, Some(seg_idx))
+            } else {
+                (None, None, None)
+            };
+
+        let extra_sec_ids: Vec<SectionIndex> = extra_sections
+            .iter()
+            .enumerate()
+            .map(|(idx, sec)| {
+                let entsize = if matches!(sec.sh_type, SHT_INIT_ARRAY | SHT_FINI_ARRAY) { 8 } else { 0 };
+                let size = sec.bytes.len() as u64;
+                let (sh_size, bytes) = if sec.sh_type == SHT_NOBITS {
+                    (tls_sizes.get(idx).copied().unwrap_or(size), None)
+                } else {
+                    (size, Some(Cow::Borrowed(sec.bytes.as_slice())))
+                };
+                push_reg_sec(
+                    &mut pre_secs,
+                    Cow::Borrowed(&sec.name),
+                    sec.sh_type,
+                    sec.sh_flags,
+                    sec.align,
+                    entsize,
+                    sh_size,
+                    bytes,
+                )
+            })
             .collect();
+        for (g, idx, offset) in tls_globals {
+            placed_globals.push(PlacedGlobal { g, sec_idx: extra_sec_ids[idx], offset });
+        }
 
-        let asm_group_sec_base: usize = sec_cursor;
-        sec_cursor += asm_groups.len();
-        let asm_sec_base: usize = sec_cursor;
-        sec_cursor += kept_asm_secs.len();
+        let mut asm_group_sec_ids = Vec::with_capacity(asm_groups.len());
+        for group_idx in 0..asm_groups.len() {
+            let idx = SectionIndex((pre_secs.len() + 1) as u32);
+            pre_secs.push(PreSymtabSec::ComdatGroup { group_idx });
+            asm_group_sec_ids.push(idx);
+        }
 
-        let mut asm_sec_elf_idx: Vec<Vec<Option<usize>>> = self
+        let mut asm_sec_elf_idx: Vec<Vec<Option<SectionIndex>>> = self
             .asm_modules
             .iter()
             .map(|m| vec![None; m.sections.len()])
             .collect();
-        for (k, &(mod_i, si)) in kept_asm_secs.iter().enumerate() {
-            asm_sec_elf_idx[mod_i][si] = Some(asm_sec_base + k);
+        let mut kept_asm_sec_ids = Vec::with_capacity(kept_asm_secs.len());
+        for &(mod_i, si) in &kept_asm_secs {
+            let s = &self.asm_modules[mod_i].sections[si];
+            let idx = SectionIndex((pre_secs.len() + 1) as u32);
+            let (sh_size, bytes) = if s.kind == SHT_NOBITS {
+                (s.size, None)
+            } else {
+                (s.data.len() as u64, Some(Cow::Borrowed(s.data.as_slice())))
+            };
+            pre_secs.push(PreSymtabSec::Regular {
+                name: Cow::Borrowed(&s.name),
+                sh_type: s.kind,
+                sh_flags: s.flags,
+                align: s.align.max(1),
+                entsize: s.entsize,
+                sh_size,
+                bytes,
+            });
+            asm_sec_elf_idx[mod_i][si] = Some(idx);
+            kept_asm_sec_ids.push(idx);
         }
-        let asm_secs_with_relocs: Vec<usize> = (0..kept_asm_secs.len())
-            .filter(|&k| {
-                let (mod_i, si) = kept_asm_secs[k];
-                !self.asm_modules[mod_i].sections[si].relocs.is_empty()
-            })
-            .collect();
 
-        let gnustack_sec_idx: usize = sec_cursor;
-        let symtab_sec_idx: usize = gnustack_sec_idx + 1;
+        pre_secs.push(PreSymtabSec::Regular {
+            name: Cow::Borrowed(".note.GNU-stack"),
+            sh_type: SHT_PROGBITS,
+            sh_flags: gnustack_flags,
+            align: 1,
+            entsize: 0,
+            sh_size: 0,
+            bytes: Some(Cow::Borrowed(&[])),
+        });
 
         // 5. Build unified `.symtab` (`PART A`: `STB_LOCAL < sh_info`; `PART B`: `>= sh_info`).
-        let mut syms: Vec<(String, Sym64<LE>, u32)> = Vec::new();
+        let mut syms: Vec<PendingSym> = Vec::new();
         let mut sym_index_by_name: FxHashMap<String, u32> = FxHashMap::default();
         let mut defined_set: FxHashSet<String> = FxHashSet::default();
-        let push_sym = |syms: &mut Vec<(String, Sym64<LE>, u32)>,
+        let push_sym = |syms: &mut Vec<PendingSym>,
                         name: String,
                         info: u8,
                         other: u8,
-                        sec_opt: Result<usize, u16>,
+                        sec_opt: Result<SectionIndex, u16>,
                         value: u64,
                         size: u64|
          -> u32 {
             let idx = syms.len() as u32;
-            let (shndx, xsh) = match sec_opt {
-                Ok(sec_ndx) => encode_shndx(sec_ndx),
-                Err(sp) => (sp, 0),
+            let (section, shndx) = match sec_opt {
+                Ok(sec_ndx) => (Some(sec_ndx), 0),
+                Err(sp) => (None, sp),
             };
-            syms.push((name, sym64(0, info, other, shndx, value, size), xsh));
+            syms.push(PendingSym { name, info, other, section, shndx, value, size });
             idx
         };
 
@@ -485,31 +680,31 @@ impl Elf64ObjectBuilder {
         }
 
         let sec_sym_info = sym_info(STB_LOCAL, STT_SECTION);
-        let mut func_sec_sym_ids: Vec<u32> = Vec::with_capacity(num_funcs);
+        let mut func_sec_sym_ids = Vec::with_capacity(self.funcs.len());
         let mut func_idx_by_name: FxHashMap<&str, usize> = FxHashMap::default();
         for (f_idx, f) in self.funcs.iter().enumerate() {
             func_idx_by_name.entry(f.name.as_str()).or_insert(f_idx);
-            func_sec_sym_ids.push(push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(func_sec_base + f_idx), 0, 0));
+            func_sec_sym_ids.push(push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(func_sec_ids[f_idx]), 0, 0));
         }
         push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(rodata_str_sec_idx), 0, 0);
-        for opt_sec in [rodata_obj_sec_idx, data_sec_idx, bss_sec_idx].into_iter().flatten() {
-            push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(opt_sec), 0, 0);
+        for sec_idx in [rodata_obj_sec_idx, data_sec_idx, bss_sec_idx].into_iter().flatten() {
+            push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(sec_idx), 0, 0);
         }
 
         let mut fatbin_sec_sym_idx: u32 = 0;
         for (k, opt_sec) in [fatbin_sec_idx, fatbin_seg_sec_idx, fatbin_mod_sec_idx].into_iter().enumerate() {
-            let Some(sec) = opt_sec else { continue };
-            let sid = push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(sec), 0, 0);
+            let Some(sec_idx) = opt_sec else { continue };
+            let sid = push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(sec_idx), 0, 0);
             if k == 0 {
                 fatbin_sec_sym_idx = sid;
             }
         }
 
-        let mut extra_sec_sym_ids: Vec<u32> = Vec::with_capacity(extra_sections.len());
+        let mut extra_sec_sym_ids = Vec::with_capacity(extra_sections.len());
         let mut extra_idx_by_name: FxHashMap<&str, usize> = FxHashMap::default();
         for (k, sec) in extra_sections.iter().enumerate() {
             extra_idx_by_name.entry(sec.name.as_str()).or_insert(k);
-            extra_sec_sym_ids.push(push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(extra_sec_base + k), 0, 0));
+            extra_sec_sym_ids.push(push_sym(&mut syms, String::new(), sec_sym_info, 0, Ok(extra_sec_ids[k]), 0, 0));
         }
 
         let mut asm_sec_sym_ids: Vec<Vec<u32>> = self
@@ -523,20 +718,24 @@ impl Elf64ObjectBuilder {
             }
         }
 
-        let mut rodata_str_sym_ids: Vec<u32> = Vec::with_capacity(self.rodata_entries.len());
-        for (i, entry) in self.rodata_entries.iter().enumerate() {
-            rodata_str_sym_ids.push(push_sym(
-                &mut syms, format!(".LC{i}"), sym_info(STB_LOCAL, STT_OBJECT),
-                0, Ok(rodata_str_sec_idx), entry.offset, entry.size,
-            ));
-        }
+        let rodata_str_sym_ids: Vec<u32> = self
+            .rodata_entries
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                push_sym(
+                    &mut syms, format!(".LC{i}"), sym_info(STB_LOCAL, STT_OBJECT),
+                    0, Ok(rodata_str_sec_idx), entry.offset, entry.size,
+                )
+            })
+            .collect();
 
         // Pre-index defined symbols across host IR and `asm_modules` before resolving aliases / `.symver`.
-        let mut defined_sym_meta: FxHashMap<String, (usize, u64, u64, u8, u8)> = FxHashMap::default();
+        let mut defined_sym_meta: FxHashMap<String, (SectionIndex, u64, u64, u8, u8)> = FxHashMap::default();
         for (f_idx, f) in self.funcs.iter().enumerate() {
             defined_sym_meta.insert(
                 f.name.clone(),
-                (func_sec_base + f_idx, 0, f.code.len() as u64, STT_FUNC, map_linkage(f.linkage)),
+                (func_sec_ids[f_idx], 0, f.code.len() as u64, STT_FUNC, map_linkage(f.linkage)),
             );
         }
         for pg in &placed_globals {
@@ -562,8 +761,7 @@ impl Elf64ObjectBuilder {
                             *existing = (elf_sec, s.value, s.size, s.kind, bind);
                         }
                         None => {
-                            defined_sym_meta
-                                .insert(s.name.clone(), (elf_sec, s.value, s.size, s.kind, bind));
+                            defined_sym_meta.insert(s.name.clone(), (elf_sec, s.value, s.size, s.kind, bind));
                         }
                         Some(_) => {}
                     }
@@ -571,8 +769,8 @@ impl Elf64ObjectBuilder {
             }
         }
 
-        let mut resolved_local_aliases: Vec<(String, usize, u64, u64, u8, u8)> = Vec::new();
-        let mut resolved_global_aliases: Vec<(String, u8, usize, u64, u64, u8, u8)> = Vec::new();
+        let mut resolved_local_aliases: Vec<(String, SectionIndex, u64, u64, u8, u8)> = Vec::new();
+        let mut resolved_global_aliases: Vec<(String, u8, SectionIndex, u64, u64, u8, u8)> = Vec::new();
         let mut symver_undef_renames: FxHashMap<String, String> = FxHashMap::default();
         if !self.symbol_aliases.is_empty() {
             let alias_map: FxHashMap<&str, &HirSymbolAlias> = self
@@ -637,7 +835,7 @@ impl Elf64ObjectBuilder {
             if f.linkage == SymLinkage::Local {
                 let sid = push_sym(
                     &mut syms, f.name.clone(), sym_info(STB_LOCAL, STT_FUNC),
-                    0, Ok(func_sec_base + f_idx), 0, f.code.len() as u64,
+                    0, Ok(func_sec_ids[f_idx]), 0, f.code.len() as u64,
                 );
                 sym_index_by_name.insert(f.name.clone(), sid);
                 defined_set.insert(f.name.clone());
@@ -662,7 +860,7 @@ impl Elf64ObjectBuilder {
             defined_set.insert(emit_name);
         }
 
-        let conv_asm_sec = |mod_i: usize, sec: AsSymbolSection| -> Option<Result<usize, u16>> {
+        let conv_asm_sec = |mod_i: usize, sec: AsSymbolSection| -> Option<Result<SectionIndex, u16>> {
             match sec {
                 AsSymbolSection::Undefined => None,
                 AsSymbolSection::Absolute => Some(Err(SHN_ABS)),
@@ -709,16 +907,6 @@ impl Elf64ObjectBuilder {
             }
         }
 
-        let fatbin_mod_bytes: Option<Vec<u8>> = self.embedded_fatbin.as_ref().and_then(|fb| {
-            if !fb.rdc {
-                return None;
-            }
-            let mut raw = fb.module_id.clone().unwrap_or_else(|| "_gpucc_rdc_mod".into()).into_bytes();
-            if !raw.ends_with(&[0]) {
-                raw.push(0);
-            }
-            Some(raw)
-        });
         if let (Some(mod_sec), Some(mod_bytes)) = (fatbin_mod_sec_idx, &fatbin_mod_bytes) {
             push_sym(
                 &mut syms, "__nv_module_id_str".into(), sym_info(STB_LOCAL, STT_OBJECT),
@@ -747,7 +935,7 @@ impl Elf64ObjectBuilder {
             AsmSymbol(usize, usize),
             ByName(String),
         }
-        let mut group_sym_sources: Vec<GroupSymSource> = Vec::with_capacity(asm_groups.len());
+        let mut group_sym_sources = Vec::with_capacity(asm_groups.len());
         for (gi, (mod_i, sig)) in asm_groups.iter().enumerate() {
             if let Some(pos) = self.asm_modules[*mod_i].symbols.iter().position(|s| &s.name == sig) {
                 group_sym_sources.push(GroupSymSource::AsmSymbol(*mod_i, pos));
@@ -756,7 +944,7 @@ impl Elf64ObjectBuilder {
             } else {
                 let sid = push_sym(
                     &mut syms, sig.clone(), sym_info(STB_LOCAL, STT_NOTYPE),
-                    0, Ok(asm_group_sec_base + gi), 0, 0,
+                    0, Ok(asm_group_sec_ids[gi]), 0, 0,
                 );
                 group_sym_sources.push(GroupSymSource::LocalSynthesized(sid));
             }
@@ -772,7 +960,7 @@ impl Elf64ObjectBuilder {
             let vis = self.sym_visibilities.get(&f.name).copied().unwrap_or_default() as u8;
             let sid = push_sym(
                 &mut syms, f.name.clone(), sym_info(map_linkage(f.linkage), STT_FUNC),
-                vis, Ok(func_sec_base + f_idx), 0, f.code.len() as u64,
+                vis, Ok(func_sec_ids[f_idx]), 0, f.code.len() as u64,
             );
             sym_index_by_name.insert(f.name.clone(), sid);
             defined_set.insert(f.name.clone());
@@ -818,13 +1006,17 @@ impl Elf64ObjectBuilder {
                     && existing_idx >= first_non_local_sym
                 {
                     let slot = &mut syms[existing_idx as usize];
-                    if (slot.1.st_info >> 4) == STB_WEAK && bind == STB_GLOBAL {
-                        let (shndx, xsh) = match sec_opt {
-                            Ok(sec_ndx) => encode_shndx(sec_ndx),
-                            Err(sp) => (sp, 0),
+                    if (slot.info >> 4) == STB_WEAK && bind == STB_GLOBAL {
+                        let (section, shndx) = match sec_opt {
+                            Ok(sec_ndx) => (Some(sec_ndx), 0),
+                            Err(sp) => (None, sp),
                         };
-                        slot.1 = sym64(0, sym_info(bind, s.kind), vis, shndx, s.value, s.size);
-                        slot.2 = xsh;
+                        slot.info = sym_info(bind, s.kind);
+                        slot.other = vis;
+                        slot.section = section;
+                        slot.shndx = shndx;
+                        slot.value = s.value;
+                        slot.size = s.size;
                     }
                     asm_sym_elf_idx[mod_i][sym_k] = existing_idx;
                     continue;
@@ -940,376 +1132,372 @@ impl Elf64ObjectBuilder {
             }
         }
 
-        let need_symtab_shndx = syms.iter().any(|&(_, _, xsh)| xsh != 0);
-        let strtab_sec_idx = symtab_sec_idx + 1 + usize::from(need_symtab_shndx);
-        let rela_sec_base = strtab_sec_idx + 1;
-
-        let mut strtab = Strtab::new();
-        let mut xindex_words: Vec<U32<LE>> = Vec::with_capacity(if need_symtab_shndx { syms.len() } else { 0 });
-        let raw_syms: Vec<Sym64<LE>> = syms
-            .into_iter()
-            .map(|(nm, mut sym, xsh)| {
-                sym.st_name = U32::new(LE, strtab.add(&nm));
-                if need_symtab_shndx {
-                    xindex_words.push(U32::new(LE, xsh));
-                }
-                sym
-            })
-            .collect();
-        let symtab_bytes = bytes_of_slice(&raw_syms).to_vec();
-
-        // 6. Build all `Rela64<LE>` and `SHT_GROUP` payloads via `object::pod`.
-        let funcs_with_relocs: Vec<usize> = (0..num_funcs)
-            .filter(|&i| !self.funcs[i].relocs.is_empty())
-            .collect();
-        let has_rela_data = !data_relocs.is_empty();
-        let asm_rela_sec_base = rela_sec_base
-            + funcs_with_relocs.len()
-            + usize::from(has_rela_data)
-            + usize::from(has_init_array)
-            + usize::from(has_fatbin)
-            + extras_with_relocs.len();
-        let mut asm_rela_elf_idx: Vec<Option<usize>> = vec![None; kept_asm_secs.len()];
-        for (j, &kept_k) in asm_secs_with_relocs.iter().enumerate() {
-            asm_rela_elf_idx[kept_k] = Some(asm_rela_sec_base + j);
-        }
-
-        let make_rela = |offset: u64, sym_idx: u32, r_type: u32, addend: i64| Rela64 {
-            r_offset: U64::new(LE, offset),
-            r_info: U64::new(LE, ((sym_idx as u64) << 32) | (r_type as u64)),
-            r_addend: I64::new(LE, addend),
-        };
-
-        let rela_payloads: Vec<Vec<u8>> = funcs_with_relocs
-            .iter()
-            .map(|&f_idx| {
-                let relas: Vec<Rela64<LE>> = self.funcs[f_idx]
-                    .relocs
-                    .iter()
-                    .map(|r| {
-                        let sym_idx = match &r.target {
-                            RelocTarget::Symbol(name) => sym_index_by_name[name],
-                            RelocTarget::RodataString(id) => rodata_str_sym_ids[*id as usize],
-                        };
-                        make_rela(r.offset, sym_idx, r.r_type, r.addend)
-                    })
-                    .collect();
-                bytes_of_slice(&relas).to_vec()
-            })
-            .collect();
-
-        let rela_data_payload = if has_rela_data {
-            let relas: Vec<Rela64<LE>> = data_relocs
+        // 6. Plan all `.rela.*` sections uniformly.
+        let mut planned_relas: Vec<PlannedRela> = Vec::new();
+        for (f_idx, f) in self.funcs.iter().enumerate() {
+            if f.relocs.is_empty() {
+                continue;
+            }
+            let relocs = f
+                .relocs
                 .iter()
-                .map(|(off, name, add)| make_rela(*off, sym_index_by_name[name], abs64_r_type, *add))
+                .map(|r| Rel {
+                    r_offset: r.offset,
+                    r_sym: match &r.target {
+                        RelocTarget::Symbol(name) => sym_index_by_name[name],
+                        RelocTarget::RodataString(id) => rodata_str_sym_ids[*id as usize],
+                    },
+                    r_type: r.r_type,
+                    r_addend: r.addend,
+                })
                 .collect();
-            bytes_of_slice(&relas).to_vec()
-        } else {
-            Vec::new()
-        };
-
-        let init_array_rela_bytes = if has_init_array {
-            let relas: Vec<Rela64<LE>> = self
+            planned_relas.push(PlannedRela {
+                name: format!(".rela.text.{}", f.name),
+                target_sec: func_sec_ids[f_idx],
+                extra_flags: 0,
+                relocs,
+            });
+        }
+        if let (false, Some(d_sec)) = (data_relocs.is_empty(), data_sec_idx) {
+            let relocs = data_relocs
+                .iter()
+                .map(|(off, name, add)| Rel {
+                    r_offset: *off,
+                    r_sym: sym_index_by_name[name],
+                    r_type: abs64_r_type,
+                    r_addend: *add,
+                })
+                .collect();
+            planned_relas.push(PlannedRela {
+                name: ".rela.data".into(),
+                target_sec: d_sec,
+                extra_flags: 0,
+                relocs,
+            });
+        }
+        if let Some(ia_sec) = init_array_sec_idx {
+            let relocs = self
                 .init_array_funcs
                 .iter()
                 .enumerate()
-                .map(|(i, c)| make_rela((i as u64) * 8, sym_index_by_name[c], abs64_r_type, 0))
+                .map(|(i, c)| Rel {
+                    r_offset: (i as u64) * 8,
+                    r_sym: sym_index_by_name[c],
+                    r_type: abs64_r_type,
+                    r_addend: 0,
+                })
                 .collect();
-            bytes_of_slice(&relas).to_vec()
-        } else {
-            Vec::new()
-        };
+            planned_relas.push(PlannedRela {
+                name: ".rela.init_array".into(),
+                target_sec: ia_sec,
+                extra_flags: 0,
+                relocs,
+            });
+        }
+        if let Some(seg_sec) = fatbin_seg_sec_idx {
+            planned_relas.push(PlannedRela {
+                name: ".rela.nvFatBinSegment".into(),
+                target_sec: seg_sec,
+                extra_flags: 0,
+                relocs: vec![Rel { r_offset: 8, r_sym: fatbin_sec_sym_idx, r_type: abs64_r_type, r_addend: 0 }],
+            });
+        }
+        for (k, sec) in extra_sections.iter().enumerate() {
+            if sec.relocs.is_empty() {
+                continue;
+            }
+            let relocs = sec
+                .relocs
+                .iter()
+                .map(|r| Rel {
+                    r_offset: r.offset,
+                    r_sym: match &r.target {
+                        ExtraRelocTarget::Symbol(name) => sym_index_by_name[name],
+                        ExtraRelocTarget::FuncSection(name) => func_sec_sym_ids[func_idx_by_name[name.as_str()]],
+                        ExtraRelocTarget::Section(name) => extra_sec_sym_ids[extra_idx_by_name[name.as_str()]],
+                    },
+                    r_type: r.r_type,
+                    r_addend: r.addend,
+                })
+                .collect();
+            planned_relas.push(PlannedRela {
+                name: format!(".rela{}", sec.name),
+                target_sec: extra_sec_ids[k],
+                extra_flags: 0,
+                relocs,
+            });
+        }
 
-        let fatbin_seg_rela_bytes = if has_fatbin {
-            bytes_of(&make_rela(8, fatbin_sec_sym_idx, abs64_r_type, 0)).to_vec()
-        } else {
-            Vec::new()
-        };
+        let mut asm_rela_slot_for_kept: Vec<Option<usize>> = vec![None; kept_asm_secs.len()];
+        for (kept_k, &(mod_i, si)) in kept_asm_secs.iter().enumerate() {
+            let s = &self.asm_modules[mod_i].sections[si];
+            if s.relocs.is_empty() {
+                continue;
+            }
+            let relocs = s
+                .relocs
+                .iter()
+                .map(|r| Rel {
+                    r_offset: r.offset,
+                    r_sym: match r.target {
+                        AsRelocTarget::Symbol(sk) => asm_sym_elf_idx[mod_i][sk],
+                        AsRelocTarget::Section(ck) => asm_sec_sym_ids[mod_i][ck],
+                    },
+                    r_type: r.rtype,
+                    r_addend: r.addend,
+                })
+                .collect();
+            asm_rela_slot_for_kept[kept_k] = Some(planned_relas.len());
+            planned_relas.push(PlannedRela {
+                name: format!(".rela{}", s.name),
+                target_sec: kept_asm_sec_ids[kept_k],
+                extra_flags: s.flags & SHF_GROUP,
+                relocs,
+            });
+        }
 
-        let extra_rela_payloads: Vec<Vec<u8>> = extras_with_relocs
-            .iter()
-            .map(|&k| {
-                let relas: Vec<Rela64<LE>> = extra_sections[k]
-                    .relocs
-                    .iter()
-                    .map(|r| {
-                        let sym_idx = match &r.target {
-                            ExtraRelocTarget::Symbol(name) => sym_index_by_name[name],
-                            ExtraRelocTarget::FuncSection(name) => {
-                                func_sec_sym_ids[func_idx_by_name[name.as_str()]]
+        // 7. Stream entire ELF64 `ET_REL` object via `object::write::elf::Writer`.
+        let mut out = Vec::new();
+        {
+            let mut writer = Writer::new(Endianness::Little, true, &mut out);
+            writer.reserve_file_header();
+            writer.reserve_null_section_index();
+
+            let pre_sec_names: Vec<Option<StringId>> = pre_secs
+                .iter()
+                .enumerate()
+                .map(|(i, sec)| {
+                    let assigned = writer.reserve_section_index();
+                    debug_assert_eq!(assigned.0, (i + 1) as u32);
+                    match sec {
+                        PreSymtabSec::Regular { name, .. } => {
+                            cstr_prefix(name).map(|b| writer.add_section_name(b))
+                        }
+                        PreSymtabSec::ComdatGroup { .. } => Some(writer.add_section_name(b".group")),
+                    }
+                })
+                .collect();
+
+            writer.reserve_null_symbol_index();
+            let mut sym_name_ids = Vec::with_capacity(syms.len());
+            sym_name_ids.push(None);
+            for ps in &syms[1..] {
+                writer.reserve_symbol_index(ps.section);
+                sym_name_ids.push(cstr_prefix(&ps.name).map(|b| writer.add_string(b)));
+            }
+
+            let symtab_index = writer.reserve_symtab_section_index();
+            if writer.symtab_shndx_needed() {
+                writer.reserve_symtab_shndx_section_index();
+            }
+            writer.reserve_strtab_section_index();
+
+            let rela_sec_slots: Vec<(SectionIndex, StringId)> = planned_relas
+                .iter()
+                .map(|pr| {
+                    let idx = writer.reserve_section_index();
+                    let nm = cstr_prefix(&pr.name)
+                        .map(|b| writer.add_section_name(b))
+                        .unwrap_or_else(|| writer.add_section_name(b".rela"));
+                    (idx, nm)
+                })
+                .collect();
+            writer.reserve_shstrtab_section_index();
+
+            let asm_group_infos: Vec<(SymbolIndex, Vec<SectionIndex>)> = asm_groups
+                .iter()
+                .enumerate()
+                .map(|(gi, (mod_i, sig))| {
+                    let mut members = Vec::new();
+                    for (kept_k, &(km, ksi)) in kept_asm_secs.iter().enumerate() {
+                        if km == *mod_i && self.asm_modules[km].sections[ksi].group.as_deref() == Some(sig) {
+                            members.push(kept_asm_sec_ids[kept_k]);
+                            if let Some(r_slot) = asm_rela_slot_for_kept[kept_k] {
+                                members.push(rela_sec_slots[r_slot].0);
                             }
-                            ExtraRelocTarget::Section(name) => {
-                                extra_sec_sym_ids[extra_idx_by_name[name.as_str()]]
-                            }
-                        };
-                        make_rela(r.offset, sym_idx, r.r_type, r.addend)
-                    })
-                    .collect();
-                bytes_of_slice(&relas).to_vec()
-            })
-            .collect();
+                        }
+                    }
+                    let sig_sym = match &group_sym_sources[gi] {
+                        GroupSymSource::LocalSynthesized(sid) => *sid,
+                        GroupSymSource::AsmSymbol(mi, si) => asm_sym_elf_idx[*mi][*si],
+                        GroupSymSource::ByName(name) => sym_index_by_name[name],
+                    };
+                    (SymbolIndex(sig_sym), members)
+                })
+                .collect();
 
-        let asm_rela_payloads: Vec<Vec<u8>> = asm_secs_with_relocs
-            .iter()
-            .map(|&kept_k| {
-                let (mod_i, si) = kept_asm_secs[kept_k];
-                let relas: Vec<Rela64<LE>> = self.asm_modules[mod_i].sections[si]
-                    .relocs
-                    .iter()
-                    .map(|r| {
-                        let sym_idx = match r.target {
-                            AsRelocTarget::Symbol(sk) => asm_sym_elf_idx[mod_i][sk],
-                            AsRelocTarget::Section(ck) => asm_sec_sym_ids[mod_i][ck],
-                        };
-                        make_rela(r.offset, sym_idx, r.rtype, r.addend)
-                    })
-                    .collect();
-                bytes_of_slice(&relas).to_vec()
-            })
-            .collect();
+            let pre_sec_offs: Vec<usize> = pre_secs
+                .iter()
+                .map(|sec| match sec {
+                    PreSymtabSec::Regular { align, bytes, .. } => {
+                        let al = (*align as usize).next_power_of_two();
+                        writer.reserve(bytes.as_ref().map_or(0, |b| b.len()), al)
+                    }
+                    PreSymtabSec::ComdatGroup { group_idx } => {
+                        writer.reserve_comdat(asm_group_infos[*group_idx].1.len())
+                    }
+                })
+                .collect();
 
-        let mut asm_group_payloads: Vec<(u32, Vec<u8>)> = Vec::with_capacity(asm_groups.len());
-        for (gi, (mod_i, sig)) in asm_groups.iter().enumerate() {
-            let mut words = vec![U32::new(LE, GRP_COMDAT)];
-            for (kept_k, &(km, ksi)) in kept_asm_secs.iter().enumerate() {
-                if km == *mod_i && self.asm_modules[km].sections[ksi].group.as_deref() == Some(sig) {
-                    words.push(U32::new(LE, (asm_sec_base + kept_k) as u32));
-                    if let Some(r_elf) = asm_rela_elf_idx[kept_k] {
-                        words.push(U32::new(LE, r_elf as u32));
+            writer.reserve_symtab();
+            writer.reserve_symtab_shndx();
+            writer.reserve_strtab();
+            let rela_offs: Vec<usize> = planned_relas
+                .iter()
+                .map(|pr| writer.reserve_relocations(pr.relocs.len(), true))
+                .collect();
+            writer.reserve_shstrtab();
+            writer.reserve_section_headers();
+
+            writer
+                .write_file_header(&FileHeader {
+                    os_abi: if has_fatbin { ELFOSABI_GNU } else { ELFOSABI_NONE },
+                    abi_version: 0,
+                    e_type: ET_REL,
+                    e_machine: self.machine,
+                    e_entry: 0,
+                    e_flags: 0,
+                })
+                .expect("infallible Vec buffer");
+
+            for sec in &pre_secs {
+                match sec {
+                    PreSymtabSec::Regular { align, bytes, .. } => {
+                        writer.write_align((*align as usize).next_power_of_two());
+                        if let Some(b) = bytes {
+                            writer.write(b);
+                        }
+                    }
+                    PreSymtabSec::ComdatGroup { group_idx } => {
+                        writer.write_comdat_header();
+                        for &entry in &asm_group_infos[*group_idx].1 {
+                            writer.write_comdat_entry(entry);
+                        }
                     }
                 }
             }
-            let sig_sym_idx = match &group_sym_sources[gi] {
-                GroupSymSource::LocalSynthesized(sid) => *sid,
-                GroupSymSource::AsmSymbol(mi, si) => asm_sym_elf_idx[*mi][*si],
-                GroupSymSource::ByName(name) => sym_index_by_name[name],
-            };
-            asm_group_payloads.push((sig_sym_idx, bytes_of_slice(&words).to_vec()));
-        }
 
-        // 7. Assemble `(SectionHeader64<LE>, Vec<u8>)` table and serialize via `object::pod`.
-        let mut shstr = Strtab::new();
-        let mut shdrs: Vec<(SectionHeader64<LE>, Vec<u8>)> =
-            Vec::with_capacity(asm_rela_sec_base + asm_secs_with_relocs.len() + 2);
-        shdrs.push((shdr64(0, SHT_NULL, 0, 0, 0, 0, 0, 0), Vec::new()));
-
-        for f in &self.funcs {
-            let nm = shstr.add(&format!(".text.{}", f.name));
-            shdrs.push((
-                shdr64(nm, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0, 0, 16, 0, f.code.len() as u64),
-                f.code.clone(),
-            ));
-        }
-
-        let (str_flags, str_entsize) = if self.rodata_has_embedded_nul {
-            (SHF_ALLOC, 0)
-        } else {
-            (SHF_ALLOC | SHF_MERGE | SHF_STRINGS, 1)
-        };
-        let nm_rstr = shstr.add(".rodata.str1.1");
-        shdrs.push((
-            shdr64(nm_rstr, SHT_PROGBITS, str_flags, 0, 0, 1, str_entsize, self.rodata_str.len() as u64),
-            self.rodata_str.clone(),
-        ));
-
-        if rodata_obj_sec_idx.is_some() {
-            let (nm, sz) = (shstr.add(".rodata"), rodata_obj_bytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_PROGBITS, SHF_ALLOC, 0, 0, rodata_obj_align, 0, sz), rodata_obj_bytes));
-        }
-        if data_sec_idx.is_some() {
-            let (nm, sz) = (shstr.add(".data"), data_bytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE, 0, 0, data_align, 0, sz), data_bytes));
-        }
-        if bss_sec_idx.is_some() {
-            let nm = shstr.add(".bss");
-            shdrs.push((shdr64(nm, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, 0, 0, bss_align, 0, bss_size), Vec::new()));
-        }
-        if has_init_array {
-            let (nm, sz) = (shstr.add(".init_array"), (self.init_array_funcs.len() as u64) * 8);
-            shdrs.push((shdr64(nm, SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, 0, 0, 8, 8, sz), vec![0u8; sz as usize]));
-        }
-
-        if let Some(fb) = &self.embedded_fatbin {
-            let nm_fb = shstr.add(if fb.rdc { "__nv_relfatbin" } else { ".nv_fatbin" });
-            shdrs.push((
-                shdr64(nm_fb, SHT_PROGBITS, SHF_ALLOC | SHF_GNU_RETAIN, 0, 0, 8, 0, fb.fatbin_bytes.len() as u64),
-                fb.fatbin_bytes.clone(),
-            ));
-            if let Some(mod_bytes) = fatbin_mod_bytes {
-                let (nm_mod, sz) = (shstr.add("__nv_module_id"), mod_bytes.len() as u64);
-                shdrs.push((shdr64(nm_mod, SHT_PROGBITS, SHF_ALLOC | SHF_GNU_RETAIN, 0, 0, 32, 0, sz), mod_bytes));
+            writer.write_null_symbol();
+            for (ps, &name) in syms[1..].iter().zip(&sym_name_ids[1..]) {
+                writer.write_symbol(&Sym {
+                    name,
+                    section: ps.section,
+                    st_info: ps.info,
+                    st_other: ps.other,
+                    st_shndx: ps.shndx,
+                    st_value: ps.value,
+                    st_size: ps.size,
+                });
             }
-            let nm_seg = shstr.add(".nvFatBinSegment");
-            let mut wrapper = vec![0u8; 24];
-            wrapper[0..4].copy_from_slice(&FATBINC_MAGIC.to_le_bytes());
-            wrapper[4..8].copy_from_slice(&FATBINC_VERSION.to_le_bytes());
-            shdrs.push((shdr64(nm_seg, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN, 0, 0, 8, 0, 24), wrapper));
-        }
+            writer.write_symtab_shndx();
+            writer.write_strtab();
 
-        for (idx, sec) in extra_sections.iter().enumerate() {
-            let size = tls_sizes.get(idx).copied().unwrap_or(sec.bytes.len() as u64);
-            let entsize = if matches!(sec.sh_type, SHT_INIT_ARRAY | SHT_FINI_ARRAY) { 8 } else { 0 };
-            let nm = shstr.add(&sec.name);
-            shdrs.push((
-                shdr64(nm, sec.sh_type, sec.sh_flags, 0, 0, sec.align.max(1), entsize, size),
-                sec.bytes.clone(),
-            ));
-        }
-        for (sig_sym_idx, grp_bytes) in asm_group_payloads {
-            let (nm, sz) = (shstr.add(".group"), grp_bytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_GROUP, 0, symtab_sec_idx as u32, sig_sym_idx, 4, 4, sz), grp_bytes));
-        }
-        for &(mod_i, si) in &kept_asm_secs {
-            let s = &self.asm_modules[mod_i].sections[si];
-            let sz = if s.kind == SHT_NOBITS { s.size } else { s.data.len() as u64 };
-            let nm = shstr.add(&s.name);
-            shdrs.push((shdr64(nm, s.kind, s.flags, 0, 0, s.align.max(1), s.entsize, sz), s.data.clone()));
-        }
-
-        let nm_gnustack = shstr.add(".note.GNU-stack");
-        shdrs.push((shdr64(nm_gnustack, SHT_PROGBITS, gnustack_flags, 0, 0, 1, 0, 0), Vec::new()));
-        debug_assert_eq!(shdrs.len(), symtab_sec_idx);
-
-        let nm_symtab = shstr.add(".symtab");
-        shdrs.push((
-            shdr64(
-                nm_symtab, SHT_SYMTAB, 0, strtab_sec_idx as u32, first_non_local_sym,
-                8, size_of::<Sym64<LE>>() as u64, symtab_bytes.len() as u64,
-            ),
-            symtab_bytes,
-        ));
-        if need_symtab_shndx {
-            let (nm_xndx, xndx_bytes) = (shstr.add(".symtab_shndx"), bytes_of_slice(&xindex_words).to_vec());
-            shdrs.push((
-                shdr64(nm_xndx, SHT_SYMTAB_SHNDX, 0, symtab_sec_idx as u32, 0, 4, 4, xndx_bytes.len() as u64),
-                xndx_bytes,
-            ));
-        }
-        let nm_strtab = shstr.add(".strtab");
-        shdrs.push((shdr64(nm_strtab, SHT_STRTAB, 0, 0, 0, 1, 0, strtab.data.len() as u64), strtab.data));
-
-        let rela_ent = size_of::<Rela64<LE>>() as u64;
-        let sym_link = symtab_sec_idx as u32;
-        for (&f_idx, rbytes) in funcs_with_relocs.iter().zip(rela_payloads) {
-            let (nm, sz) = (shstr.add(&format!(".rela.text.{}", self.funcs[f_idx].name)), rbytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_RELA, SHF_INFO_LINK, sym_link, (func_sec_base + f_idx) as u32, 8, rela_ent, sz), rbytes));
-        }
-        if let (true, Some(d_sec)) = (has_rela_data, data_sec_idx) {
-            let (nm, sz) = (shstr.add(".rela.data"), rela_data_payload.len() as u64);
-            shdrs.push((shdr64(nm, SHT_RELA, SHF_INFO_LINK, sym_link, d_sec as u32, 8, rela_ent, sz), rela_data_payload));
-        }
-        if let Some(ia_sec) = init_array_sec_idx {
-            let (nm, sz) = (shstr.add(".rela.init_array"), init_array_rela_bytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_RELA, SHF_INFO_LINK, sym_link, ia_sec as u32, 8, rela_ent, sz), init_array_rela_bytes));
-        }
-        if let Some(seg_sec) = fatbin_seg_sec_idx {
-            let (nm, sz) = (shstr.add(".rela.nvFatBinSegment"), fatbin_seg_rela_bytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_RELA, SHF_INFO_LINK, sym_link, seg_sec as u32, 8, rela_ent, sz), fatbin_seg_rela_bytes));
-        }
-        for (&k, rbytes) in extras_with_relocs.iter().zip(extra_rela_payloads) {
-            let (nm, sz) = (shstr.add(&format!(".rela{}", extra_sections[k].name)), rbytes.len() as u64);
-            shdrs.push((shdr64(nm, SHT_RELA, SHF_INFO_LINK, sym_link, (extra_sec_base + k) as u32, 8, rela_ent, sz), rbytes));
-        }
-        for (&kept_k, rbytes) in asm_secs_with_relocs.iter().zip(asm_rela_payloads) {
-            let (mod_i, si) = kept_asm_secs[kept_k];
-            let s = &self.asm_modules[mod_i].sections[si];
-            let (nm, sz) = (shstr.add(&format!(".rela{}", s.name)), rbytes.len() as u64);
-            shdrs.push((
-                shdr64(nm, SHT_RELA, SHF_INFO_LINK | (s.flags & SHF_GROUP), sym_link, (asm_sec_base + kept_k) as u32, 8, rela_ent, sz),
-                rbytes,
-            ));
-        }
-
-        let nm_shstr = shstr.add(".shstrtab");
-        let shstr_data = shstr.data;
-        shdrs.push((shdr64(nm_shstr, SHT_STRTAB, 0, 0, 0, 1, 0, shstr_data.len() as u64), shstr_data));
-
-        let mut out = vec![0u8; size_of::<FileHeader64<LE>>()];
-        let mut raw_shdrs: Vec<SectionHeader64<LE>> = Vec::with_capacity(shdrs.len());
-        for (mut sh, payload) in shdrs {
-            let ty = sh.sh_type.get(LE);
-            let align = sh.sh_addralign.get(LE).max(1) as usize;
-            if ty != SHT_NULL {
-                align_vec(&mut out, align);
-                sh.sh_offset = U64::new(LE, out.len() as u64);
+            for pr in &planned_relas {
+                writer.write_align_relocation();
+                for rel in &pr.relocs {
+                    writer.write_relocation(true, rel);
+                }
             }
-            if ty != SHT_NULL && ty != SHT_NOBITS {
-                out.extend_from_slice(&payload);
+            writer.write_shstrtab();
+
+            writer.write_null_section_header();
+            for (i, sec) in pre_secs.iter().enumerate() {
+                match sec {
+                    PreSymtabSec::Regular { sh_type, sh_flags, align, entsize, sh_size, .. } => {
+                        writer.write_section_header(&SectionHeader {
+                            name: pre_sec_names[i],
+                            sh_type: *sh_type,
+                            sh_flags: *sh_flags,
+                            sh_addr: 0,
+                            sh_offset: pre_sec_offs[i] as u64,
+                            sh_size: *sh_size,
+                            sh_link: 0,
+                            sh_info: 0,
+                            sh_addralign: *align,
+                            sh_entsize: *entsize,
+                        });
+                    }
+                    PreSymtabSec::ComdatGroup { group_idx } => {
+                        let (sig_sym, ref members) = asm_group_infos[*group_idx];
+                        writer.write_comdat_section_header(
+                            pre_sec_names[i].unwrap(),
+                            symtab_index,
+                            sig_sym,
+                            pre_sec_offs[i],
+                            members.len(),
+                        );
+                    }
+                }
             }
-            raw_shdrs.push(sh);
+
+            writer.write_symtab_section_header(first_non_local_sym);
+            writer.write_symtab_shndx_section_header();
+            writer.write_strtab_section_header();
+
+            let rela_ent = size_of::<Rela64<Endianness>>() as u64;
+            for (j, pr) in planned_relas.iter().enumerate() {
+                if pr.extra_flags == 0 {
+                    writer.write_relocation_section_header(
+                        rela_sec_slots[j].1,
+                        pr.target_sec,
+                        symtab_index,
+                        rela_offs[j],
+                        pr.relocs.len(),
+                        true,
+                    );
+                } else {
+                    writer.write_section_header(&SectionHeader {
+                        name: Some(rela_sec_slots[j].1),
+                        sh_type: SHT_RELA,
+                        sh_flags: SHF_INFO_LINK | pr.extra_flags,
+                        sh_addr: 0,
+                        sh_offset: rela_offs[j] as u64,
+                        sh_size: (pr.relocs.len() as u64) * rela_ent,
+                        sh_link: symtab_index.0,
+                        sh_info: pr.target_sec.0,
+                        sh_addralign: 8,
+                        sh_entsize: rela_ent,
+                    });
+                }
+            }
+
+            writer.write_shstrtab_section_header();
+            debug_assert_eq!(writer.reserved_len(), writer.len());
         }
-
-        let total_shdrs = raw_shdrs.len();
-        let shstr_idx = total_shdrs - 1;
-        let e_shnum = if total_shdrs >= SHN_LORESERVE as usize {
-            raw_shdrs[0].sh_size = U64::new(LE, total_shdrs as u64);
-            0
-        } else {
-            total_shdrs as u16
-        };
-        let e_shstrndx = if shstr_idx >= SHN_LORESERVE as usize {
-            raw_shdrs[0].sh_link = U32::new(LE, shstr_idx as u32);
-            SHN_XINDEX
-        } else {
-            shstr_idx as u16
-        };
-
-        align_vec(&mut out, 8);
-        let shoff = out.len() as u64;
-        out.extend_from_slice(bytes_of_slice(&raw_shdrs));
-
-        let ehdr = FileHeader64 {
-            e_ident: Ident {
-                magic: ELFMAG,
-                class: ELFCLASS64,
-                data: ELFDATA2LSB,
-                version: EV_CURRENT,
-                os_abi: if has_fatbin { ELFOSABI_GNU } else { ELFOSABI_NONE },
-                abi_version: 0,
-                padding: [0; 7],
-            },
-            e_type: U16::new(LE, ET_REL),
-            e_machine: U16::new(LE, self.machine),
-            e_version: U32::new(LE, EV_CURRENT as u32),
-            e_entry: U64::new(LE, 0),
-            e_phoff: U64::new(LE, 0),
-            e_shoff: U64::new(LE, shoff),
-            e_flags: U32::new(LE, 0),
-            e_ehsize: U16::new(LE, size_of::<FileHeader64<LE>>() as u16),
-            e_phentsize: U16::new(LE, 0),
-            e_phnum: U16::new(LE, 0),
-            e_shentsize: U16::new(LE, size_of::<SectionHeader64<LE>>() as u16),
-            e_shnum: U16::new(LE, e_shnum),
-            e_shstrndx: U16::new(LE, e_shstrndx),
-        };
-        out[..size_of::<FileHeader64<LE>>()].copy_from_slice(bytes_of(&ehdr));
         out
     }
 }
 
-struct Strtab {
-    data: Vec<u8>,
-    seen: FxHashMap<String, u32>,
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_reg_sec<'a>(
+    pre_secs: &mut Vec<PreSymtabSec<'a>>,
+    name: Cow<'a, str>,
+    sh_type: u32,
+    sh_flags: u64,
+    align: u64,
+    entsize: u64,
+    sh_size: u64,
+    bytes: Option<Cow<'a, [u8]>>,
+) -> SectionIndex {
+    let idx = SectionIndex((pre_secs.len() + 1) as u32);
+    pre_secs.push(PreSymtabSec::Regular {
+        name,
+        sh_type,
+        sh_flags,
+        align: align.max(1),
+        entsize,
+        sh_size,
+        bytes,
+    });
+    idx
 }
 
-impl Strtab {
-    fn new() -> Self {
-        Self { data: vec![0], seen: FxHashMap::default() }
-    }
-
-    fn add(&mut self, s: &str) -> u32 {
-        if s.is_empty() {
-            return 0;
-        }
-        if let Some(&off) = self.seen.get(s) {
-            return off;
-        }
-        let off = self.data.len() as u32;
-        self.data.extend_from_slice(s.as_bytes());
-        self.data.push(0);
-        self.seen.insert(s.to_string(), off);
-        off
-    }
+#[inline]
+fn cstr_prefix(s: &str) -> Option<&[u8]> {
+    let b = s.as_bytes();
+    let trimmed = b.iter().position(|&c| c == 0).map_or(b, |n| &b[..n]);
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 #[inline]
@@ -1333,53 +1521,6 @@ fn map_as_binding(b: AsBinding) -> u8 {
 #[inline]
 fn sym_info(bind: u8, stype: u8) -> u8 {
     (bind << 4) | (stype & 0xf)
-}
-
-#[inline]
-fn encode_shndx(sec_ndx: usize) -> (u16, u32) {
-    if sec_ndx >= SHN_LORESERVE as usize {
-        (SHN_XINDEX, sec_ndx as u32)
-    } else {
-        (sec_ndx as u16, 0)
-    }
-}
-
-#[inline]
-fn sym64(name: u32, info: u8, other: u8, shndx: u16, value: u64, size: u64) -> Sym64<LE> {
-    Sym64 {
-        st_name: U32::new(LE, name),
-        st_info: info,
-        st_other: other,
-        st_shndx: U16::new(LE, shndx),
-        st_value: U64::new(LE, value),
-        st_size: U64::new(LE, size),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-#[inline]
-fn shdr64(
-    name: u32,
-    ty: u32,
-    flags: u64,
-    link: u32,
-    info: u32,
-    align: u64,
-    entsize: u64,
-    size: u64,
-) -> SectionHeader64<LE> {
-    SectionHeader64 {
-        sh_name: U32::new(LE, name),
-        sh_type: U32::new(LE, ty),
-        sh_flags: U64::new(LE, flags),
-        sh_addr: U64::new(LE, 0),
-        sh_offset: U64::new(LE, 0),
-        sh_size: U64::new(LE, size),
-        sh_link: U32::new(LE, link),
-        sh_info: U32::new(LE, info),
-        sh_addralign: U64::new(LE, align),
-        sh_entsize: U64::new(LE, entsize),
-    }
 }
 
 #[inline]
