@@ -6,6 +6,7 @@ members = [
     "gpucc-ld",
     "gpucc-vk",
     "gpucc-driver",
+    "gpucc-fe",
     "gpucc-ng",
     "gpucc-preproc",
     "gpucc-ehframe",

@@ -15,6 +15,7 @@ gpucc-ld = { path = "../gpucc-ld" }
 gpucc-vk = { path = "../gpucc-vk" }
 gpucc-hal = { path = "../gpucc-hal" }
 gpucc-driver = { path = "../gpucc-driver" }
+gpucc-fe = { path = "../gpucc-fe" }
 gpucc-preproc = { path = "../gpucc-preproc" }
 gpucc-as = { path = "../gpucc-as" }
 rayon.workspace = true

@@ -43,6 +43,7 @@ rustPlatform.buildRustPackage {
       ../proto/gpucc-algebra
       ../proto/gpucc-driver
       ../proto/gpucc-preproc
+      ../proto/gpucc-fe
       ../proto/gpucc-ir
       ../proto/gpucc-ld
       ../proto/gpucc-vk

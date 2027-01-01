@@ -1,25 +1,22 @@
 //! Preprocessed GNU / glibc C & C++ token-stream normalizer for `gpucc-ir`.
 //!
-//! `gpucc-ng -E` always emits the raw, untouched [`gpucc_preproc::PreprocOutput::text`].
+//! The driver bypasses this pass for `-E`.
 //! When compiling to `gpucc-ir`, this pass lowers GNU C/C++ header extensions present in real
 //! Nixpkgs `glibc.dev` (`<stdint.h>`, `<stddef.h>`, `<stdarg.h>`, `<limits.h>`, `<stdio.h>`,
 //! `<stdlib.h>`, ...) into canonical C99 / C++17 source while:
 //! - Extracting top-level `asm("...")` module blocks for in-memory assembly by `gpucc-as`;
 //! - Recording GNU declaration asm-labels (`int foo(int) __asm__("bar");`, glibc `__REDIRECT`)
 //!   for exact ELF symbol renaming on `MirModule`;
-//! - Packing C/C++ bitfield storage units according to the LP64 SysV AMD64 / AAPCS64 ABI into
-//!   hidden backing fields (preserving exact `sizeof` / `alignof` and rejecting unmasked bitfield
-//!   member accesses or non-zero positional initializers);
-//! - Lowering GNU `__mode__(...)` integer width attributes (`register_t`) and rejecting unsupported
-//!   layout-altering attributes (`packed`, over-`aligned`, `_Alignas`, `#pragma pack`, pinned
-//!   local `register ... __asm__("reg")`) with clean diagnostics — NEVER silently miscompiling!
+//! - Preserving layout attributes supported by `gpucc-ir`, lowering `__mode__(...)` integer
+//!   widths, and diagnosing unsupported constructs such as `#pragma pack` and pinned registers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use gpucc_preproc::{PpToken, PpTokenKind, lex_tokens_from_str, render_tokens_to_text};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Normalized TU ready for `gpucc-ir`, plus top-level `asm("...")` blocks and symbol asm-labels.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedIrSource {
     pub source: String,
     pub top_level_asms: Vec<String>,
@@ -236,6 +233,11 @@ pub fn render_asm_tokens_to_text(tokens: &[PpToken]) -> String {
     out
 }
 
+/// Normalize a standalone preprocessed GNU C snippet for the native ABI.
+pub fn normalize_gnu_c_source(source: &str) -> Result<NormalizedIrSource, String> {
+    normalize_text_for_ir(source, "<input>", false)
+}
+
 /// Normalize already-preprocessed source text (`.i` / `.ii` / `.cui`) for `gpucc-ir`.
 pub fn normalize_text_for_ir(
     raw_text: &str,
@@ -252,9 +254,63 @@ pub fn normalize_text_for_ir_with_arch(
     is_cxx: bool,
     is_aarch64: bool,
 ) -> Result<NormalizedIrSource, String> {
-    let tokens = lex_tokens_from_str(raw_text, file_label)
-        .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
+    let is_cuda = is_cxx && (file_label.ends_with(".cu") || file_label.ends_with(".cui"));
+    let tokens = lex_preprocessed_text(raw_text, file_label, is_cuda)?;
     normalize_tokens_for_ir_with_arch(&tokens, is_cxx, is_aarch64)
+}
+
+pub(super) fn lex_preprocessed_text(
+    raw_text: &str,
+    file_label: &str,
+    is_cuda: bool,
+) -> Result<Vec<PpToken>, String> {
+    let mut tokens = lex_tokens_from_str(raw_text, file_label)
+        .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
+    // The standalone lexer (unlike the preprocessor) does not mark directives. Recover
+    // only actual directive lines, not strings or `#` tokens in the middle of a line.
+    for line in tokens.chunk_by_mut(|_, next| !next.starts_line) {
+        if let [hash, keyword, ..] = line
+            && hash.is_punct("#")
+            && is_ident(keyword, "pragma")
+        {
+            for tok in line {
+                tok.pragma_line = true;
+            }
+        }
+    }
+    if is_cuda {
+        restore_cuda_launch_spacing(&mut tokens);
+    }
+    Ok(tokens)
+}
+
+/// `-E` inserts fusion guards into CUDA `<<<` and `>>>`. Remove them only for paired
+/// launch delimiters followed by a call, not `operator<< <T>` or nested template closers.
+fn restore_cuda_launch_spacing(tokens: &mut [PpToken]) {
+    let mut opens = Vec::new();
+    for i in 1..tokens.len() {
+        if tokens[i].pragma_line {
+            continue;
+        }
+        if tokens[i].is_punct(";") {
+            opens.clear();
+        } else if tokens[i - 1].is_punct("<<")
+            && tokens[i].is_punct("<")
+            && !tokens[i].starts_line
+            && i >= 2
+            && !is_ident(&tokens[i - 2], "operator")
+        {
+            opens.push(i);
+        } else if tokens[i - 1].is_punct(">>")
+            && tokens[i].is_punct(">")
+            && !tokens[i].starts_line
+            && tokens.get(i + 1).is_some_and(|t| t.is_punct("("))
+            && let Some(open) = opens.pop()
+        {
+            tokens[open].leading_space = false;
+            tokens[i].leading_space = false;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +319,9 @@ enum BraceContext {
     ExternCBlock,
     NamespaceBlock,
     /// `struct` / `union` / `class` / `enum` definition body.
-    Aggregate { is_system_reserved: bool },
+    Aggregate {
+        is_system_reserved: bool,
+    },
     /// Function body or nested compound statement / initializer block.
     FunctionOrBlock,
 }
@@ -353,9 +411,7 @@ impl ParsedAttrEffects {
                     mk_punct(")", false),
                 ]);
             }
-            if !after_c_record_kw
-                && let Some(ref vis) = self.visibility
-            {
+            if !after_c_record_kw && let Some(ref vis) = self.visibility {
                 items.push(vec![
                     mk_ident("__visibility__", false),
                     mk_punct("(", false),
@@ -439,7 +495,10 @@ fn parse_simple_u64(tokens: &[PpToken]) -> Option<u64> {
         return None;
     };
     let clean = raw.trim_end_matches(['u', 'U', 'l', 'L']);
-    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+    if let Some(hex) = clean
+        .strip_prefix("0x")
+        .or_else(|| clean.strip_prefix("0X"))
+    {
         u64::from_str_radix(hex, 16).ok()
     } else {
         clean.parse::<u64>().ok()
@@ -464,10 +523,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
             continue;
         }
         // Skip C++17 `using gnu :` attribute namespace introducer.
-        if is_ident(&slice[i], "using")
-            && i + 2 < slice.len()
-            && slice[i + 2].is_punct(":")
-        {
+        if is_ident(&slice[i], "using") && i + 2 < slice.len() && slice[i + 2].is_punct(":") {
             i += 3;
             continue;
         }
@@ -528,9 +584,8 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                     eff.vector_size_args = Some(args.to_vec());
                 }
                 _ => {
-                    eff.hard_error = Some(
-                        "`vector_size` attribute requires a byte-size argument".to_string(),
-                    );
+                    eff.hard_error =
+                        Some("`vector_size` attribute requires a byte-size argument".to_string());
                 }
             },
             "weakref" => {
@@ -545,8 +600,9 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
             "alias" => match args_opt.and_then(decode_attr_string_tokens) {
                 Some(t) if !t.is_empty() => eff.alias_target = Some(t),
                 _ => {
-                    eff.hard_error =
-                        Some("`alias` attribute requires a non-empty target symbol string".to_string());
+                    eff.hard_error = Some(
+                        "`alias` attribute requires a non-empty target symbol string".to_string(),
+                    );
                 }
             },
             "symver" => match args_opt.and_then(decode_attr_string_tokens) {
@@ -557,7 +613,9 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                 }
             },
             "visibility" => match args_opt.and_then(decode_attr_string_tokens) {
-                Some(v) if matches!(v.as_str(), "default" | "hidden" | "protected" | "internal") => {
+                Some(v)
+                    if matches!(v.as_str(), "default" | "hidden" | "protected" | "internal") =>
+                {
                     eff.visibility = Some(v);
                 }
                 _ => {
@@ -694,7 +752,9 @@ fn extract_declared_names(decl_tokens: &[PpToken]) -> Vec<String> {
             || is_ident(&decl_tokens[idx], "class"))
             && idx + 1 < n
             && let PpTokenKind::Ident(tag) = &decl_tokens[idx + 1].kind
-            && (idx + 2 == n || decl_tokens[idx + 2].is_punct("{") || decl_tokens[idx + 2].is_punct(";"))
+            && (idx + 2 == n
+                || decl_tokens[idx + 2].is_punct("{")
+                || decl_tokens[idx + 2].is_punct(";"))
         {
             names.push(tag.clone());
         }
@@ -784,7 +844,10 @@ fn extract_declarator_name(decl: &[PpToken]) -> Option<String> {
         // `( * var_name )` variable declarator without trailing parameter list.
         for tok in &decl[lp + 1..end - 1] {
             if let PpTokenKind::Ident(name) = &tok.kind
-                && !matches!(name.as_str(), "const" | "volatile" | "restrict" | "__restrict" | "__restrict__")
+                && !matches!(
+                    name.as_str(),
+                    "const" | "volatile" | "restrict" | "__restrict" | "__restrict__"
+                )
             {
                 return Some(name.clone());
             }
@@ -1011,7 +1074,7 @@ pub fn normalize_tokens_for_ir_with_arch(
     let mut top_level_asms: Vec<String> = Vec::new();
     let mut asm_symbol_renames: HashMap<String, String> = HashMap::new();
     let mut cxx_asm_symbol_renames: Vec<(String, String)> = Vec::new();
-    let mut tainted_layout_idents: HashMap<String, String> = HashMap::new();
+    let mut tainted_layout_idents: FxHashMap<String, String> = FxHashMap::default();
     let mut uses_int128 = false;
 
     let mut brace_stack: Vec<BraceContext> = Vec::new();
@@ -1049,8 +1112,8 @@ pub fn normalize_tokens_for_ir_with_arch(
                 && let Some(rp) = find_matching_close(pline, 3, "(", ")")
             {
                 let args = &pline[4..rp];
-                let benign_reset = args.is_empty()
-                    || (args.len() == 1 && is_ident(&args[0], "pop"));
+                let benign_reset =
+                    args.is_empty() || (args.len() == 1 && is_ident(&args[0], "pop"));
                 if !benign_reset {
                     return Err(
                         "unsupported `#pragma pack(...)`: `gpucc-ir` does not yet emit packed aggregate layouts"
@@ -1228,10 +1291,8 @@ pub fn normalize_tokens_for_ir_with_arch(
                     if cur_decl_tokens.is_empty() {
                         // Top-level module `asm("...");` block for `gpucc-as`.
                         if !is_pure_string_asm {
-                            return Err(
-                                "top-level `asm(...)` must contain only string literal(s)"
-                                    .to_string(),
-                            );
+                            return Err("top-level `asm(...)` must contain only string literal(s)"
+                                .to_string());
                         }
                         let asm_body = decode_pure_strings();
                         let mut rem_asm_lines: Vec<&str> = Vec::new();
@@ -1464,7 +1525,10 @@ pub fn normalize_tokens_for_ir_with_arch(
             && matches!(w0.as_str(), "short" | "int" | "char")
             && i + 1 < n
             && let PpTokenKind::Ident(w1) = &tokens[i + 1].kind
-            && matches!(w1.as_str(), "unsigned" | "signed" | "__signed" | "__signed__")
+            && matches!(
+                w1.as_str(),
+                "unsigned" | "signed" | "__signed" | "__signed__"
+            )
         {
             let sign_kw = if w1 == "unsigned" {
                 "unsigned"
@@ -1570,9 +1634,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                         cur_decl_hazard = Some(haz);
                     }
                 }
-                let sys_res = agg_tag
-                    .as_deref()
-                    .is_some_and(is_system_reserved_ident);
+                let sys_res = agg_tag.as_deref().is_some_and(is_system_reserved_ident);
                 BraceContext::Aggregate {
                     is_system_reserved: sys_res,
                 }
@@ -1652,9 +1714,10 @@ pub fn normalize_tokens_for_ir_with_arch(
             decl_p1_start = p1.len();
             cur_stmt_saw_register = false;
             cur_stmt_starts_with_extern = false;
-            if brace_stack.iter().all(|b| {
-                matches!(b, BraceContext::ExternCBlock | BraceContext::NamespaceBlock)
-            }) {
+            if brace_stack
+                .iter()
+                .all(|b| matches!(b, BraceContext::ExternCBlock | BraceContext::NamespaceBlock))
+            {
                 extern_c_single_decl = false;
             }
             i += 1;
@@ -1668,7 +1731,7 @@ pub fn normalize_tokens_for_ir_with_arch(
 
     // Verify no tainted system-internal `packed`/`aligned` type was actually referenced!
     if !tainted_layout_idents.is_empty() {
-        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut counts: FxHashMap<&str, usize> = FxHashMap::default();
         for tok in &p1 {
             if let PpTokenKind::Ident(id) = &tok.kind
                 && tainted_layout_idents.contains_key(id.as_str())
@@ -1769,7 +1832,7 @@ fn is_std_c_type_ident(name: &str) -> bool {
 /// bitfields, `packed`, `aligned`/`alignas`, and `vector_size` are now lowered natively by
 /// `gpucc_ir::cxx`!).
 fn normalize_cxx_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
-    let mut typedef_names: HashSet<String> = HashSet::new();
+    let mut typedef_names: FxHashSet<String> = FxHashSet::default();
     let n = tokens.len();
 
     for idx in 0..n {
@@ -1837,8 +1900,8 @@ fn normalize_cxx_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
 /// - Names unnamed array parameters in function prototypes (`extern char *tmpnam(char[20]);`).
 fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     let n = tokens.len();
-    let mut fn_type_typedefs: HashSet<String> = HashSet::new();
-    let mut opaque_vec_aliases: HashSet<String> = HashSet::new();
+    let mut fn_type_typedefs: FxHashSet<String> = FxHashSet::default();
+    let mut opaque_vec_aliases: FxHashSet<String> = FxHashSet::default();
     let mut out: Vec<PpToken> = Vec::with_capacity(n + 32);
 
     let mut stmt_start = 0usize;
@@ -1873,7 +1936,10 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
             if brace_d == 0 && paren_d == 0 && bracket_d == 0 && saw_func_body_at_top {
                 saw_func_body_at_top = false;
                 let end = i + 1;
-                if !drop_unrepresentable_vector_decl(&tokens[stmt_start..end], &mut opaque_vec_aliases)? {
+                if !drop_unrepresentable_vector_decl(
+                    &tokens[stmt_start..end],
+                    &mut opaque_vec_aliases,
+                )? {
                     process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
                 }
                 stmt_start = end;
@@ -1882,9 +1948,10 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
             }
         } else if brace_d == 0 && paren_d == 0 && bracket_d == 0 && tok.is_punct(";") {
             let end = i + 1;
-            if !drop_unrepresentable_vector_decl(&tokens[stmt_start..end], &mut opaque_vec_aliases)? {
-                    process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
-                }
+            if !drop_unrepresentable_vector_decl(&tokens[stmt_start..end], &mut opaque_vec_aliases)?
+            {
+                process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
+            }
             stmt_start = end;
             i = end;
             continue;
@@ -1916,7 +1983,7 @@ fn is_unrepresentable_builtin_vector_type(name: &str) -> bool {
 /// any other mention (a definition, a body) is a hard error. Returns `true` if `item` was dropped.
 fn drop_unrepresentable_vector_decl(
     item: &[PpToken],
-    opaque_vec_aliases: &mut HashSet<String>,
+    opaque_vec_aliases: &mut FxHashSet<String>,
 ) -> Result<bool, String> {
     let mention = item.iter().find_map(|t| match &t.kind {
         PpTokenKind::Ident(id)
@@ -1947,7 +2014,7 @@ fn drop_unrepresentable_vector_decl(
 
 fn process_c_top_item(
     raw_item: &[PpToken],
-    fn_type_typedefs: &mut HashSet<String>,
+    fn_type_typedefs: &mut FxHashSet<String>,
     out: &mut Vec<PpToken>,
 ) {
     if raw_item.is_empty() {
