@@ -41,6 +41,7 @@ rustPlatform.buildRustPackage {
       ../proto/Cargo.toml
       ../proto/Cargo.lock
       ../proto/gpucc-algebra
+      ../proto/gpucc-cir
       ../proto/gpucc-driver
       ../proto/gpucc-preproc
       ../proto/gpucc-ir
