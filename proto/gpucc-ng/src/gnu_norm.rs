@@ -282,8 +282,12 @@ enum GnuModeReplacement {
 struct ParsedAttrEffects {
     mode: Option<GnuModeReplacement>,
     keep_vector_size_16: bool,
-    has_packed_attr: bool,
-    has_non_packed_layout_hazard: bool,
+    /// `packed` was requested.
+    packed: bool,
+    /// `aligned(N)` with a literal power-of-two `N <= 16` (bare `aligned` is the ABI maximum, 16).
+    aligned: Option<u64>,
+    /// A layout attribute `gpucc-ir` cannot lower at all (`aligned(64)`, `vector_size(32)`, `mode(TI)`).
+    other_layout_hazard: bool,
     layout_hazard: Option<String>,
     hard_error: Option<String>,
 }
@@ -364,7 +368,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
 
         match canon {
             "packed" => {
-                eff.has_packed_attr = true;
+                eff.packed = true;
                 eff.layout_hazard = Some(
                     "unsupported layout-altering attribute `packed`: `gpucc-ir` does not yet emit unaligned packed aggregate layouts"
                         .to_string(),
@@ -392,7 +396,12 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                     }
                 };
                 if !is_noop_align {
-                    eff.has_non_packed_layout_hazard = true;
+                    match args_opt.map_or(Some(16), parse_simple_u64) {
+                        Some(v) if v.is_power_of_two() && v <= 16 => {
+                            eff.aligned = Some(eff.aligned.unwrap_or(1).max(v));
+                        }
+                        _ => eff.other_layout_hazard = true,
+                    }
                     eff.layout_hazard = Some(
                         "unsupported layout-altering attribute `aligned`: over-aligned types and objects are not yet supported by `gpucc-ir`"
                             .to_string(),
@@ -403,7 +412,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                 if args_opt.and_then(parse_simple_u64) == Some(16) {
                     eff.keep_vector_size_16 = true;
                 } else {
-                    eff.has_non_packed_layout_hazard = true;
+                    eff.other_layout_hazard = true;
                     eff.layout_hazard = Some(
                         "unsupported SIMD `vector_size` attribute (only 16-byte C SIMD vectors are supported)"
                             .to_string(),
@@ -427,7 +436,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
                         "HF" | "SF" => eff.mode = Some(GnuModeReplacement::Float4),
                         "DF" | "XF" | "TF" | "KF" => eff.mode = Some(GnuModeReplacement::Float8),
                         "TI" => {
-                            eff.has_non_packed_layout_hazard = true;
+                            eff.other_layout_hazard = true;
                             eff.layout_hazard =
                                 Some("unsupported 128-bit integer `__mode__(TI)`".to_string());
                         }
@@ -777,84 +786,115 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
     Ok(rebuilt)
 }
 
-/// Check whether a `packed` C aggregate declaration is a pure 1-field scalar `struct`
-/// (`typedef struct { U32 u32; } __attribute__((packed)) LZ4_unalign32;`) or a scalar-only `union`
-/// (`typedef union { U32 u32; U64 u64; } __attribute__((packed)) unalign64;`) whose `sizeof` and
-/// offset-0 field layout are 100% identical to its unpacked counterpart on ARM64 & x86-64.
-fn is_safe_c_unaligned_scalar_wrapper(
-    decl_tokens: &[PpToken],
-    existing_wrappers: &HashSet<String>,
-) -> bool {
-    let Some(agg_pos) = decl_tokens
-        .iter()
-        .position(|t| is_ident(t, "struct") || is_ident(t, "union"))
-    else {
-        return false;
-    };
-    let is_union = is_ident(&decl_tokens[agg_pos], "union");
-    let open_b = if decl_tokens.get(agg_pos + 1).is_some_and(|t| t.is_punct("{")) {
-        agg_pos + 1
-    } else if decl_tokens
-        .get(agg_pos + 1)
-        .is_some_and(|t| matches!(t.kind, PpTokenKind::Ident(_)))
-        && decl_tokens.get(agg_pos + 2).is_some_and(|t| t.is_punct("{"))
-    {
-        agg_pos + 2
-    } else {
-        return false;
-    };
-    let Some(close_b) = find_matching_close(decl_tokens, open_b, "{", "}") else {
-        return false;
-    };
-    let body = &decl_tokens[open_b + 1..close_b];
-    if body.is_empty() {
-        return false;
+/// Pseudo-member statements understood by `gpucc_ir::c99_ext::parse_aggregate_members`
+/// (`__gpucc_<scope>_packed__;` / `__gpucc_<scope>_aligned__(N);`, `scope` = `struct` | `field`).
+fn layout_marker_tokens(scope: &str, packed: bool, aligned: Option<u64>) -> Vec<PpToken> {
+    let mut v = Vec::new();
+    if packed {
+        v.push(mk_ident(&format!("__gpucc_{scope}_packed__"), true));
+        v.push(mk_punct(";", false));
     }
-    let mut field_count = 0usize;
-    let mut f_start = 0usize;
-    for (idx, tok) in body.iter().enumerate() {
-        // Reject nested aggregates, bitfields, arrays, function pointers, or comma-separated multi-fields.
-        if tok.is_punct("{")
-            || tok.is_punct("}")
-            || tok.is_punct("[")
-            || tok.is_punct("]")
-            || tok.is_punct(":")
-            || tok.is_punct(",")
-            || tok.is_punct("(")
-            || tok.is_punct(")")
+    if let Some(n) = aligned {
+        v.push(mk_ident(&format!("__gpucc_{scope}_aligned__"), true));
+        v.push(mk_punct("(", false));
+        v.push(mk_num(&n.to_string(), false));
+        v.push(mk_punct(")", false));
+        v.push(mk_punct(";", false));
+    }
+    v
+}
+
+/// Placement of C `__attribute__((packed))` / `__attribute__((aligned(N)))` (`N <= 16`) onto the
+/// aggregate, member or typedef they bind to, as layout markers `gpucc-ir` lays out for real.
+/// Every placement this does not recognise stays a hard "unsupported attribute" error.
+#[derive(Default)]
+struct LayoutAttrPlacer {
+    /// Per open `{`: its index in `p1`.
+    brace_open_p1: Vec<usize>,
+    /// Per open `{`: `true` unless it opens a `struct` / `union` body at file scope.
+    brace_not_record: Vec<bool>,
+    /// Per open `{`: index in `p1` where the member declaration being read starts.
+    member_start_p1: Vec<usize>,
+    /// `(index of "{", p1.len() just after "}")` of the `struct` / `union` body closed last in the
+    /// current declaration.
+    last_closed_record: Option<(usize, usize)>,
+    /// Attributes read between `struct` / `union` [Tag] and the body's `{`.
+    pending_record: Vec<(bool, Option<u64>)>,
+    /// Attributes read inside the member declaration being read.
+    pending_field: Vec<(bool, Option<u64>)>,
+    /// `aligned(N)` read inside a body-less file-scope `typedef`.
+    pending_typedef_align: Option<u64>,
+    /// The file-scope declaration being read started with `typedef`.
+    file_typedef_open: bool,
+}
+
+impl LayoutAttrPlacer {
+    /// Try to bind one attribute. `Some(insertion)` when consumed, where `insertion` is the
+    /// `(index, count)` of marker tokens spliced into `p1` (if any).
+    fn place(
+        &mut self,
+        packed: bool,
+        aligned: Option<u64>,
+        p1: &mut Vec<PpToken>,
+        cur_decl_tokens: &[PpToken],
+        brace_stack: &[BraceContext],
+        paren_depth: i32,
+        bracket_depth: i32,
+    ) -> Option<Option<(usize, usize)>> {
+        let record_kw = |t: &PpToken| is_ident(t, "struct") || is_ident(t, "union");
+        if paren_depth != 0 || bracket_depth != 0 {
+            return None;
+        }
+        // 1. Directly after the `}` of a struct/union body: binds to that type.
+        if let Some((open, after)) = self.last_closed_record
+            && after == p1.len()
         {
-            return false;
+            let toks = layout_marker_tokens("struct", packed, aligned);
+            let len = toks.len();
+            p1.splice(open + 1..open + 1, toks);
+            self.last_closed_record = Some((open, after + len));
+            return Some(Some((open + 1, len)));
         }
-        if tok.is_punct(";") {
-            let fslice = &body[f_start..idx];
-            if fslice.len() < 2 || !matches!(fslice.last().unwrap().kind, PpTokenKind::Ident(_)) {
-                return false;
-            }
-            let has_star = fslice[..fslice.len() - 1].iter().any(|t| t.is_punct("*"));
-            if !has_star {
-                // Reject nested `struct`/`union` by-value members or nested packed wrappers.
-                for st in &fslice[..fslice.len() - 1] {
-                    if is_ident(st, "struct") || is_ident(st, "union") {
-                        return false;
-                    }
-                    if let PpTokenKind::Ident(id) = &st.kind
-                        && existing_wrappers.contains(id)
-                    {
-                        return false;
-                    }
+        // 2. Between `struct` / `union` [Tag] and `{`: binds to the type being defined.
+        let n = cur_decl_tokens.len();
+        if n >= 1
+            && (record_kw(&cur_decl_tokens[n - 1])
+                || (n >= 2
+                    && record_kw(&cur_decl_tokens[n - 2])
+                    && matches!(cur_decl_tokens[n - 1].kind, PpTokenKind::Ident(_))))
+        {
+            self.pending_record.push((packed, aligned));
+            return Some(None);
+        }
+        // 3. Inside a member declaration of a struct/union body: binds to that member.
+        if matches!(brace_stack.last(), Some(BraceContext::Aggregate { .. }))
+            && self.brace_not_record.last() == Some(&false)
+        {
+            self.pending_field.push((packed, aligned));
+            return Some(None);
+        }
+        // 4. File-scope `typedef ... Name __attribute__((aligned(N)));`: binds to the ALIAS (a
+        //    distinct type with alignment `N` whose `sizeof` is unchanged, as in GCC).
+        if brace_stack.is_empty()
+            && self.file_typedef_open
+            && !packed
+            && let Some(n) = aligned
+        {
+            let single_alias_ok = match self.last_closed_record {
+                Some((_, after)) => {
+                    after + 1 == p1.len() && matches!(p1[after].kind, PpTokenKind::Ident(_))
                 }
+                None => !cur_decl_tokens
+                    .iter()
+                    .any(|t| t.is_punct("{") || t.is_punct("(") || t.is_punct(",")),
+            };
+            if single_alias_ok {
+                self.pending_typedef_align = Some(self.pending_typedef_align.unwrap_or(1).max(n));
+                return Some(None);
             }
-            field_count += 1;
-            f_start = idx + 1;
         }
+        None
     }
-    if f_start != body.len() || field_count == 0 {
-        return false;
-    }
-    if !is_union && field_count != 1 {
-        return false;
-    }
-    true
 }
 
 /// Normalize `gpucc-preproc` `PpToken` stream into canonical C99 / C++17 text for `gpucc-ir`.
@@ -876,8 +916,8 @@ pub fn normalize_tokens_for_ir_with_arch(
     let mut asm_symbol_renames: HashMap<String, String> = HashMap::new();
     let mut cxx_asm_symbol_renames: Vec<(String, String)> = Vec::new();
     let mut tainted_layout_idents: HashMap<String, String> = HashMap::new();
-    let mut tainted_system_fields: HashMap<String, String> = HashMap::new();
-    let mut packed_unalign_wrappers: HashSet<String> = HashSet::new();
+    let mut placer = LayoutAttrPlacer::default();
+    let mut uses_int128 = false;
 
     let mut brace_stack: Vec<BraceContext> = Vec::new();
     let mut paren_depth = 0i32;
@@ -888,7 +928,6 @@ pub fn normalize_tokens_for_ir_with_arch(
     let mut cur_decl_tokens: Vec<PpToken> = Vec::new();
     let mut decl_p1_start: usize = 0;
     let mut cur_decl_hazard: Option<String> = None;
-    let mut cur_decl_packed_only = false;
     let mut cur_stmt_saw_register = false;
     let mut cur_stmt_starts_with_extern = false;
     let mut extern_c_single_decl = false;
@@ -1001,10 +1040,26 @@ pub fn normalize_tokens_for_ir_with_arch(
                     p1.push(vt);
                 }
             }
-            if eff.has_non_packed_layout_hazard {
-                cur_decl_packed_only = false;
-            } else if eff.has_packed_attr && cur_decl_hazard.is_none() {
-                cur_decl_packed_only = true;
+            if !is_cxx
+                && !eff.other_layout_hazard
+                && (eff.packed || eff.aligned.is_some())
+                && let Some(inserted) = placer.place(
+                    eff.packed,
+                    eff.aligned,
+                    &mut p1,
+                    &cur_decl_tokens,
+                    &brace_stack,
+                    paren_depth,
+                    bracket_depth,
+                )
+            {
+                if let Some((at, len)) = inserted
+                    && decl_p1_start >= at
+                {
+                    decl_p1_start += len;
+                }
+                i = close + 1;
+                continue;
             }
             if let Some(haz) = eff.layout_hazard
                 && cur_decl_hazard.is_none()
@@ -1028,10 +1083,26 @@ pub fn normalize_tokens_for_ir_with_arch(
             if let Some(err) = eff.hard_error {
                 return Err(err);
             }
-            if eff.has_non_packed_layout_hazard {
-                cur_decl_packed_only = false;
-            } else if eff.has_packed_attr && cur_decl_hazard.is_none() {
-                cur_decl_packed_only = true;
+            if !is_cxx
+                && !eff.other_layout_hazard
+                && (eff.packed || eff.aligned.is_some())
+                && let Some(inserted) = placer.place(
+                    eff.packed,
+                    eff.aligned,
+                    &mut p1,
+                    &cur_decl_tokens,
+                    &brace_stack,
+                    paren_depth,
+                    bracket_depth,
+                )
+            {
+                if let Some((at, len)) = inserted
+                    && decl_p1_start >= at
+                {
+                    decl_p1_start += len;
+                }
+                i = outer_close + 1;
+                continue;
             }
             if let Some(haz) = eff.layout_hazard
                 && cur_decl_hazard.is_none()
@@ -1049,14 +1120,11 @@ pub fn normalize_tokens_for_ir_with_arch(
             && let Some(close) = find_matching_close(tokens, i + 1, "(", ")")
         {
             let args = &tokens[i + 2..close];
-            if parse_simple_u64(args) != Some(1) {
-                cur_decl_packed_only = false;
-                if cur_decl_hazard.is_none() {
-                    cur_decl_hazard = Some(format!(
-                        "unsupported `{}` alignment specifier: over-aligned types and objects are not yet supported by `gpucc-ir`",
-                        tok.spelling()
-                    ));
-                }
+            if parse_simple_u64(args) != Some(1) && cur_decl_hazard.is_none() {
+                cur_decl_hazard = Some(format!(
+                    "unsupported `{}` alignment specifier: over-aligned types and objects are not yet supported by `gpucc-ir`",
+                    tok.spelling()
+                ));
             }
             i = close + 1;
             continue;
@@ -1261,11 +1329,50 @@ pub fn normalize_tokens_for_ir_with_arch(
                     i += 1;
                     continue;
                 }
+                "_Float64x" | "_Float128" | "_Float128x" | "__float128" if !is_cxx => {
+                    // 16-byte extended types: binary128 on AArch64 (the same representation and
+                    // calling convention as `long double`); on x86-64 `gpucc-ir` models only the
+                    // size / alignment of `long double` and rejects every value use, so these can
+                    // never silently degrade to `double`.
+                    for (k, word) in ["long", "double"].into_iter().enumerate() {
+                        let t = mk_ident(word, k == 1 || tok.leading_space);
+                        cur_decl_tokens.push(t.clone());
+                        p1.push(t);
+                    }
+                    i += 1;
+                    continue;
+                }
                 "_Float64" | "_Float32x" | "_Float64x" | "_Float128" | "_Float128x"
                 | "__float128" => {
                     let d = mk_ident("double", tok.leading_space);
                     cur_decl_tokens.push(d.clone());
                     p1.push(d);
+                    i += 1;
+                    continue;
+                }
+                "__int128" | "__int128_t" | "__uint128_t" if !is_cxx => {
+                    // 128-bit integers keep their exact size and alignment as an opaque record
+                    // (`struct __gpucc_int128`, defined once at the top of the unit); arithmetic on
+                    // them is a compile error instead of silently truncating to 64 bits.
+                    if ident == "__int128" {
+                        while p1.last().is_some_and(|t| {
+                            is_ident(t, "unsigned")
+                                || is_ident(t, "signed")
+                                || is_ident(t, "__signed")
+                                || is_ident(t, "__signed__")
+                        }) {
+                            p1.pop();
+                            cur_decl_tokens.pop();
+                        }
+                    }
+                    uses_int128 = true;
+                    for t in [
+                        mk_ident("struct", tok.leading_space),
+                        mk_ident("__gpucc_int128", true),
+                    ] {
+                        cur_decl_tokens.push(t.clone());
+                        p1.push(t);
+                    }
                     i += 1;
                     continue;
                 }
@@ -1390,11 +1497,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                     None
                 });
                 if let Some(haz) = cur_decl_hazard.take() {
-                    if !is_cxx && cur_decl_packed_only {
-                        // Defer validation until `;` so 1-field scalar / scalar-union unaligned wrappers
-                        // (`struct __attribute__((packed)) Unalign32 { uint32_t v; };`) can be checked!
-                        cur_decl_hazard = Some(haz);
-                    } else if let Some(ref tn) = agg_tag {
+                    if let Some(ref tn) = agg_tag {
                         if is_system_reserved_ident(tn) {
                             tainted_layout_idents.insert(tn.clone(), haz);
                         } else {
@@ -1415,8 +1518,35 @@ pub fn normalize_tokens_for_ir_with_arch(
                 BraceContext::FunctionOrBlock
             };
 
+            // A `struct` / `union` (not `enum`) body: the last record keyword decides.
+            let opens_record = matches!(bctx, BraceContext::Aggregate { .. })
+                && cur_decl_tokens
+                    .iter()
+                    .rev()
+                    .find(|t| {
+                        is_ident(t, "struct")
+                            || is_ident(t, "union")
+                            || is_ident(t, "class")
+                            || is_ident(t, "enum")
+                    })
+                    .is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
             brace_stack.push(bctx);
             p1.push(tok.clone());
+            placer.brace_open_p1.push(p1.len() - 1);
+            placer.brace_not_record.push(!opens_record);
+            placer.last_closed_record = None;
+            if !placer.pending_record.is_empty() {
+                if !opens_record {
+                    return Err(
+                        "unsupported placement of a `packed` / `aligned` attribute (not on a file-scope `struct` / `union` definition)"
+                            .to_string(),
+                    );
+                }
+                for (pk, al) in std::mem::take(&mut placer.pending_record) {
+                    p1.extend(layout_marker_tokens("struct", pk, al));
+                }
+            }
+            placer.member_start_p1.push(p1.len());
             if matches!(
                 bctx,
                 BraceContext::ExternCBlock
@@ -1437,6 +1567,22 @@ pub fn normalize_tokens_for_ir_with_arch(
         if tok.is_punct("}") {
             let popped = brace_stack.pop();
             p1.push(tok.clone());
+            let open_p1 = placer.brace_open_p1.pop();
+            let not_record = placer.brace_not_record.pop().unwrap_or(true);
+            placer.member_start_p1.pop();
+            if !placer.pending_field.is_empty() {
+                return Err(
+                    "unsupported placement of a `packed` / `aligned` attribute (dangling member attribute)"
+                        .to_string(),
+                );
+            }
+            placer.last_closed_record = match (open_p1, not_record) {
+                (Some(open), false) => Some((open, p1.len())),
+                _ => None,
+            };
+            if brace_stack.is_empty() && !matches!(popped, Some(BraceContext::Aggregate { .. })) {
+                placer.file_typedef_open = false;
+            }
             match popped {
                 Some(BraceContext::Aggregate { .. }) => {
                     // Keep `cur_decl_tokens` alive until trailing `;` (`struct S { ... } __attribute__((packed)) s;`).
@@ -1446,7 +1592,6 @@ pub fn normalize_tokens_for_ir_with_arch(
                     cur_decl_tokens.clear();
                     decl_p1_start = p1.len();
                     cur_decl_hazard = None;
-                    cur_decl_packed_only = false;
                     cur_stmt_saw_register = false;
                     cur_stmt_starts_with_extern = false;
                     if brace_stack.iter().all(|b| {
@@ -1464,7 +1609,54 @@ pub fn normalize_tokens_for_ir_with_arch(
             cur_decl_tokens.push(tok.clone());
             p1.push(tok.clone());
 
-            let was_packed_only = std::mem::replace(&mut cur_decl_packed_only, false);
+            // Bind pending C `packed` / `aligned(N)` attributes of the declaration just closed.
+            if !placer.pending_record.is_empty() {
+                return Err(
+                    "unsupported placement of a `packed` / `aligned` attribute (on a `struct` / `union` reference without a body)"
+                        .to_string(),
+                );
+            }
+            if !placer.pending_field.is_empty() {
+                let ms = placer.member_start_p1.last().copied().unwrap_or(p1.len() - 1);
+                let member = &p1[ms..p1.len() - 1];
+                let mut depth = 0i32;
+                let mut simple = !member.is_empty();
+                for mt in member {
+                    if mt.is_punct("(") || mt.is_punct("[") {
+                        depth += 1;
+                    } else if mt.is_punct(")") || mt.is_punct("]") {
+                        depth -= 1;
+                    } else if mt.is_punct("{")
+                        || mt.is_punct("}")
+                        || (depth == 0 && (mt.is_punct(",") || mt.is_punct(":")))
+                    {
+                        simple = false;
+                    }
+                }
+                if !simple {
+                    return Err(
+                        "unsupported placement of a `packed` / `aligned` attribute (only a single plain member declarator is supported)"
+                            .to_string(),
+                    );
+                }
+                let mut markers = Vec::new();
+                for (pk, al) in std::mem::take(&mut placer.pending_field) {
+                    markers.extend(layout_marker_tokens("field", pk, al));
+                }
+                p1.splice(ms..ms, markers);
+            }
+            if let Some(n) = placer.pending_typedef_align.take() {
+                let at = p1.len() - 1;
+                p1.insert(at, mk_ident(&format!("__gpucc_typedef_aligned_{n}__"), true));
+            }
+            placer.last_closed_record = None;
+            if brace_stack.is_empty() {
+                placer.file_typedef_open = false;
+            }
+            if let Some(ms) = placer.member_start_p1.last_mut() {
+                *ms = p1.len();
+            }
+
             if let Some(haz) = cur_decl_hazard.take() {
                 let inside_sys_agg = matches!(
                     brace_stack.last(),
@@ -1473,24 +1665,10 @@ pub fn normalize_tokens_for_ir_with_arch(
                     })
                 );
                 let decl_names = extract_declared_names(&cur_decl_tokens);
-                if !is_cxx
-                    && was_packed_only
-                    && !inside_sys_agg
-                    && is_safe_c_unaligned_scalar_wrapper(
-                        &cur_decl_tokens,
-                        &packed_unalign_wrappers,
-                    )
-                {
-                    for dn in decl_names {
-                        packed_unalign_wrappers.insert(dn);
-                    }
-                } else if inside_sys_agg {
-                    for dn in decl_names {
-                        tainted_system_fields.insert(dn, haz.clone());
-                    }
-                } else if !decl_names.is_empty()
-                    && decl_names.iter().all(|dn| is_system_reserved_ident(dn))
-                {
+                let all_sys_reserved = inside_sys_agg
+                    || (!decl_names.is_empty()
+                        && decl_names.iter().all(|dn| is_system_reserved_ident(dn)));
+                if all_sys_reserved {
                     for dn in decl_names {
                         tainted_layout_idents.insert(dn, haz.clone());
                     }
@@ -1512,6 +1690,9 @@ pub fn normalize_tokens_for_ir_with_arch(
             continue;
         }
 
+        if brace_stack.is_empty() && cur_decl_tokens.is_empty() && is_ident(tok, "typedef") {
+            placer.file_typedef_open = true;
+        }
         cur_decl_tokens.push(tok.clone());
         p1.push(tok.clone());
         i += 1;
@@ -1534,82 +1715,23 @@ pub fn normalize_tokens_for_ir_with_arch(
         }
     }
 
-    // Verify no tainted system-internal struct field (e.g. `__reserved` with `aligned(16)` in `<bits/sigcontext.h>`)
-    // was actually accessed via `.field`, `->field`, or `offsetof(..., field)`!
-    if !tainted_system_fields.is_empty() {
-        for idx in 1..p1.len() {
-            if let PpTokenKind::Ident(id) = &p1[idx].kind
-                && let Some(reason) = tainted_system_fields.get(id.as_str())
-                && (p1[idx - 1].is_punct(".") || p1[idx - 1].is_punct("->"))
-            {
-                return Err(format!("cannot access system field `{id}`: {reason}"));
-            }
+    // `__int128` is an opaque 16-byte, 16-aligned record: exact layout, no arithmetic.
+    if uses_int128 {
+        let mut def = vec![
+            mk_ident("struct", false),
+            mk_ident("__gpucc_int128", true),
+            mk_punct("{", true),
+        ];
+        def.extend(layout_marker_tokens("struct", false, Some(16)));
+        for half in ["__gpucc_lo", "__gpucc_hi"] {
+            def.push(mk_ident("unsigned", true));
+            def.push(mk_ident("long", true));
+            def.push(mk_ident(half, true));
+            def.push(mk_punct(";", false));
         }
-    }
-
-    // Verify 1-field scalar / scalar-union `__attribute__((packed))` unaligned-access wrappers
-    // are never queried with `_Alignof` or embedded by value inside another struct/union!
-    if !packed_unalign_wrappers.is_empty() {
-        let mut idx = 0usize;
-        while idx < p1.len() {
-            if is_any_alignof_kw(&p1[idx])
-                && idx + 1 < p1.len()
-                && p1[idx + 1].is_punct("(")
-                && let Some(rp) = find_matching_close(&p1, idx + 1, "(", ")")
-            {
-                for sub in &p1[idx + 2..rp] {
-                    if let PpTokenKind::Ident(id) = &sub.kind
-                        && packed_unalign_wrappers.contains(id)
-                    {
-                        return Err(format!(
-                            "cannot query `_Alignof` on packed wrapper `{id}`: packed alignment overrides are not supported"
-                        ));
-                    }
-                }
-            }
-            if (is_ident(&p1[idx], "struct") || is_ident(&p1[idx], "union"))
-                && let Some(ob) = if p1.get(idx + 1).is_some_and(|t| t.is_punct("{")) {
-                    Some(idx + 1)
-                } else if p1
-                    .get(idx + 1)
-                    .is_some_and(|t| matches!(t.kind, PpTokenKind::Ident(_)))
-                    && p1.get(idx + 2).is_some_and(|t| t.is_punct("{"))
-                {
-                    Some(idx + 2)
-                } else {
-                    None
-                }
-                && let Some(cb) = find_matching_close(&p1, ob, "{", "}")
-            {
-                // Scan direct `;`-terminated fields of this outer aggregate for by-value wrapper usage.
-                let body = &p1[ob + 1..cb];
-                let mut fs = 0usize;
-                let mut bd = 0i32;
-                for (bi, bt) in body.iter().enumerate() {
-                    if bt.is_punct("{") || bt.is_punct("(") || bt.is_punct("[") {
-                        bd += 1;
-                    } else if bt.is_punct("}") || bt.is_punct(")") || bt.is_punct("]") {
-                        bd = (bd - 1).max(0);
-                    } else if bd == 0 && bt.is_punct(";") {
-                        let fslice = &body[fs..bi];
-                        let has_star = fslice.iter().any(|t| t.is_punct("*"));
-                        if !has_star {
-                            for ft in fslice {
-                                if let PpTokenKind::Ident(id) = &ft.kind
-                                    && packed_unalign_wrappers.contains(id)
-                                {
-                                    return Err(format!(
-                                        "cannot embed packed type `{id}` by value inside an outer aggregate"
-                                    ));
-                                }
-                            }
-                        }
-                        fs = bi + 1;
-                    }
-                }
-            }
-            idx += 1;
-        }
+        def.push(mk_punct("}", true));
+        def.push(mk_punct(";", false));
+        p1.splice(0..0, def);
     }
 
     let final_tokens = if is_cxx {
@@ -2659,6 +2781,7 @@ fn normalize_cxx_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
 fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     let n = tokens.len();
     let mut fn_type_typedefs: HashSet<String> = HashSet::new();
+    let mut opaque_vec_aliases: HashSet<String> = HashSet::new();
     let mut out: Vec<PpToken> = Vec::with_capacity(n + 32);
 
     let mut stmt_start = 0usize;
@@ -2693,14 +2816,18 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
             if brace_d == 0 && paren_d == 0 && bracket_d == 0 && saw_func_body_at_top {
                 saw_func_body_at_top = false;
                 let end = i + 1;
-                process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
+                if !drop_unrepresentable_vector_decl(&tokens[stmt_start..end], &mut opaque_vec_aliases)? {
+                    process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
+                }
                 stmt_start = end;
                 i = end;
                 continue;
             }
         } else if brace_d == 0 && paren_d == 0 && bracket_d == 0 && tok.is_punct(";") {
             let end = i + 1;
-            process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
+            if !drop_unrepresentable_vector_decl(&tokens[stmt_start..end], &mut opaque_vec_aliases)? {
+                    process_c_top_item(&tokens[stmt_start..end], &mut fn_type_typedefs, &mut out);
+                }
             stmt_start = end;
             i = end;
             continue;
@@ -2709,10 +2836,55 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     }
 
     if stmt_start < n {
-        process_c_top_item(&tokens[stmt_start..n], &mut fn_type_typedefs, &mut out);
+        if !drop_unrepresentable_vector_decl(&tokens[stmt_start..n], &mut opaque_vec_aliases)? {
+            process_c_top_item(&tokens[stmt_start..n], &mut fn_type_typedefs, &mut out);
+        }
     }
 
     Ok(out)
+}
+
+/// GCC / Clang AArch64 builtin vector types `gpucc-ir` has no representation for: the fixed
+/// 128-bit AdvSIMD `__Float32x4_t` / `__Float64x2_t` and the sizeless SVE `__SV*_t` family.
+fn is_unrepresentable_builtin_vector_type(name: &str) -> bool {
+    matches!(name, "__Float32x4_t" | "__Float64x2_t")
+        || (name.starts_with("__SV") && name.ends_with("_t"))
+}
+
+/// glibc 2.38+ `<bits/math-vector.h>` declares the vector math ABI (`typedef __Float32x4_t
+/// __f32x4_t;`, `__f32x4_t _ZGVnN4v_cosf (__f32x4_t);`, SVE variants) for the compiler's
+/// auto-vectorizer. Body-less file-scope declarations that mention such a type (directly or via an
+/// alias declared this way) are dropped: nothing can reference them without naming the type, and
+/// any other mention (a definition, a body) is a hard error. Returns `true` if `item` was dropped.
+fn drop_unrepresentable_vector_decl(
+    item: &[PpToken],
+    opaque_vec_aliases: &mut HashSet<String>,
+) -> Result<bool, String> {
+    let mention = item.iter().find_map(|t| match &t.kind {
+        PpTokenKind::Ident(id)
+            if is_unrepresentable_builtin_vector_type(id) || opaque_vec_aliases.contains(id) =>
+        {
+            Some(id.clone())
+        }
+        _ => None,
+    });
+    let Some(name) = mention else {
+        return Ok(false);
+    };
+    let is_plain_decl = item.last().is_some_and(|t| t.is_punct(";"))
+        && !item.iter().any(|t| t.is_punct("{") || t.is_punct("="));
+    if !is_plain_decl {
+        return Err(format!(
+            "unsupported AArch64 builtin vector type `{name}`: `gpucc-ir` has no AdvSIMD / SVE register types"
+        ));
+    }
+    if is_ident(&item[0], "typedef")
+        && item.len() >= 3
+        && let PpTokenKind::Ident(alias) = &item[item.len() - 2].kind
+    {
+        opaque_vec_aliases.insert(alias.clone());
+    }
+    Ok(true)
 }
 
 fn process_c_top_item(

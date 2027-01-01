@@ -1242,6 +1242,40 @@ fn emit_x86_64_inst(
                 }
             }
         }
+        MirOp::AtomicFetchAdd if inst.aux == crate::mir::ATOMIC_RMW_XCHG => {
+            let rptr = x86_load_gpr(code, frame, inst.src0, R10);
+            let rv = x86_load_gpr(code, frame, inst.src1, R11);
+            if rv != R11 {
+                emit_mov_reg(code, is64, R11, rv);
+            }
+            // `xchg %r11{b,w,d,}, (rptr)`: a memory-operand `xchg` is implicitly `lock`ed.
+            if matches!(inst.ty, MirType::I8 | MirType::U8) {
+                let r = ((R11 >> 3) & 1) << 2;
+                let b = (rptr >> 3) & 1;
+                code.extend_from_slice(&[0x40 | r | b, 0x86]);
+                emit_mem_modrm(code, R11, rptr, 0);
+            } else {
+                if matches!(inst.ty, MirType::I16 | MirType::U16) {
+                    code.push(0x66);
+                }
+                emit_rex(code, is64, R11, rptr);
+                code.push(0x87);
+                emit_mem_modrm(code, R11, rptr, 0);
+            }
+            // Narrow exchanges leave the value's upper bits in `%r11`: re-extend the old value.
+            match inst.ty {
+                MirType::I8 => emit_ext_rr(code, false, 0xBE, R11, R11), // movsbl
+                MirType::U8 => emit_ext_rr(code, false, 0xB6, R11, R11), // movzbl
+                MirType::I16 => emit_ext_rr(code, false, 0xBF, R11, R11), // movswl
+                MirType::U16 => emit_ext_rr(code, false, 0xB7, R11, R11), // movzwl
+                _ => {}
+            }
+            let rd = x86_dst_gpr(frame, inst.dst, R10);
+            if rd != R11 {
+                emit_mov_reg(code, is64, rd, R11);
+            }
+            x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::AtomicFetchAdd => {
             let rptr = x86_load_gpr(code, frame, inst.src0, R10);
             let rv = x86_load_gpr(code, frame, inst.src1, R11);

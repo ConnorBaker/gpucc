@@ -134,6 +134,11 @@ impl MirCond {
     }
 }
 
+/// `MirInst::aux` of a [`MirOp::AtomicFetchAdd`] that is an atomic EXCHANGE (the new value is
+/// stored unchanged instead of added). Only host functions carry it (`hir.rs` rejects
+/// `__sync_lock_test_and_set` / `__atomic_exchange_n` in device code).
+pub const ATOMIC_RMW_XCHG: u16 = 1;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MirOp {
@@ -212,7 +217,8 @@ pub enum MirOp {
     AtomicLoad = 53,
     /// `atomic_store(src0, src1)` (`dst = NO_VREG`)
     AtomicStore = 54,
-    /// `dst = atomic_fetch_add(src0, src1)`
+    /// `dst = atomic_fetch_add(src0, src1)`, or with `aux == ATOMIC_RMW_XCHG` the host-only
+    /// `dst = atomic_exchange(src0, src1)`.
     AtomicFetchAdd = 55,
     /// Full memory barrier (`__sync_synchronize`)
     Fence = 56,
@@ -2556,6 +2562,9 @@ impl<'a> MirBuilder<'a> {
                 self.emit(MirInst::const_f64(dst, *v));
                 dst
             }
+            HirOpKind::X87LongDoubleLit { .. } => unreachable!(
+                "x87 `long double` literals are folded by `coerce_op` or rejected by HIR validation"
+            ),
             HirOpKind::StringAddr(sidx) => {
                 let dst = self.new_vreg(MirType::Ptr);
                 self.emit(MirInst {
@@ -2701,6 +2710,20 @@ impl<'a> MirBuilder<'a> {
                     op: MirOp::AtomicFetchAdd,
                     ty: mty,
                     aux: 0,
+                    dst,
+                    src0: p,
+                    src1: v,
+                });
+                dst
+            }
+            HirOpKind::AtomicXchg { ptr, val } => {
+                let p = self.lower_op(*ptr);
+                let v = self.lower_op(*val);
+                let dst = self.new_vreg(mty);
+                self.emit(MirInst {
+                    op: MirOp::AtomicFetchAdd,
+                    ty: mty,
+                    aux: ATOMIC_RMW_XCHG,
                     dst,
                     src0: p,
                     src1: v,

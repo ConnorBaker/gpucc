@@ -78,6 +78,17 @@ pub enum ParsedTypeSpec {
     },
 }
 
+/// One `type-name : expr` (or `default : expr`) association of a C11 `_Generic` selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenericAssoc {
+    /// `None` for the `default` association.
+    pub ty: Option<ParsedTypeSpec>,
+    /// Token range of the association's type name (the `default` keyword for the default arm).
+    pub ty_range: (usize, usize),
+    /// Token range of the association's result expression.
+    pub expr_range: (usize, usize),
+}
+
 /// Parsed integer literal preserving C width & signedness suffixes (`u`/`U`, `l`/`LL`)
 /// as well as hex (`0x`), binary (`0b`), and octal (`0755`) bases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,11 +101,72 @@ pub struct IntLitVal {
     pub is_char: bool,
 }
 
+/// A `long double` literal in both target formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LongDoubleLitVal {
+    /// AArch64: IEEE 754 binary128 bit pattern.
+    pub binary128: u128,
+    /// x86-64: the x87 80-bit extended value (64-bit significand).
+    pub x87: X87Const,
+}
+
+/// Non-negative x87 extended-precision constant `mant * 2^exp2` (`mant` at most 64 bits wide),
+/// or `+inf` when `is_inf`. Only used to fold a literal into another arithmetic type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X87Const {
+    pub mant: u64,
+    pub exp2: i32,
+    pub is_inf: bool,
+}
+
+impl X87Const {
+    /// Round-to-nearest-even conversion to `double` (`(double)lit`).
+    pub fn to_f64(self) -> f64 {
+        if self.is_inf {
+            return f64::INFINITY;
+        }
+        let q = BigNat(vec![self.mant as u32, (self.mant >> 32) as u32]);
+        f64::from_bits(ieee_bits_round(&q, i64::from(self.exp2), false, 52, 11) as u64)
+    }
+
+    /// Round-to-nearest-even conversion to `float` (`(float)lit`, a single rounding).
+    pub fn to_f32(self) -> f32 {
+        if self.is_inf {
+            return f32::INFINITY;
+        }
+        let q = BigNat(vec![self.mant as u32, (self.mant >> 32) as u32]);
+        f32::from_bits(ieee_bits_round(&q, i64::from(self.exp2), false, 23, 8) as u32)
+    }
+
+    /// Truncation toward zero (`(unsigned long)lit`); `None` when the value does not fit 64 bits.
+    pub fn to_u64_trunc(self) -> Option<u64> {
+        if self.is_inf {
+            return None;
+        }
+        if self.mant == 0 {
+            return Some(0);
+        }
+        if self.exp2 >= 0 {
+            if self.exp2 as u32 > self.mant.leading_zeros() {
+                return None;
+            }
+            Some(self.mant << self.exp2)
+        } else if self.exp2 <= -64 {
+            Some(0)
+        } else {
+            Some(self.mant >> (-self.exp2))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprNodeKind {
     IntLit(IntLitVal),
     FloatLit(f32),
     DoubleLit(f64),
+    /// `long double` constant (`l` / `L` suffix), correctly rounded (to nearest-even) from the
+    /// literal's decimal or hexadecimal spelling for both `long double` formats.
+    LongDoubleLit(LongDoubleLitVal),
     StringLit(String),
     Ident(String),
     TemplateIdent {
@@ -119,6 +191,11 @@ pub enum ExprNodeKind {
     },
     StmtExpr {
         lbrace_tok: usize,
+    },
+    /// C11 §6.5.1.1 generic selection `_Generic(ctrl, type-name: expr, ..., default: expr)`.
+    Generic {
+        ctrl_range: (usize, usize),
+        assocs: Vec<GenericAssoc>,
     },
     Binary(BinExprOp),
     /// Ternary `?`: `left` = condition, `right` = `TernaryColon` node.
@@ -499,7 +576,7 @@ fn parse_c99_numeric_specifiers(
         if has_char || has_short || has_int || has_signed || has_unsigned || long_cnt > 1 {
             return None;
         }
-        "double"
+        if long_cnt == 1 { "long double" } else { "double" }
     } else if has_char {
         if has_short || long_cnt > 0 || has_int {
             return None;
@@ -953,6 +1030,75 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             continue;
         }
 
+        // 0e. C11 `_Generic(ctrl, type-name: expr, ..., default: expr)`
+        if tk == TokKind::Ident
+            && !after_value
+            && tokens.text(src, t) == "_Generic"
+            && t + 1 < tok_end
+            && tokens.kinds[t + 1] == TokKind::LParen
+        {
+            let lp = t + 1;
+            let rp = dyck.match_idx[lp] as usize;
+            if rp >= tok_end {
+                return Err("unclosed `_Generic(...)`".to_string());
+            }
+            let inner_d = dyck.depth[lp] + 1;
+            let mut pieces: Vec<(usize, usize)> = Vec::new();
+            let mut piece_start = lp + 1;
+            for k in (lp + 1)..rp {
+                if dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma {
+                    pieces.push((piece_start, k));
+                    piece_start = k + 1;
+                }
+            }
+            pieces.push((piece_start, rp));
+            if pieces.len() < 2 || pieces.iter().any(|&(s, e)| s >= e) {
+                return Err(
+                    "`_Generic` expects `(controlling-expression, type-name: expression, ...)`"
+                        .to_string(),
+                );
+            }
+            let mut assocs: Vec<GenericAssoc> = Vec::with_capacity(pieces.len() - 1);
+            for &(ps, pe) in &pieces[1..] {
+                let colon = (ps..pe)
+                    .find(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Colon)
+                    .ok_or_else(|| "`_Generic` association is missing `:`".to_string())?;
+                if colon == ps || colon + 1 >= pe {
+                    return Err("empty type name or expression in `_Generic` association".to_string());
+                }
+                let ty = if colon == ps + 1 && tokens.kinds[ps] == TokKind::KwDefault {
+                    if assocs.iter().any(|a| a.ty.is_none()) {
+                        return Err("duplicate `default` association in `_Generic`".to_string());
+                    }
+                    None
+                } else {
+                    Some(
+                        try_parse_type_slice(src, tokens, ps, colon, known_types).ok_or_else(|| {
+                            "invalid type name in `_Generic` association".to_string()
+                        })?,
+                    )
+                };
+                assocs.push(GenericAssoc {
+                    ty,
+                    ty_range: (ps, colon),
+                    expr_range: (colon + 1, pe),
+                });
+            }
+            kinds.push(ExprNodeKind::Generic {
+                ctrl_range: pieces[0],
+                assocs,
+            });
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 15,
+                tie: idx,
+                index: idx,
+            });
+            after_value = true;
+            t = rp + 1;
+            continue;
+        }
+
         // 1. GNU statement expression `({ ... })`, C99 compound literal `(Type){ ... }`, or C-style cast `(Type)expr`.
         if tk == TokKind::LParen && !after_value {
             let close = dyck.match_idx[t] as usize;
@@ -1137,7 +1283,23 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 let raw_tok = tokens.text(src, t);
                 let is_hex = raw_tok.starts_with("0x") || raw_tok.starts_with("0X");
                 let is_f32 = raw_tok.ends_with('f') || raw_tok.ends_with('F');
+                let is_long_double = raw_tok.ends_with('l') || raw_tok.ends_with('L');
                 let raw = raw_tok.trim_end_matches(['f', 'F', 'l', 'L']);
+                if is_long_double {
+                    kinds.push(ExprNodeKind::LongDoubleLit(LongDoubleLitVal {
+                        binary128: f128_bits_from_literal(raw)?,
+                        x87: x87_const_from_literal(raw)?,
+                    }));
+                    keys.push(AnsvKey {
+                        depth: eff_depth,
+                        prec: 15,
+                        tie: idx,
+                        index: idx,
+                    });
+                    after_value = true;
+                    t += 1;
+                    continue;
+                }
                 let val: f64 = if is_hex {
                     parse_hex_float(raw)?
                 } else {
@@ -1771,3 +1933,355 @@ pub fn parse_hex_float(raw: &str) -> Result<f64, String> {
     Ok(kept as f64 * 2f64.powi(h1 as i32) * 2f64.powi(h2 as i32))
 }
 
+// ---------------------------------------------------------------------------------------------
+// IEEE 754 binary128 (`long double` on AArch64 AAPCS64) constant construction.
+// ---------------------------------------------------------------------------------------------
+
+/// Minimal little-endian arbitrary-precision natural number for exact literal conversion.
+struct BigNat(Vec<u32>);
+
+impl BigNat {
+    fn is_zero(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    fn bit_len(&self) -> u64 {
+        for (i, &w) in self.0.iter().enumerate().rev() {
+            if w != 0 {
+                return i as u64 * 32 + u64::from(32 - w.leading_zeros());
+            }
+        }
+        0
+    }
+
+    fn mul_add_small(&mut self, m: u32, add: u32) {
+        let mut carry = u64::from(add);
+        for w in self.0.iter_mut() {
+            let v = u64::from(*w) * u64::from(m) + carry;
+            *w = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            self.0.push(carry as u32);
+        }
+    }
+
+    /// `self /= d`, returning the remainder.
+    fn div_small(&mut self, d: u32) -> u32 {
+        let mut rem = 0u64;
+        for w in self.0.iter_mut().rev() {
+            let cur = (rem << 32) | u64::from(*w);
+            *w = (cur / u64::from(d)) as u32;
+            rem = cur % u64::from(d);
+        }
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        rem as u32
+    }
+
+    fn shl(&mut self, bits: u64) {
+        let words = (bits / 32) as usize;
+        let rem = (bits % 32) as u32;
+        if rem != 0 {
+            let mut carry = 0u32;
+            for w in self.0.iter_mut() {
+                let v = (u64::from(*w) << rem) | u64::from(carry);
+                *w = v as u32;
+                carry = (v >> 32) as u32;
+            }
+            if carry != 0 {
+                self.0.push(carry);
+            }
+        }
+        if words != 0 {
+            let mut v = vec![0u32; words];
+            v.extend_from_slice(&self.0);
+            self.0 = v;
+        }
+    }
+
+    fn bit(&self, i: u64) -> bool {
+        let w = (i / 32) as usize;
+        w < self.0.len() && (self.0[w] >> (i % 32)) & 1 != 0
+    }
+
+    /// `true` if any of the low `n` bits is set.
+    fn any_low_bits(&self, n: u64) -> bool {
+        let full = (n / 32) as usize;
+        for (i, &w) in self.0.iter().enumerate() {
+            if i < full {
+                if w != 0 {
+                    return true;
+                }
+            } else if i == full {
+                let r = (n % 32) as u32;
+                return r != 0 && (w & ((1u32 << r) - 1)) != 0;
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Bits `[lo, lo + 128)` as a `u128` (bits beyond the number are zero).
+    fn bits_from(&self, lo: u64) -> u128 {
+        let mut out = 0u128;
+        for k in 0..128u64 {
+            if self.bit(lo + k) {
+                out |= 1u128 << k;
+            }
+        }
+        out
+    }
+}
+
+const F128_EXP_INF: u128 = 0x7FFF;
+const F128_FRAC_BITS: u32 = 112;
+
+/// Round the exact value `q * 2^exp2` (plus a strictly smaller positive residue when `sticky`)
+/// to the nearest value (ties-to-even) of the IEEE 754 binary format with `frac_bits` fraction
+/// bits and `exp_bits` exponent bits, returning its bit pattern (sign bit clear).
+fn ieee_bits_round(q: &BigNat, exp2: i64, sticky_in: bool, frac_bits: u32, exp_bits: u32) -> u128 {
+    let nb = q.bit_len() as i64;
+    if nb == 0 {
+        return 0;
+    }
+    let emax = (1i64 << (exp_bits - 1)) - 1;
+    let emin = 1 - emax;
+    let prec = i64::from(frac_bits) + 1;
+    let inf = ((1u128 << exp_bits) - 1) << frac_bits;
+    let msb_exp = nb - 1 + exp2;
+    if msb_exp > emax {
+        return inf;
+    }
+    // Number of low bits of `q` dropped so the kept part is an integer multiple of the target ulp:
+    // `prec` significant bits for normals, the fixed ulp `2^(emin - frac_bits)` for subnormals.
+    let drop = if msb_exp >= emin {
+        nb - prec
+    } else {
+        (emin - i64::from(frac_bits)) - exp2
+    };
+    let (mut mant, round, sticky) = if drop <= 0 {
+        (q.bits_from(0) << ((-drop) as u32), false, sticky_in)
+    } else if drop > nb + 1 {
+        (0u128, false, true)
+    } else {
+        let d = drop as u64;
+        (
+            q.bits_from(d),
+            q.bit(d - 1),
+            sticky_in || q.any_low_bits(d - 1),
+        )
+    };
+    if round && (sticky || (mant & 1) != 0) {
+        mant += 1;
+    }
+    if msb_exp >= emin {
+        let mut e = msb_exp;
+        if mant >> prec != 0 {
+            mant >>= 1;
+            e += 1;
+        }
+        if e > emax {
+            return inf;
+        }
+        (((e + emax) as u128) << frac_bits) | (mant & ((1u128 << frac_bits) - 1))
+    } else {
+        // Subnormal (a carry into the implicit bit yields the smallest normal, already encoded).
+        mant
+    }
+}
+
+fn f128_bits_round(q: &BigNat, exp2: i64, sticky_in: bool) -> u128 {
+    ieee_bits_round(q, exp2, sticky_in, F128_FRAC_BITS, 15)
+}
+
+/// The exact value of a floating literal before rounding to a target format.
+enum ExactLiteral {
+    Zero,
+    /// Beyond every supported format's range.
+    Overflow,
+    /// `q * 2^exp2`, plus a strictly smaller positive residue when `sticky`. Whenever `sticky`
+    /// is set `q` carries well over 113 significant bits, so every format rounds correctly.
+    Scaled { q: BigNat, exp2: i64, sticky: bool },
+}
+
+/// Parse a C floating literal body (suffix already removed): decimal (`12.5e-3`) or hexadecimal
+/// (`0x1.8p+3`).
+fn parse_exact_float_literal(raw: &str) -> Result<ExactLiteral, String> {
+    let bad = || format!("invalid `long double` literal `{raw}`");
+    let (is_hex, body) = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(b) => (true, b),
+        None => (false, raw),
+    };
+    let exp_chars: [char; 2] = if is_hex { ['p', 'P'] } else { ['e', 'E'] };
+    let (digits, exp_str) = match body.find(exp_chars) {
+        Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+        None => (body, None),
+    };
+    if is_hex && exp_str.is_none() {
+        return Err(bad());
+    }
+    let exp: i64 = match exp_str {
+        Some(e) => {
+            let v: i64 = e.parse().map_err(|_| bad())?;
+            v.clamp(-100_000, 100_000)
+        }
+        None => 0,
+    };
+    let (int_part, frac_part) = match digits.find('.') {
+        Some(pos) => (&digits[..pos], &digits[pos + 1..]),
+        None => (digits, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(bad());
+    }
+    let radix = if is_hex { 16 } else { 10 };
+    let mut mant = BigNat(Vec::new());
+    for c in int_part.chars().chain(frac_part.chars()) {
+        let d = c.to_digit(radix).ok_or_else(bad)?;
+        mant.mul_add_small(radix, d);
+    }
+    if mant.is_zero() {
+        return Ok(ExactLiteral::Zero);
+    }
+    let frac_len = frac_part.len() as i64;
+    if is_hex {
+        return Ok(ExactLiteral::Scaled {
+            q: mant,
+            exp2: exp - 4 * frac_len,
+            sticky: false,
+        });
+    }
+    let exp10 = exp - frac_len;
+    if exp10 >= 0 {
+        // Anything at or above `10^5000` overflows binary128 and x87 (max ~1.19e4932).
+        if exp10 > 5000 {
+            return Ok(ExactLiteral::Overflow);
+        }
+        for _ in 0..exp10 {
+            mant.mul_add_small(10, 0);
+        }
+        return Ok(ExactLiteral::Scaled {
+            q: mant,
+            exp2: 0,
+            sticky: false,
+        });
+    }
+    let neg = -exp10;
+    let dec_digits = (int_part.len() + frac_part.len()) as i64;
+    // Below `10^-5000` everything rounds to zero (smallest subnormals ~6.5e-4966 / ~3.6e-4951).
+    if dec_digits - neg < -5000 {
+        return Ok(ExactLiteral::Zero);
+    }
+    // Scale by `2^k` so the quotient by `10^neg` keeps well over 113 significant bits; floor
+    // division by ten `neg` times is exact for the quotient, and any non-zero remainder is sticky.
+    let need = 116 + (neg * 3322) / 1000 + 2;
+    let k = (need - mant.bit_len() as i64).max(0);
+    mant.shl(k as u64);
+    let mut sticky = false;
+    let mut left = neg;
+    while left > 0 {
+        let step = left.min(9);
+        sticky |= mant.div_small(10u32.pow(step as u32)) != 0;
+        left -= step;
+    }
+    Ok(ExactLiteral::Scaled {
+        q: mant,
+        exp2: -k,
+        sticky,
+    })
+}
+
+/// Exact binary128 bit pattern of a C floating literal body (`l`/`L` suffix already removed):
+/// decimal (`12.5e-3`) or hexadecimal (`0x1.8p+3`), correctly rounded to nearest-even.
+pub fn f128_bits_from_literal(raw: &str) -> Result<u128, String> {
+    Ok(match parse_exact_float_literal(raw)? {
+        ExactLiteral::Zero => 0,
+        ExactLiteral::Overflow => F128_EXP_INF << F128_FRAC_BITS,
+        ExactLiteral::Scaled { q, exp2, sticky } => f128_bits_round(&q, exp2, sticky),
+    })
+}
+
+/// The x87 80-bit extended-precision value of a C floating literal body: the literal rounded to
+/// a 64-bit significand (nearest-even). Values below the x87 normal range keep full precision,
+/// which cannot change any conversion to `double`, `float` or an integer (all are zero there).
+pub fn x87_const_from_literal(raw: &str) -> Result<X87Const, String> {
+    let zero = X87Const {
+        mant: 0,
+        exp2: 0,
+        is_inf: false,
+    };
+    let inf = X87Const {
+        mant: 0,
+        exp2: 0,
+        is_inf: true,
+    };
+    Ok(match parse_exact_float_literal(raw)? {
+        ExactLiteral::Zero => zero,
+        ExactLiteral::Overflow => inf,
+        ExactLiteral::Scaled { q, exp2, sticky } => {
+            let nb = q.bit_len() as i64;
+            let drop = nb - 64;
+            let (mut mant, mut lsb_exp) = if drop <= 0 {
+                (q.bits_from(0), exp2)
+            } else {
+                let d = drop as u64;
+                let mut m = q.bits_from(d) & u128::from(u64::MAX);
+                let round = q.bit(d - 1);
+                let st = sticky || q.any_low_bits(d - 1);
+                if round && (st || (m & 1) != 0) {
+                    m += 1;
+                }
+                (m, exp2 + drop)
+            };
+            if mant >> 64 != 0 {
+                mant >>= 1;
+                lsb_exp += 1;
+            }
+            let msb_exp = lsb_exp + (128 - i64::from(mant.leading_zeros())) - 1;
+            if msb_exp > 16383 {
+                inf
+            } else if msb_exp < -17000 {
+                zero
+            } else {
+                X87Const {
+                    mant: mant as u64,
+                    exp2: lsb_exp as i32,
+                    is_inf: false,
+                }
+            }
+        }
+    })
+}
+
+/// Exact binary128 bit pattern of a `double` (every `double` is representable).
+pub fn f128_bits_from_f64(v: f64) -> u128 {
+    let bits = v.to_bits();
+    let sign = u128::from(bits >> 63) << 127;
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0x7FF {
+        let payload = if frac == 0 { 0 } else { 1u128 << (F128_FRAC_BITS - 1) };
+        return sign | (F128_EXP_INF << F128_FRAC_BITS) | payload;
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return sign;
+        }
+        return sign | f128_bits_round(&BigNat(vec![frac as u32, (frac >> 32) as u32]), -1074, false);
+    }
+    sign | (((exp - 1023 + 16383) as u128) << F128_FRAC_BITS) | (u128::from(frac) << 60)
+}
+
+/// Exact binary128 bit pattern of a 64-bit integer (`is_unsigned` selects the interpretation).
+pub fn f128_bits_from_int(bits: i64, is_unsigned: bool) -> u128 {
+    let (neg, mag) = if !is_unsigned && bits < 0 {
+        (true, (bits as i128).unsigned_abs() as u64)
+    } else {
+        (false, bits as u64)
+    };
+    let v = f128_bits_round(&BigNat(vec![mag as u32, (mag >> 32) as u32]), 0, false);
+    if neg { v | (1u128 << 127) } else { v }
+}

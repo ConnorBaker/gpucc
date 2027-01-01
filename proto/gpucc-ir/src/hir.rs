@@ -116,10 +116,23 @@ pub enum HirAggMemberRef {
     Bitfield(u16),
 }
 
+/// Layout-altering GNU attribute marker inside a C aggregate body. `gpucc-ng`'s GNU normalizer
+/// rewrites `__attribute__((packed))` / `__attribute__((aligned(N)))` into the pseudo-member
+/// statements `__gpucc_struct_packed__;`, `__gpucc_struct_aligned__(N);` (whole aggregate) and
+/// `__gpucc_field_packed__;`, `__gpucc_field_aligned__(N);` (the member declared next).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HirAggLayoutAttr {
+    StructPacked,
+    StructAlign(u32),
+    FieldPacked,
+    FieldAlign(u32),
+}
+
 /// Parsed aggregate member specification produced by `c99_ext::parse_aggregate_members`.
 #[derive(Clone, Debug)]
 pub enum HirAggMemberSpec {
     Regular(String, TypeId),
+    LayoutAttr(HirAggLayoutAttr),
     Bitfield {
         name: Option<String>,
         base_ty: TypeId,
@@ -184,6 +197,26 @@ pub struct HirTypeTable {
     /// Signedness of plain `char` (C99 §6.2.5p15 leaves it to the ABI): `false` on x86-64 SysV,
     /// `true` on AArch64 AAPCS64 (matching `gcc`/`clang` on `aarch64-linux`).
     pub char_is_unsigned: bool,
+    /// AArch64 AAPCS64 `long double`: IEEE 754 binary128, 16 bytes / 16-byte aligned, passed and
+    /// returned in `v0..v7` like a 128-bit vector. A dedicated (never interned) `Vector` type so
+    /// storage / calls reuse the `V128` plumbing while arithmetic and conversions are lowered to
+    /// the `libgcc` soft-float routines (`__addtf3`, `__extenddftf2`, ...).
+    pub long_double_binary128_ty: TypeId,
+    /// x86-64 SysV `long double`: x87 80-bit extended precision in 16 bytes. Only its size and
+    /// alignment are modelled; every value use is a compile error (never a silent `double`).
+    pub long_double_x87_ty: TypeId,
+    /// Aggregates whose layout was changed by `packed` / `aligned(N)` (directly or through a
+    /// by-value member). Their memory layout is exact, but the by-value parameter / return ABI of
+    /// such types (SysV `MEMORY` class for unaligned fields, 16-byte-aligned argument slots) is not
+    /// implemented, so passing or returning them by value is rejected instead of miscompiled.
+    pub abi_irregular_structs: std::collections::HashSet<StructId>,
+    /// `typedef T Name __attribute__((aligned(N)))` aliases of non-aggregate types whose alignment
+    /// differs from `T`'s: `gpucc-ir` has no over/under-aligned scalar types, so any use is an error.
+    pub poisoned_typedefs: HashMap<String, String>,
+    /// Aggregate definitions whose requested layout `gpucc-ir` refuses to emit (a `packed`
+    /// attribute that moves a member to an unaligned offset). Non-empty means the translation unit
+    /// is rejected: see `lower_sources_to_hir_prelexed`.
+    pub layout_errors: Vec<String>,
 }
 
 impl Default for HirTypeTable {
@@ -239,6 +272,11 @@ impl HirTypeTable {
             va_list_aarch64_ty: Self::VOID,
             va_list_x86_64_ty: Self::VOID,
             char_is_unsigned: false,
+            long_double_binary128_ty: Self::VOID,
+            long_double_x87_ty: Self::VOID,
+            abi_irregular_structs: std::collections::HashSet::new(),
+            poisoned_typedefs: HashMap::new(),
+            layout_errors: Vec::new(),
         };
         // Pre-register standard 12-byte CUDA `dim3 { uint32_t x, y, z; }` struct.
         tbl.register_struct(
@@ -275,7 +313,37 @@ impl HirTypeTable {
             &SequentialBackend,
         );
         tbl.va_list_x86_64_ty = tbl.intern_array(x86_tag_ty, 1);
+        // Two distinct 16-byte `long double` types, deliberately NOT entered in `vector_cache` so
+        // no GNU `vector_size(16)` type can ever alias them.
+        for is_binary128 in [true, false] {
+            let tid = TypeId(tbl.types.len() as u32);
+            tbl.types.push(HirType::Vector {
+                elem: Self::U64,
+                lanes: 2,
+            });
+            if is_binary128 {
+                tbl.long_double_binary128_ty = tid;
+            } else {
+                tbl.long_double_x87_ty = tid;
+            }
+        }
         tbl
+    }
+
+    /// `long double` of the current target (see [`HirTypeTable::char_is_unsigned`] for the proxy).
+    #[inline]
+    pub fn long_double_ty(&self) -> TypeId {
+        if self.char_is_unsigned {
+            self.long_double_binary128_ty
+        } else {
+            self.long_double_x87_ty
+        }
+    }
+
+    /// `true` for either target's `long double` type.
+    #[inline]
+    pub fn is_long_double(&self, tid: TypeId) -> bool {
+        tid == self.long_double_binary128_ty || tid == self.long_double_x87_ty
     }
 
     pub fn dim3_struct_and_type(&self) -> Option<(StructId, TypeId)> {
@@ -294,6 +362,81 @@ impl HirTypeTable {
             .position(|t| *t == HirType::Struct(sid))
             .map(|i| TypeId(i as u32))
             .expect("missing HirType::Struct entry for StructId")
+    }
+
+    /// `true` if `tid` is (an array of) an aggregate whose layout was altered by `packed` /
+    /// `aligned(N)`; see [`HirTypeTable::abi_irregular_structs`].
+    pub fn type_is_abi_irregular(&self, tid: TypeId) -> bool {
+        match *self.get(tid) {
+            HirType::Struct(sid) => self.abi_irregular_structs.contains(&sid),
+            HirType::Array { elem, .. } => self.type_is_abi_irregular(elem),
+            // An aggregate holding a `long double` is an AAPCS64 HFA / SysV X87-class composite:
+            // exact layout, but no implemented by-value convention.
+            _ => self.is_long_double(tid),
+        }
+    }
+
+    /// Error unless `tid` can be passed / returned BY VALUE with the implemented C ABI.
+    pub fn check_by_value_abi(&self, tid: TypeId, what: &str) -> Result<(), String> {
+        if tid == self.long_double_x87_ty {
+            return Err(format!(
+                "unsupported: {what} of type `long double` (x87 80-bit extended precision is not \
+                 implemented by `gpucc-ir` on x86-64)"
+            ));
+        }
+        if let HirType::Struct(sid) = *self.get(tid)
+            && self.abi_irregular_structs.contains(&sid)
+        {
+            return Err(format!(
+                "unsupported: {what} of `packed` / over-aligned / `long double`-carrying aggregate \
+                 type `{}` by value (its calling convention is not implemented by `gpucc-ir`)",
+                self.structs[sid.0 as usize].name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply `typedef T alias __attribute__((aligned(n)))`: returns the type `alias` must name.
+    /// An alignment equal to `T`'s is a no-op; a larger one on a complete aggregate yields a
+    /// distinct re-aligned copy of unchanged size; anything else poisons `alias` (see
+    /// `poisoned_typedefs`).
+    pub fn apply_typedef_alignment(&mut self, alias: &str, base: TypeId, n: u32) -> TypeId {
+        let nat = self.align_of(base).max(1);
+        if n == nat {
+            return base;
+        }
+        if let HirType::Struct(sid) = *self.get(base)
+            && self.structs[sid.0 as usize].is_complete
+            && n > nat
+            && n.is_power_of_two()
+            && n <= 16
+        {
+            let mut def = self.structs[sid.0 as usize].clone();
+            def.name = format!("__gpucc_aligned_{alias}");
+            // GCC raises the alias's alignment but keeps `sizeof` (so it need not be a multiple).
+            def.layout.align = n;
+            let new_sid = StructId(self.structs.len() as u32);
+            let by_name = if def.is_union {
+                &mut self.union_by_name
+            } else {
+                &mut self.struct_by_name
+            };
+            by_name.insert(def.name.clone(), new_sid);
+            self.structs.push(def);
+            self.abi_irregular_structs.insert(new_sid);
+            let tid = TypeId(self.types.len() as u32);
+            self.types.push(HirType::Struct(new_sid));
+            self.struct_type_ids.insert(new_sid, tid);
+            return tid;
+        }
+        self.poisoned_typedefs.insert(
+            alias.to_string(),
+            format!(
+                "unsupported layout-altering attribute `aligned({n})` on a typedef of a type with \
+                 alignment {nat}"
+            ),
+        );
+        base
     }
 
     /// Returns `true` when returning `ret_ty` by value in C uses hidden indirect-result (`sret`) memory passing (`> 16` bytes or `0`-byte empty struct).
@@ -482,12 +625,17 @@ impl HirTypeTable {
         let has_any_bitfield = members
             .iter()
             .any(|m| matches!(m, HirAggMemberSpec::Bitfield { .. }));
+        let has_layout_attr = members
+            .iter()
+            .any(|m| matches!(m, HirAggMemberSpec::LayoutAttr(_)));
+        let mut irregular = false;
 
-        let (fields, bitfields, member_order, layout) = if !has_any_bitfield {
+        let (fields, bitfields, member_order, layout) = if !has_any_bitfield && !has_layout_attr {
             let mut fields = Vec::with_capacity(members.len());
             let mut member_order = Vec::with_capacity(members.len());
             for (idx, m) in members.into_iter().enumerate() {
                 if let HirAggMemberSpec::Regular(n, t) = m {
+                    irregular |= self.type_is_abi_irregular(t);
                     fields.push((n, t));
                     member_order.push(HirAggMemberRef::RegularField(idx as u16));
                 }
@@ -499,6 +647,12 @@ impl HirTypeTable {
             let layout = layout_struct(&field_align_sizes, backend);
             (fields, Vec::new(), member_order, layout)
         } else {
+            let struct_packed = members.iter().any(|m| {
+                matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked))
+            });
+            let mut struct_min_align: u32 = 1;
+            let mut pend_packed = false;
+            let mut pend_align: Option<u32> = None;
             let mut fields: Vec<(String, TypeId)> = Vec::new();
             let mut field_offsets: Vec<u32> = Vec::new();
             let mut bitfields: Vec<HirBitfieldDef> = Vec::new();
@@ -508,11 +662,34 @@ impl HirTypeTable {
 
             for m in members {
                 match m {
+                    HirAggMemberSpec::LayoutAttr(attr) => match attr {
+                        HirAggLayoutAttr::StructPacked => {}
+                        HirAggLayoutAttr::StructAlign(n) => {
+                            struct_min_align = struct_min_align.max(n.max(1));
+                        }
+                        HirAggLayoutAttr::FieldPacked => pend_packed = true,
+                        HirAggLayoutAttr::FieldAlign(n) => {
+                            pend_align = Some(pend_align.unwrap_or(1).max(n.max(1)));
+                        }
+                    },
                     HirAggMemberSpec::Regular(fname, ftid) => {
-                        let f_align = self.align_of(ftid).max(1);
+                        let nat_align = self.align_of(ftid).max(1);
+                        let packed = std::mem::take(&mut pend_packed) || struct_packed;
+                        let f_align = match (pend_align.take(), packed) {
+                            (Some(n), true) => n,
+                            (Some(n), false) => nat_align.max(n),
+                            (None, true) => 1,
+                            (None, false) => nat_align,
+                        };
+                        irregular |= f_align != nat_align || self.type_is_abi_irregular(ftid);
                         let f_size = self.size_of(ftid);
                         let byte_cursor = bit_cursor.div_ceil(8);
                         let foff = align_up(byte_cursor, f_align);
+                        if foff % nat_align != 0 {
+                            self.layout_errors.push(format!(
+                                "unsupported layout-altering attribute `packed`: `gpucc-ir` does not yet emit unaligned packed aggregate layouts (member `{fname}` of `{name}` would sit at unaligned offset {foff})"
+                            ));
+                        }
                         max_align = max_align.max(f_align);
                         let fidx = fields.len() as u16;
                         fields.push((fname, ftid));
@@ -564,18 +741,23 @@ impl HirTypeTable {
                     }
                 }
             }
+            irregular |= struct_min_align > max_align;
+            let align = max_align.max(struct_min_align);
             let raw_size = bit_cursor.div_ceil(8);
-            let total_size = align_up(raw_size, max_align);
+            let total_size = align_up(raw_size, align);
             let layout = StructLayout {
                 field_offsets,
                 raw_size,
                 total_size,
-                align: max_align,
+                align,
             };
             (fields, bitfields, member_order, layout)
         };
 
         if let Some(&sid) = self.struct_by_name.get(&name) {
+            if irregular {
+                self.abi_irregular_structs.insert(sid);
+            }
             self.structs[sid.0 as usize] = HirStructDef {
                 name,
                 fields,
@@ -589,6 +771,9 @@ impl HirTypeTable {
         }
 
         let sid = StructId(self.structs.len() as u32);
+        if irregular {
+            self.abi_irregular_structs.insert(sid);
+        }
         self.structs.push(HirStructDef {
             name: name.clone(),
             fields,
@@ -631,11 +816,37 @@ impl HirTypeTable {
         let mut member_order: Vec<HirAggMemberRef> = Vec::new();
         let mut max_align: u32 = 1;
         let mut max_size: u32 = 0;
+        let union_packed = members
+            .iter()
+            .any(|m| matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked)));
+        let mut union_min_align: u32 = 1;
+        let mut pend_packed = false;
+        let mut pend_align: Option<u32> = None;
+        let mut irregular = false;
 
         for m in members {
             match m {
+                HirAggMemberSpec::LayoutAttr(attr) => match attr {
+                    HirAggLayoutAttr::StructPacked => {}
+                    HirAggLayoutAttr::StructAlign(n) => {
+                        union_min_align = union_min_align.max(n.max(1));
+                    }
+                    HirAggLayoutAttr::FieldPacked => pend_packed = true,
+                    HirAggLayoutAttr::FieldAlign(n) => {
+                        pend_align = Some(pend_align.unwrap_or(1).max(n.max(1)));
+                    }
+                },
                 HirAggMemberSpec::Regular(fname, ftid) => {
-                    max_align = max_align.max(self.align_of(ftid).max(1));
+                    let nat_align = self.align_of(ftid).max(1);
+                    let packed = std::mem::take(&mut pend_packed) || union_packed;
+                    let f_align = match (pend_align.take(), packed) {
+                        (Some(n), true) => n,
+                        (Some(n), false) => nat_align.max(n),
+                        (None, true) => 1,
+                        (None, false) => nat_align,
+                    };
+                    irregular |= f_align != nat_align || self.type_is_abi_irregular(ftid);
+                    max_align = max_align.max(f_align);
                     max_size = max_size.max(self.size_of(ftid));
                     let fidx = fields.len() as u16;
                     fields.push((fname, ftid));
@@ -675,6 +886,8 @@ impl HirTypeTable {
             }
         }
 
+        irregular |= union_min_align > max_align;
+        let max_align = max_align.max(union_min_align);
         let total_size = align_up(max_size, max_align);
         let layout = StructLayout {
             field_offsets: vec![0; fields.len()],
@@ -684,6 +897,9 @@ impl HirTypeTable {
         };
 
         if let Some(&sid) = self.union_by_name.get(&name) {
+            if irregular {
+                self.abi_irregular_structs.insert(sid);
+            }
             self.structs[sid.0 as usize] = HirStructDef {
                 name,
                 fields,
@@ -697,6 +913,9 @@ impl HirTypeTable {
         }
 
         let sid = StructId(self.structs.len() as u32);
+        if irregular {
+            self.abi_irregular_structs.insert(sid);
+        }
         self.structs.push(HirStructDef {
             name: name.clone(),
             fields,
@@ -974,6 +1193,9 @@ impl HirTypeTable {
                 if let Some(&tid) = type_subst.get(n) {
                     return Ok(tid);
                 }
+                if let Some(reason) = self.poisoned_typedefs.get(n) {
+                    return Err(format!("cannot use `{n}`: {reason}"));
+                }
                 if let Some(&tid) = self.typedefs.get(n) {
                     return Ok(tid);
                 }
@@ -982,6 +1204,15 @@ impl HirTypeTable {
                 }
                 if n == "__gpucc_x86_64_va_list" {
                     return Ok(self.va_list_x86_64_ty);
+                }
+                if n == "long double" {
+                    return Ok(self.long_double_ty());
+                }
+                if n == "__gpucc_aarch64_long_double" {
+                    return Ok(self.long_double_binary128_ty);
+                }
+                if n == "__gpucc_x86_64_long_double" {
+                    return Ok(self.long_double_x87_ty);
                 }
                 if n == "__builtin_va_list" {
                     return Ok(if self.char_is_unsigned {
@@ -1177,6 +1408,13 @@ pub enum HirOpKind {
     ConstInt(i64),
     ConstFloat(f32),
     ConstDouble(f64),
+    /// x86-64 `long double` literal (x87 extended precision). It only exists until `coerce_op`
+    /// folds it into a `double` / `float` / integer constant; a survivor is a value use of the
+    /// unimplemented x87 format and is rejected by the function-level validation.
+    X87LongDoubleLit {
+        negative: bool,
+        value: crate::expr_ansv::X87Const,
+    },
     StringAddr(u32), // index into `HirModule::rodata_strings`
     GlobalVar(String),
     FuncAddr(String),
@@ -1199,6 +1437,11 @@ pub enum HirOpKind {
         val: HirOpId,
     },
     AtomicFetchAdd {
+        ptr: HirOpId,
+        val: HirOpId,
+    },
+    /// `old = atomic_exchange(ptr, val)` (`__sync_lock_test_and_set`, `__atomic_exchange_n`).
+    AtomicXchg {
         ptr: HirOpId,
         val: HirOpId,
     },
@@ -2053,6 +2296,10 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         unique_instantiations: instantiated_names.len(),
         instantiated_names,
     };
+
+    if let Some(err) = types.layout_errors.first() {
+        return Err(err.clone());
+    }
 
     Ok(HirModule {
         types,
@@ -3133,6 +3380,9 @@ impl<'a, B: ComputeBackend> LoweringCtx<'a, B> {
     }
 }
 
+/// First ordinal of function-local anonymous aggregate names (file scope counts up from 0).
+const LOCAL_ANON_COUNTER_BASE: u32 = 0x4000_0000;
+
 struct ActiveSwitch {
     cases: Vec<(i64, u32)>,
     default_offset: Option<u32>,
@@ -3783,6 +4033,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let cond = self.long_double_truth(cond)?;
             let mut ids = std::mem::take(&mut self.pending_pre_stmts);
             let (then_ids, after_then) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let then_slice = self.pack_slice(&then_ids);
@@ -3810,6 +4061,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let cond = self.long_double_truth(cond)?;
             let (body_ids, after_body) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(HirStmt::While { cond, body_slice }, scope);
@@ -3828,6 +4080,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let cond = self.long_double_truth(cond)?;
             let semi = self.find_semi(rparen + 1, limit)?;
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(HirStmt::DoWhile { body_slice, cond }, scope);
@@ -3849,7 +4102,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 out_stmts.extend(init_ids);
             }
             let cond = if semi1 + 1 < semi2 {
-                self.lower_expr_span(semi1 + 1, semi2, for_scope)?
+                let c = self.lower_expr_span(semi1 + 1, semi2, for_scope)?;
+                self.long_double_truth(c)?
             } else {
                 self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I32)
             };
@@ -6147,6 +6401,197 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Some(self.push_op(HirOpKind::FuncAddr(name.to_string()), fn_ty))
     }
 
+    /// Lower an UNEVALUATED operand (`sizeof expr`, `_Alignof expr`, the controlling expression of
+    /// `_Generic`) only to learn its type, then roll every side table back so that no runtime code,
+    /// symbol, string literal or template instantiation survives. Returns `(type, is_bit_field)`.
+    fn lower_unevaluated<F>(&mut self, lower: F) -> Result<(TypeId, bool), String>
+    where
+        F: FnOnce(&mut Self) -> Result<HirOpId, String>,
+    {
+        let snap_ops = self.ops.len();
+        let snap_args = self.call_args.len();
+        let snap_stmts = self.stmts.len();
+        let snap_blocks = self.block_items.len();
+        let snap_pre = self.pending_pre_stmts.len();
+        let snap_syms = self.symbols.len();
+        let snap_ast_p = self.ast_parents.len();
+        let snap_strs = self.ctx.rodata_strings.len();
+        let snap_insts = self.ctx.instantiation_requests.len();
+        let snap_tcalls = *self.ctx.total_template_calls;
+        let snap_addr_taken: Vec<bool> = self.symbols.iter().map(|s| s.address_taken).collect();
+
+        let tmp_op = lower(self)?;
+        let is_bitfield = matches!(
+            self.ops[tmp_op.0 as usize].kind,
+            HirOpKind::Field { field_idx, .. } if (field_idx & BITFIELD_MEMBER_FLAG) != 0
+        );
+        let expr_ty = self.ops[tmp_op.0 as usize].ty;
+
+        self.ops.truncate(snap_ops);
+        self.call_args.truncate(snap_args);
+        self.stmts.truncate(snap_stmts);
+        self.block_items.truncate(snap_blocks);
+        self.pending_pre_stmts.truncate(snap_pre);
+        self.symbols.truncate(snap_syms);
+        self.ast_parents.truncate(snap_ast_p);
+        self.ast_is_scope.truncate(snap_ast_p);
+        self.scope_decls.truncate(snap_ast_p);
+        self.local_static_scopes.truncate(snap_ast_p);
+        self.ctx.rodata_strings.truncate(snap_strs);
+        self.ctx.instantiation_requests.truncate(snap_insts);
+        *self.ctx.total_template_calls = snap_tcalls;
+        for (sym, was_taken) in self.symbols.iter_mut().zip(snap_addr_taken) {
+            sym.address_taken = was_taken;
+        }
+        Ok((expr_ty, is_bitfield))
+    }
+
+    /// Token range of `start..end` with every redundant enclosing `( ... )` pair removed.
+    fn strip_outer_parens(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        while end > start + 1
+            && self.tokens.kinds[start] == TokKind::LParen
+            && self.dyck.match_idx[start] as usize == end - 1
+        {
+            start += 1;
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    /// Lower C11 §6.5.1.1 `_Generic(ctrl, type-name: expr, ..., default: expr)`.
+    ///
+    /// `gpucc-ir` types erase qualifiers (`const char *` == `char *`), `long` vs `long long`, and
+    /// `double` vs `long double`, so a selection is only made when it provably cannot depend on an
+    /// erased distinction; anything else is a hard error (never a silent wrong arm):
+    /// 1. every arm is the same expression, optionally wrapped in a pointer cast to one common type
+    ///    that is also the expression's own type (glibc 2.43+ `__glibc_const_generic`, i.e. the C23
+    ///    const-preserving `memchr` / `strchr` / `strstr` / `bsearch` macros): the arms are
+    ///    indistinguishable after qualifier erasure, so the shared expression is lowered once;
+    /// 2. otherwise the controlling expression's type must select exactly one arm unambiguously.
+    fn lower_generic_selection(
+        &mut self,
+        ctrl_range: (usize, usize),
+        assocs: &[crate::expr_ansv::GenericAssoc],
+        scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        // --- 1. Arms that are all one expression modulo a qualifier-only pointer cast ---
+        let expr_known = self.expr_known_types(scope);
+        let mut cores: Vec<(usize, usize)> = Vec::with_capacity(assocs.len());
+        let mut cast_tys: Vec<TypeId> = Vec::new();
+        let mut casts_ok = true;
+        for a in assocs {
+            let (s, e) = self.strip_outer_parens(a.expr_range.0, a.expr_range.1);
+            let mut core = (s, e);
+            if self.tokens.kinds[s] == TokKind::LParen {
+                let close = self.dyck.match_idx[s] as usize;
+                if close + 1 < e
+                    && let Some(spec) =
+                        try_parse_type_slice(self.src, self.tokens, s + 1, close, &expr_known)
+                {
+                    match self.ctx.types.resolve_parsed_type(&spec, self.type_subst) {
+                        Ok(t) => cast_tys.push(t),
+                        Err(_) => casts_ok = false,
+                    }
+                    core = self.strip_outer_parens(close + 1, e);
+                }
+            }
+            cores.push(core);
+        }
+        let same_tokens = |x: (usize, usize), y: (usize, usize)| -> bool {
+            x.1 - x.0 == y.1 - y.0
+                && (0..(x.1 - x.0)).all(|k| {
+                    self.tokens.kinds[x.0 + k] == self.tokens.kinds[y.0 + k]
+                        && self.tokens.text(self.src, x.0 + k) == self.tokens.text(self.src, y.0 + k)
+                })
+        };
+        if casts_ok
+            && cores.iter().all(|&c| same_tokens(c, cores[0]))
+            && cast_tys.iter().all(|&t| {
+                t == cast_tys[0] && matches!(self.ctx.types.get(t), HirType::Ptr(_))
+            })
+        {
+            let op = self.lower_expr_span(cores[0].0, cores[0].1, scope)?;
+            let op_ty = self.ops[op.0 as usize].ty;
+            if cast_tys.first().is_none_or(|&t| t == op_ty) {
+                return Ok(op);
+            }
+            return Err(
+                    "unsupported `_Generic`: its arms differ only by a pointer cast that changes the expression's type, which `gpucc-ir` cannot select between"
+                    .to_string(),
+            );
+        }
+
+        // --- 2. Selection by the controlling expression's type ---
+        let (ctrl_ty, _) = self
+            .lower_unevaluated(|fb| fb.lower_expr_span(ctrl_range.0, ctrl_range.1, scope))?;
+        let family = |t: TypeId, types: &HirTypeTable| -> u32 {
+            match types.get(t) {
+                HirType::I8 | HirType::U8 => u32::MAX,
+                HirType::I32 | HirType::U32 => u32::MAX - 1,
+                HirType::Ptr(_) | HirType::FnPtr(_) => u32::MAX - 2,
+                _ => t.0,
+            }
+        };
+        let mut default_idx: Option<usize> = None;
+        let mut matches: Vec<usize> = Vec::new();
+        let mut family_hit = false;
+        for (ai, a) in assocs.iter().enumerate() {
+            match &a.ty {
+                None => default_idx = Some(ai),
+                Some(spec) => {
+                    let t = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
+                    if t == ctrl_ty {
+                        matches.push(ai);
+                    }
+                    if family(t, self.ctx.types) == family(ctrl_ty, self.ctx.types) {
+                        family_hit = true;
+                    }
+                }
+            }
+        }
+        // Types whose C identity survives `gpucc-ir` type erasure.
+        let exact = matches!(
+            self.ctx.types.get(ctrl_ty),
+            HirType::I16 | HirType::U16 | HirType::F32 | HirType::Bool | HirType::Struct(_)
+        );
+        let has_quals = |a: &crate::expr_ansv::GenericAssoc| {
+            (a.ty_range.0..a.ty_range.1)
+                .any(|k| matches!(self.tokens.kinds[k], TokKind::KwConst | TokKind::KwVolatile))
+        };
+        // An `int`-typed controlling expression may really be of an enumerated type, which C
+        // compilers make compatible with `unsigned int` when it has no negative enumerator;
+        // `gpucc-ir` erases that, so `int` vs `unsigned int` arms cannot be told apart for it.
+        let mut int_vs_unsigned = false;
+        if ctrl_ty == HirTypeTable::I32 {
+            for a in assocs.iter() {
+                if let Some(spec) = &a.ty
+                    && self.ctx.types.resolve_parsed_type(spec, self.type_subst)? == HirTypeTable::U32
+                {
+                    int_vs_unsigned = true;
+                }
+            }
+        }
+        let chosen = match (matches.as_slice(), default_idx) {
+            ([m], None) if !int_vs_unsigned => *m,
+            ([m], Some(_)) if exact && !has_quals(&assocs[*m]) => *m,
+            ([], Some(d)) if !family_hit => d,
+            ([], None) => {
+                return Err(
+                    "`_Generic` controlling expression matches no association and there is no `default`"
+                        .to_string(),
+                );
+            }
+            _ => {
+                return Err(
+                    "unsupported `_Generic`: the selection depends on a type distinction (qualifiers, `long` vs `long long`, `char` signedness, `long double`, enum underlying type) that `gpucc-ir` does not track"
+                        .to_string(),
+                );
+            }
+        };
+        let (es, ee) = assocs[chosen].expr_range;
+        self.lower_expr_span(es, ee, scope)
+    }
+
     fn lower_cartesian_node(
         &mut self,
         tree: &ExprCartesianTree,
@@ -6210,6 +6655,20 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::DoubleLit(v) => {
                 Ok(self.push_op(HirOpKind::ConstDouble(*v), HirTypeTable::F64))
+            }
+            ExprNodeKind::LongDoubleLit(lit) => {
+                let ld = self.ctx.types.long_double_ty();
+                if ld == self.ctx.types.long_double_x87_ty {
+                    return Ok(self.push_op(
+                        HirOpKind::X87LongDoubleLit {
+                            negative: false,
+                            value: lit.x87,
+                        },
+                        ld,
+                    ));
+                }
+                self.require_binary128(ld, "a `long double` literal")?;
+                self.const_binary128(lit.binary128)
             }
             ExprNodeKind::StringLit(s) => {
                 let str_idx = self.ctx.rodata_strings.len() as u32;
@@ -6324,6 +6783,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 )?;
                 let (ap_ptr, is_x86) = self.lower_va_list_ptr(&ap_tree, ap_tree.root, scope)?;
                 let val_ty = self.ctx.types.resolve_parsed_type(ty, self.type_subst)?;
+                if self.ctx.types.is_long_double(val_ty) {
+                    return Err(
+                        "unsupported: `va_arg` of type `long double` is not implemented by `gpucc-ir`"
+                            .to_string(),
+                    );
+                }
                 let callee = if is_x86 {
                     "__gpucc_va_arg_x86_64"
                 } else {
@@ -6341,6 +6806,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 ))
             }
             ExprNodeKind::StmtExpr { lbrace_tok } => self.lower_stmt_expr(*lbrace_tok, scope),
+            ExprNodeKind::Generic { ctrl_range, assocs } => {
+                self.lower_generic_selection(*ctrl_range, assocs, scope)
+            }
             ExprNodeKind::Cast(spec) => {
                 let target_ty = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
                 let arg = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
@@ -6431,6 +6899,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::PostfixIncDec { is_inc } => {
                 let lhs_node = tree.left[node as usize];
                 let (lval, lval_ty) = self.lower_lvalue(tree, lhs_node, scope)?;
+                if self.ctx.types.is_long_double(lval_ty) {
+                    return Err(Self::long_double_incdec_err());
+                }
                 let ptr_stride = match *self.ctx.types.get(lval_ty) {
                     HirType::Ptr(inner) => Some(self.ctx.types.size_of(inner).max(1)),
                     _ => None,
@@ -6450,48 +6921,15 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 match uop {
                     UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr => {
                         let is_align = *uop == UnaryExprOp::AlignofExpr;
-                        // Unevaluated operand: snapshot state so `sizeof(i++)` / `sizeof(*p)` emits zero runtime code!
-                        let snap_ops = self.ops.len();
-                        let snap_args = self.call_args.len();
-                        let snap_stmts = self.stmts.len();
-                        let snap_blocks = self.block_items.len();
-                        let snap_pre = self.pending_pre_stmts.len();
-                        let snap_syms = self.symbols.len();
-                        let snap_ast_p = self.ast_parents.len();
-                        let snap_strs = self.ctx.rodata_strings.len();
-                        let snap_insts = self.ctx.instantiation_requests.len();
-                        let snap_tcalls = *self.ctx.total_template_calls;
-                        let snap_addr_taken: Vec<bool> =
-                            self.symbols.iter().map(|s| s.address_taken).collect();
-
-                        let tmp_op = self.lower_cartesian_node_raw(tree, rhs_node, scope)?;
-                        let is_bitfield = matches!(
-                            self.ops[tmp_op.0 as usize].kind,
-                            HirOpKind::Field { field_idx, .. } if (field_idx & BITFIELD_MEMBER_FLAG) != 0
-                        );
-                        let expr_ty = self.ops[tmp_op.0 as usize].ty;
+                        // Unevaluated operand: `sizeof(i++)` / `sizeof(*p)` emits zero runtime code!
+                        let (expr_ty, is_bitfield) = self.lower_unevaluated(|fb| {
+                            fb.lower_cartesian_node_raw(tree, rhs_node, scope)
+                        })?;
                         let val = if is_align {
                             self.ctx.types.align_of(expr_ty) as i64
                         } else {
                             self.ctx.types.size_of(expr_ty) as i64
                         };
-
-                        self.ops.truncate(snap_ops);
-                        self.call_args.truncate(snap_args);
-                        self.stmts.truncate(snap_stmts);
-                        self.block_items.truncate(snap_blocks);
-                        self.pending_pre_stmts.truncate(snap_pre);
-                        self.symbols.truncate(snap_syms);
-                        self.ast_parents.truncate(snap_ast_p);
-                        self.ast_is_scope.truncate(snap_ast_p);
-                        self.scope_decls.truncate(snap_ast_p);
-                        self.local_static_scopes.truncate(snap_ast_p);
-                        self.ctx.rodata_strings.truncate(snap_strs);
-                        self.ctx.instantiation_requests.truncate(snap_insts);
-                        *self.ctx.total_template_calls = snap_tcalls;
-                        for (sym, was_taken) in self.symbols.iter_mut().zip(snap_addr_taken) {
-                            sym.address_taken = was_taken;
-                        }
                         if is_bitfield {
                             return Err("cannot apply `sizeof` or `_Alignof` to a bit-field".to_string());
                         }
@@ -6500,6 +6938,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     UnaryExprOp::PreInc | UnaryExprOp::PreDec => {
                         let is_inc = *uop == UnaryExprOp::PreInc;
                         let (lval, lval_ty) = self.lower_lvalue(tree, rhs_node, scope)?;
+                        if self.ctx.types.is_long_double(lval_ty) {
+                            return Err(Self::long_double_incdec_err());
+                        }
                         let ptr_stride = match *self.ctx.types.get(lval_ty) {
                             HirType::Ptr(inner) => Some(self.ctx.types.size_of(inner).max(1)),
                             _ => None,
@@ -6534,6 +6975,19 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     UnaryExprOp::Neg => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
                         let arg_ty = self.ops[arg_raw.0 as usize].ty;
+                        if let HirOpKind::X87LongDoubleLit { negative, value } =
+                            self.ops[arg_raw.0 as usize].kind
+                        {
+                            self.ops[arg_raw.0 as usize].kind = HirOpKind::X87LongDoubleLit {
+                                negative: !negative,
+                                value,
+                            };
+                            return Ok(arg_raw);
+                        }
+                        if self.ctx.types.is_long_double(arg_ty) {
+                            self.require_binary128(arg_ty, "unary `-` on a `long double`")?;
+                            return Ok(self.emit_tf_call("__negtf2", arg_ty, &[arg_ty], &[arg_raw]));
+                        }
                         if let Some(kind) =
                             crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
                         {
@@ -6559,6 +7013,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     UnaryExprOp::BitNot => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
                         let arg_ty = self.ops[arg_raw.0 as usize].ty;
+                        if self.ctx.types.is_long_double(arg_ty) {
+                            return Err("invalid operand to `~` (have `long double`)".to_string());
+                        }
                         if let Some(kind) =
                             crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
                         {
@@ -6586,6 +7043,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     UnaryExprOp::LogNot => {
                         let arg = self.lower_cartesian_node(tree, rhs_node, scope)?;
+                        let arg = self.long_double_truth(arg)?;
                         Ok(self.push_op(
                             HirOpKind::Unary {
                                 op: HirUnaryOp::LogNot,
@@ -6598,6 +7056,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::TernaryCond => {
                 let cond = self.lower_cartesian_node(tree, tree.left[node as usize], scope)?;
+                let cond = self.long_double_truth(cond)?;
                 let colon = tree.right[node as usize];
                 if colon == NO_EXPR
                     || !matches!(tree.kinds[colon as usize], ExprNodeKind::TernaryColon)
@@ -6616,6 +7075,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 } else if matches!(self.ctx.types.get(tty), HirType::Ptr(_) | HirType::FnPtr(_)) {
                     tty
                 } else if matches!(self.ctx.types.get(ety), HirType::Ptr(_) | HirType::FnPtr(_)) {
+                    ety
+                } else if self.ctx.types.is_long_double(tty) {
+                    tty
+                } else if self.ctx.types.is_long_double(ety) {
                     ety
                 } else {
                     usual_arithmetic_type(tty, ety)
@@ -6797,6 +7260,29 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         ));
                     }
                 }
+                let rhs_raw_ty = self.ops[rhs_raw.0 as usize].ty;
+                if self.ctx.types.is_long_double(lval_ty) || self.ctx.types.is_long_double(rhs_raw_ty)
+                {
+                    // `a op= b` with a `long double` operand is `a = (T)(a op b)`; the target is
+                    // lowered twice, so it must be free of side effects.
+                    if !Self::is_side_effect_free_lvalue(tree, lhs_node) {
+                        return Err(
+                            "unsupported: compound assignment involving `long double` whose target \
+                             is not a plain variable or member access"
+                                .to_string(),
+                        );
+                    }
+                    let cur_val = self.lower_cartesian_node(tree, lhs_node, scope)?;
+                    let computed = self.lower_long_double_binary(bop, cur_val, rhs_raw)?;
+                    let final_v = self.coerce_op(computed, lval_ty);
+                    return Ok(self.push_op(
+                        HirOpKind::Assign {
+                            target: lval,
+                            value: final_v,
+                        },
+                        lval_ty,
+                    ));
+                }
                 if matches!(self.ctx.types.get(lval_ty), HirType::Vector { .. }) {
                     // Lower vector compound assignment (`v += rhs`, `v <<= 2`, ...) via `v = v <op> rhs`.
                     let cur_val = self.lower_cartesian_node(tree, lhs_node, scope)?;
@@ -6870,6 +7356,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     BinExprOp::LogOr => (HirBinOp::LogOr, true),
                     _ => return Err(format!("unexpected binary operator `{bop:?}`")),
                 };
+
+                if self.ctx.types.is_long_double(lty) || self.ctx.types.is_long_double(rty) {
+                    return self.lower_long_double_binary(hir_op, lhs_raw, rhs_raw);
+                }
 
                 // Short-circuit `&&` / `||`: keep each operand in its own native type (int/ptr/float)!
                 if matches!(hir_op, HirBinOp::LogAnd | HirBinOp::LogOr) {
@@ -7422,6 +7912,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::IntLit(_)
             | ExprNodeKind::FloatLit(_)
             | ExprNodeKind::DoubleLit(_)
+            | ExprNodeKind::LongDoubleLit(_)
             | ExprNodeKind::StringLit(_)
             | ExprNodeKind::SizeofType(_)
             | ExprNodeKind::AlignofType(_)
@@ -8040,6 +8531,65 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     elem_ty,
                 )))
             }
+            "__sync_lock_test_and_set" | "__atomic_exchange_n" => {
+                let is_sync = name == "__sync_lock_test_and_set";
+                if self.exec_space != ExecSpace::Host {
+                    return Err(format!("{name} is only supported in host code"));
+                }
+                if args.len() != if is_sync { 2 } else { 3 } {
+                    return Err(format!(
+                        "{name} expects {}",
+                        if is_sync { "(ptr, val)" } else { "(ptr, val, memorder)" }
+                    ));
+                }
+                let ptr = args[0];
+                let HirType::Ptr(elem_ty) = *self.ctx.types.get(self.ops[ptr.0 as usize].ty) else {
+                    return Err(format!("{name} first argument must be a pointer"));
+                };
+                if !matches!(
+                    self.ctx.types.get(elem_ty),
+                    HirType::I8
+                        | HirType::U8
+                        | HirType::Bool
+                        | HirType::I16
+                        | HirType::U16
+                        | HirType::I32
+                        | HirType::U32
+                        | HirType::I64
+                        | HirType::U64
+                        | HirType::Ptr(_)
+                ) {
+                    return Err(format!("{name} requires a pointer to an integer or pointer object"));
+                }
+                let val = self.coerce_op(args[1], elem_ty);
+                let xchg = self.push_op(HirOpKind::AtomicXchg { ptr, val }, elem_ty);
+                if is_sync {
+                    Ok(Some(xchg))
+                } else {
+                    Ok(Some(self.push_op(
+                        HirOpKind::Comma {
+                            lhs: args[2],
+                            rhs: xchg,
+                        },
+                        elem_ty,
+                    )))
+                }
+            }
+            "__sync_lock_release" => {
+                if args.len() != 1 {
+                    return Err("__sync_lock_release expects (ptr)".to_string());
+                }
+                let ptr = args[0];
+                let HirType::Ptr(elem_ty) = *self.ctx.types.get(self.ops[ptr.0 as usize].ty) else {
+                    return Err("__sync_lock_release first argument must be a pointer".to_string());
+                };
+                let zero = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                let val = self.coerce_op(zero, elem_ty);
+                Ok(Some(self.push_op(
+                    HirOpKind::AtomicStore { ptr, val },
+                    HirTypeTable::VOID,
+                )))
+            }
             "__sync_synchronize" | "__atomic_thread_fence" => {
                 let fence = self.push_op(HirOpKind::Fence, HirTypeTable::VOID);
                 if let Some(&mo) = args.first() {
@@ -8202,7 +8752,313 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         if cur_ty == target_ty || target_ty == HirTypeTable::VOID {
             return op;
         }
+        if let HirOpKind::X87LongDoubleLit { negative, value } = self.ops[op.0 as usize].kind
+            && let Some(folded) = self.fold_x87_literal(op, negative, value, target_ty)
+        {
+            return folded;
+        }
+        let ld = self.ctx.types.long_double_binary128_ty;
+        if (cur_ty == ld || target_ty == ld) && self.exec_space == ExecSpace::Host {
+            let conv = if target_ty == ld {
+                self.to_binary128(op)
+            } else {
+                self.from_binary128(op, target_ty)
+            };
+            if let Some(c) = conv {
+                return c;
+            }
+            // Anything else (pointers, aggregates, vectors) stays a `Cast` that the function-level
+            // validation rejects.
+        }
         self.push_op(HirOpKind::Cast { arg: op, target_ty }, target_ty)
+    }
+
+    /// Fold the x87 `long double` literal `op` into a constant of the arithmetic type `target`
+    /// (C99 §6.3.1.4 / §6.3.1.5): the literal op is rewritten in place, so no x87 value remains.
+    /// `None` when `target` is not arithmetic or the integer conversion would be out of range.
+    fn fold_x87_literal(
+        &mut self,
+        op: HirOpId,
+        negative: bool,
+        value: crate::expr_ansv::X87Const,
+        target: TypeId,
+    ) -> Option<HirOpId> {
+        let (kind, ty) = match target {
+            HirTypeTable::F64 => {
+                let v = value.to_f64();
+                (HirOpKind::ConstDouble(if negative { -v } else { v }), HirTypeTable::F64)
+            }
+            HirTypeTable::F32 => {
+                let v = value.to_f32();
+                (HirOpKind::ConstFloat(if negative { -v } else { v }), HirTypeTable::F32)
+            }
+            HirTypeTable::BOOL => (
+                HirOpKind::ConstInt(i64::from(value.is_inf || value.mant != 0)),
+                HirTypeTable::BOOL,
+            ),
+            HirTypeTable::I8
+            | HirTypeTable::U8
+            | HirTypeTable::I16
+            | HirTypeTable::U16
+            | HirTypeTable::I32
+            | HirTypeTable::U32
+            | HirTypeTable::I64
+            | HirTypeTable::U64 => {
+                let mag = value.to_u64_trunc()?;
+                let is_unsigned = matches!(
+                    target,
+                    HirTypeTable::U8 | HirTypeTable::U16 | HirTypeTable::U32 | HirTypeTable::U64
+                );
+                // The truncated value must be representable in the target type (else UB in C:
+                // leave it unfolded so it is diagnosed instead of guessed).
+                let bits = self.ctx.types.size_of(target) * 8;
+                let v: i64 = if is_unsigned {
+                    if negative && mag != 0 {
+                        return None;
+                    }
+                    if bits < 64 && mag >> bits != 0 {
+                        return None;
+                    }
+                    mag as i64
+                } else {
+                    let limit = 1u64 << (bits - 1);
+                    if (!negative && mag >= limit) || (negative && mag > limit) {
+                        return None;
+                    }
+                    if negative { (mag as i64).wrapping_neg() } else { mag as i64 }
+                };
+                (HirOpKind::ConstInt(v), target)
+            }
+            _ => return None,
+        };
+        self.ops[op.0 as usize] = HirOp { kind, ty };
+        Some(op)
+    }
+
+    fn long_double_incdec_err() -> String {
+        "unsupported: `++` / `--` on a `long double` is not implemented by `gpucc-ir`".to_string()
+    }
+
+    /// `Ok` only when `ty` is the AAPCS64 binary128 `long double` in host code, the one
+    /// `long double` flavour whose values `gpucc-ir` can compute with (through `libgcc`).
+    fn require_binary128(&self, ty: TypeId, what: &str) -> Result<(), String> {
+        if ty == self.ctx.types.long_double_x87_ty {
+            return Err(format!(
+                "unsupported: {what} (x87 80-bit extended precision `long double` is not \
+                 implemented by `gpucc-ir` on x86-64)"
+            ));
+        }
+        if self.exec_space != ExecSpace::Host {
+            return Err(format!("unsupported: {what} in device code"));
+        }
+        Ok(())
+    }
+
+    /// Call the `libgcc` binary128 soft-float routine `name` (declaring it on first use).
+    fn emit_tf_call(
+        &mut self,
+        name: &str,
+        ret_ty: TypeId,
+        param_tys: &[TypeId],
+        args: &[HirOpId],
+    ) -> HirOpId {
+        if self.ctx.get_func_sig(name).is_none()
+            && !self.ctx.auto_externs.iter().any(|e| e.name == name)
+        {
+            self.ctx.auto_externs.push(HirExternFunc {
+                name: name.to_string(),
+                exec_space: ExecSpace::Host,
+                ret_ty,
+                param_tys: param_tys.to_vec(),
+                variadic: false,
+            });
+        }
+        let args_start = self.call_args.len() as u32;
+        self.call_args.extend_from_slice(args);
+        self.push_op(
+            HirOpKind::Call {
+                callee: name.to_string(),
+                args_start,
+                args_len: args.len() as u16,
+            },
+            ret_ty,
+        )
+    }
+
+    /// Materialize a binary128 constant from its bit pattern.
+    fn const_binary128(&mut self, bits: u128) -> Result<HirOpId, String> {
+        let ld = self.ctx.types.long_double_binary128_ty;
+        let lo = self.push_op(HirOpKind::ConstInt(bits as u64 as i64), HirTypeTable::U64);
+        let hi = self.push_op(
+            HirOpKind::ConstInt((bits >> 64) as u64 as i64),
+            HirTypeTable::U64,
+        );
+        crate::simd::build_vector_from_elements(
+            ld,
+            &[lo, hi],
+            &mut self.ops,
+            self.ctx.types,
+            |_ops, _types, op_id, _dst_ty| op_id,
+        )
+    }
+
+    /// Exact conversion of an arithmetic value to binary128 (`None` for non-arithmetic types).
+    fn to_binary128(&mut self, op: HirOpId) -> Option<HirOpId> {
+        let ld = self.ctx.types.long_double_binary128_ty;
+        let ty = self.ops[op.0 as usize].ty;
+        if ty == ld {
+            return Some(op);
+        }
+        let (name, via) = match ty {
+            HirTypeTable::F64 => ("__extenddftf2", HirTypeTable::F64),
+            HirTypeTable::F32 => ("__extendsftf2", HirTypeTable::F32),
+            HirTypeTable::BOOL
+            | HirTypeTable::I8
+            | HirTypeTable::U8
+            | HirTypeTable::I16
+            | HirTypeTable::U16
+            | HirTypeTable::I32 => ("__floatsitf", HirTypeTable::I32),
+            HirTypeTable::U32 => ("__floatunsitf", HirTypeTable::U32),
+            HirTypeTable::I64 => ("__floatditf", HirTypeTable::I64),
+            HirTypeTable::U64 => ("__floatunditf", HirTypeTable::U64),
+            _ => return None,
+        };
+        let arg = if ty == via {
+            op
+        } else {
+            self.push_op(HirOpKind::Cast { arg: op, target_ty: via }, via)
+        };
+        Some(self.emit_tf_call(name, ld, &[via], &[arg]))
+    }
+
+    /// Conversion of a binary128 value to the arithmetic type `target` (C99 §6.3.1.4 truncation
+    /// toward zero for integers, round-to-nearest for `double` / `float`).
+    fn from_binary128(&mut self, op: HirOpId, target: TypeId) -> Option<HirOpId> {
+        let (name, via) = match target {
+            HirTypeTable::F64 => ("__trunctfdf2", HirTypeTable::F64),
+            HirTypeTable::F32 => ("__trunctfsf2", HirTypeTable::F32),
+            HirTypeTable::BOOL => {
+                let truth = self.long_double_truth(op).ok()?;
+                return Some(self.push_op(
+                    HirOpKind::Cast {
+                        arg: truth,
+                        target_ty: HirTypeTable::BOOL,
+                    },
+                    HirTypeTable::BOOL,
+                ));
+            }
+            HirTypeTable::I8
+            | HirTypeTable::U8
+            | HirTypeTable::I16
+            | HirTypeTable::U16
+            | HirTypeTable::I32 => ("__fixtfsi", HirTypeTable::I32),
+            HirTypeTable::U32 => ("__fixunstfsi", HirTypeTable::U32),
+            HirTypeTable::I64 => ("__fixtfdi", HirTypeTable::I64),
+            HirTypeTable::U64 => ("__fixunstfdi", HirTypeTable::U64),
+            _ => return None,
+        };
+        let ld = self.ctx.types.long_double_binary128_ty;
+        let res = self.emit_tf_call(name, via, &[ld], &[op]);
+        Some(if via == target {
+            res
+        } else {
+            self.push_op(HirOpKind::Cast { arg: res, target_ty: target }, target)
+        })
+    }
+
+    /// Scalar truth value (`x != 0`) of a `long double` controlling expression; any other operand
+    /// is returned unchanged.
+    fn long_double_truth(&mut self, op: HirOpId) -> Result<HirOpId, String> {
+        let ty = self.ops[op.0 as usize].ty;
+        if !self.ctx.types.is_long_double(ty) {
+            return Ok(op);
+        }
+        self.require_binary128(ty, "a `long double` controlling expression")?;
+        let zero = self.const_binary128(0)?;
+        let r = self.emit_tf_call("__netf2", HirTypeTable::I32, &[ty, ty], &[op, zero]);
+        let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+        Ok(self.push_op(
+            HirOpKind::Binary {
+                op: HirBinOp::Ne,
+                lhs: r,
+                rhs: z,
+            },
+            HirTypeTable::I32,
+        ))
+    }
+
+    /// Binary operator with at least one `long double` operand: C99 §6.3.1.8 converts the other
+    /// operand to `long double`, then the operation is a `libgcc` binary128 call.
+    fn lower_long_double_binary(
+        &mut self,
+        op: HirBinOp,
+        lhs: HirOpId,
+        rhs: HirOpId,
+    ) -> Result<HirOpId, String> {
+        let ld = self.ctx.types.long_double_binary128_ty;
+        for side in [lhs, rhs] {
+            let t = self.ops[side.0 as usize].ty;
+            if self.ctx.types.is_long_double(t) {
+                self.require_binary128(t, "`long double` arithmetic")?;
+            }
+        }
+        if matches!(op, HirBinOp::LogAnd | HirBinOp::LogOr) {
+            let l = self.long_double_truth(lhs)?;
+            let r = self.long_double_truth(rhs)?;
+            return Ok(self.push_op(HirOpKind::Binary { op, lhs: l, rhs: r }, HirTypeTable::I32));
+        }
+        let (name, cmp) = match op {
+            HirBinOp::Add => ("__addtf3", None),
+            HirBinOp::Sub => ("__subtf3", None),
+            HirBinOp::Mul => ("__multf3", None),
+            HirBinOp::Div => ("__divtf3", None),
+            // Each comparison routine returns an `int` that relates to zero exactly as the
+            // operands relate to each other, and fails the test when either operand is a NaN.
+            HirBinOp::Eq => ("__eqtf2", Some(HirBinOp::Eq)),
+            HirBinOp::Ne => ("__netf2", Some(HirBinOp::Ne)),
+            HirBinOp::Lt => ("__lttf2", Some(HirBinOp::Lt)),
+            HirBinOp::Le => ("__letf2", Some(HirBinOp::Le)),
+            HirBinOp::Gt => ("__gttf2", Some(HirBinOp::Gt)),
+            HirBinOp::Ge => ("__getf2", Some(HirBinOp::Ge)),
+            _ => {
+                return Err(format!(
+                    "invalid operands to binary `{op:?}` (have `long double`)"
+                ));
+            }
+        };
+        let bad = || "invalid non-arithmetic operand in `long double` expression".to_string();
+        let l = self.to_binary128(lhs).ok_or_else(bad)?;
+        let r = self.to_binary128(rhs).ok_or_else(bad)?;
+        match cmp {
+            None => Ok(self.emit_tf_call(name, ld, &[ld, ld], &[l, r])),
+            Some(rel) => {
+                let res = self.emit_tf_call(name, HirTypeTable::I32, &[ld, ld], &[l, r]);
+                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                Ok(self.push_op(
+                    HirOpKind::Binary {
+                        op: rel,
+                        lhs: res,
+                        rhs: z,
+                    },
+                    HirTypeTable::I32,
+                ))
+            }
+        }
+    }
+
+    /// `true` if lowering the lvalue expression twice cannot duplicate a side effect: a plain
+    /// variable or a `.` / `->` member chain rooted at one.
+    fn is_side_effect_free_lvalue(tree: &ExprCartesianTree, node: u32) -> bool {
+        if node == NO_EXPR {
+            return false;
+        }
+        match &tree.kinds[node as usize] {
+            ExprNodeKind::Ident(_) => true,
+            ExprNodeKind::Binary(BinExprOp::Dot | BinExprOp::Arrow) => {
+                Self::is_side_effect_free_lvalue(tree, tree.left[node as usize])
+            }
+            _ => false,
+        }
     }
 }
 
@@ -8271,6 +9127,12 @@ fn lower_function_body<B: ComputeBackend>(
     let ret_ty = ctx.types.resolve_parsed_type(&ret_spec, type_subst)?;
     let (param_defs, _variadic) =
         parse_param_list(src, tokens, dyck, params_paren_tok, ctx.types, type_subst)?;
+    ctx.types
+        .check_by_value_abi(ret_ty, &format!("return from `{name}`"))?;
+    for (pname, pty) in &param_defs {
+        ctx.types
+            .check_by_value_abi(*pty, &format!("parameter `{pname}` of `{name}`"))?;
+    }
 
     let needs_sret = matches!(exec_space, ExecSpace::Host | ExecSpace::HostDevice)
         && ctx.types.needs_sret(ret_ty);
@@ -8305,7 +9167,11 @@ fn lower_function_body<B: ComputeBackend>(
         scope_decls: Vec::new(),
         local_static_scopes: Vec::new(),
         local_extern_vars: HashMap::new(),
-        local_anon_counter: 0,
+        // Function-local anonymous aggregates (`__anon_agg_N`, `__anon_nested_N`, `__local_anon_N`)
+        // are numbered from a base the file-scope counter never reaches: a local
+        // `typedef struct { ... } t;` must not resolve to a file-scope anonymous struct that
+        // happens to carry the same ordinal.
+        local_anon_counter: LOCAL_ANON_COUNTER_BASE,
         local_static_counter: 0,
     };
 
@@ -8337,10 +9203,98 @@ fn lower_function_body<B: ComputeBackend>(
     // Validate SIMD vector type-safety: reject `scalar <-> Vector` casts and boolean/branch conditions on vectors
     // cleanly at compile time rather than allowing GPR <-> V128 `MirOp::Copy` / `ConstInt` mismatches in codegen.
     let is_vec_ty = |t: TypeId, tbl: &HirTypeTable| matches!(tbl.get(t), HirType::Vector { .. });
+    // `packed` / over-aligned aggregates have exact memory layout but no by-value calling convention.
+    for op in &builder.ops {
+        if let HirOpKind::Call { args_start, args_len, .. }
+        | HirOpKind::CallSret { args_start, args_len, .. }
+        | HirOpKind::CallIndirect { args_start, args_len, .. }
+        | HirOpKind::CallIndirectSret { args_start, args_len, .. } = &op.kind
+        {
+            builder
+                .ctx
+                .types
+                .check_by_value_abi(op.ty, &format!("call result in `{name}`"))?;
+            let a0 = *args_start as usize;
+            for arg in &builder.call_args[a0..a0 + *args_len as usize] {
+                builder.ctx.types.check_by_value_abi(
+                    builder.ops[arg.0 as usize].ty,
+                    &format!("call argument in `{name}`"),
+                )?;
+            }
+        }
+    }
+    if builder
+        .ops
+        .iter()
+        .any(|op| matches!(op.kind, HirOpKind::X87LongDoubleLit { .. }))
+    {
+        return Err(format!(
+            "unsupported: a `long double` constant is used as a `long double` value in function \
+             `{name}` (x87 80-bit extended precision `long double` is not implemented by `gpucc-ir` \
+             on x86-64; only a literal converted directly to `double`, `float` or an integer is)"
+        ));
+    }
+    // A struct / union value is never a scalar operand (C99 §6.5.3.3, §6.5.5-§6.5.15). Valid C
+    // cannot contain one, except through the opaque 128-bit integer record that `__int128`
+    // is normalized to, whose arithmetic must be a hard error rather than an operation on
+    // the record's address.
+    {
+        let types = &*builder.ctx.types;
+        let is_agg = |id: &HirOpId| matches!(types.get(builder.ops[id.0 as usize].ty), HirType::Struct(_));
+        let ty_is_agg = |t: TypeId| matches!(types.get(t), HirType::Struct(_));
+        let mut bad = builder.ops.iter().any(|op| match &op.kind {
+            HirOpKind::Binary { lhs, rhs, .. } => is_agg(lhs) || is_agg(rhs),
+            HirOpKind::Unary {
+                op: HirUnaryOp::Neg | HirUnaryOp::LogNot | HirUnaryOp::BitNot,
+                arg,
+            } => is_agg(arg),
+            HirOpKind::Ternary { cond, .. } => is_agg(cond),
+            HirOpKind::CompoundAssign { rhs, .. } => ty_is_agg(op.ty) || is_agg(rhs),
+            HirOpKind::IncDec { .. } => ty_is_agg(op.ty),
+            _ => false,
+        });
+        bad |= builder.stmts.iter().any(|stmt| match stmt {
+            HirStmt::If { cond, .. }
+            | HirStmt::While { cond, .. }
+            | HirStmt::DoWhile { cond, .. }
+            | HirStmt::For { cond, .. }
+            | HirStmt::Switch { cond, .. } => is_agg(cond),
+            _ => false,
+        });
+        if bad {
+            return Err(format!(
+                "invalid use of a struct / union value as a scalar operand in function `{name}` \
+                 (128-bit integer arithmetic is not implemented by `gpucc-ir`)"
+            ));
+        }
+    }
     for op in &builder.ops {
         match &op.kind {
             HirOpKind::Cast { arg, target_ty } if *target_ty != HirTypeTable::VOID => {
                 let src_ty = builder.ops[arg.0 as usize].ty;
+                if builder.ctx.types.is_long_double(src_ty)
+                    || builder.ctx.types.is_long_double(*target_ty)
+                {
+                    return Err(format!(
+                        "unsupported conversion involving `long double` in function `{name}` \
+                         (x87 80-bit `long double` on x86-64, device code, and non-arithmetic \
+                         conversions are not implemented by `gpucc-ir`)"
+                    ));
+                }
+                // C has no conversion to or from a struct / union type (C99 §6.5.4p2, §6.5.16.1).
+                // This also keeps the opaque 128-bit integer record (`__int128`) from being
+                // assigned a 64-bit scalar.
+                let src_is_agg = matches!(builder.ctx.types.get(src_ty), HirType::Struct(_));
+                let dst_is_agg = matches!(builder.ctx.types.get(*target_ty), HirType::Struct(_));
+                if (src_is_agg || dst_is_agg) && src_ty != *target_ty {
+                    return Err(format!(
+                        "cannot convert between `{}` and `{}` in function `{name}` (no conversion \
+                         to or from a struct / union type; 128-bit integer arithmetic is not \
+                         implemented by `gpucc-ir`)",
+                        builder.ctx.types.mangle_name(src_ty),
+                        builder.ctx.types.mangle_name(*target_ty)
+                    ));
+                }
                 if is_vec_ty(src_ty, builder.ctx.types) != is_vec_ty(*target_ty, builder.ctx.types) {
                     return Err(format!(
                         "cannot convert between `{}` and SIMD vector type `{}` in function `{name}`",

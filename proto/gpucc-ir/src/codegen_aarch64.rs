@@ -1466,6 +1466,48 @@ fn emit_aarch64_inst(
                 (size_bits << 30) | 0x089F_FC00 | ((rptr as u32) << 5) | (rv as u32), // stlr{b,h,}
             );
         }
+        MirOp::AtomicFetchAdd if inst.aux == crate::mir::ATOMIC_RMW_XCHG => {
+            let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+            let rv = load_src_gpr(code, frame, inst.src1, SCRATCH1);
+            if rptr != SCRATCH0 {
+                push_u32(code, enc_mov_reg(true, SCRATCH0, rptr));
+            }
+            if rv != SCRATCH1 {
+                push_u32(code, enc_mov_reg(is64, SCRATCH1, rv));
+            }
+            let size_bits: u32 = match inst.ty {
+                MirType::I8 | MirType::U8 => 0,
+                MirType::I16 | MirType::U16 => 1,
+                MirType::I32 | MirType::U32 => 2,
+                _ => 3,
+            };
+            // 1. `loop: ldaxr{b,h,} x8/w8, [x16]`
+            push_u32(
+                code,
+                (size_bits << 30) | 0x085F_FC00 | ((SCRATCH0 as u32) << 5) | 8,
+            );
+            // 2. `stlxr{b,h,} w1, x17/w17, [x16]`
+            push_u32(
+                code,
+                (size_bits << 30)
+                    | 0x0800_FC00
+                    | (1 << 16)
+                    | ((SCRATCH0 as u32) << 5)
+                    | (SCRATCH1 as u32),
+            );
+            // 3. `cbnz w1, #-8` (-2 words)
+            let back2 = (-2i32 as u32) & 0x7_FFFF;
+            push_u32(code, 0x3500_0000 | (back2 << 5) | 1);
+            // Exclusive byte / half loads zero-extend: sign-extend signed narrow results.
+            match inst.ty {
+                MirType::I8 => push_u32(code, 0x1300_1C00 | (8 << 5) | 8), // sxtb w8, w8
+                MirType::I16 => push_u32(code, 0x1300_3C00 | (8 << 5) | 8), // sxth w8, w8
+                _ => {}
+            }
+            let rd = dst_gpr(frame, inst.dst, SCRATCH0);
+            push_u32(code, enc_mov_reg(is64, rd, 8));
+            store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
+        }
         MirOp::AtomicFetchAdd => {
             let rptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
             let rv = load_src_gpr(code, frame, inst.src1, SCRATCH1);

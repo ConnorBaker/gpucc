@@ -16,7 +16,8 @@ use crate::expr_ansv::{
     ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
 };
 use crate::hir::{
-    DataReloc, GlobalSectionKind, HirAggMemberRef, HirAggMemberSpec, HirGlobalVar, HirType,
+    DataReloc, GlobalSectionKind, HirAggLayoutAttr, HirAggMemberRef, HirAggMemberSpec, HirGlobalVar,
+    HirType,
     HirTypeTable, StructId, SymLinkage, TypeId,
 };
 use crate::lexer::{TokKind, TokTable};
@@ -92,6 +93,8 @@ pub fn is_builtin_c99_typedef(ident: &str) -> bool {
             | "__builtin_va_list"
             | "__gpucc_aarch64_va_list"
             | "__gpucc_x86_64_va_list"
+            | "__gpucc_aarch64_long_double"
+            | "__gpucc_x86_64_long_double"
     )
 }
 
@@ -856,6 +859,12 @@ pub fn parse_aggregate_fields(
             HirAggMemberSpec::Bitfield { .. } => {
                 return Err("unexpected bitfield in `parse_aggregate_fields`".to_string());
             }
+            HirAggMemberSpec::LayoutAttr(_) => {
+                return Err(
+                    "unexpected `packed` / `aligned` attribute in `parse_aggregate_fields`"
+                        .to_string(),
+                );
+            }
         }
     }
     Ok(out)
@@ -886,6 +895,48 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
             f_idx += 1;
             continue;
         }
+        // Layout attribute pseudo-members emitted by `gpucc-ng`'s GNU normalizer.
+        if tokens.kinds[f_idx] == TokKind::Ident {
+            let marker = tokens.text(src, f_idx);
+            let simple = match marker {
+                "__gpucc_struct_packed__" => Some(HirAggLayoutAttr::StructPacked),
+                "__gpucc_field_packed__" => Some(HirAggLayoutAttr::FieldPacked),
+                _ => None,
+            };
+            if let Some(attr) = simple {
+                if f_idx + 1 >= close_brace || tokens.kinds[f_idx + 1] != TokKind::Semi {
+                    return Err(format!("malformed `{marker}` layout marker"));
+                }
+                members.push(HirAggMemberSpec::LayoutAttr(attr));
+                f_idx += 2;
+                continue;
+            }
+            if matches!(marker, "__gpucc_struct_aligned__" | "__gpucc_field_aligned__") {
+                if f_idx + 4 >= close_brace
+                    || tokens.kinds[f_idx + 1] != TokKind::LParen
+                    || tokens.kinds[f_idx + 2] != TokKind::IntLit
+                    || tokens.kinds[f_idx + 3] != TokKind::RParen
+                    || tokens.kinds[f_idx + 4] != TokKind::Semi
+                {
+                    return Err(format!("malformed `{marker}(N)` layout marker"));
+                }
+                let n = crate::expr_ansv::parse_int_literal(tokens.text(src, f_idx + 2))?.bits;
+                if n == 0 || !n.is_power_of_two() || n > 16 {
+                    return Err(format!(
+                        "unsupported layout-altering attribute `aligned({n})`: only power-of-two \
+                         alignments up to 16 are supported by `gpucc-ir`"
+                    ));
+                }
+                members.push(HirAggMemberSpec::LayoutAttr(if marker == "__gpucc_struct_aligned__" {
+                    HirAggLayoutAttr::StructAlign(n as u32)
+                } else {
+                    HirAggLayoutAttr::FieldAlign(n as u32)
+                }));
+                f_idx += 5;
+                continue;
+            }
+        }
+
         let mut cur_s = f_idx;
         while cur_s < close_brace
             && ((tokens.kinds[cur_s] == TokKind::Ident
@@ -1110,6 +1161,47 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
             }
         }
         f_idx = semi + 1;
+    }
+
+    // `packed` bit-fields straddle storage units and a field attribute must precede a regular
+    // member: neither is lowered, so reject them instead of laying them out wrongly.
+    let any_packed = members.iter().any(|m| {
+        matches!(
+            m,
+            HirAggMemberSpec::LayoutAttr(
+                HirAggLayoutAttr::StructPacked | HirAggLayoutAttr::FieldPacked
+            )
+        )
+    });
+    let any_bitfield = members
+        .iter()
+        .any(|m| matches!(m, HirAggMemberSpec::Bitfield { .. }));
+    if any_packed && any_bitfield {
+        return Err(
+            "unsupported layout-altering attribute `packed` on an aggregate with bit-fields"
+                .to_string(),
+        );
+    }
+    let mut pending_field_attr = false;
+    for m in &members {
+        match m {
+            HirAggMemberSpec::LayoutAttr(
+                HirAggLayoutAttr::FieldPacked | HirAggLayoutAttr::FieldAlign(_),
+            ) => pending_field_attr = true,
+            HirAggMemberSpec::LayoutAttr(_) => {}
+            HirAggMemberSpec::Regular(..) => pending_field_attr = false,
+            HirAggMemberSpec::Bitfield { .. } => {
+                if pending_field_attr {
+                    return Err(
+                        "unsupported `packed` / `aligned` attribute on a bit-field member"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    if pending_field_attr {
+        return Err("dangling `packed` / `aligned` member attribute".to_string());
     }
     Ok(members)
 }
@@ -1387,6 +1479,106 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
     }
     if cur >= limit {
         return Err("incomplete `typedef`".to_string());
+    }
+
+    // `typedef T Alias __gpucc_typedef_aligned_N__;` (GNU `aligned(N)` on a plain typedef, moved
+    // to the end of the declaration by `gpucc-ng`'s GNU normalizer).
+    {
+        let semi = find_top_semi(tokens, dyck, typedef_tok + 1, limit, base_d)?;
+        if semi >= typedef_tok + 3
+            && tokens.kinds[semi - 1] == TokKind::Ident
+            && let Some(n_text) = tokens
+                .text(src, semi - 1)
+                .strip_prefix("__gpucc_typedef_aligned_")
+                .and_then(|r| r.strip_suffix("__"))
+        {
+            let n: u64 = n_text
+                .parse()
+                .map_err(|_| format!("malformed typedef alignment marker `{n_text}`"))?;
+            let decl_end = semi - 1;
+            if n == 0 || n > u64::from(u32::MAX) {
+                return Err(format!("invalid typedef alignment `aligned({n})`"));
+            }
+            // `typedef struct [Tag] { ... } Alias <marker>;`
+            if matches!(tokens.kinds[cur], TokKind::KwStruct | TokKind::KwUnion) {
+                let is_union = tokens.kinds[cur] == TokKind::KwUnion;
+                let body = if cur + 1 < decl_end && tokens.kinds[cur + 1] == TokKind::LBrace {
+                    let id = *anon_counter;
+                    *anon_counter += 1;
+                    Some((format!("__anon_agg_{id}"), cur + 1))
+                } else if cur + 2 < decl_end
+                    && tokens.kinds[cur + 1] == TokKind::Ident
+                    && tokens.kinds[cur + 2] == TokKind::LBrace
+                {
+                    Some((tokens.text(src, cur + 1).to_string(), cur + 2))
+                } else {
+                    None
+                };
+                if let Some((tag_name, open_brace)) = body {
+                    let close_brace = dyck.match_idx[open_brace] as usize;
+                    if close_brace + 2 != decl_end || tokens.kinds[close_brace + 1] != TokKind::Ident
+                    {
+                        return Err(
+                            "unsupported layout-altering attribute `aligned` on a non-trivial typedef declarator"
+                                .to_string(),
+                        );
+                    }
+                    if is_union {
+                        types.ensure_incomplete_union(tag_name.clone());
+                    } else {
+                        types.ensure_incomplete_struct(tag_name.clone());
+                    }
+                    let members = parse_aggregate_members(
+                        src,
+                        tokens,
+                        dyck,
+                        open_brace,
+                        types,
+                        type_subst,
+                        anon_counter,
+                        backend,
+                    )?;
+                    let base_tid = if is_union {
+                        types.register_union_with_members(tag_name, members)
+                    } else {
+                        types.register_struct_with_members(tag_name, members, backend)
+                    };
+                    let alias = tokens.text(src, close_brace + 1).to_string();
+                    let aligned_ty = types.apply_typedef_alignment(&alias, base_tid, n as u32);
+                    types.register_typedef(alias, aligned_ty);
+                    return Ok(semi + 1);
+                }
+            }
+            if ((typedef_tok + 1)..decl_end)
+                .any(|k| dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Comma)
+            {
+                return Err(
+                    "unsupported layout-altering attribute `aligned` on a multi-alias typedef"
+                        .to_string(),
+                );
+            }
+            let mut decl = parse_c99_declarator(
+                src,
+                tokens,
+                dyck,
+                typedef_tok + 1,
+                decl_end,
+                types,
+                type_subst,
+            )?
+            .ok_or_else(|| {
+                format!(
+                    "invalid `typedef` declaration `{}`",
+                    slice_tokens_text(src, tokens, typedef_tok, semi)
+                )
+            })?;
+            if let Some(elem) = decl.unsized_array_elem {
+                decl.ty = types.intern_array(elem, 1);
+            }
+            let aligned_ty = types.apply_typedef_alignment(&decl.name, decl.ty, n as u32);
+            types.register_typedef(decl.name, aligned_ty);
+            return Ok(semi + 1);
+        }
     }
 
     // Case A: `typedef struct [Tag] { ... } [*...] Alias1[, *Alias2];` or `typedef union [Tag] { ... } Alias;`
@@ -1984,6 +2176,7 @@ fn infer_const_sizeof_expr_type(
         }
         ExprNodeKind::FloatLit(_) => Ok(HirTypeTable::F32),
         ExprNodeKind::DoubleLit(_) => Ok(HirTypeTable::F64),
+        ExprNodeKind::LongDoubleLit(_) => Ok(types.long_double_ty()),
         ExprNodeKind::Ident(name) => {
             if let Some(t) = sym_ty(name).or_else(|| types.value_sym_types.get(name).copied()) {
                 return Ok(t);
@@ -2260,6 +2453,11 @@ fn eval_const_node(
         }
         ExprNodeKind::FloatLit(v) => Ok(ConstVal::F32(*v)),
         ExprNodeKind::DoubleLit(v) => Ok(ConstVal::F64(*v)),
+        ExprNodeKind::LongDoubleLit(_) => Err(
+            "unsupported: `long double` arithmetic in a constant expression (only a plain \
+             `long double` literal may initialize a `long double` object)"
+                .to_string(),
+        ),
         ExprNodeKind::StringLit(s) => Ok(ConstVal::StrAddr(s.clone())),
         ExprNodeKind::Ident(name) => {
             if let Some(&v) = types.enum_consts.get(name) {
@@ -3579,6 +3777,103 @@ fn pack_const_place(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// IEEE 754 binary128 bit pattern of a static `long double` initializer: an optionally signed /
+/// parenthesized / braced `long double` literal (converted exactly), or any integer / `double`
+/// constant expression (every such value widens exactly).
+fn eval_const_long_double_bits(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    ty: TypeId,
+    types: &HirTypeTable,
+) -> Result<u128, String> {
+    if ty == types.long_double_x87_ty {
+        return Err(
+            "unsupported: initializer for a `long double` object (x87 80-bit extended precision \
+             is not implemented by `gpucc-ir` on x86-64)"
+                .to_string(),
+        );
+    }
+    let (mut s, mut e) = (start, end);
+    let mut negative = false;
+    loop {
+        if s >= e {
+            return Err("empty `long double` initializer".to_string());
+        }
+        let k = tokens.kinds[s];
+        if matches!(k, TokKind::LParen | TokKind::LBrace) && dyck.match_idx[s] as usize == e - 1 {
+            s += 1;
+            e -= 1;
+            // `{ 1.0L, }`: a scalar's braced initializer may carry a trailing comma.
+            if k == TokKind::LBrace && e > s && tokens.kinds[e - 1] == TokKind::Comma {
+                e -= 1;
+            }
+        } else if e - s >= 2 && matches!(k, TokKind::Minus | TokKind::Plus) {
+            // Only a sign directly applied to one literal is peeled here; `-1 + 2` is left to the
+            // general evaluator below.
+            let (mut ls, mut le) = (s + 1, e);
+            while le - ls >= 2
+                && tokens.kinds[ls] == TokKind::LParen
+                && dyck.match_idx[ls] as usize == le - 1
+            {
+                ls += 1;
+                le -= 1;
+            }
+            let single_literal = le == ls + 1 && tokens.kinds[ls] == TokKind::FloatLit;
+            let nested_sign = matches!(tokens.kinds[s + 1], TokKind::Minus | TokKind::Plus);
+            if !single_literal && !nested_sign {
+                break;
+            }
+            negative ^= k == TokKind::Minus;
+            s += 1;
+        } else {
+            break;
+        }
+    }
+    let magnitude = if e == s + 1 && tokens.kinds[s] == TokKind::FloatLit {
+        let text = tokens.text(src, s);
+        if text.ends_with(['l', 'L']) {
+            Some(crate::expr_ansv::f128_bits_from_literal(
+                text.trim_end_matches(['l', 'L']),
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let bits = match magnitude {
+        Some(m) => m,
+        None => {
+            if negative {
+                // A peeled sign is only valid in front of a literal handled above.
+                return eval_const_long_double_bits(src, tokens, dyck, s, e, ty, types)
+                    .map(|b| b ^ (1u128 << 127));
+            }
+            match eval_const_val_tokens(src, tokens, dyck, s, e, types)? {
+                ConstVal::Int {
+                    bits, is_unsigned, ..
+                } => crate::expr_ansv::f128_bits_from_int(bits, is_unsigned),
+                ConstVal::F32(v) => crate::expr_ansv::f128_bits_from_f64(f64::from(v)),
+                ConstVal::F64(v) => crate::expr_ansv::f128_bits_from_f64(v),
+                _ => {
+                    return Err(
+                        "`long double` initializer is not an arithmetic constant expression"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    };
+    Ok(if negative && magnitude.is_some() {
+        bits ^ (1u128 << 127)
+    } else {
+        bits
+    })
+}
+
 fn pack_const_initializer(
     src: &str,
     tokens: &TokTable,
@@ -3694,6 +3989,11 @@ fn pack_const_initializer(
                 cur_idx += 1;
                 item_i += 1;
             }
+            Ok(())
+        }
+        HirType::Vector { .. } if types.is_long_double(ty) => {
+            let bits = eval_const_long_double_bits(src, tokens, dyck, start, end, ty, types)?;
+            buf[byte_off..byte_off + 16].copy_from_slice(&bits.to_le_bytes());
             Ok(())
         }
         HirType::Vector { elem, lanes } => {
