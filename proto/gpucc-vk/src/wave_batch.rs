@@ -36,7 +36,7 @@
 //! to physical bytes). Removing the second run needs a split prepare/finish API in `monoid.rs`.
 
 use crate::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
-use crate::engine::{BdaPod, GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
+use crate::engine::{BdaPod, FusedFrontendOptions, GpuMonoid, UnifiedBuffer, VulkanComputeEngine};
 use crate::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, cpu_lex_cpp20_source_states,
     extract_cpp20_raw_string_spans, lex_cpp20_source_states_with, lex_state,
@@ -53,6 +53,9 @@ pub const DEFAULT_CPU_PAR_MIN_GRAIN: usize = 65_536;
 pub const DEFAULT_MAX_POOLED_BUFFERS: usize = 4;
 
 const MAX_AUTO_CPU_THREADS: usize = 64;
+/// Source bytes one thread uploads in the time it takes to spawn and join a scoped thread
+/// (~20 us on Grace at ~6 GB/s); see `AdaptiveWaveEngine::fused_upload_threads`.
+const FUSED_UPLOAD_SPAWN_BREAK_EVEN_BYTES: usize = 128 * 1024;
 const MIN_UNIFIED_POOL_ELEMS: usize = 16_384;
 const MIN_HOST_POOL_ELEMS: usize = 1_024;
 /// The lexical prepass costs far more per byte than a plain flatten, so it parallelises sooner.
@@ -457,18 +460,29 @@ where
     if ranges.len() <= 1 {
         return fill_segment_range(0..seg_lens.len(), flat, seg_lens, fill);
     }
+    // The calling thread fills the last range itself: one spawn fewer, and it is busy instead of
+    // parked while the workers run.
     std::thread::scope(|scope| {
         let mut rest = flat;
-        let mut handles = Vec::with_capacity(ranges.len());
-        for range in ranges {
+        let mut handles = Vec::with_capacity(ranges.len() - 1);
+        let mut own: Option<(Range<usize>, &mut [T])> = None;
+        let last = ranges.len() - 1;
+        for (r, range) in ranges.into_iter().enumerate() {
             let take: usize = seg_lens[range.clone()].iter().sum();
             let (region, tail) = std::mem::take(&mut rest).split_at_mut(take);
             rest = tail;
-            handles.push(scope.spawn(move || fill_segment_range(range, region, seg_lens, fill)));
+            if r == last {
+                own = Some((range, region));
+            } else {
+                handles
+                    .push(scope.spawn(move || fill_segment_range(range, region, seg_lens, fill)));
+            }
         }
+        let own_out = own.map(|(range, region)| fill_segment_range(range, region, seg_lens, fill));
         handles
             .into_iter()
             .flat_map(join_propagating_panic)
+            .chain(own_out.into_iter().flatten())
             .collect()
     })
 }
@@ -825,16 +839,26 @@ impl FusedMultiTuFrontendWave {
         &self.hashes
     }
 
-    /// True when both the lexical states slab and hash index live in Vulkan `UnifiedBuffer`s.
+    /// False for a wave run with [`FusedFrontendOptions::LEX_DYCK`]: no `PolyHashEndo64` prefix
+    /// table was materialised and every `hash_*` query returns `None`.
     #[inline]
-    pub fn is_unified_buffer_backed(&self) -> bool {
-        self.states.is_unified() && self.hashes.is_unified_buffer_backed()
+    pub fn has_hash_index(&self) -> bool {
+        self.hashes.has_prefixes()
     }
 
-    /// True when both `UnifiedBuffer`s reside in `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`.
+    /// True when the lexical states slab and (if materialised) the hash index live in Vulkan
+    /// `UnifiedBuffer`s.
+    #[inline]
+    pub fn is_unified_buffer_backed(&self) -> bool {
+        self.states.is_unified()
+            && (!self.has_hash_index() || self.hashes.is_unified_buffer_backed())
+    }
+
+    /// True when those `UnifiedBuffer`s reside in `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT | HOST_CACHED`.
     #[inline]
     pub fn is_zero_copy_coherent_cached(&self) -> bool {
-        self.states.is_zero_copy_coherent_cached() && self.hashes.is_zero_copy_coherent_cached()
+        self.states.is_zero_copy_coherent_cached()
+            && (!self.has_hash_index() || self.hashes.is_zero_copy_coherent_cached())
     }
 }
 
@@ -940,10 +964,18 @@ impl MultiTuHashIndex {
         self.hash_tu_span(tu_idx, 0, self.tu_len(tu_idx)?)
     }
 
-    /// The `total_bytes + 1` flat prefixes, exactly as the scan left them.
+    /// The `total_bytes + 1` flat prefixes, exactly as the scan left them (empty when the wave
+    /// ran without a hash index).
     #[inline]
     pub fn prefixes(&self) -> &[PolyHashEndo64] {
         self.prefixes.as_slice()
+    }
+
+    /// False when the producing wave skipped the prefix table
+    /// ([`FusedFrontendOptions::LEX_DYCK`]); every span query then returns `None`.
+    #[inline]
+    pub fn has_prefixes(&self) -> bool {
+        self.prefixes.backing.is_some()
     }
 
     /// True when the prefixes live in a Vulkan `UnifiedBuffer` rather than a host vector.
@@ -1219,6 +1251,17 @@ impl AdaptiveWaveEngine {
 
     fn fill_threads(&self, elements: usize) -> usize {
         self.threads_for(elements, self.config.cpu_par_min_grain)
+    }
+
+    /// Threads for the fused wave's source upload (`memcpy` + SWAR raw-string prefilter, several
+    /// GB/s per thread). A scoped thread costs roughly what one thread uploads in
+    /// `FUSED_UPLOAD_SPAWN_BREAK_EVEN_BYTES`, so with `t` threads the wall time behaves like
+    /// `t + n / t` break-even units and is smallest at `t = sqrt(n)`; never more than
+    /// [`Self::fill_threads`] would use.
+    fn fused_upload_threads(&self, n_flat: usize) -> usize {
+        (n_flat / FUSED_UPLOAD_SPAWN_BREAK_EVEN_BYTES)
+            .isqrt()
+            .clamp(1, self.fill_threads(n_flat))
     }
 
     fn vulkan_scan<M, C, F>(
@@ -1623,6 +1666,7 @@ impl AdaptiveWaveEngine {
         starts: &[usize],
         tu_offsets: &[usize],
         total_bytes: usize,
+        options: FusedFrontendOptions,
     ) -> Result<FusedMultiTuFrontendWave, String> {
         let wall_t0 = Instant::now();
         let n_flat = starts[tus.len()];
@@ -1649,7 +1693,7 @@ impl AdaptiveWaveEngine {
 
         // Copy raw source bytes ONCE at 1 byte/char into `raw_slab` and extract any sparse C++20
         // raw-string intervals (`0` allocations on normal TUs!).
-        let threads = self.fill_threads(n_flat);
+        let threads = self.fused_upload_threads(n_flat);
         let per_tu_raw_spans: Vec<Vec<(u32, u32)>> = {
             let raw_body = &mut raw_slab.as_mut_slice()[..n_flat];
             par_fill_segments(raw_body, seg_lens, threads, &|i, seg: &mut [u8]| {
@@ -1709,25 +1753,38 @@ impl AdaptiveWaveEngine {
             &mut reuses,
         )?;
 
-        let hash_len = total_bytes + 1;
-        let mut hash_slab = Self::acquire_unified_slab(
-            &self.hash_pool,
-            engine,
-            hash_len,
-            hash_len,
-            &mut allocs,
-            &mut reuses,
-        )?;
+        let hash_len = if options.compute_hash_index {
+            total_bytes + 1
+        } else {
+            0
+        };
+        let mut hash_slab = if options.compute_hash_index {
+            Self::acquire_unified_slab(
+                &self.hash_pool,
+                engine,
+                hash_len,
+                hash_len,
+                &mut allocs,
+                &mut reuses,
+            )?
+        } else {
+            self.absent_hash_slab()
+        };
 
-        let gpu_time = engine.submit_fused_multi_tu_frontend_zero_copy(
+        let hash_out = match hash_slab.backing.as_mut() {
+            Some(Backing::Unified(hash_buf)) => Some(hash_buf),
+            _ => None,
+        };
+        let gpu_time = engine.submit_fused_multi_tu_frontend_zero_copy_with_options(
             raw_slab.unified_ref()?,
             meta_slab.unified_ref()?,
             states_slab.unified_mut()?,
             sum_slab.unified_mut()?,
-            hash_slab.unified_mut()?,
+            hash_out,
             n_flat as u32,
             tus.len() as u32,
             total_bytes as u32,
+            options,
         );
 
         // Record buffer allocations/reuses regardless of whether execution succeeded.
@@ -1777,7 +1834,7 @@ impl AdaptiveWaveEngine {
             report: WaveReport {
                 backend: WaveBackend::Vulkan,
                 flat_elements: hash_len,
-                scan_dispatches: 1,
+                scan_dispatches: u32::from(options.compute_hash_index),
                 scan_time: gpu_time,
             },
         };
@@ -1809,6 +1866,10 @@ impl AdaptiveWaveEngine {
     ///   Pass 2 **directly on the GPU** (`state == lex_state::CODE` filtered `BicyclicDyck`
     ///   summaries for `{}`, `()`, `[]`), and scans `PolyHashEndo64` span-hash prefixes — all inside
     ///   **one single `VkCommandBuffer` submission (`1` `vkQueueSubmit` + `1` fence wait total)**!
+    ///   The kernels are register-coarsened and tile-summarised (`crate::spirv_fused_tile`): no
+    ///   per-byte monoid element is ever stored in DRAM, only one summary per 256-thread tile.
+    /// - Use [`Self::fused_lex_dyck_multi_tu_wave`] when the per-byte hash table is not needed: it
+    ///   is the single largest cost of this wave (`16 B` written per source byte).
     /// - Automatically falls back to an exact, deterministic multi-threaded CPU pipeline when
     ///   `ForceCpu` is selected, Vulkan is unavailable, or `flat_elements < gpu_min_grain`.
     pub fn fused_frontend_multi_tu_wave(
@@ -1823,6 +1884,54 @@ impl AdaptiveWaveEngine {
         &self,
         tus: &[&[u8]],
         gpu_min_grain: usize,
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        self.fused_frontend_multi_tu_wave_with_grain_and_options(
+            tus,
+            gpu_min_grain,
+            FusedFrontendOptions::FULL,
+        )
+    }
+
+    /// [`Self::fused_frontend_multi_tu_wave`] with explicit [`FusedFrontendOptions`].
+    pub fn fused_frontend_multi_tu_wave_with_options(
+        &self,
+        tus: &[&[u8]],
+        options: FusedFrontendOptions,
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        self.fused_frontend_multi_tu_wave_with_grain_and_options(
+            tus,
+            self.config.gpu_min_grain,
+            options,
+        )
+    }
+
+    /// Fast mode of [`Self::fused_frontend_multi_tu_wave`]: lexical states and code-only Dyck
+    /// summaries only ([`FusedFrontendOptions::LEX_DYCK`]). The per-byte `PolyHashEndo64` prefix
+    /// table (`16 B` per source byte) is never computed or written, on any backend; the returned
+    /// wave reports [`FusedMultiTuFrontendWave::has_hash_index`] `== false`.
+    pub fn fused_lex_dyck_multi_tu_wave(
+        &self,
+        tus: &[&[u8]],
+    ) -> Result<FusedMultiTuFrontendWave, String> {
+        self.fused_frontend_multi_tu_wave_with_options(tus, FusedFrontendOptions::LEX_DYCK)
+    }
+
+    /// A hash slab that holds no prefixes and gives nothing back to the pool when dropped.
+    fn absent_hash_slab(&self) -> WaveSlab<PolyHashEndo64> {
+        WaveSlab {
+            backing: None,
+            len: 0,
+            pool: Arc::clone(&self.hash_pool),
+        }
+    }
+
+    /// [`Self::fused_frontend_multi_tu_wave`] with an explicit per-call `gpu_min_grain` override
+    /// and explicit [`FusedFrontendOptions`].
+    pub fn fused_frontend_multi_tu_wave_with_grain_and_options(
+        &self,
+        tus: &[&[u8]],
+        gpu_min_grain: usize,
+        options: FusedFrontendOptions,
     ) -> Result<FusedMultiTuFrontendWave, String> {
         let total_bytes: usize = tus
             .iter()
@@ -1877,6 +1986,7 @@ impl AdaptiveWaveEngine {
                 &starts,
                 &tu_offsets,
                 total_bytes,
+                options,
             ) {
                 Ok(wave) => {
                     let mut stats = lock_ignoring_poison(&self.stats);
@@ -1934,14 +2044,24 @@ impl AdaptiveWaveEngine {
             raw_span_count += sp;
         }
 
-        let hash_len = total_bytes + 1;
-        let hash_threads = self.fill_threads(hash_len);
-        let mut hash_slab = WaveSlab {
-            backing: Some(Backing::Host(self.hash_pool.acquire_host(hash_len))),
-            len: hash_len,
-            pool: Arc::clone(&self.hash_pool),
+        let hash_len = if options.compute_hash_index {
+            total_bytes + 1
+        } else {
+            0
         };
-        if tus.is_empty() {
+        let hash_threads = self.fill_threads(hash_len);
+        let mut hash_slab = if options.compute_hash_index {
+            WaveSlab {
+                backing: Some(Backing::Host(self.hash_pool.acquire_host(hash_len))),
+                len: hash_len,
+                pool: Arc::clone(&self.hash_pool),
+            }
+        } else {
+            self.absent_hash_slab()
+        };
+        if !options.compute_hash_index {
+            // Fast mode: no prefix table.
+        } else if tus.is_empty() {
             hash_slab.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
         } else {
             let hash_seg_lens: Vec<usize> = tus
