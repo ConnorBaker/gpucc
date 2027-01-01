@@ -6,12 +6,13 @@
 use std::collections::HashMap;
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
-use crate::c99_ext::BitIntrinsicKind;
+use crate::c99_ext::{bitfield_mask_u64, BitIntrinsicKind};
 use crate::elf_obj::EmbeddedFatbin;
 use crate::hir::{
-    ExecSpace, HirBinOp, HirFunc, HirGlobalVar, HirLValue, HirModule, HirOpId, HirOpKind, HirStmt,
-    HirStmtId, HirSymId, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, SmallStructRetDesc,
-    SymLinkage, TypeId,
+    AapcsSmallRet, ExecSpace, HirBinOp, HirBitfieldDef, HirFunc, HirGlobalVar, HirLValue,
+    HirModule, HirOpId, HirOpKind, HirStmt, HirStmtId, HirSymId, HirType, HirTypeTable,
+    HirUnaryOp, HirVarStorage, SmallStructRetDesc, StructId, SymLinkage, TypeId,
+    BITFIELD_MEMBER_FLAG, CASE_IS_LABEL_FLAG,
 };
 use crate::layout_euler::align_up;
 use crate::liveness::{
@@ -100,6 +101,91 @@ impl MirType {
             Self::V128 => 16,
         }
     }
+
+    /// Encode the `<= 16`-byte host register-passing ABI of a by-value C/C++ struct parameter into
+    /// `MirFunc::param_tys[i]` (paired with `MirFunc::param_struct_layouts[i] == Some((sz, al))`).
+    /// Never produces `MirType::V128`; `MirType::Ptr` remains the pure-GPR / `> 16`B default.
+    #[inline]
+    pub fn encode_struct_param_abi(desc: Option<SmallStructRetDesc>) -> Self {
+        let Some(d) = desc else {
+            return Self::Ptr;
+        };
+        match (d.aapcs, d.sysv_eb0_sse, d.sysv_eb1_sse) {
+            (AapcsSmallRet::HfaF32(_), _, false) => Self::F32,
+            (AapcsSmallRet::HfaF32(_), _, true) => Self::U32,
+            (AapcsSmallRet::HfaF64(_), _, false) => Self::F64,
+            (AapcsSmallRet::HfaF64(_), _, true) => Self::U64,
+            (AapcsSmallRet::Gprs(_), true, true) => Self::I64,
+            (AapcsSmallRet::Gprs(_), true, false) => Self::I16,
+            (AapcsSmallRet::Gprs(_), false, true) => Self::U16,
+            (AapcsSmallRet::Gprs(_), false, false) => Self::Ptr,
+        }
+    }
+
+    /// Decode the host register-passing ABI of a `byte_size`-byte by-value struct parameter from
+    /// `MirFunc::param_tys[i]`.
+    #[inline]
+    pub fn decode_struct_param_abi(self, byte_size: u32) -> HostStructArgAbi {
+        let gprs = AapcsSmallRet::Gprs(if byte_size <= 8 { 1 } else { 2 });
+        if byte_size == 0 || byte_size > 16 {
+            return HostStructArgAbi {
+                aapcs: gprs,
+                sysv_eb0_sse: false,
+                sysv_eb1_sse: false,
+            };
+        }
+        match self {
+            Self::F32 => HostStructArgAbi {
+                aapcs: AapcsSmallRet::HfaF32((byte_size / 4).max(1) as u8),
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: false,
+            },
+            Self::U32 => HostStructArgAbi {
+                aapcs: AapcsSmallRet::HfaF32((byte_size / 4).max(1) as u8),
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: true,
+            },
+            Self::F64 => HostStructArgAbi {
+                aapcs: AapcsSmallRet::HfaF64((byte_size / 8).max(1) as u8),
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: false,
+            },
+            Self::U64 => HostStructArgAbi {
+                aapcs: AapcsSmallRet::HfaF64((byte_size / 8).max(1) as u8),
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: true,
+            },
+            Self::I64 => HostStructArgAbi {
+                aapcs: gprs,
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: true,
+            },
+            Self::I16 => HostStructArgAbi {
+                aapcs: gprs,
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: false,
+            },
+            Self::U16 => HostStructArgAbi {
+                aapcs: gprs,
+                sysv_eb0_sse: false,
+                sysv_eb1_sse: true,
+            },
+            _ => HostStructArgAbi {
+                aapcs: gprs,
+                sysv_eb0_sse: false,
+                sysv_eb1_sse: false,
+            },
+        }
+    }
+}
+
+/// Host ABI register classification for a `1..=16`-byte by-value struct argument or parameter.
+/// When `byte_size > 16`, AAPCS64 passes an indirect pointer and SysV AMD64 passes `MEMORY` stack words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostStructArgAbi {
+    pub aapcs: AapcsSmallRet,
+    pub sysv_eb0_sse: bool,
+    pub sysv_eb1_sse: bool,
 }
 
 #[repr(u16)]
@@ -133,6 +219,11 @@ impl MirCond {
         }
     }
 }
+
+/// `MirInst::aux` of a [`MirOp::AtomicFetchAdd`] that is an atomic EXCHANGE (the new value is
+/// stored unchanged instead of added). Only host functions carry it (`hir.rs` rejects
+/// `__sync_lock_test_and_set` / `__atomic_exchange_n` in device code).
+pub const ATOMIC_RMW_XCHG: u16 = 1;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,7 +303,8 @@ pub enum MirOp {
     AtomicLoad = 53,
     /// `atomic_store(src0, src1)` (`dst = NO_VREG`)
     AtomicStore = 54,
-    /// `dst = atomic_fetch_add(src0, src1)`
+    /// `dst = atomic_fetch_add(src0, src1)`, or with `aux == ATOMIC_RMW_XCHG` the host-only
+    /// `dst = atomic_exchange(src0, src1)`.
     AtomicFetchAdd = 55,
     /// Full memory barrier (`__sync_synchronize`)
     Fence = 56,
@@ -302,18 +394,43 @@ impl MirInst {
     /// Build a `CallArgStruct` passing the `byte_size`/`align` struct at `*src_ptr` as argument `arg_idx`.
     #[inline]
     pub fn call_arg_struct(src_ptr: u32, arg_idx: u16, byte_size: u32, align: u32) -> Self {
+        Self::call_arg_struct_with_abi(src_ptr, arg_idx, byte_size, align, None)
+    }
+
+    /// Build a `CallArgStruct` carrying both `(byte_size, align)` and the `<= 16`B host register
+    /// classification (`AAPCS64` HFA vs GPR, `SysV AMD64` per-eightbyte `SSE` vs `INTEGER`).
+    #[inline]
+    pub fn call_arg_struct_with_abi(
+        src_ptr: u32,
+        arg_idx: u16,
+        byte_size: u32,
+        align: u32,
+        desc: Option<SmallStructRetDesc>,
+    ) -> Self {
         assert!(
             byte_size <= Self::MAX_CALL_ARG_STRUCT_BYTES,
             "by-value struct argument of {byte_size} bytes exceeds the 16 MiB `CallArgStruct` limit"
         );
-        let align_log2 = align.max(1).next_power_of_two().trailing_zeros();
+        let align_log2 = align.max(1).next_power_of_two().trailing_zeros().min(15);
+        let abi_bits: u32 = if let Some(d) = desc {
+            let aapcs_kind: u32 = match d.aapcs {
+                AapcsSmallRet::Gprs(_) => 0,
+                AapcsSmallRet::HfaF32(_) => 1,
+                AapcsSmallRet::HfaF64(_) => 2,
+            };
+            (aapcs_kind << 28)
+                | (u32::from(d.sysv_eb0_sse) << 30)
+                | (u32::from(d.sysv_eb1_sse) << 31)
+        } else {
+            0
+        };
         Self {
             op: MirOp::CallArgStruct,
             ty: MirType::Ptr,
             aux: arg_idx,
             dst: NO_VREG,
             src0: src_ptr,
-            src1: (align_log2 << 24) | byte_size,
+            src1: abi_bits | (align_log2 << 24) | byte_size,
         }
     }
 
@@ -323,7 +440,33 @@ impl MirInst {
         debug_assert_eq!(self.op, MirOp::CallArgStruct);
         (
             self.src1 & Self::MAX_CALL_ARG_STRUCT_BYTES,
-            1u32 << (self.src1 >> 24),
+            1u32 << ((self.src1 >> 24) & 0xF),
+        )
+    }
+
+    /// `(byte_size, align, host_abi)` of the by-value struct staged by a `CallArgStruct`.
+    #[inline]
+    pub fn call_arg_struct_abi(&self) -> (u32, u32, HostStructArgAbi) {
+        let (byte_size, align) = self.call_arg_struct_layout();
+        let aapcs = if byte_size == 0 || byte_size > 16 {
+            AapcsSmallRet::Gprs(2)
+        } else {
+            match (self.src1 >> 28) & 0x3 {
+                1 => AapcsSmallRet::HfaF32((byte_size / 4).max(1) as u8),
+                2 => AapcsSmallRet::HfaF64((byte_size / 8).max(1) as u8),
+                _ => AapcsSmallRet::Gprs(if byte_size <= 8 { 1 } else { 2 }),
+            }
+        };
+        let sysv_eb0_sse = byte_size <= 16 && ((self.src1 >> 30) & 1) != 0;
+        let sysv_eb1_sse = byte_size > 8 && byte_size <= 16 && ((self.src1 >> 31) & 1) != 0;
+        (
+            byte_size,
+            align,
+            HostStructArgAbi {
+                aapcs,
+                sysv_eb0_sse,
+                sysv_eb1_sse,
+            },
         )
     }
 
@@ -677,7 +820,12 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
             param_tys: ef
                 .param_tys
                 .iter()
-                .map(|&t| MirType::from_hir(t, &hir.types))
+                .map(|&t| match *hir.types.get(t) {
+                    HirType::Struct(sid) => {
+                        MirType::encode_struct_param_abi(hir.types.classify_small_struct_ret(sid))
+                    }
+                    _ => MirType::from_hir(t, &hir.types),
+                })
                 .collect(),
             variadic: ef.variadic,
             param_struct_layouts: ef
@@ -1410,17 +1558,24 @@ impl<'a> MirBuilder<'a> {
                 let total_stmts = body_slice.1;
                 let exit_bb = self.new_block();
 
-                // Map each unique statement offset referenced by `case` / `default` to a basic block.
+                // Map each unique statement offset (or nested `CASE_IS_LABEL_FLAG | lbl_id`) referenced
+                // by `case` / `default` to a basic block.
                 let mut offset_to_bb: HashMap<u32, usize> = HashMap::new();
                 for &(_, off) in cases {
-                    if off >= total_stmts {
+                    if (off & CASE_IS_LABEL_FLAG) != 0 {
+                        let bb = self.label_block(off & !CASE_IS_LABEL_FLAG);
+                        offset_to_bb.insert(off, bb);
+                    } else if off >= total_stmts {
                         offset_to_bb.insert(off, exit_bb);
                     } else {
                         offset_to_bb.entry(off).or_insert_with(|| self.new_block());
                     }
                 }
                 if let Some(doff) = *default_offset {
-                    if doff >= total_stmts {
+                    if (doff & CASE_IS_LABEL_FLAG) != 0 {
+                        let bb = self.label_block(doff & !CASE_IS_LABEL_FLAG);
+                        offset_to_bb.insert(doff, bb);
+                    } else if doff >= total_stmts {
                         offset_to_bb.insert(doff, exit_bb);
                     } else {
                         offset_to_bb.entry(doff).or_insert_with(|| self.new_block());
@@ -1708,7 +1863,261 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
+    fn bitfield_def_if_tagged(&self, target: &HirLValue) -> Option<(HirOpId, HirBitfieldDef)> {
+        if let HirLValue::Field {
+            base,
+            struct_id,
+            field_idx,
+            ..
+        } = target
+            && (*field_idx & BITFIELD_MEMBER_FLAG) != 0
+        {
+            let bf_idx = (*field_idx & !BITFIELD_MEMBER_FLAG) as usize;
+            return Some((
+                *base,
+                self.types.structs[struct_id.0 as usize].bitfields[bf_idx].clone(),
+            ));
+        }
+        None
+    }
+
+    fn emit_bitfield_extract(
+        &mut self,
+        container_ptr: u32,
+        bf: &HirBitfieldDef,
+        dst_mty: MirType,
+    ) -> u32 {
+        let cmty = MirType::from_hir(bf.container_ty, self.types);
+        let raw = self.new_vreg(cmty);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: cmty,
+            aux: 0,
+            dst: raw,
+            src0: container_ptr,
+            src1: 0,
+        });
+        let u64_raw = self.emit_mir_cast(raw, cmty, MirType::U64, true);
+        if bf.is_signed && !bf.is_bool {
+            let mut cur = self.emit_mir_cast(u64_raw, MirType::U64, MirType::I64, false);
+            let shl_amt =
+                64u32.saturating_sub(u32::from(bf.bit_offset_in_container) + u32::from(bf.bit_width));
+            let shr_amt = 64u32.saturating_sub(u32::from(bf.bit_width));
+            if shl_amt > 0 {
+                let s = self.new_vreg(MirType::I64);
+                self.emit(MirInst::const_int(s, MirType::I64, i64::from(shl_amt)));
+                let next = self.new_vreg(MirType::I64);
+                self.emit(MirInst {
+                    op: MirOp::Shl,
+                    ty: MirType::I64,
+                    aux: 0,
+                    dst: next,
+                    src0: cur,
+                    src1: s,
+                });
+                cur = next;
+            }
+            if shr_amt > 0 {
+                let s = self.new_vreg(MirType::I64);
+                self.emit(MirInst::const_int(s, MirType::I64, i64::from(shr_amt)));
+                let next = self.new_vreg(MirType::I64);
+                self.emit(MirInst {
+                    op: MirOp::AShr,
+                    ty: MirType::I64,
+                    aux: 0,
+                    dst: next,
+                    src0: cur,
+                    src1: s,
+                });
+                cur = next;
+            }
+            self.emit_mir_cast(cur, MirType::I64, dst_mty, false)
+        } else {
+            let mut cur = u64_raw;
+            if bf.bit_offset_in_container > 0 {
+                let s = self.new_vreg(MirType::U64);
+                self.emit(MirInst::const_int(
+                    s,
+                    MirType::U64,
+                    i64::from(bf.bit_offset_in_container),
+                ));
+                let next = self.new_vreg(MirType::U64);
+                self.emit(MirInst {
+                    op: MirOp::LShr,
+                    ty: MirType::U64,
+                    aux: 0,
+                    dst: next,
+                    src0: cur,
+                    src1: s,
+                });
+                cur = next;
+            }
+            if bf.bit_width < 64 {
+                let m = self.new_vreg(MirType::U64);
+                self.emit(MirInst::const_int(
+                    m,
+                    MirType::U64,
+                    bitfield_mask_u64(bf.bit_width) as i64,
+                ));
+                let next = self.new_vreg(MirType::U64);
+                self.emit(MirInst {
+                    op: MirOp::And,
+                    ty: MirType::U64,
+                    aux: 0,
+                    dst: next,
+                    src0: cur,
+                    src1: m,
+                });
+                cur = next;
+            }
+            self.emit_mir_cast(cur, MirType::U64, dst_mty, true)
+        }
+    }
+
+    fn emit_bitfield_insert_and_result(
+        &mut self,
+        container_ptr: u32,
+        bf: &HirBitfieldDef,
+        val_vreg: u32,
+        dst_mty: MirType,
+    ) -> u32 {
+        let val_mty = self.vreg_types[val_vreg as usize];
+        let mask = bitfield_mask_u64(bf.bit_width);
+        let bits_u64 = if bf.is_bool {
+            let nz = self.emit_is_nonzero(val_vreg);
+            self.emit_mir_cast(nz, MirType::I32, MirType::U64, true)
+        } else {
+            let v64 = self.emit_mir_cast(val_vreg, val_mty, MirType::U64, true);
+            if bf.bit_width < 64 {
+                let mv = self.new_vreg(MirType::U64);
+                self.emit(MirInst::const_int(mv, MirType::U64, mask as i64));
+                let masked = self.new_vreg(MirType::U64);
+                self.emit(MirInst {
+                    op: MirOp::And,
+                    ty: MirType::U64,
+                    aux: 0,
+                    dst: masked,
+                    src0: v64,
+                    src1: mv,
+                });
+                masked
+            } else {
+                v64
+            }
+        };
+
+        let cmty = MirType::from_hir(bf.container_ty, self.types);
+        let container_bits = self.types.size_of(bf.container_ty) * 8;
+        if bf.bit_offset_in_container == 0 && u32::from(bf.bit_width) == container_bits {
+            let to_store = self.emit_mir_cast(bits_u64, MirType::U64, cmty, true);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: cmty,
+                aux: 0,
+                dst: NO_VREG,
+                src0: container_ptr,
+                src1: to_store,
+            });
+        } else {
+            let old_c = self.new_vreg(cmty);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: cmty,
+                aux: 0,
+                dst: old_c,
+                src0: container_ptr,
+                src1: 0,
+            });
+            let old_u64 = self.emit_mir_cast(old_c, cmty, MirType::U64, true);
+            let clear_mask = !(mask << u32::from(bf.bit_offset_in_container));
+            let cmv = self.new_vreg(MirType::U64);
+            self.emit(MirInst::const_int(cmv, MirType::U64, clear_mask as i64));
+            let cleared = self.new_vreg(MirType::U64);
+            self.emit(MirInst {
+                op: MirOp::And,
+                ty: MirType::U64,
+                aux: 0,
+                dst: cleared,
+                src0: old_u64,
+                src1: cmv,
+            });
+            let shifted = if bf.bit_offset_in_container > 0 {
+                let sv = self.new_vreg(MirType::U64);
+                self.emit(MirInst::const_int(
+                    sv,
+                    MirType::U64,
+                    i64::from(bf.bit_offset_in_container),
+                ));
+                let sh = self.new_vreg(MirType::U64);
+                self.emit(MirInst {
+                    op: MirOp::Shl,
+                    ty: MirType::U64,
+                    aux: 0,
+                    dst: sh,
+                    src0: bits_u64,
+                    src1: sv,
+                });
+                sh
+            } else {
+                bits_u64
+            };
+            let merged = self.new_vreg(MirType::U64);
+            self.emit(MirInst {
+                op: MirOp::Or,
+                ty: MirType::U64,
+                aux: 0,
+                dst: merged,
+                src0: cleared,
+                src1: shifted,
+            });
+            let to_store = self.emit_mir_cast(merged, MirType::U64, cmty, true);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: cmty,
+                aux: 0,
+                dst: NO_VREG,
+                src0: container_ptr,
+                src1: to_store,
+            });
+        }
+
+        if bf.is_signed && !bf.is_bool && bf.bit_width < 64 {
+            let amt = 64u32 - u32::from(bf.bit_width);
+            let s64 = self.emit_mir_cast(bits_u64, MirType::U64, MirType::I64, false);
+            let sv = self.new_vreg(MirType::I64);
+            self.emit(MirInst::const_int(sv, MirType::I64, i64::from(amt)));
+            let shl = self.new_vreg(MirType::I64);
+            self.emit(MirInst {
+                op: MirOp::Shl,
+                ty: MirType::I64,
+                aux: 0,
+                dst: shl,
+                src0: s64,
+                src1: sv,
+            });
+            let sext = self.new_vreg(MirType::I64);
+            self.emit(MirInst {
+                op: MirOp::AShr,
+                ty: MirType::I64,
+                aux: 0,
+                dst: sext,
+                src0: shl,
+                src1: sv,
+            });
+            self.emit_mir_cast(sext, MirType::I64, dst_mty, false)
+        } else {
+            self.emit_mir_cast(bits_u64, MirType::U64, dst_mty, !bf.is_signed || bf.is_bool)
+        }
+    }
+
     fn emit_assign_lvalue(&mut self, target: &HirLValue, value: HirOpId) -> u32 {
+        if let Some((base_op, bf)) = self.bitfield_def_if_tagged(target) {
+            let base_ptr = self.lower_op(base_op);
+            let cptr = self.offset_ptr(base_ptr, bf.container_byte_off);
+            let val = self.lower_op(value);
+            let dst_mty = MirType::from_hir(self.hf.ops[value.0 as usize].ty, self.types);
+            return self.emit_bitfield_insert_and_result(cptr, &bf, val, dst_mty);
+        }
         let val = self.lower_op(value);
         let val_hir_ty = self.hf.ops[value.0 as usize].ty;
         if let HirType::Struct(struct_id) = *self.types.get(val_hir_ty) {
@@ -1931,25 +2340,33 @@ impl<'a> MirBuilder<'a> {
         // Phase 1: evaluate EVERY argument (including the temporary copies of by-value
         // structs) before staging any of them, so no argument evaluation runs between two
         // `CallArg`s and clobbers already-loaded ABI argument registers.
-        let mut staged: Vec<(u32, Option<(u32, u32)>)> = Vec::with_capacity(end - start);
+        let mut staged: Vec<(u32, Option<(u32, u32, Option<SmallStructRetDesc>)>)> =
+            Vec::with_capacity(end - start);
         for idx in start..end {
             let arg_op = self.hf.call_args[idx];
             let av = self.lower_op(arg_op);
             if let HirType::Struct(sid) = *self.types.get(self.hf.ops[arg_op.0 as usize].ty) {
                 let layout = &self.types.structs[sid.0 as usize].layout;
                 let (size, align) = (layout.total_size, layout.align);
+                let small_desc = self.types.classify_small_struct_ret(sid);
                 let copy = self.materialize_struct_arg_copy(av, size, align);
-                staged.push((copy, Some((size, align))));
+                staged.push((copy, Some((size, align, small_desc))));
             } else {
                 staged.push((av, None));
             }
         }
         // Phase 2: stage arguments in order. A by-value `struct` is passed by the target
-        // ABI (1..=2 GPRs / stack words / indirect copy on hosts, `.param .b8[]` in PTX),
-        // NOT as a pointer scalar.
+        // ABI (GPRs / HFA / SSE eightbytes / stack words / indirect copy on hosts, `.param .b8[]`
+        // in PTX), NOT as a pointer scalar.
         for (arg_i, (av, struct_layout)) in staged.into_iter().enumerate() {
-            if let Some((size, align)) = struct_layout {
-                self.emit(MirInst::call_arg_struct(av, arg_i as u16, size, align));
+            if let Some((size, align, small_desc)) = struct_layout {
+                self.emit(MirInst::call_arg_struct_with_abi(
+                    av,
+                    arg_i as u16,
+                    size,
+                    align,
+                    small_desc,
+                ));
                 continue;
             }
             let aty = self.vreg_types[av as usize];
@@ -2271,6 +2688,9 @@ impl<'a> MirBuilder<'a> {
         let mty = MirType::from_hir(hop.ty, self.types);
         match &hop.kind {
             HirOpKind::ConstInt(v) => {
+                if mty == MirType::Void {
+                    return NO_VREG;
+                }
                 let dst = self.new_vreg(mty);
                 self.emit(MirInst::const_int(dst, mty, *v));
                 dst
@@ -2292,6 +2712,9 @@ impl<'a> MirBuilder<'a> {
                 self.emit(MirInst::const_f64(dst, *v));
                 dst
             }
+            HirOpKind::X87LongDoubleLit { .. } => unreachable!(
+                "x87 `long double` literals are folded by `coerce_op` or rejected by HIR validation"
+            ),
             HirOpKind::StringAddr(sidx) => {
                 let dst = self.new_vreg(MirType::Ptr);
                 self.emit(MirInst {
@@ -2443,6 +2866,20 @@ impl<'a> MirBuilder<'a> {
                 });
                 dst
             }
+            HirOpKind::AtomicXchg { ptr, val } => {
+                let p = self.lower_op(*ptr);
+                let v = self.lower_op(*val);
+                let dst = self.new_vreg(mty);
+                self.emit(MirInst {
+                    op: MirOp::AtomicFetchAdd,
+                    ty: mty,
+                    aux: ATOMIC_RMW_XCHG,
+                    dst,
+                    src0: p,
+                    src1: v,
+                });
+                dst
+            }
             HirOpKind::Fence => {
                 self.emit(MirInst {
                     op: MirOp::Fence,
@@ -2560,6 +2997,9 @@ impl<'a> MirBuilder<'a> {
             },
             HirOpKind::Cast { arg, target_ty } => {
                 let src = self.lower_op(*arg);
+                if *target_ty == HirTypeTable::VOID || src == NO_VREG {
+                    return NO_VREG;
+                }
                 let src_hir_ty = self.hf.ops[arg.0 as usize].ty;
                 let src_mty = self.vreg_types[src as usize];
                 // C99 6.3.1.2: converting ANY scalar/pointer/float to `_Bool` yields `(x != 0) ? 1 : 0`!
@@ -2648,22 +3088,35 @@ impl<'a> MirBuilder<'a> {
                 rhs,
                 ptr_stride,
             } => {
-                let place = self.eval_lvalue_place(target);
+                let bf_place = self.bitfield_def_if_tagged(target).map(|(base_op, bf)| {
+                    let base_ptr = self.lower_op(base_op);
+                    let cptr = self.offset_ptr(base_ptr, bf.container_byte_off);
+                    (cptr, bf)
+                });
+                let place = if bf_place.is_none() {
+                    Some(self.eval_lvalue_place(target))
+                } else {
+                    None
+                };
                 let rhs_v = self.lower_op(*rhs);
                 let rhs_hir_ty = self.hf.ops[rhs.0 as usize].ty;
-                let old_val = match place {
-                    Ok((vreg, _)) => vreg,
-                    Err((ptr, _)) => {
-                        let tmp = self.new_vreg(mty);
-                        self.emit(MirInst {
-                            op: MirOp::Load,
-                            ty: mty,
-                            aux: 0,
-                            dst: tmp,
-                            src0: ptr,
-                            src1: 0,
-                        });
-                        tmp
+                let old_val = if let Some((cptr, ref bf)) = bf_place {
+                    self.emit_bitfield_extract(cptr, bf, mty)
+                } else {
+                    match place.unwrap() {
+                        Ok((vreg, _)) => vreg,
+                        Err((ptr, _)) => {
+                            let tmp = self.new_vreg(mty);
+                            self.emit(MirInst {
+                                op: MirOp::Load,
+                                ty: mty,
+                                aux: 0,
+                                dst: tmp,
+                                src0: ptr,
+                                src1: 0,
+                            });
+                            tmp
+                        }
                     }
                 };
 
@@ -2761,7 +3214,11 @@ impl<'a> MirBuilder<'a> {
                     }
                 };
 
-                match place {
+                if let Some((cptr, bf)) = bf_place {
+                    return self.emit_bitfield_insert_and_result(cptr, &bf, new_val, mty);
+                }
+
+                match place.unwrap() {
                     Ok((vreg, _)) => {
                         self.emit(MirInst {
                             op: MirOp::Copy,
@@ -2791,35 +3248,48 @@ impl<'a> MirBuilder<'a> {
                 is_post,
                 ptr_stride,
             } => {
-                let place = self.eval_lvalue_place(target);
-                let old_val = match place {
-                    Ok((vreg, _)) => {
-                        if *is_post {
-                            let snap = self.new_vreg(mty);
+                let bf_place = self.bitfield_def_if_tagged(target).map(|(base_op, bf)| {
+                    let base_ptr = self.lower_op(base_op);
+                    let cptr = self.offset_ptr(base_ptr, bf.container_byte_off);
+                    (cptr, bf)
+                });
+                let place = if bf_place.is_none() {
+                    Some(self.eval_lvalue_place(target))
+                } else {
+                    None
+                };
+                let old_val = if let Some((cptr, ref bf)) = bf_place {
+                    self.emit_bitfield_extract(cptr, bf, mty)
+                } else {
+                    match place.unwrap() {
+                        Ok((vreg, _)) => {
+                            if *is_post {
+                                let snap = self.new_vreg(mty);
+                                self.emit(MirInst {
+                                    op: MirOp::Copy,
+                                    ty: mty,
+                                    aux: 0,
+                                    dst: snap,
+                                    src0: vreg,
+                                    src1: 0,
+                                });
+                                snap
+                            } else {
+                                vreg
+                            }
+                        }
+                        Err((ptr, _)) => {
+                            let tmp = self.new_vreg(mty);
                             self.emit(MirInst {
-                                op: MirOp::Copy,
+                                op: MirOp::Load,
                                 ty: mty,
                                 aux: 0,
-                                dst: snap,
-                                src0: vreg,
+                                dst: tmp,
+                                src0: ptr,
                                 src1: 0,
                             });
-                            snap
-                        } else {
-                            vreg
+                            tmp
                         }
-                    }
-                    Err((ptr, _)) => {
-                        let tmp = self.new_vreg(mty);
-                        self.emit(MirInst {
-                            op: MirOp::Load,
-                            ty: mty,
-                            aux: 0,
-                            dst: tmp,
-                            src0: ptr,
-                            src1: 0,
-                        });
-                        tmp
                     }
                 };
 
@@ -2901,7 +3371,12 @@ impl<'a> MirBuilder<'a> {
                     }
                 };
 
-                match place {
+                if let Some((cptr, bf)) = bf_place {
+                    let stored = self.emit_bitfield_insert_and_result(cptr, &bf, new_val, mty);
+                    return if *is_post { old_val } else { stored };
+                }
+
+                match place.unwrap() {
                     Ok((vreg, _)) => {
                         self.emit(MirInst {
                             op: MirOp::Copy,
@@ -3063,6 +3538,12 @@ impl<'a> MirBuilder<'a> {
                 ..
             } => {
                 let base_ptr = self.lower_op(*base);
+                if (*field_idx & BITFIELD_MEMBER_FLAG) != 0 {
+                    let bf_idx = (*field_idx & !BITFIELD_MEMBER_FLAG) as usize;
+                    let bf = self.types.structs[struct_id.0 as usize].bitfields[bf_idx].clone();
+                    let cptr = self.offset_ptr(base_ptr, bf.container_byte_off);
+                    return self.emit_bitfield_extract(cptr, &bf, mty);
+                }
                 let offset =
                     self.types.structs[struct_id.0 as usize].layout.field_offsets[*field_idx as usize];
                 let ptr = self.offset_ptr(base_ptr, offset);
@@ -3096,6 +3577,29 @@ impl<'a> MirBuilder<'a> {
                 let is_sret_call = matches!(hop.kind, HirOpKind::CallSret { .. });
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
+                if !is_sret_call {
+                    match callee.as_str() {
+                        "__gpucc_va_copy" => {
+                            let dst_ptr = self.lower_op(self.hf.call_args[s]);
+                            let src_ptr = self.lower_op(self.hf.call_args[s + 1]);
+                            let sz = match self.hf.ops[self.hf.call_args[s + 2].0 as usize].kind {
+                                HirOpKind::ConstInt(n) => n as u32,
+                                _ => 32,
+                            };
+                            self.emit_memcpy_fixed(dst_ptr, src_ptr, sz, 8);
+                            return NO_VREG;
+                        }
+                        "__gpucc_va_arg_aarch64" => {
+                            let ap_ptr = self.lower_op(self.hf.call_args[s]);
+                            return self.emit_va_arg_aarch64(ap_ptr, hop.ty, mty);
+                        }
+                        "__gpucc_va_arg_x86_64" => {
+                            let ap_ptr = self.lower_op(self.hf.call_args[s]);
+                            return self.emit_va_arg_x86_64(ap_ptr, hop.ty, mty);
+                        }
+                        _ => {}
+                    }
+                }
                 self.lower_and_stage_call_args(s, e, is_sret_call);
                 let sym_id = self.intern_callee(callee);
                 let mut ret_pack_src1 = 0u32;
@@ -3424,6 +3928,941 @@ impl<'a> MirBuilder<'a> {
             },
         }
     }
+
+    fn emit_align_ptr_up(&mut self, ptr: u32, align: u32) -> u32 {
+        if align <= 8 {
+            return ptr;
+        }
+        let u = self.emit_mir_cast(ptr, MirType::Ptr, MirType::U64, true);
+        let add_c = self.new_vreg(MirType::U64);
+        self.emit(MirInst::const_int(add_c, MirType::U64, i64::from(align - 1)));
+        let sum = self.new_vreg(MirType::U64);
+        self.emit(MirInst {
+            op: MirOp::Add,
+            ty: MirType::U64,
+            aux: 0,
+            dst: sum,
+            src0: u,
+            src1: add_c,
+        });
+        let mask_c = self.new_vreg(MirType::U64);
+        self.emit(MirInst::const_int(
+            mask_c,
+            MirType::U64,
+            !(u64::from(align) - 1) as i64,
+        ));
+        let aligned = self.new_vreg(MirType::U64);
+        self.emit(MirInst {
+            op: MirOp::And,
+            ty: MirType::U64,
+            aux: 0,
+            dst: aligned,
+            src0: sum,
+            src1: mask_c,
+        });
+        self.emit_mir_cast(aligned, MirType::U64, MirType::Ptr, true)
+    }
+
+    fn alloc_va_struct_result_ptr(&mut self, sid: StructId) -> (u32, u32, u32) {
+        let layout = &self.types.structs[sid.0 as usize].layout;
+        let sz = layout.total_size.max(1);
+        let al = layout.align.max(1);
+        let padded = align_up(sz, 8);
+        let slot = self.stack_slots.len() as u32;
+        self.stack_slots.push(MirStackSlot {
+            size: padded,
+            align: al.max(8),
+        });
+        let dst_ptr = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::StackAddr,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: dst_ptr,
+            src0: slot,
+            src1: 0,
+        });
+        (dst_ptr, sz, al)
+    }
+
+    /// AAPCS64 §C.5 `va_arg(ap, T)` lowering over `struct __va_list` (`__stack` +0, `__gr_top` +8,
+    /// `__vr_top` +16, `__gr_offs` +24, `__vr_offs` +28).
+    fn emit_va_arg_aarch64(&mut self, ap_ptr: u32, val_hir_ty: TypeId, mty: MirType) -> u32 {
+        // Composite `struct`/`union` argument:
+        if let HirType::Struct(sid) = *self.types.get(val_hir_ty) {
+            let (res_ptr, sz, al) = self.alloc_va_struct_result_ptr(sid);
+            if sz > 16 {
+                // AAPCS64 passes `> 16`B composites in `...` via an 8-byte indirect pointer!
+                let ind_ptr = self.emit_va_arg_aarch64(ap_ptr, HirTypeTable::U64, MirType::Ptr);
+                self.emit_memcpy_fixed(res_ptr, ind_ptr, sz, al.min(8));
+                return res_ptr;
+            }
+            if let Some(desc) = self.types.classify_small_struct_ret(sid)
+                && let Some((count, elem_mty, elem_bytes)) = match desc.aapcs {
+                    AapcsSmallRet::HfaF32(c) => Some((u32::from(c), MirType::F32, 4u32)),
+                    AapcsSmallRet::HfaF64(c) => Some((u32::from(c), MirType::F64, 8u32)),
+                    AapcsSmallRet::Gprs(_) => None,
+                }
+            {
+                // AAPCS64 §C.3 / §C.5: HFAs in `...` occupy `count` 16-byte slots in `__vr_top`
+                // (`q0..q7` save area) or spill contiguously to `__stack` while saturating `__vr_offs = 0`!
+                let need_vr_bytes = (count * 16) as i64;
+                let vr_offs_ptr = self.offset_ptr(ap_ptr, 28);
+                let vr_offs = self.new_vreg(MirType::I32);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::I32,
+                    aux: 0,
+                    dst: vr_offs,
+                    src0: vr_offs_ptr,
+                    src1: 0,
+                });
+                let step_v = self.new_vreg(MirType::I32);
+                self.emit(MirInst::const_int(step_v, MirType::I32, need_vr_bytes));
+                let cand_next = self.new_vreg(MirType::I32);
+                self.emit(MirInst {
+                    op: MirOp::Add,
+                    ty: MirType::I32,
+                    aux: 0,
+                    dst: cand_next,
+                    src0: vr_offs,
+                    src1: step_v,
+                });
+                let zero = self.new_vreg(MirType::I32);
+                self.emit(MirInst::const_int(zero, MirType::I32, 0));
+                let fits_reg = self.new_vreg(MirType::I32);
+                self.emit(MirInst {
+                    op: MirOp::Cmp,
+                    ty: MirType::I32,
+                    aux: MirCond::SLe as u16,
+                    dst: fits_reg,
+                    src0: cand_next,
+                    src1: zero,
+                });
+
+                let reg_bb = self.new_block();
+                let stack_bb = self.new_block();
+                let join_bb = self.new_block();
+                self.emit(MirInst {
+                    op: MirOp::BrCond,
+                    ty: MirType::Void,
+                    aux: stack_bb as u16,
+                    dst: NO_VREG,
+                    src0: fits_reg,
+                    src1: reg_bb as u32,
+                });
+
+                self.cur_bb = reg_bb;
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::I32,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: vr_offs_ptr,
+                    src1: cand_next,
+                });
+                let vr_top_ptr = self.offset_ptr(ap_ptr, 16);
+                let vr_top = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: vr_top,
+                    src0: vr_top_ptr,
+                    src1: 0,
+                });
+                let sext_off = self.emit_mir_cast(vr_offs, MirType::I32, MirType::I64, false);
+                let reg_src = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::PtrAdd,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: reg_src,
+                    src0: vr_top,
+                    src1: sext_off,
+                });
+                for k in 0..count {
+                    let src_k = self.offset_ptr(reg_src, k * 16);
+                    let dst_k = self.offset_ptr(res_ptr, k * elem_bytes);
+                    let elem = self.new_vreg(elem_mty);
+                    self.emit(MirInst {
+                        op: MirOp::Load,
+                        ty: elem_mty,
+                        aux: 0,
+                        dst: elem,
+                        src0: src_k,
+                        src1: 0,
+                    });
+                    self.emit(MirInst {
+                        op: MirOp::Store,
+                        ty: elem_mty,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: dst_k,
+                        src1: elem,
+                    });
+                }
+                self.emit(MirInst {
+                    op: MirOp::Br,
+                    ty: MirType::Void,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: join_bb as u32,
+                    src1: 0,
+                });
+
+                self.cur_bb = stack_bb;
+                let z_sat = self.new_vreg(MirType::I32);
+                self.emit(MirInst::const_int(z_sat, MirType::I32, 0));
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::I32,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: vr_offs_ptr,
+                    src1: z_sat,
+                });
+                let raw_stk = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: raw_stk,
+                    src0: ap_ptr,
+                    src1: 0,
+                });
+                let stk = self.emit_align_ptr_up(raw_stk, al);
+                let stk_step = sz.div_ceil(8).max(1) * 8;
+                let next_stk = self.offset_ptr(stk, stk_step);
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: ap_ptr,
+                    src1: next_stk,
+                });
+                self.emit_memcpy_fixed(res_ptr, stk, sz, al.min(8));
+                self.emit(MirInst {
+                    op: MirOp::Br,
+                    ty: MirType::Void,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: join_bb as u32,
+                    src1: 0,
+                });
+
+                self.cur_bb = join_bb;
+                return res_ptr;
+            }
+            let nregs = sz.div_ceil(8).max(1);
+            let need_bytes = (nregs * 8) as i64;
+            let gr_offs_ptr = self.offset_ptr(ap_ptr, 24);
+            let gr_offs = self.new_vreg(MirType::I32);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: MirType::I32,
+                aux: 0,
+                dst: gr_offs,
+                src0: gr_offs_ptr,
+                src1: 0,
+            });
+            let step_v = self.new_vreg(MirType::I32);
+            self.emit(MirInst::const_int(step_v, MirType::I32, need_bytes));
+            let cand_next = self.new_vreg(MirType::I32);
+            self.emit(MirInst {
+                op: MirOp::Add,
+                ty: MirType::I32,
+                aux: 0,
+                dst: cand_next,
+                src0: gr_offs,
+                src1: step_v,
+            });
+            let zero = self.new_vreg(MirType::I32);
+            self.emit(MirInst::const_int(zero, MirType::I32, 0));
+            let fits_reg = self.new_vreg(MirType::I32);
+            self.emit(MirInst {
+                op: MirOp::Cmp,
+                ty: MirType::I32,
+                aux: MirCond::SLe as u16,
+                dst: fits_reg,
+                src0: cand_next,
+                src1: zero,
+            });
+
+            let reg_bb = self.new_block();
+            let stack_bb = self.new_block();
+            let join_bb = self.new_block();
+            self.emit(MirInst {
+                op: MirOp::BrCond,
+                ty: MirType::Void,
+                aux: stack_bb as u16,
+                dst: NO_VREG,
+                src0: fits_reg,
+                src1: reg_bb as u32,
+            });
+
+            self.cur_bb = reg_bb;
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::I32,
+                aux: 0,
+                dst: NO_VREG,
+                src0: gr_offs_ptr,
+                src1: cand_next,
+            });
+            let gr_top_ptr = self.offset_ptr(ap_ptr, 8);
+            let gr_top = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: gr_top,
+                src0: gr_top_ptr,
+                src1: 0,
+            });
+            let sext_off = self.emit_mir_cast(gr_offs, MirType::I32, MirType::I64, false);
+            let reg_src = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::PtrAdd,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: reg_src,
+                src0: gr_top,
+                src1: sext_off,
+            });
+            self.emit_memcpy_fixed(res_ptr, reg_src, nregs * 8, 8);
+            self.emit(MirInst {
+                op: MirOp::Br,
+                ty: MirType::Void,
+                aux: 0,
+                dst: NO_VREG,
+                src0: join_bb as u32,
+                src1: 0,
+            });
+
+            self.cur_bb = stack_bb;
+            // Saturate `__gr_offs = 0` so no later 8-byte scalar uses a skipped trailing GPR!
+            let z_sat = self.new_vreg(MirType::I32);
+            self.emit(MirInst::const_int(z_sat, MirType::I32, 0));
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::I32,
+                aux: 0,
+                dst: NO_VREG,
+                src0: gr_offs_ptr,
+                src1: z_sat,
+            });
+            let raw_stk = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: raw_stk,
+                src0: ap_ptr,
+                src1: 0,
+            });
+            let stk = self.emit_align_ptr_up(raw_stk, al);
+            let next_stk = self.offset_ptr(stk, nregs * 8);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: NO_VREG,
+                src0: ap_ptr,
+                src1: next_stk,
+            });
+            self.emit_memcpy_fixed(res_ptr, stk, sz, al.min(8));
+            self.emit(MirInst {
+                op: MirOp::Br,
+                ty: MirType::Void,
+                aux: 0,
+                dst: NO_VREG,
+                src0: join_bb as u32,
+                src1: 0,
+            });
+
+            self.cur_bb = join_bb;
+            return res_ptr;
+        }
+
+        let is_fp = mty.is_fp_or_simd();
+        let (offs_disp, top_disp, reg_step, stack_align, stack_step) = if is_fp {
+            let al = self.types.align_of(val_hir_ty).max(8);
+            let st = align_up(self.types.size_of(val_hir_ty).max(8), 8);
+            (28u32, 16u32, 16i64, al, st)
+        } else {
+            (24u32, 8u32, 8i64, 8u32, 8u32)
+        };
+
+        let offs_ptr = self.offset_ptr(ap_ptr, offs_disp);
+        let cur_offs = self.new_vreg(MirType::I32);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: MirType::I32,
+            aux: 0,
+            dst: cur_offs,
+            src0: offs_ptr,
+            src1: 0,
+        });
+        let zero = self.new_vreg(MirType::I32);
+        self.emit(MirInst::const_int(zero, MirType::I32, 0));
+        let in_reg = self.new_vreg(MirType::I32);
+        self.emit(MirInst {
+            op: MirOp::Cmp,
+            ty: MirType::I32,
+            aux: MirCond::SLt as u16,
+            dst: in_reg,
+            src0: cur_offs,
+            src1: zero,
+        });
+
+        let reg_bb = self.new_block();
+        let stack_bb = self.new_block();
+        let join_bb = self.new_block();
+        let res = self.new_vreg(mty);
+        self.emit(MirInst {
+            op: MirOp::BrCond,
+            ty: MirType::Void,
+            aux: stack_bb as u16,
+            dst: NO_VREG,
+            src0: in_reg,
+            src1: reg_bb as u32,
+        });
+
+        self.cur_bb = reg_bb;
+        let step_v = self.new_vreg(MirType::I32);
+        self.emit(MirInst::const_int(step_v, MirType::I32, reg_step));
+        let next_offs = self.new_vreg(MirType::I32);
+        self.emit(MirInst {
+            op: MirOp::Add,
+            ty: MirType::I32,
+            aux: 0,
+            dst: next_offs,
+            src0: cur_offs,
+            src1: step_v,
+        });
+        self.emit(MirInst {
+            op: MirOp::Store,
+            ty: MirType::I32,
+            aux: 0,
+            dst: NO_VREG,
+            src0: offs_ptr,
+            src1: next_offs,
+        });
+        let top_ptr = self.offset_ptr(ap_ptr, top_disp);
+        let top = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: top,
+            src0: top_ptr,
+            src1: 0,
+        });
+        let sext_off = self.emit_mir_cast(cur_offs, MirType::I32, MirType::I64, false);
+        let slot_ptr = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::PtrAdd,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: slot_ptr,
+            src0: top,
+            src1: sext_off,
+        });
+        let reg_val = self.new_vreg(mty);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: mty,
+            aux: 0,
+            dst: reg_val,
+            src0: slot_ptr,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Copy,
+            ty: mty,
+            aux: 0,
+            dst: res,
+            src0: reg_val,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Br,
+            ty: MirType::Void,
+            aux: 0,
+            dst: NO_VREG,
+            src0: join_bb as u32,
+            src1: 0,
+        });
+
+        self.cur_bb = stack_bb;
+        let raw_stk = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: raw_stk,
+            src0: ap_ptr,
+            src1: 0,
+        });
+        let stk = self.emit_align_ptr_up(raw_stk, stack_align);
+        let next_stk = self.offset_ptr(stk, stack_step);
+        self.emit(MirInst {
+            op: MirOp::Store,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: NO_VREG,
+            src0: ap_ptr,
+            src1: next_stk,
+        });
+        let stk_val = self.new_vreg(mty);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: mty,
+            aux: 0,
+            dst: stk_val,
+            src0: stk,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Copy,
+            ty: mty,
+            aux: 0,
+            dst: res,
+            src0: stk_val,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Br,
+            ty: MirType::Void,
+            aux: 0,
+            dst: NO_VREG,
+            src0: join_bb as u32,
+            src1: 0,
+        });
+
+        self.cur_bb = join_bb;
+        res
+    }
+
+    /// System V AMD64 §3.5.7 `va_arg(ap, T)` lowering over `__va_list_tag` (`gp_offset` +0,
+    /// `fp_offset` +4, `overflow_arg_area` +8, `reg_save_area` +16).
+    fn emit_va_arg_x86_64(&mut self, ap_ptr: u32, val_hir_ty: TypeId, mty: MirType) -> u32 {
+        let ovf_field = self.offset_ptr(ap_ptr, 8);
+        let rsa_field = self.offset_ptr(ap_ptr, 16);
+
+        if let HirType::Struct(sid) = *self.types.get(val_hir_ty) {
+            let (res_ptr, sz, al) = self.alloc_va_struct_result_ptr(sid);
+            let words = sz.div_ceil(8).max(1);
+            let need_bytes = words * 8;
+            if words > 2 {
+                // SysV AMD64 `> 16`B struct (class `MEMORY`): always passed directly in `overflow_arg_area`!
+                let raw_ovf = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: raw_ovf,
+                    src0: ovf_field,
+                    src1: 0,
+                });
+                let ovf = self.emit_align_ptr_up(raw_ovf, al);
+                let next_ovf = self.offset_ptr(ovf, need_bytes);
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: ovf_field,
+                    src1: next_ovf,
+                });
+                self.emit_memcpy_fixed(res_ptr, ovf, sz, al.min(8));
+                return res_ptr;
+            }
+
+            let (eb0_sse, eb1_sse) = self
+                .types
+                .classify_small_struct_ret(sid)
+                .map(|d| (d.sysv_eb0_sse, d.sysv_eb1_sse))
+                .unwrap_or((false, false));
+            let need_gp = u32::from(!eb0_sse) * 8 + u32::from(words == 2 && !eb1_sse) * 8;
+            let need_fp = u32::from(eb0_sse) * 16 + u32::from(words == 2 && eb1_sse) * 16;
+            let fp_field = self.offset_ptr(ap_ptr, 4);
+
+            let mut gp_off = NO_VREG;
+            let mut gp_fits = NO_VREG;
+            if need_gp > 0 {
+                gp_off = self.new_vreg(MirType::U32);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::U32,
+                    aux: 0,
+                    dst: gp_off,
+                    src0: ap_ptr,
+                    src1: 0,
+                });
+                let lim_gp = self.new_vreg(MirType::U32);
+                self.emit(MirInst::const_int(
+                    lim_gp,
+                    MirType::U32,
+                    i64::from(48u32 - need_gp),
+                ));
+                gp_fits = self.new_vreg(MirType::I32);
+                self.emit(MirInst {
+                    op: MirOp::Cmp,
+                    ty: MirType::I32,
+                    aux: MirCond::ULe as u16,
+                    dst: gp_fits,
+                    src0: gp_off,
+                    src1: lim_gp,
+                });
+            }
+
+            let mut fp_off = NO_VREG;
+            let mut fp_fits = NO_VREG;
+            if need_fp > 0 {
+                fp_off = self.new_vreg(MirType::U32);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::U32,
+                    aux: 0,
+                    dst: fp_off,
+                    src0: fp_field,
+                    src1: 0,
+                });
+                let lim_fp = self.new_vreg(MirType::U32);
+                self.emit(MirInst::const_int(
+                    lim_fp,
+                    MirType::U32,
+                    i64::from(176u32 - need_fp),
+                ));
+                fp_fits = self.new_vreg(MirType::I32);
+                self.emit(MirInst {
+                    op: MirOp::Cmp,
+                    ty: MirType::I32,
+                    aux: MirCond::ULe as u16,
+                    dst: fp_fits,
+                    src0: fp_off,
+                    src1: lim_fp,
+                });
+            }
+
+            let fits_reg = match (gp_fits != NO_VREG, fp_fits != NO_VREG) {
+                (true, true) => {
+                    let both = self.new_vreg(MirType::I32);
+                    self.emit(MirInst {
+                        op: MirOp::And,
+                        ty: MirType::I32,
+                        aux: 0,
+                        dst: both,
+                        src0: gp_fits,
+                        src1: fp_fits,
+                    });
+                    both
+                }
+                (true, false) => gp_fits,
+                (false, true) => fp_fits,
+                (false, false) => unreachable!(),
+            };
+
+            let reg_bb = self.new_block();
+            let stack_bb = self.new_block();
+            let join_bb = self.new_block();
+            self.emit(MirInst {
+                op: MirOp::BrCond,
+                ty: MirType::Void,
+                aux: stack_bb as u16,
+                dst: NO_VREG,
+                src0: fits_reg,
+                src1: reg_bb as u32,
+            });
+
+            self.cur_bb = reg_bb;
+            let rsa = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: rsa,
+                src0: rsa_field,
+                src1: 0,
+            });
+            let mut cur_gp = gp_off;
+            let mut cur_fp = fp_off;
+            for eb_idx in 0..words {
+                let is_sse = if eb_idx == 0 { eb0_sse } else { eb1_sse };
+                let (cur_off, step) = if is_sse {
+                    (cur_fp, 16i64)
+                } else {
+                    (cur_gp, 8i64)
+                };
+                let zext_off = self.emit_mir_cast(cur_off, MirType::U32, MirType::I64, true);
+                let src_eb = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::PtrAdd,
+                    ty: MirType::Ptr,
+                    aux: 0,
+                    dst: src_eb,
+                    src0: rsa,
+                    src1: zext_off,
+                });
+                let dst_eb = self.offset_ptr(res_ptr, eb_idx * 8);
+                let word_v = self.new_vreg(MirType::I64);
+                self.emit(MirInst {
+                    op: MirOp::Load,
+                    ty: MirType::I64,
+                    aux: 0,
+                    dst: word_v,
+                    src0: src_eb,
+                    src1: 0,
+                });
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::I64,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: dst_eb,
+                    src1: word_v,
+                });
+                let step_v = self.new_vreg(MirType::U32);
+                self.emit(MirInst::const_int(step_v, MirType::U32, step));
+                let next_off = self.new_vreg(MirType::U32);
+                self.emit(MirInst {
+                    op: MirOp::Add,
+                    ty: MirType::U32,
+                    aux: 0,
+                    dst: next_off,
+                    src0: cur_off,
+                    src1: step_v,
+                });
+                if is_sse {
+                    cur_fp = next_off;
+                } else {
+                    cur_gp = next_off;
+                }
+            }
+            if need_gp > 0 {
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::U32,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: ap_ptr,
+                    src1: cur_gp,
+                });
+            }
+            if need_fp > 0 {
+                self.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::U32,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: fp_field,
+                    src1: cur_fp,
+                });
+            }
+            self.emit(MirInst {
+                op: MirOp::Br,
+                ty: MirType::Void,
+                aux: 0,
+                dst: NO_VREG,
+                src0: join_bb as u32,
+                src1: 0,
+            });
+
+            self.cur_bb = stack_bb;
+            let raw_ovf = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::Load,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: raw_ovf,
+                src0: ovf_field,
+                src1: 0,
+            });
+            let ovf = self.emit_align_ptr_up(raw_ovf, al);
+            let next_ovf = self.offset_ptr(ovf, need_bytes);
+            self.emit(MirInst {
+                op: MirOp::Store,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: NO_VREG,
+                src0: ovf_field,
+                src1: next_ovf,
+            });
+            self.emit_memcpy_fixed(res_ptr, ovf, sz, al.min(8));
+            self.emit(MirInst {
+                op: MirOp::Br,
+                ty: MirType::Void,
+                aux: 0,
+                dst: NO_VREG,
+                src0: join_bb as u32,
+                src1: 0,
+            });
+
+            self.cur_bb = join_bb;
+            return res_ptr;
+        }
+
+        let is_fp = mty.is_fp_or_simd();
+        let (offs_disp, limit_val, reg_step, stack_align, stack_step) = if is_fp {
+            let al = self.types.align_of(val_hir_ty).max(8);
+            let st = align_up(self.types.size_of(val_hir_ty).max(8), 8);
+            (4u32, 176i64, 16i64, al, st)
+        } else {
+            (0u32, 48i64, 8i64, 8u32, 8u32)
+        };
+
+        let offs_ptr = self.offset_ptr(ap_ptr, offs_disp);
+        let cur_offs = self.new_vreg(MirType::U32);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: MirType::U32,
+            aux: 0,
+            dst: cur_offs,
+            src0: offs_ptr,
+            src1: 0,
+        });
+        let lim_v = self.new_vreg(MirType::U32);
+        self.emit(MirInst::const_int(lim_v, MirType::U32, limit_val));
+        let in_reg = self.new_vreg(MirType::I32);
+        self.emit(MirInst {
+            op: MirOp::Cmp,
+            ty: MirType::I32,
+            aux: MirCond::ULt as u16,
+            dst: in_reg,
+            src0: cur_offs,
+            src1: lim_v,
+        });
+
+        let reg_bb = self.new_block();
+        let stack_bb = self.new_block();
+        let join_bb = self.new_block();
+        let res = self.new_vreg(mty);
+        self.emit(MirInst {
+            op: MirOp::BrCond,
+            ty: MirType::Void,
+            aux: stack_bb as u16,
+            dst: NO_VREG,
+            src0: in_reg,
+            src1: reg_bb as u32,
+        });
+
+        self.cur_bb = reg_bb;
+        let step_v = self.new_vreg(MirType::U32);
+        self.emit(MirInst::const_int(step_v, MirType::U32, reg_step));
+        let next_offs = self.new_vreg(MirType::U32);
+        self.emit(MirInst {
+            op: MirOp::Add,
+            ty: MirType::U32,
+            aux: 0,
+            dst: next_offs,
+            src0: cur_offs,
+            src1: step_v,
+        });
+        self.emit(MirInst {
+            op: MirOp::Store,
+            ty: MirType::U32,
+            aux: 0,
+            dst: NO_VREG,
+            src0: offs_ptr,
+            src1: next_offs,
+        });
+        let rsa = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: rsa,
+            src0: rsa_field,
+            src1: 0,
+        });
+        let zext_off = self.emit_mir_cast(cur_offs, MirType::U32, MirType::I64, true);
+        let slot_ptr = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::PtrAdd,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: slot_ptr,
+            src0: rsa,
+            src1: zext_off,
+        });
+        let reg_val = self.new_vreg(mty);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: mty,
+            aux: 0,
+            dst: reg_val,
+            src0: slot_ptr,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Copy,
+            ty: mty,
+            aux: 0,
+            dst: res,
+            src0: reg_val,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Br,
+            ty: MirType::Void,
+            aux: 0,
+            dst: NO_VREG,
+            src0: join_bb as u32,
+            src1: 0,
+        });
+
+        self.cur_bb = stack_bb;
+        let raw_ovf = self.new_vreg(MirType::Ptr);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: raw_ovf,
+            src0: ovf_field,
+            src1: 0,
+        });
+        let ovf = self.emit_align_ptr_up(raw_ovf, stack_align);
+        let next_ovf = self.offset_ptr(ovf, stack_step);
+        self.emit(MirInst {
+            op: MirOp::Store,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: NO_VREG,
+            src0: ovf_field,
+            src1: next_ovf,
+        });
+        let stk_val = self.new_vreg(mty);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty: mty,
+            aux: 0,
+            dst: stk_val,
+            src0: ovf,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Copy,
+            ty: mty,
+            aux: 0,
+            dst: res,
+            src0: stk_val,
+            src1: 0,
+        });
+        self.emit(MirInst {
+            op: MirOp::Br,
+            ty: MirType::Void,
+            aux: 0,
+            dst: NO_VREG,
+            src0: join_bb as u32,
+            src1: 0,
+        });
+
+        self.cur_bb = join_bb;
+        res
+    }
 }
 
 fn lower_hir_func(
@@ -3507,10 +4946,10 @@ fn lower_hir_func(
     let mut param_struct_layouts = Vec::with_capacity(hf.params.len());
     for (p_idx, &psym) in hf.params.iter().enumerate() {
         let hir_pty = hf.symbols[psym.0 as usize].ty;
-        let pty = MirType::from_hir(hir_pty, types);
-        param_tys.push(pty);
         if let HirType::Struct(sid) = *types.get(hir_pty) {
             let layout = &types.structs[sid.0 as usize].layout;
+            let pty = MirType::encode_struct_param_abi(types.classify_small_struct_ret(sid));
+            param_tys.push(pty);
             param_struct_layouts.push(Some((layout.total_size, layout.align)));
             let addr = builder.sym_addr(psym);
             builder.emit(MirInst {
@@ -3522,6 +4961,8 @@ fn lower_hir_func(
                 src1: layout.total_size,
             });
         } else {
+            let pty = MirType::from_hir(hir_pty, types);
+            param_tys.push(pty);
             param_struct_layouts.push(None);
             match builder.sym_storage[psym.0 as usize] {
                 MirSymLoc::Vreg(vreg) => {

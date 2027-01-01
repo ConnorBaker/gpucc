@@ -27,6 +27,7 @@ pub enum UnaryExprOp {
     PreInc,
     PreDec,
     SizeofExpr,
+    AlignofExpr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +78,17 @@ pub enum ParsedTypeSpec {
     },
 }
 
+/// One `type-name : expr` (or `default : expr`) association of a C11 `_Generic` selection.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GenericAssoc {
+    /// `None` for the `default` association.
+    pub ty: Option<ParsedTypeSpec>,
+    /// Token range of the association's type name (the `default` keyword for the default arm).
+    pub ty_range: (usize, usize),
+    /// Token range of the association's result expression.
+    pub expr_range: (usize, usize),
+}
+
 /// Parsed integer literal preserving C width & signedness suffixes (`u`/`U`, `l`/`LL`)
 /// as well as hex (`0x`), binary (`0b`), and octal (`0755`) bases.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,11 +101,72 @@ pub struct IntLitVal {
     pub is_char: bool,
 }
 
+/// A `long double` literal in both target formats.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LongDoubleLitVal {
+    /// AArch64: IEEE 754 binary128 bit pattern.
+    pub binary128: u128,
+    /// x86-64: the x87 80-bit extended value (64-bit significand).
+    pub x87: X87Const,
+}
+
+/// Non-negative x87 extended-precision constant `mant * 2^exp2` (`mant` at most 64 bits wide),
+/// or `+inf` when `is_inf`. Only used to fold a literal into another arithmetic type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct X87Const {
+    pub mant: u64,
+    pub exp2: i32,
+    pub is_inf: bool,
+}
+
+impl X87Const {
+    /// Round-to-nearest-even conversion to `double` (`(double)lit`).
+    pub fn to_f64(self) -> f64 {
+        if self.is_inf {
+            return f64::INFINITY;
+        }
+        let q = BigNat(vec![self.mant as u32, (self.mant >> 32) as u32]);
+        f64::from_bits(ieee_bits_round(&q, i64::from(self.exp2), false, 52, 11) as u64)
+    }
+
+    /// Round-to-nearest-even conversion to `float` (`(float)lit`, a single rounding).
+    pub fn to_f32(self) -> f32 {
+        if self.is_inf {
+            return f32::INFINITY;
+        }
+        let q = BigNat(vec![self.mant as u32, (self.mant >> 32) as u32]);
+        f32::from_bits(ieee_bits_round(&q, i64::from(self.exp2), false, 23, 8) as u32)
+    }
+
+    /// Truncation toward zero (`(unsigned long)lit`); `None` when the value does not fit 64 bits.
+    pub fn to_u64_trunc(self) -> Option<u64> {
+        if self.is_inf {
+            return None;
+        }
+        if self.mant == 0 {
+            return Some(0);
+        }
+        if self.exp2 >= 0 {
+            if self.exp2 as u32 > self.mant.leading_zeros() {
+                return None;
+            }
+            Some(self.mant << self.exp2)
+        } else if self.exp2 <= -64 {
+            Some(0)
+        } else {
+            Some(self.mant >> (-self.exp2))
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprNodeKind {
     IntLit(IntLitVal),
     FloatLit(f32),
     DoubleLit(f64),
+    /// `long double` constant (`l` / `L` suffix), correctly rounded (to nearest-even) from the
+    /// literal's decimal or hexadecimal spelling for both `long double` formats.
+    LongDoubleLit(LongDoubleLitVal),
     StringLit(String),
     Ident(String),
     TemplateIdent {
@@ -107,6 +180,23 @@ pub enum ExprNodeKind {
         lbrace_tok: usize,
     },
     SizeofType(ParsedTypeSpec),
+    AlignofType(ParsedTypeSpec),
+    VaArg {
+        ap_range: (usize, usize),
+        ty: ParsedTypeSpec,
+    },
+    Offsetof {
+        ty: ParsedTypeSpec,
+        designator_range: (usize, usize),
+    },
+    StmtExpr {
+        lbrace_tok: usize,
+    },
+    /// C11 §6.5.1.1 generic selection `_Generic(ctrl, type-name: expr, ..., default: expr)`.
+    Generic {
+        ctrl_range: (usize, usize),
+        assocs: Vec<GenericAssoc>,
+    },
     Binary(BinExprOp),
     /// Ternary `?`: `left` = condition, `right` = `TernaryColon` node.
     TernaryCond,
@@ -268,6 +358,19 @@ pub fn try_parse_type_slice(
         }
         TokKind::KwStruct => {
             i += 1;
+            while i < end {
+                if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+                    i += 1;
+                } else if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end)
+                {
+                    if let Some(vb) = opt_vb {
+                        vec_attr_bytes = Some(vb);
+                    }
+                    i = after_attr;
+                } else {
+                    break;
+                }
+            }
             if i >= end || tokens.kinds[i] != TokKind::Ident {
                 return None;
             }
@@ -277,6 +380,19 @@ pub fn try_parse_type_slice(
         }
         TokKind::KwUnion => {
             i += 1;
+            while i < end {
+                if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+                    i += 1;
+                } else if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end)
+                {
+                    if let Some(vb) = opt_vb {
+                        vec_attr_bytes = Some(vb);
+                    }
+                    i = after_attr;
+                } else {
+                    break;
+                }
+            }
             if i >= end || tokens.kinds[i] != TokKind::Ident {
                 return None;
             }
@@ -286,6 +402,19 @@ pub fn try_parse_type_slice(
         }
         TokKind::KwEnum => {
             i += 1;
+            while i < end {
+                if matches!(tokens.kinds[i], TokKind::KwConst | TokKind::KwVolatile) {
+                    i += 1;
+                } else if let Some((after_attr, opt_vb)) = skip_inline_gnu_attr(src, tokens, i, end)
+                {
+                    if let Some(vb) = opt_vb {
+                        vec_attr_bytes = Some(vb);
+                    }
+                    i = after_attr;
+                } else {
+                    break;
+                }
+            }
             if i >= end || tokens.kinds[i] != TokKind::Ident {
                 return None;
             }
@@ -314,9 +443,10 @@ pub fn try_parse_type_slice(
         Some(builtin) if !known_type_names.iter().any(|t| *t == base_name) => builtin,
         _ => ParsedTypeSpec::Named(base_name),
     };
+    let mut array_dims: Vec<u32> = Vec::new();
     while i < end {
         match tokens.kinds[i] {
-            TokKind::Star => {
+            TokKind::Star if array_dims.is_empty() => {
                 spec = ParsedTypeSpec::Ptr(Box::new(spec));
                 i += 1;
             }
@@ -331,20 +461,32 @@ pub fn try_parse_type_slice(
                 i = after_attr;
             }
             TokKind::LBracket => {
-                // Fixed-size array suffix e.g. `sizeof(int[8])`
-                if i + 2 < end
-                    && tokens.kinds[i + 1] == TokKind::IntLit
-                    && tokens.kinds[i + 2] == TokKind::RBracket
-                {
-                    let lit = parse_int_literal(tokens.text(src, i + 1)).ok()?;
-                    spec = ParsedTypeSpec::Array(Box::new(spec), lit.bits as u32);
-                    i += 3;
-                } else {
-                    return None;
+                // Fixed-size array suffix e.g. `sizeof(int[8])` or `sizeof(int[2][4])` or `sizeof(char[2 * 4])`
+                let mut d = 0i32;
+                let mut rbr = None;
+                for k in i..end {
+                    match tokens.kinds[k] {
+                        TokKind::LBracket => d += 1,
+                        TokKind::RBracket => {
+                            d -= 1;
+                            if d == 0 {
+                                rbr = Some(k);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
                 }
+                let rbr = rbr?;
+                let dim = eval_type_slice_array_bound(src, tokens, i + 1, rbr)?;
+                array_dims.push(dim);
+                i = rbr + 1;
             }
             _ => return None,
         }
+    }
+    for &dim in array_dims.iter().rev() {
+        spec = ParsedTypeSpec::Array(Box::new(spec), dim);
     }
     if let Some(vb) = vec_attr_bytes {
         spec = ParsedTypeSpec::VectorBytes(Box::new(spec), vb);
@@ -434,7 +576,7 @@ fn parse_c99_numeric_specifiers(
         if has_char || has_short || has_int || has_signed || has_unsigned || long_cnt > 1 {
             return None;
         }
-        "double"
+        if long_cnt == 1 { "long double" } else { "double" }
     } else if has_char {
         if has_short || long_cnt > 0 || has_int {
             return None;
@@ -579,6 +721,147 @@ fn builtin_cuda_runtime_typedef(ident: &str) -> Option<ParsedTypeSpec> {
     }
 }
 
+/// Evaluate a simple arithmetic constant expression `tokens[start..end]` inside a type-slice
+/// array bound (`sizeof(char[2 * 4])`, `sizeof(int[(1 << 3)])`) without requiring a `DyckTree`.
+fn eval_type_slice_array_bound(
+    src: &str,
+    tokens: &TokTable,
+    start: usize,
+    end: usize,
+) -> Option<u32> {
+    fn parse_add(src: &str, t: &TokTable, pos: &mut usize, end: usize) -> Option<i64> {
+        let mut v = parse_mul(src, t, pos, end)?;
+        while *pos < end {
+            match t.kinds[*pos] {
+                TokKind::Plus => {
+                    *pos += 1;
+                    v = v.checked_add(parse_mul(src, t, pos, end)?)?;
+                }
+                TokKind::Minus => {
+                    *pos += 1;
+                    v = v.checked_sub(parse_mul(src, t, pos, end)?)?;
+                }
+                TokKind::Shl => {
+                    *pos += 1;
+                    v = v.checked_shl(parse_mul(src, t, pos, end)? as u32)?;
+                }
+                TokKind::Shr => {
+                    *pos += 1;
+                    v = v.checked_shr(parse_mul(src, t, pos, end)? as u32)?;
+                }
+                _ => break,
+            }
+        }
+        Some(v)
+    }
+    fn parse_mul(src: &str, t: &TokTable, pos: &mut usize, end: usize) -> Option<i64> {
+        let mut v = parse_atom(src, t, pos, end)?;
+        while *pos < end {
+            match t.kinds[*pos] {
+                TokKind::Star => {
+                    *pos += 1;
+                    v = v.checked_mul(parse_atom(src, t, pos, end)?)?;
+                }
+                TokKind::Slash => {
+                    *pos += 1;
+                    let r = parse_atom(src, t, pos, end)?;
+                    if r == 0 {
+                        return None;
+                    }
+                    v = v.checked_div(r)?;
+                }
+                _ => break,
+            }
+        }
+        Some(v)
+    }
+    fn parse_atom(src: &str, t: &TokTable, pos: &mut usize, end: usize) -> Option<i64> {
+        if *pos >= end {
+            return None;
+        }
+        match t.kinds[*pos] {
+            TokKind::Plus => {
+                *pos += 1;
+                parse_atom(src, t, pos, end)
+            }
+            TokKind::Minus => {
+                *pos += 1;
+                parse_atom(src, t, pos, end)?.checked_neg()
+            }
+            TokKind::LParen => {
+                *pos += 1;
+                let v = parse_add(src, t, pos, end)?;
+                if *pos >= end || t.kinds[*pos] != TokKind::RParen {
+                    return None;
+                }
+                *pos += 1;
+                Some(v)
+            }
+            TokKind::IntLit => {
+                let lit = parse_int_literal(t.text(src, *pos)).ok()?;
+                *pos += 1;
+                Some(lit.bits as i64)
+            }
+            _ => None,
+        }
+    }
+
+    if start >= end {
+        return None;
+    }
+    let mut pos = start;
+    let val = parse_add(src, tokens, &mut pos, end)?;
+    if pos == end && val > 0 && val <= u32::MAX as i64 {
+        Some(val as u32)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `tokens[idx]` can syntactically begin a C99 §6.5.4 `cast-expression`
+/// (or `{` for a C99 compound literal `(Type){ ... }`).
+#[inline]
+fn can_start_cast_operand(tk: TokKind) -> bool {
+    matches!(
+        tk,
+        TokKind::Ident
+            | TokKind::IntLit
+            | TokKind::FloatLit
+            | TokKind::StringLit
+            | TokKind::CharLit
+            | TokKind::LParen
+            | TokKind::LBrace
+            | TokKind::KwSizeof
+            | TokKind::Plus
+            | TokKind::Minus
+            | TokKind::Star
+            | TokKind::Amp
+            | TokKind::Tilde
+            | TokKind::Bang
+            | TokKind::PlusPlus
+            | TokKind::MinusMinus
+    )
+}
+
+#[inline]
+fn is_alignof_ident(s: &str) -> bool {
+    matches!(s, "_Alignof" | "__alignof__" | "__alignof" | "alignof")
+}
+
+/// Split `( arg0 , arg1 )` at `lparen..rparen` on its single top-level comma.
+fn split_two_top_args(tokens: &TokTable, dyck: &DyckTree, lparen: usize, rparen: usize) -> Option<usize> {
+    let inner_d = dyck.depth[lparen] + 1;
+    let mut found = None;
+    for k in (lparen + 1)..rparen {
+        if dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(k);
+        }
+    }
+    found
+}
 
 /// Parse an expression token span `tok_start..tok_end` into a flat `ExprCartesianTree`
 /// using depth-weighted precedence and parallel ANSV (zero operator stack).
@@ -597,125 +880,45 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
     }
 
     let span_len = tok_end - tok_start;
-    // O(1)-depth parallel local token-pair classification:
-    // Token `t` is in a binary/postfix (`after_value`) position iff `t > tok_start` and
-    // `tokens[t - 1]` terminates a value operand (identifier, literal, `]`, `++`/`--`,
-    // non-cast `)`, or template-arg `>` right before `(`).
-    let after_value_flags: Vec<bool> = backend.parallel_map(span_len, |offset| {
-        if offset == 0 {
-            return false;
-        }
-        let t = tok_start + offset;
-        let prev = t - 1;
-        match tokens.kinds[prev] {
-            TokKind::PlusPlus | TokKind::MinusMinus => {
-                // `++` / `--` terminate a value operand ONLY when postfix (`++` after `x`), NOT prefix (`++x`)!
-                // Note: if `prev` is `++`/`--`, check whether the token before `prev` was a value or if `prev` is followed by an operator/close!
-                // Actually: in valid C, prefix `++` is ALWAYS followed by an lvalue operand (`x`, `*p`, `(`), NEVER a binary operator,
-                // while postfix `++` is ALWAYS followed by a binary/postfix operator or end/delimiter!
-                // Wait: what about `++*p`?! In `++*p`, `prev` is `++` and `t` is `*`! `*` MUST be prefix `Deref` (`!after_value`), NOT binary `Mul`!!
-                // Look how easy `O(1)` disambiguation of `prev == ++/--` is: `prev` was postfix iff `prev > tok_start` and `tokens.kinds[prev - 1]` was `Ident | RBracket | RParen`!
-                if prev > tok_start {
-                    matches!(
-                        tokens.kinds[prev - 1],
-                        TokKind::Ident | TokKind::RBracket | TokKind::RParen
-                    )
-                } else {
-                    false
-                }
-            }
-            TokKind::Ident
-            | TokKind::IntLit
-            | TokKind::FloatLit
-            | TokKind::StringLit
-            | TokKind::CharLit
-            | TokKind::RBracket
-            | TokKind::RBrace => true,
-            TokKind::RParen => {
-                let open = dyck.match_idx[prev] as usize;
-                if open >= tok_start && open < prev {
-                    if open > tok_start && tokens.kinds[open - 1] == TokKind::KwSizeof {
-                        true
-                    } else {
-                        // `(Type)` is a prefix C-style cast, NOT a value operand!
-                        try_parse_type_slice(src, tokens, open + 1, prev, known_types).is_none()
-                    }
-                } else {
-                    true
-                }
-            }
-            TokKind::Gt => {
-                if tokens.kinds[t] != TokKind::LParen || known_templates.is_empty() {
-                    false
-                } else {
-                    let d = dyck.depth[prev];
-                    let mut scan = prev;
-                    let mut found_lt = None;
-                    while scan > tok_start {
-                        scan -= 1;
-                        if dyck.depth[scan] < d {
-                            break;
-                        }
-                        if dyck.depth[scan] == d {
-                            if tokens.kinds[scan] == TokKind::Lt {
-                                found_lt = Some(scan);
-                                break;
-                            }
-                            if tokens.kinds[scan] == TokKind::Gt {
-                                break;
-                            }
-                        }
-                    }
-                    if let Some(lt_idx) = found_lt
-                        && lt_idx > tok_start
-                        && tokens.kinds[lt_idx - 1] == TokKind::Ident
-                        && known_templates
-                            .iter()
-                            .any(|k| k == tokens.text(src, lt_idx - 1))
-                    {
-                        try_parse_template_args(src, tokens, dyck, lt_idx, tok_end, known_types)
-                            .is_some_and(|(_, after_gt)| after_gt == t)
-                    } else {
-                        false
-                    }
-                }
-            }
-            _ => false,
-        }
-    });
-
     let base_depth = dyck.depth[tok_start];
     let mut kinds: Vec<ExprNodeKind> = Vec::with_capacity(span_len);
     let mut keys: Vec<AnsvKey> = Vec::with_capacity(span_len);
     let mut ternary_depths: Vec<u32> = Vec::new();
+    let mut after_value = false;
 
     let mut t = tok_start;
 
     while t < tok_end {
-        let after_value = after_value_flags[t - tok_start];
         let rel_depth = dyck.depth[t].saturating_sub(base_depth);
         let eff_depth = rel_depth + (ternary_depths.len() as u32);
         let tk = tokens.kinds[t];
         let idx = kinds.len() as u32;
 
-        // 0. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
+        // Skip GNU `__extension__` prefix markers inside expressions.
+        if tk == TokKind::Ident && !after_value && tokens.text(src, t) == "__extension__" {
+            t += 1;
+            continue;
+        }
+
+        // 0a. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
+        // Note: `sizeof (Type){ ... }` is `sizeof` applied to a C99 compound literal expression!
         if tk == TokKind::KwSizeof && !after_value {
             if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
                 let close = dyck.match_idx[t + 1] as usize;
-                if close < tok_end {
-                    if let Some(ty) =
-                        try_parse_type_slice(src, tokens, t + 2, close, known_types)
-                    {
-                        kinds.push(ExprNodeKind::SizeofType(ty));
-                        keys.push(AnsvKey {
-                            depth: eff_depth,
-                            prec: 15,
-                            tie: idx,
-                            index: idx,
-                        });
-                        t = close + 1;
-                        continue;
-                    }
+                if close < tok_end
+                    && (close + 1 >= tok_end || tokens.kinds[close + 1] != TokKind::LBrace)
+                    && let Some(ty) = try_parse_type_slice(src, tokens, t + 2, close, known_types)
+                {
+                    kinds.push(ExprNodeKind::SizeofType(ty));
+                    keys.push(AnsvKey {
+                        depth: eff_depth,
+                        prec: 15,
+                        tie: idx,
+                        index: idx,
+                    });
+                    after_value = true;
+                    t = close + 1;
+                    continue;
                 }
             }
             kinds.push(ExprNodeKind::Unary(UnaryExprOp::SizeofExpr));
@@ -725,67 +928,257 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                 tie: idx,
                 index: idx,
             });
+            after_value = false;
             t += 1;
             continue;
         }
 
-        // 1. Check for C99 compound literal `(Type){ ... }` or C-style cast `(Type)expr` when not following a value.
-        if tk == TokKind::LParen && !after_value {
-            let close = dyck.match_idx[t] as usize;
-            if close < tok_end && close + 1 < tok_end {
-                if let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types) {
-                    if tokens.kinds[close + 1] == TokKind::LBrace {
-                        let lbrace = close + 1;
-                        let rbrace = dyck.match_idx[lbrace] as usize;
-                        if rbrace < tok_end {
-                            kinds.push(ExprNodeKind::CompoundLit {
-                                ty,
-                                lbrace_tok: lbrace,
-                            });
-                            keys.push(AnsvKey {
-                                depth: eff_depth,
-                                prec: 15,
-                                tie: idx,
-                                index: idx,
-                            });
-                            t = rbrace + 1;
-                            continue;
-                        }
-                    }
-                    kinds.push(ExprNodeKind::Cast(ty));
-                    // Prefix unary: prec 13, right-associative (`tie = idx`).
-                    keys.push(AnsvKey {
-                        depth: eff_depth,
-                        prec: 13,
-                        tie: idx,
-                        index: idx,
-                    });
-                    t = close + 1;
-                    continue;
-                }
-            }
-        }
-
-        // 2. Check for explicit template function call `name<T1, T2>(...)`.
-        if tk == TokKind::Ident && t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::Lt {
-            let ident_name = tokens.text(src, t);
-            if known_templates.iter().any(|k| k == ident_name) {
-                if let Some((type_args, after_gt)) =
-                    try_parse_template_args(src, tokens, dyck, t + 1, tok_end, known_types)
+        // 0b. `_Alignof(Type)` / `__alignof__(Type)` / `__alignof__(expr)`
+        if tk == TokKind::Ident && !after_value && is_alignof_ident(tokens.text(src, t)) {
+            if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
+                let close = dyck.match_idx[t + 1] as usize;
+                if close < tok_end
+                    && (close + 1 >= tok_end || tokens.kinds[close + 1] != TokKind::LBrace)
+                    && let Some(ty) = try_parse_type_slice(src, tokens, t + 2, close, known_types)
                 {
-                    kinds.push(ExprNodeKind::TemplateIdent {
-                        name: ident_name.to_string(),
-                        type_args,
-                    });
+                    kinds.push(ExprNodeKind::AlignofType(ty));
                     keys.push(AnsvKey {
                         depth: eff_depth,
                         prec: 15,
                         tie: idx,
                         index: idx,
                     });
-                    t = after_gt;
+                    after_value = true;
+                    t = close + 1;
                     continue;
                 }
+            }
+            kinds.push(ExprNodeKind::Unary(UnaryExprOp::AlignofExpr));
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 13,
+                tie: idx,
+                index: idx,
+            });
+            after_value = false;
+            t += 1;
+            continue;
+        }
+
+        // 0c. `__builtin_va_arg(ap_expr, Type)`
+        if tk == TokKind::Ident
+            && !after_value
+            && tokens.text(src, t) == "__builtin_va_arg"
+            && t + 1 < tok_end
+            && tokens.kinds[t + 1] == TokKind::LParen
+        {
+            let lp = t + 1;
+            let rp = dyck.match_idx[lp] as usize;
+            if rp >= tok_end {
+                return Err("unclosed `__builtin_va_arg(...)`".to_string());
+            }
+            let comma = split_two_top_args(tokens, dyck, lp, rp)
+                .ok_or_else(|| "`__builtin_va_arg` expects `(ap, type)`".to_string())?;
+            if lp + 1 >= comma || comma + 1 >= rp {
+                return Err("empty argument in `__builtin_va_arg(ap, type)`".to_string());
+            }
+            let ty = try_parse_type_slice(src, tokens, comma + 1, rp, known_types)
+                .ok_or_else(|| "invalid type name in `__builtin_va_arg(ap, type)`".to_string())?;
+            kinds.push(ExprNodeKind::VaArg {
+                ap_range: (lp + 1, comma),
+                ty,
+            });
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 15,
+                tie: idx,
+                index: idx,
+            });
+            after_value = true;
+            t = rp + 1;
+            continue;
+        }
+
+        // 0d. `__builtin_offsetof(Type, member_designator)`
+        if tk == TokKind::Ident
+            && !after_value
+            && tokens.text(src, t) == "__builtin_offsetof"
+            && t + 1 < tok_end
+            && tokens.kinds[t + 1] == TokKind::LParen
+        {
+            let lp = t + 1;
+            let rp = dyck.match_idx[lp] as usize;
+            if rp >= tok_end {
+                return Err("unclosed `__builtin_offsetof(...)`".to_string());
+            }
+            let comma = split_two_top_args(tokens, dyck, lp, rp)
+                .ok_or_else(|| "`__builtin_offsetof` expects `(type, member)`".to_string())?;
+            if lp + 1 >= comma || comma + 1 >= rp {
+                return Err("empty argument in `__builtin_offsetof(type, member)`".to_string());
+            }
+            let ty = try_parse_type_slice(src, tokens, lp + 1, comma, known_types)
+                .ok_or_else(|| "invalid type name in `__builtin_offsetof(type, member)`".to_string())?;
+            kinds.push(ExprNodeKind::Offsetof {
+                ty,
+                designator_range: (comma + 1, rp),
+            });
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 15,
+                tie: idx,
+                index: idx,
+            });
+            after_value = true;
+            t = rp + 1;
+            continue;
+        }
+
+        // 0e. C11 `_Generic(ctrl, type-name: expr, ..., default: expr)`
+        if tk == TokKind::Ident
+            && !after_value
+            && tokens.text(src, t) == "_Generic"
+            && t + 1 < tok_end
+            && tokens.kinds[t + 1] == TokKind::LParen
+        {
+            let lp = t + 1;
+            let rp = dyck.match_idx[lp] as usize;
+            if rp >= tok_end {
+                return Err("unclosed `_Generic(...)`".to_string());
+            }
+            let inner_d = dyck.depth[lp] + 1;
+            let mut pieces: Vec<(usize, usize)> = Vec::new();
+            let mut piece_start = lp + 1;
+            for k in (lp + 1)..rp {
+                if dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma {
+                    pieces.push((piece_start, k));
+                    piece_start = k + 1;
+                }
+            }
+            pieces.push((piece_start, rp));
+            if pieces.len() < 2 || pieces.iter().any(|&(s, e)| s >= e) {
+                return Err(
+                    "`_Generic` expects `(controlling-expression, type-name: expression, ...)`"
+                        .to_string(),
+                );
+            }
+            let mut assocs: Vec<GenericAssoc> = Vec::with_capacity(pieces.len() - 1);
+            for &(ps, pe) in &pieces[1..] {
+                let colon = (ps..pe)
+                    .find(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Colon)
+                    .ok_or_else(|| "`_Generic` association is missing `:`".to_string())?;
+                if colon == ps || colon + 1 >= pe {
+                    return Err("empty type name or expression in `_Generic` association".to_string());
+                }
+                let ty = if colon == ps + 1 && tokens.kinds[ps] == TokKind::KwDefault {
+                    if assocs.iter().any(|a| a.ty.is_none()) {
+                        return Err("duplicate `default` association in `_Generic`".to_string());
+                    }
+                    None
+                } else {
+                    Some(
+                        try_parse_type_slice(src, tokens, ps, colon, known_types).ok_or_else(|| {
+                            "invalid type name in `_Generic` association".to_string()
+                        })?,
+                    )
+                };
+                assocs.push(GenericAssoc {
+                    ty,
+                    ty_range: (ps, colon),
+                    expr_range: (colon + 1, pe),
+                });
+            }
+            kinds.push(ExprNodeKind::Generic {
+                ctrl_range: pieces[0],
+                assocs,
+            });
+            keys.push(AnsvKey {
+                depth: eff_depth,
+                prec: 15,
+                tie: idx,
+                index: idx,
+            });
+            after_value = true;
+            t = rp + 1;
+            continue;
+        }
+
+        // 1. GNU statement expression `({ ... })`, C99 compound literal `(Type){ ... }`, or C-style cast `(Type)expr`.
+        if tk == TokKind::LParen && !after_value {
+            let close = dyck.match_idx[t] as usize;
+            if close < tok_end
+                && t + 1 < close
+                && tokens.kinds[t + 1] == TokKind::LBrace
+                && (dyck.match_idx[t + 1] as usize) + 1 == close
+            {
+                kinds.push(ExprNodeKind::StmtExpr { lbrace_tok: t + 1 });
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 15,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = true;
+                t = close + 1;
+                continue;
+            }
+            if close < tok_end
+                && close + 1 < tok_end
+                && can_start_cast_operand(tokens.kinds[close + 1])
+                && let Some(ty) = try_parse_type_slice(src, tokens, t + 1, close, known_types)
+            {
+                if tokens.kinds[close + 1] == TokKind::LBrace {
+                    let lbrace = close + 1;
+                    let rbrace = dyck.match_idx[lbrace] as usize;
+                    if rbrace < tok_end {
+                        kinds.push(ExprNodeKind::CompoundLit {
+                            ty,
+                            lbrace_tok: lbrace,
+                        });
+                        keys.push(AnsvKey {
+                            depth: eff_depth,
+                            prec: 15,
+                            tie: idx,
+                            index: idx,
+                        });
+                        after_value = true;
+                        t = rbrace + 1;
+                        continue;
+                    }
+                }
+                kinds.push(ExprNodeKind::Cast(ty));
+                // Prefix unary: prec 13, right-associative (`tie = idx`).
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 13,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = false;
+                t = close + 1;
+                continue;
+            }
+        }
+
+        // 2. Check for explicit template function call `name<T1, T2>(...)`.
+        if tk == TokKind::Ident && !after_value && t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::Lt {
+            let ident_name = tokens.text(src, t);
+            if known_templates.iter().any(|k| k == ident_name)
+                && let Some((type_args, after_gt)) =
+                    try_parse_template_args(src, tokens, dyck, t + 1, tok_end, known_types)
+            {
+                kinds.push(ExprNodeKind::TemplateIdent {
+                    name: ident_name.to_string(),
+                    type_args,
+                });
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 15,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = true;
+                t = after_gt;
+                continue;
             }
         }
 
@@ -801,10 +1194,12 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                         index: idx,
                     });
                 }
-                // Grouping `(` emits no AST node; Pass 2 Dyck depth already weighted its interior!
+                // Grouping or call `(` opens a fresh sub-expression context.
+                after_value = false;
                 t += 1;
             }
             TokKind::RParen | TokKind::RBracket => {
+                after_value = true;
                 t += 1;
             }
             TokKind::LBracket => {
@@ -816,6 +1211,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: u32::MAX - idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             TokKind::Comma => {
@@ -826,6 +1222,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: u32::MAX - idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             TokKind::Question if after_value => {
@@ -837,6 +1234,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     index: idx,
                 });
                 ternary_depths.push(rel_depth);
+                after_value = false;
                 t += 1;
             }
             TokKind::Colon => {
@@ -852,6 +1250,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             TokKind::IntLit => {
@@ -863,6 +1262,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::CharLit => {
@@ -879,13 +1279,30 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::FloatLit => {
                 let raw_tok = tokens.text(src, t);
                 let is_hex = raw_tok.starts_with("0x") || raw_tok.starts_with("0X");
                 let is_f32 = raw_tok.ends_with('f') || raw_tok.ends_with('F');
+                let is_long_double = raw_tok.ends_with('l') || raw_tok.ends_with('L');
                 let raw = raw_tok.trim_end_matches(['f', 'F', 'l', 'L']);
+                if is_long_double {
+                    kinds.push(ExprNodeKind::LongDoubleLit(LongDoubleLitVal {
+                        binary128: f128_bits_from_literal(raw)?,
+                        x87: x87_const_from_literal(raw)?,
+                    }));
+                    keys.push(AnsvKey {
+                        depth: eff_depth,
+                        prec: 15,
+                        tie: idx,
+                        index: idx,
+                    });
+                    after_value = true;
+                    t += 1;
+                    continue;
+                }
                 let val: f64 = if is_hex {
                     parse_hex_float(raw)?
                 } else {
@@ -893,8 +1310,6 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                         .map_err(|e| format!("invalid floating literal `{raw}`: {e}"))?
                 };
                 if is_f32 {
-                    // Decimal `f` constants are rounded directly to `float` (no double rounding);
-                    // hex floats are exact in `double` first, which rounds identically.
                     let fv: f32 = if is_hex {
                         val as f32
                     } else {
@@ -911,10 +1326,16 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::StringLit => {
-                let s = decode_string_literal(tokens.text(src, t));
+                let mut s = decode_string_literal(tokens.text(src, t));
+                t += 1;
+                while t < tok_end && tokens.kinds[t] == TokKind::StringLit {
+                    s.push_str(&decode_string_literal(tokens.text(src, t)));
+                    t += 1;
+                }
                 kinds.push(ExprNodeKind::StringLit(s));
                 keys.push(AnsvKey {
                     depth: eff_depth,
@@ -922,7 +1343,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
-                t += 1;
+                after_value = true;
             }
             TokKind::Ident => {
                 kinds.push(ExprNodeKind::Ident(tokens.text(src, t).to_string()));
@@ -932,6 +1353,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             TokKind::PlusPlus | TokKind::MinusMinus if after_value => {
@@ -944,6 +1366,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: u32::MAX - idx,
                     index: idx,
                 });
+                after_value = true;
                 t += 1;
             }
             _ if !after_value => {
@@ -977,6 +1400,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie: idx,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
             _ => {
@@ -1029,6 +1453,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
                     tie,
                     index: idx,
                 });
+                after_value = false;
                 t += 1;
             }
         }
@@ -1511,3 +1936,355 @@ pub fn parse_hex_float(raw: &str) -> Result<f64, String> {
     Ok(kept as f64 * 2f64.powi(h1 as i32) * 2f64.powi(h2 as i32))
 }
 
+// ---------------------------------------------------------------------------------------------
+// IEEE 754 binary128 (`long double` on AArch64 AAPCS64) constant construction.
+// ---------------------------------------------------------------------------------------------
+
+/// Minimal little-endian arbitrary-precision natural number for exact literal conversion.
+struct BigNat(Vec<u32>);
+
+impl BigNat {
+    fn is_zero(&self) -> bool {
+        self.0.iter().all(|&w| w == 0)
+    }
+
+    fn bit_len(&self) -> u64 {
+        for (i, &w) in self.0.iter().enumerate().rev() {
+            if w != 0 {
+                return i as u64 * 32 + u64::from(32 - w.leading_zeros());
+            }
+        }
+        0
+    }
+
+    fn mul_add_small(&mut self, m: u32, add: u32) {
+        let mut carry = u64::from(add);
+        for w in self.0.iter_mut() {
+            let v = u64::from(*w) * u64::from(m) + carry;
+            *w = v as u32;
+            carry = v >> 32;
+        }
+        if carry != 0 {
+            self.0.push(carry as u32);
+        }
+    }
+
+    /// `self /= d`, returning the remainder.
+    fn div_small(&mut self, d: u32) -> u32 {
+        let mut rem = 0u64;
+        for w in self.0.iter_mut().rev() {
+            let cur = (rem << 32) | u64::from(*w);
+            *w = (cur / u64::from(d)) as u32;
+            rem = cur % u64::from(d);
+        }
+        while self.0.last() == Some(&0) {
+            self.0.pop();
+        }
+        rem as u32
+    }
+
+    fn shl(&mut self, bits: u64) {
+        let words = (bits / 32) as usize;
+        let rem = (bits % 32) as u32;
+        if rem != 0 {
+            let mut carry = 0u32;
+            for w in self.0.iter_mut() {
+                let v = (u64::from(*w) << rem) | u64::from(carry);
+                *w = v as u32;
+                carry = (v >> 32) as u32;
+            }
+            if carry != 0 {
+                self.0.push(carry);
+            }
+        }
+        if words != 0 {
+            let mut v = vec![0u32; words];
+            v.extend_from_slice(&self.0);
+            self.0 = v;
+        }
+    }
+
+    fn bit(&self, i: u64) -> bool {
+        let w = (i / 32) as usize;
+        w < self.0.len() && (self.0[w] >> (i % 32)) & 1 != 0
+    }
+
+    /// `true` if any of the low `n` bits is set.
+    fn any_low_bits(&self, n: u64) -> bool {
+        let full = (n / 32) as usize;
+        for (i, &w) in self.0.iter().enumerate() {
+            if i < full {
+                if w != 0 {
+                    return true;
+                }
+            } else if i == full {
+                let r = (n % 32) as u32;
+                return r != 0 && (w & ((1u32 << r) - 1)) != 0;
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
+    /// Bits `[lo, lo + 128)` as a `u128` (bits beyond the number are zero).
+    fn bits_from(&self, lo: u64) -> u128 {
+        let mut out = 0u128;
+        for k in 0..128u64 {
+            if self.bit(lo + k) {
+                out |= 1u128 << k;
+            }
+        }
+        out
+    }
+}
+
+const F128_EXP_INF: u128 = 0x7FFF;
+const F128_FRAC_BITS: u32 = 112;
+
+/// Round the exact value `q * 2^exp2` (plus a strictly smaller positive residue when `sticky`)
+/// to the nearest value (ties-to-even) of the IEEE 754 binary format with `frac_bits` fraction
+/// bits and `exp_bits` exponent bits, returning its bit pattern (sign bit clear).
+fn ieee_bits_round(q: &BigNat, exp2: i64, sticky_in: bool, frac_bits: u32, exp_bits: u32) -> u128 {
+    let nb = q.bit_len() as i64;
+    if nb == 0 {
+        return 0;
+    }
+    let emax = (1i64 << (exp_bits - 1)) - 1;
+    let emin = 1 - emax;
+    let prec = i64::from(frac_bits) + 1;
+    let inf = ((1u128 << exp_bits) - 1) << frac_bits;
+    let msb_exp = nb - 1 + exp2;
+    if msb_exp > emax {
+        return inf;
+    }
+    // Number of low bits of `q` dropped so the kept part is an integer multiple of the target ulp:
+    // `prec` significant bits for normals, the fixed ulp `2^(emin - frac_bits)` for subnormals.
+    let drop = if msb_exp >= emin {
+        nb - prec
+    } else {
+        (emin - i64::from(frac_bits)) - exp2
+    };
+    let (mut mant, round, sticky) = if drop <= 0 {
+        (q.bits_from(0) << ((-drop) as u32), false, sticky_in)
+    } else if drop > nb + 1 {
+        (0u128, false, true)
+    } else {
+        let d = drop as u64;
+        (
+            q.bits_from(d),
+            q.bit(d - 1),
+            sticky_in || q.any_low_bits(d - 1),
+        )
+    };
+    if round && (sticky || (mant & 1) != 0) {
+        mant += 1;
+    }
+    if msb_exp >= emin {
+        let mut e = msb_exp;
+        if mant >> prec != 0 {
+            mant >>= 1;
+            e += 1;
+        }
+        if e > emax {
+            return inf;
+        }
+        (((e + emax) as u128) << frac_bits) | (mant & ((1u128 << frac_bits) - 1))
+    } else {
+        // Subnormal (a carry into the implicit bit yields the smallest normal, already encoded).
+        mant
+    }
+}
+
+fn f128_bits_round(q: &BigNat, exp2: i64, sticky_in: bool) -> u128 {
+    ieee_bits_round(q, exp2, sticky_in, F128_FRAC_BITS, 15)
+}
+
+/// The exact value of a floating literal before rounding to a target format.
+enum ExactLiteral {
+    Zero,
+    /// Beyond every supported format's range.
+    Overflow,
+    /// `q * 2^exp2`, plus a strictly smaller positive residue when `sticky`. Whenever `sticky`
+    /// is set `q` carries well over 113 significant bits, so every format rounds correctly.
+    Scaled { q: BigNat, exp2: i64, sticky: bool },
+}
+
+/// Parse a C floating literal body (suffix already removed): decimal (`12.5e-3`) or hexadecimal
+/// (`0x1.8p+3`).
+fn parse_exact_float_literal(raw: &str) -> Result<ExactLiteral, String> {
+    let bad = || format!("invalid `long double` literal `{raw}`");
+    let (is_hex, body) = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(b) => (true, b),
+        None => (false, raw),
+    };
+    let exp_chars: [char; 2] = if is_hex { ['p', 'P'] } else { ['e', 'E'] };
+    let (digits, exp_str) = match body.find(exp_chars) {
+        Some(pos) => (&body[..pos], Some(&body[pos + 1..])),
+        None => (body, None),
+    };
+    if is_hex && exp_str.is_none() {
+        return Err(bad());
+    }
+    let exp: i64 = match exp_str {
+        Some(e) => {
+            let v: i64 = e.parse().map_err(|_| bad())?;
+            v.clamp(-100_000, 100_000)
+        }
+        None => 0,
+    };
+    let (int_part, frac_part) = match digits.find('.') {
+        Some(pos) => (&digits[..pos], &digits[pos + 1..]),
+        None => (digits, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return Err(bad());
+    }
+    let radix = if is_hex { 16 } else { 10 };
+    let mut mant = BigNat(Vec::new());
+    for c in int_part.chars().chain(frac_part.chars()) {
+        let d = c.to_digit(radix).ok_or_else(bad)?;
+        mant.mul_add_small(radix, d);
+    }
+    if mant.is_zero() {
+        return Ok(ExactLiteral::Zero);
+    }
+    let frac_len = frac_part.len() as i64;
+    if is_hex {
+        return Ok(ExactLiteral::Scaled {
+            q: mant,
+            exp2: exp - 4 * frac_len,
+            sticky: false,
+        });
+    }
+    let exp10 = exp - frac_len;
+    if exp10 >= 0 {
+        // Anything at or above `10^5000` overflows binary128 and x87 (max ~1.19e4932).
+        if exp10 > 5000 {
+            return Ok(ExactLiteral::Overflow);
+        }
+        for _ in 0..exp10 {
+            mant.mul_add_small(10, 0);
+        }
+        return Ok(ExactLiteral::Scaled {
+            q: mant,
+            exp2: 0,
+            sticky: false,
+        });
+    }
+    let neg = -exp10;
+    let dec_digits = (int_part.len() + frac_part.len()) as i64;
+    // Below `10^-5000` everything rounds to zero (smallest subnormals ~6.5e-4966 / ~3.6e-4951).
+    if dec_digits - neg < -5000 {
+        return Ok(ExactLiteral::Zero);
+    }
+    // Scale by `2^k` so the quotient by `10^neg` keeps well over 113 significant bits; floor
+    // division by ten `neg` times is exact for the quotient, and any non-zero remainder is sticky.
+    let need = 116 + (neg * 3322) / 1000 + 2;
+    let k = (need - mant.bit_len() as i64).max(0);
+    mant.shl(k as u64);
+    let mut sticky = false;
+    let mut left = neg;
+    while left > 0 {
+        let step = left.min(9);
+        sticky |= mant.div_small(10u32.pow(step as u32)) != 0;
+        left -= step;
+    }
+    Ok(ExactLiteral::Scaled {
+        q: mant,
+        exp2: -k,
+        sticky,
+    })
+}
+
+/// Exact binary128 bit pattern of a C floating literal body (`l`/`L` suffix already removed):
+/// decimal (`12.5e-3`) or hexadecimal (`0x1.8p+3`), correctly rounded to nearest-even.
+pub fn f128_bits_from_literal(raw: &str) -> Result<u128, String> {
+    Ok(match parse_exact_float_literal(raw)? {
+        ExactLiteral::Zero => 0,
+        ExactLiteral::Overflow => F128_EXP_INF << F128_FRAC_BITS,
+        ExactLiteral::Scaled { q, exp2, sticky } => f128_bits_round(&q, exp2, sticky),
+    })
+}
+
+/// The x87 80-bit extended-precision value of a C floating literal body: the literal rounded to
+/// a 64-bit significand (nearest-even). Values below the x87 normal range keep full precision,
+/// which cannot change any conversion to `double`, `float` or an integer (all are zero there).
+pub fn x87_const_from_literal(raw: &str) -> Result<X87Const, String> {
+    let zero = X87Const {
+        mant: 0,
+        exp2: 0,
+        is_inf: false,
+    };
+    let inf = X87Const {
+        mant: 0,
+        exp2: 0,
+        is_inf: true,
+    };
+    Ok(match parse_exact_float_literal(raw)? {
+        ExactLiteral::Zero => zero,
+        ExactLiteral::Overflow => inf,
+        ExactLiteral::Scaled { q, exp2, sticky } => {
+            let nb = q.bit_len() as i64;
+            let drop = nb - 64;
+            let (mut mant, mut lsb_exp) = if drop <= 0 {
+                (q.bits_from(0), exp2)
+            } else {
+                let d = drop as u64;
+                let mut m = q.bits_from(d) & u128::from(u64::MAX);
+                let round = q.bit(d - 1);
+                let st = sticky || q.any_low_bits(d - 1);
+                if round && (st || (m & 1) != 0) {
+                    m += 1;
+                }
+                (m, exp2 + drop)
+            };
+            if mant >> 64 != 0 {
+                mant >>= 1;
+                lsb_exp += 1;
+            }
+            let msb_exp = lsb_exp + (128 - i64::from(mant.leading_zeros())) - 1;
+            if msb_exp > 16383 {
+                inf
+            } else if msb_exp < -17000 {
+                zero
+            } else {
+                X87Const {
+                    mant: mant as u64,
+                    exp2: lsb_exp as i32,
+                    is_inf: false,
+                }
+            }
+        }
+    })
+}
+
+/// Exact binary128 bit pattern of a `double` (every `double` is representable).
+pub fn f128_bits_from_f64(v: f64) -> u128 {
+    let bits = v.to_bits();
+    let sign = u128::from(bits >> 63) << 127;
+    let exp = ((bits >> 52) & 0x7FF) as i64;
+    let frac = bits & ((1u64 << 52) - 1);
+    if exp == 0x7FF {
+        let payload = if frac == 0 { 0 } else { 1u128 << (F128_FRAC_BITS - 1) };
+        return sign | (F128_EXP_INF << F128_FRAC_BITS) | payload;
+    }
+    if exp == 0 {
+        if frac == 0 {
+            return sign;
+        }
+        return sign | f128_bits_round(&BigNat(vec![frac as u32, (frac >> 32) as u32]), -1074, false);
+    }
+    sign | (((exp - 1023 + 16383) as u128) << F128_FRAC_BITS) | (u128::from(frac) << 60)
+}
+
+/// Exact binary128 bit pattern of a 64-bit integer (`is_unsigned` selects the interpretation).
+pub fn f128_bits_from_int(bits: i64, is_unsigned: bool) -> u128 {
+    let (neg, mag) = if !is_unsigned && bits < 0 {
+        (true, (bits as i128).unsigned_abs() as u64)
+    } else {
+        (false, bits as u64)
+    };
+    let v = f128_bits_round(&BigNat(vec![mag as u32, (mag >> 32) as u32]), 0, false);
+    if neg { v | (1u128 << 127) } else { v }
+}

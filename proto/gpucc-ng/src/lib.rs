@@ -56,7 +56,9 @@ use gpucc_vk::VulkanComputeEngine;
 use gpucc_vk::device::VulkanInstance;
 use gpucc_vk::monoid::LexEndo16;
 
-use crate::gnu_norm::{normalize_text_for_ir, normalize_tokens_for_ir, render_asm_tokens_to_text};
+use crate::gnu_norm::{
+    normalize_text_for_ir_with_arch, normalize_tokens_for_ir_with_arch, render_asm_tokens_to_text,
+};
 use crate::inline_asm::{
     apply_asm_symbol_renames, map_as_arch, materialize_tu_host_asm_object,
     merge_relocatable_elf64_objects, prune_unreferenced_host_externs,
@@ -577,6 +579,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
+    let is_aarch64_target = ir_arch == IrTargetArch::AArch64;
+
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
     if inv.syntax_only {
         for tu in &tus {
@@ -587,10 +591,15 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             } else {
                 let label = tu.path.to_string_lossy();
                 let norm = match &tu.preproc_tokens {
-                    Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx)
+                    Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
                         .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
-                    None => normalize_text_for_ir(&tu.raw_preproc_text, &label, tu.is_cxx)
-                        .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
+                    None => normalize_text_for_ir_with_arch(
+                        &tu.raw_preproc_text,
+                        &label,
+                        tu.is_cxx,
+                        is_aarch64_target,
+                    )
+                    .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?,
                 };
                 let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
                 let mut pipe = compile_pipeline_with_options(
@@ -642,12 +651,13 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 ));
             }
             let norm = match &tu.preproc_tokens {
-                Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx)
+                Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, false)
                     .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
-                None => normalize_text_for_ir(
+                None => normalize_text_for_ir_with_arch(
                     &tu.raw_preproc_text,
                     &tu.path.to_string_lossy(),
                     tu.is_cxx,
+                    false,
                 )
                 .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
             };
@@ -761,10 +771,15 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             } else {
                 let real_name = tu.path.to_string_lossy();
                 let norm = match &tu.preproc_tokens {
-                    Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx)
+                    Some(toks) => normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
                         .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
-                    None => normalize_text_for_ir(&tu.raw_preproc_text, &real_name, tu.is_cxx)
-                        .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
+                    None => normalize_text_for_ir_with_arch(
+                        &tu.raw_preproc_text,
+                        &real_name,
+                        tu.is_cxx,
+                        is_aarch64_target,
+                    )
+                    .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?,
                 };
                 let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
                 let mut pipe = compile_pipeline_with_options(
@@ -938,13 +953,21 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
                     let local_be = ParallelCpuBackend::default();
                     let norm = match &tu.preproc_tokens {
-                        Some(toks) => normalize_tokens_for_ir(toks, tu.is_cxx).map_err(|e| {
+                        Some(toks) => {
+                            normalize_tokens_for_ir_with_arch(toks, tu.is_cxx, is_aarch64_target)
+                                .map_err(|e| {
+                                    format!("compile error in `{}`: {e}", tu.path.display())
+                                })?
+                        }
+                        None => normalize_text_for_ir_with_arch(
+                            &tu.raw_preproc_text,
+                            &label_base,
+                            tu.is_cxx,
+                            is_aarch64_target,
+                        )
+                        .map_err(|e| {
                             format!("compile error in `{}`: {e}", tu.path.display())
                         })?,
-                        None => normalize_text_for_ir(&tu.raw_preproc_text, &label_base, tu.is_cxx)
-                            .map_err(|e| {
-                                format!("compile error in `{}`: {e}", tu.path.display())
-                            })?,
                     };
                     let virt_name = virtual_ir_filename(&tu.path, tu.kind, tu.is_cxx);
                     let mut pipe = compile_pipeline_with_options(

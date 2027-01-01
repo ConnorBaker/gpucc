@@ -14,10 +14,12 @@ use std::collections::HashMap;
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::{
-    default_variadic_arg_type, eval_const_int_tokens, parse_aggregate_fields,
-    parse_c99_declarator, parse_enum_def, parse_sub_declarator_with_base, parse_top_level_global,
-    parse_typedef_decl, promote_c99_integer, resolve_builtin_c99_type, split_brace_init_items,
-    usual_arithmetic_type, BitIntrinsicKind,
+    decode_concatenated_string_tokens, deduce_unsized_array_bound, default_variadic_arg_type,
+    eval_const_int_tokens, eval_offsetof_designator, parse_aggregate_members,
+    parse_c99_declarator, parse_enum_def, parse_globals_with_base, parse_local_static_global,
+    parse_sub_declarator_with_base, parse_top_level_global, parse_typedef_decl,
+    promote_c99_integer, resolve_builtin_c99_type, split_brace_init_items,
+    split_item_designator_eq, usual_arithmetic_type, BitIntrinsicKind,
 };
 use crate::cuda_abi::{
     lookup_builtin_cuda_constant, parse_inline_ptx_asm_spans, resolve_builtin_cudart_host_func,
@@ -25,8 +27,8 @@ use crate::cuda_abi::{
 };
 use crate::dyck::{analyze_delimiters, DyckTree};
 use crate::expr_ansv::{
-    decode_string_literal, parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp,
-    ExprCartesianTree, ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
+    parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp, ExprCartesianTree,
+    ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
 };
 use crate::layout_euler::{align_up, build_euler_tour, layout_struct, EulerTree, StructLayout, NO_NODE};
 use crate::lexer::{lex_source, TokKind, TokTable};
@@ -99,12 +101,74 @@ pub enum HirType {
 
 pub type HirTypeKind = HirType;
 
+/// High-bit tag on `HirOpKind::Field::field_idx` / `HirLValue::Field::field_idx` marking an access
+/// to `HirStructDef::bitfields[(field_idx & 0x7FFF) as usize]` instead of `HirStructDef::fields`.
+pub const BITFIELD_MEMBER_FLAG: u16 = 0x8000;
+
+/// High-bit tag on `HirStmt::Switch` case/default target offsets indicating the low 31 bits carry
+/// a `HirStmt::Label(lbl_id)` ID rather than a flat top-level `body_slice` statement index.
+pub const CASE_IS_LABEL_FLAG: u32 = 1 << 31;
+
+/// Declaration-order member reference inside a `struct` or `union` (preserving positional & next-after-designator C99 initializer order across interleaved regular fields and bitfields).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HirAggMemberRef {
+    RegularField(u16),
+    Bitfield(u16),
+}
+
+/// Layout-altering GNU attribute marker inside a C aggregate body. `gpucc-ng`'s GNU normalizer
+/// rewrites `__attribute__((packed))` / `__attribute__((aligned(N)))` into the pseudo-member
+/// statements `__gpucc_struct_packed__;`, `__gpucc_struct_aligned__(N);` (whole aggregate) and
+/// `__gpucc_field_packed__;`, `__gpucc_field_aligned__(N);` (the member declared next).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HirAggLayoutAttr {
+    StructPacked,
+    StructAlign(u32),
+    FieldPacked,
+    FieldAlign(u32),
+}
+
+/// Parsed aggregate member specification produced by `c99_ext::parse_aggregate_members`.
+#[derive(Clone, Debug)]
+pub enum HirAggMemberSpec {
+    Regular(String, TypeId),
+    LayoutAttr(HirAggLayoutAttr),
+    Bitfield {
+        name: Option<String>,
+        base_ty: TypeId,
+        bit_width: u8,
+        is_signed: bool,
+        is_bool: bool,
+    },
+}
+
+/// Exact LP64 ABI bit-field storage & extraction descriptor on a `HirStructDef`.
+#[derive(Clone, Debug)]
+pub struct HirBitfieldDef {
+    pub name: String,
+    pub base_ty: TypeId,
+    /// Naturally-aligned byte offset of the load/store container within the enclosing `struct`/`union`.
+    pub container_byte_off: u32,
+    /// Unsigned container integer type (`U8`, `U16`, `U32`, or `U64`) whose width completely covers the bit-field without reading past `layout.total_size`.
+    pub container_ty: TypeId,
+    /// Little-endian bit offset (`0..64`) of the LSB within the container word.
+    pub bit_offset_in_container: u8,
+    /// Width in bits (`1..=64`).
+    pub bit_width: u8,
+    pub is_signed: bool,
+    pub is_bool: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct HirStructDef {
     pub name: String,
     pub fields: Vec<(String, TypeId)>,
     pub layout: StructLayout,
     pub is_union: bool,
+    pub is_complete: bool,
+    pub bitfields: Vec<HirBitfieldDef>,
+    pub unnamed_bf_byte_offs: Vec<u32>,
+    pub member_order: Vec<HirAggMemberRef>,
 }
 
 /// Interned flat type table across a `HirModule`.
@@ -115,16 +179,47 @@ pub struct HirTypeTable {
     pub fn_sigs: Vec<HirFnSig>,
     pub typedefs: HashMap<String, TypeId>,
     pub enum_consts: HashMap<String, i64>,
+    pub enum_const_types: HashMap<String, TypeId>,
+    pub enum_underlying: HashMap<String, TypeId>,
     enum_tags: std::collections::HashSet<String>,
     struct_by_name: HashMap<String, StructId>,
     union_by_name: HashMap<String, StructId>,
+    struct_type_ids: HashMap<StructId, TypeId>,
     ptr_cache: HashMap<TypeId, TypeId>,
     array_cache: HashMap<(TypeId, u32), TypeId>,
     vector_cache: HashMap<(TypeId, u8), TypeId>,
     fn_ptr_cache: HashMap<HirFnSig, TypeId>,
+    /// Declared value symbols (globals / in-scope locals) mapped to their `TypeId` for unevaluated `sizeof(expr)` inside compile-time constant expressions.
+    pub value_sym_types: HashMap<String, TypeId>,
+    /// Declared function return types for unevaluated `sizeof(fn(...))` inside constant expressions.
+    pub func_ret_types: HashMap<String, TypeId>,
+    /// AAPCS64 32-byte `struct __va_list` (`void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs;`).
+    pub va_list_aarch64_ty: TypeId,
+    /// System V AMD64 24-byte `__va_list_tag[1]` (`HirType::Array { elem: Struct(__va_list_tag), len: 1 }`).
+    pub va_list_x86_64_ty: TypeId,
     /// Signedness of plain `char` (C99 §6.2.5p15 leaves it to the ABI): `false` on x86-64 SysV,
     /// `true` on AArch64 AAPCS64 (matching `gcc`/`clang` on `aarch64-linux`).
     pub char_is_unsigned: bool,
+    /// AArch64 AAPCS64 `long double`: IEEE 754 binary128, 16 bytes / 16-byte aligned, passed and
+    /// returned in `v0..v7` like a 128-bit vector. A dedicated (never interned) `Vector` type so
+    /// storage / calls reuse the `V128` plumbing while arithmetic and conversions are lowered to
+    /// the `libgcc` soft-float routines (`__addtf3`, `__extenddftf2`, ...).
+    pub long_double_binary128_ty: TypeId,
+    /// x86-64 SysV `long double`: x87 80-bit extended precision in 16 bytes. Only its size and
+    /// alignment are modelled; every value use is a compile error (never a silent `double`).
+    pub long_double_x87_ty: TypeId,
+    /// Aggregates whose layout was changed by `packed` / `aligned(N)` (directly or through a
+    /// by-value member). Their memory layout is exact, but the by-value parameter / return ABI of
+    /// such types (SysV `MEMORY` class for unaligned fields, 16-byte-aligned argument slots) is not
+    /// implemented, so passing or returning them by value is rejected instead of miscompiled.
+    pub abi_irregular_structs: std::collections::HashSet<StructId>,
+    /// `typedef T Name __attribute__((aligned(N)))` aliases of non-aggregate types whose alignment
+    /// differs from `T`'s: `gpucc-ir` has no over/under-aligned scalar types, so any use is an error.
+    pub poisoned_typedefs: HashMap<String, String>,
+    /// Aggregate definitions whose requested layout `gpucc-ir` refuses to emit (a `packed`
+    /// attribute that moves a member to an unaligned offset). Non-empty means the translation unit
+    /// is rejected: see `lower_sources_to_hir_prelexed`.
+    pub layout_errors: Vec<String>,
 }
 
 impl Default for HirTypeTable {
@@ -167,14 +262,26 @@ impl HirTypeTable {
             fn_sigs: Vec::new(),
             typedefs: HashMap::new(),
             enum_consts: HashMap::new(),
+            enum_const_types: HashMap::new(),
+            enum_underlying: HashMap::new(),
             enum_tags: std::collections::HashSet::new(),
             struct_by_name: HashMap::new(),
             union_by_name: HashMap::new(),
+            struct_type_ids: HashMap::new(),
             ptr_cache: HashMap::new(),
             array_cache: HashMap::new(),
             vector_cache: HashMap::new(),
             fn_ptr_cache: HashMap::new(),
+            value_sym_types: HashMap::new(),
+            func_ret_types: HashMap::new(),
+            va_list_aarch64_ty: Self::VOID,
+            va_list_x86_64_ty: Self::VOID,
             char_is_unsigned: false,
+            long_double_binary128_ty: Self::VOID,
+            long_double_x87_ty: Self::VOID,
+            abi_irregular_structs: std::collections::HashSet::new(),
+            poisoned_typedefs: HashMap::new(),
+            layout_errors: Vec::new(),
         };
         // Pre-register standard 12-byte CUDA `dim3 { uint32_t x, y, z; }` struct.
         tbl.register_struct(
@@ -186,17 +293,165 @@ impl HirTypeTable {
             ],
             &SequentialBackend,
         );
+        // Pre-register AAPCS64 `struct __va_list` (32 bytes, 8-byte aligned) and
+        // System V AMD64 `__va_list_tag[1]` (24 bytes, 8-byte aligned).
+        let void_ptr = tbl.intern_ptr(Self::VOID);
+        tbl.va_list_aarch64_ty = tbl.register_struct(
+            "__gpucc_va_list_arm64".to_string(),
+            vec![
+                ("__stack".to_string(), void_ptr),
+                ("__gr_top".to_string(), void_ptr),
+                ("__vr_top".to_string(), void_ptr),
+                ("__gr_offs".to_string(), Self::I32),
+                ("__vr_offs".to_string(), Self::I32),
+            ],
+            &SequentialBackend,
+        );
+        let x86_tag_ty = tbl.register_struct(
+            "__gpucc_va_list_x86_tag".to_string(),
+            vec![
+                ("gp_offset".to_string(), Self::U32),
+                ("fp_offset".to_string(), Self::U32),
+                ("overflow_arg_area".to_string(), void_ptr),
+                ("reg_save_area".to_string(), void_ptr),
+            ],
+            &SequentialBackend,
+        );
+        tbl.va_list_x86_64_ty = tbl.intern_array(x86_tag_ty, 1);
+        // Two distinct 16-byte `long double` types, deliberately NOT entered in `vector_cache` so
+        // no GNU `vector_size(16)` type can ever alias them.
+        for is_binary128 in [true, false] {
+            let tid = TypeId(tbl.types.len() as u32);
+            tbl.types.push(HirType::Vector {
+                elem: Self::U64,
+                lanes: 2,
+            });
+            if is_binary128 {
+                tbl.long_double_binary128_ty = tid;
+            } else {
+                tbl.long_double_x87_ty = tid;
+            }
+        }
         tbl
+    }
+
+    /// `long double` of the current target (see [`HirTypeTable::char_is_unsigned`] for the proxy).
+    #[inline]
+    pub fn long_double_ty(&self) -> TypeId {
+        if self.char_is_unsigned {
+            self.long_double_binary128_ty
+        } else {
+            self.long_double_x87_ty
+        }
+    }
+
+    /// `true` for either target's `long double` type.
+    #[inline]
+    pub fn is_long_double(&self, tid: TypeId) -> bool {
+        tid == self.long_double_binary128_ty || tid == self.long_double_x87_ty
     }
 
     pub fn dim3_struct_and_type(&self) -> Option<(StructId, TypeId)> {
         let sid = *self.struct_by_name.get("dim3")?;
-        let tid = self
-            .types
+        let tid = *self.struct_type_ids.get(&sid)?;
+        Some((sid, tid))
+    }
+
+    #[inline]
+    pub fn type_id_for_struct(&self, sid: StructId) -> TypeId {
+        if let Some(&tid) = self.struct_type_ids.get(&sid) {
+            return tid;
+        }
+        self.types
             .iter()
             .position(|t| *t == HirType::Struct(sid))
-            .map(|i| TypeId(i as u32))?;
-        Some((sid, tid))
+            .map(|i| TypeId(i as u32))
+            .expect("missing HirType::Struct entry for StructId")
+    }
+
+    /// `true` if `tid` is (an array of) an aggregate whose layout was altered by `packed` /
+    /// `aligned(N)`; see [`HirTypeTable::abi_irregular_structs`].
+    pub fn type_is_abi_irregular(&self, tid: TypeId) -> bool {
+        match *self.get(tid) {
+            HirType::Struct(sid) => self.abi_irregular_structs.contains(&sid),
+            HirType::Array { elem, .. } => self.type_is_abi_irregular(elem),
+            // An aggregate holding a `long double` or 128-bit SIMD vector is an AAPCS64 HFA/HVA
+            // or SysV X87/`(SSE, SSEUP)` composite: exact layout, but no implemented by-value convention.
+            HirType::Vector { .. } => true,
+            _ => self.is_long_double(tid),
+        }
+    }
+
+    /// Error unless `tid` can be passed / returned BY VALUE with the implemented C ABI.
+    pub fn check_by_value_abi(&self, tid: TypeId, what: &str) -> Result<(), String> {
+        if tid == self.long_double_x87_ty {
+            return Err(format!(
+                "unsupported: {what} of type `long double` (x87 80-bit extended precision is not \
+                 implemented by `gpucc-ir` on x86-64)"
+            ));
+        }
+        if let HirType::Struct(sid) = *self.get(tid)
+            && self.abi_irregular_structs.contains(&sid)
+        {
+            return Err(format!(
+                "unsupported: {what} of `packed` / over-aligned / `long double`-carrying aggregate \
+                 type `{}` by value (its calling convention is not implemented by `gpucc-ir`)",
+                self.structs[sid.0 as usize].name
+            ));
+        }
+        Ok(())
+    }
+
+    /// Apply `typedef T alias __attribute__((aligned(n)))`: returns the type `alias` must name.
+    /// An alignment equal to `T`'s is a no-op; a larger one on a complete aggregate yields a
+    /// distinct re-aligned copy of unchanged size; anything else poisons `alias` (see
+    /// `poisoned_typedefs`).
+    pub fn apply_typedef_alignment(&mut self, alias: &str, base: TypeId, n: u32) -> TypeId {
+        let nat = self.align_of(base).max(1);
+        if n == nat {
+            return base;
+        }
+        if let HirType::Struct(sid) = *self.get(base)
+            && self.structs[sid.0 as usize].is_complete
+            && n > nat
+            && n.is_power_of_two()
+            && n <= 16
+        {
+            let mut def = self.structs[sid.0 as usize].clone();
+            def.name = format!("__gpucc_aligned_{alias}");
+            // GCC raises the alias's alignment but keeps `sizeof` (so it need not be a multiple).
+            def.layout.align = n;
+            let new_sid = StructId(self.structs.len() as u32);
+            let by_name = if def.is_union {
+                &mut self.union_by_name
+            } else {
+                &mut self.struct_by_name
+            };
+            by_name.insert(def.name.clone(), new_sid);
+            self.structs.push(def);
+            self.abi_irregular_structs.insert(new_sid);
+            let tid = TypeId(self.types.len() as u32);
+            self.types.push(HirType::Struct(new_sid));
+            self.struct_type_ids.insert(new_sid, tid);
+            return tid;
+        }
+        self.poisoned_typedefs.insert(
+            alias.to_string(),
+            format!(
+                "unsupported layout-altering attribute `aligned({n})` on a typedef of a type with \
+                 alignment {nat}"
+            ),
+        );
+        base
+    }
+
+    /// Returns `true` when returning `ret_ty` by value in C uses hidden indirect-result (`sret`) memory passing (`> 16` bytes or `0`-byte empty struct).
+    #[inline]
+    pub fn needs_sret(&self, ret_ty: TypeId) -> bool {
+        match *self.get(ret_ty) {
+            HirType::Struct(sid) => self.classify_small_struct_ret(sid).is_none(),
+            _ => false,
+        }
     }
 
     /// The type id of plain `char` for the configured target ABI.
@@ -277,63 +532,392 @@ impl HirTypeTable {
         self.enum_tags.insert(name);
     }
 
-    pub fn register_enum_const(&mut self, name: String, val: i64) {
-        self.enum_consts.insert(name, val);
+    pub fn set_enum_underlying(&mut self, name: String, ty: TypeId) {
+        self.enum_tags.insert(name.clone());
+        self.enum_underlying.insert(name, ty);
     }
 
-    /// Register a `struct` and compute its exact ABI layout via Pass 4 `AffineAlign` exclusive scan!
+    pub fn register_enum_const(&mut self, name: String, val: i64) {
+        self.register_enum_const_typed(name, val, Self::I32);
+    }
+
+    pub fn register_enum_const_typed(&mut self, name: String, val: i64, ty: TypeId) {
+        self.enum_consts.insert(name.clone(), val);
+        self.enum_const_types.insert(name, ty);
+    }
+
+    /// Allocate a stable `(StructId, TypeId)` for a forward-declared incomplete `struct Tag;`
+    /// (or return the existing `TypeId` if `struct Tag` was already forward-declared or defined).
+    pub fn ensure_incomplete_struct(&mut self, name: String) -> TypeId {
+        if let Some(&sid) = self.struct_by_name.get(&name) {
+            return self.type_id_for_struct(sid);
+        }
+        let sid = StructId(self.structs.len() as u32);
+        self.structs.push(HirStructDef {
+            name: name.clone(),
+            fields: Vec::new(),
+            layout: StructLayout {
+                field_offsets: Vec::new(),
+                raw_size: 0,
+                total_size: 0,
+                align: 1,
+            },
+            is_union: false,
+            is_complete: false,
+            bitfields: Vec::new(),
+            unnamed_bf_byte_offs: Vec::new(),
+            member_order: Vec::new(),
+        });
+        self.struct_by_name.insert(name, sid);
+        let tid = TypeId(self.types.len() as u32);
+        self.types.push(HirType::Struct(sid));
+        self.struct_type_ids.insert(sid, tid);
+        tid
+    }
+
+    /// Allocate a stable `(StructId, TypeId)` for a forward-declared incomplete `union Tag;`.
+    pub fn ensure_incomplete_union(&mut self, name: String) -> TypeId {
+        if let Some(&sid) = self.union_by_name.get(&name) {
+            return self.type_id_for_struct(sid);
+        }
+        let sid = StructId(self.structs.len() as u32);
+        self.structs.push(HirStructDef {
+            name: name.clone(),
+            fields: Vec::new(),
+            layout: StructLayout {
+                field_offsets: Vec::new(),
+                raw_size: 0,
+                total_size: 0,
+                align: 1,
+            },
+            is_union: true,
+            is_complete: false,
+            bitfields: Vec::new(),
+            unnamed_bf_byte_offs: Vec::new(),
+            member_order: Vec::new(),
+        });
+        self.union_by_name.insert(name, sid);
+        let tid = TypeId(self.types.len() as u32);
+        self.types.push(HirType::Struct(sid));
+        self.struct_type_ids.insert(sid, tid);
+        tid
+    }
+
+    #[inline]
+    fn unsigned_container_for_bytes(unit_bytes: u32) -> TypeId {
+        match unit_bytes {
+            1 => Self::U8,
+            2 => Self::U16,
+            4 => Self::U32,
+            _ => Self::U64,
+        }
+    }
+
+    /// Register a `struct` with regular fields only (convenience wrapper around `register_struct_with_members`).
     pub fn register_struct<B: ComputeBackend>(
         &mut self,
         name: String,
         fields: Vec<(String, TypeId)>,
         backend: &B,
     ) -> TypeId {
-        if let Some(&sid) = self.struct_by_name.get(&name) {
-            for (idx, t) in self.types.iter().enumerate() {
-                if *t == HirType::Struct(sid) {
-                    return TypeId(idx as u32);
-                }
-            }
-        }
-        let field_align_sizes: Vec<(u32, u32)> = fields
-            .iter()
-            .map(|&(_, tid)| (self.align_of(tid), self.size_of(tid)))
+        let members = fields
+            .into_iter()
+            .map(|(n, t)| HirAggMemberSpec::Regular(n, t))
             .collect();
-        let layout = layout_struct(&field_align_sizes, backend);
+        self.register_struct_with_members(name, members, backend)
+    }
+
+    /// Register or complete in place a `struct` supporting both regular fields and LP64 C bitfields!
+    pub fn register_struct_with_members<B: ComputeBackend>(
+        &mut self,
+        name: String,
+        members: Vec<HirAggMemberSpec>,
+        backend: &B,
+    ) -> TypeId {
+        if let Some(&sid) = self.struct_by_name.get(&name)
+            && self.structs[sid.0 as usize].is_complete
+        {
+            return self.type_id_for_struct(sid);
+        }
+
+        let has_any_bitfield = members
+            .iter()
+            .any(|m| matches!(m, HirAggMemberSpec::Bitfield { .. }));
+        let has_layout_attr = members
+            .iter()
+            .any(|m| matches!(m, HirAggMemberSpec::LayoutAttr(_)));
+        let mut irregular = false;
+
+        let (fields, bitfields, unnamed_bf_byte_offs, member_order, layout) =
+            if !has_any_bitfield && !has_layout_attr {
+                let mut fields = Vec::with_capacity(members.len());
+                let mut member_order = Vec::with_capacity(members.len());
+                for (idx, m) in members.into_iter().enumerate() {
+                    if let HirAggMemberSpec::Regular(n, t) = m {
+                        irregular |= self.type_is_abi_irregular(t);
+                        fields.push((n, t));
+                        member_order.push(HirAggMemberRef::RegularField(idx as u16));
+                    }
+                }
+                let field_align_sizes: Vec<(u32, u32)> = fields
+                    .iter()
+                    .map(|&(_, tid)| (self.align_of(tid), self.size_of(tid)))
+                    .collect();
+                let layout = layout_struct(&field_align_sizes, backend);
+                (fields, Vec::new(), Vec::new(), member_order, layout)
+            } else {
+                let struct_packed = members.iter().any(|m| {
+                    matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked))
+                });
+                let mut struct_min_align: u32 = 1;
+                let mut pend_packed = false;
+                let mut pend_align: Option<u32> = None;
+                let mut fields: Vec<(String, TypeId)> = Vec::new();
+                let mut field_offsets: Vec<u32> = Vec::new();
+                let mut bitfields: Vec<HirBitfieldDef> = Vec::new();
+                let mut unnamed_bf_byte_offs: Vec<u32> = Vec::new();
+                let mut member_order: Vec<HirAggMemberRef> = Vec::new();
+                let mut bit_cursor: u32 = 0;
+                let mut max_align: u32 = 1;
+
+                for m in members {
+                    match m {
+                        HirAggMemberSpec::LayoutAttr(attr) => match attr {
+                            HirAggLayoutAttr::StructPacked => {}
+                            HirAggLayoutAttr::StructAlign(n) => {
+                                struct_min_align = struct_min_align.max(n.max(1));
+                            }
+                            HirAggLayoutAttr::FieldPacked => pend_packed = true,
+                            HirAggLayoutAttr::FieldAlign(n) => {
+                                pend_align = Some(pend_align.unwrap_or(1).max(n.max(1)));
+                            }
+                        },
+                        HirAggMemberSpec::Regular(fname, ftid) => {
+                            let nat_align = self.align_of(ftid).max(1);
+                            let packed = std::mem::take(&mut pend_packed) || struct_packed;
+                            let f_align = match (pend_align.take(), packed) {
+                                (Some(n), true) => n,
+                                (Some(n), false) => nat_align.max(n),
+                                (None, true) => 1,
+                                (None, false) => nat_align,
+                            };
+                            irregular |= f_align != nat_align || self.type_is_abi_irregular(ftid);
+                            let f_size = self.size_of(ftid);
+                            let byte_cursor = bit_cursor.div_ceil(8);
+                            let foff = align_up(byte_cursor, f_align);
+                            if foff % nat_align != 0 {
+                                self.layout_errors.push(format!(
+                                    "unsupported layout-altering attribute `packed`: `gpucc-ir` does not yet emit unaligned packed aggregate layouts (member `{fname}` of `{name}` would sit at unaligned offset {foff})"
+                                ));
+                            }
+                            max_align = max_align.max(f_align);
+                            let fidx = fields.len() as u16;
+                            fields.push((fname, ftid));
+                            field_offsets.push(foff);
+                            member_order.push(HirAggMemberRef::RegularField(fidx));
+                            bit_cursor = (foff + f_size) * 8;
+                        }
+                        HirAggMemberSpec::Bitfield {
+                            name: bf_name,
+                            base_ty,
+                            bit_width,
+                            is_signed,
+                            is_bool,
+                        } => {
+                            let unit_bytes = self.size_of(base_ty).clamp(1, 8);
+                            let unit_bits = unit_bytes * 8;
+                            let unit_align = self.align_of(base_ty).clamp(1, 8);
+                            // AAPCS64 (`char_is_unsigned == true`) aligns structs to unnamed/zero-width
+                            // bitfield types too (§8.1.8.2), while SysV AMD64 (§3.1.2) only aligns to named bitfields!
+                            if bf_name.is_some() || self.char_is_unsigned {
+                                max_align = max_align.max(unit_align);
+                            }
+                            if bit_width == 0 {
+                                bit_cursor = align_up(bit_cursor, unit_bits);
+                                continue;
+                            }
+                            let w = u32::from(bit_width);
+                            if (bit_cursor / unit_bits) != ((bit_cursor + w - 1) / unit_bits) {
+                                bit_cursor = align_up(bit_cursor, unit_bits);
+                            }
+                            let start_byte_off = bit_cursor / 8;
+                            let container_byte_off = (bit_cursor / unit_bits) * unit_bytes;
+                            let bit_offset_in_container =
+                                (bit_cursor - container_byte_off * 8) as u8;
+                            let container_ty = Self::unsigned_container_for_bytes(unit_bytes);
+                            bit_cursor += w;
+                            if let Some(fname) = bf_name {
+                                let bidx = bitfields.len() as u16;
+                                bitfields.push(HirBitfieldDef {
+                                    name: fname,
+                                    base_ty,
+                                    container_byte_off,
+                                    container_ty,
+                                    bit_offset_in_container,
+                                    bit_width,
+                                    is_signed,
+                                    is_bool,
+                                });
+                                member_order.push(HirAggMemberRef::Bitfield(bidx));
+                            } else {
+                                unnamed_bf_byte_offs.push(start_byte_off);
+                            }
+                        }
+                    }
+                }
+                irregular |= struct_min_align > max_align;
+                let align = max_align.max(struct_min_align);
+                let raw_size = bit_cursor.div_ceil(8);
+                let total_size = align_up(raw_size, align);
+                let layout = StructLayout {
+                    field_offsets,
+                    raw_size,
+                    total_size,
+                    align,
+                };
+                (fields, bitfields, unnamed_bf_byte_offs, member_order, layout)
+            };
+
+        if let Some(&sid) = self.struct_by_name.get(&name) {
+            if irregular {
+                self.abi_irregular_structs.insert(sid);
+            }
+            self.structs[sid.0 as usize] = HirStructDef {
+                name,
+                fields,
+                layout,
+                is_union: false,
+                is_complete: true,
+                bitfields,
+                unnamed_bf_byte_offs,
+                member_order,
+            };
+            return self.type_id_for_struct(sid);
+        }
+
         let sid = StructId(self.structs.len() as u32);
+        if irregular {
+            self.abi_irregular_structs.insert(sid);
+        }
         self.structs.push(HirStructDef {
             name: name.clone(),
             fields,
             layout,
             is_union: false,
+            is_complete: true,
+            bitfields,
+            unnamed_bf_byte_offs,
+            member_order,
         });
         self.struct_by_name.insert(name, sid);
         let tid = TypeId(self.types.len() as u32);
         self.types.push(HirType::Struct(sid));
+        self.struct_type_ids.insert(sid, tid);
         tid
     }
 
-    /// Register a `union` where all fields reside at byte offset `0` and
-    /// `total_size = align_up(max_field_size, max_field_align)`.
+    /// Register a `union` with regular fields only (convenience wrapper around `register_union_with_members`).
     pub fn register_union(&mut self, name: String, fields: Vec<(String, TypeId)>) -> TypeId {
-        if let Some(&sid) = self.union_by_name.get(&name) {
-            for (idx, t) in self.types.iter().enumerate() {
-                if *t == HirType::Struct(sid) {
-                    return TypeId(idx as u32);
+        let members = fields
+            .into_iter()
+            .map(|(n, t)| HirAggMemberSpec::Regular(n, t))
+            .collect();
+        self.register_union_with_members(name, members)
+    }
+
+    /// Register or complete in place a `union` where all regular fields and bitfields reside at offset `0`.
+    pub fn register_union_with_members(
+        &mut self,
+        name: String,
+        members: Vec<HirAggMemberSpec>,
+    ) -> TypeId {
+        if let Some(&sid) = self.union_by_name.get(&name)
+            && self.structs[sid.0 as usize].is_complete
+        {
+            return self.type_id_for_struct(sid);
+        }
+
+        let mut fields: Vec<(String, TypeId)> = Vec::new();
+        let mut bitfields: Vec<HirBitfieldDef> = Vec::new();
+        let mut unnamed_bf_byte_offs: Vec<u32> = Vec::new();
+        let mut member_order: Vec<HirAggMemberRef> = Vec::new();
+        let mut max_align: u32 = 1;
+        let mut max_size: u32 = 0;
+        let union_packed = members
+            .iter()
+            .any(|m| matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked)));
+        let mut union_min_align: u32 = 1;
+        let mut pend_packed = false;
+        let mut pend_align: Option<u32> = None;
+        let mut irregular = false;
+
+        for m in members {
+            match m {
+                HirAggMemberSpec::LayoutAttr(attr) => match attr {
+                    HirAggLayoutAttr::StructPacked => {}
+                    HirAggLayoutAttr::StructAlign(n) => {
+                        union_min_align = union_min_align.max(n.max(1));
+                    }
+                    HirAggLayoutAttr::FieldPacked => pend_packed = true,
+                    HirAggLayoutAttr::FieldAlign(n) => {
+                        pend_align = Some(pend_align.unwrap_or(1).max(n.max(1)));
+                    }
+                },
+                HirAggMemberSpec::Regular(fname, ftid) => {
+                    let nat_align = self.align_of(ftid).max(1);
+                    let packed = std::mem::take(&mut pend_packed) || union_packed;
+                    let f_align = match (pend_align.take(), packed) {
+                        (Some(n), true) => n,
+                        (Some(n), false) => nat_align.max(n),
+                        (None, true) => 1,
+                        (None, false) => nat_align,
+                    };
+                    irregular |= f_align != nat_align || self.type_is_abi_irregular(ftid);
+                    max_align = max_align.max(f_align);
+                    max_size = max_size.max(self.size_of(ftid));
+                    let fidx = fields.len() as u16;
+                    fields.push((fname, ftid));
+                    member_order.push(HirAggMemberRef::RegularField(fidx));
+                }
+                HirAggMemberSpec::Bitfield {
+                    name: bf_name,
+                    base_ty,
+                    bit_width,
+                    is_signed,
+                    is_bool,
+                } => {
+                    if bf_name.is_none() {
+                        unnamed_bf_byte_offs.push(0);
+                    }
+                    if bit_width == 0 {
+                        continue;
+                    }
+                    let unit_bytes = self.size_of(base_ty).clamp(1, 8);
+                    let unit_align = self.align_of(base_ty).clamp(1, 8);
+                    if bf_name.is_some() || self.char_is_unsigned {
+                        max_align = max_align.max(unit_align);
+                    }
+                    max_size = max_size.max(unit_bytes);
+                    if let Some(fname) = bf_name {
+                        let bidx = bitfields.len() as u16;
+                        bitfields.push(HirBitfieldDef {
+                            name: fname,
+                            base_ty,
+                            container_byte_off: 0,
+                            container_ty: Self::unsigned_container_for_bytes(unit_bytes),
+                            bit_offset_in_container: 0,
+                            bit_width,
+                            is_signed,
+                            is_bool,
+                        });
+                        member_order.push(HirAggMemberRef::Bitfield(bidx));
+                    }
                 }
             }
         }
-        let max_align = fields
-            .iter()
-            .map(|&(_, tid)| self.align_of(tid))
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let max_size = fields
-            .iter()
-            .map(|&(_, tid)| self.size_of(tid))
-            .max()
-            .unwrap_or(0);
+
+        irregular |= union_min_align > max_align;
+        let max_align = max_align.max(union_min_align);
         let total_size = align_up(max_size, max_align);
         let layout = StructLayout {
             field_offsets: vec![0; fields.len()],
@@ -341,16 +925,42 @@ impl HirTypeTable {
             total_size,
             align: max_align,
         };
+
+        if let Some(&sid) = self.union_by_name.get(&name) {
+            if irregular {
+                self.abi_irregular_structs.insert(sid);
+            }
+            self.structs[sid.0 as usize] = HirStructDef {
+                name,
+                fields,
+                layout,
+                is_union: true,
+                is_complete: true,
+                bitfields,
+                unnamed_bf_byte_offs,
+                member_order,
+            };
+            return self.type_id_for_struct(sid);
+        }
+
         let sid = StructId(self.structs.len() as u32);
+        if irregular {
+            self.abi_irregular_structs.insert(sid);
+        }
         self.structs.push(HirStructDef {
             name: name.clone(),
             fields,
             layout,
             is_union: true,
+            is_complete: true,
+            bitfields,
+            unnamed_bf_byte_offs,
+            member_order,
         });
         self.union_by_name.insert(name, sid);
         let tid = TypeId(self.types.len() as u32);
         self.types.push(HirType::Struct(sid));
+        self.struct_type_ids.insert(sid, tid);
         tid
     }
 
@@ -416,7 +1026,11 @@ impl HirTypeTable {
     /// and padded aggregates).
     fn classify_aapcs64_hfa_struct(&self, sid: StructId) -> Option<(HirType, u32)> {
         let sdef = &self.structs[sid.0 as usize];
-        if sdef.fields.is_empty() || sdef.fields.iter().any(|(nm, _)| nm == "__empty_pad") {
+        if !sdef.bitfields.is_empty()
+            || !sdef.unnamed_bf_byte_offs.is_empty()
+            || sdef.fields.is_empty()
+            || sdef.fields.iter().any(|(nm, _)| nm == "__empty_pad")
+        {
             return None;
         }
         let mut common_fp: Option<HirType> = None;
@@ -471,6 +1085,12 @@ impl HirTypeTable {
             }
             let foff = base_off + sdef.layout.field_offsets[i];
             self.collect_type_leaves(ftid, foff, out);
+        }
+        for bf in &sdef.bitfields {
+            out.push((base_off + bf.container_byte_off, HirType::U32));
+        }
+        for &uoff in &sdef.unnamed_bf_byte_offs {
+            out.push((base_off + uoff, HirType::U32));
         }
     }
 
@@ -562,9 +1182,33 @@ impl HirTypeTable {
         let mut names: Vec<String> = self
             .structs
             .iter()
-            .map(|s| s.name.clone())
+            .filter_map(|s| {
+                // Exclude bare C `struct`/`union` tags that are NOT `typedef`s when a file-scope
+                // function, global variable, or enumerator shares the exact same identifier
+                // (e.g. POSIX `struct stat` + `int stat(...)`, `struct sigaction` + `int sigaction(...)`).
+                let is_td = self.typedefs.contains_key(&s.name) || s.name == "dim3";
+                if !is_td
+                    && (self.value_sym_types.contains_key(&s.name)
+                        || self.func_ret_types.contains_key(&s.name)
+                        || self.enum_consts.contains_key(&s.name))
+                {
+                    None
+                } else {
+                    Some(s.name.clone())
+                }
+            })
             .chain(self.typedefs.keys().cloned())
-            .chain(self.enum_tags.iter().cloned())
+            .chain(self.enum_tags.iter().filter_map(|e| {
+                if !self.typedefs.contains_key(e)
+                    && (self.value_sym_types.contains_key(e)
+                        || self.func_ret_types.contains_key(e)
+                        || self.enum_consts.contains_key(e))
+                {
+                    None
+                } else {
+                    Some(e.clone())
+                }
+            }))
             .collect();
         names.sort_unstable();
         names.dedup();
@@ -585,8 +1229,33 @@ impl HirTypeTable {
                 if let Some(&tid) = type_subst.get(n) {
                     return Ok(tid);
                 }
+                if let Some(reason) = self.poisoned_typedefs.get(n) {
+                    return Err(format!("cannot use `{n}`: {reason}"));
+                }
                 if let Some(&tid) = self.typedefs.get(n) {
                     return Ok(tid);
+                }
+                if n == "__gpucc_aarch64_va_list" {
+                    return Ok(self.va_list_aarch64_ty);
+                }
+                if n == "__gpucc_x86_64_va_list" {
+                    return Ok(self.va_list_x86_64_ty);
+                }
+                if n == "long double" {
+                    return Ok(self.long_double_ty());
+                }
+                if n == "__gpucc_aarch64_long_double" {
+                    return Ok(self.long_double_binary128_ty);
+                }
+                if n == "__gpucc_x86_64_long_double" {
+                    return Ok(self.long_double_x87_ty);
+                }
+                if n == "__builtin_va_list" {
+                    return Ok(if self.char_is_unsigned {
+                        self.va_list_aarch64_ty
+                    } else {
+                        self.va_list_x86_64_ty
+                    });
                 }
                 if n == "char" {
                     return Ok(self.plain_char());
@@ -594,33 +1263,41 @@ impl HirTypeTable {
                 if let Some(tid) = resolve_builtin_c99_type(n) {
                     return Ok(tid);
                 }
-                if n.starts_with("enum ") {
-                    return Ok(Self::I32);
+                if let Some(ename) = n.strip_prefix("enum ") {
+                    if !ename.is_empty() {
+                        self.register_enum_tag(ename.to_string());
+                        return Ok(self.enum_underlying.get(ename).copied().unwrap_or(Self::U32));
+                    }
+                    return Ok(Self::U32);
                 }
                 if let Some(uname) = n.strip_prefix("union ") {
                     if let Some(&sid) = self.union_by_name.get(uname) {
-                        for (idx, t) in self.types.iter().enumerate() {
-                            if *t == HirType::Struct(sid) {
-                                return Ok(TypeId(idx as u32));
-                            }
-                        }
+                        return Ok(self.type_id_for_struct(sid));
                     }
-                    return Err(format!("unknown union `{uname}`"));
+                    // C99 §6.7.2.3: forward reference `union Tag` declares an incomplete union!
+                    return Ok(self.ensure_incomplete_union(uname.to_string()));
                 }
-                let clean = n.strip_prefix("struct ").unwrap_or(n);
+                if let Some(sname) = n.strip_prefix("struct ") {
+                    if let Some(&sid) = self.struct_by_name.get(sname) {
+                        return Ok(self.type_id_for_struct(sid));
+                    }
+                    // C99 §6.7.2.3: forward reference `struct Tag` (e.g. `typedef struct Tag Alias;`
+                    // or `int f(struct Tag *p);`) declares an incomplete struct completed in place later!
+                    return Ok(self.ensure_incomplete_struct(sname.to_string()));
+                }
                 if let Some(&sid) = self
                     .struct_by_name
-                    .get(clean)
-                    .or_else(|| self.union_by_name.get(clean))
+                    .get(n.as_str())
+                    .or_else(|| self.union_by_name.get(n.as_str()))
                 {
-                    for (idx, t) in self.types.iter().enumerate() {
-                        if *t == HirType::Struct(sid) {
-                            return Ok(TypeId(idx as u32));
-                        }
-                    }
+                    return Ok(self.type_id_for_struct(sid));
                 }
-                if self.enum_tags.contains(clean) {
-                    return Ok(Self::I32);
+                if self.enum_tags.contains(n.as_str()) {
+                    return Ok(self
+                        .enum_underlying
+                        .get(n.as_str())
+                        .copied()
+                        .unwrap_or(Self::U32));
                 }
                 Err(format!("unknown type `{n}`"))
             }
@@ -644,7 +1321,13 @@ impl HirTypeTable {
                 let ret_ty = self.resolve_parsed_type(ret, type_subst)?;
                 let mut param_tys = Vec::with_capacity(params.len());
                 for p in params {
-                    param_tys.push(self.resolve_parsed_type(p, type_subst)?);
+                    let mut pty = self.resolve_parsed_type(p, type_subst)?;
+                    // C99 §6.7.5.3p7: array parameters (including typedef'd array types such as
+                    // SysV AMD64 `va_list` = `__va_list_tag[1]` or `jmp_buf`) decay to pointers!
+                    if let HirType::Array { elem, .. } = *self.get(pty) {
+                        pty = self.intern_ptr(elem);
+                    }
+                    param_tys.push(pty);
                 }
                 Ok(self.intern_fn_ptr(HirFnSig {
                     ret: ret_ty,
@@ -772,6 +1455,13 @@ pub enum HirOpKind {
     ConstInt(i64),
     ConstFloat(f32),
     ConstDouble(f64),
+    /// x86-64 `long double` literal (x87 extended precision). It only exists until `coerce_op`
+    /// folds it into a `double` / `float` / integer constant; a survivor is a value use of the
+    /// unimplemented x87 format and is rejected by the function-level validation.
+    X87LongDoubleLit {
+        negative: bool,
+        value: crate::expr_ansv::X87Const,
+    },
     StringAddr(u32), // index into `HirModule::rodata_strings`
     GlobalVar(String),
     FuncAddr(String),
@@ -794,6 +1484,11 @@ pub enum HirOpKind {
         val: HirOpId,
     },
     AtomicFetchAdd {
+        ptr: HirOpId,
+        val: HirOpId,
+    },
+    /// `old = atomic_exchange(ptr, val)` (`__sync_lock_test_and_set`, `__atomic_exchange_n`).
+    AtomicXchg {
         ptr: HirOpId,
         val: HirOpId,
     },
@@ -1250,6 +1945,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         )
         .ok_or_else(|| format!("invalid return type on `{}`", rf.name))?;
         let ret_ty = types.resolve_parsed_type(&ret_spec, &empty_subst)?;
+        types.func_ret_types.insert(rf.name.clone(), ret_ty);
         let (params, variadic) = parse_param_list(
             &tu.src,
             &tu.tokens,
@@ -1305,6 +2001,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         func: HirFunc,
         local_types: HirTypeTable,
         local_strings: Vec<String>,
+        local_static_globals: Vec<HirGlobalVar>,
         local_insts: Vec<InstantiationKey>,
         local_tmpl_calls: usize,
         local_has_cuda_launches: bool,
@@ -1318,6 +2015,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
             let mut local_types = types.clone();
             let mut extra_sigs = HashMap::new();
             let mut local_strings = Vec::new();
+            let mut local_static_globals = Vec::new();
             let mut local_insts = Vec::new();
             let mut local_tmpl_calls = 0usize;
             let mut local_has_cuda_launches = false;
@@ -1325,6 +2023,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
             let seq = SequentialBackend;
             let func = if concrete_spans.len() > 1 {
                 let mut ctx = LoweringCtx {
+                    fn_name: &rf.name,
                     types: &mut local_types,
                     tus: &tus,
                     templates: &templates,
@@ -1336,6 +2035,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     base_func_sigs: &func_sigs,
                     extra_func_sigs: &mut extra_sigs,
                     rodata_strings: &mut local_strings,
+                    local_static_globals: &mut local_static_globals,
                     instantiation_requests: &mut local_insts,
                     total_template_calls: &mut local_tmpl_calls,
                     has_cuda_launches: &mut local_has_cuda_launches,
@@ -1357,6 +2057,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 )?
             } else {
                 let mut ctx = LoweringCtx {
+                    fn_name: &rf.name,
                     types: &mut local_types,
                     tus: &tus,
                     templates: &templates,
@@ -1368,6 +2069,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     base_func_sigs: &func_sigs,
                     extra_func_sigs: &mut extra_sigs,
                     rodata_strings: &mut local_strings,
+                    local_static_globals: &mut local_static_globals,
                     instantiation_requests: &mut local_insts,
                     total_template_calls: &mut local_tmpl_calls,
                     has_cuda_launches: &mut local_has_cuda_launches,
@@ -1392,6 +2094,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 func,
                 local_types,
                 local_strings,
+                local_static_globals,
                 local_insts,
                 local_tmpl_calls,
                 local_has_cuda_launches,
@@ -1422,7 +2125,12 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 &mut item.func,
                 &mut item.local_insts,
                 &mut item.local_auto_externs,
+                &mut item.local_static_globals,
             );
+        }
+        for g in item.local_static_globals {
+            global_tys.insert(g.name.clone(), g.ty);
+            globals.push(g);
         }
         if !item.local_strings.is_empty() {
             let str_base = rodata_strings.len() as u32;
@@ -1492,6 +2200,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 let mut local_types = types.clone();
                 let mut extra_sigs = HashMap::new();
                 let mut local_strings = Vec::new();
+                let mut local_static_globals = Vec::new();
                 let mut local_insts = Vec::new();
                 let mut local_tmpl_calls = 0usize;
                 let mut local_has_cuda_launches = false;
@@ -1499,6 +2208,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 let seq = SequentialBackend;
                 let func = if to_instantiate.len() > 1 {
                     let mut ctx = LoweringCtx {
+                        fn_name: mangled,
                         types: &mut local_types,
                         tus: &tus,
                         templates: &templates,
@@ -1510,6 +2220,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                         base_func_sigs: &func_sigs,
                         extra_func_sigs: &mut extra_sigs,
                         rodata_strings: &mut local_strings,
+                        local_static_globals: &mut local_static_globals,
                         instantiation_requests: &mut local_insts,
                         total_template_calls: &mut local_tmpl_calls,
                         has_cuda_launches: &mut local_has_cuda_launches,
@@ -1531,6 +2242,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     )?
                 } else {
                     let mut ctx = LoweringCtx {
+                        fn_name: mangled,
                         types: &mut local_types,
                         tus: &tus,
                         templates: &templates,
@@ -1542,6 +2254,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                         base_func_sigs: &func_sigs,
                         extra_func_sigs: &mut extra_sigs,
                         rodata_strings: &mut local_strings,
+                        local_static_globals: &mut local_static_globals,
                         instantiation_requests: &mut local_insts,
                         total_template_calls: &mut local_tmpl_calls,
                         has_cuda_launches: &mut local_has_cuda_launches,
@@ -1566,6 +2279,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     func,
                     local_types,
                     local_strings,
+                    local_static_globals,
                     local_insts,
                     local_tmpl_calls,
                     local_has_cuda_launches,
@@ -1590,7 +2304,12 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     &mut item.func,
                     &mut item.local_insts,
                     &mut item.local_auto_externs,
+                    &mut item.local_static_globals,
                 );
+            }
+            for g in item.local_static_globals {
+                global_tys.insert(g.name.clone(), g.ty);
+                globals.push(g);
             }
             if !item.local_strings.is_empty() {
                 let str_base = rodata_strings.len() as u32;
@@ -1625,6 +2344,10 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         instantiated_names,
     };
 
+    if let Some(err) = types.layout_errors.first() {
+        return Err(err.clone());
+    }
+
     Ok(HirModule {
         types,
         globals,
@@ -1639,6 +2362,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
 
 /// Merge function-local types (`Array`, `FnPtr`, local `struct`/`union`) created during parallel
 /// function lowering back into the module-level `HirTypeTable` with deterministic ID remapping.
+#[allow(clippy::too_many_arguments)]
 fn merge_func_local_types(
     dst_types: &mut HirTypeTable,
     base_types_len: usize,
@@ -1648,6 +2372,7 @@ fn merge_func_local_types(
     func: &mut HirFunc,
     local_insts: &mut [InstantiationKey],
     local_auto_externs: &mut [HirExternFunc],
+    local_static_globals: &mut [HirGlobalVar],
 ) {
     let mut struct_remap: Vec<StructId> = (0..base_structs_len as u32).map(StructId).collect();
     for sdef in &local_types.structs[base_structs_len..] {
@@ -1682,6 +2407,7 @@ fn merge_func_local_types(
                 let m_sid = struct_remap[sid.0 as usize];
                 let tid = TypeId(dst_types.types.len() as u32);
                 dst_types.types.push(HirType::Struct(m_sid));
+                dst_types.struct_type_ids.insert(m_sid, tid);
                 tid
             }
             HirType::FnPtr(sig_idx) => {
@@ -1707,12 +2433,20 @@ fn merge_func_local_types(
         type_remap.push(mapped);
     }
 
-    // Remap fields inside newly added local struct/union definitions.
+    // Remap fields and bitfields inside newly added local struct/union definitions.
     for s_idx in base_structs_len..local_types.structs.len() {
         let dst_sid = struct_remap[s_idx].0 as usize;
         for (_, fty) in &mut dst_types.structs[dst_sid].fields {
             if (fty.0 as usize) < type_remap.len() {
                 *fty = type_remap[fty.0 as usize];
+            }
+        }
+        for bf in &mut dst_types.structs[dst_sid].bitfields {
+            if (bf.base_ty.0 as usize) < type_remap.len() {
+                bf.base_ty = type_remap[bf.base_ty.0 as usize];
+            }
+            if (bf.container_ty.0 as usize) < type_remap.len() {
+                bf.container_ty = type_remap[bf.container_ty.0 as usize];
             }
         }
     }
@@ -1772,6 +2506,9 @@ fn merge_func_local_types(
         for ta in &mut ik.type_args {
             map_ty(ta);
         }
+    }
+    for g in local_static_globals {
+        map_ty(&mut g.ty);
     }
 }
 
@@ -1897,115 +2634,127 @@ fn scan_top_level_items<B: ComputeBackend>(
             continue;
         }
 
-        // 1a. `enum [Name] { ... } [var [= init]];`
+        // 1a. Bare forward tag declaration: `struct Tag;`, `union Tag;`, or `enum Tag;`
+        if matches!(tk, TokKind::KwStruct | TokKind::KwUnion | TokKind::KwEnum)
+            && i + 2 < n
+            && tu.tokens.kinds[i + 1] == TokKind::Ident
+            && tu.tokens.kinds[i + 2] == TokKind::Semi
+        {
+            let tag = tu.tokens.text(tu.src, i + 1).to_string();
+            match tk {
+                TokKind::KwStruct => {
+                    types.ensure_incomplete_struct(tag);
+                }
+                TokKind::KwUnion => {
+                    types.ensure_incomplete_union(tag);
+                }
+                TokKind::KwEnum => {
+                    types.register_enum_tag(tag);
+                }
+                _ => {}
+            }
+            i += 3;
+            continue;
+        }
+
+        // 1b. `enum [Name] { ... } [var [= init], ...];`
         if tk == TokKind::KwEnum
             && ((i + 1 < n && tu.tokens.kinds[i + 1] == TokKind::LBrace)
                 || (i + 2 < n
                     && tu.tokens.kinds[i + 1] == TokKind::Ident
                     && tu.tokens.kinds[i + 2] == TokKind::LBrace))
         {
-            let (_ety, after_brace) =
+            let (ety, after_brace) =
                 parse_enum_def(tu.src, &tu.tokens, &tu.dyck, i, types)?;
             i = after_brace;
             if i < n && tu.tokens.kinds[i] == TokKind::Semi {
                 i += 1;
                 continue;
             }
-            // Inline global variable of enum type: `enum { A = 1 } g_mode = A;`
-            let mut semi = i;
-            while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
-            {
-                semi += 1;
-            }
-            if semi < n {
-                let mut eq_pos = None;
-                for k in i..semi {
-                    if tu.dyck.depth[k] == 0 && tu.tokens.kinds[k] == TokKind::Assign {
-                        eq_pos = Some(k);
-                        break;
-                    }
-                }
-                let lhs_end = eq_pos.unwrap_or(semi);
-                let (gname, gty) = parse_sub_declarator_with_base(
-                    tu.src,
-                    &tu.tokens,
-                    &tu.dyck,
-                    i,
-                    lhs_end,
-                    HirTypeTable::I32,
-                    types,
-                )?;
-                let mut init_bytes = vec![0u8; types.size_of(gty).max(1) as usize];
-                if let Some(eq) = eq_pos {
-                    let v = eval_const_int_tokens(tu.src, &tu.tokens, &tu.dyck, eq + 1, semi, types)?;
-                    if init_bytes.len() == 4 {
-                        init_bytes.copy_from_slice(&(v as i32).to_le_bytes());
-                    }
-                }
-                let all_z = init_bytes.iter().all(|&b| b == 0);
-                globals.push(HirGlobalVar {
-                    name: gname,
-                    ty: gty,
-                    linkage: SymLinkage::Global,
-                    section: if all_z {
-                        GlobalSectionKind::Bss
-                    } else {
-                        GlobalSectionKind::Data
-                    },
-                    size: types.size_of(gty).max(1),
-                    align: types.align_of(gty).max(1),
-                    init_bytes,
-                    relocs: Vec::new(),
-                });
-                i = semi + 1;
-                continue;
-            }
-        }
-
-        // 1b. `struct Name { ... };` or `union Name { ... };`
-        if matches!(tk, TokKind::KwStruct | TokKind::KwUnion)
-            && i + 2 < n
-            && tu.tokens.kinds[i + 1] == TokKind::Ident
-            && tu.tokens.kinds[i + 2] == TokKind::LBrace
-        {
-            let is_union = tk == TokKind::KwUnion;
-            let sname = tu.tokens.text(&tu.src, i + 1).to_string();
-            let open_brace = i + 2;
-            let close_brace = tu.dyck.match_idx[open_brace] as usize;
-            let fields =
-                parse_aggregate_fields(tu.src, &tu.tokens, &tu.dyck, open_brace, types, &empty_subst)?;
-            let agg_tid = if is_union {
-                types.register_union(sname, fields)
-            } else {
-                types.register_struct(sname, fields, backend)
-            };
-            i = close_brace + 1;
-            if i < n && tu.tokens.kinds[i] == TokKind::Semi {
-                i += 1;
-                continue;
-            }
-            // Optional trailing global variable declaration `struct S { ... } g_s;`
             let mut semi = i;
             while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
             {
                 semi += 1;
             }
             if semi < n && semi > i {
-                let (gname, gty) = parse_sub_declarator_with_base(
-                    tu.src, &tu.tokens, &tu.dyck, i, semi, agg_tid, types,
+                parse_globals_with_base(
+                    tu.src,
+                    &tu.tokens,
+                    &tu.dyck,
+                    i,
+                    semi,
+                    ety,
+                    false,
+                    false,
+                    SymLinkage::Global,
+                    types,
+                    globals,
                 )?;
-                let sz = types.size_of(gty).max(1);
-                let al = types.align_of(gty).max(1);
-                globals.push(HirGlobalVar {
-                    name: gname,
-                    ty: gty,
-                    linkage: SymLinkage::Global,
-                    section: GlobalSectionKind::Bss,
-                    size: sz,
-                    align: al,
-                    init_bytes: vec![0u8; sz as usize],
-                    relocs: Vec::new(),
-                });
+                i = semi + 1;
+                continue;
+            }
+        }
+
+        // 1c. `struct [Name] { ... } [var [= init], ...];` or `union [Name] { ... } [var [= init], ...];`
+        if matches!(tk, TokKind::KwStruct | TokKind::KwUnion)
+            && ((i + 1 < n && tu.tokens.kinds[i + 1] == TokKind::LBrace)
+                || (i + 2 < n
+                    && tu.tokens.kinds[i + 1] == TokKind::Ident
+                    && tu.tokens.kinds[i + 2] == TokKind::LBrace))
+        {
+            let is_union = tk == TokKind::KwUnion;
+            let (sname, open_brace) = if tu.tokens.kinds[i + 1] == TokKind::Ident {
+                (tu.tokens.text(tu.src, i + 1).to_string(), i + 2)
+            } else {
+                let id = *anon_counter;
+                *anon_counter += 1;
+                (format!("__anon_top_{id}"), i + 1)
+            };
+            if is_union {
+                types.ensure_incomplete_union(sname.clone());
+            } else {
+                types.ensure_incomplete_struct(sname.clone());
+            }
+            let close_brace = tu.dyck.match_idx[open_brace] as usize;
+            let members = parse_aggregate_members(
+                tu.src,
+                &tu.tokens,
+                &tu.dyck,
+                open_brace,
+                types,
+                &empty_subst,
+                anon_counter,
+                backend,
+            )?;
+            let agg_tid = if is_union {
+                types.register_union_with_members(sname, members)
+            } else {
+                types.register_struct_with_members(sname, members, backend)
+            };
+            i = close_brace + 1;
+            if i < n && tu.tokens.kinds[i] == TokKind::Semi {
+                i += 1;
+                continue;
+            }
+            let mut semi = i;
+            while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
+            {
+                semi += 1;
+            }
+            if semi < n && semi > i {
+                parse_globals_with_base(
+                    tu.src,
+                    &tu.tokens,
+                    &tu.dyck,
+                    i,
+                    semi,
+                    agg_tid,
+                    false,
+                    false,
+                    SymLinkage::Global,
+                    types,
+                    globals,
+                )?;
                 i = semi + 1;
             }
             continue;
@@ -2124,28 +2873,83 @@ fn scan_top_level_items<B: ComputeBackend>(
             continue;
         }
 
-        // Also support `static struct/union { ... } g_var [= ...];` at top level!
-        if matches!(tu.tokens.kinds[i], TokKind::KwStruct | TokKind::KwUnion)
-            && ((i + 1 < n && tu.tokens.kinds[i + 1] == TokKind::LBrace)
-                || (i + 2 < n
-                    && tu.tokens.kinds[i + 1] == TokKind::Ident
-                    && tu.tokens.kinds[i + 2] == TokKind::LBrace))
+        // Also support `[static|extern] [const|volatile] struct/union/enum [Tag] { ... } g_var [= ...], ...;` at top level!
+        let mut agg_kw = i;
+        let mut base_is_const = false;
+        while agg_kw < n && matches!(tu.tokens.kinds[agg_kw], TokKind::KwConst | TokKind::KwVolatile)
         {
-            let is_union = tu.tokens.kinds[i] == TokKind::KwUnion;
-            let (tag_name, open_brace) = if tu.tokens.kinds[i + 1] == TokKind::Ident {
-                (tu.tokens.text(tu.src, i + 1).to_string(), i + 2)
+            if tu.tokens.kinds[agg_kw] == TokKind::KwConst {
+                base_is_const = true;
+            }
+            agg_kw += 1;
+        }
+        if agg_kw < n
+            && tu.tokens.kinds[agg_kw] == TokKind::KwEnum
+            && ((agg_kw + 1 < n && tu.tokens.kinds[agg_kw + 1] == TokKind::LBrace)
+                || (agg_kw + 2 < n
+                    && tu.tokens.kinds[agg_kw + 1] == TokKind::Ident
+                    && tu.tokens.kinds[agg_kw + 2] == TokKind::LBrace))
+        {
+            let (ety, after_brace) =
+                parse_enum_def(tu.src, &tu.tokens, &tu.dyck, agg_kw, types)?;
+            let mut semi = after_brace;
+            while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
+            {
+                semi += 1;
+            }
+            if semi > after_brace && semi < n {
+                parse_globals_with_base(
+                    tu.src,
+                    &tu.tokens,
+                    &tu.dyck,
+                    after_brace,
+                    semi,
+                    ety,
+                    base_is_const,
+                    has_extern,
+                    linkage,
+                    types,
+                    globals,
+                )?;
+            }
+            i = (semi + 1).min(n);
+            continue;
+        }
+        if agg_kw < n
+            && matches!(tu.tokens.kinds[agg_kw], TokKind::KwStruct | TokKind::KwUnion)
+            && ((agg_kw + 1 < n && tu.tokens.kinds[agg_kw + 1] == TokKind::LBrace)
+                || (agg_kw + 2 < n
+                    && tu.tokens.kinds[agg_kw + 1] == TokKind::Ident
+                    && tu.tokens.kinds[agg_kw + 2] == TokKind::LBrace))
+        {
+            let is_union = tu.tokens.kinds[agg_kw] == TokKind::KwUnion;
+            let (tag_name, open_brace) = if tu.tokens.kinds[agg_kw + 1] == TokKind::Ident {
+                (tu.tokens.text(tu.src, agg_kw + 1).to_string(), agg_kw + 2)
             } else {
                 let id = *anon_counter;
                 *anon_counter += 1;
-                (format!("__anon_top_{id}"), i + 1)
+                (format!("__anon_top_{id}"), agg_kw + 1)
             };
-            let close_brace = tu.dyck.match_idx[open_brace] as usize;
-            let fields =
-                parse_aggregate_fields(tu.src, &tu.tokens, &tu.dyck, open_brace, types, &empty_subst)?;
-            let agg_tid = if is_union {
-                types.register_union(tag_name, fields)
+            if is_union {
+                types.ensure_incomplete_union(tag_name.clone());
             } else {
-                types.register_struct(tag_name, fields, backend)
+                types.ensure_incomplete_struct(tag_name.clone());
+            }
+            let close_brace = tu.dyck.match_idx[open_brace] as usize;
+            let members = parse_aggregate_members(
+                tu.src,
+                &tu.tokens,
+                &tu.dyck,
+                open_brace,
+                types,
+                &empty_subst,
+                anon_counter,
+                backend,
+            )?;
+            let agg_tid = if is_union {
+                types.register_union_with_members(tag_name, members)
+            } else {
+                types.register_struct_with_members(tag_name, members, backend)
             };
             let mut semi = close_brace + 1;
             while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
@@ -2153,27 +2957,19 @@ fn scan_top_level_items<B: ComputeBackend>(
                 semi += 1;
             }
             if semi > close_brace + 1 && semi < n {
-                let (gname, gty) = parse_sub_declarator_with_base(
+                parse_globals_with_base(
                     tu.src,
                     &tu.tokens,
                     &tu.dyck,
                     close_brace + 1,
                     semi,
                     agg_tid,
-                    types,
-                )?;
-                let sz = types.size_of(gty).max(1);
-                let al = types.align_of(gty).max(1);
-                globals.push(HirGlobalVar {
-                    name: gname,
-                    ty: gty,
+                    base_is_const,
+                    has_extern,
                     linkage,
-                    section: GlobalSectionKind::Bss,
-                    size: sz,
-                    align: al,
-                    init_bytes: vec![0u8; sz as usize],
-                    relocs: Vec::new(),
-                });
+                    types,
+                    globals,
+                )?;
             }
             i = (semi + 1).min(n);
             continue;
@@ -2236,10 +3032,29 @@ fn scan_top_level_items<B: ComputeBackend>(
             continue;
         }
 
-        let lparen = first_top_lparen.unwrap();
-        let name_tok = lparen - 1;
+        let first_lp = first_top_lparen.unwrap();
+        // Support both `RetType fn_name(Params...)` AND macro-guarded parenthesized
+        // function declarator names `RetType (fn_name)(Params...)`!
+        let (name_tok, ret_range, lparen) = if first_lp + 3 < n
+            && tu.tokens.kinds[first_lp + 1] == TokKind::Ident
+            && tu.dyck.match_idx[first_lp] as usize == first_lp + 2
+            && tu.tokens.kinds[first_lp + 3] == TokKind::LParen
+        {
+            (first_lp + 1, (i, first_lp), first_lp + 3)
+        } else {
+            (first_lp - 1, (i, first_lp - 1), first_lp)
+        };
         let name = tu.tokens.text(&tu.src, name_tok).to_string();
-        let ret_range = (i, name_tok);
+        if let Some(rspec) = try_parse_type_slice(
+            tu.src,
+            &tu.tokens,
+            ret_range.0,
+            ret_range.1,
+            &types.known_struct_names(),
+        ) && let Ok(rty) = types.resolve_parsed_type(&rspec, &empty_subst)
+        {
+            types.func_ret_types.insert(name.clone(), rty);
+        }
         let rparen = tu.dyck.match_idx[lparen] as usize;
         let mut after_params = rparen + 1;
         while let Some(after_attr) =
@@ -2583,6 +3398,7 @@ fn parse_param_list(
 }
 
 struct LoweringCtx<'a, B: ComputeBackend> {
+    fn_name: &'a str,
     types: &'a mut HirTypeTable,
     tus: &'a [ParsedTu<'a>],
     templates: &'a [TemplateBlueprint],
@@ -2594,6 +3410,7 @@ struct LoweringCtx<'a, B: ComputeBackend> {
     base_func_sigs: &'a HashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
     extra_func_sigs: &'a mut HashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
     rodata_strings: &'a mut Vec<String>,
+    local_static_globals: &'a mut Vec<HirGlobalVar>,
     instantiation_requests: &'a mut Vec<InstantiationKey>,
     total_template_calls: &'a mut usize,
     has_cuda_launches: &'a mut bool,
@@ -2610,6 +3427,24 @@ impl<'a, B: ComputeBackend> LoweringCtx<'a, B> {
     }
 }
 
+/// First ordinal of function-local anonymous aggregate names (file scope counts up from 0).
+const LOCAL_ANON_COUNTER_BASE: u32 = 0x4000_0000;
+
+struct ActiveSwitch {
+    cases: Vec<(i64, u32)>,
+    default_offset: Option<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum RuntimeInitPlace {
+    Typed { ty: TypeId, byte_off: u32 },
+    Bitfield {
+        sid: StructId,
+        bf_idx: u16,
+        struct_byte_off: u32,
+    },
+}
+
 struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     src: &'a str,
     tokens: &'a TokTable,
@@ -2619,6 +3454,7 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     ctx: &'a mut LoweringCtx<'b, B>,
     exec_space: ExecSpace,
     ret_ty: TypeId,
+    sret_sym: Option<HirSymId>,
     symbols: Vec<HirSymbol>,
     ops: Vec<HirOp>,
     call_args: Vec<HirOpId>,
@@ -2626,13 +3462,18 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     block_items: Vec<HirStmtId>,
     /// Function-scope `goto` labels: name -> (label id, defined by a `name:` statement yet?).
     labels: HashMap<String, (u32, bool)>,
+    synth_label_counter: u32,
+    active_switches: Vec<ActiveSwitch>,
     inline_asms: Vec<HirInlineAsm>,
     pending_pre_stmts: Vec<HirStmtId>,
     /// Flat scope + AST node parent forest fed into Pass 4 Tarjan-Vishkin Euler-tour scan!
     ast_parents: Vec<u32>,
     ast_is_scope: Vec<bool>,
     scope_decls: Vec<HashMap<String, HirSymId>>,
+    local_static_scopes: Vec<HashMap<String, (String, TypeId)>>,
+    local_extern_vars: HashMap<String, TypeId>,
     local_anon_counter: u32,
+    local_static_counter: u32,
 }
 
 impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
@@ -2643,6 +3484,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             .push(parent_scope.map(|s| s.0).unwrap_or(NO_NODE));
         self.ast_is_scope.push(true);
         self.scope_decls.push(HashMap::new());
+        self.local_static_scopes.push(HashMap::new());
         id
     }
 
@@ -2651,6 +3493,15 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.ast_parents.push(enclosing_scope.0);
         self.ast_is_scope.push(false);
         self.scope_decls.push(HashMap::new());
+        self.local_static_scopes.push(HashMap::new());
+        id
+    }
+
+    fn alloc_synth_label(&mut self) -> u32 {
+        // Reserve IDs starting at `1 << 20` so synthetic `case`/`default` labels never collide
+        // with user `goto` label IDs `0, 1, 2, ...` allocated via `self.labels.len()`.
+        let id = (1u32 << 20) + self.synth_label_counter;
+        self.synth_label_counter += 1;
         id
     }
 
@@ -2682,16 +3533,40 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             storage,
         });
         if !name.is_empty() {
+            self.ctx.types.value_sym_types.insert(name.clone(), ty);
             self.scope_decls[scope.0 as usize].insert(name, sym);
         }
         sym
     }
 
-    /// Resolve identifier by walking parent pointers of the lexical scope forest.
-    fn lookup_sym(&self, name: &str, mut scope: HirScopeId) -> Option<HirSymId> {
+    fn register_local_static_var(
+        &mut self,
+        orig_name: String,
+        mangled_name: String,
+        ty: TypeId,
+        scope: HirScopeId,
+    ) {
+        self.ctx.types.value_sym_types.insert(orig_name.clone(), ty);
+        self.ctx
+            .types
+            .value_sym_types
+            .insert(mangled_name.clone(), ty);
+        self.local_static_scopes[scope.0 as usize].insert(orig_name, (mangled_name, ty));
+    }
+
+    /// Resolve identifier to either an auto/param `Ok(HirSymId)` or a block-scoped `static` `Err((mangled_sym, ty))`
+    /// by walking lexical parent pointers so inner scopes properly shadow outer scopes!
+    fn lookup_local_binding(
+        &self,
+        name: &str,
+        mut scope: HirScopeId,
+    ) -> Option<Result<HirSymId, (String, TypeId)>> {
         loop {
             if let Some(&sym) = self.scope_decls[scope.0 as usize].get(name) {
-                return Some(sym);
+                return Some(Ok(sym));
+            }
+            if let Some((mangled, ty)) = self.local_static_scopes[scope.0 as usize].get(name) {
+                return Some(Err((mangled.clone(), *ty)));
             }
             let p = self.ast_parents[scope.0 as usize];
             if p == NO_NODE {
@@ -2699,6 +3574,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             scope = HirScopeId(p);
         }
+    }
+
+    fn lookup_global_or_extern(&self, name: &str) -> Option<TypeId> {
+        self.local_extern_vars
+            .get(name)
+            .copied()
+            .or_else(|| self.ctx.global_tys.get(name).copied())
     }
 
     fn push_op(&mut self, kind: HirOpKind, ty: TypeId) -> HirOpId {
@@ -2725,6 +3607,34 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         for k in self.type_subst.keys() {
             self.known_types.push(k.clone());
         }
+        self.known_types.sort_unstable();
+        self.known_types.dedup();
+    }
+
+    /// Scope-filtered `known_types` for expression parsing: excludes any identifier shadowed by an
+    /// in-scope local variable/parameter, and excludes bare non-`typedef` struct/enum tags that
+    /// collide with declared functions or globals (e.g. `(stat)(path, &st)` vs `struct stat`).
+    fn expr_known_types(&self, scope: HirScopeId) -> Vec<String> {
+        self.known_types
+            .iter()
+            .filter(|name| {
+                if self.lookup_local_binding(name, scope).is_some() {
+                    return false;
+                }
+                let is_real_typedef = self.ctx.types.typedefs.contains_key(name.as_str())
+                    || self.type_subst.contains_key(name.as_str())
+                    || name.as_str() == "dim3";
+                if !is_real_typedef
+                    && (self.lookup_global_or_extern(name).is_some()
+                        || self.ctx.get_func_sig(name).is_some()
+                        || self.ctx.types.enum_consts.contains_key(name.as_str()))
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect()
     }
 
     /// Decay an expression of `HirType::Array { elem, .. }` to `HirType::Ptr(elem)` per C99 6.3.2.1p3.
@@ -2872,67 +3782,213 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return Ok((Vec::new(), next_pos));
         }
 
-        // Function-local `enum [Tag] { ... } [var [= expr]];`
-        if tk == TokKind::KwEnum
-            && ((cursor + 1 < limit && self.tokens.kinds[cursor + 1] == TokKind::LBrace)
-                || (cursor + 2 < limit
-                    && self.tokens.kinds[cursor + 1] == TokKind::Ident
-                    && self.tokens.kinds[cursor + 2] == TokKind::LBrace))
-        {
-            let (ety, after_brace) = parse_enum_def(
+        // `case CONST_EXPR: [stmt]` anywhere inside an active `switch` (including nested `{...}` / loops per Duff's device / `bzip2/decompress.c`)!
+        if tk == TokKind::KwCase {
+            if self.active_switches.is_empty() {
+                return Err("`case` label not within a `switch` statement".to_string());
+            }
+            let case_d = self.dyck.depth[cursor];
+            let mut colon = cursor + 1;
+            while colon < limit
+                && !(self.tokens.kinds[colon] == TokKind::Colon && self.dyck.depth[colon] == case_d)
+            {
+                if self.tokens.kinds[colon] == TokKind::Question && self.dyck.depth[colon] == case_d
+                {
+                    let mut qd = 1i32;
+                    colon += 1;
+                    while colon < limit && qd > 0 {
+                        if self.dyck.depth[colon] == case_d {
+                            if self.tokens.kinds[colon] == TokKind::Question {
+                                qd += 1;
+                            } else if self.tokens.kinds[colon] == TokKind::Colon {
+                                qd -= 1;
+                                if qd == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        colon += 1;
+                    }
+                }
+                colon += 1;
+            }
+            if colon >= limit {
+                return Err("expected `:` after `case` value".to_string());
+            }
+            let case_val = eval_const_int_tokens(
                 self.src,
                 self.tokens,
                 self.dyck,
-                cursor,
+                cursor + 1,
+                colon,
                 self.ctx.types,
             )?;
-            self.refresh_known_types();
-            let semi = self.find_semi(after_brace, limit)?;
-            if after_brace == semi {
-                return Ok((Vec::new(), semi + 1));
+            let lbl_id = self.alloc_synth_label();
+            self.active_switches
+                .last_mut()
+                .unwrap()
+                .cases
+                .push((case_val, CASE_IS_LABEL_FLAG | lbl_id));
+            let mut ids = vec![self.push_stmt(HirStmt::Label(lbl_id), scope)];
+            let after_colon = colon + 1;
+            if after_colon >= limit {
+                return Ok((ids, after_colon));
             }
-            let stmts = self.parse_inline_agg_var_decls(ety, after_brace, semi, scope)?;
-            return Ok((stmts, semi + 1));
+            let (sub, next) = self.parse_stmt(after_colon, limit, scope)?;
+            ids.extend(sub);
+            return Ok((ids, next));
         }
 
-        // Function-local `struct/union [Tag] { ... } [var [= init]];` (supports anonymous `union { double d; unsigned long u; } u;`)
-        if matches!(tk, TokKind::KwStruct | TokKind::KwUnion)
-            && ((cursor + 1 < limit && self.tokens.kinds[cursor + 1] == TokKind::LBrace)
-                || (cursor + 2 < limit
-                    && self.tokens.kinds[cursor + 1] == TokKind::Ident
-                    && self.tokens.kinds[cursor + 2] == TokKind::LBrace))
-        {
-            let is_union = tk == TokKind::KwUnion;
-            let (tag_name, open_brace) = if self.tokens.kinds[cursor + 1] == TokKind::Ident {
-                (self.tokens.text(self.src, cursor + 1).to_string(), cursor + 2)
-            } else {
-                let id = self.local_anon_counter;
-                self.local_anon_counter += 1;
-                (format!("__local_anon_{id}"), cursor + 1)
-            };
-            let close_brace = self.dyck.match_idx[open_brace] as usize;
-            let fields = parse_aggregate_fields(
-                self.src,
-                self.tokens,
-                self.dyck,
-                open_brace,
-                self.ctx.types,
-                self.type_subst,
-            )?;
-            let agg_tid = if is_union {
-                self.ctx.types.register_union(tag_name, fields)
-            } else {
-                self.ctx
-                    .types
-                    .register_struct(tag_name, fields, self.ctx.backend)
-            };
-            self.refresh_known_types();
-            let semi = self.find_semi(close_brace + 1, limit)?;
-            if close_brace + 1 == semi {
-                return Ok((Vec::new(), semi + 1));
+        // `default: [stmt]` anywhere inside an active `switch`!
+        if tk == TokKind::KwDefault {
+            if self.active_switches.is_empty() {
+                return Err("`default` label not within a `switch` statement".to_string());
             }
-            let stmts = self.parse_inline_agg_var_decls(agg_tid, close_brace + 1, semi, scope)?;
-            return Ok((stmts, semi + 1));
+            if cursor + 1 >= limit || self.tokens.kinds[cursor + 1] != TokKind::Colon {
+                return Err("expected `:` after `default`".to_string());
+            }
+            let lbl_id = self.alloc_synth_label();
+            self.active_switches.last_mut().unwrap().default_offset =
+                Some(CASE_IS_LABEL_FLAG | lbl_id);
+            let mut ids = vec![self.push_stmt(HirStmt::Label(lbl_id), scope)];
+            let after_colon = cursor + 2;
+            if after_colon >= limit {
+                return Ok((ids, after_colon));
+            }
+            let (sub, next) = self.parse_stmt(after_colon, limit, scope)?;
+            ids.extend(sub);
+            return Ok((ids, next));
+        }
+
+        // Function-local `[static] [const|volatile] struct/union/enum ...` (including bare forward `struct Tag;`)!
+        {
+            let mut q = cursor;
+            let mut is_local_static = false;
+            let mut is_local_const = false;
+            while q < limit {
+                match self.tokens.kinds[q] {
+                    TokKind::Ident if self.tokens.text(self.src, q) == "__extension__" => q += 1,
+                    TokKind::KwStatic => {
+                        is_local_static = true;
+                        q += 1;
+                    }
+                    TokKind::KwConst => {
+                        is_local_const = true;
+                        q += 1;
+                    }
+                    TokKind::KwVolatile => q += 1,
+                    _ => break,
+                }
+            }
+            if q < limit {
+                let qtk = self.tokens.kinds[q];
+                // Bare local forward tag declaration: `struct Tag;`, `union Tag;`, `enum Tag;`
+                if !is_local_static
+                    && !is_local_const
+                    && matches!(qtk, TokKind::KwStruct | TokKind::KwUnion | TokKind::KwEnum)
+                    && q + 2 < limit
+                    && self.tokens.kinds[q + 1] == TokKind::Ident
+                    && self.tokens.kinds[q + 2] == TokKind::Semi
+                {
+                    let tag = self.tokens.text(self.src, q + 1).to_string();
+                    match qtk {
+                        TokKind::KwStruct => {
+                            self.ctx.types.ensure_incomplete_struct(tag);
+                        }
+                        TokKind::KwUnion => {
+                            self.ctx.types.ensure_incomplete_union(tag);
+                        }
+                        TokKind::KwEnum => {
+                            self.ctx.types.register_enum_tag(tag);
+                        }
+                        _ => {}
+                    }
+                    self.refresh_known_types();
+                    return Ok((Vec::new(), q + 3));
+                }
+
+                // Function-local `[static] [const] enum [Tag] { ... } [var [= expr], ...];`
+                if qtk == TokKind::KwEnum
+                    && ((q + 1 < limit && self.tokens.kinds[q + 1] == TokKind::LBrace)
+                        || (q + 2 < limit
+                            && self.tokens.kinds[q + 1] == TokKind::Ident
+                            && self.tokens.kinds[q + 2] == TokKind::LBrace))
+                {
+                    let (ety, after_brace) =
+                        parse_enum_def(self.src, self.tokens, self.dyck, q, self.ctx.types)?;
+                    self.refresh_known_types();
+                    let semi = self.find_semi(after_brace, limit)?;
+                    if after_brace == semi {
+                        return Ok((Vec::new(), semi + 1));
+                    }
+                    let stmts = self.parse_inline_agg_var_decls(
+                        ety,
+                        is_local_static,
+                        is_local_const,
+                        after_brace,
+                        semi,
+                        scope,
+                    )?;
+                    return Ok((stmts, semi + 1));
+                }
+
+                // Function-local `[static] [const] struct/union [Tag] { ... } [var [= init], ...];`
+                // (e.g. `const union { U32 u; BYTE c[4]; } one = { 1 };` in `xxhash.c` & `lz4.c`)!
+                if matches!(qtk, TokKind::KwStruct | TokKind::KwUnion)
+                    && ((q + 1 < limit && self.tokens.kinds[q + 1] == TokKind::LBrace)
+                        || (q + 2 < limit
+                            && self.tokens.kinds[q + 1] == TokKind::Ident
+                            && self.tokens.kinds[q + 2] == TokKind::LBrace))
+                {
+                    let is_union = qtk == TokKind::KwUnion;
+                    let (tag_name, open_brace) = if self.tokens.kinds[q + 1] == TokKind::Ident {
+                        (self.tokens.text(self.src, q + 1).to_string(), q + 2)
+                    } else {
+                        let id = self.local_anon_counter;
+                        self.local_anon_counter += 1;
+                        (format!("__local_anon_{id}"), q + 1)
+                    };
+                    if is_union {
+                        self.ctx.types.ensure_incomplete_union(tag_name.clone());
+                    } else {
+                        self.ctx.types.ensure_incomplete_struct(tag_name.clone());
+                    }
+                    let close_brace = self.dyck.match_idx[open_brace] as usize;
+                    let members = parse_aggregate_members(
+                        self.src,
+                        self.tokens,
+                        self.dyck,
+                        open_brace,
+                        self.ctx.types,
+                        self.type_subst,
+                        &mut self.local_anon_counter,
+                        self.ctx.backend,
+                    )?;
+                    let agg_tid = if is_union {
+                        self.ctx.types.register_union_with_members(tag_name, members)
+                    } else {
+                        self.ctx.types.register_struct_with_members(
+                            tag_name,
+                            members,
+                            self.ctx.backend,
+                        )
+                    };
+                    self.refresh_known_types();
+                    let semi = self.find_semi(close_brace + 1, limit)?;
+                    if close_brace + 1 == semi {
+                        return Ok((Vec::new(), semi + 1));
+                    }
+                    let stmts = self.parse_inline_agg_var_decls(
+                        agg_tid,
+                        is_local_static,
+                        is_local_const,
+                        close_brace + 1,
+                        semi,
+                        scope,
+                    )?;
+                    return Ok((stmts, semi + 1));
+                }
+            }
         }
 
         // `break;`
@@ -2954,6 +4010,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let parsed_asm =
                 parse_inline_ptx_asm_spans(self.src, self.tokens, self.dyck, cursor, limit)?;
             let mut outputs = Vec::with_capacity(parsed_asm.outputs.len());
+            let expr_known = self.expr_known_types(scope);
             for (constr, (os, oe)) in parsed_asm.outputs {
                 let otree = parse_expr_ansv(
                     self.src,
@@ -2961,7 +4018,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     self.dyck,
                     os,
                     oe,
-                    &self.known_types,
+                    &expr_known,
                     self.ctx.known_template_names,
                     self.ctx.backend,
                 )?;
@@ -2997,6 +4054,23 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 Some(op)
             };
             let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+            if let Some(sret) = self.sret_sym {
+                let val_op = val.ok_or_else(|| {
+                    "missing return value in struct-returning function".to_string()
+                })?;
+                let sret_pty = self.symbols[sret.0 as usize].ty;
+                let sret_ptr = self.push_op(HirOpKind::Var(sret), sret_pty);
+                ids.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Deref(sret_ptr),
+                        value: val_op,
+                    },
+                    scope,
+                ));
+                let ret_ptr = self.push_op(HirOpKind::Var(sret), sret_pty);
+                ids.push(self.push_stmt(HirStmt::Return(Some(ret_ptr)), scope));
+                return Ok((ids, semi + 1));
+            }
             ids.push(self.push_stmt(HirStmt::Return(val), scope));
             return Ok((ids, semi + 1));
         }
@@ -3006,6 +4080,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let cond = self.long_double_truth(cond)?;
             let mut ids = std::mem::take(&mut self.pending_pre_stmts);
             let (then_ids, after_then) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let then_slice = self.pack_slice(&then_ids);
@@ -3033,6 +4108,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let cond = self.long_double_truth(cond)?;
             let (body_ids, after_body) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(HirStmt::While { cond, body_slice }, scope);
@@ -3051,6 +4127,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            let cond = self.long_double_truth(cond)?;
             let semi = self.find_semi(rparen + 1, limit)?;
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(HirStmt::DoWhile { body_slice, cond }, scope);
@@ -3072,7 +4149,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 out_stmts.extend(init_ids);
             }
             let cond = if semi1 + 1 < semi2 {
-                self.lower_expr_span(semi1 + 1, semi2, for_scope)?
+                let c = self.lower_expr_span(semi1 + 1, semi2, for_scope)?;
+                self.long_double_truth(c)?
             } else {
                 self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I32)
             };
@@ -3099,7 +4177,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return Ok((out_stmts, after_body));
         }
 
-        // `switch (expr) { case K: ... default: ... }`
+        // `switch (expr) body_stmt` (supports `case` / `default` at any nested block or loop depth!)
         if tk == TokKind::KwSwitch {
             let lparen = cursor + 1;
             if lparen >= limit || self.tokens.kinds[lparen] != TokKind::LParen {
@@ -3107,91 +4185,25 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
-            let lbrace = rparen + 1;
-            if lbrace >= limit || self.tokens.kinds[lbrace] != TokKind::LBrace {
-                return Err("expected `{` after `switch (...)`".to_string());
-            }
-            let rbrace = self.dyck.match_idx[lbrace] as usize;
-            let sw_scope = self.push_scope(Some(scope));
-            let sw_depth = self.dyck.depth[lbrace] + 1;
-
-            let mut body_ids: Vec<HirStmtId> = Vec::new();
-            let mut cases: Vec<(i64, u32)> = Vec::new();
-            let mut default_offset: Option<u32> = None;
-
-            let mut c = lbrace + 1;
-            while c < rbrace {
-                match self.tokens.kinds[c] {
-                    TokKind::Semi => {
-                        c += 1;
-                    }
-                    TokKind::KwCase => {
-                        let mut colon = c + 1;
-                        while colon < rbrace
-                            && !(self.tokens.kinds[colon] == TokKind::Colon
-                                && self.dyck.depth[colon] == sw_depth)
-                        {
-                            // Skip ternary `? ... :` inside a parenthesized case constant expression
-                            if self.tokens.kinds[colon] == TokKind::Question
-                                && self.dyck.depth[colon] == sw_depth
-                            {
-                                let mut qd = 1i32;
-                                colon += 1;
-                                while colon < rbrace && qd > 0 {
-                                    if self.dyck.depth[colon] == sw_depth {
-                                        if self.tokens.kinds[colon] == TokKind::Question {
-                                            qd += 1;
-                                        } else if self.tokens.kinds[colon] == TokKind::Colon {
-                                            qd -= 1;
-                                            if qd == 0 {
-                                                break;
-                                            }
-                                        }
-                                    }
-                                    colon += 1;
-                                }
-                            }
-                            colon += 1;
-                        }
-                        if colon >= rbrace {
-                            return Err("expected `:` after `case` value".to_string());
-                        }
-                        let case_val = eval_const_int_tokens(
-                            self.src,
-                            self.tokens,
-                            self.dyck,
-                            c + 1,
-                            colon,
-                            self.ctx.types,
-                        )?;
-                        cases.push((case_val, body_ids.len() as u32));
-                        c = colon + 1;
-                    }
-                    TokKind::KwDefault => {
-                        if c + 1 >= rbrace || self.tokens.kinds[c + 1] != TokKind::Colon {
-                            return Err("expected `:` after `default`".to_string());
-                        }
-                        default_offset = Some(body_ids.len() as u32);
-                        c += 2;
-                    }
-                    _ => {
-                        let (sub_ids, next_c) = self.parse_stmt(c, rbrace, sw_scope)?;
-                        body_ids.extend(sub_ids);
-                        c = next_c;
-                    }
-                }
-            }
+            let mut ids = std::mem::take(&mut self.pending_pre_stmts);
+            self.active_switches.push(ActiveSwitch {
+                cases: Vec::new(),
+                default_offset: None,
+            });
+            let (body_ids, after_body) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
+            let sw = self.active_switches.pop().unwrap();
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(
                 HirStmt::Switch {
                     cond,
                     body_slice,
-                    cases,
-                    default_offset,
+                    cases: sw.cases,
+                    default_offset: sw.default_offset,
                 },
                 scope,
             );
-            return Ok((vec![sid], rbrace + 1));
+            ids.push(sid);
+            return Ok((ids, after_body));
         }
 
         // Variable declaration or expression/assignment statement ending in `;`
@@ -3203,6 +4215,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     fn parse_inline_agg_var_decls(
         &mut self,
         base_ty: TypeId,
+        is_local_static: bool,
+        is_local_const: bool,
         start: usize,
         end: usize,
         scope: HirScopeId,
@@ -3216,32 +4230,87 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 || (self.tokens.kinds[i] == TokKind::Comma && self.dyck.depth[i] == base_d);
             if is_sep {
                 if i > seg_s {
-                    let mut eq_pos = None;
-                    for k in seg_s..i {
-                        if self.dyck.depth[k] == base_d && self.tokens.kinds[k] == TokKind::Assign {
-                            eq_pos = Some(k);
-                            break;
+                    if is_local_static {
+                        let sid = self.local_static_counter;
+                        self.local_static_counter += 1;
+                        let prefix = format!("__gpucc_lstat_{}_{sid}_", self.ctx.fn_name);
+                        let (orig_name, mangled_name, gty) = parse_local_static_global(
+                            self.src,
+                            self.tokens,
+                            self.dyck,
+                            seg_s,
+                            i,
+                            Some((base_ty, is_local_const)),
+                            &prefix,
+                            self.ctx.types,
+                            self.ctx.local_static_globals,
+                        )?;
+                        self.register_local_static_var(orig_name, mangled_name, gty, scope);
+                    } else {
+                        let mut eq_pos = None;
+                        for k in seg_s..i {
+                            if self.dyck.depth[k] == base_d
+                                && self.tokens.kinds[k] == TokKind::Assign
+                            {
+                                eq_pos = Some(k);
+                                break;
+                            }
                         }
+                        let lhs_e = eq_pos.unwrap_or(i);
+                        let (vname, vty, unsized_elem) = self.parse_local_sub_declarator(
+                            seg_s,
+                            lhs_e,
+                            base_ty,
+                        )?;
+                        let init_range = eq_pos.map(|eq| (eq + 1, i));
+                        let sids = self.emit_local_var_decl_with_init(
+                            vname,
+                            vty,
+                            unsized_elem,
+                            init_range,
+                            scope,
+                        )?;
+                        out.extend(sids);
                     }
-                    let lhs_e = eq_pos.unwrap_or(i);
-                    let (vname, vty) = parse_sub_declarator_with_base(
-                        self.src,
-                        self.tokens,
-                        self.dyck,
-                        seg_s,
-                        lhs_e,
-                        base_ty,
-                        self.ctx.types,
-                    )?;
-                    let init_range = eq_pos.map(|eq| (eq + 1, i));
-                    let sids = self.emit_local_var_decl_with_init(vname, vty, None, init_range, scope)?;
-                    out.extend(sids);
                 }
                 seg_s = i + 1;
             }
             i += 1;
         }
         Ok(out)
+    }
+
+    fn parse_local_sub_declarator(
+        &mut self,
+        start: usize,
+        end: usize,
+        base_ty: TypeId,
+    ) -> Result<(String, TypeId, Option<TypeId>), String> {
+        if end >= start + 2 && self.tokens.kinds[end - 1] == TokKind::RBracket {
+            let lbr = self.dyck.match_idx[end - 1] as usize;
+            if lbr + 1 == end - 1 && lbr > start {
+                let (vname, elem_ty) = parse_sub_declarator_with_base(
+                    self.src,
+                    self.tokens,
+                    self.dyck,
+                    start,
+                    lbr,
+                    base_ty,
+                    self.ctx.types,
+                )?;
+                return Ok((vname, elem_ty, Some(elem_ty)));
+            }
+        }
+        let (vname, vty) = parse_sub_declarator_with_base(
+            self.src,
+            self.tokens,
+            self.dyck,
+            start,
+            end,
+            base_ty,
+            self.ctx.types,
+        )?;
+        Ok((vname, vty, None))
     }
 
     fn parse_sub_block_or_stmt(
@@ -3296,13 +4365,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         }
 
         // 3. Otherwise parse `start..end` via Pass 3 ANSV Cartesian Tree!
+        let expr_known = self.expr_known_types(scope);
         let tree = parse_expr_ansv(
             self.src,
             self.tokens,
             self.dyck,
             start,
             end,
-            &self.known_types,
+            &expr_known,
             self.ctx.known_template_names,
             self.ctx.backend,
         )?;
@@ -3336,15 +4406,22 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         end: usize,
         scope: HirScopeId,
     ) -> Result<Option<Vec<HirStmtId>>, String> {
-        // Strip leading `extern`, `static`, `volatile`, `__shared__` qualifiers on local declarations.
+        // Strip leading `__extension__`, `register`, `auto`, `extern`, `static`, `volatile`, `__shared__` qualifiers on local declarations.
         let mut cur_start = start;
         let mut has_extern = false;
         let mut has_shared = false;
+        let mut has_static = false;
         while cur_start < end {
             match self.tokens.kinds[cur_start] {
+                TokKind::Ident
+                    if matches!(
+                        self.tokens.text(self.src, cur_start),
+                        "__extension__" | "register" | "auto"
+                    ) => {}
                 TokKind::KwExtern => has_extern = true,
                 TokKind::KwShared => has_shared = true,
-                TokKind::KwStatic | TokKind::KwVolatile => {}
+                TokKind::KwStatic => has_static = true,
+                TokKind::KwVolatile => {}
                 _ => break,
             }
             cur_start += 1;
@@ -3358,6 +4435,45 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 .map(Some);
         }
         let base_d = self.dyck.depth[cur_start];
+
+        // Block-scope `extern Ret fn(Params...);` function prototype declaration!
+        if has_extern && self.tokens.kinds[end - 1] == TokKind::RParen {
+            let open_p = self.dyck.match_idx[end - 1] as usize;
+            if open_p > cur_start + 1 && self.tokens.kinds[open_p - 1] == TokKind::Ident {
+                let name_tok = open_p - 1;
+                if let Some(rspec) = try_parse_type_slice(
+                    self.src,
+                    self.tokens,
+                    cur_start,
+                    name_tok,
+                    &self.known_types,
+                ) {
+                    let fn_name = self.tokens.text(self.src, name_tok).to_string();
+                    let rty = self.ctx.types.resolve_parsed_type(&rspec, self.type_subst)?;
+                    let (params, variadic) = parse_param_list(
+                        self.src,
+                        self.tokens,
+                        self.dyck,
+                        open_p,
+                        self.ctx.types,
+                        self.type_subst,
+                    )?;
+                    let ptys: Vec<TypeId> = params.into_iter().map(|(_, t)| t).collect();
+                    self.ctx.types.func_ret_types.insert(fn_name.clone(), rty);
+                    self.ctx
+                        .extra_func_sigs
+                        .insert(fn_name.clone(), (rty, ptys.clone(), ExecSpace::Host, variadic));
+                    self.ctx.auto_externs.push(HirExternFunc {
+                        name: fn_name,
+                        exec_space: ExecSpace::Host,
+                        ret_ty: rty,
+                        param_tys: ptys,
+                        variadic,
+                    });
+                    return Ok(Some(Vec::new()));
+                }
+            }
+        }
 
         // Split top-level commas (`int a = 1, b = 2`) if any.
         let mut commas = Vec::new();
@@ -3378,7 +4494,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let first_lhs_end = first_eq.unwrap_or(first_seg_end);
 
         // C++-style `dim3 grid(4, 1, 1);` constructor variable declaration
-        if first_eq.is_none()
+        if !has_static
+            && !has_extern
+            && first_eq.is_none()
             && commas.is_empty()
             && self.tokens.kinds[end - 1] == TokKind::RParen
         {
@@ -3412,6 +4530,108 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
         }
 
+        // Guard against misclassifying a binary multiplication `TypeOrShadowedVar * expr` as a pointer declaration
+        // when `first_lhs_end` begins with a bare non-typedef struct/enum tag that is shadowed by an in-scope variable/global!
+        if !has_static
+            && !has_extern
+            && self.tokens.kinds[cur_start] == TokKind::Ident
+        {
+            let lead_ident = self.tokens.text(self.src, cur_start);
+            let is_real_td = self.ctx.types.typedefs.contains_key(lead_ident)
+                || self.type_subst.contains_key(lead_ident)
+                || crate::c99_ext::is_builtin_c99_typedef(lead_ident)
+                || lead_ident == "dim3";
+            if !is_real_td
+                && (self.lookup_local_binding(lead_ident, scope).is_some()
+                    || self.lookup_global_or_extern(lead_ident).is_some()
+                    || self.ctx.types.enum_consts.contains_key(lead_ident))
+            {
+                return Ok(None);
+            }
+            if is_real_td && self.lookup_local_binding(lead_ident, scope).is_some() {
+                return Ok(None);
+            }
+        }
+
+        // Function-local `static` variable declaration (`static T a = ..., b = ...;`) -> module-local `.data`/`.bss`/`.rodata` globals!
+        if has_static {
+            let sid0 = self.local_static_counter;
+            self.local_static_counter += 1;
+            let prefix0 = format!("__gpucc_lstat_{}_{sid0}_", self.ctx.fn_name);
+            let (orig0, mangled0, ty0) = parse_local_static_global(
+                self.src,
+                self.tokens,
+                self.dyck,
+                cur_start,
+                first_seg_end,
+                None,
+                &prefix0,
+                self.ctx.types,
+                self.ctx.local_static_globals,
+            )?;
+            self.register_local_static_var(orig0, mangled0, ty0, scope);
+
+            if !commas.is_empty() {
+                let mut base_end = first_lhs_end;
+                while base_end > cur_start && self.tokens.kinds[base_end - 1] == TokKind::RBracket {
+                    base_end = self.dyck.match_idx[base_end - 1] as usize;
+                }
+                if base_end > cur_start && self.tokens.kinds[base_end - 1] == TokKind::Ident {
+                    base_end -= 1;
+                }
+                while base_end > cur_start
+                    && matches!(
+                        self.tokens.kinds[base_end - 1],
+                        TokKind::Star | TokKind::KwConst | TokKind::KwVolatile
+                    )
+                {
+                    base_end -= 1;
+                }
+                while base_end < first_lhs_end
+                    && matches!(
+                        self.tokens.kinds[base_end],
+                        TokKind::KwConst | TokKind::KwVolatile
+                    )
+                {
+                    base_end += 1;
+                }
+                let base_spec = try_parse_type_slice(
+                    self.src,
+                    self.tokens,
+                    cur_start,
+                    base_end,
+                    &self.known_types,
+                )
+                .ok_or_else(|| "invalid base type in multi-variable static declaration".to_string())?;
+                let base_ty = self
+                    .ctx
+                    .types
+                    .resolve_parsed_type(&base_spec, self.type_subst)?;
+                let base_is_const =
+                    (cur_start..base_end).any(|k| self.tokens.kinds[k] == TokKind::KwConst);
+                for (ci, &cpos) in commas.iter().enumerate() {
+                    let seg_s = cpos + 1;
+                    let seg_e = commas.get(ci + 1).copied().unwrap_or(end);
+                    let sid_k = self.local_static_counter;
+                    self.local_static_counter += 1;
+                    let prefix_k = format!("__gpucc_lstat_{}_{sid_k}_", self.ctx.fn_name);
+                    let (orig_k, mangled_k, ty_k) = parse_local_static_global(
+                        self.src,
+                        self.tokens,
+                        self.dyck,
+                        seg_s,
+                        seg_e,
+                        Some((base_ty, base_is_const)),
+                        &prefix_k,
+                        self.ctx.types,
+                        self.ctx.local_static_globals,
+                    )?;
+                    self.register_local_static_var(orig_k, mangled_k, ty_k, scope);
+                }
+            }
+            return Ok(Some(Vec::new()));
+        }
+
         let Some(first_decl) = parse_c99_declarator(
             self.src,
             self.tokens,
@@ -3424,6 +4644,20 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         else {
             return Ok(None);
         };
+
+        // Block-scope `extern T g_var;` -> bind to external/global symbol instead of shadowing with a stack variable!
+        if has_extern {
+            let mut ext_ty = first_decl.ty;
+            if let Some(elem) = first_decl.unsized_array_elem {
+                ext_ty = self.ctx.types.intern_array(elem, 1);
+            }
+            self.ctx
+                .types
+                .value_sym_types
+                .insert(first_decl.name.clone(), ext_ty);
+            self.local_extern_vars.insert(first_decl.name, ext_ty);
+            return Ok(Some(Vec::new()));
+        }
 
         let mut out_stmts = self.emit_local_var_decl_with_init(
             first_decl.name,
@@ -3450,6 +4684,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             {
                 base_end -= 1;
             }
+            while base_end < first_lhs_end
+                && matches!(
+                    self.tokens.kinds[base_end],
+                    TokKind::KwConst | TokKind::KwVolatile
+                )
+            {
+                base_end += 1;
+            }
             let base_spec =
                 try_parse_type_slice(self.src, self.tokens, cur_start, base_end, &self.known_types)
                     .ok_or_else(|| "invalid base type in multi-variable declaration".to_string())?;
@@ -3469,19 +4711,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                 }
                 let lhs_e = eq_pos.unwrap_or(seg_e);
-                let (vname, vty) = parse_sub_declarator_with_base(
-                    self.src,
-                    self.tokens,
-                    self.dyck,
-                    seg_s,
-                    lhs_e,
-                    base_ty,
-                    self.ctx.types,
-                )?;
+                let (vname, vty, unsized_elem) =
+                    self.parse_local_sub_declarator(seg_s, lhs_e, base_ty)?;
                 let sub = self.emit_local_var_decl_with_init(
                     vname,
                     vty,
-                    None,
+                    unsized_elem,
                     eq_pos.map(|eq| (eq + 1, seg_e)),
                     scope,
                 )?;
@@ -3560,6 +4795,771 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok(vec![self.push_stmt(HirStmt::VarDecl { sym, init }, scope)])
     }
 
+    #[inline]
+    fn bitfield_expr_type(bf: &HirBitfieldDef) -> TypeId {
+        if bf.is_bool {
+            HirTypeTable::BOOL
+        } else if bf.bit_width < 32 {
+            HirTypeTable::I32
+        } else if bf.bit_width == 32 {
+            if bf.is_signed {
+                HirTypeTable::I32
+            } else {
+                HirTypeTable::U32
+            }
+        } else if bf.is_signed {
+            HirTypeTable::I64
+        } else {
+            HirTypeTable::U64
+        }
+    }
+
+    fn ptr_to_sym_byte_offset(
+        &mut self,
+        sym: HirSymId,
+        root_ty: TypeId,
+        byte_off: u32,
+        target_ty: TypeId,
+    ) -> HirOpId {
+        let root_pty = self.ctx.types.intern_ptr(root_ty);
+        let dst_pty = self.ctx.types.intern_ptr(target_ty);
+        let var_op = self.push_op(HirOpKind::Var(sym), root_ty);
+        let base_ptr = if matches!(self.ctx.types.get(root_ty), HirType::Array { .. }) {
+            self.push_op(
+                HirOpKind::Cast {
+                    arg: var_op,
+                    target_ty: root_pty,
+                },
+                root_pty,
+            )
+        } else {
+            self.push_op(
+                HirOpKind::Unary {
+                    op: HirUnaryOp::AddrOf,
+                    arg: var_op,
+                },
+                root_pty,
+            )
+        };
+        if byte_off == 0 {
+            if root_pty == dst_pty {
+                base_ptr
+            } else {
+                self.push_op(
+                    HirOpKind::Cast {
+                        arg: base_ptr,
+                        target_ty: dst_pty,
+                    },
+                    dst_pty,
+                )
+            }
+        } else {
+            let u8_pty = self.ctx.types.intern_ptr(HirTypeTable::U8);
+            let byte_ptr = self.push_op(
+                HirOpKind::Cast {
+                    arg: base_ptr,
+                    target_ty: u8_pty,
+                },
+                u8_pty,
+            );
+            let off_op = self.push_op(HirOpKind::ConstInt(i64::from(byte_off)), HirTypeTable::I64);
+            let elem_op = self.push_op(
+                HirOpKind::Index {
+                    base: byte_ptr,
+                    index: off_op,
+                },
+                HirTypeTable::U8,
+            );
+            let shifted_ptr = self.push_op(
+                HirOpKind::Unary {
+                    op: HirUnaryOp::AddrOf,
+                    arg: elem_op,
+                },
+                u8_pty,
+            );
+            self.push_op(
+                HirOpKind::Cast {
+                    arg: shifted_ptr,
+                    target_ty: dst_pty,
+                },
+                dst_pty,
+            )
+        }
+    }
+
+    fn resolve_runtime_struct_designator_step(
+        types: &HirTypeTable,
+        sid: StructId,
+        struct_byte_off: u32,
+        fname: &str,
+    ) -> Result<(usize, RuntimeInitPlace), String> {
+        let sdef = &types.structs[sid.0 as usize];
+        for (ord_idx, &mref) in sdef.member_order.iter().enumerate() {
+            match mref {
+                HirAggMemberRef::RegularField(fidx) => {
+                    let (ref n, fty) = sdef.fields[fidx as usize];
+                    let foff = struct_byte_off + sdef.layout.field_offsets[fidx as usize];
+                    if n == fname {
+                        return Ok((
+                            ord_idx,
+                            RuntimeInitPlace::Typed {
+                                ty: fty,
+                                byte_off: foff,
+                            },
+                        ));
+                    }
+                    if n.starts_with("__gpucc_anon_f_")
+                        && let HirType::Struct(sub_sid) = *types.get(fty)
+                        && let Ok((_, sub_place)) = Self::resolve_runtime_struct_designator_step(
+                            types, sub_sid, foff, fname,
+                        )
+                    {
+                        return Ok((ord_idx, sub_place));
+                    }
+                }
+                HirAggMemberRef::Bitfield(bidx) => {
+                    if sdef.bitfields[bidx as usize].name == fname {
+                        return Ok((
+                            ord_idx,
+                            RuntimeInitPlace::Bitfield {
+                                sid,
+                                bf_idx: bidx,
+                                struct_byte_off,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+        Err(format!(
+            "unknown field `{fname}` in designated initializer for `{}`",
+            sdef.name
+        ))
+    }
+
+    fn resolve_runtime_designator_chain(
+        &self,
+        root_ty: TypeId,
+        root_byte_off: u32,
+        desig_s: usize,
+        desig_e: usize,
+    ) -> Result<(usize, RuntimeInitPlace), String> {
+        let mut i = desig_s;
+        let mut first_ord: Option<usize> = None;
+        let mut place = RuntimeInitPlace::Typed {
+            ty: root_ty,
+            byte_off: root_byte_off,
+        };
+        while i < desig_e {
+            let RuntimeInitPlace::Typed { ty, byte_off } = place else {
+                return Err("cannot nest designator inside a bit-field".to_string());
+            };
+            match self.tokens.kinds[i] {
+                TokKind::Dot => {
+                    i += 1;
+                    if i >= desig_e || self.tokens.kinds[i] != TokKind::Ident {
+                        return Err("expected field name after `.` in designator".to_string());
+                    }
+                    let fname = self.tokens.text(self.src, i);
+                    let HirType::Struct(sid) = *self.ctx.types.get(ty) else {
+                        return Err("`.field` designator used on non-struct/union".to_string());
+                    };
+                    let (ord, next_p) = Self::resolve_runtime_struct_designator_step(
+                        self.ctx.types,
+                        sid,
+                        byte_off,
+                        fname,
+                    )?;
+                    if first_ord.is_none() {
+                        first_ord = Some(ord);
+                    }
+                    place = next_p;
+                    i += 1;
+                }
+                TokKind::LBracket => {
+                    let rbr = self.dyck.match_idx[i] as usize;
+                    if rbr >= desig_e {
+                        return Err("unclosed `[` in array designator".to_string());
+                    }
+                    let idx_val = eval_const_int_tokens(
+                        self.src,
+                        self.tokens,
+                        self.dyck,
+                        i + 1,
+                        rbr,
+                        self.ctx.types,
+                    )?;
+                    let HirType::Array { elem, len } = *self.ctx.types.get(ty) else {
+                        return Err("`[idx]` designator used on non-array".to_string());
+                    };
+                    if idx_val < 0 || idx_val as u32 >= len {
+                        return Err(format!(
+                            "array designator index {idx_val} out of bounds 0..{len}"
+                        ));
+                    }
+                    let idx = idx_val as u32;
+                    if first_ord.is_none() {
+                        first_ord = Some(idx as usize);
+                    }
+                    let elem_sz = self.ctx.types.size_of(elem);
+                    place = RuntimeInitPlace::Typed {
+                        ty: elem,
+                        byte_off: byte_off + idx * elem_sz,
+                    };
+                    i = rbr + 1;
+                }
+                _ => {
+                    return Err(format!(
+                        "unexpected token `{}` in designator",
+                        self.tokens.text(self.src, i)
+                    ));
+                }
+            }
+        }
+        Ok((first_ord.unwrap_or(0), place))
+    }
+
+    fn collect_runtime_leaf_places(
+        types: &HirTypeTable,
+        ty: TypeId,
+        byte_off: u32,
+        out: &mut Vec<RuntimeInitPlace>,
+    ) {
+        match *types.get(ty) {
+            HirType::Array { elem, len } => {
+                let elem_sz = types.size_of(elem);
+                for k in 0..len {
+                    Self::collect_runtime_leaf_places(types, elem, byte_off + k * elem_sz, out);
+                }
+            }
+            HirType::Struct(sid) => {
+                let sdef = &types.structs[sid.0 as usize];
+                let limit = if sdef.is_union {
+                    sdef.member_order.len().min(1)
+                } else {
+                    sdef.member_order.len()
+                };
+                for &mref in &sdef.member_order[..limit] {
+                    match mref {
+                        HirAggMemberRef::RegularField(fidx) => {
+                            let fty = sdef.fields[fidx as usize].1;
+                            let foff = byte_off + sdef.layout.field_offsets[fidx as usize];
+                            Self::collect_runtime_leaf_places(types, fty, foff, out);
+                        }
+                        HirAggMemberRef::Bitfield(bidx) => {
+                            out.push(RuntimeInitPlace::Bitfield {
+                                sid,
+                                bf_idx: bidx,
+                                struct_byte_off: byte_off,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => out.push(RuntimeInitPlace::Typed { ty, byte_off }),
+        }
+    }
+
+    fn try_lower_direct_sub_struct_expr(
+        &mut self,
+        start: usize,
+        end: usize,
+        expected_ty: TypeId,
+        scope: HirScopeId,
+    ) -> Option<(Vec<HirStmtId>, HirOpId)> {
+        if !matches!(self.ctx.types.get(expected_ty), HirType::Struct(_)) {
+            return None;
+        }
+        let snap_ops = self.ops.len();
+        let snap_args = self.call_args.len();
+        let snap_stmts = self.stmts.len();
+        let snap_blocks = self.block_items.len();
+        let snap_pre = self.pending_pre_stmts.len();
+        let snap_syms = self.symbols.len();
+        let snap_ast_p = self.ast_parents.len();
+        let snap_strs = self.ctx.rodata_strings.len();
+        let snap_insts = self.ctx.instantiation_requests.len();
+        let snap_auto_ext = self.ctx.auto_externs.len();
+        let snap_tcalls = *self.ctx.total_template_calls;
+
+        if let Ok(op) = self.lower_expr_span(start, end, scope)
+            && self.ops[op.0 as usize].ty == expected_ty
+        {
+            let hoisted = self.pending_pre_stmts.split_off(snap_pre);
+            return Some((hoisted, op));
+        }
+
+        self.ops.truncate(snap_ops);
+        self.call_args.truncate(snap_args);
+        self.stmts.truncate(snap_stmts);
+        self.block_items.truncate(snap_blocks);
+        self.pending_pre_stmts.truncate(snap_pre);
+        self.symbols.truncate(snap_syms);
+        self.ast_parents.truncate(snap_ast_p);
+        self.ast_is_scope.truncate(snap_ast_p);
+        self.scope_decls.truncate(snap_ast_p);
+        self.local_static_scopes.truncate(snap_ast_p);
+        self.ctx.rodata_strings.truncate(snap_strs);
+        self.ctx.instantiation_requests.truncate(snap_insts);
+        self.ctx.auto_externs.truncate(snap_auto_ext);
+        *self.ctx.total_template_calls = snap_tcalls;
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_runtime_place_init(
+        &mut self,
+        sym: HirSymId,
+        root_ty: TypeId,
+        place: RuntimeInitPlace,
+        start: usize,
+        end: usize,
+        scope: HirScopeId,
+        stmts: &mut Vec<HirStmtId>,
+    ) -> Result<(), String> {
+        match place {
+            RuntimeInitPlace::Typed { ty, byte_off } => {
+                self.emit_runtime_agg_or_scalar_init(sym, root_ty, ty, byte_off, start, end, scope, stmts)
+            }
+            RuntimeInitPlace::Bitfield {
+                sid,
+                bf_idx,
+                struct_byte_off,
+            } => {
+                let (s, e) = if start < end && self.tokens.kinds[start] == TokKind::LBrace {
+                    let items = split_brace_init_items(self.tokens, self.dyck, start);
+                    if items.is_empty() {
+                        return Ok(());
+                    }
+                    items[0]
+                } else {
+                    (start, end)
+                };
+                let pre_mark = self.pending_pre_stmts.len();
+                let raw_val = self.lower_expr_span(s, e, scope)?;
+                let hoisted = self.pending_pre_stmts.split_off(pre_mark);
+                stmts.extend(hoisted);
+                let bf_ty =
+                    Self::bitfield_expr_type(&self.ctx.types.structs[sid.0 as usize].bitfields[bf_idx as usize]);
+                let coerced = self.coerce_op(raw_val, bf_ty);
+                let struct_ty = self.ctx.types.type_id_for_struct(sid);
+                let sptr = self.ptr_to_sym_byte_offset(sym, root_ty, struct_byte_off, struct_ty);
+                stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Field {
+                            base: sptr,
+                            struct_id: sid,
+                            field_idx: BITFIELD_MEMBER_FLAG | bf_idx,
+                            is_arrow: true,
+                        },
+                        value: coerced,
+                    },
+                    scope,
+                ));
+                Ok(())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_runtime_agg_or_scalar_init(
+        &mut self,
+        sym: HirSymId,
+        root_ty: TypeId,
+        ty: TypeId,
+        byte_off: u32,
+        start: usize,
+        end: usize,
+        scope: HirScopeId,
+        stmts: &mut Vec<HirStmtId>,
+    ) -> Result<(), String> {
+        if start >= end {
+            return Ok(());
+        }
+        match self.ctx.types.get(ty).clone() {
+            HirType::Array { elem, len } => {
+                if len == 0
+                    && !crate::c99_ext::is_empty_brace_initializer(self.tokens, self.dyck, start, end)
+                {
+                    return Err(crate::c99_ext::FLEXIBLE_ARRAY_INIT_ERR.to_string());
+                }
+                let is_char_elem = matches!(self.ctx.types.get(elem), HirType::I8 | HirType::U8);
+                let str_opt = if is_char_elem {
+                    decode_concatenated_string_tokens(self.src, self.tokens, start, end).or_else(
+                        || {
+                            if self.tokens.kinds[start] == TokKind::LBrace {
+                                let items = split_brace_init_items(self.tokens, self.dyck, start);
+                                if items.len() == 1 {
+                                    return decode_concatenated_string_tokens(
+                                        self.src,
+                                        self.tokens,
+                                        items[0].0,
+                                        items[0].1,
+                                    );
+                                }
+                            }
+                            None
+                        },
+                    )
+                } else {
+                    None
+                };
+                if let Some(s) = str_opt {
+                    let bytes = string_literal_bytes(&s);
+                    let written = bytes.len().min(len as usize);
+                    for (idx, &b) in bytes.iter().take(written).enumerate() {
+                        if b == 0 {
+                            continue;
+                        }
+                        let elem_ptr = self.ptr_to_sym_byte_offset(
+                            sym,
+                            root_ty,
+                            byte_off + (idx as u32),
+                            elem,
+                        );
+                        let val_op = self.push_op(HirOpKind::ConstInt(i64::from(b)), elem);
+                        stmts.push(self.push_stmt(
+                            HirStmt::Assign {
+                                target: HirLValue::Deref(elem_ptr),
+                                value: val_op,
+                            },
+                            scope,
+                        ));
+                    }
+                    return Ok(());
+                }
+
+                if self.tokens.kinds[start] != TokKind::LBrace {
+                    return Err(
+                        "local array initializer must be `{...}` or string literal".to_string()
+                    );
+                }
+                let items = split_brace_init_items(self.tokens, self.dyck, start);
+                let elem_sz = self.ctx.types.size_of(elem);
+                let elem_is_sub_agg = matches!(
+                    self.ctx.types.get(elem),
+                    HirType::Array { .. } | HirType::Struct(_)
+                );
+                let elem_is_char_arr = matches!(
+                    self.ctx.types.get(elem),
+                    HirType::Array { elem: ce, .. } if matches!(self.ctx.types.get(*ce), HirType::I8 | HirType::U8)
+                );
+
+                let mut cur_idx = 0usize;
+                let mut item_i = 0usize;
+                while item_i < items.len() {
+                    let (is, ie) = items[item_i];
+                    if let Some(eq_tok) = split_item_designator_eq(self.tokens, self.dyck, is, ie) {
+                        let (first_ord, place) =
+                            self.resolve_runtime_designator_chain(ty, byte_off, is, eq_tok)?;
+                        self.emit_runtime_place_init(
+                            sym,
+                            root_ty,
+                            place,
+                            eq_tok + 1,
+                            ie,
+                            scope,
+                            stmts,
+                        )?;
+                        cur_idx = first_ord + 1;
+                        item_i += 1;
+                        continue;
+                    }
+                    if cur_idx >= len as usize {
+                        break;
+                    }
+                    let elem_off = byte_off + (cur_idx as u32) * elem_sz;
+                    let is_str_for_char_arr = elem_is_char_arr
+                        && decode_concatenated_string_tokens(self.src, self.tokens, is, ie)
+                            .is_some();
+                    if elem_is_sub_agg
+                        && self.tokens.kinds[is] != TokKind::LBrace
+                        && !is_str_for_char_arr
+                    {
+                        if let Some((hoisted, sub_op)) =
+                            self.try_lower_direct_sub_struct_expr(is, ie, elem, scope)
+                        {
+                            stmts.extend(hoisted);
+                            let dst_ptr = self.ptr_to_sym_byte_offset(sym, root_ty, elem_off, elem);
+                            stmts.push(self.push_stmt(
+                                HirStmt::Assign {
+                                    target: HirLValue::Deref(dst_ptr),
+                                    value: sub_op,
+                                },
+                                scope,
+                            ));
+                            cur_idx += 1;
+                            item_i += 1;
+                            continue;
+                        }
+                        let mut leaves = Vec::new();
+                        Self::collect_runtime_leaf_places(
+                            self.ctx.types,
+                            elem,
+                            elem_off,
+                            &mut leaves,
+                        );
+                        if leaves.is_empty() {
+                            item_i += 1;
+                        } else {
+                            for leaf in leaves {
+                                if item_i >= items.len() {
+                                    break;
+                                }
+                                let (ls, le) = items[item_i];
+                                if split_item_designator_eq(self.tokens, self.dyck, ls, le)
+                                    .is_some()
+                                    || self.tokens.kinds[ls] == TokKind::LBrace
+                                {
+                                    break;
+                                }
+                                self.emit_runtime_place_init(
+                                    sym, root_ty, leaf, ls, le, scope, stmts,
+                                )?;
+                                item_i += 1;
+                            }
+                        }
+                        cur_idx += 1;
+                        continue;
+                    }
+                    self.emit_runtime_agg_or_scalar_init(
+                        sym, root_ty, elem, elem_off, is, ie, scope, stmts,
+                    )?;
+                    cur_idx += 1;
+                    item_i += 1;
+                }
+                Ok(())
+            }
+            HirType::Struct(sid) => {
+                if self.tokens.kinds[start] != TokKind::LBrace {
+                    let pre_mark = self.pending_pre_stmts.len();
+                    let raw_val = self.lower_expr_span(start, end, scope)?;
+                    let hoisted = self.pending_pre_stmts.split_off(pre_mark);
+                    stmts.extend(hoisted);
+                    let coerced = self.coerce_op(raw_val, ty);
+                    let dst_ptr = self.ptr_to_sym_byte_offset(sym, root_ty, byte_off, ty);
+                    stmts.push(self.push_stmt(
+                        HirStmt::Assign {
+                            target: HirLValue::Deref(dst_ptr),
+                            value: coerced,
+                        },
+                        scope,
+                    ));
+                    return Ok(());
+                }
+
+                let items = split_brace_init_items(self.tokens, self.dyck, start);
+                let sdef = self.ctx.types.structs[sid.0 as usize].clone();
+                let max_members = if sdef.is_union {
+                    sdef.member_order.len().min(1)
+                } else {
+                    sdef.member_order.len()
+                };
+
+                let mut cur_ord = 0usize;
+                let mut item_i = 0usize;
+                while item_i < items.len() {
+                    let (is, ie) = items[item_i];
+                    if let Some(eq_tok) = split_item_designator_eq(self.tokens, self.dyck, is, ie) {
+                        let (first_ord, place) =
+                            self.resolve_runtime_designator_chain(ty, byte_off, is, eq_tok)?;
+                        self.emit_runtime_place_init(
+                            sym,
+                            root_ty,
+                            place,
+                            eq_tok + 1,
+                            ie,
+                            scope,
+                            stmts,
+                        )?;
+                        cur_ord = first_ord + 1;
+                        item_i += 1;
+                        continue;
+                    }
+                    if cur_ord >= max_members {
+                        break;
+                    }
+                    match sdef.member_order[cur_ord] {
+                        HirAggMemberRef::RegularField(fidx) => {
+                            let fty = sdef.fields[fidx as usize].1;
+                            let foff = byte_off + sdef.layout.field_offsets[fidx as usize];
+                            let f_is_sub_agg = matches!(
+                                self.ctx.types.get(fty),
+                                HirType::Array { .. } | HirType::Struct(_)
+                            );
+                            let f_is_char_arr = matches!(
+                                self.ctx.types.get(fty),
+                                HirType::Array { elem: ce, .. } if matches!(self.ctx.types.get(*ce), HirType::I8 | HirType::U8)
+                            );
+                            let is_str_for_char_arr = f_is_char_arr
+                                && decode_concatenated_string_tokens(
+                                    self.src,
+                                    self.tokens,
+                                    is,
+                                    ie,
+                                )
+                                .is_some();
+                            if f_is_sub_agg
+                                && self.tokens.kinds[is] != TokKind::LBrace
+                                && !is_str_for_char_arr
+                            {
+                                if let Some((hoisted, sub_op)) =
+                                    self.try_lower_direct_sub_struct_expr(is, ie, fty, scope)
+                                {
+                                    stmts.extend(hoisted);
+                                    let dst_ptr =
+                                        self.ptr_to_sym_byte_offset(sym, root_ty, foff, fty);
+                                    stmts.push(self.push_stmt(
+                                        HirStmt::Assign {
+                                            target: HirLValue::Deref(dst_ptr),
+                                            value: sub_op,
+                                        },
+                                        scope,
+                                    ));
+                                    item_i += 1;
+                                } else {
+                                    let mut leaves = Vec::new();
+                                    Self::collect_runtime_leaf_places(
+                                        self.ctx.types,
+                                        fty,
+                                        foff,
+                                        &mut leaves,
+                                    );
+                                    if leaves.is_empty() {
+                                        item_i += 1;
+                                    } else {
+                                        for leaf in leaves {
+                                            if item_i >= items.len() {
+                                                break;
+                                            }
+                                            let (ls, le) = items[item_i];
+                                            if split_item_designator_eq(
+                                                self.tokens,
+                                                self.dyck,
+                                                ls,
+                                                le,
+                                            )
+                                            .is_some()
+                                                || self.tokens.kinds[ls] == TokKind::LBrace
+                                            {
+                                                break;
+                                            }
+                                            self.emit_runtime_place_init(
+                                                sym, root_ty, leaf, ls, le, scope, stmts,
+                                            )?;
+                                            item_i += 1;
+                                        }
+                                    }
+                                }
+                            } else {
+                                self.emit_runtime_agg_or_scalar_init(
+                                    sym, root_ty, fty, foff, is, ie, scope, stmts,
+                                )?;
+                                item_i += 1;
+                            }
+                        }
+                        HirAggMemberRef::Bitfield(bidx) => {
+                            self.emit_runtime_place_init(
+                                sym,
+                                root_ty,
+                                RuntimeInitPlace::Bitfield {
+                                    sid,
+                                    bf_idx: bidx,
+                                    struct_byte_off: byte_off,
+                                },
+                                is,
+                                ie,
+                                scope,
+                                stmts,
+                            )?;
+                            item_i += 1;
+                        }
+                    }
+                    cur_ord += 1;
+                }
+                Ok(())
+            }
+            HirType::Vector { .. } => {
+                let pre_mark = self.pending_pre_stmts.len();
+                let vec_val = if self.tokens.kinds[start] == TokKind::LBrace {
+                    let items = split_brace_init_items(self.tokens, self.dyck, start);
+                    let mut elem_ops = Vec::with_capacity(items.len());
+                    for (es, ee) in items {
+                        elem_ops.push(self.lower_expr_span(es, ee, scope)?);
+                    }
+                    crate::simd::build_vector_from_elements(
+                        ty,
+                        &elem_ops,
+                        &mut self.ops,
+                        self.ctx.types,
+                        |ops, _types, op, dst_ty| {
+                            let cur_ty = ops[op.0 as usize].ty;
+                            if cur_ty == dst_ty || dst_ty == HirTypeTable::VOID {
+                                op
+                            } else {
+                                let id = HirOpId(ops.len() as u32);
+                                ops.push(HirOp {
+                                    kind: HirOpKind::Cast {
+                                        arg: op,
+                                        target_ty: dst_ty,
+                                    },
+                                    ty: dst_ty,
+                                });
+                                id
+                            }
+                        },
+                    )?
+                } else {
+                    let raw = self.lower_expr_span(start, end, scope)?;
+                    self.coerce_op(raw, ty)
+                };
+                let hoisted = self.pending_pre_stmts.split_off(pre_mark);
+                stmts.extend(hoisted);
+                let dst_ptr = self.ptr_to_sym_byte_offset(sym, root_ty, byte_off, ty);
+                stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Deref(dst_ptr),
+                        value: vec_val,
+                    },
+                    scope,
+                ));
+                Ok(())
+            }
+            _ => {
+                let (s, e) = if self.tokens.kinds[start] == TokKind::LBrace {
+                    let items = split_brace_init_items(self.tokens, self.dyck, start);
+                    if items.is_empty() {
+                        return Ok(());
+                    }
+                    items[0]
+                } else {
+                    (start, end)
+                };
+                if s + 1 == e
+                    && self.tokens.kinds[s] == TokKind::IntLit
+                    && self.tokens.text(self.src, s) == "0"
+                {
+                    // `ZeroBytes` up front already zeroed the entire aggregate!
+                    return Ok(());
+                }
+                let pre_mark = self.pending_pre_stmts.len();
+                let raw = self.lower_expr_span(s, e, scope)?;
+                let hoisted = self.pending_pre_stmts.split_off(pre_mark);
+                stmts.extend(hoisted);
+                let coerced = self.coerce_op(raw, ty);
+                let dst_ptr = self.ptr_to_sym_byte_offset(sym, root_ty, byte_off, ty);
+                stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Deref(dst_ptr),
+                        value: coerced,
+                    },
+                    scope,
+                ));
+                Ok(())
+            }
+        }
+    }
+
     fn emit_local_var_decl_with_init(
         &mut self,
         var_name: String,
@@ -3572,111 +5572,36 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let Some((is, ie)) = init_range else {
                 return Err(format!("unsized local array `{var_name}` requires an initializer"));
             };
-            if is < ie && self.tokens.kinds[is] == TokKind::LBrace {
-                let items = split_brace_init_items(self.tokens, self.dyck, is);
-                var_ty = self.ctx.types.intern_array(elem_ty, items.len().max(1) as u32);
-            } else if is < ie && self.tokens.kinds[is] == TokKind::StringLit {
-                let s = decode_string_literal(self.tokens.text(self.src, is));
-                var_ty = self
-                    .ctx
-                    .types
-                    .intern_array(elem_ty, (s.chars().count() + 1) as u32);
-            } else {
-                return Err(format!("invalid initializer for unsized array `{var_name}`"));
-            }
+            let len = deduce_unsized_array_bound(
+                self.src,
+                self.tokens,
+                self.dyck,
+                is,
+                ie,
+                elem_ty,
+                self.ctx.types,
+            )?;
+            var_ty = self.ctx.types.intern_array(elem_ty, len);
         }
 
-        // Array initializer (`int arr[8] = {1, 2, 3};` or `char buf[8] = "hi";`)
-        if let HirType::Array { elem, len } = *self.ctx.types.get(var_ty) {
+        // Array declaration & initializer (`int arr[8] = { [2] = x, 5 };`, `char buf[] = "hi";`, nested arrays/structs)
+        if matches!(self.ctx.types.get(var_ty), HirType::Array { .. }) {
             let sym = self.declare_sym(var_name, var_ty, scope, false);
             self.symbols[sym.0 as usize].address_taken = true;
             let mut stmts = vec![self.push_stmt(HirStmt::VarDecl { sym, init: None }, scope)];
             if let Some((is, ie)) = init_range {
-                let elem_sz = self.ctx.types.size_of(elem);
-                let total_bytes = elem_sz * len;
-                if self.tokens.kinds[is] == TokKind::StringLit
-                    && matches!(self.ctx.types.get(elem), HirType::I8 | HirType::U8)
-                {
-                    let s = decode_string_literal(self.tokens.text(self.src, is));
-                    let bytes = string_literal_bytes(&s);
-                    let bytes = bytes.as_slice();
-                    let ptr_ty = self.ctx.types.intern_ptr(elem);
-                    let written = bytes.len().min(len as usize);
-                    for (idx, &b) in bytes.iter().take(written).enumerate() {
-                        let arr_var = self.push_op(HirOpKind::Var(sym), var_ty);
-                        let base_ptr = self.push_op(
-                            HirOpKind::Cast {
-                                arg: arr_var,
-                                target_ty: ptr_ty,
-                            },
-                            ptr_ty,
-                        );
-                        let idx_op = self.push_op(HirOpKind::ConstInt(idx as i64), HirTypeTable::I64);
-                        let val_op = self.push_op(HirOpKind::ConstInt(b as i64), elem);
-                        stmts.push(self.push_stmt(
-                            HirStmt::Assign {
-                                target: HirLValue::Index {
-                                    base: base_ptr,
-                                    index: idx_op,
-                                },
-                                value: val_op,
-                            },
-                            scope,
-                        ));
-                    }
-                    let rem_off = (written as u32) * elem_sz;
-                    if rem_off < total_bytes {
-                        stmts.push(self.push_stmt(
-                            HirStmt::ZeroBytes {
-                                sym,
-                                offset: rem_off,
-                                len: total_bytes - rem_off,
-                            },
-                            scope,
-                        ));
-                    }
-                } else if self.tokens.kinds[is] == TokKind::LBrace {
-                    let items = split_brace_init_items(self.tokens, self.dyck, is);
-                    let ptr_ty = self.ctx.types.intern_ptr(elem);
-                    let init_count = items.len().min(len as usize);
-                    for (idx, &(es, ee)) in items.iter().take(init_count).enumerate() {
-                        let raw_val = self.lower_expr_span(es, ee, scope)?;
-                        let coerced = self.coerce_op(raw_val, elem);
-                        let arr_var = self.push_op(HirOpKind::Var(sym), var_ty);
-                        let base_ptr = self.push_op(
-                            HirOpKind::Cast {
-                                arg: arr_var,
-                                target_ty: ptr_ty,
-                            },
-                            ptr_ty,
-                        );
-                        let idx_op = self.push_op(HirOpKind::ConstInt(idx as i64), HirTypeTable::I64);
-                        stmts.push(self.push_stmt(
-                            HirStmt::Assign {
-                                target: HirLValue::Index {
-                                    base: base_ptr,
-                                    index: idx_op,
-                                },
-                                value: coerced,
-                            },
-                            scope,
-                        ));
-                    }
-                    let rem_off = (init_count as u32) * elem_sz;
-                    if rem_off < total_bytes {
-                        stmts.push(self.push_stmt(
-                            HirStmt::ZeroBytes {
-                                sym,
-                                offset: rem_off,
-                                len: total_bytes - rem_off,
-                            },
-                            scope,
-                        ));
-                    }
-                } else {
-                    let _ = ie;
-                    return Err("local array initializer must be `{...}` or string literal".to_string());
-                }
+                let total_bytes = self.ctx.types.size_of(var_ty);
+                stmts.push(self.push_stmt(
+                    HirStmt::ZeroBytes {
+                        sym,
+                        offset: 0,
+                        len: total_bytes,
+                    },
+                    scope,
+                ));
+                self.emit_runtime_agg_or_scalar_init(
+                    sym, var_ty, var_ty, 0, is, ie, scope, &mut stmts,
+                )?;
             }
             return Ok(stmts);
         }
@@ -3722,54 +5647,35 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
         }
 
-        // Brace-enclosed struct/union initializer (`struct Pair p = {a, b};` or `union Bits u = {3.14};`)
+        // Brace-enclosed struct/union initializer (supporting designated `.field = ...`, bitfields, `{ 0 }`, and nested aggregates!)
         if let HirType::Struct(sid) = *self.ctx.types.get(var_ty) {
-            if let Some((is, _ie)) = init_range {
-                if self.tokens.kinds[is] == TokKind::LBrace {
-                    let sym = self.declare_sym(var_name, var_ty, scope, false);
-                    self.symbols[sym.0 as usize].address_taken = true;
-                    let sdef = self.ctx.types.structs[sid.0 as usize].clone();
-                    let mut stmts = vec![
-                        self.push_stmt(HirStmt::VarDecl { sym, init: None }, scope),
-                        self.push_stmt(
-                            HirStmt::ZeroBytes {
-                                sym,
-                                offset: 0,
-                                len: sdef.layout.total_size,
-                            },
-                            scope,
-                        ),
-                    ];
-                    let items = split_brace_init_items(self.tokens, self.dyck, is);
-                    let max_items = if sdef.is_union { 1 } else { sdef.fields.len() };
-                    let pty = self.ctx.types.intern_ptr(var_ty);
-                    for (fidx, &(es, ee)) in items.iter().take(max_items).enumerate() {
-                        let fty = sdef.fields[fidx].1;
-                        let raw_val = self.lower_expr_span(es, ee, scope)?;
-                        let coerced = self.coerce_op(raw_val, fty);
-                        let var_op = self.push_op(HirOpKind::Var(sym), var_ty);
-                        let addr_op = self.push_op(
-                            HirOpKind::Unary {
-                                op: HirUnaryOp::AddrOf,
-                                arg: var_op,
-                            },
-                            pty,
-                        );
-                        stmts.push(self.push_stmt(
-                            HirStmt::Assign {
-                                target: HirLValue::Field {
-                                    base: addr_op,
-                                    struct_id: sid,
-                                    field_idx: fidx as u16,
-                                    is_arrow: true,
-                                },
-                                value: coerced,
-                            },
-                            scope,
-                        ));
-                    }
-                    return Ok(stmts);
-                }
+            if !self.ctx.types.structs[sid.0 as usize].is_complete {
+                return Err(format!(
+                    "variable `{var_name}` has incomplete type `{}`",
+                    self.ctx.types.structs[sid.0 as usize].name
+                ));
+            }
+            if let Some((is, ie)) = init_range
+                && self.tokens.kinds[is] == TokKind::LBrace
+            {
+                let sym = self.declare_sym(var_name, var_ty, scope, false);
+                self.symbols[sym.0 as usize].address_taken = true;
+                let total_bytes = self.ctx.types.structs[sid.0 as usize].layout.total_size;
+                let mut stmts = vec![
+                    self.push_stmt(HirStmt::VarDecl { sym, init: None }, scope),
+                    self.push_stmt(
+                        HirStmt::ZeroBytes {
+                            sym,
+                            offset: 0,
+                            len: total_bytes,
+                        },
+                        scope,
+                    ),
+                ];
+                self.emit_runtime_agg_or_scalar_init(
+                    sym, var_ty, var_ty, 0, is, ie, scope, &mut stmts,
+                )?;
+                return Ok(stmts);
             }
         }
 
@@ -4117,18 +6023,107 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         end: usize,
         scope: HirScopeId,
     ) -> Result<HirOpId, String> {
+        let expr_known = self.expr_known_types(scope);
         let tree = parse_expr_ansv(
             self.src,
             self.tokens,
             self.dyck,
             start,
             end,
-            &self.known_types,
+            &expr_known,
             self.ctx.known_template_names,
             self.ctx.backend,
         )?;
         let raw = self.lower_cartesian_node_raw(&tree, tree.root, scope)?;
         Ok(self.decay_op(raw))
+    }
+
+    fn struct_has_member(types: &HirTypeTable, sid: StructId, field_name: &str) -> bool {
+        let sdef = &types.structs[sid.0 as usize];
+        if sdef.fields.iter().any(|(n, _)| n == field_name)
+            || sdef.bitfields.iter().any(|bf| bf.name == field_name)
+        {
+            return true;
+        }
+        for (n, fty) in &sdef.fields {
+            if n.starts_with("__gpucc_anon_f_")
+                && let HirType::Struct(sub_sid) = *types.get(*fty)
+                && Self::struct_has_member(types, sub_sid, field_name)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Resolve a direct or C11-anonymous-nested regular field or bit-field access on `(base_ptr, sid)`.
+    fn resolve_member_access(
+        &mut self,
+        base_ptr: HirOpId,
+        sid: StructId,
+        field_name: &str,
+    ) -> Result<(HirOpId, StructId, u16, TypeId), String> {
+        if !self.ctx.types.structs[sid.0 as usize].is_complete {
+            return Err(format!(
+                "dereferencing pointer to incomplete type `{}`",
+                self.ctx.types.structs[sid.0 as usize].name
+            ));
+        }
+        if let Some((fidx, &(_, fty))) = self.ctx.types.structs[sid.0 as usize]
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, (n, _))| n == field_name)
+        {
+            return Ok((base_ptr, sid, fidx as u16, fty));
+        }
+        if let Some((bidx, bf)) = self.ctx.types.structs[sid.0 as usize]
+            .bitfields
+            .iter()
+            .enumerate()
+            .find(|(_, bf)| bf.name == field_name)
+        {
+            let bty = Self::bitfield_expr_type(bf);
+            return Ok((base_ptr, sid, BITFIELD_MEMBER_FLAG | (bidx as u16), bty));
+        }
+        let anon_hit = self.ctx.types.structs[sid.0 as usize]
+            .fields
+            .iter()
+            .enumerate()
+            .find_map(|(fidx, (n, fty))| {
+                if n.starts_with("__gpucc_anon_f_")
+                    && let HirType::Struct(sub_sid) = *self.ctx.types.get(*fty)
+                    && Self::struct_has_member(self.ctx.types, sub_sid, field_name)
+                {
+                    Some((fidx as u16, *fty, sub_sid))
+                } else {
+                    None
+                }
+            });
+        if let Some((fidx, sub_ty, sub_sid)) = anon_hit {
+            let sub_fld = self.push_op(
+                HirOpKind::Field {
+                    base: base_ptr,
+                    struct_id: sid,
+                    field_idx: fidx,
+                    is_arrow: true,
+                },
+                sub_ty,
+            );
+            let sub_pty = self.ctx.types.intern_ptr(sub_ty);
+            let sub_ptr = self.push_op(
+                HirOpKind::Unary {
+                    op: HirUnaryOp::AddrOf,
+                    arg: sub_fld,
+                },
+                sub_pty,
+            );
+            return self.resolve_member_access(sub_ptr, sub_sid, field_name);
+        }
+        Err(format!(
+            "unknown field `{field_name}` on `{}`",
+            self.ctx.types.structs[sid.0 as usize].name
+        ))
     }
 
     fn lower_lvalue(
@@ -4139,11 +6134,17 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     ) -> Result<(HirLValue, TypeId), String> {
         match &tree.kinds[node as usize] {
             ExprNodeKind::Ident(name) => {
-                if let Some(sym) = self.lookup_sym(name, scope) {
-                    let ty = self.symbols[sym.0 as usize].ty;
-                    return Ok((HirLValue::Var(sym), ty));
+                match self.lookup_local_binding(name, scope) {
+                    Some(Ok(sym)) => {
+                        let ty = self.symbols[sym.0 as usize].ty;
+                        return Ok((HirLValue::Var(sym), ty));
+                    }
+                    Some(Err((mangled, ty))) => {
+                        return Ok((HirLValue::GlobalVar(mangled), ty));
+                    }
+                    None => {}
                 }
-                if let Some(&gty) = self.ctx.global_tys.get(name) {
+                if let Some(gty) = self.lookup_global_or_extern(name) {
                     return Ok((HirLValue::GlobalVar(name.clone()), gty));
                 }
                 Err(format!("undefined variable `{name}`"))
@@ -4173,16 +6174,27 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         elem,
                     ));
                 }
-                let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) else {
-                    return Err("subscripted value is not a pointer".to_string());
-                };
-                Ok((
-                    HirLValue::Index {
-                        base: base_op,
-                        index: idx_op,
-                    },
-                    elem_ty,
-                ))
+                if let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) {
+                    return Ok((
+                        HirLValue::Index {
+                            base: base_op,
+                            index: idx_op,
+                        },
+                        elem_ty,
+                    ));
+                }
+                // C99 reversed subscript `idx[ptr]` (`3[arr]`)!
+                let idx_ty = self.ops[idx_op.0 as usize].ty;
+                if let HirType::Ptr(elem_ty) = *self.ctx.types.get(idx_ty) {
+                    return Ok((
+                        HirLValue::Index {
+                            base: idx_op,
+                            index: base_op,
+                        },
+                        elem_ty,
+                    ));
+                }
+                Err("subscripted value is not a pointer".to_string())
             }
             ExprNodeKind::Binary(op @ (BinExprOp::Dot | BinExprOp::Arrow)) => {
                 let is_arrow = *op == BinExprOp::Arrow;
@@ -4205,18 +6217,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     HirType::Struct(s) => s,
                     _ => return Err("member access base is not a struct/union".to_string()),
                 };
-                let sdef = &self.ctx.types.structs[sid.0 as usize];
-                let (fidx, &(_, fty)) = sdef
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (n, _))| n == field_name)
-                    .ok_or_else(|| format!("unknown field `{field_name}` on `{}`", sdef.name))?;
+                let (resolved_base, resolved_sid, resolved_fidx, fty) =
+                    self.resolve_member_access(base_op, sid, field_name)?;
                 Ok((
                     HirLValue::Field {
-                        base: base_op,
-                        struct_id: sid,
-                        field_idx: fidx as u16,
+                        base: resolved_base,
+                        struct_id: resolved_sid,
+                        field_idx: resolved_fidx,
                         is_arrow: true,
                     },
                     fty,
@@ -4233,34 +6240,108 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         scope: HirScopeId,
     ) -> Result<HirOpId, String> {
         match &tree.kinds[node as usize] {
-            ExprNodeKind::Ident(name) => {
-                if let Some(sym) = self.lookup_sym(name, scope) {
+            ExprNodeKind::StringLit(_) => {
+                let arr_op = self.lower_cartesian_node_raw(tree, node, scope)?;
+                let arr_ty = self.ops[arr_op.0 as usize].ty;
+                let pty = self.ctx.types.intern_ptr(arr_ty);
+                Ok(self.push_op(
+                    HirOpKind::Cast {
+                        arg: arr_op,
+                        target_ty: pty,
+                    },
+                    pty,
+                ))
+            }
+            ExprNodeKind::CompoundLit { .. } => {
+                let val_op = self.lower_cartesian_node_raw(tree, node, scope)?;
+                let vty = self.ops[val_op.0 as usize].ty;
+                let pty = self.ctx.types.intern_ptr(vty);
+                if let HirOpKind::Var(sym) = self.ops[val_op.0 as usize].kind {
                     self.symbols[sym.0 as usize].address_taken = true;
-                    let vty = self.symbols[sym.0 as usize].ty;
-                    // `extern __shared__ T v[];` is typed `T*` and already denotes the block's address.
-                    if matches!(
-                        self.symbols[sym.0 as usize].storage,
-                        HirVarStorage::SharedExternDynamic { .. }
-                    ) {
-                        return Ok(self.push_op(HirOpKind::Var(sym), vty));
-                    }
-                    let pty = self.ctx.types.intern_ptr(vty);
-                    let var_op = self.push_op(HirOpKind::Var(sym), vty);
                     return Ok(self.push_op(
                         HirOpKind::Unary {
                             op: HirUnaryOp::AddrOf,
-                            arg: var_op,
+                            arg: val_op,
                         },
                         pty,
                     ));
                 }
-                if let Some(&gty) = self.ctx.global_tys.get(name) {
+                let tmp_sym = self.declare_sym(String::new(), vty, scope, false);
+                self.symbols[tmp_sym.0 as usize].address_taken = true;
+                let decl_sid = self.push_stmt(
+                    HirStmt::VarDecl {
+                        sym: tmp_sym,
+                        init: Some(val_op),
+                    },
+                    scope,
+                );
+                self.pending_pre_stmts.push(decl_sid);
+                let vop = self.push_op(HirOpKind::Var(tmp_sym), vty);
+                Ok(self.push_op(
+                    HirOpKind::Unary {
+                        op: HirUnaryOp::AddrOf,
+                        arg: vop,
+                    },
+                    pty,
+                ))
+            }
+            ExprNodeKind::Ident(name) => {
+                match self.lookup_local_binding(name, scope) {
+                    Some(Ok(sym)) => {
+                        self.symbols[sym.0 as usize].address_taken = true;
+                        let vty = self.symbols[sym.0 as usize].ty;
+                        // `extern __shared__ T v[];` is typed `T*` and already denotes the block's address.
+                        if matches!(
+                            self.symbols[sym.0 as usize].storage,
+                            HirVarStorage::SharedExternDynamic { .. }
+                        ) {
+                            return Ok(self.push_op(HirOpKind::Var(sym), vty));
+                        }
+                        let pty = self.ctx.types.intern_ptr(vty);
+                        let var_op = self.push_op(HirOpKind::Var(sym), vty);
+                        return Ok(self.push_op(
+                            HirOpKind::Unary {
+                                op: HirUnaryOp::AddrOf,
+                                arg: var_op,
+                            },
+                            pty,
+                        ));
+                    }
+                    Some(Err((mangled, gty))) => {
+                        let pty = self.ctx.types.intern_ptr(gty);
+                        let g_op = self.push_op(HirOpKind::GlobalVar(mangled), gty);
+                        return Ok(self.push_op(
+                            HirOpKind::Unary {
+                                op: HirUnaryOp::AddrOf,
+                                arg: g_op,
+                            },
+                            pty,
+                        ));
+                    }
+                    None => {}
+                }
+                if let Some(gty) = self.lookup_global_or_extern(name) {
                     let pty = self.ctx.types.intern_ptr(gty);
                     let g_op = self.push_op(HirOpKind::GlobalVar(name.clone()), gty);
                     return Ok(self.push_op(
                         HirOpKind::Unary {
                             op: HirUnaryOp::AddrOf,
                             arg: g_op,
+                        },
+                        pty,
+                    ));
+                }
+                if matches!(
+                    name.as_str(),
+                    "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__"
+                ) {
+                    let arr_op = self.lower_cartesian_node_raw(tree, node, scope)?;
+                    let arr_ty = self.ops[arr_op.0 as usize].ty;
+                    let pty = self.ctx.types.intern_ptr(arr_ty);
+                    return Ok(self.push_op(
+                        HirOpKind::Cast {
+                            arg: arr_op,
+                            target_ty: pty,
                         },
                         pty,
                     ));
@@ -4314,11 +6395,18 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             // `&s.field` / `&p->field`: the field's address `base + offsetof(field)` typed `F*`.
             ExprNodeKind::Binary(BinExprOp::Dot | BinExprOp::Arrow) => {
                 let fld_op = self.lower_cartesian_node_raw(tree, node, scope)?;
-                if !matches!(self.ops[fld_op.0 as usize].kind, HirOpKind::Field { .. }) {
-                    return Err(
-                        "cannot take the address of a CUDA builtin coordinate (`threadIdx.x`, ...)"
-                            .to_string(),
-                    );
+                match self.ops[fld_op.0 as usize].kind {
+                    HirOpKind::Field { field_idx, .. } => {
+                        if (field_idx & BITFIELD_MEMBER_FLAG) != 0 {
+                            return Err("cannot take address of bit-field".to_string());
+                        }
+                    }
+                    _ => {
+                        return Err(
+                            "cannot take the address of a CUDA builtin coordinate (`threadIdx.x`, ...)"
+                                .to_string(),
+                        );
+                    }
                 }
                 let fld_ty = self.ops[fld_op.0 as usize].ty;
                 let pty = self.ctx.types.intern_ptr(fld_ty);
@@ -4365,6 +6453,199 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             variadic,
         });
         Some(self.push_op(HirOpKind::FuncAddr(name.to_string()), fn_ty))
+    }
+
+    /// Lower an UNEVALUATED operand (`sizeof expr`, `_Alignof expr`, the controlling expression of
+    /// `_Generic`) only to learn its type, then roll every side table back so that no runtime code,
+    /// symbol, string literal or template instantiation survives. Returns `(type, is_bit_field)`.
+    fn lower_unevaluated<F>(&mut self, lower: F) -> Result<(TypeId, bool), String>
+    where
+        F: FnOnce(&mut Self) -> Result<HirOpId, String>,
+    {
+        let snap_ops = self.ops.len();
+        let snap_args = self.call_args.len();
+        let snap_stmts = self.stmts.len();
+        let snap_blocks = self.block_items.len();
+        let snap_pre = self.pending_pre_stmts.len();
+        let snap_syms = self.symbols.len();
+        let snap_ast_p = self.ast_parents.len();
+        let snap_strs = self.ctx.rodata_strings.len();
+        let snap_insts = self.ctx.instantiation_requests.len();
+        let snap_auto_ext = self.ctx.auto_externs.len();
+        let snap_tcalls = *self.ctx.total_template_calls;
+        let snap_addr_taken: Vec<bool> = self.symbols.iter().map(|s| s.address_taken).collect();
+
+        let tmp_op = lower(self)?;
+        let is_bitfield = matches!(
+            self.ops[tmp_op.0 as usize].kind,
+            HirOpKind::Field { field_idx, .. } if (field_idx & BITFIELD_MEMBER_FLAG) != 0
+        );
+        let expr_ty = self.ops[tmp_op.0 as usize].ty;
+
+        self.ops.truncate(snap_ops);
+        self.call_args.truncate(snap_args);
+        self.stmts.truncate(snap_stmts);
+        self.block_items.truncate(snap_blocks);
+        self.pending_pre_stmts.truncate(snap_pre);
+        self.symbols.truncate(snap_syms);
+        self.ast_parents.truncate(snap_ast_p);
+        self.ast_is_scope.truncate(snap_ast_p);
+        self.scope_decls.truncate(snap_ast_p);
+        self.local_static_scopes.truncate(snap_ast_p);
+        self.ctx.rodata_strings.truncate(snap_strs);
+        self.ctx.instantiation_requests.truncate(snap_insts);
+        self.ctx.auto_externs.truncate(snap_auto_ext);
+        *self.ctx.total_template_calls = snap_tcalls;
+        for (sym, was_taken) in self.symbols.iter_mut().zip(snap_addr_taken) {
+            sym.address_taken = was_taken;
+        }
+        Ok((expr_ty, is_bitfield))
+    }
+
+    /// Token range of `start..end` with every redundant enclosing `( ... )` pair removed.
+    fn strip_outer_parens(&self, mut start: usize, mut end: usize) -> (usize, usize) {
+        while end > start + 1
+            && self.tokens.kinds[start] == TokKind::LParen
+            && self.dyck.match_idx[start] as usize == end - 1
+        {
+            start += 1;
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    /// Lower C11 §6.5.1.1 `_Generic(ctrl, type-name: expr, ..., default: expr)`.
+    ///
+    /// `gpucc-ir` types erase qualifiers (`const char *` == `char *`), `long` vs `long long`, and
+    /// `double` vs `long double`, so a selection is only made when it provably cannot depend on an
+    /// erased distinction; anything else is a hard error (never a silent wrong arm):
+    /// 1. every arm is the same expression, optionally wrapped in a pointer cast to one common type
+    ///    that is also the expression's own type (glibc 2.43+ `__glibc_const_generic`, i.e. the C23
+    ///    const-preserving `memchr` / `strchr` / `strstr` / `bsearch` macros): the arms are
+    ///    indistinguishable after qualifier erasure, so the shared expression is lowered once;
+    /// 2. otherwise the controlling expression's type must select exactly one arm unambiguously.
+    fn lower_generic_selection(
+        &mut self,
+        ctrl_range: (usize, usize),
+        assocs: &[crate::expr_ansv::GenericAssoc],
+        scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        // --- 1. Arms that are all one expression modulo a qualifier-only pointer cast ---
+        let expr_known = self.expr_known_types(scope);
+        let mut cores: Vec<(usize, usize)> = Vec::with_capacity(assocs.len());
+        let mut cast_tys: Vec<TypeId> = Vec::new();
+        let mut casts_ok = true;
+        for a in assocs {
+            let (s, e) = self.strip_outer_parens(a.expr_range.0, a.expr_range.1);
+            let mut core = (s, e);
+            if self.tokens.kinds[s] == TokKind::LParen {
+                let close = self.dyck.match_idx[s] as usize;
+                if close + 1 < e
+                    && let Some(spec) =
+                        try_parse_type_slice(self.src, self.tokens, s + 1, close, &expr_known)
+                {
+                    match self.ctx.types.resolve_parsed_type(&spec, self.type_subst) {
+                        Ok(t) => cast_tys.push(t),
+                        Err(_) => casts_ok = false,
+                    }
+                    core = self.strip_outer_parens(close + 1, e);
+                }
+            }
+            cores.push(core);
+        }
+        let same_tokens = |x: (usize, usize), y: (usize, usize)| -> bool {
+            x.1 - x.0 == y.1 - y.0
+                && (0..(x.1 - x.0)).all(|k| {
+                    self.tokens.kinds[x.0 + k] == self.tokens.kinds[y.0 + k]
+                        && self.tokens.text(self.src, x.0 + k) == self.tokens.text(self.src, y.0 + k)
+                })
+        };
+        if casts_ok
+            && cores.iter().all(|&c| same_tokens(c, cores[0]))
+            && cast_tys.iter().all(|&t| {
+                t == cast_tys[0] && matches!(self.ctx.types.get(t), HirType::Ptr(_))
+            })
+        {
+            let op = self.lower_expr_span(cores[0].0, cores[0].1, scope)?;
+            let op_ty = self.ops[op.0 as usize].ty;
+            if cast_tys.first().is_none_or(|&t| t == op_ty) {
+                return Ok(op);
+            }
+            return Err(
+                    "unsupported `_Generic`: its arms differ only by a pointer cast that changes the expression's type, which `gpucc-ir` cannot select between"
+                    .to_string(),
+            );
+        }
+
+        // --- 2. Selection by the controlling expression's type ---
+        let (ctrl_ty, _) = self
+            .lower_unevaluated(|fb| fb.lower_expr_span(ctrl_range.0, ctrl_range.1, scope))?;
+        let family = |t: TypeId, types: &HirTypeTable| -> u32 {
+            match types.get(t) {
+                HirType::I8 | HirType::U8 => u32::MAX,
+                HirType::I32 | HirType::U32 => u32::MAX - 1,
+                HirType::Ptr(_) | HirType::FnPtr(_) => u32::MAX - 2,
+                _ => t.0,
+            }
+        };
+        let mut default_idx: Option<usize> = None;
+        let mut matches: Vec<usize> = Vec::new();
+        let mut family_hit = false;
+        for (ai, a) in assocs.iter().enumerate() {
+            match &a.ty {
+                None => default_idx = Some(ai),
+                Some(spec) => {
+                    let t = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
+                    if t == ctrl_ty {
+                        matches.push(ai);
+                    }
+                    if family(t, self.ctx.types) == family(ctrl_ty, self.ctx.types) {
+                        family_hit = true;
+                    }
+                }
+            }
+        }
+        // Types whose C identity survives `gpucc-ir` type erasure.
+        let exact = matches!(
+            self.ctx.types.get(ctrl_ty),
+            HirType::I16 | HirType::U16 | HirType::F32 | HirType::Bool | HirType::Struct(_)
+        );
+        let has_quals = |a: &crate::expr_ansv::GenericAssoc| {
+            (a.ty_range.0..a.ty_range.1)
+                .any(|k| matches!(self.tokens.kinds[k], TokKind::KwConst | TokKind::KwVolatile))
+        };
+        // An `int`-typed controlling expression may really be of an enumerated type, which C
+        // compilers make compatible with `unsigned int` when it has no negative enumerator;
+        // `gpucc-ir` erases that, so `int` vs `unsigned int` arms cannot be told apart for it.
+        let mut int_vs_unsigned = false;
+        if ctrl_ty == HirTypeTable::I32 {
+            for a in assocs.iter() {
+                if let Some(spec) = &a.ty
+                    && self.ctx.types.resolve_parsed_type(spec, self.type_subst)? == HirTypeTable::U32
+                {
+                    int_vs_unsigned = true;
+                }
+            }
+        }
+        let chosen = match (matches.as_slice(), default_idx) {
+            ([m], None) if !int_vs_unsigned => *m,
+            ([m], Some(_)) if exact && !has_quals(&assocs[*m]) => *m,
+            ([], Some(d)) if !family_hit => d,
+            ([], None) => {
+                return Err(
+                    "`_Generic` controlling expression matches no association and there is no `default`"
+                        .to_string(),
+                );
+            }
+            _ => {
+                return Err(
+                    "unsupported `_Generic`: the selection depends on a type distinction (qualifiers, `long` vs `long long`, `char` signedness, `long double`, enum underlying type) that `gpucc-ir` does not track"
+                        .to_string(),
+                );
+            }
+        };
+        let (es, ee) = assocs[chosen].expr_range;
+        self.lower_expr_span(es, ee, scope)
     }
 
     fn lower_cartesian_node(
@@ -4431,23 +6712,63 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::DoubleLit(v) => {
                 Ok(self.push_op(HirOpKind::ConstDouble(*v), HirTypeTable::F64))
             }
+            ExprNodeKind::LongDoubleLit(lit) => {
+                let ld = self.ctx.types.long_double_ty();
+                if ld == self.ctx.types.long_double_x87_ty {
+                    return Ok(self.push_op(
+                        HirOpKind::X87LongDoubleLit {
+                            negative: false,
+                            value: lit.x87,
+                        },
+                        ld,
+                    ));
+                }
+                self.require_binary128(ld, "a `long double` literal")?;
+                self.const_binary128(lit.binary128)
+            }
             ExprNodeKind::StringLit(s) => {
                 let str_idx = self.ctx.rodata_strings.len() as u32;
+                let byte_len = (string_literal_bytes(s).len() + 1) as u32;
                 self.ctx.rodata_strings.push(s.clone());
                 let char_ty = self.ctx.types.plain_char();
-                let pty = self.ctx.types.intern_ptr(char_ty);
-                Ok(self.push_op(HirOpKind::StringAddr(str_idx), pty))
+                let arr_ty = self.ctx.types.intern_array(char_ty, byte_len);
+                Ok(self.push_op(HirOpKind::StringAddr(str_idx), arr_ty))
             }
             ExprNodeKind::Ident(name) => {
-                if let Some(sym) = self.lookup_sym(name, scope) {
-                    let ty = self.symbols[sym.0 as usize].ty;
-                    return Ok(self.push_op(HirOpKind::Var(sym), ty));
+                match self.lookup_local_binding(name, scope) {
+                    Some(Ok(sym)) => {
+                        let ty = self.symbols[sym.0 as usize].ty;
+                        return Ok(self.push_op(HirOpKind::Var(sym), ty));
+                    }
+                    Some(Err((mangled, ty))) => {
+                        return Ok(self.push_op(HirOpKind::GlobalVar(mangled), ty));
+                    }
+                    None => {}
                 }
                 if let Some(&eval_val) = self.ctx.types.enum_consts.get(name) {
-                    return Ok(self.push_op(HirOpKind::ConstInt(eval_val), HirTypeTable::I32));
+                    let ety = self
+                        .ctx
+                        .types
+                        .enum_const_types
+                        .get(name)
+                        .copied()
+                        .unwrap_or(HirTypeTable::I32);
+                    return Ok(self.push_op(HirOpKind::ConstInt(eval_val), ety));
                 }
-                if let Some(&gty) = self.ctx.global_tys.get(name) {
+                if let Some(gty) = self.lookup_global_or_extern(name) {
                     return Ok(self.push_op(HirOpKind::GlobalVar(name.clone()), gty));
+                }
+                if matches!(
+                    name.as_str(),
+                    "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__"
+                ) {
+                    let fname = self.ctx.fn_name.to_string();
+                    let byte_len = (fname.len() + 1) as u32;
+                    let str_idx = self.ctx.rodata_strings.len() as u32;
+                    self.ctx.rodata_strings.push(fname);
+                    let char_ty = self.ctx.types.plain_char();
+                    let arr_ty = self.ctx.types.intern_array(char_ty, byte_len);
+                    return Ok(self.push_op(HirOpKind::StringAddr(str_idx), arr_ty));
                 }
                 if let Some(&cidx) = self.ctx.constant_var_by_name.get(name) {
                     let cv = &self.ctx.constant_vars[cidx as usize];
@@ -4479,16 +6800,93 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::SizeofType(spec) => {
                 let target_ty = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
+                if let HirType::Struct(sid) = *self.ctx.types.get(target_ty)
+                    && !self.ctx.types.structs[sid.0 as usize].is_complete
+                {
+                    return Err(format!(
+                        "invalid application of `sizeof` to incomplete type `{}`",
+                        self.ctx.types.structs[sid.0 as usize].name
+                    ));
+                }
                 let sz = self.ctx.types.size_of(target_ty) as i64;
                 Ok(self.push_op(HirOpKind::ConstInt(sz), HirTypeTable::U64))
+            }
+            ExprNodeKind::AlignofType(spec) => {
+                let target_ty = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
+                let al = self.ctx.types.align_of(target_ty) as i64;
+                Ok(self.push_op(HirOpKind::ConstInt(al), HirTypeTable::U64))
+            }
+            ExprNodeKind::Offsetof {
+                ty,
+                designator_range,
+            } => {
+                let root_ty = self.ctx.types.resolve_parsed_type(ty, self.type_subst)?;
+                let off = eval_offsetof_designator(
+                    self.src,
+                    self.tokens,
+                    self.dyck,
+                    root_ty,
+                    designator_range.0,
+                    designator_range.1,
+                    self.ctx.types,
+                )?;
+                Ok(self.push_op(HirOpKind::ConstInt(off as i64), HirTypeTable::U64))
+            }
+            ExprNodeKind::VaArg { ap_range, ty } => {
+                let expr_known = self.expr_known_types(scope);
+                let ap_tree = parse_expr_ansv(
+                    self.src,
+                    self.tokens,
+                    self.dyck,
+                    ap_range.0,
+                    ap_range.1,
+                    &expr_known,
+                    self.ctx.known_template_names,
+                    self.ctx.backend,
+                )?;
+                let (ap_ptr, is_x86) = self.lower_va_list_ptr(&ap_tree, ap_tree.root, scope)?;
+                let val_ty = self.ctx.types.resolve_parsed_type(ty, self.type_subst)?;
+                if self.ctx.types.is_long_double(val_ty) {
+                    return Err(
+                        "unsupported: `va_arg` of type `long double` is not implemented by `gpucc-ir`"
+                            .to_string(),
+                    );
+                }
+                self.ctx.types.check_by_value_abi(val_ty, "`va_arg`")?;
+                let callee = if is_x86 {
+                    "__gpucc_va_arg_x86_64"
+                } else {
+                    "__gpucc_va_arg_aarch64"
+                };
+                let args_start = self.call_args.len() as u32;
+                self.call_args.push(ap_ptr);
+                Ok(self.push_op(
+                    HirOpKind::Call {
+                        callee: callee.to_string(),
+                        args_start,
+                        args_len: 1,
+                    },
+                    val_ty,
+                ))
+            }
+            ExprNodeKind::StmtExpr { lbrace_tok } => self.lower_stmt_expr(*lbrace_tok, scope),
+            ExprNodeKind::Generic { ctrl_range, assocs } => {
+                self.lower_generic_selection(*ctrl_range, assocs, scope)
             }
             ExprNodeKind::Cast(spec) => {
                 let target_ty = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
                 let arg = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
+                if target_ty == HirTypeTable::VOID {
+                    return Ok(self.push_op(
+                        HirOpKind::Cast { arg, target_ty },
+                        HirTypeTable::VOID,
+                    ));
+                }
                 Ok(self.coerce_op(arg, target_ty))
             }
             ExprNodeKind::CompoundLit { ty, lbrace_tok } => {
                 let target_ty = self.ctx.types.resolve_parsed_type(ty, self.type_subst)?;
+                let rbrace_tok = self.dyck.match_idx[*lbrace_tok] as usize;
                 let items = split_brace_init_items(self.tokens, self.dyck, *lbrace_tok);
                 if matches!(self.ctx.types.get(target_ty), HirType::Vector { .. }) {
                     let mut elem_ops = Vec::with_capacity(items.len());
@@ -4518,6 +6916,43 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         },
                     );
                 }
+                if matches!(
+                    self.ctx.types.get(target_ty),
+                    HirType::Struct(_) | HirType::Array { .. }
+                ) {
+                    let tmp_sym = self.declare_sym(String::new(), target_ty, scope, false);
+                    self.symbols[tmp_sym.0 as usize].address_taken = true;
+                    let total_bytes = self.ctx.types.size_of(target_ty);
+                    let mut stmts = vec![
+                        self.push_stmt(
+                            HirStmt::VarDecl {
+                                sym: tmp_sym,
+                                init: None,
+                            },
+                            scope,
+                        ),
+                        self.push_stmt(
+                            HirStmt::ZeroBytes {
+                                sym: tmp_sym,
+                                offset: 0,
+                                len: total_bytes,
+                            },
+                            scope,
+                        ),
+                    ];
+                    self.emit_runtime_agg_or_scalar_init(
+                        tmp_sym,
+                        target_ty,
+                        target_ty,
+                        0,
+                        *lbrace_tok,
+                        rbrace_tok + 1,
+                        scope,
+                        &mut stmts,
+                    )?;
+                    self.pending_pre_stmts.extend(stmts);
+                    return Ok(self.push_op(HirOpKind::Var(tmp_sym), target_ty));
+                }
                 if items.is_empty() {
                     let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
                     return Ok(self.coerce_op(z, target_ty));
@@ -4528,6 +6963,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::PostfixIncDec { is_inc } => {
                 let lhs_node = tree.left[node as usize];
                 let (lval, lval_ty) = self.lower_lvalue(tree, lhs_node, scope)?;
+                if self.ctx.types.is_long_double(lval_ty) {
+                    return Err(Self::long_double_incdec_err());
+                }
                 let ptr_stride = match *self.ctx.types.get(lval_ty) {
                     HirType::Ptr(inner) => Some(self.ctx.types.size_of(inner).max(1)),
                     _ => None,
@@ -4545,41 +6983,28 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::Unary(uop) => {
                 let rhs_node = tree.right[node as usize];
                 match uop {
-                    UnaryExprOp::SizeofExpr => {
-                        if rhs_node != NO_EXPR {
-                            if let ExprNodeKind::StringLit(s) = &tree.kinds[rhs_node as usize] {
-                                return Ok(self.push_op(
-                                    HirOpKind::ConstInt((s.chars().count() + 1) as i64),
-                                    HirTypeTable::U64,
-                                ));
-                            }
+                    UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr => {
+                        let is_align = *uop == UnaryExprOp::AlignofExpr;
+                        // Unevaluated operand: `sizeof(i++)` / `sizeof(*p)` emits zero runtime code!
+                        let (expr_ty, is_bitfield) = self.lower_unevaluated(|fb| {
+                            fb.lower_cartesian_node_raw(tree, rhs_node, scope)
+                        })?;
+                        let val = if is_align {
+                            self.ctx.types.align_of(expr_ty) as i64
+                        } else {
+                            self.ctx.types.size_of(expr_ty) as i64
+                        };
+                        if is_bitfield {
+                            return Err("cannot apply `sizeof` or `_Alignof` to a bit-field".to_string());
                         }
-                        // Unevaluated operand: snapshot state so `sizeof(i++)` / `sizeof(*p)` emits zero runtime code!
-                        let snap_ops = self.ops.len();
-                        let snap_args = self.call_args.len();
-                        let snap_strs = self.ctx.rodata_strings.len();
-                        let snap_insts = self.ctx.instantiation_requests.len();
-                        let snap_tcalls = *self.ctx.total_template_calls;
-                        let snap_addr_taken: Vec<bool> =
-                            self.symbols.iter().map(|s| s.address_taken).collect();
-
-                        let tmp_op = self.lower_cartesian_node_raw(tree, rhs_node, scope)?;
-                        let expr_ty = self.ops[tmp_op.0 as usize].ty;
-                        let sz = self.ctx.types.size_of(expr_ty) as i64;
-
-                        self.ops.truncate(snap_ops);
-                        self.call_args.truncate(snap_args);
-                        self.ctx.rodata_strings.truncate(snap_strs);
-                        self.ctx.instantiation_requests.truncate(snap_insts);
-                        *self.ctx.total_template_calls = snap_tcalls;
-                        for (sym, was_taken) in self.symbols.iter_mut().zip(snap_addr_taken) {
-                            sym.address_taken = was_taken;
-                        }
-                        Ok(self.push_op(HirOpKind::ConstInt(sz), HirTypeTable::U64))
+                        Ok(self.push_op(HirOpKind::ConstInt(val), HirTypeTable::U64))
                     }
                     UnaryExprOp::PreInc | UnaryExprOp::PreDec => {
                         let is_inc = *uop == UnaryExprOp::PreInc;
                         let (lval, lval_ty) = self.lower_lvalue(tree, rhs_node, scope)?;
+                        if self.ctx.types.is_long_double(lval_ty) {
+                            return Err(Self::long_double_incdec_err());
+                        }
                         let ptr_stride = match *self.ctx.types.get(lval_ty) {
                             HirType::Ptr(inner) => Some(self.ctx.types.size_of(inner).max(1)),
                             _ => None,
@@ -4614,6 +7039,19 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     UnaryExprOp::Neg => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
                         let arg_ty = self.ops[arg_raw.0 as usize].ty;
+                        if let HirOpKind::X87LongDoubleLit { negative, value } =
+                            self.ops[arg_raw.0 as usize].kind
+                        {
+                            self.ops[arg_raw.0 as usize].kind = HirOpKind::X87LongDoubleLit {
+                                negative: !negative,
+                                value,
+                            };
+                            return Ok(arg_raw);
+                        }
+                        if self.ctx.types.is_long_double(arg_ty) {
+                            self.require_binary128(arg_ty, "unary `-` on a `long double`")?;
+                            return Ok(self.emit_tf_call("__negtf2", arg_ty, &[arg_ty], &[arg_raw]));
+                        }
                         if let Some(kind) =
                             crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
                         {
@@ -4639,6 +7077,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     UnaryExprOp::BitNot => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
                         let arg_ty = self.ops[arg_raw.0 as usize].ty;
+                        if self.ctx.types.is_long_double(arg_ty) {
+                            return Err("invalid operand to `~` (have `long double`)".to_string());
+                        }
                         if let Some(kind) =
                             crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
                         {
@@ -4666,6 +7107,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     UnaryExprOp::LogNot => {
                         let arg = self.lower_cartesian_node(tree, rhs_node, scope)?;
+                        let arg = self.long_double_truth(arg)?;
                         Ok(self.push_op(
                             HirOpKind::Unary {
                                 op: HirUnaryOp::LogNot,
@@ -4678,6 +7120,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::TernaryCond => {
                 let cond = self.lower_cartesian_node(tree, tree.left[node as usize], scope)?;
+                let cond = self.long_double_truth(cond)?;
                 let colon = tree.right[node as usize];
                 if colon == NO_EXPR
                     || !matches!(tree.kinds[colon as usize], ExprNodeKind::TernaryColon)
@@ -4696,6 +7139,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 } else if matches!(self.ctx.types.get(tty), HirType::Ptr(_) | HirType::FnPtr(_)) {
                     tty
                 } else if matches!(self.ctx.types.get(ety), HirType::Ptr(_) | HirType::FnPtr(_)) {
+                    ety
+                } else if self.ctx.types.is_long_double(tty) {
+                    tty
+                } else if self.ctx.types.is_long_double(ety) {
                     ety
                 } else {
                     usual_arithmetic_type(tty, ety)
@@ -4745,10 +7192,20 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         elem,
                     ));
                 }
-                let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) else {
-                    return Err("indexed value is not a pointer".to_string());
-                };
-                Ok(self.push_op(HirOpKind::Index { base, index }, elem_ty))
+                if let HirType::Ptr(elem_ty) = *self.ctx.types.get(base_ty) {
+                    return Ok(self.push_op(HirOpKind::Index { base, index }, elem_ty));
+                }
+                let idx_ty = self.ops[index.0 as usize].ty;
+                if let HirType::Ptr(elem_ty) = *self.ctx.types.get(idx_ty) {
+                    return Ok(self.push_op(
+                        HirOpKind::Index {
+                            base: index,
+                            index: base,
+                        },
+                        elem_ty,
+                    ));
+                }
+                Err("indexed value is not a pointer".to_string())
             }
             ExprNodeKind::Binary(op @ (BinExprOp::Dot | BinExprOp::Arrow)) => {
                 let lhs_node = tree.left[node as usize];
@@ -4800,18 +7257,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     HirType::Struct(s) => s,
                     _ => return Err("member access base is not a struct/union".to_string()),
                 };
-                let sdef = &self.ctx.types.structs[sid.0 as usize];
-                let (fidx, &(_, fty)) = sdef
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, (n, _))| n == field_name)
-                    .ok_or_else(|| format!("unknown field `{field_name}`"))?;
+                let (resolved_base, resolved_sid, resolved_fidx, fty) =
+                    self.resolve_member_access(base, sid, field_name)?;
                 Ok(self.push_op(
                     HirOpKind::Field {
-                        base,
-                        struct_id: sid,
-                        field_idx: fidx as u16,
+                        base: resolved_base,
+                        struct_id: resolved_sid,
+                        field_idx: resolved_fidx,
                         is_arrow: true,
                     },
                     fty,
@@ -4871,6 +7323,29 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             lval_ty,
                         ));
                     }
+                }
+                let rhs_raw_ty = self.ops[rhs_raw.0 as usize].ty;
+                if self.ctx.types.is_long_double(lval_ty) || self.ctx.types.is_long_double(rhs_raw_ty)
+                {
+                    // `a op= b` with a `long double` operand is `a = (T)(a op b)`; the target is
+                    // lowered twice, so it must be free of side effects.
+                    if !Self::is_side_effect_free_lvalue(tree, lhs_node) {
+                        return Err(
+                            "unsupported: compound assignment involving `long double` whose target \
+                             is not a plain variable or member access"
+                                .to_string(),
+                        );
+                    }
+                    let cur_val = self.lower_cartesian_node(tree, lhs_node, scope)?;
+                    let computed = self.lower_long_double_binary(bop, cur_val, rhs_raw)?;
+                    let final_v = self.coerce_op(computed, lval_ty);
+                    return Ok(self.push_op(
+                        HirOpKind::Assign {
+                            target: lval,
+                            value: final_v,
+                        },
+                        lval_ty,
+                    ));
                 }
                 if matches!(self.ctx.types.get(lval_ty), HirType::Vector { .. }) {
                     // Lower vector compound assignment (`v += rhs`, `v <<= 2`, ...) via `v = v <op> rhs`.
@@ -4945,6 +7420,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     BinExprOp::LogOr => (HirBinOp::LogOr, true),
                     _ => return Err(format!("unexpected binary operator `{bop:?}`")),
                 };
+
+                if self.ctx.types.is_long_double(lty) || self.ctx.types.is_long_double(rty) {
+                    return self.lower_long_double_binary(hir_op, lhs_raw, rhs_raw);
+                }
 
                 // Short-circuit `&&` / `||`: keep each operand in its own native type (int/ptr/float)!
                 if matches!(hir_op, HirBinOp::LogAnd | HirBinOp::LogOr) {
@@ -5119,6 +7598,78 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::Call => {
                 let callee_node = tree.left[node as usize];
                 let arg_nodes = tree.collect_call_args(node);
+
+                // 0. Intercept unevaluated & `va_list`-by-reference builtins BEFORE argument decay!
+                if let ExprNodeKind::Ident(bname) = &tree.kinds[callee_node as usize] {
+                    match bname.as_str() {
+                        "__builtin_constant_p" => {
+                            if arg_nodes.len() != 1 {
+                                return Err("__builtin_constant_p expects 1 argument".to_string());
+                            }
+                            let is_c = Self::is_syntactic_const_expr(tree, arg_nodes[0]);
+                            return Ok(self.push_op(
+                                HirOpKind::ConstInt(i64::from(is_c)),
+                                HirTypeTable::I32,
+                            ));
+                        }
+                        "__builtin_va_start" | "__builtin_c23_va_start" => {
+                            if arg_nodes.is_empty() {
+                                return Err(format!("{bname} expects at least 1 argument"));
+                            }
+                            let (ap_ptr, _) =
+                                self.lower_va_list_ptr(tree, arg_nodes[0], scope)?;
+                            let args_start = self.call_args.len() as u32;
+                            self.call_args.push(ap_ptr);
+                            return Ok(self.push_op(
+                                HirOpKind::Call {
+                                    callee: "__gpucc_va_start".to_string(),
+                                    args_start,
+                                    args_len: 1,
+                                },
+                                HirTypeTable::VOID,
+                            ));
+                        }
+                        "__builtin_va_end" => {
+                            if arg_nodes.len() != 1 {
+                                return Err("__builtin_va_end expects 1 argument".to_string());
+                            }
+                            let (ap_ptr, _) =
+                                self.lower_va_list_ptr(tree, arg_nodes[0], scope)?;
+                            let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID);
+                            return Ok(self.push_op(
+                                HirOpKind::Comma {
+                                    lhs: ap_ptr,
+                                    rhs: z,
+                                },
+                                HirTypeTable::VOID,
+                            ));
+                        }
+                        "__builtin_va_copy" => {
+                            if arg_nodes.len() != 2 {
+                                return Err("__builtin_va_copy expects 2 arguments".to_string());
+                            }
+                            let (dst_ptr, is_x86) =
+                                self.lower_va_list_ptr(tree, arg_nodes[0], scope)?;
+                            let (src_ptr, _) =
+                                self.lower_va_list_ptr(tree, arg_nodes[1], scope)?;
+                            let sz = if is_x86 { 24 } else { 32 };
+                            let sz_op =
+                                self.push_op(HirOpKind::ConstInt(sz), HirTypeTable::U64);
+                            let args_start = self.call_args.len() as u32;
+                            self.call_args.extend_from_slice(&[dst_ptr, src_ptr, sz_op]);
+                            return Ok(self.push_op(
+                                HirOpKind::Call {
+                                    callee: "__gpucc_va_copy".to_string(),
+                                    args_start,
+                                    args_len: 3,
+                                },
+                                HirTypeTable::VOID,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+
                 let mut lowered_args = Vec::with_capacity(arg_nodes.len());
                 for an in arg_nodes {
                     lowered_args.push(self.lower_cartesian_node(tree, an, scope)?);
@@ -5144,13 +7695,17 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     [callee_node as usize]
                 {
                     ExprNodeKind::Ident(name) => {
-                        let var_op_opt = if let Some(sym) = self.lookup_sym(name, scope) {
-                            let ty = self.symbols[sym.0 as usize].ty;
-                            Some(self.push_op(HirOpKind::Var(sym), ty))
-                        } else if let Some(&gty) = self.ctx.global_tys.get(name) {
-                            Some(self.push_op(HirOpKind::GlobalVar(name.clone()), gty))
-                        } else {
-                            None
+                        let var_op_opt = match self.lookup_local_binding(name, scope) {
+                            Some(Ok(sym)) => {
+                                let ty = self.symbols[sym.0 as usize].ty;
+                                Some(self.push_op(HirOpKind::Var(sym), ty))
+                            }
+                            Some(Err((mangled, ty))) => {
+                                Some(self.push_op(HirOpKind::GlobalVar(mangled), ty))
+                            }
+                            None => self
+                                .lookup_global_or_extern(name)
+                                .map(|gty| self.push_op(HirOpKind::GlobalVar(name.clone()), gty)),
                         };
                         if let Some(vop) = var_op_opt {
                             let vty = self.ops[vop.0 as usize].ty;
@@ -5191,8 +7746,33 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             lowered_args.len()
                         ));
                     }
+                    let is_sret = self.ctx.types.needs_sret(sig.ret);
+                    let mut sret_tmp = None;
                     let args_start = self.call_args.len() as u32;
-                    let args_len = lowered_args.len() as u16;
+                    if is_sret {
+                        let tmp_sym = self.declare_sym(String::new(), sig.ret, scope, false);
+                        self.symbols[tmp_sym.0 as usize].address_taken = true;
+                        let decl_sid = self.push_stmt(
+                            HirStmt::VarDecl {
+                                sym: tmp_sym,
+                                init: None,
+                            },
+                            scope,
+                        );
+                        self.pending_pre_stmts.push(decl_sid);
+                        let pty = self.ctx.types.intern_ptr(sig.ret);
+                        let vop = self.push_op(HirOpKind::Var(tmp_sym), sig.ret);
+                        let tmp_ptr = self.push_op(
+                            HirOpKind::Unary {
+                                op: HirUnaryOp::AddrOf,
+                                arg: vop,
+                            },
+                            pty,
+                        );
+                        self.call_args.push(tmp_ptr);
+                        sret_tmp = Some((tmp_sym, pty));
+                    }
+                    let args_len = (lowered_args.len() + usize::from(is_sret)) as u16;
                     for (idx, arg_op) in lowered_args.into_iter().enumerate() {
                         let target_pty = if idx < sig.params.len() {
                             sig.params[idx]
@@ -5201,6 +7781,24 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         };
                         let coerced = self.coerce_op(arg_op, target_pty);
                         self.call_args.push(coerced);
+                    }
+                    if let Some((tmp_sym, sret_pty)) = sret_tmp {
+                        let call_op = self.push_op(
+                            HirOpKind::CallIndirectSret {
+                                callee: callee_op,
+                                args_start,
+                                args_len,
+                            },
+                            sret_pty,
+                        );
+                        let res_var = self.push_op(HirOpKind::Var(tmp_sym), sig.ret);
+                        return Ok(self.push_op(
+                            HirOpKind::Comma {
+                                lhs: call_op,
+                                rhs: res_var,
+                            },
+                            sig.ret,
+                        ));
                     }
                     return Ok(self.push_op(
                         HirOpKind::CallIndirect {
@@ -5278,10 +7876,38 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     ));
                 }
 
+                let is_sret = matches!(self.exec_space, ExecSpace::Host | ExecSpace::HostDevice)
+                    && self.ctx.types.needs_sret(ret_ty);
+                let mut sret_tmp = None;
+
                 // A scalar passed for a by-value `dim3` parameter converts via `dim3(n, 1, 1)`
                 // (e.g. `cudaLaunchKernel(fn, 4, 64, ...)`), never by reinterpreting the scalar.
                 let dim3_tid = self.ctx.types.dim3_struct_and_type().map(|(_, tid)| tid);
-                let mut coerced_args = Vec::with_capacity(lowered_args.len());
+                let mut coerced_args =
+                    Vec::with_capacity(lowered_args.len() + usize::from(is_sret));
+                if is_sret {
+                    let tmp_sym = self.declare_sym(String::new(), ret_ty, scope, false);
+                    self.symbols[tmp_sym.0 as usize].address_taken = true;
+                    let decl_sid = self.push_stmt(
+                        HirStmt::VarDecl {
+                            sym: tmp_sym,
+                            init: None,
+                        },
+                        scope,
+                    );
+                    self.pending_pre_stmts.push(decl_sid);
+                    let pty = self.ctx.types.intern_ptr(ret_ty);
+                    let vop = self.push_op(HirOpKind::Var(tmp_sym), ret_ty);
+                    let tmp_ptr = self.push_op(
+                        HirOpKind::Unary {
+                            op: HirUnaryOp::AddrOf,
+                            arg: vop,
+                        },
+                        pty,
+                    );
+                    coerced_args.push(tmp_ptr);
+                    sret_tmp = Some((tmp_sym, pty));
+                }
                 for (idx, arg_op) in lowered_args.into_iter().enumerate() {
                     let arg_ty = self.ops[arg_op.0 as usize].ty;
                     let target_pty = if idx < expected_param_tys.len() {
@@ -5311,6 +7937,25 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let args_len = coerced_args.len() as u16;
                 self.call_args.extend(coerced_args);
 
+                if let Some((tmp_sym, sret_pty)) = sret_tmp {
+                    let call_op = self.push_op(
+                        HirOpKind::CallSret {
+                            callee: callee_sym,
+                            args_start,
+                            args_len,
+                        },
+                        sret_pty,
+                    );
+                    let res_var = self.push_op(HirOpKind::Var(tmp_sym), ret_ty);
+                    return Ok(self.push_op(
+                        HirOpKind::Comma {
+                            lhs: call_op,
+                            rhs: res_var,
+                        },
+                        ret_ty,
+                    ));
+                }
+
                 Ok(self.push_op(
                     HirOpKind::Call {
                         callee: callee_sym,
@@ -5321,6 +7966,199 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 ))
             }
         }
+    }
+
+    fn is_syntactic_const_expr(tree: &ExprCartesianTree, node: u32) -> bool {
+        if node == NO_EXPR {
+            return false;
+        }
+        match &tree.kinds[node as usize] {
+            ExprNodeKind::IntLit(_)
+            | ExprNodeKind::FloatLit(_)
+            | ExprNodeKind::DoubleLit(_)
+            | ExprNodeKind::LongDoubleLit(_)
+            | ExprNodeKind::StringLit(_)
+            | ExprNodeKind::SizeofType(_)
+            | ExprNodeKind::AlignofType(_)
+            | ExprNodeKind::Offsetof { .. } => true,
+            ExprNodeKind::Unary(UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr) => true,
+            ExprNodeKind::Unary(
+                UnaryExprOp::Neg | UnaryExprOp::BitNot | UnaryExprOp::LogNot,
+            ) => Self::is_syntactic_const_expr(tree, tree.right[node as usize]),
+            ExprNodeKind::Cast(_) => {
+                Self::is_syntactic_const_expr(tree, tree.right[node as usize])
+            }
+            ExprNodeKind::Binary(bop) => {
+                !matches!(
+                    bop,
+                    BinExprOp::Assign
+                        | BinExprOp::AddAssign
+                        | BinExprOp::SubAssign
+                        | BinExprOp::MulAssign
+                        | BinExprOp::DivAssign
+                        | BinExprOp::RemAssign
+                        | BinExprOp::BitAndAssign
+                        | BinExprOp::BitOrAssign
+                        | BinExprOp::BitXorAssign
+                        | BinExprOp::ShlAssign
+                        | BinExprOp::ShrAssign
+                        | BinExprOp::Dot
+                        | BinExprOp::Arrow
+                ) && Self::is_syntactic_const_expr(tree, tree.left[node as usize])
+                    && Self::is_syntactic_const_expr(tree, tree.right[node as usize])
+            }
+            ExprNodeKind::TernaryCond => {
+                let col = tree.right[node as usize];
+                col != NO_EXPR
+                    && Self::is_syntactic_const_expr(tree, tree.left[node as usize])
+                    && Self::is_syntactic_const_expr(tree, tree.left[col as usize])
+                    && Self::is_syntactic_const_expr(tree, tree.right[col as usize])
+            }
+            _ => false,
+        }
+    }
+
+    /// Lower a `va_list` operand (`va_start`, `va_arg`, `va_end`, `va_copy`) to `(va_list_ptr_op, is_x86_64)`:
+    /// - On AArch64 (`struct __va_list` 32B): takes `&ap`, returning `Ptr(Struct(__va_list))` and `is_x86_64 = false`.
+    /// - On x86-64 (`__va_list_tag[1]` 24B local array OR decayed `__va_list_tag *` parameter): returns `Ptr(Struct(__va_list_tag))` and `is_x86_64 = true`.
+    fn lower_va_list_ptr(
+        &mut self,
+        tree: &ExprCartesianTree,
+        node: u32,
+        scope: HirScopeId,
+    ) -> Result<(HirOpId, bool), String> {
+        let raw = self.lower_cartesian_node_raw(tree, node, scope)?;
+        let raw_ty = self.ops[raw.0 as usize].ty;
+        let x86_arr_ty = self.ctx.types.va_list_x86_64_ty;
+        let HirType::Array {
+            elem: x86_tag_ty, ..
+        } = *self.ctx.types.get(x86_arr_ty)
+        else {
+            unreachable!()
+        };
+        let x86_ptr_ty = self.ctx.types.intern_ptr(x86_tag_ty);
+        let arm_ty = self.ctx.types.va_list_aarch64_ty;
+        let arm_ptr_ty = self.ctx.types.intern_ptr(arm_ty);
+
+        if raw_ty == x86_arr_ty {
+            if let HirOpKind::Var(sym) = self.ops[raw.0 as usize].kind {
+                self.symbols[sym.0 as usize].address_taken = true;
+            }
+            return Ok((self.decay_op(raw), true));
+        }
+        if raw_ty == x86_ptr_ty {
+            return Ok((raw, true));
+        }
+        if raw_ty == arm_ty {
+            let ptr = self.lower_address_of_lvalue(tree, node, scope)?;
+            return Ok((ptr, false));
+        }
+        if raw_ty == arm_ptr_ty {
+            return Ok((raw, false));
+        }
+        // User or header struct typedef with identical 24B[1] or 32B layout:
+        let is_x86 = !self.ctx.types.char_is_unsigned;
+        if matches!(self.ctx.types.get(raw_ty), HirType::Array { .. }) {
+            if let HirOpKind::Var(sym) = self.ops[raw.0 as usize].kind {
+                self.symbols[sym.0 as usize].address_taken = true;
+            }
+            return Ok((self.decay_op(raw), is_x86));
+        }
+        if matches!(self.ctx.types.get(raw_ty), HirType::Ptr(_)) {
+            return Ok((raw, is_x86));
+        }
+        let ptr = self.lower_address_of_lvalue(tree, node, scope)?;
+        Ok((ptr, is_x86))
+    }
+
+    /// Lower a GNU C statement expression `({ stmt1; stmt2; ... })` (`<assert.h>`, `MAX`/`MIN` macros, etc.).
+    fn lower_stmt_expr(
+        &mut self,
+        lbrace: usize,
+        enclosing_scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        let rbrace = self.dyck.match_idx[lbrace] as usize;
+        let se_scope = self.push_scope(Some(enclosing_scope));
+        let saved_pending = std::mem::take(&mut self.pending_pre_stmts);
+        let mut se_stmts = Vec::new();
+        let mut cursor = lbrace + 1;
+        while cursor < rbrace {
+            if self.tokens.kinds[cursor] == TokKind::Semi {
+                cursor += 1;
+                continue;
+            }
+            let (sids, next_c) = self.parse_stmt(cursor, rbrace, se_scope)?;
+            se_stmts.extend(sids);
+            cursor = next_c;
+        }
+        self.pending_pre_stmts = saved_pending;
+
+        if let Some(&last_sid) = se_stmts.last()
+            && let HirStmt::Expr(expr_op) = self.stmts[last_sid.0 as usize]
+        {
+            let val_ty = self.ops[expr_op.0 as usize].ty;
+            if val_ty != HirTypeTable::VOID {
+                se_stmts.pop();
+                let tmp_sym = self.declare_sym(String::new(), val_ty, enclosing_scope, false);
+                if matches!(
+                    self.ctx.types.get(val_ty),
+                    HirType::Struct(_) | HirType::Array { .. }
+                ) {
+                    self.symbols[tmp_sym.0 as usize].address_taken = true;
+                }
+                let decl_sid = self.push_stmt(
+                    HirStmt::VarDecl {
+                        sym: tmp_sym,
+                        init: Some(expr_op),
+                    },
+                    se_scope,
+                );
+                se_stmts.push(decl_sid);
+                self.pending_pre_stmts.extend(se_stmts);
+                return Ok(self.push_op(HirOpKind::Var(tmp_sym), val_ty));
+            }
+        }
+        self.pending_pre_stmts.extend(se_stmts);
+        Ok(self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID))
+    }
+
+    fn emit_libc_builtin_forward(
+        &mut self,
+        libc_name: &str,
+        ret_ty: TypeId,
+        param_tys: Vec<TypeId>,
+        args: &[HirOpId],
+    ) -> Result<HirOpId, String> {
+        if args.len() != param_tys.len() {
+            return Err(format!(
+                "`__builtin_{libc_name}` expects {} arguments, got {}",
+                param_tys.len(),
+                args.len()
+            ));
+        }
+        if self.ctx.get_func_sig(libc_name).is_none() {
+            self.ctx.auto_externs.push(HirExternFunc {
+                name: libc_name.to_string(),
+                exec_space: ExecSpace::Host,
+                ret_ty,
+                param_tys: param_tys.clone(),
+                variadic: false,
+            });
+        }
+        let args_start = self.call_args.len() as u32;
+        let args_len = param_tys.len() as u16;
+        for (&arg, &pty) in args.iter().zip(param_tys.iter()) {
+            let c = self.coerce_op(arg, pty);
+            self.call_args.push(c);
+        }
+        Ok(self.push_op(
+            HirOpKind::Call {
+                callee: libc_name.to_string(),
+                args_start,
+                args_len,
+            },
+            ret_ty,
+        ))
     }
 
     fn try_lower_builtin_call(
@@ -5340,6 +8178,224 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     HirTypeTable::I64,
                 )))
             }
+            "__builtin_expect_with_probability" => {
+                if args.len() != 3 {
+                    return Err("__builtin_expect_with_probability expects 3 arguments".to_string());
+                }
+                let x = self.coerce_op(args[0], HirTypeTable::I64);
+                let c = self.coerce_op(args[1], HirTypeTable::I64);
+                let seq1 = self.push_op(
+                    HirOpKind::Comma {
+                        lhs: c,
+                        rhs: args[2],
+                    },
+                    self.ops[args[2].0 as usize].ty,
+                );
+                Ok(Some(self.push_op(
+                    HirOpKind::Comma { lhs: seq1, rhs: x },
+                    HirTypeTable::I64,
+                )))
+            }
+            "__builtin_prefetch" => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err("__builtin_prefetch expects 1 to 3 arguments".to_string());
+                }
+                let mut acc = args[0];
+                for &extra in &args[1..] {
+                    let ety = self.ops[extra.0 as usize].ty;
+                    acc = self.push_op(
+                        HirOpKind::Comma {
+                            lhs: acc,
+                            rhs: extra,
+                        },
+                        ety,
+                    );
+                }
+                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID);
+                Ok(Some(self.push_op(
+                    HirOpKind::Comma { lhs: acc, rhs: z },
+                    HirTypeTable::VOID,
+                )))
+            }
+            "__builtin_unreachable" | "__builtin_trap" | "__builtin_abort" => {
+                let call = self.emit_libc_builtin_forward(
+                    "abort",
+                    HirTypeTable::VOID,
+                    Vec::new(),
+                    &[],
+                )?;
+                Ok(Some(call))
+            }
+            "__builtin_ffs" | "__builtin_ffsl" | "__builtin_ffsll" => {
+                if args.len() != 1 {
+                    return Err(format!("{name} expects 1 argument"));
+                }
+                let is64 = name != "__builtin_ffs";
+                let uty = if is64 {
+                    HirTypeTable::U64
+                } else {
+                    HirTypeTable::U32
+                };
+                let kind = if is64 {
+                    BitIntrinsicKind::Ctz64
+                } else {
+                    BitIntrinsicKind::Ctz32
+                };
+                let a = self.coerce_op(args[0], uty);
+                let z = self.push_op(HirOpKind::ConstInt(0), uty);
+                let is_nz = self.push_op(
+                    HirOpKind::Binary {
+                        op: HirBinOp::Ne,
+                        lhs: a,
+                        rhs: z,
+                    },
+                    HirTypeTable::I32,
+                );
+                let ctz = self.push_op(HirOpKind::BitIntrinsic { kind, arg: a }, HirTypeTable::I32);
+                let one = self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I32);
+                let plus1 = self.push_op(
+                    HirOpKind::Binary {
+                        op: HirBinOp::Add,
+                        lhs: ctz,
+                        rhs: one,
+                    },
+                    HirTypeTable::I32,
+                );
+                let zero_i32 = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                Ok(Some(self.push_op(
+                    HirOpKind::Ternary {
+                        cond: is_nz,
+                        then_op: plus1,
+                        else_op: zero_i32,
+                    },
+                    HirTypeTable::I32,
+                )))
+            }
+            "__builtin_memcpy" | "__builtin_memmove" => {
+                let fn_name = &name["__builtin_".len()..];
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    fn_name,
+                    vp,
+                    vec![vp, vp, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_memset" => {
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "memset",
+                    vp,
+                    vec![vp, HirTypeTable::I32, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_memcmp" => {
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "memcmp",
+                    HirTypeTable::I32,
+                    vec![vp, vp, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_strlen" => {
+                let cp = self.ctx.types.intern_ptr(self.ctx.types.plain_char());
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "strlen",
+                    HirTypeTable::U64,
+                    vec![cp],
+                    args,
+                )?))
+            }
+            "__builtin_strcmp" => {
+                let cp = self.ctx.types.intern_ptr(self.ctx.types.plain_char());
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "strcmp",
+                    HirTypeTable::I32,
+                    vec![cp, cp],
+                    args,
+                )?))
+            }
+            "__builtin_strncmp" => {
+                let cp = self.ctx.types.intern_ptr(self.ctx.types.plain_char());
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "strncmp",
+                    HirTypeTable::I32,
+                    vec![cp, cp, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_strcpy" => {
+                let cp = self.ctx.types.intern_ptr(self.ctx.types.plain_char());
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "strcpy",
+                    cp,
+                    vec![cp, cp],
+                    args,
+                )?))
+            }
+            "__builtin_strncpy" => {
+                let cp = self.ctx.types.intern_ptr(self.ctx.types.plain_char());
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "strncpy",
+                    cp,
+                    vec![cp, cp, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_strchr" | "__builtin_strrchr" => {
+                let fn_name = &name["__builtin_".len()..];
+                let cp = self.ctx.types.intern_ptr(self.ctx.types.plain_char());
+                Ok(Some(self.emit_libc_builtin_forward(
+                    fn_name,
+                    cp,
+                    vec![cp, HirTypeTable::I32],
+                    args,
+                )?))
+            }
+            "__builtin_malloc" => {
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "malloc",
+                    vp,
+                    vec![HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_calloc" => {
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "calloc",
+                    vp,
+                    vec![HirTypeTable::U64, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_realloc" => {
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "realloc",
+                    vp,
+                    vec![vp, HirTypeTable::U64],
+                    args,
+                )?))
+            }
+            "__builtin_free" => {
+                let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                Ok(Some(self.emit_libc_builtin_forward(
+                    "free",
+                    HirTypeTable::VOID,
+                    vec![vp],
+                    args,
+                )?))
+            }
+            "__builtin_exit" => Ok(Some(self.emit_libc_builtin_forward(
+                "exit",
+                HirTypeTable::VOID,
+                vec![HirTypeTable::I32],
+                args,
+            )?)),
             "__builtin_clz" => {
                 if args.len() != 1 {
                     return Err("__builtin_clz expects 1 argument".to_string());
@@ -5539,6 +8595,65 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     elem_ty,
                 )))
             }
+            "__sync_lock_test_and_set" | "__atomic_exchange_n" => {
+                let is_sync = name == "__sync_lock_test_and_set";
+                if self.exec_space != ExecSpace::Host {
+                    return Err(format!("{name} is only supported in host code"));
+                }
+                if args.len() != if is_sync { 2 } else { 3 } {
+                    return Err(format!(
+                        "{name} expects {}",
+                        if is_sync { "(ptr, val)" } else { "(ptr, val, memorder)" }
+                    ));
+                }
+                let ptr = args[0];
+                let HirType::Ptr(elem_ty) = *self.ctx.types.get(self.ops[ptr.0 as usize].ty) else {
+                    return Err(format!("{name} first argument must be a pointer"));
+                };
+                if !matches!(
+                    self.ctx.types.get(elem_ty),
+                    HirType::I8
+                        | HirType::U8
+                        | HirType::Bool
+                        | HirType::I16
+                        | HirType::U16
+                        | HirType::I32
+                        | HirType::U32
+                        | HirType::I64
+                        | HirType::U64
+                        | HirType::Ptr(_)
+                ) {
+                    return Err(format!("{name} requires a pointer to an integer or pointer object"));
+                }
+                let val = self.coerce_op(args[1], elem_ty);
+                let xchg = self.push_op(HirOpKind::AtomicXchg { ptr, val }, elem_ty);
+                if is_sync {
+                    Ok(Some(xchg))
+                } else {
+                    Ok(Some(self.push_op(
+                        HirOpKind::Comma {
+                            lhs: args[2],
+                            rhs: xchg,
+                        },
+                        elem_ty,
+                    )))
+                }
+            }
+            "__sync_lock_release" => {
+                if args.len() != 1 {
+                    return Err("__sync_lock_release expects (ptr)".to_string());
+                }
+                let ptr = args[0];
+                let HirType::Ptr(elem_ty) = *self.ctx.types.get(self.ops[ptr.0 as usize].ty) else {
+                    return Err("__sync_lock_release first argument must be a pointer".to_string());
+                };
+                let zero = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                let val = self.coerce_op(zero, elem_ty);
+                Ok(Some(self.push_op(
+                    HirOpKind::AtomicStore { ptr, val },
+                    HirTypeTable::VOID,
+                )))
+            }
             "__sync_synchronize" | "__atomic_thread_fence" => {
                 let fence = self.push_op(HirOpKind::Fence, HirTypeTable::VOID);
                 if let Some(&mo) = args.first() {
@@ -5701,7 +8816,313 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         if cur_ty == target_ty || target_ty == HirTypeTable::VOID {
             return op;
         }
+        if let HirOpKind::X87LongDoubleLit { negative, value } = self.ops[op.0 as usize].kind
+            && let Some(folded) = self.fold_x87_literal(op, negative, value, target_ty)
+        {
+            return folded;
+        }
+        let ld = self.ctx.types.long_double_binary128_ty;
+        if (cur_ty == ld || target_ty == ld) && self.exec_space == ExecSpace::Host {
+            let conv = if target_ty == ld {
+                self.to_binary128(op)
+            } else {
+                self.from_binary128(op, target_ty)
+            };
+            if let Some(c) = conv {
+                return c;
+            }
+            // Anything else (pointers, aggregates, vectors) stays a `Cast` that the function-level
+            // validation rejects.
+        }
         self.push_op(HirOpKind::Cast { arg: op, target_ty }, target_ty)
+    }
+
+    /// Fold the x87 `long double` literal `op` into a constant of the arithmetic type `target`
+    /// (C99 §6.3.1.4 / §6.3.1.5): the literal op is rewritten in place, so no x87 value remains.
+    /// `None` when `target` is not arithmetic or the integer conversion would be out of range.
+    fn fold_x87_literal(
+        &mut self,
+        op: HirOpId,
+        negative: bool,
+        value: crate::expr_ansv::X87Const,
+        target: TypeId,
+    ) -> Option<HirOpId> {
+        let (kind, ty) = match target {
+            HirTypeTable::F64 => {
+                let v = value.to_f64();
+                (HirOpKind::ConstDouble(if negative { -v } else { v }), HirTypeTable::F64)
+            }
+            HirTypeTable::F32 => {
+                let v = value.to_f32();
+                (HirOpKind::ConstFloat(if negative { -v } else { v }), HirTypeTable::F32)
+            }
+            HirTypeTable::BOOL => (
+                HirOpKind::ConstInt(i64::from(value.is_inf || value.mant != 0)),
+                HirTypeTable::BOOL,
+            ),
+            HirTypeTable::I8
+            | HirTypeTable::U8
+            | HirTypeTable::I16
+            | HirTypeTable::U16
+            | HirTypeTable::I32
+            | HirTypeTable::U32
+            | HirTypeTable::I64
+            | HirTypeTable::U64 => {
+                let mag = value.to_u64_trunc()?;
+                let is_unsigned = matches!(
+                    target,
+                    HirTypeTable::U8 | HirTypeTable::U16 | HirTypeTable::U32 | HirTypeTable::U64
+                );
+                // The truncated value must be representable in the target type (else UB in C:
+                // leave it unfolded so it is diagnosed instead of guessed).
+                let bits = self.ctx.types.size_of(target) * 8;
+                let v: i64 = if is_unsigned {
+                    if negative && mag != 0 {
+                        return None;
+                    }
+                    if bits < 64 && mag >> bits != 0 {
+                        return None;
+                    }
+                    mag as i64
+                } else {
+                    let limit = 1u64 << (bits - 1);
+                    if (!negative && mag >= limit) || (negative && mag > limit) {
+                        return None;
+                    }
+                    if negative { (mag as i64).wrapping_neg() } else { mag as i64 }
+                };
+                (HirOpKind::ConstInt(v), target)
+            }
+            _ => return None,
+        };
+        self.ops[op.0 as usize] = HirOp { kind, ty };
+        Some(op)
+    }
+
+    fn long_double_incdec_err() -> String {
+        "unsupported: `++` / `--` on a `long double` is not implemented by `gpucc-ir`".to_string()
+    }
+
+    /// `Ok` only when `ty` is the AAPCS64 binary128 `long double` in host code, the one
+    /// `long double` flavour whose values `gpucc-ir` can compute with (through `libgcc`).
+    fn require_binary128(&self, ty: TypeId, what: &str) -> Result<(), String> {
+        if ty == self.ctx.types.long_double_x87_ty {
+            return Err(format!(
+                "unsupported: {what} (x87 80-bit extended precision `long double` is not \
+                 implemented by `gpucc-ir` on x86-64)"
+            ));
+        }
+        if self.exec_space != ExecSpace::Host {
+            return Err(format!("unsupported: {what} in device code"));
+        }
+        Ok(())
+    }
+
+    /// Call the `libgcc` binary128 soft-float routine `name` (declaring it on first use).
+    fn emit_tf_call(
+        &mut self,
+        name: &str,
+        ret_ty: TypeId,
+        param_tys: &[TypeId],
+        args: &[HirOpId],
+    ) -> HirOpId {
+        if self.ctx.get_func_sig(name).is_none()
+            && !self.ctx.auto_externs.iter().any(|e| e.name == name)
+        {
+            self.ctx.auto_externs.push(HirExternFunc {
+                name: name.to_string(),
+                exec_space: ExecSpace::Host,
+                ret_ty,
+                param_tys: param_tys.to_vec(),
+                variadic: false,
+            });
+        }
+        let args_start = self.call_args.len() as u32;
+        self.call_args.extend_from_slice(args);
+        self.push_op(
+            HirOpKind::Call {
+                callee: name.to_string(),
+                args_start,
+                args_len: args.len() as u16,
+            },
+            ret_ty,
+        )
+    }
+
+    /// Materialize a binary128 constant from its bit pattern.
+    fn const_binary128(&mut self, bits: u128) -> Result<HirOpId, String> {
+        let ld = self.ctx.types.long_double_binary128_ty;
+        let lo = self.push_op(HirOpKind::ConstInt(bits as u64 as i64), HirTypeTable::U64);
+        let hi = self.push_op(
+            HirOpKind::ConstInt((bits >> 64) as u64 as i64),
+            HirTypeTable::U64,
+        );
+        crate::simd::build_vector_from_elements(
+            ld,
+            &[lo, hi],
+            &mut self.ops,
+            self.ctx.types,
+            |_ops, _types, op_id, _dst_ty| op_id,
+        )
+    }
+
+    /// Exact conversion of an arithmetic value to binary128 (`None` for non-arithmetic types).
+    fn to_binary128(&mut self, op: HirOpId) -> Option<HirOpId> {
+        let ld = self.ctx.types.long_double_binary128_ty;
+        let ty = self.ops[op.0 as usize].ty;
+        if ty == ld {
+            return Some(op);
+        }
+        let (name, via) = match ty {
+            HirTypeTable::F64 => ("__extenddftf2", HirTypeTable::F64),
+            HirTypeTable::F32 => ("__extendsftf2", HirTypeTable::F32),
+            HirTypeTable::BOOL
+            | HirTypeTable::I8
+            | HirTypeTable::U8
+            | HirTypeTable::I16
+            | HirTypeTable::U16
+            | HirTypeTable::I32 => ("__floatsitf", HirTypeTable::I32),
+            HirTypeTable::U32 => ("__floatunsitf", HirTypeTable::U32),
+            HirTypeTable::I64 => ("__floatditf", HirTypeTable::I64),
+            HirTypeTable::U64 => ("__floatunditf", HirTypeTable::U64),
+            _ => return None,
+        };
+        let arg = if ty == via {
+            op
+        } else {
+            self.push_op(HirOpKind::Cast { arg: op, target_ty: via }, via)
+        };
+        Some(self.emit_tf_call(name, ld, &[via], &[arg]))
+    }
+
+    /// Conversion of a binary128 value to the arithmetic type `target` (C99 §6.3.1.4 truncation
+    /// toward zero for integers, round-to-nearest for `double` / `float`).
+    fn from_binary128(&mut self, op: HirOpId, target: TypeId) -> Option<HirOpId> {
+        let (name, via) = match target {
+            HirTypeTable::F64 => ("__trunctfdf2", HirTypeTable::F64),
+            HirTypeTable::F32 => ("__trunctfsf2", HirTypeTable::F32),
+            HirTypeTable::BOOL => {
+                let truth = self.long_double_truth(op).ok()?;
+                return Some(self.push_op(
+                    HirOpKind::Cast {
+                        arg: truth,
+                        target_ty: HirTypeTable::BOOL,
+                    },
+                    HirTypeTable::BOOL,
+                ));
+            }
+            HirTypeTable::I8
+            | HirTypeTable::U8
+            | HirTypeTable::I16
+            | HirTypeTable::U16
+            | HirTypeTable::I32 => ("__fixtfsi", HirTypeTable::I32),
+            HirTypeTable::U32 => ("__fixunstfsi", HirTypeTable::U32),
+            HirTypeTable::I64 => ("__fixtfdi", HirTypeTable::I64),
+            HirTypeTable::U64 => ("__fixunstfdi", HirTypeTable::U64),
+            _ => return None,
+        };
+        let ld = self.ctx.types.long_double_binary128_ty;
+        let res = self.emit_tf_call(name, via, &[ld], &[op]);
+        Some(if via == target {
+            res
+        } else {
+            self.push_op(HirOpKind::Cast { arg: res, target_ty: target }, target)
+        })
+    }
+
+    /// Scalar truth value (`x != 0`) of a `long double` controlling expression; any other operand
+    /// is returned unchanged.
+    fn long_double_truth(&mut self, op: HirOpId) -> Result<HirOpId, String> {
+        let ty = self.ops[op.0 as usize].ty;
+        if !self.ctx.types.is_long_double(ty) {
+            return Ok(op);
+        }
+        self.require_binary128(ty, "a `long double` controlling expression")?;
+        let zero = self.const_binary128(0)?;
+        let r = self.emit_tf_call("__netf2", HirTypeTable::I32, &[ty, ty], &[op, zero]);
+        let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+        Ok(self.push_op(
+            HirOpKind::Binary {
+                op: HirBinOp::Ne,
+                lhs: r,
+                rhs: z,
+            },
+            HirTypeTable::I32,
+        ))
+    }
+
+    /// Binary operator with at least one `long double` operand: C99 §6.3.1.8 converts the other
+    /// operand to `long double`, then the operation is a `libgcc` binary128 call.
+    fn lower_long_double_binary(
+        &mut self,
+        op: HirBinOp,
+        lhs: HirOpId,
+        rhs: HirOpId,
+    ) -> Result<HirOpId, String> {
+        let ld = self.ctx.types.long_double_binary128_ty;
+        for side in [lhs, rhs] {
+            let t = self.ops[side.0 as usize].ty;
+            if self.ctx.types.is_long_double(t) {
+                self.require_binary128(t, "`long double` arithmetic")?;
+            }
+        }
+        if matches!(op, HirBinOp::LogAnd | HirBinOp::LogOr) {
+            let l = self.long_double_truth(lhs)?;
+            let r = self.long_double_truth(rhs)?;
+            return Ok(self.push_op(HirOpKind::Binary { op, lhs: l, rhs: r }, HirTypeTable::I32));
+        }
+        let (name, cmp) = match op {
+            HirBinOp::Add => ("__addtf3", None),
+            HirBinOp::Sub => ("__subtf3", None),
+            HirBinOp::Mul => ("__multf3", None),
+            HirBinOp::Div => ("__divtf3", None),
+            // Each comparison routine returns an `int` that relates to zero exactly as the
+            // operands relate to each other, and fails the test when either operand is a NaN.
+            HirBinOp::Eq => ("__eqtf2", Some(HirBinOp::Eq)),
+            HirBinOp::Ne => ("__netf2", Some(HirBinOp::Ne)),
+            HirBinOp::Lt => ("__lttf2", Some(HirBinOp::Lt)),
+            HirBinOp::Le => ("__letf2", Some(HirBinOp::Le)),
+            HirBinOp::Gt => ("__gttf2", Some(HirBinOp::Gt)),
+            HirBinOp::Ge => ("__getf2", Some(HirBinOp::Ge)),
+            _ => {
+                return Err(format!(
+                    "invalid operands to binary `{op:?}` (have `long double`)"
+                ));
+            }
+        };
+        let bad = || "invalid non-arithmetic operand in `long double` expression".to_string();
+        let l = self.to_binary128(lhs).ok_or_else(bad)?;
+        let r = self.to_binary128(rhs).ok_or_else(bad)?;
+        match cmp {
+            None => Ok(self.emit_tf_call(name, ld, &[ld, ld], &[l, r])),
+            Some(rel) => {
+                let res = self.emit_tf_call(name, HirTypeTable::I32, &[ld, ld], &[l, r]);
+                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+                Ok(self.push_op(
+                    HirOpKind::Binary {
+                        op: rel,
+                        lhs: res,
+                        rhs: z,
+                    },
+                    HirTypeTable::I32,
+                ))
+            }
+        }
+    }
+
+    /// `true` if lowering the lvalue expression twice cannot duplicate a side effect: a plain
+    /// variable or a `.` / `->` member chain rooted at one.
+    fn is_side_effect_free_lvalue(tree: &ExprCartesianTree, node: u32) -> bool {
+        if node == NO_EXPR {
+            return false;
+        }
+        match &tree.kinds[node as usize] {
+            ExprNodeKind::Ident(_) => true,
+            ExprNodeKind::Binary(BinExprOp::Dot | BinExprOp::Arrow) => {
+                Self::is_side_effect_free_lvalue(tree, tree.left[node as usize])
+            }
+            _ => false,
+        }
     }
 }
 
@@ -5770,6 +9191,20 @@ fn lower_function_body<B: ComputeBackend>(
     let ret_ty = ctx.types.resolve_parsed_type(&ret_spec, type_subst)?;
     let (param_defs, _variadic) =
         parse_param_list(src, tokens, dyck, params_paren_tok, ctx.types, type_subst)?;
+    ctx.types
+        .check_by_value_abi(ret_ty, &format!("return from `{name}`"))?;
+    for (pname, pty) in &param_defs {
+        ctx.types
+            .check_by_value_abi(*pty, &format!("parameter `{pname}` of `{name}`"))?;
+    }
+
+    let needs_sret = matches!(exec_space, ExecSpace::Host | ExecSpace::HostDevice)
+        && ctx.types.needs_sret(ret_ty);
+    let hir_ret_ty = if needs_sret {
+        ctx.types.intern_ptr(ret_ty)
+    } else {
+        ret_ty
+    };
 
     let mut builder = FuncBuilder {
         src,
@@ -5780,22 +9215,37 @@ fn lower_function_body<B: ComputeBackend>(
         ctx,
         exec_space,
         ret_ty,
+        sret_sym: None,
         symbols: Vec::new(),
         ops: Vec::new(),
         call_args: Vec::new(),
         stmts: Vec::new(),
         block_items: Vec::new(),
         labels: HashMap::new(),
+        synth_label_counter: 0,
+        active_switches: Vec::new(),
         inline_asms: Vec::new(),
         pending_pre_stmts: Vec::new(),
         ast_parents: Vec::new(),
         ast_is_scope: Vec::new(),
         scope_decls: Vec::new(),
-        local_anon_counter: 0,
+        local_static_scopes: Vec::new(),
+        local_extern_vars: HashMap::new(),
+        // Function-local anonymous aggregates (`__anon_agg_N`, `__anon_nested_N`, `__local_anon_N`)
+        // are numbered from a base the file-scope counter never reaches: a local
+        // `typedef struct { ... } t;` must not resolve to a file-scope anonymous struct that
+        // happens to carry the same ordinal.
+        local_anon_counter: LOCAL_ANON_COUNTER_BASE,
+        local_static_counter: 0,
     };
 
     let root_scope = builder.push_scope(None);
-    let mut param_syms = Vec::with_capacity(param_defs.len());
+    let mut param_syms = Vec::with_capacity(param_defs.len() + usize::from(needs_sret));
+    if needs_sret {
+        let sret = builder.declare_sym("__gpucc_sret".to_string(), hir_ret_ty, root_scope, true);
+        param_syms.push(sret);
+        builder.sret_sym = Some(sret);
+    }
     for (pname, pty) in param_defs {
         param_syms.push(builder.declare_sym(pname, pty, root_scope, true));
     }
@@ -5817,10 +9267,98 @@ fn lower_function_body<B: ComputeBackend>(
     // Validate SIMD vector type-safety: reject `scalar <-> Vector` casts and boolean/branch conditions on vectors
     // cleanly at compile time rather than allowing GPR <-> V128 `MirOp::Copy` / `ConstInt` mismatches in codegen.
     let is_vec_ty = |t: TypeId, tbl: &HirTypeTable| matches!(tbl.get(t), HirType::Vector { .. });
+    // `packed` / over-aligned aggregates have exact memory layout but no by-value calling convention.
+    for op in &builder.ops {
+        if let HirOpKind::Call { args_start, args_len, .. }
+        | HirOpKind::CallSret { args_start, args_len, .. }
+        | HirOpKind::CallIndirect { args_start, args_len, .. }
+        | HirOpKind::CallIndirectSret { args_start, args_len, .. } = &op.kind
+        {
+            builder
+                .ctx
+                .types
+                .check_by_value_abi(op.ty, &format!("call result in `{name}`"))?;
+            let a0 = *args_start as usize;
+            for arg in &builder.call_args[a0..a0 + *args_len as usize] {
+                builder.ctx.types.check_by_value_abi(
+                    builder.ops[arg.0 as usize].ty,
+                    &format!("call argument in `{name}`"),
+                )?;
+            }
+        }
+    }
+    if builder
+        .ops
+        .iter()
+        .any(|op| matches!(op.kind, HirOpKind::X87LongDoubleLit { .. }))
+    {
+        return Err(format!(
+            "unsupported: a `long double` constant is used as a `long double` value in function \
+             `{name}` (x87 80-bit extended precision `long double` is not implemented by `gpucc-ir` \
+             on x86-64; only a literal converted directly to `double`, `float` or an integer is)"
+        ));
+    }
+    // A struct / union value is never a scalar operand (C99 §6.5.3.3, §6.5.5-§6.5.15). Valid C
+    // cannot contain one, except through the opaque 128-bit integer record that `__int128`
+    // is normalized to, whose arithmetic must be a hard error rather than an operation on
+    // the record's address.
+    {
+        let types = &*builder.ctx.types;
+        let is_agg = |id: &HirOpId| matches!(types.get(builder.ops[id.0 as usize].ty), HirType::Struct(_));
+        let ty_is_agg = |t: TypeId| matches!(types.get(t), HirType::Struct(_));
+        let mut bad = builder.ops.iter().any(|op| match &op.kind {
+            HirOpKind::Binary { lhs, rhs, .. } => is_agg(lhs) || is_agg(rhs),
+            HirOpKind::Unary {
+                op: HirUnaryOp::Neg | HirUnaryOp::LogNot | HirUnaryOp::BitNot,
+                arg,
+            } => is_agg(arg),
+            HirOpKind::Ternary { cond, .. } => is_agg(cond),
+            HirOpKind::CompoundAssign { rhs, .. } => ty_is_agg(op.ty) || is_agg(rhs),
+            HirOpKind::IncDec { .. } => ty_is_agg(op.ty),
+            _ => false,
+        });
+        bad |= builder.stmts.iter().any(|stmt| match stmt {
+            HirStmt::If { cond, .. }
+            | HirStmt::While { cond, .. }
+            | HirStmt::DoWhile { cond, .. }
+            | HirStmt::For { cond, .. }
+            | HirStmt::Switch { cond, .. } => is_agg(cond),
+            _ => false,
+        });
+        if bad {
+            return Err(format!(
+                "invalid use of a struct / union value as a scalar operand in function `{name}` \
+                 (128-bit integer arithmetic is not implemented by `gpucc-ir`)"
+            ));
+        }
+    }
     for op in &builder.ops {
         match &op.kind {
             HirOpKind::Cast { arg, target_ty } if *target_ty != HirTypeTable::VOID => {
                 let src_ty = builder.ops[arg.0 as usize].ty;
+                if builder.ctx.types.is_long_double(src_ty)
+                    || builder.ctx.types.is_long_double(*target_ty)
+                {
+                    return Err(format!(
+                        "unsupported conversion involving `long double` in function `{name}` \
+                         (x87 80-bit `long double` on x86-64, device code, and non-arithmetic \
+                         conversions are not implemented by `gpucc-ir`)"
+                    ));
+                }
+                // C has no conversion to or from a struct / union type (C99 §6.5.4p2, §6.5.16.1).
+                // This also keeps the opaque 128-bit integer record (`__int128`) from being
+                // assigned a 64-bit scalar.
+                let src_is_agg = matches!(builder.ctx.types.get(src_ty), HirType::Struct(_));
+                let dst_is_agg = matches!(builder.ctx.types.get(*target_ty), HirType::Struct(_));
+                if (src_is_agg || dst_is_agg) && src_ty != *target_ty {
+                    return Err(format!(
+                        "cannot convert between `{}` and `{}` in function `{name}` (no conversion \
+                         to or from a struct / union type; 128-bit integer arithmetic is not \
+                         implemented by `gpucc-ir`)",
+                        builder.ctx.types.mangle_name(src_ty),
+                        builder.ctx.types.mangle_name(*target_ty)
+                    ));
+                }
                 if is_vec_ty(src_ty, builder.ctx.types) != is_vec_ty(*target_ty, builder.ctx.types) {
                     return Err(format!(
                         "cannot convert between `{}` and SIMD vector type `{}` in function `{name}`",
@@ -5891,7 +9429,7 @@ fn lower_function_body<B: ComputeBackend>(
         name: name.to_string(),
         exec_space,
         linkage,
-        ret_ty,
+        ret_ty: hir_ret_ty,
         params: param_syms,
         symbols: builder.symbols,
         ops: builder.ops,
@@ -5901,7 +9439,7 @@ fn lower_function_body<B: ComputeBackend>(
         body_slice,
         inline_asms: builder.inline_asms,
         scope_euler,
-        has_sret: false,
+        has_sret: needs_sret,
         launch_bounds: None,
     })
 }
