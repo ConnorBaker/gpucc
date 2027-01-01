@@ -773,22 +773,26 @@ fn validate_int_suffix(suffix: &str) -> Option<bool> {
 pub struct IfEvalEnv {
     /// C++ `[cpp.cond]`: `true` evaluates to `1` (all other identifiers to `0`).
     pub is_cxx: bool,
+    /// C23 §6.10.1 / C++ `[cpp.cond]`: unexpanded `true` evaluates to `1` and `false` to `0`.
+    pub bool_keywords: bool,
     /// Plain `char` is unsigned on the target (`true` on AArch64 Linux, `false` on x86-64 Linux
     /// and NVPTX). A single-byte plain constant such as `'\xff'` is `255` when `true` and
     /// sign-extends to `-1` when `false`.
     pub char_is_unsigned: bool,
     /// `wchar_t` is unsigned on the target (decides `L'...'`).
     pub wchar_is_unsigned: bool,
-    /// `u8'...'` has the unsigned type `char8_t` (C++20); otherwise it follows plain `char`.
+    /// `u8'...'` has the unsigned type `char8_t` / `unsigned char` (C23 / C++20); otherwise it
+    /// follows plain `char`.
     pub char8_is_unsigned: bool,
 }
 
 impl IfEvalEnv {
-    /// Derive the character-constant rules for a `(target, language)` pair.
+    /// Derive the character-constant and boolean-keyword rules for a `(target, language)` pair.
     pub const fn new(target: PreprocTarget, lang: LangMode) -> Self {
         let char_is_unsigned = target.char_is_unsigned();
         Self {
             is_cxx: lang.is_cxx(),
+            bool_keywords: lang.has_bool_keywords(),
             char_is_unsigned,
             wchar_is_unsigned: target.wchar_is_unsigned(),
             char8_is_unsigned: lang.has_char8_t() || char_is_unsigned,
@@ -1220,8 +1224,13 @@ impl<'a> ExprParser<'a> {
             }
             PpTokenKind::Ident(ident) => {
                 self.pos += 1;
-                // C++ `[cpp.cond]`: `true` -> 1, `false` -> 0; C11 §6.10.1: all remaining identifiers -> 0.
-                let val = if self.env.is_cxx && ident == "true" { 1 } else { 0 };
+                // C23 §6.10.1 / C++ `[cpp.cond]`: `true` -> 1, `false` -> 0;
+                // C89–C17 §6.10.1: all remaining identifiers -> 0.
+                let val = if (self.env.is_cxx || self.env.bool_keywords) && ident == "true" {
+                    1
+                } else {
+                    0
+                };
                 Ok(Expr::Lit(IntVal::signed(val)))
             }
             _ => Err(ExprError::UnexpectedToken {

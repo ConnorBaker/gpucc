@@ -588,6 +588,7 @@ fn bug4_parse_char_literal_and_eval_if_tokens_take_char_signedness() {
 
     let explicit = IfEvalEnv {
         is_cxx: true,
+        bool_keywords: true,
         char_is_unsigned: false,
         wchar_is_unsigned: false,
         char8_is_unsigned: true,

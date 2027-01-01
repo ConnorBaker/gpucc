@@ -57,6 +57,7 @@ impl PreprocTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LangMode {
     C11,
+    C23,
     Cxx17,
     Cxx20,
     CudaHost { sm_arch: u32 },
@@ -67,6 +68,13 @@ impl LangMode {
     /// True for C++ and CUDA modes (`Cxx17`, `Cxx20`, `CudaHost`, `CudaDevice`).
     #[inline]
     pub const fn is_cxx(self) -> bool {
+        !matches!(self, Self::C11 | Self::C23)
+    }
+
+    /// True if unexpanded `true` and `false` are boolean keywords in `#if` constant expressions
+    /// (`1` and `0` per ISO C23 §6.10.1 and C++ `[cpp.cond]`).
+    #[inline]
+    pub const fn has_bool_keywords(self) -> bool {
         !matches!(self, Self::C11)
     }
 
@@ -76,12 +84,12 @@ impl LangMode {
         matches!(self, Self::CudaHost { .. } | Self::CudaDevice { .. })
     }
 
-    /// True if `char8_t` exists (C++20 modes), making `u8'x'` an unsigned `char8_t` constant.
+    /// True if `char8_t` / unsigned UTF-8 character constants `u8'x'` exist (C23 and C++20 modes).
     #[inline]
     pub const fn has_char8_t(self) -> bool {
         matches!(
             self,
-            Self::Cxx20 | Self::CudaHost { .. } | Self::CudaDevice { .. }
+            Self::C23 | Self::Cxx20 | Self::CudaHost { .. } | Self::CudaDevice { .. }
         )
     }
 }
@@ -315,6 +323,9 @@ pub fn build_predefined_macros_with(
         LangMode::C11 => {
             push("__STDC_VERSION__", "201112L");
         }
+        LangMode::C23 => {
+            push("__STDC_VERSION__", "202311L");
+        }
         LangMode::Cxx17 => {
             push("__cplusplus", "201703L");
             push("__GNUG__", "13");
@@ -353,4 +364,95 @@ pub fn build_predefined_macros_with(
     }
 
     defs
+}
+
+const MONTH_ABBREVS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+const WEEKDAY_ABBREVS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+/// Broken-down UTC civil timestamp backing ISO C/C++ `__DATE__`, `__TIME__`, and `__TIMESTAMP__`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UtcCivilTimestamp {
+    pub year: i64,
+    pub month: u32,
+    pub day: u32,
+    pub weekday: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+impl UtcCivilTimestamp {
+    /// Convert Unix epoch seconds (`1970-01-01T00:00:00Z` = `0`) to a UTC civil timestamp
+    /// using Howard Hinnant's pure-integer `civil_from_days` algorithm (zero external crates).
+    pub const fn from_unix_seconds(epoch_secs: u64) -> Self {
+        let days = (epoch_secs / 86_400) as i64;
+        let rem = (epoch_secs % 86_400) as u32;
+        let hour = rem / 3_600;
+        let minute = (rem % 3_600) / 60;
+        let second = rem % 60;
+        let weekday = (days + 4).rem_euclid(7) as u32;
+
+        let z = days + 719_468;
+        let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+        let doe = (z - era * 146_097) as u64;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = (yoe as i64) + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+        let year = y + (month <= 2) as i64;
+
+        Self {
+            year,
+            month,
+            day,
+            weekday,
+            hour,
+            minute,
+            second,
+        }
+    }
+
+    /// ISO C §6.10.8.1 `__DATE__` string literal (`"Mmm dd yyyy"`, space-padded when `day < 10`).
+    pub fn date_literal(self) -> String {
+        let mon = MONTH_ABBREVS[(self.month.saturating_sub(1) as usize) % 12];
+        format!("\"{mon} {:>2} {:04}\"", self.day, self.year)
+    }
+
+    /// ISO C §6.10.8.1 `__TIME__` string literal (`"hh:mm:ss"`).
+    pub fn time_literal(self) -> String {
+        format!("\"{:02}:{:02}:{:02}\"", self.hour, self.minute, self.second)
+    }
+
+    /// GNU C/C++ `__TIMESTAMP__` string literal (`"Ddd Mmm dd hh:mm:ss yyyy"`).
+    pub fn timestamp_literal(self) -> String {
+        let dow = WEEKDAY_ABBREVS[(self.weekday as usize) % 7];
+        let mon = MONTH_ABBREVS[(self.month.saturating_sub(1) as usize) % 12];
+        format!(
+            "\"{dow} {mon} {:>2} {:02}:{:02}:{:02} {:04}\"",
+            self.day, self.hour, self.minute, self.second, self.year
+        )
+    }
+}
+
+/// Read `SOURCE_DATE_EPOCH` (reproducible-builds Unix timestamp in seconds), falling back to
+/// `SystemTime::now().duration_since(UNIX_EPOCH)` (or `0` on clock error) when unset or invalid.
+pub fn resolve_source_date_epoch() -> u64 {
+    if let Ok(raw) = std::env::var("SOURCE_DATE_EPOCH") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(secs) = trimmed.parse::<u64>()
+        {
+            return secs;
+        }
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }

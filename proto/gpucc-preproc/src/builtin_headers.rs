@@ -150,7 +150,7 @@ const STDBOOL_H: &str = r#"/* SPDX-License-Identifier: MIT OR Apache-2.0 — gpu
 #ifndef _GPUCC_STDBOOL_H
 #define _GPUCC_STDBOOL_H
 
-#ifndef __cplusplus
+#if !defined(__cplusplus) && (!defined(__STDC_VERSION__) || __STDC_VERSION__ < 202311L)
 #define bool _Bool
 #define true 1
 #define false 0

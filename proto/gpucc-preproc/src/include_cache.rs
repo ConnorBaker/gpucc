@@ -122,6 +122,9 @@ pub struct PreprocConfig {
     /// GNU dialect (`-std=gnu*`, the GCC / Clang default) when `true`; strict ISO when `false`,
     /// which predefines `__STRICT_ANSI__ = 1`.
     pub gnu_extensions: bool,
+    /// Optional explicit UTC Unix timestamp (in seconds) overriding `SOURCE_DATE_EPOCH` for
+    /// `__DATE__`, `__TIME__`, and `__TIMESTAMP__`.
+    pub source_date_epoch: Option<u64>,
 }
 
 /// Compare GCC version directory names (`13`, `13.2.0`, `9`) numerically, component-wise.
@@ -219,6 +222,7 @@ impl PreprocConfig {
             cli_macros: Vec::new(),
             cuda_version: DEFAULT_CUDA_VERSION,
             gnu_extensions: true,
+            source_date_epoch: None,
         }
     }
 
@@ -284,6 +288,13 @@ impl PreprocConfig {
     /// `__STRICT_ANSI__`).
     pub fn with_gnu_extensions(mut self, gnu_extensions: bool) -> Self {
         self.gnu_extensions = gnu_extensions;
+        self
+    }
+
+    /// Override the UTC Unix timestamp (in seconds) used for `__DATE__`, `__TIME__`, and
+    /// `__TIMESTAMP__` (instead of reading `SOURCE_DATE_EPOCH` / `SystemTime::now()`).
+    pub fn with_source_date_epoch(mut self, epoch_secs: u64) -> Self {
+        self.source_date_epoch = Some(epoch_secs);
         self
     }
 
@@ -929,6 +940,8 @@ impl Preprocessor {
 
     fn run_tu(&self, root_path: &Path, root_blob: Arc<VfsBlob>) -> Result<PreprocOutput, PreprocError> {
         let mut session = TuSession::new(&self.config, Arc::clone(&self.cache))?;
+        let root_label = root_path.to_string_lossy().into_owned();
+        session.expander.set_base_file(root_label.clone());
         let root_dir = root_path.parent();
 
         // 1. Process `-include <path>` pre-included files in CLI order before the main TU.
@@ -937,7 +950,7 @@ impl Preprocessor {
             let resolved = session
                 .resolve_include(&spec, false, root_dir, false, None)
                 .ok_or_else(|| PreprocError::IncludeNotFound {
-                    file: root_path.to_string_lossy().into_owned(),
+                    file: root_label.clone(),
                     line: 1,
                     header: pre_inc.to_string_lossy().into_owned(),
                     angled: false,
@@ -949,7 +962,6 @@ impl Preprocessor {
         }
 
         // 2. Execute root translation unit iteratively on an explicit heap frame stack.
-        let root_label = root_path.to_string_lossy().into_owned();
         let root_unit = self.cache.get_or_parse_unit(&root_blob, &root_label)?;
         if let Err(ref cond_err) = root_unit.cond_validation {
             return Err(PreprocError::ConditionalNesting {
@@ -1004,6 +1016,9 @@ struct TuSession {
 impl TuSession {
     fn new(config: &PreprocConfig, cache: Arc<HeaderCache>) -> Result<Self, PreprocError> {
         let mut expander = MacroExpander::new();
+        if let Some(epoch) = config.source_date_epoch {
+            expander.set_source_date_epoch(epoch);
+        }
 
         // 1. Populate target & language predefined macros.
         let predefs =
@@ -1318,7 +1333,17 @@ impl TuSession {
         };
 
         let expanded = self.expander.expand_tokens(raw_expr, &mut exp_ctx)?;
-        let val = eval_if_tokens(&expanded, self.if_env).map_err(|error| {
+        let mut if_env = self.if_env;
+        if !if_env.bool_keywords
+            && self
+                .expander
+                .active_stdc_version()
+                .is_some_and(|v| v >= 202311)
+        {
+            if_env.bool_keywords = true;
+            if_env.char8_is_unsigned = true;
+        }
+        let val = eval_if_tokens(&expanded, if_env).map_err(|error| {
             PreprocError::InvalidExpr {
                 file: logical_file.to_string(),
                 line: eff_line,

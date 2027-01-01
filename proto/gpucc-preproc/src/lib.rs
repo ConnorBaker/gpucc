@@ -60,7 +60,8 @@ pub use macro_expand::{
     render_tokens_to_text, slice_logical_items, stringify_tokens,
 };
 pub use predefs::{
-    DEFAULT_CUDA_VERSION, LangMode, PredefOptions, PreprocTarget, build_predefined_macros,
-    build_predefined_macros_with, normalize_cuda_arch_value,
+    DEFAULT_CUDA_VERSION, LangMode, PredefOptions, PreprocTarget, UtcCivilTimestamp,
+    build_predefined_macros, build_predefined_macros_with, normalize_cuda_arch_value,
+    resolve_source_date_epoch,
 };
 pub use gpucc_driver::{ContentDigest128, ContentHashedVfs};
