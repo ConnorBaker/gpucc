@@ -211,6 +211,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpucc-codegen"
+version = "0.1.0"
+dependencies = [
+ "gpucc-algebra",
+ "gpucc-ehframe",
+ "object",
+ "rayon",
+ "rustc-hash",
+]
+
+[[package]]
 name = "gpucc-driver"
 version = "0.1.0"
 dependencies = [
