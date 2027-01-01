@@ -440,7 +440,17 @@ pub fn compute_dispatch_grid_2d(
             "Requested {total_groups} workgroups exceeds 2D device grid limit ({max_x} x {max_y})"
         ));
     }
-    Ok((max_x, groups_y))
+    let groups_x = if max_x.checked_mul(groups_y).is_some() {
+        max_x
+    } else {
+        total_groups.div_ceil(groups_y)
+    };
+    if groups_x.checked_mul(groups_y).is_none() {
+        return Err(format!(
+            "2D workgroup grid ({groups_x} x {groups_y}) exceeds u32 flat_wgid domain"
+        ));
+    }
+    Ok((groups_x, groups_y))
 }
 
 pub struct VulkanComputeEngine {

@@ -2070,7 +2070,33 @@ pub fn emit_fused_frontend_spirv(stage: FusedFrontendStage) -> Vec<u32> {
             let w23 = b.emit_res(OP_BITWISE_OR, b.ty_u32, &[s2_sh, s3_sh]);
             let packed = b.emit_res(OP_BITWISE_OR, b.ty_u32, &[w01, w23]);
             let word_idx = b.emit_res(OP_SHIFT_RIGHT_LOGICAL, b.ty_u32, &[byte_base, c2]);
-            b.emit_u32_psb_store(&u32_psb, states_ptr, word_idx, packed);
+            let rem_bytes = b.emit_res(OP_ISUB, b.ty_u32, &[n_flat, byte_base]);
+            let is_partial = b.emit_res(OP_ULESS_THAN, b.ty_bool, &[rem_bytes, c4]);
+            let (lbl_tail_rmw, lbl_word_write) = (b.alloc_id(), b.alloc_id());
+            b.emit_op(OP_SELECTION_MERGE, &[lbl_word_write, 0]);
+            b.emit_op(
+                OP_BRANCH_CONDITIONAL,
+                &[is_partial, lbl_tail_rmw, lbl_word_write],
+            );
+
+            b.emit_op(OP_LABEL, &[lbl_tail_rmw]);
+            let rem_bits = b.emit_res(OP_SHIFT_LEFT_LOGICAL, b.ty_u32, &[rem_bytes, c3]);
+            let one_sh = b.emit_res(OP_SHIFT_LEFT_LOGICAL, b.ty_u32, &[c1, rem_bits]);
+            let low_mask = b.emit_res(OP_ISUB, b.ty_u32, &[one_sh, c1]);
+            let high_mask = b.emit_res(OP_NOT, b.ty_u32, &[low_mask]);
+            let prev_word = b.emit_u32_psb_load(&u32_psb, states_ptr, word_idx);
+            let kept_hi = b.emit_res(OP_BITWISE_AND, b.ty_u32, &[prev_word, high_mask]);
+            let masked_lo = b.emit_res(OP_BITWISE_AND, b.ty_u32, &[packed, low_mask]);
+            let merged_word = b.emit_res(OP_BITWISE_OR, b.ty_u32, &[kept_hi, masked_lo]);
+            b.emit_op(OP_BRANCH, &[lbl_word_write]);
+
+            b.emit_op(OP_LABEL, &[lbl_word_write]);
+            let to_store = b.emit_res(
+                OP_PHI,
+                b.ty_u32,
+                &[packed, lbl_pack_store, merged_word, lbl_tail_rmw],
+            );
+            b.emit_u32_psb_store(&u32_psb, states_ptr, word_idx, to_store);
             b.emit_op(OP_BRANCH, &[lbl_done]);
 
             b.emit_op(OP_LABEL, &[lbl_done]);

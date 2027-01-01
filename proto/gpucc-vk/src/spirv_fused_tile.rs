@@ -206,9 +206,15 @@ impl SpirvBuilder {
     fn to32(&mut self, a: u32) -> u32 {
         self.emit_res(OP_UCONVERT, self.ty_u32, &[a])
     }
-    /// Relaxed device-scope `OpAtomicUMax` on a `u32` pointer.
+    /// Relaxed device-scope `OpAtomicUMax` on a `PhysicalStorageBuffer` `u32` pointer.
     fn atomic_umax(&mut self, ptr: u32, val: u32) {
         let scope = self.k(SCOPE_DEVICE);
+        let sem = self.k(SEM_RELAXED);
+        let _ = self.emit_res(OP_ATOMIC_UMAX, self.ty_u32, &[ptr, scope, sem, val]);
+    }
+    /// Relaxed workgroup-scope `OpAtomicUMax` on a `Workgroup` shared-memory `u32` pointer.
+    fn atomic_umax_wg(&mut self, ptr: u32, val: u32) {
+        let scope = self.k(SCOPE_WORKGROUP);
         let sem = self.k(SEM_RELAXED);
         let _ = self.emit_res(OP_ATOMIC_UMAX, self.ty_u32, &[ptr, scope, sem, val]);
     }
@@ -1069,8 +1075,23 @@ fn emit_tile_propagate(
             let cwi = b.k(wi);
             b.u(OP_IADD, w0, cwi)
         };
+        let base_slot_g = ctx.slots[base].g;
+        let full_word = ctx.slots[base + 3].act;
         if_then(b, ctx.slots[base].act, &[], &[], |b| {
-            b.emit_u32_psb_store(psb, p.states_ptr, word_idx, packed);
+            let partial = b.not(full_word);
+            let to_store = if_then(b, partial, &[ty_u32], &[packed], |b| {
+                // Partial tail word (1..=3 active bytes): preserve caller bytes at `>= n_flat`.
+                let rem_bytes = b.u(OP_ISUB, p.n_flat, base_slot_g);
+                let rem_bits = b.u(OP_SHIFT_LEFT_LOGICAL, rem_bytes, c3);
+                let one_sh = b.u(OP_SHIFT_LEFT_LOGICAL, c1, rem_bits);
+                let low_mask = b.u(OP_ISUB, one_sh, c1);
+                let high_mask = b.emit_res(OP_NOT, ty_u32, &[low_mask]);
+                let prev_word = b.emit_u32_psb_load(psb, p.states_ptr, word_idx);
+                let kept_hi = b.u(OP_BITWISE_AND, prev_word, high_mask);
+                let masked_lo = b.u(OP_BITWISE_AND, packed, low_mask);
+                vec![b.u(OP_BITWISE_OR, kept_hi, masked_lo)]
+            })[0];
+            b.emit_u32_psb_store(psb, p.states_ptr, word_idx, to_store);
             Vec::new()
         });
     }
@@ -1297,10 +1318,10 @@ fn emit_tile_propagate(
         for lane in 0..3u32 {
             let ca = b.k(lane);
             let pa = smem_ptr(b, &maxes, ca);
-            b.atomic_umax(pa, a_max[lane as usize]);
+            b.atomic_umax_wg(pa, a_max[lane as usize]);
             let cb = b.k(3 + lane);
             let pb = smem_ptr(b, &maxes, cb);
-            b.atomic_umax(pb, b_max[lane as usize]);
+            b.atomic_umax_wg(pb, b_max[lane as usize]);
         }
         Vec::new()
     });
@@ -1397,6 +1418,8 @@ fn emit_finalize(b: &mut SpirvBuilder, p: &Pre, cfg: FusedTileConfig, psb: &PsbU
             let end_m1 = b.u(OP_ISUB, end, c1);
             let tile_end = b.u(OP_SHIFT_RIGHT_LOGICAL, end_m1, c_tile_shift);
             let is_first = b.t(OP_IEQUAL, gid, c0);
+            let not_first = b.not(is_first);
+            let ty_u32 = b.ty_u32;
             let start_m1 = b.u(OP_ISUB, start, c1);
             let tile_base_raw = b.u(OP_SHIFT_RIGHT_LOGICAL, start_m1, c_tile_shift);
             let tile_base = b.sel(is_first, c0, tile_base_raw);
@@ -1417,14 +1440,19 @@ fn emit_finalize(b: &mut SpirvBuilder, p: &Pre, cfg: FusedTileConfig, psb: &PsbU
 
                 let base_spine_idx = b.u(OP_IADD, lane_base, tile_base);
                 let base_prefix = b.emit_psb_load(&dyck_ml, p.dyck_spine_ptr, base_spine_idx);
-                let off_base = b.k(3 + lane);
-                let base_side_idx = b.u(OP_IADD, side_base, off_base);
-                let base_loaded = b.emit_psb_load(&dyck_ml, p.tu_side_ptr, base_side_idx);
-                // TU 0 has no boundary before it: its base is the bare lane prefix.
-                let base_c = b.sel(is_first, c0, base_loaded.0[0]);
-                let base_o = b.sel(is_first, c0, base_loaded.0[1]);
-                let at_base =
-                    dyck_combine(b, (base_prefix.0[0], base_prefix.0[1]), (base_c, base_o));
+                // TU 0 has no boundary before it (`tu_side[0].base` is never written): its base is
+                // the bare lane prefix.
+                let base_local = if_then(b, not_first, &[ty_u32, ty_u32], &[c0, c0], |b| {
+                    let off_base = b.k(3 + lane);
+                    let base_side_idx = b.u(OP_IADD, side_base, off_base);
+                    let loaded = b.emit_psb_load(&dyck_ml, p.tu_side_ptr, base_side_idx);
+                    vec![loaded.0[0], loaded.0[1]]
+                });
+                let at_base = dyck_combine(
+                    b,
+                    (base_prefix.0[0], base_prefix.0[1]),
+                    (base_local[0], base_local[1]),
+                );
 
                 let unmatched_closes = b.u(OP_ISUB, at_end.0, at_base.0);
                 let off0 = b.k(lane * 4);
