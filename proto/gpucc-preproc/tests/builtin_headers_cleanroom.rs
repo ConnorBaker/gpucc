@@ -278,3 +278,267 @@ fn redteam_limits_h_three_hop_gcc_to_glibc_include_next_and_freestanding_driver_
     // Ensure `<xmmintrin.h>` bitwise float ops cast through integer vector `__gpucc_xmm_v4si` (valid GNU C).
     assert!(out_herm.text.contains("(__gpucc_xmm_v4si)"), "{}", out_herm.text);
 }
+
+#[test]
+fn neon_table_lookup_and_permutations_in_gnu_c11_and_cxx17() {
+    let src = r#"
+#include <arm_neon.h>
+#include <arm_neon.h>
+void ucx_store(void *raddr, uint64x2_t data, uint8x16_t table) {
+    *(uint8x16_t *)raddr = vqtbl1q_u8((uint8x16_t)data, table);
+}
+int64x2_t extract_s(int64x2_t a, int64x2_t b) { return vextq_s64(a, b, 1); }
+uint64x2_t extract_u(uint64x2_t a, uint64x2_t b) { return vextq_u64(a, b, 1); }
+"#;
+    for (lang, file) in [(LangMode::C11, "neon.c"), (LangMode::Cxx17, "neon.cpp")] {
+        let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
+        let out = pp.preprocess_str(src, Path::new(file)).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert!(!out.macros.keys().any(|k| k.starts_with("__GPUCC_NEON_")));
+        assert!(out.text.contains("vqtbl1q_u8((uint8x16_t)data, table)"));
+        for ty in ["int64x2_t", "uint64x2_t"] {
+            let ext = format!("__gpucc_v128_ext_bytes(({ty})(a), ({ty})(b), (1) * 8)");
+            assert!(out.text.contains(&ext), "missing {ext}");
+        }
+
+        // Use the expanded definitions, not the macro invocations in the raw header.
+        let mut defs = std::collections::HashMap::new();
+        for line in out.text.lines() {
+            if let Some(sig) = line.strip_prefix("static __inline__ ") {
+                let name = sig
+                    .split_once('(')
+                    .unwrap()
+                    .0
+                    .split_whitespace()
+                    .last()
+                    .unwrap();
+                assert!(defs.insert(name, sig).is_none(), "duplicate {name}");
+            }
+        }
+        // ACLE: Q-table indices are unsigned even for signed tables. Only
+        // legacy D-table intrinsics take the same index type as the table.
+        for (suffix, d, q) in [
+            ("u8", "uint8x8_t", "uint8x16_t"),
+            ("s8", "int8x8_t", "int8x16_t"),
+        ] {
+            for (tbl, tbx, dst, table, idx) in [
+                ("vqtbl1q", "vqtbx1q", q, q, "uint8x16_t"),
+                ("vqtbl1", "vqtbx1", d, q, "uint8x8_t"),
+                ("vtbl1", "vtbx1", d, d, d),
+            ] {
+                for (prefix, args) in [(tbl, vec![table, idx]), (tbx, vec![dst, table, idx])] {
+                    let name = format!("{prefix}_{suffix}");
+                    let (ret, rest) = defs[name.as_str()].split_once('(').unwrap();
+                    assert_eq!(ret, format!("{dst} {name}"));
+                    let params: Vec<_> = rest
+                        .split_once(')')
+                        .unwrap()
+                        .0
+                        .split(',')
+                        .map(|arg| arg.split_whitespace().next().unwrap())
+                        .collect();
+                    assert_eq!(params, args, "{name}");
+                }
+            }
+            assert!(defs.contains_key(format!("vcntq_{suffix}").as_str()));
+        }
+        for suffix in ["u8", "s8", "u16", "s16", "u32", "s32", "f32"] {
+            assert!(defs.contains_key(format!("vpaddq_{suffix}").as_str()));
+            if suffix != "f32" {
+                assert!(defs.contains_key(format!("vpaddlq_{suffix}").as_str()));
+            }
+        }
+
+        // ACLE lane maps, with the second input numbered starting at `lanes`.
+        let check = |name: String, expected: Vec<usize>| {
+            let def = defs[name.as_str()];
+            let (_, args) = def.split_once("__builtin_shufflevector(").unwrap();
+            let mask: Vec<usize> = args
+                .split_once(')')
+                .unwrap()
+                .0
+                .split(',')
+                .skip(2)
+                .map(|s| s.trim().parse().unwrap())
+                .collect();
+            assert_eq!(mask, expected, "{name}");
+        };
+        for suffix in ["u8", "s8", "u16", "s16", "u32", "s32", "u64", "f32"] {
+            let bits = suffix[1..].parse::<usize>().unwrap();
+            let lanes = 128 / bits;
+            for block in [16, 32, 64] {
+                if bits < block {
+                    check(
+                        format!("vrev{block}q_{suffix}"),
+                        (0..lanes).map(|i| i ^ (block / bits - 1)).collect(),
+                    );
+                }
+            }
+            if suffix.starts_with('s') {
+                continue;
+            }
+            for half in 0..2 {
+                let part = half + 1;
+                check(
+                    format!("vzip{part}q_{suffix}"),
+                    (0..lanes)
+                        .map(|i| lanes * (i % 2) + half * lanes / 2 + i / 2)
+                        .collect(),
+                );
+                check(
+                    format!("vuzp{part}q_{suffix}"),
+                    (0..lanes).map(|i| 2 * i + half).collect(),
+                );
+                if bits < 64 {
+                    check(
+                        format!("vtrn{part}q_{suffix}"),
+                        (0..lanes)
+                            .map(|i| lanes * (i % 2) + (i & !1) + half)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn neon_extract_scales_and_checks_lane_immediates() {
+    for (lang, file) in [(LangMode::C11, "ext.c"), (LangMode::Cxx17, "ext.cpp")] {
+        let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
+        let mut src = String::from("#include <arm_neon.h>\n");
+        let mut cases = Vec::new();
+        for suffix in [
+            "u8", "s8", "u16", "s16", "u32", "s32", "f32", "u64", "s64", "f64",
+        ] {
+            let bytes = suffix[1..].parse::<usize>().unwrap() / 8;
+            // Include the first invalid immediate: the byte-extract builtin
+            // accepts 16, so the header itself must reject that offset.
+            for k in 0..=16 / bytes {
+                src.push_str(&format!("vextq_{suffix}(first(), second(), {k});\n"));
+                cases.push((suffix, bytes, k));
+            }
+        }
+        let out = pp.preprocess_str(&src, Path::new(file)).unwrap();
+        let calls = out.text.lines().filter(|line| line.contains("first()"));
+        assert_eq!(calls.clone().count(), cases.len());
+        for ((suffix, bytes, k), call) in cases.into_iter().zip(calls) {
+            let check = format!("(unsigned long)({k}) < 16 / ({bytes}) ? 1 : -1");
+            assert!(call.contains(&check), "vextq_{suffix}: {call}");
+            let extract = call.split_once("__gpucc_v128_ext_bytes(").unwrap().1;
+            assert!(extract.contains(&format!("({k}) * {bytes})")), "{call}");
+            assert_eq!(call.matches("first()").count(), 1);
+            assert_eq!(call.matches("second()").count(), 1);
+            assert!(extract.find("first()").unwrap() < extract.find("second()").unwrap());
+        }
+    }
+}
+
+#[test]
+fn neon_portable_byte_operations_and_widening_at_lane_extremes() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if std::env::var_os("GPUCC_PURE_SANDBOX").is_some() {
+        return;
+    }
+    for (lang, compiler, std, file) in [
+        (LangMode::C11, "gcc", "-std=c11", "lanes.c"),
+        (LangMode::Cxx17, "g++", "-std=c++17", "lanes.cpp"),
+    ] {
+        if Command::new(compiler).arg("--version").output().is_err() {
+            continue;
+        }
+        let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
+        let out = pp
+            .preprocess_str("#include <arm_neon.h>\n", Path::new(file))
+            .unwrap();
+        // Compile the actual portable definitions, not a Rust reimplementation.
+        // Only the two gpucc-specific splats need host substitutes.
+        let mut parts = out.text.split("static __inline__ ");
+        let mut src = parts.next().unwrap().to_string();
+        src.push_str(
+            r#"
+#define vdupq_n_u8(x) ((uint8x16_t){0} + (uint8_t)(x))
+#define vdupq_n_u32(x) ((uint32x4_t){0} + (uint32_t)(x))
+"#,
+        );
+        for def in parts {
+            let name = def.split_whitespace().nth(1).unwrap();
+            if [
+                "__gpucc_neon_tbx",
+                "vqtbl",
+                "vqtbx",
+                "vtbl",
+                "vtbx",
+                "vcntq_",
+                "vpaddlq_",
+            ]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            {
+                src.push_str("static __inline__ ");
+                src.push_str(def);
+            }
+        }
+        src.push_str(r#"
+int main(void) {
+    int8x16_t t = {-1, -128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    uint8x16_t idx = {0, 15, 16, 128, 255};
+    int8x16_t tbl = vqtbl1q_s8(t, idx), tbx = vqtbx1q_s8(t, t, idx);
+    if (tbl[0] != -1 || tbl[1] != 14 || tbl[2] || tbl[3] || tbl[4]) return 1;
+    if (tbx[1] != 14 || tbx[2] != 1 || tbx[3] != 2 || tbx[4] != 3) return 2;
+    int8x8_t d, indices;
+    uint8x8_t unsigned_indices;
+    int8_t i[8] = {0, 7, 8, 15, 16, -128, -2, -1};
+    __builtin_memcpy(&d, &t, 8);
+    __builtin_memcpy(&indices, i, 8);
+    __builtin_memcpy(&unsigned_indices, i, 8);
+    int8x8_t a = vtbl1_s8(d, indices), b = vtbx1_s8(d, d, indices);
+    int8x8_t c = vqtbl1_s8(t, unsigned_indices), e = vqtbx1_s8(d, t, unsigned_indices);
+    for (int j = 0; j < 8; ++j) {
+        unsigned k = (uint8_t)i[j];
+        if (((uint8_t*)&a)[j] != (uint8_t)(k < 8 ? t[k] : 0) ||
+            ((uint8_t*)&b)[j] != (uint8_t)(k < 8 ? t[k] : t[j])) return 3;
+        if (((uint8_t*)&c)[j] != (uint8_t)(k < 16 ? t[k] : 0) ||
+            ((uint8_t*)&e)[j] != (uint8_t)(k < 16 ? t[k] : t[j])) return 4;
+    }
+    if (vcntq_s8(t)[0] != 8 || vcntq_s8(t)[1] != 1 || vcntq_u8(idx)[4] != 8) return 5;
+    if (vpaddlq_s8(t)[0] != -129 || vpaddlq_u8((uint8x16_t)t)[0] != 383) return 6;
+    int16x8_t h = {-32768, -32768, -1, -1};
+    if (vpaddlq_s16(h)[0] != -65536 || vpaddlq_u16((uint16x8_t)h)[1] != 131070) return 7;
+    int32x4_t w = {-2147483647-1, -2147483647-1, -1, -1};
+    if (vpaddlq_s32(w)[0] != -4294967296LL || vpaddlq_u32((uint32x4_t)w)[1] != 8589934590ULL) return 8;
+    return 0;
+}
+"#);
+        let dir =
+            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("neon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("lanes");
+        let mut child = Command::new(compiler)
+            .args([
+                std,
+                "-O2",
+                "-Werror",
+                "-x",
+                if lang.is_cxx() { "c++" } else { "c" },
+                "-",
+                "-o",
+            ])
+            .arg(&exe)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(src.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success(), "{compiler}");
+        let status = Command::new(exe).status().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(status.success(), "{compiler}: {status}");
+    }
+}
