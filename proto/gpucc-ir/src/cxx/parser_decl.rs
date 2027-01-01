@@ -90,6 +90,7 @@ pub(super) struct CxxParser {
 pub(super) struct DeclQuals {
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
+    pub(super) is_thread_local: bool,
     pub(super) extern_c: bool,
     pub(super) extern_cxx: bool,
     pub(super) is_inline: bool,
@@ -328,7 +329,7 @@ impl CxxParser {
 
             // 3. `static_assert(cond[, "msg"]);`
             if cur.eat_word("static_assert") {
-                let (cond, msg) = self.parse_static_assert_tail(cur)?;
+                let (cond, msg) = self.parse_static_assert_tail(cur, &[])?;
                 out.static_asserts.push((ns_stack.clone(), cond, msg));
                 continue;
             }
@@ -397,7 +398,7 @@ impl CxxParser {
                             });
                         }
                     }
-                    if qn.segments.len() >= 2 {
+                    if qn.global_root || qn.segments.len() >= 2 {
                         let target_ns: Vec<String> = qn.segments[..qn.segments.len() - 1]
                             .iter()
                             .map(|(s, _)| s.clone())
@@ -423,6 +424,44 @@ impl CxxParser {
                 continue;
             }
 
+            // [temp.explicit] `extern template` declares a specialization whose
+            // definition is supplied by another TU. It neither introduces a new
+            // overload nor requests emission like an explicit instantiation does.
+            if cur.peek_kind() == Some(TokKind::KwExtern)
+                && cur.next_kind() == Some(TokKind::KwTemplate)
+            {
+                cur.pos += 2;
+                if self.is_record_keyword(cur) {
+                    cur.advance();
+                    cur.skip_attributes();
+                    let name = self.parse_qual_name_in_type(cur, &[])?;
+                    if name.segments.last().is_none_or(|(_, args)| args.is_none()) {
+                        return Err("expected a template-id in explicit instantiation".into());
+                    }
+                    out.extern_classes.push((ns_stack.clone(), name));
+                } else {
+                    // Function instantiation declarations may name an operator
+                    // and omit explicit arguments (deduced from the prototype).
+                    let _ = self.parse_decl_quals(cur, &[])?;
+                    let _ = self.parse_type_expr(cur, &[])?;
+                    let qual_name = if cur.is_word("operator") {
+                        CxxQualName::simple(self.parse_func_or_operator_unqualified_name(cur)?.0)
+                    } else {
+                        self.parse_qual_name_in_type(cur, &[])?
+                    };
+                    let (params, _) = self.parse_param_list_ext(cur, &[])?;
+                    out.extern_functions.push(ExplicitFuncInstAst {
+                        ns_path: ns_stack.clone(), qual_name, params,
+                    });
+                    self.parse_method_post_quals_ext(
+                        cur, &[], &mut false, &mut false, &mut FnRefQual::None,
+                        &mut false, &mut false, &mut false, &mut false, &mut None,
+                    )?;
+                }
+                cur.expect_kind(TokKind::Semi)?;
+                continue;
+            }
+
             // 5. `template < ... >` (class template, partial/explicit specialization, alias template, or function template)
             //    OR explicit function template instantiation `template Ret fn<Args...>(params);`!
             if cur.eat_kind(TokKind::KwTemplate) {
@@ -439,7 +478,13 @@ impl CxxParser {
                     });
                     continue;
                 }
-                let tparams = self.parse_template_param_list(cur)?;
+                // Out-of-class definitions of member templates have one head per
+                // enclosing class template, followed by the member's own head.
+                let mut tparams = self.parse_template_param_list(cur)?;
+                let explicit_specialization = tparams.is_empty();
+                while cur.eat_kind(TokKind::KwTemplate) {
+                    tparams.extend(self.parse_template_param_list(cur)?);
+                }
                 let tnames: Vec<String> =
                     tparams.iter().map(|p| p.name().to_string()).collect();
                 let mut tmpl_attrs = lead_attrs;
@@ -467,9 +512,7 @@ impl CxxParser {
                     let (mut cls, _) =
                         self.parse_class_decl_ext(cur, ns_stack, tparams, tmpl_attrs)?;
                     cls.requires_clause = lead_req;
-                    let mut friends = std::mem::take(&mut cls.friends);
                     out.classes.push(cls);
-                    out.funcs.append(&mut friends);
                 } else if cur.eat_word("using") {
                     let alias_name = self.expect_ident(cur)?;
                     let mut u_attrs = tmpl_attrs;
@@ -496,6 +539,9 @@ impl CxxParser {
                         allow_underalign: has_align || u_attrs.is_packed,
                     });
                 } else {
+                    if self.try_parse_deduction_guide(cur, &tnames)? {
+                        continue;
+                    }
                     // Check variable template `template<...> [inline] constexpr bool is_same_v[<...>] = ...;`
                     let saved_vt = *cur;
                     let vquals = self.parse_decl_quals(cur, &tnames)?;
@@ -530,7 +576,25 @@ impl CxxParser {
                         self.skip_to_top_level_semi(cur)?;
                         continue;
                     }
+                    if self.looks_like_out_of_line_static_member_redecl(cur) {
+                        self.skip_to_top_level_semi(cur)?;
+                        continue;
+                    }
                     *cur = saved_vt;
+                    let mut spec_args = None;
+                    if explicit_specialization {
+                        let mut p = *cur;
+                        self.parse_decl_quals(&mut p, &[])?;
+                        if self.parse_type_expr(&mut p, &[]).is_ok() && p.peek_kind() == Some(TokKind::Ident)
+                            && p.next_kind() == Some(TokKind::Lt) && !p.is_word("operator")
+                        {
+                            p.advance();
+                            let args = self.parse_template_arg_list(&mut p, &[])?;
+                            if p.peek_kind() == Some(TokKind::LParen) {
+                                spec_args = Some(args);
+                            }
+                        }
+                    }
                     let mut fn_ast = self.parse_func_or_method_decl(
                         cur,
                         ns_stack,
@@ -543,19 +607,21 @@ impl CxxParser {
                     if !fn_ast.tparams.is_empty() {
                         self.register_expr_template_name(ns_stack, &fn_ast.name);
                     }
-                    out.funcs.push(fn_ast);
+                    if explicit_specialization && fn_ast.enclosing_class.is_none() {
+                        out.func_specializations.push((fn_ast, spec_args));
+                    } else {
+                        out.funcs.push(fn_ast);
+                    }
                 }
                 continue;
             }
 
             // 6. Concrete `struct Name { ... };`, `class Name { ... };`, or `union Name { ... };`
             if self.is_record_keyword(cur) && self.looks_like_class_def_or_fwd(cur) {
-                let (mut cls, ate_semi) =
+                let (cls, ate_semi) =
                     self.parse_class_decl_ext(cur, ns_stack, Vec::new(), lead_attrs)?;
                 let cls_name = cls.name.clone();
-                let mut friends = std::mem::take(&mut cls.friends);
                 out.classes.push(cls);
-                out.funcs.append(&mut friends);
                 if !ate_semi {
                     let default_quals = DeclQuals::default();
                     let rec_ty = CxxTypeExpr::Named(CxxQualName::simple(cls_name));
@@ -571,18 +637,19 @@ impl CxxParser {
                 continue;
             }
 
+            if self.try_parse_deduction_guide(cur, &[])? {
+                continue;
+            }
             // 7. CUDA `__constant__` variable, global/namespace `constexpr` constant, OR function/out-of-line method!
             let mut quals = self.parse_decl_quals(cur, &[])?;
             lead_attrs.merge(std::mem::take(&mut quals.attrs));
             quals.attrs = lead_attrs;
             if self.is_record_keyword(cur) && self.looks_like_class_def_or_fwd(cur) {
                 let cls_lead = std::mem::take(&mut quals.attrs);
-                let (mut cls, ate_semi) =
+                let (cls, ate_semi) =
                     self.parse_class_decl_ext(cur, ns_stack, Vec::new(), cls_lead)?;
                 let cls_name = cls.name.clone();
-                let mut friends = std::mem::take(&mut cls.friends);
                 out.classes.push(cls);
-                out.funcs.append(&mut friends);
                 if !ate_semi {
                     let var_linkage = if quals.extern_c {
                         AbiLinkage::ExternC
@@ -635,7 +702,7 @@ impl CxxParser {
                 continue;
             }
             // Also support `static const int kVal = expr;` at namespace/global scope!
-            if quals.is_static && self.looks_like_static_const_integral_decl(cur) {
+            if (quals.is_static || quals.is_inline) && self.looks_like_static_const_integral_decl(cur) {
                 let ty = self.parse_type_expr(cur, &[])?;
                 let cname = self.expect_ident(cur)?;
                 cur.expect_kind(TokKind::Assign)?;
@@ -690,6 +757,40 @@ impl CxxParser {
             out.funcs.push(fn_ast);
         }
         Ok(())
+    }
+
+    // [temp.deduct.guide] A deduction guide is not a function declaration:
+    // there is no return type before its name and no emitted function body.
+    fn try_parse_deduction_guide(
+        &mut self, cur: &mut TokCursor<'_>, known_tps: &[String],
+    ) -> Result<bool, String> {
+        let mut p = *cur;
+        if p.eat_word("explicit") && p.peek_kind() == Some(TokKind::LParen) {
+            p.pos = p.dyck.match_idx[p.pos] as usize + 1;
+        }
+        if p.peek_kind() != Some(TokKind::Ident) || p.next_kind() != Some(TokKind::LParen)
+            || !self.known_class_templates.contains(p.peek_text())
+        {
+            return Ok(false);
+        }
+        let name = p.peek_text();
+        p.advance();
+        let mut tail = p;
+        tail.pos = p.dyck.match_idx[p.pos] as usize + 1;
+        if !tail.eat_kind(TokKind::Arrow) {
+            return Ok(false);
+        }
+        self.parse_param_list_ext(&mut p, known_tps)?;
+        let target = self.parse_qual_name_in_type(&mut tail, known_tps)?;
+        if !matches!(target.segments.last(), Some((n, Some(_))) if n == name) {
+            return Err(format!("deduction guide for `{name}` must return a specialization of `{name}`"));
+        }
+        if tail.eat_word("requires") {
+            self.parse_constraint_expr(&mut tail, known_tps)?;
+        }
+        tail.expect_kind(TokKind::Semi)?;
+        *cur = tail;
+        Ok(true)
     }
 
     pub(super) fn is_record_keyword(&self, cur: &TokCursor<'_>) -> bool {
@@ -830,7 +931,15 @@ impl CxxParser {
         lead_attrs.merge(self.parse_cxx_attrs(cur, &[], false)?);
         // Handle `typedef struct [Tag] { ... } Alias;` / `typedef union [Tag] { ... } Alias;` / `typedef enum [Tag] { ... } Alias;`
         let base_ty = if self.is_record_keyword(cur) && self.looks_like_inline_typedef_record(cur) {
-            let cls = self.parse_inline_typedef_record(cur, ns_stack)?;
+            let mut cls = self.parse_inline_typedef_record(cur, ns_stack)?;
+            if cls.name.starts_with("__gpucc_anon_record_")
+                && cur.peek_kind() == Some(TokKind::Ident)
+                && matches!(cur.next_kind(), Some(TokKind::Semi | TokKind::Comma))
+            {
+                // The first typedef-name for an unnamed class is its name
+                // for linkage purposes, e.g. glibc's __mbstate_t.
+                cls.name = cur.peek_text().to_string();
+            }
             let rname = cls.name.clone();
             out.classes.push(cls);
             CxxTypeExpr::Named(CxxQualName::simple(rname))
@@ -1057,6 +1166,11 @@ impl CxxParser {
             return false;
         }
         probe.advance();
+        while probe.eat_kind(TokKind::ColonColon) {
+            if !probe.eat_kind(TokKind::Ident) {
+                return false;
+            }
+        }
         probe.skip_attributes();
         if probe.peek_kind() == Some(TokKind::Lt) {
             let mut depth = 0i32;
@@ -1249,6 +1363,7 @@ impl CxxParser {
                 ty,
                 linkage,
                 is_static: quals.is_static,
+                is_thread_local: quals.is_thread_local,
                 is_extern: quals.is_extern && !quals.extern_c && !quals.extern_cxx
                     || (quals.is_extern && init.is_none()),
                 is_inline: quals.is_inline_kw,
@@ -1306,6 +1421,10 @@ impl CxxParser {
                 q.is_inline = true;
             } else if cur.eat_word("constexpr") {
                 q.is_constexpr = true;
+            } else if cur.eat_word("mutable") {
+                // `mutable` is a storage class specifier, not the field's type.
+            } else if q.is_extern && (cur.eat_word("__thread") || cur.eat_word("thread_local")) {
+                q.is_thread_local = true;
             } else if cur.eat_word("virtual") {
                 q.is_virtual = true;
             } else if cur.eat_word("friend") {
@@ -1366,9 +1485,10 @@ impl CxxParser {
             Ok(s)
         } else {
             Err(format!(
-                "expected identifier, found `{}` ({:?})",
+                "expected identifier, found `{}` ({:?}) at byte {}",
                 cur.peek_text(),
-                cur.peek_kind()
+                cur.peek_kind(),
+                cur.byte_offset()
             ))
         }
     }
@@ -1376,6 +1496,7 @@ impl CxxParser {
     pub(super) fn parse_static_assert_tail(
         &mut self,
         cur: &mut TokCursor<'_>,
+        known_tps: &[String],
     ) -> Result<(CxxExpr, String), String> {
         if cur.peek_kind() != Some(TokKind::LParen) {
             return Err("expected `(` after `static_assert`".to_string());
@@ -1392,7 +1513,7 @@ impl CxxParser {
 
         let cond_end = comma_pos.unwrap_or(rparen);
         let mut cond_cur = cur.sub_cursor(lparen + 1, cond_end);
-        let cond = self.parse_expr(&mut cond_cur, &[])?;
+        let cond = self.parse_expr(&mut cond_cur, known_tps)?;
 
         let msg = if let Some(cp) = comma_pos {
             let msg_cur = cur.sub_cursor(cp + 1, rparen);
@@ -1572,6 +1693,7 @@ impl CxxParser {
         eat_trailing_semi: bool,
     ) -> Result<(CxxClassAst, bool), String> {
         let is_union = cur.is_word("union");
+        let public_by_default = !cur.is_word("class");
         if !self.is_record_keyword(cur) {
             return Err("expected `struct`, `class`, or `union`".to_string());
         }
@@ -1584,8 +1706,17 @@ impl CxxParser {
             }
         }
         cls_attrs.merge(self.parse_cxx_attrs(cur, &tp_names, false)?);
+        // `class Outer::Nested { ... };` defines the previously declared
+        // member in its class scope, not a new namespace-level class.
+        let mut qualified_ns = ns_stack.to_vec();
+        while cur.peek_kind() == Some(TokKind::Ident)
+            && cur.next_kind() == Some(TokKind::ColonColon)
+        {
+            qualified_ns.push(self.expect_ident(cur)?);
+            cur.advance();
+        }
         // Unnamed `struct { ... } member;` gets a unique synthetic tag.
-        let name = if cur.peek_kind() == Some(TokKind::LBrace) {
+        let mut name = if cur.peek_kind() == Some(TokKind::LBrace) {
             self.anon_record_counter += 1;
             format!("__gpucc_anon_record_{}_{}", self.tu_idx, self.anon_record_counter)
         } else {
@@ -1594,11 +1725,19 @@ impl CxxParser {
         cls_attrs.merge(self.parse_cxx_attrs(cur, &tp_names, false)?);
 
         // Check for explicit or partial specialization `< PatternArgs... >`!
-        let spec_pattern = if cur.peek_kind() == Some(TokKind::Lt) {
-            Some(self.parse_template_arg_list(cur, &tp_names)?)
-        } else {
-            None
+        let spec_pattern = loop {
+            let args = if cur.peek_kind() == Some(TokKind::Lt) {
+                Some(self.parse_template_arg_list(cur, &tp_names)?)
+            } else {
+                None
+            };
+            if !cur.eat_kind(TokKind::ColonColon) {
+                break args;
+            }
+            qualified_ns.push(name);
+            name = self.expect_ident(cur)?;
         };
+        let ns_stack = qualified_ns.as_slice();
         cls_attrs.merge(self.parse_cxx_attrs(cur, &tp_names, false)?);
         let is_final = cur.eat_word("final");
         cls_attrs.merge(self.parse_cxx_attrs(cur, &tp_names, false)?);
@@ -1614,28 +1753,7 @@ impl CxxParser {
                 ));
             }
             return Ok((
-                CxxClassAst {
-                    ns_path: ns_stack.to_vec(),
-                    name,
-                    is_union,
-                    is_final,
-                    is_packed: false,
-                    align_specs: Vec::new(),
-                    bases: Vec::new(),
-                    tparams,
-                    requires_clause: None,
-                    spec_pattern,
-                    fields: Vec::new(),
-                    static_consts: Vec::new(),
-                    type_aliases: Vec::new(),
-                    alias_templates: Vec::new(),
-                    nested_classes: Vec::new(),
-                    enums: Vec::new(),
-                    static_asserts: Vec::new(),
-                    methods: Vec::new(),
-                    friends: Vec::new(),
-                    has_body: false,
-                },
+                CxxClassAst::forward(ns_stack, name, is_union, is_final, tparams, spec_pattern),
                 true,
             ));
         }
@@ -1655,6 +1773,7 @@ impl CxxParser {
             ns_stack,
             name,
             is_union,
+            public_by_default,
             is_final,
             is_tmpl,
             tparams,
@@ -1677,6 +1796,7 @@ impl CxxParser {
         ns_stack: &[String],
         name: String,
         is_union: bool,
+        public_by_default: bool,
         is_final: bool,
         is_tmpl: bool,
         tparams: Vec<CxxTemplateParam>,
@@ -1688,20 +1808,26 @@ impl CxxParser {
 
         // Parse optional inheritance base-specifier-list `: [public|protected|private] Base1 [, ...]`!
         let mut bases = Vec::new();
+        let mut virtual_bases = Vec::new();
         if cur.eat_kind(TokKind::Colon) {
             loop {
                 cur.skip_attributes();
-                while cur.eat_word("public") || cur.eat_word("protected") || cur.eat_word("private") {
+                let mut public = public_by_default;
+                loop {
+                    if cur.eat_word("virtual") {
+                        virtual_bases.push(bases.len());
+                    } else if cur.eat_word("public") {
+                        public = true;
+                    } else if cur.eat_word("protected") || cur.eat_word("private") {
+                        public = false;
+                    } else {
+                        break;
+                    }
                     cur.skip_attributes();
-                }
-                if cur.is_word("virtual") {
-                    return Err(format!(
-                        "virtual base classes are not supported yet (in `{name}`)"
-                    ));
                 }
                 let base_ty = self.parse_type_expr(cur, &tp_names)?;
                 let _ = cur.eat_ellipsis();
-                bases.push(base_ty);
+                bases.push((base_ty, public));
                 if !cur.eat_kind(TokKind::Comma) {
                     break;
                 }
@@ -1717,12 +1843,14 @@ impl CxxParser {
         let mut body_cur = cur.sub_cursor(lbrace + 1, rbrace);
 
         let mut fields = Vec::new();
+        let mut member_var_templates = Vec::new();
         let mut static_consts = Vec::new();
         let mut type_aliases = Vec::new();
         let mut alias_templates = Vec::new();
         let mut nested_classes = Vec::new();
         let mut enums = Vec::new();
         let mut static_asserts = Vec::new();
+        let mut using_members = Vec::new();
         let mut methods = Vec::new();
         let mut friends = Vec::new();
         let mut local_tp_names = tp_names.to_vec();
@@ -1755,7 +1883,7 @@ impl CxxParser {
 
             // `static_assert(...)` inside class body
             if body_cur.eat_word("static_assert") {
-                let (cond, msg) = self.parse_static_assert_tail(&mut body_cur)?;
+                let (cond, msg) = self.parse_static_assert_tail(&mut body_cur, &local_tp_names)?;
                 static_asserts.push((cond, msg));
                 continue;
             }
@@ -1778,6 +1906,12 @@ impl CxxParser {
                     }
                 }
                 body_cur = saved_u;
+                let mut probe = body_cur;
+                if let Ok(name) = self.parse_qual_name_in_type(&mut probe, &local_tp_names)
+                    && name.segments.len() > 1 && probe.peek_kind() == Some(TokKind::Semi)
+                {
+                    using_members.push(name.segments.last().unwrap().0.clone());
+                }
                 self.skip_to_top_level_semi(&mut body_cur)?;
                 continue;
             }
@@ -1810,9 +1944,7 @@ impl CxxParser {
                 let nested_name = nested_cls.name.clone();
                 let nested_is_anon = nested_name.starts_with("__gpucc_anon_record_");
                 local_tp_names.push(nested_name.clone());
-                if !is_tmpl {
-                    self.pending_nested_classes.push(nested_cls);
-                } else if nested_cls.has_body {
+                if nested_cls.has_body || !is_tmpl {
                     nested_classes.push(nested_cls);
                 }
                 // `struct T { ... } a, *b;`: member declarators of the just-defined record type.
@@ -1846,10 +1978,17 @@ impl CxxParser {
                         }
                     }
                     body_cur.expect_kind(TokKind::Semi)?;
-                } else if nested_is_anon && !is_tmpl {
-                    return Err(format!(
-                        "anonymous struct/union members are not supported yet (in `{name}`)"
-                    ));
+                } else if nested_is_anon {
+                    // An anonymous union (or GNU anonymous struct) occupies
+                    // one field. Inject the members only during lookup.
+                    fields.push(CxxFieldAst {
+                        name: String::new(),
+                        ty: CxxTypeExpr::Named(CxxQualName::simple(nested_name)),
+                        bit_width: None,
+                        is_packed: false,
+                        align_specs: Vec::new(),
+                        default_init: None,
+                    });
                 }
                 continue;
             }
@@ -1891,15 +2030,19 @@ impl CxxParser {
                 }
                 if self.is_record_keyword(&body_cur) && self.looks_like_class_def_or_fwd(&body_cur)
                 {
-                    // Skip nested member class template declaration
-                    let _ = self.parse_class_decl(&mut body_cur, ns_stack, m_tps)?;
+                    let mut nested_ns = ns_stack.to_vec();
+                    nested_ns.push(name.clone());
+                    let mut nested = self.parse_class_decl(&mut body_cur, &nested_ns, m_tps)?;
+                    nested.requires_clause = m_lead_req;
+                    local_tp_names.push(nested.name.clone());
+                    nested_classes.push(nested);
                     continue;
                 }
                 let saved_mf = body_cur;
                 let mf_quals = self.parse_decl_quals(&mut body_cur, &combined_tps)?;
                 if mf_quals.is_friend {
                     body_cur = saved_mf;
-                    if !is_tmpl && self.friend_has_inline_body(&body_cur) {
+                    if self.friend_has_inline_body(&body_cur) {
                         let mut f_ast = self.parse_func_or_method_decl(
                             &mut body_cur,
                             ns_stack,
@@ -1920,7 +2063,17 @@ impl CxxParser {
                     && (mf_quals.is_constexpr || body_cur.peek_kind() == Some(TokKind::KwConst))
                     && self.looks_like_var_template_decl(&body_cur, &combined_tps)
                 {
-                    self.skip_to_top_level_semi(&mut body_cur)?;
+                    let ty = self.parse_type_expr(&mut body_cur, &combined_tps)?;
+                    let qn = self.parse_qual_name_in_type(&mut body_cur, &combined_tps)?;
+                    let (name, spec_pattern) = qn.segments.into_iter().last().unwrap();
+                    if body_cur.eat_kind(TokKind::Assign) {
+                        let init = self.parse_expr(&mut body_cur, &combined_tps)?;
+                        member_var_templates.push(CxxVarTemplateAst {
+                            ns_path: ns_stack.to_vec(), tparams: m_tps, requires_clause: m_lead_req,
+                            name, spec_pattern, ty, init,
+                        });
+                    }
+                    body_cur.expect_kind(TokKind::Semi)?;
                     continue;
                 }
                 body_cur = saved_mf;
@@ -1942,7 +2095,7 @@ impl CxxParser {
 
             // `friend ...;` inside class body (inline hidden friends on concrete structs become free functions in `ns_stack`!)
             if mquals.is_friend {
-                if !is_tmpl && self.friend_has_inline_body(&saved_member) {
+                if self.friend_has_inline_body(&saved_member) {
                     body_cur = saved_member;
                     let f_ast = self.parse_func_or_method_decl(
                         &mut body_cur,
@@ -2007,16 +2160,22 @@ impl CxxParser {
             }
 
             // `static constexpr Type kName = expr;` or `static const Integral kName = expr;`
-            if mquals.is_static
-                && (mquals.is_constexpr || body_cur.peek_kind() == Some(TokKind::KwConst))
-                && !self.looks_like_member_method(&body_cur, &local_tp_names)
-            {
-                let fty = self.parse_type_expr(&mut body_cur, &local_tp_names)?;
-                let fname = self.expect_ident(&mut body_cur)?;
-                if body_cur.eat_kind(TokKind::Assign) {
-                    let init = self.parse_expr(&mut body_cur, &local_tp_names)?;
+            if mquals.is_static && !self.looks_like_member_method(&body_cur, &local_tp_names) {
+                // Static members (including `static const id* const facets[]`)
+                // are declarations, not subobjects contributing to layout.
+                let (fty, fname, _) = self.parse_declarator_type_and_name(
+                    &mut body_cur, &local_tp_names, true,
+                )?;
+                let fname = fname.ok_or_else(|| format!("expected static member name in `{name}`"))?;
+                if body_cur.eat_kind(TokKind::Assign) || body_cur.peek_kind() == Some(TokKind::LBrace) {
+                    let init = if body_cur.peek_kind() == Some(TokKind::LBrace) {
+                        self.parse_init_list_expr(&mut body_cur, &local_tp_names)?
+                    } else {
+                        self.parse_expr(&mut body_cur, &local_tp_names)?
+                    };
                     body_cur.expect_kind(TokKind::Semi)?;
                     static_consts.push(CxxStaticConstAst {
+                        preceding_aliases: type_aliases.len(),
                         name: fname,
                         ty: fty,
                         init,
@@ -2185,16 +2344,19 @@ impl CxxParser {
                 is_packed: cls_attrs.is_packed,
                 align_specs: cls_attrs.align_specs,
                 bases,
+                virtual_bases,
                 tparams,
                 requires_clause: None,
                 spec_pattern,
                 fields,
+                member_var_templates,
                 static_consts,
                 type_aliases,
                 alias_templates,
                 nested_classes,
                 enums,
                 static_asserts,
+                using_members,
                 methods,
                 friends,
                 has_body: true,
@@ -2659,9 +2821,21 @@ impl CxxParser {
             ambient_linkage
         };
 
-        // Check for out-of-line constructor `ns::Class::Class(...)` or destructor `ns::Class::~Class()`!
-        if let Some((cls_qname, is_dtor)) = self.try_detect_out_of_line_ctor_dtor(cur, &tp_names) {
+        // Constructors, destructors and conversion operators have no leading return type.
+        if let Some((cls_qname, is_dtor)) = self.try_detect_out_of_line_special_member(cur, &tp_names) {
             let cls_short = cls_qname.segments.last().unwrap().0.clone();
+            if cur.is_word("operator") {
+                // Reuse the in-class conversion-type-id and post-qualifier parser.
+                let mut op = self.parse_class_member_func(
+                    cur, ns_stack, &cls_short, &cls_qname, tparams, &tp_names,
+                )?;
+                op.in_class = false;
+                op.is_constexpr |= quals.is_constexpr;
+                op.is_inline |= quals.is_inline_kw || quals.is_constexpr;
+                op.exec_space = exec_space;
+                op.has_explicit_exec_space = has_explicit_exec_space;
+                return Ok(op);
+            }
             let (mut params, is_c_variadic) = self.parse_param_list_ext(cur, &tp_names)?;
             Self::desugar_abbreviated_auto_params(&mut tparams, &mut params);
             for tp in &tparams {
@@ -2740,6 +2914,10 @@ impl CxxParser {
 
         let mut ret_ty = self.parse_type_expr(cur, &tp_names)?;
         cur.skip_attributes();
+        let mut quals = quals;
+        if cur.eat_word("inline") || cur.eat_word("__inline__") {
+            quals.is_inline_kw = true;
+        }
         let mut launch_bounds = quals.launch_bounds;
         if cur.eat_word("__launch_bounds__") {
             launch_bounds = Some(self.parse_launch_bounds_args(cur, &tp_names)?);
@@ -2916,9 +3094,12 @@ impl CxxParser {
         } else {
             params.len()
         };
-        let sym = op_sym.unwrap();
-        let opk = OperatorKind::from_symbol(&sym, Some(total_arity))
-            .ok_or_else(|| format!("unsupported operator `operator{sym}`"))?;
+        let special = if let Some(sym) = op_sym {
+            FuncSpecialKind::Operator(OperatorKind::from_symbol(&sym, Some(total_arity))
+                .ok_or_else(|| format!("unsupported operator `operator{sym}`"))?)
+        } else {
+            FuncSpecialKind::Normal
+        };
         let (body, is_pure_virtual, is_defaulted, is_deleted) =
             self.parse_optional_func_body_ext(cur, &tp_names)?;
 
@@ -2949,7 +3130,7 @@ impl CxxParser {
             has_explicit_exec_space,
             launch_bounds,
             name: raw_name,
-            special: FuncSpecialKind::Operator(opk),
+            special,
             ret_ty,
             params,
             body,
@@ -3131,7 +3312,7 @@ impl CxxParser {
                     depth -= 1;
                     probe.advance();
                     if depth == 0 {
-                        return probe.peek_kind() == Some(TokKind::ColonColon);
+                        return matches!(probe.peek_kind(), Some(TokKind::ColonColon | TokKind::LParen));
                     }
                 }
                 Some(TokKind::Shr) => {
@@ -3139,7 +3320,7 @@ impl CxxParser {
                         depth -= 2;
                         probe.advance();
                         if depth == 0 {
-                            return probe.peek_kind() == Some(TokKind::ColonColon);
+                            return matches!(probe.peek_kind(), Some(TokKind::ColonColon | TokKind::LParen));
                         }
                     } else {
                         return false;
@@ -3154,7 +3335,7 @@ impl CxxParser {
         false
     }
 
-    pub(super) fn try_detect_out_of_line_ctor_dtor(
+    pub(super) fn try_detect_out_of_line_special_member(
         &mut self,
         cur: &mut TokCursor<'_>,
         tp_names: &[String],
@@ -3180,6 +3361,9 @@ impl CxxParser {
                 return None;
             }
             let cls_name = &segs.last().unwrap().0;
+            if cur.is_word("operator") {
+                return Some((CxxQualName { global_root, segments: segs }, false));
+            }
             if cur.peek_kind() == Some(TokKind::Tilde) {
                 cur.advance();
                 if cur.is_word(cls_name) {
@@ -3313,6 +3497,13 @@ impl CxxParser {
                     let s = cur.peek_text().to_string();
                     cur.advance();
                     s
+                }
+                // A literal operator has an identifier suffix, not one of the
+                // punctuation operators (`operator ""sv`, `operator "" _km`).
+                Some(TokKind::StringLit) if cur.is_word("\"\"") => {
+                    cur.advance();
+                    let suffix = self.expect_ident(cur)?;
+                    return Ok((format!("operator\"\"{suffix}"), None));
                 }
                 // Allocation / deallocation functions: `operator new`, `operator new[]`,
                 // `operator delete`, `operator delete[]`.

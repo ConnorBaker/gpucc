@@ -525,6 +525,13 @@ pub(super) enum CxxOffsetofStep {
     Index(Box<CxxExpr>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CastKind {
+    Static,
+    Reinterpret,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxExpr {
     IntLit {
@@ -571,6 +578,7 @@ pub(super) enum CxxExpr {
         else_e: Box<CxxExpr>,
     },
     Cast {
+        kind: CastKind,
         ty: CxxTypeExpr,
         expr: Box<CxxExpr>,
     },
@@ -823,6 +831,7 @@ pub(super) struct CxxFieldAst {
 
 #[derive(Clone, Debug)]
 pub(super) struct CxxStaticConstAst {
+    pub(super) preceding_aliases: usize,
     pub(super) name: String,
     pub(super) ty: CxxTypeExpr,
     pub(super) init: CxxExpr,
@@ -847,6 +856,7 @@ pub(super) struct CxxGlobalVarAst {
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
     pub(super) is_inline: bool,
+    pub(super) is_thread_local: bool,
     pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) init: Option<CxxExpr>,
 }
@@ -900,22 +910,62 @@ pub(super) struct CxxClassAst {
     pub(super) is_final: bool,
     pub(super) is_packed: bool,
     pub(super) align_specs: Vec<CxxAlignSpec>,
-    pub(super) bases: Vec<CxxTypeExpr>,
+    pub(super) bases: Vec<(CxxTypeExpr, bool)>, // type and public accessibility
+    pub(super) virtual_bases: Vec<usize>,
     pub(super) tparams: Vec<CxxTemplateParam>,
     pub(super) requires_clause: Option<CxxExpr>,
     /// `None` = primary template / concrete struct;
     /// `Some(pattern_args)` = explicit specialization (`tparams.is_empty()`) or partial specialization!
     pub(super) spec_pattern: Option<Vec<CxxTemplateArgExpr>>,
     pub(super) fields: Vec<CxxFieldAst>,
+    pub(super) member_var_templates: Vec<CxxVarTemplateAst>,
     pub(super) static_consts: Vec<CxxStaticConstAst>,
     pub(super) type_aliases: Vec<(String, CxxTypeExpr)>,
     pub(super) alias_templates: Vec<(Vec<CxxTemplateParam>, String, CxxTypeExpr)>,
     pub(super) nested_classes: Vec<CxxClassAst>,
     pub(super) enums: Vec<CxxEnumAst>,
     pub(super) static_asserts: Vec<(CxxExpr, String)>,
+    pub(super) using_members: Vec<String>,
     pub(super) methods: Vec<CxxFuncAst>,
     pub(super) friends: Vec<CxxFuncAst>,
     pub(super) has_body: bool,
+}
+
+impl CxxClassAst {
+    pub(super) fn forward(
+        ns_stack: &[String], name: String, is_union: bool, is_final: bool,
+        tparams: Vec<CxxTemplateParam>, spec_pattern: Option<Vec<CxxTemplateArgExpr>>,
+    ) -> Self {
+        Self {
+            ns_path: ns_stack.to_vec(),
+            name,
+            is_union,
+            is_final,
+            is_packed: false,
+            align_specs: Vec::new(),
+            bases: Vec::new(),
+            virtual_bases: Vec::new(),
+            tparams,
+            requires_clause: None,
+            spec_pattern,
+            fields: Vec::new(),
+            member_var_templates: Vec::new(),
+            static_consts: Vec::new(),
+            type_aliases: Vec::new(),
+            alias_templates: Vec::new(),
+            nested_classes: Vec::new(),
+            enums: Vec::new(),
+            static_asserts: Vec::new(),
+            using_members: Vec::new(),
+            methods: Vec::new(),
+            friends: Vec::new(),
+            has_body: false,
+        }
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.ns_path.iter().any(|part| part.starts_with("__local_scope_"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -940,6 +990,9 @@ pub(super) struct CxxParsedUnit {
     pub(super) classes: Vec<CxxClassAst>,
     pub(super) funcs: Vec<CxxFuncAst>,
     pub(super) explicit_insts: Vec<ExplicitFuncInstAst>,
+    pub(super) func_specializations: Vec<(CxxFuncAst, Option<Vec<CxxTemplateArgExpr>>)>,
+    pub(super) extern_functions: Vec<ExplicitFuncInstAst>,
+    pub(super) extern_classes: Vec<(Vec<String>, CxxQualName)>,
 }
 
 /// Flattens `DeclGroup`s so callers that track "names declared so far" see each declarator as a

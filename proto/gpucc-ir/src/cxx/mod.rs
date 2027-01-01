@@ -22,6 +22,7 @@ mod overload;
 mod parser_decl;
 mod parser_expr;
 mod parser_type;
+mod substitution;
 mod templates;
 mod traits;
 mod types;
@@ -193,6 +194,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     let mut all_enums = Vec::new();
     let mut all_static_asserts = Vec::new();
     let mut all_explicit_insts = Vec::new();
+    let mut specializations = Vec::new();
     let mut parser = CxxParser::new(0);
 
     for (tu_idx, tu) in raw_tus.iter().enumerate() {
@@ -230,7 +232,34 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             compiler.class_asts.push(cls);
             compiler.class_groups.entry(fq).or_default().push(idx);
         }
-        for fn_ast in unit.funcs {
+        for mut fn_ast in unit.funcs {
+            // [dcl.fct.default] A definition can follow a prototype spelling
+            // the default. Keep those defaults on the defining AST as well:
+            // get_or_queue_func_instance may already have queued its body.
+            if fn_ast.enclosing_class.is_none()
+                && let Some(previous) = compiler.func_by_short_name.get(&fn_ast.name)
+            {
+                for &id in previous {
+                    let other = &mut compiler.func_asts[id];
+                    if other.tu_idx == fn_ast.tu_idx && other.ns_path == fn_ast.ns_path
+                        && other.enclosing_class.is_none() && other.tparams == fn_ast.tparams
+                        && other.is_c_variadic == fn_ast.is_c_variadic
+                        && other.requires_clause == fn_ast.requires_clause
+                        && other.params.len() == fn_ast.params.len()
+                        && other.params.iter().zip(&fn_ast.params).all(|(a, b)| {
+                            a.ty == b.ty && a.is_pack == b.is_pack
+                        })
+                    {
+                        for (a, b) in other.params.iter_mut().zip(&mut fn_ast.params) {
+                            if a.default.is_none() {
+                                a.default = b.default.clone();
+                            } else if b.default.is_none() {
+                                b.default = a.default.clone();
+                            }
+                        }
+                    }
+                }
+            }
             let idx = compiler.func_asts.len();
             compiler
                 .func_by_short_name
@@ -245,7 +274,13 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         all_fn_ctor_dtor_attrs.extend(unit.fn_ctor_dtor_attrs);
         all_constant_vars.extend(unit.constant_vars);
         all_static_asserts.extend(unit.static_asserts);
+        specializations.extend(unit.func_specializations);
         all_explicit_insts.extend(unit.explicit_insts);
+        compiler.extern_classes.extend(unit.extern_classes);
+        for decl in unit.extern_functions {
+            let short = decl.qual_name.segments.last().unwrap().0.clone();
+            compiler.extern_functions.entry(short).or_default().push(decl);
+        }
     }
 
     for (cur_ns, target_ns, fn_name) in parser.using_funcs {
@@ -265,7 +300,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     }
 
     for (ns, cname, cty_e, cinit) in &all_global_consts {
-        let cty = compiler.resolve_type_expr(cty_e, ns, None, &empty_env)?;
+        let cty = compiler.resolve_type_expr(cty_e, ns, None, &empty_env)
+            .map_err(|e| format!("in constexpr `{cname}`: {e}"))?;
         let fq_name = join_ns_name(ns, cname);
         if matches!(cty.unqualified(), CxxType::Class(_)) {
             // Class-type constant (`inline constexpr in_place_t in_place{};`): materialized at each use.
@@ -290,6 +326,14 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     }
 
     let top_level_func_count = compiler.func_asts.len();
+    // Specializations don't participate in overload resolution. Once a
+    // primary template wins, use the specialization's body but mangle its
+    // name using the primary's dependent signature.
+    for (spec, args) in specializations {
+        let idx = compiler.func_asts.len();
+        compiler.func_specializations.entry(spec.name.clone()).or_default().push((idx, args));
+        compiler.func_asts.push(spec);
+    }
 
     let mut concrete_class_entries: Vec<(usize, String)> = compiler
         .class_groups
@@ -297,7 +341,12 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         .filter_map(|(fq, indices)| {
             let is_non_tmpl = indices.iter().any(|&i| {
                 let c = &compiler.class_asts[i];
+                // A block-scope record can depend on parameters of the
+                // enclosing function template. Instantiate it when lowering
+                // that block, with the function's substitution environment.
                 c.tparams.is_empty() && c.spec_pattern.is_none() && c.has_body
+                    && !c.is_local()
+                    && !compiler.class_groups.contains_key(&c.ns_path.join("::"))
             });
             let first_idx = indices.iter().copied().min().unwrap_or(usize::MAX);
             is_non_tmpl.then(|| (first_idx, fq.clone()))
@@ -311,7 +360,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     let mut concrete_cids = Vec::with_capacity(concrete_class_fqs.len());
     for fq in &concrete_class_fqs {
-        concrete_cids.push(compiler.instantiate_or_get_class(fq, None, &[], None, &empty_env)?);
+        concrete_cids.push(compiler.instantiate_or_get_class(fq, None, &[], None, &empty_env)
+            .map_err(|e| format!("in class `{fq}`: {e}"))?);
     }
 
     for cvar in &all_constant_vars {
@@ -321,13 +371,21 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     let mut pending_dyn_init_stmts: Vec<(Vec<String>, CxxStmt)> = Vec::new();
     let mut anon_str_counter = 0u32;
     for gvar in &all_global_vars {
+        // An extern declaration doesn't require a complete object type.
+        // Resolve the type and create the HIR import only on first use.
+        if gvar.is_extern && gvar.init.is_none() {
+            compiler.pending_extern_vars.insert(
+                join_ns_name(&gvar.ns_path, &gvar.name), gvar.clone(),
+            );
+            continue;
+        }
         register_cxx_global_var(
             &mut compiler,
             gvar,
             &empty_env,
             &mut anon_str_counter,
             &mut pending_dyn_init_stmts,
-        )?;
+        ).map_err(|e| format!("in global `{}`: {e}", gvar.name))?;
     }
     if !pending_dyn_init_stmts.is_empty() {
         for (k, (ns_path, init_stmt)) in pending_dyn_init_stmts.into_iter().enumerate() {
@@ -389,13 +447,26 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         }
     }
 
-    // Queue all inline methods of concrete non-template classes!
+    // Inline functions are instantiated by the call worklist. Preserve
+    // the frontend's library-TU convention of exporting inline constructors
+    // for separate callers, but never eagerly emit constructors from the
+    // implementation namespaces of included standard headers.
+    let library_tu = !compiler.func_asts.iter().any(|f| {
+        f.ns_path.is_empty() && f.name == "main" && f.body.is_some()
+    });
     for &cid in &concrete_cids {
         let mids = compiler.classes[cid.0 as usize].method_ast_ids.clone();
         for mid in mids {
             let m = &compiler.func_asts[mid];
-            if m.tparams.is_empty() && m.body.is_some() && !m.is_deleted {
-                let _ = compiler.get_or_queue_func_instance(mid, Some(cid), &[])?;
+            if m.tparams.is_empty() && m.body.is_some() && !m.is_deleted
+                && (m.is_virtual || (!m.in_class && !m.is_inline)
+                    || (library_tu && m.in_class && !m.is_defaulted
+                        && !m.ns_path.first().is_some_and(|p| p == "std" || p.starts_with("__"))
+                        && matches!(m.special, FuncSpecialKind::Constructor { .. })))
+            {
+                let method = m.name.clone();
+                let _ = compiler.get_or_queue_func_instance(mid, Some(cid), &[])
+                    .map_err(|e| format!("in method `{method}`: {e}"))?;
             }
         }
     }
@@ -403,7 +474,12 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     // Queue all concrete top-level non-template functions AND out-of-line methods!
     for idx in 0..top_level_func_count {
         let ast = compiler.func_asts[idx].clone();
-        if !ast.tparams.is_empty() || ast.body.is_none() || ast.is_deleted {
+        if !ast.tparams.is_empty() || ast.body.is_none() || ast.is_deleted
+            || (ast.is_inline && !ast.has_explicit_exec_space
+                && !all_fn_ctor_dtor_attrs.iter().any(|(ns, name, _, _)| {
+                    *name == ast.name && *ns == ast.ns_path
+                }))
+        {
             continue;
         }
         if let Some(ref enc_qn) = ast.enclosing_class {
@@ -434,7 +510,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                 }
             }
         } else {
-            let _ = compiler.get_or_queue_func_instance(idx, None, &[])?;
+            let _ = compiler.get_or_queue_func_instance(idx, None, &[])
+                .map_err(|e| format!("in function `{}`: {e}", ast.name))?;
         }
     }
 
@@ -463,7 +540,9 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             if processed.insert(fid) {
                 compiler.lowering_inst_depth =
                     Some(compiler.func_instances[fid.0 as usize].inst_depth);
-                compiler.lower_single_func_instance(fid)?;
+                compiler.lower_single_func_instance(fid).map_err(|e| {
+                    format!("in `{}`: {e}", compiler.func_instances[fid.0 as usize].mangled_name)
+                })?;
             }
         }
     }
@@ -688,12 +767,9 @@ fn mangle_cxx_namespace_var_symbol(ns: &[String], name: &str) -> String {
     if ns.is_empty() {
         return name.to_string();
     }
-    let mut s = String::from("_ZN");
-    for seg in ns {
-        s.push_str(&format!("{}{}", seg.len(), seg));
-    }
-    s.push_str(&format!("{}{}E", name.len(), name));
-    s
+    let mut path: Vec<_> = ns.iter().cloned().map(NameSegment::ident).collect();
+    path.push(NameSegment::ident(name));
+    mangle_global_var(AbiLinkage::CxxItanium, &path)
 }
 
 fn extract_cxx_string_lit(mut expr: &CxxExpr) -> Option<&str> {
@@ -739,6 +815,9 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
     anon_str_counter: &mut u32,
     pending_dyn_init_stmts: &mut Vec<(Vec<String>, CxxStmt)>,
 ) -> Result<(), String> {
+    if gvar.is_thread_local {
+        return Err(format!("thread-local access to `{}` is not supported", gvar.name));
+    }
     let (mut cxx_ty, type_eff_align) =
         compiler.resolve_type_with_effective_align(&gvar.ty, &gvar.ns_path, None, env)?;
     let explicit_align = compiler
