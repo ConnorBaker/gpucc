@@ -6,3 +6,6 @@ description = "Clean-room .eh_frame CFI emitter, .eh_frame_hdr index builder and
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+object.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true

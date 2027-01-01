@@ -143,7 +143,8 @@ const X86_LD_LEA: [u8; 3] = [0x48, 0x8d, 0x3d];
 /// Returns the call form and the offset of the call's own relocation (`off + 8`).
 pub fn x86_64_tlsgd_sequence(data: &[u8], off: u64) -> Option<(X86TlsCallForm, u64)> {
     let o = usize::try_from(off).ok()?;
-    if o < 4 || data.get(o - 4..o)? != X86_GD_LEA {
+    let end12 = o.checked_add(12)?;
+    if o < 4 || end12 > data.len() || data.get(o - 4..o)? != X86_GD_LEA {
         return None;
     }
     let form = match data.get(o + 4..o + 8)? {
@@ -151,8 +152,7 @@ pub fn x86_64_tlsgd_sequence(data: &[u8], off: u64) -> Option<(X86TlsCallForm, u
         [0x66, 0x48, 0xff, 0x15] => X86TlsCallForm::IndirectGot,
         _ => return None,
     };
-    data.get(o + 8..o + 12)?;
-    Some((form, off + 8))
+    Some((form, off.checked_add(8)?))
 }
 
 /// Recognize the canonical x86-64 Local-Dynamic sequence around the `R_X86_64_TLSLD`
@@ -166,15 +166,16 @@ pub fn x86_64_tlsgd_sequence(data: &[u8], off: u64) -> Option<(X86TlsCallForm, u
 /// Returns the call form and the offset of the call's own relocation.
 pub fn x86_64_tlsld_sequence(data: &[u8], off: u64) -> Option<(X86TlsCallForm, u64)> {
     let o = usize::try_from(off).ok()?;
+    let o4 = o.checked_add(4)?;
     if o < 3 || data.get(o - 3..o)? != X86_LD_LEA {
         return None;
     }
-    if *data.get(o + 4)? == 0xe8 {
-        data.get(o + 5..o + 9)?;
-        Some((X86TlsCallForm::Direct, off + 5))
-    } else if data.get(o + 4..o + 6)? == [0xff, 0x15] {
-        data.get(o + 6..o + 10)?;
-        Some((X86TlsCallForm::IndirectGot, off + 6))
+    if *data.get(o4)? == 0xe8 {
+        data.get(o.checked_add(5)?..o.checked_add(9)?)?;
+        Some((X86TlsCallForm::Direct, off.checked_add(5)?))
+    } else if data.get(o4..o.checked_add(6)?)? == [0xff, 0x15] {
+        data.get(o.checked_add(6)?..o.checked_add(10)?)?;
+        Some((X86TlsCallForm::IndirectGot, off.checked_add(6)?))
     } else {
         None
     }
@@ -191,7 +192,7 @@ pub fn aarch64_tlsgd_sequence(data: &[u8], off: u64) -> bool {
     let Ok(o) = usize::try_from(off) else {
         return false;
     };
-    let insn = |i: usize| read_u32_le(data, o + i * 4).ok();
+    let insn = |i: usize| o.checked_add(i * 4).and_then(|p| read_u32_le(data, p).ok());
     insn(0).is_some_and(|w| (w & 0x9f00_001f) == 0x9000_0000)
         && insn(1).is_some_and(|w| (w & 0xffc0_03ff) == 0x9100_0000)
         && insn(2).is_some_and(|w| (w & 0xfc00_0000) == 0x9400_0000)

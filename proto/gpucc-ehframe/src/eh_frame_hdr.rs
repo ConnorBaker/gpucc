@@ -19,10 +19,11 @@
 //! `eh_frame_ptr_enc = DW_EH_PE_pcrel | DW_EH_PE_sdata4` (`0x1b`), `fde_count_enc =
 //! DW_EH_PE_udata4` (`0x03`), `table_enc = DW_EH_PE_datarel | DW_EH_PE_sdata4` (`0x3b`).
 
-use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Mutex;
-use std::thread;
+
+pub use object::elf::{PT_GNU_EH_FRAME, R_AARCH64_PREL64, R_X86_64_PC64};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::EhError;
 use crate::cie_fde::{
@@ -42,11 +43,6 @@ pub const EH_FRAME_HDR_TABLE_ENC: u8 = DW_EH_PE_DATAREL_SDATA4;
 pub const EH_FRAME_HDR_FIXED_SIZE: usize = 12;
 /// Section alignment of `.eh_frame_hdr`.
 pub const EH_FRAME_HDR_ALIGN: u64 = 4;
-/// `p_type` of the program header that locates `.eh_frame_hdr`.
-pub const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
-
-pub const R_X86_64_PC64: u32 = 24;
-pub const R_AARCH64_PREL64: u32 = 260;
 
 /// Below this many records (or table rows) the work is done on the calling thread: spawning
 /// costs more than it saves.
@@ -58,7 +54,7 @@ const SMALL_BUCKET: usize = 64;
 
 /// The number of worker threads to use when the caller passes `threads == 0`.
 pub fn default_threads() -> usize {
-    thread::available_parallelism().map_or(1, |count| count.get())
+    rayon::current_num_threads().max(1)
 }
 
 /// Thread count for `items` units of work: 1 below the threshold, otherwise the request
@@ -80,21 +76,11 @@ fn par_chunks<T: Sync, R: Send>(
     work: impl Fn(&[T]) -> R + Sync,
 ) -> Vec<R> {
     let threads = threads.clamp(1, items.len().max(1));
-    if threads == 1 {
+    if threads == 1 || items.is_empty() {
         return vec![work(items)];
     }
     let chunk_len = items.len().div_ceil(threads);
-    let work = &work;
-    thread::scope(|scope| {
-        let handles: Vec<_> = items
-            .chunks(chunk_len)
-            .map(|chunk| scope.spawn(move || work(chunk)))
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| handle.join().expect("eh_frame worker thread panicked"))
-            .collect()
-    })
+    items.par_chunks(chunk_len).map(&work).collect()
 }
 
 fn collect_results<R>(chunks: Vec<Result<Vec<R>, EhError>>) -> Result<Vec<R>, EhError> {
@@ -575,22 +561,21 @@ pub fn par_radix_sort(entries: &mut Vec<HdrEntry>, threads: usize) {
                 rest = tail;
             }
         }
-        thread::scope(|scope| {
-            for (chunk, mut chunk_regions) in entries.chunks(chunk_len).zip(regions) {
-                scope.spawn(move || {
-                    let mut cursors = [0usize; 256];
-                    for entry in chunk {
-                        let bucket = bucket_of(entry);
-                        chunk_regions[bucket][cursors[bucket]] = *entry;
-                        cursors[bucket] += 1;
-                    }
-                });
-            }
-        });
+        entries
+            .par_chunks(chunk_len)
+            .zip(regions.into_par_iter())
+            .for_each(|(chunk, mut chunk_regions)| {
+                let mut cursors = [0usize; 256];
+                for entry in chunk {
+                    let bucket = bucket_of(entry);
+                    chunk_regions[bucket][cursors[bucket]] = *entry;
+                    cursors[bucket] += 1;
+                }
+            });
     }
 
     {
-        // Sort the buckets, largest first, from a shared queue.
+        // Sort the buckets in parallel on the Rayon work-stealing pool.
         let mut buckets: Vec<&mut [HdrEntry]> = Vec::with_capacity(256);
         let mut rest: &mut [HdrEntry] = &mut scattered;
         for bucket in 0..256 {
@@ -601,20 +586,9 @@ pub fn par_radix_sort(entries: &mut Vec<HdrEntry>, threads: usize) {
             }
             rest = tail;
         }
-        buckets.sort_by_key(|bucket| bucket.len());
-        let queue = Mutex::new(buckets);
-        thread::scope(|scope| {
-            for _ in 0..threads {
-                scope.spawn(|| {
-                    loop {
-                        let next = queue.lock().expect("bucket queue poisoned").pop();
-                        let Some(bucket) = next else { break };
-                        // Inside a bucket only the bits below the top digit still vary.
-                        lsd_radix_sort(bucket, min, shift);
-                    }
-                });
-            }
-        });
+        buckets
+            .into_par_iter()
+            .for_each(|bucket| lsd_radix_sort(bucket, min, shift));
     }
     *entries = scattered;
 }
@@ -1053,7 +1027,7 @@ pub fn link_eh_frames(
     //    same when their bytes match and their relocations (the personality pointer) sit at
     //    the same place in the record and resolved to the same target.
     type CieKey<'a> = (&'a [u8], Vec<(u64, EhRelocKind, RelocTarget)>);
-    let mut placed_cies: HashMap<CieKey<'_>, usize> = HashMap::new();
+    let mut placed_cies: FxHashMap<CieKey<'_>, usize> = FxHashMap::default();
     // Output offset of each input CIE once it has been looked up, per input.
     let mut cie_out_offsets: Vec<Vec<Option<usize>>> = parsed
         .iter()

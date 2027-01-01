@@ -5,11 +5,11 @@
 //! and idempotent (ordinal sum of product/min/top-2 semilattices), parallel segmented
 //! reduction produces bit-identical symbol tables regardless of thread count or scheduling.
 
-use std::collections::{HashMap, HashSet};
-use std::thread;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::elf::*;
-use crate::ingest::{worker_count, ColumnarStore};
+use crate::ingest::ColumnarStore;
 use crate::version_script::split_versioned_name;
 
 /// Deterministic total-ordered definition descriptor (`obj_id` leads for tie-breaking).
@@ -235,7 +235,7 @@ pub struct ResolvedSymbol {
 #[derive(Debug)]
 pub struct GlobalSymTable {
     pub entries: Vec<ResolvedSymbol>,
-    pub by_name: HashMap<String, usize>,
+    pub by_name: FxHashMap<String, usize>,
     pub archive_rounds: usize,
     pub extracted_archive_members: usize,
     pub discarded_comdat_groups: usize,
@@ -248,7 +248,7 @@ pub fn deduplicate_active_comdats(store: &mut ColumnarStore) -> usize {
     for d in &mut store.secs.discarded {
         *d = false;
     }
-    let mut winners: HashMap<&str, (u32, u32, usize)> = HashMap::new();
+    let mut winners: FxHashMap<&str, (u32, u32, usize)> = FxHashMap::default();
     for (idx, cg) in store.comdat_groups.iter().enumerate() {
         if !store.objs.active[cg.obj_id as usize] {
             continue;
@@ -289,7 +289,7 @@ pub fn deduplicate_active_comdats(store: &mut ColumnarStore) -> usize {
 /// (A reference to a non-default `foo@VER` definition, or to a shared library's `foo@VER`,
 /// already matches by its qualified name.)
 fn bind_refs_to_default_versions(store: &mut ColumnarStore) {
-    let defaults: HashSet<(String, String)> = store
+    let defaults: FxHashSet<(String, String)> = store
         .sym_versions
         .iter()
         .filter(|&(&sym_id, ver)| {
@@ -344,9 +344,8 @@ pub fn segmented_reduce_candidates(mut candidates: Vec<SymCandidate<'_>>) -> Vec
             .then_with(|| a.name.cmp(b.name))
     });
 
-    // Partition along segment boundaries so no symbol's segment is split across worker threads.
     let n = candidates.len();
-    let n_threads = worker_count(n / 256 + 1);
+    let n_threads = rayon::current_num_threads().clamp(1, 16);
     if n_threads <= 1 || n < 512 {
         return reduce_segment_slice(&candidates);
     }
@@ -356,7 +355,6 @@ pub fn segmented_reduce_candidates(mut candidates: Vec<SymCandidate<'_>>) -> Vec
     let target_step = n.div_ceil(n_threads);
     let mut cur = target_step;
     while cur < n {
-        // Advance `cur` to the next distinct `(name_hash_128, name)` segment start.
         while cur < n
             && candidates[cur - 1].name_hash_128 == candidates[cur].name_hash_128
             && candidates[cur - 1].name == candidates[cur].name
@@ -370,16 +368,10 @@ pub fn segmented_reduce_candidates(mut candidates: Vec<SymCandidate<'_>>) -> Vec
     }
     boundaries.push(n);
 
-    let num_parts = boundaries.len() - 1;
-    let mut part_outputs: Vec<Vec<ResolvedSymbol>> = (0..num_parts).map(|_| Vec::new()).collect();
-    thread::scope(|s| {
-        for (part_idx, out_slot) in part_outputs.iter_mut().enumerate() {
-            let slice = &candidates[boundaries[part_idx]..boundaries[part_idx + 1]];
-            s.spawn(move || {
-                *out_slot = reduce_segment_slice(slice);
-            });
-        }
-    });
+    let part_outputs: Vec<Vec<ResolvedSymbol>> = boundaries
+        .par_windows(2)
+        .map(|w| reduce_segment_slice(&candidates[w[0]..w[1]]))
+        .collect();
 
     let total_syms: usize = part_outputs.iter().map(|v| v.len()).sum();
     let mut merged = Vec::with_capacity(total_syms);
@@ -476,8 +468,8 @@ pub fn resolve_symbols_with_policy(
             let mut candidates: Vec<SymCandidate<'_>> = Vec::with_capacity(
                 store.syms.len() / 2 + store.lazy_archive_syms.len() / 4 + 4,
             );
-            let mut referenced_undef_names: HashSet<&str> = HashSet::new();
-            let mut strong_undef_names: HashSet<&str> = HashSet::new();
+            let mut referenced_undef_names: FxHashSet<&str> = FxHashSet::default();
+            let mut strong_undef_names: FxHashSet<&str> = FxHashSet::default();
 
             // Seed entry symbol (`_start` / `-e <sym>`) and `-u` / `EXTERN(...)` roots so
             // archives providing them are automatically extracted when visited.
@@ -579,7 +571,7 @@ pub fn resolve_symbols_with_policy(
             // current positional stage / `--start-group` (`active_lazy_stage`) that match an
             // active strong `Undefined` symbol, so `WeakUndefined` never extracts an archive
             // member and never loses its `WeakUndefined` resolution.
-            let mut earliest_lazy_order: HashMap<&str, u32> = HashMap::new();
+            let mut earliest_lazy_order: FxHashMap<&str, u32> = FxHashMap::default();
             if let Some(stage) = active_lazy_stage {
                 for lazy in &store.lazy_archive_syms {
                     if store
@@ -742,7 +734,7 @@ pub fn resolve_symbols_with_policy(
     }
 
     // Verify no duplicate strong symbol errors exist.
-    let mut by_name = HashMap::with_capacity(entries.len());
+    let mut by_name = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
     for (idx, sym) in entries.iter_mut().enumerate() {
         if let SymResolution::DuplicateError { first, second } = sym.resolution {
             if allow_multiple_definition {

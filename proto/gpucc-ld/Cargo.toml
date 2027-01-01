@@ -6,4 +6,13 @@ description = "Data-parallel algebraic ELF64 static linker prototype for gpucc (
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+blake3.workspace = true
+cpp_demangle.workspace = true
 gpucc-ehframe = { path = "../gpucc-ehframe" }
+md-5.workspace = true
+memmap2.workspace = true
+object.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+rustix.workspace = true
+sha1.workspace = true

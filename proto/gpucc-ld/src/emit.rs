@@ -1,7 +1,8 @@
 //! ELF64 (`ET_EXEC` & `ET_DYN` PIE / `-shared` `.so`) binary emitter, dynamic table serializer,
 //! TLS / PLT / AArch64 veneer encoder, and zero-`unsafe` parallel `split_at_mut` relocation scatter.
 
-use std::thread;
+use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 
 use crate::dynlink::{
     encode_aarch64_veneer, encode_got_plt_section, encode_iplt_section, encode_plt_section,
@@ -23,33 +24,25 @@ use crate::reloc::{
 };
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 
-struct StringTableBuilder {
-    bytes: Vec<u8>,
-}
+type StringTableBuilder = ElfStrtab;
 
-impl StringTableBuilder {
-    fn new() -> Self {
-        Self { bytes: vec![0] }
-    }
-
-    fn push(&mut self, s: &str) -> u32 {
-        if s.is_empty() {
-            return 0;
-        }
-        let off = self.bytes.len() as u32;
-        self.bytes.extend_from_slice(s.as_bytes());
-        self.bytes.push(0);
-        off
-    }
-}
-
-struct OutSym {
+#[inline]
+fn make_sym64(
     st_name: u32,
     st_info: u8,
     st_other: u8,
     st_shndx: u16,
     st_value: u64,
     st_size: u64,
+) -> Elf64Sym {
+    Elf64Sym {
+        st_name: U32::new(LittleEndian, st_name),
+        st_info,
+        st_other,
+        st_shndx: U16::new(LittleEndian, st_shndx),
+        st_value: U64::new(LittleEndian, st_value),
+        st_size: U64::new(LittleEndian, st_size),
+    }
 }
 
 pub fn emit_executable(
@@ -61,15 +54,7 @@ pub fn emit_executable(
 ) -> Result<Vec<u8>, LinkError> {
     // 1. Build `.symtab`, `.strtab`, and `.shstrtab` non-alloc metadata tables.
     let mut strtab = StringTableBuilder::new();
-    let mut out_syms: Vec<OutSym> = Vec::new();
-    out_syms.push(OutSym {
-        st_name: 0,
-        st_info: 0,
-        st_other: 0,
-        st_shndx: SHN_UNDEF,
-        st_value: 0,
-        st_size: 0,
-    });
+    let mut out_syms: Vec<Elf64Sym> = vec![make_sym64(0, 0, 0, SHN_UNDEF, 0, 0)];
 
     // `--retain-symbols-file`: keep only the listed names in `.symtab` (never affects `.dynsym`).
     let retained = |name: &str| -> bool {
@@ -132,14 +117,14 @@ pub fn emit_executable(
                     ),
                     None => (st_type, shndx, st_value, store.syms.st_size[si]),
                 };
-                out_syms.push(OutSym {
+                out_syms.push(make_sym64(
                     st_name,
-                    st_info: (STB_LOCAL << 4) | (st_type & 0xf),
-                    st_other: store.syms.st_other[si],
-                    st_shndx: shndx,
+                    (STB_LOCAL << 4) | (st_type & 0xf),
+                    store.syms.st_other[si],
+                    shndx,
                     st_value,
                     st_size,
-                });
+                ));
             }
         }
     }
@@ -150,8 +135,7 @@ pub fn emit_executable(
         |name: &str| name == RELA_IPLT_START_SYMBOL || name == RELA_IPLT_END_SYMBOL;
     let is_force_local =
         |g_idx: usize| layout.symtab_force_local.get(g_idx).copied().unwrap_or(false);
-    let extern_sym_set: std::collections::HashSet<&str> =
-        store.extern_syms.iter().map(String::as_str).collect();
+    let extern_sym_set: FxHashSet<&str> = store.extern_syms.iter().map(String::as_str).collect();
     let mut symtab_first_global = out_syms.len() as u32;
     for demote_pass in [true, false] {
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
@@ -172,14 +156,14 @@ pub fn emit_executable(
                     && retained(&entry.name)
                 {
                     let st_name = strtab.push(&entry.name);
-                    out_syms.push(OutSym {
+                    out_syms.push(make_sym64(
                         st_name,
-                        st_info: (STB_GLOBAL << 4) | STT_NOTYPE,
-                        st_other: STV_DEFAULT,
-                        st_shndx: SHN_UNDEF,
-                        st_value: 0,
-                        st_size: 0,
-                    });
+                        (STB_GLOBAL << 4) | STT_NOTYPE,
+                        STV_DEFAULT,
+                        SHN_UNDEF,
+                        0,
+                        0,
+                    ));
                 }
                 continue;
             }
@@ -219,14 +203,14 @@ pub fn emit_executable(
                 Some(version) => strtab.push(&format!("{}@@{version}", entry.name)),
                 None => strtab.push(&entry.name),
             };
-            out_syms.push(OutSym {
+            out_syms.push(make_sym64(
                 st_name,
-                st_info: (bind << 4) | (st_type & 0xf),
+                (bind << 4) | (st_type & 0xf),
                 st_other,
-                st_shndx: shndx,
+                shndx,
                 st_value,
                 st_size,
-            });
+            ));
         }
         if demote_pass {
             symtab_first_global = out_syms.len() as u32;
@@ -256,181 +240,73 @@ pub fn emit_executable(
     let mut out_buf = vec![0u8; total_file_size];
 
     // 2. Write `Elf64_Ehdr` (64 bytes at offset 0).
-    let shstrndx = (total_shnum - 1) as u16;
-    out_buf[0..4].copy_from_slice(&ELFMAG);
-    out_buf[4] = ELFCLASS64;
-    out_buf[5] = ELFDATA2LSB;
-    out_buf[6] = EV_CURRENT;
-    out_buf[7] = if layout.has_gnu_ifunc {
-        ELFOSABI_GNU
-    } else {
-        ELFOSABI_NONE
+    let ehdr = Elf64Ehdr {
+        e_ident: Ident {
+            magic: ELFMAG,
+            class: ELFCLASS64,
+            data: ELFDATA2LSB,
+            version: EV_CURRENT,
+            os_abi: if layout.has_gnu_ifunc {
+                ELFOSABI_GNU
+            } else {
+                ELFOSABI_NONE
+            },
+            abi_version: 0,
+            padding: [0; 7],
+        },
+        e_type: U16::new(LittleEndian, layout.output_kind.e_type()),
+        e_machine: U16::new(LittleEndian, layout.arch.e_machine()),
+        e_version: U32::new(LittleEndian, EV_CURRENT as u32),
+        e_entry: U64::new(LittleEndian, layout.entry_vma),
+        e_phoff: U64::new(LittleEndian, ELF64_EHDR_SIZE as u64),
+        e_shoff: U64::new(LittleEndian, shdr_table_off),
+        e_flags: U32::new(LittleEndian, 0),
+        e_ehsize: U16::new(LittleEndian, ELF64_EHDR_SIZE as u16),
+        e_phentsize: U16::new(LittleEndian, ELF64_PHDR_SIZE as u16),
+        e_phnum: U16::new(LittleEndian, layout.phnum),
+        e_shentsize: U16::new(LittleEndian, ELF64_SHDR_SIZE as u16),
+        e_shnum: U16::new(LittleEndian, total_shnum as u16),
+        e_shstrndx: U16::new(LittleEndian, (total_shnum - 1) as u16),
     };
-    write_u16_le(&mut out_buf, 16, layout.output_kind.e_type());
-    write_u16_le(&mut out_buf, 18, layout.arch.e_machine());
-    write_u32_le(&mut out_buf, 20, EV_CURRENT as u32);
-    write_u64_le(&mut out_buf, 24, layout.entry_vma);
-    write_u64_le(&mut out_buf, 32, ELF64_EHDR_SIZE as u64); // e_phoff
-    write_u64_le(&mut out_buf, 40, shdr_table_off); // e_shoff
-    write_u32_le(&mut out_buf, 48, 0); // e_flags
-    write_u16_le(&mut out_buf, 52, ELF64_EHDR_SIZE as u16);
-    write_u16_le(&mut out_buf, 54, ELF64_PHDR_SIZE as u16);
-    write_u16_le(&mut out_buf, 56, layout.phnum);
-    write_u16_le(&mut out_buf, 58, ELF64_SHDR_SIZE as u16);
-    write_u16_le(&mut out_buf, 60, total_shnum as u16);
-    write_u16_le(&mut out_buf, 62, shstrndx);
+    out_buf[..ELF64_EHDR_SIZE].copy_from_slice(bytes_of(&ehdr));
 
     // 3. Write `Elf64_Phdr` table:
-    //    `[PT_PHDR]`, `[PT_INTERP]`, `PT_LOAD`s, `[PT_DYNAMIC]`, `[PT_TLS]`, `[PT_GNU_RELRO]`, `PT_GNU_STACK`.
     let mut ph_off = ELF64_EHDR_SIZE;
+    let mut push_phdr = |ty, fl, foff, vma, fsz, msz, al| {
+        write_phdr(&mut out_buf, ph_off, ty, fl, foff, vma, vma, fsz, msz, al);
+        ph_off += ELF64_PHDR_SIZE;
+    };
     if layout.output_kind.is_dynamic() {
         let phdr_bytes = (layout.phnum as u64) * (ELF64_PHDR_SIZE as u64);
         let phdr_vma = layout.base_addr + (ELF64_EHDR_SIZE as u64);
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_PHDR,
-            PF_R,
-            ELF64_EHDR_SIZE as u64,
-            phdr_vma,
-            phdr_vma,
-            phdr_bytes,
-            phdr_bytes,
-            8,
-        );
-        ph_off += ELF64_PHDR_SIZE;
-
+        push_phdr(PT_PHDR, PF_R, ELF64_EHDR_SIZE as u64, phdr_vma, phdr_bytes, phdr_bytes, 8);
         if layout.output_kind.needs_interp()
             && let Some((ifoff, ivma, isz)) = layout.interp_bounds
         {
-            write_phdr(
-                &mut out_buf,
-                ph_off,
-                PT_INTERP,
-                PF_R,
-                ifoff,
-                ivma,
-                ivma,
-                isz,
-                isz,
-                1,
-            );
-            ph_off += ELF64_PHDR_SIZE;
+            push_phdr(PT_INTERP, PF_R, ifoff, ivma, isz, isz, 1);
         }
     }
-
     for seg in &layout.segments {
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_LOAD,
-            seg.p_flags,
-            seg.file_offset,
-            seg.vaddr,
-            seg.vaddr,
-            seg.filesz,
-            seg.memsz,
-            seg.align,
-        );
-        ph_off += ELF64_PHDR_SIZE;
+        push_phdr(PT_LOAD, seg.p_flags, seg.file_offset, seg.vaddr, seg.filesz, seg.memsz, seg.align);
     }
-
     if layout.output_kind.is_dynamic()
         && let Some((dfoff, dvma, dsz)) = layout.dynamic_bounds
     {
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_DYNAMIC,
-            PF_R | PF_W,
-            dfoff,
-            dvma,
-            dvma,
-            dsz,
-            dsz,
-            8,
-        );
-        ph_off += ELF64_PHDR_SIZE;
+        push_phdr(PT_DYNAMIC, PF_R | PF_W, dfoff, dvma, dsz, dsz, 8);
     }
-
     for note in &layout.note_segments {
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_NOTE,
-            PF_R,
-            note.file_offset,
-            note.vaddr,
-            note.vaddr,
-            note.size,
-            note.size,
-            note.align,
-        );
-        ph_off += ELF64_PHDR_SIZE;
+        push_phdr(PT_NOTE, PF_R, note.file_offset, note.vaddr, note.size, note.size, note.align);
     }
-
     if let Some(ref tls) = layout.tls_segment {
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_TLS,
-            PF_R,
-            tls.file_offset,
-            tls.vaddr,
-            tls.vaddr,
-            tls.filesz,
-            tls.memsz,
-            tls.align,
-        );
-        ph_off += ELF64_PHDR_SIZE;
+        push_phdr(PT_TLS, PF_R, tls.file_offset, tls.vaddr, tls.filesz, tls.memsz, tls.align);
     }
-
     if let Some((eh_foff, eh_vma, eh_sz)) = layout.eh_frame_hdr_bounds {
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_GNU_EH_FRAME,
-            PF_R,
-            eh_foff,
-            eh_vma,
-            eh_vma,
-            eh_sz,
-            eh_sz,
-            4,
-        );
-        ph_off += ELF64_PHDR_SIZE;
+        push_phdr(PT_GNU_EH_FRAME, PF_R, eh_foff, eh_vma, eh_sz, eh_sz, 4);
     }
-
     if let Some(ref relro) = layout.relro_segment {
-        write_phdr(
-            &mut out_buf,
-            ph_off,
-            PT_GNU_RELRO,
-            PF_R,
-            relro.file_offset,
-            relro.vaddr,
-            relro.vaddr,
-            relro.filesz,
-            relro.memsz,
-            1,
-        );
-        ph_off += ELF64_PHDR_SIZE;
+        push_phdr(PT_GNU_RELRO, PF_R, relro.file_offset, relro.vaddr, relro.filesz, relro.memsz, 1);
     }
-
-    // Always emit `PT_GNU_STACK` with `PF_R | PF_W` (NEVER `PF_X` — required by glibc 2.41+ & Linux security).
-    write_phdr(
-        &mut out_buf,
-        ph_off,
-        PT_GNU_STACK,
-        PF_R | PF_W,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0x10,
-    );
-    ph_off += ELF64_PHDR_SIZE;
+    push_phdr(PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 0x10);
     debug_assert_eq!(
         (ph_off - ELF64_EHDR_SIZE) / ELF64_PHDR_SIZE,
         layout.phnum as usize
@@ -454,16 +330,8 @@ pub fn emit_executable(
     )?;
 
     // 5. Write `.symtab`, `.strtab`, `.shstrtab`, and `Elf64_Shdr` table.
-    let mut sym_cursor = symtab_off as usize;
-    for sym in &out_syms {
-        write_u32_le(&mut out_buf, sym_cursor, sym.st_name);
-        out_buf[sym_cursor + 4] = sym.st_info;
-        out_buf[sym_cursor + 5] = sym.st_other;
-        write_u16_le(&mut out_buf, sym_cursor + 6, sym.st_shndx);
-        write_u64_le(&mut out_buf, sym_cursor + 8, sym.st_value);
-        write_u64_le(&mut out_buf, sym_cursor + 16, sym.st_size);
-        sym_cursor += ELF64_SYM_SIZE;
-    }
+    out_buf[symtab_off as usize..(symtab_off + symtab_size) as usize]
+        .copy_from_slice(bytes_of_slice(&out_syms));
 
     out_buf[strtab_off as usize..(strtab_off + strtab_size) as usize]
         .copy_from_slice(&strtab.bytes);
@@ -511,52 +379,11 @@ pub fn emit_executable(
 
     let symtab_shndx = (1 + layout.output_sections.len()) as u32;
     let strtab_shndx = symtab_shndx + 1;
-    write_shdr(
-        &mut out_buf,
-        sh_cursor,
-        symtab_sh_name,
-        SHT_SYMTAB,
-        0,
-        0,
-        symtab_off,
-        symtab_size,
-        strtab_shndx,
-        symtab_first_global,
-        8,
-        ELF64_SYM_SIZE as u64,
-    );
+    write_shdr(&mut out_buf, sh_cursor, symtab_sh_name, SHT_SYMTAB, 0, 0, symtab_off, symtab_size, strtab_shndx, symtab_first_global, 8, ELF64_SYM_SIZE as u64);
     sh_cursor += ELF64_SHDR_SIZE;
-
-    write_shdr(
-        &mut out_buf,
-        sh_cursor,
-        strtab_sh_name,
-        SHT_STRTAB,
-        0,
-        0,
-        strtab_off,
-        strtab_size,
-        0,
-        0,
-        1,
-        0,
-    );
+    write_shdr(&mut out_buf, sh_cursor, strtab_sh_name, SHT_STRTAB, 0, 0, strtab_off, strtab_size, 0, 0, 1, 0);
     sh_cursor += ELF64_SHDR_SIZE;
-
-    write_shdr(
-        &mut out_buf,
-        sh_cursor,
-        shstrtab_sh_name,
-        SHT_STRTAB,
-        0,
-        0,
-        shstrtab_off,
-        shstrtab_size,
-        0,
-        0,
-        1,
-        0,
-    );
+    write_shdr(&mut out_buf, sh_cursor, shstrtab_sh_name, SHT_STRTAB, 0, 0, shstrtab_off, shstrtab_size, 0, 0, 1, 0);
 
     // 6. Finalize deterministic `.note.gnu.build-id` content digest over the complete output image.
     if let Some(note_foff) = layout.build_id_file_offset {
@@ -624,36 +451,24 @@ fn scatter_chunks_parallel(
         idx = end_idx;
     }
 
-    let mut results: Vec<Result<(), LinkError>> = (0..worker_tasks.len()).map(|_| Ok(())).collect();
-    thread::scope(|s| {
-        for ((sub_buf, base_off, group), res_slot) in
-            worker_tasks.into_iter().zip(results.iter_mut())
-        {
-            s.spawn(move || {
-                for pc in group {
-                    let rel_start = (pc.file_offset as usize) - base_off;
-                    let rel_end = rel_start + (pc.size as usize);
-                    if let Err(e) = scatter_one_chunk(
-                        &mut sub_buf[rel_start..rel_end],
-                        pc,
-                        store,
-                        global_syms,
-                        gc,
-                        merged_strings,
-                        layout,
-                    ) {
-                        *res_slot = Err(e);
-                        return;
-                    }
-                }
-            });
-        }
-    });
-
-    for res in results {
-        res?;
-    }
-    Ok(())
+    worker_tasks
+        .into_par_iter()
+        .try_for_each(|(sub_buf, base_off, group)| {
+            for pc in group {
+                let rel_start = (pc.file_offset as usize) - base_off;
+                let rel_end = rel_start + (pc.size as usize);
+                scatter_one_chunk(
+                    &mut sub_buf[rel_start..rel_end],
+                    pc,
+                    store,
+                    global_syms,
+                    gc,
+                    merged_strings,
+                    layout,
+                )?;
+            }
+            Ok(())
+        })
 }
 
 fn compute_got_slot_static_value(
@@ -1174,12 +989,15 @@ fn scatter_one_chunk(
                     // Call-only / GOT-only import: `st_value = 0` per the ELF gABI.
                     (SHN_UNDEF, 0u64)
                 };
-                write_u32_le(dst, off, dsym.st_name);
-                dst[off + 4] = (dsym.st_bind << 4) | (dsym.st_type & 0xf);
-                dst[off + 5] = dsym.st_other;
-                write_u16_le(dst, off + 6, st_shndx);
-                write_u64_le(dst, off + 8, st_value);
-                write_u64_le(dst, off + 16, dsym.st_size);
+                let sym = make_sym64(
+                    dsym.st_name,
+                    (dsym.st_bind << 4) | (dsym.st_type & 0xf),
+                    dsym.st_other,
+                    st_shndx,
+                    st_value,
+                    dsym.st_size,
+                );
+                dst[off..off + ELF64_SYM_SIZE].copy_from_slice(bytes_of(&sym));
             }
             Ok(())
         }
@@ -1352,10 +1170,12 @@ fn scatter_one_chunk(
                     ),
                 };
 
-                let r_info = ((r_sym as u64) << 32) | (r_type as u64);
-                write_u64_le(dst, off, r_offset);
-                write_u64_le(dst, off + 8, r_info);
-                write_u64_le(dst, off + 16, r_addend as u64);
+                let rela = Elf64Rela {
+                    r_offset: U64::new(LittleEndian, r_offset),
+                    r_info: U64::new(LittleEndian, ((r_sym as u64) << 32) | (r_type as u64)),
+                    r_addend: I64::new(LittleEndian, r_addend),
+                };
+                dst[off..off + ELF64_RELA_SIZE].copy_from_slice(bytes_of(&rela));
             }
             Ok(())
         }
@@ -1366,21 +1186,24 @@ fn scatter_one_chunk(
             };
             for (i, &gsym_idx) in layout.dyn_plan.plt_gsyms.iter().enumerate() {
                 let off = i * ELF64_RELA_SIZE;
-                let slot_vma = layout.got_plt_vma + 24 + (i as u64) * 8;
                 let dynsym_idx = layout.dyn_plan.gsym_to_dynsym[&gsym_idx];
-                let r_info = ((dynsym_idx as u64) << 32) | (jump_slot_ty as u64);
-                write_u64_le(dst, off, slot_vma);
-                write_u64_le(dst, off + 8, r_info);
-                write_u64_le(dst, off + 16, 0);
+                let rela = Elf64Rela {
+                    r_offset: U64::new(LittleEndian, layout.got_plt_vma + 24 + (i as u64) * 8),
+                    r_info: U64::new(LittleEndian, ((dynsym_idx as u64) << 32) | (jump_slot_ty as u64)),
+                    r_addend: I64::new(LittleEndian, 0),
+                };
+                dst[off..off + ELF64_RELA_SIZE].copy_from_slice(bytes_of(&rela));
             }
-            // The `.igot.plt` `IRELATIVE` relocations, behind every `JUMP_SLOT`.
             let n_plt = layout.dyn_plan.plt_gsyms.len();
             let irel_ty = irelative_type(layout.arch) as u64;
             for i in 0..layout.dyn_plan.rela_plt_irelative as usize {
                 let off = (n_plt + i) * ELF64_RELA_SIZE;
-                write_u64_le(dst, off, layout.igot_vma + (i as u64) * 8);
-                write_u64_le(dst, off + 8, irel_ty);
-                write_u64_le(dst, off + 16, layout.ifunc_resolver_vma[i]);
+                let rela = Elf64Rela {
+                    r_offset: U64::new(LittleEndian, layout.igot_vma + (i as u64) * 8),
+                    r_info: U64::new(LittleEndian, irel_ty),
+                    r_addend: I64::new(LittleEndian, layout.ifunc_resolver_vma[i] as i64),
+                };
+                dst[off..off + ELF64_RELA_SIZE].copy_from_slice(bytes_of(&rela));
             }
             Ok(())
         }
@@ -1388,9 +1211,12 @@ fn scatter_one_chunk(
             let irel_ty = irelative_type(layout.arch) as u64;
             for (i, &resolver_vma) in layout.ifunc_resolver_vma.iter().enumerate() {
                 let off = i * ELF64_RELA_SIZE;
-                write_u64_le(dst, off, layout.igot_vma + (i as u64) * 8);
-                write_u64_le(dst, off + 8, irel_ty);
-                write_u64_le(dst, off + 16, resolver_vma);
+                let rela = Elf64Rela {
+                    r_offset: U64::new(LittleEndian, layout.igot_vma + (i as u64) * 8),
+                    r_info: U64::new(LittleEndian, irel_ty),
+                    r_addend: I64::new(LittleEndian, resolver_vma as i64),
+                };
+                dst[off..off + ELF64_RELA_SIZE].copy_from_slice(bytes_of(&rela));
             }
             Ok(())
         }
@@ -1467,8 +1293,11 @@ fn scatter_one_chunk(
                     DynTagKind::VerNeedVma => (DT_VERNEED, layout.verneed_vma),
                 };
                 let off = i * ELF64_DYN_SIZE;
-                write_u64_le(dst, off, d_tag);
-                write_u64_le(dst, off + 8, d_val);
+                let dyn_ent = Elf64Dyn {
+                    d_tag: U64::new(LittleEndian, d_tag),
+                    d_val: U64::new(LittleEndian, d_val),
+                };
+                dst[off..off + ELF64_DYN_SIZE].copy_from_slice(bytes_of(&dyn_ent));
             }
             Ok(())
         }
@@ -1888,14 +1717,17 @@ fn write_phdr(
     p_memsz: u64,
     p_align: u64,
 ) {
-    write_u32_le(buf, off, p_type);
-    write_u32_le(buf, off + 4, p_flags);
-    write_u64_le(buf, off + 8, p_offset);
-    write_u64_le(buf, off + 16, p_vaddr);
-    write_u64_le(buf, off + 24, p_paddr);
-    write_u64_le(buf, off + 32, p_filesz);
-    write_u64_le(buf, off + 40, p_memsz);
-    write_u64_le(buf, off + 48, p_align);
+    let phdr = Elf64Phdr {
+        p_type: U32::new(LittleEndian, p_type),
+        p_flags: U32::new(LittleEndian, p_flags),
+        p_offset: U64::new(LittleEndian, p_offset),
+        p_vaddr: U64::new(LittleEndian, p_vaddr),
+        p_paddr: U64::new(LittleEndian, p_paddr),
+        p_filesz: U64::new(LittleEndian, p_filesz),
+        p_memsz: U64::new(LittleEndian, p_memsz),
+        p_align: U64::new(LittleEndian, p_align),
+    };
+    buf[off..off + ELF64_PHDR_SIZE].copy_from_slice(bytes_of(&phdr));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1913,14 +1745,17 @@ fn write_shdr(
     sh_addralign: u64,
     sh_entsize: u64,
 ) {
-    write_u32_le(buf, off, sh_name);
-    write_u32_le(buf, off + 4, sh_type);
-    write_u64_le(buf, off + 8, sh_flags);
-    write_u64_le(buf, off + 16, sh_addr);
-    write_u64_le(buf, off + 24, sh_offset);
-    write_u64_le(buf, off + 32, sh_size);
-    write_u32_le(buf, off + 40, sh_link);
-    write_u32_le(buf, off + 44, sh_info);
-    write_u64_le(buf, off + 48, sh_addralign);
-    write_u64_le(buf, off + 56, sh_entsize);
+    let shdr = Elf64Shdr {
+        sh_name: U32::new(LittleEndian, sh_name),
+        sh_type: U32::new(LittleEndian, sh_type),
+        sh_flags: U64::new(LittleEndian, sh_flags),
+        sh_addr: U64::new(LittleEndian, sh_addr),
+        sh_offset: U64::new(LittleEndian, sh_offset),
+        sh_size: U64::new(LittleEndian, sh_size),
+        sh_link: U32::new(LittleEndian, sh_link),
+        sh_info: U32::new(LittleEndian, sh_info),
+        sh_addralign: U64::new(LittleEndian, sh_addralign),
+        sh_entsize: U64::new(LittleEndian, sh_entsize),
+    };
+    buf[off..off + ELF64_SHDR_SIZE].copy_from_slice(bytes_of(&shdr));
 }

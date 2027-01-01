@@ -1,16 +1,19 @@
 //! Data-parallel columnar ingestion of ELF64 relocatable `.o` objects and GNU `.a` archives.
 //!
-//! Parses inputs across worker threads (`std::thread::scope`) into flat Structure-of-Arrays (SoA)
+//! Parses inputs across Rayon worker threads into flat Structure-of-Arrays (SoA)
 //! tables (`InputObjTable`, `InputSectionTable`, `InputSymbolTable`, `InputRelocTable`), with full
 //! support for GNU `.a` archives (`!<arch>\n`, `/` 32-bit BE & `/SYM64/` 64-bit BE symbol indices,
 //! multiple `//` extended filename tables as emitted by `gpucc --emit-archive`, and fallback
 //! parallel ELF `.symtab` indexing for symbol-table-less archives).
 
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::thread;
+
+use object::read::StringTable;
+use object::read::elf::{FileHeader as _, SectionHeader as _, SectionTable, Sym as _};
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dynlink::{
     looks_like_gnu_linker_script, parse_elf64_shared_object, parse_gnu_linker_script,
@@ -281,7 +284,7 @@ pub struct ColumnarStore {
     /// `None` for `--whole-archive` archives).
     pub archive_stages: Vec<Option<u32>>,
     pub archive_members: Vec<ArchiveMemberSlot>,
-    pub archive_lookup: HashMap<(u32, u32), usize>,
+    pub archive_lookup: FxHashMap<(u32, u32), usize>,
     pub lazy_archive_syms: Vec<LazyArchiveCandidate>,
     pub shared_libs: Vec<SharedLibRecord>,
     /// Positional resolution stage indexed by `dso_id`.
@@ -289,10 +292,10 @@ pub struct ColumnarStore {
     pub shared_syms: Vec<SharedSymCandidate>,
     /// Names of all symbols exported or referenced (`SHN_UNDEF`) by ingested `.so` libraries,
     /// used in dynamic executables (without `--export-dynamic`) to export interposing/callback symbols.
-    pub dso_sym_names: HashSet<String>,
+    pub dso_sym_names: FxHashSet<String>,
     pub extern_syms: Vec<String>,
     /// Explicit versions of defined non-local input symbols, keyed by symbol ID.
-    pub sym_versions: HashMap<u32, ObjSymVersion>,
+    pub sym_versions: FxHashMap<u32, ObjSymVersion>,
 }
 
 // ============================================================
@@ -357,41 +360,15 @@ pub fn map_inputs_parallel(paths: &[impl AsRef<Path>]) -> Result<Vec<MappedInput
     if path_strs.is_empty() {
         return Err(LinkError::NoInputs);
     }
-
-    let n = path_strs.len();
-    let n_threads = worker_count(n);
-    if n_threads <= 1 {
-        let mut out = Vec::with_capacity(n);
-        for p in path_strs {
+    path_strs
+        .into_par_iter()
+        .map(|p| {
             let mapped = MappedBytes::open_file(&p)?;
-            out.push(MappedInput {
+            Ok(MappedInput {
                 name: p,
                 bytes: Arc::new(mapped),
-            });
-        }
-        return Ok(out);
-    }
-
-    let mut results: Vec<Option<Result<MappedInput, LinkError>>> = (0..n).map(|_| None).collect();
-    let chunk_size = n.div_ceil(n_threads);
-    thread::scope(|s| {
-        for (chunk_idx, slot_chunk) in results.chunks_mut(chunk_size).enumerate() {
-            let start = chunk_idx * chunk_size;
-            let paths_slice = &path_strs[start..start + slot_chunk.len()];
-            s.spawn(move || {
-                for (slot, path_str) in slot_chunk.iter_mut().zip(paths_slice.iter()) {
-                    *slot = Some(MappedBytes::open_file(path_str).map(|mapped| MappedInput {
-                        name: path_str.clone(),
-                        bytes: Arc::new(mapped),
-                    }));
-                }
-            });
-        }
-    });
-
-    results
-        .into_iter()
-        .map(|opt| opt.expect("worker thread populated slot"))
+            })
+        })
         .collect()
 }
 
@@ -465,7 +442,7 @@ fn expand_inputs_with_scripts(
             )?;
             search_dirs.extend(parsed.extra_search_dirs);
             extern_syms.extend(parsed.extern_syms);
-            let mut local_group_map: HashMap<u32, u32> = HashMap::new();
+            let mut local_group_map: FxHashMap<u32, u32> = FxHashMap::default();
             for item in parsed.items {
                 let child_group = cur_group.or_else(|| {
                     item.script_group.map(|sg| {
@@ -536,7 +513,7 @@ pub fn ingest_input_specs(
     let mut archive_names: Vec<String> = Vec::new();
     let mut archive_stages: Vec<Option<u32>> = Vec::new();
     let mut archive_members: Vec<ArchiveMemberSlot> = Vec::new();
-    let mut archive_lookup: HashMap<(u32, u32), usize> = HashMap::new();
+    let mut archive_lookup: FxHashMap<(u32, u32), usize> = FxHashMap::default();
     let mut lazy_archive_syms: Vec<LazyArchiveCandidate> = Vec::new();
     let mut dso_jobs: Vec<(u32, u32, String, bool, Arc<MappedBytes>)> = Vec::new();
     let mut dso_stages: Vec<u32> = Vec::new();
@@ -587,7 +564,7 @@ pub fn ingest_input_specs(
                     ));
                 }
             } else {
-                let mut offset_to_member: HashMap<u64, (u32, u32)> = HashMap::new();
+                let mut offset_to_member: FxHashMap<u64, (u32, u32)> = FxHashMap::default();
                 let first_slot_idx = archive_members.len();
 
                 for (m_idx, mem) in parsed_ar.members.into_iter().enumerate() {
@@ -689,9 +666,9 @@ pub fn ingest_input_specs(
         shared_libs: Vec::new(),
         dso_stages,
         shared_syms: Vec::new(),
-        dso_sym_names: HashSet::new(),
+        dso_sym_names: FxHashSet::default(),
         extern_syms,
-        sym_versions: HashMap::new(),
+        sym_versions: FxHashMap::default(),
     };
 
     // 2. Parse all direct `.o` objects (and `--whole-archive` members) in parallel across worker threads.
@@ -765,43 +742,11 @@ fn parse_dsos_parallel(
     if jobs.is_empty() {
         return Ok(Vec::new());
     }
-    let n_threads = worker_count(jobs.len());
-    if n_threads <= 1 {
-        return jobs
-            .iter()
-            .map(|(dso_id, cli_order, name, as_needed, bytes)| {
-                parse_elf64_shared_object(*dso_id, *cli_order, name, *as_needed, bytes.as_slice())
-            })
-            .collect();
-    }
-
-    let chunk_size = jobs.len().div_ceil(n_threads);
-    let mut results: Vec<Option<Result<crate::dynlink::ParsedSharedObject, LinkError>>> =
-        (0..jobs.len()).map(|_| None).collect();
-
-    thread::scope(|s| {
-        for (chunk_idx, res_chunk) in results.chunks_mut(chunk_size).enumerate() {
-            let start = chunk_idx * chunk_size;
-            let job_chunk = &jobs[start..start + res_chunk.len()];
-            s.spawn(move || {
-                for (slot, (dso_id, cli_order, name, as_needed, bytes)) in
-                    res_chunk.iter_mut().zip(job_chunk.iter())
-                {
-                    *slot = Some(parse_elf64_shared_object(
-                        *dso_id,
-                        *cli_order,
-                        name,
-                        *as_needed,
-                        bytes.as_slice(),
-                    ));
-                }
-            });
-        }
-    });
-
-    let mut out: Vec<crate::dynlink::ParsedSharedObject> = results
-        .into_iter()
-        .map(|opt| opt.expect("worker populated DSO"))
+    let mut out: Vec<crate::dynlink::ParsedSharedObject> = jobs
+        .par_iter()
+        .map(|(dso_id, cli_order, name, as_needed, bytes)| {
+            parse_elf64_shared_object(*dso_id, *cli_order, name, *as_needed, bytes.as_slice())
+        })
         .collect::<Result<Vec<_>, _>>()?;
     out.sort_unstable_by_key(|d| d.dso_id);
     Ok(out)
@@ -1099,8 +1044,13 @@ fn parse_gnu_symtab_32(
     body: &[u8],
     out: &mut Vec<(String, u64)>,
 ) -> Result<(), LinkError> {
-    if body.len() < 4 {
+    if body.is_empty() {
         return Ok(());
+    }
+    if body.len() < 4 {
+        return Err(LinkError::Parse(format!(
+            "{archive_name}: truncated GNU ar `/` symbol table header"
+        )));
     }
     let count = read_u32_be(body, 0)? as usize;
     let offsets_end = 4usize
@@ -1117,6 +1067,11 @@ fn parse_gnu_symtab_32(
     for i in 0..count {
         let member_off = read_u32_be(body, 4 + i * 4)? as u64;
         let sym_name = read_cstr(body, str_pos)?.to_string();
+        if body.get(str_pos + sym_name.len()) != Some(&0) {
+            return Err(LinkError::Parse(format!(
+                "{archive_name}: unterminated symbol name in GNU ar `/` symbol table"
+            )));
+        }
         str_pos += sym_name.len() + 1;
         out.push((sym_name, member_off));
     }
@@ -1128,8 +1083,13 @@ fn parse_gnu_symtab_64(
     body: &[u8],
     out: &mut Vec<(String, u64)>,
 ) -> Result<(), LinkError> {
-    if body.len() < 8 {
+    if body.is_empty() {
         return Ok(());
+    }
+    if body.len() < 8 {
+        return Err(LinkError::Parse(format!(
+            "{archive_name}: truncated GNU ar `/SYM64/` symbol table header"
+        )));
     }
     let count = read_u64_be(body, 0)? as usize;
     let offsets_end = 8usize
@@ -1146,6 +1106,11 @@ fn parse_gnu_symtab_64(
     for i in 0..count {
         let member_off = read_u64_be(body, 8 + i * 8)?;
         let sym_name = read_cstr(body, str_pos)?.to_string();
+        if body.get(str_pos + sym_name.len()) != Some(&0) {
+            return Err(LinkError::Parse(format!(
+                "{archive_name}: unterminated symbol name in GNU ar `/SYM64/` symbol table"
+            )));
+        }
         str_pos += sym_name.len() + 1;
         out.push((sym_name, member_off));
     }
@@ -1159,39 +1124,15 @@ fn scan_archive_syms_parallel(
     if slots.is_empty() {
         return Ok(Vec::new());
     }
-    let n_threads = worker_count(slots.len());
-    if n_threads <= 1 {
-        let mut out = Vec::new();
-        for slot in slots {
-            scan_one_member_defined_syms(slot, cli_order, &mut out)?;
-        }
-        return Ok(out);
-    }
-
-    let chunk_size = slots.len().div_ceil(n_threads);
-    let mut per_chunk: Vec<Option<Result<Vec<LazyArchiveCandidate>, LinkError>>> =
-        (0..slots.chunks(chunk_size).len()).map(|_| None).collect();
-
-    thread::scope(|s| {
-        for (slot_chunk, out_slot) in slots.chunks(chunk_size).zip(per_chunk.iter_mut()) {
-            s.spawn(move || {
-                let mut local = Vec::new();
-                for member in slot_chunk {
-                    if let Err(e) = scan_one_member_defined_syms(member, cli_order, &mut local) {
-                        *out_slot = Some(Err(e));
-                        return;
-                    }
-                }
-                *out_slot = Some(Ok(local));
-            });
-        }
-    });
-
-    let mut merged = Vec::new();
-    for res in per_chunk {
-        merged.extend(res.expect("worker finished")?);
-    }
-    Ok(merged)
+    let per_member: Vec<Vec<LazyArchiveCandidate>> = slots
+        .par_iter()
+        .map(|member| {
+            let mut local = Vec::new();
+            scan_one_member_defined_syms(member, cli_order, &mut local)?;
+            Ok(local)
+        })
+        .collect::<Result<Vec<_>, LinkError>>()?;
+    Ok(per_member.into_iter().flatten().collect())
 }
 
 fn scan_one_member_defined_syms(
@@ -1200,62 +1141,65 @@ fn scan_one_member_defined_syms(
     out: &mut Vec<LazyArchiveCandidate>,
 ) -> Result<(), LinkError> {
     let buf = slot.bytes();
-    if buf.len() < ELF64_EHDR_SIZE || !buf.starts_with(&ELFMAG) {
+    let ehdr = Elf64Ehdr::parse(buf)
+        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+    if !ehdr.is_little_endian() {
+        return Err(LinkError::Parse(format!(
+            "{}: expected 64-bit little-endian ELF64",
+            slot.display_name
+        )));
+    }
+    let raw_shdrs = ehdr
+        .section_headers(LittleEndian, buf)
+        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+    if raw_shdrs.is_empty() {
+        return Err(LinkError::Parse(format!(
+            "{}: missing section header table",
+            slot.display_name
+        )));
+    }
+    let sections = SectionTable::<Elf64Ehdr>::new(raw_shdrs, StringTable::default());
+    let symtab = sections
+        .symbols(LittleEndian, buf, SHT_SYMTAB)
+        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+    if symtab.is_empty() {
         return Ok(());
     }
-    let e_shoff = read_u64_le(buf, 40)? as usize;
-    let e_shentsize = read_u16_le(buf, 58)? as usize;
-    let mut e_shnum = read_u16_le(buf, 60)? as usize;
-    if e_shoff == 0 || e_shentsize < ELF64_SHDR_SIZE {
-        return Ok(());
+    if symtab.string_section().0 != 0 {
+        let str_sh = sections
+            .section(symtab.string_section())
+            .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?;
+        let _ = str_sh
+            .data(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{}: .strtab: {e}", slot.display_name)))?;
     }
-    if e_shnum == 0 && e_shoff + ELF64_SHDR_SIZE <= buf.len() {
-        e_shnum = read_u64_le(buf, e_shoff + 32)? as usize;
-    }
-
-    for i in 0..e_shnum {
-        let sh_off = e_shoff + i * e_shentsize;
-        if sh_off + ELF64_SHDR_SIZE > buf.len() {
-            break;
-        }
-        let sh_type = read_u32_le(buf, sh_off + 4)?;
-        if sh_type != SHT_SYMTAB {
-            continue;
-        }
-        let sym_off = read_u64_le(buf, sh_off + 24)? as usize;
-        let sym_size = read_u64_le(buf, sh_off + 32)? as usize;
-        let sh_link = read_u32_le(buf, sh_off + 40)? as usize;
-        let sh_info = read_u32_le(buf, sh_off + 44)? as usize;
-        if sh_link >= e_shnum {
-            continue;
-        }
-        let str_sh = e_shoff + sh_link * e_shentsize;
-        let str_off = read_u64_le(buf, str_sh + 24)? as usize;
-        let str_size = read_u64_le(buf, str_sh + 32)? as usize;
-        let Some(strtab) = buf.get(str_off..str_off.saturating_add(str_size)) else {
-            continue;
-        };
-        let n_syms = sym_size / ELF64_SYM_SIZE;
-        for s_idx in sh_info..n_syms {
-            let so = sym_off + s_idx * ELF64_SYM_SIZE;
-            if so + ELF64_SYM_SIZE > buf.len() {
-                break;
-            }
-            let st_name = read_u32_le(buf, so)? as usize;
-            let st_info = buf[so + 4];
-            let st_bind = st_info >> 4;
-            let st_shndx = read_u16_le(buf, so + 6)?;
-            if (st_bind == STB_GLOBAL || st_bind == STB_WEAK) && st_shndx != SHN_UNDEF {
-                for name in lazy_candidate_names(read_cstr(strtab, st_name)?) {
-                    out.push(LazyArchiveCandidate {
-                        name_hash_128: hash128_bytes(name.as_bytes()),
-                        name,
-                        archive_id: slot.archive_id,
-                        member_id: slot.member_id,
-                        obj_id: slot.obj_id,
-                        cli_order,
-                    });
-                }
+    let sh_info = sections
+        .section(symtab.section())
+        .map(|s| s.sh_info(LittleEndian) as usize)
+        .unwrap_or(0);
+    let strings = symtab.strings();
+    for sym in symtab.symbols().iter().skip(sh_info) {
+        let st_bind = sym.st_bind();
+        if (st_bind == STB_GLOBAL || st_bind == STB_WEAK) && sym.st_shndx(LittleEndian) != SHN_UNDEF
+        {
+            let raw_name = if sym.st_name(LittleEndian) == 0 {
+                ""
+            } else {
+                std::str::from_utf8(
+                    sym.name(LittleEndian, strings)
+                        .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?,
+                )
+                .map_err(|e| LinkError::Parse(format!("{}: {e}", slot.display_name)))?
+            };
+            for name in lazy_candidate_names(raw_name) {
+                out.push(LazyArchiveCandidate {
+                    name_hash_128: hash128_bytes(name.as_bytes()),
+                    name,
+                    archive_id: slot.archive_id,
+                    member_id: slot.member_id,
+                    obj_id: slot.obj_id,
+                    cli_order,
+                });
             }
         }
     }
@@ -1276,50 +1220,9 @@ fn lazy_candidate_names(raw_name: &str) -> Vec<String> {
 // Parallel ELF64 Relocatable `.o` Parser
 // ============================================================
 fn parse_objects_parallel(jobs: &[(u32, String, &[u8])]) -> Result<Vec<ParsedObject>, LinkError> {
-    if jobs.is_empty() {
-        return Ok(Vec::new());
-    }
-    let n_threads = worker_count(jobs.len());
-    if n_threads <= 1 {
-        return jobs
-            .iter()
-            .map(|(obj_id, name, bytes)| parse_elf64_relocatable(*obj_id, name, bytes))
-            .collect();
-    }
-
-    let chunk_size = jobs.len().div_ceil(n_threads);
-    let mut results: Vec<Option<Result<ParsedObject, LinkError>>> =
-        (0..jobs.len()).map(|_| None).collect();
-
-    thread::scope(|s| {
-        for (chunk_idx, res_chunk) in results.chunks_mut(chunk_size).enumerate() {
-            let start = chunk_idx * chunk_size;
-            let job_chunk = &jobs[start..start + res_chunk.len()];
-            s.spawn(move || {
-                for (slot, (obj_id, name, bytes)) in res_chunk.iter_mut().zip(job_chunk.iter()) {
-                    *slot = Some(parse_elf64_relocatable(*obj_id, name, bytes));
-                }
-            });
-        }
-    });
-
-    results
-        .into_iter()
-        .map(|opt| opt.expect("worker populated parsed object"))
+    jobs.par_iter()
+        .map(|(obj_id, name, bytes)| parse_elf64_relocatable(*obj_id, name, bytes))
         .collect()
-}
-
-#[derive(Clone, Copy)]
-struct RawShdr {
-    sh_name: u32,
-    sh_type: u32,
-    sh_flags: u64,
-    sh_offset: usize,
-    sh_size: usize,
-    sh_link: u32,
-    sh_info: u32,
-    sh_addralign: u64,
-    sh_entsize: u64,
 }
 
 fn parse_elf64_relocatable(
@@ -1327,112 +1230,78 @@ fn parse_elf64_relocatable(
     obj_name: &str,
     buf: &[u8],
 ) -> Result<ParsedObject, LinkError> {
-    if buf.len() < ELF64_EHDR_SIZE {
-        return Err(LinkError::Parse(format!(
-            "{obj_name}: file smaller than ELF64 header ({} bytes)",
-            buf.len()
-        )));
-    }
-    if buf[0..4] != ELFMAG {
-        return Err(LinkError::Parse(format!("{obj_name}: invalid ELF magic")));
-    }
-    if buf[4] != ELFCLASS64 || buf[5] != ELFDATA2LSB {
+    let ehdr = Elf64Ehdr::parse(buf).map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+    if !ehdr.is_little_endian() {
         return Err(LinkError::Parse(format!(
             "{obj_name}: expected 64-bit little-endian ELF64"
         )));
     }
-    let e_type = read_u16_le(buf, 16)?;
+    let e_type = ehdr.e_type(LittleEndian);
     if e_type != ET_REL {
         return Err(LinkError::Parse(format!(
             "{obj_name}: expected ET_REL (1), found e_type={e_type}"
         )));
     }
-    let e_machine = read_u16_le(buf, 18)?;
+    let e_machine = ehdr.e_machine(LittleEndian);
     let arch = Arch::from_e_machine(e_machine).ok_or_else(|| {
         LinkError::Parse(format!(
             "{obj_name}: unsupported e_machine={e_machine} (expected EM_X86_64 or EM_AARCH64)"
         ))
     })?;
 
-    let e_shoff = read_u64_le(buf, 40)? as usize;
-    let e_shentsize = read_u16_le(buf, 58)? as usize;
-    let mut e_shnum = read_u16_le(buf, 60)? as usize;
-    let mut e_shstrndx = read_u16_le(buf, 62)? as usize;
-
-    if e_shoff == 0 || e_shentsize < ELF64_SHDR_SIZE {
+    let raw_shdrs = ehdr
+        .section_headers(LittleEndian, buf)
+        .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+    if raw_shdrs.is_empty() {
         return Err(LinkError::Parse(format!(
             "{obj_name}: missing section header table"
         )));
     }
-    if e_shnum == 0 {
-        e_shnum = read_u64_le(buf, e_shoff + 32)? as usize;
-    }
-    if e_shstrndx == SHN_XINDEX as usize {
-        e_shstrndx = read_u32_le(buf, e_shoff + 40)? as usize;
-    }
-
-    let sh_table_end = e_shoff
-        .checked_add(e_shnum.checked_mul(e_shentsize).ok_or_else(|| {
-            LinkError::Parse(format!("{obj_name}: section header count overflow"))
-        })?)
-        .ok_or_else(|| LinkError::Parse(format!("{obj_name}: section header offset overflow")))?;
-    if sh_table_end > buf.len() {
-        return Err(LinkError::Parse(format!(
-            "{obj_name}: section header table extends past EOF"
-        )));
-    }
-
-    let mut raw_shdrs = Vec::with_capacity(e_shnum);
-    for i in 0..e_shnum {
-        let off = e_shoff + i * e_shentsize;
-        raw_shdrs.push(RawShdr {
-            sh_name: read_u32_le(buf, off)?,
-            sh_type: read_u32_le(buf, off + 4)?,
-            sh_flags: read_u64_le(buf, off + 8)?,
-            sh_offset: read_u64_le(buf, off + 24)? as usize,
-            sh_size: read_u64_le(buf, off + 32)? as usize,
-            sh_link: read_u32_le(buf, off + 40)?,
-            sh_info: read_u32_le(buf, off + 44)?,
-            sh_addralign: normalize_pow2_align(read_u64_le(buf, off + 48)?),
-            sh_entsize: read_u64_le(buf, off + 56)?,
-        });
-    }
-
-    let shstrtab: &[u8] = if e_shstrndx < raw_shdrs.len() {
-        let s = raw_shdrs[e_shstrndx];
-        buf.get(s.sh_offset..s.sh_offset.saturating_add(s.sh_size))
-            .ok_or_else(|| LinkError::Parse(format!("{obj_name}: .shstrtab out of bounds")))?
+    let has_shstrtab = ehdr.e_shstrndx(LittleEndian) != 0;
+    let shstrtab = if !has_shstrtab {
+        StringTable::default()
     } else {
-        &[]
+        let shstr_idx = ehdr
+            .section_strings_index(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+        let shstr_sh = raw_shdrs.get(shstr_idx.0).ok_or_else(|| {
+            LinkError::Parse(format!("{obj_name}: invalid e_shstrndx {}", shstr_idx.0))
+        })?;
+        let _ = shstr_sh
+            .data(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: .shstrtab: {e}")))?;
+        ehdr.section_strings(LittleEndian, buf, raw_shdrs)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?
     };
+    let sections_tab = SectionTable::<Elf64Ehdr>::new(raw_shdrs, shstrtab);
 
-    // Map original ELF section index -> local section index for content sections
-    let mut shndx_to_local: Vec<Option<u32>> = vec![None; e_shnum];
+    let mut shndx_to_local: Vec<Option<u32>> = vec![None; raw_shdrs.len()];
     let mut sections: Vec<LocalSection> = Vec::new();
-    let mut symtab_shndx: Option<usize> = None;
-    let mut symtab_xindex_shndx: Option<usize> = None;
 
     for (i, sh) in raw_shdrs.iter().enumerate() {
-        match sh.sh_type {
-            SHT_NULL => {}
-            SHT_SYMTAB => symtab_shndx = Some(i),
-            SHT_SYMTAB_SHNDX => symtab_xindex_shndx = Some(i),
-            SHT_STRTAB | SHT_RELA | SHT_REL | SHT_GROUP => {}
+        let sh_type = sh.sh_type(LittleEndian);
+        match sh_type {
+            SHT_NULL | SHT_SYMTAB | SHT_SYMTAB_SHNDX | SHT_STRTAB | SHT_RELA | SHT_REL
+            | SHT_GROUP => {}
             _ => {
-                let sec_name = if shstrtab.is_empty() {
+                let sec_name = if !has_shstrtab && sh.sh_name(LittleEndian) == 0 {
                     String::new()
                 } else {
-                    read_cstr(shstrtab, sh.sh_name as usize)?.to_string()
+                    std::str::from_utf8(
+                        sections_tab
+                            .section_name(LittleEndian, sh)
+                            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?,
+                    )
+                    .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?
+                    .to_string()
                 };
-                // Skip non-alloc debug/note/comment metadata other than allocatable sections
-                let data = if sh.sh_type == SHT_NOBITS || sh.sh_size == 0 {
+                let sh_size = sh.sh_size(LittleEndian);
+                let data = if sh_type == SHT_NOBITS || sh_size == 0 {
                     Vec::new()
                 } else {
-                    buf.get(sh.sh_offset..sh.sh_offset.saturating_add(sh.sh_size))
-                        .ok_or_else(|| {
-                            LinkError::Parse(format!(
-                                "{obj_name}: section '{sec_name}' data out of bounds"
-                            ))
+                    sh.data(LittleEndian, buf)
+                        .map_err(|e| {
+                            LinkError::Parse(format!("{obj_name}: section '{sec_name}': {e}"))
                         })?
                         .to_vec()
                 };
@@ -1441,11 +1310,11 @@ fn parse_elf64_relocatable(
                 sections.push(LocalSection {
                     orig_shndx: i as u32,
                     name: sec_name,
-                    sh_type: sh.sh_type,
-                    sh_flags: sh.sh_flags,
-                    sh_size: sh.sh_size as u64,
-                    sh_addralign: sh.sh_addralign,
-                    sh_entsize: sh.sh_entsize,
+                    sh_type,
+                    sh_flags: sh.sh_flags(LittleEndian),
+                    sh_size,
+                    sh_addralign: normalize_pow2_align(sh.sh_addralign(LittleEndian)),
+                    sh_entsize: sh.sh_entsize(LittleEndian),
                     data,
                     relocs: Vec::new(),
                 });
@@ -1453,146 +1322,144 @@ fn parse_elf64_relocatable(
         }
     }
 
-    // Parse `.symtab` + `.strtab`
-    let mut symbols: Vec<LocalSymbol> = Vec::new();
-    if let Some(sym_sec_i) = symtab_shndx {
-        let sym_sh = raw_shdrs[sym_sec_i];
-        let str_sec_i = sym_sh.sh_link as usize;
-        if str_sec_i >= raw_shdrs.len() {
-            return Err(LinkError::Parse(format!(
-                "{obj_name}: .symtab sh_link out of range"
-            )));
-        }
-        let str_sh = raw_shdrs[str_sec_i];
-        let strtab = buf
-            .get(str_sh.sh_offset..str_sh.sh_offset.saturating_add(str_sh.sh_size))
-            .ok_or_else(|| LinkError::Parse(format!("{obj_name}: .strtab out of bounds")))?;
-        let sym_bytes = buf
-            .get(sym_sh.sh_offset..sym_sh.sh_offset.saturating_add(sym_sh.sh_size))
-            .ok_or_else(|| LinkError::Parse(format!("{obj_name}: .symtab out of bounds")))?;
-        let xindex_bytes = if let Some(xi) = symtab_xindex_shndx {
-            let xsh = raw_shdrs[xi];
-            buf.get(xsh.sh_offset..xsh.sh_offset.saturating_add(xsh.sh_size))
+    let symtab = sections_tab
+        .symbols(LittleEndian, buf, SHT_SYMTAB)
+        .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+    if symtab.string_section().0 != 0 {
+        let str_sh = sections_tab
+            .section(symtab.string_section())
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?;
+        let _ = str_sh
+            .data(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: .strtab: {e}")))?;
+    }
+    let mut symbols: Vec<LocalSymbol> = Vec::with_capacity(symtab.len());
+    let sym_strings = symtab.strings();
+    for (sym_idx, sym) in symtab.enumerate() {
+        let st_bind = sym.st_bind();
+        let st_type = sym.st_type();
+        let st_other = sym.st_other();
+        let st_shndx = sym.st_shndx(LittleEndian);
+        let st_value = sym.st_value(LittleEndian);
+        let st_size = sym.st_size(LittleEndian);
+
+        let resolved_shndx = if st_shndx == SHN_XINDEX {
+            let x = symtab.shndx(LittleEndian, sym_idx).ok_or_else(|| {
+                LinkError::Parse(format!(
+                    "{obj_name}: symbol {} uses SHN_XINDEX without SHT_SYMTAB_SHNDX entry",
+                    sym_idx.0
+                ))
+            })? as usize;
+            if x >= raw_shdrs.len() {
+                return Err(LinkError::Parse(format!(
+                    "{obj_name}: symbol {} extended section index {x} out of bounds ({})",
+                    sym_idx.0,
+                    raw_shdrs.len()
+                )));
+            }
+            Some(x)
+        } else if st_shndx != SHN_UNDEF && st_shndx < SHN_LORESERVE {
+            let idx = st_shndx as usize;
+            if idx >= raw_shdrs.len() {
+                return Err(LinkError::Parse(format!(
+                    "{obj_name}: symbol {} section index {idx} out of bounds ({})",
+                    sym_idx.0,
+                    raw_shdrs.len()
+                )));
+            }
+            Some(idx)
         } else {
             None
         };
+        let local_sec_idx = resolved_shndx.and_then(|idx| shndx_to_local.get(idx).copied().flatten());
 
-        let n_syms = sym_bytes.len() / ELF64_SYM_SIZE;
-        symbols.reserve(n_syms);
-        for s_idx in 0..n_syms {
-            let off = s_idx * ELF64_SYM_SIZE;
-            let st_name = read_u32_le(sym_bytes, off)? as usize;
-            let st_info = sym_bytes[off + 4];
-            let st_other = sym_bytes[off + 5];
-            let st_shndx = read_u16_le(sym_bytes, off + 6)?;
-            let st_value = read_u64_le(sym_bytes, off + 8)?;
-            let st_size = read_u64_le(sym_bytes, off + 16)?;
-
-            let st_bind = st_info >> 4;
-            let st_type = st_info & 0xf;
-
-            let resolved_shndx: Option<usize> = if st_shndx == SHN_XINDEX {
-                if let Some(xb) = xindex_bytes {
-                    if s_idx * 4 + 4 <= xb.len() {
-                        Some(read_u32_le(xb, s_idx * 4)? as usize)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else if st_shndx != SHN_UNDEF && st_shndx < SHN_LORESERVE {
-                Some(st_shndx as usize)
+        let raw_sym_name = if sym.st_name(LittleEndian) == 0 {
+            ""
+        } else {
+            std::str::from_utf8(
+                sym.name(LittleEndian, sym_strings)
+                    .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?,
+            )
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: {e}")))?
+        };
+        let mut version: Option<ObjSymVersion> = None;
+        let name = if raw_sym_name.is_empty() && st_type == STT_SECTION {
+            if let Some(ls) = local_sec_idx {
+                sections[ls as usize].name.clone()
             } else {
-                None
-            };
-
-            let local_sec_idx = resolved_shndx
-                .and_then(|idx| shndx_to_local.get(idx).copied().flatten());
-
-            let raw_sym_name = if st_name == 0 {
-                ""
+                String::new()
+            }
+        } else if st_bind != STB_LOCAL
+            && let Some((base, ver, is_default)) = split_versioned_name(raw_sym_name)
+        {
+            if st_shndx != SHN_UNDEF {
+                version = Some(ObjSymVersion {
+                    version: ver.to_string(),
+                    is_default,
+                });
+            }
+            if is_default && st_shndx != SHN_UNDEF {
+                base.to_string()
             } else {
-                read_cstr(strtab, st_name)?
-            };
-            // `.symver`: a defined `foo@@VER` is the default definition of `foo` (stored as
-            // `foo`), a defined `foo@VER` a non-default one (stored as `foo@VER`). An
-            // undefined `foo@VER` is an explicitly versioned reference and keeps its name.
-            let mut version: Option<ObjSymVersion> = None;
-            let name = if raw_sym_name.is_empty() && st_type == STT_SECTION {
-                if let Some(ls) = local_sec_idx {
-                    sections[ls as usize].name.clone()
-                } else {
-                    String::new()
-                }
-            } else if st_bind != STB_LOCAL
-                && let Some((base, ver, is_default)) = split_versioned_name(raw_sym_name)
-            {
-                if st_shndx != SHN_UNDEF {
-                    version = Some(ObjSymVersion {
-                        version: ver.to_string(),
-                        is_default,
-                    });
-                }
-                if is_default && st_shndx != SHN_UNDEF {
-                    base.to_string()
-                } else {
-                    format!("{base}@{ver}")
-                }
-            } else {
-                raw_sym_name.to_string()
-            };
+                format!("{base}@{ver}")
+            }
+        } else {
+            raw_sym_name.to_string()
+        };
 
-            let name_hash_128 = if name.is_empty() || st_bind == STB_LOCAL {
-                0
-            } else {
-                hash128_bytes(name.as_bytes())
-            };
+        let name_hash_128 = if name.is_empty() || st_bind == STB_LOCAL {
+            0
+        } else {
+            hash128_bytes(name.as_bytes())
+        };
 
-            symbols.push(LocalSymbol {
-                orig_sym_idx: s_idx as u32,
-                name,
-                name_hash_128,
-                st_bind,
-                st_type,
-                st_other,
-                st_shndx,
-                local_sec_idx,
-                st_value,
-                st_size,
-                version,
-            });
-        }
+        symbols.push(LocalSymbol {
+            orig_sym_idx: sym_idx.0 as u32,
+            name,
+            name_hash_128,
+            st_bind,
+            st_type,
+            st_other,
+            st_shndx,
+            local_sec_idx,
+            st_value,
+            st_size,
+            version,
+        });
     }
 
-    // Parse `SHT_RELA` sections and attach relocations to their target content section
     for (i, sh) in raw_shdrs.iter().enumerate() {
-        if sh.sh_type == SHT_REL {
-            let rname = read_cstr(shstrtab, sh.sh_name as usize).unwrap_or("<rel>");
+        let sh_type = sh.sh_type(LittleEndian);
+        if sh_type == SHT_REL {
+            let rname = sections_tab
+                .section_name(LittleEndian, sh)
+                .ok()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .unwrap_or("<rel>");
             return Err(LinkError::Parse(format!(
                 "{obj_name}: SHT_REL '{rname}' unsupported on ELF64 (expected SHT_RELA)"
             )));
         }
-        if sh.sh_type != SHT_RELA {
+        if sh_type != SHT_RELA {
             continue;
         }
-        let target_shndx = sh.sh_info as usize;
-        let Some(Some(local_sec)) = shndx_to_local.get(target_shndx).copied() else {
+        let relas: &[Elf64Rela] = sh.data_as_array(LittleEndian, buf).map_err(|e| {
+            LinkError::Parse(format!("{obj_name}: SHT_RELA section {i}: {e}"))
+        })?;
+        let target_shndx = sh.sh_info(LittleEndian) as usize;
+        let target_slot = shndx_to_local.get(target_shndx).ok_or_else(|| {
+            LinkError::Parse(format!(
+                "{obj_name}: SHT_RELA section {i} sh_info {target_shndx} out of bounds ({})",
+                raw_shdrs.len()
+            ))
+        })?;
+        let Some(local_sec) = *target_slot else {
             continue;
         };
-        let rela_bytes = buf
-            .get(sh.sh_offset..sh.sh_offset.saturating_add(sh.sh_size))
-            .ok_or_else(|| {
-                LinkError::Parse(format!("{obj_name}: SHT_RELA section {i} out of bounds"))
-            })?;
-        let n_relas = rela_bytes.len() / ELF64_RELA_SIZE;
         let dst_relocs = &mut sections[local_sec as usize].relocs;
-        dst_relocs.reserve(n_relas);
-        for r_idx in 0..n_relas {
-            let off = r_idx * ELF64_RELA_SIZE;
-            let r_offset = read_u64_le(rela_bytes, off)?;
-            let r_info = read_u64_le(rela_bytes, off + 8)?;
-            let r_addend = read_i64_le(rela_bytes, off + 16)?;
+        dst_relocs.reserve(relas.len());
+        for rela in relas {
+            let r_info = rela.r_info.get(LittleEndian);
             let local_sym_idx = (r_info >> 32) as u32;
             let r_type = (r_info & 0xffff_ffff) as u32;
             if (local_sym_idx as usize) >= symbols.len() {
@@ -1602,28 +1469,26 @@ fn parse_elf64_relocatable(
                 )));
             }
             dst_relocs.push(LocalReloc {
-                r_offset,
+                r_offset: rela.r_offset.get(LittleEndian),
                 r_type,
                 local_sym_idx,
-                r_addend,
+                r_addend: rela.r_addend.get(LittleEndian),
             });
         }
     }
 
-    // Parse `SHT_GROUP` (`GRP_COMDAT`) section groups
     let mut comdats: Vec<LocalComdat> = Vec::new();
     for (i, sh) in raw_shdrs.iter().enumerate() {
-        if sh.sh_type != SHT_GROUP || sh.sh_size < 4 {
+        if sh.sh_type(LittleEndian) != SHT_GROUP || sh.sh_size(LittleEndian) < 4 {
             continue;
         }
-        let grp_bytes = buf
-            .get(sh.sh_offset..sh.sh_offset.saturating_add(sh.sh_size))
-            .ok_or_else(|| LinkError::Parse(format!("{obj_name}: SHT_GROUP out of bounds")))?;
-        let flags = read_u32_le(grp_bytes, 0)?;
-        if (flags & GRP_COMDAT) == 0 {
+        let words: &[U32<LittleEndian>] = sh
+            .data_as_array(LittleEndian, buf)
+            .map_err(|e| LinkError::Parse(format!("{obj_name}: SHT_GROUP: {e}")))?;
+        if words.is_empty() || (words[0].get(LittleEndian) & GRP_COMDAT) == 0 {
             continue;
         }
-        let sig_sym_idx = sh.sh_info as usize;
+        let sig_sym_idx = sh.sh_info(LittleEndian) as usize;
         let signature = symbols
             .get(sig_sym_idx)
             .map(|s| s.name.clone())
@@ -1631,14 +1496,10 @@ fn parse_elf64_relocatable(
         if signature.is_empty() {
             continue;
         }
-        let n_words = grp_bytes.len() / 4;
-        let mut member_local_secs = Vec::new();
-        for w in 1..n_words {
-            let member_shndx = read_u32_le(grp_bytes, w * 4)? as usize;
-            if let Some(Some(ls)) = shndx_to_local.get(member_shndx).copied() {
-                member_local_secs.push(ls);
-            }
-        }
+        let member_local_secs: Vec<u32> = words[1..]
+            .iter()
+            .filter_map(|w| shndx_to_local.get(w.get(LittleEndian) as usize).copied().flatten())
+            .collect();
         comdats.push(LocalComdat {
             group_orig_shndx: i as u32,
             signature,
@@ -1660,8 +1521,5 @@ pub fn worker_count(n_items: usize) -> usize {
     if n_items <= 1 {
         return 1;
     }
-    let hw = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4);
-    hw.min(n_items).min(16)
+    rayon::current_num_threads().min(n_items).clamp(1, 16)
 }

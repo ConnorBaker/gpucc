@@ -1,234 +1,116 @@
-//! ELF64 constants, zero-copy binary readers/writers, error types, and 128-bit Merkle hashing.
+//! ELF64 constants & Pod types backed by `object::elf`, safe binary helpers, and error types.
 
 use std::fmt;
 use std::io;
+use std::mem::size_of;
 
-// ============================================================
-// ELF64 Magic & Header Constants
-// ============================================================
-pub const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-pub const ELFCLASS64: u8 = 2;
-pub const ELFDATA2LSB: u8 = 1;
-pub const EV_CURRENT: u8 = 1;
-pub const ELFOSABI_NONE: u8 = 0;
-pub const ELFOSABI_GNU: u8 = 3;
+pub use object::elf::{
+    ELFCLASS64, ELFDATA2LSB, ELFMAG, ELFOSABI_GNU, ELFOSABI_NONE, EM_AARCH64, EM_X86_64, ET_DYN,
+    ET_EXEC, ET_REL, EV_CURRENT, GRP_COMDAT, Ident, NT_GNU_BUILD_ID, PF_R, PF_W, PF_X, PT_DYNAMIC,
+    PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE, PT_PHDR, PT_TLS,
+    R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE,
+    R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_ADR_PREL_PG_HI21_NC,
+    R_AARCH64_CALL26, R_AARCH64_CONDBR19, R_AARCH64_COPY, R_AARCH64_GLOB_DAT,
+    R_AARCH64_IRELATIVE, R_AARCH64_JUMP26, R_AARCH64_JUMP_SLOT, R_AARCH64_LD64_GOT_LO12_NC,
+    R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC,
+    R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST128_ABS_LO12_NC, R_AARCH64_NONE, R_AARCH64_PREL32,
+    R_AARCH64_PREL64, R_AARCH64_RELATIVE, R_AARCH64_TLS_DTPMOD, R_AARCH64_TLS_DTPREL,
+    R_AARCH64_TLSDESC, R_AARCH64_TLSDESC_ADD_LO12, R_AARCH64_TLSDESC_ADR_PAGE21,
+    R_AARCH64_TLSDESC_CALL, R_AARCH64_TLSDESC_LD64_LO12, R_AARCH64_TLSGD_ADD_LO12_NC,
+    R_AARCH64_TLSGD_ADR_PAGE21, R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21,
+    R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC, R_AARCH64_TLSLE_ADD_TPREL_HI12,
+    R_AARCH64_TLSLE_ADD_TPREL_LO12, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC, R_X86_64_32, R_X86_64_32S,
+    R_X86_64_64, R_X86_64_COPY, R_X86_64_DTPMOD64, R_X86_64_DTPOFF32, R_X86_64_DTPOFF64,
+    R_X86_64_GLOB_DAT, R_X86_64_GOT32, R_X86_64_GOT64, R_X86_64_GOTOFF64, R_X86_64_GOTPC32,
+    R_X86_64_GOTPC32_TLSDESC, R_X86_64_GOTPC64, R_X86_64_GOTPCREL, R_X86_64_GOTPCREL64,
+    R_X86_64_GOTPCRELX, R_X86_64_GOTTPOFF, R_X86_64_IRELATIVE, R_X86_64_JUMP_SLOT, R_X86_64_NONE,
+    R_X86_64_PC32, R_X86_64_PC64, R_X86_64_PLT32, R_X86_64_PLTOFF64, R_X86_64_RELATIVE,
+    R_X86_64_REX_GOTPCRELX, R_X86_64_TLSDESC, R_X86_64_TLSDESC_CALL, R_X86_64_TLSGD,
+    R_X86_64_TLSLD, R_X86_64_TPOFF32, R_X86_64_TPOFF64, SHN_ABS, SHN_COMMON, SHN_LORESERVE,
+    SHN_UNDEF, SHN_XINDEX, SHT_DYNAMIC, SHT_DYNSYM, SHT_FINI_ARRAY, SHT_GNU_HASH, SHT_GNU_VERDEF,
+    SHT_GNU_VERNEED, SHT_GNU_VERSYM, SHT_GROUP, SHT_HASH, SHT_INIT_ARRAY, SHT_NOBITS, SHT_NOTE,
+    SHT_NULL, SHT_PREINIT_ARRAY, SHT_PROGBITS, SHT_REL, SHT_RELA, SHT_STRTAB, SHT_SYMTAB,
+    SHT_SYMTAB_SHNDX, SHT_X86_64_UNWIND, STB_GLOBAL, STB_GNU_UNIQUE, STB_LOCAL, STB_WEAK,
+    STT_COMMON, STT_FILE, STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE, STT_OBJECT, STT_SECTION, STT_TLS,
+    STV_DEFAULT, STV_HIDDEN, STV_INTERNAL, STV_PROTECTED,
+};
+pub use object::pod::{bytes_of, bytes_of_slice, from_bytes, slice_from_all_bytes, slice_from_bytes};
+pub use object::{I64, LittleEndian, U16, U32, U64};
 
-pub const ET_REL: u16 = 1;
-pub const ET_EXEC: u16 = 2;
-pub const ET_DYN: u16 = 3;
+pub type Elf64Ehdr = object::elf::FileHeader64<LittleEndian>;
+pub type Elf64Phdr = object::elf::ProgramHeader64<LittleEndian>;
+pub type Elf64Shdr = object::elf::SectionHeader64<LittleEndian>;
+pub type Elf64Sym = object::elf::Sym64<LittleEndian>;
+pub type Elf64Rela = object::elf::Rela64<LittleEndian>;
+pub type Elf64Dyn = object::elf::Dyn64<LittleEndian>;
+pub type Elf64Nhdr = object::elf::NoteHeader64<LittleEndian>;
+pub type Elf64Verdef = object::elf::Verdef<LittleEndian>;
+pub type Elf64Verdaux = object::elf::Verdaux<LittleEndian>;
+pub type Elf64Verneed = object::elf::Verneed<LittleEndian>;
+pub type Elf64Vernaux = object::elf::Vernaux<LittleEndian>;
 
-pub const EM_X86_64: u16 = 62;
-pub const EM_AARCH64: u16 = 183;
+pub const ELF64_EHDR_SIZE: usize = size_of::<Elf64Ehdr>();
+pub const ELF64_PHDR_SIZE: usize = size_of::<Elf64Phdr>();
+pub const ELF64_SHDR_SIZE: usize = size_of::<Elf64Shdr>();
+pub const ELF64_SYM_SIZE: usize = size_of::<Elf64Sym>();
+pub const ELF64_RELA_SIZE: usize = size_of::<Elf64Rela>();
+pub const ELF64_DYN_SIZE: usize = size_of::<Elf64Dyn>();
 
-pub const ELF64_EHDR_SIZE: usize = 64;
-pub const ELF64_PHDR_SIZE: usize = 56;
-pub const ELF64_SHDR_SIZE: usize = 64;
-pub const ELF64_SYM_SIZE: usize = 24;
-pub const ELF64_RELA_SIZE: usize = 24;
-pub const ELF64_DYN_SIZE: usize = 16;
-
-// Section Header Types (sh_type)
-pub const SHT_NULL: u32 = 0;
-pub const SHT_PROGBITS: u32 = 1;
-pub const SHT_SYMTAB: u32 = 2;
-pub const SHT_STRTAB: u32 = 3;
-pub const SHT_RELA: u32 = 4;
-pub const SHT_HASH: u32 = 5;
-pub const SHT_DYNAMIC: u32 = 6;
-pub const SHT_NOTE: u32 = 7;
-pub const SHT_NOBITS: u32 = 8;
-pub const SHT_REL: u32 = 9;
-pub const SHT_DYNSYM: u32 = 11;
-pub const SHT_INIT_ARRAY: u32 = 14;
-pub const SHT_FINI_ARRAY: u32 = 15;
-pub const SHT_PREINIT_ARRAY: u32 = 16;
-pub const SHT_GROUP: u32 = 17;
-pub const SHT_SYMTAB_SHNDX: u32 = 18;
-pub const SHT_GNU_HASH: u32 = 0x6fff_fff6;
-pub const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
-pub const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
-pub const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
-pub const SHT_X86_64_UNWIND: u32 = 0x7000_0001;
-
-// Section Header Flags (sh_flags)
-pub const SHF_WRITE: u64 = 0x1;
-pub const SHF_ALLOC: u64 = 0x2;
-pub const SHF_EXECINSTR: u64 = 0x4;
-pub const SHF_MERGE: u64 = 0x10;
-pub const SHF_STRINGS: u64 = 0x20;
-pub const SHF_INFO_LINK: u64 = 0x40;
-pub const SHF_GROUP: u64 = 0x200;
-pub const SHF_TLS: u64 = 0x400;
-pub const SHF_GNU_RETAIN: u64 = 0x0020_0000;
+// ELF64 64-bit widened section flags & dynamic tags (`object::elf` defines these as `u32` for ELF32/64 sharing)
+pub const SHF_WRITE: u64 = object::elf::SHF_WRITE as u64;
+pub const SHF_ALLOC: u64 = object::elf::SHF_ALLOC as u64;
+pub const SHF_EXECINSTR: u64 = object::elf::SHF_EXECINSTR as u64;
+pub const SHF_MERGE: u64 = object::elf::SHF_MERGE as u64;
+pub const SHF_STRINGS: u64 = object::elf::SHF_STRINGS as u64;
+pub const SHF_INFO_LINK: u64 = object::elf::SHF_INFO_LINK as u64;
+pub const SHF_GROUP: u64 = object::elf::SHF_GROUP as u64;
+pub const SHF_TLS: u64 = object::elf::SHF_TLS as u64;
+pub const SHF_GNU_RETAIN: u64 = object::elf::SHF_GNU_RETAIN as u64;
 pub const SHF_X86_64_LARGE: u64 = 0x1000_0000;
 
-// Section Group Flags
-pub const GRP_COMDAT: u32 = 0x1;
+pub const DT_NULL: u64 = object::elf::DT_NULL as u64;
+pub const DT_NEEDED: u64 = object::elf::DT_NEEDED as u64;
+pub const DT_PLTRELSZ: u64 = object::elf::DT_PLTRELSZ as u64;
+pub const DT_PLTGOT: u64 = object::elf::DT_PLTGOT as u64;
+pub const DT_STRTAB: u64 = object::elf::DT_STRTAB as u64;
+pub const DT_SYMTAB: u64 = object::elf::DT_SYMTAB as u64;
+pub const DT_RELA: u64 = object::elf::DT_RELA as u64;
+pub const DT_RELASZ: u64 = object::elf::DT_RELASZ as u64;
+pub const DT_RELAENT: u64 = object::elf::DT_RELAENT as u64;
+pub const DT_STRSZ: u64 = object::elf::DT_STRSZ as u64;
+pub const DT_SYMENT: u64 = object::elf::DT_SYMENT as u64;
+pub const DT_INIT: u64 = object::elf::DT_INIT as u64;
+pub const DT_FINI: u64 = object::elf::DT_FINI as u64;
+pub const DT_SONAME: u64 = object::elf::DT_SONAME as u64;
+pub const DT_RPATH: u64 = object::elf::DT_RPATH as u64;
+pub const DT_SYMBOLIC: u64 = object::elf::DT_SYMBOLIC as u64;
+pub const DT_PLTREL: u64 = object::elf::DT_PLTREL as u64;
+pub const DT_DEBUG: u64 = object::elf::DT_DEBUG as u64;
+pub const DT_JMPREL: u64 = object::elf::DT_JMPREL as u64;
+pub const DT_BIND_NOW: u64 = object::elf::DT_BIND_NOW as u64;
+pub const DT_INIT_ARRAY: u64 = object::elf::DT_INIT_ARRAY as u64;
+pub const DT_FINI_ARRAY: u64 = object::elf::DT_FINI_ARRAY as u64;
+pub const DT_INIT_ARRAYSZ: u64 = object::elf::DT_INIT_ARRAYSZ as u64;
+pub const DT_FINI_ARRAYSZ: u64 = object::elf::DT_FINI_ARRAYSZ as u64;
+pub const DT_RUNPATH: u64 = object::elf::DT_RUNPATH as u64;
+pub const DT_FLAGS: u64 = object::elf::DT_FLAGS as u64;
+pub const DT_GNU_HASH: u64 = object::elf::DT_GNU_HASH as u64;
+pub const DT_VERSYM: u64 = object::elf::DT_VERSYM as u64;
+pub const DT_RELACOUNT: u64 = object::elf::DT_RELACOUNT as u64;
+pub const DT_FLAGS_1: u64 = object::elf::DT_FLAGS_1 as u64;
+pub const DT_VERDEF: u64 = object::elf::DT_VERDEF as u64;
+pub const DT_VERDEFNUM: u64 = object::elf::DT_VERDEFNUM as u64;
+pub const DT_VERNEED: u64 = object::elf::DT_VERNEED as u64;
+pub const DT_VERNEEDNUM: u64 = object::elf::DT_VERNEEDNUM as u64;
 
-// Special Section Indices (st_shndx)
-pub const SHN_UNDEF: u16 = 0;
-pub const SHN_LORESERVE: u16 = 0xff00;
-pub const SHN_ABS: u16 = 0xfff1;
-pub const SHN_COMMON: u16 = 0xfff2;
-pub const SHN_XINDEX: u16 = 0xffff;
+pub const DF_SYMBOLIC: u64 = object::elf::DF_SYMBOLIC as u64;
+pub const DF_BIND_NOW: u64 = object::elf::DF_BIND_NOW as u64;
+pub const DF_STATIC_TLS: u64 = object::elf::DF_STATIC_TLS as u64;
+pub const DF_1_NOW: u64 = object::elf::DF_1_NOW as u64;
+pub const DF_1_PIE: u64 = object::elf::DF_1_PIE as u64;
 
-// Symbol Binding (ELF64_ST_BIND = st_info >> 4)
-pub const STB_LOCAL: u8 = 0;
-pub const STB_GLOBAL: u8 = 1;
-pub const STB_WEAK: u8 = 2;
-pub const STB_GNU_UNIQUE: u8 = 10;
-
-// Symbol Type (ELF64_ST_TYPE = st_info & 0xf)
-pub const STT_NOTYPE: u8 = 0;
-pub const STT_OBJECT: u8 = 1;
-pub const STT_FUNC: u8 = 2;
-pub const STT_SECTION: u8 = 3;
-pub const STT_FILE: u8 = 4;
-pub const STT_COMMON: u8 = 5;
-pub const STT_TLS: u8 = 6;
-pub const STT_GNU_IFUNC: u8 = 10;
-
-// Symbol Visibility (ELF64_ST_VISIBILITY = st_other & 0x3)
-pub const STV_DEFAULT: u8 = 0;
-pub const STV_INTERNAL: u8 = 1;
-pub const STV_HIDDEN: u8 = 2;
-pub const STV_PROTECTED: u8 = 3;
-
-// Program Header Types & Flags
-pub const PT_LOAD: u32 = 1;
-pub const PT_DYNAMIC: u32 = 2;
-pub const PT_INTERP: u32 = 3;
-pub const PT_NOTE: u32 = 4;
-pub const PT_PHDR: u32 = 6;
-pub const PT_TLS: u32 = 7;
-pub const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
-pub const PT_GNU_STACK: u32 = 0x6474_e551;
-pub const PT_GNU_RELRO: u32 = 0x6474_e552;
-pub const PF_X: u32 = 0x1;
-pub const PF_W: u32 = 0x2;
-pub const PF_R: u32 = 0x4;
-
-// ELF Note Types (`n_type` for owner `"GNU\0"`)
-pub const NT_GNU_BUILD_ID: u32 = 3;
-
-// Dynamic Section Tags (d_tag) & Flags
-pub const DT_NULL: u64 = 0;
-pub const DT_NEEDED: u64 = 1;
-pub const DT_PLTRELSZ: u64 = 2;
-pub const DT_PLTGOT: u64 = 3;
-pub const DT_STRTAB: u64 = 5;
-pub const DT_SYMTAB: u64 = 6;
-pub const DT_RELA: u64 = 7;
-pub const DT_RELASZ: u64 = 8;
-pub const DT_RELAENT: u64 = 9;
-pub const DT_STRSZ: u64 = 10;
-pub const DT_SYMENT: u64 = 11;
-pub const DT_INIT: u64 = 12;
-pub const DT_FINI: u64 = 13;
-pub const DT_SONAME: u64 = 14;
-pub const DT_RPATH: u64 = 15;
-pub const DT_SYMBOLIC: u64 = 16;
-pub const DT_PLTREL: u64 = 20;
-pub const DT_DEBUG: u64 = 21;
-pub const DT_JMPREL: u64 = 23;
-pub const DT_BIND_NOW: u64 = 24;
-pub const DT_INIT_ARRAY: u64 = 25;
-pub const DT_FINI_ARRAY: u64 = 26;
-pub const DT_INIT_ARRAYSZ: u64 = 27;
-pub const DT_FINI_ARRAYSZ: u64 = 28;
-pub const DT_RUNPATH: u64 = 29;
-pub const DT_FLAGS: u64 = 30;
-pub const DT_GNU_HASH: u64 = 0x6fff_fef5;
-pub const DT_VERSYM: u64 = 0x6fff_fff0;
-pub const DT_RELACOUNT: u64 = 0x6fff_fff9;
-pub const DT_FLAGS_1: u64 = 0x6fff_fffb;
-pub const DT_VERDEF: u64 = 0x6fff_fffc;
-pub const DT_VERDEFNUM: u64 = 0x6fff_fffd;
-pub const DT_VERNEED: u64 = 0x6fff_fffe;
-pub const DT_VERNEEDNUM: u64 = 0x6fff_ffff;
-
-pub const DF_SYMBOLIC: u64 = 0x2;
-pub const DF_BIND_NOW: u64 = 0x8;
-pub const DF_STATIC_TLS: u64 = 0x10;
-pub const DF_1_NOW: u64 = 0x0000_0001;
-pub const DF_1_PIE: u64 = 0x0800_0000;
-
-// EM_X86_64 Relocation Types
-pub const R_X86_64_NONE: u32 = 0;
-pub const R_X86_64_64: u32 = 1;
-pub const R_X86_64_PC32: u32 = 2;
-pub const R_X86_64_GOT32: u32 = 3;
-pub const R_X86_64_PLT32: u32 = 4;
-pub const R_X86_64_COPY: u32 = 5;
-pub const R_X86_64_GLOB_DAT: u32 = 6;
-pub const R_X86_64_JUMP_SLOT: u32 = 7;
-pub const R_X86_64_RELATIVE: u32 = 8;
-pub const R_X86_64_GOTPCREL: u32 = 9;
-pub const R_X86_64_32: u32 = 10;
-pub const R_X86_64_32S: u32 = 11;
-pub const R_X86_64_DTPMOD64: u32 = 16;
-pub const R_X86_64_DTPOFF64: u32 = 17;
-pub const R_X86_64_TPOFF64: u32 = 18;
-pub const R_X86_64_TLSGD: u32 = 19;
-pub const R_X86_64_TLSLD: u32 = 20;
-pub const R_X86_64_DTPOFF32: u32 = 21;
-pub const R_X86_64_GOTTPOFF: u32 = 22;
-pub const R_X86_64_TPOFF32: u32 = 23;
-pub const R_X86_64_PC64: u32 = 24;
-pub const R_X86_64_GOTOFF64: u32 = 25;
-pub const R_X86_64_GOTPC32: u32 = 26;
-pub const R_X86_64_GOT64: u32 = 27;
-pub const R_X86_64_GOTPCREL64: u32 = 28;
-pub const R_X86_64_GOTPC64: u32 = 29;
-pub const R_X86_64_PLTOFF64: u32 = 31;
-pub const R_X86_64_GOTPC32_TLSDESC: u32 = 34;
-pub const R_X86_64_TLSDESC_CALL: u32 = 35;
-pub const R_X86_64_TLSDESC: u32 = 36;
-pub const R_X86_64_IRELATIVE: u32 = 37;
-pub const R_X86_64_GOTPCRELX: u32 = 41;
-pub const R_X86_64_REX_GOTPCRELX: u32 = 42;
-
-// EM_AARCH64 Relocation Types
-pub const R_AARCH64_NONE: u32 = 0;
 pub const R_AARCH64_NONE_256: u32 = 256;
-pub const R_AARCH64_ABS64: u32 = 257;
-pub const R_AARCH64_ABS32: u32 = 258;
-pub const R_AARCH64_PREL64: u32 = 260;
-pub const R_AARCH64_PREL32: u32 = 261;
-pub const R_AARCH64_ADR_PREL_LO21: u32 = 274;
-pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
-pub const R_AARCH64_ADR_PREL_PG_HI21_NC: u32 = 276;
-pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
-pub const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278;
-pub const R_AARCH64_CONDBR19: u32 = 280;
-pub const R_AARCH64_JUMP26: u32 = 282;
-pub const R_AARCH64_CALL26: u32 = 283;
-pub const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284;
-pub const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285;
-pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286;
-pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299;
-pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311;
-pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312;
-pub const R_AARCH64_TLSGD_ADR_PAGE21: u32 = 513;
-pub const R_AARCH64_TLSGD_ADD_LO12_NC: u32 = 514;
-pub const R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: u32 = 541;
-pub const R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: u32 = 542;
-pub const R_AARCH64_TLSLE_ADD_TPREL_HI12: u32 = 549;
-pub const R_AARCH64_TLSLE_ADD_TPREL_LO12: u32 = 550;
-pub const R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: u32 = 551;
-pub const R_AARCH64_TLSDESC_ADR_PAGE21: u32 = 562;
-pub const R_AARCH64_TLSDESC_LD64_LO12: u32 = 563;
-pub const R_AARCH64_TLSDESC_ADD_LO12: u32 = 564;
-pub const R_AARCH64_TLSDESC_CALL: u32 = 569;
-pub const R_AARCH64_COPY: u32 = 1024;
-pub const R_AARCH64_GLOB_DAT: u32 = 1025;
-pub const R_AARCH64_JUMP_SLOT: u32 = 1026;
-pub const R_AARCH64_RELATIVE: u32 = 1027;
-pub const R_AARCH64_TLS_DTPMOD: u32 = 1028;
-pub const R_AARCH64_TLS_DTPREL: u32 = 1029;
-pub const R_AARCH64_TLS_TPREL64: u32 = 1030;
-pub const R_AARCH64_TLSDESC: u32 = 1031;
-pub const R_AARCH64_IRELATIVE: u32 = 1032;
+pub const R_AARCH64_TLS_TPREL64: u32 = object::elf::R_AARCH64_TLS_TPREL;
 
 // ============================================================
 // Target Architecture
@@ -255,8 +137,6 @@ impl Arch {
         }
     }
 
-    /// Segment VMA maximum page alignment (`0x1000` on x86-64, `0x10000` on AArch64 so linked
-    /// binaries execute cleanly on both 4 KiB and 64 KiB ARM64 Linux kernels).
     pub const fn max_page_align(self) -> u64 {
         match self {
             Arch::X86_64 => 0x1000,
@@ -290,11 +170,7 @@ impl Arch {
 pub enum SymbolicMode {
     #[default]
     None,
-    /// `-Bsymbolic-functions`: bind references to defined default-visibility `STT_FUNC` symbols
-    /// locally inside `-shared` outputs instead of routing through PLT / symbolic GOT relocations.
     Functions,
-    /// `-Bsymbolic`: bind references to all defined default-visibility symbols locally inside
-    /// `-shared` outputs and emit `DT_SYMBOLIC` / `DF_SYMBOLIC`.
     All,
 }
 
@@ -303,21 +179,11 @@ pub enum SymbolicMode {
 // ============================================================
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum UnresolvedSymbolsPolicy {
-    /// Standard ELF default: report unresolved symbols from regular object files in executables
-    /// (`StaticExec`, `DynamicExec`, `PieExec`), allow them in `-shared`.
     #[default]
     Default,
-    /// `--unresolved-symbols=ignore-all`: ignore unresolved symbols in both regular object files
-    /// and shared libraries.
     IgnoreAll,
-    /// `--unresolved-symbols=report-all`: report unresolved symbols in both regular object files
-    /// (including `-shared`) and shared libraries.
     ReportAll,
-    /// `--unresolved-symbols=ignore-in-object-files`: ignore in regular object files, report in
-    /// shared libraries.
     IgnoreInObjectFiles,
-    /// `--unresolved-symbols=ignore-in-shared-libs`: report in regular object files (including
-    /// `-shared`), ignore in shared libraries.
     IgnoreInSharedLibs,
 }
 
@@ -424,8 +290,6 @@ pub enum LinkError {
         object: String,
         section: String,
     },
-    /// A load-time dynamic relocation (`RELATIVE`, `ABS64`/`64`, ...) would have to patch a
-    /// read-only (`!SHF_WRITE`) section, which `ld.so` can only do by faulting (`SIGSEGV`).
     ReadOnlyDynReloc {
         object: String,
         section: String,
@@ -433,8 +297,6 @@ pub enum LinkError {
         r_type: u32,
         symbol: String,
     },
-    /// A non-PIC direct (non-GOT, non-PLT) relocation references a shared-library symbol in a way
-    /// that neither a `COPY` relocation nor a canonical PLT entry can satisfy.
     NonPicSharedRef {
         object: String,
         section: String,
@@ -443,8 +305,6 @@ pub enum LinkError {
         symbol: String,
         detail: String,
     },
-    /// A `-shared` input defines `symbol@version` / `symbol@@version` (`.symver`), but no
-    /// `--version-script` node is named `version`.
     UndefinedVersion {
         object: String,
         symbol: String,
@@ -648,83 +508,104 @@ pub const fn normalize_pow2_align(align: u64) -> u64 {
 }
 
 // ============================================================
-// Deterministic 128-Bit Merkle & Symbol Hasher (Zero Dependencies)
+// ELF String Table Builder & 128-Bit BLAKE3 Merkle Hasher
 // ============================================================
-#[derive(Clone, Copy)]
-pub struct Hasher128 {
-    lo: u64,
-    hi: u64,
+pub struct ElfStrtab {
+    pub bytes: Vec<u8>,
+    interned: rustc_hash::FxHashMap<String, u32>,
 }
 
-impl Hasher128 {
+impl Default for ElfStrtab {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ElfStrtab {
     #[inline]
-    pub const fn new(domain_tag: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            lo: 0x9e37_79b9_7f4a_7c15 ^ domain_tag,
-            hi: 0xbf58_476d_1ce4_e5b9 ^ domain_tag.wrapping_mul(0x94d0_49bb_1331_11eb),
+            bytes: vec![0],
+            interned: rustc_hash::FxHashMap::default(),
         }
     }
 
     #[inline]
-    const fn mix64(mut z: u64) -> u64 {
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
+    pub fn push(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        let off = self.bytes.len() as u32;
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        off
+    }
+
+    #[inline]
+    pub fn intern(&mut self, s: &str) -> u32 {
+        if s.is_empty() {
+            return 0;
+        }
+        if let Some(&off) = self.interned.get(s) {
+            return off;
+        }
+        let off = self.push(s);
+        self.interned.insert(s.to_string(), off);
+        off
+    }
+}
+
+#[derive(Clone)]
+pub struct Hasher128(blake3::Hasher);
+
+impl Hasher128 {
+    #[inline]
+    pub fn new(domain_tag: u64) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(&domain_tag.to_le_bytes());
+        Self(h)
     }
 
     #[inline]
     pub fn write_u64(&mut self, v: u64) {
-        self.lo = Self::mix64(self.lo ^ v);
-        self.hi = Self::mix64(self.hi ^ v.rotate_left(29) ^ self.lo);
+        self.0.update(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_u32(&mut self, v: u32) {
-        self.write_u64(v as u64 | ((v as u64) << 32) ^ 0x517c_c1b7_2722_0a95);
+        self.0.update(&v.to_le_bytes());
     }
 
     #[inline]
     pub fn write_u8(&mut self, v: u8) {
-        self.write_u64((v as u64).wrapping_mul(0x1000_0000_01b3));
+        self.0.update(&[v]);
     }
 
     #[inline]
     pub fn write_u128(&mut self, v: u128) {
-        self.write_u64(v as u64);
-        self.write_u64((v >> 64) as u64);
+        self.0.update(&v.to_le_bytes());
     }
 
+    #[inline]
     pub fn write_bytes(&mut self, bytes: &[u8]) {
-        self.write_u64(bytes.len() as u64);
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            let w = u64::from_le_bytes([
-                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-            ]);
-            self.lo = (self.lo ^ w).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            self.hi = (self.hi ^ w.rotate_left(17)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        }
-        let rem = chunks.remainder();
-        if !rem.is_empty() {
-            let mut tail = 0u64;
-            for (i, &b) in rem.iter().enumerate() {
-                tail |= (b as u64) << (i * 8);
-            }
-            self.write_u64(tail ^ 0xd6e8_feb8_6659_fd93);
-        }
+        self.0.update(&(bytes.len() as u64).to_le_bytes());
+        self.0.update(bytes);
     }
 
     #[inline]
     pub fn finish(self) -> u128 {
-        let a = Self::mix64(self.lo ^ self.hi.rotate_left(13));
-        let b = Self::mix64(self.hi ^ a.rotate_left(37));
-        (a as u128) | ((b as u128) << 64)
+        let digest = self.0.finalize();
+        let b = digest.as_bytes();
+        u128::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+            b[14], b[15],
+        ])
     }
 }
 
 #[inline]
 pub fn hash128_bytes(bytes: &[u8]) -> u128 {
-    let mut h = Hasher128::new(0x4750_5543_435f_5359); // "GPUCC_SY"
+    let mut h = Hasher128::new(0x4750_5543_435f_5359);
     h.write_bytes(bytes);
     h.finish()
 }

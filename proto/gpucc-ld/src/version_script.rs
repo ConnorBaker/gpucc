@@ -12,7 +12,12 @@
 //!   version definitions, and `.gnu.version_r` (`SHT_GNU_VERNEED`) serialization for the
 //!   versions an output requires from its shared libraries.
 
-use std::collections::HashSet;
+use std::mem::size_of;
+
+pub use object::elf::{
+    hash as elf_hash, VER_FLG_BASE, VER_FLG_WEAK, VER_NDX_GLOBAL, VER_NDX_LOCAL, VERSYM_HIDDEN,
+};
+use rustc_hash::FxHashSet;
 
 use crate::demangle::demangle_itanium;
 use crate::elf::*;
@@ -20,22 +25,12 @@ use crate::ingest::ColumnarStore;
 use crate::layout::is_synthesized_linker_symbol;
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 
-/// `.gnu.version` index of a symbol that is not exported.
-pub const VER_NDX_LOCAL: u16 = 0;
-/// `.gnu.version` index of an exported symbol without a version (the base version).
-pub const VER_NDX_GLOBAL: u16 = 1;
 /// First `.gnu.version` index of a named version node.
 pub const VER_NDX_FIRST_NAMED: u16 = 2;
-/// `vd_flags` of the base version definition (the library itself).
-pub const VER_FLG_BASE: u16 = 0x1;
-/// `vd_flags` of a version node that names no symbols.
-pub const VER_FLG_WEAK: u16 = 0x2;
-/// `.gnu.version` flag: the symbol is not the default version of its name (`foo@VER`).
-pub const VERSYM_HIDDEN: u16 = 0x8000;
-pub const ELF64_VERDEF_SIZE: usize = 20;
-pub const ELF64_VERDAUX_SIZE: usize = 8;
-pub const ELF64_VERNEED_SIZE: usize = 16;
-pub const ELF64_VERNAUX_SIZE: usize = 16;
+pub const ELF64_VERDEF_SIZE: usize = size_of::<Elf64Verdef>();
+pub const ELF64_VERDAUX_SIZE: usize = size_of::<Elf64Verdaux>();
+pub const ELF64_VERNEED_SIZE: usize = size_of::<Elf64Verneed>();
+pub const ELF64_VERNAUX_SIZE: usize = size_of::<Elf64Vernaux>();
 
 /// Split a `.symver`-style symbol name into `(base, version, is_default)`:
 /// `foo@@VER` -> `("foo", "VER", true)`, `foo@VER` -> `("foo", "VER", false)`.
@@ -56,21 +51,6 @@ pub fn split_versioned_name(name: &str) -> Option<(&str, &str, bool)> {
 #[inline]
 pub fn versioned_base_name(name: &str) -> &str {
     split_versioned_name(name).map_or(name, |(base, _, _)| base)
-}
-
-/// The ELF SysV hash (`elf_hash`), used for `vd_hash` in `.gnu.version_d`.
-#[inline]
-pub fn elf_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 0;
-    for &b in name {
-        h = (h << 4).wrapping_add(b as u32);
-        let g = h & 0xf000_0000;
-        if g != 0 {
-            h ^= g >> 24;
-        }
-        h &= !g;
-    }
-    h
 }
 
 /// Match one `[...]` bracket expression starting at `pat[open] == b'['` against `c`.
@@ -553,7 +533,7 @@ impl VersionScript {
                 "an anonymous version node cannot be combined with other version nodes",
             ));
         }
-        let mut seen: HashSet<&str> = HashSet::new();
+        let mut seen: FxHashSet<&str> = FxHashSet::default();
         for node in &nodes {
             if !seen.insert(node.name.as_str()) {
                 return Err(script_err(
@@ -708,7 +688,7 @@ impl DynamicList {
 }
 
 /// Parse a `--retain-symbols-file`: whitespace-separated symbol names to keep in `.symtab`.
-pub fn parse_retain_symbols_file(bytes: &[u8]) -> HashSet<String> {
+pub fn parse_retain_symbols_file(bytes: &[u8]) -> FxHashSet<String> {
     String::from_utf8_lossy(bytes)
         .split_whitespace()
         .map(str::to_string)
@@ -725,7 +705,7 @@ pub fn parse_symbol_ordering_file(file_name: &str, bytes: &[u8]) -> Result<Vec<S
             format!("invalid UTF-8 in symbol ordering file: {e}"),
         )
     })?;
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut ordered = Vec::new();
     for raw_line in text.lines() {
         let without_comment = raw_line.split('#').next().unwrap_or("");
@@ -931,7 +911,9 @@ pub fn apply_export_control(
         }
     }
 
-    // Global symbols whose winning definition carries an explicit version.
+    // Global symbols whose winning definition carries an explicit version (sorted by
+    // `(gsym_idx, sym_id)` so tie-breaking never depends on `FxHashMap` bucket order).
+    let mut raw_obj_vers: Vec<(u32, ObjectSymVersion)> = Vec::new();
     for (&sym_id, ver) in &store.sym_versions {
         let si = sym_id as usize;
         if !store.objs.active[store.syms.obj_id[si] as usize] {
@@ -947,15 +929,19 @@ pub fn apply_export_control(
             && def.value == store.syms.st_value[si]
             && !matches!(def.st_other & 0x3, STV_HIDDEN | STV_INTERNAL)
         {
-            plan.object_versions.push(ObjectSymVersion {
-                gsym_idx: g_idx as u32,
-                version: ver.version.clone(),
-                is_default: ver.is_default,
-            });
+            raw_obj_vers.push((
+                sym_id,
+                ObjectSymVersion {
+                    gsym_idx: g_idx as u32,
+                    version: ver.version.clone(),
+                    is_default: ver.is_default,
+                },
+            ));
         }
     }
-    plan.object_versions.sort_by_key(|v| v.gsym_idx);
-    plan.object_versions.dedup_by_key(|v| v.gsym_idx);
+    raw_obj_vers.sort_unstable_by_key(|(sym_id, v)| (v.gsym_idx, *sym_id));
+    raw_obj_vers.dedup_by_key(|(_, v)| v.gsym_idx);
+    plan.object_versions = raw_obj_vers.into_iter().map(|(_, v)| v).collect();
 
     let any_excluded = excluded_by_archive.iter().any(|&b| b);
     let any_hidden_weak = hidden_weak_undef.iter().any(|&b| b);
@@ -1122,31 +1108,34 @@ pub fn build_verneed_section(
 ) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (f_idx, file) in files.iter().enumerate() {
-        let base = bytes.len();
         let cnt = file.versions.len();
-        bytes.resize(base + ELF64_VERNEED_SIZE + cnt * ELF64_VERNAUX_SIZE, 0);
-        write_u16_le(&mut bytes, base, 1); // vn_version = VER_NEED_CURRENT
-        write_u16_le(&mut bytes, base + 2, cnt as u16);
-        write_u32_le(&mut bytes, base + 4, intern(&file.file)); // vn_file
-        write_u32_le(&mut bytes, base + 8, ELF64_VERNEED_SIZE as u32); // vn_aux
         let vn_next = if f_idx + 1 == files.len() {
             0
         } else {
             (ELF64_VERNEED_SIZE + cnt * ELF64_VERNAUX_SIZE) as u32
         };
-        write_u32_le(&mut bytes, base + 12, vn_next);
+        let vn = Elf64Verneed {
+            vn_version: U16::new(LittleEndian, 1),
+            vn_cnt: U16::new(LittleEndian, cnt as u16),
+            vn_file: U32::new(LittleEndian, intern(&file.file)),
+            vn_aux: U32::new(LittleEndian, ELF64_VERNEED_SIZE as u32),
+            vn_next: U32::new(LittleEndian, vn_next),
+        };
+        bytes.extend_from_slice(bytes_of(&vn));
         for (k, ver) in file.versions.iter().enumerate() {
-            let aux = base + ELF64_VERNEED_SIZE + k * ELF64_VERNAUX_SIZE;
-            write_u32_le(&mut bytes, aux, elf_hash(ver.name.as_bytes())); // vna_hash
-            write_u16_le(&mut bytes, aux + 4, 0); // vna_flags
-            write_u16_le(&mut bytes, aux + 6, ver.ndx); // vna_other
-            write_u32_le(&mut bytes, aux + 8, intern(&ver.name)); // vna_name
             let vna_next = if k + 1 == cnt {
                 0
             } else {
                 ELF64_VERNAUX_SIZE as u32
             };
-            write_u32_le(&mut bytes, aux + 12, vna_next);
+            let vna = Elf64Vernaux {
+                vna_hash: U32::new(LittleEndian, elf_hash(ver.name.as_bytes())),
+                vna_flags: U16::new(LittleEndian, 0),
+                vna_other: U16::new(LittleEndian, ver.ndx),
+                vna_name: U32::new(LittleEndian, intern(&ver.name)),
+                vna_next: U32::new(LittleEndian, vna_next),
+            };
+            bytes.extend_from_slice(bytes_of(&vna));
         }
     }
     bytes
@@ -1163,30 +1152,33 @@ pub fn build_verdef_section(
     let mut bytes = Vec::new();
     let total = 1 + verdefs.len();
     let mut push_def = |bytes: &mut Vec<u8>, ndx: u16, flags: u16, names: &[&str], is_last: bool| {
-        let base = bytes.len();
         let cnt = names.len();
-        bytes.resize(base + ELF64_VERDEF_SIZE + cnt * ELF64_VERDAUX_SIZE, 0);
-        write_u16_le(bytes, base, 1); // vd_version = VER_DEF_CURRENT
-        write_u16_le(bytes, base + 2, flags);
-        write_u16_le(bytes, base + 4, ndx);
-        write_u16_le(bytes, base + 6, cnt as u16);
-        write_u32_le(bytes, base + 8, elf_hash(names[0].as_bytes()));
-        write_u32_le(bytes, base + 12, ELF64_VERDEF_SIZE as u32); // vd_aux
         let next = if is_last {
             0
         } else {
             (ELF64_VERDEF_SIZE + cnt * ELF64_VERDAUX_SIZE) as u32
         };
-        write_u32_le(bytes, base + 16, next); // vd_next
+        let vd = Elf64Verdef {
+            vd_version: U16::new(LittleEndian, 1),
+            vd_flags: U16::new(LittleEndian, flags),
+            vd_ndx: U16::new(LittleEndian, ndx),
+            vd_cnt: U16::new(LittleEndian, cnt as u16),
+            vd_hash: U32::new(LittleEndian, elf_hash(names[0].as_bytes())),
+            vd_aux: U32::new(LittleEndian, ELF64_VERDEF_SIZE as u32),
+            vd_next: U32::new(LittleEndian, next),
+        };
+        bytes.extend_from_slice(bytes_of(&vd));
         for (k, name) in names.iter().enumerate() {
-            let aux = base + ELF64_VERDEF_SIZE + k * ELF64_VERDAUX_SIZE;
-            write_u32_le(bytes, aux, intern(name)); // vda_name
             let vda_next = if k + 1 == cnt {
                 0
             } else {
                 ELF64_VERDAUX_SIZE as u32
             };
-            write_u32_le(bytes, aux + 4, vda_next);
+            let vda = Elf64Verdaux {
+                vda_name: U32::new(LittleEndian, intern(name)),
+                vda_next: U32::new(LittleEndian, vda_next),
+            };
+            bytes.extend_from_slice(bytes_of(&vda));
         }
     };
 
