@@ -6,13 +6,16 @@
 #![forbid(unsafe_code)]
 
 pub mod gnu_norm;
+mod locations;
 
+use std::borrow::Cow;
 use std::path::Path;
 
 use gpucc_ir::TargetArch;
-use gpucc_preproc::{PpToken, PreprocTokenStream};
+use gpucc_preproc::{PpToken, PreprocTokenStream, SourceFileTable};
 
 pub use gnu_norm::{NormalizedIrSource, normalize_gnu_c_source};
+pub use locations::SourceMap;
 
 /// The resolved source language, independent of the file extension (e.g. `-x c++ foo.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,17 +49,61 @@ impl NormalizeOptions {
 
     /// Normalize expanded tokens when only the token slice is available.
     pub fn normalize_tokens(self, tokens: &[PpToken]) -> Result<NormalizedIrSource, String> {
-        gnu_norm::normalize_tokens_for_ir_with_arch(
+        gnu_norm::normalize(
             tokens,
-            self.language != Language::C,
+            self.language,
             self.target == TargetArch::AArch64,
+            false,
+            None,
         )
     }
 
     /// Lex already-preprocessed *text* once (for input files such as `.i` and `.ii`).
     pub fn normalize_text(self, text: &str, label: &str) -> Result<NormalizedIrSource, String> {
-        let tokens = gnu_norm::lex_preprocessed_text(text, label, self.language == Language::Cuda)?;
-        self.normalize_tokens(&tokens)
+        let (tokens, _) = gnu_norm::lex_preprocessed_text(text, label)?;
+        gnu_norm::normalize(
+            &tokens,
+            self.language,
+            self.target == TargetArch::AArch64,
+            true,
+            None,
+        )
+    }
+
+    /// Like [`Self::normalize_text`], retaining locations for compiler diagnostics, including
+    /// `#line` directives and GCC-style linemarkers in `.i` / `.ii` / `.cui` inputs.
+    pub fn normalize_text_with_map(
+        self,
+        text: &str,
+        label: &str,
+    ) -> Result<(NormalizedIrSource, SourceMap<'static>), String> {
+        let (tokens, files) = gnu_norm::lex_preprocessed_text(text, label)?;
+        self.normalize_with_map(&tokens, Cow::Owned(files), true)
+    }
+
+    /// Like [`normalize_token_stream`], retaining locations for compiler diagnostics.
+    pub fn normalize_stream_with_map(
+        self,
+        stream: &PreprocTokenStream,
+    ) -> Result<(NormalizedIrSource, SourceMap<'_>), String> {
+        self.normalize_with_map(stream.as_slice(), Cow::Borrowed(&stream.files), false)
+    }
+
+    fn normalize_with_map<'a>(
+        self,
+        tokens: &[PpToken],
+        files: Cow<'a, SourceFileTable>,
+        from_text: bool,
+    ) -> Result<(NormalizedIrSource, SourceMap<'a>), String> {
+        let mut map = SourceMap::new(files);
+        let norm = gnu_norm::normalize(
+            tokens,
+            self.language,
+            self.target == TargetArch::AArch64,
+            from_text,
+            Some(&mut map),
+        )?;
+        Ok((norm, map))
     }
 }
 

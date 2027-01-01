@@ -10,9 +10,15 @@
 //! - Preserving layout attributes supported by `gpucc-ir`, lowering `__mode__(...)` integer
 //!   widths, and diagnosing unsupported constructs such as `#pragma pack` and pinned registers.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use gpucc_preproc::{PpToken, PpTokenKind, lex_tokens_from_str, render_tokens_to_text};
+use gpucc_preproc::macro_expand::destringize_pragma_literal;
+use gpucc_preproc::{
+    PpToken, PpTokenKind, SourceFileTable, lex_tokens_from_str, tokens_would_fuse,
+};
+
+use crate::{Language, SourceMap};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Normalized TU ready for `gpucc-ir`, plus top-level `asm("...")` blocks and symbol asm-labels.
@@ -24,6 +30,14 @@ pub struct NormalizedIrSource {
     pub asm_symbol_renames: HashMap<String, String>,
     /// Non-`extern "C"` C++ unqualified function/variable names carrying `__asm__("target_sym")`.
     pub cxx_asm_symbol_renames: Vec<(String, String)>,
+}
+
+/// Rewritten spellings inherit the triggering token's provenance and both spacing flags.
+fn replace_ident(tok: &PpToken, name: &str) -> PpToken {
+    PpToken {
+        kind: PpTokenKind::Ident(name.into()),
+        ..tok.clone()
+    }
 }
 
 fn mk_ident(s: &str, space: bool) -> PpToken {
@@ -90,6 +104,13 @@ fn is_any_alignof_kw(tok: &PpToken) -> bool {
 
 /// Decode a C string literal token `"..."` into its raw characters.
 pub fn decode_c_string_literal(lit: &str) -> String {
+    if lit
+        .split_once('"')
+        .is_some_and(|(prefix, _)| prefix.ends_with('R'))
+        && let Some(raw) = destringize_pragma_literal(lit)
+    {
+        return raw;
+    }
     let inner = lit
         .strip_prefix('"')
         .or_else(|| lit.strip_prefix("L\""))
@@ -141,7 +162,14 @@ pub fn decode_c_string_literal(lit: &str) -> String {
                         out.push(ch);
                     }
                 }
-                other => out.push(other as char),
+                _ => {
+                    // GNU accepts unknown escapes. Advance by a full UTF-8 scalar,
+                    // not a single byte, before taking another string slice.
+                    let ch = inner[i..].chars().next().unwrap();
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    continue;
+                }
             }
         } else {
             let rest = &inner[i..];
@@ -168,6 +196,9 @@ fn find_matching_close(
     }
     let mut depth = 0i32;
     for (idx, tok) in tokens.iter().enumerate().skip(open_idx) {
+        if tok.pragma_line != tokens[open_idx].pragma_line {
+            continue;
+        }
         if tok.is_punct(open_p) {
             depth += 1;
         } else if tok.is_punct(close_p) {
@@ -254,63 +285,252 @@ pub fn normalize_text_for_ir_with_arch(
     is_cxx: bool,
     is_aarch64: bool,
 ) -> Result<NormalizedIrSource, String> {
-    let is_cuda = is_cxx && (file_label.ends_with(".cu") || file_label.ends_with(".cui"));
-    let tokens = lex_preprocessed_text(raw_text, file_label, is_cuda)?;
-    normalize_tokens_for_ir_with_arch(&tokens, is_cxx, is_aarch64)
+    let language = if !is_cxx {
+        Language::C
+    } else if file_label.ends_with(".cu") || file_label.ends_with(".cui") {
+        Language::Cuda
+    } else {
+        Language::Cxx
+    };
+    let (tokens, _) = lex_preprocessed_text(raw_text, file_label)?;
+    normalize(&tokens, language, is_aarch64, true, None)
 }
 
 pub(super) fn lex_preprocessed_text(
     raw_text: &str,
     file_label: &str,
-    is_cuda: bool,
-) -> Result<Vec<PpToken>, String> {
+) -> Result<(Vec<PpToken>, SourceFileTable), String> {
     let mut tokens = lex_tokens_from_str(raw_text, file_label)
         .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
-    // The standalone lexer (unlike the preprocessor) does not mark directives. Recover
-    // only actual directive lines, not strings or `#` tokens in the middle of a line.
+    let mut files = SourceFileTable::new();
+    let mut file_id = files.intern(file_label, None, false, None);
+    let mut delta = 0i64;
+    // The standalone lexer does not mark directives. Only inspect actual directive
+    // lines, not strings or `#` tokens in the middle of a line.
     for line in tokens.chunk_by_mut(|_, next| !next.starts_line) {
+        let mut directive = false;
         if let [hash, keyword, ..] = line
             && hash.is_punct("#")
-            && is_ident(keyword, "pragma")
         {
-            for tok in line {
-                tok.pragma_line = true;
+            directive = is_ident(keyword, "pragma");
+            let standard = is_ident(keyword, "line");
+            let args = if standard { &line[2..] } else { &line[1..] };
+            if let Some(number) = args.first()
+                && let PpTokenKind::PpNumber(raw) = &number.kind
+                && let Ok(next_line) = raw.parse::<u32>()
+            {
+                // Both `#line 42 "foo"` and `# 42 "foo" 1 3` refer to the *next*
+                // physical line. GNU flag 3 denotes a system header.
+                let last = line.last().unwrap().line;
+                delta = i64::from(next_line) - i64::from(last) - 1;
+                if let Some(PpTokenKind::StringLit(name)) = args.get(1).map(|t| &t.kind) {
+                    let system = if standard {
+                        files.is_system_header(file_id)
+                    } else {
+                        args[2..].iter().any(|t| t.spelling() == "3")
+                    };
+                    file_id = files.intern(&decode_c_string_literal(name), None, system, None);
+                }
+                directive = true;
+            }
+        }
+        for tok in line {
+            tok.file_id = file_id;
+            tok.is_system_header = files.is_system_header(file_id);
+            tok.line = (i64::from(tok.line) + delta).clamp(1, i64::from(u32::MAX)) as u32;
+            // Consume line markers in the same directive pass as pragmas, before rendering.
+            tok.pragma_line = directive;
+        }
+    }
+    Ok((tokens, files))
+}
+
+/// The preprocessor represents `<<<` as `<<` + `<` and inserts a fusion guard between
+/// the two when rendering `-E`. Recover only paired launch delimiters, never across a
+/// newline, in `operator<< <T>`, or for `>>>` nested inside a configuration expression.
+fn cuda_launch_delimiters(tokens: &[PpToken], from_text: bool) -> FxHashSet<usize> {
+    struct Launch {
+        start: usize,
+        depth: usize,
+        angles: usize,
+        saw_comma: bool,
+    }
+    let mut delimiters = FxHashSet::default();
+    let mut opens: Vec<Launch> = Vec::new();
+    let mut depth = 0usize;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.pragma_line || !matches!(tok.kind, PpTokenKind::Punct(_)) {
+            continue;
+        }
+        let adjacent = |next: &PpToken| !next.starts_line && (from_text || !next.leading_space);
+        match tok.spelling() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "]" | "}" => {
+                depth = depth.saturating_sub(1);
+                while opens.last().is_some_and(|open| open.depth > depth) {
+                    opens.pop();
+                }
+            }
+            ";" => opens.clear(),
+            "<<" if i > 0
+                && !is_ident(&tokens[i - 1], "operator")
+                && tokens
+                    .get(i + 1)
+                    .is_some_and(|t| t.is_punct("<") && adjacent(t)) =>
+            {
+                opens.push(Launch {
+                    start: i,
+                    depth,
+                    angles: 0,
+                    saw_comma: false,
+                });
+            }
+            punct => {
+                let Some(open) = opens.last_mut() else {
+                    continue;
+                };
+                if depth != open.depth || i == open.start + 1 {
+                    continue;
+                }
+                match punct {
+                    // `k<<<g, size_of<Box<Box<T>>>()>>>(p)` contains two `>>>(`
+                    // sequences at the same parenthesis depth. Skip template closers.
+                    "<" => open.angles += 1,
+                    ">" => open.angles = open.angles.saturating_sub(1),
+                    "," => open.saw_comma = true,
+                    ">>" if open.angles < 3
+                        && open.saw_comma
+                        && tokens
+                            .get(i + 1)
+                            .is_some_and(|t| t.is_punct(">") && adjacent(t))
+                        && tokens.get(i + 2).is_some_and(|t| t.is_punct("(")) =>
+                    {
+                        delimiters.extend([open.start, i]);
+                        opens.pop();
+                    }
+                    ">>" => open.angles = open.angles.saturating_sub(2),
+                    _ => {}
+                }
             }
         }
     }
-    if is_cuda {
-        restore_cuda_launch_spacing(&mut tokens);
-    }
-    Ok(tokens)
+    delimiters
 }
 
-/// `-E` inserts fusion guards into CUDA `<<<` and `>>>`. Remove them only for paired
-/// launch delimiters followed by a call, not `operator<< <T>` or nested template closers.
-fn restore_cuda_launch_spacing(tokens: &mut [PpToken]) {
-    let mut opens = Vec::new();
-    for i in 1..tokens.len() {
-        if tokens[i].pragma_line {
-            continue;
+/// Render once, recording offsets *after* separators. Use the preprocessor's fusion
+/// guards plus bracket/brace digraphs (not currently recognized by its lexer).
+fn render_ir_source(tokens: &[PpToken], mut map: Option<&mut SourceMap<'_>>) -> String {
+    let mut out = String::with_capacity(tokens.len() * 6);
+    let mut prev: Option<&PpToken> = None;
+    for tok in tokens {
+        if let Some(p) = prev {
+            if tok.starts_line {
+                out.push('\n');
+            } else if tok.leading_space
+                || tokens_would_fuse(p, tok)
+                || matches!(
+                    (p.spelling(), tok.spelling().as_bytes().first()),
+                    ("<", Some(b':' | b'%')) | (":" | "%", Some(b'>'))
+                )
+            {
+                out.push(' ');
+            }
         }
-        if tokens[i].is_punct(";") {
-            opens.clear();
-        } else if tokens[i - 1].is_punct("<<")
-            && tokens[i].is_punct("<")
-            && !tokens[i].starts_line
-            && i >= 2
-            && !is_ident(&tokens[i - 2], "operator")
-        {
-            opens.push(i);
-        } else if tokens[i - 1].is_punct(">>")
-            && tokens[i].is_punct(">")
-            && !tokens[i].starts_line
-            && tokens.get(i + 1).is_some_and(|t| t.is_punct("("))
-            && let Some(open) = opens.pop()
-        {
-            tokens[open].leading_space = false;
-            tokens[i].leading_space = false;
+        if let Some(map) = map.as_deref_mut() {
+            map.record(out.len(), tok);
+        }
+        out.push_str(tok.spelling());
+        prev = Some(tok);
+    }
+    if !tokens.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+fn check_pragma(body: &[PpToken]) -> Result<(), String> {
+    if body.first().is_some_and(|t| is_ident(t, "pack"))
+        && let Some(rp) = find_matching_close(body, 1, "(", ")")
+    {
+        let args = &body[2..rp];
+        let reset = args.is_empty() || (args.len() == 1 && is_ident(&args[0], "pop"));
+        if !reset {
+            return Err("unsupported `#pragma pack(...)`: `gpucc-ir` does not yet emit packed aggregate layouts".into());
         }
     }
+    Ok(())
+}
+
+/// Check a marked directive (or raw `_Pragma` in a preprocessed snippet) and return the
+/// next token after it. A `pack` directive must not disappear inside a bulk rewrite.
+fn directive_end(
+    tokens: &[PpToken],
+    i: usize,
+    from_text: bool,
+    map: Option<&SourceMap<'_>>,
+) -> Result<Option<usize>, String> {
+    let tok = &tokens[i];
+    let at = |msg| match map {
+        Some(map) => map.prefix(tok.location(), msg),
+        None => msg,
+    };
+    if tok.pragma_line {
+        let mut end = i + 1;
+        while end < tokens.len() && tokens[end].pragma_line && !tokens[end].starts_line {
+            end += 1;
+        }
+        if let [hash, keyword, body @ ..] = &tokens[i..end]
+            && hash.is_punct("#")
+            && is_ident(keyword, "pragma")
+        {
+            check_pragma(body).map_err(at)?;
+        }
+        return Ok(Some(end));
+    }
+    if from_text
+        && is_ident(tok, "_Pragma")
+        && let Some(rp) = find_matching_close(tokens, i + 1, "(", ")")
+    {
+        let bad_operand = || at("expected string literal inside `_Pragma(...)`".into());
+        if rp == i + 2 {
+            return Err(bad_operand());
+        }
+        let mut text = String::new();
+        for piece in &tokens[i + 2..rp] {
+            let part = destringize_pragma_literal(piece.spelling()).ok_or_else(bad_operand)?;
+            text.push_str(&part);
+        }
+        let body = lex_tokens_from_str(&text, "_Pragma").map_err(|e| at(e.to_string()))?;
+        check_pragma(&body).map_err(at)?;
+        return Ok(Some(rp + 1));
+    }
+    Ok(None)
+}
+
+/// Directives between adjacent asm strings or inside attributes are not operands. Only
+/// copy this small subrange if there is a directive; never copy an entire TU to filter it.
+fn operand_tokens<'a>(
+    tokens: &'a [PpToken],
+    from_text: bool,
+    map: Option<&SourceMap<'_>>,
+) -> Result<Cow<'a, [PpToken]>, String> {
+    let mut kept = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        if let Some(end) = directive_end(tokens, i, from_text, map)? {
+            kept.extend_from_slice(&tokens[start..i]);
+            start = end;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    if start == 0 {
+        return Ok(Cow::Borrowed(tokens));
+    }
+    kept.extend_from_slice(&tokens[start..]);
+    Ok(Cow::Owned(kept))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,37 +928,24 @@ fn apply_gnu_mode_to_decl(p1: &mut Vec<PpToken>, decl_start: usize, mode: GnuMod
     let Some(&first_w) = width_indices.first() else {
         return;
     };
-    let lead_sp = p1[first_w].leading_space;
     // Remove subsequent width tokens (`long long`, `long int`, etc.) in reverse order.
     for &extra in width_indices[1..].iter().rev() {
         p1.remove(extra);
     }
 
-    match mode {
-        GnuModeReplacement::Byte1 => {
-            if !has_unsigned && !has_signed {
-                p1[first_w] = mk_ident("signed", lead_sp);
-                p1.insert(first_w + 1, mk_ident("char", true));
-            } else {
-                p1[first_w] = mk_ident("char", lead_sp);
-            }
+    let word = match mode {
+        GnuModeReplacement::Byte1 if !has_unsigned && !has_signed => {
+            p1.insert(first_w + 1, mk_ident("char", true));
+            "signed"
         }
-        GnuModeReplacement::Half2 => {
-            p1[first_w] = mk_ident("short", lead_sp);
-        }
-        GnuModeReplacement::Word4 => {
-            p1[first_w] = mk_ident("int", lead_sp);
-        }
-        GnuModeReplacement::Dword8 => {
-            p1[first_w] = mk_ident("long", lead_sp);
-        }
-        GnuModeReplacement::Float4 => {
-            p1[first_w] = mk_ident("float", lead_sp);
-        }
-        GnuModeReplacement::Float8 => {
-            p1[first_w] = mk_ident("double", lead_sp);
-        }
-    }
+        GnuModeReplacement::Byte1 => "char",
+        GnuModeReplacement::Half2 => "short",
+        GnuModeReplacement::Word4 => "int",
+        GnuModeReplacement::Dword8 => "long",
+        GnuModeReplacement::Float4 => "float",
+        GnuModeReplacement::Float8 => "double",
+    };
+    p1[first_w].kind = PpTokenKind::Ident(word.into());
 }
 
 /// Extract all declared tag or declarator identifiers from a completed `;`-terminated declaration
@@ -868,12 +1075,8 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
     // 1. Collect leading template string literals.
     let mut pos = 0usize;
     let mut template = String::new();
-    let mut first_str_space = false;
     while pos < inner.len() {
         if let PpTokenKind::StringLit(lit) = &inner[pos].kind {
-            if pos == 0 {
-                first_str_space = inner[pos].leading_space;
-            }
             template.push_str(&decode_c_string_literal(lit));
             pos += 1;
         } else {
@@ -1051,7 +1254,10 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
     }
 
     let mut rebuilt = Vec::with_capacity(1 + stripped_tail.len());
-    rebuilt.push(mk_str_lit(&new_tmpl, first_str_space));
+    rebuilt.push(PpToken {
+        kind: mk_str_lit(&new_tmpl, false).kind,
+        ..inner[0].clone()
+    });
     rebuilt.extend(stripped_tail);
     Ok(rebuilt)
 }
@@ -1070,6 +1276,21 @@ pub fn normalize_tokens_for_ir_with_arch(
     is_cxx: bool,
     is_aarch64: bool,
 ) -> Result<NormalizedIrSource, String> {
+    // This legacy slice API predates the C++/CUDA distinction. Allow adjacent paired
+    // launch delimiters in C++ mode, but never recover `-E` spaces from a direct stream.
+    let language = if is_cxx { Language::Cuda } else { Language::C };
+    normalize(tokens, language, is_aarch64, false, None)
+}
+
+pub(super) fn normalize(
+    tokens: &[PpToken],
+    language: Language,
+    is_aarch64: bool,
+    from_text: bool,
+    map: Option<&mut SourceMap<'_>>,
+) -> Result<NormalizedIrSource, String> {
+    let is_cxx = language != Language::C;
+    let is_cuda = language == Language::Cuda;
     let mut p1: Vec<PpToken> = Vec::with_capacity(tokens.len());
     let mut top_level_asms: Vec<String> = Vec::new();
     let mut asm_symbol_renames: HashMap<String, String> = HashMap::new();
@@ -1080,7 +1301,7 @@ pub fn normalize_tokens_for_ir_with_arch(
     let mut brace_stack: Vec<BraceContext> = Vec::new();
     let mut paren_depth = 0i32;
     let mut bracket_depth = 0i32;
-    let mut cuda_lll_depth = 0u32;
+    let launches = is_cuda.then(|| cuda_launch_delimiters(tokens, from_text));
 
     // Tokens accumulated in the current statement/declaration at the active brace level.
     let mut cur_decl_tokens: Vec<PpToken> = Vec::new();
@@ -1095,81 +1316,48 @@ pub fn normalize_tokens_for_ir_with_arch(
     while i < n {
         let tok = &tokens[i];
 
-        // Inspect `#pragma ...` lines before dropping them so `#pragma pack(1)` is diagnosed!
-        if tok.pragma_line {
-            let line_start = i;
-            i += 1;
-            while i < n && tokens[i].pragma_line && !tokens[i].starts_line {
-                i += 1;
-            }
-            let pline = &tokens[line_start..i];
-            // Form: `#` `pragma` `pack` `(` ... `)`
-            if pline.len() >= 5
-                && pline[0].is_punct("#")
-                && is_ident(&pline[1], "pragma")
-                && is_ident(&pline[2], "pack")
-                && pline[3].is_punct("(")
-                && let Some(rp) = find_matching_close(pline, 3, "(", ")")
-            {
-                let args = &pline[4..rp];
-                let benign_reset =
-                    args.is_empty() || (args.len() == 1 && is_ident(&args[0], "pop"));
-                if !benign_reset {
-                    return Err(
-                        "unsupported `#pragma pack(...)`: `gpucc-ir` does not yet emit packed aggregate layouts"
-                            .to_string(),
-                    );
-                }
-            }
+        let at = |msg| match map.as_deref() {
+            Some(map) => map.prefix(tok.location(), msg),
+            None => msg,
+        };
+
+        if let Some(end) = directive_end(tokens, i, from_text, map.as_deref())? {
+            i = end;
             continue;
         }
 
-        // Re-fuse CUDA `<<<` / `>>>` triple-chevron kernel launch delimiters.
-        if tok.is_punct("<<")
-            && i + 1 < n
-            && tokens[i + 1].is_punct("<")
-            && !tokens[i + 1].leading_space
+        if (tok.is_punct("<<") || tok.is_punct(">>"))
+            && launches
+                .as_ref()
+                .is_some_and(|indices| indices.contains(&i))
         {
-            let fused = PpToken::new(
-                PpTokenKind::Punct("<<<".to_string()),
-                tok.leading_space,
-                tok.starts_line,
-                tok.line,
-            );
+            let mut fused = tok.clone();
+            fused.kind = PpTokenKind::Punct(if tok.is_punct("<<") { "<<<" } else { ">>>" }.into());
             cur_decl_tokens.push(fused.clone());
             p1.push(fused);
-            cuda_lll_depth += 1;
-            i += 2;
-            continue;
-        }
-        if cuda_lll_depth > 0
-            && tok.is_punct(">>")
-            && i + 1 < n
-            && tokens[i + 1].is_punct(">")
-            && !tokens[i + 1].leading_space
-        {
-            let fused = PpToken::new(
-                PpTokenKind::Punct(">>>".to_string()),
-                tok.leading_space,
-                tok.starts_line,
-                tok.line,
-            );
-            cur_decl_tokens.push(fused.clone());
-            p1.push(fused);
-            cuda_lll_depth -= 1;
             i += 2;
             continue;
         }
 
-        // Inspect & canonicalize GNU `__attribute__((...))` / `__attribute((...))`.
-        if is_any_attr_kw(tok)
-            && i + 1 < n
-            && tokens[i + 1].is_punct("(")
-            && let Some(close) = find_matching_close(tokens, i + 1, "(", ")")
+        // Canonicalize both `__attribute__((...))` and C23 / C++11 `[[...]]`.
+        let attr = if is_any_attr_kw(tok) {
+            find_matching_close(tokens, i + 1, "(", ")").map(|close| (close, close))
+        } else if tok.is_punct("[")
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.is_punct("[") && !t.leading_whitespace())
         {
-            let eff = analyze_attribute_body(&tokens[i + 2..close], &cur_decl_tokens);
+            find_matching_close(tokens, i, "[", "]")
+                .filter(|&close| close >= i + 3 && tokens[close - 1].is_punct("]"))
+                .map(|close| (close - 1, close))
+        } else {
+            None
+        };
+        if let Some((end, close)) = attr {
+            let body = operand_tokens(&tokens[i + 2..end], from_text, map.as_deref())?;
+            let eff = analyze_attribute_body(&body, &cur_decl_tokens);
             if let Some(err) = eff.hard_error {
-                return Err(err);
+                return Err(at(err));
             }
             if let Some(mode) = eff.mode {
                 apply_gnu_mode_to_decl(&mut p1, decl_p1_start, mode);
@@ -1178,7 +1366,13 @@ pub fn normalize_tokens_for_ir_with_arch(
                 && cur_decl_tokens
                     .last()
                     .is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
-            for vt in eff.emit_preserved_decl_attr_tokens(is_cxx, after_c_record_kw) {
+            for mut vt in eff.emit_preserved_decl_attr_tokens(is_cxx, after_c_record_kw) {
+                if vt.file_id == gpucc_preproc::FileId::SYNTHETIC {
+                    vt.file_id = tok.file_id;
+                    vt.line = tok.line;
+                    vt.col = tok.col;
+                    vt.is_system_header = tok.is_system_header;
+                }
                 cur_decl_tokens.push(vt.clone());
                 p1.push(vt);
             }
@@ -1188,36 +1382,6 @@ pub fn normalize_tokens_for_ir_with_arch(
                 cur_decl_hazard = Some(haz);
             }
             i = close + 1;
-            continue;
-        }
-
-        // Inspect & canonicalize C23 / C++11 `[[ ... ]]` attributes.
-        if tok.is_punct("[")
-            && i + 1 < n
-            && tokens[i + 1].is_punct("[")
-            && !tokens[i + 1].leading_space
-            && let Some(outer_close) = find_matching_close(tokens, i, "[", "]")
-            && outer_close >= i + 3
-            && tokens[outer_close - 1].is_punct("]")
-        {
-            let eff = analyze_attribute_body(&tokens[i + 2..outer_close - 1], &cur_decl_tokens);
-            if let Some(err) = eff.hard_error {
-                return Err(err);
-            }
-            let after_c_record_kw = !is_cxx
-                && cur_decl_tokens
-                    .last()
-                    .is_some_and(|t| is_ident(t, "struct") || is_ident(t, "union"));
-            for vt in eff.emit_preserved_decl_attr_tokens(is_cxx, after_c_record_kw) {
-                cur_decl_tokens.push(vt.clone());
-                p1.push(vt);
-            }
-            if let Some(haz) = eff.layout_hazard
-                && cur_decl_hazard.is_none()
-            {
-                cur_decl_hazard = Some(haz);
-            }
-            i = outer_close + 1;
             continue;
         }
 
@@ -1236,7 +1400,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                 cur_stmt_saw_register = true;
             }
             if s == "__inline" || s == "__inline__" {
-                let inl = mk_ident("inline", tok.leading_space);
+                let inl = replace_ident(tok, "inline");
                 cur_decl_tokens.push(inl.clone());
                 p1.push(inl);
             }
@@ -1253,14 +1417,19 @@ pub fn normalize_tokens_for_ir_with_arch(
                 after_kw += 1;
             }
             if after_kw < n && is_ident(&tokens[after_kw], "goto") {
-                return Err("unsupported `asm goto` statement".to_string());
+                return Err(at("unsupported `asm goto` statement".to_string()));
             }
 
             if after_kw < n
                 && tokens[after_kw].is_punct("(")
                 && let Some(close_paren) = find_matching_close(tokens, after_kw, "(", ")")
             {
-                let inner_slice = &tokens[after_kw + 1..close_paren];
+                let operands = operand_tokens(
+                    &tokens[after_kw + 1..close_paren],
+                    from_text,
+                    map.as_deref(),
+                )?;
+                let inner_slice = operands.as_ref();
                 let is_pure_string_asm = !inner_slice.is_empty()
                     && inner_slice
                         .iter()
@@ -1291,8 +1460,10 @@ pub fn normalize_tokens_for_ir_with_arch(
                     if cur_decl_tokens.is_empty() {
                         // Top-level module `asm("...");` block for `gpucc-as`.
                         if !is_pure_string_asm {
-                            return Err("top-level `asm(...)` must contain only string literal(s)"
-                                .to_string());
+                            return Err(at(
+                                "top-level `asm(...)` must contain only string literal(s)"
+                                    .to_string(),
+                            ));
                         }
                         let asm_body = decode_pure_strings();
                         let mut rem_asm_lines: Vec<&str> = Vec::new();
@@ -1341,20 +1512,20 @@ pub fn normalize_tokens_for_ir_with_arch(
                     } else {
                         // Declaration / definition asm-label rename: `int foo(int) __asm__("bar")`.
                         if has_volatile || !is_pure_string_asm {
-                            return Err(
+                            return Err(at(
                                 "malformed `__asm__(\"symbol\")` label on declaration".to_string()
-                            );
+                            ));
                         }
                         let target_sym = decode_pure_strings();
                         let Some(decl_name) = extract_declarator_name(&cur_decl_tokens) else {
-                            return Err(format!(
+                            return Err(at(format!(
                                 "cannot determine declarator name for `__asm__(\"{target_sym}\")` label"
-                            ));
+                            )));
                         };
                         if target_sym.is_empty() {
-                            return Err(format!(
+                            return Err(at(format!(
                                 "empty `__asm__(\"\")` symbol label on `{decl_name}`"
-                            ));
+                            )));
                         }
                         let in_extern_c = !is_cxx
                             || extern_c_single_decl
@@ -1369,17 +1540,17 @@ pub fn normalize_tokens_for_ir_with_arch(
                     }
                 } else if in_fn_scope {
                     if cur_stmt_saw_register && !has_volatile && is_pure_string_asm {
-                        return Err(
+                        return Err(at(
                             "unsupported local pinned register variable (`register ... __asm__(\"...\")`): hardware-pinned register variables are not supported by `gpucc-ir`"
                                 .to_string(),
-                        );
+                        ));
                     }
                     if cur_stmt_starts_with_extern && !has_volatile && is_pure_string_asm {
                         let target_sym = decode_pure_strings();
                         let Some(decl_name) = extract_declarator_name(&cur_decl_tokens) else {
-                            return Err(format!(
+                            return Err(at(format!(
                                 "cannot determine local extern declarator name for `__asm__(\"{target_sym}\")`"
-                            ));
+                            )));
                         };
                         asm_symbol_renames.insert(decl_name, target_sym);
                         i = close_paren + 1;
@@ -1387,8 +1558,9 @@ pub fn normalize_tokens_for_ir_with_arch(
                     }
                     // Function-level inline `asm [volatile] (...)` statement: keep intact
                     // (normalizing `[sym]` symbolic operand names if present)!
-                    let norm_inner = normalize_inline_asm_symbolic_operands(inner_slice)?;
-                    p1.push(mk_ident("asm", tok.leading_space));
+                    let norm_inner =
+                        normalize_inline_asm_symbolic_operands(inner_slice).map_err(at)?;
+                    p1.push(replace_ident(tok, "asm"));
                     if has_volatile {
                         p1.push(mk_ident("volatile", true));
                     }
@@ -1409,7 +1581,7 @@ pub fn normalize_tokens_for_ir_with_arch(
             && is_ident(&tokens[i + 2], "nullptr")
             && tokens[i + 3].is_punct(")")
         {
-            let v = mk_ident("void", tok.leading_space);
+            let v = replace_ident(tok, "void");
             let s = mk_punct("*", true);
             cur_decl_tokens.push(v.clone());
             cur_decl_tokens.push(s.clone());
@@ -1424,20 +1596,20 @@ pub fn normalize_tokens_for_ir_with_arch(
             match ident.as_str() {
                 "__builtin_va_list" => {
                     if is_cxx {
-                        let v = mk_ident("void", tok.leading_space);
+                        let v = replace_ident(tok, "void");
                         let s = mk_punct("*", true);
                         cur_decl_tokens.push(v.clone());
                         cur_decl_tokens.push(s.clone());
                         p1.push(v);
                         p1.push(s);
                     } else {
-                        let va_ty = mk_ident(
+                        let va_ty = replace_ident(
+                            tok,
                             if is_aarch64 {
                                 "__gpucc_aarch64_va_list"
                             } else {
                                 "__gpucc_x86_64_va_list"
                             },
-                            tok.leading_space,
                         );
                         cur_decl_tokens.push(va_ty.clone());
                         p1.push(va_ty);
@@ -1446,7 +1618,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                     continue;
                 }
                 "_Float16" | "_Float32" => {
-                    let f = mk_ident("float", tok.leading_space);
+                    let f = replace_ident(tok, "float");
                     cur_decl_tokens.push(f.clone());
                     p1.push(f);
                     i += 1;
@@ -1458,7 +1630,11 @@ pub fn normalize_tokens_for_ir_with_arch(
                     // size / alignment of `long double` and rejects every value use, so these can
                     // never silently degrade to `double`.
                     for (k, word) in ["long", "double"].into_iter().enumerate() {
-                        let t = mk_ident(word, k == 1 || tok.leading_space);
+                        let mut t = replace_ident(tok, word);
+                        if k == 1 {
+                            t.leading_space = true;
+                            t.starts_line = false;
+                        }
                         cur_decl_tokens.push(t.clone());
                         p1.push(t);
                     }
@@ -1467,7 +1643,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                 }
                 "_Float64" | "_Float32x" | "_Float64x" | "_Float128" | "_Float128x"
                 | "__float128" => {
-                    let d = mk_ident("double", tok.leading_space);
+                    let d = replace_ident(tok, "double");
                     cur_decl_tokens.push(d.clone());
                     p1.push(d);
                     i += 1;
@@ -1490,7 +1666,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                     }
                     uses_int128 = true;
                     for t in [
-                        mk_ident("struct", tok.leading_space),
+                        replace_ident(tok, "struct"),
                         mk_ident("__gpucc_int128", true),
                     ] {
                         cur_decl_tokens.push(t.clone());
@@ -1500,14 +1676,14 @@ pub fn normalize_tokens_for_ir_with_arch(
                     continue;
                 }
                 "__int128" | "__int128_t" => {
-                    let l = mk_ident("long", tok.leading_space);
+                    let l = replace_ident(tok, "long");
                     cur_decl_tokens.push(l.clone());
                     p1.push(l);
                     i += 1;
                     continue;
                 }
                 "__uint128_t" => {
-                    let u = mk_ident("unsigned", tok.leading_space);
+                    let u = replace_ident(tok, "unsigned");
                     let l = mk_ident("long", true);
                     cur_decl_tokens.push(u.clone());
                     cur_decl_tokens.push(l.clone());
@@ -1535,8 +1711,12 @@ pub fn normalize_tokens_for_ir_with_arch(
             } else {
                 "signed"
             };
-            let t0 = mk_ident(sign_kw, tok.leading_space);
-            let t1 = mk_ident(w0, true);
+            let mut t0 = replace_ident(&tokens[i + 1], sign_kw);
+            t0.leading_space = tok.leading_space;
+            t0.starts_line = tok.starts_line;
+            let mut t1 = tok.clone();
+            t1.leading_space = true;
+            t1.starts_line = false;
             cur_decl_tokens.push(t0.clone());
             cur_decl_tokens.push(t1.clone());
             p1.push(t0);
@@ -1627,7 +1807,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                         if is_system_reserved_ident(tn) {
                             tainted_layout_idents.insert(tn.clone(), haz);
                         } else {
-                            return Err(haz);
+                            return Err(at(haz));
                         }
                     } else {
                         // Anonymous `struct __attribute__((packed)) { ... } Alias;` -> keep hazard until `;`.
@@ -1706,7 +1886,7 @@ pub fn normalize_tokens_for_ir_with_arch(
                         tainted_layout_idents.insert(dn, haz.clone());
                     }
                 } else {
-                    return Err(haz);
+                    return Err(at(haz));
                 }
             }
 
@@ -1780,7 +1960,7 @@ pub fn normalize_tokens_for_ir_with_arch(
     };
 
     Ok(NormalizedIrSource {
-        source: render_tokens_to_text(&final_tokens),
+        source: render_ir_source(&final_tokens, map),
         top_level_asms,
         asm_symbol_renames,
         cxx_asm_symbol_renames,

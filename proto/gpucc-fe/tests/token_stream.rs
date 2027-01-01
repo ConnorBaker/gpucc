@@ -274,3 +274,283 @@ fn consumes_token_kinds_not_a_relexed_spelling_and_preserves_provenance() {
     );
     assert_eq!(stream.tokens, before);
 }
+
+fn compare_normalization(source: &str, language: Language) -> NormalizedIrSource {
+    let opts = NormalizeOptions {
+        language,
+        target: TargetArch::AArch64,
+    };
+    let pp = preprocess(opts);
+    let path = Path::new("input");
+    let stream = pp.preprocess_tokens_str(source, path).unwrap();
+    let direct = normalize_token_stream(&stream, opts).unwrap();
+    let text = opts.normalize_text(&stream.render_text(), "out.i").unwrap();
+    assert_eq!(direct, text, "{language:?}: {source}");
+    direct
+}
+
+#[test]
+fn preprocessing_punctuators_and_opaque_tokens_keep_their_boundaries() {
+    let text = "a...b p->*m a<=>b x<<=1; x>>=2; a##b ns::f @";
+    let norm = compare_normalization(text, Language::Cxx);
+    let kinds = |src: &str| {
+        gpucc_preproc::lex_tokens_from_str(src, "in.cc")
+            .unwrap()
+            .into_iter()
+            .map(|t| t.kind)
+            .collect::<Vec<_>>()
+    };
+    let tokens = kinds(&norm.source);
+    assert_eq!(tokens, kinds(text));
+    for punct in ["...", "->*", "<=>", "<<=", ">>=", "##", "::"] {
+        assert!(tokens.contains(&PpTokenKind::Punct(punct.into())));
+    }
+    assert!(tokens.contains(&PpTokenKind::Other("@".into())));
+}
+
+#[test]
+fn expansion_boundaries_cannot_create_operators_comments_digraphs_or_numbers() {
+    let norm = compare_normalization(
+        r#"
+#define KEEP(x) x
+KEEP(-)- KEEP(+)+ KEEP(/)* KEEP(/)/ KEEP(0x1e)+2 KEEP(0x1p)-3
+KEEP(<)::T KEEP(<)% KEEP(:)> KEEP(%)> KEEP(->)* KEEP(<=)> KEEP(L)"s"
++
++
+Foo<Bar<T>> nested;
+"#,
+        Language::Cxx,
+    );
+    for expected in [
+        "- -",
+        "+ +",
+        "/ *",
+        "/ /",
+        "0x1e +2",
+        "0x1p -3",
+        "< ::T",
+        "< %",
+        ": >",
+        "% >",
+        "-> *",
+        "<= >",
+        "L \"s\"",
+        "+\n+",
+        "Foo<Bar<T>>",
+    ] {
+        assert!(
+            norm.source.contains(expected),
+            "missing {expected:?} in {:?}",
+            norm.source
+        );
+    }
+}
+
+#[test]
+fn prefixed_literals_multiline_concatenation_statement_expressions_and_attributes() {
+    let norm = compare_objects(
+        r#"
+struct [[gnu::packed]] Packet { char tag; int value; };
+int named(int) __asm__("new_"
+                       "name");
+asm(".data\n"
+    ".long 100");
+const char s[] = u8"one"
+                 "two";
+int f(int x) {
+    return named(({ int n = x; n + sizeof(struct Packet); }))
+           + sizeof(s) + sizeof(L"L"
+                                 "a") + sizeof(u"b") + sizeof(U"c") + L'z' + u'a' + U'c';
+}
+"#,
+        Language::C,
+    );
+    assert_eq!(norm.asm_symbol_renames["named"], "new_name");
+    assert_eq!(norm.top_level_asms, [".data\n.long 100"]);
+    for expected in [
+        "__packed__",
+        "u8\"one\"\n\"two\"",
+        "L\"L\"\n\"a\"",
+        "u\"b\"",
+        "U\"c\"",
+        "L'z'",
+        "u'a'",
+        "U'c'",
+        "({",
+    ] {
+        assert!(
+            norm.source.contains(expected),
+            "{expected}: {}",
+            norm.source
+        );
+    }
+}
+
+#[test]
+fn raw_and_utf8_literals_in_asm_metadata_are_decoded_without_relexing() {
+    let norm = compare_normalization(
+        r#"asm(R"body(.data
+.long 1)body");
+extern "C" int f() __asm__(R"(raw_)" "sym");
+extern "C" int g() __asm__("\é");"#,
+        Language::Cxx,
+    );
+    assert_eq!(norm.top_level_asms, [".data\n.long 1"]);
+    assert_eq!(norm.asm_symbol_renames["f"], "raw_sym");
+    assert_eq!(norm.asm_symbol_renames["g"], "é");
+}
+
+#[test]
+fn launch_recovery_does_not_join_operators_or_unrelated_angles() {
+    let operators = "obj.operator<<<int>(x); obj.operator<< <X<Y<int>> >(x); a<<\n<g,b>>\n>(x);";
+    for lang in [Language::Cxx, Language::Cuda] {
+        let norm = compare_normalization(operators, lang);
+        assert!(!norm.source.contains("<<<"), "{}", norm.source);
+        assert!(!norm.source.contains(">>>"), "{}", norm.source);
+    }
+    let launch = compare_normalization("k<T><<<g, b>>>(x); A<B<C<D>>> nested;", Language::Cuda);
+    assert!(launch.source.contains("k<T><<<g, b>>>(x)"));
+    assert!(launch.source.contains("A<B<C<D>> >"));
+}
+
+#[test]
+fn cuda_config_templates_and_macro_launch_delimiters_are_distinct() {
+    let norm = compare_objects(
+        r#"
+template<typename T> struct Box { T t; };
+template<typename T> constexpr int size_of() { return sizeof(T); }
+__global__ void k(int *p) { p[threadIdx.x] = 42; }
+#define LAUNCH(a,b) <<<a,b>>>
+void launch(int *x, int grid) { k LAUNCH(grid, size_of<Box<Box<int>>>())(x); }
+"#,
+        Language::Cuda,
+    );
+    assert!(
+        norm.source
+            .contains("<<<grid,size_of<Box<Box<int>> >()>>>(x)"),
+        "{}",
+        norm.source
+    );
+    let ptx = emit(&norm, "test.cu", TargetArch::Ptx).unwrap();
+    assert!(String::from_utf8_lossy(&ptx).contains(".entry"));
+    // Only preprocessed text needs to undo the preprocessor's spacing guards. An actual
+    // space on a direct-stream token must not be treated as part of a launch delimiter.
+    let opts = NormalizeOptions {
+        language: Language::Cuda,
+        target: TargetArch::Ptx,
+    };
+    let stream = preprocess(opts)
+        .preprocess_tokens_str("k<< <grid,block>> >(x);", Path::new("x.cu"))
+        .unwrap();
+    let direct = normalize_token_stream(&stream, opts).unwrap();
+    assert_eq!(direct.source, "k<< <grid,block>> >(x);\n");
+}
+
+#[test]
+fn pragma_operator_and_directive_spellings_check_pack_before_dropping_it() {
+    for spelling in [
+        "#pragma pack(push, 1)",
+        "%:pragma pack(1)",
+        "_Pragma(\"pack(1)\")",
+    ] {
+        let err = normalize_gnu_c_source(spelling).unwrap_err();
+        assert!(err.contains("#pragma pack"), "{err}");
+    }
+    assert_eq!(
+        normalize_gnu_c_source("_Pragma(\"pack(pop)\") int x;")
+            .unwrap()
+            .source,
+        "int x;\n"
+    );
+}
+
+#[test]
+fn directives_inside_rewritten_operands_are_not_skipped_or_used_as_strings() {
+    let norm = compare_normalization(
+        "extern int f(void) __asm__(\"fu\"\n#pragma pack(pop)\n \"nc\");",
+        Language::C,
+    );
+    assert_eq!(norm.asm_symbol_renames["f"], "func");
+    let asm =
+        normalize_gnu_c_source("asm(\".text\\n\"\n# 42 \"generated.h\"\n\".data\");").unwrap();
+    assert_eq!(asm.top_level_asms, [".text\n.data"]);
+    let opts = NormalizeOptions {
+        language: Language::C,
+        target: TargetArch::X86_64,
+    };
+    let stream = preprocess(opts)
+        .preprocess_tokens_str(
+            "struct __attribute__((\n#pragma pack(1)\npacked)) S { char c; int i; };",
+            Path::new("pack.c"),
+        )
+        .unwrap();
+    let error = normalize_token_stream(&stream, opts).unwrap_err();
+    assert!(error.contains("#pragma pack"));
+    assert_eq!(
+        error,
+        opts.normalize_text(&stream.render_text(), "pack.i")
+            .unwrap_err()
+    );
+}
+
+#[test]
+fn source_map_tracks_rewrites_system_headers_and_line_markers() {
+    let opts = NormalizeOptions {
+        language: Language::C,
+        target: TargetArch::AArch64,
+    };
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::default()
+            .with_nostdlibinc()
+            .add_isystem("/sys"),
+    );
+    let header = "#line 73 \"mapped.h\"\n__extension__ _Float32    declared;\n\nint f(void) { return missing; }\n";
+    pp.cache()
+        .insert_virtual_file("/sys/test.h", header.as_bytes());
+    let stream = pp
+        .preprocess_tokens_str("#include <test.h>\nint root;", Path::new("source.c"))
+        .unwrap();
+    let (direct, stream_map) = opts.normalize_stream_with_map(&stream).unwrap();
+    assert_eq!(direct, normalize_token_stream(&stream, opts).unwrap());
+    let text = format!("# 1 \"/sys/test.h\" 1 3\n{header}# 2 \"source.c\" 2\nint root;");
+    let (fallback, text_map) = opts.normalize_text_with_map(&text, "source.i").unwrap();
+    assert_eq!(direct, fallback);
+    for map in [stream_map, text_map] {
+        assert_eq!(map.location_at(direct.source.len() + 1), None);
+        for (word, name, line, col, system) in [
+            ("float", "mapped.h", 73, 15, true),
+            ("declared", "mapped.h", 73, 27, true),
+            ("missing", "mapped.h", 75, 22, true),
+            ("root", "source.c", 2, 5, false),
+        ] {
+            let loc = map.location_at(direct.source.find(word).unwrap()).unwrap();
+            assert_eq!(map.logical_name(loc.file_id), name);
+            assert_eq!(
+                (loc.line, loc.col, loc.is_system_header),
+                (line, col, system),
+                "{word}"
+            );
+        }
+        let error = emit(&direct, "source.c", opts.target).unwrap_err();
+        assert_eq!(
+            map.annotate_ir_error(&direct.source, error),
+            "mapped.h:75:22: undefined identifier `missing`"
+        );
+    }
+}
+
+#[test]
+fn ambiguous_errors_do_not_guess_a_header() {
+    let opts = NormalizeOptions {
+        language: Language::C,
+        target: TargetArch::AArch64,
+    };
+    let (norm, map) = opts
+        .normalize_text_with_map(
+            "#line 9 \"a.h\"\nint a(){return missing;}\n#line 5 \"b.h\"\nint b(){return missing;}",
+            "main.i",
+        )
+        .unwrap();
+    let error = emit(&norm, "main.c", opts.target).unwrap_err();
+    assert_eq!(map.annotate_ir_error(&norm.source, error.clone()), error);
+}

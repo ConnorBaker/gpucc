@@ -42,7 +42,7 @@ use gpucc_driver::{
     link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
 };
 use gpucc_fe::gnu_norm::render_asm_tokens_to_text;
-use gpucc_fe::{Language, NormalizeOptions, NormalizedIrSource, normalize_token_stream};
+use gpucc_fe::{Language, NormalizeOptions, NormalizedIrSource, SourceMap};
 use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
 use gpucc_ir::cuda_abi::{
@@ -54,7 +54,7 @@ use gpucc_ir::host_inline_asm::{
     prune_unreferenced_host_externs, synthesize_weak_cudart_registration_stub,
 };
 use gpucc_ir::{
-    EmitOptions, TargetArch as IrTargetArch, compile_pipeline_for_target,
+    CompiledPipeline, EmitOptions, TargetArch as IrTargetArch, compile_pipeline_for_target,
     compile_pipeline_with_options, emit_cuda_host_elf_with_asm,
     emit_target_artifact_with_asm_and_backend,
 };
@@ -62,7 +62,7 @@ use gpucc_ld::{
     IcfMode, InputSpec, LinkStats, MappedInput, SealedMemfd, link_input_specs_named,
     resolve_library_in_dirs,
 };
-use gpucc_preproc::{HeaderCache, PpToken, PreprocTokenStream, Preprocessor, tokens_would_fuse};
+use gpucc_preproc::{HeaderCache, PreprocTokenStream, Preprocessor, tokens_would_fuse};
 use gpucc_vk::VulkanComputeEngine;
 use gpucc_vk::device::VulkanInstance;
 use gpucc_vk::monoid::LexEndo16;
@@ -70,7 +70,8 @@ use gpucc_vk::monoid::LexEndo16;
 use crate::toolchain::{
     DriverEarlyOutcome, DriverEnv, NgDriverInvocation, OrderedDriverItem, SourceInputKind,
     build_link_plan, build_tu_preproc_config_in_cwd, invocation_from_legacy_options,
-    parse_driver_argv, record_nix_store_rpath_for_lib, resolve_effective_standard,
+    join_cwd_preserving_curdir, parse_driver_argv, record_nix_store_rpath_for_lib,
+    resolve_effective_standard,
 };
 
 #[derive(Debug, Clone)]
@@ -231,7 +232,7 @@ fn try_assemble_ptx_with_ptxas(
 
 /// Optional zero-copy Vulkan 1.4 `UnifiedBuffer<LexEndo16>` lexical pre-scan over all TU bytes.
 fn run_optional_vulkan_zero_copy_prescan(
-    tus: &[PreprocessedTuEntry<PreprocTokenStream>],
+    tus: &[PreprocessedTuEntry],
 ) -> Result<(usize, String), String> {
     let inst = VulkanInstance::new()?;
     let probes = inst.probe_devices()?;
@@ -343,39 +344,112 @@ pub fn execute_build(opts: &NgBuildOptions) -> Result<NgBuildReport, String> {
 }
 
 #[derive(Debug)]
-pub(crate) struct PreprocessedTuEntry<T = Vec<PpToken>> {
+pub(crate) struct PreprocessedTuEntry {
     pub(crate) order_idx: usize,
     pub(crate) path: PathBuf,
     pub(crate) kind: SourceInputKind,
     pub(crate) is_cxx: bool,
     pub(crate) digest: ContentDigest128,
-    // Text-only inputs, assembly, `-E`, or the resident daemon's prescan buffer. Empty
-    // for ordinary C/C++/CUDA compilations, including the optional Vulkan prescan.
+    // Text-only inputs, assembly, or `-E`. Empty for ordinary C/C++/CUDA compilations,
+    // including the optional Vulkan prescan.
     pub(crate) raw_preproc_text: String,
-    pub(crate) preproc_tokens: Option<T>,
+    pub(crate) preproc_tokens: Option<PreprocTokenStream>,
     pub(crate) dep_includes: Vec<DepInclude>,
 }
 
-/// The command-line driver keeps full token provenance. The daemon already owns a bare
-/// token vector alongside its coalesced prescan text; never lex that text a second time.
-pub(crate) trait ExpandedTokens {
-    fn normalize(&self, opts: NormalizeOptions) -> Result<NormalizedIrSource, String>;
+/// Shared ingestion for local and resident compilation. Only daemon clients supply a
+/// working directory: the local driver keeps the original path (including stdin `-`).
+struct TuPreprocessor<'a> {
+    inv: &'a NgDriverInvocation,
+    env: &'a DriverEnv,
+    cwd: Option<&'a Path>,
+    cache: &'a Arc<HeaderCache>,
+    sm_number: u32,
+    effective_pic: bool,
 }
 
-impl ExpandedTokens for PreprocTokenStream {
-    fn normalize(&self, opts: NormalizeOptions) -> Result<NormalizedIrSource, String> {
-        normalize_token_stream(self, opts)
+impl TuPreprocessor<'_> {
+    fn ingest(
+        &self,
+        order_idx: usize,
+        path: &Path,
+        kind: SourceInputKind,
+        explicit_lang: Option<&str>,
+    ) -> Result<PreprocessedTuEntry, String> {
+        let parsed = &self.inv.parsed;
+        let resolved = self.cwd.map(|cwd| join_cwd_preserving_curdir(cwd, path));
+        let fs_path = resolved.as_deref().unwrap_or(path);
+        let blob = self
+            .cache
+            .read_blob(fs_path)
+            .map_err(|e| format!("cannot read input `{}`: {e}", path.display()))?;
+        let eff_std = resolve_effective_standard(parsed, path, kind, explicit_lang);
+        let is_cxx = kind.is_cuda()
+            || matches!(
+                kind,
+                SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx
+            )
+            || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
+        let mut tu = PreprocessedTuEntry {
+            order_idx,
+            path: path.to_owned(),
+            kind,
+            is_cxx,
+            digest: blob.digest,
+            raw_preproc_text: String::new(),
+            preproc_tokens: None,
+            dep_includes: Vec::new(),
+        };
+        if !kind.needs_preproc() {
+            tu.raw_preproc_text = std::str::from_utf8(&blob.bytes)
+                .map_err(|e| format!("input `{}` is not valid UTF-8: {e}", path.display()))?
+                .to_string();
+            return Ok(tu);
+        }
+
+        let (config, mapper) = build_tu_preproc_config_in_cwd(
+            self.inv,
+            self.env,
+            self.cwd,
+            path,
+            kind,
+            explicit_lang,
+            self.sm_number,
+            self.effective_pic,
+        );
+        let mut stream = Preprocessor::new(config, Arc::clone(self.cache))
+            .preprocess_tokens_file(fs_path)
+            .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
+        if parsed.depfile.enabled {
+            tu.dep_includes = mapper.map_dep_includes(&stream.to_driver_dep_includes());
+            if parsed.depfile.preprocess_only {
+                return Ok(tu);
+            }
+        }
+        let local_cwd = if self.cwd.is_none() && !mapper.rel_pre_includes().is_empty() {
+            std::env::current_dir().ok()
+        } else {
+            None
+        };
+        if let Some(cwd) = self.cwd.or(local_cwd.as_deref()) {
+            daemon::strip_daemon_cwd_from_file_tokens(
+                cwd,
+                path,
+                &mapper,
+                &blob.bytes,
+                &mut stream.tokens,
+            );
+        }
+        tu.set_input(stream, parsed.preprocess_only);
+        Ok(tu)
     }
 }
 
-impl ExpandedTokens for Vec<PpToken> {
-    fn normalize(&self, opts: NormalizeOptions) -> Result<NormalizedIrSource, String> {
-        opts.normalize_tokens(self)
-    }
-}
-
-impl<T: ExpandedTokens> PreprocessedTuEntry<T> {
-    fn prepare(&self, target: IrTargetArch) -> Result<(String, NormalizedIrSource), String> {
+impl PreprocessedTuEntry {
+    fn prepare(
+        &self,
+        target: IrTargetArch,
+    ) -> Result<(String, NormalizedIrSource, SourceMap<'_>), String> {
         let language = if self.kind.is_cuda() {
             Language::Cuda
         } else if self.is_cxx {
@@ -384,15 +458,31 @@ impl<T: ExpandedTokens> PreprocessedTuEntry<T> {
             Language::C
         };
         let opts = NormalizeOptions { language, target };
-        let norm = match &self.preproc_tokens {
-            Some(tokens) => tokens.normalize(opts)?,
-            None => opts.normalize_text(&self.raw_preproc_text, &self.path.to_string_lossy())?,
+        let (norm, map) = match &self.preproc_tokens {
+            Some(stream) => opts.normalize_stream_with_map(stream)?,
+            None => {
+                opts.normalize_text_with_map(&self.raw_preproc_text, &self.path.to_string_lossy())?
+            }
         };
-        Ok((opts.ir_filename(&self.path), norm))
+        Ok((opts.ir_filename(&self.path), norm, map))
     }
-}
 
-impl PreprocessedTuEntry<PreprocTokenStream> {
+    fn compile<B: gpucc_ir::algebra::ComputeBackend>(
+        &self,
+        target: IrTargetArch,
+        fe_opts: &FrontendOptions,
+        backend: &B,
+    ) -> Result<(CompiledPipeline, NormalizedIrSource), String> {
+        let (name, norm, map) = self.prepare(target)?;
+        let pipe = compile_pipeline_with_options(
+            &[(name.as_str(), norm.source.as_str())],
+            backend,
+            fe_opts,
+        )
+        .map_err(|e| map.annotate_ir_error(&norm.source, e))?;
+        Ok((pipe, norm))
+    }
+
     /// Retain just the input needed by the next phase. The assembler and `-E` need text;
     /// the C/C++/CUDA frontend consumes the expanded tokens and their file table directly.
     fn set_input(&mut self, mut stream: PreprocTokenStream, preprocess_only: bool) {
@@ -433,7 +523,7 @@ impl PreprocessedTuEntry<PreprocTokenStream> {
 }
 
 pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
-    tu: &PreprocessedTuEntry<impl ExpandedTokens>,
+    tu: &PreprocessedTuEntry,
     ir_arch: IrTargetArch,
     fe_opts: &FrontendOptions,
     backend: &B,
@@ -444,15 +534,9 @@ pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
             .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
     } else {
         let label = tu.path.to_string_lossy();
-        let (virt_name, norm) = tu
-            .prepare(ir_arch)
+        let (mut pipe, norm) = tu
+            .compile(ir_arch, fe_opts, backend)
             .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
-        let mut pipe = compile_pipeline_with_options(
-            &[(virt_name.as_str(), norm.source.as_str())],
-            backend,
-            fe_opts,
-        )
-        .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
         if ir_arch != IrTargetArch::Ptx {
             let _ = lower_tu_host_asm_module(
                 Some(&pipe.hir),
@@ -472,14 +556,14 @@ pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
 }
 
 pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
-    tus: &[PreprocessedTuEntry<impl ExpandedTokens>],
+    tus: &[PreprocessedTuEntry],
     nvcc_phase: NvccPhase,
     gencodes: &[GencodeSpec],
     ptxas_bin: Option<&Path>,
     gpu_rdc: bool,
     backend: &B,
 ) -> Result<(Vec<u8>, usize, &'static str), String> {
-    let mut norm_holder: Vec<(String, String)> = Vec::with_capacity(tus.len());
+    let mut norm_holder = Vec::with_capacity(tus.len());
     for tu in tus {
         if tu.kind.is_assembly() {
             return Err(format!(
@@ -487,16 +571,28 @@ pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
                 tu.path.display()
             ));
         }
-        let (virt, norm) = tu
+        let (virt, norm, map) = tu
             .prepare(IrTargetArch::Ptx)
             .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
-        norm_holder.push((virt, norm.source));
+        norm_holder.push((virt, norm.source, map));
     }
     let refs: Vec<(&str, &str)> = norm_holder
         .iter()
-        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .map(|(n, s, _)| (n.as_str(), s.as_str()))
         .collect();
-    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend)?;
+    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend).map_err(|e| {
+        // In a multi-TU batch only attribute errors which name their TU unambiguously.
+        let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
+            norm_holder.len() == 1 || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
+        });
+        if let Some((_, source, map)) = candidates.next()
+            && candidates.next().is_none()
+        {
+            map.annotate_ir_error(source, e)
+        } else {
+            e
+        }
+    })?;
 
     match nvcc_phase {
         NvccPhase::Fatbin => {
@@ -528,7 +624,7 @@ pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
-    tu: &PreprocessedTuEntry<impl ExpandedTokens>,
+    tu: &PreprocessedTuEntry,
     tu_idx: usize,
     ir_arch: IrTargetArch,
     host_elf_arch: HostElfArch,
@@ -548,14 +644,9 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
     }
 
     let real_name = tu.path.to_string_lossy();
-    let (virt_name, norm) = tu
-        .prepare(ir_arch)
+    let (mut pipe, norm) = tu
+        .compile(ir_arch, fe_opts, backend)
         .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
-    let mut pipe = compile_pipeline_with_options(
-        &[(virt_name.as_str(), norm.source.as_str())],
-        backend,
-        fe_opts,
-    )?;
     let asm_seed = format!("{real_name}#{tu_idx}");
     let asm_module = lower_tu_host_asm_module(
         Some(&pipe.hir),
@@ -702,71 +793,19 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     }
 
     let driver_env = DriverEnv::from_process_env();
-    let proc_cwd = std::env::current_dir().ok();
+    let preprocessor = TuPreprocessor {
+        inv,
+        env: &driver_env,
+        cwd: None,
+        cache: &header_cache,
+        sm_number,
+        effective_pic,
+    };
 
-    // 1. Ingest & run `gpucc-preproc` in parallel across all source TUs using `rayon` + shared `HeaderCache`!
-    let preproc_results: Vec<Result<PreprocessedTuEntry<PreprocTokenStream>, String>> = source_specs
+    // 1. Ingest & run `gpucc-preproc` in parallel with one shared `HeaderCache`.
+    let preproc_results: Vec<_> = source_specs
         .par_iter()
-        .map(|(order_idx, sp, kind, exp_lang)| {
-            let hc = Arc::clone(&header_cache);
-            let blob = hc
-                .read_blob(sp)
-                .map_err(|e| format!("cannot read input `{}`: {e}", sp.display()))?;
-            let eff_std = resolve_effective_standard(parsed, sp, *kind, exp_lang.as_deref());
-            let is_cxx = kind.is_cuda()
-                || matches!(kind, SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx)
-                || eff_std.is_some_and(|st| st.family() == LanguageFamily::Cxx);
-
-            let mut tu = PreprocessedTuEntry {
-                order_idx: *order_idx,
-                path: sp.clone(),
-                kind: *kind,
-                is_cxx,
-                digest: blob.digest,
-                raw_preproc_text: String::new(),
-                preproc_tokens: None,
-                dep_includes: Vec::new(),
-            };
-            if kind.needs_preproc() {
-                let (pp_cfg, path_mapper) = build_tu_preproc_config_in_cwd(
-                    inv,
-                    &driver_env,
-                    None,
-                    sp,
-                    *kind,
-                    exp_lang.as_deref(),
-                    sm_number,
-                    effective_pic,
-                );
-                let pp = Preprocessor::new(pp_cfg, hc);
-                let mut stream = pp
-                    .preprocess_tokens_file(sp)
-                    .map_err(|e| format!("preprocessor error in `{}`: {e}", sp.display()))?;
-                if !path_mapper.rel_pre_includes().is_empty()
-                    && let Some(cwd_p) = proc_cwd.as_deref()
-                {
-                    daemon::strip_daemon_cwd_from_file_tokens(
-                        cwd_p,
-                        sp,
-                        &path_mapper,
-                        &blob.bytes,
-                        &mut stream.tokens,
-                    );
-                }
-                if parsed.depfile.enabled {
-                    tu.dep_includes = path_mapper.map_dep_includes(&stream.to_driver_dep_includes());
-                    if parsed.depfile.preprocess_only {
-                        return Ok(tu);
-                    }
-                }
-                tu.set_input(stream, parsed.preprocess_only);
-            } else {
-                tu.raw_preproc_text = std::str::from_utf8(&blob.bytes)
-                    .map_err(|e| format!("input `{}` is not valid UTF-8: {e}", sp.display()))?
-                    .to_string();
-            }
-            Ok(tu)
-        })
+        .map(|(idx, path, kind, lang)| preprocessor.ingest(*idx, path, *kind, lang.as_deref()))
         .collect();
 
     let mut tus = Vec::with_capacity(preproc_results.len());
@@ -1034,15 +1073,9 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             }
 
             let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
-            let (virt_name, norm) = tu
-                .prepare(ir_arch)
+            let (mut pipe, norm) = tu
+                .compile(ir_arch, &fe_opts, &local_be)
                 .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
-            let mut pipe = compile_pipeline_with_options(
-                &[(virt_name.as_str(), norm.source.as_str())],
-                &local_be,
-                &fe_opts,
-            )
-            .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
 
             let asm_seed = format!("{label_base}#{tu_idx}");
             let asm_module = lower_tu_host_asm_module(
