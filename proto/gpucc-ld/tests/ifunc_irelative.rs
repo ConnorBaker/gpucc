@@ -268,7 +268,9 @@ fn a64_pic_obj() -> ObjBuilder {
     o
 }
 
-/// `RELATIVE` relocations lead `.rela.dyn` (`DT_RELACOUNT` of them) and `IRELATIVE` end it.
+/// `RELATIVE` relocations lead `.rela.dyn` (`DT_RELACOUNT` of them) and `IRELATIVE` end it;
+/// in `.rela.plt` (which holds the `.igot.plt` ones whenever the output has a PLT, as with
+/// GNU ld) they follow every `JUMP_SLOT`. Returns `(RELATIVE count, total IRELATIVE count)`.
 fn check_irelative_after_relative(elf: &Elf, x86: bool) -> (usize, usize) {
     let relative = if x86 { R_X86_64_RELATIVE } else { R_AARCH64_RELATIVE };
     let relas = elf.relas(".rela.dyn");
@@ -284,7 +286,24 @@ fn check_irelative_after_relative(elf: &Elf, x86: bool) -> (usize, usize) {
     );
     let relacount = elf.dynamic().iter().find(|&&(t, _)| t == DT_RELACOUNT).map(|&(_, v)| v);
     assert_eq!(relacount.unwrap_or(0) as usize, n_relative, "DT_RELACOUNT");
-    (n_relative, n_irel)
+
+    let plt = elf.relas(".rela.plt");
+    let n_plt_irel = plt.iter().filter(|r| r.r_type == irelative_type(x86)).count();
+    assert!(
+        plt[plt.len() - n_plt_irel..].iter().all(|r| r.r_type == irelative_type(x86)),
+        "IRELATIVE relocations end .rela.plt, behind every JUMP_SLOT"
+    );
+    if let Some(igot) = elf.sec(".igot.plt") {
+        // Every `.igot.plt` slot has exactly one IRELATIVE, all in one of the two sections.
+        let on_igot = |r: &&Rela| r.r_type == irelative_type(x86) && r.offset >= igot.addr && r.offset < igot.addr + igot.size;
+        let (in_dyn, in_plt) = (relas.iter().filter(on_igot).count(), plt.iter().filter(on_igot).count());
+        assert_eq!((in_dyn + in_plt) as u64, igot.size / 8, "one IRELATIVE per .igot.plt slot");
+        assert!(in_dyn == 0 || in_plt == 0, ".igot.plt IRELATIVEs are not split");
+        assert_eq!(in_plt == 0, plt.len() == n_plt_irel, "with JUMP_SLOTs they live in .rela.plt");
+        let pltrelsz = elf.dynamic().iter().find(|&&(t, _)| t == 2).map(|&(_, v)| v);
+        assert_eq!(pltrelsz.unwrap_or(0) as usize, plt.len() * 24, "DT_PLTRELSZ covers them");
+    }
+    (n_relative, n_irel + n_plt_irel)
 }
 
 #[test]
@@ -306,7 +325,7 @@ fn synthetic_shared_preemptible_ifunc_stays_ifunc_in_dynsym() {
     assert!(elf.try_dynsym("h").is_none(), "hidden IFUNC is not exported");
     let f_idx = elf.dynsym.iter().position(|s| s.name == "f").unwrap() as u32;
     let plt = elf.relas(".rela.plt");
-    assert_eq!(plt.len(), 1);
+    assert_eq!(plt.len(), 2, "JUMP_SLOT f, then the .igot.plt IRELATIVE of h");
     assert_eq!((plt[0].r_type, plt[0].sym), (R_AARCH64_JUMP_SLOT, f_idx));
     let table = elf.sym("table").value;
     let dynrel = elf.relas(".rela.dyn");
@@ -314,13 +333,16 @@ fn synthetic_shared_preemptible_ifunc_stays_ifunc_in_dynsym() {
 
     // The hidden `h`: one `.iplt` stub, its `.igot.plt` slot and the data word, all IRELATIVE.
     assert_eq!(elf.sec(".iplt").unwrap().size, 16);
-    assert!(elf.sec(".rela.iplt").is_none(), "ld.so applies IRELATIVE from .rela.dyn");
+    assert!(elf.sec(".rela.iplt").is_none(), "ld.so applies IRELATIVE from .rela.plt / .rela.dyn");
     let igot = elf.sec(".igot.plt").unwrap().addr;
     let (n_relative, n_irel) = check_irelative_after_relative(&elf, false);
     assert_eq!((n_relative, n_irel), (1, 2));
+    // The slot's IRELATIVE follows the JUMP_SLOT in `.rela.plt` (a resolver may call through
+    // the PLT); the data word's ends `.rela.dyn`.
+    assert_eq!(plt[1], Rela { offset: igot, sym: 0, r_type: R_AARCH64_IRELATIVE, addend: (text + 16) as i64 });
     let irel: Vec<&Rela> = dynrel.iter().filter(|r| r.r_type == R_AARCH64_IRELATIVE).collect();
-    assert_eq!((irel[0].offset, irel[0].addend as u64), (igot, text + 16));
-    assert_eq!((irel[1].offset, irel[1].addend as u64), (table + 8, text + 16));
+    assert_eq!(irel.len(), 1);
+    assert_eq!((irel[0].offset, irel[0].addend as u64), (table + 8, text + 16));
     assert_eq!(a64_bl_target(&elf, text + 4), elf.sec(".iplt").unwrap().addr);
     let h = elf.sym("h");
     assert_eq!((h.st_type(), h.value), (STT_GNU_IFUNC, text + 16));

@@ -300,20 +300,26 @@ pub enum IfuncRefKind {
     /// address) unless the symbol is canonical, in which case a regular `.got` slot holds
     /// the `.iplt` stub address.
     Got,
-    /// 64-bit absolute word in a writable section of a position-independent output: an
-    /// `IRELATIVE` relocation at the place unless the symbol is canonical.
+    /// 64-bit absolute word with a zero addend in a writable section of a
+    /// position-independent output: an `IRELATIVE` relocation at the place unless the symbol
+    /// is canonical.
     AbsWord,
     /// Anything else: forces the symbol canonical.
     Direct,
 }
 
-/// Classify the relocation `r_type` (with `.got` slot addend `got_target_addend`) against a
-/// non-preemptible IFUNC symbol.
+/// Classify the relocation `r_type` (with `.got` slot addend `got_target_addend` and
+/// relocation addend `r_addend`) against a non-preemptible IFUNC symbol.
+///
+/// `&ifunc + addend` with a non-zero addend cannot be an `IRELATIVE` relocation: its
+/// `r_addend` is the address `ld.so` *calls*, so the offset would move the resolver's entry
+/// point instead of the result. Such a word forces the canonical `.iplt` address.
 pub fn classify_ifunc_ref(
     arch: Arch,
     output_kind: OutputKind,
     r_type: u32,
     got_target_addend: i64,
+    r_addend: i64,
     sec_is_writable: bool,
 ) -> IfuncRefKind {
     if reloc_is_none(arch, r_type) {
@@ -328,6 +334,7 @@ pub fn classify_ifunc_ref(
         }
     } else if output_kind.is_pic_or_dso()
         && sec_is_writable
+        && r_addend == 0
         && matches!(
             (arch, r_type),
             (Arch::AArch64, R_AARCH64_ABS64) | (Arch::X86_64, R_X86_64_64)
@@ -508,12 +515,11 @@ pub enum DynRelaPlan {
     IRelativeIgot {
         ifunc_idx: u32,
     },
-    /// `R_*_IRELATIVE` at a 64-bit word of a writable section that holds `&ifunc + addend`.
+    /// `R_*_IRELATIVE` at a 64-bit word of a writable section that holds `&ifunc`.
     IRelativeAtSec {
         place_sec_id: u32,
         place_offset: u64,
         ifunc_idx: u32,
-        addend: i64,
     },
 }
 
@@ -599,6 +605,10 @@ pub struct DynamicLinkPlan {
     /// Per global symbol: a data reference from inside the output may be bound by `ld.so` to
     /// another module's definition (so its `.got` slot is filled by a dynamic relocation).
     pub gsym_data_preemptible: Vec<bool>,
+    /// Number of `.igot.plt` `IRELATIVE` relocations that end `.rela.plt` (`DT_JMPREL`),
+    /// after every `JUMP_SLOT`: all of them when the output has a `.plt`, else 0 (they then
+    /// end `.rela.dyn`).
+    pub rela_plt_irelative: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -1122,8 +1132,14 @@ fn plan_ifuncs(
                 r_type,
                 store.relocs.r_addend[ri],
             );
-            let kind =
-                classify_ifunc_ref(arch, output_kind, r_type, got_target_addend, sec_is_writable);
+            let kind = classify_ifunc_ref(
+                arch,
+                output_kind,
+                r_type,
+                got_target_addend,
+                store.relocs.r_addend[ri],
+                sec_is_writable,
+            );
             if kind == IfuncRefKind::None {
                 continue;
             }
@@ -1999,14 +2015,20 @@ pub fn build_layout(
         if entry.canonical {
             return false;
         }
-        match classify_ifunc_ref(arch, output_kind, r_type, got_target_addend, sec_is_writable) {
+        match classify_ifunc_ref(
+            arch,
+            output_kind,
+            r_type,
+            got_target_addend,
+            r_addend,
+            sec_is_writable,
+        ) {
             IfuncRefKind::Got => true,
             IfuncRefKind::AbsWord => {
                 ifunc_data_relas.push(DynRelaPlan::IRelativeAtSec {
                     place_sec_id: sec_id as u32,
                     place_offset: r_offset,
                     ifunc_idx,
-                    addend: r_addend,
                 });
                 true
             }
@@ -3220,9 +3242,18 @@ pub fn build_layout(
             });
         }
         // `IRELATIVE` last: a resolver may rely on every other relocation of the output.
-        for ifunc_idx in 0..ifunc.entries.len() as u32 {
-            rela_dyn_plans.push(DynRelaPlan::IRelativeIgot { ifunc_idx });
-        }
+        // With a `.plt`, the `.igot.plt` ones go behind the `JUMP_SLOT`s of `.rela.plt` (as
+        // GNU ld places them): `ld.so` relocates `DT_RELA` before `DT_JMPREL`, so a resolver
+        // run from `.rela.dyn` that calls an imported function would go through a `.got.plt`
+        // slot that is not rebased (PIE / `-shared`) or not bound (`-z now`) yet.
+        let rela_plt_irelative = if plt_gsyms.is_empty() {
+            for ifunc_idx in 0..ifunc.entries.len() as u32 {
+                rela_dyn_plans.push(DynRelaPlan::IRelativeIgot { ifunc_idx });
+            }
+            0
+        } else {
+            ifunc.entries.len() as u32
+        };
         rela_dyn_plans.append(&mut ifunc_data_relas);
 
         // Check whether `.init_array`, `.fini_array`, `_init`, `_fini` exist for `.dynamic` tags.
@@ -3361,6 +3392,7 @@ pub fn build_layout(
         dyn_plan.gsym_to_dynsym = gsym_to_dynsym;
         dyn_plan.gnu_hash = Some(gnu_hash);
         dyn_plan.plt_gsyms = plt_gsyms;
+        dyn_plan.rela_plt_irelative = rela_plt_irelative;
         dyn_plan.gsym_to_plt = gsym_to_plt;
         dyn_plan.canonical_plt_gsyms = canonical_plt_gsyms;
         dyn_plan.copy_slots = copy_slots;
@@ -3794,7 +3826,7 @@ pub fn build_layout(
                 sh_flags: SHF_ALLOC | SHF_INFO_LINK,
                 entsize: ELF64_RELA_SIZE as u64,
                 align: 8,
-                size: (n_plt * ELF64_RELA_SIZE) as u64,
+                size: ((n_plt + dyn_plan.rela_plt_irelative as usize) * ELF64_RELA_SIZE) as u64,
                 is_nobits: false,
                 order_prio: UNRANKED,
                 sort_key: (0, 0, 0),
@@ -4885,6 +4917,15 @@ fn run_single_layout_pass(
     let init_arr_bounds = find_sec_bounds(".init_array");
     let fini_arr_bounds = find_sec_bounds(".fini_array");
     let fatbin_bounds = find_sec_bounds(".nv_fatbin");
+    // End of the x86-64 large data (`.lrodata` / `.ldata` / `.lbss`), 0 without any: `_end`
+    // lies behind it, as in GNU ld's layout (`_end` users take everything below it as the
+    // program's data and everything above it as free).
+    let large_data_end = output_sections
+        .iter()
+        .filter(|os| (os.sh_flags & (SHF_ALLOC | SHF_X86_64_LARGE)) == (SHF_ALLOC | SHF_X86_64_LARGE))
+        .map(|os| os.vma + os.size)
+        .max()
+        .unwrap_or(0);
     // `_GLOBAL_OFFSET_TABLE_`: `.got.plt`, else `.got`. Without either it is still the anchor
     // of the x86-64 `GOTOFF64` / `GOTPC*` relocations, so it stays inside the image (the
     // start of the writable segment), within 32-bit PC-relative reach of the code.
@@ -4985,6 +5026,7 @@ fn run_single_layout_pass(
                     dynamic_vma,
                     rw_file_end_vma,
                     cur_vma_end,
+                    large_data_end,
                     data_bounds,
                     bss_bounds,
                     preinit_arr_bounds,
@@ -5202,6 +5244,7 @@ fn resolve_linker_defined_symbol(
     dynamic_vma: u64,
     rw_file_end_vma: u64,
     end_vma: u64,
+    large_data_end: u64,
     data: Option<(u64, u64, u16)>,
     bss: Option<(u64, u64, u16)>,
     preinit_arr: Option<(u64, u64, u16)>,
@@ -5221,7 +5264,7 @@ fn resolve_linker_defined_symbol(
         "__data_start" | "data_start" => Some(data.map(|d| d.0).unwrap_or(rw_file_end_vma)),
         "__TMC_END__" | "_edata" => Some(rw_file_end_vma),
         "__bss_start" => Some(bss.map(|b| b.0).unwrap_or(rw_file_end_vma)),
-        "_end" | "end" => Some(bss.map(|b| b.1).unwrap_or(end_vma)),
+        "_end" | "end" => Some(bss.map(|b| b.1).unwrap_or(end_vma).max(large_data_end)),
         "__preinit_array_start" => Some(preinit_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),
         "__preinit_array_end" => Some(preinit_arr.map(|b| b.1).unwrap_or(rw_file_end_vma)),
         "__init_array_start" => Some(init_arr.map(|b| b.0).unwrap_or(rw_file_end_vma)),

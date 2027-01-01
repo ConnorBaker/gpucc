@@ -565,8 +565,12 @@ fn large_sections_live_in_post_bss_segments_beside_fatbin() {
     assert_eq!(rw_seg.memsz - rw_seg.filesz, lbss.size + (lbss.addr - (ldata.addr + ldata.size)));
     let last_load = elf.phdrs.iter().filter(|p| p.p_type == PT_LOAD).next_back().unwrap();
     assert_eq!(last_load.vaddr, rw_seg.vaddr, "the large data segment is the last PT_LOAD");
-    assert_eq!(elf.sym("_end").value, bss_end, "_end still ends the small .bss");
-    assert_eq!(elf.u64_at(elf.sym("small_data").value + 8), bss_end);
+    // `_end` lies behind the large data too, as with GNU ld (whatever is above `_end` is
+    // free for its users); `__bss_start` / `_edata` still bound the small `.bss`.
+    let image_end = lbss.addr + lbss.size;
+    assert_eq!(elf.sym("_end").value, image_end, "_end ends the large data");
+    assert_eq!(elf.u64_at(elf.sym("small_data").value + 8), image_end);
+    assert_eq!(last_load.vaddr + last_load.memsz, image_end);
 
     // 64-bit relocations reach them.
     let text = elf.sec(".text").unwrap().addr;

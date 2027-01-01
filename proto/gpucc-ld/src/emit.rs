@@ -1258,13 +1258,11 @@ fn scatter_one_chunk(
                         place_sec_id,
                         place_offset,
                         ifunc_idx,
-                        addend,
                     } => (
                         layout.sec_vma[place_sec_id as usize] + place_offset,
                         0u32,
                         irelative_type(layout.arch),
-                        (layout.ifunc_resolver_vma[ifunc_idx as usize] as i64)
-                            .wrapping_add(addend),
+                        layout.ifunc_resolver_vma[ifunc_idx as usize] as i64,
                     ),
                 };
 
@@ -1288,6 +1286,15 @@ fn scatter_one_chunk(
                 write_u64_le(dst, off, slot_vma);
                 write_u64_le(dst, off + 8, r_info);
                 write_u64_le(dst, off + 16, 0);
+            }
+            // The `.igot.plt` `IRELATIVE` relocations, behind every `JUMP_SLOT`.
+            let n_plt = layout.dyn_plan.plt_gsyms.len();
+            let irel_ty = irelative_type(layout.arch) as u64;
+            for i in 0..layout.dyn_plan.rela_plt_irelative as usize {
+                let off = (n_plt + i) * ELF64_RELA_SIZE;
+                write_u64_le(dst, off, layout.igot_vma + (i as u64) * 8);
+                write_u64_le(dst, off + 8, irel_ty);
+                write_u64_le(dst, off + 16, layout.ifunc_resolver_vma[i]);
             }
             Ok(())
         }
@@ -1359,7 +1366,9 @@ fn scatter_one_chunk(
                     DynTagKind::PltGotVma => (DT_PLTGOT, layout.got_plt_vma),
                     DynTagKind::PltRelSz => (
                         DT_PLTRELSZ,
-                        (layout.dyn_plan.plt_gsyms.len() * ELF64_RELA_SIZE) as u64,
+                        ((layout.dyn_plan.plt_gsyms.len()
+                            + layout.dyn_plan.rela_plt_irelative as usize)
+                            * ELF64_RELA_SIZE) as u64,
                     ),
                     DynTagKind::JmpRelVma => (DT_JMPREL, layout.rela_plt_vma),
                     DynTagKind::RelaVma => (DT_RELA, layout.rela_dyn_vma),
