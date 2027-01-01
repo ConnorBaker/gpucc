@@ -27,8 +27,14 @@
               "cuda_crt"
               "cuda_cccl"
               "cuda_nvml_dev"
+              "cuda_nvrtc"
               "cccl"
               "libnvvm"
+              "libcurand"
+              "libcublas"
+              "libcufft"
+              "libnpp"
+              "nvidia-optical-flow-sdk"
             ];
           overlays = [ self.overlays.default ];
         };
@@ -183,12 +189,14 @@
           graduation-real-xz = pkgs.gpucc-graduation-real.xz;
           graduation-real-zstd = pkgs.gpucc-graduation-real.zstd;
           graduation-real-numactl = pkgs.gpucc-graduation-real.numactl;
+          graduation-real-opencv4 = pkgs.gpucc-graduation-real.opencv4;
           graduation-real-census-zlib = pkgs.gpucc-graduation-real.census.zlib;
           graduation-real-census-lz4 = pkgs.gpucc-graduation-real.census.lz4;
           graduation-real-census-bzip2 = pkgs.gpucc-graduation-real.census.bzip2;
           graduation-real-census-xz = pkgs.gpucc-graduation-real.census.xz;
           graduation-real-census-zstd = pkgs.gpucc-graduation-real.census.zstd;
           graduation-real-census-numactl = pkgs.gpucc-graduation-real.census.numactl;
+          graduation-real-census-opencv4 = pkgs.gpucc-graduation-real.census.opencv4;
         }
         // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? ucx) {
           graduation-real-ucx = pkgs.gpucc-graduation-real.ucx;
@@ -201,6 +209,18 @@
         // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? ucc-cuda) {
           graduation-real-ucc-cuda = pkgs.gpucc-graduation-real.ucc-cuda;
           graduation-real-census-ucc-cuda = pkgs.gpucc-graduation-real.census.ucc-cuda;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? cutlass) {
+          graduation-real-cutlass = pkgs.gpucc-graduation-real.cutlass;
+          graduation-real-census-cutlass = pkgs.gpucc-graduation-real.census.cutlass;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? nccl) {
+          graduation-real-nccl = pkgs.gpucc-graduation-real.nccl;
+          graduation-real-census-nccl = pkgs.gpucc-graduation-real.census.nccl;
+        }
+        // nixpkgs.lib.optionalAttrs (pkgs.gpucc-graduation-real ? opencv4-cuda) {
+          graduation-real-opencv4-cuda = pkgs.gpucc-graduation-real.opencv4-cuda;
+          graduation-real-census-opencv4-cuda = pkgs.gpucc-graduation-real.census.opencv4-cuda;
         }
       );
 
