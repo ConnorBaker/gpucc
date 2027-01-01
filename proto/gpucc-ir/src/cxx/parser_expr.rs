@@ -47,13 +47,16 @@ impl CxxParser {
         local_tps: &mut Vec<String>,
     ) -> Result<CxxStmt, String> {
         let lead_attrs = self.parse_cxx_attrs(cur, local_tps, false)?;
+        if cur.eat_kind(TokKind::Semi) {
+            return Ok(CxxStmt::Block(Vec::new()));
+        }
         if cur.peek_kind() == Some(TokKind::LBrace) {
             let inner_tps = local_tps.clone();
             return Ok(CxxStmt::Block(self.parse_brace_stmts(cur, &inner_tps)?));
         }
 
         if cur.eat_word("static_assert") {
-            let (cond, message) = self.parse_static_assert_tail(cur)?;
+            let (cond, message) = self.parse_static_assert_tail(cur, local_tps)?;
             return Ok(CxxStmt::StaticAssert { cond, message });
         }
 
@@ -172,8 +175,11 @@ impl CxxParser {
                 "__local_scope_{}_{}",
                 self.tu_idx, self.anon_record_counter
             ));
-            let (cls, ate_semi) =
-                self.parse_class_decl_ext(cur, &local_ns, Vec::new(), lead_attrs)?;
+            let saved = self.active_outer_tp_names.len();
+            self.active_outer_tp_names.extend(local_tps.iter().cloned());
+            let parsed_class = self.parse_class_decl_ext(cur, &local_ns, Vec::new(), lead_attrs);
+            self.active_outer_tp_names.truncate(saved);
+            let (cls, ate_semi) = parsed_class?;
             let short_name = cls.name.clone();
             let fq_qn = CxxQualName {
                 global_root: true,
@@ -195,7 +201,7 @@ impl CxxParser {
             if ate_semi {
                 return Ok(alias_stmt);
             }
-            let base_ty = CxxTypeExpr::Named(fq_qn);
+            let base_ty = Self::eat_cv_qualifiers(cur, CxxTypeExpr::Named(fq_qn));
             let mut group = vec![alias_stmt];
             let rest = self.finish_decl_group_tail(
                 cur,
@@ -243,7 +249,7 @@ impl CxxParser {
 
         if cur.eat_kind(TokKind::KwIf) {
             let is_constexpr = cur.eat_word("constexpr");
-            let cond = self.parse_paren_cond(cur, local_tps)?;
+            let (mut init, cond) = self.parse_selection_cond(cur, local_tps)?;
             let mut then_tps = local_tps.clone();
             let then_branch = Box::new(self.parse_stmt(cur, &mut then_tps)?);
             let else_branch = if cur.eat_kind(TokKind::KwElse) {
@@ -252,12 +258,17 @@ impl CxxParser {
             } else {
                 None
             };
-            return Ok(CxxStmt::If {
+            let branch = CxxStmt::If {
                 is_constexpr,
                 cond,
                 then_branch,
                 else_branch,
-            });
+            };
+            if init.is_empty() {
+                return Ok(branch);
+            }
+            init.push(branch);
+            return Ok(CxxStmt::Block(init));
         }
 
         if cur.is_word("switch") && cur.next_kind() == Some(TokKind::LParen) {
@@ -623,6 +634,55 @@ impl CxxParser {
         Ok(out)
     }
 
+    /// [stmt.select] Both an init-statement and a condition-declaration
+    /// live through *both* branches, but not past the selection statement.
+    fn parse_selection_cond(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+    ) -> Result<(Vec<CxxStmt>, CxxExpr), String> {
+        let lp = cur.pos;
+        cur.expect_kind(TokKind::LParen)?;
+        let rp = cur.dyck.match_idx[lp] as usize;
+        let mut inner = cur.sub_cursor(lp + 1, rp);
+        cur.pos = rp + 1;
+        let mut init = Vec::new();
+        if (lp + 1..rp).any(|i| {
+            cur.tokens.kinds[i] == TokKind::Semi && cur.dyck.depth[i] == cur.dyck.depth[lp] + 1
+        }) && !inner.eat_kind(TokKind::Semi) {
+            init.push(self.parse_stmt(&mut inner, &mut known_tps.to_vec())?);
+        }
+        let mut probe = inner;
+        if let Ok((ty, Some(name), false)) =
+            self.parse_declarator_type_and_name(&mut probe, known_tps, true)
+            && matches!(probe.peek_kind(), Some(TokKind::Assign | TokKind::LBrace))
+        {
+            let value = if probe.eat_kind(TokKind::Assign) {
+                VarInit::Copy(if probe.peek_kind() == Some(TokKind::LBrace) {
+                    self.parse_init_list_expr(&mut probe, known_tps)?
+                } else {
+                    self.parse_expr(&mut probe, known_tps)?
+                })
+            } else {
+                VarInit::DirectBraces(self.parse_call_args_delimited(
+                    &mut probe, TokKind::LBrace, known_tps,
+                )?)
+            };
+            let cond = CxxExpr::Name(CxxQualName::simple(name.clone()));
+            init.push(CxxStmt::VarDecl {
+                is_constexpr: false,
+                storage: CxxVarStorage::Auto,
+                ty,
+                name,
+                array_dims: Vec::new(),
+                align_specs: Vec::new(),
+                init: value,
+            });
+            return Ok((init, cond));
+        }
+        Ok((init, self.parse_expr(&mut inner, known_tps)?))
+    }
+
     pub(super) fn parse_paren_cond(
         &mut self,
         cur: &mut TokCursor<'_>,
@@ -756,10 +816,14 @@ impl CxxParser {
             };
         }
 
+        // Bare `T x;` cannot be an expression: T may be a typedef
+        // injected by the enclosing class of an out-of-line definition.
+        // In contrast `a * b;` may well be an expression.
+        let plausible = matches!(ty, CxxTypeExpr::Named(_))
+            || self.is_plausible_decl_type(&ty, known_tps, is_constexpr);
         match cur.peek_kind() {
             Some(TokKind::Semi) => {
-                // Guard against `a * b;` where `a` is a local variable, not a known type!
-                if !has_shared && !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
+                if !has_shared && !plausible {
                     *cur = saved;
                     return Ok(None);
                 }
@@ -854,7 +918,7 @@ impl CxxParser {
                 )?))
             }
             Some(TokKind::Comma) => {
-                if !has_shared && !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
+                if !has_shared && !plausible {
                     *cur = saved;
                     return Ok(None);
                 }
@@ -879,7 +943,7 @@ impl CxxParser {
                 )?))
             }
             Some(TokKind::LParen) => {
-                if !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
+                if !plausible {
                     *cur = saved;
                     return Ok(None);
                 }
@@ -907,7 +971,12 @@ impl CxxParser {
                     };
                 if looks_like_fn_proto {
                     let mut pprobe = *cur;
-                    if let Ok(params) = self.parse_param_list(&mut pprobe, known_tps) {
+                    if let Ok((params, _)) = self.parse_parameters(&mut pprobe, known_tps, true)
+                        && (has_extern || params.iter().all(|param| {
+                            !matches!(&param.ty, CxxTypeExpr::Named(qn) if qn.segments.len() > 1)
+                                || self.is_known_type_strict(&param.ty, known_tps)
+                        }))
+                    {
                         pprobe.skip_attributes();
                         let mut is_noexcept = false;
                         if pprobe.eat_word("noexcept") || pprobe.eat_word("__noexcept") {
@@ -978,7 +1047,7 @@ impl CxxParser {
                 )?))
             }
             Some(TokKind::LBrace) => {
-                if !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
+                if !plausible {
                     *cur = saved;
                     return Ok(None);
                 }
@@ -1513,6 +1582,9 @@ impl CxxParser {
                 if let Ok(ty) = self.parse_type_expr(&mut tcur, known_tps)
                     && tcur.is_eof()
                     && self.is_plausible_decl_type(&ty, known_tps, false)
+                    // `(std::min)(x, y)` is a call, not a C-style cast.
+                    && (cur.tokens.kinds[rparen + 1] != TokKind::LParen
+                        || self.is_known_type_strict(&ty, known_tps))
                 {
                     cur.pos = rparen + 1;
                     let operand =

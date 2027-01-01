@@ -874,6 +874,22 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if derived_cid == ancestor_cid {
             return self.coerce_hir_op(derived_ptr, base_ptr_ty);
         }
+        // In a member of a stream base the actual address of its one
+        // shared virtual subobject depends on the most-derived object.
+        // The Itanium address point precedes it by offset-to-top, RTTI,
+        // and (for a single virtual base) the vbase-offset entry.
+        let cls = &self.compiler.classes[derived_cid.0 as usize];
+        if let [(id, _)] = cls.virtual_bases.as_slice() && *id == ancestor_cid {
+            let slot_ty = self.compiler.types.intern_ptr(HirTypeTable::I64);
+            let vptr_ty = self.compiler.types.intern_ptr(slot_ty);
+            let raw = self.coerce_hir_op(derived_ptr, vptr_ty);
+            let vptr = self.push_op(HirOpKind::Unary { op: HirUnaryOp::Deref, arg: raw }, slot_ty);
+            let index = self.push_op(HirOpKind::ConstInt(-3), HirTypeTable::I64);
+            let offset = self.push_op(HirOpKind::Index { base: vptr, index }, HirTypeTable::I64);
+            let lhs = self.coerce_hir_op(derived_ptr, HirTypeTable::U64);
+            let ptr = self.push_op(HirOpKind::Binary { op: HirBinOp::Add, lhs, rhs: offset }, HirTypeTable::U64);
+            return self.coerce_hir_op(ptr, base_ptr_ty);
+        }
         let byte_off = self
             .compiler
             .cumulative_base_offset(derived_cid, ancestor_cid)
@@ -922,9 +938,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             .compiler
             .types
             .intern_array(HirTypeTable::U64, total_qwords);
-        let g_op = self.push_op(HirOpKind::GlobalVar(vt_sym), vt_arr_ty);
         let u64_ptr_ty = self.compiler.types.intern_ptr(HirTypeTable::U64);
-        let base_u64_ptr = self.coerce_hir_op(g_op, u64_ptr_ty);
+        let base_u64_ptr = if self.compiler.emitted_vtables.contains(&vt_sym) {
+            let g_op = self.push_op(HirOpKind::GlobalVar(vt_sym), vt_arr_ty);
+            self.coerce_hir_op(g_op, u64_ptr_ty)
+        } else {
+            // The key function and its vtable can reside in another DSO.
+            // Use the same indirect address slot as external RTTI in PIEs.
+            let slot = self.compiler.ensure_dw_ref_slot(&vt_sym);
+            self.push_op(HirOpKind::GlobalVar(slot), u64_ptr_ty)
+        };
         let idx2 = self.push_op(HirOpKind::ConstInt(2), HirTypeTable::I64);
         let elem2 = self.push_op(
             HirOpKind::Index {
@@ -998,12 +1021,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
         }
 
-        if let Some(base_cid) = self.compiler.classes[cid.0 as usize].base_class
-            && let Some(base_dtor) = self.compiler.classes[base_cid.0 as usize]
-                .dtor_mangled_d2
-                .clone()
-                .or_else(|| self.compiler.classes[base_cid.0 as usize].dtor_mangled_d1.clone())
-        {
+        let bases: Vec<_> = self.compiler.classes[cid.0 as usize].direct_bases().rev().collect();
+        for base_cid in bases {
+            let base = &self.compiler.classes[base_cid.0 as usize];
+            let Some(base_dtor) = base.dtor_mangled_d2.clone().or_else(|| base.dtor_mangled_d1.clone())
+            else { continue };
             let this_ptr = self.push_op(HirOpKind::Var(tsym), this_pty);
             let base_ptr = self.base_subobject_ptr(this_ptr, cid, base_cid);
             let astart = self.call_args.len() as u32;
@@ -1254,7 +1276,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if info.nontrivial {
             let sub_eh_scope = self.push_scope(Some(scope));
             let src_ptr = self.struct_addr_op(src)?;
-            if let Some(bcid) = self.compiler.classes[cid.0 as usize].base_class {
+            let bases: Vec<_> = self.compiler.classes[cid.0 as usize].direct_bases().collect();
+            for bcid in bases {
                 let b_dest = self.base_subobject_ptr(dest_ptr, cid, bcid);
                 if self.compiler.class_copy_info(bcid).nontrivial {
                     let b_src = self.base_subobject_ptr(src_ptr, cid, bcid);
@@ -1912,6 +1935,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         scope: HirScopeId,
     ) -> Result<Vec<HirStmtId>, String> {
         let mut ids = Vec::new();
+        let saved_nttps = self.subst_env.nttps.clone();
         let mut ended_with_ret = false;
         for st in stmts {
             let sub = self.lower_stmt(st, scope)?;
@@ -1921,6 +1945,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 break;
             }
         }
+        self.subst_env.nttps = saved_nttps;
         self.close_scope_raii(scope, &mut ids, !ended_with_ret);
         Ok(ids)
     }
@@ -3131,6 +3156,19 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(out);
         }
 
+        // A const integral variable initialized by a constant expression
+        // can be used in a template argument even without `constexpr`.
+        if !is_constexpr && let CxxTypeExpr::Const(inner) = ty_expr
+            && let VarInit::Copy(expr) = init
+            && let Ok(CxxType::Builtin(bty)) = self.resolve_local_or_global_type(inner, scope)
+            && let Some(ik) = CxxType::Builtin(bty).const_int_kind()
+            && let Ok(value) = self.eval_constexpr_in_scope(expr, scope)
+            && let Ok(value) = value.cast_to_int(ik)
+        {
+            self.subst_env.nttps.insert(name.to_string(), (bty, value.as_i128()?));
+            self.scope_consts[scope.0 as usize].insert(name.to_string(), value);
+        }
+
         // 2. Local `constexpr` constant evaluation!
         if is_constexpr {
             let init_expr = match init {
@@ -3198,6 +3236,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 cval = cval.cast_to_int(ik)?;
             }
             self.scope_consts[scope.0 as usize].insert(name.to_string(), cval.clone());
+            // Template argument resolution runs with a substitution
+            // environment, outside the statement evaluator's locals map.
+            if let CxxType::Builtin(bty) = *var_ty.unqualified()
+                && var_ty.const_int_kind().is_some()
+            {
+                self.subst_env.nttps.insert(name.to_string(), (bty, cval.as_i128()?));
+            }
 
             if !matches!(cval, ConstVal::Struct { .. } | ConstVal::Void) {
                 let hir_ty = var_ty.to_hir_type(

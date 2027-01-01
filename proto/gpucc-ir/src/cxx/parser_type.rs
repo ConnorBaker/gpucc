@@ -251,7 +251,8 @@ impl CxxParser {
                     let inner_end = if has_pack_dots { rp - 3 } else { rp };
                     let mut icur = cur.sub_cursor(lp + 1, inner_end);
                     let saved = icur;
-                    let spec = if let Ok(ty) = self.parse_type_expr(&mut icur, known_tps)
+                    let spec = if !matches!(icur.peek_text(), "__alignof__" | "__alignof" | "alignof" | "sizeof")
+                        && let Ok(ty) = self.parse_type_expr(&mut icur, known_tps)
                         && icur.is_eof()
                         && self.is_plausible_decl_type(&ty, known_tps, false)
                     {
@@ -319,6 +320,12 @@ impl CxxParser {
         &mut self,
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
+    ) -> Result<(Vec<CxxParamDecl>, bool), String> {
+        self.parse_parameters(cur, known_tps, false)
+    }
+
+    pub(super) fn parse_parameters(
+        &mut self, cur: &mut TokCursor<'_>, known_tps: &[String], require_all: bool,
     ) -> Result<(Vec<CxxParamDecl>, bool), String> {
         if cur.peek_kind() != Some(TokKind::LParen) {
             return Err(format!(
@@ -388,6 +395,9 @@ impl CxxParser {
             if !pcur.eat_kind(TokKind::Comma) {
                 break;
             }
+        }
+        if require_all && !pcur.is_eof() {
+            return Err("unexpected tokens in function parameter list".into());
         }
         Ok((params, is_c_variadic))
     }
@@ -489,7 +499,7 @@ impl CxxParser {
         Ok(base)
     }
 
-    fn eat_cv_qualifiers(cur: &mut TokCursor<'_>, mut ty: CxxTypeExpr) -> CxxTypeExpr {
+    pub(super) fn eat_cv_qualifiers(cur: &mut TokCursor<'_>, mut ty: CxxTypeExpr) -> CxxTypeExpr {
         loop {
             if cur.eat_kind(TokKind::KwConst) {
                 ty = CxxTypeExpr::Const(Box::new(ty));
@@ -566,6 +576,8 @@ impl CxxParser {
             Some(TokKind::KwStruct | TokKind::KwClass)
         ) || cur.is_word("union")
             || cur.is_word("enum");
+        let can_declare_tag = !cur.is_word("enum");
+        let is_union = cur.is_word("union");
         if elaborated_record {
             cur.advance();
             spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
@@ -662,6 +674,16 @@ impl CxxParser {
             CxxTypeExpr::Builtin(self.parse_builtin_type(cur)?)
         } else {
             let qname = self.parse_qual_name_in_type(cur, known_tps)?;
+            if elaborated_record && can_declare_tag
+                && let Some(tag) = qname.as_single_ident()
+                && self.known_type_names.insert(tag.to_string())
+            {
+                // [dcl.type.elab] `struct opaque *p` may be the first
+                // declaration of `opaque` in the enclosing namespace.
+                self.pending_nested_classes.push(CxxClassAst::forward(
+                    &self.current_ns, tag.to_string(), is_union, false, Vec::new(), None,
+                ));
+            }
             if !elaborated_record && cur.eat_word("auto") {
                 CxxTypeExpr::AutoConstrained(qname)
             } else {
@@ -1210,7 +1232,7 @@ impl CxxParser {
         let global_root = cur.eat_kind(TokKind::ColonColon);
         let mut segments = Vec::new();
         loop {
-            let _ = cur.eat_kind(TokKind::KwTemplate);
+            let explicit_template = cur.eat_kind(TokKind::KwTemplate);
             if cur.is_word("operator") {
                 let fname = self.parse_func_or_operator_unqualified_name(cur)?.0;
                 let targs = if cur.peek_kind() == Some(TokKind::Lt)
@@ -1224,7 +1246,10 @@ impl CxxParser {
                 break;
             }
             let seg = self.expect_ident(cur)?;
+            let dependent = segments.first().is_some_and(|(name, _)| known_tps.contains(name));
             let targs = if cur.peek_kind() == Some(TokKind::Lt)
+                && (explicit_template || !dependent || self.known_expr_templates.contains(&seg)
+                    || self.known_class_templates.contains(&seg))
                 && self.can_parse_template_args_in_expr(cur, &seg, known_tps)
             {
                 Some(self.parse_template_arg_list(cur, known_tps)?)

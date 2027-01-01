@@ -209,13 +209,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 Err("unexpanded `...` pack pattern outside initializer list".to_string())
             }
             CxxExpr::TypeTrait { kind, args } => {
+                let tys = self.collect_local_var_types(scope);
+                let saved = self.compiler.fn_param_scope.replace((self.enclosing_class, tys));
                 let res = self.compiler.eval_type_trait(
                     *kind,
                     args,
                     &self.ns_path,
                     self.enclosing_class,
                     &self.subst_env,
-                )?;
+                );
+                self.compiler.fn_param_scope = saved;
+                let res = res?;
                 let op = self.push_op(HirOpKind::ConstInt(i64::from(res)), HirTypeTable::I8);
                 Ok(LoweredVal {
                     op,
@@ -236,6 +240,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     .ok_or_else(|| "`this` used inside static member function".to_string())?;
                 let pty = self.symbols[tsym.0 as usize].ty;
                 let op = self.push_op(HirOpKind::Var(tsym), pty);
+                if self.compiler.tu_local_classes.contains(&cid)
+                    && let Some((owner, idx, ty)) = self.compiler.find_field_in_hierarchy(cid, "this")
+                {
+                    return self.access_struct_field_by_hir_idx(owner, op, idx, ty, false);
+                }
                 let inner_cls =
                     if self.compiler.func_instances[self.inst_id.0 as usize].is_const_method {
                         CxxType::Const(Box::new(CxxType::Class(cid)))
@@ -290,13 +299,20 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     (s.len() + 1) as u32
                 } else {
                     let local_tys = self.collect_local_var_types(scope);
-                    let (ty, _, _) = self.compiler.infer_expr_unevaluated_ext(
-                        inner,
-                        &local_tys,
-                        &self.ns_path,
-                        self.enclosing_class,
-                        &self.subst_env,
-                    )?;
+                    let ty = if let CxxExpr::Name(qn) = inner.as_ref()
+                        && let Some(single) = qn.as_single_ident()
+                        && !local_tys.contains_key(single)
+                        && let Some(cid) = self.enclosing_class
+                        && let Some(ty) = self.compiler.lookup_class_member_type(
+                            cid, single, None, &self.ns_path, Some(cid), &self.subst_env,
+                        )?
+                    {
+                        ty
+                    } else {
+                        self.compiler.infer_expr_unevaluated_ext(
+                            inner, &local_tys, &self.ns_path, self.enclosing_class, &self.subst_env,
+                        )?.0
+                    };
                     let hty = ty.non_ref().to_hir_type(
                         &mut self.compiler.types,
                         &self.compiler.classes,
@@ -374,7 +390,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             &self.ns_path,
                             &rel,
                             qn.global_root,
-                        ) {
+                        )? {
                             let gsym = &self.compiler.cxx_global_vars[gidx as usize].0;
                             if let Some(gv) =
                                 self.compiler.globals.iter().rev().find(|g| &g.name == gsym)
@@ -458,6 +474,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 })
             }
             CxxExpr::Construct { ty, args, is_brace } => {
+                // A class template name seen in a header may be hidden by
+                // a local object or member, e.g. `function()` on a closure.
+                if !is_brace && let CxxTypeExpr::Named(qn) = ty
+                    && let Some(name) = qn.as_single_ident()
+                    && (self.lookup_local(name, scope).is_some()
+                        || self.enclosing_class.is_some_and(|cid| self.this_sym.is_some()
+                            && self.compiler.find_field_in_hierarchy(cid, name).is_some()))
+                {
+                    return self.lower_call_expr(&CxxExpr::Name(qn.clone()), args, scope, out);
+                }
                 let target_ty = self.resolve_local_or_global_type(ty, scope)?;
                 if let CxxType::Class(cid) = *target_ty.unqualified() {
                     let sty = self.compiler.classes[cid.0 as usize].hir_ty;
@@ -626,6 +652,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         qn: &CxxQualName,
         scope: HirScopeId,
     ) -> Result<LoweredVal, String> {
+        if let Some("__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__") = qn.as_single_ident() {
+            let instance = &self.compiler.func_instances[self.inst_id.0 as usize];
+            let ast = &self.compiler.func_asts[instance.ast_idx];
+            let name = if qn.as_single_ident() == Some("__PRETTY_FUNCTION__") {
+                let scope = instance.enclosing_class.map(|id| self.compiler.classes[id.0 as usize].canonical_key.clone())
+                    .unwrap_or_else(|| ast.ns_path.join("::"));
+                if scope.is_empty() { ast.name.clone() } else { format!("{scope}::{}", ast.name) }
+            } else {
+                ast.name.clone()
+            };
+            return self.lower_expr(&CxxExpr::StringLit(name), scope, &mut Vec::new());
+        }
         // 0. Check C++20 `concept` (`Concept<Args...>`) and C++17 variable template (`is_same_v<T, U>`)!
         if qn.segments.last().is_some_and(|(_, ta)| ta.is_some()) {
             if let Some(concept_res) = self.compiler.try_eval_concept_id(
@@ -735,9 +773,19 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
 
+            // In a `[this]` closure the captured pointer, not the closure
+            // object, is the implicit receiver for enclosing-class fields.
+            if let Some(cid) = self.enclosing_class
+                && self.compiler.tu_local_classes.contains(&cid)
+                && let Some((_, _, CxxType::Ptr(outer))) = self.compiler.find_field_in_hierarchy(cid, "this")
+                && let CxxType::Class(owner) = *outer.unqualified()
+                && self.compiler.find_field_in_hierarchy(owner, single).is_some()
+            {
+                return self.lower_member_access(&CxxExpr::This, None, single, true, scope, &mut Vec::new());
+            }
             if let Some(gidx) =
                 self.compiler
-                    .resolve_cxx_global_var_fq(&self.ns_path, single, false)
+                    .resolve_cxx_global_var_fq(&self.ns_path, single, false)?
             {
                 let (ref gsym, ref g_cxx_ty, g_hir_ty) =
                     self.compiler.cxx_global_vars[gidx as usize];
@@ -779,6 +827,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
 
+            if let Some(order) = ["__ATOMIC_RELAXED", "__ATOMIC_CONSUME", "__ATOMIC_ACQUIRE",
+                "__ATOMIC_RELEASE", "__ATOMIC_ACQ_REL", "__ATOMIC_SEQ_CST"].iter().position(|&s| s == single)
+            {
+                return Ok(self.const_val_to_lowered(&ConstVal::i32(order as i32)));
+            }
             if let Some((bval, bty)) = lookup_builtin_cuda_constant(single) {
                 let cxx_ty = if bty == HirTypeTable::U64 {
                     CxxType::Builtin(BuiltinType::ULong)
@@ -867,7 +920,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             .join("::");
         if let Some(gidx) =
             self.compiler
-                .resolve_cxx_global_var_fq(&self.ns_path, &rel, qn.global_root)
+                .resolve_cxx_global_var_fq(&self.ns_path, &rel, qn.global_root)?
         {
             let (ref gsym, ref g_cxx_ty, g_hir_ty) =
                 self.compiler.cxx_global_vars[gidx as usize];
@@ -1002,6 +1055,29 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
     }
 
+    /// [over.ref] `p->member` recursively applies a class' operator-> until
+    /// a pointer is reached. Resolve each receiver exactly once.
+    pub(super) fn lower_arrow_receiver(
+        &mut self, mut val: LoweredVal, scope: HirScopeId, out: &mut Vec<HirStmtId>,
+    ) -> Result<LoweredVal, String> {
+        let mut seen = Vec::new();
+        while let CxxType::Class(cid) = val.cxx_ty.decay() {
+            if seen.contains(&cid) {
+                return Err("circular `operator->` delegation".into());
+            }
+            seen.push(cid);
+            let fid = self.compiler.resolve_method_call(
+                cid, "operator->", None, &[], !val.cxx_ty.non_ref().is_const_qualified(),
+                &self.ns_path, self.enclosing_class, &self.subst_env,
+            )?;
+            let ptr = self.struct_addr_op(&val)?;
+            let owner = self.compiler.func_instances[fid.0 as usize].enclosing_class.unwrap_or(cid);
+            let base = self.base_subobject_ptr(ptr, cid, owner);
+            val = self.emit_call_to_func_instance(fid, Some(base), &[], scope, out)?;
+        }
+        Ok(val)
+    }
+
     pub(super) fn lower_member_access(
         &mut self,
         base_expr: &CxxExpr,
@@ -1041,8 +1117,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             });
         }
 
-        let base_val = self.lower_expr(base_expr, scope, out)?;
+        let mut base_val = self.lower_expr(base_expr, scope, out)?;
         let (cid, base_ptr, base_is_const) = if is_arrow {
+            base_val = self.lower_arrow_receiver(base_val, scope, out)?;
             let CxxType::Ptr(inner) = base_val.cxx_ty.non_ref().unqualified() else {
                 return Err("`->` base is not a pointer".to_string());
             };
@@ -1423,6 +1500,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             UnaryOp::Deref => {
                 let ptr_val = self.lower_expr(inner, scope, out)?;
+                if let CxxType::Class(cid) = ptr_val.cxx_ty.decay() {
+                    let fid = self.compiler.resolve_method_call(
+                        cid, "operator*", None, &[], !ptr_val.cxx_ty.non_ref().is_const_qualified(),
+                        &self.ns_path, self.enclosing_class, &self.subst_env,
+                    )?;
+                    let base = self.struct_addr_op(&ptr_val)?;
+                    let owner = self.compiler.func_instances[fid.0 as usize].enclosing_class.unwrap_or(cid);
+                    let ptr = self.base_subobject_ptr(base, cid, owner);
+                    return self.emit_call_to_func_instance(fid, Some(ptr), &[], scope, out);
+                }
                 let CxxType::Ptr(elem_cxx) = ptr_val.cxx_ty.decay() else {
                     return Err("cannot dereference non-pointer expression".to_string());
                 };
@@ -1624,11 +1711,28 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             UnaryOp::PreInc | UnaryOp::PostInc | UnaryOp::PreDec | UnaryOp::PostDec => {
                 let v = self.lower_expr(inner, scope, out)?;
+                let is_inc = matches!(op, UnaryOp::PreInc | UnaryOp::PostInc);
+                let save_old = matches!(op, UnaryOp::PostInc | UnaryOp::PostDec);
+                if let CxxType::Class(cid) = v.cxx_ty.decay() {
+                    let method = if is_inc { "operator++" } else { "operator--" };
+                    let types = if save_old { vec![CxxType::i32_ty()] } else { Vec::new() };
+                    let fid = self.compiler.resolve_method_call_with_lvals(
+                        cid, method, None, &types, &[false], !v.cxx_ty.non_ref().is_const_qualified(),
+                        &self.ns_path, self.enclosing_class, &self.subst_env,
+                    )?;
+                    let args: Vec<_> = types.into_iter().map(|cxx_ty| LoweredVal {
+                        op: self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32),
+                        cxx_ty, is_lval: false, lval: None,
+                    }).collect();
+                    let base = self.struct_addr_op(&v)?;
+                    let owner = self.compiler.func_instances[fid.0 as usize].enclosing_class.unwrap_or(cid);
+                    let ptr = self.base_subobject_ptr(base, cid, owner);
+                    return self.emit_call_to_func_instance(fid, Some(ptr), &args, scope, out);
+                }
                 let lv = v.lval.clone().ok_or_else(|| {
                     "operand of `++`/`--` must be a modifiable lvalue".to_string()
                 })?;
                 let hty = self.ops[v.op.0 as usize].ty;
-                let save_old = matches!(op, UnaryOp::PostInc | UnaryOp::PostDec);
                 let old_op = if save_old {
                     let tname = self.fresh_tmp_name("post_old");
                     let tsym = self.declare_raw_sym(tname, hty, scope, false);
@@ -1644,7 +1748,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     None
                 };
 
-                let is_inc = matches!(op, UnaryOp::PreInc | UnaryOp::PostInc);
                 let updated = if let CxxType::Ptr(elem_cxx) = v.cxx_ty.decay() {
                     let elem_hir = elem_cxx.to_hir_type(
                         &mut self.compiler.types,
@@ -1709,7 +1812,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     })
                 } else {
                     Ok(LoweredVal {
-                        op: updated,
+                        // Prefix ++/-- returns the modified lvalue. Reusing
+                        // `updated` would re-read the operand *after* storing
+                        // and add the increment twice in `last - ++first`.
+                        op: v.op,
                         cxx_ty: v.cxx_ty,
                         is_lval: true,
                         lval: Some(lv),
@@ -1808,6 +1914,39 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             });
         }
 
+        // Resolve an overloaded function template against a unary
+        // manipulator parameter `S& (*)(S&)`, as in `out << endl`.
+        if matches!(op, BinOp::Shl | BinOp::Shr)
+            && let CxxExpr::Name(qn) = rhs_e
+            && let CxxType::Class(cid) = lhs_val.cxx_ty.decay()
+            && qn.segments.last().is_some_and(|(n, args)| args.is_none()
+                && self.compiler.func_by_short_name.get(n).is_some_and(|list| list.iter().any(|&id|
+                    !self.compiler.func_asts[id].tparams.is_empty())))
+            && let Ok(manipulator) = self.compiler.resolve_free_or_static_call(
+                qn, std::slice::from_ref(&lhs_val.cxx_ty), &[true], &self.ns_path,
+                self.enclosing_class, &self.subst_env,
+            )
+        {
+            let function = self.compiler.func_instances[manipulator.0 as usize].clone();
+            let ty = CxxType::Ptr(Box::new(CxxType::Function(CxxFnType {
+                ret: Box::new(function.ret_cxx_ty), params: function.param_cxx_tys,
+                is_variadic: false, is_const: false, is_volatile: false,
+                ref_qual: crate::itanium_mangle::FnRefQual::None, is_noexcept: false,
+            })));
+            let name = operator_func_name(op.to_operator_kind().unwrap());
+            if let Ok(fid) = self.compiler.resolve_method_call_with_lvals(
+                cid, name, None, std::slice::from_ref(&ty), &[false], true,
+                &self.ns_path, self.enclosing_class, &self.subst_env,
+            ) {
+                let hir_ty = ty.to_hir_type(&mut self.compiler.types, &self.compiler.classes, &self.compiler.enums);
+                let addr = self.push_op(HirOpKind::FuncAddr(function.mangled_name), hir_ty);
+                let ptr = self.struct_addr_op(&lhs_val)?;
+                let owner = self.compiler.func_instances[fid.0 as usize].enclosing_class.unwrap_or(cid);
+                let receiver = self.base_subobject_ptr(ptr, cid, owner);
+                let arg = LoweredVal { op: addr, cxx_ty: ty, is_lval: false, lval: None };
+                return self.emit_call_to_func_instance(fid, Some(receiver), &[arg], scope, out);
+            }
+        }
         let rhs_val = self.lower_expr(rhs_e, scope, out)?;
 
         // Overloaded operator resolution on class/struct/enum operands!
@@ -1835,6 +1974,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     self.enclosing_class,
                     &self.subst_env,
                 ) {
+                    // A nonmember exact match outranks a pointer conversion
+                    // to `const void*` (notably insertion of string literals).
+                    if matches!(rhs_val.cxx_ty.decay(), CxxType::Ptr(_))
+                        && let Some(CxxType::Ptr(to)) = self.compiler.func_instances[fid.0 as usize].param_cxx_tys.first()
+                        && to.is_void()
+                    {
+                        let types = [lhs_val.cxx_ty.clone(), rhs_val.cxx_ty.clone()];
+                        let lvals = [lhs_val.is_lval, rhs_val.is_lval];
+                        let name = CxxQualName::simple(op_name);
+                        if let Ok(free) = self.compiler.resolve_free_or_static_call(
+                            &name, &types, &lvals, &self.ns_path, self.enclosing_class, &self.subst_env,
+                        ) && self.compiler.func_instances[free.0 as usize].param_cxx_tys.get(1)
+                            .is_some_and(|p| p.decay() == rhs_val.cxx_ty.decay())
+                        {
+                            return self.emit_call_to_func_instance(free, None, &[lhs_val, rhs_val], scope, out);
+                        }
+                    }
                     let receiver_ptr = self.struct_addr_op(&lhs_val)?;
                     let owner_cid = self.compiler.func_instances[fid.0 as usize]
                         .enclosing_class
@@ -2452,6 +2608,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             then_v.cxx_ty.decay()
         } else if let Some(cp) = self.composite_pointer_type(&then_v.cxx_ty, &else_v.cxx_ty) {
             cp
+        } else if matches!(else_v.cxx_ty.decay(), CxxType::Class(_))
+            && self.compiler.conversion_cost(&then_v.cxx_ty, then_v.is_lval, &else_v.cxx_ty.decay()).is_some()
+        {
+            else_v.cxx_ty.decay()
+        } else if matches!(then_v.cxx_ty.decay(), CxxType::Class(_))
+            && self.compiler.conversion_cost(&else_v.cxx_ty, else_v.is_lval, &then_v.cxx_ty.decay()).is_some()
+        {
+            then_v.cxx_ty.decay()
         } else {
             common_cxx_numeric_type(&then_v.cxx_ty, &else_v.cxx_ty, &self.compiler.enums)
         };
@@ -4381,8 +4545,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(None);
         }
         let allows_nc = !val.cxx_ty.non_ref().is_const_qualified();
-        let mut walk = Some(cid);
-        while let Some(owner_cid) = walk {
+        for owner_cid in self.compiler.class_lookup_order(cid) {
             let mids = self.compiler.classes[owner_cid.0 as usize]
                 .method_ast_ids
                 .clone();
@@ -4419,7 +4582,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     }
                 }
             }
-            walk = self.compiler.classes[owner_cid.0 as usize].base_class;
         }
         Ok(None)
     }
@@ -4434,8 +4596,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(None);
         };
         let allows_nc = !val.cxx_ty.non_ref().is_const_qualified();
-        let mut walk = Some(cid);
-        while let Some(owner_cid) = walk {
+        for owner_cid in self.compiler.class_lookup_order(cid) {
             let mids = self.compiler.classes[owner_cid.0 as usize]
                 .method_ast_ids
                 .clone();
@@ -4468,7 +4629,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     }
                 }
             }
-            walk = self.compiler.classes[owner_cid.0 as usize].base_class;
         }
         Ok(None)
     }

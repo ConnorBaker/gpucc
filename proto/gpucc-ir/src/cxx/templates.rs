@@ -7,7 +7,7 @@ use rustc_hash::FxHashMap;
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::{ConstIntKind, ConstVal};
 use crate::hir::{
-    DataReloc, GlobalSectionKind, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable, StructId,
+    DataReloc, GlobalSectionKind, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable,
     SymLinkage,
 };
 use crate::itanium_mangle::{mangle_type_str, AbiLinkage, BuiltinType};
@@ -17,41 +17,6 @@ use super::cursor::join_ns_name;
 use super::parser_type::fallback_std_alias_builtin;
 use super::types::*;
 
-fn alias_expr_mentions_ident(te: &CxxTypeExpr, target: &str) -> bool {
-    match te {
-        CxxTypeExpr::Named(qn) => qn.segments.iter().any(|(s, ta)| {
-            s == target
-                || ta.as_ref().is_some_and(|args| {
-                    args.iter().any(|a| {
-                        matches!(a, CxxTemplateArgExpr::Type(inner) if alias_expr_mentions_ident(inner, target))
-                    })
-                })
-        }),
-        CxxTypeExpr::Const(i)
-        | CxxTypeExpr::Volatile(i)
-        | CxxTypeExpr::Ptr(i)
-        | CxxTypeExpr::LValueRef(i)
-        | CxxTypeExpr::RValueRef(i)
-        | CxxTypeExpr::Array(i, _)
-        | CxxTypeExpr::PackExpand(i)
-        | CxxTypeExpr::UnderlyingType(i)
-        | CxxTypeExpr::TypeTransform { arg: i, .. }
-        | CxxTypeExpr::VectorBytes { elem: i, .. }
-        | CxxTypeExpr::Attributed { inner: i, .. } => alias_expr_mentions_ident(i, target),
-        CxxTypeExpr::Function { ret, params, .. } => {
-            alias_expr_mentions_ident(ret, target)
-                || params.iter().any(|p| alias_expr_mentions_ident(p, target))
-        }
-        CxxTypeExpr::MemberPtr {
-            class_ty,
-            member_ty,
-        } => {
-            alias_expr_mentions_ident(class_ty, target)
-                || alias_expr_mentions_ident(member_ty, target)
-        }
-        _ => false,
-    }
-}
 
 #[derive(Clone, Debug)]
 pub(super) enum NormConstraint {
@@ -339,8 +304,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if cls.is_polymorphic || !cls.fields.is_empty() {
             return true;
         }
-        cls.base_class
-            .is_some_and(|bc| self.class_has_nonempty_storage(bc))
+        cls.direct_bases().any(|bc| self.class_has_nonempty_storage(bc))
     }
 
     /// Itanium C++ ABI §2.2 / §2.4 "POD for the purpose of layout":
@@ -401,6 +365,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             {
                 return Some((c, cls.field_hir_indices[fidx], fty.clone()));
             }
+            for (i, (name, ty, _)) in cls.fields.iter().enumerate() {
+                if name.is_empty()
+                    && let CxxType::Class(inner) = *ty.unqualified()
+                    && self.classes[inner.0 as usize].is_union
+                    && let Some((_, _, member_ty)) = self.find_field_in_hierarchy(inner, field_name)
+                {
+                    return Some((c, cls.field_hir_indices[i], member_ty));
+                }
+            }
+            for &(base, _) in cls.secondary_bases.iter().chain(&cls.virtual_bases) {
+                if let Some(value) = self.find_field_in_hierarchy(base, field_name) {
+                    return Some(value);
+                }
+            }
             cur = cls.base_class;
         }
         None
@@ -416,6 +394,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             let cls = &self.classes[c.0 as usize];
             if let Some(pair) = cls.static_consts.get(member_name) {
                 return Some(pair.clone());
+            }
+            for &(base, _) in cls.secondary_bases.iter().chain(&cls.virtual_bases) {
+                if let Some(value) = self.find_static_const_in_hierarchy(base, member_name) {
+                    return Some(value);
+                }
             }
             cur = cls.base_class;
         }
@@ -441,17 +424,19 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             caller_env,
         );
         self.inst_nest_depth -= 1;
-        res
+        res.inspect_err(|e| sfinae_trace(||format!("instantiating {fq_name}: {e}")))
     }
 
-    pub(super) fn instantiate_or_get_class_inner(
+    /// Resolve explicitly given and defaulted arguments identically for
+    /// a use and for an explicit instantiation declaration.
+    fn class_arguments(
         &mut self,
         fq_name: &str,
         raw_targs: Option<&[CxxTemplateArgExpr]>,
         caller_ns: &[String],
         caller_class: Option<ClassId>,
         caller_env: &TemplateSubstEnv,
-    ) -> Result<ClassId, String> {
+    ) -> Result<(Vec<usize>, Option<usize>, Option<Vec<ConcreteTemplateArg>>), String> {
         let group_indices = self
             .class_groups
             .get(fq_name)
@@ -485,11 +470,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if let Some(pidx) = primary_idx {
                 let p_ast = self.class_asts[pidx].clone();
                 if args.len() < p_ast.tparams.len() {
-                    let mut tmp_env = TemplateSubstEnv::default();
-                    for (tp, arg) in p_ast.tparams.iter().zip(args.iter()) {
-                        Self::bind_single_tparam(&mut tmp_env, tp, arg);
-                    }
-                    for tp in &p_ast.tparams[args.len()..] {
+                    for pos in args.len()..p_ast.tparams.len() {
+                        // [temp.param] Defaults are cumulative across declarations.
+                        // Resolve them with the parameter names in scope where the
+                        // default appeared, not those of a later definition.
+                        let params = group_indices.iter().find_map(|&idx| {
+                            let decl = &self.class_asts[idx];
+                            (decl.spec_pattern.is_none() && matches!(decl.tparams.get(pos),
+                                Some(CxxTemplateParam::Type { default: Some(_), .. }
+                                    | CxxTemplateParam::NonType { default: Some(_), .. })))
+                                .then(|| decl.tparams.clone())
+                        }).unwrap_or_else(|| p_ast.tparams.clone());
+                        let owner = self.class_template_owners.get(fq_name).copied();
+                        let mut tmp_env = owner.map(|id| self.classes[id.0 as usize].subst_env.clone()).unwrap_or_default();
+                        for (tp, arg) in params.iter().zip(args.iter()) {
+                            Self::bind_single_tparam(&mut tmp_env, tp, arg);
+                        }
+                        let tp = &params[pos];
                         match tp {
                             CxxTemplateParam::Type {
                                 default: Some(def_ty),
@@ -498,11 +495,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 let t = self.resolve_type_expr(
                                     def_ty,
                                     &p_ast.ns_path,
-                                    None,
+                                    owner,
                                     &tmp_env,
                                 )?;
                                 let ca = ConcreteTemplateArg::Type(t);
-                                Self::bind_single_tparam(&mut tmp_env, tp, &ca);
                                 args.push(ca);
                             }
                             CxxTemplateParam::NonType {
@@ -511,7 +507,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 ..
                             } => {
                                 let p_ty = self
-                                    .resolve_type_expr(p_ty_e, &p_ast.ns_path, None, &tmp_env)
+                                    .resolve_type_expr(p_ty_e, &p_ast.ns_path, owner, &tmp_env)
                                     .unwrap_or(CxxType::i32_ty());
                                 let bty = match *p_ty.unqualified() {
                                     CxxType::Builtin(b) => b,
@@ -523,13 +519,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                     .eval_cxx_constexpr(
                                         def_e,
                                         &p_ast.ns_path,
-                                        None,
+                                        owner,
                                         &tmp_env,
                                         &locals,
                                     )?
                                     .as_i128()?;
                                 let ca = ConcreteTemplateArg::Int { ty: bty, val: v };
-                                Self::bind_single_tparam(&mut tmp_env, tp, &ca);
                                 args.push(ca);
                             }
                             CxxTemplateParam::Type { is_pack: true, .. }
@@ -556,6 +551,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             None
         };
 
+        Ok((group_indices, primary_idx, concrete_targs))
+    }
+
+    pub(super) fn instantiate_or_get_class_inner(
+        &mut self,
+        fq_name: &str,
+        raw_targs: Option<&[CxxTemplateArgExpr]>,
+        caller_ns: &[String],
+        caller_class: Option<ClassId>,
+        caller_env: &TemplateSubstEnv,
+    ) -> Result<ClassId, String> {
+        let (group_indices, primary_idx, concrete_targs) = self.class_arguments(
+            fq_name, raw_targs, caller_ns, caller_class, caller_env,
+        )?;
         let cache_key = (fq_name.to_string(), concrete_targs.clone());
         if let Some(&cid) = self.class_cache.get(&cache_key) {
             return Ok(cid);
@@ -649,7 +658,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 format!("no matching primary definition or specialization for `{fq_name}`")
             })?;
             let p_ast = self.class_asts[pidx].clone();
-            let mut env = TemplateSubstEnv::default();
+            let mut env = if let Some(&owner) = self.class_template_owners.get(fq_name) {
+                let parent = &self.classes[owner.0 as usize];
+                let mut env = parent.subst_env.clone();
+                env.types.insert(parent.name.clone(), CxxType::Class(owner));
+                env.types.extend(parent.type_aliases.clone());
+                env
+            } else if p_ast.is_local() {
+                let mut env = caller_env.clone();
+                if let Some(cid) = caller_class {
+                    let parent = &self.classes[cid.0 as usize];
+                    env.types.extend(parent.type_aliases.clone());
+                    env.types.insert(parent.name.clone(), CxxType::Class(cid));
+                }
+                env
+            } else {
+                TemplateSubstEnv::default()
+            };
             if let Some(ref c_args) = concrete_targs {
                 self.bind_template_params_with_packs(&p_ast.tparams, c_args, &mut env)?;
             }
@@ -670,14 +695,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         let (chosen_idx, subst_env) = chosen.unwrap();
         let cls_ast = self.class_asts[chosen_idx].clone();
-        self.instantiate_class_ast(
+        let result = self.instantiate_class_ast(
             cls_ast,
             canonical_key,
-            cache_key,
+            cache_key.clone(),
             concrete_targs,
             subst_env,
-            None,
-        )
+            self.class_template_owners.get(fq_name).copied(),
+        );
+        if result.is_err() {
+            self.class_cache.remove(&cache_key);
+        }
+        result
     }
 
     fn instantiate_class_ast(
@@ -689,13 +718,79 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         subst_env: TemplateSubstEnv,
         enclosing_class: Option<ClassId>,
     ) -> Result<ClassId, String> {
-        // Resolve single-inheritance base class (if any) before reserving layout!
-        if cls_ast.bases.len() > 1 {
-            return Err(format!(
-                "multiple inheritance on `{canonical_key}` is not supported yet"
-            ));
+        let mut imported = false;
+        if concrete_targs.is_some() {
+            let declarations: Vec<_> = self.extern_classes.iter().filter(|(ns, q)| {
+                q.segments.last().is_some_and(|(n, _)| n == &cls_ast.name)
+                    && self.resolve_class_group_fq(ns, q, q.segments.len()).as_ref() == Some(&cache_key.0)
+            }).cloned().collect();
+            for (ns, q) in declarations {
+                let raw = q.segments.last().unwrap().1.as_deref();
+                let (_, _, declared) = self.class_arguments(
+                    &cache_key.0, raw, &ns, None, &TemplateSubstEnv::default(),
+                )?;
+                if declared == concrete_targs {
+                    imported = true;
+                    break;
+                }
+            }
         }
-        let base_cid: Option<ClassId> = if let Some(base_te) = cls_ast.bases.first() {
+        // Reserve before resolving bases (CRTP). Use a real incomplete HIR
+        // type so recursive pointer types refer to the eventual definition.
+        let cid = ClassId(self.classes.len() as u32);
+        let hir_struct_name = format!("cxx_{}_{}", cid.0, cls_ast.name);
+        let placeholder = if cls_ast.is_union {
+            self.types.ensure_incomplete_union(hir_struct_name.clone())
+        } else {
+            self.types.ensure_incomplete_struct(hir_struct_name.clone())
+        };
+        let HirType::Struct(placeholder_sid) = *self.types.get(placeholder) else { unreachable!() };
+        self.classes.push(ConcreteClass {
+            ns_path: cls_ast.ns_path.clone(),
+            enclosing_class,
+            name: cls_ast.name.clone(),
+            is_union: cls_ast.is_union,
+            is_final: cls_ast.is_final,
+            secondary_bases: Vec::new(),
+            virtual_bases: Vec::new(),
+            base_class: None,
+            base_byte_offset: 0,
+            base_hir_field_idx: None,
+            first_own_hir_field_idx: 0,
+            is_polymorphic: false,
+            has_virtual_dtor: false,
+            has_user_dtor: false,
+            has_deleted_dtor: false,
+            vtable_symbol: None,
+            vtable_slots: Vec::new(),
+            targs: concrete_targs.clone(),
+            canonical_key: canonical_key.clone(),
+            hir_ty: placeholder,
+            struct_id: placeholder_sid,
+            fields: Vec::new(),
+            field_hir_indices: Vec::new(),
+            is_packed: cls_ast.is_packed,
+            has_bitfields: false,
+            static_consts: FxHashMap::default(),
+            type_aliases: FxHashMap::default(),
+            deferred_aliases: FxHashMap::default(),
+            member_alias_alignments: FxHashMap::default(),
+            alias_templates: cls_ast.alias_templates.clone(),
+            member_enums: FxHashMap::default(),
+            dtor_inst: None,
+            dtor_mangled_d1: None,
+            dtor_mangled_d2: None,
+            is_complete: false,
+            copy_info: None,
+            using_members: cls_ast.using_members,
+            method_ast_ids: Vec::new(),
+            subst_env: subst_env.clone(),
+        });
+        self.class_cache.insert(cache_key, cid);
+
+        let mut bases = Vec::with_capacity(cls_ast.bases.len());
+        let mut virtual_bases = Vec::new();
+        for (index, base_te) in cls_ast.bases.iter().enumerate() {
             let bty =
                 self.resolve_type_expr(base_te, &cls_ast.ns_path, enclosing_class, &subst_env)?;
             let CxxType::Class(bcid) = *bty.unqualified() else {
@@ -703,6 +798,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     "base specifier on `{canonical_key}` does not name a class type"
                 ));
             };
+            if !self.classes[bcid.0 as usize].is_complete
+                && !(imported && cls_ast.virtual_bases.contains(&index) && bcid != cid)
+            {
+                return Err(format!("incomplete base class of `{canonical_key}`"));
+            }
             if self.classes[bcid.0 as usize].is_union {
                 return Err("cannot inherit from a `union` type".to_string());
             }
@@ -712,11 +812,26 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     self.classes[bcid.0 as usize].canonical_key
                 ));
             }
-            Some(bcid)
-        } else {
-            None
-        };
-
+            if bases.contains(&bcid) {
+                return Err(format!("duplicate base class in `{canonical_key}`"));
+            }
+            if cls_ast.virtual_bases.contains(&index) {
+                virtual_bases.push(bcid);
+            } else {
+                bases.push(bcid);
+            }
+            for &(id, _) in &self.classes[bcid.0 as usize].virtual_bases {
+                if !virtual_bases.contains(&id) {
+                    virtual_bases.push(id);
+                }
+            }
+        }
+        // Only externally supplied virtual-base constructors, destructors
+        // and vtables are supported; never generate a partial vtable or VTT.
+        if !imported && !virtual_bases.is_empty() {
+            return Err(format!("virtual base classes are not supported yet (in `{canonical_key}`)"));
+        }
+        let base_cid = bases.first().copied();
         let base_is_poly = base_cid.is_some_and(|bc| self.classes[bc.0 as usize].is_polymorphic);
         let base_has_virt_dtor =
             base_cid.is_some_and(|bc| self.classes[bc.0 as usize].has_virtual_dtor);
@@ -724,49 +839,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             .methods
             .iter()
             .any(|m| m.is_virtual || m.is_override || m.is_pure_virtual);
-        let is_polymorphic = !cls_ast.is_union && (base_is_poly || own_declares_virtual);
+        let is_polymorphic = !cls_ast.is_union && (base_is_poly || own_declares_virtual || !virtual_bases.is_empty());
+        if !imported && bases.iter().skip(1).any(|b| self.classes[b.0 as usize].is_polymorphic)
+        {
+            return Err(format!("polymorphic multiple inheritance on `{canonical_key}` is not supported yet"));
+        }
         let has_own_vptr_field = !base_is_poly && is_polymorphic;
 
-        // Reserve `ClassId` early (with placeholder `hir_ty`) so self-referential pointers (`Node* next;`) work!
-        let cid = ClassId(self.classes.len() as u32);
-        self.classes.push(ConcreteClass {
-            ns_path: cls_ast.ns_path.clone(),
-            enclosing_class,
-            name: cls_ast.name.clone(),
-            is_union: cls_ast.is_union,
-            is_final: cls_ast.is_final,
-            base_class: base_cid,
-            base_byte_offset: 0,
-            base_hir_field_idx: None,
-            first_own_hir_field_idx: 0,
-            is_polymorphic,
-            has_virtual_dtor: base_has_virt_dtor,
-            has_user_dtor: false,
-            has_deleted_dtor: false,
-            vtable_symbol: None,
-            vtable_slots: Vec::new(),
-            targs: concrete_targs.clone(),
-            canonical_key: canonical_key.clone(),
-            hir_ty: HirTypeTable::VOID,
-            struct_id: StructId(0),
-            fields: Vec::new(),
-            field_hir_indices: Vec::new(),
-            is_packed: cls_ast.is_packed,
-            has_bitfields: false,
-            static_consts: FxHashMap::default(),
-            type_aliases: FxHashMap::default(),
-            member_alias_alignments: FxHashMap::default(),
-            alias_templates: cls_ast.alias_templates.clone(),
-            member_enums: FxHashMap::default(),
-            dtor_inst: None,
-            dtor_mangled_d1: None,
-            dtor_mangled_d2: None,
-            is_complete: false,
-            copy_info: None,
-            method_ast_ids: Vec::new(),
-            subst_env: subst_env.clone(),
-        });
-        self.class_cache.insert(cache_key, cid);
+        let cls = &mut self.classes[cid.0 as usize];
+        cls.base_class = base_cid;
+        cls.secondary_bases = bases.iter().skip(1).map(|&id| (id, 0)).collect();
+        cls.is_polymorphic = is_polymorphic;
+        cls.has_virtual_dtor = base_has_virt_dtor;
 
         // 1. Instantiate member enums first (member aliases, fields, or constants may reference them!).
         for en_ast in &cls_ast.enums {
@@ -784,17 +868,37 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 m_ast.is_virtual = true;
             }
             if m_ast.body.is_none() && !m_ast.is_deleted && !m_ast.is_defaulted && !m_ast.is_pure_virtual {
-                if let Some(ool_body_and_inits) =
+                if let Some(definition_idx) =
                     self.find_out_of_line_method_def(&cls_ast.ns_path, &cls_ast.name, &m_ast)
                 {
-                    m_ast.body = ool_body_and_inits.0;
+                    let definition = &self.func_asts[definition_idx];
+                    m_ast.body = definition.body.clone();
+                    let own_start = definition.tparams.len().saturating_sub(m_ast.tparams.len());
+                    for (decl, def) in m_ast.tparams.iter_mut().zip(&definition.tparams[own_start..]) {
+                        match decl {
+                            CxxTemplateParam::Type { name, .. } | CxxTemplateParam::NonType { name, .. } => {
+                                *name = def.name().to_string();
+                            }
+                        }
+                    }
+                    m_ast.ret_ty = definition.ret_ty.clone();
+                    for (decl, def) in m_ast.params.iter_mut().zip(&definition.params) {
+                        decl.name = def.name.clone();
+                        decl.ty = def.ty.clone();
+                    }
                     // Defined outside the class: inline only if either declaration says so.
                     m_ast.in_class = false;
-                    m_ast.is_inline |= ool_body_and_inits.2;
-                    if let Some(inits) = ool_body_and_inits.1 {
-                        m_ast.special = FuncSpecialKind::Constructor { inits };
-                    }
+                    m_ast.is_inline |= definition.is_inline;
+                    m_ast.special = definition.special.clone();
                 }
+            }
+            if imported && is_polymorphic && m_ast.tparams.is_empty() && !m_ast.is_constexpr
+                && !m_ast.is_defaulted && !m_ast.is_deleted
+                && !(m_ast.in_class && matches!(m_ast.special, FuncSpecialKind::Operator(_))
+                    && m_ast.params.iter().any(|p| matches!(&p.ty,
+                        CxxTypeExpr::Ptr(t) if matches!(t.as_ref(), CxxTypeExpr::Function { .. }))))
+            {
+                m_ast.body = None;
             }
             let mid = self.func_asts.len();
             self.func_asts.push(m_ast);
@@ -802,62 +906,87 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         self.classes[cid.0 as usize].method_ast_ids = method_ids.clone();
 
-        // 1c. Instantiate nested member structs/classes/unions declared inside a class template
-        //     (such as `std::aligned_storage<_Len, _Align>::type` and its inner anonymous struct!),
-        //     exposing each nested record in `type_aliases` for `Outer<...>::Inner` and member fields!
-        let mut deferred_aliases: Vec<(String, CxxTypeExpr)> = Vec::new();
-        for (alias_name, alias_expr) in &cls_ast.type_aliases {
-            if !cls_ast.nested_classes.is_empty()
-                && cls_ast
-                    .nested_classes
-                    .iter()
-                    .any(|nc| alias_expr_mentions_ident(alias_expr, &nc.name))
-            {
-                deferred_aliases.push((alias_name.clone(), alias_expr.clone()));
-                continue;
+        // [temp.inst] Instantiating an enclosing class instantiates the
+        // *declarations* of member classes, not their definitions. Group by
+        // the enclosing specialization so that e.g. different vectors' nested
+        // storage types have distinct layouts and substitution environments.
+        for nested in &cls_ast.nested_classes {
+            let key = format!("{canonical_key}::{}", nested.name);
+            let idx = self.class_asts.len();
+            let mut ast = nested.clone();
+            ast.ns_path = cls_ast.ns_path.clone();
+            self.class_asts.push(ast);
+            self.class_template_owners.insert(key.clone(), cid);
+            self.class_groups.entry(key).or_default().push(idx);
+        }
+        for vt in cls_ast.member_var_templates {
+            let key = format!("{canonical_key}::{}", vt.name);
+            let idx = self.var_template_asts.len();
+            self.var_template_asts.push(vt);
+            self.var_template_groups.entry(key).or_default().push(idx);
+        }
+        // Respect declaration order: a static constant can use an earlier
+        // alias and a later alias can use that constant (std::ratio::type).
+        let mut remaining_aliases = cls_ast.type_aliases.as_slice();
+        // Evaluate `static constexpr` members into `ConstEnv` & `ConcreteClass::static_consts`!
+        let mut class_locals = subst_env.to_constexpr_locals();
+        for (enm, (_, ev)) in &self.classes[cid.0 as usize].static_consts {
+            class_locals.insert(enm.clone(), ev.clone());
+        }
+        for sc in &cls_ast.static_consts {
+            let consumed = cls_ast.type_aliases.len() - remaining_aliases.len();
+            let (preceding, next) = remaining_aliases.split_at(sc.preceding_aliases - consumed);
+            remaining_aliases = next;
+            for (name, expr) in preceding {
+                self.resolve_and_install_member_alias(cid, &cls_ast.ns_path, name, expr, &subst_env)?;
             }
-            self.resolve_and_install_member_alias(
-                cid,
-                &cls_ast.ns_path,
-                alias_name,
-                alias_expr,
-                &subst_env,
-            )?;
-        }
-
-        for sub_ast in &cls_ast.nested_classes {
-            let sub_key = format!("{canonical_key}::{}", sub_ast.name);
-            let sub_cache_key = (sub_key.clone(), None);
-            let sub_cid = if let Some(&existing) = self.class_cache.get(&sub_cache_key) {
-                existing
-            } else {
-                let mut sub_env = subst_env.clone();
-                for (anm, aty) in &self.classes[cid.0 as usize].type_aliases {
-                    sub_env
-                        .types
-                        .entry(anm.clone())
-                        .or_insert_with(|| aty.clone());
+            let sc_is_auto = {
+                let mut t = &sc.ty;
+                while let CxxTypeExpr::Const(i) | CxxTypeExpr::Volatile(i) = t {
+                    t = i;
                 }
-                let mut sub_clone = sub_ast.clone();
-                sub_clone.ns_path = cls_ast.ns_path.clone();
-                self.enter_instantiation(&sub_key)?;
-                let r = self.instantiate_class_ast(
-                    sub_clone,
-                    sub_key,
-                    sub_cache_key,
-                    None,
-                    sub_env,
-                    Some(cid),
-                );
-                self.inst_nest_depth -= 1;
-                r?
+                matches!(t, CxxTypeExpr::Auto)
             };
+            let sc_ty = if sc_is_auto {
+                // `static constexpr auto k = init;` takes the (decayed) type of its initializer.
+                let no_locals = FxHashMap::default();
+                let (t, _, _) = self.infer_expr_unevaluated_ext(
+                    &sc.init,
+                    &no_locals,
+                    &cls_ast.ns_path,
+                    Some(cid),
+                    &subst_env,
+                )?;
+                t.decay().with_const()
+            } else {
+                self.resolve_type_expr(&sc.ty, &cls_ast.ns_path, Some(cid), &subst_env)?
+            };
+            let mut val = if sc_ty.is_member_data_ptr() && matches!(sc.init, CxxExpr::Nullptr) {
+                ConstVal::i64(-1)
+            } else {
+                let init = match (&sc.init, sc_ty.unqualified()) {
+                    (CxxExpr::InitList(items), CxxType::Class(_)) => CxxExpr::Construct {
+                        ty: sc.ty.clone(),
+                        args: items.iter().cloned().map(CxxCallArg::Single).collect(),
+                        is_brace: true,
+                    },
+                    (CxxExpr::InitList(items), _) if items.len() == 1 => items[0].clone(),
+                    _ => sc.init.clone(),
+                };
+                self.eval_cxx_constexpr(&init, &cls_ast.ns_path, Some(cid), &subst_env, &class_locals)?
+            };
+            if let Some(ik) = sc_ty.const_int_kind_for_target(&self.enums, self.is_aarch64) {
+                val = val.cast_to_int(ik)?;
+            }
+            class_locals.insert(sc.name.clone(), val.clone());
+            let member_fq = format!("{canonical_key}::{}", sc.name);
+            self.const_env.insert_const(member_fq, val.clone());
             self.classes[cid.0 as usize]
-                .type_aliases
-                .insert(sub_ast.name.clone(), CxxType::Class(sub_cid));
+                .static_consts
+                .insert(sc.name.clone(), (sc_ty, val));
         }
 
-        for (alias_name, alias_expr) in &deferred_aliases {
+        for (alias_name, alias_expr) in remaining_aliases {
             self.resolve_and_install_member_alias(
                 cid,
                 &cls_ast.ns_path,
@@ -896,29 +1025,37 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             has_nonzero_storage_member = true;
         }
 
-        let mut base_hir_field_idx: Option<u16> = None;
-        if let Some(bcid) = base_cid
-            && self.class_has_nonempty_storage(bcid)
-        {
-            let b_fidx = reg_field_counter;
+        // Base subobjects precede data members in declaration order. As
+        // for the primary base, omit empty bases (EBO) and reuse non-POD
+        // tail padding. The first field's *actual* offset is recorded below.
+        let mut base_indices = Vec::with_capacity(bases.len());
+        for (idx, &bcid) in bases.iter().enumerate() {
+            if !self.class_has_nonempty_storage(bcid) {
+                base_indices.push(None);
+                continue;
+            }
+            base_indices.push(Some(reg_field_counter));
             if self.class_is_pod_for_itanium_layout(bcid) {
                 member_specs.push(HirAggMemberSpec::Regular(
-                    "__base".to_string(),
+                    format!("__base_{idx}"),
                     self.classes[bcid.0 as usize].hir_ty,
                 ));
                 reg_field_counter += 1;
             } else {
                 let base_sid = self.classes[bcid.0 as usize].struct_id;
-                let base_subfields = self.types.structs[base_sid.0 as usize].fields.clone();
+                let base = &self.classes[bcid.0 as usize];
+                let mut base_subfields = self.types.structs[base_sid.0 as usize].fields.clone();
+                // Do not copy the complete base's virtual subobjects. The
+                // most-derived object will add a single shared instance.
+                base_subfields.truncate(base_subfields.len() - base.virtual_bases.len());
                 for (i, (bf_name, bf_ty)) in base_subfields.into_iter().enumerate() {
                     member_specs.push(HirAggMemberSpec::Regular(
-                        format!("__base_{i}_{bf_name}"),
+                        format!("__base_{idx}_{i}_{bf_name}"),
                         bf_ty,
                     ));
                     reg_field_counter += 1;
                 }
             }
-            base_hir_field_idx = Some(b_fidx);
             has_nonzero_storage_member = true;
         }
 
@@ -1060,6 +1197,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 field_hir_indices.push(fidx);
             }
         }
+        let first_virtual = reg_field_counter as usize;
+        for (index, &id) in virtual_bases.iter().enumerate() {
+            member_specs.push(HirAggMemberSpec::Regular(
+                format!("__vbase_{index}"), self.classes[id.0 as usize].hir_ty,
+            ));
+        }
         if !has_nonzero_storage_member {
             member_specs.push(HirAggMemberSpec::Regular(
                 "__empty_pad".to_string(),
@@ -1067,7 +1210,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ));
         }
 
-        let hir_struct_name = format!("cxx_{}_{}", cid.0, cls_ast.name);
+        if let Some(&pending) = virtual_bases.iter().find(|b| !self.classes[b.0 as usize].is_complete) {
+            self.pending_base_layouts.entry(pending).or_default().push((cid, member_specs.clone()));
+        }
         let hir_ty = if cls_ast.is_union {
             self.types
                 .register_union_with_members(hir_struct_name, member_specs)
@@ -1080,11 +1225,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         };
         self.types.abi_irregular_structs.remove(&sid);
 
+        for ((_, offset), &idx) in self.classes[cid.0 as usize].secondary_bases.iter_mut()
+            .zip(base_indices.iter().skip(1))
+        {
+            if let Some(idx) = idx {
+                *offset = self.types.structs[sid.0 as usize].layout.field_offsets[idx as usize];
+            }
+        }
+        let base_hir_field_idx = base_indices.first().copied().flatten();
         let base_byte_offset = if let Some(bfi) = base_hir_field_idx {
             self.types.structs[sid.0 as usize].layout.field_offsets[bfi as usize]
         } else {
             0
         };
+        for (i, &id) in virtual_bases.iter().enumerate() {
+            let off = self.types.structs[sid.0 as usize].layout.field_offsets[first_virtual + i];
+            self.classes[cid.0 as usize].virtual_bases.push((id, off));
+        }
         self.classes[cid.0 as usize].hir_ty = hir_ty;
         self.classes[cid.0 as usize].struct_id = sid;
         self.classes[cid.0 as usize].base_hir_field_idx = base_hir_field_idx;
@@ -1093,55 +1250,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.classes[cid.0 as usize].fields = resolved_fields;
         self.classes[cid.0 as usize].field_hir_indices = field_hir_indices;
         self.classes[cid.0 as usize].has_bitfields = class_has_bitfields;
-
-        // 4. Evaluate `static constexpr` members into `ConstEnv` & `ConcreteClass::static_consts`!
-        let mut class_locals = subst_env.to_constexpr_locals();
-        for (enm, (_, ev)) in &self.classes[cid.0 as usize].static_consts {
-            class_locals.insert(enm.clone(), ev.clone());
-        }
-        for sc in &cls_ast.static_consts {
-            let sc_is_auto = {
-                let mut t = &sc.ty;
-                while let CxxTypeExpr::Const(i) | CxxTypeExpr::Volatile(i) = t {
-                    t = i;
-                }
-                matches!(t, CxxTypeExpr::Auto)
-            };
-            let sc_ty = if sc_is_auto {
-                // `static constexpr auto k = init;` takes the (decayed) type of its initializer.
-                let no_locals = FxHashMap::default();
-                let (t, _, _) = self.infer_expr_unevaluated_ext(
-                    &sc.init,
-                    &no_locals,
-                    &cls_ast.ns_path,
-                    Some(cid),
-                    &subst_env,
-                )?;
-                t.decay().with_const()
-            } else {
-                self.resolve_type_expr(&sc.ty, &cls_ast.ns_path, Some(cid), &subst_env)?
-            };
-            let mut val = if sc_ty.is_member_data_ptr() && matches!(sc.init, CxxExpr::Nullptr) {
-                ConstVal::i64(-1)
-            } else {
-                self.eval_cxx_constexpr(
-                    &sc.init,
-                    &cls_ast.ns_path,
-                    Some(cid),
-                    &subst_env,
-                    &class_locals,
-                )?
-            };
-            if let Some(ik) = sc_ty.const_int_kind_for_target(&self.enums, self.is_aarch64) {
-                val = val.cast_to_int(ik)?;
-            }
-            class_locals.insert(sc.name.clone(), val.clone());
-            let member_fq = format!("{canonical_key}::{}", sc.name);
-            self.const_env.insert_const(member_fq, val.clone());
-            self.classes[cid.0 as usize]
-                .static_consts
-                .insert(sc.name.clone(), (sc_ty, val));
-        }
 
         // 5. Evaluate class-scope `static_assert` declarations!
         for (sa_cond, sa_msg) in &cls_ast.static_asserts {
@@ -1192,9 +1300,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         // Check base and member destructor requirements!
-        let base_dtor_inst = base_cid.and_then(|bc| self.classes[bc.0 as usize].dtor_inst);
-        let base_dtor_deleted =
-            base_cid.is_some_and(|bc| self.classes[bc.0 as usize].has_deleted_dtor);
+        let base_dtor_inst = bases.iter().find_map(|bc| self.classes[bc.0 as usize].dtor_inst);
+        let base_dtor_deleted = bases.iter().any(|bc| self.classes[bc.0 as usize].has_deleted_dtor);
         let member_dtor_inst =
             self.classes[cid.0 as usize]
                 .fields
@@ -1325,11 +1432,25 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         // 7. Build Itanium C++ ABI `_ZTV...` vtable layout and emit weak `.data` vtable global!
-        if is_polymorphic {
+        if is_polymorphic && !imported {
             self.build_and_emit_class_vtable(cid)?;
         }
 
         self.classes[cid.0 as usize].is_complete = true;
+        if let Some(pending) = self.pending_base_layouts.remove(&cid) {
+            for (derived, specs) in pending {
+                let cls = &mut self.classes[derived.0 as usize];
+                let def = &mut self.types.structs[cls.struct_id.0 as usize];
+                def.is_complete = false;
+                let name = def.name.clone();
+                self.types.register_struct_with_members(name, specs, &self.backend);
+                let offsets = &self.types.structs[cls.struct_id.0 as usize].layout.field_offsets;
+                let start = offsets.len() - cls.virtual_bases.len();
+                for ((_, offset), &new) in cls.virtual_bases.iter_mut().zip(&offsets[start..]) {
+                    *offset = new;
+                }
+            }
+        }
         Ok(cid)
     }
 
@@ -1341,6 +1462,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         alias_expr: &CxxTypeExpr,
         subst_env: &TemplateSubstEnv,
     ) -> Result<(), String> {
+        if let CxxTypeExpr::Named(qn) = alias_expr
+            && qn.segments.last().is_some_and(|(_, args)| args.is_some())
+            && self.resolve_class_group_fq(ns_path, qn, qn.segments.len()).is_some()
+        {
+            self.classes[cid.0 as usize].deferred_aliases
+                .insert(alias_name.to_string(), alias_expr.clone());
+            return Ok(());
+        }
         let had_vec = matches!(alias_expr, CxxTypeExpr::VectorBytes { .. })
             || matches!(
                 alias_expr,
@@ -1355,7 +1484,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
         );
         let (resolved, eff_align) =
-            self.resolve_type_with_effective_align(alias_expr, ns_path, Some(cid), subst_env)?;
+            self.resolve_type_with_effective_align(alias_expr, ns_path, Some(cid), subst_env)
+                .map_err(|e| format!("in `{}::{alias_name}`: {e}", self.classes[cid.0 as usize].canonical_key))?;
         let hty = resolved
             .non_ref()
             .to_hir_type(&mut self.types, &self.classes, &self.enums);
@@ -1545,6 +1675,21 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         let mty = CxxType::Class(cid).to_mangle_type(&self.classes, &self.enums);
         let vtable_sym = format!("_ZTV{}", postprocess_vector_mangling(mangle_type_str(&mty)));
+        // Itanium ABI §5.2.3: if a non-template class has a key function,
+        // its vtable belongs to the TU defining that function. In particular,
+        // a declaration-only virtual destructor need not be exported by the
+        // DSO just because an included header mentions the class.
+        let cls = &self.classes[cid.0 as usize];
+        let external_key = cls.targs.is_none() && cls.method_ast_ids.iter()
+            .map(|&id| &self.func_asts[id])
+            .find(|m| m.is_virtual && !m.is_pure_virtual && !m.is_inline
+                && !m.is_deleted && !m.is_defaulted && (!m.in_class || m.body.is_none()))
+            .is_some_and(|key| key.body.is_none());
+        if external_key {
+            self.classes[cid.0 as usize].vtable_symbol = Some(vtable_sym);
+            self.classes[cid.0 as usize].vtable_slots = slots;
+            return Ok(());
+        }
         let rtti_sym = self.ensure_rtti_type_info(&CxxType::Class(cid));
 
         if self.emitted_vtables.insert(vtable_sym.clone()) {
@@ -1956,7 +2101,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             || info.move_ctor.is_some()
             || self.classes[cid.0 as usize].is_polymorphic;
 
-        if let Some(bcid) = self.classes[cid.0 as usize].base_class {
+        let bases: Vec<_> = self.classes[cid.0 as usize].direct_bases().collect();
+        for bcid in bases {
             let binfo = self.class_copy_info(bcid);
             if binfo.nontrivial {
                 info.nontrivial = true;
@@ -2382,15 +2528,29 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
     }
 
+    /// [temp.over.link] Template parameter names may change between
+    /// declarations; match them by position, not spelling.
+    pub(super) fn same_param_types(f: &CxxFuncAst, decl: &CxxFuncAst, own_start: usize) -> bool {
+        if f.params.len() != decl.params.len() {
+            return false;
+        }
+        let rename: FxHashMap<_, _> = f.tparams[own_start..].iter().zip(&decl.tparams)
+            .map(|(from, to)| (from.name().to_string(), CxxTemplateArgExpr::Type(
+                CxxTypeExpr::Named(CxxQualName::simple(to.name())),
+            )))
+            .collect();
+        f.params.iter().zip(&decl.params).all(|(a, b)| a.is_pack == b.is_pack
+            && (a.ty == b.ty || subst_alias_pattern_type(&a.ty, &rename) == b.ty))
+    }
+
     pub(super) fn find_out_of_line_method_def(
         &self,
         cls_ns: &[String],
         cls_name: &str,
         decl: &CxxFuncAst,
-    ) -> Option<(Option<Vec<CxxStmt>>, Option<Vec<MemberInit>>, bool)> {
-        let mut arity_match: Option<&CxxFuncAst> = None;
-        for f in &self.func_asts {
-            if f.body.is_none() {
+    ) -> Option<usize> {
+        for (index, f) in self.func_asts.iter().enumerate() {
+            if f.body.is_none() || f.in_class || f.ref_qual != decl.ref_qual {
                 continue;
             }
             let Some(ref enc) = f.enclosing_class else {
@@ -2404,7 +2564,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 full_enc_ns.push(seg.clone());
             }
             if !enc.global_root && full_enc_ns != cls_ns && f.ns_path != cls_ns {
-                continue;
+                // A member of an inline namespace may be defined in its parent.
+                let imported = self.using_namespaces.get(&full_enc_ns.join("::"));
+                if !imported.is_some_and(|paths| paths.iter().any(|ns| ns == cls_ns)) {
+                    continue;
+                }
             }
             let same_kind = match (&decl.special, &f.special) {
                 (FuncSpecialKind::Destructor, FuncSpecialKind::Destructor) => true,
@@ -2424,26 +2588,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 _ => false,
             };
             if same_kind {
-                let same_param_types = f.params.len() == decl.params.len()
-                    && f.params
-                        .iter()
-                        .zip(decl.params.iter())
-                        .all(|(a, b)| a.ty == b.ty && a.is_pack == b.is_pack);
+                let Some(own_start) = f.tparams.len().checked_sub(decl.tparams.len()) else {
+                    continue;
+                };
+                let same_param_types = Self::same_param_types(f, decl, own_start);
                 if same_param_types {
-                    arity_match = Some(f);
-                    break;
-                }
-                if arity_match.is_none() {
-                    arity_match = Some(f);
+                    return Some(index);
                 }
             }
         }
-        let f = arity_match?;
-        let inits = match &f.special {
-            FuncSpecialKind::Constructor { inits } => Some(inits.clone()),
-            _ => None,
-        };
-        Some((f.body.clone(), inits, f.is_inline))
+        None
     }
 
     pub(super) fn bind_single_tparam(
@@ -3150,6 +3304,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return true;
                 }
 
+                if let Some(single) = qn.as_single_ident()
+                    && let Some(previous) = env.types.get(single)
+                {
+                    return previous == actual;
+                }
                 // Expand non-dependent `typedef` / `using` / alias templates (`size_t`, `std::index_sequence<Is...>`)!
                 if self.resolve_class_group_fq(spec_ns, qn, qn.segments.len()).is_none()
                     && let Some(expanded) = self.try_expand_alias_in_pattern(spec_ns, qn)
@@ -4189,6 +4348,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             .map(|(s, _)| s.as_str())
             .collect::<Vec<_>>()
             .join("::");
+        if !qn.global_root && qn.segments.len() == 1 && let Some(owner) = caller_class {
+            let member = format!("{}::{rel}", self.classes[owner.0 as usize].canonical_key);
+            if self.var_template_groups.contains_key(&member) {
+                return Some(self.eval_var_template_fq(
+                    &member, raw_targs, caller_ns, caller_class, caller_env,
+                ));
+            }
+        }
         let fq = if qn.global_root {
             self.var_template_groups.contains_key(&rel).then_some(rel)?
         } else {
@@ -4209,6 +4376,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         caller_env: &TemplateSubstEnv,
     ) -> Result<(CxxType, ConstVal), String> {
         let group = self.var_template_groups.get(fq).cloned().unwrap_or_default();
+        let owner = caller_class.filter(|id| fq.rsplit_once("::")
+            .is_some_and(|(prefix, _)| prefix == self.classes[id.0 as usize].canonical_key));
         let primary_idx = group
             .iter()
             .copied()
@@ -4372,7 +4541,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     format!("no primary or matching specialization for variable template `{fq}`")
                 })?;
                 let p_ast = self.var_template_asts[pidx].clone();
-                let mut env = TemplateSubstEnv::default();
+                let mut env = owner.map(|id| self.classes[id.0 as usize].subst_env.clone()).unwrap_or_default();
                 self.bind_template_params_with_packs(&p_ast.tparams, &c_args, &mut env)?;
                 if !self.check_type_param_constraints(&p_ast.tparams, &p_ast.ns_path, None, &env) {
                     return Err(format!("constraint failed for variable template `{fq}`"));
@@ -4392,11 +4561,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             {
                 CxxType::bool_ty()
             } else {
-                self.resolve_type_expr(&v_ast.ty, &v_ast.ns_path, None, &v_env)?
+                self.resolve_type_expr(&v_ast.ty, &v_ast.ns_path, owner, &v_env)?
             };
             let locals = v_env.to_constexpr_locals();
             let mut val =
-                self.eval_cxx_constexpr(&v_ast.init, &v_ast.ns_path, None, &v_env, &locals)?;
+                self.eval_cxx_constexpr(&v_ast.init, &v_ast.ns_path, owner, &v_env, &locals)?;
             if !matches!(v_ast.ty, CxxTypeExpr::Auto)
                 && !matches!(&v_ast.ty, CxxTypeExpr::Const(i) if matches!(i.as_ref(), CxxTypeExpr::Auto))
                 && let Some(ik) = v_ty.const_int_kind_for_target(&self.enums, self.is_aarch64)

@@ -625,8 +625,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if cls.is_union || cls.is_polymorphic || !cls.fields.is_empty() {
             return false;
         }
-        cls.base_class
-            .is_none_or(|bc| self.type_is_empty(&CxxType::Class(bc)))
+        cls.direct_bases().all(|bc| self.type_is_empty(&CxxType::Class(bc)))
     }
 
     fn type_has_trivial_destructor(&self, ty: &CxxType) -> bool {
