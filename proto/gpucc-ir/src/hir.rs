@@ -14,7 +14,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::{
-    decode_concatenated_string_tokens, deduce_unsized_array_bound, default_variadic_arg_type,
+    apply_transparent_union, decode_concatenated_string_tokens, deduce_unsized_array_bound,
+    default_variadic_arg_type,
     enum_head_has_inline_body, eval_const_int_tokens, eval_offsetof_designator,
     global_base_spec, import_type_from_table, infer_typeof_expr_src, is_tls_specifier,
     lookup_leading_typedef_alignment,
@@ -195,6 +196,27 @@ pub struct HirBitfieldDef {
     pub packed_byte_span: u8,
 }
 
+impl HirBitfieldDef {
+    #[inline]
+    pub(crate) fn expr_type(&self) -> TypeId {
+        if self.is_bool {
+            HirTypeTable::BOOL
+        } else if self.bit_width < 32 {
+            HirTypeTable::I32
+        } else if self.bit_width == 32 {
+            if self.is_signed {
+                HirTypeTable::I32
+            } else {
+                HirTypeTable::U32
+            }
+        } else if self.is_signed {
+            HirTypeTable::I64
+        } else {
+            HirTypeTable::U64
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct HirStructDef {
     pub name: String,
@@ -234,6 +256,9 @@ pub struct HirTypeTable {
     struct_by_name: FxHashMap<String, StructId>,
     union_by_name: FxHashMap<String, StructId>,
     struct_type_ids: FxHashMap<StructId, TypeId>,
+    /// A GNU transparent_union typedef may share a StructId with an ordinary
+    /// union tag. Only named parameters with the attributed TypeId are special.
+    transparent_unions: FxHashSet<TypeId>,
     ptr_cache: FxHashMap<TypeId, TypeId>,
     array_cache: FxHashMap<(TypeId, u32), TypeId>,
     vector_cache: FxHashMap<(TypeId, u8), TypeId>,
@@ -327,6 +352,7 @@ impl HirTypeTable {
             struct_by_name: FxHashMap::default(),
             union_by_name: FxHashMap::default(),
             struct_type_ids: FxHashMap::default(),
+            transparent_unions: FxHashSet::default(),
             ptr_cache: FxHashMap::default(),
             array_cache: FxHashMap::default(),
             vector_cache: FxHashMap::default(),
@@ -413,6 +439,38 @@ impl HirTypeTable {
     #[inline]
     pub fn is_long_double(&self, tid: TypeId) -> bool {
         tid == self.long_double_binary128_ty || tid == self.long_double_x87_ty
+    }
+
+    pub(crate) fn transparent_union(&mut self, ty: TypeId, alias: bool) -> TypeId {
+        if self.transparent_unions.contains(&ty) {
+            return ty;
+        }
+        // A trailing typedef attribute must not change earlier declarations
+        // using the unqualified tag or other typedefs of it.
+        let tid = if alias {
+            let tid = TypeId(self.types.len() as u32);
+            self.types.push(self.get(ty).clone());
+            tid
+        } else {
+            ty
+        };
+        self.transparent_unions.insert(tid);
+        tid
+    }
+
+    /// A transparent typedef changes how a parameter is passed, not the
+    /// identity of the union in assignments, initializers or type queries.
+    pub(crate) fn same_c_type(&self, a: TypeId, b: TypeId) -> bool {
+        a == b || (matches!(self.get(a), HirType::Struct(_)) && self.get(a) == self.get(b))
+    }
+
+    pub(crate) fn parameter_abi_type(&self, tid: TypeId) -> TypeId {
+        if let HirType::Struct(sid) = *self.get(tid)
+            && self.transparent_unions.contains(&tid)
+        {
+            return self.structs[sid.0 as usize].fields[0].1;
+        }
+        tid
     }
 
     pub fn dim3_struct_and_type(&self) -> Option<(StructId, TypeId)> {
@@ -1498,6 +1556,15 @@ impl HirTypeTable {
         ty: TypeId,
         align: bool,
     ) -> Result<u32, String> {
+        // GNU C gives a function designator size one. Do not confuse it with
+        // the function pointer produced by decay in a value context.
+        if !align
+            && let ExprNodeKind::Ident(name) = expr
+            && !self.value_sym_types.contains_key(name)
+            && self.func_ret_types.contains_key(name)
+        {
+            return Ok(1);
+        }
         if let ExprNodeKind::Ident(name) = expr
             && let Some(info) = self.tls_layouts.get(name)
         {
@@ -1702,6 +1769,7 @@ impl HirTypeTable {
                 }
                 let seq = SequentialBackend;
                 let mut btoks = lex_source(bound_src, &seq);
+                crate::c99_ext::prepare_type_queries(bound_src, &mut btoks);
                 let bdyck = analyze_delimiters(&btoks, &seq).map_err(|e| {
                     format!("delimiter error in array bound `[{bound_src}]`: {e:?}")
                 })?;
@@ -1897,6 +1965,9 @@ pub enum HirOpKind {
         is_array: bool,
     },
     GpuBuiltin(GpuBuiltin),
+    /// Host frame record of the current function, or the saved return PC in it.
+    FrameAddress,
+    ReturnAddress,
     BitIntrinsic {
         kind: BitIntrinsicKind,
         arg: HirOpId,
@@ -2359,6 +2430,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     Some(pre) => pre[tu_idx].clone(),
                     None => lex_source(src, &seq),
                 };
+                crate::c99_ext::prepare_type_queries(src, &mut tokens);
                 let dyck = analyze_delimiters(&tokens, &seq)
                     .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
                 crate::lexer::demote_non_template_cxx_keywords(&mut tokens, &dyck);
@@ -2368,6 +2440,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     Some(pre) => pre[tu_idx].clone(),
                     None => lex_source(src, backend),
                 };
+                crate::c99_ext::prepare_type_queries(src, &mut tokens);
                 let dyck = analyze_delimiters(&tokens, backend)
                     .map_err(|e| format!("{fname}: delimiter error: {e:?}"))?;
                 crate::lexer::demote_non_template_cxx_keywords(&mut tokens, &dyck);
@@ -2461,9 +2534,10 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     for rf in &raw_funcs {
         let tu = &tus[rf.tu_idx];
         let known_structs = types.known_struct_names();
-        let ret_spec = try_parse_type_slice(
-            &tu.src,
+        let ret_spec = global_base_spec(
+            tu.src,
             &tu.tokens,
+            &tu.dyck,
             rf.ret_tok_range.0,
             rf.ret_tok_range.1,
             &known_structs,
@@ -3164,7 +3238,10 @@ fn merge_func_local_types(
                 let m_sid = struct_remap[sid.0 as usize];
                 let tid = TypeId(dst_types.types.len() as u32);
                 dst_types.types.push(HirType::Struct(m_sid));
-                dst_types.struct_type_ids.insert(m_sid, tid);
+                dst_types.struct_type_ids.entry(m_sid).or_insert(tid);
+                if local_types.transparent_unions.contains(&TypeId(idx as u32)) {
+                    dst_types.transparent_unions.insert(tid);
+                }
                 tid
             }
             HirType::FnPtr(sig_idx) => {
@@ -3594,6 +3671,9 @@ fn scan_top_level_items<B: ComputeBackend>(
             } else {
                 types.register_struct_with_members(sname, members, backend)
             };
+            apply_transparent_union(
+                tu.src, &tu.tokens, &tu.dyck, i, after_agg, agg_tid, false, types,
+            )?;
             i = after_agg;
             if i < n && tu.tokens.kinds[i] == TokKind::Semi {
                 i += 1;
@@ -3832,6 +3912,16 @@ fn scan_top_level_items<B: ComputeBackend>(
             } else {
                 types.register_struct_with_members(tag_name, members, backend)
             };
+            apply_transparent_union(
+                tu.src,
+                &tu.tokens,
+                &tu.dyck,
+                decl_full_start,
+                after_agg,
+                agg_tid,
+                false,
+                types,
+            )?;
             if semi > after_agg && semi < n {
                 parse_globals_with_base(
                     tu.src,
@@ -4020,9 +4110,10 @@ fn scan_top_level_items<B: ComputeBackend>(
             (first_lp - 1, (i, first_lp - 1), first_lp)
         };
         let name = tu.tokens.text(&tu.src, name_tok).to_string();
-        if let Some(rspec) = try_parse_type_slice(
+        if let Some(rspec) = global_base_spec(
             tu.src,
             &tu.tokens,
+            &tu.dyck,
             ret_range.0,
             ret_range.1,
             &types.known_struct_names(),
@@ -4045,8 +4136,20 @@ fn scan_top_level_items<B: ComputeBackend>(
             after_params,
             0,
         )?;
+        // Storage and function specifiers can follow the type (`T static inline f`).
+        let linkage = storage.linkage;
         record_decl_attrs(&name, linkage, &da, attr_book);
-        let is_gnu_inline = da.is_gnu_inline && has_extern && has_inline && !is_static;
+        let is_gnu_inline = da.is_gnu_inline
+            && storage.has_extern
+            && linkage != SymLinkage::Local
+            && (has_inline
+                || (i..ret_range.1).any(|k| {
+                    tu.dyck.depth[k] == 0
+                        && matches!(
+                            tu.tokens.text(tu.src, k),
+                            "inline" | "__inline" | "__inline__"
+                        )
+                }));
         if after_params < n && tu.tokens.kinds[after_params] == TokKind::LBrace {
             let lbrace = after_params;
             let rbrace = tu.dyck.match_idx[lbrace] as usize;
@@ -5405,6 +5508,16 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             self.ctx.backend,
                         )
                     };
+                    apply_transparent_union(
+                        self.src,
+                        self.tokens,
+                        self.dyck,
+                        cursor,
+                        after_agg,
+                        agg_tid,
+                        false,
+                        self.ctx.types,
+                    )?;
                     self.refresh_known_types();
                     if after_agg == semi {
                         return Ok((Vec::new(), semi + 1));
@@ -6509,25 +6622,6 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok(vec![self.push_stmt(HirStmt::VarDecl { sym, init }, scope)])
     }
 
-    #[inline]
-    fn bitfield_expr_type(bf: &HirBitfieldDef) -> TypeId {
-        if bf.is_bool {
-            HirTypeTable::BOOL
-        } else if bf.bit_width < 32 {
-            HirTypeTable::I32
-        } else if bf.bit_width == 32 {
-            if bf.is_signed {
-                HirTypeTable::I32
-            } else {
-                HirTypeTable::U32
-            }
-        } else if bf.is_signed {
-            HirTypeTable::I64
-        } else {
-            HirTypeTable::U64
-        }
-    }
-
     fn ptr_to_sym_byte_offset(
         &mut self,
         sym: HirSymId,
@@ -6858,7 +6952,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let hoisted = self.pending_pre_stmts.split_off(pre_mark);
                 stmts.extend(hoisted);
                 let bf_ty =
-                    Self::bitfield_expr_type(&self.ctx.types.structs[sid.0 as usize].bitfields[bf_idx as usize]);
+                    self.ctx.types.structs[sid.0 as usize].bitfields[bf_idx as usize].expr_type();
                 let coerced = self.coerce_op(raw_val, bf_ty);
                 let struct_ty = self.ctx.types.type_id_for_struct(sid);
                 let sptr = self.ptr_to_sym_byte_offset(sym, root_ty, struct_byte_off, struct_ty);
@@ -7802,7 +7896,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             .enumerate()
             .find(|(_, bf)| bf.name == field_name)
         {
-            let bty = Self::bitfield_expr_type(bf);
+            let bty = bf.expr_type();
             return Ok((base_ptr, sid, BITFIELD_MEMBER_FLAG | (bidx as u16), bty));
         }
         let anon_hit = self.ctx.types.structs[sid.0 as usize]
@@ -9396,6 +9490,47 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 // 0. Intercept unevaluated & `va_list`-by-reference builtins BEFORE argument decay!
                 if let ExprNodeKind::Ident(bname) = &tree.kinds[callee_node as usize] {
                     match bname.as_str() {
+                        "__builtin_types_compatible_p" => {
+                            let value = crate::c99_ext::eval_const_node(
+                                self.src,
+                                self.tokens,
+                                self.dyck,
+                                tree,
+                                node,
+                                self.ctx.types,
+                                &|_| None,
+                            )?
+                            .as_i64()?;
+                            return Ok(self.push_op(HirOpKind::ConstInt(value), HirTypeTable::I32));
+                        }
+                        "__builtin_frame_address" | "__builtin_return_address" => {
+                            if self.exec_space != ExecSpace::Host || arg_nodes.len() != 1 {
+                                return Err(format!("{bname} expects one argument in host code"));
+                            }
+                            let level = crate::c99_ext::eval_const_node(
+                                self.src,
+                                self.tokens,
+                                self.dyck,
+                                tree,
+                                arg_nodes[0],
+                                self.ctx.types,
+                                &|_| None,
+                            );
+                            let Ok(crate::c99_ext::ConstVal::Int { bits, .. }) = level else {
+                                return Err(format!("{bname} requires a constant integer level"));
+                            };
+                            // Higher frames may have been elided (including in foreign code).
+                            // Never dereference a caller's potentially absent frame chain.
+                            let kind = if bits != 0 {
+                                HirOpKind::ConstInt(0)
+                            } else if bname == "__builtin_frame_address" {
+                                HirOpKind::FrameAddress
+                            } else {
+                                HirOpKind::ReturnAddress
+                            };
+                            let vp = self.ctx.types.intern_ptr(HirTypeTable::VOID);
+                            return Ok(self.push_op(kind, vp));
+                        }
                         "__builtin_constant_p" => {
                             if arg_nodes.len() != 1 {
                                 return Err("__builtin_constant_p expects 1 argument".to_string());
@@ -9541,7 +9676,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
 
                 let mut lowered_args = Vec::with_capacity(arg_nodes.len());
-                for an in arg_nodes {
+                for &an in &arg_nodes {
                     lowered_args.push(self.lower_cartesian_node(tree, an, scope)?);
                 }
 
@@ -9649,7 +9784,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         } else {
                             default_variadic_arg_type(self.ops[arg_op.0 as usize].ty)
                         };
-                        let coerced = self.coerce_op(arg_op, target_pty);
+                        let coerced = if idx < sig.params.len() {
+                            self.coerce_call_arg(arg_op, target_pty, tree, arg_nodes[idx], scope)?
+                        } else {
+                            self.coerce_op(arg_op, target_pty)
+                        };
                         self.call_args.push(coerced);
                     }
                     if let Some((tmp_sym, sret_pty)) = sret_tmp {
@@ -9799,6 +9938,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     );
                     if Some(target_pty) == dim3_tid && is_scalar_int {
                         coerced_args.push(self.construct_dim3_temp(&[arg_op], scope)?);
+                    } else if idx < expected_param_tys.len() {
+                        coerced_args.push(self.coerce_call_arg(
+                            arg_op,
+                            target_pty,
+                            tree,
+                            arg_nodes[idx],
+                            scope,
+                        )?);
                     } else {
                         coerced_args.push(self.coerce_op(arg_op, target_pty));
                     }
@@ -12024,10 +12171,115 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok(out)
     }
 
+    /// GNU transparent unions are a *parameter* conversion, not a general
+    /// permission to cast scalars to aggregates. Pass the first member's bits
+    /// even for an explicit union argument, and leave variadic arguments alone.
+    fn coerce_call_arg(
+        &mut self,
+        op: HirOpId,
+        param: TypeId,
+        tree: &ExprCartesianTree,
+        node: u32,
+        scope: HirScopeId,
+    ) -> Result<HirOpId, String> {
+        let first = self.ctx.types.parameter_abi_type(param);
+        if first == param {
+            return Ok(self.coerce_op(op, param));
+        }
+        let HirType::Struct(sid) = *self.ctx.types.get(param) else {
+            unreachable!()
+        };
+        let op = self.decay_op(op);
+        let arg = self.ops[op.0 as usize].ty;
+        let base = if self.ctx.types.same_c_type(arg, param) {
+            op
+        } else {
+            let types = &self.ctx.types;
+            let fields = &types.structs[sid.0 as usize].fields;
+            let exact = fields
+                .iter()
+                .position(|&(_, ty)| types.same_c_type(ty, arg));
+            let member_index = exact.or_else(|| match *types.get(arg) {
+                HirType::Ptr(a) => fields.iter().position(|&(_, ty)| {
+                    matches!(*types.get(ty), HirType::Ptr(b)
+                        if a == HirTypeTable::VOID || b == HirTypeTable::VOID)
+                }),
+                // Only integer constant zero is a null pointer constant.
+                _ if matches!(
+                    crate::c99_ext::eval_const_node(
+                        self.src,
+                        self.tokens,
+                        self.dyck,
+                        tree,
+                        node,
+                        types,
+                        &|_| None,
+                    ),
+                    Ok(crate::c99_ext::ConstVal::Int { bits: 0, .. })
+                ) =>
+                {
+                    fields.iter().position(|&(_, ty)| {
+                        matches!(types.get(ty), HirType::Ptr(_) | HirType::FnPtr(_))
+                    })
+                }
+                _ => None,
+            });
+            let Some(idx) = member_index else {
+                return Err(format!(
+                    "no compatible transparent_union member for `{}`",
+                    types.mangle_name(arg)
+                ));
+            };
+            let member = fields[idx].1;
+            // All pointers have the same representation on both host ABIs.
+            if member == first
+                || matches!(
+                    (types.get(member), types.get(first)),
+                    (HirType::Ptr(_), HirType::Ptr(_))
+                )
+            {
+                return Ok(self.coerce_op(op, first));
+            }
+            // Different register classes: store through the selected member,
+            // then read the first one. A numeric cast would change the bits.
+            let value = self.coerce_op(op, member);
+            let tmp = self.declare_sym(String::new(), param, scope, false);
+            let slot = self.push_op(HirOpKind::Var(tmp), param);
+            let store = self.push_op(
+                HirOpKind::Assign {
+                    target: HirLValue::Field {
+                        base: slot,
+                        struct_id: sid,
+                        field_idx: idx as u16,
+                        is_arrow: false,
+                    },
+                    value,
+                },
+                member,
+            );
+            self.push_op(
+                HirOpKind::Comma {
+                    lhs: store,
+                    rhs: slot,
+                },
+                param,
+            )
+        };
+        Ok(self.push_op(
+            HirOpKind::Field {
+                base,
+                struct_id: sid,
+                field_idx: 0,
+                is_arrow: false,
+            },
+            first,
+        ))
+    }
+
     fn coerce_op(&mut self, op: HirOpId, target_ty: TypeId) -> HirOpId {
         let op = self.decay_op(op);
         let cur_ty = self.ops[op.0 as usize].ty;
-        if cur_ty == target_ty || target_ty == HirTypeTable::VOID {
+        if target_ty == HirTypeTable::VOID || self.ctx.types.same_c_type(cur_ty, target_ty) {
             return op;
         }
         if let HirOpKind::X87LongDoubleLit { negative, value } = self.ops[op.0 as usize].kind
@@ -12403,7 +12655,7 @@ fn lower_function_body<B: ComputeBackend>(
     for k in type_subst.keys() {
         known_types.push(k.clone());
     }
-    let ret_spec = try_parse_type_slice(src, tokens, ret_tok_range.0, ret_tok_range.1, &known_types)
+    let ret_spec = global_base_spec(src, tokens, dyck, ret_tok_range.0, ret_tok_range.1, &known_types)
         .ok_or_else(|| format!("invalid return type on `{name}`"))?;
     let ret_ty = ctx.types.resolve_parsed_type(&ret_spec, type_subst)?;
     let (param_defs, _variadic) =

@@ -1059,9 +1059,13 @@ fn emit_x86_64_inst(
             }
         }
         MirOp::StackAddr => {
-            let disp = frame.slot_rbp_offs[inst.src0 as usize];
             let rd = x86_dst_gpr(frame, inst.dst, R10);
-            emit_lea_rbp_disp(code, rd, disp);
+            // All host prologues establish rbp with the saved return PC just above it.
+            match inst.aux {
+                crate::mir::STACK_FRAME_ADDRESS => emit_mov_reg(code, true, rd, RBP),
+                crate::mir::STACK_RETURN_ADDRESS => emit_mem_load(code, true, rd, RBP, 8),
+                _ => emit_lea_rbp_disp(code, rd, frame.slot_rbp_offs[inst.src0 as usize]),
+            }
             x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Copy => {

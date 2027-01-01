@@ -716,14 +716,15 @@ fn emit_aarch64_function(
     }
 
     let is_variadic_fn = func.call_symbols.iter().any(|s| s == "__gpucc_va_start");
-    let has_calls = is_variadic_fn
+    let needs_frame_record = is_variadic_fn
         || func.insts.iter().any(|i| {
             matches!(i.op, MirOp::Call | MirOp::CallIndirect)
+                || (i.op == MirOp::StackAddr && i.aux != 0)
                 // TLSDESC uses BLR. Even an otherwise frameless function must save x30.
                 || (pic && i.op == MirOp::SymbolAddr
                     && tls_models.contains_key(func.call_symbols[i.src0 as usize].as_str()))
         });
-    let is_frameless_leaf = !has_calls
+    let is_frameless_leaf = !needs_frame_record
         && nsaa_slots == 0
         && func.stack_slots.is_empty()
         && reg_plan.spill_slots == 0
@@ -1316,9 +1317,12 @@ fn emit_aarch64_inst(
             }
         }
         MirOp::StackAddr => {
-            let off = frame.slot_offsets[inst.src0 as usize];
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-            emit_add_sp_offset(code, rd, off);
+            match inst.aux {
+                crate::mir::STACK_FRAME_ADDRESS => push_u32(code, enc_mov_reg(true, rd, 29)),
+                crate::mir::STACK_RETURN_ADDRESS => push_u32(code, enc_ldr_u64(rd, 29, 8)),
+                _ => emit_add_sp_offset(code, rd, frame.slot_offsets[inst.src0 as usize]),
+            }
             store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
         }
         MirOp::Copy => {
