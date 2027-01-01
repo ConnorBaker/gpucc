@@ -248,7 +248,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let sty = self.compiler.classes[cid.0 as usize].hir_ty;
         let sid = self.compiler.classes[cid.0 as usize].struct_id;
         let base_cid_opt = self.compiler.classes[cid.0 as usize].base_class;
-        let base_hir_fidx = self.compiler.classes[cid.0 as usize].base_hir_field_idx;
         let is_poly = self.compiler.classes[cid.0 as usize].is_polymorphic;
         let cls_field_indices = self.compiler.classes[cid.0 as usize].field_hir_indices.clone();
         let cls_fields = self.compiler.classes[cid.0 as usize].fields.clone();
@@ -276,21 +275,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             if is_poly {
                 self.emit_store_vptr(dest_ptr, cid, scope, out);
-            } else {
-                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
-                out.push(self.push_stmt(
-                    HirStmt::Assign {
-                        target: HirLValue::Field {
-                            base: dest_ptr,
-                            struct_id: sid,
-                            field_idx: 0,
-                            is_arrow: true,
-                        },
-                        value: z,
-                    },
-                    scope,
-                ));
             }
+            // The dummy HIR byte gives complete empty objects a distinct
+            // address; it must never be written through an overlapping base.
             return Ok(());
         }
 
@@ -425,22 +412,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         // 2. Initialize primary `vptr` to `&_ZTV<cid> + 16`!
         if is_poly {
             self.emit_store_vptr(dest_ptr, cid, scope, out);
-        } else if cls_fields.is_empty() && base_hir_fidx.is_none()
-            && !self.compiler.class_has_nonempty_storage(cid)
-        {
-            let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I8);
-            out.push(self.push_stmt(
-                HirStmt::Assign {
-                    target: HirLValue::Field {
-                        base: dest_ptr,
-                        struct_id: sid,
-                        field_idx: 0,
-                        is_arrow: true,
-                    },
-                    value: z,
-                },
-                scope,
-            ));
         }
 
         if !is_brace && field_args.len() > cls_fields.len() {
@@ -453,7 +424,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         // 3. Initialize own fields!
         let single_field_arg = field_args.len() == 1 && base_cid_opt.is_none();
+        let is_union = self.compiler.classes[cid.0 as usize].is_union;
+        let active = if is_union && field_args.is_empty() {
+            cls_fields.iter().position(|(_, _, def)| def.is_some()).unwrap_or(0)
+        } else {
+            0
+        };
         for (fidx, (_fname, fty, def_init)) in cls_fields.iter().enumerate() {
+            // [dcl.init.aggr] Do not zero-initialize a second variant over
+            // the member selected by the initializer.
+            if is_union && fidx != active {
+                continue;
+            }
             let f_hir = fty.to_hir_type(
                 &mut self.compiler.types,
                 &self.compiler.classes,
@@ -736,6 +718,64 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 },
                 scope,
             ));
+        }
+        Ok(())
+    }
+
+    /// A mem-initializer can name an injected member directly. Select the
+    /// active union variant before recursively initializing anonymous structs
+    /// in declaration order, not mem-initializer-list order.
+    fn init_anonymous_members(
+        &mut self,
+        ptr: HirOpId,
+        cid: ClassId,
+        inits: &[MemberInit],
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<(), String> {
+        let cls = &self.compiler.classes[cid.0 as usize];
+        let fields = cls.fields.clone();
+        let indices = cls.field_hir_indices.clone();
+        let sid = cls.struct_id;
+        let mut active = None;
+        if cls.is_union {
+            for (i, (name, ty, _)) in fields.iter().enumerate() {
+                let selected = inits.iter().any(|init| {
+                    let Some(n) = init.target.as_single_ident() else { return false };
+                    name == n || (name.is_empty() && matches!(ty.unqualified(), CxxType::Class(inner)
+                        if self.compiler.find_field_in_hierarchy(*inner, n).is_some()))
+                });
+                if selected && active.replace(i).is_some() {
+                    return Err("multiple initializers for anonymous union".into());
+                }
+            }
+            active = active.or_else(|| fields.iter().position(|(_, _, def)| def.is_some()));
+            if active.is_none() { return Ok(()); }
+        }
+        for (i, (name, ty, def)) in fields.iter().enumerate() {
+            if active.is_some_and(|idx| idx != i) { continue; }
+            let init = inits.iter().find(|mi| mi.target.as_single_ident() == Some(name.as_str()));
+            let init_scope = self.push_scope(Some(scope));
+            if let CxxType::Class(child) = *ty.unqualified() {
+                let lv = HirLValue::Field { base: ptr, struct_id: sid, field_idx: indices[i], is_arrow: true };
+                let addr = self.address_of_lvalue(&lv, self.compiler.classes[child.0 as usize].hir_ty);
+                if name.is_empty() {
+                    self.init_anonymous_members(addr, child, inits, init_scope, out)?;
+                } else if let Some(mi) = init {
+                    self.construct_class_at(addr, child, &mi.args, mi.is_brace, init_scope, out)?;
+                } else if let Some(e) = def {
+                    self.init_class_at(addr, child, e, init_scope, out)?;
+                } else {
+                    self.construct_class_at(addr, child, &[], false, init_scope, out)?;
+                }
+            } else {
+                let args = init.map(|mi| self.compiler.expand_call_args(&mi.args, &self.subst_env)).transpose()?;
+                let expr = args.as_ref().map(|a| CxxExpr::InitList(a.clone()));
+                self.init_aggregate_trailing_field(
+                    ptr, sid, indices[i], ty, expr.as_ref().or(def.as_ref()), false, init_scope, out,
+                )?;
+            }
+            self.emit_scope_exit_raii(init_scope, out);
         }
         Ok(())
     }
@@ -1280,6 +1320,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             hir_ret_ty,
             sret_sym: None,
             this_sym: None,
+            in_default_argument: false,
             body_root_scope: None,
             nrvo_candidate,
             nrvo_active: false,
@@ -1405,7 +1446,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if is_own_field {
                         return false;
                     }
-                    if mi.target.segments.last().map(|(s, _)| s.as_str()) == Some(base_name.as_str())
+                    if mi.target.as_single_ident() == Some(base_name.as_str())
                     {
                         return true;
                     }
@@ -1481,6 +1522,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         },
                         sub_hir,
                     );
+                    if fname.is_empty() {
+                        lowerer.init_anonymous_members(sub_addr, sub_cid, inits, init_scope, &mut prologue_stmts)?;
+                        lowerer.emit_scope_exit_raii(init_scope, &mut prologue_stmts);
+                        continue;
+                    }
                     match (mem_init, def_e) {
                         (None, Some(de)) => lowerer.init_class_at(
                             sub_addr,

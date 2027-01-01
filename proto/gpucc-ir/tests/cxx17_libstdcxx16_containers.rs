@@ -151,28 +151,49 @@ fn templates_and_inline_definitions_are_checked_on_use() {
     assert_eq!(std::mem::size_of::<gpucc_ir::mir::MirInst>(), 16);
 }
 
-/// Run with a GCC 16 toolchain on PATH to exercise the unmodified libstdc++
-/// headers. No hard-coded paths to Nix store objects or host sysroots.
-#[test]
-fn real_gcc16_headers_and_containers() {
-    use cxx_support::{
-        assert_same_run, gpucc_compile_with_headers, host_toolchain, link_and_run, reference_run,
-        scratch_dir, skip, system_include_dirs,
-    };
-    let name = "real_gcc16_headers_and_containers";
-    let Some(tc) = host_toolchain() else {
-        skip(name, "no native C++ compiler");
-        return;
-    };
-    if !system_include_dirs(tc, Std::Cxx17).iter().any(|p| {
+fn gcc16_available(dirs: &[std::path::PathBuf]) -> bool {
+    dirs.iter().any(|p| {
         p.join("vector").is_file()
             && p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.split('.').next() == Some("16"))
-    }) {
-        skip(name, "native compiler does not use GCC 16 libstdc++");
-        return;
+    })
+}
+
+fn compare_headers(
+    name: &str,
+    src: &str,
+    requirement: &str,
+    available: fn(&[std::path::PathBuf]) -> bool,
+) {
+    use cxx_support::{
+        arch_tag, assert_same_run, gpucc_compile_with_headers, link_and_run, live_toolchain,
+        reference_run, scratch_dir, skip, system_include_dirs,
+    };
+    for arch in BOTH_ARCHES {
+        let Some(tc) = live_toolchain(name, arch) else {
+            continue;
+        };
+        let tag = format!("{name}-{}", arch_tag(arch));
+        if !available(&system_include_dirs(tc, Std::Cxx17)) {
+            skip(&tag, requirement);
+            continue;
+        }
+        let obj = gpucc_compile_with_headers(&format!("{name}.cpp"), src, Std::Cxx17, tc);
+        let dir = scratch_dir(&tag);
+        let reference = reference_run(tc, Std::Cxx17, &dir, name, src);
+        let ours = link_and_run(tc, Std::Cxx17, &dir, name, &obj, &[]);
+        assert_same_run(&tag, &reference, &ours);
+        eprintln!("[LIVE] {tag}: {}", ours.stdout.trim_end());
+        std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+/// Run with a GCC 16 toolchain on PATH to exercise the unmodified libstdc++
+/// headers. No hard-coded paths to Nix store objects or host sysroots.
+#[test]
+fn real_gcc16_headers_and_containers() {
+    let name = "real_gcc16_headers_and_containers";
     let src = r#"
         #include <string>
         #include <iostream>
@@ -206,13 +227,12 @@ fn real_gcc16_headers_and_containers() {
             return 0;
         }
     "#;
-    let obj = gpucc_compile_with_headers("containers.cpp", src, Std::Cxx17, tc);
-    let dir = scratch_dir(name);
-    let reference = reference_run(tc, Std::Cxx17, &dir, name, src);
-    let ours = link_and_run(tc, Std::Cxx17, &dir, name, &obj, &[]);
-    assert_same_run(name, &reference, &ours);
-    eprintln!("[LIVE] {name}: {}", ours.stdout.trim_end());
-    std::fs::remove_dir_all(dir).unwrap();
+    compare_headers(
+        name,
+        src,
+        "compiler does not use GCC 16 libstdc++",
+        gcc16_available,
+    );
 }
 
 #[test]
@@ -268,5 +288,357 @@ fn declarations_guides_and_specialized_functions() {
         "explicit_specialization",
         src,
         Std::Cxx17,
+    );
+}
+
+#[test]
+fn anonymous_records_preserve_subobject_paths() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        struct U { int tag; union { unsigned a; unsigned long b; }; int end; };
+        struct S { int tag; struct { unsigned a; unsigned long b; }; int end; };
+        union PackedTogether { struct { int i; long j; }; double d; };
+        struct Outer {
+            int tag;
+            union { struct { int x; long y; }; double z; };
+            long sum() const { return x + y; }
+        };
+        struct Init {
+            int tag;
+            union { struct { int x; long y; }; long z; };
+            Init(int a) : tag(33), x(7), y(a) {}
+        };
+        struct Other { long n; };
+        struct Derived : Other, Outer { };
+        static_assert(sizeof(U) == 24 && alignof(U) == 8);
+        static_assert(__builtin_offsetof(U, a) == 8 && __builtin_offsetof(U, b) == 8);
+        static_assert(__builtin_offsetof(U, end) == 16);
+        static_assert(sizeof(S) == 32 && alignof(S) == 8);
+        static_assert(__builtin_offsetof(S, a) == 8 && __builtin_offsetof(S, b) == 16);
+        static_assert(__builtin_offsetof(S, end) == 24);
+        static_assert(sizeof(PackedTogether) == 16 && alignof(PackedTogether) == 8);
+        static_assert(__builtin_offsetof(PackedTogether, j) == 8);
+        static_assert(sizeof(Outer) == 24 && alignof(Outer) == 8);
+        static_assert(__builtin_offsetof(Outer, x) == 8 && __builtin_offsetof(Outer, y) == 16);
+        static_assert(__builtin_offsetof(Outer, z) == 8);
+        int main() {
+            U u{1, {27}, 4}; S s{2, {3, 44}, 5};
+            PackedTogether t; t.i = 12; t.j = 18;
+            Derived d; d.n = 97; d.tag = 8; d.x = 7;
+            Outer* p = &d; p->y = 123;
+            Init init(41);
+            printf("%d %d %ld\n", init.tag, init.x, init.y);
+            long Outer::*mp = &Outer::y;
+            printf("%u %d %u %lu %d %d %ld %ld %ld %d %ld\n", u.a, u.end, s.a, s.b,
+                   s.end, t.i, t.j, d.n, d.sum(), p->tag, p->*mp);
+            return 0;
+        }
+    "#;
+    differential("anonymous_records", "anonymous_records", src, Std::Cxx17);
+}
+
+#[test]
+fn secondary_base_adjustments_and_null_conversions() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        struct A { int a; };
+        struct B { long b; long twice() const { return b * 2; } };
+        struct Empty {};
+        struct D : A, Empty, B { long via_this() { return twice(); } };
+        B* implicit_cast(D* q) { return q; }
+        B* explicit_cast(D* q) { return static_cast<B*>(q); }
+        int is_null(B* p) { return p == nullptr; }
+        int calls;
+        D* once(D* q) { ++calls; return q; }
+        static_assert(sizeof(D) == 16 && alignof(D) == 8);
+        static_assert(__builtin_offsetof(D, b) == 8);
+        int main() {
+            D d{{55}, {}, {41}};
+            D* dp = &d; D* empty = nullptr;
+            B* bp = once(dp); B* bn = once(empty);
+            B& br = d;
+            printf("%d %d %d\n", static_cast<D*>(bp) == dp, static_cast<D*>(bn) == nullptr,
+                   (void*)reinterpret_cast<B*>(dp) == (void*)dp);
+            printf("%d %ld %ld %ld %ld %ld %d %d %d %d %d %d\n", d.a, d.twice(), d.via_this(),
+                   br.b, bp->b, (char*)explicit_cast(dp) - (char*)dp, bp == dp,
+                   is_null(empty), bn == nullptr, implicit_cast(empty) == nullptr,
+                   explicit_cast(empty) == nullptr, calls);
+            return 0;
+        }
+    "#;
+    differential("secondary_base", "secondary_base", src, Std::Cxx17);
+    let invalid = r#"
+        struct V { int x; };
+        template<class T> struct Via : virtual V { T y; };
+        extern template class Via<int>;
+        Via<int>* invalid(V* v) { return static_cast<Via<int>*>(v); }
+    "#;
+    for arch in BOTH_ARCHES {
+        let err =
+            compile_to_target(&[("downcast.cpp", invalid)], arch, &SequentialBackend).unwrap_err();
+        assert!(err.contains("virtual base"), "{err}");
+    }
+}
+
+#[test]
+fn default_temporary_lifetimes_and_prefix_lvalues() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        int made, destroyed, live, calls;
+        int seed = 7;
+        struct Guard {
+            int id;
+            Guard(int x) : id(x) { ++made; ++live; }
+            ~Guard() { ++destroyed; --live; }
+        };
+        const Guard* grab(const Guard& g = Guard(seed)) { return &g; }
+        int read(Guard g = Guard(seed));
+        int read(Guard g) { return g.id + live; }
+        int braced(const Guard& g = {seed}) { return g.id + live; }
+        struct It {
+            int n;
+            It& operator++() { ++n; return *this; }
+        };
+        It& next(It& it) { ++calls; return it; }
+        int main() {
+            int seed = 93;
+            int distinct = grab() != grab();
+            int v = read();
+            v += braced();
+            It it{2}; It& ref = ++next(it);
+            ++ref.n;
+            int a[] = {1, 2, 3}; int i = 0;
+            int& elem = ++a[i++];
+            elem = 12;
+            if (false && read()) return 1;
+            printf("%d %d %d %d %d %d %d %d %d %d %d\n", distinct, made, destroyed,
+                   live, v, seed, calls, it.n, i, a[0], a[1]);
+            return 0;
+        }
+    "#;
+    differential("default_lifetime", "default_lifetime", src, Std::Cxx17);
+}
+
+#[test]
+fn rejected_substitutions_do_not_emit_declarations() {
+    use gpucc_ir::cxx_frontend::lower_cxx_sources_to_hir;
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        template<class T> struct Probe {
+            struct Nested { int n; };
+            Nested value;
+            virtual ~Probe() { }
+        };
+        struct Item {
+            template<class T, class = typename Probe<T>::missing> Item(T);
+            Item(double) {}
+        };
+        static_assert(__is_constructible(Item, int));
+        template<class...> using void_t = void;
+        template<class T, class = void> struct Detect { static const int value = 8; };
+        template<class T> struct Detect<T, void_t<typename Probe<T>::missing>> {
+            static const int value = 2;
+        };
+        template<class T, class = typename Probe<T>::missing> int pick(T) { return 1; }
+        int pick(...) { return 9; }
+        template<class T> typename Probe<T>::missing ret(T) { return 3; }
+        int ret(...) { return 4; }
+        template<class T> int dual(T,T) { return 5; }
+        int dual(...) { return 6; }
+        int main() {
+            printf("%d %d %d %d %d %d %d\n", pick(1), pick(2), ret(2L), Detect<char>::value,
+                   dual(1,2), dual(1,2.5), dual<int>(1,2.5));
+            return 0;
+        }
+    "#;
+    let hir = lower_cxx_sources_to_hir(&[("discard.cpp", src)], &SequentialBackend).unwrap();
+    for def in &hir.types.structs {
+        assert!(
+            !def.name.contains("Probe") && !def.name.contains("Nested"),
+            "{}",
+            def.name
+        );
+    }
+    assert!(hir.globals.iter().all(|g| !g.name.contains("Probe")));
+    assert!(hir.funcs.iter().all(|f| !f.name.contains("Probe")));
+    assert!(hir.extern_funcs.iter().all(|f| !f.name.contains("Probe")));
+    differential(
+        "discarded_candidate",
+        "discarded_candidate",
+        src,
+        Std::Cxx17,
+    );
+
+    // A later real use of the same specialization must create a fresh and
+    // complete declaration, including its nested types and vtable.
+    let used = src.replace(
+        "return 0;",
+        "Probe<int> p; p.value.n = 7; printf(\"%d\\n\", p.value.n); return 0;",
+    );
+    differential("reused_candidate", "reused_candidate", &used, Std::Cxx17);
+}
+
+#[test]
+fn out_of_line_conversion_operator_template() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        template<typename T> struct Foo {
+            T n;
+            template<typename U> operator Foo<U>() const;
+            operator int() const;
+        };
+        template<typename T> template<typename V>
+        Foo<T>::operator Foo<V>() const { return Foo<V>{static_cast<V>(n + 5)}; }
+        template<typename T> Foo<T>::operator int() const { return n + 19; }
+        template<class T, int R, int C> struct Mat {
+            T data[R*C];
+            Mat(T v) { data[0] = v; }
+            template<class U> operator Mat<U,R,C>() const;
+        };
+        template<class T, int R, int C> template<class U>
+        Mat<T,R,C>::operator Mat<U,R,C>() const { return Mat<U,R,C>(data[0] + 2); }
+        long first(Mat<long,1,1> m) { return m.data[0]; }
+        int main() {
+            Foo<int> a{7}; Foo<long> b = a;
+            int k = a;
+            Mat<int,1,1> m(8); Mat<long,1,1> n = m;
+            printf("%ld %d %ld %ld\n", b.n, k, n.data[0], first(m));
+            return 0;
+        }
+    "#;
+    let hir =
+        gpucc_ir::cxx_frontend::lower_cxx_sources_to_hir(&[("conv.cpp", src)], &SequentialBackend)
+            .unwrap();
+    assert!(
+        hir.funcs
+            .iter()
+            .any(|f| f.name == "_ZNK3FooIiEcvS_IT_EIlEEv")
+    );
+    assert!(
+        hir.funcs
+            .iter()
+            .any(|f| f.name == "_ZNK3MatIiLi1ELi1EEcvS_IT_Li1ELi1EEIlEEv")
+    );
+    differential("conversion_op", "conversion_op", src, Std::Cxx17);
+}
+
+#[test]
+fn empty_base_conflicts_and_secondary_rtti() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        struct E {};
+        struct L : E {};
+        struct R : E {};
+        struct Two : L, R { char n; };
+        struct Own : E { E member; int n; };
+        struct alignas(16) Tag {};
+        struct Aligned : Tag { int n; };
+        struct First { int a; };
+        struct Mid {
+            int i; long j;
+            Mid(int x) : i(x), j(2*x) {}
+            int read() const { return i; }
+        };
+        struct Both : First, Mid { Both() : Mid(13), First{9} {} };
+        struct Hidden : First, private Mid { Hidden() : Mid(14), First{8} {} };
+        static_assert(sizeof(Two) == 2 && __builtin_offsetof(Two, n) == 0);
+        static_assert(__builtin_offsetof(Own, member) == 1);
+        static_assert(sizeof(Aligned) == 16 && alignof(Aligned) == 16);
+        static_assert(sizeof(Both) == 24 && __builtin_offsetof(Both, i) == 8);
+        static_assert(!__is_standard_layout(Both) && !__is_standard_layout(Two));
+        struct Raised { char c; alignas(16) int y; Raised() : c(1), y(2) {} };
+        struct __attribute__((packed)) Packed : First, Raised { int t; };
+        static_assert(sizeof(Packed) == 48 && __builtin_offsetof(Packed, t) == 36);
+        int main() {
+            Two t; L* l = &t; R* r = &t; Both b;
+            int (Both::*pm)() const = &Both::read;
+            printf("%d %d %d %ld\n", (E*)l == (E*)r, b.a, (b.*pm)(), b.j);
+            try { throw b; } catch (const Mid& m) { printf("%d\n", m.read()); }
+            catch (...) { printf("oops\n"); }
+            try { throw Hidden(); } catch (const Mid&) { printf("private\n"); }
+            catch (...) { printf("hidden\n"); }
+            return 0;
+        }
+    "#;
+    differential("empty_base_rtti", "empty_base_rtti", src, Std::Cxx17);
+}
+
+/// Supply the CUDA 13.5 cudart and crt include directories on CPLUS_INCLUDE_PATH.
+/// This uses only the host ABI, not the CUDA driver, device or runtime library.
+#[test]
+fn real_cuda_13_5_anonymous_unions() {
+    let name = "cuda_13_5_anonymous_unions";
+    let src = r#"
+        #include <cuda_runtime_api.h>
+        #include <cuda.h>
+        extern "C" int printf(const char*, ...);
+        static_assert(sizeof(cudaPointerAttributes) == 88 && alignof(cudaPointerAttributes) == 8);
+        static_assert(__builtin_offsetof(cudaPointerAttributes, localityDomainOrdinal) == 24);
+        static_assert(__builtin_offsetof(cudaPointerAttributes, unused) == 24);
+        static_assert(__builtin_offsetof(cudaPointerAttributes, reserved) == 32);
+        using Wait = CUstreamBatchMemOpParams::CUstreamMemOpWaitValueParams_st;
+        static_assert(sizeof(Wait) == 40 && alignof(Wait) == 8);
+        static_assert(__builtin_offsetof(Wait, value64) == __builtin_offsetof(Wait, value));
+        static_assert(sizeof(CUstreamBatchMemOpParams) == 48);
+        static_assert(__builtin_offsetof(CUstreamBatchMemOpParams, waitValue.value) == 16);
+        static_assert(__builtin_offsetof(CUstreamBatchMemOpParams, waitValue.value64) == 16);
+        static_assert(__builtin_offsetof(CUstreamBatchMemOpParams, waitValue.flags) == 24);
+        int main() {
+            cudaPointerAttributes a; a.localityDomainOrdinal = 27; a.reserved[0] = 71;
+            CUstreamBatchMemOpParams op; op.waitValue.flags = 8; op.waitValue.value64 = 12345678901ULL;
+            printf("%d %ld %u %llu\n", a.localityDomainOrdinal, a.reserved[0], op.waitValue.flags,
+                   (unsigned long long)op.waitValue.value64);
+            return 0;
+        }
+    "#;
+    compare_headers(
+        name,
+        src,
+        "CUDA 13.5 headers not on the compiler's search path",
+        |dirs| {
+            dirs.iter().any(|dir| {
+                std::fs::read_to_string(dir.join("cuda_runtime_api.h")).is_ok_and(|text| {
+                    text.lines().any(|line| {
+                        line.split_whitespace()
+                            .eq(["#define", "CUDART_VERSION", "13050"])
+                    })
+                })
+            })
+        },
+    );
+}
+
+#[test]
+fn real_gcc16_stream_virtual_bases() {
+    let name = "stream_virtual_bases";
+    let src = r#"
+        #include <iostream>
+        #include <fstream>
+        #include <sstream>
+        #include <cstdio>
+        std::ios* out_base(std::ostream* p) { return p; }
+        std::ios* in_base(std::istream* p) { return p; }
+        std::ios_base* parent(std::ostream* p) { return p; }
+        int main() {
+            std::stringstream ss;
+            std::iostream& both = ss;
+            std::ostringstream out;
+            std::ifstream in;
+            both << 37;
+            out << 12;
+            std::printf("%lu %lu %lu %ld %ld %ld %d %d %d %d %d %d\n",
+                sizeof(std::iostream), sizeof(out), sizeof(in),
+                (char*)out_base(&both) - (char*)&both, (char*)out_base(&out) - (char*)&out,
+                (char*)in_base(&in) - (char*)&in, out_base(&both) == in_base(&both),
+                out_base(nullptr) == nullptr, in_base(nullptr) == nullptr,
+                (void*)parent(&both) == (void*)out_base(&both), out.good(), in.good());
+            return 0;
+        }
+    "#;
+    compare_headers(
+        name,
+        src,
+        "compiler does not use GCC 16 libstdc++",
+        gcc16_available,
     );
 }

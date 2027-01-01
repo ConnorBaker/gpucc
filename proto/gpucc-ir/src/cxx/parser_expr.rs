@@ -1590,6 +1590,7 @@ impl CxxParser {
                     let operand =
                         self.parse_prefix_expr(cur, known_tps, stop_at_template_gt)?;
                     return Ok(CxxExpr::Cast {
+                        kind: CastKind::Static,
                         ty,
                         expr: Box::new(operand),
                     });
@@ -1900,12 +1901,18 @@ impl CxxParser {
             || cur.is_word("const_cast")
             || cur.is_word("dynamic_cast")
         {
+            let kind = match cur.peek_text() {
+                "static_cast" => CastKind::Static,
+                "reinterpret_cast" => CastKind::Reinterpret,
+                _ => CastKind::Other,
+            };
             cur.advance();
             cur.expect_kind(TokKind::Lt)?;
             let ty = self.parse_type_expr(cur, known_tps)?;
             cur.consume_template_gt()?;
             let inner = self.parse_paren_cond(cur, known_tps)?;
             return Ok(CxxExpr::Cast {
+                kind,
                 ty,
                 expr: Box::new(inner),
             });
@@ -1920,6 +1927,7 @@ impl CxxParser {
                 if lp + 1 == rp {
                     cur.pos = rp + 1;
                     return Ok(CxxExpr::Cast {
+                        kind: CastKind::Static,
                         ty: CxxTypeExpr::Builtin(bty),
                         expr: Box::new(CxxExpr::IntLit {
                             val: 0,
@@ -1929,6 +1937,7 @@ impl CxxParser {
                 }
                 let e = self.parse_paren_cond(cur, known_tps)?;
                 return Ok(CxxExpr::Cast {
+                    kind: CastKind::Static,
                     ty: CxxTypeExpr::Builtin(bty),
                     expr: Box::new(e),
                 });
@@ -1943,6 +1952,7 @@ impl CxxParser {
                     },
                 };
                 return Ok(CxxExpr::Cast {
+                    kind: CastKind::Static,
                     ty: CxxTypeExpr::Builtin(bty),
                     expr: Box::new(e),
                 });

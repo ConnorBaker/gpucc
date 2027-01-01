@@ -2,15 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::{ConstIntKind, ConstVal};
 use crate::hir::{
-    DataReloc, GlobalSectionKind, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable,
+    DataReloc, GlobalSectionKind, HirAggLayoutAttr, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable,
     SymLinkage,
 };
 use crate::itanium_mangle::{mangle_type_str, AbiLinkage, BuiltinType};
+use crate::layout_euler::align_up;
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -158,6 +159,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         };
         let explicit_ck = explicit_uty.and_then(|b| CxxType::Builtin(b).const_int_kind());
 
+        self.before_declaration();
         let eid = EnumId(self.enums.len() as u32);
         self.enums.push(ConcreteEnum {
             ns_path: enum_ast.ns_path.clone(),
@@ -307,6 +309,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         cls.direct_bases().any(|bc| self.class_has_nonempty_storage(bc))
     }
 
+    /// Empty subobjects that would conflict with an empty base at the same
+    /// address (Itanium §2.4). Include indirect bases, not just direct tags.
+    fn empty_subobjects(&self, cid: ClassId, start: u32, out: &mut Vec<(ClassId, u32)>) {
+        let cls = &self.classes[cid.0 as usize];
+        if !self.class_has_nonempty_storage(cid) {
+            out.push((cid, start));
+        }
+        for (base, offset) in cls.direct_base_offsets() {
+            self.empty_subobjects(base, start + offset, out);
+        }
+        for ((_, ty, _), &idx) in cls.fields.iter().zip(&cls.field_hir_indices) {
+            if let CxxType::Class(member) = *ty.unqualified() && member != cid {
+                let off = self.types.structs[cls.struct_id.0 as usize].layout.field_offsets[idx as usize];
+                self.empty_subobjects(member, start + off, out);
+            }
+        }
+    }
+
     /// Itanium C++ ABI §2.2 / §2.4 "POD for the purpose of layout":
     /// Only C++98 POD base classes keep `nvsize == sizeof` (protecting tail padding);
     /// non-POD base classes (e.g. polymorphic classes, classes with base classes, user ctors/dtors,
@@ -349,39 +369,35 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         true
     }
 
+    pub(super) fn field_byte_offset(&self, field: FieldLocation) -> u32 {
+        let sid = self.classes[field.record.0 as usize].struct_id;
+        field.record_offset + self.types.structs[sid.0 as usize].layout.field_offsets[field.index as usize]
+    }
+
     pub(super) fn find_field_in_hierarchy(
         &self,
         cid: ClassId,
         field_name: &str,
-    ) -> Option<(ClassId, u16, CxxType)> {
-        let mut cur = Some(cid);
-        while let Some(c) = cur {
-            let cls = &self.classes[c.0 as usize];
-            if let Some((fidx, (_, fty, _))) = cls
-                .fields
-                .iter()
-                .enumerate()
-                .find(|(_, (fnm, _, _))| !fnm.is_empty() && fnm == field_name)
+    ) -> Option<(ClassId, FieldLocation, CxxType)> {
+        let cls = &self.classes[cid.0 as usize];
+        for ((name, ty, _), &index) in cls.fields.iter().zip(&cls.field_hir_indices) {
+            let field = FieldLocation { record: cid, record_offset: 0, index };
+            if !name.is_empty() && name == field_name {
+                return Some((cid, field, ty.clone()));
+            }
+            // Anonymous records are single subobjects. Inject only their names;
+            // retain the whole path to the leaf (union offsets may be zero).
+            if name.is_empty()
+                && let CxxType::Class(inner) = *ty.unqualified()
+                && let Some((_, mut leaf, member_ty)) = self.find_field_in_hierarchy(inner, field_name)
             {
-                return Some((c, cls.field_hir_indices[fidx], fty.clone()));
+                leaf.record_offset += self.field_byte_offset(field);
+                return Some((cid, leaf, member_ty));
             }
-            for (i, (name, ty, _)) in cls.fields.iter().enumerate() {
-                if name.is_empty()
-                    && let CxxType::Class(inner) = *ty.unqualified()
-                    && self.classes[inner.0 as usize].is_union
-                    && let Some((_, _, member_ty)) = self.find_field_in_hierarchy(inner, field_name)
-                {
-                    return Some((c, cls.field_hir_indices[i], member_ty));
-                }
-            }
-            for &(base, _) in cls.secondary_bases.iter().chain(&cls.virtual_bases) {
-                if let Some(value) = self.find_field_in_hierarchy(base, field_name) {
-                    return Some(value);
-                }
-            }
-            cur = cls.base_class;
         }
-        None
+        cls.direct_bases()
+            .chain(cls.virtual_bases.iter().map(|b| b.0))
+            .find_map(|base| self.find_field_in_hierarchy(base, field_name))
     }
 
     pub(super) fn find_static_const_in_hierarchy(
@@ -612,25 +628,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         &cand_ast.tparams,
                         pat,
                         c_args,
+                        cand_ast.requires_clause.as_ref(),
                     ) {
-                        if !self.check_type_param_constraints(
-                            &cand_ast.tparams,
-                            &cand_ast.ns_path,
-                            None,
-                            &unified_env,
-                        ) {
-                            continue;
-                        }
-                        if let Some(ref req_e) = cand_ast.requires_clause
-                            && !self.eval_constraint_satisfied(
-                                req_e,
-                                &cand_ast.ns_path,
-                                None,
-                                &unified_env,
-                            )
-                        {
-                            continue;
-                        }
                         partial_matches.push((g_idx, unified_env));
                     }
                 }
@@ -718,6 +717,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         subst_env: TemplateSubstEnv,
         enclosing_class: Option<ClassId>,
     ) -> Result<ClassId, String> {
+        self.before_declaration();
         let mut imported = false;
         if concrete_targs.is_some() {
             let declarations: Vec<_> = self.extern_classes.iter().filter(|(ns, q)| {
@@ -752,10 +752,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             is_union: cls_ast.is_union,
             is_final: cls_ast.is_final,
             secondary_bases: Vec::new(),
+            nonpublic_bases: Vec::new(),
             virtual_bases: Vec::new(),
             base_class: None,
             base_byte_offset: 0,
-            base_hir_field_idx: None,
             first_own_hir_field_idx: 0,
             is_polymorphic: false,
             has_virtual_dtor: false,
@@ -790,7 +790,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         let mut bases = Vec::with_capacity(cls_ast.bases.len());
         let mut virtual_bases = Vec::new();
-        for (index, base_te) in cls_ast.bases.iter().enumerate() {
+        for (index, (base_te, public)) in cls_ast.bases.iter().enumerate() {
             let bty =
                 self.resolve_type_expr(base_te, &cls_ast.ns_path, enclosing_class, &subst_env)?;
             let CxxType::Class(bcid) = *bty.unqualified() else {
@@ -814,6 +814,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             if bases.contains(&bcid) {
                 return Err(format!("duplicate base class in `{canonical_key}`"));
+            }
+            if !public {
+                self.classes[cid.0 as usize].nonpublic_bases.push(bcid);
             }
             if cls_ast.virtual_bases.contains(&index) {
                 virtual_bases.push(bcid);
@@ -1020,40 +1023,79 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if has_own_vptr_field {
             let void_ptr = self.types.intern_ptr(HirTypeTable::I8);
             let vptr_ty = self.types.intern_ptr(void_ptr);
+            if cls_ast.is_packed {
+                member_specs.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldAlign(8)));
+            }
             member_specs.push(HirAggMemberSpec::Regular("__vptr".to_string(), vptr_ty));
             reg_field_counter += 1;
             has_nonzero_storage_member = true;
         }
 
-        // Base subobjects precede data members in declaration order. As
-        // for the primary base, omit empty bases (EBO) and reuse non-POD
-        // tail padding. The first field's *actual* offset is recorded below.
-        let mut base_indices = Vec::with_capacity(bases.len());
+        // Itanium §2.4: empty bases try offset zero first, and contribute to
+        // alignment and sizeof, but not dsize. Two subobjects of the same
+        // type must have distinct addresses, even through different bases.
+        let mut empty = FxHashSet::default();
+        let mut empty_extent = 0;
+        let mut cursor = if has_own_vptr_field { 8 } else { 0 };
+        let mut base_offsets = Vec::with_capacity(bases.len());
         for (idx, &bcid) in bases.iter().enumerate() {
-            if !self.class_has_nonempty_storage(bcid) {
-                base_indices.push(None);
+            let base = &self.classes[bcid.0 as usize];
+            let layout = &self.types.structs[base.struct_id.0 as usize].layout;
+            let align = layout.align;
+            let is_empty = !self.class_has_nonempty_storage(bcid);
+            let mut nested = Vec::new();
+            self.empty_subobjects(bcid, 0, &mut nested);
+            let mut offset = if is_empty { 0 } else { align_up(cursor, align) };
+            while nested.iter().any(|&(ty, sub)| empty.contains(&(ty, offset + sub))) {
+                offset = (offset + align).max(align_up(cursor, align));
+            }
+            empty.extend(nested.into_iter().map(|(ty, sub)| (ty, offset + sub)));
+            base_offsets.push(offset);
+            if is_empty {
+                if align > 1 {
+                    member_specs.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructAlign(align)));
+                }
+                empty_extent = empty_extent.max(offset + layout.total_size);
                 continue;
             }
-            base_indices.push(Some(reg_field_counter));
-            if self.class_is_pod_for_itanium_layout(bcid) {
-                member_specs.push(HirAggMemberSpec::Regular(
-                    format!("__base_{idx}"),
-                    self.classes[bcid.0 as usize].hir_ty,
-                ));
+            if offset > align_up(cursor, align) {
+                let padding = self.types.intern_array(HirTypeTable::I8, offset - cursor);
+                member_specs.push(HirAggMemberSpec::Regular("__base_pad".into(), padding));
                 reg_field_counter += 1;
+            }
+            // Packing a derived record never lowers its base alignments.
+            let pod = self.class_is_pod_for_itanium_layout(bcid);
+            if cls_ast.is_packed || !pod {
+                member_specs.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldAlign(align)));
+            }
+            if pod {
+                member_specs.push(HirAggMemberSpec::Regular(format!("__base_{idx}"), base.hir_ty));
+                reg_field_counter += 1;
+                cursor = offset + self.types.size_of(base.hir_ty);
             } else {
-                let base_sid = self.classes[bcid.0 as usize].struct_id;
-                let base = &self.classes[bcid.0 as usize];
-                let mut base_subfields = self.types.structs[base_sid.0 as usize].fields.clone();
-                // Do not copy the complete base's virtual subobjects. The
-                // most-derived object will add a single shared instance.
-                base_subfields.truncate(base_subfields.len() - base.virtual_bases.len());
-                for (i, (bf_name, bf_ty)) in base_subfields.into_iter().enumerate() {
-                    member_specs.push(HirAggMemberSpec::Regular(
-                        format!("__base_{idx}_{i}_{bf_name}"),
-                        bf_ty,
-                    ));
+                // Reuse non-POD tail padding, but align the *whole* base, not
+                // merely its first field. The complete object's virtual bases
+                // are appended separately, once per most-derived class.
+                let def = &self.types.structs[base.struct_id.0 as usize];
+                let count = def.fields.len() - base.virtual_bases.len();
+                for (i, (name, ty)) in def.fields[..count].iter().enumerate() {
+                    // Preserve alignment attributes on fields of the base too.
+                    // These aren't encoded in the field's TypeId, only in the
+                    // already computed offsets of the nonvirtual subobject.
+                    if i != 0 {
+                        let expected = offset + def.layout.field_offsets[i];
+                        let natural = align_up(cursor, self.types.align_of(*ty).max(1));
+                        if expected < natural {
+                            member_specs.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
+                        }
+                        if expected != natural || cls_ast.is_packed {
+                            let required = 1 << expected.trailing_zeros().min(align.trailing_zeros());
+                            member_specs.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldAlign(required)));
+                        }
+                    }
+                    member_specs.push(HirAggMemberSpec::Regular(format!("__base_{idx}_{i}_{name}"), *ty));
                     reg_field_counter += 1;
+                    cursor = offset + def.layout.field_offsets[i] + self.types.size_of(*ty);
                 }
             }
             has_nonzero_storage_member = true;
@@ -1171,6 +1213,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     && !f.is_packed
                     && f_exp_align.is_none()
                     && f_alias_align < nat_f_align;
+                if !empty.is_empty() && !class_has_bitfields {
+                    let mut align = if f.is_packed || cls_ast.is_packed { 1 } else { f_alias_align };
+                    align = align.max(f_exp_align.unwrap_or(1));
+                    let mut offset = align_up(cursor, align);
+                    if let CxxType::Class(member) = *fty.unqualified() {
+                        let mut nested = Vec::new();
+                        self.empty_subobjects(member, 0, &mut nested);
+                        while nested.iter().any(|&(ty, sub)| empty.contains(&(ty, offset + sub))) {
+                            offset += align;
+                        }
+                        if offset > align_up(cursor, align) {
+                            let padding = self.types.intern_array(HirTypeTable::I8, offset - cursor);
+                            member_specs.push(HirAggMemberSpec::Regular("__member_pad".into(), padding));
+                            reg_field_counter += 1;
+                        }
+                    }
+                    cursor = offset + self.types.size_of(hir_fty);
+                }
                 if f.is_packed || underaligned_alias {
                     member_specs.push(HirAggMemberSpec::LayoutAttr(
                         crate::hir::HirAggLayoutAttr::FieldPacked,
@@ -1225,27 +1285,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         };
         self.types.abi_irregular_structs.remove(&sid);
 
-        for ((_, offset), &idx) in self.classes[cid.0 as usize].secondary_bases.iter_mut()
-            .zip(base_indices.iter().skip(1))
+        let layout = &mut self.types.structs[sid.0 as usize].layout;
+        layout.total_size = layout.total_size.max(align_up(empty_extent, layout.align));
+        for ((_, offset), &pos) in self.classes[cid.0 as usize].secondary_bases.iter_mut()
+            .zip(base_offsets.iter().skip(1))
         {
-            if let Some(idx) = idx {
-                *offset = self.types.structs[sid.0 as usize].layout.field_offsets[idx as usize];
-            }
+            *offset = pos;
         }
-        let base_hir_field_idx = base_indices.first().copied().flatten();
-        let base_byte_offset = if let Some(bfi) = base_hir_field_idx {
-            self.types.structs[sid.0 as usize].layout.field_offsets[bfi as usize]
-        } else {
-            0
-        };
         for (i, &id) in virtual_bases.iter().enumerate() {
             let off = self.types.structs[sid.0 as usize].layout.field_offsets[first_virtual + i];
             self.classes[cid.0 as usize].virtual_bases.push((id, off));
         }
         self.classes[cid.0 as usize].hir_ty = hir_ty;
         self.classes[cid.0 as usize].struct_id = sid;
-        self.classes[cid.0 as usize].base_hir_field_idx = base_hir_field_idx;
-        self.classes[cid.0 as usize].base_byte_offset = base_byte_offset;
+        self.classes[cid.0 as usize].base_byte_offset = base_offsets.first().copied().unwrap_or(0);
         self.classes[cid.0 as usize].first_own_hir_field_idx = first_own_hir_field_idx;
         self.classes[cid.0 as usize].fields = resolved_fields;
         self.classes[cid.0 as usize].field_hir_indices = field_hir_indices;
@@ -1823,7 +1876,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             },
                         ],
                     ),
-                    Some(bcid) if base_off == 0 => {
+                    Some(bcid) if base_off == 0
+                        && self.classes[cid.0 as usize].secondary_bases.is_empty()
+                        && self.classes[cid.0 as usize].nonpublic_bases.is_empty() => {
                         let base_zti = self.ensure_rtti_for_unqualified(&CxxType::Class(bcid));
                         (
                             24,
@@ -1847,36 +1902,38 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             ],
                         )
                     }
-                    Some(bcid) => {
-                        // Single public non-virtual base at non-zero offset (e.g. polymorphic
-                        // `Derived` introducing a `vptr` at offset 0 above non-polymorphic `Base`):
-                        // `__vmi_class_type_info` with 1 base entry and `(offset << 8) | __public_mask`.
-                        let base_zti = self.ensure_rtti_for_unqualified(&CxxType::Class(bcid));
-                        let mut bytes = vec![0u8; 40];
-                        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
-                        let offset_flags: i64 = (i64::from(base_off) << 8) | 0x2;
-                        bytes[32..40].copy_from_slice(&offset_flags.to_le_bytes());
-                        (
-                            40,
-                            bytes,
-                            vec![
-                                DataReloc {
-                                    offset: 0,
-                                    symbol: "_ZTVN10__cxxabiv121__vmi_class_type_infoE".to_string(),
-                                    addend: 16,
-                                },
-                                DataReloc {
-                                    offset: 8,
-                                    symbol: zts_sym,
-                                    addend: 0,
-                                },
-                                DataReloc {
-                                    offset: 24,
-                                    symbol: base_zti,
-                                    addend: 0,
-                                },
-                            ],
-                        )
+                    Some(_) => {
+                        // Itanium §2.9.5: all direct bases, in declaration order.
+                        // __si_class_type_info cannot describe multiple bases,
+                        // non-public inheritance or a non-zero base offset.
+                        let cls = &self.classes[cid.0 as usize];
+                        let bases: Vec<_> = cls.direct_base_offsets().collect();
+                        let mut bytes = vec![0u8; 24 + 16 * bases.len()];
+                        bytes[20..24].copy_from_slice(&(bases.len() as u32).to_le_bytes());
+                        let mut relocs = vec![
+                            DataReloc {
+                                offset: 0,
+                                symbol: "_ZTVN10__cxxabiv121__vmi_class_type_infoE".into(),
+                                addend: 16,
+                            },
+                            DataReloc { offset: 8, symbol: zts_sym, addend: 0 },
+                        ];
+                        let mut seen = FxHashSet::default();
+                        for (i, (base, offset)) in bases.into_iter().enumerate() {
+                            if self.class_lookup_order(base).iter().any(|&id| !seen.insert(id)) {
+                                bytes[16] = 1; // __non_diamond_repeat_mask
+                            }
+                            let public = !self.classes[cid.0 as usize].nonpublic_bases.contains(&base);
+                            let flags = (i64::from(offset) << 8) | if public { 2 } else { 0 };
+                            let pos = 24 + i * 16;
+                            bytes[pos + 8..pos + 16].copy_from_slice(&flags.to_le_bytes());
+                            relocs.push(DataReloc {
+                                offset: pos as u64,
+                                symbol: self.ensure_rtti_for_unqualified(&CxxType::Class(base)),
+                                addend: 0,
+                            });
+                        }
+                        (bytes.len() as u32, bytes, relocs)
                     }
                 }
             }
@@ -2539,6 +2596,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 CxxTypeExpr::Named(CxxQualName::simple(to.name())),
             )))
             .collect();
+        // The conversion-type-id, unlike an ordinary function's return type,
+        // distinguishes overloads even though they all have zero parameters.
+        if let (FuncSpecialKind::ConversionOp(a), FuncSpecialKind::ConversionOp(b)) =
+            (&f.special, &decl.special)
+        {
+            return a == b || subst_alias_pattern_type(a, &rename) == *b;
+        }
         f.params.iter().zip(&decl.params).all(|(a, b)| a.is_pack == b.is_pack
             && (a.ty == b.ty || subst_alias_pattern_type(&a.ty, &rename) == b.ty))
     }
@@ -2574,6 +2638,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 (FuncSpecialKind::Destructor, FuncSpecialKind::Destructor) => true,
                 (FuncSpecialKind::Constructor { .. }, FuncSpecialKind::Constructor { .. }) => {
                     f.params.len() == decl.params.len()
+                }
+                (FuncSpecialKind::ConversionOp(_), FuncSpecialKind::ConversionOp(_)) => {
+                    f.is_const_method == decl.is_const_method
                 }
                 (FuncSpecialKind::Operator(a), FuncSpecialKind::Operator(b)) => {
                     a == b
@@ -2688,6 +2755,25 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         tparams: &[CxxTemplateParam],
         patterns: &[CxxTemplateArgExpr],
         actuals: &[ConcreteTemplateArg],
+        requires: Option<&CxxExpr>,
+    ) -> Option<TemplateSubstEnv> {
+        self.try_substitution(|this| {
+            let env = this.unify_partial_specialization_inner(spec_ns, tparams, patterns, actuals)?;
+            if !this.check_type_param_constraints(tparams, spec_ns, None, &env)
+                || requires.is_some_and(|e| !this.eval_constraint_satisfied(e, spec_ns, None, &env))
+            {
+                return None;
+            }
+            Some(env)
+        })
+    }
+
+    fn unify_partial_specialization_inner(
+        &mut self,
+        spec_ns: &[String],
+        tparams: &[CxxTemplateParam],
+        patterns: &[CxxTemplateArgExpr],
+        actuals: &[ConcreteTemplateArg],
     ) -> Option<TemplateSubstEnv> {
         let mut env = TemplateSubstEnv::default();
         let mut had_deferred = false;
@@ -2782,7 +2868,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         Some(env)
     }
 
-    fn is_nondeduced_type_pattern(&self, spec_ns: &[String], pat: &CxxTypeExpr) -> bool {
+    pub(super) fn is_nondeduced_type_pattern(&self, spec_ns: &[String], pat: &CxxTypeExpr) -> bool {
         match pat {
             CxxTypeExpr::Decltype { .. }
             | CxxTypeExpr::TypeTransform { .. }
@@ -3005,12 +3091,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 } => {
                     if let CxxTypeExpr::Named(qn) = texpr
                         && let Some(name) = qn.as_single_ident()
+                        && let Some(&(_, bound)) = env.nttps.get(name)
+                    {
+                        return bound == *act_val;
+                    }
+                    if let CxxTypeExpr::Named(qn) = texpr
+                        && let Some(name) = qn.as_single_ident()
                         && let Some(CxxTemplateParam::NonType { is_pack: false, .. }) =
                             tparams.iter().find(|p| p.name() == name)
                     {
-                        if let Some(&(_, prev_v)) = env.nttps.get(name) {
-                            return prev_v == *act_val;
-                        }
                         env.nttps.insert(name.to_string(), (*act_bty, *act_val));
                         return true;
                     }
@@ -3028,12 +3117,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 match e {
                     CxxExpr::Name(qn) if qn.as_single_ident().is_some() => {
                         let name = qn.as_single_ident().unwrap();
+                        if let Some(&(_, bound)) = env.nttps.get(name) {
+                            return bound == *act_val;
+                        }
                         if let Some(CxxTemplateParam::NonType { is_pack: false, .. }) =
                             tparams.iter().find(|p| p.name() == name)
                         {
-                            if let Some(&(_, prev_v)) = env.nttps.get(name) {
-                                return prev_v == *act_val;
-                            }
                             env.nttps.insert(name.to_string(), (*act_bty, *act_val));
                             return true;
                         }
@@ -4474,20 +4563,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         &cand.tparams,
                         pat,
                         &c_args,
+                        cand.requires_clause.as_ref(),
                     ) {
-                        if !self.check_type_param_constraints(
-                            &cand.tparams,
-                            &cand.ns_path,
-                            None,
-                            &u_env,
-                        ) {
-                            continue;
-                        }
-                        if let Some(ref req_e) = cand.requires_clause
-                            && !self.eval_constraint_satisfied(req_e, &cand.ns_path, None, &u_env)
-                        {
-                            continue;
-                        }
                         partial_matches.push((v_idx, u_env));
                     }
                 }

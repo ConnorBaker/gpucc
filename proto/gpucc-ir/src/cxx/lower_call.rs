@@ -478,7 +478,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 && let CxxType::Class(callable) = ty.decay()
             {
                 let obj = self.base_subobject_ptr(base_ptr, cid, owner);
-                let member = self.access_struct_field_by_hir_idx(owner, obj, index, ty, true)?;
+                let member = self.access_struct_field(obj, index, ty, true)?;
                 let fid = self.compiler.resolve_method_call_with_lvals(
                     callable, "operator()", None, &arg_tys, &arg_lvals,
                     allows_nc && !member.cxx_ty.non_ref().is_const_qualified(),
@@ -1661,12 +1661,26 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let saved_env = std::mem::replace(&mut self.subst_env, fi.subst_env.clone());
             let saved_class = std::mem::replace(&mut self.enclosing_class, fi.enclosing_class);
             let saved_this = self.this_sym.take();
+            let saved_default = std::mem::replace(&mut self.in_default_argument, true);
             let result = defaults.iter().try_for_each(|arg| {
                 let expr = arg.as_ref().ok_or_else(|| format!("missing argument to `{}`", fi.mangled_name))?;
+                let init;
+                let expr = if let CxxExpr::InitList(items) = expr {
+                    let target = fi.param_cxx_tys[completed.len()].decay();
+                    init = CxxExpr::Construct {
+                        ty: self.compiler.cxx_type_to_expr(&target),
+                        args: items.iter().cloned().map(CxxCallArg::Single).collect(),
+                        is_brace: true,
+                    };
+                    &init
+                } else {
+                    expr
+                };
                 let value = self.lower_expr(expr, scope, out)?;
                 completed.push(value);
                 Ok::<_, String>(())
             });
+            self.in_default_argument = saved_default;
             self.this_sym = saved_this;
             self.enclosing_class = saved_class;
             self.subst_env = saved_env;
@@ -2165,10 +2179,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             is_union: false,
             is_final: true,
             secondary_bases: Vec::new(),
+            nonpublic_bases: Vec::new(),
             virtual_bases: Vec::new(),
             base_class: None,
             base_byte_offset: 0,
-            base_hir_field_idx: None,
             first_own_hir_field_idx: 0,
             is_polymorphic: false,
             has_virtual_dtor: false,

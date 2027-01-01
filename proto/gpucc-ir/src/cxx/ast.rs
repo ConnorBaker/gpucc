@@ -525,6 +525,13 @@ pub(super) enum CxxOffsetofStep {
     Index(Box<CxxExpr>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CastKind {
+    Static,
+    Reinterpret,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxExpr {
     IntLit {
@@ -571,6 +578,7 @@ pub(super) enum CxxExpr {
         else_e: Box<CxxExpr>,
     },
     Cast {
+        kind: CastKind,
         ty: CxxTypeExpr,
         expr: Box<CxxExpr>,
     },
@@ -902,7 +910,7 @@ pub(super) struct CxxClassAst {
     pub(super) is_final: bool,
     pub(super) is_packed: bool,
     pub(super) align_specs: Vec<CxxAlignSpec>,
-    pub(super) bases: Vec<CxxTypeExpr>,
+    pub(super) bases: Vec<(CxxTypeExpr, bool)>, // type and public accessibility
     pub(super) virtual_bases: Vec<usize>,
     pub(super) tparams: Vec<CxxTemplateParam>,
     pub(super) requires_clause: Option<CxxExpr>,

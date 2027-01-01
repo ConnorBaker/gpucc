@@ -241,9 +241,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let pty = self.symbols[tsym.0 as usize].ty;
                 let op = self.push_op(HirOpKind::Var(tsym), pty);
                 if self.compiler.tu_local_classes.contains(&cid)
-                    && let Some((owner, idx, ty)) = self.compiler.find_field_in_hierarchy(cid, "this")
+                    && let Some((_, idx, ty)) = self.compiler.find_field_in_hierarchy(cid, "this")
                 {
-                    return self.access_struct_field_by_hir_idx(owner, op, idx, ty, false);
+                    return self.access_struct_field(op, idx, ty, false);
                 }
                 let inner_cls =
                     if self.compiler.func_instances[self.inst_id.0 as usize].is_const_method {
@@ -431,7 +431,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     }
                 }
             },
-            CxxExpr::Cast { ty, expr: inner } => {
+            CxxExpr::Cast { kind, ty, expr: inner } => {
                 let target_ty = self.resolve_local_or_global_type(ty, scope)?;
                 let mut val = self.lower_expr(inner, scope, out)?;
                 if target_ty.is_void() {
@@ -465,7 +465,33 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             .to_string(),
                     );
                 }
-                let op = self.coerce_cxx_scalar(&val, &target_ty);
+                let op = if let (CxxType::Ptr(from), CxxType::Ptr(to)) =
+                    (val.cxx_ty.decay(), target_ty.decay())
+                    && let (CxxType::Class(base), CxxType::Class(derived)) =
+                        (from.unqualified(), to.unqualified())
+                    && base != derived
+                {
+                    let ty = self.compiler.classes[derived.0 as usize].hir_ty;
+                    let ptr = self.compiler.types.intern_ptr(ty);
+                    if *kind == CastKind::Reinterpret {
+                        // [expr.reinterpret.cast] No base-subobject adjustment.
+                        self.coerce_hir_op(val.op, ptr)
+                    } else if *kind == CastKind::Static
+                        && let Some(off) = self.compiler.cumulative_base_offset(*derived, *base)
+                    {
+                        if self.compiler.classes[derived.0 as usize].virtual_bases.iter()
+                            .any(|&(id, _)| self.compiler.is_same_or_base_of(*base, id))
+                        {
+                            return Err("cannot static_cast down from a virtual base".into());
+                        }
+                        let addr = self.ptr_at_byte_offset(val.op, -i64::from(off), ptr);
+                        if off == 0 { addr } else { self.preserve_null(&val, addr) }
+                    } else {
+                        self.coerce_cxx_scalar(&val, &target_ty)
+                    }
+                } else {
+                    self.coerce_cxx_scalar(&val, &target_ty)
+                };
                 Ok(LoweredVal {
                     op,
                     cxx_ty: target_ty.decay(),
@@ -767,9 +793,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let this_pty = self.symbols[tsym.0 as usize].ty;
                     let this_ptr = self.push_op(HirOpKind::Var(tsym), this_pty);
                     let owner_ptr = self.base_subobject_ptr(this_ptr, cid, owner_cid);
-                    return self.access_struct_field_by_hir_idx(
-                        owner_cid, owner_ptr, hir_fidx, fty, true,
-                    );
+                    return self.access_struct_field(owner_ptr, hir_fidx, fty, true);
                 }
             }
 
@@ -1186,8 +1210,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             fty = CxxType::Const(Box::new(fty));
         }
         let owner_ptr = self.base_subobject_ptr(base_ptr, cid, owner_cid);
-        self.access_struct_field_by_hir_idx(
-            owner_cid,
+        self.access_struct_field(
             owner_ptr,
             hir_fidx,
             fty,
@@ -1195,15 +1218,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         )
     }
 
-    pub(super) fn access_struct_field_by_hir_idx(
+    pub(super) fn access_struct_field(
         &mut self,
-        owner_cid: ClassId,
         owner_ptr: HirOpId,
-        hir_field_idx: u16,
+        field: FieldLocation,
         fty: CxxType,
         is_lval: bool,
     ) -> Result<LoweredVal, String> {
-        let sid = self.compiler.classes[owner_cid.0 as usize].struct_id;
+        let record = &self.compiler.classes[field.record.0 as usize];
+        let sid = record.struct_id;
+        let pty = self.compiler.types.intern_ptr(record.hir_ty);
+        let owner_ptr = self.ptr_at_byte_offset(owner_ptr, i64::from(field.record_offset), pty);
+        let hir_field_idx = field.index;
         let f_hir = fty.to_hir_type(
             &mut self.compiler.types,
             &self.compiler.classes,
@@ -1222,8 +1248,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     );
                 }
             } else {
-                let f_off = self.compiler.types.structs[sid.0 as usize].layout.field_offsets
-                    [hir_field_idx as usize];
+                let f_off = self.compiler.field_byte_offset(field);
                 let f_al = self.compiler.types.align_of(f_hir).max(1);
                 if f_off % f_al != 0 {
                     return Err(
@@ -2423,8 +2448,15 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let involves_ptr = matches!(ld, CxxType::Ptr(_) | CxxType::Builtin(BuiltinType::Nullptr))
             || matches!(rd, CxxType::Ptr(_) | CxxType::Builtin(BuiltinType::Nullptr));
         if is_cmp && involves_ptr {
-            let l = self.coerce_hir_op(lhs_val.op, HirTypeTable::U64);
-            let r = self.coerce_hir_op(rhs_val.op, HirTypeTable::U64);
+            // [expr.eq] Compare in the composite pointer type: converting a
+            // derived pointer to a secondary base changes its representation.
+            let (lhs, rhs) = if let Some(common) = self.composite_pointer_type(&ld, &rd) {
+                (self.coerce_cxx_scalar(lhs_val, &common), self.coerce_cxx_scalar(rhs_val, &common))
+            } else {
+                (lhs_val.op, rhs_val.op)
+            };
+            let l = self.coerce_hir_op(lhs, HirTypeTable::U64);
+            let r = self.coerce_hir_op(rhs, HirTypeTable::U64);
             let c32 = self.push_op(
                 HirOpKind::Binary {
                     op: hir_op,
@@ -3747,8 +3779,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         } else {
             return Ok(None);
         };
-        let mut walk = Some(start_cid);
-        while let Some(owner_cid) = walk {
+        for owner_cid in self.compiler.class_lookup_order(start_cid) {
             let mids = self.compiler.classes[owner_cid.0 as usize]
                 .method_ast_ids
                 .clone();
@@ -3783,7 +3814,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     lval: None,
                 }));
             }
-            walk = self.compiler.classes[owner_cid.0 as usize].base_class;
         }
         Ok(None)
     }
@@ -3817,12 +3847,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if let Some((owner_cid, hir_fidx, fty)) =
             self.compiler.find_field_in_hierarchy(req_cid, member)
         {
-            if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+            if hir_fidx.is_bitfield() {
                 return Err("cannot form pointer-to-member to bit-field".to_string());
             }
-            let sid = self.compiler.classes[owner_cid.0 as usize].struct_id;
-            let field_off =
-                self.compiler.types.structs[sid.0 as usize].layout.field_offsets[hir_fidx as usize];
+            let field_off = self.compiler.field_byte_offset(hir_fidx);
             let op = self.push_op(HirOpKind::ConstInt(i64::from(field_off)), HirTypeTable::I64);
             let mp_ty = CxxType::MemberPtr {
                 class_ty: Box::new(CxxType::Class(owner_cid)),
@@ -3837,8 +3865,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         // 2. Non-static member function `&Class::method` -> 16-byte `{ __ptr: i64, __adj: i64 }`!
-        let mut walk = Some(req_cid);
-        while let Some(owner_cid) = walk {
+        for owner_cid in self.compiler.class_lookup_order(req_cid) {
             let mids = self.compiler.classes[owner_cid.0 as usize]
                 .method_ast_ids
                 .clone();
@@ -3938,7 +3965,6 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     self.materialize_pmf_pair(ptr_i64, adj_i64, mp_ty, scope, out),
                 ));
             }
-            walk = self.compiler.classes[owner_cid.0 as usize].base_class;
         }
         Ok(None)
     }
@@ -4551,10 +4577,22 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 .clone();
             for mid in mids {
                 let m = self.compiler.func_asts[mid].clone();
-                if m.is_deleted || (!allows_nc && !m.is_const_method) || !m.tparams.is_empty() {
+                if m.is_deleted || (!allows_nc && !m.is_const_method) {
                     continue;
                 }
                 if let FuncSpecialKind::ConversionOp(ref conv_te) = m.special {
+                    if !m.tparams.is_empty() {
+                        if m.is_explicit {
+                            continue;
+                        }
+                        let Some(args) = self.compiler.conversion_template_args(
+                            &m, owner_cid, &target_cxx.decay(),
+                        ) else { continue };
+                        let fid = self.compiler.get_or_queue_func_instance(mid, Some(owner_cid), &args)?;
+                        let ptr = self.struct_addr_op(val)?;
+                        let receiver = self.base_subobject_ptr(ptr, cid, owner_cid);
+                        return self.emit_call_to_func_instance(fid, Some(receiver), &[], scope, out).map(Some);
+                    }
                     let cls_env = self.compiler.classes[owner_cid.0 as usize].subst_env.clone();
                     if let Ok(conv_ty) = self.compiler.resolve_type_expr(
                         conv_te,

@@ -1693,6 +1693,7 @@ impl CxxParser {
         eat_trailing_semi: bool,
     ) -> Result<(CxxClassAst, bool), String> {
         let is_union = cur.is_word("union");
+        let public_by_default = !cur.is_word("class");
         if !self.is_record_keyword(cur) {
             return Err("expected `struct`, `class`, or `union`".to_string());
         }
@@ -1772,6 +1773,7 @@ impl CxxParser {
             ns_stack,
             name,
             is_union,
+            public_by_default,
             is_final,
             is_tmpl,
             tparams,
@@ -1794,6 +1796,7 @@ impl CxxParser {
         ns_stack: &[String],
         name: String,
         is_union: bool,
+        public_by_default: bool,
         is_final: bool,
         is_tmpl: bool,
         tparams: Vec<CxxTemplateParam>,
@@ -1809,17 +1812,22 @@ impl CxxParser {
         if cur.eat_kind(TokKind::Colon) {
             loop {
                 cur.skip_attributes();
+                let mut public = public_by_default;
                 loop {
                     if cur.eat_word("virtual") {
                         virtual_bases.push(bases.len());
-                    } else if !(cur.eat_word("public") || cur.eat_word("protected") || cur.eat_word("private")) {
+                    } else if cur.eat_word("public") {
+                        public = true;
+                    } else if cur.eat_word("protected") || cur.eat_word("private") {
+                        public = false;
+                    } else {
                         break;
                     }
                     cur.skip_attributes();
                 }
                 let base_ty = self.parse_type_expr(cur, &tp_names)?;
                 let _ = cur.eat_ellipsis();
-                bases.push(base_ty);
+                bases.push((base_ty, public));
                 if !cur.eat_kind(TokKind::Comma) {
                     break;
                 }
@@ -1971,8 +1979,8 @@ impl CxxParser {
                     }
                     body_cur.expect_kind(TokKind::Semi)?;
                 } else if nested_is_anon {
-                    // An anonymous union occupies a single field. Its members
-                    // are injected for lookup, not sequential layout.
+                    // An anonymous union (or GNU anonymous struct) occupies
+                    // one field. Inject the members only during lookup.
                     fields.push(CxxFieldAst {
                         name: String::new(),
                         ty: CxxTypeExpr::Named(CxxQualName::simple(nested_name)),
@@ -2813,9 +2821,21 @@ impl CxxParser {
             ambient_linkage
         };
 
-        // Check for out-of-line constructor `ns::Class::Class(...)` or destructor `ns::Class::~Class()`!
-        if let Some((cls_qname, is_dtor)) = self.try_detect_out_of_line_ctor_dtor(cur, &tp_names) {
+        // Constructors, destructors and conversion operators have no leading return type.
+        if let Some((cls_qname, is_dtor)) = self.try_detect_out_of_line_special_member(cur, &tp_names) {
             let cls_short = cls_qname.segments.last().unwrap().0.clone();
+            if cur.is_word("operator") {
+                // Reuse the in-class conversion-type-id and post-qualifier parser.
+                let mut op = self.parse_class_member_func(
+                    cur, ns_stack, &cls_short, &cls_qname, tparams, &tp_names,
+                )?;
+                op.in_class = false;
+                op.is_constexpr |= quals.is_constexpr;
+                op.is_inline |= quals.is_inline_kw || quals.is_constexpr;
+                op.exec_space = exec_space;
+                op.has_explicit_exec_space = has_explicit_exec_space;
+                return Ok(op);
+            }
             let (mut params, is_c_variadic) = self.parse_param_list_ext(cur, &tp_names)?;
             Self::desugar_abbreviated_auto_params(&mut tparams, &mut params);
             for tp in &tparams {
@@ -3315,7 +3335,7 @@ impl CxxParser {
         false
     }
 
-    pub(super) fn try_detect_out_of_line_ctor_dtor(
+    pub(super) fn try_detect_out_of_line_special_member(
         &mut self,
         cur: &mut TokCursor<'_>,
         tp_names: &[String],
@@ -3341,6 +3361,9 @@ impl CxxParser {
                 return None;
             }
             let cls_name = &segs.last().unwrap().0;
+            if cur.is_word("operator") {
+                return Some((CxxQualName { global_root, segments: segs }, false));
+            }
             if cur.peek_kind() == Some(TokKind::Tilde) {
                 cur.advance();
                 if cur.is_word(cls_name) {

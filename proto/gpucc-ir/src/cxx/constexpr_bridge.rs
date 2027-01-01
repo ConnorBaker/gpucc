@@ -331,16 +331,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         if let Some((owner_cid, hir_fidx, _)) =
                             self.find_field_in_hierarchy(cid, member)
                         {
-                            if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                            if hir_fidx.is_bitfield() {
                                 return Err(
                                     "cannot form pointer-to-member to bit-field".to_string()
                                 );
                             }
                             let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
-                            let sid = self.classes[owner_cid.0 as usize].struct_id;
-                            let field_off =
-                                self.types.structs[sid.0 as usize].layout.field_offsets
-                                    [hir_fidx as usize];
+                            let field_off = self.field_byte_offset(hir_fidx);
                             let total_off = i64::from(base_off + field_off);
                             return Ok(ConstExpr::Lit(ConstVal::i64(total_off)));
                         }
@@ -435,7 +432,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 then_expr: Box::new(self.lower_to_const_expr(then_e, ns, cur_class, env)?),
                 else_expr: Box::new(self.lower_to_const_expr(else_e, ns, cur_class, env)?),
             }),
-            CxxExpr::Cast { ty, expr: inner } => {
+            CxxExpr::Cast { ty, expr: inner, .. } => {
                 let cty = self.resolve_type_expr(ty, ns, cur_class, env)?;
                 if cty.is_member_data_ptr() && matches!(inner.as_ref(), CxxExpr::Nullptr) {
                     return Ok(ConstExpr::Lit(ConstVal::i64(-1)));
@@ -852,6 +849,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(());
         }
         self.enter_instantiation(&sym)?;
+        self.before_declaration();
         let res = self.register_constexpr_func_body(inst_id, sym);
         self.inst_nest_depth -= 1;
         res
@@ -1497,9 +1495,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 then_e: Box::new(self.subst_pack_elem(then_e, elem_idx, env)),
                 else_e: Box::new(self.subst_pack_elem(else_e, elem_idx, env)),
             },
-            CxxExpr::Cast { ty, expr: e } => {
+            CxxExpr::Cast { kind, ty, expr: e } => {
                 let sub_ty = self.subst_type_pack_elem(ty, elem_idx, env);
                 CxxExpr::Cast {
+                    kind: *kind,
                     ty: sub_ty,
                     expr: Box::new(self.subst_pack_elem(e, elem_idx, env)),
                 }
@@ -1803,15 +1802,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             self.classes[cid.0 as usize].canonical_key
                         ));
                     };
-                    if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                    if hir_fidx.is_bitfield() {
                         return Err(format!(
                             "cannot apply `__builtin_offsetof` to bit-field `{fname}`"
                         ));
                     }
                     let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
-                    let owner_sid = self.classes[owner_cid.0 as usize].struct_id;
-                    let field_off =
-                        self.types.structs[owner_sid.0 as usize].layout.field_offsets[hir_fidx as usize];
+                    let field_off = self.field_byte_offset(hir_fidx);
                     total_off = total_off
                         .checked_add(u64::from(base_off) + u64::from(field_off))
                         .ok_or_else(|| "`__builtin_offsetof` byte offset overflow".to_string())?;

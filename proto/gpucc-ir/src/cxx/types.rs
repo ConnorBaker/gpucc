@@ -722,6 +722,22 @@ pub(super) struct VirtualSlot {
     pub(super) target_inst: Option<FuncInstanceId>,
 }
 
+/// Location of a possibly injected member within its declaring class. The
+/// final HIR field index (including the bitfield tag) belongs to `record`,
+/// not necessarily to the outer class used for lookup and member pointers.
+#[derive(Clone, Copy)]
+pub(super) struct FieldLocation {
+    pub(super) record: ClassId,
+    pub(super) record_offset: u32,
+    pub(super) index: u16,
+}
+
+impl FieldLocation {
+    pub(super) fn is_bitfield(self) -> bool {
+        self.index & crate::hir::BITFIELD_MEMBER_FLAG != 0
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ConcreteClass {
     pub(super) ns_path: Vec<String>,
@@ -733,6 +749,7 @@ pub(super) struct ConcreteClass {
     /// offsets. Dynamic multiple inheritance needs secondary vtables and is
     /// diagnosed before layout. Empty bases need no HIR storage.
     pub(super) secondary_bases: Vec<(ClassId, u32)>,
+    pub(super) nonpublic_bases: Vec<ClassId>,
     /// The virtual bases of an imported specialization are placed once,
     /// after the non-virtual portion of the complete object (Itanium §2.4).
     pub(super) virtual_bases: Vec<(ClassId, u32)>,
@@ -740,8 +757,6 @@ pub(super) struct ConcreteClass {
     /// Byte offset of `base_class` inside `hir_ty` (`0` under EBO or shared `vptr`, `8` when
     /// `Derived` introduces the first `vptr` at offset `0` above a non-empty non-polymorphic `Base`).
     pub(super) base_byte_offset: u32,
-    /// `Some(field_idx)` in `HirStructDef` when `base_class` occupies non-zero storage in `hir_ty`.
-    pub(super) base_hir_field_idx: Option<u16>,
     /// First `HirStructDef` field index of this class's own `fields` (after optional `__vptr` and `__base`).
     pub(super) first_own_hir_field_idx: u16,
     pub(super) is_polymorphic: bool,
@@ -790,8 +805,13 @@ pub(super) struct ClassCopyInfo {
 }
 
 impl ConcreteClass {
+    pub(super) fn direct_base_offsets(&self) -> impl DoubleEndedIterator<Item = (ClassId, u32)> + '_ {
+        self.base_class.into_iter().map(|id| (id, self.base_byte_offset))
+            .chain(self.secondary_bases.iter().copied())
+    }
+
     pub(super) fn direct_bases(&self) -> impl DoubleEndedIterator<Item = ClassId> + '_ {
-        self.base_class.into_iter().chain(self.secondary_bases.iter().map(|&(id, _)| id))
+        self.direct_base_offsets().map(|(id, _)| id)
     }
 
     pub(super) fn mangle_segments(
@@ -905,6 +925,7 @@ pub(super) struct FuncInstance {
 
 pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) backend: B,
+    pub(super) substitutions: Vec<Option<Box<super::substitution::Checkpoint>>>,
     /// Target C++ ABI flag (`true` on `aarch64-linux` IHI0059 + unsigned `char`; `false` on `x86_64-linux` SysV + signed `char`).
     pub(super) is_aarch64: bool,
     pub(super) types: HirTypeTable,
@@ -990,6 +1011,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         types.char_is_unsigned = is_aarch64;
         let mut this = Self {
             backend,
+            substitutions: Vec::new(),
             is_aarch64,
             types,
             const_env: ConstEnv::new(),
@@ -1140,10 +1162,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     is_union: false,
                     is_final: false,
                     secondary_bases: Vec::new(),
+                    nonpublic_bases: Vec::new(),
                     virtual_bases: Vec::new(),
                     base_class: None,
                     base_byte_offset: 0,
-                    base_hir_field_idx: None,
                     first_own_hir_field_idx: 0,
                     is_polymorphic: false,
                     has_virtual_dtor: false,
@@ -1207,10 +1229,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             is_union: false,
             is_final: false,
             secondary_bases: Vec::new(),
+            nonpublic_bases: Vec::new(),
             virtual_bases: Vec::new(),
             base_class: None,
             base_byte_offset: 0,
-            base_hir_field_idx: None,
             first_own_hir_field_idx: 0,
             is_polymorphic: false,
             has_virtual_dtor: false,
@@ -1376,7 +1398,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if let Some(&idx) = self.cxx_global_var_by_fq.get(&cand) {
                 return Ok(Some(idx));
             }
-            if let Some(var) = self.pending_extern_vars.remove(&cand) {
+            if self.pending_extern_vars.contains_key(&cand) {
+                self.before_declaration();
+                let var = self.pending_extern_vars.remove(&cand).unwrap();
                 let result = super::register_cxx_global_var(
                     self, &var, &TemplateSubstEnv::default(), &mut 0, &mut Vec::new(),
                 );
@@ -1487,7 +1511,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if let Some(ty) = self.classes[c.0 as usize].type_aliases.get(member_name) {
                     return Ok(Some(ty.clone()));
                 }
-                if let Some(expr) = self.classes[c.0 as usize].deferred_aliases.remove(member_name) {
+                if self.classes[c.0 as usize].deferred_aliases.contains_key(member_name) {
+                    self.before_declaration();
+                    let expr = self.classes[c.0 as usize].deferred_aliases.remove(member_name).unwrap();
                     let ns = self.classes[c.0 as usize].ns_path.clone();
                     let env = self.classes[c.0 as usize].subst_env.clone();
                     let result = self.resolve_type_expr(&expr, &ns, Some(c), &env);
@@ -1629,6 +1655,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 cur_align.max(req_align)
             };
             if new_align != cur_align {
+                self.before_declaration();
                 let mut cloned_hir = self.types.structs[cur_sid.0 as usize].clone();
                 cloned_hir.name = format!("{}_al{new_align}", cloned_hir.name);
                 cloned_hir.layout.align = new_align;

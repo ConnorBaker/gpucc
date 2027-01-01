@@ -54,6 +54,9 @@ pub(super) struct FuncLowerer<'a, B: ComputeBackend + Clone> {
     pub(super) hir_ret_ty: TypeId,
     pub(super) sret_sym: Option<HirSymId>,
     pub(super) this_sym: Option<HirSymId>,
+    /// Keep the caller's full-expression cleanup scope, but not its lexical
+    /// bindings, when lowering a default argument at the call site.
+    pub(super) in_default_argument: bool,
     pub(super) body_root_scope: Option<HirScopeId>,
     pub(super) nrvo_candidate: Option<String>,
     pub(super) nrvo_active: bool,
@@ -373,6 +376,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     }
 
     pub(super) fn lookup_local(&self, name: &str, mut scope: HirScopeId) -> Option<LocalVar> {
+        if self.in_default_argument {
+            return None;
+        }
         loop {
             if let Some(v) = self.scope_vars[scope.0 as usize].get(name) {
                 return Some(v.clone());
@@ -386,6 +392,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     }
 
     pub(super) fn lookup_local_const(&self, name: &str, mut scope: HirScopeId) -> Option<ConstVal> {
+        if self.in_default_argument {
+            return None;
+        }
         loop {
             if let Some(v) = self.scope_consts[scope.0 as usize].get(name) {
                 return Some(v.clone());
@@ -403,6 +412,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         mut scope: HirScopeId,
     ) -> StdHashMap<String, ConstVal> {
         let mut map = self.subst_env.to_constexpr_locals();
+        if self.in_default_argument {
+            return map;
+        }
         let mut chain = Vec::new();
         loop {
             chain.push(scope);
@@ -425,6 +437,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         mut scope: HirScopeId,
     ) -> FxHashMap<String, CxxType> {
         let mut map = FxHashMap::default();
+        if self.in_default_argument {
+            return map;
+        }
         let mut chain = Vec::new();
         loop {
             chain.push(scope);
@@ -573,7 +588,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 Ok((ty, nat_a.max(elem_a)))
             }
             CxxTypeExpr::Named(qn) => {
-                if let Some(single) = qn.as_single_ident() {
+                if !self.in_default_argument && let Some(single) = qn.as_single_ident() {
                     let mut s = scope;
                     loop {
                         if let Some(t) = self.scope_aliases[s.0 as usize].get(single).cloned() {
@@ -712,7 +727,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.compiler.apply_type_transform(*kind, t)
             }
             CxxTypeExpr::Named(qn) => {
-                if let Some(single) = qn.as_single_ident() {
+                if !self.in_default_argument && let Some(single) = qn.as_single_ident() {
                     let mut s = scope;
                     loop {
                         if let Some(t) = self.scope_aliases[s.0 as usize].get(single) {
@@ -879,7 +894,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         // The Itanium address point precedes it by offset-to-top, RTTI,
         // and (for a single virtual base) the vbase-offset entry.
         let cls = &self.compiler.classes[derived_cid.0 as usize];
-        if let [(id, _)] = cls.virtual_bases.as_slice() && *id == ancestor_cid {
+        if let &[(id, _)] = cls.virtual_bases.as_slice()
+            && let Some(tail) = self.compiler.cumulative_base_offset(id, ancestor_cid)
+        {
+            // Itanium §2.5.2: vptr[-1] = RTTI, [-2] = offset-to-top,
+            // [-3] = the single vbase offset. A nonvirtual ancestor of the
+            // vbase (e.g. ios_base in basic_ios) is relative to that base.
             let slot_ty = self.compiler.types.intern_ptr(HirTypeTable::I64);
             let vptr_ty = self.compiler.types.intern_ptr(slot_ty);
             let raw = self.coerce_hir_op(derived_ptr, vptr_ty);
@@ -888,18 +908,27 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let offset = self.push_op(HirOpKind::Index { base: vptr, index }, HirTypeTable::I64);
             let lhs = self.coerce_hir_op(derived_ptr, HirTypeTable::U64);
             let ptr = self.push_op(HirOpKind::Binary { op: HirBinOp::Add, lhs, rhs: offset }, HirTypeTable::U64);
-            return self.coerce_hir_op(ptr, base_ptr_ty);
+            return self.ptr_at_byte_offset(ptr, i64::from(tail), base_ptr_ty);
         }
         let byte_off = self
             .compiler
             .cumulative_base_offset(derived_cid, ancestor_cid)
             .unwrap_or(0);
+        self.ptr_at_byte_offset(derived_ptr, i64::from(byte_off), base_ptr_ty)
+    }
+
+    pub(super) fn ptr_at_byte_offset(
+        &mut self,
+        derived_ptr: HirOpId,
+        byte_off: i64,
+        base_ptr_ty: TypeId,
+    ) -> HirOpId {
         if byte_off == 0 {
             return self.coerce_hir_op(derived_ptr, base_ptr_ty);
         }
         let i8_ptr = self.compiler.types.intern_ptr(HirTypeTable::I8);
         let base_i8 = self.coerce_hir_op(derived_ptr, i8_ptr);
-        let idx = self.push_op(HirOpKind::ConstInt(i64::from(byte_off)), HirTypeTable::I64);
+        let idx = self.push_op(HirOpKind::ConstInt(byte_off), HirTypeTable::I64);
         let byte_elem = self.push_op(
             HirOpKind::Index {
                 base: base_i8,
@@ -1105,9 +1134,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if !yields_own_prvalue {
             return Ok((self.lower_expr(expr, scope, out)?, None));
         }
+        self.with_result_slots(slots, self.expr_depth + 1, |this| this.lower_expr(expr, scope, out))
+    }
+
+    fn with_result_slots<T>(
+        &mut self,
+        slots: &[(HirOpId, TypeId)],
+        depth: u32,
+        lower: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<(T, Option<usize>), String> {
         let offer = self.next_slot_offer;
         self.next_slot_offer += 1;
-        let depth = self.expr_depth + 1;
         for (idx, &(dest_ptr, struct_ty)) in slots.iter().enumerate() {
             self.result_slots.push(ResultSlot {
                 offer,
@@ -1117,7 +1154,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 struct_ty,
             });
         }
-        let res = self.lower_expr(expr, scope, out);
+        let res = lower(self);
         let used = (0..slots.len()).find(|&idx| {
             !self
                 .result_slots
@@ -1168,27 +1205,33 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let base_val = self.class_val_at(base_src_ptr, cid, val.is_lval);
             return self.copy_construct_class_at(dest_ptr, cid, &base_val, scope, out);
         }
-        if self.compiler.class_has_user_ctors(cid) {
-            let ctor_fid = self
-                .compiler
-                .resolve_constructor_call(
-                    cid,
-                    std::slice::from_ref(&val.cxx_ty),
-                    &[val.is_lval],
-                    &self.ns_path,
-                    self.enclosing_class,
-                    &self.subst_env,
-                )?
-                .ok_or_else(|| "no converting constructor".to_string())?;
-            let _ = self.emit_call_to_func_instance(
-                ctor_fid,
-                Some(dest_ptr),
-                std::slice::from_ref(val),
-                scope,
-                out,
+        let ctor = self.compiler.resolve_constructor_call(
+            cid, std::slice::from_ref(&val.cxx_ty), &[val.is_lval],
+            &self.ns_path, self.enclosing_class, &self.subst_env,
+        );
+        if let Ok(Some(ctor_fid)) = ctor {
+            self.emit_call_to_func_instance(
+                ctor_fid, Some(dest_ptr), std::slice::from_ref(val), scope, out,
             )?;
             return Ok(());
         }
+        // Copy-initialization can instead use a source conversion function.
+        // Offer the destination as the conversion's result object so the
+        // prvalue requires neither a temporary nor a copy/move constructor.
+        if matches!(val.cxx_ty.decay(), CxxType::Class(_))
+            && (ctor.is_ok() || matches!(&ctor, Err(e) if e.starts_with("no matching")))
+        {
+            let struct_ty = self.compiler.classes[cid.0 as usize].hir_ty;
+            let (converted, used) = self.with_result_slots(
+                &[(dest_ptr, struct_ty)], self.expr_depth,
+                |this| this.try_apply_user_conversion_op(val, &CxxType::Class(cid), scope, out),
+            )?;
+            if let Some(converted) = converted {
+                if used.is_some() { return Ok(()); }
+                return self.copy_construct_class_at(dest_ptr, cid, &converted, scope, out);
+            }
+        }
+        ctor?;
         if matches!(val.cxx_ty.decay(), CxxType::Class(_)) {
             out.push(self.push_stmt(
                 HirStmt::Assign {
@@ -1807,6 +1850,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         self.push_op(HirOpKind::Cast { arg: op, target_ty }, target_ty)
     }
 
+    pub(super) fn preserve_null(&mut self, val: &LoweredVal, adjusted: HirOpId) -> HirOpId {
+        // [conv.ptr] A null pointer remains null. This must be a lazy
+        // branch, not a mask: even loading the vptr from null is invalid.
+        let ty = self.ops[adjusted.0 as usize].ty;
+        let cond = self.to_cond_op(val);
+        let null = self.push_op(HirOpKind::ConstInt(0), ty);
+        self.push_op(HirOpKind::Ternary {
+            cond, then_op: adjusted, else_op: null,
+        }, ty)
+    }
+
     pub(super) fn coerce_cxx_scalar(
         &mut self,
         val: &LoweredVal,
@@ -1874,7 +1928,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             && fcid != tcid
             && self.compiler.is_same_or_base_of(*tcid, *fcid)
         {
-            return self.base_subobject_ptr(val.op, *fcid, *tcid);
+            let adjusted = self.base_subobject_ptr(val.op, *fcid, *tcid);
+            if self.compiler.cumulative_base_offset(*fcid, *tcid) == Some(0) {
+                return adjusted;
+            }
+            return self.preserve_null(val, adjusted);
         }
 
         let target_hir = target_cxx.to_hir_type(

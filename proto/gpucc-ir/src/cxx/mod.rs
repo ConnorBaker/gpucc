@@ -22,6 +22,7 @@ mod overload;
 mod parser_decl;
 mod parser_expr;
 mod parser_type;
+mod substitution;
 mod templates;
 mod traits;
 mod types;
@@ -231,7 +232,34 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             compiler.class_asts.push(cls);
             compiler.class_groups.entry(fq).or_default().push(idx);
         }
-        for fn_ast in unit.funcs {
+        for mut fn_ast in unit.funcs {
+            // [dcl.fct.default] A definition can follow a prototype spelling
+            // the default. Keep those defaults on the defining AST as well:
+            // get_or_queue_func_instance may already have queued its body.
+            if fn_ast.enclosing_class.is_none()
+                && let Some(previous) = compiler.func_by_short_name.get(&fn_ast.name)
+            {
+                for &id in previous {
+                    let other = &mut compiler.func_asts[id];
+                    if other.tu_idx == fn_ast.tu_idx && other.ns_path == fn_ast.ns_path
+                        && other.enclosing_class.is_none() && other.tparams == fn_ast.tparams
+                        && other.is_c_variadic == fn_ast.is_c_variadic
+                        && other.requires_clause == fn_ast.requires_clause
+                        && other.params.len() == fn_ast.params.len()
+                        && other.params.iter().zip(&fn_ast.params).all(|(a, b)| {
+                            a.ty == b.ty && a.is_pack == b.is_pack
+                        })
+                    {
+                        for (a, b) in other.params.iter_mut().zip(&mut fn_ast.params) {
+                            if a.default.is_none() {
+                                a.default = b.default.clone();
+                            } else if b.default.is_none() {
+                                b.default = a.default.clone();
+                            }
+                        }
+                    }
+                }
+            }
             let idx = compiler.func_asts.len();
             compiler
                 .func_by_short_name
