@@ -91,10 +91,11 @@ pub enum AbiRegClass {
         count: u8,
     },
     /// AAPCS64 Homogeneous Short-Vector Aggregate (`1..=4` identical `64`-bit or `128`-bit SIMD vectors).
-    Hva {
-        elem_bits: u16,
-        count: u8,
-    },
+    Hva { elem_bits: u16, count: u8 },
+    /// SysV AMD64 §3.2.3, Returning of Values rule 8: `COMPLEX_X87`
+    /// returns real in `%st(0)` and imaginary in `%st(1)`. Passing rule 5
+    /// puts the corresponding argument in stack memory, not a GPR pointer.
+    ComplexX87,
     /// System V AMD64 1-to-2 eightbyte classification tuple (`[eb0, eb1]`).
     SysvEightbytes([EightbyteClass; 2]),
 }
@@ -256,6 +257,18 @@ pub trait TargetAbi {
     }
 }
 
+/// A GNU transparent union uses the first member's calling convention, even
+/// when another member determines the union's alignment. Apply only at a call
+/// boundary: an embedded union is still a union for layout and classification.
+fn call_abi_type(types: &CirTypeTable, mut ty: CirTypeId) -> CirTypeId {
+    while let Some(layout) = types.transparent_union_layout(ty) {
+        ty = layout
+            .member_type(0)
+            .expect("validated non-empty transparent union");
+    }
+    ty
+}
+
 /// Normalize a parameter type per C/C++ parameter adjustment rules (`T[N] -> T*`, `R(A) -> R(*)(A)`).
 fn normalize_param_abi_type(types: &CirTypeTable, ty: CirTypeId) -> (CirTypeId, bool) {
     let u = types.unqualified(ty);
@@ -373,6 +386,12 @@ impl Aapcs64Abi {
             {
                 Some((AapcsHomogeneousKind::Fp { elem_bits: bits }, 1))
             }
+            // C11 §6.2.5: a complex object is represented as two reals. Count
+            // both leaves inside a containing struct, union or array as well.
+            CirType::Complex {
+                elem_bits: bits @ (16 | 32 | 64 | 128),
+                format: FloatFormat::Ieee,
+            } => Some((AapcsHomogeneousKind::Fp { elem_bits: bits }, 2)),
             CirType::Vector { .. } => {
                 let sz = types.size_of(ty);
                 if sz == 8 || sz == 16 {
@@ -406,7 +425,7 @@ impl Aapcs64Abi {
     }
 
     fn classify_return_type(types: &CirTypeTable, ret_ty: CirTypeId) -> AbiReturnPlan {
-        let u = types.unqualified(ret_ty);
+        let u = types.unqualified(call_abi_type(types, ret_ty));
         match *types.get(u) {
             CirType::Void => AbiReturnPlan::Void,
             CirType::Ref { .. }
@@ -438,12 +457,12 @@ impl Aapcs64Abi {
                     AbiReturnPlan::IndirectSret { via_x8: true }
                 }
             }
-            CirType::Record(rid) => {
-                let rec = types.record_def(rid);
-                if rec.has_nontrivial_copy_or_dtor {
+            CirType::Record(_) | CirType::Complex { .. } => {
+                if types.type_has_nontrivial_copy_or_dtor(u) {
                     return AbiReturnPlan::IndirectSret { via_x8: true };
                 }
-                if let Some((hkind, count)) = Self::classify_homogeneous_aggregate(types, rid) {
+                if let Some((hkind, count)) = Self::classify_homogeneous_member_type(types, u) {
+                    let count = count as u8;
                     return match hkind {
                         AapcsHomogeneousKind::Fp { elem_bits } => {
                             AbiReturnPlan::DirectReg(AbiRegClass::Hfa { elem_bits, count })
@@ -502,6 +521,7 @@ impl TargetAbi for Aapcs64Abi {
         };
 
         for &raw_pty in &sig.params {
+            let raw_pty = call_abi_type(types, raw_pty);
             let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
             if decayed_to_ptr {
                 if ngrn < 8 {
@@ -649,10 +669,9 @@ impl TargetAbi for Aapcs64Abi {
                         }
                     }
                 }
-                CirType::Record(rid) => {
-                    let rec = types.record_def(rid);
+                CirType::Record(_) | CirType::Complex { .. } => {
                     // Stage B.1 / Itanium C++ ABI §3.1.1: non-trivial copy/move/dtor -> invisible reference!
-                    if rec.has_nontrivial_copy_or_dtor {
+                    if types.type_has_nontrivial_copy_or_dtor(resolved_ty) {
                         args.push(AbiArgPlan::IndirectByRef { caller_copy: true });
                         if ngrn < 8 {
                             let r = ngrn;
@@ -669,12 +688,16 @@ impl TargetAbi for Aapcs64Abi {
 
                     // Stage B.6: use the top-level member alignment *before*
                     // any record-wide alignas, not the alignment of the original.
-                    let al = rec
-                        .layout
-                        .as_ref()
-                        .map_or(8, |l| l.member_align.clamp(8, 16));
+                    let al = types
+                        .as_record_id(resolved_ty)
+                        .and_then(|rid| types.record_layout(rid))
+                        .map_or_else(|| types.natural_align_of(resolved_ty), |l| l.member_align)
+                        .clamp(8, 16);
                     // Stage B.2 / C.1–C.3: HFA / HVA check BEFORE `> 16`B check!
-                    if let Some((hkind, count)) = Self::classify_homogeneous_aggregate(types, rid) {
+                    if let Some((hkind, count)) =
+                        Self::classify_homogeneous_member_type(types, resolved_ty)
+                    {
+                        let count = count as u8;
                         let sz = align_up_u64(types.size_of(resolved_ty), 8);
                         if nsrn + count <= 8 {
                             let r = nsrn;
@@ -864,6 +887,22 @@ impl SysvAmd64Abi {
                     }
                 }
             },
+            CirType::Complex { .. } => {
+                // Two adjacent floats merge into one SSE eightbyte; two doubles
+                // occupy separate SSE eightbytes (not SSEUP). Honor field offsets.
+                let elem = types.complex_element_ty(u).unwrap();
+                if base_off + types.size_of(u) > 16 {
+                    eb[0] = EightbyteClass::Memory;
+                    return;
+                }
+                Self::classify_type_into_eightbytes(types, elem, base_off, eb);
+                Self::classify_type_into_eightbytes(
+                    types,
+                    elem,
+                    base_off + types.size_of(elem),
+                    eb,
+                );
+            }
             CirType::Vector { .. } => {
                 let sz = types.size_of(u);
                 if !base_off.is_multiple_of(sz.max(1)) || sz > 16 {
@@ -978,19 +1017,15 @@ impl SysvAmd64Abi {
         types: &CirTypeTable,
         rid: RecordId,
     ) -> [EightbyteClass; 2] {
-        let rec = types.record_def(rid);
-        let Some(lay) = rec.layout.as_ref() else {
-            return [EightbyteClass::Memory, EightbyteClass::NoClass];
-        };
-        if lay.total_size > 16 || lay.has_flexible_array || lay.has_unaligned_fields {
-            return [EightbyteClass::Memory, EightbyteClass::NoClass];
-        }
-        if lay.is_empty_cxx_record || lay.total_size == 0 {
-            return [EightbyteClass::NoClass, EightbyteClass::NoClass];
-        }
+        Self::classify_value_eightbytes(types, call_abi_type(types, types.record_type_id(rid)))
+    }
 
+    fn classify_value_eightbytes(types: &CirTypeTable, ty: CirTypeId) -> [EightbyteClass; 2] {
+        if types.size_of(ty) > 16 {
+            return [EightbyteClass::Memory, EightbyteClass::NoClass];
+        }
         let mut eb = [EightbyteClass::NoClass, EightbyteClass::NoClass];
-        Self::classify_record_into_eightbytes(types, rid, 0, &mut eb);
+        Self::classify_type_into_eightbytes(types, ty, 0, &mut eb);
 
         // Post-merger cleanup rules (§3.2.3(5)):
         // (a) If one of the classes is `MEMORY`, the whole argument is passed in memory.
@@ -1010,11 +1045,8 @@ impl SysvAmd64Abi {
         eb
     }
 
-    fn classify_return_type(
-        types: &CirTypeTable,
-        ret_ty: CirTypeId,
-    ) -> (AbiReturnPlan, bool) {
-        let u = types.unqualified(ret_ty);
+    fn classify_return_type(types: &CirTypeTable, ret_ty: CirTypeId) -> (AbiReturnPlan, bool) {
+        let u = types.unqualified(call_abi_type(types, ret_ty));
         match *types.get(u) {
             CirType::Void => (AbiReturnPlan::Void, false),
             CirType::Ref { .. }
@@ -1058,12 +1090,17 @@ impl SysvAmd64Abi {
                     (AbiReturnPlan::IndirectSret { via_x8: false }, true)
                 }
             }
-            CirType::Record(rid) => {
-                let rec = types.record_def(rid);
-                if rec.has_nontrivial_copy_or_dtor {
+            // §3.2.3: COMPLEX_X87 has a special *return* rule despite its
+            // 32-byte object representation. There is no hidden %rdi argument.
+            CirType::Complex {
+                format: FloatFormat::X87Extended,
+                ..
+            } => (AbiReturnPlan::DirectReg(AbiRegClass::ComplexX87), false),
+            CirType::Record(_) | CirType::Complex { .. } => {
+                if types.type_has_nontrivial_copy_or_dtor(u) {
                     return (AbiReturnPlan::IndirectSret { via_x8: false }, true);
                 }
-                let eb = Self::classify_aggregate_eightbytes(types, rid);
+                let eb = Self::classify_value_eightbytes(types, u);
                 if eb[0] == EightbyteClass::Memory {
                     (AbiReturnPlan::IndirectSret { via_x8: false }, true)
                 } else {
@@ -1107,6 +1144,7 @@ impl TargetAbi for SysvAmd64Abi {
         };
 
         for (index, &raw_pty) in sig.params.iter().enumerate() {
+            let raw_pty = call_abi_type(types, raw_pty);
             let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
             if decayed_to_ptr {
                 if gpr_used < 6 {
@@ -1250,10 +1288,9 @@ impl TargetAbi for SysvAmd64Abi {
                         stack_arg_offsets.push(Some(off));
                     }
                 }
-                CirType::Record(rid) => {
-                    let rec = types.record_def(rid);
+                CirType::Record(_) | CirType::Complex { .. } => {
                     // Itanium C++ ABI §3.1.1: non-trivial copy/move/dtor -> caller copy by invisible reference!
-                    if rec.has_nontrivial_copy_or_dtor {
+                    if types.type_has_nontrivial_copy_or_dtor(resolved_ty) {
                         args.push(AbiArgPlan::IndirectByRef { caller_copy: true });
                         if gpr_used < 6 {
                             let r = gpr_used;
@@ -1268,7 +1305,7 @@ impl TargetAbi for SysvAmd64Abi {
                         continue;
                     }
 
-                    let eb = Self::classify_aggregate_eightbytes(types, rid);
+                    let eb = Self::classify_value_eightbytes(types, resolved_ty);
                     let sz = types.size_of(resolved_ty);
                     let al = types.align_of(raw_pty).max(8);
 
@@ -1366,7 +1403,8 @@ impl TargetAbi for NvptxAbi {
     }
 
     fn classify_function(&self, types: &CirTypeTable, sig: &FuncSig) -> AbiFunctionPlan {
-        let ret_u = types.unqualified(sig.ret_ty);
+        let ret_ty = call_abi_type(types, sig.ret_ty);
+        let ret_u = types.unqualified(ret_ty);
         let ret = match *types.get(ret_u) {
             CirType::Void => AbiReturnPlan::Void,
             CirType::Ref { .. }
@@ -1389,12 +1427,10 @@ impl TargetAbi for NvptxAbi {
                     AbiReturnPlan::DirectReg(AbiRegClass::GprPair)
                 }
             }
-            CirType::Float { bits, .. } => {
-                AbiReturnPlan::DirectReg(AbiRegClass::FpScalar { bits })
-            }
-            CirType::Vector { .. } | CirType::MemberFuncPtr { .. } => {
+            CirType::Float { bits, .. } => AbiReturnPlan::DirectReg(AbiRegClass::FpScalar { bits }),
+            CirType::Complex { .. } | CirType::Vector { .. } | CirType::MemberFuncPtr { .. } => {
                 let sz = types.size_of(ret_u).max(1);
-                let al = types.align_of(sig.ret_ty).max(1);
+                let al = types.align_of(ret_ty).max(1);
                 AbiReturnPlan::ParamMemory {
                     size: sz,
                     align: al,
@@ -1405,7 +1441,7 @@ impl TargetAbi for NvptxAbi {
                     AbiReturnPlan::IndirectSret { via_x8: false }
                 } else {
                     let sz = types.size_of(ret_u).max(1);
-                    let al = types.align_of(sig.ret_ty).max(1);
+                    let al = types.align_of(ret_ty).max(1);
                     AbiReturnPlan::ParamMemory {
                         size: sz,
                         align: al,
@@ -1425,6 +1461,7 @@ impl TargetAbi for NvptxAbi {
         }
 
         for (idx, &raw_pty) in sig.params.iter().enumerate() {
+            let raw_pty = call_abi_type(types, raw_pty);
             let (pty, decayed_to_ptr) = normalize_param_abi_type(types, raw_pty);
             if decayed_to_ptr {
                 let off = align_up_u64(param_cursor, 8);
@@ -1482,6 +1519,8 @@ impl TargetAbi for NvptxAbi {
                     arg_reg_indices.push(Some(idx.min(255) as u8));
                     stack_arg_offsets.push(Some(off));
                 }
+                // Complex values, like vectors and trivial records, travel in
+                // `.param .align A .b8 name[size]` storage (not scalar registers).
                 _ => {
                     let sz = types.size_of(resolved_ty).max(1);
                     let al = types.align_of(raw_pty).max(1);

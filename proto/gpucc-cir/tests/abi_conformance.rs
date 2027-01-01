@@ -419,3 +419,154 @@ fn typechecked_variadic_call_and_declaration_keep_distinct_promotions() {
         ]
     );
 }
+
+#[test]
+fn aapcs_complex_is_a_two_register_hfa_including_quad_and_variadic_spills() {
+    let mut t = T::new(TargetLayoutConfig::aapcs64());
+    for bits in [32, 64, 128] {
+        let z = t.intern_complex(bits, FloatFormat::Ieee);
+        let hfa = |count| Reg::Hfa {
+            elem_bits: bits,
+            count,
+        };
+        homogeneous(&t, z, hfa(2), 2);
+        let pair = t.intern_array(z, Some(2));
+        let (_, four) = t
+            .register_record(R::c_struct(None, vec![M::field("pair", pair)]))
+            .unwrap();
+        homogeneous(&t, four, hfa(4), 4);
+        let mut s = signature(z, vec![T::F32; 7]);
+        s.is_variadic = true;
+        let p = Aapcs64Abi
+            .classify_call(&t, &s, &[z, T::F64, T::I32])
+            .unwrap();
+        assert_eq!(
+            p.args[7],
+            StackMemory {
+                size: t.size_of(z),
+                align: t.align_of(z).max(8)
+            }
+        );
+        // An HFA spill uses no GPR, exhausts NSRN and does not split the pair.
+        assert_eq!(&p.arg_reg_indices[7..], &[None, None, Some(0)]);
+        assert_eq!(
+            &p.stack_arg_offsets[7..],
+            &[Some(0), Some(t.size_of(z)), None]
+        );
+    }
+}
+
+#[test]
+fn sysv_complex_eightbytes_register_rollback_and_complex_x87_result() {
+    let mut t = T::new(TargetLayoutConfig::sysv_amd64());
+    let f = t.intern_complex(32, FloatFormat::Ieee);
+    let d = t.intern_complex(64, FloatFormat::Ieee);
+    let ld = t.intern_complex(80, FloatFormat::X87Extended);
+    let s = Reg::SysvEightbytes([Eb::Sse, Eb::NoClass]);
+    let ss = Reg::SysvEightbytes([Eb::Sse, Eb::Sse]);
+    for (ty, cls) in [(f, s), (d, ss)] {
+        let p = SysvAmd64Abi.classify_function(&t, &signature(ty, vec![f, d, T::F64]));
+        assert_eq!(p.ret, AbiReturnPlan::DirectReg(cls));
+        assert_eq!(&p.args[..2], &[DirectReg(s), DirectReg(ss)]);
+        assert_eq!(p.arg_reg_indices, [Some(0), Some(1), Some(3)]);
+        assert_eq!(p.sysv_eightbyte_reg_indices[0], [Some(0), None]);
+        assert_eq!(p.sysv_eightbyte_reg_indices[1], [Some(1), Some(2)]);
+    }
+    let mut sig = signature(ld, vec![T::F64; 7]);
+    sig.is_variadic = true;
+    let p = SysvAmd64Abi
+        .classify_call(&t, &sig, &[d, f, ld, T::I32])
+        .unwrap();
+    // GCC 16 / clang 22, `long double _Complex id(long double _Complex z)`:
+    // fldt from 8(%rsp), 24(%rsp); return real in st(0), imaginary in st(1).
+    assert_eq!(p.ret, AbiReturnPlan::DirectReg(Reg::ComplexX87));
+    assert_eq!(p.args[7], StackMemory { size: 16, align: 8 });
+    assert_eq!(p.args[8], DirectReg(s));
+    assert_eq!(
+        p.args[9],
+        StackMemory {
+            size: 32,
+            align: 16
+        }
+    );
+    assert_eq!(&p.arg_reg_indices[7..], &[None, Some(7), None, Some(0)]);
+    assert_eq!(&p.stack_arg_offsets[7..], &[Some(0), None, Some(16), None]);
+    assert_eq!(p.total_stack_arg_bytes, 48);
+    assert_eq!(p.sysv_variadic_xmm_count, Some(8));
+    // A containing record is not itself COMPLEX_X87. A float complex
+    // straddling two eightbytes contributes SSE to *both* of them.
+    let (_, wrapper) = t
+        .register_record(R::c_struct(None, vec![M::field("z", ld)]))
+        .unwrap();
+    assert_eq!(
+        SysvAmd64Abi
+            .classify_function(&t, &signature(wrapper, vec![]))
+            .ret,
+        AbiReturnPlan::IndirectSret { via_x8: false }
+    );
+    let (rid, _) = t
+        .register_record(R::c_struct(
+            None,
+            vec![M::field("x", T::I32), M::field("z", f)],
+        ))
+        .unwrap();
+    assert_eq!(
+        SysvAmd64Abi::classify_aggregate_eightbytes(&t, rid),
+        [Eb::Integer, Eb::Sse]
+    );
+}
+
+#[test]
+fn nvptx_complex_param_storage_uses_element_alignment_not_total_size() {
+    let mut t = T::new(TargetLayoutConfig::nvptx64());
+    for (bits, size, align) in [(32, 8, 4), (64, 16, 8)] {
+        let z = t.intern_complex(bits, FloatFormat::Ieee);
+        let p = NvptxAbi.classify_function(&t, &signature(z, vec![T::I32, z]));
+        assert_eq!(p.ret, AbiReturnPlan::ParamMemory { size, align });
+        assert_eq!(p.args[1], StackMemory { size, align });
+        assert_eq!(p.stack_arg_offsets[1], Some(u64::from(align)));
+        assert_eq!(p.arg_reg_indices[1], None);
+    }
+}
+
+#[test]
+fn transparent_union_uses_first_member_for_the_entire_call_plan_not_layout() {
+    for (config, abi) in [
+        (TargetLayoutConfig::aapcs64(), &Aapcs64Abi as &dyn TargetAbi),
+        (
+            TargetLayoutConfig::sysv_amd64(),
+            &SysvAmd64Abi as &dyn TargetAbi,
+        ),
+    ] {
+        let mut t = T::new(config);
+        let z = t.intern_complex(64, FloatFormat::Ieee);
+        for (first, second) in [
+            (z, T::I128),
+            (T::I128, z),
+            (T::F64, T::I64),
+            (T::I64, T::F64),
+        ] {
+            let mut spec = R::c_union(
+                None,
+                vec![M::field("first", first), M::field("other", second)],
+            );
+            spec.is_transparent_union = true;
+            let (_, u) = t.register_record(spec).unwrap();
+            let expected_align = t.align_of(first).max(t.align_of(second));
+            assert_eq!(t.align_of(u), expected_align);
+            // Include register exhaustion and a preceding 8-byte spill: using
+            // union alignment for the stack copy would change the offsets.
+            let plan = |ty| {
+                let mut params = vec![T::F64; 9];
+                params.extend([ty; 9]);
+                params.extend([T::I32, T::F32]);
+                abi.classify_function(&t, &signature(ty, params))
+            };
+            assert_eq!(plan(u), plan(first));
+            assert_eq!(
+                abi.classify_function(&t, &signature(u, vec![u])),
+                abi.classify_function(&t, &signature(first, vec![first]))
+            );
+        }
+    }
+}

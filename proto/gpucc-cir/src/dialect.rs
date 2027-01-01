@@ -201,6 +201,11 @@ pub enum CastKind {
     DerivedToBase,
     ToBool,
     AddrSpaceCast,
+    /// Initialize a transparent-union call argument from an already converted
+    /// member. `member_index` indexes `RecordLayout::member_order`.
+    TransparentUnionWrap {
+        member_index: u32,
+    },
 }
 
 /// Binary operators in `CIR`.
@@ -252,6 +257,11 @@ pub enum UnaryOp {
     Neg,
     BitNot,
     LogicalNot,
+    /// GNU `__real__ z` / `__imag__ z` preserve lvalueness and cv-qualification.
+    ComplexReal,
+    ComplexImag,
+    /// GNU `~z`: negate the imaginary component, not the representation bits.
+    ComplexConj,
     AddrOf,
     Deref,
     PreInc,
@@ -407,6 +417,11 @@ pub enum CirExprKind {
     IntLit(u128),
     /// IEEE / x87 bit-exact floating-point literal (`f32::to_bits() as u128`, `f64::to_bits() as u128`, `binary128`).
     FloatLit(u128),
+    /// Construct a complex prvalue from scalars of its corresponding real type.
+    ComplexMake {
+        real: ExprId,
+        imag: ExprId,
+    },
     BoolLit(bool),
     NullPtrLit,
     StringLit(BytesId),
@@ -658,6 +673,10 @@ pub enum CirDecl {
         addr_space: AddrSpace,
         init: Option<ExprId>,
         is_const: bool,
+        /// ELF thread storage duration (`__thread`, `_Thread_local`, or
+        /// `thread_local`), independent of linkage. Static locals with storage
+        /// are represented by internal globals, not automatic `CirVar`s.
+        is_tls: bool,
         linkage: Linkage,
         align_override: Option<u32>,
         span: Span,
@@ -723,6 +742,55 @@ impl CirArena {
         let id = ExprId(self.exprs.len() as u32);
         self.exprs.push(expr);
         id
+    }
+
+    /// Emit an already-typed prvalue during checking or lowering.
+    #[inline]
+    pub(crate) fn prvalue(&mut self, kind: CirExprKind, ty: CirTypeId, span: Span) -> ExprId {
+        self.push_expr(CirExpr {
+            kind,
+            ty,
+            value_cat: ValueCat::PRValue,
+            span,
+        })
+    }
+
+    /// Read a `LetTmp` binding without duplicating its initializer.
+    pub(crate) fn temp_value(&mut self, var: VarId, span: Span) -> ExprId {
+        let ty = self.var(var).ty;
+        let src = self.push_expr(CirExpr {
+            kind: CirExprKind::VarRef(var),
+            ty,
+            value_cat: ValueCat::LValue,
+            span,
+        });
+        self.prvalue(
+            CirExprKind::Cast {
+                kind: CastKind::LValueToRValue,
+                src,
+                target_ty: ty,
+            },
+            ty,
+            span,
+        )
+    }
+
+    pub(crate) fn let_tmp(
+        &mut self,
+        tmp_var: VarId,
+        init: ExprId,
+        body: ExprId,
+        span: Span,
+    ) -> ExprId {
+        self.push_expr(CirExpr {
+            kind: CirExprKind::LetTmp {
+                tmp_var,
+                init,
+                body,
+            },
+            span,
+            ..self.expr(body)
+        })
     }
 
     #[inline]

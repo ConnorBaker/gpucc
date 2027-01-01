@@ -435,3 +435,83 @@ fn bitfield_compound_division_uses_promoted_signed_int_not_unsigned_storage() {
     // (int)31 / -2 = -15, stored modulo 32. Unsigned division would yield 0.
     assert_eq!(a.expr(out).kind, E::IntLit(17));
 }
+
+#[test]
+fn transparent_union_wraps_only_call_arguments_preferring_exact_member() {
+    let mut t = T::default();
+    let mut a = CirArena::new();
+    let ptr = t.intern_ptr(T::I32);
+    let const_i32 = t.intern_qualified(T::I32, TypeQuals::CONST);
+    let const_ptr = t.intern_ptr(const_i32);
+    let z = t.intern_complex(32, FloatFormat::Ieee);
+    let mut spec = RecordSpec::c_union(
+        None,
+        vec![
+            RecordMemberSpec::field("p", const_ptr),
+            RecordMemberSpec::field("number", T::I64),
+            RecordMemberSpec::field("fp", T::F64),
+            RecordMemberSpec::field("complex", z),
+        ],
+    );
+    let (_, ordinary) = t.register_record(spec.clone()).unwrap();
+    spec.is_transparent_union = true;
+    let (_, u) = t.register_record(spec).unwrap();
+    let (_, f) = t.intern_func(FuncSig {
+        ret_ty: T::VOID,
+        params: vec![u],
+        is_variadic: false,
+    });
+    let callee = var(&mut a, t.intern_ptr(f));
+    let incompatible = t.intern_ptr(T::F32);
+    let mut tc = TypeChecker::new(&mut t, false);
+    for (ty, member, converted_ty) in [
+        (ptr, 0, const_ptr),
+        (T::I16, 1, T::I64),
+        (T::F64, 2, T::F64),
+        (z, 3, z),
+    ] {
+        let arg = var(&mut a, ty);
+        assert!(
+            tc.check(&mut a, arg, u).is_err(),
+            "not a general assignment conversion"
+        );
+        let args = a.push_expr_slice(&[arg]);
+        let call = a.push_untyped_expr(E::Call { callee, args }, S);
+        for _ in 0..2 {
+            assert_eq!(tc.synth(&mut a, call), Ok(T::VOID));
+            let E::Call { args, .. } = a.expr(call).kind else {
+                panic!()
+            };
+            let wrapped = a.expr(a.get_expr_slice(args)[0]);
+            let E::Cast {
+                kind: CastKind::TransparentUnionWrap { member_index },
+                src,
+                target_ty,
+            } = wrapped.kind
+            else {
+                panic!("{:?}", wrapped)
+            };
+            assert_eq!((member_index, target_ty, wrapped.ty), (member, u, u));
+            assert_eq!(a.expr(src).ty, converted_ty);
+            assert_eq!(a.expr(src).value_cat, ValueCat::PRValue);
+        }
+    }
+    for ty in [incompatible, ordinary, u] {
+        let arg = var(&mut a, ty);
+        let args = a.push_expr_slice(&[arg]);
+        let call = a.push_untyped_expr(E::Call { callee, args }, S);
+        let result = tc.synth(&mut a, call);
+        if ty == u {
+            assert_eq!(result, Ok(T::VOID));
+            let E::Call { args, .. } = a.expr(call).kind else {
+                panic!()
+            };
+            assert!(matches!(a.expr(a.get_expr_slice(args)[0]).kind,
+                E::Cast {kind:CastKind::LValueToRValue, src, ..} if src == arg));
+        } else {
+            assert!(
+                matches!(result,Err(TypeError::InvalidConversion {from,to,..}) if from == ty && to == u)
+            );
+        }
+    }
+}

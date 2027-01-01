@@ -431,3 +431,48 @@ fn unions_propagate_flexible_array_constraints_and_empty_member_addresses() {
         .unwrap();
     assert_eq!(t.field_offset(d, 0), Some(4));
 }
+
+#[test]
+fn transparent_union_requires_equal_sized_members_not_equal_alignment() {
+    let mut t = T::default();
+    for mut spec in [
+        R::c_union(None, vec![]),
+        R::c_struct(None, vec![M::field("x", T::I32)]),
+        R::cxx_class(None, vec![], vec![M::field("x", T::I32)]),
+    ] {
+        spec.is_transparent_union = true;
+        assert_eq!(
+            t.register_record(spec),
+            Err(LayoutError::TransparentUnionRequiresNonEmptyUnion)
+        );
+    }
+    let mut spec = R::c_union(
+        None,
+        vec![
+            M::field("x", T::I64),
+            M::field("y", T::I64),
+            M::field("z", T::F32),
+        ],
+    );
+    let (_, ordinary) = t.register_record(spec.clone()).unwrap();
+    assert!(t.transparent_union_layout(ordinary).is_none());
+    spec.is_transparent_union = true;
+    let (rid, u) = t.declare_record(None, RecordKind::CUnion);
+    assert_eq!(
+        t.complete_record(rid, spec.clone()),
+        Err(LayoutError::TransparentUnionSizeMismatch {
+            member_index: 2,
+            expected: 8,
+            actual: 4,
+        })
+    );
+    assert!(!t.record_def(rid).is_complete());
+    assert!(t.transparent_union_layout(u).is_none());
+    let low = t.apply_gnu_typedef_align(T::I64, 1).unwrap();
+    spec.members = vec![M::field("low", low), M::field("normal", T::F64)];
+    t.complete_record(rid, spec).unwrap();
+    let layout = t.transparent_union_layout(u).unwrap();
+    assert_eq!(layout.member_type(0), Some(low));
+    assert_eq!(layout.member_type(1), Some(T::F64));
+    assert_eq!((layout.align, layout.total_size), (8, 8));
+}

@@ -223,6 +223,12 @@ pub enum LayoutError {
     DuplicateBaseRecord(RecordId),
     UnionCannotHaveBases,
     UnionCannotBePolymorphic,
+    TransparentUnionRequiresNonEmptyUnion,
+    TransparentUnionSizeMismatch {
+        member_index: u32,
+        expected: u64,
+        actual: u64,
+    },
     FlexibleArrayNotLastMember,
     FlexibleArrayInUnion,
     FlexibleArrayInAggregate(CirTypeId),
@@ -256,6 +262,17 @@ impl core::fmt::Display for LayoutError {
             Self::UnionCannotBePolymorphic => {
                 write!(f, "a `union` cannot declare virtual functions")
             }
+            Self::TransparentUnionRequiresNonEmptyUnion => {
+                write!(f, "`transparent_union` requires a non-empty union")
+            }
+            Self::TransparentUnionSizeMismatch {
+                member_index,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "`transparent_union` member {member_index} has size {actual}, expected {expected} bytes"
+            ),
             Self::FlexibleArrayNotLastMember => {
                 write!(f, "flexible array member must be the final field of a non-empty struct")
             }
@@ -303,6 +320,12 @@ pub enum CirType {
     /// Floating-point scalar (`16` `fp16`/`bf16`, `32` `f32`, `64` `f64`, `80` `x87`, `128` `binary128`).
     Float {
         bits: u16,
+        format: FloatFormat,
+    },
+    /// C99 `_Complex`: two consecutive objects of the corresponding real type,
+    /// real part first (C11 §6.2.5p13). `elem_bits` is precision, not storage size.
+    Complex {
+        elem_bits: u16,
         format: FloatFormat,
     },
     /// C++11 `std::nullptr_t` / C23 `nullptr_t`.
@@ -510,6 +533,8 @@ impl RecordMemberSpec {
 pub struct RecordSpec {
     pub name: Option<String>,
     pub kind: RecordKind,
+    /// GNU `transparent_union`: normal union storage, first-member calling convention.
+    pub is_transparent_union: bool,
     pub bases: Vec<BaseSpec>,
     pub members: Vec<RecordMemberSpec>,
     pub packed: bool,
@@ -523,6 +548,7 @@ impl RecordSpec {
         Self {
             name: name.map(str::to_owned),
             kind: RecordKind::CStruct,
+            is_transparent_union: false,
             bases: Vec::new(),
             members,
             packed: false,
@@ -536,6 +562,7 @@ impl RecordSpec {
         Self {
             name: name.map(str::to_owned),
             kind: RecordKind::CUnion,
+            is_transparent_union: false,
             bases: Vec::new(),
             members,
             packed: false,
@@ -554,6 +581,7 @@ impl RecordSpec {
         Self {
             name: name.map(str::to_owned),
             kind: RecordKind::CxxClass,
+            is_transparent_union: false,
             bases,
             members,
             packed: false,
@@ -662,6 +690,16 @@ pub struct RecordLayout {
     pub empty_subobject_offsets: Vec<(RecordId, u64)>,
     /// Prefix of `empty_subobject_offsets` belonging to the non-virtual part.
     pub non_virtual_empty_count: usize,
+}
+
+impl RecordLayout {
+    /// Type at a source-order index into `member_order`, including bitfields.
+    pub fn member_type(&self, index: usize) -> Option<CirTypeId> {
+        Some(match *self.member_order.get(index)? {
+            RecordMemberIndex::Field(i) => self.fields[i as usize].ty,
+            RecordMemberIndex::Bitfield(i) => self.bitfields[i as usize].storage_ty,
+        })
+    }
 }
 
 /// The location of an indirect primary is relative to its first owner in graph
@@ -792,6 +830,8 @@ impl Placement {
 pub struct RecordDef {
     pub name: Option<String>,
     pub kind: RecordKind,
+    /// GNU `transparent_union`: normal union storage, first-member calling convention.
+    pub is_transparent_union: bool,
     pub special_members: RecordSpecialMembers,
     /// True if this record or any base/field transitively has non-trivial copy/move/dtor for ABI calls.
     pub has_nontrivial_copy_or_dtor: bool,
@@ -983,6 +1023,7 @@ impl CirTypeTable {
                 quals,
                 align_override,
             } => self.intern_qualified_with_align(base, quals, align_override),
+            CirType::Complex { elem_bits, format } => self.intern_complex(elem_bits, format),
             other => self.intern_raw(other),
         }
     }
@@ -1005,6 +1046,26 @@ impl CirTypeTable {
     #[inline]
     pub fn intern_float_with_format(&mut self, bits: u16, format: FloatFormat) -> CirTypeId {
         self.intern_raw(CirType::Float { bits, format })
+    }
+
+    /// Intern the real counterpart as well so layout, ABI and read-only passes
+    /// can project either component without mutating the type table.
+    pub fn intern_complex(&mut self, elem_bits: u16, format: FloatFormat) -> CirTypeId {
+        self.intern_float_with_format(elem_bits, format);
+        self.intern_raw(CirType::Complex { elem_bits, format })
+    }
+
+    /// Unqualified corresponding real type (C11 §6.2.5p12).
+    pub fn complex_element_ty(&self, ty: CirTypeId) -> Option<CirTypeId> {
+        let CirType::Complex { elem_bits, format } = *self.get(self.non_ref_unqualified(ty)) else {
+            return None;
+        };
+        Some(
+            self.intern_map[&CirType::Float {
+                bits: elem_bits,
+                format,
+            }],
+        )
     }
 
     #[inline]
@@ -1266,6 +1327,7 @@ impl CirTypeTable {
         self.records.push(RecordDef {
             name,
             kind,
+            is_transparent_union: false,
             special_members: RecordSpecialMembers::default(),
             has_nontrivial_copy_or_dtor: false,
             layout: None,
@@ -1315,6 +1377,9 @@ impl CirTypeTable {
             && !a.bytes().is_power_of_two()
         {
             return Err(LayoutError::InvalidAlignmentPowerOfTwo(a.bytes()));
+        }
+        if spec.is_transparent_union && !spec.kind.is_union() {
+            return Err(LayoutError::TransparentUnionRequiresNonEmptyUnion);
         }
         if spec.kind.is_union() {
             if !spec.bases.is_empty() {
@@ -1414,6 +1479,25 @@ impl CirTypeTable {
             self.compute_struct_or_class_layout(&spec, backend)?
         };
 
+        // Validate *member* sizes, not the padded union size. Keep ordinary
+        // maximum-member alignment even when the first member is under-aligned.
+        if spec.is_transparent_union {
+            let first = layout
+                .member_type(0)
+                .ok_or(LayoutError::TransparentUnionRequiresNonEmptyUnion)?;
+            let expected = self.size_of(first);
+            for i in 1..layout.member_order.len() {
+                let actual = self.size_of(layout.member_type(i).unwrap());
+                if actual != expected {
+                    return Err(LayoutError::TransparentUnionSizeMismatch {
+                        member_index: i as u32,
+                        expected,
+                        actual,
+                    });
+                }
+            }
+        }
+
         layout.has_flexible_array |= contains_fam;
         if layout.vptr_offset.is_some() {
             special_members.has_nontrivial_copy_ctor = true;
@@ -1424,6 +1508,7 @@ impl CirTypeTable {
         let rec = &mut self.records[rid.0 as usize];
         rec.name = spec.name;
         rec.kind = spec.kind;
+        rec.is_transparent_union = spec.is_transparent_union;
         rec.special_members = special_members;
         rec.has_nontrivial_copy_or_dtor = nontrivial_for_calls;
         rec.layout = Some(layout);
@@ -2103,6 +2188,17 @@ impl CirTypeTable {
         }
     }
 
+    /// Member selection for GNU transparent-union call arguments. A reference
+    /// or pointer to such a union is *not* itself a transparent union.
+    pub fn transparent_union_layout(&self, ty: CirTypeId) -> Option<&RecordLayout> {
+        let def = self.record_def(self.as_record_id(ty)?);
+        if def.is_transparent_union {
+            def.layout.as_ref()
+        } else {
+            None
+        }
+    }
+
     /// Find an unambiguous base subobject. Visit each virtual root once at the
     /// most-derived offset, not at its placement in a standalone intermediate base.
     pub fn derived_to_base_offset(&self, derived: RecordId, target_base: RecordId) -> Option<u64> {
@@ -2210,6 +2306,7 @@ impl CirTypeTable {
                 FloatFormat::X87Extended => 16,
                 FloatFormat::Ieee | FloatFormat::BFloat16 => u64::from(bits / 8).max(1),
             },
+            CirType::Complex { .. } => 2 * self.size_of(self.complex_element_ty(ty).unwrap()),
             CirType::NullPtr
             | CirType::Ptr { .. }
             | CirType::Ref { .. }
@@ -2249,7 +2346,11 @@ impl CirTypeTable {
         match *self.get(ty) {
             CirType::Void | CirType::Bool | CirType::Func(_) => 1,
             CirType::Int { bits, .. } => u32::from(bits / 8).clamp(1, 16),
-            CirType::Float { bits, format } => match format {
+            CirType::Float { bits, format }
+            | CirType::Complex {
+                elem_bits: bits,
+                format,
+            } => match format {
                 FloatFormat::X87Extended => 16,
                 FloatFormat::Ieee | FloatFormat::BFloat16 => u32::from(bits / 8).clamp(1, 16),
             },
@@ -2356,8 +2457,21 @@ impl CirTypeTable {
     }
 
     #[inline]
-    pub fn is_arithmetic(&self, ty: CirTypeId) -> bool {
+    pub fn is_complex(&self, ty: CirTypeId) -> bool {
+        matches!(
+            *self.get(self.non_ref_unqualified(ty)),
+            CirType::Complex { .. }
+        )
+    }
+
+    #[inline]
+    pub fn is_real(&self, ty: CirTypeId) -> bool {
         self.is_integral_or_unscoped_enum(ty) || self.is_float(ty)
+    }
+
+    #[inline]
+    pub fn is_arithmetic(&self, ty: CirTypeId) -> bool {
+        self.is_real(ty) || self.is_complex(ty)
     }
 
     #[inline]
@@ -2383,6 +2497,7 @@ impl CirTypeTable {
             CirType::Bool
                 | CirType::Int { .. }
                 | CirType::Float { .. }
+                | CirType::Complex { .. }
                 | CirType::NullPtr
                 | CirType::Ptr { .. }
                 | CirType::Enum(_)
