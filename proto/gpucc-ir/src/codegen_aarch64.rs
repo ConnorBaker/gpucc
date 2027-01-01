@@ -19,11 +19,11 @@ use crate::elf_obj::{
     R_AARCH64_CALL26, R_AARCH64_LD64_GOT_LO12_NC,
 };
 use crate::eh_tables::{emit_unwind_sections, resolve_call_sites, FuncUnwind};
-use crate::hir::{AapcsSmallRet, GlobalSectionKind, SmallStructRetDesc, SymLinkage};
+use crate::hir::{AapcsSmallRet, SmallStructRetDesc, SymLinkage};
 use gpucc_ehframe::{Arch as EhArch, FrameUnwindPlan, PrologueOffsets};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
-use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
+use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, TlsModel, NO_VREG};
 use crate::simd::{
     unpack_shuffle32, unpack_simd_bin, unpack_simd_lane_idx, unpack_simd_ternary,
     unpack_simd_unary, SimdBinOp, SimdLaneKind, SimdTernaryOp, SimdUnaryOp,
@@ -95,6 +95,8 @@ pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
     )?;
 
     let mut obj = Elf64ObjectBuilder::new(EM_AARCH64);
+    obj.data_sections = module.data_sections;
+    let tls_models = module.tls_models(pic);
     for ext in &module.externs {
         if !ext.name.starts_with("__gpucc_") {
             obj.externs.push(ext.name.clone());
@@ -111,7 +113,7 @@ pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
         }
     }
     for g in &module.globals {
-        if g.section != GlobalSectionKind::Extern && g.linkage == SymLinkage::Local {
+        if !g.section.is_extern() && g.linkage == SymLinkage::Local {
             local_syms.insert(g.name.as_str());
         }
     }
@@ -149,7 +151,7 @@ pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
 
     let sections: Vec<(FuncSection, FuncUnwind)> = backend
         .parallel_compile_items(&module.funcs, |_, func| {
-            emit_aarch64_function(func, &rodata_str_ids, pic, &local_syms)
+            emit_aarch64_function(func, &rodata_str_ids, pic, &local_syms, &tls_models)
         })
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
@@ -518,11 +520,63 @@ fn emit_aarch64_small_struct_call_capture(
     }
 }
 
+/// TLSDESC has a special calling convention: the resolver preserves the
+/// allocated registers. x0 (result), x1 (resolver) and x17 are not allocated.
+fn emit_tls_addr(
+    code: &mut Vec<u8>,
+    relocs: &mut Vec<TextReloc>,
+    sym: &str,
+    model: TlsModel,
+    rd: u8,
+) {
+    use object::elf::*;
+    let mut emit = |code: &mut Vec<u8>, insn, r_type| {
+        relocs.push(TextReloc {
+            offset: code.len() as u64,
+            r_type,
+            target: RelocTarget::Symbol(sym.to_owned()),
+            addend: 0,
+        });
+        push_u32(code, insn);
+    };
+    let mrs_tp = 0xD53B_D040 | u32::from(rd); // mrs xD, tpidr_el0
+    let offset_reg = match model {
+        TlsModel::LocalExec => {
+            push_u32(code, mrs_tp);
+            let add = enc_add_imm(true, rd, rd, 0);
+            emit(code, add | (1 << 22), R_AARCH64_TLSLE_ADD_TPREL_HI12);
+            emit(code, add, R_AARCH64_TLSLE_ADD_TPREL_LO12_NC);
+            return;
+        }
+        TlsModel::InitialExec => {
+            let off = SCRATCH1;
+            emit(code, 0x9000_0000 | u32::from(off), R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21);
+            emit(code, enc_ldr_u64(off, off, 0), R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC);
+            off
+        }
+        TlsModel::Descriptor => {
+            // Keep the canonical adrp/ldr/add/blr quartet contiguous for relaxation.
+            emit(code, 0x9000_0000, R_AARCH64_TLSDESC_ADR_PAGE21);
+            emit(code, enc_ldr_u64(1, 0, 0), R_AARCH64_TLSDESC_LD64_LO12);
+            emit(code, enc_add_imm(true, 0, 0, 0), R_AARCH64_TLSDESC_ADD_LO12);
+            emit(code, 0xD63F_0020, R_AARCH64_TLSDESC_CALL); // blr x1
+            0
+        }
+    };
+    push_u32(code, mrs_tp);
+    // add xD, xD, xOffset
+    push_u32(
+        code,
+        0x8B00_0000 | (u32::from(offset_reg) << 16) | (u32::from(rd) << 5) | u32::from(rd),
+    );
+}
+
 fn emit_aarch64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &std::collections::HashSet<&str>,
+    tls_models: &rustc_hash::FxHashMap<&str, TlsModel>,
 ) -> Result<(FuncSection, FuncUnwind), String> {
     let raw_liveness = func
         .liveness
@@ -663,10 +717,12 @@ fn emit_aarch64_function(
 
     let is_variadic_fn = func.call_symbols.iter().any(|s| s == "__gpucc_va_start");
     let has_calls = is_variadic_fn
-        || func
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, MirOp::Call | MirOp::CallIndirect));
+        || func.insts.iter().any(|i| {
+            matches!(i.op, MirOp::Call | MirOp::CallIndirect)
+                // TLSDESC uses BLR. Even an otherwise frameless function must save x30.
+                || (pic && i.op == MirOp::SymbolAddr
+                    && tls_models.contains_key(func.call_symbols[i.src0 as usize].as_str()))
+        });
     let is_frameless_leaf = !has_calls
         && nsaa_slots == 0
         && func.stack_slots.is_empty()
@@ -865,6 +921,7 @@ fn emit_aarch64_function(
                 rodata_str_ids,
                 pic,
                 local_syms,
+                tls_models,
                 &mut call_ngrn,
                 &mut call_nsrn,
                 &mut call_stack_idx,
@@ -1043,6 +1100,7 @@ fn emit_aarch64_inst(
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &std::collections::HashSet<&str>,
+    tls_models: &rustc_hash::FxHashMap<&str, TlsModel>,
     call_ngrn: &mut u8,
     call_nsrn: &mut u8,
     call_stack_idx: &mut u32,
@@ -1109,7 +1167,9 @@ fn emit_aarch64_inst(
         MirOp::SymbolAddr => {
             let rd = dst_gpr(frame, inst.dst, SCRATCH0);
             let sym = &func.call_symbols[inst.src0 as usize];
-            if pic && !local_syms.contains(sym.as_str()) {
+            if let Some(&model) = tls_models.get(sym.as_str()) {
+                emit_tls_addr(code, relocs, sym, model, rd);
+            } else if pic && !local_syms.contains(sym.as_str()) {
                 // `-fPIC` GOT load: `adrp xD, :got:sym` + `ldr xD, [xD, :got_lo12:sym]`
                 let adrp_off = code.len() as u64;
                 push_u32(code, 0x9000_0000 | (rd as u32));

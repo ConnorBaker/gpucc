@@ -14,11 +14,11 @@ use crate::elf_obj::{
     Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_X86_64, R_X86_64_GOTPCREL,
     R_X86_64_PC32, R_X86_64_PLT32,
 };
-use crate::hir::{GlobalSectionKind, SmallStructRetDesc, SymLinkage};
+use crate::hir::{SmallStructRetDesc, SymLinkage};
 use gpucc_ehframe::{Arch as EhArch, FrameUnwindPlan, PrologueOffsets};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
-use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
+use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, TlsModel, NO_VREG};
 use crate::simd::{
     unpack_shuffle32, unpack_simd_bin, unpack_simd_lane_idx, unpack_simd_ternary,
     unpack_simd_unary, SimdBinOp, SimdLaneKind, SimdTernaryOp, SimdUnaryOp,
@@ -109,6 +109,8 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
     )?;
 
     let mut obj = Elf64ObjectBuilder::new(EM_X86_64);
+    obj.data_sections = module.data_sections;
+    let tls_models = module.tls_models(pic);
     for ext in &module.externs {
         if !ext.name.starts_with("__gpucc_") {
             obj.externs.push(ext.name.clone());
@@ -125,7 +127,7 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
         }
     }
     for g in &module.globals {
-        if g.section != GlobalSectionKind::Extern && g.linkage == SymLinkage::Local {
+        if !g.section.is_extern() && g.linkage == SymLinkage::Local {
             local_syms.insert(g.name.as_str());
         }
     }
@@ -163,7 +165,7 @@ pub fn emit_x86_64_elf_with_asm<B: ComputeBackend>(
 
     let sections: Vec<(FuncSection, FuncUnwind)> = backend
         .parallel_compile_items(&module.funcs, |_, func| {
-            emit_x86_64_function(func, &rodata_str_ids, pic, &local_syms)
+            emit_x86_64_function(func, &rodata_str_ids, pic, &local_syms, &tls_models)
         })
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
@@ -452,11 +454,57 @@ fn x86_64_dwarf_gpr(reg: u8) -> u16 {
     }
 }
 
+fn emit_tls_addr(
+    code: &mut Vec<u8>,
+    relocs: &mut Vec<TextReloc>,
+    sym: &str,
+    model: TlsModel,
+    rd: u8,
+) {
+    use object::elf::*;
+    let mut reloc = |offset, r_type, addend| {
+        relocs.push(TextReloc {
+            offset, r_type, addend,
+            target: RelocTarget::Symbol(sym.to_owned()),
+        });
+    };
+    match model {
+        TlsModel::LocalExec => {
+            // movq %fs:0, %rax; leaq sym@tpoff(%rax), %rd
+            code.extend_from_slice(&[0x64, 0x48, 0x8B, 0x04, 0x25, 0, 0, 0, 0]);
+            emit_rex(code, true, rd, RAX);
+            code.extend_from_slice(&[0x8D, 0x80 | ((rd & 7) << 3)]);
+            reloc(code.len() as u64, R_X86_64_TPOFF32, 0);
+            code.extend_from_slice(&[0; 4]);
+            return;
+        }
+        TlsModel::InitialExec => {
+            // movq sym@gottpoff(%rip), %rax
+            code.extend_from_slice(&[0x48, 0x8B, 0x05]);
+            reloc(code.len() as u64, R_X86_64_GOTTPOFF, -4);
+            code.extend_from_slice(&[0; 4]);
+        }
+        TlsModel::Descriptor => {
+            // gnu2: leaq sym@tlsdesc(%rip), %rax; call *sym@tlscall(%rax).
+            // Unlike __tls_get_addr, the resolver preserves all but %rax and flags.
+            code.extend_from_slice(&[0x48, 0x8D, 0x05]);
+            reloc(code.len() as u64, R_X86_64_GOTPC32_TLSDESC, -4);
+            code.extend_from_slice(&[0; 4]);
+            reloc(code.len() as u64, R_X86_64_TLSDESC_CALL, 0);
+            code.extend_from_slice(&[0xFF, 0x10]);
+        }
+    }
+    // addq %fs:0, %rax
+    code.extend_from_slice(&[0x64, 0x48, 0x03, 0x04, 0x25, 0, 0, 0, 0]);
+    emit_mov_reg(code, true, rd, RAX);
+}
+
 fn emit_x86_64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &std::collections::HashSet<&str>,
+    tls_models: &rustc_hash::FxHashMap<&str, TlsModel>,
 ) -> Result<(FuncSection, FuncUnwind), String> {
     let raw_liveness = func
         .liveness
@@ -718,6 +766,7 @@ fn emit_x86_64_function(
                 rodata_str_ids,
                 pic,
                 local_syms,
+                tls_models,
                 &mut call_int_i,
                 &mut call_xmm_i,
                 &mut call_stack_m,
@@ -849,6 +898,7 @@ fn emit_x86_64_inst(
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &std::collections::HashSet<&str>,
+    tls_models: &rustc_hash::FxHashMap<&str, TlsModel>,
     call_int_i: &mut usize,
     call_xmm_i: &mut u8,
     call_stack_m: &mut u32,
@@ -899,7 +949,9 @@ fn emit_x86_64_inst(
             let rd = x86_dst_gpr(frame, inst.dst, R10);
             let rex = 0x48 | (((rd >> 3) & 1) << 2);
             let modrm = ((rd & 7) << 3) | 0b101;
-            if pic && !local_syms.contains(sym.as_str()) {
+            if let Some(&model) = tls_models.get(sym.as_str()) {
+                emit_tls_addr(code, relocs, sym, model, rd);
+            } else if pic && !local_syms.contains(sym.as_str()) {
                 // `-fPIC`: `movq sym@GOTPCREL(%rip), %rD`
                 code.extend_from_slice(&[rex, 0x8B, modrm]);
                 let disp_off = code.len() as u64;

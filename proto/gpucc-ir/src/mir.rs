@@ -746,7 +746,11 @@ pub struct MirExtern {
 #[derive(Clone, Debug)]
 pub struct MirModule {
     pub funcs: Vec<MirFunc>,
+    /// Object definitions and extern declarations. `section` carries TLS storage
+    /// through the host/device split, including any host asm symbol renames.
     pub globals: Vec<HirGlobalVar>,
+    /// Emit a separate `.tdata.<name>` / `.tbss.<name>` for each TLS definition.
+    pub data_sections: bool,
     pub externs: Vec<MirExtern>,
     pub rodata_strings: Vec<String>,
     pub const_vars: Vec<MirConstVar>,
@@ -762,7 +766,48 @@ pub struct MirModule {
     pub unwind_tables: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TlsModel {
+    LocalExec,
+    InitialExec,
+    Descriptor,
+}
+
 impl MirModule {
+    /// Select once per object, not per `SymbolAddr`. A PIC object may become a
+    /// dlopen'd DSO, even for internal definitions. The linker can relax the
+    /// descriptor sequence when this is actually an executable.
+    pub(crate) fn tls_models(&self, pic: bool) -> FxHashMap<&str, TlsModel> {
+        let mut models = FxHashMap::default();
+        for g in &self.globals {
+            if g.section.is_tls() {
+                let model = if pic {
+                    TlsModel::Descriptor
+                } else if g.section.is_extern() {
+                    TlsModel::InitialExec
+                } else {
+                    TlsModel::LocalExec
+                };
+                models.insert(g.name.as_str(), model);
+            }
+        }
+        // An alias is a definition even though its source declaration was extern.
+        if !models.is_empty() {
+            loop {
+                let count = models.len();
+                for alias in &self.symbol_aliases {
+                    if !alias.is_symver && let Some(&model) = models.get(alias.target_name.as_str()) {
+                        models.insert(alias.alias_name.as_str(), model);
+                    }
+                }
+                if count == models.len() {
+                    break;
+                }
+            }
+        }
+        models
+    }
+
     /// Deterministic 64-bit FNV-1a fingerprint of this module's code and `__constant__` data.
     ///
     /// Used to derive module-unique device symbols for `static __global__` kernels (see
@@ -959,6 +1004,7 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
     MirModule {
         funcs,
         globals: hir.globals.clone(),
+        data_sections: false,
         externs,
         rodata_strings: hir.rodata_strings.clone(),
         const_vars,
@@ -1082,6 +1128,7 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
         host: MirModule {
             funcs: host_funcs,
             globals: module.globals.clone(),
+            data_sections: module.data_sections,
             externs: host_externs,
             rodata_strings: module.rodata_strings.clone(),
             const_vars: Vec::new(),
@@ -1097,6 +1144,7 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
         device: MirModule {
             funcs: device_funcs,
             globals: Vec::new(),
+            data_sections: false,
             externs: device_externs,
             rodata_strings: Vec::new(),
             const_vars: module.const_vars.clone(),

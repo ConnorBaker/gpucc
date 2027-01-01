@@ -16,12 +16,13 @@ use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::{
     decode_concatenated_string_tokens, deduce_unsized_array_bound, default_variadic_arg_type,
     enum_head_has_inline_body, eval_const_int_tokens, eval_offsetof_designator,
-    import_type_from_table, infer_typeof_expr_src, lookup_leading_typedef_alignment,
+    global_base_spec, import_type_from_table, infer_typeof_expr_src, is_tls_specifier,
+    lookup_leading_typedef_alignment,
     parse_aggregate_members, parse_c99_declarator, parse_c99_param_declarator, parse_enum_def,
     parse_globals_with_base, parse_local_static_global, parse_sub_declarator_with_base,
     parse_top_level_global, parse_typedef_decl, prepend_agg_layout_attrs, promote_c99_integer,
     resolve_builtin_c99_type, split_brace_init_items, split_item_designator_eq,
-    try_match_agg_inline_def, usual_arithmetic_type, BitIntrinsicKind,
+    try_match_agg_inline_def, usual_arithmetic_type, BitIntrinsicKind, GlobalStorage,
 };
 use crate::cuda_abi::{
     lookup_builtin_cuda_constant, parse_inline_ptx_asm_spans, resolve_builtin_cudart_host_func,
@@ -2107,6 +2108,19 @@ pub enum GlobalSectionKind {
     Bss,
     Rodata,
     Extern,
+    Tdata,
+    Tbss,
+    TlsExtern,
+}
+
+impl GlobalSectionKind {
+    pub fn is_tls(self) -> bool {
+        matches!(self, Self::Tdata | Self::Tbss | Self::TlsExtern)
+    }
+
+    pub fn is_extern(self) -> bool {
+        matches!(self, Self::Extern | Self::TlsExtern)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -2308,7 +2322,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
 
     // Apply `__attribute__((weak))` across prototypes and definitions of functions, globals, and aliases.
     for g in &mut globals {
-        if g.section != GlobalSectionKind::Extern
+        if !g.section.is_extern()
             && g.linkage != SymLinkage::Local
             && attr_book.weak_syms.contains(&g.name)
         {
@@ -2333,7 +2347,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         }
     }
 
-    // Deduplicate `extern` global declarations that also have a concrete definition or alias in the batch.
+    // Collect global types before dropping externs, including declarations of aliases.
     let aliased_names: FxHashSet<String> = attr_book
         .symbol_aliases
         .iter()
@@ -2342,24 +2356,13 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         .collect();
     let defined_globals: FxHashSet<String> = globals
         .iter()
-        .filter(|g| g.section != GlobalSectionKind::Extern)
+        .filter(|g| !g.section.is_extern())
         .map(|g| g.name.clone())
         .collect();
     let mut global_tys: FxHashMap<String, TypeId> = FxHashMap::default();
     for g in &globals {
         global_tys.insert(g.name.clone(), g.ty);
     }
-
-    let mut seen_ext_globals = FxHashSet::default();
-    globals.retain(|g| {
-        if g.section == GlobalSectionKind::Extern {
-            !defined_globals.contains(&g.name)
-                && !aliased_names.contains(&g.name)
-                && seen_ext_globals.insert(g.name.clone())
-        } else {
-            true
-        }
-    });
 
     // Collect function signature map (both extern prototypes and concrete functions) for type checking.
     let mut func_sigs: FxHashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)> =
@@ -2680,7 +2683,9 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
             );
         }
         for g in item.local_static_globals {
-            global_tys.insert(g.name.clone(), g.ty);
+            if !g.section.is_extern() {
+                global_tys.insert(g.name.clone(), g.ty);
+            }
             globals.push(g);
         }
         if !item.local_strings.is_empty() {
@@ -2859,7 +2864,9 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 );
             }
             for g in item.local_static_globals {
-                global_tys.insert(g.name.clone(), g.ty);
+                if !g.section.is_extern() {
+                    global_tys.insert(g.name.clone(), g.ty);
+                }
                 globals.push(g);
             }
             if !item.local_strings.is_empty() {
@@ -2888,6 +2895,22 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
             funcs.push(item.func);
         }
     }
+
+    // Block-scope extern declarations join the module during function lowering.
+    // Validate them before removing redundant extern declarations, including aliases.
+    if globals.iter().any(|g| g.section.is_tls()) {
+        validate_tls_declarations(&mut globals)?;
+    }
+    let mut seen_ext_globals = FxHashSet::default();
+    globals.retain(|g| {
+        if g.section.is_extern() {
+            !defined_globals.contains(&g.name)
+                && !aliased_names.contains(&g.name)
+                && seen_ext_globals.insert(g.name.clone())
+        } else {
+            true
+        }
+    });
 
     let monomorph_stats = MonomorphStats {
         total_call_sites: total_template_call_sites,
@@ -2922,6 +2945,54 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         ctors: attr_book.ctors,
         dtors: attr_book.dtors,
     })
+}
+
+/// All declarations of a TLS object must agree on storage duration (C11
+/// 6.7.1p3). As for ordinary objects, a file-scope tentative definition may be
+/// repeated or superseded by a single initialized definition (6.9.2p2).
+fn validate_tls_declarations(globals: &mut Vec<HirGlobalVar>) -> Result<(), String> {
+    let mut tls = FxHashMap::<&str, usize>::default();
+    let mut redundant = FxHashSet::default();
+    for (i, g) in globals.iter().enumerate().filter(|(_, g)| g.section.is_tls()) {
+        let prev = tls.entry(&g.name).or_insert(i);
+        let old = &globals[*prev];
+        if old.section.is_extern() {
+            *prev = i;
+        } else if *prev != i && !g.section.is_extern() {
+            if g.ty != old.ty || g.linkage != old.linkage {
+                return Err(format!("conflicting definitions of thread-local `{}`", g.name));
+            }
+            if g.init_bytes.is_empty() {
+                redundant.insert(i);
+            } else if old.init_bytes.is_empty() {
+                redundant.insert(*prev);
+                *prev = i;
+            } else {
+                return Err(format!("redefinition of thread-local `{}`", g.name));
+            }
+        }
+    }
+    for g in &*globals {
+        if !g.section.is_tls() && tls.contains_key(g.name.as_str()) {
+            return Err(format!("conflicting thread-local declarations for `{}`", g.name));
+        }
+        // A TLS address is a runtime value, not an ELF absolute address constant.
+        for rel in &g.relocs {
+            if tls.contains_key(rel.symbol.as_str()) {
+                return Err(format!("address of thread-local `{}` is not constant", rel.symbol));
+            }
+        }
+    }
+    let mut idx = 0;
+    globals.retain_mut(|g| {
+        if g.section == GlobalSectionKind::Tbss {
+            g.init_bytes = Vec::new();
+        }
+        let keep = !redundant.contains(&idx);
+        idx += 1;
+        keep
+    });
+    Ok(())
 }
 
 /// Merge function-local types (`Array`, `FnPtr`, local `struct`/`union`) created during parallel
@@ -3359,8 +3430,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     semi,
                     ety,
                     false,
-                    false,
-                    SymLinkage::Global,
+                    GlobalStorage::parse(tu.src, &tu.tokens, &tu.dyck, i, semi, false)?,
                     None,
                     types,
                     globals,
@@ -3421,8 +3491,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     semi,
                     agg_tid,
                     false,
-                    false,
-                    SymLinkage::Global,
+                    GlobalStorage::parse(tu.src, &tu.tokens, &tu.dyck, i, semi, false)?,
                     None,
                     types,
                     globals,
@@ -3559,7 +3628,10 @@ fn scan_top_level_items<B: ComputeBackend>(
         // Also support `[static|extern] [const|volatile] struct/union/enum [Tag] { ... } g_var [= ...], ...;` at top level!
         let mut agg_kw = i;
         let mut base_is_const = false;
-        while agg_kw < n && matches!(tu.tokens.kinds[agg_kw], TokKind::KwConst | TokKind::KwVolatile)
+        while agg_kw < n
+            && (matches!(tu.tokens.kinds[agg_kw], TokKind::KwConst | TokKind::KwVolatile
+                | TokKind::KwStatic | TokKind::KwExtern)
+                || is_tls_specifier(tu.src, &tu.tokens, agg_kw))
         {
             if tu.tokens.kinds[agg_kw] == TokKind::KwConst {
                 base_is_const = true;
@@ -3586,8 +3658,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     semi,
                     ety,
                     base_is_const,
-                    has_extern,
-                    linkage,
+                    GlobalStorage::parse(tu.src, &tu.tokens, &tu.dyck, decl_full_start, semi, false)?,
                     lead_decl_attrs.aligned,
                     types,
                     globals,
@@ -3648,8 +3719,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     semi,
                     agg_tid,
                     base_is_const,
-                    has_extern,
-                    linkage,
+                    GlobalStorage::parse(tu.src, &tu.tokens, &tu.dyck, decl_full_start, semi, false)?,
                     lead_decl_attrs.aligned,
                     types,
                     globals,
@@ -3777,6 +3847,9 @@ fn scan_top_level_items<B: ComputeBackend>(
             || first_top_lparen.is_none()
             || is_fn_ptr_var;
 
+        let storage = GlobalStorage::parse(
+            tu.src, &tu.tokens, &tu.dyck, decl_full_start, top_end, false,
+        )?;
         if is_global_var {
             if tu.tokens.kinds[top_end] != TokKind::Semi {
                 return Err("expected `;` after global variable declaration".to_string());
@@ -3797,8 +3870,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                 &tu.dyck,
                 i,
                 top_end,
-                has_extern,
-                linkage,
+                storage,
                 da.aligned,
                 types,
                 globals,
@@ -3810,6 +3882,9 @@ fn scan_top_level_items<B: ComputeBackend>(
             continue;
         }
 
+        if storage.is_tls {
+            return Err("thread-local storage is only valid on objects, not functions".into());
+        }
         let first_lp = first_top_lparen.unwrap();
         // Support both `RetType fn_name(Params...)` AND macro-guarded parenthesized
         // function declarator names `RetType (fn_name)(Params...)`!
@@ -3918,6 +3993,7 @@ fn parse_qualifiers(
             TokKind::Ident if tokens.text(src, i) == "__extension__" => {
                 i += 1;
             }
+            TokKind::Ident if is_tls_specifier(src, tokens, i) => i += 1,
             TokKind::KwConst => {
                 if first_kept_const.is_none() {
                     first_kept_const = Some(i);
@@ -4291,7 +4367,6 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     ast_is_scope: Vec<bool>,
     scope_decls: Vec<FxHashMap<String, HirSymId>>,
     local_static_scopes: Vec<FxHashMap<String, (String, TypeId)>>,
-    local_extern_vars: FxHashMap<String, TypeId>,
     /// Function-entry heap pointer slots (`void *`) allocated for local 1-D C99 VLAs (`> 1024 B` fallback).
     vla_entry_heap_syms: Vec<HirSymId>,
     /// Function-scoped `__builtin_alloca` state: `(head_ptr_sym, inline_arena_sym, arena_offset_sym)`.
@@ -4746,7 +4821,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok(stmts)
     }
 
-    /// Resolve identifier to either an auto/param `Ok(HirSymId)` or a block-scoped `static` `Err((mangled_sym, ty))`
+    /// Resolve an identifier to an auto/param `Ok(HirSymId)` or block-scoped `static`/`extern` `Err((elf_name, ty))`
     /// by walking lexical parent pointers so inner scopes properly shadow outer scopes!
     fn lookup_local_binding(
         &self,
@@ -4769,10 +4844,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     }
 
     fn lookup_global_or_extern(&self, name: &str) -> Option<TypeId> {
-        self.local_extern_vars
-            .get(name)
-            .copied()
-            .or_else(|| self.ctx.global_tys.get(name).copied())
+        self.ctx.global_tys.get(name).copied()
     }
 
     fn push_op(&mut self, kind: HirOpKind, ty: TypeId) -> HirOpId {
@@ -5083,6 +5155,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
                 match self.tokens.kinds[q] {
                     TokKind::Ident if self.tokens.text(self.src, q) == "__extension__" => q += 1,
+                    TokKind::Ident if is_tls_specifier(self.src, self.tokens, q) => q += 1,
+                    TokKind::KwExtern => q += 1,
                     TokKind::KwStatic => {
                         is_local_static = true;
                         q += 1;
@@ -5146,7 +5220,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     let stmts = self.parse_inline_agg_var_decls(
                         ety,
-                        is_local_static,
+                        GlobalStorage::parse(self.src, self.tokens, self.dyck, cursor, semi, true)?,
                         is_local_const,
                         lead_local_agg_attrs.aligned,
                         after_brace,
@@ -5212,7 +5286,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     let stmts = self.parse_inline_agg_var_decls(
                         agg_tid,
-                        is_local_static,
+                        GlobalStorage::parse(self.src, self.tokens, self.dyck, cursor, semi, true)?,
                         is_local_const,
                         lead_local_agg_attrs.aligned,
                         after_agg,
@@ -5445,11 +5519,48 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok((ids, semi + 1))
     }
 
+    /// Both block extern and static objects use lexical lookup with a global
+    /// symbol. Only statics get a unique internal name.
+    fn parse_block_global(
+        &mut self,
+        start: usize,
+        end: usize,
+        base: Option<(TypeId, bool)>,
+        align: Option<u32>,
+        storage: GlobalStorage,
+        scope: HirScopeId,
+    ) -> Result<(), String> {
+        let prefix = if storage.has_extern {
+            String::new()
+        } else {
+            let id = self.local_static_counter;
+            self.local_static_counter += 1;
+            format!("__gpucc_lstat_{}_{id}_", self.ctx.fn_name)
+        };
+        let visible = self.collect_visible_local_statics(scope);
+        let (name, symbol, ty) = parse_local_static_global(
+            self.src,
+            self.tokens,
+            self.dyck,
+            start,
+            end,
+            base,
+            align,
+            storage,
+            &prefix,
+            &visible,
+            self.ctx.types,
+            self.ctx.local_static_globals,
+        )?;
+        self.register_local_static_var(name, symbol, ty, scope);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn parse_inline_agg_var_decls(
         &mut self,
         base_ty: TypeId,
-        is_local_static: bool,
+        storage: GlobalStorage,
         is_local_const: bool,
         lead_align: Option<u32>,
         start: usize,
@@ -5465,25 +5576,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 || (self.tokens.kinds[i] == TokKind::Comma && self.dyck.depth[i] == base_d);
             if is_sep {
                 if i > seg_s {
-                    if is_local_static {
-                        let sid = self.local_static_counter;
-                        self.local_static_counter += 1;
-                        let prefix = format!("__gpucc_lstat_{}_{sid}_", self.ctx.fn_name);
-                        let vis_lstats = self.collect_visible_local_statics(scope);
-                        let (orig_name, mangled_name, gty) = parse_local_static_global(
-                            self.src,
-                            self.tokens,
-                            self.dyck,
-                            seg_s,
-                            i,
-                            Some((base_ty, is_local_const)),
-                            lead_align,
-                            &prefix,
-                            &vis_lstats,
-                            self.ctx.types,
-                            self.ctx.local_static_globals,
+                    if storage.linkage == SymLinkage::Local || storage.has_extern {
+                        self.parse_block_global(
+                            seg_s, i, Some((base_ty, is_local_const)), lead_align, storage, scope,
                         )?;
-                        self.register_local_static_var(orig_name, mangled_name, gty, scope);
                     } else {
                         let seg_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
                             self.src,
@@ -5667,12 +5763,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         end: usize,
         scope: HirScopeId,
     ) -> Result<Option<Vec<HirStmtId>>, String> {
-        // Strip leading `__extension__`, `register`, `auto`, `extern`, `static`, `volatile`, `__shared__` qualifiers on local declarations
-        // (and scan past `const` so `const static T x = ...;` sets `has_static` while preserving `const` for `parse_c99_declarator`).
+        // Storage may precede or follow the type. Preserve `const` for the declarator parser.
+        let storage = GlobalStorage::parse(self.src, self.tokens, self.dyck, start, end, true)?;
+        let has_static = storage.linkage == SymLinkage::Local;
+        let has_extern = storage.has_extern;
         let mut cur_start = start;
-        let mut has_extern = false;
         let mut has_shared = false;
-        let mut has_static = false;
         let mut saw_lead_align_or_attr = false;
         let mut first_kept_const: Option<usize> = None;
         while cur_start < end {
@@ -5696,9 +5792,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         first_kept_const = Some(cur_start);
                     }
                 }
-                TokKind::KwExtern => has_extern = true,
+                TokKind::KwExtern | TokKind::KwStatic => {}
+                TokKind::Ident if is_tls_specifier(self.src, self.tokens, cur_start) => {}
                 TokKind::KwShared => has_shared = true,
-                TokKind::KwStatic => has_static = true,
                 TokKind::KwVolatile => {}
                 _ => break,
             }
@@ -5731,7 +5827,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         }
 
         // Block-scope `[extern] Ret fn(Params...);` function prototype declaration!
-        if (has_extern || !has_static) && self.tokens.kinds[end - 1] == TokKind::RParen {
+        if !storage.is_tls
+            && (has_extern || !has_static)
+            && self.tokens.kinds[end - 1] == TokKind::RParen
+        {
             let open_p = self.dyck.match_idx[end - 1] as usize;
             if open_p >= cur_start + 2 && self.tokens.kinds[open_p - 1] == TokKind::Ident {
                 let name_tok = open_p - 1;
@@ -5859,26 +5958,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
         }
 
-        // Function-local `static` variable declaration (`static T a = ..., b = ...;`) -> module-local `.data`/`.bss`/`.rodata` globals!
-        if has_static {
-            let sid0 = self.local_static_counter;
-            self.local_static_counter += 1;
-            let prefix0 = format!("__gpucc_lstat_{}_{sid0}_", self.ctx.fn_name);
-            let vis0 = self.collect_visible_local_statics(scope);
-            let (orig0, mangled0, ty0) = parse_local_static_global(
-                self.src,
-                self.tokens,
-                self.dyck,
-                cur_start,
-                first_seg_end,
-                None,
-                lead_local_attrs.aligned,
-                &prefix0,
-                &vis0,
-                self.ctx.types,
-                self.ctx.local_static_globals,
+        // Block-scope `static`/`extern` objects (with or without thread storage).
+        if has_static || has_extern {
+            self.parse_block_global(
+                cur_start, first_seg_end, None, lead_local_attrs.aligned, storage, scope,
             )?;
-            self.register_local_static_var(orig0, mangled0, ty0, scope);
 
             if !commas.is_empty() {
                 let mut base_end = first_lhs_end;
@@ -5904,9 +5988,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 {
                     base_end += 1;
                 }
-                let base_spec = try_parse_type_slice(
+                let base_spec = global_base_spec(
                     self.src,
                     self.tokens,
+                    self.dyck,
                     cur_start,
                     base_end,
                     &self.known_types,
@@ -5921,24 +6006,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 for (ci, &cpos) in commas.iter().enumerate() {
                     let seg_s = cpos + 1;
                     let seg_e = commas.get(ci + 1).copied().unwrap_or(end);
-                    let sid_k = self.local_static_counter;
-                    self.local_static_counter += 1;
-                    let prefix_k = format!("__gpucc_lstat_{}_{sid_k}_", self.ctx.fn_name);
-                    let vis_k = self.collect_visible_local_statics(scope);
-                    let (orig_k, mangled_k, ty_k) = parse_local_static_global(
-                        self.src,
-                        self.tokens,
-                        self.dyck,
+                    self.parse_block_global(
                         seg_s,
                         seg_e,
                         Some((base_ty, base_is_const)),
                         lead_local_attrs.aligned,
-                        &prefix_k,
-                        &vis_k,
-                        self.ctx.types,
-                        self.ctx.local_static_globals,
+                        storage,
+                        scope,
                     )?;
-                    self.register_local_static_var(orig_k, mangled_k, ty_k, scope);
                 }
             }
             return Ok(Some(Vec::new()));
@@ -6049,19 +6124,6 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let Some(first_decl) = first_decl_opt else {
                 return Ok(None);
             };
-            // Block-scope `extern T g_var;` -> bind to external/global symbol instead of shadowing with a stack variable!
-            if has_extern {
-                let mut ext_ty = first_decl.ty;
-                if let Some(elem) = first_decl.unsized_array_elem {
-                    ext_ty = self.ctx.types.intern_array(elem, 1);
-                }
-                self.ctx
-                    .types
-                    .value_sym_types
-                    .insert(first_decl.name.clone(), ext_ty);
-                self.local_extern_vars.insert(first_decl.name, ext_ty);
-                return Ok(Some(Vec::new()));
-            }
             let prev_syms_len = self.symbols.len();
             let sids = self.emit_local_var_decl_with_init(
                 first_decl.name,
@@ -12218,7 +12280,6 @@ fn lower_function_body<B: ComputeBackend>(
         ast_is_scope: Vec::new(),
         scope_decls: Vec::new(),
         local_static_scopes: Vec::new(),
-        local_extern_vars: FxHashMap::default(),
         vla_entry_heap_syms: Vec::new(),
         alloca_state_syms: None,
         vla_byte_sizes: FxHashMap::default(),
