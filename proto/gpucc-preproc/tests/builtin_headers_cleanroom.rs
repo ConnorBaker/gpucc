@@ -278,3 +278,107 @@ fn redteam_limits_h_three_hop_gcc_to_glibc_include_next_and_freestanding_driver_
     // Ensure `<xmmintrin.h>` bitwise float ops cast through integer vector `__gpucc_xmm_v4si` (valid GNU C).
     assert!(out_herm.text.contains("(__gpucc_xmm_v4si)"), "{}", out_herm.text);
 }
+
+#[test]
+fn neon_table_lookup_and_permutations_in_gnu_c11_and_cxx17() {
+    let src = r#"
+#include <arm_neon.h>
+#include <arm_neon.h>
+void ucx_store(void *raddr, uint64x2_t data, uint8x16_t table) {
+    *(uint8x16_t *)raddr = vqtbl1q_u8((uint8x16_t)data, table);
+}
+int64x2_t extract_s(int64x2_t a, int64x2_t b) { return vextq_s64(a, b, 1); }
+uint64x2_t extract_u(uint64x2_t a, uint64x2_t b) { return vextq_u64(a, b, 1); }
+"#;
+    for (lang, file) in [(LangMode::C11, "neon.c"), (LangMode::Cxx17, "neon.cpp")] {
+        let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
+        let out = pp.preprocess_str(src, Path::new(file)).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert!(!out.macros.keys().any(|k| k.starts_with("__GPUCC_NEON_")));
+        assert!(out.text.contains("vqtbl1q_u8((uint8x16_t)data, table)"));
+        for ty in ["int64x2_t", "uint64x2_t"] {
+            let ext = format!("__gpucc_v128_ext_bytes(({ty})(a), ({ty})(b), (1) * 8)");
+            assert!(out.text.contains(&ext), "missing {ext}");
+        }
+
+        // Use the expanded definitions, not the macro invocations in the raw header.
+        let mut defs = std::collections::HashMap::new();
+        for line in out.text.lines() {
+            if let Some(sig) = line.strip_prefix("static __inline__ ") {
+                let name = sig
+                    .split_once('(')
+                    .unwrap()
+                    .0
+                    .split_whitespace()
+                    .last()
+                    .unwrap();
+                assert!(defs.insert(name, sig).is_none(), "duplicate {name}");
+            }
+        }
+        for prefix in [
+            "vqtbl1q", "vqtbx1q", "vqtbl1", "vqtbx1", "vtbl1", "vtbx1", "vcntq",
+        ] {
+            for suffix in ["u8", "s8"] {
+                let name = format!("{prefix}_{suffix}");
+                assert!(defs.contains_key(name.as_str()), "missing {name}");
+            }
+        }
+        for suffix in ["u8", "s8", "u16", "s16", "u32", "s32", "f32"] {
+            assert!(defs.contains_key(format!("vpaddq_{suffix}").as_str()));
+            if suffix != "f32" {
+                assert!(defs.contains_key(format!("vpaddlq_{suffix}").as_str()));
+            }
+        }
+
+        // ACLE lane maps, with the second input numbered starting at `lanes`.
+        let check = |name: String, expected: Vec<usize>| {
+            let def = defs[name.as_str()];
+            let (_, args) = def.split_once("__builtin_shufflevector(").unwrap();
+            let mask: Vec<usize> = args
+                .split_once(')')
+                .unwrap()
+                .0
+                .split(',')
+                .skip(2)
+                .map(|s| s.trim().parse().unwrap())
+                .collect();
+            assert_eq!(mask, expected, "{name}");
+        };
+        for suffix in ["u8", "s8", "u16", "s16", "u32", "s32", "u64", "f32"] {
+            let bits = suffix[1..].parse::<usize>().unwrap();
+            let lanes = 128 / bits;
+            for block in [16, 32, 64] {
+                if bits < block {
+                    check(
+                        format!("vrev{block}q_{suffix}"),
+                        (0..lanes).map(|i| i ^ (block / bits - 1)).collect(),
+                    );
+                }
+            }
+            if suffix.starts_with('s') {
+                continue;
+            }
+            for half in 0..2 {
+                let part = half + 1;
+                check(
+                    format!("vzip{part}q_{suffix}"),
+                    (0..lanes)
+                        .map(|i| lanes * (i % 2) + half * lanes / 2 + i / 2)
+                        .collect(),
+                );
+                check(
+                    format!("vuzp{part}q_{suffix}"),
+                    (0..lanes).map(|i| 2 * i + half).collect(),
+                );
+                if bits < 64 {
+                    check(
+                        format!("vtrn{part}q_{suffix}"),
+                        (0..lanes)
+                            .map(|i| lanes * (i % 2) + (i & !1) + half)
+                            .collect(),
+                    );
+                }
+            }
+        }
+    }
+}

@@ -12,8 +12,8 @@
 //! - Character literals (`'a'`, `'\n'`, `'\x41'`, `'\101'`, `L'x'`, `u8'x'`, `\uXXXX`, `\UXXXXXXXX`)
 //!   typed per target and language ([`IfEvalEnv`]): plain `char` signedness, unsigned
 //!   `char16_t` / `char32_t` / `char8_t`.
-//! - `__has_cpp_attribute` / `__has_attribute` value tables ([`has_cpp_attribute_value`],
-//!   [`has_gnu_attribute_value`]).
+//! - `__has_c_attribute`, `__has_cpp_attribute`, and `__has_attribute` value tables
+//!   ([`has_c_attribute_value`], [`has_cpp_attribute_value`], [`has_gnu_attribute_value`]).
 //! - Unknown remaining identifiers evaluate to `0` per C11 §6.10.1 (`true` -> `1` in C++ modes).
 
 use std::fmt;
@@ -327,6 +327,21 @@ pub fn is_known_gnu_attribute(name: &str) -> bool {
             | "weak"
             | "weakref"
     )
+}
+
+/// Evaluate C23 `__has_c_attribute(name)` or `__has_c_attribute(scope::name)`.
+/// Unlike `__has_cpp_attribute`, GNU-only names require an explicit `gnu::` prefix.
+pub fn has_c_attribute_value(scope: Option<&str>, name: &str) -> u32 {
+    if scope.is_some() {
+        return has_gnu_attribute_value(scope, name);
+    }
+    match canonical_attribute_name(name) {
+        "deprecated" | "fallthrough" | "maybe_unused" => 201904,
+        "nodiscard" => 202003,
+        "noreturn" | "_Noreturn" => 202202,
+        "unsequenced" | "reproducible" => 202311,
+        _ => 0,
+    }
 }
 
 /// Evaluate `__has_cpp_attribute(scope::name)` / `__has_cpp_attribute(name)`.

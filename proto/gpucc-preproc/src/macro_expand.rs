@@ -19,8 +19,8 @@
 //!     active-expansion-stack semantics: a macro is disabled only while its own replacement
 //!     list is being rescanned, and only identifiers met while their macro is disabled are
 //!     painted (so `DEFER` / `EVAL` deferred-recursion idioms work as under `gcc -E`).
-//!   - `__FILE__`, `__LINE__`, `__COUNTER__`, `__has_cpp_attribute`, `__has_attribute`, and
-//!     `_Pragma(...)` with a macro-expanded operand.
+//!   - `__FILE__`, `__LINE__`, `__COUNTER__`, `__has_c_attribute`, `__has_cpp_attribute`,
+//!     `__has_attribute`, and `_Pragma(...)` with a macro-expanded operand.
 //!   - Digraphs `%:` / `%:%:` keep their spelling but act as `#` / `##`.
 //!   - Hard `MAX_EXPANSION_TOKENS = 4_194_304` cap against billion-laughs macro bombs.
 
@@ -33,8 +33,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cond_dyck::{CondDirective, CondDirectiveKind, CondError};
 use crate::expr_eval::{
-    ExprError, IfEvalEnv, eval_if_tokens, has_cpp_attribute_value, has_gnu_attribute_value,
-    is_known_builtin, parse_int_literal,
+    ExprError, IfEvalEnv, eval_if_tokens, has_c_attribute_value, has_cpp_attribute_value,
+    has_gnu_attribute_value, is_known_builtin, parse_int_literal,
 };
 use crate::predefs::{LangMode, PreprocTarget, UtcCivilTimestamp, resolve_source_date_epoch};
 
@@ -1960,6 +1960,19 @@ enum SubstItem {
     PasteOp,
 }
 
+type AttributeProbe = fn(Option<&str>, &str) -> u32;
+
+/// GCC exposes both language probes in all modes. Use the same set for `defined`
+/// and expansion so feature detection always agrees with the available operators.
+fn attribute_probe(name: &str) -> Option<AttributeProbe> {
+    match name {
+        "__has_c_attribute" => Some(has_c_attribute_value),
+        "__has_cpp_attribute" => Some(has_cpp_attribute_value),
+        "__has_attribute" => Some(has_gnu_attribute_value),
+        _ => None,
+    }
+}
+
 /// Mutable state for macro expansion within a single translation unit.
 pub struct MacroExpander {
     pub macros: MacroTable,
@@ -2099,9 +2112,8 @@ impl MacroExpander {
                     | "__has_include"
                     | "__has_include_next"
                     | "__has_builtin"
-                    | "__has_cpp_attribute"
-                    | "__has_attribute"
             )
+            || attribute_probe(name).is_some()
     }
 
     #[inline]
@@ -2312,17 +2324,15 @@ impl MacroExpander {
                 }
             }
 
-            // 2. `__has_cpp_attribute(attr)` / GNU `__has_attribute(attr)`. Like GCC and Clang
-            //    these are usable in ordinary text as well as in `#if`; outside `#if` a bare
-            //    name without `(` is left alone.
-            if matches!(ident, "__has_cpp_attribute" | "__has_attribute")
+            // 2. Attribute probes. Outside `#if` a bare name without `(` is left alone.
+            if let Some(probe) = attribute_probe(ident)
                 && (ctx.in_if_expr || self.peek_token(&mut queue).is_some_and(|n| n.is_punct("(")))
             {
-                let is_cpp = ident == "__has_cpp_attribute";
-                let value = self.consume_has_attribute_operand(&mut queue, is_cpp, ctx, eff_line)?;
+                let value =
+                    self.consume_has_attribute_operand(&mut queue, ident, probe, ctx, eff_line)?;
                 // Standard feature-test values are `long` literals (`201907L`); plain yes/no
                 // answers stay `1` / `0`.
-                let spelled = if is_cpp && value > 1 {
+                let spelled = if value > 1 {
                     format!("{value}L")
                 } else {
                     value.to_string()
@@ -2817,22 +2827,18 @@ impl MacroExpander {
         Ok(is_known_builtin(name))
     }
 
-    /// Evaluate `__has_cpp_attribute(attr)` (`is_cpp`) or GNU `__has_attribute(attr)`.
+    /// Evaluate the C, C++, or GNU attribute probe named by `op_name`.
     ///
     /// The operand is macro-expanded first (as GCC and Clang do) and must then be `name` or
     /// `scope::name`.
     fn consume_has_attribute_operand(
         &mut self,
         queue: &mut VecDeque<WorkItem>,
-        is_cpp: bool,
+        op_name: &str,
+        probe: AttributeProbe,
         ctx: &mut ExpandContext<'_>,
         line: u32,
     ) -> Result<u32, PreprocError> {
-        let op_name = if is_cpp {
-            "__has_cpp_attribute"
-        } else {
-            "__has_attribute"
-        };
         let invalid = |file: &str, message: String| PreprocError::InvalidDirective {
             file: file.to_string(),
             line,
@@ -2865,11 +2871,7 @@ impl MacroExpander {
             ));
         };
 
-        Ok(if is_cpp {
-            has_cpp_attribute_value(scope, name)
-        } else {
-            has_gnu_attribute_value(scope, name)
-        })
+        Ok(probe(scope, name))
     }
 
     /// Collect raw arguments of a function-like macro invocation starting at `(` on `queue`.
