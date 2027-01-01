@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 
-use gpucc_algebra::semiring::CfgError;
+use gpucc_algebra::semiring::{CfgError, ConstAffineEndo, KnownBitsEndo64, Semiring};
 use gpucc_codegen::{
     CfgDataflow,
     IntWidth::{I32, I64},
-    RewriteBlock, RewriteInst,
+    KnownBits, RewriteBlock, RewriteInst,
     RewriteOp::{self, *},
     RewriteTerminator::{self, *},
-    ValueSummary, X86_64_ISA, analyze_cfg, eval_program, rewrite_cfg,
+    ValueSummary, X86_64_ISA, analyze_cfg, eval_addr_mode, eval_program, rewrite_cfg,
 };
 use rustc_hash::FxHashMap;
 
@@ -221,6 +221,201 @@ fn one_misaligned_latch_path_prevents_mask_elimination() {
 }
 
 #[test]
+fn live_ins_at_a_loop_entry_are_top_but_a_dead_cycle_contributes_zero() {
+    // The latch supplies zero for v0, but the first visit to block 0 has
+    // arbitrary v0. v1 is first used in an arm, and v8 is never mentioned.
+    let f = [
+        block(
+            vec![def(2, ConstInt(4)), def(3, Add(0, 2))],
+            branch(0, 1, 2),
+        ),
+        block(vec![def(4, Add(0, 1)), def(5, ConstInt(7))], Jump(3)),
+        block(vec![def(4, Sub(3, 1)), def(5, ConstInt(7))], Jump(3)),
+        block(
+            vec![
+                def(6, Add(4, 5)),
+                def(7, Add(2, 5)),
+                RewriteInst::store(6, 0, 8),
+            ],
+            branch(0, 4, 5),
+        ),
+        block(vec![def(0, ConstInt(0))], Jump(0)),
+        block(vec![], Return),
+        block(vec![def(5, ConstInt(-1))], branch(1, 6, 3)),
+    ];
+    let r = rewrite_cfg(&f, 9, None).unwrap();
+    let top = ValueSummary {
+        may_zero: KnownBitsEndo64::constant(u64::MAX),
+        may_one: KnownBitsEndo64::constant(u64::MAX),
+        affine: ConstAffineEndo::TOP,
+    };
+    assert_eq!(top.known_bits(), Some(KnownBits::UNKNOWN));
+    for b in &r.dataflow.blocks[..=3] {
+        assert!(b.reachable);
+        for v in [0, 1, 8] {
+            assert_eq!(b.entry[v], top);
+        }
+    }
+    let dead = &r.dataflow.blocks[6];
+    assert!(!dead.reachable);
+    assert!(dead.entry.iter().all(Semiring::is_zero));
+    assert_eq!(dead.definitions, [Some(ValueSummary::zero())]);
+    assert_eq!(r.blocks[3].insts[1].op, ConstInt(11));
+    assert_eq!(r.branches_folded, 0);
+    for x in [0, 1, 1 << 32, 1 << 63, u64::MAX] {
+        for y in [0, 7, u64::MAX] {
+            equivalent(&f, &r, &[x, y, 0, 0, 0, 0, 0, 0, 42]);
+        }
+    }
+}
+
+#[test]
+fn narrow_latches_zero_extend_but_do_not_narrow_the_live_in() {
+    let f = [
+        block(
+            vec![
+                def(2, ConstInt(1)),
+                def(3, ConstInt(-4)),
+                def(4, ConstInt(4)),
+                narrow(5, And(0, 3)),
+            ],
+            Jump(1),
+        ),
+        block(
+            vec![
+                def(6, ZExt32(5)),
+                def(7, SExt32(5)),
+                def(8, Add(5, 4)),
+                def(9, ZExt32(0)),
+                RewriteInst::store(7, 1, 8),
+            ],
+            branch(1, 2, 5),
+        ),
+        block(vec![def(1, Sub(1, 2))], branch(10, 3, 4)),
+        block(vec![narrow(5, Add(5, 4)), narrow(0, Copy(5))], Jump(1)),
+        block(vec![narrow(5, Sub(5, 4)), narrow(0, Copy(5))], Jump(1)),
+        block(vec![], Return),
+    ];
+    let r = rewrite_cfg(&f, 0, None).unwrap();
+    let header = &r.dataflow.blocks[1].entry;
+    assert_eq!(
+        header[5].known_bits().unwrap().known_zeros,
+        0xffff_ffff_0000_0003
+    );
+    assert_eq!(header[0].known_bits(), Some(KnownBits::UNKNOWN));
+    let insts = &r.blocks[1].insts;
+    assert_eq!(insts[0].op, Copy(5));
+    assert_eq!(insts[1].op, SExt32(5)); // bit 31 can change across the latch
+    assert_eq!(insts[3].op, ZExt32(0)); // full-width first trip
+    for x in [0, 0x7fff_fffc, 0x8000_0000, 0xffff_fffc, 1 << 32, u64::MAX] {
+        for n in [0, 1, 2, 5] {
+            for add in [0, 1] {
+                let regs = equivalent(&f, &r, &[x, n, 0, 0, 0, 0, 0, 0, 0, 0, add]);
+                let start = (x as u32) & !3;
+                let delta = 4 * n as u32;
+                let low = if add == 1 {
+                    start.wrapping_add(delta)
+                } else {
+                    start.wrapping_sub(delta)
+                };
+                assert_eq!(regs[6], u64::from(low));
+                assert_eq!(regs[7], i64::from(low as i32) as u64);
+                assert_eq!(regs[8], u64::from(low) + 4);
+                assert_eq!(regs[9], u64::from(if n == 0 { x as u32 } else { low }));
+            }
+        }
+    }
+}
+
+#[test]
+fn irreducible_two_entry_cycle_preserves_alignment_through_add_and_xor() {
+    // Neither block in the SCC {1, 2} dominates the other. Record each
+    // in-place update, not just the value left after the final iteration.
+    let f = [
+        block(
+            vec![
+                def(2, ConstInt(4)),
+                def(3, ConstInt(1)),
+                def(4, ConstInt(-4)),
+                def(5, And(0, 4)),
+                def(6, ConstInt(i64::MIN | 8)),
+            ],
+            branch(0, 1, 2),
+        ),
+        block(
+            vec![
+                def(5, Add(5, 2)),
+                def(1, Sub(1, 3)),
+                RewriteInst::store(5, 1, 8),
+            ],
+            branch(1, 2, 3),
+        ),
+        block(
+            vec![
+                def(5, Xor(5, 6)),
+                def(1, Sub(1, 3)),
+                RewriteInst::store(5, 1, 8),
+            ],
+            branch(1, 1, 3),
+        ),
+        block(vec![def(7, And(5, 4))], Return),
+    ];
+    let r = rewrite_cfg(&f, 0, None).unwrap();
+    for b in &r.dataflow.blocks[1..] {
+        assert_eq!(b.entry[5].affine.image_coset(0), Some((2, 0)));
+    }
+    assert_eq!(r.blocks[3].insts[0].op, Copy(5));
+    for x in [0, 1, 1 << 63, u64::MAX] {
+        for n in 1..=9 {
+            equivalent(&f, &r, &[x, n, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+}
+
+#[test]
+fn nested_loop_conditional_unit_stride_invalidates_outer_alignment() {
+    let f = [
+        block(
+            vec![
+                def(3, ConstInt(1)),
+                def(4, ConstInt(4)),
+                def(5, ConstInt(-4)),
+                def(6, And(0, 5)),
+            ],
+            Jump(1),
+        ),
+        block(vec![def(7, And(6, 5))], branch(1, 2, 9)),
+        block(vec![def(8, Copy(2))], Jump(3)),
+        block(vec![def(9, And(8, 3))], branch(8, 4, 8)),
+        block(vec![def(10, And(9, 3))], branch(10, 5, 6)),
+        block(vec![def(6, Add(6, 3))], Jump(7)),
+        block(vec![def(6, Add(6, 4))], Jump(7)),
+        block(
+            vec![def(8, Sub(8, 3)), RewriteInst::store(6, 8, 8)],
+            Jump(3),
+        ),
+        block(vec![def(1, Sub(1, 3))], Jump(1)),
+        block(vec![], Return),
+    ];
+    let r = rewrite_cfg(&f, 0, None).unwrap();
+    for header in [1, 3] {
+        assert_eq!(
+            r.dataflow.blocks[header].entry[6].affine,
+            ConstAffineEndo::TOP
+        );
+    }
+    assert_eq!(r.blocks[1].insts[0].op, And(6, 5));
+    assert_eq!(r.blocks[4].insts[0].op, Copy(9));
+    for x in [0, 17, u64::MAX] {
+        for outer in 0..=3 {
+            for inner in 0..=5 {
+                equivalent(&f, &r, &[x, outer, inner, 0, 0, 0, 0, 0, 0, 0, 0]);
+            }
+        }
+    }
+}
+
+#[test]
 fn cfg_validation_and_function_wide_fresh_registers() {
     assert!(analyze_cfg(&[], 0).unwrap().blocks.is_empty());
     let empty = analyze_cfg(&[block(vec![], Return), block(vec![], Jump(1))], 0).unwrap();
@@ -258,13 +453,20 @@ fn verify(summary: ValueSummary, value: u64) {
     assert!((value ^ r).trailing_zeros() >= u32::from(k));
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    Enter(usize),
+    Write(u32, u64),
+    Store(u64, u64),
+}
+
 /// Check every executed definition, including those overwritten before exit.
 /// Use the existing concrete instruction interpreter, not the abstract transfer.
 fn run(
     f: &[RewriteBlock],
     initial: &[u64],
     facts: Option<&CfgDataflow>,
-) -> (Vec<u64>, FxHashMap<u64, u64>, Vec<usize>) {
+) -> (Vec<u64>, FxHashMap<u64, u64>, Vec<Event>) {
     let mut regs = initial.to_vec();
     let mut mem: FxHashMap<_, _> = initial
         .iter()
@@ -273,9 +475,11 @@ fn run(
         .collect();
     let mut trace = vec![];
     let mut pc = 0;
+    let mut visits = 0;
     loop {
-        assert!(trace.len() < 256, "nonterminating CFG");
-        trace.push(pc);
+        visits += 1;
+        assert!(visits <= 256, "nonterminating CFG");
+        trace.push(Event::Enter(pc));
         let block = &f[pc];
         if let Some(df) = facts {
             assert!(df.blocks[pc].reachable);
@@ -290,8 +494,18 @@ fn run(
                 .map(|(v, &x)| (v as u32, x))
                 .collect();
             regs = eval_program(std::slice::from_ref(inst), &input, &mut mem);
-            if let (Some(df), Some(dst)) = (facts, inst.dst) {
-                verify(df.blocks[pc].definitions[i].unwrap(), regs[dst as usize]);
+            if let Some(dst) = inst.dst {
+                let value = regs[dst as usize];
+                if let Some(df) = facts {
+                    verify(df.blocks[pc].definitions[i].unwrap(), value);
+                }
+                // Ignore only new temporaries introduced by the rewriter.
+                if (dst as usize) < initial.len() {
+                    trace.push(Event::Write(dst, value));
+                }
+            } else if let Store { addr, .. } = inst.op {
+                let ea = eval_addr_mode(addr, &|v| regs[v as usize]);
+                trace.push(Event::Store(ea, mem[&ea]));
             }
         }
         pc = match block.terminator {
@@ -314,13 +528,20 @@ fn run(
     (regs, mem, trace)
 }
 
-fn equivalent(f: &[RewriteBlock], result: &gpucc_codegen::CfgRewriteResult, initial: &[u64]) {
+fn equivalent(
+    f: &[RewriteBlock],
+    result: &gpucc_codegen::CfgRewriteResult,
+    initial: &[u64],
+) -> Vec<u64> {
+    assert_eq!(initial.len(), result.dataflow.num_vregs);
+    let original = run(f, initial, Some(&result.dataflow));
     assert_eq!(
-        run(f, initial, Some(&result.dataflow)),
+        original,
         run(&result.blocks, initial, None),
         "original = {f:?}, rewritten = {:?}",
         result.blocks
     );
+    original.0
 }
 
 struct Prng(u64);

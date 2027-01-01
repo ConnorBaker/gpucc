@@ -321,6 +321,41 @@ fn nested() -> SpirvKernel {
     k
 }
 
+fn conditional_accumulator() -> SpirvKernel {
+    // Padding is necessary before both the address and the four-lane value.
+    let mut k = kernel(
+        "conditional_accumulator",
+        vec![Type::U32, Type::U64, Type::U32, Type::V4F32],
+        vec![
+            Set(0, Param(0)),
+            Set(1, Param(1)),
+            Set(2, Param(2)),
+            Set(3, Param(3)),
+            Set(4, Copy(3)),
+            Set(5, U32(0)),
+            Set(6, U32(1)),
+            While {
+                test: Lt(5, 0),
+                body: vec![
+                    If {
+                        test: Lt(5, 2),
+                        then_body: vec![Set(4, Binary(Add, 4, 3))],
+                        else_body: vec![Set(4, Binary(Sub, 4, 3))],
+                    },
+                    Set(5, Binary(Add, 5, 6)),
+                ],
+            },
+            Store {
+                addr: 1,
+                value: 4,
+                align: 4, // Physical access needs the vector lane alignment.
+            },
+        ],
+    );
+    k.local_size = [1, 1, 1];
+    k
+}
+
 fn kernels() -> Vec<SpirvKernel> {
     vec![
         saxpy(),
@@ -329,6 +364,12 @@ fn kernels() -> Vec<SpirvKernel> {
         hash64(),
         optional_types(),
         nested(),
+        conditional_accumulator(),
+        kernel(
+            "builtin_only",
+            vec![],
+            vec![Set(0, BuiltIn(GlobalInvocationId, 2))],
+        ),
     ]
 }
 
@@ -512,6 +553,7 @@ fn audit(k: &SpirvKernel, words: &[u32]) {
     let mut interfaces = BTreeSet::new();
     let mut entry = None;
     let mut push = None;
+    let mut push_var = None;
     let mut aliased = BTreeSet::new();
     let mut builtins = BTreeSet::new();
     let mut counts = BTreeMap::<u16, usize>::new();
@@ -550,6 +592,9 @@ fn audit(k: &SpirvKernel, words: &[u32]) {
             56 => check_function(&insts[begin.take().unwrap()..i], &globals),
             59 => {
                 assert!(interfaces.remove(&a[1]));
+                if a[2] == 9 {
+                    assert!(push_var.replace(a[0]).is_none());
+                }
             }
             71 => match a[1] {
                 2 => {
@@ -574,6 +619,13 @@ fn audit(k: &SpirvKernel, words: &[u32]) {
                     assert_eq!(access.len(), 2);
                     assert_eq!(access[0], 2);
                     assert!(access[1].is_power_of_two());
+                    let mut scalar = ids[&ids[&tid].args[2]];
+                    if scalar.code == 23 {
+                        // OpTypeVector
+                        scalar = ids[&scalar.args[1]];
+                    }
+                    assert!(matches!(scalar.code, 21 | 22)); // OpTypeInt / OpTypeFloat
+                    assert!(access[1].is_multiple_of(scalar.args[1] / 8));
                     memory.push((inst.code, access[1]));
                 } else {
                     assert_eq!(inst.code, 61);
@@ -597,7 +649,12 @@ fn audit(k: &SpirvKernel, words: &[u32]) {
     }
     let mut expected_caps: BTreeSet<_> = [1, 11, 5347].into();
     if k.name == "typed" {
-        expected_caps.extend([10, 22, 39, 4433, 4435, 4448, 4450]);
+        expected_caps.extend([22, 39, 4433, 4435, 4448, 4450]);
+    }
+    let has_f64 = insts.iter().any(|i| i.code == 22 && i.args[1] == 64);
+    assert_eq!(has_f64, matches!(k.name.as_str(), "typed" | "ordered_f64"));
+    if has_f64 {
+        expected_caps.insert(10); // Float64 iff the module uses a 64-bit float type
     }
     assert_eq!(capabilities, expected_caps);
     let offsets: Vec<_> = insts
@@ -610,9 +667,18 @@ fn audit(k: &SpirvKernel, words: &[u32]) {
         })
         .collect();
     assert_eq!(offsets, k.push_constant_offsets().unwrap());
-    assert_eq!(ids[&push.unwrap()].code, 30);
-    assert!(memory.iter().any(|&(op, _)| op == 62));
-    assert_eq!(counts[&120], counts[&57]);
+    if k.params.is_empty() {
+        assert_eq!((push, push_var), (None, None));
+        assert!(!counts.contains_key(&30)); // no empty OpTypeStruct
+    } else {
+        let structure = push.unwrap();
+        assert_eq!(ids[&structure].code, 30);
+        let ptr = ids[&push_var.unwrap()];
+        assert_eq!(ptr.code, 32);
+        assert_eq!(&ptr.args[1..], &[9, structure]);
+        assert!(memory.iter().any(|&(op, _)| op == 62));
+    }
+    assert_eq!(counts.get(&120), counts.get(&57));
     match k.name.as_str() {
         "saxpy_v4" => {
             assert_eq!(builtins, [28].into());
@@ -638,10 +704,42 @@ fn audit(k: &SpirvKernel, words: &[u32]) {
             }
             assert_eq!(memory, [(61, 8), (62, 8)]);
         }
-        "typed" => assert_eq!(offsets, [0, 2, 8, 16, 32]),
+        "typed" => {
+            assert_eq!(offsets, [0, 2, 8, 16, 32]);
+            assert_eq!(memory, [(61, 1), (61, 2), (62, 8), (62, 16)]);
+        }
         "nested" => {
             assert_eq!(counts[&246], 2);
             assert_eq!(counts[&247], 1);
+        }
+        "conditional_accumulator" => {
+            assert_eq!(offsets, [0, 8, 16, 32]);
+            assert_eq!(memory, [(62, 4)]);
+            assert_eq!(counts[&245], 3); // index, accumulator, arm result
+            let select = insts.iter().find(|i| i.code == 247).unwrap();
+            let merge = insts
+                .iter()
+                .position(|i| i.code == 248 && i.args[0] == select.args[0])
+                .unwrap();
+            let phi = insts[merge + 1];
+            assert_eq!(phi.code, 245);
+            let (add, sub) = (ids[&phi.args[2]], ids[&phi.args[4]]);
+            assert_eq!((add.code, sub.code), (129, 131)); // FAdd / FSub
+            assert_eq!(&add.args[2..], &sub.args[2..]);
+            let carried = ids[&add.args[2]];
+            assert_eq!(carried.code, 245);
+            let latch = insts.iter().find(|i| i.code == 246).unwrap().args[1];
+            assert_eq!(&carried.args[4..], &[phi.args[1], latch]);
+            let store = insts.iter().find(|i| i.code == 57).unwrap();
+            assert_eq!(store.args[4], carried.args[1]); // includes zero trips
+        }
+        "builtin_only" => {
+            assert_eq!(builtins, [28].into());
+            assert_eq!(counts[&59], 1);
+            assert!(memory.is_empty());
+        }
+        "signed_unsigned" | "ordered_f32" | "ordered_f64" => {
+            check_predicates(&k.name, &insts, &ids);
         }
         _ => panic!("missing checks"),
     }
@@ -694,6 +792,133 @@ fn vulkan14_compute_and_rayon_determinism() {
         assert_eq!(output, &serial);
         for (k, words) in cases.iter().zip(output) {
             validate(k, words);
+        }
+    }
+}
+
+fn check_predicates(name: &str, insts: &[Inst<'_>], ids: &BTreeMap<u32, Inst<'_>>) {
+    let expected: &[u16] = match name {
+        // SDiv/UDiv, SRem/UMod, arithmetic/logical shift, signed/unsigned < and <=.
+        "signed_unsigned" => &[135, 134, 138, 137, 195, 194, 177, 176, 179, 178],
+        // FOrdEqual, FOrdNotEqual, FOrdLessThan, FOrdLessThanEqual.
+        _ => &[180, 182, 184, 188],
+    };
+    let ops: Vec<_> = insts
+        .iter()
+        .filter(|i| (128..=199).contains(&i.code))
+        .collect();
+    assert_eq!(ops.iter().map(|i| i.code).collect::<Vec<_>>(), expected);
+    let (lhs, rhs) = (ids[&ops[0].args[2]], ids[&ops[0].args[3]]);
+    assert_eq!((lhs.code, rhs.code), (43, 43));
+    assert_eq!(lhs.args[0], rhs.args[0]);
+    let ty = ids[&lhs.args[0]];
+    match name {
+        "signed_unsigned" => {
+            assert_eq!((ty.code, ty.args[1]), (21, 32));
+            assert_eq!((lhs.args[2] as i32, rhs.args[2]), (-13, 3));
+        }
+        "ordered_f32" => {
+            assert_eq!((ty.code, ty.args[1]), (22, 32));
+            assert!(f32::from_bits(lhs.args[2]).is_nan());
+        }
+        _ => {
+            assert_eq!((ty.code, ty.args[1]), (22, 64));
+            let bits = u64::from(lhs.args[2]) | u64::from(lhs.args[3]) << 32;
+            assert!(f64::from_bits(bits).is_nan());
+        }
+    }
+    let conditions: Vec<_> = insts
+        .iter()
+        .filter(|i| i.code == 250)
+        .map(|i| i.args[0])
+        .collect();
+    let comparisons: Vec<_> = ops
+        .iter()
+        .filter(|i| (170..=191).contains(&i.code))
+        .map(|i| i.args[1])
+        .collect();
+    assert_eq!(conditions, comparisons);
+    for i in ops {
+        assert_eq!(&i.args[2..], &[lhs.args[1], rhs.args[1]]);
+    }
+}
+
+#[test]
+fn signed_negative_vs_unsigned_arithmetic_and_ordered_float_predicates() {
+    let branch = |test| If {
+        test,
+        then_body: vec![],
+        else_body: vec![],
+    };
+    let ints = kernel(
+        "signed_unsigned",
+        vec![],
+        vec![
+            Set(0, U32((-13i32) as u32)),
+            Set(1, U32(3)),
+            Set(2, Binary(SDiv, 0, 1)),
+            Set(3, Binary(Div, 0, 1)),
+            Set(4, Binary(SRem, 0, 1)),
+            Set(5, Binary(URem, 0, 1)),
+            Set(6, Binary(AShr, 0, 1)),
+            Set(7, Binary(LShr, 0, 1)),
+            branch(SLt(0, 1)),
+            branch(Lt(0, 1)),
+            branch(SLe(0, 1)),
+            branch(Le(0, 1)),
+        ],
+    );
+    validate(&ints, &emit_spirv16(&ints).unwrap());
+    for (name, lhs, rhs) in [
+        ("ordered_f32", F32(f32::NAN), F32(-1.0)),
+        ("ordered_f64", F64(f64::NAN), F64(-1.0)),
+    ] {
+        let k = kernel(
+            name,
+            vec![],
+            vec![
+                Set(0, lhs),
+                Set(1, rhs),
+                branch(Eq(0, 1)),
+                branch(Ne(0, 1)),
+                branch(Lt(0, 1)),
+                branch(Le(0, 1)),
+            ],
+        );
+        validate(&k, &emit_spirv16(&k).unwrap());
+        for invalid in [Set(2, Binary(SRem, 0, 1)), branch(SLt(0, 1))] {
+            let mut bad = k.clone();
+            bad.body.push(invalid);
+            assert!(emit_spirv16(&bad).is_err());
+        }
+    }
+}
+
+#[test]
+fn invalid_physical_alignment_is_an_error_for_both_load_and_store() {
+    for align in [0, 1, 2, 3, 6, 12, u32::MAX] {
+        for access in [
+            Set(
+                2,
+                Load {
+                    addr: 0,
+                    ty: Type::U32,
+                    align,
+                },
+            ),
+            Store {
+                addr: 0,
+                value: 1,
+                align,
+            },
+        ] {
+            let k = kernel(
+                "bad_align",
+                vec![Type::U64],
+                vec![Set(0, Param(0)), Set(1, U32(0)), access],
+            );
+            let err = emit_spirv16(&k).unwrap_err();
+            assert!(err.contains(&format!("alignment {align} for U32")), "{err}");
         }
     }
 }

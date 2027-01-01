@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Structured Vulkan 1.4 compute kernels, emitted directly as SPIR-V 1.6.
 //!
-//! A kernel owns a single `PushConstant` block. Device addresses are ordinary
+//! A kernel with parameters owns one `PushConstant` block. Device addresses are
 //! byte-valued `U64`s until the memory operation. The caller is responsible
 //! for providing valid ranges, the promised alignment, and appropriate device
 //! features and limits. No descriptor sets, assembler, or runtime are needed.
@@ -63,7 +63,8 @@ pub enum BuiltIn {
 }
 
 /// Operands must have identical types. Arithmetic is component-wise;
-/// `Div` is unsigned or floating, `SDiv` is signed. As in SPIR-V, shift
+/// `Div` is unsigned or floating, `SDiv` is signed. `SRem` takes the sign
+/// of the dividend (SPIR-V `OpSRem`, not `OpSMod`). As in SPIR-V, shift
 /// counts must be smaller than the width of the lane, and integer divisors
 /// must be nonzero.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub enum Binary {
     Div,
     SDiv,
     URem,
+    SRem,
     And,
     Or,
     Xor,
@@ -242,6 +244,7 @@ enum Op {
     SDiv = 135,
     FDiv = 136,
     UMod = 137,
+    SRem = 138,
     IEqual = 170,
     INotEqual = 171,
     ULessThan = 176,
@@ -607,6 +610,7 @@ impl Module {
                     (Div, true) => Op::FDiv,
                     (SDiv, false) => Op::SDiv,
                     (URem, false) => Op::UMod,
+                    (SRem, false) => Op::SRem,
                     (And, false) => Op::BitwiseAnd,
                     (Or, false) => Op::BitwiseOr,
                     (Xor, false) => Op::BitwiseXor,
