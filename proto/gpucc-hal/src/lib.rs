@@ -27,6 +27,7 @@ pub use stats::{BackendStats, BackendStatsSnapshot, ClassStats, MonoidClass, Rou
 
 /// Device selection and fused multi-TU wave vocabulary, re-exported from gpucc-vk.
 pub use gpucc_vk::device::DeviceKind;
+pub use gpucc_vk::engine::FusedFrontendOptions;
 pub use gpucc_vk::wave_batch::{
     FusedMultiTuFrontendWave, FusedWaveReport, MultiTuHashIndex, TuCodeDyckSummaries,
     TuDyckSummary, WaveBackend, WaveDevicePreference,

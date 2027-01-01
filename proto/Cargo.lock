@@ -46,6 +46,7 @@ version = "0.1.0"
 dependencies = [
  "gpucc-as",
  "gpucc-driver",
+ "gpucc-hal",
  "gpucc-ir",
  "gpucc-ld",
  "gpucc-preproc",

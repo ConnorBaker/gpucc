@@ -222,6 +222,7 @@ pub struct BackendStats {
     unified_buffer_reuses: AtomicU64,
     fused_waves: AtomicU64,
     fused_gpu_waves: AtomicU64,
+    fused_lex_dyck_waves: AtomicU64,
     fused_source_bytes: AtomicU64,
     gpu_encode_nanos: AtomicU64,
     gpu_scan_nanos: AtomicU64,
@@ -264,6 +265,7 @@ impl BackendStats {
     pub(crate) fn record_fused_wave(
         &self,
         on_gpu: bool,
+        lex_dyck_only: bool,
         source_bytes: usize,
         allocs: u32,
         reuses: u32,
@@ -271,6 +273,9 @@ impl BackendStats {
         self.fused_waves.fetch_add(1, Ordering::Relaxed);
         if on_gpu {
             self.fused_gpu_waves.fetch_add(1, Ordering::Relaxed);
+        }
+        if lex_dyck_only {
+            self.fused_lex_dyck_waves.fetch_add(1, Ordering::Relaxed);
         }
         self.fused_source_bytes
             .fetch_add(source_bytes as u64, Ordering::Relaxed);
@@ -313,6 +318,7 @@ impl BackendStats {
             &self.unified_buffer_reuses,
             &self.fused_waves,
             &self.fused_gpu_waves,
+            &self.fused_lex_dyck_waves,
             &self.fused_source_bytes,
             &self.gpu_encode_nanos,
             &self.gpu_scan_nanos,
@@ -346,6 +352,7 @@ impl BackendStats {
             unified_buffer_reuses: load(&self.unified_buffer_reuses),
             fused_waves: load(&self.fused_waves),
             fused_gpu_waves: load(&self.fused_gpu_waves),
+            fused_lex_dyck_waves: load(&self.fused_lex_dyck_waves),
             fused_source_bytes: load(&self.fused_source_bytes),
             gpu_encode_time: Duration::from_nanos(load(&self.gpu_encode_nanos)),
             gpu_scan_time: Duration::from_nanos(load(&self.gpu_scan_nanos)),
@@ -400,9 +407,11 @@ pub struct BackendStatsSnapshot {
     pub unified_buffer_allocations: u64,
     /// GPU scans served from an already pooled `UnifiedBuffer`.
     pub unified_buffer_reuses: u64,
-    /// Multi-TU fused frontend waves executed, how many ran on Vulkan, and total raw source bytes.
+    /// Multi-TU fused frontend waves executed, how many ran on Vulkan, how many used `LEX_DYCK`
+    /// fast mode, and total raw source bytes.
     pub fused_waves: u64,
     pub fused_gpu_waves: u64,
+    pub fused_lex_dyck_waves: u64,
     pub fused_source_bytes: u64,
     /// CPU time encoding into the slab, submit-to-fence time, and CPU time decoding out of it.
     pub gpu_encode_time: Duration,

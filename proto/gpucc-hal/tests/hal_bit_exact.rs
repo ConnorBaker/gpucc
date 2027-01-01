@@ -13,9 +13,9 @@
 //! an NVIDIA device node and no ICD overrides, a missing NVIDIA or lavapipe device is a failure.
 
 use gpucc_hal::{
-    DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
-    SelectionEnv, TuCodeDyckSummaries, TuDyckSummary, WaveBackend, WaveDevicePreference,
-    select_backend,
+    DeviceKind, FusedFrontendOptions, GrainPolicy, GrainTable, HalConfig, HybridBackend,
+    MonoidClass, Route, SelectionEnv, TuCodeDyckSummaries, TuDyckSummary, WaveBackend,
+    WaveDevicePreference, select_backend,
 };
 use gpucc_ir::algebra::{ComputeBackend, Monoid, Opposite, ParallelCpuBackend, SequentialBackend};
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic, analyze_delimiters};
@@ -932,38 +932,115 @@ fn trait_path_census_of_the_compile_pipeline() {
 
 #[test]
 fn fused_multi_tu_frontend_wave_through_hal_is_bit_exact() {
-    let tus: [&[u8]; 4] = [
+    let mut big_tu = Vec::with_capacity(20_000);
+    for i in 0..400usize {
+        big_tu.extend_from_slice(
+            format!(
+                "/* comment {{ [ ( */ int fn_{i}(int x) {{ int arr[2] = {{x, (x + {i})}}; return arr[0]; }}\n"
+            )
+            .as_bytes(),
+        );
+    }
+    let tus: [&[u8]; 6] = [
         b"// unmatched { ( [\n/* unmatched { ( [ */ int f(int x) { int a[2] = {x, (x + 1)}; return a[0]; }\n",
         b"const char* s = \"unmatched { ( [\"; char c = '{'; auto r = R\"raw({([ )raw\"; int ok = (1); // dangling {",
         b"/* unterminated block comment with { ( [",
         b"int clean_after_leak(int y) { return ((y + 1) * {2}); }\n",
+        b"",
+        big_tu.as_slice(),
     ];
-    let cpu_hal = cpu_only_hybrid();
-    let cpu_wave = cpu_hal.fused_frontend_multi_tu_wave(&tus).expect("cpu fused wave");
-    assert_eq!(cpu_wave.report.backend, WaveBackend::Cpu);
-    assert_eq!(cpu_wave.report.queue_submits, 0);
+    let total_bytes: usize = tus.iter().map(|t| t.len()).sum();
+
+    // ForceCpu reference across both FULL and LEX_DYCK modes.
+    let force_cpu_hal = HybridBackend::new(HalConfig::for_device(WaveDevicePreference::ForceCpu));
+    assert!(!force_cpu_hal.is_vulkan());
+
+    let cpu_full = force_cpu_hal
+        .fused_frontend_multi_tu_wave_with_options(&tus, FusedFrontendOptions::FULL)
+        .expect("ForceCpu FULL fused wave");
+    assert_eq!(cpu_full.report.backend, WaveBackend::Cpu);
+    assert_eq!(cpu_full.report.queue_submits, 0);
+    assert!(cpu_full.has_hash_index());
+    assert!(cpu_full.hash_tu(0).is_some());
     assert_eq!(
-        cpu_wave.tu_dyck(0),
+        cpu_full.tu_dyck(0),
         Some(&TuCodeDyckSummaries {
             braces: TuDyckSummary { unmatched_closes: 0, unmatched_opens: 0, max_depth: 2, is_balanced: true },
             parens: TuDyckSummary { unmatched_closes: 0, unmatched_opens: 0, max_depth: 1, is_balanced: true },
             brackets: TuDyckSummary { unmatched_closes: 0, unmatched_opens: 0, max_depth: 1, is_balanced: true },
         })
     );
-    assert!(cpu_wave.tu_dyck(1).unwrap().is_all_balanced());
-    assert!(cpu_wave.tu_dyck(2).unwrap().is_all_balanced());
-    assert!(cpu_wave.tu_dyck(3).unwrap().is_all_balanced());
+    assert!(cpu_full.tu_dyck(1).unwrap().is_all_balanced());
+    assert!(cpu_full.tu_dyck(2).unwrap().is_all_balanced());
+    assert!(cpu_full.tu_dyck(3).unwrap().is_all_balanced());
+    assert!(cpu_full.tu_dyck(4).unwrap().is_all_balanced());
+    assert!(cpu_full.tu_dyck(5).unwrap().is_all_balanced());
 
+    let cpu_fast = force_cpu_hal
+        .fused_lex_dyck_multi_tu_wave(&tus)
+        .expect("ForceCpu LEX_DYCK fused wave");
+    assert_eq!(cpu_fast.report.backend, WaveBackend::Cpu);
+    assert_eq!(cpu_fast.report.queue_submits, 0);
+    assert!(!cpu_fast.has_hash_index());
+    assert_eq!(cpu_fast.hash_tu(0), None);
+    assert!(cpu_fast.hash_index().prefixes().is_empty());
+    assert_eq!(cpu_fast.to_all_tu_states(), cpu_full.to_all_tu_states());
+    assert_eq!(cpu_fast.all_tu_dyck(), cpu_full.all_tu_dyck());
+
+    let cpu_stats = force_cpu_hal.stats();
+    assert_eq!(cpu_stats.fused_waves, 2);
+    assert_eq!(cpu_stats.fused_gpu_waves, 0);
+    assert_eq!(cpu_stats.fused_lex_dyck_waves, 1);
+    assert_eq!(cpu_stats.fused_source_bytes, (2 * total_bytes) as u64);
+
+    // Every live Vulkan device (NVIDIA GB10 + Mesa lavapipe): verify BOTH `FULL` and `LEX_DYCK`
+    // modes produce bit-identical lexical states and code-only Dyck summaries in 1 vkQueueSubmit!
     for (name, hal) in device_backends(everything_on_gpu()) {
-        let gpu_wave = hal.fused_frontend_multi_tu_wave(&tus).expect("gpu fused wave");
-        assert_eq!(gpu_wave.report.backend, WaveBackend::Vulkan, "{name}");
-        assert_eq!(gpu_wave.report.queue_submits, 1, "{name}");
-        assert!(gpu_wave.is_unified_buffer_backed(), "{name}");
-        assert!(gpu_wave.is_zero_copy_coherent_cached(), "{name}");
-        assert_eq!(gpu_wave.to_all_tu_states(), cpu_wave.to_all_tu_states(), "{name}");
-        assert_eq!(gpu_wave.all_tu_dyck(), cpu_wave.all_tu_dyck(), "{name}");
-        assert_eq!(gpu_wave.hash_index().prefixes(), cpu_wave.hash_index().prefixes(), "{name}");
-        assert_eq!(hal.stats().fused_gpu_waves, 1, "{name}");
+        hal.reset_stats();
+
+        let gpu_full = hal
+            .fused_frontend_multi_tu_wave_with_options(&tus, FusedFrontendOptions::FULL)
+            .expect("gpu FULL fused wave");
+        assert_eq!(gpu_full.report.backend, WaveBackend::Vulkan, "{name}");
+        assert_eq!(gpu_full.report.queue_submits, 1, "{name}");
+        assert!(gpu_full.has_hash_index(), "{name}");
+        assert!(gpu_full.is_unified_buffer_backed(), "{name}");
+        assert!(gpu_full.is_zero_copy_coherent_cached(), "{name}");
+        assert_eq!(gpu_full.to_all_tu_states(), cpu_full.to_all_tu_states(), "{name}");
+        assert_eq!(gpu_full.all_tu_dyck(), cpu_full.all_tu_dyck(), "{name}");
+        assert_eq!(gpu_full.hash_index().prefixes(), cpu_full.hash_index().prefixes(), "{name}");
+
+        let gpu_fast = hal
+            .fused_lex_dyck_multi_tu_wave(&tus)
+            .expect("gpu LEX_DYCK fused wave");
+        assert_eq!(gpu_fast.report.backend, WaveBackend::Vulkan, "{name}");
+        assert_eq!(gpu_fast.report.queue_submits, 1, "{name}");
+        assert!(!gpu_fast.has_hash_index(), "{name}");
+        assert_eq!(gpu_fast.hash_tu(0), None, "{name}");
+        assert!(gpu_fast.hash_index().prefixes().is_empty(), "{name}");
+        assert!(gpu_fast.is_unified_buffer_backed(), "{name}");
+        assert!(gpu_fast.is_zero_copy_coherent_cached(), "{name}");
+        assert_eq!(gpu_fast.to_all_tu_states(), cpu_full.to_all_tu_states(), "{name}");
+        assert_eq!(gpu_fast.all_tu_dyck(), cpu_full.all_tu_dyck(), "{name}");
+
+        // Drop prior zero-copy wave handles so their UnifiedBuffer<u8> slabs return to the pool,
+        // then verify a warm `LEX_DYCK` wave reuses pooled UnifiedBuffers with zero allocations!
+        drop((gpu_full, gpu_fast));
+        let gpu_fast_reuse = hal
+            .fused_frontend_multi_tu_wave_with_options(&tus, FusedFrontendOptions::LEX_DYCK)
+            .expect("gpu LEX_DYCK warm reuse wave");
+        assert_eq!(gpu_fast_reuse.report.unified_buffer_allocations, 0, "{name}");
+        assert!(gpu_fast_reuse.report.unified_buffer_reuses > 0, "{name}");
+        assert_eq!(gpu_fast_reuse.to_all_tu_states(), cpu_full.to_all_tu_states(), "{name}");
+        assert_eq!(gpu_fast_reuse.all_tu_dyck(), cpu_full.all_tu_dyck(), "{name}");
+
+        let stats = hal.stats();
+        assert_eq!(stats.fused_waves, 3, "{name}:\n{stats}");
+        assert_eq!(stats.fused_gpu_waves, 3, "{name}:\n{stats}");
+        assert_eq!(stats.fused_lex_dyck_waves, 2, "{name}:\n{stats}");
+        assert_eq!(stats.fused_source_bytes, (3 * total_bytes) as u64, "{name}:\n{stats}");
+        assert!(stats.unified_buffer_reuses > 0, "{name}:\n{stats}");
+        assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
     }
 }
 
@@ -1133,10 +1210,10 @@ fn lavapipe_only_process_via_vk_icd_filenames() {
         return;
     };
     let (ok, text) = run_child(
-        &[COMPILE_TEST, REPLAY_TEST, SELECT_TEST],
+        &[COMPILE_TEST, REPLAY_TEST, SELECT_TEST, FUSED_HAL_TEST],
         &[("VK_ICD_FILENAMES", icd.as_str()), ("VK_DRIVER_FILES", icd.as_str())],
     );
-    assert!(ok && text.contains("test result: ok. 3 passed"), "lavapipe-only child failed:\n{text}");
+    assert!(ok && text.contains("test result: ok. 4 passed"), "lavapipe-only child failed:\n{text}");
     assert!(
         text.contains("select_backend(): Vulkan") && text.contains("llvmpipe"),
         "the child must have selected lavapipe:\n{text}"

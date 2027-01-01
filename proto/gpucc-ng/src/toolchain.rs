@@ -24,6 +24,203 @@ use gpucc_preproc::{
 
 pub const COMPAT_GCC_VERSION: &str = "13.3.0";
 
+/// CLI options for `gpucc-ng --daemon`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonCliOptions {
+    pub socket_path: Option<PathBuf>,
+    pub window_ms: Option<u64>,
+    pub max_batch: Option<usize>,
+}
+
+/// Snapshot of client process environment variables affecting driver parsing and header search.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriverEnv {
+    pub driver_persona: Option<String>,
+    pub nix_cc_wrapper_active: bool,
+    pub nix_cflags_compile_before: Option<String>,
+    pub nix_cflags_compile: Option<String>,
+    pub nix_ldflags_before: Option<String>,
+    pub nix_ldflags: Option<String>,
+    pub ptxas: Option<String>,
+    pub c_include_path: Option<String>,
+    pub cplus_include_path: Option<String>,
+    pub gpucc_system_includes: Option<String>,
+    pub gpucc_cxx_system_includes: Option<String>,
+    pub gpucc_cuda_root: Option<String>,
+    pub gpucc_lib_dirs: Option<String>,
+}
+
+const SYNTH_ENV_PREFIX: &str = "--__gpucc-env-";
+const SYNTH_ENV_PRESENT: &str = "--__gpucc-env-present=1";
+
+impl DriverEnv {
+    /// Capture compilation-relevant environment variables from the current process.
+    pub fn from_process_env() -> Self {
+        let get = |k: &str| -> Option<String> {
+            std::env::var_os(k)
+                .filter(|v| !v.is_empty())
+                .map(|v| v.to_string_lossy().into_owned())
+        };
+        Self {
+            driver_persona: get("GPUCC_DRIVER_PERSONA"),
+            nix_cc_wrapper_active: nix_cc_wrapper_already_active(),
+            nix_cflags_compile_before: get("NIX_CFLAGS_COMPILE_BEFORE"),
+            nix_cflags_compile: get("NIX_CFLAGS_COMPILE"),
+            nix_ldflags_before: get("NIX_LDFLAGS_BEFORE"),
+            nix_ldflags: get("NIX_LDFLAGS"),
+            ptxas: get("PTXAS"),
+            c_include_path: get("C_INCLUDE_PATH"),
+            cplus_include_path: get("CPLUS_INCLUDE_PATH"),
+            gpucc_system_includes: get("GPUCC_SYSTEM_INCLUDES"),
+            gpucc_cxx_system_includes: get("GPUCC_CXX_SYSTEM_INCLUDES"),
+            gpucc_cuda_root: get("GPUCC_CUDA_ROOT"),
+            gpucc_lib_dirs: get("GPUCC_LIB_DIRS"),
+        }
+    }
+
+    /// Encode this environment snapshot into synthetic internal CLI arguments for `CompileRequest.argv`.
+    pub fn encode_to_synthetic_args(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(14);
+        out.push(SYNTH_ENV_PRESENT.to_string());
+        if self.nix_cc_wrapper_active {
+            out.push("--__gpucc-env-nix-wrapped=1".to_string());
+        }
+        let mut push_opt = |key: &str, val: &Option<String>| {
+            if let Some(v) = val {
+                out.push(format!("{SYNTH_ENV_PREFIX}{key}={v}"));
+            }
+        };
+        push_opt("persona", &self.driver_persona);
+        push_opt("nix-cflags-before", &self.nix_cflags_compile_before);
+        push_opt("nix-cflags", &self.nix_cflags_compile);
+        push_opt("nix-ldflags-before", &self.nix_ldflags_before);
+        push_opt("nix-ldflags", &self.nix_ldflags);
+        push_opt("ptxas", &self.ptxas);
+        push_opt("c-inc", &self.c_include_path);
+        push_opt("cplus-inc", &self.cplus_include_path);
+        push_opt("sys-inc", &self.gpucc_system_includes);
+        push_opt("cxx-sys-inc", &self.gpucc_cxx_system_includes);
+        push_opt("cuda-root", &self.gpucc_cuda_root);
+        push_opt("lib-dirs", &self.gpucc_lib_dirs);
+        out
+    }
+
+    /// Strip synthetic `--__gpucc-env-*` flags from `argv`, returning `(clean_argv, Some(env))` if
+    /// encoded client env flags were present, or `(clean_argv, None)` otherwise.
+    pub fn strip_from_synthetic_args(argv: &[String]) -> (Vec<String>, Option<Self>) {
+        let mut clean = Vec::with_capacity(argv.len());
+        let mut env = Self::default();
+        let mut saw_env = false;
+        let mut after_double_dash = false;
+
+        for (idx, arg) in argv.iter().enumerate() {
+            if idx == 0 {
+                clean.push(arg.clone());
+                continue;
+            }
+            if after_double_dash {
+                clean.push(arg.clone());
+                continue;
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                clean.push(arg.clone());
+                continue;
+            }
+            if arg == SYNTH_ENV_PRESENT {
+                saw_env = true;
+                continue;
+            }
+            if let Some(rest) = arg.strip_prefix(SYNTH_ENV_PREFIX) {
+                saw_env = true;
+                if rest == "nix-wrapped=1" {
+                    env.nix_cc_wrapper_active = true;
+                } else if let Some((k, v)) = rest.split_once('=') {
+                    let val = (!v.is_empty()).then(|| v.to_string());
+                    match k {
+                        "persona" => env.driver_persona = val,
+                        "nix-cflags-before" => env.nix_cflags_compile_before = val,
+                        "nix-cflags" => env.nix_cflags_compile = val,
+                        "nix-ldflags-before" => env.nix_ldflags_before = val,
+                        "nix-ldflags" => env.nix_ldflags = val,
+                        "ptxas" => env.ptxas = val,
+                        "c-inc" => env.c_include_path = val,
+                        "cplus-inc" => env.cplus_include_path = val,
+                        "sys-inc" => env.gpucc_system_includes = val,
+                        "cxx-sys-inc" => env.gpucc_cxx_system_includes = val,
+                        "cuda-root" => env.gpucc_cuda_root = val,
+                        "lib-dirs" => env.gpucc_lib_dirs = val,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+            clean.push(arg.clone());
+        }
+        (clean, saw_env.then_some(env))
+    }
+}
+
+/// Maps daemon-resolved filesystem paths (`<cwd>/<rel>`) back to exact CLI-relative spellings
+/// for `.d` Makefile dependency generation without mutating process-global `cwd`.
+#[derive(Debug, Clone, Default)]
+pub struct CwdPathMapper {
+    base_dir: Option<PathBuf>,
+    explicit_abs_dirs: Vec<PathBuf>,
+    rel_dir_mappings: Vec<(PathBuf, PathBuf)>,
+    dot_dir_mappings: Vec<(PathBuf, PathBuf)>,
+    rel_pre_includes: Vec<(PathBuf, PathBuf)>,
+}
+
+impl CwdPathMapper {
+    pub fn map_included_path(&self, inc_path: &Path) -> String {
+        for (abs_p, rel_p) in &self.rel_pre_includes {
+            if inc_path == abs_p {
+                return rel_p.to_string_lossy().into_owned();
+            }
+        }
+        for (abs_d, rel_d) in &self.rel_dir_mappings {
+            if let Ok(tail) = inc_path.strip_prefix(abs_d) {
+                return rel_d.join(tail).to_string_lossy().into_owned();
+            }
+        }
+        if self
+            .explicit_abs_dirs
+            .iter()
+            .any(|abs_d| inc_path.starts_with(abs_d))
+        {
+            return inc_path.to_string_lossy().into_owned();
+        }
+        if let Some(base) = &self.base_dir
+            && let Ok(tail) = inc_path.strip_prefix(base)
+        {
+            return tail.to_string_lossy().into_owned();
+        }
+        for (abs_d, rel_d) in &self.dot_dir_mappings {
+            if let Ok(tail) = inc_path.strip_prefix(abs_d) {
+                return rel_d.join(tail).to_string_lossy().into_owned();
+            }
+        }
+        inc_path.to_string_lossy().into_owned()
+    }
+
+    pub fn map_dep_includes(&self, deps: &[gpucc_driver::DepInclude]) -> Vec<gpucc_driver::DepInclude> {
+        if self.base_dir.is_none()
+            && self.rel_dir_mappings.is_empty()
+            && self.dot_dir_mappings.is_empty()
+            && self.rel_pre_includes.is_empty()
+        {
+            return deps.to_vec();
+        }
+        deps.iter()
+            .map(|d| gpucc_driver::DepInclude {
+                path: self.map_included_path(Path::new(&d.path)),
+                is_system: d.is_system,
+            })
+            .collect()
+    }
+}
+
 /// Early query outcome handled directly by the driver without compiling/linking.
 #[derive(Debug, Clone)]
 pub enum DriverEarlyOutcome {
@@ -35,6 +232,10 @@ pub enum DriverEarlyOutcome {
     PrintStderr(String),
     /// Run `--vk-probe` and exit.
     VulkanProbe,
+    /// Run resident micro-batch coalescing daemon (`gpucc-ng --daemon`).
+    RunDaemon(DaemonCliOptions),
+    /// Gracefully stop a running resident daemon (`gpucc-ng --daemon-stop`).
+    StopDaemon { socket_path: Option<PathBuf> },
 }
 
 /// Classification of a compilable/assemblable source input.
@@ -146,6 +347,8 @@ pub struct NgDriverInvocation {
     pub build_id: BuildIdStyle,
     pub default_as_needed: bool,
     pub ordered_items: Vec<OrderedDriverItem>,
+    pub verbose_banner: Option<String>,
+    pub expanded_cli_args: Vec<String>,
 }
 
 pub fn target_gnu_triple(arch: CliTargetArch) -> &'static str {
@@ -228,25 +431,30 @@ fn nix_dont_set_rpath() -> bool {
     })
 }
 
-fn split_env_colon_paths(var_name: &str) -> Vec<PathBuf> {
-    let Some(val) = std::env::var_os(var_name) else {
+fn split_colon_paths_str(raw: Option<&str>) -> Vec<PathBuf> {
+    let Some(s) = raw else {
         return Vec::new();
     };
-    let s = val.to_string_lossy();
     s.split(':')
         .filter(|p| !p.is_empty())
         .map(PathBuf::from)
         .collect()
 }
 
-fn parse_env_shell_words(var_name: &str) -> Vec<String> {
+fn split_env_colon_paths(var_name: &str) -> Vec<PathBuf> {
     let Some(val) = std::env::var_os(var_name) else {
         return Vec::new();
     };
-    let raw = val.to_string_lossy();
-    tokenize_libiberty_buildargv(&raw, gpucc_driver::MAX_ARGS).unwrap_or_else(|_| {
-        raw.split_whitespace().map(String::from).collect()
-    })
+    let s = val.to_string_lossy();
+    split_colon_paths_str(Some(s.as_ref()))
+}
+
+fn parse_shell_words_str(raw: Option<&str>) -> Vec<String> {
+    let Some(s) = raw else {
+        return Vec::new();
+    };
+    tokenize_libiberty_buildargv(s, gpucc_driver::MAX_ARGS)
+        .unwrap_or_else(|_| s.split_whitespace().map(String::from).collect())
 }
 
 fn parse_u64_arg(s: &str) -> Result<u64, String> {
@@ -425,11 +633,18 @@ pub fn find_toolchain_prog(prog_name: &str, b_dirs: &[PathBuf]) -> Option<PathBu
 
 /// Build the `nvcc -v` toolkit layout from `GPUCC_CUDA_ROOT` or the running binary's prefix.
 pub fn build_nvcc_toolkit_layout(target: CliTargetArch) -> NvccToolkitLayout {
+    build_nvcc_toolkit_layout_with_env(target, &DriverEnv::from_process_env())
+}
+
+pub fn build_nvcc_toolkit_layout_with_env(
+    target: CliTargetArch,
+    env: &DriverEnv,
+) -> NvccToolkitLayout {
     let target_dir = match target {
         CliTargetArch::AArch64 => "targets/sbsa-linux",
         _ => "targets/x86_64-linux",
     };
-    if let Some(root) = std::env::var_os("GPUCC_CUDA_ROOT") {
+    if let Some(root) = &env.gpucc_cuda_root {
         return NvccToolkitLayout::monolithic(&PathBuf::from(root), target_dir);
     }
     let root = std::env::current_exe()
@@ -450,11 +665,11 @@ pub fn build_nvcc_toolkit_layout(target: CliTargetArch) -> NvccToolkitLayout {
             layout.host_link_launcher = cxx_cand.to_string_lossy().into_owned();
         }
     }
-    let sys_incs = split_env_colon_paths("GPUCC_SYSTEM_INCLUDES");
+    let sys_incs = split_colon_paths_str(env.gpucc_system_includes.as_deref());
     if !sys_incs.is_empty() {
         layout.system_include_dirs = sys_incs;
     }
-    let lib_dirs = split_env_colon_paths("GPUCC_LIB_DIRS");
+    let lib_dirs = split_colon_paths_str(env.gpucc_lib_dirs.as_deref());
     if !lib_dirs.is_empty() {
         layout.library_dirs = lib_dirs;
     }
@@ -505,6 +720,8 @@ pub fn usage_banner() -> &'static str {
     "gpucc-ng — Unified Next-Gen Multi-Target C/C++/CUDA Zero-.o Compiler, Assembler & Parallel Linker\n\
      Usage:\n\
        gpucc-ng [options] <inputs.c/.cpp/.cu/.s/.S/.o/.a/.so...> [-o <output>]\n\
+       gpucc-ng --daemon [--daemon-sock <path>] [--daemon-window-ms=<N>] [--daemon-max-batch=<N>]\n\
+       gpucc-ng --daemon-stop [--daemon-sock <path>]\n\
        gpucc-ng --vk-probe\n\n\
      Options:\n\
        --target=<aarch64|x86_64|nvptx64>  Target architecture (default: host native)\n\
@@ -522,7 +739,9 @@ pub fn usage_banner() -> &'static str {
        --gc-sections / --no-gc-sections   Enable/disable frontier-BFS dead section GC (default: on)\n\
        --icf=<none|safe|all>              Enable 128-bit Merkle Identical Code Folding (default: safe)\n\
        -MMD / -MD / -MF <d> / -MQ <t>     Emit GCC/Ninja-compatible .d dependency files\n\
-       --stats                            Print compile + zero-copy SealedMemfd link timings\n"
+       --stats                            Print compile + zero-copy SealedMemfd link timings\n\
+       --daemon                           Start resident warm HeaderCache + Vulkan 1.4 coalescer\n\
+       --daemon-stop                      Gracefully stop resident daemon at --daemon-sock / $GPUCC_SOCKET\n"
 }
 
 #[derive(Default)]
@@ -839,10 +1058,126 @@ fn ingest_linker_tokens(
     Ok(())
 }
 
+fn parse_daemon_subcommand(args: &[String]) -> Result<DriverEarlyOutcome, String> {
+    let mut is_start = false;
+    let mut is_stop = false;
+    let mut opts = DaemonCliOptions::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--daemon" => is_start = true,
+            "--daemon-stop" => is_stop = true,
+            "--daemon-sock" | "--socket" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(format!("missing argument to `{a}`"));
+                };
+                opts.socket_path = Some(PathBuf::from(val));
+            }
+            "--daemon-window-ms" | "--window-ms" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(format!("missing argument to `{a}`"));
+                };
+                let ms = val
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer `{val}` for `{a}`"))?;
+                opts.window_ms = Some(ms);
+            }
+            "--daemon-max-batch" | "--max-batch" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    return Err(format!("missing argument to `{a}`"));
+                };
+                let mb = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid integer `{val}` for `{a}`"))?;
+                opts.max_batch = Some(mb);
+            }
+            _ if let Some(v) = a
+                .strip_prefix("--daemon-sock=")
+                .or_else(|| a.strip_prefix("--socket=")) =>
+            {
+                opts.socket_path = Some(PathBuf::from(v));
+            }
+            _ if let Some(v) = a
+                .strip_prefix("--daemon-window-ms=")
+                .or_else(|| a.strip_prefix("--window-ms=")) =>
+            {
+                let ms = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid integer `{v}` for `--daemon-window-ms`"))?;
+                opts.window_ms = Some(ms);
+            }
+            _ if let Some(v) = a
+                .strip_prefix("--daemon-max-batch=")
+                .or_else(|| a.strip_prefix("--max-batch=")) =>
+            {
+                let mb = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid integer `{v}` for `--daemon-max-batch`"))?;
+                opts.max_batch = Some(mb);
+            }
+            other => {
+                return Err(format!(
+                    "unrecognized option `{other}` in `--daemon` / `--daemon-stop` invocation"
+                ));
+            }
+        }
+        i += 1;
+    }
+    if is_start && is_stop {
+        return Err("cannot specify both `--daemon` and `--daemon-stop`".to_string());
+    }
+    if is_stop {
+        Ok(DriverEarlyOutcome::StopDaemon {
+            socket_path: opts.socket_path,
+        })
+    } else {
+        Ok(DriverEarlyOutcome::RunDaemon(opts))
+    }
+}
+
+fn rewrite_relative_at_files(raw_args: &[String], cwd: Option<&Path>) -> Vec<String> {
+    let Some(base) = cwd else {
+        return raw_args.to_vec();
+    };
+    raw_args
+        .iter()
+        .map(|arg| {
+            if let Some(rest) = arg.strip_prefix('@')
+                && !rest.is_empty()
+            {
+                let p = Path::new(rest);
+                if p.is_relative() {
+                    let joined = base.join(p);
+                    if joined.is_file() {
+                        return format!("@{}", joined.display());
+                    }
+                }
+            }
+            arg.clone()
+        })
+        .collect()
+}
+
 /// Parse a full multi-call driver `argv` (including `argv[0]`), returning either an early query
 /// outcome or a complete [`NgDriverInvocation`] ready for in-process compilation & linking.
 pub fn parse_driver_argv(
     argv: &[String],
+) -> Result<Result<NgDriverInvocation, DriverEarlyOutcome>, String> {
+    let (clean_argv, encoded_env) = DriverEnv::strip_from_synthetic_args(argv);
+    let env = encoded_env.unwrap_or_else(DriverEnv::from_process_env);
+    parse_driver_argv_with_env_and_cwd(&clean_argv, &env, None)
+}
+
+/// Parse `argv` against an explicit [`DriverEnv`] and optional non-global `cwd` (used by the
+/// resident coalescing daemon so concurrent workers never mutate process-global `cwd` or `env`).
+pub fn parse_driver_argv_with_env_and_cwd(
+    argv: &[String],
+    env: &DriverEnv,
+    cwd: Option<&Path>,
 ) -> Result<Result<NgDriverInvocation, DriverEarlyOutcome>, String> {
     let argv0 = argv.first().map(|s| s.as_str()).unwrap_or("gpucc-ng");
     let prog_base = argv0.rsplit('/').next().unwrap_or(argv0);
@@ -853,8 +1188,8 @@ pub fn parse_driver_argv(
         .and_then(|b| b.strip_suffix("-wrapped"))
         .unwrap_or(prog_base);
     if clean_base == "expand-response-params" {
-        let raw_tail = &argv[1..];
-        let expanded = expand_response_args(raw_tail).unwrap_or_else(|_| raw_tail.to_vec());
+        let raw_tail = rewrite_relative_at_files(&argv[1..], cwd);
+        let expanded = expand_response_args(&raw_tail).unwrap_or_else(|_| argv[1..].to_vec());
         return Ok(Err(DriverEarlyOutcome::ExpandResponseParams(expanded)));
     }
 
@@ -863,17 +1198,25 @@ pub fn parse_driver_argv(
         return Ok(Err(DriverEarlyOutcome::PrintStdout(usage_banner().to_string())));
     }
 
-    let expanded_cli = expand_response_args(raw_args).map_err(|e| e.to_string())?;
+    let at_rewritten = rewrite_relative_at_files(raw_args, cwd);
+    let expanded_cli = expand_response_args(&at_rewritten).map_err(|e| e.to_string())?;
     if expanded_cli.iter().any(|a| a == "-h" || a == "--help") {
         return Ok(Err(DriverEarlyOutcome::PrintStdout(usage_banner().to_string())));
     }
     if expanded_cli.iter().any(|a| a == "--vk-probe") {
         return Ok(Err(DriverEarlyOutcome::VulkanProbe));
     }
+    if expanded_cli
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--daemon" || a == "--daemon-stop")
+    {
+        return parse_daemon_subcommand(&expanded_cli).map(Err);
+    }
 
     // Detect persona (`argv[0]` overridden by `--driver-mode=`, or `GPUCC_DRIVER_PERSONA` env).
-    let base_persona = if let Some(env_mode) = std::env::var_os("GPUCC_DRIVER_PERSONA") {
-        DriverPersona::from_driver_mode(&env_mode.to_string_lossy())
+    let base_persona = if let Some(env_mode) = &env.driver_persona {
+        DriverPersona::from_driver_mode(env_mode)
             .unwrap_or_else(|| DriverPersona::from_argv0(argv0))
     } else {
         DriverPersona::from_argv0(argv0)
@@ -930,6 +1273,11 @@ pub fn parse_driver_argv(
                     | "--gpu-architecture"
                     | "--cuda-gpu-arch"
                     | "--socket"
+                    | "--daemon-sock"
+                    | "--daemon-window-ms"
+                    | "--daemon-max-batch"
+                    | "--window-ms"
+                    | "--max-batch"
                     | "-iquote"
                     | "-I"
                     | "-isystem"
@@ -983,16 +1331,16 @@ pub fn parse_driver_argv(
     };
 
     check_segment(&expanded_cli)?;
-    let wrapper_active = nix_cc_wrapper_already_active();
+    let wrapper_active = env.nix_cc_wrapper_active;
     let mut full_args: Vec<String> = Vec::new();
     if !wrapper_active {
-        let before = parse_env_shell_words("NIX_CFLAGS_COMPILE_BEFORE");
+        let before = parse_shell_words_str(env.nix_cflags_compile_before.as_deref());
         check_segment(&before)?;
         full_args.extend(before);
     }
     full_args.extend(expanded_cli.iter().cloned());
     if !wrapper_active {
-        let after = parse_env_shell_words("NIX_CFLAGS_COMPILE");
+        let after = parse_shell_words_str(env.nix_cflags_compile.as_deref());
         check_segment(&after)?;
         full_args.extend(after);
     }
@@ -1008,9 +1356,7 @@ pub fn parse_driver_argv(
         merge_strings: true,
         entry_symbol: gpucc_ld::DEFAULT_ENTRY_SYMBOL.to_string(),
         explicit_entry: false,
-        ptxas_bin: std::env::var_os("PTXAS")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from),
+        ptxas_bin: env.ptxas.as_ref().map(PathBuf::from),
         use_vulkan_lex_prescan: false,
         print_stats: false,
         syntax_only: false,
@@ -1049,11 +1395,13 @@ pub fn parse_driver_argv(
         build_id: BuildIdStyle::None,
         default_as_needed: false,
         ordered_items: Vec::new(),
+        verbose_banner: None,
+        expanded_cli_args: expanded_cli,
     };
 
     if !wrapper_active {
         let mut env_lstate = LinkerStreamState::new();
-        let before_ld = parse_env_shell_words("NIX_LDFLAGS_BEFORE");
+        let before_ld = parse_shell_words_str(env.nix_ldflags_before.as_deref());
         ingest_linker_tokens(&before_ld, &mut inv, &mut env_lstate, false)?;
     }
 
@@ -1513,7 +1861,7 @@ pub fn parse_driver_argv(
     flush_wl(&mut pending_wl_tokens, &mut inv, &mut lstate)?;
 
     if !wrapper_active {
-        let after_ld = parse_env_shell_words("NIX_LDFLAGS");
+        let after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
         ingest_linker_tokens(&after_ld, &mut inv, &mut lstate, true)?;
     }
 
@@ -1605,7 +1953,7 @@ pub fn parse_driver_argv(
 
     if parsed.verbose {
         if parsed.persona.is_nvcc() {
-            let layout = build_nvcc_toolkit_layout(parsed.target);
+            let layout = build_nvcc_toolkit_layout_with_env(parsed.target, env);
             if inv.ordered_items.is_empty() || is_cmake_nvcc_dummy {
                 return Ok(Err(DriverEarlyOutcome::PrintStderr(
                     format_nvcc_verbose_preamble(&layout),
@@ -1640,13 +1988,13 @@ pub fn parse_driver_argv(
                 sm_number: sm,
                 version: NVCC_PERSONA_VERSION,
             };
-            eprint!("{}", format_nvcc_verbose_trace(&layout, &job));
+            inv.verbose_banner = Some(format_nvcc_verbose_trace(&layout, &job));
         } else {
             let banner = format_host_verbose_stderr(parsed.persona, &inv.prog_name, parsed.target);
             if inv.ordered_items.is_empty() {
                 return Ok(Err(DriverEarlyOutcome::PrintStderr(banner)));
             }
-            eprint!("{banner}");
+            inv.verbose_banner = Some(banner);
         }
     }
 
@@ -1665,6 +2013,34 @@ pub fn build_tu_preproc_config(
     sm_number: u32,
     effective_pic: bool,
 ) -> PreprocConfig {
+    let env = DriverEnv::from_process_env();
+    build_tu_preproc_config_in_cwd(
+        inv,
+        &env,
+        None,
+        source_path,
+        kind,
+        per_input_lang,
+        sm_number,
+        effective_pic,
+    )
+    .0
+}
+
+/// Build the per-TU [`PreprocConfig`] against an explicit [`DriverEnv`] and optional `cwd`,
+/// resolving relative include/pre-include paths against `cwd` without mutating process-global
+/// working directory and returning a [`CwdPathMapper`] to restore exact CLI-relative depfile paths.
+#[allow(clippy::too_many_arguments)]
+pub fn build_tu_preproc_config_in_cwd(
+    inv: &NgDriverInvocation,
+    env: &DriverEnv,
+    cwd: Option<&Path>,
+    source_path: &Path,
+    kind: SourceInputKind,
+    per_input_lang: Option<&str>,
+    sm_number: u32,
+    effective_pic: bool,
+) -> (PreprocConfig, CwdPathMapper) {
     let parsed = &inv.parsed;
     let pp_target = match parsed.target {
         CliTargetArch::AArch64 => PreprocTarget::AArch64Linux,
@@ -1720,17 +2096,17 @@ pub fn build_tu_preproc_config(
     // `<arm_neon.h>`, `<immintrin.h>`, ...) remain available unless `-nostdinc`/`-nobuiltininc`.
     if !cfg.nostdinc && !inv.nostdlibinc && !parsed.freestanding {
         if pp_lang.is_cxx() && !inv.nostdincxx {
-            for d in split_env_colon_paths("CPLUS_INCLUDE_PATH") {
+            for d in split_colon_paths_str(env.cplus_include_path.as_deref()) {
                 cfg.system_dirs.push(d);
             }
         }
-        for d in split_env_colon_paths("C_INCLUDE_PATH") {
+        for d in split_colon_paths_str(env.c_include_path.as_deref()) {
             cfg.system_dirs.push(d);
         }
 
         // Hermetic Nix wrapper system include overrides (`GPUCC_CXX_SYSTEM_INCLUDES` + `GPUCC_SYSTEM_INCLUDES`).
-        let nix_c_sys = split_env_colon_paths("GPUCC_SYSTEM_INCLUDES");
-        let nix_cxx_sys = split_env_colon_paths("GPUCC_CXX_SYSTEM_INCLUDES");
+        let nix_c_sys = split_colon_paths_str(env.gpucc_system_includes.as_deref());
+        let nix_cxx_sys = split_colon_paths_str(env.gpucc_cxx_system_includes.as_deref());
         if !nix_c_sys.is_empty() || !nix_cxx_sys.is_empty() {
             let mut builtins = Vec::new();
             if pp_lang.is_cxx() && !inv.nostdincxx {
@@ -1741,6 +2117,43 @@ pub fn build_tu_preproc_config(
         } else if inv.nostdincxx && pp_lang.is_cxx() {
             // Omit C++ stdlib dirs while keeping C system dirs.
             cfg.builtin_system_dirs = default_builtin_system_dirs(pp_target, LangMode::C11);
+        }
+    }
+
+    let mut mapper = CwdPathMapper::default();
+    if let Some(base) = cwd {
+        if source_path.is_relative() {
+            mapper.base_dir = Some(base.to_path_buf());
+        }
+        let mut resolve_dirs = |dirs: &mut Vec<PathBuf>| {
+            for d in dirs.iter_mut() {
+                if d.is_relative() {
+                    let orig = d.clone();
+                    let abs = base.join(&orig);
+                    if orig == Path::new(".") {
+                        mapper.dot_dir_mappings.push((abs.clone(), orig));
+                    } else {
+                        mapper.rel_dir_mappings.push((abs.clone(), orig));
+                    }
+                    *d = abs;
+                } else {
+                    mapper.explicit_abs_dirs.push(d.clone());
+                }
+            }
+        };
+        resolve_dirs(&mut cfg.quote_dirs);
+        resolve_dirs(&mut cfg.include_dirs);
+        resolve_dirs(&mut cfg.system_dirs);
+        resolve_dirs(&mut cfg.builtin_system_dirs);
+        resolve_dirs(&mut cfg.after_dirs);
+
+        for p in &mut cfg.pre_includes {
+            if p.is_relative() {
+                let orig = p.clone();
+                let abs = base.join(&orig);
+                mapper.rel_pre_includes.push((abs.clone(), orig));
+                *p = abs;
+            }
         }
     }
 
@@ -1824,7 +2237,7 @@ pub fn build_tu_preproc_config(
     }
     cfg.cli_macros.extend(user_macros);
 
-    cfg
+    (cfg, mapper)
 }
 
 pub fn resolve_effective_standard(
@@ -1924,6 +2337,8 @@ pub fn invocation_from_legacy_options(opts: &crate::NgBuildOptions) -> NgDriverI
         build_id: BuildIdStyle::None,
         default_as_needed: false,
         ordered_items,
+        verbose_banner: None,
+        expanded_cli_args: Vec::new(),
     };
 
     // Also harvest any `-L` / `-l` / `-Wl,` / `-fPIC` forwarded through `host_compiler_args` / `host_linker_args`.
@@ -1945,8 +2360,12 @@ pub fn invocation_from_legacy_options(opts: &crate::NgBuildOptions) -> NgDriverI
 
     // Apply `$NIX_CFLAGS_COMPILE` include paths if not already present.
     if !nix_cc_wrapper_already_active() && !opts.parsed.freestanding {
-        for flag_list in ["NIX_CFLAGS_COMPILE_BEFORE", "NIX_CFLAGS_COMPILE"] {
-            let toks = parse_env_shell_words(flag_list);
+        let env = DriverEnv::from_process_env();
+        for raw_flags in [
+            env.nix_cflags_compile_before.as_deref(),
+            env.nix_cflags_compile.as_deref(),
+        ] {
+            let toks = parse_shell_words_str(raw_flags);
             let mut k = 0usize;
             while k < toks.len() {
                 match toks[k].as_str() {
@@ -1983,7 +2402,7 @@ pub fn invocation_from_legacy_options(opts: &crate::NgBuildOptions) -> NgDriverI
                 k += 1;
             }
         }
-        let after_ld = parse_env_shell_words("NIX_LDFLAGS");
+        let after_ld = parse_shell_words_str(env.nix_ldflags.as_deref());
         let _ = ingest_linker_tokens(&after_ld, &mut inv, &mut lstate, true);
     }
 
