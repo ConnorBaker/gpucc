@@ -1,4 +1,4 @@
-//! AArch64 (A64) instruction encoder: integer, load/store, exclusive and LSE atomics,
+//! AArch64 (A64) instruction encoder: integer, load/store, exclusive, LSE and LS64 atomics,
 //! system, scalar floating-point, and AdvSIMD / NEON vector instructions in GNU as syntax.
 
 use crate::asm::{A64Field, FixKind};
@@ -1179,6 +1179,29 @@ fn pair(m: &str, a: &mut A) -> R<Insn> {
         | rt.n)
 }
 
+/// FEAT_LS64, FEAT_LS64_V and FEAT_LS64_ACCDATA: a single 64-byte transfer.
+fn ls64(m: &str, a: &mut A) -> R<Insn> {
+    let base = match m {
+        "ld64b" => 0xf83f_d000,
+        "st64b" => 0xf83f_9000,
+        "st64bv" | "st64bv0" => {
+            let rs = a.reg_c()?;
+            if !rs.is64() {
+                return Err(format!("`{m}` needs a 64-bit status register"));
+            }
+            let op = if m == "st64bv" { 0xf820_b000 } else { 0xf820_a000 };
+            op | (rs.zr()? << 16)
+        }
+        _ => unreachable!(),
+    };
+    // Rt names eight consecutive X registers. Rt<0> must be 0 and Rt<4:3> cannot be 11.
+    let rt = a.reg_c()?;
+    if rt.c != RC::X || rt.n % 2 != 0 || rt.n > 22 {
+        return Err(format!("`{m}` needs an even data register from x0 through x22"));
+    }
+    w(base | (a.base_only()? << 5) | rt.n)
+}
+
 /// Split an atomic mnemonic suffix into (ordering, size) per `{,a,l,al}{,b,h}`.
 fn atomic_suffix(rest: &str) -> Option<(u32, u32, Option<u32>)> {
     let (ord, size) = match rest.as_bytes().last() {
@@ -1738,6 +1761,7 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
         | "stur" | "ldurb" | "sturb" | "ldurh" | "sturh" | "ldursb" | "ldursh" | "ldursw" | "prfm"
         | "prfum" => ldst(m, a),
         "ldp" | "stp" | "ldpsw" | "ldnp" | "stnp" => pair(m, a),
+        "ld64b" | "st64b" | "st64bv" | "st64bv0" => ls64(m, a),
         "svc" | "hvc" | "smc" | "brk" | "hlt" => {
             let imm = a.imm_in(0, 0xffff, "immediate")?;
             let base = match m {
