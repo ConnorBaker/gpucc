@@ -69,9 +69,9 @@ pub fn resolve_library_in_dirs(
     )))
 }
 
-/// Fast heuristic check whether a non-ELF, non-`!<arch>` byte slice is an ASCII GNU `ld` script.
+/// Fast heuristic check whether a non-ELF, non-archive byte slice is an ASCII GNU `ld` script.
 pub fn looks_like_gnu_linker_script(buf: &[u8]) -> bool {
-    if buf.is_empty() || buf.starts_with(&ELFMAG) || buf.starts_with(b"!<arch>\n") {
+    if buf.is_empty() || buf.starts_with(&ELFMAG) || crate::ingest::is_archive_magic(buf) {
         return false;
     }
     // Reject binary blobs containing NUL bytes in the first 4 KiB.

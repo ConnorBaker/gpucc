@@ -45,46 +45,39 @@ pub const FATBINC_VERSION: u32 = 1;
 // ============================================================
 // Minimal ELF64 Constants (`ET_REL` Packager)
 // ============================================================
-const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
-const ELFCLASS64: u8 = 2;
-const ELFDATA2LSB: u8 = 1;
-const EV_CURRENT: u8 = 1;
 // `SHF_GNU_RETAIN` (`0x0020_0000`) lies in `SHF_MASKOS`; GNU Binutils `ld --gc-sections`
 // and `readelf` only interpret `0x0020_0000` as `SHF_GNU_RETAIN` when `EI_OSABI == ELFOSABI_GNU (3)`.
-pub const ELFOSABI_GNU: u8 = 3;
-const ET_REL: u16 = 1;
+const ELFMAG: [u8; 4] = object::elf::ELFMAG;
+pub const ELFOSABI_GNU: u8 = object::elf::ELFOSABI_GNU;
+const ET_REL: u16 = object::elf::ET_REL;
 
-pub const EM_X86_64: u16 = 62;
-pub const EM_AARCH64: u16 = 183;
+pub const EM_X86_64: u16 = object::elf::EM_X86_64;
+pub const EM_AARCH64: u16 = object::elf::EM_AARCH64;
 
-pub const R_X86_64_64: u32 = 1;
-pub const R_X86_64_PC32: u32 = 2;
-pub const R_X86_64_PLT32: u32 = 4;
-pub const R_AARCH64_ABS64: u32 = 257;
-pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275;
-pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277;
-pub const R_AARCH64_CALL26: u32 = 283;
+pub const R_X86_64_64: u32 = object::elf::R_X86_64_64;
+pub const R_X86_64_PC32: u32 = object::elf::R_X86_64_PC32;
+pub const R_X86_64_PLT32: u32 = object::elf::R_X86_64_PLT32;
+pub const R_AARCH64_ABS64: u32 = object::elf::R_AARCH64_ABS64;
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = object::elf::R_AARCH64_ADR_PREL_PG_HI21;
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = object::elf::R_AARCH64_ADD_ABS_LO12_NC;
+pub const R_AARCH64_CALL26: u32 = object::elf::R_AARCH64_CALL26;
 
-const SHT_NULL: u32 = 0;
-const SHT_PROGBITS: u32 = 1;
-const SHT_SYMTAB: u32 = 2;
-const SHT_STRTAB: u32 = 3;
-const SHT_RELA: u32 = 4;
-pub const SHT_NOBITS: u32 = 8;
-pub const SHT_INIT_ARRAY: u32 = 14;
+const SHT_PROGBITS: u32 = object::elf::SHT_PROGBITS;
+const SHT_SYMTAB: u32 = object::elf::SHT_SYMTAB;
+pub const SHT_NOBITS: u32 = object::elf::SHT_NOBITS;
+pub const SHT_INIT_ARRAY: u32 = object::elf::SHT_INIT_ARRAY;
 
-pub const SHF_WRITE: u64 = 0x1;
-pub const SHF_ALLOC: u64 = 0x2;
-pub const SHF_EXECINSTR: u64 = 0x4;
-const SHF_INFO_LINK: u64 = 0x40;
-pub const SHF_GNU_RETAIN: u64 = 0x0020_0000;
+pub const SHF_WRITE: u64 = object::elf::SHF_WRITE as u64;
+pub const SHF_ALLOC: u64 = object::elf::SHF_ALLOC as u64;
+pub const SHF_EXECINSTR: u64 = object::elf::SHF_EXECINSTR as u64;
+pub const SHF_GNU_RETAIN: u64 = object::elf::SHF_GNU_RETAIN as u64;
 
-const STB_LOCAL: u8 = 0;
-const STB_GLOBAL: u8 = 1;
-const STT_NOTYPE: u8 = 0;
-const STT_OBJECT: u8 = 1;
-const STT_FUNC: u8 = 2;
-const STT_SECTION: u8 = 3;
+const STB_LOCAL: u8 = object::elf::STB_LOCAL;
+const STB_GLOBAL: u8 = object::elf::STB_GLOBAL;
+const STT_NOTYPE: u8 = object::elf::STT_NOTYPE;
+const STT_OBJECT: u8 = object::elf::STT_OBJECT;
+const STT_FUNC: u8 = object::elf::STT_FUNC;
+const STT_SECTION: u8 = object::elf::STT_SECTION;
 
 /// 16-byte Outer NVIDIA Fatbin Header emitted at 8-byte alignment into `.nv_fatbin`
 /// (or `__nv_relfatbin` when `rdc == true`).
@@ -614,79 +607,54 @@ pub fn parse_fatbin_container(bytes: &[u8]) -> Result<Vec<ParsedFatbinEntry>, Fa
 }
 
 // ============================================================
-// ELF64 `ET_REL` `.o` Packager (`EM_AARCH64` & `EM_X86_64`)
+// ELF64 `ET_REL` `.o` Packager (`object::write::elf::Writer`)
 // ============================================================
-struct StrtabBuilder {
-    buf: Vec<u8>,
+#[inline]
+const fn elf_sym_info(bind: u8, stype: u8) -> u8 {
+    (bind << 4) | (stype & 0x0f)
 }
 
-impl StrtabBuilder {
-    fn new() -> Self {
-        Self { buf: vec![0] }
-    }
-
-    fn push(&mut self, s: &str) -> u32 {
-        if s.is_empty() {
-            return 0;
-        }
-        let off = self.buf.len() as u32;
-        self.buf.extend_from_slice(s.as_bytes());
-        self.buf.push(0);
-        off
-    }
-}
-
-fn align_vec(buf: &mut Vec<u8>, align: usize) -> u64 {
-    if align > 1 {
-        let rem = buf.len() % align;
-        if rem != 0 {
-            buf.resize(buf.len() + (align - rem), 0);
-        }
-    }
-    buf.len() as u64
-}
-
-fn push_elf64_sym(
-    buf: &mut Vec<u8>,
-    st_name: u32,
-    st_bind: u8,
-    st_type: u8,
-    st_shndx: u16,
-    st_value: u64,
+#[inline]
+fn fat_sym(
+    name: Option<object::write::StringId>,
+    section: Option<object::write::elf::SectionIndex>,
+    bind: u8,
+    stype: u8,
     st_size: u64,
-) {
-    buf.extend_from_slice(&st_name.to_le_bytes());
-    buf.push((st_bind << 4) | (st_type & 0x0f));
-    buf.push(0); // st_other = STV_DEFAULT
-    buf.extend_from_slice(&st_shndx.to_le_bytes());
-    buf.extend_from_slice(&st_value.to_le_bytes());
-    buf.extend_from_slice(&st_size.to_le_bytes());
+) -> object::write::elf::Sym {
+    object::write::elf::Sym {
+        name,
+        section,
+        st_info: elf_sym_info(bind, stype),
+        st_other: 0,
+        st_shndx: if section.is_some() { 0 } else { object::elf::SHN_UNDEF },
+        st_value: 0,
+        st_size,
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_elf64_shdr(
-    buf: &mut Vec<u8>,
-    sh_name: u32,
+#[inline]
+fn fat_shdr(
+    name: object::write::StringId,
     sh_type: u32,
     sh_flags: u64,
-    sh_addr: u64,
-    sh_offset: u64,
+    sh_offset: usize,
     sh_size: u64,
-    sh_link: u32,
-    sh_info: u32,
     sh_addralign: u64,
     sh_entsize: u64,
-) {
-    buf.extend_from_slice(&sh_name.to_le_bytes());
-    buf.extend_from_slice(&sh_type.to_le_bytes());
-    buf.extend_from_slice(&sh_flags.to_le_bytes());
-    buf.extend_from_slice(&sh_addr.to_le_bytes());
-    buf.extend_from_slice(&sh_offset.to_le_bytes());
-    buf.extend_from_slice(&sh_size.to_le_bytes());
-    buf.extend_from_slice(&sh_link.to_le_bytes());
-    buf.extend_from_slice(&sh_info.to_le_bytes());
-    buf.extend_from_slice(&sh_addralign.to_le_bytes());
-    buf.extend_from_slice(&sh_entsize.to_le_bytes());
+) -> object::write::elf::SectionHeader {
+    object::write::elf::SectionHeader {
+        name: Some(name),
+        sh_type,
+        sh_flags,
+        sh_addr: 0,
+        sh_offset: sh_offset as u64,
+        sh_size,
+        sh_link: 0,
+        sh_info: 0,
+        sh_addralign,
+        sh_entsize,
+    }
 }
 
 /// Package one or more device images into an ELF64 `ET_REL` `.o` object file compatible with
@@ -695,280 +663,128 @@ pub fn pack_fatbin_elf_object(
     images: &[FatbinImage],
     opts: &FatbinPackOptions,
 ) -> Result<Vec<u8>, FatbinError> {
+    use object::Endianness;
+    use object::write::elf::{FileHeader, Rel, Writer};
+
     let fatbin_bytes = build_fatbin_container(images, opts.scrub_nix_store_paths)?;
     let wrapper_bytes = CudaFatBinaryWrapper::new().to_le_bytes();
+    let fatbin_sec_name: &[u8] = if opts.rdc { b"__nv_relfatbin" } else { b".nv_fatbin" };
 
-    let fatbin_sec_name = if opts.rdc {
-        "__nv_relfatbin"
-    } else {
-        ".nv_fatbin"
-    };
-
-    let module_id_bytes: Option<Vec<u8>> = if opts.rdc {
-        let id_str = match &opts.module_id {
-            Some(custom) => custom.clone(),
-            None => {
-                let digest = hash128_domain(b"gpucc.nv_module_id.v1", &fatbin_bytes);
-                format!("_{}", digest.low64_hex())
-            }
-        };
+    let module_id_bytes: Option<Vec<u8>> = opts.rdc.then(|| {
+        let id_str = opts.module_id.clone().unwrap_or_else(|| {
+            let digest = hash128_domain(b"gpucc.nv_module_id.v1", &fatbin_bytes);
+            format!("_{}", digest.low64_hex())
+        });
         let mut raw = id_str.into_bytes();
         if !raw.ends_with(&[0]) {
             raw.push(0);
         }
-        Some(raw)
-    } else {
-        None
-    };
+        raw
+    });
 
-    // Build `.shstrtab` & `.strtab`.
-    let mut shstrtab = StrtabBuilder::new();
-    let sh_name_fatbin = shstrtab.push(fatbin_sec_name);
-    let sh_name_mod_id = if opts.rdc {
-        shstrtab.push("__nv_module_id")
-    } else {
-        0
-    };
-    let sh_name_segment = shstrtab.push(".nvFatBinSegment");
-    let sh_name_rela = shstrtab.push(".rela.nvFatBinSegment");
-    let sh_name_gnustack = shstrtab.push(".note.GNU-stack");
-    let sh_name_symtab = shstrtab.push(".symtab");
-    let sh_name_strtab = shstrtab.push(".strtab");
-    let sh_name_shstrtab = shstrtab.push(".shstrtab");
+    let mut out = Vec::new();
+    {
+        let mut writer = Writer::new(Endianness::Little, true, &mut out);
+        writer.reserve_file_header();
+        writer.reserve_null_section_index();
 
-    let fat_shndx: u16 = 1;
-    let mod_shndx: u16 = 2;
-    let seg_shndx: u16 = if opts.rdc { 3 } else { 2 };
-    let sym_shndx: u32 = if opts.rdc { 6 } else { 5 };
-    let str_shndx: u32 = sym_shndx + 1;
-    let shstr_shndx: u16 = (str_shndx + 1) as u16;
-    let total_sections: u16 = shstr_shndx + 1;
+        let fat_sec = (writer.reserve_section_index(), writer.add_section_name(fatbin_sec_name));
+        let mod_sec = module_id_bytes
+            .as_ref()
+            .map(|_| (writer.reserve_section_index(), writer.add_section_name(b"__nv_module_id")));
+        let seg_sec = (writer.reserve_section_index(), writer.add_section_name(b".nvFatBinSegment"));
+        let rela_sec = (writer.reserve_section_index(), writer.add_section_name(b".rela.nvFatBinSegment"));
+        let gnustack_sec = (writer.reserve_section_index(), writer.add_section_name(b".note.GNU-stack"));
 
-    // Build `.symtab` (all STB_LOCAL entries precede any STB_GLOBAL entry per ELF spec).
-    let mut strtab = StrtabBuilder::new();
-    let mut symtab_bytes = Vec::with_capacity(24 * 6);
-    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, 0, 0, 0, 0);
-    let fatbin_sec_sym_idx: u64 = 1;
-    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, STT_SECTION, fat_shndx, 0, 0);
-    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, STT_SECTION, seg_shndx, 0, 0);
-    let mut num_local_syms: u32 = 3;
+        writer.reserve_null_symbol_index();
+        let fatbin_sec_sym = writer.reserve_symbol_index(Some(fat_sec.0));
+        writer.reserve_symbol_index(Some(seg_sec.0));
+        let mod_sym_str = mod_sec.map(|(m_sec, _)| {
+            writer.reserve_symbol_index(Some(m_sec));
+            writer.reserve_symbol_index(Some(m_sec));
+            writer.add_string(b"__nv_module_id_str")
+        });
+        writer.reserve_symbol_index(Some(seg_sec.0));
+        let wrap_str = writer.add_string(b"__fatbinwrap");
+        let num_local_syms = writer.symbol_count();
 
-    if let Some(mod_bytes) = &module_id_bytes {
-        push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, STT_SECTION, mod_shndx, 0, 0);
-        let mod_sym_name = strtab.push("__nv_module_id_str");
-        push_elf64_sym(
-            &mut symtab_bytes,
-            mod_sym_name,
-            STB_LOCAL,
-            STT_OBJECT,
-            mod_shndx,
-            0,
-            mod_bytes.len() as u64,
+        let global_wrap_str = opts
+            .global_wrapper_symbol
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|gsym| {
+                writer.reserve_symbol_index(Some(seg_sec.0));
+                writer.add_string(gsym.as_bytes())
+            });
+
+        let symtab_index = writer.reserve_symtab_section_index();
+        writer.reserve_strtab_section_index();
+        writer.reserve_shstrtab_section_index();
+
+        let off_fatbin = writer.reserve(fatbin_bytes.len(), 8);
+        let off_mod = module_id_bytes.as_ref().map(|mb| writer.reserve(mb.len(), 32));
+        let off_seg = writer.reserve(wrapper_bytes.len(), 8);
+        let off_rela = writer.reserve_relocations(1, true);
+        let off_gnustack = writer.reserve(0, 1);
+        writer.reserve_symtab();
+        writer.reserve_strtab();
+        writer.reserve_shstrtab();
+        writer.reserve_section_headers();
+
+        writer
+            .write_file_header(&FileHeader {
+                os_abi: ELFOSABI_GNU,
+                abi_version: 0,
+                e_type: ET_REL,
+                e_machine: opts.host_arch.e_machine(),
+                e_entry: 0,
+                e_flags: 0,
+            })
+            .expect("infallible Vec buffer");
+
+        writer.write_align(8);
+        writer.write(&fatbin_bytes);
+        if let Some(mb) = &module_id_bytes {
+            writer.write_align(32);
+            writer.write(mb);
+        }
+        writer.write_align(8);
+        writer.write(&wrapper_bytes);
+
+        writer.write_align_relocation();
+        writer.write_relocation(
+            true,
+            &Rel { r_offset: 8, r_sym: fatbin_sec_sym.0, r_type: opts.host_arch.abs64_reloc_type(), r_addend: 0 },
         );
-        num_local_syms += 2;
+
+        writer.write_null_symbol();
+        writer.write_symbol(&fat_sym(None, Some(fat_sec.0), STB_LOCAL, STT_SECTION, 0));
+        writer.write_symbol(&fat_sym(None, Some(seg_sec.0), STB_LOCAL, STT_SECTION, 0));
+        if let (Some((m_sec, _)), Some(m_str), Some(mb)) = (mod_sec, mod_sym_str, &module_id_bytes) {
+            writer.write_symbol(&fat_sym(None, Some(m_sec), STB_LOCAL, STT_SECTION, 0));
+            writer.write_symbol(&fat_sym(Some(m_str), Some(m_sec), STB_LOCAL, STT_OBJECT, mb.len() as u64));
+        }
+        writer.write_symbol(&fat_sym(Some(wrap_str), Some(seg_sec.0), STB_LOCAL, STT_OBJECT, wrapper_bytes.len() as u64));
+        if let Some(g_str) = global_wrap_str {
+            writer.write_symbol(&fat_sym(Some(g_str), Some(seg_sec.0), STB_GLOBAL, STT_OBJECT, wrapper_bytes.len() as u64));
+        }
+
+        writer.write_strtab();
+        writer.write_shstrtab();
+
+        writer.write_null_section_header();
+        writer.write_section_header(&fat_shdr(fat_sec.1, SHT_PROGBITS, SHF_ALLOC | SHF_GNU_RETAIN, off_fatbin, fatbin_bytes.len() as u64, 8, 0));
+        if let (Some((_, m_nm)), Some(off), Some(mb)) = (mod_sec, off_mod, &module_id_bytes) {
+            writer.write_section_header(&fat_shdr(m_nm, SHT_PROGBITS, SHF_ALLOC | SHF_GNU_RETAIN, off, mb.len() as u64, 32, 0));
+        }
+        writer.write_section_header(&fat_shdr(seg_sec.1, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN, off_seg, wrapper_bytes.len() as u64, 8, 0));
+        writer.write_relocation_section_header(rela_sec.1, seg_sec.0, symtab_index, off_rela, 1, true);
+        writer.write_section_header(&fat_shdr(gnustack_sec.1, SHT_PROGBITS, 0, off_gnustack, 0, 1, 0));
+        writer.write_symtab_section_header(num_local_syms);
+        writer.write_strtab_section_header();
+        writer.write_shstrtab_section_header();
+        debug_assert_eq!(writer.reserved_len(), writer.len());
     }
-
-    let local_wrap_name = strtab.push("__fatbinwrap");
-    push_elf64_sym(
-        &mut symtab_bytes,
-        local_wrap_name,
-        STB_LOCAL,
-        STT_OBJECT,
-        seg_shndx,
-        0,
-        wrapper_bytes.len() as u64,
-    );
-    num_local_syms += 1;
-
-    if let Some(global_sym) = &opts.global_wrapper_symbol {
-        let global_name = strtab.push(global_sym);
-        push_elf64_sym(
-            &mut symtab_bytes,
-            global_name,
-            STB_GLOBAL,
-            STT_OBJECT,
-            seg_shndx,
-            0,
-            wrapper_bytes.len() as u64,
-        );
-    }
-
-    // Build `.rela.nvFatBinSegment`: 1 relocation patching `wrapper.data` (+8) -> `fatbin + 0`.
-    let mut rela_bytes = Vec::with_capacity(24);
-    let r_offset: u64 = 8;
-    let r_info: u64 = (fatbin_sec_sym_idx << 32) | (opts.host_arch.abs64_reloc_type() as u64);
-    let r_addend: i64 = 0;
-    rela_bytes.extend_from_slice(&r_offset.to_le_bytes());
-    rela_bytes.extend_from_slice(&r_info.to_le_bytes());
-    rela_bytes.extend_from_slice(&r_addend.to_le_bytes());
-
-    // Assemble ELF64 file image (64-byte Elf64_Ehdr placeholder at offset 0).
-    let mut out = vec![0u8; 64];
-
-    let off_fatbin = align_vec(&mut out, 8);
-    out.extend_from_slice(&fatbin_bytes);
-
-    let (off_mod, len_mod) = if let Some(mod_bytes) = &module_id_bytes {
-        let off = align_vec(&mut out, 32);
-        out.extend_from_slice(mod_bytes);
-        (off, mod_bytes.len() as u64)
-    } else {
-        (0, 0)
-    };
-
-    let off_segment = align_vec(&mut out, 8);
-    out.extend_from_slice(&wrapper_bytes);
-
-    let off_rela = align_vec(&mut out, 8);
-    out.extend_from_slice(&rela_bytes);
-
-    let off_gnustack = out.len() as u64;
-
-    let off_symtab = align_vec(&mut out, 8);
-    out.extend_from_slice(&symtab_bytes);
-
-    let off_strtab = out.len() as u64;
-    out.extend_from_slice(&strtab.buf);
-
-    let off_shstrtab = out.len() as u64;
-    out.extend_from_slice(&shstrtab.buf);
-
-    let off_shdrs = align_vec(&mut out, 8);
-    let mut shdrs = Vec::with_capacity((total_sections as usize) * 64);
-
-    // [0] SHT_NULL
-    push_elf64_shdr(&mut shdrs, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
-    // [1] .nv_fatbin or __nv_relfatbin (`SHF_ALLOC | SHF_GNU_RETAIN`)
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_fatbin,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_GNU_RETAIN,
-        0,
-        off_fatbin,
-        fatbin_bytes.len() as u64,
-        0,
-        0,
-        8,
-        0,
-    );
-    // [2] optional 32B-aligned __nv_module_id (`SHF_ALLOC | SHF_GNU_RETAIN`)
-    if opts.rdc {
-        push_elf64_shdr(
-            &mut shdrs,
-            sh_name_mod_id,
-            SHT_PROGBITS,
-            SHF_ALLOC | SHF_GNU_RETAIN,
-            0,
-            off_mod,
-            len_mod,
-            0,
-            0,
-            32,
-            0,
-        );
-    }
-    // .nvFatBinSegment (`SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN` — avoids DT_TEXTREL in `-shared -z text`!)
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_segment,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN,
-        0,
-        off_segment,
-        wrapper_bytes.len() as u64,
-        0,
-        0,
-        8,
-        0,
-    );
-    // .rela.nvFatBinSegment
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_rela,
-        SHT_RELA,
-        SHF_INFO_LINK,
-        0,
-        off_rela,
-        rela_bytes.len() as u64,
-        sym_shndx,
-        seg_shndx as u32,
-        8,
-        24,
-    );
-    // .note.GNU-stack (`sh_flags = 0`, non-executable stack for glibc 2.41+ `dlopen`!)
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_gnustack,
-        SHT_PROGBITS,
-        0,
-        0,
-        off_gnustack,
-        0,
-        0,
-        0,
-        1,
-        0,
-    );
-    // .symtab
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_symtab,
-        SHT_SYMTAB,
-        0,
-        0,
-        off_symtab,
-        symtab_bytes.len() as u64,
-        str_shndx,
-        num_local_syms,
-        8,
-        24,
-    );
-    // .strtab
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_strtab,
-        SHT_STRTAB,
-        0,
-        0,
-        off_strtab,
-        strtab.buf.len() as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-    // .shstrtab
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_name_shstrtab,
-        SHT_STRTAB,
-        0,
-        0,
-        off_shstrtab,
-        shstrtab.buf.len() as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-
-    out.extend_from_slice(&shdrs);
-
-    // Populate 64-byte `Elf64_Ehdr` at offset 0.
-    out[0..4].copy_from_slice(&ELFMAG);
-    out[4] = ELFCLASS64;
-    out[5] = ELFDATA2LSB;
-    out[6] = EV_CURRENT;
-    out[7] = ELFOSABI_GNU;
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out[18..20].copy_from_slice(&opts.host_arch.e_machine().to_le_bytes());
-    out[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
-    out[40..48].copy_from_slice(&off_shdrs.to_le_bytes());
-    out[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
-    out[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    out[60..62].copy_from_slice(&total_sections.to_le_bytes());
-    out[62..64].copy_from_slice(&shstr_shndx.to_le_bytes());
 
     Ok(out)
 }
@@ -991,69 +807,28 @@ pub struct ExtractedRdcObject {
 pub fn extract_rdc_info_from_elf_object(
     elf: &[u8],
 ) -> Result<Option<ExtractedRdcObject>, String> {
-    if elf.len() < 64 || elf[0..4] != ELFMAG {
-        return Err("input is not a valid 64-bit ELF object".to_string());
-    }
-    let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
-    let e_shentsize = u16::from_le_bytes([elf[58], elf[59]]) as usize;
-    let e_shnum = u16::from_le_bytes([elf[60], elf[61]]) as usize;
-    let e_shstrndx = u16::from_le_bytes([elf[62], elf[63]]) as usize;
-    if e_shnum == 0 || e_shentsize < 64 || e_shstrndx >= e_shnum {
+    use object::LittleEndian as LE;
+    use object::elf::{FileHeader64, SHN_UNDEF, SHN_XINDEX};
+    use object::read::elf::{FileHeader as _, SectionHeader as _, Sym as _};
+
+    let ehdr = FileHeader64::<LE>::parse(elf)
+        .map_err(|e| format!("input is not a valid 64-bit ELF object: {e}"))?;
+    let sections = ehdr
+        .sections(LE, elf)
+        .map_err(|e| format!("invalid ELF section header table: {e}"))?;
+    if sections.is_empty() {
         return Ok(None);
     }
-    let sh_end = e_shoff
-        .checked_add(e_shnum.saturating_mul(e_shentsize))
-        .ok_or_else(|| "ELF section header table overflow".to_string())?;
-    if sh_end > elf.len() {
-        return Err("truncated ELF section header table".to_string());
-    }
-
-    let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
-    let shstr_off =
-        u64::from_le_bytes(elf[shstr_hdr + 24..shstr_hdr + 32].try_into().unwrap()) as usize;
-    let shstr_sz =
-        u64::from_le_bytes(elf[shstr_hdr + 32..shstr_hdr + 40].try_into().unwrap()) as usize;
-    if shstr_off.saturating_add(shstr_sz) > elf.len() {
-        return Err("truncated ELF .shstrtab".to_string());
-    }
-    let shstr = &elf[shstr_off..shstr_off + shstr_sz];
 
     let mut relfatbin_slice: Option<&[u8]> = None;
     let mut mod_id_slice: Option<&[u8]> = None;
-    let mut symtab_info: Option<(usize, usize, usize)> = None; // (off, sz, strtab_shndx)
-
-    for idx in 0..e_shnum {
-        let sh = e_shoff + idx * e_shentsize;
-        let sh_name = u32::from_le_bytes(elf[sh..sh + 4].try_into().unwrap()) as usize;
-        let sh_type = u32::from_le_bytes(elf[sh + 4..sh + 8].try_into().unwrap());
-        let sh_offset =
-            u64::from_le_bytes(elf[sh + 24..sh + 32].try_into().unwrap()) as usize;
-        let sh_size =
-            u64::from_le_bytes(elf[sh + 32..sh + 40].try_into().unwrap()) as usize;
-        let sh_link = u32::from_le_bytes(elf[sh + 40..sh + 44].try_into().unwrap()) as usize;
-
-        if sh_type == SHT_SYMTAB {
-            symtab_info = Some((sh_offset, sh_size, sh_link));
-        }
-        if sh_name >= shstr.len() {
+    for sh in sections.iter() {
+        let Ok(sec_name) = sections.section_name(LE, sh) else {
             continue;
-        }
-        let nul = shstr[sh_name..]
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(shstr.len() - sh_name);
-        let sec_name = std::str::from_utf8(&shstr[sh_name..sh_name + nul]).unwrap_or("");
+        };
         match sec_name {
-            "__nv_relfatbin" => {
-                if sh_offset.saturating_add(sh_size) <= elf.len() {
-                    relfatbin_slice = Some(&elf[sh_offset..sh_offset + sh_size]);
-                }
-            }
-            "__nv_module_id" => {
-                if sh_offset.saturating_add(sh_size) <= elf.len() {
-                    mod_id_slice = Some(&elf[sh_offset..sh_offset + sh_size]);
-                }
-            }
+            b"__nv_relfatbin" => relfatbin_slice = sh.data(LE, elf).ok(),
+            b"__nv_module_id" => mod_id_slice = sh.data(LE, elf).ok(),
             _ => {}
         }
     }
@@ -1070,37 +845,21 @@ pub fn extract_rdc_info_from_elf_object(
     });
 
     let mut register_callbacks = Vec::new();
-    if let Some((sym_off, sym_sz, str_shndx)) = symtab_info
-        && str_shndx < e_shnum
-        && sym_off.saturating_add(sym_sz) <= elf.len()
-    {
-        let str_hdr = e_shoff + str_shndx * e_shentsize;
-        let str_off =
-            u64::from_le_bytes(elf[str_hdr + 24..str_hdr + 32].try_into().unwrap()) as usize;
-        let str_sz =
-            u64::from_le_bytes(elf[str_hdr + 32..str_hdr + 40].try_into().unwrap()) as usize;
-        if str_off.saturating_add(str_sz) <= elf.len() {
-            let strtab = &elf[str_off..str_off + str_sz];
-            let syms = &elf[sym_off..sym_off + sym_sz];
-            let mut off = 0usize;
-            while off + 24 <= syms.len() {
-                let st_name = u32::from_le_bytes(syms[off..off + 4].try_into().unwrap()) as usize;
-                let st_info = syms[off + 4];
-                let st_shndx = u16::from_le_bytes([syms[off + 6], syms[off + 7]]);
-                let bind = st_info >> 4;
-                let stype = st_info & 0x0f;
-                if bind == STB_GLOBAL && stype == STT_FUNC && st_shndx != 0 && st_name < strtab.len() {
-                    let nul = strtab[st_name..]
-                        .iter()
-                        .position(|&b| b == 0)
-                        .unwrap_or(strtab.len() - st_name);
-                    if let Ok(sname) = std::str::from_utf8(&strtab[st_name..st_name + nul])
-                        && sname.starts_with("__gpucc_register_rdc_")
-                    {
-                        register_callbacks.push(sname.to_string());
-                    }
-                }
-                off += 24;
+    if let Ok(symtab) = sections.symbols(LE, elf, SHT_SYMTAB) {
+        let strings = symtab.strings();
+        for (sym_idx, sym) in symtab.enumerate() {
+            let st_shndx = sym.st_shndx(LE);
+            let is_defined = st_shndx != SHN_UNDEF
+                && (st_shndx != SHN_XINDEX
+                    || symtab.shndx(LE, sym_idx).is_some_and(|x| x != 0));
+            if sym.st_bind() == STB_GLOBAL
+                && sym.st_type() == STT_FUNC
+                && is_defined
+                && let Ok(raw_name) = sym.name(LE, strings)
+                && let Ok(sname) = std::str::from_utf8(raw_name)
+                && sname.starts_with("__gpucc_register_rdc_")
+            {
+                register_callbacks.push(sname.to_string());
             }
         }
     }
@@ -1188,398 +947,167 @@ pub fn pack_fatbin_elf_with_init_array(
     global_wrapper_symbol: Option<&str>,
     scrub_nix_paths: bool,
 ) -> Result<Vec<u8>, FatbinError> {
+    use object::Endianness;
+    use object::write::elf::{FileHeader, Rel, Writer};
+
     let fatbin_bytes = build_fatbin_container(images, scrub_nix_paths)?;
     let wrapper_bytes = CudaFatBinaryWrapper::new().to_le_bytes();
-
     let (dtor_code, dtor_relocs, ctor_code, ctor_relocs) =
         encode_dlink_ctor_dtor_code(host_arch, register_callbacks);
+    let abs64 = host_arch.abs64_reloc_type();
 
-    // Sections:
-    // [0] NULL
-    // [1] .text.__cuda_dlink_dtor
-    // [2] .text.__cuda_dlink_ctor
-    // [3] .bss (8-byte `__cuda_dlink_handle`)
-    // [4] .init_array (8-byte pointer -> `__cuda_dlink_ctor`)
-    // [5] .nv_fatbin
-    // [6] .nvFatBinSegment
-    // [7] .note.GNU-stack
-    // [8] .symtab
-    // [9] .strtab
-    // [10] .rela.text.__cuda_dlink_dtor
-    // [11] .rela.text.__cuda_dlink_ctor
-    // [12] .rela.init_array
-    // [13] .rela.nvFatBinSegment
-    // [14] .shstrtab
-    let mut shstrtab = StrtabBuilder::new();
-    let sh_dtor = shstrtab.push(".text.__cuda_dlink_dtor");
-    let sh_ctor = shstrtab.push(".text.__cuda_dlink_ctor");
-    let sh_bss = shstrtab.push(".bss");
-    let sh_init_array = shstrtab.push(".init_array");
-    let sh_fatbin = shstrtab.push(".nv_fatbin");
-    let sh_seg = shstrtab.push(".nvFatBinSegment");
-    let sh_gnustack = shstrtab.push(".note.GNU-stack");
-    let sh_symtab = shstrtab.push(".symtab");
-    let sh_strtab = shstrtab.push(".strtab");
-    let sh_rela_dtor = shstrtab.push(".rela.text.__cuda_dlink_dtor");
-    let sh_rela_ctor = shstrtab.push(".rela.text.__cuda_dlink_ctor");
-    let sh_rela_init = shstrtab.push(".rela.init_array");
-    let sh_rela_seg = shstrtab.push(".rela.nvFatBinSegment");
-    let sh_shstrtab = shstrtab.push(".shstrtab");
+    let mut out = Vec::new();
+    {
+        let mut writer = Writer::new(Endianness::Little, true, &mut out);
+        writer.reserve_file_header();
+        writer.reserve_null_section_index();
 
-    let mut strtab = StrtabBuilder::new();
-    let mut symtab_bytes = Vec::new();
+        let dtor_sec = (writer.reserve_section_index(), writer.add_section_name(b".text.__cuda_dlink_dtor"));
+        let ctor_sec = (writer.reserve_section_index(), writer.add_section_name(b".text.__cuda_dlink_ctor"));
+        let bss_sec = (writer.reserve_section_index(), writer.add_section_name(b".bss"));
+        let init_array_sec = (writer.reserve_section_index(), writer.add_section_name(b".init_array"));
+        let fatbin_sec = (writer.reserve_section_index(), writer.add_section_name(b".nv_fatbin"));
+        let seg_sec = (writer.reserve_section_index(), writer.add_section_name(b".nvFatBinSegment"));
+        let gnustack_sec = (writer.reserve_section_index(), writer.add_section_name(b".note.GNU-stack"));
 
-    // Local symbols (`0..num_local_syms`):
-    // 0: NULL
-    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, 0, 0, 0, 0);
-    // 1: section `.nv_fatbin` (#5)
-    let sym_fatbin_sec: u32 = 1;
-    push_elf64_sym(&mut symtab_bytes, 0, STB_LOCAL, STT_SECTION, 5, 0, 0);
-    // 2: `__cuda_dlink_dtor` in #1
-    let sym_dtor: u32 = 2;
-    let st_dtor = strtab.push("__cuda_dlink_dtor");
-    push_elf64_sym(
-        &mut symtab_bytes,
-        st_dtor,
-        STB_LOCAL,
-        STT_FUNC,
-        1,
-        0,
-        dtor_code.len() as u64,
-    );
-    // 3: `__cuda_dlink_ctor` in #2
-    let sym_ctor: u32 = 3;
-    let st_ctor = strtab.push("__cuda_dlink_ctor");
-    push_elf64_sym(
-        &mut symtab_bytes,
-        st_ctor,
-        STB_LOCAL,
-        STT_FUNC,
-        2,
-        0,
-        ctor_code.len() as u64,
-    );
-    // 4: `__cuda_dlink_handle` in `.bss` (#3)
-    let sym_handle: u32 = 4;
-    let st_handle = strtab.push("__cuda_dlink_handle");
-    push_elf64_sym(&mut symtab_bytes, st_handle, STB_LOCAL, STT_OBJECT, 3, 0, 8);
-    // 5: `__fatbinwrap` in `.nvFatBinSegment` (#6)
-    let sym_wrap: u32 = 5;
-    let st_wrap = strtab.push("__fatbinwrap");
-    push_elf64_sym(&mut symtab_bytes, st_wrap, STB_LOCAL, STT_OBJECT, 6, 0, 24);
-    let num_local_syms: u32 = 6;
+        writer.reserve_null_symbol_index();
+        let sym_fatbin_sec = writer.reserve_symbol_index(Some(fatbin_sec.0)).0;
+        let sym_dtor = writer.reserve_symbol_index(Some(dtor_sec.0)).0;
+        let st_dtor = writer.add_string(b"__cuda_dlink_dtor");
+        let sym_ctor = writer.reserve_symbol_index(Some(ctor_sec.0)).0;
+        let st_ctor = writer.add_string(b"__cuda_dlink_ctor");
+        let sym_handle = writer.reserve_symbol_index(Some(bss_sec.0)).0;
+        let st_handle = writer.add_string(b"__cuda_dlink_handle");
+        let sym_wrap = writer.reserve_symbol_index(Some(seg_sec.0)).0;
+        let st_wrap = writer.add_string(b"__fatbinwrap");
+        let num_local_syms = writer.symbol_count();
 
-    // Global symbols:
-    let mut next_sym: u32 = num_local_syms;
-    if let Some(gsym) = global_wrapper_symbol {
-        let st_g = strtab.push(gsym);
-        push_elf64_sym(&mut symtab_bytes, st_g, STB_GLOBAL, STT_OBJECT, 6, 0, 24);
-        next_sym += 1;
-    }
+        let st_global_wrap = global_wrapper_symbol.filter(|s| !s.is_empty()).map(|gsym| {
+            writer.reserve_symbol_index(Some(seg_sec.0));
+            writer.add_string(gsym.as_bytes())
+        });
+        let sym_reg_fatbin = writer.reserve_symbol_index(None).0;
+        let st_reg = writer.add_string(b"__cudaRegisterFatBinary");
+        let sym_reg_end = writer.reserve_symbol_index(None).0;
+        let st_reg_end = writer.add_string(b"__cudaRegisterFatBinaryEnd");
+        let sym_unreg = writer.reserve_symbol_index(None).0;
+        let st_unreg = writer.add_string(b"__cudaUnregisterFatBinary");
+        let sym_atexit = writer.reserve_symbol_index(None).0;
+        let st_atexit = writer.add_string(b"atexit");
 
-    let sym_reg_fatbin = next_sym;
-    let st_reg = strtab.push("__cudaRegisterFatBinary");
-    push_elf64_sym(&mut symtab_bytes, st_reg, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
-    next_sym += 1;
+        let cb_syms: Vec<_> = register_callbacks
+            .iter()
+            .map(|cb| (writer.reserve_symbol_index(None).0, writer.add_string(cb.as_bytes())))
+            .collect();
 
-    let sym_reg_end = next_sym;
-    let st_reg_end = strtab.push("__cudaRegisterFatBinaryEnd");
-    push_elf64_sym(&mut symtab_bytes, st_reg_end, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
-    next_sym += 1;
+        let symtab_index = writer.reserve_symtab_section_index();
+        writer.reserve_strtab_section_index();
+        let rela_dtor_sec = (writer.reserve_section_index(), writer.add_section_name(b".rela.text.__cuda_dlink_dtor"));
+        let rela_ctor_sec = (writer.reserve_section_index(), writer.add_section_name(b".rela.text.__cuda_dlink_ctor"));
+        let rela_init_sec = (writer.reserve_section_index(), writer.add_section_name(b".rela.init_array"));
+        let rela_seg_sec = (writer.reserve_section_index(), writer.add_section_name(b".rela.nvFatBinSegment"));
+        writer.reserve_shstrtab_section_index();
 
-    let sym_unreg = next_sym;
-    let st_unreg = strtab.push("__cudaUnregisterFatBinary");
-    push_elf64_sym(&mut symtab_bytes, st_unreg, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
-    next_sym += 1;
+        let off_dtor = writer.reserve(dtor_code.len(), 16);
+        let off_ctor = writer.reserve(ctor_code.len(), 16);
+        let off_bss = writer.reserve(0, 8);
+        let off_init_array = writer.reserve(8, 8);
+        let off_fatbin = writer.reserve(fatbin_bytes.len(), 8);
+        let off_seg = writer.reserve(wrapper_bytes.len(), 8);
+        let off_gnustack = writer.reserve(0, 1);
+        writer.reserve_symtab();
+        writer.reserve_strtab();
+        let off_rela_dtor = writer.reserve_relocations(dtor_relocs.len(), true);
+        let off_rela_ctor = writer.reserve_relocations(ctor_relocs.len(), true);
+        let off_rela_init = writer.reserve_relocations(1, true);
+        let off_rela_seg = writer.reserve_relocations(1, true);
+        writer.reserve_shstrtab();
+        writer.reserve_section_headers();
 
-    let sym_atexit = next_sym;
-    let st_atexit = strtab.push("atexit");
-    push_elf64_sym(&mut symtab_bytes, st_atexit, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
-    next_sym += 1;
+        writer
+            .write_file_header(&FileHeader {
+                os_abi: ELFOSABI_GNU,
+                abi_version: 0,
+                e_type: ET_REL,
+                e_machine: host_arch.e_machine(),
+                e_entry: 0,
+                e_flags: 0,
+            })
+            .expect("infallible Vec buffer");
 
-    let mut cb_sym_ids = Vec::with_capacity(register_callbacks.len());
-    for cb in register_callbacks {
-        let st_cb = strtab.push(cb);
-        push_elf64_sym(&mut symtab_bytes, st_cb, STB_GLOBAL, STT_NOTYPE, 0, 0, 0);
-        cb_sym_ids.push(next_sym);
-        next_sym += 1;
-    }
+        writer.write_align(16);
+        writer.write(&dtor_code);
+        writer.write_align(16);
+        writer.write(&ctor_code);
+        writer.write_align(8);
+        writer.write_align(8);
+        writer.write(&0u64.to_le_bytes());
+        writer.write_align(8);
+        writer.write(&fatbin_bytes);
+        writer.write_align(8);
+        writer.write(&wrapper_bytes);
 
-    let resolve_target = |t: DlinkSymTarget| -> u32 {
-        match t {
-            DlinkSymTarget::Handle => sym_handle,
-            DlinkSymTarget::Wrap => sym_wrap,
-            DlinkSymTarget::Dtor => sym_dtor,
-            DlinkSymTarget::RegFatbin => sym_reg_fatbin,
-            DlinkSymTarget::RegFatbinEnd => sym_reg_end,
-            DlinkSymTarget::UnregFatbin => sym_unreg,
-            DlinkSymTarget::Atexit => sym_atexit,
-            DlinkSymTarget::Callback(i) => cb_sym_ids[i],
+        writer.write_null_symbol();
+        writer.write_symbol(&fat_sym(None, Some(fatbin_sec.0), STB_LOCAL, STT_SECTION, 0));
+        writer.write_symbol(&fat_sym(Some(st_dtor), Some(dtor_sec.0), STB_LOCAL, STT_FUNC, dtor_code.len() as u64));
+        writer.write_symbol(&fat_sym(Some(st_ctor), Some(ctor_sec.0), STB_LOCAL, STT_FUNC, ctor_code.len() as u64));
+        writer.write_symbol(&fat_sym(Some(st_handle), Some(bss_sec.0), STB_LOCAL, STT_OBJECT, 8));
+        writer.write_symbol(&fat_sym(Some(st_wrap), Some(seg_sec.0), STB_LOCAL, STT_OBJECT, 24));
+        if let Some(st_g) = st_global_wrap {
+            writer.write_symbol(&fat_sym(Some(st_g), Some(seg_sec.0), STB_GLOBAL, STT_OBJECT, 24));
         }
-    };
-
-    let build_rela_sec = |rels: &[DlinkReloc]| -> Vec<u8> {
-        let mut b = Vec::with_capacity(rels.len() * 24);
-        for r in rels {
-            let sidx = resolve_target(r.target) as u64;
-            let r_info = (sidx << 32) | (r.r_type as u64);
-            b.extend_from_slice(&r.offset.to_le_bytes());
-            b.extend_from_slice(&r_info.to_le_bytes());
-            b.extend_from_slice(&r.addend.to_le_bytes());
+        for st_undef in [st_reg, st_reg_end, st_unreg, st_atexit]
+            .into_iter()
+            .chain(cb_syms.iter().map(|&(_, s)| s))
+        {
+            writer.write_symbol(&fat_sym(Some(st_undef), None, STB_GLOBAL, STT_NOTYPE, 0));
         }
-        b
-    };
+        writer.write_strtab();
 
-    let rela_dtor_bytes = build_rela_sec(&dtor_relocs);
-    let rela_ctor_bytes = build_rela_sec(&ctor_relocs);
+        let resolve_target = |t: DlinkSymTarget| -> u32 {
+            match t {
+                DlinkSymTarget::Handle => sym_handle,
+                DlinkSymTarget::Wrap => sym_wrap,
+                DlinkSymTarget::Dtor => sym_dtor,
+                DlinkSymTarget::RegFatbin => sym_reg_fatbin,
+                DlinkSymTarget::RegFatbinEnd => sym_reg_end,
+                DlinkSymTarget::UnregFatbin => sym_unreg,
+                DlinkSymTarget::Atexit => sym_atexit,
+                DlinkSymTarget::Callback(i) => cb_syms[i].0,
+            }
+        };
+        for rels in [&dtor_relocs, &ctor_relocs] {
+            writer.write_align_relocation();
+            for r in rels {
+                writer.write_relocation(
+                    true,
+                    &Rel { r_offset: r.offset, r_sym: resolve_target(r.target), r_type: r.r_type, r_addend: r.addend },
+                );
+            }
+        }
+        for (off, sym) in [(0u64, sym_ctor), (8u64, sym_fatbin_sec)] {
+            writer.write_align_relocation();
+            writer.write_relocation(true, &Rel { r_offset: off, r_sym: sym, r_type: abs64, r_addend: 0 });
+        }
+        writer.write_shstrtab();
 
-    let abs64 = host_arch.abs64_reloc_type() as u64;
-    let mut rela_init_bytes = Vec::with_capacity(24);
-    rela_init_bytes.extend_from_slice(&0u64.to_le_bytes());
-    rela_init_bytes.extend_from_slice(&(((sym_ctor as u64) << 32) | abs64).to_le_bytes());
-    rela_init_bytes.extend_from_slice(&0i64.to_le_bytes());
-
-    let mut rela_seg_bytes = Vec::with_capacity(24);
-    rela_seg_bytes.extend_from_slice(&8u64.to_le_bytes());
-    rela_seg_bytes.extend_from_slice(&(((sym_fatbin_sec as u64) << 32) | abs64).to_le_bytes());
-    rela_seg_bytes.extend_from_slice(&0i64.to_le_bytes());
-
-    let mut out = vec![0u8; 64];
-
-    let off_dtor = align_vec(&mut out, 16);
-    out.extend_from_slice(&dtor_code);
-
-    let off_ctor = align_vec(&mut out, 16);
-    out.extend_from_slice(&ctor_code);
-
-    let off_bss = align_vec(&mut out, 8);
-
-    let off_init_array = align_vec(&mut out, 8);
-    out.extend_from_slice(&0u64.to_le_bytes());
-
-    let off_fatbin = align_vec(&mut out, 8);
-    out.extend_from_slice(&fatbin_bytes);
-
-    let off_seg = align_vec(&mut out, 8);
-    out.extend_from_slice(&wrapper_bytes);
-
-    let off_gnustack = out.len() as u64;
-
-    let off_symtab = align_vec(&mut out, 8);
-    out.extend_from_slice(&symtab_bytes);
-
-    let off_strtab = out.len() as u64;
-    out.extend_from_slice(&strtab.buf);
-
-    let off_rela_dtor = align_vec(&mut out, 8);
-    out.extend_from_slice(&rela_dtor_bytes);
-
-    let off_rela_ctor = align_vec(&mut out, 8);
-    out.extend_from_slice(&rela_ctor_bytes);
-
-    let off_rela_init = align_vec(&mut out, 8);
-    out.extend_from_slice(&rela_init_bytes);
-
-    let off_rela_seg = align_vec(&mut out, 8);
-    out.extend_from_slice(&rela_seg_bytes);
-
-    let off_shstrtab = out.len() as u64;
-    out.extend_from_slice(&shstrtab.buf);
-
-    let off_shdrs = align_vec(&mut out, 8);
-    let total_sections: u16 = 15;
-    let shstr_shndx: u16 = 14;
-    let sym_shndx: u32 = 8;
-    let str_shndx: u32 = 9;
-
-    let mut shdrs = Vec::with_capacity((total_sections as usize) * 64);
-    push_elf64_shdr(&mut shdrs, 0, SHT_NULL, 0, 0, 0, 0, 0, 0, 0, 0);
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_dtor,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        0,
-        off_dtor,
-        dtor_code.len() as u64,
-        0,
-        0,
-        16,
-        0,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_ctor,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_EXECINSTR,
-        0,
-        off_ctor,
-        ctor_code.len() as u64,
-        0,
-        0,
-        16,
-        0,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_bss,
-        SHT_NOBITS,
-        SHF_ALLOC | SHF_WRITE,
-        0,
-        off_bss,
-        8,
-        0,
-        0,
-        8,
-        0,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_init_array,
-        SHT_INIT_ARRAY,
-        SHF_ALLOC | SHF_WRITE,
-        0,
-        off_init_array,
-        8,
-        0,
-        0,
-        8,
-        8,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_fatbin,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_GNU_RETAIN,
-        0,
-        off_fatbin,
-        fatbin_bytes.len() as u64,
-        0,
-        0,
-        8,
-        0,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_seg,
-        SHT_PROGBITS,
-        SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN,
-        0,
-        off_seg,
-        wrapper_bytes.len() as u64,
-        0,
-        0,
-        8,
-        0,
-    );
-    push_elf64_shdr(&mut shdrs, sh_gnustack, SHT_PROGBITS, 0, 0, off_gnustack, 0, 0, 0, 1, 0);
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_symtab,
-        SHT_SYMTAB,
-        0,
-        0,
-        off_symtab,
-        symtab_bytes.len() as u64,
-        str_shndx,
-        num_local_syms,
-        8,
-        24,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_strtab,
-        SHT_STRTAB,
-        0,
-        0,
-        off_strtab,
-        strtab.buf.len() as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_rela_dtor,
-        SHT_RELA,
-        SHF_INFO_LINK,
-        0,
-        off_rela_dtor,
-        rela_dtor_bytes.len() as u64,
-        sym_shndx,
-        1,
-        8,
-        24,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_rela_ctor,
-        SHT_RELA,
-        SHF_INFO_LINK,
-        0,
-        off_rela_ctor,
-        rela_ctor_bytes.len() as u64,
-        sym_shndx,
-        2,
-        8,
-        24,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_rela_init,
-        SHT_RELA,
-        SHF_INFO_LINK,
-        0,
-        off_rela_init,
-        rela_init_bytes.len() as u64,
-        sym_shndx,
-        4,
-        8,
-        24,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_rela_seg,
-        SHT_RELA,
-        SHF_INFO_LINK,
-        0,
-        off_rela_seg,
-        rela_seg_bytes.len() as u64,
-        sym_shndx,
-        6,
-        8,
-        24,
-    );
-    push_elf64_shdr(
-        &mut shdrs,
-        sh_shstrtab,
-        SHT_STRTAB,
-        0,
-        0,
-        off_shstrtab,
-        shstrtab.buf.len() as u64,
-        0,
-        0,
-        1,
-        0,
-    );
-
-    out.extend_from_slice(&shdrs);
-
-    out[0..4].copy_from_slice(&ELFMAG);
-    out[4] = ELFCLASS64;
-    out[5] = ELFDATA2LSB;
-    out[6] = EV_CURRENT;
-    out[7] = ELFOSABI_GNU;
-    out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
-    out[18..20].copy_from_slice(&host_arch.e_machine().to_le_bytes());
-    out[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
-    out[40..48].copy_from_slice(&off_shdrs.to_le_bytes());
-    out[52..54].copy_from_slice(&64u16.to_le_bytes());
-    out[58..60].copy_from_slice(&64u16.to_le_bytes());
-    out[60..62].copy_from_slice(&total_sections.to_le_bytes());
-    out[62..64].copy_from_slice(&shstr_shndx.to_le_bytes());
+        writer.write_null_section_header();
+        writer.write_section_header(&fat_shdr(dtor_sec.1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, off_dtor, dtor_code.len() as u64, 16, 0));
+        writer.write_section_header(&fat_shdr(ctor_sec.1, SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, off_ctor, ctor_code.len() as u64, 16, 0));
+        writer.write_section_header(&fat_shdr(bss_sec.1, SHT_NOBITS, SHF_ALLOC | SHF_WRITE, off_bss, 8, 8, 0));
+        writer.write_section_header(&fat_shdr(init_array_sec.1, SHT_INIT_ARRAY, SHF_ALLOC | SHF_WRITE, off_init_array, 8, 8, 8));
+        writer.write_section_header(&fat_shdr(fatbin_sec.1, SHT_PROGBITS, SHF_ALLOC | SHF_GNU_RETAIN, off_fatbin, fatbin_bytes.len() as u64, 8, 0));
+        writer.write_section_header(&fat_shdr(seg_sec.1, SHT_PROGBITS, SHF_ALLOC | SHF_WRITE | SHF_GNU_RETAIN, off_seg, wrapper_bytes.len() as u64, 8, 0));
+        writer.write_section_header(&fat_shdr(gnustack_sec.1, SHT_PROGBITS, 0, off_gnustack, 0, 1, 0));
+        writer.write_symtab_section_header(num_local_syms);
+        writer.write_strtab_section_header();
+        writer.write_relocation_section_header(rela_dtor_sec.1, dtor_sec.0, symtab_index, off_rela_dtor, dtor_relocs.len(), true);
+        writer.write_relocation_section_header(rela_ctor_sec.1, ctor_sec.0, symtab_index, off_rela_ctor, ctor_relocs.len(), true);
+        writer.write_relocation_section_header(rela_init_sec.1, init_array_sec.0, symtab_index, off_rela_init, 1, true);
+        writer.write_relocation_section_header(rela_seg_sec.1, seg_sec.0, symtab_index, off_rela_seg, 1, true);
+        writer.write_shstrtab_section_header();
+        debug_assert_eq!(writer.reserved_len(), writer.len());
+    }
 
     Ok(out)
 }

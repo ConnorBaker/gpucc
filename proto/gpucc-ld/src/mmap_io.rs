@@ -67,9 +67,9 @@ impl MappedBytes {
         }
     }
 
-    /// Open a file from disk, using zero-copy `mmap(PROT_READ, MAP_PRIVATE)` for regular files
-    /// `>= 4096` bytes and falling back to `read_to_end` for tiny (`< 4 KiB`), empty (`0`-byte),
-    /// or non-mappable special files.
+    /// Open a file from disk, using shared read-only zero-copy `mmap(PROT_READ, MAP_SHARED)` for
+    /// regular files `>= 4096` bytes and falling back to `read_to_end` for tiny (`< 4 KiB`),
+    /// empty (`0`-byte), or non-mappable special files.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, LinkError> {
         let path_ref = path.as_ref();
         let ctx = || path_ref.to_string_lossy().into_owned();
@@ -93,8 +93,8 @@ impl MappedBytes {
         })?;
 
         if file_len >= MMAP_MIN_FILE_SIZE {
-            // SAFETY: Mapping an open, non-empty regular file read-only (`PROT_READ, MAP_PRIVATE`).
-            if let Ok(mmap) = unsafe { MmapOptions::new().len(len).map_copy_read_only(&file) } {
+            // SAFETY: Mapping an open, non-empty regular input file read-only (`PROT_READ, MAP_SHARED`).
+            if let Ok(mmap) = unsafe { MmapOptions::new().len(len).map(&file) } {
                 return Ok(MappedBytes::Mapped(mmap));
             }
         }

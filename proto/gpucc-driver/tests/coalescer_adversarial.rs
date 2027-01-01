@@ -337,3 +337,83 @@ fn vfs_immune_to_nix_mtime_1_collisions_and_cmake_try_compile_same_path_overwrit
         .unwrap();
     assert_ne!(closure_2, closure_3);
 }
+
+#[test]
+fn zero_copy_mmap_vfs_large_headers_parallel_blake3_and_same_inode_overwrite() {
+    use gpucc_driver::{BLAKE3_RAYON_MIN_BYTES, VFS_MMAP_MIN_FILE_SIZE};
+
+    let tmp = TempDirGuard::new("vfs_mmap");
+    let vfs = ContentHashedVfs::new();
+
+    // 1. `< 16 KiB` regular file stays inline (`!is_mmap_backed()`).
+    let small_path = tmp.path().join("small_16383.h");
+    let small_bytes: Vec<u8> = (0..(VFS_MMAP_MIN_FILE_SIZE as usize - 1))
+        .map(|i| b'a' + (i % 26) as u8)
+        .collect();
+    fs::write(&small_path, &small_bytes).unwrap();
+    let small_blob = vfs.ingest_file(&small_path).unwrap();
+    assert!(!small_blob.bytes.is_mmap_backed());
+    assert_eq!(&*small_blob.bytes, small_bytes.as_slice());
+
+    // 2. Read-only (`0444` / `/nix/store/*`) `>= 16 KiB` regular files use shared zero-copy
+    //    `Arc<Mmap>`, while writable `>= 16 KiB` build-tree files stay `Inline(Arc<[u8]>)` so
+    //    concurrent in-place `O_TRUNC` truncation can never raise `SIGBUS` on live `VfsBlob`s!
+    let exact_16k_path = tmp.path().join("exact_16384.h");
+    let exact_16k_bytes: Vec<u8> = (0..(VFS_MMAP_MIN_FILE_SIZE as usize))
+        .map(|i| (i.wrapping_mul(17) & 0xff) as u8)
+        .collect();
+    fs::write(&exact_16k_path, &exact_16k_bytes).unwrap();
+    let mut ro_perms = fs::metadata(&exact_16k_path).unwrap().permissions();
+    ro_perms.set_readonly(true);
+    fs::set_permissions(&exact_16k_path, ro_perms).unwrap();
+    let blob_16k = vfs.ingest_file(&exact_16k_path).unwrap();
+    assert!(blob_16k.bytes.is_mmap_backed());
+    assert_eq!(&*blob_16k.bytes, exact_16k_bytes.as_slice());
+    // Restore write permission on `exact_16k_path` so `TempDirGuard::drop` can remove it cleanly.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&exact_16k_path, fs::Permissions::from_mode(0o644));
+    }
+
+    let huge_len = BLAKE3_RAYON_MIN_BYTES * 2 + 17_777; // ~279 KiB
+    let huge_path = tmp.path().join("cuda_runtime_like.h");
+    let mut huge_v1: Vec<u8> = (0..huge_len)
+        .map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8)
+        .collect();
+    fs::write(&huge_path, &huge_v1).unwrap();
+    force_nix_mtime_one(&huge_path);
+
+    let huge_blob_v1 = vfs.ingest_file(&huge_path).unwrap();
+    assert!(!huge_blob_v1.bytes.is_mmap_backed());
+    assert_eq!(&*huge_blob_v1.bytes, huge_v1.as_slice());
+    let expected_raw_digest = blake3::hash(&huge_v1);
+    assert_eq!(
+        &ContentDigest128::of_bytes(&huge_v1).0[..],
+        &expected_raw_digest.as_bytes()[..16]
+    );
+
+    // 3. Overwrite AND truncate `cuda_runtime_like.h` in-place on the same inode (with `mtime == 1`!):
+    //    must immediately produce a distinct digest, AND reading every byte of the surviving
+    //    `huge_blob_v1` (`279 KiB`) after the file shrunk to `24 KiB` must remain 100% safe!
+    let huge_v1_snapshot = huge_v1.clone();
+    huge_v1[BLAKE3_RAYON_MIN_BYTES + 99] ^= 0xff;
+    huge_v1.truncate(24 * 1024); // shrink from ~279 KiB to 24 KiB on same inode!
+    fs::write(&huge_path, &huge_v1).unwrap();
+    force_nix_mtime_one(&huge_path);
+
+    // Surviving `huge_blob_v1` remains completely readable past 24 KiB without `SIGBUS`!
+    assert_eq!(&*huge_blob_v1.bytes, huge_v1_snapshot.as_slice());
+
+    let huge_blob_v2 = vfs.ingest_file(&huge_path).unwrap();
+    assert!(!huge_blob_v2.bytes.is_mmap_backed());
+    assert_ne!(huge_blob_v1.digest, huge_blob_v2.digest);
+    assert_eq!(&*huge_blob_v2.bytes, huge_v1.as_slice());
+
+    let copy_v1_path = tmp.path().join("cuda_runtime_v1_copy.h");
+    fs::write(&copy_v1_path, &huge_v1_snapshot).unwrap();
+    let copy_v1_blob = vfs.ingest_file(&copy_v1_path).unwrap();
+    assert_eq!(copy_v1_blob.digest, huge_blob_v1.digest);
+    assert_eq!(copy_v1_blob.bytes.len(), huge_v1_snapshot.len());
+    assert_eq!(&*copy_v1_blob.bytes, huge_v1_snapshot.as_slice());
+}
