@@ -62,6 +62,36 @@ fn loop_backedge_values_never_alias_temporaries() {
 }
 
 #[test]
+fn vector_live_across_direct_or_indirect_call_must_spill() {
+    let src = r#"
+        typedef float V __attribute__((vector_size(16)));
+        extern void helper(void);
+        V direct(V v) { helper(); return v; }
+        V indirect(V v, void (*f)(void)) { f(); return v; }
+    "#;
+    let p = compile_pipeline(&[("vectors.c", src)], &SequentialBackend).unwrap();
+    for (name, op) in [("direct", MirOp::Call), ("indirect", MirOp::CallIndirect)] {
+        let f = p.split.host.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(f.insts.iter().any(|i| i.op == op));
+        assert_eq!(f.vreg_types[0], MirType::V128);
+        let live = analyze_mir_liveness(f, &SequentialBackend);
+        let iv = live.intervals[0].unwrap();
+        assert!(iv.crosses_call && !iv.live_into_eh_pad);
+        for (_, isa) in TARGETS {
+            let plan = allocate_registers(isa, &live);
+            plan.verify(isa, &live, EhPadPolicy::CalleeSavedOrSpill)
+                .unwrap();
+            assert!(
+                matches!(plan.loc_of(0), Some(PhysLoc::Spill { slot, words: 2 }) if slot % 2 == 0)
+            );
+        }
+    }
+    for (target, _) in TARGETS {
+        emit_target_artifact(&p, target).unwrap();
+    }
+}
+
+#[test]
 fn unwind_only_vector_and_pointer_use_real_aligned_frame_slots() {
     // Force an odd number of callee-saved GPRs and one 16-byte vector spill.
     // Neither parameter is used on the normal path, which even overwrites the pointer.
@@ -166,11 +196,16 @@ fn unwind_only_vector_and_pointer_use_real_aligned_frame_slots() {
 
 #[test]
 fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
-    let source = "int z(int x){return x;} int b(int x){return x+1;} int a(int x){return x+2;}";
+    let source = r#"
+        extern int helper(int);
+        int z(int x) { return helper(x); }
+        int b(int x) { return helper(x+1); }
+        int a(int x) { return helper(x+2); }
+    "#;
     let mut p = compile_pipeline(&[("order.c", source)], &SequentialBackend).unwrap();
     p.split.host.unwind_tables = true;
     let one = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
-    let many = ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+    let many = ThreadPoolBuilder::new().num_threads(8).build().unwrap();
     for (target, _) in TARGETS {
         let emit = || emit_target_artifact(&p, target).unwrap();
         let bytes = one.install(emit);
@@ -182,6 +217,38 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
             .filter_map(|s| s.name.strip_prefix(".text."))
             .collect();
         assert_eq!(names, ["z", "b", "a"]);
+        let symbols: Vec<_> = elf
+            .symbols
+            .iter()
+            .filter(|s| s.sym_type == object::elf::STT_FUNC && s.shndx != common::SHN_UNDEF)
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(symbols, names);
+        let calls: Vec<_> = elf
+            .relocs
+            .iter()
+            .filter(|r| r.symbol == "helper")
+            .map(|r| r.section.as_str())
+            .collect();
+        assert_eq!(calls, [".rela.text.z", ".rela.text.b", ".rela.text.a"]);
+        let frames: Vec<_> = elf
+            .relocs
+            .iter()
+            .filter(|r| r.section == ".rela.eh_frame")
+            .map(|r| r.symbol.as_str())
+            .collect();
+        assert_eq!(frames, [".text.z", ".text.b", ".text.a"]);
+    }
+    // Exercise the parallel path with real C++ landing pads, LSDA relocations and RTTI slots.
+    let exceptions = include_str!("cxx_fixtures/exceptions_and_rtti.cpp");
+    let eh = compile_pipeline(&[("exceptions.cpp", exceptions)], &SequentialBackend).unwrap();
+    for (target, _) in TARGETS {
+        let emit = || emit_target_artifact(&eh, target).unwrap();
+        let bytes = one.install(emit);
+        assert_eq!(bytes, many.install(emit));
+        let elf = common::parse_elf64(&bytes);
+        assert!(elf.has_section(".gcc_except_table"));
+        assert!(elf.has_section(".rela.gcc_except_table"));
     }
     // Both later functions fail. An indexed error is required even if `a` finishes first.
     for func in &mut p.split.host.funcs[1..] {
@@ -214,5 +281,47 @@ fn fused_branch_does_not_discard_other_definitions_of_its_destination() {
     );
     for (target, _) in TARGETS {
         emit_target_artifact(&p, target).unwrap();
+    }
+}
+
+#[test]
+fn cmp_branch_fusion_materializes_the_result_only_when_live_in_a_successor() {
+    let src = r#"
+        int live(int n) { int x = n > 0; if (x) return x; return 7; }
+        int dead(int n) { int x = n > 0; if (x) return 1; return 7; }
+    "#;
+    let p = compile_pipeline(&[("cmp.c", src)], &SequentialBackend).unwrap();
+    for f in &p.split.host.funcs {
+        let cmp = f
+            .insts
+            .windows(2)
+            .position(|i| {
+                i[0].op == MirOp::Cmp && i[1].op == MirOp::BrCond && i[0].dst == i[1].src0
+            })
+            .unwrap_or_else(|| panic!("missing Cmp + BrCond in {}: {:?}", f.name, f.insts));
+        let live = analyze_mir_liveness(f, &SequentialBackend);
+        assert_eq!(
+            live.inst_live_out[cmp + 1].contains(f.insts[cmp].dst as usize),
+            f.name == "live"
+        );
+    }
+    for (target, _) in TARGETS {
+        let bytes = emit_target_artifact(&p, target).unwrap();
+        let elf = common::parse_elf64(&bytes);
+        let materializes = |section| {
+            let s = elf.section(section).unwrap();
+            let code = &bytes[s.offset..s.offset + s.size];
+            match target {
+                // cset wN, gt (csinc wN, wzr, wzr, le)
+                TargetArch::AArch64 => code
+                    .chunks_exact(4)
+                    .any(|word| u32::from_le_bytes(word.try_into().unwrap()) & !31 == 0x1a9f_d7e0),
+                // setg %al
+                TargetArch::X86_64 => code.windows(3).any(|w| w == [0x0f, 0x9f, 0xc0]),
+                TargetArch::Ptx => unreachable!(),
+            }
+        };
+        assert!(materializes(".text.live"), "{target:?}");
+        assert!(!materializes(".text.dead"), "{target:?}");
     }
 }
