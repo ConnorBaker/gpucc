@@ -162,12 +162,21 @@ struct X86JumpFixup {
     target_bb: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SysVEightbyteReg {
+    Gpr(u8),
+    Xmm(u8),
+}
+
 #[derive(Clone, Copy)]
 enum X86ParamLoc {
     Gpr(u8),
     Xmm(u8),
     Stack(u32),
-    StructGprs { r0: u8, r1: Option<u8> },
+    StructRegs {
+        eb0: SysVEightbyteReg,
+        eb1: Option<SysVEightbyteReg>,
+    },
 }
 
 struct X86Frame {
@@ -210,7 +219,7 @@ fn can_fuse_cmp_brcond_x86(
 fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
     let mut max_stack = 0u32;
     let mut cur_int = 0usize;
-    let mut cur_xmm = 0u32;
+    let mut cur_xmm = 0u8;
     let mut cur_stack = 0u32;
     for inst in &func.insts {
         match inst.op {
@@ -244,10 +253,15 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
                     cur_xmm = 0;
                     cur_stack = 0;
                 }
-                let (sz, _) = inst.call_arg_struct_layout();
-                match classify_sysv_struct_arg(sz, cur_int) {
-                    SysVStructArg::Gprs(words) => cur_int += words,
-                    SysVStructArg::StackWords(words) => cur_stack += words,
+                let (sz, _, abi) = inst.call_arg_struct_abi();
+                if let SysVStructArg::StackWords(words) = classify_sysv_struct_arg(
+                    sz,
+                    abi.sysv_eb0_sse,
+                    abi.sysv_eb1_sse,
+                    &mut cur_int,
+                    &mut cur_xmm,
+                ) {
+                    cur_stack += words;
                 }
                 max_stack = max_stack.max(cur_stack);
             }
@@ -263,19 +277,19 @@ fn count_max_outgoing_stack_args_x86(func: &MirFunc) -> u32 {
     max_stack
 }
 
-/// System V AMD64 placement of one by-value integer-class struct given the next free integer
-/// argument register index `int_i`. Shared by the incoming (`ParamStructCopy`) and outgoing
-/// (`CallArgStruct`) sides so caller and callee can never disagree.
-///
-/// NOTE: every struct is classified INTEGER. Structs whose eightbytes are all `float`
-/// (class SSE) are therefore passed consistently between gpucc-compiled functions, but not as
-/// external SysV C code expects them (`xmm` registers).
+/// System V AMD64 §3.2.3 placement of one by-value C/C++ struct given the next free integer
+/// argument register index `int_i` and XMM index `xmm_i`. Shared by the incoming
+/// (`ParamStructCopy`) and outgoing (`CallArgStruct`) sides so caller, callee, and external
+/// `gcc -O2` agree on `INTEGER`, `SSE`, mixed `(INTEGER, SSE)` / `(SSE, INTEGER)`, and `MEMORY`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SysVStructArg {
-    /// `<= 16` bytes with enough registers left: `n` consecutive `SYSV_INT_ARGS[int_i..]`.
-    Gprs(usize),
-    /// `> 16` bytes (class MEMORY) or not enough registers left: `n` by-value stack words
-    /// (remaining integer registers stay available to later arguments).
+    /// `1..=16` bytes with enough GPR + XMM registers left for all eightbytes of the struct.
+    Regs {
+        eb0: SysVEightbyteReg,
+        eb1: Option<SysVEightbyteReg>,
+    },
+    /// `> 16` bytes (class `MEMORY`) or insufficient GPR/XMM registers left: `n` by-value stack
+    /// words (remaining GPR and XMM registers stay available to subsequent arguments).
     StackWords(u32),
 }
 
@@ -311,10 +325,43 @@ fn emit_x86_small_struct_call_capture(
     }
 }
 
-fn classify_sysv_struct_arg(byte_size: u32, int_i: usize) -> SysVStructArg {
+fn classify_sysv_struct_arg(
+    byte_size: u32,
+    eb0_sse: bool,
+    eb1_sse: bool,
+    int_i: &mut usize,
+    xmm_i: &mut u8,
+) -> SysVStructArg {
     let words = byte_size.div_ceil(8).max(1) as usize;
-    if words <= 2 && int_i + words <= SYSV_INT_ARGS.len() {
-        SysVStructArg::Gprs(words)
+    if words > 2 {
+        return SysVStructArg::StackWords(words as u32);
+    }
+    let need_int = usize::from(!eb0_sse) + usize::from(words == 2 && !eb1_sse);
+    let need_xmm = usize::from(eb0_sse) + usize::from(words == 2 && eb1_sse);
+    if *int_i + need_int <= SYSV_INT_ARGS.len() && (*xmm_i as usize) + need_xmm <= 8 {
+        let eb0 = if eb0_sse {
+            let x = *xmm_i;
+            *xmm_i += 1;
+            SysVEightbyteReg::Xmm(x)
+        } else {
+            let r = SYSV_INT_ARGS[*int_i];
+            *int_i += 1;
+            SysVEightbyteReg::Gpr(r)
+        };
+        let eb1 = if words == 2 {
+            Some(if eb1_sse {
+                let x = *xmm_i;
+                *xmm_i += 1;
+                SysVEightbyteReg::Xmm(x)
+            } else {
+                let r = SYSV_INT_ARGS[*int_i];
+                *int_i += 1;
+                SysVEightbyteReg::Gpr(r)
+            })
+        } else {
+            None
+        };
+        SysVStructArg::Regs { eb0, eb1 }
     } else {
         SysVStructArg::StackWords(words as u32)
     }
@@ -373,16 +420,16 @@ fn emit_x86_64_function(
 
     for (i, &pty) in func.param_tys.iter().enumerate() {
         if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
-            match classify_sysv_struct_arg(sz, int_i) {
-                SysVStructArg::Gprs(words) => {
-                    let r0 = SYSV_INT_ARGS[int_i];
-                    let r1 = if words == 2 {
-                        Some(SYSV_INT_ARGS[int_i + 1])
-                    } else {
-                        None
-                    };
-                    int_i += words;
-                    param_locs.push(X86ParamLoc::StructGprs { r0, r1 });
+            let abi = pty.decode_struct_param_abi(sz);
+            match classify_sysv_struct_arg(
+                sz,
+                abi.sysv_eb0_sse,
+                abi.sysv_eb1_sse,
+                &mut int_i,
+                &mut xmm_i,
+            ) {
+                SysVStructArg::Regs { eb0, eb1 } => {
+                    param_locs.push(X86ParamLoc::StructRegs { eb0, eb1 });
                 }
                 SysVStructArg::StackWords(words) => {
                     param_locs.push(X86ParamLoc::Stack(stack_m));
@@ -784,7 +831,7 @@ fn emit_x86_64_inst(
                     x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
                 }
             }
-            X86ParamLoc::StructGprs { .. } => {
+            X86ParamLoc::StructRegs { .. } => {
                 return Err("unexpected struct location on scalar Param".to_string());
             }
         },
@@ -792,10 +839,18 @@ fn emit_x86_64_inst(
             let dst_ptr = x86_load_gpr(code, frame, inst.src0, R10);
             let sz = inst.src1;
             match param_locs[inst.aux as usize] {
-                X86ParamLoc::StructGprs { r0, r1 } => {
-                    emit_mem_store(code, true, r0, dst_ptr, 0);
-                    if let Some(reg1) = r1 {
-                        emit_mem_store(code, true, reg1, dst_ptr, 8);
+                X86ParamLoc::StructRegs { eb0, eb1 } => {
+                    match eb0 {
+                        SysVEightbyteReg::Gpr(r0) => emit_mem_store(code, true, r0, dst_ptr, 0),
+                        SysVEightbyteReg::Xmm(x0) => emit_mov_fp_store(code, true, x0, dst_ptr, 0),
+                    }
+                    if let Some(second) = eb1 {
+                        match second {
+                            SysVEightbyteReg::Gpr(r1) => emit_mem_store(code, true, r1, dst_ptr, 8),
+                            SysVEightbyteReg::Xmm(x1) => {
+                                emit_mov_fp_store(code, true, x1, dst_ptr, 8);
+                            }
+                        }
                     }
                 }
                 X86ParamLoc::Stack(slot_m) => {
@@ -1360,15 +1415,28 @@ fn emit_x86_64_inst(
             // `src0` addresses a caller-owned copy padded to whole zero-filled 8-byte words, so
             // full 64-bit loads below never read past the struct. SysV argument registers are
             // never allocated to vregs, so loading them one by one cannot clobber `src_ptr`.
-            let (sz, _al) = inst.call_arg_struct_layout();
+            let (sz, _al, abi) = inst.call_arg_struct_abi();
             let src_ptr = x86_load_gpr(code, frame, inst.src0, R10);
-            match classify_sysv_struct_arg(sz, *call_int_i) {
-                SysVStructArg::Gprs(words) => {
-                    for w in 0..words {
-                        let dst_reg = SYSV_INT_ARGS[*call_int_i + w];
-                        emit_mem_load(code, true, dst_reg, src_ptr, (w as i32) * 8);
+            match classify_sysv_struct_arg(
+                sz,
+                abi.sysv_eb0_sse,
+                abi.sysv_eb1_sse,
+                call_int_i,
+                call_xmm_i,
+            ) {
+                SysVStructArg::Regs { eb0, eb1 } => {
+                    match eb0 {
+                        SysVEightbyteReg::Gpr(r0) => emit_mem_load(code, true, r0, src_ptr, 0),
+                        SysVEightbyteReg::Xmm(x0) => emit_mov_fp_load(code, true, x0, src_ptr, 0),
                     }
-                    *call_int_i += words;
+                    if let Some(second) = eb1 {
+                        match second {
+                            SysVEightbyteReg::Gpr(r1) => emit_mem_load(code, true, r1, src_ptr, 8),
+                            SysVEightbyteReg::Xmm(x1) => {
+                                emit_mov_fp_load(code, true, x1, src_ptr, 8);
+                            }
+                        }
+                    }
                 }
                 SysVStructArg::StackWords(words) => {
                     for w in 0..words {
@@ -1423,8 +1491,16 @@ fn emit_x86_64_inst(
                     x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = x86_dst_gpr(frame, inst.dst, R10);
-                    if rd != RAX {
-                        emit_mov_reg(code, is64, rd, RAX);
+                    match inst.ty {
+                        MirType::I8 => emit_ext_rr(code, false, 0xBE, rd, RAX),
+                        MirType::U8 => emit_ext_rr(code, false, 0xB6, rd, RAX),
+                        MirType::I16 => emit_ext_rr(code, false, 0xBF, rd, RAX),
+                        MirType::U16 => emit_ext_rr(code, false, 0xB7, rd, RAX),
+                        _ => {
+                            if rd != RAX {
+                                emit_mov_reg(code, is64, rd, RAX);
+                            }
+                        }
                     }
                     x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
                 }
@@ -1456,8 +1532,16 @@ fn emit_x86_64_inst(
                     x86_store_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = x86_dst_gpr(frame, inst.dst, R10);
-                    if rd != RAX {
-                        emit_mov_reg(code, is64, rd, RAX);
+                    match inst.ty {
+                        MirType::I8 => emit_ext_rr(code, false, 0xBE, rd, RAX),
+                        MirType::U8 => emit_ext_rr(code, false, 0xB6, rd, RAX),
+                        MirType::I16 => emit_ext_rr(code, false, 0xBF, rd, RAX),
+                        MirType::U16 => emit_ext_rr(code, false, 0xB7, rd, RAX),
+                        _ => {
+                            if rd != RAX {
+                                emit_mov_reg(code, is64, rd, RAX);
+                            }
+                        }
                     }
                     x86_store_gpr_if_spilled(code, frame, inst.dst, rd);
                 }

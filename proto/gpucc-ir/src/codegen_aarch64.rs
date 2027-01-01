@@ -157,6 +157,8 @@ enum AArch64ParamLoc {
     Fpr(u8),
     Stack(u32),
     StructGprs { first_reg: u8, num_regs: u8 },
+    StructHfaF32 { first_reg: u8, count: u8 },
+    StructHfaF64 { first_reg: u8, count: u8 },
     StructIndirectGpr(u8),
     StructIndirectStack(u32),
 }
@@ -326,11 +328,18 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
                     cur_nsrn = 0;
                     cur_stack = 0;
                 }
-                let (sz, _) = inst.call_arg_struct_layout();
-                match classify_aapcs64_struct_arg(sz, cur_ngrn as u8) {
-                    AArch64StructArg::Gprs(n) => cur_ngrn += n as u32,
-                    AArch64StructArg::StackWords(n) => {
+                let (sz, _, abi) = inst.call_arg_struct_abi();
+                match classify_aapcs64_struct_arg(sz, abi.aapcs, cur_ngrn as u8, cur_nsrn as u8) {
+                    AArch64StructArg::Gprs(n) => cur_ngrn += u32::from(n),
+                    AArch64StructArg::HfaF32(c) | AArch64StructArg::HfaF64(c) => {
+                        cur_nsrn += u32::from(c);
+                    }
+                    AArch64StructArg::StackWordsGpr(n) => {
                         cur_ngrn = 8;
+                        cur_stack += n;
+                    }
+                    AArch64StructArg::StackWordsFpr(n) => {
+                        cur_nsrn = 8;
                         cur_stack += n;
                     }
                     AArch64StructArg::IndirectGpr => cur_ngrn += 1,
@@ -350,32 +359,58 @@ fn count_max_outgoing_stack_args(func: &MirFunc) -> u32 {
     max_stack
 }
 
-/// AAPCS64 placement of one by-value integer-class composite given the next free GPR `ngrn`.
-/// Shared by the incoming (`ParamStructCopy`) and outgoing (`CallArgStruct`) sides so caller and
-/// callee can never disagree.
-///
-/// NOTE: every struct is classified as an INTEGER composite. Homogeneous floating-point
-/// aggregates (e.g. `struct { float x, y; }`) are therefore passed consistently between
-/// gpucc-compiled functions, but not as external AAPCS64 C code expects them (`s0`/`s1`).
+/// AAPCS64 §6.4.2 placement of one by-value composite (HFA in `v0..v7` or integer composite in
+/// `x0..x7` / indirect pointer) given the next free GPR `ngrn` and FP/SIMD register `nsrn`.
+/// Shared by the incoming (`ParamStructCopy`) and outgoing (`CallArgStruct`) sides so caller,
+/// callee, and external C code (`gcc -O2`) agree in every direction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AArch64StructArg {
-    /// `<= 16` bytes with enough GPRs left: `n` consecutive registers `x[ngrn..ngrn + n]`.
+    /// `<= 16`B non-HFA with enough GPRs left: `n` consecutive registers `x[ngrn..ngrn + n]`.
     Gprs(u8),
-    /// `<= 16` bytes without enough GPRs left: `n` stack words, and `NGRN` becomes 8.
-    StackWords(u32),
+    /// HFA of `1..=4` `float`s with enough FP/SIMD registers left: `s[nsrn..nsrn + count]`.
+    HfaF32(u8),
+    /// HFA of `1..=2` `double`s with enough FP/SIMD registers left: `d[nsrn..nsrn + count]`.
+    HfaF64(u8),
+    /// `<= 16`B non-HFA without enough GPRs left: `n` stack words, and `NGRN` becomes 8.
+    StackWordsGpr(u32),
+    /// HFA without enough FP/SIMD registers left: `n` stack words, and `NSRN` becomes 8.
+    StackWordsFpr(u32),
     /// `> 16` bytes: pointer to a caller-owned copy in `x[ngrn]`.
     IndirectGpr,
     /// `> 16` bytes with no GPR left: pointer to a caller-owned copy in one stack word.
     IndirectStack,
 }
 
-fn classify_aapcs64_struct_arg(byte_size: u32, ngrn: u8) -> AArch64StructArg {
+fn classify_aapcs64_struct_arg(
+    byte_size: u32,
+    aapcs: AapcsSmallRet,
+    ngrn: u8,
+    nsrn: u8,
+) -> AArch64StructArg {
     if byte_size <= 16 {
-        let regs_needed = byte_size.div_ceil(8).max(1) as u8;
-        if ngrn + regs_needed <= 8 {
-            AArch64StructArg::Gprs(regs_needed)
-        } else {
-            AArch64StructArg::StackWords(regs_needed as u32)
+        match aapcs {
+            AapcsSmallRet::HfaF32(count) => {
+                if nsrn + count <= 8 {
+                    AArch64StructArg::HfaF32(count)
+                } else {
+                    AArch64StructArg::StackWordsFpr(byte_size.div_ceil(8).max(1))
+                }
+            }
+            AapcsSmallRet::HfaF64(count) => {
+                if nsrn + count <= 8 {
+                    AArch64StructArg::HfaF64(count)
+                } else {
+                    AArch64StructArg::StackWordsFpr(byte_size.div_ceil(8).max(1))
+                }
+            }
+            AapcsSmallRet::Gprs(_) => {
+                let regs_needed = byte_size.div_ceil(8).max(1) as u8;
+                if ngrn + regs_needed <= 8 {
+                    AArch64StructArg::Gprs(regs_needed)
+                } else {
+                    AArch64StructArg::StackWordsGpr(u32::from(regs_needed))
+                }
+            }
         }
     } else if ngrn < 8 {
         AArch64StructArg::IndirectGpr
@@ -494,7 +529,8 @@ fn emit_aarch64_function(
             continue;
         }
         if let Some((sz, _al)) = func.param_struct_layouts.get(i).and_then(|x| *x) {
-            match classify_aapcs64_struct_arg(sz, ngrn) {
+            let abi = pty.decode_struct_param_abi(sz);
+            match classify_aapcs64_struct_arg(sz, abi.aapcs, ngrn, nsrn) {
                 AArch64StructArg::Gprs(num_regs) => {
                     param_locs.push(AArch64ParamLoc::StructGprs {
                         first_reg: ngrn,
@@ -502,8 +538,27 @@ fn emit_aarch64_function(
                     });
                     ngrn += num_regs;
                 }
-                AArch64StructArg::StackWords(words) => {
+                AArch64StructArg::HfaF32(count) => {
+                    param_locs.push(AArch64ParamLoc::StructHfaF32 {
+                        first_reg: nsrn,
+                        count,
+                    });
+                    nsrn += count;
+                }
+                AArch64StructArg::HfaF64(count) => {
+                    param_locs.push(AArch64ParamLoc::StructHfaF64 {
+                        first_reg: nsrn,
+                        count,
+                    });
+                    nsrn += count;
+                }
+                AArch64StructArg::StackWordsGpr(words) => {
                     ngrn = 8;
+                    param_locs.push(AArch64ParamLoc::Stack(nsaa_slots));
+                    nsaa_slots += words;
+                }
+                AArch64StructArg::StackWordsFpr(words) => {
+                    nsrn = 8;
                     param_locs.push(AArch64ParamLoc::Stack(nsaa_slots));
                     nsaa_slots += words;
                 }
@@ -1036,6 +1091,16 @@ fn emit_aarch64_inst(
                     push_u32(code, enc_str_u64(first_reg, dst_ptr, 0));
                     if num_regs > 1 {
                         push_u32(code, enc_str_u64(first_reg + 1, dst_ptr, 8));
+                    }
+                }
+                AArch64ParamLoc::StructHfaF32 { first_reg, count } => {
+                    for k in 0..count {
+                        push_u32(code, enc_str_f32(first_reg + k, dst_ptr, u32::from(k) * 4));
+                    }
+                }
+                AArch64ParamLoc::StructHfaF64 { first_reg, count } => {
+                    for k in 0..count {
+                        push_u32(code, enc_str_f64(first_reg + k, dst_ptr, u32::from(k) * 8));
                     }
                 }
                 AArch64ParamLoc::Stack(slot_m) => {
@@ -1616,18 +1681,45 @@ fn emit_aarch64_inst(
             // `src0` addresses a caller-owned copy padded to whole zero-filled 8-byte words, so
             // full 64-bit loads below never read past the struct. Argument registers `x0..x7`
             // are never allocated to vregs, so loading them one by one cannot clobber `src_ptr`.
-            let (sz, _al) = inst.call_arg_struct_layout();
+            let (sz, _al, abi) = inst.call_arg_struct_abi();
             let src_ptr = load_src_gpr(code, frame, inst.src0, SCRATCH0);
-            match classify_aapcs64_struct_arg(sz, *call_ngrn) {
+            match classify_aapcs64_struct_arg(sz, abi.aapcs, *call_ngrn, *call_nsrn) {
                 AArch64StructArg::Gprs(num_regs) => {
                     for w in 0..num_regs {
                         push_u32(code, enc_ldr_u64(*call_ngrn + w, src_ptr, (w as u32) * 8));
                     }
                     *call_ngrn += num_regs;
                 }
-                AArch64StructArg::StackWords(words) => {
+                AArch64StructArg::HfaF32(count) => {
+                    for k in 0..count {
+                        push_u32(code, enc_ldr_f32(*call_nsrn + k, src_ptr, u32::from(k) * 4));
+                    }
+                    *call_nsrn += count;
+                }
+                AArch64StructArg::HfaF64(count) => {
+                    for k in 0..count {
+                        push_u32(code, enc_ldr_f64(*call_nsrn + k, src_ptr, u32::from(k) * 8));
+                    }
+                    *call_nsrn += count;
+                }
+                AArch64StructArg::StackWordsGpr(words) => {
                     *call_ngrn = 8;
                     for w in 0..words {
+                        if w > 0 && src_ptr == SCRATCH0 {
+                            let _ = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+                        }
+                        let off = (*call_stack_idx + w) * 8;
+                        emit_ptr_ldr_u64(code, SCRATCH1, src_ptr, w * 8);
+                        emit_sp_str_u64(code, SCRATCH1, off, SCRATCH0);
+                    }
+                    *call_stack_idx += words;
+                }
+                AArch64StructArg::StackWordsFpr(words) => {
+                    *call_nsrn = 8;
+                    for w in 0..words {
+                        if w > 0 && src_ptr == SCRATCH0 {
+                            let _ = load_src_gpr(code, frame, inst.src0, SCRATCH0);
+                        }
                         let off = (*call_stack_idx + w) * 8;
                         emit_ptr_ldr_u64(code, SCRATCH1, src_ptr, w * 8);
                         emit_sp_str_u64(code, SCRATCH1, off, SCRATCH0);
@@ -1694,8 +1786,16 @@ fn emit_aarch64_inst(
                     store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-                    if rd != 0 {
-                        push_u32(code, enc_mov_reg(is64, rd, 0));
+                    match inst.ty {
+                        MirType::I8 => push_u32(code, 0x1300_1C00 | (rd as u32)),
+                        MirType::U8 => push_u32(code, 0x5300_1C00 | (rd as u32)),
+                        MirType::I16 => push_u32(code, 0x1300_3C00 | (rd as u32)),
+                        MirType::U16 => push_u32(code, 0x5300_3C00 | (rd as u32)),
+                        _ => {
+                            if rd != 0 {
+                                push_u32(code, enc_mov_reg(is64, rd, 0));
+                            }
+                        }
                     }
                     store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
                 }
@@ -1722,8 +1822,16 @@ fn emit_aarch64_inst(
                     store_dst_fpr_if_spilled(code, frame, func, inst.dst, fd);
                 } else {
                     let rd = dst_gpr(frame, inst.dst, SCRATCH0);
-                    if rd != 0 {
-                        push_u32(code, enc_mov_reg(is64, rd, 0));
+                    match inst.ty {
+                        MirType::I8 => push_u32(code, 0x1300_1C00 | (rd as u32)),
+                        MirType::U8 => push_u32(code, 0x5300_1C00 | (rd as u32)),
+                        MirType::I16 => push_u32(code, 0x1300_3C00 | (rd as u32)),
+                        MirType::U16 => push_u32(code, 0x5300_3C00 | (rd as u32)),
+                        _ => {
+                            if rd != 0 {
+                                push_u32(code, enc_mov_reg(is64, rd, 0));
+                            }
+                        }
                     }
                     store_dst_gpr_if_spilled(code, frame, inst.dst, rd);
                 }

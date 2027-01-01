@@ -167,6 +167,7 @@ pub struct HirStructDef {
     pub is_union: bool,
     pub is_complete: bool,
     pub bitfields: Vec<HirBitfieldDef>,
+    pub unnamed_bf_byte_offs: Vec<u32>,
     pub member_order: Vec<HirAggMemberRef>,
 }
 
@@ -178,6 +179,8 @@ pub struct HirTypeTable {
     pub fn_sigs: Vec<HirFnSig>,
     pub typedefs: HashMap<String, TypeId>,
     pub enum_consts: HashMap<String, i64>,
+    pub enum_const_types: HashMap<String, TypeId>,
+    pub enum_underlying: HashMap<String, TypeId>,
     enum_tags: std::collections::HashSet<String>,
     struct_by_name: HashMap<String, StructId>,
     union_by_name: HashMap<String, StructId>,
@@ -259,6 +262,8 @@ impl HirTypeTable {
             fn_sigs: Vec::new(),
             typedefs: HashMap::new(),
             enum_consts: HashMap::new(),
+            enum_const_types: HashMap::new(),
+            enum_underlying: HashMap::new(),
             enum_tags: std::collections::HashSet::new(),
             struct_by_name: HashMap::new(),
             union_by_name: HashMap::new(),
@@ -370,8 +375,9 @@ impl HirTypeTable {
         match *self.get(tid) {
             HirType::Struct(sid) => self.abi_irregular_structs.contains(&sid),
             HirType::Array { elem, .. } => self.type_is_abi_irregular(elem),
-            // An aggregate holding a `long double` is an AAPCS64 HFA / SysV X87-class composite:
-            // exact layout, but no implemented by-value convention.
+            // An aggregate holding a `long double` or 128-bit SIMD vector is an AAPCS64 HFA/HVA
+            // or SysV X87/`(SSE, SSEUP)` composite: exact layout, but no implemented by-value convention.
+            HirType::Vector { .. } => true,
             _ => self.is_long_double(tid),
         }
     }
@@ -526,8 +532,18 @@ impl HirTypeTable {
         self.enum_tags.insert(name);
     }
 
+    pub fn set_enum_underlying(&mut self, name: String, ty: TypeId) {
+        self.enum_tags.insert(name.clone());
+        self.enum_underlying.insert(name, ty);
+    }
+
     pub fn register_enum_const(&mut self, name: String, val: i64) {
-        self.enum_consts.insert(name, val);
+        self.register_enum_const_typed(name, val, Self::I32);
+    }
+
+    pub fn register_enum_const_typed(&mut self, name: String, val: i64, ty: TypeId) {
+        self.enum_consts.insert(name.clone(), val);
+        self.enum_const_types.insert(name, ty);
     }
 
     /// Allocate a stable `(StructId, TypeId)` for a forward-declared incomplete `struct Tag;`
@@ -549,6 +565,7 @@ impl HirTypeTable {
             is_union: false,
             is_complete: false,
             bitfields: Vec::new(),
+            unnamed_bf_byte_offs: Vec::new(),
             member_order: Vec::new(),
         });
         self.struct_by_name.insert(name, sid);
@@ -576,6 +593,7 @@ impl HirTypeTable {
             is_union: true,
             is_complete: false,
             bitfields: Vec::new(),
+            unnamed_bf_byte_offs: Vec::new(),
             member_order: Vec::new(),
         });
         self.union_by_name.insert(name, sid);
@@ -630,129 +648,135 @@ impl HirTypeTable {
             .any(|m| matches!(m, HirAggMemberSpec::LayoutAttr(_)));
         let mut irregular = false;
 
-        let (fields, bitfields, member_order, layout) = if !has_any_bitfield && !has_layout_attr {
-            let mut fields = Vec::with_capacity(members.len());
-            let mut member_order = Vec::with_capacity(members.len());
-            for (idx, m) in members.into_iter().enumerate() {
-                if let HirAggMemberSpec::Regular(n, t) = m {
-                    irregular |= self.type_is_abi_irregular(t);
-                    fields.push((n, t));
-                    member_order.push(HirAggMemberRef::RegularField(idx as u16));
+        let (fields, bitfields, unnamed_bf_byte_offs, member_order, layout) =
+            if !has_any_bitfield && !has_layout_attr {
+                let mut fields = Vec::with_capacity(members.len());
+                let mut member_order = Vec::with_capacity(members.len());
+                for (idx, m) in members.into_iter().enumerate() {
+                    if let HirAggMemberSpec::Regular(n, t) = m {
+                        irregular |= self.type_is_abi_irregular(t);
+                        fields.push((n, t));
+                        member_order.push(HirAggMemberRef::RegularField(idx as u16));
+                    }
                 }
-            }
-            let field_align_sizes: Vec<(u32, u32)> = fields
-                .iter()
-                .map(|&(_, tid)| (self.align_of(tid), self.size_of(tid)))
-                .collect();
-            let layout = layout_struct(&field_align_sizes, backend);
-            (fields, Vec::new(), member_order, layout)
-        } else {
-            let struct_packed = members.iter().any(|m| {
-                matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked))
-            });
-            let mut struct_min_align: u32 = 1;
-            let mut pend_packed = false;
-            let mut pend_align: Option<u32> = None;
-            let mut fields: Vec<(String, TypeId)> = Vec::new();
-            let mut field_offsets: Vec<u32> = Vec::new();
-            let mut bitfields: Vec<HirBitfieldDef> = Vec::new();
-            let mut member_order: Vec<HirAggMemberRef> = Vec::new();
-            let mut bit_cursor: u32 = 0;
-            let mut max_align: u32 = 1;
+                let field_align_sizes: Vec<(u32, u32)> = fields
+                    .iter()
+                    .map(|&(_, tid)| (self.align_of(tid), self.size_of(tid)))
+                    .collect();
+                let layout = layout_struct(&field_align_sizes, backend);
+                (fields, Vec::new(), Vec::new(), member_order, layout)
+            } else {
+                let struct_packed = members.iter().any(|m| {
+                    matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked))
+                });
+                let mut struct_min_align: u32 = 1;
+                let mut pend_packed = false;
+                let mut pend_align: Option<u32> = None;
+                let mut fields: Vec<(String, TypeId)> = Vec::new();
+                let mut field_offsets: Vec<u32> = Vec::new();
+                let mut bitfields: Vec<HirBitfieldDef> = Vec::new();
+                let mut unnamed_bf_byte_offs: Vec<u32> = Vec::new();
+                let mut member_order: Vec<HirAggMemberRef> = Vec::new();
+                let mut bit_cursor: u32 = 0;
+                let mut max_align: u32 = 1;
 
-            for m in members {
-                match m {
-                    HirAggMemberSpec::LayoutAttr(attr) => match attr {
-                        HirAggLayoutAttr::StructPacked => {}
-                        HirAggLayoutAttr::StructAlign(n) => {
-                            struct_min_align = struct_min_align.max(n.max(1));
+                for m in members {
+                    match m {
+                        HirAggMemberSpec::LayoutAttr(attr) => match attr {
+                            HirAggLayoutAttr::StructPacked => {}
+                            HirAggLayoutAttr::StructAlign(n) => {
+                                struct_min_align = struct_min_align.max(n.max(1));
+                            }
+                            HirAggLayoutAttr::FieldPacked => pend_packed = true,
+                            HirAggLayoutAttr::FieldAlign(n) => {
+                                pend_align = Some(pend_align.unwrap_or(1).max(n.max(1)));
+                            }
+                        },
+                        HirAggMemberSpec::Regular(fname, ftid) => {
+                            let nat_align = self.align_of(ftid).max(1);
+                            let packed = std::mem::take(&mut pend_packed) || struct_packed;
+                            let f_align = match (pend_align.take(), packed) {
+                                (Some(n), true) => n,
+                                (Some(n), false) => nat_align.max(n),
+                                (None, true) => 1,
+                                (None, false) => nat_align,
+                            };
+                            irregular |= f_align != nat_align || self.type_is_abi_irregular(ftid);
+                            let f_size = self.size_of(ftid);
+                            let byte_cursor = bit_cursor.div_ceil(8);
+                            let foff = align_up(byte_cursor, f_align);
+                            if foff % nat_align != 0 {
+                                self.layout_errors.push(format!(
+                                    "unsupported layout-altering attribute `packed`: `gpucc-ir` does not yet emit unaligned packed aggregate layouts (member `{fname}` of `{name}` would sit at unaligned offset {foff})"
+                                ));
+                            }
+                            max_align = max_align.max(f_align);
+                            let fidx = fields.len() as u16;
+                            fields.push((fname, ftid));
+                            field_offsets.push(foff);
+                            member_order.push(HirAggMemberRef::RegularField(fidx));
+                            bit_cursor = (foff + f_size) * 8;
                         }
-                        HirAggLayoutAttr::FieldPacked => pend_packed = true,
-                        HirAggLayoutAttr::FieldAlign(n) => {
-                            pend_align = Some(pend_align.unwrap_or(1).max(n.max(1)));
-                        }
-                    },
-                    HirAggMemberSpec::Regular(fname, ftid) => {
-                        let nat_align = self.align_of(ftid).max(1);
-                        let packed = std::mem::take(&mut pend_packed) || struct_packed;
-                        let f_align = match (pend_align.take(), packed) {
-                            (Some(n), true) => n,
-                            (Some(n), false) => nat_align.max(n),
-                            (None, true) => 1,
-                            (None, false) => nat_align,
-                        };
-                        irregular |= f_align != nat_align || self.type_is_abi_irregular(ftid);
-                        let f_size = self.size_of(ftid);
-                        let byte_cursor = bit_cursor.div_ceil(8);
-                        let foff = align_up(byte_cursor, f_align);
-                        if foff % nat_align != 0 {
-                            self.layout_errors.push(format!(
-                                "unsupported layout-altering attribute `packed`: `gpucc-ir` does not yet emit unaligned packed aggregate layouts (member `{fname}` of `{name}` would sit at unaligned offset {foff})"
-                            ));
-                        }
-                        max_align = max_align.max(f_align);
-                        let fidx = fields.len() as u16;
-                        fields.push((fname, ftid));
-                        field_offsets.push(foff);
-                        member_order.push(HirAggMemberRef::RegularField(fidx));
-                        bit_cursor = (foff + f_size) * 8;
-                    }
-                    HirAggMemberSpec::Bitfield {
-                        name: bf_name,
-                        base_ty,
-                        bit_width,
-                        is_signed,
-                        is_bool,
-                    } => {
-                        let unit_bytes = self.size_of(base_ty).clamp(1, 8);
-                        let unit_bits = unit_bytes * 8;
-                        let unit_align = self.align_of(base_ty).clamp(1, 8);
-                        // AAPCS64 (`char_is_unsigned == true`) aligns structs to unnamed/zero-width
-                        // bitfield types too (§8.1.8.2), while SysV AMD64 (§3.1.2) only aligns to named bitfields!
-                        if bf_name.is_some() || self.char_is_unsigned {
-                            max_align = max_align.max(unit_align);
-                        }
-                        if bit_width == 0 {
-                            bit_cursor = align_up(bit_cursor, unit_bits);
-                            continue;
-                        }
-                        let w = u32::from(bit_width);
-                        if (bit_cursor / unit_bits) != ((bit_cursor + w - 1) / unit_bits) {
-                            bit_cursor = align_up(bit_cursor, unit_bits);
-                        }
-                        let container_byte_off = (bit_cursor / unit_bits) * unit_bytes;
-                        let bit_offset_in_container = (bit_cursor - container_byte_off * 8) as u8;
-                        let container_ty = Self::unsigned_container_for_bytes(unit_bytes);
-                        bit_cursor += w;
-                        if let Some(fname) = bf_name {
-                            let bidx = bitfields.len() as u16;
-                            bitfields.push(HirBitfieldDef {
-                                name: fname,
-                                base_ty,
-                                container_byte_off,
-                                container_ty,
-                                bit_offset_in_container,
-                                bit_width,
-                                is_signed,
-                                is_bool,
-                            });
-                            member_order.push(HirAggMemberRef::Bitfield(bidx));
+                        HirAggMemberSpec::Bitfield {
+                            name: bf_name,
+                            base_ty,
+                            bit_width,
+                            is_signed,
+                            is_bool,
+                        } => {
+                            let unit_bytes = self.size_of(base_ty).clamp(1, 8);
+                            let unit_bits = unit_bytes * 8;
+                            let unit_align = self.align_of(base_ty).clamp(1, 8);
+                            // AAPCS64 (`char_is_unsigned == true`) aligns structs to unnamed/zero-width
+                            // bitfield types too (§8.1.8.2), while SysV AMD64 (§3.1.2) only aligns to named bitfields!
+                            if bf_name.is_some() || self.char_is_unsigned {
+                                max_align = max_align.max(unit_align);
+                            }
+                            if bit_width == 0 {
+                                bit_cursor = align_up(bit_cursor, unit_bits);
+                                continue;
+                            }
+                            let w = u32::from(bit_width);
+                            if (bit_cursor / unit_bits) != ((bit_cursor + w - 1) / unit_bits) {
+                                bit_cursor = align_up(bit_cursor, unit_bits);
+                            }
+                            let start_byte_off = bit_cursor / 8;
+                            let container_byte_off = (bit_cursor / unit_bits) * unit_bytes;
+                            let bit_offset_in_container =
+                                (bit_cursor - container_byte_off * 8) as u8;
+                            let container_ty = Self::unsigned_container_for_bytes(unit_bytes);
+                            bit_cursor += w;
+                            if let Some(fname) = bf_name {
+                                let bidx = bitfields.len() as u16;
+                                bitfields.push(HirBitfieldDef {
+                                    name: fname,
+                                    base_ty,
+                                    container_byte_off,
+                                    container_ty,
+                                    bit_offset_in_container,
+                                    bit_width,
+                                    is_signed,
+                                    is_bool,
+                                });
+                                member_order.push(HirAggMemberRef::Bitfield(bidx));
+                            } else {
+                                unnamed_bf_byte_offs.push(start_byte_off);
+                            }
                         }
                     }
                 }
-            }
-            irregular |= struct_min_align > max_align;
-            let align = max_align.max(struct_min_align);
-            let raw_size = bit_cursor.div_ceil(8);
-            let total_size = align_up(raw_size, align);
-            let layout = StructLayout {
-                field_offsets,
-                raw_size,
-                total_size,
-                align,
+                irregular |= struct_min_align > max_align;
+                let align = max_align.max(struct_min_align);
+                let raw_size = bit_cursor.div_ceil(8);
+                let total_size = align_up(raw_size, align);
+                let layout = StructLayout {
+                    field_offsets,
+                    raw_size,
+                    total_size,
+                    align,
+                };
+                (fields, bitfields, unnamed_bf_byte_offs, member_order, layout)
             };
-            (fields, bitfields, member_order, layout)
-        };
 
         if let Some(&sid) = self.struct_by_name.get(&name) {
             if irregular {
@@ -765,6 +789,7 @@ impl HirTypeTable {
                 is_union: false,
                 is_complete: true,
                 bitfields,
+                unnamed_bf_byte_offs,
                 member_order,
             };
             return self.type_id_for_struct(sid);
@@ -781,6 +806,7 @@ impl HirTypeTable {
             is_union: false,
             is_complete: true,
             bitfields,
+            unnamed_bf_byte_offs,
             member_order,
         });
         self.struct_by_name.insert(name, sid);
@@ -813,6 +839,7 @@ impl HirTypeTable {
 
         let mut fields: Vec<(String, TypeId)> = Vec::new();
         let mut bitfields: Vec<HirBitfieldDef> = Vec::new();
+        let mut unnamed_bf_byte_offs: Vec<u32> = Vec::new();
         let mut member_order: Vec<HirAggMemberRef> = Vec::new();
         let mut max_align: u32 = 1;
         let mut max_size: u32 = 0;
@@ -859,6 +886,9 @@ impl HirTypeTable {
                     is_signed,
                     is_bool,
                 } => {
+                    if bf_name.is_none() {
+                        unnamed_bf_byte_offs.push(0);
+                    }
                     if bit_width == 0 {
                         continue;
                     }
@@ -907,6 +937,7 @@ impl HirTypeTable {
                 is_union: true,
                 is_complete: true,
                 bitfields,
+                unnamed_bf_byte_offs,
                 member_order,
             };
             return self.type_id_for_struct(sid);
@@ -923,6 +954,7 @@ impl HirTypeTable {
             is_union: true,
             is_complete: true,
             bitfields,
+            unnamed_bf_byte_offs,
             member_order,
         });
         self.union_by_name.insert(name, sid);
@@ -995,6 +1027,7 @@ impl HirTypeTable {
     fn classify_aapcs64_hfa_struct(&self, sid: StructId) -> Option<(HirType, u32)> {
         let sdef = &self.structs[sid.0 as usize];
         if !sdef.bitfields.is_empty()
+            || !sdef.unnamed_bf_byte_offs.is_empty()
             || sdef.fields.is_empty()
             || sdef.fields.iter().any(|(nm, _)| nm == "__empty_pad")
         {
@@ -1055,6 +1088,9 @@ impl HirTypeTable {
         }
         for bf in &sdef.bitfields {
             out.push((base_off + bf.container_byte_off, HirType::U32));
+        }
+        for &uoff in &sdef.unnamed_bf_byte_offs {
+            out.push((base_off + uoff, HirType::U32));
         }
     }
 
@@ -1230,8 +1266,9 @@ impl HirTypeTable {
                 if let Some(ename) = n.strip_prefix("enum ") {
                     if !ename.is_empty() {
                         self.register_enum_tag(ename.to_string());
+                        return Ok(self.enum_underlying.get(ename).copied().unwrap_or(Self::U32));
                     }
-                    return Ok(Self::I32);
+                    return Ok(Self::U32);
                 }
                 if let Some(uname) = n.strip_prefix("union ") {
                     if let Some(&sid) = self.union_by_name.get(uname) {
@@ -1256,7 +1293,11 @@ impl HirTypeTable {
                     return Ok(self.type_id_for_struct(sid));
                 }
                 if self.enum_tags.contains(n.as_str()) {
-                    return Ok(Self::I32);
+                    return Ok(self
+                        .enum_underlying
+                        .get(n.as_str())
+                        .copied()
+                        .unwrap_or(Self::U32));
                 }
                 Err(format!("unknown type `{n}`"))
             }
@@ -1280,7 +1321,13 @@ impl HirTypeTable {
                 let ret_ty = self.resolve_parsed_type(ret, type_subst)?;
                 let mut param_tys = Vec::with_capacity(params.len());
                 for p in params {
-                    param_tys.push(self.resolve_parsed_type(p, type_subst)?);
+                    let mut pty = self.resolve_parsed_type(p, type_subst)?;
+                    // C99 §6.7.5.3p7: array parameters (including typedef'd array types such as
+                    // SysV AMD64 `va_list` = `__va_list_tag[1]` or `jmp_buf`) decay to pointers!
+                    if let HirType::Array { elem, .. } = *self.get(pty) {
+                        pty = self.intern_ptr(elem);
+                    }
+                    param_tys.push(pty);
                 }
                 Ok(self.intern_fn_ptr(HirFnSig {
                     ret: ret_ty,
@@ -5032,6 +5079,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let snap_ast_p = self.ast_parents.len();
         let snap_strs = self.ctx.rodata_strings.len();
         let snap_insts = self.ctx.instantiation_requests.len();
+        let snap_auto_ext = self.ctx.auto_externs.len();
         let snap_tcalls = *self.ctx.total_template_calls;
 
         if let Ok(op) = self.lower_expr_span(start, end, scope)
@@ -5053,6 +5101,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.local_static_scopes.truncate(snap_ast_p);
         self.ctx.rodata_strings.truncate(snap_strs);
         self.ctx.instantiation_requests.truncate(snap_insts);
+        self.ctx.auto_externs.truncate(snap_auto_ext);
         *self.ctx.total_template_calls = snap_tcalls;
         None
     }
@@ -6422,6 +6471,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let snap_ast_p = self.ast_parents.len();
         let snap_strs = self.ctx.rodata_strings.len();
         let snap_insts = self.ctx.instantiation_requests.len();
+        let snap_auto_ext = self.ctx.auto_externs.len();
         let snap_tcalls = *self.ctx.total_template_calls;
         let snap_addr_taken: Vec<bool> = self.symbols.iter().map(|s| s.address_taken).collect();
 
@@ -6444,6 +6494,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.local_static_scopes.truncate(snap_ast_p);
         self.ctx.rodata_strings.truncate(snap_strs);
         self.ctx.instantiation_requests.truncate(snap_insts);
+        self.ctx.auto_externs.truncate(snap_auto_ext);
         *self.ctx.total_template_calls = snap_tcalls;
         for (sym, was_taken) in self.symbols.iter_mut().zip(snap_addr_taken) {
             sym.address_taken = was_taken;
@@ -6695,7 +6746,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     None => {}
                 }
                 if let Some(&eval_val) = self.ctx.types.enum_consts.get(name) {
-                    return Ok(self.push_op(HirOpKind::ConstInt(eval_val), HirTypeTable::I32));
+                    let ety = self
+                        .ctx
+                        .types
+                        .enum_const_types
+                        .get(name)
+                        .copied()
+                        .unwrap_or(HirTypeTable::I32);
+                    return Ok(self.push_op(HirOpKind::ConstInt(eval_val), ety));
                 }
                 if let Some(gty) = self.lookup_global_or_extern(name) {
                     return Ok(self.push_op(HirOpKind::GlobalVar(name.clone()), gty));
@@ -6794,6 +6852,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             .to_string(),
                     );
                 }
+                self.ctx.types.check_by_value_abi(val_ty, "`va_arg`")?;
                 let callee = if is_x86 {
                     "__gpucc_va_arg_x86_64"
                 } else {

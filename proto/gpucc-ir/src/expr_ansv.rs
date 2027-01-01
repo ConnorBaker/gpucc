@@ -901,10 +901,12 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
         }
 
         // 0a. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
+        // Note: `sizeof (Type){ ... }` is `sizeof` applied to a C99 compound literal expression!
         if tk == TokKind::KwSizeof && !after_value {
             if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
                 let close = dyck.match_idx[t + 1] as usize;
                 if close < tok_end
+                    && (close + 1 >= tok_end || tokens.kinds[close + 1] != TokKind::LBrace)
                     && let Some(ty) = try_parse_type_slice(src, tokens, t + 2, close, known_types)
                 {
                     kinds.push(ExprNodeKind::SizeofType(ty));
@@ -936,6 +938,7 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             if t + 1 < tok_end && tokens.kinds[t + 1] == TokKind::LParen {
                 let close = dyck.match_idx[t + 1] as usize;
                 if close < tok_end
+                    && (close + 1 >= tok_end || tokens.kinds[close + 1] != TokKind::LBrace)
                     && let Some(ty) = try_parse_type_slice(src, tokens, t + 2, close, known_types)
                 {
                     kinds.push(ExprNodeKind::AlignofType(ty));

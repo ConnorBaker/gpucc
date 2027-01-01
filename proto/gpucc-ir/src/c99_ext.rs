@@ -1423,7 +1423,14 @@ fn parse_sub_declarator_core(
 }
 
 /// Parse `enum [Tag] { A [= expr], B, ... }` starting at `enum_tok` (`TokKind::KwEnum`),
-/// returning `(enum_TypeId (I32), token_after_closing_brace)`.
+/// returning `(enum_underlying_TypeId, token_after_closing_brace)`.
+///
+/// Matches GCC LP64 C enumeration typing:
+/// - Underlying type is `unsigned int` (`U32`) when all enumerators are non-negative and fit in 32 bits,
+///   `int` (`I32`) when at least one enumerator is negative and all fit in `i32`, `unsigned long` (`U64`)
+///   when all are non-negative and at least one exceeds `u32::MAX`, and `long` (`I64`) otherwise.
+/// - Enumerator constants have type `int` (`I32`) whenever all enumerators of the `enum` fit in `i32`
+///   (ISO C11 §6.7.2.2p3), and otherwise widen to the enumeration's underlying type (GNU C).
 pub fn parse_enum_def(
     src: &str,
     tokens: &TokTable,
@@ -1433,9 +1440,11 @@ pub fn parse_enum_def(
 ) -> Result<(TypeId, usize), String> {
     let n = tokens.len();
     let mut i = enum_tok + 1;
+    let mut tag_opt: Option<String> = None;
     if i < n && tokens.kinds[i] == TokKind::Ident {
         let tag = tokens.text(src, i).to_string();
-        types.register_enum_tag(tag);
+        types.register_enum_tag(tag.clone());
+        tag_opt = Some(tag);
         i += 1;
     }
     if i >= n || tokens.kinds[i] != TokKind::LBrace {
@@ -1446,7 +1455,8 @@ pub fn parse_enum_def(
     let inner_d = dyck.depth[open_brace] + 1;
 
     let mut cur = open_brace + 1;
-    let mut next_val: i64 = 0;
+    let mut next_val: i128 = 0;
+    let mut items: Vec<(String, i128)> = Vec::new();
     while cur < close_brace {
         let mut comma = cur;
         while comma < close_brace
@@ -1459,21 +1469,73 @@ pub fn parse_enum_def(
                 return Err("expected enumerator identifier in `enum`".to_string());
             }
             let ename = tokens.text(src, cur).to_string();
-            let val = if cur + 1 < comma {
+            let val_128: i128 = if cur + 1 < comma {
                 if tokens.kinds[cur + 1] != TokKind::Assign {
                     return Err(format!("expected `=` after enumerator `{ename}`"));
                 }
-                eval_const_int_tokens(src, tokens, dyck, cur + 2, comma, types)?
+                match eval_const_val_tokens(src, tokens, dyck, cur + 2, comma, types)? {
+                    ConstVal::Int {
+                        bits,
+                        is_unsigned: true,
+                        is_long: true,
+                    } => i128::from(bits as u64),
+                    ConstVal::Int {
+                        bits,
+                        is_unsigned: true,
+                        is_long: false,
+                    } => i128::from(bits as u32),
+                    other => i128::from(other.as_i64()?),
+                }
             } else {
                 next_val
             };
-            types.register_enum_const(ename, val);
-            next_val = val.wrapping_add(1);
+            let prov_ty = if val_128 >= i128::from(i32::MIN) && val_128 <= i128::from(i32::MAX) {
+                HirTypeTable::I32
+            } else if val_128 >= 0 && val_128 <= i128::from(u32::MAX) {
+                HirTypeTable::U32
+            } else if val_128 < 0 {
+                HirTypeTable::I64
+            } else {
+                HirTypeTable::U64
+            };
+            types.register_enum_const_typed(ename.clone(), val_128 as i64, prov_ty);
+            items.push((ename, val_128));
+            next_val = val_128.wrapping_add(1);
         }
         cur = comma + 1;
     }
 
-    Ok((HirTypeTable::I32, close_brace + 1))
+    let has_neg = items.iter().any(|&(_, v)| v < 0);
+    let all_fit_i32 = items
+        .iter()
+        .all(|&(_, v)| v >= i128::from(i32::MIN) && v <= i128::from(i32::MAX));
+    let all_fit_u32 = items
+        .iter()
+        .all(|&(_, v)| v >= 0 && v <= i128::from(u32::MAX));
+    let enum_ty = if !has_neg {
+        if all_fit_u32 {
+            HirTypeTable::U32
+        } else {
+            HirTypeTable::U64
+        }
+    } else if all_fit_i32 {
+        HirTypeTable::I32
+    } else {
+        HirTypeTable::I64
+    };
+    let const_ty = if all_fit_i32 {
+        HirTypeTable::I32
+    } else {
+        enum_ty
+    };
+    for (ename, val_128) in items {
+        types.register_enum_const_typed(ename, val_128 as i64, const_ty);
+    }
+    if let Some(tag) = tag_opt {
+        types.set_enum_underlying(tag, enum_ty);
+    }
+
+    Ok((enum_ty, close_brace + 1))
 }
 
 /// Parse `typedef ...;` starting at `typedef_tok` (`TokKind::KwTypedef`),
@@ -2198,6 +2260,9 @@ fn infer_const_sizeof_expr_type(
             if let Some(t) = sym_ty(name).or_else(|| types.value_sym_types.get(name).copied()) {
                 return Ok(t);
             }
+            if let Some(&ety) = types.enum_const_types.get(name) {
+                return Ok(ety);
+            }
             if types.enum_consts.contains_key(name) || name == "true" || name == "false" {
                 return Ok(HirTypeTable::I32);
             }
@@ -2478,7 +2543,14 @@ fn eval_const_node(
         ExprNodeKind::StringLit(s) => Ok(ConstVal::StrAddr(s.clone())),
         ExprNodeKind::Ident(name) => {
             if let Some(&v) = types.enum_consts.get(name) {
-                Ok(ConstVal::int32(v))
+                let ety = types
+                    .enum_const_types
+                    .get(name)
+                    .copied()
+                    .unwrap_or(HirTypeTable::I32);
+                let is_u = types.is_unsigned(ety);
+                let is_l = types.size_of(ety) == 8;
+                Ok(ConstVal::int(v, is_u, is_l))
             } else if name == "true" {
                 Ok(ConstVal::int32(1))
             } else if name == "false" || name == "NULL" {
