@@ -135,6 +135,7 @@ pub(super) fn has_cxx17_tokens(src: &str, toks: &TokTable) -> bool {
                         | "override"
                         | "final"
                         | "noexcept"
+                        | "alignas"
                         | "alignof"
                         | "decltype"
                         | "concept"
@@ -340,6 +341,7 @@ impl<'a> TokCursor<'a> {
             if (self.is_word("__attribute__")
                 || self.is_word("__attribute")
                 || self.is_word("alignas")
+                || self.is_word("_Alignas")
                 || self.is_word("__alignas")
                 || self.is_word("__asm__")
                 || self.is_word("__asm"))

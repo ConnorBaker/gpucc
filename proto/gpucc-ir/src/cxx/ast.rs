@@ -200,6 +200,58 @@ impl TypeTransformKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) enum CxxAlignSpec {
+    /// Bare `__attribute__((aligned))` / `[[gnu::aligned]]` (16 bytes on LP64).
+    DefaultGnu,
+    /// `alignas(expr)` / `_Alignas(expr)` / `__attribute__((aligned(expr)))`.
+    Expr(CxxExpr),
+    /// `alignas(Type)` / `_Alignas(Type)` (or NTTP / constexpr qualified name).
+    Type(CxxTypeExpr),
+    /// C++17 pack expansion `alignas(Ts...)` (or NTTP pack `alignas(Ns...)`).
+    PackType(CxxTypeExpr),
+    /// C++17 pack expansion `alignas((expr)...)`.
+    PackExpr(CxxExpr),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct CxxParsedAttrs {
+    pub(super) is_packed: bool,
+    pub(super) align_specs: Vec<CxxAlignSpec>,
+    pub(super) vector_bytes: Option<CxxExpr>,
+}
+
+impl CxxParsedAttrs {
+    pub(super) fn merge(&mut self, other: Self) {
+        self.is_packed |= other.is_packed;
+        self.align_specs.extend(other.align_specs);
+        if other.vector_bytes.is_some() {
+            self.vector_bytes = other.vector_bytes;
+        }
+    }
+}
+
+pub(super) fn peel_type_attrs(ty: CxxTypeExpr, out: &mut CxxParsedAttrs) -> CxxTypeExpr {
+    match ty {
+        CxxTypeExpr::Attributed {
+            inner,
+            is_packed,
+            align_specs,
+        } => {
+            out.is_packed |= is_packed;
+            out.align_specs.extend(align_specs);
+            peel_type_attrs(*inner, out)
+        }
+        CxxTypeExpr::Const(inner) => {
+            CxxTypeExpr::Const(Box::new(peel_type_attrs(*inner, out)))
+        }
+        CxxTypeExpr::Volatile(inner) => {
+            CxxTypeExpr::Volatile(Box::new(peel_type_attrs(*inner, out)))
+        }
+        other => other,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxTemplateArgExpr {
     Type(CxxTypeExpr),
     Expr(CxxExpr),
@@ -248,6 +300,17 @@ pub(super) enum CxxTypeExpr {
     Decltype {
         expr: Box<CxxExpr>,
         is_parenthesized_id: bool,
+    },
+    /// GNU / Clang `__attribute__((vector_size(bytes)))` / `[[gnu::vector_size(bytes)]]`.
+    VectorBytes {
+        elem: Box<CxxTypeExpr>,
+        bytes: Box<CxxExpr>,
+    },
+    /// Inline layout attributes (`packed` / `aligned` / `alignas`) attached to a type specifier.
+    Attributed {
+        inner: Box<CxxTypeExpr>,
+        is_packed: bool,
+        align_specs: Vec<CxxAlignSpec>,
     },
 }
 
@@ -632,11 +695,14 @@ pub(super) enum CxxStmt {
         ty: CxxTypeExpr,
         name: String,
         array_dims: Vec<Option<CxxExpr>>,
+        align_specs: Vec<CxxAlignSpec>,
         init: VarInit,
     },
     UsingAlias {
         name: String,
         target: CxxTypeExpr,
+        align_specs: Vec<CxxAlignSpec>,
+        allow_underalign: bool,
     },
     StaticAssert {
         cond: CxxExpr,
@@ -739,6 +805,9 @@ pub(super) struct CxxFuncAst {
 pub(super) struct CxxFieldAst {
     pub(super) name: String,
     pub(super) ty: CxxTypeExpr,
+    pub(super) bit_width: Option<CxxExpr>,
+    pub(super) is_packed: bool,
+    pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) default_init: Option<CxxExpr>,
 }
 
@@ -768,6 +837,7 @@ pub(super) struct CxxGlobalVarAst {
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
     pub(super) is_inline: bool,
+    pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) init: Option<CxxExpr>,
 }
 
@@ -777,6 +847,8 @@ pub(super) struct CxxAliasAst {
     pub(super) tparams: Vec<CxxTemplateParam>,
     pub(super) name: String,
     pub(super) target: CxxTypeExpr,
+    pub(super) align_specs: Vec<CxxAlignSpec>,
+    pub(super) allow_underalign: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -787,6 +859,7 @@ pub(super) struct CxxConstantVarAst {
     pub(super) array_len: Option<Option<CxxExpr>>,
     pub(super) is_static: bool,
     pub(super) is_extern: bool,
+    pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) init: Option<CxxExpr>,
 }
 
@@ -815,6 +888,8 @@ pub(super) struct CxxClassAst {
     pub(super) name: String,
     pub(super) is_union: bool,
     pub(super) is_final: bool,
+    pub(super) is_packed: bool,
+    pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) bases: Vec<CxxTypeExpr>,
     pub(super) tparams: Vec<CxxTemplateParam>,
     pub(super) requires_clause: Option<CxxExpr>,
@@ -825,6 +900,7 @@ pub(super) struct CxxClassAst {
     pub(super) static_consts: Vec<CxxStaticConstAst>,
     pub(super) type_aliases: Vec<(String, CxxTypeExpr)>,
     pub(super) alias_templates: Vec<(Vec<CxxTemplateParam>, String, CxxTypeExpr)>,
+    pub(super) nested_classes: Vec<CxxClassAst>,
     pub(super) enums: Vec<CxxEnumAst>,
     pub(super) static_asserts: Vec<(CxxExpr, String)>,
     pub(super) methods: Vec<CxxFuncAst>,

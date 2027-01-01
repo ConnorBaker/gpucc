@@ -62,6 +62,251 @@ pub(super) fn fallback_std_alias_builtin(w: &str) -> Option<BuiltinType> {
 }
 
 impl CxxParser {
+    pub(super) fn normalize_attr_ident(raw: &str) -> &str {
+        if raw.len() > 4 && raw.starts_with("__") && raw.ends_with("__") {
+            &raw[2..raw.len() - 2]
+        } else {
+            raw
+        }
+    }
+
+    pub(super) fn wrap_type_with_attrs(mut ty: CxxTypeExpr, mut attrs: CxxParsedAttrs) -> CxxTypeExpr {
+        if let Some(vb) = attrs.vector_bytes.take() {
+            ty = CxxTypeExpr::VectorBytes {
+                elem: Box::new(ty),
+                bytes: Box::new(vb),
+            };
+        }
+        if attrs.is_packed || !attrs.align_specs.is_empty() {
+            ty = CxxTypeExpr::Attributed {
+                inner: Box::new(ty),
+                is_packed: attrs.is_packed,
+                align_specs: attrs.align_specs,
+            };
+        }
+        ty
+    }
+
+    fn parse_attr_clause_item(
+        &mut self,
+        acur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        out: &mut CxxParsedAttrs,
+    ) -> Result<(), String> {
+        while acur.eat_kind(TokKind::Comma) {}
+        if acur.is_eof() {
+            return Ok(());
+        }
+        // Optional `ns::` scope prefix in `[[gnu::packed]]` / `[[__gnu__::__aligned__(16)]]`.
+        if acur.peek_kind() == Some(TokKind::Ident)
+            && acur.pos + 1 < acur.limit
+            && acur.tokens.kinds[acur.pos + 1] == TokKind::ColonColon
+        {
+            acur.pos += 2;
+        }
+        if acur.is_eof() {
+            return Ok(());
+        }
+        let raw_name = acur.peek_text();
+        let canon = Self::normalize_attr_ident(raw_name);
+        acur.advance();
+        match canon {
+            "packed" => {
+                out.is_packed = true;
+                if acur.peek_kind() == Some(TokKind::LParen) {
+                    let close = acur.dyck.match_idx[acur.pos] as usize;
+                    acur.pos = close + 1;
+                }
+            }
+            "aligned" => {
+                if acur.peek_kind() == Some(TokKind::LParen) {
+                    let lp = acur.pos;
+                    let rp = acur.dyck.match_idx[lp] as usize;
+                    acur.pos = rp + 1;
+                    if lp + 1 == rp {
+                        out.align_specs.push(CxxAlignSpec::DefaultGnu);
+                    } else {
+                        let mut ecur = acur.sub_cursor(lp + 1, rp);
+                        let e = self.parse_expr(&mut ecur, known_tps)?;
+                        out.align_specs.push(CxxAlignSpec::Expr(e));
+                    }
+                } else {
+                    out.align_specs.push(CxxAlignSpec::DefaultGnu);
+                }
+            }
+            "vector_size" => {
+                if acur.peek_kind() != Some(TokKind::LParen) {
+                    return Err("`vector_size` attribute requires `(bytes)` argument".to_string());
+                }
+                let lp = acur.pos;
+                let rp = acur.dyck.match_idx[lp] as usize;
+                acur.pos = rp + 1;
+                if lp + 1 == rp {
+                    return Err("`vector_size` attribute requires a byte size argument".to_string());
+                }
+                let mut vcur = acur.sub_cursor(lp + 1, rp);
+                let bytes_expr = self.parse_expr(&mut vcur, known_tps)?;
+                out.vector_bytes = Some(bytes_expr);
+            }
+            _ => {
+                if acur.peek_kind() == Some(TokKind::LParen) {
+                    let close = acur.dyck.match_idx[acur.pos] as usize;
+                    acur.pos = close + 1;
+                }
+            }
+        }
+        while !acur.is_eof() && acur.peek_kind() != Some(TokKind::Comma) {
+            if matches!(
+                acur.peek_kind(),
+                Some(TokKind::LParen | TokKind::LBracket | TokKind::LBrace)
+            ) {
+                let close = acur.dyck.match_idx[acur.pos] as usize;
+                acur.pos = close + 1;
+            } else {
+                acur.advance();
+            }
+        }
+        let _ = acur.eat_kind(TokKind::Comma);
+        Ok(())
+    }
+
+    /// Parse and consume a sequence of GNU `__attribute__((...))`, C++11/17/23 `[[...]]`,
+    /// `alignas(...)`, C11 `_Alignas(...)`, `__extension__`, `__restrict__`, and (when
+    /// `allow_asm_label` is true) `__asm__(...)` annotations, returning any layout/SIMD attributes.
+    pub(super) fn parse_cxx_attrs(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        allow_asm_label: bool,
+    ) -> Result<CxxParsedAttrs, String> {
+        let mut out = CxxParsedAttrs::default();
+        while !cur.is_eof() && !cur.split_shr {
+            // 1. C++11/17/23 `[[ ... ]]`
+            if cur.pos + 1 < cur.limit
+                && cur.tokens.kinds[cur.pos] == TokKind::LBracket
+                && cur.tokens.kinds[cur.pos + 1] == TokKind::LBracket
+            {
+                let outer_rb = cur.dyck.match_idx[cur.pos] as usize;
+                let inner_rb = cur.dyck.match_idx[cur.pos + 1] as usize;
+                if outer_rb < cur.limit && inner_rb + 1 == outer_rb {
+                    let mut acur = cur.sub_cursor(cur.pos + 2, inner_rb);
+                    // Optional C++17 `[[using ns: attr1, attr2]]`
+                    if acur.eat_word("using")
+                        && acur.peek_kind() == Some(TokKind::Ident)
+                        && acur.pos + 1 < acur.limit
+                        && acur.tokens.kinds[acur.pos + 1] == TokKind::Colon
+                    {
+                        acur.pos += 2;
+                    }
+                    while !acur.is_eof() {
+                        self.parse_attr_clause_item(&mut acur, known_tps, &mut out)?;
+                    }
+                    cur.pos = outer_rb + 1;
+                    continue;
+                }
+            }
+
+            // 2. GNU `__attribute__((...))` / `__attribute((...))`
+            if (cur.is_word("__attribute__") || cur.is_word("__attribute"))
+                && cur.pos + 1 < cur.limit
+                && cur.tokens.kinds[cur.pos + 1] == TokKind::LParen
+            {
+                let outer_lp = cur.pos + 1;
+                let outer_rp = cur.dyck.match_idx[outer_lp] as usize;
+                if outer_rp < cur.limit {
+                    let (body_s, body_e) = if outer_lp + 1 < outer_rp
+                        && cur.tokens.kinds[outer_lp + 1] == TokKind::LParen
+                        && cur.dyck.match_idx[outer_lp + 1] as usize == outer_rp - 1
+                    {
+                        (outer_lp + 2, outer_rp - 1)
+                    } else {
+                        (outer_lp + 1, outer_rp)
+                    };
+                    let mut acur = cur.sub_cursor(body_s, body_e);
+                    while !acur.is_eof() {
+                        self.parse_attr_clause_item(&mut acur, known_tps, &mut out)?;
+                    }
+                    cur.pos = outer_rp + 1;
+                    continue;
+                }
+            }
+
+            // 3. C++11/17 `alignas(...)` / C11 `_Alignas(...)` / `__alignas(...)`
+            if (cur.is_word("alignas") || cur.is_word("_Alignas") || cur.is_word("__alignas"))
+                && cur.pos + 1 < cur.limit
+                && cur.tokens.kinds[cur.pos + 1] == TokKind::LParen
+            {
+                let lp = cur.pos + 1;
+                let rp = cur.dyck.match_idx[lp] as usize;
+                if rp < cur.limit {
+                    if lp + 1 == rp {
+                        return Err("`alignas()` requires a type or constant expression".to_string());
+                    }
+                    let has_pack_dots = rp >= lp + 4
+                        && cur.tokens.kinds[rp - 3] == TokKind::Dot
+                        && cur.tokens.kinds[rp - 2] == TokKind::Dot
+                        && cur.tokens.kinds[rp - 1] == TokKind::Dot
+                        && cur.tokens.offsets[rp - 2] == cur.tokens.offsets[rp - 3] + 1
+                        && cur.tokens.offsets[rp - 1] == cur.tokens.offsets[rp - 3] + 2;
+                    let inner_end = if has_pack_dots { rp - 3 } else { rp };
+                    let mut icur = cur.sub_cursor(lp + 1, inner_end);
+                    let saved = icur;
+                    let spec = if let Ok(ty) = self.parse_type_expr(&mut icur, known_tps)
+                        && icur.is_eof()
+                        && self.is_plausible_decl_type(&ty, known_tps, false)
+                    {
+                        if has_pack_dots {
+                            CxxAlignSpec::PackType(ty)
+                        } else if let CxxTypeExpr::PackExpand(inner_ty) = ty {
+                            CxxAlignSpec::PackType(*inner_ty)
+                        } else {
+                            CxxAlignSpec::Type(ty)
+                        }
+                    } else {
+                        icur = saved;
+                        let expr = self.parse_expr(&mut icur, known_tps)?;
+                        if !icur.is_eof() {
+                            return Err(format!(
+                                "unexpected trailing token `{}` inside `alignas(...)`",
+                                icur.peek_text()
+                            ));
+                        }
+                        if has_pack_dots {
+                            CxxAlignSpec::PackExpr(expr)
+                        } else {
+                            CxxAlignSpec::Expr(expr)
+                        }
+                    };
+                    out.align_specs.push(spec);
+                    cur.pos = rp + 1;
+                    continue;
+                }
+            }
+
+            // 4. Optional declarator asm label `__asm__("...")` / `__asm("...")`
+            if allow_asm_label
+                && (cur.is_word("__asm__") || cur.is_word("__asm"))
+                && cur.pos + 1 < cur.limit
+                && cur.tokens.kinds[cur.pos + 1] == TokKind::LParen
+            {
+                let close = cur.dyck.match_idx[cur.pos + 1] as usize;
+                if close < cur.limit {
+                    cur.pos = close + 1;
+                    continue;
+                }
+            }
+
+            if cur.eat_word("__extension__")
+                || cur.eat_word("__restrict__")
+                || cur.eat_word("__restrict")
+            {
+                continue;
+            }
+            break;
+        }
+        Ok(out)
+    }
+
     pub(super) fn parse_param_list(
         &mut self,
         cur: &mut TokCursor<'_>,
@@ -182,7 +427,9 @@ impl CxxParser {
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
             | CxxTypeExpr::UnderlyingType(i)
-            | CxxTypeExpr::TypeTransform { arg: i, .. } => {
+            | CxxTypeExpr::TypeTransform { arg: i, .. }
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => {
                 Self::type_expr_mentions_any_name(i, names)
             }
             CxxTypeExpr::MemberPtr {
@@ -300,7 +547,7 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
     ) -> Result<CxxTypeExpr, String> {
-        cur.skip_attributes();
+        let mut spec_attrs = self.parse_cxx_attrs(cur, known_tps, false)?;
         let mut leading_const = false;
         let mut leading_volatile = false;
         loop {
@@ -312,7 +559,7 @@ impl CxxParser {
                 break;
             }
         }
-        cur.skip_attributes();
+        spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
         let _ = cur.eat_kind(TokKind::KwTypename);
         let elaborated_record = matches!(
             cur.peek_kind(),
@@ -321,7 +568,7 @@ impl CxxParser {
             || cur.is_word("enum");
         if elaborated_record {
             cur.advance();
-            cur.skip_attributes();
+            spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
         }
 
         let mut base = if !elaborated_record && cur.eat_word("auto") {
@@ -422,6 +669,7 @@ impl CxxParser {
             }
         };
 
+        spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
         loop {
             if cur.eat_kind(TokKind::KwConst) {
                 leading_const = true;
@@ -437,6 +685,7 @@ impl CxxParser {
         if leading_const {
             base = CxxTypeExpr::Const(Box::new(base));
         }
+        base = Self::wrap_type_with_attrs(base, spec_attrs);
         Ok(base)
     }
 
@@ -457,21 +706,26 @@ impl CxxParser {
         known_tps: &[String],
         allow_name: bool,
     ) -> Result<(CxxTypeExpr, Option<String>, bool), String> {
+        let mut mid_attrs = CxxParsedAttrs::default();
         loop {
-            cur.skip_attributes();
+            mid_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
             if cur.eat_kind(TokKind::Star) {
+                base = Self::wrap_type_with_attrs(base, std::mem::take(&mut mid_attrs));
                 base = CxxTypeExpr::Ptr(Box::new(base));
                 base = Self::eat_cv_qualifiers(cur, base);
             } else if let Some(cls_qn) = self.try_eat_member_ptr_prefix(cur, known_tps) {
+                base = Self::wrap_type_with_attrs(base, std::mem::take(&mut mid_attrs));
                 base = CxxTypeExpr::MemberPtr {
                     class_ty: Box::new(CxxTypeExpr::Named(cls_qn)),
                     member_ty: Box::new(base),
                 };
                 base = Self::eat_cv_qualifiers(cur, base);
             } else if cur.eat_kind(TokKind::Amp) {
+                base = Self::wrap_type_with_attrs(base, std::mem::take(&mut mid_attrs));
                 base = CxxTypeExpr::LValueRef(Box::new(base));
                 base = Self::eat_cv_qualifiers(cur, base);
             } else if cur.eat_kind(TokKind::AmpAmp) {
+                base = Self::wrap_type_with_attrs(base, std::mem::take(&mut mid_attrs));
                 base = CxxTypeExpr::RValueRef(Box::new(base));
                 base = Self::eat_cv_qualifiers(cur, base);
             } else {
@@ -479,7 +733,8 @@ impl CxxParser {
             }
         }
 
-        cur.skip_attributes();
+        mid_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
+        base = Self::wrap_type_with_attrs(base, mid_attrs);
 
         if cur.peek_kind() == Some(TokKind::LParen)
             && self.looks_like_paren_inner_declarator(cur, known_tps)
@@ -511,7 +766,8 @@ impl CxxParser {
             }
         }
 
-        cur.skip_attributes();
+        let pre_name_attrs = self.parse_cxx_attrs(cur, known_tps, false)?;
+        base = Self::wrap_type_with_attrs(base, pre_name_attrs);
         let decl_name = if allow_name
             && cur.peek_kind() == Some(TokKind::Ident)
             && !cur.is_word("const")
@@ -529,8 +785,12 @@ impl CxxParser {
         let allow_bare_fn = !allow_name && decl_name.is_none();
         base = self.parse_postfix_type_suffixes(base, cur, known_tps, allow_bare_fn)?;
 
-        if !allow_name && cur.eat_ellipsis() {
-            base = CxxTypeExpr::PackExpand(Box::new(base));
+        if !allow_name {
+            let tail_attrs = self.parse_cxx_attrs(cur, known_tps, false)?;
+            base = Self::wrap_type_with_attrs(base, tail_attrs);
+            if cur.eat_ellipsis() {
+                base = CxxTypeExpr::PackExpand(Box::new(base));
+            }
         }
 
         Ok((base, decl_name, is_pack))
@@ -562,7 +822,10 @@ impl CxxParser {
         allow_fn_suffix: bool,
     ) -> Result<CxxTypeExpr, String> {
         loop {
-            cur.skip_attributes();
+            if allow_fn_suffix {
+                let s_attrs = self.parse_cxx_attrs(cur, known_tps, false)?;
+                base = Self::wrap_type_with_attrs(base, s_attrs);
+            }
             if cur.peek_kind() == Some(TokKind::LBracket)
                 && !(cur.pos + 1 < cur.limit
                     && cur.tokens.kinds[cur.pos + 1] == TokKind::LBracket)
@@ -608,7 +871,11 @@ impl CxxParser {
             | CxxTypeExpr::Ptr(i)
             | CxxTypeExpr::LValueRef(i)
             | CxxTypeExpr::RValueRef(i)
-            | CxxTypeExpr::PackExpand(i) => Self::is_dependent_member_without_typename(i, known_tps),
+            | CxxTypeExpr::PackExpand(i)
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => {
+                Self::is_dependent_member_without_typename(i, known_tps)
+            }
             CxxTypeExpr::Named(qn) => {
                 qn.segments.len() >= 2
                     && !qn.global_root

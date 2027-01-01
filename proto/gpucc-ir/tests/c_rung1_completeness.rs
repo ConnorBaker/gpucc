@@ -712,13 +712,25 @@ fn rung1_layout_markers_keep_exact_layout_or_are_rejected() {
             arch,
             "packed",
         );
-        // Exact layout, but no by-value calling convention for layout-altered aggregates.
-        must_reject(
-            "over-aligned struct by value",
+        // Over-aligned structs now pass and return by value across LP64 host and PTX!
+        must_compile(
+            "over-aligned 16B struct by value",
             "struct Al { __gpucc_struct_aligned__(16); long a; };\n\
-             long f(struct Al v) { return v.a; }\n",
+             long f(struct Al v) { return v.a + (long)sizeof(struct Al); }\n",
             arch,
-            "by value",
+        );
+        must_compile(
+            "over-aligned 64B struct by value and stack local",
+            "struct Al64 { __gpucc_struct_aligned__(64); long a; };\n\
+             struct Al64 f(struct Al64 v) { struct Al64 loc = v; loc.a += 1; return loc; }\n",
+            arch,
+        );
+        must_reject(
+            "non-power-of-two struct alignment rejected",
+            "struct BadAl { __gpucc_struct_aligned__(12); long a; };\n\
+             int f(struct BadAl *p) { return (int)p->a; }\n",
+            arch,
+            "power of two",
         );
     }
 }

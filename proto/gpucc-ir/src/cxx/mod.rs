@@ -26,7 +26,9 @@ mod templates;
 mod traits;
 mod types;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap as StdHashMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::dyck::{analyze_delimiters, DyckTree};
@@ -201,6 +203,8 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
         for alias in unit.aliases {
             let fq = join_ns_name(&alias.ns_path, &alias.name);
+            compiler.resolved_aliases.remove(&fq);
+            compiler.alias_alignments.remove(&fq);
             compiler.alias_asts.insert(fq, alias);
         }
         for concept in unit.concepts {
@@ -277,7 +281,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         let mut val = if matches!(scalar_init, CxxExpr::InitList(items) if items.is_empty()) {
             crate::constexpr_eval::ConstVal::Int { val: 0, kind: crate::constexpr_eval::ConstIntKind::I32 }
         } else {
-            compiler.eval_cxx_constexpr(scalar_init, ns, None, &empty_env, &HashMap::new())?
+            compiler.eval_cxx_constexpr(scalar_init, ns, None, &empty_env, &StdHashMap::new())?
         };
         if let Some(ik) = cty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64) {
             val = val.cast_to_int(ik)?;
@@ -287,7 +291,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     let top_level_func_count = compiler.func_asts.len();
 
-    let concrete_class_fqs: Vec<String> = compiler
+    let mut concrete_class_entries: Vec<(usize, String)> = compiler
         .class_groups
         .iter()
         .filter_map(|(fq, indices)| {
@@ -295,8 +299,14 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                 let c = &compiler.class_asts[i];
                 c.tparams.is_empty() && c.spec_pattern.is_none() && c.has_body
             });
-            is_non_tmpl.then(|| fq.clone())
+            let first_idx = indices.iter().copied().min().unwrap_or(usize::MAX);
+            is_non_tmpl.then(|| (first_idx, fq.clone()))
         })
+        .collect();
+    concrete_class_entries.sort_by_key(|(idx, _)| *idx);
+    let concrete_class_fqs: Vec<String> = concrete_class_entries
+        .into_iter()
+        .map(|(_, fq)| fq)
         .collect();
 
     let mut concrete_cids = Vec::with_capacity(concrete_class_fqs.len());
@@ -369,7 +379,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     }
 
     for (ns, sa_cond, sa_msg) in &all_static_asserts {
-        let val = compiler.eval_cxx_constexpr(sa_cond, ns, None, &empty_env, &HashMap::new())?;
+        let val = compiler.eval_cxx_constexpr(sa_cond, ns, None, &empty_env, &StdHashMap::new())?;
         if !compiler.const_val_as_bool(val)? {
             return Err(if sa_msg.is_empty() {
                 "static_assert failed".to_string()
@@ -446,7 +456,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     }
 
     // Phase 4: Worklist monomorphization & HIR body lowering loop!
-    let mut processed: HashSet<FuncInstanceId> = HashSet::new();
+    let mut processed: FxHashSet<FuncInstanceId> = FxHashSet::default();
     while !compiler.pending_func_queue.is_empty() {
         let batch = std::mem::take(&mut compiler.pending_func_queue);
         for fid in batch {
@@ -459,7 +469,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     }
 
     // Remove any `extern` prototype that was also concretely defined in the module!
-    let defined_syms: HashSet<String> = compiler
+    let defined_syms: FxHashSet<String> = compiler
         .lowered_funcs
         .iter()
         .map(|f| f.name.clone())
@@ -468,13 +478,13 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         .extern_funcs
         .retain(|ef| !defined_syms.contains(&ef.name));
 
-    let defined_global_syms: HashSet<String> = compiler
+    let defined_global_syms: FxHashSet<String> = compiler
         .globals
         .iter()
         .filter(|g| g.section != crate::hir::GlobalSectionKind::Extern)
         .map(|g| g.name.clone())
         .collect();
-    let mut seen_ext_g = HashSet::new();
+    let mut seen_ext_g = FxHashSet::default();
     compiler.globals.retain(|g| {
         if g.section == crate::hir::GlobalSectionKind::Extern {
             !defined_global_syms.contains(&g.name) && seen_ext_g.insert(g.name.clone())
@@ -536,7 +546,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         monomorph_stats,
         unwind_tables: true,
         symbol_aliases: Vec::new(),
-        sym_visibilities: HashMap::new(),
+        sym_visibilities: StdHashMap::new(),
         weak_externs: std::collections::HashSet::new(),
         ctors: compiler.ctors,
         dtors: compiler.dtors,
@@ -548,16 +558,30 @@ fn register_cxx_constant_var<B: ComputeBackend + Clone>(
     cvar: &CxxConstantVarAst,
     env: &TemplateSubstEnv,
 ) -> Result<(), String> {
-    let elem_cxx_ty = compiler.resolve_type_expr(&cvar.elem_ty, &cvar.ns_path, None, env)?;
+    let (elem_cxx_ty, elem_eff_align) =
+        compiler.resolve_type_with_effective_align(&cvar.elem_ty, &cvar.ns_path, None, env)?;
+    let explicit_align = compiler
+        .eval_align_specs(&cvar.align_specs, &cvar.ns_path, None, env)?
+        .unwrap_or(1);
     let elem_hir = elem_cxx_ty.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
     let elem_sz = compiler.types.size_of(elem_hir).max(1);
-    let align = compiler.types.align_of(elem_hir).max(4);
+    if cvar.array_len.is_some() && elem_eff_align > 1 && elem_sz % elem_eff_align != 0 {
+        return Err(format!(
+            "alignment of array elements ({elem_eff_align}) is greater than element size ({elem_sz})"
+        ));
+    }
+    let align = compiler
+        .types
+        .align_of(elem_hir)
+        .max(elem_eff_align)
+        .max(explicit_align)
+        .max(4);
 
     let (is_array, count) = match &cvar.array_len {
         None => (false, 1u32),
         Some(Some(len_e)) => {
             let n = compiler
-                .eval_cxx_constexpr(len_e, &cvar.ns_path, None, env, &HashMap::new())?
+                .eval_cxx_constexpr(len_e, &cvar.ns_path, None, env, &StdHashMap::new())?
                 .as_i64()?;
             if n <= 0 {
                 return Err(format!("invalid `__constant__` array size {n} on `{}`", cvar.name));
@@ -628,6 +652,7 @@ fn register_cxx_constant_var<B: ComputeBackend + Clone>(
 
     if let Some(&existing_idx) = compiler.constant_var_by_fq.get(&fq) {
         let entry = &mut compiler.constant_vars[existing_idx as usize];
+        entry.align = entry.align.max(align);
         if entry.is_extern && !cvar.is_extern {
             entry.is_extern = false;
             entry.var_ty = var_ty;
@@ -714,7 +739,11 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
     anon_str_counter: &mut u32,
     pending_dyn_init_stmts: &mut Vec<(Vec<String>, CxxStmt)>,
 ) -> Result<(), String> {
-    let mut cxx_ty = compiler.resolve_type_expr(&gvar.ty, &gvar.ns_path, None, env)?;
+    let (mut cxx_ty, type_eff_align) =
+        compiler.resolve_type_with_effective_align(&gvar.ty, &gvar.ns_path, None, env)?;
+    let explicit_align = compiler
+        .eval_align_specs(&gvar.align_specs, &gvar.ns_path, None, env)?
+        .unwrap_or(1);
     let is_top_const = cxx_ty.is_const_qualified();
 
     // Deduce unsized outer array bound `T arr[] = ...` (preserving `Const` on element/array).
@@ -773,7 +802,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             other => other,
         };
         if let Ok(mut cv) =
-            compiler.eval_cxx_constexpr(scalar_e, &gvar.ns_path, None, env, &HashMap::new())
+            compiler.eval_cxx_constexpr(scalar_e, &gvar.ns_path, None, env, &StdHashMap::new())
             && let Ok(casted) = cv.cast_to_int(ik)
         {
             cv = casted;
@@ -783,7 +812,12 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
 
     let hir_ty = cxx_ty.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
     let size = compiler.types.size_of(hir_ty).max(1);
-    let align = compiler.types.align_of(hir_ty).max(1);
+    let align = compiler
+        .types
+        .align_of(hir_ty)
+        .max(type_eff_align)
+        .max(explicit_align)
+        .max(1);
 
     if let Some(&existing_idx) = compiler.cxx_global_var_by_fq.get(&fq) {
         if gvar.is_extern && gvar.init.is_none() {
@@ -846,7 +880,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             linkage,
             section: crate::hir::GlobalSectionKind::Data,
             size: 8,
-            align: 8,
+            align: align.max(8),
             init_bytes: vec![0u8; 8],
             relocs: vec![crate::hir::DataReloc {
                 offset: 0,
@@ -948,12 +982,89 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         }
     }
 
-    // Case 4: Scalar constant expression (`int g = 42;`, `const char* p = nullptr;`, `int g{};`)
+    // Case 3b: Trivially-initializable aggregate struct (`struct S { long a; long b; } g = { 20, 22 };`)
+    // with all-constant field initializers — emit directly into `.data`/`.rodata`/`.bss` like `g++`!
+    if let (CxxType::Class(cid), CxxExpr::InitList(items)) = (cxx_ty.unqualified(), init_e) {
+        let cls = &compiler.classes[cid.0 as usize];
+        let can_static_agg = !cls.is_union
+            && !cls.is_polymorphic
+            && cls.base_class.is_none()
+            && !cls.has_bitfields
+            && !cls.has_nontrivial_dtor()
+            && !compiler.class_has_user_ctors(*cid);
+        if can_static_agg && items.len() <= cls.fields.len() {
+            let fields_snapshot: Vec<(u16, TypeId, Option<CxxExpr>)> = cls
+                .fields
+                .iter()
+                .zip(cls.field_hir_indices.iter())
+                .map(|((_, fty, def_e), &fidx)| {
+                    let fh = fty.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
+                    (fidx, fh, def_e.clone())
+                })
+                .collect();
+            let sid = compiler.classes[cid.0 as usize].struct_id;
+            let field_offsets = compiler.types.structs[sid.0 as usize]
+                .layout
+                .field_offsets
+                .clone();
+            let mut bytes = vec![0u8; size as usize];
+            let mut ok_const = true;
+            for (i, (fidx, fh, def_e)) in fields_snapshot.iter().enumerate() {
+                let Some(val_e) = items.get(i).or(def_e.as_ref()) else {
+                    continue;
+                };
+                let off = field_offsets[*fidx as usize] as usize;
+                let fsz = compiler.types.size_of(*fh).max(1) as usize;
+                if off + fsz > bytes.len()
+                    || write_const_elem_bytes(
+                        compiler,
+                        val_e,
+                        &gvar.ns_path,
+                        env,
+                        *fh,
+                        &mut bytes[off..off + fsz],
+                    )
+                    .is_err()
+                {
+                    ok_const = false;
+                    break;
+                }
+            }
+            if ok_const {
+                let all_zero = bytes.iter().all(|&b| b == 0);
+                let section = if all_zero && !is_top_const {
+                    crate::hir::GlobalSectionKind::Bss
+                } else if is_top_const {
+                    crate::hir::GlobalSectionKind::Rodata
+                } else {
+                    crate::hir::GlobalSectionKind::Data
+                };
+                compiler.globals.push(crate::hir::HirGlobalVar {
+                    name: sym_name,
+                    ty: hir_ty,
+                    linkage,
+                    section,
+                    size,
+                    align,
+                    init_bytes: if section == crate::hir::GlobalSectionKind::Bss {
+                        Vec::new()
+                    } else {
+                        bytes
+                    },
+                    relocs: Vec::new(),
+                });
+                return Ok(());
+            }
+        }
+    }
+
+    // Case 4: Scalar / SIMD vector constant expression (`int g = 42;`, `const char* p = nullptr;`, `float32x4_t v = {1,2,3,4};`)
     if !matches!(cxx_ty.unqualified(), CxxType::Array(..) | CxxType::Class(_)) {
         let mut bytes = vec![0u8; size as usize];
+        let is_vec = matches!(compiler.types.get(hir_ty), HirType::Vector { .. });
         let scalar_res = match init_e {
             CxxExpr::InitList(items) if items.is_empty() => Ok(()),
-            CxxExpr::InitList(items) if items.len() == 1 => write_const_elem_bytes(
+            CxxExpr::InitList(items) if items.len() == 1 && !is_vec => write_const_elem_bytes(
                 compiler,
                 &items[0],
                 &gvar.ns_path,
@@ -961,7 +1072,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                 hir_ty,
                 &mut bytes,
             ),
-            other if matches!(other, CxxExpr::Nullptr) => Ok(()),
+            other if matches!(other, CxxExpr::Nullptr) && !is_vec => Ok(()),
             other => write_const_elem_bytes(
                 compiler,
                 other,
@@ -1011,6 +1122,18 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         relocs: Vec::new(),
     });
     let rhs_expr = match init_e {
+        CxxExpr::InitList(items)
+            if matches!(
+                cxx_ty.unqualified(),
+                CxxType::Class(_) | CxxType::Vector { .. }
+            ) =>
+        {
+            CxxExpr::Construct {
+                ty: gvar.ty.clone(),
+                args: items.iter().cloned().map(ast::CxxCallArg::Single).collect(),
+                is_brace: true,
+            }
+        }
         CxxExpr::InitList(items) if items.len() == 1 => items[0].clone(),
         other => other.clone(),
     };
@@ -1031,6 +1154,22 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
     elem_hir: TypeId,
     dst: &mut [u8],
 ) -> Result<(), String> {
+    if let HirType::Vector { elem, lanes } = *compiler.types.get(elem_hir) {
+        let lane_sz = compiler.types.size_of(elem).max(1) as usize;
+        let items: Vec<CxxExpr> = match expr {
+            CxxExpr::InitList(elems) => elems.clone(),
+            CxxExpr::Construct { args, .. } => compiler.expand_call_args(args, env)?,
+            _ => return Err("non-constant vector global initializer".to_string()),
+        };
+        if items.len() > lanes as usize {
+            return Err("excess elements in constant vector initializer".to_string());
+        }
+        for (i, item) in items.iter().enumerate() {
+            let off = i * lane_sz;
+            write_const_elem_bytes(compiler, item, ns, env, elem, &mut dst[off..off + lane_sz])?;
+        }
+        return Ok(());
+    }
     if elem_hir == HirTypeTable::F64 {
         let d = match expr {
             CxxExpr::Float64Lit(v) => *v,
@@ -1044,7 +1183,7 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
                 -*v
             }
             other => {
-                let cv = compiler.eval_cxx_constexpr(other, ns, None, env, &HashMap::new())?;
+                let cv = compiler.eval_cxx_constexpr(other, ns, None, env, &StdHashMap::new())?;
                 match cv {
                     crate::constexpr_eval::ConstVal::Float(f) => f64::from(f),
                     other_cv => other_cv.as_i64()? as f64,
@@ -1054,7 +1193,7 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
         dst[..8].copy_from_slice(&d.to_le_bytes());
         return Ok(());
     }
-    let cv = compiler.eval_cxx_constexpr(expr, ns, None, env, &HashMap::new())?;
+    let cv = compiler.eval_cxx_constexpr(expr, ns, None, env, &StdHashMap::new())?;
     if elem_hir == HirTypeTable::F32 {
         let f = match cv {
             crate::constexpr_eval::ConstVal::Float(v) => v,
@@ -1096,7 +1235,7 @@ fn propagate_device_exec_space(funcs: &mut [HirFunc]) {
         }
     }
 
-    let name_to_idx: HashMap<String, usize> = funcs
+    let name_to_idx: FxHashMap<String, usize> = funcs
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name.clone(), i))
@@ -1152,7 +1291,7 @@ fn propagate_device_exec_space(funcs: &mut [HirFunc]) {
 
 fn topo_sort_hir_funcs(funcs: Vec<HirFunc>) -> Vec<HirFunc> {
     let n = funcs.len();
-    let name_to_idx: HashMap<String, usize> = funcs
+    let name_to_idx: FxHashMap<String, usize> = funcs
         .iter()
         .enumerate()
         .map(|(i, f)| (f.name.clone(), i))
@@ -1164,7 +1303,7 @@ fn topo_sort_hir_funcs(funcs: Vec<HirFunc>) -> Vec<HirFunc> {
     fn dfs(
         u: usize,
         funcs: &[HirFunc],
-        name_to_idx: &HashMap<String, usize>,
+        name_to_idx: &FxHashMap<String, usize>,
         state: &mut [u8],
         post_order: &mut Vec<usize>,
     ) {

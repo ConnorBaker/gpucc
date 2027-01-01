@@ -3,7 +3,7 @@
 //!
 //! Every `MirInst` is a fixed-width **16-byte `#[repr(C)]`** columnar record.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::{bitfield_mask_u64, BitIntrinsicKind};
@@ -861,36 +861,75 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
     let externs: Vec<MirExtern> = hir
         .extern_funcs
         .iter()
-        .map(|ef| MirExtern {
-            name: ef.name.clone(),
-            exec_space: ef.exec_space,
-            ret_ty: MirType::from_hir(ef.ret_ty, &hir.types),
-            param_tys: ef
-                .param_tys
-                .iter()
-                .map(|&t| match *hir.types.get(t) {
-                    HirType::Struct(sid) => {
-                        MirType::encode_struct_param_abi(hir.types.classify_small_struct_ret(sid))
+        .map(|ef| {
+            let ef_is_device = matches!(ef.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+            let ret_v128_wrap = !ef_is_device
+                && matches!(*hir.types.get(ef.ret_ty), HirType::Struct(sid) if hir.types.struct_is_v128_abi_wrapper(sid));
+            MirExtern {
+                name: ef.name.clone(),
+                exec_space: ef.exec_space,
+                ret_ty: if ret_v128_wrap {
+                    MirType::V128
+                } else {
+                    MirType::from_hir(ef.ret_ty, &hir.types)
+                },
+                param_tys: ef
+                    .param_tys
+                    .iter()
+                    .map(|&t| match *hir.types.get(t) {
+                        HirType::Struct(sid) => {
+                            if !ef_is_device && hir.types.struct_is_v128_abi_wrapper(sid) {
+                                MirType::V128
+                            } else {
+                                MirType::encode_struct_param_abi(
+                                    hir.types.classify_small_struct_ret(sid),
+                                )
+                            }
+                        }
+                        _ => MirType::from_hir(t, &hir.types),
+                    })
+                    .collect(),
+                variadic: ef.variadic,
+                param_struct_layouts: ef
+                    .param_tys
+                    .iter()
+                    .map(|&t| match *hir.types.get(t) {
+                        HirType::Struct(sid) => {
+                            if !ef_is_device && hir.types.struct_is_v128_abi_wrapper(sid) {
+                                return None;
+                            }
+                            let layout = &hir.types.structs[sid.0 as usize].layout;
+                            let sz = if ef_is_device {
+                                layout.total_size
+                            } else {
+                                hir.types
+                                    .classify_small_struct_ret(sid)
+                                    .map_or(layout.total_size, |d| u32::from(d.byte_size))
+                            };
+                            Some((sz, layout.align))
+                        }
+                        _ => None,
+                    })
+                    .collect(),
+                ret_struct_desc: if ret_v128_wrap {
+                    None
+                } else {
+                    match *hir.types.get(ef.ret_ty) {
+                        HirType::Struct(sid) => {
+                            hir.types.classify_small_struct_ret(sid).map(|mut d| {
+                                if ef_is_device
+                                    && u32::from(d.byte_size) < d.align()
+                                    && d.align() <= 16
+                                {
+                                    d.byte_size = align_up(u32::from(d.byte_size), d.align()) as u8;
+                                }
+                                d
+                            })
+                        }
+                        _ => None,
                     }
-                    _ => MirType::from_hir(t, &hir.types),
-                })
-                .collect(),
-            variadic: ef.variadic,
-            param_struct_layouts: ef
-                .param_tys
-                .iter()
-                .map(|&t| match *hir.types.get(t) {
-                    HirType::Struct(sid) => {
-                        let layout = &hir.types.structs[sid.0 as usize].layout;
-                        Some((layout.total_size, layout.align))
-                    }
-                    _ => None,
-                })
-                .collect(),
-            ret_struct_desc: match *hir.types.get(ef.ret_ty) {
-                HirType::Struct(sid) => hir.types.classify_small_struct_ret(sid),
-                _ => None,
-            },
+                },
+            }
         })
         .collect();
 
@@ -950,7 +989,7 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
         }
     }
 
-    let device_funcs: Vec<MirFunc> = module
+    let mut device_funcs: Vec<MirFunc> = module
         .funcs
         .iter()
         .filter(|f| {
@@ -961,6 +1000,47 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
         })
         .cloned()
         .collect();
+    for df in &mut device_funcs {
+        for slot in &mut df.param_struct_layouts {
+            if let Some((sz, al)) = slot
+                && *sz > 0
+                && *sz < *al
+                && *al <= 16
+            {
+                *sz = align_up(*sz, *al);
+            }
+        }
+        if let Some(d) = &mut df.ret_struct_desc
+            && u32::from(d.byte_size) < d.align()
+            && d.align() <= 16
+        {
+            d.byte_size = align_up(u32::from(d.byte_size), d.align()) as u8;
+        }
+        for inst in &mut df.insts {
+            match inst.op {
+                MirOp::ParamStructCopy => {
+                    if let Some(Some((sz, _))) = df.param_struct_layouts.get(inst.aux as usize) {
+                        inst.src1 = *sz;
+                    }
+                }
+                MirOp::CallArgStruct => {
+                    let (sz, al) = inst.call_arg_struct_layout();
+                    if sz > 0 && sz < al && al <= 16 {
+                        let new_sz = align_up(sz, al);
+                        inst.src1 = (inst.src1 & !MirInst::MAX_CALL_ARG_STRUCT_BYTES) | new_sz;
+                    }
+                }
+                MirOp::Call | MirOp::CallIndirect | MirOp::Ret if inst.src1 != 0 => {
+                    let mut d = SmallStructRetDesc::decode_u16(inst.src1 as u16);
+                    if u32::from(d.byte_size) < d.align() && d.align() <= 16 {
+                        d.byte_size = align_up(u32::from(d.byte_size), d.align()) as u8;
+                        inst.src1 = (inst.src1 & 0xFFFF_0000) | u32::from(d.encode_u16());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
 
     let host_externs: Vec<MirExtern> = module
         .externs
@@ -974,12 +1054,29 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
         .cloned()
         .collect();
 
-    let device_externs: Vec<MirExtern> = module
+    let mut device_externs: Vec<MirExtern> = module
         .externs
         .iter()
         .filter(|e| matches!(e.exec_space, ExecSpace::Device | ExecSpace::HostDevice))
         .cloned()
         .collect();
+    for de in &mut device_externs {
+        for slot in &mut de.param_struct_layouts {
+            if let Some((sz, al)) = slot
+                && *sz > 0
+                && *sz < *al
+                && *al <= 16
+            {
+                *sz = align_up(*sz, *al);
+            }
+        }
+        if let Some(d) = &mut de.ret_struct_desc
+            && u32::from(d.byte_size) < d.align()
+            && d.align() <= 16
+        {
+            d.byte_size = align_up(u32::from(d.byte_size), d.align()) as u8;
+        }
+    }
 
     SplitMirModules {
         host: MirModule {
@@ -1022,8 +1119,12 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
 enum MirSymLoc {
     /// Register-allocated scalar.
     Vreg(u32),
-    /// Stack slot (aggregates and address-taken scalars).
+    /// Stack slot (aggregates and address-taken scalars with alignment `<= 16` on host, or any `.local` on pure GPU).
     StackSlot(u32),
+    /// Over-aligned (`align > 16`) host stack slot padded by `align - 1` bytes whose runtime
+    /// `align`-byte-aligned base address `(raw_stack_addr + (align - 1)) & !(align - 1)` is
+    /// precomputed in entry block `bb0` into `ptr_vreg`.
+    OverAlignedStack { ptr_vreg: u32 },
     /// CUDA `__shared__` block `shared_vars[idx]`. `is_block_addr` marks `extern __shared__ T v[]`,
     /// whose (pointer-typed) value IS the block's address rather than a value loaded from it.
     SharedSlot { idx: u32, is_block_addr: bool },
@@ -1041,11 +1142,11 @@ struct MirBuilder<'a> {
     blocks_insts: Vec<Vec<MirInst>>,
     cur_bb: usize,
     call_symbols: Vec<String>,
-    call_sym_map: HashMap<String, u32>,
+    call_sym_map: FxHashMap<String, u32>,
     break_targets: Vec<usize>,
     continue_targets: Vec<usize>,
     /// `goto` label id -> basic block (created on first reference, forward or backward).
-    label_blocks: HashMap<u32, usize>,
+    label_blocks: FxHashMap<u32, usize>,
     /// Every `HirStmt::EhTry` region of the function, in the order they were entered.
     eh_regions: Vec<EhRegion>,
     /// Regions enclosing the code being lowered, outermost first.
@@ -1272,6 +1373,7 @@ impl<'a> MirBuilder<'a> {
                 });
                 ptr
             }
+            MirSymLoc::OverAlignedStack { ptr_vreg } => ptr_vreg,
             MirSymLoc::SharedSlot { idx, .. } => {
                 let ptr = self.new_vreg(MirType::Ptr);
                 self.emit(MirInst {
@@ -1331,9 +1433,9 @@ impl<'a> MirBuilder<'a> {
                 let hty = self.hf.symbols[sym.0 as usize].ty;
                 match self.sym_storage[sym.0 as usize] {
                     MirSymLoc::Vreg(vreg) => Ok((vreg, hty)),
-                    MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. } => {
-                        Err((self.sym_addr(*sym), hty))
-                    }
+                    MirSymLoc::StackSlot(_)
+                    | MirSymLoc::OverAlignedStack { .. }
+                    | MirSymLoc::SharedSlot { .. } => Err((self.sym_addr(*sym), hty)),
                 }
             }
             HirLValue::GlobalVar(gname) => {
@@ -1554,7 +1656,9 @@ impl<'a> MirBuilder<'a> {
                                     src1: 0,
                                 });
                             }
-                            MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. } => {
+                            MirSymLoc::StackSlot(_)
+                            | MirSymLoc::OverAlignedStack { .. }
+                            | MirSymLoc::SharedSlot { .. } => {
                                 let addr = self.sym_addr(*sym);
                                 self.emit(MirInst {
                                     op: MirOp::Store,
@@ -1801,7 +1905,7 @@ impl<'a> MirBuilder<'a> {
 
                 // Map each unique statement offset (or nested `CASE_IS_LABEL_FLAG | lbl_id`) referenced
                 // by `case` / `default` to a basic block.
-                let mut offset_to_bb: HashMap<u32, usize> = HashMap::new();
+                let mut offset_to_bb: FxHashMap<u32, usize> = FxHashMap::default();
                 for &(_, off) in cases {
                     if (off & CASE_IS_LABEL_FLAG) != 0 {
                         let bb = self.label_block(off & !CASE_IS_LABEL_FLAG);
@@ -2044,6 +2148,47 @@ impl<'a> MirBuilder<'a> {
                 }
             }
             HirStmt::Return(val) => {
+                let is_pure_device =
+                    matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+                if !is_pure_device
+                    && !self.hf.has_sret
+                    && let HirType::Struct(sid) = *self.types.get(self.hf.ret_ty)
+                    && self.types.struct_is_v128_abi_wrapper(sid)
+                {
+                    let rv = if let Some(op) = *val {
+                        let src_ptr = self.lower_op(op);
+                        let v = self.new_vreg(MirType::V128);
+                        self.emit(MirInst {
+                            op: MirOp::Load,
+                            ty: MirType::V128,
+                            aux: 0,
+                            dst: v,
+                            src0: src_ptr,
+                            src1: 0,
+                        });
+                        v
+                    } else {
+                        let v = self.new_vreg(MirType::V128);
+                        self.emit(MirInst {
+                            op: MirOp::SimdZero,
+                            ty: MirType::V128,
+                            aux: 0,
+                            dst: v,
+                            src0: 0,
+                            src1: 0,
+                        });
+                        v
+                    };
+                    self.emit(MirInst {
+                        op: MirOp::Ret,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: rv,
+                        src1: 0,
+                    });
+                    return;
+                }
                 if !self.hf.has_sret
                     && let HirType::Struct(sid) = *self.types.get(self.hf.ret_ty)
                     && let Some(desc) = self.types.classify_small_struct_ret(sid)
@@ -2892,26 +3037,57 @@ impl<'a> MirBuilder<'a> {
         }
     }
 
+    /// Allocate a `size`-byte temporary stack slot (rounded up to a multiple of 8 bytes) with
+    /// hardware-true alignment `align`, dynamically masking the base pointer in MIR when
+    /// `align > 16` on host / `__host__ __device__` functions.
+    fn alloc_aligned_stack_addr(&mut self, size: u32, align: u32) -> (u32, u32) {
+        let padded = align_up(size.max(1), 8);
+        let eff_align = align.max(8);
+        if eff_align > 16 && matches!(self.hf.exec_space, ExecSpace::Host | ExecSpace::HostDevice)
+        {
+            let over_padded = padded
+                .checked_add(eff_align - 1)
+                .expect("over-aligned temporary stack slot size overflow");
+            let slot = self.stack_slots.len() as u32;
+            self.stack_slots.push(MirStackSlot {
+                size: over_padded,
+                align: 16,
+            });
+            let raw = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::StackAddr,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: raw,
+                src0: slot,
+                src1: 0,
+            });
+            (self.emit_align_ptr_up(raw, eff_align), padded)
+        } else {
+            let slot = self.stack_slots.len() as u32;
+            self.stack_slots.push(MirStackSlot {
+                size: padded,
+                align: eff_align,
+            });
+            let ptr = self.new_vreg(MirType::Ptr);
+            self.emit(MirInst {
+                op: MirOp::StackAddr,
+                ty: MirType::Ptr,
+                aux: 0,
+                dst: ptr,
+                src0: slot,
+                src1: 0,
+            });
+            (ptr, padded)
+        }
+    }
+
     /// Copy the `size`-byte struct at `*src_ptr` into a fresh caller-owned stack temporary and
     /// return its address. The temporary's slot is rounded up to a whole number of 8-byte words
     /// with the trailing partial word zeroed, so backends can load full 64-bit chunks from it
     /// (zero-padded tail) and may hand its address to the callee as an indirect by-value copy.
     fn materialize_struct_arg_copy(&mut self, src_ptr: u32, size: u32, align: u32) -> u32 {
-        let padded = align_up(size.max(1), 8);
-        let slot = self.stack_slots.len() as u32;
-        self.stack_slots.push(MirStackSlot {
-            size: padded,
-            align: align.max(8),
-        });
-        let tmp = self.new_vreg(MirType::Ptr);
-        self.emit(MirInst {
-            op: MirOp::StackAddr,
-            ty: MirType::Ptr,
-            aux: 0,
-            dst: tmp,
-            src0: slot,
-            src1: 0,
-        });
+        let (tmp, padded) = self.alloc_aligned_stack_addr(size, align);
         if size % 8 != 0 {
             let zero = self.new_vreg(MirType::I64);
             self.emit(MirInst::const_int(zero, MirType::I64, 0));
@@ -2939,15 +3115,35 @@ impl<'a> MirBuilder<'a> {
         // `CallArg`s and clobbers already-loaded ABI argument registers.
         let mut staged: Vec<(u32, Option<(u32, u32, Option<SmallStructRetDesc>)>)> =
             Vec::with_capacity(end - start);
+        let is_pure_device =
+            matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
         for idx in start..end {
             let arg_op = self.hf.call_args[idx];
             let av = self.lower_op(arg_op);
             if let HirType::Struct(sid) = *self.types.get(self.hf.ops[arg_op.0 as usize].ty) {
+                if !is_pure_device && self.types.struct_is_v128_abi_wrapper(sid) {
+                    let v = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::Load,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst: v,
+                        src0: av,
+                        src1: 0,
+                    });
+                    staged.push((v, None));
+                    continue;
+                }
                 let layout = &self.types.structs[sid.0 as usize].layout;
                 let (size, align) = (layout.total_size, layout.align);
                 let small_desc = self.types.classify_small_struct_ret(sid);
+                let abi_size = if is_pure_device {
+                    size
+                } else {
+                    small_desc.map_or(size, |d| u32::from(d.byte_size))
+                };
                 let copy = self.materialize_struct_arg_copy(av, size, align);
-                staged.push((copy, Some((size, align, small_desc))));
+                staged.push((copy, Some((abi_size, align, small_desc))));
             } else {
                 staged.push((av, None));
             }
@@ -3365,7 +3561,9 @@ impl<'a> MirBuilder<'a> {
             HirOpKind::Var(sym) => match self.sym_storage[sym.0 as usize] {
                 // Return scalar `vreg` directly without redundant temporary `MirOp::Copy` spam!
                 MirSymLoc::Vreg(vreg) => vreg,
-                loc @ (MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. }) => {
+                loc @ (MirSymLoc::StackSlot(_)
+                | MirSymLoc::OverAlignedStack { .. }
+                | MirSymLoc::SharedSlot { .. }) => {
                     let addr = self.sym_addr(*sym);
                     // Aggregates are carried as addresses, and an `extern __shared__ T v[]`
                     // symbol (typed `T*`) denotes the dynamic shared block's address itself.
@@ -4240,6 +4438,46 @@ impl<'a> MirBuilder<'a> {
                 }
                 self.lower_and_stage_call_args(s, e, is_sret_call);
                 let sym_id = self.intern_callee(callee);
+                let is_pure_device =
+                    matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+                if !is_pure_device
+                    && !is_sret_call
+                    && let HirType::Struct(sid) = *self.types.get(hop.ty)
+                    && self.types.struct_is_v128_abi_wrapper(sid)
+                {
+                    let v_dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::Call,
+                        ty: MirType::V128,
+                        aux: *args_len,
+                        dst: v_dst,
+                        src0: sym_id,
+                        src1: 0,
+                    });
+                    let slot = self.stack_slots.len() as u32;
+                    self.stack_slots.push(MirStackSlot {
+                        size: 16,
+                        align: 16,
+                    });
+                    let ptr_dst = self.new_vreg(MirType::Ptr);
+                    self.emit(MirInst {
+                        op: MirOp::StackAddr,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: ptr_dst,
+                        src0: slot,
+                        src1: 0,
+                    });
+                    self.emit(MirInst {
+                        op: MirOp::Store,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: ptr_dst,
+                        src1: v_dst,
+                    });
+                    return ptr_dst;
+                }
                 let mut ret_pack_src1 = 0u32;
                 if !is_sret_call
                     && let HirType::Struct(sid) = *self.types.get(hop.ty)
@@ -4287,6 +4525,46 @@ impl<'a> MirBuilder<'a> {
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
                 self.lower_and_stage_call_args(s, e, is_sret_call);
+                let is_pure_device =
+                    matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+                if !is_pure_device
+                    && !is_sret_call
+                    && let HirType::Struct(sid) = *self.types.get(hop.ty)
+                    && self.types.struct_is_v128_abi_wrapper(sid)
+                {
+                    let v_dst = self.new_vreg(MirType::V128);
+                    self.emit(MirInst {
+                        op: MirOp::CallIndirect,
+                        ty: MirType::V128,
+                        aux: *args_len,
+                        dst: v_dst,
+                        src0: fn_ptr,
+                        src1: 0,
+                    });
+                    let slot = self.stack_slots.len() as u32;
+                    self.stack_slots.push(MirStackSlot {
+                        size: 16,
+                        align: 16,
+                    });
+                    let ptr_dst = self.new_vreg(MirType::Ptr);
+                    self.emit(MirInst {
+                        op: MirOp::StackAddr,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: ptr_dst,
+                        src0: slot,
+                        src1: 0,
+                    });
+                    self.emit(MirInst {
+                        op: MirOp::Store,
+                        ty: MirType::V128,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: ptr_dst,
+                        src1: v_dst,
+                    });
+                    return ptr_dst;
+                }
                 let mut ret_pack_src1 = 0u32;
                 if !is_sret_call
                     && let HirType::Struct(sid) = *self.types.get(hop.ty)
@@ -4605,21 +4883,7 @@ impl<'a> MirBuilder<'a> {
         let layout = &self.types.structs[sid.0 as usize].layout;
         let sz = layout.total_size.max(1);
         let al = layout.align.max(1);
-        let padded = align_up(sz, 8);
-        let slot = self.stack_slots.len() as u32;
-        self.stack_slots.push(MirStackSlot {
-            size: padded,
-            align: al.max(8),
-        });
-        let dst_ptr = self.new_vreg(MirType::Ptr);
-        self.emit(MirInst {
-            op: MirOp::StackAddr,
-            ty: MirType::Ptr,
-            aux: 0,
-            dst: dst_ptr,
-            src0: slot,
-            src1: 0,
-        });
+        let (dst_ptr, _) = self.alloc_aligned_stack_addr(sz, al);
         (dst_ptr, sz, al)
     }
 
@@ -5520,8 +5784,8 @@ fn lower_hir_func(
         blocks_insts: vec![Vec::new()],
         cur_bb: 0,
         call_symbols: Vec::new(),
-        call_sym_map: HashMap::new(),
-        label_blocks: HashMap::new(),
+        call_sym_map: FxHashMap::default(),
+        label_blocks: FxHashMap::default(),
         break_targets: Vec::new(),
         continue_targets: Vec::new(),
         eh_regions: Vec::new(),
@@ -5529,8 +5793,11 @@ fn lower_hir_func(
         eh_edges: Vec::new(),
     };
 
+    let is_pure_device = matches!(hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+    let mut deferred_overaligned_locals: Vec<(usize, u32, u32)> = Vec::new();
+
     // Allocate virtual registers, local stack slots, or CUDA `.shared` memory blocks for symbols.
-    for sym in &hf.symbols {
+    for (sym_idx, sym) in hf.symbols.iter().enumerate() {
         match sym.storage {
             HirVarStorage::SharedStatic { byte_size, align } => {
                 let idx = builder.shared_vars.len() as u32;
@@ -5565,6 +5832,7 @@ fn lower_hir_func(
                 };
                 let is_struct = matches!(types.get(sym.ty), HirType::Struct(_));
                 let is_aggregate = is_struct || matches!(types.get(sym.ty), HirType::Array { .. });
+                let eff_align = types.align_of(sym.ty).max(1).max(extra_align);
                 if is_aggregate || sym.address_taken || extra_align > 1 {
                     let slot = builder.stack_slots.len() as u32;
                     let mut size = types.size_of(sym.ty).max(1);
@@ -5574,11 +5842,42 @@ fn lower_hir_func(
                         // overwrite the neighbouring slot or the saved frame record.
                         size = align_up(size, 8);
                     }
-                    builder.stack_slots.push(MirStackSlot {
-                        size,
-                        align: types.align_of(sym.ty).max(1).max(extra_align),
-                    });
-                    builder.sym_storage.push(MirSymLoc::StackSlot(slot));
+                    if eff_align > 16 && !is_pure_device {
+                        let padded_size = size
+                            .checked_add(eff_align - 1)
+                            .expect("over-aligned local stack slot size overflow");
+                        builder.stack_slots.push(MirStackSlot {
+                            size: padded_size,
+                            align: 16,
+                        });
+                        if sym.is_param {
+                            let raw = builder.new_vreg(MirType::Ptr);
+                            builder.emit(MirInst {
+                                op: MirOp::StackAddr,
+                                ty: MirType::Ptr,
+                                aux: 0,
+                                dst: raw,
+                                src0: slot,
+                                src1: 0,
+                            });
+                            let aligned_ptr = builder.emit_align_ptr_up(raw, eff_align);
+                            builder.sym_storage.push(MirSymLoc::OverAlignedStack {
+                                ptr_vreg: aligned_ptr,
+                            });
+                        } else {
+                            let placeholder = builder.new_vreg(MirType::Ptr);
+                            builder.sym_storage.push(MirSymLoc::OverAlignedStack {
+                                ptr_vreg: placeholder,
+                            });
+                            deferred_overaligned_locals.push((sym_idx, slot, eff_align));
+                        }
+                    } else {
+                        builder.stack_slots.push(MirStackSlot {
+                            size,
+                            align: eff_align,
+                        });
+                        builder.sym_storage.push(MirSymLoc::StackSlot(slot));
+                    }
                 } else {
                     let v = builder.new_vreg(MirType::from_hir(sym.ty, types));
                     builder.sym_storage.push(MirSymLoc::Vreg(v));
@@ -5592,10 +5891,39 @@ fn lower_hir_func(
     for (p_idx, &psym) in hf.params.iter().enumerate() {
         let hir_pty = hf.symbols[psym.0 as usize].ty;
         if let HirType::Struct(sid) = *types.get(hir_pty) {
+            if !is_pure_device && types.struct_is_v128_abi_wrapper(sid) {
+                param_tys.push(MirType::V128);
+                param_struct_layouts.push(None);
+                let incoming = builder.new_vreg(MirType::V128);
+                builder.emit(MirInst {
+                    op: MirOp::Param,
+                    ty: MirType::V128,
+                    aux: 0,
+                    dst: incoming,
+                    src0: p_idx as u32,
+                    src1: 0,
+                });
+                let addr = builder.sym_addr(psym);
+                builder.emit(MirInst {
+                    op: MirOp::Store,
+                    ty: MirType::V128,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: addr,
+                    src1: incoming,
+                });
+                continue;
+            }
             let layout = &types.structs[sid.0 as usize].layout;
-            let pty = MirType::encode_struct_param_abi(types.classify_small_struct_ret(sid));
+            let small_desc = types.classify_small_struct_ret(sid);
+            let pty = MirType::encode_struct_param_abi(small_desc);
+            let abi_size = if is_pure_device {
+                layout.total_size
+            } else {
+                small_desc.map_or(layout.total_size, |d| u32::from(d.byte_size))
+            };
             param_tys.push(pty);
-            param_struct_layouts.push(Some((layout.total_size, layout.align)));
+            param_struct_layouts.push(Some((abi_size, layout.align)));
             let addr = builder.sym_addr(psym);
             builder.emit(MirInst {
                 op: MirOp::ParamStructCopy,
@@ -5603,7 +5931,7 @@ fn lower_hir_func(
                 aux: p_idx as u16,
                 dst: NO_VREG,
                 src0: addr,
-                src1: layout.total_size,
+                src1: abi_size,
             });
         } else {
             let pty = MirType::from_hir(hir_pty, types);
@@ -5620,7 +5948,9 @@ fn lower_hir_func(
                         src1: 0,
                     });
                 }
-                MirSymLoc::StackSlot(_) | MirSymLoc::SharedSlot { .. } => {
+                MirSymLoc::StackSlot(_)
+                | MirSymLoc::OverAlignedStack { .. }
+                | MirSymLoc::SharedSlot { .. } => {
                     let incoming = builder.new_vreg(pty);
                     builder.emit(MirInst {
                         op: MirOp::Param,
@@ -5644,13 +5974,54 @@ fn lower_hir_func(
         }
     }
 
+    // Materialize runtime-aligned base pointers `(raw_stack_addr + (A - 1)) & !(A - 1)` in entry
+    // block `bb0` immediately after parameter capture so they dominate every block & landing pad!
+    for (_sym_idx, slot, eff_align) in deferred_overaligned_locals {
+        let dst_ptr = match builder.sym_storage[_sym_idx] {
+            MirSymLoc::OverAlignedStack { ptr_vreg } => ptr_vreg,
+            _ => unreachable!(),
+        };
+        let raw = builder.new_vreg(MirType::Ptr);
+        builder.emit(MirInst {
+            op: MirOp::StackAddr,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: raw,
+            src0: slot,
+            src1: 0,
+        });
+        let aligned = builder.emit_align_ptr_up(raw, eff_align);
+        builder.emit(MirInst {
+            op: MirOp::Copy,
+            ty: MirType::Ptr,
+            aux: 0,
+            dst: dst_ptr,
+            src0: aligned,
+            src1: 0,
+        });
+    }
+
     builder.lower_stmt_slice(hf.body_slice);
 
-    let ret_ty = MirType::from_hir(hf.ret_ty, types);
-    let ret_struct_desc = if !hf.has_sret
+    let returns_v128_struct = !is_pure_device
+        && !hf.has_sret
+        && matches!(*types.get(hf.ret_ty), HirType::Struct(sid) if types.struct_is_v128_abi_wrapper(sid));
+    let ret_ty = if returns_v128_struct {
+        MirType::V128
+    } else {
+        MirType::from_hir(hf.ret_ty, types)
+    };
+    let ret_struct_desc = if returns_v128_struct {
+        None
+    } else if !hf.has_sret
         && let HirType::Struct(sid) = *types.get(hf.ret_ty)
     {
-        types.classify_small_struct_ret(sid)
+        types.classify_small_struct_ret(sid).map(|mut d| {
+            if is_pure_device && u32::from(d.byte_size) < d.align() && d.align() <= 16 {
+                d.byte_size = align_up(u32::from(d.byte_size), d.align()) as u8;
+            }
+            d
+        })
     } else {
         None
     };
@@ -5853,7 +6224,7 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
         let start = bb.start_inst as usize;
         let end = start + bb.inst_len as usize;
         // Track local reaching constants even for multi-def variables inside a basic block!
-        let mut local_consts: HashMap<u32, KnownVal> = HashMap::new();
+        let mut local_consts: FxHashMap<u32, KnownVal> = FxHashMap::default();
 
         for idx in start..end {
             let mut inst = func.insts[idx];
@@ -5885,7 +6256,7 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
             }
 
             let lookup_const =
-                |v: u32, g: &[Option<KnownVal>], l: &HashMap<u32, KnownVal>| -> Option<KnownVal> {
+                |v: u32, g: &[Option<KnownVal>], l: &FxHashMap<u32, KnownVal>| -> Option<KnownVal> {
                     l.get(&v)
                         .copied()
                         .or_else(|| g.get(v as usize).and_then(|x| *x))

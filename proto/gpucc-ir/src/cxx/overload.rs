@@ -1,6 +1,6 @@
 //! Overload Resolution, `libstdc++` Type-Trait Intrinsics & Itanium Mangling Bridge.
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::algebra::ComputeBackend;
 use crate::hir::{ExecSpace, HirExternFunc, HirTypeTable, SymLinkage, TypeId};
@@ -190,7 +190,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ))),
             CxxTypeExpr::UnderlyingType(_)
             | CxxTypeExpr::TypeTransform { .. }
-            | CxxTypeExpr::Decltype { .. } => {
+            | CxxTypeExpr::Decltype { .. }
+            | CxxTypeExpr::VectorBytes { .. }
+            | CxxTypeExpr::Attributed { .. } => {
                 let concrete = self.resolve_type_expr(texpr, ns, cur_class, full_env)?;
                 Ok(concrete.to_mangle_type(&self.classes, &self.enums))
             }
@@ -243,7 +245,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
             | CxxTypeExpr::UnderlyingType(i)
-            | CxxTypeExpr::TypeTransform { arg: i, .. } => {
+            | CxxTypeExpr::TypeTransform { arg: i, .. }
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => {
                 Self::type_expr_mentions_fn_tparam(i, fn_tparams)
             }
             CxxTypeExpr::MemberPtr {
@@ -546,7 +550,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 )?
             }
             other_ret => {
-                let params: HashMap<String, CxxType> = expanded_param_names
+                let params: FxHashMap<String, CxxType> = expanded_param_names
                     .iter()
                     .cloned()
                     .zip(param_cxx_tys.iter().cloned())
@@ -579,7 +583,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         // A dependent `decltype(param-expression)` return type is mangled through its
         // substituted type, so the parameters must be visible here too.
-        let mangle_scope: HashMap<String, CxxType> = expanded_param_names
+        let mangle_scope: FxHashMap<String, CxxType> = expanded_param_names
             .iter()
             .cloned()
             .zip(param_cxx_tys.iter().cloned())
@@ -771,7 +775,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
             | CxxTypeExpr::UnderlyingType(i)
-            | CxxTypeExpr::TypeTransform { arg: i, .. } => self.determine_param_pack_arity(i, env),
+            | CxxTypeExpr::TypeTransform { arg: i, .. }
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => self.determine_param_pack_arity(i, env),
             CxxTypeExpr::MemberPtr {
                 class_ty,
                 member_ty,
@@ -867,7 +873,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         };
 
         let (rq, cvar) = (ast.ref_qual, ast.is_c_variadic);
-        let mangle_fn = |d: &MangleFuncDecl| mangle_function_ext(d, rq, cvar);
+        let mangle_fn =
+            |d: &MangleFuncDecl| postprocess_vector_mangling(mangle_function_ext(d, rq, cvar));
         let make_decl = |last_seg: NameSegment, ret_override: Option<MangleType>| MangleFuncDecl {
             linkage: ast.linkage,
             path: {
@@ -942,7 +949,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         env: &TemplateSubstEnv,
         preserve_decltype: bool,
     ) -> Result<CxxType, String> {
-        let mut local_tys: HashMap<String, CxxType> = HashMap::new();
+        let mut local_tys: FxHashMap<String, CxxType> = FxHashMap::default();
         let mut walk_cls = cur_class;
         while let Some(cid) = walk_cls {
             let fields = self.classes[cid.0 as usize].fields.clone();
@@ -978,7 +985,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn deduce_return_in_stmts(
         &mut self,
         stmts: &[CxxStmt],
-        local_tys: &mut HashMap<String, CxxType>,
+        local_tys: &mut FxHashMap<String, CxxType>,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
@@ -1134,7 +1141,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn infer_expr_type_light(
         &mut self,
         expr: &CxxExpr,
-        local_tys: &HashMap<String, CxxType>,
+        local_tys: &FxHashMap<String, CxxType>,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
@@ -1147,7 +1154,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         &mut self,
         expr: &CxxExpr,
         is_parenthesized_id: bool,
-        local_tys: &HashMap<String, CxxType>,
+        local_tys: &FxHashMap<String, CxxType>,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
@@ -1221,7 +1228,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     fn lookup_entity_declared_type(
         &mut self,
         qn: &CxxQualName,
-        local_tys: &HashMap<String, CxxType>,
+        local_tys: &FxHashMap<String, CxxType>,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
@@ -1301,7 +1308,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn infer_expr_unevaluated_ext(
         &mut self,
         expr: &CxxExpr,
-        local_tys: &HashMap<String, CxxType>,
+        local_tys: &FxHashMap<String, CxxType>,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
@@ -1632,6 +1639,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         if icat != ValueCat::LValue {
                             return Err("cannot take address `&` of rvalue".to_string());
                         }
+                        if self.expr_names_bitfield_unevaluated(e, local_tys, ns, cur_class, env) {
+                            return Err("cannot take address `&` of bit-field".to_string());
+                        }
                         Ok((
                             CxxType::Ptr(Box::new(inner.non_ref().clone())),
                             ValueCat::PrValue,
@@ -1724,6 +1734,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         {
                             return Err("operand of `!` is not contextually convertible to `bool`".to_string());
                         }
+                        if inner.vector_info().is_some() {
+                            let mty = self.infer_vector_binary_type(
+                                BinOp::Eq,
+                                &inner.decay(),
+                                &CxxType::i32_ty(),
+                            )?;
+                            return Ok((mty, ValueCat::PrValue, ith));
+                        }
                         Ok((CxxType::bool_ty(), ValueCat::PrValue, ith))
                     }
                     UnaryOp::Plus | UnaryOp::Neg | UnaryOp::BitNot => {
@@ -1738,6 +1756,22 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 cid, op_nm, None, &[], &[], allows_nc, ns, cur_class, env,
                             )?;
                             return Ok(Self::ret_type_to_uneval_tuple(rty, ith || !nt));
+                        }
+                        if let Some((elem_b, _)) = inner.vector_info() {
+                            if *op == UnaryOp::BitNot
+                                && matches!(
+                                    elem_b,
+                                    BuiltinType::Float
+                                        | BuiltinType::Double
+                                        | BuiltinType::LongDouble
+                                )
+                            {
+                                return Err(
+                                    "`~` cannot be applied to floating-point SIMD vector"
+                                        .to_string(),
+                                );
+                            }
+                            return Ok((inner.decay(), ValueCat::PrValue, ith));
                         }
                         if !is_numeric_or_unscoped_enum(&inner, &self.enums)
                             && !(*op == UnaryOp::Plus && matches!(inner.decay(), CxxType::Ptr(_)))
@@ -1778,6 +1812,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return Ok(Self::ret_type_to_uneval_tuple(rty, bth || ith || !nt));
                 }
                 let _ = bcat;
+                if let Some((elem_b, _)) = bty.vector_info()
+                    && is_numeric_or_unscoped_enum(&ity, &self.enums)
+                {
+                    let mut elem_ty = CxxType::Builtin(elem_b);
+                    if bty.non_ref().is_const_qualified() {
+                        elem_ty = elem_ty.with_const();
+                    }
+                    let cat = if bcat == ValueCat::LValue {
+                        ValueCat::LValue
+                    } else {
+                        ValueCat::PrValue
+                    };
+                    return Ok((elem_ty, cat, bth || ith));
+                }
                 match bty.non_ref().unqualified() {
                     CxxType::Ptr(elem) | CxxType::Array(elem, _)
                         if !elem.is_void() && is_numeric_or_unscoped_enum(&ity, &self.enums) =>
@@ -1836,6 +1884,21 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if lcat != ValueCat::LValue || lt.non_ref().is_const_qualified() {
                         return Err("assignment requires modifiable lvalue".to_string());
                     }
+                    if lt.vector_info().is_some() {
+                        if let Some(base_op) = op.compound_base() {
+                            let _ = self.infer_vector_binary_type(base_op, &lt.decay(), &rt.decay())?;
+                        } else if self
+                            .conversion_cost(
+                                rt.non_ref(),
+                                rcat == ValueCat::LValue,
+                                &lt.decay(),
+                            )
+                            .is_none()
+                        {
+                            return Err("incompatible vector rhs in assignment".to_string());
+                        }
+                        return Ok((lt, ValueCat::LValue, lth || rth));
+                    }
                     if let CxxType::Class(lcid) = *lt.non_ref().unqualified() {
                         if *op == BinOp::Assign {
                             let lhs_ref = CxxType::LValueRef(Box::new(CxxType::Class(lcid)));
@@ -1867,6 +1930,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
                 let ld = lt.decay();
                 let rd = rt.decay();
+                if ld.vector_info().is_some() || rd.vector_info().is_some() {
+                    let vres = self.infer_vector_binary_type(*op, &ld, &rd)?;
+                    return Ok((vres, ValueCat::PrValue, lth || rth));
+                }
                 if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
                     if self
                         .conversion_cost(lt.non_ref(), lcat == ValueCat::LValue, &CxxType::bool_ty())
@@ -2161,7 +2228,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         &mut self,
         callee_e: &CxxExpr,
         raw_args: &[CxxCallArg],
-        local_tys: &HashMap<String, CxxType>,
+        local_tys: &FxHashMap<String, CxxType>,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
@@ -2285,6 +2352,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if let Some(single) = qn.as_single_ident()
                 && !local_tys.contains_key(single)
             {
+                let allow_simd_builtin = single.starts_with("__builtin_")
+                    || single.starts_with("__gpucc_v128_")
+                    || !self.func_by_short_name.contains_key(single);
+                if allow_simd_builtin
+                    && let Some(simd_ret) = self.infer_simd_builtin_return_type(single, &arg_tys)?
+                {
+                    return Ok((simd_ret, ValueCat::PrValue, false));
+                }
                 match single {
                     "__builtin_addressof" => {
                         if arg_tys.len() != 1 || !arg_lvals[0] {
@@ -2498,7 +2573,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(None);
         };
         let member = &qn.segments[prefix_len].0;
-        if let Some((owner_cid, _, fty)) = self.find_field_in_hierarchy(cid, member) {
+        if let Some((owner_cid, hir_fidx, fty)) = self.find_field_in_hierarchy(cid, member) {
+            if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                return Err("cannot form pointer-to-member to bit-field".to_string());
+            }
             return Ok(Some(CxxType::MemberPtr {
                 class_ty: Box::new(CxxType::Class(owner_cid)),
                 member_ty: Box::new(fty.non_ref().clone()),
@@ -2962,6 +3040,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxTypeExpr::RValueRef(i) => Some(CxxType::RValueRef(Box::new(
                 self.peek_resolved_type_immutable(i, cid)?,
             ))),
+            CxxTypeExpr::Attributed { inner, .. } => self.peek_resolved_type_immutable(inner, cid),
             CxxTypeExpr::Named(qn) => {
                 if let Some(s) = qn.as_single_ident() {
                     if let Some(t) = self.classes[cid.0 as usize].subst_env.types.get(s) {
@@ -3276,7 +3355,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         out: &mut Vec<Vec<String>>,
     ) {
         match ty {
-            CxxType::Builtin(_) => {}
+            CxxType::Builtin(_) | CxxType::Vector { .. } => {}
             CxxType::Const(i)
             | CxxType::Volatile(i)
             | CxxType::Ptr(i)
@@ -3871,7 +3950,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     deduced
                 }
                 other_ret => {
-                    let params: HashMap<String, CxxType> = exp_param_names
+                    let params: FxHashMap<String, CxxType> = exp_param_names
                         .iter()
                         .cloned()
                         .zip(exp_param_tys.iter().cloned())
@@ -4360,7 +4439,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
             | CxxTypeExpr::UnderlyingType(i)
-            | CxxTypeExpr::TypeTransform { arg: i, .. } => {
+            | CxxTypeExpr::TypeTransform { arg: i, .. }
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => {
                 Self::find_type_pack_name_in_param(i, tparams)
             }
             CxxTypeExpr::MemberPtr {
@@ -4422,5 +4503,302 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         let (pat, act) = strip_ref_const_for_deduction(param_pat, arg_ty);
         let _ = self.unify_type_pattern(fn_ns, tparams, &pat, &act, env);
+    }
+
+    pub(super) fn expr_names_bitfield_unevaluated(
+        &mut self,
+        expr: &CxxExpr,
+        local_tys: &FxHashMap<String, CxxType>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> bool {
+        match expr {
+            CxxExpr::Name(qn) => {
+                if let Some(s) = qn.as_single_ident()
+                    && !local_tys.contains_key(s)
+                    && let Some(cid) = cur_class
+                    && let Some((_, fidx, _)) = self.find_field_in_hierarchy(cid, s)
+                {
+                    return (fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0;
+                }
+                false
+            }
+            CxxExpr::Member {
+                base,
+                qualifier,
+                field,
+                is_arrow,
+                ..
+            } => {
+                let Ok((bty, _, _)) =
+                    self.infer_expr_unevaluated_ext(base, local_tys, ns, cur_class, env)
+                else {
+                    return false;
+                };
+                let obj_ty = if *is_arrow {
+                    match bty.non_ref().unqualified() {
+                        CxxType::Ptr(inner) => (**inner).clone(),
+                        _ => return false,
+                    }
+                } else {
+                    bty.non_ref().clone()
+                };
+                let CxxType::Class(cid) = *obj_ty.unqualified() else {
+                    return false;
+                };
+                let search_cid = if let Some(q) = qualifier {
+                    match self
+                        .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)
+                        .ok()
+                        .map(|t| t.unqualified().clone())
+                    {
+                        Some(CxxType::Class(qcid)) => qcid,
+                        _ => cid,
+                    }
+                } else {
+                    cid
+                };
+                self.find_field_in_hierarchy(search_cid, field)
+                    .is_some_and(|(_, fidx, _)| (fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0)
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn infer_vector_binary_type(
+        &self,
+        op: BinOp,
+        ld: &CxxType,
+        rd: &CxxType,
+    ) -> Result<CxxType, String> {
+        if matches!(op, BinOp::LogAnd | BinOp::LogOr | BinOp::Spaceship) {
+            return Err(format!("operator `{op:?}` is not supported on SIMD vectors"));
+        }
+        let is_float_b = |b: BuiltinType| {
+            matches!(
+                b,
+                BuiltinType::Float | BuiltinType::Double | BuiltinType::LongDouble
+            )
+        };
+        let is_bitwise_or_rem_or_shift = matches!(
+            op,
+            BinOp::Rem
+                | BinOp::BitAnd
+                | BinOp::BitOr
+                | BinOp::BitXor
+                | BinOp::Shl
+                | BinOp::Shr
+        );
+        let v_ty = match (ld.vector_info(), rd.vector_info()) {
+            (Some((le, ll)), Some((re, rl))) => {
+                if ll != rl {
+                    return Err("SIMD binary operands must have equal lane count".to_string());
+                }
+                if is_bitwise_or_rem_or_shift && (is_float_b(le) || is_float_b(re)) {
+                    return Err(format!(
+                        "operator `{op:?}` is not valid on floating-point SIMD vectors"
+                    ));
+                }
+                if le != re {
+                    let same_64_signed = matches!(
+                        (le, re),
+                        (BuiltinType::Long, BuiltinType::LongLong)
+                            | (BuiltinType::LongLong, BuiltinType::Long)
+                    );
+                    let same_64_unsigned = matches!(
+                        (le, re),
+                        (BuiltinType::ULong, BuiltinType::ULongLong)
+                            | (BuiltinType::ULongLong, BuiltinType::ULong)
+                    );
+                    let allows_sign_mix = matches!(
+                        op,
+                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                    );
+                    if !same_64_signed && !same_64_unsigned && !allows_sign_mix {
+                        return Err(format!(
+                            "incompatible SIMD vector types `{}` and `{}` in `{op:?}`",
+                            ld.display_key(&self.classes, &self.enums),
+                            rd.display_key(&self.classes, &self.enums)
+                        ));
+                    }
+                }
+                ld.clone()
+            }
+            (Some((le, _)), None) => {
+                if !is_numeric_or_unscoped_enum(rd, &self.enums) {
+                    return Err("scalar operand in SIMD binary op must be numeric".to_string());
+                }
+                if is_bitwise_or_rem_or_shift && (is_float_b(le) || rd.is_float()) {
+                    return Err(format!(
+                        "operator `{op:?}` requires integer SIMD vector and integer scalar"
+                    ));
+                }
+                ld.clone()
+            }
+            (None, Some((re, _))) => {
+                if !is_numeric_or_unscoped_enum(ld, &self.enums) {
+                    return Err("scalar operand in SIMD binary op must be numeric".to_string());
+                }
+                if is_bitwise_or_rem_or_shift && (is_float_b(re) || ld.is_float()) {
+                    return Err(format!(
+                        "operator `{op:?}` requires integer scalar and integer SIMD vector"
+                    ));
+                }
+                rd.clone()
+            }
+            (None, None) => return Err("not a SIMD vector operation".to_string()),
+        };
+
+        if matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) {
+            v_ty.vector_cmp_mask_type()
+                .ok_or_else(|| "invalid vector comparison mask type".to_string())
+        } else {
+            Ok(v_ty)
+        }
+    }
+
+    pub(super) fn infer_simd_builtin_return_type(
+        &self,
+        name: &str,
+        arg_tys: &[CxxType],
+    ) -> Result<Option<CxxType>, String> {
+        use crate::simd::SimdLaneKind;
+
+        let parse_suf = |s: &str| -> Option<SimdLaneKind> {
+            match s {
+                "i8" | "s8" => Some(SimdLaneKind::I8x16),
+                "u8" | "p8" => Some(SimdLaneKind::U8x16),
+                "i16" | "s16" => Some(SimdLaneKind::I16x8),
+                "u16" | "p16" => Some(SimdLaneKind::U16x8),
+                "i32" | "s32" => Some(SimdLaneKind::I32x4),
+                "u32" => Some(SimdLaneKind::U32x4),
+                "i64" | "s64" => Some(SimdLaneKind::I64x2),
+                "u64" | "p64" => Some(SimdLaneKind::U64x2),
+                "f32" => Some(SimdLaneKind::F32x4),
+                "f64" => Some(SimdLaneKind::F64x2),
+                _ => None,
+            }
+        };
+
+        if name == "__builtin_shufflevector" {
+            let v0 = arg_tys
+                .first()
+                .ok_or_else(|| "`__builtin_shufflevector` expects vector arguments".to_string())?
+                .decay();
+            if v0.vector_info().is_none() {
+                return Err("`__builtin_shufflevector` first operand must be a vector".to_string());
+            }
+            return Ok(Some(v0));
+        }
+
+        if let Some(rest) = name.strip_prefix("vreinterpretq_")
+            && let Some((dst_s, src_s)) = rest.split_once('_')
+            && let (Some(dst_k), Some(_)) = (parse_suf(dst_s), parse_suf(src_s))
+        {
+            return Ok(Some(CxxType::from_simd_lane_kind(dst_k)));
+        }
+        if let Some(rest) = name.strip_prefix("vreinterpret_")
+            && let Some((dst_s, src_s)) = rest.split_once('_')
+            && parse_suf(dst_s).is_some()
+            && parse_suf(src_s).is_some()
+        {
+            return Ok(Some(CxxType::Builtin(BuiltinType::ULong)));
+        }
+        if let Some(suf) = name.strip_prefix("vget_lane_")
+            && let Some(k) = parse_suf(suf)
+            && !k.is_float()
+        {
+            let CxxType::Vector { elem, .. } = CxxType::from_simd_lane_kind(k) else {
+                unreachable!()
+            };
+            return Ok(Some(CxxType::Builtin(elem)));
+        }
+        if name == "vsli_n_u8" || name == "vsli_n_s8" {
+            return Ok(Some(CxxType::Builtin(BuiltinType::ULong)));
+        }
+        if name == "vsriq_n_u8" || name == "vsriq_n_s8" {
+            return Ok(Some(
+                arg_tys
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| CxxType::from_simd_lane_kind(SimdLaneKind::U8x16))
+                    .decay(),
+            ));
+        }
+        if let Some(suf) = name
+            .strip_prefix("vcgtzq_")
+            .or_else(|| name.strip_prefix("vtstq_"))
+            && let Some(src_k) = parse_suf(suf)
+        {
+            let u_k = match src_k {
+                SimdLaneKind::I8x16 | SimdLaneKind::U8x16 => SimdLaneKind::U8x16,
+                SimdLaneKind::I16x8 | SimdLaneKind::U16x8 => SimdLaneKind::U16x8,
+                SimdLaneKind::I32x4 | SimdLaneKind::U32x4 | SimdLaneKind::F32x4 => {
+                    SimdLaneKind::U32x4
+                }
+                SimdLaneKind::I64x2 | SimdLaneKind::U64x2 | SimdLaneKind::F64x2 => {
+                    SimdLaneKind::U64x2
+                }
+            };
+            return Ok(Some(CxxType::from_simd_lane_kind(u_k)));
+        }
+
+        let Some(suffix) = name.strip_prefix("__gpucc_v128_") else {
+            return Ok(None);
+        };
+
+        if let Some(z_suf) = suffix.strip_prefix("zero_") {
+            if z_suf == "i64" {
+                return Ok(Some(CxxType::Vector {
+                    elem: BuiltinType::LongLong,
+                    lanes: 2,
+                }));
+            }
+            let k = parse_suf(z_suf)
+                .ok_or_else(|| format!("unknown SIMD zero suffix `{z_suf}`"))?;
+            return Ok(Some(CxxType::from_simd_lane_kind(k)));
+        }
+        if let Some(s_suf) = suffix
+            .strip_prefix("splat_")
+            .or_else(|| suffix.strip_prefix("loadu_"))
+        {
+            let k = parse_suf(s_suf)
+                .ok_or_else(|| format!("unknown SIMD lane suffix `{s_suf}`"))?;
+            return Ok(Some(CxxType::from_simd_lane_kind(k)));
+        }
+
+        let first_vec = || -> Result<CxxType, String> {
+            arg_tys
+                .first()
+                .map(CxxType::decay)
+                .ok_or_else(|| format!("`{name}` expects at least 1 argument"))
+        };
+
+        Ok(Some(match suffix {
+            "storeu" => CxxType::void(),
+            "get_lane" | "hadd_all" => {
+                let v = first_vec()?;
+                let (elem_b, _) = v
+                    .vector_info()
+                    .ok_or_else(|| format!("`{name}` requires a 128-bit vector operand"))?;
+                CxxType::Builtin(elem_b)
+            }
+            "movemask_epi8" | "movemask_ps" => CxxType::i32_ty(),
+            "cvt_s32_f32" | "cvt_u32_f32" => CxxType::from_simd_lane_kind(SimdLaneKind::F32x4),
+            "cvt_f32_s32" => CxxType::from_simd_lane_kind(SimdLaneKind::I32x4),
+            "cvt_f32_u32" => CxxType::from_simd_lane_kind(SimdLaneKind::U32x4),
+            "bsl" => arg_tys
+                .get(1)
+                .map(CxxType::decay)
+                .ok_or_else(|| "`__gpucc_v128_bsl` expects 3 arguments".to_string())?,
+            "set_lane" | "shuffle_ps" | "shuffle_epi32" | "ext_bytes" | "fma" | "fms"
+            | "blendv_ps" | "blendv_pd" | "blendv_epi8" | "andnot" | "min" | "max" | "qadd"
+            | "qsub" | "padd" | "shl_scalar" | "shr_scalar" | "abs" | "sqrt" => first_vec()?,
+            _ => return Err(format!("unknown SIMD builtin `{name}`")),
+        }))
     }
 }

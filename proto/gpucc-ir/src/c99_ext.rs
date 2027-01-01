@@ -7,13 +7,13 @@
 //! - Core GCC builtins (`__builtin_expect`, `__builtin_clz*`, `__builtin_ctz*`, `__builtin_popcount*`,
 //!   `__builtin_bswap*`, `__atomic_load_n`, `__atomic_store_n`, `__atomic_fetch_add`, `__sync_synchronize`).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::dyck::DyckTree;
 use crate::expr_ansv::{
     decode_string_literal, parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp, ExprCartesianTree,
-    ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
+    ExprNodeKind, GenericAssoc, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
 };
 use crate::hir::{
     DataReloc, GlobalSectionKind, HirAggLayoutAttr, HirAggMemberRef, HirAggMemberSpec, HirGlobalVar,
@@ -580,7 +580,7 @@ pub fn parse_c99_declarator(
     start: usize,
     end: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
 ) -> Result<Option<ParsedDeclarator>, String> {
     if start < end {
         let base_d = dyck.depth[start];
@@ -648,7 +648,7 @@ fn parse_c99_declarator_core(
     start: usize,
     end: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
 ) -> Result<Option<ParsedDeclarator>, String> {
     if end <= start + 1 {
         return Ok(None);
@@ -867,6 +867,10 @@ fn parse_c99_declarator_core(
     let mut ty = types.resolve_parsed_type(&base_spec, type_subst)?;
     let var_name = tokens.text(src, name_tok).to_string();
     let is_const = object_is_const(start, type_end);
+    let base_td_align = match &base_spec {
+        ParsedTypeSpec::Named(nm) => types.typedef_alignments.get(nm).copied(),
+        _ => None,
+    };
 
     if bracket_spans.is_empty() {
         return Ok(Some(ParsedDeclarator {
@@ -875,6 +879,15 @@ fn parse_c99_declarator_core(
             unsized_array_elem: None,
             is_const,
         }));
+    }
+
+    if let Some(td_al) = base_td_align
+        && td_al > types.size_of(ty).max(1)
+    {
+        return Err(format!(
+            "alignment of array elements ({td_al}) is greater than element size ({})",
+            types.size_of(ty)
+        ));
     }
 
     let mut array_dims: Vec<Option<i64>> = Vec::with_capacity(bracket_spans.len());
@@ -944,7 +957,163 @@ fn checked_c_array_bound(
     if elem_sz.saturating_mul(len_val as u64) > u64::from(i32::MAX as u32) {
         return Err(format!("size of array is too large ({len_val})"));
     }
+    let elem_al = types.align_of(elem_ty).max(1);
+    if len_val > 0 && elem_sz > 0 && elem_al as u64 > elem_sz && (elem_sz % (elem_al as u64)) != 0 {
+        return Err(format!(
+            "alignment of array elements ({elem_al}) is greater than element size ({elem_sz})"
+        ));
+    }
     Ok(len_val as u32)
+}
+
+/// Extract any over-aligned scalar/typedef alignment declared via `typedef T Alias __attribute__((aligned(N)))`
+/// from the leading base type specifier of `tokens[start..end]`.
+pub fn lookup_leading_typedef_alignment(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    types: &HirTypeTable,
+) -> Option<u32> {
+    if types.typedef_alignments.is_empty() {
+        return None;
+    }
+    let mut i = start;
+    while i < end {
+        if let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i)
+            .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, i))
+            .or_else(|| crate::simd::is_c11_alignas_at(src, tokens, dyck, i))
+        {
+            i = after;
+            continue;
+        }
+        if matches!(
+            tokens.kinds[i],
+            TokKind::KwConst | TokKind::KwVolatile | TokKind::KwStatic | TokKind::KwExtern
+        ) || (tokens.kinds[i] == TokKind::Ident
+            && matches!(tokens.text(src, i), "__extension__" | "register" | "auto"))
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i < end && tokens.kinds[i] == TokKind::Ident {
+        let nm = tokens.text(src, i);
+        if let Some(&al) = types.typedef_alignments.get(nm) {
+            // Only applies when the declarator isn't a pointer `Alias *p`!
+            let base_d = dyck.depth[i];
+            let has_ptr = ((i + 1)..end)
+                .any(|k| dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Star);
+            if !has_ptr {
+                return Some(al);
+            }
+        }
+    }
+    None
+}
+
+/// If `tokens[agg_tok]` (`KwStruct` or `KwUnion`) introduces an inline `{ ... }` aggregate definition
+/// (with optional `__attribute__((...))` / `[[...]]` / `_Alignas(...)` before/after the optional tag
+/// and immediately after `}`), return `Some((opt_tag, open_brace, attrs, after_tail_attrs))`.
+/// Rejects `struct __attribute__((packed)) ForwardOnly;` forward declarations with layout attributes.
+pub fn try_match_agg_inline_def(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    agg_tok: usize,
+    limit: usize,
+    types: Option<&HirTypeTable>,
+) -> Result<Option<(Option<String>, usize, crate::simd::ParsedGnuDeclAttrs, usize)>, String> {
+    if agg_tok >= limit || !matches!(tokens.kinds[agg_tok], TokKind::KwStruct | TokKind::KwUnion) {
+        return Ok(None);
+    }
+    let mut cur = agg_tok + 1;
+    let mut attrs = crate::simd::ParsedGnuDeclAttrs::default();
+    while cur < limit {
+        if crate::simd::is_gnu_attribute_at(src, tokens, dyck, cur).is_some() {
+            cur = crate::simd::parse_gnu_decl_attr_at_with_types(
+                src, tokens, dyck, cur, types, &mut attrs,
+            )?;
+        } else if crate::simd::is_bracket_attribute_at(tokens, dyck, cur).is_some() {
+            cur = crate::simd::parse_bracket_decl_attr_at_with_types(
+                src, tokens, dyck, cur, types, &mut attrs,
+            )?;
+        } else if crate::simd::is_c11_alignas_at(src, tokens, dyck, cur).is_some() {
+            cur = crate::simd::parse_c11_alignas_at(src, tokens, dyck, cur, types, &mut attrs)?;
+        } else {
+            break;
+        }
+    }
+    let mut tag_opt = None;
+    if cur < limit && tokens.kinds[cur] == TokKind::Ident {
+        tag_opt = Some(tokens.text(src, cur).to_string());
+        cur += 1;
+        while cur < limit {
+            if crate::simd::is_gnu_attribute_at(src, tokens, dyck, cur).is_some() {
+                cur = crate::simd::parse_gnu_decl_attr_at_with_types(
+                    src, tokens, dyck, cur, types, &mut attrs,
+                )?;
+            } else if crate::simd::is_bracket_attribute_at(tokens, dyck, cur).is_some() {
+                cur = crate::simd::parse_bracket_decl_attr_at_with_types(
+                    src, tokens, dyck, cur, types, &mut attrs,
+                )?;
+            } else if crate::simd::is_c11_alignas_at(src, tokens, dyck, cur).is_some() {
+                cur =
+                    crate::simd::parse_c11_alignas_at(src, tokens, dyck, cur, types, &mut attrs)?;
+            } else {
+                break;
+            }
+        }
+    }
+    if cur < limit && tokens.kinds[cur] == TokKind::Semi && (attrs.is_packed || attrs.aligned.is_some())
+    {
+        return Err(
+            "layout-altering attribute `packed` / `aligned` on forward declaration is not supported"
+                .to_string(),
+        );
+    }
+    if cur >= limit || tokens.kinds[cur] != TokKind::LBrace {
+        return Ok(None);
+    }
+    let open_brace = cur;
+    let close_brace = dyck.match_idx[open_brace] as usize;
+    let mut after = close_brace + 1;
+    while after < limit {
+        if crate::simd::is_gnu_attribute_at(src, tokens, dyck, after).is_some() {
+            after = crate::simd::parse_gnu_decl_attr_at_with_types(
+                src, tokens, dyck, after, types, &mut attrs,
+            )?;
+        } else if crate::simd::is_bracket_attribute_at(tokens, dyck, after).is_some() {
+            after = crate::simd::parse_bracket_decl_attr_at_with_types(
+                src, tokens, dyck, after, types, &mut attrs,
+            )?;
+        } else {
+            break;
+        }
+    }
+    Ok(Some((tag_opt, open_brace, attrs, after)))
+}
+
+/// Prepend aggregate-level `StructPacked` / `StructAlign(N)` layout markers to `members`.
+pub fn prepend_agg_layout_attrs(
+    attrs: &crate::simd::ParsedGnuDeclAttrs,
+    members: &mut Vec<HirAggMemberSpec>,
+) {
+    let mut prefix = Vec::new();
+    if attrs.is_packed {
+        prefix.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked));
+    }
+    if let Some(al) = attrs.aligned {
+        prefix.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructAlign(
+            al,
+        )));
+    }
+    if !prefix.is_empty() {
+        prefix.append(members);
+        *members = prefix;
+    }
 }
 
 /// Parse a C99 §6.7.5.3p7 function parameter declarator (named OR unnamed, supporting outermost
@@ -958,7 +1127,7 @@ pub fn parse_c99_param_declarator(
     end: usize,
     param_ordinal: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
 ) -> Result<Option<(String, TypeId)>, String> {
     if start < end && tokens.kinds[start] == TokKind::Ident && tokens.text(src, start) == "register"
     {
@@ -1130,7 +1299,7 @@ pub fn parse_aggregate_fields(
     dyck: &DyckTree,
     open_brace: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
 ) -> Result<Vec<(String, TypeId)>, String> {
     let mut anon_counter = 0u32;
     let members = parse_aggregate_members(
@@ -1172,7 +1341,7 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
     dyck: &DyckTree,
     open_brace: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
     anon_counter: &mut u32,
     backend: &B,
 ) -> Result<Vec<HirAggMemberSpec>, String> {
@@ -1207,27 +1376,25 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                 continue;
             }
             if matches!(marker, "__gpucc_struct_aligned__" | "__gpucc_field_aligned__") {
-                if f_idx + 4 >= close_brace
-                    || tokens.kinds[f_idx + 1] != TokKind::LParen
-                    || tokens.kinds[f_idx + 2] != TokKind::IntLit
-                    || tokens.kinds[f_idx + 3] != TokKind::RParen
-                    || tokens.kinds[f_idx + 4] != TokKind::Semi
+                if f_idx + 1 >= close_brace || tokens.kinds[f_idx + 1] != TokKind::LParen {
+                    return Err(format!("malformed `{marker}(N)` layout marker"));
+                }
+                let rp = dyck.match_idx[f_idx + 1] as usize;
+                if rp + 1 >= close_brace || tokens.kinds[rp + 1] != TokKind::Semi || f_idx + 2 >= rp
                 {
                     return Err(format!("malformed `{marker}(N)` layout marker"));
                 }
-                let n = crate::expr_ansv::parse_int_literal(tokens.text(src, f_idx + 2))?.bits;
-                if n == 0 || !n.is_power_of_two() || n > 16 {
-                    return Err(format!(
-                        "unsupported layout-altering attribute `aligned({n})`: only power-of-two \
-                         alignments up to 16 are supported by `gpucc-ir`"
+                let raw_n = eval_const_int_tokens(src, tokens, dyck, f_idx + 2, rp, types)?;
+                if let Some(al) = crate::simd::validate_alignment_value(i128::from(raw_n))? {
+                    members.push(HirAggMemberSpec::LayoutAttr(
+                        if marker == "__gpucc_struct_aligned__" {
+                            HirAggLayoutAttr::StructAlign(al)
+                        } else {
+                            HirAggLayoutAttr::FieldAlign(al)
+                        },
                     ));
                 }
-                members.push(HirAggMemberSpec::LayoutAttr(if marker == "__gpucc_struct_aligned__" {
-                    HirAggLayoutAttr::StructAlign(n as u32)
-                } else {
-                    HirAggLayoutAttr::FieldAlign(n as u32)
-                }));
-                f_idx += 5;
+                f_idx = rp + 2;
                 continue;
             }
         }
@@ -1257,33 +1424,22 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
         }
         if agg_kw_i < close_brace
             && matches!(tokens.kinds[agg_kw_i], TokKind::KwStruct | TokKind::KwUnion)
+            && let Some((sub_tag_opt, sub_ob, sub_attrs, after_sub)) =
+                try_match_agg_inline_def(src, tokens, dyck, agg_kw_i, close_brace, Some(types))?
         {
             let sub_is_union = tokens.kinds[agg_kw_i] == TokKind::KwUnion;
-            let inline_open = if agg_kw_i + 1 < close_brace
-                && tokens.kinds[agg_kw_i + 1] == TokKind::LBrace
-            {
+            let sub_tag = sub_tag_opt.unwrap_or_else(|| {
                 let id = *anon_counter;
                 *anon_counter += 1;
-                Some((format!("__anon_nested_{id}"), agg_kw_i + 1))
-            } else if agg_kw_i + 2 < close_brace
-                && tokens.kinds[agg_kw_i + 1] == TokKind::Ident
-                && tokens.kinds[agg_kw_i + 2] == TokKind::LBrace
+                format!("__anon_nested_{id}")
+            });
             {
-                Some((
-                    tokens.text(src, agg_kw_i + 1).to_string(),
-                    agg_kw_i + 2,
-                ))
-            } else {
-                None
-            };
-            if let Some((sub_tag, sub_ob)) = inline_open {
-                let sub_cb = dyck.match_idx[sub_ob] as usize;
                 if sub_is_union {
                     types.ensure_incomplete_union(sub_tag.clone());
                 } else {
                     types.ensure_incomplete_struct(sub_tag.clone());
                 }
-                let sub_members = parse_aggregate_members(
+                let mut sub_members = parse_aggregate_members(
                     src,
                     tokens,
                     dyck,
@@ -1293,18 +1449,28 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     anon_counter,
                     backend,
                 )?;
+                prepend_agg_layout_attrs(&sub_attrs, &mut sub_members);
                 let sub_tid = if sub_is_union {
                     types.register_union_with_members(sub_tag, sub_members)
                 } else {
                     types.register_struct_with_members(sub_tag, sub_members, backend)
                 };
-                let mut semi = sub_cb + 1;
+                let mut semi = after_sub;
                 while semi < close_brace
                     && !(tokens.kinds[semi] == TokKind::Semi && dyck.depth[semi] == inner_d)
                 {
                     semi += 1;
                 }
-                if sub_cb + 1 == semi {
+                let field_decl_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                    src,
+                    tokens,
+                    dyck,
+                    after_sub,
+                    semi,
+                    inner_d,
+                    Some(types),
+                )?;
+                if after_sub == semi {
                     // C11 anonymous nested struct/union `union { int a; float b; };`!
                     let anon_id = *anon_counter;
                     *anon_counter += 1;
@@ -1314,14 +1480,24 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     ));
                 } else {
                     let mut commas = Vec::new();
-                    for k in (sub_cb + 1)..semi {
+                    for k in after_sub..semi {
                         if tokens.kinds[k] == TokKind::Comma && dyck.depth[k] == inner_d {
                             commas.push(k);
                         }
                     }
-                    let mut seg_s = sub_cb + 1;
+                    let mut seg_s = after_sub;
                     for ci in 0..=commas.len() {
                         let seg_e = commas.get(ci).copied().unwrap_or(semi);
+                        if field_decl_attrs.is_packed {
+                            members.push(HirAggMemberSpec::LayoutAttr(
+                                HirAggLayoutAttr::FieldPacked,
+                            ));
+                        }
+                        if let Some(al) = field_decl_attrs.aligned {
+                            members.push(HirAggMemberSpec::LayoutAttr(
+                                HirAggLayoutAttr::FieldAlign(al),
+                            ));
+                        }
                         let (sub_name, sub_ty) = parse_sub_declarator_with_base(
                             src, tokens, dyck, seg_s, seg_e, sub_tid, types,
                         )?;
@@ -1374,6 +1550,22 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
             semi += 1;
         }
         if semi > f_idx {
+            let field_stmt_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                src,
+                tokens,
+                dyck,
+                f_idx,
+                semi,
+                inner_d,
+                Some(types),
+            )?;
+            let td_align = lookup_leading_typedef_alignment(src, tokens, dyck, f_idx, semi, types);
+            let eff_field_align = match (field_stmt_attrs.aligned, td_align) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
             let mut commas = Vec::new();
             let mut has_top_colon = false;
             for k in f_idx..semi {
@@ -1387,19 +1579,79 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
             }
 
             if has_top_colon {
-                let bfs = parse_bitfield_member_stmt(
-                    src,
-                    tokens,
-                    dyck,
-                    f_idx,
-                    semi,
-                    inner_d,
-                    &commas,
-                    types,
-                    type_subst,
-                )?;
-                members.extend(bfs);
+                if field_stmt_attrs.aligned.is_some() {
+                    return Err(
+                        "unsupported `aligned` attribute on a bit-field member".to_string()
+                    );
+                }
+                let mut f_clean_toks = TokTable::default();
+                let mut k = f_idx;
+                let mut stripped_any = false;
+                while k < semi {
+                    if dyck.depth[k] == inner_d
+                        && let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, k)
+                            .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, k))
+                    {
+                        stripped_any = true;
+                        k = after;
+                        continue;
+                    }
+                    f_clean_toks.push(
+                        tokens.kinds[k],
+                        tokens.offsets[k] as usize,
+                        tokens.lengths[k] as usize,
+                        tokens.flags[k],
+                    );
+                    k += 1;
+                }
+                let bfs = if stripped_any {
+                    let seq = SequentialBackend;
+                    let c_dyck = crate::dyck::analyze_delimiters(&f_clean_toks, &seq)
+                        .map_err(|e| format!("bitfield delimiter error: {e:?}"))?;
+                    let c_commas: Vec<usize> = (0..f_clean_toks.len())
+                        .filter(|&i| {
+                            c_dyck.depth[i] == 0 && f_clean_toks.kinds[i] == TokKind::Comma
+                        })
+                        .collect();
+                    parse_bitfield_member_stmt(
+                        src,
+                        &f_clean_toks,
+                        &c_dyck,
+                        0,
+                        f_clean_toks.len(),
+                        0,
+                        &c_commas,
+                        types,
+                        type_subst,
+                    )?
+                } else {
+                    parse_bitfield_member_stmt(
+                        src,
+                        tokens,
+                        dyck,
+                        f_idx,
+                        semi,
+                        inner_d,
+                        &commas,
+                        types,
+                        type_subst,
+                    )?
+                };
+                for bf in bfs {
+                    if field_stmt_attrs.is_packed {
+                        members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
+                    }
+                    members.push(bf);
+                }
             } else if commas.is_empty() {
+                if field_stmt_attrs.is_packed {
+                    members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
+                }
+                if let Some(al) = eff_field_align {
+                    members.push(HirAggMemberSpec::LayoutAttr(
+                        HirAggLayoutAttr::FieldAlign(al),
+                    ));
+                }
                 let decl = parse_c99_declarator(src, tokens, dyck, f_idx, semi, types, type_subst)?
                     .ok_or_else(|| {
                         format!(
@@ -1452,10 +1704,26 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                     Some(elem) => types.intern_array(elem, 0),
                     None => first_decl.ty,
                 };
+                if field_stmt_attrs.is_packed {
+                    members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
+                }
+                if let Some(al) = eff_field_align {
+                    members.push(HirAggMemberSpec::LayoutAttr(
+                        HirAggLayoutAttr::FieldAlign(al),
+                    ));
+                }
                 members.push(HirAggMemberSpec::Regular(first_decl.name, first_ty));
                 for (ci, &cpos) in commas.iter().enumerate() {
                     let seg_s = cpos + 1;
                     let seg_e = commas.get(ci + 1).copied().unwrap_or(semi);
+                    if field_stmt_attrs.is_packed {
+                        members.push(HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::FieldPacked));
+                    }
+                    if let Some(al) = eff_field_align {
+                        members.push(HirAggMemberSpec::LayoutAttr(
+                            HirAggLayoutAttr::FieldAlign(al),
+                        ));
+                    }
                     let (sub_name, sub_ty) =
                         parse_sub_declarator_with_base(src, tokens, dyck, seg_s, seg_e, base_ty, types)?;
                     members.push(HirAggMemberSpec::Regular(sub_name, sub_ty));
@@ -1508,7 +1776,7 @@ fn parse_bitfield_member_stmt(
     inner_d: u32,
     commas: &[usize],
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
 ) -> Result<Vec<HirAggMemberSpec>, String> {
     let mut known = types.known_type_names();
     for k in type_subst.keys() {
@@ -1726,6 +1994,7 @@ pub fn enum_head_has_inline_body(
     let mut i = enum_tok + 1;
     while i < limit
         && let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i)
+            .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, i))
     {
         i = after;
     }
@@ -1733,6 +2002,7 @@ pub fn enum_head_has_inline_body(
         i += 1;
         while i < limit
             && let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i)
+                .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, i))
         {
             i = after;
         }
@@ -1773,8 +2043,28 @@ pub fn parse_enum_def_ext(
     let mut i = enum_tok + 1;
     let mut attr_acc = crate::simd::ParsedGnuDeclAttrs::default();
     attr_acc.is_packed = force_packed;
-    while i < n && crate::simd::is_gnu_attribute_at(src, tokens, dyck, i).is_some() {
-        i = crate::simd::parse_gnu_decl_attr_at(src, tokens, dyck, i, &mut attr_acc)?;
+    while i < n {
+        if crate::simd::is_gnu_attribute_at(src, tokens, dyck, i).is_some() {
+            i = crate::simd::parse_gnu_decl_attr_at_with_types(
+                src,
+                tokens,
+                dyck,
+                i,
+                Some(types),
+                &mut attr_acc,
+            )?;
+        } else if crate::simd::is_bracket_attribute_at(tokens, dyck, i).is_some() {
+            i = crate::simd::parse_bracket_decl_attr_at_with_types(
+                src,
+                tokens,
+                dyck,
+                i,
+                Some(types),
+                &mut attr_acc,
+            )?;
+        } else {
+            break;
+        }
     }
     let mut tag_opt: Option<String> = None;
     if i < n && tokens.kinds[i] == TokKind::Ident {
@@ -1782,8 +2072,28 @@ pub fn parse_enum_def_ext(
         types.register_enum_tag(tag.clone());
         tag_opt = Some(tag);
         i += 1;
-        while i < n && crate::simd::is_gnu_attribute_at(src, tokens, dyck, i).is_some() {
-            i = crate::simd::parse_gnu_decl_attr_at(src, tokens, dyck, i, &mut attr_acc)?;
+        while i < n {
+            if crate::simd::is_gnu_attribute_at(src, tokens, dyck, i).is_some() {
+                i = crate::simd::parse_gnu_decl_attr_at_with_types(
+                    src,
+                    tokens,
+                    dyck,
+                    i,
+                    Some(types),
+                    &mut attr_acc,
+                )?;
+            } else if crate::simd::is_bracket_attribute_at(tokens, dyck, i).is_some() {
+                i = crate::simd::parse_bracket_decl_attr_at_with_types(
+                    src,
+                    tokens,
+                    dyck,
+                    i,
+                    Some(types),
+                    &mut attr_acc,
+                )?;
+            } else {
+                break;
+            }
         }
     }
     if i >= n || tokens.kinds[i] != TokKind::LBrace {
@@ -1793,11 +2103,28 @@ pub fn parse_enum_def_ext(
     let close_brace = dyck.match_idx[open_brace] as usize;
     let inner_d = dyck.depth[open_brace] + 1;
     let mut after_brace = close_brace + 1;
-    while after_brace < n
-        && crate::simd::is_gnu_attribute_at(src, tokens, dyck, after_brace).is_some()
-    {
-        after_brace =
-            crate::simd::parse_gnu_decl_attr_at(src, tokens, dyck, after_brace, &mut attr_acc)?;
+    while after_brace < n {
+        if crate::simd::is_gnu_attribute_at(src, tokens, dyck, after_brace).is_some() {
+            after_brace = crate::simd::parse_gnu_decl_attr_at_with_types(
+                src,
+                tokens,
+                dyck,
+                after_brace,
+                Some(types),
+                &mut attr_acc,
+            )?;
+        } else if crate::simd::is_bracket_attribute_at(tokens, dyck, after_brace).is_some() {
+            after_brace = crate::simd::parse_bracket_decl_attr_at_with_types(
+                src,
+                tokens,
+                dyck,
+                after_brace,
+                Some(types),
+                &mut attr_acc,
+            )?;
+        } else {
+            break;
+        }
     }
 
     let mut cur = open_brace + 1;
@@ -1926,14 +2253,37 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
     typedef_tok: usize,
     limit: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
     anon_counter: &mut u32,
     backend: &B,
 ) -> Result<usize, String> {
     let base_d = dyck.depth[typedef_tok];
     let mut cur = typedef_tok + 1;
-    while cur < limit && matches!(tokens.kinds[cur], TokKind::KwConst | TokKind::KwVolatile) {
-        cur += 1;
+    let mut lead_td_attrs = crate::simd::ParsedGnuDeclAttrs::default();
+    while cur < limit {
+        if matches!(tokens.kinds[cur], TokKind::KwConst | TokKind::KwVolatile) {
+            cur += 1;
+        } else if crate::simd::is_gnu_attribute_at(src, tokens, dyck, cur).is_some() {
+            cur = crate::simd::parse_gnu_decl_attr_at_with_types(
+                src,
+                tokens,
+                dyck,
+                cur,
+                Some(types),
+                &mut lead_td_attrs,
+            )?;
+        } else if crate::simd::is_bracket_attribute_at(tokens, dyck, cur).is_some() {
+            cur = crate::simd::parse_bracket_decl_attr_at_with_types(
+                src,
+                tokens,
+                dyck,
+                cur,
+                Some(types),
+                &mut lead_td_attrs,
+            )?;
+        } else {
+            break;
+        }
     }
     if cur >= limit {
         return Err("incomplete `typedef`".to_string());
@@ -2039,55 +2389,54 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
         }
     }
 
-    // Case A: `typedef struct [Tag] { ... } [*...] Alias1[, *Alias2];` or `typedef union [Tag] { ... } Alias;`
-    if matches!(tokens.kinds[cur], TokKind::KwStruct | TokKind::KwUnion) {
+    // Case A: `typedef struct [attrs] [Tag] [attrs] { ... } [attrs] [*...] Alias1 [attrs][, *Alias2];`
+    if matches!(tokens.kinds[cur], TokKind::KwStruct | TokKind::KwUnion)
+        && let Some((tag_opt, open_brace, mut agg_attrs, after_agg)) =
+            try_match_agg_inline_def(src, tokens, dyck, cur, limit, Some(types))?
+    {
         let is_union = tokens.kinds[cur] == TokKind::KwUnion;
-        let has_inline_body = (cur + 1 < limit && tokens.kinds[cur + 1] == TokKind::LBrace)
-            || (cur + 2 < limit
-                && tokens.kinds[cur + 1] == TokKind::Ident
-                && tokens.kinds[cur + 2] == TokKind::LBrace);
-        if has_inline_body {
-            let (tag_name, open_brace) = if tokens.kinds[cur + 1] == TokKind::Ident {
-                (tokens.text(src, cur + 1).to_string(), cur + 2)
-            } else {
-                let id = *anon_counter;
-                *anon_counter += 1;
-                (format!("__anon_agg_{id}"), cur + 1)
-            };
-            if is_union {
-                types.ensure_incomplete_union(tag_name.clone());
-            } else {
-                types.ensure_incomplete_struct(tag_name.clone());
-            }
-            let close_brace = dyck.match_idx[open_brace] as usize;
-            let members = parse_aggregate_members(
-                src,
-                tokens,
-                dyck,
-                open_brace,
-                types,
-                type_subst,
-                anon_counter,
-                backend,
-            )?;
-            let base_tid = if is_union {
-                types.register_union_with_members(tag_name, members)
-            } else {
-                types.register_struct_with_members(tag_name, members, backend)
-            };
-            let semi = find_top_semi(tokens, dyck, close_brace + 1, limit, base_d)?;
-            register_typedef_aliases_with_base(
-                src,
-                tokens,
-                dyck,
-                close_brace + 1,
-                semi,
-                base_tid,
-                base_d,
-                types,
-            )?;
-            return Ok(semi + 1);
+        agg_attrs.is_packed |= lead_td_attrs.is_packed;
+        if let Some(la) = lead_td_attrs.aligned {
+            agg_attrs.aligned = Some(agg_attrs.aligned.unwrap_or(1).max(la));
         }
+        let tag_name = tag_opt.unwrap_or_else(|| {
+            let id = *anon_counter;
+            *anon_counter += 1;
+            format!("__anon_agg_{id}")
+        });
+        if is_union {
+            types.ensure_incomplete_union(tag_name.clone());
+        } else {
+            types.ensure_incomplete_struct(tag_name.clone());
+        }
+        let mut members = parse_aggregate_members(
+            src,
+            tokens,
+            dyck,
+            open_brace,
+            types,
+            type_subst,
+            anon_counter,
+            backend,
+        )?;
+        prepend_agg_layout_attrs(&agg_attrs, &mut members);
+        let base_tid = if is_union {
+            types.register_union_with_members(tag_name, members)
+        } else {
+            types.register_struct_with_members(tag_name, members, backend)
+        };
+        let semi = find_top_semi(tokens, dyck, after_agg, limit, base_d)?;
+        register_typedef_aliases_with_base(
+            src,
+            tokens,
+            dyck,
+            after_agg,
+            semi,
+            base_tid,
+            base_d,
+            types,
+        )?;
+        return Ok(semi + 1);
     }
 
     // Case B: `typedef enum [attrs] [Tag] [attrs] { ... } [attrs] Alias1[, *Alias2];`
@@ -2115,6 +2464,15 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
 
     // Case C: General `typedef <declarator>[, <sub_declarator>...];`
     let semi = find_top_semi(tokens, dyck, typedef_tok + 1, limit, base_d)?;
+    let td_decl_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+        src,
+        tokens,
+        dyck,
+        typedef_tok + 1,
+        semi,
+        base_d,
+        Some(types),
+    )?;
     let commas: Vec<usize> = ((typedef_tok + 1)..semi)
         .filter(|&k| dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Comma)
         .collect();
@@ -2136,6 +2494,16 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
     })?;
     if let Some(elem) = decl.unsized_array_elem {
         decl.ty = types.intern_array(elem, 1);
+    }
+    if let Some(al) = td_decl_attrs.aligned {
+        if commas.is_empty() {
+            decl.ty = types.apply_typedef_alignment(&decl.name, decl.ty, al);
+        } else {
+            return Err(
+                "unsupported layout-altering attribute `aligned` on a multi-alias typedef"
+                    .to_string(),
+            );
+        }
     }
     types.register_typedef(decl.name, decl.ty);
     if !commas.is_empty() {
@@ -2189,8 +2557,20 @@ fn register_typedef_aliases_with_base(
     let mut seg_s = start;
     for ci in 0..=commas.len() {
         let seg_e = commas.get(ci).copied().unwrap_or(semi);
-        let (alias_name, alias_ty) =
+        let alias_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+            src,
+            tokens,
+            dyck,
+            seg_s,
+            seg_e,
+            base_d,
+            Some(types),
+        )?;
+        let (alias_name, mut alias_ty) =
             parse_sub_declarator_with_base(src, tokens, dyck, seg_s, seg_e, base_tid, types)?;
+        if let Some(al) = alias_attrs.aligned {
+            alias_ty = types.apply_typedef_alignment(&alias_name, alias_ty, al);
+        }
         types.register_typedef(alias_name, alias_ty);
         seg_s = seg_e + 1;
     }
@@ -2549,7 +2929,7 @@ fn try_eval_null_ptr_offsetof(
             // Base may be `((Type *)0)`
             if let ExprNodeKind::Cast(spec) = &tree.kinds[lhs as usize] {
                 let mut tmp = types.clone();
-                let ptr_tid = tmp.resolve_parsed_type(spec, &HashMap::new()).ok()?;
+                let ptr_tid = tmp.resolve_parsed_type(spec, &FxHashMap::default()).ok()?;
                 let HirType::Ptr(pointee) = *tmp.get(ptr_tid) else {
                     return None;
                 };
@@ -2617,7 +2997,7 @@ fn try_eval_null_ptr_offsetof(
             let rhs = tree.right[node as usize];
             if let ExprNodeKind::Cast(spec) = &tree.kinds[rhs as usize] {
                 let mut tmp = types.clone();
-                let ptr_tid = tmp.resolve_parsed_type(spec, &HashMap::new()).ok()?;
+                let ptr_tid = tmp.resolve_parsed_type(spec, &FxHashMap::default()).ok()?;
                 let HirType::Ptr(pointee) = *tmp.get(ptr_tid) else {
                     return None;
                 };
@@ -2634,9 +3014,521 @@ fn try_eval_null_ptr_offsetof(
     }
 }
 
+/// Recursively import a `TypeId` from a cloned/extended `src_tbl` back into `dst_tbl`.
+pub fn import_type_from_table(
+    dst_tbl: &mut HirTypeTable,
+    src_tbl: &HirTypeTable,
+    tid: TypeId,
+) -> Result<TypeId, String> {
+    if (tid.0 as usize) < dst_tbl.types.len()
+        && dst_tbl.types[tid.0 as usize] == src_tbl.types[tid.0 as usize]
+    {
+        return Ok(tid);
+    }
+    match src_tbl.types[tid.0 as usize].clone() {
+        HirType::Ptr(inner) => {
+            let m = import_type_from_table(dst_tbl, src_tbl, inner)?;
+            Ok(dst_tbl.intern_ptr(m))
+        }
+        HirType::Array { elem, len } => {
+            let m = import_type_from_table(dst_tbl, src_tbl, elem)?;
+            Ok(dst_tbl.intern_array(m, len))
+        }
+        HirType::Vector { elem, lanes } => {
+            let m = import_type_from_table(dst_tbl, src_tbl, elem)?;
+            Ok(dst_tbl.intern_vector(m, lanes))
+        }
+        HirType::FnPtr(sig_id) => {
+            let sig = &src_tbl.fn_sigs[sig_id as usize];
+            let ret = import_type_from_table(dst_tbl, src_tbl, sig.ret)?;
+            let mut params = Vec::with_capacity(sig.params.len());
+            for &p in &sig.params {
+                params.push(import_type_from_table(dst_tbl, src_tbl, p)?);
+            }
+            Ok(dst_tbl.intern_fn_ptr(crate::hir::HirFnSig {
+                ret,
+                params,
+                variadic: sig.variadic,
+            }))
+        }
+        HirType::Struct(sid) => {
+            let sdef = &src_tbl.structs[sid.0 as usize];
+            if (sid.0 as usize) < dst_tbl.structs.len()
+                && dst_tbl.structs[sid.0 as usize].name == sdef.name
+            {
+                return Ok(dst_tbl.type_id_for_struct(sid));
+            }
+            let mut cloned = sdef.clone();
+            for (_, fty) in &mut cloned.fields {
+                *fty = import_type_from_table(dst_tbl, src_tbl, *fty)?;
+            }
+            for bf in &mut cloned.bitfields {
+                bf.base_ty = import_type_from_table(dst_tbl, src_tbl, bf.base_ty)?;
+                bf.container_ty = import_type_from_table(dst_tbl, src_tbl, bf.container_ty)?;
+            }
+            let new_sid = StructId(dst_tbl.structs.len() as u32);
+            dst_tbl.structs.push(cloned);
+            let new_tid = TypeId(dst_tbl.types.len() as u32);
+            dst_tbl.types.push(HirType::Struct(new_sid));
+            dst_tbl.register_imported_struct_type_id(new_sid, new_tid);
+            Ok(new_tid)
+        }
+        other => {
+            if let Some(pos) = dst_tbl.types.iter().position(|t| *t == other) {
+                Ok(TypeId(pos as u32))
+            } else {
+                Err(format!("cannot import complex type `{other:?}`"))
+            }
+        }
+    }
+}
+
+/// Infer the decayed C type of a GNU statement-expression `({ stmt1; stmt2; ...; last_expr; })`
+/// inside an unevaluated `sizeof(...)` / `_Alignof(...)` / `__typeof__(...)` context with ZERO
+/// runtime code emission or side-effect evaluation.
+fn infer_stmt_expr_type_unevaluated(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    lbrace_tok: usize,
+    types: &mut HirTypeTable,
+    sym_ty: SymTypeResolver<'_>,
+) -> Result<TypeId, String> {
+    let rbrace_tok = dyck.match_idx[lbrace_tok] as usize;
+    let inner_d = dyck.depth[lbrace_tok] + 1;
+    let mut local_types = types.clone();
+    let mut stmt_locals: FxHashMap<String, TypeId> = FxHashMap::default();
+    let mut anon_counter = 0x5000_0000u32;
+    let empty_subst = FxHashMap::default();
+    let seq = SequentialBackend;
+
+    let skip_one_control_stmt = |mut c: usize, limit: usize| -> Result<usize, String> {
+        let d = dyck.depth[c];
+        while c < limit {
+            match tokens.kinds[c] {
+                TokKind::LParen | TokKind::LBracket => {
+                    c = dyck.match_idx[c] as usize + 1;
+                }
+                TokKind::LBrace if dyck.depth[c] == d => {
+                    c = dyck.match_idx[c] as usize + 1;
+                    if c < limit && tokens.kinds[c] == TokKind::KwElse {
+                        c += 1;
+                        continue;
+                    }
+                    if c < limit && tokens.kinds[c] == TokKind::KwWhile {
+                        // `do { ... } while (...);`
+                        continue;
+                    }
+                    return Ok(c);
+                }
+                TokKind::Semi if dyck.depth[c] == d => {
+                    c += 1;
+                    if c < limit && tokens.kinds[c] == TokKind::KwElse {
+                        c += 1;
+                        continue;
+                    }
+                    return Ok(c);
+                }
+                _ => c += 1,
+            }
+        }
+        Ok(limit)
+    };
+
+    let mut cur = lbrace_tok + 1;
+    let mut last_ty = HirTypeTable::VOID;
+
+    while cur < rbrace_tok {
+        if tokens.kinds[cur] == TokKind::Semi {
+            cur += 1;
+            continue;
+        }
+        if tokens.kinds[cur] == TokKind::Ident && tokens.text(src, cur) == "__extension__" {
+            cur += 1;
+            continue;
+        }
+        // Label `lbl: stmt`
+        if tokens.kinds[cur] == TokKind::Ident
+            && cur + 1 < rbrace_tok
+            && tokens.kinds[cur + 1] == TokKind::Colon
+        {
+            cur += 2;
+            continue;
+        }
+        // `_Static_assert(...)` / `static_assert(...)`
+        if tokens.kinds[cur] == TokKind::Ident
+            && matches!(tokens.text(src, cur), "_Static_assert" | "static_assert")
+        {
+            cur = eval_c_static_assert_at(src, tokens, dyck, cur, rbrace_tok, &local_types)?;
+            last_ty = HirTypeTable::VOID;
+            continue;
+        }
+        // Nested `{ ... }` block
+        if tokens.kinds[cur] == TokKind::LBrace {
+            cur = dyck.match_idx[cur] as usize + 1;
+            last_ty = HirTypeTable::VOID;
+            continue;
+        }
+        // Local `typedef ...;`
+        if tokens.kinds[cur] == TokKind::KwTypedef {
+            cur = parse_typedef_decl(
+                src,
+                tokens,
+                dyck,
+                cur,
+                rbrace_tok,
+                &mut local_types,
+                &empty_subst,
+                &mut anon_counter,
+                &seq,
+            )?;
+            last_ty = HirTypeTable::VOID;
+            continue;
+        }
+        // Control-flow statements produce `void` if trailing and require no type bindings.
+        if matches!(
+            tokens.kinds[cur],
+            TokKind::KwIf
+                | TokKind::KwWhile
+                | TokKind::KwDo
+                | TokKind::KwFor
+                | TokKind::KwSwitch
+                | TokKind::KwBreak
+                | TokKind::KwContinue
+                | TokKind::KwReturn
+                | TokKind::KwAsm
+                | TokKind::KwCase
+                | TokKind::KwDefault
+        ) || (tokens.kinds[cur] == TokKind::Ident && tokens.text(src, cur) == "goto")
+        {
+            cur = skip_one_control_stmt(cur, rbrace_tok)?;
+            last_ty = HirTypeTable::VOID;
+            continue;
+        }
+
+        // Check for `[static|const|volatile] struct/union/enum { ... } [vars...];`
+        let mut q = cur;
+        while q < rbrace_tok {
+            if let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, q)
+                .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, q))
+                .or_else(|| crate::simd::is_c11_alignas_at(src, tokens, dyck, q))
+            {
+                q = after;
+                continue;
+            }
+            if matches!(
+                tokens.kinds[q],
+                TokKind::KwStatic | TokKind::KwExtern | TokKind::KwConst | TokKind::KwVolatile
+            ) || (tokens.kinds[q] == TokKind::Ident
+                && matches!(tokens.text(src, q), "__extension__" | "register" | "auto"))
+            {
+                q += 1;
+                continue;
+            }
+            break;
+        }
+
+        if q < rbrace_tok && tokens.kinds[q] == TokKind::KwEnum
+            && enum_head_has_inline_body(src, tokens, dyck, q, rbrace_tok)
+        {
+            let (ety, after_b) = parse_enum_def(src, tokens, dyck, q, &mut local_types)?;
+            let semi = find_top_semi(tokens, dyck, after_b, rbrace_tok, inner_d)?;
+            if after_b < semi {
+                let commas: Vec<usize> = (after_b..semi)
+                    .filter(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma)
+                    .collect();
+                let mut seg_s = after_b;
+                for ci in 0..=commas.len() {
+                    let seg_e = commas.get(ci).copied().unwrap_or(semi);
+                    let lhs_e = (seg_s..seg_e)
+                        .find(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Assign)
+                        .unwrap_or(seg_e);
+                    let (vname, vty, _) = parse_sub_declarator_ext(
+                        src, tokens, dyck, seg_s, lhs_e, ety, &mut local_types,
+                    )?;
+                    stmt_locals.insert(vname.clone(), vty);
+                    local_types.value_sym_types.insert(vname, vty);
+                    seg_s = seg_e + 1;
+                }
+            }
+            last_ty = HirTypeTable::VOID;
+            cur = semi + 1;
+            continue;
+        }
+
+        if q < rbrace_tok
+            && matches!(tokens.kinds[q], TokKind::KwStruct | TokKind::KwUnion)
+            && let Some((tag_opt, ob, agg_attrs, after_agg)) =
+                try_match_agg_inline_def(src, tokens, dyck, q, rbrace_tok, Some(&local_types))?
+        {
+            let is_u = tokens.kinds[q] == TokKind::KwUnion;
+            let tag = tag_opt.unwrap_or_else(|| {
+                let id = anon_counter;
+                anon_counter += 1;
+                format!("__se_anon_{id}")
+            });
+            if is_u {
+                local_types.ensure_incomplete_union(tag.clone());
+            } else {
+                local_types.ensure_incomplete_struct(tag.clone());
+            }
+            let mut mems = parse_aggregate_members(
+                src,
+                tokens,
+                dyck,
+                ob,
+                &mut local_types,
+                &empty_subst,
+                &mut anon_counter,
+                &seq,
+            )?;
+            prepend_agg_layout_attrs(&agg_attrs, &mut mems);
+            let agg_tid = if is_u {
+                local_types.register_union_with_members(tag, mems)
+            } else {
+                local_types.register_struct_with_members(tag, mems, &seq)
+            };
+            let semi = find_top_semi(tokens, dyck, after_agg, rbrace_tok, inner_d)?;
+            if after_agg < semi {
+                let commas: Vec<usize> = (after_agg..semi)
+                    .filter(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma)
+                    .collect();
+                let mut seg_s = after_agg;
+                for ci in 0..=commas.len() {
+                    let seg_e = commas.get(ci).copied().unwrap_or(semi);
+                    let lhs_e = (seg_s..seg_e)
+                        .find(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Assign)
+                        .unwrap_or(seg_e);
+                    let (vname, vty, _) = parse_sub_declarator_ext(
+                        src, tokens, dyck, seg_s, lhs_e, agg_tid, &mut local_types,
+                    )?;
+                    stmt_locals.insert(vname.clone(), vty);
+                    local_types.value_sym_types.insert(vname, vty);
+                    seg_s = seg_e + 1;
+                }
+            }
+            last_ty = HirTypeTable::VOID;
+            cur = semi + 1;
+            continue;
+        }
+
+        let semi = find_top_semi(tokens, dyck, cur, rbrace_tok, inner_d)?;
+
+        // Try local variable declaration `T a [= init], *b [= init];`
+        let mut decl_s = cur;
+        let mut force_decl = false;
+        let mut first_const = None;
+        while decl_s < semi {
+            if let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, decl_s)
+                .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, decl_s))
+                .or_else(|| crate::simd::is_c11_alignas_at(src, tokens, dyck, decl_s))
+            {
+                force_decl = true;
+                decl_s = after;
+                continue;
+            }
+            match tokens.kinds[decl_s] {
+                TokKind::KwStatic | TokKind::KwExtern => {
+                    force_decl = true;
+                    decl_s += 1;
+                }
+                TokKind::Ident
+                    if matches!(tokens.text(src, decl_s), "__extension__" | "register" | "auto") =>
+                {
+                    if tokens.text(src, decl_s) != "__extension__" {
+                        force_decl = true;
+                    }
+                    decl_s += 1;
+                }
+                TokKind::KwConst => {
+                    if first_const.is_none() {
+                        first_const = Some(decl_s);
+                    }
+                    decl_s += 1;
+                }
+                TokKind::KwVolatile => decl_s += 1,
+                _ => break,
+            }
+        }
+        if let Some(fc) = first_const {
+            decl_s = fc;
+        }
+
+        let shadowed_expr = !force_decl
+            && decl_s < semi
+            && tokens.kinds[decl_s] == TokKind::Ident
+            && {
+                let lead = tokens.text(src, decl_s);
+                let is_td = local_types.typedefs.contains_key(lead)
+                    || is_builtin_c99_typedef(lead)
+                    || lead == "dim3"
+                    || matches!(lead, "typeof" | "__typeof" | "__typeof__");
+                (!is_td
+                    && (stmt_locals.contains_key(lead)
+                        || local_types.value_sym_types.contains_key(lead)
+                        || sym_ty(lead).is_some()
+                        || local_types.enum_consts.contains_key(lead)))
+                    || (is_td && stmt_locals.contains_key(lead))
+            };
+
+        if !shadowed_expr && decl_s + 1 < semi {
+            let commas: Vec<usize> = (decl_s..semi)
+                .filter(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Comma)
+                .collect();
+            let first_seg_end = commas.first().copied().unwrap_or(semi);
+            let first_eq = (decl_s..first_seg_end)
+                .find(|&k| dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Assign);
+            let first_lhs_end = first_eq.unwrap_or(first_seg_end);
+            // Make any outer `sym_ty` symbols visible to `typeof(...)` inside the declarator!
+            if let Ok(Some(mut first_decl)) = parse_c99_declarator(
+                src,
+                tokens,
+                dyck,
+                decl_s,
+                first_lhs_end,
+                &mut local_types,
+                &empty_subst,
+            ) {
+                if let Some(elem_ty) = first_decl.unsized_array_elem {
+                    let len = if let Some(eq) = first_eq {
+                        deduce_unsized_array_bound(
+                            src,
+                            tokens,
+                            dyck,
+                            eq + 1,
+                            first_seg_end,
+                            elem_ty,
+                            &local_types,
+                        )
+                        .unwrap_or(1)
+                    } else {
+                        1
+                    };
+                    first_decl.ty = local_types.intern_array(elem_ty, len);
+                }
+                stmt_locals.insert(first_decl.name.clone(), first_decl.ty);
+                local_types
+                    .value_sym_types
+                    .insert(first_decl.name, first_decl.ty);
+
+                if !commas.is_empty() {
+                    let mut base_end = first_lhs_end;
+                    while base_end > decl_s && tokens.kinds[base_end - 1] == TokKind::RBracket {
+                        base_end = dyck.match_idx[base_end - 1] as usize;
+                    }
+                    if base_end > decl_s && tokens.kinds[base_end - 1] == TokKind::Ident {
+                        base_end -= 1;
+                    }
+                    while base_end > decl_s
+                        && matches!(
+                            tokens.kinds[base_end - 1],
+                            TokKind::Star | TokKind::KwConst | TokKind::KwVolatile
+                        )
+                    {
+                        base_end -= 1;
+                    }
+                    while base_end < first_lhs_end
+                        && matches!(tokens.kinds[base_end], TokKind::KwConst | TokKind::KwVolatile)
+                    {
+                        base_end += 1;
+                    }
+                    let known = local_types.known_type_names();
+                    if let Some(bspec) =
+                        try_parse_type_slice(src, tokens, decl_s, base_end, &known)
+                        && let Ok(base_ty) = local_types.resolve_parsed_type(&bspec, &empty_subst)
+                    {
+                        for (ci, &cpos) in commas.iter().enumerate() {
+                            let seg_s = cpos + 1;
+                            let seg_e = commas.get(ci + 1).copied().unwrap_or(semi);
+                            let sub_eq = (seg_s..seg_e).find(|&k| {
+                                dyck.depth[k] == inner_d && tokens.kinds[k] == TokKind::Assign
+                            });
+                            let sub_lhs = sub_eq.unwrap_or(seg_e);
+                            if let Ok((sname, mut sty, unsized_opt)) = parse_sub_declarator_ext(
+                                src,
+                                tokens,
+                                dyck,
+                                seg_s,
+                                sub_lhs,
+                                base_ty,
+                                &mut local_types,
+                            ) {
+                                if let Some(elem_ty) = unsized_opt {
+                                    let len = if let Some(eq) = sub_eq {
+                                        deduce_unsized_array_bound(
+                                            src,
+                                            tokens,
+                                            dyck,
+                                            eq + 1,
+                                            seg_e,
+                                            elem_ty,
+                                            &local_types,
+                                        )
+                                        .unwrap_or(1)
+                                    } else {
+                                        1
+                                    };
+                                    sty = local_types.intern_array(elem_ty, len);
+                                }
+                                stmt_locals.insert(sname.clone(), sty);
+                                local_types.value_sym_types.insert(sname, sty);
+                            }
+                        }
+                    }
+                }
+                last_ty = HirTypeTable::VOID;
+                cur = semi + 1;
+                continue;
+            }
+        }
+
+        // Expression statement! Only the final expression statement determines the `({ ... })` type.
+        let is_trailing_expr = ((semi + 1)..rbrace_tok).all(|k| tokens.kinds[k] == TokKind::Semi);
+        if is_trailing_expr {
+            let known: Vec<String> = local_types
+                .known_type_names()
+                .into_iter()
+                .filter(|nm| !stmt_locals.contains_key(nm))
+                .collect();
+            let sub_tree =
+                parse_expr_ansv(src, tokens, dyck, cur, semi, &known, &[], &seq)?;
+            let raw_ty = {
+                let locals_ref = &stmt_locals;
+                let combined_sym = |nm: &str| -> Option<TypeId> {
+                    locals_ref.get(nm).copied().or_else(|| sym_ty(nm))
+                };
+                infer_const_sizeof_expr_type(
+                    src,
+                    tokens,
+                    dyck,
+                    &sub_tree,
+                    sub_tree.root,
+                    &mut local_types,
+                    &combined_sym,
+                )?
+            };
+            // In GNU C, the result of `({ ...; expr; })` is an rvalue: arrays decay to pointers,
+            // while narrow scalars (`char`, `short`) keep their unpromoted type (`sizeof(({ char c = 1; c; })) == 1`)!
+            let decayed = match *local_types.get(raw_ty) {
+                HirType::Array { elem, .. } => local_types.intern_ptr(elem),
+                _ => raw_ty,
+            };
+            last_ty = decayed;
+        } else {
+            last_ty = HirTypeTable::VOID;
+        }
+        cur = semi + 1;
+    }
+
+    import_type_from_table(types, &local_types, last_ty)
+}
+
 /// Infer the C type of an unevaluated `sizeof(expr)` / `__alignof__(expr)` operand inside a
 /// compile-time constant expression (e.g. `sizeof(kWords) / sizeof(kWords[0])`, `sizeof(*ptr)`).
 fn infer_const_sizeof_expr_type(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
     tree: &ExprCartesianTree,
     node: u32,
     types: &mut HirTypeTable,
@@ -2714,19 +3606,110 @@ fn infer_const_sizeof_expr_type(
         | ExprNodeKind::Offsetof { .. } => Ok(HirTypeTable::U64),
         ExprNodeKind::Cast(spec)
         | ExprNodeKind::CompoundLit { ty: spec, .. }
-        | ExprNodeKind::VaArg { ty: spec, .. } => types.resolve_parsed_type(spec, &HashMap::new()),
+        | ExprNodeKind::VaArg { ty: spec, .. } => {
+            types.resolve_parsed_type(spec, &FxHashMap::default())
+        }
+        ExprNodeKind::StmtExpr { lbrace_tok } => {
+            infer_stmt_expr_type_unevaluated(src, tokens, dyck, *lbrace_tok, types, sym_ty)
+        }
+        ExprNodeKind::Generic { ctrl_range, assocs } => {
+            let known = types.known_type_names();
+            let seq = SequentialBackend;
+            let ctrl_tree = parse_expr_ansv(
+                src,
+                tokens,
+                dyck,
+                ctrl_range.0,
+                ctrl_range.1,
+                &known,
+                &[],
+                &seq,
+            )?;
+            let ctrl_raw = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                &ctrl_tree,
+                ctrl_tree.root,
+                types,
+                sym_ty,
+            )?;
+            let ctrl_ty = decay(ctrl_raw, types);
+            let empty_subst = FxHashMap::default();
+            let mut chosen_range: Option<(usize, usize)> = None;
+            let mut default_range: Option<(usize, usize)> = None;
+            for GenericAssoc {
+                ty: assoc_spec,
+                expr_range,
+                ..
+            } in assocs
+            {
+                if let Some(spec) = assoc_spec {
+                    if let Ok(aty) = types.resolve_parsed_type(spec, &empty_subst)
+                        && aty == ctrl_ty
+                        && chosen_range.is_none()
+                    {
+                        chosen_range = Some(*expr_range);
+                    }
+                } else {
+                    default_range = Some(*expr_range);
+                }
+            }
+            let arm_range = chosen_range
+                .or(default_range)
+                .ok_or_else(|| "no matching association in `_Generic` inside `sizeof`".to_string())?;
+            let arm_known = types.known_type_names();
+            let arm_tree = parse_expr_ansv(
+                src,
+                tokens,
+                dyck,
+                arm_range.0,
+                arm_range.1,
+                &arm_known,
+                &[],
+                &seq,
+            )?;
+            infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                &arm_tree,
+                arm_tree.root,
+                types,
+                sym_ty,
+            )
+        }
         ExprNodeKind::Comma => {
-            let r = infer_const_sizeof_expr_type(tree, tree.right[node as usize], types, sym_ty)?;
+            let r = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.right[node as usize],
+                types,
+                sym_ty,
+            )?;
             Ok(decay(r, types))
         }
         ExprNodeKind::Index => {
-            let lt = infer_const_sizeof_expr_type(tree, tree.left[node as usize], types, sym_ty)?;
+            let lt = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.left[node as usize],
+                types,
+                sym_ty,
+            )?;
             match *types.get(lt) {
                 HirType::Array { elem, .. }
                 | HirType::Ptr(elem)
                 | HirType::Vector { elem, .. } => Ok(elem),
                 _ => {
                     let rt = infer_const_sizeof_expr_type(
+                        src,
+                        tokens,
+                        dyck,
                         tree,
                         tree.right[node as usize],
                         types,
@@ -2740,7 +3723,15 @@ fn infer_const_sizeof_expr_type(
             }
         }
         ExprNodeKind::Binary(op @ (BinExprOp::Dot | BinExprOp::Arrow)) => {
-            let lt = infer_const_sizeof_expr_type(tree, tree.left[node as usize], types, sym_ty)?;
+            let lt = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.left[node as usize],
+                types,
+                sym_ty,
+            )?;
             let ExprNodeKind::Ident(fname) = &tree.kinds[tree.right[node as usize] as usize] else {
                 return Err("expected member name in `sizeof`".to_string());
             };
@@ -2759,7 +3750,15 @@ fn infer_const_sizeof_expr_type(
             Ok(fty)
         }
         ExprNodeKind::PostfixIncDec { .. } => {
-            let lt = infer_const_sizeof_expr_type(tree, tree.left[node as usize], types, sym_ty)?;
+            let lt = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.left[node as usize],
+                types,
+                sym_ty,
+            )?;
             Ok(decay(lt, types))
         }
         ExprNodeKind::Unary(uop) => {
@@ -2768,35 +3767,59 @@ fn infer_const_sizeof_expr_type(
                 UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr => Ok(HirTypeTable::U64),
                 UnaryExprOp::LogNot => Ok(HirTypeTable::I32),
                 UnaryExprOp::AddrOf => {
-                    let inner = infer_const_sizeof_expr_type(tree, rhs, types, sym_ty)?;
+                    let inner = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, rhs, types, sym_ty,
+                    )?;
                     Ok(types.intern_ptr(inner))
                 }
                 UnaryExprOp::Deref => {
-                    let inner = infer_const_sizeof_expr_type(tree, rhs, types, sym_ty)?;
+                    let inner = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, rhs, types, sym_ty,
+                    )?;
                     match *types.get(inner) {
                         HirType::Ptr(e) | HirType::Array { elem: e, .. } => Ok(e),
                         _ => Err("dereference of non-pointer in `sizeof`".to_string()),
                     }
                 }
                 UnaryExprOp::Neg | UnaryExprOp::BitNot => {
-                    let inner = infer_const_sizeof_expr_type(tree, rhs, types, sym_ty)?;
+                    let inner = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, rhs, types, sym_ty,
+                    )?;
                     let d = decay(inner, types);
-                    Ok(if types.is_float(d) {
+                    Ok(if types.is_float(d) || matches!(types.get(d), HirType::Vector { .. }) {
                         d
                     } else {
                         promote_c99_integer(d)
                     })
                 }
                 UnaryExprOp::PreInc | UnaryExprOp::PreDec => {
-                    let inner = infer_const_sizeof_expr_type(tree, rhs, types, sym_ty)?;
+                    let inner = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, rhs, types, sym_ty,
+                    )?;
                     Ok(decay(inner, types))
                 }
             }
         }
         ExprNodeKind::TernaryCond => {
             let colon = tree.right[node as usize];
-            let lt_raw = infer_const_sizeof_expr_type(tree, tree.left[colon as usize], types, sym_ty)?;
-            let rt_raw = infer_const_sizeof_expr_type(tree, tree.right[colon as usize], types, sym_ty)?;
+            let lt_raw = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.left[colon as usize],
+                types,
+                sym_ty,
+            )?;
+            let rt_raw = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.right[colon as usize],
+                types,
+                sym_ty,
+            )?;
             let lt = decay(lt_raw, types);
             let rt = decay(rt_raw, types);
             if lt == rt {
@@ -2823,7 +3846,15 @@ fn infer_const_sizeof_expr_type(
             ) {
                 return Ok(HirTypeTable::I32);
             }
-            let lt_raw = infer_const_sizeof_expr_type(tree, tree.left[node as usize], types, sym_ty)?;
+            let lt_raw = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.left[node as usize],
+                types,
+                sym_ty,
+            )?;
             let lt = decay(lt_raw, types);
             if matches!(
                 bop,
@@ -2842,10 +3873,27 @@ fn infer_const_sizeof_expr_type(
                 return Ok(lt);
             }
             if matches!(bop, BinExprOp::Shl | BinExprOp::Shr) {
+                if matches!(types.get(lt), HirType::Vector { .. }) {
+                    return Ok(lt);
+                }
                 return Ok(promote_c99_integer(lt));
             }
-            let rt_raw = infer_const_sizeof_expr_type(tree, tree.right[node as usize], types, sym_ty)?;
+            let rt_raw = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                tree.right[node as usize],
+                types,
+                sym_ty,
+            )?;
             let rt = decay(rt_raw, types);
+            if matches!(types.get(lt), HirType::Vector { .. }) {
+                return Ok(lt);
+            }
+            if matches!(types.get(rt), HirType::Vector { .. }) {
+                return Ok(rt);
+            }
             let lp = matches!(types.get(lt), HirType::Ptr(_));
             let rp = matches!(types.get(rt), HirType::Ptr(_));
             match (bop, lp, rp) {
@@ -2858,6 +3906,18 @@ fn infer_const_sizeof_expr_type(
         ExprNodeKind::Call => {
             let callee = tree.left[node as usize];
             if let ExprNodeKind::Ident(fname) = &tree.kinds[callee as usize] {
+                if fname == "__builtin_choose_expr" {
+                    let args = tree.collect_call_args(node);
+                    if args.len() == 3 {
+                        let cond =
+                            eval_const_node(src, tokens, dyck, tree, args[0], types, sym_ty)?
+                                .truthy();
+                        let chosen = if cond { args[1] } else { args[2] };
+                        return infer_const_sizeof_expr_type(
+                            src, tokens, dyck, tree, chosen, types, sym_ty,
+                        );
+                    }
+                }
                 if let Some(&rty) = types.func_ret_types.get(fname) {
                     return Ok(rty);
                 }
@@ -2865,7 +3925,9 @@ fn infer_const_sizeof_expr_type(
                     "__builtin_bswap16" => return Ok(HirTypeTable::U16),
                     "__builtin_bswap32" => return Ok(HirTypeTable::U32),
                     "__builtin_bswap64" => return Ok(HirTypeTable::U64),
-                    "__builtin_expect" => return Ok(HirTypeTable::I64),
+                    "__builtin_expect" | "__builtin_expect_with_probability" => {
+                        return Ok(HirTypeTable::I64);
+                    }
                     "__builtin_assume_aligned" => {
                         return Ok(types.intern_ptr(HirTypeTable::VOID));
                     }
@@ -2877,6 +3939,19 @@ fn infer_const_sizeof_expr_type(
                         || s == "__builtin_constant_p" =>
                     {
                         return Ok(HirTypeTable::I32);
+                    }
+                    _ => {}
+                }
+            }
+            if let Ok(cty) =
+                infer_const_sizeof_expr_type(src, tokens, dyck, tree, callee, types, sym_ty)
+            {
+                match *types.get(cty) {
+                    HirType::FnPtr(sig_id) => return Ok(types.fn_sigs[sig_id as usize].ret),
+                    HirType::Ptr(inner) => {
+                        if let HirType::FnPtr(sig_id) = *types.get(inner) {
+                            return Ok(types.fn_sigs[sig_id as usize].ret);
+                        }
                     }
                     _ => {}
                 }
@@ -2905,7 +3980,9 @@ pub fn infer_typeof_expr_src(expr_src: &str, types: &mut HirTypeTable) -> Result
         &[],
         &seq,
     )?;
-    infer_const_sizeof_expr_type(&tree, tree.root, types, &|_| None)
+    let raw =
+        infer_const_sizeof_expr_type(expr_src, &etoks, &edyck, &tree, tree.root, types, &|_| None)?;
+    Ok(raw)
 }
 
 /// Convert an arithmetic constant to the scalar type `tid` (C99 §6.3.1: integer conversions wrap or
@@ -3056,26 +4133,32 @@ pub(crate) fn eval_const_node(
         }
         ExprNodeKind::SizeofType(spec) => {
             let mut tmp_types = types.clone();
-            let tid = tmp_types.resolve_parsed_type(spec, &HashMap::new())?;
+            let tid = tmp_types.resolve_parsed_type(spec, &FxHashMap::default())?;
             Ok(ConstVal::int(tmp_types.size_of(tid) as i64, true, true))
         }
         ExprNodeKind::AlignofType(spec) => {
             let mut tmp_types = types.clone();
-            let tid = tmp_types.resolve_parsed_type(spec, &HashMap::new())?;
-            Ok(ConstVal::int(tmp_types.align_of(tid) as i64, true, true))
+            let tid = tmp_types.resolve_parsed_type(spec, &FxHashMap::default())?;
+            let mut al = tmp_types.align_of(tid);
+            if let ParsedTypeSpec::Named(nm) = spec
+                && let Some(&td_al) = tmp_types.typedef_alignments.get(nm)
+            {
+                al = al.max(td_al);
+            }
+            Ok(ConstVal::int(al as i64, true, true))
         }
         ExprNodeKind::Offsetof {
             ty,
             designator_range: (ds, de),
         } => {
             let mut tmp_types = types.clone();
-            let tid = tmp_types.resolve_parsed_type(ty, &HashMap::new())?;
+            let tid = tmp_types.resolve_parsed_type(ty, &FxHashMap::default())?;
             let off = eval_offsetof_designator(src, tokens, dyck, tid, *ds, *de, &tmp_types)?;
             Ok(ConstVal::int(off as i64, true, true))
         }
         ExprNodeKind::Cast(spec) => {
             let mut tmp_types = types.clone();
-            let tid = tmp_types.resolve_parsed_type(spec, &HashMap::new())?;
+            let tid = tmp_types.resolve_parsed_type(spec, &FxHashMap::default())?;
             let inner = eval_const_node(
                 src,
                 tokens,
@@ -3369,12 +4452,16 @@ pub(crate) fn eval_const_node(
                 }
                 UnaryExprOp::SizeofExpr => {
                     let mut tmp_types = types.clone();
-                    let ety = infer_const_sizeof_expr_type(tree, rhs, &mut tmp_types, sym_ty)?;
+                    let ety = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, rhs, &mut tmp_types, sym_ty,
+                    )?;
                     Ok(ConstVal::int(tmp_types.size_of(ety) as i64, true, true))
                 }
                 UnaryExprOp::AlignofExpr => {
                     let mut tmp_types = types.clone();
-                    let ety = infer_const_sizeof_expr_type(tree, rhs, &mut tmp_types, sym_ty)?;
+                    let ety = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, rhs, &mut tmp_types, sym_ty,
+                    )?;
                     Ok(ConstVal::int(tmp_types.align_of(ety) as i64, true, true))
                 }
                 _ => Err(format!("unsupported unary op `{uop:?}` in constant expression")),
@@ -3440,9 +4527,15 @@ pub(crate) fn eval_const_node(
                 }
             } else {
                 let mut tmp_types = types.clone();
-                if let Ok(ut) =
-                    infer_const_sizeof_expr_type(tree, untaken_node, &mut tmp_types, sym_ty)
-                {
+                if let Ok(ut) = infer_const_sizeof_expr_type(
+                    src,
+                    tokens,
+                    dyck,
+                    tree,
+                    untaken_node,
+                    &mut tmp_types,
+                    sym_ty,
+                ) {
                     match taken {
                         ConstVal::Int {
                             bits,
@@ -3719,6 +4812,7 @@ pub fn parse_top_level_global(
     semi: usize,
     has_extern: bool,
     linkage: SymLinkage,
+    extra_align: Option<u32>,
     types: &mut HirTypeTable,
     globals: &mut Vec<HirGlobalVar>,
 ) -> Result<(), String> {
@@ -3727,8 +4821,26 @@ pub fn parse_top_level_global(
         .filter(|&k| dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Comma)
         .collect();
     let first_end = commas.first().copied().unwrap_or(semi);
+    let td_align = lookup_leading_typedef_alignment(src, tokens, dyck, decl_start, first_end, types);
+    let eff_extra_align = match (extra_align, td_align) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let first = parse_one_global(
-        src, tokens, dyck, decl_start, first_end, None, has_extern, linkage, None, None, types,
+        src,
+        tokens,
+        dyck,
+        decl_start,
+        first_end,
+        None,
+        has_extern,
+        linkage,
+        eff_extra_align,
+        None,
+        None,
+        types,
         globals,
     )?;
     types.value_sym_types.insert(first.name.clone(), first.ty);
@@ -3770,7 +4882,7 @@ pub fn parse_top_level_global(
             slice_tokens_text(src, tokens, decl_start, semi)
         )
     })?;
-    let base_ty = types.resolve_parsed_type(&base_spec, &HashMap::new())?;
+    let base_ty = types.resolve_parsed_type(&base_spec, &FxHashMap::default())?;
     let base_is_const = (decl_start..base_end).any(|k| tokens.kinds[k] == TokKind::KwConst);
 
     for (ci, &cpos) in commas.iter().enumerate() {
@@ -3785,6 +4897,7 @@ pub fn parse_top_level_global(
             Some((base_ty, base_is_const)),
             has_extern,
             linkage,
+            eff_extra_align,
             None,
             None,
             types,
@@ -3809,6 +4922,7 @@ pub fn parse_globals_with_base(
     base_is_const: bool,
     has_extern: bool,
     linkage: SymLinkage,
+    extra_align: Option<u32>,
     types: &mut HirTypeTable,
     globals: &mut Vec<HirGlobalVar>,
 ) -> Result<(), String> {
@@ -3828,6 +4942,7 @@ pub fn parse_globals_with_base(
             Some((base_ty, base_is_const)),
             has_extern,
             linkage,
+            extra_align,
             None,
             None,
             types,
@@ -3850,11 +4965,23 @@ pub fn parse_local_static_global(
     decl_start: usize,
     semi: usize,
     sub_base: Option<(TypeId, bool)>,
+    extra_align: Option<u32>,
     mangled_prefix: &str,
-    in_scope_local_statics: &HashMap<String, (String, TypeId)>,
+    in_scope_local_statics: &FxHashMap<String, (String, TypeId)>,
     types: &mut HirTypeTable,
     globals: &mut Vec<HirGlobalVar>,
 ) -> Result<(String, String, TypeId), String> {
+    let td_align = if sub_base.is_none() {
+        lookup_leading_typedef_alignment(src, tokens, dyck, decl_start, semi, types)
+    } else {
+        None
+    };
+    let eff_extra = match (extra_align, td_align) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     let g = parse_one_global(
         src,
         tokens,
@@ -3864,6 +4991,7 @@ pub fn parse_local_static_global(
         sub_base,
         false,
         SymLinkage::Local,
+        eff_extra,
         Some(mangled_prefix),
         Some(in_scope_local_statics),
         types,
@@ -3891,7 +5019,10 @@ fn parse_sub_declarator_ext(
     let mut i = start;
     let mut ty = base_ty;
     while i < end {
-        if let Some(after_attr) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i) {
+        if let Some(after_attr) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i)
+            .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, i))
+            .or_else(|| crate::simd::is_c11_alignas_at(src, tokens, dyck, i))
+        {
             i = after_attr;
             continue;
         }
@@ -3911,7 +5042,10 @@ fn parse_sub_declarator_ext(
     i += 1;
     let mut dims: Vec<Option<i64>> = Vec::new();
     while i < end {
-        if let Some(after_attr) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i) {
+        if let Some(after_attr) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i)
+            .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, i))
+            .or_else(|| crate::simd::is_c11_alignas_at(src, tokens, dyck, i))
+        {
             i = after_attr;
             continue;
         }
@@ -4044,14 +5178,22 @@ fn parse_one_global(
     sub_base: Option<(TypeId, bool)>,
     has_extern: bool,
     linkage: SymLinkage,
+    extra_align: Option<u32>,
     mangle_prefix: Option<&str>,
-    local_static_syms: Option<&HashMap<String, (String, TypeId)>>,
+    local_static_syms: Option<&FxHashMap<String, (String, TypeId)>>,
     types: &mut HirTypeTable,
     anon_strings: &mut Vec<HirGlobalVar>,
 ) -> Result<HirGlobalVar, String> {
     let base_d = dyck.depth[decl_start];
-    let decl_attrs =
-        crate::simd::scan_gnu_decl_attrs_in_range(src, tokens, dyck, decl_start, semi, base_d)?;
+    let decl_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+        src,
+        tokens,
+        dyck,
+        decl_start,
+        semi,
+        base_d,
+        Some(types),
+    )?;
     let mut eq_pos = None;
     for k in decl_start..semi {
         if dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Assign {
@@ -4060,7 +5202,7 @@ fn parse_one_global(
         }
     }
     let lhs_end = eq_pos.unwrap_or(semi);
-    let empty_subst = HashMap::new();
+    let empty_subst = FxHashMap::default();
     let mut decl = if let Some((base_ty, base_is_const)) = sub_base {
         let (name, ty, unsized_array_elem) =
             parse_sub_declarator_ext(src, tokens, dyck, decl_start, lhs_end, base_ty, types)?;
@@ -4110,7 +5252,8 @@ fn parse_one_global(
     let align = types
         .align_of(decl.ty)
         .max(1)
-        .max(decl_attrs.aligned.unwrap_or(1));
+        .max(decl_attrs.aligned.unwrap_or(1))
+        .max(extra_align.unwrap_or(1));
 
     if decl_attrs.alias_target.is_some() && eq_pos.is_some() {
         return Err(format!(

@@ -1,6 +1,6 @@
 //! HIR Function Body Entry, Constructor/Destructor Chaining, Vptr Init & NRVO Analysis.
 
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::ConstVal;
@@ -242,7 +242,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let base_cid_opt = self.compiler.classes[cid.0 as usize].base_class;
         let base_hir_fidx = self.compiler.classes[cid.0 as usize].base_hir_field_idx;
         let is_poly = self.compiler.classes[cid.0 as usize].is_polymorphic;
-        let first_own = self.compiler.classes[cid.0 as usize].first_own_hir_field_idx;
+        let cls_field_indices = self.compiler.classes[cid.0 as usize].field_hir_indices.clone();
         let cls_fields = self.compiler.classes[cid.0 as usize].fields.clone();
         let single = exp_args.len() == 1;
 
@@ -319,7 +319,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let field_lv0 = HirLValue::Field {
                     base: dest_ptr,
                     struct_id: sid,
-                    field_idx: first_own,
+                    field_idx: cls_field_indices[0],
                     is_arrow: true,
                 };
                 if let CxxType::Class(fcid0) = *fty0.unqualified()
@@ -343,7 +343,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     ));
                 }
                 for (fidx, (_, fty, def_init)) in cls_fields.iter().enumerate().skip(1) {
-                    let hir_fidx = first_own + (fidx as u16);
+                    let hir_fidx = cls_field_indices[fidx];
                     self.init_aggregate_trailing_field(
                         dest_ptr, sid, hir_fidx, fty, def_init.as_ref(), is_brace, scope, out,
                     )?;
@@ -451,7 +451,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let field_lv = HirLValue::Field {
                 base: dest_ptr,
                 struct_id: sid,
-                field_idx: first_own + (fidx as u16),
+                field_idx: cls_field_indices[fidx],
                 is_arrow: true,
             };
             let f_class = match fty.unqualified() {
@@ -770,6 +770,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 .coerce_or_materialize_pmf(&mp_v, target_ty, scope, out)?
                 .op);
         }
+        if target_ty.vector_info().is_some()
+            && let CxxExpr::InitList(raw_elems) = e
+        {
+            let elems = self.expand_init_list_elems(raw_elems)?;
+            return self.build_cxx_vector_init_op(target_ty, &elems, true, scope, out);
+        }
         let val = self.lower_expr(e, scope, out)?;
         self.coerce_nonclass_val(&val, target_ty, scope, out)
     }
@@ -795,7 +801,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     }
 
     pub(super) fn zero_op_for_hir(&mut self, hir_ty: TypeId) -> HirOpId {
-        if hir_ty == HirTypeTable::F32 {
+        if matches!(self.compiler.types.get(hir_ty), HirType::Vector { .. }) {
+            self.push_op(HirOpKind::Simd(crate::simd::HirSimdOp::Zero), hir_ty)
+        } else if hir_ty == HirTypeTable::F32 {
             self.push_op(HirOpKind::ConstFloat(0.0), HirTypeTable::F32)
         } else if hir_ty == HirTypeTable::F64 {
             self.push_op(HirOpKind::ConstDouble(0.0), HirTypeTable::F64)
@@ -907,7 +915,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             _ => None,
         };
 
-        if val.is_lval {
+        let is_bitfield_lval = matches!(
+            val.lval,
+            Some(HirLValue::Field { field_idx, .. })
+                if (field_idx & crate::hir::BITFIELD_MEMBER_FLAG) != 0
+        );
+        if is_bitfield_lval && ref_ty.is_lvalue_nonconst_ref() {
+            return Err("cannot bind non-const lvalue reference to bit-field".to_string());
+        }
+
+        if val.is_lval && !is_bitfield_lval {
             if val.cxx_ty.decay() == target_base
                 && let Some(ref lv) = val.lval
             {
@@ -925,7 +942,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         // Scalar xvalue (`static_cast<T&&>(x)`, a call returning `T&&`, a member or element of
         // a class/array rvalue): it designates an existing object, so the reference binds to THAT object, never to a copy (a copy made
         // here would dangle once returned, and writes through the reference would be lost).
-        if !matches!(target_base, CxxType::Class(_))
+        if !is_bitfield_lval
+            && !matches!(target_base, CxxType::Class(_))
             && val.cxx_ty.decay() == target_base
             && let Some(
                 ref lv @ (HirLValue::Deref(_) | HirLValue::Field { .. } | HirLValue::Index { .. }),
@@ -1047,6 +1065,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 field_idx,
                 ..
             } => {
+                debug_assert_eq!(
+                    *field_idx & crate::hir::BITFIELD_MEMBER_FLAG,
+                    0,
+                    "cannot take byte address of bit-field"
+                );
                 let byte_off = self.compiler.types.structs[struct_id.0 as usize]
                     .layout
                     .field_offsets[*field_idx as usize];
@@ -1153,10 +1176,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     ty,
                     name,
                     array_dims,
+                    align_specs,
                     ..
                 } if name == &cand && array_dims.is_empty() => {
-                    let resolved = self.resolve_type_expr(ty, ns, enclosing_class, env).ok()?;
-                    if resolved.is_ref() || resolved.decay() != CxxType::Class(ret_cid) {
+                    if !align_specs.is_empty() {
+                        return None;
+                    }
+                    let (resolved, eff_align) = self
+                        .resolve_type_with_effective_align(ty, ns, enclosing_class, env)
+                        .ok()?;
+                    let nat_align = self
+                        .types
+                        .align_of(self.classes[ret_cid.0 as usize].hir_ty)
+                        .max(1);
+                    if eff_align > nat_align
+                        || resolved.is_ref()
+                        || resolved.decay() != CxxType::Class(ret_cid)
+                    {
                         return None;
                     }
                     top_matches += 1;
@@ -1234,9 +1270,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             scope_vars: Vec::new(),
             scope_consts: Vec::new(),
             scope_aliases: Vec::new(),
+            scope_alias_alignments: Vec::new(),
             scope_raii: Vec::new(),
             loop_stack: Vec::new(),
-            prvalue_temps: HashSet::new(),
+            prvalue_temps: FxHashSet::default(),
             expr_depth: 0,
             result_slots: Vec::new(),
             next_slot_offer: 0,
@@ -1328,7 +1365,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         {
             let sid = lowerer.compiler.classes[cid.0 as usize].struct_id;
             let base_cid_opt = lowerer.compiler.classes[cid.0 as usize].base_class;
-            let first_own = lowerer.compiler.classes[cid.0 as usize].first_own_hir_field_idx;
+            let cls_field_indices =
+                lowerer.compiler.classes[cid.0 as usize].field_hir_indices.clone();
             let cls_fields = lowerer.compiler.classes[cid.0 as usize].fields.clone();
             let this_pty = lowerer.symbols[tsym.0 as usize].ty;
 
@@ -1399,7 +1437,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
             // (3) Own data members in declaration order!
             for (fidx, (fname, fty, def_e)) in cls_fields.iter().enumerate() {
-                let hir_fidx = first_own + (fidx as u16);
+                let hir_fidx = cls_field_indices[fidx];
                 let mem_init = inits
                     .iter()
                     .find(|mi| mi.target.as_single_ident() == Some(fname.as_str()));

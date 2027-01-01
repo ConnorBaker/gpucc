@@ -6,11 +6,47 @@
 //! lane-element kinds (`SimdLaneKind`), sub-opcodes (`SimdUnaryOp`, `SimdBinOp`,
 //! `SimdTernaryOp`), lane indices, and 4-lane shuffle masks into `MirInst::aux: u16`.
 
+use rustc_hash::FxHashMap;
+
 use crate::algebra::SequentialBackend;
 use crate::c99_ext::eval_const_int_tokens;
 use crate::dyck::{analyze_delimiters, DyckTree};
+use crate::expr_ansv::{try_parse_type_slice, ParsedTypeSpec};
 use crate::hir::{HirBinOp, HirOp, HirOpId, HirOpKind, HirType, HirTypeTable, HirUnaryOp, TypeId};
 use crate::lexer::{TokKind, TokTable};
+
+/// Default LP64 (`aarch64` / `x86_64`) ABI alignment for bare `__attribute__((aligned))`.
+pub const DEFAULT_GNU_ALIGNED_BYTES: u32 = 16;
+
+/// Maximum supported explicit alignment (`256 MiB`, preventing `u32` stack-padding overflow).
+pub const MAX_SUPPORTED_ALIGNMENT: i128 = 1 << 28;
+
+/// Validate an explicit `aligned(N)` / `_Alignas(N)` / `alignas(N)` constant integer value:
+/// - `val == 0` is a no-op (`Ok(None)` per ISO C11 §6.7.5p6, ISO C++17 `[dcl.align]/4`, and GNU C);
+/// - `val < 0`, non-power-of-two, or `> MAX_SUPPORTED_ALIGNMENT` is rejected cleanly;
+/// - positive power-of-two `val` returns `Ok(Some(val as u32))`.
+pub fn validate_alignment_value(val: i128) -> Result<Option<u32>, String> {
+    if val < 0 {
+        return Err(format!(
+            "requested alignment `{val}` is negative (must be a power of two)"
+        ));
+    }
+    if val == 0 {
+        return Ok(None);
+    }
+    let u = val as u128;
+    if !u.is_power_of_two() {
+        return Err(format!(
+            "requested alignment `{val}` is not a power of two"
+        ));
+    }
+    if val > MAX_SUPPORTED_ALIGNMENT {
+        return Err(format!(
+            "requested alignment `{val}` exceeds maximum supported alignment ({MAX_SUPPORTED_ALIGNMENT})"
+        ));
+    }
+    Ok(Some(val as u32))
+}
 
 /// Canonical 128-bit (16-byte) SIMD lane layout.
 #[repr(u8)]
@@ -412,6 +448,112 @@ pub fn is_gnu_attribute_at(
     None
 }
 
+/// If `tokens[idx]` begins a C23 / C++11 `[[ ... ]]` attribute block, return the token index
+/// immediately past the closing `]]` in `O(1)` via `dyck.match_idx`.
+pub fn is_bracket_attribute_at(tokens: &TokTable, dyck: &DyckTree, idx: usize) -> Option<usize> {
+    if idx + 1 < tokens.len()
+        && tokens.kinds[idx] == TokKind::LBracket
+        && tokens.kinds[idx + 1] == TokKind::LBracket
+        && tokens.offsets[idx + 1] == tokens.offsets[idx] + 1
+    {
+        let outer_close = dyck.match_idx[idx] as usize;
+        let inner_close = dyck.match_idx[idx + 1] as usize;
+        if outer_close < tokens.len() && inner_close + 1 == outer_close {
+            return Some(outer_close + 1);
+        }
+    }
+    None
+}
+
+/// If `tokens[idx]` begins a C11 `_Alignas(...)` / `alignas(...)` specifier, return the token
+/// index immediately past the closing `)`.
+pub fn is_c11_alignas_at(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    idx: usize,
+) -> Option<usize> {
+    if idx + 1 < tokens.len()
+        && tokens.kinds[idx] == TokKind::Ident
+        && matches!(tokens.text(src, idx), "_Alignas" | "alignas" | "__alignas")
+        && tokens.kinds[idx + 1] == TokKind::LParen
+    {
+        let close = dyck.match_idx[idx + 1] as usize;
+        if close < tokens.len() {
+            return Some(close + 1);
+        }
+    }
+    None
+}
+
+/// Parse one C11 `_Alignas(Type)` or `_Alignas(const_expr)` specifier at `alignas_idx`.
+pub fn parse_c11_alignas_at(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    alignas_idx: usize,
+    types: Option<&HirTypeTable>,
+    out: &mut ParsedGnuDeclAttrs,
+) -> Result<usize, String> {
+    let lp = alignas_idx + 1;
+    let rp = dyck.match_idx[lp] as usize;
+    let (as_s, as_e) = (lp + 1, rp);
+    if as_s >= as_e {
+        return Err("expected type or constant expression inside `_Alignas(...)`".to_string());
+    }
+    if let Some(tbl) = types {
+        let known = tbl.known_type_names();
+        if let Some(spec) = try_parse_type_slice(src, tokens, as_s, as_e, &known) {
+            let mut tmp = tbl.clone();
+            let empty_subst = FxHashMap::default();
+            if let Ok(tid) = tmp.resolve_parsed_type(&spec, &empty_subst) {
+                let mut al = tmp.align_of(tid).max(1);
+                if let ParsedTypeSpec::Named(ref nm) = spec
+                    && let Some(&td_al) = tmp.typedef_alignments.get(nm)
+                {
+                    al = al.max(td_al);
+                }
+                out.aligned = Some(out.aligned.unwrap_or(1).max(al));
+                return Ok(rp + 1);
+            }
+        }
+        let raw_val = eval_const_int_tokens(src, tokens, dyck, as_s, as_e, tbl)?;
+        if let Some(al) = validate_alignment_value(i128::from(raw_val))? {
+            out.aligned = Some(out.aligned.unwrap_or(1).max(al));
+        }
+        return Ok(rp + 1);
+    }
+
+    // Fallback without a `HirTypeTable` (literal integer constant or simple negative literal).
+    let mut s = as_s;
+    let mut e = as_e;
+    while s + 1 < e
+        && tokens.kinds[s] == TokKind::LParen
+        && dyck.match_idx[s] as usize == e - 1
+    {
+        s += 1;
+        e -= 1;
+    }
+    if s + 2 == e && tokens.kinds[s] == TokKind::Minus && tokens.kinds[s + 1] == TokKind::IntLit {
+        let v = crate::expr_ansv::parse_int_literal(tokens.text(src, s + 1))?.bits as i128;
+        let _ = validate_alignment_value(-v)?;
+        return Ok(rp + 1);
+    }
+    if s + 1 == e && tokens.kinds[s] == TokKind::IntLit {
+        let v = crate::expr_ansv::parse_int_literal(tokens.text(src, s))?.bits as i128;
+        if let Some(al) = validate_alignment_value(v)? {
+            out.aligned = Some(out.aligned.unwrap_or(1).max(al));
+        }
+        return Ok(rp + 1);
+    }
+    let dummy_tbl = HirTypeTable::new();
+    let raw_val = eval_const_int_tokens(src, tokens, dyck, s, e, &dummy_tbl)?;
+    if let Some(al) = validate_alignment_value(i128::from(raw_val))? {
+        out.aligned = Some(out.aligned.unwrap_or(1).max(al));
+    }
+    Ok(rp + 1)
+}
+
 /// Declaration-level GNU attributes extracted from `__attribute__((...))` blocks.
 #[derive(Clone, Debug, Default)]
 pub struct ParsedGnuDeclAttrs {
@@ -466,6 +608,19 @@ pub fn parse_gnu_decl_attr_at(
     attr_idx: usize,
     out: &mut ParsedGnuDeclAttrs,
 ) -> Result<usize, String> {
+    parse_gnu_decl_attr_at_with_types(src, tokens, dyck, attr_idx, None, out)
+}
+
+/// Parse one `__attribute__((...))` block with optional `HirTypeTable` context for evaluating
+/// `aligned(sizeof(...))` / `aligned(__alignof__(...))` / `aligned(1 << 6)` expressions.
+pub fn parse_gnu_decl_attr_at_with_types(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    attr_idx: usize,
+    types: Option<&HirTypeTable>,
+    out: &mut ParsedGnuDeclAttrs,
+) -> Result<usize, String> {
     let lp_outer = attr_idx + 1;
     let rp_outer = dyck.match_idx[lp_outer] as usize;
     let (mut s, mut e) = (lp_outer + 1, rp_outer);
@@ -476,12 +631,51 @@ pub fn parse_gnu_decl_attr_at(
         s += 1;
         e -= 1;
     }
+    parse_attr_item_range(src, tokens, dyck, s, e, types, out)?;
+    Ok(rp_outer + 1)
+}
 
+/// Parse one C23 / C++11 `[[ ... ]]` attribute block starting at `bracket_idx`.
+pub fn parse_bracket_decl_attr_at_with_types(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    bracket_idx: usize,
+    types: Option<&HirTypeTable>,
+    out: &mut ParsedGnuDeclAttrs,
+) -> Result<usize, String> {
+    let outer_close = dyck.match_idx[bracket_idx] as usize;
+    let inner_close = dyck.match_idx[bracket_idx + 1] as usize;
+    parse_attr_item_range(src, tokens, dyck, bracket_idx + 2, inner_close, types, out)?;
+    Ok(outer_close + 1)
+}
+
+fn parse_attr_item_range(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    s: usize,
+    e: usize,
+    types: Option<&HirTypeTable>,
+    out: &mut ParsedGnuDeclAttrs,
+) -> Result<(), String> {
     let mut k = s;
     while k < e {
         if tokens.kinds[k] == TokKind::Comma {
             k += 1;
             continue;
+        }
+        // Skip C++17 `using gnu :` attribute namespace introducer.
+        if tokens.text(src, k) == "using"
+            && k + 2 < e
+            && tokens.kinds[k + 2] == TokKind::Colon
+        {
+            k += 3;
+            continue;
+        }
+        // Skip optional `gnu ::` / `__gnu__ ::` attribute namespace prefix.
+        if k + 2 < e && tokens.kinds[k + 1] == TokKind::ColonColon {
+            k += 2;
         }
         // Accept both identifiers AND keywords (`const`, `default`, ...) as attribute names.
         let raw_name = tokens.text(src, k);
@@ -501,7 +695,7 @@ pub fn parse_gnu_decl_attr_at(
             "gnu_inline" => out.is_gnu_inline = true,
             "packed" => out.is_packed = true,
             "aligned" => {
-                let al: u64 = if let Some((mut as_s, mut as_e)) = args_range {
+                let maybe_al: Option<u32> = if let Some((mut as_s, mut as_e)) = args_range {
                     while as_s + 1 < as_e
                         && tokens.kinds[as_s] == TokKind::LParen
                         && dyck.match_idx[as_s] as usize == as_e - 1
@@ -510,24 +704,26 @@ pub fn parse_gnu_decl_attr_at(
                         as_e -= 1;
                     }
                     if as_s == as_e {
-                        16
+                        Some(DEFAULT_GNU_ALIGNED_BYTES)
                     } else if as_s + 1 == as_e && tokens.kinds[as_s] == TokKind::IntLit {
-                        crate::expr_ansv::parse_int_literal(tokens.text(src, as_s))?.bits
+                        let bits =
+                            crate::expr_ansv::parse_int_literal(tokens.text(src, as_s))?.bits;
+                        validate_alignment_value(i128::from(bits))?
+                    } else if let Some(tbl) = types {
+                        let v = eval_const_int_tokens(src, tokens, dyck, as_s, as_e, tbl)?;
+                        validate_alignment_value(i128::from(v))?
                     } else {
-                        return Err(
-                            "`aligned` attribute argument must be a power-of-two integer constant <= 16"
-                                .to_string(),
-                        );
+                        let dummy_tbl = HirTypeTable::new();
+                        let v =
+                            eval_const_int_tokens(src, tokens, dyck, as_s, as_e, &dummy_tbl)?;
+                        validate_alignment_value(i128::from(v))?
                     }
                 } else {
-                    16
+                    Some(DEFAULT_GNU_ALIGNED_BYTES)
                 };
-                if al == 0 || !al.is_power_of_two() || al > 16 {
-                    return Err(format!(
-                        "unsupported `aligned({al})` attribute: only power-of-two alignments <= 16 are supported"
-                    ));
+                if let Some(al) = maybe_al {
+                    out.aligned = Some(out.aligned.unwrap_or(1).max(al));
                 }
-                out.aligned = Some(out.aligned.unwrap_or(1).max(al as u32));
             }
             "alias" => {
                 let (as_s, as_e) = args_range
@@ -608,12 +804,11 @@ pub fn parse_gnu_decl_attr_at(
         }
         k = next_k;
     }
-
-    Ok(rp_outer + 1)
+    Ok(())
 }
 
-/// Scan all top-level (`dyck.depth[idx] == base_depth`) `__attribute__((...))` blocks within
-/// `tokens[start..end]` and accumulate their declaration attributes.
+/// Scan all top-level (`dyck.depth[idx] == base_depth`) `__attribute__((...))`, `[[...]]`, and
+/// `_Alignas(...)` blocks within `tokens[start..end]` and accumulate their declaration attributes.
 pub fn scan_gnu_decl_attrs_in_range(
     src: &str,
     tokens: &TokTable,
@@ -622,16 +817,38 @@ pub fn scan_gnu_decl_attrs_in_range(
     end: usize,
     base_depth: u32,
 ) -> Result<ParsedGnuDeclAttrs, String> {
+    scan_gnu_decl_attrs_in_range_with_types(src, tokens, dyck, start, end, base_depth, None)
+}
+
+/// Type-aware variant of [`scan_gnu_decl_attrs_in_range`] evaluating `_Alignas(Type)`,
+/// `_Alignas(const_expr)`, and `aligned(const_expr)`.
+pub fn scan_gnu_decl_attrs_in_range_with_types(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    base_depth: u32,
+    types: Option<&HirTypeTable>,
+) -> Result<ParsedGnuDeclAttrs, String> {
     let mut out = ParsedGnuDeclAttrs::default();
     let mut i = start;
     while i < end {
-        if dyck.depth[i] == base_depth
-            && let Some(_after) = is_gnu_attribute_at(src, tokens, dyck, i)
-        {
-            i = parse_gnu_decl_attr_at(src, tokens, dyck, i, &mut out)?;
-        } else {
-            i += 1;
+        if dyck.depth[i] == base_depth {
+            if is_gnu_attribute_at(src, tokens, dyck, i).is_some() {
+                i = parse_gnu_decl_attr_at_with_types(src, tokens, dyck, i, types, &mut out)?;
+                continue;
+            }
+            if is_bracket_attribute_at(tokens, dyck, i).is_some() {
+                i = parse_bracket_decl_attr_at_with_types(src, tokens, dyck, i, types, &mut out)?;
+                continue;
+            }
+            if is_c11_alignas_at(src, tokens, dyck, i).is_some() {
+                i = parse_c11_alignas_at(src, tokens, dyck, i, types, &mut out)?;
+                continue;
+            }
         }
+        i += 1;
     }
     Ok(out)
 }
@@ -673,7 +890,8 @@ pub fn extract_vector_size_from_attr(
     Ok(vec_bytes)
 }
 
-/// Scan `tokens[start..end]` for GNU `__attribute__((...))` and `__extension__`.
+/// Scan `tokens[start..end]` for GNU `__attribute__((...))`, C23 `[[...]]`, C11 `_Alignas(...)`,
+/// and `__extension__`.
 /// Fast path (`O(N)`, zero allocations): returns `Ok((None, None))` when none appear.
 /// When present, evaluates any `vector_size(16)` attribute and returns a stripped
 /// `(TokTable, DyckTree)` over the remaining tokens.
@@ -690,10 +908,16 @@ pub fn scan_and_strip_gnu_attributes(
     while probe < end {
         if tokens.kinds[probe] == TokKind::Ident {
             let txt = tokens.text(src, probe);
-            if matches!(txt, "__attribute__" | "__attribute" | "__extension__") {
+            if matches!(
+                txt,
+                "__attribute__" | "__attribute" | "__extension__" | "_Alignas" | "alignas" | "__alignas"
+            ) {
                 has_any = true;
                 break;
             }
+        } else if is_bracket_attribute_at(tokens, dyck, probe).is_some() {
+            has_any = true;
+            break;
         }
         probe += 1;
     }
@@ -710,6 +934,14 @@ pub fn scan_and_strip_gnu_attributes(
                 vec_bytes = Some(vb);
             }
             i = after_attr.min(end);
+            continue;
+        }
+        if let Some(after_br) = is_bracket_attribute_at(tokens, dyck, i) {
+            i = after_br.min(end);
+            continue;
+        }
+        if let Some(after_al) = is_c11_alignas_at(src, tokens, dyck, i) {
+            i = after_al.min(end);
             continue;
         }
         if tokens.kinds[i] == TokKind::Ident && tokens.text(src, i) == "__extension__" {
@@ -942,6 +1174,40 @@ pub fn lower_vector_binary_op(
             }),
             vec_ty,
         )),
+        HirBinOp::Rem => {
+            if kind.is_float() {
+                return Err("cannot apply `%` modulo to floating-point SIMD vector".to_string());
+            }
+            let div_id = HirOpId(ops.len() as u32);
+            ops.push(HirOp {
+                kind: HirOpKind::Simd(HirSimdOp::Binary {
+                    op: SimdBinOp::Div,
+                    lhs,
+                    rhs,
+                    kind,
+                }),
+                ty: vec_ty,
+            });
+            let mul_id = HirOpId(ops.len() as u32);
+            ops.push(HirOp {
+                kind: HirOpKind::Simd(HirSimdOp::Binary {
+                    op: SimdBinOp::Mul,
+                    lhs: div_id,
+                    rhs,
+                    kind,
+                }),
+                ty: vec_ty,
+            });
+            Ok((
+                HirOpKind::Simd(HirSimdOp::Binary {
+                    op: SimdBinOp::Sub,
+                    lhs,
+                    rhs: mul_id,
+                    kind,
+                }),
+                vec_ty,
+            ))
+        }
         HirBinOp::BitAnd => Ok((
             HirOpKind::Simd(HirSimdOp::Binary {
                 op: SimdBinOp::And,
@@ -1648,7 +1914,7 @@ pub fn register_builtin_neon_types(types: &mut HirTypeTable) {
         ("float32x4_t", SimdLaneKind::F32x4),
         ("float64x2_t", SimdLaneKind::F64x2),
     ];
-    let mut q_tids: std::collections::HashMap<&str, TypeId> = std::collections::HashMap::new();
+    let mut q_tids: FxHashMap<&str, TypeId> = FxHashMap::default();
     for &(tname, kind) in q_specs {
         let vty = kind.intern_hir_type(types);
         types.typedefs.entry(tname.to_string()).or_insert(vty);

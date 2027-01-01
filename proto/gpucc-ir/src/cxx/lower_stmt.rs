@@ -1,6 +1,8 @@
 //! HIR Function, Statement, Constructor/Destructor, NRVO & Euler-Tour RAII Lowerer.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap as StdHashMap;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::{ConstIntKind, ConstVal};
@@ -66,14 +68,15 @@ pub(super) struct FuncLowerer<'a, B: ComputeBackend + Clone> {
     /// Pass 4 Tarjan-Vishkin Euler-Tour scope & AST parent forest!
     pub(super) ast_parents: Vec<u32>,
     pub(super) ast_is_scope: Vec<bool>,
-    pub(super) scope_vars: Vec<HashMap<String, LocalVar>>,
-    pub(super) scope_consts: Vec<HashMap<String, ConstVal>>,
-    pub(super) scope_aliases: Vec<HashMap<String, CxxType>>,
+    pub(super) scope_vars: Vec<FxHashMap<String, LocalVar>>,
+    pub(super) scope_consts: Vec<FxHashMap<String, ConstVal>>,
+    pub(super) scope_aliases: Vec<FxHashMap<String, CxxType>>,
+    pub(super) scope_alias_alignments: Vec<FxHashMap<String, (u32, bool)>>,
     /// Ordered RAII variables per lexical scope, destroyed in strict reverse construction order
     /// on scope exit, full-expression end (`[class.temporary]/4`), and `return`!
     pub(super) scope_raii: Vec<Vec<RaiiEntry>>,
     pub(super) loop_stack: Vec<LoopCtx>,
-    pub(super) prvalue_temps: HashSet<HirSymId>,
+    pub(super) prvalue_temps: FxHashSet<HirSymId>,
     pub(super) expr_depth: u32,
     pub(super) result_slots: Vec<ResultSlot>,
     pub(super) next_slot_offer: u32,
@@ -166,9 +169,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let id = HirScopeId(self.ast_parents.len() as u32);
         self.ast_parents.push(parent.map_or(NO_NODE, |p| p.0));
         self.ast_is_scope.push(true);
-        self.scope_vars.push(HashMap::new());
-        self.scope_consts.push(HashMap::new());
-        self.scope_aliases.push(HashMap::new());
+        self.scope_vars.push(FxHashMap::default());
+        self.scope_consts.push(FxHashMap::default());
+        self.scope_aliases.push(FxHashMap::default());
+        self.scope_alias_alignments.push(FxHashMap::default());
         self.scope_raii.push(Vec::new());
         id
     }
@@ -176,9 +180,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     pub(super) fn push_ast_leaf(&mut self, scope: HirScopeId) {
         self.ast_parents.push(scope.0);
         self.ast_is_scope.push(false);
-        self.scope_vars.push(HashMap::new());
-        self.scope_consts.push(HashMap::new());
-        self.scope_aliases.push(HashMap::new());
+        self.scope_vars.push(FxHashMap::default());
+        self.scope_consts.push(FxHashMap::default());
+        self.scope_aliases.push(FxHashMap::default());
+        self.scope_alias_alignments.push(FxHashMap::default());
         self.scope_raii.push(Vec::new());
     }
 
@@ -396,7 +401,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     pub(super) fn collect_constexpr_locals(
         &self,
         mut scope: HirScopeId,
-    ) -> HashMap<String, ConstVal> {
+    ) -> StdHashMap<String, ConstVal> {
         let mut map = self.subst_env.to_constexpr_locals();
         let mut chain = Vec::new();
         loop {
@@ -415,8 +420,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         map
     }
 
-    pub(super) fn collect_local_var_types(&self, mut scope: HirScopeId) -> HashMap<String, CxxType> {
-        let mut map = HashMap::new();
+    pub(super) fn collect_local_var_types(
+        &self,
+        mut scope: HirScopeId,
+    ) -> FxHashMap<String, CxxType> {
+        let mut map = FxHashMap::default();
         let mut chain = Vec::new();
         loop {
             chain.push(scope);
@@ -432,6 +440,182 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
         }
         map
+    }
+
+    pub(super) fn eval_align_specs_in_scope(
+        &mut self,
+        specs: &[CxxAlignSpec],
+        scope: HirScopeId,
+    ) -> Result<Option<u32>, String> {
+        let mut max_align: Option<u32> = None;
+        let mut push_align = |a: u32| {
+            max_align = Some(max_align.map_or(a, |prev| prev.max(a)));
+        };
+        for spec in specs {
+            match spec {
+                CxxAlignSpec::DefaultGnu => {
+                    push_align(crate::simd::DEFAULT_GNU_ALIGNED_BYTES);
+                }
+                CxxAlignSpec::Expr(e) => {
+                    let val = self.eval_constexpr_in_scope(e, scope)?.as_i128()?;
+                    if let Some(a) = crate::simd::validate_alignment_value(val)? {
+                        push_align(a);
+                    }
+                }
+                CxxAlignSpec::Type(te) => {
+                    if let CxxTypeExpr::Named(qn) = te
+                        && let Some(single) = qn.as_single_ident()
+                    {
+                        if let Some(&(_, val)) = self.subst_env.nttps.get(single) {
+                            if let Some(a) = crate::simd::validate_alignment_value(val)? {
+                                push_align(a);
+                            }
+                            continue;
+                        }
+                        if let Some(cv) = self.lookup_local_const(single, scope) {
+                            let val = cv.as_i128()?;
+                            if let Some(a) = crate::simd::validate_alignment_value(val)? {
+                                push_align(a);
+                            }
+                            continue;
+                        }
+                    }
+                    match self.resolve_local_or_global_type_with_align(te, scope) {
+                        Ok((ty, eff_a)) => {
+                            if ty.is_void() || matches!(ty.unqualified(), CxxType::Function(_)) {
+                                return Err(
+                                    "`alignas` cannot be applied to incomplete or function type"
+                                        .to_string(),
+                                );
+                            }
+                            push_align(eff_a.max(1));
+                        }
+                        Err(type_err) => {
+                            if let CxxTypeExpr::Named(qn) = te
+                                && let Ok(cv) =
+                                    self.eval_constexpr_in_scope(&CxxExpr::Name(qn.clone()), scope)
+                            {
+                                let val = cv.as_i128()?;
+                                if let Some(a) = crate::simd::validate_alignment_value(val)? {
+                                    push_align(a);
+                                }
+                                continue;
+                            }
+                            return Err(type_err);
+                        }
+                    }
+                }
+                CxxAlignSpec::PackType(_) | CxxAlignSpec::PackExpr(_) => {
+                    if let Some(a) = self.compiler.eval_align_specs(
+                        std::slice::from_ref(spec),
+                        &self.ns_path,
+                        self.enclosing_class,
+                        &self.subst_env,
+                    )? {
+                        push_align(a);
+                    }
+                }
+            }
+        }
+        Ok(max_align)
+    }
+
+    pub(super) fn resolve_local_or_global_type_with_align(
+        &mut self,
+        texpr: &CxxTypeExpr,
+        scope: HirScopeId,
+    ) -> Result<(CxxType, u32), String> {
+        match texpr {
+            CxxTypeExpr::Const(i) => {
+                let (t, a) = self.resolve_local_or_global_type_with_align(i, scope)?;
+                Ok((t.with_const(), a))
+            }
+            CxxTypeExpr::Volatile(i) => {
+                let (t, a) = self.resolve_local_or_global_type_with_align(i, scope)?;
+                Ok((t.with_volatile(), a))
+            }
+            CxxTypeExpr::Attributed {
+                inner,
+                is_packed,
+                align_specs,
+            } => {
+                let (mut t, base_a) = self.resolve_local_or_global_type_with_align(inner, scope)?;
+                let mut eff = if *is_packed { 1 } else { base_a };
+                if let Some(req_a) = self.eval_align_specs_in_scope(align_specs, scope)? {
+                    eff = if *is_packed { req_a } else { eff.max(req_a) };
+                    t = self
+                        .compiler
+                        .apply_alias_alignment_to_type(t, eff, *is_packed);
+                }
+                Ok((t, eff))
+            }
+            CxxTypeExpr::Array(elem_e, _) => {
+                let ty = self.resolve_local_or_global_type(texpr, scope)?;
+                let (elem_ty, elem_a) =
+                    self.resolve_local_or_global_type_with_align(elem_e, scope)?;
+                let elem_h = elem_ty.to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let elem_sz = self.compiler.types.size_of(elem_h).max(1);
+                if elem_a > 1 && elem_sz % elem_a != 0 {
+                    return Err(format!(
+                        "alignment of array elements ({elem_a}) is greater than element size ({elem_sz})"
+                    ));
+                }
+                let hty = ty.non_ref().to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let nat_a = self.compiler.types.align_of(hty).max(1);
+                Ok((ty, nat_a.max(elem_a)))
+            }
+            CxxTypeExpr::Named(qn) => {
+                if let Some(single) = qn.as_single_ident() {
+                    let mut s = scope;
+                    loop {
+                        if let Some(t) = self.scope_aliases[s.0 as usize].get(single).cloned() {
+                            let hty = t.non_ref().to_hir_type(
+                                &mut self.compiler.types,
+                                &self.compiler.classes,
+                                &self.compiler.enums,
+                            );
+                            let nat_a = self.compiler.types.align_of(hty).max(1);
+                            if let Some(&(al, allow_under)) =
+                                self.scope_alias_alignments[s.0 as usize].get(single)
+                            {
+                                let eff = if allow_under { al } else { nat_a.max(al) };
+                                return Ok((t, eff));
+                            }
+                            return Ok((t, nat_a));
+                        }
+                        let p = self.ast_parents[s.0 as usize];
+                        if p == NO_NODE {
+                            break;
+                        }
+                        s = HirScopeId(p);
+                    }
+                }
+                self.compiler.resolve_type_with_effective_align(
+                    texpr,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                )
+            }
+            _ => {
+                let ty = self.resolve_local_or_global_type(texpr, scope)?;
+                let hty = ty.non_ref().to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let nat_a = self.compiler.types.align_of(hty).max(1);
+                Ok((ty, nat_a))
+            }
+        }
     }
 
     pub(super) fn resolve_local_or_global_type(
@@ -462,6 +646,53 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     other => Ok(CxxType::RValueRef(Box::new(other))),
                 }
             }
+            CxxTypeExpr::Array(elem_e, opt_len) => {
+                let (elem_t, elem_a) =
+                    self.resolve_local_or_global_type_with_align(elem_e, scope)?;
+                if elem_t.is_void() || elem_t.is_ref() || matches!(elem_t, CxxType::Function(_)) {
+                    return Err(
+                        "cannot form array of void, reference, or function type".to_string(),
+                    );
+                }
+                let elem_h = elem_t.to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let elem_sz = self.compiler.types.size_of(elem_h).max(1);
+                if elem_a > 1 && elem_sz % elem_a != 0 {
+                    return Err(format!(
+                        "alignment of array elements ({elem_a}) is greater than element size ({elem_sz})"
+                    ));
+                }
+                let n = if let Some(len_e) = opt_len {
+                    let v = self.eval_constexpr_in_scope(len_e, scope)?.as_i64()?;
+                    if v <= 0 {
+                        return Err(format!("non-positive array bound {v}"));
+                    }
+                    if v > i64::from(i32::MAX) {
+                        return Err(format!("array bound {v} is too large"));
+                    }
+                    if u64::from(elem_sz).saturating_mul(v as u64) > u64::from(i32::MAX as u32) {
+                        return Err(format!("size of array of {v} elements is too large"));
+                    }
+                    v as u32
+                } else {
+                    0
+                };
+                Ok(CxxType::Array(Box::new(elem_t), n))
+            }
+            CxxTypeExpr::VectorBytes { elem, bytes } => {
+                let elem_t = self.resolve_local_or_global_type(elem, scope)?;
+                let n = self.eval_constexpr_in_scope(bytes, scope)?.as_i128()?;
+                if !(1..=i128::from(u32::MAX)).contains(&n) {
+                    return Err(format!("invalid SIMD `vector_size({n})`"));
+                }
+                self.compiler.apply_cxx_vector_size(elem_t, n as u32)
+            }
+            CxxTypeExpr::Attributed { .. } => Ok(self
+                .resolve_local_or_global_type_with_align(texpr, scope)?
+                .0),
             CxxTypeExpr::Decltype {
                 expr,
                 is_parenthesized_id,
@@ -730,7 +961,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return;
         };
         let sid = self.compiler.classes[cid.0 as usize].struct_id;
-        let first_own = self.compiler.classes[cid.0 as usize].first_own_hir_field_idx;
+        let cls_field_indices = self.compiler.classes[cid.0 as usize].field_hir_indices.clone();
         let cls_fields = self.compiler.classes[cid.0 as usize].fields.clone();
         let this_pty = self.symbols[tsym.0 as usize].ty;
 
@@ -748,7 +979,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     &HirLValue::Field {
                         base: this_ptr,
                         struct_id: sid,
-                        field_idx: first_own + (fidx as u16),
+                        field_idx: cls_field_indices[fidx],
                         is_arrow: true,
                     },
                     f_hir,
@@ -947,7 +1178,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(());
         }
         let sid = self.compiler.classes[cid.0 as usize].struct_id;
-        let first_own = self.compiler.classes[cid.0 as usize].first_own_hir_field_idx;
+        let cls_field_indices = self.compiler.classes[cid.0 as usize].field_hir_indices.clone();
         let first = self.compiler.classes[cid.0 as usize].fields.first().cloned();
         let Some((_, fty, _)) = first else {
             return Err(format!(
@@ -961,7 +1192,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 target: HirLValue::Field {
                     base: dest_ptr,
                     struct_id: sid,
-                    field_idx: first_own,
+                    field_idx: cls_field_indices[0],
                     is_arrow: true,
                 },
                 value,
@@ -1044,7 +1275,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.emit_store_vptr(dest_ptr, cid, scope, out);
             }
             let sid = self.compiler.classes[cid.0 as usize].struct_id;
-            let first_own = self.compiler.classes[cid.0 as usize].first_own_hir_field_idx;
+            let cls_field_indices =
+                self.compiler.classes[cid.0 as usize].field_hir_indices.clone();
             let cls_fields = self.compiler.classes[cid.0 as usize].fields.clone();
             for (fidx, (_, fty, _)) in cls_fields.iter().enumerate() {
                 if fty.is_ref() {
@@ -1054,10 +1286,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     continue;
                 };
                 let f_hir = self.compiler.classes[fcid.0 as usize].hir_ty;
+                let hir_fidx = cls_field_indices[fidx];
                 let field_of = |base: HirOpId| HirLValue::Field {
                     base,
                     struct_id: sid,
-                    field_idx: first_own + (fidx as u16),
+                    field_idx: hir_fidx,
                     is_arrow: true,
                 };
                 let f_dest = self.address_of_lvalue(&field_of(dest_ptr), f_hir);
@@ -1626,6 +1859,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             &self.compiler.classes,
             &self.compiler.enums,
         );
+        if target_cxx.vector_info().is_some() || val.cxx_ty.vector_info().is_some() {
+            return self.coerce_hir_op(val.op, target_hir);
+        }
         if target_cxx.is_bool() {
             let b32 = self.to_cond_op(val);
             return self.coerce_hir_op(b32, HirTypeTable::I8);
@@ -1706,8 +1942,41 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
                 Ok(out)
             }
-            CxxStmt::UsingAlias { name, target } => {
-                let resolved = self.resolve_local_or_global_type(target, scope)?;
+            CxxStmt::UsingAlias {
+                name,
+                target,
+                align_specs,
+                allow_underalign,
+            } => {
+                let (mut resolved, target_eff_a) =
+                    self.resolve_local_or_global_type_with_align(target, scope)?;
+                let hty = resolved.non_ref().to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let nat_a = self.compiler.types.align_of(hty).max(1);
+                let mut eff_a = target_eff_a;
+                let mut allow_under = *allow_underalign || eff_a < nat_a;
+                if let Some(req_a) = self.eval_align_specs_in_scope(align_specs, scope)? {
+                    eff_a = if *allow_underalign {
+                        req_a
+                    } else {
+                        eff_a.max(req_a)
+                    };
+                    allow_under |= *allow_underalign;
+                    resolved = self.compiler.apply_alias_alignment_to_type(
+                        resolved,
+                        eff_a,
+                        *allow_underalign,
+                    );
+                }
+                if eff_a != nat_a {
+                    self.scope_alias_alignments[scope.0 as usize]
+                        .insert(name.clone(), (eff_a, allow_under));
+                } else {
+                    self.scope_alias_alignments[scope.0 as usize].remove(name);
+                }
                 self.scope_aliases[scope.0 as usize].insert(name.clone(), resolved.clone());
                 self.subst_env.types.insert(name.clone(), resolved);
                 Ok(Vec::new())
@@ -2005,8 +2274,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 ty,
                 name,
                 array_dims,
+                align_specs,
                 init,
-            } => self.lower_var_decl(*is_constexpr, *storage, ty, name, array_dims, init, scope),
+            } => self.lower_var_decl(
+                *is_constexpr,
+                *storage,
+                ty,
+                name,
+                array_dims,
+                align_specs,
+                init,
+                scope,
+            ),
             CxxStmt::Expr(e) => {
                 // ISO C++ `[class.temporary]`: every temporary materialized inside a full-expression
                 // statement is destroyed at the `;` in strict reverse construction order!
@@ -2570,20 +2849,29 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         ty_expr: &CxxTypeExpr,
         name: &str,
         array_dims: &[Option<CxxExpr>],
+        align_specs: &[CxxAlignSpec],
         init: &VarInit,
         scope: HirScopeId,
     ) -> Result<Vec<HirStmtId>, String> {
         let mut out = Vec::new();
+        let explicit_var_align = self.eval_align_specs_in_scope(align_specs, scope)?;
 
         // 0. Dynamic CUDA shared memory: `extern __shared__ T smem[];`
         if storage == CxxVarStorage::SharedExternDynamic {
-            let elem_ty = self.resolve_local_or_global_type(ty_expr, scope)?;
+            let (elem_ty, elem_eff_align) =
+                self.resolve_local_or_global_type_with_align(ty_expr, scope)?;
             let elem_hir = elem_ty.to_hir_type(
                 &mut self.compiler.types,
                 &self.compiler.classes,
                 &self.compiler.enums,
             );
-            let align = self.compiler.types.align_of(elem_hir).max(16);
+            let align = self
+                .compiler
+                .types
+                .align_of(elem_hir)
+                .max(elem_eff_align)
+                .max(explicit_var_align.unwrap_or(1))
+                .max(16);
             let ptr_hir = self.compiler.types.intern_ptr(elem_hir);
             let sym = self.declare_sym_with_storage(
                 name.to_string(),
@@ -2610,7 +2898,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         // 1. Local fixed-size stack or `__shared__` array `T arr[N]` / `T mat[M][N]`!
         if !array_dims.is_empty() {
-            let elem_ty = self.resolve_local_or_global_type(ty_expr, scope)?;
+            let (elem_ty, elem_eff_align) =
+                self.resolve_local_or_global_type_with_align(ty_expr, scope)?;
+            if elem_ty.is_void() || elem_ty.is_ref() || matches!(elem_ty, CxxType::Function(_)) {
+                return Err("cannot form array of void, reference, or function type".to_string());
+            }
             let locals = self.collect_constexpr_locals(scope);
             let mut resolved_dims: Vec<u32> = Vec::with_capacity(array_dims.len());
             for (d_idx, opt_dim) in array_dims.iter().enumerate() {
@@ -2628,6 +2920,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     if n <= 0 {
                         return Err(format!("invalid array dimension {n} on `{name}`"));
                     }
+                    if n > i64::from(i32::MAX) {
+                        return Err(format!("array dimension {n} on `{name}` is too large"));
+                    }
                     resolved_dims.push(n as u32);
                 } else if d_idx == 0
                     && let VarInit::Copy(CxxExpr::InitList(elems)) = init
@@ -2644,6 +2939,19 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 &self.compiler.classes,
                 &self.compiler.enums,
             );
+            let elem_sz = self.compiler.types.size_of(elem_hir).max(1);
+            if elem_eff_align > 1 && elem_sz % elem_eff_align != 0 {
+                return Err(format!(
+                    "alignment of array elements ({elem_eff_align}) is greater than element size ({elem_sz})"
+                ));
+            }
+            let mut total_bytes = u64::from(elem_sz);
+            for &d in &resolved_dims {
+                total_bytes = total_bytes.saturating_mul(u64::from(d));
+            }
+            if total_bytes > u64::from(i32::MAX as u32) {
+                return Err(format!("size of array `{name}` is too large"));
+            }
             let mut cur_hir = elem_hir;
             let mut cur_cxx = elem_ty.clone();
             for &d in resolved_dims.iter().rev() {
@@ -2651,10 +2959,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 cur_cxx = CxxType::Array(Box::new(cur_cxx), d);
             }
 
+            let nat_align = self.compiler.types.align_of(cur_hir).max(1);
+            let eff_align = nat_align
+                .max(elem_eff_align)
+                .max(explicit_var_align.unwrap_or(1));
             let hir_storage = if storage == CxxVarStorage::SharedStatic {
                 let byte_size = self.compiler.types.size_of(cur_hir).max(1);
-                let align = self.compiler.types.align_of(elem_hir).max(4);
+                let align = eff_align.max(4);
                 HirVarStorage::SharedStatic { byte_size, align }
+            } else if eff_align > nat_align {
+                HirVarStorage::AutoAligned { align: eff_align }
             } else {
                 HirVarStorage::Auto
             };
@@ -2740,8 +3054,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
                 let init_scope = self.push_scope(Some(scope));
                 for (idx, item_e) in elems.iter().take(total_len).enumerate() {
-                    let iv = self.lower_expr(item_e, init_scope, &mut out)?;
-                    let coerced = self.coerce_cxx_scalar(&iv, &elem_ty);
+                    let coerced = self.lower_and_coerce_nonclass_init(
+                        item_e,
+                        &elem_ty,
+                        init_scope,
+                        &mut out,
+                    )?;
                     let base_op = self.push_op(HirOpKind::Var(sym), cur_hir);
                     let idx_op = self.push_op(HirOpKind::ConstInt(idx as i64), HirTypeTable::I64);
                     out.push(self.push_stmt(
@@ -2775,14 +3093,21 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         // 1b. Scalar/struct static CUDA `__shared__ T s_var;`
         if storage == CxxVarStorage::SharedStatic {
-            let var_ty = self.resolve_local_or_global_type(ty_expr, scope)?;
+            let (var_ty, type_eff_align) =
+                self.resolve_local_or_global_type_with_align(ty_expr, scope)?;
             let hir_ty = var_ty.to_hir_type(
                 &mut self.compiler.types,
                 &self.compiler.classes,
                 &self.compiler.enums,
             );
             let byte_size = self.compiler.types.size_of(hir_ty).max(1);
-            let align = self.compiler.types.align_of(hir_ty).max(4);
+            let align = self
+                .compiler
+                .types
+                .align_of(hir_ty)
+                .max(type_eff_align)
+                .max(explicit_var_align.unwrap_or(1))
+                .max(4);
             let sym = self.declare_sym_with_storage(
                 name.to_string(),
                 hir_ty,
@@ -2928,6 +3253,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 &resolved_te,
                 name,
                 array_dims,
+                align_specs,
                 init,
                 scope,
             );
@@ -3018,13 +3344,28 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 &self.compiler.classes,
                 &self.compiler.enums,
             );
+            let nat_align = self.compiler.types.align_of(hir_ty).max(1);
+            let eff_align = nat_align.max(explicit_var_align.unwrap_or(1));
+            let auto_storage = if eff_align > nat_align {
+                HirVarStorage::AutoAligned { align: eff_align }
+            } else {
+                HirVarStorage::Auto
+            };
             if let CxxType::Class(dcid) = *deduced.unqualified() {
-                let sym = if let Some(tmp_sym) = self.adopt_prvalue_temp(&rhs) {
+                let sym = if eff_align <= nat_align
+                    && let Some(tmp_sym) = self.adopt_prvalue_temp(&rhs)
+                {
                     self.hoist_raii_sym_to_scope(tmp_sym, scope);
                     self.emit_scope_exit_raii(init_expr_scope, &mut out);
                     tmp_sym
                 } else {
-                    let sym = self.declare_raw_sym(name.to_string(), hir_ty, scope, false);
+                    let sym = self.declare_sym_with_storage(
+                        name.to_string(),
+                        hir_ty,
+                        scope,
+                        false,
+                        auto_storage,
+                    );
                     out.push(self.push_stmt(HirStmt::VarDecl { sym, init: None }, scope));
                     let dest_ptr = self.addr_of_sym(sym);
                     self.convert_construct_class_at(dest_ptr, dcid, &rhs, init_expr_scope, &mut out)?;
@@ -3046,7 +3387,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 );
                 return Ok(out);
             }
-            let sym = self.declare_raw_sym(name.to_string(), hir_ty, scope, false);
+            let sym = self.declare_sym_with_storage(
+                name.to_string(),
+                hir_ty,
+                scope,
+                false,
+                auto_storage,
+            );
             let coerced = self.coerce_cxx_scalar(&rhs, &deduced);
             out.push(self.push_stmt(
                 HirStmt::VarDecl {
@@ -3071,7 +3418,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(out);
         }
 
-        let var_ty = self.resolve_local_or_global_type(ty_expr, scope)?;
+        let (var_ty, type_eff_align) =
+            self.resolve_local_or_global_type_with_align(ty_expr, scope)?;
 
         // 4. Reference variable declaration `T& r = lval;` / `const T& cr = expr;` / `T&& rr = expr;`
         //    with ISO C++ `[class.temporary]/6` lifetime extension to `scope`!
@@ -3133,7 +3481,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         // 5. Class / Struct local variable (with NRVO, C++17 guaranteed copy elision, full-expr temp cleanup, and RAII!)
         if let CxxType::Class(cid) = *var_ty.unqualified() {
-            let is_nrvo = !self.nrvo_active
+            let hir_ty = self.compiler.classes[cid.0 as usize].hir_ty;
+            let nat_align = self.compiler.types.align_of(hir_ty).max(1);
+            let eff_align = nat_align
+                .max(type_eff_align)
+                .max(explicit_var_align.unwrap_or(1));
+            let is_nrvo = eff_align <= nat_align
+                && !self.nrvo_active
                 && self.body_root_scope == Some(scope)
                 && self.nrvo_candidate.as_deref() == Some(name)
                 && self.sret_sym.is_some()
@@ -3208,8 +3562,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 return Ok(out);
             }
 
-            let hir_ty = self.compiler.classes[cid.0 as usize].hir_ty;
-            let sym = self.declare_raw_sym(name.to_string(), hir_ty, scope, false);
+            let cls_storage = if eff_align > nat_align {
+                HirVarStorage::AutoAligned { align: eff_align }
+            } else {
+                HirVarStorage::Auto
+            };
+            let sym =
+                self.declare_sym_with_storage(name.to_string(), hir_ty, scope, false, cls_storage);
             self.symbols[sym.0 as usize].address_taken = true;
             let init_expr_scope = self.push_scope(Some(scope));
 
@@ -3281,12 +3640,106 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(out);
         }
 
+        // 5b. 128-bit SIMD Vector local variable (`float32x4_t`, `__m128`, `__m128i`, `__m128d`, etc.)
+        if var_ty.vector_info().is_some() {
+            let hir_ty = var_ty.to_hir_type(
+                &mut self.compiler.types,
+                &self.compiler.classes,
+                &self.compiler.enums,
+            );
+            let nat_align = self.compiler.types.align_of(hir_ty).max(1);
+            let eff_align = if type_eff_align < nat_align && explicit_var_align.is_none() {
+                type_eff_align
+            } else {
+                nat_align
+                    .max(type_eff_align)
+                    .max(explicit_var_align.unwrap_or(1))
+            };
+            let vec_storage = if eff_align != nat_align {
+                HirVarStorage::AutoAligned { align: eff_align }
+            } else {
+                HirVarStorage::Auto
+            };
+            let init_expr_scope = self.push_scope(Some(scope));
+            let init_op = match init {
+                VarInit::None => None,
+                VarInit::Copy(CxxExpr::InitList(raw_elems)) => {
+                    let elems = self.expand_init_list_elems(raw_elems)?;
+                    Some(self.build_cxx_vector_init_op(
+                        &var_ty,
+                        &elems,
+                        true,
+                        init_expr_scope,
+                        &mut out,
+                    )?)
+                }
+                VarInit::DirectBraces(args) => {
+                    let elems = self.compiler.expand_call_args(args, &self.subst_env)?;
+                    Some(self.build_cxx_vector_init_op(
+                        &var_ty,
+                        &elems,
+                        true,
+                        init_expr_scope,
+                        &mut out,
+                    )?)
+                }
+                VarInit::DirectParens(args) => {
+                    let elems = self.compiler.expand_call_args(args, &self.subst_env)?;
+                    Some(self.build_cxx_vector_init_op(
+                        &var_ty,
+                        &elems,
+                        false,
+                        init_expr_scope,
+                        &mut out,
+                    )?)
+                }
+                VarInit::Copy(e) => {
+                    let mut v = self.lower_expr(e, init_expr_scope, &mut out)?;
+                    if let Some(conv) =
+                        self.try_apply_user_conversion_op(&v, &var_ty, init_expr_scope, &mut out)?
+                    {
+                        v = conv;
+                    }
+                    Some(self.coerce_cxx_scalar(&v, &var_ty))
+                }
+            };
+            let sym =
+                self.declare_sym_with_storage(name.to_string(), hir_ty, scope, false, vec_storage);
+            out.push(self.push_stmt(
+                HirStmt::VarDecl { sym, init: init_op },
+                scope,
+            ));
+            self.emit_scope_exit_raii(init_expr_scope, &mut out);
+            self.register_local_var(
+                scope,
+                name.to_string(),
+                LocalVar {
+                    sym,
+                    cxx_ty: var_ty,
+                    is_ref_storage: false,
+                    is_indirect_val_param: false,
+                    is_nrvo_sret: false,
+                    is_array_ptr: false,
+                },
+            );
+            return Ok(out);
+        }
+
         // 6. Scalar / Pointer / MemberPtr / Enum local variable
         let hir_ty = var_ty.to_hir_type(
             &mut self.compiler.types,
             &self.compiler.classes,
             &self.compiler.enums,
         );
+        let nat_align = self.compiler.types.align_of(hir_ty).max(1);
+        let eff_align = nat_align
+            .max(type_eff_align)
+            .max(explicit_var_align.unwrap_or(1));
+        let scalar_storage = if eff_align > nat_align {
+            HirVarStorage::AutoAligned { align: eff_align }
+        } else {
+            HirVarStorage::Auto
+        };
         let init_expr_scope = self.push_scope(Some(scope));
         let expected_pmf_ft = match var_ty.unqualified() {
             CxxType::MemberPtr { member_ty, .. } => match member_ty.as_ref() {
@@ -3347,7 +3800,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
         };
-        let sym = self.declare_raw_sym(name.to_string(), hir_ty, scope, false);
+        let sym =
+            self.declare_sym_with_storage(name.to_string(), hir_ty, scope, false, scalar_storage);
         out.push(self.push_stmt(
             HirStmt::VarDecl { sym, init: init_op },
             scope,

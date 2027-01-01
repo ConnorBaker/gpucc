@@ -10,17 +10,18 @@
 //!   lexical scope indexing.
 //! - Cross-Module Radix-Deduplicated C++ Template Monomorphization (`template<typename T>`).
 
-use std::collections::HashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::{
     decode_concatenated_string_tokens, deduce_unsized_array_bound, default_variadic_arg_type,
     enum_head_has_inline_body, eval_const_int_tokens, eval_offsetof_designator,
-    infer_typeof_expr_src, parse_aggregate_members, parse_c99_declarator,
-    parse_c99_param_declarator, parse_enum_def, parse_globals_with_base,
-    parse_local_static_global, parse_sub_declarator_with_base, parse_top_level_global,
-    parse_typedef_decl, promote_c99_integer, resolve_builtin_c99_type, split_brace_init_items,
-    split_item_designator_eq, usual_arithmetic_type, BitIntrinsicKind,
+    import_type_from_table, infer_typeof_expr_src, lookup_leading_typedef_alignment,
+    parse_aggregate_members, parse_c99_declarator, parse_c99_param_declarator, parse_enum_def,
+    parse_globals_with_base, parse_local_static_global, parse_sub_declarator_with_base,
+    parse_top_level_global, parse_typedef_decl, prepend_agg_layout_attrs, promote_c99_integer,
+    resolve_builtin_c99_type, split_brace_init_items, split_item_designator_eq,
+    try_match_agg_inline_def, usual_arithmetic_type, BitIntrinsicKind,
 };
 use crate::cuda_abi::{
     lookup_builtin_cuda_constant, parse_inline_ptx_asm_spans, resolve_builtin_cudart_host_func,
@@ -211,22 +212,25 @@ pub struct HirTypeTable {
     pub types: Vec<HirType>,
     pub structs: Vec<HirStructDef>,
     pub fn_sigs: Vec<HirFnSig>,
-    pub typedefs: HashMap<String, TypeId>,
-    pub enum_consts: HashMap<String, i64>,
-    pub enum_const_types: HashMap<String, TypeId>,
-    pub enum_underlying: HashMap<String, TypeId>,
-    enum_tags: std::collections::HashSet<String>,
-    struct_by_name: HashMap<String, StructId>,
-    union_by_name: HashMap<String, StructId>,
-    struct_type_ids: HashMap<StructId, TypeId>,
-    ptr_cache: HashMap<TypeId, TypeId>,
-    array_cache: HashMap<(TypeId, u32), TypeId>,
-    vector_cache: HashMap<(TypeId, u8), TypeId>,
-    fn_ptr_cache: HashMap<HirFnSig, TypeId>,
+    pub typedefs: FxHashMap<String, TypeId>,
+    /// Explicit over-alignment `N` attached to non-aggregate typedef aliases
+    /// (`typedef T Alias __attribute__((aligned(N)))`).
+    pub typedef_alignments: FxHashMap<String, u32>,
+    pub enum_consts: FxHashMap<String, i64>,
+    pub enum_const_types: FxHashMap<String, TypeId>,
+    pub enum_underlying: FxHashMap<String, TypeId>,
+    enum_tags: FxHashSet<String>,
+    struct_by_name: FxHashMap<String, StructId>,
+    union_by_name: FxHashMap<String, StructId>,
+    struct_type_ids: FxHashMap<StructId, TypeId>,
+    ptr_cache: FxHashMap<TypeId, TypeId>,
+    array_cache: FxHashMap<(TypeId, u32), TypeId>,
+    vector_cache: FxHashMap<(TypeId, u8), TypeId>,
+    fn_ptr_cache: FxHashMap<HirFnSig, TypeId>,
     /// Declared value symbols (globals / in-scope locals) mapped to their `TypeId` for unevaluated `sizeof(expr)` inside compile-time constant expressions.
-    pub value_sym_types: HashMap<String, TypeId>,
+    pub value_sym_types: FxHashMap<String, TypeId>,
     /// Declared function return types for unevaluated `sizeof(fn(...))` inside constant expressions.
-    pub func_ret_types: HashMap<String, TypeId>,
+    pub func_ret_types: FxHashMap<String, TypeId>,
     /// AAPCS64 32-byte `struct __va_list` (`void *__stack, *__gr_top, *__vr_top; int __gr_offs, __vr_offs;`).
     pub va_list_aarch64_ty: TypeId,
     /// System V AMD64 24-byte `__va_list_tag[1]` (`HirType::Array { elem: Struct(__va_list_tag), len: 1 }`).
@@ -242,23 +246,22 @@ pub struct HirTypeTable {
     /// x86-64 SysV `long double`: x87 80-bit extended precision in 16 bytes. Only its size and
     /// alignment are modelled; every value use is a compile error (never a silent `double`).
     pub long_double_x87_ty: TypeId,
-    /// Aggregates whose layout was changed by `packed` / `aligned(N)` (directly or through a
-    /// by-value member). Their memory layout is exact, but the by-value parameter / return ABI of
-    /// such types (SysV `MEMORY` class for unaligned fields, 16-byte-aligned argument slots) is not
-    /// implemented, so passing or returning them by value is rejected instead of miscompiled.
-    pub abi_irregular_structs: std::collections::HashSet<StructId>,
+    /// Aggregates holding a `long double` or 128-bit SIMD vector (AAPCS64 HFA/HVA or SysV X87/`SSEUP`),
+    /// whose C by-value calling convention is rejected instead of miscompiled.
+    pub abi_irregular_structs: FxHashSet<StructId>,
+    /// Aggregates with `align > 8` (over-aligned structs/unions) whose variadic `va_arg` extraction
+    /// convention is rejected cleanly.
+    pub va_arg_irregular_structs: FxHashSet<StructId>,
     /// Packed structs that place at least one regular member at a non-naturally-aligned byte offset
     /// (SysV AMD64 §3.2.3 class `MEMORY`; rejected inside GPU device kernels).
-    pub unaligned_packed_structs: std::collections::HashSet<StructId>,
+    pub unaligned_packed_structs: FxHashSet<StructId>,
     /// Packed structs/unions containing at least one `__attribute__((packed))` bit-field
     /// (SysV AMD64 §3.2.3 class `INTEGER`; rejected inside GPU device kernels).
-    pub packed_bitfield_structs: std::collections::HashSet<StructId>,
+    pub packed_bitfield_structs: FxHashSet<StructId>,
     /// `typedef T Name __attribute__((aligned(N)))` aliases of non-aggregate types whose alignment
-    /// differs from `T`'s: `gpucc-ir` has no over/under-aligned scalar types, so any use is an error.
-    pub poisoned_typedefs: HashMap<String, String>,
-    /// Aggregate definitions whose requested layout `gpucc-ir` refuses to emit (a `packed`
-    /// attribute that moves a member to an unaligned offset). Non-empty means the translation unit
-    /// is rejected: see `lower_sources_to_hir_prelexed`.
+    /// is under-aligned below `T`'s natural alignment.
+    pub poisoned_typedefs: FxHashMap<String, String>,
+    /// Aggregate definitions whose requested layout `gpucc-ir` refuses to emit.
     pub layout_errors: Vec<String>,
 }
 
@@ -300,29 +303,31 @@ impl HirTypeTable {
             ],
             structs: Vec::new(),
             fn_sigs: Vec::new(),
-            typedefs: HashMap::new(),
-            enum_consts: HashMap::new(),
-            enum_const_types: HashMap::new(),
-            enum_underlying: HashMap::new(),
-            enum_tags: std::collections::HashSet::new(),
-            struct_by_name: HashMap::new(),
-            union_by_name: HashMap::new(),
-            struct_type_ids: HashMap::new(),
-            ptr_cache: HashMap::new(),
-            array_cache: HashMap::new(),
-            vector_cache: HashMap::new(),
-            fn_ptr_cache: HashMap::new(),
-            value_sym_types: HashMap::new(),
-            func_ret_types: HashMap::new(),
+            typedefs: FxHashMap::default(),
+            typedef_alignments: FxHashMap::default(),
+            enum_consts: FxHashMap::default(),
+            enum_const_types: FxHashMap::default(),
+            enum_underlying: FxHashMap::default(),
+            enum_tags: FxHashSet::default(),
+            struct_by_name: FxHashMap::default(),
+            union_by_name: FxHashMap::default(),
+            struct_type_ids: FxHashMap::default(),
+            ptr_cache: FxHashMap::default(),
+            array_cache: FxHashMap::default(),
+            vector_cache: FxHashMap::default(),
+            fn_ptr_cache: FxHashMap::default(),
+            value_sym_types: FxHashMap::default(),
+            func_ret_types: FxHashMap::default(),
             va_list_aarch64_ty: Self::VOID,
             va_list_x86_64_ty: Self::VOID,
             char_is_unsigned: false,
             long_double_binary128_ty: Self::VOID,
             long_double_x87_ty: Self::VOID,
-            abi_irregular_structs: std::collections::HashSet::new(),
-            unaligned_packed_structs: std::collections::HashSet::new(),
-            packed_bitfield_structs: std::collections::HashSet::new(),
-            poisoned_typedefs: HashMap::new(),
+            abi_irregular_structs: FxHashSet::default(),
+            va_arg_irregular_structs: FxHashSet::default(),
+            unaligned_packed_structs: FxHashSet::default(),
+            packed_bitfield_structs: FxHashSet::default(),
+            poisoned_typedefs: FxHashMap::default(),
             layout_errors: Vec::new(),
         };
         // Pre-register standard 12-byte CUDA `dim3 { uint32_t x, y, z; }` struct.
@@ -411,8 +416,12 @@ impl HirTypeTable {
             .expect("missing HirType::Struct entry for StructId")
     }
 
-    /// `true` if `tid` is (an array of) an aggregate whose layout was altered by `packed` /
-    /// `aligned(N)`; see [`HirTypeTable::abi_irregular_structs`].
+    #[inline]
+    pub fn register_imported_struct_type_id(&mut self, sid: StructId, tid: TypeId) {
+        self.struct_type_ids.insert(sid, tid);
+    }
+
+    /// `true` if `tid` is (an array of) an aggregate holding `long double` or a 128-bit SIMD vector.
     pub fn type_is_abi_irregular(&self, tid: TypeId) -> bool {
         match *self.get(tid) {
             HirType::Struct(sid) => self.abi_irregular_structs.contains(&sid),
@@ -421,6 +430,18 @@ impl HirTypeTable {
             // or SysV X87/`(SSE, SSEUP)` composite: exact layout, but no implemented by-value convention.
             HirType::Vector { .. } => true,
             _ => self.is_long_double(tid),
+        }
+    }
+
+    /// `true` if `tid` is (an array of) an over-aligned (`align > 8`) aggregate unsuitable for `va_arg`.
+    pub fn type_is_va_arg_irregular(&self, tid: TypeId) -> bool {
+        match *self.get(tid) {
+            HirType::Struct(sid) => {
+                self.va_arg_irregular_structs.contains(&sid)
+                    || self.structs[sid.0 as usize].layout.align > 8
+            }
+            HirType::Array { elem, .. } => self.type_is_va_arg_irregular(elem),
+            _ => false,
         }
     }
 
@@ -436,7 +457,7 @@ impl HirTypeTable {
             && self.abi_irregular_structs.contains(&sid)
         {
             return Err(format!(
-                "unsupported: {what} of `packed` / over-aligned / `long double`-carrying aggregate \
+                "unsupported: {what} of SIMD-vector / `long double`-carrying aggregate \
                  type `{}` by value (its calling convention is not implemented by `gpucc-ir`)",
                 self.structs[sid.0 as usize].name
             ));
@@ -444,20 +465,44 @@ impl HirTypeTable {
         Ok(())
     }
 
+    /// Error unless `tid` can be extracted from a variadic `va_list` via `va_arg`.
+    pub fn check_va_arg_abi(&self, tid: TypeId) -> Result<(), String> {
+        self.check_by_value_abi(tid, "`va_arg`")?;
+        if let HirType::Struct(sid) = *self.get(tid)
+            && (self.va_arg_irregular_structs.contains(&sid)
+                || self.structs[sid.0 as usize].layout.align > 8)
+        {
+            return Err(format!(
+                "unsupported: `va_arg` of over-aligned aggregate type `{}` (align {})",
+                self.structs[sid.0 as usize].name, self.structs[sid.0 as usize].layout.align
+            ));
+        }
+        Ok(())
+    }
+
     /// Apply `typedef T alias __attribute__((aligned(n)))`: returns the type `alias` must name.
-    /// An alignment equal to `T`'s is a no-op; a larger one on a complete aggregate yields a
-    /// distinct re-aligned copy of unchanged size; anything else poisons `alias` (see
-    /// `poisoned_typedefs`).
+    /// An alignment equal to `T`'s is a no-op; a larger power-of-two alignment on a complete
+    /// aggregate yields a distinct re-aligned copy of unchanged size; a larger power-of-two
+    /// alignment on a non-aggregate records `typedef_alignments[alias] = n` (propagated to
+    /// `_Alignof(alias)` and variables/fields declared with `alias`).
     pub fn apply_typedef_alignment(&mut self, alias: &str, base: TypeId, n: u32) -> TypeId {
+        if n == 0 {
+            return base;
+        }
         let nat = self.align_of(base).max(1);
         if n == nat {
+            return base;
+        }
+        // Unaligned SIMD vector typedefs (`typedef float v4sf_u __attribute__((vector_size(16), aligned(1)));`)
+        // already lower to unaligned `ldr q` / `movdqu` loads and stores in host codegen.
+        if n < nat && matches!(self.get(base), HirType::Vector { .. }) && !self.is_long_double(base)
+        {
             return base;
         }
         if let HirType::Struct(sid) = *self.get(base)
             && self.structs[sid.0 as usize].is_complete
             && n > nat
             && n.is_power_of_two()
-            && n <= 16
         {
             let mut def = self.structs[sid.0 as usize].clone();
             def.name = format!("__gpucc_aligned_{alias}");
@@ -471,8 +516,11 @@ impl HirTypeTable {
             };
             by_name.insert(def.name.clone(), new_sid);
             self.structs.push(def);
-            if n > 8 || self.abi_irregular_structs.contains(&sid) {
+            if self.abi_irregular_structs.contains(&sid) {
                 self.abi_irregular_structs.insert(new_sid);
+            }
+            if n > 8 || self.va_arg_irregular_structs.contains(&sid) {
+                self.va_arg_irregular_structs.insert(new_sid);
             }
             if self.unaligned_packed_structs.contains(&sid) {
                 self.unaligned_packed_structs.insert(new_sid);
@@ -484,6 +532,10 @@ impl HirTypeTable {
             self.types.push(HirType::Struct(new_sid));
             self.struct_type_ids.insert(new_sid, tid);
             return tid;
+        }
+        if n > nat && n.is_power_of_two() && !matches!(self.get(base), HirType::Struct(_)) {
+            self.typedef_alignments.insert(alias.to_string(), n);
+            return base;
         }
         self.poisoned_typedefs.insert(
             alias.to_string(),
@@ -697,6 +749,7 @@ impl HirTypeTable {
             .iter()
             .any(|m| matches!(m, HirAggMemberSpec::LayoutAttr(_)));
         let mut irregular = false;
+        let mut va_arg_irregular = false;
         let mut saw_unaligned_member = false;
         let mut saw_packed_bitfield = false;
 
@@ -707,6 +760,7 @@ impl HirTypeTable {
                 for (idx, m) in members.into_iter().enumerate() {
                     if let HirAggMemberSpec::Regular(n, t) = m {
                         irregular |= self.type_is_abi_irregular(t);
+                        va_arg_irregular |= self.type_is_va_arg_irregular(t);
                         fields.push((n, t));
                         member_order.push(HirAggMemberRef::RegularField(idx as u16));
                     }
@@ -716,6 +770,7 @@ impl HirTypeTable {
                     .map(|&(_, tid)| (self.align_of(tid), self.size_of(tid)))
                     .collect();
                 let layout = layout_struct(&field_align_sizes, backend);
+                va_arg_irregular |= layout.align > 8;
                 (fields, Vec::new(), Vec::new(), member_order, layout)
             } else {
                 let struct_packed = members.iter().any(|m| {
@@ -753,8 +808,9 @@ impl HirTypeTable {
                                 (None, true) => 1,
                                 (None, false) => nat_align,
                             };
-                            irregular |=
-                                (f_align > nat_align && f_align > 8) || self.type_is_abi_irregular(ftid);
+                            irregular |= self.type_is_abi_irregular(ftid);
+                            va_arg_irregular |=
+                                (f_align > 8) || self.type_is_va_arg_irregular(ftid);
                             let f_size = self.size_of(ftid);
                             let byte_cursor = bit_cursor.div_ceil(8);
                             let foff = align_up(byte_cursor, f_align);
@@ -853,8 +909,8 @@ impl HirTypeTable {
                         }
                     }
                 }
-                irregular |= struct_min_align > max_align && struct_min_align > 8;
                 let align = max_align.max(struct_min_align);
+                va_arg_irregular |= align > 8;
                 let raw_size = bit_cursor.div_ceil(8);
                 let total_size = align_up(raw_size, align);
                 let layout = StructLayout {
@@ -869,6 +925,9 @@ impl HirTypeTable {
         if let Some(&sid) = self.struct_by_name.get(&name) {
             if irregular {
                 self.abi_irregular_structs.insert(sid);
+            }
+            if va_arg_irregular {
+                self.va_arg_irregular_structs.insert(sid);
             }
             if saw_unaligned_member {
                 self.unaligned_packed_structs.insert(sid);
@@ -892,6 +951,9 @@ impl HirTypeTable {
         let sid = StructId(self.structs.len() as u32);
         if irregular {
             self.abi_irregular_structs.insert(sid);
+        }
+        if va_arg_irregular {
+            self.va_arg_irregular_structs.insert(sid);
         }
         if saw_unaligned_member {
             self.unaligned_packed_structs.insert(sid);
@@ -950,6 +1012,7 @@ impl HirTypeTable {
         let mut pend_packed = false;
         let mut pend_align: Option<u32> = None;
         let mut irregular = false;
+        let mut va_arg_irregular = false;
         let mut saw_unaligned_member = false;
         let mut saw_packed_bitfield = false;
 
@@ -974,8 +1037,8 @@ impl HirTypeTable {
                         (None, true) => 1,
                         (None, false) => nat_align,
                     };
-                    irregular |=
-                        (f_align > nat_align && f_align > 8) || self.type_is_abi_irregular(ftid);
+                    irregular |= self.type_is_abi_irregular(ftid);
+                    va_arg_irregular |= (f_align > 8) || self.type_is_va_arg_irregular(ftid);
                     if self.type_has_unaligned_regular_field(ftid) {
                         saw_unaligned_member = true;
                     }
@@ -1049,8 +1112,8 @@ impl HirTypeTable {
             }
         }
 
-        irregular |= union_min_align > max_align && union_min_align > 8;
         let max_align = max_align.max(union_min_align);
+        va_arg_irregular |= max_align > 8;
         let total_size = align_up(max_size, max_align);
         let layout = StructLayout {
             field_offsets: vec![0; fields.len()],
@@ -1062,6 +1125,9 @@ impl HirTypeTable {
         if let Some(&sid) = self.union_by_name.get(&name) {
             if irregular {
                 self.abi_irregular_structs.insert(sid);
+            }
+            if va_arg_irregular {
+                self.va_arg_irregular_structs.insert(sid);
             }
             if saw_unaligned_member {
                 self.unaligned_packed_structs.insert(sid);
@@ -1085,6 +1151,9 @@ impl HirTypeTable {
         let sid = StructId(self.structs.len() as u32);
         if irregular {
             self.abi_irregular_structs.insert(sid);
+        }
+        if va_arg_irregular {
+            self.va_arg_irregular_structs.insert(sid);
         }
         if saw_unaligned_member {
             self.unaligned_packed_structs.insert(sid);
@@ -1141,6 +1210,29 @@ impl HirTypeTable {
         }
     }
 
+    /// Returns `true` when `sid` is a 16-byte, 16-byte-aligned aggregate whose sole non-empty
+    /// leaf storage is 128-bit SIMD vector(s) at byte offset `0` (e.g. OpenCV `cv::v_float32x4` /
+    /// `cv::v_int32x4` / `cv::v_uint8x16` `struct v_reg { Vec128 val; }`).
+    /// Both AAPCS64 (§5.9.5 Homogeneous Short-Vector Aggregate) and SysV AMD64 (§3.2.3 `SSE` +
+    /// `SSEUP`) pass and return such aggregates in a single 128-bit SIMD register (`v0..v7` /
+    /// `%xmm0..%xmm7`), identical to `MirType::V128`.
+    pub fn struct_is_v128_abi_wrapper(&self, sid: StructId) -> bool {
+        let sdef = &self.structs[sid.0 as usize];
+        if sdef.layout.total_size != 16
+            || sdef.layout.align != 16
+            || !sdef.bitfields.is_empty()
+            || !sdef.unnamed_bf_byte_offs.is_empty()
+        {
+            return false;
+        }
+        let mut leaves = Vec::new();
+        self.collect_struct_leaves(sid, 0, &mut leaves);
+        !leaves.is_empty()
+            && leaves
+                .iter()
+                .all(|(off, ty)| *off == 0 && matches!(ty, HirType::Vector { .. }))
+    }
+
     /// Classify a `1..=16`-byte trivially-copyable struct for direct register return across
     /// AAPCS64 (`x0`+`x1` or HFA `s0..s3` / `d0..d1`), SysV AMD64 (`%rax`+`%rdx` / `%xmm0`+`%xmm1`),
     /// and PTX (`.param .align A .b8 retval[SZ]`).
@@ -1184,6 +1276,10 @@ impl HirTypeTable {
                 if !is_aligned_fp(off, ty) {
                     eb0_all_fp = false;
                 }
+                if matches!(ty, HirType::Vector { .. }) {
+                    saw_eb1 = true;
+                    eb1_all_fp = false;
+                }
             } else {
                 saw_eb1 = true;
                 if !is_aligned_fp(off, ty) {
@@ -1193,9 +1289,17 @@ impl HirTypeTable {
         }
         let sysv_eb0_sse = saw_eb0 && eb0_all_fp;
         let sysv_eb1_sse = size > 8 && saw_eb1 && eb1_all_fp;
+        // System V AMD64 ABI §3.2.3: if an over-aligned 16-byte struct has fields only in the
+        // first eightbyte (`[0..8)`) and purely alignment tail-padding in `[8..16)`, the second
+        // eightbyte retains `NO_CLASS`, so only ONE register (`%rax` / `%rdi`) is allocated!
+        let eff_size = if !self.char_is_unsigned && size > 8 && saw_eb0 && !saw_eb1 {
+            8
+        } else {
+            size
+        };
 
         Some(SmallStructRetDesc {
-            byte_size: size as u8,
+            byte_size: eff_size as u8,
             align_log2: align.next_power_of_two().trailing_zeros().min(4) as u8,
             aapcs,
             sysv_eb0_sse,
@@ -1405,7 +1509,7 @@ impl HirTypeTable {
     pub fn resolve_parsed_type(
         &mut self,
         spec: &ParsedTypeSpec,
-        type_subst: &HashMap<String, TypeId>,
+        type_subst: &FxHashMap<String, TypeId>,
     ) -> Result<TypeId, String> {
         match spec {
             ParsedTypeSpec::Named(n) => {
@@ -1530,19 +1634,7 @@ impl HirTypeTable {
                     eval_tbl.typedefs.insert(k.clone(), v);
                 }
                 let tid = infer_typeof_expr_src(expr_src, &mut eval_tbl)?;
-                if (tid.0 as usize) < self.types.len() {
-                    Ok(tid)
-                } else {
-                    match eval_tbl.types[tid.0 as usize].clone() {
-                        HirType::Ptr(inner) if (inner.0 as usize) < self.types.len() => {
-                            Ok(self.intern_ptr(inner))
-                        }
-                        HirType::Array { elem, len } if (elem.0 as usize) < self.types.len() => {
-                            Ok(self.intern_array(elem, len))
-                        }
-                        _ => Err(format!("cannot resolve complex `typeof({expr_src})`")),
-                    }
-                }
+                import_type_from_table(self, &eval_tbl, tid)
             }
             ParsedTypeSpec::VectorBytes(inner, vec_bytes) => {
                 let inner_id = self.resolve_parsed_type(inner, type_subst)?;
@@ -2058,7 +2150,7 @@ pub struct HirModule {
     /// thrown by a callee must be able to unwind through every frame).
     pub unwind_tables: bool,
     pub symbol_aliases: Vec<HirSymbolAlias>,
-    pub sym_visibilities: HashMap<String, SymVisibility>,
+    pub sym_visibilities: std::collections::HashMap<String, SymVisibility>,
     pub weak_externs: std::collections::HashSet<String>,
     pub ctors: Vec<HirInitFiniEntry>,
     pub dtors: Vec<HirInitFiniEntry>,
@@ -2099,8 +2191,8 @@ struct RawFuncSpan {
 
 #[derive(Default)]
 struct TopLevelSymAttrBook {
-    weak_syms: std::collections::HashSet<String>,
-    sym_visibilities: HashMap<String, SymVisibility>,
+    weak_syms: FxHashSet<String>,
+    sym_visibilities: std::collections::HashMap<String, SymVisibility>,
     symbol_aliases: Vec<HirSymbolAlias>,
     ctors: Vec<HirInitFiniEntry>,
     dtors: Vec<HirInitFiniEntry>,
@@ -2178,12 +2270,12 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     types.char_is_unsigned = options.char_is_unsigned;
     crate::simd::register_builtin_neon_types(&mut types);
     let mut templates: Vec<TemplateBlueprint> = Vec::new();
-    let mut template_by_name: HashMap<String, u32> = HashMap::new();
+    let mut template_by_name: FxHashMap<String, u32> = FxHashMap::default();
     let mut raw_funcs: Vec<RawFuncSpan> = Vec::new();
     let mut globals: Vec<HirGlobalVar> = Vec::new();
     let mut anon_counter = 0u32;
     let mut constant_vars: Vec<HirConstantVar> = Vec::new();
-    let mut constant_var_by_name: HashMap<String, u32> = HashMap::new();
+    let mut constant_var_by_name: FxHashMap<String, u32> = FxHashMap::default();
     let mut attr_book = TopLevelSymAttrBook::default();
 
     // Scan top-level declarations using `O(1)` Pass 2 `dyck.match_idx` brace jumps!
@@ -2232,23 +2324,23 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     }
 
     // Deduplicate `extern` global declarations that also have a concrete definition or alias in the batch.
-    let aliased_names: std::collections::HashSet<String> = attr_book
+    let aliased_names: FxHashSet<String> = attr_book
         .symbol_aliases
         .iter()
         .filter(|a| !a.is_symver)
         .map(|a| a.alias_name.clone())
         .collect();
-    let defined_globals: std::collections::HashSet<String> = globals
+    let defined_globals: FxHashSet<String> = globals
         .iter()
         .filter(|g| g.section != GlobalSectionKind::Extern)
         .map(|g| g.name.clone())
         .collect();
-    let mut global_tys: HashMap<String, TypeId> = HashMap::with_capacity(globals.len());
+    let mut global_tys: FxHashMap<String, TypeId> = FxHashMap::default();
     for g in &globals {
         global_tys.insert(g.name.clone(), g.ty);
     }
 
-    let mut seen_ext_globals = std::collections::HashSet::new();
+    let mut seen_ext_globals = FxHashSet::default();
     globals.retain(|g| {
         if g.section == GlobalSectionKind::Extern {
             !defined_globals.contains(&g.name)
@@ -2260,11 +2352,12 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     });
 
     // Collect function signature map (both extern prototypes and concrete functions) for type checking.
-    let mut func_sigs: HashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)> = HashMap::new();
+    let mut func_sigs: FxHashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)> =
+        FxHashMap::default();
     let mut extern_funcs: Vec<HirExternFunc> = Vec::new();
-    let mut seen_extern: HashMap<String, usize> = HashMap::new();
+    let mut seen_extern: FxHashMap<String, usize> = FxHashMap::default();
 
-    let empty_subst = HashMap::new();
+    let empty_subst = FxHashMap::default();
     for rf in &raw_funcs {
         let tu = &tus[rf.tu_idx];
         let known_structs = types.known_struct_names();
@@ -2312,7 +2405,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     let base_fn_sigs_len = types.fn_sigs.len();
 
     // Remove extern prototypes that also have a concrete definition or alias in the same batch.
-    let non_gnu_inline_defined: std::collections::HashSet<String> = raw_funcs
+    let non_gnu_inline_defined: FxHashSet<String> = raw_funcs
         .iter()
         .filter(|f| f.body_brace_tok.is_some() && !f.is_gnu_inline)
         .map(|f| f.name.clone())
@@ -2321,7 +2414,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     // Determine which GNU `extern inline __attribute__((__gnu_inline__))` inline-only definitions
     // are actually referenced in their TU (e.g. `__crc32d` in `<arm_acle.h>`), dropping unused
     // inline-only wrappers (like `__rndr`, `__jcvt`, `__chkfeat`) just like GCC!
-    let mut referenced_idents_per_tu: Vec<std::collections::HashSet<&str>> =
+    let mut referenced_idents_per_tu: Vec<FxHashSet<&str>> =
         Vec::with_capacity(tus.len());
     let has_any_gnu_inline = raw_funcs
         .iter()
@@ -2334,7 +2427,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 .map(|f| (f.decl_tok_start, f.decl_tok_end))
                 .collect();
             gnu_spans.sort_unstable();
-            let mut set = std::collections::HashSet::new();
+            let mut set = FxHashSet::default();
             let mut si = 0usize;
             for tok_i in 0..tu.tokens.len() {
                 while si < gnu_spans.len() && tok_i >= gnu_spans[si].1 {
@@ -2394,7 +2487,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         })
         .collect();
 
-    let defined_names: std::collections::HashSet<String> = concrete_spans
+    let defined_names: FxHashSet<String> = concrete_spans
         .iter()
         .map(|f| f.name.clone())
         .chain(aliased_names.iter().cloned())
@@ -2404,7 +2497,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     // Validate all non-`.symver` `__attribute__((alias("target")))` declarations resolve to a
     // symbol defined in this module (matching GCC's compile-time error on undefined alias targets).
     {
-        let alias_lookup: HashMap<&str, &str> = attr_book
+        let alias_lookup: FxHashMap<&str, &str> = attr_book
             .symbol_aliases
             .iter()
             .filter(|a| !a.is_symver)
@@ -2454,14 +2547,14 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         local_tmpl_calls: usize,
         local_has_cuda_launches: bool,
         local_auto_externs: Vec<HirExternFunc>,
-        extra_sigs: HashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
+        extra_sigs: FxHashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
     }
 
     let lowered_concrete: Vec<PerFuncLowered> = backend
         .parallel_compile_items(&concrete_spans, |_, rf| {
             let tu = &tus[rf.tu_idx];
             let mut local_types = types.clone();
-            let mut extra_sigs = HashMap::new();
+            let mut extra_sigs = FxHashMap::default();
             let mut local_strings = Vec::new();
             let mut local_static_globals = Vec::new();
             let mut local_insts = Vec::new();
@@ -2607,7 +2700,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     }
 
     // Cross-Module Radix-Deduplicated Monomorphization Loop (supports transitive templates & parallel instantiation!):
-    let mut completed_keys: HashMap<InstantiationKey, String> = HashMap::new();
+    let mut completed_keys: FxHashMap<InstantiationKey, String> = FxHashMap::default();
     let mut instantiated_names: Vec<String> = Vec::new();
 
     while !pending_instantiations.is_empty() {
@@ -2636,7 +2729,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
             .parallel_compile_items(&to_instantiate, |_, (key, mangled)| {
                 let bp = &templates[key.template_id as usize];
                 let bp_tu = &tus[bp.tu_idx];
-                let mut subst = HashMap::with_capacity(bp.type_params.len());
+                let mut subst = FxHashMap::default();
                 for (pname, &tid) in bp.type_params.iter().zip(key.type_args.iter()) {
                     subst.insert(pname.clone(), tid);
                 }
@@ -2646,7 +2739,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                     SymLinkage::Weak
                 };
                 let mut local_types = types.clone();
-                let mut extra_sigs = HashMap::new();
+                let mut extra_sigs = FxHashMap::default();
                 let mut local_strings = Vec::new();
                 let mut local_static_globals = Vec::new();
                 let mut local_insts = Vec::new();
@@ -3060,18 +3153,18 @@ fn scan_top_level_items<B: ComputeBackend>(
     tu: &ParsedTu<'_>,
     types: &mut HirTypeTable,
     templates: &mut Vec<TemplateBlueprint>,
-    template_by_name: &mut HashMap<String, u32>,
+    template_by_name: &mut FxHashMap<String, u32>,
     raw_funcs: &mut Vec<RawFuncSpan>,
     globals: &mut Vec<HirGlobalVar>,
     anon_counter: &mut u32,
     constant_vars: &mut Vec<HirConstantVar>,
-    constant_var_by_name: &mut HashMap<String, u32>,
+    constant_var_by_name: &mut FxHashMap<String, u32>,
     attr_book: &mut TopLevelSymAttrBook,
     backend: &B,
 ) -> Result<(), String> {
     let n = tu.tokens.len();
     let mut i = 0usize;
-    let empty_subst = HashMap::new();
+    let empty_subst = FxHashMap::default();
 
     let record_decl_attrs = |sym_name: &str,
                              decl_linkage: SymLinkage,
@@ -3258,6 +3351,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     false,
                     false,
                     SymLinkage::Global,
+                    None,
                     types,
                     globals,
                 )?;
@@ -3266,28 +3360,23 @@ fn scan_top_level_items<B: ComputeBackend>(
             }
         }
 
-        // 1c. `struct [Name] { ... } [var [= init], ...];` or `union [Name] { ... } [var [= init], ...];`
+        // 1c. `struct [attrs] [Name] [attrs] { ... } [attrs] [var [= init], ...];` or `union ...`
         if matches!(tk, TokKind::KwStruct | TokKind::KwUnion)
-            && ((i + 1 < n && tu.tokens.kinds[i + 1] == TokKind::LBrace)
-                || (i + 2 < n
-                    && tu.tokens.kinds[i + 1] == TokKind::Ident
-                    && tu.tokens.kinds[i + 2] == TokKind::LBrace))
+            && let Some((tag_opt, open_brace, agg_attrs, after_agg)) =
+                try_match_agg_inline_def(tu.src, &tu.tokens, &tu.dyck, i, n, Some(types))?
         {
             let is_union = tk == TokKind::KwUnion;
-            let (sname, open_brace) = if tu.tokens.kinds[i + 1] == TokKind::Ident {
-                (tu.tokens.text(tu.src, i + 1).to_string(), i + 2)
-            } else {
+            let sname = tag_opt.unwrap_or_else(|| {
                 let id = *anon_counter;
                 *anon_counter += 1;
-                (format!("__anon_top_{id}"), i + 1)
-            };
+                format!("__anon_top_{id}")
+            });
             if is_union {
                 types.ensure_incomplete_union(sname.clone());
             } else {
                 types.ensure_incomplete_struct(sname.clone());
             }
-            let close_brace = tu.dyck.match_idx[open_brace] as usize;
-            let members = parse_aggregate_members(
+            let mut members = parse_aggregate_members(
                 tu.src,
                 &tu.tokens,
                 &tu.dyck,
@@ -3297,18 +3386,13 @@ fn scan_top_level_items<B: ComputeBackend>(
                 anon_counter,
                 backend,
             )?;
+            prepend_agg_layout_attrs(&agg_attrs, &mut members);
             let agg_tid = if is_union {
                 types.register_union_with_members(sname, members)
             } else {
                 types.register_struct_with_members(sname, members, backend)
             };
-            i = close_brace + 1;
-            while i < n
-                && let Some(after_attr) =
-                    crate::simd::is_gnu_attribute_at(tu.src, &tu.tokens, &tu.dyck, i)
-            {
-                i = after_attr;
-            }
+            i = after_agg;
             if i < n && tu.tokens.kinds[i] == TokKind::Semi {
                 i += 1;
                 continue;
@@ -3329,6 +3413,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     false,
                     false,
                     SymLinkage::Global,
+                    None,
                     types,
                     globals,
                 )?;
@@ -3414,6 +3499,15 @@ fn scan_top_level_items<B: ComputeBackend>(
         } else {
             SymLinkage::Global
         };
+        let lead_decl_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+            tu.src,
+            &tu.tokens,
+            &tu.dyck,
+            decl_full_start,
+            after_quals,
+            0,
+            Some(types),
+        )?;
         i = after_quals;
         if i >= n {
             break;
@@ -3436,6 +3530,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                 semi,
                 linkage,
                 has_extern,
+                lead_decl_attrs.aligned,
                 types,
             )?;
             if let Some(&existing_idx) = constant_var_by_name.get(&cvar.name) {
@@ -3483,6 +3578,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     base_is_const,
                     has_extern,
                     linkage,
+                    lead_decl_attrs.aligned,
                     types,
                     globals,
                 )?;
@@ -3492,26 +3588,32 @@ fn scan_top_level_items<B: ComputeBackend>(
         }
         if agg_kw < n
             && matches!(tu.tokens.kinds[agg_kw], TokKind::KwStruct | TokKind::KwUnion)
-            && ((agg_kw + 1 < n && tu.tokens.kinds[agg_kw + 1] == TokKind::LBrace)
-                || (agg_kw + 2 < n
-                    && tu.tokens.kinds[agg_kw + 1] == TokKind::Ident
-                    && tu.tokens.kinds[agg_kw + 2] == TokKind::LBrace))
+            && let Some((tag_opt, open_brace, mut agg_attrs, after_agg)) =
+                try_match_agg_inline_def(tu.src, &tu.tokens, &tu.dyck, agg_kw, n, Some(types))?
         {
             let is_union = tu.tokens.kinds[agg_kw] == TokKind::KwUnion;
-            let (tag_name, open_brace) = if tu.tokens.kinds[agg_kw + 1] == TokKind::Ident {
-                (tu.tokens.text(tu.src, agg_kw + 1).to_string(), agg_kw + 2)
-            } else {
+            let tag_name = tag_opt.unwrap_or_else(|| {
                 let id = *anon_counter;
                 *anon_counter += 1;
-                (format!("__anon_top_{id}"), agg_kw + 1)
-            };
+                format!("__anon_top_{id}")
+            });
+            let mut semi = after_agg;
+            while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
+            {
+                semi += 1;
+            }
+            if after_agg == semi {
+                agg_attrs.is_packed |= lead_decl_attrs.is_packed;
+                if let Some(la) = lead_decl_attrs.aligned {
+                    agg_attrs.aligned = Some(agg_attrs.aligned.unwrap_or(1).max(la));
+                }
+            }
             if is_union {
                 types.ensure_incomplete_union(tag_name.clone());
             } else {
                 types.ensure_incomplete_struct(tag_name.clone());
             }
-            let close_brace = tu.dyck.match_idx[open_brace] as usize;
-            let members = parse_aggregate_members(
+            let mut members = parse_aggregate_members(
                 tu.src,
                 &tu.tokens,
                 &tu.dyck,
@@ -3521,27 +3623,24 @@ fn scan_top_level_items<B: ComputeBackend>(
                 anon_counter,
                 backend,
             )?;
+            prepend_agg_layout_attrs(&agg_attrs, &mut members);
             let agg_tid = if is_union {
                 types.register_union_with_members(tag_name, members)
             } else {
                 types.register_struct_with_members(tag_name, members, backend)
             };
-            let mut semi = close_brace + 1;
-            while semi < n && !(tu.tokens.kinds[semi] == TokKind::Semi && tu.dyck.depth[semi] == 0)
-            {
-                semi += 1;
-            }
-            if semi > close_brace + 1 && semi < n {
+            if semi > after_agg && semi < n {
                 parse_globals_with_base(
                     tu.src,
                     &tu.tokens,
                     &tu.dyck,
-                    close_brace + 1,
+                    after_agg,
                     semi,
                     agg_tid,
                     base_is_const,
                     has_extern,
                     linkage,
+                    lead_decl_attrs.aligned,
                     types,
                     globals,
                 )?;
@@ -3620,9 +3719,12 @@ fn scan_top_level_items<B: ComputeBackend>(
         let mut top_end = i;
         while top_end < n {
             if tu.dyck.depth[top_end] == 0 {
-                // Skip GNU `__attribute__((...))` so its `(` is never mistaken for a function parameter list!
+                // Skip GNU `__attribute__((...))`, `[[...]]`, and `_Alignas(...)` so their `(` is
+                // never mistaken for a function parameter list!
                 if let Some(after_attr) =
                     crate::simd::is_gnu_attribute_at(tu.src, &tu.tokens, &tu.dyck, top_end)
+                        .or_else(|| crate::simd::is_bracket_attribute_at(&tu.tokens, &tu.dyck, top_end))
+                        .or_else(|| crate::simd::is_c11_alignas_at(tu.src, &tu.tokens, &tu.dyck, top_end))
                 {
                     top_end = after_attr;
                     continue;
@@ -3670,6 +3772,15 @@ fn scan_top_level_items<B: ComputeBackend>(
                 return Err("expected `;` after global variable declaration".to_string());
             }
             let prev_g_len = globals.len();
+            let da = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                tu.src,
+                &tu.tokens,
+                &tu.dyck,
+                decl_full_start,
+                top_end,
+                0,
+                Some(types),
+            )?;
             parse_top_level_global(
                 tu.src,
                 &tu.tokens,
@@ -3678,16 +3789,9 @@ fn scan_top_level_items<B: ComputeBackend>(
                 top_end,
                 has_extern,
                 linkage,
+                da.aligned,
                 types,
                 globals,
-            )?;
-            let da = crate::simd::scan_gnu_decl_attrs_in_range(
-                tu.src,
-                &tu.tokens,
-                &tu.dyck,
-                decl_full_start,
-                top_end,
-                0,
             )?;
             for g in &globals[prev_g_len..] {
                 record_decl_attrs(&g.name, g.linkage, &da, attr_book);
@@ -3793,7 +3897,10 @@ fn parse_qualifiers(
     let mut is_constant = false;
     let mut first_kept_const: Option<usize> = None;
     while i < n {
-        if let Some(after_attr) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i) {
+        if let Some(after_attr) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i)
+            .or_else(|| crate::simd::is_bracket_attribute_at(tokens, dyck, i))
+            .or_else(|| crate::simd::is_c11_alignas_at(src, tokens, dyck, i))
+        {
             i = after_attr;
             continue;
         }
@@ -3867,9 +3974,19 @@ fn parse_top_level_constant_var(
     semi: usize,
     linkage: SymLinkage,
     is_extern: bool,
+    lead_align: Option<u32>,
     types: &mut HirTypeTable,
 ) -> Result<HirConstantVar, String> {
     let base_d = dyck.depth[start];
+    let cvar_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+        src,
+        tokens,
+        dyck,
+        start,
+        semi,
+        base_d,
+        Some(types),
+    )?;
     let mut eq_pos = None;
     for k in start..semi {
         if dyck.depth[k] == base_d && tokens.kinds[k] == TokKind::Assign {
@@ -3879,7 +3996,7 @@ fn parse_top_level_constant_var(
     }
     let decl_end = eq_pos.unwrap_or(semi);
     let known = types.known_struct_names();
-    let empty_subst = HashMap::new();
+    let empty_subst = FxHashMap::default();
 
     let (name, elem_ty, is_array, count) = if decl_end >= start + 3
         && tokens.kinds[decl_end - 1] == TokKind::RBracket
@@ -3918,7 +4035,11 @@ fn parse_top_level_constant_var(
     };
 
     let elem_sz = types.size_of(elem_ty).max(1);
-    let align = types.align_of(elem_ty).max(4);
+    let align = types
+        .align_of(elem_ty)
+        .max(4)
+        .max(lead_align.unwrap_or(1))
+        .max(cvar_attrs.aligned.unwrap_or(1));
     let mut final_count = count;
     let init_bytes = if let Some(eq) = eq_pos {
         let mut bytes = Vec::new();
@@ -4037,7 +4158,7 @@ fn parse_param_list(
     dyck: &DyckTree,
     lparen: usize,
     types: &mut HirTypeTable,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
 ) -> Result<(Vec<(String, TypeId)>, bool), String> {
     let rparen = dyck.match_idx[lparen] as usize;
     if lparen + 1 == rparen
@@ -4091,13 +4212,13 @@ struct LoweringCtx<'a, B: ComputeBackend> {
     types: &'a mut HirTypeTable,
     tus: &'a [ParsedTu<'a>],
     templates: &'a [TemplateBlueprint],
-    template_by_name: &'a HashMap<String, u32>,
+    template_by_name: &'a FxHashMap<String, u32>,
     known_template_names: &'a [String],
-    global_tys: &'a HashMap<String, TypeId>,
+    global_tys: &'a FxHashMap<String, TypeId>,
     constant_vars: &'a [HirConstantVar],
-    constant_var_by_name: &'a HashMap<String, u32>,
-    base_func_sigs: &'a HashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
-    extra_func_sigs: &'a mut HashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
+    constant_var_by_name: &'a FxHashMap<String, u32>,
+    base_func_sigs: &'a FxHashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
+    extra_func_sigs: &'a mut FxHashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)>,
     rodata_strings: &'a mut Vec<String>,
     local_static_globals: &'a mut Vec<HirGlobalVar>,
     instantiation_requests: &'a mut Vec<InstantiationKey>,
@@ -4138,7 +4259,7 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     src: &'a str,
     tokens: &'a TokTable,
     dyck: &'a DyckTree,
-    type_subst: &'a HashMap<String, TypeId>,
+    type_subst: &'a FxHashMap<String, TypeId>,
     known_types: Vec<String>,
     ctx: &'a mut LoweringCtx<'b, B>,
     exec_space: ExecSpace,
@@ -4150,7 +4271,7 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     stmts: Vec<HirStmt>,
     block_items: Vec<HirStmtId>,
     /// Function-scope `goto` labels: name -> (label id, defined by a `name:` statement yet?).
-    labels: HashMap<String, (u32, bool)>,
+    labels: FxHashMap<String, (u32, bool)>,
     synth_label_counter: u32,
     active_switches: Vec<ActiveSwitch>,
     inline_asms: Vec<HirInlineAsm>,
@@ -4158,15 +4279,15 @@ struct FuncBuilder<'a, 'b, B: ComputeBackend> {
     /// Flat scope + AST node parent forest fed into Pass 4 Tarjan-Vishkin Euler-tour scan!
     ast_parents: Vec<u32>,
     ast_is_scope: Vec<bool>,
-    scope_decls: Vec<HashMap<String, HirSymId>>,
-    local_static_scopes: Vec<HashMap<String, (String, TypeId)>>,
-    local_extern_vars: HashMap<String, TypeId>,
+    scope_decls: Vec<FxHashMap<String, HirSymId>>,
+    local_static_scopes: Vec<FxHashMap<String, (String, TypeId)>>,
+    local_extern_vars: FxHashMap<String, TypeId>,
     /// Function-entry heap pointer slots (`void *`) allocated for local 1-D C99 VLAs (`> 1024 B` fallback).
     vla_entry_heap_syms: Vec<HirSymId>,
     /// Function-scoped `__builtin_alloca` state: `(head_ptr_sym, inline_arena_sym, arena_offset_sym)`.
     alloca_state_syms: Option<(HirSymId, HirSymId, HirSymId)>,
     /// Maps a VLA's local pointer symbol `HirSymId` (`T *`) to its runtime byte-size symbol (`size_t`) for `sizeof(vla)` and `&vla`.
-    vla_byte_sizes: HashMap<HirSymId, HirSymId>,
+    vla_byte_sizes: FxHashMap<HirSymId, HirSymId>,
     local_anon_counter: u32,
     local_static_counter: u32,
 }
@@ -4178,8 +4299,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.ast_parents
             .push(parent_scope.map(|s| s.0).unwrap_or(NO_NODE));
         self.ast_is_scope.push(true);
-        self.scope_decls.push(HashMap::new());
-        self.local_static_scopes.push(HashMap::new());
+        self.scope_decls.push(FxHashMap::default());
+        self.local_static_scopes.push(FxHashMap::default());
         id
     }
 
@@ -4187,8 +4308,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let id = self.ast_parents.len() as u32;
         self.ast_parents.push(enclosing_scope.0);
         self.ast_is_scope.push(false);
-        self.scope_decls.push(HashMap::new());
-        self.local_static_scopes.push(HashMap::new());
+        self.scope_decls.push(FxHashMap::default());
+        self.local_static_scopes.push(FxHashMap::default());
         id
     }
 
@@ -4252,8 +4373,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     fn collect_visible_local_statics(
         &self,
         mut scope: HirScopeId,
-    ) -> HashMap<String, (String, TypeId)> {
-        let mut out = HashMap::new();
+    ) -> FxHashMap<String, (String, TypeId)> {
+        let mut out = FxHashMap::default();
         loop {
             for (orig, pair) in &self.local_static_scopes[scope.0 as usize] {
                 out.entry(orig.clone()).or_insert_with(|| pair.clone());
@@ -4942,6 +5063,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let mut is_local_static = false;
             let mut is_local_const = false;
             while q < limit {
+                if let Some(after_a) =
+                    crate::simd::is_gnu_attribute_at(self.src, self.tokens, self.dyck, q)
+                        .or_else(|| crate::simd::is_bracket_attribute_at(self.tokens, self.dyck, q))
+                        .or_else(|| crate::simd::is_c11_alignas_at(self.src, self.tokens, self.dyck, q))
+                {
+                    q = after_a;
+                    continue;
+                }
                 match self.tokens.kinds[q] {
                     TokKind::Ident if self.tokens.text(self.src, q) == "__extension__" => q += 1,
                     TokKind::KwStatic => {
@@ -4956,11 +5085,22 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     _ => break,
                 }
             }
+            let lead_local_agg_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                self.src,
+                self.tokens,
+                self.dyck,
+                cursor,
+                q,
+                self.dyck.depth[cursor],
+                Some(self.ctx.types),
+            )?;
             if q < limit {
                 let qtk = self.tokens.kinds[q];
                 // Bare local forward tag declaration: `struct Tag;`, `union Tag;`, `enum Tag;`
                 if !is_local_static
                     && !is_local_const
+                    && !lead_local_agg_attrs.is_packed
+                    && lead_local_agg_attrs.aligned.is_none()
                     && matches!(qtk, TokKind::KwStruct | TokKind::KwUnion | TokKind::KwEnum)
                     && q + 2 < limit
                     && self.tokens.kinds[q + 1] == TokKind::Ident
@@ -4998,6 +5138,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         ety,
                         is_local_static,
                         is_local_const,
+                        lead_local_agg_attrs.aligned,
                         after_brace,
                         semi,
                         scope,
@@ -5005,29 +5146,37 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     return Ok((stmts, semi + 1));
                 }
 
-                // Function-local `[static] [const] struct/union [Tag] { ... } [var [= init], ...];`
-                // (e.g. `const union { U32 u; BYTE c[4]; } one = { 1 };` in `xxhash.c` & `lz4.c`)!
+                // Function-local `[static] [const] struct/union [attrs] [Tag] [attrs] { ... } [attrs] [var [= init], ...];`
                 if matches!(qtk, TokKind::KwStruct | TokKind::KwUnion)
-                    && ((q + 1 < limit && self.tokens.kinds[q + 1] == TokKind::LBrace)
-                        || (q + 2 < limit
-                            && self.tokens.kinds[q + 1] == TokKind::Ident
-                            && self.tokens.kinds[q + 2] == TokKind::LBrace))
+                    && let Some((tag_opt, open_brace, mut agg_attrs, after_agg)) =
+                        try_match_agg_inline_def(
+                            self.src,
+                            self.tokens,
+                            self.dyck,
+                            q,
+                            limit,
+                            Some(self.ctx.types),
+                        )?
                 {
                     let is_union = qtk == TokKind::KwUnion;
-                    let (tag_name, open_brace) = if self.tokens.kinds[q + 1] == TokKind::Ident {
-                        (self.tokens.text(self.src, q + 1).to_string(), q + 2)
-                    } else {
+                    let tag_name = tag_opt.unwrap_or_else(|| {
                         let id = self.local_anon_counter;
                         self.local_anon_counter += 1;
-                        (format!("__local_anon_{id}"), q + 1)
-                    };
+                        format!("__local_anon_{id}")
+                    });
+                    let semi = self.find_semi(after_agg, limit)?;
+                    if after_agg == semi {
+                        agg_attrs.is_packed |= lead_local_agg_attrs.is_packed;
+                        if let Some(la) = lead_local_agg_attrs.aligned {
+                            agg_attrs.aligned = Some(agg_attrs.aligned.unwrap_or(1).max(la));
+                        }
+                    }
                     if is_union {
                         self.ctx.types.ensure_incomplete_union(tag_name.clone());
                     } else {
                         self.ctx.types.ensure_incomplete_struct(tag_name.clone());
                     }
-                    let close_brace = self.dyck.match_idx[open_brace] as usize;
-                    let members = parse_aggregate_members(
+                    let mut members = parse_aggregate_members(
                         self.src,
                         self.tokens,
                         self.dyck,
@@ -5037,6 +5186,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         &mut self.local_anon_counter,
                         self.ctx.backend,
                     )?;
+                    prepend_agg_layout_attrs(&agg_attrs, &mut members);
                     let agg_tid = if is_union {
                         self.ctx.types.register_union_with_members(tag_name, members)
                     } else {
@@ -5047,15 +5197,15 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         )
                     };
                     self.refresh_known_types();
-                    let semi = self.find_semi(close_brace + 1, limit)?;
-                    if close_brace + 1 == semi {
+                    if after_agg == semi {
                         return Ok((Vec::new(), semi + 1));
                     }
                     let stmts = self.parse_inline_agg_var_decls(
                         agg_tid,
                         is_local_static,
                         is_local_const,
-                        close_brace + 1,
+                        lead_local_agg_attrs.aligned,
+                        after_agg,
                         semi,
                         scope,
                     )?;
@@ -5285,11 +5435,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         Ok((ids, semi + 1))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn parse_inline_agg_var_decls(
         &mut self,
         base_ty: TypeId,
         is_local_static: bool,
         is_local_const: bool,
+        lead_align: Option<u32>,
         start: usize,
         end: usize,
         scope: HirScopeId,
@@ -5315,6 +5467,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             seg_s,
                             i,
                             Some((base_ty, is_local_const)),
+                            lead_align,
                             &prefix,
                             &vis_lstats,
                             self.ctx.types,
@@ -5322,6 +5475,21 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         )?;
                         self.register_local_static_var(orig_name, mangled_name, gty, scope);
                     } else {
+                        let seg_attrs = crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                            self.src,
+                            self.tokens,
+                            self.dyck,
+                            seg_s,
+                            i,
+                            base_d,
+                            Some(self.ctx.types),
+                        )?;
+                        let eff_al = match (lead_align, seg_attrs.aligned) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
                         let mut eq_pos = None;
                         for k in seg_s..i {
                             if self.dyck.depth[k] == base_d
@@ -5338,6 +5506,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             base_ty,
                         )?;
                         let init_range = eq_pos.map(|eq| (eq + 1, i));
+                        let prev_syms_len = self.symbols.len();
                         let sids = self.emit_local_var_decl_with_init(
                             vname,
                             vty,
@@ -5345,6 +5514,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             init_range,
                             scope,
                         )?;
+                        if let Some(al) = eff_al
+                            && al > 1
+                            && self.symbols.len() > prev_syms_len
+                        {
+                            self.symbols[prev_syms_len].storage =
+                                HirVarStorage::AutoAligned { align: al };
+                        }
                         out.extend(sids);
                     }
                 }
@@ -5487,8 +5663,18 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let mut has_extern = false;
         let mut has_shared = false;
         let mut has_static = false;
+        let mut saw_lead_align_or_attr = false;
         let mut first_kept_const: Option<usize> = None;
         while cur_start < end {
+            if let Some(after_a) =
+                crate::simd::is_gnu_attribute_at(self.src, self.tokens, self.dyck, cur_start)
+                    .or_else(|| crate::simd::is_bracket_attribute_at(self.tokens, self.dyck, cur_start))
+                    .or_else(|| crate::simd::is_c11_alignas_at(self.src, self.tokens, self.dyck, cur_start))
+            {
+                saw_lead_align_or_attr = true;
+                cur_start = after_a;
+                continue;
+            }
             match self.tokens.kinds[cur_start] {
                 TokKind::Ident
                     if matches!(
@@ -5514,12 +5700,25 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         if end <= cur_start + 1 {
             return Ok(None);
         }
+        let base_d = self.dyck.depth[start];
+        let lead_local_attrs = if saw_lead_align_or_attr {
+            crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                self.src,
+                self.tokens,
+                self.dyck,
+                start,
+                cur_start,
+                base_d,
+                Some(self.ctx.types),
+            )?
+        } else {
+            crate::simd::ParsedGnuDeclAttrs::default()
+        };
         if has_shared {
             return self
                 .parse_shared_var_decl(cur_start, end, has_extern, scope)
                 .map(Some);
         }
-        let base_d = self.dyck.depth[cur_start];
 
         // Block-scope `extern Ret fn(Params...);` function prototype declaration!
         if has_extern && self.tokens.kinds[end - 1] == TokKind::RParen {
@@ -5651,6 +5850,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 cur_start,
                 first_seg_end,
                 None,
+                lead_local_attrs.aligned,
                 &prefix0,
                 &vis0,
                 self.ctx.types,
@@ -5710,6 +5910,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         seg_s,
                         seg_e,
                         Some((base_ty, base_is_const)),
+                        lead_local_attrs.aligned,
                         &prefix_k,
                         &vis_k,
                         self.ctx.types,
@@ -5721,15 +5922,43 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return Ok(Some(Vec::new()));
         }
 
-        let local_decl_attrs = crate::simd::scan_gnu_decl_attrs_in_range(
+        let local_decl_attrs = if saw_lead_align_or_attr
+            || (cur_start..end).any(|k| {
+                self.dyck.depth[k] == base_d
+                    && (crate::simd::is_gnu_attribute_at(self.src, self.tokens, self.dyck, k)
+                        .is_some()
+                        || crate::simd::is_bracket_attribute_at(self.tokens, self.dyck, k)
+                            .is_some()
+                        || crate::simd::is_c11_alignas_at(self.src, self.tokens, self.dyck, k)
+                            .is_some())
+            })
+        {
+            crate::simd::scan_gnu_decl_attrs_in_range_with_types(
+                self.src,
+                self.tokens,
+                self.dyck,
+                start,
+                end,
+                base_d,
+                Some(self.ctx.types),
+            )?
+        } else {
+            crate::simd::ParsedGnuDeclAttrs::default()
+        };
+        let td_local_align = lookup_leading_typedef_alignment(
             self.src,
             self.tokens,
             self.dyck,
             cur_start,
-            end,
-            base_d,
-        )?;
-        let local_extra_align = local_decl_attrs.aligned;
+            first_lhs_end,
+            self.ctx.types,
+        );
+        let local_extra_align = match (local_decl_attrs.aligned, td_local_align) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         // Check for host 1-D C99 Variable-Length Array (`T vla[runtime_expr];`) when constant bound evaluation fails!
         let mut first_vla: Option<(String, TypeId, (usize, usize))> = None;
@@ -5835,6 +6064,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 && (self.tokens.kinds[base_end - 1] == TokKind::RBracket
                     || (start..base_end).any(|a| {
                         crate::simd::is_gnu_attribute_at(self.src, self.tokens, self.dyck, a)
+                            .or_else(|| crate::simd::is_bracket_attribute_at(self.tokens, self.dyck, a))
+                            .or_else(|| crate::simd::is_c11_alignas_at(self.src, self.tokens, self.dyck, a))
                             == Some(base_end)
                     }))
             {
@@ -5844,6 +6075,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     let attr_s = (cur_start..base_end)
                         .find(|&a| {
                             crate::simd::is_gnu_attribute_at(self.src, self.tokens, self.dyck, a)
+                                .or_else(|| crate::simd::is_bracket_attribute_at(self.tokens, self.dyck, a))
+                                .or_else(|| crate::simd::is_c11_alignas_at(self.src, self.tokens, self.dyck, a))
                                 == Some(base_end)
                         })
                         .unwrap();
@@ -7703,9 +7936,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         let snap_syms = self.symbols.len();
         let snap_ast_p = self.ast_parents.len();
         let snap_strs = self.ctx.rodata_strings.len();
+        let snap_lstats = self.ctx.local_static_globals.len();
         let snap_insts = self.ctx.instantiation_requests.len();
         let snap_auto_ext = self.ctx.auto_externs.len();
         let snap_tcalls = *self.ctx.total_template_calls;
+        let snap_labels = self.labels.clone();
+        let snap_inline_asms = self.inline_asms.len();
+        let snap_vla_heap = self.vla_entry_heap_syms.len();
         let snap_addr_taken: Vec<bool> = self.symbols.iter().map(|s| s.address_taken).collect();
 
         let tmp_op = lower(self)?;
@@ -7726,9 +7963,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.scope_decls.truncate(snap_ast_p);
         self.local_static_scopes.truncate(snap_ast_p);
         self.ctx.rodata_strings.truncate(snap_strs);
+        self.ctx.local_static_globals.truncate(snap_lstats);
         self.ctx.instantiation_requests.truncate(snap_insts);
         self.ctx.auto_externs.truncate(snap_auto_ext);
         *self.ctx.total_template_calls = snap_tcalls;
+        self.labels = snap_labels;
+        self.inline_asms.truncate(snap_inline_asms);
+        self.vla_entry_heap_syms.truncate(snap_vla_heap);
         for (sym, was_taken) in self.symbols.iter_mut().zip(snap_addr_taken) {
             sym.address_taken = was_taken;
         }
@@ -8082,8 +8323,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::AlignofType(spec) => {
                 let target_ty = self.ctx.types.resolve_parsed_type(spec, self.type_subst)?;
-                let al = self.ctx.types.align_of(target_ty) as i64;
-                Ok(self.push_op(HirOpKind::ConstInt(al), HirTypeTable::U64))
+                let mut al = self.ctx.types.align_of(target_ty);
+                if let ParsedTypeSpec::Named(nm) = spec
+                    && let Some(&td_al) = self.ctx.types.typedef_alignments.get(nm)
+                {
+                    al = al.max(td_al);
+                }
+                Ok(self.push_op(HirOpKind::ConstInt(al as i64), HirTypeTable::U64))
             }
             ExprNodeKind::Offsetof {
                 ty,
@@ -8121,7 +8367,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             .to_string(),
                     );
                 }
-                self.ctx.types.check_by_value_abi(val_ty, "`va_arg`")?;
+                self.ctx.types.check_va_arg_abi(val_ty)?;
                 let callee = if is_x86 {
                     "__gpucc_va_arg_x86_64"
                 } else {
@@ -9456,11 +9702,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         self.pending_pre_stmts = saved_pending;
 
         if let Some(&last_sid) = se_stmts.last()
-            && let HirStmt::Expr(expr_op) = self.stmts[last_sid.0 as usize]
+            && let HirStmt::Expr(raw_expr_op) = self.stmts[last_sid.0 as usize]
         {
-            let val_ty = self.ops[expr_op.0 as usize].ty;
-            if val_ty != HirTypeTable::VOID {
+            let raw_ty = self.ops[raw_expr_op.0 as usize].ty;
+            if raw_ty != HirTypeTable::VOID {
                 se_stmts.pop();
+                let expr_op = self.decay_op(raw_expr_op);
+                let val_ty = self.ops[expr_op.0 as usize].ty;
                 let tmp_sym = self.declare_sym(String::new(), val_ty, enclosing_scope, false);
                 if matches!(
                     self.ctx.types.get(val_ty),
@@ -11425,7 +11673,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         }
 
         let bp_tu = &self.ctx.tus[bp.tu_idx];
-        let mut subst = HashMap::new();
+        let mut subst = FxHashMap::default();
         for (pname, &tid) in bp.type_params.iter().zip(type_args.iter()) {
             subst.insert(pname.clone(), tid);
         }
@@ -11496,7 +11744,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             i += 1;
         }
 
-        let mut deduced: HashMap<String, TypeId> = HashMap::new();
+        let mut deduced: FxHashMap<String, TypeId> = FxHashMap::default();
         for (spec, &arg_ty) in param_specs.iter().zip(call_arg_tys.iter()) {
             unify_template_param(spec, arg_ty, &bp.type_params, self.ctx.types, &mut deduced);
         }
@@ -11832,7 +12080,7 @@ fn unify_template_param(
     actual: TypeId,
     type_params: &[String],
     types: &HirTypeTable,
-    deduced: &mut HashMap<String, TypeId>,
+    deduced: &mut FxHashMap<String, TypeId>,
 ) {
     match spec {
         ParsedTypeSpec::Named(n) => {
@@ -11883,7 +12131,7 @@ fn lower_function_body<B: ComputeBackend>(
     ret_tok_range: (usize, usize),
     params_paren_tok: usize,
     body_brace_tok: usize,
-    type_subst: &HashMap<String, TypeId>,
+    type_subst: &FxHashMap<String, TypeId>,
     ctx: &mut LoweringCtx<'_, B>,
 ) -> Result<HirFunc, String> {
     let mut known_types = ctx.types.known_struct_names();
@@ -11925,7 +12173,7 @@ fn lower_function_body<B: ComputeBackend>(
         call_args: Vec::new(),
         stmts: Vec::new(),
         block_items: Vec::new(),
-        labels: HashMap::new(),
+        labels: FxHashMap::default(),
         synth_label_counter: 0,
         active_switches: Vec::new(),
         inline_asms: Vec::new(),
@@ -11934,10 +12182,10 @@ fn lower_function_body<B: ComputeBackend>(
         ast_is_scope: Vec::new(),
         scope_decls: Vec::new(),
         local_static_scopes: Vec::new(),
-        local_extern_vars: HashMap::new(),
+        local_extern_vars: FxHashMap::default(),
         vla_entry_heap_syms: Vec::new(),
         alloca_state_syms: None,
-        vla_byte_sizes: HashMap::new(),
+        vla_byte_sizes: FxHashMap::default(),
         // Function-local anonymous aggregates (`__anon_agg_N`, `__anon_nested_N`, `__local_anon_N`)
         // are numbered from a base the file-scope counter never reaches: a local
         // `typedef struct { ... } t;` must not resolve to a file-scope anonymous struct that

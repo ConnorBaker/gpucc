@@ -1,6 +1,6 @@
 //! HIR Call, Virtual Vtable Dispatch, CUDA `<<<...>>>` Launch & Lambda Closure Lowerer.
 
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::algebra::ComputeBackend;
 use crate::c99_ext::BitIntrinsicKind;
@@ -572,8 +572,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 }
             }
 
-            // (b) Compiler builtins (`__builtin_*`, `std::addressof`)!
-            if let Some(bval) = self.try_lower_cxx_compiler_builtin(qn, &lowered_args)? {
+            // (b) Compiler builtins (`__builtin_*`, `__gpucc_v128_*`, `std::addressof`)!
+            if let Some(bval) =
+                self.try_lower_cxx_compiler_builtin(qn, &exp_args, &lowered_args, scope, out)?
+            {
                 return Ok(bval);
             }
 
@@ -814,7 +816,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     fn try_lower_cxx_compiler_builtin(
         &mut self,
         qn: &CxxQualName,
+        raw_arg_exprs: &[CxxExpr],
         args: &[LoweredVal],
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
     ) -> Result<Option<LoweredVal>, String> {
         let is_std_addressof = qn.segments.len() == 2
             && qn.segments[0].0 == "std"
@@ -832,6 +837,77 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(None);
         };
 
+        // 128-bit SIMD & NEON / SSE compiler intrinsics (`__builtin_shufflevector`, `__gpucc_v128_*`,
+        // plus fallback NEON `vreinterpret*`, `vget_lane_*`, `vsli_n_*`, `vsriq_n_*`, `vcgtzq_*`, `vtstq_*`).
+        let allow_simd_builtin = bname.starts_with("__builtin_")
+            || bname.starts_with("__gpucc_v128_")
+            || !self.compiler.func_by_short_name.contains_key(bname);
+        if allow_simd_builtin {
+            let arg_tys: Vec<CxxType> = args.iter().map(|a| a.cxx_ty.non_ref().clone()).collect();
+            if let Some(ret_cxx_ty) = self.compiler.infer_simd_builtin_return_type(bname, &arg_tys)? {
+                let mut arg_ops: Vec<HirOpId> = Vec::with_capacity(args.len());
+                for (i, av) in args.iter().enumerate() {
+                    if let Some(lk) = av.cxx_ty.decay().simd_lane_kind(self.compiler.is_aarch64) {
+                        let vty = lk.intern_hir_type(&mut self.compiler.types);
+                        arg_ops.push(self.coerce_hir_op(av.op, vty));
+                    } else if av
+                        .cxx_ty
+                        .const_int_kind_for_target(&self.compiler.enums, self.compiler.is_aarch64)
+                        .is_some()
+                        && crate::simd::eval_const_hir_int(&self.ops, av.op).is_none()
+                        && let Some(raw_e) = raw_arg_exprs.get(i)
+                        && let Ok(cv) = self.eval_constexpr_in_scope(raw_e, scope)
+                        && let Ok(iv) = cv.as_i64()
+                    {
+                        let hty = self.ops[av.op.0 as usize].ty;
+                        arg_ops.push(self.push_op(HirOpKind::ConstInt(iv), hty));
+                    } else {
+                        arg_ops.push(av.op);
+                    }
+                }
+                if let Some(simd_op) = crate::simd::try_lower_simd_builtin_call(
+                    bname,
+                    &arg_ops,
+                    &mut self.ops,
+                    &mut self.compiler.types,
+                    |ops, _types, op_id, target_ty| {
+                        let cur = ops[op_id.0 as usize].ty;
+                        if cur == target_ty || target_ty == HirTypeTable::VOID {
+                            op_id
+                        } else {
+                            let id = HirOpId(ops.len() as u32);
+                            ops.push(crate::hir::HirOp {
+                                kind: HirOpKind::Cast {
+                                    arg: op_id,
+                                    target_ty,
+                                },
+                                ty: target_ty,
+                            });
+                            id
+                        }
+                    },
+                )? {
+                    let final_op = if ret_cxx_ty.is_void() {
+                        out.push(self.push_stmt(HirStmt::Expr(simd_op), scope));
+                        self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID)
+                    } else {
+                        let ret_hir = ret_cxx_ty.to_hir_type(
+                            &mut self.compiler.types,
+                            &self.compiler.classes,
+                            &self.compiler.enums,
+                        );
+                        self.coerce_hir_op(simd_op, ret_hir)
+                    };
+                    return Ok(Some(LoweredVal {
+                        op: final_op,
+                        cxx_ty: ret_cxx_ty,
+                        is_lval: false,
+                        lval: None,
+                    }));
+                }
+            }
+        }
+
         match bname {
             "__builtin_addressof" => {
                 if args.len() != 1 {
@@ -841,6 +917,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     .lval
                     .as_ref()
                     .ok_or_else(|| "`__builtin_addressof` requires an lvalue".to_string())?;
+                if matches!(
+                    lv,
+                    HirLValue::Field { field_idx, .. }
+                        if (field_idx & crate::hir::BITFIELD_MEMBER_FLAG) != 0
+                ) {
+                    return Err("cannot take address of bit-field".to_string());
+                }
                 let inner_ty = args[0].cxx_ty.non_ref().clone();
                 let elem_hir = inner_ty.to_hir_type(
                     &mut self.compiler.types,
@@ -925,7 +1008,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     });
                 }
                 let args_start = self.call_args.len() as u32;
-                let op = self.push_op(
+                let call_op = self.push_op(
                     HirOpKind::Call {
                         callee: "abort".to_string(),
                         args_start,
@@ -933,6 +1016,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     },
                     HirTypeTable::VOID,
                 );
+                out.push(self.push_stmt(HirStmt::Expr(call_op), scope));
+                let op = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::VOID);
                 Ok(Some(LoweredVal {
                     op,
                     cxx_ty: CxxType::void(),
@@ -1644,7 +1729,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         let mut cap_fields: Vec<(String, CxxType, Option<CxxExpr>)> = Vec::new();
         let mut cap_init_ops: Vec<HirOpId> = Vec::new();
-        let mut seen_caps: HashSet<String> = HashSet::new();
+        let mut seen_caps: FxHashSet<String> = FxHashSet::default();
 
         for item in explicit_captures {
             match item {
@@ -1702,7 +1787,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
 
         if capture_default != CaptureDefault::None {
-            let param_set: HashSet<String> = params.iter().map(|p| p.name.clone()).collect();
+            let param_set: FxHashSet<String> = params.iter().map(|p| p.name.clone()).collect();
             let mut free_idents = Vec::new();
             collect_referenced_idents_in_stmts(body, &param_set, &mut free_idents);
 
@@ -1814,9 +1899,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let op_ast_idx = self.compiler.func_asts.len();
         self.compiler.func_asts.push(op_call_ast);
 
+        let field_hir_indices: Vec<u16> = (0..cap_fields.len() as u16).collect();
         let canonical_key = join_ns_name(&self.ns_path, &closure_name);
         self.compiler.classes.push(ConcreteClass {
             ns_path: self.ns_path.clone(),
+            enclosing_class: None,
             name: closure_name.clone(),
             is_union: false,
             is_final: true,
@@ -1835,10 +1922,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             hir_ty: hir_struct_ty,
             struct_id: sid,
             fields: cap_fields,
-            static_consts: HashMap::new(),
-            type_aliases: HashMap::new(),
+            field_hir_indices,
+            is_packed: false,
+            has_bitfields: false,
+            static_consts: FxHashMap::default(),
+            type_aliases: FxHashMap::default(),
+            member_alias_alignments: FxHashMap::default(),
             alias_templates: Vec::new(),
-            member_enums: HashMap::new(),
+            member_enums: FxHashMap::default(),
             dtor_inst: None,
             dtor_mangled_d1: None,
             dtor_mangled_d2: None,
@@ -2420,7 +2511,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
 pub(super) fn collect_referenced_idents_in_stmts(
     stmts: &[CxxStmt],
-    bound: &HashSet<String>,
+    bound: &FxHashSet<String>,
     out: &mut Vec<String>,
 ) {
     let mut local_bound = bound.clone();
@@ -2561,7 +2652,7 @@ pub(super) fn collect_referenced_idents_in_stmts(
 
 pub(super) fn collect_referenced_idents_in_expr(
     expr: &CxxExpr,
-    bound: &HashSet<String>,
+    bound: &FxHashSet<String>,
     out: &mut Vec<String>,
 ) {
     match expr {

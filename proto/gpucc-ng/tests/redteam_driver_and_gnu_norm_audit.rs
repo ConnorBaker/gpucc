@@ -340,9 +340,9 @@ int main() {
     let st_cxx = exec_status(&cxx_exe);
     assert_eq!(st_cxx.code(), Some(42));
 
-    // 2. Verify invalid bitfield widths/names (and C++ non-zero bitfield brace init) are REJECTED,
-    //    while valid C bitfield reads, writes, compound-assigns, and non-zero initializers execute
-    //    with exact LP64 bit-masking and sign-extension!
+    // 2. Verify invalid bitfield widths/names/addresses/references in C and C++ are REJECTED,
+    //    while valid C & C++ bitfield reads, writes, compound-assigns, and non-zero initializers
+    //    execute with exact LP64 bit-masking and sign-extension!
     let must_reject_cases: &[(&str, &str, &str)] = &[
         (
             "gcc",
@@ -356,8 +356,28 @@ int main() {
         ),
         (
             "g++",
-            "bf_cxx_nonzero.cpp",
-            "struct S { unsigned a : 3; unsigned b : 5; };\nint main() { S s = { 9, 1 }; return sizeof(s); }\n",
+            "bf_cxx_overwide.cpp",
+            "struct Bad { unsigned a : 33; };\nint main() { return (int)sizeof(Bad); }\n",
+        ),
+        (
+            "g++",
+            "bf_cxx_named_zero.cpp",
+            "struct BadZ { int named_zero : 0; };\nint main() { return 0; }\n",
+        ),
+        (
+            "g++",
+            "bf_cxx_addr_of.cpp",
+            "struct S { unsigned a : 3; };\nint main() { S s{1}; auto p = &s.a; return p != nullptr; }\n",
+        ),
+        (
+            "g++",
+            "bf_cxx_nonconst_ref.cpp",
+            "struct S { unsigned a : 3; };\nint main() { S s{1}; unsigned &r = s.a; return (int)r; }\n",
+        ),
+        (
+            "g++",
+            "bf_cxx_aligned.cpp",
+            "struct S { unsigned a : 3 __attribute__((aligned(8))); };\nint main() { return sizeof(S); }\n",
         ),
     ];
 
@@ -376,6 +396,33 @@ int main() {
             "case `{fname}` MUST be rejected instead of silently miscompiling, got Ok"
         );
     }
+
+    let bf_cxx_nz = dir.join("bf_cxx_nonzero.cpp");
+    let bf_cxx_nz_exe = dir.join("bf_cxx_nonzero_exe");
+    fs::write(
+        &bf_cxx_nz,
+        "struct S { unsigned a : 3; unsigned b : 5; int c : 4; };\n\
+         int main() {\n\
+             S s = { 9, 1, -3 };\n\
+             if (sizeof(S) != 4) return 1;\n\
+             if (s.a != 1 || s.b != 1 || s.c != -3) return 2;\n\
+             s.a += 7;\n\
+             if (s.a != 0 || s.b != 1 || s.c != -3) return 3;\n\
+             return 42;\n\
+         }\n",
+    )
+    .unwrap();
+    run_driver_argv(&[
+        "g++".to_string(),
+        native_target_flag().to_string(),
+        "--freestanding".to_string(),
+        "-nostdinc".to_string(),
+        bf_cxx_nz.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        bf_cxx_nz_exe.to_string_lossy().into_owned(),
+    ])
+    .expect("compile C++ non-zero bitfield brace init");
+    assert_eq!(exec_status(&bf_cxx_nz_exe).code(), Some(42));
 
     let bf_exec_c = dir.join("bf_exec_exact.c");
     let bf_exec_exe = dir.join("bf_exec_exact");
@@ -681,13 +728,13 @@ fn trap1_packed_aligned_alignas_pragma_pack_and_string_comment_safety() {
 
     let hazard_cases: &[(&str, &str, &str)] = &[
         (
-            "g++",
-            "cxx_packed_struct.cpp",
-            "struct __attribute__((packed)) Pkt { char a; int b; };\n",
-        ),
-        (
             "gcc",
             "packed_forward_decl.c",
+            "struct __attribute__((packed)) ForwardOnly;\n",
+        ),
+        (
+            "g++",
+            "cxx_packed_forward_decl.cpp",
             "struct __attribute__((packed)) ForwardOnly;\n",
         ),
         (
@@ -702,23 +749,18 @@ fn trap1_packed_aligned_alignas_pragma_pack_and_string_comment_safety() {
         ),
         (
             "gcc",
-            "attr_aligned_struct.c",
-            "struct __attribute__((aligned(64))) CacheLine { int x; };\n",
+            "attr_aligned_non_pow2.c",
+            "struct __attribute__((aligned(12))) BadAlign { int x; };\n",
         ),
         (
             "gcc",
-            "attr_aligned_var.c",
-            "int buf[4] __attribute__((aligned(64)));\nint main(void) { return buf[0]; }\n",
-        ),
-        (
-            "gcc",
-            "c11_alignas.c",
-            "_Alignas(64) int buf[4];\nint main(void) { return buf[0]; }\n",
+            "c11_alignas_non_pow2.c",
+            "_Alignas(7) int buf[4];\nint main(void) { return buf[0]; }\n",
         ),
         (
             "g++",
-            "cxx_alignas.cpp",
-            "struct alignas(64) CxxCache { int x; };\nint main() { return sizeof(CxxCache); }\n",
+            "cxx_alignas_non_pow2.cpp",
+            "struct alignas(3) BadCxxAlign { int x; };\nint main() { return sizeof(BadCxxAlign); }\n",
         ),
     ];
 
@@ -737,6 +779,64 @@ fn trap1_packed_aligned_alignas_pragma_pack_and_string_comment_safety() {
             "`{fname}` MUST be rejected to prevent silent layout corruption, got Ok"
         );
     }
+
+    // Supported C/C++ packed & over-aligned constructs execute with hardware-true layout & stack alignment!
+    let c_align_src = dir.join("c_aligned_64_live.c");
+    let c_align_exe = dir.join("c_aligned_64_live");
+    fs::write(
+        &c_align_src,
+        "struct __attribute__((aligned(64))) CacheLine { int x; };\n\
+         int g_buf[4] __attribute__((aligned(64)));\n\
+         int main(void) {\n\
+             _Alignas(64) int l_buf[4] = { 10, 20, 12, 0 };\n\
+             struct CacheLine cl = { 0 };\n\
+             if (sizeof(struct CacheLine) != 64 || _Alignof(struct CacheLine) != 64) return 1;\n\
+             if (((unsigned long)g_buf & 63UL) != 0UL) return 2;\n\
+             if (((unsigned long)l_buf & 63UL) != 0UL) return 3;\n\
+             if (((unsigned long)&cl & 63UL) != 0UL) return 4;\n\
+             return l_buf[0] + l_buf[1] + l_buf[2] + cl.x;\n\
+         }\n",
+    )
+    .unwrap();
+    run_driver_argv(&[
+        "gcc".to_string(),
+        native_target_flag().to_string(),
+        "--freestanding".to_string(),
+        "-nostdinc".to_string(),
+        c_align_src.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        c_align_exe.to_string_lossy().into_owned(),
+    ])
+    .expect("compile C 64B aligned live check");
+    assert_eq!(exec_status(&c_align_exe).code(), Some(42));
+
+    let cxx_pack_align_src = dir.join("cxx_packed_alignas_live.cpp");
+    let cxx_pack_align_exe = dir.join("cxx_packed_alignas_live");
+    fs::write(
+        &cxx_pack_align_src,
+        "struct __attribute__((packed)) Pkt { char a; int b; };\n\
+         struct alignas(64) CxxCache { int x; };\n\
+         int main() {\n\
+             Pkt p{2, 40};\n\
+             alignas(64) CxxCache c{0};\n\
+             if (sizeof(Pkt) != 5 || alignof(Pkt) != 1) return 1;\n\
+             if (sizeof(CxxCache) != 64 || alignof(CxxCache) != 64) return 2;\n\
+             if (((unsigned long)&c & 63UL) != 0UL) return 3;\n\
+             return p.a + p.b + c.x;\n\
+         }\n",
+    )
+    .unwrap();
+    run_driver_argv(&[
+        "g++".to_string(),
+        native_target_flag().to_string(),
+        "--freestanding".to_string(),
+        "-nostdinc".to_string(),
+        cxx_pack_align_src.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        cxx_pack_align_exe.to_string_lossy().into_owned(),
+    ])
+    .expect("compile C++ packed + alignas(64) live check");
+    assert_eq!(exec_status(&cxx_pack_align_exe).code(), Some(42));
 
     // String & comment safety in pure sandbox (`--freestanding` live byte-by-byte verification!):
     let str_c = dir.join("string_safety.c");

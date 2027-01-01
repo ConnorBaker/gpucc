@@ -1,6 +1,8 @@
 //! Compile-Time `constexpr` Evaluation Bridge & C++17 Variadic Pack Expansion.
 
-use std::collections::HashMap;
+use std::collections::HashMap as StdHashMap;
+
+use rustc_hash::FxHashMap;
 
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::{
@@ -22,7 +24,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
-        locals: &HashMap<String, ConstVal>,
+        locals: &StdHashMap<String, ConstVal>,
     ) -> Result<ConstVal, String> {
         let ce = self.lower_to_const_expr(expr, ns, cur_class, env)?;
         self.const_env.eval_expr(&ce, locals)
@@ -69,7 +71,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     callee: sym,
                     args: Vec::new(),
                 };
-                return self.const_env.eval_expr(&ce, &HashMap::new())?.as_bool();
+                return self.const_env.eval_expr(&ce, &StdHashMap::new())?.as_bool();
             }
             walk = self.classes[owner.0 as usize].base_class;
         }
@@ -100,7 +102,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxExpr::Nullptr => Ok(ConstExpr::Lit(ConstVal::u64(0))),
             CxxExpr::IsConstantEvaluated => Ok(ConstExpr::Lit(ConstVal::Bool(true))),
             CxxExpr::NoexceptExpr(inner) => {
-                let empty_locals = HashMap::new();
+                let empty_locals = FxHashMap::default();
                 let (_, _, can_throw) =
                     self.infer_expr_unevaluated_ext(inner, &empty_locals, ns, cur_class, env)?;
                 Ok(ConstExpr::Lit(ConstVal::Bool(!can_throw)))
@@ -161,9 +163,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let sz = if let CxxExpr::StringLit(s) = inner.as_ref() {
                     (s.len() + 1) as u64
                 } else {
-                    let local_tys: HashMap<String, CxxType> = match &self.fn_param_scope {
+                    let local_tys: FxHashMap<String, CxxType> = match &self.fn_param_scope {
                         Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
-                        _ => HashMap::new(),
+                        _ => FxHashMap::default(),
                     };
                     let (ty, _, _) =
                         self.infer_expr_unevaluated_ext(inner, &local_tys, ns, cur_class, env)?;
@@ -175,17 +177,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok(ConstExpr::Lit(ConstVal::u64(sz)))
             }
             CxxExpr::AlignofType(te) => {
-                let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
-                let hty = ty
-                    .non_ref()
-                    .to_hir_type(&mut self.types, &self.classes, &self.enums);
-                let al = self.types.align_of(hty).max(1);
-                Ok(ConstExpr::Lit(ConstVal::u64(u64::from(al))))
+                let (_, eff_al) =
+                    self.resolve_type_with_effective_align(te, ns, cur_class, env)?;
+                Ok(ConstExpr::Lit(ConstVal::u64(u64::from(eff_al.max(1)))))
             }
             CxxExpr::AlignofExpr(inner) => {
-                let local_tys: HashMap<String, CxxType> = match &self.fn_param_scope {
+                let local_tys: FxHashMap<String, CxxType> = match &self.fn_param_scope {
                     Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
-                    _ => HashMap::new(),
+                    _ => FxHashMap::default(),
                 };
                 let (ty, _, _) =
                     self.infer_expr_unevaluated_ext(inner, &local_tys, ns, cur_class, env)?;
@@ -305,6 +304,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         if let Some((owner_cid, hir_fidx, _)) =
                             self.find_field_in_hierarchy(cid, member)
                         {
+                            if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                                return Err(
+                                    "cannot form pointer-to-member to bit-field".to_string()
+                                );
+                            }
                             let base_off = self.cumulative_base_offset(cid, owner_cid).unwrap_or(0);
                             let sid = self.classes[owner_cid.0 as usize].struct_id;
                             let field_off =
@@ -316,7 +320,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                 }
                 if *op == UnaryOp::LogNot {
-                    let empty_locals = HashMap::new();
+                    let empty_locals = FxHashMap::default();
                     if let Ok(inner_ty) =
                         self.infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
                         && inner_ty.is_member_data_ptr()
@@ -346,7 +350,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     .to_const_binop()
                     .ok_or_else(|| format!("unsupported binary `{op:?}` in constexpr"))?;
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
-                    let empty_locals = HashMap::new();
+                    let empty_locals = FxHashMap::default();
                     let lhs_pdm = self
                         .infer_expr_type_light(lhs, &empty_locals, ns, cur_class, env)
                         .is_ok_and(|t| t.is_member_data_ptr());
@@ -390,7 +394,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
                 let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env)?);
                 if cty.is_bool() {
-                    let empty_locals = HashMap::new();
+                    let empty_locals = FxHashMap::default();
                     if self
                         .infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
                         .is_ok_and(|t| t.is_member_data_ptr())
@@ -649,7 +653,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 is_arrow: false,
             } => {
                 let b = self.lower_to_const_expr(base, ns, cur_class, env)?;
-                let empty_locals = HashMap::new();
+                let empty_locals = FxHashMap::default();
                 let mty =
                     self.infer_expr_type_light(member_ptr, &empty_locals, ns, cur_class, env)?;
                 if let CxxType::MemberPtr { class_ty, .. } = mty.unqualified()
@@ -668,9 +672,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         let cls = &self.classes[c.0 as usize];
                         let sid = cls.struct_id;
                         for (fidx, (fname, _, _)) in cls.fields.iter().enumerate() {
-                            let h_idx = (cls.first_own_hir_field_idx as usize) + fidx;
+                            let h_idx = cls.field_hir_indices[fidx];
+                            if (h_idx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                                continue;
+                            }
                             let f_off = i64::from(
-                                self.types.structs[sid.0 as usize].layout.field_offsets[h_idx],
+                                self.types.structs[sid.0 as usize].layout.field_offsets
+                                    [h_idx as usize],
                             );
                             if base_off + f_off == byte_off {
                                 return Ok(ConstExpr::Field {
@@ -1206,7 +1214,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
             | CxxTypeExpr::UnderlyingType(i)
-            | CxxTypeExpr::TypeTransform { arg: i, .. } => Self::type_expr_mentions_pack(i, env),
+            | CxxTypeExpr::TypeTransform { arg: i, .. }
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => Self::type_expr_mentions_pack(i, env),
             CxxTypeExpr::MemberPtr {
                 class_ty,
                 member_ty,
@@ -1301,7 +1311,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
             | CxxTypeExpr::UnderlyingType(i)
-            | CxxTypeExpr::TypeTransform { arg: i, .. } => Self::find_type_pack_arity(i, env),
+            | CxxTypeExpr::TypeTransform { arg: i, .. }
+            | CxxTypeExpr::VectorBytes { elem: i, .. }
+            | CxxTypeExpr::Attributed { inner: i, .. } => Self::find_type_pack_arity(i, env),
             CxxTypeExpr::MemberPtr {
                 class_ty,
                 member_ty,
@@ -1603,6 +1615,19 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             } => CxxTypeExpr::Decltype {
                 expr: Box::new(self.subst_pack_elem(expr, elem_idx, env)),
                 is_parenthesized_id: *is_parenthesized_id,
+            },
+            CxxTypeExpr::VectorBytes { elem, bytes } => CxxTypeExpr::VectorBytes {
+                elem: Box::new(self.subst_type_pack_elem(elem, elem_idx, env)),
+                bytes: Box::new(self.subst_pack_elem(bytes, elem_idx, env)),
+            },
+            CxxTypeExpr::Attributed {
+                inner,
+                is_packed,
+                align_specs,
+            } => CxxTypeExpr::Attributed {
+                inner: Box::new(self.subst_type_pack_elem(inner, elem_idx, env)),
+                is_packed: *is_packed,
+                align_specs: align_specs.clone(),
             },
             other => other.clone(),
         }

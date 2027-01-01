@@ -217,6 +217,8 @@ dependencies = [
  "gpucc-ehframe",
  "gpucc-ld",
  "gpucc-preproc",
+ "rayon",
+ "rustc-hash",
 ]
 
 [[package]]

@@ -313,14 +313,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 })
             }
             CxxExpr::AlignofType(te) => {
-                let ty = self.resolve_local_or_global_type(te, scope)?;
-                let hty = ty.non_ref().to_hir_type(
-                    &mut self.compiler.types,
-                    &self.compiler.classes,
-                    &self.compiler.enums,
-                );
-                let al = self.compiler.types.align_of(hty).max(1);
-                let op = self.push_op(HirOpKind::ConstInt(i64::from(al)), HirTypeTable::U64);
+                let (_, al) = self.resolve_local_or_global_type_with_align(te, scope)?;
+                let op = self.push_op(HirOpKind::ConstInt(i64::from(al.max(1))), HirTypeTable::U64);
                 Ok(LoweredVal {
                     op,
                     cxx_ty: CxxType::Builtin(BuiltinType::ULong),
@@ -342,7 +336,37 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     &self.compiler.classes,
                     &self.compiler.enums,
                 );
-                let al = self.compiler.types.align_of(hty).max(1);
+                let mut al = self.compiler.types.align_of(hty).max(1);
+                if let CxxExpr::Name(qn) = inner.as_ref() {
+                    if let Some(single) = qn.as_single_ident()
+                        && let Some(lv) = self.lookup_local(single, scope)
+                    {
+                        if let crate::hir::HirVarStorage::AutoAligned { align } =
+                            self.symbols[lv.sym.0 as usize].storage
+                        {
+                            al = align.max(1);
+                        }
+                    } else {
+                        let rel = qn
+                            .segments
+                            .iter()
+                            .map(|(s, _)| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if let Some(gidx) = self.compiler.resolve_cxx_global_var_fq(
+                            &self.ns_path,
+                            &rel,
+                            qn.global_root,
+                        ) {
+                            let gsym = &self.compiler.cxx_global_vars[gidx as usize].0;
+                            if let Some(gv) =
+                                self.compiler.globals.iter().rev().find(|g| &g.name == gsym)
+                            {
+                                al = al.max(gv.align);
+                            }
+                        }
+                    }
+                }
                 let op = self.push_op(HirOpKind::ConstInt(i64::from(al)), HirTypeTable::U64);
                 Ok(LoweredVal {
                     op,
@@ -402,6 +426,12 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 {
                     val = conv;
                 }
+                if target_ty.vector_info().is_some() != val.cxx_ty.vector_info().is_some() {
+                    return Err(
+                        "cannot cast between 128-bit SIMD vector and non-vector scalar type"
+                            .to_string(),
+                    );
+                }
                 let op = self.coerce_cxx_scalar(&val, &target_ty);
                 Ok(LoweredVal {
                     op,
@@ -441,6 +471,17 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         cxx_ty: target_ty.decay(),
                         is_lval: false,
                         lval: Some(HirLValue::Var(tmp_sym)),
+                    });
+                }
+                if target_ty.vector_info().is_some() {
+                    let exp = self.compiler.expand_call_args(args, &self.subst_env)?;
+                    let op =
+                        self.build_cxx_vector_init_op(&target_ty, &exp, *is_brace, scope, out)?;
+                    return Ok(LoweredVal {
+                        op,
+                        cxx_ty: target_ty.decay(),
+                        is_lval: false,
+                        lval: None,
                     });
                 }
                 let exp = self.compiler.expand_call_args(args, &self.subst_env)?;
@@ -1074,6 +1115,30 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             &self.compiler.classes,
             &self.compiler.enums,
         );
+        if matches!(
+            self.func_exec_space,
+            crate::hir::ExecSpace::Device | crate::hir::ExecSpace::GlobalKernel
+        ) {
+            if (hir_field_idx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                let bidx = (hir_field_idx & !crate::hir::BITFIELD_MEMBER_FLAG) as usize;
+                if self.compiler.types.structs[sid.0 as usize].bitfields[bidx].packed_byte_span != 0
+                {
+                    return Err(
+                        "packed bit-field access is not supported in GPU device code".to_string(),
+                    );
+                }
+            } else {
+                let f_off = self.compiler.types.structs[sid.0 as usize].layout.field_offsets
+                    [hir_field_idx as usize];
+                let f_al = self.compiler.types.align_of(f_hir).max(1);
+                if f_off % f_al != 0 {
+                    return Err(
+                        "unaligned packed struct field access is not supported in GPU device code"
+                            .to_string(),
+                    );
+                }
+            }
+        }
         let field_op = self.push_op(
             HirOpKind::Field {
                 base: owner_ptr,
@@ -1136,6 +1201,91 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             );
         }
 
+        if let Some((elem_b, lanes)) = base_val.cxx_ty.vector_info() {
+            let mut elem_cxx = CxxType::Builtin(elem_b);
+            if base_val.cxx_ty.non_ref().is_const_qualified() {
+                elem_cxx = elem_cxx.with_const();
+            }
+            let elem_hir = CxxType::Builtin(elem_b).to_hir_type(
+                &mut self.compiler.types,
+                &self.compiler.classes,
+                &self.compiler.enums,
+            );
+            let idx_op = self.coerce_cxx_scalar(&idx_val, &CxxType::Builtin(BuiltinType::Long));
+            if base_val.is_lval && base_val.lval.is_some() {
+                let base_hir = base_val.cxx_ty.decay().to_hir_type(
+                    &mut self.compiler.types,
+                    &self.compiler.classes,
+                    &self.compiler.enums,
+                );
+                let vec_addr = self.address_of_lvalue(base_val.lval.as_ref().unwrap(), base_hir);
+                let elem_ptr_ty = self.compiler.types.intern_ptr(elem_hir);
+                let elem_ptr = self.coerce_hir_op(vec_addr, elem_ptr_ty);
+                let op = self.push_op(
+                    HirOpKind::Index {
+                        base: elem_ptr,
+                        index: idx_op,
+                    },
+                    elem_hir,
+                );
+                return Ok(LoweredVal {
+                    op,
+                    cxx_ty: elem_cxx,
+                    is_lval: true,
+                    lval: Some(HirLValue::Index {
+                        base: elem_ptr,
+                        index: idx_op,
+                    }),
+                });
+            }
+            let Some(lkind) = base_val.cxx_ty.simd_lane_kind(self.compiler.is_aarch64) else {
+                return Err("invalid SIMD vector lane kind in subscript".to_string());
+            };
+            let vec_hir = lkind.intern_hir_type(&mut self.compiler.types);
+            let vec_op = self.coerce_hir_op(base_val.op, vec_hir);
+            let const_idx = crate::simd::eval_const_hir_int(&self.ops, idx_op).or_else(|| {
+                self.eval_constexpr_in_scope(idx_e, scope)
+                    .ok()
+                    .and_then(|cv| cv.as_i64().ok())
+            });
+            if let Some(cidx) = const_idx {
+                if cidx < 0 || cidx >= i64::from(lanes) {
+                    return Err(format!(
+                        "SIMD vector lane index {cidx} out of bounds 0..{lanes}"
+                    ));
+                }
+                let op = self.push_op(
+                    HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLane {
+                        vec: vec_op,
+                        lane: cidx as u8,
+                        kind: lkind,
+                    }),
+                    elem_hir,
+                );
+                return Ok(LoweredVal {
+                    op,
+                    cxx_ty: elem_cxx.decay(),
+                    is_lval: false,
+                    lval: None,
+                });
+            }
+            let idx_i32 = self.coerce_hir_op(idx_op, HirTypeTable::I32);
+            let op = self.push_op(
+                HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLaneDyn {
+                    vec: vec_op,
+                    index: idx_i32,
+                    elem_ty: elem_hir,
+                }),
+                elem_hir,
+            );
+            return Ok(LoweredVal {
+                op,
+                cxx_ty: elem_cxx.decay(),
+                is_lval: false,
+                lval: None,
+            });
+        }
+
         let elem_cxx = match base_val.cxx_ty.non_ref().unqualified() {
             CxxType::Ptr(inner) | CxxType::Array(inner, _) => (**inner).clone(),
             _ => {
@@ -1178,7 +1328,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         out: &mut Vec<HirStmtId>,
     ) -> Result<LoweredVal, String> {
         match op {
-            UnaryOp::Plus => self.lower_expr(inner, scope, out),
+            UnaryOp::Plus => {
+                let v = self.lower_expr(inner, scope, out)?;
+                if v.cxx_ty.vector_info().is_some() {
+                    return Ok(LoweredVal {
+                        op: v.op,
+                        cxx_ty: v.cxx_ty.decay(),
+                        is_lval: false,
+                        lval: None,
+                    });
+                }
+                Ok(v)
+            }
             UnaryOp::AddrOf => {
                 // Pointer-to-member literal `&Class::field` or `&Class::method`!
                 if let CxxExpr::Name(qn) = inner
@@ -1222,6 +1383,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     .lval
                     .as_ref()
                     .ok_or_else(|| "cannot take address `&` of rvalue".to_string())?;
+                if matches!(
+                    lv,
+                    HirLValue::Field { field_idx, .. }
+                        if (field_idx & crate::hir::BITFIELD_MEMBER_FLAG) != 0
+                ) {
+                    return Err("cannot take address `&` of bit-field".to_string());
+                }
                 let inner_ty = val.cxx_ty.non_ref().clone();
                 let elem_hir = inner_ty.to_hir_type(
                     &mut self.compiler.types,
@@ -1272,6 +1440,29 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
             UnaryOp::Neg => {
                 let v = self.lower_expr(inner, scope, out)?;
+                if let Some(kind) = v.cxx_ty.simd_lane_kind(self.compiler.is_aarch64) {
+                    let res_ty = v.cxx_ty.decay();
+                    let hty = res_ty.to_hir_type(
+                        &mut self.compiler.types,
+                        &self.compiler.classes,
+                        &self.compiler.enums,
+                    );
+                    let arg = self.coerce_hir_op(v.op, hty);
+                    let neg = self.push_op(
+                        HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
+                            op: crate::simd::SimdUnaryOp::Neg,
+                            arg,
+                            kind,
+                        }),
+                        hty,
+                    );
+                    return Ok(LoweredVal {
+                        op: neg,
+                        cxx_ty: res_ty,
+                        is_lval: false,
+                        lval: None,
+                    });
+                }
                 let res_ty = if v.cxx_ty.is_double() {
                     CxxType::Builtin(BuiltinType::Double)
                 } else if v.cxx_ty.is_float() {
@@ -1317,6 +1508,34 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         return self.emit_call_to_func_instance(fid, Some(tptr), &[], scope, out);
                     }
                 }
+                if let Some(kind) = v.cxx_ty.simd_lane_kind(self.compiler.is_aarch64) {
+                    if kind.is_float() {
+                        return Err(
+                            "`~` cannot be applied to floating-point SIMD vector".to_string()
+                        );
+                    }
+                    let res_ty = v.cxx_ty.decay();
+                    let hty = res_ty.to_hir_type(
+                        &mut self.compiler.types,
+                        &self.compiler.classes,
+                        &self.compiler.enums,
+                    );
+                    let arg = self.coerce_hir_op(v.op, hty);
+                    let bn = self.push_op(
+                        HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
+                            op: crate::simd::SimdUnaryOp::BitNot,
+                            arg,
+                            kind,
+                        }),
+                        hty,
+                    );
+                    return Ok(LoweredVal {
+                        op: bn,
+                        cxx_ty: res_ty,
+                        is_lval: false,
+                        lval: None,
+                    });
+                }
                 let res_ty = common_cxx_numeric_type(&v.cxx_ty, &v.cxx_ty, &self.compiler.enums);
                 let arg = self.coerce_cxx_scalar(&v, &res_ty);
                 let hty = self.ops[arg.0 as usize].ty;
@@ -1360,6 +1579,15 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     {
                         v = conv;
                     }
+                }
+                if v.cxx_ty.vector_info().is_some() {
+                    let zero = LoweredVal {
+                        op: self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32),
+                        cxx_ty: CxxType::i32_ty(),
+                        is_lval: false,
+                        lval: None,
+                    };
+                    return self.lower_cxx_vector_binary_values(BinOp::Eq, &v, &zero);
                 }
                 let cond_i32 = self.to_cond_op_in_scope(&v, scope, out)?;
                 let inv_i32 = self.push_op(
@@ -1422,6 +1650,15 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                         },
                         hty,
                     )
+                } else if v.cxx_ty.vector_info().is_some() {
+                    let one_val = LoweredVal {
+                        op: self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I32),
+                        cxx_ty: CxxType::i32_ty(),
+                        is_lval: false,
+                        lval: None,
+                    };
+                    let bop = if is_inc { BinOp::Add } else { BinOp::Sub };
+                    self.lower_cxx_vector_binary_values(bop, &v, &one_val)?.op
                 } else {
                     let one = if hty == HirTypeTable::F32 {
                         self.push_op(HirOpKind::ConstFloat(1.0), HirTypeTable::F32)
@@ -1805,6 +2042,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     ) -> Result<LoweredVal, String> {
         let ld = lhs_val.cxx_ty.decay();
         let rd = rhs_val.cxx_ty.decay();
+
+        if ld.vector_info().is_some() || rd.vector_info().is_some() {
+            return self.lower_cxx_vector_binary_values(op, lhs_val, rhs_val);
+        }
 
         // Pointer arithmetic (`ptr + k`, `k + ptr`, `ptr - k`, `ptr - ptr`)
         match (op, &ld, &rd) {
@@ -3395,6 +3636,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if let Some((owner_cid, hir_fidx, fty)) =
             self.compiler.find_field_in_hierarchy(req_cid, member)
         {
+            if (hir_fidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                return Err("cannot form pointer-to-member to bit-field".to_string());
+            }
             let sid = self.compiler.classes[owner_cid.0 as usize].struct_id;
             let field_off =
                 self.compiler.types.structs[sid.0 as usize].layout.field_offsets[hir_fidx as usize];
@@ -4210,5 +4454,179 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             walk = self.compiler.classes[owner_cid.0 as usize].base_class;
         }
         Ok(None)
+    }
+
+    pub(super) fn build_cxx_vector_init_op(
+        &mut self,
+        target_vec_ty: &CxxType,
+        elems: &[CxxExpr],
+        is_brace: bool,
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<HirOpId, String> {
+        let Some((elem_b, lanes)) = target_vec_ty.vector_info() else {
+            return Err("expected SIMD vector type in vector initializer".to_string());
+        };
+        let vec_hir = target_vec_ty.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        if elems.is_empty() {
+            return Ok(self.push_op(HirOpKind::Simd(crate::simd::HirSimdOp::Zero), vec_hir));
+        }
+        if elems.len() == 1 {
+            let v0 = self.lower_expr(&elems[0], scope, out)?;
+            if v0.cxx_ty.vector_info().is_some() {
+                return Ok(self.coerce_hir_op(v0.op, vec_hir));
+            }
+            if !is_brace {
+                return Err(
+                    "parenthesized SIMD vector construction requires a vector argument (use `{...}` for lane list-initialization)"
+                        .to_string(),
+                );
+            }
+            let e0 = self.coerce_cxx_scalar(&v0, &CxxType::Builtin(elem_b));
+            return crate::simd::build_vector_from_elements(
+                vec_hir,
+                &[e0],
+                &mut self.ops,
+                &mut self.compiler.types,
+                |ops, _types, op_id, target_ty| {
+                    let cur = ops[op_id.0 as usize].ty;
+                    if cur == target_ty || target_ty == HirTypeTable::VOID {
+                        op_id
+                    } else {
+                        let id = HirOpId(ops.len() as u32);
+                        ops.push(crate::hir::HirOp {
+                            kind: HirOpKind::Cast {
+                                arg: op_id,
+                                target_ty,
+                            },
+                            ty: target_ty,
+                        });
+                        id
+                    }
+                },
+            );
+        }
+        if !is_brace {
+            return Err(
+                "parenthesized multi-element SIMD vector construction is invalid in C++ (use `{...}`)"
+                    .to_string(),
+            );
+        }
+        if elems.len() > lanes as usize {
+            return Err(format!(
+                "excess elements in SIMD vector initializer (expected at most {lanes}, got {})",
+                elems.len()
+            ));
+        }
+        let elem_cxx = CxxType::Builtin(elem_b);
+        let mut elem_ops = Vec::with_capacity(elems.len());
+        for e in elems {
+            let v = self.lower_expr(e, scope, out)?;
+            elem_ops.push(self.coerce_cxx_scalar(&v, &elem_cxx));
+        }
+        crate::simd::build_vector_from_elements(
+            vec_hir,
+            &elem_ops,
+            &mut self.ops,
+            &mut self.compiler.types,
+            |ops, _types, op_id, target_ty| {
+                let cur = ops[op_id.0 as usize].ty;
+                if cur == target_ty || target_ty == HirTypeTable::VOID {
+                    op_id
+                } else {
+                    let id = HirOpId(ops.len() as u32);
+                    ops.push(crate::hir::HirOp {
+                        kind: HirOpKind::Cast {
+                            arg: op_id,
+                            target_ty,
+                        },
+                        ty: target_ty,
+                    });
+                    id
+                }
+            },
+        )
+    }
+
+    fn lower_cxx_vector_binary_values(
+        &mut self,
+        op: BinOp,
+        lhs_val: &LoweredVal,
+        rhs_val: &LoweredVal,
+    ) -> Result<LoweredVal, String> {
+        let ld = lhs_val.cxx_ty.decay();
+        let rd = rhs_val.cxx_ty.decay();
+        let res_cxx = self.compiler.infer_vector_binary_type(op, &ld, &rd)?;
+        let hir_op = match op {
+            BinOp::Add => HirBinOp::Add,
+            BinOp::Sub => HirBinOp::Sub,
+            BinOp::Mul => HirBinOp::Mul,
+            BinOp::Div => HirBinOp::Div,
+            BinOp::Rem => HirBinOp::Rem,
+            BinOp::BitAnd => HirBinOp::BitAnd,
+            BinOp::BitOr => HirBinOp::BitOr,
+            BinOp::BitXor => HirBinOp::BitXor,
+            BinOp::Shl => HirBinOp::Shl,
+            BinOp::Shr => HirBinOp::Shr,
+            BinOp::Eq => HirBinOp::Eq,
+            BinOp::Ne => HirBinOp::Ne,
+            BinOp::Lt => HirBinOp::Lt,
+            BinOp::Le => HirBinOp::Le,
+            BinOp::Gt => HirBinOp::Gt,
+            BinOp::Ge => HirBinOp::Ge,
+            _ => return Err(format!("unsupported SIMD vector binary operator `{op:?}`")),
+        };
+        let lhs_op = if let Some(lk) = ld.simd_lane_kind(self.compiler.is_aarch64) {
+            let vty = lk.intern_hir_type(&mut self.compiler.types);
+            self.coerce_hir_op(lhs_val.op, vty)
+        } else {
+            lhs_val.op
+        };
+        let rhs_op = if let Some(rk) = rd.simd_lane_kind(self.compiler.is_aarch64) {
+            let vty = rk.intern_hir_type(&mut self.compiler.types);
+            self.coerce_hir_op(rhs_val.op, vty)
+        } else {
+            rhs_val.op
+        };
+        let (simd_kind, simd_ty) = crate::simd::lower_vector_binary_op(
+            hir_op,
+            lhs_op,
+            rhs_op,
+            &mut self.ops,
+            &mut self.compiler.types,
+            |ops, _types, op_id, target_ty| {
+                let cur = ops[op_id.0 as usize].ty;
+                if cur == target_ty || target_ty == HirTypeTable::VOID {
+                    op_id
+                } else {
+                    let id = HirOpId(ops.len() as u32);
+                    ops.push(crate::hir::HirOp {
+                        kind: HirOpKind::Cast {
+                            arg: op_id,
+                            target_ty,
+                        },
+                        ty: target_ty,
+                    });
+                    id
+                }
+            },
+        )?;
+        let raw_op = self.push_op(simd_kind, simd_ty);
+        let res_hir = res_cxx.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        let final_op = self.coerce_hir_op(raw_op, res_hir);
+        Ok(LoweredVal {
+            op: final_op,
+            cxx_ty: res_cxx,
+            is_lval: false,
+            lval: None,
+        })
     }
 }

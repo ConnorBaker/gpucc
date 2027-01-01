@@ -1,11 +1,14 @@
 //! Class Template Monomorphizer, Inheritance/Vtable Layout, `[temp.class.order]` & `constexpr` Bridge.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
+
+use rustc_hash::FxHashMap;
 
 use crate::algebra::ComputeBackend;
 use crate::constexpr_eval::{ConstIntKind, ConstVal};
 use crate::hir::{
-    DataReloc, GlobalSectionKind, HirGlobalVar, HirType, HirTypeTable, StructId, SymLinkage,
+    DataReloc, GlobalSectionKind, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable, StructId,
+    SymLinkage,
 };
 use crate::itanium_mangle::{mangle_type_str, AbiLinkage, BuiltinType};
 
@@ -13,6 +16,42 @@ use super::ast::*;
 use super::cursor::join_ns_name;
 use super::parser_type::fallback_std_alias_builtin;
 use super::types::*;
+
+fn alias_expr_mentions_ident(te: &CxxTypeExpr, target: &str) -> bool {
+    match te {
+        CxxTypeExpr::Named(qn) => qn.segments.iter().any(|(s, ta)| {
+            s == target
+                || ta.as_ref().is_some_and(|args| {
+                    args.iter().any(|a| {
+                        matches!(a, CxxTemplateArgExpr::Type(inner) if alias_expr_mentions_ident(inner, target))
+                    })
+                })
+        }),
+        CxxTypeExpr::Const(i)
+        | CxxTypeExpr::Volatile(i)
+        | CxxTypeExpr::Ptr(i)
+        | CxxTypeExpr::LValueRef(i)
+        | CxxTypeExpr::RValueRef(i)
+        | CxxTypeExpr::Array(i, _)
+        | CxxTypeExpr::PackExpand(i)
+        | CxxTypeExpr::UnderlyingType(i)
+        | CxxTypeExpr::TypeTransform { arg: i, .. }
+        | CxxTypeExpr::VectorBytes { elem: i, .. }
+        | CxxTypeExpr::Attributed { inner: i, .. } => alias_expr_mentions_ident(i, target),
+        CxxTypeExpr::Function { ret, params, .. } => {
+            alias_expr_mentions_ident(ret, target)
+                || params.iter().any(|p| alias_expr_mentions_ident(p, target))
+        }
+        CxxTypeExpr::MemberPtr {
+            class_ty,
+            member_ty,
+        } => {
+            alias_expr_mentions_ident(class_ty, target)
+                || alias_expr_mentions_ident(member_ty, target)
+        }
+        _ => false,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum NormConstraint {
@@ -138,19 +177,21 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(existing);
         }
 
-        let underlying_ty = if let Some(ref ute) = enum_ast.underlying_ty {
+        let explicit_uty = if let Some(ref ute) = enum_ast.underlying_ty {
             let resolved =
                 self.resolve_type_expr(ute, &enum_ast.ns_path, enclosing_class, subst_env)?;
             match *resolved.unqualified() {
-                CxxType::Builtin(b) => b,
-                _ => return Err("enumeration underlying type must be an integral builtin type".to_string()),
+                CxxType::Builtin(b) => Some(b),
+                _ => {
+                    return Err(
+                        "enumeration underlying type must be an integral builtin type".to_string(),
+                    );
+                }
             }
         } else {
-            BuiltinType::Int
+            None
         };
-        let ck = CxxType::Builtin(underlying_ty)
-            .const_int_kind()
-            .unwrap_or(ConstIntKind::I32);
+        let explicit_ck = explicit_uty.and_then(|b| CxxType::Builtin(b).const_int_kind());
 
         let eid = EnumId(self.enums.len() as u32);
         self.enums.push(ConcreteEnum {
@@ -159,16 +200,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             name: enum_ast.name.clone(),
             canonical_key: canonical_key.clone(),
             is_scoped: enum_ast.is_scoped,
-            underlying_ty,
-            enumerators: HashMap::new(),
+            underlying_ty: explicit_uty.unwrap_or(BuiltinType::Int),
+            enumerators: FxHashMap::default(),
         });
         self.enum_by_fq.insert(canonical_key.clone(), eid);
 
         let mut locals = subst_env.to_constexpr_locals();
         let mut next_val: i128 = 0;
-        let mut enumerators = HashMap::with_capacity(enum_ast.enumerators.len());
-
-        let mut raw_vals: Vec<i128> = Vec::with_capacity(enum_ast.enumerators.len());
+        let mut raw_pairs: Vec<(String, i128)> = Vec::with_capacity(enum_ast.enumerators.len());
         for (ename, opt_expr) in &enum_ast.enumerators {
             let raw_val = if let Some(init_e) = opt_expr {
                 self.eval_cxx_constexpr(
@@ -182,19 +221,99 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             } else {
                 next_val
             };
-            raw_vals.push(raw_val);
-            let cv = ConstVal::typed_int(raw_val, ck);
-            next_val = cv.as_i128()? + 1;
-            locals.insert(ename.clone(), cv.clone());
+            let norm_for_seq = if let Some(ck) = explicit_ck {
+                ck.normalize(raw_val)
+            } else {
+                raw_val
+            };
+            raw_pairs.push((ename.clone(), norm_for_seq));
+            next_val = norm_for_seq + 1;
+            let seq_ck = explicit_ck.unwrap_or_else(|| {
+                if norm_for_seq >= i128::from(i32::MIN) && norm_for_seq <= i128::from(i32::MAX) {
+                    ConstIntKind::I32
+                } else if norm_for_seq >= 0 && norm_for_seq <= i128::from(u32::MAX) {
+                    ConstIntKind::U32
+                } else if norm_for_seq >= i128::from(i64::MIN)
+                    && norm_for_seq <= i128::from(i64::MAX)
+                {
+                    ConstIntKind::I64
+                } else {
+                    ConstIntKind::U64
+                }
+            });
+            locals.insert(ename.clone(), ConstVal::typed_int(norm_for_seq, seq_ck));
+        }
+
+        let final_uty = if let Some(uty) = explicit_uty {
+            uty
+        } else if enum_ast.is_scoped {
+            BuiltinType::Int
+        } else if enum_ast.is_packed {
+            let has_neg = raw_pairs.iter().any(|&(_, v)| v < 0);
+            if !has_neg {
+                if raw_pairs.iter().all(|&(_, v)| v <= i128::from(u8::MAX)) {
+                    BuiltinType::UChar
+                } else if raw_pairs.iter().all(|&(_, v)| v <= i128::from(u16::MAX)) {
+                    BuiltinType::UShort
+                } else if raw_pairs.iter().all(|&(_, v)| v <= i128::from(u32::MAX)) {
+                    BuiltinType::UInt
+                } else {
+                    BuiltinType::ULong
+                }
+            } else if raw_pairs
+                .iter()
+                .all(|&(_, v)| v >= i128::from(i8::MIN) && v <= i128::from(i8::MAX))
+            {
+                BuiltinType::SChar
+            } else if raw_pairs
+                .iter()
+                .all(|&(_, v)| v >= i128::from(i16::MIN) && v <= i128::from(i16::MAX))
+            {
+                BuiltinType::Short
+            } else if raw_pairs
+                .iter()
+                .all(|&(_, v)| v >= i128::from(i32::MIN) && v <= i128::from(i32::MAX))
+            {
+                BuiltinType::Int
+            } else {
+                BuiltinType::Long
+            }
+        } else {
+            let has_neg = raw_pairs.iter().any(|&(_, v)| v < 0);
+            if !has_neg {
+                if raw_pairs.iter().all(|&(_, v)| v <= i128::from(i32::MAX)) {
+                    BuiltinType::Int
+                } else if raw_pairs.iter().all(|&(_, v)| v <= i128::from(u32::MAX)) {
+                    BuiltinType::UInt
+                } else {
+                    BuiltinType::ULong
+                }
+            } else if raw_pairs
+                .iter()
+                .all(|&(_, v)| v >= i128::from(i32::MIN) && v <= i128::from(i32::MAX))
+            {
+                BuiltinType::Int
+            } else {
+                BuiltinType::Long
+            }
+        };
+
+        self.enums[eid.0 as usize].underlying_ty = final_uty;
+        let final_ck = CxxType::Builtin(final_uty)
+            .const_int_kind()
+            .unwrap_or(ConstIntKind::I32);
+        let mut enumerators =
+            FxHashMap::with_capacity_and_hasher(raw_pairs.len(), Default::default());
+
+        for (ename, raw_val) in raw_pairs {
+            let cv = ConstVal::typed_int(raw_val, final_ck);
             enumerators.insert(ename.clone(), cv.clone());
 
-            // Register `Enum::Enumerator` for both `enum` and `enum class`.
             self.const_env
                 .insert_const(format!("{canonical_key}::{ename}"), cv.clone());
             self.const_decl_tys
                 .insert(format!("{canonical_key}::{ename}"), CxxType::Enum(eid));
 
-            // For unscoped `enum`, also inject `Enumerator` into enclosing class or namespace!
             if !enum_ast.is_scoped {
                 if let Some(cid) = enclosing_class {
                     let cls_key = self.classes[cid.0 as usize].canonical_key.clone();
@@ -202,46 +321,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         .insert_const(format!("{cls_key}::{ename}"), cv.clone());
                     self.classes[cid.0 as usize]
                         .static_consts
-                        .insert(ename.clone(), (CxxType::Enum(eid), cv));
+                        .insert(ename, (CxxType::Enum(eid), cv));
                 } else {
-                    let fq = join_ns_name(&enum_ast.ns_path, ename);
+                    let fq = join_ns_name(&enum_ast.ns_path, &ename);
                     self.const_decl_tys.insert(fq.clone(), CxxType::Enum(eid));
                     self.const_env.insert_const(fq, cv);
                 }
             }
-        }
-
-        if enum_ast.is_packed && enum_ast.underlying_ty.is_none() {
-            let has_neg = raw_vals.iter().any(|&v| v < 0);
-            let packed_bt = if !has_neg {
-                if raw_vals.iter().all(|&v| v <= i128::from(u8::MAX)) {
-                    BuiltinType::UChar
-                } else if raw_vals.iter().all(|&v| v <= i128::from(u16::MAX)) {
-                    BuiltinType::UShort
-                } else if raw_vals.iter().all(|&v| v <= i128::from(u32::MAX)) {
-                    BuiltinType::UInt
-                } else {
-                    BuiltinType::ULong
-                }
-            } else if raw_vals
-                .iter()
-                .all(|&v| v >= i128::from(i8::MIN) && v <= i128::from(i8::MAX))
-            {
-                BuiltinType::SChar
-            } else if raw_vals
-                .iter()
-                .all(|&v| v >= i128::from(i16::MIN) && v <= i128::from(i16::MAX))
-            {
-                BuiltinType::Short
-            } else if raw_vals
-                .iter()
-                .all(|&v| v >= i128::from(i32::MIN) && v <= i128::from(i32::MAX))
-            {
-                BuiltinType::Int
-            } else {
-                BuiltinType::Long
-            };
-            self.enums[eid.0 as usize].underlying_ty = packed_bt;
         }
 
         self.enums[eid.0 as usize].enumerators = enumerators;
@@ -264,6 +350,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     /// fields to pack directly into `Base`'s tail padding identically to `g++ -O2`!
     pub(super) fn class_is_pod_for_itanium_layout(&self, cid: ClassId) -> bool {
         let cls = &self.classes[cid.0 as usize];
+        if cls.is_packed || cls.has_bitfields {
+            return true;
+        }
         if cls.is_polymorphic
             || cls.base_class.is_some()
             || self.class_has_user_ctors(cid)
@@ -308,9 +397,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 .fields
                 .iter()
                 .enumerate()
-                .find(|(_, (fnm, _, _))| fnm == field_name)
+                .find(|(_, (fnm, _, _))| !fnm.is_empty() && fnm == field_name)
             {
-                return Some((c, cls.first_own_hir_field_idx + (fidx as u16), fty.clone()));
+                return Some((c, cls.field_hir_indices[fidx], fty.clone()));
             }
             cur = cls.base_class;
         }
@@ -581,7 +670,25 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         let (chosen_idx, subst_env) = chosen.unwrap();
         let cls_ast = self.class_asts[chosen_idx].clone();
+        self.instantiate_class_ast(
+            cls_ast,
+            canonical_key,
+            cache_key,
+            concrete_targs,
+            subst_env,
+            None,
+        )
+    }
 
+    fn instantiate_class_ast(
+        &mut self,
+        cls_ast: CxxClassAst,
+        canonical_key: String,
+        cache_key: (String, Option<Vec<ConcreteTemplateArg>>),
+        concrete_targs: Option<Vec<ConcreteTemplateArg>>,
+        subst_env: TemplateSubstEnv,
+        enclosing_class: Option<ClassId>,
+    ) -> Result<ClassId, String> {
         // Resolve single-inheritance base class (if any) before reserving layout!
         if cls_ast.bases.len() > 1 {
             return Err(format!(
@@ -589,7 +696,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ));
         }
         let base_cid: Option<ClassId> = if let Some(base_te) = cls_ast.bases.first() {
-            let bty = self.resolve_type_expr(base_te, &cls_ast.ns_path, None, &subst_env)?;
+            let bty =
+                self.resolve_type_expr(base_te, &cls_ast.ns_path, enclosing_class, &subst_env)?;
             let CxxType::Class(bcid) = *bty.unqualified() else {
                 return Err(format!(
                     "base specifier on `{canonical_key}` does not name a class type"
@@ -623,6 +731,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let cid = ClassId(self.classes.len() as u32);
         self.classes.push(ConcreteClass {
             ns_path: cls_ast.ns_path.clone(),
+            enclosing_class,
             name: cls_ast.name.clone(),
             is_union: cls_ast.is_union,
             is_final: cls_ast.is_final,
@@ -641,10 +750,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             hir_ty: HirTypeTable::VOID,
             struct_id: StructId(0),
             fields: Vec::new(),
-            static_consts: HashMap::new(),
-            type_aliases: HashMap::new(),
+            field_hir_indices: Vec::new(),
+            is_packed: cls_ast.is_packed,
+            has_bitfields: false,
+            static_consts: FxHashMap::default(),
+            type_aliases: FxHashMap::default(),
+            member_alias_alignments: FxHashMap::default(),
             alias_templates: cls_ast.alias_templates.clone(),
-            member_enums: HashMap::new(),
+            member_enums: FxHashMap::default(),
             dtor_inst: None,
             dtor_mangled_d1: None,
             dtor_mangled_d2: None,
@@ -689,65 +802,278 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         self.classes[cid.0 as usize].method_ast_ids = method_ids.clone();
 
-        // 2. Resolve member `using` / `typedef` type aliases.
+        // 1c. Instantiate nested member structs/classes/unions declared inside a class template
+        //     (such as `std::aligned_storage<_Len, _Align>::type` and its inner anonymous struct!),
+        //     exposing each nested record in `type_aliases` for `Outer<...>::Inner` and member fields!
+        let mut deferred_aliases: Vec<(String, CxxTypeExpr)> = Vec::new();
         for (alias_name, alias_expr) in &cls_ast.type_aliases {
-            let resolved =
-                self.resolve_type_expr(alias_expr, &cls_ast.ns_path, Some(cid), &subst_env)?;
-            self.classes[cid.0 as usize]
-                .type_aliases
-                .insert(alias_name.clone(), resolved);
+            if !cls_ast.nested_classes.is_empty()
+                && cls_ast
+                    .nested_classes
+                    .iter()
+                    .any(|nc| alias_expr_mentions_ident(alias_expr, &nc.name))
+            {
+                deferred_aliases.push((alias_name.clone(), alias_expr.clone()));
+                continue;
+            }
+            self.resolve_and_install_member_alias(
+                cid,
+                &cls_ast.ns_path,
+                alias_name,
+                alias_expr,
+                &subst_env,
+            )?;
         }
 
-        // 3. Resolve non-static data fields & compute Pass 4 `AffineAlign` struct/union layout
-        //    with Itanium C++ ABI primary `__vptr` at offset 0 and Empty Base Optimization (EBO)!
-        let mut hir_fields: Vec<(String, crate::hir::TypeId)> = Vec::new();
+        for sub_ast in &cls_ast.nested_classes {
+            let sub_key = format!("{canonical_key}::{}", sub_ast.name);
+            let sub_cache_key = (sub_key.clone(), None);
+            let sub_cid = if let Some(&existing) = self.class_cache.get(&sub_cache_key) {
+                existing
+            } else {
+                let mut sub_env = subst_env.clone();
+                for (anm, aty) in &self.classes[cid.0 as usize].type_aliases {
+                    sub_env
+                        .types
+                        .entry(anm.clone())
+                        .or_insert_with(|| aty.clone());
+                }
+                let mut sub_clone = sub_ast.clone();
+                sub_clone.ns_path = cls_ast.ns_path.clone();
+                self.enter_instantiation(&sub_key)?;
+                let r = self.instantiate_class_ast(
+                    sub_clone,
+                    sub_key,
+                    sub_cache_key,
+                    None,
+                    sub_env,
+                    Some(cid),
+                );
+                self.inst_nest_depth -= 1;
+                r?
+            };
+            self.classes[cid.0 as usize]
+                .type_aliases
+                .insert(sub_ast.name.clone(), CxxType::Class(sub_cid));
+        }
+
+        for (alias_name, alias_expr) in &deferred_aliases {
+            self.resolve_and_install_member_alias(
+                cid,
+                &cls_ast.ns_path,
+                alias_name,
+                alias_expr,
+                &subst_env,
+            )?;
+        }
+
+        // 3. Resolve record-level `alignas` / `aligned(N)`, `packed`, non-static data fields, & bitfields!
+        let class_explicit_align =
+            self.eval_align_specs(&cls_ast.align_specs, &cls_ast.ns_path, Some(cid), &subst_env)?;
+
+        let mut member_specs: Vec<HirAggMemberSpec> = Vec::new();
+        if cls_ast.is_packed {
+            member_specs.push(HirAggMemberSpec::LayoutAttr(
+                crate::hir::HirAggLayoutAttr::StructPacked,
+            ));
+        }
+        if let Some(ca) = class_explicit_align {
+            member_specs.push(HirAggMemberSpec::LayoutAttr(
+                crate::hir::HirAggLayoutAttr::StructAlign(ca),
+            ));
+        }
+
+        let mut reg_field_counter: u16 = 0;
+        let mut bitfield_counter: u16 = 0;
+        let mut has_nonzero_storage_member = false;
+        let mut class_has_bitfields = false;
+
         if has_own_vptr_field {
             let void_ptr = self.types.intern_ptr(HirTypeTable::I8);
             let vptr_ty = self.types.intern_ptr(void_ptr);
-            hir_fields.push(("__vptr".to_string(), vptr_ty));
+            member_specs.push(HirAggMemberSpec::Regular("__vptr".to_string(), vptr_ty));
+            reg_field_counter += 1;
+            has_nonzero_storage_member = true;
         }
 
         let mut base_hir_field_idx: Option<u16> = None;
         if let Some(bcid) = base_cid
             && self.class_has_nonempty_storage(bcid)
         {
-            let b_fidx = hir_fields.len() as u16;
+            let b_fidx = reg_field_counter;
             if self.class_is_pod_for_itanium_layout(bcid) {
-                hir_fields.push(("__base".to_string(), self.classes[bcid.0 as usize].hir_ty));
+                member_specs.push(HirAggMemberSpec::Regular(
+                    "__base".to_string(),
+                    self.classes[bcid.0 as usize].hir_ty,
+                ));
+                reg_field_counter += 1;
             } else {
-                // Non-POD for Itanium layout (`nvsize == dsize`): flatten `Base`'s `HirStructDef`
-                // fields directly so `Derived`'s trailing fields pack into `Base`'s tail padding!
                 let base_sid = self.classes[bcid.0 as usize].struct_id;
                 let base_subfields = self.types.structs[base_sid.0 as usize].fields.clone();
                 for (i, (bf_name, bf_ty)) in base_subfields.into_iter().enumerate() {
-                    hir_fields.push((format!("__base_{i}_{bf_name}"), bf_ty));
+                    member_specs.push(HirAggMemberSpec::Regular(
+                        format!("__base_{i}_{bf_name}"),
+                        bf_ty,
+                    ));
+                    reg_field_counter += 1;
                 }
             }
             base_hir_field_idx = Some(b_fidx);
+            has_nonzero_storage_member = true;
         }
 
-        let first_own_hir_field_idx = hir_fields.len() as u16;
+        let first_own_hir_field_idx = reg_field_counter;
         let mut resolved_fields = Vec::with_capacity(cls_ast.fields.len());
+        let mut field_hir_indices = Vec::with_capacity(cls_ast.fields.len());
+
         for f in &cls_ast.fields {
-            let fty = self.resolve_type_expr(&f.ty, &cls_ast.ns_path, Some(cid), &subst_env)?;
-            let hir_fty = fty.to_hir_type(&mut self.types, &self.classes, &self.enums);
-            resolved_fields.push((f.name.clone(), fty, f.default_init.clone()));
-            hir_fields.push((f.name.clone(), hir_fty));
+            if let Some(ref bw_expr) = f.bit_width {
+                class_has_bitfields = true;
+                let fty = self.resolve_type_expr(&f.ty, &cls_ast.ns_path, Some(cid), &subst_env)?;
+                let locals = subst_env.to_constexpr_locals();
+                let bw_val = self
+                    .eval_cxx_constexpr(bw_expr, &cls_ast.ns_path, Some(cid), &subst_env, &locals)?
+                    .as_i64()?;
+                if bw_val < 0 {
+                    return Err(format!(
+                        "negative width ({bw_val}) for bit-field `{}` in `{canonical_key}`",
+                        f.name
+                    ));
+                }
+                if !f.name.is_empty() && bw_val == 0 {
+                    return Err(format!(
+                        "zero width for named bit-field `{}` in `{canonical_key}`",
+                        f.name
+                    ));
+                }
+                let base_b = match *fty.unqualified() {
+                    CxxType::Builtin(b) => b,
+                    CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
+                    _ => {
+                        return Err(format!(
+                            "bit-field `{}` in `{canonical_key}` must have integral or enumeration type",
+                            f.name
+                        ));
+                    }
+                };
+                if matches!(
+                    base_b,
+                    BuiltinType::Void
+                        | BuiltinType::Float
+                        | BuiltinType::Double
+                        | BuiltinType::LongDouble
+                        | BuiltinType::Nullptr
+                        | BuiltinType::Int128
+                        | BuiltinType::UInt128
+                ) {
+                    return Err(format!(
+                        "bit-field `{}` in `{canonical_key}` has invalid underlying type `{base_b:?}`",
+                        f.name
+                    ));
+                }
+                let hir_fty = fty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let type_bits = i64::from(self.types.size_of(hir_fty)) * 8;
+                if bw_val > 64 || (bw_val > type_bits && base_b != BuiltinType::Bool) {
+                    return Err(format!(
+                        "width of bit-field `{}` ({bw_val}) exceeds its type width ({type_bits})",
+                        f.name
+                    ));
+                }
+                let is_bool = base_b == BuiltinType::Bool;
+                let is_signed = match base_b {
+                    BuiltinType::SChar
+                    | BuiltinType::Short
+                    | BuiltinType::Int
+                    | BuiltinType::Long
+                    | BuiltinType::LongLong
+                    | BuiltinType::WChar => true,
+                    BuiltinType::Char => !self.is_aarch64,
+                    _ => false,
+                };
+                if f.is_packed {
+                    member_specs.push(HirAggMemberSpec::LayoutAttr(
+                        crate::hir::HirAggLayoutAttr::FieldPacked,
+                    ));
+                }
+                if bw_val > 0 {
+                    has_nonzero_storage_member = true;
+                }
+                if f.name.is_empty() {
+                    member_specs.push(HirAggMemberSpec::Bitfield {
+                        name: None,
+                        base_ty: hir_fty,
+                        bit_width: bw_val as u8,
+                        is_signed,
+                        is_bool,
+                    });
+                } else {
+                    let encoded = crate::hir::BITFIELD_MEMBER_FLAG | bitfield_counter;
+                    bitfield_counter += 1;
+                    member_specs.push(HirAggMemberSpec::Bitfield {
+                        name: Some(f.name.clone()),
+                        base_ty: hir_fty,
+                        bit_width: bw_val as u8,
+                        is_signed,
+                        is_bool,
+                    });
+                    resolved_fields.push((f.name.clone(), fty, f.default_init.clone()));
+                    field_hir_indices.push(encoded);
+                }
+            } else {
+                let (fty, f_alias_align) = self.resolve_type_with_effective_align(
+                    &f.ty,
+                    &cls_ast.ns_path,
+                    Some(cid),
+                    &subst_env,
+                )?;
+                let hir_fty = fty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let nat_f_align = self.types.align_of(hir_fty).max(1);
+                let f_exp_align =
+                    self.eval_align_specs(&f.align_specs, &cls_ast.ns_path, Some(cid), &subst_env)?;
+                if f.is_packed {
+                    member_specs.push(HirAggMemberSpec::LayoutAttr(
+                        crate::hir::HirAggLayoutAttr::FieldPacked,
+                    ));
+                }
+                let eff_field_align = match (f_exp_align, f.is_packed || cls_ast.is_packed) {
+                    (Some(ea), true) => Some(ea),
+                    (Some(ea), false) => Some(ea.max(f_alias_align)),
+                    (None, false) if f_alias_align > nat_f_align => Some(f_alias_align),
+                    _ => None,
+                };
+                if let Some(fa) = eff_field_align {
+                    member_specs.push(HirAggMemberSpec::LayoutAttr(
+                        crate::hir::HirAggLayoutAttr::FieldAlign(fa),
+                    ));
+                }
+                let fidx = reg_field_counter;
+                reg_field_counter += 1;
+                has_nonzero_storage_member = true;
+                member_specs.push(HirAggMemberSpec::Regular(f.name.clone(), hir_fty));
+                resolved_fields.push((f.name.clone(), fty, f.default_init.clone()));
+                field_hir_indices.push(fidx);
+            }
         }
-        if hir_fields.is_empty() {
-            hir_fields.push(("__empty_pad".to_string(), HirTypeTable::I8));
+        if !has_nonzero_storage_member {
+            member_specs.push(HirAggMemberSpec::Regular(
+                "__empty_pad".to_string(),
+                HirTypeTable::I8,
+            ));
         }
 
         let hir_struct_name = format!("cxx_{}_{}", cid.0, cls_ast.name);
         let hir_ty = if cls_ast.is_union {
-            self.types.register_union(hir_struct_name, hir_fields)
+            self.types
+                .register_union_with_members(hir_struct_name, member_specs)
         } else {
             self.types
-                .register_struct(hir_struct_name, hir_fields, &self.backend)
+                .register_struct_with_members(hir_struct_name, member_specs, &self.backend)
         };
         let HirType::Struct(sid) = *self.types.get(hir_ty) else {
             unreachable!()
         };
+        self.types.abi_irregular_structs.remove(&sid);
+
         let base_byte_offset = if let Some(bfi) = base_hir_field_idx {
             self.types.structs[sid.0 as usize].layout.field_offsets[bfi as usize]
         } else {
@@ -759,6 +1085,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.classes[cid.0 as usize].base_byte_offset = base_byte_offset;
         self.classes[cid.0 as usize].first_own_hir_field_idx = first_own_hir_field_idx;
         self.classes[cid.0 as usize].fields = resolved_fields;
+        self.classes[cid.0 as usize].field_hir_indices = field_hir_indices;
+        self.classes[cid.0 as usize].has_bitfields = class_has_bitfields;
 
         // 4. Evaluate `static constexpr` members into `ConstEnv` & `ConcreteClass::static_consts`!
         let mut class_locals = subst_env.to_constexpr_locals();
@@ -775,7 +1103,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             };
             let sc_ty = if sc_is_auto {
                 // `static constexpr auto k = init;` takes the (decayed) type of its initializer.
-                let no_locals = HashMap::new();
+                let no_locals = FxHashMap::default();
                 let (t, _, _) = self.infer_expr_unevaluated_ext(
                     &sc.init,
                     &no_locals,
@@ -999,6 +1327,44 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         Ok(cid)
     }
 
+    fn resolve_and_install_member_alias(
+        &mut self,
+        cid: ClassId,
+        ns_path: &[String],
+        alias_name: &str,
+        alias_expr: &CxxTypeExpr,
+        subst_env: &TemplateSubstEnv,
+    ) -> Result<(), String> {
+        let had_vec = matches!(alias_expr, CxxTypeExpr::VectorBytes { .. })
+            || matches!(
+                alias_expr,
+                CxxTypeExpr::Attributed { inner, .. }
+                    if matches!(inner.as_ref(), CxxTypeExpr::VectorBytes { .. })
+            );
+        let is_packed_alias = matches!(
+            alias_expr,
+            CxxTypeExpr::Attributed {
+                is_packed: true,
+                ..
+            }
+        );
+        let (resolved, eff_align) =
+            self.resolve_type_with_effective_align(alias_expr, ns_path, Some(cid), subst_env)?;
+        let hty = resolved
+            .non_ref()
+            .to_hir_type(&mut self.types, &self.classes, &self.enums);
+        let nat_align = self.types.align_of(hty).max(1);
+        if eff_align != nat_align {
+            self.classes[cid.0 as usize]
+                .member_alias_alignments
+                .insert(alias_name.to_string(), (eff_align, had_vec || is_packed_alias));
+        }
+        self.classes[cid.0 as usize]
+            .type_aliases
+            .insert(alias_name.to_string(), resolved);
+        Ok(())
+    }
+
     fn build_and_emit_class_vtable(&mut self, cid: ClassId) -> Result<(), String> {
         let mut slots: Vec<VirtualSlot> = if let Some(bcid) = self.classes[cid.0 as usize].base_class
         {
@@ -1172,7 +1538,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         let mty = CxxType::Class(cid).to_mangle_type(&self.classes, &self.enums);
-        let vtable_sym = format!("_ZTV{}", mangle_type_str(&mty));
+        let vtable_sym = format!("_ZTV{}", postprocess_vector_mangling(mangle_type_str(&mty)));
         let rtti_sym = self.ensure_rtti_type_info(&CxxType::Class(cid));
 
         if self.emitted_vtables.insert(vtable_sym.clone()) {
@@ -1250,7 +1616,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     fn ensure_rtti_for_unqualified(&mut self, ty: &CxxType) -> String {
         let clean = ty.unqualified();
         let mty = clean.to_mangle_type(&self.classes, &self.enums);
-        let type_code = mangle_type_str(&mty);
+        let type_code = postprocess_vector_mangling(mangle_type_str(&mty));
         let zti_sym = format!("_ZTI{type_code}");
 
         // Itanium C++ ABI §2.9.2: fundamental types `X`, `X*`, and `const X*` are defined in
@@ -1704,7 +2070,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ns: &a.ns_path,
             tparams: &a.tparams,
         };
-        let mut bindings: HashMap<String, Vec<CxxTemplateArgExpr>> = HashMap::new();
+        let mut bindings: FxHashMap<String, Vec<CxxTemplateArgExpr>> = FxHashMap::default();
         if !self.unify_pattern_lists(&p_side, b_pat, &a_side, a_pat, &mut bindings) {
             return false;
         }
@@ -1717,7 +2083,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         p_args: &[CxxTemplateArgExpr],
         a_side: &PatternSide<'_>,
         a_args: &[CxxTemplateArgExpr],
-        bindings: &mut HashMap<String, Vec<CxxTemplateArgExpr>>,
+        bindings: &mut FxHashMap<String, Vec<CxxTemplateArgExpr>>,
     ) -> bool {
         let mut ai = 0usize;
         for (pi, p) in p_args.iter().enumerate() {
@@ -1762,7 +2128,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         p: &CxxTemplateArgExpr,
         a_side: &PatternSide<'_>,
         a: &CxxTemplateArgExpr,
-        bindings: &mut HashMap<String, Vec<CxxTemplateArgExpr>>,
+        bindings: &mut FxHashMap<String, Vec<CxxTemplateArgExpr>>,
     ) -> bool {
         let a_param = a_side.param_named_by(a);
         if let Some(tp) = p_side.param_named_by(p) {
@@ -1810,7 +2176,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         p: &CxxTypeExpr,
         a_side: &PatternSide<'_>,
         a: &CxxTypeExpr,
-        bindings: &mut HashMap<String, Vec<CxxTemplateArgExpr>>,
+        bindings: &mut FxHashMap<String, Vec<CxxTemplateArgExpr>>,
     ) -> bool {
         fn peel_cv(mut t: &CxxTypeExpr) -> (bool, bool, &CxxTypeExpr) {
             let mut c = false;
@@ -1824,6 +2190,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     CxxTypeExpr::Volatile(i) => {
                         v = true;
                         t = i;
+                    }
+                    CxxTypeExpr::Attributed { inner, .. } => {
+                        t = inner;
                     }
                     _ => return (c, v, t),
                 }
@@ -1958,6 +2327,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     _ => false,
                 };
                 bound_ok && self.unify_pattern_type(p_side, pi, a_side, ai, bindings)
+            }
+            (
+                CxxTypeExpr::VectorBytes {
+                    elem: pe,
+                    bytes: pb,
+                },
+                CxxTypeExpr::VectorBytes {
+                    elem: ae,
+                    bytes: ab,
+                },
+            ) => {
+                self.unify_pattern_arg(
+                    p_side,
+                    &CxxTemplateArgExpr::Expr((**pb).clone()),
+                    a_side,
+                    &CxxTemplateArgExpr::Expr((**ab).clone()),
+                    bindings,
+                ) && self.unify_pattern_type(p_side, pe, a_side, ae, bindings)
             }
             (CxxTypeExpr::Named(pq), CxxTypeExpr::Named(aq)) => {
                 if aq
@@ -2552,7 +2939,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if matches!(alias_ast.target, CxxTypeExpr::Builtin(_)) {
                         return Some(alias_ast.target.clone());
                     }
-                    let mut map: HashMap<String, CxxTemplateArgExpr> = HashMap::new();
+                    let mut map: FxHashMap<String, CxxTemplateArgExpr> = FxHashMap::default();
                     // 1:1 syntactic mapping: a pack parameter must be fed by exactly one
                     // pack-expansion argument (`index_sequence<Is...>`), a scalar one by a scalar.
                     if alias_ast.tparams.len() == targs.len()
@@ -2595,6 +2982,42 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         env: &mut TemplateSubstEnv,
     ) -> bool {
         match pat {
+            CxxTypeExpr::Attributed { inner, .. } => {
+                self.unify_type_pattern(spec_ns, tparams, inner, actual, env)
+            }
+            CxxTypeExpr::VectorBytes { elem, bytes } => {
+                let CxxType::Vector {
+                    elem: act_elem,
+                    lanes: act_lanes,
+                } = actual
+                else {
+                    return false;
+                };
+                if let Some(bv) = pattern_literal_value(bytes)
+                    && bv != 16
+                {
+                    return false;
+                } else if let CxxExpr::Name(qn) = bytes.as_ref()
+                    && let Some(nm) = qn.as_single_ident()
+                    && let Some(CxxTemplateParam::NonType { is_pack: false, .. }) =
+                        tparams.iter().find(|p| p.name() == nm)
+                {
+                    if let Some(&(_, prev)) = env.nttps.get(nm)
+                        && prev != 16
+                    {
+                        return false;
+                    }
+                    env.nttps.insert(nm.to_string(), (BuiltinType::ULong, 16));
+                }
+                let _ = act_lanes;
+                self.unify_type_pattern(
+                    spec_ns,
+                    tparams,
+                    elem,
+                    &CxxType::Builtin(*act_elem),
+                    env,
+                )
+            }
             CxxTypeExpr::Builtin(b) => actual == &CxxType::Builtin(*b),
             CxxTypeExpr::Const(inner_p) => {
                 let Some(stripped) = actual.strip_top_const() else {
@@ -3029,7 +3452,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn class_partial_constraints_subsume(&self, a_idx: usize, b_idx: usize) -> bool {
         let a = &self.class_asts[a_idx];
         let b = &self.class_asts[b_idx];
-        let mut b_map: Option<HashMap<String, String>> = None;
+        let mut b_map: Option<FxHashMap<String, String>> = None;
         if let (Some(ap), Some(bp)) = (&a.spec_pattern, &b.spec_pattern) {
             let p_side = PatternSide {
                 ns: &b.ns_path,
@@ -3039,7 +3462,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 ns: &a.ns_path,
                 tparams: &a.tparams,
             };
-            let mut bindings = HashMap::new();
+            let mut bindings = FxHashMap::default();
             if self.unify_pattern_lists(&p_side, bp, &a_side, ap, &mut bindings) {
                 let a_pos = Self::positional_param_map(&a.tparams);
                 b_map = Some(Self::mapped_param_map(&b.tparams, &bindings, &a_pos));
@@ -3065,7 +3488,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn var_partial_constraints_subsume(&self, a_idx: usize, b_idx: usize) -> bool {
         let a = &self.var_template_asts[a_idx];
         let b = &self.var_template_asts[b_idx];
-        let mut b_map: Option<HashMap<String, String>> = None;
+        let mut b_map: Option<FxHashMap<String, String>> = None;
         if let (Some(ap), Some(bp)) = (&a.spec_pattern, &b.spec_pattern) {
             let p_side = PatternSide {
                 ns: &b.ns_path,
@@ -3075,7 +3498,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 ns: &a.ns_path,
                 tparams: &a.tparams,
             };
-            let mut bindings = HashMap::new();
+            let mut bindings = FxHashMap::default();
             if self.unify_pattern_lists(&p_side, bp, &a_side, ap, &mut bindings) {
                 let a_pos = Self::positional_param_map(&a.tparams);
                 b_map = Some(Self::mapped_param_map(&b.tparams, &bindings, &a_pos));
@@ -3137,7 +3560,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ns: &a.ns_path,
             tparams: &a.tparams,
         };
-        let mut bindings: HashMap<String, Vec<CxxTemplateArgExpr>> = HashMap::new();
+        let mut bindings: FxHashMap<String, Vec<CxxTemplateArgExpr>> = FxHashMap::default();
         let mut b_used_params: Vec<&CxxTypeExpr> = Vec::new();
 
         for i in 0..n_cmp {
@@ -3167,7 +3590,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 // `B` has a trailing parameter pack matching `A`'s remaining fixed argument(s).
                 let (_, _, b_inner) = Self::peel_ref_for_partial_order(b_te);
                 let (_, _, a_inner) = Self::peel_ref_for_partial_order(a_te);
-                let mut elem_bind: HashMap<String, Vec<CxxTemplateArgExpr>> = HashMap::new();
+                let mut elem_bind: FxHashMap<String, Vec<CxxTemplateArgExpr>> = FxHashMap::default();
                 let single_p_params: Vec<CxxTemplateParam> = b
                     .tparams
                     .iter()
@@ -3335,7 +3758,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             .collect()
     }
 
-    fn positional_param_map(tparams: &[CxxTemplateParam]) -> HashMap<String, String> {
+    fn positional_param_map(tparams: &[CxxTemplateParam]) -> FxHashMap<String, String> {
         tparams
             .iter()
             .enumerate()
@@ -3345,10 +3768,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     fn mapped_param_map(
         b_tparams: &[CxxTemplateParam],
-        bindings: &HashMap<String, Vec<CxxTemplateArgExpr>>,
-        a_map: &HashMap<String, String>,
-    ) -> HashMap<String, String> {
-        let mut out = HashMap::new();
+        bindings: &FxHashMap<String, Vec<CxxTemplateArgExpr>>,
+        a_map: &FxHashMap<String, String>,
+    ) -> FxHashMap<String, String> {
+        let mut out = FxHashMap::default();
         for (i, tp) in b_tparams.iter().enumerate() {
             let mapped = if let Some(args) = bindings.get(tp.name()) {
                 args.iter()
@@ -3369,7 +3792,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         tparams: &[CxxTemplateParam],
         requires_clause: Option<&CxxExpr>,
         decl_tag: &str,
-        override_map: Option<&HashMap<String, String>>,
+        override_map: Option<&FxHashMap<String, String>>,
     ) -> NormConstraint {
         let owned_map;
         let param_map = if let Some(m) = override_map {
@@ -3415,7 +3838,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         ns: &[String],
         expr: &CxxExpr,
         origin_tag: &str,
-        param_map: &HashMap<String, String>,
+        param_map: &FxHashMap<String, String>,
         depth: u32,
     ) -> NormConstraint {
         if depth > 24 {
@@ -3446,7 +3869,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     && let Some(concept) = self.concept_asts.get(&fq)
                 {
                     let raw_targs = qn.segments.last().unwrap().1.as_deref().unwrap_or(&[]);
-                    let mut sub_map = HashMap::new();
+                    let mut sub_map = FxHashMap::default();
                     for (idx, tp) in concept.tparams.iter().enumerate() {
                         if tp.is_pack() {
                             let rest = raw_targs[idx.min(raw_targs.len())..]
@@ -3487,7 +3910,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     fn format_targ_for_constraint(
         arg: &CxxTemplateArgExpr,
-        param_map: &HashMap<String, String>,
+        param_map: &FxHashMap<String, String>,
     ) -> String {
         match arg {
             CxxTemplateArgExpr::Type(te) => Self::format_type_for_constraint(te, param_map),
@@ -3500,7 +3923,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     fn format_type_for_constraint(
         te: &CxxTypeExpr,
-        param_map: &HashMap<String, String>,
+        param_map: &FxHashMap<String, String>,
     ) -> String {
         match te {
             CxxTypeExpr::Builtin(b) => format!("{b:?}"),
@@ -3530,7 +3953,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     fn format_qname_for_constraint(
         qn: &CxxQualName,
-        param_map: &HashMap<String, String>,
+        param_map: &FxHashMap<String, String>,
     ) -> String {
         let mut s = if qn.global_root {
             String::from("::")
@@ -3566,7 +3989,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     fn format_expr_for_constraint(
         expr: &CxxExpr,
-        param_map: &HashMap<String, String>,
+        param_map: &FxHashMap<String, String>,
     ) -> String {
         match expr {
             CxxExpr::Name(qn) => Self::format_qname_for_constraint(qn, param_map),
@@ -3626,9 +4049,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     ) -> bool {
         // Names of the enclosing function (its parameters and locals) stay visible inside a
         // requires-expression written in that function; the expression's own parameters shadow.
-        let mut local_tys: HashMap<String, CxxType> = match &self.fn_param_scope {
+        let mut local_tys: FxHashMap<String, CxxType> = match &self.fn_param_scope {
             Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
-            _ => HashMap::new(),
+            _ => FxHashMap::default(),
         };
         for p in params {
             if p.is_pack {
@@ -3909,10 +4332,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             ns: &a.ns_path,
                             tparams: &a.tparams,
                         };
-                        let mut b1 = HashMap::new();
+                        let mut b1 = FxHashMap::default();
                         let a_ge_b = self.unify_pattern_lists(&p_side, bp, &a_side, ap, &mut b1)
                             && b.tparams.iter().all(|tp| b1.contains_key(tp.name()));
-                        let mut b2 = HashMap::new();
+                        let mut b2 = FxHashMap::default();
                         let b_ge_a = self.unify_pattern_lists(&a_side, ap, &p_side, bp, &mut b2)
                             && a.tparams.iter().all(|tp| b2.contains_key(tp.name()));
                         match (a_ge_b, b_ge_a) {
@@ -3984,7 +4407,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
 fn subst_alias_pattern_type(
     ty: &CxxTypeExpr,
-    map: &HashMap<String, CxxTemplateArgExpr>,
+    map: &FxHashMap<String, CxxTemplateArgExpr>,
 ) -> CxxTypeExpr {
     match ty {
         CxxTypeExpr::Named(qn) => {
@@ -4030,7 +4453,7 @@ fn subst_alias_pattern_type(
 
 fn subst_alias_pattern_arg(
     arg: &CxxTemplateArgExpr,
-    map: &HashMap<String, CxxTemplateArgExpr>,
+    map: &FxHashMap<String, CxxTemplateArgExpr>,
 ) -> CxxTemplateArgExpr {
     match arg {
         CxxTemplateArgExpr::PackExpand(inner) => {

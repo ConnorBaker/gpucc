@@ -457,9 +457,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         match ty.unqualified() {
             CxxType::Function(_) | CxxType::Array(_, 0) => (false, false),
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
-                (true, true)
-            }
+            CxxType::Builtin(_)
+            | CxxType::Ptr(_)
+            | CxxType::Enum(_)
+            | CxxType::MemberPtr { .. }
+            | CxxType::Vector { .. } => (true, true),
             CxxType::Array(elem, _) => self.eval_destructible(elem),
             CxxType::Class(cid) => {
                 let cls = &self.classes[cid.0 as usize];
@@ -636,9 +638,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         match ty.unqualified() {
             CxxType::Function(_) | CxxType::Array(_, 0) => false,
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
-                true
-            }
+            CxxType::Builtin(_)
+            | CxxType::Ptr(_)
+            | CxxType::Enum(_)
+            | CxxType::MemberPtr { .. }
+            | CxxType::Vector { .. } => true,
             CxxType::Array(elem, _) => self.type_has_trivial_destructor(elem),
             CxxType::Class(cid) => {
                 let cls = &self.classes[cid.0 as usize];
@@ -690,9 +694,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return false;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
-                true
-            }
+            CxxType::Builtin(_)
+            | CxxType::Ptr(_)
+            | CxxType::Enum(_)
+            | CxxType::MemberPtr { .. }
+            | CxxType::Vector { .. } => true,
             CxxType::Array(elem, len) => *len > 0 && self.type_is_trivially_copyable(elem),
             CxxType::Class(cid) => {
                 let cid = *cid;
@@ -734,9 +740,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return false;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
-                true
-            }
+            CxxType::Builtin(_)
+            | CxxType::Ptr(_)
+            | CxxType::Enum(_)
+            | CxxType::MemberPtr { .. }
+            | CxxType::Vector { .. } => true,
             CxxType::Array(elem, len) => {
                 *len > 0 && self.type_is_trivially_default_constructible(elem)
             }
@@ -811,9 +819,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return false;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
-                true
-            }
+            CxxType::Builtin(_)
+            | CxxType::Ptr(_)
+            | CxxType::Enum(_)
+            | CxxType::MemberPtr { .. }
+            | CxxType::Vector { .. } => true,
             CxxType::Array(elem, _) => self.type_is_standard_layout(elem),
             CxxType::Class(cid) => {
                 let cls = &self.classes[cid.0 as usize];
@@ -850,6 +860,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     | BuiltinType::Nullptr
             ),
             CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => true,
+            CxxType::Vector { elem, .. } => !matches!(
+                elem,
+                BuiltinType::Float | BuiltinType::Double | BuiltinType::LongDouble
+            ),
             CxxType::Array(elem, len) => *len > 0 && self.type_has_unique_obj_reps(elem),
             CxxType::Class(cid) => {
                 let cid = *cid;
@@ -857,20 +871,28 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 {
                     return false;
                 }
-                let mut leaf_bytes = 0u32;
+                let mut leaf_bits = 0u64;
                 let mut cur = Some(cid);
                 while let Some(c) = cur {
-                    for (_, fty, _) in self.classes[c.0 as usize].fields.clone() {
+                    let sid = self.classes[c.0 as usize].struct_id;
+                    let f_indices = self.classes[c.0 as usize].field_hir_indices.clone();
+                    for (idx, (_, fty, _)) in self.classes[c.0 as usize].fields.clone().into_iter().enumerate() {
                         if !self.type_has_unique_obj_reps(&fty) {
                             return false;
                         }
-                        let fh = fty.to_hir_type(&mut self.types, &self.classes, &self.enums);
-                        leaf_bytes += self.types.size_of(fh);
+                        let f_hidx = f_indices.get(idx).copied().unwrap_or(idx as u16);
+                        if (f_hidx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
+                            let bidx = (f_hidx & !crate::hir::BITFIELD_MEMBER_FLAG) as usize;
+                            leaf_bits += u64::from(self.types.structs[sid.0 as usize].bitfields[bidx].bit_width);
+                        } else {
+                            let fh = fty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                            leaf_bits += u64::from(self.types.size_of(fh)) * 8;
+                        }
                     }
                     cur = self.classes[c.0 as usize].base_class;
                 }
                 let total_sz = self.types.size_of(self.classes[cid.0 as usize].hir_ty);
-                leaf_bytes > 0 && leaf_bytes == total_sz
+                leaf_bits > 0 && leaf_bits == u64::from(total_sz) * 8
             }
             _ => false,
         }
@@ -902,7 +924,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
                 self.eval_constructible(&elem, &[])
             }
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
+            CxxType::Builtin(_)
+            | CxxType::Ptr(_)
+            | CxxType::Enum(_)
+            | CxxType::MemberPtr { .. }
+            | CxxType::Vector { .. } => {
                 if args.is_empty() {
                     return (true, true, true);
                 }

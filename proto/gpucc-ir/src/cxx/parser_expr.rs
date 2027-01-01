@@ -25,11 +25,13 @@ impl CxxParser {
         let mut local_tps = known_tps.to_vec();
         let mut stmts = Vec::new();
         while !bcur.is_eof() {
-            bcur.skip_attributes();
-            if bcur.is_eof() {
+            let mut probe = bcur;
+            probe.skip_attributes();
+            if probe.is_eof() {
                 break;
             }
-            if bcur.eat_kind(TokKind::Semi) {
+            if probe.eat_kind(TokKind::Semi) {
+                bcur = probe;
                 continue;
             }
             let s = self.parse_stmt(&mut bcur, &mut local_tps)?;
@@ -44,7 +46,7 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         local_tps: &mut Vec<String>,
     ) -> Result<CxxStmt, String> {
-        cur.skip_attributes();
+        let lead_attrs = self.parse_cxx_attrs(cur, local_tps, false)?;
         if cur.peek_kind() == Some(TokKind::LBrace) {
             let inner_tps = local_tps.clone();
             return Ok(CxxStmt::Block(self.parse_brace_stmts(cur, &inner_tps)?));
@@ -100,12 +102,26 @@ impl CxxParser {
             let saved_u = *cur;
             if cur.peek_kind() == Some(TokKind::Ident) {
                 let name = self.expect_ident(cur)?;
-                cur.skip_attributes();
+                let mut u_attrs = lead_attrs.clone();
+                u_attrs.merge(self.parse_cxx_attrs(cur, local_tps, false)?);
                 if cur.eat_kind(TokKind::Assign) {
-                    let target = self.parse_type_expr(cur, local_tps)?;
+                    let mut target = self.parse_type_expr(cur, local_tps)?;
+                    target = peel_type_attrs(target, &mut u_attrs);
+                    let had_vec = u_attrs.vector_bytes.is_some();
+                    if let Some(vb) = u_attrs.vector_bytes.take() {
+                        target = CxxTypeExpr::VectorBytes {
+                            elem: Box::new(target),
+                            bytes: Box::new(vb),
+                        };
+                    }
                     cur.expect_kind(TokKind::Semi)?;
                     local_tps.push(name.clone());
-                    return Ok(CxxStmt::UsingAlias { name, target });
+                    return Ok(CxxStmt::UsingAlias {
+                        name,
+                        target,
+                        align_specs: u_attrs.align_specs,
+                        allow_underalign: had_vec || u_attrs.is_packed,
+                    });
                 }
             }
             *cur = saved_u;
@@ -121,16 +137,74 @@ impl CxxParser {
         }
 
         if cur.eat_word("typedef") {
-            let (target, opt_name, _) =
+            let mut t_attrs = lead_attrs.clone();
+            let (mut target, opt_name, _) =
                 self.parse_declarator_type_and_name(cur, local_tps, true)?;
             let name = match opt_name {
                 Some(n) => n,
                 None => self.expect_ident(cur)?,
             };
-            cur.skip_attributes();
+            target = peel_type_attrs(target, &mut t_attrs);
+            t_attrs.merge(self.parse_cxx_attrs(cur, local_tps, true)?);
+            let had_vec = t_attrs.vector_bytes.is_some();
+            if let Some(vb) = t_attrs.vector_bytes.take() {
+                target = CxxTypeExpr::VectorBytes {
+                    elem: Box::new(target),
+                    bytes: Box::new(vb),
+                };
+            }
             cur.expect_kind(TokKind::Semi)?;
             local_tps.push(name.clone());
-            return Ok(CxxStmt::UsingAlias { name, target });
+            return Ok(CxxStmt::UsingAlias {
+                name,
+                target,
+                align_specs: t_attrs.align_specs,
+                allow_underalign: had_vec || t_attrs.is_packed,
+            });
+        }
+
+        if self.is_record_keyword(cur) && self.looks_like_class_def_or_fwd(cur) {
+            let mut local_ns = self.current_ns.clone();
+            self.anon_record_counter += 1;
+            local_ns.push(format!(
+                "__local_scope_{}_{}",
+                self.tu_idx, self.anon_record_counter
+            ));
+            let (cls, ate_semi) =
+                self.parse_class_decl_ext(cur, &local_ns, Vec::new(), lead_attrs)?;
+            let short_name = cls.name.clone();
+            let fq_qn = CxxQualName {
+                global_root: true,
+                segments: local_ns
+                    .iter()
+                    .cloned()
+                    .chain(std::iter::once(short_name.clone()))
+                    .map(|s| (s, None))
+                    .collect(),
+            };
+            self.pending_nested_classes.push(cls);
+            local_tps.push(short_name.clone());
+            let alias_stmt = CxxStmt::UsingAlias {
+                name: short_name,
+                target: CxxTypeExpr::Named(fq_qn.clone()),
+                align_specs: Vec::new(),
+                allow_underalign: false,
+            };
+            if ate_semi {
+                return Ok(alias_stmt);
+            }
+            let base_ty = CxxTypeExpr::Named(fq_qn);
+            let mut group = vec![alias_stmt];
+            let rest = self.finish_decl_group_tail(
+                cur,
+                local_tps,
+                &base_ty,
+                false,
+                CxxVarStorage::Auto,
+                &CxxParsedAttrs::default(),
+            )?;
+            group.extend(rest);
+            return Ok(CxxStmt::DeclGroup(group));
         }
 
         // Inline PTX `asm` / `__asm__` / `__asm` `[volatile | __volatile__]` `("..." [: ...]);`
@@ -198,11 +272,13 @@ impl CxxParser {
             let mut cases = Vec::new();
             let mut default_idx = None;
             while !bcur.is_eof() {
-                bcur.skip_attributes();
-                if bcur.is_eof() {
+                let mut probe = bcur;
+                probe.skip_attributes();
+                if probe.is_eof() {
                     break;
                 }
-                if bcur.eat_kind(TokKind::Semi) {
+                if probe.eat_kind(TokKind::Semi) {
+                    bcur = probe;
                     continue;
                 }
                 if bcur.eat_word("case") {
@@ -304,6 +380,7 @@ impl CxxParser {
                     ty: CxxTypeExpr::RValueRef(Box::new(CxxTypeExpr::Auto)),
                     name: rng_name,
                     array_dims: Vec::new(),
+                    align_specs: Vec::new(),
                     init: VarInit::Copy(range_expr),
                 };
                 let it_decl = CxxStmt::VarDecl {
@@ -312,6 +389,7 @@ impl CxxParser {
                     ty: CxxTypeExpr::Auto,
                     name: it_name,
                     array_dims: Vec::new(),
+                    align_specs: Vec::new(),
                     init: VarInit::Copy(CxxExpr::Call {
                         callee: Box::new(CxxExpr::Member {
                             base: Box::new(rng_expr.clone()),
@@ -329,6 +407,7 @@ impl CxxParser {
                     ty: CxxTypeExpr::Auto,
                     name: end_name,
                     array_dims: Vec::new(),
+                    align_specs: Vec::new(),
                     init: VarInit::Copy(CxxExpr::Call {
                         callee: Box::new(CxxExpr::Member {
                             base: Box::new(rng_expr),
@@ -346,6 +425,7 @@ impl CxxParser {
                     ty: elem_ty,
                     name: vname,
                     array_dims: Vec::new(),
+                    align_specs: Vec::new(),
                     init: VarInit::Copy(CxxExpr::Unary {
                         op: UnaryOp::Deref,
                         expr: Box::new(it_expr.clone()),
@@ -371,12 +451,17 @@ impl CxxParser {
             let mut for_tps = local_tps.clone();
             let init = if fcur.eat_kind(TokKind::Semi) {
                 None
-            } else if let Some(vd) = self.try_parse_var_decl_stmt(&mut fcur, &for_tps)? {
-                Some(Box::new(vd))
             } else {
-                let e = self.parse_expr(&mut fcur, &for_tps)?;
-                fcur.expect_kind(TokKind::Semi)?;
-                Some(Box::new(CxxStmt::Expr(e)))
+                let for_saved = fcur;
+                let for_lead = self.parse_cxx_attrs(&mut fcur, &for_tps, false)?;
+                if let Some(vd) = self.try_parse_var_decl_stmt(&mut fcur, &for_tps, &for_lead)? {
+                    Some(Box::new(vd))
+                } else {
+                    fcur = for_saved;
+                    let e = self.parse_expr(&mut fcur, &for_tps)?;
+                    fcur.expect_kind(TokKind::Semi)?;
+                    Some(Box::new(CxxStmt::Expr(e)))
+                }
             };
             let cond = if fcur.eat_kind(TokKind::Semi) {
                 None
@@ -400,7 +485,7 @@ impl CxxParser {
             });
         }
 
-        if let Some(vdecl) = self.try_parse_var_decl_stmt(cur, local_tps)? {
+        if let Some(vdecl) = self.try_parse_var_decl_stmt(cur, local_tps, &lead_attrs)? {
             return Ok(vdecl);
         }
 
@@ -556,13 +641,15 @@ impl CxxParser {
         &mut self,
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
+        lead_attrs: &CxxParsedAttrs,
     ) -> Result<Option<CxxStmt>, String> {
         let saved = *cur;
+        let mut decl_spec_attrs = lead_attrs.clone();
         let mut is_constexpr = false;
         let mut has_extern = false;
         let mut has_shared = false;
         loop {
-            cur.skip_attributes();
+            decl_spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
             if cur.eat_word("constexpr") {
                 is_constexpr = true;
             } else if cur.eat_kind(TokKind::KwStatic) {
@@ -616,17 +703,20 @@ impl CxxParser {
         }
 
         let after_storage = *cur;
-        let (ty, var_name) = if let Ok(t) = self.parse_type_expr(cur, known_tps)
+        let mut first_attrs = decl_spec_attrs.clone();
+        let (mut ty, var_name) = if let Ok(t) = self.parse_type_expr(cur, known_tps)
             && {
-                cur.skip_attributes();
+                let mid = self.parse_cxx_attrs(cur, known_tps, false)?;
+                first_attrs.merge(mid);
                 cur.peek_kind() == Some(TokKind::Ident)
             } {
             let nm = cur.peek_text().to_string();
             cur.advance();
-            cur.skip_attributes();
+            first_attrs.merge(self.parse_cxx_attrs(cur, known_tps, true)?);
             (t, nm)
         } else {
             *cur = after_storage;
+            first_attrs = decl_spec_attrs.clone();
             // `T (*p)...` / `T (C::*p)...`: only a declaration when `T` really names a type;
             // `ns::f(*p);` and `f(*p) = v;` are expression statements.
             let mut probe = *cur;
@@ -643,9 +733,16 @@ impl CxxParser {
                 *cur = saved;
                 return Ok(None);
             };
-            cur.skip_attributes();
+            first_attrs.merge(self.parse_cxx_attrs(cur, known_tps, true)?);
             (t, nm)
         };
+        ty = peel_type_attrs(ty, &mut first_attrs);
+        if let Some(vb) = first_attrs.vector_bytes.take() {
+            ty = CxxTypeExpr::VectorBytes {
+                elem: Box::new(ty),
+                bytes: Box::new(vb),
+            };
+        }
 
         match cur.peek_kind() {
             Some(TokKind::Semi) => {
@@ -661,6 +758,7 @@ impl CxxParser {
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
+                    align_specs: first_attrs.align_specs,
                     init: VarInit::None,
                 }))
             }
@@ -678,7 +776,13 @@ impl CxxParser {
                     cur.pos = rbr + 1;
                     dims.push(dim_e);
                 }
-                cur.skip_attributes();
+                first_attrs.merge(self.parse_cxx_attrs(cur, known_tps, true)?);
+                if let Some(vb) = first_attrs.vector_bytes.take() {
+                    ty = CxxTypeExpr::VectorBytes {
+                        elem: Box::new(ty),
+                        bytes: Box::new(vb),
+                    };
+                }
                 let init = if cur.eat_kind(TokKind::Assign) {
                     if cur.peek_kind() == Some(TokKind::LBrace) {
                         VarInit::Copy(self.parse_init_list_expr(cur, known_tps)?)
@@ -697,9 +801,18 @@ impl CxxParser {
                     ty,
                     name: var_name,
                     array_dims: dims,
+                    align_specs: first_attrs.align_specs,
                     init,
                 };
-                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
+                Ok(Some(self.finish_decl_group(
+                    cur,
+                    known_tps,
+                    first,
+                    &base_ty,
+                    is_constexpr,
+                    storage,
+                    &decl_spec_attrs,
+                )?))
             }
             Some(TokKind::Assign) => {
                 cur.advance();
@@ -715,9 +828,18 @@ impl CxxParser {
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
+                    align_specs: first_attrs.align_specs,
                     init: VarInit::Copy(init_expr),
                 };
-                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
+                Ok(Some(self.finish_decl_group(
+                    cur,
+                    known_tps,
+                    first,
+                    &base_ty,
+                    is_constexpr,
+                    storage,
+                    &decl_spec_attrs,
+                )?))
             }
             Some(TokKind::Comma) => {
                 if !has_shared && !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
@@ -731,9 +853,18 @@ impl CxxParser {
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
+                    align_specs: first_attrs.align_specs,
                     init: VarInit::None,
                 };
-                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
+                Ok(Some(self.finish_decl_group(
+                    cur,
+                    known_tps,
+                    first,
+                    &base_ty,
+                    is_constexpr,
+                    storage,
+                    &decl_spec_attrs,
+                )?))
             }
             Some(TokKind::LParen) => {
                 if !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
@@ -821,9 +952,18 @@ impl CxxParser {
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
+                    align_specs: first_attrs.align_specs,
                     init: VarInit::DirectParens(args),
                 };
-                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
+                Ok(Some(self.finish_decl_group(
+                    cur,
+                    known_tps,
+                    first,
+                    &base_ty,
+                    is_constexpr,
+                    storage,
+                    &decl_spec_attrs,
+                )?))
             }
             Some(TokKind::LBrace) => {
                 if !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
@@ -838,9 +978,18 @@ impl CxxParser {
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
+                    align_specs: first_attrs.align_specs,
                     init: VarInit::DirectBraces(args),
                 };
-                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
+                Ok(Some(self.finish_decl_group(
+                    cur,
+                    known_tps,
+                    first,
+                    &base_ty,
+                    is_constexpr,
+                    storage,
+                    &decl_spec_attrs,
+                )?))
             }
             _ => {
                 *cur = saved;
@@ -851,6 +1000,7 @@ impl CxxParser {
 
     /// Parses the `, declarator [init]`... tail of a simple-declaration and its closing `;`.
     /// Every declarator of the group lives in the enclosing scope (`CxxStmt::DeclGroup`).
+    #[allow(clippy::too_many_arguments)]
     fn finish_decl_group(
         &mut self,
         cur: &mut TokCursor<'_>,
@@ -859,15 +1009,42 @@ impl CxxParser {
         base_ty: &CxxTypeExpr,
         is_constexpr: bool,
         storage: CxxVarStorage,
+        spec_attrs: &CxxParsedAttrs,
     ) -> Result<CxxStmt, String> {
         if cur.eat_kind(TokKind::Semi) {
             return Ok(first);
         }
         let mut multi = vec![first];
-        while cur.eat_kind(TokKind::Comma) {
-            let mut item_ty = base_ty.clone();
+        if cur.eat_kind(TokKind::Comma) {
+            multi.extend(self.finish_decl_group_tail(
+                cur,
+                known_tps,
+                base_ty,
+                is_constexpr,
+                storage,
+                spec_attrs,
+            )?);
+            return Ok(CxxStmt::DeclGroup(multi));
+        }
+        cur.expect_kind(TokKind::Semi)?;
+        Ok(CxxStmt::DeclGroup(multi))
+    }
+
+    fn finish_decl_group_tail(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        base_ty: &CxxTypeExpr,
+        is_constexpr: bool,
+        storage: CxxVarStorage,
+        spec_attrs: &CxxParsedAttrs,
+    ) -> Result<Vec<CxxStmt>, String> {
+        let mut multi = Vec::new();
+        loop {
+            let mut item_attrs = spec_attrs.clone();
+            let mut item_ty = peel_type_attrs(base_ty.clone(), &mut item_attrs);
             loop {
-                cur.skip_attributes();
+                item_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
                 if cur.eat_kind(TokKind::Star) {
                     item_ty = CxxTypeExpr::Ptr(Box::new(item_ty));
                     while cur.eat_kind(TokKind::KwConst) {
@@ -882,7 +1059,7 @@ impl CxxParser {
                 }
             }
             let name = self.expect_ident(cur)?;
-            cur.skip_attributes();
+            item_attrs.merge(self.parse_cxx_attrs(cur, known_tps, true)?);
             let mut array_dims = Vec::new();
             while cur.peek_kind() == Some(TokKind::LBracket) {
                 let lbr = cur.pos;
@@ -896,6 +1073,13 @@ impl CxxParser {
                 cur.pos = rbr + 1;
                 array_dims.push(dim_e);
             }
+            item_attrs.merge(self.parse_cxx_attrs(cur, known_tps, true)?);
+            if let Some(vb) = item_attrs.vector_bytes.take() {
+                item_ty = CxxTypeExpr::VectorBytes {
+                    elem: Box::new(item_ty),
+                    bytes: Box::new(vb),
+                };
+            }
             let init = if cur.eat_kind(TokKind::Assign) {
                 if cur.peek_kind() == Some(TokKind::LBrace) {
                     VarInit::Copy(self.parse_init_list_expr(cur, known_tps)?)
@@ -904,27 +1088,47 @@ impl CxxParser {
                 }
             } else if cur.peek_kind() == Some(TokKind::LBrace) {
                 if array_dims.is_empty() {
-                    VarInit::DirectBraces(self.parse_call_args_delimited(cur, TokKind::LBrace, known_tps)?)
+                    VarInit::DirectBraces(self.parse_call_args_delimited(
+                        cur,
+                        TokKind::LBrace,
+                        known_tps,
+                    )?)
                 } else {
                     VarInit::Copy(self.parse_init_list_expr(cur, known_tps)?)
                 }
             } else if cur.peek_kind() == Some(TokKind::LParen) {
-                VarInit::DirectParens(self.parse_call_args_delimited(cur, TokKind::LParen, known_tps)?)
+                VarInit::DirectParens(self.parse_call_args_delimited(
+                    cur,
+                    TokKind::LParen,
+                    known_tps,
+                )?)
             } else {
                 VarInit::None
             };
-            multi.push(CxxStmt::VarDecl { is_constexpr, storage, ty: item_ty, name, array_dims, init });
+            multi.push(CxxStmt::VarDecl {
+                is_constexpr,
+                storage,
+                ty: item_ty,
+                name,
+                array_dims,
+                align_specs: item_attrs.align_specs,
+                init,
+            });
+            if !cur.eat_kind(TokKind::Comma) {
+                break;
+            }
         }
         cur.expect_kind(TokKind::Semi)?;
-        Ok(CxxStmt::DeclGroup(multi))
+        Ok(multi)
     }
 
     /// Stricter than `is_plausible_decl_type`: a qualified name must end in a registered type name.
     pub(super) fn is_known_type_strict(&self, ty: &CxxTypeExpr, known_tps: &[String]) -> bool {
         match ty {
-            CxxTypeExpr::Const(inner) | CxxTypeExpr::Volatile(inner) => {
-                self.is_known_type_strict(inner, known_tps)
-            }
+            CxxTypeExpr::Const(inner)
+            | CxxTypeExpr::Volatile(inner)
+            | CxxTypeExpr::VectorBytes { elem: inner, .. }
+            | CxxTypeExpr::Attributed { inner, .. } => self.is_known_type_strict(inner, known_tps),
             CxxTypeExpr::Named(qn) => {
                 let (last, targs) = qn.segments.last().unwrap();
                 if targs.is_some() {
@@ -977,7 +1181,9 @@ impl CxxParser {
             | CxxTypeExpr::LValueRef(inner)
             | CxxTypeExpr::RValueRef(inner)
             | CxxTypeExpr::Array(inner, _)
-            | CxxTypeExpr::PackExpand(inner) => {
+            | CxxTypeExpr::PackExpand(inner)
+            | CxxTypeExpr::VectorBytes { elem: inner, .. }
+            | CxxTypeExpr::Attributed { inner, .. } => {
                 self.is_plausible_decl_type(inner, known_tps, false)
             }
             CxxTypeExpr::Named(qn) => {
