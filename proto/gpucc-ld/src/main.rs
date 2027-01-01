@@ -6,7 +6,7 @@ use std::process;
 
 use gpucc_ld::{
     link_cli_file_specs, push_exclude_libs, resolve_library_in_dirs, BuildIdStyle, CliFileSpec,
-    IcfMode, LinkerConfig, OutputKind, SymbolicMode,
+    IcfMode, LinkerConfig, OutputKind, SymbolicMode, UnresolvedSymbolsPolicy,
 };
 
 fn print_usage() {
@@ -50,6 +50,14 @@ fn print_usage() {
          \x20 --retain-symbols-file=<f> Keep only the listed symbols in .symtab\n\
          \x20 --no-tls-optimize         Keep __tls_get_addr General/Local-Dynamic sequences in executables\n\
          \x20 --tls-optimize            Relax them to Local-Exec / Initial-Exec (default)\n\
+         \x20 --symbol-ordering-file=<f> Place the sections defining the listed symbols first, in file order\n\
+         \x20 -z defs, --no-undefined   Report unresolved references from object files (also in -shared)\n\
+         \x20 -z undefs                 Allow them again in -shared (default)\n\
+         \x20 --[no-]allow-shlib-undefined  Allow (default) / report undefined symbols of linked shared libraries\n\
+         \x20 --unresolved-symbols=<m>  ignore-all, report-all, ignore-in-object-files, ignore-in-shared-libs\n\
+         \x20 -z muldefs, --allow-multiple-definition  The first definition of a symbol wins\n\
+         \x20 -Map=<file>, -Map <file>  Write a deterministic link map\n\
+         \x20 --warn-common, --fatal-warnings, -O<n>, --threads[=N]  Accepted and ignored\n\
          \x20 --base-addr <hex>         Base virtual address for ET_EXEC (default: 0x400000)\n\
          \x20 --stats                   Print per-stage parallel linker statistics\n\
          \x20 -h, --help                Show this help message"
@@ -65,17 +73,48 @@ fn parse_u64(s: &str) -> Result<u64, String> {
     }
 }
 
-/// Apply a `-z <keyword>` option; keywords other than `now` / `lazy` are accepted and ignored.
+/// `-z defs` / `--no-undefined`: the last option on the command line wins over an earlier
+/// `--unresolved-symbols=ignore-*` for object files (as in GNU ld).
+fn set_no_undefined(config: &mut LinkerConfig) {
+    config.no_undefined = true;
+    config.unresolved_symbols = match config.unresolved_symbols {
+        UnresolvedSymbolsPolicy::IgnoreAll => UnresolvedSymbolsPolicy::IgnoreInSharedLibs,
+        UnresolvedSymbolsPolicy::IgnoreInObjectFiles => UnresolvedSymbolsPolicy::ReportAll,
+        other => other,
+    };
+}
+
+/// `--allow-shlib-undefined` / `--no-allow-shlib-undefined`: likewise adjusts the shared
+/// library half of an earlier `--unresolved-symbols=` mode.
+fn set_allow_shlib_undefined(config: &mut LinkerConfig, allow: bool) {
+    config.allow_shlib_undefined = Some(allow);
+    config.unresolved_symbols = match (config.unresolved_symbols, allow) {
+        (UnresolvedSymbolsPolicy::ReportAll, true) => UnresolvedSymbolsPolicy::IgnoreInSharedLibs,
+        (UnresolvedSymbolsPolicy::IgnoreInObjectFiles, true) => UnresolvedSymbolsPolicy::IgnoreAll,
+        (UnresolvedSymbolsPolicy::IgnoreAll, false) => {
+            UnresolvedSymbolsPolicy::IgnoreInObjectFiles
+        }
+        (UnresolvedSymbolsPolicy::IgnoreInSharedLibs, false) => UnresolvedSymbolsPolicy::ReportAll,
+        (other, _) => other,
+    };
+}
+
+/// Apply a `-z <keyword>` option; unknown keywords are accepted and ignored.
 fn apply_z_keyword(config: &mut LinkerConfig, keyword: &str) {
     match keyword {
         "now" => config.bind_now = true,
         "lazy" => config.bind_now = false,
+        "defs" => set_no_undefined(config),
+        "undefs" => config.no_undefined = false,
+        "muldefs" => config.allow_multiple_definition = true,
         _ => {}
     }
 }
 
 /// Options taking a symbol-control file, as `--opt=<file>` or `--opt <file>`.
-const SYMBOL_FILE_OPTIONS: [&str; 6] = [
+const SYMBOL_FILE_OPTIONS: [&str; 8] = [
+    "--symbol-ordering-file",
+    "-symbol-ordering-file",
     "--version-script",
     "-version-script",
     "--dynamic-list",
@@ -95,6 +134,7 @@ fn apply_symbol_file_option(
     match option.trim_start_matches('-') {
         "version-script" => config.load_version_script(path),
         "dynamic-list" => config.load_dynamic_list(path),
+        "symbol-ordering-file" => config.load_symbol_ordering_file(path),
         _ => config.load_retain_symbols_file(path),
     }
     .map_err(|e| e.to_string())
@@ -296,8 +336,14 @@ fn run() -> Result<(), String> {
                 }
                 apply_z_keyword(&mut config, &args[i]);
             }
-            "--version-script" | "-version-script" | "--dynamic-list" | "-dynamic-list"
-            | "--retain-symbols-file" | "-retain-symbols-file" => {
+            "--version-script"
+            | "-version-script"
+            | "--dynamic-list"
+            | "-dynamic-list"
+            | "--retain-symbols-file"
+            | "-retain-symbols-file"
+            | "--symbol-ordering-file"
+            | "-symbol-ordering-file" => {
                 i += 1;
                 if i >= args.len() {
                     return Err(format!("{arg} requires a file path"));
@@ -310,11 +356,64 @@ fn run() -> Result<(), String> {
                     return Err(format!("{arg} requires an argument"));
                 }
             }
+            "--no-undefined" | "-no-undefined" => set_no_undefined(&mut config),
+            "--allow-shlib-undefined" | "-allow-shlib-undefined" => {
+                set_allow_shlib_undefined(&mut config, true);
+            }
+            "--no-allow-shlib-undefined" | "-no-allow-shlib-undefined" => {
+                set_allow_shlib_undefined(&mut config, false);
+            }
+            "--allow-multiple-definition" | "-allow-multiple-definition" => {
+                config.allow_multiple_definition = true;
+            }
+            "--unresolved-symbols" | "-unresolved-symbols" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires a mode"));
+                }
+                config.unresolved_symbols = UnresolvedSymbolsPolicy::parse(&args[i])?;
+            }
+            "-Map" | "--Map" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires a file path"));
+                }
+                config.map_file = Some(PathBuf::from(&args[i]));
+            }
+            // GNU ld takes the optimization level as a separate word too.
+            "-O" | "--thread-count" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err(format!("{arg} requires an argument"));
+                }
+            }
             "-nostdlib"
             | "-EL"
             | "-X"
             | "--fix-cortex-a53-843419"
-            | "--allow-shlib-undefined" => {}
+            | "--warn-common"
+            | "--no-warn-common"
+            | "--fatal-warnings"
+            | "--no-fatal-warnings"
+            | "--warn-symbol-ordering"
+            | "--no-warn-symbol-ordering"
+            | "--threads"
+            | "--no-threads" => {}
+            _ if arg.starts_with("--threads=") || arg.starts_with("--thread-count=") => {}
+            _ if arg.len() > 2
+                && arg.starts_with("-O")
+                && arg[2..].chars().all(|c| c.is_ascii_alphanumeric()) => {}
+            _ if arg.starts_with("--unresolved-symbols=") => {
+                config.unresolved_symbols =
+                    UnresolvedSymbolsPolicy::parse(&arg["--unresolved-symbols=".len()..])?;
+            }
+            _ if arg.starts_with("-Map=") || arg.starts_with("--Map=") => {
+                let (_, path) = arg.split_once('=').unwrap_or((arg, ""));
+                if path.is_empty() {
+                    return Err("-Map requires a file path".to_string());
+                }
+                config.map_file = Some(PathBuf::from(path));
+            }
             _ if arg.starts_with("-o") => {
                 out_path = Some(PathBuf::from(&arg[2..]));
             }

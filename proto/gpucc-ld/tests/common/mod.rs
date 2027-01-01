@@ -4,6 +4,8 @@
 
 #![allow(dead_code)]
 
+pub mod elfkit;
+
 use std::path::Path;
 
 /// `true` when an executable named `tool` is found by scanning `$PATH`.

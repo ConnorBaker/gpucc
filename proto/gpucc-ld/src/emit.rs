@@ -4,7 +4,8 @@
 use std::thread;
 
 use crate::dynlink::{
-    encode_aarch64_veneer, encode_got_plt_section, encode_plt_section, plt_slot_vma,
+    encode_aarch64_veneer, encode_got_plt_section, encode_iplt_section, encode_plt_section,
+    plt_slot_vma,
 };
 use crate::elf::*;
 use crate::gc_icf::{is_unwind_metadata_section, GcResult, MergedStringPool};
@@ -12,6 +13,7 @@ use crate::ingest::{worker_count, ColumnarStore};
 use crate::layout::{
     compute_static_tls_tprel, decompose_got_addend, is_linker_defined_symbol, ChunkPayload,
     DynRelaPlan, DynTagKind, GotKey, LinkLayout, PlacedChunk, VeneerTarget,
+    RELA_IPLT_END_SYMBOL, RELA_IPLT_START_SYMBOL,
 };
 use crate::reloc::{
     apply_relocation, relax_aarch64_tlsdesc_to_le, relax_aarch64_tlsgd, relax_x86_64_tls,
@@ -115,13 +117,27 @@ pub fn emit_executable(
                 } else {
                     layout.input_sym_vma[si]
                 };
+                // A referenced IFUNC: the plain function at its `.iplt` stub when its
+                // address is canonical, else still the IFUNC naming its resolver.
+                let (st_type, shndx, st_value, st_size) = match layout.ifunc.local(si) {
+                    Some((_, ie)) if ie.canonical => {
+                        (STT_FUNC, layout.iplt_out_shndx, st_value, 0)
+                    }
+                    Some((idx, _)) => (
+                        st_type,
+                        shndx,
+                        layout.ifunc_resolver_vma[idx as usize],
+                        store.syms.st_size[si],
+                    ),
+                    None => (st_type, shndx, st_value, store.syms.st_size[si]),
+                };
                 out_syms.push(OutSym {
                     st_name,
                     st_info: (STB_LOCAL << 4) | (st_type & 0xf),
                     st_other: store.syms.st_other[si],
                     st_shndx: shndx,
                     st_value,
-                    st_size: store.syms.st_size[si],
+                    st_size,
                 });
             }
         }
@@ -129,13 +145,21 @@ pub fn emit_executable(
     // Emit live defined global symbols: first the ones a `--version-script` `local:` pattern
     // hides (demoted to `STB_LOCAL`; they keep the `STV_HIDDEN` visibility the export pass
     // gave them, as `lld` lists them), then the `STB_GLOBAL` / `STB_WEAK` ones.
+    let is_hidden_linker_sym =
+        |name: &str| name == RELA_IPLT_START_SYMBOL || name == RELA_IPLT_END_SYMBOL;
     let is_force_local =
         |g_idx: usize| layout.symtab_force_local.get(g_idx).copied().unwrap_or(false);
     let mut symtab_first_global = out_syms.len() as u32;
     for demote_pass in [true, false] {
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
             let shndx = layout.global_sym_shndx[g_idx];
-            if is_force_local(g_idx) != demote_pass
+            let linker_hidden = shndx == SHN_ABS
+                && is_hidden_linker_sym(&entry.name)
+                && !matches!(
+                    entry.resolution,
+                    SymResolution::StrongDef(_) | SymResolution::WeakDef(_)
+                );
+            if (is_force_local(g_idx) || linker_hidden) != demote_pass
                 || shndx == SHN_UNDEF
                 || !retained(&entry.name)
             {
@@ -152,6 +176,7 @@ pub fn emit_executable(
                 }
                 // Only a COPY-relocated DSO object is "defined" here (in its `.bss` slot).
                 SymResolution::SharedDef(sdef) => (sdef.st_bind, STT_OBJECT, 0, sdef.size),
+                _ if linker_hidden => (STB_LOCAL, STT_NOTYPE, STV_HIDDEN, 0),
                 _ => (STB_GLOBAL, STT_NOTYPE, 0, 0),
             };
             let bind = if demote_pass { STB_LOCAL } else { bind };
@@ -159,6 +184,12 @@ pub fn emit_executable(
                 layout.global_sym_tls_offset[g_idx].unwrap_or(0)
             } else {
                 layout.global_sym_vma[g_idx]
+            };
+            // A referenced IFUNC (see the local symbols above).
+            let (st_type, st_value, st_size) = match layout.ifunc.global(g_idx) {
+                Some((_, ie)) if ie.canonical => (STT_FUNC, st_value, 0),
+                Some((idx, _)) => (st_type, layout.ifunc_resolver_vma[idx as usize], st_size),
+                None => (st_type, st_value, st_size),
             };
             // A `.symver` default definition is listed as `name@@VERSION`.
             let st_name = match layout.symtab_default_version.get(&(g_idx as u32)) {
@@ -207,7 +238,11 @@ pub fn emit_executable(
     out_buf[4] = ELFCLASS64;
     out_buf[5] = ELFDATA2LSB;
     out_buf[6] = EV_CURRENT;
-    out_buf[7] = ELFOSABI_NONE;
+    out_buf[7] = if layout.has_gnu_ifunc {
+        ELFOSABI_GNU
+    } else {
+        ELFOSABI_NONE
+    };
     write_u16_le(&mut out_buf, 16, layout.output_kind.e_type());
     write_u16_le(&mut out_buf, 18, layout.arch.e_machine());
     write_u32_le(&mut out_buf, 20, EV_CURRENT as u32);
@@ -431,6 +466,7 @@ pub fn emit_executable(
                 layout.got_plt_out_shndx as u32,
             ),
             ".dynamic" => (layout.dynstr_out_shndx as u32, 0u32),
+            ".rela.iplt" => (0u32, layout.igot_out_shndx as u32),
             _ => (0u32, 0u32),
         };
         write_shdr(
@@ -901,7 +937,7 @@ fn apply_tls_relaxation(
         a: 0,
         p: place_vma,
         g: ie_slot,
-        got_base: layout.got_vma,
+        got_base: layout.got_base_vma,
     };
     match layout.arch {
         Arch::X86_64 => relax_x86_64_tls(dst, relax, &ctx),
@@ -1032,6 +1068,11 @@ fn scatter_one_chunk(
                     let shndx = layout.global_sym_shndx[gi];
                     let val = if dsym.st_type == STT_TLS {
                         layout.global_sym_tls_offset[gi].unwrap_or(0)
+                    } else if dsym.st_type == STT_GNU_IFUNC
+                        && let Some((idx, _)) = layout.ifunc.global(gi)
+                    {
+                        // Still exported as an IFUNC: `ld.so` calls the resolver itself.
+                        layout.ifunc_resolver_vma[idx as usize]
                     } else {
                         layout.global_sym_vma[gi]
                     };
@@ -1207,6 +1248,24 @@ fn scatter_one_chunk(
                         dtpoff_ty,
                         addend,
                     ),
+                    DynRelaPlan::IRelativeIgot { ifunc_idx } => (
+                        layout.igot_vma + (ifunc_idx as u64) * 8,
+                        0u32,
+                        irelative_type(layout.arch),
+                        layout.ifunc_resolver_vma[ifunc_idx as usize] as i64,
+                    ),
+                    DynRelaPlan::IRelativeAtSec {
+                        place_sec_id,
+                        place_offset,
+                        ifunc_idx,
+                        addend,
+                    } => (
+                        layout.sec_vma[place_sec_id as usize] + place_offset,
+                        0u32,
+                        irelative_type(layout.arch),
+                        (layout.ifunc_resolver_vma[ifunc_idx as usize] as i64)
+                            .wrapping_add(addend),
+                    ),
                 };
 
                 let r_info = ((r_sym as u64) << 32) | (r_type as u64);
@@ -1229,6 +1288,30 @@ fn scatter_one_chunk(
                 write_u64_le(dst, off, slot_vma);
                 write_u64_le(dst, off + 8, r_info);
                 write_u64_le(dst, off + 16, 0);
+            }
+            Ok(())
+        }
+        ChunkPayload::RelaIplt => {
+            let irel_ty = irelative_type(layout.arch) as u64;
+            for (i, &resolver_vma) in layout.ifunc_resolver_vma.iter().enumerate() {
+                let off = i * ELF64_RELA_SIZE;
+                write_u64_le(dst, off, layout.igot_vma + (i as u64) * 8);
+                write_u64_le(dst, off + 8, irel_ty);
+                write_u64_le(dst, off + 16, resolver_vma);
+            }
+            Ok(())
+        }
+        ChunkPayload::Iplt => encode_iplt_section(
+            layout.arch,
+            layout.iplt_vma,
+            layout.igot_vma,
+            layout.ifunc.entries.len(),
+            dst,
+        ),
+        ChunkPayload::IgotPlt => {
+            // Until its `IRELATIVE` relocation is applied a slot names the resolver.
+            for (i, &resolver_vma) in layout.ifunc_resolver_vma.iter().enumerate() {
+                write_u64_le(dst, i * 8, resolver_vma);
             }
             Ok(())
         }
@@ -1456,7 +1539,7 @@ fn scatter_one_chunk(
                                     a: 0,
                                     p: pc.vma + r_offset,
                                     g: None,
-                                    got_base: layout.got_vma,
+                                    got_base: layout.got_base_vma,
                                 },
                             )?;
                             continue;
@@ -1536,7 +1619,12 @@ fn scatter_one_chunk(
                             sym_id: sym_id as u32,
                             addend: got_target_addend,
                         };
-                        if let Some(&slot) = layout.got_map.get(&key) {
+                        if let Some((idx, ie)) = layout.ifunc.local(sym_id)
+                            && !ie.canonical
+                        {
+                            // The resolved address lives in the IFUNC's `.igot.plt` slot.
+                            got_slot_vma = Some(layout.igot_vma + (idx as u64) * 8);
+                        } else if let Some(&slot) = layout.got_map.get(&key) {
                             got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
                         }
                     } else if let Some(tsec) = store.syms.sec_id[sym_id]
@@ -1614,7 +1702,11 @@ fn scatter_one_chunk(
                             gsym_idx: g_idx as u32,
                             addend: got_target_addend,
                         };
-                        if let Some(&slot) = layout.got_map.get(&key) {
+                        if let Some((idx, ie)) = layout.ifunc.global(g_idx)
+                            && !ie.canonical
+                        {
+                            got_slot_vma = Some(layout.igot_vma + (idx as u64) * 8);
+                        } else if let Some(&slot) = layout.got_map.get(&key) {
                             got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
                         }
                     } else if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) =
@@ -1647,13 +1739,20 @@ fn scatter_one_chunk(
                     a: eff_addend,
                     p: pc.vma + r_offset,
                     g: got_slot_vma,
-                    got_base: layout.got_vma,
+                    got_base: layout.got_base_vma,
                 };
                 apply_relocation(dst, &reloc_ctx)?;
             }
             Ok(())
         }
         ChunkPayload::BssSec(_) | ChunkPayload::CommonSym(_) | ChunkPayload::CopyRel(_) => Ok(()),
+    }
+}
+
+const fn irelative_type(arch: Arch) -> u32 {
+    match arch {
+        Arch::AArch64 => R_AARCH64_IRELATIVE,
+        Arch::X86_64 => R_X86_64_IRELATIVE,
     }
 }
 
