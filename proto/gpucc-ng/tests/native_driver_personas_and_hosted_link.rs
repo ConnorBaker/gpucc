@@ -667,9 +667,9 @@ int main(void) {
     .expect("mixed .S + .s + .cpp + .c + inline asm aarch64 build")
     .expect("build report");
 
-    // 4 source TUs + 1 synthesized inline/top-level asm object = 5 SealedMemfds, ZERO disk .o files!
+    // 4 source TUs (with inline + top-level asm fused directly into `arm_c.o`) = 4 SealedMemfds, ZERO disk .o files!
     assert_eq!(rep_arm.compiled_source_tus, 4);
-    assert_eq!(rep_arm.sealed_memfd_objects, 5);
+    assert_eq!(rep_arm.sealed_memfd_objects, 4);
     let disk_objs: Vec<_> = fs::read_dir(&dir)
         .unwrap()
         .flatten()

@@ -72,6 +72,28 @@ pub fn emit_aarch64_elf_full<B: ComputeBackend>(
     pic: bool,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
+    emit_aarch64_elf_with_asm(module, emit_freestanding_start, pic, None, backend)
+}
+
+/// Full `EM_AARCH64` ELF64 `.o` emitter fusing an optional [`gpucc_as::Module`] directly into the
+/// single-pass ELF64 `ET_REL` serialization.
+pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+    pic: bool,
+    asm_module: Option<&gpucc_as::Module>,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
+    let mut scratch = None;
+    let (module, asm_module) = crate::host_inline_asm::ensure_mir_inline_asms_lowered(
+        None,
+        module,
+        asm_module,
+        crate::TargetArch::AArch64,
+        "aarch64_mir",
+        &mut scratch,
+    )?;
+
     let mut obj = Elf64ObjectBuilder::new(EM_AARCH64);
     for ext in &module.externs {
         if !ext.name.starts_with("__gpucc_") {
@@ -97,6 +119,18 @@ pub fn emit_aarch64_elf_full<B: ComputeBackend>(
         if !al.is_symver && al.linkage == Some(SymLinkage::Local) {
             local_syms.insert(al.alias_name.as_str());
         }
+    }
+    if let Some(asm_mod) = asm_module {
+        for s in &asm_mod.symbols {
+            if s.section != gpucc_as::SymbolSection::Undefined
+                && (s.binding == gpucc_as::Binding::Local
+                    || s.name
+                        .starts_with(crate::host_inline_asm::HOST_INLINE_ASM_STUB_PREFIX))
+            {
+                local_syms.insert(s.name.as_str());
+            }
+        }
+        obj.add_asm_module(asm_mod.clone());
     }
     if !emit_freestanding_start {
         obj.init_array_funcs = module.init_array_funcs.clone();

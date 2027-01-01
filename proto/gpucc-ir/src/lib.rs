@@ -14,6 +14,7 @@ pub mod eh_tables;
 pub mod elf_obj;
 pub mod expr_ansv;
 pub mod hir;
+pub mod host_inline_asm;
 pub mod itanium_mangle;
 pub mod layout_euler;
 pub mod lexer;
@@ -22,9 +23,9 @@ pub mod mir;
 pub mod simd;
 
 use crate::algebra::{ComputeBackend, ParallelCpuBackend, SequentialBackend};
-use crate::codegen_aarch64::emit_aarch64_elf_full;
+use crate::codegen_aarch64::emit_aarch64_elf_with_asm;
 use crate::codegen_ptx::emit_ptx_module_with_arch;
-use crate::codegen_x86_64::emit_x86_64_elf_full;
+use crate::codegen_x86_64::emit_x86_64_elf_with_asm;
 use crate::hir::{FrontendOptions, HirModule};
 use crate::mir::{lower_hir_to_mir, split_host_device, MirModule, SplitMirModules};
 
@@ -160,25 +161,100 @@ pub fn emit_target_artifact_with_backend<B: ComputeBackend>(
     opts: &EmitOptions,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
+    emit_target_artifact_with_asm_and_backend(pipeline, target, opts, None, backend)
+}
+
+/// Emit target artifact bytes (`EM_AARCH64` / `EM_X86_64` ELF64 `ET_REL` `.o` or `PTX`), fusing
+/// an optional pre-assembled [`gpucc_as::Module`] (or automatically lowering any host inline
+/// `asm(...)` statements in `pipeline` when `asm_module` is `None`) in a single ELF64 pass.
+pub fn emit_target_artifact_with_asm_and_backend<B: ComputeBackend>(
+    pipeline: &CompiledPipeline,
+    target: TargetArch,
+    opts: &EmitOptions,
+    asm_module: Option<&gpucc_as::Module>,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
     match target {
         TargetArch::AArch64 | TargetArch::X86_64 => {
             if !opts.freestanding
                 && (pipeline.hir.has_cuda_launches || !pipeline.hir.constant_vars.is_empty())
             {
                 let cfg = cuda_abi::CudaAbiConfig::default();
-                return cuda_abi::emit_cuda_host_elf_with_pic(
-                    pipeline, target, &cfg, false, opts.pic, backend,
+                return emit_cuda_host_elf_with_asm(
+                    pipeline,
+                    target,
+                    &cfg,
+                    false,
+                    opts.pic,
+                    asm_module,
+                    backend,
                 );
             }
+            let mut scratch = None;
+            let (host_mir, eff_asm) = host_inline_asm::ensure_mir_inline_asms_lowered(
+                Some(&pipeline.hir),
+                &pipeline.split.host,
+                asm_module,
+                target,
+                "gpucc_ir",
+                &mut scratch,
+            )?;
             if target == TargetArch::AArch64 {
-                emit_aarch64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
+                emit_aarch64_elf_with_asm(host_mir, opts.freestanding, opts.pic, eff_asm, backend)
             } else {
-                emit_x86_64_elf_full(&pipeline.split.host, opts.freestanding, opts.pic, backend)
+                emit_x86_64_elf_with_asm(host_mir, opts.freestanding, opts.pic, eff_asm, backend)
             }
         }
         TargetArch::Ptx => {
             emit_ptx_module_with_arch(&pipeline.split.device, &opts.gpu_arch)
                 .map(|s| s.into_bytes())
+        }
+    }
+}
+
+/// Emit a CUDA-enabled host ELF64 `.o` (`EM_AARCH64` or `EM_X86_64`), fusing any host inline/top
+/// [`gpucc_as::Module`] directly into the single-pass ELF64 `ET_REL` `.o` emission.
+pub fn emit_cuda_host_elf_with_asm<B: ComputeBackend>(
+    pipeline: &CompiledPipeline,
+    target: TargetArch,
+    cfg: &cuda_abi::CudaAbiConfig,
+    freestanding: bool,
+    pic: bool,
+    asm_module: Option<&gpucc_as::Module>,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
+    let mut host_mir = pipeline.split.host.clone();
+    let auto_asm = if asm_module.is_none() && host_inline_asm::has_unlowered_inline_asms(&host_mir)
+    {
+        host_inline_asm::lower_tu_host_asm_module(
+            Some(&pipeline.hir),
+            &mut host_mir,
+            &[],
+            target,
+            "gpucc_ir_cuda",
+        )?
+    } else {
+        None
+    };
+    if !freestanding {
+        cuda_abi::synthesize_cuda_host_runtime(
+            &pipeline.hir,
+            &pipeline.split.device,
+            &mut host_mir,
+            cfg,
+            backend,
+        );
+    }
+    let eff_asm = asm_module.or(auto_asm.as_ref());
+    match target {
+        TargetArch::AArch64 => {
+            emit_aarch64_elf_with_asm(&host_mir, freestanding, pic, eff_asm, backend)
+        }
+        TargetArch::X86_64 => {
+            emit_x86_64_elf_with_asm(&host_mir, freestanding, pic, eff_asm, backend)
+        }
+        TargetArch::Ptx => {
+            Err("`emit_cuda_host_elf_with_asm` expects host target `AArch64` or `X86_64`".to_string())
         }
     }
 }

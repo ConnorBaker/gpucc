@@ -213,10 +213,13 @@ dependencies = [
 name = "gpucc-ir"
 version = "0.1.0"
 dependencies = [
+ "gpucc-as",
  "gpucc-driver",
  "gpucc-ehframe",
  "gpucc-ld",
  "gpucc-preproc",
+ "object",
+ "rustc-hash",
 ]
 
 [[package]]
