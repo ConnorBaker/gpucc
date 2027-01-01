@@ -2542,7 +2542,7 @@ impl CxxParser {
 }
 
 fn parse_cxx_float_lit(raw_full: &str) -> Result<CxxExpr, String> {
-    let clean: String = raw_full.chars().filter(|&c| c != '\'').collect();
+    let clean = crate::expr_ansv::strip_float_digit_separators(raw_full)?;
     let lower = clean.to_ascii_lowercase();
     let (core, is_f32) = if let Some(s) = lower.strip_suffix("f128") {
         (s, false)
@@ -2569,7 +2569,8 @@ fn parse_cxx_float_lit(raw_full: &str) -> Result<CxxExpr, String> {
     let v64 = if let Some(hex_body) = core.strip_prefix("0x") {
         parse_hex_float_f64(hex_body)?
     } else {
-        core.parse::<f64>().unwrap_or(0.0)
+        core.parse::<f64>()
+            .map_err(|e| format!("invalid floating literal `{raw_full}`: {e}"))?
     };
 
     if is_f32 {
