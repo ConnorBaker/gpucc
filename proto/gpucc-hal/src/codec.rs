@@ -183,36 +183,6 @@ const LEX_STATE_MASK: u64 = if N_STATES == 16 {
     (1u64 << (N_STATES * 4)) - 1
 };
 
-const BYTE_LSBS: u64 = 0x0101_0101_0101_0101;
-const BYTE_MSBS: u64 = 0x8080_8080_8080_8080;
-
-/// Byte `i` of the result is nibble `i` of `x`.
-#[inline(always)]
-const fn spread_nibbles(x: u32) -> u64 {
-    let mut t = x as u64;
-    t = (t | (t << 16)) & 0x0000_FFFF_0000_FFFF;
-    t = (t | (t << 8)) & 0x00FF_00FF_00FF_00FF;
-    (t | (t << 4)) & 0x0F0F_0F0F_0F0F_0F0F
-}
-
-/// Inverse of [`spread_nibbles`]; every byte of `t` must be below 16.
-#[inline(always)]
-const fn squeeze_nibbles(t: u64) -> u32 {
-    let mut t = (t | (t >> 4)) & 0x00FF_00FF_00FF_00FF;
-    t = (t | (t >> 8)) & 0x0000_FFFF_0000_FFFF;
-    (t | (t >> 16)) as u32
-}
-
-/// True iff every byte of `bytes` is a real state, i.e. below `N_STATES`.
-///
-/// Adding `0x80 - N_STATES` sets a byte's top bit exactly when the byte is `>= N_STATES`; bytes
-/// `>= 0x80` are caught by the `bytes |` term (their carries can only add further hits).
-#[inline(always)]
-const fn all_bytes_are_states(bytes: u64) -> bool {
-    let limit = BYTE_LSBS * (0x80 - N_STATES as u64);
-    ((bytes | bytes.wrapping_add(limit)) & BYTE_MSBS) == 0
-}
-
 impl KernelMonoid for DfaEndo {
     type Wire = LexEndo16;
     type Tally = ();
@@ -222,15 +192,13 @@ impl KernelMonoid for DfaEndo {
     /// `DfaEndo::combine` (`table[s] = other.table[self.table[s]]`).
     #[inline]
     fn encode(&self, _tally: &mut ()) -> Option<LexEndo16> {
-        let mut bytes = [0u8; 16];
-        bytes[..N_STATES].copy_from_slice(&self.table);
-        let wide = u128::from_le_bytes(bytes);
-        let (low, high) = (wide as u64, (wide >> 64) as u64);
-        if !(all_bytes_are_states(low) && all_bytes_are_states(high)) {
-            return None;
+        let mut packed = LEX_PAD_NIBBLES;
+        let mut bad = 0u8;
+        for (q, &dst) in self.table.iter().enumerate() {
+            bad |= u8::from(dst >= N_STATES as u8);
+            packed |= u64::from(dst & 0xF) << (q * 4);
         }
-        let packed = u64::from(squeeze_nibbles(low)) | (u64::from(squeeze_nibbles(high)) << 32);
-        Some(LexEndo16(packed | LEX_PAD_NIBBLES))
+        (bad == 0).then_some(LexEndo16(packed))
     }
 
     #[inline]
@@ -243,17 +211,17 @@ impl KernelMonoid for DfaEndo {
 
     #[inline]
     fn decode(wire: LexEndo16) -> Option<Self> {
-        let states = wire.0 & LEX_STATE_MASK;
-        let low = spread_nibbles(states as u32);
-        let high = spread_nibbles((states >> 32) as u32);
-        let pads_fixed = (wire.0 & !LEX_STATE_MASK) == LEX_PAD_NIBBLES;
-        if !(pads_fixed && all_bytes_are_states(low) && all_bytes_are_states(high)) {
+        if (wire.0 & !LEX_STATE_MASK) != LEX_PAD_NIBBLES {
             return None;
         }
-        let bytes = (u128::from(low) | (u128::from(high) << 64)).to_le_bytes();
         let mut table = [0u8; N_STATES];
-        table.copy_from_slice(&bytes[..N_STATES]);
-        Some(Self { table })
+        let mut bad = 0u8;
+        for (q, slot) in table.iter_mut().enumerate() {
+            let dst = wire.eval(q as u8);
+            bad |= u8::from(dst >= N_STATES as u8);
+            *slot = dst;
+        }
+        (bad == 0).then_some(Self { table })
     }
 }
 
@@ -499,34 +467,6 @@ impl ProductLayout {
         }
         Some(ProductBicyclic(out))
     }
-
-    /// Single-threaded reference encoder (the backend fills the same layout in parallel).
-    pub fn encode_flat(items: &[ProductBicyclic]) -> Option<(Self, Vec<BicyclicDyck>)> {
-        let layout = Self::new(items.len())?;
-        let mut slab = vec![BicyclicDyck::IDENTITY; layout.wire_len()];
-        let mut tallies = [SumTally::default(); Self::LANES];
-        for (lane, tally) in tallies.iter_mut().enumerate() {
-            let range = layout.lane_range(lane);
-            for (slot, item) in slab[range].iter_mut().zip(items) {
-                *slot = item.0[lane].encode(tally)?;
-            }
-        }
-        if !Self::in_domain(&tallies) {
-            return None;
-        }
-        for (lane, tally) in tallies.iter().enumerate().take(Self::LANES - 1) {
-            slab[layout.boundary_index(lane)] = Self::boundary(tally);
-        }
-        Some((layout, slab))
-    }
-
-    /// Single-threaded reference decoder for the inclusive-scanned slab.
-    pub fn decode_flat(&self, scanned: &[BicyclicDyck]) -> Option<Vec<ProductBicyclic>> {
-        let bases = self.bases(scanned)?;
-        (0..self.n)
-            .map(|i| self.decode_at(scanned, &bases, i))
-            .collect()
-    }
 }
 
 #[cfg(test)]
@@ -534,6 +474,35 @@ mod tests {
     use super::*;
     use gpucc_ir::algebra::{ComputeBackend, SequentialBackend};
     use gpucc_vk::monoid::cpu_inclusive_scan;
+
+    fn encode_product_flat(items: &[ProductBicyclic]) -> Option<(ProductLayout, Vec<BicyclicDyck>)> {
+        let layout = ProductLayout::new(items.len())?;
+        let mut slab = vec![BicyclicDyck::IDENTITY; layout.wire_len()];
+        let mut tallies = [SumTally::default(); ProductLayout::LANES];
+        for (lane, tally) in tallies.iter_mut().enumerate() {
+            let range = layout.lane_range(lane);
+            for (slot, item) in slab[range].iter_mut().zip(items) {
+                *slot = item.0[lane].encode(tally)?;
+            }
+        }
+        if !ProductLayout::in_domain(&tallies) {
+            return None;
+        }
+        for (lane, tally) in tallies.iter().enumerate().take(ProductLayout::LANES - 1) {
+            slab[layout.boundary_index(lane)] = ProductLayout::boundary(tally);
+        }
+        Some((layout, slab))
+    }
+
+    fn decode_product_flat(
+        layout: &ProductLayout,
+        scanned: &[BicyclicDyck],
+    ) -> Option<Vec<ProductBicyclic>> {
+        let bases = layout.bases(scanned)?;
+        (0..layout.len())
+            .map(|i| layout.decode_at(scanned, &bases, i))
+            .collect()
+    }
 
     /// xorshift64*: deterministic, dependency-free test randomness.
     struct Rng(u64);
@@ -665,30 +634,18 @@ mod tests {
     }
 
     #[test]
-    fn nibble_spread_and_squeeze_are_inverse_and_state_check_is_exact() {
+    fn dfa_endo_nibble_lanes_match_lex_endo16_eval() {
         let mut rng = Rng(0x5A17);
-        for _ in 0..100_000 {
-            let x = rng.next() as u32;
-            let spread = spread_nibbles(x);
-            for (i, byte) in spread.to_le_bytes().into_iter().enumerate() {
-                assert_eq!(u32::from(byte), (x >> (4 * i)) & 0xF);
+        for _ in 0..20_000 {
+            let dfa = random_dfa(&mut rng);
+            let wire = dfa.to_wire().unwrap();
+            for q in 0..N_STATES {
+                assert_eq!(wire.eval(q as u8), dfa.table[q]);
             }
-            assert_eq!(squeeze_nibbles(spread), x);
-            let bytes = rng.next();
-            let expect = bytes.to_le_bytes().iter().all(|&b| usize::from(b) < N_STATES);
-            assert_eq!(all_bytes_are_states(bytes), expect, "{bytes:#018x}");
-            // Mostly-valid words with one planted out-of-range byte, at every position.
-            let valid = spread_nibbles(x) % (BYTE_LSBS * N_STATES as u64 / 2 + 1);
-            let position = rng.below(8) * 8;
-            let planted = (valid & !(0xFF << position)) | (rng.below(256) << position);
-            let expect = planted.to_le_bytes().iter().all(|&b| usize::from(b) < N_STATES);
-            assert_eq!(all_bytes_are_states(planted), expect, "{planted:#018x}");
-        }
-        for byte in 0u64..=255 {
-            for position in 0..8 {
-                let word = byte << (position * 8);
-                assert_eq!(all_bytes_are_states(word), (byte as usize) < N_STATES);
+            for q in N_STATES..16 {
+                assert_eq!(wire.eval(q as u8), q as u8);
             }
+            assert_eq!(DfaEndo::decode(wire), Some(dfa));
         }
     }
 
@@ -804,10 +761,10 @@ mod tests {
         let mut rng = Rng(0x9D0C);
         for len in [1usize, 2, 3, 17, 255, 256, 257, 4099] {
             let items: Vec<ProductBicyclic> = (0..len).map(|_| random_product(&mut rng)).collect();
-            let (layout, slab) = ProductLayout::encode_flat(&items).unwrap();
+            let (layout, slab) = encode_product_flat(&items).unwrap();
             assert_eq!(slab.len(), 3 * len + 2);
             assert_eq!(layout.wire_len(), slab.len());
-            let decoded = layout.decode_flat(&cpu_inclusive_scan(&slab)).unwrap();
+            let decoded = decode_product_flat(&layout, &cpu_inclusive_scan(&slab)).unwrap();
             assert_eq!(decoded, SequentialBackend.inclusive_scan(&items), "len {len}");
         }
     }
@@ -822,12 +779,12 @@ mod tests {
             Bicyclic { closes: 1, opens: 1 },
         ]);
         let items = vec![open0; 9];
-        let (layout, slab) = ProductLayout::encode_flat(&items).unwrap();
+        let (layout, slab) = encode_product_flat(&items).unwrap();
         assert_eq!(slab[layout.boundary_index(0)], BicyclicDyck::new(45, 0));
         assert_eq!(slab[layout.boundary_index(1)], BicyclicDyck::new(0, 0));
         let scanned = cpu_inclusive_scan(&slab);
         assert_eq!(
-            layout.decode_flat(&scanned).unwrap(),
+            decode_product_flat(&layout, &scanned).unwrap(),
             SequentialBackend.inclusive_scan(&items)
         );
     }
@@ -835,18 +792,18 @@ mod tests {
     #[test]
     fn product_layout_rejects_empty_and_out_of_domain_sequences() {
         assert_eq!(ProductLayout::new(0), None);
-        assert!(ProductLayout::encode_flat(&[]).is_none());
+        assert!(encode_product_flat(&[]).is_none());
         let heavy = ProductBicyclic([
             Bicyclic { closes: u32::MAX / 2, opens: 0 },
             Bicyclic { closes: 0, opens: u32::MAX / 2 },
             Bicyclic { closes: 2, opens: 0 },
         ]);
-        assert!(ProductLayout::encode_flat(&[heavy]).is_none());
+        assert!(encode_product_flat(&[heavy]).is_none());
         let light = ProductBicyclic([
             Bicyclic { closes: u32::MAX / 2, opens: 0 },
             Bicyclic { closes: 0, opens: u32::MAX / 2 },
             Bicyclic { closes: 1, opens: 0 },
         ]);
-        assert!(ProductLayout::encode_flat(&[light]).is_some());
+        assert!(encode_product_flat(&[light]).is_some());
     }
 }

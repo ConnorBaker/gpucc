@@ -26,6 +26,7 @@ use gpucc_vk::{
     AffineAlign as VkAffineAlign, BicyclicDyck, GpuMonoid, LexEndo16, PolyHashEndo64,
     UnifiedBuffer, VulkanComputeEngine,
 };
+use rayon::prelude::*;
 use std::any::Any;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
@@ -266,10 +267,10 @@ impl<W: PooledWire> Drop for Lease<'_, W> {
 }
 
 // ============================================================================
-// Parallel slab fill
+// Parallel slab fill (`rayon`)
 // ============================================================================
 
-/// Write `out[i] = fill(i, &mut acc)` for every `i`, on up to `threads` threads over contiguous
+/// Write `out[i] = fill(i, &mut acc)` for every `i`, across up to `threads` contiguous Rayon
 /// chunks. Returns each chunk's accumulator in order, or `None` as soon as any `fill` refuses.
 fn par_fill<T, A, F>(out: &mut [T], threads: usize, fill: &F) -> Option<Vec<A>>
 where
@@ -277,7 +278,7 @@ where
     A: Default + Send,
     F: Fn(usize, &mut A) -> Option<T> + Sync,
 {
-    let fill_chunk = |start: usize, chunk: &mut [T]| -> Option<A> {
+    let fill_chunk = |(start, chunk): (usize, &mut [T])| -> Option<A> {
         let mut acc = A::default();
         for (offset, slot) in chunk.iter_mut().enumerate() {
             *slot = fill(start + offset, &mut acc)?;
@@ -286,34 +287,19 @@ where
     };
     let threads = threads.min(out.len()).max(1);
     if threads == 1 {
-        return fill_chunk(0, out).map(|acc| vec![acc]);
+        return fill_chunk((0, out)).map(|acc| vec![acc]);
     }
     let chunk_len = out.len().div_ceil(threads);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = out
-            .chunks_mut(chunk_len)
-            .enumerate()
-            .map(|(chunk_idx, chunk)| {
-                let fill_chunk = &fill_chunk;
-                scope.spawn(move || fill_chunk(chunk_idx * chunk_len, chunk))
-            })
-            .collect();
-        let results: Vec<Option<A>> = handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-            })
-            .collect();
-        results.into_iter().collect()
-    })
+    out.par_chunks_mut(chunk_len)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| fill_chunk((chunk_idx * chunk_len, chunk)))
+        .collect()
 }
 
 type LaneTallies = [SumTally; ProductLayout::LANES];
 
-/// Encode every `ProductBicyclic` item into its three lane slots in one pass over `items`, on up
-/// to `threads` threads. The two drain slots between the lanes are left for the caller.
+/// Encode every `ProductBicyclic` item into its three lane slots in one pass over `items`, across
+/// up to `threads` Rayon chunks. The two drain slots between the lanes are left for the caller.
 fn fill_product_lanes<M: Sync + 'static>(
     items: &[M],
     slab: &mut [BicyclicDyck],
@@ -328,7 +314,7 @@ fn fill_product_lanes<M: Sync + 'static>(
     assert!(lane0.len() == n && lane1.len() == n && lane2.len() == n && items.len() == n);
 
     type Lane<'a> = &'a mut [BicyclicDyck];
-    let fill_chunk = |src: &[M], l0: Lane<'_>, l1: Lane<'_>, l2: Lane<'_>| -> Option<LaneTallies> {
+    let fill_chunk = |(src, ((l0, l1), l2)): (&[M], ((Lane<'_>, Lane<'_>), Lane<'_>))| {
         let mut tallies = LaneTallies::default();
         for (((item, s0), s1), s2) in src.iter().zip(l0).zip(l1).zip(l2) {
             let lanes = &view_as::<M, ProductBicyclic>(item).0;
@@ -340,34 +326,24 @@ fn fill_product_lanes<M: Sync + 'static>(
     };
 
     let threads = threads.min(n).max(1);
-    let per_chunk: Vec<Option<LaneTallies>> = if threads == 1 {
-        vec![fill_chunk(items, lane0, lane1, lane2)]
+    let per_chunk: Vec<LaneTallies> = if threads == 1 {
+        vec![fill_chunk((items, ((lane0, lane1), lane2)))?]
     } else {
         let chunk_len = n.div_ceil(threads);
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = items
-                .chunks(chunk_len)
-                .zip(lane0.chunks_mut(chunk_len))
-                .zip(lane1.chunks_mut(chunk_len))
-                .zip(lane2.chunks_mut(chunk_len))
-                .map(|(((src, l0), l1), l2)| {
-                    let fill_chunk = &fill_chunk;
-                    scope.spawn(move || fill_chunk(src, l0, l1, l2))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|handle| {
-                    handle
-                        .join()
-                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
-                })
-                .collect()
-        })
+        (
+            items.par_chunks(chunk_len),
+            (
+                (lane0.par_chunks_mut(chunk_len), lane1.par_chunks_mut(chunk_len)),
+                lane2.par_chunks_mut(chunk_len),
+            ),
+        )
+            .into_par_iter()
+            .map(fill_chunk)
+            .collect::<Option<Vec<_>>>()?
     };
     let mut merged = LaneTallies::default();
     for tallies in per_chunk {
-        for (total, tally) in merged.iter_mut().zip(tallies?) {
+        for (total, tally) in merged.iter_mut().zip(tallies) {
             *total = Bicyclic::merge_tally(*total, tally);
         }
     }

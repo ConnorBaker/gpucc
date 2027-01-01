@@ -6,24 +6,26 @@
 //!     (zero `VkShaderModule` handle lifecycle) and `synchronization2` (`vkCmdPipelineBarrier2`).
 //!   - Generic `GpuMonoid: Monoid + BdaPod` trait dispatch unifying all 4 algebraic monoids
 //!     (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`) across staged and zero-copy scans.
-//!   - `DeviceCore` owns `VkDevice` + `Arc<VulkanInstance>` so `VkDevice` always outlives every
+//!   - `DeviceCore` owns `ash::Device` + `Arc<VulkanInstance>` so `VkDevice` always outlives every
 //!     `BdaBuffer` / `UnifiedBuffer<T>` and `VkInstance`/`libvulkan.so.1` always outlives `VkDevice`.
 //!   - `UnifiedBuffer<T>` owns an invariant-initialized (`T::SAFE_INIT`), cache-coherent `HOST_CACHED`
 //!     unified allocation enabling safe `Deref<Target = [T]>` / `DerefMut` CPU access and zero-`memcpy` GPU prefix scans.
 
-use crate::device::{PhysicalDeviceProbe, VulkanInstance};
-use crate::ffi::*;
+use crate::device::{
+    MIN_REQUIRED_PUSH_CONSTANTS_BYTES, PhysicalDeviceProbe, PhysicalDeviceVulkan14Features,
+    VK_API_VERSION_1_4, VulkanInstance,
+};
 use crate::monoid::{
     AffineAlign, BicyclicDyck, LexEndo16, Monoid, PolyHashEndo64, lex_cpp20_source_states_with,
 };
 use crate::spirv_emit::{
-    MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, emit_monoid_kernel_spirv,
+    MonoidKind, PushConstantsBda, ScanKernelStage, WORKGROUP_SIZE, cached_monoid_kernel_spirv,
 };
 use crate::spirv_fused_tile::{
     FUSED_TILE_SIDE_WORDS, FUSED_TU_SIDE_ELEMS, FusedTileConfig, FusedTilePushConstants,
-    FusedTileStage, emit_fused_tile_spirv,
+    FusedTileStage, cached_fused_tile_spirv,
 };
-use std::ffi::c_void;
+use ash::vk::{self, Handle};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::ptr::{self, NonNull};
@@ -160,24 +162,26 @@ pub enum BufferMemoryRole {
     DeviceScratch,
 }
 
+#[inline]
+fn as_bytes<T>(val: &T) -> &[u8] {
+    unsafe { std::slice::from_raw_parts((val as *const T).cast::<u8>(), std::mem::size_of::<T>()) }
+}
+
 // ============================================================================
 // Reference-Counted RAII Handle Hierarchy (Zero VkShaderModule Handles!)
 // ============================================================================
 
 pub(crate) struct DeviceCore {
-    pub(crate) device: VkDevice,
-    pub(crate) fns: DeviceFns,
-    pub(crate) mem_props: VkPhysicalDeviceMemoryProperties,
+    pub(crate) device: ash::Device,
+    pub(crate) mem_props: vk::PhysicalDeviceMemoryProperties,
     // Declared last so `VkDevice` is destroyed in `DeviceCore::drop` BEFORE `VulkanInstance` drops!
     pub(crate) _instance: Arc<VulkanInstance>,
 }
 
 impl Drop for DeviceCore {
     fn drop(&mut self) {
-        if self.device != VK_NULL_HANDLE {
-            unsafe {
-                (self.fns.destroy_device)(self.device, ptr::null());
-            }
+        unsafe {
+            self.device.destroy_device(None);
         }
     }
 }
@@ -190,9 +194,9 @@ macro_rules! define_owned_vk_handle {
         }
         impl Drop for $name {
             fn drop(&mut self) {
-                if self.handle != VK_NULL_HANDLE {
+                if !self.handle.is_null() {
                     unsafe {
-                        (self.core.fns.$destroy_fn)(self.core.device, self.handle, ptr::null());
+                        self.core.device.$destroy_fn(self.handle, None);
                     }
                 }
             }
@@ -200,10 +204,10 @@ macro_rules! define_owned_vk_handle {
     };
 }
 
-define_owned_vk_handle!(OwnedPipelineLayout, VkPipelineLayout, destroy_pipeline_layout);
-define_owned_vk_handle!(OwnedPipeline, VkPipeline, destroy_pipeline);
-define_owned_vk_handle!(OwnedCommandPool, VkCommandPool, destroy_command_pool);
-define_owned_vk_handle!(OwnedFence, VkFence, destroy_fence);
+define_owned_vk_handle!(OwnedPipelineLayout, vk::PipelineLayout, destroy_pipeline_layout);
+define_owned_vk_handle!(OwnedPipeline, vk::Pipeline, destroy_pipeline);
+define_owned_vk_handle!(OwnedCommandPool, vk::CommandPool, destroy_command_pool);
+define_owned_vk_handle!(OwnedFence, vk::Fence, destroy_fence);
 
 struct MonoidPipelines {
     stages: [OwnedPipeline; 3],
@@ -211,7 +215,7 @@ struct MonoidPipelines {
 
 impl MonoidPipelines {
     #[inline]
-    fn handle(&self, stage: ScanKernelStage) -> VkPipeline {
+    fn handle(&self, stage: ScanKernelStage) -> vk::Pipeline {
         self.stages[stage as usize].handle
     }
 }
@@ -219,9 +223,9 @@ impl MonoidPipelines {
 /// 64-bit `VkBuffer` backed by `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT` and lifetime-anchored to `Arc<DeviceCore>`.
 pub struct BdaBuffer {
     pub(crate) core: Arc<DeviceCore>,
-    pub buffer: VkBuffer,
-    pub memory: VkDeviceMemory,
-    pub dev_addr: VkDeviceAddress,
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub dev_addr: vk::DeviceAddress,
     mapped: *mut u8,
     pub byte_len: usize,
     pub alloc_bytes: usize,
@@ -240,7 +244,9 @@ impl BdaBuffer {
 
     pub fn write_slice<T: BdaPod>(&mut self, src: &[T]) -> Result<(), String> {
         if self.mapped.is_null() {
-            return Err("Cannot write_slice into an unmapped DEVICE_LOCAL scratch BdaBuffer".into());
+            return Err(
+                "Cannot write_slice into an unmapped DEVICE_LOCAL scratch BdaBuffer".into(),
+            );
         }
         let copy_bytes = src
             .len()
@@ -293,14 +299,14 @@ impl BdaBuffer {
 impl Drop for BdaBuffer {
     fn drop(&mut self) {
         unsafe {
-            if !self.mapped.is_null() && self.memory != VK_NULL_HANDLE {
-                (self.core.fns.unmap_memory)(self.core.device, self.memory);
+            if !self.mapped.is_null() && !self.memory.is_null() {
+                self.core.device.unmap_memory(self.memory);
             }
-            if self.buffer != VK_NULL_HANDLE {
-                (self.core.fns.destroy_buffer)(self.core.device, self.buffer, ptr::null());
+            if !self.buffer.is_null() {
+                self.core.device.destroy_buffer(self.buffer, None);
             }
-            if self.memory != VK_NULL_HANDLE {
-                (self.core.fns.free_memory)(self.core.device, self.memory, ptr::null());
+            if !self.memory.is_null() {
+                self.core.device.free_memory(self.memory, None);
             }
         }
     }
@@ -333,7 +339,7 @@ impl<T: BdaPod> UnifiedBuffer<T> {
         self.cap
     }
     #[inline]
-    pub fn dev_addr(&self) -> VkDeviceAddress {
+    pub fn dev_addr(&self) -> vk::DeviceAddress {
         self.inner.dev_addr
     }
     #[inline]
@@ -397,15 +403,15 @@ impl<T: BdaPod> DerefMut for UnifiedBuffer<T> {
 
 #[derive(Copy, Clone, Debug)]
 struct SpineLevelAddrs {
-    sums_addr: VkDeviceAddress,
-    exc_addr: VkDeviceAddress,
+    sums_addr: vk::DeviceAddress,
+    exc_addr: vk::DeviceAddress,
     g: u32,
 }
 
 struct ExecutionContext {
-    queue: VkQueue,
+    queue: vk::Queue,
     _cmd_pool: OwnedCommandPool,
-    cmd_buf: VkCommandBuffer,
+    cmd_buf: vk::CommandBuffer,
     fence: OwnedFence,
     upload_arena: Option<BdaBuffer>,
     readback_arena: Option<BdaBuffer>,
@@ -493,131 +499,81 @@ impl VulkanComputeEngine {
                 ));
             }
         }
-        let min_pc = std::mem::size_of::<PushConstantsBda>()
-            .max(std::mem::size_of::<FusedTilePushConstants>()) as u32;
-        if probe.max_push_constants_size < min_pc {
+        if probe.max_push_constants_size < MIN_REQUIRED_PUSH_CONSTANTS_BYTES {
             return Err(format!(
                 "Device '{}' maxPushConstantsSize ({}) < {}",
-                probe.device_name,
-                probe.max_push_constants_size,
-                min_pc
+                probe.device_name, probe.max_push_constants_size, MIN_REQUIRED_PUSH_CONSTANTS_BYTES
             ));
         }
 
         let core = unsafe {
-            let mut mem_props: VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
-            (inst.fns.get_physical_device_memory_properties)(probe.handle, &mut mem_props);
+            let mem_props = inst
+                .instance
+                .get_physical_device_memory_properties(probe.handle);
 
-            let priority: f32 = 1.0;
-            let q_info = VkDeviceQueueCreateInfo {
-                sType: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: 0,
-                queueFamilyIndex: qf_idx,
-                queueCount: 1,
-                pQueuePriorities: &priority,
-            };
+            let priorities = [1.0f32];
+            let q_infos = [vk::DeviceQueueCreateInfo::default()
+                .queue_family_index(qf_idx)
+                .queue_priorities(&priorities)];
 
-            let mut vk14_enable = VkPhysicalDeviceVulkan14Features {
-                maintenance5: VK_TRUE,
-                ..VkPhysicalDeviceVulkan14Features::default()
+            let mut vk14_enable = PhysicalDeviceVulkan14Features {
+                maintenance5: vk::TRUE,
+                ..PhysicalDeviceVulkan14Features::default()
             };
-            let mut vk13_enable = VkPhysicalDeviceVulkan13Features {
-                pNext: (&mut vk14_enable as *mut VkPhysicalDeviceVulkan14Features).cast(),
-                synchronization2: VK_TRUE,
-                maintenance4: VK_TRUE,
-                ..VkPhysicalDeviceVulkan13Features::default()
-            };
-            let mut vk12_enable = VkPhysicalDeviceVulkan12Features {
-                pNext: (&mut vk13_enable as *mut VkPhysicalDeviceVulkan13Features).cast(),
-                bufferDeviceAddress: VK_TRUE,
-                ..VkPhysicalDeviceVulkan12Features::default()
-            };
-            let mut feats2 = VkPhysicalDeviceFeatures2 {
-                sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
-                pNext: (&mut vk12_enable as *mut VkPhysicalDeviceVulkan12Features).cast(),
-                features: VkPhysicalDeviceFeatures {
-                    shaderInt64: VK_TRUE,
-                    ..VkPhysicalDeviceFeatures::default()
-                },
-            };
+            let mut vk13_enable = vk::PhysicalDeviceVulkan13Features::default()
+                .synchronization2(true)
+                .maintenance4(true);
+            let mut vk12_enable =
+                vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
+            let mut feats2 = vk::PhysicalDeviceFeatures2::default()
+                .features(vk::PhysicalDeviceFeatures::default().shader_int64(true))
+                .push_next(&mut vk14_enable)
+                .push_next(&mut vk13_enable)
+                .push_next(&mut vk12_enable);
 
-            let dev_create = VkDeviceCreateInfo {
-                sType: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-                pNext: (&mut feats2 as *mut VkPhysicalDeviceFeatures2).cast(),
-                flags: 0,
-                queueCreateInfoCount: 1,
-                pQueueCreateInfos: &q_info,
-                enabledLayerCount: 0,
-                ppEnabledLayerNames: ptr::null(),
-                enabledExtensionCount: 0,
-                ppEnabledExtensionNames: ptr::null(),
-                pEnabledFeatures: ptr::null(),
-            };
+            let dev_create = vk::DeviceCreateInfo::default()
+                .queue_create_infos(&q_infos)
+                .push_next(&mut feats2);
 
-            let mut device: VkDevice = VK_NULL_HANDLE;
-            let rc = (inst.fns.create_device)(probe.handle, &dev_create, ptr::null(), &mut device);
-            if rc != VK_SUCCESS || device == VK_NULL_HANDLE {
-                return Err(format!(
-                    "vkCreateDevice on '{}' failed: VkResult={rc}",
-                    probe.device_name
-                ));
-            }
-
-            let fns = match DeviceFns::load(&inst.fns, device) {
-                Ok(f) => f,
-                Err(e) => {
-                    if let Ok(destroy_dev) = inst
-                        .loader
-                        .load_instance_fn::<PFN_vkDestroyDevice>(inst.instance, c"vkDestroyDevice")
-                    {
-                        destroy_dev(device, ptr::null());
-                    }
-                    return Err(e);
-                }
-            };
+            let device = inst
+                .instance
+                .create_device(probe.handle, &dev_create, None)
+                .map_err(|e| {
+                    format!(
+                        "vkCreateDevice on '{}' failed: {e}",
+                        probe.device_name
+                    )
+                })?;
 
             Arc::new(DeviceCore {
                 device,
-                fns,
                 mem_props,
                 _instance: Arc::clone(inst),
             })
         };
 
         unsafe {
-            let mut queue: VkQueue = VK_NULL_HANDLE;
-            (core.fns.get_device_queue)(core.device, qf_idx, 0, &mut queue);
+            let queue = core.device.get_device_queue(qf_idx, 0);
 
-            let pc_range = VkPushConstantRange {
-                stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
-                offset: 0,
-                size: std::mem::size_of::<PushConstantsBda>() as u32,
-            };
-            let pl_info = VkPipelineLayoutCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: 0,
-                setLayoutCount: 0,
-                pSetLayouts: ptr::null(),
-                pushConstantRangeCount: 1,
-                pPushConstantRanges: &pc_range,
-            };
-            let mut raw_layout: VkPipelineLayout = VK_NULL_HANDLE;
-            let rc = (core.fns.create_pipeline_layout)(
-                core.device,
-                &pl_info,
-                ptr::null(),
-                &mut raw_layout,
-            );
-            if rc != VK_SUCCESS || raw_layout == VK_NULL_HANDLE {
-                return Err(format!("vkCreatePipelineLayout failed: {rc}"));
-            }
-            let pipeline_layout = OwnedPipelineLayout {
-                core: Arc::clone(&core),
-                handle: raw_layout,
+            let create_layout = |pc_bytes: usize, tag: &str| -> Result<OwnedPipelineLayout, String> {
+                let pc_ranges = [vk::PushConstantRange::default()
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                    .offset(0)
+                    .size(pc_bytes as u32)];
+                let pl_info =
+                    vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pc_ranges);
+                let handle = core
+                    .device
+                    .create_pipeline_layout(&pl_info, None)
+                    .map_err(|e| format!("vkCreatePipelineLayout({tag}) failed: {e}"))?;
+                Ok(OwnedPipelineLayout {
+                    core: Arc::clone(&core),
+                    handle,
+                })
             };
 
+            let pipeline_layout =
+                create_layout(std::mem::size_of::<PushConstantsBda>(), "monoid")?;
             let pipelines = [
                 Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::LexEndo16)?,
                 Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::AffineAlign)?,
@@ -625,35 +581,8 @@ impl VulkanComputeEngine {
                 Self::compile_monoid_pipelines(&core, pipeline_layout.handle, MonoidKind::PolyHashEndo64)?,
             ];
 
-            let fused_pc_range = VkPushConstantRange {
-                stageFlags: VK_SHADER_STAGE_COMPUTE_BIT,
-                offset: 0,
-                size: std::mem::size_of::<FusedTilePushConstants>() as u32,
-            };
-            let fused_pl_info = VkPipelineLayoutCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: 0,
-                setLayoutCount: 0,
-                pSetLayouts: ptr::null(),
-                pushConstantRangeCount: 1,
-                pPushConstantRanges: &fused_pc_range,
-            };
-            let mut raw_fused_layout: VkPipelineLayout = VK_NULL_HANDLE;
-            let rc = (core.fns.create_pipeline_layout)(
-                core.device,
-                &fused_pl_info,
-                ptr::null(),
-                &mut raw_fused_layout,
-            );
-            if rc != VK_SUCCESS || raw_fused_layout == VK_NULL_HANDLE {
-                return Err(format!("vkCreatePipelineLayout(fused) failed: {rc}"));
-            }
-            let fused_pipeline_layout = OwnedPipelineLayout {
-                core: Arc::clone(&core),
-                handle: raw_fused_layout,
-            };
-
+            let fused_pipeline_layout =
+                create_layout(std::mem::size_of::<FusedTilePushConstants>(), "fused_tile")?;
             let fused_tile = [
                 Self::compile_fused_tile_pipelines(
                     &core,
@@ -667,46 +596,31 @@ impl VulkanComputeEngine {
                 )?,
             ];
 
-            let pool_info = VkCommandPoolCreateInfo {
-                sType: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-                queueFamilyIndex: qf_idx,
-            };
-            let mut raw_pool: VkCommandPool = VK_NULL_HANDLE;
-            let rc =
-                (core.fns.create_command_pool)(core.device, &pool_info, ptr::null(), &mut raw_pool);
-            if rc != VK_SUCCESS || raw_pool == VK_NULL_HANDLE {
-                return Err(format!("vkCreateCommandPool failed: {rc}"));
-            }
+            let pool_info = vk::CommandPoolCreateInfo::default()
+                .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER)
+                .queue_family_index(qf_idx);
+            let raw_pool = core
+                .device
+                .create_command_pool(&pool_info, None)
+                .map_err(|e| format!("vkCreateCommandPool failed: {e}"))?;
             let cmd_pool = OwnedCommandPool {
                 core: Arc::clone(&core),
                 handle: raw_pool,
             };
 
-            let cb_alloc = VkCommandBufferAllocateInfo {
-                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-                pNext: ptr::null(),
-                commandPool: cmd_pool.handle,
-                level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-                commandBufferCount: 1,
-            };
-            let mut cmd_buf: VkCommandBuffer = VK_NULL_HANDLE;
-            let rc = (core.fns.allocate_command_buffers)(core.device, &cb_alloc, &mut cmd_buf);
-            if rc != VK_SUCCESS || cmd_buf == VK_NULL_HANDLE {
-                return Err(format!("vkAllocateCommandBuffers failed: {rc}"));
-            }
+            let cb_alloc = vk::CommandBufferAllocateInfo::default()
+                .command_pool(cmd_pool.handle)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd_buf = core
+                .device
+                .allocate_command_buffers(&cb_alloc)
+                .map_err(|e| format!("vkAllocateCommandBuffers failed: {e}"))?[0];
 
-            let fence_info = VkFenceCreateInfo {
-                sType: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: 0,
-            };
-            let mut raw_fence: VkFence = VK_NULL_HANDLE;
-            let rc = (core.fns.create_fence)(core.device, &fence_info, ptr::null(), &mut raw_fence);
-            if rc != VK_SUCCESS || raw_fence == VK_NULL_HANDLE {
-                return Err(format!("vkCreateFence failed: {rc}"));
-            }
+            let raw_fence = core
+                .device
+                .create_fence(&vk::FenceCreateInfo::default(), None)
+                .map_err(|e| format!("vkCreateFence failed: {e}"))?;
 
             Ok(Self {
                 probe: probe.clone(),
@@ -736,61 +650,43 @@ impl VulkanComputeEngine {
     /// (`stage.module = VK_NULL_HANDLE` — zero `VkShaderModule` handle creation or cleanup!).
     unsafe fn compile_spirv_words_pipeline(
         core: &Arc<DeviceCore>,
-        layout: VkPipelineLayout,
+        layout: vk::PipelineLayout,
         words: &[u32],
         label: &str,
     ) -> Result<OwnedPipeline, String> {
-        let sm_info = VkShaderModuleCreateInfo {
-            sType: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-            pNext: ptr::null(),
-            flags: 0,
-            codeSize: words.len() * 4,
-            pCode: words.as_ptr(),
-        };
-        let cp_info = VkComputePipelineCreateInfo {
-            sType: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-            pNext: ptr::null(),
-            flags: 0,
-            stage: VkPipelineShaderStageCreateInfo {
-                sType: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                pNext: (&sm_info as *const VkShaderModuleCreateInfo).cast(),
-                flags: 0,
-                stage: VK_SHADER_STAGE_COMPUTE_BIT,
-                module: VK_NULL_HANDLE,
-                pName: c"main".as_ptr(),
-                pSpecializationInfo: ptr::null(),
-            },
-            layout,
-            basePipelineHandle: VK_NULL_HANDLE,
-            basePipelineIndex: -1,
-        };
-        let mut raw_pipe: VkPipeline = VK_NULL_HANDLE;
-        let rc = unsafe {
-            (core.fns.create_compute_pipelines)(
-                core.device,
-                VK_NULL_HANDLE,
-                1,
-                &cp_info,
-                ptr::null(),
-                &mut raw_pipe,
-            )
-        };
-        if rc != VK_SUCCESS || raw_pipe == VK_NULL_HANDLE {
-            return Err(format!("vkCreateComputePipelines({label}) failed: {rc}"));
+        let mut sm_info = vk::ShaderModuleCreateInfo::default().code(words);
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .name(c"main")
+            .push_next(&mut sm_info);
+        let cp_infos = [vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(layout)];
+        let pipes = unsafe {
+            core.device
+                .create_compute_pipelines(vk::PipelineCache::null(), &cp_infos, None)
         }
+        .map_err(|(partial, rc)| {
+            for p in partial {
+                if !p.is_null() {
+                    unsafe { core.device.destroy_pipeline(p, None) };
+                }
+            }
+            format!("vkCreateComputePipelines({label}) failed: {rc}")
+        })?;
         Ok(OwnedPipeline {
             core: Arc::clone(core),
-            handle: raw_pipe,
+            handle: pipes[0],
         })
     }
 
     unsafe fn compile_fused_tile_pipelines(
         core: &Arc<DeviceCore>,
-        layout: VkPipelineLayout,
+        layout: vk::PipelineLayout,
         cfg: FusedTileConfig,
     ) -> Result<FusedTilePipelines, String> {
         let compile = |stage: FusedTileStage| -> Result<OwnedPipeline, String> {
-            let words = emit_fused_tile_spirv(stage, cfg);
+            let words = cached_fused_tile_spirv(stage, cfg);
             let label = format!("FusedTile::{stage:?}({cfg:?})");
             unsafe { Self::compile_spirv_words_pipeline(core, layout, &words, &label) }
         };
@@ -804,26 +700,36 @@ impl VulkanComputeEngine {
 
     unsafe fn compile_stage_pipeline(
         core: &Arc<DeviceCore>,
-        layout: VkPipelineLayout,
+        layout: vk::PipelineLayout,
         kind: MonoidKind,
         stage: ScanKernelStage,
     ) -> Result<OwnedPipeline, String> {
-        let words = emit_monoid_kernel_spirv(kind, stage);
+        let words = cached_monoid_kernel_spirv(kind, stage);
         let label = format!("{kind:?}, {stage:?}");
         unsafe { Self::compile_spirv_words_pipeline(core, layout, &words, &label) }
     }
 
     unsafe fn compile_monoid_pipelines(
         core: &Arc<DeviceCore>,
-        layout: VkPipelineLayout,
+        layout: vk::PipelineLayout,
         kind: MonoidKind,
     ) -> Result<MonoidPipelines, String> {
         unsafe {
             Ok(MonoidPipelines {
                 stages: [
                     Self::compile_stage_pipeline(core, layout, kind, ScanKernelStage::ScanBlock)?,
-                    Self::compile_stage_pipeline(core, layout, kind, ScanKernelStage::ExtractSpine)?,
-                    Self::compile_stage_pipeline(core, layout, kind, ScanKernelStage::PropagateSpine)?,
+                    Self::compile_stage_pipeline(
+                        core,
+                        layout,
+                        kind,
+                        ScanKernelStage::ExtractSpine,
+                    )?,
+                    Self::compile_stage_pipeline(
+                        core,
+                        layout,
+                        kind,
+                        ScanKernelStage::PropagateSpine,
+                    )?,
                 ],
             })
         }
@@ -834,19 +740,22 @@ impl VulkanComputeEngine {
         type_bits: u32,
         role: BufferMemoryRole,
     ) -> Vec<(u32, bool, bool, bool)> {
-        let count = core.mem_props.memoryTypeCount as usize;
-        let dl = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        let hv_hc = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let cached = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        let count = core.mem_props.memory_type_count as usize;
+        let dl = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+        let hv_hc =
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let cached = vk::MemoryPropertyFlags::HOST_CACHED;
 
-        let tiers: &[u32] = match role {
+        let tiers: &[vk::MemoryPropertyFlags] = match role {
             BufferMemoryRole::HostReadback => {
                 &[dl | hv_hc | cached, hv_hc | cached, dl | hv_hc, hv_hc]
             }
             BufferMemoryRole::HostUpload => {
                 &[dl | hv_hc | cached, dl | hv_hc, hv_hc | cached, hv_hc]
             }
-            BufferMemoryRole::DeviceScratch => &[dl, hv_hc | cached, hv_hc, 0],
+            BufferMemoryRole::DeviceScratch => {
+                &[dl, hv_hc | cached, hv_hc, vk::MemoryPropertyFlags::empty()]
+            }
         };
 
         let should_map = !matches!(role, BufferMemoryRole::DeviceScratch);
@@ -857,10 +766,10 @@ impl VulkanComputeEngine {
                 if (type_bits & (1u32 << i)) == 0 {
                     continue;
                 }
-                let flags = core.mem_props.memoryTypes[i].propertyFlags;
-                if (flags & req) == req && !out.iter().any(|&(seen, _, _, _)| seen == idx) {
-                    let is_unified = (flags & (dl | hv_hc)) == (dl | hv_hc);
-                    let is_cached = (flags & cached) != 0;
+                let flags = core.mem_props.memory_types[i].property_flags;
+                if flags.contains(req) && !out.iter().any(|&(seen, _, _, _)| seen == idx) {
+                    let is_unified = flags.contains(dl | hv_hc);
+                    let is_cached = flags.contains(cached);
                     out.push((idx, is_unified, is_cached, should_map));
                 }
             }
@@ -934,92 +843,81 @@ impl VulkanComputeEngine {
     ) -> Result<BdaBuffer, String> {
         let alloc_bytes = byte_len.max(min_floor).next_multiple_of(256);
         unsafe {
-            let buf_info = VkBufferCreateInfo {
-                sType: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-                pNext: ptr::null(),
-                flags: 0,
-                size: alloc_bytes as u64,
-                usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
-                    | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
-                    | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                sharingMode: VK_SHARING_MODE_EXCLUSIVE,
-                queueFamilyIndexCount: 0,
-                pQueueFamilyIndices: ptr::null(),
-            };
-            let mut buffer: VkBuffer = VK_NULL_HANDLE;
-            let rc = (core.fns.create_buffer)(core.device, &buf_info, ptr::null(), &mut buffer);
-            if rc != VK_SUCCESS || buffer == VK_NULL_HANDLE {
-                return Err(format!("vkCreateBuffer({alloc_bytes}) failed: {rc}"));
-            }
+            let buf_info = vk::BufferCreateInfo::default()
+                .size(alloc_bytes as u64)
+                .usage(
+                    vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                )
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let buffer = core
+                .device
+                .create_buffer(&buf_info, None)
+                .map_err(|e| format!("vkCreateBuffer({alloc_bytes}) failed: {e}"))?;
 
-            let mut mem_req: VkMemoryRequirements = std::mem::zeroed();
-            (core.fns.get_buffer_memory_requirements)(core.device, buffer, &mut mem_req);
-
-            let candidates = Self::ranked_memory_candidates(core, mem_req.memoryTypeBits, role);
+            let mem_req = core.device.get_buffer_memory_requirements(buffer);
+            let candidates = Self::ranked_memory_candidates(core, mem_req.memory_type_bits, role);
             if candidates.is_empty() {
-                (core.fns.destroy_buffer)(core.device, buffer, ptr::null());
+                core.device.destroy_buffer(buffer, None);
                 return Err(format!(
                     "No compatible memory type for role {role:?} (mask=0x{:08x})",
-                    mem_req.memoryTypeBits
+                    mem_req.memory_type_bits
                 ));
             }
 
-            let alloc_flags = VkMemoryAllocateFlagsInfo {
-                sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
-                pNext: ptr::null(),
-                flags: VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
-                deviceMask: 0,
-            };
-
             let mut chosen = None;
-            let mut last_rc = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            let mut last_rc = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
             for (mem_type_idx, is_unified, is_cached, should_map) in candidates {
-                let alloc_info = VkMemoryAllocateInfo {
-                    sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                    pNext: (&alloc_flags as *const VkMemoryAllocateFlagsInfo).cast(),
-                    allocationSize: mem_req.size.max(alloc_bytes as u64),
-                    memoryTypeIndex: mem_type_idx,
-                };
-                let mut memory: VkDeviceMemory = VK_NULL_HANDLE;
-                let rc =
-                    (core.fns.allocate_memory)(core.device, &alloc_info, ptr::null(), &mut memory);
-                if rc == VK_SUCCESS && memory != VK_NULL_HANDLE {
-                    chosen = Some((memory, is_unified, is_cached, should_map));
-                    break;
+                let mut alloc_flags = vk::MemoryAllocateFlagsInfo::default()
+                    .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+                let alloc_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(mem_req.size.max(alloc_bytes as u64))
+                    .memory_type_index(mem_type_idx)
+                    .push_next(&mut alloc_flags);
+                match core.device.allocate_memory(&alloc_info, None) {
+                    Ok(memory) if !memory.is_null() => {
+                        chosen = Some((memory, is_unified, is_cached, should_map));
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(rc) => last_rc = rc,
                 }
-                last_rc = rc;
             }
 
             let Some((memory, is_unified, is_cached, should_map)) = chosen else {
-                (core.fns.destroy_buffer)(core.device, buffer, ptr::null());
+                core.device.destroy_buffer(buffer, None);
                 return Err(format!(
                     "vkAllocateMemory({alloc_bytes} B, {role:?}) exhausted all tiers (last VkResult={last_rc})"
                 ));
             };
 
-            let rc = (core.fns.bind_buffer_memory)(core.device, buffer, memory, 0);
-            if rc != VK_SUCCESS {
-                (core.fns.destroy_buffer)(core.device, buffer, ptr::null());
-                (core.fns.free_memory)(core.device, memory, ptr::null());
+            if let Err(rc) = core.device.bind_buffer_memory(buffer, memory, 0) {
+                core.device.destroy_buffer(buffer, None);
+                core.device.free_memory(memory, None);
                 return Err(format!("vkBindBufferMemory failed: {rc}"));
             }
 
             let mapped = if should_map {
-                let mut mapped_void: *mut c_void = ptr::null_mut();
-                let rc = (core.fns.map_memory)(
-                    core.device,
+                let mapped_void = match core.device.map_memory(
                     memory,
                     0,
-                    VK_WHOLE_SIZE,
-                    0,
-                    &mut mapped_void,
-                );
-                if rc != VK_SUCCESS || mapped_void.is_null() {
-                    (core.fns.destroy_buffer)(core.device, buffer, ptr::null());
-                    (core.fns.free_memory)(core.device, memory, ptr::null());
-                    return Err(format!("vkMapMemory failed: {rc}"));
-                }
+                    vk::WHOLE_SIZE,
+                    vk::MemoryMapFlags::empty(),
+                ) {
+                    Ok(p) if !p.is_null() => p,
+                    Ok(_) => {
+                        core.device.destroy_buffer(buffer, None);
+                        core.device.free_memory(memory, None);
+                        return Err("vkMapMemory returned null pointer".to_string());
+                    }
+                    Err(rc) => {
+                        core.device.destroy_buffer(buffer, None);
+                        core.device.free_memory(memory, None);
+                        return Err(format!("vkMapMemory failed: {rc}"));
+                    }
+                };
                 let ptr_u8 = mapped_void.cast::<u8>();
                 ptr::write_bytes(ptr_u8, 0, alloc_bytes);
                 ptr_u8
@@ -1027,18 +925,14 @@ impl VulkanComputeEngine {
                 ptr::null_mut()
             };
 
-            let addr_info = VkBufferDeviceAddressInfo {
-                sType: VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
-                pNext: ptr::null(),
-                buffer,
-            };
-            let dev_addr = (core.fns.get_buffer_device_address)(core.device, &addr_info);
+            let addr_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+            let dev_addr = core.device.get_buffer_device_address(&addr_info);
             if dev_addr == 0 || (dev_addr & 0xF) != 0 {
                 if !mapped.is_null() {
-                    (core.fns.unmap_memory)(core.device, memory);
+                    core.device.unmap_memory(memory);
                 }
-                (core.fns.destroy_buffer)(core.device, buffer, ptr::null());
-                (core.fns.free_memory)(core.device, memory, ptr::null());
+                core.device.destroy_buffer(buffer, None);
+                core.device.free_memory(memory, None);
                 return Err(format!(
                     "Invalid or unaligned VkDeviceAddress returned: 0x{dev_addr:016x}"
                 ));
@@ -1110,56 +1004,110 @@ impl VulkanComputeEngine {
     #[inline]
     unsafe fn emit_memory_barrier2(
         &self,
-        cmd_buf: VkCommandBuffer,
-        src_stage: VkPipelineStageFlags2,
-        src_access: VkAccessFlags2,
-        dst_stage: VkPipelineStageFlags2,
-        dst_access: VkAccessFlags2,
+        cmd_buf: vk::CommandBuffer,
+        src_stage: vk::PipelineStageFlags2,
+        src_access: vk::AccessFlags2,
+        dst_stage: vk::PipelineStageFlags2,
+        dst_access: vk::AccessFlags2,
     ) {
-        let mb = VkMemoryBarrier2 {
-            sType: VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
-            pNext: ptr::null(),
-            srcStageMask: src_stage,
-            srcAccessMask: src_access,
-            dstStageMask: dst_stage,
-            dstAccessMask: dst_access,
-        };
-        let dep = VkDependencyInfo {
-            sType: VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-            pNext: ptr::null(),
-            dependencyFlags: 0,
-            memoryBarrierCount: 1,
-            pMemoryBarriers: &mb,
-            bufferMemoryBarrierCount: 0,
-            pBufferMemoryBarriers: ptr::null(),
-            imageMemoryBarrierCount: 0,
-            pImageMemoryBarriers: ptr::null(),
-        };
+        let mbs = [vk::MemoryBarrier2::default()
+            .src_stage_mask(src_stage)
+            .src_access_mask(src_access)
+            .dst_stage_mask(dst_stage)
+            .dst_access_mask(dst_access)];
+        let dep = vk::DependencyInfo::default().memory_barriers(&mbs);
         unsafe {
-            (self.core.fns.cmd_pipeline_barrier2)(cmd_buf, &dep);
+            self.core.device.cmd_pipeline_barrier2(cmd_buf, &dep);
         }
     }
 
     #[inline]
-    unsafe fn emit_compute_barrier(&self, cmd_buf: VkCommandBuffer) {
+    unsafe fn emit_compute_barrier(&self, cmd_buf: vk::CommandBuffer) {
         unsafe {
             self.emit_memory_barrier2(
                 cmd_buf,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_READ_BIT
-                    | VK_ACCESS_2_SHADER_WRITE_BIT
-                    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-                    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ
+                    | vk::AccessFlags2::SHADER_WRITE
+                    | vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
             );
+        }
+    }
+
+    /// Record a one-time compute command buffer bracketed by `HOST_WRITE -> COMPUTE_SHADER` and
+    /// `COMPUTE_SHADER -> HOST_READ | HOST_WRITE` `synchronization2` barriers, submit it, and wait
+    /// on `fence_handle`, returning the submit-to-fence elapsed duration.
+    unsafe fn submit_one_time_compute(
+        &self,
+        cmd_buf: vk::CommandBuffer,
+        queue: vk::Queue,
+        fence_handle: vk::Fence,
+        record: impl FnOnce(vk::CommandBuffer) -> Result<(), String>,
+    ) -> Result<Duration, String> {
+        unsafe {
+            self.core
+                .device
+                .reset_command_buffer(cmd_buf, vk::CommandBufferResetFlags::empty())
+                .map_err(|e| format!("vkResetCommandBuffer failed: {e}"))?;
+            let begin_info = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            self.core
+                .device
+                .begin_command_buffer(cmd_buf, &begin_info)
+                .map_err(|e| format!("vkBeginCommandBuffer failed: {e}"))?;
+
+            self.emit_memory_barrier2(
+                cmd_buf,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_WRITE,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ
+                    | vk::AccessFlags2::SHADER_WRITE
+                    | vk::AccessFlags2::SHADER_STORAGE_READ
+                    | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+            );
+
+            record(cmd_buf)?;
+
+            self.emit_memory_barrier2(
+                cmd_buf,
+                vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                vk::PipelineStageFlags2::HOST,
+                vk::AccessFlags2::HOST_READ | vk::AccessFlags2::HOST_WRITE,
+            );
+
+            self.core
+                .device
+                .end_command_buffer(cmd_buf)
+                .map_err(|e| format!("vkEndCommandBuffer failed: {e}"))?;
+            self.core
+                .device
+                .reset_fences(&[fence_handle])
+                .map_err(|e| format!("vkResetFences failed: {e}"))?;
+
+            let cmd_bufs = [cmd_buf];
+            let submits = [vk::SubmitInfo::default().command_buffers(&cmd_bufs)];
+            let t0 = Instant::now();
+            self.core
+                .device
+                .queue_submit(queue, &submits, fence_handle)
+                .map_err(|e| format!("vkQueueSubmit failed: {e}"))?;
+            self.core
+                .device
+                .wait_for_fences(&[fence_handle], true, u64::MAX)
+                .map_err(|e| format!("vkWaitForFences failed: {e}"))?;
+            Ok(t0.elapsed())
         }
     }
 
     unsafe fn emit_dispatch_fused_tile_2d(
         &self,
-        cmd_buf: VkCommandBuffer,
-        pipeline: VkPipeline,
+        cmd_buf: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
         mut pc: FusedTilePushConstants,
         total_groups: u32,
     ) -> Result<(), String> {
@@ -1167,24 +1115,25 @@ impl VulkanComputeEngine {
             compute_dispatch_grid_2d(total_groups, self.probe.max_compute_work_group_count)?;
         pc.stride_x = groups_x;
         unsafe {
-            (self.core.fns.cmd_bind_pipeline)(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            (self.core.fns.cmd_push_constants)(
+            self.core
+                .device
+                .cmd_bind_pipeline(cmd_buf, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.core.device.cmd_push_constants(
                 cmd_buf,
                 self.fused_pipeline_layout.handle,
-                VK_SHADER_STAGE_COMPUTE_BIT,
+                vk::ShaderStageFlags::COMPUTE,
                 0,
-                std::mem::size_of::<FusedTilePushConstants>() as u32,
-                (&pc as *const FusedTilePushConstants).cast(),
+                as_bytes(&pc),
             );
-            (self.core.fns.cmd_dispatch)(cmd_buf, groups_x, groups_y, 1);
+            self.core.device.cmd_dispatch(cmd_buf, groups_x, groups_y, 1);
         }
         Ok(())
     }
 
     unsafe fn emit_dispatch_push_2d(
         &self,
-        cmd_buf: VkCommandBuffer,
-        pipeline: VkPipeline,
+        cmd_buf: vk::CommandBuffer,
+        pipeline: vk::Pipeline,
         in_ptr: u64,
         out_ptr: u64,
         n: u32,
@@ -1202,23 +1151,24 @@ impl VulkanComputeEngine {
             _pad: 0,
         };
         unsafe {
-            (self.core.fns.cmd_bind_pipeline)(cmd_buf, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
-            (self.core.fns.cmd_push_constants)(
+            self.core
+                .device
+                .cmd_bind_pipeline(cmd_buf, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.core.device.cmd_push_constants(
                 cmd_buf,
                 self.pipeline_layout.handle,
-                VK_SHADER_STAGE_COMPUTE_BIT,
+                vk::ShaderStageFlags::COMPUTE,
                 0,
-                std::mem::size_of::<PushConstantsBda>() as u32,
-                (&pc as *const PushConstantsBda).cast(),
+                as_bytes(&pc),
             );
-            (self.core.fns.cmd_dispatch)(cmd_buf, groups_x, groups_y, 1);
+            self.core.device.cmd_dispatch(cmd_buf, groups_x, groups_y, 1);
         }
         Ok(())
     }
 
     unsafe fn record_recursive_scan(
         &self,
-        cmd_buf: VkCommandBuffer,
+        cmd_buf: vk::CommandBuffer,
         pipes: &MonoidPipelines,
         in_addr: u64,
         out_addr: u64,
@@ -1292,13 +1242,14 @@ impl VulkanComputeEngine {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn submit_raw_bda_scan_locked(
         &self,
         exec: &mut ExecutionContext,
         kind: MonoidKind,
         elem_size: usize,
-        in_addr: VkDeviceAddress,
-        out_addr: VkDeviceAddress,
+        in_addr: vk::DeviceAddress,
+        out_addr: vk::DeviceAddress,
         n: u32,
         exclusive: bool,
         repeats: usize,
@@ -1328,88 +1279,21 @@ impl VulkanComputeEngine {
         let fence_handle = exec.fence.handle;
         let mut best_elapsed = Duration::MAX;
 
-        unsafe {
-            for _ in 0..repeats.max(1) {
-                let rc = (self.core.fns.reset_command_buffer)(cmd_buf, 0);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkResetCommandBuffer failed: {rc}"));
-                }
-                let begin_info = VkCommandBufferBeginInfo {
-                    sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                    pNext: ptr::null(),
-                    flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                    pInheritanceInfo: ptr::null(),
-                };
-                let rc = (self.core.fns.begin_command_buffer)(cmd_buf, &begin_info);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkBeginCommandBuffer failed: {rc}"));
-                }
-
-                self.emit_memory_barrier2(
-                    cmd_buf,
-                    VK_PIPELINE_STAGE_2_HOST_BIT,
-                    VK_ACCESS_2_HOST_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_SHADER_WRITE_BIT,
-                );
-
-                self.record_recursive_scan(
-                    cmd_buf,
-                    pipes,
-                    in_addr,
-                    out_addr,
-                    n,
-                    exclusive,
-                    &spine_levels,
-                )?;
-
-                self.emit_memory_barrier2(
-                    cmd_buf,
-                    VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                    VK_ACCESS_2_SHADER_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_HOST_BIT,
-                    VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
-                );
-
-                let rc = (self.core.fns.end_command_buffer)(cmd_buf);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkEndCommandBuffer failed: {rc}"));
-                }
-                let rc = (self.core.fns.reset_fences)(self.core.device, 1, &fence_handle);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkResetFences failed: {rc}"));
-                }
-
-                let submit = VkSubmitInfo {
-                    sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                    pNext: ptr::null(),
-                    waitSemaphoreCount: 0,
-                    pWaitSemaphores: ptr::null(),
-                    pWaitDstStageMask: ptr::null(),
-                    commandBufferCount: 1,
-                    pCommandBuffers: &cmd_buf,
-                    signalSemaphoreCount: 0,
-                    pSignalSemaphores: ptr::null(),
-                };
-
-                let t0 = Instant::now();
-                let rc = (self.core.fns.queue_submit)(queue, 1, &submit, fence_handle);
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkQueueSubmit failed: {rc}"));
-                }
-                let rc = (self.core.fns.wait_for_fences)(
-                    self.core.device,
-                    1,
-                    &fence_handle,
-                    VK_TRUE,
-                    u64::MAX,
-                );
-                let elapsed = t0.elapsed();
-                if rc != VK_SUCCESS {
-                    return Err(format!("vkWaitForFences failed: {rc}"));
-                }
-                best_elapsed = best_elapsed.min(elapsed);
-            }
+        for _ in 0..repeats.max(1) {
+            let elapsed = unsafe {
+                self.submit_one_time_compute(cmd_buf, queue, fence_handle, |cb| {
+                    self.record_recursive_scan(
+                        cb,
+                        pipes,
+                        in_addr,
+                        out_addr,
+                        n,
+                        exclusive,
+                        &spine_levels,
+                    )
+                })?
+            };
+            best_elapsed = best_elapsed.min(elapsed);
         }
         Ok(best_elapsed)
     }
@@ -1597,7 +1481,6 @@ impl VulkanComputeEngine {
             exclusive,
             repeats,
         )?;
-
         let out = exec
             .readback_arena
             .as_ref()
@@ -1669,9 +1552,6 @@ impl VulkanComputeEngine {
     /// Execute the entire zero-copy multi-TU frontend pipeline inside **one single `VkCommandBuffer`
     /// submission (`1` `vkQueueSubmit` + `1` `vkWaitForFences`)**, producing lexical states,
     /// code-only Dyck summaries and the `PolyHashEndo64` prefix table.
-    ///
-    /// No per-byte monoid element ever reaches DRAM; see
-    /// [`Self::submit_fused_multi_tu_frontend_zero_copy_with_options`] for the passes.
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fused_multi_tu_frontend_zero_copy(
         &self,
@@ -1698,23 +1578,6 @@ impl VulkanComputeEngine {
     }
 
     /// [`Self::submit_fused_multi_tu_frontend_zero_copy`] with explicit [`FusedFrontendOptions`].
-    ///
-    /// `hash_out` must be `Some` exactly when `options.compute_hash_index` is set. The submission
-    /// records, with `K` bytes per thread and `256 * K` bytes per tile
-    /// ([`FusedFrontendOptions::tile_config`]):
-    ///
-    /// 1. `FusedTileStage::TileReduce`: each thread maps `K` raw bytes (+ `meta_buf` TU offsets and
-    ///    sparse raw-string spans) to `LexEndo16` generators in registers and composes them; the
-    ///    workgroup scans its 256 thread elements in shared memory and writes **one** `LexEndo16`
-    ///    (and one `PolyHashEndo64`) per tile plus each thread's in-tile exclusive prefix.
-    /// 2. Exclusive scans of the `LexEndo16` (and `PolyHashEndo64`) tile spines.
-    /// 3. `FusedTileStage::TilePropagate`: recomputes the generators, evaluates the exact lexical
-    ///    state of every byte in registers, writes `states_out` once, writes every `hash_out`
-    ///    prefix once, and reduces code-only 3-lane `BicyclicDyck` tile summaries + depth maxima.
-    /// 4. Exclusive scan of the 3-lane `BicyclicDyck` tile spine.
-    /// 5. `FusedTileStage::Finalize`: per-tile depth maxima (one `OpAtomicUMax` per tile and lane)
-    ///    and per-TU `(unmatched_closes, unmatched_opens, base_opens)` into `summaries_out`
-    ///    (zeroed automatically).
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fused_multi_tu_frontend_zero_copy_with_options(
         &self,
@@ -1859,7 +1722,9 @@ impl VulkanComputeEngine {
             )
             .ok_or_else(|| "meta_buf raw-span length overflow".to_string())?;
         if u32::try_from(full_meta).is_err() {
-            return Err(format!("meta_buf required length ({full_meta}) exceeds u32::MAX"));
+            return Err(format!(
+                "meta_buf required length ({full_meta}) exceeds u32::MAX"
+            ));
         }
         if meta_buf.len() < full_meta {
             return Err(format!(
@@ -1879,16 +1744,11 @@ impl VulkanComputeEngine {
             prev_close = Some(r_close);
         }
 
-        // Always zero `summaries_out[..sum_words_needed]` prior to the `HOST_WRITE -> COMPUTE`
-        // barrier so the `OpAtomicUMax` depth maxima and empty-TU slots never observe stale data
-        // from a reused pooled `UnifiedBuffer<u32>`. Prefix slot 0 of the hash table is the
-        // identity; the kernels write slots `1..=total_bytes`.
         summaries_out.as_mut_slice()[..sum_words_needed].fill(0);
         if let Some(hash_out) = hash_out.as_mut() {
             hash_out.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
         }
 
-        // Tile geometry and the one `DeviceScratch` arena holding every tile / TU side slab.
         let pipes = &self.fused_tile[usize::from(with_hash)];
         let n_tiles = n_flat.div_ceil(pipes.cfg.tile_bytes());
         let n_tiles_usize = n_tiles as usize;
@@ -1998,143 +1858,56 @@ impl VulkanComputeEngine {
             stride_x: 0,
             _pad: 0,
         };
+
         unsafe {
-            let rc = (self.core.fns.reset_command_buffer)(cmd_buf, 0);
-            if rc != VK_SUCCESS {
-                return Err(format!("vkResetCommandBuffer failed: {rc}"));
-            }
-            let begin_info = VkCommandBufferBeginInfo {
-                sType: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                pNext: ptr::null(),
-                flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
-                pInheritanceInfo: ptr::null(),
-            };
-            let rc = (self.core.fns.begin_command_buffer)(cmd_buf, &begin_info);
-            if rc != VK_SUCCESS {
-                return Err(format!("vkBeginCommandBuffer failed: {rc}"));
-            }
+            self.submit_one_time_compute(cmd_buf, queue, fence_handle, |cb| {
+                self.emit_dispatch_fused_tile_2d(cb, pipes.reduce.handle, pc, n_tiles)?;
+                self.emit_compute_barrier(cb);
 
-            // Host writes (`raw_buf`, `meta_buf`, zeroed `summaries_out`, `hash_out[0]`) -> Compute.
-            self.emit_memory_barrier2(
-                cmd_buf,
-                VK_PIPELINE_STAGE_2_HOST_BIT,
-                VK_ACCESS_2_HOST_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_READ_BIT
-                    | VK_ACCESS_2_SHADER_WRITE_BIT
-                    | VK_ACCESS_2_SHADER_STORAGE_READ_BIT
-                    | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            );
-
-            // Pass A: one `LexEndo16` (+ `PolyHashEndo64`) per tile, in-tile thread prefixes.
-            self.emit_dispatch_fused_tile_2d(
-                cmd_buf,
-                pipes.reduce.handle,
-                pc,
-                n_tiles,
-            )?;
-            self.emit_compute_barrier(cmd_buf);
-
-            // Exclusive scans of the tiny tile spines.
-            self.record_recursive_scan(
-                cmd_buf,
-                &self.pipelines[MonoidKind::LexEndo16 as usize],
-                lex_spine_addr,
-                lex_spine_addr,
-                n_tiles,
-                true,
-                &lex_spines,
-            )?;
-            self.emit_compute_barrier(cmd_buf);
-            if with_hash {
                 self.record_recursive_scan(
-                    cmd_buf,
-                    &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
-                    hash_spine_addr,
-                    hash_spine_addr,
+                    cb,
+                    &self.pipelines[MonoidKind::LexEndo16 as usize],
+                    lex_spine_addr,
+                    lex_spine_addr,
                     n_tiles,
                     true,
-                    &hash_spines,
+                    &lex_spines,
                 )?;
-                self.emit_compute_barrier(cmd_buf);
-            }
+                self.emit_compute_barrier(cb);
+                if with_hash {
+                    self.record_recursive_scan(
+                        cb,
+                        &self.pipelines[MonoidKind::PolyHashEndo64 as usize],
+                        hash_spine_addr,
+                        hash_spine_addr,
+                        n_tiles,
+                        true,
+                        &hash_spines,
+                    )?;
+                    self.emit_compute_barrier(cb);
+                }
 
-            // Pass B: exact states, hash prefixes, code-only Dyck tile summaries + depth maxima.
-            self.emit_dispatch_fused_tile_2d(
-                cmd_buf,
-                pipes.propagate.handle,
-                pc,
-                n_tiles,
-            )?;
-            self.emit_compute_barrier(cmd_buf);
+                self.emit_dispatch_fused_tile_2d(cb, pipes.propagate.handle, pc, n_tiles)?;
+                self.emit_compute_barrier(cb);
 
-            // Exclusive scan of the 3-lane `BicyclicDyck` tile spine.
-            self.record_recursive_scan(
-                cmd_buf,
-                &self.pipelines[MonoidKind::BicyclicDyck as usize],
-                dyck_spine_addr,
-                dyck_spine_addr,
-                dyck_len,
-                true,
-                &dyck_spines,
-            )?;
-            self.emit_compute_barrier(cmd_buf);
+                self.record_recursive_scan(
+                    cb,
+                    &self.pipelines[MonoidKind::BicyclicDyck as usize],
+                    dyck_spine_addr,
+                    dyck_spine_addr,
+                    dyck_len,
+                    true,
+                    &dyck_spines,
+                )?;
+                self.emit_compute_barrier(cb);
 
-            // Per-tile depth maxima + per-TU totals into `summaries_out`.
-            self.emit_dispatch_fused_tile_2d(
-                cmd_buf,
-                pipes.finalize.handle,
-                pc,
-                n_tiles.max(tu_count).div_ceil(WORKGROUP_SIZE),
-            )?;
-
-            // Compute Shader writes (`states_out`, `summaries_out`, `hash_out`) -> Host reads.
-            self.emit_memory_barrier2(
-                cmd_buf,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_HOST_BIT,
-                VK_ACCESS_2_HOST_READ_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
-            );
-
-            let rc = (self.core.fns.end_command_buffer)(cmd_buf);
-            if rc != VK_SUCCESS {
-                return Err(format!("vkEndCommandBuffer failed: {rc}"));
-            }
-            let rc = (self.core.fns.reset_fences)(self.core.device, 1, &fence_handle);
-            if rc != VK_SUCCESS {
-                return Err(format!("vkResetFences failed: {rc}"));
-            }
-
-            let submit = VkSubmitInfo {
-                sType: VK_STRUCTURE_TYPE_SUBMIT_INFO,
-                pNext: ptr::null(),
-                waitSemaphoreCount: 0,
-                pWaitSemaphores: ptr::null(),
-                pWaitDstStageMask: ptr::null(),
-                commandBufferCount: 1,
-                pCommandBuffers: &cmd_buf,
-                signalSemaphoreCount: 0,
-                pSignalSemaphores: ptr::null(),
-            };
-
-            let t0 = Instant::now();
-            let rc = (self.core.fns.queue_submit)(queue, 1, &submit, fence_handle);
-            if rc != VK_SUCCESS {
-                return Err(format!("vkQueueSubmit failed: {rc}"));
-            }
-            let rc = (self.core.fns.wait_for_fences)(
-                self.core.device,
-                1,
-                &fence_handle,
-                VK_TRUE,
-                u64::MAX,
-            );
-            let elapsed = t0.elapsed();
-            if rc != VK_SUCCESS {
-                return Err(format!("vkWaitForFences failed: {rc}"));
-            }
-            Ok(elapsed)
+                self.emit_dispatch_fused_tile_2d(
+                    cb,
+                    pipes.finalize.handle,
+                    pc,
+                    n_tiles.max(tu_count).div_ceil(WORKGROUP_SIZE),
+                )
+            })
         }
     }
 }

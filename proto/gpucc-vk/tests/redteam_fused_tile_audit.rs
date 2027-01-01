@@ -30,8 +30,7 @@ use gpucc_vk::monoid::{
     has_cpp20_raw_string_candidate, lex_state,
 };
 use gpucc_vk::spirv_emit::{
-    FusedFrontendStage, MonoidKind, ScanKernelStage, emit_fused_frontend_spirv,
-    emit_monoid_kernel_spirv, validate_spirv_vulkan14,
+    MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
 use gpucc_vk::spirv_fused_tile::{FusedTileConfig, FusedTileStage, emit_fused_tile_spirv};
 use gpucc_vk::wave_batch::{
@@ -998,7 +997,18 @@ fn swar_raw_string_prefilter_never_disagrees_with_the_bytewise_loop() {
         positives += usize::from(want);
     }
     assert!(positives > 10_000 && cases - positives > 10_000, "{positives} / {cases}");
-    println!("red-team SWAR prefilter: {cases} buffers agree ({positives} candidates)");
+
+    // Linear O(N) prefilter proof on 25,000 unclosed `// R"(\n` lines (~175 KiB):
+    let unclosed_comments: Vec<u8> = b"// R\"(\n".repeat(25_000);
+    let t0 = std::time::Instant::now();
+    assert!(has_cpp20_raw_string_candidate(&unclosed_comments));
+    assert!(extract_cpp20_raw_string_spans(&unclosed_comments).is_empty());
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 250,
+        "extract_cpp20_raw_string_spans took {elapsed:?} on 25k commented R\"( lines (must be O(N))"
+    );
+    println!("red-team SWAR prefilter: {cases} buffers agree ({positives} candidates), 25k-line O(N)={elapsed:?}");
 }
 
 // ============================================================================
@@ -1227,6 +1237,62 @@ fn unaligned_tail_words_subword_multi_tu_and_tile_boundary_straddles() {
         flat_wave_from_tus(&combined_tus),
     ));
 
+    // 5. Hand-crafted multi-splice, double/triple-backslash, lone-`\r`, cross-TU bleed pairs,
+    //    150 dense raw strings, 16-vs-17-byte `d-char` delimiter, and lexical state-gating corpus.
+    let mut dense_150 = Vec::new();
+    for k in 0..150usize {
+        dense_150.extend_from_slice(
+            format!(
+                "auto rs_{k} = R\"d{}(unmatched {{{{ (((( [[[[ \" )d_fake )d{}\";\n",
+                k % 17,
+                k % 17
+            )
+            .as_bytes(),
+        );
+    }
+    dense_150.extend_from_slice(b"int after_150 = { ( [ 42 ] ) };\n");
+    assert_eq!(extract_cpp20_raw_string_spans(&dense_150).len(), 150);
+
+    let crafted_splice_and_raw_tus: Vec<&[u8]> = vec![
+        b"const char* s = \"hello \\\n\\\r\n\\\n/* still in string { */\"; int ok = {1};",
+        b"/\\\n\\\n\\\n/ hidden { ( [ \"unclosed\nint live_lcom = (1 + [2]);",
+        b"/\\\n\\\r\n\\\n\\\r\n\\\n* hidden {{{ *\\\r\n\\\n\\\n\\\r\n\\\n/ int live_bcom = {1};",
+        b"auto r1 = u8\\\n\\\r\nR\"xy({)xy\"; auto r2 = u\\\n8\\\r\n\\\nR\\\n\\\r\n\\\n\"ab(((({{{)ab\";",
+        b"auto u1 = \"lit\"\\\n\\\r\n\\\n\\\r\n\\\nR\"(not raw {)\"; auto u2 = 'c'\\\n\\\nR\"(not raw [)\";",
+        b"const char* esc_q = \"\\\\\n\" still_in_str { \"; int live1 = (1);",
+        b"const char* closed_bs = \"\\\\\\\n\"; int live2 = {2};",
+        b"auto real_raw_after_bs = \"hello\"\\\\\nR\"({{{)\";",
+        b"const char* lone_cr = \"\\\r\"R\"({)\";",
+        // Cross-TU boundary lookahead/lookbehind bleed pairs:
+        b"const char* bleed_bs = \"unterminated_str \\",
+        b"\nint must_be_live_code_1 = { ( [ 1 ] ) };",
+        b"const char* bleed_cr = \"unterminated_crlf \\\r",
+        b"\nint must_be_live_code_2 = { ( [ 2 ] ) };",
+        b"const char* end_with_closed_str = \"closed\"",
+        b"R\"({{{ ((( [[[)\";",
+        b"char end_with_closed_chr = 'x'",
+        b"R\"delim( }}} ))) ]]] )delim\";",
+        b"int dummy; u8R",
+        b"\"({{{)\";",
+        b"int a = 10 /",
+        b"/ {1};",
+        // Raw-string boundary & d-char cases:
+        b"R\"({([)\"",
+        b"",
+        b"",
+        b"auto adj_ud = R\"a({([)a\"R\"b(])])b\";",
+        b"auto adj_two = R\"a({([)a\" R\"b(])])b\"+R\"c({{{)c\";",
+        b"auto near_miss = R\"xy( )xy_not_yet \" )x\" )xy_still_no )\" )xy\"; int ok = (1);",
+        b"auto d16 = R\"0123456789abcdef({{{)0123456789abcdef\";",
+        b"auto d17 = R\"0123456789abcdefg({{{)0123456789abcdefg\";",
+        b"int gate = foo(bar(0)[1]{2}) + u(1) + u8(2) + L(3) + U(4) + R(5) + a[0xCAFE] + f(1'000ULL) + g(0x1p+3);",
+        dense_150.as_slice(),
+    ];
+    waves.push((
+        "crafted multi-splice, cross-TU bleed, 150-raw-string & d16/d17 corpus".to_string(),
+        flat_wave_from_tus(&crafted_splice_and_raw_tus),
+    ));
+
     let mut submits = 0usize;
     for (label, wave) in &waves {
         let want = model_wave(wave);
@@ -1402,6 +1468,23 @@ fn dirty_slab_pool_mode_switching_domain_overflow_and_2d_grid_guards() {
                         &mut sums,
                         options.compute_hash_index.then_some(&mut hashes),
                         4,
+                        2,
+                        2,
+                        options,
+                    )
+                    .is_err()
+                );
+                // Out-of-bounds raw span in `meta_buf` (`r_close >= n_flat`).
+                let mut bad_meta = e.alloc_unified_buffer::<u32>(8).unwrap();
+                bad_meta.as_mut_slice()[..6].copy_from_slice(&[0, 2, 3, 1, 0, 99]);
+                assert!(
+                    e.submit_fused_multi_tu_frontend_zero_copy_with_options(
+                        &raw,
+                        &bad_meta,
+                        &mut states,
+                        &mut sums,
+                        options.compute_hash_index.then_some(&mut hashes),
+                        3,
                         2,
                         2,
                         options,
@@ -1626,15 +1709,6 @@ fn spirv16_barrier_uniformity_semantics_and_khronos_sync_validation() {
                 validate_spirv_vulkan14(&spv)
                     .unwrap_or_else(|e| panic!("{label} failed spirv-val: {e}"));
             }
-        }
-    }
-    for stage in FusedFrontendStage::ALL {
-        let label = format!("FusedFrontendStage::{stage:?}");
-        let spv = emit_fused_frontend_spirv(stage);
-        let _ = audit_spirv16_barriers_atomics_and_psb(&label, &spv);
-        if have_spirv_val {
-            validate_spirv_vulkan14(&spv)
-                .unwrap_or_else(|e| panic!("{label} failed spirv-val: {e}"));
         }
     }
 

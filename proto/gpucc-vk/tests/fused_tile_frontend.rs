@@ -473,6 +473,39 @@ fn fuzz_corpus(seed: u64, tu_count: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// Exhaustive `16` incoming C++20 DFA state drivers x all `256` byte values `0u8..=255`.
+fn exhaustive_16x256_byte_corpus() -> Vec<Vec<u8>> {
+    const STATE_DRIVERS: &[&[u8]] = &[
+        b" ",    // 0: CODE
+        b"abc",  // 1: IDENT
+        b" u",   // 2: PREFIX_U
+        b" u8",  // 3: PREFIX_L_U_U8
+        b" R",   // 4: RAW_PREFIX_R
+        b" 12",  // 5: PP_NUM
+        b" 1'",  // 6: PP_NUM_SEP
+        b" 1e",  // 7: PP_NUM_EXP
+        b" /",   // 8: SLASH
+        b"//c",  // 9: LINE_COM
+        b"/*c",  // 10: BLOCK_COM
+        b"/**",  // 11: BLOCK_STAR
+        b"\"s",  // 12: STR
+        b"\"\\", // 13: STR_ESC
+        b"'c",   // 14: CHR
+        b"'\\",  // 15: CHR_ESC
+    ];
+    let mut tus = Vec::with_capacity(STATE_DRIVERS.len());
+    for &driver in STATE_DRIVERS {
+        let mut tu = Vec::with_capacity(256 * (driver.len() + 8));
+        for byte in 0u8..=255 {
+            tu.extend_from_slice(driver);
+            tu.push(byte);
+            tu.extend_from_slice(b"\n*/\"'\n");
+        }
+        tus.push(tu);
+    }
+    tus
+}
+
 #[test]
 fn tile_and_thread_edge_adversarial_parity_in_both_modes_on_gb10_lavapipe_and_cpu() {
     let _vk_guard = lock_vk_test();
@@ -488,6 +521,7 @@ fn tile_and_thread_edge_adversarial_parity_in_both_modes_on_gb10_lavapipe_and_cp
     mixed.extend(edge.iter().cloned());
     mixed.extend(fuzz_corpus(0x71CE_0001, 200));
     let corpora: Vec<(&str, Vec<Vec<u8>>)> = vec![
+        ("exhaustive 16-state x 256-byte transitions", exhaustive_16x256_byte_corpus()),
         ("edge-aligned TU boundaries", edge),
         ("long-range carries", long),
         ("fuzz #1", fuzz_corpus(0x71CE_F00D, 600)),
@@ -497,10 +531,11 @@ fn tile_and_thread_edge_adversarial_parity_in_both_modes_on_gb10_lavapipe_and_cp
         ("exactly one thread", vec![b"{([x])};".iter().cycle().take(k).copied().collect()]),
         ("exactly one tile", vec![nest(tile / 2, 0)]),
         ("one tile + 1", vec![nest(tile / 2, 1)]),
+        ("empty wave", vec![]),
         ("two empty TUs", vec![Vec::new(), Vec::new()]),
     ];
     // The multi-tile corpora must reach a 2-level Dyck spine scan (`3 * n_tiles + 2 > 256`).
-    let mixed_bytes: usize = corpora[4].1.iter().map(Vec::len).sum();
+    let mixed_bytes: usize = corpora[5].1.iter().map(Vec::len).sum();
     assert!(mixed_bytes > 86 * tile, "mixed corpus too small: {mixed_bytes} B");
 
     let engines = parity_engines();
@@ -510,6 +545,55 @@ fn tile_and_thread_edge_adversarial_parity_in_both_modes_on_gb10_lavapipe_and_cp
             check_wave_in_both_modes(&format!("{engine_label} / {name}"), engine, &tus);
         }
     }
+
+    // Algebraic Pass 1 -> Pass 2 fusion proof + O(1) cross-TU SHARED_SPAN hash parity + 640 MiB domain guard.
+    const SHARED_SPAN: &[u8] =
+        b"static constexpr const char* kFusedToken = \"gpucc::fused::zero_copy_gb10\";\n";
+    let fusion_tu_a = [
+        b"int entry_a(int x) { return (x + [x]{ return 1; }()); }\n".as_slice(),
+        b"/* block {{{ ((( [[[ */ // line {{{ ((( [[[\n",
+        b"const char* s = \"{{{ ((( [[[\"; auto r = R\"raw({{{ ((( [[[)raw\";\n",
+        SHARED_SPAN,
+    ]
+    .concat();
+    let fusion_tu_b = [
+        SHARED_SPAN,
+        b"int entry_b(int y) { int v[1] = {(y + 2)}; return v[0]; }\n",
+    ]
+    .concat();
+    let fusion_tus = [fusion_tu_a.as_slice(), fusion_tu_b.as_slice()];
+    let huge_tu = vec![0u8; 1 << 25];
+    let huge_wave = vec![huge_tu.as_slice(); 20]; // 640 MiB > 512 MiB 3-lane u32 domain
+
+    for (engine_label, engine) in &engines {
+        let unfused_braces = engine.dyck_multi_tu_wave(&fusion_tus, b'{', b'}').unwrap();
+        assert!(
+            !unfused_braces[0].is_balanced,
+            "{engine_label}: unfused raw dyck scan must see fake '{{' inside comments/strings"
+        );
+        check_wave_in_both_modes(&format!("{engine_label} / fusion-proof"), engine, &fusion_tus);
+        let full_wave = engine.fused_frontend_multi_tu_wave(&fusion_tus).unwrap();
+        assert!(full_wave.tu_dyck(0).unwrap().is_all_balanced(), "{engine_label}");
+        let pos_a = fusion_tu_a
+            .windows(SHARED_SPAN.len())
+            .position(|w| w == SHARED_SPAN)
+            .unwrap();
+        assert_eq!(
+            full_wave.hash_tu_span(0, pos_a, pos_a + SHARED_SPAN.len()),
+            full_wave.hash_tu_span(1, 0, SHARED_SPAN.len()),
+            "{engine_label}: cross-TU O(1) span hash mismatch"
+        );
+
+        let before = engine.stats();
+        for options in MODES {
+            let err = engine
+                .fused_frontend_multi_tu_wave_with_options(&huge_wave, options)
+                .unwrap_err();
+            assert!(err.contains("associativity domain"), "{engine_label}: {err}");
+        }
+        assert_eq!(engine.stats(), before, "{engine_label}: refused wave must not touch stats");
+    }
+
     println!(
         "fused tile frontend: {} corpora x {} engine(s) x 2 modes bit-exact (full: K = {} B/thread, \
          lex+dyck: K = {} B/thread)",
