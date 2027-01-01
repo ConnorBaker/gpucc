@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use crate::demangle::demangle_itanium;
 use crate::elf::*;
 use crate::ingest::ColumnarStore;
-use crate::layout::is_linker_defined_symbol;
+use crate::layout::is_synthesized_linker_symbol;
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
 
 /// `.gnu.version` index of a symbol that is not exported.
@@ -870,7 +870,7 @@ pub fn apply_export_control(
     let mut excluded_by_archive = vec![false; n];
     if !exclude_libs.is_empty() {
         for (g_idx, entry) in global_syms.entries.iter_mut().enumerate() {
-            if is_linker_defined_symbol(&entry.name) {
+            if is_synthesized_linker_symbol(&entry.name, &entry.resolution) {
                 continue;
             }
             match &mut entry.resolution {
@@ -917,7 +917,10 @@ pub fn apply_export_control(
                 continue;
             }
             if let Some(&g_idx) = global_syms.by_name.get(store.syms.name[si].as_str())
-                && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
+                && !is_synthesized_linker_symbol(
+                    &global_syms.entries[g_idx].name,
+                    &global_syms.entries[g_idx].resolution,
+                )
                 && matches!(
                     global_syms.entries[g_idx].resolution,
                     SymResolution::WeakUndefined { .. }
@@ -1050,7 +1053,9 @@ pub fn apply_export_control(
     };
 
     for (g_idx, entry) in global_syms.entries.iter_mut().enumerate() {
-        if is_linker_defined_symbol(&entry.name) || excluded_by_archive[g_idx] {
+        if is_synthesized_linker_symbol(&entry.name, &entry.resolution)
+            || excluded_by_archive[g_idx]
+        {
             continue;
         }
         if has_object_version[g_idx] {

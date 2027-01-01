@@ -11,8 +11,9 @@ use crate::elf::*;
 use crate::gc_icf::{is_unwind_metadata_section, GcResult, MergedStringPool};
 use crate::ingest::{worker_count, ColumnarStore};
 use crate::layout::{
-    compute_static_tls_tprel, decompose_got_addend, is_linker_defined_symbol, ChunkPayload,
-    DynRelaPlan, DynTagKind, GotKey, LinkLayout, PlacedChunk, VeneerTarget,
+    compute_static_tls_tprel, compute_weak_undef_static_tls_le_tprel,
+    compute_weak_undef_static_tls_tprel, decompose_got_addend, is_linker_defined_symbol,
+    ChunkPayload, DynRelaPlan, DynTagKind, GotKey, LinkLayout, PlacedChunk, VeneerTarget,
     RELA_IPLT_END_SYMBOL, RELA_IPLT_START_SYMBOL,
 };
 use crate::reloc::{
@@ -149,6 +150,8 @@ pub fn emit_executable(
         |name: &str| name == RELA_IPLT_START_SYMBOL || name == RELA_IPLT_END_SYMBOL;
     let is_force_local =
         |g_idx: usize| layout.symtab_force_local.get(g_idx).copied().unwrap_or(false);
+    let extern_sym_set: std::collections::HashSet<&str> =
+        store.extern_syms.iter().map(String::as_str).collect();
     let mut symtab_first_global = out_syms.len() as u32;
     for demote_pass in [true, false] {
         for (g_idx, entry) in global_syms.entries.iter().enumerate() {
@@ -159,8 +162,28 @@ pub fn emit_executable(
                     entry.resolution,
                     SymResolution::StrongDef(_) | SymResolution::WeakDef(_)
                 );
+            if shndx == SHN_UNDEF {
+                // GNU `ld` `-u <sym>` / `EXTERN(<sym>)`: enter explicit undefined symbols into
+                // `.symtab` as `STB_GLOBAL` `STT_NOTYPE` `SHN_UNDEF` when unsatisfied or DSO-bound.
+                if !demote_pass
+                    && !is_force_local(g_idx)
+                    && !linker_hidden
+                    && extern_sym_set.contains(entry.name.as_str())
+                    && retained(&entry.name)
+                {
+                    let st_name = strtab.push(&entry.name);
+                    out_syms.push(OutSym {
+                        st_name,
+                        st_info: (STB_GLOBAL << 4) | STT_NOTYPE,
+                        st_other: STV_DEFAULT,
+                        st_shndx: SHN_UNDEF,
+                        st_value: 0,
+                        st_size: 0,
+                    });
+                }
+                continue;
+            }
             if (is_force_local(g_idx) || linker_hidden) != demote_pass
-                || shndx == SHN_UNDEF
                 || !retained(&entry.name)
             {
                 continue;
@@ -697,18 +720,37 @@ fn compute_got_slot_static_value(
             if layout.output_kind.is_dynamic() {
                 return Ok(0);
             }
-            let tls = layout.tls_segment.as_ref().ok_or_else(|| LinkError::UnsupportedTls {
-                object: "<global-tls>".to_string(),
-                section: ".got".to_string(),
-            })?;
-            let sym_off =
-                layout.global_sym_tls_offset[gsym_idx as usize].ok_or_else(|| {
-                    LinkError::UndefinedSymbol {
-                        symbol: global_syms.entries[gsym_idx as usize].name.clone(),
-                        referenced_by: "<static-tls-got>".to_string(),
-                    }
-                })?;
-            Ok(compute_static_tls_tprel(layout.arch, tls.memsz, tls.align, sym_off, addend) as u64)
+            let gi = gsym_idx as usize;
+            if let Some(sym_off) = layout.global_sym_tls_offset[gi] {
+                let tls =
+                    layout
+                        .tls_segment
+                        .as_ref()
+                        .ok_or_else(|| LinkError::UnsupportedTls {
+                            object: "<global-tls>".to_string(),
+                            section: ".got".to_string(),
+                        })?;
+                Ok(
+                    compute_static_tls_tprel(layout.arch, tls.memsz, tls.align, sym_off, addend)
+                        as u64,
+                )
+            } else if matches!(
+                global_syms.entries[gi].resolution,
+                SymResolution::WeakUndefined { .. }
+                    | SymResolution::Undefined { .. }
+                    | SymResolution::LazyArchiveMember { .. }
+            ) {
+                Ok(compute_weak_undef_static_tls_tprel(
+                    layout.arch,
+                    layout.tls_segment.as_ref(),
+                    addend,
+                ) as u64)
+            } else {
+                Err(LinkError::UndefinedSymbol {
+                    symbol: global_syms.entries[gi].name.clone(),
+                    referenced_by: "<static-tls-got>".to_string(),
+                })
+            }
         }
         // TLS descriptors are written entirely by `ld.so` (`R_*_TLSDESC`, RELA addend).
         GotKey::TlsDescGlobal { .. } | GotKey::TlsDescLocal { .. } => Ok(0),
@@ -787,11 +829,26 @@ fn resolve_tls_dyn_patch(
         ),
     };
 
+    let is_unresolved_static_tls = !is_local
+        && !layout.output_kind.is_dynamic()
+        && gsym_idx.is_some_and(|gi| {
+            matches!(
+                global_syms.entries[gi].resolution,
+                SymResolution::WeakUndefined { .. }
+                    | SymResolution::Undefined { .. }
+                    | SymResolution::LazyArchiveMember { .. }
+            )
+        });
+
     let key = match kind {
         TlsDynKind::DtpOff => {
-            return sym_tls_off
-                .map(TlsDynPatch::ModuleOffset)
-                .ok_or_else(|| no_local_tls_err("a Local-Dynamic TLS offset"));
+            if let Some(off) = sym_tls_off {
+                return Ok(TlsDynPatch::ModuleOffset(off));
+            } else if is_unresolved_static_tls {
+                return Ok(TlsDynPatch::ModuleOffset(0));
+            } else {
+                return Err(no_local_tls_err("a Local-Dynamic TLS offset"));
+            }
         }
         TlsDynKind::Ld => Some(GotKey::TlsLdModule),
         TlsDynKind::Desc | TlsDynKind::Gd => match (is_local, gsym_idx, kind) {
@@ -826,20 +883,31 @@ fn resolve_tls_dyn_patch(
         // (x86-64 descriptor relaxations are planned up front: `LinkLayout::tls_relax`.)
         return Err(no_local_tls_err("TLS descriptor relaxation"));
     }
-    // No descriptor was allocated: an executable accessing its own TLS (Local-Exec).
-    let tls = layout
-        .tls_segment
-        .as_ref()
-        .ok_or_else(|| no_local_tls_err("TLS descriptor relaxation to Local-Exec"))?;
-    let sym_off =
-        sym_tls_off.ok_or_else(|| no_local_tls_err("TLS descriptor relaxation to Local-Exec"))?;
-    Ok(TlsDynPatch::RelaxToLocalExec(compute_static_tls_tprel(
-        layout.arch,
-        tls.memsz,
-        tls.align,
-        sym_off,
-        got_target_addend,
-    )))
+    // No descriptor was allocated: an executable accessing its own TLS (Local-Exec), or a
+    // static executable relaxing an unsatisfied weak undefined TLS descriptor to Local-Exec.
+    if let Some(sym_off) = sym_tls_off {
+        let tls = layout
+            .tls_segment
+            .as_ref()
+            .ok_or_else(|| no_local_tls_err("TLS descriptor relaxation to Local-Exec"))?;
+        Ok(TlsDynPatch::RelaxToLocalExec(compute_static_tls_tprel(
+            layout.arch,
+            tls.memsz,
+            tls.align,
+            sym_off,
+            got_target_addend,
+        )))
+    } else if is_unresolved_static_tls {
+        Ok(TlsDynPatch::RelaxToLocalExec(
+            compute_weak_undef_static_tls_le_tprel(
+                layout.arch,
+                layout.tls_segment.as_ref(),
+                got_target_addend,
+            ),
+        ))
+    } else {
+        Err(no_local_tls_err("TLS descriptor relaxation to Local-Exec"))
+    }
 }
 
 /// Rewrite the instruction(s) of the TLS relocation `rel_id`, which the layout pass decided
@@ -894,22 +962,40 @@ fn apply_tls_relaxation(
         // `movq %fs:0, %rax` names no symbol.
         TlsRelax::LdToLe | TlsRelax::SkipCall => {}
         TlsRelax::GdToLe | TlsRelax::DescToLe => {
-            let tls = layout
-                .tls_segment
-                .as_ref()
-                .ok_or_else(|| fail("the output has no TLS segment"))?;
-            let sym_off = match gsym_idx {
+            let sym_off_opt = match gsym_idx {
                 Some(gi) => layout.global_sym_tls_offset[gi],
                 None => layout.input_sym_tls_offset[sym_id],
+            };
+            if let Some(sym_off) = sym_off_opt {
+                let tls = layout
+                    .tls_segment
+                    .as_ref()
+                    .ok_or_else(|| fail("the output has no TLS segment"))?;
+                tp_offset = compute_static_tls_tprel(
+                    layout.arch,
+                    tls.memsz,
+                    tls.align,
+                    sym_off,
+                    target_addend,
+                ) as u64;
+            } else if !layout.output_kind.is_dynamic()
+                && gsym_idx.is_some_and(|gi| {
+                    matches!(
+                        global_syms.entries[gi].resolution,
+                        SymResolution::WeakUndefined { .. }
+                            | SymResolution::Undefined { .. }
+                            | SymResolution::LazyArchiveMember { .. }
+                    )
+                })
+            {
+                tp_offset = compute_weak_undef_static_tls_le_tprel(
+                    layout.arch,
+                    layout.tls_segment.as_ref(),
+                    target_addend,
+                ) as u64;
+            } else {
+                return Err(fail("not a thread-local symbol defined by this output"));
             }
-            .ok_or_else(|| fail("not a thread-local symbol defined by this output"))?;
-            tp_offset = compute_static_tls_tprel(
-                layout.arch,
-                tls.memsz,
-                tls.align,
-                sym_off,
-                target_addend,
-            ) as u64;
         }
         TlsRelax::GdToIe | TlsRelax::DescToIe => {
             // `R_X86_64_TLSDESC_CALL` only turns into a `nop`; the slot belongs to the `lea`.
@@ -1520,19 +1606,17 @@ fn scatter_one_chunk(
                         TlsDynPatch::ModuleOffset(off)
                             if layout.tls_dtpoff_as_tpoff && caller_is_exec =>
                         {
-                            let tls = layout.tls_segment.as_ref().ok_or_else(|| {
-                                LinkError::UnsupportedTls {
-                                    object: obj_name.to_string(),
-                                    section: sec_name.to_string(),
-                                }
-                            })?;
-                            s_vma = compute_static_tls_tprel(
-                                layout.arch,
-                                tls.memsz,
-                                tls.align,
-                                off,
-                                0,
-                            ) as u64;
+                            s_vma = if let Some(tls) = layout.tls_segment.as_ref() {
+                                compute_static_tls_tprel(
+                                    layout.arch,
+                                    tls.memsz,
+                                    tls.align,
+                                    off,
+                                    0,
+                                ) as u64
+                            } else {
+                                off
+                            };
                         }
                         TlsDynPatch::ModuleOffset(off) => s_vma = off,
                         TlsDynPatch::RelaxToLocalExec(tprel) => {
@@ -1556,35 +1640,61 @@ fn scatter_one_chunk(
                     }
                 } else if reloc_is_tls_le(layout.arch, r_type) {
                     // 2. Local-Exec TLS relocation (`R_AARCH64_TLSLE_*` / `R_X86_64_TPOFF32`)
-                    let tls =
-                        layout
-                            .tls_segment
-                            .as_ref()
-                            .ok_or_else(|| LinkError::UnsupportedTls {
-                                object: obj_name.to_string(),
-                                section: sec_name.to_string(),
-                            })?;
-                    let sym_tls_off = if bind == STB_LOCAL {
-                        layout.input_sym_tls_offset[sym_id]
+                    let g_idx_opt = if bind == STB_LOCAL {
+                        None
                     } else {
                         global_syms
                             .by_name
                             .get(store.syms.name[sym_id].as_str())
-                            .and_then(|&gi| layout.global_sym_tls_offset[gi])
+                            .copied()
+                    };
+                    let sym_tls_off_opt = if bind == STB_LOCAL {
+                        layout.input_sym_tls_offset[sym_id]
+                    } else {
+                        g_idx_opt.and_then(|gi| layout.global_sym_tls_offset[gi])
+                    };
+                    if let Some(sym_tls_off) = sym_tls_off_opt {
+                        let tls = layout.tls_segment.as_ref().ok_or_else(|| {
+                            LinkError::UnsupportedTls {
+                                object: obj_name.to_string(),
+                                section: sec_name.to_string(),
+                            }
+                        })?;
+                        s_vma = compute_static_tls_tprel(
+                            layout.arch,
+                            tls.memsz,
+                            tls.align,
+                            sym_tls_off,
+                            0,
+                        ) as u64;
+                    } else if layout.output_kind.is_executable()
+                        && g_idx_opt.is_some_and(|gi| {
+                            matches!(
+                                global_syms.entries[gi].resolution,
+                                SymResolution::WeakUndefined { .. }
+                                    | SymResolution::Undefined { .. }
+                                    | SymResolution::LazyArchiveMember { .. }
+                            )
+                        })
+                    {
+                        s_vma = compute_weak_undef_static_tls_le_tprel(
+                            layout.arch,
+                            layout.tls_segment.as_ref(),
+                            eff_addend,
+                        ) as u64;
+                        eff_addend = 0;
+                    } else {
+                        return Err(LinkError::RelocOverflow {
+                            object: obj_name.to_string(),
+                            section: sec_name.to_string(),
+                            offset: r_offset,
+                            r_type,
+                            detail: format!(
+                                "Local-Exec TLS relocation requires locally defined STT_TLS symbol '{}'",
+                                store.syms.name[sym_id]
+                            ),
+                        });
                     }
-                    .ok_or_else(|| LinkError::RelocOverflow {
-                        object: obj_name.to_string(),
-                        section: sec_name.to_string(),
-                        offset: r_offset,
-                        r_type,
-                        detail: format!(
-                            "Local-Exec TLS relocation requires locally defined STT_TLS symbol '{}'",
-                            store.syms.name[sym_id]
-                        ),
-                    })?;
-                    s_vma =
-                        compute_static_tls_tprel(layout.arch, tls.memsz, tls.align, sym_tls_off, 0)
-                            as u64;
                 } else if reloc_is_tls_got_ie(layout.arch, r_type) {
                     // 3. Initial-Exec TLS GOT relocation (`R_AARCH64_TLSIE_*` / `R_X86_64_GOTTPOFF`)
                     let (got_target_addend, reloc_pc_addend) = decompose_got_addend(

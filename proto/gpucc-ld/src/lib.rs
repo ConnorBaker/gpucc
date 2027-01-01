@@ -105,6 +105,12 @@ pub struct LinkerConfig {
     /// defining them come first inside their output section, in this order; names that match
     /// no live definition are ignored.
     pub symbol_ordering: Vec<String>,
+    /// `-u <sym>` / `--undefined=<sym>`: explicit undefined root symbols that force `.a`
+    /// archive extraction and remain live under `--gc-sections`.
+    pub undefined_symbols: Vec<String>,
+    /// Optional per-input `--start-group` / `--end-group` group IDs (`Some(gid)` shares a mutual
+    /// fixed-point archive group; `None` performs single-pass positional archive scanning).
+    pub input_groups: Vec<Option<u32>>,
     /// `--unresolved-symbols=<mode>`.
     pub unresolved_symbols: UnresolvedSymbolsPolicy,
     /// `-z defs` / `--no-undefined`: an unresolved reference from an object file is an error
@@ -213,6 +219,8 @@ impl Default for LinkerConfig {
             retain_symbols: None,
             tls_optimize: true,
             symbol_ordering: Vec::new(),
+            undefined_symbols: Vec::new(),
+            input_groups: Vec::new(),
             unresolved_symbols: UnresolvedSymbolsPolicy::Default,
             no_undefined: false,
             allow_shlib_undefined: None,
@@ -283,8 +291,14 @@ pub fn link_input_specs_named(
         allow_shared: allow_shared_inputs,
         search_dirs: config.search_dirs.clone(),
         sysroot: config.sysroot.clone(),
+        input_groups: config.input_groups.clone(),
     };
     let mut store = ingest::ingest_input_specs(specs, &ingest_opts)?;
+    for sym in &config.undefined_symbols {
+        if !sym.is_empty() {
+            store.extern_syms.push(sym.clone());
+        }
+    }
     let t1 = Instant::now();
 
     // Auto-promote `StaticExec -> DynamicExec` when dynamic inputs (`.so`) or `--dynamic-linker`
@@ -422,12 +436,13 @@ pub fn link_input_specs_named(
     })
 }
 
-/// Positional CLI file input accompanied by `--as-needed` and `--whole-archive` states.
+/// Positional CLI file input accompanied by `--as-needed`, `--whole-archive`, and `--start-group` states.
 #[derive(Debug, Clone)]
 pub struct CliFileSpec {
     pub path: PathBuf,
     pub as_needed: Option<bool>,
     pub whole_archive: bool,
+    pub group_id: Option<u32>,
 }
 
 /// Link zero-copy `MappedInput`s (`mmap` files, `SealedMemfd`s, `.so`s, or GNU linker scripts).
@@ -511,12 +526,13 @@ pub fn link_file_specs(
             path: path.clone(),
             as_needed: *as_needed,
             whole_archive: false,
+            group_id: None,
         })
         .collect();
     link_cli_file_specs(&cli_specs, out_path, config, allow_shared_inputs)
 }
 
-/// Link positional `CliFileSpec`s (carrying `--as-needed` and `--whole-archive` states) and write `out_path`.
+/// Link positional `CliFileSpec`s (carrying `--as-needed`, `--whole-archive`, and `--start-group` states) and write `out_path`.
 pub fn link_cli_file_specs(
     file_specs: &[CliFileSpec],
     out_path: impl AsRef<Path>,
@@ -534,9 +550,13 @@ pub fn link_cli_file_specs(
             whole_archive: fs.whole_archive,
         })
         .collect();
+    let mut eff_config = config.clone();
+    if eff_config.input_groups.is_empty() {
+        eff_config.input_groups = file_specs.iter().map(|fs| fs.group_id).collect();
+    }
     let linked = link_input_specs_named(
         &specs,
-        config,
+        &eff_config,
         allow_shared_inputs,
         output_file_name(out_path.as_ref()).as_deref(),
     )?;

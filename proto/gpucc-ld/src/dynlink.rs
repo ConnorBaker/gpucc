@@ -87,6 +87,7 @@ pub fn looks_like_gnu_linker_script(buf: &[u8]) -> bool {
 pub struct ScriptResolvedItem {
     pub path: PathBuf,
     pub as_needed: bool,
+    pub script_group: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -306,6 +307,7 @@ fn parse_group_or_input_list(
     toks: &[ScriptTok],
     pos: &mut usize,
     inherited_as_needed: bool,
+    inherited_group: Option<u32>,
     script_dir: Option<&Path>,
     search_dirs: &[PathBuf],
     sysroot: Option<&Path>,
@@ -335,6 +337,7 @@ fn parse_group_or_input_list(
                     toks,
                     pos,
                     true,
+                    inherited_group,
                     script_dir,
                     search_dirs,
                     sysroot,
@@ -361,6 +364,7 @@ fn parse_group_or_input_list(
                 out_items.push(ScriptResolvedItem {
                     path: resolved,
                     as_needed: inherited_as_needed,
+                    script_group: inherited_group,
                 });
             }
             ScriptTok::Word(w) => {
@@ -375,6 +379,7 @@ fn parse_group_or_input_list(
                 out_items.push(ScriptResolvedItem {
                     path: resolved,
                     as_needed: inherited_as_needed,
+                    script_group: inherited_group,
                 });
             }
             ScriptTok::LParen => {
@@ -407,6 +412,7 @@ pub fn parse_gnu_linker_script(
 
     let mut local_dirs: Vec<PathBuf> = search_dirs.to_vec();
     let mut parsed = ParsedLinkerScript::default();
+    let mut next_script_group: u32 = 0;
     let mut pos = 0usize;
 
     while pos < toks.len() {
@@ -415,12 +421,20 @@ pub fn parse_gnu_linker_script(
                 pos += 1;
             }
             ScriptTok::Word(cmd) if cmd == "GROUP" || cmd == "INPUT" => {
+                let grp = if cmd == "GROUP" {
+                    let g = next_script_group;
+                    next_script_group += 1;
+                    Some(g)
+                } else {
+                    None
+                };
                 pos += 1;
                 parse_group_or_input_list(
                     script_name,
                     &toks,
                     &mut pos,
                     inherited_as_needed,
+                    grp,
                     script_dir,
                     &local_dirs,
                     sysroot,
@@ -435,6 +449,7 @@ pub fn parse_gnu_linker_script(
                     &toks,
                     &mut pos,
                     true,
+                    None,
                     script_dir,
                     &local_dirs,
                     sysroot,

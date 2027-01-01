@@ -19,6 +19,7 @@ fn print_usage() {
          \x20 -pie / -no-pie            Emit position-independent (ET_DYN) or fixed-base (ET_EXEC) executable\n\
          \x20 -static                   Force static linking (search only lib<name>.a, omit PT_INTERP)\n\
          \x20 -e, --entry <sym>         Entry point symbol (default: _start)\n\
+         \x20 -u, --undefined <sym>     Force symbol to enter link as an undefined root\n\
          \x20 -L <dir>, -l<lib>         Search lib<lib>.so then lib<lib>.a (or lib<lib>.a under -static)\n\
          \x20 --as-needed               Emit DT_NEEDED only for .so libraries resolving live symbols\n\
          \x20 --no-as-needed            Always emit DT_NEEDED for linked .so libraries\n\
@@ -157,6 +158,8 @@ fn run() -> Result<(), String> {
     let mut cur_as_needed: Option<bool> = None;
     let mut cur_whole_archive = false;
     let mut group_depth: usize = 0;
+    let mut next_group_id: u32 = 0;
+    let mut cur_group_id: Option<u32> = None;
     let mut state_stack: Vec<(Option<bool>, bool, bool)> = Vec::new();
 
     let mut i = 0usize;
@@ -214,6 +217,10 @@ fn run() -> Result<(), String> {
                 cur_whole_archive = false;
             }
             "--start-group" | "-start-group" | "-(" => {
+                if group_depth == 0 {
+                    cur_group_id = Some(next_group_id);
+                    next_group_id += 1;
+                }
                 group_depth += 1;
             }
             "--end-group" | "-end-group" | "-)" => {
@@ -221,6 +228,9 @@ fn run() -> Result<(), String> {
                     return Err(format!("unmatched '{arg}' without preceding --start-group / -("));
                 }
                 group_depth -= 1;
+                if group_depth == 0 {
+                    cur_group_id = None;
+                }
             }
             "--exclude-libs" | "-exclude-libs" => {
                 i += 1;
@@ -297,6 +307,13 @@ fn run() -> Result<(), String> {
                     return Err(format!("{arg} requires a symbol name"));
                 }
                 config.entry_symbol = args[i].clone();
+            }
+            "-u" | "--undefined" | "-undefined" => {
+                i += 1;
+                if i >= args.len() || args[i].is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.undefined_symbols.push(args[i].clone());
             }
             "--gc-sections" => config.gc_sections = true,
             "--no-gc-sections" => config.gc_sections = false,
@@ -407,6 +424,20 @@ fn run() -> Result<(), String> {
                 config.unresolved_symbols =
                     UnresolvedSymbolsPolicy::parse(&arg["--unresolved-symbols=".len()..])?;
             }
+            _ if arg.starts_with("-unresolved-symbols=") => {
+                config.unresolved_symbols =
+                    UnresolvedSymbolsPolicy::parse(&arg["-unresolved-symbols=".len()..])?;
+            }
+            _ if arg.starts_with("--undefined=") || arg.starts_with("-undefined=") => {
+                let (_, sym) = arg.split_once('=').unwrap_or((arg, ""));
+                if sym.is_empty() {
+                    return Err(format!("{arg} requires a symbol name"));
+                }
+                config.undefined_symbols.push(sym.to_string());
+            }
+            _ if arg.starts_with("-u") && arg.len() > 2 => {
+                config.undefined_symbols.push(arg[2..].to_string());
+            }
             _ if arg.starts_with("-Map=") || arg.starts_with("--Map=") => {
                 let (_, path) = arg.split_once('=').unwrap_or((arg, ""));
                 if path.is_empty() {
@@ -494,6 +525,7 @@ fn run() -> Result<(), String> {
                     path: resolved,
                     as_needed: cur_as_needed,
                     whole_archive: cur_whole_archive,
+                    group_id: cur_group_id,
                 });
             }
             _ if arg.starts_with('-') => {
@@ -504,6 +536,7 @@ fn run() -> Result<(), String> {
                     path: PathBuf::from(arg),
                     as_needed: cur_as_needed,
                     whole_archive: cur_whole_archive,
+                    group_id: cur_group_id,
                 });
             }
         }

@@ -68,13 +68,16 @@ pub struct InputSpec {
     pub whole_archive: bool,
 }
 
-/// Options controlling linker script resolution, `-L` paths, and shared library ingestion.
+/// Options controlling linker script resolution, `-L` paths, `--start-group` / `--end-group`
+/// archive groups, and shared library ingestion.
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
     pub default_as_needed: bool,
     pub allow_shared: bool,
     pub search_dirs: Vec<PathBuf>,
     pub sysroot: Option<PathBuf>,
+    /// Optional per-`InputSpec` group identifier (`Some(gid)` inside `--start-group ... --end-group`).
+    pub input_groups: Vec<Option<u32>>,
 }
 
 impl Default for IngestOptions {
@@ -84,6 +87,7 @@ impl Default for IngestOptions {
             allow_shared: true,
             search_dirs: Vec::new(),
             sysroot: None,
+            input_groups: Vec::new(),
         }
     }
 }
@@ -98,6 +102,8 @@ pub struct InputObjTable {
     pub sec_range: Vec<(u32, u32)>,
     pub sym_range: Vec<(u32, u32)>,
     pub active: Vec<bool>,
+    pub eager: Vec<bool>,
+    pub stage: Vec<u32>,
     pub parsed: Vec<bool>,
     pub archive_ref: Vec<Option<(u32, u32)>>,
 }
@@ -271,10 +277,15 @@ pub struct ColumnarStore {
     pub comdat_groups: Vec<ComdatGroup>,
     /// Archive path / display names indexed by `archive_id` (used by `--exclude-libs`).
     pub archive_names: Vec<String>,
+    /// Positional resolution stage indexed by `archive_id` (`Some(stage)` for lazy `.a` archives,
+    /// `None` for `--whole-archive` archives).
+    pub archive_stages: Vec<Option<u32>>,
     pub archive_members: Vec<ArchiveMemberSlot>,
     pub archive_lookup: HashMap<(u32, u32), usize>,
     pub lazy_archive_syms: Vec<LazyArchiveCandidate>,
     pub shared_libs: Vec<SharedLibRecord>,
+    /// Positional resolution stage indexed by `dso_id`.
+    pub dso_stages: Vec<u32>,
     pub shared_syms: Vec<SharedSymCandidate>,
     /// Names of all symbols exported or referenced (`SHN_UNDEF`) by ingested `.so` libraries,
     /// used in dynamic executables (without `--export-dynamic`) to export interposing/callback symbols.
@@ -410,21 +421,30 @@ const MAX_LINKER_SCRIPT_DEPTH: usize = 8;
 fn expand_inputs_with_scripts(
     specs: &[InputSpec],
     opts: &IngestOptions,
-) -> Result<(Vec<(MappedInput, bool, bool)>, Vec<String>), LinkError> {
-    let mut flat: Vec<(MappedInput, bool, bool)> = Vec::with_capacity(specs.len());
+) -> Result<(Vec<(MappedInput, bool, bool, Option<u32>)>, Vec<String>), LinkError> {
+    let mut flat: Vec<(MappedInput, bool, bool, Option<u32>)> = Vec::with_capacity(specs.len());
     let mut extern_syms: Vec<String> = Vec::new();
     let mut cur_search_dirs = opts.search_dirs.clone();
+    let mut next_group_id: u32 = opts
+        .input_groups
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .map_or(0, |m| m + 1);
 
     #[allow(clippy::too_many_arguments)]
     fn visit_one(
         inp: MappedInput,
         eff_as_needed: bool,
         whole_archive: bool,
+        cur_group: Option<u32>,
         depth: usize,
+        next_group_id: &mut u32,
         search_dirs: &mut Vec<PathBuf>,
         sysroot: Option<&Path>,
         allow_shared: bool,
-        flat: &mut Vec<(MappedInput, bool, bool)>,
+        flat: &mut Vec<(MappedInput, bool, bool, Option<u32>)>,
         extern_syms: &mut Vec<String>,
     ) -> Result<(), LinkError> {
         let slice = inp.bytes.as_slice();
@@ -445,13 +465,25 @@ fn expand_inputs_with_scripts(
             )?;
             search_dirs.extend(parsed.extra_search_dirs);
             extern_syms.extend(parsed.extern_syms);
+            let mut local_group_map: HashMap<u32, u32> = HashMap::new();
             for item in parsed.items {
+                let child_group = cur_group.or_else(|| {
+                    item.script_group.map(|sg| {
+                        *local_group_map.entry(sg).or_insert_with(|| {
+                            let g = *next_group_id;
+                            *next_group_id += 1;
+                            g
+                        })
+                    })
+                });
                 let child = MappedInput::from_file(&item.path)?;
                 visit_one(
                     child,
                     item.as_needed,
                     whole_archive,
+                    child_group,
                     depth + 1,
+                    next_group_id,
                     search_dirs,
                     sysroot,
                     allow_shared,
@@ -460,18 +492,21 @@ fn expand_inputs_with_scripts(
                 )?;
             }
         } else {
-            flat.push((inp, eff_as_needed, whole_archive));
+            flat.push((inp, eff_as_needed, whole_archive, cur_group));
         }
         Ok(())
     }
 
-    for spec in specs {
+    for (idx, spec) in specs.iter().enumerate() {
         let eff_as_needed = spec.as_needed.unwrap_or(opts.default_as_needed);
+        let cur_group = opts.input_groups.get(idx).copied().flatten();
         visit_one(
             spec.input.clone(),
             eff_as_needed,
             spec.whole_archive,
+            cur_group,
             0,
+            &mut next_group_id,
             &mut cur_search_dirs,
             opts.sysroot.as_deref(),
             opts.allow_shared,
@@ -499,22 +534,33 @@ pub fn ingest_input_specs(
     let mut objs = InputObjTable::default();
     let mut direct_jobs: Vec<(u32, String, Arc<MappedBytes>, Option<Range<usize>>)> = Vec::new();
     let mut archive_names: Vec<String> = Vec::new();
+    let mut archive_stages: Vec<Option<u32>> = Vec::new();
     let mut archive_members: Vec<ArchiveMemberSlot> = Vec::new();
     let mut archive_lookup: HashMap<(u32, u32), usize> = HashMap::new();
     let mut lazy_archive_syms: Vec<LazyArchiveCandidate> = Vec::new();
     let mut dso_jobs: Vec<(u32, u32, String, bool, Arc<MappedBytes>)> = Vec::new();
+    let mut dso_stages: Vec<u32> = Vec::new();
     let mut next_archive_id: u32 = 0;
     let mut next_dso_id: u32 = 0;
+    let mut cur_stage: u32 = 0;
+    let mut prev_group: Option<u32> = None;
 
-    // 1. Deterministically assign global `cli_order`, `obj_id`, and `dso_id`s in link-line order.
-    for (cli_idx, (input, eff_as_needed, whole_archive)) in expanded_inputs.into_iter().enumerate()
+    // 1. Deterministically assign global `cli_order`, `stage`, `obj_id`, and `dso_id`s in link-line order.
+    for (cli_idx, (input, eff_as_needed, whole_archive, group_id)) in
+        expanded_inputs.into_iter().enumerate()
     {
+        if cli_idx > 0 && !(group_id.is_some() && group_id == prev_group) {
+            cur_stage += 1;
+        }
+        prev_group = group_id;
+        let stage = cur_stage;
         let cli_order = cli_idx as u32;
         let input_slice: &[u8] = input.bytes.as_slice();
         if input_slice.starts_with(GNU_AR_MAGIC) {
             let archive_id = next_archive_id;
             next_archive_id += 1;
             archive_names.push(input.name.clone());
+            archive_stages.push((!whole_archive).then_some(stage));
             let parsed_ar = parse_gnu_archive(&input.name, archive_id, input_slice)?;
 
             if whole_archive {
@@ -529,6 +575,8 @@ pub fn ingest_input_specs(
                     objs.sec_range.push((0, 0));
                     objs.sym_range.push((0, 0));
                     objs.active.push(true);
+                    objs.eager.push(true);
+                    objs.stage.push(stage);
                     objs.parsed.push(false);
                     objs.archive_ref.push(Some((archive_id, member_id)));
                     direct_jobs.push((
@@ -551,6 +599,8 @@ pub fn ingest_input_specs(
                     objs.sec_range.push((0, 0));
                     objs.sym_range.push((0, 0));
                     objs.active.push(false);
+                    objs.eager.push(false);
+                    objs.stage.push(stage);
                     objs.parsed.push(false);
                     objs.archive_ref.push(Some((archive_id, member_id)));
 
@@ -601,6 +651,7 @@ pub fn ingest_input_specs(
             }
             let dso_id = next_dso_id;
             next_dso_id += 1;
+            dso_stages.push(stage);
             dso_jobs.push((
                 dso_id,
                 cli_order,
@@ -615,6 +666,8 @@ pub fn ingest_input_specs(
             objs.sec_range.push((0, 0));
             objs.sym_range.push((0, 0));
             objs.active.push(true);
+            objs.eager.push(true);
+            objs.stage.push(stage);
             objs.parsed.push(false);
             objs.archive_ref.push(None);
             direct_jobs.push((obj_id, input.name.clone(), Arc::clone(&input.bytes), None));
@@ -629,10 +682,12 @@ pub fn ingest_input_specs(
         relocs: InputRelocTable::default(),
         comdat_groups: Vec::new(),
         archive_names,
+        archive_stages,
         archive_members,
         archive_lookup,
         lazy_archive_syms,
         shared_libs: Vec::new(),
+        dso_stages,
         shared_syms: Vec::new(),
         dso_sym_names: HashSet::new(),
         extern_syms,
