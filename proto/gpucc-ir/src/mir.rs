@@ -244,6 +244,10 @@ pub const ATOMIC_RMW_NAND: u16 = 6;
 /// `dst = atomic_cas(ptr = src0, expected = dst, desired = src1)` returning previous `*ptr`.
 pub const ATOMIC_RMW_CAS: u16 = 7;
 
+/// Host-only `StackAddr` selectors. Ordinary stack slots use `aux = 0`.
+pub(crate) const STACK_FRAME_ADDRESS: u16 = 1;
+pub(crate) const STACK_RETURN_ADDRESS: u16 = 2;
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MirOp {
@@ -256,7 +260,7 @@ pub enum MirOp {
     GlobalAddr = 3,
     /// `dst = incoming_param(src0)`
     Param = 4,
-    /// `dst = stack_slot_addr(slot_id = src0)`
+    /// `dst = stack_slot_addr(slot_id = src0)` or host frame record query (see `STACK_*`).
     StackAddr = 5,
     /// `dst = src0`
     Copy = 6,
@@ -921,7 +925,8 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
                 param_tys: ef
                     .param_tys
                     .iter()
-                    .map(|&t| match *hir.types.get(t) {
+                    .map(|&t| hir.types.parameter_abi_type(t))
+                    .map(|t| match *hir.types.get(t) {
                         HirType::Struct(sid) => {
                             if !ef_is_device && hir.types.struct_is_v128_abi_wrapper(sid) {
                                 MirType::V128
@@ -938,7 +943,8 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
                 param_struct_layouts: ef
                     .param_tys
                     .iter()
-                    .map(|&t| match *hir.types.get(t) {
+                    .map(|&t| hir.types.parameter_abi_type(t))
+                    .map(|t| match *hir.types.get(t) {
                         HirType::Struct(sid) => {
                             if !ef_is_device && hir.types.struct_is_v128_abi_wrapper(sid) {
                                 return None;
@@ -3643,6 +3649,22 @@ impl<'a> MirBuilder<'a> {
                     }
                 }
             },
+            HirOpKind::FrameAddress | HirOpKind::ReturnAddress => {
+                let dst = self.new_vreg(MirType::Ptr);
+                self.emit(MirInst {
+                    op: MirOp::StackAddr,
+                    ty: MirType::Ptr,
+                    aux: if matches!(hop.kind, HirOpKind::FrameAddress) {
+                        STACK_FRAME_ADDRESS
+                    } else {
+                        STACK_RETURN_ADDRESS
+                    },
+                    dst,
+                    src0: 0,
+                    src1: 0,
+                });
+                dst
+            }
             HirOpKind::GpuBuiltin(b) => {
                 let dst = self.new_vreg(MirType::I32);
                 self.emit(MirInst {
@@ -5937,7 +5959,9 @@ fn lower_hir_func(
     let mut param_tys = Vec::with_capacity(hf.params.len());
     let mut param_struct_layouts = Vec::with_capacity(hf.params.len());
     for (p_idx, &psym) in hf.params.iter().enumerate() {
-        let hir_pty = hf.symbols[psym.0 as usize].ty;
+        // Preserve the union-typed local storage, but capture a transparent
+        // parameter exactly as its first member at offset zero.
+        let hir_pty = types.parameter_abi_type(hf.symbols[psym.0 as usize].ty);
         if let HirType::Struct(sid) = *types.get(hir_pty) {
             if !is_pure_device && types.struct_is_v128_abi_wrapper(sid) {
                 param_tys.push(MirType::V128);

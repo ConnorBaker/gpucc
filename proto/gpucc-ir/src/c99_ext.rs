@@ -1133,6 +1133,62 @@ pub fn lookup_leading_typedef_alignment(
     None
 }
 
+/// Record the GNU parameter ABI on the underlying union, not the pointer
+/// types of its members. Only inspect attributes at the declaration's depth.
+pub(crate) fn apply_transparent_union(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    end: usize,
+    ty: TypeId,
+    alias: bool,
+    types: &mut HirTypeTable,
+) -> Result<TypeId, String> {
+    let mut i = start;
+    while i < end {
+        if let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i) {
+            if (i + 2..after).any(|j| {
+                dyck.depth[j] == dyck.depth[i] + 2
+                    && tokens.kinds[j] == TokKind::Ident
+                    && matches!(
+                        tokens.text(src, j),
+                        "transparent_union" | "__transparent_union__"
+                    )
+            }) {
+                let HirType::Struct(sid) = *types.get(ty) else {
+                    return Err("transparent_union requires a union type".into());
+                };
+                let def = &types.structs[sid.0 as usize];
+                if !def.is_union {
+                    return Err("transparent_union requires a union type".into());
+                }
+                if def.fields.is_empty()
+                    || !def.bitfields.is_empty()
+                    || def
+                        .fields
+                        .iter()
+                        .any(|&(_, t)| types.size_of(t) != def.layout.total_size)
+                {
+                    return Err(
+                        "transparent_union requires members of the same machine size".into(),
+                    );
+                }
+                return Ok(types.transparent_union(ty, alias));
+            }
+            i = after;
+        } else if matches!(
+            tokens.kinds[i],
+            TokKind::LBrace | TokKind::LParen | TokKind::LBracket
+        ) {
+            i = dyck.match_idx[i] as usize + 1;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(ty)
+}
+
 /// If `tokens[agg_tok]` (`KwStruct` or `KwUnion`) introduces an inline `{ ... }` aggregate definition
 /// (with optional `__attribute__((...))` / `[[...]]` / `_Alignas(...)` before/after the optional tag
 /// and immediately after `}`), return `Some((opt_tag, open_brace, attrs, after_tail_attrs))`.
@@ -1583,6 +1639,9 @@ pub fn parse_aggregate_members<B: ComputeBackend>(
                 } else {
                     types.register_struct_with_members(sub_tag, sub_members, backend)
                 };
+                apply_transparent_union(
+                    src, tokens, dyck, agg_kw_i, after_sub, sub_tid, false, types,
+                )?;
                 let mut semi = after_sub;
                 while semi < close_brace
                     && !(tokens.kinds[semi] == TokKind::Semi && dyck.depth[semi] == inner_d)
@@ -2567,6 +2626,7 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
             types.register_struct_with_members(tag_name, members, backend)
         };
         let semi = find_top_semi(tokens, dyck, after_agg, limit, base_d)?;
+        apply_transparent_union(src, tokens, dyck, typedef_tok + 1, after_agg, base_tid, false, types)?;
         register_typedef_aliases_with_base(
             src,
             tokens,
@@ -2646,6 +2706,16 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
             );
         }
     }
+    decl.ty = apply_transparent_union(
+        src,
+        tokens,
+        dyck,
+        typedef_tok + 1,
+        first_end,
+        decl.ty,
+        true,
+        types,
+    )?;
     types.register_typedef(decl.name, decl.ty);
     if !commas.is_empty() {
         let mut base_end = first_end;
@@ -2675,6 +2745,8 @@ pub fn parse_typedef_decl<B: ComputeBackend>(
             let seg_e = commas.get(ci + 1).copied().unwrap_or(semi);
             let (alias_name, alias_ty) =
                 parse_sub_declarator_with_base(src, tokens, dyck, seg_s, seg_e, base_ty, types)?;
+            let alias_ty =
+                apply_transparent_union(src, tokens, dyck, seg_s, seg_e, alias_ty, true, types)?;
             types.register_typedef(alias_name, alias_ty);
         }
     }
@@ -2712,6 +2784,7 @@ fn register_typedef_aliases_with_base(
         if let Some(al) = alias_attrs.aligned {
             alias_ty = types.apply_typedef_alignment(&alias_name, alias_ty, al);
         }
+        alias_ty = apply_transparent_union(src, tokens, dyck, seg_s, seg_e, alias_ty, true, types)?;
         types.register_typedef(alias_name, alias_ty);
         seg_s = seg_e + 1;
     }
@@ -2894,6 +2967,53 @@ impl ConstVal {
     }
 }
 
+/// `__builtin_types_compatible_p` takes type names, not expressions. Feed its
+/// operands through the expression parser's existing unevaluated type-name
+/// production (`sizeof(T)`). The synthetic tokens have empty spelling so raw
+/// source slices (including nested `typeof`) still refer to the original text.
+/// No layout is queried: the two parsed types are compared below.
+pub(crate) fn prepare_type_queries(src: &str, tokens: &mut TokTable) {
+    const QUERY: &str = "__builtin_types_compatible_p";
+    if !src.contains(QUERY) {
+        return;
+    }
+    let mut out = TokTable::default();
+    let mut depth = 0usize;
+    let mut queries = Vec::new();
+    for i in 0..tokens.len() {
+        let kind = tokens.kinds[i];
+        let offset = tokens.offsets[i] as usize;
+        let open = kind == TokKind::LParen
+            && i > 0
+            && tokens.kinds[i - 1] == TokKind::Ident
+            && tokens.text(src, i - 1) == QUERY;
+        let inside = queries.last() == Some(&depth);
+        if inside && matches!(kind, TokKind::Comma | TokKind::RParen) {
+            out.push(TokKind::RParen, offset, 0, 0);
+            if kind == TokKind::RParen {
+                queries.pop();
+            }
+        }
+        out.push(kind, offset, tokens.lengths[i] as usize, tokens.flags[i]);
+        match kind {
+            TokKind::LParen | TokKind::LBrace | TokKind::LBracket => depth += 1,
+            TokKind::RParen | TokKind::RBrace | TokKind::RBracket => {
+                depth = depth.saturating_sub(1)
+            }
+            _ => {}
+        }
+        if open {
+            queries.push(depth);
+        }
+        if open || (inside && kind == TokKind::Comma) {
+            let after = offset + tokens.lengths[i] as usize;
+            out.push(TokKind::KwSizeof, after, 0, 0);
+            out.push(TokKind::LParen, after, 0, 0);
+        }
+    }
+    *tokens = out;
+}
+
 pub fn eval_const_int_tokens(
     src: &str,
     tokens: &TokTable,
@@ -3050,8 +3170,10 @@ fn resolve_struct_regular_field_offset(
     Err(format!("unknown field `{fname}` on `{}`", sdef.name))
 }
 
-/// Evaluate `&(((Type *)0)->member.sub[i])` null-pointer-based `offsetof` idioms in constant expressions.
-fn try_eval_null_ptr_offsetof(
+/// Evaluate the address of a static lvalue, retaining the selected subobject's
+/// type so subsequent `.` and `[]` steps use the correct offsets. The base can
+/// be absolute (the null-pointer offsetof idiom) or a symbol + byte addend.
+fn const_lvalue_address(
     src: &str,
     tokens: &TokTable,
     dyck: &DyckTree,
@@ -3059,100 +3181,85 @@ fn try_eval_null_ptr_offsetof(
     node: u32,
     types: &HirTypeTable,
     sym_ty: SymTypeResolver<'_>,
-) -> Option< (TypeId, u64) > {
-    match &tree.kinds[node as usize] {
-        ExprNodeKind::Binary(BinExprOp::Arrow) => {
-            let lhs = tree.left[node as usize];
-            let rhs = tree.right[node as usize];
-            let ExprNodeKind::Ident(fname) = &tree.kinds[rhs as usize] else {
-                return None;
-            };
-            // Base may be `((Type *)0)`
-            if let ExprNodeKind::Cast(spec) = &tree.kinds[lhs as usize] {
-                let mut tmp = types.clone();
-                let ptr_tid = tmp.resolve_parsed_type(spec, &FxHashMap::default()).ok()?;
-                let HirType::Ptr(pointee) = *tmp.get(ptr_tid) else {
-                    return None;
-                };
-                let base_val =
-                    eval_const_node(src, tokens, dyck, tree, tree.right[lhs as usize], types, sym_ty)
-                        .ok()?
-                        .as_i64()
-                        .ok()?;
-                let HirType::Struct(sid) = *tmp.get(pointee) else {
-                    return None;
-                };
-                let (foff, fty) = resolve_struct_regular_field_offset(&tmp, sid, fname).ok()?;
-                return Some((fty, (base_val as u64).wrapping_add(foff)));
-            }
-            None
+) -> Result<(TypeId, ConstVal), String> {
+    if node == NO_EXPR {
+        return Err("missing lvalue in address constant".into());
+    }
+    let lhs = tree.left[node as usize];
+    let rhs = tree.right[node as usize];
+    let address = |n| const_lvalue_address(src, tokens, dyck, tree, n, types, sym_ty);
+    let eval = |n| eval_const_node(src, tokens, dyck, tree, n, types, sym_ty);
+    let deref = |n| {
+        if n == NO_EXPR {
+            return Err("missing pointer in address constant".into());
         }
-        ExprNodeKind::Binary(BinExprOp::Dot) => {
-            let (base_ty, base_off) = try_eval_null_ptr_offsetof(
-                src,
-                tokens,
-                dyck,
-                tree,
-                tree.left[node as usize],
-                types,
-                sym_ty,
-            )?;
-            let ExprNodeKind::Ident(fname) = &tree.kinds[tree.right[node as usize] as usize] else {
-                return None;
+        if let ExprNodeKind::Unary(UnaryExprOp::AddrOf) = tree.kinds[n as usize] {
+            // `(&obj.sub)->field`: cancel *& without loading obj.sub.
+            return address(tree.right[n as usize]);
+        }
+        // Inference can intern a transient pointer type. Only return a
+        // pointee id present in the enclosing type table.
+        let mut tmp = types.clone();
+        let ty = infer_const_sizeof_expr_type(src, tokens, dyck, tree, n, &mut tmp, sym_ty)?;
+        match *tmp.get(ty) {
+            HirType::Ptr(t) | HirType::Array { elem: t, .. }
+                if (t.0 as usize) < types.types.len() =>
+            {
+                Ok((t, eval(n)?))
+            }
+            _ => Err("expected pointer in address constant".into()),
+        }
+    };
+    let (ty, base, delta) = match &tree.kinds[node as usize] {
+        ExprNodeKind::Ident(symbol) => {
+            let ty = sym_ty(symbol).unwrap_or(HirTypeTable::VOID);
+            return Ok((
+                ty,
+                ConstVal::SymAddr {
+                    symbol: symbol.clone(),
+                    addend: 0,
+                    stride: types.size_of(ty).max(1) as i64,
+                },
+            ));
+        }
+        ExprNodeKind::Unary(UnaryExprOp::Deref) => return deref(rhs),
+        ExprNodeKind::Binary(op @ (BinExprOp::Dot | BinExprOp::Arrow)) => {
+            let (base_ty, base) = if *op == BinExprOp::Dot {
+                address(lhs)?
+            } else {
+                deref(lhs)?
             };
-            let HirType::Struct(sid) = *types.get(base_ty) else {
-                return None;
+            let (HirType::Struct(sid), ExprNodeKind::Ident(name)) =
+                (types.get(base_ty), &tree.kinds[rhs as usize])
+            else {
+                return Err("expected struct/union member in address constant".into());
             };
-            let (foff, fty) = resolve_struct_regular_field_offset(types, sid, fname).ok()?;
-            Some((fty, base_off.wrapping_add(foff)))
+            let (offset, field_ty) = resolve_struct_regular_field_offset(types, *sid, name)?;
+            (field_ty, base, offset as i64)
         }
         ExprNodeKind::Index => {
-            let (base_ty, base_off) = try_eval_null_ptr_offsetof(
-                src,
-                tokens,
-                dyck,
-                tree,
-                tree.left[node as usize],
-                types,
-                sym_ty,
-            )?;
-            let idx = eval_const_node(
-                src,
-                tokens,
-                dyck,
-                tree,
-                tree.right[node as usize],
-                types,
-                sym_ty,
-            )
-            .ok()?
-            .as_i64()
-            .ok()?;
-            let HirType::Array { elem, .. } = *types.get(base_ty) else {
-                return None;
+            let (elem, base) = if let Ok((ty, base)) = address(lhs)
+                && let HirType::Array { elem, .. } = *types.get(ty)
+            {
+                (elem, base)
+            } else {
+                deref(lhs)?
             };
-            let stride = types.size_of(elem) as i64;
-            Some((elem, (base_off as i64).wrapping_add(idx * stride) as u64))
+            let idx = eval(rhs)?.as_i64()?;
+            (elem, base, idx.wrapping_mul(types.size_of(elem) as i64))
         }
-        ExprNodeKind::Unary(UnaryExprOp::Deref) => {
-            let rhs = tree.right[node as usize];
-            if let ExprNodeKind::Cast(spec) = &tree.kinds[rhs as usize] {
-                let mut tmp = types.clone();
-                let ptr_tid = tmp.resolve_parsed_type(spec, &FxHashMap::default()).ok()?;
-                let HirType::Ptr(pointee) = *tmp.get(ptr_tid) else {
-                    return None;
-                };
-                let base_val =
-                    eval_const_node(src, tokens, dyck, tree, tree.right[rhs as usize], types, sym_ty)
-                        .ok()?
-                        .as_i64()
-                        .ok()?;
-                return Some((pointee, base_val as u64));
-            }
-            None
-        }
-        _ => None,
-    }
+        _ => return Err("expected lvalue in address constant".into()),
+    };
+    let addr = match base {
+        ConstVal::SymAddr { symbol, addend, .. } => ConstVal::SymAddr {
+            symbol,
+            addend: addend.wrapping_add(delta),
+            stride: types.size_of(ty).max(1) as i64,
+        },
+        ConstVal::Int { bits, .. } => ConstVal::int(bits.wrapping_add(delta), true, true),
+        _ => return Err("invalid base for address constant".into()),
+    };
+    Ok((ty, addr))
 }
 
 /// Recursively import a `TypeId` from a cloned/extended `src_tbl` back into `dst_tbl`.
@@ -3698,7 +3805,7 @@ fn infer_stmt_expr_type_unevaluated(
 
 /// Infer the C type of an unevaluated `sizeof(expr)` / `__alignof__(expr)` operand inside a
 /// compile-time constant expression (e.g. `sizeof(kWords) / sizeof(kWords[0])`, `sizeof(*ptr)`).
-fn infer_const_sizeof_expr_type(
+pub(crate) fn infer_const_sizeof_expr_type(
     src: &str,
     tokens: &TokTable,
     dyck: &DyckTree,
@@ -3919,8 +4026,29 @@ fn infer_const_sizeof_expr_type(
             let HirType::Struct(sid) = *types.get(agg_ty) else {
                 return Err("member access base in `sizeof` is not a struct/union".to_string());
             };
-            let (_, fty) = resolve_struct_regular_field_offset(types, sid, fname)?;
-            Ok(fty)
+            // A bit-field has a value type in e.g. typeof(p->capacity - p->length),
+            // even though the field itself has neither an address nor a sizeof.
+            match resolve_struct_designator_step(types, sid, 0, fname)?.1 {
+                ConstInitPlace::Typed { ty, .. } => Ok(ty),
+                ConstInitPlace::Bitfield { sid, bf_idx, .. } => {
+                    let parent = tree.parent[node as usize];
+                    if parent == NO_EXPR
+                        || matches!(
+                            tree.kinds[parent as usize],
+                            ExprNodeKind::Unary(
+                                UnaryExprOp::AddrOf
+                                    | UnaryExprOp::SizeofExpr
+                                    | UnaryExprOp::AlignofExpr
+                            )
+                        )
+                    {
+                        return Err(format!(
+                            "cannot apply type or address query to bit-field `{fname}`"
+                        ));
+                    }
+                    Ok(types.structs[sid.0 as usize].bitfields[bf_idx].expr_type())
+                }
+            }
         }
         ExprNodeKind::PostfixIncDec { .. } => {
             let lt = infer_const_sizeof_expr_type(
@@ -4079,6 +4207,15 @@ fn infer_const_sizeof_expr_type(
         ExprNodeKind::Call => {
             let callee = tree.left[node as usize];
             if let ExprNodeKind::Ident(fname) = &tree.kinds[callee as usize] {
+                if fname == "__builtin_types_compatible_p" {
+                    return Ok(HirTypeTable::I32);
+                }
+                if matches!(
+                    fname.as_str(),
+                    "__builtin_frame_address" | "__builtin_return_address"
+                ) {
+                    return Ok(types.intern_ptr(HirTypeTable::VOID));
+                }
                 if fname == "__builtin_choose_expr" {
                     let args = tree.collect_call_args(node);
                     if args.len() == 3 {
@@ -4139,6 +4276,7 @@ fn infer_const_sizeof_expr_type(
 pub fn infer_typeof_expr_src(expr_src: &str, types: &mut HirTypeTable) -> Result<TypeId, String> {
     let seq = SequentialBackend;
     let mut etoks = crate::lexer::lex_source(expr_src, &seq);
+    prepare_type_queries(expr_src, &mut etoks);
     let edyck = crate::dyck::analyze_delimiters(&etoks, &seq)
         .map_err(|e| format!("delimiter error in `typeof({expr_src})`: {e:?}"))?;
     crate::lexer::demote_non_template_cxx_keywords(&mut etoks, &edyck);
@@ -4373,6 +4511,21 @@ pub(crate) fn eval_const_node(
             let args = tree.collect_call_args(node);
             if let ExprNodeKind::Ident(fname) = &tree.kinds[callee as usize] {
                 match fname.as_str() {
+                    "__builtin_types_compatible_p" => {
+                        let [a, b] = args.as_slice() else {
+                            return Err(format!("{fname} expects two type names"));
+                        };
+                        let mut tmp = types.clone();
+                        let mut resolve = |n: u32| {
+                            let ExprNodeKind::SizeofType(spec) = &tree.kinds[n as usize] else {
+                                return Err(format!("{fname} expects type names, not values"));
+                            };
+                            tmp.resolve_parsed_type(spec, &FxHashMap::default())
+                        };
+                        let (lhs, rhs) = (resolve(*a)?, resolve(*b)?);
+                        let same = tmp.same_c_type(lhs, rhs);
+                        return Ok(ConstVal::int32(i64::from(same)));
+                    }
                     "__builtin_constant_p" if args.len() == 1 => {
                         let is_c = eval_const_node(
                             src, tokens, dyck, tree, args[0], types, sym_ty,
@@ -4500,96 +4653,22 @@ pub(crate) fn eval_const_node(
             let rhs = tree.right[node as usize];
             match uop {
                 UnaryExprOp::AddrOf => {
-                    if let Some((_, off)) = try_eval_null_ptr_offsetof(
-                        src, tokens, dyck, tree, rhs, types, sym_ty,
-                    ) {
-                        return Ok(ConstVal::int(off as i64, true, true));
+                    if let Some(ExprNodeKind::Unary(UnaryExprOp::Deref)) =
+                        tree.kinds.get(rhs as usize)
+                    {
+                        return eval_const_node(
+                            src,
+                            tokens,
+                            dyck,
+                            tree,
+                            tree.right[rhs as usize],
+                            types,
+                            sym_ty,
+                        );
                     }
-                    match &tree.kinds[rhs as usize] {
-                        // `&object` / `&function`: pointer to the WHOLE object.
-                        ExprNodeKind::Ident(sym) => Ok(ConstVal::SymAddr {
-                            symbol: sym.clone(),
-                            addend: 0,
-                            stride: sym_ty(sym)
-                                .map(|t| types.size_of(t).max(1) as i64)
-                                .unwrap_or(1),
-                        }),
-                        // `&array[i]`: element address, scaled by the element size.
-                        ExprNodeKind::Index => {
-                            let base = eval_const_node(
-                                src,
-                                tokens,
-                                dyck,
-                                tree,
-                                tree.left[rhs as usize],
-                                types,
-                                sym_ty,
-                            )?;
-                            let idx = eval_const_node(
-                                src,
-                                tokens,
-                                dyck,
-                                tree,
-                                tree.right[rhs as usize],
-                                types,
-                                sym_ty,
-                            )?
-                            .as_i64()?;
-                            match base {
-                                ConstVal::SymAddr {
-                                    symbol,
-                                    addend,
-                                    stride,
-                                } => Ok(ConstVal::SymAddr {
-                                    symbol,
-                                    addend: addend + idx * stride,
-                                    stride,
-                                }),
-                                _ => Err(
-                                    "unsupported `&expr[i]` in constant expression".to_string()
-                                ),
-                            }
-                        }
-                        // `&g_struct.field`: symbol address + field offset!
-                        ExprNodeKind::Binary(BinExprOp::Dot) => {
-                            let mut chain = Vec::new();
-                            let mut cur = rhs;
-                            while let ExprNodeKind::Binary(BinExprOp::Dot) =
-                                &tree.kinds[cur as usize]
-                            {
-                                let ExprNodeKind::Ident(fnm) =
-                                    &tree.kinds[tree.right[cur as usize] as usize]
-                                else {
-                                    return Err("expected field ident in `&obj.field`".to_string());
-                                };
-                                chain.push(fnm.as_str());
-                                cur = tree.left[cur as usize];
-                            }
-                            if let ExprNodeKind::Ident(sym) = &tree.kinds[cur as usize]
-                                && let Some(mut cur_ty) = sym_ty(sym)
-                            {
-                                let mut add = 0i64;
-                                for &fnm in chain.iter().rev() {
-                                    let HirType::Struct(sid) = *types.get(cur_ty) else {
-                                        return Err(
-                                            "`&obj.field` base is not a struct/union".to_string()
-                                        );
-                                    };
-                                    let (fo, ft) =
-                                        resolve_struct_regular_field_offset(types, sid, fnm)?;
-                                    add += fo as i64;
-                                    cur_ty = ft;
-                                }
-                                return Ok(ConstVal::SymAddr {
-                                    symbol: sym.clone(),
-                                    addend: add,
-                                    stride: types.size_of(cur_ty).max(1) as i64,
-                                });
-                            }
-                            Err("unsupported `&expr.field` in constant expression".to_string())
-                        }
-                        _ => eval_const_node(src, tokens, dyck, tree, rhs, types, sym_ty),
-                    }
+                    let (_, address) =
+                        const_lvalue_address(src, tokens, dyck, tree, rhs, types, sym_ty)?;
+                    Ok(address)
                 }
                 // `*fn_name` designates the function itself, which decays right back to its address.
                 UnaryExprOp::Deref => {
@@ -4629,6 +4708,23 @@ pub(crate) fn eval_const_node(
                     Ok(ConstVal::int32(i64::from(!v.truthy())))
                 }
                 UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr => {
+                    // A function designator does not decay under sizeof (GNU C).
+                    let by_address = matches!(
+                        tree.kinds[rhs as usize],
+                        ExprNodeKind::Unary(UnaryExprOp::AddrOf)
+                    );
+                    let designator = if by_address {
+                        tree.right[rhs as usize]
+                    } else {
+                        rhs
+                    };
+                    if *uop == UnaryExprOp::SizeofExpr
+                        && let Some(ExprNodeKind::Ident(name)) = tree.kinds.get(designator as usize)
+                        && sym_ty(name).is_none()
+                        && types.func_ret_types.contains_key(name)
+                    {
+                        return Ok(ConstVal::int(if by_address { 8 } else { 1 }, true, true));
+                    }
                     let mut tmp_types = types.clone();
                     let ety = infer_const_sizeof_expr_type(
                         src, tokens, dyck, tree, rhs, &mut tmp_types, sym_ty,
@@ -5418,8 +5514,17 @@ fn parse_one_global(
     let mut incomplete = false;
     if let Some(elem_ty) = decl.unsized_array_elem {
         if let Some(eq) = eq_pos {
-            let len =
-                deduce_unsized_array_bound(src, tokens, dyck, eq + 1, semi, elem_ty, types)?;
+            let len = if let Some(span) = compound_init_span(tokens, dyck, eq + 1, semi)
+                && span.address.is_none()
+            {
+                let lit = compound_init_type(src, tokens, dyck, span.ty_start, span.brace, types)?;
+                let HirType::Array { len, .. } = *types.get(lit) else {
+                    return Err("array initializer requires an array compound literal".into());
+                };
+                len
+            } else {
+                deduce_unsized_array_bound(src, tokens, dyck, eq + 1, semi, elem_ty, types)?
+            };
             decl.ty = types.intern_array(elem_ty, len);
         } else if has_extern || decl_attrs.alias_target.is_some() {
             // Do not turn an incomplete extern TLS declaration into a one-element
@@ -5495,6 +5600,7 @@ fn parse_one_global(
 
     if let Some(eq) = eq_pos {
         let mut str_pool: Vec<(u8, Vec<u8>)> = Vec::new();
+        let mut literals = Vec::new();
         let prior_globals: &[HirGlobalVar] = anon_strings;
         let own_name = decl.name.as_str();
         let orig_name = orig_decl_name.as_str();
@@ -5513,7 +5619,6 @@ fn parse_one_global(
                 .rev()
                 .find(|g| g.name == name)
                 .map(|g| g.ty)
-                .or_else(|| types.value_sym_types.get(name).copied())
         };
         pack_const_initializer(
             src,
@@ -5526,9 +5631,11 @@ fn parse_one_global(
             types,
             &mut init_bytes,
             &mut relocs,
-            &mut StrPool {
+            &mut InitPool {
                 owner: &decl.name,
                 strings: &mut str_pool,
+                literals: &mut literals,
+                file_scope: mangle_prefix.is_none(),
                 sym_ty: &sym_ty,
             },
         )?;
@@ -5543,6 +5650,7 @@ fn parse_one_global(
                 }
             }
         }
+        anon_strings.extend(literals);
         for (idx, (unit_b, raw_units)) in str_pool.into_iter().enumerate() {
             let mut bytes = raw_units;
             bytes.resize(bytes.len() + (unit_b as usize), 0);
@@ -5553,7 +5661,7 @@ fn parse_one_global(
             };
             let n_units = (bytes.len() / (unit_b as usize)) as u32;
             anon_strings.push(HirGlobalVar {
-                name: StrPool::symbol_name(&decl.name, idx),
+                name: InitPool::symbol_name(&decl.name, idx),
                 ty: types.intern_array(elem_ty, n_units),
                 linkage: SymLinkage::Local,
                 section: GlobalSectionKind::Rodata,
@@ -5588,15 +5696,17 @@ fn parse_one_global(
     })
 }
 
-/// String literals whose address is taken inside one global's initializer.
-struct StrPool<'a> {
+/// Anonymous objects whose addresses are taken inside one global's initializer.
+struct InitPool<'a> {
     owner: &'a str,
     strings: &'a mut Vec<(u8, Vec<u8>)>,
+    literals: &'a mut Vec<HirGlobalVar>,
+    file_scope: bool,
     /// Types of the file-scope objects declared before `owner` (for scaling address constants).
     sym_ty: SymTypeResolver<'a>,
 }
 
-impl StrPool<'_> {
+impl InitPool<'_> {
     /// Assembler-local (`.L`) symbol naming the `idx`-th pooled string of global `owner`.
     fn symbol_name(owner: &str, idx: usize) -> String {
         format!(".Lgpucc.str.{owner}.{idx}")
@@ -5759,7 +5869,7 @@ fn resolve_const_designator_chain(
                 let HirType::Array { elem, len } = *types.get(ty) else {
                     return Err("`[idx]` designator used on non-array type".to_string());
                 };
-                if idx_val < 0 || idx_val as u32 >= len {
+                if idx_val < 0 || idx_val >= i64::from(len) {
                     return Err(format!(
                         "array designator index {idx_val} out of bounds 0..{len}"
                     ));
@@ -5838,10 +5948,10 @@ fn pack_const_place(
     start: usize,
     end: usize,
     place: ConstInitPlace,
-    types: &HirTypeTable,
+    types: &mut HirTypeTable,
     buf: &mut [u8],
     relocs: &mut Vec<DataReloc>,
-    strs: &mut StrPool<'_>,
+    strs: &mut InitPool<'_>,
 ) -> Result<(), String> {
     match place {
         ConstInitPlace::Typed { ty, byte_off } => {
@@ -5978,6 +6088,114 @@ pub fn is_empty_brace_initializer(tokens: &TokTable, dyck: &DyckTree, start: usi
         && dyck.match_idx[start] as usize == start + 1
 }
 
+struct CompoundInitSpan {
+    ty_start: usize,
+    brace: usize,
+    /// For `&` expressions, the trailing `.field` / `[index]` selectors, if any.
+    /// An empty range addresses the whole literal; `None` means no `&`.
+    address: Option<std::ops::Range<usize>>,
+}
+
+/// Recognize a whole `(T){...}` initializer before brace elision flattens
+/// its destination to scalar leaves. Parentheses around the literal are OK.
+fn compound_init_span(
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    mut start: usize,
+    mut end: usize,
+) -> Option<CompoundInitSpan> {
+    let strip_parens = |start: &mut usize, end: &mut usize| {
+        while *start < *end
+            && tokens.kinds[*start] == TokKind::LParen
+            && dyck.match_idx[*start] as usize == *end - 1
+        {
+            *start += 1;
+            *end -= 1;
+        }
+    };
+    strip_parens(&mut start, &mut end);
+    let mut address = None;
+    if start < end && tokens.kinds[start] == TokKind::Amp {
+        start += 1;
+        strip_parens(&mut start, &mut end);
+        // Keep `&(T[]){...}[i].field` anchored to the full unnamed array.
+        let tail = end;
+        while end > start {
+            if tokens.kinds[end - 1] == TokKind::RBracket {
+                end = dyck.match_idx[end - 1] as usize;
+            } else if end >= start + 2
+                && tokens.kinds[end - 1] == TokKind::Ident
+                && tokens.kinds[end - 2] == TokKind::Dot
+            {
+                end -= 2;
+            } else {
+                break;
+            }
+        }
+        address = Some(end..tail);
+        strip_parens(&mut start, &mut end);
+    }
+    if start >= end || tokens.kinds[start] != TokKind::LParen {
+        return None;
+    }
+    let brace = dyck.match_idx[start] as usize + 1;
+    (brace < end
+        && tokens.kinds[brace] == TokKind::LBrace
+        && dyck.match_idx[brace] as usize == end - 1)
+        .then_some(CompoundInitSpan {
+            ty_start: start + 1,
+            brace,
+            address,
+        })
+}
+
+/// Parse the compound literal's type, completing an omitted outer array
+/// dimension from the initializer (including sparse designators).
+fn compound_init_type(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    start: usize,
+    brace: usize,
+    types: &mut HirTypeTable,
+) -> Result<TypeId, String> {
+    let end = brace - 1;
+    let omitted = (start..end)
+        .find(|&k| dyck.depth[k] == dyck.depth[start] && tokens.kinds[k] == TokKind::LBracket)
+        .filter(|&k| dyck.match_idx[k] as usize == k + 1);
+    let known = types.known_type_names();
+    let spec = if let Some(open) = omitted {
+        let mut elem = TokTable::default();
+        for i in (start..open).chain(open + 2..end) {
+            elem.push(
+                tokens.kinds[i],
+                tokens.offsets[i] as usize,
+                tokens.lengths[i] as usize,
+                tokens.flags[i],
+            );
+        }
+        try_parse_type_slice(src, &elem, 0, elem.len(), &known)
+    } else {
+        try_parse_type_slice(src, tokens, start, end, &known)
+    }
+    .ok_or_else(|| "invalid compound literal type".to_string())?;
+    let ty = types.resolve_parsed_type(&spec, &FxHashMap::default())?;
+    if omitted.is_none() {
+        return Ok(ty);
+    }
+    let len = deduce_unsized_array_bound(
+        src,
+        tokens,
+        dyck,
+        brace,
+        dyck.match_idx[brace] as usize + 1,
+        ty,
+        types,
+    )?;
+    let len = checked_c_array_bound(ty, i64::from(len), false, types)?;
+    Ok(types.intern_array(ty, len))
+}
+
 fn pack_const_initializer(
     src: &str,
     tokens: &TokTable,
@@ -5986,13 +6204,68 @@ fn pack_const_initializer(
     end: usize,
     ty: TypeId,
     byte_off: usize,
-    types: &HirTypeTable,
+    types: &mut HirTypeTable,
     buf: &mut [u8],
     relocs: &mut Vec<DataReloc>,
-    strs: &mut StrPool<'_>,
+    strs: &mut InitPool<'_>,
 ) -> Result<(), String> {
     if start >= end {
         return Ok(());
+    }
+    if let Some(span) = compound_init_span(tokens, dyck, start, end) {
+        let brace = span.brace;
+        let lit = compound_init_type(src, tokens, dyck, span.ty_start, brace, types)?;
+        let after = dyck.match_idx[brace] as usize + 1;
+        // GNU C permits direct initialization from a same-type compound literal.
+        if span.address.is_none() && types.same_c_type(ty, lit) {
+            return pack_const_initializer(
+                src, tokens, dyck, brace, after, ty, byte_off, types, buf, relocs, strs,
+            );
+        }
+        // Array-to-pointer decay (or explicit &): materialize distinct static
+        // storage with its own alignment, bytes and nested data relocations.
+        if matches!(types.get(ty), HirType::Ptr(_))
+            && (span.address.is_some() || matches!(types.get(lit), HirType::Array { .. }))
+        {
+            if !strs.file_scope {
+                return Err("address of block-scope compound literal is not constant".into());
+            }
+            let addend = if let Some(range) = span.address {
+                let (_, place) = resolve_const_designator_chain(
+                    src, tokens, dyck, lit, 0, range.start, range.end, types,
+                )?;
+                let ConstInitPlace::Typed { byte_off, .. } = place else {
+                    return Err("cannot take the address of a bit-field".into());
+                };
+                byte_off as i64
+            } else {
+                0
+            };
+            let size = types.size_of(lit);
+            let mut bytes = vec![0; size as usize];
+            let mut refs = Vec::new();
+            pack_const_initializer(
+                src, tokens, dyck, brace, after, lit, 0, types, &mut bytes, &mut refs, strs,
+            )?;
+            let name = format!(".Lgpucc.literal.{}.{}", strs.owner, strs.literals.len());
+            relocs.push(DataReloc {
+                offset: byte_off as u64,
+                symbol: name.clone(),
+                addend,
+            });
+            strs.literals.push(HirGlobalVar {
+                name,
+                ty: lit,
+                linkage: SymLinkage::Local,
+                section: GlobalSectionKind::Data,
+                size,
+                align: types.align_of(lit),
+                init_bytes: bytes,
+                relocs: refs,
+            });
+            return Ok(());
+        }
+        return Err("incompatible types in compound literal initializer".into());
     }
     match types.get(ty).clone() {
         HirType::Array { elem, len } => {
@@ -6057,7 +6330,11 @@ fn pack_const_initializer(
                 }
                 let is_str_for_char_arr = elem_is_char_arr
                     && decode_concatenated_string_tokens(src, tokens, is, ie).is_some();
-                if elem_is_sub_agg && tokens.kinds[is] != TokKind::LBrace && !is_str_for_char_arr {
+                if elem_is_sub_agg
+                    && tokens.kinds[is] != TokKind::LBrace
+                    && !is_str_for_char_arr
+                    && compound_init_span(tokens, dyck, is, ie).is_none()
+                {
                     let mut leaves = Vec::new();
                     collect_const_leaf_places(elem, byte_off + cur_idx * elem_sz, types, &mut leaves);
                     if leaves.is_empty() {
@@ -6177,6 +6454,7 @@ fn pack_const_initializer(
                         let is_str_for_char_arr = f_is_char_arr
                             && decode_concatenated_string_tokens(src, tokens, is, ie).is_some();
                         if f_is_sub_agg && tokens.kinds[is] != TokKind::LBrace && !is_str_for_char_arr
+                            && compound_init_span(tokens, dyck, is, ie).is_none()
                         {
                             let mut leaves = Vec::new();
                             collect_const_leaf_places(fty, foff, types, &mut leaves);

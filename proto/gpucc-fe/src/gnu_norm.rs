@@ -7,7 +7,7 @@
 //! - Extracting top-level `asm("...")` module blocks for in-memory assembly by `gpucc-as`;
 //! - Recording GNU declaration asm-labels (`int foo(int) __asm__("bar");`, glibc `__REDIRECT`)
 //!   for exact ELF symbol renaming on `MirModule`;
-//! - Preserving layout attributes supported by `gpucc-ir`, lowering `__mode__(...)` integer
+//! - Preserving layout and ABI attributes supported by `gpucc-ir`, lowering `__mode__(...)` integer
 //!   widths, and diagnosing unsupported constructs such as `#pragma pack` and pinned registers.
 
 use std::borrow::Cow;
@@ -568,6 +568,7 @@ struct ParsedAttrEffects {
     /// Preserved declaration/module attributes forwarded in canonical `__attribute__((...))` form to `gpucc-ir`.
     is_weak: bool,
     is_gnu_inline: bool,
+    is_transparent_union: bool,
     alias_target: Option<String>,
     symvers: Vec<String>,
     visibility: Option<String>,
@@ -614,6 +615,9 @@ impl ParsedAttrEffects {
             }
             if self.is_gnu_inline {
                 items.push(vec![mk_ident("__gnu_inline__", false)]);
+            }
+            if self.is_transparent_union {
+                items.push(vec![mk_ident("__transparent_union__", false)]);
             }
             if let Some(ref target) = self.alias_target {
                 items.push(vec![
@@ -816,6 +820,9 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
             }
             "gnu_inline" => {
                 eff.is_gnu_inline = true;
+            }
+            "transparent_union" => {
+                eff.is_transparent_union = true;
             }
             "alias" => match args_opt.and_then(decode_attr_string_tokens) {
                 Some(t) if !t.is_empty() => eff.alias_target = Some(t),

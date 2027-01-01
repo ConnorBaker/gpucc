@@ -95,6 +95,62 @@ int CAT(get_, value)(half x) {
 }
 
 #[test]
+fn glibc_transparent_union_reaches_both_host_abis() {
+    let source = r#"
+struct sockaddr { int family; };
+struct sockaddr_in { int family; int port; };
+typedef union {
+    struct sockaddr *__restrict __sockaddr__;
+    struct sockaddr_in *__restrict __sockaddr_in__;
+} __SOCKADDR_ARG __attribute__ ((__transparent_union__));
+typedef union __attribute__((transparent_union)) {
+    const struct sockaddr *sa;
+    const struct sockaddr_in *in;
+} ConstArg;
+typedef union __attribute__((__transparent_union__, __aligned__(8))) {
+    struct sockaddr *sa;
+    struct sockaddr_in *in;
+} AlignedArg;
+typedef union { struct sockaddr_in *in; } Alias
+    __attribute__((transparent_union, aligned(8)));
+extern int bind(int fd, __SOCKADDR_ARG addr, unsigned len);
+int family(ConstArg addr) { return addr.in->family; }
+int port(AlignedArg addr) { return addr.in->port; }
+extern int peer(Alias);
+int test(int fd) {
+    struct sockaddr_in sin = { 2, 123 };
+    return bind(fd, &sin, sizeof(sin)) + bind(fd, 0, 0) + bind(fd, (void*)0, 0)
+        + bind(fd, (__SOCKADDR_ARG){ .__sockaddr_in__ = &sin }, sizeof(sin))
+        + family(&sin) + port(&sin) + peer(&sin);
+}
+"#;
+    for (target, machine) in [(TargetArch::AArch64, 183), (TargetArch::X86_64, 62)] {
+        let opts = NormalizeOptions {
+            language: Language::C,
+            target,
+        };
+        let pp = preprocess(opts);
+        let stream = pp
+            .preprocess_tokens_str(source, Path::new("socket.c"))
+            .unwrap();
+        let direct = normalize_token_stream(&stream, opts).unwrap();
+        let text = normalize_gnu_c_source(&stream.render_text()).unwrap();
+        assert_eq!(direct, text);
+        assert_eq!(direct.source.matches("__transparent_union__").count(), 4);
+        assert_eq!(direct.source.matches("__aligned__(8)").count(), 2);
+        let elf = gpucc_ir::compile_to_target(
+            &[("socket.c", &direct.source)],
+            target,
+            &SequentialBackend,
+        )
+        .unwrap();
+        assert!(elf.starts_with(b"\x7fELF\x02\x01"));
+        assert_eq!(u16::from_le_bytes([elf[16], elf[17]]), 1); // ET_REL
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), machine);
+    }
+}
+
+#[test]
 fn cxx17_templates_simd_and_both_linkage_kinds() {
     let norm = compare_objects(
         r#"
