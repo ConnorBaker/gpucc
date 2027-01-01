@@ -843,3 +843,135 @@ fn rayon_batch_preprocessing_parity_determinism_and_shared_header_cache_hits() {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn cached_cxx17_template_header_token_equivalence_and_throughput() {
+    use std::fmt::Write;
+    use std::time::{Duration, Instant};
+
+    const HEADER: &str = "/sys/traits.hpp";
+    const LINES: usize = 5_000;
+    const TUS: usize = 32;
+
+    let mut header = String::new();
+    for i in 0..LINES {
+        writeln!(
+            header,
+            "template<class T> inline constexpr bool matches_{i} = sizeof(T) == (BASE + {i});"
+        )
+        .unwrap();
+    }
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::Cxx17)
+            .with_nostdinc(true)
+            .with_source_date_epoch(1_700_000_000)
+            .add_isystem("/sys"),
+    );
+    let cache = pp.cache();
+    cache.insert_virtual_file(HEADER, header.as_bytes());
+    let blob = cache.read_blob(Path::new(HEADER)).unwrap();
+    cache.get_or_parse_unit(&blob, HEADER).unwrap();
+    let before = cache.stats();
+
+    // Independent oracle: lex the header without the expander. Substituting a single
+    // pp-number for BASE preserves its location, whitespace and all other tokens.
+    let mut expected = gpucc_preproc::lex_tokens_from_str(&header, HEADER).unwrap();
+    let mut slots = Vec::new();
+    for (i, tok) in expected.iter_mut().enumerate() {
+        tok.file_id = FileId(2);
+        tok.is_system_header = true;
+        if tok.as_ident() == Some("BASE") {
+            slots.push(i);
+        }
+    }
+    assert_eq!(slots.len(), LINES);
+    assert!(expected.len() >= 100_000);
+
+    // Time just token production, one TU at a time to bound memory and avoid
+    // conflating expansion speed with the number of available Rayon workers.
+    let mut elapsed = Duration::ZERO;
+    let mut count = 0;
+    for tu in 0..TUS {
+        let base = (1024 + tu).to_string();
+        let src = format!("#define BASE {base}\n#include <traits.hpp>\n");
+        let path = PathBuf::from(format!("/src/tu_{tu}.cpp"));
+        let start = Instant::now();
+        let stream = pp.preprocess_tokens_str(&src, &path).unwrap();
+        elapsed += start.elapsed();
+        count += stream.len();
+
+        assert!(stream.warnings.is_empty());
+        assert_eq!(stream.file_entry(FileId(2)).logical_name, HEADER);
+        assert_eq!(stream.len(), expected.len());
+        for &slot in &slots {
+            expected[slot].kind = PpTokenKind::PpNumber(base.clone());
+        }
+        for (i, (got, want)) in stream.tokens.iter().zip(&expected).enumerate() {
+            assert_eq!(got, want, "TU {tu}, token {i}");
+        }
+    }
+    // Each root has unique content; only the header can hit the cache.
+    assert_eq!(
+        cache.stats().unit_cache_hits - before.unit_cache_hits,
+        TUS as u64
+    );
+    assert!(count > 200_000);
+    eprintln!(
+        "cached C++17 header: {count} tokens across {TUS} TUs in {elapsed:?} ({:.0} tokens/sec)",
+        count as f64 / elapsed.as_secs_f64()
+    );
+}
+
+#[test]
+fn rescan_across_replacements_input_and_conditional_blocks() {
+    let pp = Preprocessor::with_new_cache(
+        PreprocConfig::new(PreprocTarget::X86_64Linux, LangMode::Cxx17).with_nostdinc(true),
+    );
+    pp.cache()
+        .insert_virtual_file("/included.hpp", b"between\n");
+    let src = concat!(
+        "#define ID(x) x\n",
+        "#define ALIAS ID\n",
+        "#define DROP()\n",
+        "#define PREFIX DROP()inner\n",
+        "before\n",
+        "#line 400 \"mapped.hpp\"\n",
+        "DROP()name DROP()next ALIAS(1)\n",
+        "ID(\n",
+        "#if 0\n",
+        "ignored\n",
+        "#else\n",
+        "ALIAS(2)\n",
+        "#endif\n",
+        ") PREFIX\n",
+        "_Pragma(\"unroll\")DROP()tail\n",
+        // A pending function-like name without `(` must flush before an include
+        // and at EOF, even if a conditional skips every intervening code block.
+        "ID\n#if 0\n(never)\n#endif\n",
+        "#include \"included.hpp\"\n",
+        "ID\n#if 0\n(never)\n#endif\n",
+    );
+    let stream = pp
+        .preprocess_tokens_str(src, Path::new("/main.cpp"))
+        .unwrap();
+    let toks = stream.as_slice();
+    assert_eq!(
+        toks.iter().map(PpToken::spelling).collect::<Vec<_>>(),
+        [
+            "before", "name", "next", "1", "2", "inner", "#", "pragma", "unroll", "tail", "ID",
+            "between", "ID"
+        ]
+    );
+    assert_eq!(toks[0].file_id, FileId(1));
+    assert!(toks[1..11].iter().all(|tok| tok.file_id == FileId(2)));
+    assert_eq!(toks[11].file_id, FileId(3));
+    assert_eq!(toks[12].file_id, FileId(2));
+    assert_eq!((toks[1].line, toks[1].col), (400, 7));
+    assert!(toks[1].starts_line);
+    assert!(toks[2].leading_space && !toks[2].starts_line);
+    assert_eq!((toks[3].line, toks[3].col), (400, 23));
+    assert_eq!((toks[4].line, toks[4].col), (401, 1));
+    assert!(toks[5].leading_space && !toks[5].starts_line);
+    assert!(toks[6..9].iter().all(|tok| tok.pragma_line));
+    assert!(toks[9].starts_line && !toks[9].pragma_line);
+}
