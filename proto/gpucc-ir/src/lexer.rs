@@ -1,13 +1,13 @@
 //! Pass 1: Extended Lexical DFA Endomorphism Monoid & Columnar SoA Tokenizer.
 //!
 //! Represents each source byte's lexical effect as a finite state transition
-//! table `[u8; N_STATES]` forming an associative endomorphism monoid `(S^S, o, id)`
+//! table packed into one [`LexEndo16`], an element of the monoid `(S^S, o, id)`
 //! (`f.combine(g)` = `s -> g(f(s))`). Scanning the endomorphisms in parallel
 //! resolves lexical context across code, identifiers, pp-numbers, comments,
 //! string literals (including raw `R"(...)"`), and character literals,
 //! after which tokens are packed into a flat Structure-of-Arrays `TokTable`.
 
-use crate::algebra::{ComputeBackend, Monoid};
+use gpucc_algebra::{ComputeBackend, LexEndo16};
 
 pub const N_STATES: usize = 16;
 
@@ -103,152 +103,107 @@ fn pp_number_sign(src: &[u8], i: usize) -> bool {
         && (i < 2 || src[i - 2] != b'\'')
 }
 
-/// Finite transformation monoid element in `S^S` (`[u8; N_STATES]`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DfaEndo {
-    pub table: [u8; N_STATES],
-}
-
-impl Monoid for DfaEndo {
-    #[inline]
-    fn identity() -> Self {
-        let mut table = [0u8; N_STATES];
-        let mut i = 0;
-        while i < N_STATES {
-            table[i] = i as u8;
-            i += 1;
-        }
-        Self { table }
-    }
-
-    #[inline]
-    fn combine(&self, other: &Self) -> Self {
-        let mut table = [0u8; N_STATES];
-        let mut s = 0;
-        while s < N_STATES {
-            table[s] = other.table[self.table[s] as usize];
-            s += 1;
-        }
-        Self { table }
-    }
-}
-
-impl DfaEndo {
-    #[inline]
-    pub fn apply(&self, state: LexState) -> LexState {
-        LexState::from_u8(self.table[state as usize])
-    }
-
-    /// Build the state transition endomorphism for byte `i` of `src` using an `O(1)` local window.
-    pub fn from_window(src: &[u8], i: usize) -> Self {
-        let b = src[i];
-        let next = src.get(i + 1).copied();
-        let next2 = src.get(i + 2).copied();
-        let mut action = Self::from_bytes(b, next, next2);
-        if pp_number_sign(src, i) {
-            action.table[LexState::InPpNumber as usize] = LexState::InPpNumber as u8;
-        }
+/// Build the transition at `src[i]`, including lookbehind for pp-number exponent signs.
+#[inline]
+pub fn lex_endo_from_window(src: &[u8], i: usize) -> LexEndo16 {
+    let action = lex_endo_from_bytes(src[i], src.get(i + 1).copied(), src.get(i + 2).copied());
+    if pp_number_sign(src, i) {
+        let number = LexState::InPpNumber as u8;
+        action.with_override(number, number)
+    } else {
         action
     }
+}
 
-    pub fn from_bytes(b: u8, next: Option<u8>, next2: Option<u8>) -> Self {
-        let mut t = [0u8; N_STATES];
+/// Pack the lookahead DFA for `b` directly into the scan kernel's 16 nibbles.
+/// Unlike [`LexEndo16::from_source_byte`], this uses the IR lexer's [`LexState`] numbering.
+#[inline]
+pub fn lex_endo_from_bytes(b: u8, next: Option<u8>, next2: Option<u8>) -> LexEndo16 {
+    use LexState::*;
 
-        // Code-like states share comment, directive and literal openers. In
-        // particular the `8` in `u8'x'` continues an identifier, not a number,
-        // and `R"(` after an encoding prefix still opens a raw string.
-        let code = match b {
-            b'#' => LexState::LineComment,
-            b'/' if next == Some(b'/') => LexState::LineComment,
-            b'/' if next == Some(b'*') => LexState::BlockCommentOpen,
-            b'R' if next == Some(b'"') && next2 == Some(b'(') => LexState::RawStringOpen1,
-            b'"' => LexState::StringLit,
-            b'\'' => LexState::CharLit,
-            _ if starts_number(b, next) => LexState::InPpNumber,
-            _ if starts_identifier(b) => LexState::InIdentifier,
-            _ => LexState::NormalCode,
-        };
-        t[LexState::NormalCode as usize] = code as u8;
-        t[LexState::InIdentifier as usize] = if b.is_ascii_digit() {
-            LexState::InIdentifier as u8
-        } else {
-            code as u8
-        };
-        t[LexState::InPpNumber as usize] = if continues_number(b, next, next2) {
-            LexState::InPpNumber as u8
-        } else {
-            code as u8
-        };
+    // Code-like states share comment, directive and literal openers. In
+    // particular the `8` in `u8'x'` continues an identifier, not a number,
+    // and `R"(` after an encoding prefix still opens a raw string.
+    let code = match b {
+        b'#' => LineComment,
+        b'/' if next == Some(b'/') => LineComment,
+        b'/' if next == Some(b'*') => BlockCommentOpen,
+        b'R' if next == Some(b'"') && next2 == Some(b'(') => RawStringOpen1,
+        b'"' => StringLit,
+        b'\'' => CharLit,
+        _ if starts_number(b, next) => InPpNumber,
+        _ if starts_identifier(b) => InIdentifier,
+        _ => NormalCode,
+    };
 
-        // 1: LineComment (supports `\` + `\n` and `\` + `\r\n` C Phase-2 line splicing!)
-        t[LexState::LineComment as usize] = if b == b'\\' {
-            LexState::LineCommentEsc as u8
-        } else if b == b'\n' {
-            LexState::NormalCode as u8
-        } else {
-            LexState::LineComment as u8
-        };
+    // Keep every shift constant: a loop over states would dispatch a 16-way
+    // match sixteen times for every byte of input.
+    let mut out = 0u64;
+    let mut set = |state: LexState, dst: LexState| {
+        let q = state as u8;
+        out |= (dst as u64) << (q * 4);
+    };
+    set(NormalCode, code);
+    let digit = b.is_ascii_digit();
+    let continues = continues_number(b, next, next2);
+    set(InIdentifier, if digit { InIdentifier } else { code });
+    set(InPpNumber, if continues { InPpNumber } else { code });
 
-        // 13: LineCommentEsc (consumes spliced `\n` or `\r\n` without exiting LineComment)
-        t[LexState::LineCommentEsc as usize] = if b == b'\\' || b == b'\r' {
-            LexState::LineCommentEsc as u8
-        } else {
-            LexState::LineComment as u8
-        };
+    // Line splicing consumes `\` + `\n` or `\` + `\r\n` without leaving the comment.
+    set(
+        LineComment,
+        match b {
+            b'\\' => LineCommentEsc,
+            b'\n' => NormalCode,
+            _ => LineComment,
+        },
+    );
+    set(
+        LineCommentEsc,
+        match b {
+            b'\\' | b'\r' => LineCommentEsc,
+            _ => LineComment,
+        },
+    );
 
-        // 2: BlockCommentOpen (consumes opening `*` of `/*` so `/*/` doesn't prematurely close)
-        t[LexState::BlockCommentOpen as usize] = LexState::BlockComment as u8;
+    // Consume the opening `*` separately so `/*/` doesn't prematurely close.
+    let block = if b == b'*' {
+        BlockCommentStar
+    } else {
+        BlockComment
+    };
+    set(BlockCommentOpen, BlockComment);
+    set(BlockComment, block);
+    set(BlockCommentStar, if b == b'/' { NormalCode } else { block });
 
-        // 3: BlockComment
-        t[LexState::BlockComment as usize] = if b == b'*' {
-            LexState::BlockCommentStar as u8
-        } else {
-            LexState::BlockComment as u8
-        };
-
-        // 4: BlockCommentStar
-        t[LexState::BlockCommentStar as usize] = if b == b'/' {
-            LexState::NormalCode as u8
-        } else if b == b'*' {
-            LexState::BlockCommentStar as u8
-        } else {
-            LexState::BlockComment as u8
-        };
-
-        // 5: StringLit
-        t[LexState::StringLit as usize] = if b == b'\\' {
-            LexState::StringEsc as u8
-        } else if b == b'"' {
-            LexState::NormalCode as u8
-        } else {
-            LexState::StringLit as u8
-        };
-
-        // 6: StringEsc
-        t[LexState::StringEsc as usize] = LexState::StringLit as u8;
-
-        // 7..10: RawString R"( ... )"
-        t[LexState::RawStringOpen1 as usize] = LexState::RawStringOpen2 as u8;
-        t[LexState::RawStringOpen2 as usize] = LexState::RawString as u8;
-        t[LexState::RawString as usize] = if b == b')' && next == Some(b'"') {
-            LexState::RawStringClose as u8
-        } else {
-            LexState::RawString as u8
-        };
-        t[LexState::RawStringClose as usize] = LexState::NormalCode as u8;
-
-        // 11..12: CharLit / CharEsc
-        t[LexState::CharLit as usize] = if b == b'\\' {
-            LexState::CharEsc as u8
-        } else if b == b'\'' {
-            LexState::NormalCode as u8
-        } else {
-            LexState::CharLit as u8
-        };
-        t[LexState::CharEsc as usize] = LexState::CharLit as u8;
-
-        Self { table: t }
-    }
+    set(
+        StringLit,
+        match b {
+            b'\\' => StringEsc,
+            b'"' => NormalCode,
+            _ => StringLit,
+        },
+    );
+    set(StringEsc, StringLit);
+    set(RawStringOpen1, RawStringOpen2);
+    set(RawStringOpen2, RawString);
+    let raw = if b == b')' && next == Some(b'"') {
+        RawStringClose
+    } else {
+        RawString
+    };
+    set(RawString, raw);
+    set(RawStringClose, NormalCode);
+    set(
+        CharLit,
+        match b {
+            b'\\' => CharEsc,
+            b'\'' => NormalCode,
+            _ => CharLit,
+        },
+    );
+    set(CharEsc, CharLit);
+    LexEndo16(out)
 }
 
 /// Token classification in the C/CUDA subset.
@@ -407,9 +362,18 @@ impl TokTable {
 
 /// Resolve the entering `LexState` for every byte of `src` using the parallel DFA monoid scan.
 pub fn scan_lexical_states<B: ComputeBackend>(src: &[u8], backend: &B) -> Vec<LexState> {
-    let endos = backend.parallel_map(src.len(), |i| DfaEndo::from_window(src, i));
-    let prefixes = backend.exclusive_scan(&endos);
-    backend.parallel_map(prefixes.len(), |i| prefixes[i].apply(LexState::NormalCode))
+    let prefixes = {
+        let endos = backend.parallel_map(src.len(), |i| lex_endo_from_window(src, i));
+        backend.inclusive_scan(&endos)
+    };
+    // The state entering byte i is the state after the previous inclusive prefix.
+    backend.parallel_map(prefixes.len(), |i| {
+        if i == 0 {
+            LexState::NormalCode
+        } else {
+            LexState::from_u8(prefixes[i - 1].eval(LexState::NormalCode as u8))
+        }
+    })
 }
 
 /// Parallel DFA scan + SoA token extraction.

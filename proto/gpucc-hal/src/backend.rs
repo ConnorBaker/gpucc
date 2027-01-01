@@ -9,10 +9,9 @@ use crate::codec::{
 };
 use crate::stats::{BackendStats, BackendStatsSnapshot, MonoidClass, Route};
 use gpucc_algebra::{
-    AffineAlign, BicyclicDyck, ComputeBackend, CopyMonoid, DfaEndo as AlgebraDfaEndo, EulerMonoid,
-    LexEndo16, Monoid, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic,
+    AffineAlign, BicyclicDyck, ComputeBackend, CopyMonoid, EulerMonoid, LexEndo16, Monoid,
+    ParallelCpuBackend, PolyHashEndo64, ProductBicyclic,
 };
-use gpucc_ir::lexer::DfaEndo;
 use gpucc_vk::device::{DeviceKind, PhysicalDeviceProbe, VulkanInstance};
 use gpucc_vk::engine::FusedFrontendOptions;
 use gpucc_vk::wave_batch::{
@@ -40,7 +39,6 @@ pub const DEFAULT_CODEC_PAR_GRAIN: usize = 131_072;
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct GrainTable {
     pub lex_endo16: usize,
-    pub dfa_endo: usize,
     pub affine_align: usize,
     pub bicyclic: usize,
     pub product_bicyclic: usize,
@@ -49,10 +47,9 @@ pub struct GrainTable {
 }
 
 impl GrainTable {
-    /// Crossover lengths measured on the NVIDIA GB10 (20 CPU cores, Vulkan 1.4.351).
+    /// Hardware defaults: gpucc-vk's lexical grain and GB10 crossover lengths for other monoids.
     pub const MEASURED_GB10: Self = Self {
         lex_endo16: DEFAULT_GPU_MIN_GRAIN,
-        dfa_endo: 131_072,
         affine_align: usize::MAX,
         bicyclic: usize::MAX,
         product_bicyclic: usize::MAX,
@@ -73,7 +70,6 @@ impl GrainTable {
     pub const fn uniform(grain: usize) -> Self {
         Self {
             lex_endo16: grain,
-            dfa_endo: grain,
             affine_align: grain,
             bicyclic: grain,
             product_bicyclic: grain,
@@ -93,7 +89,6 @@ impl GrainTable {
     pub const fn for_class(&self, class: MonoidClass) -> Option<usize> {
         match class {
             MonoidClass::LexEndo16 => Some(self.lex_endo16),
-            MonoidClass::DfaEndo => Some(self.dfa_endo),
             MonoidClass::AffineAlign => Some(self.affine_align),
             MonoidClass::Bicyclic => Some(self.bicyclic),
             MonoidClass::ProductBicyclic => Some(self.product_bicyclic),
@@ -328,7 +323,6 @@ impl KernelDispatch {
     fn grain(self, table: &GrainTable) -> usize {
         match self {
             Self::LexEndo16 | Self::AlgebraDfaEndo => table.lex_endo16,
-            Self::DfaEndo => table.dfa_endo,
             Self::AffineAlign => table.affine_align,
             Self::Bicyclic => table.bicyclic,
             Self::ProductBicyclic => table.product_bicyclic,
@@ -673,9 +667,6 @@ impl HybridBackend {
                 let src = M::as_dfa_endo_slice(items).expect("M == gpucc_algebra::DfaEndo");
                 self.scan_algebra_dfa(engine, src, shape).map(cast_owned)
             }
-            KernelDispatch::DfaEndo => self
-                .scan_elementwise::<M, DfaEndo>(engine, items, shape)
-                .map(cast_owned),
             KernelDispatch::AffineAlign => {
                 let src = M::as_affine_align_slice(items).expect("M == AffineAlign");
                 self.scan_direct_pod::<M, AffineAlign>(engine, src, shape, affine_slice_in_domain)
@@ -714,13 +705,7 @@ impl HybridBackend {
     }
 
     pub fn fused_wave_gpu_min_grain(&self) -> usize {
-        match self.inner.config.grain {
-            GrainPolicy::Fixed(table) => table.dfa_endo.min(table.lex_endo16),
-            GrainPolicy::MeasuredForDevice => match self.vulkan_device().map(|p| p.device_kind) {
-                Some(DeviceKind::Cpu) | None => usize::MAX,
-                Some(_) => DEFAULT_GPU_MIN_GRAIN,
-            },
-        }
+        self.inner.grain.lex_endo16
     }
 
     pub fn fused_frontend_multi_tu_wave(
@@ -871,9 +856,9 @@ impl HybridBackend {
     fn scan_algebra_dfa(
         &self,
         engine: &VulkanComputeEngine,
-        src: &[AlgebraDfaEndo],
+        src: &[gpucc_algebra::DfaEndo],
         shape: Shape,
-    ) -> Result<Scanned<AlgebraDfaEndo>, Route> {
+    ) -> Result<Scanned<gpucc_algebra::DfaEndo>, Route> {
         let n = src.len();
         if u32::try_from(n).is_err() {
             return Err(Route::CpuOutsideDomain);
@@ -892,7 +877,7 @@ impl HybridBackend {
 
         let decode_started = Instant::now();
         let scanned = &lease.buffer().as_slice()[..n];
-        let result = collect_shape(n, shape, 1, &|i| Some(AlgebraDfaEndo(scanned[i])))
+        let result = collect_shape(n, shape, 1, &|i| Some(gpucc_algebra::DfaEndo(scanned[i])))
             .ok_or(Route::CpuOutsideDomain)?;
         self.inner
             .stats
@@ -900,7 +885,7 @@ impl HybridBackend {
         Ok(result)
     }
 
-    /// Thin adapter scan for IR monoids with distinct wire layouts (`lexer::DfaEndo` `[u8; 16]`, `EulerMonoid`).
+    /// Thin adapter scan for monoids with distinct wire layouts (`EulerMonoid`).
     fn scan_elementwise<M, K>(
         &self,
         engine: &VulkanComputeEngine,
@@ -1149,12 +1134,8 @@ mod tests {
             Some(KernelDispatch::LexEndo16)
         );
         assert_eq!(
-            KernelDispatch::of::<AlgebraDfaEndo>(),
+            KernelDispatch::of::<gpucc_algebra::DfaEndo>(),
             Some(KernelDispatch::AlgebraDfaEndo)
-        );
-        assert_eq!(
-            KernelDispatch::of::<DfaEndo>(),
-            Some(KernelDispatch::DfaEndo)
         );
         assert_eq!(
             KernelDispatch::of::<AffineAlign>(),

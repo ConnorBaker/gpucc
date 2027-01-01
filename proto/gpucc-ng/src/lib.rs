@@ -22,8 +22,6 @@
 pub mod daemon;
 pub mod toolchain;
 
-pub use gpucc_fe::gnu_norm;
-
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -41,8 +39,8 @@ use gpucc_driver::{
     build_fatbin_container, device_link_rdc_elf_objects, format_depfile,
     link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
 };
-use gpucc_fe::gnu_norm::render_asm_tokens_to_text;
-use gpucc_fe::{Language, NormalizeOptions, NormalizedIrSource, SourceMap};
+use gpucc_fe::gnu_norm::{NormalizedIrSource, render_asm_tokens_to_text};
+use gpucc_fe::{Language, NormalizeOptions, SourceMap};
 use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
 use gpucc_ir::cuda_abi::{

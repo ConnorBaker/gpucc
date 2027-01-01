@@ -837,7 +837,7 @@ fn execute_coalesced_wave(
         let outer_workers = ready_jobs.len().min(hw_threads).max(1);
         let inner_cpu_threads = (hw_threads / outer_workers).max(1);
         let per_tu_cpu = ParallelCpuBackend::with_threads(inner_cpu_threads);
-        let gpu_dfa_grain = backend.grain().dfa_endo;
+        let gpu_lex_grain = backend.grain().lex_endo16;
         let use_hal_for_single = ready_jobs.len() == 1;
 
         let compiled_outcomes: Vec<(usize, TuCompileResult)> =
@@ -853,7 +853,7 @@ fn execute_coalesced_wave(
                             #[cfg(test)]
                             maybe_trigger_test_panic(3, &src_label);
                             let use_hal = use_hal_for_single
-                                || (backend.is_vulkan() && ready.prescan_len >= gpu_dfa_grain);
+                                || (backend.is_vulkan() && ready.prescan_len >= gpu_lex_grain);
                             if use_hal {
                                 compile_daemon_job(ready, &**backend)
                             } else {

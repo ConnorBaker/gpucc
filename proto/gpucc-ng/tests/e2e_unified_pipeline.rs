@@ -173,10 +173,11 @@ int compute_from_tu2(int v) {
 
     // 1. Build native AArch64 executable + embedded multi-SM CUDA `.nv_fatbin` (`sm_89` + `sm_90`)
     //    with zero intermediate `.o` files on disk (`SealedMemfd`) AND zero-copy Vulkan UnifiedBuffer prescan!
-    let vk_available = gpucc_vk::device::VulkanInstance::new()
-        .and_then(|i| i.probe_devices())
-        .map(|devs| devs.iter().any(|d| d.supports_gpucc_bda_compute()))
-        .unwrap_or(false);
+    let vk_available = !common::pure_sandbox()
+        && gpucc_vk::device::VulkanInstance::new()
+            .and_then(|i| i.probe_devices())
+            .map(|devs| devs.iter().any(|d| d.supports_gpucc_bda_compute()))
+            .unwrap_or(false);
 
     let cli_args = vec![
         "--target=aarch64".to_string(),
@@ -221,6 +222,8 @@ int compute_from_tu2(int v) {
     assert!(dep_path.is_file(), "expected -MMD depfile to be written");
     if vk_available {
         assert!(report.vulkan_prescan_bytes > 400);
+    } else {
+        assert_eq!(report.vulkan_prescan_bytes, 0);
     }
 
     let st = report.link_stats.as_ref().expect("link stats");

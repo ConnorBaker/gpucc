@@ -3,17 +3,17 @@
 //! and 8-thread concurrent `ComputeBackend` + `fused_frontend_multi_tu_wave` execution under
 //! `VK_LAYER_KHRONOS_validation` + `VK_LAYER_VALIDATE_SYNC=1`).
 
+use gpucc_algebra::{
+    ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
+    SequentialBackend,
+};
 use gpucc_hal::{
     DeviceKind, GrainPolicy, GrainTable, HalConfig, HybridBackend, MonoidClass, Route,
     SelectionEnv, WaveBackend, WaveDevicePreference,
 };
-use gpucc_ir::algebra::{
-    ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
-    SequentialBackend,
-};
 use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic};
 use gpucc_ir::layout_euler::{AffineAlign, EulerMonoid};
-use gpucc_ir::lexer::{DfaEndo, TokKind};
+use gpucc_ir::lexer::{N_STATES, TokKind, lex_endo_from_bytes};
 use gpucc_ir::liveness::{LivenessTransfer, VRegBitSet};
 use gpucc_vk::monoid::{cpu_lex_cpp20_source_states, lex_state};
 use gpucc_vk::wave_batch::{AdaptiveWaveEngine, cpu_code_only_dyck_summaries};
@@ -118,10 +118,10 @@ impl Rng {
     }
 }
 
-fn sample_dfa(rng: &mut Rng) -> DfaEndo {
+fn sample_ir_lexer(rng: &mut Rng) -> LexEndo16 {
     const B: &[u8] = b"/*\"'\\\nR(x)01{}+-";
     let p = |r: &mut Rng| B[r.below(B.len() as u64) as usize];
-    DfaEndo::from_bytes(p(rng), Some(p(rng)), Some(p(rng)))
+    lex_endo_from_bytes(p(rng), Some(p(rng)), Some(p(rng)))
 }
 
 fn sample_lex_endo16(rng: &mut Rng) -> LexEndo16 {
@@ -255,8 +255,10 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
                 if codec_grain == 1 && len > 257 {
                     continue;
                 }
-                verify_compute_backend_methods(&label, &hal, len, sample_lex_endo16);
-                verify_compute_backend_methods(&label, &hal, len, sample_dfa);
+                verify_compute_backend_methods(&label, &hal, len, sample_ir_lexer);
+                verify_compute_backend_methods(&label, &hal, len, |r| {
+                    gpucc_algebra::DfaEndo(sample_lex_endo16(r))
+                });
                 verify_compute_backend_methods(&label, &hal, len, sample_affine);
                 verify_compute_backend_methods(&label, &hal, len, sample_bicyclic);
                 verify_compute_backend_methods(&label, &hal, len, sample_product);
@@ -277,21 +279,27 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
             if hal.is_vulkan() {
                 for gpu_class in [
                     MonoidClass::LexEndo16,
-                    MonoidClass::DfaEndo,
                     MonoidClass::AffineAlign,
                     MonoidClass::Bicyclic,
                     MonoidClass::ProductBicyclic,
                     MonoidClass::PolyHashEndo64,
                     MonoidClass::EulerMonoid,
                 ] {
-                    // `len == 0` (3 scan calls) takes CpuBelowGrain; every non-empty length runs on Gpu!
+                    // The packed lexer and algebra's transparent wrapper share one class.
+                    let per_len = if gpu_class == MonoidClass::LexEndo16 {
+                        6
+                    } else {
+                        3
+                    };
+                    let nonempty = if codec_grain == 1 { 5 } else { 6 };
                     assert_eq!(
                         stats.class(gpu_class).calls(Route::CpuBelowGrain),
-                        3,
+                        per_len,
                         "{label} {gpu_class:?}:\n{stats}"
                     );
-                    assert!(
-                        stats.class(gpu_class).calls(Route::Gpu) >= 15,
+                    assert_eq!(
+                        stats.class(gpu_class).calls(Route::Gpu),
+                        per_len * nonempty,
                         "{label} {gpu_class:?}:\n{stats}"
                     );
                 }
@@ -359,7 +367,7 @@ fn trap5_eight_threads_sharing_one_hybrid_backend_scans_and_fused_waves() {
                         let len = edge_lens[(t * 3 + r) % edge_lens.len()];
                         let tag = format!("{dev_name} [T{t} R{r} len={len}]");
 
-                        verify_compute_backend_methods(&tag, &hal, len, sample_dfa);
+                        verify_compute_backend_methods(&tag, &hal, len, sample_ir_lexer);
                         verify_compute_backend_methods(&tag, &hal, len, sample_affine);
                         verify_compute_backend_methods(&tag, &hal, len, sample_bicyclic);
                         verify_compute_backend_methods(&tag, &hal, len, sample_product);
@@ -502,7 +510,7 @@ fn run_hal_trap3_fallback_assertions() {
     // 1. Verify `ComputeBackend::inclusive_scan` and `exclusive_scan_with_total` route cleanly to
     // the multi-core CPU backend across all mapped + unmapped monoids at multi-core size (`33,333`).
     let n = 33_333usize;
-    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_dfa);
+    verify_compute_backend_methods("trap3_fallback", &hal, n, sample_ir_lexer);
     verify_compute_backend_methods("trap3_fallback", &hal, n, sample_affine);
     verify_compute_backend_methods("trap3_fallback", &hal, n, sample_bicyclic);
     verify_compute_backend_methods("trap3_fallback", &hal, n, sample_product);
@@ -610,85 +618,74 @@ fn trap3_missing_loader_and_broken_icd_seamlessly_fallback_to_rayon_cpu_in_hal()
 }
 
 #[test]
-fn trap4_dfa_endo_nibble_codec_preserves_9_and_16_states_and_rejects_out_of_domain() {
+fn trap4_lex_endo16_preserves_9_and_16_state_scans_at_unaligned_tails() {
     let _vk_guard = lock_vk_test();
-    use gpucc_hal::codec::KernelMonoid;
-    use gpucc_ir::lexer::N_STATES;
-    use gpucc_vk::LexEndo16;
-
     assert_eq!(N_STATES, 16);
-    assert_eq!(DfaEndo::identity().to_wire(), Some(LexEndo16::IDENTITY));
-
-    // 1. Exercise both the nine-state subset and the full sixteen-state domain.
-    // Vary the offset so every slot takes every output in its respective range.
+    // Vary the offset so every nibble takes every value in its respective domain.
     let make_endos = |states: u8, stride: u8| {
         (0..states)
-            .map(|s| DfaEndo {
-                table: std::array::from_fn(|q| (q as u8 * stride + s) % states),
+            .map(|s| {
+                let mut endo = LexEndo16::IDENTITY;
+                for q in 0..N_STATES as u8 {
+                    let dst = (q * stride + s) % states;
+                    endo = endo.with_override(q, dst);
+                }
+                for q in 0..N_STATES as u8 {
+                    assert_eq!(endo.eval(q), (q * stride + s) % states);
+                }
+                endo
             })
             .collect::<Vec<_>>()
     };
-    let nine_state_endos = make_endos(9, 1);
-    let full_state_endos = make_endos(N_STATES as u8, 3);
-    let endos = nine_state_endos.iter().chain(&full_state_endos);
+    let nine = make_endos(9, 1);
+    let full = make_endos(16, 3);
+    let endos = nine.iter().chain(&full);
     for a in endos.clone() {
-        let wa = a.to_wire().unwrap();
-        for (q, &dst) in a.table.iter().enumerate() {
-            assert_eq!(wa.eval(q as u8), dst);
-        }
-        assert_eq!(DfaEndo::decode(wa), Some(*a));
         for b in endos.clone() {
             let ab = a.combine(b);
-            let wire = wa.combine(&b.to_wire().unwrap());
-            assert_eq!(ab.to_wire(), Some(wire));
-            assert_eq!(DfaEndo::decode(wire), Some(ab));
+            for q in 0..N_STATES as u8 {
+                assert_eq!(ab.eval(q), b.eval(a.eval(q)));
+            }
         }
     }
 
-    // 2. Exhaustive out-of-domain state validation (`N_STATES..=255` at every table slot) rejects
-    // safely (`None`) with zero UB, shift overflow, or out-of-bounds indexing!
-    for pos in 0..N_STATES {
-        for bad_state in (N_STATES as u8)..=255 {
-            let mut bad = DfaEndo::identity();
-            bad.table[pos] = bad_state;
-            assert_eq!(
-                bad.to_wire(),
-                None,
-                "DfaEndo with out-of-range state {bad_state} at slot {pos} must return None"
-            );
-        }
-    }
-
-    // 3. Scan both `0..9`-only and `0..N_STATES` `DfaEndo` streams at unaligned tail lengths
-    // (`1`, `3`, `7`, `257`, `1,029`) across NVIDIA GB10, Mesa `lavapipe`, and `ForceCpu`!
+    // All u64 words are in-domain, including a transition to state 15 in every slot.
     for (dev_name, hal) in build_backends(GrainPolicy::all_zero(), 64) {
-        for &len in &[1usize, 3, 7, 257, 1_029] {
-            let seq9: Vec<DfaEndo> = (0..len)
-                .map(|i| nine_state_endos[(i * 5 + 1) % nine_state_endos.len()])
-                .collect();
-            assert_eq!(
-                ComputeBackend::inclusive_scan(&hal, &seq9),
-                SequentialBackend.inclusive_scan(&seq9),
-                "{dev_name} 9-state DfaEndo scan len={len}"
-            );
-            let seq16: Vec<DfaEndo> = (0..len)
-                .map(|i| full_state_endos[(i * 7 + 3) % full_state_endos.len()])
-                .collect();
-            assert_eq!(
-                ComputeBackend::inclusive_scan(&hal, &seq16),
-                SequentialBackend.inclusive_scan(&seq16),
-                "{dev_name} 16-state DfaEndo scan len={len}"
-            );
+        let route = if hal.is_vulkan() {
+            Route::Gpu
+        } else {
+            Route::CpuNoDevice
+        };
+        for len in [1usize, 3, 7, 257, 1_029] {
+            for (actions, stride, offset) in [(&nine, 5, 1), (&full, 7, 3)] {
+                let seq: Vec<LexEndo16> = (0..len)
+                    .map(|i| actions[(i * stride + offset) % actions.len()])
+                    .collect();
+                assert_eq!(
+                    hal.inclusive_scan(&seq),
+                    SequentialBackend.inclusive_scan(&seq),
+                    "{dev_name} {}-state scan len={len}",
+                    actions.len()
+                );
+            }
         }
+        assert_eq!(
+            hal.inclusive_scan(&[LexEndo16(u64::MAX)]),
+            [LexEndo16::constant(15)]
+        );
+        let stats = hal.stats();
+        assert_eq!(
+            stats.class(MonoidClass::LexEndo16).calls(route),
+            11,
+            "{dev_name}: {stats}"
+        );
     }
 }
 
 #[test]
 fn trap1_direct_pod_cpu_vs_spirv_bit_exactness_64bit_affine_dyck_field_order_and_poly_hash() {
     let _vk_guard = lock_vk_test();
-    use gpucc_algebra::{
-        CondMaskMonoid, DfaEndo as AlgebraDfaEndo, LivenessGenKill,
-    };
+    use gpucc_algebra::{CondMaskMonoid, LivenessGenKill};
 
     let aligns = [1u32, 2, 4, 8, 16, 64, 4096, 1u32 << 31];
     let big_sizes = [
@@ -817,8 +814,11 @@ fn trap1_direct_pod_cpu_vs_spirv_bit_exactness_64bit_affine_dyck_field_order_and
         // 1D. Arbitrary 64-bit `LexEndo16` & `gpucc_algebra::DfaEndo` plus CPU-routed
         // `CondMaskMonoid` & `LivenessGenKill`:
         let raw_lex: Vec<LexEndo16> = (0..1025).map(|_| LexEndo16(rng.next())).collect();
-        let raw_alg_dfa: Vec<AlgebraDfaEndo> =
-            raw_lex.iter().copied().map(AlgebraDfaEndo).collect();
+        let raw_alg_dfa: Vec<gpucc_algebra::DfaEndo> = raw_lex
+            .iter()
+            .copied()
+            .map(gpucc_algebra::DfaEndo)
+            .collect();
         assert_eq!(
             ComputeBackend::inclusive_scan(&hal, &raw_lex),
             SequentialBackend.inclusive_scan(&raw_lex),
@@ -850,9 +850,8 @@ fn trap1_direct_pod_cpu_vs_spirv_bit_exactness_64bit_affine_dyck_field_order_and
 #[test]
 fn trap3_heterogeneous_pooled_unified_buffer_reuse_across_monoid_sizes_and_edge_lengths() {
     let _vk_guard = lock_vk_test();
-    use gpucc_algebra::DfaEndo as AlgebraDfaEndo;
 
-    // Exercise back-to-back scans alternating 8B -> 16B -> 8B -> 16B -> 14B -> 24B -> 8B monoids
+    // Exercise back-to-back scans alternating 8B -> 16B -> 8B -> 16B -> 8B -> 8B -> 24B -> 8B monoids
     // across all edge lengths (first descending from 65_537 so large pooled UnifiedBuffers and
     // multi-level GPU spine arenas carry stale tail words into smaller unaligned scans, then ascending!).
     const LENS_DESC_ASC: &[usize] = &[
@@ -868,9 +867,9 @@ fn trap3_heterogeneous_pooled_unified_buffer_reuse_across_monoid_sizes_and_edge_
             verify_compute_backend_methods(&tag, &hal, len, sample_affine); // 16 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_bicyclic); // 8 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_poly_hash); // 16 B direct
-            verify_compute_backend_methods(&tag, &hal, len, sample_dfa); // 16 B -> 8 B
+            verify_compute_backend_methods(&tag, &hal, len, sample_ir_lexer); // 8 B direct (IR lexer)
             verify_compute_backend_methods(&tag, &hal, len, |r| {
-                AlgebraDfaEndo(sample_lex_endo16(r))
+                gpucc_algebra::DfaEndo(sample_lex_endo16(r))
             }); // 8 B transparent
             verify_compute_backend_methods(&tag, &hal, len, sample_product); // 24 B -> 3x8 B
             verify_compute_backend_methods(&tag, &hal, len, sample_euler); // 8 B -> 16 B
