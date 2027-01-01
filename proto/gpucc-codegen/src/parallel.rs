@@ -367,7 +367,13 @@ pub fn assemble_module_artifacts(
 fn append_arch_nop_padding(buf: &mut Vec<u8>, isa_id: IsaId, mut pad_bytes: usize) {
     match isa_id {
         IsaId::AArch64 => {
-            // AArch64 `nop` (`0xD503_201F`, little-endian) for 4-byte multiples.
+            let misalign = buf.len() % 4;
+            if misalign != 0 {
+                let z = (4 - misalign).min(pad_bytes);
+                buf.resize(buf.len() + z, 0);
+                pad_bytes -= z;
+            }
+            // AArch64 `nop` (`0xD503_201F`, little-endian) for 4-byte-aligned multiples.
             const AARCH64_NOP: [u8; 4] = 0xD503_201Fu32.to_le_bytes();
             while pad_bytes >= 4 {
                 buf.extend_from_slice(&AARCH64_NOP);
@@ -379,6 +385,12 @@ fn append_arch_nop_padding(buf: &mut Vec<u8>, isa_id: IsaId, mut pad_bytes: usiz
             buf.resize(buf.len() + pad_bytes, 0x90); // 1-byte `nop`
         }
         IsaId::Riscv64 => {
+            let misalign = buf.len() % 4;
+            if misalign != 0 {
+                let z = (4 - misalign).min(pad_bytes);
+                buf.resize(buf.len() + z, 0);
+                pad_bytes -= z;
+            }
             // RV64I `addi x0, x0, 0` (`0x0000_0013`, little-endian).
             const RISCV_NOP: [u8; 4] = 0x0000_0013u32.to_le_bytes();
             while pad_bytes >= 4 {

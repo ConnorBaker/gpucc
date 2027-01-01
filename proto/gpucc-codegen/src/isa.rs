@@ -205,6 +205,14 @@ pub trait TargetIsa: Send + Sync + core::fmt::Debug {
     /// DWARF `.eh_frame` return-address column (`30` on AArch64, `16` (`RIP`) on x86-64, `1` on RISC-V).
     fn dwarf_ra_reg(&self) -> Option<u16>;
 
+    /// True if `reg` is an architectural GPR valid as a memory base register (`[base + disp]`).
+    fn is_valid_base_reg(&self, reg: PhysReg) -> bool;
+
+    /// True if `reg` is an architectural GPR valid as a scaled/unscaled memory index register
+    /// (e.g. `false` for `%rsp` (`PhysReg(4)`) in x86-64 SIB and `false` for `sp` (`PhysReg(31)`)
+    /// in AArch64 `[Xn, Xm, lsl #shift]` where `Rm == 31` encodes `xzr`).
+    fn is_valid_index_reg(&self, reg: PhysReg) -> bool;
+
     /// True if `[base + offset]` for an access of `access_bytes` can be encoded in a single memory
     /// instruction without materializing the offset into a scratch register.
     fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool;
@@ -212,6 +220,22 @@ pub trait TargetIsa: Send + Sync + core::fmt::Debug {
     /// True if `[base + (index << scale_shift) + offset]` is natively supported by a single load/store.
     fn supports_scaled_index(&self, scale_shift: u8, offset: i64, has_base: bool, access_bytes: u32)
     -> bool;
+
+    /// Validate a physical `[base + (index << scale_shift) + offset]` addressing mode, checking
+    /// both architectural register constraints (e.g. `%rsp` forbidden as x86-64 SIB index, `sp`
+    /// forbidden as AArch64 register-offset index) and immediate/scale encoding bounds.
+    fn valid_phys_scaled_index(
+        &self,
+        base: Option<PhysReg>,
+        index: PhysReg,
+        scale_shift: u8,
+        offset: i64,
+        access_bytes: u32,
+    ) -> bool {
+        base.is_none_or(|b| self.is_valid_base_reg(b))
+            && self.is_valid_index_reg(index)
+            && self.supports_scaled_index(scale_shift, offset, base.is_some(), access_bytes)
+    }
 
     /// Validate internal disjointness and ABI invariants of this descriptor.
     fn validate(&self) -> Result<(), String> {
@@ -290,6 +314,23 @@ pub trait TargetIsa: Send + Sync + core::fmt::Debug {
                     "{}: reserved architectural GPR {:?} overlaps allocatable/scratch pool",
                     self.name(),
                     reserved
+                ));
+            }
+        }
+
+        for &r in self.caller_saved_gprs().iter().chain(self.callee_saved_gprs()) {
+            if !self.is_valid_base_reg(r) {
+                return Err(format!(
+                    "{}: allocatable GPR {:?} is not a valid base register",
+                    self.name(),
+                    r
+                ));
+            }
+            if self.supports_scaled_index(0, 0, true, 8) && !self.is_valid_index_reg(r) {
+                return Err(format!(
+                    "{}: allocatable GPR {:?} is forbidden as a scaled-index register",
+                    self.name(),
+                    r
                 ));
             }
         }
@@ -718,11 +759,23 @@ impl TargetIsa for AArch64Isa {
         Some(dwarf_aarch64::LR)
     }
 
+    fn is_valid_base_reg(&self, reg: PhysReg) -> bool {
+        reg.0 <= 31
+    }
+
+    fn is_valid_index_reg(&self, reg: PhysReg) -> bool {
+        // In AArch64 `[Xn|SP, Xm, lsl #shift]`, `Rm == 31` encodes `XZR`, never `SP`!
+        reg.0 < 31
+    }
+
     fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool {
+        if !matches!(access_bytes, 1 | 2 | 4 | 8 | 16) {
+            return false;
+        }
         if (-256..=255).contains(&offset) {
             return true; // unscaled 9-bit signed `ldur` / `stur`
         }
-        if offset >= 0 && access_bytes.is_power_of_two() && (1..=16).contains(&access_bytes) {
+        if offset >= 0 {
             let scale = i64::from(access_bytes);
             if offset % scale == 0 && (offset / scale) <= 4095 {
                 return true; // unsigned 12-bit scaled `ldr` / `str [Xn, #imm12 * scale]`
@@ -738,9 +791,10 @@ impl TargetIsa for AArch64Isa {
         has_base: bool,
         access_bytes: u32,
     ) -> bool {
-        // AArch64 `[Xn, Xm, lsl #shift]` requires a base register, zero displacement, and
-        // either unscaled `shift == 0` or `1 << shift == access_bytes`.
-        has_base
+        // AArch64 `[Xn, Xm, lsl #shift]` requires a valid access width, a base register, zero
+        // displacement, and either unscaled `shift == 0` or `1 << shift == access_bytes`.
+        matches!(access_bytes, 1 | 2 | 4 | 8 | 16)
+            && has_base
             && offset == 0
             && (scale_shift == 0
                 || (scale_shift <= 4 && (1u32 << u32::from(scale_shift)) == access_bytes))
@@ -999,8 +1053,19 @@ impl TargetIsa for X86_64Isa {
         Some(dwarf_x86_64::RA)
     }
 
-    fn valid_base_offset(&self, offset: i64, _access_bytes: u32) -> bool {
-        i32::try_from(offset).is_ok()
+    fn is_valid_base_reg(&self, reg: PhysReg) -> bool {
+        reg.0 < 16
+    }
+
+    fn is_valid_index_reg(&self, reg: PhysReg) -> bool {
+        // In x86-64 SIB encoding, `REX.X = 0, index = 0b100` (`PhysReg(4)` = `%rsp`) encodes
+        // "no index register" — `%rsp` can NEVER be used as an index register (whereas `%r12`
+        // `PhysReg(12)` has `REX.X = 1, index = 0b100` and IS valid).
+        reg.0 < 16 && reg != x86_64_reg::RSP
+    }
+
+    fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool {
+        matches!(access_bytes, 1 | 2 | 4 | 8 | 16) && i32::try_from(offset).is_ok()
     }
 
     fn supports_scaled_index(
@@ -1008,11 +1073,13 @@ impl TargetIsa for X86_64Isa {
         scale_shift: u8,
         offset: i64,
         _has_base: bool,
-        _access_bytes: u32,
+        access_bytes: u32,
     ) -> bool {
         // x86-64 SIB `disp32(%base, %index, 1|2|4|8)` supports `scale_shift in 0..=3` with or
         // without a base register and any signed 32-bit displacement.
-        scale_shift <= 3 && i32::try_from(offset).is_ok()
+        matches!(access_bytes, 1 | 2 | 4 | 8 | 16)
+            && scale_shift <= 3
+            && i32::try_from(offset).is_ok()
     }
 }
 
@@ -1247,9 +1314,17 @@ impl TargetIsa for NvptxIsa {
         None
     }
 
-    fn valid_base_offset(&self, offset: i64, _access_bytes: u32) -> bool {
+    fn is_valid_base_reg(&self, reg: PhysReg) -> bool {
+        reg.0 <= 63
+    }
+
+    fn is_valid_index_reg(&self, _reg: PhysReg) -> bool {
+        false
+    }
+
+    fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool {
         // PTX `ld.global.u64 %rd, [%base + imm32]` supports signed 32-bit byte offsets.
-        i32::try_from(offset).is_ok()
+        matches!(access_bytes, 1 | 2 | 4 | 8 | 16) && i32::try_from(offset).is_ok()
     }
 
     fn supports_scaled_index(
@@ -1479,9 +1554,17 @@ impl TargetIsa for Riscv64Isa {
         Some(1)
     }
 
-    fn valid_base_offset(&self, offset: i64, _access_bytes: u32) -> bool {
+    fn is_valid_base_reg(&self, reg: PhysReg) -> bool {
+        reg.0 <= 31
+    }
+
+    fn is_valid_index_reg(&self, _reg: PhysReg) -> bool {
+        false
+    }
+
+    fn valid_base_offset(&self, offset: i64, access_bytes: u32) -> bool {
         // RV64I signed 12-bit immediate `imm12(rs1)`.
-        (-2048..=2047).contains(&offset)
+        matches!(access_bytes, 1 | 2 | 4 | 8 | 16) && (-2048..=2047).contains(&offset)
     }
 
     fn supports_scaled_index(

@@ -89,6 +89,17 @@ impl KnownBits {
         }
     }
 
+    /// Mask/zero-extend known-bit information to `width` (clearing `known_ones` above `width` and
+    /// marking all bits above `width` as `known_zeros`).
+    #[inline]
+    pub const fn truncate_to(self, width: IntWidth) -> Self {
+        let m = width.mask();
+        Self {
+            known_zeros: (self.known_zeros & m) | (!m),
+            known_ones: self.known_ones & m,
+        }
+    }
+
     /// Returns `Some(c)` when every bit within `width` is statically known.
     #[inline]
     pub const fn as_const(self, width: IntWidth) -> Option<i64> {
@@ -183,18 +194,20 @@ impl KnownBits {
     #[inline]
     pub const fn add(self, rhs: Self, width: IntWidth) -> Self {
         let m = width.mask();
+        let lhs = self.truncate_to(width);
+        let rhs = rhs.truncate_to(width);
         // When no bit position can be 1 in both operands, carry is identically 0 (`a + b == a | b`).
-        if ((self.known_zeros | rhs.known_zeros) & m) == m {
-            return self.bit_or(rhs);
+        if ((lhs.known_zeros | rhs.known_zeros) & m) == m {
+            return lhs.bit_or(rhs);
         }
         let possible_sum_max =
-            ((!self.known_zeros) & m).wrapping_add((!rhs.known_zeros) & m);
+            ((!lhs.known_zeros) & m).wrapping_add((!rhs.known_zeros) & m);
         let possible_sum_min =
-            (self.known_ones & m).wrapping_add(rhs.known_ones & m);
-        let carries_max = possible_sum_max ^ ((!self.known_zeros) & m) ^ ((!rhs.known_zeros) & m);
-        let carries_min = possible_sum_min ^ (self.known_ones & m) ^ (rhs.known_ones & m);
+            (lhs.known_ones & m).wrapping_add(rhs.known_ones & m);
+        let carries_max = possible_sum_max ^ ((!lhs.known_zeros) & m) ^ ((!rhs.known_zeros) & m);
+        let carries_min = possible_sum_min ^ (lhs.known_ones & m) ^ (rhs.known_ones & m);
         let uncertain_carry = (carries_max ^ carries_min) & m;
-        let uncertain_lhs = (!(self.known_zeros | self.known_ones)) & m;
+        let uncertain_lhs = (!(lhs.known_zeros | lhs.known_ones)) & m;
         let uncertain_rhs = (!(rhs.known_zeros | rhs.known_ones)) & m;
         let uncertain = uncertain_carry | uncertain_lhs | uncertain_rhs;
         let sample = possible_sum_min & m;
@@ -328,7 +341,7 @@ pub struct RewriteResult {
 enum ExprDef {
     Unknown,
     Const(i64, IntWidth),
-    Copy(u32),
+    Copy { src: u32, width: IntWidth },
     AddConst { base: u32, imm: i64, width: IntWidth },
     AddReg { lhs: u32, rhs: u32, width: IntWidth },
     SubReg { lhs: u32, rhs: u32, width: IntWidth },
@@ -339,6 +352,25 @@ enum ExprDef {
     ShlConst { base: u32, shift: u32, width: IntWidth },
     LShrConst { base: u32, shift: u32, width: IntWidth },
     AShrConst { base: u32, shift: u32, width: IntWidth },
+}
+
+#[inline]
+fn can_chase_copy(
+    src: u32,
+    copy_width: IntWidth,
+    consumer_width: IntWidth,
+    kb_ref: &[KnownBits],
+) -> bool {
+    if copy_width == IntWidth::I64 || consumer_width == IntWidth::I32 {
+        return true;
+    }
+    // `copy_width == IntWidth::I32` consumed at `IntWidth::I64`: an `I32` copy zero-extends
+    // `src` (`src & 0xFFFF_FFFF`), so forwarding `src` to a 64-bit consumer is sound iff `src`'s
+    // upper 32 bits are already provably zero!
+    const HIGH_32: u64 = !0xFFFF_FFFFu64;
+    kb_ref
+        .get(src as usize)
+        .is_some_and(|k| (k.known_zeros & HIGH_32) == HIGH_32)
 }
 
 /// Run the terminating ISLE-inspired algebraic peephole, strength-reduction, [`KnownBits`],
@@ -397,12 +429,21 @@ pub fn rewrite_function(
     let mut out = Vec::with_capacity(insts.len() + 8);
     let mut stats = RewriteStats::default();
 
-    let resolve_copy = |mut v: u32, defs_ref: &[ExprDef], stats_ref: &mut RewriteStats| -> u32 {
+    let resolve_copy = |mut v: u32,
+                        consumer_width: IntWidth,
+                        defs_ref: &[ExprDef],
+                        kb_ref: &[KnownBits],
+                        stats_ref: &mut RewriteStats|
+     -> u32 {
         let mut hops = 0usize;
         let limit = defs_ref.len();
         while (v as usize) < defs_ref.len() && hops < limit {
-            if let ExprDef::Copy(src) = defs_ref[v as usize] {
-                if src == v {
+            if let ExprDef::Copy {
+                src,
+                width: copy_width,
+            } = defs_ref[v as usize]
+            {
+                if src == v || !can_chase_copy(src, copy_width, consumer_width, kb_ref) {
                     break;
                 }
                 v = src;
@@ -448,9 +489,9 @@ pub fn rewrite_function(
             access_bytes,
         } = inst.op
         {
-            let v = resolve_copy(val, &defs, &mut stats);
-            let resolved_addr = resolve_addr_copies(addr, &defs, &mut stats);
-            let combined = combine_addr_mode_internal(resolved_addr, access_bytes, &defs, isa);
+            let v = resolve_copy(val, width, &defs, &kb, &mut stats);
+            let resolved_addr = resolve_addr_copies(addr, &defs, &kb, &mut stats);
+            let combined = combine_addr_mode_internal(resolved_addr, access_bytes, &defs, &kb, isa);
             if combined != resolved_addr {
                 stats.addr_modes_combined += 1;
             }
@@ -498,8 +539,8 @@ pub fn rewrite_function(
             kb_ref
                 .get(v as usize)
                 .copied()
-                .filter(|k| (k.known_zeros | k.known_ones) != 0)
-                .unwrap_or_else(|| KnownBits::unknown(width))
+                .unwrap_or(KnownBits::UNKNOWN)
+                .truncate_to(width)
         };
 
         let rewritten_op = match inst.op {
@@ -511,7 +552,7 @@ pub fn rewrite_function(
                 RewriteOp::ConstInt(c)
             }
             RewriteOp::Copy(src0) => {
-                let s = resolve_copy(src0, &defs, &mut stats);
+                let s = resolve_copy(src0, width, &defs, &kb, &mut stats);
                 if let Some(c) = get_const(s, &defs, &kb) {
                     stats.constant_folds += 1;
                     RewriteOp::ConstInt(c)
@@ -520,8 +561,9 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Load { addr, access_bytes } => {
-                let resolved_addr = resolve_addr_copies(addr, &defs, &mut stats);
-                let combined = combine_addr_mode_internal(resolved_addr, access_bytes, &defs, isa);
+                let resolved_addr = resolve_addr_copies(addr, &defs, &kb, &mut stats);
+                let combined =
+                    combine_addr_mode_internal(resolved_addr, access_bytes, &defs, &kb, isa);
                 if combined != resolved_addr {
                     stats.addr_modes_combined += 1;
                 }
@@ -531,8 +573,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Add(raw_a, raw_b) => {
-                let mut a = resolve_copy(raw_a, &defs, &mut stats);
-                let mut b = resolve_copy(raw_b, &defs, &mut stats);
+                let mut a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let mut b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 // Canonicalize commutative constant to RHS (`0 + x -> x + 0`, `c + x -> x + c`).
                 if get_const(a, &defs, &kb).is_some() && get_const(b, &defs, &kb).is_none() {
                     core::mem::swap(&mut a, &mut b);
@@ -611,8 +653,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Sub(raw_a, raw_b) => {
-                let a = resolve_copy(raw_a, &defs, &mut stats);
-                let b = resolve_copy(raw_b, &defs, &mut stats);
+                let a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 if a == b {
                     stats.identities_simplified += 1;
                     RewriteOp::ConstInt(0)
@@ -684,8 +726,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Mul(raw_a, raw_b) => {
-                let mut a = resolve_copy(raw_a, &defs, &mut stats);
-                let mut b = resolve_copy(raw_b, &defs, &mut stats);
+                let mut a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let mut b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 if get_const(a, &defs, &kb).is_some() && get_const(b, &defs, &kb).is_none() {
                     core::mem::swap(&mut a, &mut b);
                 }
@@ -724,8 +766,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::UDiv(raw_a, raw_b) => {
-                let a = resolve_copy(raw_a, &defs, &mut stats);
-                let b = resolve_copy(raw_b, &defs, &mut stats);
+                let a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 match (get_const(a, &defs, &kb), get_const(b, &defs, &kb)) {
                     (Some(ca), Some(cb)) if width.to_unsigned(cb) != 0 => {
                         stats.constant_folds += 1;
@@ -757,8 +799,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::URem(raw_a, raw_b) => {
-                let a = resolve_copy(raw_a, &defs, &mut stats);
-                let b = resolve_copy(raw_b, &defs, &mut stats);
+                let a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 match (get_const(a, &defs, &kb), get_const(b, &defs, &kb)) {
                     (Some(ca), Some(cb)) if width.to_unsigned(cb) != 0 => {
                         stats.constant_folds += 1;
@@ -800,8 +842,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::And(raw_a, raw_b) => {
-                let mut a = resolve_copy(raw_a, &defs, &mut stats);
-                let mut b = resolve_copy(raw_b, &defs, &mut stats);
+                let mut a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let mut b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 if a == b {
                     stats.identities_simplified += 1;
                     RewriteOp::Copy(a)
@@ -871,8 +913,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Or(raw_a, raw_b) => {
-                let mut a = resolve_copy(raw_a, &defs, &mut stats);
-                let mut b = resolve_copy(raw_b, &defs, &mut stats);
+                let mut a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let mut b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 if a == b {
                     stats.identities_simplified += 1;
                     RewriteOp::Copy(a)
@@ -933,8 +975,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Xor(raw_a, raw_b) => {
-                let mut a = resolve_copy(raw_a, &defs, &mut stats);
-                let mut b = resolve_copy(raw_b, &defs, &mut stats);
+                let mut a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let mut b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 if a == b {
                     stats.identities_simplified += 1;
                     RewriteOp::ConstInt(0)
@@ -1008,8 +1050,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::Shl(raw_a, raw_b) => {
-                let a = resolve_copy(raw_a, &defs, &mut stats);
-                let b = resolve_copy(raw_b, &defs, &mut stats);
+                let a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 match (get_const(a, &defs, &kb), get_const(b, &defs, &kb)) {
                     (Some(ca), Some(cb)) => {
                         stats.constant_folds += 1;
@@ -1060,8 +1102,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::LShr(raw_a, raw_b) => {
-                let a = resolve_copy(raw_a, &defs, &mut stats);
-                let b = resolve_copy(raw_b, &defs, &mut stats);
+                let a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 match (get_const(a, &defs, &kb), get_const(b, &defs, &kb)) {
                     (Some(ca), Some(cb)) => {
                         stats.constant_folds += 1;
@@ -1112,8 +1154,8 @@ pub fn rewrite_function(
                 }
             }
             RewriteOp::AShr(raw_a, raw_b) => {
-                let a = resolve_copy(raw_a, &defs, &mut stats);
-                let b = resolve_copy(raw_b, &defs, &mut stats);
+                let a = resolve_copy(raw_a, width, &defs, &kb, &mut stats);
+                let b = resolve_copy(raw_b, width, &defs, &kb, &mut stats);
                 match (get_const(a, &defs, &kb), get_const(b, &defs, &kb)) {
                     (Some(ca), Some(cb)) => {
                         stats.constant_folds += 1;
@@ -1175,7 +1217,7 @@ pub fn rewrite_function(
 
         if is_immutable_after_def {
             let (raw_def, new_kb) = classify_rewritten_def(rewritten_op, width, &defs, &kb);
-            let new_def = sanitize_def_operands(raw_def, &remaining_defs);
+            let new_def = sanitize_def_operands(raw_def, dst, &remaining_defs);
             // If `KnownBits` proves the entire output word is constant, fold directly to `ConstInt`!
             let final_op = if !matches!(rewritten_op, RewriteOp::ConstInt(_)) {
                 if let Some(c) = new_kb.as_const(width) {
@@ -1209,14 +1251,17 @@ pub fn rewrite_function(
     }
 }
 
-fn sanitize_def_operands(def: ExprDef, remaining_defs: &[u32]) -> ExprDef {
+fn sanitize_def_operands(def: ExprDef, dst: u32, remaining_defs: &[u32]) -> ExprDef {
+    // Reject both future-redefined operands (`remaining_defs[v] > 0`) AND self-referential
+    // in-place updates (`v == dst`, e.g. non-SSA `v0 = Add(v0, 5)` where `v0` just overwrote its
+    // pre-instruction value so `base: v0` would falsely point to `v0_new`!).
     let is_imm = |v: u32| -> bool {
-        (v as usize) >= remaining_defs.len() || remaining_defs[v as usize] == 0
+        v != dst && ((v as usize) >= remaining_defs.len() || remaining_defs[v as usize] == 0)
     };
     match def {
         ExprDef::Unknown | ExprDef::Const(_, _) => def,
-        ExprDef::Copy(s) => {
-            if is_imm(s) {
+        ExprDef::Copy { src, .. } => {
+            if is_imm(src) {
                 def
             } else {
                 ExprDef::Unknown
@@ -1256,8 +1301,8 @@ fn classify_rewritten_def(
     let get_kb = |v: u32| -> KnownBits {
         kb.get(v as usize)
             .copied()
-            .filter(|k| (k.known_zeros | k.known_ones) != 0)
-            .unwrap_or_else(|| KnownBits::unknown(width))
+            .unwrap_or(KnownBits::UNKNOWN)
+            .truncate_to(width)
     };
     let get_c = |v: u32| -> Option<i64> {
         if let Some(ExprDef::Const(c, w)) = defs.get(v as usize).copied() {
@@ -1276,7 +1321,7 @@ fn classify_rewritten_def(
                 KnownBits::from_const(width.to_unsigned(tc), width),
             )
         }
-        RewriteOp::Copy(src) => (ExprDef::Copy(src), get_kb(src)),
+        RewriteOp::Copy(src) => (ExprDef::Copy { src, width }, get_kb(src)),
         RewriteOp::Add(a, b) => {
             let k = get_kb(a).add(get_kb(b), width);
             let d = if let Some(c) = get_c(b) {
@@ -1404,13 +1449,18 @@ fn max_addr_vreg(addr: AddrMode) -> usize {
 fn resolve_addr_copies(
     addr: AddrMode,
     defs: &[ExprDef],
+    kb: &[KnownBits],
     stats: &mut RewriteStats,
 ) -> AddrMode {
     let chase = |mut v: u32, st: &mut RewriteStats| -> u32 {
         let mut hops = 0usize;
         while (v as usize) < defs.len() && hops < defs.len() {
-            if let ExprDef::Copy(src) = defs[v as usize] {
-                if src == v {
+            if let ExprDef::Copy {
+                src,
+                width: copy_width,
+            } = defs[v as usize]
+            {
+                if src == v || !can_chase_copy(src, copy_width, IntWidth::I64, kb) {
                     break;
                 }
                 v = src;
@@ -1447,6 +1497,7 @@ fn combine_addr_mode_internal(
     initial: AddrMode,
     access_bytes: u32,
     defs: &[ExprDef],
+    kb: &[KnownBits],
     isa: Option<&dyn TargetIsa>,
 ) -> AddrMode {
     let AddrMode::BaseOffset {
@@ -1462,7 +1513,10 @@ fn combine_addr_mode_internal(
     while (base as usize) < defs.len() && fuel > 0 {
         fuel -= 1;
         match defs[base as usize] {
-            ExprDef::Copy(src) if src != base => {
+            ExprDef::Copy {
+                src,
+                width: copy_width,
+            } if src != base && can_chase_copy(src, copy_width, IntWidth::I64, kb) => {
                 base = src;
             }
             ExprDef::AddConst {
@@ -1491,8 +1545,38 @@ fn combine_addr_mode_internal(
                 rhs,
                 width: IntWidth::I64,
             } => {
-                // Check `lhs + (rhs << k)` or `(lhs << k) + rhs` or unscaled `lhs + rhs` (`k = 0`).
-                if let Some((b_reg, idx_reg, shift)) = extract_base_and_scaled(lhs, rhs, defs) {
+                // Probe `lhs + (rhs << k)`, then `(lhs << k) + rhs`, then unscaled `lhs + rhs`
+                // (`k = 0`) against `isa.supports_scaled_index`, so an unsupported scale (e.g.
+                // `k = 4` on x86-64 or `k = 2` on an 8-byte AArch64 load) cleanly falls back to
+                // the other operand's scale or unscaled `[base + reg]`!
+                let mut candidates = [(0u32, 0u32, 0u8); 3];
+                let mut n_cand = 0usize;
+                if let Some(ExprDef::ShlConst {
+                    base: idx,
+                    shift,
+                    width: IntWidth::I64,
+                }) = defs.get(rhs as usize).copied()
+                {
+                    if shift <= 4 {
+                        candidates[n_cand] = (lhs, idx, shift as u8);
+                        n_cand += 1;
+                    }
+                }
+                if let Some(ExprDef::ShlConst {
+                    base: idx,
+                    shift,
+                    width: IntWidth::I64,
+                }) = defs.get(lhs as usize).copied()
+                {
+                    if shift <= 4 {
+                        candidates[n_cand] = (rhs, idx, shift as u8);
+                        n_cand += 1;
+                    }
+                }
+                candidates[n_cand] = (lhs, rhs, 0);
+                n_cand += 1;
+
+                for &(b_reg, idx_reg, shift) in &candidates[..n_cand] {
                     let ok = isa.is_none_or(|t| {
                         t.supports_scaled_index(shift, offset, true, access_bytes)
                     });
@@ -1512,7 +1596,8 @@ fn combine_addr_mode_internal(
                 width: IntWidth::I64,
             } if shift <= 3 => {
                 let s = shift as u8;
-                let ok = isa.is_some_and(|t| t.supports_scaled_index(s, offset, false, access_bytes));
+                let ok =
+                    isa.is_some_and(|t| t.supports_scaled_index(s, offset, false, access_bytes));
                 if ok {
                     return AddrMode::ScaledIndex {
                         base: None,
@@ -1527,30 +1612,6 @@ fn combine_addr_mode_internal(
     }
 
     AddrMode::BaseOffset { base, offset }
-}
-
-fn extract_base_and_scaled(lhs: u32, rhs: u32, defs: &[ExprDef]) -> Option<(u32, u32, u8)> {
-    if let Some(ExprDef::ShlConst {
-        base: idx,
-        shift,
-        width: IntWidth::I64,
-    }) = defs.get(rhs as usize).copied()
-    {
-        if shift <= 4 {
-            return Some((lhs, idx, shift as u8));
-        }
-    }
-    if let Some(ExprDef::ShlConst {
-        base: idx,
-        shift,
-        width: IntWidth::I64,
-    }) = defs.get(lhs as usize).copied()
-    {
-        if shift <= 4 {
-            return Some((rhs, idx, shift as u8));
-        }
-    }
-    Some((lhs, rhs, 0))
 }
 
 /// Standalone query combining an SSA pointer virtual register `ptr_vreg` into the richest valid

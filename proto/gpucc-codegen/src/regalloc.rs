@@ -18,7 +18,7 @@
 //!    `_Unwind_RaiseException`.
 
 use gpucc_algebra::{
-    ComputeBackend, LivenessTransfer, Monoid, Opposite, SequentialBackend, VRegBitSet, align_up,
+    ComputeBackend, LivenessTransfer, Opposite, SequentialBackend, VRegBitSet, align_up,
 };
 use gpucc_ehframe::{EhError, FrameUnwindPlan, PrologueOffsets};
 
@@ -142,8 +142,9 @@ pub fn analyze_cfg_liveness_with_backend<B: ComputeBackend>(
         .map(|b| b.is_eh_pad || (b.inst_len > 0 && insts[b.start_inst].is_eh_pad))
         .collect();
 
-    // Per-block inclusive prefix scans so mid-block throwing calls can project `EhPad` live-in
-    // backward to block entry even if a subsequent instruction in the same block redefines a vreg!
+    // Per-block exclusive prefix scans so mid-block throwing calls (`x = may_throw()`) project
+    // `EhPad` live-in backward from right BEFORE the call (without killing `x` via the call's own
+    // normal-return `defs`!) even if `x` or a later instruction in the same block redefines a vreg!
     let mut block_summaries = Vec::with_capacity(num_blocks);
     let mut block_call_prefixes: Vec<Vec<LivenessTransfer>> = Vec::with_capacity(num_blocks);
 
@@ -154,12 +155,11 @@ pub fn analyze_cfg_liveness_with_backend<B: ComputeBackend>(
             .iter()
             .any(|&s| s < num_blocks && block_is_eh_pad[s]);
         if has_eh_succ && b.inst_len > 0 {
-            let incl = backend.inclusive_scan(slice);
-            let summary = incl.last().cloned().unwrap_or_else(LivenessTransfer::identity);
+            let (excl, summary) = backend.exclusive_scan_with_total(slice);
             let mut call_pfxs = Vec::new();
             for k in 0..b.inst_len {
                 if insts[b.start_inst + k].is_call {
-                    call_pfxs.push(incl[k].clone());
+                    call_pfxs.push(excl[k].clone());
                 }
             }
             block_summaries.push(summary);
@@ -202,6 +202,7 @@ pub fn analyze_cfg_liveness_with_backend<B: ComputeBackend>(
     // Intra-block backward liveness via `Opposite<LivenessTransfer>` scan + mid-block call->EhPad edges.
     let mut inst_live_in = vec![VRegBitSet::empty(); num_insts];
     let mut inst_live_out = vec![VRegBitSet::empty(); num_insts];
+    let mut inst_eh_call_live = vec![VRegBitSet::empty(); num_insts];
 
     for (b_idx, b) in blocks.iter().enumerate() {
         if b.inst_len == 0 {
@@ -233,14 +234,18 @@ pub fn analyze_cfg_liveness_with_backend<B: ComputeBackend>(
                 inst_live_out[b.start_inst + k] = lout;
             }
         } else {
-            // Exact backward sweep injecting `eh_succ_in` into `live_out` of every throwing call in `b`.
+            // Exact backward sweep injecting `eh_succ_in` across every throwing call in `b`.
+            // Crucially, if a throwing call `x = may_throw()` throws, `x` is NOT written by the
+            // call, so `eh_succ_in` is unioned into `lin` AFTER `slice[k].apply(&cur_out)`!
             let mut cur_out = block_live_out[b_idx].clone();
             for k in (0..b.inst_len).rev() {
                 let g_idx = b.start_inst + k;
+                let mut lin = slice[k].apply(&cur_out);
                 if insts[g_idx].is_call {
                     cur_out.bit_or_assign(&eh_succ_in);
+                    lin.bit_or_assign(&eh_succ_in);
+                    inst_eh_call_live[g_idx] = eh_succ_in.clone();
                 }
-                let lin = slice[k].apply(&cur_out);
                 inst_live_out[g_idx] = cur_out;
                 inst_live_in[g_idx] = lin.clone();
                 cur_out = lin;
@@ -301,8 +306,10 @@ pub fn analyze_cfg_liveness_with_backend<B: ComputeBackend>(
         let union_live = inst_live_in[idx].bit_or(&inst_live_out[idx]);
         let lout = &inst_live_out[idx];
         let lin = &inst_live_in[idx];
+        let eh_call = &inst_eh_call_live[idx];
         union_live.for_each_set_bit(|v| {
-            let across_call = spec.is_call && lout.contains(v) && !spec.defs.contains(&(v as u32));
+            let across_call = spec.is_call
+                && ((lout.contains(v) && !spec.defs.contains(&(v as u32))) || eh_call.contains(v));
             let across_eh_entry = spec.is_eh_pad
                 && (lin.contains(v) || (lout.contains(v) && !spec.defs.contains(&(v as u32))));
             extend(v, i32_idx, across_call || across_eh_entry);
@@ -408,6 +415,16 @@ impl RegAllocPlan {
                             iv.vreg, reg
                         ));
                     }
+                    if !isa.caller_saved_gprs().contains(&reg)
+                        && !isa.callee_saved_gprs().contains(&reg)
+                    {
+                        return Err(format!(
+                            "vreg {} assigned non-allocatable GPR {:?} on {}",
+                            iv.vreg,
+                            reg,
+                            isa.name()
+                        ));
+                    }
                     if iv.crosses_call && !isa.callee_saved_gprs().contains(&reg) {
                         return Err(format!(
                             "call-crossing GPR vreg {} assigned non-callee-saved {:?}",
@@ -457,6 +474,17 @@ impl RegAllocPlan {
                         VRegKind::Simd128 => isa.callee_saved_v128(),
                         VRegKind::Gpr64 => &[],
                     };
+                    if !isa.caller_saved_fp_simd().contains(&reg)
+                        && !valid_callee_pool.contains(&reg)
+                    {
+                        return Err(format!(
+                            "vreg {} ({:?}) assigned non-allocatable FP/SIMD {:?} on {}",
+                            iv.vreg,
+                            iv.kind,
+                            reg,
+                            isa.name()
+                        ));
+                    }
                     if iv.crosses_call && !valid_callee_pool.contains(&reg) {
                         return Err(format!(
                             "call-crossing {:?} vreg {} assigned clobbered FP/SIMD {:?} on {}",
@@ -877,6 +905,15 @@ impl FramePlan {
             .filter_map(|s| s.dwarf_reg.map(|dw| (dw, s.cfa_offset)))
             .collect();
         plan.prologue = prologue;
+        if self.frame_model == FrameModel::FpAnchoredX86_64
+            && self.sub_sp_bytes == 0
+            && plan.prologue.frame_alloc == 0
+        {
+            // When `sub_sp_bytes == 0` (e.g. `K = 0, 2, 4` callee-saved GPR pushes with zero
+            // additional stack allocation), emitters omit `sub $0, %rsp`; final SP is reached at
+            // the end of `callee_saves` (or `fp_setup` when `K = 0`).
+            plan.prologue.frame_alloc = plan.prologue.callee_saves.max(plan.prologue.fp_setup);
+        }
         plan.validate()?;
         Ok(Some(plan))
     }
