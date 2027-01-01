@@ -2,24 +2,22 @@
 
 use crate::codec::Kernel;
 use gpucc_algebra::{
-    AffineAlign, BicyclicDyck, EulerMonoid, LexEndo16, LivenessTransfer, Opposite, PolyHashEndo64,
-    ProductBicyclic,
+    AffineAlign, BicyclicDyck, DyckMonoid, EulerMonoid, LexEndo16, LivenessTransfer, MinAnsvKey,
+    Opposite, PolyHashEndo64, ProductBicyclic,
 };
-use gpucc_ir::dyck::DyckMonoid;
-use gpucc_ir::expr_ansv::MinAnsvKey;
 use std::any::TypeId;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// The monoid types gpucc-algebra / gpucc-ir passes hand to a `ComputeBackend`.
+/// The monoid types compiler passes hand to a `ComputeBackend`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MonoidClass {
-    /// Pass 1's packed `gpucc_algebra::LexEndo16` and its `gpucc_algebra::DfaEndo` wrapper.
+    /// Pass 1's packed `gpucc_algebra::LexEndo16`.
     LexEndo16,
     /// Zero-copy `gpucc_algebra::AffineAlign`, Pass 4 struct/section layout.
     AffineAlign,
-    /// Zero-copy `gpucc_algebra::BicyclicDyck` (`gpucc_ir::dyck::Bicyclic`).
+    /// Zero-copy `gpucc_algebra::BicyclicDyck`.
     Bicyclic,
     /// `gpucc_algebra::ProductBicyclic`, Pass 2 per-family delimiter depths.
     ProductBicyclic,
@@ -27,13 +25,13 @@ pub enum MonoidClass {
     PolyHashEndo64,
     /// `gpucc_algebra::EulerMonoid`, Pass 4 Euler-tour depth and subtree size.
     EulerMonoid,
-    /// `gpucc_ir::dyck::DyckMonoid`, Pass 2 tagged delimiter validation. No GPU kernel.
+    /// `gpucc_algebra::DyckMonoid`, Pass 2 tagged delimiter validation. No GPU kernel.
     DyckMonoid,
     /// `gpucc_algebra::LivenessTransfer`, Pass 5 block summaries. No GPU kernel.
     LivenessTransfer,
     /// `Opposite<LivenessTransfer>`, Pass 5 backward suffix scans. No GPU kernel.
     OppositeLivenessTransfer,
-    /// `gpucc_ir::expr_ansv::MinAnsvKey`. No GPU kernel.
+    /// `gpucc_algebra::MinAnsvKey`. No GPU kernel.
     MinAnsvKey,
     /// Any `FlaggedMonoid<M>` (segmented scans). No GPU kernel.
     Flagged,
@@ -61,11 +59,11 @@ impl MonoidClass {
         Self::Other,
     ];
 
-    /// Classify a monoid type primarily by `TypeId::of::<M>()` for all concrete monoids,
-    /// falling back to `from_type_name` only for generic `FlaggedMonoid<T>` / `Opposite<T>` wrappers.
+    /// Classify canonical monoids by `TypeId`. Only statistics use the name fallback for
+    /// frontend-local types and generic wrappers; kernel dispatch always requires an exact type.
     pub fn of<M: 'static>() -> Self {
         let id = TypeId::of::<M>();
-        if id == TypeId::of::<LexEndo16>() || id == TypeId::of::<gpucc_algebra::DfaEndo>() {
+        if id == TypeId::of::<LexEndo16>() {
             Self::LexEndo16
         } else if id == TypeId::of::<AffineAlign>() {
             Self::AffineAlign
@@ -94,8 +92,6 @@ impl MonoidClass {
         match name {
             "gpucc_algebra::lex::LexEndo16"
             | "gpucc_algebra::LexEndo16"
-            | "gpucc_algebra::lex::DfaEndo"
-            | "gpucc_algebra::DfaEndo"
             | "gpucc_vk::monoid::LexEndo16" => Self::LexEndo16,
             "gpucc_algebra::layout::AffineAlign"
             | "gpucc_algebra::AffineAlign"
@@ -112,11 +108,17 @@ impl MonoidClass {
             "gpucc_algebra::layout::EulerMonoid"
             | "gpucc_algebra::EulerMonoid"
             | "gpucc_ir::layout_euler::EulerMonoid" => Self::EulerMonoid,
-            "gpucc_ir::dyck::DyckMonoid" => Self::DyckMonoid,
+            "gpucc_algebra::dyck::DyckMonoid"
+            | "gpucc_algebra::DyckMonoid"
+            | "gpucc_fe::dyck::DyckMonoid"
+            | "gpucc_ir::dyck::DyckMonoid" => Self::DyckMonoid,
             "gpucc_algebra::liveness::LivenessTransfer"
             | "gpucc_algebra::LivenessTransfer"
             | "gpucc_ir::liveness::LivenessTransfer" => Self::LivenessTransfer,
-            "gpucc_ir::expr_ansv::MinAnsvKey" => Self::MinAnsvKey,
+            "gpucc_algebra::ansv::MinAnsvKey"
+            | "gpucc_algebra::MinAnsvKey"
+            | "gpucc_fe::expr_ansv::MinAnsvKey"
+            | "gpucc_ir::expr_ansv::MinAnsvKey" => Self::MinAnsvKey,
             "gpucc_ir::algebra::Opposite<gpucc_ir::liveness::LivenessTransfer>"
             | "gpucc_algebra::Opposite<gpucc_algebra::liveness::LivenessTransfer>" => {
                 Self::OppositeLivenessTransfer
@@ -537,6 +539,26 @@ mod tests {
         }
         for (i, route) in Route::ALL.iter().enumerate() {
             assert_eq!(route.index(), i);
+        }
+    }
+
+    #[test]
+    fn cpu_only_frontend_monoids_share_their_statistics_classes() {
+        assert_eq!(MonoidClass::of::<DyckMonoid>(), MonoidClass::DyckMonoid);
+        assert_eq!(MonoidClass::of::<MinAnsvKey>(), MonoidClass::MinAnsvKey);
+        for name in [
+            std::any::type_name::<DyckMonoid>(),
+            "gpucc_fe::dyck::DyckMonoid",
+            "gpucc_ir::dyck::DyckMonoid",
+        ] {
+            assert_eq!(MonoidClass::from_type_name(name), MonoidClass::DyckMonoid);
+        }
+        for name in [
+            std::any::type_name::<MinAnsvKey>(),
+            "gpucc_fe::expr_ansv::MinAnsvKey",
+            "gpucc_ir::expr_ansv::MinAnsvKey",
+        ] {
+            assert_eq!(MonoidClass::from_type_name(name), MonoidClass::MinAnsvKey);
         }
     }
 

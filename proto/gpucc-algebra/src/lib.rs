@@ -7,6 +7,7 @@
 //! zero element-by-element repacking across CPU and Vulkan 1.4 `PhysicalStorageBuffer64` SPIR-V 1.6
 //! compute kernels.
 
+pub mod ansv;
 pub mod dyck;
 pub mod hash;
 pub mod layout;
@@ -15,15 +16,16 @@ pub mod liveness;
 pub mod semiring;
 pub mod tree_hom;
 
+pub use ansv::{AnsvKey, MinAnsvKey};
 pub use dyck::{
-    Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, ProductBicyclic,
+    Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, DelimKind, DyckMonoid,
+    ProductBicyclic, TagSeq,
 };
 pub use hash::{PolyHashEndo64, invert_odd_u64};
 pub use layout::{AffineAlign, AffineLayoutMonoid, EulerMonoid, align_up, align_up_u64};
 pub use lex::{
-    DfaEndo, LexEndo16, N_DFA_STATES_14, cpu_lex_cpp20_source_states,
-    extract_cpp20_raw_string_spans, has_cpp20_raw_string_candidate, lex_cpp20_source_states_with,
-    lex_state,
+    LexEndo16, N_DFA_STATES_14, cpu_lex_cpp20_source_states, extract_cpp20_raw_string_spans,
+    has_cpp20_raw_string_candidate, lex_cpp20_source_states_with, lex_state,
 };
 pub use liveness::{INLINE_WORDS, LivenessGenKill, LivenessTransfer, VRegBitSet};
 pub use semiring::{
@@ -59,12 +61,6 @@ pub trait Monoid: Clone + core::fmt::Debug + PartialEq + Eq + Send + Sync + 'sta
     /// Zero-cost safe slice view when `Self == LexEndo16`.
     #[inline(always)]
     fn as_lex_endo16_slice(_items: &[Self]) -> Option<&[LexEndo16]> {
-        None
-    }
-
-    /// Zero-cost safe slice view when `Self == DfaEndo`.
-    #[inline(always)]
-    fn as_dfa_endo_slice(_items: &[Self]) -> Option<&[DfaEndo]> {
         None
     }
 

@@ -1,5 +1,5 @@
 //! Adversarial Red-Team Audit Suite for `gpucc-hal` (`HybridBackend`, `'static` `TypeId`
-//! `ComputeBackend` dispatch, `GrainPolicy::all_zero()` / `1` edge sizes across all 7 monoids,
+//! `ComputeBackend` dispatch, `GrainPolicy::all_zero()` / `1` edge sizes across all six accelerated monoids,
 //! and 8-thread concurrent `ComputeBackend` + `fused_frontend_multi_tu_wave` execution under
 //! `VK_LAYER_KHRONOS_validation` + `VK_LAYER_VALIDATE_SYNC=1`).
 
@@ -28,7 +28,7 @@ fn lock_vk_test() -> MutexGuard<'static, ()> {
 
 const VALIDATION_CHILD_ENV: &str = "GPUCC_REDTEAM_HAL_VALIDATION_CHILD";
 const EDGE_MATRIX_TEST: &str =
-    "trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_waves";
+    "trap5_grain_zero_and_one_edge_lengths_across_all_kernel_monoids_and_fused_waves";
 const CONCURRENT_8T_TEST: &str =
     "trap5_eight_threads_sharing_one_hybrid_backend_scans_and_fused_waves";
 
@@ -226,7 +226,7 @@ fn verify_compute_backend_methods<M: Monoid>(
 }
 
 #[test]
-fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_waves() {
+fn trap5_grain_zero_and_one_edge_lengths_across_all_kernel_monoids_and_fused_waves() {
     let _vk_guard = lock_vk_test();
 
     const EDGE_LENS: &[usize] = &[0, 1, 2, 255, 256, 257, 65_536];
@@ -256,9 +256,7 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
                     continue;
                 }
                 verify_compute_backend_methods(&label, &hal, len, sample_ir_lexer);
-                verify_compute_backend_methods(&label, &hal, len, |r| {
-                    gpucc_algebra::DfaEndo(sample_lex_endo16(r))
-                });
+                verify_compute_backend_methods(&label, &hal, len, sample_lex_endo16);
                 verify_compute_backend_methods(&label, &hal, len, sample_affine);
                 verify_compute_backend_methods(&label, &hal, len, sample_bicyclic);
                 verify_compute_backend_methods(&label, &hal, len, sample_product);
@@ -285,7 +283,7 @@ fn trap5_grain_zero_and_one_edge_lengths_across_all_seven_monoids_and_fused_wave
                     MonoidClass::PolyHashEndo64,
                     MonoidClass::EulerMonoid,
                 ] {
-                    // The packed lexer and algebra's transparent wrapper share one class.
+                    // Both IR and C++20 byte generators produce LexEndo16.
                     let per_len = if gpu_class == MonoidClass::LexEndo16 {
                         6
                     } else {
@@ -811,23 +809,17 @@ fn trap1_direct_pod_cpu_vs_spirv_bit_exactness_64bit_affine_dyck_field_order_and
             "{dev_name} PolyHashEndo64 exclusive_scan_with_total mismatch"
         );
 
-        // 1D. Arbitrary 64-bit `LexEndo16` & `gpucc_algebra::DfaEndo` plus CPU-routed
-        // `CondMaskMonoid` & `LivenessGenKill`:
+        // 1D. Arbitrary 64-bit `LexEndo16` plus CPU-routed `CondMaskMonoid` & `LivenessGenKill`:
         let raw_lex: Vec<LexEndo16> = (0..1025).map(|_| LexEndo16(rng.next())).collect();
-        let raw_alg_dfa: Vec<gpucc_algebra::DfaEndo> = raw_lex
-            .iter()
-            .copied()
-            .map(gpucc_algebra::DfaEndo)
-            .collect();
         assert_eq!(
             ComputeBackend::inclusive_scan(&hal, &raw_lex),
             SequentialBackend.inclusive_scan(&raw_lex),
             "{dev_name} raw 64-bit LexEndo16 mismatch"
         );
         assert_eq!(
-            ComputeBackend::exclusive_scan_with_total(&hal, &raw_alg_dfa),
-            SequentialBackend.exclusive_scan_with_total(&raw_alg_dfa),
-            "{dev_name} gpucc_algebra::DfaEndo mismatch"
+            ComputeBackend::exclusive_scan_with_total(&hal, &raw_lex),
+            SequentialBackend.exclusive_scan_with_total(&raw_lex),
+            "{dev_name} raw 64-bit LexEndo16 exclusive_scan_with_total mismatch"
         );
 
         let cond_vec: Vec<CondMaskMonoid> = (0..257)
@@ -868,9 +860,7 @@ fn trap3_heterogeneous_pooled_unified_buffer_reuse_across_monoid_sizes_and_edge_
             verify_compute_backend_methods(&tag, &hal, len, sample_bicyclic); // 8 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_poly_hash); // 16 B direct
             verify_compute_backend_methods(&tag, &hal, len, sample_ir_lexer); // 8 B direct (IR lexer)
-            verify_compute_backend_methods(&tag, &hal, len, |r| {
-                gpucc_algebra::DfaEndo(sample_lex_endo16(r))
-            }); // 8 B transparent
+            verify_compute_backend_methods(&tag, &hal, len, |r| LexEndo16(r.next())); // 8 B raw
             verify_compute_backend_methods(&tag, &hal, len, sample_product); // 24 B -> 3x8 B
             verify_compute_backend_methods(&tag, &hal, len, sample_euler); // 8 B -> 16 B
         }

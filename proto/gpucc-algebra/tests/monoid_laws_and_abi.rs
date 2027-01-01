@@ -3,10 +3,11 @@
 
 use core::mem::{align_of, offset_of, size_of};
 use gpucc_algebra::{
-    AffineAlign, BicyclicDyck, ComputeBackend, CondDirectiveOp, CondLevelState, CondMaskMonoid,
-    CopyMonoid, DfaEndo, EulerMonoid, FlaggedMonoid, LexEndo16, LivenessGenKill, LivenessTransfer,
-    Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend,
-    VRegBitSet, blelloch_tree_exclusive_scan, cpu_lex_cpp20_source_states,
+    AffineAlign, AnsvKey, BicyclicDyck, ComputeBackend, CondDirectiveOp, CondLevelState,
+    CondMaskMonoid, CopyMonoid, DelimKind, DyckMonoid, EulerMonoid, FlaggedMonoid, LexEndo16,
+    LivenessGenKill, LivenessTransfer, MinAnsvKey, Monoid, N_DFA_STATES_14, Opposite,
+    ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend, TagSeq, VRegBitSet,
+    blelloch_tree_exclusive_scan, cpu_lex_cpp20_source_states,
 };
 
 struct Rng(u64);
@@ -67,7 +68,6 @@ fn assert_monoid_laws_and_scans<M: Monoid>(samples: &[M]) {
 #[test]
 fn spirv_repr_c_sizes_alignments_and_field_offsets_are_exact() {
     assert_eq!((size_of::<LexEndo16>(), align_of::<LexEndo16>()), (8, 8));
-    assert_eq!((size_of::<DfaEndo>(), align_of::<DfaEndo>()), (8, 8));
 
     assert_eq!((size_of::<AffineAlign>(), align_of::<AffineAlign>()), (16, 16));
     assert_eq!(offset_of!(AffineAlign, pre_pad), 0);
@@ -123,21 +123,26 @@ fn all_canonical_monoids_satisfy_laws_and_parallel_scan_equivalence() {
         })
         .collect();
     assert_eq!(<LexEndo16 as CopyMonoid>::IDENTITY, LexEndo16::identity());
-    assert!(Monoid::as_lex_endo16_slice(&lex_samples).is_some());
+    let wire = Monoid::as_lex_endo16_slice(&lex_samples).unwrap();
+    assert!(std::ptr::eq(wire, lex_samples.as_slice()));
     assert_monoid_laws_and_scans(&lex_samples);
 
-    let dfa_samples: Vec<DfaEndo> = (0..32)
+    // Embed a smaller DFA by leaving its unused nibbles at the identity.
+    let bounded: Vec<LexEndo16> = (0..32)
         .map(|_| {
-            let mut tbl = [0u8; 14];
-            for slot in &mut tbl {
-                *slot = rng.below(14) as u8;
+            let mut d = LexEndo16::IDENTITY;
+            for q in 0..N_DFA_STATES_14 as u8 {
+                let next = rng.below(N_DFA_STATES_14 as u64) as u8;
+                d = d.with_override(q, next);
+                assert_eq!(d.eval(q), next);
             }
-            let d = DfaEndo::from_table(&tbl).unwrap();
-            assert_eq!(d.to_table::<14>(), Some(tbl));
+            for q in N_DFA_STATES_14 as u8..16 {
+                assert_eq!(d.eval(q), q);
+            }
             d
         })
         .collect();
-    assert_monoid_laws_and_scans(&dfa_samples);
+    assert_monoid_laws_and_scans(&bounded);
 
     let aff_samples: Vec<AffineAlign> = (0..32)
         .map(|_| {
@@ -248,6 +253,87 @@ fn all_canonical_monoids_satisfy_laws_and_parallel_scan_equivalence() {
         })
         .collect();
     assert_monoid_laws_and_scans(&flagged);
+}
+
+#[test]
+fn tagged_dyck_laws_across_inline_and_overflow_nesting() {
+    use DelimKind::{Brace, Bracket, Paren};
+    use DyckMonoid::Mismatch;
+    let (open, close) = (DyckMonoid::open, DyckMonoid::close);
+
+    assert_eq!(TagSeq::INLINE_CAP, 64);
+    let kinds = [Brace, Paren, Bracket];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        assert_eq!(kind as usize, i);
+        assert_eq!(DelimKind::from_u8(i as u8), kind);
+    }
+    let tags: Vec<_> = kinds.into_iter().cycle().take(131).collect();
+    let opens: Vec<_> = tags.iter().copied().map(open).collect();
+    let closes: Vec<_> = tags.iter().rev().copied().map(close).collect();
+    let left = SequentialBackend.reduce(&opens);
+    let right = SequentialBackend.reduce(&closes);
+    assert_eq!(left.bicyclic_projection(), Some(BicyclicDyck::new(0, 131)));
+    assert_eq!(right.bicyclic_projection(), Some(BicyclicDyck::new(131, 0)));
+    assert_eq!(left.combine(&right), DyckMonoid::identity());
+    assert_eq!(
+        right.combine(&left).bicyclic_projection(),
+        Some(BicyclicDyck::new(131, 131))
+    );
+
+    // Cancel through the spill boundary, then push a different tag over a cleared slot.
+    let mut samples = vec![left.clone(), right.clone(), right.combine(&left)];
+    for depth in [63, 64, 65] {
+        let suffix = SequentialBackend.reduce(&closes[..tags.len() - depth]);
+        let prefix = left.combine(&suffix);
+        assert_eq!(prefix, SequentialBackend.reduce(&opens[..depth]));
+        assert_eq!(prefix.combine(&open(Brace)).combine(&close(Brace)), prefix);
+        samples.extend([suffix, prefix]);
+    }
+    // A wrong outermost close must still be detected after 130 successful cancellations.
+    let inner = SequentialBackend.reduce(&closes[..130]);
+    let wrong = inner.combine(&close(Bracket));
+    assert_eq!(left.combine(&wrong), Mismatch);
+    assert_eq!(Mismatch.bicyclic_projection(), None);
+    samples.extend([inner, wrong]);
+    for kind in kinds {
+        samples.extend([open(kind), close(kind)]);
+    }
+    samples.push(Mismatch);
+    for sample in &samples {
+        assert_eq!(sample.combine(&Mismatch), Mismatch);
+        assert_eq!(Mismatch.combine(sample), Mismatch);
+    }
+    assert_monoid_laws_and_scans(&samples);
+}
+
+#[test]
+fn min_ansv_key_laws_and_lexicographic_priority() {
+    let key = |depth, prec, tie, index| {
+        MinAnsvKey(Some(AnsvKey {
+            depth,
+            prec,
+            tie,
+            index,
+        }))
+    };
+    // Each candidate wins on an earlier field even if its later fields are larger.
+    let candidates = [
+        MinAnsvKey(None),
+        key(u32::MAX, u8::MAX, u32::MAX, u32::MAX),
+        key(2, 0, 0, 0),
+        key(1, 3, 0, 0),
+        key(1, 2, 9, 0),
+        key(1, 2, 8, 7),
+        key(1, 2, 8, 6),
+    ];
+    assert_eq!(MinAnsvKey::identity(), MinAnsvKey(None));
+    for (i, a) in candidates.iter().enumerate() {
+        for b in &candidates[i..] {
+            assert_eq!(a.combine(b), *b);
+            assert_eq!(b.combine(a), *b);
+        }
+    }
+    assert_monoid_laws_and_scans(&candidates);
 }
 
 #[test]

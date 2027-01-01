@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
-//! `gpucc-hal`: hybrid CPU / Vulkan 1.4 compute backend for gpucc-ir's algebraic passes
+//! `gpucc-hal`: hybrid CPU / Vulkan 1.4 compute backend for algebraic compiler passes
 //! and zero-copy unified-memory multi-TU frontend fusion.
 //!
-//! [`HybridBackend`] implements `gpucc_ir::algebra::ComputeBackend` with direct `TypeId` GPU
+//! [`HybridBackend`] implements [`gpucc_algebra::ComputeBackend`] with direct `TypeId` GPU
 //! dispatch on top of one shared `gpucc_vk::wave_batch::AdaptiveWaveEngine` (one Vulkan instance,
 //! device and pipeline set, zero-copy `UnifiedBuffer` slabs) with
-//! `gpucc_ir::algebra::ParallelCpuBackend` as the deterministic fallback, and exposes the
+//! [`gpucc_algebra::ParallelCpuBackend`] as the deterministic fallback, and exposes the
 //! single-submit zero-copy multi-TU frontend pipeline via
 //! [`HybridBackend::fused_frontend_multi_tu_wave`]. [`select_backend`] picks Vulkan or CPU for the
 //! process.
 //!
-//! - [`codec`]: exact converters between gpucc-ir's monoids and gpucc-vk's kernel monoids.
+//! - [`codec`]: dispatch and embeddings from gpucc-algebra monoids into gpucc-vk kernels.
 //! - [`backend`]: the backend, its configuration, fused multi-TU wave execution and selection logic.
 //! - [`stats`]: per-monoid routing counters ([`BackendStats`]).
 
