@@ -1,19 +1,22 @@
 //! Token cursor and GNU-as expression parser.
 
+use std::borrow::Cow;
+
 use crate::lex::Tok;
 
 /// Symbolic expression tree. Symbols are kept by name and resolved by the assembler
-/// once layout is known.
+/// once layout is known. Only synthetic labels (numeric locals and `.`) need owned
+/// names; source identifiers stay borrowed even in deferred fixups.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Expr {
+pub(crate) enum Expr<'a> {
     Num(i64),
     /// Symbol reference with an optional x86 `@SPEC` relocation specifier.
-    Sym(String, Option<String>),
-    Un(u8, Box<Expr>),
-    Bin(&'static str, Box<Expr>, Box<Expr>),
+    Sym(Cow<'a, str>, Option<Cow<'a, str>>),
+    Un(u8, Box<Expr<'a>>),
+    Bin(&'static str, Box<Expr<'a>>, Box<Expr<'a>>),
 }
 
-impl Expr {
+impl<'a> Expr<'a> {
     /// The relocation specifier (`@PLT`, `@GOTPCREL`, ...) attached to any symbol in the tree.
     pub(crate) fn spec(&self) -> Option<&str> {
         match self {
@@ -33,8 +36,8 @@ impl Expr {
     }
 
     /// Attach a `@SPEC` relocation operator to the single symbol in a parenthesized expression.
-    fn set_spec(&mut self, spec: String) -> R<()> {
-        fn find(e: &mut Expr) -> Result<Option<&mut Option<String>>, ()> {
+    fn set_spec(&mut self, spec: Cow<'a, str>) -> R<()> {
+        fn find<'a, 'b>(e: &'b mut Expr<'a>) -> Result<Option<&'b mut Option<Cow<'a, str>>>, ()> {
             match e {
                 Expr::Num(_) => Ok(None),
                 Expr::Sym(_, s) => Ok(Some(s)),
@@ -77,9 +80,24 @@ pub(crate) trait Ctx {
     fn sym_flags(&self, name: &str) -> SymFlags;
 }
 
+/// Canonicalize an x86 relocation operator only when it isn't already uppercase.
+fn reloc_spec(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| b.is_ascii_lowercase()) {
+        return Cow::Borrowed(s);
+    }
+    // Mixed-case spellings can use the canonical static name even in deferred fixups.
+    const SPECS: &[&str] = &[
+        "PLT", "GOTPCREL", "GOTTPOFF", "TLSGD", "TLSLD", "TLSDESC", "TLSCALL", "TPOFF", "DTPOFF",
+    ];
+    match SPECS.iter().find(|name| name.eq_ignore_ascii_case(s)) {
+        Some(name) => Cow::Borrowed(name),
+        None => Cow::Owned(s.to_ascii_uppercase()),
+    }
+}
+
 /// Cursor over the tokens of one statement.
 pub(crate) struct P<'a> {
-    pub toks: &'a [Tok],
+    pub toks: &'a [Tok<'a>],
     pub i: usize,
     pub x86: bool,
 }
@@ -87,15 +105,15 @@ pub(crate) struct P<'a> {
 pub(crate) type R<T> = Result<T, String>;
 
 impl<'a> P<'a> {
-    pub(crate) fn new(toks: &'a [Tok], x86: bool) -> Self {
+    pub(crate) fn new(toks: &'a [Tok<'a>], x86: bool) -> Self {
         P { toks, i: 0, x86 }
     }
 
-    pub(crate) fn peek(&self) -> Option<&'a Tok> {
+    pub(crate) fn peek(&self) -> Option<&'a Tok<'a>> {
         self.toks.get(self.i)
     }
 
-    pub(crate) fn peek_at(&self, k: usize) -> Option<&'a Tok> {
+    pub(crate) fn peek_at(&self, k: usize) -> Option<&'a Tok<'a>> {
         self.toks.get(self.i + k)
     }
 
@@ -142,7 +160,7 @@ impl<'a> P<'a> {
         }
     }
 
-    pub(crate) fn expr(&mut self, cx: &mut dyn Ctx) -> R<Expr> {
+    pub(crate) fn expr(&mut self, cx: &mut dyn Ctx) -> R<Expr<'a>> {
         self.binary(cx, 0)
     }
 
@@ -172,7 +190,7 @@ impl<'a> P<'a> {
         Some((p, rank))
     }
 
-    fn binary(&mut self, cx: &mut dyn Ctx, min_rank: u8) -> R<Expr> {
+    fn binary(&mut self, cx: &mut dyn Ctx, min_rank: u8) -> R<Expr<'a>> {
         let mut lhs = self.unary(cx)?;
         while let Some((op, rank)) = self.binop() {
             if rank <= min_rank {
@@ -185,7 +203,7 @@ impl<'a> P<'a> {
         Ok(lhs)
     }
 
-    fn unary(&mut self, cx: &mut dyn Ctx) -> R<Expr> {
+    fn unary(&mut self, cx: &mut dyn Ctx) -> R<Expr<'a>> {
         match self.peek() {
             Some(Tok::P("-")) => {
                 self.i += 1;
@@ -216,7 +234,7 @@ impl<'a> P<'a> {
         }
     }
 
-    fn primary(&mut self, cx: &mut dyn Ctx) -> R<Expr> {
+    fn primary(&mut self, cx: &mut dyn Ctx) -> R<Expr<'a>> {
         let Some(t) = self.peek() else {
             return Err("expected expression at end of statement".to_string());
         };
@@ -227,24 +245,24 @@ impl<'a> P<'a> {
             }
             Tok::Local(n, fwd) => {
                 self.i += 1;
-                Ok(Expr::Sym(cx.local_ref(*n, *fwd)?, None))
+                Ok(Expr::Sym(cx.local_ref(*n, *fwd)?.into(), None))
             }
             Tok::Ident(name) => {
                 self.i += 1;
-                if name == "." {
-                    return Ok(Expr::Sym(cx.dot(), None));
+                if *name == "." {
+                    return Ok(Expr::Sym(cx.dot().into(), None));
                 }
                 if self.x86
                     && self.is_p("@")
                     && let Some(Tok::Ident(spec)) = self.peek_at(1)
                 {
                     self.i += 2;
-                    return Ok(Expr::Sym(name.clone(), Some(spec.to_ascii_uppercase())));
+                    return Ok(Expr::Sym(Cow::Borrowed(name), Some(reloc_spec(spec))));
                 }
                 if let Some(v) = cx.abs_now(name) {
                     return Ok(Expr::Num(v));
                 }
-                Ok(Expr::Sym(name.clone(), None))
+                Ok(Expr::Sym(Cow::Borrowed(name), None))
             }
             Tok::P("(") => {
                 self.i += 1;
@@ -255,7 +273,7 @@ impl<'a> P<'a> {
                     && let Some(Tok::Ident(spec)) = self.peek_at(1)
                 {
                     self.i += 2;
-                    e.set_spec(spec.to_ascii_uppercase())?;
+                    e.set_spec(reloc_spec(spec))?;
                 }
                 Ok(e)
             }
@@ -264,14 +282,13 @@ impl<'a> P<'a> {
     }
 }
 
-pub(crate) fn tok_text(t: &Tok) -> String {
+pub(crate) fn tok_text<'a>(t: &Tok<'a>) -> Cow<'a, str> {
     match t {
-        Tok::Ident(s) => s.clone(),
-        Tok::Int(n) => n.to_string(),
-        Tok::Float(f) => f.to_string(),
-        Tok::Str(_) => "\"...\"".to_string(),
-        Tok::Local(n, fwd) => format!("{n}{}", if *fwd { 'f' } else { 'b' }),
-        Tok::P(p) => (*p).to_string(),
+        Tok::Ident(s) | Tok::P(s) => Cow::Borrowed(s),
+        Tok::Int(n) => Cow::Owned(n.to_string()),
+        Tok::Float(f) => Cow::Owned(f.to_string()),
+        Tok::Str(_) => Cow::Borrowed("\"...\""),
+        Tok::Local(n, fwd) => Cow::Owned(format!("{n}{}", if *fwd { 'f' } else { 'b' })),
     }
 }
 
@@ -323,7 +340,7 @@ pub(crate) fn apply_bin(op: &str, a: i64, b: i64) -> R<i64> {
     })
 }
 
-fn fold_bin(op: &'static str, a: Expr, b: Expr) -> Expr {
+fn fold_bin<'a>(op: &'static str, a: Expr<'a>, b: Expr<'a>) -> Expr<'a> {
     if let (Expr::Num(x), Expr::Num(y)) = (&a, &b)
         && let Ok(v) = apply_bin(op, *x, *y)
     {

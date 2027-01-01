@@ -5,11 +5,13 @@
 //! non-blank character of a line on AArch64 (elsewhere it is the immediate prefix),
 //! and both newline and `;` end a statement.
 
+use std::borrow::Cow;
+
 use crate::{Arch, Diagnostic};
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum Tok {
-    Ident(String),
+#[derive(Debug, PartialEq)]
+pub(crate) enum Tok<'a> {
+    Ident(&'a str),
     Int(u64),
     Float(f64),
     Str(Vec<u8>),
@@ -18,17 +20,80 @@ pub(crate) enum Tok {
     P(&'static str),
 }
 
-#[derive(Clone, Debug)]
+/// Half-open range in the translation unit's token arena.
+#[derive(Debug)]
 pub(crate) struct Stmt {
     pub line: usize,
-    pub toks: Vec<Tok>,
+    pub start: u32,
+    pub end: u32,
 }
 
-const PUNCT2: &[&str] = &["<<", ">>", "==", "!=", "<=", ">=", "&&", "||", "<>"];
-const PUNCT1: &[&str] = &[
-    "(", ")", "[", "]", "{", "}", ",", ":", "!", "#", "$", "%", "@", "+", "-", "*", "/", "~", "&",
-    "|", "^", "<", ">", "=",
-];
+impl Stmt {
+    pub(crate) fn tokens<'a>(&self, arena: &'a [Tok<'a>]) -> &'a [Tok<'a>] {
+        &arena[self.start as usize..self.end as usize]
+    }
+}
+
+/// Scratch space for the uncommon case of mixed-case assembly keywords. All
+/// supported mnemonics, register names and directives fit. Symbols are never folded.
+#[derive(Default)]
+pub(crate) struct KeywordBuf([u8; 32]);
+
+impl KeywordBuf {
+    pub(crate) fn lowercase<'a>(&'a mut self, s: &'a str) -> Cow<'a, str> {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return Cow::Borrowed(s);
+        }
+        let Some(dst) = self.0.get_mut(..s.len()) else {
+            // Preserve the complete spelling of unknown keywords in diagnostics.
+            return Cow::Owned(s.to_ascii_lowercase());
+        };
+        dst.copy_from_slice(s.as_bytes());
+        dst.make_ascii_lowercase();
+        Cow::Borrowed(std::str::from_utf8(dst).expect("folding ASCII preserves UTF-8"))
+    }
+}
+
+/// Match longest first, without validating a UTF-8 pair or scanning tables for
+/// each comma, register prefix or immediate marker.
+fn punct(s: &[u8]) -> Option<&'static str> {
+    Some(match s {
+        [b'<', b'<', ..] => "<<",
+        [b'>', b'>', ..] => ">>",
+        [b'=', b'=', ..] => "==",
+        [b'!', b'=', ..] => "!=",
+        [b'<', b'=', ..] => "<=",
+        [b'>', b'=', ..] => ">=",
+        [b'&', b'&', ..] => "&&",
+        [b'|', b'|', ..] => "||",
+        [b'<', b'>', ..] => "<>",
+        [b'(', ..] => "(",
+        [b')', ..] => ")",
+        [b'[', ..] => "[",
+        [b']', ..] => "]",
+        [b'{', ..] => "{",
+        [b'}', ..] => "}",
+        [b',', ..] => ",",
+        [b':', ..] => ":",
+        [b'!', ..] => "!",
+        [b'#', ..] => "#",
+        [b'$', ..] => "$",
+        [b'%', ..] => "%",
+        [b'@', ..] => "@",
+        [b'+', ..] => "+",
+        [b'-', ..] => "-",
+        [b'*', ..] => "*",
+        [b'/', ..] => "/",
+        [b'~', ..] => "~",
+        [b'&', ..] => "&",
+        [b'|', ..] => "|",
+        [b'^', ..] => "^",
+        [b'<', ..] => "<",
+        [b'>', ..] => ">",
+        [b'=', ..] => "=",
+        _ => return None,
+    })
+}
 
 fn ident_start(c: u8) -> bool {
     c.is_ascii_alphabetic() || c == b'_' || c == b'.'
@@ -45,7 +110,7 @@ struct Lexer<'a> {
     errs: Vec<Diagnostic>,
 }
 
-impl Lexer<'_> {
+impl<'a> Lexer<'a> {
     fn err(&mut self, msg: impl Into<String>) {
         self.errs.push(Diagnostic { line: self.line, message: msg.into() });
     }
@@ -91,7 +156,7 @@ impl Lexer<'_> {
         }
     }
 
-    fn string(&mut self) -> Tok {
+    fn string(&mut self) -> Tok<'a> {
         // `self.i` is just past the opening quote.
         let mut out = Vec::new();
         loop {
@@ -122,7 +187,7 @@ impl Lexer<'_> {
         Tok::Str(out)
     }
 
-    fn number(&mut self) -> Tok {
+    fn number(&mut self) -> Tok<'a> {
         let start = self.i;
         let s = self.s;
         if s[self.i] == b'0' && matches!(self.peek(1), b'x' | b'X') && self.peek(2).is_ascii_hexdigit()
@@ -209,7 +274,7 @@ impl Lexer<'_> {
         self.finish_int(v)
     }
 
-    fn finish_int(&mut self, v: u64) -> Tok {
+    fn finish_int(&mut self, v: u64) -> Tok<'a> {
         if ident_cont(self.peek(0)) && self.peek(0) != b'.' {
             self.err("junk after numeric constant");
             while ident_cont(self.peek(0)) {
@@ -222,27 +287,31 @@ impl Lexer<'_> {
 
 /// Split `src` into statements of tokens. Lexical errors are returned alongside whatever
 /// could be tokenized so that later stages can keep reporting diagnostics.
-pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Diagnostic>) {
+pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Tok<'_>>, Vec<Diagnostic>) {
     let x86 = arch == Arch::X86_64;
     let mut lx = Lexer { s: src.as_bytes(), i: 0, line: 1, errs: Vec::new() };
-    let mut stmts: Vec<Stmt> = Vec::new();
-    let mut cur: Vec<Tok> = Vec::new();
-    let mut cur_line = 1usize;
+    // A typical assembly line has ~16 bytes and 4-6 tokens. Bound the initial
+    // reserve for inputs dominated by comments, strings or long identifiers.
+    let estimate = src.len().min(1 << 20);
+    let mut stmts = Vec::with_capacity(estimate / 16);
+    let mut arena = Vec::with_capacity(estimate / 3);
+    let mut start = 0;
+    let mut cur_line = 1;
     let mut line_start = true;
 
-    macro_rules! end_stmt {
-        () => {
-            if !cur.is_empty() {
-                stmts.push(Stmt { line: cur_line, toks: std::mem::take(&mut cur) });
-            }
-        };
-    }
+    let mut end_stmt = |line, start: &mut u32, len: usize| {
+        let end = len as u32; // checked before each push below
+        if *start != end {
+            stmts.push(Stmt { line, start: *start, end });
+            *start = end;
+        }
+    };
 
     while lx.i < lx.s.len() {
         let c = lx.s[lx.i];
         match c {
             b'\n' => {
-                end_stmt!();
+                end_stmt(cur_line, &mut start, arena.len());
                 lx.line += 1;
                 lx.i += 1;
                 line_start = true;
@@ -289,7 +358,7 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Diagnostic>) {
                 continue;
             }
             b';' => {
-                end_stmt!();
+                end_stmt(cur_line, &mut start, arena.len());
                 lx.i += 1;
                 line_start = false;
                 continue;
@@ -297,7 +366,7 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Diagnostic>) {
             _ => {}
         }
         line_start = false;
-        if cur.is_empty() {
+        if arena.len() == start as usize {
             cur_line = lx.line;
         }
         let tok = if c == b'"' {
@@ -324,23 +393,46 @@ pub(crate) fn lex(src: &str, arch: Arch) -> (Vec<Stmt>, Vec<Diagnostic>) {
             while lx.i < lx.s.len() && (ident_cont(lx.s[lx.i]) || lx.s[lx.i] >= 0x80) {
                 lx.i += 1;
             }
-            Tok::Ident(String::from_utf8_lossy(&lx.s[start..lx.i]).into_owned())
-        } else {
-            let two = lx.s.get(lx.i..lx.i + 2).and_then(|b| std::str::from_utf8(b).ok());
-            if let Some(p) = two.and_then(|t| PUNCT2.iter().find(|p| **p == t)) {
-                lx.i += 2;
-                Tok::P(p)
-            } else if let Some(p) = PUNCT1.iter().find(|p| p.as_bytes()[0] == c) {
-                lx.i += 1;
-                Tok::P(p)
-            } else {
-                lx.err(format!("unexpected character `{}`", c as char));
-                lx.i += 1;
+            // Identifiers consume all non-ASCII bytes. Only a preceding byte-sized
+            // character constant can have left us part-way through a code point.
+            let Some(name) = src.get(start..lx.i) else {
+                lx.err("invalid multibyte character constant");
                 continue;
-            }
+            };
+            Tok::Ident(name)
+        } else if let Some(p) = punct(&lx.s[lx.i..]) {
+            lx.i += p.len();
+            Tok::P(p)
+        } else {
+            lx.err(format!("unexpected character `{}`", c as char));
+            lx.i += 1;
+            continue;
         };
-        cur.push(tok);
+        if arena.len() == u32::MAX as usize {
+            lx.err("too many tokens in assembly source");
+            break;
+        }
+        arena.push(tok);
     }
-    end_stmt!();
-    (stmts, lx.errs)
+    end_stmt(cur_line, &mut start, arena.len());
+    (stmts, arena, lx.errs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statements_index_one_arena_and_identifiers_borrow_the_input() {
+        let src = String::from("\n;;αβ: NOP; .long αβ // comment\n\nret");
+        let (stmts, arena, errors) = lex(&src, Arch::Aarch64);
+        assert!(errors.is_empty());
+        let ranges: Vec<_> = stmts.iter().map(|s| (s.line, s.start, s.end)).collect();
+        assert_eq!(ranges, [(2, 0, 3), (2, 3, 5), (4, 5, 6)]);
+        assert_eq!(stmts[1].tokens(&arena), &[Tok::Ident(".long"), Tok::Ident("αβ")]);
+        for (index, offset) in [(0, 3), (2, 9), (3, 14), (4, 20), (5, 37)] {
+            let Tok::Ident(name) = arena[index] else { panic!("expected identifier") };
+            assert_eq!(name.as_ptr(), src[offset..].as_ptr());
+        }
+    }
 }
