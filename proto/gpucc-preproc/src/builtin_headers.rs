@@ -487,6 +487,29 @@ typedef uint32_t uint32x4_t  __attribute__((__vector_size__(16)));
 typedef int64_t  int64x2_t   __attribute__((__vector_size__(16)));
 typedef uint64_t uint64x2_t  __attribute__((__vector_size__(16)));
 
+/* Q-vector families: ACLE suffix, vector stem, element type, lane count.
+ * The two-result ZIP/UZP/TRN forms only exist for 8-, 16- and 32-bit lanes. */
+#define __GPUCC_NEON_Q_8_32(__apply) \
+    __apply(s8,  int8x16,   int8_t,    16) \
+    __apply(u8,  uint8x16,  uint8_t,   16) \
+    __apply(s16, int16x8,   int16_t,    8) \
+    __apply(u16, uint16x8,  uint16_t,   8) \
+    __apply(s32, int32x4,   int32_t,    4) \
+    __apply(u32, uint32x4,  uint32_t,   4) \
+    __apply(f32, float32x4, float32_t,  4)
+#define __GPUCC_NEON_Q_TYPES(__apply) \
+    __GPUCC_NEON_Q_8_32(__apply) \
+    __apply(s64, int64x2,   int64_t,    2) \
+    __apply(u64, uint64x2,  uint64_t,   2) \
+    __apply(f64, float64x2, float64_t,  2)
+
+#define __GPUCC_NEON_TUPLES(__s, __v, __t, __n) \
+    typedef struct __v##x2_t { __v##_t val[2]; } __v##x2_t; \
+    typedef struct __v##x3_t { __v##_t val[3]; } __v##x3_t; \
+    typedef struct __v##x4_t { __v##_t val[4]; } __v##x4_t;
+__GPUCC_NEON_Q_TYPES(__GPUCC_NEON_TUPLES)
+#undef __GPUCC_NEON_TUPLES
+
 /* gpucc-ir represents 64-bit NEON D registers as packed unsigned longs. */
 typedef uint64_t int8x8_t;
 typedef uint64_t uint8x8_t;
@@ -742,14 +765,25 @@ static __inline__ float32x4_t vcvtq_f32_u32(uint32x4_t __a)  { return __gpucc_v1
 static __inline__ int32x4_t   vcvtq_s32_f32(float32x4_t __a) { return __gpucc_v128_cvt_f32_s32(__a); }
 static __inline__ uint32x4_t  vcvtq_u32_f32(float32x4_t __a) { return __gpucc_v128_cvt_f32_u32(__a); }
 
-static __inline__ float32x4_t vreinterpretq_f32_s32(int32x4_t __a)   { return (float32x4_t)__a; }
-static __inline__ float32x4_t vreinterpretq_f32_u32(uint32x4_t __a)  { return (float32x4_t)__a; }
-static __inline__ int32x4_t   vreinterpretq_s32_f32(float32x4_t __a) { return (int32x4_t)__a; }
-static __inline__ uint32x4_t  vreinterpretq_u32_f32(float32x4_t __a) { return (uint32x4_t)__a; }
-static __inline__ uint32x4_t  vreinterpretq_u32_s32(int32x4_t __a)   { return (uint32x4_t)__a; }
-static __inline__ int32x4_t   vreinterpretq_s32_u32(uint32x4_t __a)  { return (int32x4_t)__a; }
-static __inline__ uint8x16_t  vreinterpretq_u8_u32(uint32x4_t __a)   { return (uint8x16_t)__a; }
-static __inline__ uint32x4_t  vreinterpretq_u32_u8(uint8x16_t __a)   { return (uint32x4_t)__a; }
+/* All Q types have the same size, so a vector cast preserves all 128 bits. */
+#define __GPUCC_NEON_REINTERPRET(__dst, __type, __src, __vec) \
+    static __inline__ __type vreinterpretq_##__dst##_##__src(__vec##_t __a) { \
+        return (__type)__a; \
+    }
+#define __GPUCC_NEON_REINTERPRET_FROM(__s, __v, __t, __n) \
+    __GPUCC_NEON_REINTERPRET(s8,  int8x16_t,   __s, __v) \
+    __GPUCC_NEON_REINTERPRET(u8,  uint8x16_t,  __s, __v) \
+    __GPUCC_NEON_REINTERPRET(s16, int16x8_t,   __s, __v) \
+    __GPUCC_NEON_REINTERPRET(u16, uint16x8_t,  __s, __v) \
+    __GPUCC_NEON_REINTERPRET(s32, int32x4_t,   __s, __v) \
+    __GPUCC_NEON_REINTERPRET(u32, uint32x4_t,  __s, __v) \
+    __GPUCC_NEON_REINTERPRET(s64, int64x2_t,   __s, __v) \
+    __GPUCC_NEON_REINTERPRET(u64, uint64x2_t,  __s, __v) \
+    __GPUCC_NEON_REINTERPRET(f32, float32x4_t, __s, __v) \
+    __GPUCC_NEON_REINTERPRET(f64, float64x2_t, __s, __v)
+__GPUCC_NEON_Q_TYPES(__GPUCC_NEON_REINTERPRET_FROM)
+#undef __GPUCC_NEON_REINTERPRET_FROM
+#undef __GPUCC_NEON_REINTERPRET
 
 /* --- Byte table lookup (TBL) / extension (TBX) ---
  * A TBL is a TBX with a zero destination. Read the object representations
@@ -825,42 +859,132 @@ __GPUCC_NEON_REV(vrev16q_u8,  uint8x16_t,   1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,1
 __GPUCC_NEON_REV(vrev16q_s8,  int8x16_t,    1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14)
 #undef __GPUCC_NEON_REV
 
-/* --- Interleave halves, separate even/odd lanes, and transpose pairs --- */
+/* Interleave halves, separate even/odd lanes, and transpose pairs.
+ * A mask depends only on the number of lanes, not their element type. */
 #define __GPUCC_NEON_SHUFFLE(__name, __type, ...) \
     static __inline__ __type __name(__type __a, __type __b) { \
         return __builtin_shufflevector(__a, __b, __VA_ARGS__); \
     }
-__GPUCC_NEON_SHUFFLE(vzip1q_u8,   uint8x16_t,   0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23)
-__GPUCC_NEON_SHUFFLE(vzip2q_u8,   uint8x16_t,   8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31)
-__GPUCC_NEON_SHUFFLE(vzip1q_u16,  uint16x8_t,   0,8, 1,9, 2,10, 3,11)
-__GPUCC_NEON_SHUFFLE(vzip2q_u16,  uint16x8_t,   4,12, 5,13, 6,14, 7,15)
-__GPUCC_NEON_SHUFFLE(vzip1q_u32,  uint32x4_t,   0,4, 1,5)
-__GPUCC_NEON_SHUFFLE(vzip2q_u32,  uint32x4_t,   2,6, 3,7)
-__GPUCC_NEON_SHUFFLE(vzip1q_u64,  uint64x2_t,   0,2)
-__GPUCC_NEON_SHUFFLE(vzip2q_u64,  uint64x2_t,   1,3)
-__GPUCC_NEON_SHUFFLE(vzip1q_f32,  float32x4_t,  0,4, 1,5)
-__GPUCC_NEON_SHUFFLE(vzip2q_f32,  float32x4_t,  2,6, 3,7)
-
-__GPUCC_NEON_SHUFFLE(vuzp1q_u8,   uint8x16_t,   0,2,4,6,8,10,12,14, 16,18,20,22,24,26,28,30)
-__GPUCC_NEON_SHUFFLE(vuzp2q_u8,   uint8x16_t,   1,3,5,7,9,11,13,15, 17,19,21,23,25,27,29,31)
-__GPUCC_NEON_SHUFFLE(vuzp1q_u16,  uint16x8_t,   0,2,4,6, 8,10,12,14)
-__GPUCC_NEON_SHUFFLE(vuzp2q_u16,  uint16x8_t,   1,3,5,7, 9,11,13,15)
-__GPUCC_NEON_SHUFFLE(vuzp1q_u32,  uint32x4_t,   0,2, 4,6)
-__GPUCC_NEON_SHUFFLE(vuzp2q_u32,  uint32x4_t,   1,3, 5,7)
-__GPUCC_NEON_SHUFFLE(vuzp1q_u64,  uint64x2_t,   0,2)
-__GPUCC_NEON_SHUFFLE(vuzp2q_u64,  uint64x2_t,   1,3)
-__GPUCC_NEON_SHUFFLE(vuzp1q_f32,  float32x4_t,  0,2, 4,6)
-__GPUCC_NEON_SHUFFLE(vuzp2q_f32,  float32x4_t,  1,3, 5,7)
-
-__GPUCC_NEON_SHUFFLE(vtrn1q_u8,   uint8x16_t,   0,16, 2,18, 4,20, 6,22, 8,24, 10,26, 12,28, 14,30)
-__GPUCC_NEON_SHUFFLE(vtrn2q_u8,   uint8x16_t,   1,17, 3,19, 5,21, 7,23, 9,25, 11,27, 13,29, 15,31)
-__GPUCC_NEON_SHUFFLE(vtrn1q_u16,  uint16x8_t,   0,8, 2,10, 4,12, 6,14)
-__GPUCC_NEON_SHUFFLE(vtrn2q_u16,  uint16x8_t,   1,9, 3,11, 5,13, 7,15)
-__GPUCC_NEON_SHUFFLE(vtrn1q_u32,  uint32x4_t,   0,4, 2,6)
-__GPUCC_NEON_SHUFFLE(vtrn2q_u32,  uint32x4_t,   1,5, 3,7)
-__GPUCC_NEON_SHUFFLE(vtrn1q_f32,  float32x4_t,  0,4, 2,6)
-__GPUCC_NEON_SHUFFLE(vtrn2q_f32,  float32x4_t,  1,5, 3,7)
+#define __GPUCC_NEON_LANES_16(__s, __v) \
+    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23) \
+    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31) \
+    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2,4,6,8,10,12,14, 16,18,20,22,24,26,28,30) \
+    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3,5,7,9,11,13,15, 17,19,21,23,25,27,29,31) \
+    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,16, 2,18, 4,20, 6,22, 8,24, 10,26, 12,28, 14,30) \
+    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,17, 3,19, 5,21, 7,23, 9,25, 11,27, 13,29, 15,31)
+#define __GPUCC_NEON_LANES_8(__s, __v) \
+    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,8, 1,9, 2,10, 3,11) \
+    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 4,12, 5,13, 6,14, 7,15) \
+    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2,4,6, 8,10,12,14) \
+    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3,5,7, 9,11,13,15) \
+    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,8, 2,10, 4,12, 6,14) \
+    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,9, 3,11, 5,13, 7,15)
+#define __GPUCC_NEON_LANES_4(__s, __v) \
+    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,4, 1,5) \
+    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 2,6, 3,7) \
+    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2, 4,6) \
+    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3, 5,7) \
+    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,4, 2,6) \
+    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,5, 3,7)
+#define __GPUCC_NEON_LANES_2(__s, __v) \
+    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,2) \
+    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 1,3) \
+    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2) \
+    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3) \
+    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,2) \
+    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,3)
+#define __GPUCC_NEON_SHUFFLES(__s, __v, __t, __n) __GPUCC_NEON_LANES_##__n(__s, __v##_t)
+__GPUCC_NEON_Q_TYPES(__GPUCC_NEON_SHUFFLES)
+#undef __GPUCC_NEON_SHUFFLES
+#undef __GPUCC_NEON_LANES_2
+#undef __GPUCC_NEON_LANES_4
+#undef __GPUCC_NEON_LANES_8
+#undef __GPUCC_NEON_LANES_16
 #undef __GPUCC_NEON_SHUFFLE
+
+#define __GPUCC_NEON_PAIR(__op, __s, __v) \
+    static __inline__ __v##x2_t __op##q_##__s(__v##_t __a, __v##_t __b) { \
+        __v##x2_t __r; \
+        __r.val[0] = __op##1q_##__s(__a, __b); \
+        __r.val[1] = __op##2q_##__s(__a, __b); \
+        return __r; \
+    }
+#define __GPUCC_NEON_PAIRS(__s, __v, __t, __n) \
+    __GPUCC_NEON_PAIR(vzip, __s, __v) \
+    __GPUCC_NEON_PAIR(vuzp, __s, __v) \
+    __GPUCC_NEON_PAIR(vtrn, __s, __v)
+__GPUCC_NEON_Q_8_32(__GPUCC_NEON_PAIRS)
+#undef __GPUCC_NEON_PAIRS
+#undef __GPUCC_NEON_PAIR
+
+/* LD1/ST1 with multiple registers transfer whole vectors consecutively. */
+#define __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, __k) \
+    static __inline__ __v##x##__k##_t vld1q_##__s##_x##__k(const __t *__p) { \
+        __v##x##__k##_t __r; \
+        for (unsigned __i = 0; __i < __k; ++__i) \
+            __r.val[__i] = vld1q_##__s(__p + __i * __n); \
+        return __r; \
+    } \
+    static __inline__ void vst1q_##__s##_x##__k(__t *__p, __v##x##__k##_t __a) { \
+        for (unsigned __i = 0; __i < __k; ++__i) \
+            vst1q_##__s(__p + __i * __n, __a.val[__i]); \
+    }
+
+/* LD2/ST2 are even/odd splits and their inverse, including for 64-bit lanes. */
+#define __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t, __n) \
+    static __inline__ __v##x2_t vld2q_##__s(const __t *__p) { \
+        __v##_t __a = vld1q_##__s(__p); \
+        __v##_t __b = vld1q_##__s(__p + __n); \
+        __v##x2_t __r; \
+        __r.val[0] = vuzp1q_##__s(__a, __b); \
+        __r.val[1] = vuzp2q_##__s(__a, __b); \
+        return __r; \
+    } \
+    static __inline__ void vst2q_##__s(__t *__p, __v##x2_t __a) { \
+        vst1q_##__s(__p, vzip1q_##__s(__a.val[0], __a.val[1])); \
+        vst1q_##__s(__p + __n, vzip2q_##__s(__a.val[0], __a.val[1])); \
+    }
+
+/* For LD3/LD4 and ST3/ST4, lane i of vector j belongs to element k*i+j.
+ * Copy the representation (including floating-point payloads) through bytes:
+ * no alignment assumptions and no dependency on libc in freestanding code. */
+#define __GPUCC_NEON_COPY_LANE(__dst, __src, __t) \
+    for (unsigned __b = 0; __b < sizeof(__t); ++__b) \
+        ((unsigned char *)(__dst))[__b] = ((const unsigned char *)(__src))[__b]
+#define __GPUCC_NEON_STRIDED(__s, __v, __t, __n, __k) \
+    static __inline__ __v##x##__k##_t vld##__k##q_##__s(const __t *__p) { \
+        __v##x##__k##_t __r; \
+        __t __buf[__n]; \
+        for (unsigned __j = 0; __j < __k; ++__j) { \
+            for (unsigned __i = 0; __i < __n; ++__i) \
+                __GPUCC_NEON_COPY_LANE(__buf + __i, __p + __k * __i + __j, __t); \
+            __r.val[__j] = vld1q_##__s(__buf); \
+        } \
+        return __r; \
+    } \
+    static __inline__ void vst##__k##q_##__s(__t *__p, __v##x##__k##_t __a) { \
+        __t __buf[__n]; \
+        for (unsigned __j = 0; __j < __k; ++__j) { \
+            vst1q_##__s(__buf, __a.val[__j]); \
+            for (unsigned __i = 0; __i < __n; ++__i) \
+                __GPUCC_NEON_COPY_LANE(__p + __k * __i + __j, __buf + __i, __t); \
+        } \
+    }
+#define __GPUCC_NEON_TRANSFERS(__s, __v, __t, __n) \
+    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, 2) \
+    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, 3) \
+    __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, __n, 4) \
+    __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t, __n) \
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 3) \
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 4)
+__GPUCC_NEON_Q_TYPES(__GPUCC_NEON_TRANSFERS)
+#undef __GPUCC_NEON_TRANSFERS
+#undef __GPUCC_NEON_STRIDED
+#undef __GPUCC_NEON_COPY_LANE
+#undef __GPUCC_NEON_INTERLEAVED_2
+#undef __GPUCC_NEON_CONTIGUOUS
+#undef __GPUCC_NEON_Q_TYPES
+#undef __GPUCC_NEON_Q_8_32
 
 /* Count bits in successively wider groups. The masks isolate each byte
  * while using word shifts available on both NEON and SSE2. */

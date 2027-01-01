@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Clean-room compiler builtin resource-header verification (`builtin_headers.rs`).
 
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::fmt::Write;
 use std::path::Path;
+use std::process::Command;
 
 use gpucc_preproc::{
     BUILTIN_HEADER_NAMES, BUILTIN_RESOURCE_DIR, LangMode, PreprocConfig, PreprocTarget,
@@ -279,6 +284,99 @@ fn redteam_limits_h_three_hop_gcc_to_glibc_include_next_and_freestanding_driver_
     assert!(out_herm.text.contains("(__gpucc_xmm_v4si)"), "{}", out_herm.text);
 }
 
+// (ACLE suffix, vector stem, scalar type, lanes per Q vector)
+const NEON_Q_TYPES: [(&str, &str, &str, usize); 10] = [
+    ("s8", "int8x16", "int8_t", 16),
+    ("u8", "uint8x16", "uint8_t", 16),
+    ("s16", "int16x8", "int16_t", 8),
+    ("u16", "uint16x8", "uint16_t", 8),
+    ("s32", "int32x4", "int32_t", 4),
+    ("u32", "uint32x4", "uint32_t", 4),
+    ("s64", "int64x2", "int64_t", 2),
+    ("u64", "uint64x2", "uint64_t", 2),
+    ("f32", "float32x4", "float32_t", 4),
+    ("f64", "float64x2", "float64_t", 2),
+];
+
+// A single macro invocation can expand to multiple definitions on the same line.
+const INLINE: &str = "static __inline__ ";
+
+fn neon_name(def: &str) -> &str {
+    def.split_once('(')
+        .unwrap()
+        .0
+        .split_whitespace()
+        .last()
+        .unwrap()
+}
+
+fn neon_definitions(header: &str) -> HashMap<&str, &str> {
+    let mut defs = HashMap::new();
+    for def in header.split(INLINE).skip(1) {
+        let name = neon_name(def);
+        assert!(defs.insert(name, def).is_none(), "duplicate {name}");
+    }
+    defs
+}
+
+#[test]
+fn neon_tuple_and_reinterpret_surface_in_c11_and_cxx17() {
+    for (lang, file) in [(LangMode::C11, "neon.c"), (LangMode::Cxx17, "neon.cpp")] {
+        let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
+        let out = pp
+            .preprocess_str("#include <arm_neon.h>\n", Path::new(file))
+            .unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        for name in out.macros.keys() {
+            assert!(!name.starts_with("__GPUCC_NEON_"), "leaked macro {name}");
+        }
+        assert!(!out.text.contains("__GPUCC_NEON_"), "unexpanded generator");
+        let defs = neon_definitions(&out.text);
+        let check = |ret: &str, name: String, params: String| {
+            let def = defs
+                .get(name.as_str())
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let sig = def.split_once(')').unwrap().0;
+            assert_eq!(sig, format!("{ret} {name}({params}"));
+        };
+        for (s, base, elem, lanes) in NEON_Q_TYPES {
+            let vec = format!("{base}_t");
+            for k in 2..=4 {
+                let tuple = format!("{base}x{k}_t");
+                let decl = format!("typedef struct {tuple} {{ {vec} val[{k}]; }} {tuple};");
+                assert!(out.text.contains(&decl), "missing {decl}");
+                for op in [format!("1q_{s}_x{k}"), format!("{k}q_{s}")] {
+                    check(&tuple, format!("vld{op}"), format!("const {elem} *__p"));
+                    check(
+                        "void",
+                        format!("vst{op}"),
+                        format!("{elem} *__p, {tuple} __a"),
+                    );
+                }
+            }
+            for op in ["vzip", "vuzp", "vtrn"] {
+                let name = format!("{op}q_{s}");
+                if lanes == 2 {
+                    assert!(!defs.contains_key(name.as_str()), "unexpected {name}");
+                } else {
+                    check(
+                        &format!("{base}x2_t"),
+                        name,
+                        format!("{vec} __a, {vec} __b"),
+                    );
+                }
+            }
+            for (src, from, _, _) in NEON_Q_TYPES {
+                check(
+                    &vec,
+                    format!("vreinterpretq_{s}_{src}"),
+                    format!("{from}_t __a"),
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn neon_table_lookup_and_permutations_in_gnu_c11_and_cxx17() {
     let src = r#"
@@ -302,19 +400,7 @@ uint64x2_t extract_u(uint64x2_t a, uint64x2_t b) { return vextq_u64(a, b, 1); }
         }
 
         // Use the expanded definitions, not the macro invocations in the raw header.
-        let mut defs = std::collections::HashMap::new();
-        for line in out.text.lines() {
-            if let Some(sig) = line.strip_prefix("static __inline__ ") {
-                let name = sig
-                    .split_once('(')
-                    .unwrap()
-                    .0
-                    .split_whitespace()
-                    .last()
-                    .unwrap();
-                assert!(defs.insert(name, sig).is_none(), "duplicate {name}");
-            }
-        }
+        let defs = neon_definitions(&out.text);
         // ACLE: Q-table indices are unsigned even for signed tables. Only
         // legacy D-table intrinsics take the same index type as the table.
         for (suffix, d, q) in [
@@ -363,9 +449,8 @@ uint64x2_t extract_u(uint64x2_t a, uint64x2_t b) { return vextq_u64(a, b, 1); }
                 .collect();
             assert_eq!(mask, expected, "{name}");
         };
-        for suffix in ["u8", "s8", "u16", "s16", "u32", "s32", "u64", "f32"] {
-            let bits = suffix[1..].parse::<usize>().unwrap();
-            let lanes = 128 / bits;
+        for (suffix, _, _, lanes) in NEON_Q_TYPES {
+            let bits = 128 / lanes;
             for block in [16, 32, 64] {
                 if bits < block {
                     check(
@@ -373,9 +458,6 @@ uint64x2_t extract_u(uint64x2_t a, uint64x2_t b) { return vextq_u64(a, b, 1); }
                         (0..lanes).map(|i| i ^ (block / bits - 1)).collect(),
                     );
                 }
-            }
-            if suffix.starts_with('s') {
-                continue;
             }
             for half in 0..2 {
                 let part = half + 1;
@@ -389,14 +471,12 @@ uint64x2_t extract_u(uint64x2_t a, uint64x2_t b) { return vextq_u64(a, b, 1); }
                     format!("vuzp{part}q_{suffix}"),
                     (0..lanes).map(|i| 2 * i + half).collect(),
                 );
-                if bits < 64 {
-                    check(
-                        format!("vtrn{part}q_{suffix}"),
-                        (0..lanes)
-                            .map(|i| lanes * (i % 2) + (i & !1) + half)
-                            .collect(),
-                    );
-                }
+                check(
+                    format!("vtrn{part}q_{suffix}"),
+                    (0..lanes)
+                        .map(|i| lanes * (i % 2) + (i & !1) + half)
+                        .collect(),
+                );
             }
         }
     }
@@ -408,10 +488,8 @@ fn neon_extract_scales_and_checks_lane_immediates() {
         let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
         let mut src = String::from("#include <arm_neon.h>\n");
         let mut cases = Vec::new();
-        for suffix in [
-            "u8", "s8", "u16", "s16", "u32", "s32", "f32", "u64", "s64", "f64",
-        ] {
-            let bytes = suffix[1..].parse::<usize>().unwrap() / 8;
+        for (suffix, _, _, lanes) in NEON_Q_TYPES {
+            let bytes = 16 / lanes;
             // Include the first invalid immediate: the byte-extract builtin
             // accepts 16, so the header itself must reject that offset.
             for k in 0..=16 / bytes {
@@ -434,11 +512,188 @@ fn neon_extract_scales_and_checks_lane_immediates() {
     }
 }
 
+// Compile the expanded definitions in declaration order. Provide host shims
+// only for the gpucc primitives that the selected functions need.
+fn neon_portable_source(header: &str, shims: &str, prefixes: &[&str]) -> String {
+    let mut parts = header.split(INLINE);
+    let mut src = parts.next().unwrap().to_string();
+    src.push_str(shims);
+    for def in parts {
+        let name = neon_name(def);
+        if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            src.push_str(INLINE);
+            src.push_str(def);
+        }
+    }
+    src
+}
+
+fn neon_tuple_source(header: &str) -> String {
+    // Keep the real vld1q/vst1q wrappers as well as the new functions.
+    let mut shims =
+        String::from("\n#define __gpucc_v128_storeu(p,v) __builtin_memcpy(p, &(v), sizeof(v))\n");
+    for (s, base, elem, _) in NEON_Q_TYPES {
+        let kind = s.replace('s', "i");
+        writeln!(
+            shims,
+            "static inline {base}_t __gpucc_v128_loadu_{kind}(const {elem} *p) {{
+                {base}_t v; __builtin_memcpy(&v, p, sizeof v); return v;
+            }}"
+        )
+        .unwrap();
+    }
+    neon_portable_source(
+        header,
+        &shims,
+        &["vld", "vst", "vzip", "vuzp", "vtrn", "vreinterpretq_"],
+    )
+}
+
+// Compare object representations, not floating-point values or a checksum.
+// Use separate store inputs so that reciprocal load/store bugs cannot cancel.
+fn neon_tuple_driver(native: bool) -> String {
+    let mut src = String::from(
+        r#"
+#include <stdio.h>
+static void dump(const char *name, const void *data, unsigned size) {
+    const unsigned char *bytes = (const unsigned char *)data;
+    printf("%s:", name);
+    for (unsigned i = 0; i < size; ++i) printf(" %02x", (unsigned)bytes[i]);
+    putchar('\n');
+}
+#define CHECK(type, name, expr) do { \
+    type result = (expr); \
+    dump(#name, &result, sizeof result); \
+} while (0)
+#define STORE(type, name) do { \
+    type input; \
+    __builtin_memcpy(input.val, bits, sizeof input.val); \
+    __builtin_memset(out, 0xa5, sizeof out); \
+    name(out + 1, input); \
+    dump(#name, out, sizeof out); \
+} while (0)
+int main(int argc, char **argv) {
+    (void)argv;
+    unsigned char bits[64];
+    for (unsigned i = 0; i < sizeof bits; ++i) bits[i] = (unsigned char)(37*i + argc);
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            /* Signed zeros, infinities, subnormals and NaN payloads. */
+            const uint64_t special[] = {
+                0x8000000000000000ULL, 0x7ff812347fc00042ULL,
+                0xff8000007f800000ULL, 0x0000000000000001ULL
+            };
+            __builtin_memcpy(bits, special, sizeof special);
+        }
+"#,
+    );
+    for (s, base, elem, lanes) in NEON_Q_TYPES {
+        // Offset by one scalar from a vector boundary. The entire store
+        // destination, including the guard regions, is compared with GCC.
+        let count = 4 * lanes + 2;
+        writeln!(
+            src,
+            "{{
+                {elem} in[{count}] __attribute__((aligned(16)));
+                {elem} out[{count}] __attribute__((aligned(16)));
+                __builtin_memcpy(in + 1, bits, sizeof bits);
+                {base}_t a, b;
+                __builtin_memcpy(&a, bits, 16);
+                __builtin_memcpy(&b, bits + 16, 16);"
+        )
+        .unwrap();
+        for k in 2..=4 {
+            for op in [format!("1q_{s}_x{k}"), format!("{k}q_{s}")] {
+                writeln!(src, "CHECK({base}x{k}_t, vld{op}, vld{op}(in + 1));").unwrap();
+                writeln!(src, "STORE({base}x{k}_t, vst{op});").unwrap();
+            }
+        }
+        for op in ["vzip", "vuzp", "vtrn"] {
+            for part in 1..=2 {
+                let name = format!("{op}{part}q_{s}");
+                writeln!(src, "CHECK({base}_t, {name}, {name}(a, b));").unwrap();
+            }
+            if lanes > 2 {
+                let name = format!("{op}q_{s}");
+                writeln!(src, "CHECK({base}x2_t, {name}, {name}(a, b));").unwrap();
+            }
+        }
+        for (dst, to, _, _) in NEON_Q_TYPES {
+            let name = format!("vreinterpretq_{dst}_{s}");
+            // GCC 13 and 16 don't expose diagonal names. Use two native
+            // bitcasts via another type as the oracle for just those ten.
+            let expr = if native && dst == s {
+                let via = if s == "u8" { "s8" } else { "u8" };
+                format!("vreinterpretq_{s}_{via}(vreinterpretq_{via}_{s}(a))")
+            } else {
+                format!("{name}(a)")
+            };
+            writeln!(src, "CHECK({to}_t, {name}, {expr});").unwrap();
+        }
+        src.push_str("}\n");
+    }
+    src.push_str("}\nreturn 0;\n}\n");
+    src
+}
+
+fn run_neon_program(compiler: &str, standard: &str, file: &str, src: &str) -> String {
+    let dir =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("neon-{file}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("run");
+    let source = dir.join(file);
+    std::fs::write(&source, src).unwrap();
+    let build = Command::new(compiler)
+        .args([standard, "-O2", "-Werror"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{compiler}: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let run = Command::new(exe).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(run.status.success(), "{compiler}: {run:?}");
+    String::from_utf8(run.stdout).unwrap()
+}
+
+#[test]
+fn neon_tuples_and_reinterprets_vs_native_gcc_in_c11_and_cxx17() {
+    if !cfg!(target_arch = "aarch64") || std::env::var_os("GPUCC_PURE_SANDBOX").is_some() {
+        return;
+    }
+    for (lang, compiler, std, file) in [
+        (LangMode::C11, "gcc", "-std=c11", "tuples.c"),
+        (LangMode::Cxx17, "g++", "-std=c++17", "tuples.cpp"),
+    ] {
+        if Command::new(compiler).arg("--version").output().is_err() {
+            eprintln!("SKIP native NEON differential: {compiler} unavailable");
+            continue;
+        }
+        let pp = isolated_preproc(PreprocTarget::AArch64Linux, lang);
+        let out = pp
+            .preprocess_str("#include <arm_neon.h>\n", Path::new(file))
+            .unwrap();
+        let candidate = neon_tuple_source(&out.text) + &neon_tuple_driver(false);
+        let reference = String::from("#include <arm_neon.h>\n") + &neon_tuple_driver(true);
+        let actual = run_neon_program(compiler, std, file, &candidate);
+        let expected = run_neon_program(compiler, std, file, &reference);
+        // Two passes over 120 transfers, 60 single shuffles, 21 paired
+        // shuffles, and the complete 100-entry reinterpret matrix.
+        assert_eq!(actual.lines().count(), 2 * 301);
+        assert_eq!(expected.lines().count(), 2 * 301);
+        for (a, b) in actual.lines().zip(expected.lines()) {
+            assert_eq!(a, b, "{compiler} {std}: NEON vs native");
+        }
+    }
+}
+
 #[test]
 fn neon_portable_byte_operations_and_widening_at_lane_extremes() {
-    use std::io::Write;
-    use std::process::{Command, Stdio};
-
     if std::env::var_os("GPUCC_PURE_SANDBOX").is_some() {
         return;
     }
@@ -453,19 +708,13 @@ fn neon_portable_byte_operations_and_widening_at_lane_extremes() {
         let out = pp
             .preprocess_str("#include <arm_neon.h>\n", Path::new(file))
             .unwrap();
-        // Compile the actual portable definitions, not a Rust reimplementation.
-        // Only the two gpucc-specific splats need host substitutes.
-        let mut parts = out.text.split("static __inline__ ");
-        let mut src = parts.next().unwrap().to_string();
-        src.push_str(
+        let mut src = neon_portable_source(
+            &out.text,
             r#"
 #define vdupq_n_u8(x) ((uint8x16_t){0} + (uint8_t)(x))
 #define vdupq_n_u32(x) ((uint32x4_t){0} + (uint32_t)(x))
 "#,
-        );
-        for def in parts {
-            let name = def.split_whitespace().nth(1).unwrap();
-            if [
+            &[
                 "__gpucc_neon_tbx",
                 "vqtbl",
                 "vqtbx",
@@ -473,14 +722,8 @@ fn neon_portable_byte_operations_and_widening_at_lane_extremes() {
                 "vtbx",
                 "vcntq_",
                 "vpaddlq_",
-            ]
-            .iter()
-            .any(|prefix| name.starts_with(prefix))
-            {
-                src.push_str("static __inline__ ");
-                src.push_str(def);
-            }
-        }
+            ],
+        );
         src.push_str(r#"
 int main(void) {
     int8x16_t t = {-1, -128, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
@@ -512,33 +755,6 @@ int main(void) {
     return 0;
 }
 "#);
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("neon-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("lanes");
-        let mut child = Command::new(compiler)
-            .args([
-                std,
-                "-O2",
-                "-Werror",
-                "-x",
-                if lang.is_cxx() { "c++" } else { "c" },
-                "-",
-                "-o",
-            ])
-            .arg(&exe)
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(src.as_bytes())
-            .unwrap();
-        assert!(child.wait().unwrap().success(), "{compiler}");
-        let status = Command::new(exe).status().unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert!(status.success(), "{compiler}: {status}");
+        run_neon_program(compiler, std, file, &src);
     }
 }
