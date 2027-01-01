@@ -1576,6 +1576,10 @@ impl VulkanComputeEngine {
         })
     }
 
+    /// Maximum total source bytes in a single fused 3-lane `BicyclicDyck` wave (`~512 MiB`):
+    /// guarantees `closes <= 8 * total_bytes <= u32::MAX` across all 3 lanes plus TU and lane drains.
+    pub const MAX_FUSED_FRONTEND_SOURCE_BYTES: u32 = u32::MAX / 8;
+
     /// Execute the entire zero-copy multi-TU frontend pipeline inside **one single `VkCommandBuffer`
     /// submission (`1` `vkQueueSubmit` + `1` `vkWaitForFences`)**:
     ///
@@ -1588,7 +1592,7 @@ impl VulkanComputeEngine {
     /// 4. In-place 3-stage `BicyclicDyck` inclusive scan over all 3 delimiter lanes in `DeviceScratch`.
     /// 5. In-place 3-stage `PolyHashEndo64` inclusive scan over `hash_out` (`total_bytes + 1`).
     /// 6. `FusedFrontendStage::SummarizeDyck`: reduces per-TU `(unmatched_closes, unmatched_opens,
-    ///    max_depth)` summaries for `{}`, `()`, `[]` into pre-zeroed `summaries_out`.
+    ///    max_depth)` summaries for `{}`, `()`, `[]` into `summaries_out` (zeroed automatically).
     #[allow(clippy::too_many_arguments)]
     pub fn submit_fused_multi_tu_frontend_zero_copy(
         &self,
@@ -1616,11 +1620,20 @@ impl VulkanComputeEngine {
             }
         }
 
+        if total_bytes > Self::MAX_FUSED_FRONTEND_SOURCE_BYTES {
+            return Err(format!(
+                "submit_fused_multi_tu_frontend_zero_copy: total_bytes ({total_bytes}) exceeds \
+                 3-lane BicyclicDyck u32 associativity domain ({})",
+                Self::MAX_FUSED_FRONTEND_SOURCE_BYTES
+            ));
+        }
+
         let n_flat_usize = n_flat as usize;
         let tu_count_usize = tu_count as usize;
-        let sum_words_needed = tu_count_usize
+        let sum_words_u32 = tu_count
             .checked_mul(12)
-            .ok_or_else(|| "tu_count * 12 overflow".to_string())?;
+            .ok_or_else(|| "tu_count * 12 exceeds u32::MAX".to_string())?;
+        let sum_words_needed = sum_words_u32 as usize;
         let hash_len = total_bytes
             .checked_add(1)
             .ok_or_else(|| "total_bytes + 1 exceeds u32::MAX".to_string())?;
@@ -1638,13 +1651,30 @@ impl VulkanComputeEngine {
         }
 
         if n_flat == 0 {
+            if total_bytes != 0 || tu_count > 1 {
+                return Err(format!(
+                    "submit_fused_multi_tu_frontend_zero_copy: n_flat == 0 requires total_bytes == 0 \
+                     and tu_count <= 1 (got total_bytes={total_bytes}, tu_count={tu_count})"
+                ));
+            }
             summaries_out.as_mut_slice()[..sum_words_needed].fill(0);
             hash_out.as_mut_slice()[0] = PolyHashEndo64::IDENTITY;
             return Ok(Duration::ZERO);
         }
 
         if tu_count == 0 {
-            return Err("submit_fused_multi_tu_frontend_zero_copy: n_flat > 0 with tu_count == 0".into());
+            return Err(
+                "submit_fused_multi_tu_frontend_zero_copy: n_flat > 0 with tu_count == 0".into(),
+            );
+        }
+        let expected_n_flat = total_bytes
+            .checked_add(tu_count - 1)
+            .ok_or_else(|| "total_bytes + (tu_count - 1) exceeds u32::MAX".to_string())?;
+        if n_flat != expected_n_flat {
+            return Err(format!(
+                "submit_fused_multi_tu_frontend_zero_copy: n_flat ({n_flat}) != total_bytes ({total_bytes}) \
+                 + tu_count ({tu_count}) - 1 ({expected_n_flat})"
+            ));
         }
         if raw_buf.len() < n_flat_usize || states_out.len() < n_flat_usize {
             return Err(format!(
@@ -1662,16 +1692,60 @@ impl VulkanComputeEngine {
                 meta_buf.len()
             ));
         }
-        let num_raw_spans = meta_buf.as_slice()[tu_count_usize + 1] as usize;
+        let meta_slice = meta_buf.as_slice();
+        if meta_slice[0] != 0 || meta_slice[tu_count_usize] != n_flat {
+            return Err(format!(
+                "meta_buf endpoints ([0]={}, [{tu_count_usize}]={}) must equal (0, {n_flat})",
+                meta_slice[0], meta_slice[tu_count_usize]
+            ));
+        }
+        for i in 0..tu_count_usize {
+            let cur = meta_slice[i];
+            let next = meta_slice[i + 1];
+            let ok = if i + 1 < tu_count_usize {
+                cur < next
+            } else {
+                cur <= next
+            };
+            if !ok {
+                return Err(format!(
+                    "meta_buf segment starts invalid at TU #{i}: start={cur}, next={next}"
+                ));
+            }
+        }
+        let num_raw_spans = meta_slice[tu_count_usize + 1] as usize;
         let full_meta = min_meta
-            .checked_add(num_raw_spans.saturating_mul(2))
+            .checked_add(
+                num_raw_spans
+                    .checked_mul(2)
+                    .ok_or_else(|| "meta_buf raw-span count overflow".to_string())?,
+            )
             .ok_or_else(|| "meta_buf raw-span length overflow".to_string())?;
+        if u32::try_from(full_meta).is_err() {
+            return Err(format!("meta_buf required length ({full_meta}) exceeds u32::MAX"));
+        }
         if meta_buf.len() < full_meta {
             return Err(format!(
                 "meta_buf length ({}) < required with raw spans ({full_meta})",
                 meta_buf.len()
             ));
         }
+        let mut prev_close: Option<u32> = None;
+        for s in 0..num_raw_spans {
+            let r_open = meta_slice[min_meta + 2 * s];
+            let r_close = meta_slice[min_meta + 2 * s + 1];
+            if r_open >= r_close || r_close >= n_flat || prev_close.is_some_and(|p| p >= r_open) {
+                return Err(format!(
+                    "meta_buf raw_span #{s} ({r_open}, {r_close}) out of order or >= n_flat ({n_flat})"
+                ));
+            }
+            prev_close = Some(r_close);
+        }
+
+        // Always zero `summaries_out[..sum_words_needed]` prior to the `HOST_WRITE -> COMPUTE`
+        // barrier so `SummarizeDyck`'s `OpAtomicUMax` and empty-TU slots never observe stale data
+        // from a reused pooled `UnifiedBuffer<u32>`.
+        summaries_out.as_mut_slice()[..sum_words_needed].fill(0);
 
         let dyck_n3 = n_flat
             .checked_mul(3)

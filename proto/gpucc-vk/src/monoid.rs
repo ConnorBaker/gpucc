@@ -483,17 +483,30 @@ pub fn cpu_lex_cpp20_source_states(raw: &[u8]) -> Vec<u8> {
         .expect("CPU inclusive scan is infallible")
 }
 
-/// Fast zero-allocation filter returning `true` only if `raw` contains at least one syntactic
-/// `R"delim(...)delim"` candidate (including `R` separated from `"` by C++20 line splices).
+#[inline]
+fn has_raw_string_open_prefix(raw: &[u8], raw_quote_open: usize) -> bool {
+    let mut lparen = raw_quote_open + 1;
+    while lparen < raw.len() && raw[lparen] != b'(' {
+        if (lparen - (raw_quote_open + 1)) >= 16 || !is_valid_raw_dchar(raw[lparen]) {
+            return false;
+        }
+        lparen += 1;
+    }
+    lparen < raw.len()
+}
+
+/// Fast zero-allocation $O(N)$ filter returning `true` only if `raw` contains at least one
+/// syntactic `R"dchar*(` candidate (including `R` separated from `"` by C++20 line splices).
 ///
-/// Rejects 99.99% of C/C++ translation units in one linear byte pass so the fused GPU lexer
-/// uploads raw source bytes directly at `1 byte/char` without touching CPU lexer state.
+/// Uses a bounded `<= 17`-byte `d-char-seq(` lookahead per candidate quote so TUs with thousands
+/// of unclosed `// R"(` patterns in comments still finish in strict $O(N)$ linear time, while
+/// rejecting 99.99% of C/C++ translation units in one byte pass without touching CPU lexer state.
 pub fn has_cpp20_raw_string_candidate(raw: &[u8]) -> bool {
     let mut i = 1usize;
     while i < raw.len() {
         if raw[i] == b'"'
             && (raw[i - 1] == b'R' || raw[i - 1] == b'\n')
-            && find_raw_string_closer_unspliced(raw, i).is_some()
+            && has_raw_string_open_prefix(raw, i)
         {
             return true;
         }

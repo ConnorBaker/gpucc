@@ -1670,8 +1670,9 @@ impl AdaptiveWaveEngine {
         let meta_len = tus
             .len()
             .checked_add(2)
-            .and_then(|v| v.checked_add(raw_span_count.saturating_mul(2)))
-            .ok_or_else(|| "fused meta_len overflow".to_string())?;
+            .and_then(|v| v.checked_add(raw_span_count.checked_mul(2)?))
+            .filter(|&v| u32::try_from(v).is_ok())
+            .ok_or_else(|| "fused meta_len exceeds u32::MAX".to_string())?;
         let mut meta_slab = Self::acquire_unified_slab(
             &self.u32_pool,
             engine,
@@ -1707,7 +1708,6 @@ impl AdaptiveWaveEngine {
             &mut allocs,
             &mut reuses,
         )?;
-        sum_slab.as_mut_slice().fill(0);
 
         let hash_len = total_bytes + 1;
         let mut hash_slab = Self::acquire_unified_slab(
@@ -1828,7 +1828,12 @@ impl AdaptiveWaveEngine {
             .iter()
             .try_fold(0usize, |acc, tu| acc.checked_add(tu.len()))
             .ok_or_else(|| "fused_frontend_multi_tu_wave: total byte count overflow".to_string())?;
-        if total_bytes > Self::MAX_FUSED_WAVE_SOURCE_BYTES || u32::try_from(tus.len()).is_err() {
+        let sum_words_fits_u32 = tus
+            .len()
+            .checked_mul(12)
+            .and_then(|w| u32::try_from(w).ok())
+            .is_some();
+        if total_bytes > Self::MAX_FUSED_WAVE_SOURCE_BYTES || !sum_words_fits_u32 {
             return Err(format!(
                 "fused_frontend_multi_tu_wave: wave ({total_bytes} B across {} TUs) exceeds the \
                  3-lane BicyclicDyck u32 associativity domain; split the wave",

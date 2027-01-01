@@ -79,6 +79,9 @@ impl GrainTable {
     /// it by default.
     pub const MEASURED_SOFTWARE_ICD: Self = Self::NEVER;
 
+    /// Route every non-empty scan of a mapped monoid to the GPU (`grain = 0`).
+    pub const ALL_ZERO: Self = Self::uniform(0);
+
     /// Never use the GPU.
     pub const NEVER: Self = Self::uniform(usize::MAX);
 
@@ -123,6 +126,14 @@ pub enum GrainPolicy {
     MeasuredForDevice,
     /// Exactly this table, whatever the device.
     Fixed(GrainTable),
+}
+
+impl GrainPolicy {
+    /// Route every non-empty scan of a mapped monoid (and every non-empty fused wave) to Vulkan.
+    #[inline]
+    pub const fn all_zero() -> Self {
+        Self::Fixed(GrainTable::ALL_ZERO)
+    }
 }
 
 #[derive(Clone, Debug)]
