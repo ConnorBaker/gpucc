@@ -45,6 +45,128 @@ fn make_sym64(
     }
 }
 
+/// Count and scatter must use exactly the same eligibility predicate, including
+/// `--retain-symbols-file` and mapping symbols. Keep the input `.symtab` order.
+fn live_locals<'a>(
+    obj_id: usize,
+    store: &'a ColumnarStore,
+    gc: &GcResult,
+    layout: &LinkLayout,
+) -> impl Iterator<Item = (usize, u16, &'a str)> {
+    let (start, end) = store.objs.sym_range[obj_id];
+    (start as usize..end as usize).filter_map(move |si| {
+        if store.syms.st_bind[si] != STB_LOCAL
+            || matches!(store.syms.st_type[si], STT_SECTION | STT_FILE)
+        {
+            return None;
+        }
+        let sec = store.syms.sec_id[si]? as usize;
+        let shndx = layout.sec_out_shndx[sec];
+        let name = store.syms.name[si].as_str();
+        if !gc.live_secs[sec]
+            || shndx == SHN_UNDEF
+            || name.is_empty()
+            || name.starts_with("$x")
+            || name.starts_with("$d")
+            || layout
+                .retain_symbols
+                .as_ref()
+                .is_some_and(|keep| !keep.contains(name))
+        {
+            return None;
+        }
+        Some((si, shndx, name))
+    })
+}
+
+fn emit_local_symbols(
+    store: &ColumnarStore,
+    gc: &GcResult,
+    layout: &LinkLayout,
+) -> (Vec<Elf64Sym>, StringTableBuilder) {
+    let mut offsets: Vec<_> = (0..store.objs.len())
+        .into_par_iter()
+        .map(|obj| {
+            if !store.objs.active[obj] {
+                return (0, 0);
+            }
+            live_locals(obj, store, gc, layout).fold((0, 0), |(count, bytes), (_, _, name)| {
+                (count + 1, bytes + name.len() + 1)
+            })
+        })
+        .collect();
+
+    // Exclusive scan in link order. Reserve index 0 and byte 0 for the null entries.
+    let mut end = (1, 1);
+    for offset in &mut offsets {
+        let (count, bytes) = *offset;
+        *offset = end;
+        end.0 += count;
+        end.1 += bytes;
+    }
+    offsets.push(end);
+    let mut syms = vec![make_sym64(0, 0, 0, SHN_UNDEF, 0, 0); end.0];
+    let mut strings = StringTableBuilder::new();
+    strings.bytes.resize(end.1, 0);
+
+    // Give each nonempty object exclusive ownership of both of its output slices.
+    let mut tasks = Vec::new();
+    let mut remaining_syms = &mut syms[1..];
+    let mut remaining_names = &mut strings.bytes[1..];
+    for (obj, pair) in offsets.windows(2).enumerate() {
+        let (sym, byte) = pair[0];
+        if sym == pair[1].0 {
+            continue;
+        }
+        let (entries, tail) = remaining_syms.split_at_mut(pair[1].0 - sym);
+        remaining_syms = tail;
+        let (names, tail) = remaining_names.split_at_mut(pair[1].1 - byte);
+        remaining_names = tail;
+        tasks.push((obj, byte, entries, names));
+    }
+    tasks
+        .into_par_iter()
+        .for_each(|(obj, base, entries, names)| {
+            let mut cursor = 0;
+            for (slot, (si, shndx, name)) in
+                entries.iter_mut().zip(live_locals(obj, store, gc, layout))
+            {
+                let st_name = (base + cursor) as u32;
+                names[cursor..cursor + name.len()].copy_from_slice(name.as_bytes());
+                cursor += name.len() + 1; // The NUL terminator was zero-filled by `resize`.
+
+                let st_type = store.syms.st_type[si];
+                // TLS values are offsets from PT_TLS.p_vaddr, not absolute VMAs.
+                let st_value = if st_type == STT_TLS {
+                    layout.input_sym_tls_offset[si].unwrap_or(0)
+                } else {
+                    layout.input_sym_vma[si]
+                };
+                // A referenced IFUNC names its canonical `.iplt` stub or its resolver.
+                let (st_type, shndx, st_value, st_size) = match layout.ifunc.local(si) {
+                    Some((_, ie)) if ie.canonical => (STT_FUNC, layout.iplt_out_shndx, st_value, 0),
+                    Some((idx, _)) => (
+                        st_type,
+                        shndx,
+                        layout.ifunc_resolver_vma[idx as usize],
+                        store.syms.st_size[si],
+                    ),
+                    None => (st_type, shndx, st_value, store.syms.st_size[si]),
+                };
+                *slot = make_sym64(
+                    st_name,
+                    (STB_LOCAL << 4) | (st_type & 0xf),
+                    store.syms.st_other[si],
+                    shndx,
+                    st_value,
+                    st_size,
+                );
+            }
+            debug_assert_eq!(cursor, names.len());
+        });
+    (syms, strings)
+}
+
 pub fn emit_executable(
     store: &ColumnarStore,
     global_syms: &GlobalSymTable,
@@ -52,9 +174,8 @@ pub fn emit_executable(
     merged_strings: &MergedStringPool,
     layout: &LinkLayout,
 ) -> Result<Vec<u8>, LinkError> {
-    // 1. Build `.symtab`, `.strtab`, and `.shstrtab` non-alloc metadata tables.
-    let mut strtab = StringTableBuilder::new();
-    let mut out_syms: Vec<Elf64Sym> = vec![make_sym64(0, 0, 0, SHN_UNDEF, 0, 0)];
+    // 1. Emit live `STB_LOCAL` symbols first (ELF `sh_info` partitioning).
+    let (mut out_syms, mut strtab) = emit_local_symbols(store, gc, layout);
 
     // `--retain-symbols-file`: keep only the listed names in `.symtab` (never affects `.dynsym`).
     let retained = |name: &str| -> bool {
@@ -64,70 +185,6 @@ pub fn emit_executable(
             .is_none_or(|keep| keep.contains(name))
     };
 
-    // Emit live `STB_LOCAL` symbols first (required by ELF `sh_info` partitioning).
-    for obj_id in 0..store.objs.len() {
-        if !store.objs.active[obj_id] {
-            continue;
-        }
-        let (s_start, s_end) = store.objs.sym_range[obj_id];
-        for sym_id in s_start..s_end {
-            let si = sym_id as usize;
-            if store.syms.st_bind[si] != STB_LOCAL {
-                continue;
-            }
-            let st_type = store.syms.st_type[si];
-            if st_type == STT_SECTION || st_type == STT_FILE {
-                continue;
-            }
-            let name = store.syms.name[si].as_str();
-            if name.is_empty()
-                || name.starts_with("$x")
-                || name.starts_with("$d")
-                || !retained(name)
-            {
-                continue;
-            }
-            if let Some(sid) = store.syms.sec_id[si] {
-                let seci = sid as usize;
-                if !gc.live_secs[seci] {
-                    continue;
-                }
-                let shndx = layout.sec_out_shndx[seci];
-                if shndx == SHN_UNDEF {
-                    continue;
-                }
-                let st_name = strtab.push(name);
-                // ELF64 TLS rule: `STT_TLS` symbol `st_value` is offset from `PT_TLS.p_vaddr`!
-                let st_value = if st_type == STT_TLS {
-                    layout.input_sym_tls_offset[si].unwrap_or(0)
-                } else {
-                    layout.input_sym_vma[si]
-                };
-                // A referenced IFUNC: the plain function at its `.iplt` stub when its
-                // address is canonical, else still the IFUNC naming its resolver.
-                let (st_type, shndx, st_value, st_size) = match layout.ifunc.local(si) {
-                    Some((_, ie)) if ie.canonical => {
-                        (STT_FUNC, layout.iplt_out_shndx, st_value, 0)
-                    }
-                    Some((idx, _)) => (
-                        st_type,
-                        shndx,
-                        layout.ifunc_resolver_vma[idx as usize],
-                        store.syms.st_size[si],
-                    ),
-                    None => (st_type, shndx, st_value, store.syms.st_size[si]),
-                };
-                out_syms.push(make_sym64(
-                    st_name,
-                    (STB_LOCAL << 4) | (st_type & 0xf),
-                    store.syms.st_other[si],
-                    shndx,
-                    st_value,
-                    st_size,
-                ));
-            }
-        }
-    }
     // Emit live defined global symbols: first the ones a `--version-script` `local:` pattern
     // hides (demoted to `STB_LOCAL`; they keep the `STV_HIDDEN` visibility the export pass
     // gave them, as `lld` lists them), then the `STB_GLOBAL` / `STB_WEAK` ones.
