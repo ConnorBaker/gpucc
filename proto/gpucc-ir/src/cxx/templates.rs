@@ -1031,15 +1031,21 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
         let mty = CxxType::Class(cid).to_mangle_type(&self.classes, &self.enums);
         let vtable_sym = format!("_ZTV{}", mangle_type_str(&mty));
+        let rtti_sym = self.ensure_rtti_type_info(&CxxType::Class(cid));
 
         if self.emitted_vtables.insert(vtable_sym.clone()) {
             // Primary vtable layout:
             //   qword 0 (`offset 0`):  offset-to-top = 0
-            //   qword 1 (`offset 8`):  RTTI pointer  = 0
+            //   qword 1 (`offset 8`):  RTTI pointer  = &_ZTI<Class>
             //   qwords 2.. (`offset 16 + 8*i`): virtual function pointers (`vptr == &_ZTV... + 16`)
             let total_qwords = (2 + slots.len()) as u32;
             let byte_size = total_qwords * 8;
-            let mut relocs = Vec::with_capacity(slots.len());
+            let mut relocs = Vec::with_capacity(1 + slots.len());
+            relocs.push(DataReloc {
+                offset: 8,
+                symbol: rtti_sym,
+                addend: 0,
+            });
             for (i, slot) in slots.iter().enumerate() {
                 if let Some(ref fn_sym) = slot.target_mangled_sym {
                     relocs.push(DataReloc {
@@ -1065,6 +1071,294 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.classes[cid.0 as usize].vtable_symbol = Some(vtable_sym);
         self.classes[cid.0 as usize].vtable_slots = slots;
         Ok(())
+    }
+
+    /// Ensure an 8-byte local `.data` indirect pointer slot `DW.ref.<target>` exists so host code
+    /// can load external / weak addresses (`&_ZTI*`, `&_ZN*D1Ev`) PC-relatively in PIE and `-fPIC`
+    /// builds without text relocations.
+    pub(super) fn ensure_dw_ref_slot(&mut self, target_sym: &str) -> String {
+        let slot_name = format!("DW.ref.{target_sym}");
+        if !self.globals.iter().any(|g| g.name == slot_name) {
+            let void_ptr = self.types.intern_ptr(HirTypeTable::I8);
+            self.globals.push(HirGlobalVar {
+                name: slot_name.clone(),
+                ty: void_ptr,
+                linkage: SymLinkage::Local,
+                section: GlobalSectionKind::Data,
+                size: 8,
+                align: 8,
+                init_bytes: vec![0u8; 8],
+                relocs: vec![DataReloc {
+                    offset: 0,
+                    symbol: target_sym.to_string(),
+                    addend: 0,
+                }],
+            });
+        }
+        slot_name
+    }
+
+    /// Ensure the Itanium C++ ABI §2.9.5 `_ZTI<type>` (and `_ZTS<type>` for non-runtime types)
+    /// exists for `raw_ty` (after `[except.throw]` / `[except.handle]` decay) and return `_ZTI...`.
+    pub(super) fn ensure_rtti_type_info(&mut self, raw_ty: &CxxType) -> String {
+        let decayed = raw_ty.decay();
+        self.ensure_rtti_for_unqualified(&decayed)
+    }
+
+    fn ensure_rtti_for_unqualified(&mut self, ty: &CxxType) -> String {
+        let clean = ty.unqualified();
+        let mty = clean.to_mangle_type(&self.classes, &self.enums);
+        let type_code = mangle_type_str(&mty);
+        let zti_sym = format!("_ZTI{type_code}");
+
+        // Itanium C++ ABI §2.9.2: fundamental types `X`, `X*`, and `const X*` are defined in
+        // `libsupc++` / `libstdc++` and referenced externally.
+        let provided_by_runtime = match clean {
+            CxxType::Builtin(_) => true,
+            CxxType::Ptr(inner) => match inner.as_ref() {
+                CxxType::Builtin(_) => true,
+                CxxType::Const(sub) => matches!(sub.as_ref(), CxxType::Builtin(_)),
+                _ => false,
+            },
+            _ => false,
+        };
+        if provided_by_runtime || !self.emitted_rtti.insert(zti_sym.clone()) {
+            return zti_sym;
+        }
+
+        let zts_sym = format!("_ZTS{type_code}");
+        let mut zts_bytes = Vec::with_capacity(type_code.len() + 1);
+        zts_bytes.extend_from_slice(type_code.as_bytes());
+        zts_bytes.push(0);
+        let zts_len = zts_bytes.len() as u32;
+        let zts_ty = self.types.intern_array(HirTypeTable::I8, zts_len);
+        self.globals.push(HirGlobalVar {
+            name: zts_sym.clone(),
+            ty: zts_ty,
+            linkage: SymLinkage::Weak,
+            section: GlobalSectionKind::Rodata,
+            size: zts_len,
+            align: 1,
+            init_bytes: zts_bytes,
+            relocs: Vec::new(),
+        });
+
+        let (byte_size, init_bytes, relocs): (u32, Vec<u8>, Vec<DataReloc>) = match clean {
+            CxxType::Class(cid) => {
+                let base_opt = self.classes[cid.0 as usize].base_class;
+                let base_off = self.classes[cid.0 as usize].base_byte_offset;
+                match base_opt {
+                    None => (
+                        16,
+                        vec![0u8; 16],
+                        vec![
+                            DataReloc {
+                                offset: 0,
+                                symbol: "_ZTVN10__cxxabiv117__class_type_infoE".to_string(),
+                                addend: 16,
+                            },
+                            DataReloc {
+                                offset: 8,
+                                symbol: zts_sym,
+                                addend: 0,
+                            },
+                        ],
+                    ),
+                    Some(bcid) if base_off == 0 => {
+                        let base_zti = self.ensure_rtti_for_unqualified(&CxxType::Class(bcid));
+                        (
+                            24,
+                            vec![0u8; 24],
+                            vec![
+                                DataReloc {
+                                    offset: 0,
+                                    symbol: "_ZTVN10__cxxabiv120__si_class_type_infoE".to_string(),
+                                    addend: 16,
+                                },
+                                DataReloc {
+                                    offset: 8,
+                                    symbol: zts_sym,
+                                    addend: 0,
+                                },
+                                DataReloc {
+                                    offset: 16,
+                                    symbol: base_zti,
+                                    addend: 0,
+                                },
+                            ],
+                        )
+                    }
+                    Some(bcid) => {
+                        // Single public non-virtual base at non-zero offset (e.g. polymorphic
+                        // `Derived` introducing a `vptr` at offset 0 above non-polymorphic `Base`):
+                        // `__vmi_class_type_info` with 1 base entry and `(offset << 8) | __public_mask`.
+                        let base_zti = self.ensure_rtti_for_unqualified(&CxxType::Class(bcid));
+                        let mut bytes = vec![0u8; 40];
+                        bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
+                        let offset_flags: i64 = (i64::from(base_off) << 8) | 0x2;
+                        bytes[32..40].copy_from_slice(&offset_flags.to_le_bytes());
+                        (
+                            40,
+                            bytes,
+                            vec![
+                                DataReloc {
+                                    offset: 0,
+                                    symbol: "_ZTVN10__cxxabiv121__vmi_class_type_infoE".to_string(),
+                                    addend: 16,
+                                },
+                                DataReloc {
+                                    offset: 8,
+                                    symbol: zts_sym,
+                                    addend: 0,
+                                },
+                                DataReloc {
+                                    offset: 24,
+                                    symbol: base_zti,
+                                    addend: 0,
+                                },
+                            ],
+                        )
+                    }
+                }
+            }
+            CxxType::Enum(_) => (
+                16,
+                vec![0u8; 16],
+                vec![
+                    DataReloc {
+                        offset: 0,
+                        symbol: "_ZTVN10__cxxabiv116__enum_type_infoE".to_string(),
+                        addend: 16,
+                    },
+                    DataReloc {
+                        offset: 8,
+                        symbol: zts_sym,
+                        addend: 0,
+                    },
+                ],
+            ),
+            CxxType::Ptr(pointee) => {
+                let mut flags = 0u32;
+                if pointee.is_const_qualified() {
+                    flags |= 0x1;
+                }
+                if pointee.is_volatile_qualified() {
+                    flags |= 0x2;
+                }
+                let target_zti = self.ensure_rtti_for_unqualified(pointee.unqualified());
+                let mut bytes = vec![0u8; 32];
+                bytes[16..20].copy_from_slice(&flags.to_le_bytes());
+                (
+                    32,
+                    bytes,
+                    vec![
+                        DataReloc {
+                            offset: 0,
+                            symbol: "_ZTVN10__cxxabiv119__pointer_type_infoE".to_string(),
+                            addend: 16,
+                        },
+                        DataReloc {
+                            offset: 8,
+                            symbol: zts_sym,
+                            addend: 0,
+                        },
+                        DataReloc {
+                            offset: 24,
+                            symbol: target_zti,
+                            addend: 0,
+                        },
+                    ],
+                )
+            }
+            CxxType::Function(_) => (
+                16,
+                vec![0u8; 16],
+                vec![
+                    DataReloc {
+                        offset: 0,
+                        symbol: "_ZTVN10__cxxabiv120__function_type_infoE".to_string(),
+                        addend: 16,
+                    },
+                    DataReloc {
+                        offset: 8,
+                        symbol: zts_sym,
+                        addend: 0,
+                    },
+                ],
+            ),
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                let mut flags = 0u32;
+                if member_ty.is_const_qualified() {
+                    flags |= 0x1;
+                }
+                if member_ty.is_volatile_qualified() {
+                    flags |= 0x2;
+                }
+                let target_zti = self.ensure_rtti_for_unqualified(member_ty.unqualified());
+                let ctx_zti = self.ensure_rtti_for_unqualified(class_ty.unqualified());
+                let mut bytes = vec![0u8; 40];
+                bytes[16..20].copy_from_slice(&flags.to_le_bytes());
+                (
+                    40,
+                    bytes,
+                    vec![
+                        DataReloc {
+                            offset: 0,
+                            symbol: "_ZTVN10__cxxabiv129__pointer_to_member_type_infoE"
+                                .to_string(),
+                            addend: 16,
+                        },
+                        DataReloc {
+                            offset: 8,
+                            symbol: zts_sym,
+                            addend: 0,
+                        },
+                        DataReloc {
+                            offset: 24,
+                            symbol: target_zti,
+                            addend: 0,
+                        },
+                        DataReloc {
+                            offset: 32,
+                            symbol: ctx_zti,
+                            addend: 0,
+                        },
+                    ],
+                )
+            }
+            _ => (
+                16,
+                vec![0u8; 16],
+                vec![
+                    DataReloc {
+                        offset: 0,
+                        symbol: "_ZTVN10__cxxabiv117__class_type_infoE".to_string(),
+                        addend: 16,
+                    },
+                    DataReloc {
+                        offset: 8,
+                        symbol: zts_sym,
+                        addend: 0,
+                    },
+                ],
+            ),
+        };
+
+        let zti_ty = self.types.intern_array(HirTypeTable::U64, byte_size / 8);
+        self.globals.push(HirGlobalVar {
+            name: zti_sym.clone(),
+            ty: zti_ty,
+            linkage: SymLinkage::Weak,
+            section: GlobalSectionKind::Data,
+            size: byte_size,
+            align: 8,
+            init_bytes,
+            relocs,
+        });
+        zti_sym
     }
 
     /// True when `cid` declares any user constructor OTHER than an implicit copy/move constructor.

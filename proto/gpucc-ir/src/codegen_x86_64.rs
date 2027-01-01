@@ -9,11 +9,13 @@
 
 use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::BitIntrinsicKind;
+use crate::eh_tables::{emit_unwind_sections, resolve_call_sites, FuncUnwind};
 use crate::elf_obj::{
     Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, EM_X86_64, R_X86_64_GOTPCREL,
     R_X86_64_PC32, R_X86_64_PLT32,
 };
 use crate::hir::{GlobalSectionKind, SmallStructRetDesc, SymLinkage};
+use gpucc_ehframe::{Arch as EhArch, FrameUnwindPlan, PrologueOffsets};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
@@ -113,15 +115,36 @@ pub fn emit_x86_64_elf_full<B: ComputeBackend>(
         rodata_str_ids.push(obj.add_rodata_cstr(s));
     }
 
-    let sections: Vec<FuncSection> = backend
+    let sections: Vec<(FuncSection, FuncUnwind)> = backend
         .parallel_compile_items(&module.funcs, |_, func| {
             emit_x86_64_function(func, &rodata_str_ids, pic, &local_syms)
         })
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
 
-    for fsec in sections {
+    let mut unwinds: Vec<FuncUnwind> = Vec::with_capacity(sections.len());
+    for (fsec, unwind) in sections {
         obj.push_func(fsec);
+        unwinds.push(unwind);
+    }
+    if module.unwind_tables {
+        if emit_freestanding_start {
+            // No runtime is linked: a cleanup pad's resume call or RTTI vtable reference must not
+            // keep a freestanding link from succeeding (nothing can unwind into it either).
+            for weak_sym in [
+                "_Unwind_Resume",
+                "_ZTVN10__cxxabiv117__class_type_infoE",
+                "_ZTVN10__cxxabiv120__si_class_type_infoE",
+                "_ZTVN10__cxxabiv121__vmi_class_type_infoE",
+                "_ZTVN10__cxxabiv116__enum_type_infoE",
+                "_ZTVN10__cxxabiv119__pointer_type_infoE",
+                "_ZTVN10__cxxabiv120__function_type_infoE",
+                "_ZTVN10__cxxabiv129__pointer_to_member_type_infoE",
+            ] {
+                obj.weak_externs.insert(weak_sym.to_string());
+            }
+        }
+        emit_unwind_sections(EhArch::X86_64, &unwinds, &mut obj)?;
     }
 
     if emit_freestanding_start
@@ -313,12 +336,27 @@ fn classify_sysv_struct_arg(byte_size: u32, int_i: usize) -> SysVStructArg {
     }
 }
 
+fn x86_64_dwarf_gpr(reg: u8) -> u16 {
+    match reg {
+        RAX => 0,
+        RDX => 1,
+        RCX => 2,
+        RBX => gpucc_ehframe::cie_fde::x86_64::RBX,
+        RSI => 4,
+        RDI => 5,
+        RBP => gpucc_ehframe::cie_fde::x86_64::RBP,
+        RSP => gpucc_ehframe::cie_fde::x86_64::RSP,
+        8..=15 => u16::from(reg),
+        _ => unreachable!("unexpected x86-64 GPR encoding {reg}"),
+    }
+}
+
 fn emit_x86_64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &std::collections::HashSet<&str>,
-) -> Result<FuncSection, String> {
+) -> Result<(FuncSection, FuncUnwind), String> {
     let raw_liveness = func
         .liveness
         .as_ref()
@@ -438,9 +476,12 @@ fn emit_x86_64_function(
     for &creg in &frame.reg_plan.used_callee_saved {
         emit_push_reg(&mut code, creg);
     }
+    let callee_saves_end = code.len() as u32;
     if frame.sub_rsp_bytes > 0 {
         emit_sub_rsp_imm32(&mut code, frame.sub_rsp_bytes);
     }
+    let prologue_end = code.len() as u32;
+    let mut eh_calls: Vec<(u32, u32, usize)> = Vec::new();
 
     let mut call_int_i = 0usize;
     let mut call_xmm_i = 0u8;
@@ -500,6 +541,27 @@ fn emit_x86_64_function(
             }
 
             let inst = func.insts[idx];
+            if inst.op == MirOp::EhPad {
+                // Landing pad entry: on SysV x86-64 the unwinder passes the exception object in
+                // `%rax` (DWARF reg 0) and the selector in `%rdx` (DWARF reg 1).
+                emit_mem_store(
+                    &mut code,
+                    true,
+                    RAX,
+                    RBP,
+                    frame.slot_rbp_offs[inst.src0 as usize],
+                );
+                emit_mem_store(
+                    &mut code,
+                    true,
+                    RDX,
+                    RBP,
+                    frame.slot_rbp_offs[inst.src1 as usize],
+                );
+                idx += 1;
+                continue;
+            }
+            let inst_start = code.len();
             emit_x86_64_inst(
                 func,
                 inst,
@@ -516,6 +578,9 @@ fn emit_x86_64_function(
                 &mut code,
                 &mut relocs,
             )?;
+            if matches!(inst.op, MirOp::Call | MirOp::CallIndirect) {
+                eh_calls.push((inst_start as u32, (code.len() - inst_start) as u32, bb_idx));
+            }
             idx += 1;
         }
     }
@@ -528,12 +593,40 @@ fn emit_x86_64_function(
         code[fx.disp32_off..fx.disp32_off + 4].copy_from_slice(&rel32.to_le_bytes());
     }
 
-    Ok(FuncSection {
-        name: func.name.clone(),
-        linkage: func.linkage,
-        code,
-        relocs,
-    })
+    // Unwind description: `push rbp; mov rbp, rsp`, then one `push` per callee-saved GPR, then
+    // optional `sub rsp, #imm32` with `CFA = rbp + 16` (`cfa_on_fp = true`).
+    let mut plan = FrameUnwindPlan::new(EhArch::X86_64, func.name.clone(), code.len() as u32);
+    plan.frame_size = 16 + callee_bytes + frame.sub_rsp_bytes;
+    plan.rbp_saved = true;
+    plan.cfa_on_fp = true;
+    plan.saved_gprs = frame
+        .reg_plan
+        .used_callee_saved
+        .iter()
+        .enumerate()
+        .map(|(i, &reg)| (x86_64_dwarf_gpr(reg), -24 - 8 * (i as i32)))
+        .collect();
+    plan.prologue = PrologueOffsets {
+        frame_alloc: prologue_end,
+        fp_save: 1,
+        fp_setup: 4,
+        callee_saves: callee_saves_end,
+    };
+    let (call_sites, types) = resolve_call_sites(func, &eh_calls, &bb_offs);
+
+    Ok((
+        FuncSection {
+            name: func.name.clone(),
+            linkage: func.linkage,
+            code,
+            relocs,
+        },
+        FuncUnwind {
+            plan,
+            call_sites,
+            types,
+        },
+    ))
 }
 
 fn emit_x86_cmp_flags(
@@ -1478,6 +1571,8 @@ fn emit_x86_64_inst(
         MirOp::GpuReadReg | MirOp::SharedAddr | MirOp::ConstVarAddr => {
             return Err("GPU intrinsic encountered in x86_64 host codegen".to_string());
         }
+        // Landing pad markers are emitted by `emit_x86_64_function` itself.
+        MirOp::EhPad | MirOp::EhFilter => {}
     }
     Ok(())
 }

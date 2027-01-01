@@ -30,6 +30,8 @@ name = "gpucc-ir"
 version = "0.1.0"
 dependencies = [
  "gpucc-driver",
+ "gpucc-ehframe",
+ "gpucc-ld",
  "gpucc-preproc",
 ]
 

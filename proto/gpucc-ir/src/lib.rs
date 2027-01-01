@@ -10,6 +10,7 @@ pub mod cuda_abi;
 #[path = "cxx/mod.rs"]
 pub mod cxx_frontend;
 pub mod dyck;
+pub mod eh_tables;
 pub mod elf_obj;
 pub mod expr_ansv;
 pub mod hir;

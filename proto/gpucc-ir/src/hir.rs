@@ -955,6 +955,29 @@ pub enum HirStmt {
     Goto(u32),
     /// Inline PTX `asm` / `asm volatile(...)` statement (`HirFunc::inline_asms[idx]`).
     InlineAsm(u32),
+    /// C++ exception region (host functions only; other execution spaces lower `body_slice`
+    /// alone). A call in `body_slice` that unwinds enters the region's landing pad, which stores
+    /// the exception object pointer in `exc_sym` and the selector in `sel_sym` (both
+    /// address-taken 8-byte locals shared by every region of the function) and then runs
+    /// `pad_slice`. Calls inside `pad_slice` belong to the enclosing region. `pad_slice` either
+    /// ends in [`HirStmt::EhResume`] or falls through to the statement after the region.
+    EhTry {
+        body_slice: (u32, u32),
+        pad_slice: (u32, u32),
+        exc_sym: HirSymId,
+        sel_sym: HirSymId,
+        /// `catch` clauses in source order: the `std::type_info` symbol (`None` = `catch (...)`)
+        /// and the selector value the personality reports for it. A type has the same selector
+        /// value in every region of a function.
+        catches: Vec<(Option<String>, u32)>,
+        /// The pad must also run when no clause matches (destructors, `__cxa_end_catch`).
+        is_cleanup: bool,
+    },
+    /// Leave a landing pad with the exception still in flight: continue in the enclosing
+    /// region's pad, or call `_Unwind_Resume(exc_sym)` when there is none.
+    EhResume {
+        exc_sym: HirSymId,
+    },
 }
 
 /// Storage class of a function-local symbol. Plain locals (scalars, structs and C99 fixed-size
@@ -1087,6 +1110,9 @@ pub struct HirModule {
     pub constant_vars: Vec<HirConstantVar>,
     pub has_cuda_launches: bool,
     pub monomorph_stats: MonomorphStats,
+    /// Emit `.eh_frame` unwind tables for host functions (C++ translation units: an exception
+    /// thrown by a callee must be able to unwind through every frame).
+    pub unwind_tables: bool,
 }
 
 /// Blueprint for an uninstantiated `template<typename T, ...>` function definition.
@@ -1634,6 +1660,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         constant_vars,
         has_cuda_launches,
         monomorph_stats,
+        unwind_tables: false,
     })
 }
 

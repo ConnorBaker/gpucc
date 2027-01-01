@@ -1063,6 +1063,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             next_slot_offer: 0,
             tmp_counter: 0,
             var_decl_backing_scope: None,
+            eh_slots: None,
+            eh_type_filters: Vec::new(),
         };
 
         let root_scope = lowerer.push_scope(None);
@@ -1190,6 +1192,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     &mut prologue_stmts,
                 )?;
                 lowerer.emit_scope_exit_raii(init_scope, &mut prologue_stmts);
+                if let Some(base_dtor) = lowerer.compiler.classes[base_cid.0 as usize]
+                    .dtor_mangled_d2
+                    .clone()
+                    .or_else(|| {
+                        lowerer.compiler.classes[base_cid.0 as usize]
+                            .dtor_mangled_d1
+                            .clone()
+                    })
+                {
+                    lowerer.push_raii_action(
+                        root_scope,
+                        super::lower_stmt::RaiiAction::UnwindOnlyThisBase {
+                            cid,
+                            base_cid,
+                            dtor: base_dtor,
+                        },
+                    );
+                }
             }
 
             // (2) Primary `vptr` initialization (overwriting `Base`'s `vptr` with `Derived`'s `_ZTV`)!
@@ -1242,6 +1262,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         }
                     }
                     lowerer.emit_scope_exit_raii(init_scope, &mut prologue_stmts);
+                    if let Some(sub_dtor) = lowerer.compiler.classes[sub_cid.0 as usize]
+                        .dtor_mangled_d1
+                        .clone()
+                    {
+                        lowerer.push_raii_action(
+                            root_scope,
+                            super::lower_stmt::RaiiAction::UnwindOnlyThisField {
+                                struct_id: sid,
+                                field_idx: hir_fidx,
+                                sub_hir_ty: sub_hir,
+                                dtor: sub_dtor,
+                            },
+                        );
+                    }
                     continue;
                 }
 
@@ -1309,11 +1343,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let body_ids = lowerer.lower_block_in_scope(body_stmts, body_scope)?;
         let ended_ret = lowerer.stmt_ends_with_unconditional_return(&body_ids);
         all_stmts.extend(body_ids);
-        if !ended_ret {
-            lowerer.emit_scope_exit_raii(root_scope, &mut all_stmts);
-            if is_destructor_fn {
-                lowerer.emit_destructor_member_and_base_cleanup(root_scope, &mut all_stmts);
-            }
+        lowerer.close_scope_raii(root_scope, &mut all_stmts, !ended_ret);
+        if !ended_ret && is_destructor_fn {
+            lowerer.emit_destructor_member_and_base_cleanup(root_scope, &mut all_stmts);
         }
 
         let body_slice = lowerer.pack_slice(&all_stmts);

@@ -288,8 +288,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let snap_ops = self.ops.len();
                 let snap_args = self.call_args.len();
                 let snap_stmts = self.stmts.len();
+                let snap_items = self.block_items.len();
                 let snap_syms = self.symbols.len();
                 let snap_strs = self.compiler.rodata_strings.len();
+                let snap_eh_slots = self.eh_slots;
+                let snap_eh_filters = self.eh_type_filters.len();
                 let discard_scope = self.push_scope(Some(scope));
                 let mut discard = Vec::new();
                 let lv = self.lower_expr(inner, discard_scope, &mut discard)?;
@@ -303,8 +306,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.ops.truncate(snap_ops);
                 self.call_args.truncate(snap_args);
                 self.stmts.truncate(snap_stmts);
+                self.block_items.truncate(snap_items);
                 self.symbols.truncate(snap_syms);
                 self.compiler.rodata_strings.truncate(snap_strs);
+                self.eh_slots = snap_eh_slots;
+                self.eh_type_filters.truncate(snap_eh_filters);
                 let op = self.push_op(HirOpKind::ConstInt(i64::from(sz)), HirTypeTable::U64);
                 Ok(LoweredVal {
                     op,
@@ -333,7 +339,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let snap_ops = self.ops.len();
                 let snap_args = self.call_args.len();
                 let snap_stmts = self.stmts.len();
+                let snap_items = self.block_items.len();
                 let snap_syms = self.symbols.len();
+                let snap_eh_slots = self.eh_slots;
+                let snap_eh_filters = self.eh_type_filters.len();
                 let discard_scope = self.push_scope(Some(scope));
                 let mut discard = Vec::new();
                 let lv = self.lower_expr(inner, discard_scope, &mut discard)?;
@@ -347,7 +356,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.ops.truncate(snap_ops);
                 self.call_args.truncate(snap_args);
                 self.stmts.truncate(snap_stmts);
+                self.block_items.truncate(snap_items);
                 self.symbols.truncate(snap_syms);
+                self.eh_slots = snap_eh_slots;
+                self.eh_type_filters.truncate(snap_eh_filters);
                 let op = self.push_op(HirOpKind::ConstInt(i64::from(al)), HirTypeTable::U64);
                 Ok(LoweredVal {
                     op,
@@ -2132,7 +2144,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             (self.lower_expr(else_e, else_scope, &mut else_stmts)?, None)
         };
 
-        if then_v.cxx_ty.is_void() {
+        let then_throws = matches!(then_e, CxxExpr::Throw(_));
+        let else_throws = matches!(else_e, CxxExpr::Throw(_));
+
+        if then_v.cxx_ty.is_void() && else_v.cxx_ty.is_void() {
             self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
             self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
             let then_slice = self.pack_slice(&then_stmts);
@@ -2153,7 +2168,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             });
         }
 
-        let res_cxx = if then_v.cxx_ty.decay() == else_v.cxx_ty.decay() {
+        let res_cxx = if then_throws {
+            else_v.cxx_ty.decay()
+        } else if else_throws {
+            then_v.cxx_ty.decay()
+        } else if then_v.cxx_ty.decay() == else_v.cxx_ty.decay() {
             then_v.cxx_ty.decay()
         } else if let Some(cp) = self.composite_pointer_type(&then_v.cxx_ty, &else_v.cxx_ty) {
             cp
@@ -2174,10 +2193,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             if offered_slot.is_some() {
                 let _ = self.take_result_slot(slot_sty);
             }
-            if used_then.is_none() {
+            if !then_throws && used_then.is_none() {
                 self.convert_construct_class_at(dest_ptr, rcid, &then_v, then_scope, &mut then_stmts)?;
             }
-            if used_else.is_none() {
+            if !else_throws && used_else.is_none() {
                 self.convert_construct_class_at(dest_ptr, rcid, &else_v, else_scope, &mut else_stmts)?;
             }
             self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
@@ -2205,15 +2224,23 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Ok(self.class_val_at(dest_ptr, rcid, false));
         }
 
-        // ISO C++17 `[expr.cond]/4`: when both branches are lvalues of the same type `T` (and no
-        // prvalue result slot was requested), `cond ? a : b` is a zero-copy lvalue `*(cond ? &a : &b)`!
-        if active_slot.is_none()
-            && then_v.is_lval
-            && else_v.is_lval
-            && then_v.cxx_ty.non_ref() == else_v.cxx_ty.non_ref()
-            && let (Some(tlv), Some(elv)) = (then_v.lval.as_ref(), else_v.lval.as_ref())
-        {
-            let lval_cxx = then_v.cxx_ty.non_ref().clone();
+        // ISO C++17 `[expr.cond]/2,4`: when one branch is a `throw` and the other is an lvalue, or
+        // both branches are lvalues of the same type `T` (and no prvalue result slot was requested),
+        // `cond ? a : b` is a zero-copy lvalue!
+        let lval_pair_ok = active_slot.is_none()
+            && ((then_throws && else_v.is_lval && else_v.lval.is_some())
+                || (else_throws && then_v.is_lval && then_v.lval.is_some())
+                || (then_v.is_lval
+                    && else_v.is_lval
+                    && then_v.cxx_ty.non_ref() == else_v.cxx_ty.non_ref()
+                    && then_v.lval.is_some()
+                    && else_v.lval.is_some()));
+        if lval_pair_ok {
+            let lval_cxx = if then_throws {
+                else_v.cxx_ty.non_ref().clone()
+            } else {
+                then_v.cxx_ty.non_ref().clone()
+            };
             let elem_hir = lval_cxx.to_hir_type(
                 &mut self.compiler.types,
                 &self.compiler.classes,
@@ -2229,26 +2256,32 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 },
                 scope,
             ));
-            let t_addr_raw = self.address_of_lvalue(tlv, elem_hir);
-            let t_addr = self.coerce_hir_op(t_addr_raw, ptr_ty);
-            then_stmts.push(self.push_stmt(
-                HirStmt::Assign {
-                    target: HirLValue::Var(ptr_sym),
-                    value: t_addr,
-                },
-                then_scope,
-            ));
+            if !then_throws {
+                let tlv = then_v.lval.as_ref().unwrap();
+                let t_addr_raw = self.address_of_lvalue(tlv, elem_hir);
+                let t_addr = self.coerce_hir_op(t_addr_raw, ptr_ty);
+                then_stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Var(ptr_sym),
+                        value: t_addr,
+                    },
+                    then_scope,
+                ));
+            }
             self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
 
-            let e_addr_raw = self.address_of_lvalue(elv, elem_hir);
-            let e_addr = self.coerce_hir_op(e_addr_raw, ptr_ty);
-            else_stmts.push(self.push_stmt(
-                HirStmt::Assign {
-                    target: HirLValue::Var(ptr_sym),
-                    value: e_addr,
-                },
-                else_scope,
-            ));
+            if !else_throws {
+                let elv = else_v.lval.as_ref().unwrap();
+                let e_addr_raw = self.address_of_lvalue(elv, elem_hir);
+                let e_addr = self.coerce_hir_op(e_addr_raw, ptr_ty);
+                else_stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Var(ptr_sym),
+                        value: e_addr,
+                    },
+                    else_scope,
+                ));
+            }
             self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
 
             let then_slice = self.pack_slice(&then_stmts);
@@ -2277,43 +2310,51 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         if let CxxType::Class(rcid) = *res_cxx.unqualified() {
             self.symbols[tmp_sym.0 as usize].address_taken = true;
-            let dst_p = self.addr_of_sym(tmp_sym);
-            self.convert_construct_class_at(dst_p, rcid, &then_v, then_scope, &mut then_stmts)?;
+            if !then_throws {
+                let dst_p = self.addr_of_sym(tmp_sym);
+                self.convert_construct_class_at(dst_p, rcid, &then_v, then_scope, &mut then_stmts)?;
+            }
             self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
 
-            let dst_p2 = self.addr_of_sym(tmp_sym);
-            self.convert_construct_class_at(dst_p2, rcid, &else_v, else_scope, &mut else_stmts)?;
+            if !else_throws {
+                let dst_p2 = self.addr_of_sym(tmp_sym);
+                self.convert_construct_class_at(dst_p2, rcid, &else_v, else_scope, &mut else_stmts)?;
+            }
             self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
             self.prvalue_temps.insert(tmp_sym);
         } else {
-            let tv_op = if res_cxx.is_member_fn_ptr() {
-                self.coerce_or_materialize_pmf(&then_v, &res_cxx, then_scope, &mut then_stmts)?
-                    .op
-            } else {
-                self.coerce_cxx_scalar(&then_v, &res_cxx)
-            };
-            then_stmts.push(self.push_stmt(
-                HirStmt::Assign {
-                    target: HirLValue::Var(tmp_sym),
-                    value: tv_op,
-                },
-                then_scope,
-            ));
+            if !then_throws {
+                let tv_op = if res_cxx.is_member_fn_ptr() {
+                    self.coerce_or_materialize_pmf(&then_v, &res_cxx, then_scope, &mut then_stmts)?
+                        .op
+                } else {
+                    self.coerce_cxx_scalar(&then_v, &res_cxx)
+                };
+                then_stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Var(tmp_sym),
+                        value: tv_op,
+                    },
+                    then_scope,
+                ));
+            }
             self.hoist_conditional_raii_from_branch(then_scope, scope, out, &mut then_stmts);
 
-            let ev_op = if res_cxx.is_member_fn_ptr() {
-                self.coerce_or_materialize_pmf(&else_v, &res_cxx, else_scope, &mut else_stmts)?
-                    .op
-            } else {
-                self.coerce_cxx_scalar(&else_v, &res_cxx)
-            };
-            else_stmts.push(self.push_stmt(
-                HirStmt::Assign {
-                    target: HirLValue::Var(tmp_sym),
-                    value: ev_op,
-                },
-                else_scope,
-            ));
+            if !else_throws {
+                let ev_op = if res_cxx.is_member_fn_ptr() {
+                    self.coerce_or_materialize_pmf(&else_v, &res_cxx, else_scope, &mut else_stmts)?
+                        .op
+                } else {
+                    self.coerce_cxx_scalar(&else_v, &res_cxx)
+                };
+                else_stmts.push(self.push_stmt(
+                    HirStmt::Assign {
+                        target: HirLValue::Var(tmp_sym),
+                        value: ev_op,
+                    },
+                    else_scope,
+                ));
+            }
             self.hoist_conditional_raii_from_branch(else_scope, scope, out, &mut else_stmts);
         }
 
@@ -2887,33 +2928,284 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
     pub(super) fn lower_throw_expr(
         &mut self,
-        _opt_expr: Option<&CxxExpr>,
+        opt_expr: Option<&CxxExpr>,
         scope: HirScopeId,
         out: &mut Vec<HirStmtId>,
     ) -> Result<LoweredVal, String> {
-        // Phase 4 wires `__cxa_allocate_exception` + `__cxa_throw` / `__cxa_rethrow` here.
-        let trap_name = "abort".to_string();
-        if self.compiler.seen_externs.insert(trap_name.clone()) {
-            self.compiler.extern_funcs.push(crate::hir::HirExternFunc {
-                name: trap_name.clone(),
-                exec_space: crate::hir::ExecSpace::Host,
-                ret_ty: HirTypeTable::VOID,
-                param_tys: Vec::new(),
-                variadic: false,
+        let void_ptr = self.compiler.types.intern_ptr(HirTypeTable::I8);
+        let Some(expr) = opt_expr else {
+            self.ensure_cxxabi_extern("__cxa_rethrow", HirTypeTable::VOID, Vec::new());
+            let astart = self.call_args.len() as u32;
+            let cop = self.push_op(
+                HirOpKind::Call {
+                    callee: "__cxa_rethrow".to_string(),
+                    args_start: astart,
+                    args_len: 0,
+                },
+                HirTypeTable::VOID,
+            );
+            out.push(self.push_stmt(HirStmt::Expr(cop), scope));
+            return Ok(LoweredVal {
+                op: cop,
+                cxx_ty: CxxType::void(),
+                is_lval: false,
+                lval: None,
+            });
+        };
+
+        self.ensure_cxxabi_extern(
+            "__cxa_allocate_exception",
+            void_ptr,
+            vec![HirTypeTable::U64],
+        );
+        self.ensure_cxxabi_extern(
+            "__cxa_throw",
+            HirTypeTable::VOID,
+            vec![void_ptr, void_ptr, void_ptr],
+        );
+
+        let local_tys = self.collect_local_var_types(scope);
+        let inferred_class = self
+            .compiler
+            .infer_expr_unevaluated_ext(
+                expr,
+                &local_tys,
+                &self.ns_path,
+                self.enclosing_class,
+                &self.subst_env,
+            )
+            .ok()
+            .and_then(|(t, _, _)| match t.decay() {
+                CxxType::Class(cid) => Some(cid),
+                _ => None,
+            });
+
+        if let Some(cid) = inferred_class {
+            let thrown_ty = CxxType::Class(cid);
+            let cls_hir = self.compiler.classes[cid.0 as usize].hir_ty;
+            let byte_sz = u64::from(self.compiler.types.size_of(cls_hir).max(1));
+            let sz_op = self.push_op(HirOpKind::ConstInt(byte_sz as i64), HirTypeTable::U64);
+            let astart_alloc = self.call_args.len() as u32;
+            self.call_args.push(sz_op);
+            let alloc_call = self.push_op(
+                HirOpKind::Call {
+                    callee: "__cxa_allocate_exception".to_string(),
+                    args_start: astart_alloc,
+                    args_len: 1,
+                },
+                void_ptr,
+            );
+            let buf_name = self.fresh_tmp_name("exc_buf");
+            let buf_sym = self.declare_raw_sym(buf_name, void_ptr, scope, false);
+            out.push(self.push_stmt(
+                HirStmt::VarDecl {
+                    sym: buf_sym,
+                    init: Some(alloc_call),
+                },
+                scope,
+            ));
+
+            // Construct the thrown class directly inside `buf_sym` under `__cxa_free_exception`
+            // unwind protection (which closes BEFORE `__cxa_throw` takes ownership of `buf_sym`!).
+            let free_scope = self.push_scope(Some(scope));
+            self.push_raii_action(
+                free_scope,
+                super::lower_stmt::RaiiAction::UnwindOnlyPtrCall {
+                    ptr_sym: buf_sym,
+                    callee: "__cxa_free_exception".to_string(),
+                },
+            );
+            let mut construct_stmts = Vec::new();
+            let init_scope = self.push_scope(Some(free_scope));
+            let cls_ptr_ty = self.compiler.types.intern_ptr(cls_hir);
+            let buf_var = self.push_op(HirOpKind::Var(buf_sym), void_ptr);
+            let typed_dest = self.coerce_hir_op(buf_var, cls_ptr_ty);
+            self.init_class_at(typed_dest, cid, expr, init_scope, &mut construct_stmts)?;
+            self.close_scope_raii(init_scope, &mut construct_stmts, true);
+            self.close_scope_raii(free_scope, &mut construct_stmts, true);
+            out.extend(construct_stmts);
+
+            let tinfo_sym = self.compiler.ensure_rtti_type_info(&thrown_ty);
+            let tinfo_slot = self.compiler.ensure_dw_ref_slot(&tinfo_sym);
+            let tinfo_op = self.push_op(HirOpKind::GlobalVar(tinfo_slot), void_ptr);
+            let dtor_op = if let Some(d1) =
+                self.compiler.classes[cid.0 as usize].dtor_mangled_d1.clone()
+            {
+                let dtor_slot = self.compiler.ensure_dw_ref_slot(&d1);
+                self.push_op(HirOpKind::GlobalVar(dtor_slot), void_ptr)
+            } else {
+                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I64);
+                self.coerce_hir_op(z, void_ptr)
+            };
+            let buf_arg = self.push_op(HirOpKind::Var(buf_sym), void_ptr);
+            let astart_throw = self.call_args.len() as u32;
+            self.call_args.push(buf_arg);
+            self.call_args.push(tinfo_op);
+            self.call_args.push(dtor_op);
+            let throw_call = self.push_op(
+                HirOpKind::Call {
+                    callee: "__cxa_throw".to_string(),
+                    args_start: astart_throw,
+                    args_len: 3,
+                },
+                HirTypeTable::VOID,
+            );
+            out.push(self.push_stmt(HirStmt::Expr(throw_call), scope));
+            return Ok(LoweredVal {
+                op: throw_call,
+                cxx_ty: CxxType::void(),
+                is_lval: false,
+                lval: None,
             });
         }
-        let astart = self.call_args.len() as u32;
-        let cop = self.push_op(
+
+        // Scalar / pointer / enum / member-pointer exception object (or fallback class path):
+        let eval_scope = self.push_scope(Some(scope));
+        let mut eval_stmts = Vec::new();
+        let val = self.lower_expr(expr, eval_scope, &mut eval_stmts)?;
+        let thrown_ty = val.cxx_ty.decay();
+        let thrown_hir = thrown_ty.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        if let CxxType::Class(cid) = thrown_ty {
+            let byte_sz = u64::from(self.compiler.types.size_of(thrown_hir).max(1));
+            let sz_op = self.push_op(HirOpKind::ConstInt(byte_sz as i64), HirTypeTable::U64);
+            let astart_alloc = self.call_args.len() as u32;
+            self.call_args.push(sz_op);
+            let alloc_call = self.push_op(
+                HirOpKind::Call {
+                    callee: "__cxa_allocate_exception".to_string(),
+                    args_start: astart_alloc,
+                    args_len: 1,
+                },
+                void_ptr,
+            );
+            let buf_name = self.fresh_tmp_name("exc_buf");
+            let buf_sym = self.declare_raw_sym(buf_name, void_ptr, scope, false);
+            eval_stmts.push(self.push_stmt(
+                HirStmt::VarDecl {
+                    sym: buf_sym,
+                    init: Some(alloc_call),
+                },
+                eval_scope,
+            ));
+            let cls_ptr_ty = self.compiler.types.intern_ptr(thrown_hir);
+            let buf_var = self.push_op(HirOpKind::Var(buf_sym), void_ptr);
+            let typed_dest = self.coerce_hir_op(buf_var, cls_ptr_ty);
+            self.copy_construct_class_at(typed_dest, cid, &val, eval_scope, &mut eval_stmts)?;
+            self.close_scope_raii(eval_scope, &mut eval_stmts, true);
+            out.extend(eval_stmts);
+
+            let tinfo_sym = self.compiler.ensure_rtti_type_info(&thrown_ty);
+            let tinfo_slot = self.compiler.ensure_dw_ref_slot(&tinfo_sym);
+            let tinfo_op = self.push_op(HirOpKind::GlobalVar(tinfo_slot), void_ptr);
+            let dtor_op = if let Some(d1) =
+                self.compiler.classes[cid.0 as usize].dtor_mangled_d1.clone()
+            {
+                let dtor_slot = self.compiler.ensure_dw_ref_slot(&d1);
+                self.push_op(HirOpKind::GlobalVar(dtor_slot), void_ptr)
+            } else {
+                let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I64);
+                self.coerce_hir_op(z, void_ptr)
+            };
+            let buf_arg = self.push_op(HirOpKind::Var(buf_sym), void_ptr);
+            let astart_throw = self.call_args.len() as u32;
+            self.call_args.push(buf_arg);
+            self.call_args.push(tinfo_op);
+            self.call_args.push(dtor_op);
+            let throw_call = self.push_op(
+                HirOpKind::Call {
+                    callee: "__cxa_throw".to_string(),
+                    args_start: astart_throw,
+                    args_len: 3,
+                },
+                HirTypeTable::VOID,
+            );
+            out.push(self.push_stmt(HirStmt::Expr(throw_call), scope));
+            return Ok(LoweredVal {
+                op: throw_call,
+                cxx_ty: CxxType::void(),
+                is_lval: false,
+                lval: None,
+            });
+        }
+
+        let payload_op = if thrown_ty.is_member_fn_ptr() {
+            self.coerce_or_materialize_pmf(&val, &thrown_ty, eval_scope, &mut eval_stmts)?
+                .op
+        } else {
+            self.coerce_cxx_scalar(&val, &thrown_ty)
+        };
+        let payload_name = self.fresh_tmp_name("exc_val");
+        let payload_sym = self.declare_raw_sym(payload_name, thrown_hir, scope, false);
+        eval_stmts.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: payload_sym,
+                init: Some(payload_op),
+            },
+            eval_scope,
+        ));
+        self.close_scope_raii(eval_scope, &mut eval_stmts, true);
+        out.extend(eval_stmts);
+
+        let byte_sz = u64::from(self.compiler.types.size_of(thrown_hir).max(1));
+        let sz_op = self.push_op(HirOpKind::ConstInt(byte_sz as i64), HirTypeTable::U64);
+        let astart_alloc = self.call_args.len() as u32;
+        self.call_args.push(sz_op);
+        let alloc_call = self.push_op(
             HirOpKind::Call {
-                callee: trap_name,
-                args_start: astart,
-                args_len: 0,
+                callee: "__cxa_allocate_exception".to_string(),
+                args_start: astart_alloc,
+                args_len: 1,
+            },
+            void_ptr,
+        );
+        let buf_name = self.fresh_tmp_name("exc_buf");
+        let buf_sym = self.declare_raw_sym(buf_name, void_ptr, scope, false);
+        out.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: buf_sym,
+                init: Some(alloc_call),
+            },
+            scope,
+        ));
+        let typed_ptr_ty = self.compiler.types.intern_ptr(thrown_hir);
+        let buf_var = self.push_op(HirOpKind::Var(buf_sym), void_ptr);
+        let typed_buf = self.coerce_hir_op(buf_var, typed_ptr_ty);
+        let payload_read = self.push_op(HirOpKind::Var(payload_sym), thrown_hir);
+        out.push(self.push_stmt(
+            HirStmt::Assign {
+                target: HirLValue::Deref(typed_buf),
+                value: payload_read,
+            },
+            scope,
+        ));
+
+        let tinfo_sym = self.compiler.ensure_rtti_type_info(&thrown_ty);
+        let tinfo_slot = self.compiler.ensure_dw_ref_slot(&tinfo_sym);
+        let tinfo_op = self.push_op(HirOpKind::GlobalVar(tinfo_slot), void_ptr);
+        let null_dtor = {
+            let z = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I64);
+            self.coerce_hir_op(z, void_ptr)
+        };
+        let buf_arg = self.push_op(HirOpKind::Var(buf_sym), void_ptr);
+        let astart_throw = self.call_args.len() as u32;
+        self.call_args.push(buf_arg);
+        self.call_args.push(tinfo_op);
+        self.call_args.push(null_dtor);
+        let throw_call = self.push_op(
+            HirOpKind::Call {
+                callee: "__cxa_throw".to_string(),
+                args_start: astart_throw,
+                args_len: 3,
             },
             HirTypeTable::VOID,
         );
-        out.push(self.push_stmt(HirStmt::Expr(cop), scope));
+        out.push(self.push_stmt(HirStmt::Expr(throw_call), scope));
         Ok(LoweredVal {
-            op: cop,
+            op: throw_call,
             cxx_ty: CxxType::void(),
             is_lval: false,
             lval: None,

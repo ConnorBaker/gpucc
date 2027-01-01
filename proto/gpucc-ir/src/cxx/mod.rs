@@ -420,6 +420,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         constant_vars: compiler.constant_vars,
         has_cuda_launches: compiler.has_cuda_launches,
         monomorph_stats,
+        unwind_tables: true,
     })
 }
 

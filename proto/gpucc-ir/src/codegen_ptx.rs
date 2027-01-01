@@ -1044,6 +1044,12 @@ fn emit_ptx_func(out: &mut String, func: &MirFunc, entry_symbol: &str) -> Result
                         inst.op, func.name
                     ));
                 }
+                MirOp::EhPad | MirOp::EhFilter => {
+                    return Err(format!(
+                        "C++ exception landing pad in PTX device function `{}`",
+                        func.name
+                    ));
+                }
             }
         }
     }

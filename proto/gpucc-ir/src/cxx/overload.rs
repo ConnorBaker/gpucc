@@ -1981,6 +1981,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if lt.is_void() && rt.is_void() {
                     return Ok((CxxType::void(), ValueCat::PrValue, th));
                 }
+                if matches!(then_e.as_ref(), CxxExpr::Throw(_)) && !rt.is_void() {
+                    return Ok((rt, rcat, th));
+                }
+                if matches!(else_e.as_ref(), CxxExpr::Throw(_)) && !lt.is_void() {
+                    return Ok((lt, lcat, th));
+                }
                 if lt.is_void() || rt.is_void() {
                     return Err("mismatched `void` in ternary operator".to_string());
                 }

@@ -760,6 +760,7 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) extern_funcs: Vec<HirExternFunc>,
     pub(super) seen_externs: HashSet<String>,
     pub(super) emitted_vtables: HashSet<String>,
+    pub(super) emitted_rtti: HashSet<String>,
 
     // Monomorphization & lambda counters
     pub(super) total_template_calls: usize,
@@ -814,6 +815,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             extern_funcs: Vec::new(),
             seen_externs: HashSet::new(),
             emitted_vtables: HashSet::new(),
+            emitted_rtti: HashSet::new(),
             total_template_calls: 0,
             unique_template_insts: Vec::new(),
             lambda_counter: 0,

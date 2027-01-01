@@ -986,3 +986,18 @@ pub fn mangle_type_str(ty: &MangleType) -> String {
     m.emit_type(ty);
     m.out
 }
+
+/// Mangle an Itanium C++ ABI §5.1.4 `std::type_info` object symbol (`_ZTI<type>`).
+pub fn mangle_typeinfo(ty: &MangleType) -> String {
+    format!("_ZTI{}", mangle_type_str(ty))
+}
+
+/// Mangle an Itanium C++ ABI §5.1.4 `std::type_info` NUL-terminated name symbol (`_ZTS<type>`).
+pub fn mangle_typeinfo_name(ty: &MangleType) -> String {
+    format!("_ZTS{}", mangle_type_str(ty))
+}
+
+/// Mangle an Itanium C++ ABI §5.1.4 primary virtual table symbol (`_ZTV<type>`).
+pub fn mangle_vtable(ty: &MangleType) -> String {
+    format!("_ZTV{}", mangle_type_str(ty))
+}

@@ -92,6 +92,38 @@ pub struct FuncSection {
     pub relocs: Vec<TextReloc>,
 }
 
+/// What a relocation in an [`ExtraSection`] refers to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExtraRelocTarget {
+    /// A named symbol: defined in this object, or undefined (then added to the symbol table).
+    Symbol(String),
+    /// The section symbol of the `.text.<name>` section of the function `name`. Unlike the
+    /// function's own (possibly weak) symbol this always denotes this object's copy.
+    FuncSection(String),
+    /// The section symbol of the extra section with this name.
+    Section(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraReloc {
+    pub offset: u64,
+    pub r_type: u32,
+    pub target: ExtraRelocTarget,
+    pub addend: i64,
+}
+
+/// An additional section written verbatim with its own `.rela<name>` section: `.eh_frame`,
+/// `.gcc_except_table`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtraSection {
+    pub name: String,
+    pub sh_type: u32,
+    pub sh_flags: u64,
+    pub align: u64,
+    pub bytes: Vec<u8>,
+    pub relocs: Vec<ExtraReloc>,
+}
+
 /// Embedded NVIDIA `.nv_fatbin` / `__nv_relfatbin` + `.nvFatBinSegment` payload for single-`.o` `.cu` output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddedFatbin {
@@ -122,6 +154,11 @@ pub struct Elf64ObjectBuilder {
     pub externs: Vec<String>,
     pub init_array_funcs: Vec<String>,
     pub embedded_fatbin: Option<EmbeddedFatbin>,
+    /// Sections emitted after the built-in data sections, each with a section symbol.
+    pub extra_sections: Vec<ExtraSection>,
+    /// Undefined symbols emitted `STB_WEAK` instead of `STB_GLOBAL`: the link succeeds without
+    /// a definition and the reference then resolves to zero.
+    pub weak_externs: std::collections::HashSet<String>,
 }
 
 impl Elf64ObjectBuilder {
@@ -136,6 +173,8 @@ impl Elf64ObjectBuilder {
             externs: Vec::new(),
             init_array_funcs: Vec::new(),
             embedded_fatbin: None,
+            extra_sections: Vec::new(),
+            weak_externs: std::collections::HashSet::new(),
         }
     }
 
@@ -325,6 +364,12 @@ impl Elf64ObjectBuilder {
         let fatbin_mod_sec_idx = alloc_sec(has_fatbin_mod_id);
         let fatbin_seg_sec_idx = alloc_sec(has_fatbin);
 
+        let extra_sec_base: u16 = sec_cursor;
+        sec_cursor += self.extra_sections.len() as u16;
+        let extras_with_relocs: Vec<usize> = (0..self.extra_sections.len())
+            .filter(|&i| !self.extra_sections[i].relocs.is_empty())
+            .collect();
+
         let gnustack_sec_idx: u16 = sec_cursor;
         let symtab_sec_idx: u16 = gnustack_sec_idx + 1;
         let strtab_sec_idx: u16 = symtab_sec_idx + 1;
@@ -344,6 +389,7 @@ impl Elf64ObjectBuilder {
         if has_fatbin {
             rela_cursor += 1; // `.rela.nvFatBinSegment`
         }
+        rela_cursor += extras_with_relocs.len() as u16;
         let shstrtab_sec_idx: u16 = rela_cursor;
         let total_sections: u16 = shstrtab_sec_idx + 1;
 
@@ -416,6 +462,22 @@ impl Elf64ObjectBuilder {
                 0,
                 0,
             );
+            next_sym_idx += 1;
+        }
+
+        // Section symbols of the extra sections.
+        let mut extra_sec_sym_ids: Vec<u32> = Vec::with_capacity(self.extra_sections.len());
+        for k in 0..self.extra_sections.len() {
+            push_elf64_sym(
+                &mut symtab_bytes,
+                0,
+                sym_info(STB_LOCAL, STT_SECTION),
+                0,
+                extra_sec_base + k as u16,
+                0,
+                0,
+            );
+            extra_sec_sym_ids.push(next_sym_idx);
             next_sym_idx += 1;
         }
 
@@ -639,15 +701,29 @@ impl Elf64ObjectBuilder {
                 all_externs.push(ctor.clone());
             }
         }
+        for sec in &self.extra_sections {
+            for r in &sec.relocs {
+                if let ExtraRelocTarget::Symbol(ref s) = r.target {
+                    if !defined_set.contains(s) && seen_externs.insert(s.clone()) {
+                        all_externs.push(s.clone());
+                    }
+                }
+            }
+        }
         for ext in &all_externs {
             if defined_set.contains(ext) || sym_index_by_name.contains_key(ext) {
                 continue;
             }
             let name_off = strtab.intern(ext);
+            let bind = if self.weak_externs.contains(ext) {
+                STB_WEAK
+            } else {
+                STB_GLOBAL
+            };
             push_elf64_sym(
                 &mut symtab_bytes,
                 name_off,
-                sym_info(STB_GLOBAL, STT_NOTYPE),
+                sym_info(bind, STT_NOTYPE),
                 0,
                 SHN_UNDEF,
                 0,
@@ -724,6 +800,41 @@ impl Elf64ObjectBuilder {
             fatbin_seg_rela_bytes.extend_from_slice(&0i64.to_le_bytes());
         }
 
+        // `.rela<extra>` payloads
+        let mut extra_rela_payloads: Vec<Vec<u8>> = Vec::with_capacity(extras_with_relocs.len());
+        for &k in &extras_with_relocs {
+            let sec = &self.extra_sections[k];
+            let mut rbytes = Vec::with_capacity(sec.relocs.len() * 24);
+            for r in &sec.relocs {
+                let sym_idx = match &r.target {
+                    ExtraRelocTarget::Symbol(name) => *sym_index_by_name
+                        .get(name)
+                        .expect("extra-section relocation symbol missing from symtab"),
+                    ExtraRelocTarget::FuncSection(name) => {
+                        let f_idx = self
+                            .funcs
+                            .iter()
+                            .position(|f| &f.name == name)
+                            .expect("extra-section relocation against an unknown function");
+                        1 + f_idx as u32
+                    }
+                    ExtraRelocTarget::Section(name) => {
+                        let e_idx = self
+                            .extra_sections
+                            .iter()
+                            .position(|e| &e.name == name)
+                            .expect("extra-section relocation against an unknown section");
+                        extra_sec_sym_ids[e_idx]
+                    }
+                };
+                let r_info = ((sym_idx as u64) << 32) | (r.r_type as u64);
+                rbytes.extend_from_slice(&r.offset.to_le_bytes());
+                rbytes.extend_from_slice(&r_info.to_le_bytes());
+                rbytes.extend_from_slice(&r.addend.to_le_bytes());
+            }
+            extra_rela_payloads.push(rbytes);
+        }
+
         // Build `.shstrtab`
         let mut shstrtab = StrTab::new();
         let mut sh_name_funcs = Vec::with_capacity(num_funcs);
@@ -776,6 +887,15 @@ impl Elf64ObjectBuilder {
         } else {
             0
         };
+        let sh_name_extras: Vec<u32> = self
+            .extra_sections
+            .iter()
+            .map(|sec| shstrtab.intern(&sec.name))
+            .collect();
+        let sh_name_extra_relas: Vec<u32> = extras_with_relocs
+            .iter()
+            .map(|&k| shstrtab.intern(&format!(".rela{}", self.extra_sections[k].name)))
+            .collect();
         let sh_name_shstrtab = shstrtab.intern(".shstrtab");
 
         // Assemble file payload
@@ -853,6 +973,13 @@ impl Elf64ObjectBuilder {
             0
         };
 
+        let mut extra_offsets: Vec<u64> = Vec::with_capacity(self.extra_sections.len());
+        for sec in &self.extra_sections {
+            align_vec(&mut out, sec.align.max(1) as usize);
+            extra_offsets.push(out.len() as u64);
+            out.extend_from_slice(&sec.bytes);
+        }
+
         let gnustack_off = out.len() as u64;
 
         align_vec(&mut out, 8);
@@ -898,6 +1025,13 @@ impl Elf64ObjectBuilder {
         } else {
             0
         };
+
+        let mut extra_rela_offsets: Vec<u64> = Vec::with_capacity(extra_rela_payloads.len());
+        for rbytes in &extra_rela_payloads {
+            align_vec(&mut out, 8);
+            extra_rela_offsets.push(out.len() as u64);
+            out.extend_from_slice(rbytes);
+        }
 
         let shstrtab_off = out.len() as u64;
         out.extend_from_slice(&shstrtab.bytes);
@@ -1062,6 +1196,23 @@ impl Elf64ObjectBuilder {
             );
         }
 
+        // Extra sections (`.gcc_except_table`, `.eh_frame`)
+        for (k, sec) in self.extra_sections.iter().enumerate() {
+            push_elf64_shdr(
+                &mut out,
+                sh_name_extras[k],
+                sec.sh_type,
+                sec.sh_flags,
+                0,
+                extra_offsets[k],
+                sec.bytes.len() as u64,
+                0,
+                0,
+                sec.align.max(1),
+                0,
+            );
+        }
+
         // `.note.GNU-stack`
         push_elf64_shdr(
             &mut out,
@@ -1171,6 +1322,23 @@ impl Elf64ObjectBuilder {
                 fatbin_seg_rela_bytes.len() as u64,
                 symtab_sec_idx as u32,
                 seg_sec as u32,
+                8,
+                24,
+            );
+        }
+
+        // `.rela<extra>`
+        for (j, &k) in extras_with_relocs.iter().enumerate() {
+            push_elf64_shdr(
+                &mut out,
+                sh_name_extra_relas[j],
+                SHT_RELA,
+                SHF_INFO_LINK,
+                0,
+                extra_rela_offsets[j],
+                extra_rela_payloads[j].len() as u64,
+                symtab_sec_idx as u32,
+                (extra_sec_base + k as u16) as u32,
                 8,
                 24,
             );

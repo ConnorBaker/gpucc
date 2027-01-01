@@ -266,6 +266,17 @@ pub enum MirOp {
     SimdTernaryAcc = 97,
     /// `dst (V128) = ext_bytes(src0 (V128), src1 (V128), aux = byte_offset)` (`ext` / `palignr`)
     SimdExtBytes = 98,
+
+    // C++ exception handling (host code only)
+    /// First instruction of a landing pad block: store the exception object pointer (AArch64
+    /// `x0` / x86-64 `rax`) into `stack_slots[src0]` and the selector (`x1` / `rdx`) into
+    /// `stack_slots[src1]`. `aux != 0`: the pad also runs cleanups when no clause matches. Calls
+    /// in a block that lists this block among its successors unwind to it.
+    EhPad = 100,
+    /// Follows `EhPad`: one clause of the pad's action chain, innermost first. `src0` indexes
+    /// `call_symbols` (the `std::type_info` object) or is `NO_VREG` for `catch (...)`; `aux` is
+    /// the selector value of the clause (its 1-based type-table index).
+    EhFilter = 101,
 }
 
 /// Compact 16-byte `#[repr(C)]` flat SSA/columnar MIR instruction!
@@ -377,6 +388,8 @@ impl MirInst {
                 | MirOp::Br
                 | MirOp::BrCond
                 | MirOp::Ret
+                | MirOp::EhPad
+                | MirOp::EhFilter
         )
     }
 
@@ -398,6 +411,8 @@ impl MirInst {
             | MirOp::SharedAddr
             | MirOp::ConstVarAddr
             | MirOp::Br
+            | MirOp::EhPad
+            | MirOp::EhFilter
             | MirOp::Call => ([0, 0, 0], 0),
             MirOp::Copy
             | MirOp::Neg
@@ -569,6 +584,9 @@ pub struct MirModule {
     pub const_vars: Vec<MirConstVar>,
     pub init_array_funcs: Vec<String>,
     pub embedded_fatbin: Option<EmbeddedFatbin>,
+    /// Emit `.eh_frame` unwind tables (and `.gcc_except_table` for functions with landing pads)
+    /// for the host functions of this module.
+    pub unwind_tables: bool,
 }
 
 impl MirModule {
@@ -729,6 +747,7 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
         const_vars,
         init_array_funcs: Vec::new(),
         embedded_fatbin: None,
+        unwind_tables: hir.unwind_tables,
     }
 }
 
@@ -788,6 +807,7 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
             const_vars: Vec::new(),
             init_array_funcs: module.init_array_funcs.clone(),
             embedded_fatbin: module.embedded_fatbin.clone(),
+            unwind_tables: module.unwind_tables,
         },
         device: MirModule {
             funcs: device_funcs,
@@ -797,6 +817,7 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
             const_vars: module.const_vars.clone(),
             init_array_funcs: Vec::new(),
             embedded_fatbin: None,
+            unwind_tables: false,
         },
     }
 }
@@ -832,6 +853,34 @@ struct MirBuilder<'a> {
     continue_targets: Vec<usize>,
     /// `goto` label id -> basic block (created on first reference, forward or backward).
     label_blocks: HashMap<u32, usize>,
+    /// Every `HirStmt::EhTry` region of the function, in the order they were entered.
+    eh_regions: Vec<EhRegion>,
+    /// Regions enclosing the code being lowered, outermost first.
+    eh_stack: Vec<usize>,
+    /// `(block, region)`: the call ending `block` unwinds to the landing pad of `region`.
+    eh_edges: Vec<(usize, usize)>,
+}
+
+/// One C++ exception region (`HirStmt::EhTry`). Its landing pad is lowered after the function's
+/// normal code, so the blocks of every pad sit behind the last block of the fall-through path.
+struct EhRegion {
+    parent: Option<usize>,
+    pad_slice: (u32, u32),
+    exc_sym: HirSymId,
+    sel_sym: HirSymId,
+    catches: Vec<(Option<String>, u32)>,
+    is_cleanup: bool,
+    /// Landing pad entry block: `EhPad`, the `EhFilter` chain, then a branch to `body_bb`.
+    pad_bb: Option<usize>,
+    /// First block of `pad_slice`; inner pads that keep unwinding branch here directly.
+    body_bb: Option<usize>,
+    /// Where the pad continues when it falls off its end (a `catch` handler that completes).
+    cont_bb: Option<usize>,
+    /// Some call unwinds to this pad, or an inner pad continues into it.
+    used: bool,
+    lowered: bool,
+    break_targets: Vec<usize>,
+    continue_targets: Vec<usize>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -855,8 +904,154 @@ impl<'a> MirBuilder<'a> {
     }
 
     fn emit(&mut self, inst: MirInst) {
-        if !self.is_cur_terminated() {
-            self.blocks_insts[self.cur_bb].push(inst);
+        if self.is_cur_terminated() {
+            return;
+        }
+        self.blocks_insts[self.cur_bb].push(inst);
+        // Inside an exception region a call ends its block: the block gets the landing pad as
+        // an extra successor (see `lower_hir_func`), so liveness keeps everything the pad reads
+        // alive across exactly this call.
+        if matches!(inst.op, MirOp::Call | MirOp::CallIndirect)
+            && let Some(&region) = self.eh_stack.last()
+        {
+            self.eh_regions[region].used = true;
+            let next = self.new_block();
+            self.blocks_insts[self.cur_bb].push(MirInst {
+                op: MirOp::Br,
+                ty: MirType::Void,
+                aux: 0,
+                dst: NO_VREG,
+                src0: next as u32,
+                src1: 0,
+            });
+            self.eh_edges.push((self.cur_bb, region));
+            self.cur_bb = next;
+        }
+    }
+
+    fn eh_region_body_bb(&mut self, region: usize) -> usize {
+        if let Some(bb) = self.eh_regions[region].body_bb {
+            return bb;
+        }
+        let bb = self.new_block();
+        self.eh_regions[region].body_bb = Some(bb);
+        bb
+    }
+
+    fn eh_stack_slot(&self, sym: HirSymId) -> u32 {
+        match self.sym_storage[sym.0 as usize] {
+            MirSymLoc::StackSlot(slot) => slot,
+            _ => panic!(
+                "exception slot `{}` of `{}` must be an address-taken local",
+                self.hf.symbols[sym.0 as usize].name, self.hf.name
+            ),
+        }
+    }
+
+    /// Lower the landing pads of every region something unwinds to. Lowering a pad can reach
+    /// further regions (the regions of a `catch` handler, or an enclosing pad it continues
+    /// into), so this runs to a fixed point.
+    fn lower_eh_pads(&mut self) {
+        while let Some(region) =
+            (0..self.eh_regions.len()).find(|&r| self.eh_regions[r].used && !self.eh_regions[r].lowered)
+        {
+            self.eh_regions[region].lowered = true;
+            let pad_bb = self.new_block();
+            self.eh_regions[region].pad_bb = Some(pad_bb);
+            let body_bb = self.eh_region_body_bb(region);
+
+            // The pad runs in the context the region statement was in.
+            let mut ancestors = Vec::new();
+            let mut up = self.eh_regions[region].parent;
+            while let Some(r) = up {
+                ancestors.push(r);
+                up = self.eh_regions[r].parent;
+            }
+            ancestors.reverse();
+            let saved_stack = std::mem::replace(&mut self.eh_stack, ancestors);
+            let saved_break =
+                std::mem::replace(&mut self.break_targets, self.eh_regions[region].break_targets.clone());
+            let saved_continue = std::mem::replace(
+                &mut self.continue_targets,
+                self.eh_regions[region].continue_targets.clone(),
+            );
+
+            // Action chain of a call in this region: its own clauses, then those of every
+            // enclosing region. Nothing is tried after a `catch (...)`.
+            let mut clauses: Vec<(Option<String>, u32)> = Vec::new();
+            let mut cleanup = false;
+            let mut saw_catch_all = false;
+            let mut cur = Some(region);
+            while let Some(r) = cur {
+                let reg = &self.eh_regions[r];
+                cleanup |= reg.is_cleanup;
+                if !saw_catch_all {
+                    for (ty, filter) in &reg.catches {
+                        if !clauses.iter().any(|(t, _)| t == ty) {
+                            clauses.push((ty.clone(), *filter));
+                        }
+                        if ty.is_none() {
+                            saw_catch_all = true;
+                            break;
+                        }
+                    }
+                }
+                cur = reg.parent;
+            }
+
+            let exc_slot = self.eh_stack_slot(self.eh_regions[region].exc_sym);
+            let sel_slot = self.eh_stack_slot(self.eh_regions[region].sel_sym);
+            self.cur_bb = pad_bb;
+            self.emit(MirInst {
+                op: MirOp::EhPad,
+                ty: MirType::Void,
+                aux: u16::from(cleanup),
+                dst: NO_VREG,
+                src0: exc_slot,
+                src1: sel_slot,
+            });
+            for (ty, filter) in clauses {
+                let sym = match ty {
+                    Some(name) => self.intern_callee(&name),
+                    None => NO_VREG,
+                };
+                self.emit(MirInst {
+                    op: MirOp::EhFilter,
+                    ty: MirType::Void,
+                    aux: filter as u16,
+                    dst: NO_VREG,
+                    src0: sym,
+                    src1: 0,
+                });
+            }
+            self.emit(MirInst {
+                op: MirOp::Br,
+                ty: MirType::Void,
+                aux: 0,
+                dst: NO_VREG,
+                src0: body_bb as u32,
+                src1: 0,
+            });
+            self.cur_bb = body_bb;
+            let pad_slice = self.eh_regions[region].pad_slice;
+            self.lower_stmt_slice(pad_slice);
+            if !self.is_cur_terminated() {
+                // A handler that completes continues after the region. A cleanup pad always
+                // ends in `EhResume`, so without a continuation this point is unreachable.
+                let target = self.eh_regions[region].cont_bb.unwrap_or(self.cur_bb);
+                self.emit(MirInst {
+                    op: MirOp::Br,
+                    ty: MirType::Void,
+                    aux: 0,
+                    dst: NO_VREG,
+                    src0: target as u32,
+                    src1: 0,
+                });
+            }
+
+            self.eh_stack = saved_stack;
+            self.break_targets = saved_break;
+            self.continue_targets = saved_continue;
         }
     }
 
@@ -1129,6 +1324,7 @@ impl<'a> MirBuilder<'a> {
                 step_slice,
                 ..
             } => slice_has(self, *body_slice) || slice_has(self, *step_slice),
+            HirStmt::EhTry { body_slice, .. } => slice_has(self, *body_slice),
             _ => false,
         }
     }
@@ -1508,6 +1704,109 @@ impl<'a> MirBuilder<'a> {
                     src1: 0,
                 });
                 self.cur_bb = bb;
+            }
+            HirStmt::EhTry {
+                body_slice,
+                pad_slice,
+                exc_sym,
+                sel_sym,
+                catches,
+                is_cleanup,
+            } => {
+                if self.hf.exec_space != ExecSpace::Host {
+                    // Device code never unwinds.
+                    self.lower_stmt_slice(*body_slice);
+                    return;
+                }
+                let region = self.eh_regions.len();
+                self.eh_regions.push(EhRegion {
+                    parent: self.eh_stack.last().copied(),
+                    pad_slice: *pad_slice,
+                    exc_sym: *exc_sym,
+                    sel_sym: *sel_sym,
+                    catches: catches.clone(),
+                    is_cleanup: *is_cleanup,
+                    pad_bb: None,
+                    body_bb: None,
+                    cont_bb: None,
+                    used: false,
+                    lowered: false,
+                    break_targets: self.break_targets.clone(),
+                    continue_targets: self.continue_targets.clone(),
+                });
+                self.eh_stack.push(region);
+                self.lower_stmt_slice(*body_slice);
+                self.eh_stack.pop();
+                // A `catch` handler can complete and continue after the region even when the
+                // protected code itself always leaves (`try { return f(); } catch (...) {}`).
+                if !self.is_cur_terminated() || !catches.is_empty() {
+                    let cont = self.new_block();
+                    self.eh_regions[region].cont_bb = Some(cont);
+                    self.emit(MirInst {
+                        op: MirOp::Br,
+                        ty: MirType::Void,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: cont as u32,
+                        src1: 0,
+                    });
+                    self.cur_bb = cont;
+                }
+            }
+            HirStmt::EhResume { exc_sym } => {
+                if self.hf.exec_space != ExecSpace::Host {
+                    return;
+                }
+                if let Some(&outer) = self.eh_stack.last() {
+                    self.eh_regions[outer].used = true;
+                    let bb = self.eh_region_body_bb(outer);
+                    self.emit(MirInst {
+                        op: MirOp::Br,
+                        ty: MirType::Void,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: bb as u32,
+                        src1: 0,
+                    });
+                } else {
+                    let addr = self.sym_addr(*exc_sym);
+                    let exc = self.new_vreg(MirType::Ptr);
+                    self.emit(MirInst {
+                        op: MirOp::Load,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: exc,
+                        src0: addr,
+                        src1: 0,
+                    });
+                    self.emit(MirInst {
+                        op: MirOp::CallArg,
+                        ty: MirType::Ptr,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: exc,
+                        src1: 0,
+                    });
+                    let callee = self.intern_callee("_Unwind_Resume");
+                    self.emit(MirInst {
+                        op: MirOp::Call,
+                        ty: MirType::Void,
+                        aux: 1,
+                        dst: NO_VREG,
+                        src0: callee,
+                        src1: 0,
+                    });
+                    // `_Unwind_Resume` does not return.
+                    let here = self.cur_bb;
+                    self.emit(MirInst {
+                        op: MirOp::Br,
+                        ty: MirType::Void,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: here as u32,
+                        src1: 0,
+                    });
+                }
             }
             HirStmt::Goto(label) => {
                 let bb = self.label_block(*label);
@@ -3447,6 +3746,9 @@ fn lower_hir_func(
         label_blocks: HashMap::new(),
         break_targets: Vec::new(),
         continue_targets: Vec::new(),
+        eh_regions: Vec::new(),
+        eh_stack: Vec::new(),
+        eh_edges: Vec::new(),
     };
 
     // Allocate virtual registers, local stack slots, or CUDA `.shared` memory blocks for symbols.
@@ -3639,6 +3941,13 @@ fn lower_hir_func(
         }
     }
 
+    builder.lower_eh_pads();
+    let eh_edges: Vec<(usize, usize)> = builder
+        .eh_edges
+        .iter()
+        .filter_map(|&(bb, region)| builder.eh_regions[region].pad_bb.map(|pad| (bb, pad)))
+        .collect();
+
     let mut mf = flatten_blocks_into_mir_func(
         hf.name.clone(),
         hf.exec_space,
@@ -3653,6 +3962,9 @@ fn lower_hir_func(
         builder.blocks_insts,
         builder.call_symbols,
     );
+    for (bb, pad) in eh_edges {
+        mf.blocks[bb].succs.push(pad as u32);
+    }
     mf.has_sret = hf.has_sret && !hf.params.is_empty();
     mf.ret_struct_desc = ret_struct_desc;
     mf.launch_bounds = hf.launch_bounds;
