@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
-use gpucc_codegen::{
-    AARCH64_ISA, CfgBlock, CompiledFunction, CompiledReloc, EhPadPolicy, FrameModel, FrameRequest,
-    FunctionUnwindArtifact, InstLivenessSpec, IntWidth, ParallelCodegenError, PhysLoc, RelocSymbol,
-    RewriteInst, RewriteOp, StackSlotSpec, TargetIsa, VRegKind, X86_64_ISA, allocate_registers,
-    analyze_cfg_liveness, compile_and_assemble_module, compile_and_assemble_module_with_threads,
-    compile_functions_with_threads, plan_stack_frame, rewrite_function,
+use gpucc_codegen::isa::{AARCH64_ISA, FrameModel, TargetIsa, VRegKind, X86_64_ISA};
+use gpucc_codegen::parallel::{
+    CompiledFunction, CompiledReloc, FunctionUnwindArtifact, ParallelCodegenError, RelocSymbol,
+    compile_and_assemble_module, compile_and_assemble_module_with_threads,
+    compile_functions_with_threads,
 };
+use gpucc_codegen::regalloc::{
+    CfgBlock, EhPadPolicy, FrameRequest, InstLivenessSpec, PhysLoc, StackSlotSpec,
+    allocate_registers, analyze_cfg_liveness, plan_stack_frame,
+};
+use gpucc_codegen::rewrite::{IntWidth, RewriteInst, RewriteOp, rewrite_function};
 use gpucc_ehframe::{CallSite, Handler, PrologueOffsets, parse_eh_frame};
 
 #[derive(Clone, Debug)]

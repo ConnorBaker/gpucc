@@ -86,18 +86,6 @@
               ln -s ${gpucc-proto}/bin/gpucc-ng $out/bin/gpucc-ng
             '';
 
-        gpucc-ir =
-          final.runCommand "gpucc-ir-${gpucc-proto.version}"
-            {
-              meta = gpucc-proto.meta // {
-                mainProgram = "gpucc-ir";
-              };
-            }
-            ''
-              mkdir -p $out/bin
-              ln -s ${gpucc-proto}/bin/gpucc-ir $out/bin/gpucc-ir
-            '';
-
         gpucc-ld =
           final.runCommand "gpucc-ld-${gpucc-proto.version}"
             {
@@ -172,7 +160,6 @@
             gpucc-gpu-test-pkg
             gpucc-proto
             gpucc-ng
-            gpucc-ir
             gpucc-ld
             gpucc-vk
             gpucc-as

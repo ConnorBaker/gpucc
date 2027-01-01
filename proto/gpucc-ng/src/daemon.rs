@@ -590,7 +590,7 @@ fn parse_single_daemon_request(
         return Err(format_tu_error(
             &prog_name,
             banner,
-            "textual host `-S` emission is not supported (`gpucc-ir` emits ELF64 machine code directly; use `-c` or `--target=nvptx64`)",
+            "textual host `-S` emission is not supported (`gpucc-codegen` emits ELF64 machine code directly; use `-c` or `--target=nvptx64`)",
         ));
     }
     if !inv.parsed.compile_only

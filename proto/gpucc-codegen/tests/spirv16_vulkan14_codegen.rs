@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+use gpucc_codegen::isa::{IsaId, SPIRV16_ISA, Spirv16Isa, TargetIsa};
+use gpucc_codegen::parallel::{compile_spirv_kernels, compile_spirv_kernels_with_threads};
 use gpucc_codegen::spirv16::{
     Binary::*,
     BuiltIn::*,
@@ -12,10 +14,7 @@ use gpucc_codegen::spirv16::{
     Statement::{self, *},
     Type,
 };
-use gpucc_codegen::{
-    IsaKind, SPIRV16_ISA, Spirv16Isa, SpirvKernel, TargetIsa, compile_spirv_kernels,
-    compile_spirv_kernels_with_threads, emit_spirv16,
-};
+use gpucc_codegen::spirv16::{SpirvKernel, emit_spirv16};
 
 fn kernel(name: &str, params: Vec<Type>, body: Vec<Statement>) -> SpirvKernel {
     SpirvKernel {
@@ -72,9 +71,8 @@ fn strided_reduction() -> SpirvKernel {
     // Prove the byte offset (invocation * n * 16, then += 16) stays aligned
     // on every trip. With a 16-byte aligned BDA base, this supplies the
     // Aligned operand on the loop's load. Registers 8 and 2 are arbitrary.
-    use gpucc_codegen::{
-        IntWidth, RewriteBlock, RewriteInst, RewriteOp, RewriteTerminator, analyze_cfg,
-    };
+    use gpucc_codegen::dataflow::{RewriteBlock, RewriteTerminator, analyze_cfg};
+    use gpucc_codegen::rewrite::{IntWidth, RewriteInst, RewriteOp};
     let def = |v, op| RewriteInst::def(v, IntWidth::I64, op);
     let offsets = [
         RewriteBlock {
@@ -927,7 +925,7 @@ fn invalid_physical_alignment_is_an_error_for_both_load_and_store() {
 fn isa_declares_driver_allocated_virtual_ssa_and_push_abi() {
     let isa = &SPIRV16_ISA;
     isa.validate().unwrap();
-    assert_eq!(isa.isa_id(), IsaKind::Spirv16);
+    assert_eq!(isa.isa_id(), IsaId::Spirv16);
     assert_eq!(isa.name(), "spirv16");
     assert!(isa.uses_virtual_ssa());
     assert!(isa.int_arg_regs().is_empty() && isa.fp_arg_regs().is_empty());
@@ -938,7 +936,7 @@ fn isa_declares_driver_allocated_virtual_ssa_and_push_abi() {
     assert!(isa.valid_base_offset(0, 16));
     assert!(!isa.valid_base_offset(16, 16));
     assert!(!isa.supports_scaled_index(2, 0, true, 4));
-    assert!(gpucc_codegen::assemble_module_artifacts(isa, None, vec![]).is_err());
+    assert!(gpucc_codegen::parallel::assemble_module_artifacts(isa, None, vec![]).is_err());
 }
 
 #[test]

@@ -5,22 +5,10 @@ edition = "2024"
 description = "Algebraic Columnar Multi-Level IR (Flat-MLIR) Compiler Prototype for gpucc"
 license = "MIT OR Apache-2.0"
 
-[[bin]]
-name = "gpucc-ir"
-path = "src/main.rs"
-
 [lib]
 name = "gpucc_ir"
 path = "src/lib.rs"
 
 [dependencies]
 gpucc-algebra = { path = "../gpucc-algebra" }
-gpucc-as = { path = "../gpucc-as" }
-gpucc-ehframe = { path = "../gpucc-ehframe" }
-object.workspace = true
 rustc-hash.workspace = true
-
-[dev-dependencies]
-gpucc-driver = { path = "../gpucc-driver" }
-gpucc-ld = { path = "../gpucc-ld" }
-gpucc-preproc = { path = "../gpucc-preproc" }

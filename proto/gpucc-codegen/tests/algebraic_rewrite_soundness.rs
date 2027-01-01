@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-use gpucc_codegen::{
-    AARCH64_ISA, AddrMode, IntWidth, NVPTX_ISA, RISCV64_ISA, RewriteInst, RewriteOp, X86_64_ISA,
-    combine_addr_mode, eval_addr_mode, eval_program, rewrite_function,
+use gpucc_codegen::isa::{AARCH64_ISA, NVPTX_ISA, RISCV64_ISA, X86_64_ISA};
+use gpucc_codegen::rewrite::{
+    AddrMode, IntWidth, RewriteInst, RewriteOp, combine_addr_mode, eval_addr_mode, eval_program,
+    rewrite_function,
 };
 use rustc_hash::FxHashMap;
 
@@ -89,7 +90,7 @@ fn assert_rewrite_sound(
     }
 }
 
-fn verify_known_bits(insts: &[RewriteInst], kbs: &[gpucc_codegen::KnownBits], regs: &[u64]) {
+fn verify_known_bits(insts: &[RewriteInst], kbs: &[gpucc_codegen::rewrite::KnownBits], regs: &[u64]) {
     for inst in insts {
         let Some(dst) = inst.dst else { continue };
         let idx = dst as usize;
@@ -352,7 +353,7 @@ fn target_aware_addressing_mode_combiner_aarch64_x86_64_nvptx_riscv() {
         RewriteInst::def(5, IntWidth::I64, RewriteOp::Add(3, 4)),
     ];
     for isa in [
-        &AARCH64_ISA as &dyn gpucc_codegen::TargetIsa,
+        &AARCH64_ISA as &dyn gpucc_codegen::isa::TargetIsa,
         &X86_64_ISA,
         &NVPTX_ISA,
         &RISCV64_ISA,

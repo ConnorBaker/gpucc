@@ -21,7 +21,7 @@
 //!    `wave_id` equality, `wave_size == 2`, exact `(13, 4, 13040)` vs `(13, 5, 13050)` isolation,
 //!    and zero cross-client `HeaderCache` bleed across repeated waves.
 
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;

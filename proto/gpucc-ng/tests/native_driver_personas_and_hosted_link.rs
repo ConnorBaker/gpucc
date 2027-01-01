@@ -1,4 +1,4 @@
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;

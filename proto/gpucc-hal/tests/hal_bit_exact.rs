@@ -13,7 +13,7 @@
 //! an NVIDIA device node and no ICD overrides, a missing NVIDIA or lavapipe device is a failure.
 
 use gpucc_algebra::{
-    ComputeBackend, LexEndo16, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
+    ComputeBackend, LexEndo16, LivenessTransfer, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
     SequentialBackend,
 };
 use gpucc_hal::{
@@ -28,8 +28,8 @@ use gpucc_ir::layout_euler::{
 use gpucc_ir::lexer::{
     LexState, TokKind, lex_endo_from_bytes, lex_endo_from_window, lex_source, scan_lexical_states,
 };
-use gpucc_ir::liveness::LivenessTransfer;
-use gpucc_ir::{EmitOptions, TargetArch, compile_pipeline, emit_target_artifact_with_backend};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
+use gpucc_ir::{TargetArch, compile_pipeline};
 use gpucc_vk::wave_batch::AdaptiveWaveEngine;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -82,7 +82,7 @@ fn round3_function(t: usize, k: usize) -> String {
     )
 }
 
-/// `gpucc-ir/tests/redteam_regressions.rs::round3_parallel_64_tu_bit_exact_and_peephole_kernels`:
+/// `gpucc-codegen/tests/redteam_regressions.rs::round3_parallel_64_tu_bit_exact_and_peephole_kernels`:
 /// 64 TUs x 12 functions + the cross-TU `mix_t<int>` template.
 fn round3_64_tu() -> Corpus {
     let tus = (0..64usize)
@@ -119,7 +119,7 @@ fn round3_monolithic() -> Corpus {
     }
 }
 
-/// `gpucc-ir/tests/end_to_end_toolchains.rs::HETEROGENEOUS_SHARED_HEADER_AND_KERNEL`.
+/// `gpucc-codegen/tests/end_to_end_toolchains.rs::HETEROGENEOUS_SHARED_HEADER_AND_KERNEL`.
 const HETEROGENEOUS_SHARED_HEADER_AND_KERNEL: &str = r#"
 struct MixedRecord {
     char tag;

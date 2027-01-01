@@ -23,30 +23,24 @@
 //!    `__cudaRegisterVar`, `__cudaRegisterFatBinaryEnd`, `atexit`, and `__cudaUnregisterFatBinary`
 //!    (or a per-TU `__gpucc_register_rdc_<mod_id>(void** handle)` hook when `rdc == true`).
 
-use crate::algebra::ComputeBackend;
-use crate::codegen_aarch64::emit_aarch64_elf_full;
-use crate::codegen_x86_64::emit_x86_64_elf_full;
 use crate::dyck::DyckTree;
-use crate::elf_obj::EmbeddedFatbin;
 use crate::hir::{
     ExecSpace, GlobalSectionKind, HirConstantVar, HirGlobalVar, HirModule, HirType, HirTypeTable,
     SymLinkage, TypeId,
 };
 use crate::lexer::{TokKind, TokTable};
 use crate::mir::{
-    compute_mir_liveness, MirBlock, MirCond, MirExtern, MirFunc, MirInst, MirModule, MirOp,
+    EmbeddedFatbin, MirBlock, MirCond, MirExtern, MirFunc, MirInst, MirModule, MirOp,
     MirStackSlot, MirType, NO_VREG,
 };
-use crate::{CompiledPipeline, TargetArch};
 
-/// Default fatbin wrapper symbol referenced by `__cuda_module_ctor` when linking with
-/// `gpucc-driver::pack_fatbin_elf_object` or an embedded `.nvFatBinSegment`.
+/// Default fatbin wrapper symbol referenced by `__cuda_module_ctor`.
 pub const DEFAULT_FATBIN_WRAPPER_SYMBOL: &str = "__gpucc_fatbin_wrapper";
 
 /// Prefix for per-TU `-fgpu-rdc` registration callbacks invoked by a device-linked `dlink.o`.
 pub const RDC_REGISTER_CALLBACK_PREFIX: &str = "__gpucc_register_rdc";
 
-// Canonical internal PTX intrinsic callee names lowered inline by `codegen_ptx.rs`.
+// Canonical internal device intrinsic callee names.
 pub const PTX_INTRIN_SYNCTHREADS: &str = "__gpucc_ptx_syncthreads";
 pub const PTX_INTRIN_THREADFENCE: &str = "__gpucc_ptx_threadfence";
 pub const PTX_INTRIN_THREADFENCE_BLOCK: &str = "__gpucc_ptx_threadfence_block";
@@ -475,7 +469,7 @@ pub fn parse_inline_ptx_asm_spans(
     let mut saw_str = false;
     while pos < rparen && tokens.kinds[pos] == TokKind::StringLit {
         saw_str = true;
-        template.push_str(&decode_c_string_token(tokens.text(src, pos)));
+        template.push_str(&crate::hir::repair_hir_c_inline_asm_templates(tokens.text(src, pos)));
         pos += 1;
     }
     if !saw_str {
@@ -643,7 +637,7 @@ pub struct CudaAbiConfig {
     /// When `true` (`-fgpu-rdc`), emits `STB_GLOBAL` `void __gpucc_register_rdc<module_id>(void** h)`
     /// instead of a local `.init_array` constructor (registration is triggered by `dlink.o` after `nvlink`!).
     pub rdc: bool,
-    /// Optional raw fatbin container bytes (`0xBA55_ED50`) to embed directly into the host ELF `.o`.
+    /// Optional raw fatbin container bytes (`0xBA55_ED50`) to attach to the host module.
     pub embedded_fatbin_bytes: Option<Vec<u8>>,
     /// Export `fatbin_wrapper_symbol` as `STB_GLOBAL` when embedding fatbin (default `false` => `STB_LOCAL`).
     pub global_embedded_wrapper: bool,
@@ -685,12 +679,11 @@ pub fn deterministic_cuda_module_id(seed_label: &str) -> String {
 /// 3. Either `.init_array` constructor `__cuda_module_ctor<id>` + destructor `__cuda_module_dtor<id>`
 ///    (`rdc == false`) OR `STB_GLOBAL` `__gpucc_register_rdc<id>(void** handle)` (`rdc == true`),
 /// 4. Optional embedded `.nv_fatbin` / `__nv_relfatbin` + `.nvFatBinSegment`.
-pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
+pub fn synthesize_cuda_host_runtime(
     hir: &HirModule,
     device_mir: &MirModule,
     host_mir: &mut MirModule,
     cfg: &CudaAbiConfig,
-    backend: &B,
 ) {
     let kernels: Vec<&MirFunc> = device_mir
         .funcs
@@ -698,7 +691,7 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
         .filter(|f| f.exec_space == ExecSpace::GlobalKernel)
         .collect();
     // Device-side names registered with `__cudaRegisterFunction` (module-unique for
-    // `static __global__` kernels; must match the `.entry` names emitted by `codegen_ptx`).
+    // `static __global__` kernels; must match the device entry-point names).
     let kernel_dev_names: Vec<String> = device_mir
         .funcs
         .iter()
@@ -712,8 +705,7 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
         if host_mir.funcs.iter().any(|hf| hf.name == kfunc.name) {
             continue;
         }
-        let mut stub = build_kernel_host_launch_stub(kfunc);
-        stub.liveness = Some(compute_mir_liveness(&stub, backend));
+        let stub = build_kernel_host_launch_stub(kfunc);
         host_mir.funcs.push(stub);
     }
 
@@ -729,8 +721,7 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
             continue;
         }
         if !host_mir.globals.iter().any(|d| d.name == cvar.name) {
-            // Initialized shadows live in `.data` (zero-padded up to `byte_size` by the ELF
-            // writer), uninitialized ones in `.bss`.
+            // Initialized shadows carry their data; uninitialized ones are zero-filled.
             host_mir.globals.push(HirGlobalVar {
                 name: cvar.name.clone(),
                 ty: cvar.var_ty,
@@ -788,14 +779,13 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
         // to be invoked by the `nvlink` device-linked `dlink.o` `.init_array` constructor!
         let cb_name = format!("{RDC_REGISTER_CALLBACK_PREFIX}{mod_id}");
         if !host_mir.funcs.iter().any(|f| f.name == cb_name) {
-            let mut cb_func = build_rdc_register_callback(
+            let cb_func = build_rdc_register_callback(
                 &cb_name,
                 &kernels,
                 &kernel_dev_names,
                 &defined_cvars,
                 &mut host_mir.rodata_strings,
             );
-            cb_func.liveness = Some(compute_mir_liveness(&cb_func, backend));
             host_mir.funcs.push(cb_func);
         }
     } else {
@@ -817,12 +807,11 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
             });
         }
         if !host_mir.funcs.iter().any(|f| f.name == dtor_name) {
-            let mut dtor = build_cuda_module_dtor(&dtor_name, &handle_sym);
-            dtor.liveness = Some(compute_mir_liveness(&dtor, backend));
+            let dtor = build_cuda_module_dtor(&dtor_name, &handle_sym);
             host_mir.funcs.push(dtor);
         }
         if !host_mir.funcs.iter().any(|f| f.name == ctor_name) {
-            let mut ctor = build_cuda_module_ctor(
+            let ctor = build_cuda_module_ctor(
                 &ctor_name,
                 &dtor_name,
                 &handle_sym,
@@ -832,45 +821,11 @@ pub fn synthesize_cuda_host_runtime<B: ComputeBackend>(
                 &defined_cvars,
                 &mut host_mir.rodata_strings,
             );
-            ctor.liveness = Some(compute_mir_liveness(&ctor, backend));
             host_mir.funcs.push(ctor);
         }
         if !host_mir.init_array_funcs.iter().any(|c| c == &ctor_name) {
             host_mir.init_array_funcs.push(ctor_name);
         }
-    }
-}
-
-/// Emit a complete CUDA-enabled host ELF64 `.o` (`EM_AARCH64` or `EM_X86_64`) from `pipeline`
-/// with explicit `CudaAbiConfig` (supporting single-`.o` embedded fatbin, external fatbin `.o`,
-/// and `-fgpu-rdc` separate compilation).
-pub fn emit_cuda_host_elf<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
-    target: TargetArch,
-    cfg: &CudaAbiConfig,
-    freestanding: bool,
-    backend: &B,
-) -> Result<Vec<u8>, String> {
-    emit_cuda_host_elf_with_pic(pipeline, target, cfg, freestanding, false, backend)
-}
-
-/// [`emit_cuda_host_elf`] with explicit `-fPIC` (`GOT`-relative global / function addresses).
-pub fn emit_cuda_host_elf_with_pic<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
-    target: TargetArch,
-    cfg: &CudaAbiConfig,
-    freestanding: bool,
-    pic: bool,
-    backend: &B,
-) -> Result<Vec<u8>, String> {
-    let mut host_mir = pipeline.split.host.clone();
-    if !freestanding {
-        synthesize_cuda_host_runtime(&pipeline.hir, &pipeline.split.device, &mut host_mir, cfg, backend);
-    }
-    match target {
-        TargetArch::AArch64 => emit_aarch64_elf_full(&host_mir, freestanding, pic, backend),
-        TargetArch::X86_64 => emit_x86_64_elf_full(&host_mir, freestanding, pic, backend),
-        TargetArch::Ptx => Err("`emit_cuda_host_elf` expects host target `AArch64` or `X86_64`".to_string()),
     }
 }
 
@@ -1083,7 +1038,6 @@ impl RawMirEmitter {
             insts,
             blocks,
             call_symbols: self.call_symbols,
-            liveness: None,
             has_sret: false,
             ret_struct_desc: None,
             launch_bounds: None,

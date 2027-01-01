@@ -1,12 +1,18 @@
 #![forbid(unsafe_code)]
 
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::{
-    AARCH64_ISA, AddrMode, CfgBlock, CompiledFunction, EhPadPolicy, FrameRequest, InstLivenessSpec,
-    IntWidth, KnownBits, NVPTX_ISA, PhysLoc, PhysReg, RISCV64_ISA, RegAllocPlan, RewriteInst,
-    RewriteOp, StackSlotSpec, TargetIsa, VRegKind, X86_64_ISA, aarch64_reg, allocate_registers,
-    analyze_cfg_liveness, analyze_cfg_liveness_with_backend, assemble_module_artifacts,
-    combine_addr_mode, eval_program, plan_stack_frame, rewrite_function, riscv64_reg, x86_64_reg,
+use gpucc_codegen::isa::{
+    AARCH64_ISA, NVPTX_ISA, PhysReg, RISCV64_ISA, TargetIsa, VRegKind, X86_64_ISA, aarch64_reg,
+    riscv64_reg, x86_64_reg,
+};
+use gpucc_codegen::parallel::{CompiledFunction, assemble_module_artifacts};
+use gpucc_codegen::regalloc::{
+    CfgBlock, EhPadPolicy, FrameRequest, InstLivenessSpec, PhysLoc, RegAllocPlan, StackSlotSpec,
+    allocate_registers, analyze_cfg_liveness, analyze_cfg_liveness_with_backend, plan_stack_frame,
+};
+use gpucc_codegen::rewrite::{
+    AddrMode, IntWidth, KnownBits, RewriteInst, RewriteOp, combine_addr_mode, eval_program,
+    rewrite_function,
 };
 use gpucc_ehframe::{CfaInstruction, EhFrameBuilder, PrologueOffsets, parse_eh_frame};
 use rustc_hash::FxHashMap;

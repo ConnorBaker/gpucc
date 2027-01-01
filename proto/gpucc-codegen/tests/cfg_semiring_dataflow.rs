@@ -1,13 +1,17 @@
 #![forbid(unsafe_code)]
 
 use gpucc_algebra::semiring::{CfgError, ConstAffineEndo, KnownBitsEndo64, Semiring};
-use gpucc_codegen::{
-    CfgDataflow,
-    IntWidth::{I32, I64},
-    KnownBits, RewriteBlock, RewriteInst,
-    RewriteOp::{self, *},
+use gpucc_codegen::dataflow::{
+    CfgDataflow, RewriteBlock,
     RewriteTerminator::{self, *},
-    ValueSummary, X86_64_ISA, analyze_cfg, eval_addr_mode, eval_program, rewrite_cfg,
+    ValueSummary, analyze_cfg, rewrite_cfg,
+};
+use gpucc_codegen::isa::X86_64_ISA;
+use gpucc_codegen::rewrite::{
+    IntWidth::{I32, I64},
+    KnownBits, RewriteInst,
+    RewriteOp::{self, *},
+    eval_addr_mode, eval_program,
 };
 use rustc_hash::FxHashMap;
 
@@ -530,7 +534,7 @@ fn run(
 
 fn equivalent(
     f: &[RewriteBlock],
-    result: &gpucc_codegen::CfgRewriteResult,
+    result: &gpucc_codegen::dataflow::CfgRewriteResult,
     initial: &[u64],
 ) -> Vec<u64> {
     assert_eq!(initial.len(), result.dataflow.num_vregs);

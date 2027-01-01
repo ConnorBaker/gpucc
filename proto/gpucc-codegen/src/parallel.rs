@@ -129,8 +129,14 @@ where
     E: Send,
     C: Fn(usize, &F) -> Result<T, E> + Sync,
 {
-    if funcs.is_empty() {
-        return Ok(Vec::new());
+    match funcs {
+        [] => return Ok(Vec::new()),
+        [func] => {
+            return compile_fn(0, func)
+                .map(|artifact| vec![artifact])
+                .map_err(|error| ParallelCodegenError { func_index: 0, error });
+        }
+        _ => {}
     }
 
     let min_err_idx = AtomicUsize::new(usize::MAX);

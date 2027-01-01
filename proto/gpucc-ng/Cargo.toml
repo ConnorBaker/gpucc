@@ -10,6 +10,7 @@ name = "gpucc-ng"
 path = "src/main.rs"
 
 [dependencies]
+gpucc-codegen = { path = "../gpucc-codegen" }
 gpucc-ir = { path = "../gpucc-ir" }
 gpucc-ld = { path = "../gpucc-ld" }
 gpucc-vk = { path = "../gpucc-vk" }

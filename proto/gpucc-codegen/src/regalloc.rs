@@ -21,6 +21,7 @@ use gpucc_algebra::{
     ComputeBackend, LivenessTransfer, Opposite, SequentialBackend, VRegBitSet, align_up,
 };
 use gpucc_ehframe::{EhError, FrameUnwindPlan, PrologueOffsets};
+use gpucc_ir::mir::{MirCond, MirFunc, MirOp, MirType, NO_VREG};
 
 use crate::isa::{FrameModel, IsaId, PhysReg, TargetIsa, VRegKind};
 
@@ -103,6 +104,45 @@ pub struct LivenessAnalysis {
 }
 
 impl LivenessAnalysis {
+    /// Decide compare/branch fusion once, before allocation. A fused `Cmp` needs no
+    /// register for the flags result, but a mutable destination may also have other
+    /// definitions (e.g. a `Param`) which still need their original allocation.
+    pub(crate) fn fuse_cmp_branches(&mut self, func: &MirFunc, isa: IsaId) -> Vec<bool> {
+        let mut fused = vec![false; func.insts.len()];
+        for bb in &func.blocks {
+            let start = bb.start_inst as usize;
+            for i in start..start + bb.inst_len.saturating_sub(1) as usize {
+                let cmp = func.insts[i];
+                let br = func.insts[i + 1];
+                if cmp.op != MirOp::Cmp
+                    || br.op != MirOp::BrCond
+                    || cmp.dst == NO_VREG
+                    || br.src0 != cmp.dst
+                    || self.inst_live_out[i + 1].contains(cmp.dst as usize)
+                {
+                    continue;
+                }
+                // x86 floating-point equality also needs the parity flag to handle NaNs.
+                if isa == IsaId::X86_64
+                    && func.vreg_types[cmp.src0 as usize].is_float()
+                    && matches!(MirCond::from_u16(cmp.aux), MirCond::Eq | MirCond::Ne)
+                {
+                    continue;
+                }
+                fused[i] = true;
+                if let Some(iv) = self.intervals[cmp.dst as usize]
+                    && iv.start as usize == i
+                    && iv.end as usize == i + 1
+                    && cmp.dst != cmp.src0
+                    && cmp.dst != cmp.src1
+                {
+                    self.prune_vreg(cmp.dst);
+                }
+            }
+        }
+        fused
+    }
+
     /// Prune a virtual register's interval (e.g., when 100% of its uses were folded into hardware
     /// immediates or fused flag-only `Cmp + BrCond` pairs) so it consumes zero physical registers.
     #[inline]
@@ -111,6 +151,39 @@ impl LivenessAnalysis {
             *slot = None;
         }
     }
+}
+
+/// Analyze the final instruction stream, including synthesized CUDA functions and
+/// exceptional successors. `EhPad` is an unwind entry, not a normal call.
+pub fn analyze_mir_liveness<B: ComputeBackend>(func: &MirFunc, backend: &B) -> LivenessAnalysis {
+    let insts: Vec<_> = func
+        .insts
+        .iter()
+        .map(|inst| {
+            let (uses, defs, is_call) = inst.uses_and_defs();
+            InstLivenessSpec::new(uses, defs, is_call, inst.op == MirOp::EhPad)
+        })
+        .collect();
+    let blocks: Vec<_> = func
+        .blocks
+        .iter()
+        .map(|bb| CfgBlock {
+            start_inst: bb.start_inst as usize,
+            inst_len: bb.inst_len as usize,
+            succs: bb.succs.iter().map(|&s| s as usize).collect(),
+            is_eh_pad: bb.inst_len != 0 && insts[bb.start_inst as usize].is_eh_pad,
+        })
+        .collect();
+    let kinds: Vec<_> = func
+        .vreg_types
+        .iter()
+        .map(|ty| match ty {
+            MirType::V128 => VRegKind::Simd128,
+            MirType::F32 | MirType::F64 => VRegKind::Fp64,
+            _ => VRegKind::Gpr64,
+        })
+        .collect();
+    analyze_cfg_liveness_with_backend(&blocks, &insts, &kinds, backend)
 }
 
 /// Analyze backward `(Gen, Kill)` dataflow liveness using [`SequentialBackend`].
@@ -780,6 +853,27 @@ pub struct FrameRequest {
     pub is_variadic: bool,
     /// Allow eliding the frame prologue/epilogue when `isa.supports_frameless_leaf()` permits it.
     pub allow_frameless_leaf: bool,
+}
+
+impl FrameRequest {
+    /// MIR-independent ABI decisions (e.g. incoming stack arguments or an implicit
+    /// target-specific call) are supplied by the emitter before planning the frame.
+    pub(crate) fn for_mir(func: &MirFunc) -> Self {
+        Self {
+            stack_slots: func
+                .stack_slots
+                .iter()
+                .map(|slot| StackSlotSpec::new(slot.size, slot.align))
+                .collect(),
+            has_calls: func
+                .insts
+                .iter()
+                .any(|i| matches!(i.op, MirOp::Call | MirOp::CallIndirect)),
+            has_eh_pads: func.insts.iter().any(|i| i.op == MirOp::EhPad),
+            is_variadic: func.call_symbols.iter().any(|s| s == "__gpucc_va_start"),
+            ..Self::default()
+        }
+    }
 }
 
 /// Location of a saved callee-saved register inside the function's stack frame.
