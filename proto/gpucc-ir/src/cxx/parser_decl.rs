@@ -2587,7 +2587,7 @@ impl CxxParser {
         if cur.peek_kind() == Some(TokKind::LParen) {
             return self.parse_primary_expr(cur, known_tps);
         }
-        if cur.is_word("requires") {
+        if cur.eat_word("requires") {
             return self.parse_requires_expr(cur, known_tps);
         }
         if cur.eat_word("true") {

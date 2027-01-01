@@ -618,7 +618,27 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             class_locals.insert(enm.clone(), ev.clone());
         }
         for sc in &cls_ast.static_consts {
-            let sc_ty = self.resolve_type_expr(&sc.ty, &cls_ast.ns_path, Some(cid), &subst_env)?;
+            let sc_is_auto = {
+                let mut t = &sc.ty;
+                while let CxxTypeExpr::Const(i) | CxxTypeExpr::Volatile(i) = t {
+                    t = i;
+                }
+                matches!(t, CxxTypeExpr::Auto)
+            };
+            let sc_ty = if sc_is_auto {
+                // `static constexpr auto k = init;` takes the (decayed) type of its initializer.
+                let no_locals = HashMap::new();
+                let (t, _, _) = self.infer_expr_unevaluated_ext(
+                    &sc.init,
+                    &no_locals,
+                    &cls_ast.ns_path,
+                    Some(cid),
+                    &subst_env,
+                )?;
+                t.decay().with_const()
+            } else {
+                self.resolve_type_expr(&sc.ty, &cls_ast.ns_path, Some(cid), &subst_env)?
+            };
             let mut val = if sc_ty.is_member_data_ptr() && matches!(sc.init, CxxExpr::Nullptr) {
                 ConstVal::i64(-1)
             } else {
@@ -650,7 +670,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 &subst_env,
                 &class_locals,
             )?;
-            if !v.as_bool()? {
+            if !self.const_val_as_bool(v)? {
                 return Err(if sa_msg.is_empty() {
                     "static_assert failed".to_string()
                 } else {
@@ -1472,7 +1492,19 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 self.unify_pattern_lists(p_side, &p_targs, a_side, &a_targs, bindings)
             }
             (CxxTypeExpr::Array(pi, pl), CxxTypeExpr::Array(ai, al)) => {
-                pl == al && self.unify_pattern_type(p_side, pi, a_side, ai, bindings)
+                // The bound is itself a template argument position: `T[N]` deduces `N`.
+                let bound_ok = match (pl, al) {
+                    (None, None) => true,
+                    (Some(pe), Some(ae)) => self.unify_pattern_arg(
+                        p_side,
+                        &CxxTemplateArgExpr::Expr((**pe).clone()),
+                        a_side,
+                        &CxxTemplateArgExpr::Expr((**ae).clone()),
+                        bindings,
+                    ),
+                    _ => false,
+                };
+                bound_ok && self.unify_pattern_type(p_side, pi, a_side, ai, bindings)
             }
             (CxxTypeExpr::Named(pq), CxxTypeExpr::Named(aq)) => {
                 if aq

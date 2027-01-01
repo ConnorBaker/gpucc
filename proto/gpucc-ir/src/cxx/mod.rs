@@ -303,7 +303,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
 
     for (ns, sa_cond, sa_msg) in &all_static_asserts {
         let val = compiler.eval_cxx_constexpr(sa_cond, ns, None, &empty_env, &HashMap::new())?;
-        if !val.as_bool()? {
+        if !compiler.const_val_as_bool(val)? {
             return Err(if sa_msg.is_empty() {
                 "static_assert failed".to_string()
             } else {

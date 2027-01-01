@@ -639,15 +639,16 @@ impl CxxParser {
                 } else {
                     VarInit::None
                 };
-                cur.expect_kind(TokKind::Semi)?;
-                Ok(Some(CxxStmt::VarDecl {
+                let base_ty = strip_ptr_ref_for_multi(&ty);
+                let first = CxxStmt::VarDecl {
                     is_constexpr,
                     storage,
                     ty,
                     name: var_name,
                     array_dims: dims,
                     init,
-                }))
+                };
+                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
             }
             Some(TokKind::Assign) => {
                 cur.advance();
@@ -656,95 +657,32 @@ impl CxxParser {
                 } else {
                     self.parse_expr_prec(cur, known_tps, 2, false)?
                 };
-                if cur.eat_kind(TokKind::Comma) {
-                    let mut multi = vec![CxxStmt::VarDecl {
-                        is_constexpr,
-                        storage,
-                        ty: ty.clone(),
-                        name: var_name,
-                        array_dims: Vec::new(),
-                        init: VarInit::Copy(init_expr),
-                    }];
-                    let base_ty = strip_ptr_ref_for_multi(&ty);
-                    loop {
-                        let mut item_ty = base_ty.clone();
-                        while cur.eat_kind(TokKind::Star) {
-                            item_ty = CxxTypeExpr::Ptr(Box::new(item_ty));
-                        }
-                        if cur.eat_kind(TokKind::Amp) {
-                            item_ty = CxxTypeExpr::LValueRef(Box::new(item_ty));
-                        }
-                        let next_name = self.expect_ident(cur)?;
-                        let next_init = if cur.eat_kind(TokKind::Assign) {
-                            VarInit::Copy(self.parse_expr_prec(cur, known_tps, 2, false)?)
-                        } else {
-                            VarInit::None
-                        };
-                        multi.push(CxxStmt::VarDecl {
-                            is_constexpr,
-                            storage,
-                            ty: item_ty,
-                            name: next_name,
-                            array_dims: Vec::new(),
-                            init: next_init,
-                        });
-                        if !cur.eat_kind(TokKind::Comma) {
-                            break;
-                        }
-                    }
-                    cur.expect_kind(TokKind::Semi)?;
-                    return Ok(Some(CxxStmt::Block(multi)));
-                }
-                cur.expect_kind(TokKind::Semi)?;
-                Ok(Some(CxxStmt::VarDecl {
+                let base_ty = strip_ptr_ref_for_multi(&ty);
+                let first = CxxStmt::VarDecl {
                     is_constexpr,
                     storage,
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
                     init: VarInit::Copy(init_expr),
-                }))
+                };
+                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
             }
             Some(TokKind::Comma) => {
                 if !has_shared && !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
                     *cur = saved;
                     return Ok(None);
                 }
-                cur.advance();
                 let base_ty = strip_ptr_ref_for_multi(&ty);
-                let mut multi = vec![CxxStmt::VarDecl {
+                let first = CxxStmt::VarDecl {
                     is_constexpr,
                     storage,
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
                     init: VarInit::None,
-                }];
-                loop {
-                    let mut item_ty = base_ty.clone();
-                    while cur.eat_kind(TokKind::Star) {
-                        item_ty = CxxTypeExpr::Ptr(Box::new(item_ty));
-                    }
-                    let next_name = self.expect_ident(cur)?;
-                    let next_init = if cur.eat_kind(TokKind::Assign) {
-                        VarInit::Copy(self.parse_expr_prec(cur, known_tps, 2, false)?)
-                    } else {
-                        VarInit::None
-                    };
-                    multi.push(CxxStmt::VarDecl {
-                        is_constexpr,
-                        storage,
-                        ty: item_ty,
-                        name: next_name,
-                        array_dims: Vec::new(),
-                        init: next_init,
-                    });
-                    if !cur.eat_kind(TokKind::Comma) {
-                        break;
-                    }
-                }
-                cur.expect_kind(TokKind::Semi)?;
-                Ok(Some(CxxStmt::Block(multi)))
+                };
+                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
             }
             Some(TokKind::LParen) => {
                 if !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
@@ -823,15 +761,16 @@ impl CxxParser {
                     }
                 }
                 let args = self.parse_call_args_delimited(cur, TokKind::LParen, known_tps)?;
-                cur.expect_kind(TokKind::Semi)?;
-                Ok(Some(CxxStmt::VarDecl {
+                let base_ty = strip_ptr_ref_for_multi(&ty);
+                let first = CxxStmt::VarDecl {
                     is_constexpr,
                     storage,
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
                     init: VarInit::DirectParens(args),
-                }))
+                };
+                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
             }
             Some(TokKind::LBrace) => {
                 if !self.is_plausible_decl_type(&ty, known_tps, is_constexpr) {
@@ -839,21 +778,92 @@ impl CxxParser {
                     return Ok(None);
                 }
                 let args = self.parse_call_args_delimited(cur, TokKind::LBrace, known_tps)?;
-                cur.expect_kind(TokKind::Semi)?;
-                Ok(Some(CxxStmt::VarDecl {
+                let base_ty = strip_ptr_ref_for_multi(&ty);
+                let first = CxxStmt::VarDecl {
                     is_constexpr,
                     storage,
                     ty,
                     name: var_name,
                     array_dims: Vec::new(),
                     init: VarInit::DirectBraces(args),
-                }))
+                };
+                Ok(Some(self.finish_decl_group(cur, known_tps, first, &base_ty, is_constexpr, storage)?))
             }
             _ => {
                 *cur = saved;
                 Ok(None)
             }
         }
+    }
+
+    /// Parses the `, declarator [init]`... tail of a simple-declaration and its closing `;`.
+    /// Every declarator of the group lives in the enclosing scope (`CxxStmt::DeclGroup`).
+    fn finish_decl_group(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        first: CxxStmt,
+        base_ty: &CxxTypeExpr,
+        is_constexpr: bool,
+        storage: CxxVarStorage,
+    ) -> Result<CxxStmt, String> {
+        if cur.eat_kind(TokKind::Semi) {
+            return Ok(first);
+        }
+        let mut multi = vec![first];
+        while cur.eat_kind(TokKind::Comma) {
+            let mut item_ty = base_ty.clone();
+            loop {
+                cur.skip_attributes();
+                if cur.eat_kind(TokKind::Star) {
+                    item_ty = CxxTypeExpr::Ptr(Box::new(item_ty));
+                    while cur.eat_kind(TokKind::KwConst) {
+                        item_ty = CxxTypeExpr::Const(Box::new(item_ty));
+                    }
+                } else if cur.eat_kind(TokKind::Amp) {
+                    item_ty = CxxTypeExpr::LValueRef(Box::new(item_ty));
+                } else if cur.eat_kind(TokKind::AmpAmp) {
+                    item_ty = CxxTypeExpr::RValueRef(Box::new(item_ty));
+                } else {
+                    break;
+                }
+            }
+            let name = self.expect_ident(cur)?;
+            cur.skip_attributes();
+            let mut array_dims = Vec::new();
+            while cur.peek_kind() == Some(TokKind::LBracket) {
+                let lbr = cur.pos;
+                let rbr = cur.dyck.match_idx[lbr] as usize;
+                let dim_e = if lbr + 1 == rbr {
+                    None
+                } else {
+                    let mut lcur = cur.sub_cursor(lbr + 1, rbr);
+                    Some(self.parse_expr(&mut lcur, known_tps)?)
+                };
+                cur.pos = rbr + 1;
+                array_dims.push(dim_e);
+            }
+            let init = if cur.eat_kind(TokKind::Assign) {
+                if cur.peek_kind() == Some(TokKind::LBrace) {
+                    VarInit::Copy(self.parse_init_list_expr(cur, known_tps)?)
+                } else {
+                    VarInit::Copy(self.parse_expr_prec(cur, known_tps, 2, false)?)
+                }
+            } else if cur.peek_kind() == Some(TokKind::LBrace) {
+                if array_dims.is_empty() {
+                    VarInit::DirectBraces(self.parse_call_args_delimited(cur, TokKind::LBrace, known_tps)?)
+                } else {
+                    VarInit::Copy(self.parse_init_list_expr(cur, known_tps)?)
+                }
+            } else if cur.peek_kind() == Some(TokKind::LParen) {
+                VarInit::DirectParens(self.parse_call_args_delimited(cur, TokKind::LParen, known_tps)?)
+            } else {
+                VarInit::None
+            };
+            multi.push(CxxStmt::VarDecl { is_constexpr, storage, ty: item_ty, name, array_dims, init });
+        }
+        cur.expect_kind(TokKind::Semi)?;
+        Ok(CxxStmt::DeclGroup(multi))
     }
 
     /// Stricter than `is_plausible_decl_type`: a qualified name must end in a registered type name.

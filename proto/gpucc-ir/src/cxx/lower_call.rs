@@ -2299,11 +2299,12 @@ pub(super) fn collect_referenced_idents_in_stmts(
     out: &mut Vec<String>,
 ) {
     let mut local_bound = bound.clone();
-    for st in stmts {
+    for st in super::ast::flatten_decl_groups(stmts) {
         match st {
             CxxStmt::Block(inner) => {
                 collect_referenced_idents_in_stmts(inner, &local_bound, out);
             }
+            CxxStmt::DeclGroup(_) => {} // flattened above
             CxxStmt::VarDecl {
                 name,
                 array_dims,

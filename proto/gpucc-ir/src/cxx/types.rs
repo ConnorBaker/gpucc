@@ -736,6 +736,8 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) using_funcs: HashMap<String, Vec<(Vec<String>, String)>>,
     /// Namespace-scope `constexpr` objects of class type: fq name -> (type, initializer).
     pub(super) global_class_consts: HashMap<String, (CxxType, CxxExpr)>,
+    /// Return type of the constexpr function body currently being bridged (`return {};`).
+    pub(super) constexpr_ret_ty: Option<CxxType>,
 
     // Concrete monomorphized entities
     pub(super) classes: Vec<ConcreteClass>,
@@ -788,6 +790,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             using_namespaces: HashMap::new(),
             using_funcs: HashMap::new(),
             global_class_consts: HashMap::new(),
+            constexpr_ret_ty: None,
             classes: Vec::new(),
             class_cache: HashMap::new(),
             enums: Vec::new(),
@@ -1609,7 +1612,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
                 return Ok(());
             }
-            CxxTemplateArgExpr::Type(CxxTypeExpr::Named(qn)) => {
+            CxxTemplateArgExpr::Type(CxxTypeExpr::Named(qn))
+                if qn.as_single_ident().is_some_and(|n| {
+                    env.type_packs.contains_key(n) || env.nttp_packs.contains_key(n)
+                }) =>
+            {
                 if let Some(name) = qn.as_single_ident() {
                     if let Some(tpack) = env.type_packs.get(name) {
                         for t in tpack {
@@ -1628,7 +1635,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                 }
             }
-            CxxTemplateArgExpr::Expr(CxxExpr::Name(qn)) => {
+            CxxTemplateArgExpr::Expr(CxxExpr::Name(qn))
+                if qn
+                    .as_single_ident()
+                    .is_some_and(|n| env.nttp_packs.contains_key(n)) =>
+            {
                 if let Some(name) = qn.as_single_ident()
                     && let Some(npack) = env.nttp_packs.get(name)
                 {
@@ -1649,6 +1660,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         out.push(CxxTemplateArgExpr::Type(self.subst_type_pack_elem(
                             texpr, k, env,
                         )));
+                    }
+                    return Ok(());
+                }
+                // Pack buried in an expression argument or a `decltype`
+                // (`__enable_if_t<!bool(_Bn::value)>...`).
+                if let Some(arity) = Self::find_type_pack_arity(texpr, env) {
+                    for k in 0..arity {
+                        out.push(CxxTemplateArgExpr::Type(self.subst_type_pack_elem(
+                            texpr, k, env,
+                        )));
+                    }
+                    return Ok(());
+                }
+            }
+            CxxTemplateArgExpr::Expr(e) => {
+                if let Some(arity) = Self::find_pack_arity(e, env) {
+                    for k in 0..arity {
+                        out.push(CxxTemplateArgExpr::Expr(self.subst_pack_elem(e, k, env)));
                     }
                     return Ok(());
                 }
@@ -1989,5 +2018,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             _ => BuiltinType::Int,
         };
         Ok((bty, val.as_i128()?))
+    }
+}
+
+/// Developer aid: with `GPUCC_CXX_TRACE_SFINAE=1`, print why a candidate was discarded
+/// (substitution failures are otherwise silent by design).
+pub(super) fn sfinae_trace(msg: impl FnOnce() -> String) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENABLED.get_or_init(|| std::env::var_os("GPUCC_CXX_TRACE_SFINAE").is_some()) {
+        eprintln!("[sfinae] {}", msg());
     }
 }

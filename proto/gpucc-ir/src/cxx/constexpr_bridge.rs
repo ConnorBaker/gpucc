@@ -28,6 +28,54 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.const_env.eval_expr(&ce, locals)
     }
 
+    /// Contextual conversion to `bool` of a constant (the `static_assert` condition): class
+    /// values go through their constexpr conversion function (`true_type` -> `bool`).
+    pub(super) fn const_val_as_bool(&mut self, val: ConstVal) -> Result<bool, String> {
+        let ConstVal::Struct { ref type_name, .. } = val else {
+            return val.as_bool();
+        };
+        let Some(cid) = self
+            .classes
+            .iter()
+            .position(|c| &c.canonical_key == type_name)
+            .map(|i| ClassId(i as u32))
+        else {
+            return val.as_bool();
+        };
+        let mut walk = Some(cid);
+        while let Some(owner) = walk {
+            let mids = self.classes[owner.0 as usize].method_ast_ids.clone();
+            for mid in mids {
+                let m = self.func_asts[mid].clone();
+                if m.is_deleted || !m.tparams.is_empty() || !m.is_constexpr {
+                    continue;
+                }
+                let FuncSpecialKind::ConversionOp(ref conv_te) = m.special else {
+                    continue;
+                };
+                let cls_env = self.classes[owner.0 as usize].subst_env.clone();
+                let Ok(conv_ty) = self.resolve_type_expr(conv_te, &m.ns_path, Some(owner), &cls_env)
+                else {
+                    continue;
+                };
+                if !matches!(conv_ty.non_ref().unqualified(), CxxType::Builtin(_) | CxxType::Enum(_)) {
+                    continue;
+                }
+                let fid = self.get_or_queue_func_instance(mid, Some(owner), &[])?;
+                self.ensure_constexpr_func_registered(fid)?;
+                let sym = self.func_instances[fid.0 as usize].mangled_name.clone();
+                let ce = ConstExpr::MethodCall {
+                    base: Box::new(ConstExpr::Lit(val)),
+                    callee: sym,
+                    args: Vec::new(),
+                };
+                return self.const_env.eval_expr(&ce, &HashMap::new())?.as_bool();
+            }
+            walk = self.classes[owner.0 as usize].base_class;
+        }
+        val.as_bool()
+    }
+
     pub(super) fn lower_to_const_expr(
         &mut self,
         expr: &CxxExpr,
@@ -544,26 +592,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxExpr::Construct { ty, args, .. } => {
                 let cty = self.resolve_type_expr(ty, ns, cur_class, env)?;
                 if let CxxType::Class(cid) = cty.unqualified() {
-                    let expanded = self.expand_call_args(args, env)?;
-                    let cls_fields = self.classes[cid.0 as usize].fields.clone();
-                    let tname = self.classes[cid.0 as usize].canonical_key.clone();
-                    let mut f_inits = Vec::with_capacity(cls_fields.len());
-                    for (idx, (fname, _, def_e)) in cls_fields.iter().enumerate() {
-                        let ce = if let Some(arg_e) = expanded.get(idx) {
-                            self.lower_to_const_expr(arg_e, ns, cur_class, env)?
-                        } else if let Some(de) = def_e {
-                            let cls_ns = self.classes[cid.0 as usize].ns_path.clone();
-                            let cls_env = self.classes[cid.0 as usize].subst_env.clone();
-                            self.lower_to_const_expr(de, &cls_ns, Some(*cid), &cls_env)?
-                        } else {
-                            ConstExpr::Lit(ConstVal::i32(0))
-                        };
-                        f_inits.push((fname.clone(), ce));
-                    }
-                    return Ok(ConstExpr::StructInit {
-                        type_name: tname,
-                        fields: f_inits,
-                    });
+                    return self.const_struct_init(*cid, args, ns, cur_class, env);
                 }
                 if let Some(first) = args.first() {
                     let CxxCallArg::Single(e) = first else {
@@ -681,6 +710,38 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
     }
 
+    /// Memberwise constant initialization of class `cid` from positional `args` (missing
+    /// members take their default member initializer, else zero).
+    pub(super) fn const_struct_init(
+        &mut self,
+        cid: ClassId,
+        args: &[CxxCallArg],
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<ConstExpr, String> {
+        let expanded = self.expand_call_args(args, env)?;
+        let cls_fields = self.classes[cid.0 as usize].fields.clone();
+        let tname = self.classes[cid.0 as usize].canonical_key.clone();
+        let mut f_inits = Vec::with_capacity(cls_fields.len());
+        for (idx, (fname, _, def_e)) in cls_fields.iter().enumerate() {
+            let ce = if let Some(arg_e) = expanded.get(idx) {
+                self.lower_to_const_expr(arg_e, ns, cur_class, env)?
+            } else if let Some(de) = def_e {
+                let cls_ns = self.classes[cid.0 as usize].ns_path.clone();
+                let cls_env = self.classes[cid.0 as usize].subst_env.clone();
+                self.lower_to_const_expr(de, &cls_ns, Some(cid), &cls_env)?
+            } else {
+                ConstExpr::Lit(ConstVal::i32(0))
+            };
+            f_inits.push((fname.clone(), ce));
+        }
+        Ok(ConstExpr::StructInit {
+            type_name: tname,
+            fields: f_inits,
+        })
+    }
+
     pub(super) fn ensure_constexpr_func_registered(
         &mut self,
         inst_id: FuncInstanceId,
@@ -719,6 +780,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             body: Vec::new(),
         });
         let mut c_stmts = Vec::new();
+        let saved_ret = self.constexpr_ret_ty.replace(fi.ret_cxx_ty.clone());
         for st in body_stmts {
             if let Err(e) = self.lower_stmt_to_const(
                 st,
@@ -727,10 +789,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 &fi.subst_env,
                 &mut c_stmts,
             ) {
+                self.constexpr_ret_ty = saved_ret;
                 self.const_env.funcs.remove(&sym);
                 return Err(e);
             }
         }
+        self.constexpr_ret_ty = saved_ret;
         self.const_env.register_func(ConstFuncDef {
             symbol: sym,
             params: c_params,
@@ -756,6 +820,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     self.lower_stmt_to_const(s, ns, cur_class, env, &mut sub)?;
                 }
                 out.push(ConstStmt::Block(sub));
+            }
+            CxxStmt::DeclGroup(inner) => {
+                for s in inner {
+                    self.lower_stmt_to_const(s, ns, cur_class, env, out)?;
+                }
             }
             CxxStmt::UsingAlias { .. } => {}
             CxxStmt::StaticAssert { cond, message } => {
@@ -879,6 +948,22 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxStmt::Return(e) => {
                 let ce = match e {
+                    // `return {a, b};` copy-list-initializes the (class) return object.
+                    Some(CxxExpr::InitList(items))
+                        if matches!(
+                            self.constexpr_ret_ty.as_ref().map(|t| t.unqualified()),
+                            Some(CxxType::Class(_))
+                        ) =>
+                    {
+                        let Some(CxxType::Class(cid)) =
+                            self.constexpr_ret_ty.as_ref().map(|t| t.unqualified().clone())
+                        else {
+                            unreachable!()
+                        };
+                        let args: Vec<CxxCallArg> =
+                            items.iter().cloned().map(CxxCallArg::Single).collect();
+                        Some(self.const_struct_init(cid, &args, ns, cur_class, env)?)
+                    }
                     Some(x) => Some(self.lower_to_const_expr(x, ns, cur_class, env)?),
                     None => None,
                 };
@@ -1156,7 +1241,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
     }
 
-    fn find_type_pack_arity(ty: &CxxTypeExpr, env: &TemplateSubstEnv) -> Option<usize> {
+    pub(super) fn find_type_pack_arity(ty: &CxxTypeExpr, env: &TemplateSubstEnv) -> Option<usize> {
         match ty {
             CxxTypeExpr::Named(qn) => {
                 if let Some(s) = qn.as_single_ident() {

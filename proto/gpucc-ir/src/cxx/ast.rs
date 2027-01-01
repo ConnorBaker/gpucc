@@ -611,6 +611,9 @@ pub(super) enum CxxVarStorage {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxStmt {
     Block(Vec<CxxStmt>),
+    /// `T a = 1, *b = &a;` — several declarators sharing one decl-specifier-seq, all declared in
+    /// the ENCLOSING scope (unlike `Block`).
+    DeclGroup(Vec<CxxStmt>),
     VarDecl {
         is_constexpr: bool,
         storage: CxxVarStorage,
@@ -811,4 +814,17 @@ pub(super) struct CxxParsedUnit {
     pub(super) classes: Vec<CxxClassAst>,
     pub(super) funcs: Vec<CxxFuncAst>,
     pub(super) explicit_insts: Vec<ExplicitFuncInstAst>,
+}
+
+/// Flattens `DeclGroup`s so callers that track "names declared so far" see each declarator as a
+/// statement of the enclosing block.
+pub(super) fn flatten_decl_groups(stmts: &[CxxStmt]) -> Vec<&CxxStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            CxxStmt::DeclGroup(inner) => out.extend(flatten_decl_groups(inner)),
+            other => out.push(other),
+        }
+    }
+    out
 }

@@ -950,7 +950,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         env: &TemplateSubstEnv,
         preserve_decltype: bool,
     ) -> Result<Option<CxxType>, String> {
-        for st in stmts {
+        for st in super::ast::flatten_decl_groups(stmts) {
             match st {
                 CxxStmt::Return(None) => return Ok(Some(CxxType::void())),
                 CxxStmt::Return(Some(e)) => {
@@ -2284,10 +2284,17 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if !qn
                 .as_single_ident()
                 .is_some_and(|s| local_tys.contains_key(s))
-                && let Ok((rty, nt)) =
-                    self.resolve_free_sig_unevaluated(qn, &arg_tys, &arg_lvals, ns, cur_class, env)
             {
-                return Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || !nt));
+                match self
+                    .resolve_free_sig_unevaluated(qn, &arg_tys, &arg_lvals, ns, cur_class, env)
+                {
+                    Ok((rty, nt)) => {
+                        return Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || !nt));
+                    }
+                    Err(e) => super::types::sfinae_trace(|| {
+                        format!("unevaluated call `{}` rejected: {e}", qn.segments.last().unwrap().0)
+                    }),
+                }
             }
         }
 
@@ -3418,15 +3425,30 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         for &ast_idx in candidates {
             let ast = self.func_asts[ast_idx].clone();
             if enclosing_class.is_none() && ast.enclosing_class.is_some() {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
             if let Some(ns_list) = allowed_ns
                 && !ns_list.iter().any(|n| n == &ast.ns_path)
             {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
             if ast.tparams.is_empty() && explicit_raw_targs.is_some() {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
 
             let friend_cid = self.func_friend_class.get(&ast_idx).copied();
@@ -3443,7 +3465,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     caller_class,
                     caller_env,
                 ) else {
+                    {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
                     continue;
+                }
                 };
                 deduced
             } else {
@@ -3460,17 +3487,32 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     .bind_template_params_with_packs(&ast.tparams, &concrete_targs, &mut env)
                     .is_err()
             {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
 
             if !self.check_type_param_constraints(&ast.tparams, &ast.ns_path, type_ctx_class, &env)
             {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
             if let Some(ref req_e) = ast.requires_clause
                 && !self.eval_constraint_satisfied(req_e, &ast.ns_path, type_ctx_class, &env)
             {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
 
             let mut exp_param_tys = Vec::new();
@@ -3522,16 +3564,31 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
             }
             if !ok_params || arg_tys.len() < min_required {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
             if !ast.is_c_variadic && arg_tys.len() > exp_param_tys.len() {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
 
             let ret_ty = match &ast.ret_ty {
                 CxxTypeExpr::Auto | CxxTypeExpr::AutoConstrained(_) => {
                     let Some(ref body) = ast.body else {
-                        continue;
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
                     };
                     let Ok(deduced) = self.deduce_auto_return_type(
                         body,
@@ -3542,7 +3599,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         &env,
                         false,
                     ) else {
-                        continue;
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
                     };
                     if let CxxTypeExpr::AutoConstrained(cqn) = &ast.ret_ty {
                         let mut full_qn = cqn.clone();
@@ -3557,14 +3619,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             .and_then(|r| r.ok())
                             .unwrap_or(false)
                         {
-                            continue;
+                            {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
                         }
                     }
                     deduced
                 }
                 CxxTypeExpr::DecltypeAuto => {
                     let Some(ref body) = ast.body else {
-                        continue;
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
                     };
                     let Ok(deduced) = self.deduce_auto_return_type(
                         body,
@@ -3575,15 +3647,29 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         &env,
                         true,
                     ) else {
-                        continue;
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
                     };
                     deduced
                 }
                 other_ret => {
-                    let Ok(resolved) =
-                        self.resolve_type_expr(other_ret, &ast.ns_path, type_ctx_class, &env)
-                    else {
-                        continue;
+                    let resolved = match self.resolve_type_expr(
+                        other_ret,
+                        &ast.ns_path,
+                        type_ctx_class,
+                        &env,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            super::types::sfinae_trace(|| {
+                                format!("candidate `{}`: return type substitution failed: {e}", ast.name)
+                            });
+                            continue;
+                        }
                     };
                     resolved
                 }
@@ -3605,7 +3691,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
             }
             if !viable {
-                continue;
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
             }
 
             let is_nothrow = if let Some(ref ne_e) = ast.noexcept_expr {

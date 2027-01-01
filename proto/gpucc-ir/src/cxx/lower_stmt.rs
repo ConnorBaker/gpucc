@@ -1207,6 +1207,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let child = self.push_scope(Some(scope));
                 self.lower_block_in_scope(inner, child)
             }
+            CxxStmt::DeclGroup(inner) => {
+                let mut out = Vec::new();
+                for s in inner {
+                    out.extend(self.lower_stmt(s, scope)?);
+                }
+                Ok(out)
+            }
             CxxStmt::UsingAlias { name, target } => {
                 let resolved = self.resolve_local_or_global_type(target, scope)?;
                 self.scope_aliases[scope.0 as usize].insert(name.clone(), resolved.clone());
@@ -1222,7 +1229,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     &self.subst_env,
                     &locals,
                 )?;
-                if !val.as_bool()? {
+                if !self.compiler.const_val_as_bool(val)? {
                     return Err(if message.is_empty() {
                         "static_assert failed".to_string()
                     } else {

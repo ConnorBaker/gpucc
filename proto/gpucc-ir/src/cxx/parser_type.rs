@@ -380,6 +380,37 @@ impl CxxParser {
                     is_parenthesized_id,
                 }
             }
+        } else if !elaborated_record
+            && cur.next_kind() == Some(TokKind::LParen)
+            && (cur.eat_word("__typeof__") || cur.eat_word("__typeof") || cur.eat_word("typeof"))
+        {
+            // GNU `__typeof__(type)` / `__typeof__(expr)`: the operand's type with any
+            // reference removed (`remove_reference_t<decltype((expr))>`).
+            let lp = cur.pos;
+            let rp = cur.dyck.match_idx[lp] as usize;
+            cur.pos = rp + 1;
+            let mut tcur = cur.sub_cursor(lp + 1, rp);
+            let operand_is_type = self.is_builtin_type_start(&tcur)
+                || matches!(
+                    tcur.peek_kind(),
+                    Some(TokKind::KwConst | TokKind::KwStruct | TokKind::KwClass | TokKind::KwTypename)
+                );
+            let arg = if operand_is_type {
+                self.parse_type_expr(&mut tcur, known_tps)?
+            } else {
+                let e = self.parse_expr(&mut tcur, known_tps)?;
+                CxxTypeExpr::Decltype {
+                    expr: Box::new(e),
+                    is_parenthesized_id: true,
+                }
+            };
+            if !tcur.is_eof() {
+                return Err("unsupported operand of `__typeof__`".to_string());
+            }
+            CxxTypeExpr::TypeTransform {
+                kind: TypeTransformKind::RemoveReference,
+                arg: Box::new(arg),
+            }
         } else if !elaborated_record && self.is_builtin_type_start(cur) {
             CxxTypeExpr::Builtin(self.parse_builtin_type(cur)?)
         } else {
@@ -570,6 +601,24 @@ impl CxxParser {
         Ok(base)
     }
 
+    fn is_dependent_member_without_typename(ty: &CxxTypeExpr, known_tps: &[String]) -> bool {
+        match ty {
+            CxxTypeExpr::Const(i)
+            | CxxTypeExpr::Volatile(i)
+            | CxxTypeExpr::Ptr(i)
+            | CxxTypeExpr::LValueRef(i)
+            | CxxTypeExpr::RValueRef(i)
+            | CxxTypeExpr::PackExpand(i) => Self::is_dependent_member_without_typename(i, known_tps),
+            CxxTypeExpr::Named(qn) => {
+                qn.segments.len() >= 2
+                    && !qn.global_root
+                    && qn.segments[0].1.is_none()
+                    && known_tps.iter().any(|tp| *tp == qn.segments[0].0)
+            }
+            _ => false,
+        }
+    }
+
     pub(super) fn parse_fn_type_suffix_for_typedef(
         &mut self,
         ret_ty: CxxTypeExpr,
@@ -598,10 +647,16 @@ impl CxxParser {
                     is_variadic = true;
                     break;
                 }
+                let had_typename = pcur.peek_kind() == Some(TokKind::KwTypename);
                 let (mut pty, _pname, is_pack) =
                     self.parse_declarator_type_and_name(&mut pcur, known_tps, true)?;
                 if !self.is_plausible_decl_type(&pty, known_tps, false) {
                     return Err("not a function parameter type".to_string());
+                }
+                // `bool(_Bn::value)` is a functional cast, not a function type: a member of a
+                // template parameter only names a type when prefixed by `typename`.
+                if !had_typename && Self::is_dependent_member_without_typename(&pty, known_tps) {
+                    return Err("dependent name is not a type without `typename`".to_string());
                 }
                 pty = match pty {
                     CxxTypeExpr::Array(elem, _) => CxxTypeExpr::Ptr(elem),
@@ -993,6 +1048,8 @@ impl CxxParser {
             || cur.is_word("__underlying_type")
             || cur.is_word("decltype")
             || cur.is_word("__decltype")
+            || cur.is_word("__typeof__")
+            || cur.is_word("__typeof")
             || (cur.is_builtin_call_head()
                 && TypeTransformKind::from_builtin_name(cur.peek_text()).is_some())
             || self.is_builtin_type_start(cur);

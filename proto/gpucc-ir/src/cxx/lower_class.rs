@@ -555,6 +555,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return Err("cannot bind non-const lvalue reference `T&` to an rvalue".to_string());
         }
 
+        // Scalar xvalue (`static_cast<T&&>(x)`, a call returning `T&&`, a member or element of
+        // a class/array rvalue): it designates an existing object, so the reference binds to THAT object, never to a copy (a copy made
+        // here would dangle once returned, and writes through the reference would be lost).
+        if !matches!(target_base, CxxType::Class(_))
+            && val.cxx_ty.decay() == target_base
+            && let Some(
+                ref lv @ (HirLValue::Deref(_) | HirLValue::Field { .. } | HirLValue::Index { .. }),
+            ) = val.lval
+        {
+            return Ok(self.address_of_lvalue(lv, target_hir));
+        }
+
         // Class rvalue already living in storage (`Temp(42)` or `make_temp()`): bind directly
         // and hoist its destructor lifetime to `scope` if it was a fresh prvalue temporary!
         if matches!(target_base, CxxType::Class(_)) {
@@ -1221,7 +1233,9 @@ fn collect_uniform_return_ident(
 fn stmt_declares_var_named(stmt: &CxxStmt, target: &str) -> bool {
     match stmt {
         CxxStmt::VarDecl { name, .. } => name == target,
-        CxxStmt::Block(inner) => inner.iter().any(|s| stmt_declares_var_named(s, target)),
+        CxxStmt::Block(inner) | CxxStmt::DeclGroup(inner) => {
+            inner.iter().any(|s| stmt_declares_var_named(s, target))
+        }
         CxxStmt::If {
             then_branch,
             else_branch,
