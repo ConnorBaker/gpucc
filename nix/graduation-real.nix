@@ -74,15 +74,27 @@ let
     lib.optional (cudaPackages ? cuda_nvcc) "${lib.getInclude cudaPackages.cuda_nvcc}/include"
     ++ lib.optional (cudaPackages ? cuda_crt) "${lib.getInclude cudaPackages.cuda_crt}/include"
     ++ lib.optional (cudaPackages ? cuda_cudart) "${lib.getInclude cudaPackages.cuda_cudart}/include"
+    ++ lib.optional (cudaPackages ? cccl) "${lib.getInclude cudaPackages.cccl}/include"
+    ++ lib.optional (
+      !(cudaPackages ? cccl) && (cudaPackages ? cuda_cccl)
+    ) "${lib.getInclude cudaPackages.cuda_cccl}/include"
   );
 
+  cudaToolkitLibDirs =
+    lib.optionals (hasCuda && (cudaPackages ? cuda_cudart))
+      (
+        [ "${lib.getLib cudaPackages.cuda_cudart}/lib" ]
+        ++ lib.optional (builtins.elem "stubs" (
+          cudaPackages.cuda_cudart.outputs or [ ]
+        )) "${lib.getOutput "stubs" cudaPackages.cuda_cudart}/lib/stubs"
+      );
+
   # Clean-room CUDA toolkit package for direct `gpuccNgStdenv` graduation builds (`nativeCudaTools = true`):
-  # - `bin/nvcc` is `${ccCuda}/bin/nvcc` (`gpucc-ng` `nvcc` persona — NEVER NVIDIA's `cuda_nvcc/bin/nvcc`!).
+  # - `bin/nvcc` delegates to `${ccCuda}/bin/nvcc` (`gpucc-ng` `nvcc` persona — NEVER NVIDIA's `cuda_nvcc/bin/nvcc`!).
   # - `cudafe++`, `cicc`, and `.nvcc-wrapped` are omitted completely so no build can ever invoke
   #   NVIDIA's proprietary CUDA C++ frontend or LLVM `cicc` middle-end!
-  # - Only external binary PTX->SASS / device-link / fatbin assemblers (`ptxas`, `nvlink`,
-  #   `fatbinary`, `bin2c`), toolkit headers, `nvvm/libdevice` bitcode data, and a `setupCudaHook`
-  #   bound to `effectiveCudaBackendStdenv` (`ccCuda`) are provided.
+  # - Exposes standard `targets/{sbsa-linux,x86_64-linux}/{include,lib}` symlinks and `GPUCC_CUDA_ROOT=$out`
+  #   so CMake `FindCUDAToolkit.cmake` resolves existing `CUDA::cudart` `INTERFACE_INCLUDE_DIRECTORIES`.
   mkNativeCudaNvcc =
     effectiveCudaBackendStdenv:
     let
@@ -94,8 +106,14 @@ let
           null;
     in
     pkgs.runCommand "gpucc-ng-cuda-nvcc-${proto.version}" { } ''
-      mkdir -p "$out/bin" "$out/include" "$out/nix-support"
-      ln -s "${ccCuda}/bin/nvcc" "$out/bin/nvcc"
+      mkdir -p "$out/bin" "$out/include" "$out/lib" "$out/nix-support" \
+        "$out/targets/sbsa-linux" "$out/targets/x86_64-linux"
+      cat > "$out/bin/nvcc" <<EOF
+      #!${pkgs.runtimeShell}
+      export GPUCC_CUDA_ROOT="\''${GPUCC_CUDA_ROOT:-$out}"
+      exec "${ccCuda}/bin/nvcc" "\$@"
+      EOF
+      chmod 0755 "$out/bin/nvcc"
       for tool in ptxas nvlink fatbinary bin2c; do
         if [ -e "${realNvccBin}/bin/$tool" ]; then
           ln -s "${realNvccBin}/bin/$tool" "$out/bin/$tool"
@@ -105,11 +123,26 @@ let
         if [ -d "$inc_dir" ]; then
           for entry in "$inc_dir"/*; do
             ename="$(basename "$entry")"
-            if [ ! -e "$out/include/$ename" ]; then
+            if [ -e "$entry" ] && [ ! -e "$out/include/$ename" ]; then
               ln -s "$entry" "$out/include/$ename"
             fi
           done
         fi
+      done
+      for lib_dir in ${lib.escapeShellArgs cudaToolkitLibDirs}; do
+        if [ -d "$lib_dir" ]; then
+          for entry in "$lib_dir"/*; do
+            ename="$(basename "$entry")"
+            if [ -e "$entry" ] && [ ! -e "$out/lib/$ename" ]; then
+              ln -s "$entry" "$out/lib/$ename"
+            fi
+          done
+        fi
+      done
+      ln -s lib "$out/lib64"
+      for tdir in sbsa-linux x86_64-linux; do
+        ln -s ../../include "$out/targets/$tdir/include"
+        ln -s ../../lib "$out/targets/$tdir/lib"
       done
       if [ -e "${realNvccBin}/nvvm/libdevice" ]; then
         mkdir -p "$out/nvvm"

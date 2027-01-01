@@ -104,6 +104,39 @@ let
               fi
             done
 
+            _cuda_root=""
+            ${lib.optionalString (enableCudaTools && cudaPackages != null) ''
+              _cuda_root="$out/cuda-root"
+              mkdir -p "$_cuda_root/bin" "$_cuda_root/include" "$_cuda_root/lib" \
+                "$_cuda_root/targets/sbsa-linux" "$_cuda_root/targets/x86_64-linux"
+              ln -s "$out/bin/nvcc" "$_cuda_root/bin/nvcc"
+              for _cinc in ${lib.escapeShellArgs cudaSystemIncludeDirs}; do
+                if [ -d "$_cinc" ]; then
+                  for _entry in "$_cinc"/*; do
+                    _ename="$(basename "$_entry")"
+                    if [ -e "$_entry" ] && [ ! -e "$_cuda_root/include/$_ename" ]; then
+                      ln -s "$_entry" "$_cuda_root/include/$_ename"
+                    fi
+                  done
+                fi
+              done
+              for _clib in ${lib.escapeShellArgs cudaSystemLibDirs}; do
+                if [ -d "$_clib" ]; then
+                  for _entry in "$_clib"/*; do
+                    _ename="$(basename "$_entry")"
+                    if [ -e "$_entry" ] && [ ! -e "$_cuda_root/lib/$_ename" ]; then
+                      ln -s "$_entry" "$_cuda_root/lib/$_ename"
+                    fi
+                  done
+                fi
+              done
+              ln -s lib "$_cuda_root/lib64"
+              for _tdir in sbsa-linux x86_64-linux; do
+                ln -s ../../include "$_cuda_root/targets/$_tdir/include"
+                ln -s ../../lib "$_cuda_root/targets/$_tdir/lib"
+              done
+            ''}
+
             _write_driver_launcher() {
               local _name="$1"
               local _persona="$2"
@@ -117,6 +150,7 @@ let
       export GPUCC_SYSTEM_INCLUDES="\''${GPUCC_SYSTEM_INCLUDES:-$_c_sys_inc}"
       export GPUCC_CXX_SYSTEM_INCLUDES="\''${GPUCC_CXX_SYSTEM_INCLUDES:-$_cxx_sys_inc}"
       export GPUCC_BINTOOLS_DIR="\''${GPUCC_BINTOOLS_DIR:-$out/bin:${targetBintools.bintools}/bin}"
+      ${lib.optionalString (enableCudaTools && cudaPackages != null) ''export GPUCC_CUDA_ROOT="\''${GPUCC_CUDA_ROOT:-$_cuda_root}"''}
       ${lib.optionalString (ptxasPath != "") ''export PTXAS="\''${PTXAS:-${ptxasPath}}"''}
       exec -a "$_name" "${gpucc-proto}/bin/gpucc-ng" $_extra_flag "\$@"
       EOF
