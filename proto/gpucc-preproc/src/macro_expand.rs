@@ -24,10 +24,12 @@
 //!   - Digraphs `%:` / `%:%:` keep their spelling but act as `#` / `##`.
 //!   - Hard `MAX_EXPANSION_TOKENS = 4_194_304` cap against billion-laughs macro bombs.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::cond_dyck::{CondDirective, CondDirectiveKind, CondError};
 use crate::expr_eval::{
@@ -48,6 +50,31 @@ pub enum PpTokenKind {
     CharLit(String),
     Punct(String),
     Other(String),
+}
+
+/// Compact 32-bit identifier indexing into [`crate::include_cache::SourceFileTable`] for
+/// per-token file provenance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct FileId(pub u32);
+
+impl FileId {
+    /// Default / synthetic origin before per-TU file-table stamping (e.g. standalone
+    /// [`lex_tokens_from_str`] snippets or synthesized tokens).
+    pub const SYNTHETIC: Self = Self(0);
+
+    #[inline]
+    pub const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Source provenance tuple `(file_id, line, col, is_system_header)` of an expanded [`PpToken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TokenLocation {
+    pub file_id: FileId,
+    pub line: u32,
+    pub col: u32,
+    pub is_system_header: bool,
 }
 
 /// Persistent `O(1)`-insert functional set of macro names ("blue paint", C11 §6.10.3.4).
@@ -96,6 +123,17 @@ impl HideSet {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_none()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        let mut n = 0usize;
+        let mut cur = self.0.as_deref();
+        while let Some(node) = cur {
+            n += 1;
+            cur = node.next.as_deref();
+        }
+        n
     }
 
     #[inline]
@@ -154,7 +192,8 @@ impl HideSet {
     }
 }
 
-/// Preprocessing token annotated with spacing, physical line origin, and C11 §6.10.3.4 paint.
+/// Preprocessing token annotated with spacing, `(FileId, line, col, is_system_header)` provenance,
+/// and C11 §6.10.3.4 blue-paint hide-set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PpToken {
     pub kind: PpTokenKind,
@@ -162,8 +201,15 @@ pub struct PpToken {
     pub leading_space: bool,
     /// True if preceded by at least one newline before this token.
     pub starts_line: bool,
-    /// 1-based physical line number where this token originated.
+    /// Per-TU [`FileId`] indexing into [`crate::include_cache::SourceFileTable`].
+    pub file_id: FileId,
+    /// 1-based effective line number where this token originated (adjusted for `#line`).
     pub line: u32,
+    /// 1-based physical byte column number on the originating source line.
+    pub col: u32,
+    /// True if emitted from a system header (`-isystem`, compiler builtin resource header,
+    /// default system include directory, `-idirafter`, or relative include within a system header).
+    pub is_system_header: bool,
     /// Blue paint: macro names this token is permanently exempt from being replaced as.
     pub hide_set: HideSet,
     /// True for the tokens of a `#pragma` line in preprocessed output (`#`, `pragma`, and the
@@ -179,9 +225,71 @@ impl PpToken {
             kind,
             leading_space,
             starts_line,
+            file_id: FileId::SYNTHETIC,
             line,
+            col: 1,
+            is_system_header: false,
             hide_set: HideSet::empty(),
             pragma_line: false,
+        }
+    }
+
+    pub fn new_at(
+        kind: PpTokenKind,
+        leading_space: bool,
+        starts_line: bool,
+        line: u32,
+        col: u32,
+    ) -> Self {
+        Self {
+            kind,
+            leading_space,
+            starts_line,
+            file_id: FileId::SYNTHETIC,
+            line,
+            col,
+            is_system_header: false,
+            hide_set: HideSet::empty(),
+            pragma_line: false,
+        }
+    }
+
+    pub fn with_provenance(
+        kind: PpTokenKind,
+        leading_space: bool,
+        starts_line: bool,
+        file_id: FileId,
+        line: u32,
+        col: u32,
+        is_system_header: bool,
+    ) -> Self {
+        Self {
+            kind,
+            leading_space,
+            starts_line,
+            file_id,
+            line,
+            col,
+            is_system_header,
+            hide_set: HideSet::empty(),
+            pragma_line: false,
+        }
+    }
+
+    /// True if horizontal whitespace, a stripped comment, or a newline preceded this token.
+    #[inline]
+    pub const fn leading_whitespace(&self) -> bool {
+        self.leading_space || self.starts_line
+    }
+
+    /// Structured `(FileId, line, col, is_system_header)` provenance of this token.
+    #[inline]
+    pub const fn location(&self) -> TokenLocation {
+        TokenLocation {
+            file_id: self.file_id,
+            line: self.line,
+            col: self.col,
+            is_system_header: self.is_system_header,
         }
     }
 
@@ -525,6 +633,9 @@ impl MacroDef {
     }
 }
 
+/// Fast `FxHashMap`-backed macro symbol table keyed by identifier spelling.
+pub type MacroTable = FxHashMap<String, MacroDef>;
+
 // ============================================================================
 // Phase 2 + Phase 3 Streaming Cursor & Tokenizer
 // ============================================================================
@@ -533,6 +644,7 @@ struct Phase2Cursor<'a> {
     bytes: &'a [u8],
     pos: usize,
     line: u32,
+    col: u32,
 }
 
 impl<'a> Phase2Cursor<'a> {
@@ -547,69 +659,80 @@ impl<'a> Phase2Cursor<'a> {
             bytes,
             pos,
             line: 1,
+            col: 1,
         }
     }
 
-    /// Resolve any `\<LF>` or `\<CRLF>` splices starting at `(pos, line)`.
+    /// Resolve any `\<LF>` or `\<CRLF>` splices starting at `(pos, line, col)`.
     #[inline]
-    fn resolve_splices(&self, mut pos: usize, mut line: u32) -> (usize, u32) {
+    fn resolve_splices(&self, mut pos: usize, mut line: u32, mut col: u32) -> (usize, u32, u32) {
         let b = self.bytes;
         while pos < b.len() && b[pos] == b'\\' {
             if pos + 1 < b.len() && b[pos + 1] == b'\n' {
                 pos += 2;
                 line += 1;
+                col = 1;
             } else if pos + 2 < b.len() && b[pos + 1] == b'\r' && b[pos + 2] == b'\n' {
                 pos += 3;
                 line += 1;
+                col = 1;
             } else {
                 break;
             }
         }
-        (pos, line)
+        (pos, line, col)
     }
 
     #[inline]
     fn skip_splices_in_place(&mut self) {
-        let (p, l) = self.resolve_splices(self.pos, self.line);
+        let (p, l, c) = self.resolve_splices(self.pos, self.line, self.col);
         self.pos = p;
         self.line = l;
+        self.col = c;
     }
 
     #[inline]
-    fn peek(&self) -> Option<(u8, u32)> {
-        let (p, l) = self.resolve_splices(self.pos, self.line);
-        self.bytes.get(p).map(|&ch| (ch, l))
+    fn peek(&self) -> Option<(u8, u32, u32)> {
+        let (p, l, c) = self.resolve_splices(self.pos, self.line, self.col);
+        self.bytes.get(p).map(|&ch| (ch, l, c))
     }
 
     /// Peek `n` spliced bytes ahead (`n = 0` equals `peek()`).
     fn peek_nth(&self, n: usize) -> Option<u8> {
-        let (mut p, mut l) = self.resolve_splices(self.pos, self.line);
+        let (mut p, mut l, mut c) = self.resolve_splices(self.pos, self.line, self.col);
         for _ in 0..n {
             if p >= self.bytes.len() {
                 return None;
             }
             if self.bytes[p] == b'\n' {
                 l += 1;
+                c = 1;
+            } else if self.bytes[p] != b'\r' {
+                c += 1;
             }
             p += 1;
-            (p, l) = self.resolve_splices(p, l);
+            (p, l, c) = self.resolve_splices(p, l, c);
         }
         self.bytes.get(p).copied()
     }
 
     #[inline]
-    fn advance(&mut self) -> Option<(u8, u32)> {
+    fn advance(&mut self) -> Option<(u8, u32, u32)> {
         self.skip_splices_in_place();
         if self.pos >= self.bytes.len() {
             return None;
         }
         let ch = self.bytes[self.pos];
         let ch_line = self.line;
+        let ch_col = self.col;
         self.pos += 1;
         if ch == b'\n' {
             self.line += 1;
+            self.col = 1;
+        } else if ch != b'\r' {
+            self.col += 1;
         }
-        Some((ch, ch_line))
+        Some((ch, ch_line, ch_col))
     }
 }
 
@@ -718,9 +841,6 @@ fn scan_raw_string_after_open_quote(
             });
         }
         let c = raw[p];
-        if c == b'\n' {
-            cur.line += 1;
-        }
         if c == b')' {
             let after_rparen = p + 1;
             let end_quote = after_rparen + delim.len();
@@ -728,6 +848,18 @@ fn scan_raw_string_after_open_quote(
                 && &raw[after_rparen..end_quote] == delim
                 && raw[end_quote] == b'"'
             {
+                let mut line = cur.line;
+                let mut col = cur.col;
+                for &byte in &raw[start_pos..=end_quote] {
+                    if byte == b'\n' {
+                        line += 1;
+                        col = 1;
+                    } else if byte != b'\r' {
+                        col += 1;
+                    }
+                }
+                cur.line = line;
+                cur.col = col;
                 let full_inner = String::from_utf8_lossy(&raw[start_pos..=end_quote]);
                 cur.pos = end_quote + 1;
                 return Ok(PpTokenKind::StringLit(format!("{prefix}\"{full_inner}")));
@@ -743,18 +875,19 @@ fn has_closing_single_quote_on_line(cur: &Phase2Cursor<'_>) -> bool {
         bytes: cur.bytes,
         pos: cur.pos,
         line: cur.line,
+        col: cur.col,
     };
     // Consume opening `'`.
-    if sim.advance().map(|(b, _)| b) != Some(b'\'') {
+    if sim.advance().map(|(b, _, _)| b) != Some(b'\'') {
         return false;
     }
-    while let Some((b, _)) = sim.advance() {
+    while let Some((b, _, _)) = sim.advance() {
         match b {
             b'\'' => return true,
             b'\n' => return false,
             b'\\' => {
                 // Consume escaped char unless it's an unescaped newline.
-                if let Some((esc, _)) = sim.advance() {
+                if let Some((esc, _, _)) = sim.advance() {
                     if esc == b'\n' {
                         return false;
                     }
@@ -780,7 +913,7 @@ fn scan_quoted_literal_body(
     buf.extend_from_slice(prefix.as_bytes());
     buf.push(quote);
 
-    while let Some((b, _)) = cur.advance() {
+    while let Some((b, _, _)) = cur.advance() {
         if b == b'\n' {
             return Err(PreprocError::UnterminatedLiteral {
                 file: file.to_string(),
@@ -795,7 +928,7 @@ fn scan_quoted_literal_body(
             return Ok(String::from_utf8_lossy(&buf).into_owned());
         }
         if b == b'\\' {
-            let Some((esc, _)) = cur.advance() else {
+            let Some((esc, _, _)) = cur.advance() else {
                 return Err(PreprocError::UnterminatedLiteral {
                     file: file.to_string(),
                     line: tok_line,
@@ -823,8 +956,8 @@ fn skip_block_comment(
     file: &str,
     open_line: u32,
 ) -> Result<(), PreprocError> {
-    while let Some((b, _)) = cur.advance() {
-        if b == b'*' && cur.peek().map(|(n, _)| n) == Some(b'/') {
+    while let Some((b, _, _)) = cur.advance() {
+        if b == b'*' && cur.peek().map(|(n, _, _)| n) == Some(b'/') {
             let _ = cur.advance();
             return Ok(());
         }
@@ -837,7 +970,7 @@ fn skip_block_comment(
 
 /// Skip a `// ...` line comment up to (but NOT consuming!) the terminating unescaped `\n`.
 fn skip_line_comment(cur: &mut Phase2Cursor<'_>) {
-    while let Some((b, _)) = cur.peek() {
+    while let Some((b, _, _)) = cur.peek() {
         if b == b'\n' {
             break;
         }
@@ -850,14 +983,14 @@ fn scan_pp_number(cur: &mut Phase2Cursor<'_>, first_byte: u8) -> String {
     let mut buf = Vec::with_capacity(16);
     buf.push(first_byte);
 
-    while let Some((b, _)) = cur.peek() {
+    while let Some((b, _, _)) = cur.peek() {
         if b.is_ascii_alphanumeric() || b == b'_' || b == b'.' {
             let _ = cur.advance();
             buf.push(b);
             if matches!(b, b'e' | b'E' | b'p' | b'P')
-                && matches!(cur.peek().map(|(n, _)| n), Some(b'+' | b'-'))
+                && matches!(cur.peek().map(|(n, _, _)| n), Some(b'+' | b'-'))
             {
-                let (sign, _) = cur.advance().unwrap();
+                let (sign, _, _) = cur.advance().unwrap();
                 buf.push(sign);
             }
         } else if b == b'\''
@@ -867,7 +1000,7 @@ fn scan_pp_number(cur: &mut Phase2Cursor<'_>, first_byte: u8) -> String {
         {
             // C++14 / C23 digit separator `'`: consume `'` and following digit/alnum.
             let _ = cur.advance();
-            let (next_d, _) = cur.advance().unwrap();
+            let (next_d, _, _) = cur.advance().unwrap();
             buf.push(b'\'');
             buf.push(next_d);
         } else {
@@ -992,7 +1125,7 @@ fn scan_punct_or_other(cur: &mut Phase2Cursor<'_>, first: u8) -> PpTokenKind {
     // Multi-byte UTF-8 or stray non-whitespace single char (`@`, `` ` ``, `\`).
     let mut other = vec![first];
     if first >= 0x80 {
-        while let Some((cont, _)) = cur.peek() {
+        while let Some((cont, _, _)) = cur.peek() {
             if (cont & 0xC0) == 0x80 {
                 let _ = cur.advance();
                 other.push(cont);
@@ -1014,7 +1147,7 @@ fn next_pp_token(
     had_newline: &mut bool,
 ) -> Result<Option<PpToken>, PreprocError> {
     loop {
-        let Some((b, b_line)) = cur.peek() else {
+        let Some((b, b_line, b_col)) = cur.peek() else {
             return Ok(None);
         };
 
@@ -1069,7 +1202,13 @@ fn next_pp_token(
                     }
                     let _ = cur.advance(); // opening `"`
                     let kind = scan_raw_string_after_open_quote(cur, pfx, file, b_line)?;
-                    return Ok(Some(PpToken::new(kind, leading_space, starts_line, b_line)));
+                    return Ok(Some(PpToken::new_at(
+                        kind,
+                        leading_space,
+                        starts_line,
+                        b_line,
+                        b_col,
+                    )));
                 }
                 LiteralPrefix::NormalString(pfx) => {
                     for _ in 0..pfx.len() {
@@ -1077,11 +1216,12 @@ fn next_pp_token(
                     }
                     let _ = cur.advance(); // opening `"`
                     let lit = scan_quoted_literal_body(cur, pfx, b'"', file, b_line)?;
-                    return Ok(Some(PpToken::new(
+                    return Ok(Some(PpToken::new_at(
                         PpTokenKind::StringLit(lit),
                         leading_space,
                         starts_line,
                         b_line,
+                        b_col,
                     )));
                 }
                 LiteralPrefix::NormalChar(pfx) => {
@@ -1091,18 +1231,20 @@ fn next_pp_token(
                     if has_closing_single_quote_on_line(cur) {
                         let _ = cur.advance(); // opening `'`
                         let lit = scan_quoted_literal_body(cur, pfx, b'\'', file, b_line)?;
-                        return Ok(Some(PpToken::new(
+                        return Ok(Some(PpToken::new_at(
                             PpTokenKind::CharLit(lit),
                             leading_space,
                             starts_line,
                             b_line,
+                            b_col,
                         )));
                     } else {
-                        return Ok(Some(PpToken::new(
+                        return Ok(Some(PpToken::new_at(
                             PpTokenKind::Ident(pfx.to_string()),
                             leading_space,
                             starts_line,
                             b_line,
+                            b_col,
                         )));
                     }
                 }
@@ -1112,11 +1254,12 @@ fn next_pp_token(
         if b == b'"' {
             let _ = cur.advance();
             let lit = scan_quoted_literal_body(cur, "", b'"', file, b_line)?;
-            return Ok(Some(PpToken::new(
+            return Ok(Some(PpToken::new_at(
                 PpTokenKind::StringLit(lit),
                 leading_space,
                 starts_line,
                 b_line,
+                b_col,
             )));
         }
 
@@ -1124,19 +1267,21 @@ fn next_pp_token(
             if has_closing_single_quote_on_line(cur) {
                 let _ = cur.advance();
                 let lit = scan_quoted_literal_body(cur, "", b'\'', file, b_line)?;
-                return Ok(Some(PpToken::new(
+                return Ok(Some(PpToken::new_at(
                     PpTokenKind::CharLit(lit),
                     leading_space,
                     starts_line,
                     b_line,
+                    b_col,
                 )));
             } else {
                 let _ = cur.advance();
-                return Ok(Some(PpToken::new(
+                return Ok(Some(PpToken::new_at(
                     PpTokenKind::Other("'".to_string()),
                     leading_space,
                     starts_line,
                     b_line,
+                    b_col,
                 )));
             }
         }
@@ -1145,7 +1290,7 @@ fn next_pp_token(
             let _ = cur.advance();
             let mut ident = Vec::with_capacity(16);
             ident.push(b);
-            while let Some((c, _)) = cur.peek() {
+            while let Some((c, _, _)) = cur.peek() {
                 if is_ident_continue(c) {
                     let _ = cur.advance();
                     ident.push(c);
@@ -1153,11 +1298,12 @@ fn next_pp_token(
                     break;
                 }
             }
-            return Ok(Some(PpToken::new(
+            return Ok(Some(PpToken::new_at(
                 PpTokenKind::Ident(String::from_utf8_lossy(&ident).into_owned()),
                 leading_space,
                 starts_line,
                 b_line,
+                b_col,
             )));
         }
 
@@ -1165,17 +1311,24 @@ fn next_pp_token(
         {
             let _ = cur.advance();
             let num = scan_pp_number(cur, b);
-            return Ok(Some(PpToken::new(
+            return Ok(Some(PpToken::new_at(
                 PpTokenKind::PpNumber(num),
                 leading_space,
                 starts_line,
                 b_line,
+                b_col,
             )));
         }
 
         let _ = cur.advance();
         let kind = scan_punct_or_other(cur, b);
-        return Ok(Some(PpToken::new(kind, leading_space, starts_line, b_line)));
+        return Ok(Some(PpToken::new_at(
+            kind,
+            leading_space,
+            starts_line,
+            b_line,
+            b_col,
+        )));
     }
 }
 
@@ -1194,7 +1347,7 @@ pub fn lex_tokens_from_str(src: &str, file: &str) -> Result<Vec<PpToken>, Prepro
 /// Skip horizontal spaces and comments on the current directive line (never crossing `\n`).
 fn skip_directive_inline_ws(cur: &mut Phase2Cursor<'_>, file: &str) -> Result<(), PreprocError> {
     loop {
-        let Some((b, b_line)) = cur.peek() else {
+        let Some((b, b_line, _)) = cur.peek() else {
             return Ok(());
         };
         if is_horizontal_ws(b) {
@@ -1230,7 +1383,7 @@ fn scan_diagnostic_line_message(
 ) -> Result<String, PreprocError> {
     skip_directive_inline_ws(cur, file)?;
     let mut out: Vec<u8> = Vec::new();
-    while let Some((b, b_line)) = cur.peek() {
+    while let Some((b, b_line, _)) = cur.peek() {
         if b == b'\n' {
             break;
         }
@@ -1269,12 +1422,12 @@ fn scan_include_operand(
     dir_line: u32,
 ) -> Result<IncludeHeaderSpec, PreprocError> {
     skip_directive_inline_ws(cur, file)?;
-    match cur.peek().map(|(b, _)| b) {
+    match cur.peek().map(|(b, _, _)| b) {
         Some(b'<') => {
             let _ = cur.advance();
             let mut hdr = Vec::new();
             let mut closed = false;
-            while let Some((b, _)) = cur.advance() {
+            while let Some((b, _, _)) = cur.advance() {
                 if b == b'\n' {
                     break;
                 }
@@ -1305,7 +1458,7 @@ fn scan_include_operand(
             let _ = cur.advance();
             let mut hdr = Vec::new();
             let mut closed = false;
-            while let Some((b, _)) = cur.advance() {
+            while let Some((b, _, _)) = cur.advance() {
                 if b == b'\n' {
                     break;
                 }
@@ -1566,7 +1719,7 @@ pub fn slice_logical_items(
                 deferred_err,
             });
             // If a newline terminates the directive line, consume it cleanly and mark `at_bol`.
-            if cur.peek().map(|(b, _)| b) == Some(b'\n') {
+            if cur.peek().map(|(b, _, _)| b) == Some(b'\n') {
                 let _ = cur.advance();
             }
             at_bol = true;
@@ -1803,7 +1956,7 @@ enum SubstItem {
 
 /// Mutable state for macro expansion within a single translation unit.
 pub struct MacroExpander {
-    pub macros: HashMap<String, MacroDef>,
+    pub macros: MacroTable,
     pub counter: u64,
     pub expanded_token_budget_used: usize,
     pub warnings: Vec<PreprocWarning>,
@@ -1811,7 +1964,7 @@ pub struct MacroExpander {
     /// inserted when its expansion is pushed onto a work queue and removed when the matching
     /// end-of-expansion marker is reached, exactly like the GCC `libcpp` context stack and the
     /// Clang `TokenLexer` stack.
-    active_macros: HashSet<Arc<str>>,
+    active_macros: FxHashSet<Arc<str>>,
     /// Nesting depth of [`MacroExpander::expand_tokens`] (argument pre-expansion recurses).
     expand_depth: usize,
     /// Formatted ISO C `__DATE__` string literal (`"\"Mmm dd yyyy\""`).
@@ -1854,11 +2007,11 @@ impl MacroExpander {
     pub fn new() -> Self {
         let ts = UtcCivilTimestamp::from_unix_seconds(resolve_source_date_epoch());
         Self {
-            macros: HashMap::new(),
+            macros: FxHashMap::with_capacity_and_hasher(128, Default::default()),
             counter: 0,
             expanded_token_budget_used: 0,
             warnings: Vec::new(),
-            active_macros: HashSet::new(),
+            active_macros: FxHashSet::default(),
             expand_depth: 0,
             date_literal: ts.date_literal(),
             time_literal: ts.time_literal(),
@@ -2059,6 +2212,7 @@ impl MacroExpander {
         queue.push_front(WorkItem::EndExpansion(Arc::clone(def_name)));
         for (i, mut st) in substituted.into_iter().enumerate().rev() {
             st.line = name_tok.line;
+            st.col = name_tok.col;
             if i == 0 {
                 st.leading_space = name_tok.leading_space;
                 // `|=`: a `#pragma` line produced by `_Pragma` in an argument keeps its own line.
@@ -2101,11 +2255,12 @@ impl MacroExpander {
                             ctx.logical_file,
                             eff_line,
                         )?;
-                        output.push(PpToken::new(
+                        output.push(PpToken::new_at(
                             PpTokenKind::PpNumber(if is_def { "1" } else { "0" }.to_string()),
                             tok.leading_space,
                             tok.starts_line,
                             tok.line,
+                            tok.col,
                         ));
                         continue;
                     }
@@ -2117,11 +2272,12 @@ impl MacroExpander {
                             ctx,
                             eff_line,
                         )?;
-                        output.push(PpToken::new(
+                        output.push(PpToken::new_at(
                             PpTokenKind::PpNumber(if found { "1" } else { "0" }.to_string()),
                             tok.leading_space,
                             tok.starts_line,
                             tok.line,
+                            tok.col,
                         ));
                         continue;
                     }
@@ -2131,11 +2287,12 @@ impl MacroExpander {
                             ctx,
                             eff_line,
                         )?;
-                        output.push(PpToken::new(
+                        output.push(PpToken::new_at(
                             PpTokenKind::PpNumber(if found { "1" } else { "0" }.to_string()),
                             tok.leading_space,
                             tok.starts_line,
                             tok.line,
+                            tok.col,
                         ));
                         continue;
                     }
@@ -2158,11 +2315,12 @@ impl MacroExpander {
                 } else {
                     value.to_string()
                 };
-                output.push(PpToken::new(
+                output.push(PpToken::new_at(
                     PpTokenKind::PpNumber(spelled),
                     tok.leading_space,
                     tok.starts_line,
                     tok.line,
+                    tok.col,
                 ));
                 continue;
             }
@@ -2178,21 +2336,23 @@ impl MacroExpander {
             match ident {
                 "__FILE__" if !tok.is_painted("__FILE__") => {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::StringLit(make_c_string_literal(ctx.logical_file)),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
                 "__LINE__" if !tok.is_painted("__LINE__") => {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::PpNumber(eff_line.to_string()),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
@@ -2200,11 +2360,12 @@ impl MacroExpander {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
                     let c = self.counter;
                     self.counter += 1;
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::PpNumber(c.to_string()),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
@@ -2212,11 +2373,12 @@ impl MacroExpander {
                     if !tok.is_painted("__DATE__") && !self.macros.contains_key("__DATE__") =>
                 {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::StringLit(self.date_literal.clone()),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
@@ -2224,11 +2386,12 @@ impl MacroExpander {
                     if !tok.is_painted("__TIME__") && !self.macros.contains_key("__TIME__") =>
                 {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::StringLit(self.time_literal.clone()),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
@@ -2237,11 +2400,12 @@ impl MacroExpander {
                         && !self.macros.contains_key("__TIMESTAMP__") =>
                 {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::StringLit(self.timestamp_literal.clone()),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
@@ -2251,11 +2415,12 @@ impl MacroExpander {
                 {
                     self.charge_tokens(1, ctx.logical_file, eff_line)?;
                     let base = self.base_file.as_deref().unwrap_or(ctx.logical_file);
-                    output.push(PpToken::new(
+                    output.push(PpToken::new_at(
                         PpTokenKind::StringLit(make_c_string_literal(base)),
                         tok.leading_space,
                         tok.starts_line,
                         tok.line,
+                        tok.col,
                     ));
                     continue;
                 }
@@ -2448,19 +2613,21 @@ impl MacroExpander {
             (ctx.on_pragma_once)();
         } else if !ctx.in_if_expr && !pragma_toks.is_empty() {
             // Emit `#pragma <tokens>` on its own line in preprocessed output.
-            let mut hash_tok = PpToken::new(
+            let mut hash_tok = PpToken::new_at(
                 PpTokenKind::Punct("#".to_string()),
                 false,
                 true,
                 pragma_tok.line,
+                pragma_tok.col,
             );
             hash_tok.pragma_line = true;
             output.push(hash_tok);
-            let mut kw_tok = PpToken::new(
+            let mut kw_tok = PpToken::new_at(
                 PpTokenKind::Ident("pragma".to_string()),
                 false,
                 false,
                 pragma_tok.line,
+                pragma_tok.col,
             );
             kw_tok.pragma_line = true;
             output.push(kw_tok);
@@ -2470,6 +2637,7 @@ impl MacroExpander {
                 }
                 pt.starts_line = false;
                 pt.line = pragma_tok.line;
+                pt.col = pragma_tok.col;
                 pt.pragma_line = true;
                 output.push(pt);
             }
@@ -3046,6 +3214,7 @@ impl MacroExpander {
                             fused.leading_space = l.leading_space;
                             fused.starts_line = l.starts_line;
                             fused.line = l.line;
+                            fused.col = l.col;
                             stack.push(SubstItem::Tok(fused));
                         } else {
                             self.warnings.push(PreprocWarning {
@@ -3072,6 +3241,11 @@ impl MacroExpander {
                                     rt.hide_set = r.hide_set.clone();
                                 }
                                 rt.line = l.line;
+                                rt.col = if idx == last_idx && idx > 0 {
+                                    r.col
+                                } else {
+                                    l.col
+                                };
                                 stack.push(SubstItem::Tok(rt));
                             }
                         }
@@ -3267,7 +3441,7 @@ pub fn extract_header_spec_from_expanded(
 
 /// Check whether emitting `prev` immediately adjacent to `curr` (with zero spaces) could
 /// accidentally fuse them into a different token if re-lexed.
-fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
+pub fn tokens_would_fuse(prev: &PpToken, curr: &PpToken) -> bool {
     let ps = prev.spelling();
     let cs = curr.spelling();
     let Some(p_last) = ps.bytes().last() else {
@@ -3335,5 +3509,73 @@ pub fn render_tokens_to_text(tokens: &[PpToken]) -> String {
         prev = Some(tok);
     }
     out.push('\n');
+    out
+}
+
+/// Format a single [`MacroDef`] as a canonical GCC/Clang `-dM` `#define` line (without trailing `\n`).
+pub fn format_macro_def_dm(def: &MacroDef) -> String {
+    let mut out = String::with_capacity(def.name.len() + def.body.len() * 6 + 16);
+    out.push_str("#define ");
+    out.push_str(&def.name);
+
+    if let MacroKind::FunctionLike {
+        ref params,
+        ref variadic_param,
+    } = def.kind
+    {
+        out.push('(');
+        for (idx, p) in params.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(p);
+        }
+        if let Some(va) = variadic_param.as_deref() {
+            if !params.is_empty() {
+                out.push_str(", ");
+            }
+            if va == "__VA_ARGS__" {
+                out.push_str("...");
+            } else {
+                out.push_str(va);
+                out.push_str("...");
+            }
+        }
+        out.push(')');
+    }
+
+    if !def.body.is_empty() {
+        out.push(' ');
+        let mut prev: Option<&PpToken> = None;
+        for tok in &def.body {
+            if let Some(p) = prev
+                && (tok.leading_space || tok.starts_line || tokens_would_fuse(p, tok))
+            {
+                out.push(' ');
+            }
+            out.push_str(tok.spelling());
+            prev = Some(tok);
+        }
+    }
+
+    out
+}
+
+/// Render a deterministic, lexicographically sorted `-dM` macro dump from a [`MacroTable`].
+///
+/// Sorting strictly by macro name ensures 100% deterministic `-dM` output independent of
+/// `FxHashMap` bucket ordering or parallel header evaluation order.
+pub fn dump_macros_dm(macros: &MacroTable) -> String {
+    if macros.is_empty() {
+        return String::new();
+    }
+    let mut defs: Vec<&MacroDef> = macros.values().collect();
+    defs.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+
+    let mut out = String::with_capacity(defs.len() * 36);
+    for def in defs {
+        out.push_str(&format_macro_def_dm(def));
+        out.push('\n');
+    }
     out
 }

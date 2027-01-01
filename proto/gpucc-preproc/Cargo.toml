@@ -7,3 +7,5 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 gpucc-driver = { path = "../gpucc-driver" }
+rayon.workspace = true
+rustc-hash.workspace = true

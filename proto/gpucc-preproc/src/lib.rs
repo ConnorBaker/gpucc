@@ -49,16 +49,19 @@ pub use expr_eval::{
     parse_int_literal,
 };
 pub use include_cache::{
-    CachedHeaderUnit, CliMacroOp, HeaderCache, HeaderCacheStats, IncludedHeader,
-    MAX_INCLUDE_DEPTH, PreprocConfig, PreprocOutput, Preprocessor, SearchDirEntry, SearchDirKind,
-    default_builtin_system_dirs,
+    BatchTuJob, BatchTuSource, CachedHeaderUnit, CliMacroOp, HeaderCache, HeaderCacheStats,
+    IncludedHeader, MAX_INCLUDE_DEPTH, PreprocConfig, PreprocOutput, PreprocTokenStream,
+    Preprocessor, SearchDirEntry, SearchDirKind, SourceFileEntry, SourceFileTable,
+    default_builtin_system_dirs, preprocess_batch, preprocess_tokens_batch,
 };
 pub use macro_expand::{
-    DirectiveKind, ExpandContext, HideSet, IncludeHeaderSpec, LogicalItem, MAX_EXPANSION_TOKENS,
-    MacroDef, MacroExpander, MacroKind, PpToken, PpTokenKind, PreprocError, PreprocWarning,
-    WarningKind, lex_tokens_from_str, make_c_string_literal, parse_cli_define,
-    render_tokens_to_text, slice_logical_items, stringify_tokens,
+    DirectiveKind, ExpandContext, FileId, HideSet, IncludeHeaderSpec, LogicalItem,
+    MAX_EXPANSION_TOKENS, MacroDef, MacroExpander, MacroKind, MacroTable, PpToken, PpTokenKind,
+    PreprocError, PreprocWarning, TokenLocation, WarningKind, dump_macros_dm, format_macro_def_dm,
+    lex_tokens_from_str, make_c_string_literal, parse_cli_define, render_tokens_to_text,
+    slice_logical_items, stringify_tokens, tokens_would_fuse,
 };
+pub use rustc_hash::{FxHashMap, FxHashSet};
 pub use predefs::{
     DEFAULT_CUDA_VERSION, LangMode, PredefOptions, PreprocTarget, UtcCivilTimestamp,
     build_predefined_macros, build_predefined_macros_with, normalize_cuda_arch_value,
