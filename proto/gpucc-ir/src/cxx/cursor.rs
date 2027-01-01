@@ -137,11 +137,20 @@ pub(super) fn has_cxx17_tokens(src: &str, toks: &TokTable) -> bool {
                         | "noexcept"
                         | "alignof"
                         | "decltype"
+                        | "concept"
+                        | "requires"
+                        | "try"
+                        | "catch"
+                        | "throw"
                         | "static_cast"
                         | "reinterpret_cast"
                         | "const_cast"
                         | "__integer_pack"
                         | "__underlying_type"
+                        | "__remove_cv"
+                        | "__remove_reference"
+                        | "__remove_cvref"
+                        | "__decay"
                         | "__is_same"
                         | "__is_same_as"
                         | "__is_trivial"
@@ -149,6 +158,9 @@ pub(super) fn has_cxx17_tokens(src: &str, toks: &TokTable) -> bool {
                         | "__is_base_of"
                         | "__is_constructible"
                         | "__is_polymorphic"
+                        | "__is_member_pointer"
+                        | "__is_member_object_pointer"
+                        | "__is_member_function_pointer"
                 ) {
                     return true;
                 }
@@ -216,6 +228,21 @@ impl<'a> TokCursor<'a> {
         } else {
             self.tokens.text(self.src, self.pos)
         }
+    }
+
+    /// Kind of the token after the current one (no `>>` splitting awareness).
+    #[inline]
+    pub(super) fn next_kind(&self) -> Option<TokKind> {
+        (self.pos + 1 < self.limit).then(|| self.tokens.kinds[self.pos + 1])
+    }
+
+    /// `true` when the current identifier is used as a builtin call `__name(`; libstdc++ also
+    /// declares ordinary templates with such names (`struct __make_unsigned<_Tp>`).
+    #[inline]
+    pub(super) fn is_builtin_call_head(&self) -> bool {
+        self.peek_kind() == Some(TokKind::Ident)
+            && !self.split_shr
+            && self.next_kind() == Some(TokKind::LParen)
     }
 
     #[inline]

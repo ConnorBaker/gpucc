@@ -116,6 +116,9 @@ pub struct LsdaBuilder {
     arch: Arch,
     ttype_encoding: u8,
     call_sites: Vec<CallSite>,
+    /// Types whose filter values were fixed up front with [`LsdaBuilder::declare_type`] /
+    /// [`LsdaBuilder::declare_type_at`]; `None` is a filter value nothing uses.
+    declared_types: Vec<Option<Handler>>,
 }
 
 impl LsdaBuilder {
@@ -126,7 +129,61 @@ impl LsdaBuilder {
             arch,
             ttype_encoding: DW_EH_PE_INDIRECT_PCREL_SDATA4,
             call_sites: Vec::new(),
+            declared_types: Vec::new(),
         }
+    }
+
+    /// Reserves the next type filter value (1, 2, ... in declaration order) for `handler` and
+    /// returns it. A code generator that compares the landing pad's selector against constants
+    /// needs the filter of every caught type before the call sites are known; types that are
+    /// only mentioned by call sites are numbered after the declared ones, in first-use order.
+    /// Declaring the same type again returns its existing filter. [`Handler::Cleanup`] has no
+    /// type-table entry and always reports filter 0.
+    pub fn declare_type(&mut self, handler: Handler) -> i64 {
+        if handler == Handler::Cleanup {
+            return 0;
+        }
+        if let Some(position) = self
+            .declared_types
+            .iter()
+            .position(|h| h.as_ref() == Some(&handler))
+        {
+            return position as i64 + 1;
+        }
+        self.declared_types.push(Some(handler));
+        self.declared_types.len() as i64
+    }
+
+    /// Gives `handler` exactly the filter value `filter` (1-based). Filter values below it that
+    /// nothing has claimed become null type-table entries no action refers to.
+    pub fn declare_type_at(&mut self, filter: u32, handler: Handler) -> Result<(), EhError> {
+        let invalid = |message: String| Err(EhError::InvalidPlan(message));
+        if handler == Handler::Cleanup || filter == 0 {
+            return invalid("a cleanup has no type filter; filters start at 1".into());
+        }
+        let index = filter as usize - 1;
+        if let Some(position) = self
+            .declared_types
+            .iter()
+            .position(|h| h.as_ref() == Some(&handler))
+        {
+            return if position == index {
+                Ok(())
+            } else {
+                invalid(format!(
+                    "{handler:?} already has type filter {}, not {filter}",
+                    position + 1
+                ))
+            };
+        }
+        if self.declared_types.len() <= index {
+            self.declared_types.resize(index + 1, None);
+        }
+        if let Some(existing) = &self.declared_types[index] {
+            return invalid(format!("type filter {filter} already names {existing:?}"));
+        }
+        self.declared_types[index] = Some(handler);
+        Ok(())
     }
 
     /// Selects the `@TType` encoding: `0x9b` (PIC, through `DW.ref.*` slots), `0x1b` (direct
@@ -187,6 +244,16 @@ impl LsdaBuilder {
         // Type table: one entry per distinct caught type, numbered from 1 in first-use order.
         let mut types: Vec<Option<&str>> = Vec::new();
         let mut type_filters: HashMap<Option<&str>, i64> = HashMap::new();
+        for handler in &self.declared_types {
+            let key = match handler {
+                Some(Handler::Catch(symbol)) => Some(symbol.as_str()),
+                _ => None,
+            };
+            types.push(key);
+            if handler.is_some() {
+                type_filters.insert(key, types.len() as i64);
+            }
+        }
         // Action table: one chain of records per distinct handler list.
         let mut actions: Vec<u8> = Vec::new();
         let mut chains: HashMap<&[Handler], u64> = HashMap::new();
@@ -600,6 +667,64 @@ mod tests {
         assert_eq!(lsda.type_slots, vec![IndirectSlot::new(Arch::Aarch64, "_ZTIi")]);
         assert_eq!(lsda.type_slots[0].section, ".data.rel.local.DW.ref._ZTIi");
         assert_eq!(lsda.type_slots[0].reloc().r_type, R_AARCH64_ABS64);
+    }
+
+    #[test]
+    fn declared_types_fix_their_filters_before_any_call_site() {
+        // A code generator compares the selector against constants, so it fixes the numbering
+        // up front: `double` is 1 and `catch (...)` is 2 even though the first call site in
+        // address order only mentions `int`.
+        let double = || Handler::Catch("_ZTId".into());
+        let int = || Handler::Catch("_ZTIi".into());
+        let mut builder = LsdaBuilder::new(Arch::Aarch64);
+        assert_eq!(builder.declare_type(double()), 1);
+        assert_eq!(builder.declare_type(Handler::CatchAll), 2);
+        assert_eq!(builder.declare_type(double()), 1);
+        assert_eq!(builder.declare_type(Handler::Cleanup), 0);
+        builder
+            .call_site(CallSite::catching(0x10, 4, 0x40, vec![int(), Handler::CatchAll]))
+            .call_site(CallSite::catching(0x20, 4, 0x60, vec![double(), Handler::Cleanup]));
+        let lsda = builder.build().unwrap();
+        let parsed = ParsedLsda::parse(&lsda.bytes).unwrap();
+        let first = parsed.find_call_site(0x10).unwrap();
+        let second = parsed.find_call_site(0x20).unwrap();
+        // `int` was not declared: it takes the next free filter, 3.
+        assert_eq!(parsed.action_filters(&lsda.bytes, first.action).unwrap(), vec![3, 2]);
+        assert_eq!(parsed.action_filters(&lsda.bytes, second.action).unwrap(), vec![1, 0]);
+        let entry_symbol = |filter: i64| {
+            let range = parsed.type_entry(filter).unwrap();
+            lsda.relocs
+                .iter()
+                .find(|reloc| reloc.offset == range.start as u64)
+                .map(|reloc| reloc.symbol.clone())
+        };
+        assert_eq!(entry_symbol(1).as_deref(), Some("DW.ref._ZTId"));
+        assert_eq!(entry_symbol(2), None); // catch (...): a null entry
+        assert_eq!(entry_symbol(3).as_deref(), Some("DW.ref._ZTIi"));
+    }
+
+    #[test]
+    fn explicit_filter_values_leave_unused_slots_null() {
+        let int = || Handler::Catch("_ZTIi".into());
+        let mut builder = LsdaBuilder::new(Arch::X86_64);
+        builder.declare_type_at(3, int()).unwrap();
+        builder.declare_type_at(3, int()).unwrap(); // same claim again is fine
+        assert!(builder.declare_type_at(2, int()).is_err()); // `int` is already 3
+        assert!(builder.declare_type_at(3, Handler::CatchAll).is_err()); // 3 is taken
+        assert!(builder.declare_type_at(0, Handler::CatchAll).is_err());
+        assert!(builder.declare_type_at(1, Handler::Cleanup).is_err());
+        builder.declare_type_at(1, Handler::CatchAll).unwrap();
+        builder.call_site(CallSite::catching(0x10, 5, 0x40, vec![int(), Handler::CatchAll]));
+        let lsda = builder.build().unwrap();
+        let parsed = ParsedLsda::parse(&lsda.bytes).unwrap();
+        let site = parsed.find_call_site(0x10).unwrap();
+        assert_eq!(parsed.action_filters(&lsda.bytes, site.action).unwrap(), vec![3, 1]);
+        // Three entries; only filter 3 carries a relocation.
+        let third = parsed.type_entry(3).unwrap();
+        assert_eq!(lsda.relocs.len(), 1);
+        assert_eq!(lsda.relocs[0].offset, third.start as u64);
+        assert_eq!(lsda.relocs[0].symbol, "DW.ref._ZTIi");
+        assert!(parsed.type_entry(2).is_ok());
     }
 
     #[test]

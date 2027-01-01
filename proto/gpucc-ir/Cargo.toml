@@ -14,7 +14,9 @@ name = "gpucc_ir"
 path = "src/lib.rs"
 
 [dependencies]
+gpucc-ehframe = { path = "../gpucc-ehframe" }
 
 [dev-dependencies]
 gpucc-driver = { path = "../gpucc-driver" }
+gpucc-ld = { path = "../gpucc-ld" }
 gpucc-preproc = { path = "../gpucc-preproc" }

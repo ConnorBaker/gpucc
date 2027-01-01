@@ -18,7 +18,9 @@ use crate::elf_obj::{
     R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
     R_AARCH64_CALL26, R_AARCH64_LD64_GOT_LO12_NC,
 };
+use crate::eh_tables::{emit_unwind_sections, resolve_call_sites, FuncUnwind};
 use crate::hir::{AapcsSmallRet, GlobalSectionKind, SmallStructRetDesc, SymLinkage};
+use gpucc_ehframe::{Arch as EhArch, FrameUnwindPlan, PrologueOffsets};
 use crate::layout_euler::align_up;
 use crate::liveness::{linear_scan_alloc, LivenessResult, PhysLoc, RegAllocPlan};
 use crate::mir::{MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG};
@@ -101,15 +103,36 @@ pub fn emit_aarch64_elf_full<B: ComputeBackend>(
         rodata_str_ids.push(obj.add_rodata_cstr(s));
     }
 
-    let sections: Vec<FuncSection> = backend
+    let sections: Vec<(FuncSection, FuncUnwind)> = backend
         .parallel_compile_items(&module.funcs, |_, func| {
             emit_aarch64_function(func, &rodata_str_ids, pic, &local_syms)
         })
         .into_iter()
         .collect::<Result<Vec<_>, String>>()?;
 
-    for fsec in sections {
+    let mut unwinds: Vec<FuncUnwind> = Vec::with_capacity(sections.len());
+    for (fsec, unwind) in sections {
         obj.push_func(fsec);
+        unwinds.push(unwind);
+    }
+    if module.unwind_tables {
+        if emit_freestanding_start {
+            // No runtime is linked: a cleanup pad's resume call or RTTI vtable reference must not
+            // keep a freestanding link from succeeding (nothing can unwind into it either).
+            for weak_sym in [
+                "_Unwind_Resume",
+                "_ZTVN10__cxxabiv117__class_type_infoE",
+                "_ZTVN10__cxxabiv120__si_class_type_infoE",
+                "_ZTVN10__cxxabiv121__vmi_class_type_infoE",
+                "_ZTVN10__cxxabiv116__enum_type_infoE",
+                "_ZTVN10__cxxabiv119__pointer_type_infoE",
+                "_ZTVN10__cxxabiv120__function_type_infoE",
+                "_ZTVN10__cxxabiv129__pointer_to_member_type_infoE",
+            ] {
+                obj.weak_externs.insert(weak_sym.to_string());
+            }
+        }
+        emit_unwind_sections(EhArch::Aarch64, &unwinds, &mut obj)?;
     }
 
     if emit_freestanding_start
@@ -456,7 +479,7 @@ fn emit_aarch64_function(
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &std::collections::HashSet<&str>,
-) -> Result<FuncSection, String> {
+) -> Result<(FuncSection, FuncUnwind), String> {
     let raw_liveness = func
         .liveness
         .as_ref()
@@ -711,6 +734,9 @@ fn emit_aarch64_function(
         }
     }
 
+    let prologue_end = code.len() as u32;
+    let mut eh_calls: Vec<(u32, u32, usize)> = Vec::new();
+
     let mut call_ngrn = 0u8;
     let mut call_nsrn = 0u8;
     let mut call_stack_idx = 0u32;
@@ -770,6 +796,15 @@ fn emit_aarch64_function(
             }
 
             let inst = func.insts[idx];
+            if inst.op == MirOp::EhPad {
+                // Landing pad entry: the unwinder passes the exception object in `x0` and the
+                // selector in `x1`.
+                push_u32(&mut code, enc_str_u64(0, 31, frame.slot_offsets[inst.src0 as usize]));
+                push_u32(&mut code, enc_str_u64(1, 31, frame.slot_offsets[inst.src1 as usize]));
+                idx += 1;
+                continue;
+            }
+            let inst_start = code.len();
             emit_aarch64_inst(
                 func,
                 inst,
@@ -787,6 +822,9 @@ fn emit_aarch64_function(
                 &mut code,
                 &mut relocs,
             )?;
+            if matches!(inst.op, MirOp::Call | MirOp::CallIndirect) {
+                eh_calls.push((inst_start as u32, (code.len() - inst_start) as u32, bb_idx));
+            }
             idx += 1;
         }
     }
@@ -811,12 +849,49 @@ fn emit_aarch64_function(
         code[fx.code_byte_off..fx.code_byte_off + 4].copy_from_slice(&word.to_le_bytes());
     }
 
-    Ok(FuncSection {
-        name: func.name.clone(),
-        linkage: func.linkage,
-        code,
-        relocs,
-    })
+    // Unwind description: `sub sp, sp, #frame; stp x29, x30, [sp, #fp_lr]; add x29, sp, #fp_lr`,
+    // then one `str` per callee-saved register. SP does not move after the prologue.
+    let mut plan = FrameUnwindPlan::new(EhArch::Aarch64, func.name.clone(), code.len() as u32);
+    if !frame.is_frameless_leaf {
+        let total = frame.total_frame_size as i32;
+        plan.frame_size = frame.total_frame_size;
+        plan.fp_lr_offset = Some(frame.fp_lr_off as i32 - total);
+        plan.saved_gprs = frame
+            .reg_plan
+            .used_callee_saved
+            .iter()
+            .enumerate()
+            .map(|(i, &reg)| (u16::from(reg), (frame.callee_gpr_off + 8 * i as u32) as i32 - total))
+            .collect();
+        // `d8..d15` are DWARF registers 72..79.
+        plan.saved_fprs = frame
+            .callee_fprs_saved
+            .iter()
+            .enumerate()
+            .map(|(i, &reg)| (64 + u16::from(reg), (frame.callee_fpr_off + 8 * i as u32) as i32 - total))
+            .collect();
+        plan.prologue = PrologueOffsets {
+            frame_alloc: 4,
+            fp_save: 8,
+            fp_setup: 12,
+            callee_saves: prologue_end,
+        };
+    }
+    let (call_sites, types) = resolve_call_sites(func, &eh_calls, &bb_byte_offsets);
+
+    Ok((
+        FuncSection {
+            name: func.name.clone(),
+            linkage: func.linkage,
+            code,
+            relocs,
+        },
+        FuncUnwind {
+            plan,
+            call_sites,
+            types,
+        },
+    ))
 }
 
 fn emit_aarch64_cmp_flags(
@@ -1960,6 +2035,8 @@ fn emit_aarch64_inst(
                 "GPU special register / memory-space intrinsic encountered in AArch64 host codegen".to_string(),
             );
         }
+        // Landing pad markers are emitted by `emit_aarch64_function` itself.
+        MirOp::EhPad | MirOp::EhFilter => {}
     }
 
     Ok(())

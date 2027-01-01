@@ -74,6 +74,110 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 !args[0].is_ref()
                     && matches!(args[0].unqualified(), CxxType::Class(cid) if !self.classes[cid.0 as usize].is_union)
             }
+            TypeTraitKind::IsFunction => {
+                require_arity(1)?;
+                !args[0].is_ref() && matches!(args[0], CxxType::Function(_))
+            }
+            TypeTraitKind::IsPointer => {
+                require_arity(1)?;
+                !args[0].is_ref() && matches!(args[0].unqualified(), CxxType::Ptr(_))
+            }
+            TypeTraitKind::IsReference => {
+                require_arity(1)?;
+                args[0].is_ref()
+            }
+            TypeTraitKind::IsLValueReference => {
+                require_arity(1)?;
+                args[0].is_lvalue_ref()
+            }
+            TypeTraitKind::IsRValueReference => {
+                require_arity(1)?;
+                args[0].is_rvalue_ref()
+            }
+            TypeTraitKind::IsMemberPointer => {
+                require_arity(1)?;
+                !args[0].is_ref() && args[0].is_member_ptr()
+            }
+            TypeTraitKind::IsMemberObjectPointer => {
+                require_arity(1)?;
+                !args[0].is_ref() && args[0].is_member_data_ptr()
+            }
+            TypeTraitKind::IsMemberFunctionPointer => {
+                require_arity(1)?;
+                !args[0].is_ref() && args[0].is_member_fn_ptr()
+            }
+            TypeTraitKind::IsVoid => {
+                require_arity(1)?;
+                !args[0].is_ref() && args[0].is_void()
+            }
+            TypeTraitKind::IsNullPointer => {
+                require_arity(1)?;
+                !args[0].is_ref()
+                    && matches!(
+                        args[0].unqualified(),
+                        CxxType::Builtin(BuiltinType::Nullptr)
+                    )
+            }
+            TypeTraitKind::IsIntegral => {
+                require_arity(1)?;
+                Self::type_is_integral(&args[0])
+            }
+            TypeTraitKind::IsFloatingPoint => {
+                require_arity(1)?;
+                Self::type_is_floating_point(&args[0])
+            }
+            TypeTraitKind::IsArithmetic => {
+                require_arity(1)?;
+                Self::type_is_integral(&args[0]) || Self::type_is_floating_point(&args[0])
+            }
+            TypeTraitKind::IsFundamental => {
+                require_arity(1)?;
+                Self::type_is_fundamental(&args[0])
+            }
+            TypeTraitKind::IsCompound => {
+                require_arity(1)?;
+                !Self::type_is_fundamental(&args[0])
+            }
+            TypeTraitKind::IsScalar => {
+                require_arity(1)?;
+                Self::type_is_scalar(&args[0])
+            }
+            TypeTraitKind::IsObject => {
+                require_arity(1)?;
+                !args[0].is_ref()
+                    && !args[0].is_void()
+                    && !matches!(args[0].unqualified(), CxxType::Function(_))
+            }
+            TypeTraitKind::IsConst => {
+                require_arity(1)?;
+                !args[0].is_ref() && args[0].is_const_qualified()
+            }
+            TypeTraitKind::IsVolatile => {
+                require_arity(1)?;
+                !args[0].is_ref() && args[0].is_volatile_qualified()
+            }
+            TypeTraitKind::IsSigned => {
+                require_arity(1)?;
+                self.type_is_signed_arith(&args[0])
+            }
+            TypeTraitKind::IsUnsigned => {
+                require_arity(1)?;
+                (Self::type_is_integral(&args[0]) || Self::type_is_floating_point(&args[0]))
+                    && !self.type_is_signed_arith(&args[0])
+            }
+            TypeTraitKind::IsArray => {
+                require_arity(1)?;
+                !args[0].is_ref() && matches!(args[0].unqualified(), CxxType::Array(_, _))
+            }
+            TypeTraitKind::IsBoundedArray => {
+                require_arity(1)?;
+                !args[0].is_ref()
+                    && matches!(args[0].unqualified(), CxxType::Array(_, n) if *n > 0)
+            }
+            TypeTraitKind::IsUnboundedArray => {
+                require_arity(1)?;
+                !args[0].is_ref() && matches!(args[0].unqualified(), CxxType::Array(_, 0))
+            }
             TypeTraitKind::IsFinal => {
                 require_arity(1)?;
                 !args[0].is_ref()
@@ -119,6 +223,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         args[0].unqualified(),
                         CxxType::Class(cid) if self.classes[cid.0 as usize].has_virtual_dtor
                     )
+            }
+            TypeTraitKind::IsDestructible => {
+                require_arity(1)?;
+                self.eval_destructible(&args[0]).0
+            }
+            TypeTraitKind::IsNothrowDestructible => {
+                require_arity(1)?;
+                let (ok, nt) = self.eval_destructible(&args[0]);
+                ok && nt
             }
             TypeTraitKind::HasTrivialDestructor => {
                 require_arity(1)?;
@@ -212,7 +325,281 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 require_arity(1)?;
                 self.type_has_unique_obj_reps(&args[0])
             }
+            TypeTraitKind::ReferenceConvertsFromTemporary
+            | TypeTraitKind::ReferenceConstructsFromTemporary => {
+                require_arity(2)?;
+                self.eval_ref_binds_to_temporary(&args[0], &args[1], kind == TypeTraitKind::ReferenceConstructsFromTemporary)
+            }
+            TypeTraitKind::IsLayoutCompatible => {
+                require_arity(2)?;
+                args[0].unqualified() == args[1].unqualified()
+            }
+            TypeTraitKind::IsPointerInterconvertibleBaseOf => {
+                require_arity(2)?;
+                if args[0].is_ref() || args[1].is_ref() {
+                    false
+                } else if let (CxxType::Class(bcid), CxxType::Class(dcid)) =
+                    (args[0].unqualified(), args[1].unqualified())
+                {
+                    !self.classes[bcid.0 as usize].is_union
+                        && !self.classes[dcid.0 as usize].is_union
+                        && self.type_is_standard_layout(&args[1])
+                        && self.cumulative_base_offset(*dcid, *bcid) == Some(0)
+                } else {
+                    false
+                }
+            }
+            TypeTraitKind::IsInvocable => {
+                if args.is_empty() {
+                    return Err("`__is_invocable` requires at least 1 type argument".to_string());
+                }
+                self.eval_invocable(&args[0], &args[1..]).0
+            }
+            TypeTraitKind::IsNothrowInvocable => {
+                if args.is_empty() {
+                    return Err(
+                        "`__is_nothrow_invocable` requires at least 1 type argument".to_string()
+                    );
+                }
+                let (ok, nt) = self.eval_invocable(&args[0], &args[1..]);
+                ok && nt
+            }
         })
+    }
+
+    fn type_is_integral(ty: &CxxType) -> bool {
+        !ty.is_ref()
+            && matches!(
+                ty.unqualified(),
+                CxxType::Builtin(
+                    BuiltinType::Bool
+                        | BuiltinType::Char
+                        | BuiltinType::SChar
+                        | BuiltinType::UChar
+                        | BuiltinType::Short
+                        | BuiltinType::UShort
+                        | BuiltinType::Int
+                        | BuiltinType::UInt
+                        | BuiltinType::Long
+                        | BuiltinType::ULong
+                        | BuiltinType::LongLong
+                        | BuiltinType::ULongLong
+                        | BuiltinType::Int128
+                        | BuiltinType::UInt128
+                        | BuiltinType::WChar
+                        | BuiltinType::Char16
+                        | BuiltinType::Char32
+                )
+            )
+    }
+
+    fn type_is_floating_point(ty: &CxxType) -> bool {
+        !ty.is_ref()
+            && matches!(
+                ty.unqualified(),
+                CxxType::Builtin(BuiltinType::Float | BuiltinType::Double | BuiltinType::LongDouble)
+            )
+    }
+
+    fn type_is_fundamental(ty: &CxxType) -> bool {
+        Self::type_is_integral(ty)
+            || Self::type_is_floating_point(ty)
+            || (!ty.is_ref()
+                && matches!(
+                    ty.unqualified(),
+                    CxxType::Builtin(BuiltinType::Void | BuiltinType::Nullptr)
+                ))
+    }
+
+    fn type_is_scalar(ty: &CxxType) -> bool {
+        if ty.is_ref() {
+            return false;
+        }
+        Self::type_is_integral(ty)
+            || Self::type_is_floating_point(ty)
+            || matches!(
+                ty.unqualified(),
+                CxxType::Enum(_)
+                    | CxxType::Ptr(_)
+                    | CxxType::MemberPtr { .. }
+                    | CxxType::Builtin(BuiltinType::Nullptr)
+            )
+    }
+
+    fn type_is_signed_arith(&self, ty: &CxxType) -> bool {
+        if ty.is_ref() {
+            return false;
+        }
+        match ty.unqualified() {
+            CxxType::Builtin(
+                BuiltinType::Float
+                | BuiltinType::Double
+                | BuiltinType::LongDouble
+                | BuiltinType::SChar
+                | BuiltinType::Short
+                | BuiltinType::Int
+                | BuiltinType::Long
+                | BuiltinType::LongLong
+                | BuiltinType::Int128
+                | BuiltinType::WChar,
+            ) => true,
+            CxxType::Builtin(BuiltinType::Char) => !self.is_aarch64,
+            _ => false,
+        }
+    }
+
+    fn eval_destructible(&self, ty: &CxxType) -> (bool, bool) {
+        if ty.is_ref() {
+            return (true, true);
+        }
+        if ty.is_void() {
+            return (false, false);
+        }
+        match ty.unqualified() {
+            CxxType::Function(_) | CxxType::Array(_, 0) => (false, false),
+            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
+                (true, true)
+            }
+            CxxType::Array(elem, _) => self.eval_destructible(elem),
+            CxxType::Class(cid) => {
+                let cls = &self.classes[cid.0 as usize];
+                if cls.has_deleted_dtor {
+                    return (false, false);
+                }
+                if let Some(d_inst) = cls.dtor_inst {
+                    let d_ast = &self.func_asts[self.func_instances[d_inst.0 as usize].ast_idx];
+                    let explicit_false = matches!(d_ast.noexcept_expr, Some(CxxExpr::BoolLit(false)));
+                    return (true, !explicit_false);
+                }
+                (true, true)
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn eval_ref_binds_to_temporary(
+        &mut self,
+        to: &CxxType,
+        from: &CxxType,
+        allow_direct_init: bool,
+    ) -> bool {
+        if !to.is_ref() {
+            return false;
+        }
+        let can_bind = if allow_direct_init {
+            self.eval_constructible(to, std::slice::from_ref(from)).0
+        } else {
+            self.eval_convertible(from, to).0
+        };
+        if !can_bind {
+            return false;
+        }
+        let to_base = to.decay();
+        let from_base = from.decay();
+        let same_or_derived = to_base == from_base
+            || matches!(
+                (&to_base, &from_base),
+                (CxxType::Class(bc), CxxType::Class(dc)) if self.is_same_or_base_of(*bc, *dc)
+            );
+        if !same_or_derived {
+            return true;
+        }
+        // When `from` is a prvalue (`!from.is_ref()`), binding a reference materializes a temporary!
+        !from.is_ref()
+    }
+
+    fn eval_invocable(&mut self, fn_ty: &CxxType, call_args: &[CxxType]) -> (bool, bool) {
+        let mut arg_vals = Vec::with_capacity(call_args.len());
+        let mut arg_lvs = Vec::with_capacity(call_args.len());
+        for a in call_args {
+            arg_lvs.push(a.is_lvalue_ref());
+            arg_vals.push(a.non_ref().clone());
+        }
+
+        let target = fn_ty.non_ref().unqualified();
+        match target {
+            CxxType::Function(ft) => self.check_fn_sig_args(ft, &arg_vals, &arg_lvs),
+            CxxType::Ptr(inner) if matches!(inner.unqualified(), CxxType::Function(_)) => {
+                let CxxType::Function(ft) = inner.unqualified() else {
+                    unreachable!()
+                };
+                self.check_fn_sig_args(ft, &arg_vals, &arg_lvs)
+            }
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                let Some(obj_arg) = arg_vals.first() else {
+                    return (false, false);
+                };
+                let CxxType::Class(owner_cid) = *class_ty.unqualified() else {
+                    return (false, false);
+                };
+                let obj_cid_opt = match obj_arg.unqualified() {
+                    CxxType::Class(cid) => Some(*cid),
+                    CxxType::Ptr(p) => match p.unqualified() {
+                        CxxType::Class(cid) => Some(*cid),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(obj_cid) = obj_cid_opt else {
+                    return (false, false);
+                };
+                if !self.is_same_or_base_of(owner_cid, obj_cid) {
+                    return (false, false);
+                }
+                if let CxxType::Function(ft) = member_ty.as_ref() {
+                    self.check_fn_sig_args(ft, &arg_vals[1..], &arg_lvs[1..])
+                } else {
+                    let ok = arg_vals.len() == 1;
+                    (ok, ok)
+                }
+            }
+            CxxType::Class(cid) => {
+                let cid = *cid;
+                let op_cands: Vec<usize> = self.classes[cid.0 as usize]
+                    .method_ast_ids
+                    .iter()
+                    .copied()
+                    .filter(|&mid| self.func_asts[mid].name == "operator()")
+                    .collect();
+                if let Some(best) =
+                    self.pick_best_candidate_raw(&op_cands, Some(cid), &arg_vals, &arg_lvs)
+                {
+                    let ast = &self.func_asts[best];
+                    if !ast.is_deleted {
+                        return (true, ast.is_noexcept);
+                    }
+                }
+                (false, false)
+            }
+            _ => (false, false),
+        }
+    }
+
+    fn check_fn_sig_args(
+        &self,
+        ft: &CxxFnType,
+        arg_vals: &[CxxType],
+        arg_lvs: &[bool],
+    ) -> (bool, bool) {
+        if ft.is_variadic {
+            if arg_vals.len() < ft.params.len() {
+                return (false, false);
+            }
+        } else if arg_vals.len() != ft.params.len() {
+            return (false, false);
+        }
+        for (i, pty) in ft.params.iter().enumerate() {
+            if self
+                .conversion_cost(&arg_vals[i], arg_lvs[i], pty)
+                .is_none()
+            {
+                return (false, false);
+            }
+        }
+        (true, ft.is_noexcept)
     }
 
     fn type_is_abstract(&self, ty: &CxxType) -> bool {
@@ -248,7 +635,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return true;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) => true,
+            CxxType::Function(_) | CxxType::Array(_, 0) => false,
+            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
+                true
+            }
             CxxType::Array(elem, _) => self.type_has_trivial_destructor(elem),
             CxxType::Class(cid) => {
                 let cls = &self.classes[cid.0 as usize];
@@ -300,8 +690,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return false;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) => true,
-            CxxType::Array(elem, _) => self.type_is_trivially_copyable(elem),
+            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
+                true
+            }
+            CxxType::Array(elem, len) => *len > 0 && self.type_is_trivially_copyable(elem),
             CxxType::Class(cid) => {
                 let cid = *cid;
                 if self.classes[cid.0 as usize].is_polymorphic
@@ -342,8 +734,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return false;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) => true,
-            CxxType::Array(elem, _) => self.type_is_trivially_default_constructible(elem),
+            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
+                true
+            }
+            CxxType::Array(elem, len) => {
+                *len > 0 && self.type_is_trivially_default_constructible(elem)
+            }
             CxxType::Class(cid) => {
                 let cid = *cid;
                 if self.classes[cid.0 as usize].is_polymorphic
@@ -415,7 +811,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return false;
         }
         match ty.unqualified() {
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) => true,
+            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
+                true
+            }
             CxxType::Array(elem, _) => self.type_is_standard_layout(elem),
             CxxType::Class(cid) => {
                 let cls = &self.classes[cid.0 as usize];
@@ -451,7 +849,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     | BuiltinType::LongDouble
                     | BuiltinType::Nullptr
             ),
-            CxxType::Ptr(_) | CxxType::Enum(_) => true,
+            CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => true,
             CxxType::Array(elem, len) => *len > 0 && self.type_has_unique_obj_reps(elem),
             CxxType::Class(cid) => {
                 let cid = *cid;
@@ -504,7 +902,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
                 self.eval_constructible(&elem, &[])
             }
-            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) => {
+            CxxType::Builtin(_) | CxxType::Ptr(_) | CxxType::Enum(_) | CxxType::MemberPtr { .. } => {
                 if args.is_empty() {
                     return (true, true, true);
                 }
@@ -792,6 +1190,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     enclosing_class,
                     None,
                     arg_tys,
+                    arg_is_lval,
                     &ast.ns_path,
                     enclosing_class,
                     &empty_env,

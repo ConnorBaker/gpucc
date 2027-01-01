@@ -10,6 +10,7 @@ pub mod cuda_abi;
 #[path = "cxx/mod.rs"]
 pub mod cxx_frontend;
 pub mod dyck;
+pub mod eh_tables;
 pub mod elf_obj;
 pub mod expr_ansv;
 pub mod hir;
@@ -114,7 +115,12 @@ pub fn compile_pipeline_with_options<B: ComputeBackend>(
 ) -> Result<CompiledPipeline, String> {
     let (use_cxx, prelexed) = cxx_frontend::classify_and_prelex(sources, backend);
     let hir = if use_cxx {
-        cxx_frontend::lower_cxx_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend)?
+        cxx_frontend::lower_cxx_sources_to_hir_prelexed_with_options(
+            sources,
+            prelexed.as_deref(),
+            backend,
+            options,
+        )?
     } else {
         hir::lower_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend, options)?
     };

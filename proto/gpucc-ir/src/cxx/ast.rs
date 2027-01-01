@@ -2,7 +2,7 @@
 
 use crate::constexpr_eval::ConstBinOp;
 use crate::hir::ExecSpace;
-use crate::itanium_mangle::{AbiLinkage, BuiltinType, OperatorKind};
+use crate::itanium_mangle::{AbiLinkage, BuiltinType, FnRefQual, OperatorKind};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CxxQualName {
@@ -39,6 +39,30 @@ pub(super) enum TypeTraitKind {
     IsEnum,
     IsUnion,
     IsClass,
+    IsFunction,
+    IsPointer,
+    IsReference,
+    IsLValueReference,
+    IsRValueReference,
+    IsMemberPointer,
+    IsMemberObjectPointer,
+    IsMemberFunctionPointer,
+    IsObject,
+    IsScalar,
+    IsCompound,
+    IsFundamental,
+    IsArithmetic,
+    IsIntegral,
+    IsFloatingPoint,
+    IsVoid,
+    IsNullPointer,
+    IsConst,
+    IsVolatile,
+    IsSigned,
+    IsUnsigned,
+    IsArray,
+    IsBoundedArray,
+    IsUnboundedArray,
     IsPolymorphic,
     IsAbstract,
     IsFinal,
@@ -49,6 +73,8 @@ pub(super) enum TypeTraitKind {
     IsAssignable,
     IsTriviallyAssignable,
     IsNothrowAssignable,
+    IsDestructible,
+    IsNothrowDestructible,
     HasTrivialDestructor,
     HasVirtualDestructor,
     IsAggregate,
@@ -56,6 +82,12 @@ pub(super) enum TypeTraitKind {
     IsNothrowConvertible,
     IsLiteralType,
     HasUniqueObjectRepresentations,
+    ReferenceConvertsFromTemporary,
+    ReferenceConstructsFromTemporary,
+    IsLayoutCompatible,
+    IsPointerInterconvertibleBaseOf,
+    IsInvocable,
+    IsNothrowInvocable,
 }
 
 impl TypeTraitKind {
@@ -70,6 +102,30 @@ impl TypeTraitKind {
             "__is_enum" => Self::IsEnum,
             "__is_union" => Self::IsUnion,
             "__is_class" => Self::IsClass,
+            "__is_function" => Self::IsFunction,
+            "__is_pointer" => Self::IsPointer,
+            "__is_reference" => Self::IsReference,
+            "__is_lvalue_reference" => Self::IsLValueReference,
+            "__is_rvalue_reference" => Self::IsRValueReference,
+            "__is_member_pointer" => Self::IsMemberPointer,
+            "__is_member_object_pointer" => Self::IsMemberObjectPointer,
+            "__is_member_function_pointer" => Self::IsMemberFunctionPointer,
+            "__is_object" => Self::IsObject,
+            "__is_scalar" => Self::IsScalar,
+            "__is_compound" => Self::IsCompound,
+            "__is_fundamental" => Self::IsFundamental,
+            "__is_arithmetic" => Self::IsArithmetic,
+            "__is_integral" => Self::IsIntegral,
+            "__is_floating_point" => Self::IsFloatingPoint,
+            "__is_void" => Self::IsVoid,
+            "__is_null_pointer" | "__is_nullptr_t" => Self::IsNullPointer,
+            "__is_const" => Self::IsConst,
+            "__is_volatile" => Self::IsVolatile,
+            "__is_signed" => Self::IsSigned,
+            "__is_unsigned" => Self::IsUnsigned,
+            "__is_array" => Self::IsArray,
+            "__is_bounded_array" => Self::IsBoundedArray,
+            "__is_unbounded_array" => Self::IsUnboundedArray,
             "__is_polymorphic" => Self::IsPolymorphic,
             "__is_abstract" => Self::IsAbstract,
             "__is_final" => Self::IsFinal,
@@ -80,6 +136,8 @@ impl TypeTraitKind {
             "__is_assignable" => Self::IsAssignable,
             "__is_trivially_assignable" => Self::IsTriviallyAssignable,
             "__is_nothrow_assignable" => Self::IsNothrowAssignable,
+            "__is_destructible" => Self::IsDestructible,
+            "__is_nothrow_destructible" => Self::IsNothrowDestructible,
             "__has_trivial_destructor" | "__is_trivially_destructible" => {
                 Self::HasTrivialDestructor
             }
@@ -89,6 +147,53 @@ impl TypeTraitKind {
             "__is_nothrow_convertible" => Self::IsNothrowConvertible,
             "__is_literal_type" => Self::IsLiteralType,
             "__has_unique_object_representations" => Self::HasUniqueObjectRepresentations,
+            "__reference_converts_from_temporary" => Self::ReferenceConvertsFromTemporary,
+            "__reference_constructs_from_temporary" => Self::ReferenceConstructsFromTemporary,
+            "__is_layout_compatible" => Self::IsLayoutCompatible,
+            "__is_pointer_interconvertible_base_of" => Self::IsPointerInterconvertibleBaseOf,
+            "__is_invocable" => Self::IsInvocable,
+            "__is_nothrow_invocable" => Self::IsNothrowInvocable,
+            _ => return None,
+        })
+    }
+}
+
+/// GCC / Clang `libstdc++` compiler type-transformation intrinsics (`__remove_cv(T)`, `__decay(T)`, ...).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TypeTransformKind {
+    RemoveCv,
+    RemoveConst,
+    RemoveVolatile,
+    RemoveReference,
+    RemoveCvRef,
+    RemovePointer,
+    RemoveExtent,
+    RemoveAllExtents,
+    AddLValueReference,
+    AddRValueReference,
+    AddPointer,
+    Decay,
+    MakeUnsigned,
+    MakeSigned,
+}
+
+impl TypeTransformKind {
+    pub(super) fn from_builtin_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "__remove_cv" => Self::RemoveCv,
+            "__remove_const" => Self::RemoveConst,
+            "__remove_volatile" => Self::RemoveVolatile,
+            "__remove_reference" => Self::RemoveReference,
+            "__remove_cvref" => Self::RemoveCvRef,
+            "__remove_pointer" => Self::RemovePointer,
+            "__remove_extent" => Self::RemoveExtent,
+            "__remove_all_extents" => Self::RemoveAllExtents,
+            "__add_lvalue_reference" => Self::AddLValueReference,
+            "__add_rvalue_reference" => Self::AddRValueReference,
+            "__add_pointer" => Self::AddPointer,
+            "__decay" => Self::Decay,
+            "__make_unsigned" => Self::MakeUnsigned,
+            "__make_signed" => Self::MakeSigned,
             _ => return None,
         })
     }
@@ -105,6 +210,10 @@ pub(super) enum CxxTemplateArgExpr {
 pub(super) enum CxxTypeExpr {
     Builtin(BuiltinType),
     Auto,
+    /// `decltype(auto)`.
+    DecltypeAuto,
+    /// C++20 constrained `Concept auto` / `Concept<Args...> auto`.
+    AutoConstrained(CxxQualName),
     Named(CxxQualName),
     Const(Box<CxxTypeExpr>),
     Volatile(Box<CxxTypeExpr>),
@@ -112,11 +221,34 @@ pub(super) enum CxxTypeExpr {
     LValueRef(Box<CxxTypeExpr>),
     RValueRef(Box<CxxTypeExpr>),
     Array(Box<CxxTypeExpr>, Option<Box<CxxExpr>>),
+    /// Bare function type `R(Args...) [cv] [ref] [noexcept]`.
+    Function {
+        ret: Box<CxxTypeExpr>,
+        params: Vec<CxxTypeExpr>,
+        is_variadic: bool,
+        is_const: bool,
+        is_volatile: bool,
+        ref_qual: FnRefQual,
+        is_noexcept: bool,
+    },
+    /// Pointer-to-member `T C::*` or `R (C::*)(Args...) [cv] [ref] [noexcept]`.
+    MemberPtr {
+        class_ty: Box<CxxTypeExpr>,
+        member_ty: Box<CxxTypeExpr>,
+    },
     PackExpand(Box<CxxTypeExpr>),
     /// GCC `libstdc++` `__underlying_type(T)` type-transformation intrinsic.
     UnderlyingType(Box<CxxTypeExpr>),
-    /// `decltype(expr)` / `__decltype(expr)`.
-    Decltype(Box<CxxExpr>),
+    /// GCC / Clang type-transformation intrinsic (`__remove_cv(T)`, `__decay(T)`, ...).
+    TypeTransform {
+        kind: TypeTransformKind,
+        arg: Box<CxxTypeExpr>,
+    },
+    /// `decltype(expr)` / `__decltype(expr)` (`is_parenthesized_id == true` for `decltype((x))`).
+    Decltype {
+        expr: Box<CxxExpr>,
+        is_parenthesized_id: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +257,8 @@ pub(super) enum CxxTemplateParam {
         name: String,
         is_pack: bool,
         default: Option<CxxTypeExpr>,
+        /// Optional C++20 type-constraint `template<Concept T>` or `template<Concept<U> T>`.
+        constraint: Option<CxxQualName>,
     },
     NonType {
         name: String,
@@ -180,6 +314,7 @@ pub(super) enum BinOp {
     Le,
     Gt,
     Ge,
+    Spaceship,
     LogAnd,
     LogOr,
     Assign,
@@ -235,6 +370,7 @@ impl BinOp {
             Self::Le => Some(OperatorKind::Le),
             Self::Gt => Some(OperatorKind::Gt),
             Self::Ge => Some(OperatorKind::Ge),
+            Self::Spaceship => Some(OperatorKind::Spaceship),
             Self::LogAnd => Some(OperatorKind::LogAnd),
             Self::LogOr => Some(OperatorKind::LogOr),
             Self::Assign => Some(OperatorKind::Assign),
@@ -372,6 +508,12 @@ pub(super) enum CxxExpr {
         is_arrow: bool,
         template_args: Option<Vec<CxxTemplateArgExpr>>,
     },
+    /// Pointer-to-member access `obj.*pm` (`is_arrow == false`) or `ptr->*pm` (`is_arrow == true`).
+    MemberPtrAccess {
+        base: Box<CxxExpr>,
+        member_ptr: Box<CxxExpr>,
+        is_arrow: bool,
+    },
     Index {
         base: Box<CxxExpr>,
         index: Box<CxxExpr>,
@@ -392,6 +534,32 @@ pub(super) enum CxxExpr {
         is_brace: bool,
     },
     InitList(Vec<CxxExpr>),
+    /// Pack expansion element `pattern...` inside an initializer list `{ expr... }`.
+    PackExpand(Box<CxxExpr>),
+    /// C++26 pack indexing `Pack...[index]` (used in GCC 16 `<bits/utility.h>`).
+    PackIndex {
+        pack_name: String,
+        index: Box<CxxExpr>,
+    },
+    /// C++20 `requires [(Params...)] { reqs...; }` expression.
+    Requires {
+        params: Vec<CxxParamDecl>,
+        reqs: Vec<RequiresItem>,
+    },
+    /// C++ `throw [expr]` expression.
+    Throw(Option<Box<CxxExpr>>),
+    /// `[::]new [(placement)] T [(args) | {args}]` or `new T[len]`. `has_init` is false for
+    /// default-initialization (`new T`).
+    New {
+        placement: Option<Box<CxxExpr>>,
+        ty: CxxTypeExpr,
+        args: Vec<CxxCallArg>,
+        has_init: bool,
+        is_brace: bool,
+        array_len: Option<Box<CxxExpr>>,
+    },
+    /// `[::]delete expr` / `[::]delete[] expr`.
+    Delete { is_array: bool, expr: Box<CxxExpr> },
     /// C++17 fold expression:
     /// - Unary left `(... op E)`: `lhs = E, rhs = None, is_unary_left = true`
     /// - Unary right `(E op ...)`: `lhs = E, rhs = None, is_unary_left = false`
@@ -415,6 +583,29 @@ pub(super) enum CxxExpr {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) enum RequiresItem {
+    /// `expr;`
+    Simple(CxxExpr),
+    /// `typename T::type;`
+    Type(CxxTypeExpr),
+    /// `{ expr } [noexcept] [-> TypeOrConcept];`
+    Compound {
+        expr: CxxExpr,
+        is_noexcept: bool,
+        ret_constraint: Option<CxxTypeExpr>,
+    },
+    /// `requires constraint_expr;`
+    Nested(CxxExpr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CxxCatchClause {
+    /// `Some((ty, opt_name))` for `catch (const T& e)`, `None` for `catch (...)`.
+    pub(super) param: Option<(CxxTypeExpr, Option<String>)>,
+    pub(super) body: Vec<CxxStmt>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) enum VarInit {
     None,
     Copy(CxxExpr),
@@ -432,6 +623,9 @@ pub(super) enum CxxVarStorage {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxStmt {
     Block(Vec<CxxStmt>),
+    /// `T a = 1, *b = &a;` — several declarators sharing one decl-specifier-seq, all declared in
+    /// the ENCLOSING scope (unlike `Block`).
+    DeclGroup(Vec<CxxStmt>),
     VarDecl {
         is_constexpr: bool,
         storage: CxxVarStorage,
@@ -459,6 +653,14 @@ pub(super) enum CxxStmt {
         cond: CxxExpr,
         body: Box<CxxStmt>,
     },
+    /// `switch (cond) { ... }`: `cases` / `default_idx` give, for each label, the index in
+    /// `body` of the statement it precedes (`body.len()` for a label at the closing brace).
+    Switch {
+        cond: CxxExpr,
+        body: Vec<CxxStmt>,
+        cases: Vec<(CxxExpr, u32)>,
+        default_idx: Option<u32>,
+    },
     DoWhile {
         body: Box<CxxStmt>,
         cond: CxxExpr,
@@ -472,6 +674,10 @@ pub(super) enum CxxStmt {
     Return(Option<CxxExpr>),
     Break,
     Continue,
+    TryCatch {
+        try_body: Vec<CxxStmt>,
+        catches: Vec<CxxCatchClause>,
+    },
     InlineAsm(CxxInlineAsmAst),
 }
 
@@ -488,6 +694,7 @@ pub(super) enum FuncSpecialKind {
     Constructor { inits: Vec<MemberInit> },
     Destructor,
     Operator(OperatorKind),
+    ConversionOp(CxxTypeExpr),
 }
 
 #[derive(Clone, Debug)]
@@ -496,10 +703,20 @@ pub(super) struct CxxFuncAst {
     pub(super) ns_path: Vec<String>,
     pub(super) enclosing_class: Option<CxxQualName>,
     pub(super) tparams: Vec<CxxTemplateParam>,
+    pub(super) requires_clause: Option<CxxExpr>,
     pub(super) linkage: AbiLinkage,
     pub(super) is_static: bool,
     pub(super) is_constexpr: bool,
     pub(super) is_const_method: bool,
+    pub(super) ref_qual: FnRefQual,
+    pub(super) is_c_variadic: bool,
+    /// Declared `inline` / `constexpr` (an inline function: vague linkage, one definition per
+    /// program merged by the linker).
+    pub(super) is_inline: bool,
+    /// Declaration written inside a class body (with a body it is implicitly inline).
+    pub(super) in_class: bool,
+    /// `explicit` constructor / conversion function (never used for implicit conversions).
+    pub(super) is_explicit: bool,
     pub(super) is_virtual: bool,
     pub(super) is_pure_virtual: bool,
     pub(super) is_override: bool,
@@ -507,6 +724,7 @@ pub(super) struct CxxFuncAst {
     pub(super) is_deleted: bool,
     pub(super) is_defaulted: bool,
     pub(super) is_noexcept: bool,
+    pub(super) noexcept_expr: Option<CxxExpr>,
     pub(super) exec_space: ExecSpace,
     pub(super) has_explicit_exec_space: bool,
     pub(super) launch_bounds: Option<(CxxExpr, Option<CxxExpr>)>,
@@ -560,6 +778,25 @@ pub(super) struct CxxConstantVarAst {
 }
 
 #[derive(Clone, Debug)]
+pub(super) struct CxxConceptAst {
+    pub(super) ns_path: Vec<String>,
+    pub(super) tparams: Vec<CxxTemplateParam>,
+    pub(super) name: String,
+    pub(super) expr: CxxExpr,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CxxVarTemplateAst {
+    pub(super) ns_path: Vec<String>,
+    pub(super) tparams: Vec<CxxTemplateParam>,
+    pub(super) requires_clause: Option<CxxExpr>,
+    pub(super) name: String,
+    pub(super) spec_pattern: Option<Vec<CxxTemplateArgExpr>>,
+    pub(super) ty: CxxTypeExpr,
+    pub(super) init: CxxExpr,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct CxxClassAst {
     pub(super) ns_path: Vec<String>,
     pub(super) name: String,
@@ -567,6 +804,7 @@ pub(super) struct CxxClassAst {
     pub(super) is_final: bool,
     pub(super) bases: Vec<CxxTypeExpr>,
     pub(super) tparams: Vec<CxxTemplateParam>,
+    pub(super) requires_clause: Option<CxxExpr>,
     /// `None` = primary template / concrete struct;
     /// `Some(pattern_args)` = explicit specialization (`tparams.is_empty()`) or partial specialization!
     pub(super) spec_pattern: Option<Vec<CxxTemplateArgExpr>>,
@@ -577,6 +815,7 @@ pub(super) struct CxxClassAst {
     pub(super) enums: Vec<CxxEnumAst>,
     pub(super) static_asserts: Vec<(CxxExpr, String)>,
     pub(super) methods: Vec<CxxFuncAst>,
+    pub(super) friends: Vec<CxxFuncAst>,
     pub(super) has_body: bool,
 }
 
@@ -590,6 +829,8 @@ pub(super) struct ExplicitFuncInstAst {
 #[derive(Default)]
 pub(super) struct CxxParsedUnit {
     pub(super) global_consts: Vec<(Vec<String>, String, CxxTypeExpr, CxxExpr)>,
+    pub(super) var_templates: Vec<CxxVarTemplateAst>,
+    pub(super) concepts: Vec<CxxConceptAst>,
     pub(super) constant_vars: Vec<CxxConstantVarAst>,
     pub(super) aliases: Vec<CxxAliasAst>,
     pub(super) enums: Vec<CxxEnumAst>,
@@ -598,4 +839,17 @@ pub(super) struct CxxParsedUnit {
     pub(super) classes: Vec<CxxClassAst>,
     pub(super) funcs: Vec<CxxFuncAst>,
     pub(super) explicit_insts: Vec<ExplicitFuncInstAst>,
+}
+
+/// Flattens `DeclGroup`s so callers that track "names declared so far" see each declarator as a
+/// statement of the enclosing block.
+pub(super) fn flatten_decl_groups(stmts: &[CxxStmt]) -> Vec<&CxxStmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            CxxStmt::DeclGroup(inner) => out.extend(flatten_decl_groups(inner)),
+            other => out.push(other),
+        }
+    }
+    out
 }

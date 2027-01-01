@@ -5,21 +5,37 @@ use std::collections::HashMap;
 use crate::algebra::ComputeBackend;
 use crate::hir::{ExecSpace, HirExternFunc, HirTypeTable, SymLinkage, TypeId};
 use crate::itanium_mangle::{
-    mangle_function, BuiltinType, CtorVariant, DtorVariant, MangleFuncDecl, MangleTemplateArg,
-    MangleType, NameSegment,
+    mangle_function_ext, BuiltinType, CtorVariant, DtorVariant, FnRefQual, MangleFuncDecl,
+    MangleTemplateArg, MangleType, NameSegment, UnqualifiedName,
 };
 
 use super::ast::*;
+use super::cursor::join_ns_name;
+use super::lower_expr::operator_func_name;
 use super::templates::{
     common_cxx_numeric_type, is_numeric_or_unscoped_enum, strip_ref_const_for_deduction,
 };
 use super::types::*;
+
+/// ISO C++17/20 expression value category (`[basic.lval]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ValueCat {
+    PrValue,
+    LValue,
+    XValue,
+}
+
+const ELLIPSIS_CONVERSION_COST: u32 = 1000;
 
 impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     pub(super) fn compute_param_abi(&mut self, ty: &CxxType, is_global_kernel: bool) -> ParamAbi {
         if ty.is_ref() {
             let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
             return ParamAbi::Scalar(hty);
+        }
+        if ty.is_member_fn_ptr() {
+            let pmf_ty = CxxType::pmf_hir_type(&mut self.types);
+            return ParamAbi::TrivialByValStruct(pmf_ty);
         }
         if let CxxType::Class(cid) = *ty.unqualified() {
             let struct_ty = self.classes[cid.0 as usize].hir_ty;
@@ -42,6 +58,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if ty.is_ref() {
             let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
             return RetAbi::Scalar(hty);
+        }
+        if ty.is_member_fn_ptr() {
+            let pmf_ty = CxxType::pmf_hir_type(&mut self.types);
+            return RetAbi::RegStruct { struct_ty: pmf_ty };
         }
         if let CxxType::Class(cid) = *ty.unqualified() {
             let cls = &self.classes[cid.0 as usize];
@@ -89,7 +109,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         full_env: &TemplateSubstEnv,
     ) -> Result<MangleType, String> {
         match texpr {
-            CxxTypeExpr::Auto => Ok(MangleType::Builtin(BuiltinType::Auto)),
+            CxxTypeExpr::Auto | CxxTypeExpr::DecltypeAuto | CxxTypeExpr::AutoConstrained(_) => {
+                Ok(MangleType::Builtin(BuiltinType::Auto))
+            }
             CxxTypeExpr::Builtin(b) => Ok(MangleType::Builtin(*b)),
             CxxTypeExpr::Const(i) => Ok(MangleType::Const(Box::new(
                 self.type_expr_to_fn_template_mangle_inner(i, fn_tparams, ns, cur_class, full_env)?,
@@ -97,19 +119,78 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxTypeExpr::Volatile(i) => Ok(MangleType::Volatile(Box::new(
                 self.type_expr_to_fn_template_mangle_inner(i, fn_tparams, ns, cur_class, full_env)?,
             ))),
-            CxxTypeExpr::Ptr(i) | CxxTypeExpr::Array(i, _) => Ok(MangleType::Ptr(Box::new(
+            CxxTypeExpr::Ptr(i) => Ok(MangleType::Ptr(Box::new(
                 self.type_expr_to_fn_template_mangle_inner(i, fn_tparams, ns, cur_class, full_env)?,
             ))),
+            CxxTypeExpr::Array(i, opt_len) => {
+                let len = if let Some(le) = opt_len {
+                    let locals = full_env.to_constexpr_locals();
+                    self.eval_cxx_constexpr(le, ns, cur_class, full_env, &locals)
+                        .ok()
+                        .and_then(|v| v.as_i64().ok())
+                        .filter(|&n| n > 0)
+                        .and_then(|n| u32::try_from(n).ok())
+                } else {
+                    None
+                };
+                Ok(MangleType::Array {
+                    len,
+                    elem: Box::new(self.type_expr_to_fn_template_mangle_inner(
+                        i, fn_tparams, ns, cur_class, full_env,
+                    )?),
+                })
+            }
             CxxTypeExpr::LValueRef(i) => Ok(MangleType::LValueRef(Box::new(
                 self.type_expr_to_fn_template_mangle_inner(i, fn_tparams, ns, cur_class, full_env)?,
             ))),
             CxxTypeExpr::RValueRef(i) => Ok(MangleType::RValueRef(Box::new(
                 self.type_expr_to_fn_template_mangle_inner(i, fn_tparams, ns, cur_class, full_env)?,
             ))),
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => Ok(MangleType::MemberPtr {
+                class_ty: Box::new(self.type_expr_to_fn_template_mangle_inner(
+                    class_ty, fn_tparams, ns, cur_class, full_env,
+                )?),
+                member_ty: Box::new(self.type_expr_to_fn_template_mangle_inner(
+                    member_ty, fn_tparams, ns, cur_class, full_env,
+                )?),
+            }),
+            CxxTypeExpr::Function {
+                ret,
+                params,
+                is_variadic,
+                is_const,
+                is_volatile,
+                ref_qual,
+                is_noexcept,
+            } => {
+                let r = self.type_expr_to_fn_template_mangle_inner(
+                    ret, fn_tparams, ns, cur_class, full_env,
+                )?;
+                let mut ps = Vec::with_capacity(params.len());
+                for p in params {
+                    ps.push(self.type_expr_to_fn_template_mangle_inner(
+                        p, fn_tparams, ns, cur_class, full_env,
+                    )?);
+                }
+                Ok(MangleType::Function {
+                    ret: Box::new(r),
+                    params: ps,
+                    is_variadic: *is_variadic,
+                    is_const: *is_const,
+                    is_volatile: *is_volatile,
+                    ref_qual: *ref_qual,
+                    is_noexcept: *is_noexcept,
+                })
+            }
             CxxTypeExpr::PackExpand(i) => Ok(MangleType::PackExpansion(Box::new(
                 self.type_expr_to_fn_template_mangle_inner(i, fn_tparams, ns, cur_class, full_env)?,
             ))),
-            CxxTypeExpr::UnderlyingType(_) | CxxTypeExpr::Decltype(_) => {
+            CxxTypeExpr::UnderlyingType(_)
+            | CxxTypeExpr::TypeTransform { .. }
+            | CxxTypeExpr::Decltype { .. } => {
                 let concrete = self.resolve_type_expr(texpr, ns, cur_class, full_env)?;
                 Ok(concrete.to_mangle_type(&self.classes, &self.enums))
             }
@@ -149,7 +230,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         fn_tparams: &[CxxTemplateParam],
     ) -> bool {
         match texpr {
-            CxxTypeExpr::Builtin(_) | CxxTypeExpr::Auto | CxxTypeExpr::Decltype(_) => false,
+            CxxTypeExpr::Builtin(_)
+            | CxxTypeExpr::Auto
+            | CxxTypeExpr::DecltypeAuto
+            | CxxTypeExpr::AutoConstrained(_)
+            | CxxTypeExpr::Decltype { .. } => false,
             CxxTypeExpr::Const(i)
             | CxxTypeExpr::Volatile(i)
             | CxxTypeExpr::Ptr(i)
@@ -157,7 +242,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::RValueRef(i)
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
-            | CxxTypeExpr::UnderlyingType(i) => Self::type_expr_mentions_fn_tparam(i, fn_tparams),
+            | CxxTypeExpr::UnderlyingType(i)
+            | CxxTypeExpr::TypeTransform { arg: i, .. } => {
+                Self::type_expr_mentions_fn_tparam(i, fn_tparams)
+            }
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                Self::type_expr_mentions_fn_tparam(class_ty, fn_tparams)
+                    || Self::type_expr_mentions_fn_tparam(member_ty, fn_tparams)
+            }
+            CxxTypeExpr::Function { ret, params, .. } => {
+                Self::type_expr_mentions_fn_tparam(ret, fn_tparams)
+                    || params
+                        .iter()
+                        .any(|p| Self::type_expr_mentions_fn_tparam(p, fn_tparams))
+            }
             CxxTypeExpr::Named(qn) => {
                 if let Some(single) = qn.as_single_ident()
                     && Self::fn_tparam_index(fn_tparams, single).is_some()
@@ -300,7 +401,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Err(format!("call to deleted function `{}`", ast.name));
         }
 
-        let mut env = if let Some(cid) = enclosing_class {
+        let friend_cid = self.func_friend_class.get(&ast_idx).copied();
+        let type_ctx_class = enclosing_class.or(friend_cid);
+
+        let mut env = if let Some(cid) = type_ctx_class {
             self.classes[cid.0 as usize].subst_env.clone()
         } else {
             TemplateSubstEnv::default()
@@ -318,7 +422,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         ..
                     } => {
                         let t =
-                            self.resolve_type_expr(def_ty, &ast.ns_path, enclosing_class, &env)?;
+                            self.resolve_type_expr(def_ty, &ast.ns_path, type_ctx_class, &env)?;
                         let ca = ConcreteTemplateArg::Type(t);
                         Self::bind_single_tparam(&mut env, tp, &ca);
                         complete_fn_targs.push(ca);
@@ -329,7 +433,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         ..
                     } => {
                         let p_ty = self
-                            .resolve_type_expr(p_ty_e, &ast.ns_path, enclosing_class, &env)
+                            .resolve_type_expr(p_ty_e, &ast.ns_path, type_ctx_class, &env)
                             .unwrap_or(CxxType::i32_ty());
                         let bty = match *p_ty.unqualified() {
                             CxxType::Builtin(b) => b,
@@ -341,7 +445,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             .eval_cxx_constexpr(
                                 def_e,
                                 &ast.ns_path,
-                                enclosing_class,
+                                type_ctx_class,
                                 &env,
                                 &locals,
                             )?
@@ -374,8 +478,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let mut pack_var_names = Vec::with_capacity(pack_arity);
                 for k in 0..pack_arity {
                     let sub_te = self.subst_type_pack_elem(&p.ty, k, &env);
-                    let pty =
-                        self.resolve_type_expr(&sub_te, &ast.ns_path, enclosing_class, &env)?;
+                    let raw_pty =
+                        self.resolve_type_expr(&sub_te, &ast.ns_path, type_ctx_class, &env)?;
+                    let pty = Self::normalize_fn_param_type(raw_pty)?;
                     let ename = format!("__pack_{}_{}", p.name, k);
                     param_cxx_tys.push(pty);
                     expanded_param_names.push(ename.clone());
@@ -383,27 +488,74 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
                 env.pack_vars.insert(p.name.clone(), pack_var_names);
             } else {
-                let pty = self.resolve_type_expr(&p.ty, &ast.ns_path, enclosing_class, &env)?;
+                let raw_pty = self.resolve_type_expr(&p.ty, &ast.ns_path, type_ctx_class, &env)?;
+                let pty = Self::normalize_fn_param_type(raw_pty)?;
                 param_cxx_tys.push(pty);
                 expanded_param_names.push(p.name.clone());
             }
         }
 
-        let ret_cxx_ty = if matches!(ast.ret_ty, CxxTypeExpr::Auto) {
-            let body = ast
-                .body
-                .as_ref()
-                .ok_or_else(|| format!("`auto` function `{}` requires a body", ast.name))?;
-            self.deduce_auto_return_type(
-                body,
-                &expanded_param_names,
-                &param_cxx_tys,
-                &ast.ns_path,
-                enclosing_class,
-                &env,
-            )?
-        } else {
-            self.resolve_type_expr(&ast.ret_ty, &ast.ns_path, enclosing_class, &env)?
+        let ret_cxx_ty = match &ast.ret_ty {
+            CxxTypeExpr::Auto | CxxTypeExpr::AutoConstrained(_) => {
+                let body = ast
+                    .body
+                    .as_ref()
+                    .ok_or_else(|| format!("`auto` function `{}` requires a body", ast.name))?;
+                let deduced = self.deduce_auto_return_type(
+                    body,
+                    &expanded_param_names,
+                    &param_cxx_tys,
+                    &ast.ns_path,
+                    type_ctx_class,
+                    &env,
+                    false,
+                )?;
+                if let CxxTypeExpr::AutoConstrained(cqn) = &ast.ret_ty {
+                    let mut full_qn = cqn.clone();
+                    let d_arg = CxxTemplateArgExpr::Type(self.cxx_type_to_expr(&deduced));
+                    let last = full_qn.segments.last_mut().unwrap();
+                    match &mut last.1 {
+                        Some(existing) => existing.insert(0, d_arg),
+                        None => last.1 = Some(vec![d_arg]),
+                    }
+                    if !self
+                        .try_eval_concept_id(&full_qn, &ast.ns_path, type_ctx_class, &env)
+                        .and_then(|r| r.ok())
+                        .unwrap_or(false)
+                    {
+                        return Err(format!(
+                            "return type constraint not satisfied on `{}`",
+                            ast.name
+                        ));
+                    }
+                }
+                deduced
+            }
+            CxxTypeExpr::DecltypeAuto => {
+                let body = ast.body.as_ref().ok_or_else(|| {
+                    format!("`decltype(auto)` function `{}` requires a body", ast.name)
+                })?;
+                self.deduce_auto_return_type(
+                    body,
+                    &expanded_param_names,
+                    &param_cxx_tys,
+                    &ast.ns_path,
+                    type_ctx_class,
+                    &env,
+                    true,
+                )?
+            }
+            other_ret => {
+                let params: HashMap<String, CxxType> = expanded_param_names
+                    .iter()
+                    .cloned()
+                    .zip(param_cxx_tys.iter().cloned())
+                    .collect();
+                let saved = self.fn_param_scope.replace((type_ctx_class, params));
+                let r = self.resolve_type_expr(other_ret, &ast.ns_path, type_ctx_class, &env);
+                self.fn_param_scope = saved;
+                r?
+            }
         };
 
         // Evaluate optional CUDA `__launch_bounds__(max_threads[, min_blocks])` (supports NTTPs / constexpr!).
@@ -425,36 +577,62 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             None
         };
 
-        let (mangled_name, secondary_alias_name) = self.mangle_cxx_func_instance(
+        // A dependent `decltype(param-expression)` return type is mangled through its
+        // substituted type, so the parameters must be visible here too.
+        let mangle_scope: HashMap<String, CxxType> = expanded_param_names
+            .iter()
+            .cloned()
+            .zip(param_cxx_tys.iter().cloned())
+            .collect();
+        let saved_scope = self.fn_param_scope.replace((enclosing_class, mangle_scope));
+        let mangled = self.mangle_cxx_func_instance(
             &ast,
             enclosing_class,
             &complete_fn_targs,
             &ret_cxx_ty,
             &param_cxx_tys,
             &env,
-        )?;
+        );
+        self.fn_param_scope = saved_scope;
+        let (mangled_name, secondary_alias_name) = mangled?;
 
         if let Some(&existing) = self.func_inst_by_key.get(&mangled_name) {
             if !self.func_instances[existing.0 as usize].has_body && ast.body.is_some() {
                 self.func_instances[existing.0 as usize].ast_idx = ast_idx;
                 self.func_instances[existing.0 as usize].has_body = true;
+                // The defining declaration decides: `inline R C::f() { ... }` after a plain
+                // in-class declaration is still an inline function.
+                if (ast.is_inline || ast.in_class)
+                    && self.func_instances[existing.0 as usize].linkage == SymLinkage::Global
+                {
+                    self.func_instances[existing.0 as usize].linkage = SymLinkage::Weak;
+                }
                 self.pending_func_queue.push(existing);
             }
             return Ok(existing);
         }
 
-        let is_template_inst = !ast.tparams.is_empty()
-            || enclosing_class
-                .map(|cid| self.classes[cid.0 as usize].targs.is_some())
-                .unwrap_or(false);
+            let is_template_or_friend = !ast.tparams.is_empty()
+                || friend_cid.is_some()
+                || enclosing_class
+                    .map(|cid| self.classes[cid.0 as usize].targs.is_some())
+                    .unwrap_or(false);
 
-        let linkage = if ast.is_static {
-            SymLinkage::Local
-        } else if is_template_inst {
-            SymLinkage::Weak
-        } else {
-            SymLinkage::Global
-        };
+            // Inline functions (declared `inline`/`constexpr`, defined or defaulted inside their
+            // class) have vague linkage like template instances: every TU that uses one emits
+            // it, and the linker keeps a single copy. A `static` MEMBER function has external
+            // linkage; only a namespace-scope `static` function is TU-local.
+            let is_inline_fn = ast.is_inline
+                || (ast.in_class && (ast.body.is_some() || ast.is_defaulted));
+            let tu_local = self.targs_are_tu_local(&complete_fn_targs)
+                || enclosing_class.is_some_and(|cid| self.class_is_tu_local(cid));
+            let linkage = if (ast.is_static && enclosing_class.is_none()) || tu_local {
+                SymLinkage::Local
+            } else if is_template_or_friend || is_inline_fn {
+                SymLinkage::Weak
+            } else {
+                SymLinkage::Global
+            };
 
         let has_this = enclosing_class.is_some() && !ast.is_static;
         let this_hir_ty = if let Some(cid) = enclosing_class.filter(|_| has_this) {
@@ -471,7 +649,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             param_abis.push(self.compute_param_abi(pty, is_kernel));
         }
 
-        if is_template_inst && ast.body.is_some() {
+        if (!ast.tparams.is_empty()
+            || enclosing_class
+                .map(|cid| self.classes[cid.0 as usize].targs.is_some())
+                .unwrap_or(false))
+            && ast.body.is_some()
+        {
             self.unique_template_insts.push(mangled_name.clone());
         }
 
@@ -518,7 +701,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 exec_space: ast.exec_space,
                 ret_ty: hir_ret,
                 param_tys: hir_params,
-                variadic: false,
+                variadic: ast.is_c_variadic,
             });
         }
 
@@ -587,7 +770,25 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::RValueRef(i)
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
-            | CxxTypeExpr::UnderlyingType(i) => self.determine_param_pack_arity(i, env),
+            | CxxTypeExpr::UnderlyingType(i)
+            | CxxTypeExpr::TypeTransform { arg: i, .. } => self.determine_param_pack_arity(i, env),
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => self
+                .determine_param_pack_arity(class_ty, env)
+                .or_else(|_| self.determine_param_pack_arity(member_ty, env)),
+            CxxTypeExpr::Function { ret, params, .. } => {
+                if let Ok(n) = self.determine_param_pack_arity(ret, env) {
+                    return Ok(n);
+                }
+                for p in params {
+                    if let Ok(n) = self.determine_param_pack_arity(p, env) {
+                        return Ok(n);
+                    }
+                }
+                Err("parameter pack does not reference a template type pack".to_string())
+            }
             _ => Err("parameter pack does not reference a template type pack".to_string()),
         }
     }
@@ -665,7 +866,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             )
         };
 
-        let make_decl = |last_seg: NameSegment| MangleFuncDecl {
+        let (rq, cvar) = (ast.ref_qual, ast.is_c_variadic);
+        let mangle_fn = |d: &MangleFuncDecl| mangle_function_ext(d, rq, cvar);
+        let make_decl = |last_seg: NameSegment, ret_override: Option<MangleType>| MangleFuncDecl {
             linkage: ast.linkage,
             path: {
                 let mut p = prefix_segs.clone();
@@ -674,7 +877,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             },
             is_const_method: ast.is_const_method,
             is_volatile_method: false,
-            ret_ty: m_ret_ty.clone(),
+            ret_ty: ret_override,
             param_tys: m_param_tys.clone(),
         };
 
@@ -684,27 +887,36 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 seg1.template_args = fn_mangle_targs.clone();
                 let mut seg2 = NameSegment::ctor(CtorVariant::Base);
                 seg2.template_args = fn_mangle_targs;
-                let c1 = mangle_function(&make_decl(seg1));
-                let c2 = mangle_function(&make_decl(seg2));
+                let c1 = mangle_fn(&make_decl(seg1, None));
+                let c2 = mangle_fn(&make_decl(seg2, None));
                 Ok((c1, Some(c2)))
             }
             FuncSpecialKind::Destructor => {
-                let d1 = mangle_function(&make_decl(NameSegment::dtor(DtorVariant::Complete)));
-                let d2 = mangle_function(&make_decl(NameSegment::dtor(DtorVariant::Base)));
+                let d1 = mangle_fn(&make_decl(NameSegment::dtor(DtorVariant::Complete), None));
+                let d2 = mangle_fn(&make_decl(NameSegment::dtor(DtorVariant::Base), None));
                 Ok((d1, Some(d2)))
             }
             FuncSpecialKind::Operator(opk) => {
                 let mut seg = NameSegment::operator(*opk);
                 seg.template_args = fn_mangle_targs;
-                let m = mangle_function(&make_decl(seg));
+                let m = mangle_fn(&make_decl(seg, m_ret_ty));
+                Ok((m, None))
+            }
+            FuncSpecialKind::ConversionOp(_) => {
+                let conv_mty = ret_cxx_ty.to_mangle_type(&self.classes, &self.enums);
+                let seg = NameSegment {
+                    name: UnqualifiedName::ConversionOp(Box::new(conv_mty)),
+                    template_args: fn_mangle_targs,
+                };
+                let m = mangle_fn(&make_decl(seg, None));
                 Ok((m, None))
             }
             FuncSpecialKind::Normal => {
                 prefix_segs.push(NameSegment {
-                    name: crate::itanium_mangle::UnqualifiedName::Identifier(ast.name.clone()),
+                    name: UnqualifiedName::Identifier(ast.name.clone()),
                     template_args: fn_mangle_targs,
                 });
-                let m = mangle_function(&MangleFuncDecl {
+                let m = mangle_fn(&MangleFuncDecl {
                     linkage: ast.linkage,
                     path: prefix_segs,
                     is_const_method: ast.is_const_method,
@@ -717,8 +929,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
     }
 
-    // --- `auto` Return Type Deduction ---
+    // --- `auto` & `decltype(auto)` Return Type Deduction ---
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn deduce_auto_return_type(
         &mut self,
         stmts: &[CxxStmt],
@@ -727,6 +940,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
+        preserve_decltype: bool,
     ) -> Result<CxxType, String> {
         let mut local_tys: HashMap<String, CxxType> = HashMap::new();
         let mut walk_cls = cur_class;
@@ -738,11 +952,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             walk_cls = self.classes[cid.0 as usize].base_class;
         }
         for (pname, pty) in param_names.iter().zip(param_tys.iter()) {
-            local_tys.insert(pname.clone(), pty.decay());
+            local_tys.insert(
+                pname.clone(),
+                if preserve_decltype {
+                    pty.clone()
+                } else {
+                    pty.decay()
+                },
+            );
         }
-        if let Some(deduced) =
-            self.deduce_return_in_stmts(stmts, &mut local_tys, ns, cur_class, env)?
-        {
+        if let Some(deduced) = self.deduce_return_in_stmts(
+            stmts,
+            &mut local_tys,
+            ns,
+            cur_class,
+            env,
+            preserve_decltype,
+        )? {
             Ok(deduced)
         } else {
             Ok(CxxType::void())
@@ -756,34 +982,53 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
+        preserve_decltype: bool,
     ) -> Result<Option<CxxType>, String> {
-        for st in stmts {
+        for st in super::ast::flatten_decl_groups(stmts) {
             match st {
                 CxxStmt::Return(None) => return Ok(Some(CxxType::void())),
                 CxxStmt::Return(Some(e)) => {
+                    if preserve_decltype {
+                        let t =
+                            self.infer_decltype_unevaluated(e, false, local_tys, ns, cur_class, env)?;
+                        return Ok(Some(t));
+                    }
                     let t = self.infer_expr_type_light(e, local_tys, ns, cur_class, env)?;
                     return Ok(Some(t.decay()));
                 }
                 CxxStmt::VarDecl { ty, name, init, .. } => {
-                    let vty = if matches!(ty, CxxTypeExpr::Auto) {
+                    let vty = if matches!(ty, CxxTypeExpr::Auto | CxxTypeExpr::AutoConstrained(_)) {
                         match init {
                             VarInit::Copy(e) => self
                                 .infer_expr_type_light(e, local_tys, ns, cur_class, env)?
                                 .decay(),
                             _ => CxxType::i32_ty(),
                         }
+                    } else if matches!(ty, CxxTypeExpr::DecltypeAuto) {
+                        match init {
+                            VarInit::Copy(e) => self.infer_decltype_unevaluated(
+                                e, false, local_tys, ns, cur_class, env,
+                            )?,
+                            _ => CxxType::i32_ty(),
+                        }
                     } else {
-                        self.resolve_type_expr(ty, ns, cur_class, env)
-                            .unwrap_or_else(|_| CxxType::i32_ty())
-                            .decay()
+                        let t = self
+                            .resolve_type_expr(ty, ns, cur_class, env)
+                            .unwrap_or_else(|_| CxxType::i32_ty());
+                        if preserve_decltype { t } else { t.decay() }
                     };
                     local_tys.insert(name.clone(), vty);
                 }
                 CxxStmt::Block(inner) => {
                     let mut sub = local_tys.clone();
-                    if let Some(r) =
-                        self.deduce_return_in_stmts(inner, &mut sub, ns, cur_class, env)?
-                    {
+                    if let Some(r) = self.deduce_return_in_stmts(
+                        inner,
+                        &mut sub,
+                        ns,
+                        cur_class,
+                        env,
+                        preserve_decltype,
+                    )? {
                         return Ok(Some(r));
                     }
                 }
@@ -806,6 +1051,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 ns,
                                 cur_class,
                                 env,
+                                preserve_decltype,
                             )? {
                                 return Ok(Some(r));
                             }
@@ -817,6 +1063,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 ns,
                                 cur_class,
                                 env,
+                                preserve_decltype,
                             )? {
                                 return Ok(Some(r));
                             }
@@ -829,6 +1076,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             ns,
                             cur_class,
                             env,
+                            preserve_decltype,
                         )? {
                             return Ok(Some(r));
                         }
@@ -840,6 +1088,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                 ns,
                                 cur_class,
                                 env,
+                                preserve_decltype,
                             )? {
                                 return Ok(Some(r));
                             }
@@ -856,6 +1105,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         ns,
                         cur_class,
                         env,
+                        preserve_decltype,
+                    )? {
+                        return Ok(Some(r));
+                    }
+                }
+                CxxStmt::Switch { body, .. } => {
+                    let mut sub = local_tys.clone();
+                    if let Some(r) = self.deduce_return_in_stmts(
+                        body,
+                        &mut sub,
+                        ns,
+                        cur_class,
+                        env,
+                        preserve_decltype,
                     )? {
                         return Ok(Some(r));
                     }
@@ -866,6 +1129,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         Ok(None)
     }
 
+    // --- Unevaluated `decltype(...)` & SFINAE / `requires` Expression Type Inference ---
+
     pub(super) fn infer_expr_type_light(
         &mut self,
         expr: &CxxExpr,
@@ -874,106 +1139,892 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
     ) -> Result<CxxType, String> {
-        match expr {
-            CxxExpr::IntLit { builtin, .. } => Ok(CxxType::Builtin(*builtin)),
-            CxxExpr::FloatLit(_) => Ok(CxxType::Builtin(BuiltinType::Float)),
-            CxxExpr::Float64Lit(_) => Ok(CxxType::Builtin(BuiltinType::Double)),
-            CxxExpr::BoolLit(_)
-            | CxxExpr::TypeTrait { .. }
-            | CxxExpr::NoexceptExpr(_)
-            | CxxExpr::IsConstantEvaluated => Ok(CxxType::bool_ty()),
-            CxxExpr::CharLit(_) => Ok(CxxType::Builtin(BuiltinType::Char)),
-            CxxExpr::StringLit(_) => Ok(CxxType::Ptr(Box::new(CxxType::Const(Box::new(
-                CxxType::Builtin(BuiltinType::Char),
-            ))))),
-            CxxExpr::Nullptr => Ok(CxxType::Builtin(BuiltinType::Nullptr)),
-            CxxExpr::SizeofPack(_)
-            | CxxExpr::SizeofType(_)
-            | CxxExpr::SizeofExpr(_)
-            | CxxExpr::AlignofType(_)
-            | CxxExpr::AlignofExpr(_) => Ok(CxxType::Builtin(BuiltinType::ULong)),
-            CxxExpr::Cast { ty, .. } | CxxExpr::Construct { ty, .. } => {
-                self.resolve_type_expr(ty, ns, cur_class, env)
+        let (ty, _, _) = self.infer_expr_unevaluated_ext(expr, local_tys, ns, cur_class, env)?;
+        Ok(ty.non_ref().clone())
+    }
+
+    pub(super) fn infer_decltype_unevaluated(
+        &mut self,
+        expr: &CxxExpr,
+        is_parenthesized_id: bool,
+        local_tys: &HashMap<String, CxxType>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<CxxType, String> {
+        if !is_parenthesized_id {
+            if let CxxExpr::Name(qn) = expr
+                && let Some(declared) =
+                    self.lookup_entity_declared_type(qn, local_tys, ns, cur_class, env)?
+            {
+                return Ok(declared);
             }
-            CxxExpr::Name(qn) => {
-                if let Some(s) = qn.as_single_ident() {
-                    if let Some(t) = local_tys.get(s) {
-                        return Ok(t.clone());
+            if let CxxExpr::Member {
+                base,
+                qualifier,
+                field,
+                is_arrow,
+                ..
+            } = expr
+                && !field.starts_with('~')
+            {
+                let (bty, _, _) =
+                    self.infer_expr_unevaluated_ext(base, local_tys, ns, cur_class, env)?;
+                let cid_opt = if *is_arrow {
+                    match bty.non_ref().unqualified() {
+                        CxxType::Ptr(p) => match p.unqualified() {
+                            CxxType::Class(cid) => Some(*cid),
+                            _ => None,
+                        },
+                        _ => None,
                     }
-                    if let Some(&(bty, _)) = env.nttps.get(s) {
-                        return Ok(CxxType::Builtin(bty));
+                } else {
+                    match bty.non_ref().unqualified() {
+                        CxxType::Class(cid) => Some(*cid),
+                        _ => None,
                     }
-                    if let Some(cid) = cur_class
-                        && let Some((t, _)) = self.find_static_const_in_hierarchy(cid, s)
+                };
+                if let Some(cid) = cid_opt {
+                    let search_cid = if let Some(q) = qualifier {
+                        match self
+                            .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)?
+                            .unqualified()
+                        {
+                            CxxType::Class(qcid) => *qcid,
+                            _ => cid,
+                        }
+                    } else {
+                        cid
+                    };
+                    if let Some((scty, _)) = self.find_static_const_in_hierarchy(search_cid, field)
                     {
-                        return Ok(t);
+                        return Ok(scty);
+                    }
+                    if let Some((_, _, fty)) = self.find_field_in_hierarchy(search_cid, field) {
+                        return Ok(fty);
                     }
                 }
-                if qn.segments.len() >= 2 {
-                    let prefix_len = qn.segments.len() - 1;
-                    let prefix_te = CxxTypeExpr::Named(CxxQualName {
-                        global_root: qn.global_root,
-                        segments: qn.segments[..prefix_len].to_vec(),
-                    });
-                    if let Ok(pty) = self.resolve_type_expr(&prefix_te, ns, cur_class, env) {
-                        let member = &qn.segments.last().unwrap().0;
-                        match *pty.unqualified() {
-                            CxxType::Class(cid) => {
-                                if let Some((t, _)) =
-                                    self.find_static_const_in_hierarchy(cid, member)
-                                {
-                                    return Ok(t);
-                                }
-                            }
-                            CxxType::Enum(eid) => return Ok(CxxType::Enum(eid)),
-                            _ => {}
+            }
+        }
+
+        let (ty, cat, _) = self.infer_expr_unevaluated_ext(expr, local_tys, ns, cur_class, env)?;
+        if ty.is_void() {
+            return Ok(ty);
+        }
+        Ok(match cat {
+            ValueCat::LValue => CxxType::LValueRef(Box::new(ty.non_ref().clone())),
+            ValueCat::XValue => CxxType::RValueRef(Box::new(ty.non_ref().clone())),
+            ValueCat::PrValue => ty.non_ref().clone(),
+        })
+    }
+
+    fn lookup_entity_declared_type(
+        &mut self,
+        qn: &CxxQualName,
+        local_tys: &HashMap<String, CxxType>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<Option<CxxType>, String> {
+        if qn.segments.last().is_some_and(|(_, ta)| ta.is_some()) {
+            if self.try_eval_concept_id(qn, ns, cur_class, env).is_some() {
+                return Ok(Some(CxxType::bool_ty()));
+            }
+            if let Some(vt_res) = self.try_eval_var_template(qn, ns, cur_class, env) {
+                return Ok(Some(vt_res?.0.with_const()));
+            }
+        }
+        if let Some(s) = qn.as_single_ident() {
+            if let Some(t) = local_tys.get(s) {
+                return Ok(Some(t.clone()));
+            }
+            if let Some(&(bty, _)) = env.nttps.get(s) {
+                return Ok(Some(CxxType::Builtin(bty)));
+            }
+            if let Some(cid) = cur_class {
+                if let Some((t, _)) = self.find_static_const_in_hierarchy(cid, s) {
+                    return Ok(Some(t.with_const()));
+                }
+                if let Some((_, _, fty)) = self.find_field_in_hierarchy(cid, s) {
+                    return Ok(Some(fty));
+                }
+            }
+            if let Some(cidx) = self.resolve_constant_var_fq(ns, s, false) {
+                return Ok(Some(self.constant_var_cxx_tys[cidx as usize].clone()));
+            }
+        }
+        if qn.segments.len() >= 2 {
+            let prefix_len = qn.segments.len() - 1;
+            let prefix_te = CxxTypeExpr::Named(CxxQualName {
+                global_root: qn.global_root,
+                segments: qn.segments[..prefix_len].to_vec(),
+            });
+            if let Ok(pty) = self.resolve_type_expr(&prefix_te, ns, cur_class, env) {
+                let member = &qn.segments.last().unwrap().0;
+                match *pty.unqualified() {
+                    CxxType::Class(cid) => {
+                        if let Some((t, _)) = self.find_static_const_in_hierarchy(cid, member) {
+                            return Ok(Some(t.with_const()));
+                        }
+                        if let Some((_, _, fty)) = self.find_field_in_hierarchy(cid, member) {
+                            return Ok(Some(fty));
                         }
                     }
+                    CxxType::Enum(eid)
+                        if self.enums[eid.0 as usize].enumerators.contains_key(member) =>
+                    {
+                        return Ok(Some(CxxType::Enum(eid)));
+                    }
+                    _ => {}
                 }
-                Ok(CxxType::i32_ty())
+            } else if self.resolve_class_group_fq(ns, qn, prefix_len).is_some() {
+                let _ = self.resolve_type_expr(&prefix_te, ns, cur_class, env)?;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Infer `(type, value_category, can_throw)` of `expr` in an unevaluated operand
+    /// (`decltype`, `noexcept`, `sizeof`, `requires`) with ZERO codegen or extern side effects!
+    pub(super) fn infer_expr_unevaluated_ext(
+        &mut self,
+        expr: &CxxExpr,
+        local_tys: &HashMap<String, CxxType>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<(CxxType, ValueCat, bool), String> {
+        match expr {
+            CxxExpr::IntLit { builtin, .. } => {
+                Ok((CxxType::Builtin(*builtin), ValueCat::PrValue, false))
+            }
+            CxxExpr::FloatLit(_) => Ok((CxxType::Builtin(BuiltinType::Float), ValueCat::PrValue, false)),
+            CxxExpr::Float64Lit(_) => {
+                Ok((CxxType::Builtin(BuiltinType::Double), ValueCat::PrValue, false))
+            }
+            CxxExpr::BoolLit(_) | CxxExpr::IsConstantEvaluated => {
+                Ok((CxxType::bool_ty(), ValueCat::PrValue, false))
+            }
+            CxxExpr::TypeTrait { kind, args } => {
+                let _ = self.eval_type_trait(*kind, args, ns, cur_class, env)?;
+                Ok((CxxType::bool_ty(), ValueCat::PrValue, false))
+            }
+            CxxExpr::NoexceptExpr(inner) => {
+                let _ = self.infer_expr_unevaluated_ext(inner, local_tys, ns, cur_class, env)?;
+                Ok((CxxType::bool_ty(), ValueCat::PrValue, false))
+            }
+            CxxExpr::Requires { params, reqs } => {
+                let _ = self.eval_requires_expr(params, reqs, ns, cur_class, env);
+                Ok((CxxType::bool_ty(), ValueCat::PrValue, false))
+            }
+            CxxExpr::CharLit(_) => Ok((CxxType::Builtin(BuiltinType::Char), ValueCat::PrValue, false)),
+            CxxExpr::StringLit(s) => Ok((
+                CxxType::Array(
+                    Box::new(CxxType::Const(Box::new(CxxType::Builtin(BuiltinType::Char)))),
+                    (s.len() + 1) as u32,
+                ),
+                ValueCat::LValue,
+                false,
+            )),
+            CxxExpr::Nullptr => Ok((CxxType::Builtin(BuiltinType::Nullptr), ValueCat::PrValue, false)),
+            CxxExpr::This => {
+                let cid = cur_class.ok_or_else(|| "`this` outside class".to_string())?;
+                Ok((CxxType::Ptr(Box::new(CxxType::Class(cid))), ValueCat::PrValue, false))
+            }
+            CxxExpr::Throw(_) => Ok((CxxType::void(), ValueCat::PrValue, true)),
+            CxxExpr::New { ty, .. } => {
+                let t = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                if t.is_void() || t.is_ref() {
+                    return Err("cannot allocate an object of void or reference type".to_string());
+                }
+                Ok((CxxType::Ptr(Box::new(t)), ValueCat::PrValue, true))
+            }
+            CxxExpr::Delete { expr, .. } => {
+                let (t, _, _) = self.infer_expr_unevaluated_ext(expr, local_tys, ns, cur_class, env)?;
+                if !matches!(t.non_ref().unqualified(), CxxType::Ptr(_)) {
+                    return Err("operand of `delete` is not a pointer".to_string());
+                }
+                Ok((CxxType::void(), ValueCat::PrValue, false))
+            }
+            CxxExpr::PackIndex { pack_name, index } => {
+                let locals = env.to_constexpr_locals();
+                let idx = self
+                    .eval_cxx_constexpr(index, ns, cur_class, env, &locals)?
+                    .as_i64()? as usize;
+                if let Some(vars) = env.pack_vars.get(pack_name) {
+                    let v = vars
+                        .get(idx)
+                        .ok_or_else(|| "pack index out of bounds".to_string())?;
+                    let t = local_tys
+                        .get(v)
+                        .cloned()
+                        .unwrap_or_else(CxxType::i32_ty);
+                    return Ok((t.non_ref().clone(), ValueCat::LValue, false));
+                }
+                if let Some(nvals) = env.nttp_packs.get(pack_name) {
+                    let &(bty, _) = nvals
+                        .get(idx)
+                        .ok_or_else(|| "pack index out of bounds".to_string())?;
+                    return Ok((CxxType::Builtin(bty), ValueCat::PrValue, false));
+                }
+                Err(format!("unknown pack `{pack_name}`"))
+            }
+            CxxExpr::SizeofPack(pname) => {
+                if !env.type_packs.contains_key(pname)
+                    && !env.nttp_packs.contains_key(pname)
+                    && !env.pack_vars.contains_key(pname)
+                {
+                    return Err(format!("unknown pack `{pname}`"));
+                }
+                Ok((CxxType::Builtin(BuiltinType::ULong), ValueCat::PrValue, false))
+            }
+            CxxExpr::SizeofType(te) | CxxExpr::AlignofType(te) => {
+                let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
+                if ty.is_void() || matches!(ty.unqualified(), CxxType::Function(_)) {
+                    return Err("`sizeof`/`alignof` on incomplete/function type".to_string());
+                }
+                Ok((CxxType::Builtin(BuiltinType::ULong), ValueCat::PrValue, false))
+            }
+            CxxExpr::SizeofExpr(inner) | CxxExpr::AlignofExpr(inner) => {
+                let (ty, _, _) =
+                    self.infer_expr_unevaluated_ext(inner, local_tys, ns, cur_class, env)?;
+                if ty.is_void() {
+                    return Err("`sizeof`/`alignof` on `void` expression".to_string());
+                }
+                Ok((CxxType::Builtin(BuiltinType::ULong), ValueCat::PrValue, false))
+            }
+            CxxExpr::Cast { ty, expr: inner } => {
+                let target_ty = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                let (from_ty, from_cat, inner_throw) =
+                    self.infer_expr_unevaluated_ext(inner, local_tys, ns, cur_class, env)?;
+                if target_ty.is_void() {
+                    return Ok((CxxType::void(), ValueCat::PrValue, inner_throw));
+                }
+                if target_ty.is_lvalue_ref() {
+                    return Ok((target_ty.non_ref().clone(), ValueCat::LValue, inner_throw));
+                }
+                if target_ty.is_rvalue_ref() {
+                    return Ok((target_ty.non_ref().clone(), ValueCat::XValue, inner_throw));
+                }
+                let _ = (from_ty, from_cat);
+                Ok((target_ty, ValueCat::PrValue, inner_throw))
+            }
+            CxxExpr::Construct { ty, args, .. } => {
+                let target_ty = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                let exp_args = self.expand_call_args(args, env)?;
+                let mut arg_trait_tys = Vec::with_capacity(exp_args.len());
+                let mut any_throw = false;
+                for ae in &exp_args {
+                    let (at, acat, ath) =
+                        self.infer_expr_unevaluated_ext(ae, local_tys, ns, cur_class, env)?;
+                    any_throw |= ath;
+                    let wrapped = match acat {
+                        ValueCat::LValue => CxxType::LValueRef(Box::new(at.non_ref().clone())),
+                        ValueCat::XValue => CxxType::RValueRef(Box::new(at.non_ref().clone())),
+                        ValueCat::PrValue => at.non_ref().clone(),
+                    };
+                    arg_trait_tys.push(wrapped);
+                }
+                if !target_ty.is_void() {
+                    if let CxxType::Class(cid) = *target_ty.unqualified()
+                        && let Some(elem_ty) = self.is_std_initializer_list_class(cid)
+                    {
+                        for a in &arg_trait_tys {
+                            if self
+                                .conversion_cost(a.non_ref(), a.is_lvalue_ref(), &elem_ty)
+                                .is_none()
+                            {
+                                return Err("incompatible initializer_list element".to_string());
+                            }
+                        }
+                        return Ok((target_ty, ValueCat::PrValue, any_throw));
+                    }
+                    let (ok, _, nt) = self.eval_constructible_for_sfinae(&target_ty, &arg_trait_tys);
+                    if !ok {
+                        return Err(format!(
+                            "cannot construct `{}` in unevaluated context",
+                            target_ty.display_key(&self.classes, &self.enums)
+                        ));
+                    }
+                    any_throw |= !nt;
+                }
+                Ok((target_ty, ValueCat::PrValue, any_throw))
+            }
+            CxxExpr::Name(qn) => {
+                if let Some(decl_ty) =
+                    self.lookup_entity_declared_type(qn, local_tys, ns, cur_class, env)?
+                {
+                    let is_enum_or_prval = matches!(decl_ty.unqualified(), CxxType::Enum(_))
+                        && qn.segments.len() >= 2;
+                    let cat = if is_enum_or_prval {
+                        ValueCat::PrValue
+                    } else {
+                        ValueCat::LValue
+                    };
+                    return Ok((decl_ty.non_ref().clone(), cat, false));
+                }
+                let rel = qn
+                    .segments
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let const_key = if qn.global_root {
+                    self.const_env.get_const(&rel).is_some().then(|| rel.clone())
+                } else {
+                    self.search_namespaces(ns)
+                        .into_iter()
+                        .map(|p| join_ns_name(&p, &rel))
+                        .find(|k| self.const_env.get_const(k).is_some())
+                };
+                if let Some(key) = const_key {
+                    if let Some(decl_ty) = self.const_decl_tys.get(&key) {
+                        return Ok((decl_ty.clone(), ValueCat::PrValue, false));
+                    }
+                    return Ok((CxxType::i32_ty(), ValueCat::LValue, false));
+                }
+                if let Some(fn_ty) = self.try_resolve_named_func_type(qn, ns, cur_class, env)? {
+                    return Ok((fn_ty, ValueCat::LValue, false));
+                }
+                Err(format!("unknown identifier `{rel}` in unevaluated expression"))
+            }
+            CxxExpr::Member {
+                base,
+                qualifier,
+                field,
+                is_arrow,
+                ..
+            } => {
+                let (bty, bcat, bth) =
+                    self.infer_expr_unevaluated_ext(base, local_tys, ns, cur_class, env)?;
+                let obj_ty = if *is_arrow {
+                    match bty.non_ref().unqualified() {
+                        CxxType::Ptr(inner) => (**inner).clone(),
+                        _ => return Err("`->` on non-pointer".to_string()),
+                    }
+                } else {
+                    bty.non_ref().clone()
+                };
+                if field.starts_with('~') {
+                    let (ok, nt) = self.eval_destructible_for_sfinae(&obj_ty);
+                    if !ok {
+                        return Err("destructor is deleted or unavailable".to_string());
+                    }
+                    return Ok((CxxType::void(), ValueCat::PrValue, bth || !nt));
+                }
+                let CxxType::Class(cid) = *obj_ty.unqualified() else {
+                    return Err(format!("member `{field}` requested on non-class type"));
+                };
+                let search_cid = if let Some(q) = qualifier {
+                    match self
+                        .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)?
+                        .unqualified()
+                    {
+                        CxxType::Class(qcid) if self.is_same_or_base_of(*qcid, cid) => *qcid,
+                        _ => return Err("invalid member qualifier".to_string()),
+                    }
+                } else {
+                    cid
+                };
+                if let Some((scty, _)) = self.find_static_const_in_hierarchy(search_cid, field) {
+                    return Ok((scty, ValueCat::LValue, bth));
+                }
+                if let Some((_, _, mut fty)) = self.find_field_in_hierarchy(search_cid, field) {
+                    if obj_ty.is_const_qualified() && !fty.is_ref() {
+                        fty = fty.with_const();
+                    }
+                    let cat = if fty.is_lvalue_ref() || *is_arrow || bcat == ValueCat::LValue {
+                        ValueCat::LValue
+                    } else {
+                        ValueCat::XValue
+                    };
+                    return Ok((fty.non_ref().clone(), cat, bth));
+                }
+                Err(format!(
+                    "no member `{field}` on `{}`",
+                    self.classes[search_cid.0 as usize].canonical_key
+                ))
+            }
+            CxxExpr::MemberPtrAccess {
+                base,
+                member_ptr,
+                is_arrow,
+            } => {
+                let (bty, bcat, bth) =
+                    self.infer_expr_unevaluated_ext(base, local_tys, ns, cur_class, env)?;
+                let (mpty, _, mth) =
+                    self.infer_expr_unevaluated_ext(member_ptr, local_tys, ns, cur_class, env)?;
+                let CxxType::MemberPtr {
+                    class_ty,
+                    member_ty,
+                } = mpty.non_ref().unqualified().clone()
+                else {
+                    return Err("right-hand side of `.*`/`->*` is not a pointer-to-member".to_string());
+                };
+                let CxxType::Class(owner_cid) = *class_ty.unqualified() else {
+                    return Err("invalid pointer-to-member class".to_string());
+                };
+                let (obj_ty, obj_cat) = if *is_arrow {
+                    let CxxType::Ptr(inner) = bty.non_ref().unqualified() else {
+                        return Err("left-hand side of `->*` must be a pointer".to_string());
+                    };
+                    ((**inner).clone(), ValueCat::LValue)
+                } else {
+                    (bty.non_ref().clone(), bcat)
+                };
+                let CxxType::Class(obj_cid) = *obj_ty.unqualified() else {
+                    return Err("left-hand side of `.*`/`->*` does not name a class".to_string());
+                };
+                if !self.is_same_or_base_of(owner_cid, obj_cid) {
+                    return Err("incompatible class in `.*`/`->*`".to_string());
+                }
+                if let CxxType::Function(ft) = member_ty.as_ref() {
+                    if obj_ty.is_const_qualified() && !ft.is_const {
+                        return Err("calling non-const PMF on const object".to_string());
+                    }
+                    match ft.ref_qual {
+                        FnRefQual::LValue if obj_cat != ValueCat::LValue => {
+                            return Err("`&`-qualified PMF requires lvalue object".to_string());
+                        }
+                        FnRefQual::RValue if obj_cat == ValueCat::LValue => {
+                            return Err("`&&`-qualified PMF requires rvalue object".to_string());
+                        }
+                        _ => {}
+                    }
+                    return Ok(((*member_ty).clone(), ValueCat::PrValue, bth || mth));
+                }
+                let mut res_ty = (*member_ty).clone();
+                if obj_ty.is_const_qualified() {
+                    res_ty = res_ty.with_const();
+                }
+                let res_cat = if obj_cat == ValueCat::LValue {
+                    ValueCat::LValue
+                } else {
+                    ValueCat::XValue
+                };
+                Ok((res_ty, res_cat, bth || mth))
             }
             CxxExpr::Unary { op, expr: e } => {
-                let inner = self.infer_expr_type_light(e, local_tys, ns, cur_class, env)?;
+                if *op == UnaryOp::AddrOf
+                    && let CxxExpr::Name(qn) = e.as_ref()
+                    && qn.segments.len() >= 2
+                {
+                    if let Some(mp_ty) = self.try_resolve_member_ptr_literal_type(qn, ns, cur_class, env)? {
+                        return Ok((mp_ty, ValueCat::PrValue, false));
+                    }
+                }
+                let (inner, icat, ith) =
+                    self.infer_expr_unevaluated_ext(e, local_tys, ns, cur_class, env)?;
                 match op {
-                    UnaryOp::LogNot => Ok(CxxType::bool_ty()),
-                    UnaryOp::Deref => match inner.non_ref().unqualified() {
-                        CxxType::Ptr(p) => Ok((**p).clone()),
-                        _ => Ok(inner),
-                    },
-                    UnaryOp::AddrOf => Ok(CxxType::Ptr(Box::new(inner.non_ref().clone()))),
-                    _ => Ok(inner),
+                    UnaryOp::AddrOf => {
+                        if icat != ValueCat::LValue {
+                            return Err("cannot take address `&` of rvalue".to_string());
+                        }
+                        Ok((
+                            CxxType::Ptr(Box::new(inner.non_ref().clone())),
+                            ValueCat::PrValue,
+                            ith,
+                        ))
+                    }
+                    UnaryOp::Deref => {
+                        if let CxxType::Class(cid) = *inner.non_ref().unqualified() {
+                            let allows_nc = !inner.non_ref().is_const_qualified();
+                            let (rty, nt) = self.resolve_method_sig_unevaluated(
+                                cid,
+                                "operator*",
+                                None,
+                                &[],
+                                &[],
+                                allows_nc,
+                                ns,
+                                cur_class,
+                                env,
+                            )?;
+                            return Ok(Self::ret_type_to_uneval_tuple(rty, ith || !nt));
+                        }
+                        match inner.decay() {
+                            CxxType::Ptr(p) if !p.is_void() => {
+                                Ok(((*p).clone(), ValueCat::LValue, ith))
+                            }
+                            _ => Err("cannot dereference non-pointer".to_string()),
+                        }
+                    }
+                    UnaryOp::PreInc | UnaryOp::PreDec => {
+                        if let CxxType::Class(cid) = *inner.non_ref().unqualified() {
+                            let op_nm = if *op == UnaryOp::PreInc {
+                                "operator++"
+                            } else {
+                                "operator--"
+                            };
+                            let allows_nc = !inner.non_ref().is_const_qualified();
+                            let (rty, nt) = self.resolve_method_sig_unevaluated(
+                                cid, op_nm, None, &[], &[], allows_nc, ns, cur_class, env,
+                            )?;
+                            return Ok(Self::ret_type_to_uneval_tuple(rty, ith || !nt));
+                        }
+                        if icat != ValueCat::LValue || inner.non_ref().is_const_qualified() {
+                            return Err("`++`/`--` requires modifiable lvalue".to_string());
+                        }
+                        Ok((inner, ValueCat::LValue, ith))
+                    }
+                    UnaryOp::PostInc | UnaryOp::PostDec => {
+                        if let CxxType::Class(cid) = *inner.non_ref().unqualified() {
+                            let op_nm = if *op == UnaryOp::PostInc {
+                                "operator++"
+                            } else {
+                                "operator--"
+                            };
+                            let allows_nc = !inner.non_ref().is_const_qualified();
+                            let (rty, nt) = self.resolve_method_sig_unevaluated(
+                                cid,
+                                op_nm,
+                                None,
+                                &[CxxType::i32_ty()],
+                                &[false],
+                                allows_nc,
+                                ns,
+                                cur_class,
+                                env,
+                            )?;
+                            return Ok(Self::ret_type_to_uneval_tuple(rty, ith || !nt));
+                        }
+                        if icat != ValueCat::LValue || inner.non_ref().is_const_qualified() {
+                            return Err("postfix `++`/`--` requires modifiable lvalue".to_string());
+                        }
+                        Ok((inner.decay(), ValueCat::PrValue, ith))
+                    }
+                    UnaryOp::LogNot => {
+                        if let CxxType::Class(cid) = *inner.non_ref().unqualified() {
+                            let allows_nc = !inner.non_ref().is_const_qualified();
+                            if let Ok((rty, nt)) = self.resolve_method_sig_unevaluated(
+                                cid, "operator!", None, &[], &[], allows_nc, ns, cur_class, env,
+                            ) {
+                                return Ok(Self::ret_type_to_uneval_tuple(rty, ith || !nt));
+                            }
+                        }
+                        if self
+                            .conversion_cost(
+                                inner.non_ref(),
+                                icat == ValueCat::LValue,
+                                &CxxType::bool_ty(),
+                            )
+                            .is_none()
+                        {
+                            return Err("operand of `!` is not contextually convertible to `bool`".to_string());
+                        }
+                        Ok((CxxType::bool_ty(), ValueCat::PrValue, ith))
+                    }
+                    UnaryOp::Plus | UnaryOp::Neg | UnaryOp::BitNot => {
+                        if let CxxType::Class(cid) = *inner.non_ref().unqualified() {
+                            let op_nm = match op {
+                                UnaryOp::Plus => "operator+",
+                                UnaryOp::Neg => "operator-",
+                                _ => "operator~",
+                            };
+                            let allows_nc = !inner.non_ref().is_const_qualified();
+                            let (rty, nt) = self.resolve_method_sig_unevaluated(
+                                cid, op_nm, None, &[], &[], allows_nc, ns, cur_class, env,
+                            )?;
+                            return Ok(Self::ret_type_to_uneval_tuple(rty, ith || !nt));
+                        }
+                        if !is_numeric_or_unscoped_enum(&inner, &self.enums)
+                            && !(*op == UnaryOp::Plus && matches!(inner.decay(), CxxType::Ptr(_)))
+                        {
+                            return Err(format!("invalid operand to unary `{op:?}`"));
+                        }
+                        if *op == UnaryOp::BitNot && inner.is_float() {
+                            return Err("`~` cannot be applied to floating-point type".to_string());
+                        }
+                        let res = if *op == UnaryOp::Plus && matches!(inner.decay(), CxxType::Ptr(_))
+                        {
+                            inner.decay()
+                        } else {
+                            common_cxx_numeric_type(&inner, &inner, &self.enums)
+                        };
+                        Ok((res, ValueCat::PrValue, ith))
+                    }
+                }
+            }
+            CxxExpr::Index { base, index } => {
+                let (bty, bcat, bth) =
+                    self.infer_expr_unevaluated_ext(base, local_tys, ns, cur_class, env)?;
+                let (ity, icat, ith) =
+                    self.infer_expr_unevaluated_ext(index, local_tys, ns, cur_class, env)?;
+                if let CxxType::Class(cid) = *bty.non_ref().unqualified() {
+                    let allows_nc = !bty.non_ref().is_const_qualified();
+                    let (rty, nt) = self.resolve_method_sig_unevaluated(
+                        cid,
+                        "operator[]",
+                        None,
+                        std::slice::from_ref(ity.non_ref()),
+                        &[icat == ValueCat::LValue],
+                        allows_nc,
+                        ns,
+                        cur_class,
+                        env,
+                    )?;
+                    return Ok(Self::ret_type_to_uneval_tuple(rty, bth || ith || !nt));
+                }
+                let _ = bcat;
+                match bty.non_ref().unqualified() {
+                    CxxType::Ptr(elem) | CxxType::Array(elem, _)
+                        if !elem.is_void() && is_numeric_or_unscoped_enum(&ity, &self.enums) =>
+                    {
+                        Ok(((**elem).clone(), ValueCat::LValue, bth || ith))
+                    }
+                    _ => Err("invalid subscript expression".to_string()),
                 }
             }
             CxxExpr::Binary { op, lhs, rhs } => {
-                if matches!(
-                    op,
-                    BinOp::Eq
-                        | BinOp::Ne
-                        | BinOp::Lt
-                        | BinOp::Le
-                        | BinOp::Gt
-                        | BinOp::Ge
-                        | BinOp::LogAnd
-                        | BinOp::LogOr
-                ) {
-                    return Ok(CxxType::bool_ty());
+                let (lt, lcat, lth) =
+                    self.infer_expr_unevaluated_ext(lhs, local_tys, ns, cur_class, env)?;
+                let (rt, rcat, rth) =
+                    self.infer_expr_unevaluated_ext(rhs, local_tys, ns, cur_class, env)?;
+                if *op == BinOp::Comma {
+                    return Ok((rt, rcat, lth || rth));
                 }
-                let lt = self.infer_expr_type_light(lhs, local_tys, ns, cur_class, env)?;
-                let rt = self.infer_expr_type_light(rhs, local_tys, ns, cur_class, env)?;
-                Ok(common_cxx_numeric_type(&lt, &rt, &self.enums))
+                let has_ud = matches!(
+                    lt.non_ref().unqualified(),
+                    CxxType::Class(_) | CxxType::Enum(_)
+                ) || matches!(
+                    rt.non_ref().unqualified(),
+                    CxxType::Class(_) | CxxType::Enum(_)
+                );
+                if has_ud && let Some(opk) = op.to_operator_kind() {
+                    let op_nm = operator_func_name(opk);
+                    if let CxxType::Class(cid) = *lt.non_ref().unqualified() {
+                        let allows_nc = !lt.non_ref().is_const_qualified();
+                        if let Ok((rty, nt)) = self.resolve_method_sig_unevaluated(
+                            cid,
+                            op_nm,
+                            None,
+                            std::slice::from_ref(rt.non_ref()),
+                            &[rcat == ValueCat::LValue],
+                            allows_nc,
+                            ns,
+                            cur_class,
+                            env,
+                        ) {
+                            return Ok(Self::ret_type_to_uneval_tuple(rty, lth || rth || !nt));
+                        }
+                    }
+                    if *op != BinOp::Assign {
+                        let qn = CxxQualName::simple(op_nm.to_string());
+                        let atys = [lt.non_ref().clone(), rt.non_ref().clone()];
+                        let alvs = [lcat == ValueCat::LValue, rcat == ValueCat::LValue];
+                        if let Ok((rty, nt)) = self.resolve_free_sig_unevaluated(
+                            &qn, &atys, &alvs, ns, cur_class, env,
+                        ) {
+                            return Ok(Self::ret_type_to_uneval_tuple(rty, lth || rth || !nt));
+                        }
+                    }
+                }
+
+                if op.is_assignment() {
+                    if lcat != ValueCat::LValue || lt.non_ref().is_const_qualified() {
+                        return Err("assignment requires modifiable lvalue".to_string());
+                    }
+                    if let CxxType::Class(lcid) = *lt.non_ref().unqualified() {
+                        if *op == BinOp::Assign {
+                            let lhs_ref = CxxType::LValueRef(Box::new(CxxType::Class(lcid)));
+                            let rhs_tr = match rcat {
+                                ValueCat::LValue => CxxType::LValueRef(Box::new(rt.non_ref().clone())),
+                                ValueCat::XValue => CxxType::RValueRef(Box::new(rt.non_ref().clone())),
+                                ValueCat::PrValue => rt.non_ref().clone(),
+                            };
+                            let (ok, nt) = self.eval_assignable_for_sfinae(&lhs_ref, &rhs_tr);
+                            if !ok {
+                                return Err("class is not assignable".to_string());
+                            }
+                            return Ok((lt, ValueCat::LValue, lth || rth || !nt));
+                        }
+                        return Err("no overloaded compound assignment on class".to_string());
+                    }
+                    if self
+                        .conversion_cost(
+                            rt.non_ref(),
+                            rcat == ValueCat::LValue,
+                            &lt.decay(),
+                        )
+                        .is_none()
+                    {
+                        return Err("incompatible rhs in scalar assignment".to_string());
+                    }
+                    return Ok((lt, ValueCat::LValue, lth || rth));
+                }
+
+                let ld = lt.decay();
+                let rd = rt.decay();
+                if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
+                    if self
+                        .conversion_cost(lt.non_ref(), lcat == ValueCat::LValue, &CxxType::bool_ty())
+                        .is_some()
+                        && self
+                            .conversion_cost(
+                                rt.non_ref(),
+                                rcat == ValueCat::LValue,
+                                &CxxType::bool_ty(),
+                            )
+                            .is_some()
+                    {
+                        return Ok((CxxType::bool_ty(), ValueCat::PrValue, lth || rth));
+                    }
+                    return Err("operands of `&&`/`||` not convertible to `bool`".to_string());
+                }
+                if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    let ptr_cmp = (matches!(ld, CxxType::Ptr(_))
+                        && (matches!(rd, CxxType::Builtin(BuiltinType::Nullptr))
+                            || self.conversion_cost(&ld, false, &rd).is_some()
+                            || self.conversion_cost(&rd, false, &ld).is_some()))
+                        || (matches!(rd, CxxType::Ptr(_))
+                            && matches!(ld, CxxType::Builtin(BuiltinType::Nullptr)))
+                        || (matches!(ld, CxxType::Builtin(BuiltinType::Nullptr))
+                            && matches!(rd, CxxType::Builtin(BuiltinType::Nullptr)));
+                    let mp_cmp = (ld.is_member_ptr()
+                        && (matches!(rd, CxxType::Builtin(BuiltinType::Nullptr))
+                            || self.conversion_cost(&ld, false, &rd).is_some()
+                            || self.conversion_cost(&rd, false, &ld).is_some()))
+                        || (rd.is_member_ptr()
+                            && matches!(ld, CxxType::Builtin(BuiltinType::Nullptr)));
+                    let enum_cmp = matches!((&ld, &rd), (CxxType::Enum(a), CxxType::Enum(b)) if a == b);
+                    if ptr_cmp
+                        || mp_cmp
+                        || enum_cmp
+                        || (is_numeric_or_unscoped_enum(&ld, &self.enums)
+                            && is_numeric_or_unscoped_enum(&rd, &self.enums))
+                    {
+                        return Ok((CxxType::bool_ty(), ValueCat::PrValue, lth || rth));
+                    }
+                    return Err("incomparable operands in `==`/`!=`".to_string());
+                }
+                if matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Spaceship) {
+                    let ptr_ord = matches!((&ld, &rd), (CxxType::Ptr(_), CxxType::Ptr(_)))
+                        && (self.conversion_cost(&ld, false, &rd).is_some()
+                            || self.conversion_cost(&rd, false, &ld).is_some());
+                    let enum_ord =
+                        matches!((&ld, &rd), (CxxType::Enum(a), CxxType::Enum(b)) if a == b);
+                    if ptr_ord
+                        || enum_ord
+                        || (is_numeric_or_unscoped_enum(&ld, &self.enums)
+                            && is_numeric_or_unscoped_enum(&rd, &self.enums))
+                    {
+                        return Ok((
+                            if *op == BinOp::Spaceship {
+                                CxxType::i32_ty()
+                            } else {
+                                CxxType::bool_ty()
+                            },
+                            ValueCat::PrValue,
+                            lth || rth,
+                        ));
+                    }
+                    return Err("incomparable operands in relational operator".to_string());
+                }
+                if *op == BinOp::Add {
+                    if matches!(ld, CxxType::Ptr(_)) && is_numeric_or_unscoped_enum(&rd, &self.enums) {
+                        return Ok((ld, ValueCat::PrValue, lth || rth));
+                    }
+                    if matches!(rd, CxxType::Ptr(_)) && is_numeric_or_unscoped_enum(&ld, &self.enums) {
+                        return Ok((rd, ValueCat::PrValue, lth || rth));
+                    }
+                }
+                if *op == BinOp::Sub {
+                    if matches!(ld, CxxType::Ptr(_)) && is_numeric_or_unscoped_enum(&rd, &self.enums) {
+                        return Ok((ld, ValueCat::PrValue, lth || rth));
+                    }
+                    if matches!((&ld, &rd), (CxxType::Ptr(a), CxxType::Ptr(b)) if a.unqualified() == b.unqualified())
+                    {
+                        return Ok((
+                            CxxType::Builtin(BuiltinType::Long),
+                            ValueCat::PrValue,
+                            lth || rth,
+                        ));
+                    }
+                }
+                if is_numeric_or_unscoped_enum(&ld, &self.enums)
+                    && is_numeric_or_unscoped_enum(&rd, &self.enums)
+                {
+                    if matches!(
+                        op,
+                        BinOp::Rem | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                    ) && (ld.is_float() || rd.is_float())
+                    {
+                        return Err("bitwise/modulo operator invalid on floating-point".to_string());
+                    }
+                    return Ok((
+                        common_cxx_numeric_type(&ld, &rd, &self.enums),
+                        ValueCat::PrValue,
+                        lth || rth,
+                    ));
+                }
+                Err(format!("invalid binary `{op:?}` operands"))
             }
-            CxxExpr::Ternary { then_e, else_e, .. } => {
-                let lt = self.infer_expr_type_light(then_e, local_tys, ns, cur_class, env)?;
-                let rt = self.infer_expr_type_light(else_e, local_tys, ns, cur_class, env)?;
-                if lt.decay() == rt.decay() {
-                    Ok(lt.decay())
-                } else {
-                    Ok(common_cxx_numeric_type(&lt, &rt, &self.enums))
+            CxxExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                let (ct, ccat, cth) =
+                    self.infer_expr_unevaluated_ext(cond, local_tys, ns, cur_class, env)?;
+                if self
+                    .conversion_cost(ct.non_ref(), ccat == ValueCat::LValue, &CxxType::bool_ty())
+                    .is_none()
+                {
+                    return Err("ternary condition not convertible to `bool`".to_string());
                 }
+                let (lt, lcat, lth) =
+                    self.infer_expr_unevaluated_ext(then_e, local_tys, ns, cur_class, env)?;
+                let (rt, rcat, rth) =
+                    self.infer_expr_unevaluated_ext(else_e, local_tys, ns, cur_class, env)?;
+                let th = cth || lth || rth;
+                if lt.is_void() && rt.is_void() {
+                    return Ok((CxxType::void(), ValueCat::PrValue, th));
+                }
+                if matches!(then_e.as_ref(), CxxExpr::Throw(_)) && !rt.is_void() {
+                    return Ok((rt, rcat, th));
+                }
+                if matches!(else_e.as_ref(), CxxExpr::Throw(_)) && !lt.is_void() {
+                    return Ok((lt, lcat, th));
+                }
+                if lt.is_void() || rt.is_void() {
+                    return Err("mismatched `void` in ternary operator".to_string());
+                }
+                if lcat == rcat && lt.non_ref() == rt.non_ref() {
+                    return Ok((lt, lcat, th));
+                }
+                let ld = lt.decay();
+                let rd = rt.decay();
+                if ld == rd {
+                    return Ok((ld, ValueCat::PrValue, th));
+                }
+                if is_numeric_or_unscoped_enum(&ld, &self.enums)
+                    && is_numeric_or_unscoped_enum(&rd, &self.enums)
+                {
+                    return Ok((
+                        common_cxx_numeric_type(&ld, &rd, &self.enums),
+                        ValueCat::PrValue,
+                        th,
+                    ));
+                }
+                if self.conversion_cost(lt.non_ref(), lcat == ValueCat::LValue, &rd).is_some()
+                    && self
+                        .conversion_cost(rt.non_ref(), rcat == ValueCat::LValue, &ld)
+                        .is_none()
+                {
+                    return Ok((rd, ValueCat::PrValue, th));
+                }
+                if self.conversion_cost(rt.non_ref(), rcat == ValueCat::LValue, &ld).is_some()
+                    && self
+                        .conversion_cost(lt.non_ref(), lcat == ValueCat::LValue, &rd)
+                        .is_none()
+                {
+                    return Ok((ld, ValueCat::PrValue, th));
+                }
+                Err("incompatible operand types in ternary `?:`".to_string())
             }
             CxxExpr::Fold { op, lhs, rhs, .. } => {
                 if matches!(op, BinOp::LogAnd | BinOp::LogOr) {
-                    return Ok(CxxType::bool_ty());
+                    return Ok((CxxType::bool_ty(), ValueCat::PrValue, false));
                 }
                 let elems = if let Some(r) = rhs {
                     if Self::expr_mentions_pack(lhs, env) {
@@ -989,32 +2040,527 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     self.expand_pack_pattern_expr(lhs, env)?
                 };
                 if elems.is_empty() {
-                    return Ok(CxxType::i32_ty());
+                    return Ok((CxxType::i32_ty(), ValueCat::PrValue, false));
                 }
-                let mut acc =
-                    self.infer_expr_type_light(&elems[0], local_tys, ns, cur_class, env)?;
+                let mut acc = self
+                    .infer_expr_unevaluated_ext(&elems[0], local_tys, ns, cur_class, env)?
+                    .0;
                 for e in &elems[1..] {
-                    let t = self.infer_expr_type_light(e, local_tys, ns, cur_class, env)?;
+                    let t = self
+                        .infer_expr_unevaluated_ext(e, local_tys, ns, cur_class, env)?
+                        .0;
                     acc = common_cxx_numeric_type(&acc, &t, &self.enums);
                 }
-                Ok(acc)
+                Ok((acc, ValueCat::PrValue, false))
             }
             CxxExpr::Call { callee, args } => {
-                let exp_args = self.expand_call_args(args, env)?;
-                let mut arg_tys = Vec::with_capacity(exp_args.len());
-                for a in &exp_args {
-                    arg_tys.push(self.infer_expr_type_light(a, local_tys, ns, cur_class, env)?);
-                }
-                if let CxxExpr::Name(qn) = callee.as_ref()
-                    && let Ok(fid) =
-                        self.resolve_free_or_static_call_constexpr(qn, &arg_tys, ns, cur_class, env)
-                {
-                    return Ok(self.func_instances[fid.0 as usize].ret_cxx_ty.clone());
-                }
-                Ok(CxxType::i32_ty())
+                self.infer_call_unevaluated(callee, args, local_tys, ns, cur_class, env)
             }
-            _ => Ok(CxxType::i32_ty()),
+            CxxExpr::Lambda { .. } => Ok((CxxType::i32_ty(), ValueCat::PrValue, false)),
+            _ => Err("unsupported expression in unevaluated context".to_string()),
         }
+    }
+
+    fn ret_type_to_uneval_tuple(ret_ty: CxxType, can_throw: bool) -> (CxxType, ValueCat, bool) {
+        if ret_ty.is_lvalue_ref() {
+            (ret_ty.non_ref().clone(), ValueCat::LValue, can_throw)
+        } else if ret_ty.is_rvalue_ref() {
+            (ret_ty.non_ref().clone(), ValueCat::XValue, can_throw)
+        } else {
+            (ret_ty, ValueCat::PrValue, can_throw)
+        }
+    }
+
+    fn eval_destructible_for_sfinae(&self, ty: &CxxType) -> (bool, bool) {
+        if ty.is_ref() {
+            return (true, true);
+        }
+        if ty.is_void() {
+            return (false, false);
+        }
+        match ty.unqualified() {
+            CxxType::Function(_) | CxxType::Array(_, 0) => (false, false),
+            CxxType::Array(elem, _) => self.eval_destructible_for_sfinae(elem),
+            CxxType::Class(cid) => {
+                let cls = &self.classes[cid.0 as usize];
+                if cls.has_deleted_dtor {
+                    return (false, false);
+                }
+                if let Some(d_inst) = cls.dtor_inst {
+                    let d_ast = &self.func_asts[self.func_instances[d_inst.0 as usize].ast_idx];
+                    let explicit_false =
+                        matches!(d_ast.noexcept_expr, Some(CxxExpr::BoolLit(false)));
+                    return (true, !explicit_false);
+                }
+                (true, true)
+            }
+            _ => (true, true),
+        }
+    }
+
+    fn eval_constructible_for_sfinae(
+        &mut self,
+        target: &CxxType,
+        args: &[CxxType],
+    ) -> (bool, bool, bool) {
+        let te_target = self.cxx_type_to_expr(target);
+        let mut te_args = Vec::with_capacity(1 + args.len());
+        te_args.push(te_target);
+        for a in args {
+            te_args.push(self.cxx_type_to_expr(a));
+        }
+        let empty = TemplateSubstEnv::default();
+        let ok = self
+            .eval_type_trait(TypeTraitKind::IsConstructible, &te_args, &[], None, &empty)
+            .unwrap_or(false);
+        let nt = ok
+            && self
+                .eval_type_trait(
+                    TypeTraitKind::IsNothrowConstructible,
+                    &te_args,
+                    &[],
+                    None,
+                    &empty,
+                )
+                .unwrap_or(false);
+        (ok, false, nt)
+    }
+
+    fn eval_assignable_for_sfinae(&mut self, lhs: &CxxType, rhs: &CxxType) -> (bool, bool) {
+        let te_args = vec![self.cxx_type_to_expr(lhs), self.cxx_type_to_expr(rhs)];
+        let empty = TemplateSubstEnv::default();
+        let ok = self
+            .eval_type_trait(TypeTraitKind::IsAssignable, &te_args, &[], None, &empty)
+            .unwrap_or(false);
+        let nt = ok
+            && self
+                .eval_type_trait(
+                    TypeTraitKind::IsNothrowAssignable,
+                    &te_args,
+                    &[],
+                    None,
+                    &empty,
+                )
+                .unwrap_or(false);
+        (ok, nt)
+    }
+
+    fn infer_call_unevaluated(
+        &mut self,
+        callee_e: &CxxExpr,
+        raw_args: &[CxxCallArg],
+        local_tys: &HashMap<String, CxxType>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<(CxxType, ValueCat, bool), String> {
+        if let CxxExpr::Name(qn) = callee_e {
+            let is_local = qn
+                .as_single_ident()
+                .is_some_and(|s| local_tys.contains_key(s));
+            if !is_local
+                && (self.resolve_class_group_fq(ns, qn, qn.segments.len()).is_some()
+                    || self
+                        .resolve_type_expr(&CxxTypeExpr::Named(qn.clone()), ns, cur_class, env)
+                        .is_ok())
+            {
+                return self.infer_expr_unevaluated_ext(
+                    &CxxExpr::Construct {
+                        ty: CxxTypeExpr::Named(qn.clone()),
+                        args: raw_args.to_vec(),
+                        is_brace: false,
+                    },
+                    local_tys,
+                    ns,
+                    cur_class,
+                    env,
+                );
+            }
+        }
+
+        let exp_args = self.expand_call_args(raw_args, env)?;
+        let mut arg_tys = Vec::with_capacity(exp_args.len());
+        let mut arg_lvals = Vec::with_capacity(exp_args.len());
+        let mut args_throw = false;
+        for ae in &exp_args {
+            let (at, acat, ath) =
+                self.infer_expr_unevaluated_ext(ae, local_tys, ns, cur_class, env)?;
+            args_throw |= ath;
+            arg_tys.push(at.non_ref().clone());
+            arg_lvals.push(acat == ValueCat::LValue);
+        }
+
+        if let CxxExpr::Member {
+            base,
+            qualifier,
+            field,
+            is_arrow,
+            template_args,
+        } = callee_e
+        {
+            if field.starts_with('~') {
+                if !arg_tys.is_empty() {
+                    return Err("destructor call takes 0 arguments".to_string());
+                }
+                let (_, _, dth) =
+                    self.infer_expr_unevaluated_ext(callee_e, local_tys, ns, cur_class, env)?;
+                return Ok((CxxType::void(), ValueCat::PrValue, args_throw || dth));
+            }
+            let (bty, _, bth) =
+                self.infer_expr_unevaluated_ext(base, local_tys, ns, cur_class, env)?;
+            let obj_ty = if *is_arrow {
+                match bty.non_ref().unqualified() {
+                    CxxType::Ptr(inner) => (**inner).clone(),
+                    _ => return Err("`->` method call on non-pointer".to_string()),
+                }
+            } else {
+                bty.non_ref().clone()
+            };
+            let allows_nc = !obj_ty.is_const_qualified();
+            let CxxType::Class(cid) = *obj_ty.unqualified() else {
+                return Err("method call on non-class".to_string());
+            };
+            let lookup_cid = if let Some(q) = qualifier {
+                match self
+                    .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)?
+                    .unqualified()
+                {
+                    CxxType::Class(qcid) if self.is_same_or_base_of(*qcid, cid) => *qcid,
+                    _ => return Err("invalid method call qualifier".to_string()),
+                }
+            } else {
+                cid
+            };
+            let (rty, nt) = self.resolve_method_sig_unevaluated(
+                lookup_cid,
+                field,
+                template_args.as_deref(),
+                &arg_tys,
+                &arg_lvals,
+                allows_nc,
+                ns,
+                cur_class,
+                env,
+            )?;
+            return Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || bth || !nt));
+        }
+
+        if let CxxExpr::MemberPtrAccess { .. } = callee_e {
+            let (fn_ty, _, mth) =
+                self.infer_expr_unevaluated_ext(callee_e, local_tys, ns, cur_class, env)?;
+            let CxxType::Function(ft) = fn_ty else {
+                return Err("calling a pointer-to-data-member as a function".to_string());
+            };
+            if ft.is_variadic {
+                if arg_tys.len() < ft.params.len() {
+                    return Err("too few arguments to PMF call".to_string());
+                }
+            } else if arg_tys.len() != ft.params.len() {
+                return Err("wrong number of arguments to PMF call".to_string());
+            }
+            for (i, pty) in ft.params.iter().enumerate() {
+                if self.conversion_cost(&arg_tys[i], arg_lvals[i], pty).is_none() {
+                    return Err("incompatible argument in PMF call".to_string());
+                }
+            }
+            return Ok(Self::ret_type_to_uneval_tuple(
+                (*ft.ret).clone(),
+                args_throw || mth || !ft.is_noexcept,
+            ));
+        }
+
+        if let CxxExpr::Name(qn) = callee_e {
+            if let Some(single) = qn.as_single_ident()
+                && !local_tys.contains_key(single)
+            {
+                match single {
+                    "__builtin_addressof" => {
+                        if arg_tys.len() != 1 || !arg_lvals[0] {
+                            return Err("`__builtin_addressof` requires 1 lvalue".to_string());
+                        }
+                        return Ok((
+                            CxxType::Ptr(Box::new(arg_tys[0].clone())),
+                            ValueCat::PrValue,
+                            false,
+                        ));
+                    }
+                    "__builtin_is_constant_evaluated"
+                    | "__builtin_is_corresponding_member"
+                    | "__builtin_is_pointer_interconvertible_with_class" => {
+                        return Ok((CxxType::bool_ty(), ValueCat::PrValue, false));
+                    }
+                    "__builtin_huge_valf" | "__builtin_inff" | "__builtin_nanf"
+                    | "__builtin_nansf" => {
+                        return Ok((
+                            CxxType::Builtin(BuiltinType::Float),
+                            ValueCat::PrValue,
+                            false,
+                        ));
+                    }
+                    "__builtin_huge_val"
+                    | "__builtin_huge_vall"
+                    | "__builtin_huge_valf128"
+                    | "__builtin_inf"
+                    | "__builtin_infl"
+                    | "__builtin_inff128"
+                    | "__builtin_nan"
+                    | "__builtin_nanl"
+                    | "__builtin_nanf128"
+                    | "__builtin_nans"
+                    | "__builtin_nansl"
+                    | "__builtin_nansf128" => {
+                        return Ok((
+                            CxxType::Builtin(BuiltinType::Double),
+                            ValueCat::PrValue,
+                            false,
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+            if qn.segments.len() == 2
+                && qn.segments[0].0 == "std"
+                && qn.segments[1].0 == "addressof"
+                && arg_tys.len() == 1
+                && arg_lvals[0]
+            {
+                return Ok((
+                    CxxType::Ptr(Box::new(arg_tys[0].clone())),
+                    ValueCat::PrValue,
+                    false,
+                ));
+            }
+
+            if !qn.global_root
+                && qn.segments.len() == 1
+                && !local_tys.contains_key(&qn.segments[0].0)
+                && let Some(cid) = cur_class
+            {
+                let (mname, mtargs) = &qn.segments[0];
+                if let Ok((rty, nt)) = self.resolve_method_sig_unevaluated(
+                    cid,
+                    mname,
+                    mtargs.as_deref(),
+                    &arg_tys,
+                    &arg_lvals,
+                    true,
+                    ns,
+                    cur_class,
+                    env,
+                ) {
+                    return Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || !nt));
+                }
+            }
+
+            if !qn
+                .as_single_ident()
+                .is_some_and(|s| local_tys.contains_key(s))
+            {
+                match self
+                    .resolve_free_sig_unevaluated(qn, &arg_tys, &arg_lvals, ns, cur_class, env)
+                {
+                    Ok((rty, nt)) => {
+                        return Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || !nt));
+                    }
+                    Err(e) => super::types::sfinae_trace(|| {
+                        format!("unevaluated call `{}` rejected: {e}", qn.segments.last().unwrap().0)
+                    }),
+                }
+            }
+        }
+
+        let (cty, _, cth) =
+            self.infer_expr_unevaluated_ext(callee_e, local_tys, ns, cur_class, env)?;
+        let target = cty.non_ref().unqualified();
+        match target {
+            CxxType::Function(ft) => {
+                if (ft.is_variadic && arg_tys.len() < ft.params.len())
+                    || (!ft.is_variadic && arg_tys.len() != ft.params.len())
+                {
+                    return Err("wrong arity for function call".to_string());
+                }
+                for (i, pty) in ft.params.iter().enumerate() {
+                    if self.conversion_cost(&arg_tys[i], arg_lvals[i], pty).is_none() {
+                        return Err("incompatible argument to function".to_string());
+                    }
+                }
+                Ok(Self::ret_type_to_uneval_tuple(
+                    (*ft.ret).clone(),
+                    args_throw || cth || !ft.is_noexcept,
+                ))
+            }
+            CxxType::Ptr(inner) if matches!(inner.unqualified(), CxxType::Function(_)) => {
+                let CxxType::Function(ft) = inner.unqualified() else {
+                    unreachable!()
+                };
+                if (ft.is_variadic && arg_tys.len() < ft.params.len())
+                    || (!ft.is_variadic && arg_tys.len() != ft.params.len())
+                {
+                    return Err("wrong arity for function pointer call".to_string());
+                }
+                for (i, pty) in ft.params.iter().enumerate() {
+                    if self.conversion_cost(&arg_tys[i], arg_lvals[i], pty).is_none() {
+                        return Err("incompatible argument to function pointer".to_string());
+                    }
+                }
+                Ok(Self::ret_type_to_uneval_tuple(
+                    (*ft.ret).clone(),
+                    args_throw || cth || !ft.is_noexcept,
+                ))
+            }
+            CxxType::Class(cid) => {
+                let cid = *cid;
+                let allows_nc = !cty.non_ref().is_const_qualified();
+                let (rty, nt) = self.resolve_method_sig_unevaluated(
+                    cid,
+                    "operator()",
+                    None,
+                    &arg_tys,
+                    &arg_lvals,
+                    allows_nc,
+                    ns,
+                    cur_class,
+                    env,
+                )?;
+                Ok(Self::ret_type_to_uneval_tuple(rty, args_throw || cth || !nt))
+            }
+            _ => Err("expression is not callable".to_string()),
+        }
+    }
+
+    pub(super) fn try_resolve_member_ptr_literal_type(
+        &mut self,
+        qn: &CxxQualName,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<Option<CxxType>, String> {
+        if qn.segments.len() < 2 {
+            return Ok(None);
+        }
+        let prefix_len = qn.segments.len() - 1;
+        let prefix_te = CxxTypeExpr::Named(CxxQualName {
+            global_root: qn.global_root,
+            segments: qn.segments[..prefix_len].to_vec(),
+        });
+        let Ok(pty) = self.resolve_type_expr(&prefix_te, ns, cur_class, env) else {
+            return Ok(None);
+        };
+        let CxxType::Class(cid) = *pty.unqualified() else {
+            return Ok(None);
+        };
+        let member = &qn.segments[prefix_len].0;
+        if let Some((owner_cid, _, fty)) = self.find_field_in_hierarchy(cid, member) {
+            return Ok(Some(CxxType::MemberPtr {
+                class_ty: Box::new(CxxType::Class(owner_cid)),
+                member_ty: Box::new(fty.non_ref().clone()),
+            }));
+        }
+        let mut walk = Some(cid);
+        while let Some(owner_cid) = walk {
+            let mids = self.classes[owner_cid.0 as usize].method_ast_ids.clone();
+            for mid in mids {
+                let m = self.func_asts[mid].clone();
+                if &m.name == member && !m.is_static && m.tparams.is_empty() {
+                    let cls_env = self.classes[owner_cid.0 as usize].subst_env.clone();
+                    let ret = self.resolve_type_expr(&m.ret_ty, &m.ns_path, Some(owner_cid), &cls_env)?;
+                    let mut ps = Vec::with_capacity(m.params.len());
+                    for p in &m.params {
+                        let pt = self.resolve_type_expr(&p.ty, &m.ns_path, Some(owner_cid), &cls_env)?;
+                        ps.push(Self::normalize_fn_param_type(pt)?);
+                    }
+                    let fn_ty = CxxType::Function(CxxFnType {
+                        ret: Box::new(ret),
+                        params: ps,
+                        is_variadic: m.is_c_variadic,
+                        is_const: m.is_const_method,
+                        is_volatile: false,
+                        ref_qual: m.ref_qual,
+                        is_noexcept: m.is_noexcept,
+                    });
+                    return Ok(Some(CxxType::MemberPtr {
+                        class_ty: Box::new(CxxType::Class(owner_cid)),
+                        member_ty: Box::new(fn_ty),
+                    }));
+                }
+            }
+            walk = self.classes[owner_cid.0 as usize].base_class;
+        }
+        Ok(None)
+    }
+
+    pub(super) fn try_resolve_named_func_type(
+        &mut self,
+        qn: &CxxQualName,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<Option<CxxType>, String> {
+        let (short, raw_targs) = qn.segments.last().unwrap();
+        let cands = self
+            .func_by_short_name
+            .get(short)
+            .cloned()
+            .unwrap_or_default();
+        if cands.is_empty() {
+            return Ok(None);
+        }
+        let allowed = self.build_allowed_namespaces_for_call(qn, &[], ns);
+        for ast_idx in cands {
+            let ast = self.func_asts[ast_idx].clone();
+            if ast.enclosing_class.is_some() || !allowed.iter().any(|a| a == &ast.ns_path) {
+                continue;
+            }
+            let mut f_env = TemplateSubstEnv::default();
+            if !ast.tparams.is_empty() {
+                let Some(rt) = raw_targs.as_deref() else {
+                    continue;
+                };
+                let Ok(ct) = self.resolve_concrete_template_args(
+                    rt,
+                    Some(&ast.tparams),
+                    ns,
+                    cur_class,
+                    env,
+                ) else {
+                    continue;
+                };
+                if self
+                    .bind_template_params_with_packs(&ast.tparams, &ct, &mut f_env)
+                    .is_err()
+                {
+                    continue;
+                }
+            }
+            let Ok(ret) = self.resolve_type_expr(&ast.ret_ty, &ast.ns_path, None, &f_env) else {
+                continue;
+            };
+            let mut ps = Vec::new();
+            let mut ok = true;
+            for p in &ast.params {
+                if let Ok(pt) = self.resolve_type_expr(&p.ty, &ast.ns_path, None, &f_env)
+                    && let Ok(npt) = Self::normalize_fn_param_type(pt)
+                {
+                    ps.push(npt);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            return Ok(Some(CxxType::Function(CxxFnType {
+                ret: Box::new(ret),
+                params: ps,
+                is_variadic: ast.is_c_variadic,
+                is_const: false,
+                is_volatile: false,
+                ref_qual: FnRefQual::None,
+                is_noexcept: ast.is_noexcept,
+            })));
+        }
+        Ok(None)
     }
 
     // --- Function & Method Overload + Template Deduction ---
@@ -1024,6 +2570,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         from_ty: &CxxType,
         from_is_lval: bool,
         to_ty: &CxxType,
+    ) -> Option<u32> {
+        self.conversion_cost_inner(from_ty, from_is_lval, to_ty, true)
+    }
+
+    fn conversion_cost_inner(
+        &self,
+        from_ty: &CxxType,
+        from_is_lval: bool,
+        to_ty: &CxxType,
+        allow_udc: bool,
     ) -> Option<u32> {
         let from_d = from_ty.decay();
         let to_d = to_ty.decay();
@@ -1038,8 +2594,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if from_is_vol && !to_is_vol {
                 return None;
             }
+            if from_is_lval
+                && (!from_is_const || to_is_const)
+                && from_ty.non_ref().unqualified() == target_base
+            {
+                return Some(0);
+            }
             if !to_is_const {
                 if !from_is_lval || from_is_const {
+                    if allow_udc
+                        && let CxxType::Class(fcid) = &from_d
+                        && let Some(c) = self.try_conversion_op_cost(*fcid, !from_is_const, to_ty)
+                    {
+                        return Some(c);
+                    }
                     return None;
                 }
                 if &from_d == target_base {
@@ -1049,6 +2617,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     && self.is_same_or_base_of(*tcid, *fcid)
                 {
                     return Some(1);
+                }
+                if allow_udc
+                    && let CxxType::Class(fcid) = &from_d
+                    && let Some(c) = self.try_conversion_op_cost(*fcid, true, to_ty)
+                {
+                    return Some(c);
                 }
                 return None;
             } else {
@@ -1065,6 +2639,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     && !matches!(target_base, CxxType::Enum(_))
                 {
                     return Some(3);
+                }
+                if allow_udc
+                    && let CxxType::Class(fcid) = &from_d
+                    && let Some(c) = self.try_conversion_op_cost(*fcid, !from_is_const, to_ty)
+                {
+                    return Some(c);
+                }
+                if allow_udc
+                    && let CxxType::Class(tcid) = target_base
+                    && let Some(c) = self.try_converting_ctor_cost(*tcid, from_ty, from_is_lval)
+                {
+                    return Some(c);
                 }
                 return None;
             }
@@ -1095,27 +2681,42 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             {
                 return Some(3);
             }
+            if allow_udc
+                && let CxxType::Class(fcid) = &from_d
+                && let Some(c) = self.try_conversion_op_cost(*fcid, !from_is_const, to_ty)
+            {
+                return Some(c);
+            }
+            if allow_udc
+                && let CxxType::Class(tcid) = target_base
+                && let Some(c) = self.try_converting_ctor_cost(*tcid, from_ty, from_is_lval)
+            {
+                return Some(c);
+            }
             return None;
         }
 
-        // By-value parameter matching
         if from_d == to_d {
             return Some(0);
         }
 
-        // Derived-by-value to Base-by-value slicing conversion
         if let (CxxType::Class(fcid), CxxType::Class(tcid)) = (&from_d, &to_d)
             && self.is_same_or_base_of(*tcid, *fcid)
         {
             return Some(2);
         }
 
-        // Pointer conversions (`nullptr` -> `T*`, `T*` -> `const T*`, `Derived*` -> `[const] Base*`, `T*` -> `void*`)
         if let CxxType::Ptr(to_inner) = &to_d {
             if matches!(from_d, CxxType::Builtin(BuiltinType::Nullptr)) {
                 return Some(1);
             }
             if let CxxType::Ptr(from_inner) = &from_d {
+                if let (CxxType::Function(fft), CxxType::Function(tft)) =
+                    (from_inner.unqualified(), to_inner.unqualified())
+                    && Self::fn_type_convertible(fft, tft)
+                {
+                    return Some(1);
+                }
                 let cv_ok = (!from_inner.is_const_qualified() || to_inner.is_const_qualified())
                     && (!from_inner.is_volatile_qualified() || to_inner.is_volatile_qualified());
                 if !cv_ok {
@@ -1130,14 +2731,60 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 {
                     return Some(1);
                 }
-                if to_inner.is_void() {
+                if to_inner.is_void() && !matches!(from_inner.unqualified(), CxxType::Function(_)) {
                     return Some(2);
+                }
+            }
+            if allow_udc
+                && let CxxType::Class(fcid) = &from_d
+                && let Some(c) = self.try_conversion_op_cost(
+                    *fcid,
+                    !from_ty.non_ref().is_const_qualified(),
+                    to_ty,
+                )
+            {
+                return Some(c);
+            }
+            return None;
+        }
+
+        if let CxxType::MemberPtr {
+            class_ty: to_cls,
+            member_ty: to_mem,
+        } = &to_d
+        {
+            if matches!(from_d, CxxType::Builtin(BuiltinType::Nullptr)) {
+                return Some(1);
+            }
+            if let CxxType::MemberPtr {
+                class_ty: from_cls,
+                member_ty: from_mem,
+            } = &from_d
+                && let (CxxType::Class(fcid), CxxType::Class(tcid)) =
+                    (from_cls.unqualified(), to_cls.unqualified())
+                && self.is_same_or_base_of(*fcid, *tcid)
+            {
+                if let (CxxType::Function(fft), CxxType::Function(tft)) =
+                    (from_mem.as_ref(), to_mem.as_ref())
+                {
+                    if Self::fn_type_convertible(fft, tft) {
+                        return Some(1);
+                    }
+                } else {
+                    let cv_ok = (!from_mem.is_const_qualified() || to_mem.is_const_qualified())
+                        && (!from_mem.is_volatile_qualified() || to_mem.is_volatile_qualified());
+                    if cv_ok && from_mem.unqualified() == to_mem.unqualified() {
+                        return Some(1);
+                    }
                 }
             }
             return None;
         }
 
-        // Numeric promotions & standard conversions (unscoped `enum` converts to integer, NOT vice-versa!)
+        if to_d.is_bool() && (matches!(from_d, CxxType::Ptr(_)) || from_d.is_member_ptr()) {
+            return Some(3);
+        }
+
         if is_numeric_or_unscoped_enum(&from_d, &self.enums)
             && is_numeric_or_unscoped_enum(&to_d, &self.enums)
             && !matches!(to_d, CxxType::Enum(_))
@@ -1148,7 +2795,175 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Some(3);
         }
 
+        if allow_udc
+            && let CxxType::Class(fcid) = &from_d
+            && let Some(c) = self.try_conversion_op_cost(
+                *fcid,
+                !from_ty.non_ref().is_const_qualified(),
+                to_ty,
+            )
+        {
+            return Some(c);
+        }
+
+        if allow_udc
+            && let CxxType::Class(tcid) = &to_d
+            && let Some(c) = self.try_converting_ctor_cost(*tcid, from_ty, from_is_lval)
+        {
+            return Some(c);
+        }
+
         None
+    }
+
+    /// Implicit conversion `From -> To` through a non-`explicit`, non-template converting
+    /// constructor of `To` (`[class.conv.ctor]`); its argument may only use a standard conversion.
+    fn try_converting_ctor_cost(
+        &self,
+        tcid: ClassId,
+        from_ty: &CxxType,
+        from_is_lval: bool,
+    ) -> Option<u32> {
+        let cls = &self.classes[tcid.0 as usize];
+        let mut best: Option<u32> = None;
+        for &mid in &cls.method_ast_ids {
+            let m = &self.func_asts[mid];
+            if m.is_deleted
+                || m.is_explicit
+                || m.is_c_variadic
+                || !m.tparams.is_empty()
+                || !matches!(m.special, FuncSpecialKind::Constructor { .. })
+                || m.params.is_empty()
+                || m.params[0].is_pack
+                || m.params.iter().skip(1).any(|p| p.default.is_none())
+            {
+                continue;
+            }
+            let Some(pty) = self.peek_resolved_type_immutable(&m.params[0].ty, tcid) else {
+                continue;
+            };
+            // Copy / move constructors are not conversions from another type.
+            if pty.non_ref().unqualified() == &CxxType::Class(tcid) {
+                continue;
+            }
+            if let Some(sub) = self.conversion_cost_inner(from_ty, from_is_lval, &pty, false) {
+                let c = 5 + sub;
+                best = Some(best.map_or(c, |b| b.min(c)));
+            }
+        }
+        best
+    }
+
+    fn fn_type_convertible(from: &CxxFnType, to: &CxxFnType) -> bool {
+        from.ret == to.ret
+            && from.params == to.params
+            && from.is_variadic == to.is_variadic
+            && from.is_const == to.is_const
+            && from.is_volatile == to.is_volatile
+            && from.ref_qual == to.ref_qual
+            && (from.is_noexcept == to.is_noexcept || (from.is_noexcept && !to.is_noexcept))
+    }
+
+    fn try_conversion_op_cost(
+        &self,
+        cid: ClassId,
+        allows_nonconst: bool,
+        to_ty: &CxxType,
+    ) -> Option<u32> {
+        let mut cur = Some(cid);
+        while let Some(c) = cur {
+            let cls = &self.classes[c.0 as usize];
+            for &mid in &cls.method_ast_ids {
+                let m = &self.func_asts[mid];
+                if m.is_deleted || (!allows_nonconst && !m.is_const_method) {
+                    continue;
+                }
+                if let FuncSpecialKind::ConversionOp(ref conv_te) = m.special
+                    && let Some(conv_ty) = self.peek_resolved_type_immutable(conv_te, c)
+                {
+                    let conv_lval = conv_ty.is_lvalue_ref();
+                    if let Some(sub) =
+                        self.conversion_cost_inner(conv_ty.non_ref(), conv_lval, to_ty, false)
+                    {
+                        return Some(4 + sub);
+                    }
+                }
+            }
+            cur = cls.base_class;
+        }
+        None
+    }
+
+    pub(super) fn peek_resolved_type_immutable(
+        &self,
+        te: &CxxTypeExpr,
+        cid: ClassId,
+    ) -> Option<CxxType> {
+        match te {
+            CxxTypeExpr::Builtin(b) => Some(CxxType::Builtin(*b)),
+            CxxTypeExpr::Const(i) => Some(self.peek_resolved_type_immutable(i, cid)?.with_const()),
+            CxxTypeExpr::Volatile(i) => {
+                Some(self.peek_resolved_type_immutable(i, cid)?.with_volatile())
+            }
+            CxxTypeExpr::Ptr(i) => Some(CxxType::Ptr(Box::new(
+                self.peek_resolved_type_immutable(i, cid)?,
+            ))),
+            CxxTypeExpr::LValueRef(i) => Some(CxxType::LValueRef(Box::new(
+                self.peek_resolved_type_immutable(i, cid)?,
+            ))),
+            CxxTypeExpr::RValueRef(i) => Some(CxxType::RValueRef(Box::new(
+                self.peek_resolved_type_immutable(i, cid)?,
+            ))),
+            CxxTypeExpr::Named(qn) => {
+                if let Some(s) = qn.as_single_ident() {
+                    if let Some(t) = self.classes[cid.0 as usize].subst_env.types.get(s) {
+                        return Some(t.clone());
+                    }
+                    let mut walk = Some(cid);
+                    while let Some(wc) = walk {
+                        if let Some(t) = self.classes[wc.0 as usize].type_aliases.get(s) {
+                            return Some(t.clone());
+                        }
+                        walk = self.classes[wc.0 as usize].base_class;
+                    }
+                    if s == self.classes[cid.0 as usize].name {
+                        return Some(CxxType::Class(cid)); // injected-class-name
+                    }
+                }
+                // Already-instantiated non-template classes, enums and plain aliases.
+                if qn.segments.iter().any(|(_, ta)| ta.is_some()) {
+                    return None;
+                }
+                let ns = &self.classes[cid.0 as usize].ns_path;
+                if let Some(fq) = self.resolve_class_group_fq(ns, qn, qn.segments.len())
+                    && let Some(&found) = self.class_cache.get(&(fq, None))
+                {
+                    return Some(CxxType::Class(found));
+                }
+                let rel = qn
+                    .segments
+                    .iter()
+                    .map(|(s, _)| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                if let Some(eid) = self.resolve_enum_fq(ns, &rel, qn.global_root) {
+                    return Some(CxxType::Enum(eid));
+                }
+                for pfx in self.search_namespaces(ns) {
+                    if let Some(t) = self.resolved_aliases.get(&join_ns_name(&pfx, &rel)) {
+                        return Some(t.clone());
+                    }
+                }
+                if qn.segments.len() == 1 || (qn.segments.len() == 2 && qn.segments[0].0 == "std") {
+                    let short = qn.segments.last().unwrap().0.as_str();
+                    if let Some(b) = super::parser_type::fallback_std_alias_builtin(short) {
+                        return Some(CxxType::Builtin(b));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn resolve_free_or_static_call_constexpr(
@@ -1168,6 +2983,97 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             caller_class,
             caller_env,
         )
+    }
+
+    /// For a braced argument `f(..., {a, b}, ...)`: the type of parameter `idx` when every
+    /// overload of `qn` callable with `n_args` arguments is a non-template free function and
+    /// they all agree on it. The braced list is then an initializer for exactly that type.
+    pub(super) fn unique_param_type_for_braced_arg(
+        &mut self,
+        qn: &CxxQualName,
+        idx: usize,
+        n_args: usize,
+        caller_ns: &[String],
+    ) -> Option<CxxType> {
+        let (short, raw_targs) = qn.segments.last()?;
+        if raw_targs.is_some() {
+            return None;
+        }
+        let cands = self.func_by_short_name.get(short).cloned().unwrap_or_default();
+        let allowed = self.build_allowed_namespaces_for_call(qn, &[], caller_ns);
+        let mut found: Option<CxxType> = None;
+        for ast_idx in cands {
+            let ast = self.func_asts[ast_idx].clone();
+            if !allowed.iter().any(|a| a == &ast.ns_path) {
+                continue;
+            }
+            let required = ast.params.iter().filter(|p| p.default.is_none() && !p.is_pack).count();
+            let accepts = n_args >= required && (n_args <= ast.params.len() || ast.is_c_variadic);
+            if !accepts {
+                continue;
+            }
+            if ast.enclosing_class.is_some() || !ast.tparams.is_empty() || idx >= ast.params.len() {
+                return None;
+            }
+            let env = TemplateSubstEnv::default();
+            let pty = self
+                .resolve_type_expr(&ast.params[idx].ty, &ast.ns_path, None, &env)
+                .ok()?
+                .decay();
+            match &found {
+                Some(prev) if *prev != pty => return None,
+                _ => found = Some(pty),
+            }
+        }
+        found
+    }
+
+    /// `T{a, b, ...}` / `T x = {a, b, ...}` phase one ([over.match.list]): a non-template
+    /// constructor whose first parameter is `std::initializer_list<E>` (the others defaulted)
+    /// is preferred whenever every element converts implicitly to `E`.
+    pub(super) fn find_initializer_list_ctor(
+        &mut self,
+        cid: ClassId,
+        elem_tys: &[(CxxType, bool)],
+    ) -> Option<(ClassId, CxxType)> {
+        let env = self.classes[cid.0 as usize].subst_env.clone();
+        let mut best: Option<(u32, ClassId, CxxType)> = None;
+        for mid in self.classes[cid.0 as usize].method_ast_ids.clone() {
+            let ast = self.func_asts[mid].clone();
+            if !matches!(ast.special, FuncSpecialKind::Constructor { .. })
+                || !ast.tparams.is_empty()
+                || ast.is_deleted
+                || ast.params.is_empty()
+                || ast.params[1..].iter().any(|p| p.default.is_none())
+            {
+                continue;
+            }
+            let Ok(p0) = self.resolve_type_expr(&ast.params[0].ty, &ast.ns_path, Some(cid), &env)
+            else {
+                continue;
+            };
+            let CxxType::Class(il_cid) = *p0.non_ref().unqualified() else {
+                continue;
+            };
+            let Some(elem_ty) = self.is_std_initializer_list_class(il_cid) else {
+                continue;
+            };
+            let mut total = 0u32;
+            let mut ok = true;
+            for (ety, is_lv) in elem_tys {
+                match self.conversion_cost(ety, *is_lv, &elem_ty) {
+                    Some(c) => total += c,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && best.as_ref().is_none_or(|(c, _, _)| total < *c) {
+                best = Some((total, il_cid, elem_ty));
+            }
+        }
+        best.map(|(_, il, e)| (il, e))
     }
 
     pub(super) fn resolve_free_or_static_call(
@@ -1227,18 +3133,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
 
         let (fn_short, explicit_raw_targs) = qn.segments.last().unwrap();
-        let req_ns_prefix: Option<Vec<String>> = if qn.segments.len() > 1 {
-            Some(
-                qn.segments[..qn.segments.len() - 1]
-                    .iter()
-                    .map(|(s, _)| s.clone())
-                    .collect(),
-            )
-        } else if qn.global_root {
-            Some(Vec::new())
-        } else {
-            None
-        };
 
         let candidate_indices: Vec<usize> = self
             .func_by_short_name
@@ -1258,21 +3152,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ));
         }
 
-        let allowed_namespaces: Vec<Vec<String>> = if let Some(req) = req_ns_prefix {
-            if qn.global_root {
-                vec![req]
-            } else {
-                let mut v = Vec::new();
-                for pfx in self.search_namespaces(caller_ns) {
-                    let mut combined = pfx;
-                    combined.extend(req.iter().cloned());
-                    v.push(combined);
-                }
-                v
-            }
-        } else {
-            self.search_namespaces(caller_ns)
-        };
+        let allowed_namespaces = self.build_allowed_namespaces_for_call(qn, arg_tys, caller_ns);
 
         self.pick_best_overload(
             &candidate_indices,
@@ -1286,6 +3166,233 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             caller_class,
             caller_env,
         )
+    }
+
+    /// Build the list of namespaces searched for `qn(arg_tys...)`, combining lexical + `using namespace`
+    /// scopes with `using ns::fn;` declarations AND ISO C++ `[basic.lookup.argdep]` ADL associated namespaces!
+    pub(super) fn build_allowed_namespaces_for_call(
+        &self,
+        qn: &CxxQualName,
+        arg_tys: &[CxxType],
+        caller_ns: &[String],
+    ) -> Vec<Vec<String>> {
+        let req_ns_prefix: Option<Vec<String>> = if qn.segments.len() > 1 {
+            Some(
+                qn.segments[..qn.segments.len() - 1]
+                    .iter()
+                    .map(|(s, _)| s.clone())
+                    .collect(),
+            )
+        } else if qn.global_root {
+            Some(Vec::new())
+        } else {
+            None
+        };
+
+        if let Some(req) = req_ns_prefix {
+            if qn.global_root {
+                return vec![req];
+            }
+            let mut v = Vec::new();
+            for pfx in self.search_namespaces(caller_ns) {
+                let mut combined = pfx;
+                combined.extend(req.iter().cloned());
+                if !v.contains(&combined) {
+                    v.push(combined);
+                }
+            }
+            return v;
+        }
+
+        let mut allowed = self.search_namespaces(caller_ns);
+        let fn_short = &qn.segments[0].0;
+        for pfx in self.search_namespaces(caller_ns) {
+            let key = pfx.join("::");
+            if let Some(list) = self.using_funcs.get(&key) {
+                for (target_ns, imported_fn) in list {
+                    if imported_fn == fn_short && !allowed.contains(target_ns) {
+                        allowed.push(target_ns.clone());
+                    }
+                }
+            }
+        }
+        for aty in arg_tys {
+            self.collect_associated_namespaces(aty, &mut allowed);
+        }
+        allowed
+    }
+
+    pub(super) fn collect_associated_namespaces(
+        &self,
+        ty: &CxxType,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        match ty {
+            CxxType::Builtin(_) => {}
+            CxxType::Const(i)
+            | CxxType::Volatile(i)
+            | CxxType::Ptr(i)
+            | CxxType::LValueRef(i)
+            | CxxType::RValueRef(i)
+            | CxxType::Array(i, _) => self.collect_associated_namespaces(i, out),
+            CxxType::Function(ft) => {
+                self.collect_associated_namespaces(&ft.ret, out);
+                for p in &ft.params {
+                    self.collect_associated_namespaces(p, out);
+                }
+            }
+            CxxType::MemberPtr {
+                class_ty,
+                member_ty,
+            } => {
+                self.collect_associated_namespaces(class_ty, out);
+                self.collect_associated_namespaces(member_ty, out);
+            }
+            CxxType::Enum(eid) => {
+                let en = &self.enums[eid.0 as usize];
+                if let Some(cid) = en.enclosing_class {
+                    self.collect_associated_namespaces(&CxxType::Class(cid), out);
+                } else if !out.contains(&en.ns_path) {
+                    out.push(en.ns_path.clone());
+                }
+            }
+            CxxType::Class(cid) => {
+                let cls = &self.classes[cid.0 as usize];
+                if !out.contains(&cls.ns_path) {
+                    out.push(cls.ns_path.clone());
+                }
+                if let Some(bcid) = cls.base_class {
+                    self.collect_associated_namespaces(&CxxType::Class(bcid), out);
+                }
+                if let Some(ref targs) = cls.targs {
+                    for ta in targs {
+                        if let ConcreteTemplateArg::Type(sub_ty) = ta {
+                            self.collect_associated_namespaces(sub_ty, out);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn resolve_free_sig_unevaluated(
+        &mut self,
+        qn: &CxxQualName,
+        arg_tys: &[CxxType],
+        arg_is_lval: &[bool],
+        caller_ns: &[String],
+        caller_class: Option<ClassId>,
+        caller_env: &TemplateSubstEnv,
+    ) -> Result<(CxxType, bool), String> {
+        if qn.segments.len() >= 2 {
+            let prefix_len = qn.segments.len() - 1;
+            let prefix_te = CxxTypeExpr::Named(CxxQualName {
+                global_root: qn.global_root,
+                segments: qn.segments[..prefix_len].to_vec(),
+            });
+            if let Ok(prefix_ty) =
+                self.resolve_type_expr(&prefix_te, caller_ns, caller_class, caller_env)
+                && let CxxType::Class(cid) = *prefix_ty.unqualified()
+            {
+                let (mname, m_targs) = &qn.segments[prefix_len];
+                return self.resolve_method_sig_unevaluated(
+                    cid,
+                    mname,
+                    m_targs.as_deref(),
+                    arg_tys,
+                    arg_is_lval,
+                    true,
+                    caller_ns,
+                    caller_class,
+                    caller_env,
+                );
+            }
+        }
+        let (fn_short, explicit_raw_targs) = qn.segments.last().unwrap();
+        let cands = self
+            .func_by_short_name
+            .get(fn_short)
+            .cloned()
+            .unwrap_or_default();
+        if cands.is_empty() {
+            return Err(format!("unknown function `{fn_short}`"));
+        }
+        let allowed = self.build_allowed_namespaces_for_call(qn, arg_tys, caller_ns);
+        let (best_idx, _, ret_ty, is_nt) = self.select_best_overload_candidate(
+            &cands,
+            None,
+            Some(&allowed),
+            explicit_raw_targs.as_deref(),
+            arg_tys,
+            arg_is_lval,
+            true,
+            caller_ns,
+            caller_class,
+            caller_env,
+        )?;
+        if self.func_asts[best_idx].is_deleted {
+            return Err(format!("deleted function `{fn_short}`"));
+        }
+        Ok((ret_ty, is_nt))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_method_sig_unevaluated(
+        &mut self,
+        cid: ClassId,
+        method_name: &str,
+        explicit_raw_targs: Option<&[CxxTemplateArgExpr]>,
+        arg_tys: &[CxxType],
+        arg_is_lval: &[bool],
+        obj_allows_nonconst: bool,
+        caller_ns: &[String],
+        caller_class: Option<ClassId>,
+        caller_env: &TemplateSubstEnv,
+    ) -> Result<(CxxType, bool), String> {
+        let mut cur = Some(cid);
+        while let Some(owner_cid) = cur {
+            let method_ids = self.classes[owner_cid.0 as usize].method_ast_ids.clone();
+            let has_name_at_level = method_ids.iter().any(|&mid| {
+                let m = &self.func_asts[mid];
+                m.name == method_name
+                    && !matches!(
+                        m.special,
+                        FuncSpecialKind::Constructor { .. } | FuncSpecialKind::Destructor
+                    )
+            });
+            if has_name_at_level {
+                let filtered: Vec<usize> = method_ids
+                    .into_iter()
+                    .filter(|&mid| {
+                        let m = &self.func_asts[mid];
+                        m.name == method_name
+                            && !matches!(
+                                m.special,
+                                FuncSpecialKind::Constructor { .. } | FuncSpecialKind::Destructor
+                            )
+                            && (obj_allows_nonconst || m.is_const_method || m.is_static)
+                    })
+                    .collect();
+                let (best_idx, _, ret_ty, is_nt) = self.select_best_overload_candidate(
+                    &filtered,
+                    Some(owner_cid),
+                    None,
+                    explicit_raw_targs,
+                    arg_tys,
+                    arg_is_lval,
+                    obj_allows_nonconst,
+                    caller_ns,
+                    caller_class,
+                    caller_env,
+                )?;
+                if self.func_asts[best_idx].is_deleted {
+                    return Err(format!("deleted method `{method_name}`"));
+                }
+                return Ok((ret_ty, is_nt));
+            }
+            cur = self.classes[owner_cid.0 as usize].base_class;
+        }
+        Err(format!("no method `{method_name}`"))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1421,121 +3528,23 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         explicit_raw_targs: Option<&[CxxTemplateArgExpr]>,
         arg_tys: &[CxxType],
         arg_is_lval: &[bool],
-        _obj_allows_nonconst: bool,
+        obj_allows_nonconst: bool,
         caller_ns: &[String],
         caller_class: Option<ClassId>,
         caller_env: &TemplateSubstEnv,
     ) -> Result<FuncInstanceId, String> {
-        let mut best: Option<((u32, u8, u8), usize, Vec<ConcreteTemplateArg>)> = None;
-
-        for &ast_idx in candidates {
-            let ast = self.func_asts[ast_idx].clone();
-            if enclosing_class.is_none() && ast.enclosing_class.is_some() {
-                continue;
-            }
-            if let Some(ns_list) = allowed_ns
-                && !ns_list.iter().any(|n| n == &ast.ns_path)
-            {
-                continue;
-            }
-            if ast.tparams.is_empty() && explicit_raw_targs.is_some() {
-                continue;
-            }
-
-            let concrete_targs = if !ast.tparams.is_empty() {
-                let Some(deduced) = self.try_deduce_func_template_args(
-                    &ast,
-                    enclosing_class,
-                    explicit_raw_targs,
-                    arg_tys,
-                    caller_ns,
-                    caller_class,
-                    caller_env,
-                ) else {
-                    continue;
-                };
-                deduced
-            } else {
-                Vec::new()
-            };
-
-            let mut env = if let Some(cid) = enclosing_class {
-                self.classes[cid.0 as usize].subst_env.clone()
-            } else {
-                TemplateSubstEnv::default()
-            };
-            if !ast.tparams.is_empty()
-                && self
-                    .bind_template_params_with_packs(&ast.tparams, &concrete_targs, &mut env)
-                    .is_err()
-            {
-                continue;
-            }
-
-            let mut exp_param_tys = Vec::new();
-            let mut ok_params = true;
-            for p in &ast.params {
-                if p.is_pack {
-                    let Ok(arity) = self.determine_param_pack_arity(&p.ty, &env) else {
-                        ok_params = false;
-                        break;
-                    };
-                    for k in 0..arity {
-                        let sub = self.subst_type_pack_elem(&p.ty, k, &env);
-                        let Ok(t) =
-                            self.resolve_type_expr(&sub, &ast.ns_path, enclosing_class, &env)
-                        else {
-                            ok_params = false;
-                            break;
-                        };
-                        exp_param_tys.push(t);
-                    }
-                } else {
-                    let Ok(t) = self.resolve_type_expr(&p.ty, &ast.ns_path, enclosing_class, &env)
-                    else {
-                        ok_params = false;
-                        break;
-                    };
-                    exp_param_tys.push(t);
-                }
-            }
-            if !ok_params || exp_param_tys.len() != arg_tys.len() {
-                continue;
-            }
-
-            let mut total_cost = 0u32;
-            let mut viable = true;
-            for (i, (aty, pty)) in arg_tys.iter().zip(exp_param_tys.iter()).enumerate() {
-                let is_lv = arg_is_lval.get(i).copied().unwrap_or(false);
-                if let Some(c) = self.conversion_cost(aty, is_lv, pty) {
-                    total_cost += c;
-                } else {
-                    viable = false;
-                    break;
-                }
-            }
-            if !viable {
-                continue;
-            }
-
-            let tmpl_penalty = u8::from(!ast.tparams.is_empty());
-            let body_penalty = u8::from(ast.body.is_none() && !ast.is_pure_virtual && !ast.is_deleted);
-            let key = (total_cost, tmpl_penalty, body_penalty);
-            if best.as_ref().is_none_or(|(bk, _, _)| key < *bk) {
-                best = Some((key, ast_idx, concrete_targs));
-            }
-        }
-
-        let Some((_, best_idx, best_targs)) = best else {
-            let sample_name = candidates
-                .first()
-                .map(|&i| self.func_asts[i].name.as_str())
-                .unwrap_or("<unknown>");
-            return Err(format!(
-                "no matching C++ function overload for `{sample_name}` with {} arguments",
-                arg_tys.len()
-            ));
-        };
+        let (best_idx, best_targs, _, _) = self.select_best_overload_candidate(
+            candidates,
+            enclosing_class,
+            allowed_ns,
+            explicit_raw_targs,
+            arg_tys,
+            arg_is_lval,
+            obj_allows_nonconst,
+            caller_ns,
+            caller_class,
+            caller_env,
+        )?;
 
         if self.func_asts[best_idx].is_deleted {
             return Err(format!(
@@ -1550,6 +3559,518 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.get_or_queue_func_instance(best_idx, enclosing_class, &best_targs)
     }
 
+    /// Core SFINAE-aware, C++20 constraint-ordered overload resolver (purely side-effect-free on
+    /// `pending_func_queue` and `extern_funcs` so unevaluated `decltype`/`noexcept`/`requires` never
+    /// odr-use `std::declval` or bodyless SFINAE probe functions!).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn select_best_overload_candidate(
+        &mut self,
+        candidates: &[usize],
+        enclosing_class: Option<ClassId>,
+        allowed_ns: Option<&[Vec<String>]>,
+        explicit_raw_targs: Option<&[CxxTemplateArgExpr]>,
+        arg_tys: &[CxxType],
+        arg_is_lval: &[bool],
+        obj_allows_nonconst: bool,
+        caller_ns: &[String],
+        caller_class: Option<ClassId>,
+        caller_env: &TemplateSubstEnv,
+    ) -> Result<(usize, Vec<ConcreteTemplateArg>, CxxType, bool), String> {
+        struct ViableCand {
+            ast_idx: usize,
+            concrete_targs: Vec<ConcreteTemplateArg>,
+            exp_param_tys: Vec<CxxType>,
+            ret_ty: CxxType,
+            is_nothrow: bool,
+            total_cost: u32,
+            is_template: bool,
+            body_penalty: u8,
+        }
+        let mut viable_cands: Vec<ViableCand> = Vec::new();
+
+        for &ast_idx in candidates {
+            let ast = self.func_asts[ast_idx].clone();
+            if enclosing_class.is_none() && ast.enclosing_class.is_some() {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+            if let Some(ns_list) = allowed_ns
+                && !ns_list.iter().any(|n| n == &ast.ns_path)
+            {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+            if ast.tparams.is_empty() && explicit_raw_targs.is_some() {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+
+            let friend_cid = self.func_friend_class.get(&ast_idx).copied();
+            let type_ctx_class = enclosing_class.or(friend_cid);
+
+            let concrete_targs = if !ast.tparams.is_empty() {
+                let Some(deduced) = self.try_deduce_func_template_args(
+                    &ast,
+                    type_ctx_class,
+                    explicit_raw_targs,
+                    arg_tys,
+                    arg_is_lval,
+                    caller_ns,
+                    caller_class,
+                    caller_env,
+                ) else {
+                    {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+                };
+                deduced
+            } else {
+                Vec::new()
+            };
+
+            let mut env = if let Some(cid) = type_ctx_class {
+                self.classes[cid.0 as usize].subst_env.clone()
+            } else {
+                TemplateSubstEnv::default()
+            };
+            if !ast.tparams.is_empty()
+                && self
+                    .bind_template_params_with_packs(&ast.tparams, &concrete_targs, &mut env)
+                    .is_err()
+            {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+
+            if !self.check_type_param_constraints(&ast.tparams, &ast.ns_path, type_ctx_class, &env)
+            {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+            if let Some(ref req_e) = ast.requires_clause
+                && !self.eval_constraint_satisfied(req_e, &ast.ns_path, type_ctx_class, &env)
+            {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+
+            let mut exp_param_tys = Vec::new();
+            let mut exp_param_names = Vec::new();
+            let mut min_required = 0usize;
+            let mut ok_params = true;
+            for p in &ast.params {
+                if p.is_pack {
+                    let Ok(arity) = self.determine_param_pack_arity(&p.ty, &env) else {
+                        ok_params = false;
+                        break;
+                    };
+                    let mut pvars = Vec::with_capacity(arity);
+                    for k in 0..arity {
+                        let sub = self.subst_type_pack_elem(&p.ty, k, &env);
+                        let Ok(raw_t) =
+                            self.resolve_type_expr(&sub, &ast.ns_path, type_ctx_class, &env)
+                        else {
+                            ok_params = false;
+                            break;
+                        };
+                        let Ok(t) = Self::normalize_fn_param_type(raw_t) else {
+                            ok_params = false;
+                            break;
+                        };
+                        let enm = format!("__pack_{}_{}", p.name, k);
+                        pvars.push(enm.clone());
+                        exp_param_names.push(enm);
+                        exp_param_tys.push(t);
+                        min_required += 1;
+                    }
+                    env.pack_vars.insert(p.name.clone(), pvars);
+                } else {
+                    let Ok(raw_t) =
+                        self.resolve_type_expr(&p.ty, &ast.ns_path, type_ctx_class, &env)
+                    else {
+                        ok_params = false;
+                        break;
+                    };
+                    let Ok(t) = Self::normalize_fn_param_type(raw_t) else {
+                        ok_params = false;
+                        break;
+                    };
+                    if p.default.is_none() {
+                        min_required += 1;
+                    }
+                    exp_param_names.push(p.name.clone());
+                    exp_param_tys.push(t);
+                }
+            }
+            if !ok_params || arg_tys.len() < min_required {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+            if !ast.is_c_variadic && arg_tys.len() > exp_param_tys.len() {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+
+            let ret_ty = match &ast.ret_ty {
+                CxxTypeExpr::Auto | CxxTypeExpr::AutoConstrained(_) => {
+                    let Some(ref body) = ast.body else {
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+                    };
+                    let Ok(deduced) = self.deduce_auto_return_type(
+                        body,
+                        &exp_param_names,
+                        &exp_param_tys,
+                        &ast.ns_path,
+                        type_ctx_class,
+                        &env,
+                        false,
+                    ) else {
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+                    };
+                    if let CxxTypeExpr::AutoConstrained(cqn) = &ast.ret_ty {
+                        let mut full_qn = cqn.clone();
+                        let d_arg = CxxTemplateArgExpr::Type(self.cxx_type_to_expr(&deduced));
+                        let last = full_qn.segments.last_mut().unwrap();
+                        match &mut last.1 {
+                            Some(existing) => existing.insert(0, d_arg),
+                            None => last.1 = Some(vec![d_arg]),
+                        }
+                        if !self
+                            .try_eval_concept_id(&full_qn, &ast.ns_path, type_ctx_class, &env)
+                            .and_then(|r| r.ok())
+                            .unwrap_or(false)
+                        {
+                            {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+                        }
+                    }
+                    deduced
+                }
+                CxxTypeExpr::DecltypeAuto => {
+                    let Some(ref body) = ast.body else {
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+                    };
+                    let Ok(deduced) = self.deduce_auto_return_type(
+                        body,
+                        &exp_param_names,
+                        &exp_param_tys,
+                        &ast.ns_path,
+                        type_ctx_class,
+                        &env,
+                        true,
+                    ) else {
+                        {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+                    };
+                    deduced
+                }
+                other_ret => {
+                    let params: HashMap<String, CxxType> = exp_param_names
+                        .iter()
+                        .cloned()
+                        .zip(exp_param_tys.iter().cloned())
+                        .collect();
+                    let saved = self.fn_param_scope.replace((type_ctx_class, params));
+                    let resolved = self.resolve_type_expr(
+                        other_ret,
+                        &ast.ns_path,
+                        type_ctx_class,
+                        &env,
+                    );
+                    self.fn_param_scope = saved;
+                    let resolved = match resolved {
+                        Ok(r) => r,
+                        Err(e) => {
+                            super::types::sfinae_trace(|| {
+                                format!("candidate `{}`: return type substitution failed: {e}", ast.name)
+                            });
+                            continue;
+                        }
+                    };
+                    resolved
+                }
+            };
+
+            let mut total_cost = 0u32;
+            let mut viable = true;
+            for (i, aty) in arg_tys.iter().enumerate() {
+                if i < exp_param_tys.len() {
+                    let is_lv = arg_is_lval.get(i).copied().unwrap_or(false);
+                    if let Some(c) = self.conversion_cost(aty, is_lv, &exp_param_tys[i]) {
+                        total_cost += c;
+                    } else {
+                        viable = false;
+                        break;
+                    }
+                } else {
+                    total_cost += ELLIPSIS_CONVERSION_COST;
+                }
+            }
+            if !viable {
+                {
+                    super::types::sfinae_trace(|| {
+                        format!("candidate `{}` discarded at overload.rs:{}", ast.name, line!())
+                    });
+                    continue;
+                }
+            }
+
+            let is_nothrow = if let Some(ref ne_e) = ast.noexcept_expr {
+                let locals = env.to_constexpr_locals();
+                self.eval_cxx_constexpr(ne_e, &ast.ns_path, type_ctx_class, &env, &locals)
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(ast.is_noexcept)
+            } else {
+                ast.is_noexcept
+            };
+
+            let is_template = !ast.tparams.is_empty();
+            let body_penalty =
+                u8::from(ast.body.is_none() && !ast.is_pure_virtual && !ast.is_deleted);
+            viable_cands.push(ViableCand {
+                ast_idx,
+                concrete_targs,
+                exp_param_tys,
+                ret_ty,
+                is_nothrow,
+                total_cost,
+                is_template,
+                body_penalty,
+            });
+        }
+
+        if viable_cands.is_empty() {
+            let sample_name = candidates
+                .first()
+                .map(|&i| self.func_asts[i].name.as_str())
+                .unwrap_or("<unknown>");
+            return Err(format!(
+                "no matching C++ function overload for `{sample_name}` with {} arguments",
+                arg_tys.len()
+            ));
+        }
+
+        // `[over.ics.rank]/3.2.6`: reference binding with less cv-qualification (`T&` vs `const T&`,
+        // including the implicit object parameter `C&` vs `const C&` on non-const objects!) wins
+        // when conversion costs tie!
+        let ref_cv_strictly_better = |a: &ViableCand, b: &ViableCand| -> bool {
+            let mut any_better = false;
+            if enclosing_class.is_some() && obj_allows_nonconst {
+                let fa = &self.func_asts[a.ast_idx];
+                let fb = &self.func_asts[b.ast_idx];
+                if !fa.is_static && !fb.is_static {
+                    if fa.is_const_method && !fb.is_const_method {
+                        return false;
+                    }
+                    if !fa.is_const_method && fb.is_const_method {
+                        any_better = true;
+                    }
+                }
+            }
+            for (i, &is_lv) in arg_is_lval.iter().enumerate() {
+                if !is_lv {
+                    continue;
+                }
+                let (Some(pa), Some(pb)) = (a.exp_param_tys.get(i), b.exp_param_tys.get(i)) else {
+                    continue;
+                };
+                if let (CxxType::LValueRef(ia), CxxType::LValueRef(ib)) = (pa, pb)
+                    && ia.unqualified() == ib.unqualified()
+                {
+                    let ca = u8::from(ia.is_const_qualified())
+                        + u8::from(ia.is_volatile_qualified()) * 2;
+                    let cb = u8::from(ib.is_const_qualified())
+                        + u8::from(ib.is_volatile_qualified()) * 2;
+                    if (ca & !cb) != 0 {
+                        return false;
+                    }
+                    if ca != cb && (cb & !ca) != 0 {
+                        any_better = true;
+                    }
+                }
+            }
+            any_better
+        };
+
+        // Pairwise ISO C++ `[over.match.best]` comparison: returns `Ordering::Less` when `a` beats `b`.
+        let compare_cands = |a: &ViableCand, b: &ViableCand| -> Option<std::cmp::Ordering> {
+            if a.total_cost != b.total_cost {
+                return Some(a.total_cost.cmp(&b.total_cost));
+            }
+            let a_ref_better = ref_cv_strictly_better(a, b);
+            let b_ref_better = ref_cv_strictly_better(b, a);
+            match (a_ref_better, b_ref_better) {
+                (true, false) => return Some(std::cmp::Ordering::Less),
+                (false, true) => return Some(std::cmp::Ordering::Greater),
+                _ => {}
+            }
+            if a.is_template != b.is_template {
+                return Some(a.is_template.cmp(&b.is_template));
+            }
+            if a.is_template && b.is_template {
+                let a_ge_b = self.func_template_at_least_as_specialized(
+                    a.ast_idx,
+                    b.ast_idx,
+                    arg_tys.len(),
+                );
+                let b_ge_a = self.func_template_at_least_as_specialized(
+                    b.ast_idx,
+                    a.ast_idx,
+                    arg_tys.len(),
+                );
+                match (a_ge_b, b_ge_a) {
+                    (true, false) => return Some(std::cmp::Ordering::Less),
+                    (false, true) => return Some(std::cmp::Ordering::Greater),
+                    _ => {}
+                }
+            }
+            let a_sub_b = self.func_constraints_subsume(a.ast_idx, b.ast_idx);
+            let b_sub_a = self.func_constraints_subsume(b.ast_idx, a.ast_idx);
+            match (a_sub_b, b_sub_a) {
+                (true, false) => return Some(std::cmp::Ordering::Less),
+                (false, true) => return Some(std::cmp::Ordering::Greater),
+                _ => {}
+            }
+            None
+        };
+
+        let is_same_redecl = |a: &ViableCand, b: &ViableCand| -> bool {
+            let fa = &self.func_asts[a.ast_idx];
+            let fb = &self.func_asts[b.ast_idx];
+            fa.ns_path == fb.ns_path
+                && fa.enclosing_class == fb.enclosing_class
+                && fa.name == fb.name
+                && fa.is_const_method == fb.is_const_method
+                && fa.ref_qual == fb.ref_qual
+                && fa.tparams.len() == fb.tparams.len()
+                && fa.params.len() == fb.params.len()
+                && a.exp_param_tys == b.exp_param_tys
+                && fa
+                    .params
+                    .iter()
+                    .zip(fb.params.iter())
+                    .all(|(pa, pb)| pa.ty == pb.ty && pa.is_pack == pb.is_pack)
+                && fa.requires_clause == fb.requires_clause
+                && fa
+                    .tparams
+                    .iter()
+                    .zip(fb.tparams.iter())
+                    .all(|(ta, tb)| match (ta, tb) {
+                        (
+                            CxxTemplateParam::Type {
+                                is_pack: pa,
+                                constraint: ca,
+                                ..
+                            },
+                            CxxTemplateParam::Type {
+                                is_pack: pb,
+                                constraint: cb,
+                                ..
+                            },
+                        ) => pa == pb && ca == cb,
+                        (
+                            CxxTemplateParam::NonType {
+                                is_pack: pa,
+                                ty: tya,
+                                ..
+                            },
+                            CxxTemplateParam::NonType {
+                                is_pack: pb,
+                                ty: tyb,
+                                ..
+                            },
+                        ) => pa == pb && tya == tyb,
+                        _ => false,
+                    })
+        };
+
+        let winner_pos = (0..viable_cands.len()).find(|&i| {
+            (0..viable_cands.len()).all(|j| {
+                if i == j {
+                    return true;
+                }
+                match compare_cands(&viable_cands[i], &viable_cands[j]) {
+                    Some(std::cmp::Ordering::Less) => true,
+                    Some(_) => false,
+                    None => {
+                        is_same_redecl(&viable_cands[i], &viable_cands[j])
+                            && (viable_cands[i].body_penalty < viable_cands[j].body_penalty
+                                || (viable_cands[i].body_penalty == viable_cands[j].body_penalty
+                                    && i < j))
+                    }
+                }
+            })
+        });
+
+        let Some(w) = winner_pos else {
+            let sample_name = self.func_asts[viable_cands[0].ast_idx].name.as_str();
+            return Err(format!(
+                "ambiguous C++ function overload for `{sample_name}` with {} arguments",
+                arg_tys.len()
+            ));
+        };
+        let win = viable_cands.swap_remove(w);
+        Ok((win.ast_idx, win.concrete_targs, win.ret_ty, win.is_nothrow))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_deduce_func_template_args(
         &mut self,
@@ -1557,6 +4078,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         enclosing_class: Option<ClassId>,
         explicit_raw_targs: Option<&[CxxTemplateArgExpr]>,
         arg_tys: &[CxxType],
+        arg_is_lval: &[bool],
         caller_ns: &[String],
         caller_class: Option<ClassId>,
         caller_env: &TemplateSubstEnv,
@@ -1631,19 +4153,25 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     && !env.type_packs.contains_key(&pack_tp_name)
                 {
                     let mut deduced_pack = Vec::with_capacity(slice.len());
-                    for actual_arg in slice {
+                    for (k_off, actual_arg) in slice.iter().enumerate() {
+                        let is_lv = arg_is_lval.get(call_i + k_off).copied().unwrap_or(false);
+                        let ded_arg = if is_lv {
+                            CxxType::LValueRef(Box::new(actual_arg.non_ref().clone()))
+                        } else {
+                            actual_arg.clone()
+                        };
                         let mut tmp = TemplateSubstEnv::default();
                         let single_tp = vec![CxxTemplateParam::Type {
                             name: pack_tp_name.clone(),
                             is_pack: false,
                             default: None,
+                            constraint: None,
                         }];
-                        let stripped_pat = strip_ref_const_for_deduction(&pdecl.ty, actual_arg);
-                        let _ = self.unify_type_pattern(
+                        self.deduce_single_param_type(
                             &ast.ns_path,
                             &single_tp,
-                            &stripped_pat.0,
-                            &stripped_pat.1,
+                            &pdecl.ty,
+                            &ded_arg,
                             &mut tmp,
                         );
                         deduced_pack.push(
@@ -1662,11 +4190,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                     return None;
                 }
+                let ded_arg = if arg_is_lval.get(call_i).copied().unwrap_or(false) {
+                    CxxType::LValueRef(Box::new(arg_tys[call_i].non_ref().clone()))
+                } else {
+                    arg_tys[call_i].clone()
+                };
                 self.deduce_single_param_type(
                     &ast.ns_path,
                     &ast.tparams,
                     &pdecl.ty,
-                    &arg_tys[call_i],
+                    &ded_arg,
                     &mut env,
                 );
                 call_i += 1;
@@ -1700,6 +4233,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     name,
                     is_pack: false,
                     default,
+                    ..
                 } => {
                     if let Some(t) = env.types.get(name).cloned() {
                         out.push(ConcreteTemplateArg::Type(t));
@@ -1719,17 +4253,18 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     is_pack: false,
                     default,
                 } => {
-                    if let Some(&(bty, val)) = env.nttps.get(name) {
+                    let p_ty = self
+                        .resolve_type_expr(p_ty_e, &ast.ns_path, enclosing_class, &env)
+                        .ok()?;
+                    let bty = match *p_ty.unqualified() {
+                        CxxType::Builtin(b) => b,
+                        CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
+                        _ => BuiltinType::Int,
+                    };
+                    if let Some(&(_, val)) = env.nttps.get(name) {
+                        env.nttps.insert(name.clone(), (bty, val));
                         out.push(ConcreteTemplateArg::Int { ty: bty, val });
                     } else if let Some(def_e) = default {
-                        let p_ty = self
-                            .resolve_type_expr(p_ty_e, &ast.ns_path, enclosing_class, &env)
-                            .unwrap_or_else(|_| CxxType::i32_ty());
-                        let bty = match *p_ty.unqualified() {
-                            CxxType::Builtin(b) => b,
-                            CxxType::Enum(eid) => self.enums[eid.0 as usize].underlying_ty,
-                            _ => BuiltinType::Int,
-                        };
                         let locals = env.to_constexpr_locals();
                         let val = self
                             .eval_cxx_constexpr(def_e, &ast.ns_path, enclosing_class, &env, &locals)
@@ -1776,7 +4311,22 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             | CxxTypeExpr::RValueRef(i)
             | CxxTypeExpr::Array(i, _)
             | CxxTypeExpr::PackExpand(i)
-            | CxxTypeExpr::UnderlyingType(i) => Self::find_type_pack_name_in_param(i, tparams),
+            | CxxTypeExpr::UnderlyingType(i)
+            | CxxTypeExpr::TypeTransform { arg: i, .. } => {
+                Self::find_type_pack_name_in_param(i, tparams)
+            }
+            CxxTypeExpr::MemberPtr {
+                class_ty,
+                member_ty,
+            } => Self::find_type_pack_name_in_param(class_ty, tparams)
+                .or_else(|| Self::find_type_pack_name_in_param(member_ty, tparams)),
+            CxxTypeExpr::Function { ret, params, .. } => {
+                Self::find_type_pack_name_in_param(ret, tparams).or_else(|| {
+                    params
+                        .iter()
+                        .find_map(|p| Self::find_type_pack_name_in_param(p, tparams))
+                })
+            }
             _ => None,
         }
     }
@@ -1789,6 +4339,39 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         arg_ty: &CxxType,
         env: &mut TemplateSubstEnv,
     ) {
+        if let CxxTypeExpr::RValueRef(inner_pat) = param_pat
+            && let CxxTypeExpr::Named(qn) = inner_pat.as_ref()
+            && let Some(tp_name) = qn.as_single_ident()
+            && tparams.iter().any(
+                |p| matches!(p, CxxTemplateParam::Type { name, is_pack: false, .. } if name == tp_name),
+            )
+            && arg_ty.is_lvalue_ref()
+        {
+            env.types
+                .entry(tp_name.to_string())
+                .or_insert_with(|| arg_ty.clone());
+            return;
+        }
+        if let CxxTypeExpr::LValueRef(inner_pat) = param_pat
+            && matches!(
+                inner_pat.as_ref(),
+                CxxTypeExpr::Array(_, _) | CxxTypeExpr::Const(_)
+            )
+            && matches!(arg_ty.non_ref().unqualified(), CxxType::Array(_, _))
+        {
+            let mut p_unqual = inner_pat.as_ref();
+            while let CxxTypeExpr::Const(i) | CxxTypeExpr::Volatile(i) = p_unqual {
+                p_unqual = i;
+            }
+            let _ = self.unify_type_pattern(
+                fn_ns,
+                tparams,
+                p_unqual,
+                arg_ty.non_ref().unqualified(),
+                env,
+            );
+            return;
+        }
         let (pat, act) = strip_ref_const_for_deduction(param_pat, arg_ty);
         let _ = self.unify_type_pattern(fn_ns, tparams, &pat, &act, env);
     }
