@@ -181,6 +181,7 @@ pub(crate) struct DeviceCore {
 impl Drop for DeviceCore {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.device.device_wait_idle();
             self.device.destroy_device(None);
         }
     }
@@ -621,6 +622,10 @@ impl VulkanComputeEngine {
                 .device
                 .create_fence(&vk::FenceCreateInfo::default(), None)
                 .map_err(|e| format!("vkCreateFence failed: {e}"))?;
+            let fence = OwnedFence {
+                core: Arc::clone(&core),
+                handle: raw_fence,
+            };
 
             Ok(Self {
                 probe: probe.clone(),
@@ -628,10 +633,7 @@ impl VulkanComputeEngine {
                     queue,
                     _cmd_pool: cmd_pool,
                     cmd_buf,
-                    fence: OwnedFence {
-                        core: Arc::clone(&core),
-                        handle: raw_fence,
-                    },
+                    fence,
                     upload_arena: None,
                     readback_arena: None,
                     spine_arena: None,

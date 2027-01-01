@@ -1443,6 +1443,11 @@ pub fn emit_fused_tile_spirv(stage: FusedTileStage, cfg: FusedTileConfig) -> Vec
 
 /// Process-wide `FxHashMap`-backed cache of emitted tile-summary fused frontend SPIR-V 1.6 modules.
 pub fn cached_fused_tile_spirv(stage: FusedTileStage, cfg: FusedTileConfig) -> Arc<[u32]> {
+    assert!(
+        cfg.is_valid(),
+        "FusedTileConfig::words_per_thread must be 1, 2 or 4 (got {})",
+        cfg.words_per_thread
+    );
     static CACHE: OnceLock<Mutex<FxHashMap<(FusedTileStage, FusedTileConfig), Arc<[u32]>>>> =
         OnceLock::new();
     let mutex = CACHE.get_or_init(|| Mutex::new(FxHashMap::default()));

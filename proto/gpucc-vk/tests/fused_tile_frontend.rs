@@ -60,6 +60,7 @@ fn pure_sandbox() -> bool {
 fn expect_dual_default_icds() -> bool {
     std::path::Path::new("/dev/nvidia0").exists()
         && !pure_sandbox()
+        && std::env::var_os("VULKAN_LIB").is_none()
         && std::env::var_os("VK_DRIVER_FILES").is_none()
         && std::env::var_os("VK_ICD_FILENAMES").is_none()
 }

@@ -26,8 +26,15 @@ use gpucc_ir::lexer::{DfaEndo, LexState, TokKind, lex_source, scan_lexical_state
 use gpucc_ir::liveness::LivenessTransfer;
 use gpucc_ir::{EmitOptions, TargetArch, compile_pipeline, emit_target_artifact_with_backend};
 use gpucc_vk::wave_batch::AdaptiveWaveEngine;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Process-local lock serializing independent `VkInstance` lifecycles in this test binary.
+static VK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_vk_test() -> MutexGuard<'static, ()> {
+    VK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 // ============================================================================
 // Corpora (copied from gpucc-ir's tests so both crates compile the same programs)
@@ -303,6 +310,7 @@ const FUSED_HAL_TEST: &str = "fused_multi_tu_frontend_wave_through_hal_is_bit_ex
 fn expect_dual_default_icds() -> bool {
     std::path::Path::new("/dev/nvidia0").exists()
         && SelectionEnv::from_process_env().forbids_vulkan().is_none()
+        && std::env::var_os("VULKAN_LIB").is_none()
         && std::env::var_os("VK_DRIVER_FILES").is_none()
         && std::env::var_os("VK_ICD_FILENAMES").is_none()
 }
@@ -409,6 +417,7 @@ fn assert_same_artifacts(corpus: &Corpus, label: &str, got: &[Vec<u8>], referenc
 
 #[test]
 fn compiled_artifacts_are_byte_identical_across_backends() {
+    let _vk_guard = lock_vk_test();
     let par = ParallelCpuBackend::default();
     let hybrid_cpu = cpu_only_hybrid();
     // Default grain policy: exactly what `select_backend()` would hand the compiler.
@@ -602,6 +611,7 @@ fn replay_tu(hal: &HybridBackend, src: &str) -> u64 {
 
 #[test]
 fn pass_scans_replayed_on_vulkan_match_the_cpu_passes() {
+    let _vk_guard = lock_vk_test();
     let devices = device_backends(everything_on_gpu());
     if devices.is_empty() {
         eprintln!("SKIP {REPLAY_TEST}: no Vulkan device under test");
@@ -738,6 +748,7 @@ fn check_all_monoids(label: &str, hal: &HybridBackend) -> u64 {
 
 #[test]
 fn randomized_typed_scans_match_sequential_on_every_backend() {
+    let _vk_guard = lock_vk_test();
     for (name, hal) in device_backends(everything_on_gpu()) {
         let scans = check_all_monoids(&name, &hal);
         let stats = hal.stats();
@@ -759,6 +770,7 @@ fn randomized_typed_scans_match_sequential_on_every_backend() {
 
 #[test]
 fn fallback_routes_are_exact_and_counted_per_monoid() {
+    let _vk_guard = lock_vk_test();
     let grain = GrainPolicy::Fixed(GrainTable::uniform(1_000));
     let mut backends = device_backends(grain);
     let forced_cpu = HalConfig {
@@ -877,6 +889,7 @@ fn monoid_classes_track_gpucc_ir_type_names() {
 /// Which backend operations each corpus drives through `ComputeBackend`, by monoid.
 #[test]
 fn trait_path_census_of_the_compile_pipeline() {
+    let _vk_guard = lock_vk_test();
     let mut backends = device_backends(GrainPolicy::default());
     backends.truncate(1);
     if backends.is_empty() {
@@ -932,6 +945,7 @@ fn trait_path_census_of_the_compile_pipeline() {
 
 #[test]
 fn fused_multi_tu_frontend_wave_through_hal_is_bit_exact() {
+    let _vk_guard = lock_vk_test();
     let mut big_tu = Vec::with_capacity(20_000);
     for i in 0..400usize {
         big_tu.extend_from_slice(
@@ -1050,6 +1064,7 @@ fn fused_multi_tu_frontend_wave_through_hal_is_bit_exact() {
 
 #[test]
 fn concurrent_typed_scans_share_one_engine_and_stay_exact() {
+    let _vk_guard = lock_vk_test();
     fn assert_shareable<T: Send + Sync + Clone + ComputeBackend>() {}
     assert_shareable::<HybridBackend>();
 
@@ -1093,6 +1108,7 @@ fn concurrent_typed_scans_share_one_engine_and_stay_exact() {
 
 #[test]
 fn select_backend_follows_the_environment_and_device_rules() {
+    let _vk_guard = lock_vk_test();
     let env = SelectionEnv::from_process_env();
     let backend = select_backend();
     println!("select_backend(): {}", backend.describe());
@@ -1198,11 +1214,16 @@ fn find_lavapipe_icd() -> Option<String> {
 /// pick lavapipe.
 #[test]
 fn lavapipe_only_process_via_vk_icd_filenames() {
+    let _vk_guard = lock_vk_test();
     if std::env::var_os(CHILD_ENV).is_some() {
         return;
     }
     if let Some(var) = SelectionEnv::from_process_env().forbids_vulkan() {
         eprintln!("SKIP lavapipe-only child: {var} is set");
+        return;
+    }
+    if gpucc_vk::device::VulkanInstance::new().is_err() {
+        eprintln!("SKIP lavapipe-only child: Vulkan 1.4 loader unavailable");
         return;
     }
     let Some(icd) = find_lavapipe_icd() else {
@@ -1230,6 +1251,7 @@ fn lavapipe_only_process_via_vk_icd_filenames() {
 /// in-place scans from eight threads at once must not raise a single finding.
 #[test]
 fn typed_scans_are_clean_under_khronos_validation() {
+    let _vk_guard = lock_vk_test();
     if std::env::var_os(CHILD_ENV).is_some() {
         return;
     }

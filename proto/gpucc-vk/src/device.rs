@@ -21,7 +21,11 @@ pub const MIN_REQUIRED_PUSH_CONSTANTS_BYTES: u32 = {
     (if a > b { a } else { b }) as u32
 };
 
-/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES = 55` (`vulkan_core.h` 1.4).
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES = 55` (`vulkan_core.h` 1.4.363.0).
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES: vk::StructureType =
+    vk::StructureType::from_raw(55);
+
+/// `VkPhysicalDeviceVulkan14Features` (`vulkan_core.h` 1.4.363.0).
 ///
 /// `ash 0.38` was generated from `vk.xml 1.3.281`; defining the core Vulkan 1.4 feature struct
 /// directly lets `VK_API_VERSION_1_4` devices query and enable `maintenance5` without any KHR
@@ -54,12 +58,49 @@ pub struct PhysicalDeviceVulkan14Features {
     pub push_descriptor: vk::Bool32,
 }
 
-const _: () = assert!(std::mem::size_of::<PhysicalDeviceVulkan14Features>() == 104);
+const _: () = {
+    use std::mem::{align_of, offset_of, size_of};
+    assert!(size_of::<PhysicalDeviceVulkan14Features>() == 104);
+    assert!(align_of::<PhysicalDeviceVulkan14Features>() == 8);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, s_type) == 0);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, p_next) == 8);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, global_priority_query) == 16);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_subgroup_rotate) == 20);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_subgroup_rotate_clustered) == 24);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_float_controls2) == 28);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, shader_expect_assume) == 32);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, rectangular_lines) == 36);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, bresenham_lines) == 40);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, smooth_lines) == 44);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, stippled_rectangular_lines) == 48);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, stippled_bresenham_lines) == 52);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, stippled_smooth_lines) == 56);
+    assert!(
+        offset_of!(
+            PhysicalDeviceVulkan14Features,
+            vertex_attribute_instance_rate_divisor
+        ) == 60
+    );
+    assert!(
+        offset_of!(
+            PhysicalDeviceVulkan14Features,
+            vertex_attribute_instance_rate_zero_divisor
+        ) == 64
+    );
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, index_type_uint8) == 68);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, dynamic_rendering_local_read) == 72);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, maintenance5) == 76);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, maintenance6) == 80);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, pipeline_protected_access) == 84);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, pipeline_robustness) == 88);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, host_image_copy) == 92);
+    assert!(offset_of!(PhysicalDeviceVulkan14Features, push_descriptor) == 96);
+};
 
 impl Default for PhysicalDeviceVulkan14Features {
     fn default() -> Self {
         let mut s: Self = unsafe { std::mem::zeroed() };
-        s.s_type = vk::StructureType::from_raw(55);
+        s.s_type = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES;
         s
     }
 }
@@ -204,12 +245,27 @@ impl PhysicalDeviceProbe {
 }
 
 fn load_vulkan_entry() -> Result<(ash::Entry, String), String> {
-    if let Ok(env_lib) = std::env::var("VULKAN_LIB") {
-        let trimmed = env_lib.trim();
-        if !trimmed.is_empty() {
-            return match unsafe { ash::Entry::load_from(trimmed) } {
-                Ok(entry) => Ok((entry, trimmed.to_string())),
-                Err(e) => Err(format!("Failed to load VULKAN_LIB `{trimmed}`: {e}")),
+    if let Some(env_lib) = std::env::var_os("VULKAN_LIB") {
+        let is_blank = env_lib
+            .to_str()
+            .is_some_and(|s| s.trim().is_empty())
+            || env_lib.is_empty();
+        if !is_blank {
+            return match env_lib.to_str() {
+                Some(utf8) => {
+                    let trimmed = utf8.trim();
+                    match unsafe { ash::Entry::load_from(trimmed) } {
+                        Ok(entry) => Ok((entry, trimmed.to_string())),
+                        Err(e) => Err(format!("Failed to load VULKAN_LIB `{trimmed}`: {e}")),
+                    }
+                }
+                None => match unsafe { ash::Entry::load_from(&env_lib) } {
+                    Ok(entry) => Ok((entry, env_lib.to_string_lossy().into_owned())),
+                    Err(e) => Err(format!(
+                        "Failed to load VULKAN_LIB `{}`: {e}",
+                        env_lib.to_string_lossy()
+                    )),
+                },
             };
         }
     }
