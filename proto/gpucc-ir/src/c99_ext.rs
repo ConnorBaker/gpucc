@@ -1145,13 +1145,6 @@ pub(crate) fn apply_transparent_union(
     alias: bool,
     types: &mut HirTypeTable,
 ) -> Result<TypeId, String> {
-    let HirType::Struct(sid) = *types.get(ty) else {
-        return Ok(ty);
-    };
-    let def = &types.structs[sid.0 as usize];
-    if !def.is_union {
-        return Ok(ty);
-    }
     let mut i = start;
     while i < end {
         if let Some(after) = crate::simd::is_gnu_attribute_at(src, tokens, dyck, i) {
@@ -1163,6 +1156,13 @@ pub(crate) fn apply_transparent_union(
                         "transparent_union" | "__transparent_union__"
                     )
             }) {
+                let HirType::Struct(sid) = *types.get(ty) else {
+                    return Err("transparent_union requires a union type".into());
+                };
+                let def = &types.structs[sid.0 as usize];
+                if !def.is_union {
+                    return Err("transparent_union requires a union type".into());
+                }
                 if def.fields.is_empty()
                     || !def.bitfields.is_empty()
                     || def
@@ -3805,7 +3805,7 @@ fn infer_stmt_expr_type_unevaluated(
 
 /// Infer the C type of an unevaluated `sizeof(expr)` / `__alignof__(expr)` operand inside a
 /// compile-time constant expression (e.g. `sizeof(kWords) / sizeof(kWords[0])`, `sizeof(*ptr)`).
-fn infer_const_sizeof_expr_type(
+pub(crate) fn infer_const_sizeof_expr_type(
     src: &str,
     tokens: &TokTable,
     dyck: &DyckTree,
@@ -5514,10 +5514,10 @@ fn parse_one_global(
     let mut incomplete = false;
     if let Some(elem_ty) = decl.unsized_array_elem {
         if let Some(eq) = eq_pos {
-            let len = if let Some((start, brace, false)) =
-                compound_init_span(tokens, dyck, eq + 1, semi)
+            let len = if let Some(span) = compound_init_span(tokens, dyck, eq + 1, semi)
+                && span.address.is_none()
             {
-                let lit = compound_init_type(src, tokens, dyck, start, brace, types)?;
+                let lit = compound_init_type(src, tokens, dyck, span.ty_start, span.brace, types)?;
                 let HirType::Array { len, .. } = *types.get(lit) else {
                     return Err("array initializer requires an array compound literal".into());
                 };
@@ -5869,7 +5869,7 @@ fn resolve_const_designator_chain(
                 let HirType::Array { elem, len } = *types.get(ty) else {
                     return Err("`[idx]` designator used on non-array type".to_string());
                 };
-                if idx_val < 0 || idx_val as u32 >= len {
+                if idx_val < 0 || idx_val >= i64::from(len) {
                     return Err(format!(
                         "array designator index {idx_val} out of bounds 0..{len}"
                     ));
@@ -6088,6 +6088,14 @@ pub fn is_empty_brace_initializer(tokens: &TokTable, dyck: &DyckTree, start: usi
         && dyck.match_idx[start] as usize == start + 1
 }
 
+struct CompoundInitSpan {
+    ty_start: usize,
+    brace: usize,
+    /// For `&` expressions, the trailing `.field` / `[index]` selectors, if any.
+    /// An empty range addresses the whole literal; `None` means no `&`.
+    address: Option<std::ops::Range<usize>>,
+}
+
 /// Recognize a whole `(T){...}` initializer before brace elision flattens
 /// its destination to scalar leaves. Parentheses around the literal are OK.
 fn compound_init_span(
@@ -6095,30 +6103,50 @@ fn compound_init_span(
     dyck: &DyckTree,
     mut start: usize,
     mut end: usize,
-) -> Option<(usize, usize, bool)> {
-    let mut addr = false;
-    while start < end {
-        if tokens.kinds[start] == TokKind::Amp && !addr {
-            addr = true;
-            start += 1;
-        } else if tokens.kinds[start] == TokKind::LParen {
-            let rp = dyck.match_idx[start] as usize;
-            if rp + 1 == end {
-                start += 1;
-                end -= 1;
-            } else if rp + 1 < end
-                && tokens.kinds[rp + 1] == TokKind::LBrace
-                && dyck.match_idx[rp + 1] as usize == end - 1
+) -> Option<CompoundInitSpan> {
+    let strip_parens = |start: &mut usize, end: &mut usize| {
+        while *start < *end
+            && tokens.kinds[*start] == TokKind::LParen
+            && dyck.match_idx[*start] as usize == *end - 1
+        {
+            *start += 1;
+            *end -= 1;
+        }
+    };
+    strip_parens(&mut start, &mut end);
+    let mut address = None;
+    if start < end && tokens.kinds[start] == TokKind::Amp {
+        start += 1;
+        strip_parens(&mut start, &mut end);
+        // Keep `&(T[]){...}[i].field` anchored to the full unnamed array.
+        let tail = end;
+        while end > start {
+            if tokens.kinds[end - 1] == TokKind::RBracket {
+                end = dyck.match_idx[end - 1] as usize;
+            } else if end >= start + 2
+                && tokens.kinds[end - 1] == TokKind::Ident
+                && tokens.kinds[end - 2] == TokKind::Dot
             {
-                return Some((start + 1, rp + 1, addr));
+                end -= 2;
             } else {
                 break;
             }
-        } else {
-            break;
         }
+        address = Some(end..tail);
+        strip_parens(&mut start, &mut end);
     }
-    None
+    if start >= end || tokens.kinds[start] != TokKind::LParen {
+        return None;
+    }
+    let brace = dyck.match_idx[start] as usize + 1;
+    (brace < end
+        && tokens.kinds[brace] == TokKind::LBrace
+        && dyck.match_idx[brace] as usize == end - 1)
+        .then_some(CompoundInitSpan {
+            ty_start: start + 1,
+            brace,
+            address,
+        })
 }
 
 /// Parse the compound literal's type, completing an omitted outer array
@@ -6184,11 +6212,12 @@ fn pack_const_initializer(
     if start >= end {
         return Ok(());
     }
-    if let Some((ty_start, brace, addr)) = compound_init_span(tokens, dyck, start, end) {
-        let lit = compound_init_type(src, tokens, dyck, ty_start, brace, types)?;
+    if let Some(span) = compound_init_span(tokens, dyck, start, end) {
+        let brace = span.brace;
+        let lit = compound_init_type(src, tokens, dyck, span.ty_start, brace, types)?;
         let after = dyck.match_idx[brace] as usize + 1;
         // GNU C permits direct initialization from a same-type compound literal.
-        if !addr && types.same_c_type(ty, lit) {
+        if span.address.is_none() && types.same_c_type(ty, lit) {
             return pack_const_initializer(
                 src, tokens, dyck, brace, after, ty, byte_off, types, buf, relocs, strs,
             );
@@ -6196,11 +6225,22 @@ fn pack_const_initializer(
         // Array-to-pointer decay (or explicit &): materialize distinct static
         // storage with its own alignment, bytes and nested data relocations.
         if matches!(types.get(ty), HirType::Ptr(_))
-            && (addr || matches!(types.get(lit), HirType::Array { .. }))
+            && (span.address.is_some() || matches!(types.get(lit), HirType::Array { .. }))
         {
             if !strs.file_scope {
                 return Err("address of block-scope compound literal is not constant".into());
             }
+            let addend = if let Some(range) = span.address {
+                let (_, place) = resolve_const_designator_chain(
+                    src, tokens, dyck, lit, 0, range.start, range.end, types,
+                )?;
+                let ConstInitPlace::Typed { byte_off, .. } = place else {
+                    return Err("cannot take the address of a bit-field".into());
+                };
+                byte_off as i64
+            } else {
+                0
+            };
             let size = types.size_of(lit);
             let mut bytes = vec![0; size as usize];
             let mut refs = Vec::new();
@@ -6211,7 +6251,7 @@ fn pack_const_initializer(
             relocs.push(DataReloc {
                 offset: byte_off as u64,
                 symbol: name.clone(),
-                addend: 0,
+                addend,
             });
             strs.literals.push(HirGlobalVar {
                 name,

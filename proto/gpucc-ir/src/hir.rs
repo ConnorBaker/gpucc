@@ -1584,6 +1584,21 @@ impl HirTypeTable {
         })
     }
 
+    fn is_integer(&self, id: TypeId) -> bool {
+        matches!(
+            self.get(id),
+            HirType::Bool
+                | HirType::I8
+                | HirType::U8
+                | HirType::I16
+                | HirType::U16
+                | HirType::I32
+                | HirType::U32
+                | HirType::I64
+                | HirType::U64
+        )
+    }
+
     pub fn is_float(&self, id: TypeId) -> bool {
         matches!(self.get(id), HirType::F32 | HirType::F64)
     }
@@ -9491,34 +9506,32 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 if let ExprNodeKind::Ident(bname) = &tree.kinds[callee_node as usize] {
                     match bname.as_str() {
                         "__builtin_types_compatible_p" => {
-                            let value = crate::c99_ext::eval_const_node(
-                                self.src,
-                                self.tokens,
-                                self.dyck,
-                                tree,
-                                node,
-                                self.ctx.types,
-                                &|_| None,
-                            )?
-                            .as_i64()?;
+                            let value = self.eval_scoped_constant(tree, node, scope)?.as_i64()?;
                             return Ok(self.push_op(HirOpKind::ConstInt(value), HirTypeTable::I32));
                         }
                         "__builtin_frame_address" | "__builtin_return_address" => {
                             if self.exec_space != ExecSpace::Host || arg_nodes.len() != 1 {
                                 return Err(format!("{bname} expects one argument in host code"));
                             }
-                            let level = crate::c99_ext::eval_const_node(
+                            let level = self.eval_scoped_constant(tree, arg_nodes[0], scope);
+                            let invalid = || format!("{bname} requires a constant integer level");
+                            let Ok(crate::c99_ext::ConstVal::Int { bits, .. }) = level else {
+                                return Err(invalid());
+                            };
+                            // Absolute pointer constants also use ConstVal::Int.
+                            let ty = crate::c99_ext::infer_const_sizeof_expr_type(
                                 self.src,
                                 self.tokens,
                                 self.dyck,
                                 tree,
                                 arg_nodes[0],
                                 self.ctx.types,
-                                &|_| None,
-                            );
-                            let Ok(crate::c99_ext::ConstVal::Int { bits, .. }) = level else {
-                                return Err(format!("{bname} requires a constant integer level"));
-                            };
+                                &|name| self.ctx.global_tys.get(name).copied(),
+                            )
+                            .map_err(|_| invalid())?;
+                            if !self.ctx.types.is_integer(ty) {
+                                return Err(invalid());
+                            }
                             // Higher frames may have been elided (including in foreign code).
                             // Never dereference a caller's potentially absent frame chain.
                             let kind = if bits != 0 {
@@ -9536,26 +9549,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                                 return Err("__builtin_constant_p expects 1 argument".to_string());
                             }
                             let is_c = Self::is_syntactic_const_expr(tree, arg_nodes[0])
-                                || crate::c99_ext::eval_const_node(
-                                    self.src,
-                                    self.tokens,
-                                    self.dyck,
-                                    tree,
-                                    arg_nodes[0],
-                                    self.ctx.types,
-                                    &|nm| {
-                                        self.lookup_local_binding(nm, scope)
-                                            .map(|r| match r {
-                                                Ok(s) => self.symbols[s.0 as usize].ty,
-                                                Err((_, ty)) => ty,
-                                            })
-                                            .or_else(|| self.lookup_global_or_extern(nm))
-                                    },
-                                )
-                                .ok()
-                                .is_some_and(|cv| {
-                                    !matches!(cv, crate::c99_ext::ConstVal::SymAddr { .. })
-                                });
+                                || self
+                                    .eval_scoped_constant(tree, arg_nodes[0], scope)
+                                    .ok()
+                                    .is_some_and(|cv| {
+                                        !matches!(cv, crate::c99_ext::ConstVal::SymAddr { .. })
+                                    });
                             return Ok(self.push_op(
                                 HirOpKind::ConstInt(i64::from(is_c)),
                                 HirTypeTable::I32,
@@ -9567,23 +9566,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                                     "__builtin_choose_expr expects 3 arguments".to_string()
                                 );
                             }
-                            let cond_val = crate::c99_ext::eval_const_node(
-                                self.src,
-                                self.tokens,
-                                self.dyck,
-                                tree,
-                                arg_nodes[0],
-                                self.ctx.types,
-                                &|nm| {
-                                    self.lookup_local_binding(nm, scope)
-                                        .map(|r| match r {
-                                            Ok(s) => self.symbols[s.0 as usize].ty,
-                                            Err((_, ty)) => ty,
-                                        })
-                                        .or_else(|| self.lookup_global_or_extern(nm))
-                                },
-                            )?
-                            .truthy();
+                            let cond_val = self
+                                .eval_scoped_constant(tree, arg_nodes[0], scope)?
+                                .truthy();
                             let chosen = if cond_val { arg_nodes[1] } else { arg_nodes[2] };
                             return self.lower_cartesian_node(tree, chosen, scope);
                         }
@@ -9924,19 +9909,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     } else {
                         default_variadic_arg_type(arg_ty)
                     };
-                    let is_scalar_int = matches!(
-                        self.ctx.types.get(arg_ty),
-                        HirType::Bool
-                            | HirType::I8
-                            | HirType::U8
-                            | HirType::I16
-                            | HirType::U16
-                            | HirType::I32
-                            | HirType::U32
-                            | HirType::I64
-                            | HirType::U64
-                    );
-                    if Some(target_pty) == dim3_tid && is_scalar_int {
+                    if Some(target_pty) == dim3_tid && self.ctx.types.is_integer(arg_ty) {
                         coerced_args.push(self.construct_dim3_temp(&[arg_op], scope)?);
                     } else if idx < expected_param_tys.len() {
                         coerced_args.push(self.coerce_call_arg(
@@ -9983,6 +9956,32 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 ))
             }
         }
+    }
+
+    // Resolve objects in lexical scope: otherwise the constant evaluator treats an
+    // unbound name as a function address and can fold e.g. `!n` to integer zero.
+    fn eval_scoped_constant(
+        &self,
+        tree: &ExprCartesianTree,
+        node: u32,
+        scope: HirScopeId,
+    ) -> Result<crate::c99_ext::ConstVal, String> {
+        crate::c99_ext::eval_const_node(
+            self.src,
+            self.tokens,
+            self.dyck,
+            tree,
+            node,
+            self.ctx.types,
+            &|name| {
+                self.lookup_local_binding(name, scope)
+                    .map(|r| match r {
+                        Ok(s) => self.symbols[s.0 as usize].ty,
+                        Err((_, ty)) => ty,
+                    })
+                    .or_else(|| self.lookup_global_or_extern(name))
+            },
+        )
     }
 
     fn is_syntactic_const_expr(tree: &ExprCartesianTree, node: u32) -> bool {
@@ -12205,18 +12204,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         if a == HirTypeTable::VOID || b == HirTypeTable::VOID)
                 }),
                 // Only integer constant zero is a null pointer constant.
-                _ if matches!(
-                    crate::c99_ext::eval_const_node(
-                        self.src,
-                        self.tokens,
-                        self.dyck,
-                        tree,
-                        node,
-                        types,
-                        &|_| None,
-                    ),
-                    Ok(crate::c99_ext::ConstVal::Int { bits: 0, .. })
-                ) =>
+                _ if types.is_integer(arg)
+                    && matches!(
+                        self.eval_scoped_constant(tree, node, scope),
+                        Ok(crate::c99_ext::ConstVal::Int { bits: 0, .. })
+                    ) =>
                 {
                     fields.iter().position(|&(_, ty)| {
                         matches!(types.get(ty), HirType::Ptr(_) | HirType::FnPtr(_))
