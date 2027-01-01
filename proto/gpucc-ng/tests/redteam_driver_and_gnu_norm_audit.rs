@@ -30,7 +30,7 @@
 //!      (never retroactively poisoning earlier libraries!), `-shared -fPIC`, and non-zero exit
 //!      status on syntax errors, undefined symbols, and missing CLI option arguments.
 
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;

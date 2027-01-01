@@ -9,3 +9,6 @@ license = "MIT OR Apache-2.0"
 gpucc-preproc = { path = "../gpucc-preproc" }
 gpucc-ir = { path = "../gpucc-ir" }
 rustc-hash.workspace = true
+
+[dev-dependencies]
+gpucc-codegen = { path = "../gpucc-codegen" }

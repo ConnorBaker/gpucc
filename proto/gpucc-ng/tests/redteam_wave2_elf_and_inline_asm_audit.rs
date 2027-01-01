@@ -14,7 +14,7 @@
 //!   aligned top-level `asm` `.rodata` padding & relocation accuracy, `static` C function/global
 //!   `STB_LOCAL` binding, and multi-block numeric local labels (`1:` / `1f` / `1b`).
 
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;

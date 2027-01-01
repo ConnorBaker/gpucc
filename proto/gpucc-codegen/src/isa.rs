@@ -96,9 +96,6 @@ pub enum IsaId {
     Spirv16,
 }
 
-/// Target family names, shared with the existing ABI descriptor interface.
-pub use IsaId as IsaKind;
-
 /// Stack-frame prologue/addressing discipline used by [`crate::regalloc::plan_stack_frame`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameModel {

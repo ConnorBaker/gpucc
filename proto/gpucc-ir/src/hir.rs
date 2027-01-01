@@ -2227,6 +2227,201 @@ pub struct HirInlineAsm {
     pub clobbers: Vec<String>,
 }
 
+fn skip_c_string_encoding_prefix(bytes: &[u8], i: usize) -> usize {
+    let rem = &bytes[i..];
+    if rem.starts_with(b"u8\"") || rem.starts_with(b"u8R\"(") {
+        i + 2
+    } else if matches!(rem.first(), Some(b'L' | b'u' | b'U'))
+        && (rem.get(1) == Some(&b'"') || rem.get(1..4) == Some(b"R\"("))
+    {
+        i + 1
+    } else {
+        i
+    }
+}
+
+/// Decode asm templates while the original token boundaries are available, before HIR
+/// construction. This avoids re-lexing and matching already-decoded templates by function name.
+/// Unescape one or more C Phase-5/6 concatenated string literal segments (`"seg1" /*...*/ "seg2"`
+/// or `R"delim(...)delim"`) in a single state-machine pass: `\"` inside a literal unescapes to `"`,
+/// while an unescaped `"` closes the current literal and scans whitespace/comments to the next `"`.
+pub(crate) fn repair_hir_c_inline_asm_templates(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        i = skip_c_string_encoding_prefix(bytes, i);
+        if i >= bytes.len() {
+            break;
+        }
+        // C++11 / GNU raw string literal `R"delim(...)delim"`
+        if bytes[i] == b'R'
+            && bytes.get(i + 1) == Some(&b'"')
+            && let Some(rel_lp) = bytes[i + 2..].iter().position(|&b| b == b'(')
+        {
+            let delim = &bytes[i + 2..i + 2 + rel_lp];
+            let body_start = i + 2 + rel_lp + 1;
+            let mut end_pat = Vec::with_capacity(delim.len() + 2);
+            end_pat.push(b')');
+            end_pat.extend_from_slice(delim);
+            end_pat.push(b'"');
+            if let Some(rel_end) = bytes[body_start..]
+                .windows(end_pat.len())
+                .position(|w| w == end_pat.as_slice())
+            {
+                buf.extend_from_slice(&bytes[body_start..body_start + rel_end]);
+                i = body_start + rel_end + end_pat.len();
+                continue;
+            }
+        }
+        if bytes[i] != b'"' {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            } else if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        i += 1; // opening `"`
+        while i < bytes.len() && bytes[i] != b'"' {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i + 1] == b'\r' && bytes.get(i + 2) == Some(&b'\n') {
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                match bytes[i] {
+                    b'n' => {
+                        buf.push(b'\n');
+                        i += 1;
+                    }
+                    b't' => {
+                        buf.push(b'\t');
+                        i += 1;
+                    }
+                    b'r' => {
+                        buf.push(b'\r');
+                        i += 1;
+                    }
+                    b'a' => {
+                        buf.push(0x07);
+                        i += 1;
+                    }
+                    b'b' => {
+                        buf.push(0x08);
+                        i += 1;
+                    }
+                    b'f' => {
+                        buf.push(0x0c);
+                        i += 1;
+                    }
+                    b'v' => {
+                        buf.push(0x0b);
+                        i += 1;
+                    }
+                    b'e' | b'E' => {
+                        buf.push(0x1b);
+                        i += 1;
+                    }
+                    b'\\' => {
+                        buf.push(b'\\');
+                        i += 1;
+                    }
+                    b'"' => {
+                        buf.push(b'"');
+                        i += 1;
+                    }
+                    b'\'' => {
+                        buf.push(b'\'');
+                        i += 1;
+                    }
+                    b'?' => {
+                        buf.push(b'?');
+                        i += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let mut val = (bytes[i] - b'0') as u32;
+                        i += 1;
+                        for _ in 0..2 {
+                            if i < bytes.len() && (b'0'..=b'7').contains(&bytes[i]) {
+                                val = (val << 3) | ((bytes[i] - b'0') as u32);
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        buf.push((val & 0xff) as u8);
+                    }
+                    b'x' => {
+                        i += 1;
+                        let mut val = 0u32;
+                        let mut saw = false;
+                        while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                            let d = (bytes[i] as char).to_digit(16).unwrap_or(0);
+                            val = (val << 4) | d;
+                            saw = true;
+                            i += 1;
+                        }
+                        if saw {
+                            buf.push((val & 0xff) as u8);
+                        } else {
+                            buf.push(b'x');
+                        }
+                    }
+                    b'u' | b'U' => {
+                        let digits = if bytes[i] == b'U' { 8 } else { 4 };
+                        if i + digits < bytes.len()
+                            && bytes[i + 1..=i + digits].iter().all(|c| c.is_ascii_hexdigit())
+                        {
+                            let hex_s = std::str::from_utf8(&bytes[i + 1..=i + digits]).unwrap_or("0");
+                            if let Ok(cp) = u32::from_str_radix(hex_s, 16)
+                                && let Some(ch) = char::from_u32(cp)
+                            {
+                                let mut tmp = [0u8; 4];
+                                buf.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
+                                i += 1 + digits;
+                                continue;
+                            }
+                        }
+                        buf.push(bytes[i]);
+                        i += 1;
+                    }
+                    other => {
+                        buf.push(other);
+                        i += 1;
+                    }
+                }
+            } else {
+                buf.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1; // closing `"`
+        }
+    }
+
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => e.into_bytes().into_iter().map(|b| b as char).collect(),
+    }
+}
+
 /// Top-level CUDA `__constant__` variable declaration.
 #[derive(Clone, Debug)]
 pub struct HirConstantVar {
@@ -2343,8 +2538,7 @@ pub struct HirModule {
     pub constant_vars: Vec<HirConstantVar>,
     pub has_cuda_launches: bool,
     pub monomorph_stats: MonomorphStats,
-    /// Emit `.eh_frame` unwind tables for host functions (C++ translation units: an exception
-    /// thrown by a callee must be able to unwind through every frame).
+    /// Host functions must permit exceptions to unwind through every frame.
     pub unwind_tables: bool,
     pub symbol_aliases: Vec<HirSymbolAlias>,
     pub sym_visibilities: std::collections::HashMap<String, SymVisibility>,

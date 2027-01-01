@@ -1,7 +1,7 @@
 //! Exhaustive algebraic property tests & adversarial red-team verification for all 5 monoids
 //! and parallel scan backends (`SequentialBackend`, `ParallelCpuBackend`, Blelloch tree scan).
 
-use gpucc_algebra::LexEndo16;
+use gpucc_algebra::{LexEndo16, LivenessTransfer, VRegBitSet};
 use gpucc_ir::algebra::{
     blelloch_tree_exclusive_scan, ComputeBackend, Monoid, Opposite, ParallelCpuBackend,
     SequentialBackend,
@@ -18,8 +18,7 @@ use gpucc_ir::layout_euler::{
     align_up, build_euler_tour, layout_struct, AffineAlign, EulerMonoid, NO_NODE,
 };
 use gpucc_ir::lexer::{TokKind, lex_endo_from_window, lex_source, scan_lexical_states};
-use gpucc_ir::liveness::{linear_scan_alloc, LivenessTransfer, VRegBitSet};
-use gpucc_ir::mir::lower_hir_to_mir;
+use gpucc_ir::mir::{compute_mir_liveness, lower_hir_to_mir};
 
 /// Deterministic xorshift64 PRNG (zero external crate dependencies).
 struct Rng(u64);
@@ -580,7 +579,8 @@ fn pass5_liveness_semiring_laws_and_loop_backedge_preservation() {
     let hir = lower_sources_to_hir(&[("loop.c", loop_src)], &backend).unwrap();
     let mir = lower_hir_to_mir(&hir, &backend);
     let func = &mir.funcs[0];
-    let liveness = func.liveness.as_ref().expect("liveness computed");
+    let liveness = compute_mir_liveness(func, &backend);
+    assert_eq!(liveness, compute_mir_liveness(func, &SequentialBackend));
 
     // In `lower_hir_func`, symbols 0 and 1 are parameters `n` (vreg 0) and `x` (vreg 1).
     // Block 0 = entry, Block 1 = while header, Block 2 = while body (with backedge -> Block 1), Block 3 = exit.
@@ -605,20 +605,4 @@ fn pass5_liveness_semiring_laws_and_loop_backedge_preservation() {
         liveness.block_live_out[body_bb].contains(1),
         "`x` (vreg 1) must be live-out of while body via loop backedge"
     );
-
-    // Verify linear-scan register allocation never assigns `n` or `x`'s register to any loop-body temporary!
-    let plan = linear_scan_alloc(liveness, &[9, 10, 11, 12], &[19, 20], &[], &[]);
-    let loc_n = plan.locs[0];
-    let loc_x = plan.locs[1];
-    assert_ne!(loc_n, loc_x);
-
-    let body_start = func.blocks[body_bb].start_inst;
-    let body_end = body_start + func.blocks[body_bb].inst_len;
-    for inst in &func.insts[body_start as usize..body_end as usize] {
-        if inst.dst != u32::MAX && inst.dst != 0 && inst.dst != 1 {
-            let dst_loc = plan.locs[inst.dst as usize];
-            assert_ne!(dst_loc, loc_n, "loop temporary vreg {} clobbered `n`!", inst.dst);
-            assert_ne!(dst_loc, loc_x, "loop temporary vreg {} clobbered `x`!", inst.dst);
-        }
-    }
 }

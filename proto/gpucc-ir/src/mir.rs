@@ -5,9 +5,8 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::algebra::{ComputeBackend, SequentialBackend};
+use gpucc_algebra::{ComputeBackend, LivenessTransfer, Opposite, SequentialBackend, VRegBitSet};
 use crate::c99_ext::{bitfield_mask_u64, BitIntrinsicKind};
-use crate::elf_obj::EmbeddedFatbin;
 use crate::hir::{
     AapcsSmallRet, ExecSpace, HirBinOp, HirBitfieldDef, HirFunc, HirGlobalVar, HirLValue,
     HirInitFiniEntry, HirModule, HirOpId, HirOpKind, HirStmt, HirStmtId, HirSymId,
@@ -16,14 +15,14 @@ use crate::hir::{
     BITFIELD_MEMBER_FLAG, CASE_IS_LABEL_FLAG,
 };
 use crate::layout_euler::align_up;
-use crate::liveness::{
-    analyze_liveness_with_v128, LivenessBlock, LivenessResult, LivenessTransfer,
-};
 use crate::simd::{
     pack_shuffle32, pack_simd_lane_idx, pack_simd_op, HirSimdOp,
 };
 
 pub const NO_VREG: u32 = u32::MAX;
+
+/// Reserved prefix for translation-unit-local host inline assembly helper symbols.
+pub const HOST_INLINE_ASM_STUB_PREFIX: &str = "__gpucc_host_iasm_";
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,8 +244,8 @@ pub const ATOMIC_RMW_NAND: u16 = 6;
 pub const ATOMIC_RMW_CAS: u16 = 7;
 
 /// Host-only `StackAddr` selectors. Ordinary stack slots use `aux = 0`.
-pub(crate) const STACK_FRAME_ADDRESS: u16 = 1;
-pub(crate) const STACK_RETURN_ADDRESS: u16 = 2;
+pub const STACK_FRAME_ADDRESS: u16 = 1;
+pub const STACK_RETURN_ADDRESS: u16 = 2;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -661,7 +660,7 @@ impl MirInst {
         (
             uses,
             defs,
-            matches!(self.op, MirOp::Call | MirOp::CallIndirect | MirOp::EhPad),
+            matches!(self.op, MirOp::Call | MirOp::CallIndirect),
         )
     }
 }
@@ -723,7 +722,6 @@ pub struct MirFunc {
     pub insts: Vec<MirInst>,
     pub blocks: Vec<MirBlock>,
     pub call_symbols: Vec<String>,
-    pub liveness: Option<LivenessResult>,
     /// Parameter `0` is the hidden indirect-result (`sret`) buffer pointer: incoming in AAPCS64
     /// `x8` (explicit parameters still start at `x0`) or SysV AMD64 `%rdi`; the function returns
     /// that pointer (`%rax`, as SysV AMD64 §3.2.3 requires).
@@ -747,6 +745,16 @@ pub struct MirExtern {
     pub ret_struct_desc: Option<SmallStructRetDesc>,
 }
 
+/// CUDA device image and host registration metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmbeddedFatbin {
+    pub fatbin_bytes: Vec<u8>,
+    pub rdc: bool,
+    pub module_id: Option<String>,
+    pub wrapper_symbol: String,
+    pub global_wrapper: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct MirModule {
     pub funcs: Vec<MirFunc>,
@@ -765,53 +773,11 @@ pub struct MirModule {
     pub sym_visibilities: std::collections::HashMap<String, SymVisibility>,
     pub weak_externs: std::collections::HashSet<String>,
     pub embedded_fatbin: Option<EmbeddedFatbin>,
-    /// Emit `.eh_frame` unwind tables (and `.gcc_except_table` for functions with landing pads)
-    /// for the host functions of this module.
+    /// Host functions in this module require exception unwinding support.
     pub unwind_tables: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TlsModel {
-    LocalExec,
-    InitialExec,
-    Descriptor,
-}
-
 impl MirModule {
-    /// Select once per object, not per `SymbolAddr`. A PIC object may become a
-    /// dlopen'd DSO, even for internal definitions. The linker can relax the
-    /// descriptor sequence when this is actually an executable.
-    pub(crate) fn tls_models(&self, pic: bool) -> FxHashMap<&str, TlsModel> {
-        let mut models = FxHashMap::default();
-        for g in &self.globals {
-            if g.section.is_tls() {
-                let model = if pic {
-                    TlsModel::Descriptor
-                } else if g.section.is_extern() {
-                    TlsModel::InitialExec
-                } else {
-                    TlsModel::LocalExec
-                };
-                models.insert(g.name.as_str(), model);
-            }
-        }
-        // An alias is a definition even though its source declaration was extern.
-        if !models.is_empty() {
-            loop {
-                let count = models.len();
-                for alias in &self.symbol_aliases {
-                    if !alias.is_symver && let Some(&model) = models.get(alias.target_name.as_str()) {
-                        models.insert(alias.alias_name.as_str(), model);
-                    }
-                }
-                if count == models.len() {
-                    break;
-                }
-            }
-        }
-        models
-    }
-
     /// Deterministic 64-bit FNV-1a fingerprint of this module's code and `__constant__` data.
     ///
     /// Used to derive module-unique device symbols for `static __global__` kernels (see
@@ -905,7 +871,7 @@ pub struct SplitMirModules {
     pub device: MirModule,
 }
 
-/// Lower `HirModule` into optimized columnar `MirModule` with Pass 5 liveness intervals.
+/// Lower `HirModule` into optimized columnar `MirModule`.
 pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirModule {
     let externs: Vec<MirExtern> = hir
         .extern_funcs
@@ -6252,7 +6218,6 @@ fn flatten_blocks_into_mir_func(
         insts,
         blocks,
         call_symbols,
-        liveness: None,
         has_sret: false,
         ret_struct_desc: None,
         launch_bounds: None,
@@ -6763,7 +6728,6 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
         }
 
         if !any_pruned {
-            func.liveness = Some(liveness);
             return;
         }
 
@@ -6776,37 +6740,100 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
         }
         func.insts = flat;
     }
-
-    func.liveness = Some(compute_mir_liveness(func, backend));
 }
 
-pub fn compute_mir_liveness<B: ComputeBackend>(func: &MirFunc, backend: &B) -> LivenessResult {
-    let uses_defs: Vec<(Vec<u32>, Vec<u32>, bool)> =
-        func.insts.iter().map(|i| i.uses_and_defs()).collect();
-    let transfers: Vec<LivenessTransfer> = backend.parallel_map(uses_defs.len(), |idx| {
-        let (ref u, ref d, _) = uses_defs[idx];
-        LivenessTransfer::from_uses_defs(u, d)
+/// Target-independent sets for dead-instruction pruning. Kept only during the pass: a
+/// later transformation (including host/device splitting) may change the instructions.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MirLiveness {
+    pub block_live_in: Vec<VRegBitSet>,
+    pub block_live_out: Vec<VRegBitSet>,
+    pub inst_live_out: Vec<VRegBitSet>,
+}
+
+/// Solve backward `(Gen, Kill)` dataflow over the MIR CFG, including loop backedges.
+pub fn compute_mir_liveness<B: ComputeBackend>(func: &MirFunc, backend: &B) -> MirLiveness {
+    let mut transfers = backend.parallel_map(func.insts.len(), |i| {
+        let inst = &func.insts[i];
+        let (uses, n) = inst.inline_uses();
+        let defs = if inst.dst == NO_VREG {
+            &[][..]
+        } else {
+            std::slice::from_ref(&inst.dst)
+        };
+        LivenessTransfer::from_uses_defs(&uses[..n], defs)
     });
-    let blocks: Vec<LivenessBlock> = func
+    let range = |bb: &MirBlock| {
+        let start = bb.start_inst as usize;
+        start..start + bb.inst_len as usize
+    };
+    let is_pad: Vec<_> = func
         .blocks
         .iter()
-        .map(|b| LivenessBlock {
-            start_inst: b.start_inst as usize,
-            inst_len: b.inst_len as usize,
-            succs: b.succs.iter().map(|&s| s as usize).collect(),
-        })
+        .map(|bb| bb.inst_len != 0 && func.insts[bb.start_inst as usize].op == MirOp::EhPad)
         .collect();
-    let vreg_is_float: Vec<bool> = func.vreg_types.iter().map(|t| t.is_fp_or_simd()).collect();
-    let vreg_is_v128: Vec<bool> = func.vreg_types.iter().map(|t| t.is_v128()).collect();
-    analyze_liveness_with_v128(
-        &transfers,
-        &blocks,
-        func.vreg_types.len(),
-        &vreg_is_float,
-        &vreg_is_v128,
-        &uses_defs,
-        backend,
-    )
+    let mut summaries: Vec<_> = func
+        .blocks
+        .iter()
+        .map(|bb| backend.reduce(&transfers[range(bb)]))
+        .collect();
+    let mut block_live_in = vec![VRegBitSet::empty(); func.blocks.len()];
+    let mut block_live_out = vec![VRegBitSet::empty(); func.blocks.len()];
+    loop {
+        let mut changed = false;
+        for (b, bb) in func.blocks.iter().enumerate().rev() {
+            let mut out = VRegBitSet::empty();
+            let mut exceptional = VRegBitSet::empty();
+            for &succ in &bb.succs {
+                let s = succ as usize;
+                out.bit_or_assign(&block_live_in[s]);
+                if is_pad[s] {
+                    exceptional.bit_or_assign(&block_live_in[s]);
+                }
+            }
+            // A throwing call does not define its normal result. Generate the pad's live-in
+            // at the call itself, so neither this definition nor a later one hides an older
+            // value needed on unwind. Sets only grow during fixed-point iteration.
+            if exceptional != VRegBitSet::empty() {
+                for i in range(bb) {
+                    if matches!(func.insts[i].op, MirOp::Call | MirOp::CallIndirect) {
+                        transfers[i].gen_use.bit_or_assign(&exceptional);
+                    }
+                }
+                summaries[b] = backend.reduce(&transfers[range(bb)]);
+            }
+            let input = summaries[b].apply(&out);
+            if input != block_live_in[b] {
+                block_live_in[b] = input;
+                changed = true;
+            }
+            block_live_out[b] = out;
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // A reversed exclusive scan in the opposite monoid gives the transfer *after*
+    // each instruction. Only live-out is needed to decide whether its result is dead.
+    let mut inst_live_out = vec![VRegBitSet::empty(); func.insts.len()];
+    for (b, bb) in func.blocks.iter().enumerate() {
+        let rev: Vec<_> = transfers[range(bb)]
+            .iter()
+            .rev()
+            .cloned()
+            .map(Opposite)
+            .collect();
+        let suffixes = backend.exclusive_scan(&rev);
+        for (i, suffix) in range(bb).rev().zip(suffixes) {
+            inst_live_out[i] = suffix.0.apply(&block_live_out[b]);
+        }
+    }
+    MirLiveness {
+        block_live_in,
+        block_live_out,
+        inst_live_out,
+    }
 }
 
 fn fold_int_binop(op: MirOp, ty: MirType, a: i64, b: i64) -> Option<i64> {

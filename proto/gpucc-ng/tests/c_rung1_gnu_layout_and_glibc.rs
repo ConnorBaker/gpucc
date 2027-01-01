@@ -12,7 +12,7 @@
 //! - `_Float128` / `_Float64x` are `long double` (16 bytes), never a silent `double`;
 //! - `long double` arithmetic is accepted for AArch64 (binary128) and rejected for x86-64 (x87).
 
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;

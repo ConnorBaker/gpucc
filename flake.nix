@@ -69,9 +69,8 @@
         };
 
         # Next-gen 100% libre FOSS (`MIT OR Apache-2.0`) Rust 2024 unified workspace (`./proto`):
-        # Builds `gpucc-ng`, `gpucc-ir`, `gpucc-ld`, and `gpucc-vk` with zero external crate
-        # dependencies and runs all 64 algebraic, linker, driver, and Mesa `lavapipe` Vulkan 1.4
-        # SPIR-V tests inside the pure Nix sandbox.
+        # Builds `gpucc-ng`, `gpucc-as`, `gpucc-ld`, and `gpucc-vk` and runs the workspace
+        # tests inside the pure Nix sandbox, including Mesa `lavapipe` Vulkan 1.4 tests.
         gpucc-proto = final.callPackage ./nix/gpucc-proto.nix { };
 
         gpucc-ng =
@@ -84,18 +83,6 @@
             ''
               mkdir -p $out/bin
               ln -s ${gpucc-proto}/bin/gpucc-ng $out/bin/gpucc-ng
-            '';
-
-        gpucc-ir =
-          final.runCommand "gpucc-ir-${gpucc-proto.version}"
-            {
-              meta = gpucc-proto.meta // {
-                mainProgram = "gpucc-ir";
-              };
-            }
-            ''
-              mkdir -p $out/bin
-              ln -s ${gpucc-proto}/bin/gpucc-ir $out/bin/gpucc-ir
             '';
 
         gpucc-ld =
@@ -135,8 +122,8 @@
             '';
 
         # 100% Native Clang-Free `gpucc-ng-cc`, `gpuccNgStdenv` (`gpucc-ng-stdenv`), and
-        # End-to-End Graduation Suite (driving `gpucc-preproc` + `gpucc-ir` + `gpucc-as` + `gpucc-ld`
-        # directly in-process!).
+        # End-to-End Graduation Suite (driving `gpucc-preproc`, `gpucc-ir`, `gpucc-codegen`,
+        # `gpucc-as`, and `gpucc-ld` directly in-process!).
         gpucc-ng-cc = final.callPackage ./nix/gpucc-ng-cc.nix {
           inherit gpucc-proto;
         };
@@ -172,7 +159,6 @@
             gpucc-gpu-test-pkg
             gpucc-proto
             gpucc-ng
-            gpucc-ir
             gpucc-ld
             gpucc-vk
             gpucc-as

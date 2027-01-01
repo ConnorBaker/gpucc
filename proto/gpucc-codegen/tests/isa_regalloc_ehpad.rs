@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::{
-    AARCH64_ISA, CfgBlock, EhPadPolicy, FrameModel, FrameRequest, InstLivenessSpec, NVPTX_ISA,
-    PhysLoc, PhysReg, RISCV64_ISA, StackSlotSpec, TargetIsa, VRegKind, X86_64_ISA, X86_64Isa,
-    aarch64_reg, allocate_registers, allocate_registers_with_policy, analyze_cfg_liveness,
-    analyze_cfg_liveness_with_backend, plan_stack_frame, x86_64_reg,
+use gpucc_codegen::isa::{
+    AARCH64_ISA, FrameModel, NVPTX_ISA, PhysReg, RISCV64_ISA, TargetIsa, VRegKind, X86_64_ISA,
+    X86_64Isa, aarch64_reg, x86_64_reg,
+};
+use gpucc_codegen::regalloc::{
+    CfgBlock, EhPadPolicy, FrameRequest, InstLivenessSpec, PhysLoc, StackSlotSpec,
+    allocate_registers, allocate_registers_with_policy, analyze_cfg_liveness,
+    analyze_cfg_liveness_with_backend, plan_stack_frame,
 };
 use gpucc_ehframe::{EhFrameBuilder, PrologueOffsets, parse_eh_frame};
 

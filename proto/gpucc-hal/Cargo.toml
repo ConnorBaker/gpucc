@@ -15,4 +15,5 @@ gpucc-vk = { path = "../gpucc-vk" }
 rayon.workspace = true
 
 [dev-dependencies]
+gpucc-codegen = { path = "../gpucc-codegen" }
 gpucc-ir = { path = "../gpucc-ir" }

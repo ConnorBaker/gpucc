@@ -10,7 +10,7 @@
 //! 5. `zstd` `DEBUG_STATIC_ASSERT` `sizeof(char[(c) ? 1 : -1])`, `__builtin_assume[_aligned]`, and CMake
 //!    `CMakeCXXCompilerId.cpp` / `CMakeCXXCompilerABI.cpp` binary `INFO:...` string embedding!
 
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;

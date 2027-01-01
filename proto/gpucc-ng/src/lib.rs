@@ -9,8 +9,8 @@
 //!   `Arc<HeaderCache>`, 5-tier `#include` / `#include_next` resolution, and `$O(1)$` MIOPT.
 //! - `gpucc-fe`: GNU C/C++/CUDA normalization directly over expanded preprocessing tokens.
 //! - `gpucc-ir`: 5-pass algebraic Flat-MLIR C11 & C++17/20 frontend/middle-end, cross-TU template
-//!   monomorphization, Host + `gpu.module` Device split, and `EM_AARCH64`, `EM_X86_64` (`-fPIC`),
-//!   and `PTX 8.0` emission.
+//!   monomorphization and Host + `gpu.module` Device split.
+//! - `gpucc-codegen`: `EM_AARCH64`, `EM_X86_64` (`-fPIC`) and `PTX 8.0` emission.
 //! - `gpucc-as`: Clean-room GNU-`as`-compatible `EM_AARCH64` & `EM_X86_64` assembler for `.s`,
 //!   preprocessed `.S`, top-level `asm("...")`, and host inline `asm(...)` templates.
 //! - `gpucc-ld`: Data-parallel algebraic ELF64 static, dynamic (`PT_INTERP`, PLT/GOT, `.gnu.hash`),
@@ -33,6 +33,14 @@ use std::time::Instant;
 use rayon::prelude::*;
 
 use gpucc_as::assemble_module;
+use gpucc_codegen::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
+use gpucc_codegen::host_inline_asm::{
+    apply_asm_symbol_renames, lower_tu_host_asm_module, map_as_arch,
+    prune_unreferenced_host_externs, synthesize_weak_cudart_registration_stub,
+};
+use gpucc_codegen::{
+    EmitOptions, emit_cuda_host_elf_with_asm, emit_target_artifact_with_asm_and_backend,
+};
 use gpucc_driver::{
     ContentDigest128, DepInclude, FatbinImage, FatbinImageKind, FatbinPackOptions, GencodeSpec,
     HostElfArch, LanguageFamily, NvccPhase, ParsedCommand, TargetArch as CliTargetArch,
@@ -42,19 +50,13 @@ use gpucc_driver::{
 use gpucc_fe::gnu_norm::{NormalizedIrSource, render_asm_tokens_to_text};
 use gpucc_fe::{Language, NormalizeOptions, SourceMap};
 use gpucc_ir::algebra::ParallelCpuBackend;
-use gpucc_ir::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
 };
 use gpucc_ir::hir::FrontendOptions;
-use gpucc_ir::host_inline_asm::{
-    apply_asm_symbol_renames, lower_tu_host_asm_module, map_as_arch,
-    prune_unreferenced_host_externs, synthesize_weak_cudart_registration_stub,
-};
 use gpucc_ir::{
-    CompiledPipeline, EmitOptions, TargetArch as IrTargetArch, compile_pipeline_for_target,
-    compile_pipeline_with_options, emit_cuda_host_elf_with_asm,
-    emit_target_artifact_with_asm_and_backend,
+    CompiledPipeline, TargetArch as IrTargetArch, compile_pipeline_for_target,
+    compile_pipeline_with_options,
 };
 use gpucc_ld::{
     IcfMode, InputSpec, LinkStats, MappedInput, SealedMemfd, link_input_specs_named,
@@ -740,7 +742,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     }
     if parsed.assemble_only && parsed.target != CliTargetArch::Nvptx64 {
         return Err(
-            "textual host `-S` emission is not supported (`gpucc-ir` emits ELF64 machine code directly; use `-c` or `--target=nvptx64`)"
+            "textual host `-S` emission is not supported (`gpucc-codegen` emits ELF64 machine code directly; use `-c` or `--target=nvptx64`)"
                 .to_string(),
         );
     }

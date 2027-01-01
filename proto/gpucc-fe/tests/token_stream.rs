@@ -2,16 +2,15 @@
 
 use std::path::Path;
 
+use gpucc_codegen::host_inline_asm::{
+    apply_asm_symbol_renames, lower_tu_host_asm_module, prune_unreferenced_host_externs,
+};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_asm_and_backend};
 use gpucc_fe::{
     Language, NormalizeOptions, NormalizedIrSource, normalize_gnu_c_source, normalize_token_stream,
 };
 use gpucc_ir::algebra::SequentialBackend;
-use gpucc_ir::host_inline_asm::{
-    apply_asm_symbol_renames, lower_tu_host_asm_module, prune_unreferenced_host_externs,
-};
-use gpucc_ir::{
-    EmitOptions, TargetArch, compile_pipeline_for_target, emit_target_artifact_with_asm_and_backend,
-};
+use gpucc_ir::{TargetArch, compile_pipeline_for_target};
 use gpucc_preproc::{LangMode, PpTokenKind, PreprocConfig, PreprocTarget, Preprocessor};
 
 fn preprocess(opts: NormalizeOptions) -> Preprocessor {
@@ -138,7 +137,7 @@ int test(int fd) {
         assert_eq!(direct, text);
         assert_eq!(direct.source.matches("__transparent_union__").count(), 4);
         assert_eq!(direct.source.matches("__aligned__(8)").count(), 2);
-        let elf = gpucc_ir::compile_to_target(
+        let elf = gpucc_codegen::compile_to_target(
             &[("socket.c", &direct.source)],
             target,
             &SequentialBackend,

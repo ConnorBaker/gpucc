@@ -9,7 +9,7 @@
 //! - TRAP 2: Full `gpucc-ng` (`gpucc-preproc` + `gnu_norm` + `gpucc-ir` + `gpucc-ld`) end-to-end
 //!   by-value packed structs + packed bitfields + packed `enum Tag` typedefs!
 
-#[path = "../../gpucc-ir/tests/common/mod.rs"]
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
 
 use std::fs;
