@@ -642,3 +642,58 @@ fn real_gcc16_stream_virtual_bases() {
         gcc16_available,
     );
 }
+
+#[test]
+fn pointer_qualification_conversions_and_partial_explicit_nttp_call_deduction() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        namespace cute {
+          template <int M, int N> struct Shape {};
+          template <int S0, int S1> struct Stride {};
+          template <typename Sh, typename St> struct Layout;
+          template <int M, int N, int S0, int S1>
+          struct Layout<Shape<M, N>, Stride<S0, S1>> {
+            int base;
+            constexpr Layout(int b = 0) : base(b) {}
+            constexpr int operator()(int r, int c) const { return base + r * S0 + c * S1; }
+          };
+          template <int M, int N, int K, typename T>
+          void gemm_tile(
+              const T* A,
+              const T* B,
+              T* C,
+              const Layout<Shape<M, K>, Stride<K, 1>>& layA,
+              const Layout<Shape<K, N>, Stride<1, K>>& layB,
+              const Layout<Shape<M, N>, Stride<N, 1>>& layC
+          ) {
+            for (int i = 0; i < M; ++i)
+              for (int j = 0; j < N; ++j)
+                for (int p = 0; p < K; ++p)
+                  C[layC(i, j)] += A[layA(i, p)] * B[layB(p, j)];
+          }
+        }
+        template <class T> int multi_ptr_ok(const T * const * p) { return **p; }
+        template <class T> int multi_ptr_probe(const T **, int) { return 1; }
+        int multi_ptr_probe(void *, long) { return 2; }
+        int main() {
+          int A[8] = {1,2,3,4, 2,1,0,3};
+          int B[12] = {1,2,0,1, 3,0,1,2, 1,1,2,1};
+          int C[6] = {0,0,0,0,0,0};
+          cute::Layout<cute::Shape<2,4>, cute::Stride<4,1>> layA(0);
+          cute::Layout<cute::Shape<4,3>, cute::Stride<1,4>> layB(0);
+          cute::Layout<cute::Shape<2,3>, cute::Stride<3,1>> layC(0);
+          cute::gemm_tile<2, 3, 4>(A, B, C, layA, layB, layC);
+          int v = 9;
+          int *pv = &v;
+          int **ppv = &pv;
+          printf("%d %d %d %d\n", C[0], C[5], multi_ptr_ok(ppv), multi_ptr_probe(ppv, 0));
+          return 0;
+        }
+    "#;
+    differential(
+        "ptr_qual_conv_deduction",
+        "ptr_qual_conv_deduction",
+        src,
+        Std::Cxx17,
+    );
+}

@@ -2945,7 +2945,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if !cv_ok {
                     return None;
                 }
-                if from_inner.unqualified() == to_inner.unqualified() {
+                if Self::ptr_qual_convertible(from_inner, to_inner) {
                     return Some(1);
                 }
                 if let (CxxType::Class(fcid), CxxType::Class(tcid)) =
@@ -3114,6 +3114,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             && from.is_volatile == to.is_volatile
             && from.ref_qual == to.ref_qual
             && (from.is_noexcept == to.is_noexcept || (from.is_noexcept && !to.is_noexcept))
+    }
+
+    fn ptr_qual_convertible(from_inner: &CxxType, to_inner: &CxxType) -> bool {
+        let cv_ok = (!from_inner.is_const_qualified() || to_inner.is_const_qualified())
+            && (!from_inner.is_volatile_qualified() || to_inner.is_volatile_qualified());
+        if !cv_ok {
+            return false;
+        }
+        if from_inner.unqualified() == to_inner.unqualified() {
+            return true;
+        }
+        if to_inner.is_const_qualified()
+            && let (CxxType::Ptr(f_sub), CxxType::Ptr(t_sub)) =
+                (from_inner.unqualified(), to_inner.unqualified())
+        {
+            return Self::ptr_qual_convertible(f_sub, t_sub);
+        }
+        false
     }
 
     fn try_conversion_op_cost(
@@ -4627,7 +4645,79 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             false
         } else {
-            self.unify_type_pattern(fn_ns, tparams, &pat, &act, env)
+            self.deduce_call_pattern_with_qual_conv(fn_ns, tparams, &pat, &act, false, env)
+        }
+    }
+
+    /// [temp.deduct.call]/4.2 + [conv.qual]: under pointer / pointer-to-member
+    /// indirections in call deduction, the parameter pointee may carry extra cv
+    /// qualifiers (provided every outer pointer level was `const` when adding
+    /// `const` deeper than the first pointer level).
+    fn deduce_call_pattern_with_qual_conv(
+        &self,
+        fn_ns: &[String],
+        tparams: &[CxxTemplateParam],
+        pat: &CxxTypeExpr,
+        act: &CxxType,
+        can_add_cv: bool,
+        env: &mut TemplateSubstEnv,
+    ) -> bool {
+        let mut p_cur = pat;
+        let mut a_cur = act.clone();
+        let mut had_const = false;
+        if can_add_cv {
+            loop {
+                match p_cur {
+                    CxxTypeExpr::Const(inner) => {
+                        had_const = true;
+                        p_cur = inner;
+                        a_cur = a_cur.strip_top_const().unwrap_or(a_cur);
+                    }
+                    CxxTypeExpr::Volatile(inner) => {
+                        p_cur = inner;
+                        a_cur = a_cur.strip_top_volatile().unwrap_or(a_cur);
+                    }
+                    CxxTypeExpr::Attributed { inner, .. } => {
+                        p_cur = inner;
+                    }
+                    _ => break,
+                }
+            }
+        }
+        match (p_cur, &a_cur) {
+            (CxxTypeExpr::Ptr(inner_p), CxxType::Ptr(inner_a)) => {
+                let next_can_add = if can_add_cv { had_const } else { true };
+                self.deduce_call_pattern_with_qual_conv(
+                    fn_ns,
+                    tparams,
+                    inner_p,
+                    inner_a,
+                    next_can_add,
+                    env,
+                )
+            }
+            (
+                CxxTypeExpr::MemberPtr {
+                    class_ty: cls_p,
+                    member_ty: mem_p,
+                },
+                CxxType::MemberPtr {
+                    class_ty: cls_a,
+                    member_ty: mem_a,
+                },
+            ) => {
+                let next_can_add = if can_add_cv { had_const } else { true };
+                self.unify_type_pattern(fn_ns, tparams, cls_p, cls_a, env)
+                    && self.deduce_call_pattern_with_qual_conv(
+                        fn_ns,
+                        tparams,
+                        mem_p,
+                        mem_a,
+                        next_can_add,
+                        env,
+                    )
+            }
+            _ => self.unify_type_pattern(fn_ns, tparams, p_cur, &a_cur, env),
         }
     }
 
