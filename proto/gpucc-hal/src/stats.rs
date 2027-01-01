@@ -18,7 +18,7 @@ use std::time::Duration;
 pub enum MonoidClass {
     /// Zero-copy `gpucc_algebra::LexEndo16` (or `gpucc_algebra::DfaEndo`), 16-state `u64` nibble endomorphism.
     LexEndo16,
-    /// `gpucc_ir::lexer::DfaEndo`, Pass 1 `[u8; 14]` lexical states.
+    /// `gpucc_ir::lexer::DfaEndo`, Pass 1 `[u8; 16]` lexical states.
     DfaEndo,
     /// Zero-copy `gpucc_algebra::AffineAlign`, Pass 4 struct/section layout.
     AffineAlign,

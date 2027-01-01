@@ -3,13 +3,13 @@
 //! Represents each source byte's lexical effect as a finite state transition
 //! table `[u8; N_STATES]` forming an associative endomorphism monoid `(S^S, o, id)`
 //! (`f.combine(g)` = `s -> g(f(s))`). Scanning the endomorphisms in parallel
-//! resolves lexical context across NormalCode, LineComment, BlockComment,
-//! BlockCommentStar, StringLit, StringEsc, RawString (`R"(...)"`), and CharLit,
+//! resolves lexical context across code, identifiers, pp-numbers, comments,
+//! string literals (including raw `R"(...)"`), and character literals,
 //! after which tokens are packed into a flat Structure-of-Arrays `TokTable`.
 
 use crate::algebra::{ComputeBackend, Monoid};
 
-pub const N_STATES: usize = 14;
+pub const N_STATES: usize = 16;
 
 /// Lexical DFA states resolved in parallel across raw C/CUDA source bytes.
 #[repr(u8)]
@@ -29,6 +29,8 @@ pub enum LexState {
     CharLit = 11,
     CharEsc = 12,
     LineCommentEsc = 13,
+    InIdentifier = 14,
+    InPpNumber = 15,
 }
 
 impl LexState {
@@ -49,9 +51,56 @@ impl LexState {
             11 => Self::CharLit,
             12 => Self::CharEsc,
             13 => Self::LineCommentEsc,
+            14 => Self::InIdentifier,
+            15 => Self::InPpNumber,
             _ => Self::NormalCode,
         }
     }
+
+    #[inline]
+    pub fn is_code_like(self) -> bool {
+        matches!(
+            self,
+            Self::NormalCode | Self::InIdentifier | Self::InPpNumber
+        )
+    }
+}
+
+#[inline]
+fn starts_identifier(b: u8) -> bool {
+    b.is_ascii_alphabetic() || matches!(b, b'_' | b'$')
+}
+
+#[inline]
+fn starts_number(b: u8, next: Option<u8>) -> bool {
+    b.is_ascii_digit() || (b == b'.' && next.is_some_and(|c| c.is_ascii_digit()))
+}
+
+/// C++14 [lex.ppnumber] / C23 §6.4.8 allow `'` followed by a digit *or*
+/// nondigit, even when the resulting pp-number is not a valid literal.
+#[inline]
+fn continues_number(b: u8, next: Option<u8>, next2: Option<u8>) -> bool {
+    match b {
+        // Preserve the existing `1...` integer/ellipsis boundary in both passes.
+        b'.' => next != Some(b'.'),
+        b'_' => true,
+        b'\'' if next.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_') => true,
+        // Keep misplaced/trailing quotes (`1''0`, `1'.5`, `1'`) for a numeric
+        // diagnostic, but not an actual character literal like `'{'` or `'\n'`.
+        b'\'' => next == Some(b'\'') || (next != Some(b'\\') && next2 != Some(b'\'')),
+        _ => b.is_ascii_alphanumeric(),
+    }
+}
+
+/// A pp-number consumes an exponent sign even before we know the literal's
+/// radix. But in `0x1'e+'5'`, `'e` is one separator/nondigit production:
+/// the `+` is an operator and the next quote starts a character literal.
+#[inline]
+fn pp_number_sign(src: &[u8], i: usize) -> bool {
+    matches!(src[i], b'+' | b'-')
+        && i > 0
+        && matches!(src[i - 1], b'e' | b'E' | b'p' | b'P')
+        && (i < 2 || src[i - 2] != b'\'')
 }
 
 /// Finite transformation monoid element in `S^S` (`[u8; N_STATES]`).
@@ -90,31 +139,45 @@ impl DfaEndo {
         LexState::from_u8(self.table[state as usize])
     }
 
-    /// Build the state transition endomorphism for byte `i` of `src` using `O(1)` local lookahead.
+    /// Build the state transition endomorphism for byte `i` of `src` using an `O(1)` local window.
     pub fn from_window(src: &[u8], i: usize) -> Self {
         let b = src[i];
         let next = src.get(i + 1).copied();
         let next2 = src.get(i + 2).copied();
-        Self::from_bytes(b, next, next2)
+        let mut action = Self::from_bytes(b, next, next2);
+        if pp_number_sign(src, i) {
+            action.table[LexState::InPpNumber as usize] = LexState::InPpNumber as u8;
+        }
+        action
     }
 
     pub fn from_bytes(b: u8, next: Option<u8>, next2: Option<u8>) -> Self {
         let mut t = [0u8; N_STATES];
 
-        // 0: NormalCode (`#` preprocessor directives enter LineComment immediately so apostrophes
-        // like `#warning Don't` never poison CharLit/StringLit, and respect `\`+`\n` line splicing!)
-        t[LexState::NormalCode as usize] = if (b == b'/' && next == Some(b'/')) || b == b'#' {
-            LexState::LineComment as u8
-        } else if b == b'/' && next == Some(b'*') {
-            LexState::BlockCommentOpen as u8
-        } else if b == b'R' && next == Some(b'"') && next2 == Some(b'(') {
-            LexState::RawStringOpen1 as u8
-        } else if b == b'"' {
-            LexState::StringLit as u8
-        } else if b == b'\'' {
-            LexState::CharLit as u8
+        // Code-like states share comment, directive and literal openers. In
+        // particular the `8` in `u8'x'` continues an identifier, not a number,
+        // and `R"(` after an encoding prefix still opens a raw string.
+        let code = match b {
+            b'#' => LexState::LineComment,
+            b'/' if next == Some(b'/') => LexState::LineComment,
+            b'/' if next == Some(b'*') => LexState::BlockCommentOpen,
+            b'R' if next == Some(b'"') && next2 == Some(b'(') => LexState::RawStringOpen1,
+            b'"' => LexState::StringLit,
+            b'\'' => LexState::CharLit,
+            _ if starts_number(b, next) => LexState::InPpNumber,
+            _ if starts_identifier(b) => LexState::InIdentifier,
+            _ => LexState::NormalCode,
+        };
+        t[LexState::NormalCode as usize] = code as u8;
+        t[LexState::InIdentifier as usize] = if b.is_ascii_digit() {
+            LexState::InIdentifier as u8
         } else {
-            LexState::NormalCode as u8
+            code as u8
+        };
+        t[LexState::InPpNumber as usize] = if continues_number(b, next, next2) {
+            LexState::InPpNumber as u8
+        } else {
+            code as u8
         };
 
         // 1: LineComment (supports `\` + `\n` and `\` + `\r\n` C Phase-2 line splicing!)
@@ -362,7 +425,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
 
     let mut i = 0usize;
     while i < n {
-        if states[i] != LexState::NormalCode {
+        if !states[i].is_code_like() {
             i += 1;
             continue;
         }
@@ -371,7 +434,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
         let next = bytes.get(i + 1).copied();
         let next2 = bytes.get(i + 2).copied();
 
-        // Whitespace and `\`+`\n` / `\`+`\r\n` line continuations in NormalCode
+        // Whitespace and `\`+`\n` / `\`+`\r\n` line continuations in code
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -385,10 +448,10 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             continue;
         }
 
-        // Preprocessor directive `#...` or line/block comment: jump across all non-NormalCode bytes resolved by Pass 1!
+        // Preprocessor directive `#...` or line/block comment: skip the body resolved by Pass 1.
         if b == b'#' || (b == b'/' && (next == Some(b'/') || next == Some(b'*'))) {
             i += 1;
-            while i < n && states[i] != LexState::NormalCode {
+            while i < n && !states[i].is_code_like() {
                 i += 1;
             }
             continue;
@@ -398,7 +461,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
         if b == b'R' && next == Some(b'"') && next2 == Some(b'(') {
             let start = i;
             i += 1;
-            while i < n && states[i] != LexState::NormalCode {
+            while i < n && !states[i].is_code_like() {
                 i += 1;
             }
             table.push(
@@ -414,7 +477,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
         if b == b'"' {
             let start = i;
             i += 1;
-            while i < n && states[i] != LexState::NormalCode {
+            while i < n && !states[i].is_code_like() {
                 i += 1;
             }
             // C99 §5.1.1.2 translation phase 6: adjacent string literals (`"ab" "cd"`, possibly split
@@ -438,7 +501,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
         if b == b'\'' {
             let start = i;
             i += 1;
-            while i < n && states[i] != LexState::NormalCode {
+            while i < n && !states[i].is_code_like() {
                 i += 1;
             }
             table.push(TokKind::CharLit, start, i - start, TOK_FLAG_LITERAL);
@@ -477,7 +540,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             let start = i;
             let quote_b = bytes[i + plen];
             i += plen + 1;
-            while i < n && states[i] != LexState::NormalCode {
+            while i < n && !states[i].is_code_like() {
                 i += 1;
             }
             if quote_b == b'\'' {
@@ -506,12 +569,12 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
         }
 
         // Identifiers & keywords
-        if b.is_ascii_alphabetic() || b == b'_' {
+        if starts_identifier(b) {
             let start = i;
             i += 1;
             while i < n
-                && states[i] == LexState::NormalCode
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                && states[i].is_code_like()
+                && (starts_identifier(bytes[i]) || bytes[i].is_ascii_digit())
             {
                 i += 1;
             }
@@ -521,96 +584,33 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
             continue;
         }
 
-        // Leading-dot floating literal (e.g. `.5`, `.25f`, `.125e-3`)
-        if b == b'.' && next.map(|c| c.is_ascii_digit()).unwrap_or(false) {
+        // Keep the spelling (even malformed separators) in a single token.
+        // The literal parser checks each digit sequence against its radix.
+        if starts_number(b, next) {
             let start = i;
-            i += 1;
-            while i < n && bytes[i].is_ascii_digit() {
-                i += 1;
-            }
-            if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
-                i += 1;
-                if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
-                    i += 1;
+            let hex = b == b'0' && matches!(next, Some(b'x' | b'X'));
+            let binary = b == b'0' && matches!(next, Some(b'b' | b'B'));
+            let mut is_float = b == b'.';
+            let mut in_suffix = false;
+            i += if hex || binary { 2 } else { 1 };
+            while i < n {
+                let c = bytes[i];
+                if !continues_number(c, bytes.get(i + 1).copied(), bytes.get(i + 2).copied())
+                    && !pp_number_sign(bytes, i)
+                {
+                    break;
                 }
-                while i < n && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-            }
-            while i < n && matches!(bytes[i], b'f' | b'F' | b'l' | b'L') {
-                i += 1;
-            }
-            table.push(TokKind::FloatLit, start, i - start, TOK_FLAG_LITERAL);
-            continue;
-        }
-
-        // Numeric literals (hex `0x`, binary `0b`, octal `0...`, decimal, and float/double)
-        if b.is_ascii_digit() {
-            let start = i;
-            let mut is_float = false;
-            let mut is_hex_or_bin = false;
-            let mut is_hex_float = false;
-            if b == b'0' && (next == Some(b'x') || next == Some(b'X')) {
-                is_hex_or_bin = true;
-                i += 2;
-                while i < n && bytes[i].is_ascii_hexdigit() {
-                    i += 1;
-                }
-                // C99 §6.4.4.2 hexadecimal floating constant: `0x1.8p3`, `0x.8p-2`, `0x1p-1022f`
-                // (the binary exponent `p` is mandatory, which is what disambiguates the `f` suffix).
-                let mut j = i;
-                if j < n && bytes[j] == b'.' {
-                    j += 1;
-                    while j < n && bytes[j].is_ascii_hexdigit() {
-                        j += 1;
+                // Only the numeric core determines the kind. An `e` or `f` in
+                // a suffix (`1'000_u8_value`) must not turn an integer into a
+                // float. Hex `e` and `f` are digits; only `p` starts its exponent.
+                if !is_float && !in_suffix {
+                    match c {
+                        b'.' => is_float = true,
+                        b'p' | b'P' if hex => is_float = true,
+                        b'e' | b'E' if !hex && !binary => is_float = true,
+                        _ if hex && c.is_ascii_hexdigit() => {}
+                        _ => in_suffix = starts_identifier(c),
                     }
-                }
-                if j < n && (bytes[j] == b'p' || bytes[j] == b'P') {
-                    let mut k = j + 1;
-                    if k < n && (bytes[k] == b'+' || bytes[k] == b'-') {
-                        k += 1;
-                    }
-                    if k < n && bytes[k].is_ascii_digit() {
-                        while k < n && bytes[k].is_ascii_digit() {
-                            k += 1;
-                        }
-                        is_float = true;
-                        is_hex_float = true;
-                        i = k;
-                    }
-                }
-            } else if b == b'0' && (next == Some(b'b') || next == Some(b'B')) {
-                is_hex_or_bin = true;
-                i += 2;
-                while i < n && (bytes[i] == b'0' || bytes[i] == b'1') {
-                    i += 1;
-                }
-            } else {
-                while i < n && bytes[i].is_ascii_digit() {
-                    i += 1;
-                }
-                if i < n && bytes[i] == b'.' && bytes.get(i + 1) != Some(&b'.') {
-                    is_float = true;
-                    i += 1;
-                    while i < n && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-                if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
-                    is_float = true;
-                    i += 1;
-                    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
-                        i += 1;
-                    }
-                    while i < n && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                }
-            }
-            // Suffixes: f/F (only on decimal floats), u/U, l/L
-            while i < n && matches!(bytes[i], b'f' | b'F' | b'u' | b'U' | b'l' | b'L') {
-                if (bytes[i] == b'f' || bytes[i] == b'F') && (!is_hex_or_bin || is_hex_float) {
-                    is_float = true;
                 }
                 i += 1;
             }
@@ -625,9 +625,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
 
         // 3-character operators (`<<=`, `>>=`, `...`, and CUDA `<<<` / `>>>`) before 2-char `<<` / `>>`
         if let (Some(n1), Some(n2)) = (next, next2) {
-            if states.get(i + 1) == Some(&LexState::NormalCode)
-                && states.get(i + 2) == Some(&LexState::NormalCode)
-            {
+            if states[i + 1].is_code_like() && states[i + 2].is_code_like() {
                 let three = match (b, n1, n2) {
                     (b'<', b'<', b'=') => Some((TokKind::ShlEq, TOK_FLAG_OPERATOR)),
                     (b'>', b'>', b'=') => Some((TokKind::ShrEq, TOK_FLAG_OPERATOR)),
@@ -646,7 +644,7 @@ pub fn lex_source<B: ComputeBackend>(src: &str, backend: &B) -> TokTable {
 
         // Multi-character operators
         if let Some(n1) = next {
-            if states.get(i + 1) == Some(&LexState::NormalCode) {
+            if states[i + 1].is_code_like() {
                 let two = match (b, n1) {
                     (b'=', b'=') => Some(TokKind::EqEq),
                     (b'!', b'=') => Some(TokKind::Ne),
