@@ -546,7 +546,17 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     true,
                 )?
             }
-            other_ret => self.resolve_type_expr(other_ret, &ast.ns_path, type_ctx_class, &env)?,
+            other_ret => {
+                let params: HashMap<String, CxxType> = expanded_param_names
+                    .iter()
+                    .cloned()
+                    .zip(param_cxx_tys.iter().cloned())
+                    .collect();
+                let saved = self.fn_param_scope.replace((type_ctx_class, params));
+                let r = self.resolve_type_expr(other_ret, &ast.ns_path, type_ctx_class, &env);
+                self.fn_param_scope = saved;
+                r?
+            }
         };
 
         // Evaluate optional CUDA `__launch_bounds__(max_threads[, min_blocks])` (supports NTTPs / constexpr!).
@@ -568,14 +578,24 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             None
         };
 
-        let (mangled_name, secondary_alias_name) = self.mangle_cxx_func_instance(
+        // A dependent `decltype(param-expression)` return type is mangled through its
+        // substituted type, so the parameters must be visible here too.
+        let mangle_scope: HashMap<String, CxxType> = expanded_param_names
+            .iter()
+            .cloned()
+            .zip(param_cxx_tys.iter().cloned())
+            .collect();
+        let saved_scope = self.fn_param_scope.replace((enclosing_class, mangle_scope));
+        let mangled = self.mangle_cxx_func_instance(
             &ast,
             enclosing_class,
             &complete_fn_targs,
             &ret_cxx_ty,
             &param_cxx_tys,
             &env,
-        )?;
+        );
+        self.fn_param_scope = saved_scope;
+        let (mangled_name, secondary_alias_name) = mangled?;
 
         if let Some(&existing) = self.func_inst_by_key.get(&mangled_name) {
             if !self.func_instances[existing.0 as usize].has_body && ast.body.is_some() {
@@ -1313,6 +1333,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok((CxxType::Ptr(Box::new(CxxType::Class(cid))), ValueCat::PrValue, false))
             }
             CxxExpr::Throw(_) => Ok((CxxType::void(), ValueCat::PrValue, true)),
+            CxxExpr::New { ty, .. } => {
+                let t = self.resolve_type_expr(ty, ns, cur_class, env)?;
+                if t.is_void() || t.is_ref() {
+                    return Err("cannot allocate an object of void or reference type".to_string());
+                }
+                Ok((CxxType::Ptr(Box::new(t)), ValueCat::PrValue, true))
+            }
+            CxxExpr::Delete { expr, .. } => {
+                let (t, _, _) = self.infer_expr_unevaluated_ext(expr, local_tys, ns, cur_class, env)?;
+                if !matches!(t.non_ref().unqualified(), CxxType::Ptr(_)) {
+                    return Err("operand of `delete` is not a pointer".to_string());
+                }
+                Ok((CxxType::void(), ValueCat::PrValue, false))
+            }
             CxxExpr::PackIndex { pack_name, index } => {
                 let locals = env.to_constexpr_locals();
                 let idx = self
@@ -2946,6 +2980,97 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         )
     }
 
+    /// For a braced argument `f(..., {a, b}, ...)`: the type of parameter `idx` when every
+    /// overload of `qn` callable with `n_args` arguments is a non-template free function and
+    /// they all agree on it. The braced list is then an initializer for exactly that type.
+    pub(super) fn unique_param_type_for_braced_arg(
+        &mut self,
+        qn: &CxxQualName,
+        idx: usize,
+        n_args: usize,
+        caller_ns: &[String],
+    ) -> Option<CxxType> {
+        let (short, raw_targs) = qn.segments.last()?;
+        if raw_targs.is_some() {
+            return None;
+        }
+        let cands = self.func_by_short_name.get(short).cloned().unwrap_or_default();
+        let allowed = self.build_allowed_namespaces_for_call(qn, &[], caller_ns);
+        let mut found: Option<CxxType> = None;
+        for ast_idx in cands {
+            let ast = self.func_asts[ast_idx].clone();
+            if !allowed.iter().any(|a| a == &ast.ns_path) {
+                continue;
+            }
+            let required = ast.params.iter().filter(|p| p.default.is_none() && !p.is_pack).count();
+            let accepts = n_args >= required && (n_args <= ast.params.len() || ast.is_c_variadic);
+            if !accepts {
+                continue;
+            }
+            if ast.enclosing_class.is_some() || !ast.tparams.is_empty() || idx >= ast.params.len() {
+                return None;
+            }
+            let env = TemplateSubstEnv::default();
+            let pty = self
+                .resolve_type_expr(&ast.params[idx].ty, &ast.ns_path, None, &env)
+                .ok()?
+                .decay();
+            match &found {
+                Some(prev) if *prev != pty => return None,
+                _ => found = Some(pty),
+            }
+        }
+        found
+    }
+
+    /// `T{a, b, ...}` / `T x = {a, b, ...}` phase one ([over.match.list]): a non-template
+    /// constructor whose first parameter is `std::initializer_list<E>` (the others defaulted)
+    /// is preferred whenever every element converts implicitly to `E`.
+    pub(super) fn find_initializer_list_ctor(
+        &mut self,
+        cid: ClassId,
+        elem_tys: &[(CxxType, bool)],
+    ) -> Option<(ClassId, CxxType)> {
+        let env = self.classes[cid.0 as usize].subst_env.clone();
+        let mut best: Option<(u32, ClassId, CxxType)> = None;
+        for mid in self.classes[cid.0 as usize].method_ast_ids.clone() {
+            let ast = self.func_asts[mid].clone();
+            if !matches!(ast.special, FuncSpecialKind::Constructor { .. })
+                || !ast.tparams.is_empty()
+                || ast.is_deleted
+                || ast.params.is_empty()
+                || ast.params[1..].iter().any(|p| p.default.is_none())
+            {
+                continue;
+            }
+            let Ok(p0) = self.resolve_type_expr(&ast.params[0].ty, &ast.ns_path, Some(cid), &env)
+            else {
+                continue;
+            };
+            let CxxType::Class(il_cid) = *p0.non_ref().unqualified() else {
+                continue;
+            };
+            let Some(elem_ty) = self.is_std_initializer_list_class(il_cid) else {
+                continue;
+            };
+            let mut total = 0u32;
+            let mut ok = true;
+            for (ety, is_lv) in elem_tys {
+                match self.conversion_cost(ety, *is_lv, &elem_ty) {
+                    Some(c) => total += c,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && best.as_ref().is_none_or(|(c, _, _)| total < *c) {
+                best = Some((total, il_cid, elem_ty));
+            }
+        }
+        best.map(|(_, il, e)| (il, e))
+    }
+
     pub(super) fn resolve_free_or_static_call(
         &mut self,
         qn: &CxxQualName,
@@ -3689,12 +3814,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     deduced
                 }
                 other_ret => {
-                    let resolved = match self.resolve_type_expr(
+                    let params: HashMap<String, CxxType> = exp_param_names
+                        .iter()
+                        .cloned()
+                        .zip(exp_param_tys.iter().cloned())
+                        .collect();
+                    let saved = self.fn_param_scope.replace((type_ctx_class, params));
+                    let resolved = self.resolve_type_expr(
                         other_ret,
                         &ast.ns_path,
                         type_ctx_class,
                         &env,
-                    ) {
+                    );
+                    self.fn_param_scope = saved;
+                    let resolved = match resolved {
                         Ok(r) => r,
                         Err(e) => {
                             super::types::sfinae_trace(|| {

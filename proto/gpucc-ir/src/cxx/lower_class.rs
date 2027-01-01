@@ -92,6 +92,86 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return self.aggregate_init_class_at(dest_ptr, cid, &exp_args, is_brace, scope, out);
         }
 
+        // List-initialization prefers an `initializer_list` constructor over every other one.
+        if is_brace && !exp_args.is_empty() {
+            let local_tys = self.collect_local_var_types(scope);
+            let mut elem_tys = Vec::with_capacity(exp_args.len());
+            for e in &exp_args {
+                match self.compiler.infer_expr_unevaluated_ext(
+                    e,
+                    &local_tys,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                ) {
+                    Ok((t, cat, _)) => {
+                        elem_tys.push((t.decay(), matches!(cat, super::overload::ValueCat::LValue)))
+                    }
+                    Err(_) => {
+                        elem_tys.clear();
+                        break;
+                    }
+                }
+            }
+            let copies_self = elem_tys.len() == 1 && elem_tys[0].0 == CxxType::Class(cid);
+            if elem_tys.len() == exp_args.len()
+                && !copies_self
+                && let Some((il_cid, elem_ty)) =
+                    self.compiler.find_initializer_list_ctor(cid, &elem_tys)
+            {
+                let backing_scope = self.var_decl_backing_scope.unwrap_or(scope);
+                let mut vals = Vec::with_capacity(exp_args.len());
+                for e in &exp_args {
+                    vals.push(self.lower_expr(e, scope, out)?);
+                }
+                let il_hir = self.compiler.classes[il_cid.0 as usize].hir_ty;
+                let il_name = self.fresh_tmp_name("list_init");
+                let il_sym = self.declare_raw_sym(il_name, il_hir, backing_scope, false);
+                self.symbols[il_sym.0 as usize].address_taken = true;
+                out.push(self.push_stmt(
+                    HirStmt::VarDecl {
+                        sym: il_sym,
+                        init: None,
+                    },
+                    backing_scope,
+                ));
+                let il_ptr = self.addr_of_sym(il_sym);
+                self.populate_std_initializer_list_at(
+                    il_ptr,
+                    il_cid,
+                    &elem_ty,
+                    &vals,
+                    backing_scope,
+                    out,
+                )?;
+                let il_val = LoweredVal {
+                    op: self.push_op(HirOpKind::Var(il_sym), il_hir),
+                    cxx_ty: CxxType::Class(il_cid),
+                    is_lval: false,
+                    lval: Some(HirLValue::Var(il_sym)),
+                };
+                let ctor_fid = self
+                    .compiler
+                    .resolve_constructor_call(
+                        cid,
+                        &[CxxType::Class(il_cid)],
+                        &[false],
+                        &self.ns_path,
+                        self.enclosing_class,
+                        &self.subst_env,
+                    )?
+                    .ok_or_else(|| "initializer_list constructor was not found".to_string())?;
+                let _ = self.emit_call_to_func_instance(
+                    ctor_fid,
+                    Some(dest_ptr),
+                    &[il_val],
+                    scope,
+                    out,
+                )?;
+                return Ok(());
+            }
+        }
+
         let mut lowered_args = Vec::with_capacity(exp_args.len());
         if let [only] = exp_args.as_slice() {
             let sty = self.compiler.classes[cid.0 as usize].hir_ty;
@@ -332,6 +412,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let f_addr = self.address_of_lvalue(&field_lv, f_hir);
                     self.construct_class_at(f_addr, fcid, &[], is_brace, scope, out)?;
                 }
+                (None, Some(CxxExpr::InitList(raw_elems))) if matches!(fty.unqualified(), CxxType::Array(..)) => {
+                    let f_addr = self.address_of_lvalue(&field_lv, f_hir);
+                    self.init_array_at(f_addr, fty, raw_elems, scope, out)?;
+                }
+                (None, None) if is_brace && matches!(fty.unqualified(), CxxType::Array(..)) => {
+                    let f_addr = self.address_of_lvalue(&field_lv, f_hir);
+                    self.init_array_at(f_addr, fty, &[], scope, out)?;
+                }
                 (None, Some(e)) => {
                     let val = if whole_object_candidate {
                         let (val, used) =
@@ -365,6 +453,106 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             },
                             scope,
                         ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Aggregate-initialize the array object at `arr_addr` (a pointer to the array) from a braced
+    /// list: leading elements from `raw_elems`, the remainder zero-initialized.
+    pub(super) fn init_array_at(
+        &mut self,
+        arr_addr: HirOpId,
+        arr_ty: &CxxType,
+        raw_elems: &[CxxExpr],
+        scope: HirScopeId,
+        out: &mut Vec<HirStmtId>,
+    ) -> Result<(), String> {
+        let CxxType::Array(elem_ty, len) = arr_ty.unqualified().clone() else {
+            return Err("braced array initializer for a non-array type".to_string());
+        };
+        let elems = self.expand_init_list_elems(raw_elems)?;
+        if elems.len() > len as usize {
+            return Err(format!(
+                "too many initializers ({}) for an array of {len} elements",
+                elems.len()
+            ));
+        }
+        let arr_hir = arr_ty.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        let elem_hir = elem_ty.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        let elem_ptr_hir = self.compiler.types.intern_ptr(elem_hir);
+        let void_ptr = self.compiler.types.intern_ptr(HirTypeTable::VOID);
+        let pname = self.fresh_tmp_name("arr_init");
+        let psym = self.declare_raw_sym(pname, elem_ptr_hir, scope, false);
+        let first = self.coerce_hir_op(arr_addr, elem_ptr_hir);
+        out.push(self.push_stmt(
+            HirStmt::VarDecl {
+                sym: psym,
+                init: Some(first),
+            },
+            scope,
+        ));
+        let elem_is_class_or_array = matches!(elem_ty.unqualified(), CxxType::Class(_) | CxxType::Array(..));
+        if elems.len() < len as usize || elem_is_class_or_array {
+            let dest_v = self.push_op(HirOpKind::Var(psym), elem_ptr_hir);
+            let dest_v = self.coerce_hir_op(dest_v, void_ptr);
+            let zero = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::I32);
+            let size = i64::from(self.compiler.types.size_of(arr_hir));
+            let size_op = self.push_op(HirOpKind::ConstInt(size), HirTypeTable::U64);
+            let ms = self.emit_runtime_call(
+                "memset",
+                void_ptr,
+                &[void_ptr, HirTypeTable::I32, HirTypeTable::U64],
+                &[dest_v, zero, size_op],
+            );
+            out.push(self.push_stmt(HirStmt::Expr(ms), scope));
+        }
+        let n_explicit = elems.len();
+        for idx in 0..len as usize {
+            let base = self.push_op(HirOpKind::Var(psym), elem_ptr_hir);
+            let index = self.push_op(HirOpKind::ConstInt(idx as i64), HirTypeTable::I64);
+            let elem_lv = HirLValue::Index { base, index };
+            match (elem_ty.unqualified(), elems.get(idx)) {
+                (CxxType::Class(ecid), Some(e)) if !elem_ty.is_ref() => {
+                    let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
+                    self.init_class_at(e_addr, *ecid, e, scope, out)?;
+                }
+                (CxxType::Class(ecid), None) if !elem_ty.is_ref() => {
+                    let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
+                    self.construct_class_at(e_addr, *ecid, &[], true, scope, out)?;
+                }
+                (CxxType::Array(..), Some(CxxExpr::InitList(sub))) => {
+                    let e_addr = self.address_of_lvalue(&elem_lv, elem_hir);
+                    self.init_array_at(e_addr, &elem_ty, sub, scope, out)?;
+                }
+                (CxxType::Array(..), Some(_)) => {
+                    return Err("nested array elements need a braced initializer".to_string());
+                }
+                (_, Some(e)) => {
+                    let v = self.lower_expr(e, scope, out)?;
+                    let value = self.coerce_cxx_scalar(&v, &elem_ty);
+                    out.push(self.push_stmt(
+                        HirStmt::Assign {
+                            target: elem_lv,
+                            value,
+                        },
+                        scope,
+                    ));
+                }
+                // Already zeroed by the `memset` above.
+                (_, None) => {
+                    if idx >= n_explicit {
+                        break;
                     }
                 }
             }

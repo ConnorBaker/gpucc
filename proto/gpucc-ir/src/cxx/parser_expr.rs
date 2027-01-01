@@ -1218,6 +1218,7 @@ impl CxxParser {
                     }
                 }
             }
+            let mut array_len: Option<Box<CxxExpr>> = None;
             let ty = if cur.peek_kind() == Some(TokKind::LParen) {
                 let lp = cur.pos;
                 let rp = cur.dyck.match_idx[lp] as usize;
@@ -1225,20 +1226,43 @@ impl CxxParser {
                 let mut tcur = cur.sub_cursor(lp + 1, rp);
                 self.parse_type_expr(&mut tcur, known_tps)?
             } else {
-                self.parse_base_type_spec(cur, known_tps)?
+                // new-type-id: type-specifier-seq, then `*` / `* const` declarators, then `[n]`.
+                let mut t = self.parse_base_type_spec(cur, known_tps)?;
+                loop {
+                    if cur.eat_kind(TokKind::Star) {
+                        t = CxxTypeExpr::Ptr(Box::new(t));
+                    } else if cur.eat_kind(TokKind::KwConst) {
+                        t = CxxTypeExpr::Const(Box::new(t));
+                    } else {
+                        break;
+                    }
+                }
+                if cur.peek_kind() == Some(TokKind::LBracket) {
+                    let lb = cur.pos;
+                    let rb = cur.dyck.match_idx[lb] as usize;
+                    let mut lcur = cur.sub_cursor(lb + 1, rb);
+                    array_len = Some(Box::new(self.parse_expr(&mut lcur, known_tps)?));
+                    cur.pos = rb + 1;
+                    if cur.peek_kind() == Some(TokKind::LBracket) {
+                        return Err("multi-dimensional `new T[a][b]` is not supported yet".to_string());
+                    }
+                }
+                t
             };
-            let _args = if cur.peek_kind() == Some(TokKind::LParen) {
-                self.parse_call_args_delimited(cur, TokKind::LParen, known_tps)?
+            let (args, has_init, is_brace) = if cur.peek_kind() == Some(TokKind::LParen) {
+                (self.parse_call_args_delimited(cur, TokKind::LParen, known_tps)?, true, false)
             } else if cur.peek_kind() == Some(TokKind::LBrace) {
-                self.parse_call_args_delimited(cur, TokKind::LBrace, known_tps)?
+                (self.parse_call_args_delimited(cur, TokKind::LBrace, known_tps)?, true, true)
             } else {
-                Vec::new()
+                (Vec::new(), false, false)
             };
-            let ptr_ty = CxxTypeExpr::Ptr(Box::new(ty));
-            let addr_e = place_expr.unwrap_or(CxxExpr::Nullptr);
-            return Ok(CxxExpr::Cast {
-                ty: ptr_ty,
-                expr: Box::new(addr_e),
+            return Ok(CxxExpr::New {
+                placement: place_expr.map(Box::new),
+                ty,
+                args,
+                has_init,
+                is_brace,
+                array_len,
             });
         }
 
@@ -1249,13 +1273,16 @@ impl CxxParser {
         {
             let _ = cur.eat_kind(TokKind::ColonColon);
             cur.advance(); // `delete`
-            if cur.peek_kind() == Some(TokKind::LBracket) {
-                let rb = cur.dyck.match_idx[cur.pos] as usize;
-                cur.pos = rb + 1;
+            let mut is_array = false;
+            if cur.peek_kind() == Some(TokKind::LBracket)
+                && (cur.dyck.match_idx[cur.pos] as usize) == cur.pos + 1
+            {
+                is_array = true;
+                cur.pos += 2;
             }
             let operand = self.parse_prefix_expr(cur, known_tps, stop_at_template_gt)?;
-            return Ok(CxxExpr::Cast {
-                ty: CxxTypeExpr::Builtin(BuiltinType::Void),
+            return Ok(CxxExpr::Delete {
+                is_array,
                 expr: Box::new(operand),
             });
         }
@@ -1309,6 +1336,7 @@ impl CxxParser {
         matches!(
             tk,
             TokKind::Ident
+                | TokKind::ColonColon
                 | TokKind::IntLit
                 | TokKind::FloatLit
                 | TokKind::CharLit

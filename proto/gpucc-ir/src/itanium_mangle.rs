@@ -144,6 +144,10 @@ pub enum OperatorKind {
     Arrow,        // pt (operator->)
     ArrowStar,    // pm (operator->*)
     Comma,        // cm (operator,)
+    New,          // nw (operator new)
+    NewArray,     // na (operator new[])
+    Delete,       // dl (operator delete)
+    DeleteArray,  // da (operator delete[])
 }
 
 /// Method / function-type reference qualifier (`&` / `&&` in Itanium ABI `<ref-qualifier>`).
@@ -201,6 +205,10 @@ impl OperatorKind {
             Self::Arrow => "pt",
             Self::ArrowStar => "pm",
             Self::Comma => "cm",
+            Self::New => "nw",
+            Self::NewArray => "na",
+            Self::Delete => "dl",
+            Self::DeleteArray => "da",
         }
     }
 
@@ -248,6 +256,10 @@ impl OperatorKind {
             "->" => Some(Self::Arrow),
             "->*" => Some(Self::ArrowStar),
             "," => Some(Self::Comma),
+            " new" => Some(Self::New),
+            " new[]" => Some(Self::NewArray),
+            " delete" => Some(Self::Delete),
+            " delete[]" => Some(Self::DeleteArray),
             _ => None,
         }
     }

@@ -305,7 +305,36 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
         }
 
-        let exp_args = self.compiler.expand_call_args(raw_args, &self.subst_env)?;
+        let mut exp_args = self.compiler.expand_call_args(raw_args, &self.subst_env)?;
+        // A braced argument initializes its parameter: when the overload set pins that
+        // parameter's type, build the argument as `ParamType{elems...}` (converting each
+        // element, and handling `{}`), instead of guessing a type from the first element.
+        if let CxxExpr::Name(qn) = callee_e {
+            let n_args = exp_args.len();
+            for i in 0..n_args {
+                let CxxExpr::InitList(elems) = &exp_args[i] else {
+                    continue;
+                };
+                let names_local = qn
+                    .as_single_ident()
+                    .is_some_and(|s| self.lookup_local(s, scope).is_some());
+                if names_local {
+                    break;
+                }
+                let ns = self.ns_path.clone();
+                if let Some(pty) =
+                    self.compiler.unique_param_type_for_braced_arg(qn, i, n_args, &ns)
+                {
+                    let args: Vec<CxxCallArg> =
+                        elems.iter().cloned().map(CxxCallArg::Single).collect();
+                    exp_args[i] = CxxExpr::Construct {
+                        ty: self.compiler.cxx_type_to_expr(&pty),
+                        args,
+                        is_brace: true,
+                    };
+                }
+            }
+        }
         let mut lowered_args = Vec::with_capacity(exp_args.len());
         let mut arg_tys = Vec::with_capacity(exp_args.len());
         let mut arg_lvals = Vec::with_capacity(exp_args.len());
@@ -719,7 +748,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         false
     }
 
-    fn load_vtable_fn_ptr(
+    pub(super) fn load_vtable_fn_ptr(
         &mut self,
         fid: FuncInstanceId,
         this_ptr: HirOpId,
@@ -2521,8 +2550,25 @@ pub(super) fn collect_referenced_idents_in_expr(
             collect_referenced_idents_in_expr(lhs, bound, out);
             collect_referenced_idents_in_expr(rhs, bound, out);
         }
-        CxxExpr::Throw(Some(e)) | CxxExpr::PackExpand(e) => {
+        CxxExpr::Throw(Some(e)) | CxxExpr::PackExpand(e) | CxxExpr::Delete { expr: e, .. } => {
             collect_referenced_idents_in_expr(e, bound, out);
+        }
+        CxxExpr::New {
+            placement,
+            args,
+            array_len,
+            ..
+        } => {
+            for e in placement.iter().chain(array_len.iter()) {
+                collect_referenced_idents_in_expr(e, bound, out);
+            }
+            for a in args {
+                match a {
+                    CxxCallArg::Single(e) | CxxCallArg::PackExpand(e) => {
+                        collect_referenced_idents_in_expr(e, bound, out);
+                    }
+                }
+            }
         }
         CxxExpr::PackIndex {
             pack_name,

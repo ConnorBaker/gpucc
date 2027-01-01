@@ -983,6 +983,27 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     /// `switch`: the condition (after integral promotion) is evaluated once into a temporary,
     /// its own temporaries are destroyed, and each `case` constant is converted to the promoted
     /// condition type before the HIR dispatch table is built.
+    /// Constant-evaluate `e` at `scope`: besides constexpr locals, the TYPES of all locals and
+    /// parameters are visible to unevaluated operands (`requires { t.size(); }`, `decltype(x)`).
+    pub(super) fn eval_constexpr_in_scope(
+        &mut self,
+        e: &CxxExpr,
+        scope: HirScopeId,
+    ) -> Result<ConstVal, String> {
+        let locals = self.collect_constexpr_locals(scope);
+        let tys = self.collect_local_var_types(scope);
+        let saved = self.compiler.fn_param_scope.replace((self.enclosing_class, tys));
+        let r = self.compiler.eval_cxx_constexpr(
+            e,
+            &self.ns_path,
+            self.enclosing_class,
+            &self.subst_env,
+            &locals,
+        );
+        self.compiler.fn_param_scope = saved;
+        r
+    }
+
     pub(super) fn lower_switch_stmt(
         &mut self,
         cond: &CxxExpr,
@@ -1326,14 +1347,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 Ok(Vec::new())
             }
             CxxStmt::StaticAssert { cond, message } => {
-                let locals = self.collect_constexpr_locals(scope);
-                let val = self.compiler.eval_cxx_constexpr(
-                    cond,
-                    &self.ns_path,
-                    self.enclosing_class,
-                    &self.subst_env,
-                    &locals,
-                )?;
+                let val = self.eval_constexpr_in_scope(cond, scope)?;
                 if !self.compiler.const_val_as_bool(val)? {
                     return Err(if message.is_empty() {
                         "static_assert failed".to_string()
@@ -1350,17 +1364,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 else_branch,
             } => {
                 if *is_constexpr {
-                    let locals = self.collect_constexpr_locals(scope);
-                    let take_then = self
-                        .compiler
-                        .eval_cxx_constexpr(
-                            cond,
-                            &self.ns_path,
-                            self.enclosing_class,
-                            &self.subst_env,
-                            &locals,
-                        )?
-                        .as_bool()?;
+                    let take_then = self.eval_constexpr_in_scope(cond, scope)?.as_bool()?;
                     if take_then {
                         let then_scope = self.push_scope(Some(scope));
                         return self.lower_Single_or_block_in_scope(then_branch, then_scope);

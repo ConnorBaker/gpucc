@@ -744,6 +744,9 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     /// Classes with no linkage (lambda closure types): anything instantiated over them is
     /// TU-local, because another TU can hold a different type under the same internal name.
     pub(super) tu_local_classes: HashSet<ClassId>,
+    /// Parameters of the function whose declared return type is being substituted
+    /// (`auto f(T a, U b) -> decltype(a + b)`), with the class context they belong to.
+    pub(super) fn_param_scope: Option<(Option<ClassId>, HashMap<String, CxxType>)>,
 
     // Concrete monomorphized entities
     pub(super) classes: Vec<ConcreteClass>,
@@ -799,6 +802,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             constexpr_ret_ty: None,
             const_decl_tys: HashMap::new(),
             tu_local_classes: HashSet::new(),
+            fn_param_scope: None,
             classes: Vec::new(),
             class_cache: HashMap::new(),
             enums: Vec::new(),
@@ -1366,11 +1370,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 expr,
                 is_parenthesized_id,
             } => {
-                let empty_locals = HashMap::new();
+                // Function parameters are in scope in a trailing return type.
+                let locals = match &self.fn_param_scope {
+                    Some((ctx, params)) if *ctx == cur_class => params.clone(),
+                    _ => HashMap::new(),
+                };
                 self.infer_decltype_unevaluated(
                     expr,
                     *is_parenthesized_id,
-                    &empty_locals,
+                    &locals,
                     ns,
                     cur_class,
                     env,

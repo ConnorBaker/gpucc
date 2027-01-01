@@ -548,6 +548,18 @@ pub(super) enum CxxExpr {
     },
     /// C++ `throw [expr]` expression.
     Throw(Option<Box<CxxExpr>>),
+    /// `[::]new [(placement)] T [(args) | {args}]` or `new T[len]`. `has_init` is false for
+    /// default-initialization (`new T`).
+    New {
+        placement: Option<Box<CxxExpr>>,
+        ty: CxxTypeExpr,
+        args: Vec<CxxCallArg>,
+        has_init: bool,
+        is_brace: bool,
+        array_len: Option<Box<CxxExpr>>,
+    },
+    /// `[::]delete expr` / `[::]delete[] expr`.
+    Delete { is_array: bool, expr: Box<CxxExpr> },
     /// C++17 fold expression:
     /// - Unary left `(... op E)`: `lhs = E, rhs = None, is_unary_left = true`
     /// - Unary right `(E op ...)`: `lhs = E, rhs = None, is_unary_left = false`

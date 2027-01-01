@@ -2616,7 +2616,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
     ) -> bool {
-        let mut local_tys: HashMap<String, CxxType> = HashMap::new();
+        // Names of the enclosing function (its parameters and locals) stay visible inside a
+        // requires-expression written in that function; the expression's own parameters shadow.
+        let mut local_tys: HashMap<String, CxxType> = match &self.fn_param_scope {
+            Some((ctx, outer)) if *ctx == cur_class => outer.clone(),
+            _ => HashMap::new(),
+        };
         for p in params {
             if p.is_pack {
                 let Ok(arity) = self.determine_param_pack_arity(&p.ty, env) else {

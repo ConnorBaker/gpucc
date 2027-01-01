@@ -2159,6 +2159,14 @@ impl CxxParser {
                 } else {
                     *is_noexcept = true;
                 }
+            } else if cur.is_word("throw")
+                && cur.pos + 2 < cur.limit + 1
+                && cur.tokens.kinds[cur.pos + 1] == TokKind::LParen
+                && cur.dyck.match_idx[cur.pos + 1] as usize == cur.pos + 2
+            {
+                // Deprecated dynamic exception specification `throw()` == `noexcept`.
+                cur.pos += 3;
+                *is_noexcept = true;
             } else {
                 break;
             }
@@ -2829,6 +2837,20 @@ impl CxxParser {
                 ) => {
                     let s = cur.peek_text().to_string();
                     cur.advance();
+                    s
+                }
+                // Allocation / deallocation functions: `operator new`, `operator new[]`,
+                // `operator delete`, `operator delete[]`.
+                Some(TokKind::Ident) if cur.is_word("new") || cur.is_word("delete") => {
+                    let mut s = format!(" {}", cur.peek_text());
+                    cur.advance();
+                    if cur.peek_kind() == Some(TokKind::LBracket)
+                        && cur.pos + 1 < cur.limit
+                        && cur.tokens.kinds[cur.pos + 1] == TokKind::RBracket
+                    {
+                        cur.pos += 2;
+                        s.push_str("[]");
+                    }
                     s
                 }
                 other => return Err(format!("unexpected token `{other:?}` after `operator`")),

@@ -974,6 +974,10 @@ impl CxxParser {
         if self.parse_template_arg_list(&mut probe, known_tps).is_err() {
             return false;
         }
+        // `name<args>` ending the (sub-)expression: `a < b >` cannot end one, so it is a template-id.
+        if probe.is_eof() {
+            return true;
+        }
         // Valid template-id in an expression is immediately followed by `(`, `{`, `::`, `<<<`,
         // delimiter closers, or boolean/comparison/arithmetic operators on variable templates & concepts!
         matches!(

@@ -1412,6 +1412,37 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     .collect(),
                 is_brace: *is_brace,
             },
+            CxxExpr::New {
+                placement,
+                ty,
+                args,
+                has_init,
+                is_brace,
+                array_len,
+            } => CxxExpr::New {
+                placement: placement
+                    .as_ref()
+                    .map(|p| Box::new(self.subst_pack_elem(p, elem_idx, env))),
+                ty: self.subst_type_pack_elem(ty, elem_idx, env),
+                args: args
+                    .iter()
+                    .map(|a| match a {
+                        CxxCallArg::Single(e) => {
+                            CxxCallArg::Single(self.subst_pack_elem(e, elem_idx, env))
+                        }
+                        other => other.clone(),
+                    })
+                    .collect(),
+                has_init: *has_init,
+                is_brace: *is_brace,
+                array_len: array_len
+                    .as_ref()
+                    .map(|l| Box::new(self.subst_pack_elem(l, elem_idx, env))),
+            },
+            CxxExpr::Delete { is_array, expr } => CxxExpr::Delete {
+                is_array: *is_array,
+                expr: Box::new(self.subst_pack_elem(expr, elem_idx, env)),
+            },
             CxxExpr::SizeofType(ty) => {
                 CxxExpr::SizeofType(self.subst_type_pack_elem(ty, elem_idx, env))
             }
