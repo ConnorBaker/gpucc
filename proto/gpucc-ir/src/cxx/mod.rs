@@ -159,7 +159,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         dyck: DyckTree,
     }
 
-    // Phase 1: Parallel Pass 1 (`DfaEndo` Lexer) + Pass 2 (`DyckMonoid` Delimiter Tree)!
+    // Phase 1: Parallel Pass 1 (`LexEndo16` Lexer) + Pass 2 (`DyckMonoid` Delimiter Tree)!
     let raw_tus: Vec<RawTu<'_>> = backend
         .parallel_compile_items(sources, |tu_idx, &(fname, src)| {
             let seq = SequentialBackend;

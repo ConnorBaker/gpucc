@@ -3,8 +3,7 @@
 
 use crate::{CopyMonoid, Monoid, cpu_inclusive_scan};
 
-/// Number of states in `gpucc-ir`'s 14-state lookahead C/CUDA lexical DFA, embedded in `LexEndo16`
-/// with states `14` and `15` held as fixed points.
+/// Embedded 14-state sub-automaton constant (`states 14..16` fixed points) for bounded-state tests.
 pub const N_DFA_STATES_14: usize = 14;
 
 /// 8-byte `#[repr(C)]` 16-state lexical DFA endomorphism `End(Q_16)` packed into 16 x 4-bit nibbles.
