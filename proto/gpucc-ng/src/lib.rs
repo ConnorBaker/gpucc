@@ -20,7 +20,11 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+mod timing;
 pub mod toolchain;
+
+pub use timing::PhaseTimings;
+use timing::{Phase, PhaseClock};
 
 use std::fs;
 use std::io::{Read, Write};
@@ -28,7 +32,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -84,7 +87,7 @@ pub struct NgBuildOptions {
     pub print_stats: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NgBuildReport {
     pub output_path: PathBuf,
     pub compiled_source_tus: usize,
@@ -96,6 +99,8 @@ pub struct NgBuildReport {
     pub vfs_content_digests: Vec<ContentDigest128>,
     pub link_stats: Option<LinkStats>,
     pub total_wall_us: u64,
+    /// Populated even when the textual `-ftime-report` is disabled.
+    pub phase_timings: PhaseTimings,
 }
 
 pub(crate) fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArch, HostElfArch), String> {
@@ -107,6 +112,15 @@ pub(crate) fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArc
             "direct `--target=spirv64` standalone codegen should use `gpucc-vk`; host/CUDA compilation expects `aarch64`, `x86_64`, or `nvptx64`".to_string(),
         ),
     }
+}
+
+fn effective_pic(parsed: &ParsedCommand) -> bool {
+    let h = &parsed.hosted;
+    let default_pic = !parsed.compile_only
+        && !parsed.preprocess_only
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    h.pic_override.unwrap_or(default_pic)
 }
 
 pub(crate) fn effective_gencode_specs(parsed: &ParsedCommand) -> Vec<GencodeSpec> {
@@ -176,56 +190,95 @@ pub fn device_link_rdc_object_files(
 
 static PTX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn try_assemble_ptx_with_ptxas(
-    ptxas_bin: &Path,
-    ptx_bytes: &[u8],
-    sm_arch: &str,
-    rdc: bool,
-) -> Result<Vec<u8>, String> {
-    let pid = std::process::id();
-    let seq = PTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let base = std::env::temp_dir().join(format!("gpucc_ng_ptx_{pid}_{seq}_{nanos}_{sm_arch}"));
-    let ptx_path = base.with_extension("ptx");
-    let cubin_path = base.with_extension("cubin");
+// Only a daemon job needs to override cwd/PATH and return diagnostics in
+// its own response. Local jobs inherit the process context and write stderr.
+struct PtxAssembler<'a> {
+    bin: &'a Path,
+    cwd: Option<&'a Path>,
+    path: Option<&'a str>,
+    diagnostics: Option<&'a mut String>,
+}
 
-    fs::write(&ptx_path, ptx_bytes)
-        .map_err(|e| format!("failed to write temporary PTX `{}`: {e}", ptx_path.display()))?;
-
-    let mut cmd = Command::new(ptxas_bin);
-    cmd.arg("-arch").arg(sm_arch);
-    if rdc {
-        cmd.arg("-c");
+impl<'a> PtxAssembler<'a> {
+    fn local(bin: &'a Path) -> Self {
+        Self {
+            bin,
+            cwd: None,
+            path: None,
+            diagnostics: None,
+        }
     }
-    cmd.arg(&ptx_path).arg("-o").arg(&cubin_path);
-    let output = cmd.output();
-    let _ = fs::remove_file(&ptx_path);
 
-    let output = match output {
-        Ok(o) => o,
-        Err(e) => {
+    fn assemble(&mut self, ptx_bytes: &[u8], sm_arch: &str, rdc: bool) -> Result<Vec<u8>, String> {
+        let pid = std::process::id();
+        let seq = PTX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let base = std::env::temp_dir().join(format!("gpucc_ng_ptx_{pid}_{seq}_{nanos}_{sm_arch}"));
+        let ptx_path = base.with_extension("ptx");
+        let cubin_path = base.with_extension("cubin");
+
+        fs::write(&ptx_path, ptx_bytes).map_err(|e| {
+            format!(
+                "failed to write temporary PTX `{}`: {e}",
+                ptx_path.display()
+            )
+        })?;
+
+        let mut cmd = Command::new(self.bin);
+        cmd.env_remove("GPUCC_TIME_REPORT");
+        if let Some(cwd) = self.cwd {
+            cmd.current_dir(cwd);
+        }
+        if let Some(path) = self.path {
+            cmd.env("PATH", path);
+        }
+        cmd.arg("-arch").arg(sm_arch);
+        if rdc {
+            cmd.arg("-c");
+        }
+        cmd.arg(&ptx_path).arg("-o").arg(&cubin_path);
+        let output = cmd.output();
+        let _ = fs::remove_file(&ptx_path);
+
+        let output = match output {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = fs::remove_file(&cubin_path);
+                return Err(format!(
+                    "failed to execute ptxas `{}`: {e}",
+                    self.bin.display()
+                ));
+            }
+        };
+        if !output.status.success() {
             let _ = fs::remove_file(&cubin_path);
             return Err(format!(
-                "failed to execute ptxas `{}`: {e}",
-                ptxas_bin.display()
+                "ptxas `{}` failed for `-arch {sm_arch}`:\n{}",
+                self.bin.display(),
+                String::from_utf8_lossy(&output.stderr)
             ));
         }
-    };
-    if !output.status.success() {
+        if !output.stderr.is_empty() {
+            // Don't expose a throwaway path from an earlier request on a hit.
+            let mut message = String::from_utf8_lossy(&output.stderr)
+                .replace(ptx_path.to_string_lossy().as_ref(), "<input.ptx>")
+                .replace(cubin_path.to_string_lossy().as_ref(), "<output.cubin>");
+            if !message.ends_with('\n') {
+                message.push('\n');
+            }
+            if let Some(diagnostics) = &mut self.diagnostics {
+                diagnostics.push_str(&message);
+            } else {
+                eprint!("{message}");
+            }
+        }
+        let cubin = fs::read(&cubin_path);
         let _ = fs::remove_file(&cubin_path);
-        return Err(format!(
-            "ptxas `{}` failed for `-arch {sm_arch}`:\n{}",
-            ptxas_bin.display(),
-            String::from_utf8_lossy(&output.stderr)
-        ));
+        cubin.map_err(|e| format!("failed reading cubin `{}`: {e}", cubin_path.display()))
     }
-    let cubin = fs::read(&cubin_path)
-        .map_err(|e| format!("failed reading cubin `{}`: {e}", cubin_path.display()))?;
-    let _ = fs::remove_file(&cubin_path);
-    Ok(cubin)
 }
 
 /// Optional zero-copy Vulkan 1.4 `UnifiedBuffer<LexEndo16>` lexical pre-scan over all TU bytes.
@@ -353,6 +406,10 @@ pub(crate) struct PreprocessedTuEntry {
     pub(crate) raw_preproc_text: String,
     pub(crate) preproc_tokens: Option<PreprocTokenStream>,
     pub(crate) dep_includes: Vec<DepInclude>,
+    // Live TU diagnostics, not part of a cached artifact or daemon-global stderr.
+    diagnostics: String,
+    // Count before -E, -M and .S discard the expanded stream.
+    expanded_tokens: u64,
 }
 
 /// Shared ingestion for local and resident compilation. Only daemon clients supply a
@@ -397,6 +454,8 @@ impl TuPreprocessor<'_> {
             raw_preproc_text: String::new(),
             preproc_tokens: None,
             dep_includes: Vec::new(),
+            diagnostics: String::new(),
+            expanded_tokens: 0,
         };
         if !kind.needs_preproc() {
             tu.raw_preproc_text = std::str::from_utf8(&blob.bytes)
@@ -418,25 +477,51 @@ impl TuPreprocessor<'_> {
         let mut stream = Preprocessor::new(config, Arc::clone(self.cache))
             .preprocess_tokens_file(fs_path)
             .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
+        tu.expanded_tokens = stream.len() as u64;
+        if !stream.warnings.is_empty() {
+            use std::fmt::Write;
+            let options = || toolchain::driver_options(&parsed.expanded_cli_args);
+            let silent = options().any(|(arg, _)| arg == "-w");
+            let warn_cpp = options().fold(true, |enabled, (arg, _)| match arg {
+                "-Wno-cpp" => false,
+                "-Wcpp" => true,
+                _ => enabled,
+            });
+            for mut warning in std::mem::take(&mut stream.warnings) {
+                if silent
+                    || (!warn_cpp && warning.kind == gpucc_preproc::WarningKind::WarningDirective)
+                {
+                    continue;
+                }
+                // Keep the user's logical filename (including #line overrides)
+                // and match local spelling for relative source and header paths.
+                let remap = |file: &str| {
+                    if Path::new(file) == fs_path {
+                        path.to_string_lossy().into_owned()
+                    } else {
+                        mapper.map_included_path(Path::new(file))
+                    }
+                };
+                warning.file = remap(&warning.file);
+                if warning.kind == gpucc_preproc::WarningKind::MacroRedefined
+                    && let Some((message, location)) =
+                        warning.message.split_once(" (previous definition at ")
+                    && let Some((file, line)) = location.rsplit_once(':')
+                {
+                    warning.message =
+                        format!("{message} (previous definition at {}:{line}", remap(file));
+                }
+                writeln!(tu.diagnostics, "{warning}").unwrap();
+            }
+        }
         if parsed.depfile.enabled {
             tu.dep_includes = mapper.map_dep_includes(&stream.to_driver_dep_includes());
             if parsed.depfile.preprocess_only {
                 return Ok(tu);
             }
         }
-        let local_cwd = if self.cwd.is_none() && !mapper.rel_pre_includes().is_empty() {
-            std::env::current_dir().ok()
-        } else {
-            None
-        };
-        if let Some(cwd) = self.cwd.or(local_cwd.as_deref()) {
-            daemon::strip_daemon_cwd_from_file_tokens(
-                cwd,
-                path,
-                &mapper,
-                &blob.bytes,
-                &mut stream.tokens,
-            );
+        if self.cwd.is_some() || !mapper.rel_pre_includes().is_empty() {
+            daemon::remap_file_tokens(fs_path, path, &mapper, &mut stream);
         }
         tu.set_input(stream, parsed.preprocess_only);
         Ok(tu)
@@ -470,8 +555,13 @@ impl PreprocessedTuEntry {
         target: IrTargetArch,
         fe_opts: &FrontendOptions,
         backend: &B,
+        clock: &PhaseClock,
     ) -> Result<(MirPipeline, NormalizedIrSource), String> {
-        let (name, norm, map) = self.prepare(target)?;
+        let (name, norm, map) = {
+            let _norm = clock.start(Phase::TokenNorm);
+            self.prepare(target)?
+        };
+        let _frontend = clock.start(Phase::FrontendMir);
         let pipe = compile_pipeline_with_options(
             &[(name.as_str(), norm.source.as_str())],
             backend,
@@ -525,17 +615,20 @@ pub(crate) fn validate_single_tu_syntax<B: ComputeBackend>(
     ir_arch: IrTargetArch,
     fe_opts: &FrontendOptions,
     backend: &B,
+    clock: &PhaseClock,
 ) -> Result<(), String> {
     if tu.kind.is_assembly() {
+        let _asm = clock.start(Phase::InlineAsm);
         let as_arch = map_as_arch(ir_arch)?;
         let _ = assemble_module(&tu.raw_preproc_text, as_arch)
             .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
     } else {
         let label = tu.path.to_string_lossy();
         let (mut pipe, norm) = tu
-            .compile(ir_arch, fe_opts, backend)
+            .compile(ir_arch, fe_opts, backend, clock)
             .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
         if ir_arch != IrTargetArch::Ptx {
+            let _asm = clock.start(Phase::InlineAsm);
             let _ = lower_tu_host_asm_module(
                 &mut pipe.split.host,
                 &norm.top_level_asms,
@@ -556,10 +649,12 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
     tus: &[PreprocessedTuEntry],
     nvcc_phase: NvccPhase,
     gencodes: &[GencodeSpec],
-    ptxas_bin: Option<&Path>,
+    assembler: Option<PtxAssembler<'_>>,
     gpu_rdc: bool,
     backend: &B,
+    clock: &PhaseClock,
 ) -> Result<(Vec<u8>, usize, &'static str), String> {
+    let normalize = clock.start(Phase::TokenNorm);
     let mut norm_holder = Vec::with_capacity(tus.len());
     for tu in tus {
         if tu.kind.is_assembly() {
@@ -577,39 +672,44 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
         .iter()
         .map(|(n, s, _)| (n.as_str(), s.as_str()))
         .collect();
-    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend).map_err(|e| {
-        // In a multi-TU batch only attribute errors which name their TU unambiguously.
-        let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
-            norm_holder.len() == 1 || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
-        });
-        if let Some((_, source, map)) = candidates.next()
-            && candidates.next().is_none()
-        {
-            map.annotate_ir_error(source, e)
-        } else {
-            e
-        }
-    })?.into_mir_pipeline();
+    drop(normalize);
+    let frontend = clock.start(Phase::FrontendMir);
+    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend)
+        .map_err(|e| {
+            // In a multi-TU batch only attribute errors which name their TU unambiguously.
+            let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
+                norm_holder.len() == 1 || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
+            });
+            if let Some((_, source, map)) = candidates.next()
+                && candidates.next().is_none()
+            {
+                map.annotate_ir_error(source, e)
+            } else {
+                e
+            }
+        })?
+        .into_mir_pipeline();
 
+    drop(frontend);
+    let _codegen = clock.start(Phase::CodegenElf);
     match nvcc_phase {
         NvccPhase::Fatbin => {
-            let imgs =
-                build_fatbin_images_for_device_mir(&pipe.split.device, gencodes, ptxas_bin, gpu_rdc)?;
+            let imgs = build_fatbin_images_for_device_mir(
+                &pipe.split.device,
+                gencodes,
+                assembler,
+                gpu_rdc,
+            )?;
             let count = imgs.len();
             let fb_bytes = build_fatbin_container(&imgs, true)
                 .map_err(|e| format!("fatbin container error: {e}"))?;
             Ok((fb_bytes, count, "a.fatbin"))
         }
         NvccPhase::Cubin => {
-            let ptxas =
-                ptxas_bin.ok_or_else(|| "`-cubin` requires `--ptxas` or `PTXAS`".to_string())?;
+            let mut ptxas =
+                assembler.ok_or_else(|| "`-cubin` requires `--ptxas` or `PTXAS`".to_string())?;
             let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
-            let cubin = try_assemble_ptx_with_ptxas(
-                ptxas,
-                ptx.as_bytes(),
-                &gencodes[0].real_code,
-                gpu_rdc,
-            )?;
+            let cubin = ptxas.assemble(ptx.as_bytes(), &gencodes[0].real_code, gpu_rdc)?;
             Ok((cubin, 1, "a.cubin"))
         }
         _ => {
@@ -617,6 +717,20 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
             Ok((ptx.into_bytes(), 0, "a.ptx"))
         }
     }
+}
+
+fn assemble_object(
+    tu: &PreprocessedTuEntry,
+    ir_arch: IrTargetArch,
+    clock: &PhaseClock,
+) -> Result<Vec<u8>, String> {
+    let module = {
+        let _asm = clock.start(Phase::InlineAsm);
+        assemble_module(&tu.raw_preproc_text, map_as_arch(ir_arch)?)
+            .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?
+    };
+    let _codegen = clock.start(Phase::CodegenElf);
+    Ok(module.to_elf())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -630,20 +744,19 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     freestanding: bool,
     gpu_rdc: bool,
     gencodes: &[GencodeSpec],
-    ptxas_bin: Option<&Path>,
+    assembler: Option<PtxAssembler<'_>>,
     backend: &B,
+    clock: &PhaseClock,
 ) -> Result<(Vec<u8>, usize), String> {
     if tu.kind.is_assembly() {
-        let as_arch = map_as_arch(ir_arch)?;
-        let out = gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
-            .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?;
-        return Ok((out, 0));
+        return Ok((assemble_object(tu, ir_arch, clock)?, 0));
     }
 
     let real_name = tu.path.to_string_lossy();
     let (mut pipe, norm) = tu
-        .compile(ir_arch, fe_opts, backend)
+        .compile(ir_arch, fe_opts, backend, clock)
         .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
+    let assembly = clock.start(Phase::InlineAsm);
     let asm_seed = format!("{real_name}#{tu_idx}");
     let asm_module = lower_tu_host_asm_module(
         &mut pipe.split.host,
@@ -657,7 +770,9 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
         &norm.cxx_asm_symbol_renames,
     )?;
     prune_unreferenced_host_externs(&mut pipe.split.host);
+    drop(assembly);
 
+    let _codegen = clock.start(Phase::CodegenElf);
     let emit_opts = EmitOptions {
         freestanding,
         pic: effective_pic,
@@ -668,7 +783,7 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
 
     let out_obj = if has_cuda {
         let imgs =
-            build_fatbin_images_for_device_mir(&pipe.split.device, gencodes, ptxas_bin, gpu_rdc)?;
+            build_fatbin_images_for_device_mir(&pipe.split.device, gencodes, assembler, gpu_rdc)?;
         fatbin_imgs += imgs.len();
         let has_global_kernel = pipe
             .split
@@ -730,7 +845,44 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         eprint!("{banner}");
         let _ = std::io::stderr().flush();
     }
-    let t0 = Instant::now();
+    let mut clock = PhaseClock::new();
+    let result = execute_timed(inv, &mut clock);
+    let timings = clock.finish();
+    if inv.time_report {
+        eprint!("{timings}");
+    }
+    let mut report = result?;
+    report.total_wall_us = timings.total_wall_us;
+    report.phase_timings = timings;
+    if inv.parsed.hosted.print_stats
+        && let Some(st) = &report.link_stats
+    {
+        let hc_stats = timings.header_cache;
+        eprintln!(
+            "[gpucc-ng] target={} tus={} hdr_cache(hits={},miopt={}) sealed_memfds={} fatbin_imgs={} vk_bytes={} | secs={} (gc_removed={}, icf_folded={}, str_dedup={}) dsos={} out={}B | total={}us",
+            st.arch_name,
+            report.compiled_source_tus,
+            hc_stats.unit_cache_hits,
+            hc_stats.include_guard_skips + hc_stats.pragma_once_skips,
+            report.sealed_memfd_objects,
+            report.fatbin_images_packed,
+            report.vulkan_prescan_bytes,
+            st.total_input_sections,
+            st.gc_dead_sections_removed,
+            st.icf_folded_sections,
+            st.strings_deduplicated,
+            st.needed_shared_libraries,
+            st.output_bytes,
+            report.total_wall_us
+        );
+    }
+    Ok(report)
+}
+
+fn execute_timed(
+    inv: &NgDriverInvocation,
+    clock: &mut PhaseClock,
+) -> Result<NgBuildReport, String> {
     let parsed = &inv.parsed;
     let h = &parsed.hosted;
     if parsed.ordered_items.is_empty() {
@@ -746,11 +898,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let (ir_arch, host_elf_arch) = map_host_targets(parsed.target)?;
     let gencodes = effective_gencode_specs(parsed);
     let sm_number = gencodes[0].sm_number;
-    let default_pic = !parsed.compile_only
-        && !parsed.preprocess_only
-        && !h.syntax_only
-        && (h.shared || h.pie_override == Some(true));
-    let effective_pic = h.pic_override.unwrap_or(default_pic);
+    let effective_pic = effective_pic(parsed);
     let backend = ParallelCpuBackend::default();
 
     // Shared 128-bit content-hashed `HeaderCache` across all translation units in this invocation!
@@ -799,15 +947,22 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     };
 
     // 1. Ingest & run `gpucc-preproc` in parallel with one shared `HeaderCache`.
+    let preproc = (!source_specs.is_empty()).then(|| clock.start(Phase::Preproc));
     let preproc_results: Vec<_> = source_specs
         .par_iter()
         .map(|(idx, path, kind, lang)| preprocessor.ingest(*idx, path, *kind, lang.as_deref()))
         .collect();
 
+    drop(preproc);
+    clock.stats.header_cache = header_cache.stats();
     let mut tus = Vec::with_capacity(preproc_results.len());
     let mut vfs_digests: Vec<ContentDigest128> = Vec::with_capacity(preproc_results.len());
     for res in preproc_results {
         let entry = res?;
+        if !entry.diagnostics.is_empty() {
+            eprint!("{}", entry.diagnostics);
+        }
+        clock.stats.expanded_tokens += entry.expanded_tokens;
         vfs_digests.push(entry.digest);
         tus.push(entry);
     }
@@ -850,13 +1005,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 output_path: parsed.output.clone().unwrap_or_default(),
                 compiled_source_tus: tus.len(),
                 external_link_inputs: external_count,
-                sealed_memfd_objects: 0,
-                fatbin_images_packed: 0,
-                vulkan_prescan_bytes: 0,
-                vulkan_device_name: None,
                 vfs_content_digests: vfs_digests,
-                link_stats: None,
-                total_wall_us: t0.elapsed().as_micros() as u64,
+                ..NgBuildReport::default()
             });
         }
     }
@@ -896,13 +1046,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             output_path: out_path,
             compiled_source_tus: tus.len(),
             external_link_inputs: external_count,
-            sealed_memfd_objects: 0,
-            fatbin_images_packed: 0,
-            vulkan_prescan_bytes: 0,
-            vulkan_device_name: None,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -923,19 +1068,16 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
     if h.syntax_only {
         for tu in &tus {
-            validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend)?;
+            validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend, clock)?;
         }
         return Ok(NgBuildReport {
             output_path: PathBuf::new(),
             compiled_source_tus: tus.len(),
             external_link_inputs: external_count,
-            sealed_memfd_objects: 0,
-            fatbin_images_packed: 0,
             vulkan_prescan_bytes,
             vulkan_device_name,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -947,9 +1089,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             &tus,
             parsed.nvcc_phase,
             &gencodes,
-            h.ptxas_bin.as_deref(),
+            h.ptxas_bin.as_deref().map(PtxAssembler::local),
             parsed.gpu_rdc,
             &backend,
+            clock,
         )?;
         let out_path = parsed
             .output
@@ -959,14 +1102,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         return Ok(NgBuildReport {
             output_path: out_path,
             compiled_source_tus: tus.len(),
-            external_link_inputs: 0,
-            sealed_memfd_objects: 0,
             fatbin_images_packed,
             vulkan_prescan_bytes,
             vulkan_device_name,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -990,8 +1130,9 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 parsed.freestanding,
                 parsed.gpu_rdc,
                 &gencodes,
-                h.ptxas_bin.as_deref(),
+                h.ptxas_bin.as_deref().map(PtxAssembler::local),
                 &backend,
+                clock,
             )?;
             total_fatbin_imgs += fb_imgs;
 
@@ -1018,14 +1159,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         return Ok(NgBuildReport {
             output_path: reported_out,
             compiled_source_tus: tus.len(),
-            external_link_inputs: 0,
-            sealed_memfd_objects: 0,
             fatbin_images_packed: total_fatbin_imgs,
             vulkan_prescan_bytes,
             vulkan_device_name,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -1054,9 +1192,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         .map(|(tu_idx, tu)| -> Result<CompiledOrderSlot, String> {
             let label_base = tu.path.to_string_lossy().into_owned();
             if tu.kind.is_assembly() {
-                let as_arch = map_as_arch(ir_arch)?;
-                let elf = gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
-                    .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?;
+                let elf = assemble_object(tu, ir_arch, clock)?;
                 return Ok(CompiledOrderSlot {
                     order_idx: tu.order_idx,
                     objects: vec![(format!("{label_base}.o"), elf)],
@@ -1070,9 +1206,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
             let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
             let (mut pipe, norm) = tu
-                .compile(ir_arch, &fe_opts, &local_be)
+                .compile(ir_arch, &fe_opts, &local_be, clock)
                 .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
 
+            let assembly = clock.start(Phase::InlineAsm);
             let asm_seed = format!("{label_base}#{tu_idx}");
             let asm_module = lower_tu_host_asm_module(
                 &mut pipe.split.host,
@@ -1086,7 +1223,9 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 &norm.cxx_asm_symbol_renames,
             )?;
             prune_unreferenced_host_externs(&mut pipe.split.host);
+            drop(assembly);
 
+            let _codegen = clock.start(Phase::CodegenElf);
             let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
             let emit_opts = EmitOptions {
                 freestanding: want_freestanding && has_main,
@@ -1099,7 +1238,12 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             let has_cuda_launches = pipe.split.host.has_cuda_launches;
 
             let dev_imgs = if has_cuda {
-                build_fatbin_images_for_device_mir(&pipe.split.device, &gencodes, ptxas_bin, rdc)?
+                build_fatbin_images_for_device_mir(
+                    &pipe.split.device,
+                    &gencodes,
+                    ptxas_bin.map(PtxAssembler::local),
+                    rdc,
+                )?
             } else {
                 Vec::new()
             };
@@ -1215,6 +1359,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         slots_by_order[slot.order_idx] = Some(slot_fds);
     }
 
+    let packaging = (!merged_fatbin_images.is_empty()).then(|| clock.start(Phase::CodegenElf));
     // Whole-program `-fgpu-rdc` `nvlink` device-linking if `nvlink` is present.
     let mut final_fatbin_rdc = parsed.gpu_rdc;
     if parsed.gpu_rdc
@@ -1266,6 +1411,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         extra_tail_memfds.push(("__gpucc_device_fatbin.o".to_string(), memfd));
     }
 
+    drop(packaging);
+    let _link = clock.start(Phase::Link);
     // Build hosted or freestanding linker plan (CRT discovery, `-L`/`-l`, `PT_INTERP`, Nix `DT_RUNPATH`).
     let mut plan = build_link_plan(inv, any_cxx_tu, any_cuda_registration, any_cuda_launches)?;
 
@@ -1484,29 +1631,6 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         daemon::write_artifact_atomic(map_path, map_text.as_bytes())?;
     }
 
-    let total_wall_us = t0.elapsed().as_micros() as u64;
-    if h.print_stats {
-        let st = &linked.stats;
-        let hc_stats = header_cache.stats();
-        eprintln!(
-            "[gpucc-ng] target={} tus={} hdr_cache(hits={},miopt={}) sealed_memfds={} fatbin_imgs={} vk_bytes={} | secs={} (gc_removed={}, icf_folded={}, str_dedup={}) dsos={} out={}B | total={}us",
-            st.arch_name,
-            tus.len(),
-            hc_stats.unit_cache_hits,
-            hc_stats.include_guard_skips + hc_stats.pragma_once_skips,
-            all_sealed_count,
-            fatbin_images_packed,
-            vulkan_prescan_bytes,
-            st.total_input_sections,
-            st.gc_dead_sections_removed,
-            st.icf_folded_sections,
-            st.strings_deduplicated,
-            st.needed_shared_libraries,
-            st.output_bytes,
-            total_wall_us
-        );
-    }
-
     Ok(NgBuildReport {
         output_path: out_path,
         compiled_source_tus: tus.len(),
@@ -1517,7 +1641,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         vulkan_device_name,
         vfs_content_digests: vfs_digests,
         link_stats: Some(linked.stats),
-        total_wall_us,
+        ..NgBuildReport::default()
     })
 }
 
@@ -1593,7 +1717,12 @@ pub fn compile_sources_to_link_objects(
             let has_cuda =
                 !pipe.split.device.funcs.is_empty() || !pipe.split.device.const_vars.is_empty();
             let dev_imgs = if has_cuda {
-                build_fatbin_images_for_device_mir(&pipe.split.device, &gencodes, ptxas_bin, rdc)?
+                build_fatbin_images_for_device_mir(
+                    &pipe.split.device,
+                    &gencodes,
+                    ptxas_bin.map(PtxAssembler::local),
+                    rdc,
+                )?
             } else {
                 Vec::new()
             };
@@ -1726,7 +1855,7 @@ pub fn compile_sources_to_link_objects(
 fn build_fatbin_images_for_device_mir(
     device_mir: &gpucc_ir::mir::MirModule,
     gencodes: &[GencodeSpec],
-    ptxas_bin: Option<&Path>,
+    mut assembler: Option<PtxAssembler<'_>>,
     rdc: bool,
 ) -> Result<Vec<FatbinImage>, String> {
     let mut imgs = Vec::new();
@@ -1734,12 +1863,12 @@ fn build_fatbin_images_for_device_mir(
         let ptx_text = emit_ptx_module_with_arch(device_mir, &spec.real_code)?;
         let ptx_bytes = ptx_text.into_bytes();
         if spec.emit_cubin
-            && let Some(ptxas) = ptxas_bin
+            && let Some(ptxas) = &mut assembler
         {
-            let cubin = try_assemble_ptx_with_ptxas(ptxas, &ptx_bytes, &spec.real_code, rdc)?;
+            let cubin = ptxas.assemble(&ptx_bytes, &spec.real_code, rdc)?;
             imgs.push(FatbinImage::cubin(spec.sm_number, cubin));
         }
-        if spec.emit_ptx || ptxas_bin.is_none() {
+        if spec.emit_ptx || assembler.is_none() {
             let (_, ptx_major, ptx_minor) = ptx_version_for_arch(&spec.real_code);
             imgs.push(FatbinImage::ptx(spec.sm_number, ptx_major, ptx_minor, ptx_bytes));
         }
@@ -1771,6 +1900,8 @@ mod tests {
                 raw_preproc_text: String::new(),
                 preproc_tokens: None,
                 dep_includes: Vec::new(),
+                diagnostics: String::new(),
+                expanded_tokens: 0,
             };
             tu.set_input(stream, false);
             assert_eq!(tu.raw_preproc_text.capacity(), 0);

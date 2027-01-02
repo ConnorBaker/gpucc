@@ -7,6 +7,9 @@
 //!      `LogicalItem`s + `CondMaskMonoid` jump tables + `$O(1)$` `#pragma once` / MIOPT skips),
 //!      re-reading live file bytes from page cache on every lookup so sub-millisecond `conftest.h`
 //!      in-place overwrites on the exact same path and inode NEVER serve stale header contents.
+//!    - A bounded, sharded artifact memo keyed *after* live preprocessing. Successful
+//!      hits reuse only codegen outputs and assembler warnings, never a previous
+//!      request's banner, preprocessor diagnostics, timing or depfile.
 //!    - One cross-wave `Arc<HybridBackend>` (`gpucc-hal` / `AdaptiveWaveEngine`) keeping the
 //!      Vulkan 1.4 `VkDevice`, all 33 SPIR-V 1.6 compute pipelines, and zero-copy coherent-cached
 //!      `UnifiedBuffer` `SlabPool`s warm across waves.
@@ -23,15 +26,17 @@
 //!    - Compiles all valid TUs in parallel (`std::thread::scope`) over `&*backend`, isolating any
 //!      parse/preprocess/type/assembly error strictly to the broken TU while sibling TUs succeed.
 //! 3. **Transparent `GPUCC_SOCKET` Client Routing**:
-//!    - Single-TU `-c` invocations under any persona (`cc`, `gcc`, `c++`, `g++`, `clang`, `nvcc`,
+//!    - Single-TU `-c` and device-only invocations under any persona (`cc`, `gcc`, `c++`, `g++`, `clang`, `nvcc`,
 //!      `gpucc-ng`) automatically forward to `GPUCC_SOCKET` when set and reachable, atomically
 //!      writing `.o` and `.d` artifacts in the client's working directory, and fall back
 //!      **seamlessly and silently** to normal in-process compilation when unset or unreachable.
 
+mod memo;
+
 use std::any::Any;
 use std::borrow::Cow;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::panic::{self, AssertUnwindSafe};
@@ -44,9 +49,9 @@ use rayon::prelude::*;
 
 use gpucc_algebra::{ComputeBackend, ParallelCpuBackend};
 use gpucc_driver::{
-    AbiWaveKey, CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer,
-    CoalescerServerHandle, CompileRequest, ContentDigest128, DaemonCliOptions, DepfileOptions,
-    DriverEnv, NvccPhase, OrderedDriverItem, SourceInputKind, TargetArch as CliTargetArch,
+    CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer, CoalescerServerHandle,
+    CompileRequest, ContentDigest128, DaemonCliOptions, DepfileOptions, DriverEnv, NvccPhase,
+    OrderedDriverItem, ParsedCommand, SourceInputKind, TargetArch as CliTargetArch,
     TuCompileResult, compute_abi_flags_digest, derive_depfile_output_path, format_depfile,
     join_cwd_preserving_curdir,
 };
@@ -56,17 +61,24 @@ use gpucc_hal::{
 use gpucc_ir::{FrontendOptions, TargetArch as IrTargetArch};
 use gpucc_preproc::{HeaderCache, HeaderCacheStats, PpTokenKind};
 
+use self::memo::{ArtifactMemo, artifact_key};
+use crate::timing::{Phase, PhaseClock, PhaseTimings};
 use crate::toolchain::{
-    CwdPathMapper, DriverEarlyOutcome, NgDriverInvocation, parse_driver_argv_with_env_and_cwd,
+    CwdPathMapper, DriverEarlyOutcome, NgDriverInvocation, has_time_report_flag,
+    parse_driver_argv_with_env_and_cwd, split_driver_env,
 };
 use crate::{
-    NgBuildReport, PreprocessedTuEntry, TuPreprocessor, compile_single_tu_object,
-    effective_gencode_specs, emit_device_phase_tus, map_host_targets, validate_single_tu_syntax,
+    NgBuildReport, PreprocessedTuEntry, PtxAssembler, TuPreprocessor, compile_single_tu_object,
+    effective_gencode_specs, effective_pic, emit_device_phase_tus, map_host_targets,
+    validate_single_tu_syntax,
 };
 
 /// Environment variable pointing compiler driver invocations at a live resident daemon socket.
 pub const GPUCC_SOCKET_ENV: &str = "GPUCC_SOCKET";
 
+// The existing coalescer frame has no extension fields. Only an ng client
+// advertises support for a private timings record on successful responses.
+const TIMINGS_RECORD_ARG: &str = "--__gpucc-ng-timings-v1";
 const SHUTDOWN_SENTINEL_FLAG: &str = "--__gpucc-internal-daemon-shutdown";
 const SHUTDOWN_SENTINEL_SOURCE: &str = "__GPUCC_DAEMON_SHUTDOWN__";
 const DEFAULT_DAEMON_IO_TIMEOUT_MS: u64 = 30_000;
@@ -112,14 +124,18 @@ pub struct ResidentDaemonMetrics {
     pub hal: BackendStatsSnapshot,
     pub fused_prescan_waves: u64,
     pub fused_prescan_bytes: u64,
+    /// Successful Stage 3 requests, including artifact memo hits.
     pub compiled_tus: u64,
+    pub memo_hits: u64,
 }
 
 #[derive(Default)]
-struct DaemonCounters {
+struct DaemonState {
     fused_prescan_waves: AtomicU64,
     fused_prescan_bytes: AtomicU64,
     compiled_tus: AtomicU64,
+    memo_hits: AtomicU64,
+    memo: ArtifactMemo,
 }
 
 /// Live handle to an in-process resident `gpucc-ng` micro-batch coalescing daemon.
@@ -127,7 +143,7 @@ pub struct ResidentDaemonHandle {
     socket_path: PathBuf,
     header_cache: Arc<HeaderCache>,
     backend: Arc<HybridBackend>,
-    counters: Arc<DaemonCounters>,
+    state: Arc<DaemonState>,
     stop_signal: Arc<(Mutex<bool>, Condvar)>,
     _daemon_pool: Option<Arc<rayon::ThreadPool>>,
     server: Option<CoalescerServerHandle>,
@@ -156,9 +172,10 @@ impl ResidentDaemonHandle {
             coalescer,
             header_cache: self.header_cache.stats(),
             hal: self.backend.stats(),
-            fused_prescan_waves: self.counters.fused_prescan_waves.load(Ordering::Relaxed),
-            fused_prescan_bytes: self.counters.fused_prescan_bytes.load(Ordering::Relaxed),
-            compiled_tus: self.counters.compiled_tus.load(Ordering::Relaxed),
+            fused_prescan_waves: self.state.fused_prescan_waves.load(Ordering::Relaxed),
+            fused_prescan_bytes: self.state.fused_prescan_bytes.load(Ordering::Relaxed),
+            compiled_tus: self.state.compiled_tus.load(Ordering::Relaxed),
+            memo_hits: self.state.memo_hits.load(Ordering::Relaxed),
         }
     }
 
@@ -242,6 +259,9 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
     }
     cfg.io_timeout_ms = DEFAULT_DAEMON_IO_TIMEOUT_MS;
 
+    // Hash the running executable once outside the wave pool. Never block
+    // parallel workers on another worker doing nested Rayon BLAKE3 work.
+    let _ = memo::compiler_digest();
     let header_cache = Arc::new(HeaderCache::new());
     let backend = select_backend_with(HalConfig::default(), SelectionEnv::from_process_env());
     if backend.is_vulkan() {
@@ -253,7 +273,7 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
         backend.reset_stats();
     }
     let backend = Arc::new(backend);
-    let counters = Arc::new(DaemonCounters::default());
+    let state = Arc::new(DaemonState::default());
     let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
     let daemon_pool = rayon::ThreadPoolBuilder::new()
         .thread_name(|i| format!("gpucc-daemon-{i}"))
@@ -267,17 +287,16 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
 
     let hc_cb = Arc::clone(&header_cache);
     let be_cb = Arc::clone(&backend);
-    let cnt_cb = Arc::clone(&counters);
+    let state_cb = Arc::clone(&state);
     let stop_cb = Arc::clone(&stop_signal);
     let pool_cb = daemon_pool.clone();
 
-    let server = CoalescerServer::start(cfg, move |abi_key, reqs| {
+    let server = CoalescerServer::start(cfg, move |_, reqs| {
         execute_coalesced_wave(
-            abi_key,
             reqs,
             &hc_cb,
             &be_cb,
-            &cnt_cb,
+            &state_cb,
             &stop_cb,
             pool_cb.as_deref(),
         )
@@ -293,7 +312,7 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
         socket_path,
         header_cache,
         backend,
-        counters,
+        state,
         stop_signal,
         _daemon_pool: daemon_pool,
         server: Some(server),
@@ -352,8 +371,9 @@ pub fn stop_daemon(socket_override: Option<&Path>) -> Result<(), String> {
 }
 
 fn is_shutdown_request(req: &CompileRequest) -> bool {
+    // A dependency target or other operand may have a reserved spelling.
     req.source_path == SHUTDOWN_SENTINEL_SOURCE
-        || req.argv.iter().any(|a| a == SHUTDOWN_SENTINEL_FLAG)
+        && matches!(req.argv.as_slice(), [_, flag] if flag == SHUTDOWN_SENTINEL_FLAG)
 }
 
 fn prog_name_from_argv(argv: &[String]) -> &str {
@@ -402,16 +422,13 @@ fn resolve_program_in_cwd_and_path(
     }
     if let Some(path_str) = client_path_env {
         for dir in std::env::split_paths(path_str) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
             let base_dir = if dir.is_relative() {
                 join_cwd_preserving_curdir(cwd, &dir)
             } else {
                 dir
             };
             let cand = base_dir.join(prog);
-            if cand.is_file() {
+            if fs::metadata(&cand).is_ok_and(|m| m.is_file() && m.mode() & 0o111 != 0) {
                 return cand;
             }
         }
@@ -419,70 +436,52 @@ fn resolve_program_in_cwd_and_path(
     prog.to_path_buf()
 }
 
-fn escape_c_string_prefix(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
-/// Strip `<cwd>/` from `__FILE__`-expanded string literal tokens originating from relative source
-/// or relative include/pre-include paths (while preserving explicit absolute paths), guaranteeing
-/// byte-for-byte `.o` `.rodata` identity with standalone in-cwd compilation even under `assert()`.
-pub(crate) fn strip_daemon_cwd_from_file_tokens(
-    cwd: &Path,
+/// Restore only filenames the daemon actually synthesized. A CWD prefix can
+/// also occur in an unrelated string literal, in a comment or in a #line name;
+/// none of those should change either the object or an assembler `.file`.
+pub(crate) fn remap_file_tokens(
+    fs_path: &Path,
     logical_source: &Path,
     mapper: &CwdPathMapper,
-    raw_root_bytes: &[u8],
-    tokens: &mut [gpucc_preproc::PpToken],
+    stream: &mut gpucc_preproc::PreprocTokenStream,
 ) {
-    let cwd_str = cwd.to_string_lossy();
-    let trimmed = cwd_str.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return;
-    }
-    let cwd_slash = format!("{trimmed}/");
-    if raw_root_bytes
-        .windows(cwd_slash.len())
-        .any(|w| w == cwd_slash.as_bytes())
+    use gpucc_preproc::make_c_string_literal;
+    if !stream
+        .tokens
+        .iter()
+        .any(|t| matches!(&t.kind, PpTokenKind::StringLit(s) if s.starts_with("\"/")))
     {
         return;
     }
-    let quoted_prefix = format!("\"{}", escape_c_string_prefix(&cwd_slash));
-    let protected_abs_source = logical_source.is_absolute().then(|| {
-        format!(
-            "\"{}\"",
-            escape_c_string_prefix(&logical_source.to_string_lossy())
-        )
-    });
-    let protected_abs_dirs: Vec<String> = mapper
-        .explicit_abs_dirs()
+    // __BASE_FILE__ can be expanded from an included header as well.
+    let root = make_c_string_literal(&fs_path.to_string_lossy());
+    let source = make_c_string_literal(&logical_source.to_string_lossy());
+    let names: Vec<_> = stream
+        .files
+        .entries()
         .iter()
-        .map(|d| {
-            let ds = d.to_string_lossy();
-            let d_slash = format!("{}/", ds.trim_end_matches('/'));
-            format!("\"{}", escape_c_string_prefix(&d_slash))
+        .map(|file| {
+            let path = file.physical_path.as_deref()?;
+            if path == fs_path || path.as_os_str() != Path::new(&file.logical_name).as_os_str() {
+                return None;
+            }
+            let mapped = mapper.map_included_path(path);
+            (mapped != file.logical_name).then(|| {
+                (
+                    make_c_string_literal(&file.logical_name),
+                    make_c_string_literal(&mapped),
+                )
+            })
         })
         .collect();
-
-    for tok in tokens.iter_mut() {
-        if let PpTokenKind::StringLit(ref mut lit) = tok.kind {
-            if protected_abs_source.as_deref() == Some(lit.as_str()) {
-                continue;
-            }
-            if protected_abs_dirs
-                .iter()
-                .any(|abs_pfx| lit.starts_with(abs_pfx))
+    for token in &mut stream.tokens {
+        if let PpTokenKind::StringLit(literal) = &mut token.kind {
+            if *literal == root {
+                literal.clone_from(&source);
+            } else if let Some((original, mapped)) = &names[token.file_id.index()]
+                && literal == original
             {
-                continue;
-            }
-            if let Some(rest) = lit.strip_prefix(&quoted_prefix) {
-                *lit = format!("\"{rest}");
+                literal.clone_from(mapped);
             }
         }
     }
@@ -497,6 +496,8 @@ struct ParsedDaemonJob {
     logical_source: PathBuf,
     source_kind: SourceInputKind,
     explicit_lang: Option<String>,
+    timings_record: bool,
+    diagnostics: String,
 }
 
 struct PreprocessedDaemonJob {
@@ -504,6 +505,39 @@ struct PreprocessedDaemonJob {
     tu: PreprocessedTuEntry,
     prescan_len: usize,
     depfile_bytes: Option<Vec<u8>>,
+    clock: PhaseClock,
+    resolved_ptxas: Option<PathBuf>,
+    effective_pic: bool,
+    memo_key: Option<memo::ArtifactKey>,
+}
+
+impl ParsedDaemonJob {
+    fn result(
+        self,
+        output: Result<(Vec<u8>, usize), String>,
+        depfile_bytes: Option<Vec<u8>>,
+        clock: PhaseClock,
+    ) -> TuCompileResult {
+        let mut diagnostics = self.inv.verbose_banner.unwrap_or_default();
+        diagnostics.push_str(&self.diagnostics);
+        let timings = clock.finish();
+        if self.timings_record
+            && let Ok((_, images)) = &output
+        {
+            timings.append_record(&mut diagnostics, *images);
+        } else if self.inv.time_report {
+            diagnostics.push_str(&timings.to_string());
+        }
+        match output {
+            Ok((output_bytes, _)) => TuCompileResult {
+                exit_code: 0,
+                diagnostics,
+                output_bytes,
+                depfile_bytes,
+            },
+            Err(e) => format_tu_error(&self.prog_name, Some(&diagnostics), &e),
+        }
+    }
 }
 
 /// The HAL wave API takes one contiguous byte slice per TU. Only stage bytes when a
@@ -541,10 +575,13 @@ fn parse_single_daemon_request(
     } else {
         PathBuf::from(&req.cwd)
     };
-    let (clean_argv, encoded_env) = DriverEnv::strip_from_synthetic_args(&req.argv);
-    let env = encoded_env.unwrap_or_else(DriverEnv::from_process_env);
+    let (mut clean_argv, env) = split_driver_env(&req.argv);
+    let timings_record = clean_argv.get(1).is_some_and(|a| a == TIMINGS_RECORD_ARG);
+    if timings_record {
+        clean_argv.remove(1);
+    }
 
-    let inv = match parse_driver_argv_with_env_and_cwd(&clean_argv, &env, Some(&cwd)) {
+    let mut inv = match parse_driver_argv_with_env_and_cwd(&clean_argv, &env, Some(&cwd)) {
         Ok(Ok(inv)) => inv,
         Ok(Err(DriverEarlyOutcome::PrintStdout(text))) => {
             return Err(TuCompileResult {
@@ -574,6 +611,9 @@ fn parse_single_daemon_request(
         }
     };
 
+    // The server's environment is never a client's timing preference, even
+    // for a raw RPC or on a compilation error. CLI clients forward their opt-in.
+    inv.time_report = has_time_report_flag(&inv.parsed);
     let prog_name = inv.parsed.prog_name.clone();
     let banner = inv.verbose_banner.as_deref();
 
@@ -591,15 +631,10 @@ fn parse_single_daemon_request(
             "textual host `-S` emission is not supported (`gpucc-codegen` emits ELF64 machine code directly; use `-c` or `--target=nvptx64`)",
         ));
     }
-    if !inv.parsed.compile_only
+    if !emits_compile_artifact(&inv.parsed)
         && !inv.parsed.preprocess_only
         && !inv.parsed.depfile.preprocess_only
         && !inv.parsed.hosted.syntax_only
-        && inv.parsed.target != CliTargetArch::Nvptx64
-        && !matches!(
-            inv.parsed.nvcc_phase,
-            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
-        )
     {
         return Err(format_tu_error(
             &prog_name,
@@ -660,6 +695,8 @@ fn parse_single_daemon_request(
         logical_source,
         source_kind,
         explicit_lang,
+        timings_record,
+        diagnostics: String::new(),
     })
 }
 
@@ -699,11 +736,10 @@ fn maybe_trigger_test_panic(stage: u8, source_label: &str) {
 }
 
 fn execute_coalesced_wave(
-    _abi_key: &AbiWaveKey,
     reqs: &[CompileRequest],
     header_cache: &Arc<HeaderCache>,
     backend: &Arc<HybridBackend>,
-    counters: &Arc<DaemonCounters>,
+    state: &DaemonState,
     stop_signal: &Arc<(Mutex<bool>, Condvar)>,
     daemon_pool: Option<&rayon::ThreadPool>,
 ) -> Vec<TuCompileResult> {
@@ -743,6 +779,7 @@ fn execute_coalesced_wave(
     // Stage 1: Fused parallel CLI/env parsing + `Arc<HeaderCache>` preprocessing strictly relative
     // to each client's `req.cwd` over `daemon_pool` (isolated from any caller global `rayon` pool)
     // with per-client `catch_unwind` so a panic in one TU never aborts sibling TUs in the wave!
+    let before = header_cache.stats();
     let preproc_outcomes: Vec<Result<PreprocessedDaemonJob, (usize, TuCompileResult)>> =
         run_in_daemon_pool(daemon_pool, || {
             active_reqs
@@ -770,37 +807,46 @@ fn execute_coalesced_wave(
                 .collect()
         });
 
+    // HeaderCache counters are shared and atomic. Take one delta for the
+    // entire parallel wave rather than mixing cumulative totals into each TU.
+    let after = header_cache.stats();
+    let cache_delta = HeaderCacheStats {
+        cached_units: after.cached_units,
+        unit_cache_hits: after.unit_cache_hits - before.unit_cache_hits,
+        unit_cache_misses: after.unit_cache_misses - before.unit_cache_misses,
+        pragma_once_skips: after.pragma_once_skips - before.pragma_once_skips,
+        include_guard_skips: after.include_guard_skips - before.include_guard_skips,
+    };
     let mut ready_jobs: Vec<PreprocessedDaemonJob> = Vec::with_capacity(preproc_outcomes.len());
     for outcome in preproc_outcomes {
         match outcome {
-            Ok(ready) => {
+            Ok(mut ready) => {
+                ready.clock.stats.header_cache = cache_delta;
+                let req_idx = ready.job.req_idx;
                 // Early completion for `-M` / `-MM` depfile-only or `-E` preprocess-only requests.
                 let parsed = &ready.job.inv.parsed;
                 if parsed.depfile.enabled && parsed.depfile.preprocess_only {
-                    let out_bytes = if parsed.depfile.output_file.is_none()
-                        && parsed.output.is_none()
-                    {
-                        ready.depfile_bytes.clone().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
-                    final_results[ready.job.req_idx] = Some(TuCompileResult {
-                        exit_code: 0,
-                        diagnostics: ready.job.inv.verbose_banner.clone().unwrap_or_default(),
-                        output_bytes: out_bytes,
-                        depfile_bytes: ready.depfile_bytes,
-                    });
+                    let out_bytes =
+                        if parsed.depfile.output_file.is_none() && parsed.output.is_none() {
+                            ready.depfile_bytes.clone().unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+                    final_results[req_idx] = Some(ready.job.result(
+                        Ok((out_bytes, 0)),
+                        ready.depfile_bytes,
+                        ready.clock,
+                    ));
                 } else if parsed.preprocess_only {
                     let mut text = ready.tu.raw_preproc_text;
                     if !text.is_empty() && !text.ends_with('\n') {
                         text.push('\n');
                     }
-                    final_results[ready.job.req_idx] = Some(TuCompileResult {
-                        exit_code: 0,
-                        diagnostics: ready.job.inv.verbose_banner.clone().unwrap_or_default(),
-                        output_bytes: text.into_bytes(),
-                        depfile_bytes: ready.depfile_bytes,
-                    });
+                    final_results[req_idx] = Some(ready.job.result(
+                        Ok((text.into_bytes(), 0)),
+                        ready.depfile_bytes,
+                        ready.clock,
+                    ));
                 } else {
                     ready_jobs.push(ready);
                 }
@@ -822,8 +868,8 @@ fn execute_coalesced_wave(
                     &inputs.iter().map(Cow::as_ref).collect::<Vec<_>>(),
                 )
             {
-                counters.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
-                counters
+                state.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
+                state
                     .fused_prescan_bytes
                     .fetch_add(wave.report.total_source_bytes as u64, Ordering::Relaxed);
             }
@@ -853,9 +899,9 @@ fn execute_coalesced_wave(
                             let use_hal = use_hal_for_single
                                 || (backend.is_vulkan() && ready.prescan_len >= gpu_lex_grain);
                             if use_hal {
-                                compile_daemon_job(ready, &**backend)
+                                compile_daemon_job(ready, &**backend, state)
                             } else {
-                                compile_daemon_job(ready, &per_tu_cpu)
+                                compile_daemon_job(ready, &per_tu_cpu, state)
                             }
                         })) {
                             Ok(res) => res,
@@ -868,7 +914,7 @@ fn execute_coalesced_wave(
                             }
                         };
                         if res.exit_code == 0 {
-                            counters.compiled_tus.fetch_add(1, Ordering::Relaxed);
+                            state.compiled_tus.fetch_add(1, Ordering::Relaxed);
                         }
                         (req_idx, res)
                     })
@@ -887,20 +933,18 @@ fn execute_coalesced_wave(
 }
 
 fn preprocess_daemon_job(
-    job: ParsedDaemonJob,
+    mut job: ParsedDaemonJob,
     hc: &Arc<HeaderCache>,
 ) -> Result<PreprocessedDaemonJob, (usize, TuCompileResult)> {
+    let mut clock = PhaseClock::new();
     let req_idx = job.req_idx;
     let parsed = &job.inv.parsed;
     let h = &parsed.hosted;
     let gencodes = effective_gencode_specs(parsed);
     let sm_number = gencodes[0].sm_number;
-    let default_pic = !parsed.compile_only
-        && !parsed.preprocess_only
-        && !h.syntax_only
-        && (h.shared || h.pie_override == Some(true));
-    let effective_pic = h.pic_override.unwrap_or(default_pic);
+    let effective_pic = effective_pic(parsed);
 
+    let preproc = clock.start(Phase::Preproc);
     let tu = TuPreprocessor {
         inv: &job.inv,
         env: &job.env,
@@ -914,13 +958,13 @@ fn preprocess_daemon_job(
         &job.logical_source,
         job.source_kind,
         job.explicit_lang.as_deref(),
-    )
-    .map_err(|e| {
-        (
-            req_idx,
-            format_tu_error(&job.prog_name, job.inv.verbose_banner.as_deref(), &e),
-        )
-    })?;
+    );
+    drop(preproc);
+    let mut tu = match tu {
+        Ok(tu) => tu,
+        Err(e) => return Err((req_idx, job.result(Err(e), None, clock))),
+    };
+    clock.stats.expanded_tokens = tu.expanded_tokens;
 
     let depfile_bytes = if parsed.depfile.enabled {
         let dep_text = format_depfile(
@@ -934,100 +978,123 @@ fn preprocess_daemon_job(
         None
     };
 
+    let resolved_ptxas = h
+        .ptxas_bin
+        .as_deref()
+        .map(|p| resolve_program_in_cwd_and_path(&job.cwd, p, job.env.path.as_deref()));
+    let key_start = Instant::now();
+    let memo_key = artifact_key(
+        &job,
+        &tu,
+        effective_pic,
+        sm_number,
+        resolved_ptxas.as_deref(),
+    );
+    if memo_key.is_some() {
+        clock.stats.memo_key_us = key_start.elapsed().as_micros() as u64;
+    }
+    job.diagnostics = std::mem::take(&mut tu.diagnostics);
     Ok(PreprocessedDaemonJob {
         job,
         prescan_len: tu.prescan_chunks().map(str::len).sum(),
         tu,
         depfile_bytes,
+        clock,
+        resolved_ptxas,
+        effective_pic,
+        memo_key,
     })
 }
 
 fn compile_daemon_job<B: ComputeBackend>(
-    ready: PreprocessedDaemonJob,
+    mut ready: PreprocessedDaemonJob,
     backend: &B,
+    state: &DaemonState,
 ) -> TuCompileResult {
-    let inv = &ready.job.inv;
-    let parsed = &inv.parsed;
+    if let Some(key) = ready.memo_key
+        && key.still_current(ready.resolved_ptxas.as_deref())
+    {
+        let start = Instant::now();
+        let hit = state.memo.get(key.digest, &mut ready.job.diagnostics);
+        ready.clock.stats.memo_lookup_us = start.elapsed().as_micros() as u64;
+        if let Some(artifact) = hit {
+            state.memo_hits.fetch_add(1, Ordering::Relaxed);
+            ready.clock.stats.memo_hit = true;
+            return ready
+                .job
+                .result(Ok(artifact), ready.depfile_bytes, ready.clock);
+        }
+    }
+    let mut tool_diagnostics = String::new();
+    let result = compile_artifact(&ready, backend, &mut tool_diagnostics);
+    if let (Some(key), Ok((bytes, images))) = (ready.memo_key, &result)
+        && key.still_current(ready.resolved_ptxas.as_deref())
+    {
+        state
+            .memo
+            .insert(key.digest, bytes, *images, &tool_diagnostics);
+    }
+    ready.job.diagnostics.push_str(&tool_diagnostics);
+    ready.job.result(result, ready.depfile_bytes, ready.clock)
+}
+
+fn compile_artifact<B: ComputeBackend>(
+    ready: &PreprocessedDaemonJob,
+    backend: &B,
+    tool_diagnostics: &mut String,
+) -> Result<(Vec<u8>, usize), String> {
+    let parsed = &ready.job.inv.parsed;
     let h = &parsed.hosted;
-    let banner = inv.verbose_banner.as_deref();
-
-    let (ir_arch, host_elf_arch) = match map_host_targets(parsed.target) {
-        Ok(pair) => pair,
-        Err(e) => return format_tu_error(&ready.job.prog_name, banner, &e),
-    };
-
+    let (ir_arch, host_elf_arch) = map_host_targets(parsed.target)?;
     let gencodes = effective_gencode_specs(parsed);
-    let default_pic = !parsed.compile_only
-        && !parsed.preprocess_only
-        && !h.syntax_only
-        && (h.shared || h.pie_override == Some(true));
-    let effective_pic = h.pic_override.unwrap_or(default_pic);
     let char_is_unsigned = h
         .char_unsigned_override
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
-    let resolved_ptxas = h.ptxas_bin.as_deref().map(|p| {
-        resolve_program_in_cwd_and_path(&ready.job.cwd, p, ready.job.env.path.as_deref())
-    });
-
     if h.syntax_only {
-        return match validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend) {
-            Ok(()) => TuCompileResult {
-                exit_code: 0,
-                diagnostics: inv.verbose_banner.clone().unwrap_or_default(),
-                output_bytes: Vec::new(),
-                depfile_bytes: ready.depfile_bytes,
-            },
-            Err(e) => format_tu_error(&ready.job.prog_name, banner, &e),
-        };
+        validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend, &ready.clock)?;
+        return Ok((Vec::new(), 0));
     }
 
+    let assembler = ready.resolved_ptxas.as_deref().map(|bin| PtxAssembler {
+        bin,
+        cwd: Some(&ready.job.cwd),
+        path: ready.job.env.path.as_deref(),
+        diagnostics: Some(tool_diagnostics),
+    });
     if ir_arch == IrTargetArch::Ptx
         || matches!(
             parsed.nvcc_phase,
             NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
         )
     {
-        return match emit_device_phase_tus(
+        return emit_device_phase_tus(
             std::slice::from_ref(&ready.tu),
             parsed.nvcc_phase,
             &gencodes,
-            resolved_ptxas.as_deref(),
+            assembler,
             parsed.gpu_rdc,
             backend,
-        ) {
-            Ok((bytes, _, _)) => TuCompileResult {
-                exit_code: 0,
-                diagnostics: inv.verbose_banner.clone().unwrap_or_default(),
-                output_bytes: bytes,
-                depfile_bytes: ready.depfile_bytes,
-            },
-            Err(e) => format_tu_error(&ready.job.prog_name, banner, &e),
-        };
+            &ready.clock,
+        )
+        .map(|(bytes, images, _)| (bytes, images));
     }
 
-    match compile_single_tu_object(
+    compile_single_tu_object(
         &ready.tu,
         0,
         ir_arch,
         host_elf_arch,
         &fe_opts,
-        effective_pic,
+        ready.effective_pic,
         parsed.freestanding,
         parsed.gpu_rdc,
         &gencodes,
-        resolved_ptxas.as_deref(),
+        assembler,
         backend,
-    ) {
-        Ok((obj_bytes, _fatbin_imgs)) => TuCompileResult {
-            exit_code: 0,
-            diagnostics: inv.verbose_banner.clone().unwrap_or_default(),
-            output_bytes: obj_bytes,
-            depfile_bytes: ready.depfile_bytes,
-        },
-        Err(e) => format_tu_error(&ready.job.prog_name, banner, &e),
-    }
+        &ready.clock,
+    )
 }
 
 // ============================================================================
@@ -1040,11 +1107,7 @@ fn compile_daemon_job<B: ComputeBackend>(
 pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, ContentDigest128) {
     let h = &inv.parsed.hosted;
     let target_str = inv.parsed.target.canonical_name().to_string();
-    let default_pic = !inv.parsed.compile_only
-        && !inv.parsed.preprocess_only
-        && !h.syntax_only
-        && (h.shared || h.pie_override == Some(true));
-    let effective_pic = h.pic_override.unwrap_or(default_pic);
+    let effective_pic = effective_pic(&inv.parsed);
     let gencodes = effective_gencode_specs(&inv.parsed);
 
     let mut abi_flags = Vec::with_capacity(inv.parsed.codegen_abi_flags.len() + 6);
@@ -1078,25 +1141,25 @@ pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, Cont
     (target_str, digest)
 }
 
+// nvlink is only invoked during whole-program linking. Neither the router nor
+// the artifact memo may handle a link (even a mixed `-dlink -c` request).
+fn emits_compile_artifact(parsed: &ParsedCommand) -> bool {
+    parsed.nvcc_phase != NvccPhase::DeviceLink
+        && (parsed.compile_only
+            || parsed.target == CliTargetArch::Nvptx64
+            || matches!(
+                parsed.nvcc_phase,
+                NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
+            ))
+        && !parsed.preprocess_only
+        && !parsed.depfile.preprocess_only
+        && !parsed.hosted.syntax_only
+        && (!parsed.assemble_only || parsed.target == CliTargetArch::Nvptx64)
+}
+
 fn single_tu_compile_source(inv: &NgDriverInvocation) -> Option<&Path> {
     let parsed = &inv.parsed;
-    let h = &parsed.hosted;
-    if !parsed.compile_only
-        || parsed.preprocess_only
-        || parsed.depfile.preprocess_only
-        || parsed.assemble_only
-        || h.syntax_only
-        || h.use_vulkan_lex_prescan
-        || parsed.dry_run
-        || parsed.target == CliTargetArch::Nvptx64
-        || matches!(
-            parsed.nvcc_phase,
-            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin | NvccPhase::DeviceLink
-        )
-    {
-        return None;
-    }
-    if parsed.output.as_deref() == Some(Path::new("-")) {
+    if !emits_compile_artifact(parsed) || parsed.hosted.use_vulkan_lex_prescan || parsed.dry_run {
         return None;
     }
     let mut single_source: Option<&Path> = None;
@@ -1133,9 +1196,15 @@ pub(crate) fn effective_depfile_output_path(
     derive_depfile_output_path(opts, source_path, compile_output)
 }
 
-fn derive_single_tu_object_output(inv: &NgDriverInvocation, source_path: &Path) -> PathBuf {
+fn derive_single_tu_output(inv: &NgDriverInvocation, source_path: &Path) -> PathBuf {
     if let Some(explicit) = &inv.parsed.output {
         explicit.clone()
+    } else if inv.parsed.nvcc_phase == NvccPhase::Fatbin {
+        PathBuf::from("a.fatbin")
+    } else if inv.parsed.nvcc_phase == NvccPhase::Cubin {
+        PathBuf::from("a.cubin")
+    } else if inv.parsed.target == CliTargetArch::Nvptx64 {
+        PathBuf::from("a.ptx")
     } else {
         let stem = source_path
             .file_stem()
@@ -1149,6 +1218,15 @@ fn derive_single_tu_object_output(inv: &NgDriverInvocation, source_path: &Path) 
 /// safely writing directly to character devices / FIFOs / symlinks-to-devices (such as
 /// `-o /dev/null`) without unlinking, replacing, or `chmod`-ing the device node.
 pub fn write_artifact_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    // The client, never the daemon, owns stdout. Use the binary stream, not
+    // print! (objects and fatbins are arbitrary bytes, including NULs).
+    if target == Path::new("-") {
+        let mut out = io::stdout().lock();
+        return out
+            .write_all(bytes)
+            .and_then(|()| out.flush())
+            .map_err(|e| format!("failed writing artifact to stdout: {e}"));
+    }
     write_artifact_atomic_with_mode(target, bytes, false)
 }
 
@@ -1177,51 +1255,32 @@ pub fn write_artifact_atomic_with_mode(
             .map_err(|e| format!("failed writing `{}`: {e}", target.display()));
     }
 
-    let file_name = target
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "out.o".to_string());
+    // Don't embed the target name: it may already be NAME_MAX bytes. Never
+    // fall back to truncating an existing regular file on a staging error.
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = target.with_file_name(format!(
-        ".{file_name}.gpucc_dtmp_{}_{}_{}",
-        std::process::id(),
-        seq,
-        nanos
-    ));
-
-    if fs::write(&tmp_path, bytes).is_ok() {
-        #[cfg(unix)]
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_path =
+        target.with_file_name(format!(".gpucc_dtmp_{}_{seq}_{nanos}", std::process::id()));
+    // create_new applies the *client's* umask, including on a memo hit, and
+    // prevents a preexisting scratch file or symlink from being overwritten.
+    let mut file = fs::File::create_new(&tmp_path)
+        .map_err(|e| format!("failed staging `{}`: {e}", target.display()))?;
+    let commit = || -> io::Result<()> {
+        file.write_all(bytes)?;
         if executable {
             use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = fs::metadata(&tmp_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o755);
-                let _ = fs::set_permissions(&tmp_path, perms);
-            }
+            file.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
-        if fs::rename(&tmp_path, target).is_ok() {
-            return Ok(());
-        }
+        drop(file);
+        fs::rename(&tmp_path, target)
+    };
+    commit().map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
-    }
-
-    fs::write(target, bytes).map_err(|e| format!("failed writing `{}`: {e}", target.display()))?;
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(target)
-            && meta.file_type().is_file()
-        {
-            let mut perms = meta.permissions();
-            perms.set_mode(0o755);
-            let _ = fs::set_permissions(target, perms);
-        }
-    }
-    Ok(())
+        format!("failed writing `{}`: {e}", target.display())
+    })
 }
 
 fn strip_prog_error_envelope(prog_name: &str, raw_diag: &str) -> String {
@@ -1241,14 +1300,14 @@ fn strip_prog_error_envelope(prog_name: &str, raw_diag: &str) -> String {
 }
 
 /// If `GPUCC_SOCKET` is set to a live reachable daemon socket AND `inv` is an eligible single-TU
-/// `-c` compilation job, route the compilation transparently over `CoalescerClient`.
+/// `-c` or device-only compilation job, route the compilation transparently over `CoalescerClient`.
 ///
 /// Returns:
 /// - `None` when `GPUCC_SOCKET` is unset, empty, not eligible, or unreachable (`NotFound`,
 ///   `ConnectionRefused`, etc.) so the caller falls back **seamlessly and silently** to normal
 ///   in-process compilation!
 /// - `Some(Ok(report))` when the daemon compiled the TU (`exit_code == 0`) and the client wrote
-///   the `.o` (and `.d` depfile if enabled).
+///   the object or device artifact (and `.d` depfile if enabled).
 /// - `Some(Err((exit_code, message)))` when the daemon reported a compilation error.
 pub fn try_route_compile_via_env_socket(
     inv: &NgDriverInvocation,
@@ -1263,7 +1322,7 @@ pub fn try_route_compile_via_env_socket(
     let cwd = std::env::current_dir().ok()?;
     let t0 = Instant::now();
 
-    let out_path = derive_single_tu_object_output(inv, source_path);
+    let out_path = derive_single_tu_output(inv, source_path);
     let (target_arch, codegen_abi_flags_digest) = compute_invocation_wave_digest(inv);
 
     let argv0 = raw_argv
@@ -1274,9 +1333,13 @@ pub fn try_route_compile_via_env_socket(
     env.args_preexpanded = true;
     let synth_env = env.encode_to_synthetic_args();
     let mut forwarded_argv =
-        Vec::with_capacity(1 + synth_env.len() + inv.parsed.expanded_cli_args.len());
+        Vec::with_capacity(3 + synth_env.len() + inv.parsed.expanded_cli_args.len());
     forwarded_argv.push(argv0);
     forwarded_argv.extend(synth_env);
+    forwarded_argv.push(TIMINGS_RECORD_ARG.to_string());
+    if inv.time_report && !has_time_report_flag(&inv.parsed) {
+        forwarded_argv.push("-ftime-report".to_string());
+    }
     forwarded_argv.extend(inv.parsed.expanded_cli_args.iter().cloned());
 
     let req = CompileRequest {
@@ -1291,7 +1354,7 @@ pub fn try_route_compile_via_env_socket(
 
     // Any socket transport failure (`NotFound`, `ConnectionRefused`, etc.) returns `None` for
     // silent zero-regression fallback to local in-process compilation!
-    let resp = CoalescerClient::compile(&sock_path, &req).ok()?;
+    let mut resp = CoalescerClient::compile(&sock_path, &req).ok()?;
 
     if resp.exit_code != 0 {
         let code = if resp.exit_code > 0 {
@@ -1303,38 +1366,46 @@ pub fn try_route_compile_via_env_socket(
         return Some(Err((code, clean_msg)));
     }
 
+    let record = PhaseTimings::take_record(&mut resp.diagnostics);
     if !resp.diagnostics.is_empty() {
         eprint!("{}", resp.diagnostics);
-        let _ = io::Write::flush(&mut io::stderr());
+        let _ = io::stderr().flush();
     }
 
-    if inv.parsed.depfile.enabled
-        && let Some(dep_bytes) = &resp.depfile_bytes
-        && let Some(dep_out) = effective_depfile_output_path(
+    let written = (|| {
+        if let Some(dep_out) = effective_depfile_output_path(
             &inv.parsed.depfile,
             source_path,
             inv.parsed.output.as_deref(),
-        )
-        && let Err(e) = write_artifact_atomic(&dep_out, dep_bytes)
-    {
+        ) {
+            let dep_bytes = resp
+                .depfile_bytes
+                .as_deref()
+                .ok_or_else(|| "daemon response missing requested depfile".to_string())?;
+            write_artifact_atomic(&dep_out, dep_bytes)
+                .map_err(|e| format!("failed writing depfile `{}`: {e}", dep_out.display()))?;
+        }
+        write_artifact_atomic(&out_path, &resp.output_bytes)
+    })();
+
+    // Include transport, coalescing delay and output writes in client wall time.
+    // Older servers may not return a structured record.
+    let total_wall_us = t0.elapsed().as_micros() as u64;
+    let (mut phase_timings, fatbin_images_packed) = record.unwrap_or_default();
+    phase_timings.total_wall_us = total_wall_us;
+    if record.is_some() && inv.time_report {
+        eprint!("{phase_timings}");
+    }
+    if let Err(e) = written {
         return Some(Err((1, e)));
     }
-
-    if let Err(e) = write_artifact_atomic(&out_path, &resp.output_bytes) {
-        return Some(Err((1, e)));
-    }
-
     Some(Ok(NgBuildReport {
         output_path: out_path,
         compiled_source_tus: 1,
-        external_link_inputs: 0,
-        sealed_memfd_objects: 0,
-        fatbin_images_packed: 0,
-        vulkan_prescan_bytes: 0,
-        vulkan_device_name: None,
-        vfs_content_digests: Vec::new(),
-        link_stats: None,
-        total_wall_us: t0.elapsed().as_micros() as u64,
+        fatbin_images_packed,
+        total_wall_us,
+        phase_timings,
+        ..NgBuildReport::default()
     }))
 }
 
@@ -1416,6 +1487,40 @@ int n = 1+PLUS 2;
     }
 
     #[test]
+    fn stage_three_skips_compilation_and_returns_fresh_structured_timings() {
+        let cache = Arc::new(HeaderCache::new());
+        cache.insert_virtual_file("/client/probe.c", b"int probe(void) { return 42; }\n");
+        let state = DaemonState::default();
+        let mut hit_times = Vec::new();
+        for attempt in 0..11 {
+            let mut ready = preprocess(&cache, "probe.c", &["-c", "-ftime-report"]);
+            ready.job.timings_record = true;
+            let t0 = Instant::now();
+            let mut reply = compile_daemon_job(ready, &gpucc_algebra::SequentialBackend, &state);
+            let wall = t0.elapsed();
+            assert_eq!(reply.exit_code, 0, "{}", reply.diagnostics);
+            let (t, images) = PhaseTimings::take_record(&mut reply.diagnostics).unwrap();
+            assert!(reply.diagnostics.is_empty());
+            assert_eq!(images, 0);
+            assert_eq!(t.memo_hit, attempt > 0);
+            assert!(t.preproc_us > 0 && t.expanded_tokens > 0);
+            if t.memo_hit {
+                hit_times.push(wall);
+                assert_eq!(
+                    t.token_norm_us + t.frontend_mir_us + t.inline_asm_us + t.codegen_elf_us,
+                    0
+                );
+            } else {
+                assert!(t.frontend_mir_us > 0 && t.codegen_elf_us > 0);
+            }
+        }
+        hit_times.sort_unstable();
+        let median = hit_times[hit_times.len() / 2];
+        eprintln!("resident -c median warm Stage 3 including reply construction: {median:?}");
+        assert!(median < Duration::from_micros(100), "{median:?}");
+    }
+
+    #[test]
     fn compiler_diagnostics_refer_to_input_tokens_instead_of_normalized_bytes() {
         let cache = Arc::new(HeaderCache::new());
         for (source, mode, broken, expected) in [
@@ -1444,7 +1549,11 @@ int n = 1+PLUS 2;
             let header = format!("#line 77 \"virtual.h\"\n{broken}\n");
             cache.insert_virtual_file("/client/bad.h", header.as_bytes());
             let job = preprocess(&cache, source, &[mode]);
-            let result = compile_daemon_job(job, &gpucc_algebra::SequentialBackend);
+            let result = compile_daemon_job(
+                job,
+                &gpucc_algebra::SequentialBackend,
+                &DaemonState::default(),
+            );
             assert_ne!(result.exit_code, 0);
             assert!(
                 result

@@ -141,6 +141,7 @@ pub struct NgDriverInvocation {
     pub symbolic: SymbolicMode,
     pub build_id: BuildIdStyle,
     pub verbose_banner: Option<String>,
+    pub time_report: bool,
 }
 
 fn map_link_icf(icf: LinkIcfMode) -> IcfMode {
@@ -639,6 +640,7 @@ pub fn usage_banner() -> &'static str {
        --gc-sections / --no-gc-sections   Enable/disable frontier-BFS dead section GC (default: on)\n\
        --icf=<none|safe|all>              Enable 128-bit Merkle Identical Code Folding (default: safe)\n\
        -MMD / -MD / -MF <d> / -MQ <t>     Emit GCC/Ninja-compatible .d dependency files\n\
+       -ftime-report                      Print phase wall times to stderr (or GPUCC_TIME_REPORT=1)\n\
        --stats                            Print compile + zero-copy SealedMemfd link timings\n\
        --daemon                           Start resident warm HeaderCache + Vulkan 1.4 coalescer\n\
        --daemon-stop                      Gracefully stop resident daemon at --daemon-sock / $GPUCC_SOCKET\n"
@@ -653,13 +655,72 @@ pub fn expand_response_args_in_cwd(
     gpucc_driver::expand_response_args_in_cwd(raw_args, cwd).map_err(|e| e.to_string())
 }
 
+/// The unified driver accepts ng-only `-f` switches as inert pass-throughs.
+/// Find them in its already-expanded command line, skipping option operands
+/// and positional files. Never *remove* anything from the forwarded argv:
+/// deleting a value here can turn the next option into an operand on the daemon.
+pub(crate) fn driver_options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut args = args.iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        let arg = args.next()?;
+        let operand = match arg {
+            "--" => return None,
+            "-o" | "--output-file" | "-MF" | "-MT" | "-MQ" | "-x" | "-I" | "-iquote" | "-isystem"
+            | "-cxx-isystem" | "-idirafter" | "-include" | "--include" | "-D" | "-U" | "-L" | "-l" | "-B"
+            | "--include-path" | "--system-include" | "--define-macro" | "--undefine-macro"
+            | "--ptxas" | "-Xassembler" | "-Xcompiler" | "--compiler-options" | "-Xlinker" | "--linker-options"
+            | "-Xpreprocessor" | "-Xptxas" | "--ptxas-options" | "-Xfatbin" | "--fatbin-options"
+            | "-Xcudafe" | "-Xcicc" | "-Xnvlink" | "--nvlink-options" | "--library-path" | "--library"
+            | "-ccbin" | "--compiler-bindir" | "--keep-dir" | "-keep-dir" | "--socket" | "--daemon-sock"
+            | "--param" | "-param" | "-isysroot" | "-imacros" | "-aux-info" | "--diag-suppress"
+            | "-diag-suppress" | "--diag_suppress" | "-diag_suppress" | "-e" | "-u" | "-T" | "-z"
+            | "-rpath" | "--rpath" | "-rpath-link" | "--rpath-link" | "-soname" | "--soname"
+            | "--dynamic-linker" | "-dynamic-linker" | "--sysroot" | "--entry" | "-init" | "--init"
+            | "-fini" | "--fini" | "--undefined" | "--script" | "--Map" | "--version-script"
+            | "--dynamic-list" | "--retain-symbols-file" | "--symbol-ordering-file" | "--exclude-libs"
+            | "-target" | "--target" | "-std" | "--std" | "-rdc" | "--relocatable-device-code"
+            | "-gencode" | "--generate-code" | "-arch" | "--gpu-architecture" | "--cuda-gpu-arch"
+            | "--window-ms" | "--daemon-window-ms" | "--max-batch" | "--daemon-max-batch" | "--threads"
+            | "--unresolved-symbols" | "--base-addr" | "--veneer-range" | "-optf" | "--options-file" => args.next(),
+            _ => None,
+        };
+        Some((arg, operand))
+    })
+    .fuse()
+}
+
+pub(crate) fn has_time_report_flag(parsed: &ParsedCommand) -> bool {
+    parsed
+        .expanded_cli_args
+        .iter()
+        .any(|arg| arg == "-ftime-report")
+        && driver_options(&parsed.expanded_cli_args).any(|(arg, _)| arg == "-ftime-report")
+}
+
+fn time_report_requested(parsed: &ParsedCommand) -> bool {
+    std::env::var_os("GPUCC_TIME_REPORT").is_some_and(|v| v == "1") || has_time_report_flag(parsed)
+}
+
+// Only the contiguous prefix emitted by encode_to_synthetic_args is metadata.
+// A dependency target, filename or other operand may start with the same text.
+pub(crate) fn split_driver_env(argv: &[String]) -> (Vec<String>, DriverEnv) {
+    let end = argv.len().min(1)
+        + argv
+            .iter()
+            .skip(1)
+            .take_while(|s| s.starts_with("--__gpucc-env-"))
+            .count();
+    let (mut args, env) = DriverEnv::strip_from_synthetic_args(&argv[..end]);
+    args.extend_from_slice(&argv[end..]);
+    (args, env.unwrap_or_else(DriverEnv::from_process_env))
+}
+
 /// Parse a full multi-call driver `argv` (including `argv[0]`), returning either an early query
 /// outcome or a complete [`NgDriverInvocation`] ready for in-process compilation & linking.
 pub fn parse_driver_argv(
     argv: &[String],
 ) -> Result<Result<NgDriverInvocation, DriverEarlyOutcome>, String> {
-    let (clean_argv, encoded_env) = DriverEnv::strip_from_synthetic_args(argv);
-    let env = encoded_env.unwrap_or_else(DriverEnv::from_process_env);
+    let (clean_argv, env) = split_driver_env(argv);
     parse_driver_argv_with_env_and_cwd(&clean_argv, &env, None)
 }
 
@@ -812,6 +873,7 @@ pub fn parse_driver_argv_with_env_and_cwd(
     let symbolic = map_link_symbolic(h.symbolic);
 
     Ok(Ok(NgDriverInvocation {
+        time_report: time_report_requested(&parsed),
         parsed,
         icf,
         symbolic,
@@ -1172,6 +1234,7 @@ pub fn invocation_from_legacy_options(opts: &crate::NgBuildOptions) -> NgDriverI
     let symbolic = map_link_symbolic(parsed.hosted.symbolic);
 
     NgDriverInvocation {
+        time_report: time_report_requested(&parsed),
         parsed,
         icf: opts.icf,
         symbolic,
