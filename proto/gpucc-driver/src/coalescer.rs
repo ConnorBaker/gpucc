@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use rustc_hash::FxHashMap;
 
 use crate::cli::MAX_ARGS;
-use crate::vfs_hash::{ContentDigest128, SipHasher13_128};
+use crate::vfs_hash::{Blake3Hasher128, ContentDigest128};
 
 const RPC_MAGIC: [u8; 4] = *b"GPCD";
 const RPC_VERSION: u32 = 1;
@@ -46,7 +46,7 @@ pub const MAX_RESPONSE_FRAME_BYTES: usize = 256 * 1024 * 1024;
 
 /// Compute a deterministic 128-bit ABI/codegen wave key digest from target and ordered flags.
 pub fn compute_abi_flags_digest(target_arch: &str, abi_flags: &[String]) -> ContentDigest128 {
-    let mut h = SipHasher13_128::new();
+    let mut h = Blake3Hasher128::new();
     h.update_len_prefixed(b"gpucc.coalescer.abi.v1");
     h.update_len_prefixed(target_arch.as_bytes());
     h.update_u64(abi_flags.len() as u64);
