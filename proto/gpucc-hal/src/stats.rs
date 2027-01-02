@@ -414,7 +414,7 @@ pub struct BackendStatsSnapshot {
     pub unified_buffer_reuses: u64,
     pub fused_waves: u64,
     pub fused_gpu_waves: u64,
-    /// Actual vkCmdDispatch count in completed parse and ELF64 link waves.
+    /// Actual vkCmdDispatch count in completed parse, MIR and ELF64 link waves.
     pub gpu_dispatches: u64,
     pub fused_lex_dyck_waves: u64,
     pub fused_source_bytes: u64,

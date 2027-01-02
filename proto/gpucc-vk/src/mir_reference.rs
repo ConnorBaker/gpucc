@@ -27,10 +27,22 @@ fn transfer(i: MirWaveInst) -> Transfer {
 
 fn removable(i: MirWaveInst) -> bool {
     match i.op {
-        4 | 38 | 51 | 53..=56 | 70..=73 | 80..=82 => false,
+        4 | 38 | 51 | 53..=56 | 70..=73 | 80..=82 | 100 | 101 => false,
         13..=16 => matches!(i.ty, 5 | 11), // integer division/remainder may trap
         50 => i.aux == 0,                  // volatile load
         _ => true,
+    }
+}
+
+// A throw observes the value *before* the call, not its destination or any
+// later writes. The oracle replays the transfers on exceptional edges rather
+// than precomputing the first-call prefix mask used by the shader.
+fn live_before(i: MirWaveInst, after: u64, unwind: u64) -> u64 {
+    let normal = transfer(i).apply(after);
+    if matches!(i.op, 71 | 72) {
+        normal | unwind
+    } else {
+        normal
     }
 }
 
@@ -161,8 +173,13 @@ pub fn cpu_mir_dataflow_wave(input: &MirWaveInput<'_>) -> Result<MirDataflowWave
                 *dst = dst.join_const(val);
             }
         }
-        regs
+        if input.is_pad(b) && !regs[0].is_bottom() {
+            UNKNOWN
+        } else {
+            regs
+        }
     };
+    let mut unwind = vec![0; n];
     let mut next = vec![BOTTOM; n];
     let mut rounds = 0;
     let mut converged = n == 0;
@@ -182,9 +199,19 @@ pub fn cpu_mir_dataflow_wave(input: &MirWaveInput<'_>) -> Result<MirDataflowWave
         std::mem::swap(&mut bank, &mut next);
         for (b, block) in input.blocks.iter().enumerate() {
             live[b].live_out = block.successors().fold(0, |out, s| out | live[s].live_in);
+            unwind[b] = block
+                .successors()
+                .filter(|&s| input.is_pad(s))
+                .fold(0, |out, s| out | live[s].live_in);
         }
-        for l in &mut live {
-            let before = Transfer::new(l.gen_use, l.kill_def).apply(l.live_out);
+        for (b, l) in live.iter_mut().enumerate() {
+            let before = if unwind[b] == 0 {
+                Transfer::new(l.gen_use, l.kill_def).apply(l.live_out)
+            } else {
+                input.blocks[b].range().rev().fold(l.live_out, |after, j| {
+                    live_before(input.insts[j], after, unwind[b])
+                })
+            };
             changed |= l.live_in != before;
             l.live_in = before;
         }
@@ -197,7 +224,14 @@ pub fn cpu_mir_dataflow_wave(input: &MirWaveInput<'_>) -> Result<MirDataflowWave
         if !converged {
             let l = &mut live[b];
             l.live_out = !0;
-            l.live_in = l.gen_use | !l.kill_def;
+            let exceptional = if block.successors().any(|s| input.is_pad(s)) {
+                !0
+            } else {
+                0
+            };
+            l.live_in = block.range().rev().fold(!0, |after, j| {
+                live_before(input.insts[j], after, exceptional)
+            });
             continue;
         }
         forward(
@@ -211,7 +245,13 @@ pub fn cpu_mir_dataflow_wave(input: &MirWaveInput<'_>) -> Result<MirDataflowWave
                 };
                 let i = &mut folded[k];
                 if let Some(value) = bits.as_constant() {
-                    *i = MirWaveInst::const_int(i.dst, i.ty, value);
+                    // Match mir_rewrite::literal, not the register fact: the
+                    // AArch64 immediate matcher reads both words as an i64.
+                    let literal = match i.ty {
+                        1 | 2 | 8 => value as i32 as i64 as u64,
+                        _ => value,
+                    };
+                    *i = MirWaveInst::const_int(i.dst, i.ty, literal);
                 } else if let Some(src0) = identity {
                     *i = MirWaveInst {
                         op: 6,
@@ -226,9 +266,8 @@ pub fn cpu_mir_dataflow_wave(input: &MirWaveInput<'_>) -> Result<MirDataflowWave
         let mut after = live[b].live_out;
         for k in block.range().rev() {
             let i = input.insts[k];
-            let t = transfer(i);
-            dead[k] = u32::from(t.kill_def != 0 && after & t.kill_def == 0 && removable(i));
-            after = t.apply(after);
+            dead[k] = u32::from(i.dst != MIR_NONE && after & (1 << i.dst) == 0 && removable(i));
+            after = live_before(i, after, unwind[b]);
         }
     }
     let wall_time = start.elapsed();

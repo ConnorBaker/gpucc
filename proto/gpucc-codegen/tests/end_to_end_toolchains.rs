@@ -162,12 +162,16 @@ fn cross_module_5_tu_template_monomorphization_deduplication() {
         }
         assert_eq!(calls.len(), 7);
         assert_eq!(defs.len(), 3);
-        let mut counts = defs
-            .iter()
-            .map(|d| calls.iter().filter(|c| *c == d).count())
-            .collect::<Vec<_>>();
-        counts.sort_unstable();
-        assert_eq!(counts, [1, 2, 4]);
+        use gpucc_ir::mir::MirType::{F32, I32, I64};
+        for (ty, count) in [(F32, 1), (I64, 2), (I32, 4)] {
+            let f = mir
+                .funcs
+                .iter()
+                .find(|f| f.name.contains("scale_add") && f.ret_ty == ty)
+                .unwrap_or_else(|| panic!("missing specialization for {ty:?}"));
+            assert_eq!(f.param_tys, [ty; 3]);
+            assert_eq!(calls.iter().filter(|c| **c == f.name).count(), count);
+        }
         (defs, calls)
     };
     assert_eq!(

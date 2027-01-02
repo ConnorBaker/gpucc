@@ -259,11 +259,16 @@ void launch(int *p) { kernel<<<1, BLOCK>>>(p); }
     let ptx = emit(&direct, "launch.cu", TargetArch::Ptx).unwrap();
     assert!(String::from_utf8_lossy(&ptx).contains(".entry"));
     assert_eq!(ptx, emit(&rendered, "launch.cu", TargetArch::Ptx).unwrap());
+    assert_eq!(ptx, emit(&rendered, "launch.cui", TargetArch::Ptx).unwrap());
     let obj = emit(&direct, "launch.cu", TargetArch::AArch64).unwrap();
     assert!(obj.starts_with(b"\x7fELF\x02"));
     assert_eq!(
         obj,
         emit(&rendered, "launch.cu", TargetArch::AArch64).unwrap()
+    );
+    assert_eq!(
+        obj,
+        emit(&rendered, "launch.cui", TargetArch::AArch64).unwrap()
     );
     for (name, kind) in [
         ("launch.cui", SourceInputKind::PreprocessedCuda),

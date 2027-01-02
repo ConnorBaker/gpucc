@@ -461,6 +461,11 @@ fn rejected_substitutions_do_not_emit_declarations() {
         .globals
         .iter()
         .map(|g| &g.name)
+        .chain(
+            mir.globals
+                .iter()
+                .flat_map(|g| g.relocs.iter().map(|r| &r.symbol)),
+        )
         .chain(mir.funcs.iter().map(|f| &f.name))
         .chain(mir.externs.iter().map(|f| &f.name))
         .chain(mir.funcs.iter().flat_map(|f| &f.call_symbols))
@@ -484,6 +489,11 @@ fn rejected_substitutions_do_not_emit_declarations() {
         "return 0;",
         "Probe<int> p; p.value.n = 7; printf(\"%d\\n\", p.value.n); return 0;",
     );
+    let used_mir = gpucc_fe::compile_pipeline(&[("used.cpp", &used)], &SequentialBackend)
+        .unwrap()
+        .mir;
+    assert!(used_mir.globals.iter().any(|g| g.name == "_ZTV5ProbeIiE"));
+    assert!(used_mir.funcs.iter().any(|f| f.name == "_ZN5ProbeIiED1Ev"));
     differential("reused_candidate", "reused_candidate", &used, Std::Cxx17);
 }
 

@@ -455,11 +455,24 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
         rows.push((corpus, bytes, times));
     }
 
-    // Check actual compile/emit routing errors here. The frontend may consume
-    // parse-wave columns directly, so measure the per-monoid crossover on the
-    // same corpora independently in the census below.
+    // Check the actual compilation, independently of the direct scan replay.
+    // Only the monolithic TU crosses a hardware grain: both scans on UMA,
+    // but only the lexer when staging. A software ICD must not dispatch them.
     for (name, backend) in &devices {
         let stats = backend.stats();
+        let gpu = backend.vulkan_device().unwrap().device_kind != DeviceKind::Cpu;
+        let lexer = u64::from(gpu);
+        let product = u64::from(gpu && 67_615 >= backend.grain().product_bicyclic);
+        assert_eq!(stats.class(MonoidClass::LexEndo16).calls(Route::Gpu), lexer);
+        assert_eq!(
+            stats.class(MonoidClass::ProductBicyclic).calls(Route::Gpu),
+            product
+        );
+        assert_eq!(stats.gpu_scans(), lexer + product, "{name}:\n{stats}");
+        assert!(
+            stats.total_calls() > 0 && stats.compile_batches > 0,
+            "{name}:\n{stats}"
+        );
         assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
         assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
     }
@@ -544,8 +557,20 @@ fn replay_tu(hal: &HybridBackend, src: &str) -> u64 {
     assert_eq!(wave.report.gpu_dispatches > 0, hal.is_vulkan());
     assert_eq!(wave.report.queue_submits, u32::from(hal.is_vulkan()));
 
+    // For these unspliced corpora, compare the inclusive production path
+    // with the exclusive prefix entering each byte, not the same rotation.
+    let actions: Vec<_> = bytes
+        .iter()
+        .copied()
+        .map(LexEndo16::from_source_byte)
+        .collect();
+    let entering: Vec<_> = seq
+        .exclusive_scan(&actions)
+        .iter()
+        .map(|prefix| prefix.eval(lex_state::CODE))
+        .collect();
     count(bytes.len());
-    assert_eq!(entering_states(bytes, hal), entering_states(bytes, &seq));
+    assert_eq!(entering_states(bytes, hal), entering);
 
     // Compare the three independent delimiter families, then project the
     // complete forest (including launch and template angles) to one depth.
@@ -896,8 +921,14 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 
 #[test]
 fn frontend_lexer_generators_use_the_kernel_slice_directly() {
+    // The new alphabet has one generator per byte; raw-string resets and
+    // the first byte of a literal suffix are the only contextual overrides.
     let mut generators: Vec<_> = (0..=255).map(LexEndo16::from_source_byte).collect();
-    lex_cpp20_source_states_with(b"1e+'5 R\"(abc)\"_suffix", |actions| {
+    let mut src = b"1e+'5 R\"(abc)\"_suffix".to_vec();
+    for b in b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_$" {
+        src.extend([b' ', b'"', b'"', *b]);
+    }
+    lex_cpp20_source_states_with(&src, |actions| {
         generators.extend_from_slice(actions);
         Ok(SequentialBackend.inclusive_scan(actions))
     })
@@ -1036,37 +1067,45 @@ fn monoid_classes_track_shared_algebra_types() {
     }
 }
 
-/// Explicitly exercise both fused and trait routing. Don't infer either
-/// from how many private scans happen inside the compile entry point.
+/// Check the compilation's actual trait routing separately from the
+/// resident parse wave and the explicit monoid replay on each corpus.
 #[test]
 fn trait_path_census_of_the_compile_pipeline() {
     let _vk_guard = lock_vk_test();
     let mut backends = device_backends(GrainPolicy::default());
     backends.push(("CPU only".into(), cpu_only_hybrid()));
     let corpora = corpora();
+    assert!(
+        corpora
+            .iter()
+            .any(|c| c.tus.len() == 1 && c.total_bytes() > 128 * 1024)
+    );
     for (name, hal) in &backends {
         for corpus in &corpora {
             hal.reset_stats();
             let _ = compile_corpus(corpus, hal);
             let stats = hal.stats();
             println!("\n[{name}] trait-path census: {}\n{stats}", corpus.name);
-            // If compile requests separate scans instead of using resident
-            // columns, they must still obey the default grain and avoid
-            // dispatching per worker or scanning the same TU twice.
-            for class in [MonoidClass::LexEndo16, MonoidClass::ProductBicyclic] {
-                let scans = stats.class(class);
-                assert!(scans.total_calls() <= u64::from(corpus.tus.len() == 1));
-                if scans.total_calls() == 1 {
-                    let n = scans.max_len as usize;
-                    let route = if class == MonoidClass::LexEndo16 {
-                        assert_eq!(n, corpus.total_bytes());
-                        hal.planned_route::<LexEndo16>(n)
-                    } else {
-                        hal.planned_route::<ProductBicyclic>(n)
-                    };
-                    assert_eq!(scans.calls(route), 1);
-                }
-            }
+            // A replay alone would still pass if the compiler stopped using
+            // its backend. Count the actual calls: one set for a single TU,
+            // no recursive dispatch from workers in the multi-TU path.
+            let single = u64::from(corpus.tus.len() == 1);
+            let lexer = stats.class(MonoidClass::LexEndo16);
+            let product = stats.class(MonoidClass::ProductBicyclic);
+            let dyck = stats.class(MonoidClass::DyckMonoid);
+            assert_eq!(lexer.total_calls(), single, "{name}:\n{stats}");
+            assert_eq!(product.total_calls(), single, "{name}:\n{stats}");
+            assert_eq!(dyck.total_calls(), single, "{name}:\n{stats}");
+            assert_eq!(dyck.calls(Route::CpuNoKernel), single);
+            assert_eq!(lexer.max_len, single * corpus.total_bytes() as u64);
+            assert_eq!(product.max_len, dyck.max_len);
+            let lex_route = hal.planned_route::<LexEndo16>(lexer.max_len as usize);
+            let product_route = hal.planned_route::<ProductBicyclic>(product.max_len as usize);
+            assert_eq!(lexer.calls(lex_route), single);
+            assert_eq!(product.calls(product_route), single);
+            let gpu = u64::from(lex_route == Route::Gpu) + u64::from(product_route == Route::Gpu);
+            assert_eq!(stats.gpu_scans(), single * gpu, "{name}:\n{stats}");
+            assert!(stats.compile_batches >= 3, "{name}:\n{stats}");
             assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
             assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
 

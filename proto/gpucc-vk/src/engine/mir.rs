@@ -11,12 +11,14 @@ pub const MIR_NONE: u32 = u32::MAX;
 pub const MIR_ENTRY: u32 = 1;
 
 /// 16-byte instruction. `ConstInt` carries bits 0..31 in src0 and 32..63 in src1.
-/// The only rewritten opcodes are integer Copy (6), Add (10), And/Or/Xor (17..19),
-/// Shl (20) and LShr (22). Other definitions conservatively clobber facts.
+/// The wave canonicalizes integer literals and rewrites integer Copy (6),
+/// Add (10), And/Or/Xor (17..19), Shl (20) and LShr (22). Other definitions
+/// conservatively clobber facts.
 /// Register arithmetic uses 64-bit I64/U64/Ptr or 32-bit words (including
-/// I8/I16, per MIR's explicit extension rules). Narrow ConstInt results and
-/// facts have zero upper halves, including for signed I32. Keep narrowing
-/// writes intact: a host emitter may omit a same-register Copy.
+/// I8/I16, per MIR's explicit extension rules). W-register facts have zero
+/// upper halves. Folded I8/I16/I32 literals instead sign-extend bit 31 into
+/// src1, as in `gpucc_ir::mir_rewrite`. Keep narrowing writes intact: a host
+/// emitter may omit a same-register Copy.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirWaveInst {
@@ -29,6 +31,7 @@ pub struct MirWaveInst {
 }
 
 impl MirWaveInst {
+    /// Pack a raw 64-bit MIR payload without changing its high word.
     pub const fn const_int(dst: u32, ty: u8, value: u64) -> Self {
         Self {
             op: 1,
@@ -40,11 +43,10 @@ impl MirWaveInst {
         }
     }
 
-    /// Number of inline uses, excluding the CAS/ternary accumulator. Reject
-    /// unknown encodings and landing pads (require exceptional edge liveness).
+    /// Number of inline uses, excluding the CAS/ternary accumulator.
     pub(crate) fn arity(self) -> Result<usize, String> {
         Ok(match self.op {
-            0..=5 | 7 | 8 | 56 | 60..=62 | 71 | 80 | 90 => 0,
+            0..=5 | 7 | 8 | 56 | 60..=62 | 71 | 80 | 90 | 100 | 101 => 0,
             6 | 23..=38 | 41..=45 | 50 | 53 | 70 | 72 | 73 | 81 | 91..=93 => 1,
             82 => usize::from(self.src0 != MIR_NONE),
             10..=22 | 40 | 51 | 52 | 54 | 55 | 94..=98 => 2,
@@ -56,7 +58,10 @@ impl MirWaveInst {
 /// Blocks partition the instruction column in order. Functions form contiguous
 /// runs of equal IDs; the first block of each run is an entry, even on a loop.
 /// Successors are *wave-global* block indices or MIR_NONE. These describe the
-/// complete normal CFG; branch operands remain function-local and unmodified.
+/// complete CFG, including any unwind edge to a block starting with EhPad.
+/// Branch operands remain function-local and unmodified. A function must
+/// start in a normal block. As for ordinary edges, never omit a third edge:
+/// split the block at the call if it also has two distinct normal successors.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MirWaveBlock {
@@ -106,8 +111,10 @@ impl MirKnownBits {
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MirLive64 {
+    /// Local gen/kill is based only on the instructions' inline uses and defs.
     pub gen_use: u64,
     pub kill_def: u64,
+    /// Also includes any pad-live value reaching a call before being defined.
     pub live_in: u64,
     pub live_out: u64,
 }
@@ -190,6 +197,12 @@ impl MirWaveInput<'_> {
             || self.blocks[i].flags & MIR_ENTRY != 0
     }
 
+    pub(crate) fn is_pad(&self, i: usize) -> bool {
+        self.insts[self.blocks[i].range()]
+            .first()
+            .is_some_and(|i| i.op == 100)
+    }
+
     /// Bound the signed OpAccessChain word indices and all host allocation
     /// products before submission. No liveness, facts or reverse edges here.
     pub(crate) fn validate(&self) -> Result<(usize, u32), String> {
@@ -226,6 +239,17 @@ impl MirWaveInput<'_> {
                     || (inst.dst == MIR_NONE && (inst.op == 97 || (inst.op == 55 && inst.aux == 7)))
                 {
                     return Err(format!("invalid MIR type or vreg at instruction {j}"));
+                }
+                if matches!(inst.op, 100 | 101) {
+                    let start = b.start_inst as usize;
+                    let misplaced = if inst.op == 100 {
+                        i == first || j != start
+                    } else {
+                        j == start || !matches!(self.insts[j - 1].op, 100 | 101)
+                    };
+                    if misplaced || inst.dst != MIR_NONE {
+                        return Err(format!("invalid MIR landing pad at instruction {j}"));
+                    }
                 }
                 if matches!(inst.op, 80..=82) && j + 1 != end {
                     return Err("MIR terminator inside block".into());
@@ -324,7 +348,7 @@ impl VulkanComputeEngine {
             BufferMemoryRole::HostUpload,
         )?;
         // SAFETY: host upload spans cover the flat instruction prefix followed
-        // by nb 32-byte rows, including two initialized padding words each.
+        // by nb 32-byte rows, including the derived pad flag and a zero word.
         unsafe {
             ptr::copy_nonoverlapping(input.insts.as_ptr().cast::<u8>(), upload.mapped, inst_bytes);
             for (i, b) in input.blocks.iter().enumerate() {
@@ -335,7 +359,7 @@ impl VulkanComputeEngine {
                     b.succ0,
                     b.succ1,
                     u32::from(input.entry(i)),
-                    0,
+                    u32::from(input.is_pad(i)),
                     0,
                 ];
                 ptr::copy_nonoverlapping(

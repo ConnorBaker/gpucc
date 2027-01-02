@@ -1,8 +1,8 @@
 //! Binary SPIR-V 1.6, one lane per instruction for Init and one per block
 //! thereafter. OLD is immutable for an entire Jacobi step. NEW is transposed
 //! (register × block) so neighbouring block lanes access adjacent facts.
-//! The last row holds the live-in mask. Unreachable blocks have (MAX,MAX)
-//! throughout: the identity for the bitwise-intersection predecessor join.
+//! The last row holds live-in and the unwind pass mask. Unreachable blocks
+//! have (MAX, MAX) facts: the identity for the predecessor intersection.
 use crate::MIR_NONE;
 use crate::spirv_emit::*;
 use crate::spirv_shader::{Id, Shader};
@@ -148,6 +148,9 @@ impl Shader {
         });
     }
 
+    fn is_pad(&self, block: Id) -> Id {
+        self.is(self.load(BLOCK, self.plus(self.shl(block, 3), 6)), 1)
+    }
     fn block_row(&self) -> [Id; 5] {
         let off = self.shl(self.i, 3);
         let field = |j| self.load(BLOCK, self.plus(off, j));
@@ -197,25 +200,35 @@ impl Shader {
         }
         // Backward composition T_i(T_{i+1}(...)) in program order.
         let z = self.c(0);
-        let [_, g, h, k, l] = self.repeat(
-            [end, z, z, z, z],
+        let [_, g, h, k, l, u, v] = self.repeat(
+            [end, z, z, z, z, z, z],
             |[j, ..]| self.lt(start, j),
-            |[j, g, h, k, l]| {
+            |[j, g, h, k, l, u, v]| {
                 let pos = self.minus(j, 1);
                 let Pair(gen_use, kill) = self.read_pair(TRANSFER, pos);
                 let uses = self.either(gen_use, self.both(self.pair(g, h), self.flip(kill)));
                 let defs = self.either(kill, self.pair(k, l));
+                // A pad observes the pre-call value, even when the call
+                // redefines it. Only kills before the first call mask it.
+                let op = self.mask(self.load(INST, self.shl(pos, 2)), 255);
+                let pass = self.sel64(
+                    self.range(op, 71, 72),
+                    self.k64(!0),
+                    self.both(self.pair(u, v), self.flip(kill)),
+                );
                 [
                     pos,
                     self.low(uses),
                     self.high(uses),
                     self.low(defs),
                     self.high(defs),
+                    self.low(pass),
+                    self.high(pass),
                 ]
             },
         );
         self.write4(LIVE, self.shl(self.i, 1), [g, h, k, l]);
-        self.write4(NEW, self.live_row(self.i), [g, h, z, z]);
+        self.write4(NEW, self.live_row(self.i), [g, h, u, v]);
         // Reachable seeds get the ordinary straight-line forward transfer.
         // Non-entry outputs stay bottom until a predecessor reaches them.
         let fill = self.sel(entry, z, self.c(!0));
@@ -246,20 +259,39 @@ impl Shader {
             self.write4(NEW, self.mir_state(self.i, r), [a, b, c, d]);
         });
         let Pair(z, o) = self.read_pair(NEW, self.i);
-        self.eq(self.both(z, o), self.k64(0))
+        let reached = self.eq(self.both(z, o), self.k64(0));
+        // An unwind can occur at any call, before its result exists. Keep
+        // unreachable pads at bottom but never import normal-return facts.
+        self.when(self.and(reached, self.is_pad(self.i)), || {
+            self.each_register(|r| self.write4(NEW, self.mir_state(self.i, r), [self.c(0); 4]));
+        });
+        reached
+    }
+    // (all successor live-ins, exceptional successor live-ins). Only read
+    // the immutable OLD bank, even during the final per-instruction replay.
+    fn successor_live(&self, s0: Id, s1: Id, bailout: Option<Id>) -> Pair {
+        let succ_in = |s| {
+            let valid = self.not(self.is(s, MIR_NONE));
+            let block = self.sel(valid, s, self.c(0));
+            let offset = self.shl(self.live_row(block), 2);
+            let bits = self.load64(OLD, offset);
+            let bits = bailout.map_or(bits, |bad| self.sel64(bad, self.k64(!0), bits));
+            let live = self.sel64(valid, bits, self.k64(0));
+            Pair(live, self.sel64(self.is_pad(block), live, self.k64(0)))
+        };
+        let Pair(a, x) = succ_in(s0);
+        let Pair(b, y) = succ_in(s1);
+        Pair(self.either(a, b), self.either(x, y))
     }
     fn relax_mir(&self) {
         let [start, end, s0, s1, entry] = self.block_row();
-        let succ_in = |s| {
-            let valid = self.not(self.is(s, MIR_NONE));
-            let offset = self.live_row(self.sel(valid, s, self.c(0)));
-            self.sel64(valid, self.load64(OLD, self.shl(offset, 2)), self.k64(0))
-        };
-        let out = self.either(succ_in(s0), succ_in(s1));
+        let Pair(out, unwind) = self.successor_live(s0, s1, None);
         let Pair(uses, kill) = self.read_pair(LIVE, self.shl(self.i, 1));
-        let live_in = self.either(uses, self.both(out, self.flip(kill)));
+        let pass = self.read_pair(OLD, self.live_row(self.i)).1;
+        let normal = self.either(uses, self.both(out, self.flip(kill)));
+        let live_in = self.either(normal, self.both(unwind, pass));
         self.write_pair(LIVE, self.plus(self.shl(self.i, 1), 1), Pair(live_in, out));
-        self.write_pair(NEW, self.live_row(self.i), Pair(live_in, self.k64(0)));
+        self.write_pair(NEW, self.live_row(self.i), Pair(live_in, pass));
         let reached = self.join_mir(entry);
         self.when(reached, || self.forward_mir(start, end, false));
         // Include the live-in row. live-out alone need not iterate: no
@@ -379,6 +411,12 @@ impl Shader {
                     let constant = self.eq(val.0, self.flip(val.1));
                     let copy = self.and(has_dst, self.not(self.is(identity, MIR_NONE)));
                     let base = self.mask(tag, 0xff00);
+                    // Only the literal payload sign-extends. The register
+                    // state and KNOWN column retain the zeroed upper word.
+                    let lo = self.low(val.1);
+                    let signed_word = self.one_of(self.shr(base, 8), &[1, 2, 8]);
+                    let sign = self.sub(self.c(0), self.shr(lo, 31));
+                    let hi = self.sel(signed_word, sign, self.high(val.1));
                     let out =
                         |original, mov, imm| self.sel(constant, imm, self.sel(copy, mov, original));
                     self.write4(
@@ -387,8 +425,8 @@ impl Shader {
                         [
                             out(tag, self.plus(base, 6), self.plus(base, 1)),
                             dst,
-                            out(x, identity, self.low(val.1)),
-                            out(y, self.c(0), self.high(val.1)),
+                            out(x, identity, lo),
+                            out(y, self.c(0), hi),
                         ],
                     );
                 }
@@ -397,7 +435,7 @@ impl Shader {
         );
     }
     fn rewrite_mir(&self) {
-        let [start, end, _, _, entry] = self.block_row();
+        let [start, end, s0, s1, entry] = self.block_row();
         let stable = self.not(self.eq(self.load(STATUS, self.mask(self.row, 1)), self.row));
         let reached = self.join_mir(entry);
         let apply = self.and(stable, reached);
@@ -416,13 +454,15 @@ impl Shader {
         let row = self.shl(self.i, 1);
         let Pair(uses, kill) = self.read_pair(LIVE, row);
         let p = self.plus(row, 1);
-        let out = self.read_pair(LIVE, p).1;
+        let Pair(out, unwind) = self.successor_live(s0, s1, Some(self.not(stable)));
         // Never publish speculative folds or deletions on budget exhaustion.
         self.when(self.not(stable), || {
+            let pass = self.read_pair(OLD, self.live_row(self.i)).1;
+            let normal = self.either(uses, self.flip(kill));
             self.write_pair(
                 LIVE,
                 p,
-                Pair(self.either(uses, self.flip(kill)), self.k64(!0)),
+                Pair(self.either(normal, self.both(unwind, pass)), self.k64(!0)),
             )
         });
         self.repeat(
@@ -436,7 +476,7 @@ impl Shader {
                 let op = self.mask(tag, 255);
                 let ty = self.mask(self.shr(tag, 8), 255);
                 let keep = self.any(&[
-                    self.one_of(op, &[4, 38, 51]),
+                    self.one_of(op, &[4, 38, 51, 100, 101]),
                     self.range(op, 53, 56),
                     self.range(op, 70, 73),
                     self.range(op, 80, 82),
@@ -452,7 +492,11 @@ impl Shader {
                     j,
                     self.flag(self.and(stable, self.and(unused, self.not(keep)))),
                 );
-                let before = self.either(uses, self.both(after, self.flip(kill)));
+                let pad_uses = self.sel64(self.range(op, 71, 72), unwind, self.k64(0));
+                let before = self.either(
+                    self.either(uses, pad_uses),
+                    self.both(after, self.flip(kill)),
+                );
                 [j, self.low(before), self.high(before)]
             },
         );

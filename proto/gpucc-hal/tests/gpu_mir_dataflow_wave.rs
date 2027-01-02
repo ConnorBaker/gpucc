@@ -10,7 +10,8 @@ use gpucc_hal::{
 };
 use gpucc_ir::{
     TargetArch,
-    mir::{MirInst, MirOp, MirType, NO_VREG, compute_mir_liveness},
+    mir::{MirBlock, MirInst, MirOp, MirType, NO_VREG, compute_mir_liveness},
+    mir_rewrite::rewrite_mir,
 };
 use std::mem::offset_of;
 
@@ -85,8 +86,26 @@ fn lowered_cir_mir_abi_liveness_and_routes() {
         FrontendLangOpts::c(TargetArch::AArch64, Standard::Gnu11),
     )
     .unwrap();
-    let mir = cir.lower(&SequentialBackend).unwrap().mir;
+    let mut mir = cir.lower(&SequentialBackend).unwrap().mir;
     assert_eq!(mir.funcs.len(), 3);
+    let mut eh = gpucc_fe::compile_pipeline(
+        &[(
+            "unwind.cpp",
+            r#"
+            extern void may_throw();
+            int guarded(int x) {
+                try { may_throw(); return x; } catch (int) { return x + 1; }
+            }
+        "#,
+        )],
+        &SequentialBackend,
+    )
+    .unwrap()
+    .mir;
+    for op in [MirOp::EhPad, MirOp::EhFilter] {
+        assert!(eh.funcs.iter().flat_map(|f| &f.insts).any(|i| i.op == op));
+    }
+    mir.funcs.append(&mut eh.funcs);
     let mut insts = vec![];
     let mut blocks = vec![];
     let mut live = vec![];
@@ -184,8 +203,8 @@ fn lowered_cir_mir_abi_liveness_and_routes() {
 fn mir_operand_decoding_matches_ir() {
     use MirOp::*;
     let _serial = EXCLUSIVE.lock().unwrap();
-    // One single-instruction block per function so every operand and effect
-    // classification is observable independently in the public columns.
+    // Use single-instruction functions for normal control flow so every
+    // operand and effect is observable independently in the public columns.
     let ops = [
         Nop,
         ConstInt,
@@ -262,8 +281,16 @@ fn mir_operand_decoding_matches_ir() {
     let mut blocks = vec![];
     let mut live = vec![];
     let mut dead = vec![];
+    // Cross all wire types with normal, volatile and CAS operand forms.
+    use MirType::*;
+    let types = [
+        Void, I8, I32, I64, U64, F32, Ptr, U8, I16, U16, U32, F64, V128,
+    ];
     for op in ops {
-        for (ty, aux) in [(MirType::U64, 0), (MirType::F32, 1), (MirType::I32, 7)] {
+        for (ty, aux) in types
+            .into_iter()
+            .flat_map(|ty| [0, 1, 7].map(|aux| (ty, aux)))
+        {
             let dst = if matches!(
                 op,
                 Nop | ParamStructCopy
@@ -320,6 +347,42 @@ fn mir_operand_decoding_matches_ir() {
             insts.push(wire(i));
         }
     }
+    // EhPad/EhFilter only occur on the far side of an unwind edge. Their
+    // stack-slot and symbol numbers, including catch-all, are not registers.
+    for ty in types {
+        let base = blocks.len() as u32;
+        for (j, op) in [Call, EhPad, EhFilter, EhFilter].into_iter().enumerate() {
+            let i = MirInst {
+                op,
+                ty,
+                aux: j as u16,
+                dst: NONE,
+                src0: if j == 3 { NONE } else { 123 },
+                src1: 456,
+            };
+            assert_eq!(i.inline_uses().1, 0);
+            assert!(i.has_side_effects());
+            insts.push(wire(i));
+            dead.push(0);
+        }
+        let start = insts.len() as u32 - 4;
+        blocks.extend([
+            MirWaveBlock {
+                func_id: base,
+                start_inst: start,
+                inst_len: 1,
+                succ0: base + 1,
+                ..Default::default()
+            },
+            MirWaveBlock {
+                func_id: base,
+                start_inst: start + 1,
+                inst_len: 3,
+                ..Default::default()
+            },
+        ]);
+        live.extend([MirLive64::default(); 2]);
+    }
     let input = MirWaveInput {
         insts: &insts,
         blocks: &blocks,
@@ -331,6 +394,71 @@ fn mir_operand_decoding_matches_ir() {
     compare(&select_backend(), &input, &w);
 }
 const NONE: u32 = NO_VREG;
+
+#[test]
+fn folded_literals_match_ir_rewrite() {
+    use MirType::*;
+    let _serial = EXCLUSIVE.lock().unwrap();
+    let source = b"int add(int x) { return x; }";
+    let parsed = cpu_parse_tu(source);
+    let cir = parse_tu(
+        parsed.as_view(source),
+        FrontendLangOpts::c(TargetArch::AArch64, Standard::Gnu11),
+    )
+    .unwrap();
+    let mut f = cir.lower(&SequentialBackend).unwrap().mir.funcs.remove(0);
+    let mut insts = vec![];
+    let mut blocks = vec![];
+    let mut expected = vec![];
+    for ty in [I8, I16, I32, U32, I64, U64, Ptr] {
+        for value in [-1i64, -4095, i64::from(i32::MIN), 4095] {
+            let rhs = if ty == U32 {
+                i64::from(value as u32)
+            } else {
+                value
+            };
+            f.vreg_types = vec![ty; 3];
+            f.insts = vec![
+                MirInst::const_int(0, ty, rhs - 1),
+                MirInst::const_int(1, ty, 1),
+                MirInst {
+                    op: MirOp::Add,
+                    ty,
+                    aux: 0,
+                    dst: 2,
+                    src0: 0,
+                    src1: 1,
+                },
+            ];
+            f.blocks = vec![MirBlock {
+                start_inst: 0,
+                inst_len: 3,
+                succs: vec![],
+            }];
+            blocks.push(MirWaveBlock {
+                func_id: blocks.len() as u32,
+                start_inst: insts.len() as u32,
+                inst_len: 3,
+                ..Default::default()
+            });
+            insts.extend(f.insts.iter().copied().map(wire));
+            rewrite_mir(&mut f, &SequentialBackend).unwrap();
+            assert_eq!(f.insts[2].op, MirOp::ConstInt);
+            assert_eq!(f.insts[2].const_int_val(), rhs);
+            expected.push(wire(f.insts[2]));
+        }
+    }
+    let input = MirWaveInput {
+        insts: &insts,
+        blocks: &blocks,
+        max_rounds: 0,
+    };
+    let cpu = cpu_mir_dataflow_wave(&input).unwrap();
+    for (chunk, want) in cpu.folded.chunks_exact(3).zip(expected) {
+        assert_eq!(chunk[2], want);
+    }
+    compare(&select_backend(), &input, &cpu);
+}
 
 #[test]
 fn hal_mir_wave_throughput() {

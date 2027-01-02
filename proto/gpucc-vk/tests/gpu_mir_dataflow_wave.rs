@@ -320,8 +320,186 @@ fn edge_cases(e: Option<&VulkanComputeEngine>) {
     ];
     let w = check(e, &narrow, &[block(0, 5, NONE, NONE)], 0);
     assert_eq!(w.folded[1], narrow[1]);
-    assert_eq!(w.folded[2], MirWaveInst::const_int(1, 2, u32::MAX as u64));
+    assert_eq!(w.folded[2], narrow[2]);
+    assert_eq!(w.known_bits[2].as_constant(), Some(u32::MAX.into()));
     assert_eq!(w.known_bits[1].known_zero, 0xffff_ffff_0000_0000);
+}
+
+// MIR literals are signed i64 payloads, unlike the zero-extended W-register
+// facts. I8/I16 still use bit 31 (not bit 7/15) until an explicit extension.
+fn folded_integer_words(e: Option<&VulkanComputeEngine>) {
+    let mut insts = Vec::new();
+    let mut expected = Vec::new();
+    for ty in [1, 2, 8, 10, 3, 4, 6, 7, 9] {
+        for word in [0x80u32, 0x8000, 0x7fff_ffff, 0x8000_0000, 0xffff_f001, !0] {
+            if (ty == 7 && word > u8::MAX.into()) || (ty == 9 && word > u16::MAX.into()) {
+                continue;
+            }
+            let wide = matches!(ty, 3 | 4 | 6);
+            let high = if wide { 0x1234_5678 } else { 0 };
+            let value = (high << 32) | u64::from(word);
+            let literal_high = if matches!(ty, 1 | 2 | 8) && (word as i32) < 0 {
+                u32::MAX
+            } else {
+                high as u32
+            };
+            insts.extend([
+                MirWaveInst::const_int(0, ty, value - 1),
+                MirWaveInst::const_int(1, ty, 1),
+                MirWaveInst {
+                    ty,
+                    ..inst(10, 2, 0, 1)
+                },
+                MirWaveInst {
+                    ty,
+                    ..inst(6, 3, 2, NONE)
+                },
+            ]);
+            expected.push((value, literal_high));
+        }
+    }
+    let w = check(e, &insts, &[block(0, insts.len() as u32, NONE, NONE)], 0);
+    for (case, (value, high)) in expected.into_iter().enumerate() {
+        for j in [4 * case + 2, 4 * case + 3] {
+            let i = insts[j];
+            assert_eq!(w.known_bits[j].as_constant(), Some(value), "{i:?}");
+            assert_eq!(
+                w.folded[j],
+                MirWaveInst {
+                    op: 1,
+                    aux: 0,
+                    src0: value as u32,
+                    src1: high,
+                    ..i
+                },
+                "{i:?}"
+            );
+        }
+    }
+}
+
+fn word_transfers(e: Option<&VulkanComputeEngine>) {
+    // An out-of-range shift must not fold using masked host or saturated
+    // device semantics. Unsupported Sub and AShr must overwrite old facts.
+    let mut insts = vec![];
+    let mut blocks = vec![];
+    for count in 0..=64 {
+        let start = insts.len() as u32;
+        let word = |op, dst, x, y| MirWaveInst {
+            ty: 2,
+            ..inst(op, dst, x, y)
+        };
+        insts.extend([
+            imm(0, 0xfeed_cafe_8000_0001),
+            imm(1, count),
+            word(20, 2, 0, 1),
+            word(22, 3, 0, 1),
+            word(11, 0, 0, 1),
+            word(21, 1, 1, 1),
+            inst(6, 4, 0, 0),
+            inst(6, 5, 1, 0),
+            imm(6, 0),
+            word(10, 7, 7, 6),
+            word(18, 8, 8, 8),
+            word(22, 9, 9, 6),
+        ]);
+        blocks.push(MirWaveBlock {
+            func_id: count as u32,
+            ..block(start, 12, NONE, NONE)
+        });
+    }
+    let w = check(e, &insts, &blocks, 0);
+    for (shift, bits) in w.known_bits.chunks_exact(12).enumerate() {
+        let x = 0x8000_0001u32;
+        assert_eq!(
+            bits[2].as_constant(),
+            x.checked_shl(shift as u32).map(u64::from)
+        );
+        assert_eq!(
+            bits[3].as_constant(),
+            x.checked_shr(shift as u32).map(u64::from)
+        );
+        assert_eq!(&bits[4..8], &[MirKnownBits::default(); 4]);
+        let tail = (shift * 12 + 4)..(shift * 12 + 12);
+        assert_eq!(w.folded[tail.clone()], insts[tail]);
+    }
+}
+
+fn unwind_edges(e: Option<&VulkanComputeEngine>) {
+    // Both calls can unwind to block 2. The pad needs r63 as it stood
+    // *before* each call and r4 even though a later write kills it.
+    let insts = [
+        imm(63, 1),
+        inst(71, 63, 70, 0),
+        imm(63, 2),
+        inst(72, 63, 5, 0),
+        imm(4, 42),
+        inst(80, NONE, 1, 0),
+        inst(82, NONE, NONE, 0),
+        inst(100, NONE, 101, 102),
+        inst(101, NONE, NONE, 0),
+        inst(6, 6, 4, 0),
+        inst(10, 6, 6, 63),
+        inst(82, NONE, 6, 0),
+    ];
+    let blocks = [
+        block(0, 6, 1, 2),
+        block(6, 1, NONE, NONE),
+        block(7, 5, NONE, NONE),
+    ];
+    let w = check(e, &insts, &blocks, 0);
+    assert_eq!(w.liveness[0].live_in, (1 << 4) | (1 << 5));
+    assert_eq!(w.liveness[0].live_out, (1 << 4) | (1 << 63));
+    assert_eq!(w.known_bits[9], MirKnownBits::default());
+    assert_eq!(w.known_bits[4].as_constant(), Some(42));
+    assert!(w.dead.iter().all(|&d| d == 0));
+    let early = check(e, &insts, &blocks, 1);
+    assert!(!early.report.converged);
+    assert_eq!(early.liveness[0].live_in, !(1 << 63));
+    assert_eq!(&*early.folded, &insts);
+}
+
+fn cross_workgroup_fan_in(e: Option<&VulkanComputeEngine>) {
+    // All lanes publish two edges to the same list. The first and last
+    // producers disagree with the middle on different bits. Dropping either
+    // workgroup would incorrectly make one of these bits a constant.
+    let sink = 513;
+    let mut insts = vec![];
+    let mut blocks = vec![];
+    for b in 0..sink {
+        let x = if b == 0 {
+            1
+        } else if b + 1 == sink {
+            2
+        } else {
+            0
+        };
+        insts.push(imm(0, x));
+        blocks.push(MirWaveBlock {
+            flags: MIR_ENTRY,
+            ..block(b, 1, sink, sink)
+        });
+    }
+    insts.push(inst(6, 1, 0, 0));
+    blocks.push(block(sink, 1, NONE, NONE));
+    for budget in 1..=5 {
+        let w = check(e, &insts, &blocks, budget);
+        assert_eq!(w.report.rounds, budget.min(2));
+        assert_eq!(w.report.converged, budget >= 2);
+        if budget == 1 {
+            assert!(w.dead.iter().all(|&d| d == 0));
+            assert!(w.liveness.iter().all(|l| l.live_out == !0));
+        } else {
+            assert_eq!(
+                w.known_bits[sink as usize],
+                MirKnownBits {
+                    known_zero: !3,
+                    known_one: 0
+                }
+            );
+            assert_eq!(w.dead[sink as usize], 1);
+        }
+    }
 }
 
 #[test]
@@ -330,6 +508,10 @@ fn hand_checked_reference() {
     loops(None);
     differential(None);
     all_shifts_and_carries(None);
+    folded_integer_words(None);
+    word_transfers(None);
+    unwind_edges(None);
+    cross_workgroup_fan_in(None);
     edge_cases(None);
 }
 
@@ -354,6 +536,23 @@ fn bad_input() {
         (imm(64, 0), block(0, 1, NONE, NONE)),
         (inst(17, 0, 0, 65), block(0, 1, NONE, NONE)),
         (inst(100, NONE, 0, 1), block(0, 1, NONE, NONE)),
+        (inst(101, NONE, 0, 1), block(0, 1, NONE, NONE)),
+        (inst(99, NONE, 0, 1), block(0, 1, NONE, NONE)),
+        (inst(97, NONE, 0, 1), block(0, 1, NONE, NONE)),
+        (
+            MirWaveInst {
+                aux: 7,
+                ..inst(55, NONE, 0, 1)
+            },
+            block(0, 1, NONE, NONE),
+        ),
+        (
+            MirWaveInst {
+                ty: 13,
+                ..imm(0, 1)
+            },
+            block(0, 1, NONE, NONE),
+        ),
         (inst(80, NONE, 0, 0), block(0, 1, NONE, NONE)),
         (inst(81, NONE, 5, 1), block(0, 1, 0, NONE)),
         (imm(0, 1), block(0, 2, NONE, NONE)),
@@ -433,7 +632,10 @@ fn live_waves() {
             && (std::env::var_os("VK_LAYER_PATH").is_some()
                 || text.contains("Current Validation Enabled"))
         {
-            assert!(text.contains("- Synchronization"), "{text}");
+            assert!(
+                text.contains("- Core Checks") && text.contains("- Synchronization"),
+                "{text}"
+            );
             println!("MIR: Khronos core + synchronization validation active, 0 findings");
         }
         for line in text.lines().filter(|s| s.contains("MIR wave:")) {
@@ -451,12 +653,23 @@ fn live_waves() {
         }
         probe.max_compute_work_group_count[0] = 7; // Force a 2D grid with a padded final row.
         let engine = VulkanComputeEngine::new(&inst, &probe).unwrap();
+        match std::env::var("GPUCC_VK_TRANSPORT").as_deref() {
+            Ok("staged") => assert_eq!(engine.transport(), MemoryTransport::StagedDeviceLocal),
+            Ok("auto") if probe.has_coherent_cached_unified_memory() => {
+                assert_eq!(engine.transport(), MemoryTransport::ZeroCopyUma)
+            }
+            _ => {}
+        }
         println!(
             "MIR wave: {} Vulkan {} {:?}",
             probe.device_name,
             probe.api_version_string(),
             engine.transport()
         );
+        folded_integer_words(Some(&engine));
+        word_transfers(Some(&engine));
+        unwind_edges(Some(&engine));
+        cross_workgroup_fan_in(Some(&engine));
         edge_cases(Some(&engine));
         diamond(Some(&engine));
         loops(Some(&engine));
