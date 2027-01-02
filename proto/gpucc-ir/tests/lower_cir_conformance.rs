@@ -3,7 +3,7 @@
 //! or host C runtime are needed, including in the pure sandbox.
 #![forbid(unsafe_code)]
 
-use gpucc_algebra::SequentialBackend;
+use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
 use gpucc_cir::{
     CirExprKind as E, CirStmtKind as S, CirTypeId as Ty, CirTypeTable as T, RecordMemberSpec as M,
     *,
@@ -199,6 +199,16 @@ fn has(f: &MirFunc, op: Op) -> bool {
 // A deliberately small oracle for the optimized integer/FP subset used below.
 // Addresses are offsets into this call frame, initialized to non-zero poison.
 fn execute(f: &MirFunc, args: &[u64], calls: &mut Vec<String>) -> u64 {
+    run(std::slice::from_ref(f), f, args, calls, &mut |_, _, _| {})
+}
+
+fn run(
+    module: &[MirFunc],
+    f: &MirFunc,
+    args: &[u64],
+    calls: &mut Vec<String>,
+    access: &mut dyn FnMut(Op, usize, usize),
+) -> u64 {
     let mut regs = vec![None; f.vreg_types.len()];
     let mut mem = vec![0xcd; 16];
     let slots: Vec<_> = f
@@ -255,6 +265,7 @@ fn execute(f: &MirFunc, args: &[u64], calls: &mut Vec<String>) -> u64 {
             Op::Load => {
                 let addr = a() as usize;
                 let n = ty.byte_size() as usize;
+                access(op, addr, n);
                 let mut buf = [0; 8];
                 buf[..n].copy_from_slice(&mem[addr..addr + n]);
                 u64::from_le_bytes(buf)
@@ -262,6 +273,7 @@ fn execute(f: &MirFunc, args: &[u64], calls: &mut Vec<String>) -> u64 {
             Op::Store => {
                 let addr = a() as usize;
                 let n = ty.byte_size() as usize;
+                access(op, addr, n);
                 mem[addr..addr + n].copy_from_slice(&b().to_le_bytes()[..n]);
                 continue;
             }
@@ -275,7 +287,12 @@ fn execute(f: &MirFunc, args: &[u64], calls: &mut Vec<String>) -> u64 {
             Op::Add | Op::PtrAdd => a().wrapping_add(b()),
             Op::Sub => a().wrapping_sub(b()),
             Op::Mul => a().wrapping_mul(b()),
-            Op::SDiv => ((a() as i64) / (b() as i64)) as u64,
+            Op::SDiv if ty.is_64bit() => ((a() as i64) / (b() as i64)) as u64,
+            Op::SDiv => ((a() as i32) / (b() as i32)) as u64,
+            Op::SRem if ty.is_64bit() => ((a() as i64) % (b() as i64)) as u64,
+            Op::SRem => ((a() as i32) % (b() as i32)) as u64,
+            Op::UDiv => a() / b(),
+            Op::URem => a() % b(),
             Op::And => a() & b(),
             Op::Or => a() | b(),
             Op::Xor => a() ^ b(),
@@ -285,21 +302,32 @@ fn execute(f: &MirFunc, args: &[u64], calls: &mut Vec<String>) -> u64 {
             Op::AShr => ((a() as i32) >> b()) as u64,
             Op::Cmp => {
                 let lt = f.vreg_types[x as usize];
-                let num = |v: u64| match lt {
-                    Mt::F32 => f32::from_bits(v as u32) as f64,
-                    Mt::F64 => f64::from_bits(v),
-                    Mt::I32 => v as i32 as f64,
-                    Mt::I64 => v as i64 as f64,
-                    _ => v as f64,
+                let (l, r) = (a(), b());
+                let cmp = MirCond::from_u16(aux);
+                let ord = if lt == Mt::F32 {
+                    f32::from_bits(l as u32).partial_cmp(&f32::from_bits(r as u32))
+                } else if lt == Mt::F64 {
+                    f64::from_bits(l).partial_cmp(&f64::from_bits(r))
+                } else if matches!(
+                    cmp,
+                    MirCond::SLt | MirCond::SLe | MirCond::SGt | MirCond::SGe
+                ) {
+                    if lt.is_64bit() {
+                        Some((l as i64).cmp(&(r as i64)))
+                    } else {
+                        Some((l as i32).cmp(&(r as i32)))
+                    }
+                } else {
+                    Some(l.cmp(&r))
                 };
-                let (left, right) = (num(a()), num(b()));
-                u64::from(match MirCond::from_u16(aux) {
-                    MirCond::Eq => left == right,
-                    MirCond::Ne => left != right,
-                    MirCond::SLt | MirCond::ULt => left < right,
-                    MirCond::SLe | MirCond::ULe => left <= right,
-                    MirCond::SGt | MirCond::UGt => left > right,
-                    MirCond::SGe | MirCond::UGe => left >= right,
+                use std::cmp::Ordering::*;
+                u64::from(match cmp {
+                    MirCond::Eq => ord == Some(Equal),
+                    MirCond::Ne => ord != Some(Equal),
+                    MirCond::SLt | MirCond::ULt => ord == Some(Less),
+                    MirCond::SLe | MirCond::ULe => matches!(ord, Some(Less | Equal)),
+                    MirCond::SGt | MirCond::UGt => ord == Some(Greater),
+                    MirCond::SGe | MirCond::UGe => matches!(ord, Some(Greater | Equal)),
                 })
             }
             Op::Br | Op::BrCond => {
@@ -323,12 +351,14 @@ fn execute(f: &MirFunc, args: &[u64], calls: &mut Vec<String>) -> u64 {
                 calls.push(name.clone());
                 assert_eq!(aux as usize, staged.len());
                 let argv = std::mem::take(&mut staged);
-                if name == &f.name {
-                    execute(f, &argv, calls)
+                if let Some(callee) = module.iter().find(|other| &other.name == name) {
+                    run(module, callee, &argv, calls, access)
                 } else if ty == Mt::Void {
-                    // Destructors clobber the pointed-to local.
-                    let p = argv[0] as usize;
-                    mem[p..p + 4].fill(0xee);
+                    if let [address] = argv[..] {
+                        // Destructors clobber the pointed-to local.
+                        let p = address as usize;
+                        mem[p..p + 4].fill(0xee);
+                    }
                     continue;
                 } else {
                     1
@@ -1295,6 +1325,221 @@ fn host_device_body_specializes_signature_and_nested_calls_for_ptx() {
         assert_eq!(
             SmallStructRetDesc::decode_u16(device_call.src1 as u16).byte_size,
             24
+        );
+    }
+}
+
+#[test]
+fn transparent_union_call_reinterprets_member_and_uses_first_member_abi() {
+    for target in TARGETS {
+        let mut p = Program::for_target(target);
+        let mut spec =
+            RecordSpec::c_union(None, vec![M::field("bits", T::U64), M::field("d", T::F64)]);
+        spec.is_transparent_union = true;
+        let (record, union) = p.t.register_record(spec).unwrap();
+        let (u, base) = p.var("u", union, true);
+        let bits = p.e(E::MemberAccess {
+            base,
+            record,
+            field_idx: 0,
+            is_arrow: false,
+        });
+        let ret = p.s(S::Return(Some(bits)));
+        let callee = p.host("take", T::U64, &[u], ret);
+        let f = p.e(E::GlobalRef(callee));
+        let (d, value) = p.var("value", T::F64, true);
+        let call = p.call(f, &[value]);
+        let ret = p.s(S::Return(Some(call)));
+        let caller = p.host("send", T::U64, &[d], ret);
+        p.check();
+        let E::Call { args, .. } = p.a.expr(call).kind else {
+            panic!()
+        };
+        let wrapped = p.a.get_expr_slice(args)[0];
+        let E::Cast {
+            kind: CastKind::TransparentUnionWrap { member_index: 1 },
+            src,
+            ..
+        } = p.a.expr(wrapped).kind
+        else {
+            panic!()
+        };
+        // Both checked and typed, still unwrapped calls are supported. The
+        // latter would try to dereference a floating-point register without
+        // the transparent-union nanopass.
+        for arg in [wrapped, src] {
+            p.a.expr_lists[args.start as usize] = arg;
+            let backend = ParallelCpuBackend::with_threads_and_grain(2, 1);
+            let out = lower_cir_to_mir(&p.t, &p.a, &[caller, callee], target, &backend).unwrap();
+            let fs = &out.mir.funcs;
+            assert_eq!(fs[1].param_tys, [Mt::U64]);
+            assert_eq!(fs[1].param_struct_layouts, [None]);
+            let staged = fs[0].insts.iter().find(|i| i.op == Op::CallArg).unwrap();
+            assert_eq!((staged.aux, staged.ty), (0, Mt::U64));
+            assert!(!has(&fs[0], Op::CallArgStruct));
+            let mut calls = Vec::new();
+            let value = (-4.75f64).to_bits();
+            assert_eq!(
+                run(fs, &fs[0], &[value], &mut calls, &mut |_, _, _| {}),
+                value
+            );
+            assert_eq!(calls, ["take"]);
+            assert_eq!(p.a.get_expr_slice(args), [arg]);
+        }
+    }
+}
+
+#[test]
+fn reordered_roots_relocate_imports_but_preserve_symbol_overrides() {
+    let mut p = Program::default();
+    let import = p.func("import", T::I32, &[], None, ExecSpace::Host);
+    let callee = p.e(E::GlobalRef(import));
+    let call = p.call(callee, &[]);
+    let ret = p.s(S::Return(Some(call)));
+    let caller = p.host("caller", T::I32, &[], ret);
+    let g = p.global("defined", T::I32, Linkage::External, None, false, false);
+    let other = p.global("external", T::I32, Linkage::External, None, false, false);
+    p.check();
+    let mut info = CirSymbols::default();
+    info.visibilities.insert(import, SymVisibility::Internal);
+    info.visibilities.insert(caller, SymVisibility::Hidden);
+    info.visibilities.insert(g, SymVisibility::Protected);
+    info.extern_globals.insert(g, false);
+    let roots = [g, other, caller, caller];
+    let out = lower_cir_with_symbols(
+        &p.t,
+        &p.a,
+        &roots,
+        TargetArch::AArch64,
+        &ParallelCpuBackend::with_threads_and_grain(2, 1),
+        &info,
+    )
+    .unwrap();
+    assert!(out.mir.externs.is_empty());
+    assert_eq!(out.mir.funcs.len(), 1);
+    assert_eq!(out.mir.funcs[0].call_symbols, ["import"]);
+    assert_eq!(out.mir.globals[0].section, Section::Bss);
+    assert_eq!(out.mir.globals[1].section, Section::Extern);
+    assert_eq!(out.mir.sym_visibilities.len(), 2);
+    assert_eq!(out.mir.sym_visibilities["caller"], SymVisibility::Hidden);
+    assert_eq!(
+        out.mir.sym_visibilities["defined"],
+        SymVisibility::Protected
+    );
+}
+
+#[test]
+fn packed_64_bit_update_straddles_nine_bytes_and_keeps_both_neighbors() {
+    use InitDesignator::Bitfield;
+    for target in TARGETS {
+        let mut p = Program::for_target(target);
+        let mut spec = RecordSpec::c_struct(
+            None,
+            vec![
+                M::bitfield(Some("lo"), T::U8, 7),
+                M::bitfield(Some("wide"), T::U64, 64),
+                M::bitfield(Some("hi"), T::U8, 1),
+            ],
+        );
+        spec.packed = true;
+        let (record, ty) = p.t.register_record(spec).unwrap();
+        assert_eq!(p.t.size_of(ty), 9);
+        let (obj, base) = p.var("obj", ty, false);
+        let lo = p.i(83);
+        let hi = p.i(1);
+        let n = 0xfedc_ba98_7654_3210_u64;
+        let wide = p.a.uint_lit(n.into(), T::U64, SP);
+        let init = p.init(&[(Bitfield(0), lo), (Bitfield(1), wide), (Bitfield(2), hi)]);
+        let g = p.global("bytes", ty, Linkage::Internal, Some(init), false, false);
+        let decl = p.decl(obj, init);
+        let [low, field, high] = [0, 1, 2].map(|bitfield_idx| {
+            p.e(E::BitfieldAccess {
+                base,
+                record,
+                bitfield_idx,
+                is_arrow: false,
+            })
+        });
+        let (arg, x) = p.var("x", T::U64, true);
+        let assign = p.assign(field, AssignOp::BitXorAssign, x);
+        let times = p.i(7);
+        let top = p.bin(BinOp::Shl, high, times);
+        let neighbors = p.bin(BinOp::BitOr, low, top);
+        let result = p.bin(BinOp::Add, field, neighbors);
+        let ret = p.s(S::Return(Some(result)));
+        let body = p.scope(&[decl, assign, ret], &[]);
+        let f = p.host("straddle", T::U64, &[arg], body);
+        p.check();
+        let out = lower_cir_to_mir(
+            &p.t,
+            &p.a,
+            &[g, f],
+            target,
+            &ParallelCpuBackend::with_threads_and_grain(2, 1),
+        )
+        .unwrap();
+        let expected = ((u128::from(n) << 7) | (1 << 71) | 83).to_le_bytes();
+        assert_eq!(out.mir.globals[0].init_bytes, &expected[..9]);
+        let f = &out.mir.funcs[0];
+        for x in [0, u64::MAX, 0xa55a_1111_2222_f00d] {
+            assert_eq!(execute(f, &[x], &mut vec![]), (n ^ x).wrapping_add(211));
+        }
+    }
+}
+
+#[test]
+fn bitfield_stores_respect_c11_memory_locations_and_isolated_units() {
+    for (separator, ordinary) in [(true, false), (false, true), (true, true), (false, false)] {
+        let mut p = Program::default();
+        let mut members = vec![M::bitfield(Some("a"), T::U64, 32)];
+        if separator {
+            members.push(M::bitfield(None, T::I32, 0));
+        }
+        members.push(M::bitfield(Some("b"), T::I64, 5));
+        if ordinary {
+            members.push(M::field("c", T::U8));
+        }
+        let (record, ty) =
+            p.t.register_record(RecordSpec::c_struct(None, members))
+                .unwrap();
+        let (obj, base) = p.var("obj", ty, false);
+        let decl = p.s(S::VarDecl {
+            var: obj,
+            init: None,
+        });
+        let lhs = p.e(E::BitfieldAccess {
+            base,
+            record,
+            bitfield_idx: 1,
+            is_arrow: false,
+        });
+        let n = p.i(-7);
+        let store = p.assign(lhs, AssignOp::Assign, n);
+        let ret = p.s(S::Return(Some(lhs)));
+        let body = p.scope(&[decl, store, ret], &[]);
+        p.host("update", T::I64, &[], body);
+        let out = p.lower(TargetArch::AArch64);
+        let f = &out.mir.funcs[0];
+        assert_eq!(f.stack_slots[0].size, 8);
+        let mut trace = vec![];
+        let mut access = |op, addr, n| {
+            if (16..24).contains(&addr) {
+                trace.push((op, addr - 16, n));
+            }
+        };
+        assert_eq!(run(&[], f, &[], &mut vec![], &mut access) as i64, -7);
+        let (off, width) = if separator || ordinary {
+            (4, 1)
+        } else {
+            (0, 8)
+        };
+        assert_eq!(
+            trace,
+            [
+                (Op::Load, off, width),
+                (Op::Store, off, width),
+                (Op::Load, off, width)
+            ]
         );
     }
 }

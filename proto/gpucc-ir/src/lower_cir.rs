@@ -1,5 +1,5 @@
 //! Checked CIR → MIR. Scalars and V128 values live in registers; aggregate
-//! values are addresses. `Place` distinguishes an object (possibly a bitfield)
+//! values are addresses. `Place` distinguishes an addressable object
 //! from its value. All layout and calling-convention decisions come from CIR.
 //!
 //! The input type table must already describe the target data model. Lowering
@@ -16,7 +16,8 @@ use gpucc_cir::{
     BuiltinId, BytesId, CastKind, CirArena, CirDecl, CirExpr, CirExprKind as E, CirStmtKind as S,
     CirType, CirTypeId as Ty, CirTypeTable as Types, CleanupAction, CleanupSlice, DeclId,
     EightbyteClass as Eb, ExecSpace as Space, ExprId, FuncSig, InitDesignator, InitElemSlice,
-    Linkage, NanopassPipeline, NvptxAbi, OwnedConstFoldPass, OwnedDesugarCompoundOpPass, RecordId,
+    Linkage, NanopassPipeline, NvptxAbi, OwnedConstFoldPass, OwnedDesugarBitfieldPass,
+    OwnedDesugarCompoundOpPass, OwnedDesugarTransparentUnionPass, RecordId,
     RecordMemberIndex as Member, Span, StmtId, StmtSlice, StrId, SysvAmd64Abi, TargetAbi, UnaryOp,
     ValueCat, VarId,
 };
@@ -70,25 +71,19 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     backend: &B,
     symbols: &CirSymbols,
 ) -> Result<MirPipeline> {
-    let mut types = types.clone();
-    let mut arena = arena.clone();
-    let selected: FxHashSet<_> = decls.iter().copied().collect();
-    // A different translation unit or a still unchecked function may share
-    // these pools. Do not normalize it or change the meaning of DeclIds.
-    for (i, decl) in arena.decls.iter_mut().enumerate() {
-        if !selected.contains(&DeclId(i as u32)) {
-            match decl {
-                CirDecl::GlobalVar { init, .. } => *init = None,
-                CirDecl::Function { body, .. } => *body = None,
-            }
-        }
-    }
-    NanopassPipeline::new()
+    // The public selection is idempotent. Isolated roots must be distinct;
+    // their new IDs are dense in selection order, followed by any imports.
+    let mut seen = FxHashSet::default();
+    let selected: Vec<_> = decls.iter().copied().filter(|&d| seen.insert(d)).collect();
+    let (arena, roots) = NanopassPipeline::new()
+        .add_pass(OwnedDesugarTransparentUnionPass)
         .add_pass(OwnedDesugarCompoundOpPass)
+        .add_pass(OwnedDesugarBitfieldPass)
         .add_pass(OwnedConstFoldPass)
-        .run(&mut arena, &mut types);
+        .run_module_parallel(types, arena, &selected, backend)
+        .map_err(|e| e.to_string())?;
     let cx = Context {
-        types: &types,
+        types,
         arena: &arena,
         target,
     };
@@ -98,10 +93,9 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     let mut kernels = FxHashSet::default();
     // Retain the strongest declaration of each symbol, in source order.
     let mut chosen = FxHashMap::default();
-    for &id in decls {
-        let Some(decl) = arena.decls.get(id.0 as usize) else {
-            return Err(format!("invalid CIR declaration {id:?}"));
-        };
+    // ELF annotations retain the caller's IDs, not the relocated root IDs.
+    for (&original, &id) in selected.iter().zip(&roots) {
+        let decl = arena.decl(id);
         let (name, rank) = match decl {
             CirDecl::Function { name, body, .. } => (*name, if body.is_some() { 2 } else { 0 }),
             CirDecl::GlobalVar {
@@ -112,7 +106,7 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
             } => {
                 let ext = symbols
                     .extern_globals
-                    .get(&id)
+                    .get(&original)
                     .copied()
                     .unwrap_or(*linkage == Linkage::External && init.is_none());
                 if ext && init.is_some() {
@@ -130,7 +124,7 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
                 )
             }
         };
-        if let Some(&visibility) = symbols.visibilities.get(&id) {
+        if let Some(&visibility) = symbols.visibilities.get(&original) {
             mir.sym_visibilities
                 .insert(arena.get_str(name).into(), visibility);
         }
@@ -142,7 +136,7 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
             (*prev, *strength) = (id, rank);
         }
     }
-    for &id in decls {
+    for id in roots {
         let decl = arena.decl(id);
         let (name, linkage) = match *decl {
             CirDecl::Function { name, linkage, .. } | CirDecl::GlobalVar { name, linkage, .. } => {
@@ -223,7 +217,7 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
 }
 
 // The current CIR dialect has no native label/goto statement. Keep these
-// markers as impure, typed statements across both nanopasses. A label denotes
+// markers as impure, typed statements across normalization. A label denotes
 // the position immediately before the following statement in its scope.
 const LABEL: &str = "__gpucc_cir.label:";
 const GOTO: &str = "__gpucc_cir.goto:";
@@ -624,18 +618,13 @@ impl<'a> Context<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Place<'a> {
+struct Place {
     addr: Reg,
     ty: Ty,
-    bit: Option<&'a BitfieldLayout>,
 }
-impl Place<'_> {
-    fn plain(addr: Reg, ty: Ty) -> Self {
-        Self {
-            addr,
-            ty,
-            bit: None,
-        }
+impl Place {
+    fn new(addr: Reg, ty: Ty) -> Self {
+        Self { addr, ty }
     }
 }
 
@@ -1034,7 +1023,7 @@ impl<'a, 'm> Builder<'a, 'm> {
                 let address = self.reference(id)?;
                 self.store(addr, address, MirType::Ptr);
             } else {
-                self.init(Place::plain(addr, v.ty), id)?;
+                self.init(Place::new(addr, v.ty), id)?;
             }
         }
         Ok(())
@@ -1521,7 +1510,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         self.store(addr, value, self.ty(value));
         Ok(addr)
     }
-    fn place(&mut self, id: ExprId) -> Result<Place<'a>> {
+    fn place(&mut self, id: ExprId) -> Result<Place> {
         let e = self.a.expr(id);
         let addr = match e.kind {
             E::VarRef(v) => {
@@ -1602,29 +1591,14 @@ impl<'a, 'm> Builder<'a, 'm> {
                 record,
                 field_idx,
                 is_arrow,
-            }
-            | E::BitfieldAccess {
-                base,
-                record,
-                bitfield_idx: field_idx,
-                is_arrow,
             } => {
                 let p = if is_arrow || !self.a.expr(base).value_cat.is_glvalue() {
                     self.expr(base)?
                 } else {
                     self.place(base)?.addr
                 };
-                let key = if matches!(e.kind, E::BitfieldAccess { .. }) {
-                    Member::Bitfield(field_idx)
-                } else {
-                    Member::Field(field_idx)
-                };
-                let obj = self.cx.member(record, key)?;
-                return Ok(Place {
-                    addr: self.offset(p, obj.offset),
-                    ty: e.ty,
-                    bit: obj.bit,
-                });
+                let obj = self.cx.member(record, Member::Field(field_idx))?;
+                self.offset(p, obj.offset)
             }
             E::Subscript { base, index } => {
                 let base = self.expr(base)?;
@@ -1641,7 +1615,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             }
             E::CompoundLiteral { ty, init } => {
                 let p = self.temp(ty)?;
-                self.init(Place::plain(p, ty), init)?;
+                self.init(Place::new(p, ty), init)?;
                 p
             }
             E::Select {
@@ -1676,13 +1650,10 @@ impl<'a, 'm> Builder<'a, 'm> {
             } => self.expr(id)?,
             _ => return Err(format!("not an addressable place: {:?}", e.kind)),
         };
-        Ok(Place::plain(addr, e.ty))
+        Ok(Place::new(addr, e.ty))
     }
-    fn load(&mut self, p: Place<'a>) -> Result<Reg> {
+    fn load(&mut self, p: Place) -> Result<Reg> {
         let q = self.cx.types.top_quals(p.ty);
-        if let Some(b) = p.bit {
-            return self.bitfield(p, b, None);
-        }
         if self.cx.aggregate(p.ty) || matches!(self.cx.kind(p.ty), CirType::Func(_)) {
             if q.is_volatile() && !matches!(self.cx.kind(p.ty), CirType::Array { .. }) {
                 return self.snapshot(p.addr, p.ty);
@@ -1696,10 +1667,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         };
         Ok(self.value(op, self.cx.reg(p.ty)?, p.addr, 0, q.is_volatile().into()))
     }
-    fn write(&mut self, p: Place<'a>, v: Reg) -> Result<Reg> {
-        if let Some(b) = p.bit {
-            return self.bitfield(p, b, Some(v));
-        }
+    fn write(&mut self, p: Place, v: Reg) -> Result<Reg> {
         if self.cx.aggregate(p.ty) {
             self.memory(p.addr, Some(v), self.cx.size(p.ty)?, false)?;
             return Ok(p.addr);
@@ -1714,85 +1682,13 @@ impl<'a, 'm> Builder<'a, 'm> {
         self.effect(op, ty, p.addr, v, 0);
         Ok(v)
     }
-    fn assign(&mut self, lhs: ExprId, rhs: ExprId) -> Result<(Place<'a>, Reg)> {
+    fn assign(&mut self, lhs: ExprId, rhs: ExprId) -> Result<(Place, Reg)> {
         let p = self.place(lhs)?;
         let value = self.expr(rhs)?;
         let stored = self.write(p, value)?;
         Ok((p, stored))
     }
-    // Work in fragments of a byte. Even a packed 64-bit field at bit 7
-    // (9 bytes touched) fits; no unaligned word loads or tail overreads. A
-    // store returns the truncated/sign-extended value without a volatile reread.
-    fn bitfield(&mut self, p: Place<'a>, b: &BitfieldLayout, input: Option<Reg>) -> Result<Reg> {
-        use MirType::{I64, U8, U64};
-        let ty = self.cx.reg(b.storage_ty)?;
-        let width = u32::from(b.bit_width).min(8 * ty.byte_size());
-        if width == 0 || width > 64 {
-            return Err("invalid bitfield width".into());
-        }
-        let mut raw = if let Some(r) = input {
-            if b.is_bool {
-                let v = self.truth(r, false)?;
-                self.cast(v, U64)?
-            } else {
-                self.cast(r, U64)?
-            }
-        } else {
-            self.zero(U64)
-        };
-        let mut done = 0;
-        while done < width {
-            let at = u32::from(b.bit_offset_in_byte) + done;
-            let start = at % 8;
-            let n = (8 - start).min(width - done);
-            let mask = (1_i64 << n) - 1;
-            let ptr = self.offset(p.addr, u64::from(at / 8));
-            let old = if input.is_none() || n != 8 {
-                let v = self.value(
-                    MirOp::Load,
-                    U8,
-                    ptr,
-                    0,
-                    self.cx.types.top_quals(p.ty).is_volatile().into(),
-                );
-                self.cast(v, U64)?
-            } else {
-                self.zero(U64)
-            };
-            let (part, right, left) = if input.is_some() {
-                (raw, done, start)
-            } else {
-                (old, start, done)
-            };
-            let right = self.int(I64, right.into());
-            let shifted = self.op(MirOp::LShr, U64, part, right);
-            let m = self.int(U64, mask);
-            let chunk = self.op(MirOp::And, U64, shifted, m);
-            let left = self.int(I64, left.into());
-            let bits = self.op(MirOp::Shl, U64, chunk, left);
-            if input.is_some() {
-                let keep = self.int(U64, !(mask << start));
-                let rest = self.op(MirOp::And, U64, old, keep);
-                let byte = self.op(MirOp::Or, U64, bits, rest);
-                let byte = self.cast(byte, U8)?;
-                self.store(ptr, byte, U8);
-            } else {
-                raw = self.op(MirOp::Or, U64, raw, bits);
-            }
-            done += n;
-        }
-        if width != 64 {
-            let shift = self.int(I64, i64::from(64 - width));
-            let high = self.op(MirOp::Shl, U64, raw, shift);
-            raw = if b.is_signed {
-                self.op(MirOp::AShr, I64, high, shift)
-            } else {
-                self.op(MirOp::LShr, U64, high, shift)
-            };
-        }
-        self.cast(raw, ty)
-    }
-    fn init(&mut self, p: Place<'a>, id: ExprId) -> Result<()> {
+    fn init(&mut self, p: Place, id: ExprId) -> Result<()> {
         match self.a.expr(id).kind {
             E::InitList { elems } => {
                 let items = self.cx.items(p.ty, elems)?;
@@ -1815,14 +1711,11 @@ impl<'a, 'm> Builder<'a, 'm> {
                     self.memory(p.addr, None, self.cx.size(p.ty)?, false)?;
                     for (item, value) in items {
                         let addr = self.offset(p.addr, item.offset);
-                        self.init(
-                            Place {
-                                addr,
-                                ty: item.ty,
-                                bit: item.bit,
-                            },
-                            value,
-                        )?;
+                        if let Some(b) = item.bit {
+                            self.init_bitfield(addr, b, value)?;
+                        } else {
+                            self.init(Place::new(addr, item.ty), value)?;
+                        }
                     }
                 }
             }
@@ -1835,8 +1728,8 @@ impl<'a, 'm> Builder<'a, 'm> {
                 let x = self.expr(real)?;
                 let y = self.expr(imag)?;
                 let other = self.offset(p.addr, self.cx.types.size_of(elem));
-                self.write(Place::plain(p.addr, elem), x)?;
-                self.write(Place::plain(other, elem), y)?;
+                self.write(Place::new(p.addr, elem), x)?;
+                self.write(Place::new(other, elem), y)?;
             }
             E::StringLit(id) if matches!(self.cx.kind(p.ty), CirType::Array { .. }) => {
                 let size = self.cx.size(p.ty)?;
@@ -1868,7 +1761,6 @@ impl<'a, 'm> Builder<'a, 'm> {
             | E::GlobalRef(_)
             | E::StringLit(_)
             | E::MemberAccess { .. }
-            | E::BitfieldAccess { .. }
             | E::Subscript { .. }
             | E::CompoundLiteral { .. }
             | E::Unary {
@@ -1878,16 +1770,11 @@ impl<'a, 'm> Builder<'a, 'm> {
                 let p = self.place(id)?;
                 self.load(p)?
             }
+            E::BitfieldAccess { .. } => return Err("bitfield access survived desugaring".into()),
             E::Unary {
                 op: UnaryOp::AddrOf,
                 operand,
-            } => {
-                let place = self.place(operand)?;
-                if place.bit.is_some() {
-                    return Err("cannot take address of bitfield".into());
-                }
-                place.addr
-            }
+            } => self.place(operand)?.addr,
             E::Unary { op, operand } => {
                 let src = self.expr(operand)?;
                 match op {
@@ -1943,7 +1830,7 @@ impl<'a, 'm> Builder<'a, 'm> {
                 }
             }
             E::InitList { .. } | E::ComplexMake { .. } => {
-                let p = Place::plain(self.temp(e.ty)?, e.ty);
+                let p = Place::new(self.temp(e.ty)?, e.ty);
                 self.init(p, id)?;
                 self.load(p)?
             }
@@ -1997,7 +1884,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             E::Call { callee, args } => {
                 let result = self.call(callee, self.a.get_expr_slice(args))?;
                 if e.value_cat.is_glvalue() {
-                    self.load(Place::plain(result, e.ty))?
+                    self.load(Place::new(result, e.ty))?
                 } else {
                     result
                 }
@@ -2035,29 +1922,8 @@ impl<'a, 'm> Builder<'a, 'm> {
                 self.memory(p, None, self.cx.size(dest)?, false)?;
                 return Ok(p);
             }
-            CastKind::TransparentUnionWrap { member_index } => {
-                let rid = self
-                    .cx
-                    .types
-                    .as_record_id(dest)
-                    .ok_or("expected transparent union")?;
-                let member = *self
-                    .cx
-                    .layout(rid)?
-                    .member_order
-                    .get(member_index as usize)
-                    .ok_or("invalid union member")?;
-                let obj = self.cx.member(rid, member)?;
-                let addr = self.temp(dest)?;
-                self.init(
-                    Place {
-                        addr,
-                        ty: obj.ty,
-                        bit: obj.bit,
-                    },
-                    src,
-                )?;
-                return Ok(addr);
+            CastKind::TransparentUnionWrap { .. } => {
+                return Err("transparent union wrap survived desugaring".into());
             }
             _ => (),
         }
@@ -2119,7 +1985,10 @@ impl<'a, 'm> Builder<'a, 'm> {
             let vec = if self.ty(x).is_v128() { lt } else { rt };
             return self.simd_binary(op, x, y, vec);
         }
-        let u = unsigned(self.ty(x));
+        // The checker has already applied integer promotions and the usual
+        // conversions. Shifts use only the promoted LHS, comparisons return
+        // int/bool even when their operands are unsigned.
+        let u = unsigned(self.cx.reg(lt)?);
         if op.is_comparison() {
             let c = match op {
                 Eq => MirCond::Eq,

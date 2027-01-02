@@ -27,6 +27,67 @@ impl<'a> Object<'a> {
     }
 }
 
+// InitList designators are not BitfieldAccess expressions. For these alone,
+// scatter the checked initializer's low bits into the zeroed record. Share the
+// exact byte fragments for link-time bytes and runtime stores; never touch a
+// neighboring C11 memory location, even for 64 bits at bit offset seven.
+struct Fragment {
+    byte: u64,
+    src_bit: u32,
+    dst_bit: u32,
+    mask: u8,
+}
+
+fn fragments(b: &BitfieldLayout, size: u32) -> impl Iterator<Item = Fragment> {
+    let start = u32::from(b.bit_offset_in_byte);
+    let width = u32::from(b.bit_width).min(if b.is_bool { 1 } else { size * 8 });
+    let end = start + width;
+    (0..end.div_ceil(8)).map(move |i| {
+        let base = i * 8;
+        let dst_bit = start.saturating_sub(base);
+        let n = (end - base).min(8) - dst_bit;
+        Fragment {
+            byte: u64::from(i),
+            src_bit: base.saturating_sub(start),
+            dst_bit,
+            mask: (((1u16 << n) - 1) as u8) << dst_bit,
+        }
+    })
+}
+
+impl Builder<'_, '_> {
+    pub(super) fn init_bitfield(
+        &mut self,
+        addr: Reg,
+        b: &BitfieldLayout,
+        id: ExprId,
+    ) -> Result<()> {
+        use MirType::{U8, U64};
+        let size = self.cx.reg(b.storage_ty)?.byte_size();
+        let value = self.expr(id)?;
+        let raw = self.cast(value, U64)?;
+        for f in fragments(b, size) {
+            let p = self.offset(addr, f.byte);
+            let shift = self.int(U64, f.src_bit.into());
+            let piece = self.op(MirOp::LShr, U64, raw, shift);
+            let shift = self.int(U64, f.dst_bit.into());
+            let mut byte = self.op(MirOp::Shl, U64, piece, shift);
+            if f.mask != u8::MAX {
+                let mask = self.int(U64, f.mask.into());
+                let bits = self.op(MirOp::And, U64, byte, mask);
+                let old = self.op(MirOp::Load, U8, p, 0);
+                let old = self.cast(old, U64)?;
+                let keep = self.int(U64, (!f.mask).into());
+                let rest = self.op(MirOp::And, U64, old, keep);
+                byte = self.op(MirOp::Or, U64, rest, bits);
+            }
+            let byte = self.cast(byte, U8)?;
+            self.store(p, byte, U8);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Literals {
     ids: FxHashMap<BytesId, u32>,
@@ -253,15 +314,12 @@ impl<'a> Context<'a> {
         let node = self.arena.expr(expr);
         if let Some(b) = obj.bit {
             let value = self.integer(expr)?;
-            let width = b.bit_width.min((size * 8) as u16);
-            let start = off * 8 + usize::from(b.bit_offset_in_byte);
-            for i in 0..usize::from(width) {
-                let index = start + i;
+            for f in fragments(b, size as u32) {
                 let byte = bytes
-                    .get_mut(index / 8)
+                    .get_mut(off + f.byte as usize)
                     .ok_or("bitfield outside initializer")?;
-                let mask = 1 << (index % 8);
-                *byte = (*byte & !mask) | (u8::from(value & (1 << i) != 0) * mask);
+                let bits = ((value >> f.src_bit) as u8) << f.dst_bit;
+                *byte = (*byte & !f.mask) | (bits & f.mask);
             }
             return Ok(());
         }
