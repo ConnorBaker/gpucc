@@ -14,6 +14,8 @@
 //! performs one bulk upload. Both return the same dense [`ParseWave`] columns.
 //! [`HybridBackend::gpu_link_elf64_wave`] accepts flat [`LinkInput`] columns and
 //! returns resolved symbols, section layout, image bytes and diagnostics.
+//! [`HybridBackend::gpu_mir_dataflow_wave`] solves MIR known bits and liveness
+//! and returns folded instructions and dead flags in the same submission.
 //!
 //! - [`codec`]: dispatch and embeddings from gpucc-algebra monoids into gpucc-vk kernels.
 //! - [`backend`]: the backend, its configuration, fused multi-TU wave execution and selection logic.
@@ -48,4 +50,10 @@ pub use gpucc_vk::{
     EM_AARCH64, EM_X86_64, LINK_NONE, LinkDiagnostic, LinkError, LinkInput, LinkRank, LinkReloc,
     LinkReport, LinkRow, LinkSection, LinkSymbol, LinkWave, ResolvedSymbol, SectionLayout,
     WaveBuffer, cpu_link_elf64_wave,
+};
+
+/// Flat 64-vreg MIR dataflow ABI, output columns and CPU reference.
+pub use gpucc_vk::{
+    MIR_ENTRY, MIR_NONE, MirDataflowWave, MirKnownBits, MirLive64, MirWaveBlock, MirWaveInput,
+    MirWaveInst, MirWaveReport, cpu_mir_dataflow_wave,
 };

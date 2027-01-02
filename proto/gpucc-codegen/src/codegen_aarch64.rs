@@ -212,21 +212,37 @@ struct AArch64Frame {
 }
 
 struct ImmFoldingInfo {
-    const_vals: Vec<Option<i64>>,
+    const_defs: Vec<Option<MirInst>>,
     skip_const_def: Vec<bool>,
+}
+
+// A sign-extended I32 literal enables SUB/CMN #imm12 on a W register. But
+// bypassing its W write for an X-register consumer must still zero bits 32..63.
+// Use the actual definition width, even if the vreg is retyped by coalescing.
+fn rhs_imm(func: &MirFunc, inst: &MirInst, def: MirInst) -> i64 {
+    let wide = match inst.op {
+        MirOp::Cmp => func.vreg_types[inst.src0 as usize].is_64bit(),
+        MirOp::PtrAdd => true,
+        _ => inst.ty.is_64bit(),
+    };
+    if wide && !def.ty.is_64bit() {
+        i64::from(def.src0)
+    } else {
+        def.const_int_val()
+    }
 }
 
 fn analyze_aarch64_immediates(func: &MirFunc) -> ImmFoldingInfo {
     let nv = func.vreg_types.len();
     let mut def_counts = vec![0u32; nv];
     let mut use_counts = vec![0u32; nv];
-    let mut const_vals = vec![None; nv];
+    let mut const_defs = vec![None; nv];
 
     for inst in &func.insts {
         if inst.dst != NO_VREG {
             def_counts[inst.dst as usize] += 1;
             if inst.op == MirOp::ConstInt {
-                const_vals[inst.dst as usize] = Some(inst.const_int_val());
+                const_defs[inst.dst as usize] = Some(*inst);
             }
         }
         let (u_arr, u_len) = inst.inline_uses();
@@ -236,7 +252,7 @@ fn analyze_aarch64_immediates(func: &MirFunc) -> ImmFoldingInfo {
     }
     for v in 0..nv {
         if def_counts[v] != 1 {
-            const_vals[v] = None;
+            const_defs[v] = None;
         }
     }
 
@@ -245,10 +261,10 @@ fn analyze_aarch64_immediates(func: &MirFunc) -> ImmFoldingInfo {
     for inst in &func.insts {
         let (u_arr, u_len) = inst.inline_uses();
         for &u in &u_arr[..u_len] {
-            let Some(imm) = const_vals[u as usize] else {
+            let Some(def) = const_defs[u as usize] else {
                 continue;
             };
-            let folded_here = can_fold_rhs_imm(func, inst, u, imm);
+            let folded_here = can_fold_rhs_imm(func, inst, u, rhs_imm(func, inst, def));
             if !folded_here {
                 non_foldable_uses[u as usize] += 1;
             }
@@ -257,13 +273,13 @@ fn analyze_aarch64_immediates(func: &MirFunc) -> ImmFoldingInfo {
 
     let mut skip_const_def = vec![false; nv];
     for v in 0..nv {
-        if const_vals[v].is_some() && use_counts[v] > 0 && non_foldable_uses[v] == 0 {
+        if const_defs[v].is_some() && use_counts[v] > 0 && non_foldable_uses[v] == 0 {
             skip_const_def[v] = true;
         }
     }
 
     ImmFoldingInfo {
-        const_vals,
+        const_defs,
         skip_const_def,
     }
 }
@@ -854,7 +870,8 @@ fn emit_aarch64_cmp_flags(
         );
 
         let emitted_imm = if inst.src0 != inst.src1 {
-            if let Some(imm) = imm_info.const_vals[inst.src1 as usize] {
+            if let Some(def) = imm_info.const_defs[inst.src1 as usize] {
+                let imm = rhs_imm(func, &inst, def);
                 if (0..=4095).contains(&imm) {
                     // cmp Ra, #imm12 (`subs Rzr, Ra, #imm12`)
                     push_u32(
@@ -1201,7 +1218,8 @@ fn emit_aarch64_inst(
 
                 // Try immediate encoding (`add/sub #imm12` or `lsl/lsr/asr #shift`)!
                 if inst.src0 != inst.src1 {
-                    if let Some(imm) = imm_info.const_vals[inst.src1 as usize] {
+                    if let Some(def) = imm_info.const_defs[inst.src1 as usize] {
+                        let imm = rhs_imm(func, &inst, def);
                         match inst.op {
                             MirOp::Add | MirOp::PtrAdd if (0..=4095).contains(&imm) => {
                                 push_u32(code, enc_add_imm(w64, rd, ra, imm as u32));
@@ -2344,7 +2362,8 @@ fn emit_load_imm64(code: &mut Vec<u8>, rd: u8, val: u64, is64: bool) {
 
 fn emit_shift_imm(code: &mut Vec<u8>, is64: bool, op: MirOp, rd: u8, rn: u8, shift: u32) {
     if shift == 0 {
-        if rd != rn {
+        // Even a same-register W write clears the upper half of Xd.
+        if !is64 || rd != rn {
             push_u32(code, enc_mov_reg(is64, rd, rn));
         }
         return;

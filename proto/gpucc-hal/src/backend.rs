@@ -696,6 +696,30 @@ impl HybridBackend {
         self.gpu_parse_frontend_wave_zero_copy(&[src])
     }
 
+    /// Solve a multi-function MIR wave without any host inter-pass traffic.
+    /// Invalid input and device errors propagate; budget exhaustion is
+    /// reported by `wave.report.converged`, not retried on a different backend.
+    pub fn gpu_mir_dataflow_wave(
+        &self,
+        input: &gpucc_vk::MirWaveInput<'_>,
+    ) -> Result<gpucc_vk::MirDataflowWave, String> {
+        let Some(engine) = self.vulkan_engine() else {
+            return gpucc_vk::cpu_mir_dataflow_wave(input);
+        };
+        if SelectionEnv::from_process_env().forbids_vulkan().is_some() {
+            return gpucc_vk::cpu_mir_dataflow_wave(input);
+        }
+        let result = engine.gpu_mir_dataflow_wave(input);
+        match &result {
+            Ok(wave) => self
+                .inner
+                .stats
+                .record_dispatches(wave.report.gpu_dispatches),
+            Err(e) => self.inner.stats.record_gpu_error(e.clone()),
+        }
+        result
+    }
+
     /// Resolve symbols, lay out and scatter sections and patch RELAs in one
     /// submission. Structural input errors and failed GPU requests propagate;
     /// never silently redo a failed link on the CPU. Missing optional device

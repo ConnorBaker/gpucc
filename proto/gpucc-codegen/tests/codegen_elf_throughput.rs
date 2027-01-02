@@ -12,13 +12,13 @@ use gpucc_codegen::codegen_x86_64::emit_x86_64_elf_full;
 use gpucc_codegen::elf_obj::{Elf64ObjectBuilder, FuncSection};
 use gpucc_codegen::host_inline_asm::{apply_asm_symbol_renames, lower_tu_host_asm_module};
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_asm_and_backend};
-use gpucc_fe::gnu_norm::normalize_gnu_c_source;
 use gpucc_ir::TargetArch;
 use gpucc_ir::mir::{
     DataReloc, ExecSpace, GlobalSectionKind, HOST_INLINE_ASM_STUB_PREFIX, InitFiniEntry, MirBlock,
     MirFunc, MirGlobalVar, MirInst, MirModule, MirOp, MirStackSlot, MirType, NO_VREG, SymLinkage,
     SymVisibility, SymbolAlias,
 };
+use gpucc_preproc::{LangMode, PreprocTarget, norm::normalize_preprocessed_text};
 use object::elf::{EM_AARCH64, EM_X86_64, R_AARCH64_CALL26, R_X86_64_PLT32};
 use object::read::elf::{ElfFile64, FileHeader};
 use object::{
@@ -322,10 +322,15 @@ fn versioned_relocations_and_inline_asm_stubs_keep_mir_order() {
         asm(".symver weak_alias, api@V1");
         asm(".symver strong_alias, api@@V2");
     "#;
-    let norm = normalize_gnu_c_source(source).unwrap();
     for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+        let target = if arch == TargetArch::AArch64 {
+            PreprocTarget::AArch64Linux
+        } else {
+            PreprocTarget::X86_64Linux
+        };
+        let norm = normalize_preprocessed_text(source, "ordered.c", LangMode::C11, target).unwrap();
         let mut pipeline = gpucc_fe::compile_pipeline_for_target(
-            &[("ordered.c", &norm.source)],
+            &[("ordered.c", std::str::from_utf8(norm.as_bytes()).unwrap())],
             arch,
             &SequentialBackend,
         )

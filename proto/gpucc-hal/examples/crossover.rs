@@ -20,7 +20,6 @@ use gpucc_algebra::{
     AffineAlign, Bicyclic, ComputeBackend, EulerMonoid, LexEndo16, Monoid, ParallelCpuBackend,
     ProductBicyclic, SequentialBackend,
 };
-use gpucc_fe::lexer::lex_endo_from_window;
 use gpucc_hal::{DeviceKind, HalConfig, HybridBackend, WaveDevicePreference};
 use std::time::{Duration, Instant};
 
@@ -48,7 +47,7 @@ fn source_bytes(len: usize) -> Vec<u8> {
 
 fn lex_items(len: usize, _rng: &mut Rng) -> Vec<LexEndo16> {
     let src = source_bytes(len);
-    (0..len).map(|i| lex_endo_from_window(&src, i)).collect()
+    src.into_iter().map(LexEndo16::from_source_byte).collect()
 }
 
 fn affine_items(len: usize, rng: &mut Rng) -> Vec<AffineAlign> {
@@ -232,21 +231,21 @@ fn main() {
     let results = [
         (
             "lex_endo16",
-            measure("LexEndo16 (IR lexer)", &hal, max_log2, lex_items),
+            measure("LexEndo16 (source bytes)", &hal, max_log2, lex_items),
         ),
         (
             "affine_align",
-            measure("layout_euler::AffineAlign -> AffineAlign", &hal, max_log2, affine_items),
+            measure("AffineAlign", &hal, max_log2, affine_items),
         ),
-        ("bicyclic", measure("dyck::Bicyclic -> BicyclicDyck", &hal, max_log2, bicyclic_items)),
+        (
+            "bicyclic",
+            measure("BicyclicDyck", &hal, max_log2, bicyclic_items),
+        ),
         (
             "product_bicyclic",
-            measure("dyck::ProductBicyclic -> 3 x BicyclicDyck", &hal, max_log2, product_items),
+            measure("ProductBicyclic", &hal, max_log2, product_items),
         ),
-        (
-            "euler",
-            measure("layout_euler::EulerMonoid -> PolyHashEndo64", &hal, max_log2, euler_items),
-        ),
+        ("euler", measure("EulerMonoid", &hal, max_log2, euler_items)),
     ];
 
     println!("\nsummary ({}):", hal.describe());

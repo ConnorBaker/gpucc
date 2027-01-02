@@ -13,6 +13,7 @@
 //!     buffers; on discrete GPUs only the first and last copies touch host mappings.
 
 pub mod link;
+pub mod mir;
 pub mod parse;
 mod transport;
 use transport::DispatchBuffer;
@@ -530,6 +531,7 @@ pub struct VulkanComputeEngine {
     exec: Mutex<ExecutionContext>,
     pipelines: [MonoidPipelines; 7],
     link_pipes: std::sync::OnceLock<Result<Vec<OwnedPipeline>, String>>,
+    mir_pipes: std::sync::OnceLock<Result<Vec<OwnedPipeline>, String>>,
     parse_pipes: std::sync::OnceLock<Result<Vec<OwnedPipeline>, String>>,
     pipeline_layout: OwnedPipelineLayout,
     /// Indexed by `FusedFrontendOptions::compute_hash_index as usize`.
@@ -759,6 +761,7 @@ impl VulkanComputeEngine {
                 }),
                 pipelines,
                 link_pipes: std::sync::OnceLock::new(),
+                mir_pipes: std::sync::OnceLock::new(),
                 parse_pipes: std::sync::OnceLock::new(),
                 pipeline_layout,
                 fused_tile,

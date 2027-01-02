@@ -1286,19 +1286,19 @@ void ucx_cpu_barriers(void *ptr) {
     asm volatile ("mrs %0, cntvct_el0" : "=r"(ptr) :: "memory");
 }
 "#;
-    let hir = gpucc_fe::hir::lower_sources_to_hir(&[("ucx_asm.c", asm_src)], &SequentialBackend)
-        .expect("adjacent `::` and `:::` colons in inline asm must parse cleanly");
-    assert_eq!(hir.funcs.len(), 1);
-    assert_eq!(hir.funcs[0].inline_asms.len(), 3);
-    assert_eq!(hir.funcs[0].inline_asms[0].outputs.len(), 0);
-    assert_eq!(hir.funcs[0].inline_asms[0].inputs.len(), 0);
-    assert_eq!(hir.funcs[0].inline_asms[0].clobbers, vec!["memory"]);
-    assert_eq!(hir.funcs[0].inline_asms[1].outputs.len(), 0);
-    assert_eq!(hir.funcs[0].inline_asms[1].inputs.len(), 1);
-    assert_eq!(hir.funcs[0].inline_asms[1].clobbers, vec!["memory"]);
-    assert_eq!(hir.funcs[0].inline_asms[2].outputs.len(), 1);
-    assert_eq!(hir.funcs[0].inline_asms[2].inputs.len(), 0);
-    assert_eq!(hir.funcs[0].inline_asms[2].clobbers, vec!["memory"]);
+    let mir = gpucc_fe::compile_pipeline(&[("ucx_asm.c", asm_src)], &SequentialBackend)
+        .expect("adjacent `::` and `:::` colons in inline asm must parse cleanly")
+        .mir;
+    assert_eq!(mir.funcs.len(), 1);
+    let asms = &mir.funcs[0].inline_asms;
+    assert_eq!(asms.len(), 3);
+    for (asm, (outputs, inputs)) in asms.iter().zip([(0, 0), (0, 1), (1, 0)]) {
+        assert!(asm.is_volatile);
+        assert_eq!(asm.num_outputs as usize, outputs);
+        assert_eq!(asm.output_constraints.len(), outputs);
+        assert_eq!(asm.input_constraints.len(), inputs);
+        assert_eq!(asm.clobbers, ["memory"]);
+    }
 }
 
 

@@ -635,6 +635,76 @@ fn host_word_boundary_and_negative_immediate_survive_machine_emission() {
 }
 
 #[test]
+fn folded_word_immediates_respect_the_consumer_width() {
+    use gpucc_ir::mir::{MirOp::*, MirType::*};
+    let mut p = compile_pipeline(
+        &[("word.c", "long word(long x) { return x; }")],
+        &SequentialBackend,
+    )
+    .unwrap()
+    .into_mir_pipeline();
+    // Feed folded MIR straight to the emitter, without the IR optimizer's
+    // extra normalization pass for mixed-width uses.
+    let i = |op, ty, dst, src0, src1| MirInst {
+        op,
+        ty,
+        dst,
+        src0,
+        src1,
+        aux: 0,
+    };
+    for (op, ty) in [
+        (Add, I32),
+        (Add, I64),
+        (PtrAdd, Ptr),
+        (Cmp, I32),
+        (LShr, I64),
+    ] {
+        let f = &mut p.split.host.funcs[0];
+        let shift = op == LShr;
+        let dst = if shift { 0 } else { 2 };
+        f.ret_ty = ty;
+        f.vreg_types = vec![I64, I32, ty];
+        f.insts = vec![
+            i(Param, I64, 0, 0, 0),
+            MirInst::const_int(1, I32, if shift { 0 } else { -1 }),
+            i(op, if shift { I32 } else { ty }, dst, 0, 1),
+            i(Ret, ty, NO_VREG, dst, 0),
+        ];
+        f.blocks = vec![MirBlock {
+            start_inst: 0,
+            inst_len: 4,
+            succs: vec![],
+        }];
+        let object = emit_target_artifact(&p, TargetArch::AArch64).unwrap();
+        let elf = common::parse_elf64(&object);
+        let s = elf.section(".text.word").unwrap();
+        let has = |mask, opcode| {
+            object[s.offset..s.offset + s.size]
+                .chunks_exact(4)
+                .any(|w| u32::from_le_bytes(w.try_into().unwrap()) & mask == opcode)
+        };
+        match op {
+            Add if ty == I32 => assert!(has(0xffff_fc00, 0x5100_0400), "expected sub Wd, Wn, #1"),
+            Add | PtrAdd => {
+                assert!(
+                    !has(0xffff_fc00, 0xd100_0400),
+                    "Xn + 0xffffffff is not Xn - 1"
+                );
+                assert!(has(0xffff_ffe0, 0x1280_0000), "expected movn Wd, #0");
+                assert!(has(0xffe0_fc00, 0x8b00_0000), "expected add Xd, Xn, Xm");
+            }
+            Cmp => assert!(has(0xffe0_fc1f, 0xeb00_001f), "expected cmp Xn, Xm"),
+            LShr => assert!(
+                has(0xffe0_ffe0, 0x2a00_03e0),
+                "expected zero-extending mov Wd, Wn"
+            ),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn volatile_inline_asm_output_is_not_the_prior_constant() {
     let src = r#"int changed(void) {
         int x = 7;
