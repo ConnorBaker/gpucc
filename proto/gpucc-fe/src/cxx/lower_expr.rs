@@ -5,7 +5,9 @@ use crate::hir::{
     GpuBuiltin, HirBinOp, HirLValue, HirOpId, HirOpKind, HirScopeId, HirStmt, HirStmtId,
     HirTypeTable, HirUnaryOp,
 };
-use crate::itanium_mangle::{BuiltinType, OperatorKind};
+use crate::itanium_mangle::{
+    AbiLinkage, BuiltinType, NameSegment, OperatorKind, mangle_global_var,
+};
 use gpucc_algebra::ComputeBackend;
 use gpucc_ir::constexpr_eval::{ConstIntKind, ConstVal};
 
@@ -768,21 +770,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
 
             if let Some(cid) = self.enclosing_class {
-                if let Some((scty, scval)) =
+                if let Some((owner, ty, value)) =
                     self.compiler.find_static_const_in_hierarchy(cid, single)
                 {
-                    let hty = scty.to_hir_type(
-                        &mut self.compiler.types,
-                        &self.compiler.classes,
-                        &self.compiler.enums,
-                    );
-                    let op = self.const_val_to_hir_op(&scval, hty);
-                    return Ok(LoweredVal {
-                        op,
-                        cxx_ty: scty,
-                        is_lval: false,
-                        lval: None,
-                    });
+                    return self.lower_static_const(owner, single, ty, value);
                 }
                 if let Some(tsym) = self.this_sym
                     && let Some((owner_cid, hir_fidx, mut fty)) =
@@ -881,21 +872,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let member = &qn.segments.last().unwrap().0;
                     match *resolved_prefix.unqualified() {
                         CxxType::Class(cid) => {
-                            if let Some((scty, scval)) =
+                            if let Some((owner, ty, value)) =
                                 self.compiler.find_static_const_in_hierarchy(cid, member)
                             {
-                                let hty = scty.to_hir_type(
-                                    &mut self.compiler.types,
-                                    &self.compiler.classes,
-                                    &self.compiler.enums,
-                                );
-                                let op = self.const_val_to_hir_op(&scval, hty);
-                                return Ok(LoweredVal {
-                                    op,
-                                    cxx_ty: scty,
-                                    is_lval: false,
-                                    lval: None,
-                                });
+                                return self.lower_static_const(owner, member, ty, value);
                             }
                         }
                         CxxType::Enum(eid) => {
@@ -990,8 +970,43 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         Err(format!("undefined C++ identifier `{rel}`"))
     }
 
-    /// A named constant from `const_env`, typed with its declared type when one is recorded
-    /// (an enumerator is a prvalue of its enumeration, not of the underlying integer type).
+    fn lower_static_const(
+        &mut self,
+        owner: ClassId,
+        name: &str,
+        ty: CxxType,
+        value: ConstVal,
+    ) -> Result<LoweredVal, String> {
+        if matches!(value, ConstVal::Struct { .. }) {
+            let class = &self.compiler.classes[owner.0 as usize];
+            let key = format!("{}::{name}", class.canonical_key);
+            let mut path = class.mangle_segments(&self.compiler.classes, &self.compiler.enums);
+            path.push(NameSegment::ident(name));
+            let symbol =
+                postprocess_vector_mangling(mangle_global_var(AbiLinkage::CxxItanium, &path));
+            let linkage = if self.compiler.class_is_tu_local(owner) {
+                gpucc_ir::mir::SymLinkage::Local
+            } else {
+                gpucc_ir::mir::SymLinkage::Weak
+            };
+            let idx = self
+                .compiler
+                .register_const_aggregate(key, symbol, ty, &value, linkage, None)?;
+            return Ok(self.lower_global_value(idx));
+        }
+        let hir = ty.to_hir_type(
+            &mut self.compiler.types,
+            &self.compiler.classes,
+            &self.compiler.enums,
+        );
+        Ok(LoweredVal {
+            op: self.const_val_to_hir_op(&value, hir),
+            cxx_ty: ty,
+            is_lval: false,
+            lval: None,
+        })
+    }
+
     fn lower_global_value(&mut self, index: u32) -> LoweredVal {
         let (sym, cxx_ty, ty) = self.compiler.cxx_global_vars[index as usize].clone();
         let is_arr = matches!(cxx_ty.unqualified(), CxxType::Array(..));
@@ -1004,6 +1019,8 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
     }
 
+    /// A named constant from `const_env`, typed with its declared type when one is recorded
+    /// (an enumerator is a prvalue of its enumeration, not of the underlying integer type).
     fn named_const_to_lowered(&mut self, key: &str, cv: &ConstVal) -> LoweredVal {
         let Some(decl_ty) = self.compiler.const_decl_tys.get(key).cloned() else {
             return self.const_val_to_lowered(cv);
@@ -1109,8 +1126,10 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         scope: HirScopeId,
         out: &mut Vec<HirStmtId>,
     ) -> Result<LoweredVal, String> {
-        // Recognize CUDA thread/block/grid coordinate intrinsics (`threadIdx.{x,y,z}`, `blockIdx.{x,y,z}`, `blockDim.{x,y,z}`, `gridDim.{x,y,z}`)!
-        if !is_arrow
+        // Host references to the launch-parameter externs are ordinary global
+        // accesses. Only device code may issue PTX coordinate reads.
+        if self.func_exec_space != gpucc_ir::mir::ExecSpace::Host
+            && !is_arrow
             && qualifier.is_none()
             && let CxxExpr::Name(qn) = base_expr
             && let Some(obj) = qn.as_single_ident()
@@ -1160,40 +1179,19 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             (cid, ptr, is_c)
         };
 
-        let search_cid = if let Some(qual_qn) = qualifier {
-            let q_ty =
-                self.resolve_local_or_global_type(&CxxTypeExpr::Named(qual_qn.clone()), scope)?;
-            let CxxType::Class(qcid) = *q_ty.unqualified() else {
-                return Err("member qualifier does not name a class".to_string());
-            };
-            if !self.compiler.is_same_or_base_of(qcid, cid) {
-                return Err(format!(
-                    "`{}` is not a base of `{}`",
-                    self.compiler.classes[qcid.0 as usize].canonical_key,
-                    self.compiler.classes[cid.0 as usize].canonical_key
-                ));
-            }
-            qcid
-        } else {
-            cid
-        };
+        let search_cid = self.compiler.resolve_member_qualifier(
+            cid,
+            qualifier,
+            &self.ns_path,
+            self.enclosing_class,
+            &self.subst_env,
+        )?;
 
-        if let Some((scty, scval)) = self
+        if let Some((owner, ty, value)) = self
             .compiler
             .find_static_const_in_hierarchy(search_cid, field)
         {
-            let hty = scty.to_hir_type(
-                &mut self.compiler.types,
-                &self.compiler.classes,
-                &self.compiler.enums,
-            );
-            let op = self.const_val_to_hir_op(&scval, hty);
-            return Ok(LoweredVal {
-                op,
-                cxx_ty: scty,
-                is_lval: false,
-                lval: None,
-            });
+            return self.lower_static_const(owner, field, ty, value);
         }
 
         let (owner_cid, hir_fidx, mut fty) = self

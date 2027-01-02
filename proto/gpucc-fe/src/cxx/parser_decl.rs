@@ -1334,8 +1334,18 @@ impl CxxParser {
         loop {
             q.attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
             match cur.peek_text() {
-                "const" | "__const" | "__const__" => q.is_const = true,
-                "volatile" | "__volatile" | "__volatile__" => q.is_volatile = true,
+                "const" | "__const" | "__const__" => {
+                    if q.is_const {
+                        return Err("duplicate `const` specifier".into());
+                    }
+                    q.is_const = true;
+                }
+                "volatile" | "__volatile" | "__volatile__" => {
+                    if q.is_volatile {
+                        return Err("duplicate `volatile` specifier".into());
+                    }
+                    q.is_volatile = true;
+                }
                 _ if !declaration => break,
                 "extern" if cur.next_kind() == Some(TokKind::StringLit) => {
                     cur.advance();

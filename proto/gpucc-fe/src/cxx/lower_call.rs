@@ -394,6 +394,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             field,
             is_arrow,
             template_args,
+            conversion_type,
         } = callee_e
         {
             if field.starts_with('~') {
@@ -452,23 +453,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 (cid, ptr, nc)
             };
 
-            let lookup_cid = if let Some(qual_qn) = qualifier {
-                let q_ty = self
-                    .resolve_local_or_global_type(&CxxTypeExpr::Named(qual_qn.clone()), scope)?;
-                let CxxType::Class(qcid) = *q_ty.unqualified() else {
-                    return Err("method call qualifier does not name a class".to_string());
-                };
-                if !self.compiler.is_same_or_base_of(qcid, cid) {
-                    return Err(format!(
-                        "`{}` is not a base of `{}`",
-                        self.compiler.classes[qcid.0 as usize].canonical_key,
-                        self.compiler.classes[cid.0 as usize].canonical_key
-                    ));
-                }
-                qcid
-            } else {
-                cid
-            };
+            let lookup_cid = self.compiler.resolve_member_qualifier(
+                cid,
+                qualifier.as_ref(),
+                &self.ns_path,
+                self.enclosing_class,
+                &self.subst_env,
+            )?;
 
             // A named member may itself be a callable object. Use the
             // already-evaluated receiver; don't repeat any side effects.
@@ -488,17 +479,30 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let ptr = self.base_subobject_ptr(ptr, callable, target);
                 return self.emit_call_to_func_instance(fid, Some(ptr), &lowered_args, scope, out);
             }
-            let fid = self.compiler.resolve_method_call_with_lvals(
-                lookup_cid,
-                field,
-                template_args.as_deref(),
-                &arg_tys,
-                &arg_lvals,
-                allows_nc,
-                &self.ns_path,
-                self.enclosing_class,
-                &self.subst_env,
-            )?;
+            let fid = if let Some(target) = conversion_type {
+                let (owner, mid, args, _, _) = self.compiler.select_named_conversion(
+                    lookup_cid,
+                    target,
+                    allows_nc,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                )?;
+                self.compiler
+                    .get_or_queue_func_instance(mid, Some(owner), &args)?
+            } else {
+                self.compiler.resolve_method_call_with_lvals(
+                    lookup_cid,
+                    field,
+                    template_args.as_deref(),
+                    &arg_tys,
+                    &arg_lvals,
+                    allows_nc,
+                    &self.ns_path,
+                    self.enclosing_class,
+                    &self.subst_env,
+                )?
+            };
             let fi = self.compiler.func_instances[fid.0 as usize].clone();
             let this_ptr = if fi.has_this {
                 let owner_cid = fi.enclosing_class.unwrap_or(lookup_cid);

@@ -608,6 +608,8 @@ pub(super) enum CxxExpr {
         field: String,
         is_arrow: bool,
         template_args: Option<Vec<CxxTemplateArgExpr>>,
+        /// `v.operator Vec<U>()` names a conversion-type-id, not template arguments.
+        conversion_type: Option<Box<CxxTypeExpr>>,
     },
     /// Pointer-to-member access `obj.*pm` (`is_arrow == false`) or `ptr->*pm` (`is_arrow == true`).
     MemberPtrAccess {

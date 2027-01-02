@@ -191,6 +191,57 @@ fn unordered_decl_specifiers_match_gxx() {
 }
 
 #[test]
+fn east_specifiers_stop_at_the_declarator() {
+    let src = r#"
+        struct uint3 { unsigned x, y, z; };
+        const uint3 extern *left;
+        uint3 extern const *right;
+        uint3 extern *const fixed;
+        uint3 const extern &ref;
+        static_assert(__is_same(decltype(left), const uint3*));
+        static_assert(__is_same(decltype(right), const uint3*));
+        static_assert(__is_same(decltype(fixed), uint3* const));
+        static_assert(__is_same(decltype(ref), const uint3&));
+        extern "C" int printf(const char*, ...);
+        int main() {
+            printf("%d\n", __is_same(decltype(left), decltype(right)));
+            return 0;
+        }
+    "#;
+    differential("east_cv", "east_cv", src, Std::Cxx17);
+}
+
+#[test]
+fn east_specifiers_in_templates_match_gxx() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        template<class T> struct Foo { T n; };
+        template<class T> struct Traits { using type = T; };
+        Foo<int> static constexpr global = Foo<int>{42};
+        static_assert(global.n == 42);
+        static_assert(__is_same(decltype(global), const Foo<int>));
+        template<class T> struct Holder {
+            Foo<int> static constexpr value = Foo<int>{42};
+            typename Traits<T>::type inline static get() { return value.n; }
+            static const Foo<int>* address() { return &value; }
+        };
+        static_assert(Holder<int>::value.n == 42);
+        template<class T> typename Traits<T>::type inline static get() {
+            Foo<int> static constexpr value = Foo<int>{42};
+            static_assert(value.n == 42);
+            return value.n;
+        }
+        int main() {
+            printf("%d %ld %d %d %d\n", global.n, Holder<long>::get(), get<int>(),
+                   Holder<long>::address() == &Holder<long>::value,
+                   Holder<long>::address() != Holder<int>::address());
+            return 0;
+        }
+    "#;
+    differential("east_templates", "east_templates", src, Std::Cxx17);
+}
+
+#[test]
 fn east_storage_and_function_specifiers_match_gxx() {
     let src = r#"
         extern "C" int printf(const char*, ...);
@@ -296,6 +347,23 @@ fn east_declaration_extensions_and_cuda_attributes() {
 #[test]
 fn conflicting_specifiers_and_second_user_type_are_rejected() {
     for decl in [
+        "struct uint3 {}; uint3 * const extern ptr;",
+        "struct uint3 {}; struct dim3 {}; uint3 dim3 x;",
+        "int float x;",
+        "int int x;",
+        "int static char x;",
+        "double unsigned x;",
+        "long long long x;",
+        "short long x;",
+        "unsigned signed x;",
+        "int const const x = 0;",
+        "void f(int float x);",
+        "void f(int double);",
+        "void f(bool bool);",
+        "struct Foo { unsigned short long field; };",
+        "void f() { int static int x; }",
+        "struct uint3 {}; struct dim3 {}; void f(uint3 dim3 x);",
+        "static extern int x;",
         "extern static int x;",
         "typedef static int T;",
         "static int thread_local register x;",
@@ -328,6 +396,8 @@ fn qualified_comparison_operators_match_gxx() {
                 bool operator >= (const DMatch&) const;
                 int operator << (int) const;
                 int operator >> (int) const;
+                int operator <<= (int) const;
+                int operator >>= (int) const;
                 int operator () (int) const;
                 int operator [] (int) const;
                 const DMatch* operator -> () const;
@@ -345,6 +415,8 @@ fn qualified_comparison_operators_match_gxx() {
         bool cv::DMatch::operator >= (const DMatch& m) const { return distance >= m.distance; }
         int cv::DMatch::operator << (int v) const { return v << 1; }
         int cv::DMatch::operator >> (int v) const { return v >> 1; }
+        int cv::DMatch::operator <<= (int v) const { return v << 2; }
+        int cv::DMatch::operator >>= (int v) const { return v >> 2; }
         int cv::DMatch::operator () (int v) const { return v + 1; }
         int cv::DMatch::operator [] (int v) const { return v + 2; }
         const cv::DMatch* cv::DMatch::operator -> () const { return this; }
@@ -353,9 +425,16 @@ fn qualified_comparison_operators_match_gxx() {
         int main() {
             cv::DMatch a{1.0f}, b{2.0f};
             bool ok = a;
+            static_assert(__is_same(decltype(a.DMatch::operator<(b)), bool));
             printf("%d %d %d %d %d\n", a < b, a <= b, a > b, a >= b, ok);
             printf("%d %d %d %d %d %d\n", a << 4, b >> 8, a(4), b[7],
                    a.operator ->*(3), a->distance < b.distance);
+            printf("%d %d %d %d %d %d %d %d %d %d\n",
+                   a.DMatch::operator<(b), a.DMatch::operator<=(b),
+                   b.DMatch::operator>(a), b.DMatch::operator>=(a),
+                   a.DMatch::operator<<(5), b.DMatch::operator>>(6),
+                   a.DMatch::operator<<=(3), b.DMatch::operator>>=(8),
+                   a.DMatch::operator->() == &a, a.DMatch::operator->*(7));
             return 0;
         }
     "#;
@@ -393,12 +472,57 @@ fn qualified_operator_templates_and_specializations_match_gxx() {
         }
         int main() {
             Box<int> a{1}, b{2}; Box<long> c{1}, d{2}; DMatch m{5};
-            printf("%d %d %d %d %d %d\n", a < b, c < d, m < 5, m < 6L,
-                   m.operator< <int>(5), m.operator< <long>(5L));
+            printf("%d %d %d %d %d %d %d\n", a < b, c < d, m < 5, m < 6L,
+                   m.operator< <int>(5), m.operator< <long>(5L), m.DMatch::operator< <int>(5));
             return 0;
         }
     "#;
     differential("operator_templates", "operator_templates", src, Std::Cxx17);
+}
+
+#[test]
+fn qualified_operators_in_class_templates_match_gxx() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        namespace math {
+            template<typename T> struct Vec {
+                T n;
+                bool operator < (const Vec&) const;
+                operator bool() const { return n != 0; }
+                template<typename U> operator Vec<U>() const;
+            };
+            template<typename T> bool Vec<T>::operator < (const Vec<T>& rhs) const {
+                return n < rhs.n;
+            }
+            template<typename T> template<typename U>
+            Vec<T>::operator Vec<U>() const { return Vec<U>{(U)(n + 2)}; }
+        }
+        int main() {
+            math::Vec<int> a{3}, b{4};
+            math::Vec<long> c = b;
+            math::Vec<long> d = a.Vec<int>::operator Vec<long>();
+            static_assert(__is_same(decltype(a.operator math::Vec<long>()), math::Vec<long>));
+            printf("%d %d %ld %ld %d\n", a < b, b.Vec<int>::operator<(a), c.n, d.n,
+                   a.Vec::operator bool());
+            return 0;
+        }
+    "#;
+    differential("vec_operators", "vec_operators", src, Std::Cxx17);
+}
+
+#[test]
+fn qualified_operator_ids_must_match_the_class_and_conversion_type() {
+    for src in [
+        "struct A { operator int() const; }; long f(A a) { return a.A::operator long(); }",
+        "template<class T> struct Vec { bool operator<(int) const; };
+         bool f(Vec<int> v) { return v.Vec<long>::operator<(0); }",
+    ] {
+        assert!(
+            gpucc_fe::compile_pipeline(&[("bad.cpp", src)], &gpucc_algebra::SequentialBackend)
+                .is_err(),
+            "accepted invalid {src}"
+        );
+    }
 }
 
 /// Explicit definitions must be usable from another TU, not just a local call.
@@ -530,6 +654,67 @@ fn statement_labels_and_goto_match_gxx() {
 }
 
 #[test]
+fn goto_observes_automatic_lifetimes() {
+    let src = r#"
+        extern "C" int printf(const char*, ...);
+        struct Guard {
+            int* count;
+            Guard(int* p) : count(p) {}
+            ~Guard() { ++*count; }
+        };
+        int main() {
+            int dtor_count = 0;
+            {
+                int n = 0;
+                again:
+                Guard g(&dtor_count);
+                if (++n < 3) goto again;
+            }
+            printf("%d\n", dtor_count);
+            goto skip;
+            { int x = 5; Guard skipped(&x); }
+            int uninitialized;
+            skip: uninitialized = dtor_count;
+            return uninitialized != 3;
+        }
+    "#;
+    differential("goto_lifetimes", "goto_lifetimes", src, Std::Cxx17);
+    // The pure sandbox can't run the object. Verify that the backward edge
+    // itself, rather than just normal block exit, has a Guard cleanup.
+    use gpucc_fe::hir::{HirOpKind, HirStmt};
+    let hir = gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir(
+        &[("goto.cpp", src)],
+        &gpucc_algebra::SequentialBackend,
+    )
+    .unwrap();
+    let main = hir.funcs.iter().find(|f| f.name == "main").unwrap();
+    let mut labels = main.stmts.iter().filter_map(|st| match st {
+        HirStmt::Label(id) => Some(*id),
+        _ => None,
+    });
+    let again = labels.next().unwrap();
+    assert!(main.block_items.windows(2).any(|pair| {
+        let HirStmt::Expr(op) = main.stmts[pair[0].0 as usize] else { return false; };
+        matches!(main.stmts[pair[1].0 as usize], HirStmt::Goto(id) if id == again)
+            && matches!(&main.ops[op.0 as usize].kind, HirOpKind::Call { callee, .. } if callee == "_ZN5GuardD1Ev")
+    }));
+    for bad in [
+        "int f() { goto skip; int x = 5; skip: return x; }",
+        "struct G { G() {} }; void f() { goto skip; G g; skip: ; }",
+        "struct G { ~G() {} }; void f() { goto skip; G g; skip: ; }",
+    ] {
+        let error =
+            gpucc_fe::compile_pipeline(&[("bad.cpp", bad)], &gpucc_algebra::SequentialBackend)
+                .err()
+                .expect("goto must not bypass non-vacuous initialization");
+        assert!(
+            error.contains("goto `skip` crosses initialization"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn canny_label_before_neon_declaration() {
     let src = r#"
         template<bool L2gradient>
@@ -561,31 +746,77 @@ fn label_names_are_function_scoped() {
     }
 }
 
-// Force lazy extern imports by taking each address outside the kernel. These
-// host functions are only compiled; the device reads must still use builtins.
-const LAUNCH_KERNEL: &str = r#"
+const LAUNCH_NAMES: [&str; 5] = ["threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize"];
+
+// Force lazy imports with host address and field references. These functions
+// are compiled but not linked; device code must never load these globals.
+const LAUNCH_HOST: &str = r#"
     const uint3* tid_address() { return &threadIdx; }
     const uint3* bid_address() { return &blockIdx; }
     const dim3* bdim_address() { return &blockDim; }
     const dim3* gdim_address() { return &gridDim; }
     const int* warp_address() { return &warpSize; }
-    __global__ void coords(unsigned int* out) {
-        out[0] = threadIdx.x;
-        out[1] = blockIdx.x;
-        out[2] = blockDim.x;
-        out[3] = gridDim.x;
-        out[4] = warpSize;
-    }
+    unsigned host_x() { return threadIdx.x; }
 "#;
 
-fn check_launch_parameters(test: &str, src: &str) {
+const LAUNCH_BODY: &str = r#"
+    out[0] = threadIdx.x; out[1] = threadIdx.y; out[2] = threadIdx.z;
+    out[3] = blockIdx.x;  out[4] = blockIdx.y;  out[5] = blockIdx.z;
+    out[6] = blockDim.x;  out[7] = blockDim.y;  out[8] = blockDim.z;
+    out[9] = gridDim.x;   out[10] = gridDim.y;  out[11] = gridDim.z;
+    out[12] = warpSize;
+"#;
+
+fn check_launch_elf(src: &str, host_references: bool) {
+    for arch in BOTH_ARCHES {
+        let obj = gpucc_compile("launch.cu", src, arch);
+        let elf = common::parse_elf64(&obj);
+        for name in LAUNCH_NAMES {
+            assert!(elf.defined_symbol(name).is_none(), "defined {name}");
+            if host_references {
+                assert!(elf.has_reloc_against(name), "no host reference to {name}");
+            } else {
+                assert!(!elf.has_symbol(name), "spurious import {name}");
+            }
+        }
+    }
+}
+
+fn check_launch_parameters(
+    test: &str,
+    header: &str,
+    preprocessor: Option<&gpucc_preproc::Preprocessor>,
+) {
     use gpucc_algebra::SequentialBackend;
     use gpucc_codegen::codegen_ptx::emit_ptx_module_with_arch;
     use gpucc_ir::mir::GlobalSectionKind;
 
-    let pipeline = gpucc_fe::compile_pipeline(&[("launch.cu", src)], &SequentialBackend)
+    let source = |body: &str| {
+        let src = format!("{header}\n{body}");
+        match preprocessor {
+            None => src,
+            Some(pp) => {
+                pp.preprocess_str(&src, std::path::Path::new("launch.cu"))
+                    .expect("preprocess CUDA header")
+                    .text
+            }
+        }
+    };
+    let declarations = source("");
+    let compact: String = declarations.split_whitespace().collect();
+    assert!(compact.contains("uint3__attribute__((device_builtin))externconstthreadIdx;"));
+    let device = format!(
+        r#"extern "C" __device__ void read_coords(unsigned* out) {{ {LAUNCH_BODY} }}
+           extern "C" __global__ void coords(unsigned* out) {{ {LAUNCH_BODY} read_coords(out + 13); }}"#
+    );
+    check_launch_elf(&declarations, false);
+    check_launch_elf(&source(LAUNCH_HOST), true);
+    check_launch_elf(&source(&device), false);
+    let src = source(&format!("{device}\n{LAUNCH_HOST}"));
+    check_launch_elf(&src, true);
+    let pipeline = gpucc_fe::compile_pipeline(&[("launch.cu", &src)], &SequentialBackend)
         .expect("compile device_launch_parameters.h and kernel");
-    for name in ["threadIdx", "blockIdx", "blockDim", "gridDim", "warpSize"] {
+    for name in LAUNCH_NAMES {
         let mut globals = pipeline.hir.globals.iter().filter(|g| g.name == name);
         let import = globals
             .next()
@@ -599,20 +830,31 @@ fn check_launch_parameters(test: &str, src: &str) {
         assert!(globals.next().is_none(), "duplicate global: {name}");
     }
     let ptx = emit_ptx_module_with_arch(&pipeline.split.device, "sm_121").expect("emit sm_121");
-    for pattern in [
-        ".entry ",
-        "%tid.x",
-        "%ctaid.x",
-        "%ntid.x",
-        "%nctaid.x",
-        ", 32;",
-    ] {
-        assert!(ptx.contains(pattern), "missing {pattern} in PTX:\n{ptx}");
+    for kind in [".entry coords(", ".func read_coords("] {
+        let body = ptx
+            .split_once(kind)
+            .and_then(|(_, s)| s.split_once('}'))
+            .unwrap_or_else(|| panic!("missing {kind}:\n{ptx}"))
+            .0;
+        for reg in ["tid", "ctaid", "ntid", "nctaid"] {
+            for axis in ["x", "y", "z"] {
+                let pattern = format!("%{reg}.{axis}");
+                assert!(
+                    body.contains(&pattern),
+                    "missing {pattern} in {kind}:\n{ptx}"
+                );
+            }
+        }
+        // PTX WARP_SZ is the constant 32, not a coordinate register.
+        assert!(
+            body.lines()
+                .any(|line| line.contains("mov.b32 ") && line.ends_with(", 32;")),
+            "missing warp width in {kind}:\n{ptx}"
+        );
     }
-    assert!(
-        !ptx.contains("warpSize"),
-        "must be a constant, not a load:\n{ptx}"
-    );
+    for name in LAUNCH_NAMES {
+        assert!(!ptx.contains(name), "must not load {name}:\n{ptx}");
+    }
     if let Some(tool) = common::try_ptxas() {
         let dir = scratch_dir(test);
         common::assemble_ptx_with(&tool, &dir, "coords", &ptx, "sm_121", false);
@@ -633,7 +875,7 @@ fn cuda_builtin_declarations_do_not_define_or_hide_launch_parameters() {
             int   __attribute__((device_builtin)) extern const warpSize;
         }
     "#;
-    check_launch_parameters("launch-params", &format!("{header}\n{LAUNCH_KERNEL}"));
+    check_launch_parameters("launch-params", header, None);
 }
 
 #[test]
@@ -663,17 +905,12 @@ fn real_cuda_13_5_device_launch_parameters() {
     if let Some(tc) = cxx_support::host_toolchain() {
         cfg.builtin_system_dirs = cxx_support::system_include_dirs(tc, Std::Cxx17);
     }
-    let src = format!("#include <device_launch_parameters.h>\n{LAUNCH_KERNEL}");
-    let pre = Preprocessor::with_new_cache(cfg)
-        .preprocess_str(&src, Path::new("launch.cu"))
-        .expect("preprocess CUDA header");
-    let compact: String = pre.text.split_whitespace().collect();
-    assert!(compact.contains("uint3__attribute__((device_builtin))externconstthreadIdx;"));
+    let pre = Preprocessor::with_new_cache(cfg);
     eprintln!(
         "[LIVE] {test}: {}",
         cudart.join("device_launch_parameters.h").display()
     );
-    check_launch_parameters(test, &pre.text);
+    check_launch_parameters(test, "#include <device_launch_parameters.h>", Some(&pre));
 }
 
 #[test]
@@ -700,7 +937,11 @@ fn real_opencv_414_dmatch() {
         #include <opencv2/core/types.hpp>
         int main() {
             cv::DMatch a(1, 2, 1.f), b(2, 1, 2.f);
-            return (a < b && !(b < a)) ? 0 : 1;
+            cv::Matx<int, 1, 2> x(7, 11);
+            cv::Matx<float, 1, 2> y = x;
+            cv::Matx<double, 1, 2> z = x.Matx::operator cv::Matx<double, 1, 2>();
+            return (a < b && !(b < a) && a.DMatch::operator<(b)
+                    && y.val[0] == 7.f && y.val[1] == 11.f && z.val[1] == 11.) ? 0 : 1;
         }
     "#;
     let pre = Preprocessor::with_new_cache(cfg)
@@ -713,7 +954,7 @@ fn real_opencv_414_dmatch() {
     assert_eq!(run.code, Some(0));
     let _ = std::fs::remove_dir_all(dir);
     eprintln!(
-        "[LIVE] {test}: compiled and ran DMatch from {}",
+        "[LIVE] {test}: compiled and ran DMatch and Matx from {}",
         headers.display()
     );
 }

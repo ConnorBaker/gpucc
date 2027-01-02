@@ -3128,6 +3128,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         )])
     }
 
+    // [ABI 5.1.8] Local names are qualified by the enclosing function.
+    fn block_static_symbol(&self, name: &str, scope: HirScopeId) -> (String, bool) {
+        let instance = &self.compiler.func_instances[self.inst_id.0 as usize];
+        let function = &instance.mangled_name;
+        let encoding = function.strip_prefix("_Z").unwrap_or(function);
+        let mut symbol = format!("_ZZ{encoding}E{}{name}", name.len());
+        if self.compiler.globals.iter().any(|g| g.name == symbol) {
+            symbol.push_str(&format!("_{}", scope.0));
+        }
+        (symbol, instance.linkage == gpucc_ir::mir::SymLinkage::Weak)
+    }
+
     /// A local declaration does not imply automatic storage. In particular
     /// `Foo extern obj;` must bind the namespace object even when shadowing
     /// an automatic `obj` in an outer block. Reuse the global layout path.
@@ -3148,18 +3160,11 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             ty = CxxTypeExpr::Array(Box::new(ty), dim.clone().map(Box::new));
         }
         let ty = self.resolve_local_or_global_type(&ty, scope)?;
-        let instance = &self.compiler.func_instances[self.inst_id.0 as usize];
-        let mut symbol = name.to_string();
-        if !is_extern {
-            // [ABI 5.1.8] Local names are qualified by the enclosing function.
-            let function = &instance.mangled_name;
-            let encoding = function.strip_prefix("_Z").unwrap_or(function);
-            symbol = format!("_ZZ{encoding}E{}{name}", name.len());
-            if self.compiler.globals.iter().any(|g| g.name == symbol) {
-                symbol.push_str(&format!("_{}", scope.0));
-            }
-        }
-        let inline = !is_extern && instance.linkage == gpucc_ir::mir::SymLinkage::Weak;
+        let (symbol, inline) = if is_extern {
+            (name.to_string(), false)
+        } else {
+            self.block_static_symbol(name, scope)
+        };
         let init = match init {
             VarInit::None => None,
             _ if is_extern => {
@@ -3542,14 +3547,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let init_expr = match init {
                 VarInit::Copy(e) => e.clone(),
                 VarInit::DirectParens(args) | VarInit::DirectBraces(args) => {
-                    if let Some(CxxCallArg::Single(e)) = args.first() {
-                        e.clone()
-                    } else {
-                        CxxExpr::IntLit {
-                            val: 0,
-                            builtin: BuiltinType::Int,
-                        }
-                    }
+                    CxxExpr::InitList(self.compiler.expand_call_args(args, &self.subst_env)?)
                 }
                 VarInit::None => {
                     return Err(format!("constexpr variable `{name}` requires an initializer"));
@@ -3563,21 +3561,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             } else {
                 Some(self.resolve_local_or_global_type(ty_expr, scope)?)
             };
-            let mut cval = if resolved_ce_ty
-                .as_ref()
-                .is_some_and(|t| t.is_member_data_ptr())
-                && matches!(init_expr, CxxExpr::Nullptr)
-            {
-                ConstVal::i64(-1)
-            } else {
-                self.compiler.eval_cxx_constexpr(
-                    &init_expr,
-                    &self.ns_path,
-                    self.enclosing_class,
-                    &self.subst_env,
-                    &locals,
-                )?
-            };
+            let mut cval = self.compiler.eval_const_initializer(
+                resolved_ce_ty.as_ref(),
+                &init_expr,
+                &self.ns_path,
+                self.enclosing_class,
+                &self.subst_env,
+                &locals,
+            )?;
             let var_ty = if let Some(rt) = resolved_ce_ty {
                 rt
             } else {
@@ -3612,7 +3603,32 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.subst_env.nttps.insert(name.to_string(), (bty, cval.as_i128()?));
             }
 
-            if !matches!(cval, ConstVal::Struct { .. } | ConstVal::Void) {
+            if let CxxVarStorage::NonAutomatic {
+                is_extern: false,
+                is_thread_local: false,
+            } = storage
+                && let CxxType::Class(cid) = *var_ty.unqualified()
+                && self.compiler.is_static_aggregate(cid)
+            {
+                let (symbol, inline) = self.block_static_symbol(name, scope);
+                let linkage = if inline {
+                    gpucc_ir::mir::SymLinkage::Weak
+                } else {
+                    gpucc_ir::mir::SymLinkage::Local
+                };
+                let idx = self.compiler.register_const_aggregate(
+                    symbol.clone(),
+                    symbol,
+                    var_ty,
+                    &cval,
+                    linkage,
+                    explicit_var_align,
+                )?;
+                self.block_globals
+                    .entry(scope)
+                    .or_default()
+                    .insert(name.to_string(), idx);
+            } else if !matches!(cval, ConstVal::Struct { .. } | ConstVal::Void) {
                 let hir_ty = var_ty.to_hir_type(
                     &mut self.compiler.types,
                     &self.compiler.classes,

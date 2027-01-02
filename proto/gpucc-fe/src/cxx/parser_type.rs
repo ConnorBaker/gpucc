@@ -327,12 +327,6 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
     ) -> Result<(Vec<CxxParamDecl>, bool), String> {
-        self.parse_parameters(cur, known_tps, false)
-    }
-
-    pub(super) fn parse_parameters(
-        &mut self, cur: &mut TokCursor<'_>, known_tps: &[String], require_all: bool,
-    ) -> Result<(Vec<CxxParamDecl>, bool), String> {
         if cur.peek_kind() != Some(TokKind::LParen) {
             return Err(format!(
                 "expected `(` starting parameter list, found `{}` at byte {}",
@@ -405,8 +399,11 @@ impl CxxParser {
                 break;
             }
         }
-        if require_all && !pcur.is_eof() {
-            return Err("unexpected tokens in function parameter list".into());
+        if !pcur.is_eof() {
+            return Err(format!(
+                "unexpected `{}` in function parameter list",
+                pcur.peek_text()
+            ));
         }
         Ok((params, is_c_variadic))
     }
@@ -715,6 +712,11 @@ impl CxxParser {
         mut base: CxxTypeExpr,
     ) -> Result<CxxTypeExpr, String> {
         self.parse_spec_modifiers(cur, known_tps, q, declaration)?;
+        // Some keywords (e.g. `bool`, `double`) have the Ident token kind
+        // here; never reinterpret a second type word as a declarator name.
+        if self.is_builtin_type_start(cur) {
+            return Err(format!("conflicting type specifier `{}`", cur.peek_text()));
+        }
         if q.is_volatile {
             base = CxxTypeExpr::Volatile(Box::new(base));
         }
@@ -1128,100 +1130,61 @@ impl CxxParser {
             return Ok(BuiltinType::LongDouble);
         }
 
-        let mut count = 0usize;
-        let mut is_unsigned = false;
-        let mut is_signed = false;
-        let mut is_short = false;
-        let mut long_count = 0u8;
-        let mut has_int = false;
-        let mut has_char = false;
-        let mut has_double = false;
-        let mut has_int128 = false;
-
+        // [dcl.type.simple] Sign, width and the underlying type can occur in
+        // any order, but each occurs at most once (except `long long`).
+        use BuiltinType::*;
+        let mut unsigned = None;
+        let mut width = None;
+        let mut base = None;
         loop {
-            if cur.eat_kind(TokKind::KwUnsigned) || cur.eat_word("unsigned") {
-                is_unsigned = true;
-            } else if cur.eat_word("signed")
-                || cur.eat_word("__signed")
-                || cur.eat_word("__signed__")
-            {
-                is_signed = true;
-            } else if cur.eat_word("short") {
-                is_short = true;
-            } else if cur.eat_kind(TokKind::KwLong) || cur.eat_word("long") {
-                long_count = long_count.saturating_add(1);
-            } else if cur.eat_kind(TokKind::KwInt) || cur.eat_word("int") {
-                has_int = true;
-            } else if cur.eat_kind(TokKind::KwChar) {
-                has_char = true;
-            } else if cur.eat_word("double") {
-                has_double = true;
-            } else if cur.eat_word("__int128") {
-                has_int128 = true;
-            } else {
-                break;
+            let duplicate = match cur.peek_text() {
+                "unsigned" => unsigned.replace(true).is_some(),
+                "signed" | "__signed" | "__signed__" => unsigned.replace(false).is_some(),
+                "short" => width.replace(Short).is_some(),
+                "long" if width == Some(Long) => {
+                    width = Some(LongLong);
+                    false
+                }
+                "long" => width.replace(Long).is_some(),
+                "int" => base.replace(Int).is_some(),
+                "char" => base.replace(Char).is_some(),
+                "double" => base.replace(Double).is_some(),
+                "__int128" => base.replace(Int128).is_some(),
+                _ => break,
+            };
+            if duplicate {
+                return Err(format!("conflicting type specifier `{}`", cur.peek_text()));
             }
-            count += 1;
+            cur.advance();
             if let Some(q) = q.as_deref_mut() {
                 self.parse_spec_modifiers(cur, known_tps, q, declaration)?;
             }
         }
-
-        if count == 0 {
+        if base.is_none() && width.is_none() && unsigned.is_none() {
             return Err(format!("expected builtin type, found `{}`", cur.peek_text()));
         }
-        if has_double {
-            return Ok(if long_count > 0 {
-                BuiltinType::LongDouble
+        let signedness = |signed, unsigned_ty| {
+            if unsigned == Some(true) {
+                unsigned_ty
             } else {
-                BuiltinType::Double
-            });
-        }
-        if has_int128 {
-            return Ok(if is_unsigned {
-                BuiltinType::UInt128
-            } else {
-                BuiltinType::Int128
-            });
-        }
-        if has_char {
-            return Ok(if is_unsigned {
-                BuiltinType::UChar
-            } else if is_signed {
-                BuiltinType::SChar
-            } else {
-                BuiltinType::Char
-            });
-        }
-        if is_short {
-            return Ok(if is_unsigned {
-                BuiltinType::UShort
-            } else {
-                BuiltinType::Short
-            });
-        }
-        if long_count >= 2 {
-            return Ok(if is_unsigned {
-                BuiltinType::ULongLong
-            } else {
-                BuiltinType::LongLong
-            });
-        }
-        if long_count == 1 {
-            return Ok(if is_unsigned {
-                BuiltinType::ULong
-            } else {
-                BuiltinType::Long
-            });
-        }
-        if has_int || is_unsigned || is_signed {
-            return Ok(if is_unsigned {
-                BuiltinType::UInt
-            } else {
-                BuiltinType::Int
-            });
-        }
-        Err(format!("expected builtin type, found `{}`", cur.peek_text()))
+                signed
+            }
+        };
+        Ok(match (base.unwrap_or(Int), width) {
+            (Int, None) => signedness(Int, UInt),
+            (Int, Some(Short)) => signedness(Short, UShort),
+            (Int, Some(Long)) => signedness(Long, ULong),
+            (Int, Some(LongLong)) => signedness(LongLong, ULongLong),
+            (Int128, None) => signedness(Int128, UInt128),
+            (Char, None) => match unsigned {
+                Some(true) => UChar,
+                Some(false) => SChar,
+                None => Char,
+            },
+            (Double, None) if unsigned.is_none() => Double,
+            (Double, Some(Long)) if unsigned.is_none() => LongDouble,
+            _ => return Err("conflicting type specifiers".into()),
+        })
     }
 
     pub(super) fn parse_qual_name_in_type(

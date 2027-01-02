@@ -400,12 +400,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         &self,
         cid: ClassId,
         member_name: &str,
-    ) -> Option<(CxxType, ConstVal)> {
+    ) -> Option<(ClassId, CxxType, ConstVal)> {
         let mut cur = Some(cid);
         while let Some(c) = cur {
             let cls = &self.classes[c.0 as usize];
-            if let Some(pair) = cls.static_consts.get(member_name) {
-                return Some(pair.clone());
+            if let Some((ty, value)) = cls.static_consts.get(member_name) {
+                return Some((c, ty.clone(), value.clone()));
             }
             for &(base, _) in cls.secondary_bases.iter().chain(&cls.virtual_bases) {
                 if let Some(value) = self.find_static_const_in_hierarchy(base, member_name) {
@@ -960,20 +960,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             } else {
                 self.resolve_type_expr(&sc.ty, &cls_ast.ns_path, Some(cid), &subst_env)?
             };
-            let mut val = if sc_ty.is_member_data_ptr() && matches!(sc.init, CxxExpr::Nullptr) {
-                ConstVal::i64(-1)
-            } else {
-                let init = match (&sc.init, sc_ty.unqualified()) {
-                    (CxxExpr::InitList(items), CxxType::Class(_)) => CxxExpr::Construct {
-                        ty: sc.ty.clone(),
-                        args: items.iter().cloned().map(CxxCallArg::Single).collect(),
-                        is_brace: true,
-                    },
-                    (CxxExpr::InitList(items), _) if items.len() == 1 => items[0].clone(),
-                    _ => sc.init.clone(),
-                };
-                self.eval_cxx_constexpr(&init, &cls_ast.ns_path, Some(cid), &subst_env, &class_locals)?
-            };
+            let mut val = self.eval_const_initializer(
+                Some(&sc_ty),
+                &sc.init,
+                &cls_ast.ns_path,
+                Some(cid),
+                &subst_env,
+                &class_locals,
+            )?;
             if let Some(ik) = sc_ty.const_int_kind_for_target(&self.enums, self.is_aarch64) {
                 val = val.cast_to_int(ik)?;
             }

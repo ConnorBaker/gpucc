@@ -416,6 +416,7 @@ impl CxxParser {
                             field: "begin".to_string(),
                             is_arrow: false,
                             template_args: None,
+                            conversion_type: None,
                         }),
                         args: Vec::new(),
                     }),
@@ -434,6 +435,7 @@ impl CxxParser {
                             field: "end".to_string(),
                             is_arrow: false,
                             template_args: None,
+                            conversion_type: None,
                         }),
                         args: Vec::new(),
                     }),
@@ -988,7 +990,7 @@ impl CxxParser {
                     };
                 if looks_like_fn_proto {
                     let mut pprobe = *cur;
-                    if let Ok((params, _)) = self.parse_parameters(&mut pprobe, known_tps, true)
+                    if let Ok((params, _)) = self.parse_param_list_ext(&mut pprobe, known_tps)
                         && (has_extern || params.iter().all(|param| {
                             !matches!(&param.ty, CxxTypeExpr::Named(qn) if qn.segments.len() > 1)
                                 || self.is_known_type_strict(&param.ty, known_tps)
@@ -2178,15 +2180,7 @@ impl CxxParser {
                     let is_arrow = tk == TokKind::Arrow;
                     cur.advance();
                     let _ = cur.eat_kind(TokKind::KwTemplate);
-                    let (qualifier, field, template_args) =
-                        self.parse_member_name_with_optional_qual(cur, known_tps)?;
-                    base = CxxExpr::Member {
-                        base: Box::new(base),
-                        qualifier,
-                        field,
-                        is_arrow,
-                        template_args,
-                    };
+                    base = self.parse_member_expr(base, is_arrow, cur, known_tps)?;
                 }
                 Some(TokKind::PlusPlus) => {
                     cur.advance();
@@ -2208,14 +2202,17 @@ impl CxxParser {
         Ok(base)
     }
 
-    fn parse_member_name_with_optional_qual(
+    fn parse_member_expr(
         &mut self,
+        base: CxxExpr,
+        is_arrow: bool,
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
-    ) -> Result<(Option<CxxQualName>, String, Option<Vec<CxxTemplateArgExpr>>), String> {
+    ) -> Result<CxxExpr, String> {
         let global_root = cur.eat_kind(TokKind::ColonColon);
-        let mut qual_segs = Vec::new();
-        loop {
+        let mut segments = Vec::new();
+        let mut conversion_type = None;
+        let (field, template_args) = loop {
             let _ = cur.eat_kind(TokKind::KwTemplate);
             if cur.eat_kind(TokKind::Tilde) {
                 let dtor_name = if self.is_builtin_type_start(cur) {
@@ -2232,33 +2229,43 @@ impl CxxParser {
                     self.try_expr_template_args(cur, &nm, known_tps);
                     nm
                 };
-                let qual = (!qual_segs.is_empty()).then_some(CxxQualName {
-                    global_root,
-                    segments: qual_segs,
-                });
-                return Ok((qual, format!("~{dtor_name}"), None));
+                break (format!("~{dtor_name}"), None);
             }
             if cur.is_word("operator") {
-                let fname = self.parse_func_or_operator_unqualified_name(cur)?.0;
-                let qual = (!qual_segs.is_empty()).then_some(CxxQualName {
-                    global_root,
-                    segments: qual_segs,
-                });
-                let args = self.try_expr_template_args(cur, &fname, known_tps);
-                return Ok((qual, fname, args));
+                let mut probe = *cur;
+                if let Ok((name, _)) = self.parse_func_or_operator_unqualified_name(&mut probe) {
+                    *cur = probe;
+                    let args = self.try_expr_template_args(cur, &name, known_tps);
+                    break (name, args);
+                }
+                cur.advance();
+                conversion_type = Some(Box::new(self.parse_conversion_type_id(cur, known_tps)?));
+                if cur.peek_kind() != Some(TokKind::LParen)
+                    || cur.next_kind() != Some(TokKind::RParen)
+                {
+                    return Err("expected `()` after conversion-type-id".into());
+                }
+                break ("operator_conv".into(), None);
             }
             let seg = self.expect_ident(cur)?;
-            let seg_targs = self.try_expr_template_args(cur, &seg, known_tps);
-            if cur.eat_kind(TokKind::ColonColon) {
-                qual_segs.push((seg, seg_targs));
-            } else {
-                let qual = (!qual_segs.is_empty()).then_some(CxxQualName {
-                    global_root,
-                    segments: qual_segs,
-                });
-                return Ok((qual, seg, seg_targs));
+            let args = self.try_expr_template_args(cur, &seg, known_tps);
+            if !cur.eat_kind(TokKind::ColonColon) {
+                break (seg, args);
             }
-        }
+            segments.push((seg, args));
+        };
+        let qualifier = (!segments.is_empty()).then_some(CxxQualName {
+            global_root,
+            segments,
+        });
+        Ok(CxxExpr::Member {
+            base: Box::new(base),
+            qualifier,
+            field,
+            is_arrow,
+            template_args,
+            conversion_type,
+        })
     }
 
     pub(super) fn parse_call_args_delimited(
