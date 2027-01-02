@@ -298,41 +298,61 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 break;
             }
             if self.word(at) == "?" {
+                // ?: is right associative. Reduce a run of alternate arms
+                // iteratively, including large constant ilog2 macros in UCX.
+                // Type each completed suffix before attaching its parent.
                 chain = self.shorten(chain, at)?;
                 let mut lhs = chain.value;
-                let colon = self.until(at + 1, end, &[":"]);
-                if colon == end {
-                    return Err(self.err(at, "missing `:` in conditional"));
+                let mut pending = Vec::new();
+                while *i < end && self.word(*i) == "?" {
+                    let op = *i;
+                    let colon = self.until(op + 1, end, &[":"]);
+                    if colon == end {
+                        return Err(self.err(op, "missing `:` in conditional"));
+                    }
+                    let mut tmp = None;
+                    let yes = if colon == op + 1 && self.opts.gnu_extensions {
+                        let ty = self.ty(lhs)?;
+                        let var = self.a.fresh_temp_var("cond", ty, self.span(op));
+                        tmp = Some((var, lhs));
+                        lhs = self.raw(E::VarRef(var), op);
+                        lhs
+                    } else {
+                        self.build(op + 1, colon)?
+                    };
+                    // Upper-bound the depth handed off to the recursive
+                    // checker on nonconstant chains (notably macro input).
+                    if pending.len() >= 128 {
+                        return Err(self.err(op, "excessive conditional nesting"));
+                    }
+                    pending.push((op, lhs, yes, tmp));
+                    *i = colon + 1;
+                    lhs = self.bind(i, end, 4)?;
                 }
-                let mut tmp = None;
-                let then_expr = if colon == at + 1 && self.opts.gnu_extensions {
-                    let ty = self.ty(lhs)?;
-                    let var = self.a.fresh_temp_var("cond", ty, self.span(at));
-                    tmp = Some((var, lhs));
-                    lhs = self.raw(E::VarRef(var), at);
-                    lhs
-                } else {
-                    self.build(at + 1, colon)?
-                };
-                *i = colon + 1;
-                let else_expr = self.bind(i, end, 3)?;
-                lhs = self.raw(
-                    E::Select {
-                        cond: lhs,
-                        then_expr,
-                        else_expr,
-                    },
-                    at,
-                );
-                if let Some((tmp_var, init)) = tmp {
+                let len = pending.len();
+                for (op, cond, then_expr, tmp) in pending.into_iter().rev() {
                     lhs = self.raw(
-                        E::LetTmp {
-                            tmp_var,
-                            init,
-                            body: lhs,
+                        E::Select {
+                            cond,
+                            then_expr,
+                            else_expr: lhs,
                         },
-                        at,
+                        op,
                     );
+                    if let Some((tmp_var, init)) = tmp {
+                        lhs = self.raw(
+                            E::LetTmp {
+                                tmp_var,
+                                init,
+                                body: lhs,
+                            },
+                            op,
+                        );
+                    }
+                    if len > 16 {
+                        self.synth(lhs)?;
+                        lhs = ConstFoldPass::new(&self.t).fold_expr(&mut self.a, lhs);
+                    }
                 }
                 chain.value = lhs;
                 chain.height += 1;
@@ -393,8 +413,11 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 && self.word(self.close(*i, end)? + 1) != "{"
             {
                 let close = self.close(*i, end)?;
-                let ty = self.type_name(*i + 1, close)?;
+                let (ty, bytes) = self.type_name_with_size(*i + 1, close)?;
                 *i = close + 1;
+                if size && let Some(bytes) = bytes {
+                    return Ok(bytes);
+                }
                 ty
             } else {
                 let e = self.bind(i, end, 16)?;
@@ -402,6 +425,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     return Err(self.err(at, "invalid query on a bitfield"));
                 }
                 self.synth(e)?;
+                if size
+                    && matches!(self.kind(self.a.expr(e).ty), T::Array { .. })
+                    && let Some((v, level)) = self.vla_designator(e)
+                {
+                    let bytes = self.raw(E::VarRef(self.vla_sizes[&v][level]), at);
+                    // sizeof of a VLA evaluates a subarray designator, but
+                    // never re-evaluates the bound at the declaration site.
+                    return Ok(if level == 0 {
+                        bytes
+                    } else {
+                        self.bin(Op::Comma, e, bytes, at)
+                    });
+                }
                 if !size && let Some(align) = self.object_alignment(e) {
                     return Ok(self.a.uint_lit(align.into(), Types::U64, self.span(at)));
                 }
@@ -520,7 +556,11 @@ impl<B: ComputeBackend> Parser<'_, B> {
                             func_ty,
                             params: vec![],
                             body: None,
-                            exec_space: ExecSpace::Host,
+                            exec_space: if self.opts.target == TargetArch::Ptx {
+                                ExecSpace::Device
+                            } else {
+                                ExecSpace::Host
+                            },
                             linkage: Linkage::External,
                             span: self.span(at),
                         });
@@ -569,6 +609,34 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     let close = self.close(at, end)?;
                     let index = self.build(at + 1, close)?;
                     let ty = self.ty(lhs)?;
+                    if let Some((v, level)) = self.vla_designator(lhs)
+                        && let Some(&stride) = self.vla_sizes[&v].get(level + 1)
+                    {
+                        // Replace the ordinary fixed-stride subscript with
+                        // *(Row *)((char *)a + (ptrdiff_t)i * saved_stride).
+                        let row = self
+                            .pointee(ty)
+                            .ok_or_else(|| self.err(at, "expected VLA base"))?;
+                        let bytes = self.t.intern_ptr(Types::U8);
+                        let base = self.cast(lhs, bytes, at)?;
+                        let index = self.check(index, Types::I64)?;
+                        let stride = self.raw(E::VarRef(stride), at);
+                        let stride = self.cast(stride, Types::I64, at)?;
+                        let offset = self.bin(Op::Mul, index, stride, at);
+                        let addr = self.bin(Op::Add, base, offset, at);
+                        let ptr = self.t.intern_ptr(row);
+                        let operand = self.cast(addr, ptr, at)?;
+                        lhs = self.raw(
+                            E::Unary {
+                                op: U::Deref,
+                                operand,
+                            },
+                            at,
+                        );
+                        self.vla_subarrays.insert(lhs, (v, level + 1));
+                        *i = close + 1;
+                        continue;
+                    }
                     let kind = if self.t.is_vector(ty) {
                         E::VectorSubscript {
                             vec_expr: lhs,
@@ -613,6 +681,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
             }
         }
         Ok(lhs)
+    }
+    fn vla_designator(&self, e: ExprId) -> Option<(VarId, usize)> {
+        match self.a.expr(e).kind {
+            E::VarRef(v) if self.vla_sizes.contains_key(&v) => Some((v, 0)),
+            _ => self.vla_subarrays.get(&e).copied(),
+        }
     }
     // GNU expression alignment includes declaration and packed-field attributes,
     // unlike a query on the unadorned type. Never lower the operand itself.
@@ -698,8 +772,58 @@ impl<B: ComputeBackend> Parser<'_, B> {
         }
         false
     }
+    /// GNU offsetof idiom `(size_t)&((T *)0)->field` is a layout query,
+    /// not a dereference of a null pointer. Only fold a constant designator.
+    fn null_member_offset(&self, mut e: ExprId) -> Option<u64> {
+        let mut offset = 0u64;
+        loop {
+            match self.a.expr(e).kind {
+                E::MemberAccess {
+                    base,
+                    record,
+                    field_idx,
+                    is_arrow,
+                } => {
+                    offset = offset.checked_add(
+                        self.t.record_layout(record)?.fields[field_idx as usize].byte_offset,
+                    )?;
+                    e = base;
+                    if is_arrow {
+                        return matches!(self.a.expr(e).kind,E::Cast{src,..} if matches!(self.a.expr(src).kind,E::IntLit(0))).then_some(offset);
+                    }
+                }
+                E::Subscript { base, index } if self.a.expr(e).ty.is_known() => {
+                    let i = CirConstEval::new(&self.t, &self.a)
+                        .eval_expr(index)
+                        .ok()?
+                        .as_i128()?;
+                    offset = offset.checked_add(
+                        self.t
+                            .size_of(self.a.expr(e).ty)
+                            .checked_mul(i.try_into().ok()?)?,
+                    )?;
+                    e = base;
+                }
+                E::Cast {
+                    kind: CastKind::ArrayToPtrDecay,
+                    src,
+                    ..
+                } => e = src,
+                _ => return None,
+            }
+        }
+    }
     pub(super) fn cast(&mut self, src: ExprId, target_ty: Ty, at: usize) -> Result<ExprId> {
         let from = self.ty(src)?;
+        if self.t.is_integer(target_ty)
+            && let E::Unary {
+                op: U::AddrOf,
+                operand,
+            } = self.a.expr(src).kind
+            && let Some(offset) = self.null_member_offset(operand)
+        {
+            return Ok(self.a.uint_lit(offset.into(), target_ty, self.span(at)));
+        }
         let kind = if self.t.is_void(target_ty) {
             CastKind::BitCast
         } else if self.t.is_bool(target_ty) {

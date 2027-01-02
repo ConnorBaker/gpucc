@@ -946,6 +946,13 @@ pub fn build_tu_preproc_config_in_cwd(
                 LangMode::Cxx17
             }
         }
+        _ if matches!(
+            eff_std,
+            Some(LanguageStandard::C23 | LanguageStandard::Gnu23)
+        ) =>
+        {
+            LangMode::C23
+        }
         _ => LangMode::C11,
     };
 

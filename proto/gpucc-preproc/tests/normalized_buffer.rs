@@ -481,3 +481,36 @@ fn module_asm_does_not_extract_symver_inside_a_quoted_string() {
     assert!(text(&n).contains("foo@V1"));
     assert!(!text(&n).contains("not_a_symbol"));
 }
+
+#[test]
+fn iso_trigraphs_precede_splices_without_changing_physical_header_identity() {
+    let mut cfg = PreprocConfig::new(TARGET, LangMode::C11)
+        .with_nostdlibinc()
+        .add_isystem("/headers");
+    cfg.gnu_extensions = false;
+    let pp = Preprocessor::with_new_cache(cfg);
+    pp.cache()
+        .insert_virtual_file("/headers/once.h", b"??=pragma once\nint joined??/\nName;\n");
+    let input = "??=include <once.h>\n??=include <once.h>\nint a??(4??);\n";
+    let stream = pp
+        .preprocess_tokens_str(input, Path::new("input.c"))
+        .unwrap();
+    assert_eq!(stream.includes.len(), 1);
+    assert_eq!(pp.cache().stats().pragma_once_skips, 1);
+    let n = stream
+        .into_normalized_buffer(LangMode::C11, TARGET)
+        .unwrap();
+    assert_eq!(text(&n), "int joinedName;\nint a[4];\n");
+    assert_eq!(n.source_map.lookup(4, 10).unwrap().1, "/headers/once.h");
+    for (lang, gnu) in [(LangMode::C23, false), (LangMode::C11, true)] {
+        let mut cfg = PreprocConfig::new(TARGET, lang).with_nostdlibinc();
+        cfg.gnu_extensions = gnu;
+        let pp = Preprocessor::with_new_cache(cfg);
+        assert_eq!(
+            pp.preprocess_str("\"??!\"", Path::new("mode.c"))
+                .unwrap()
+                .text,
+            "\"??!\"\n"
+        );
+    }
+}

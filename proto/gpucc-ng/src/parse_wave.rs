@@ -4,77 +4,63 @@
 use super::*;
 use gpucc_algebra::ParseTuView;
 use gpucc_driver::LanguageStandard;
-use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_tu_with_backend};
-use gpucc_fe::gnu_norm::{normalize_parse_stream, normalize_parse_text};
+use gpucc_fe::cir_fe::{FrontendLangOpts, Standard, parse_normalized_tu};
 use gpucc_hal::ParseWave;
+use gpucc_preproc::{
+    LangMode, PreprocTarget,
+    norm::{ByteSourceMap, NormalizedSourceBuffer, normalize_preprocessed_text},
+};
 
-/// Translation phase 1 precedes splicing, directives, comments and even
-/// quoted literals. Do this at ingestion, never in the dialect-neutral
-/// physical ParseWave oracle (C23 and GNU modes leave trigraphs alone).
-pub(crate) fn phase_one(bytes: &[u8], standard: Standard) -> Result<Option<String>, String> {
-    if !matches!(
-        standard,
-        Standard::C89 | Standard::C95 | Standard::C99 | Standard::C11 | Standard::C17
-    ) || !bytes.windows(2).any(|w| w == b"??")
-    {
-        return Ok(None);
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if let [b'?', b'?', third, ..] = &bytes[i..]
-            && let Some(idx) = b"=/'()!<>-".iter().position(|c| c == third)
-        {
-            out.push(b"#\\^[]|{}~"[idx]);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).map(Some).map_err(|e| e.to_string())
-}
-
-pub(crate) struct WaveInput {
-    pub source: String,
-    map: Option<SourceMap<'static>>,
-}
+pub(crate) struct WaveInput(Option<NormalizedSourceBuffer>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct WaveTu<'a> {
-    pub view: ParseTuView<'a>,
+    view: ParseTuView<'a>,
     input: &'a WaveInput,
 }
 
 impl WaveInput {
-    pub fn prepare(tu: &PreprocessedTuEntry, clock: &PhaseClock) -> Result<Self, String> {
+    pub fn prepare(tu: &mut PreprocessedTuEntry, clock: &PhaseClock) -> Result<Self, String> {
         if tu.kind.is_assembly() || tu.is_cxx {
-            return Ok(Self {
-                source: String::new(),
-                map: None,
-            });
+            return Ok(Self(None));
         }
         let _phase = clock.start(Phase::TokenNorm);
-        let (source, map) = match &tu.preproc_tokens {
-            Some(stream) => normalize_parse_stream(stream)?,
-            None => normalize_parse_text(&tu.raw_preproc_text, &tu.path.to_string_lossy())?,
+        let lang = if matches!(tu.standard, Standard::C23 | Standard::Gnu23) {
+            LangMode::C23
+        } else {
+            LangMode::C11
         };
-        // Reject an oversized source in the per-request panic/error boundary,
-        // before it can poison an otherwise valid batch at the HAL boundary.
-        if source.len() > gpucc_vk::VulkanComputeEngine::MAX_PARSE_TU_BYTES {
+        let target = tu.preproc_target;
+        let buf = if let Some(stream) = tu.preproc_tokens.take() {
+            stream.into_normalized_buffer(lang, target)?
+        } else {
+            let raw = std::mem::take(&mut tu.raw_preproc_text);
+            let translated = matches!(
+                tu.standard,
+                Standard::C89 | Standard::C95 | Standard::C99 | Standard::C11 | Standard::C17
+            )
+            .then(|| gpucc_preproc::include_cache::replace_trigraphs(raw.as_bytes()))
+            .flatten();
+            let text = std::str::from_utf8(translated.as_deref().unwrap_or(raw.as_bytes()))
+                .map_err(|e| e.to_string())?;
+            normalize_preprocessed_text(text, &tu.path.to_string_lossy(), lang, target)?
+        };
+        if buf.as_bytes().len() > gpucc_vk::VulkanComputeEngine::MAX_PARSE_TU_BYTES {
             return Err(format!("parse TU too large: {}", tu.path.display()));
         }
-        Ok(Self {
-            source,
-            map: Some(map),
-        })
+        Ok(Self(Some(buf)))
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        self.0
+            .as_ref()
+            .map_or(&[], NormalizedSourceBuffer::as_bytes)
     }
     pub fn lane<'a>(&'a self, wave: &'a ParseWave, idx: usize) -> Result<WaveTu<'a>, String> {
         let cols = wave.tu(idx).ok_or("missing TU in parse wave")?;
         Ok(WaveTu {
             input: self,
             view: ParseTuView {
-                source: self.source.as_bytes(),
+                source: self.as_bytes(),
                 tokens: cols.tokens,
                 depth: cols.depth,
                 match_idx: cols.match_idx,
@@ -84,147 +70,21 @@ impl WaveInput {
         })
     }
 }
+
+fn diagnostic(map: &ByteSourceMap, len: usize, error: String) -> String {
+    if let Some((msg, byte)) = error.rsplit_once(" at byte ")
+        && let Ok(off) = byte.parse::<usize>()
+        && off <= len
+        && let Some((_, file, line, col)) = map.lookup(off.min(len.saturating_sub(1)) as u32, 1)
+    {
+        return format!("{file}:{line}:{col}: {msg}");
+    }
+    error
+}
+
 impl WaveTu<'_> {
-    // Explicit migration boundary, shared by local and resident -c. The HIR
-    // frontend still owns inline assembly, dynamic allocation, target-specific
-    // header intrinsics and the following builtins. Never retry a CIR error.
     pub fn uses_cir(self, tu: &PreprocessedTuEntry) -> bool {
-        if tu.is_cxx || tu.kind.is_assembly() {
-            return false;
-        }
-        use gpucc_algebra::token_kind as k;
-        let tokens = self.view.tokens;
-        let spelling = |i: usize| {
-            let t = tokens[i];
-            let start = t.offset as usize;
-            let s = &self.view.source[start..start + t.len as usize];
-            let word = String::from_utf8_lossy(s);
-            if s.contains(&b'\\') {
-                std::borrow::Cow::Owned(word.replace("\\\n", "").replace("\\\r\n", ""))
-            } else {
-                word
-            }
-        };
-        let declaration_prefix = |mut i: usize| {
-            while i > 0
-                && matches!(
-                    spelling(i - 1).as_ref(),
-                    "*" | "const" | "volatile" | "restrict"
-                )
-            {
-                i -= 1;
-            }
-            if i > 0 && tokens[i - 1].kind == 44 {
-                // Subsequent declarator, as in `int i=1, buf[n];`. Skip
-                // nested groups via the wave parent rather than scanning
-                // back through the contents of calls and subscripts.
-                let parent = self.view.parent_open[i - 1];
-                if parent == gpucc_algebra::frontend::NONE
-                    || tokens[parent as usize].kind != k::LBRACE
-                {
-                    return false;
-                }
-                let mut j = i - 1;
-                while j > 0 && self.view.parent_open[j - 1] == parent && tokens[j - 1].kind != 59 {
-                    j = match tokens[j - 1].kind {
-                        k::RPAREN | k::RBRACKET => (self.view.match_idx[j - 1] as usize).min(j - 1),
-                        k::RBRACE => break,
-                        _ => j - 1,
-                    };
-                }
-                i = j + 1;
-            }
-            i > 0
-                && (tokens[i - 1].kind == k::IDENT
-                    || matches!(
-                        spelling(i - 1).as_ref(),
-                        "int"
-                            | "long"
-                            | "short"
-                            | "float"
-                            | "double"
-                            | "char"
-                            | "unsigned"
-                            | "signed"
-                            | "_Bool"
-                            | "bool"
-                    ))
-        };
-        for (i, token) in tokens.iter().enumerate() {
-            if token.kind == k::LBRACKET && i >= 2 && tokens[i - 1].kind == k::IDENT {
-                let end = self.view.match_idx[i] as usize;
-                // A non-literal one-dimensional bound in a block declaration
-                // may be a VLA. Never retry a failed constant evaluation.
-                if end < tokens.len()
-                    && end > i + 1
-                    && self.view.parent_open[i] != gpucc_algebra::frontend::NONE
-                    && matches!(
-                        tokens.get(end + 1).map(|t| t.kind),
-                        Some(59 | 44 | k::RPAREN)
-                    )
-                    && tokens[i + 1..end].iter().any(|t| t.kind == k::IDENT)
-                    && declaration_prefix(i - 1)
-                {
-                    return false;
-                }
-            }
-            if token.kind != k::IDENT && token.flags & gpucc_algebra::GpuToken::KEYWORD == 0 {
-                continue;
-            }
-            let word = spelling(i);
-            let w = word.as_ref();
-            if matches!(
-                w,
-                "goto"
-                    | "asm"
-                    | "__asm__"
-                    | "__asm"
-                    | "__arm_data512_t"
-                    | "__Float32x4_t"
-                    | "__Float64x2_t"
-                    | "__SVFloat32_t"
-                    | "__SVFloat64_t"
-                    | "__SVBool_t"
-            ) || w.starts_with("__gpucc_v128_")
-                || w.starts_with("__builtin_aarch64_")
-                || w.strip_prefix("__builtin_").is_some_and(|b| {
-                    matches!(
-                        b,
-                        "alloca"
-                            | "alloca_with_align"
-                            | "frame_address"
-                            | "return_address"
-                            | "tgmath"
-                            | "memcmp"
-                            | "strlen"
-                            | "strcmp"
-                            | "strncmp"
-                            | "strcpy"
-                            | "strncpy"
-                            | "strchr"
-                            | "strrchr"
-                            | "malloc"
-                            | "calloc"
-                            | "realloc"
-                            | "free"
-                            | "exit"
-                            | "fpclassify"
-                            | "isnormal"
-                            | "isinf_sign"
-                            | "inff128"
-                            | "isinf"
-                            | "isinff"
-                            | "isinfl"
-                    ) || matches!(
-                        b.trim_end_matches(['f', 'l']),
-                        "isnan" | "isfinite" | "finite" | "signbit"
-                    )
-                })
-            {
-                return false;
-            }
-        }
-        true
+        !tu.is_cxx && !tu.kind.is_assembly()
     }
     pub fn compile<B: ComputeBackend>(
         self,
@@ -237,12 +97,52 @@ impl WaveTu<'_> {
         let _frontend = clock.start(Phase::FrontendMir);
         let mut opts = FrontendLangOpts::c(target, tu.standard);
         opts.char_is_unsigned = fe_opts.char_is_unsigned;
-        let parsed =
-            parse_tu_with_backend(self.view, opts, backend).map_err(|e| match &self.input.map {
-                Some(map) => map.annotate_ir_error(&self.input.source, e),
-                None => e,
-            })?;
-        parsed.lower(backend)
+        let buf = self.input.0.as_ref().ok_or("missing normalized C source")?;
+        let annotate = |e| diagnostic(&buf.source_map, self.view.source.len(), e);
+        let parsed = parse_normalized_tu(self.view, opts, backend, buf).map_err(annotate)?;
+        parsed.lower(backend).map_err(annotate)
+    }
+}
+
+/// One submission for all local inputs, including syntax-only and compile+link.
+/// Empty non-C placeholders keep lane indices identical to TU indices.
+pub(crate) struct LocalWave {
+    inputs: Vec<WaveInput>,
+    wave: Option<ParseWave>,
+}
+impl LocalWave {
+    pub fn new(
+        tus: &mut [PreprocessedTuEntry],
+        backend: &gpucc_hal::HybridBackend,
+        clock: &PhaseClock,
+    ) -> Result<Self, String> {
+        let inputs = tus
+            .iter_mut()
+            .map(|tu| WaveInput::prepare(tu, clock))
+            .collect::<Result<Vec<_>, _>>()?;
+        let wave = if inputs.iter().any(|i| i.0.is_some()) {
+            let _parse = clock.start(Phase::FrontendMir);
+            let sources = inputs.iter().map(WaveInput::as_bytes).collect::<Vec<_>>();
+            Some(backend.gpu_parse_frontend_wave(&sources)?)
+        } else {
+            None
+        };
+        Ok(Self { inputs, wave })
+    }
+    pub fn lane(&self, idx: usize, tu: &PreprocessedTuEntry) -> Result<Option<WaveTu<'_>>, String> {
+        let Some(wave) = &self.wave else {
+            return Ok(None);
+        };
+        let lane = self.inputs[idx].lane(wave, idx)?;
+        Ok(lane.uses_cir(tu).then_some(lane))
+    }
+}
+
+pub(crate) fn preproc_target(target: IrTargetArch, sm_arch: u32) -> PreprocTarget {
+    match target {
+        IrTargetArch::AArch64 => PreprocTarget::AArch64Linux,
+        IrTargetArch::X86_64 => PreprocTarget::X86_64Linux,
+        IrTargetArch::Ptx => PreprocTarget::Nvptx64 { sm_arch },
     }
 }
 

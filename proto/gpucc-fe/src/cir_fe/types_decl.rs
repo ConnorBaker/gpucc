@@ -6,6 +6,11 @@ struct Attrs {
     transparent: bool,
     weak: bool,
     vector: Option<u64>,
+    lanes: Option<u32>,
+    section: Option<String>,
+    gnu_inline: bool,
+    function: FunctionAttrs,
+    fallthrough: bool,
     align: Option<AlignSpec>,
     visibility: Option<SymVisibility>,
     cleanup: Option<String>,
@@ -31,6 +36,10 @@ struct Declarator {
     name: Option<String>,
     ty: Ty,
     params: Vec<VarId>,
+    // Reverse declaration order: the byte count for an inner VLA is a
+    // dependency of the next outer count. Fixed inner extents stay in T.
+    vla: Vec<(VarId, ExprId)>,
+    param_bounds: Vec<StmtId>,
 }
 
 fn qualifier(w: &str) -> Option<TypeQuals> {
@@ -44,7 +53,7 @@ fn qualifier(w: &str) -> Option<TypeQuals> {
 }
 
 impl<B: ComputeBackend> Parser<'_, B> {
-    fn attr_start(&self, i: usize) -> bool {
+    pub(super) fn attr_start(&self, i: usize) -> bool {
         matches!(
             self.word(i),
             "__attribute__" | "__attribute" | "_Alignas" | "alignas"
@@ -84,10 +93,32 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 let first = lo + 2;
                 let last = hi.saturating_sub(1);
                 let text = || self.word(first).trim_matches('"').to_string();
+                let string = || {
+                    if first >= last || (first..last).any(|i| self.v.tokens[i].kind != k::STRING) {
+                        return Err(self.err(lo, "expected attribute string"));
+                    }
+                    let value: String = (first..last)
+                        .map(|i| gpucc_preproc::norm::decode_c_string_literal(self.word(i)))
+                        .collect();
+                    if value.is_empty() || value.contains('\0') {
+                        return Err(self.err(lo, "invalid attribute string"));
+                    }
+                    Ok(value)
+                };
                 match name {
                     "packed" => a.packed = true,
                     "transparent_union" => a.transparent = true,
                     "weak" => a.weak = true,
+                    "section" => a.section = Some(string()?),
+                    "gnu_inline" => a.gnu_inline = true,
+                    "used" => a.function.used = true,
+                    "cold" => a.function.cold = true,
+                    "hot" => a.function.hot = true,
+                    "always_inline" => a.function.always_inline = true,
+                    "noinline" => a.function.noinline = true,
+                    "noreturn" => a.function.noreturn = true,
+                    "fallthrough" => a.fallthrough = true,
+                    "ext_vector_type" => a.lanes = Some(self.const_u32(first, last)?),
                     "vector_size" => a.vector = Some(self.const_u32(first, last)?.into()),
                     "aligned" => {
                         a.align = Some(AlignSpec::GnuAligned(if args {
@@ -98,11 +129,11 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     }
                     "cleanup" => a.cleanup = Some(text()),
                     "mode" => a.mode = Some(text()),
-                    "alias" => a.alias = Some(text()),
-                    "symver" => a.symver = Some(text()),
+                    "alias" => a.alias = Some(string()?),
+                    "symver" => a.symver = Some(string()?),
                     "constructor" | "destructor" => {
                         let ctor = name == "constructor";
-                        let priority = if args {
+                        let priority = if args && first != last {
                             Some(
                                 u16::try_from(self.const_u32(first, last)?)
                                     .map_err(|_| self.err(lo, "invalid priority"))?,
@@ -117,7 +148,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         }
                     }
                     "visibility" => {
-                        a.visibility = Some(match text().as_str() {
+                        a.visibility = Some(match string()?.as_str() {
                             "default" => SymVisibility::Default,
                             "hidden" => SymVisibility::Hidden,
                             "internal" => SymVisibility::Internal,
@@ -172,13 +203,16 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 | "struct"
                 | "union"
                 | "enum"
+                | "__gpucc_aarch64_va_list"
+                | "__gpucc_x86_64_va_list"
                 | "__builtin_va_list"
                 | "__typeof__"
                 | "__typeof"
                 | "__typeof_unqual__"
                 | "__auto_type"
         ) || (self.opts.c23() && matches!(w, "typeof_unqual" | "bool"))
-            || ((self.opts.c23() || self.opts.gnu_extensions) && w == "typeof")
+            || w == "typeof"
+                && (self.opts.c23() || self.opts.gnu_extensions || self.word(i + 1) == "(")
             || matches!(self.lookup(w), Some(Binding::Typedef(_)))
             || qualifier(w).is_some()
             || self.attr_start(i)
@@ -229,7 +263,8 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 }
                 "auto" if self.opts.c23() => spec.inferred = true,
                 "__auto_type" => spec.inferred = true,
-                "auto" | "register" | "__extension__" | "_Noreturn" => {}
+                "_Noreturn" => spec.attrs.function.noreturn = true,
+                "auto" | "register" | "__extension__" => {}
                 "_Atomic" if self.word(*i + 1) == "(" => {
                     let close = self.close(*i + 1, end)?;
                     base = Some(self.type_name(*i + 2, close)?);
@@ -255,7 +290,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 "double" | "_Float64" | "_Float32x" => base = Some(Types::F64),
                 "__float128" | "_Float128" => base = Some(Types::F128),
                 "_Float64x" => base = Some(self.t.long_double_ty()),
-                "__builtin_va_list" => base = Some(self.va_list_type()),
+                "__gpucc_aarch64_va_list" | "__gpucc_x86_64_va_list" | "__builtin_va_list" => {
+                    base = Some(self.va_list_type())
+                }
                 "struct" | "union" | "enum" => {
                     self.enter(*i)?;
                     base = Some(self.tag(i, end, &spec.attrs)?);
@@ -370,6 +407,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
             None
         };
         let definition = *i < end && self.word(*i) == "{";
+        if !definition && (attrs.packed || attrs.align.is_some()) {
+            return Err(self.err(at, "layout attribute requires a complete tag definition"));
+        }
         if !definition && name.is_none() {
             return Err(self.err(at, "expected tag or definition"));
         }
@@ -476,7 +516,11 @@ impl<B: ComputeBackend> Parser<'_, B> {
             let (base, spec) = self.spec(i, close)?;
             loop {
                 let mut attr = spec.attrs.clone();
-                let Declarator { name, ty, .. } = self.declarator(i, close, base, &mut attr)?;
+                let Declarator { name, ty, vla, .. } =
+                    self.declarator(i, close, base, &mut attr)?;
+                if !vla.is_empty() {
+                    return Err(self.err(*i, "VLA member is not permitted"));
+                }
                 if let Some(s) = &name
                     && !names.insert(s.clone())
                 {
@@ -549,10 +593,16 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 _ => return Err(self.err(i, "unsupported mode")),
             };
         }
-        if let Some(size) = a.vector {
+        if a.vector.is_some() && a.lanes.is_some() {
+            return Err(self.err(i, "conflicting vector attributes"));
+        }
+        if let Some(size) = a.vector.or_else(|| {
+            a.lanes
+                .map(|n| u64::from(n).saturating_mul(self.t.size_of(ty)))
+        }) {
             let width = self.t.size_of(ty);
             if !self.t.is_real(ty)
-                || !size.is_power_of_two()
+                || a.vector.is_some() && !size.is_power_of_two()
                 || width == 0
                 || size < width
                 || size / width > u16::MAX as u64
@@ -619,6 +669,8 @@ impl<B: ComputeBackend> Parser<'_, B> {
             ty = self.t.intern_qualified(ptr, q);
         }
         let mut params = vec![];
+        let mut vla = Vec::new();
+        let mut param_bounds = Vec::new();
         for (open, close) in suffixes.into_iter().rev() {
             if self.word(open) == "[" {
                 let mut start = open + 1;
@@ -628,9 +680,59 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     start += 1;
                 }
                 let len = if start == close || start + 1 == close && self.word(start) == "*" {
+                    if self.in_params != 0 && !vla.is_empty() {
+                        // `T a[][n]`: only the inner bound survives adjustment.
+                        let span = self.span(start);
+                        let size = self.a.fresh_temp_var("adjusted", Types::U64, span);
+                        let zero = self.a.uint_lit(0, Types::U64, span);
+                        vla.push((size, zero));
+                    }
                     None
                 } else {
-                    let n = u64::try_from(self.constant(start, close)?)
+                    let n = if self.current.is_some() || self.in_params != 0 {
+                        let e = self.expr(start, close)?;
+                        if !self.t.is_integral_or_unscoped_enum(self.a.expr(e).ty) {
+                            return Err(self.err(start, "non-integer array bound"));
+                        }
+                        let constant = (!expr_has_side_effects(&self.a, &self.t, e))
+                            .then(|| {
+                                CirConstEval::new(&self.t, &self.a)
+                                    .eval_expr(e)
+                                    .ok()?
+                                    .as_i128()
+                            })
+                            .flatten();
+                        if let Some(n) = constant
+                            && vla.is_empty()
+                        {
+                            n
+                        } else {
+                            if group.is_some() {
+                                return Err(self.err(
+                                    start,
+                                    "variably modified pointer declarator is not supported",
+                                ));
+                            }
+                            if constant.is_some_and(|n| n < 0) {
+                                return Err(self.err(start, "negative array bound"));
+                            }
+                            let span = self.span(start);
+                            let count = self.check(e, Types::U64)?;
+                            let width = if let Some(&(inner, _)) = vla.last() {
+                                self.raw(E::VarRef(inner), start)
+                            } else {
+                                self.a.uint_lit(self.t.size_of(ty).into(), Types::U64, span)
+                            };
+                            let bytes = self.bin(Op::Mul, count, width, start);
+                            let bytes = self.synth(bytes)?;
+                            let size = self.a.fresh_temp_var("vla_bytes", Types::U64, span);
+                            vla.push((size, bytes));
+                            0
+                        }
+                    } else {
+                        self.constant(start, close)?
+                    };
+                    let n = u64::try_from(n)
                         .map_err(|_| self.err(start, "negative or oversized array bound"))?;
                     if self
                         .t
@@ -661,6 +763,8 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     && self.ident(open + 1)
                     && !self.decl_start(open + 1)
                     && matches!(self.word(open + 2), "," | ")");
+                self.in_params += 1;
+                self.scopes.push(Scope::default());
                 for (mut pos, last) in self.parts(open + 1, close) {
                     if self.word(pos) == "..." && pos + 1 == last && last == close {
                         variadic = true;
@@ -699,7 +803,16 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         align_override: None,
                         span: self.span(pstart),
                     }));
+                    let param = *params.last().unwrap();
+                    // C 6.9.1: parameter bound expressions are evaluated at
+                    // function entry, not when a prototype is encountered.
+                    self.bind_vla_shape(param, &d.vla, &mut param_bounds);
+                    if let Some(ident) = d.name {
+                        self.scope().names.insert(ident, Binding::Local(param));
+                    }
                 }
+                self.scopes.pop();
+                self.in_params -= 1;
                 if old_style {
                     let mut seen = FxHashSet::default();
                     while *i < end && self.decl_start(*i) {
@@ -764,18 +877,61 @@ impl<B: ComputeBackend> Parser<'_, B> {
             }
             d
         } else {
-            Declarator { name, ty, params }
+            Declarator {
+                name,
+                ty,
+                params,
+                vla,
+                param_bounds,
+            }
         };
         self.nesting -= 1;
         Ok(result)
     }
-    pub(super) fn type_name(&mut self, mut lo: usize, hi: usize) -> Result<Ty> {
+    pub(super) fn type_name(&mut self, lo: usize, hi: usize) -> Result<Ty> {
+        Ok(self.type_name_with_size(lo, hi)?.0)
+    }
+    pub(super) fn type_name_with_size(
+        &mut self,
+        mut lo: usize,
+        hi: usize,
+    ) -> Result<(Ty, Option<ExprId>)> {
         let (ty, mut spec) = self.spec(&mut lo, hi)?;
         let d = self.declarator(&mut lo, hi, ty, &mut spec.attrs)?;
         if lo != hi || d.name.is_some() {
             return Err(self.err(lo, "expected type name"));
         }
-        Ok(d.ty)
+        let mut sizes = d.vla.into_iter().rev();
+        let bytes = sizes.next().map(|(_, outer)| {
+            sizes.fold(outer, |body, (tmp_var, init)| {
+                self.value(
+                    E::LetTmp {
+                        tmp_var,
+                        init,
+                        body,
+                    },
+                    Types::U64,
+                    lo,
+                )
+            })
+        });
+        Ok((d.ty, bytes))
+    }
+    fn bind_vla_shape(&mut self, var: VarId, shape: &[(VarId, ExprId)], out: &mut Vec<StmtId>) {
+        if shape.is_empty() {
+            return;
+        }
+        self.vla_sizes
+            .insert(var, shape.iter().rev().map(|&(id, _)| id).collect());
+        for &(var, bytes) in shape {
+            out.push(self.a.push_stmt(
+                S::VarDecl {
+                    var,
+                    init: Some(bytes),
+                },
+                self.a.var(var).span,
+            ));
+        }
     }
     fn static_assert(&mut self, i: &mut usize, end: usize) -> Result<bool> {
         if !matches!(self.word(*i), "static_assert" | "_Static_assert") {
@@ -803,6 +959,23 @@ impl<B: ComputeBackend> Parser<'_, B> {
         while i < end {
             if self.word(i) == ";" {
                 i += 1;
+                continue;
+            }
+            if self.word(i) == "__attribute__" && self.word(i + 3) == "__symver_pair__" {
+                // A file-scope .symver emitted by preproc::norm can target
+                // an alias as well as an ordinary function or object.
+                let close = self.close(i + 1, end)?;
+                self.expect(i + 4, "(")?;
+                self.expect(i + 6, ",")?;
+                self.expect(close + 1, ";")?;
+                self.symbols.symbol_aliases.push(SymbolAlias {
+                    alias_name: gpucc_preproc::norm::decode_c_string_literal(self.word(i + 7)),
+                    target_name: gpucc_preproc::norm::decode_c_string_literal(self.word(i + 5)),
+                    is_symver: true,
+                    visibility: SymVisibility::Default,
+                    linkage: None,
+                });
+                i = close + 2;
                 continue;
             }
             self.declaration(&mut i, end, &mut vec![])?;
@@ -849,6 +1022,24 @@ impl<B: ComputeBackend> Parser<'_, B> {
         if self.static_assert(i, end)? {
             return Ok(());
         }
+        if self.attr_start(*i) {
+            let mut after = *i;
+            let mut leading = Attrs::default();
+            self.attributes(&mut after, end, &mut leading)?;
+            if self.word(after) == ";" && leading.fallthrough {
+                // The end of a scoped case arm can intervene, as in xz's
+                // `case A: { ...; FALLTHROUGH; } case B:`.
+                let mut next = after + 1;
+                while self.word(next) == "}" {
+                    next += 1;
+                }
+                if self.switches.is_empty() || !matches!(self.word(next), "case" | "default") {
+                    return Err(self.err(start, "fallthrough must precede a case or default label"));
+                }
+                *i = after + 1;
+                return Ok(());
+            }
+        }
         let (base, spec) = self.spec(i, end)?;
         if self.word(*i) == ";" && matches!(self.kind(base), T::Record(_) | T::Enum(_)) {
             *i += 1;
@@ -863,10 +1054,22 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 name,
                 mut ty,
                 params,
+                vla,
+                param_bounds,
             } = self.declarator(i, end, base, &mut attrs)?;
             let ident = name.ok_or_else(|| self.err(at, "expected declarator name"))?;
             let name = self.a.intern_str(&ident);
             let init = self.word(*i) == "=";
+            if !vla.is_empty()
+                && (init
+                    || spec.external
+                    || spec.internal
+                    || spec.tls
+                    || spec.typedef
+                    || !matches!(self.kind(ty), T::Array { .. }))
+            {
+                return Err(self.err(at, "VLA requires an uninitialized automatic object"));
+            }
             if spec.constexpr && !init {
                 return Err(self.err(at, "constexpr object requires an initializer"));
             }
@@ -974,6 +1177,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     if matches!(old_linkage, Linkage::Internal | Linkage::WeakODR) {
                         linkage = old_linkage;
                     }
+                    if let Some(&prior) = self.symbols.function_attrs.get(&old) {
+                        attrs.function.merge(prior);
+                    }
                     if let Some(&v) = self.symbols.visibilities.get(&old) {
                         attrs.visibility.get_or_insert(v);
                     }
@@ -982,6 +1188,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     let definition = self.word(*i) == "{";
                     if spec.tls {
                         return Err(self.err(at, "function cannot be thread local"));
+                    }
+                    if spec.inline && spec.external && attrs.gnu_inline {
+                        linkage = Linkage::Internal;
                     }
                     if spec.inline
                         && !spec.external
@@ -1019,13 +1228,40 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         func_ty: ty,
                         params: incoming,
                         body: None,
-                        exec_space: ExecSpace::Host,
+                        exec_space: if self.opts.target == TargetArch::Ptx {
+                            ExecSpace::Device
+                        } else {
+                            ExecSpace::Host
+                        },
                         linkage,
                         span,
                     });
                     self.scope()
                         .names
                         .insert(ident.clone(), Binding::Global(id));
+                    if attrs.function != FunctionAttrs::default() {
+                        self.symbols.function_attrs.insert(id, attrs.function);
+                    }
+                    let unused = definition
+                        && spec.inline
+                        && linkage == Linkage::Internal
+                        && !attrs.function.used
+                        && attrs.ctor.is_none()
+                        && attrs.dtor.is_none()
+                        && self.mentions.get(ident.as_str()) == Some(&1);
+                    if unused
+                        && self
+                            .source_map
+                            .and_then(|m| m.location_at(span.col - 1))
+                            .is_some_and(|loc| loc.is_system_header)
+                    {
+                        // No user, prototype, alias target or asm operand can
+                        // refer to this optional inline header definition.
+                        // Do not instantiate target-only ACLE wrapper bodies.
+                        self.omit.insert(id);
+                        *i = self.close(*i, end)? + 1;
+                        return Ok(());
+                    }
                     if definition {
                         self.current = Some((name, self.t.func_sig(sig).ret_ty));
                         self.variadic = self.t.func_sig(sig).is_variadic;
@@ -1039,6 +1275,19 @@ impl<B: ComputeBackend> Parser<'_, B> {
                             }
                         }
                         let (mut body, _) = self.block(i, end, false)?;
+                        for (target, pos) in std::mem::take(&mut self.gotos) {
+                            if !self.labels.contains(&target) {
+                                return Err(self.err(
+                                    pos,
+                                    format!("undefined label `{}`", self.a.get_str(target)),
+                                ));
+                            }
+                        }
+                        self.labels.clear();
+                        if unused {
+                            self.omit.insert(id);
+                        }
+                        conversions.extend(param_bounds);
                         if !conversions.is_empty() {
                             conversions.push(body);
                             body = self.scope_stmt(&conversions, &[], at);
@@ -1049,18 +1298,12 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         if let CirDecl::Function { body: slot, .. } = self.a.decl_mut(id) {
                             *slot = Some(body);
                         }
-                        if let Some(priority) = attrs.ctor {
-                            self.ctors.push(InitFiniEntry {
-                                func_name: ident.clone(),
-                                priority,
-                            });
-                        }
-                        if let Some(priority) = attrs.dtor {
-                            self.dtors.push(InitFiniEntry {
-                                func_name: ident.clone(),
-                                priority,
-                            });
-                        }
+                    }
+                    if let Some(priority) = attrs.ctor {
+                        self.symbols.ctors.push((id, priority));
+                    }
+                    if let Some(priority) = attrs.dtor {
+                        self.symbols.dtors.push((id, priority));
                     }
                     id
                 } else {
@@ -1070,10 +1313,21 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     if !init && !spec.external && linkage == Linkage::External {
                         linkage = Linkage::Common;
                     }
+                    let mut element = ty;
+                    while let T::Array { elem, .. } = self.kind(element) {
+                        element = elem;
+                    }
+                    let addr_space = if self.opts.target == TargetArch::Ptx
+                        && self.t.top_quals(element).is_const()
+                    {
+                        AddrSpace::Constant
+                    } else {
+                        AddrSpace::Default
+                    };
                     let id = self.a.push_decl(CirDecl::GlobalVar {
                         name: sym,
                         ty,
-                        addr_space: AddrSpace::Default,
+                        addr_space,
                         init: None,
                         is_const: self.t.top_quals(ty).is_const(),
                         is_tls: spec.tls,
@@ -1105,6 +1359,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
                     }
                     id
                 };
+                if let Some(section) = attrs.section {
+                    self.symbols.sections.insert(id, section);
+                }
                 if let Some(v) = attrs.visibility {
                     self.symbols.visibilities.insert(id, v);
                 }
@@ -1116,7 +1373,7 @@ impl<B: ComputeBackend> Parser<'_, B> {
                         self.omit.insert(id);
                         (ident, alias.clone())
                     };
-                    self.aliases.push(SymbolAlias {
+                    self.symbols.symbol_aliases.push(SymbolAlias {
                         alias_name,
                         target_name,
                         is_symver,
@@ -1152,7 +1409,24 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 {
                     return Err(self.err(at, "redeclaration of local"));
                 }
-                let value = if init {
+                let value = if let Some(&(len, _)) = vla.last() {
+                    self.bind_vla_shape(var, &vla, out);
+                    let size = self.raw(E::VarRef(len), at);
+                    let size = self.synth(size)?;
+                    let align = self
+                        .t
+                        .align_of(ty)
+                        .max(attrs.align.map_or(1, AlignSpec::bytes));
+                    Some(self.intrinsic(
+                        BuiltinId::StackAlloc {
+                            align,
+                            scoped: true,
+                        },
+                        &[size],
+                        ty,
+                        at,
+                    ))
+                } else if init {
                     let e = if let Some(e) = inferred {
                         e
                     } else {

@@ -185,6 +185,9 @@ impl<B: ComputeBackend> Parser<'_, B> {
         ))
     }
     pub(super) fn builtin(&mut self, at: usize, close: usize) -> Result<Option<ExprId>> {
+        if let Some(simd) = self.simd_builtin(at, close)? {
+            return Ok(Some(simd));
+        }
         let w = self.word(at);
         if !w.starts_with("__")
             && matches!(self.lookup(w), Some(Binding::Local(_) | Binding::Global(_)))
@@ -237,7 +240,117 @@ impl<B: ComputeBackend> Parser<'_, B> {
             })
         };
         let result = match name {
+            "tgmath" => self.tgmath(&parts, at)?,
+            "memcmp" | "strlen" | "strcmp" | "strncmp" | "strcpy" | "strncpy" | "strchr"
+            | "strrchr" | "malloc" | "calloc" | "realloc" | "free" | "abort" | "exit"
+            | "object_size" | "clear_cache" | "__clear_cache" => {
+                self.libc_builtin(name, &parts, at)?
+            }
+            "fpclassify" | "isnormal" | "isinf_sign" | "isinf" | "isinff" | "isinfl" | "isnan"
+            | "isnanf" | "isnanl" | "isfinite" | "isfinitef" | "isfinitel" | "finite"
+            | "finitef" | "finitel" | "signbit" | "signbitf" | "signbitl" => {
+                self.fp_predicate(name, &parts, at)?
+            }
             "_Generic" => self.generic(&parts, at)?,
+            "frame_address" | "return_address" => {
+                if self.opts.target == TargetArch::Ptx || parts.len() != 1 || self.current.is_none()
+                {
+                    return Err(self.err(at, "expected one frame level in a host function"));
+                }
+                let (lo, hi) = arg(0)?;
+                let e = self.expr(lo, hi)?;
+                // Use the original operand: algebraic simplification of a
+                // comma or conditional must not hide a dynamic frame index.
+                let level = if self.t.is_integral_or_unscoped_enum(self.a.expr(e).ty)
+                    && !expr_has_side_effects(&self.a, &self.t, e)
+                {
+                    CirConstEval::new(&self.t, &self.a)
+                        .eval_expr(e)
+                        .ok()
+                        .and_then(|v| v.as_i128())
+                } else {
+                    None
+                }
+                .ok_or_else(|| {
+                    self.err(
+                        lo,
+                        format!("__builtin_{name} requires a constant integer level"),
+                    )
+                })?;
+                let ptr = self.t.intern_ptr(Types::VOID);
+                if level != 0 {
+                    // Foreign callers may omit their frame record.
+                    self.a.uint_lit(0, ptr, self.span(at))
+                } else {
+                    self.intrinsic(
+                        if name == "frame_address" {
+                            Builtin::FrameAddress
+                        } else {
+                            Builtin::ReturnAddress
+                        },
+                        &[],
+                        ptr,
+                        at,
+                    )
+                }
+            }
+            "alloca" | "alloca_with_align" => {
+                if parts.len() != if name == "alloca" { 1 } else { 2 } || self.current.is_none() {
+                    return Err(self.err(at, "invalid alloca invocation"));
+                }
+                let (lo, hi) = arg(0)?;
+                let count = self.expr(lo, hi)?;
+                let bytes = self.check(count, Types::U64)?;
+                let align = if let Some(&(lo, hi)) = parts.get(1) {
+                    let bits = u32::try_from(self.constant(lo, hi)?).unwrap_or(0);
+                    if bits < 8 || !bits.is_power_of_two() {
+                        return Err(self.err(lo, "alloca alignment must be a power of two in bits"));
+                    }
+                    bits / 8
+                } else {
+                    16
+                };
+                let ptr = self.t.intern_ptr(Types::VOID);
+                self.intrinsic(
+                    Builtin::StackAlloc {
+                        align,
+                        scoped: false,
+                    },
+                    &[bytes],
+                    ptr,
+                    at,
+                )
+            }
+            s if s.starts_with("aarch64_crc32") => {
+                let suffix = &s["aarch64_crc32".len()..];
+                let bits = match suffix.trim_start_matches('c') {
+                    "b" => 8,
+                    "h" => 16,
+                    "w" => 32,
+                    "x" => 64,
+                    _ => return Err(self.err(at, "invalid CRC width")),
+                };
+                let (lo, hi) = arg(0)?;
+                let x = self.expr(lo, hi)?;
+                let x = self.check(x, Types::U32)?;
+                let (lo, hi) = arg(1)?;
+                let y = self.expr(lo, hi)?;
+                if parts.len() != 2 {
+                    return Err(self.err(at, "CRC builtin expects two arguments"));
+                }
+                let width = self.t.intern_int(bits as u16, false);
+                let y = self.check(y, width)?;
+                let y = self.check(y, Types::U64)?;
+                self.intrinsic(
+                    Builtin::Crc32 {
+                        bits,
+                        castagnoli: suffix.starts_with('c'),
+                    },
+                    &[x, y],
+                    Types::U32,
+                    at,
+                )
+            }
             "mul_overflow" => self.checked_integer(Op::Mul, &parts, at)?,
             "add_overflow" => self.checked_integer(Op::Add, &parts, at)?,
             "sub_overflow" => self.checked_integer(Op::Sub, &parts, at)?,
@@ -354,6 +467,14 @@ impl<B: ComputeBackend> Parser<'_, B> {
                 // The hint may be elided, but its address is evaluated.
                 let (lo, hi) = arg(0)?;
                 let address = self.expr(lo, hi)?;
+                if parts.len() > 3 {
+                    return Err(self.err(at, "too many prefetch operands"));
+                }
+                for (&(l, h), max) in parts[1..].iter().zip([1, 3]) {
+                    if !(0..=max).contains(&self.constant(l, h)?) {
+                        return Err(self.err(l, "invalid prefetch operand"));
+                    }
+                }
                 self.cast(address, Types::VOID, at)?
             }
             "assume" => {
@@ -363,22 +484,31 @@ impl<B: ComputeBackend> Parser<'_, B> {
             "unreachable" | "trap" if self.opts.target != TargetArch::Ptx => {
                 self.custom(".cir.trap", &[], Types::VOID, at)
             }
-            "unreachable" | "trap" | "abort" => self.custom("abort", &[], Types::VOID, at),
-            "inf" | "inff" | "infl" | "huge_val" | "huge_valf" | "huge_vall" | "nan" | "nanf"
-            | "nanl" | "nans" | "nansf" | "nansl" => {
+            "unreachable" | "trap" => self.custom("abort", &[], Types::VOID, at),
+            "inf" | "inff" | "infl" | "inff128" | "nanf128" | "nansf128" | "huge_val"
+            | "huge_valf" | "huge_vall" | "nan" | "nanf" | "nanl" | "nans" | "nansf" | "nansl" => {
                 let nan = name.starts_with("nan");
-                let ty = if matches!(name, "inff" | "huge_valf" | "nanf" | "nansf") {
+                let ty = if name.ends_with("f128") {
+                    Types::F128
+                } else if matches!(name, "inff" | "huge_valf" | "nanf" | "nansf") {
                     Types::F32
                 } else if matches!(name, "infl" | "huge_vall" | "nanl" | "nansl") {
                     self.t.long_double_ty()
                 } else {
                     Types::F64
                 };
-                let bits = match ty {
-                    Types::F128 => (0x7fffu128 << 112) | ((nan as u128) << 111),
-                    Types::F80_X87 => (0x7fffu128 << 64) | (1 << 63) | ((nan as u128) << 62),
-                    Types::F32 => if nan { f32::NAN } else { f32::INFINITY }.to_bits().into(),
-                    _ => if nan { f64::NAN } else { f64::INFINITY }.to_bits().into(),
+                let (infinity, quiet) = match ty {
+                    Types::F128 => (0x7fffu128 << 112, 111),
+                    Types::F80_X87 => ((0x7fffu128 << 64) | (1 << 63), 62),
+                    Types::F32 => (f32::INFINITY.to_bits().into(), 22),
+                    _ => (f64::INFINITY.to_bits().into(), 51),
+                };
+                let bits = if !nan {
+                    infinity
+                } else if name.starts_with("nans") {
+                    infinity | 1
+                } else {
+                    infinity | (1 << quiet)
                 };
                 self.value(E::FloatLit(bits), ty, at)
             }

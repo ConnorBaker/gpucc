@@ -1078,6 +1078,28 @@ pub fn device_kernel_symbol(func: &MirFunc, module_fingerprint: u64) -> String {
     }
 }
 
+/// Source-level function hints that survive declaration merging and
+/// asm-label rebinding. These are not part of the fixed-width instruction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FunctionAttrs {
+    pub used: bool,
+    pub noreturn: bool,
+    pub always_inline: bool,
+    pub noinline: bool,
+    pub cold: bool,
+    pub hot: bool,
+}
+impl FunctionAttrs {
+    pub fn merge(&mut self, other: Self) {
+        self.used |= other.used;
+        self.noreturn |= other.noreturn;
+        self.always_inline |= other.always_inline;
+        self.noinline |= other.noinline;
+        self.cold |= other.cold;
+        self.hot |= other.hot;
+    }
+}
+
 /// Host module annotations kept alongside the two dense MIR partitions.
 /// `MirModule` is constructed with exhaustive literals by existing producers;
 /// no fake symbols, string-pool entries or instructions encode these attributes.
@@ -1085,6 +1107,7 @@ pub fn device_kernel_symbol(func: &MirFunc, module_fingerprint: u64) -> String {
 pub struct MirHostAnnotations {
     /// Pass these strings to `lower_tu_host_asm_module` together with `host`.
     pub top_level_asms: Vec<String>,
+    pub function_attrs: rustc_hash::FxHashMap<String, FunctionAttrs>,
     /// Final ELF symbol spelling -> explicit section name.
     pub sections: rustc_hash::FxHashMap<String, String>,
 }

@@ -3,12 +3,17 @@
 //! no CPU lexer, Dyck stack, heap expression/statement tree or HIR is involved.
 #![forbid(unsafe_code)]
 
+mod asm;
 mod atomic;
 mod builtins;
 mod expr;
 mod init;
+mod inline;
 mod lang_opts;
+mod libc;
 mod literals;
+mod math;
+mod simd;
 mod stmt;
 mod types_decl;
 mod varargs;
@@ -27,7 +32,7 @@ pub use gpucc_ir::TargetArch;
 use gpucc_ir::lower_cir::{CirSymbols, lower_cir_with_symbols};
 use gpucc_ir::{
     MirPipeline,
-    mir::{InitFiniEntry, SymLinkage, SymVisibility, SymbolAlias},
+    mir::{FunctionAttrs, SymLinkage, SymVisibility, SymbolAlias},
 };
 pub use lang_opts::{FrontendLangOpts, Standard};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -42,16 +47,34 @@ pub struct ParsedCir {
     pub symbols: CirSymbols,
     pub decls: Vec<DeclId>,
     pub opts: FrontendLangOpts,
-    pub ctors: Vec<InitFiniEntry>,
-    pub dtors: Vec<InitFiniEntry>,
-    pub aliases: Vec<SymbolAlias>,
 }
 
 impl ParsedCir {
+    /// Bind extracted module assembly and GNU linkage names to declaration
+    /// IDs before nanopass relocation. lower_cir resolves all redeclarations,
+    /// references, static data relocations, ctor/dtor entries and aliases.
+    pub fn attach_assembly(&mut self, input: &gpucc_preproc::norm::NormalizedSourceBuffer) {
+        self.symbols
+            .top_level_asms
+            .clone_from(&input.top_level_asms);
+        if !input.asm_symbol_renames.is_empty() {
+            for (idx, decl) in self.arena.decls.iter().enumerate() {
+                let name = match *decl {
+                    CirDecl::Function { name, .. } | CirDecl::GlobalVar { name, .. } => name,
+                };
+                if let Some(label) = input.asm_symbol_renames.get(self.arena.get_str(name)) {
+                    self.symbols
+                        .asm_symbol_renames
+                        .insert(DeclId(idx as u32), label.clone());
+                }
+            }
+        }
+    }
+
     pub fn lower<B: ComputeBackend>(&self, backend: &B) -> Result<MirPipeline> {
         let needs_wide = wide::needed(&self.types, &self.arena);
         let x87 = if needs_wide && self.opts.target == TargetArch::X86_64 {
-            Some(x87::X87::collect(&self.types, &self.arena))
+            Some(x87::X87::collect(&self.types, &self.arena, &self.symbols))
         } else {
             None
         };
@@ -107,9 +130,6 @@ impl ParsedCir {
                     });
                 }
             }
-            module.ctors.clone_from(&self.ctors);
-            module.dtors.clone_from(&self.dtors);
-            module.symbol_aliases.clone_from(&self.aliases);
         }
         Ok(pipeline)
     }
@@ -125,8 +145,46 @@ pub fn parse_tu_with_backend<B: ComputeBackend>(
     opts: FrontendLangOpts,
     backend: &B,
 ) -> Result<ParsedCir> {
+    parse_view(view, opts, backend, None)
+}
+
+/// Parse the borrowed columns against their preprocessing provenance. The
+/// source map also marks optional system-header inline definitions. Keep all
+/// user code subject to semantic checks, even when it will not be emitted.
+pub fn parse_normalized_tu<B: ComputeBackend>(
+    view: ParseTuView<'_>,
+    opts: FrontendLangOpts,
+    backend: &B,
+    input: &gpucc_preproc::norm::NormalizedSourceBuffer,
+) -> Result<ParsedCir> {
+    let mut parsed = parse_view(view, opts, backend, Some(input))?;
+    parsed.attach_assembly(input);
+    Ok(parsed)
+}
+fn parse_view<B: ComputeBackend>(
+    view: ParseTuView<'_>,
+    opts: FrontendLangOpts,
+    backend: &B,
+    input: Option<&gpucc_preproc::norm::NormalizedSourceBuffer>,
+) -> Result<ParsedCir> {
     let mut p = Parser::new(view, opts, backend)?;
+    if let Some(input) = input {
+        p.source_map = Some(&input.source_map);
+        // Module asm can be the only reference to a static inline function.
+        for asm in &input.top_level_asms {
+            for name in asm
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+            {
+                *p.mentions.entry(name).or_default() += 1;
+            }
+        }
+        for name in input.asm_symbol_renames.keys() {
+            *p.mentions.entry(name).or_default() += 1;
+        }
+    }
     p.translation_unit()?;
+    p.inline_wrappers();
     let decls = (0..p.a.decls.len() as u32)
         .map(DeclId)
         .filter(|id| !p.omit.contains(id))
@@ -137,9 +195,6 @@ pub fn parse_tu_with_backend<B: ComputeBackend>(
         symbols: p.symbols,
         decls,
         opts,
-        ctors: p.ctors,
-        dtors: p.dtors,
-        aliases: p.aliases,
     })
 }
 
@@ -171,13 +226,19 @@ struct Parser<'a, B> {
     current: Option<(StrId, Ty)>,
     va_list: Option<Ty>,
     variadic: bool,
-    ctors: Vec<InitFiniEntry>,
-    dtors: Vec<InitFiniEntry>,
-    aliases: Vec<SymbolAlias>,
     omit: FxHashSet<DeclId>,
     nesting: usize,
     loops: usize,
     switches: Vec<stmt::Switch>,
+    labels: FxHashSet<StrId>,
+    gotos: Vec<(StrId, usize)>,
+    // Dimension byte counts, outermost first. Subarray designators carry
+    // the same shape plus an index (CIR array types remain hash-consed).
+    vla_sizes: FxHashMap<VarId, Vec<VarId>>,
+    vla_subarrays: FxHashMap<ExprId, (VarId, usize)>,
+    in_params: usize,
+    source_map: Option<&'a gpucc_preproc::norm::ByteSourceMap>,
+    mentions: FxHashMap<&'a str, usize>,
 }
 
 impl<'a, B: ComputeBackend> Parser<'a, B> {
@@ -209,13 +270,17 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
             current: None,
             va_list: None,
             variadic: false,
-            ctors: vec![],
-            dtors: vec![],
-            aliases: vec![],
             omit: Default::default(),
             nesting: 0,
             loops: 0,
             switches: vec![],
+            labels: Default::default(),
+            gotos: vec![],
+            vla_sizes: Default::default(),
+            vla_subarrays: Default::default(),
+            in_params: 0,
+            mentions: Default::default(),
+            source_map: None,
         };
         let mut end = 0;
         for (i, tok) in v.tokens.iter().enumerate() {
@@ -228,6 +293,23 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
                 return Err(p.err(i, "invalid token span"));
             };
             end = next;
+            if tok.kind == k::IDENT || tok.flags & GpuToken::KEYWORD != 0 {
+                *p.mentions.entry(word).or_default() += 1;
+            } else if tok.kind == k::STRING {
+                for name in word
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .filter(|s| !s.is_empty())
+                {
+                    *p.mentions.entry(name).or_default() += 1;
+                }
+            }
+            if word.starts_with("__")
+                && let Some((elem, n)) = simd::acle_type(word)
+                && !p.scopes[0].names.contains_key(word)
+            {
+                let ty = p.t.intern_vector(elem, n);
+                p.scopes[0].names.insert(word.into(), Binding::Typedef(ty));
+            }
             if word.as_bytes().contains(&b'\\') && word.as_bytes().contains(&b'\n') {
                 p.spliced
                     .insert(i, word.replace("\\\r\n", "").replace("\\\n", ""));
@@ -469,6 +551,9 @@ impl<'a, B: ComputeBackend> Parser<'a, B> {
     }
     fn constant(&mut self, lo: usize, hi: usize) -> Result<i128> {
         let e = self.expr(lo, hi)?;
+        // Eliminate unevaluated arms before checking side effects, e.g.
+        // `__builtin_constant_p(x) ? 3 : runtime(x)` in an array designator.
+        let e = ConstFoldPass::new(&self.t).fold_expr(&mut self.a, e);
         if expr_has_side_effects(&self.a, &self.t, e) {
             return Err(self.err(lo, "expected integer constant expression"));
         }

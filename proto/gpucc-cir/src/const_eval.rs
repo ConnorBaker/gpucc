@@ -653,6 +653,11 @@ impl Machine<'_> {
             .collect::<Eval<Vec<_>>>()?;
         let args = values.as_slice();
         match (id, args) {
+            (FpTest { op, bits }, [v]) => Ok(V::i32(
+                v.raw_bits()
+                    .and_then(|raw| op.eval(bits, raw))
+                    .ok_or(Error::NotConstant("invalid floating test"))?,
+            )),
             (CudaWarpSize, []) => Ok(self.integer(ty, 32)?),
             (Expect, [v, _]) => Ok(v.clone()),
             (Fabs, [V::F64(x)]) => Ok(V::F64(x.abs())),

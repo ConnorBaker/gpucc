@@ -7,8 +7,8 @@
 //!   Makefile depfile emission, and byte-exact `.nv_fatbin` / `.nvFatBinSegment` ELF64 packaging.
 //! - `gpucc-preproc`: Parallel algebraic C11/C++20/GNU/CUDA preprocessor with a cross-TU
 //!   `Arc<HeaderCache>`, 5-tier `#include` / `#include_next` resolution, and `$O(1)$` MIOPT.
-//! - `gpucc-fe`: GNU C/C++/CUDA normalization, parsing, cross-TU template monomorphization
-//!   and lowering to MIR.
+//! - `gpucc-preproc::norm` → GPU ParseWave → `gpucc-fe::cir_fe` → `lower_cir` for C.
+//! - `gpucc-fe`: C++/CUDA parsing, cross-TU template monomorphization and lowering to MIR.
 //! - `gpucc-ir`: Columnar MIR, optimization, liveness and host/device splitting.
 //! - `gpucc-codegen`: `EM_AARCH64`, `EM_X86_64` (`-fPIC`) and `PTX 8.0` emission.
 //! - `gpucc-as`: Clean-room GNU-`as`-compatible `EM_AARCH64` & `EM_X86_64` assembler for `.s`,
@@ -21,10 +21,11 @@
 
 pub mod daemon;
 mod parse_wave;
+mod sections;
 mod timing;
 pub mod toolchain;
 
-use parse_wave::{WaveInput, WaveTu};
+use parse_wave::{LocalWave, WaveTu};
 pub use timing::PhaseTimings;
 use timing::{Phase, PhaseClock};
 
@@ -403,6 +404,7 @@ pub(crate) struct PreprocessedTuEntry {
     pub(crate) kind: SourceInputKind,
     pub(crate) is_cxx: bool,
     standard: gpucc_fe::cir_fe::Standard,
+    preproc_target: gpucc_preproc::PreprocTarget,
     pub(crate) digest: ContentDigest128,
     // Text-only inputs, assembly, or `-E`. Empty for ordinary C/C++/CUDA compilations,
     // including the optional Vulkan prescan.
@@ -454,6 +456,10 @@ impl TuPreprocessor<'_> {
             kind,
             is_cxx,
             standard: parse_wave::standard(eff_std),
+            preproc_target: parse_wave::preproc_target(
+                map_host_targets(parsed.target)?.0,
+                self.sm_number,
+            ),
             digest: blob.digest,
             raw_preproc_text: String::new(),
             preproc_tokens: None,
@@ -468,7 +474,7 @@ impl TuPreprocessor<'_> {
             return Ok(tu);
         }
 
-        let (mut config, mapper) = build_tu_preproc_config_in_cwd(
+        let (config, mapper) = build_tu_preproc_config_in_cwd(
             self.inv,
             self.env,
             self.cwd,
@@ -478,32 +484,10 @@ impl TuPreprocessor<'_> {
             self.sm_number,
             self.effective_pic,
         );
-        // Supply the freestanding C complex macros when there is no libc
-        // include tier. Keep hosted, -nostdinc and user header order intact.
-        if parsed.freestanding
-            && !is_cxx
-            && !config.nostdinc
-            && !config.nobuiltininc
-            && gpucc_preproc::lookup_builtin_header("complex.h").is_none()
-        {
-            let dir = Path::new("/__gpucc_builtin__/freestanding");
-            let header = dir.join("complex.h");
-            if !self.cache.file_exists(&header) {
-                self.cache
-                    .insert_virtual_file(header, include_bytes!("complex.h"));
-            }
-            config.builtin_system_dirs.push(dir.to_owned());
-        }
         let preproc = Preprocessor::new(config, Arc::clone(self.cache));
-        let mut stream = if !is_cxx
-            && !kind.is_assembly()
-            && let Some(text) = parse_wave::phase_one(&blob.bytes, tu.standard)?
-        {
-            preproc.preprocess_tokens_str(&text, fs_path)
-        } else {
-            preproc.preprocess_tokens_file(fs_path)
-        }
-        .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
+        let mut stream = preproc
+            .preprocess_tokens_file(fs_path)
+            .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
         // The preprocessing lexer stores UTF-8 spellings. Do not silently
         // emit replacement bytes for a non-UTF-8 source literal.
         if !is_cxx
@@ -580,7 +564,7 @@ impl PreprocessedTuEntry {
         } else if self.is_cxx {
             Language::Cxx
         } else {
-            Language::C
+            return Err("C translation unit requires a parse wave".into());
         };
         let opts = NormalizeOptions { language, target };
         let (norm, map) = match &self.preproc_tokens {
@@ -592,13 +576,32 @@ impl PreprocessedTuEntry {
         Ok((opts.ir_filename(&self.path), norm, map))
     }
 
-    fn compile<B: ComputeBackend>(
+    fn compile_host<B: ComputeBackend>(
         &self,
+        lane: Option<WaveTu<'_>>,
+        tu_idx: usize,
         target: IrTargetArch,
         fe_opts: &FrontendOptions,
         backend: &B,
         clock: &PhaseClock,
-    ) -> Result<(MirPipeline, NormalizedIrSource), String> {
+    ) -> Result<(MirPipeline, Option<gpucc_as::Module>), String> {
+        if !self.is_cxx {
+            let mut pipe = lane
+                .ok_or("missing parse wave for C translation unit")?
+                .compile(self, target, fe_opts, backend, clock)?;
+            if target == IrTargetArch::Ptx {
+                return Ok((pipe, None));
+            }
+            let _asm = clock.start(Phase::InlineAsm);
+            let mut asm = lower_tu_host_asm_module(
+                &mut pipe.split.host,
+                &pipe.split.host_annotations.top_level_asms,
+                target,
+                "gpucc_ir",
+            )?;
+            sections::place_objects(&mut pipe, target, &mut asm)?;
+            return Ok((pipe, asm));
+        }
         let (name, norm, map) = {
             let _norm = clock.start(Phase::TokenNorm);
             self.prepare(target)?
@@ -610,7 +613,27 @@ impl PreprocessedTuEntry {
             fe_opts,
         )
         .map_err(|e| map.annotate_ir_error(&norm.source, e))?;
-        Ok((pipe.into_mir_pipeline(), norm))
+        drop(_frontend);
+        let mut pipe = pipe.into_mir_pipeline();
+        let _asm = clock.start(Phase::InlineAsm);
+        let asm = if target != IrTargetArch::Ptx {
+            let seed = format!("{}#{tu_idx}", self.path.display());
+            let asm = lower_tu_host_asm_module(
+                &mut pipe.split.host,
+                &norm.top_level_asms,
+                target,
+                &seed,
+            )?;
+            apply_asm_symbol_renames(
+                &mut pipe.split.host,
+                &norm.asm_symbol_renames,
+                &norm.cxx_asm_symbol_renames,
+            )?;
+            asm
+        } else {
+            None
+        };
+        Ok((pipe, asm))
     }
 
     /// Retain just the input needed by the next phase. The assembler and `-E` need text;
@@ -654,6 +677,7 @@ impl PreprocessedTuEntry {
 
 pub(crate) fn validate_single_tu_syntax<B: ComputeBackend>(
     tu: &PreprocessedTuEntry,
+    lane: Option<WaveTu<'_>>,
     ir_arch: IrTargetArch,
     fe_opts: &FrontendOptions,
     backend: &B,
@@ -665,30 +689,16 @@ pub(crate) fn validate_single_tu_syntax<B: ComputeBackend>(
         let _ = assemble_module(&tu.raw_preproc_text, as_arch)
             .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
     } else {
-        let label = tu.path.to_string_lossy();
-        let (mut pipe, norm) = tu
-            .compile(ir_arch, fe_opts, backend, clock)
+        tu.compile_host(lane, 0, ir_arch, fe_opts, backend, clock)
             .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
-        if ir_arch != IrTargetArch::Ptx {
-            let _asm = clock.start(Phase::InlineAsm);
-            let _ = lower_tu_host_asm_module(
-                &mut pipe.split.host,
-                &norm.top_level_asms,
-                ir_arch,
-                &label,
-            )?;
-            apply_asm_symbol_renames(
-                &mut pipe.split.host,
-                &norm.asm_symbol_renames,
-                &norm.cxx_asm_symbol_renames,
-            )?;
-        }
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
     tus: &[PreprocessedTuEntry],
+    lanes: &[Option<WaveTu<'_>>],
     nvcc_phase: NvccPhase,
     gencodes: &[GencodeSpec],
     assembler: Option<PtxAssembler<'_>>,
@@ -696,52 +706,71 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
     backend: &B,
     clock: &PhaseClock,
 ) -> Result<(Vec<u8>, usize, &'static str), String> {
-    let normalize = clock.start(Phase::TokenNorm);
-    let mut norm_holder = Vec::with_capacity(tus.len());
-    for tu in tus {
+    let mut device = gpucc_ir::mir::MirModule::default();
+    let mut norm_holder = Vec::new();
+    for (idx, tu) in tus.iter().enumerate() {
         if tu.kind.is_assembly() {
             return Err(format!(
                 "cannot compile host assembly `{}` in NVPTX device-only mode",
                 tu.path.display()
             ));
         }
-        let (virt, norm, map) = tu
-            .prepare(IrTargetArch::Ptx)
-            .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
-        norm_holder.push((virt, norm.source, map));
-    }
-    let refs: Vec<(&str, &str)> = norm_holder
-        .iter()
-        .map(|(n, s, _)| (n.as_str(), s.as_str()))
-        .collect();
-    drop(normalize);
-    let frontend = clock.start(Phase::FrontendMir);
-    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend)
-        .map_err(|e| {
-            // In a multi-TU batch only attribute errors which name their TU unambiguously.
-            let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
-                norm_holder.len() == 1 || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
-            });
-            if let Some((_, source, map)) = candidates.next()
-                && candidates.next().is_none()
-            {
-                map.annotate_ir_error(source, e)
-            } else {
-                e
+        if !tu.is_cxx {
+            let lane = lanes[idx].ok_or("missing C device parse wave")?;
+            let pipe = lane.compile(
+                tu,
+                IrTargetArch::Ptx,
+                &IrTargetArch::Ptx.frontend_options(),
+                backend,
+                clock,
+            )?;
+            if !pipe.mir.globals.is_empty() || !pipe.mir.rodata_strings.is_empty() {
+                return Err("C static data requires device storage for PTX".into());
             }
-        })?
-        .into_mir_pipeline();
+            device.const_vars.extend(pipe.split.device.const_vars);
+            device.funcs.extend(pipe.split.device.funcs);
+            device.externs.extend(pipe.split.device.externs);
+        } else {
+            let _normalize = clock.start(Phase::TokenNorm);
+            let (virt, norm, map) = tu
+                .prepare(IrTargetArch::Ptx)
+                .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
+            norm_holder.push((virt, norm.source, map));
+        }
+    }
+    if !norm_holder.is_empty() {
+        let refs: Vec<(&str, &str)> = norm_holder
+            .iter()
+            .map(|(n, s, _)| (n.as_str(), s.as_str()))
+            .collect();
+        let _frontend = clock.start(Phase::FrontendMir);
+        let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend)
+            .map_err(|e| {
+                // In a multi-TU batch only attribute errors which name their TU unambiguously.
+                let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
+                    norm_holder.len() == 1
+                        || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
+                });
+                if let Some((_, source, map)) = candidates.next()
+                    && candidates.next().is_none()
+                {
+                    map.annotate_ir_error(source, e)
+                } else {
+                    e
+                }
+            })?
+            .into_mir_pipeline();
 
-    drop(frontend);
+        let mut cuda = pipe.split.device;
+        cuda.const_vars.extend(device.const_vars);
+        cuda.funcs.extend(device.funcs);
+        cuda.externs.extend(device.externs);
+        device = cuda;
+    }
     let _codegen = clock.start(Phase::CodegenElf);
     match nvcc_phase {
         NvccPhase::Fatbin => {
-            let imgs = build_fatbin_images_for_device_mir(
-                &pipe.split.device,
-                gencodes,
-                assembler,
-                gpu_rdc,
-            )?;
+            let imgs = build_fatbin_images_for_device_mir(&device, gencodes, assembler, gpu_rdc)?;
             let count = imgs.len();
             let fb_bytes = build_fatbin_container(&imgs, true)
                 .map_err(|e| format!("fatbin container error: {e}"))?;
@@ -750,15 +779,27 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
         NvccPhase::Cubin => {
             let mut ptxas =
                 assembler.ok_or_else(|| "`-cubin` requires `--ptxas` or `PTXAS`".to_string())?;
-            let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
+            let ptx = emit_ptx_module_with_arch(&device, &gencodes[0].real_code)?;
             let cubin = ptxas.assemble(ptx.as_bytes(), &gencodes[0].real_code, gpu_rdc)?;
             Ok((cubin, 1, "a.cubin"))
         }
         _ => {
-            let ptx = emit_ptx_module_with_arch(&pipe.split.device, &gencodes[0].real_code)?;
+            let ptx = emit_ptx_module_with_arch(&device, &gencodes[0].real_code)?;
             Ok((ptx.into_bytes(), 0, "a.ptx"))
         }
     }
+}
+
+fn emit_host<B: ComputeBackend>(
+    pipe: &MirPipeline,
+    target: IrTargetArch,
+    opts: &EmitOptions,
+    asm: Option<&gpucc_as::Module>,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
+    let mut bytes = emit_target_artifact_with_asm_and_backend(pipe, target, opts, asm, backend)?;
+    sections::name_code(&mut bytes, pipe).map_err(|e| e.to_string())?;
+    Ok(bytes)
 }
 
 fn assemble_object(
@@ -796,34 +837,9 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     }
 
     let real_name = tu.path.to_string_lossy();
-    let (mut pipe, asm_module) = if let Some(input) = lane {
-        let mut pipe = input
-            .compile(tu, ir_arch, fe_opts, backend, clock)
-            .map_err(|e| format!("compile error in `{real_name}`: {e}"))?;
-        // Traps and SysV x87 operations create real inline-assembly stubs.
-        // Assemble them here rather than charging them to Codegen+ELF.
-        let _assembly = clock.start(Phase::InlineAsm);
-        let assembly = lower_tu_host_asm_module(&mut pipe.split.host, &[], ir_arch, "gpucc_ir")?;
-        (pipe, assembly)
-    } else {
-        let (mut pipe, norm) = tu
-            .compile(ir_arch, fe_opts, backend, clock)
-            .map_err(|e| format!("compile error in `{real_name}`: {e}"))?;
-        let _assembly = clock.start(Phase::InlineAsm);
-        let asm_seed = format!("{real_name}#{tu_idx}");
-        let asm_module = lower_tu_host_asm_module(
-            &mut pipe.split.host,
-            &norm.top_level_asms,
-            ir_arch,
-            &asm_seed,
-        )?;
-        apply_asm_symbol_renames(
-            &mut pipe.split.host,
-            &norm.asm_symbol_renames,
-            &norm.cxx_asm_symbol_renames,
-        )?;
-        (pipe, asm_module)
-    };
+    let (mut pipe, asm_module) = tu
+        .compile_host(lane, tu_idx, ir_arch, fe_opts, backend, clock)
+        .map_err(|e| format!("compile error in `{real_name}`: {e}"))?;
     let assembly = clock.start(Phase::InlineAsm);
     prune_unreferenced_host_externs(&mut pipe.split.host);
     drop(assembly);
@@ -883,13 +899,7 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
             )?
         }
     } else {
-        emit_target_artifact_with_asm_and_backend(
-            &pipe,
-            ir_arch,
-            &emit_opts,
-            asm_module.as_ref(),
-            backend,
-        )?
+        emit_host(&pipe, ir_arch, &emit_opts, asm_module.as_ref(), backend)?
     };
 
     Ok((out_obj, fatbin_imgs))
@@ -955,7 +965,6 @@ fn execute_timed(
     let gencodes = effective_gencode_specs(parsed);
     let sm_number = gencodes[0].sm_number;
     let effective_pic = effective_pic(parsed);
-    let backend = ParallelCpuBackend::default();
 
     // Shared 128-bit content-hashed `HeaderCache` across all translation units in this invocation!
     let header_cache = Arc::new(HeaderCache::new());
@@ -1121,10 +1130,17 @@ fn execute_timed(
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
+    let backend = if tus.iter().any(|tu| !tu.is_cxx && !tu.kind.is_assembly()) {
+        gpucc_hal::select_backend()
+    } else {
+        gpucc_hal::HybridBackend::cpu_only(ParallelCpuBackend::default())
+    };
+    let wave = LocalWave::new(&mut tus, &backend, clock)?;
+
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
     if h.syntax_only {
-        for tu in &tus {
-            validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend, clock)?;
+        for (idx, tu) in tus.iter().enumerate() {
+            validate_single_tu_syntax(tu, wave.lane(idx, tu)?, ir_arch, &fe_opts, &backend, clock)?;
         }
         return Ok(NgBuildReport {
             output_path: PathBuf::new(),
@@ -1139,10 +1155,19 @@ fn execute_timed(
 
     // 6. Pure PTX / Fatbin / Cubin device emission modes (`--target=nvptx64`, `-ptx`, `-fatbin`, `-cubin`).
     if ir_arch == IrTargetArch::Ptx
-        || matches!(parsed.nvcc_phase, NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin)
+        || matches!(
+            parsed.nvcc_phase,
+            NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
+        )
     {
+        let lanes = tus
+            .iter()
+            .enumerate()
+            .map(|(idx, tu)| wave.lane(idx, tu))
+            .collect::<Result<Vec<_>, _>>()?;
         let (out_bytes, fatbin_images_packed, default_name) = emit_device_phase_tus(
             &tus,
+            &lanes,
             parsed.nvcc_phase,
             &gencodes,
             h.ptxas_bin.as_deref().map(PtxAssembler::local),
@@ -1175,29 +1200,8 @@ fn execute_timed(
         }
         let mut total_fatbin_imgs = 0usize;
         let mut last_written_out = PathBuf::from(".");
-        // Match daemon -c byte-for-byte. A single bulk submission also covers
-        // standalone multi-input -c; no implicit retry on a submission failure.
-        let parse_c = tus.iter().any(|tu| !tu.is_cxx && !tu.kind.is_assembly());
-        let mut inputs = Vec::new();
-        let wave = if parse_c {
-            inputs = tus
-                .iter()
-                .map(|tu| WaveInput::prepare(tu, clock))
-                .collect::<Result<_, _>>()?;
-            let _parse = clock.start(Phase::FrontendMir);
-            let sources: Vec<_> = inputs.iter().map(|src| src.source.as_bytes()).collect();
-            Some(gpucc_hal::select_backend().gpu_parse_frontend_wave(&sources)?)
-        } else {
-            None
-        };
         for (idx, tu) in tus.iter().enumerate() {
-            let lane = if let Some(wave) = &wave {
-                let _parse = clock.start(Phase::FrontendMir);
-                let lane = inputs[idx].lane(wave, idx)?;
-                lane.uses_cir(tu).then_some(lane)
-            } else {
-                None
-            };
+            let lane = wave.lane(idx, tu)?;
             let (out_bytes, fb_imgs) = compile_single_tu_object(
                 tu,
                 idx,
@@ -1284,23 +1288,17 @@ fn execute_timed(
             }
 
             let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
-            let (mut pipe, norm) = tu
-                .compile(ir_arch, &fe_opts, &local_be, clock)
+            let (mut pipe, asm_module) = tu
+                .compile_host(
+                    wave.lane(tu_idx, tu)?,
+                    tu_idx,
+                    ir_arch,
+                    &fe_opts,
+                    &backend,
+                    clock,
+                )
                 .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
-
             let assembly = clock.start(Phase::InlineAsm);
-            let asm_seed = format!("{label_base}#{tu_idx}");
-            let asm_module = lower_tu_host_asm_module(
-                &mut pipe.split.host,
-                &norm.top_level_asms,
-                ir_arch,
-                &asm_seed,
-            )?;
-            apply_asm_symbol_renames(
-                &mut pipe.split.host,
-                &norm.asm_symbol_renames,
-                &norm.cxx_asm_symbol_renames,
-            )?;
             prune_unreferenced_host_externs(&mut pipe.split.host);
             drop(assembly);
 
@@ -1385,13 +1383,8 @@ fn execute_timed(
                     || !pipe.split.host.init_array_funcs.is_empty()
                     || asm_module.is_some()
                 {
-                    let host_obj = emit_target_artifact_with_asm_and_backend(
-                        &pipe,
-                        ir_arch,
-                        &emit_opts,
-                        asm_module.as_ref(),
-                        &local_be,
-                    )?;
+                    let host_obj =
+                        emit_host(&pipe, ir_arch, &emit_opts, asm_module.as_ref(), &local_be)?;
                     objs.push((format!("{label_base}.o"), host_obj));
                 }
             }
@@ -1762,29 +1755,95 @@ pub fn compile_sources_to_link_objects(
         .unwrap_or(4);
     let outer_workers = loaded_sources.len().min(hw_threads).max(1);
     let inner_cpu_threads = (hw_threads / outer_workers).max(1);
+    let clock = PhaseClock::new();
+    let mut inputs: Vec<_> = loaded_sources
+        .iter()
+        .enumerate()
+        .map(|(order_idx, (name, src))| {
+            let path = Path::new(name);
+            let (kind, lang) = parsed
+                .ordered_items
+                .iter()
+                .find_map(|item| match item {
+                    OrderedDriverItem::Source {
+                        path: p,
+                        kind,
+                        explicit_lang,
+                    } if p == path => Some((*kind, explicit_lang.as_deref())),
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    (
+                        gpucc_driver::classify_input_path(path, None, parsed.persona)
+                            .unwrap_or(SourceInputKind::C),
+                        None,
+                    )
+                });
+            let dialect = resolve_effective_standard(parsed, path, kind, lang);
+            let is_cxx = kind.is_cuda()
+                || matches!(
+                    kind,
+                    SourceInputKind::Cxx | SourceInputKind::PreprocessedCxx
+                )
+                || dialect.is_some_and(|s| s.family() == LanguageFamily::Cxx);
+            PreprocessedTuEntry {
+                order_idx,
+                path: path.to_owned(),
+                kind,
+                is_cxx,
+                standard: parse_wave::standard(dialect),
+                preproc_target: parse_wave::preproc_target(ir_arch, gencodes[0].sm_number),
+                digest: ContentDigest128::ZERO,
+                raw_preproc_text: if is_cxx || kind.is_assembly() {
+                    String::new()
+                } else {
+                    src.clone()
+                },
+                preproc_tokens: None,
+                dep_includes: Vec::new(),
+                diagnostics: String::new(),
+                expanded_tokens: 0,
+            }
+        })
+        .collect();
+    let backend = gpucc_hal::select_backend();
+    let wave = LocalWave::new(&mut inputs, &backend, &clock)?;
     let compiled_tus: Vec<Result<TuOut, String>> = loaded_sources
         .par_iter()
         .enumerate()
         .map(|(tu_idx, (name, src))| -> Result<TuOut, String> {
-            if name.ends_with(".s") || name.ends_with(".S") {
+            if inputs[tu_idx].kind.is_assembly() {
                 let as_arch = map_as_arch(ir_arch)?;
                 let elf = gpucc_as::assemble(src, as_arch)
                     .map_err(|e| format!("assembly error in `{name}`: {e}"))?;
                 return Ok((name.clone(), elf, Vec::new(), 0));
             }
             let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
-            let mut pipe = compile_pipeline_for_target(
-                &[(name.as_str(), src.as_str())],
-                ir_arch,
-                &local_be,
-            )?.into_mir_pipeline();
-            let asm_seed = format!("{name}#{tu_idx}");
-            let asm_module = lower_tu_host_asm_module(
-                &mut pipe.split.host,
-                &[],
-                ir_arch,
-                &asm_seed,
-            )?;
+            let tu = &inputs[tu_idx];
+            let (mut pipe, asm_module) = if tu.is_cxx {
+                let mut pipe = compile_pipeline_for_target(
+                    &[(name.as_str(), src.as_str())],
+                    ir_arch,
+                    &local_be,
+                )?
+                .into_mir_pipeline();
+                let asm = lower_tu_host_asm_module(
+                    &mut pipe.split.host,
+                    &[],
+                    ir_arch,
+                    &format!("{name}#{tu_idx}"),
+                )?;
+                (pipe, asm)
+            } else {
+                tu.compile_host(
+                    wave.lane(tu_idx, tu)?,
+                    tu_idx,
+                    ir_arch,
+                    &ir_arch.frontend_options(),
+                    &backend,
+                    &clock,
+                )?
+            };
             prune_unreferenced_host_externs(&mut pipe.split.host);
 
             let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
@@ -1856,13 +1915,7 @@ pub fn compile_sources_to_link_objects(
                 || !pipe.split.host.init_array_funcs.is_empty()
                 || asm_module.is_some()
             {
-                emit_target_artifact_with_asm_and_backend(
-                    &pipe,
-                    ir_arch,
-                    &emit_opts,
-                    asm_module.as_ref(),
-                    &local_be,
-                )?
+                emit_host(&pipe, ir_arch, &emit_opts, asm_module.as_ref(), &local_be)?
             } else {
                 Vec::new()
             };
@@ -1976,6 +2029,7 @@ mod tests {
                 kind: SourceInputKind::C,
                 is_cxx: false,
                 standard: gpucc_fe::cir_fe::Standard::Gnu17,
+                preproc_target: gpucc_preproc::PreprocTarget::host_linux(),
                 digest: ContentDigest128::default(),
                 raw_preproc_text: String::new(),
                 preproc_tokens: None,

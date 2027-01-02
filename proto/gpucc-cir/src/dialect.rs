@@ -325,6 +325,79 @@ pub enum CudaAxis {
     Z,
 }
 
+/// Resource-header operations not otherwise expressible with typed CIR
+/// operators. The operand types determine lane layout and signedness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SimdOp {
+    Zero,
+    Half(bool),
+    Combine,
+    Shuffle32([u8; 4]),
+    Shuffle,
+    ExtBytes(u8),
+    Convert,
+    Fma,
+    Fms,
+    BitSelect,
+    Blend8,
+    Blend32,
+    Blend64,
+    AndNot,
+    Min,
+    Max,
+    QAdd,
+    QSub,
+    PairwiseAdd,
+    Shl,
+    Shr,
+    Abs,
+    Sqrt,
+    HorizontalAdd,
+    Mask8,
+    Mask32,
+}
+
+/// Non-signaling floating classification. Class order is the argument
+/// order of __builtin_fpclassify, not libc's choice of FP_* constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FpTest {
+    Class,
+    Sign,
+    Finite,
+    Infinite,
+    InfSign,
+    Nan,
+    Normal,
+}
+impl FpTest {
+    pub fn eval(self, bits: u16, raw: u128) -> Option<i32> {
+        let (exponent, fraction) = match bits {
+            32 => (8, 23),
+            64 => (11, 52),
+            80 => (15, 64),
+            128 => (15, 112),
+            _ => return None,
+        };
+        let sign = ((raw >> (bits - 1)) & 1) as i32;
+        let max = (1u128 << exponent) - 1;
+        let exp = (raw >> fraction) & max;
+        let sig = raw & ((1u128 << fraction) - 1);
+        let infinite = exp == max && sig == if bits == 80 { 1 << 63 } else { 0 };
+        let normal = exp != 0 && exp != max;
+        Some(match self {
+            Self::Sign => sign,
+            Self::Finite => i32::from(exp != max),
+            Self::Infinite => i32::from(infinite),
+            Self::InfSign => i32::from(infinite) * (1 - 2 * sign),
+            Self::Nan => i32::from(exp == max && !infinite),
+            Self::Normal => i32::from(normal),
+            Self::Class if normal => 4,
+            Self::Class if exp == 0 => 2 + i32::from(sig != 0),
+            Self::Class => i32::from(infinite),
+        })
+    }
+}
+
 /// Target-independent GCC / Clang / CUDA builtin identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinId {
@@ -388,6 +461,23 @@ pub enum BuiltinId {
     CudaBlockDim(CudaAxis),
     CudaGridDim(CudaAxis),
     CudaWarpSize,
+    /// Runtime-sized automatic storage. A scoped allocation initializes a
+    /// VLA declaration; ordinary alloca lasts until the function returns.
+    StackAlloc {
+        align: u32,
+        scoped: bool,
+    },
+    FrameAddress,
+    ReturnAddress,
+    Simd(SimdOp),
+    FpTest {
+        op: FpTest,
+        bits: u16,
+    },
+    Crc32 {
+        bits: u8,
+        castagnoli: bool,
+    },
     Custom(StrId),
 }
 
@@ -407,6 +497,9 @@ impl BuiltinId {
                 | Self::Bswap16
                 | Self::Bswap32
                 | Self::Bswap64
+                | Self::Simd(_)
+                | Self::FpTest { .. }
+                | Self::Crc32 { .. }
                 | Self::Expect
                 | Self::ConstantP
                 | Self::Fabs
@@ -584,19 +677,11 @@ pub struct CirExpr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CleanupAction {
     /// C++ RAII destructor (`dtor(&var)`), invoked on normal scope exit and exceptional unwind.
-    RaiiDtor {
-        var: VarId,
-        dtor: DeclId,
-    },
+    RaiiDtor { var: VarId, dtor: DeclId },
     /// GNU C `__attribute__((cleanup(cleanup_fn)))` (`cleanup_fn(&var)`), invoked on scope exit.
-    AttrCleanup {
-        var: VarId,
-        cleanup_fn: DeclId,
-    },
+    AttrCleanup { var: VarId, cleanup_fn: DeclId },
     /// Exception-only unwind landing-pad handler statement.
-    UnwindLandingPad {
-        handler: StmtId,
-    },
+    UnwindLandingPad { handler: StmtId },
 }
 
 /// One `case V:` (`Some(V)`) or `default:` (`None`) arm inside [`CirStmtKind::Switch`].
@@ -695,6 +780,11 @@ pub struct CirStmt {
     pub kind: CirStmtKind,
     pub span: Span,
 }
+
+// These records cross flat-column pass boundaries. New operations must
+// either fit in the existing payload or use an arena slice.
+const _: () = assert!(std::mem::size_of::<CirExpr>() == 64);
+const _: () = assert!(std::mem::size_of::<CirStmt>() == 40);
 
 /// CUDA / host execution space annotation on declarations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1244,8 +1334,10 @@ mod tests {
         let ret_stmt = arena.push_stmt(CirStmtKind::Return(Some(ret_rval)), span);
 
         let body_slice = arena.push_stmt_slice(&[decl_stmt, ret_stmt]);
-        let cleanup_slice =
-            arena.push_cleanup_slice(&[CleanupAction::RaiiDtor { var: g_var, dtor: dtor_decl }]);
+        let cleanup_slice = arena.push_cleanup_slice(&[CleanupAction::RaiiDtor {
+            var: g_var,
+            dtor: dtor_decl,
+        }]);
         let scope_stmt = arena.push_stmt(
             CirStmtKind::Scope {
                 body: body_slice,

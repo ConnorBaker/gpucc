@@ -114,6 +114,7 @@ fn live_wave_to_cir_mir_elf_and_native_execution() {
             CHECK(sum(9,1,2,3,4,5,6,7,8,6)==42,3);
             CHECK(vector()==42,4);
             CHECK(parts()==42,5);
+            extern int stacked(int); CHECK(stacked(52)==42,6);
             return 42;
         }
     "#,
@@ -146,6 +147,14 @@ fn live_wave_to_cir_mir_elf_and_native_execution() {
         int vector(void) {
             V x={10,20,22,40}; V y=__builtin_shufflevector(x,x,3,2,1,0);
             return (x+y)[1];
+        }
+        extern int stacked(int) __asm__("stacked");
+        int stacked(int n){
+            int x=n, b[x++]; b[n-1]=42;
+            if(sizeof b!=4*n || x!=n+1) goto fail;
+            asm volatile("" : "+r"(b[n-1]) :: "memory");
+            return b[n-1];
+            fail: return -1;
         }
         static int twice(int x){return 2*x;} static int (*fn)(int)=twice;
         int parts(void){
@@ -677,4 +686,269 @@ fn gcc_caller_checks_full_width_results_and_host_argument_banks() {
         .unwrap();
         assert_eq!(status.code(), Some(42), "{target}: {status}");
     }
+}
+
+/// A moved SP must not change the compiler's frame record, alias the
+/// argument area, invalidate va_list or let a register return overwrite a VLA.
+#[test]
+fn dynamic_stack_and_extended_asm_on_both_hosts() {
+    let dir = Scratch(std::env::temp_dir().join(format!("gpucc-dyn-{}", std::process::id())));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(
+        root.join("stack.c"),
+        r#"
+#include <stdarg.h>
+struct S { int x,y; };
+static struct S pair(int a,int b) {return (struct S){a,b};}
+static int deep(int n) {
+    int **p=__builtin_alloca(n*sizeof(void *));
+    for(int i=0;i<n;++i) {
+        p[i]=__builtin_alloca_with_align(80,512);
+        if ((unsigned long)p[i]&63) return 1;
+        p[i][0]=i;
+    }
+    for(int i=0;i<n;++i) if(p[i][0]!=i) return 2;
+    return 0;
+}
+static int args(int n,...) {
+    char a[n]; for(int i=0;i<n;i++)a[i]=i;
+    va_list ap; va_start(ap,n); int v=va_arg(ap,int); va_end(ap);
+    struct S b=pair(2,6);
+    for(int i=0;i<n;i++)if(a[i]!=i)return -1;
+    return v+b.x+b.y;
+}
+static int row(int n, int m, int v[][m]) {
+    return sizeof v[0]==4*m ? v[0][0]+v[n-1][m-1] : 1;
+}
+static int dims(int n,int m){
+    int i=0,a[n++][m++];
+    if(n!=8 || m!=5 || sizeof a!=112 || sizeof a[i++]!=16 || i!=1)return 1;
+    a[6][3]=11;a[0][0]=31;
+    if(sizeof(int[n++][m++])!=160 || n!=9 || m!=6)return 2;
+    return row(7,4,a);
+}
+static int calls;
+static void clean(int *v){calls+=*v;}
+static int scopes(int n) {
+    void *before=__builtin_frame_address(0);
+    if(!before || !__builtin_return_address(0))return 1;
+    for (int i=0;i<50000;i++) {
+        int k=n, a[k++]; int y __attribute__((cleanup(clean)))=1;
+        if(sizeof a!=n*4 || sizeof a!=n*4 || k!=n+1)return 2;
+        a[0]=4; a[n-1]=9;
+        if(i%3==0)continue;
+        if(i%3==1)goto tail;
+        if(a[0]!=4 || a[n-1]!=9)return 3;
+        if(i==49997)break;
+        tail:
+    }
+    if(before!=__builtin_frame_address(0) || calls!=49998)return 4;
+    int i=0;
+    again: int k=n; int buf[k++];
+    buf[0]=i++; if(i<5000)goto again;
+    return k==n+1 && sizeof(int[k++])==(n+1)*4 && k==n+2 && buf[0]==4999 ? 42:5;
+}
+int main(void){
+    int n=256; int *p;
+    { int buf[n]; buf[0]=5; p=__builtin_alloca(n*4); p[0]=11; p[n-1]=31; }
+    { int buf[n*8]; for(int i=0;i<8*n;i++)buf[i]=i; }
+    if(p[0]+p[n-1]!=42)return 8;
+    if(dims(7,4)!=42)return 9;
+    if(deep(200))return 6;
+    if(args(100,34)!=42)return 7;
+    return scopes(512);
+}
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("asm.c"),r#"
+extern int foo(void) __asm__("bar");
+int foo(void){return 10;}
+extern int z asm("z_real");
+int z __attribute__((section(".my_data"),aligned(32))) = 42;
+static int *alias __attribute__((section(".my_data")))=&z;
+__asm__(".text\n.globl as_func\n.type as_func,@function\nas_func:\n"
+#ifdef __aarch64__
+        "b bar\n"
+#else
+        "jmp bar\n"
+#endif
+);
+extern int as_func(void);
+int __attribute__((section(".my_code"))) main(void){
+    int x=as_func(),y=0,m=7;
+#ifdef __aarch64__
+    __asm__ __volatile__("add %w[dst], %w[v], %c[k]" : [dst] "=&r"(y) : [v] "[dst]"(x), [k] "i"(29) : "cc", "memory");
+    asm("str %w1, %0" : "=m"(m) : "r"(y));
+    asm("ldr %w0, %1\n add %w0,%w0,#3" : "=r"(y) : "m"(m));
+#else
+    asm("addl %2, %0" : "=a"(y) : "0"(x), "i"(29) : "cc");
+    asm("movl %1,%0" : "=m"(m) : "r"(y));
+    asm("addl $3, %0" : "+m"(m) :: "cc");
+    asm("movl %1,%0" : "=r"(y) : "m"(m));
+    unsigned a,b,c,d;
+    asm volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"0"(0));
+    if (!a || !b || !c || !d) return 3;
+#endif
+    return y==*alias?42:1;
+}
+"#).unwrap();
+    fs::write(root.join("fp.c"),r#"
+#define C(x) __builtin_fpclassify(1,2,3,4,5,x)
+_Static_assert(C(__builtin_nan(""))==1,"nan");
+_Static_assert(__builtin_signbit(-0.0),"negzero");
+_Static_assert(__builtin_isinf(__builtin_inff128()),"inf");
+_Static_assert(__builtin_strlen("abc")==3,"strlen");
+_Static_assert(__builtin_strcmp("abcd","abce")<0,"cmp");
+_Static_assert(__builtin_memcmp("a\0b","a\0a",3)>0,"memcmp");
+_Static_assert(__builtin_strncmp("x\0x","x\0y",3)==0,"ncmp");
+static int ce(float _Complex x){return 11;}
+static int cs(double _Complex x){return 12;}
+static int cl(long double _Complex x){return 13;}
+static int fe(float x){return 21;}
+static int fs(double x){return 22;}
+static int fl(long double x){return 23;}
+#define M(x) __builtin_tgmath(fe,fs,fl,ce,cs,cl,(x))
+int main(void){
+    volatile float a=__builtin_inff(); volatile double b=-0.0;
+    volatile double c=__builtin_nans(""); volatile double d=0x1p-1074;
+    if (__builtin_signbitf(a)||__builtin_finitef(a)||__builtin_isinf_sign(-a)!=-1||!__builtin_isinff(a))return 1;
+    if (!__builtin_signbit(b)||!__builtin_isfinite(b)||__builtin_isnormal(b)||!__builtin_isnan(c)||__builtin_isfinite(c))return 2;
+    if(C(a)!=2||C(b)!=3||C(c)!=1||C(d)!=4||C(1.0)!=5)return 3;
+    double data[2]={b,a};int i=0;if(C(data[i++])!=3||i!=1)return 4;
+    volatile long double e=-0.0L; volatile long double f=__builtin_infl();
+    if(!__builtin_signbitl(e)||C(e)!=3||__builtin_finitel(f)||C(f)!=2)return 5;
+    if(M(1)!=22||M(1.0f)!=21||M(1.0L)!=23||M(1.0fi)!=11||M(1.0i)!=12||M(i++)!=22||i!=2)return 6;
+    char buf[13];int x=0;
+    if(__builtin_object_size(buf+2,0)!=11||__builtin_object_size(buf+x++,0)!=(unsigned long)-1||x!=0)return 7;
+    if(*__builtin_strchr("abc",'b')!='b'||*__builtin_strrchr("xayab",'a')!='a'||__builtin_strchr("abc",'z'))return 8;
+    __builtin_prefetch(buf+x++); return x==1?42:9;
+}
+"#).unwrap();
+    fs::write(
+        root.join("simd.c"),
+        r#"
+#include <arm_neon.h>
+#include <immintrin.h>
+typedef int V __attribute__((vector_size(32)));
+typedef int I __attribute__((ext_vector_type(4)));
+int main(void) {
+    V a={1,2,3,4,5,6,7,8},b=a+3;
+    V x=__builtin_shufflevector(a,b,7,8,9,5,11,12,13,14);
+    if(x[0]!=8||x[3]!=6||x[7]!=10)return 1;
+    x[4]++; if(x[4]!=8||(-x)[5]!=-8||(x<b)[3]!=-1)return 2;
+    I v={1,2,3,4}; I mask={3,0,6,1}; I r=__builtin_shuffle(v,v+10,mask);
+    if(r[2]!=13)return 3;
+    uint8x8_t lo=vdup_n_u8(31),hi=vdup_n_u8(251);
+    if(vget_lane_u8(vqadd_u8(lo,hi),4)!=255)return 4;
+    if(vgetq_lane_u8(vcombine_u8(lo,hi),10)!=251)return 5;
+    unsigned char data[64]; for(int j=0;j<64;j++)data[j]=j;
+    uint8x16x4_t tuple=vld4q_u8(data);
+    if(tuple.val[3][4]!=19)return 6;
+    __m128i bits=_mm_set1_epi8(-1);
+    return _mm_movemask_epi8(bits)==65535 ? 42 : 7;
+}
+"#,
+    )
+    .unwrap();
+    for target in ["aarch64", "x86_64"] {
+        let emulated = std::env::consts::ARCH != target;
+        if emulated
+            && (target != "x86_64"
+                || SelectionEnv::from_process_env().forbids_vulkan().is_some()
+                || Command::new("qemu-x86_64")
+                    .arg("--version")
+                    .output()
+                    .is_err())
+        {
+            continue;
+        }
+        for src in ["stack.c", "asm.c", "fp.c", "simd.c"] {
+            let flag = format!("--target={target}");
+            local(
+                root,
+                &[
+                    "--freestanding",
+                    &flag,
+                    "-std=gnu23",
+                    "-c",
+                    src,
+                    "-o",
+                    "test.o",
+                ],
+            );
+            if src == "asm.c" {
+                let obj = fs::read(root.join("test.o")).unwrap();
+                for name in [".my_data\0", ".my_code\0", "z_real\0", "bar\0"] {
+                    assert!(
+                        obj.windows(name.len()).any(|s| s == name.as_bytes()),
+                        "missing {name:?} in {target} object"
+                    );
+                }
+            }
+            local(root, &["--freestanding", &flag, "test.o", "-o", "test"]);
+            let mut run = if emulated {
+                let mut c = Command::new("qemu-x86_64");
+                c.arg(root.join("test"));
+                c
+            } else {
+                Command::new(root.join("test"))
+            };
+            assert_eq!(run.status().unwrap().code(), Some(42), "{src} on {target}");
+        }
+    }
+}
+
+#[test]
+fn hosted_tgmath_libc_and_signaling_nan() {
+    if SelectionEnv::from_process_env().forbids_vulkan().is_some()
+        || !Path::new("/usr/include/tgmath.h").is_file()
+        || Command::new("gcc").arg("--version").output().is_err()
+    {
+        return;
+    }
+    let dir = Scratch(std::env::temp_dir().join(format!("gpucc-cir-math-{}", std::process::id())));
+    let root = &dir.0;
+    fs::create_dir_all(root).unwrap();
+    fs::write(root.join("math.c"),r#"
+#include <tgmath.h>
+#include <stdlib.h>
+#include <fenv.h>
+int main(void) {
+    float _Complex z=3+4*I; double f=4; int n=0;
+    if(sizeof(sqrt(z))!=8 || sizeof(sqrt(f))!=8 || sizeof(creal(z))!=4 || sizeof(sqrt(4))!=8)return 1;
+    if(fabs(z)!=5 || creal(z)!=3 || cimag(conj(z))!=-4 || sqrt((n++,f))!=2 || n!=1)return 2;
+    if(creal(sqrt(z))!=2 || cimag(sqrt(z))!=1 || pow(2,3.0)!=8)return 3;
+#ifdef __aarch64__
+    long double _Complex wide=3+4*I;
+    if(fabs(wide)!=5.0L || creal(conj(wide))!=3 || cimag(conj(wide))!=-4)return 4;
+#endif
+    char *x=__builtin_malloc(17), *y=__builtin_calloc(2,12);
+    if(!x||!y)return 5;
+    __builtin_strcpy(x,"hello"); __builtin_strncpy(y,x,6);
+    if(__builtin_memcmp(x,y,6)||__builtin_strcmp(x,y)||__builtin_strncmp(x,y,3)
+       ||__builtin_strlen(x)!=5||__builtin_strchr(y,'l')!=y+2||__builtin_strrchr(y,'l')!=y+3)return 6;
+    x=__builtin_realloc(x,99); __builtin_free(y);__builtin_free(x);
+    volatile double snan=__builtin_nans(""); feclearexcept(FE_ALL_EXCEPT);
+    if(!__builtin_isnan(snan)||__builtin_isfinite(snan)||__builtin_isinf(snan)
+       ||__builtin_isnormal(snan)||fetestexcept(FE_INVALID))return 7;
+    return 42;
+}
+"#).unwrap();
+    local(root, &["-std=gnu11", "-c", "math.c", "-o", "math.o"]);
+    let result = Command::new("gcc")
+        .current_dir(root)
+        .args(["math.o", "-lm", "-o", "math"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        Command::new(root.join("math")).status().unwrap().code(),
+        Some(42)
+    );
 }

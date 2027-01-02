@@ -7,10 +7,9 @@
 //!   and `__int128`, with byte-exact layout (lz4's unaligned `LZ4_read32` wrappers, the kernel's
 //!   `__u128`, glibc's `struct sigcontext` / `__pthread_unwind_buf_t`);
 //! - layout attributes whose access or calling convention is not implemented stay rejected;
-//! - glibc `<bits/math-vector.h>` AdvSIMD / SVE vector-math declarations are dropped when unused
-//!   and rejected when used;
+//! - glibc `<bits/math-vector.h>` AdvSIMD types have their native vector ABI;
 //! - `_Float128` / `_Float64x` are `long double` (16 bytes), never a silent `double`;
-//! - `long double` arithmetic is accepted for AArch64 (binary128) and rejected for x86-64 (x87).
+//! - `long double` arithmetic is accepted for AArch64 (binary128) and x86-64 (x87).
 
 #[path = "../../gpucc-codegen/tests/common/mod.rs"]
 mod common;
@@ -119,13 +118,9 @@ fn rung1_gnu_packed_aligned_int128_layouts_are_byte_exact() {
 }
 
 #[test]
-fn rung1_unimplemented_layout_attribute_uses_stay_rejected() {
+fn rung1_cir_layout_attributes_and_wide_types() {
     let dir = scratch("layout_reject");
     let cases: &[(&str, &str)] = &[
-        (
-            "aligned_bitfield.c",
-            "struct B { unsigned a : 3; unsigned b : 13 __attribute__((aligned(8))); };\nint f(struct B *p) { return p->a; }\n",
-        ),
         (
             "aligned_non_pow2_struct.c",
             "struct A { long x; } __attribute__((aligned(12)));\nlong f(struct A *p) { return p->x; }\n",
@@ -137,6 +132,29 @@ fn rung1_unimplemented_layout_attribute_uses_stay_rejected() {
         (
             "alignas_non_pow2.c",
             "_Alignas(6) static int x;\nint f(void) { return x; }\n",
+        ),
+        (
+            "bad_width.c",
+            "typedef int vec __attribute__((vector_size(15)));",
+        ),
+        (
+            "bad_shift.c",
+            "int f(void) { return ((__int128)1) << 1.0; }",
+        ),
+    ];
+    for (fname, src) in cases {
+        let res = syntax_only(&dir, native_target_flag(), fname, src);
+        assert!(
+            res.is_err(),
+            "case `{fname}` MUST be rejected instead of silently miscompiling, got Ok"
+        );
+    }
+
+    // The flat CIR path implements these previously unsupported layouts.
+    let supported: &[(&str, &str)] = &[
+        (
+            "aligned_bitfield.c",
+            "struct B { unsigned a : 3; unsigned b : 13 __attribute__((aligned(8))); };\nint f(struct B *p) { return p->a; }\n",
         ),
         (
             "int128_arithmetic.c",
@@ -166,14 +184,8 @@ fn rung1_unimplemented_layout_attribute_uses_stay_rejected() {
             "int128_compare.c",
             "int f(__int128 *p, __int128 *q) { return *p == *q; }\n",
         ),
-        (
-            "int128_shift.c",
-            "void f(__uint128_t *p) { *p >>= 64; }\n",
-        ),
-        (
-            "int128_increment.c",
-            "void f(__int128 *p) { (*p)++; }\n",
-        ),
+        ("int128_shift.c", "void f(__uint128_t *p) { *p >>= 64; }\n"),
+        ("int128_increment.c", "void f(__int128 *p) { (*p)++; }\n"),
         (
             "int128_negate.c",
             "void f(__int128 *p, __int128 *q) { *p = -*q; }\n",
@@ -191,12 +203,9 @@ fn rung1_unimplemented_layout_attribute_uses_stay_rejected() {
             "typedef __Float64x2_t __f64x2_t;\nstatic __f64x2_t g;\nvoid *f(void) { return &g; }\n",
         ),
     ];
-    for (fname, src) in cases {
-        let res = syntax_only(&dir, native_target_flag(), fname, src);
-        assert!(
-            res.is_err(),
-            "case `{fname}` MUST be rejected instead of silently miscompiling, got Ok"
-        );
+    for (fname, src) in supported {
+        syntax_only(&dir, native_target_flag(), fname, src)
+            .unwrap_or_else(|e| panic!("{fname}: {e}"));
     }
 
     // Over-aligned structs by value and 64-byte aligned structs/globals/stack locals now compile & execute cleanly!
@@ -338,7 +347,7 @@ fn rung1_extended_float_sizes_are_sixteen_bytes_not_double() {
 }
 
 #[test]
-fn rung1_long_double_arithmetic_is_binary128_on_aarch64_and_rejected_on_x86_64() {
+fn rung1_long_double_arithmetic_is_binary128_on_aarch64_and_x87_on_x86_64() {
     let dir = scratch("long_double_targets");
     // lz4's `LZ4IO_toHuman` shape: the function that `lz4 --list` was silently miscompiling.
     let to_human = "int sprintf(char *, const char *, ...);\n\
@@ -353,18 +362,13 @@ fn rung1_long_double_arithmetic_is_binary128_on_aarch64_and_rejected_on_x86_64()
     if let Err(e) = syntax_only(&dir, "--target=aarch64", "to_human.c", to_human) {
         panic!("AArch64 binary128 `long double` arithmetic must be accepted, got: {e}");
     }
-    let err = syntax_only(&dir, "--target=x86_64", "to_human_x86.c", to_human)
-        .expect_err("x86-64 x87 `long double` arithmetic MUST be rejected, not lowered as `double`");
-    assert!(err.contains("long double"), "unexpected diagnostic: {err}");
+    syntax_only(&dir, "--target=x86_64", "to_human_x86.c", to_human).unwrap();
 
-    // `_Float128` shares the AArch64 `long double` lowering and is rejected on x86-64 as well.
+    // `_Float128` is binary128, distinct from x87 on x86-64.
     let f128 = "_Float128 mul(_Float128 a, _Float128 b) { return a * b; }\n";
     if let Err(e) = syntax_only(&dir, "--target=aarch64", "f128_mul.c", f128) {
         panic!("AArch64 `_Float128` arithmetic must be accepted, got: {e}");
     }
-    assert!(
-        syntax_only(&dir, "--target=x86_64", "f128_mul_x86.c", f128).is_err(),
-        "x86-64 `_Float128` arithmetic MUST be rejected"
-    );
+    syntax_only(&dir, "--target=x86_64", "f128_mul_x86.c", f128).unwrap();
     let _ = fs::remove_dir_all(&dir);
 }

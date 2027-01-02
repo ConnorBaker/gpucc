@@ -269,7 +269,9 @@ fn atomics_become_native_mir() {
 fn malformed_nonconstant_and_ill_typed_inputs_fail() {
     for src in [
         "int a[1/0];",
-        "int f(int n){int a[n];}",
+        "int f(int n){static int a[n];}",
+        "int f(int n){int a[n] = {1};}",
+        "int f(float n){int a[n];}",
         "_Static_assert(0,\"bad\");",
         "int f(){return unknown;}",
         "int f(void){int v;return v.nope;}",
@@ -601,5 +603,112 @@ fn c11_read_modify_write_is_indivisible_and_malformed_abi_uses_fail() {
                 "{src}"
             );
         }
+    }
+}
+
+#[test]
+fn c_cutover_rejects_invalid_transfers_constraints_and_dynamic_frame_levels() {
+    for (src, diagnostic) in [
+        (
+            "int f(void){goto bad;} int g(void){bad: return 1;}",
+            "undefined label",
+        ),
+        (
+            "static inline void f(void){goto absent;}",
+            "undefined label",
+        ),
+        ("int f(void){ok:; ok: return 0;}", "duplicate label"),
+        ("void f(void *p){goto *p;}", "computed goto"),
+        (
+            "void f(int n){goto end; int v[n]; end:;}",
+            "enters a cleanup scope",
+        ),
+        (
+            r#"void f(int x){asm("mov %w0, %1":"=r"(x):"i"(x));}"#,
+            "constant integer",
+        ),
+        (
+            r#"void f(int x){asm("mov %w0, %1":"=r"(x):"i"((x,1)));}"#,
+            "constant integer",
+        ),
+        (
+            r#"void f(int x){asm("mov %w0, %1":"=r"(x):"2"(x));}"#,
+            "constraint",
+        ),
+        (
+            r#"void f(int x){asm("ldr %w0, %1":"=r"(x):"m"(x+1));}"#,
+            "lvalue",
+        ),
+        ("int f(void){return __builtin_object_size(0,4);}", "mode"),
+        (
+            "void *f(int x){return __builtin_frame_address((x,0));}",
+            "constant integer level",
+        ),
+        (
+            "void *f(int x){return __builtin_return_address(x);}",
+            "constant integer level",
+        ),
+        (
+            "void *f(int x){return __builtin_alloca_with_align(x,24);}",
+            "alignment",
+        ),
+    ] {
+        let bytes = src.as_bytes();
+        let err = parse_tu(
+            cpu_parse_tu(bytes).as_view(bytes),
+            FrontendLangOpts::c(TargetArch::AArch64, Standard::Gnu23),
+        )
+        .and_then(|c| c.lower(&SequentialBackend))
+        .unwrap_err();
+        assert!(err.contains(diagnostic), "{src}: {err}");
+    }
+}
+
+#[test]
+fn c_cutover_decl_annotations_and_intrinsic_opcodes() {
+    for target in [TargetArch::AArch64, TargetArch::X86_64] {
+        let c = parse(
+            r#"
+            _Noreturn void stop(void);
+            __attribute__((used,hot,always_inline)) static inline int twice(int x){return x+x;}
+            __attribute__((constructor(210))) static void init(void){}
+            __attribute__((destructor)) static void fini(void){}
+            __attribute__((cold,noinline,section(".custom"))) int f(int x){return twice(x++);}
+            typedef float F __attribute__((ext_vector_type(4)));
+            F vf(F a,F b){return __gpucc_v128_fma(a,b,__gpucc_v128_splat_f32(3.0f));}
+            __Int8x16_t iv(__Int8x16_t a,__Int8x16_t b){return a+b;}
+            __Float64x2_t dv(__Float64x2_t a){return -a;}
+            int pred(double arg){return __builtin_isnan(arg) || __builtin_isinf_sign(arg);}
+        "#,
+            target,
+            Standard::Gnu23,
+        );
+        let p = c.lower(&SequentialBackend).unwrap();
+        let host = &p.split.host;
+        let meta = &p.split.host_annotations;
+        assert_eq!(meta.sections["f"], ".custom");
+        assert!(meta.function_attrs["f"].noinline && meta.function_attrs["f"].cold);
+        assert!(meta.function_attrs["stop"].noreturn);
+        assert!(meta.function_attrs["twice"].used && meta.function_attrs["twice"].always_inline);
+        assert_eq!(host.ctors[0].priority, Some(210));
+        assert_eq!(host.dtors[0].priority, None);
+        let function = |name: &str| host.funcs.iter().find(|f| f.name == name).unwrap();
+        assert!(!function("f").call_symbols.iter().any(|s| s == "twice"));
+        for (name, op) in [
+            ("vf", MirOp::SimdTernaryAcc),
+            ("iv", MirOp::SimdBinary),
+            ("dv", MirOp::SimdUnary),
+        ] {
+            let f = function(name);
+            assert!(f.insts.iter().any(|i| i.op == op), "{name}: {op:?}");
+            assert!(f.call_symbols.is_empty());
+        }
+        let f = function("pred");
+        assert!(
+            f.insts
+                .iter()
+                .filter(|i| i.op == MirOp::Cmp)
+                .all(|i| !f.vreg_types[i.src0 as usize].is_float())
+        );
     }
 }
