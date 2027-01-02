@@ -342,11 +342,15 @@ impl Folded {
         active: &ActiveInputs,
     ) -> SymResolution {
         let mut result = self.permanent;
-        // A qualified reference may have moved to a different bucket; an old
-        // definition or its weak reference may now be in a discarded section.
+        // A live foo@@VER already satisfies foo@VER references. Suppress only
+        // those references, never independent definitions of the qualified name.
+        let redirected = !self.conditional.is_empty() && active.live_default(store, name).is_some();
         for &id in &self.conditional {
             let si = id as usize;
-            if store.syms.name[si] == name && active.visible(store, si) {
+            if redirected && store.syms.st_shndx[si] == SHN_UNDEF {
+                continue;
+            }
+            if active.visible(store, si) {
                 result = result.join(&object_candidate(store, si));
             }
         }
@@ -456,8 +460,8 @@ struct ActiveInputs {
     // Multiple live sections can refer to the same weak undefined. A lower-ID
     // COMDAT winner can remove one or all of these references.
     sym_referenced: Vec<u32>,
-    defaults: FxHashMap<String, u32>,
-    pending_versions: FxHashMap<String, Vec<u32>>,
+    defaults: FxHashMap<String, Vec<u32>>,
+    qualified_refs: Vec<u32>,
 }
 
 impl ActiveInputs {
@@ -498,20 +502,23 @@ impl ActiveInputs {
         }
     }
 
-    fn bind_version(
-        &mut self,
-        store: &mut ColumnarStore,
-        id: u32,
-        def: u32,
-        delta: &mut Partition,
-    ) {
-        let syms = &mut store.syms;
-        let (si, di) = (id as usize, def as usize);
-        syms.name[si] = syms.name[di].clone();
-        syms.name_hash_128[si] = syms.name_hash_128[di];
-        delta.rows[shard(syms.name_hash_128[si])].push(id);
-        if syms.st_bind[si] != STB_WEAK {
-            self.new_demands.push(id);
+    // COMDAT displacement can revoke a default even after it satisfied a reference.
+    // Keep the reference in its original shard until all extractions are final.
+    fn live_default(&self, store: &ColumnarStore, name: &str) -> Option<usize> {
+        self.defaults
+            .get(name)?
+            .iter()
+            .map(|&id| id as usize)
+            .find(|&si| self.visible(store, si))
+    }
+
+    fn bind_versions(&self, store: &mut ColumnarStore) {
+        for &id in &self.qualified_refs {
+            let si = id as usize;
+            if let Some(di) = self.live_default(store, &store.syms.name[si]) {
+                store.syms.name[si] = store.syms.name[di].clone();
+                store.syms.name_hash_128[si] = store.syms.name_hash_128[di];
+            }
         }
     }
 
@@ -534,34 +541,16 @@ impl ActiveInputs {
             .map(|objs| Partition::scan(store, objs))
             .collect();
 
-        // An extracted foo@@VER also redirects old foo@VER references. Only the pending
-        // references for that exact version move; other definitions of foo@VER stay put.
-        for part in &mut parts {
-            for id in std::mem::take(&mut part.defaults) {
-                let ver = &store.sym_versions[&id].version;
-                let key = format!("{}@{ver}", store.syms.name[id as usize]);
-                if let Some(refs) = self.pending_versions.remove(&key) {
-                    for r in refs {
-                        self.bind_version(store, r, id, part);
-                    }
-                }
-                self.defaults.insert(key, id);
-            }
-        }
         for part in &mut parts {
             self.new_demands.append(&mut part.strong_refs);
-            for id in std::mem::take(&mut part.qualified_refs) {
-                let si = id as usize;
-                let name = &store.syms.name[si];
-                if let Some(&def) = self.defaults.get(name) {
-                    self.bind_version(store, id, def, part);
-                } else {
-                    self.pending_versions
-                        .entry(name.clone())
-                        .or_default()
-                        .push(id);
-                    part.rows[shard(store.syms.name_hash_128[si])].push(id);
+            self.qualified_refs.append(&mut part.qualified_refs);
+            for &id in &part.defaults {
+                if !self.visible(store, id as usize) {
+                    continue;
                 }
+                let ver = &store.sym_versions[&id].version;
+                let key = format!("{}@{ver}", store.syms.name[id as usize]);
+                self.defaults.entry(key).or_default().push(id);
             }
         }
 
@@ -639,7 +628,6 @@ impl Partition {
                     }
                     if split_versioned_name(&store.syms.name[si]).is_some() {
                         part.qualified_refs.push(id);
-                        continue;
                     }
                 }
                 if !store.sym_versions.is_empty()
@@ -923,6 +911,8 @@ pub fn resolve_symbols_with_policy(
         by_name.insert(sym.name.clone(), idx);
     }
 
+    // Relocation and export planning look up references by their bound name.
+    active.bind_versions(store);
     Ok(GlobalSymTable {
         entries,
         by_name,

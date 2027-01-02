@@ -239,6 +239,75 @@ fn late_comdat_winner_retracts_definitions_and_only_discarded_weak_references() 
 }
 
 #[test]
+fn extracted_comdat_loser_cannot_redirect_an_undefined_reference() {
+    let mut loser = object(&["signature", "duplicate", "discarded", "api@@V1"], &[]);
+    let weak = loser.undef("dead", STB_WEAK);
+    loser.reloc(0, 0, weak, R_X86_64_64, 0);
+    // This ungrouped section survives. Its reference must not take the unversioned
+    // archive offer just because the discarded group contained a default version.
+    let kept = loser.sec(".data", SHF_ALLOC | SHF_WRITE, 8, &[0; 8]);
+    loser.def("step2", STB_GLOBAL, STT_OBJECT, kept, 0, 8);
+    let api = loser.undef("api@V1", STB_GLOBAL);
+    loser.reloc(kept, 0, api, R_X86_64_64, 0);
+    let inputs = vec![
+        MappedInput::from_vec("main.o", object(&["_start"], &["step1"]).build()),
+        MappedInput::from_vec("winner.o", comdat(object(&["signature", "duplicate"], &[]))),
+        archive(
+            "steps.a",
+            [
+                object(&["step1"], &["step2"]).build(),
+                comdat(loser),
+                object(&["dead"], &[]).build(),
+                object(&["api", "wrong_provider"], &[]).build(),
+                object(&["api@V1", "right_provider"], &[]).build(),
+            ],
+        ),
+    ];
+    let table = in_group(inputs.clone());
+    assert_eq!(table.archive_rounds, 4);
+    assert_eq!(table.extracted_archive_members, 3);
+    assert_eq!(table.discarded_comdat_groups, 1);
+    for name in ["discarded", "dead", "api", "wrong_provider"] {
+        assert!(!table.by_name.contains_key(name), "unexpected {name}");
+    }
+    let linked = link_mapped_inputs(&inputs, &LinkerConfig::default()).unwrap();
+    let elf = Elf::parse(&linked.bytes);
+    assert_eq!(
+        elf.u64_at(elf.sym("step2").value),
+        elf.sym("right_provider").value
+    );
+}
+
+#[test]
+fn displaced_comdat_default_restores_qualified_archive_demand() {
+    // The eager default initially satisfies api@V1. The earlier archive's group
+    // wins only after extracting trigger: retry api@V1, not the bare api.
+    let table = in_group(vec![
+        MappedInput::from_vec(
+            "main.o",
+            object(&["_start"], &["trigger", "api@V1"]).build(),
+        ),
+        archive(
+            "earlier.a",
+            [
+                comdat(object(&["signature", "trigger"], &[])),
+                object(&["api"], &[]).build(),
+                object(&["api@V1"], &[]).build(),
+            ],
+        ),
+        MappedInput::from_vec("eager.o", comdat(object(&["signature", "api@@V1"], &[]))),
+    ]);
+    assert_eq!(table.discarded_comdat_groups, 1);
+    assert_eq!(table.extracted_archive_members, 2);
+    assert_eq!(table.archive_rounds, 3);
+    assert!(!table.by_name.contains_key("api"));
+    assert!(matches!(
+        table.entries[table.by_name["api@V1"]].resolution,
+        SymResolution::StrongDef(d) if d.obj_id == 3
+    ));
+}
+
+#[test]
 fn extracted_default_version_redirects_old_and_new_undefined_references() {
     let mut store = ingest_mapped_inputs(&[
         MappedInput::from_vec("main.o", object(&["_start"], &["api@V1"]).build()),
