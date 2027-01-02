@@ -953,8 +953,18 @@ int main() {
     )
     .unwrap();
 
+    // This negative control needs an actual no-cudart library search path.
+    // `nix develop` injects the real CUDA toolkit via NIX_LDFLAGS even for
+    // GPUCC_PURE_SANDBOX children, independently of GPUCC_LIB_DIRS.
+    let without_cudart = || {
+        let mut cmd = Command::new(ng_bin());
+        cmd.env_remove("NIX_LDFLAGS_BEFORE")
+            .env_remove("NIX_LDFLAGS")
+            .env_remove("LIBRARY_PATH");
+        cmd
+    };
     let bad_exe = dir.join("should_not_link");
-    let link_out = Command::new(ng_bin())
+    let link_out = without_cudart()
         .env("GPUCC_PURE_SANDBOX", "1")
         .env("GPUCC_DRIVER_PERSONA", "nvcc")
         .env("GPUCC_CRT_DIR", &fake_lib_dir)
@@ -996,7 +1006,7 @@ int main() {
     ])
     .expect("nvcc -c real_launch.cu");
 
-    let sep_link = Command::new(ng_bin())
+    let sep_link = without_cudart()
         .env("GPUCC_PURE_SANDBOX", "1")
         .env("GPUCC_CRT_DIR", &fake_lib_dir)
         .env("GPUCC_LIB_DIRS", &fake_lib_dir)
@@ -1032,7 +1042,7 @@ int main() {
         )
         .unwrap();
         let trap_exe = dir.join("trap_guard_exe");
-        let trap_build = Command::new(ng_bin())
+        let trap_build = without_cudart()
             .env("GPUCC_DRIVER_PERSONA", "nvcc")
             .env("GPUCC_CRT_DIR", &crt_dirs)
             .env("GPUCC_LIB_DIRS", &lib_dirs)

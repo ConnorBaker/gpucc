@@ -988,19 +988,34 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
                 let sock = sock_path.clone();
                 thread::spawn(move || {
                     let mut cmd = Command::new(ng_bin());
-                    cmd.current_dir(&root)
-                        .env(GPUCC_SOCKET_ENV, &sock)
-                        .args([
-                            "--freestanding",
-                            "-Ishared_inc",
-                            "-c",
-                            &format!("w_{i}.c"),
-                            "-o",
-                            &format!("w_{i}_r{round}.o"),
-                        ]);
+                    cmd.current_dir(&root).env(GPUCC_SOCKET_ENV, &sock).args([
+                        "--freestanding",
+                        "-Ishared_inc",
+                        "-ftime-report",
+                        "-c",
+                        &format!("w_{i}.c"),
+                        "-o",
+                        &format!("w_{i}_r{round}.o"),
+                    ]);
                     bar.wait();
                     let out = cmd.output().expect("spawn wave client");
-                    assert!(out.status.success());
+                    assert!(out.status.success() && out.stdout.is_empty());
+                    let report = String::from_utf8(out.stderr).unwrap();
+                    let shares: Vec<f64> = report
+                        .lines()
+                        .filter(|line| line.as_bytes().get(1) == Some(&b'.'))
+                        .map(|line| {
+                            let percent = line.split_whitespace().last().unwrap();
+                            percent.strip_suffix('%').unwrap().parse().unwrap()
+                        })
+                        .collect();
+                    assert_eq!(shares.len(), 6, "{report}");
+                    assert!(shares.iter().sum::<f64>() <= 100.000_001, "{report}");
+                    assert_eq!(
+                        report.contains("Artifact memo: hit"),
+                        round == 1,
+                        "{report}"
+                    );
                 })
             })
             .collect();

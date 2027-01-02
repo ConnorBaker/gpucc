@@ -655,38 +655,64 @@ pub fn expand_response_args_in_cwd(
     gpucc_driver::expand_response_args_in_cwd(raw_args, cwd).map_err(|e| e.to_string())
 }
 
-/// Consume this ng-only option from the *expanded* argv. The driver accepts
-/// unknown `-f` switches as inert pass-throughs; let it parse response files,
-/// option values, and the expand-response-params persona exactly once first.
-fn take_time_report(parsed: &mut ParsedCommand) -> bool {
-    let mut requested = std::env::var_os("GPUCC_TIME_REPORT").is_some_and(|v| v == "1");
-    if !parsed.expanded_cli_args.iter().any(|arg| arg == "-ftime-report") {
-        return requested;
-    }
-    let mut options = true;
-    let mut operand = false;
-    parsed.expanded_cli_args.retain(|arg| {
-        if operand || !options {
-            operand = false;
-            return true;
-        }
-        match arg.as_str() {
-            "--" => options = false,
-            "-ftime-report" => {
-                requested = true;
-                return false;
-            }
-            // A path, macro, depfile target, or forwarded argument may itself
-            // be named -ftime-report. It must survive daemon forwarding verbatim.
-            "-o" | "--output-file" | "-MF" | "-MT" | "-MQ" | "-I" | "-iquote" | "-isystem"
-            | "-idirafter" | "-include" | "--include" | "-D" | "-U" | "-L" | "-l" | "-B"
-            | "--ptxas" | "-Xcompiler" | "--compiler-options" | "-Xlinker" | "--linker-options"
-            | "-Xpreprocessor" | "-Xptxas" => operand = true,
-            _ => {}
-        }
-        true
-    });
-    requested
+/// The unified driver accepts ng-only `-f` switches as inert pass-throughs.
+/// Find them in its already-expanded command line, skipping option operands
+/// and positional files. Never *remove* anything from the forwarded argv:
+/// deleting a value here can turn the next option into an operand on the daemon.
+pub(crate) fn driver_options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)> {
+    let mut args = args.iter().map(String::as_str);
+    std::iter::from_fn(move || {
+        let arg = args.next()?;
+        let operand = match arg {
+            "--" => return None,
+            "-o" | "--output-file" | "-MF" | "-MT" | "-MQ" | "-x" | "-I" | "-iquote" | "-isystem"
+            | "-cxx-isystem" | "-idirafter" | "-include" | "--include" | "-D" | "-U" | "-L" | "-l" | "-B"
+            | "--include-path" | "--system-include" | "--define-macro" | "--undefine-macro"
+            | "--ptxas" | "-Xassembler" | "-Xcompiler" | "--compiler-options" | "-Xlinker" | "--linker-options"
+            | "-Xpreprocessor" | "-Xptxas" | "--ptxas-options" | "-Xfatbin" | "--fatbin-options"
+            | "-Xcudafe" | "-Xcicc" | "-Xnvlink" | "--nvlink-options" | "--library-path" | "--library"
+            | "-ccbin" | "--compiler-bindir" | "--keep-dir" | "-keep-dir" | "--socket" | "--daemon-sock"
+            | "--param" | "-param" | "-isysroot" | "-imacros" | "-aux-info" | "--diag-suppress"
+            | "-diag-suppress" | "--diag_suppress" | "-diag_suppress" | "-e" | "-u" | "-T" | "-z"
+            | "-rpath" | "--rpath" | "-rpath-link" | "--rpath-link" | "-soname" | "--soname"
+            | "--dynamic-linker" | "-dynamic-linker" | "--sysroot" | "--entry" | "-init" | "--init"
+            | "-fini" | "--fini" | "--undefined" | "--script" | "--Map" | "--version-script"
+            | "--dynamic-list" | "--retain-symbols-file" | "--symbol-ordering-file" | "--exclude-libs"
+            | "-target" | "--target" | "-std" | "--std" | "-rdc" | "--relocatable-device-code"
+            | "-gencode" | "--generate-code" | "-arch" | "--gpu-architecture" | "--cuda-gpu-arch"
+            | "--window-ms" | "--daemon-window-ms" | "--max-batch" | "--daemon-max-batch" | "--threads"
+            | "--unresolved-symbols" | "--base-addr" | "--veneer-range" | "-optf" | "--options-file" => args.next(),
+            _ => None,
+        };
+        Some((arg, operand))
+    })
+    .fuse()
+}
+
+pub(crate) fn has_time_report_flag(parsed: &ParsedCommand) -> bool {
+    parsed
+        .expanded_cli_args
+        .iter()
+        .any(|arg| arg == "-ftime-report")
+        && driver_options(&parsed.expanded_cli_args).any(|(arg, _)| arg == "-ftime-report")
+}
+
+fn time_report_requested(parsed: &ParsedCommand) -> bool {
+    std::env::var_os("GPUCC_TIME_REPORT").is_some_and(|v| v == "1") || has_time_report_flag(parsed)
+}
+
+// Only the contiguous prefix emitted by encode_to_synthetic_args is metadata.
+// A dependency target, filename or other operand may start with the same text.
+pub(crate) fn split_driver_env(argv: &[String]) -> (Vec<String>, DriverEnv) {
+    let end = argv.len().min(1)
+        + argv
+            .iter()
+            .skip(1)
+            .take_while(|s| s.starts_with("--__gpucc-env-"))
+            .count();
+    let (mut args, env) = DriverEnv::strip_from_synthetic_args(&argv[..end]);
+    args.extend_from_slice(&argv[end..]);
+    (args, env.unwrap_or_else(DriverEnv::from_process_env))
 }
 
 /// Parse a full multi-call driver `argv` (including `argv[0]`), returning either an early query
@@ -694,8 +720,7 @@ fn take_time_report(parsed: &mut ParsedCommand) -> bool {
 pub fn parse_driver_argv(
     argv: &[String],
 ) -> Result<Result<NgDriverInvocation, DriverEarlyOutcome>, String> {
-    let (clean_argv, encoded_env) = DriverEnv::strip_from_synthetic_args(argv);
-    let env = encoded_env.unwrap_or_else(DriverEnv::from_process_env);
+    let (clean_argv, env) = split_driver_env(argv);
     parse_driver_argv_with_env_and_cwd(&clean_argv, &env, None)
 }
 
@@ -706,7 +731,7 @@ pub fn parse_driver_argv_with_env_and_cwd(
     env: &DriverEnv,
     cwd: Option<&Path>,
 ) -> Result<Result<NgDriverInvocation, DriverEarlyOutcome>, String> {
-    let mut parsed = match parse_driver_command_with_env_and_cwd(argv, env, cwd)
+    let parsed = match parse_driver_command_with_env_and_cwd(argv, env, cwd)
         .map_err(|e| e.to_string())?
     {
         DriverParseOutcome::ExpandResponseParams(expanded) => {
@@ -848,7 +873,7 @@ pub fn parse_driver_argv_with_env_and_cwd(
     let symbolic = map_link_symbolic(h.symbolic);
 
     Ok(Ok(NgDriverInvocation {
-        time_report: take_time_report(&mut parsed),
+        time_report: time_report_requested(&parsed),
         parsed,
         icf,
         symbolic,
@@ -1209,7 +1234,7 @@ pub fn invocation_from_legacy_options(opts: &crate::NgBuildOptions) -> NgDriverI
     let symbolic = map_link_symbolic(parsed.hosted.symbolic);
 
     NgDriverInvocation {
-        time_report: take_time_report(&mut parsed),
+        time_report: time_report_requested(&parsed),
         parsed,
         icf: opts.icf,
         symbolic,

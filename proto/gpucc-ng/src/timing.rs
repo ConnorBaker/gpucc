@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 
 use gpucc_preproc::HeaderCacheStats;
 
-/// Elapsed wall time in microseconds, including zeroes for phases not run. Within a
-/// phase, parallel TUs count only once. Different phases can overlap during a parallel
-/// compile-and-link, so percentages are relative to wall time, not additive CPU time.
+/// Wall time in microseconds, including zeroes for phases not run. Concurrent
+/// TUs in the same phase count once. Intervals shared by different phases are
+/// divided equally among those phases, so the six timings never exceed elapsed
+/// wall time. Uninstrumented work (I/O, queueing, etc.) remains unattributed.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct PhaseTimings {
     pub preproc_us: u64,
@@ -111,7 +112,9 @@ impl fmt::Display for PhaseTimings {
             ("5. Codegen+ELF", self.codegen_elf_us),
             ("6. Link", self.link_us),
         ] {
-            let percent = 100.0 * us as f64 / self.total_wall_us.max(1) as f64;
+            // Round down at display precision so the rows cannot add up to >100%.
+            let hundredths = 10_000 * u128::from(us) / u128::from(self.total_wall_us.max(1));
+            let percent = hundredths as f64 / 100.0;
             writeln!(f, "{label:<18} {us:>12} µs {percent:>7.2}%")?;
         }
         writeln!(
@@ -144,79 +147,118 @@ impl fmt::Display for PhaseTimings {
     }
 }
 
-/// Measure the union of active intervals for a phase. Lock only at the two
-/// boundaries, never while doing work (including nested Rayon work).
-#[derive(Default)]
-pub(crate) struct WallPhase(Mutex<Intervals>);
-
-#[derive(Default)]
-struct Intervals {
-    active: usize,
-    start: Option<Instant>,
-    elapsed: Duration,
+#[derive(Clone, Copy)]
+pub(crate) enum Phase {
+    Preproc,
+    TokenNorm,
+    FrontendMir,
+    InlineAsm,
+    CodegenElf,
+    Link,
 }
 
-impl WallPhase {
-    pub fn start(&self) -> impl Drop + '_ {
-        struct Guard<'a>(&'a Mutex<Intervals>);
-        impl Drop for Guard<'_> {
-            fn drop(&mut self) {
-                let mut phase = self.0.lock().unwrap();
-                phase.active -= 1;
-                if phase.active == 0 {
-                    let interval = phase.start.take().unwrap().elapsed();
-                    phase.elapsed += interval;
+const PHASES: usize = 6;
+
+// All workers for one invocation share a single timeline. Account the interval
+// since the last boundary before changing the set of active phases. Never hold
+// the lock across actual compiler work (including nested Rayon work).
+struct Intervals {
+    last: Instant,
+    active: [usize; PHASES],
+    elapsed: [Duration; PHASES],
+}
+
+impl Intervals {
+    fn new(start: Instant) -> Self {
+        Self {
+            last: start,
+            active: [0; PHASES],
+            elapsed: [Duration::ZERO; PHASES],
+        }
+    }
+
+    fn account_until(&mut self, now: Instant) {
+        let count = self.active.iter().filter(|&&n| n != 0).count();
+        if count != 0 {
+            let share = (now - self.last) / count as u32;
+            for (elapsed, &workers) in self.elapsed.iter_mut().zip(&self.active) {
+                if workers != 0 {
+                    *elapsed += share;
                 }
             }
         }
-        let mut phase = self.0.lock().unwrap();
-        phase.start.get_or_insert_with(Instant::now);
-        phase.active += 1;
-        Guard(&self.0)
+        self.last = now;
     }
 
-    fn micros(&self) -> u64 {
-        let phase = self.0.lock().unwrap();
-        debug_assert_eq!(phase.active, 0);
-        phase.elapsed.as_micros() as u64
+    fn micros(&self, phase: Phase) -> u64 {
+        self.elapsed[phase as usize].as_micros() as u64
     }
 }
 
 pub(crate) struct PhaseClock {
     start: Instant,
-    pub preproc: WallPhase,
-    pub token_norm: WallPhase,
-    pub frontend_mir: WallPhase,
-    pub inline_asm: WallPhase,
-    pub codegen_elf: WallPhase,
-    pub link: WallPhase,
+    intervals: Mutex<Intervals>,
     pub stats: PhaseTimings,
 }
 
 impl PhaseClock {
     pub fn new() -> Self {
+        let start = Instant::now();
         Self {
-            start: Instant::now(),
-            preproc: WallPhase::default(),
-            token_norm: WallPhase::default(),
-            frontend_mir: WallPhase::default(),
-            inline_asm: WallPhase::default(),
-            codegen_elf: WallPhase::default(),
-            link: WallPhase::default(),
+            start,
+            intervals: Mutex::new(Intervals::new(start)),
             stats: PhaseTimings::default(),
         }
     }
 
+    pub fn start(&self, phase: Phase) -> impl Drop + '_ {
+        struct Guard<'a>(&'a Mutex<Intervals>, Phase);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut intervals = self.0.lock().unwrap();
+                intervals.account_until(Instant::now());
+                intervals.active[self.1 as usize] -= 1;
+            }
+        }
+        let mut intervals = self.intervals.lock().unwrap();
+        intervals.account_until(Instant::now());
+        intervals.active[phase as usize] += 1;
+        Guard(&self.intervals, phase)
+    }
+
     pub fn finish(self) -> PhaseTimings {
+        let phases = self.intervals.into_inner().unwrap();
+        debug_assert_eq!(phases.active, [0; PHASES]);
         PhaseTimings {
             total_wall_us: self.start.elapsed().as_micros() as u64,
-            preproc_us: self.preproc.micros(),
-            token_norm_us: self.token_norm.micros(),
-            frontend_mir_us: self.frontend_mir.micros(),
-            inline_asm_us: self.inline_asm.micros(),
-            codegen_elf_us: self.codegen_elf.micros(),
-            link_us: self.link.micros(),
+            preproc_us: phases.micros(Phase::Preproc),
+            token_norm_us: phases.micros(Phase::TokenNorm),
+            frontend_mir_us: phases.micros(Phase::FrontendMir),
+            inline_asm_us: phases.micros(Phase::InlineAsm),
+            codegen_elf_us: phases.micros(Phase::CodegenElf),
+            link_us: phases.micros(Phase::Link),
             ..self.stats
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_phases_share_wall_time_independently_of_worker_count() {
+        let start = Instant::now();
+        let mut timeline = Intervals::new(start);
+        timeline.account_until(start + Duration::from_micros(10)); // idle
+        timeline.active[Phase::FrontendMir as usize] = 3;
+        timeline.account_until(start + Duration::from_micros(30));
+        timeline.active[Phase::CodegenElf as usize] = 1;
+        timeline.account_until(start + Duration::from_micros(60));
+        timeline.active[Phase::FrontendMir as usize] = 0;
+        timeline.account_until(start + Duration::from_micros(70));
+        assert_eq!(timeline.micros(Phase::FrontendMir), 20 + 15);
+        assert_eq!(timeline.micros(Phase::CodegenElf), 15 + 10);
+        assert_eq!(timeline.micros(Phase::Link), 0);
     }
 }

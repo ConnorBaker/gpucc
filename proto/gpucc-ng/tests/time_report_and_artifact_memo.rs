@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "../../gpucc-codegen/tests/common/mod.rs"]
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use gpucc_driver::{
     CoalescerClient, CompileRequest, CompileResponse, ContentDigest128, DaemonCliOptions,
-    DriverEnv, TargetArch, parse_fatbin_container,
+    DriverEnv, TargetArch, extract_rdc_info_from_elf_object, parse_fatbin_container,
 };
 use gpucc_ng::daemon::{GPUCC_SOCKET_ENV, ResidentDaemonHandle, start_resident_daemon};
-use gpucc_ng::run_driver_argv;
+use gpucc_ng::{PhaseTimings, run_driver_argv};
 
 // Serialize daemon starts (including Vulkan warmup) and wall-time measurements.
 static LOCK: Mutex<()> = Mutex::new(());
@@ -42,6 +45,7 @@ impl Scratch {
             .env_remove(GPUCC_SOCKET_ENV)
             .env_remove("GPUCC_TIME_REPORT")
             .env_remove("GPUCC_DRIVER_PERSONA")
+            .env_remove("PTXAS")
             .env("NIX_CC_WRAPPER_FLAGS_SET", "1");
         cmd
     }
@@ -282,6 +286,23 @@ int main(void) { return A + B; }
         .unwrap();
     assert!(out.status.success() && out.stderr.is_empty());
     assert!(out.stdout.starts_with(b"-ftime-report:"));
+    for flag in [
+        "--sysroot",
+        "--ptxas-options",
+        "--compiler-bindir",
+        "-Xnvlink",
+    ] {
+        let out = dir
+            .command()
+            .args(["-M", flag, "-ftime-report", "test.c"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{flag}: {out:?}"
+        );
+        assert!(out.stdout.starts_with(b"test.o:"));
+    }
     fs::write(dir.0.join("-ftime-report"), "int n;\n").unwrap();
     let out = dir
         .command()
@@ -441,6 +462,16 @@ fn daemon_memo_invalidation_depfiles_and_report() {
         assert!(!timed.diagnostics.contains("Artifact memo"));
     }
     assert_eq!(daemon.metrics().memo_hits, 2);
+    for args in [
+        &["-DFOO=2"][..],
+        &["-dlink", "-c", "-DFOO=2"],
+        &["-c", "--target=spirv64", "-DFOO=2"],
+    ] {
+        let res = CoalescerClient::compile(sock, &dir.request("test.c", args)).unwrap();
+        assert_ne!(res.exit_code, 0, "{args:?}");
+        assert!(res.output_bytes.is_empty());
+    }
+    assert_eq!(daemon.metrics().memo_hits, 2);
     let repeated = compile(&["-c", "-DFOO=2", "-fPIC"]);
     assert_eq!(pic.output_bytes, repeated.output_bytes);
     assert_eq!(daemon.metrics().memo_hits, 3);
@@ -486,6 +517,251 @@ fn daemon_memo_invalidation_depfiles_and_report() {
 }
 
 #[test]
+fn memo_distinguishes_host_codegen_flags_and_driver_personas() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Scratch::new("flags");
+    fs::write(
+        dir.0.join("flags.cpp"),
+        "int data = 7; int value() { return data; }\n",
+    )
+    .unwrap();
+    let daemon = dir.daemon();
+    // Keep the source, expanded tokens and client-supplied wave digest fixed.
+    // Some switches are parsed but don't yet affect ELF. A miss must still
+    // occur, and the artifact must match the independent local pipeline.
+    let variants: &[&[&str]] = &[
+        &[],
+        &["--target=x86_64-linux-gnu"],
+        &["--target=x86_64-linux-musl"],
+        &["-target", "x86_64-unknown-linux-gnu"],
+        &["-O0"],
+        &["-O3"],
+        &["-march=armv8-a"],
+        &["-mcpu=generic"],
+        &["-mno-avx"],
+        &["-fPIE"],
+        &["-fPIC"],
+        &["-fno-pic"],
+        &["-fasm"],
+        &["-fno-asm"],
+        &["-fno-integrated-as"],
+        &["-Wa,--noexecstack"],
+        &["-Xassembler", "--noexecstack"],
+        &["-Xassembler", "--execstack"],
+        &["-Xcompiler=-fno-asm"],
+        &["-fvisibility=default"],
+        &["-fvisibility=hidden"],
+        &["-ffunction-sections"],
+        &["-fdata-sections"],
+        &["-fno-exceptions"],
+        &["-fno-rtti"],
+        &["-funwind-tables"],
+        &["-fno-unwind-tables"],
+        &["-fasynchronous-unwind-tables"],
+        &["-fno-asynchronous-unwind-tables"],
+        &[
+            "-Xcompiler",
+            "-fno-unwind-tables,-fno-asynchronous-unwind-tables",
+        ],
+        &["--driver-mode=gcc"],
+        &["--driver-mode=g++"],
+        &["--driver-mode=nvcc"],
+        &["-x", "c++"],
+    ];
+    let mut unexpected_hits = Vec::new();
+    for flags in variants {
+        let req = dir.request("flags.cpp", &[&["-c"][..], *flags].concat());
+        let hits = daemon.metrics().memo_hits;
+        let first = rpc(daemon.socket_path(), &req);
+        if daemon.metrics().memo_hits != hits {
+            unexpected_hits.push(flags);
+        }
+        let local = dir
+            .command()
+            .args(["--freestanding", "-c"])
+            .args(*flags)
+            .args(["flags.cpp", "-o", "local.o"])
+            .output()
+            .unwrap();
+        assert!(local.status.success(), "{flags:?}: {local:?}");
+        assert_eq!(
+            first.output_bytes,
+            fs::read(dir.0.join("local.o")).unwrap(),
+            "{flags:?}"
+        );
+        let hits = daemon.metrics().memo_hits;
+        let warm = rpc(daemon.socket_path(), &req);
+        assert_eq!(warm.output_bytes, first.output_bytes, "{flags:?}");
+        assert_eq!(daemon.metrics().memo_hits, hits + 1, "{flags:?}");
+    }
+    let mut env_req = dir.request("flags.cpp", &["-c"]);
+    env_req
+        .argv
+        .retain(|arg| arg != "--__gpucc-env-nix-wrapped=1");
+    env_req
+        .argv
+        .insert(1, "--__gpucc-env-nix-cflags=-fno-unwind-tables".into());
+    let hits = daemon.metrics().memo_hits;
+    rpc(daemon.socket_path(), &env_req);
+    assert_eq!(daemon.metrics().memo_hits, hits);
+    rpc(daemon.socket_path(), &env_req);
+    assert_eq!(daemon.metrics().memo_hits, hits + 1);
+    assert!(
+        unexpected_hits.is_empty(),
+        "aliased flags: {unexpected_hits:?}"
+    );
+}
+
+#[test]
+fn warm_client_rebuilds_explicit_depfile_and_writes_renamed_object() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Scratch::new("depfile");
+    fs::write(dir.0.join("foo.c"), "#include \"n.h\"\nint x = N;\n").unwrap();
+    fs::write(dir.0.join("n.h"), "#define N 7\n").unwrap();
+    let daemon = dir.daemon();
+    for (hits, dep, target_flag, target, object, expected) in [
+        (0, "a.d", "-MT", "a.o", "a.o", "a.o"),
+        (1, "b.d", "-MT", "b.o", "b.o", "b.o"),
+        (2, "c.d", "-MQ", "some obj.o", "c.o", "some\\ obj.o"),
+    ] {
+        let out = dir
+            .command()
+            .env(GPUCC_SOCKET_ENV, daemon.socket_path())
+            .args([
+                "--freestanding",
+                "-MD",
+                "-MF",
+                dep,
+                target_flag,
+                target,
+                "-c",
+                "foo.c",
+                "-o",
+                object,
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(daemon.metrics().memo_hits, hits);
+        assert_eq!(
+            fs::read_to_string(dir.0.join(dep)).unwrap(),
+            format!("{expected}: foo.c n.h\n")
+        );
+        let bytes = fs::read(dir.0.join(object)).unwrap();
+        assert!(bytes.starts_with(b"\x7fELF"));
+        assert_eq!(bytes, fs::read(dir.0.join("a.o")).unwrap());
+    }
+    for (i, target) in [
+        "-ftime-report",
+        "-fno-asm",
+        "--__gpucc-env-persona=nvcc",
+        "--__gpucc-ng-timings-v1",
+        "--__gpucc-internal-daemon-shutdown",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let out = dir
+            .command()
+            .env(GPUCC_SOCKET_ENV, daemon.socket_path())
+            .args([
+                "--freestanding",
+                "-MD",
+                "-MF",
+                "odd.d",
+                "-MT",
+                target,
+                "-c",
+                "foo.c",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+            "{out:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("odd.d")).unwrap(),
+            format!("{target}: foo.c n.h\n")
+        );
+        assert_eq!(daemon.metrics().memo_hits, 3 + i as u64);
+    }
+    // This looks like a timing switch, but is the operand of --include-path.
+    // The daemon must see the original argv, including the following -c.
+    let out = dir
+        .command()
+        .env(GPUCC_SOCKET_ENV, daemon.socket_path())
+        .args([
+            "--freestanding",
+            "--include-path",
+            "-ftime-report",
+            "-c",
+            "foo.c",
+            "-o",
+            "d.o",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success() && out.stdout.is_empty() && out.stderr.is_empty(),
+        "{out:?}"
+    );
+    assert_eq!(daemon.metrics().memo_hits, 8);
+    assert_eq!(
+        fs::read(dir.0.join("d.o")).unwrap(),
+        fs::read(dir.0.join("a.o")).unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(dir.0.join("a.d")).unwrap(),
+        "a.o: foo.c n.h\n"
+    );
+}
+
+#[test]
+fn parallel_link_and_empty_timing_reports_are_bounded() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let empty = PhaseTimings::default();
+    assert_eq!(empty.million_tokens_per_second(), 0.0);
+    let text = empty.to_string();
+    assert!(!text.contains("NaN") && !text.contains("inf"));
+    let dir = Scratch::new("parallel");
+    let mut argv = vec![
+        "gpucc-ng".into(),
+        "--freestanding".into(),
+        "-ftime-report".into(),
+    ];
+    for i in 0..8 {
+        let src = dir.0.join(format!("p{i}.c"));
+        let mut body = String::new();
+        for j in 0..(i + 1) * 10 {
+            body.push_str(&format!(
+                "int calc_{i}_{j}(int n) {{ return n * n + {j}; }}\n"
+            ));
+        }
+        if i == 0 {
+            body.push_str("int main(void) { return calc_0_0(0); }\n");
+        }
+        fs::write(&src, body).unwrap();
+        argv.push(src.to_string_lossy().into_owned());
+    }
+    argv.extend([
+        "-o".into(),
+        dir.0.join("linked").to_string_lossy().into_owned(),
+    ]);
+    let report = run_driver_argv(&argv).unwrap().unwrap();
+    assert_eq!(report.compiled_source_tus, 8);
+    let t = report.phase_timings;
+    assert!(t.preproc_us > 0 && t.frontend_mir_us > 0 && t.codegen_elf_us > 0 && t.link_us > 0);
+    let sum = t.preproc_us
+        + t.token_norm_us
+        + t.frontend_mir_us
+        + t.inline_asm_us
+        + t.codegen_elf_us
+        + t.link_us;
+    assert!(sum <= t.total_wall_us, "{t}");
+}
+
+#[test]
 fn raw_text_and_device_modes_do_not_alias() {
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = Scratch::new("modes");
@@ -493,11 +769,24 @@ fn raw_text_and_device_modes_do_not_alias() {
     let compile =
         |src: &str, args: &[&str]| rpc(daemon.socket_path(), &dir.request(src, args)).output_bytes;
     let mut hits = 0;
-    for (src, body) in [("text.i", "int x = 1;"), ("asm.s", ".data\n.long 1\n")] {
+    for (src, body) in [
+        ("text.i", "int x = 1;"),
+        ("text.ii", "int x = 1;"),
+        ("asm.s", ".data\n.long 1\n"),
+        ("asm.S", "#define N 1\n.data\n.long N\n"),
+    ] {
         fs::write(dir.0.join(src), body).unwrap();
         let obj = compile(src, &["-c"]);
         assert_eq!(obj, compile(src, &["-c"]));
         hits += 1;
+        let other_arch = if TargetArch::host_default() == TargetArch::AArch64 {
+            "--target=x86_64"
+        } else {
+            "--target=aarch64"
+        };
+        assert_ne!(obj, compile(src, &["-c", other_arch]));
+        assert!(compile(src, &["-c", "-fPIC"]).starts_with(b"\x7fELF"));
+        assert_eq!(daemon.metrics().memo_hits, hits);
         fs::write(dir.0.join(src), body.replace('1', "2")).unwrap();
         assert_ne!(obj, compile(src, &["-c"]));
         assert_eq!(daemon.metrics().memo_hits, hits);
@@ -512,13 +801,20 @@ fn raw_text_and_device_modes_do_not_alias() {
         &["-ptx"][..],
         &["-S", "--target=nvptx64"],
         &["-fatbin"],
+        &["-ptx", "-gencode=arch=compute_89,code=sm_89"],
         &["-c"],
+        &["-c", "--cuda-host-only"],
+        &["-c", "-fgpu-rdc"],
+        &["-c", "--cuda-device-only"],
     ] {
         let out = compile(src, args);
         assert_eq!(daemon.metrics().memo_hits, hits, "{args:?}");
         match args[0] {
             "-ptx" | "-S" => assert!(String::from_utf8_lossy(&out).contains(".entry")),
             "-fatbin" => assert!(!parse_fatbin_container(&out).unwrap().is_empty()),
+            _ if args.contains(&"--cuda-device-only") => {
+                assert!(!parse_fatbin_container(&out).unwrap().is_empty())
+            }
             _ => assert!(out.starts_with(b"\x7fELF")),
         }
         assert_eq!(out, compile(src, args));
@@ -539,16 +835,446 @@ fn raw_text_and_device_modes_do_not_alias() {
         hits += 1;
         assert_eq!(daemon.metrics().memo_hits, hits);
     }
-    if std::env::var_os("GPUCC_PURE_SANDBOX").is_none()
-        && let Some(ptxas) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-            .map(|dir| dir.join("ptxas"))
-            .find(|path| path.is_file())
-    {
+    if let Some(ptxas) = common::try_ptxas() {
         let opts = ["-cubin", "--ptxas", ptxas.to_str().unwrap()];
         let cubin = compile(src, &opts);
         assert!(cubin.starts_with(b"\x7fELF"));
         assert_eq!(daemon.metrics().memo_hits, hits);
         assert_eq!(compile(src, &opts), cubin);
         assert_eq!(daemon.metrics().memo_hits, hits + 1);
+    }
+}
+
+#[test]
+fn mutable_assembler_replacement_and_failure_never_serve_stale_cubins() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(shell) = common::host_tool("sh") else {
+        return;
+    };
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Scratch::new("assembler");
+    fs::write(dir.0.join("k.cu"), "__global__ void k() {}\n").unwrap();
+    let daemon = dir.daemon();
+    let req = dir.request("k.cu", &["-cubin", "--ptxas", "./ptxas"]);
+    let tool = dir.0.join("ptxas");
+    let install = |payload: &str| {
+        // `ptxas -arch sm_90 input.ptx -o output.cubin`
+        fs::write(&tool, format!("#!{}\n{payload}\n", shell.display())).unwrap();
+        fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    install(r#"printf first > "$5""#);
+    assert_eq!(rpc(daemon.socket_path(), &req).output_bytes, b"first");
+    assert_eq!(rpc(daemon.socket_path(), &req).output_bytes, b"first");
+    install(r#"printf other > "$5""#);
+    assert_eq!(rpc(daemon.socket_path(), &req).output_bytes, b"other");
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o644)).unwrap();
+    assert_ne!(
+        CoalescerClient::compile(daemon.socket_path(), &req)
+            .unwrap()
+            .exit_code,
+        0
+    );
+    install("exit 1");
+    for _ in 0..2 {
+        let res = CoalescerClient::compile(daemon.socket_path(), &req).unwrap();
+        assert_ne!(res.exit_code, 0);
+        assert!(res.output_bytes.is_empty());
+    }
+    assert_eq!(daemon.metrics().memo_hits, 1);
+    install(r#"printf first > "$5""#);
+    assert_eq!(rpc(daemon.socket_path(), &req).output_bytes, b"first");
+    assert_eq!(daemon.metrics().memo_hits, 2);
+
+    // Successful assemblers can still issue warnings. Those diagnostics
+    // must be independent of banners, timing records and artifact bytes.
+    install(r#"printf 'ptxas warning: %s' "$3" >&2; printf cubin > "$5""#);
+    let local = dir
+        .command()
+        .args([
+            "--freestanding",
+            "-cubin",
+            "--ptxas",
+            "./ptxas",
+            "k.cu",
+            "-o",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(local.status.success());
+    assert_eq!(local.stdout, b"cubin");
+    assert_eq!(local.stderr, b"ptxas warning: <input.ptx>\n");
+    for _ in 0..2 {
+        let response = rpc(daemon.socket_path(), &req);
+        assert_eq!(response.output_bytes, local.stdout);
+        assert_eq!(response.diagnostics.as_bytes(), local.stderr);
+    }
+    assert_eq!(daemon.metrics().memo_hits, 3);
+
+    // Change the tool between computing the key and publishing the result.
+    // Restoring the old script must actually execute it, not find stale output.
+    if let Some(mv) = common::host_tool("mv") {
+        let replacement = format!(r#"{} replacement "$0"; printf moving > "$5""#, mv.display());
+        install(&replacement);
+        fs::write(dir.0.join("replacement"), "replaced").unwrap();
+        assert_eq!(rpc(daemon.socket_path(), &req).output_bytes, b"moving");
+        assert_eq!(fs::read(&tool).unwrap(), b"replaced");
+        install(&replacement);
+        fs::write(dir.0.join("replacement"), "replaced").unwrap();
+        assert_eq!(rpc(daemon.socket_path(), &req).output_bytes, b"moving");
+        assert_eq!(fs::read(&tool).unwrap(), b"replaced");
+        assert_eq!(daemon.metrics().memo_hits, 3);
+    }
+}
+
+#[test]
+fn binary_and_ptx_stdout_are_byte_exact_on_local_and_warm_timed_calls() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Scratch::new("stdout");
+    fs::write(dir.0.join("src.c"), "int value(void) { return 42; }\n").unwrap();
+    fs::write(dir.0.join("src.cu"), "__global__ void kernel() {}\n").unwrap();
+    fs::write(dir.0.join("src.s"), ".data\n.long 42\n").unwrap();
+    let daemon = dir.daemon();
+    for (i, args) in [
+        &["-c", "src.c"][..],
+        &["-c", "src.s"],
+        &["-S", "--target=nvptx64", "src.cu"],
+        &["-ptx", "src.cu"],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let local = dir
+            .command()
+            .args(*args)
+            .args(["-o", "out"])
+            .output()
+            .unwrap();
+        assert!(
+            local.status.success() && local.stderr.is_empty(),
+            "{local:?}"
+        );
+        let golden = fs::read(dir.0.join("out")).unwrap();
+        assert!(!golden.is_empty());
+        for (routed, timed) in [(false, true), (true, false), (true, true)] {
+            let mut cmd = dir.command();
+            if routed {
+                cmd.env(GPUCC_SOCKET_ENV, daemon.socket_path());
+            }
+            if timed {
+                cmd.arg("-ftime-report");
+            }
+            let output = cmd.args(*args).args(["-o", "-"]).output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, golden, "{args:?}, routed={routed}");
+            assert!(!dir.0.join("-").exists());
+            if timed {
+                check_table(&output);
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr).contains("Artifact memo: hit"),
+                    routed
+                );
+            } else {
+                assert!(output.stderr.is_empty());
+            }
+        }
+        assert_eq!(daemon.metrics().memo_hits, i as u64 + 1);
+    }
+}
+
+#[test]
+fn rdc_callbacks_and_assembly_file_symbols_follow_the_logical_input() {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Scratch::new("paths");
+    let daemon = dir.daemon();
+    // Hosted (not freestanding) CUDA emits registration code and a path-derived
+    // __nv_module_id. Two spellings can even name the same physical file.
+    fs::write(
+        dir.0.join("kernel.cu"),
+        "__global__ void k() {} int host() { return 1; }\n",
+    )
+    .unwrap();
+    // A path-looking literal must not prevent __FILE__ remapping, and a
+    // literal from a header must not itself be rewritten as __FILE__.
+    fs::write(
+        dir.0.join("symbol.S"),
+        format!(
+            ".file __FILE__\n.data\n.ascii \"{}/constant\"\n",
+            dir.0.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("literal.h"),
+        format!(".ascii \"{}/keep\"\n", dir.0.display()),
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("included.S"),
+        ".file __FILE__\n.data\n#include \"literal.h\"\n",
+    )
+    .unwrap();
+    let mut ids = Vec::new();
+    let mut hits = 0;
+    for src in [
+        "kernel.cu",
+        "./kernel.cu",
+        "symbol.S",
+        "./symbol.S",
+        "included.S",
+    ] {
+        let flags = if src.ends_with(".cu") {
+            &["-c", "-fgpu-rdc"][..]
+        } else {
+            &["-c"][..]
+        };
+        let mut req = dir.request(src, flags);
+        req.argv.retain(|a| a != "--freestanding");
+        let cold = rpc(daemon.socket_path(), &req);
+        assert_eq!(daemon.metrics().memo_hits, hits);
+        let local = dir
+            .command()
+            .args(flags)
+            .args([src, "-o", "local.o"])
+            .output()
+            .unwrap();
+        assert!(local.status.success(), "{local:?}");
+        assert_eq!(cold.output_bytes, fs::read(dir.0.join("local.o")).unwrap());
+        let hit = rpc(daemon.socket_path(), &req);
+        hits += 1;
+        assert_eq!(daemon.metrics().memo_hits, hits);
+        assert_eq!(cold.output_bytes, hit.output_bytes);
+        if src.ends_with(".cu") {
+            let rdc = extract_rdc_info_from_elf_object(&hit.output_bytes)
+                .unwrap()
+                .unwrap();
+            let id = rdc.module_id.unwrap();
+            assert_eq!(id, gpucc_ir::cuda_abi::deterministic_cuda_module_id(src));
+            assert_eq!(
+                rdc.register_callbacks,
+                [format!("__gpucc_register_rdc{id}")]
+            );
+            ids.push(id);
+        } else {
+            let elf = common::parse_elf64(&hit.output_bytes);
+            let files: Vec<_> = elf
+                .symbols
+                .iter()
+                .filter(|s| s.sym_type == 4)
+                .map(|s| s.name.as_str())
+                .collect();
+            assert_eq!(files, [src]);
+        }
+    }
+    assert_ne!(ids[0], ids[1]);
+}
+
+#[test]
+fn warm_warnings_depfile_modes_and_permissions_follow_the_client() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Scratch::new("warnings");
+    for sub in ["src", "inc", "sys"] {
+        fs::create_dir(dir.0.join(sub)).unwrap();
+    }
+    fs::write(
+        dir.0.join("src/t.c"),
+        "#include <user.h>\n#include <system.h>\n#warning current\nint n = N;\n",
+    )
+    .unwrap();
+    fs::write(dir.0.join("inc/user.h"), "#warning from header\n").unwrap();
+    fs::write(dir.0.join("sys/system.h"), "#define N 7\n").unwrap();
+    let daemon = dir.daemon();
+    let run = |routed, args: &[&str]| {
+        let mut cmd = dir.command();
+        if routed {
+            cmd.env(GPUCC_SOCKET_ENV, daemon.socket_path());
+        }
+        let out = cmd
+            .args(["-c", "-Iinc", "-isystem", "sys", "src/t.c"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        out
+    };
+    let local = run(false, &["-MD", "-MF", "local.d", "-o", "local.o"]);
+    assert_eq!(
+        String::from_utf8(local.stderr.clone()).unwrap(),
+        "inc/user.h:1: warning: from header\nsrc/t.c:3: warning: current\n"
+    );
+    let cold = run(true, &["-MD", "-MF", "cold.d", "-o", "cold.o"]);
+    assert_eq!(cold.stderr, local.stderr);
+    assert_eq!(
+        fs::read_to_string(dir.0.join("cold.d")).unwrap(),
+        "cold.o: src/t.c inc/user.h sys/system.h\n"
+    );
+    for name in ["t.o", "t.d"] {
+        let path = dir.0.join(name);
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::hard_link(&path, dir.0.join(format!("old-{name}"))).unwrap();
+    }
+    let warm = run(true, &["-MMD"]);
+    assert_eq!(daemon.metrics().memo_hits, 1);
+    assert_eq!(warm.stderr, local.stderr);
+    assert!(warm.stdout.is_empty() && cold.stdout.is_empty());
+    assert_eq!(
+        fs::read_to_string(dir.0.join("t.d")).unwrap(),
+        "t.o: src/t.c inc/user.h\n"
+    );
+    assert_eq!(
+        fs::read(dir.0.join("t.o")).unwrap(),
+        fs::read(dir.0.join("local.o")).unwrap()
+    );
+    for suffix in ["o", "d"] {
+        let mode = |stem| {
+            fs::metadata(dir.0.join(format!("{stem}.{suffix}")))
+                .unwrap()
+                .mode()
+        };
+        assert_eq!(mode("t"), mode("cold"));
+        assert_eq!(mode("t"), mode("local"));
+        assert_eq!(mode("t") & 0o111, 0);
+        assert_eq!(
+            fs::read(dir.0.join(format!("old-t.{suffix}"))).unwrap(),
+            b"old"
+        );
+    }
+    let to_stdout = run(
+        true,
+        &[
+            "-MD", "-MF", "-", "-MT", "literal", "-MQ", "a b.o", "-o", "out.o",
+        ],
+    );
+    assert_eq!(daemon.metrics().memo_hits, 2);
+    assert_eq!(
+        to_stdout.stdout,
+        b"literal a\\ b.o: src/t.c inc/user.h sys/system.h\n"
+    );
+    assert_eq!(to_stdout.stderr, local.stderr);
+    assert!(!dir.0.join("-").exists());
+    // Same expanded tokens and source locations, different non-fatal diagnostic.
+    fs::write(
+        dir.0.join("src/t.c"),
+        "#include <user.h>\n#include <system.h>\n#warning changed\nint n = N;\n",
+    )
+    .unwrap();
+    let changed = run(true, &[]);
+    assert_eq!(changed.stderr, run(false, &[]).stderr);
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("warning: changed"));
+    assert_eq!(daemon.metrics().memo_hits, 2);
+    assert_eq!(run(true, &[]).stderr, changed.stderr);
+    assert_eq!(daemon.metrics().memo_hits, 3);
+    assert!(run(true, &["-w"]).stderr.is_empty());
+}
+
+#[test]
+fn concurrent_clients_own_their_reports_even_if_the_server_env_opts_in() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    // Keep the server process environment separate from the parent test suite.
+    const CHILD: &str = "GPUCC_TEST_TIMED_SERVER_CHILD";
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os(CHILD).is_none() {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .env("GPUCC_TIME_REPORT", "1")
+            .args([
+                "--exact",
+                "concurrent_clients_own_their_reports_even_if_the_server_env_opts_in",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("phase timing report"));
+        return;
+    }
+    let dir = Scratch::new("concurrent");
+    fs::write(dir.0.join("input.c"), "int f(void) { return 7; }\n").unwrap();
+    fs::write(dir.0.join("bad.c"), "#error broken\n").unwrap();
+    let daemon = start_resident_daemon(&DaemonCliOptions {
+        socket_path: Some(dir.0.join("ng.sock")),
+        window_ms: Some(20),
+        max_batch: Some(16),
+    })
+    .unwrap();
+    let sock = daemon.socket_path();
+    let plain = rpc(sock, &dir.request("input.c", &["-c"]));
+    assert!(plain.diagnostics.is_empty());
+    let barrier = Barrier::new(8);
+    thread::scope(|scope| {
+        for i in 0..8 {
+            let (dir, barrier, artifact) = (&dir, &barrier, &plain.output_bytes);
+            scope.spawn(move || {
+                let mut cmd = dir.command();
+                cmd.env(GPUCC_SOCKET_ENV, sock).args([
+                    "--freestanding",
+                    "-c",
+                    "input.c",
+                    "-o",
+                    "-",
+                ]);
+                match i % 4 {
+                    0 => {
+                        cmd.arg("-ftime-report");
+                    }
+                    1 => {
+                        cmd.env("GPUCC_TIME_REPORT", "1");
+                    }
+                    2 => {
+                        cmd.env("GPUCC_TIME_REPORT", "0");
+                    }
+                    _ => {}
+                }
+                if i >= 4 {
+                    cmd.arg("-v");
+                }
+                barrier.wait();
+                let out = cmd.output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                assert_eq!(&out.stdout, artifact);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert!(!stderr.contains('\x1e'));
+                assert_eq!(stderr.contains("version"), i >= 4, "{stderr}");
+                if i % 4 < 2 {
+                    check_table(&out);
+                    assert!(stderr.contains("Artifact memo: hit"));
+                } else {
+                    assert!(!stderr.contains("phase timing report"));
+                    assert_eq!(stderr.is_empty(), i < 4);
+                }
+            });
+        }
+    });
+    let metrics = daemon.metrics();
+    assert_eq!(metrics.memo_hits, 8);
+    assert!(
+        metrics
+            .coalescer
+            .waves
+            .iter()
+            .any(|wave| wave.tu_sources.len() > 1)
+    );
+    for timed in [false, true] {
+        let mut cmd = dir.command();
+        if timed {
+            cmd.env("GPUCC_TIME_REPORT", "1");
+        }
+        let out = cmd
+            .env(GPUCC_SOCKET_ENV, sock)
+            .args(["-c", "bad.c"])
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(err.contains("broken") && !err.contains('\x1e'));
+        assert_eq!(
+            err.matches("phase timing report").count(),
+            usize::from(timed)
+        );
     }
 }
