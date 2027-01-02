@@ -20,9 +20,8 @@
 //!      resolves every relative input/include/output/depfile path strictly against `Path::new(&req.cwd)`
 //!      **without ever mutating process-global `std::env::set_current_dir`**.
 //!    - Preprocesses all TUs in the wave in parallel (`std::thread::scope`) over `Arc<HeaderCache>`.
-//!    - Runs a single-submit coalesced `HybridBackend::fused_lex_dyck_multi_tu_wave` (`7.7–12.8 GB/s`
-//!      `FusedFrontendOptions::LEX_DYCK` fast mode) across preprocessed TUs when `wave_tus >= 2`
-//!      or `total_bytes >= backend.fused_wave_gpu_min_grain()`.
+//!    - Resolves memo hits first and retains one `gpu_parse_frontend_wave` across all
+//!      normalized misses, borrowing each lane directly during Stage 3.
 //!    - Compiles all valid TUs in parallel (`std::thread::scope`) over `&*backend`, isolating any
 //!      parse/preprocess/type/assembly error strictly to the broken TU while sibling TUs succeed.
 //! 3. **Transparent `GPUCC_SOCKET` Client Routing**:
@@ -34,7 +33,6 @@
 mod memo;
 
 use std::any::Any;
-use std::borrow::Cow;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -62,6 +60,7 @@ use gpucc_ir::{FrontendOptions, TargetArch as IrTargetArch};
 use gpucc_preproc::{HeaderCache, HeaderCacheStats, PpTokenKind};
 
 use self::memo::{ArtifactMemo, artifact_key};
+use crate::parse_wave::{WaveInput, WaveTu};
 use crate::timing::{Phase, PhaseClock, PhaseTimings};
 use crate::toolchain::{
     CwdPathMapper, DriverEarlyOutcome, NgDriverInvocation, has_time_report_flag,
@@ -121,9 +120,15 @@ pub fn resolve_daemon_socket_path(explicit: Option<&Path>) -> PathBuf {
 pub struct ResidentDaemonMetrics {
     pub coalescer: CoalescerMetrics,
     pub header_cache: HeaderCacheStats,
+    /// Wave totals include the fused lex/delimiter stages inside parse
+    /// submissions. `backend().stats()` is the raw HAL snapshot (dispatches
+    /// but no generic fused-wave accounting for those submissions).
     pub hal: BackendStatsSnapshot,
     pub fused_prescan_waves: u64,
     pub fused_prescan_bytes: u64,
+    pub parse_queue_submits: u64,
+    pub parse_tokens: u64,
+    pub cir_tus: u64,
     /// Successful Stage 3 requests, including artifact memo hits.
     pub compiled_tus: u64,
     pub memo_hits: u64,
@@ -133,6 +138,9 @@ pub struct ResidentDaemonMetrics {
 struct DaemonState {
     fused_prescan_waves: AtomicU64,
     fused_prescan_bytes: AtomicU64,
+    parse_queue_submits: AtomicU64,
+    parse_tokens: AtomicU64,
+    cir_tus: AtomicU64,
     compiled_tus: AtomicU64,
     memo_hits: AtomicU64,
     memo: ArtifactMemo,
@@ -168,12 +176,27 @@ impl ResidentDaemonHandle {
             .as_ref()
             .map(CoalescerServerHandle::metrics)
             .unwrap_or_default();
+        let fused_prescan_waves = self.state.fused_prescan_waves.load(Ordering::Relaxed);
+        let fused_prescan_bytes = self.state.fused_prescan_bytes.load(Ordering::Relaxed);
+        let parse_queue_submits = self.state.parse_queue_submits.load(Ordering::Relaxed);
+        // The HAL currently records only vkCmdDispatch for ParseWave. Account
+        // for its lex + delimiter work once here, on both CPU and GPU routes.
+        // Don't count warmup, memo hits or empty inputs, or infer dispatches
+        // from wave size; queue_submits is the actual device count.
+        let mut hal = self.backend.stats();
+        hal.fused_waves += fused_prescan_waves;
+        hal.fused_lex_dyck_waves += fused_prescan_waves;
+        hal.fused_source_bytes += fused_prescan_bytes;
+        hal.fused_gpu_waves += parse_queue_submits;
         ResidentDaemonMetrics {
             coalescer,
             header_cache: self.header_cache.stats(),
-            hal: self.backend.stats(),
-            fused_prescan_waves: self.state.fused_prescan_waves.load(Ordering::Relaxed),
-            fused_prescan_bytes: self.state.fused_prescan_bytes.load(Ordering::Relaxed),
+            hal,
+            fused_prescan_waves,
+            fused_prescan_bytes,
+            parse_queue_submits,
+            parse_tokens: self.state.parse_tokens.load(Ordering::Relaxed),
+            cir_tus: self.state.cir_tus.load(Ordering::Relaxed),
             compiled_tus: self.state.compiled_tus.load(Ordering::Relaxed),
             memo_hits: self.state.memo_hits.load(Ordering::Relaxed),
         }
@@ -265,11 +288,8 @@ pub fn start_resident_daemon(opts: &DaemonCliOptions) -> Result<ResidentDaemonHa
     let header_cache = Arc::new(HeaderCache::new());
     let backend = select_backend_with(HalConfig::default(), SelectionEnv::from_process_env());
     if backend.is_vulkan() {
-        // Pre-warm the Vulkan 1.4 zero-copy `UnifiedBuffer` SlabPools (`raw_slab`, `states_slab`,
-        // `meta_slab`, `sum_slab`) at daemon startup so even Wave #1 incurs zero `vkAllocateMemory`
-        // / `vkMapMemory` latency, then reset telemetry counters cleanly to zero.
-        let warm_buf = [b' '; 65_536];
-        let _ = backend.fused_lex_dyck_multi_tu_wave(&[&warm_buf[..32_768], &warm_buf[32_768..]]);
+        // Compile the parse shaders outside the first client's critical path.
+        backend.gpu_parse_frontend_wave(&[b"int warm;", b"int f(void){return 0;}"])?;
         backend.reset_stats();
     }
     let backend = Arc::new(backend);
@@ -503,12 +523,24 @@ struct ParsedDaemonJob {
 struct PreprocessedDaemonJob {
     job: ParsedDaemonJob,
     tu: PreprocessedTuEntry,
-    prescan_len: usize,
     depfile_bytes: Option<Vec<u8>>,
     clock: PhaseClock,
     resolved_ptxas: Option<PathBuf>,
     effective_pic: bool,
     memo_key: Option<memo::ArtifactKey>,
+}
+
+// Stage 1 (including normalization) runs in the per-client panic boundary.
+// Key the memo on the exact inputs to normalization so warm hits skip it
+// entirely, and so a malformed sibling cannot prevent a warm reply.
+struct PreparedJob {
+    ready: PreprocessedDaemonJob,
+    stage: PreparedStage,
+}
+enum PreparedStage {
+    PreprocessOnly,
+    MemoHit((Vec<u8>, usize)),
+    Wave(WaveInput),
 }
 
 impl ParsedDaemonJob {
@@ -538,31 +570,6 @@ impl ParsedDaemonJob {
             Err(e) => format_tu_error(&self.prog_name, Some(&diagnostics), &e),
         }
     }
-}
-
-/// The HAL wave API takes one contiguous byte slice per TU. Only stage bytes when a
-/// wave qualifies; borrow preprocessed files directly and release scratch before codegen.
-fn prescan_inputs(jobs: &[PreprocessedDaemonJob], min_grain: usize) -> Vec<Cow<'_, [u8]>> {
-    let inputs = jobs.iter().filter(|job| !job.tu.kind.is_assembly());
-    let mut eligible = inputs.clone();
-    let Some(first) = eligible.next() else {
-        return Vec::new();
-    };
-    if first.prescan_len < min_grain && eligible.next().is_none() {
-        return Vec::new();
-    }
-    inputs
-        .map(|job| {
-            if job.tu.preproc_tokens.is_none() {
-                return Cow::Borrowed(job.tu.raw_preproc_text.as_bytes());
-            }
-            let mut bytes = Vec::with_capacity(job.prescan_len);
-            for chunk in job.tu.prescan_chunks() {
-                bytes.extend_from_slice(chunk.as_bytes());
-            }
-            Cow::Owned(bytes)
-        })
-        .collect()
 }
 
 fn parse_single_daemon_request(
@@ -780,7 +787,7 @@ fn execute_coalesced_wave(
     // to each client's `req.cwd` over `daemon_pool` (isolated from any caller global `rayon` pool)
     // with per-client `catch_unwind` so a panic in one TU never aborts sibling TUs in the wave!
     let before = header_cache.stats();
-    let preproc_outcomes: Vec<Result<PreprocessedDaemonJob, (usize, TuCompileResult)>> =
+    let preproc_outcomes: Vec<Result<PreparedJob, (usize, TuCompileResult)>> =
         run_in_daemon_pool(daemon_pool, || {
             active_reqs
                 .into_par_iter()
@@ -790,7 +797,31 @@ fn execute_coalesced_wave(
                         #[cfg(test)]
                         maybe_trigger_test_panic(1, &req.source_path);
                         match parse_single_daemon_request(req_idx, req) {
-                            Ok(job) => preprocess_daemon_job(job, header_cache),
+                            Ok(job) => {
+                                let mut ready = preprocess_daemon_job(job, header_cache)?;
+                                let parsed = &ready.job.inv.parsed;
+                                let stage =
+                                    if parsed.preprocess_only || parsed.depfile.preprocess_only {
+                                        PreparedStage::PreprocessOnly
+                                    } else if let Some(artifact) = memo_lookup(&mut ready, state) {
+                                        PreparedStage::MemoHit(artifact)
+                                    } else {
+                                        match WaveInput::prepare(&ready.tu, &ready.clock) {
+                                            Ok(input) => PreparedStage::Wave(input),
+                                            Err(e) => {
+                                                return Err((
+                                                    req_idx,
+                                                    ready.job.result(
+                                                        Err(e),
+                                                        ready.depfile_bytes,
+                                                        ready.clock,
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    };
+                                Ok(PreparedJob { ready, stage })
+                            }
                             Err(early_or_err) => Err((req_idx, early_or_err)),
                         }
                     })) {
@@ -817,39 +848,48 @@ fn execute_coalesced_wave(
         pragma_once_skips: after.pragma_once_skips - before.pragma_once_skips,
         include_guard_skips: after.include_guard_skips - before.include_guard_skips,
     };
+    let mut inputs = Vec::with_capacity(preproc_outcomes.len());
     let mut ready_jobs: Vec<PreprocessedDaemonJob> = Vec::with_capacity(preproc_outcomes.len());
     for outcome in preproc_outcomes {
         match outcome {
-            Ok(mut ready) => {
+            Ok(PreparedJob { mut ready, stage }) => {
                 ready.clock.stats.header_cache = cache_delta;
                 let req_idx = ready.job.req_idx;
-                // Early completion for `-M` / `-MM` depfile-only or `-E` preprocess-only requests.
-                let parsed = &ready.job.inv.parsed;
-                if parsed.depfile.enabled && parsed.depfile.preprocess_only {
-                    let out_bytes =
-                        if parsed.depfile.output_file.is_none() && parsed.output.is_none() {
-                            ready.depfile_bytes.clone().unwrap_or_default()
+                let output = match stage {
+                    PreparedStage::PreprocessOnly => {
+                        let parsed = &ready.job.inv.parsed;
+                        if parsed.depfile.enabled && parsed.depfile.preprocess_only {
+                            let bytes = if parsed.depfile.output_file.is_none()
+                                && parsed.output.is_none()
+                            {
+                                ready.depfile_bytes.clone().unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            (bytes, 0)
                         } else {
-                            Vec::new()
-                        };
-                    final_results[req_idx] = Some(ready.job.result(
-                        Ok((out_bytes, 0)),
-                        ready.depfile_bytes,
-                        ready.clock,
-                    ));
-                } else if parsed.preprocess_only {
-                    let mut text = ready.tu.raw_preproc_text;
-                    if !text.is_empty() && !text.ends_with('\n') {
-                        text.push('\n');
+                            let mut text = ready.tu.raw_preproc_text;
+                            if !text.is_empty() && !text.ends_with('\n') {
+                                text.push('\n');
+                            }
+                            (text.into_bytes(), 0)
+                        }
                     }
-                    final_results[req_idx] = Some(ready.job.result(
-                        Ok((text.into_bytes(), 0)),
-                        ready.depfile_bytes,
-                        ready.clock,
-                    ));
-                } else {
-                    ready_jobs.push(ready);
-                }
+                    PreparedStage::MemoHit(hit) => {
+                        state.compiled_tus.fetch_add(1, Ordering::Relaxed);
+                        hit
+                    }
+                    PreparedStage::Wave(input) => {
+                        inputs.push(input);
+                        ready_jobs.push(ready);
+                        continue;
+                    }
+                };
+                final_results[req_idx] = Some(ready.job.result(
+                    Ok(output),
+                    ready.depfile_bytes,
+                    ready.clock,
+                ));
             }
             Err((req_idx, err_res)) => {
                 final_results[req_idx] = Some(err_res);
@@ -858,21 +898,32 @@ fn execute_coalesced_wave(
     }
 
     if !ready_jobs.is_empty() {
-        // Stage 2: Coalesced multi-TU `fused_lex_dyck_multi_tu_wave` prescan (`7.7–12.8 GB/s`
-        // `LEX_DYCK` fast mode) on the resident `HybridBackend` whenever `wave_tus >= 2` or
-        // `total_bytes >= gpu_min_grain`.
+        // Stage 2: one submission, indexed like ready_jobs. Empty assembly
+        // lanes keep subsequent indices stable. Never fall back on GPU error.
+        let wave_inputs: Vec<_> = inputs.iter().map(|input| input.source.as_bytes()).collect();
+        let parse_wave = {
+            let _timers: Vec<_> = ready_jobs
+                .iter()
+                .filter(|j| !j.tu.kind.is_assembly())
+                .map(|j| j.clock.start(Phase::FrontendMir))
+                .collect();
+            run_in_daemon_pool(daemon_pool, || {
+                backend.gpu_parse_frontend_wave(&wave_inputs)
+            })
+        };
+        if let Ok(wave) = &parse_wave
+            && wave.report.source_bytes != 0
         {
-            let inputs = prescan_inputs(&ready_jobs, backend.fused_wave_gpu_min_grain());
-            if !inputs.is_empty()
-                && let Ok(wave) = backend.fused_lex_dyck_multi_tu_wave(
-                    &inputs.iter().map(Cow::as_ref).collect::<Vec<_>>(),
-                )
-            {
-                state.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
-                state
-                    .fused_prescan_bytes
-                    .fetch_add(wave.report.total_source_bytes as u64, Ordering::Relaxed);
-            }
+            state.fused_prescan_waves.fetch_add(1, Ordering::Relaxed);
+            state
+                .fused_prescan_bytes
+                .fetch_add(wave.report.source_bytes as u64, Ordering::Relaxed);
+            state
+                .parse_tokens
+                .fetch_add(wave.report.token_count as u64, Ordering::Relaxed);
+            state
+                .parse_queue_submits
+                .fetch_add(u64::from(wave.report.queue_submits), Ordering::Relaxed);
         }
 
         // Stage 3: Parallel per-TU compilation to `.o` (or `-fsyntax-only` / PTX / fatbin / cubin)
@@ -881,14 +932,14 @@ fn execute_coalesced_wave(
         let outer_workers = ready_jobs.len().min(hw_threads).max(1);
         let inner_cpu_threads = (hw_threads / outer_workers).max(1);
         let per_tu_cpu = ParallelCpuBackend::with_threads(inner_cpu_threads);
-        let gpu_lex_grain = backend.grain().lex_endo16;
-        let use_hal_for_single = ready_jobs.len() == 1;
+        let use_hal = backend.is_vulkan() || ready_jobs.len() == 1;
 
         let compiled_outcomes: Vec<(usize, TuCompileResult)> =
             run_in_daemon_pool(daemon_pool, || {
                 ready_jobs
                     .into_par_iter()
-                    .map(|ready| {
+                    .enumerate()
+                    .map(|(tu_idx, ready)| {
                         let req_idx = ready.job.req_idx;
                         let prog_name = ready.job.prog_name.clone();
                         let banner = ready.job.inv.verbose_banner.clone();
@@ -896,12 +947,18 @@ fn execute_coalesced_wave(
                         let res = match panic::catch_unwind(AssertUnwindSafe(|| {
                             #[cfg(test)]
                             maybe_trigger_test_panic(3, &src_label);
-                            let use_hal = use_hal_for_single
-                                || (backend.is_vulkan() && ready.prescan_len >= gpu_lex_grain);
-                            if use_hal {
-                                compile_daemon_job(ready, &**backend, state)
-                            } else {
-                                compile_daemon_job(ready, &per_tu_cpu, state)
+                            let lane = parse_wave
+                                .as_ref()
+                                .map_err(Clone::clone)
+                                .and_then(|wave| inputs[tu_idx].lane(wave, tu_idx));
+                            match lane {
+                                Ok(view) if use_hal => {
+                                    compile_daemon_job(ready, view, &**backend, state)
+                                }
+                                Ok(view) => compile_daemon_job(ready, view, &per_tu_cpu, state),
+                                Err(e) => {
+                                    ready.job.result(Err(e), ready.depfile_bytes, ready.clock)
+                                }
                             }
                         })) {
                             Ok(res) => res,
@@ -996,7 +1053,6 @@ fn preprocess_daemon_job(
     job.diagnostics = std::mem::take(&mut tu.diagnostics);
     Ok(PreprocessedDaemonJob {
         job,
-        prescan_len: tu.prescan_chunks().map(str::len).sum(),
         tu,
         depfile_bytes,
         clock,
@@ -1006,11 +1062,7 @@ fn preprocess_daemon_job(
     })
 }
 
-fn compile_daemon_job<B: ComputeBackend>(
-    mut ready: PreprocessedDaemonJob,
-    backend: &B,
-    state: &DaemonState,
-) -> TuCompileResult {
+fn memo_lookup(ready: &mut PreprocessedDaemonJob, state: &DaemonState) -> Option<(Vec<u8>, usize)> {
     if let Some(key) = ready.memo_key
         && key.still_current(ready.resolved_ptxas.as_deref())
     {
@@ -1020,13 +1072,20 @@ fn compile_daemon_job<B: ComputeBackend>(
         if let Some(artifact) = hit {
             state.memo_hits.fetch_add(1, Ordering::Relaxed);
             ready.clock.stats.memo_hit = true;
-            return ready
-                .job
-                .result(Ok(artifact), ready.depfile_bytes, ready.clock);
+            return Some(artifact);
         }
     }
+    None
+}
+
+fn compile_daemon_job<B: ComputeBackend>(
+    mut ready: PreprocessedDaemonJob,
+    lane: WaveTu<'_>,
+    backend: &B,
+    state: &DaemonState,
+) -> TuCompileResult {
     let mut tool_diagnostics = String::new();
-    let result = compile_artifact(&ready, backend, &mut tool_diagnostics);
+    let result = compile_artifact(&ready, lane, backend, &mut tool_diagnostics, state);
     if let (Some(key), Ok((bytes, images))) = (ready.memo_key, &result)
         && key.still_current(ready.resolved_ptxas.as_deref())
     {
@@ -1040,8 +1099,10 @@ fn compile_daemon_job<B: ComputeBackend>(
 
 fn compile_artifact<B: ComputeBackend>(
     ready: &PreprocessedDaemonJob,
+    lane: WaveTu<'_>,
     backend: &B,
     tool_diagnostics: &mut String,
+    state: &DaemonState,
 ) -> Result<(Vec<u8>, usize), String> {
     let parsed = &ready.job.inv.parsed;
     let h = &parsed.hosted;
@@ -1052,6 +1113,11 @@ fn compile_artifact<B: ComputeBackend>(
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
+    if h.syntax_only && lane.uses_cir(&ready.tu) {
+        lane.compile(&ready.tu, ir_arch, &fe_opts, backend, &ready.clock)?;
+        state.cir_tus.fetch_add(1, Ordering::Relaxed);
+        return Ok((Vec::new(), 0));
+    }
     if h.syntax_only {
         validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend, &ready.clock)?;
         return Ok((Vec::new(), 0));
@@ -1081,9 +1147,11 @@ fn compile_artifact<B: ComputeBackend>(
         .map(|(bytes, images, _)| (bytes, images));
     }
 
-    compile_single_tu_object(
+    let use_cir = lane.uses_cir(&ready.tu);
+    let result = compile_single_tu_object(
         &ready.tu,
         0,
+        use_cir.then_some(lane),
         ir_arch,
         host_elf_arch,
         &fe_opts,
@@ -1094,7 +1162,11 @@ fn compile_artifact<B: ComputeBackend>(
         assembler,
         backend,
         &ready.clock,
-    )
+    );
+    if use_cir && result.is_ok() {
+        state.cir_tus.fetch_add(1, Ordering::Relaxed);
+    }
+    result
 }
 
 // ============================================================================
@@ -1439,7 +1511,7 @@ mod tests {
     }
 
     #[test]
-    fn daemon_ingests_tokens_and_only_stages_eligible_prescans() {
+    fn daemon_ingests_tokens_and_prepares_normalized_lanes() {
         let cache = Arc::new(HeaderCache::new());
         cache.insert_virtual_file(
             "/client/test.c",
@@ -1462,11 +1534,10 @@ int n = 1+PLUS 2;
                 .logical_name
                 .ends_with("test.h")
         );
-        assert_eq!(c.prescan_len, expected.len());
-        assert!(prescan_inputs(std::slice::from_ref(&c), c.prescan_len + 1).is_empty());
+        let lane = WaveInput::prepare(&c.tu, &c.clock).unwrap();
         assert_eq!(
-            prescan_inputs(std::slice::from_ref(&c), c.prescan_len)[0].as_ref(),
-            expected
+            lane.source,
+            "const char *file = \"test.c\";\nint n = 1+ + 2;\n"
         );
 
         let deps = preprocess(&cache, "test.c", &["-M"]);
@@ -1479,11 +1550,33 @@ int n = 1+PLUS 2;
         assert_eq!(asm.tu.raw_preproc_text, ".text\n.globl main\n");
         assert!(asm.tu.preproc_tokens.is_none());
         let text = preprocess(&cache, "text.i", &["-c"]);
-        let jobs = [c, asm, text];
-        let inputs = prescan_inputs(&jobs, usize::MAX);
-        assert_eq!(inputs.len(), 2);
-        assert_eq!(inputs[0].as_ref(), expected);
-        assert!(matches!(inputs[1], Cow::Borrowed(b"int raw;\n")));
+        assert!(
+            WaveInput::prepare(&asm.tu, &asm.clock)
+                .unwrap()
+                .source
+                .is_empty()
+        );
+        assert_eq!(
+            WaveInput::prepare(&text.tu, &text.clock).unwrap().source,
+            "int raw;\n"
+        );
+    }
+
+    fn compile_test_job(mut ready: PreprocessedDaemonJob, state: &DaemonState) -> TuCompileResult {
+        if let Some(hit) = memo_lookup(&mut ready, state) {
+            return ready.job.result(Ok(hit), ready.depfile_bytes, ready.clock);
+        }
+        let input = match WaveInput::prepare(&ready.tu, &ready.clock) {
+            Ok(input) => input,
+            Err(e) => return ready.job.result(Err(e), ready.depfile_bytes, ready.clock),
+        };
+        let wave = gpucc_vk::cpu_parse_frontend_wave(&[input.source.as_bytes()]).unwrap();
+        compile_daemon_job(
+            ready,
+            input.lane(&wave, 0).unwrap(),
+            &gpucc_algebra::SequentialBackend,
+            state,
+        )
     }
 
     #[test]
@@ -1496,7 +1589,7 @@ int n = 1+PLUS 2;
             let mut ready = preprocess(&cache, "probe.c", &["-c", "-ftime-report"]);
             ready.job.timings_record = true;
             let t0 = Instant::now();
-            let mut reply = compile_daemon_job(ready, &gpucc_algebra::SequentialBackend, &state);
+            let mut reply = compile_test_job(ready, &state);
             let wall = t0.elapsed();
             assert_eq!(reply.exit_code, 0, "{}", reply.diagnostics);
             let (t, images) = PhaseTimings::take_record(&mut reply.diagnostics).unwrap();
@@ -1549,11 +1642,7 @@ int n = 1+PLUS 2;
             let header = format!("#line 77 \"virtual.h\"\n{broken}\n");
             cache.insert_virtual_file("/client/bad.h", header.as_bytes());
             let job = preprocess(&cache, source, &[mode]);
-            let result = compile_daemon_job(
-                job,
-                &gpucc_algebra::SequentialBackend,
-                &DaemonState::default(),
-            );
+            let result = compile_test_job(job, &DaemonState::default());
             assert_ne!(result.exit_code, 0);
             assert!(
                 result

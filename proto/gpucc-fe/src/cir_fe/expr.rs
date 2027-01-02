@@ -1,0 +1,685 @@
+use super::*;
+
+fn assign(w: &str) -> Option<AssignOp> {
+    use AssignOp::*;
+    Some(match w {
+        "=" => Assign,
+        "+=" => AddAssign,
+        "-=" => SubAssign,
+        "*=" => MulAssign,
+        "/=" => DivAssign,
+        "%=" => RemAssign,
+        "&=" => BitAndAssign,
+        "|=" => BitOrAssign,
+        "^=" => BitXorAssign,
+        "<<=" => ShlAssign,
+        ">>=" => ShrAssign,
+        _ => return None,
+    })
+}
+fn binary(w: &str) -> Option<Op> {
+    use Op::*;
+    Some(match w {
+        "+" => Add,
+        "-" => Sub,
+        "*" => Mul,
+        "/" => Div,
+        "%" => Rem,
+        "&" => BitAnd,
+        "|" => BitOr,
+        "^" => BitXor,
+        "<<" => Shl,
+        ">>" => Shr,
+        "==" => Eq,
+        "!=" => Ne,
+        "<" => Lt,
+        "<=" => Le,
+        ">" => Gt,
+        ">=" => Ge,
+        "&&" => LogicalAnd,
+        "||" => LogicalOr,
+        "," => Comma,
+        _ => return None,
+    })
+}
+fn prefix(w: &str) -> Option<U> {
+    Some(match w {
+        "+" => U::Plus,
+        "-" => U::Neg,
+        "!" => U::LogicalNot,
+        "~" => U::BitNot,
+        "*" => U::Deref,
+        "&" => U::AddrOf,
+        "++" => U::PreInc,
+        "--" => U::PreDec,
+        "__real" | "__real__" => U::ComplexReal,
+        "__imag" | "__imag__" => U::ComplexImag,
+        _ => return None,
+    })
+}
+
+struct Chain {
+    value: ExprId,
+    before: Vec<StmtId>,
+    height: usize,
+}
+impl Chain {
+    fn new(value: ExprId) -> Self {
+        Self {
+            value,
+            before: vec![],
+            height: 0,
+        }
+    }
+}
+
+impl<B: ComputeBackend> Parser<'_, B> {
+    pub(super) fn expr(&mut self, lo: usize, hi: usize) -> Result<ExprId> {
+        let id = self.build(lo, hi)?;
+        self.synth(id)
+    }
+
+    /// Walk the GPU Cartesian forest restricted to [lo, hi). Skip grouping
+    /// delimiters (no active key); all links are local to the wave's TU.
+    /// A subtree may contain adjacent declaration tokens outside the interval.
+    fn root(&self, lo: usize, hi: usize, hint: u32) -> Option<usize> {
+        let inside = |j: u32| (lo..hi).contains(&(j as usize));
+        let mut root = if inside(hint) {
+            hint as usize
+        } else {
+            let mut p = lo;
+            while p < hi && self.v.nodes[p].aux == NONE {
+                p += 1;
+            }
+            if p == hi {
+                return None;
+            }
+            p
+        };
+        for _ in lo..hi {
+            let parent = self.v.nodes[root].parent;
+            if !inside(parent) {
+                return Some(root);
+            }
+            root = parent as usize;
+        }
+        None
+    }
+
+    /// When no C semantic reclassification is needed, reduce the actual ANSV
+    /// subtrees, not just their binding powers. Use a flat post-order worklist
+    /// so left spines require no parser recursion.
+    pub(super) fn build(&mut self, mut lo: usize, mut hi: usize) -> Result<ExprId> {
+        // A run of redundant grouping parentheses has no CIR node and needs
+        // no recursion, even for machine-generated expressions.
+        while lo < hi
+            && self.word(lo) == "("
+            && self.v.match_idx[lo] as usize == hi - 1
+            && self.word(lo + 1) != "{"
+        {
+            lo += 1;
+            hi -= 1;
+        }
+        if lo >= hi {
+            return Err(self.err(lo, "expected expression"));
+        }
+        if hi == lo + 1 {
+            let mut pos = lo;
+            return self.operand(&mut pos, hi);
+        }
+        self.enter(lo)?;
+        let first = self.contextual.partition_point(|&i| i < lo);
+        let contextual = self.contextual.get(first).is_some_and(|&i| i < hi);
+        let mut work = vec![(lo, hi, NONE)];
+        let mut values: Vec<Chain> = vec![];
+        while let Some((l, h, hint)) = work.pop() {
+            if l == h {
+                let right = values.pop().unwrap();
+                let left = values.pop().unwrap();
+                let combined = if assign(self.word(l)).is_some() {
+                    let lhs = self.finish_chain(left, l);
+                    let mut chain = self.shorten(right, l)?;
+                    chain.value = self.infix(lhs, chain.value, l)?;
+                    chain.height += 1;
+                    chain
+                } else {
+                    let rhs = self.finish_chain(right, l);
+                    let mut chain = self.shorten(left, l)?;
+                    chain.value = self.infix(chain.value, rhs, l)?;
+                    chain.height += 1;
+                    chain
+                };
+                values.push(combined);
+                continue;
+            }
+            if !contextual
+                && let Some(r) = self.root(l, h, hint)
+                && r > l
+                && r + 1 < h
+            {
+                let node = self.v.nodes[r];
+                if self.v.parent_open[r] == self.v.parent_open[l]
+                    && self.v.depth[r] == self.v.depth[l]
+                    && (1..=14).contains(&node.aux)
+                    && node.aux != 3
+                    && (binary(self.word(r)).is_some() || assign(self.word(r)).is_some())
+                {
+                    work.push((r, r, NONE));
+                    work.push((r + 1, h, node.right_child));
+                    work.push((l, r, node.left_child));
+                    continue;
+                }
+            }
+            let mut i = l;
+            let id = if h == l + 1 {
+                self.operand(&mut i, h)?
+            } else {
+                self.bind(&mut i, h, 1)?
+            };
+            if i != h {
+                return Err(self.err(i, format!("unexpected `{}` in expression", self.word(i))));
+            }
+            values.push(Chain::new(id));
+        }
+        self.nesting -= 1;
+        Ok(self.finish_chain(values.pop().unwrap(), lo))
+    }
+    /// The GPU parser itself handles unbounded spines; the current public
+    /// CIR checker and nanopasses are recursive. Seal long evaluated spines
+    /// into a *flat* statement list, leaving lazy rhs operands inside their
+    /// own branches. Never reassociate floating point, overflow or effects.
+    fn shorten(&mut self, mut chain: Chain, at: usize) -> Result<Chain> {
+        if chain.height < 16 {
+            return Ok(chain);
+        }
+        let init = self.synth(chain.value)?;
+        let span = self.span(at);
+        let ty = self.t.unqualified(self.a.expr(init).ty);
+        if !expr_has_side_effects(&self.a, &self.t, init)
+            && let Ok(v) = CirConstEval::new(&self.t, &self.a).eval_expr(init)
+            && let Some(raw) = v.raw_bits()
+            && (self.t.is_arithmetic(ty) || self.t.is_bool(ty))
+        {
+            chain.value = self.value(
+                if self.t.is_float(ty) {
+                    E::FloatLit(raw)
+                } else {
+                    E::IntLit(raw)
+                },
+                ty,
+                at,
+            );
+        } else if !self.t.is_void(ty) {
+            let var = self.a.fresh_temp_var("spine", ty, span);
+            chain.before.push(self.a.push_stmt(
+                S::VarDecl {
+                    var,
+                    init: Some(init),
+                },
+                span,
+            ));
+            chain.value = self.raw(E::VarRef(var), at);
+        } else {
+            chain.before.push(self.a.push_stmt(S::Expr(init), span));
+            chain.value = self.int(0, at);
+        }
+        chain.height = 0;
+        Ok(chain)
+    }
+    fn finish_chain(&mut self, chain: Chain, at: usize) -> ExprId {
+        if chain.before.is_empty() {
+            return chain.value;
+        }
+        let body = self.a.push_stmt_slice(&chain.before);
+        let body = self.a.push_stmt(
+            S::Scope {
+                body,
+                cleanups: CleanupSlice::EMPTY,
+            },
+            self.span(at),
+        );
+        self.raw(
+            E::StmtExpr {
+                body,
+                result: Some(chain.value),
+            },
+            at,
+        )
+    }
+    fn infix(&mut self, lhs: ExprId, mut rhs: ExprId, at: usize) -> Result<ExprId> {
+        let kind = if let Some(op) = assign(self.word(at)) {
+            if op == AssignOp::Assign {
+                let ty = self.ty(lhs)?;
+                if matches!(self.kind(ty), T::Enum(_)) {
+                    rhs = self.cast(rhs, self.t.unqualified(ty), at)?;
+                }
+            }
+            E::Assign { op, lhs, rhs }
+        } else {
+            let op = binary(self.word(at)).ok_or_else(|| self.err(at, "expected operator"))?;
+            E::Binary { op, lhs, rhs }
+        };
+        Ok(self.raw(kind, at))
+    }
+    /// Resolve context-sensitive keys locally, e.g. `(T)*p` vs `(x)*y`,
+    /// the full-expression middle arm of `?:`, or C `<` marked as an angle.
+    fn bind(&mut self, i: &mut usize, end: usize, min: u32) -> Result<ExprId> {
+        self.enter(*i)?;
+        let operand = self.operand(i, end)?;
+        let mut chain = Chain::new(operand);
+        while *i < end {
+            let at = *i;
+            let tok = self.v.tokens[at];
+            let node = self.v.nodes[at];
+            let prec = if node.aux == 16 || node.aux == NONE || tok.flags & GpuToken::ANGLE != 0 {
+                precedence(tok.kind)
+            } else {
+                node.aux
+            };
+            if prec < min {
+                break;
+            }
+            if self.word(at) == "?" {
+                chain = self.shorten(chain, at)?;
+                let mut lhs = chain.value;
+                let colon = self.until(at + 1, end, &[":"]);
+                if colon == end {
+                    return Err(self.err(at, "missing `:` in conditional"));
+                }
+                let mut tmp = None;
+                let then_expr = if colon == at + 1 && self.opts.gnu_extensions {
+                    let ty = self.ty(lhs)?;
+                    let var = self.a.fresh_temp_var("cond", ty, self.span(at));
+                    tmp = Some((var, lhs));
+                    lhs = self.raw(E::VarRef(var), at);
+                    lhs
+                } else {
+                    self.build(at + 1, colon)?
+                };
+                *i = colon + 1;
+                let else_expr = self.bind(i, end, 3)?;
+                lhs = self.raw(
+                    E::Select {
+                        cond: lhs,
+                        then_expr,
+                        else_expr,
+                    },
+                    at,
+                );
+                if let Some((tmp_var, init)) = tmp {
+                    lhs = self.raw(
+                        E::LetTmp {
+                            tmp_var,
+                            init,
+                            body: lhs,
+                        },
+                        at,
+                    );
+                }
+                chain.value = lhs;
+                chain.height += 1;
+                continue;
+            }
+            if binary(self.word(at)).is_none() && assign(self.word(at)).is_none() {
+                break;
+            }
+            *i += 1;
+            let rhs = self.bind(i, end, if prec == 2 { prec } else { prec + 1 })?;
+            if prec != 2 {
+                chain = self.shorten(chain, at)?;
+            }
+            chain.value = self.infix(chain.value, rhs, at)?;
+            chain.height += 1;
+        }
+        self.nesting -= 1;
+        Ok(self.finish_chain(chain, *i - 1))
+    }
+    fn operand(&mut self, i: &mut usize, end: usize) -> Result<ExprId> {
+        if *i >= end {
+            return Err(self.err(*i, "expected operand"));
+        }
+        let at = *i;
+        if let Some(op) = prefix(self.word(at)) {
+            *i += 1;
+            let operand = self.bind(i, end, 16)?;
+            return Ok(self.raw(E::Unary { op, operand }, at));
+        }
+        if self.word(at) == "__extension__" {
+            *i += 1;
+            return self.bind(i, end, 16);
+        }
+        if matches!(
+            self.word(at),
+            "sizeof" | "alignof" | "_Alignof" | "__alignof" | "__alignof__"
+        ) {
+            let size = self.word(at) == "sizeof";
+            *i += 1;
+            let ty = if *i < end
+                && self.word(*i) == "("
+                && self.type_start(*i + 1)
+                && self.word(self.close(*i, end)? + 1) != "{"
+            {
+                let close = self.close(*i, end)?;
+                let ty = self.type_name(*i + 1, close)?;
+                *i = close + 1;
+                ty
+            } else {
+                let e = self.bind(i, end, 16)?;
+                if matches!(self.a.expr(e).kind, E::BitfieldAccess { .. }) {
+                    return Err(self.err(at, "invalid query on a bitfield"));
+                }
+                self.synth(e)?;
+                self.a.expr(e).ty
+            };
+            if self.opts.gnu_extensions && matches!(self.kind(ty), T::Void | T::Func(_)) {
+                return Ok(self.a.int_lit(1, Types::U64, self.span(at)));
+            }
+            if !self.t.is_complete(ty) {
+                return Err(self.err(at, "layout of incomplete type"));
+            }
+            return Ok(self.raw(
+                if size {
+                    E::SizeOfType(ty)
+                } else {
+                    E::AlignOfType(ty)
+                },
+                at,
+            ));
+        }
+        let mut lhs = if self.word(at) == "(" {
+            let close = self.close(at, end)?;
+            *i = close + 1;
+            if self.word(at + 1) == "{" {
+                let mut pos = at + 1;
+                let (body, result) = self.block(&mut pos, close, true)?;
+                if pos != close {
+                    return Err(self.err(pos, "expected end of statement expression"));
+                }
+                self.raw(E::StmtExpr { body, result }, at)
+            } else if self.type_start(at + 1) {
+                let mut ty = self.type_name(at + 1, close)?;
+                if *i < end && self.word(*i) == "{" {
+                    let after = self.close(*i, end)? + 1;
+                    let init = self.initializer(&mut ty, *i, after)?;
+                    *i = after;
+                    if self.current.is_none()
+                        && (at > 0 && self.word(at - 1) == "&"
+                            || matches!(self.kind(ty), T::Array { .. })
+                            || matches!(self.word(*i), "." | "["))
+                    {
+                        // File-scope compound literals have static storage. Keep
+                        // the object identity so `&(T){...}` and array decay
+                        // yield real relocations instead of automatic addresses.
+                        let name = self
+                            .a
+                            .intern_str(&format!(".Lcompound.{}", self.a.decls.len()));
+                        let d = self.a.push_decl(CirDecl::GlobalVar {
+                            name,
+                            ty,
+                            addr_space: AddrSpace::Default,
+                            init: Some(init),
+                            is_const: self.t.top_quals(ty).is_const(),
+                            is_tls: false,
+                            linkage: Linkage::Internal,
+                            align_override: None,
+                            span: self.span(at),
+                        });
+                        self.raw(E::GlobalRef(d), at)
+                    } else {
+                        self.raw(E::CompoundLiteral { ty, init }, at)
+                    }
+                } else {
+                    let src = self.bind(i, end, 16)?;
+                    return self.cast(src, ty, at);
+                }
+            } else {
+                self.build(at + 1, close)?
+            }
+        } else if matches!(self.v.tokens[at].kind, k::STRING | k::NUMBER | k::CHARACTER) {
+            self.literal(i, end)?
+        } else if at + 1 < end
+            && self.word(at + 1) == "("
+            && let Some(e) = self.builtin(at, self.close(at + 1, end)?)?
+        {
+            *i = self.close(at + 1, end)? + 1;
+            e
+        } else {
+            *i += 1;
+            match self.lookup(self.word(at)) {
+                Some(Binding::Local(var)) => self.raw(E::VarRef(var), at),
+                Some(Binding::Global(d)) => self.raw(E::GlobalRef(d), at),
+                Some(Binding::Constant(n, ty)) => self.a.int_lit(n, ty, self.span(at)),
+                Some(Binding::Typedef(_)) => return Err(self.err(at, "type where value expected")),
+                None => match self.word(at) {
+                    "true" | "false" if self.opts.c23() => {
+                        self.a.bool_lit(self.word(at) == "true", self.span(at))
+                    }
+                    "nullptr" if self.opts.c23() => self.raw(E::NullPtrLit, at),
+                    "__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__" => {
+                        let (name, _) = self
+                            .current
+                            .ok_or_else(|| self.err(at, "not in a function"))?;
+                        let mut bytes = self.a.get_str(name).as_bytes().to_vec();
+                        bytes.push(0);
+                        let id = self.a.push_bytes(bytes);
+                        self.raw(E::StringLit(id), at)
+                    }
+                    _ if self.ident(at)
+                        && self.word(*i) == "("
+                        && matches!(
+                            self.opts.standard,
+                            Standard::C89 | Standard::Gnu89 | Standard::C95
+                        ) =>
+                    {
+                        let ident = self.word(at).to_owned();
+                        let name = self.a.intern_str(&ident);
+                        let (sig, func_ty) = self.t.intern_func(FuncSig {
+                            ret_ty: Types::I32,
+                            params: vec![],
+                            is_variadic: true,
+                        });
+                        let d = self.a.push_decl(CirDecl::Function {
+                            name,
+                            sig,
+                            func_ty,
+                            params: vec![],
+                            body: None,
+                            exec_space: ExecSpace::Host,
+                            linkage: Linkage::External,
+                            span: self.span(at),
+                        });
+                        self.scopes[0].names.insert(ident, Binding::Global(d));
+                        self.raw(E::GlobalRef(d), at)
+                    }
+                    w => return Err(self.err(at, format!("undefined identifier `{w}`"))),
+                },
+            }
+        };
+        let mut suffix_count = 0;
+        while *i < end {
+            let at = *i;
+            suffix_count += 1;
+            if suffix_count > 64 {
+                return Err(self.err(at, "excessive postfix nesting"));
+            }
+            match self.word(at) {
+                "(" => {
+                    let close = self.close(at, end)?;
+                    let mut args = vec![];
+                    for (lo, hi) in self.parts(at + 1, close) {
+                        args.push(self.build(lo, hi)?);
+                    }
+                    // The common checker intentionally doesn't convert an
+                    // integer to an enum implicitly in C++ mode. C permits
+                    // this assignment conversion, including enumerator args.
+                    if self.opts.language == Language::C && !args.is_empty() {
+                        let ty = self.ty(lhs)?;
+                        if let T::Func(sig) = self.kind(self.pointee(ty).unwrap_or(ty)) {
+                            for (n, arg) in args.iter_mut().enumerate() {
+                                let Some(&param) = self.t.func_sig(sig).params.get(n) else {
+                                    break;
+                                };
+                                if matches!(self.kind(param), T::Enum(_)) {
+                                    *arg = self.cast(*arg, param, at)?;
+                                }
+                            }
+                        }
+                    }
+                    let args = self.a.push_expr_slice(&args);
+                    lhs = self.raw(E::Call { callee: lhs, args }, at);
+                    *i = close + 1;
+                }
+                "[" => {
+                    let close = self.close(at, end)?;
+                    let index = self.build(at + 1, close)?;
+                    let ty = self.ty(lhs)?;
+                    let kind = if self.t.is_vector(ty) {
+                        E::VectorSubscript {
+                            vec_expr: lhs,
+                            lane_index: index,
+                        }
+                    } else {
+                        E::Subscript { base: lhs, index }
+                    };
+                    lhs = self.raw(kind, at);
+                    *i = close + 1;
+                }
+                "." | "->" => {
+                    let arrow = self.word(at) == "->";
+                    let ty = self.ty(lhs)?;
+                    let ty = if arrow {
+                        self.pointee(ty)
+                            .ok_or_else(|| self.err(at, "expected pointer to record"))?
+                    } else {
+                        ty
+                    };
+                    let path = self.member_path(ty, at + 1)?;
+                    for (n, (record, member)) in path.into_iter().enumerate() {
+                        lhs = self.access(lhs, record, member, arrow && n == 0, at);
+                    }
+                    *i += 2;
+                }
+                "++" | "--" => {
+                    let op = if self.word(at) == "++" {
+                        U::PostInc
+                    } else {
+                        U::PostDec
+                    };
+                    lhs = self.raw(E::Unary { op, operand: lhs }, at);
+                    *i += 1;
+                }
+                _ => break,
+            }
+        }
+        Ok(lhs)
+    }
+    pub(super) fn access(
+        &mut self,
+        base: ExprId,
+        record: RecordId,
+        m: Member,
+        is_arrow: bool,
+        at: usize,
+    ) -> ExprId {
+        self.raw(
+            match m {
+                Member::Field(field_idx) => E::MemberAccess {
+                    base,
+                    record,
+                    field_idx,
+                    is_arrow,
+                },
+                Member::Bitfield(bitfield_idx) => E::BitfieldAccess {
+                    base,
+                    record,
+                    bitfield_idx,
+                    is_arrow,
+                },
+            },
+            at,
+        )
+    }
+    pub(super) fn member_path(&self, ty: Ty, i: usize) -> Result<Vec<(RecordId, Member)>> {
+        let r = self
+            .t
+            .as_record_id(ty)
+            .ok_or_else(|| self.err(i, "expected record"))?;
+        let mut path = vec![];
+        if !self.find_member(r, self.word(i), &mut path) {
+            return Err(self.err(i, format!("unknown member `{}`", self.word(i))));
+        }
+        Ok(path)
+    }
+    fn find_member(&self, r: RecordId, name: &str, path: &mut Vec<(RecordId, Member)>) -> bool {
+        let Some(layout) = self.t.record_layout(r) else {
+            return false;
+        };
+        for &m in &layout.member_order {
+            path.push((r, m));
+            let found = match m {
+                Member::Field(f) => {
+                    let field = &layout.fields[f as usize];
+                    match &field.name {
+                        Some(n) => n == name,
+                        None => self
+                            .t
+                            .as_record_id(field.ty)
+                            .is_some_and(|rid| self.find_member(rid, name, path)),
+                    }
+                }
+                Member::Bitfield(b) => layout.bitfields[b as usize].name.as_deref() == Some(name),
+            };
+            if found {
+                return true;
+            }
+            path.pop();
+        }
+        false
+    }
+    pub(super) fn cast(&mut self, src: ExprId, target_ty: Ty, at: usize) -> Result<ExprId> {
+        let from = self.ty(src)?;
+        let kind = if self.t.is_void(target_ty) {
+            CastKind::BitCast
+        } else if self.t.is_bool(target_ty) {
+            CastKind::ToBool
+        } else if self.t.is_arithmetic(from) && self.t.is_arithmetic(target_ty) {
+            let widening = self.t.size_of(target_ty) >= self.t.size_of(from);
+            match (self.t.is_float(from), self.t.is_float(target_ty)) {
+                (true, false) => CastKind::FloatToInt,
+                (false, true) => CastKind::IntToFloat,
+                (true, true) if widening => CastKind::FloatExtend,
+                (true, true) => CastKind::FloatTrunc,
+                (false, false) if widening => CastKind::IntegralExtend,
+                (false, false) => CastKind::IntegralTrunc,
+            }
+        } else if self.t.is_pointer(target_ty) && self.t.is_integer(from) {
+            CastKind::IntToPtr
+        } else if self.t.is_integer(target_ty)
+            && (self.t.is_pointer(from) || matches!(self.kind(from), T::Array { .. } | T::Func(_)))
+        {
+            CastKind::PtrToInt
+        } else if self.t.is_pointer(target_ty)
+            && matches!(
+                self.kind(from),
+                T::Array { .. } | T::Func(_) | T::Ptr { .. } | T::NullPtr
+            )
+            || from == target_ty
+            || self.t.is_vector(from)
+                && self.t.is_vector(target_ty)
+                && self.t.size_of(from) == self.t.size_of(target_ty)
+        {
+            CastKind::BitCast
+        } else {
+            return Err(self.err(at, "invalid cast"));
+        };
+        Ok(self.value(
+            E::Cast {
+                kind,
+                src,
+                target_ty,
+            },
+            target_ty,
+            at,
+        ))
+    }
+}

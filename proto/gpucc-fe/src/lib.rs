@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod c99_ext;
+pub mod cir_fe;
 pub mod cuda_abi;
 #[path = "cxx/mod.rs"]
 pub mod cxx_frontend;

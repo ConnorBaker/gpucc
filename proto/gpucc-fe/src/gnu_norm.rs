@@ -420,27 +420,36 @@ fn cuda_launch_delimiters(tokens: &[PpToken], from_text: bool) -> FxHashSet<usiz
 
 /// Render once, recording offsets *after* separators. Use the preprocessor's fusion
 /// guards plus bracket/brace digraphs (not currently recognized by its lexer).
+fn append_ir_token(
+    out: &mut String,
+    prev: Option<&PpToken>,
+    tok: &PpToken,
+    map: Option<&mut SourceMap<'_>>,
+) {
+    if let Some(p) = prev {
+        if tok.starts_line {
+            out.push('\n');
+        } else if tok.leading_space
+            || tokens_would_fuse(p, tok)
+            || matches!(
+                (p.spelling(), tok.spelling().as_bytes().first()),
+                ("<", Some(b':' | b'%')) | (":" | "%", Some(b'>'))
+            )
+        {
+            out.push(' ');
+        }
+    }
+    if let Some(map) = map {
+        map.record(out.len(), tok);
+    }
+    out.push_str(tok.spelling());
+}
+
 fn render_ir_source(tokens: &[PpToken], mut map: Option<&mut SourceMap<'_>>) -> String {
     let mut out = String::with_capacity(tokens.len() * 6);
-    let mut prev: Option<&PpToken> = None;
+    let mut prev = None;
     for tok in tokens {
-        if let Some(p) = prev {
-            if tok.starts_line {
-                out.push('\n');
-            } else if tok.leading_space
-                || tokens_would_fuse(p, tok)
-                || matches!(
-                    (p.spelling(), tok.spelling().as_bytes().first()),
-                    ("<", Some(b':' | b'%')) | (":" | "%", Some(b'>'))
-                )
-            {
-                out.push(' ');
-            }
-        }
-        if let Some(map) = map.as_deref_mut() {
-            map.record(out.len(), tok);
-        }
-        out.push_str(tok.spelling());
+        append_ir_token(&mut out, prev, tok, map.as_deref_mut());
         prev = Some(tok);
     }
     if !tokens.is_empty() {
@@ -2414,4 +2423,56 @@ fn normalize_prototype_unnamed_array_params(item: &[PpToken]) -> Vec<PpToken> {
 
     out.extend_from_slice(&item[rp..]);
     out
+}
+
+/// Render the expanded preprocessing stream for the column frontend. In
+/// contrast to the HIR normalizer, preserve declaration attributes, GNU type
+/// queries, qualifiers, va_list and builtins. They have typed CIR semantics.
+/// This pass only removes already handled directives, guards fusion and
+/// records the original coordinates; it never tokenizes the output.
+pub fn normalize_parse_stream(
+    stream: &gpucc_preproc::PreprocTokenStream,
+) -> Result<(String, SourceMap<'static>), String> {
+    normalize_parse_tokens(stream.as_slice(), stream.files.clone(), false)
+}
+
+/// Preprocessed (.i) files have no expanded token stream. If there are no
+/// linemarkers/directives, feed the original bytes directly to the wave.
+pub fn normalize_parse_text(
+    text: &str,
+    label: &str,
+) -> Result<(String, SourceMap<'static>), String> {
+    if !text.contains('#') && !text.contains("_Pragma") {
+        return Ok((
+            text.to_owned(),
+            SourceMap::new(Cow::Owned(SourceFileTable::new())),
+        ));
+    }
+    let (tokens, files) = lex_preprocessed_text(text, label)?;
+    normalize_parse_tokens(&tokens, files, true)
+}
+
+fn normalize_parse_tokens(
+    tokens: &[PpToken],
+    files: SourceFileTable,
+    from_text: bool,
+) -> Result<(String, SourceMap<'static>), String> {
+    let mut map = SourceMap::new(Cow::Owned(files));
+    let mut i = 0;
+    let mut source = String::with_capacity(tokens.len() * 6);
+    let mut prev = None;
+    while i < tokens.len() {
+        if let Some(end) = directive_end(tokens, i, from_text, Some(&map))? {
+            i = end;
+            continue;
+        }
+        let tok = &tokens[i];
+        append_ir_token(&mut source, prev, tok, Some(&mut map));
+        prev = Some(tok);
+        i += 1;
+    }
+    if !source.is_empty() {
+        source.push('\n');
+    }
+    Ok((source, map))
 }

@@ -23,7 +23,7 @@
 //! 5. Unreachable `GPUCC_SOCKET` (`NotFound` and stale `ConnectionRefused` socket) falls back
 //!    seamlessly and silently to in-process compilation with zero regression.
 //! 6. In-process `start_resident_daemon` telemetry confirms `Arc<HeaderCache>` cache hits and
-//!    `HybridBackend::fused_lex_dyck_multi_tu_wave` coalesced prescan execution.
+//!    `HybridBackend::gpu_parse_frontend_wave` coalesced prescan execution.
 
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -852,14 +852,14 @@ fn mixed_c_cxx17_personas_env_includes_error_isolation_and_unreachable_fallback(
         "failed preprocessor TU must not write an output .o file"
     );
 
-    // Verify daemon telemetry: all 5 requests were processed, valid TUs ran fused LEX_DYCK prescan,
+    // Verify daemon telemetry: all 5 requests were processed, valid TUs ran the parse wave,
     // and valid `.o` files link & execute (`19 + (5*3 + 2) + (4 + 7) = 19 + 17 + 11 = 47`)!
     let metrics = daemon_handle.metrics();
     assert_eq!(metrics.coalescer.total_requests, 5);
     assert_eq!(metrics.compiled_tus, 3);
     assert!(
-        metrics.fused_prescan_waves >= 1 && metrics.hal.fused_lex_dyck_waves >= 1,
-        "expected coalesced fused_lex_dyck_multi_tu_wave prescan on resident HybridBackend: {metrics:?}"
+        metrics.fused_prescan_waves >= 1 && metrics.parse_tokens > 0 && metrics.cir_tus == 1,
+        "expected coalesced gpu_parse_frontend_wave prescan on resident HybridBackend: {metrics:?}"
     );
 
     let mixed_exe = root.join("mixed_app");
@@ -952,7 +952,7 @@ fn mixed_c_cxx17_personas_env_includes_error_isolation_and_unreachable_fallback(
 }
 
 #[test]
-fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
+fn resident_header_cache_and_vulkan_parse_wave_reuse_across_waves() {
     let _vk_guard = lock_vk_test();
     let root = scratch_dir("telemetry");
     let shared_inc = root.join("shared_inc");
@@ -977,9 +977,10 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
     })
     .expect("start resident daemon");
 
-    // Run two 8-TU concurrent waves back-to-back and verify `HeaderCache` hits grow across waves
-    // and `HybridBackend` runs `fused_lex_dyck_multi_tu_wave` (on Vulkan when a real GPU is active)!
-    for round in 0..2usize {
+    // Run two cold waves separated by a memo-only wave. HeaderCache hits grow across waves
+    // and `HybridBackend` runs `gpu_parse_frontend_wave` (on Vulkan when a real GPU is active)!
+    let mut cold_waves = 0;
+    for round in 0..3usize {
         let bar = Arc::new(Barrier::new(8));
         let handles: Vec<_> = (0..8usize)
             .map(|i| {
@@ -997,6 +998,9 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
                         "-o",
                         &format!("w_{i}_r{round}.o"),
                     ]);
+                    if round == 2 {
+                        cmd.arg("-fPIC");
+                    }
                     bar.wait();
                     let out = cmd.output().expect("spawn wave client");
                     assert!(out.status.success() && out.stdout.is_empty());
@@ -1022,11 +1026,25 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
         for h in handles {
             h.join().unwrap();
         }
+        let waves = daemon.metrics().fused_prescan_waves;
+        if round == 0 {
+            cold_waves = waves;
+        } else if round == 1 {
+            assert_eq!(
+                waves, cold_waves,
+                "memo hits must bypass normalization and dispatch"
+            );
+        } else {
+            assert!(waves > cold_waves);
+        }
     }
 
     let m = daemon.metrics();
-    assert_eq!(m.compiled_tus, 16);
-    assert_eq!(m.memo_hits, 8, "second-wave output renaming must reuse all eight objects");
+    assert_eq!(m.compiled_tus, 24);
+    assert_eq!(
+        m.memo_hits, 8,
+        "second-wave output renaming must reuse all eight objects"
+    );
     for i in 0..8 {
         assert_eq!(
             fs::read(root.join(format!("w_{i}_r0.o"))).unwrap(),
@@ -1035,12 +1053,15 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
     }
     assert!(
         m.header_cache.unit_cache_hits >= 30,
-        "expected resident Arc<HeaderCache> to serve shared headers from cache across all 16 TUs, got {:?}",
+        "expected resident Arc<HeaderCache> to serve shared headers from cache across all 24 TUs, got {:?}",
         m.header_cache
     );
     assert!(
-        m.fused_prescan_waves >= 2 && m.hal.fused_lex_dyck_waves >= 2,
-        "expected coalesced fused_lex_dyck_multi_tu_wave waves, got {m:?}"
+        m.fused_prescan_waves >= 2
+            && m.hal.fused_lex_dyck_waves >= 2
+            && m.cir_tus == 16
+            && m.parse_tokens >= 16 * 36,
+        "expected coalesced gpu_parse_frontend_wave waves, got {m:?}"
     );
     if daemon
         .backend()
@@ -1048,14 +1069,13 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
         .is_some_and(|p| p.device_kind.is_gpu())
     {
         assert!(
-            m.hal.fused_gpu_waves >= 2,
-            "expected real GPU device to execute fused_lex_dyck_multi_tu_wave on Vulkan 1.4: {:?}",
+            m.hal.gpu_dispatches > 0 && m.hal.fused_gpu_waves >= 2,
+            "expected real GPU device to execute gpu_parse_frontend_wave on Vulkan 1.4: {:?}",
             m.hal
         );
         assert!(
-            m.hal.unified_buffer_reuses > 0,
-            "expected resident SlabPool<UnifiedBuffer> reuse across waves: {:?}",
-            m.hal
+            m.parse_queue_submits == m.fused_prescan_waves,
+            "expected a single parse submission per non-memoized wave: {m:?}"
         );
     }
 
