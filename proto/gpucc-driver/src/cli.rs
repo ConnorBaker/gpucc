@@ -474,6 +474,7 @@ pub enum CliError {
     UnsupportedLanguageStandard { value: String },
     UnsupportedDriverMode { value: String },
     StdinRequiresPreprocessOrLanguage,
+    CannotSpecifyOutputWithMultipleFiles,
     InvalidDaemonSubcommand { message: String },
     InvalidLinkerFlag { message: String },
     UnrecognizedOption { option: String },
@@ -517,6 +518,9 @@ impl fmt::Display for CliError {
             }
             Self::StdinRequiresPreprocessOrLanguage => {
                 write!(f, "-E or -x required when input is from standard input")
+            }
+            Self::CannotSpecifyOutputWithMultipleFiles => {
+                f.write_str("cannot specify '-o' with '-c', '-S' or '-E' with multiple files")
             }
             Self::InvalidDaemonSubcommand { message }
             | Self::InvalidLinkerFlag { message } => f.write_str(message),
@@ -1913,15 +1917,7 @@ impl CliParserState {
                 }
             }
             _ if self.cmd.persona.is_nvcc()
-                && let Some(inl) = match_valued_flag(
-                    arg,
-                    &[
-                        "--diag-suppress",
-                        "-diag-suppress",
-                        "--diag_suppress",
-                        "-diag_suppress",
-                    ],
-                ) =>
+                && let Some(inl) = match_diag_flag(arg, &["suppress", "error", "warn"]) =>
             {
                 let _ = valued_flag_value(args, i, inl)?;
             }
@@ -2038,6 +2034,24 @@ impl CliParserState {
             && !(self.cmd.preprocess_only || self.cmd.depfile.preprocess_only)
         {
             return Err(CliError::StdinRequiresPreprocessOrLanguage);
+        }
+
+        // Ordinary links and nvcc -dlink don't set these non-link flags. Count stray
+        // operands too: unknown filenames (including diagnostic numbers) look like objects.
+        if self.cmd.output.is_some()
+            && (self.cmd.compile_only || self.cmd.assemble_only || self.cmd.preprocess_only)
+        {
+            let mut files = self.cmd.ordered_items.iter().filter(|item| {
+                matches!(
+                    item,
+                    OrderedDriverItem::Source { path, .. }
+                        | OrderedDriverItem::ExternalObject { path, .. }
+                        if path != Path::new("__cmake_determine_cuda")
+                )
+            });
+            if files.nth(1).is_some() {
+                return Err(CliError::CannotSpecifyOutputWithMultipleFiles);
+            }
         }
 
         if self.cmd.forward_unknown_to_host_compiler {
@@ -2269,23 +2283,53 @@ fn split_xcompiler_tokens(raw: &str) -> Result<Vec<String>, CliError> {
     Ok(tokens)
 }
 
+// EDG-style diagnostic controls accept one or two leading dashes, '-' or '_' after
+// `diag`, and either a separate or an `=`-joined value.
+fn match_diag_flag<'a>(arg: &'a str, actions: &[&str]) -> Option<Option<&'a str>> {
+    let rest = arg
+        .strip_prefix("-diag")
+        .or_else(|| arg.strip_prefix("--diag"))?;
+    match_valued_flag(rest.strip_prefix(['-', '_'])?, actions)
+}
+
 fn is_rejected_foreign_compiler_flag(persona: DriverPersona, arg: &str) -> bool {
-    // EDG / Intel / PGI / NVCC-only options probed by Autoconf/CMake against host GCC/Clang drivers.
-    if !persona.is_nvcc()
-        && (matches!(
+    if persona.is_nvcc() {
+        return false;
+    }
+
+    // Intel's -wd/-we/-ww/-wr take numeric lists. Leave -W... and unrelated -w... alone.
+    if let Some(codes) = arg
+        .strip_prefix("-w")
+        .and_then(|s| s.strip_prefix(['d', 'e', 'w', 'r']))
+    {
+        return !codes.is_empty() && codes.bytes().all(|b| b.is_ascii_digit() || b == b',');
+    }
+
+    // Foreign options probed by Autoconf/CMake against host GCC/Clang drivers.
+    const DIAG_ACTIONS: &[&str] = &[
+        "error", "disable", "warning", "remark", "once", "enable", "suppress",
+    ];
+    if match_diag_flag(arg, DIAG_ACTIONS).is_some()
+        || matches!(
             arg,
             "--display_error_number"
                 | "-display_error_number"
                 | "--no_exceptions"
                 | "-no_exceptions"
-                | "--diag_suppress"
-                | "-diag_suppress"
-                | "--diag-suppress"
-                | "-diag-suppress"
-        ) || arg.starts_with("--diag_suppress=")
-            || arg.starts_with("-diag_suppress=")
-            || arg.starts_with("--diag-suppress=")
-            || arg.starts_with("-diag-suppress="))
+                | "-qopenmp"
+                | "-qno-openmp"
+                | "-ipo"
+                | "-no-ipo"
+                | "-intel-extensions"
+                | "-no-intel-extensions"
+                | "-silent"
+                | "-noswitcherror"
+        )
+        || arg.starts_with("-Minfo") // includes -Minform=...
+        || arg.starts_with("-qhalt=")
+        || arg.starts_with("-qflag=")
+        || arg.starts_with("-errwarn=")
+        || arg.starts_with("-errtags=")
     {
         return true;
     }

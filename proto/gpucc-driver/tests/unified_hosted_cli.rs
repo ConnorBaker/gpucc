@@ -45,6 +45,162 @@ fn sv(args: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn host_drivers_reject_foreign_compiler_probes() {
+    let reject = |flags: &[&str]| {
+        for driver in ["gcc", "g++", "clang", "clang++", "gpucc-ng"] {
+            let argv = [&[driver][..], flags, &["-c", "probe.c", "-o", "probe.o"]].concat();
+            assert_eq!(
+                parse_argv(&sv(&argv)).unwrap_err(),
+                CliError::UnrecognizedOption {
+                    option: flags[0].to_string(),
+                },
+                "{argv:?}"
+            );
+        }
+    };
+
+    // Reject the flag itself, before a separate diagnostic number can become a linker input.
+    for (action, code) in [
+        ("error", "10006"),
+        ("error", "10148"),
+        ("disable", "269"),
+        ("disable", "1478"),
+        ("warning", "42"),
+        ("remark", "1"),
+        ("once", "2"),
+        ("enable", "3"),
+        ("suppress", "181"),
+    ] {
+        for prefix in ["-diag-", "-diag_", "--diag-", "--diag_"] {
+            let flag = format!("{prefix}{action}");
+            reject(&[&flag, code]);
+            reject(&[&format!("{flag}={code}")]);
+        }
+    }
+    for flag in [
+        "-wd181,381",
+        "-we123",
+        "-ww4,5,6",
+        "-wr7",
+        "-qopenmp",
+        "-qno-openmp",
+        "-ipo",
+        "-no-ipo",
+        "-intel-extensions",
+        "-no-intel-extensions",
+        "-Minform=warn",
+        "-Minfo",
+        "-Minfo=all",
+        "-silent",
+        "-noswitcherror",
+        "-qhalt=e",
+        "-qflag=w:w",
+        "-errwarn=%all",
+        "-errtags=yes",
+    ] {
+        reject(&[flag]);
+    }
+}
+
+#[test]
+fn host_warning_options_and_foreign_flag_near_misses_are_untouched() {
+    for driver in ["gcc", "g++", "clang", "clang++"] {
+        for flag in [
+            "-Wall",
+            "-Werror",
+            "-Wextra",
+            "-Wwrite-strings",
+            "-fopenmp",
+            "-wd",
+            "-we1x",
+            "-ww=1",
+            "-wr1,a",
+            "-wd１２",
+            "-diag-errors",
+            "--diag_warn_again=42",
+            "-qhalt",
+        ] {
+            parse_argv(&sv(&[driver, flag, "-c", "probe.c", "-o", "probe.o"]))
+                .unwrap_or_else(|e| panic!("{driver} {flag}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn nvcc_diagnostic_numbers_are_not_positional_inputs() {
+    let cmd = parse_argv(&sv(&[
+        "nvcc",
+        "--forward-unknown-to-host-compiler",
+        "-qopenmp",
+        "--diag-suppress",
+        "177",
+        "-diag-error",
+        "42",
+        "--diag-warn",
+        "123",
+        "-Xcudafe",
+        "--diag_suppress=181",
+        "-c",
+        "kernel.cu",
+        "-o",
+        "kernel.o",
+    ]))
+    .unwrap();
+    assert_eq!(cmd.inputs, [PathBuf::from("kernel.cu")]);
+    assert_eq!(cmd.cudafe_args, ["--diag_suppress=181"]);
+    assert_eq!(cmd.host_compiler_args, ["-qopenmp"]);
+}
+
+#[test]
+fn non_link_phases_reject_one_output_for_multiple_files() {
+    for argv in [
+        ["gcc", "-c", "a.c", "b.c", "-o", "out.o"],
+        ["gcc", "-S", "a.c", "b.c", "-o", "out.s"],
+        ["gcc", "-E", "a.c", "b.c", "-o", "out.i"],
+        ["gcc", "-E", "a.c", "b.c", "-o", "-"],
+        ["gcc", "-c", "bogus_arg", "a.c", "-o", "out.o"],
+        ["clang++", "-c", "-o", "out.o", "a.cpp", "b.o"],
+        ["g++", "-c", "-oout.o", "--", "a.o", "b.o"],
+        ["nvcc", "-dc", "a.cu", "b.cu", "-o", "out.o"],
+    ] {
+        let err = parse_argv(&sv(&argv)).unwrap_err();
+        assert_eq!(
+            err,
+            CliError::CannotSpecifyOutputWithMultipleFiles,
+            "{argv:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "cannot specify '-o' with '-c', '-S' or '-E' with multiple files",
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn multiple_files_without_a_shared_output_or_when_linking_are_valid() {
+    for argv in [
+        &["gcc", "-c", "a.c", "b.c"][..],
+        &["gcc", "a.c", "b.c", "-o", "app"],
+        &["nvcc", "-dlink", "a.o", "b.o", "-o", "link.o"],
+        &["nvcc", "-c", "__cmake_determine_cuda", "k.cu", "-o", "k.o"],
+        &[
+            "gcc",
+            "-c",
+            "a.c",
+            "--start-group",
+            "-lfoo",
+            "--end-group",
+            "-Tfoo.ld",
+            "-o",
+            "a.o",
+        ],
+    ] {
+        parse_argv(&sv(argv)).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+    }
+}
+
+#[test]
 fn positional_linker_stream_ordering_wl_buffering_and_push_pop_state() {
     let cmd = parse_argv(&sv(&[
         "gcc",
