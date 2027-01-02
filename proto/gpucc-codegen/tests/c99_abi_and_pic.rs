@@ -13,17 +13,19 @@
 //! 7. `EM_X86_64` C99 + `-fPIC` (`R_X86_64_GOTPCREL`, `.data`/`.bss`/`.rodata`) verification via `readelf`.
 //! 8. `PTX 8.0` `.f64` `double` kernel validation via real NVIDIA `ptxas -arch=sm_90`.
 
+mod common;
 use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
 use gpucc_codegen::{
-    EmitOptions, compile_to_target, emit_target_artifact_with_backend,
-    emit_target_artifact_with_options,
+    EmitOptions, emit_target_artifact_with_backend, emit_target_artifact_with_options,
 };
+use gpucc_fe::{compile_pipeline, compile_pipeline_for_target};
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline, compile_pipeline_for_target};
 
 const PTXAS_BIN_FALLBACK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
@@ -86,8 +88,8 @@ fn mir_inst_size_16_invariant_and_parallel_determinism() {
 
     let seq = SequentialBackend;
     let par = ParallelCpuBackend::with_threads_and_grain(8, 1);
-    let p_seq = compile_pipeline(&[("det.c", src)], &seq).unwrap();
-    let p_par = compile_pipeline(&[("det.c", src)], &par).unwrap();
+    let p_seq = compile_pipeline(&[("det.c", src)], &seq).unwrap().into_mir_pipeline();
+    let p_par = compile_pipeline(&[("det.c", src)], &par).unwrap().into_mir_pipeline();
 
     let pic_opts = EmitOptions {
         freestanding: false,
@@ -844,7 +846,8 @@ fn aarch64_live_fpic_shared_library_dlopen_zero_textrel() {
     let plugin_o_path = dir.join("plugin_pic.o");
     let plugin_so_path = dir.join("libgpucc_plugin.so");
     let target = TargetArch::AArch64;
-    let pipe = compile_pipeline_for_target(&[("pic.c", plugin_src)], target, &SequentialBackend).unwrap();
+    let pipe = compile_pipeline_for_target(&[("pic.c", plugin_src)], target, &SequentialBackend).unwrap()
+        .into_mir_pipeline();
     let opts = EmitOptions { pic: true, ..EmitOptions::default() };
     fs::write(&plugin_o_path, emit_target_artifact_with_options(&pipe, target, &opts).unwrap()).unwrap();
 
@@ -1005,7 +1008,8 @@ fn x86_64_fpic_relocations_sections_and_c99_verification() {
 
     let obj_path = dir.join("x86_pic.o");
     let target = TargetArch::X86_64;
-    let pipe = compile_pipeline_for_target(&[("pic.c", x86_src)], target, &SequentialBackend).unwrap();
+    let pipe = compile_pipeline_for_target(&[("pic.c", x86_src)], target, &SequentialBackend).unwrap()
+        .into_mir_pipeline();
     let opts = EmitOptions { pic: true, ..EmitOptions::default() };
     fs::write(&obj_path, emit_target_artifact_with_options(&pipe, target, &opts).unwrap()).unwrap();
 
@@ -1050,7 +1054,7 @@ fn ptx_f64_double_kernel_verification() {
     "#;
 
     let backend = ParallelCpuBackend::with_threads(4);
-    let pipeline = compile_pipeline(&[("daxpy.cu", cu_src)], &backend).unwrap();
+    let pipeline = compile_pipeline(&[("daxpy.cu", cu_src)], &backend).unwrap().into_mir_pipeline();
     let ptx_bytes = emit_target_artifact_with_options(
         &pipeline,
         TargetArch::Ptx,
@@ -2951,12 +2955,12 @@ fn redteam_trap4_fpic_shared_library_globals_data_relocs_zero_textrel() {
     ];
 
     // --- Native ARM64 ---
-    let pipeline = gpucc_ir::compile_pipeline_for_target(
+    let pipeline = gpucc_fe::compile_pipeline_for_target(
         &[("unit.c", REDTEAM_PIC_UNIT)],
         TargetArch::AArch64,
         &backend,
     )
-    .unwrap();
+    .unwrap().into_mir_pipeline();
     let arm_o = emit_target_artifact_with_backend(&pipeline, TargetArch::AArch64, &pic, &backend).unwrap();
     let arm_obj = dir.join("unit.pic.o");
     fs::write(&arm_obj, &arm_o).unwrap();
@@ -2976,12 +2980,12 @@ fn redteam_trap4_fpic_shared_library_globals_data_relocs_zero_textrel() {
     }
 
     // --- x86-64 ---
-    let x86_pipeline = gpucc_ir::compile_pipeline_for_target(
+    let x86_pipeline = gpucc_fe::compile_pipeline_for_target(
         &[("unit.c", REDTEAM_PIC_UNIT)],
         TargetArch::X86_64,
         &backend,
     )
-    .unwrap();
+    .unwrap().into_mir_pipeline();
     let x86_o =
         emit_target_artifact_with_backend(&x86_pipeline, TargetArch::X86_64, &pic, &backend).unwrap();
     let x86_obj = dir.join("unit.xpic.o");

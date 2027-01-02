@@ -14,6 +14,27 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gpucc_algebra::{ComputeBackend, ParallelCpuBackend};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
+
+/// Compile one or more `.c`/`.cu` translation units directly to target artifact bytes.
+pub fn compile_to_target<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    target: TargetArch,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
+    let pipeline = compile_pipeline_for_target(sources, target, backend)?.into_mir_pipeline();
+    emit_target_artifact_with_backend(&pipeline, target, &EmitOptions::default(), backend)
+}
+
+/// Convenience entry point using the default multi-threaded `ParallelCpuBackend`.
+pub fn compile_parallel(sources: &[(&str, &str)], target: TargetArch) -> Result<Vec<u8>, String> {
+    let backend = ParallelCpuBackend::default();
+    compile_to_target(sources, target, &backend)
+}
+
 pub const NIX_PTXAS: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
 pub const NIX_NVLINK: &str =

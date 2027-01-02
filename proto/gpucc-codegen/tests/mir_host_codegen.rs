@@ -8,10 +8,11 @@ use gpucc_codegen::emit_target_artifact;
 use gpucc_codegen::isa::{AARCH64_ISA, TargetIsa, X86_64Isa};
 use gpucc_codegen::regalloc::{EhPadPolicy, PhysLoc, allocate_registers, analyze_mir_liveness};
 use gpucc_ehframe::{lsda::ParsedLsda, parse_eh_frame};
+use gpucc_fe::compile_pipeline;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::{
     MirBlock, MirInst, MirOp, MirStackSlot, MirType, NO_VREG, compute_mir_liveness,
 };
-use gpucc_ir::{TargetArch, compile_pipeline};
 use rayon::ThreadPoolBuilder;
 
 const TARGETS: [(TargetArch, &dyn TargetIsa); 2] = [
@@ -34,7 +35,7 @@ fn loop_backedge_values_never_alias_temporaries() {
             return acc;
         }
     "#;
-    let p = compile_pipeline(&[("loop.c", source)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("loop.c", source)], &SequentialBackend).unwrap().into_mir_pipeline();
     let f = &p.split.host.funcs[0];
     let live = analyze_mir_liveness(f, &SequentialBackend);
     let ir = compute_mir_liveness(f, &SequentialBackend);
@@ -69,7 +70,7 @@ fn vector_live_across_direct_or_indirect_call_must_spill() {
         V direct(V v) { helper(); return v; }
         V indirect(V v, void (*f)(void)) { f(); return v; }
     "#;
-    let p = compile_pipeline(&[("vectors.c", src)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("vectors.c", src)], &SequentialBackend).unwrap().into_mir_pipeline();
     for (name, op) in [("direct", MirOp::Call), ("indirect", MirOp::CallIndirect)] {
         let f = p.split.host.funcs.iter().find(|f| f.name == name).unwrap();
         assert!(f.insts.iter().any(|i| i.op == op));
@@ -97,7 +98,8 @@ fn unwind_only_vector_and_pointer_use_real_aligned_frame_slots() {
     // Neither parameter is used on the normal path, which even overwrites the pointer.
     let source = "typedef float V __attribute__((vector_size(16)));\n\
         extern void may_throw(void); void guarded(V *out, V v) { may_throw(); *out = v; }";
-    let mut p = compile_pipeline(&[("guarded.c", source)], &SequentialBackend).unwrap();
+    let mut p = compile_pipeline(&[("guarded.c", source)], &SequentialBackend).unwrap()
+        .into_mir_pipeline();
     let module = &mut p.split.host;
     module.unwind_tables = true;
     let f = &mut module.funcs[0];
@@ -202,7 +204,7 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
         int b(int x) { return helper(x+1); }
         int a(int x) { return helper(x+2); }
     "#;
-    let mut p = compile_pipeline(&[("order.c", source)], &SequentialBackend).unwrap();
+    let mut p = compile_pipeline(&[("order.c", source)], &SequentialBackend).unwrap().into_mir_pipeline();
     p.split.host.unwind_tables = true;
     let one = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let many = ThreadPoolBuilder::new().num_threads(8).build().unwrap();
@@ -241,7 +243,8 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
     }
     // Exercise the parallel path with real C++ landing pads, LSDA relocations and RTTI slots.
     let exceptions = include_str!("cxx_fixtures/exceptions_and_rtti.cpp");
-    let eh = compile_pipeline(&[("exceptions.cpp", exceptions)], &SequentialBackend).unwrap();
+    let eh = compile_pipeline(&[("exceptions.cpp", exceptions)], &SequentialBackend).unwrap()
+        .into_mir_pipeline();
     for (target, _) in TARGETS {
         let emit = || emit_target_artifact(&eh, target).unwrap();
         let bytes = one.install(emit);
@@ -270,7 +273,7 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
 #[test]
 fn fused_branch_does_not_discard_other_definitions_of_its_destination() {
     let src = "int reset(int x, int n) { x = n > 0; if (x) return 1; return 0; }";
-    let p = compile_pipeline(&[("reset.c", src)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("reset.c", src)], &SequentialBackend).unwrap().into_mir_pipeline();
     let f = &p.split.host.funcs[0];
     assert!(
         f.insts
@@ -290,7 +293,7 @@ fn cmp_branch_fusion_materializes_the_result_only_when_live_in_a_successor() {
         int live(int n) { int x = n > 0; if (x) return x; return 7; }
         int dead(int n) { int x = n > 0; if (x) return 1; return 7; }
     "#;
-    let p = compile_pipeline(&[("cmp.c", src)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("cmp.c", src)], &SequentialBackend).unwrap().into_mir_pipeline();
     for f in &p.split.host.funcs {
         let cmp = f
             .insts

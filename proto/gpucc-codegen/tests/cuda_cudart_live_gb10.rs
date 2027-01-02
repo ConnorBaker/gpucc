@@ -36,11 +36,12 @@ use gpucc_driver::{
     FatbinImage, HostElfArch, build_fatbin_container, device_link_rdc_elf_objects,
     extract_rdc_info_from_elf_object,
 };
+use gpucc_fe::compile_pipeline;
+use gpucc_ir::TargetArch;
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
 };
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline};
 
 #[test]
 fn mir_inst_16_byte_abi_invariant_strictly_preserved() {
@@ -308,7 +309,8 @@ int main(void) {
 
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline =
-        compile_pipeline(&[("live_gb10.cu", cu_source)], &backend).expect("compile single-source .cu");
+        compile_pipeline(&[("live_gb10.cu", cu_source)], &backend).expect("compile single-source .cu")
+        .into_mir_pipeline();
 
     // 1. Emit PTX 8.8 targeting native NVIDIA GB10 (`sm_121`) and verify emitted PTX instructions!
     let ptx_sm121 =
@@ -583,7 +585,8 @@ int main(void) {
 "#;
 
     // 1. Compile TU 1 (`tu_math.cu`) separately with `rdc = true` (`ptxas -c -arch=sm_121`)
-    let pipe1 = compile_pipeline(&[("tu_math.cu", tu_math_src)], &backend).expect("compile tu_math.cu");
+    let pipe1 = compile_pipeline(&[("tu_math.cu", tu_math_src)], &backend).expect("compile tu_math.cu")
+        .into_mir_pipeline();
     let ptx1 = emit_ptx_module_with_arch(&pipe1.split.device, "sm_121").expect("emit ptx1");
     let relfatbin1 =
         build_fatbin_container(&[rdc_image("tu_math_rdc", &ptx1)], true).expect("relfatbin1");
@@ -604,7 +607,8 @@ int main(void) {
     .expect("emit tu1_obj");
 
     // 2. Compile TU 2 (`tu_main.cu`) separately with `rdc = true` (`ptxas -c -arch=sm_121`)
-    let pipe2 = compile_pipeline(&[("tu_main.cu", tu_main_src)], &backend).expect("compile tu_main.cu");
+    let pipe2 = compile_pipeline(&[("tu_main.cu", tu_main_src)], &backend).expect("compile tu_main.cu")
+        .into_mir_pipeline();
     let ptx2 = emit_ptx_module_with_arch(&pipe2.split.device, "sm_121").expect("emit ptx2");
     assert!(
         ptx2.contains(".extern .func (.param .f32 horner_poly2_retval) horner_poly2("),

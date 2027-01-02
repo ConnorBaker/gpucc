@@ -8,204 +8,21 @@
 //!    `[Open, Close]` pair appears at consecutive indices `(2*k, 2*k + 1)`, yielding
 //!    `match_idx` and `parent_open` in `O(N)` work with zero sequential stack.
 
-use crate::algebra::{ComputeBackend, Monoid};
 use crate::lexer::{TokKind, TokTable};
-
-/// The 3 delimiter families in C/CUDA.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum DelimKind {
-    Brace = 0,   // { }
-    Paren = 1,   // ( )
-    Bracket = 2, // [ ]
-}
-
-impl DelimKind {
-    #[inline]
-    pub fn from_u8(v: u8) -> Self {
-        match v {
-            0 => Self::Brace,
-            1 => Self::Paren,
-            _ => Self::Bracket,
-        }
-    }
-}
-
-pub use gpucc_algebra::{
-    Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid, ProductBicyclic,
+use gpucc_algebra::{
+    Bicyclic, ComputeBackend, DelimKind, DyckMonoid, Monoid, ProductBicyclic, TagSeq,
 };
 
-/// Compact sequence of 2-bit `DelimKind` tags: stores up to 64 levels inline in `u128`
-/// with zero heap allocation, spilling into `overflow` only if nesting depth exceeds 64.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TagSeq {
-    len: u32,
-    inline: u128,
-    overflow: Vec<DelimKind>,
-}
-
-impl TagSeq {
-    pub const INLINE_CAP: usize = 64;
-
-    #[inline]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    pub fn singleton(k: DelimKind) -> Self {
-        let mut s = Self::new();
-        s.push(k);
-        s
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len as usize
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline]
-    pub fn get(&self, idx: usize) -> DelimKind {
-        debug_assert!(idx < self.len());
-        if idx < Self::INLINE_CAP {
-            let bits = ((self.inline >> (idx * 2)) & 0b11) as u8;
-            DelimKind::from_u8(bits)
-        } else {
-            self.overflow[idx - Self::INLINE_CAP]
-        }
-    }
-
-    #[inline]
-    pub fn push(&mut self, k: DelimKind) {
-        let idx = self.len as usize;
-        if idx < Self::INLINE_CAP {
-            self.inline |= (k as u128) << (idx * 2);
-        } else {
-            self.overflow.push(k);
-        }
-        self.len += 1;
-    }
-
-    pub fn truncate(&mut self, new_len: usize) {
-        if new_len >= self.len() {
-            return;
-        }
-        if new_len < Self::INLINE_CAP {
-            self.overflow.clear();
-            let mask = if new_len == 0 {
-                0u128
-            } else {
-                (1u128 << (new_len * 2)) - 1
-            };
-            self.inline &= mask;
-        } else {
-            self.overflow.truncate(new_len - Self::INLINE_CAP);
-        }
-        self.len = new_len as u32;
-    }
-
-    pub fn extend_slice_from(&mut self, other: &Self, start: usize) {
-        for idx in start..other.len() {
-            self.push(other.get(idx));
-        }
-    }
-}
-
-/// Exact Polycyclic / Tagged Dyck Monoid `P_3` over `{ {}, (), [] }`:
-/// - `Valid { closes, opens }` represents the reduced word `)^c_1 ... )^c_r (^o_1 ... (^o_s`
-/// - `Mismatch` is the canonical absorbing error zero `_|_` when `(_j )_k` meet with `j != k`.
-///
-/// Strictly associative (`(a * b) * c == a * (b * c)`) for all inputs and depths.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DyckMonoid {
-    Valid { closes: TagSeq, opens: TagSeq },
-    Mismatch,
-}
-
-impl Monoid for DyckMonoid {
-    #[inline]
-    fn identity() -> Self {
-        Self::Valid {
-            closes: TagSeq::new(),
-            opens: TagSeq::new(),
-        }
-    }
-
-    fn combine(&self, other: &Self) -> Self {
-        let (
-            Self::Valid {
-                closes: c1,
-                opens: o1,
-            },
-            Self::Valid {
-                closes: c2,
-                opens: o2,
-            },
-        ) = (self, other)
-        else {
-            return Self::Mismatch;
-        };
-
-        let cancel = o1.len().min(c2.len());
-        for j in 0..cancel {
-            if o1.get(o1.len() - 1 - j) != c2.get(j) {
-                return Self::Mismatch;
-            }
-        }
-
-        let mut closes = c1.clone();
-        if c2.len() > cancel {
-            closes.extend_slice_from(c2, cancel);
-        }
-
-        let mut opens = o1.clone();
-        opens.truncate(o1.len() - cancel);
-        opens.extend_slice_from(o2, 0);
-
-        Self::Valid { closes, opens }
-    }
-}
-
-impl DyckMonoid {
-    pub fn open(k: DelimKind) -> Self {
-        Self::Valid {
-            closes: TagSeq::new(),
-            opens: TagSeq::singleton(k),
-        }
-    }
-
-    pub fn close(k: DelimKind) -> Self {
-        Self::Valid {
-            closes: TagSeq::singleton(k),
-            opens: TagSeq::new(),
-        }
-    }
-
-    pub fn from_tok_kind(kind: TokKind) -> Self {
-        match kind {
-            TokKind::LBrace => Self::open(DelimKind::Brace),
-            TokKind::RBrace => Self::close(DelimKind::Brace),
-            TokKind::LParen => Self::open(DelimKind::Paren),
-            TokKind::RParen => Self::close(DelimKind::Paren),
-            TokKind::LBracket => Self::open(DelimKind::Bracket),
-            TokKind::RBracket => Self::close(DelimKind::Bracket),
-            _ => Self::identity(),
-        }
-    }
-
-    pub fn bicyclic_projection(&self) -> Option<Bicyclic> {
-        match self {
-            Self::Valid { closes, opens } => Some(Bicyclic {
-                closes: closes.len() as u32,
-                opens: opens.len() as u32,
-            }),
-            Self::Mismatch => None,
-        }
+/// Project a frontend token into the shared tagged delimiter monoid.
+pub fn dyck_from_tok_kind(kind: TokKind) -> DyckMonoid {
+    match kind {
+        TokKind::LBrace => DyckMonoid::open(DelimKind::Brace),
+        TokKind::RBrace => DyckMonoid::close(DelimKind::Brace),
+        TokKind::LParen => DyckMonoid::open(DelimKind::Paren),
+        TokKind::RParen => DyckMonoid::close(DelimKind::Paren),
+        TokKind::LBracket => DyckMonoid::open(DelimKind::Bracket),
+        TokKind::RBracket => DyckMonoid::close(DelimKind::Bracket),
+        _ => DyckMonoid::identity(),
     }
 }
 
@@ -237,6 +54,14 @@ pub struct DyckTree {
 
 pub const NO_DELIM: u32 = u32::MAX;
 
+/// A valid prefix has no unmatched closing delimiter; its open tags are the active stack.
+fn open_tags(prefix: &DyckMonoid) -> Option<&TagSeq> {
+    match prefix {
+        DyckMonoid::Valid { closes, opens } if closes.is_empty() => Some(opens),
+        _ => None,
+    }
+}
+
 /// Run Pass 2 parallel Dyck validation + stackless radix-bucketed delimiter matching.
 pub fn analyze_delimiters<B: ComputeBackend>(
     tokens: &TokTable,
@@ -252,7 +77,7 @@ pub fn analyze_delimiters<B: ComputeBackend>(
         });
     }
 
-    let elems = backend.parallel_map(n, |i| DyckMonoid::from_tok_kind(tokens.kinds[i]));
+    let elems = backend.parallel_map(n, |i| dyck_from_tok_kind(tokens.kinds[i]));
     let (prefixes, total) = backend.exclusive_scan_with_total(&elems);
 
     // Also compute per-kind ProductBicyclic depths in parallel.
@@ -271,59 +96,36 @@ pub fn analyze_delimiters<B: ComputeBackend>(
     });
     let prod_prefixes = backend.exclusive_scan(&prod_elems);
 
-    // Validate balanced Dyck structure algebraically from `total` & `prefixes`.
-    match &total {
-        DyckMonoid::Mismatch => {
-            // Pinpoint the exact first token `i` where prefix transitions from clean open-only Valid to invalid.
-            let bad_idx = (0..n)
-                .find(|&i| {
-                    let after = prefixes[i].combine(&elems[i]);
-                    !matches!(after, DyckMonoid::Valid { ref closes, .. } if closes.is_empty())
-                })
-                .unwrap_or(0);
-            return Err(DyckError::UnmatchedOrMismatchedClose { tok_idx: bad_idx });
-        }
-        DyckMonoid::Valid { closes, opens } => {
-            if !closes.is_empty() {
-                let bad_idx = (0..n)
-                    .find(|&i| {
-                        let after = prefixes[i].combine(&elems[i]);
-                        !matches!(after, DyckMonoid::Valid { ref closes, .. } if closes.is_empty())
-                    })
-                    .unwrap_or(0);
-                return Err(DyckError::UnmatchedOrMismatchedClose { tok_idx: bad_idx });
-            }
-            if !opens.is_empty() {
-                // Find the first unclosed open delimiter at depth 0 (where remaining suffix never returns to 0).
-                let first_open_tok = (0..n)
-                    .rev()
-                    .find(|&i| {
-                        matches!(
-                            tokens.kinds[i],
-                            TokKind::LBrace | TokKind::LParen | TokKind::LBracket
-                        ) && matches!(&prefixes[i], DyckMonoid::Valid { opens: o, .. } if o.is_empty())
-                    })
-                    .unwrap_or(0);
-                return Err(DyckError::UnclosedOpen {
-                    first_open_tok,
-                    unclosed_count: opens.len(),
-                });
-            }
-        }
+    // The first invalid exclusive prefix follows the offending token. The last
+    // token has no following prefix, so include the scan total as well.
+    if let Some(tok_idx) = prefixes
+        .iter()
+        .skip(1)
+        .chain([&total])
+        .position(|p| open_tags(p).is_none())
+    {
+        return Err(DyckError::UnmatchedOrMismatchedClose { tok_idx });
     }
-
-    // Also verify no intermediate prefix ever dipped below 0 (`!closes.is_empty()`).
-    if let Some(bad_idx) = (0..n).find(|&i| {
-        !matches!(&prefixes[i], DyckMonoid::Valid { closes, .. } if closes.is_empty())
-    }) {
-        return Err(DyckError::UnmatchedOrMismatchedClose {
-            tok_idx: bad_idx.saturating_sub(1),
+    let opens = open_tags(&total).expect("validated scan total");
+    if !opens.is_empty() {
+        // The last open at depth 0 starts the unclosed suffix.
+        let first_open_tok = (0..n)
+            .rev()
+            .find(|&i| {
+                matches!(
+                    tokens.kinds[i],
+                    TokKind::LBrace | TokKind::LParen | TokKind::LBracket
+                ) && open_tags(&prefixes[i]).is_some_and(TagSeq::is_empty)
+            })
+            .unwrap_or(0);
+        return Err(DyckError::UnclosedOpen {
+            first_open_tok,
+            unclosed_count: opens.len(),
         });
     }
 
-    let depth: Vec<u32> = backend.parallel_map(n, |i| match &prefixes[i] {
-        DyckMonoid::Valid { opens, .. } => opens.len() as u32,
-        DyckMonoid::Mismatch => 0,
+    let depth = backend.parallel_map(n, |i| {
+        open_tags(&prefixes[i]).expect("validated prefix").len() as u32
     });
 
     let kind_depths: Vec<[u32; 3]> = backend.parallel_map(n, |i| {
@@ -414,7 +216,11 @@ pub fn analyze_delimiters<B: ComputeBackend>(
                 TokKind::LBrace => TokKind::RBrace,
                 TokKind::LParen => TokKind::RParen,
                 TokKind::LBracket => TokKind::RBracket,
-                _ => return Err(DyckError::UnmatchedOrMismatchedClose { tok_idx: open_tok as usize }),
+                _ => {
+                    return Err(DyckError::UnmatchedOrMismatchedClose {
+                        tok_idx: open_tok as usize,
+                    });
+                }
             };
             if tokens.kinds[close_tok as usize] != expected_close {
                 return Err(DyckError::UnmatchedOrMismatchedClose {

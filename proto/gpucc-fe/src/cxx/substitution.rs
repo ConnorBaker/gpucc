@@ -4,9 +4,9 @@
 //! and queued functions (including destructors and virtuals) while substituting an
 //! earlier parameter. Merely removing the last class_cache entry isn't sufficient.
 
-use crate::algebra::ComputeBackend;
-use crate::constexpr_eval::{ConstEnv, ConstVal};
 use crate::hir::{HirAggMemberSpec, HirTypeTable};
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::constexpr_eval::{ConstEnv, ConstVal};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ast::CxxGlobalVarAst;

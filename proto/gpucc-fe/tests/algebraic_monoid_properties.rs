@@ -1,24 +1,20 @@
 //! Exhaustive algebraic property tests & adversarial red-team verification for all 5 monoids
 //! and parallel scan backends (`SequentialBackend`, `ParallelCpuBackend`, Blelloch tree scan).
 
-use gpucc_algebra::{LexEndo16, LivenessTransfer, VRegBitSet};
-use gpucc_ir::algebra::{
-    blelloch_tree_exclusive_scan, ComputeBackend, Monoid, Opposite, ParallelCpuBackend,
-    SequentialBackend,
+use gpucc_algebra::{
+    AffineAlign, AnsvKey, Bicyclic, ComputeBackend, DelimKind, DyckMonoid, EulerMonoid, LexEndo16,
+    LivenessTransfer, MinAnsvKey, Monoid, Opposite, ParallelCpuBackend, ProductBicyclic,
+    SequentialBackend, VRegBitSet, align_up, blelloch_tree_exclusive_scan,
 };
-use gpucc_ir::dyck::{
-    analyze_delimiters, Bicyclic, DelimKind, DyckError, DyckMonoid, ProductBicyclic, NO_DELIM,
+use gpucc_fe::dyck::{DyckError, NO_DELIM, analyze_delimiters};
+use gpucc_fe::expr_ansv::{
+    BinExprOp, ExprCartesianTree, ExprNodeKind, IntLitVal, NO_EXPR, UnaryExprOp, parse_expr_ansv,
 };
-use gpucc_ir::expr_ansv::{
-    parse_expr_ansv, AnsvKey, BinExprOp, ExprCartesianTree, ExprNodeKind, IntLitVal, MinAnsvKey,
-    UnaryExprOp, NO_EXPR,
-};
-use gpucc_ir::hir::lower_sources_to_hir;
-use gpucc_ir::layout_euler::{
-    align_up, build_euler_tour, layout_struct, AffineAlign, EulerMonoid, NO_NODE,
-};
-use gpucc_ir::lexer::{TokKind, lex_endo_from_window, lex_source, scan_lexical_states};
-use gpucc_ir::mir::{compute_mir_liveness, lower_hir_to_mir};
+use gpucc_fe::hir::lower_sources_to_hir;
+use gpucc_fe::layout_euler::{NO_NODE, build_euler_tour, layout_struct};
+use gpucc_fe::lexer::{TokKind, lex_endo_from_window, lex_source, scan_lexical_states};
+use gpucc_fe::lower_mir::lower_hir_to_mir;
+use gpucc_ir::mir::compute_mir_liveness;
 
 /// Deterministic xorshift64 PRNG (zero external crate dependencies).
 struct Rng(u64);
@@ -225,6 +221,15 @@ fn pass2_adversarial_cross_delimiter_mismatch_and_deep_nesting() {
         assert!(
             matches!(res, Err(DyckError::UnclosedOpen { .. })),
             "expected UnclosedOpen on `{unclosed}`, got {res:?}"
+        );
+    }
+
+    // Include the first and last token: an exclusive prefix excludes the token itself.
+    for (bad, tok_idx) in [(")", 0), ("[(])", 2), ("([]))", 4)] {
+        let toks = lex_source(bad, &backend);
+        assert_eq!(
+            analyze_delimiters(&toks, &backend).unwrap_err(),
+            DyckError::UnmatchedOrMismatchedClose { tok_idx }
         );
     }
 

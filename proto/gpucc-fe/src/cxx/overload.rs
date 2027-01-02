@@ -1,13 +1,13 @@
 //! Overload Resolution, `libstdc++` Type-Trait Intrinsics & Itanium Mangling Bridge.
 
-use rustc_hash::FxHashMap;
-
-use crate::algebra::ComputeBackend;
-use crate::hir::{ExecSpace, HirExternFunc, HirTypeTable, SymLinkage, TypeId};
+use crate::hir::{HirExternFunc, HirTypeTable, TypeId};
 use crate::itanium_mangle::{
-    mangle_function_ext, BuiltinType, CtorVariant, DtorVariant, FnRefQual, MangleFuncDecl,
-    MangleTemplateArg, MangleType, NameSegment, UnqualifiedName,
+    BuiltinType, CtorVariant, DtorVariant, FnRefQual, MangleFuncDecl, MangleTemplateArg,
+    MangleType, NameSegment, UnqualifiedName, mangle_function_ext,
 };
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::mir::{ExecSpace, SymLinkage};
+use rustc_hash::FxHashMap;
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -4882,7 +4882,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         name: &str,
         arg_tys: &[CxxType],
     ) -> Result<Option<CxxType>, String> {
-        use crate::simd::SimdLaneKind;
+        use gpucc_ir::mir::simd::SimdLaneKind;
 
         let parse_suf = |s: &str| -> Option<SimdLaneKind> {
             match s {

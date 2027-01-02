@@ -16,12 +16,13 @@ use gpucc_algebra::ParallelCpuBackend;
 use gpucc_codegen::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
 use gpucc_codegen::emit_cuda_host_elf;
 use gpucc_driver::{FatbinImage, build_fatbin_container};
+use gpucc_fe::compile_pipeline;
+use gpucc_fe::cxx_frontend::should_use_cxx_frontend;
+use gpucc_ir::TargetArch;
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
 };
-use gpucc_ir::cxx_frontend::should_use_cxx_frontend;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline};
 
 #[test]
 fn cute_cxx17_templated_single_source_cuda_launch_ptxas_and_live_gb10() {
@@ -206,6 +207,9 @@ int main() {
     assert!(pipeline.hir.has_cuda_launches);
     assert_eq!(pipeline.hir.constant_vars.len(), 1);
     assert_eq!(pipeline.hir.constant_vars[0].name, "c_scale_bias");
+    let pipeline = pipeline.into_mir_pipeline();
+    assert!(pipeline.split.host.has_cuda_launches);
+    assert_eq!(pipeline.split.device.const_vars[0].name, "c_scale_bias");
 
     // 2. Verify emitted PTX 8.8 (`sm_121`) contains mangled templated kernel, `.maxntid`/`.minnctapersm`,
     //    `.const`, static & dynamic `.shared`, warp shuffles, `atom.add.f32`, and inline PTX `add.f32`!

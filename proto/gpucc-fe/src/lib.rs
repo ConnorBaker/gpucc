@@ -1,21 +1,36 @@
-//! Prepare GNU C, C++ and CUDA translation units for `gpucc-ir`.
+//! GNU C, C++ and CUDA frontend, from expanded tokens or source to optimized MIR.
 //!
-//! [`normalize_token_stream`] borrows the expanded preprocessing tokens directly. Only the
-//! normalized source consumed by the IR frontend is rendered; `-E` is a separate driver action.
+//! [`normalize_token_stream`] borrows expanded preprocessing tokens. The [`compile_pipeline`]
+//! entry points parse normalized source, monomorphize HIR and lower it to MIR.
 
 #![forbid(unsafe_code)]
 
+pub mod c99_ext;
+pub mod cuda_abi;
+#[path = "cxx/mod.rs"]
+pub mod cxx_frontend;
+pub mod dyck;
+pub mod expr_ansv;
 pub mod gnu_norm;
-mod locations;
+pub mod hir;
+pub mod itanium_mangle;
+pub mod layout_euler;
+pub mod lexer;
+pub mod locations;
+pub mod lower_mir;
+pub mod simd;
 
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::mir::{MirModule, SplitMirModules, split_host_device};
+use gpucc_ir::{FrontendOptions, MirPipeline, TargetArch};
+use gpucc_preproc::{PpToken, PreprocTokenStream, SourceFileTable};
 use std::borrow::Cow;
 use std::path::Path;
 
-use gpucc_ir::TargetArch;
-use gpucc_preproc::{PpToken, PreprocTokenStream, SourceFileTable};
-
-pub use gnu_norm::{NormalizedIrSource, normalize_gnu_c_source};
-pub use locations::SourceMap;
+use gnu_norm::NormalizedIrSource;
+use hir::HirModule;
+use locations::SourceMap;
+use lower_mir::lower_hir_to_mir;
 
 /// The resolved source language, independent of the file extension (e.g. `-x c++ foo.c`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,7 +48,7 @@ pub struct NormalizeOptions {
 }
 
 impl NormalizeOptions {
-    /// Use a suffix understood by the IR frontend even for stdin, `-x`, `.i`, `.ii` and `.cui`.
+    /// Use a suffix understood by the frontend even for stdin, `-x`, `.i`, `.ii` and `.cui`.
     pub fn ir_filename(self, path: &Path) -> String {
         let stem = path
             .file_stem()
@@ -114,4 +129,65 @@ pub fn normalize_token_stream(
     opts: NormalizeOptions,
 ) -> Result<NormalizedIrSource, String> {
     opts.normalize_tokens(stream.as_slice())
+}
+
+/// Complete lowered IR bundle across HIR, unified MIR, and Host/Device split MIR.
+#[derive(Clone, Debug)]
+pub struct CompiledPipeline {
+    pub hir: HirModule,
+    pub mir: MirModule,
+    pub split: SplitMirModules,
+}
+
+impl CompiledPipeline {
+    /// Discard the frontend's type tables and HIR without cloning either MIR representation.
+    pub fn into_mir_pipeline(self) -> MirPipeline {
+        MirPipeline {
+            mir: self.mir,
+            split: self.split,
+        }
+    }
+}
+
+/// Run the full 5-pass algebraic frontend + HIR monomorphizer + MIR SSA optimizer + Host/Device split.
+///
+/// This target-neutral entry point uses the default language options (signed plain `char`). Use
+/// [`compile_pipeline_for_target`] when the IR will be emitted for one specific target so that
+/// ABI-dependent C semantics (plain `char` signedness) match that target's system compiler.
+pub fn compile_pipeline<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+) -> Result<CompiledPipeline, String> {
+    compile_pipeline_with_options(sources, backend, &FrontendOptions::default())
+}
+
+/// [`compile_pipeline`] specialised to `target`'s C ABI (e.g. unsigned plain `char` on AArch64).
+pub fn compile_pipeline_for_target<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    target: TargetArch,
+    backend: &B,
+) -> Result<CompiledPipeline, String> {
+    compile_pipeline_with_options(sources, backend, &target.frontend_options())
+}
+
+/// [`compile_pipeline`] with explicit target-ABI language options.
+pub fn compile_pipeline_with_options<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    backend: &B,
+    options: &FrontendOptions,
+) -> Result<CompiledPipeline, String> {
+    let (use_cxx, prelexed) = cxx_frontend::classify_and_prelex(sources, backend);
+    let hir = if use_cxx {
+        cxx_frontend::lower_cxx_sources_to_hir_prelexed_with_options(
+            sources,
+            prelexed.as_deref(),
+            backend,
+            options,
+        )?
+    } else {
+        hir::lower_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend, options)?
+    };
+    let mir = lower_hir_to_mir(&hir, backend);
+    let split = split_host_device(&mir);
+    Ok(CompiledPipeline { hir, mir, split })
 }

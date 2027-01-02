@@ -1,9 +1,10 @@
 //! C23 and C++ digit separators survive preprocessing and lower identically to plain digits.
 
+mod common;
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::compile_to_target;
+use gpucc_fe::lexer::{TokKind, lex_source};
 use gpucc_ir::TargetArch;
-use gpucc_ir::lexer::{TokKind, lex_source};
 
 #[test]
 fn macro_expansion_preserves_pp_numbers_and_adjacent_characters() {

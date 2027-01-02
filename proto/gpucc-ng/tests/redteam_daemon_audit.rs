@@ -37,14 +37,13 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gpucc_driver::{CoalescerClient, CompileRequest, ContentDigest128};
+use gpucc_algebra::ParallelCpuBackend;
+use gpucc_driver::{CoalescerClient, CompileRequest, ContentDigest128, DaemonCliOptions};
 use gpucc_hal::{
     DeviceKind, GrainPolicy, HalConfig, HybridBackend, SelectionEnv, WaveBackend,
     WaveDevicePreference,
 };
-use gpucc_ir::algebra::ParallelCpuBackend;
 use gpucc_ng::daemon::{GPUCC_SOCKET_ENV, start_resident_daemon};
-use gpucc_ng::toolchain::DaemonCliOptions;
 use gpucc_vk::monoid::{cpu_lex_cpp20_source_states, lex_state};
 use gpucc_vk::wave_batch::cpu_code_only_dyck_summaries;
 

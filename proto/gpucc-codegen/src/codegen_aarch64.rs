@@ -12,9 +12,7 @@
 //! - Frameless leaf-function prologue/epilogue elision
 
 use crate::eh_tables::{FuncUnwind, emit_unwind_sections, resolve_call_sites};
-use crate::elf_obj::{
-    Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, TlsModel, tls_models,
-};
+use crate::elf_obj::{Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, tls_models};
 use crate::isa::{AARCH64_ISA, IsaId};
 use crate::parallel::compile_functions_parallel;
 use crate::regalloc::{
@@ -23,14 +21,13 @@ use crate::regalloc::{
 };
 use gpucc_algebra::{ComputeBackend, SequentialBackend};
 use gpucc_ehframe::{Arch as EhArch, PrologueOffsets};
-use gpucc_ir::c99_ext::BitIntrinsicKind;
-use gpucc_ir::hir::{AapcsSmallRet, SmallStructRetDesc, SymLinkage};
-use gpucc_ir::mir::{
-    HOST_INLINE_ASM_STUB_PREFIX, MirCond, MirFunc, MirInst, MirModule, MirOp, MirType, NO_VREG,
-};
-use gpucc_ir::simd::{
+use gpucc_ir::mir::simd::{
     SimdBinOp, SimdLaneKind, SimdTernaryOp, SimdUnaryOp, unpack_shuffle32, unpack_simd_bin,
     unpack_simd_lane_idx, unpack_simd_ternary, unpack_simd_unary,
+};
+use gpucc_ir::mir::{
+    AapcsSmallRet, BitIntrinsicKind, HOST_INLINE_ASM_STUB_PREFIX, MirCond, MirFunc, MirInst,
+    MirModule, MirOp, MirType, NO_VREG, SmallStructRetDesc, SymLinkage, TlsModel,
 };
 use object::elf::{
     EM_AARCH64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_PG_HI21,
@@ -89,7 +86,6 @@ pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
 ) -> Result<Vec<u8>, String> {
     let mut scratch = None;
     let (module, asm_module) = crate::host_inline_asm::ensure_mir_inline_asms_lowered(
-        None,
         module,
         asm_module,
         gpucc_ir::TargetArch::AArch64,

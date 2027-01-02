@@ -1,11 +1,10 @@
-//! Map diagnostics from `gpucc-ir`'s normalized byte coordinates to the original tokens.
+//! Map diagnostics from `gpucc-fe`'s normalized byte coordinates to the original tokens.
 
-use std::borrow::Cow;
-
-use gpucc_ir::algebra::SequentialBackend;
-use gpucc_ir::dyck::{DyckError, analyze_delimiters};
-use gpucc_ir::lexer::lex_source;
+use crate::dyck::{DyckError, analyze_delimiters};
+use crate::lexer::lex_source;
+use gpucc_algebra::SequentialBackend;
 use gpucc_preproc::{FileId, PpToken, SourceFileTable, TokenLocation};
+use std::borrow::Cow;
 
 /// A sparse map from normalized byte offsets to original source locations. Runs of tokens
 /// on the same line with unchanged relative spacing need only one entry. The file table is

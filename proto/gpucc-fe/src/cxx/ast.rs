@@ -1,8 +1,8 @@
 //! Clean-Room C++17/20 & Single-Source CUDA Syntactic AST.
 
-use crate::constexpr_eval::ConstBinOp;
-use crate::hir::ExecSpace;
 use crate::itanium_mangle::{AbiLinkage, BuiltinType, FnRefQual, OperatorKind};
+use gpucc_ir::constexpr_eval::ConstBinOp;
+use gpucc_ir::mir::ExecSpace;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct CxxQualName {

@@ -1,4 +1,4 @@
-//! C99 / C11 Language Extensions for `gpucc-ir`:
+//! C99 / C11 Language Extensions for `gpucc-fe`:
 //! - Complete scalar types (`_Bool`/`bool`, `uint8_t`, `int16_t`, `uint16_t`, `uint32_t`, `double` `F64`,
 //!   `size_t`, `uintptr_t`, `intptr_t`, `ptrdiff_t`) & C99 usual arithmetic conversions.
 //! - `typedef`, `enum` (named & anonymous), `union` (offset-0 aligned layout), fixed-size arrays,
@@ -7,62 +7,21 @@
 //! - Core GCC builtins (`__builtin_expect`, `__builtin_clz*`, `__builtin_ctz*`, `__builtin_popcount*`,
 //!   `__builtin_bswap*`, `__atomic_load_n`, `__atomic_store_n`, `__atomic_fetch_add`, `__sync_synchronize`).
 
-use rustc_hash::FxHashMap;
-
-use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::dyck::DyckTree;
 use crate::expr_ansv::{
-    decode_string_literal, parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp, ExprCartesianTree,
-    ExprNodeKind, GenericAssoc, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
+    BinExprOp, ExprCartesianTree, ExprNodeKind, GenericAssoc, IntLitVal, NO_EXPR, ParsedTypeSpec,
+    UnaryExprOp, decode_string_literal, parse_expr_ansv, try_parse_type_slice,
 };
 use crate::hir::{
-    DataReloc, GlobalSectionKind, HirAggLayoutAttr, HirAggMemberRef, HirAggMemberSpec, HirGlobalVar,
-    HirType,
-    HirTypeTable, StructId, SymLinkage, TlsLayout, TypeId,
+    HirAggLayoutAttr, HirAggMemberRef, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable,
+    StructId, TlsLayout, TypeId,
 };
 use crate::lexer::{TokKind, TokTable};
-
-/// Bit-manipulation intrinsic sub-opcode packed into `MirInst::aux` for `MirOp::BitIntrinsic`.
-#[repr(u16)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BitIntrinsicKind {
-    Clz32 = 0,
-    Clz64 = 1,
-    Ctz32 = 2,
-    Ctz64 = 3,
-    Popcnt32 = 4,
-    Popcnt64 = 5,
-    Bswap32 = 6,
-    Bswap64 = 7,
-}
-
-impl BitIntrinsicKind {
-    pub fn from_u16(v: u16) -> Self {
-        match v {
-            0 => Self::Clz32,
-            1 => Self::Clz64,
-            2 => Self::Ctz32,
-            3 => Self::Ctz64,
-            4 => Self::Popcnt32,
-            5 => Self::Popcnt64,
-            6 => Self::Bswap32,
-            _ => Self::Bswap64,
-        }
-    }
-
-    pub fn eval_const(self, val: i64) -> i64 {
-        match self {
-            Self::Clz32 => (val as u32).leading_zeros() as i64,
-            Self::Clz64 => (val as u64).leading_zeros() as i64,
-            Self::Ctz32 => (val as u32).trailing_zeros() as i64,
-            Self::Ctz64 => (val as u64).trailing_zeros() as i64,
-            Self::Popcnt32 => (val as u32).count_ones() as i64,
-            Self::Popcnt64 => (val as u64).count_ones() as i64,
-            Self::Bswap32 => ((val as u32).swap_bytes()) as i64,
-            Self::Bswap64 => ((val as u64).swap_bytes()) as i64,
-        }
-    }
-}
+use gpucc_algebra::{ComputeBackend, SequentialBackend};
+use gpucc_ir::mir::{
+    BitIntrinsicKind, DataReloc, GlobalSectionKind, SymLinkage, string_literal_bytes,
+};
+use rustc_hash::FxHashMap;
 
 /// Built-in `<stdint.h>` / `<stddef.h>` / `<sys/types.h>` identifier aliases recognized even when
 /// `#include <stdint.h>` was stripped as a preprocessor directive by Pass 1.
@@ -5994,7 +5953,7 @@ fn eval_const_long_double_bits(
     if ty == types.long_double_x87_ty {
         return Err(
             "unsupported: initializer for a `long double` object (x87 80-bit extended precision \
-             is not implemented by `gpucc-ir` on x86-64)"
+             is not implemented by `gpucc-fe` on x86-64)"
                 .to_string(),
         );
     }

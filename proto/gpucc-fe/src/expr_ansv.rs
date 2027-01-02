@@ -11,11 +11,11 @@
 //! 3. By the Cartesian Tree <-> ANSV theorem, `parent[i] = argmax_{L[i], R[i]} Key`
 //!    directly links every operator and operand into a flat `ExprForest` in one pass.
 
-use std::borrow::Cow;
-
-use crate::algebra::{ComputeBackend, Monoid};
 use crate::dyck::DyckTree;
 use crate::lexer::{TokKind, TokTable};
+use gpucc_algebra::{AnsvKey, ComputeBackend, MinAnsvKey, Monoid};
+use gpucc_ir::mir::string_literal_bytes;
+use std::borrow::Cow;
 
 pub const NO_EXPR: u32 = u32::MAX;
 
@@ -227,36 +227,6 @@ pub enum ExprNodeKind {
     Comma,
     /// Postfix `++` / `--` (`+1` or `-1` in-place).
     PostfixIncDec { is_inc: bool },
-}
-
-/// Lexicographic total-order priority key for Min-Cartesian Tree construction.
-/// Smaller key = looser binding = closer to the root of the expression AST.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct AnsvKey {
-    pub depth: u32,
-    pub prec: u8,
-    pub tie: u32,
-    pub index: u32,
-}
-
-/// Associative `min` monoid over `AnsvKey` used to build the parallel ANSV tournament tree.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MinAnsvKey(pub Option<AnsvKey>);
-
-impl Monoid for MinAnsvKey {
-    #[inline]
-    fn identity() -> Self {
-        Self(None)
-    }
-
-    #[inline]
-    fn combine(&self, other: &Self) -> Self {
-        match (self.0, other.0) {
-            (None, x) => Self(x),
-            (x, None) => Self(x),
-            (Some(a), Some(b)) => Self(Some(a.min(b))),
-        }
-    }
 }
 
 /// Flat Structure-of-Arrays expression Cartesian tree built by Pass 3.
@@ -2125,11 +2095,6 @@ pub(crate) fn decode_string_literal(raw: &str) -> String {
         i += 1; // closing quote
     }
     out
-}
-
-/// Recover the raw execution-charset bytes of a string produced by [`decode_string_literal`].
-pub fn string_literal_bytes(s: &str) -> Vec<u8> {
-    s.chars().map(|c| c as u32 as u8).collect()
 }
 
 /// Parse a C99 §6.4.4.2 hexadecimal floating constant body (`0x1.8p3`, `0X.8P-2`, no suffix) exactly.

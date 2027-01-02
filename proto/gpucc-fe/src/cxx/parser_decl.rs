@@ -1,14 +1,13 @@
 //! C++17/20 Declaration, Namespace, Template, Class/Inheritance, Enum & Type Parser.
 
-use rustc_hash::FxHashSet;
-
-use crate::hir::ExecSpace;
 use crate::itanium_mangle::{AbiLinkage, BuiltinType, FnRefQual, OperatorKind};
 use crate::lexer::TokKind;
+use gpucc_ir::mir::ExecSpace;
+use rustc_hash::FxHashSet;
 
 use super::ast::*;
 use super::cursor::*;
-use super::parser_type::{fallback_std_alias_builtin, STD_FIXED_WIDTH_ALIAS_NAMES};
+use super::parser_type::{STD_FIXED_WIDTH_ALIAS_NAMES, fallback_std_alias_builtin};
 
 pub(super) const BUILTIN_NEON_TYPE_NAMES: &[&str] = &[
     "int8x16_t",

@@ -2,15 +2,14 @@
 
 use std::collections::HashMap as StdHashMap;
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::algebra::{ComputeBackend, SequentialBackend};
-use crate::constexpr_eval::{ConstEnv, ConstIntKind, ConstVal};
 use crate::hir::{
-    ExecSpace, HirConstantVar, HirExternFunc, HirFnSig, HirFunc, HirGlobalVar, HirInitFiniEntry,
-    HirTypeTable, StructId, SymLinkage, TypeId,
+    HirConstantVar, HirExternFunc, HirFnSig, HirFunc, HirGlobalVar, HirTypeTable, StructId, TypeId,
 };
 use crate::itanium_mangle::{BuiltinType, FnRefQual, MangleTemplateArg, MangleType, NameSegment};
+use gpucc_algebra::{ComputeBackend, SequentialBackend};
+use gpucc_ir::constexpr_eval::{ConstEnv, ConstIntKind, ConstVal};
+use gpucc_ir::mir::{ExecSpace, InitFiniEntry, SymLinkage};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -158,8 +157,8 @@ impl CxxType {
         }
     }
 
-    pub(super) fn from_simd_lane_kind(kind: crate::simd::SimdLaneKind) -> Self {
-        use crate::simd::SimdLaneKind;
+    pub(super) fn from_simd_lane_kind(kind: gpucc_ir::mir::simd::SimdLaneKind) -> Self {
+        use gpucc_ir::mir::simd::SimdLaneKind;
         match kind {
             SimdLaneKind::I8x16 => Self::Vector {
                 elem: BuiltinType::SChar,
@@ -204,8 +203,8 @@ impl CxxType {
         }
     }
 
-    pub(super) fn simd_lane_kind(&self, char_is_unsigned: bool) -> Option<crate::simd::SimdLaneKind> {
-        use crate::simd::SimdLaneKind;
+    pub(super) fn simd_lane_kind(&self, char_is_unsigned: bool) -> Option<gpucc_ir::mir::simd::SimdLaneKind> {
+        use gpucc_ir::mir::simd::SimdLaneKind;
         let (elem, lanes) = self.vector_info()?;
         match (elem, lanes) {
             (BuiltinType::SChar, 16) => Some(SimdLaneKind::I8x16),
@@ -932,8 +931,8 @@ pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) const_env: ConstEnv,
     pub(super) rodata_strings: Vec<String>,
     pub(super) globals: Vec<HirGlobalVar>,
-    pub(super) ctors: Vec<HirInitFiniEntry>,
-    pub(super) dtors: Vec<HirInitFiniEntry>,
+    pub(super) ctors: Vec<InitFiniEntry>,
+    pub(super) dtors: Vec<InitFiniEntry>,
     pub(super) cxx_global_vars: Vec<(String, CxxType, TypeId)>,
     pub(super) cxx_global_var_by_fq: FxHashMap<String, u32>,
     pub(super) pending_extern_vars: FxHashMap<String, CxxGlobalVarAst>,
@@ -1075,7 +1074,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     }
 
     fn register_builtin_aarch64_neon_cxx_types(&mut self) {
-        use crate::simd::SimdLaneKind;
+        use gpucc_ir::mir::simd::SimdLaneKind;
         crate::simd::register_builtin_neon_types(&mut self.types);
 
         let q_specs: &[(&str, BuiltinType, u8)] = &[
@@ -1132,7 +1131,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ("float64x2", "float64x2_t", SimdLaneKind::F64x2),
         ] {
             let elem_vty = q_cxx[base_q].clone();
-            let hir_vty = lkind.intern_hir_type(&mut self.types);
+            let hir_vty = crate::simd::intern_hir_type(lkind, &mut self.types);
             for count in [2u32, 3, 4] {
                 let tuple_td = format!("{base_name}x{count}_t");
                 let hir_ty = self

@@ -10,14 +10,15 @@ name = "gpucc-ng"
 path = "src/main.rs"
 
 [dependencies]
+gpucc-algebra = { path = "../gpucc-algebra" }
+gpucc-as = { path = "../gpucc-as" }
 gpucc-codegen = { path = "../gpucc-codegen" }
-gpucc-ir = { path = "../gpucc-ir" }
-gpucc-ld = { path = "../gpucc-ld" }
-gpucc-vk = { path = "../gpucc-vk" }
-gpucc-hal = { path = "../gpucc-hal" }
 gpucc-driver = { path = "../gpucc-driver" }
 gpucc-fe = { path = "../gpucc-fe" }
+gpucc-hal = { path = "../gpucc-hal" }
+gpucc-ir = { path = "../gpucc-ir" }
+gpucc-ld = { path = "../gpucc-ld" }
 gpucc-preproc = { path = "../gpucc-preproc" }
-gpucc-as = { path = "../gpucc-as" }
+gpucc-vk = { path = "../gpucc-vk" }
 rayon.workspace = true
 rustc-hash.workspace = true

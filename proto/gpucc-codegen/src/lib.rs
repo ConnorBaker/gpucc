@@ -34,8 +34,8 @@ pub mod regalloc;
 pub mod rewrite;
 pub mod spirv16;
 
-use gpucc_algebra::{ComputeBackend, ParallelCpuBackend, SequentialBackend};
-use gpucc_ir::{CompiledPipeline, TargetArch, compile_pipeline_for_target, cuda_abi};
+use gpucc_algebra::{ComputeBackend, SequentialBackend};
+use gpucc_ir::{MirPipeline, TargetArch, cuda_abi};
 
 use crate::codegen_aarch64::emit_aarch64_elf_with_asm;
 use crate::codegen_ptx::emit_ptx_module_with_arch;
@@ -58,25 +58,12 @@ impl Default for EmitOptions {
     }
 }
 
-/// Compile one or more `.c`/`.cu` translation units directly to target artifact bytes.
-pub fn compile_to_target<B: ComputeBackend>(
-    sources: &[(&str, &str)],
-    target: TargetArch,
-    backend: &B,
-) -> Result<Vec<u8>, String> {
-    let pipeline = compile_pipeline_for_target(sources, target, backend)?;
-    emit_target_artifact_with_backend(&pipeline, target, &EmitOptions::default(), backend)
-}
-
-pub fn emit_target_artifact(
-    pipeline: &CompiledPipeline,
-    target: TargetArch,
-) -> Result<Vec<u8>, String> {
+pub fn emit_target_artifact(pipeline: &MirPipeline, target: TargetArch) -> Result<Vec<u8>, String> {
     emit_target_artifact_with_options(pipeline, target, &EmitOptions::default())
 }
 
 pub fn emit_target_artifact_with_options(
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     target: TargetArch,
     opts: &EmitOptions,
 ) -> Result<Vec<u8>, String> {
@@ -84,7 +71,7 @@ pub fn emit_target_artifact_with_options(
 }
 
 pub fn emit_target_artifact_with_backend<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     target: TargetArch,
     opts: &EmitOptions,
     backend: &B,
@@ -96,7 +83,7 @@ pub fn emit_target_artifact_with_backend<B: ComputeBackend>(
 /// an optional pre-assembled [`gpucc_as::Module`] (or automatically lowering any host inline
 /// `asm(...)` statements in `pipeline` when `asm_module` is `None`) in a single ELF64 pass.
 pub fn emit_target_artifact_with_asm_and_backend<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     target: TargetArch,
     opts: &EmitOptions,
     asm_module: Option<&gpucc_as::Module>,
@@ -105,7 +92,8 @@ pub fn emit_target_artifact_with_asm_and_backend<B: ComputeBackend>(
     match target {
         TargetArch::AArch64 | TargetArch::X86_64 => {
             if !opts.freestanding
-                && (pipeline.hir.has_cuda_launches || !pipeline.hir.constant_vars.is_empty())
+                && (pipeline.split.host.has_cuda_launches
+                    || !pipeline.split.device.const_vars.is_empty())
             {
                 let cfg = cuda_abi::CudaAbiConfig::default();
                 return emit_cuda_host_elf_with_asm(
@@ -114,7 +102,6 @@ pub fn emit_target_artifact_with_asm_and_backend<B: ComputeBackend>(
             }
             let mut scratch = None;
             let (host_mir, eff_asm) = host_inline_asm::ensure_mir_inline_asms_lowered(
-                Some(&pipeline.hir),
                 &pipeline.split.host,
                 asm_module,
                 target,
@@ -136,7 +123,7 @@ pub fn emit_target_artifact_with_asm_and_backend<B: ComputeBackend>(
 /// with explicit `CudaAbiConfig` (supporting single-`.o` embedded fatbin, external fatbin `.o`,
 /// and `-fgpu-rdc` separate compilation).
 pub fn emit_cuda_host_elf<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     target: TargetArch,
     cfg: &cuda_abi::CudaAbiConfig,
     freestanding: bool,
@@ -147,7 +134,7 @@ pub fn emit_cuda_host_elf<B: ComputeBackend>(
 
 /// [`emit_cuda_host_elf`] with explicit `-fPIC` (`GOT`-relative global / function addresses).
 pub fn emit_cuda_host_elf_with_pic<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     target: TargetArch,
     cfg: &cuda_abi::CudaAbiConfig,
     freestanding: bool,
@@ -160,7 +147,7 @@ pub fn emit_cuda_host_elf_with_pic<B: ComputeBackend>(
 /// Emit a CUDA-enabled host ELF64 `.o` (`EM_AARCH64` or `EM_X86_64`), fusing any host inline/top
 /// [`gpucc_as::Module`] directly into the single-pass ELF64 `ET_REL` `.o` emission.
 pub fn emit_cuda_host_elf_with_asm<B: ComputeBackend>(
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     target: TargetArch,
     cfg: &cuda_abi::CudaAbiConfig,
     freestanding: bool,
@@ -171,23 +158,12 @@ pub fn emit_cuda_host_elf_with_asm<B: ComputeBackend>(
     let mut host_mir = pipeline.split.host.clone();
     let auto_asm = if asm_module.is_none() && host_inline_asm::has_unlowered_inline_asms(&host_mir)
     {
-        host_inline_asm::lower_tu_host_asm_module(
-            Some(&pipeline.hir),
-            &mut host_mir,
-            &[],
-            target,
-            "gpucc_ir_cuda",
-        )?
+        host_inline_asm::lower_tu_host_asm_module(&mut host_mir, &[], target, "gpucc_ir_cuda")?
     } else {
         None
     };
     if !freestanding {
-        cuda_abi::synthesize_cuda_host_runtime(
-            &pipeline.hir,
-            &pipeline.split.device,
-            &mut host_mir,
-            cfg,
-        );
+        cuda_abi::synthesize_cuda_host_runtime(&pipeline.split.device, &mut host_mir, cfg);
     }
     let eff_asm = asm_module.or(auto_asm.as_ref());
     match target {
@@ -201,10 +177,4 @@ pub fn emit_cuda_host_elf_with_asm<B: ComputeBackend>(
             "`emit_cuda_host_elf_with_asm` expects host target `AArch64` or `X86_64`".to_string(),
         ),
     }
-}
-
-/// Convenience entry point using the default multi-threaded `ParallelCpuBackend`.
-pub fn compile_parallel(sources: &[(&str, &str)], target: TargetArch) -> Result<Vec<u8>, String> {
-    let backend = ParallelCpuBackend::default();
-    compile_to_target(sources, target, &backend)
 }

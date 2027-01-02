@@ -21,17 +21,10 @@ use object::write::StringId;
 use object::write::elf::{FileHeader, Rel, SectionHeader, SectionIndex, Sym, SymbolIndex, Writer};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use gpucc_ir::hir::{
-    GlobalSectionKind, HirGlobalVar, HirInitFiniEntry, HirSymbolAlias, SymLinkage, SymVisibility,
+use gpucc_ir::mir::{
+    EmbeddedFatbin, GlobalSectionKind, HOST_INLINE_ASM_STUB_PREFIX, InitFiniEntry, MirGlobalVar,
+    MirModule, SymLinkage, SymVisibility, SymbolAlias, TlsModel,
 };
-use gpucc_ir::mir::{EmbeddedFatbin, HOST_INLINE_ASM_STUB_PREFIX, MirModule};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TlsModel {
-    LocalExec,
-    InitialExec,
-    Descriptor,
-}
 
 /// Select once per object, not per `SymbolAddr`. A PIC object may become a
 /// dlopen'd DSO, even for internal definitions. The linker can relax the
@@ -174,13 +167,13 @@ pub struct Elf64ObjectBuilder {
     rodata_entries: Vec<RodataStrEntry>,
     rodata_has_embedded_nul: bool,
     pub funcs: Vec<FuncSection>,
-    pub globals: Vec<HirGlobalVar>,
+    pub globals: Vec<MirGlobalVar>,
     pub data_sections: bool,
     pub externs: Vec<String>,
     pub init_array_funcs: Vec<String>,
-    pub ctors: Vec<HirInitFiniEntry>,
-    pub dtors: Vec<HirInitFiniEntry>,
-    pub symbol_aliases: Vec<HirSymbolAlias>,
+    pub ctors: Vec<InitFiniEntry>,
+    pub dtors: Vec<InitFiniEntry>,
+    pub symbol_aliases: Vec<SymbolAlias>,
     pub sym_visibilities: HashMap<String, SymVisibility>,
     pub embedded_fatbin: Option<EmbeddedFatbin>,
     pub extra_sections: Vec<ExtraSection>,
@@ -218,7 +211,7 @@ impl Elf64ObjectBuilder {
 
     pub fn add_rodata_cstr(&mut self, s: &str) -> u32 {
         let off = self.rodata_str.len() as u64;
-        let bytes = gpucc_ir::expr_ansv::string_literal_bytes(s);
+        let bytes = gpucc_ir::mir::string_literal_bytes(s);
         self.rodata_has_embedded_nul |= bytes.contains(&0);
         self.rodata_str.extend_from_slice(&bytes);
         self.rodata_str.push(0);
@@ -234,7 +227,7 @@ impl Elf64ObjectBuilder {
         self.funcs.push(section);
     }
 
-    pub fn push_global(&mut self, global: HirGlobalVar) {
+    pub fn push_global(&mut self, global: MirGlobalVar) {
         self.globals.push(global);
     }
 
@@ -249,19 +242,19 @@ impl Elf64ObjectBuilder {
 
     pub fn emit_bytes(&self) -> Vec<u8> {
         struct PlacedGlobal<'a> {
-            g: &'a HirGlobalVar,
+            g: &'a MirGlobalVar,
             sec_idx: SectionIndex,
             offset: u64,
         }
 
         // 1. Pack `.rodata`, `.data`, and `.bss` global object symbols.
         let (mut rodata_obj_bytes, mut rodata_obj_align) = (Vec::new(), 1u64);
-        let mut rodata_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
+        let mut rodata_globals: Vec<(&MirGlobalVar, u64)> = Vec::new();
         let (mut data_bytes, mut data_align) = (Vec::new(), 1u64);
-        let mut data_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
+        let mut data_globals: Vec<(&MirGlobalVar, u64)> = Vec::new();
         let mut data_relocs: Vec<(u64, String, i64)> = Vec::new();
         let (mut bss_size, mut bss_align) = (0u64, 1u64);
-        let mut bss_globals: Vec<(&HirGlobalVar, u64)> = Vec::new();
+        let mut bss_globals: Vec<(&MirGlobalVar, u64)> = Vec::new();
         let abs64_r_type = self.abs64_reloc_type();
         let mut effective_extra_sections: Vec<ExtraSection> = Vec::new();
         // Use the extra-section relocation path for pointers in the TLS image.
@@ -270,7 +263,7 @@ impl Elf64ObjectBuilder {
         // so a .tbss section requires no backing bytes, even during layout.
         let mut tls_sizes = Vec::new();
         let mut tls_sections = [None; 2];
-        let object_type = |g: &HirGlobalVar| if g.section.is_tls() { STT_TLS } else { STT_OBJECT };
+        let object_type = |g: &MirGlobalVar| if g.section.is_tls() { STT_TLS } else { STT_OBJECT };
 
         for g in &self.globals {
             let al = (g.align.max(1) as usize).next_power_of_two();
@@ -341,7 +334,7 @@ impl Elf64ObjectBuilder {
         let has_prioritized_or_fini = !self.ctors.is_empty() || !self.dtors.is_empty();
         if has_prioritized_or_fini {
             let mut emit_ptr_array_group =
-                |entries: &[HirInitFiniEntry], tail_defaults: &[String], base: &str, sh_type: u32| {
+                |entries: &[InitFiniEntry], tail_defaults: &[String], base: &str, sh_type: u32| {
                     let mut by_prio: BTreeMap<u16, Vec<String>> = BTreeMap::new();
                     let mut defaults: Vec<String> = Vec::new();
                     for e in entries {
@@ -801,7 +794,7 @@ impl Elf64ObjectBuilder {
         let mut resolved_global_aliases: Vec<(String, u8, SectionIndex, u64, u64, u8, u8)> = Vec::new();
         let mut symver_undef_renames: FxHashMap<String, String> = FxHashMap::default();
         if !self.symbol_aliases.is_empty() {
-            let alias_map: FxHashMap<&str, &HirSymbolAlias> = self
+            let alias_map: FxHashMap<&str, &SymbolAlias> = self
                 .symbol_aliases
                 .iter()
                 .filter(|a| !a.is_symver)

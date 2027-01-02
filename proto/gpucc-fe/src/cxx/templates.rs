@@ -2,16 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::hir::{HirAggLayoutAttr, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable};
+use crate::itanium_mangle::{AbiLinkage, BuiltinType, mangle_type_str};
+use gpucc_algebra::{ComputeBackend, align_up};
+use gpucc_ir::constexpr_eval::{ConstIntKind, ConstVal};
+use gpucc_ir::mir::{DataReloc, GlobalSectionKind, SymLinkage};
 use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::algebra::ComputeBackend;
-use crate::constexpr_eval::{ConstIntKind, ConstVal};
-use crate::hir::{
-    DataReloc, GlobalSectionKind, HirAggLayoutAttr, HirAggMemberSpec, HirGlobalVar, HirType, HirTypeTable,
-    SymLinkage,
-};
-use crate::itanium_mangle::{mangle_type_str, AbiLinkage, BuiltinType};
-use crate::layout_euler::align_up;
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -1435,7 +1431,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let a = &self.func_asts[self.func_instances[ri.0 as usize].ast_idx];
                 (a.tu_idx, a.exec_space, a.has_explicit_exec_space)
             } else {
-                (0, crate::hir::ExecSpace::Host, false)
+                (0, gpucc_ir::mir::ExecSpace::Host, false)
             };
             let implicit_dtor = CxxFuncAst {
                 tu_idx,

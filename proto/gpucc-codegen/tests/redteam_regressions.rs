@@ -18,9 +18,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::{EmitOptions, compile_to_target, emit_target_artifact_with_options};
-use gpucc_ir::{TargetArch, compile_pipeline};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_options};
+use gpucc_fe::compile_pipeline;
+use gpucc_ir::TargetArch;
 
 const PTXAS_BIN_FALLBACK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
@@ -426,7 +428,7 @@ fn critical2_3_6_high5_ptx_traps_and_configurable_gpu_arch() {
     "#;
 
     let backend = ParallelCpuBackend::with_threads(4);
-    let pipeline = compile_pipeline(&[("traps.cu", cu_src)], &backend).unwrap();
+    let pipeline = compile_pipeline(&[("traps.cu", cu_src)], &backend).unwrap().into_mir_pipeline();
     let ptx_bytes = emit_target_artifact_with_options(
         &pipeline,
         TargetArch::Ptx,
@@ -474,9 +476,9 @@ fn high4_medium2_multi_tu_static_and_separate_template_sections_and_linkage() {
     let dir = scratch_dir("linkage_sections");
     let compile = |input: &std::path::Path, output: &std::path::Path, target, freestanding| {
         let source = fs::read_to_string(input).unwrap();
-        let pipeline = gpucc_ir::compile_pipeline_for_target(
+        let pipeline = gpucc_fe::compile_pipeline_for_target(
             &[(input.to_str().unwrap(), &source)], target, &SequentialBackend,
-        ).unwrap();
+        ).unwrap().into_mir_pipeline();
         let opts = EmitOptions { freestanding, ..EmitOptions::default() };
         fs::write(output, emit_target_artifact_with_options(&pipeline, target, &opts).unwrap()).unwrap();
     };
@@ -611,7 +613,8 @@ fn high4_medium2_multi_tu_static_and_separate_template_sections_and_linkage() {
 fn round3_parallel_64_tu_bit_exact_and_peephole_kernels() {
     use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
     use gpucc_codegen::{emit_target_artifact_with_backend, EmitOptions};
-    use gpucc_ir::{compile_pipeline, TargetArch};
+    use gpucc_fe::compile_pipeline;
+    use gpucc_ir::TargetArch;
 
     // 1. 64 TUs x 12 functions = 768 functions + cross-TU `mix_t<int>` template
     let mut tu_names = Vec::with_capacity(64);
@@ -643,10 +646,11 @@ fn round3_parallel_64_tu_bit_exact_and_peephole_kernels() {
     let par = ParallelCpuBackend::default();
     let opts = EmitOptions::default();
 
-    let art_seq = compile_pipeline(&refs, &seq).expect("seq 64-TU compile");
+    let art_seq = compile_pipeline(&refs, &seq).expect("seq 64-TU compile").into_mir_pipeline();
     let art_par = compile_pipeline(&refs, &par).expect("par 64-TU compile");
     assert_eq!(art_par.hir.monomorph_stats.total_call_sites, 64 * 12);
     assert_eq!(art_par.hir.monomorph_stats.unique_instantiations, 1);
+    let art_par = art_par.into_mir_pipeline();
     assert_eq!(art_par.split.host.funcs.len(), 64 * 12 + 1);
 
     let a64_seq =
@@ -700,7 +704,7 @@ fn round3_parallel_64_tu_bit_exact_and_peephole_kernels() {
         }
     "#;
 
-    let kern_art = compile_pipeline(&[("kernels.c", kernels_src)], &par).unwrap();
+    let kern_art = compile_pipeline(&[("kernels.c", kernels_src)], &par).unwrap().into_mir_pipeline();
     let kern_elf =
         emit_target_artifact_with_backend(&kern_art, TargetArch::AArch64, &opts, &par).unwrap();
 

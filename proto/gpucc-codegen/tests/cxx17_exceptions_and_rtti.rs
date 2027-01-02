@@ -44,11 +44,12 @@ use gpucc_ehframe::cie_fde::SHT_X86_64_UNWIND;
 use gpucc_ehframe::eh_frame_hdr::PT_GNU_EH_FRAME;
 use gpucc_ehframe::lsda::ParsedLsda;
 use gpucc_ehframe::parse_eh_frame;
-use gpucc_ir::mir::MirInst;
-use gpucc_ir::{
-    TargetArch, compile_pipeline_for_target,
+use gpucc_fe::{
+    compile_pipeline_for_target,
     itanium_mangle::{BuiltinType, MangleType, NameSegment, mangle_typeinfo, mangle_typeinfo_name},
 };
+use gpucc_ir::TargetArch;
+use gpucc_ir::mir::MirInst;
 use gpucc_ld::{InputSpec, LinkerConfig, MappedInput, OutputKind, link_input_specs};
 
 const FIXTURE: &str = include_str!("cxx_fixtures/exceptions_and_rtti.cpp");
@@ -58,7 +59,8 @@ const STB_WEAK: u8 = 2;
 
 fn compile_pic_object(name: &str, src: &str, arch: TargetArch) -> Vec<u8> {
     let pipeline = compile_pipeline_for_target(&[(name, src)], arch, &SequentialBackend)
-        .unwrap_or_else(|e| panic!("compile_pipeline_for_target({name}, {arch:?}) failed: {e}"));
+        .unwrap_or_else(|e| panic!("compile_pipeline_for_target({name}, {arch:?}) failed: {e}"))
+        .into_mir_pipeline();
     let opts = EmitOptions {
         freestanding: false,
         pic: true,

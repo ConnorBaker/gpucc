@@ -224,6 +224,7 @@ version = "0.1.0"
 dependencies = [
  "gpucc-algebra",
  "gpucc-as",
+ "gpucc-cir",
  "gpucc-driver",
  "gpucc-ehframe",
  "gpucc-fe",
@@ -258,7 +259,8 @@ dependencies = [
 name = "gpucc-fe"
 version = "0.1.0"
 dependencies = [
- "gpucc-codegen",
+ "gpucc-algebra",
+ "gpucc-cir",
  "gpucc-ir",
  "gpucc-preproc",
  "rustc-hash",
@@ -270,6 +272,7 @@ version = "0.1.0"
 dependencies = [
  "gpucc-algebra",
  "gpucc-codegen",
+ "gpucc-fe",
  "gpucc-ir",
  "gpucc-vk",
  "rayon",
@@ -280,6 +283,7 @@ name = "gpucc-ir"
 version = "0.1.0"
 dependencies = [
  "gpucc-algebra",
+ "gpucc-cir",
  "rustc-hash",
 ]
 
@@ -303,6 +307,7 @@ dependencies = [
 name = "gpucc-ng"
 version = "0.1.0"
 dependencies = [
+ "gpucc-algebra",
  "gpucc-as",
  "gpucc-codegen",
  "gpucc-driver",

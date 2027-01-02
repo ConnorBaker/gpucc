@@ -15,7 +15,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::elf_obj::Elf64ObjectBuilder;
 use gpucc_ir::TargetArch;
 use gpucc_ir::cuda_abi::PTX_INLINE_ASM_PREFIX;
-use gpucc_ir::hir::{HirInlineAsm, HirModule};
 use gpucc_ir::mir::{
     HOST_INLINE_ASM_STUB_PREFIX, MirFunc, MirInlineAsm, MirModule, MirOp, MirType,
 };
@@ -154,9 +153,8 @@ pub fn has_unlowered_inline_asms(host_mir: &MirModule) -> bool {
 }
 
 /// Auto-lower any unlowered `MirFunc::inline_asms` in `module` when `asm_module` was not already
-/// pre-lowered by the caller (enabling standalone `gpucc_codegen::compile_to_target` inline-asm support).
+/// pre-lowered by the caller (enabling standalone `MirModule` inline-asm support).
 pub fn ensure_mir_inline_asms_lowered<'a>(
-    hir: Option<&HirModule>,
     module: &'a MirModule,
     asm_module: Option<&'a AssembledModule>,
     arch: TargetArch,
@@ -165,7 +163,7 @@ pub fn ensure_mir_inline_asms_lowered<'a>(
 ) -> Result<(&'a MirModule, Option<&'a AssembledModule>), String> {
     if asm_module.is_none() && has_unlowered_inline_asms(module) {
         let mut copy = module.clone();
-        if let Some(m) = lower_tu_host_asm_module(hir, &mut copy, &[], arch, seed)? {
+        if let Some(m) = lower_tu_host_asm_module(&mut copy, &[], arch, seed)? {
             let slot = scratch.insert((copy, m));
             return Ok((&slot.0, Some(&slot.1)));
         }
@@ -176,7 +174,6 @@ pub fn ensure_mir_inline_asms_lowered<'a>(
 /// Lower function-level `MirInlineAsm` statements and top-level `asm("...")` blocks directly
 /// into an in-memory [`gpucc_as::Module`] via [`gpucc_as::assemble_module`].
 pub fn lower_tu_host_asm_module(
-    hir_module: Option<&HirModule>,
     host_mir: &mut MirModule,
     top_level_asms: &[String],
     ir_arch: TargetArch,
@@ -201,14 +198,12 @@ pub fn lower_tu_host_asm_module(
             if func.inline_asms.is_empty() {
                 continue;
             }
-            let hir_fn = hir_module.and_then(|hm| hm.funcs.iter().find(|hf| hf.name == func.name));
             for k in 0..func.inline_asms.len() {
                 let old_sym = format!("{PTX_INLINE_ASM_PREFIX}{k}");
                 if !func.call_symbols.iter().any(|cs| cs == &old_sym) {
                     continue;
                 }
                 let unique_sym = format!("{HOST_INLINE_ASM_STUB_PREFIX}{tu_hash:016x}_{fi}_{k}");
-                let hir_iasm = hir_fn.and_then(|hf| hf.inline_asms.get(k));
                 let arg_tys = find_call_arg_types(func, &old_sym);
                 for cs in &mut func.call_symbols {
                     if *cs == old_sym {
@@ -220,7 +215,6 @@ pub fn lower_tu_host_asm_module(
                     &unique_sym,
                     &func.name,
                     &func.inline_asms[k],
-                    hir_iasm,
                     &arg_tys,
                     as_arch,
                 )?);
@@ -259,7 +253,6 @@ fn find_call_arg_types(func: &MirFunc, target_sym: &str) -> Vec<MirType> {
 fn validate_host_inline_asm_constraints(
     fn_name: &str,
     iasm: &MirInlineAsm,
-    hir_iasm: Option<&HirInlineAsm>,
     staged_arg_tys: &[MirType],
 ) -> Result<(), String> {
     if iasm.output_tys.iter().any(|&t| !is_gp_int_or_ptr(t)) {
@@ -272,22 +265,20 @@ fn validate_host_inline_asm_constraints(
             "unsupported floating-point input operand in host inline `asm` in `{fn_name}` (only integer/pointer GP register operands are supported)"
         ));
     }
-    if let Some(hasm) = hir_iasm {
-        for (constr, _, _) in &hasm.outputs {
-            let c = constr.trim();
-            if !matches!(c, "=r" | "=&r" | "+r" | "+&r") {
-                return Err(format!(
-                    "unsupported host inline `asm` output constraint `{c}` in `{fn_name}` (supported: `=r`, `=&r`, `+r`, `+&r`)"
-                ));
-            }
+    for constr in &iasm.output_constraints {
+        let c = constr.trim();
+        if !matches!(c, "=r" | "=&r" | "+r" | "+&r") {
+            return Err(format!(
+                "unsupported host inline `asm` output constraint `{c}` in `{fn_name}` (supported: `=r`, `=&r`, `+r`, `+&r`)"
+            ));
         }
-        for (constr, _) in &hasm.inputs {
-            let c = constr.trim();
-            if c != "r" {
-                return Err(format!(
-                    "unsupported host inline `asm` input constraint `{c}` in `{fn_name}` (supported: `r`)"
-                ));
-            }
+    }
+    for constr in &iasm.input_constraints {
+        let c = constr.trim();
+        if c != "r" {
+            return Err(format!(
+                "unsupported host inline `asm` input constraint `{c}` in `{fn_name}` (supported: `r`)"
+            ));
         }
     }
     Ok(())
@@ -425,12 +416,11 @@ fn synthesize_inline_asm_stub(
     sym_name: &str,
     fn_name: &str,
     iasm: &MirInlineAsm,
-    hir_iasm: Option<&HirInlineAsm>,
     staged_arg_tys: &[MirType],
     arch: AsArch,
 ) -> Result<String, String> {
-    validate_host_inline_asm_constraints(fn_name, iasm, hir_iasm, staged_arg_tys)?;
-    let clobbers: &[String] = hir_iasm.map_or(&[], |h| h.clobbers.as_slice());
+    validate_host_inline_asm_constraints(fn_name, iasm, staged_arg_tys)?;
+    let clobbers: &[String] = &iasm.clobbers;
     let num_out = iasm.num_outputs as usize;
     let mut save_prologue = String::new();
     let mut prologue = String::new();

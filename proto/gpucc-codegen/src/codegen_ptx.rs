@@ -16,7 +16,6 @@
 use std::collections::HashSet;
 use std::fmt::Write;
 
-use gpucc_ir::c99_ext::BitIntrinsicKind;
 use gpucc_ir::cuda_abi::{
     PTX_INLINE_ASM_PREFIX, PTX_INTRIN_ATOMIC_ADD_F32, PTX_INTRIN_ATOMIC_ADD_S32,
     PTX_INTRIN_ATOMIC_ADD_U32, PTX_INTRIN_ATOMIC_CAS_B32, PTX_INTRIN_ATOMIC_EXCH_B32,
@@ -27,9 +26,9 @@ use gpucc_ir::cuda_abi::{
     PTX_INTRIN_SYNCTHREADS, PTX_INTRIN_SYNCWARP, PTX_INTRIN_THREADFENCE,
     PTX_INTRIN_THREADFENCE_BLOCK,
 };
-use gpucc_ir::hir::{ExecSpace, SmallStructRetDesc, SymLinkage};
 use gpucc_ir::mir::{
-    MirCond, MirExtern, MirFunc, MirInlineAsm, MirModule, MirOp, MirType, NO_VREG,
+    BitIntrinsicKind, ExecSpace, MirCond, MirExtern, MirFunc, MirInlineAsm, MirModule, MirOp,
+    MirType, NO_VREG, SmallStructRetDesc, SymLinkage,
 };
 
 /// Select the minimum PTX ISA `.version` required by `ptxas` for `gpu_arch`:

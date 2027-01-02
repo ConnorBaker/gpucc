@@ -1,9 +1,9 @@
 //! C++17/20 Token Dialect Normalization, Feature Classification & Split-`>>` Token Cursor.
 
-use crate::algebra::ComputeBackend;
 use crate::dyck::DyckTree;
 use crate::expr_ansv::decode_string_literal;
-use crate::lexer::{lex_source, TokKind, TokTable, TOK_FLAG_OPERATOR};
+use crate::lexer::{TOK_FLAG_OPERATOR, TokKind, TokTable, lex_source};
+use gpucc_algebra::ComputeBackend;
 
 use super::ast::CxxTypeExpr;
 

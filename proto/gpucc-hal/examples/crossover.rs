@@ -16,11 +16,12 @@
 //! - **vs any CPU**: faster than both CPU backends;
 //! - **vs ParallelCpuBackend**: faster than the backend's own CPU fallback.
 
-use gpucc_algebra::{ComputeBackend, LexEndo16, Monoid, ParallelCpuBackend, SequentialBackend};
+use gpucc_algebra::{
+    AffineAlign, Bicyclic, ComputeBackend, EulerMonoid, LexEndo16, Monoid, ParallelCpuBackend,
+    ProductBicyclic, SequentialBackend,
+};
+use gpucc_fe::lexer::lex_endo_from_window;
 use gpucc_hal::{DeviceKind, HalConfig, HybridBackend, WaveDevicePreference};
-use gpucc_ir::dyck::{Bicyclic, ProductBicyclic};
-use gpucc_ir::layout_euler::{AffineAlign, EulerMonoid};
-use gpucc_ir::lexer::lex_endo_from_window;
 use std::time::{Duration, Instant};
 
 struct Rng(u64);

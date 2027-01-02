@@ -12,15 +12,12 @@ use std::process::Command;
 
 use rustc_hash::FxHashSet;
 
-pub use gpucc_driver::{
-    DaemonCliOptions, DriverEnv, OrderedDriverItem, SourceInputKind, classify_input_path,
-    join_cwd_preserving_curdir,
-};
 use gpucc_driver::{
-    DriverParseOutcome, DriverPersona, LanguageFamily, LanguageStandard, LinkIcfMode,
-    LinkSymbolicMode, LinkUnresolvedPolicy, NVCC_PERSONA_DEFAULT_SM, NVCC_PERSONA_VERSION,
-    NvccToolkitLayout, NvccVerboseJob, NvccVersion, ParsedCommand, TargetArch as CliTargetArch,
-    format_nvcc_verbose_preamble, format_nvcc_verbose_trace, format_nvcc_version_banner,
+    DaemonCliOptions, DriverEnv, DriverParseOutcome, DriverPersona, LanguageFamily,
+    LanguageStandard, LinkIcfMode, LinkSymbolicMode, LinkUnresolvedPolicy, NVCC_PERSONA_DEFAULT_SM,
+    NVCC_PERSONA_VERSION, NvccToolkitLayout, NvccVerboseJob, NvccVersion, OrderedDriverItem,
+    ParsedCommand, SourceInputKind, TargetArch as CliTargetArch, format_nvcc_verbose_preamble,
+    format_nvcc_verbose_trace, format_nvcc_version_banner, join_cwd_preserving_curdir,
     parse_driver_command_with_env_and_cwd,
 };
 use gpucc_ld::{
@@ -629,7 +626,7 @@ pub fn usage_banner() -> &'static str {
      Options:\n\
        --target=<aarch64|x86_64|nvptx64>  Target architecture (default: host native)\n\
        -E                                 Preprocess only via gpucc-preproc\n\
-       -fsyntax-only                      Preprocess & check syntax/types via gpucc-ir without codegen\n\
+       -fsyntax-only                      Preprocess & check syntax/types via gpucc-fe without codegen\n\
        -c                                 Compile/assemble to .o without linking\n\
        -shared / -pie / -no-pie / -static Hosted dynamic library, PIE, dynamic exec, or static exec\n\
        -fPIC / -fPIE                      Emit GOT-relative position-independent machine code\n\

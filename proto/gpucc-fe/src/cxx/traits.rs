@@ -1,7 +1,7 @@
 //! GCC `libstdc++` `<type_traits>` & `<utility>` Compiler Type-Trait Intrinsics.
 
-use crate::algebra::ComputeBackend;
 use crate::itanium_mangle::BuiltinType;
+use gpucc_algebra::ComputeBackend;
 
 use super::ast::*;
 use super::templates::is_numeric_or_unscoped_enum;

@@ -16,10 +16,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::SequentialBackend;
-use gpucc_codegen::compile_to_target;
+use gpucc_fe::compile_pipeline;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline};
 
 fn host_target_arch() -> TargetArch {
     if cfg!(target_arch = "x86_64") {
@@ -219,7 +220,7 @@ int gpucc_consume_gxx_cute_pair(int a, int b) {{
 
     // Pure-Rust MIR & dual-architecture codegen verification (always runs, even in pure sandbox!):
     let pipeline = compile_pipeline(&[("abi_reg_ret.cpp", gpucc_src.as_str())], &SequentialBackend)
-        .expect("compile abi_reg_ret.cpp");
+        .expect("compile abi_reg_ret.cpp").into_mir_pipeline();
     let find_fn = |sym: &str| {
         pipeline
             .split

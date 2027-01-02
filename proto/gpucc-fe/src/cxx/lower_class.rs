@@ -1,14 +1,14 @@
 //! HIR Function Body Entry, Constructor/Destructor Chaining, Vptr Init & NRVO Analysis.
 
-use rustc_hash::FxHashSet;
-
-use crate::algebra::ComputeBackend;
-use crate::constexpr_eval::ConstVal;
 use crate::hir::{
-    ExecSpace, HirBinOp, HirFunc, HirLValue, HirOpId, HirOpKind, HirScopeId, HirStmt, HirStmtId,
-    HirSymId, HirType, HirTypeTable, HirUnaryOp, TypeId,
+    HirBinOp, HirFunc, HirLValue, HirOpId, HirOpKind, HirScopeId, HirStmt, HirStmtId, HirSymId,
+    HirType, HirTypeTable, HirUnaryOp, TypeId,
 };
 use crate::layout_euler::build_euler_tour;
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::constexpr_eval::ConstVal;
+use gpucc_ir::mir::ExecSpace;
+use rustc_hash::FxHashSet;
 
 use super::ast::*;
 use super::lower_stmt::{FuncLowerer, LocalVar, LoweredVal};

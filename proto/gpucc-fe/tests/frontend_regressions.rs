@@ -1,8 +1,9 @@
 //! Target-independent layout, lexical and expression diagnostics.
 
 use gpucc_algebra::{AffineAlign, ParallelCpuBackend, SequentialBackend};
-use gpucc_ir::lexer::{LexState, TokKind, lex_endo_from_bytes, lex_source};
-use gpucc_ir::{TargetArch, compile_pipeline, compile_pipeline_for_target};
+use gpucc_fe::lexer::{LexState, TokKind, lex_endo_from_bytes, lex_source};
+use gpucc_fe::{compile_pipeline, compile_pipeline_for_target};
+use gpucc_ir::TargetArch;
 
 const TARGETS: [TargetArch; 2] = [TargetArch::AArch64, TargetArch::X86_64];
 
@@ -171,7 +172,8 @@ fn keep_invalid_programs_invalid() {
 
 #[test]
 fn redteam_frontend_literal_typing_hex_floats_and_plain_char_abi() {
-    use gpucc_ir::expr_ansv::{parse_hex_float, parse_int_literal, string_literal_bytes};
+    use gpucc_fe::expr_ansv::{parse_hex_float, parse_int_literal};
+    use gpucc_ir::mir::string_literal_bytes;
 
     // C99 6.4.4.1 (LP64): (text, is_unsigned, is_long)
     for (text, want_unsigned, want_long) in [
@@ -239,12 +241,12 @@ fn redteam_frontend_literal_typing_hex_floats_and_plain_char_abi() {
     let x86 = compile_pipeline_for_target(&[("c.c", src)], TargetArch::X86_64, &seq).unwrap();
     assert!(arm.hir.types.char_is_unsigned);
     assert!(!x86.hir.types.char_is_unsigned);
-    let param_ty = |p: &gpucc_ir::CompiledPipeline| {
+    let param_ty = |p: &gpucc_fe::CompiledPipeline| {
         let f = &p.hir.funcs[0];
         f.symbols[f.params[0].0 as usize].ty
     };
-    assert_eq!(param_ty(&arm), gpucc_ir::hir::HirTypeTable::U8);
-    assert_eq!(param_ty(&x86), gpucc_ir::hir::HirTypeTable::I8);
+    assert_eq!(param_ty(&arm), gpucc_fe::hir::HirTypeTable::U8);
+    assert_eq!(param_ty(&x86), gpucc_fe::hir::HirTypeTable::I8);
 
     // Global initializers: the VALUE of another object is not a constant expression (it used to be
     // silently emitted as that object's ADDRESS).

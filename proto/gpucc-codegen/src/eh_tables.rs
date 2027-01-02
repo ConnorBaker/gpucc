@@ -16,8 +16,9 @@ use gpucc_ehframe::{
 };
 
 use crate::elf_obj::{Elf64ObjectBuilder, ExtraReloc, ExtraRelocTarget, ExtraSection, SHF_ALLOC};
-use gpucc_ir::hir::{DataReloc, GlobalSectionKind, HirGlobalVar, HirTypeTable, SymLinkage};
-use gpucc_ir::mir::{MirFunc, MirOp, NO_VREG};
+use gpucc_ir::mir::{
+    DataReloc, GlobalSectionKind, MirFunc, MirGlobalVar, MirOp, NO_VREG, SymLinkage,
+};
 
 /// The C++ personality routine of the Itanium ABI.
 pub const CXX_PERSONALITY: &str = "__gxx_personality_v0";
@@ -184,9 +185,8 @@ pub fn emit_unwind_sections(
         if obj.globals.iter().any(|g| g.name == slot.symbol) {
             continue;
         }
-        obj.push_global(HirGlobalVar {
+        obj.push_global(MirGlobalVar {
             name: slot.symbol.clone(),
-            ty: HirTypeTable::U64,
             linkage: SymLinkage::Local,
             section: GlobalSectionKind::Data,
             size: IndirectSlot::SIZE as u32,

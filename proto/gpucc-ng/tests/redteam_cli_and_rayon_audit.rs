@@ -23,14 +23,12 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use rayon::prelude::*;
 
-use gpucc_driver::{CoalescerClient, CompileRequest, ContentDigest128};
-use gpucc_ng::daemon::{
-    compute_invocation_wave_digest, start_resident_daemon,
+use gpucc_driver::{
+    CoalescerClient, CompileRequest, ContentDigest128, DaemonCliOptions, DriverEnv,
 };
+use gpucc_ng::daemon::{compute_invocation_wave_digest, start_resident_daemon};
 use gpucc_ng::run_driver_argv;
-use gpucc_ng::toolchain::{
-    DaemonCliOptions, DriverEnv, build_link_plan, parse_driver_argv_with_env_and_cwd,
-};
+use gpucc_ng::toolchain::{build_link_plan, parse_driver_argv_with_env_and_cwd};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 

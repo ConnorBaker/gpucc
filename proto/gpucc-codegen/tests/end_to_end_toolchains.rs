@@ -13,9 +13,11 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::{compile_to_target, emit_target_artifact};
-use gpucc_ir::{TargetArch, compile_pipeline};
+use gpucc_codegen::emit_target_artifact;
+use gpucc_fe::compile_pipeline;
+use gpucc_ir::TargetArch;
 
 const PTXAS_BIN_FALLBACK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
@@ -149,6 +151,8 @@ fn cross_module_5_tu_template_monomorphization_deduplication() {
         pipeline_seq.hir.monomorph_stats.instantiated_names
     );
 
+    let pipeline_par = pipeline_par.into_mir_pipeline();
+    let pipeline_seq = pipeline_seq.into_mir_pipeline();
     // Bit-for-bit identical target emissions between ParallelCpuBackend and SequentialBackend!
     for target in [TargetArch::AArch64, TargetArch::X86_64, TargetArch::Ptx] {
         let b_par = emit_target_artifact(&pipeline_par, target).unwrap();
@@ -363,7 +367,8 @@ fn verify_aarch64_register_spilling_across_loops_and_freestanding_svc() {
     "#;
 
     let pipeline =
-        compile_pipeline(&[("spill.c", spill_src)], &ParallelCpuBackend::with_threads(4)).unwrap();
+        compile_pipeline(&[("spill.c", spill_src)], &ParallelCpuBackend::with_threads(4)).unwrap()
+        .into_mir_pipeline();
     let elf_bytes = emit_aarch64_elf_with_options(&pipeline.split.host, true).unwrap();
     let obj_path = dir.join("freestanding.o");
     let exe_path = dir.join("freestanding_bin");
@@ -406,9 +411,9 @@ fn verify_multi_target_artifacts_and_x86_64_elf_with_readelf() {
     let dir = scratch_dir("multi_target");
     let x86_obj_path = dir.join("sample_x86_64.o");
     let sources = [("sample.cu", HETEROGENEOUS_SHARED_HEADER_AND_KERNEL)];
-    let x86 = gpucc_codegen::compile_parallel(&sources, TargetArch::X86_64).unwrap();
-    let arm = gpucc_codegen::compile_parallel(&sources, TargetArch::AArch64).unwrap();
-    let ptx = gpucc_codegen::compile_parallel(&sources, TargetArch::Ptx).unwrap();
+    let x86 = common::compile_parallel(&sources, TargetArch::X86_64).unwrap();
+    let arm = common::compile_parallel(&sources, TargetArch::AArch64).unwrap();
+    let ptx = common::compile_parallel(&sources, TargetArch::Ptx).unwrap();
     assert_eq!(common::parse_elf64(&arm).e_machine, common::EM_AARCH64);
     assert!(std::str::from_utf8(&ptx).unwrap().contains(".entry"));
     fs::write(&x86_obj_path, &x86).unwrap();

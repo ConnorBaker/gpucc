@@ -1,23 +1,20 @@
-//! `gpucc-ir`: Algebraic Columnar Multi-Level IR ("Flat-MLIR") Compiler Prototype.
+//! Target-independent, optimized columnar MIR and target ABI descriptors.
 
-pub mod algebra;
-pub mod c99_ext;
+#![forbid(unsafe_code)]
+
 pub mod constexpr_eval;
 pub mod cuda_abi;
-#[path = "cxx/mod.rs"]
-pub mod cxx_frontend;
-pub mod dyck;
-pub mod expr_ansv;
-pub mod hir;
-pub mod itanium_mangle;
-pub mod layout_euler;
-pub mod lexer;
 pub mod mir;
-pub mod simd;
 
-use crate::hir::{FrontendOptions, HirModule};
-use crate::mir::{MirModule, SplitMirModules, lower_hir_to_mir, split_host_device};
-use gpucc_algebra::ComputeBackend;
+use gpucc_cir::TargetLayoutConfig;
+use mir::{MirModule, SplitMirModules};
+
+/// Target-ABI-dependent C language options that must be fixed before type resolution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrontendOptions {
+    /// Plain `char` is unsigned (AArch64 AAPCS64); `false` gives the x86-64 SysV signed `char`.
+    pub char_is_unsigned: bool,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
@@ -41,7 +38,12 @@ impl TargetArch {
     /// Whether plain `char` is unsigned in this target's C ABI: `true` for AArch64 (AAPCS64, as
     /// `gcc`/`clang` implement on `aarch64-linux`), `false` for x86-64 SysV and for device PTX.
     pub fn plain_char_is_unsigned(self) -> bool {
-        matches!(self, Self::AArch64)
+        let layout = match self {
+            Self::AArch64 => TargetLayoutConfig::aapcs64(),
+            Self::X86_64 => TargetLayoutConfig::sysv_amd64(),
+            Self::Ptx => TargetLayoutConfig::nvptx64(),
+        };
+        layout.char_is_unsigned
     }
 
     /// Target-ABI language options for the frontend.
@@ -52,53 +54,9 @@ impl TargetArch {
     }
 }
 
-/// Complete lowered IR bundle across HIR, unified MIR, and Host/Device split MIR.
+/// Optimized unified MIR and its host/device split, independent of any source-language trees.
 #[derive(Clone, Debug)]
-pub struct CompiledPipeline {
-    pub hir: HirModule,
+pub struct MirPipeline {
     pub mir: MirModule,
     pub split: SplitMirModules,
-}
-
-/// Run the full 5-pass algebraic frontend + HIR monomorphizer + MIR SSA optimizer + Host/Device split.
-///
-/// This target-neutral entry point uses the default language options (signed plain `char`). Use
-/// [`compile_pipeline_for_target`] when the IR will be emitted for one specific target so that
-/// ABI-dependent C semantics (plain `char` signedness) match that target's system compiler.
-pub fn compile_pipeline<B: ComputeBackend>(
-    sources: &[(&str, &str)],
-    backend: &B,
-) -> Result<CompiledPipeline, String> {
-    compile_pipeline_with_options(sources, backend, &FrontendOptions::default())
-}
-
-/// [`compile_pipeline`] specialised to `target`'s C ABI (e.g. unsigned plain `char` on AArch64).
-pub fn compile_pipeline_for_target<B: ComputeBackend>(
-    sources: &[(&str, &str)],
-    target: TargetArch,
-    backend: &B,
-) -> Result<CompiledPipeline, String> {
-    compile_pipeline_with_options(sources, backend, &target.frontend_options())
-}
-
-/// [`compile_pipeline`] with explicit target-ABI language options.
-pub fn compile_pipeline_with_options<B: ComputeBackend>(
-    sources: &[(&str, &str)],
-    backend: &B,
-    options: &FrontendOptions,
-) -> Result<CompiledPipeline, String> {
-    let (use_cxx, prelexed) = cxx_frontend::classify_and_prelex(sources, backend);
-    let hir = if use_cxx {
-        cxx_frontend::lower_cxx_sources_to_hir_prelexed_with_options(
-            sources,
-            prelexed.as_deref(),
-            backend,
-            options,
-        )?
-    } else {
-        hir::lower_sources_to_hir_prelexed(sources, prelexed.as_deref(), backend, options)?
-    };
-    let mir = lower_hir_to_mir(&hir, backend);
-    let split = split_host_device(&mir);
-    Ok(CompiledPipeline { hir, mir, split })
 }

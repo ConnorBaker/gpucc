@@ -21,11 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::compile_to_target;
-use gpucc_ir::hir::{HirType, HirTypeKind, HirTypeTable};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_fe::hir::{HirType, HirTypeTable};
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::{MirInst, MirType};
-use gpucc_ir::{TargetArch, compile_pipeline_for_target};
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
 
 const NIX_X86_64_GCC_FALLBACKS: &[&str] = &[
@@ -180,10 +181,10 @@ fn mir_inst_16_byte_invariant_vector_layouts_and_ptx_rejection() {
         assert_eq!(tbl.align_of(vty), 16);
         assert_eq!(
             *tbl.get(vty),
-            HirTypeKind::Vector { elem, lanes }
+            HirType::Vector { elem, lanes }
         );
         assert!(matches!(tbl.get(vty), HirType::Vector { .. }));
-        assert_eq!(MirType::from_hir(vty, &tbl), MirType::V128);
+        assert_eq!(gpucc_fe::lower_mir::lower_type(vty, &tbl), MirType::V128);
     }
 
     // Reject non-16-byte `vector_size(32)` with a clean diagnostic.
@@ -579,7 +580,7 @@ fn cleanroom_arm_neon_h_end_to_end_differential_vs_gcc() {
     let par = ParallelCpuBackend::with_threads(2);
     let arm_pipeline =
         compile_pipeline_for_target(&[("neon_k.i", &preprocessed)], TargetArch::AArch64, &par)
-            .expect("clean-room <arm_neon.h> lowered to HIR+MIR");
+            .expect("clean-room <arm_neon.h> lowered to HIR+MIR").into_mir_pipeline();
     let arm_obj = gpucc_codegen::emit_target_artifact(&arm_pipeline, TargetArch::AArch64)
         .expect("clean-room <arm_neon.h> emitted AArch64 ELF64");
     // Portable V128 MIR also emits valid x86-64 ELF64!

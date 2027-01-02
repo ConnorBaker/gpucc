@@ -10,32 +10,35 @@
 //!   lexical scope indexing.
 //! - Cross-Module Radix-Deduplicated C++ Template Monomorphization (`template<typename T>`).
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::algebra::{ComputeBackend, SequentialBackend};
 use crate::c99_ext::{
-    apply_transparent_union, decode_concatenated_string_tokens, deduce_unsized_array_bound,
-    default_variadic_arg_type,
-    enum_head_has_inline_body, eval_const_int_tokens, eval_offsetof_designator,
-    global_base_spec, import_type_from_table, infer_typeof_expr_src, is_tls_specifier,
-    lookup_leading_typedef_alignment,
+    GlobalStorage, apply_transparent_union, decode_concatenated_string_tokens,
+    deduce_unsized_array_bound, default_variadic_arg_type, enum_head_has_inline_body,
+    eval_const_int_tokens, eval_offsetof_designator, global_base_spec, import_type_from_table,
+    infer_typeof_expr_src, is_tls_specifier, lookup_leading_typedef_alignment,
     parse_aggregate_members, parse_c99_declarator, parse_c99_param_declarator, parse_enum_def,
     parse_globals_with_base, parse_local_static_global, parse_sub_declarator_with_base,
     parse_top_level_global, parse_typedef_decl, prepend_agg_layout_attrs, promote_c99_integer,
     resolve_builtin_c99_type, split_brace_init_items, split_item_designator_eq,
-    try_match_agg_inline_def, usual_arithmetic_type, BitIntrinsicKind, GlobalStorage,
+    try_match_agg_inline_def, usual_arithmetic_type,
 };
 use crate::cuda_abi::{
     lookup_builtin_cuda_constant, parse_inline_ptx_asm_spans, resolve_builtin_cudart_host_func,
     resolve_cuda_device_intrinsic, try_split_triple_chevron,
 };
-use crate::dyck::{analyze_delimiters, DyckTree};
+use crate::dyck::{DyckTree, analyze_delimiters};
 use crate::expr_ansv::{
-    parse_expr_ansv, string_literal_bytes, try_parse_type_slice, BinExprOp, ExprCartesianTree,
-    ExprNodeKind, IntLitVal, ParsedTypeSpec, UnaryExprOp, NO_EXPR,
+    BinExprOp, ExprCartesianTree, ExprNodeKind, IntLitVal, NO_EXPR, ParsedTypeSpec, UnaryExprOp,
+    parse_expr_ansv, try_parse_type_slice,
 };
-use crate::layout_euler::{align_up, build_euler_tour, layout_struct, EulerTree, StructLayout, NO_NODE};
-use crate::lexer::{lex_source, TokKind, TokTable};
+use crate::layout_euler::{EulerTree, NO_NODE, StructLayout, build_euler_tour, layout_struct};
+use crate::lexer::{TokKind, TokTable, lex_source};
+use gpucc_algebra::{ComputeBackend, SequentialBackend, align_up};
+use gpucc_ir::FrontendOptions;
+use gpucc_ir::mir::{
+    AapcsSmallRet, BitIntrinsicKind, DataReloc, ExecSpace, GlobalSectionKind, InitFiniEntry,
+    SmallStructRetDesc, SymLinkage, SymVisibility, SymbolAlias, string_literal_bytes,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TypeId(pub u32);
@@ -54,56 +57,6 @@ pub struct HirStmtId(pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HirScopeId(pub u32);
-
-/// Execution space qualifiers supporting both host C/C++ and CUDA (`Goal 6`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ExecSpace {
-    Host,
-    Device,
-    HostDevice,
-    GlobalKernel,
-}
-
-/// ELF symbol binding / linkage semantics for multi-TU linking (`static` vs normal vs C++ template).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SymLinkage {
-    /// `static` internal linkage (`STB_LOCAL`)
-    Local,
-    /// External strong definition (`STB_GLOBAL`)
-    Global,
-    /// C++ template instantiation / `__attribute__((weak))` vague linkage (`STB_WEAK`)
-    Weak,
-}
-
-/// ELF64 symbol visibility (`STV_*` stored in the low 2 bits of `Elf64_Sym::st_other`).
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SymVisibility {
-    #[default]
-    Default = 0,
-    Internal = 1,
-    Hidden = 2,
-    Protected = 3,
-}
-
-/// GNU `__attribute__((alias("target")))` or `.symver` / `__attribute__((symver("name@VER")))`
-/// symbol alias emitted into the translation unit's ELF `.symtab`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HirSymbolAlias {
-    pub alias_name: String,
-    pub target_name: String,
-    pub linkage: Option<SymLinkage>,
-    pub visibility: SymVisibility,
-    pub is_symver: bool,
-}
-
-/// Module-level `__attribute__((constructor[(prio)]))` or `__attribute__((destructor[(prio)]))`
-/// registration emitted into `.init_array[.<prio:05>]` / `.fini_array[.<prio:05>]`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HirInitFiniEntry {
-    pub func_name: String,
-    pub priority: Option<u16>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct HirFnSig {
@@ -132,8 +85,6 @@ pub enum HirType {
     FnPtr(u32),
     Vector { elem: TypeId, lanes: u8 },
 }
-
-pub type HirTypeKind = HirType;
 
 /// High-bit tag on `HirOpKind::Field::field_idx` / `HirLValue::Field::field_idx` marking an access
 /// to `HirStructDef::bitfields[(field_idx & 0x7FFF) as usize]` instead of `HirStructDef::fields`.
@@ -301,7 +252,7 @@ pub struct HirTypeTable {
     /// `typedef T Name __attribute__((aligned(N)))` aliases of non-aggregate types whose alignment
     /// is under-aligned below `T`'s natural alignment.
     pub poisoned_typedefs: FxHashMap<String, String>,
-    /// Aggregate definitions whose requested layout `gpucc-ir` refuses to emit.
+    /// Aggregate definitions whose requested layout `gpucc-fe` refuses to emit.
     pub layout_errors: Vec<String>,
 }
 
@@ -525,7 +476,7 @@ impl HirTypeTable {
         if tid == self.long_double_x87_ty {
             return Err(format!(
                 "unsupported: {what} of type `long double` (x87 80-bit extended precision is not \
-                 implemented by `gpucc-ir` on x86-64)"
+                 implemented by `gpucc-fe` on x86-64)"
             ));
         }
         if let HirType::Struct(sid) = *self.get(tid)
@@ -533,7 +484,7 @@ impl HirTypeTable {
         {
             return Err(format!(
                 "unsupported: {what} of SIMD-vector / `long double`-carrying aggregate \
-                 type `{}` by value (its calling convention is not implemented by `gpucc-ir`)",
+                 type `{}` by value (its calling convention is not implemented by `gpucc-fe`)",
                 self.structs[sid.0 as usize].name
             ));
         }
@@ -1847,68 +1798,6 @@ impl HirTypeTable {
     }
 }
 
-/// AAPCS64 register return placement of a `1..=16`-byte trivially-copyable struct.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AapcsSmallRet {
-    /// General `1..=16`-byte composite returned in `x0` (`1`) or `x0`+`x1` (`2`).
-    Gprs(u8),
-    /// Homogeneous Floating-Point Aggregate of `1..=4` `float`s returned in `s0..s[n-1]`.
-    HfaF32(u8),
-    /// Homogeneous Floating-Point Aggregate of `1..=2` `double`s returned in `d0..d[n-1]`.
-    HfaF64(u8),
-}
-
-/// Target-neutral `1..=16`-byte register struct return descriptor (fits in a non-zero `u16`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SmallStructRetDesc {
-    pub byte_size: u8,
-    pub align_log2: u8,
-    pub aapcs: AapcsSmallRet,
-    pub sysv_eb0_sse: bool,
-    pub sysv_eb1_sse: bool,
-}
-
-impl SmallStructRetDesc {
-    #[inline]
-    pub fn align(self) -> u32 {
-        1u32 << self.align_log2
-    }
-
-    #[inline]
-    pub fn encode_u16(self) -> u16 {
-        debug_assert!((1..=16).contains(&self.byte_size));
-        let aapcs_code: u16 = match self.aapcs {
-            AapcsSmallRet::Gprs(_) => 0,
-            AapcsSmallRet::HfaF32(n) => n as u16, // 1..=4
-            AapcsSmallRet::HfaF64(n) => 4 + (n as u16), // 5..=6
-        };
-        (self.byte_size as u16)
-            | ((self.align_log2 as u16 & 0x7) << 5)
-            | ((aapcs_code & 0x7) << 8)
-            | (u16::from(self.sysv_eb0_sse) << 11)
-            | (u16::from(self.sysv_eb1_sse) << 12)
-    }
-
-    #[inline]
-    pub fn decode_u16(bits: u16) -> Self {
-        let byte_size = (bits & 0x1F) as u8;
-        let align_log2 = ((bits >> 5) & 0x7) as u8;
-        let aapcs_code = (bits >> 8) & 0x7;
-        let aapcs = match aapcs_code {
-            1..=4 => AapcsSmallRet::HfaF32(aapcs_code as u8),
-            5..=6 => AapcsSmallRet::HfaF64((aapcs_code - 4) as u8),
-            _ => AapcsSmallRet::Gprs(if byte_size <= 8 { 1 } else { 2 }),
-        };
-        Self {
-            byte_size,
-            align_log2,
-            aapcs,
-            sysv_eb0_sse: ((bits >> 11) & 1) != 0,
-            sysv_eb1_sse: ((bits >> 12) & 1) != 0,
-        }
-    }
-}
-
 /// GPU thread/grid coordinate intrinsics (`threadIdx.{x,y,z}`, `blockIdx.{x,y,z}`, `blockDim.{x,y,z}`, `gridDim.{x,y,z}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuBuiltin {
@@ -2470,34 +2359,6 @@ pub struct HirFunc {
     pub launch_bounds: Option<(u32, Option<u32>)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum GlobalSectionKind {
-    Data,
-    Bss,
-    Rodata,
-    Extern,
-    Tdata,
-    Tbss,
-    TlsExtern,
-}
-
-impl GlobalSectionKind {
-    pub fn is_tls(self) -> bool {
-        matches!(self, Self::Tdata | Self::Tbss | Self::TlsExtern)
-    }
-
-    pub fn is_extern(self) -> bool {
-        matches!(self, Self::Extern | Self::TlsExtern)
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct DataReloc {
-    pub offset: u64,
-    pub symbol: String,
-    pub addend: i64,
-}
-
 #[derive(Clone, Debug)]
 pub struct HirGlobalVar {
     pub name: String,
@@ -2540,11 +2401,11 @@ pub struct HirModule {
     pub monomorph_stats: MonomorphStats,
     /// Host functions must permit exceptions to unwind through every frame.
     pub unwind_tables: bool,
-    pub symbol_aliases: Vec<HirSymbolAlias>,
+    pub symbol_aliases: Vec<SymbolAlias>,
     pub sym_visibilities: std::collections::HashMap<String, SymVisibility>,
     pub weak_externs: std::collections::HashSet<String>,
-    pub ctors: Vec<HirInitFiniEntry>,
-    pub dtors: Vec<HirInitFiniEntry>,
+    pub ctors: Vec<InitFiniEntry>,
+    pub dtors: Vec<InitFiniEntry>,
 }
 
 /// Blueprint for an uninstantiated `template<typename T, ...>` function definition.
@@ -2584,9 +2445,9 @@ struct RawFuncSpan {
 struct TopLevelSymAttrBook {
     weak_syms: FxHashSet<String>,
     sym_visibilities: std::collections::HashMap<String, SymVisibility>,
-    symbol_aliases: Vec<HirSymbolAlias>,
-    ctors: Vec<HirInitFiniEntry>,
-    dtors: Vec<HirInitFiniEntry>,
+    symbol_aliases: Vec<SymbolAlias>,
+    ctors: Vec<InitFiniEntry>,
+    dtors: Vec<InitFiniEntry>,
 }
 
 struct ParsedTu<'a> {
@@ -2602,13 +2463,6 @@ pub fn lower_sources_to_hir<B: ComputeBackend>(
     backend: &B,
 ) -> Result<HirModule, String> {
     lower_sources_to_hir_with_options(sources, backend, &FrontendOptions::default())
-}
-
-/// Target-ABI-dependent C language options that must be fixed before type resolution.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct FrontendOptions {
-    /// Plain `char` is unsigned (AArch64 AAPCS64); `false` gives the x86-64 SysV signed `char`.
-    pub char_is_unsigned: bool,
 }
 
 /// [`lower_sources_to_hir`] with explicit target-ABI language options.
@@ -3323,7 +3177,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
 fn validate_tls_declarations(
     globals: &mut Vec<HirGlobalVar>,
     types: &HirTypeTable,
-    aliases: &[HirSymbolAlias],
+    aliases: &[SymbolAlias],
 ) -> Result<(), String> {
     let mut tls = FxHashMap::<&str, usize>::default();
     let mut redundant = FxHashSet::default();
@@ -3671,7 +3525,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                 .iter()
                 .any(|a| !a.is_symver && a.alias_name == sym_name)
             {
-                book.symbol_aliases.push(HirSymbolAlias {
+                book.symbol_aliases.push(SymbolAlias {
                     alias_name: sym_name.to_string(),
                     target_name: target.clone(),
                     linkage: if da.is_weak {
@@ -3692,7 +3546,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                 .iter()
                 .any(|a| a.is_symver && a.alias_name == *sv && a.target_name == sym_name)
             {
-                book.symbol_aliases.push(HirSymbolAlias {
+                book.symbol_aliases.push(SymbolAlias {
                     alias_name: sv.clone(),
                     target_name: sym_name.to_string(),
                     linkage: None,
@@ -3702,7 +3556,7 @@ fn scan_top_level_items<B: ComputeBackend>(
             }
         }
         for &prio in &da.ctors {
-            let entry = HirInitFiniEntry {
+            let entry = InitFiniEntry {
                 func_name: sym_name.to_string(),
                 priority: prio,
             };
@@ -3711,7 +3565,7 @@ fn scan_top_level_items<B: ComputeBackend>(
             }
         }
         for &prio in &da.dtors {
-            let entry = HirInitFiniEntry {
+            let entry = InitFiniEntry {
                 func_name: sym_name.to_string(),
                 priority: prio,
             };
@@ -3748,7 +3602,7 @@ fn scan_top_level_items<B: ComputeBackend>(
                     .iter()
                     .any(|a| a.is_symver && a.alias_name == ver && a.target_name == orig)
                 {
-                    attr_book.symbol_aliases.push(HirSymbolAlias {
+                    attr_book.symbol_aliases.push(SymbolAlias {
                         alias_name: ver,
                         target_name: orig,
                         linkage: None,
@@ -8554,7 +8408,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
 
     /// Lower C11 §6.5.1.1 `_Generic(ctrl, type-name: expr, ..., default: expr)`.
     ///
-    /// `gpucc-ir` types erase qualifiers (`const char *` == `char *`), `long` vs `long long`, and
+    /// `gpucc-fe` types erase qualifiers (`const char *` == `char *`), `long` vs `long long`, and
     /// `double` vs `long double`, so a selection is only made when it provably cannot depend on an
     /// erased distinction; anything else is a hard error (never a silent wrong arm):
     /// 1. every arm is the same expression, optionally wrapped in a pointer cast to one common type
@@ -8610,7 +8464,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 return Ok(op);
             }
             return Err(
-                    "unsupported `_Generic`: its arms differ only by a pointer cast that changes the expression's type, which `gpucc-ir` cannot select between"
+                    "unsupported `_Generic`: its arms differ only by a pointer cast that changes the expression's type, which `gpucc-fe` cannot select between"
                     .to_string(),
             );
         }
@@ -8643,7 +8497,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
             }
         }
-        // Types whose C identity survives `gpucc-ir` type erasure.
+        // Types whose C identity survives `gpucc-fe` type erasure.
         let exact = matches!(
             self.ctx.types.get(ctrl_ty),
             HirType::I16 | HirType::U16 | HirType::F32 | HirType::Bool | HirType::Struct(_)
@@ -8654,7 +8508,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         };
         // An `int`-typed controlling expression may really be of an enumerated type, which C
         // compilers make compatible with `unsigned int` when it has no negative enumerator;
-        // `gpucc-ir` erases that, so `int` vs `unsigned int` arms cannot be told apart for it.
+        // `gpucc-fe` erases that, so `int` vs `unsigned int` arms cannot be told apart for it.
         let mut int_vs_unsigned = false;
         if ctrl_ty == HirTypeTable::I32 {
             for a in assocs.iter() {
@@ -8677,7 +8531,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             _ => {
                 return Err(
-                    "unsupported `_Generic`: the selection depends on a type distinction (qualifiers, `long` vs `long long`, `char` signedness, `long double`, enum underlying type) that `gpucc-ir` does not track"
+                    "unsupported `_Generic`: the selection depends on a type distinction (qualifiers, `long` vs `long long`, `char` signedness, `long double`, enum underlying type) that `gpucc-fe` does not track"
                         .to_string(),
                 );
             }
@@ -8931,7 +8785,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let val_ty = self.ctx.types.resolve_parsed_type(ty, self.type_subst)?;
                 if self.ctx.types.is_long_double(val_ty) {
                     return Err(
-                        "unsupported: `va_arg` of type `long double` is not implemented by `gpucc-ir`"
+                        "unsupported: `va_arg` of type `long double` is not implemented by `gpucc-fe`"
                             .to_string(),
                     );
                 }
@@ -9150,11 +9004,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             return Ok(self.emit_tf_call("__negtf2", arg_ty, &[arg_ty], &[arg_raw]));
                         }
                         if let Some(kind) =
-                            crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
+                            crate::simd::simd_lane_kind(arg_ty, self.ctx.types)
                         {
                             return Ok(self.push_op(
                                 HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
-                                    op: crate::simd::SimdUnaryOp::Neg,
+                                    op: gpucc_ir::mir::simd::SimdUnaryOp::Neg,
                                     arg: arg_raw,
                                     kind,
                                 }),
@@ -9178,14 +9032,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             return Err("invalid operand to `~` (have `long double`)".to_string());
                         }
                         if let Some(kind) =
-                            crate::simd::SimdLaneKind::from_hir_type(arg_ty, self.ctx.types)
+                            crate::simd::simd_lane_kind(arg_ty, self.ctx.types)
                         {
                             if kind.is_float() {
                                 return Err("invalid operand to `~` (floating-point vector)".to_string());
                             }
                             return Ok(self.push_op(
                                 HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
-                                    op: crate::simd::SimdUnaryOp::BitNot,
+                                    op: gpucc_ir::mir::simd::SimdUnaryOp::BitNot,
                                     arg: arg_raw,
                                     kind,
                                 }),
@@ -9263,7 +9117,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 let index = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
                 let base_ty = self.ops[base.0 as usize].ty;
                 if let HirType::Vector { elem, lanes } = *self.ctx.types.get(base_ty) {
-                    let kind = crate::simd::SimdLaneKind::from_hir_type(base_ty, self.ctx.types)
+                    let kind = crate::simd::simd_lane_kind(base_ty, self.ctx.types)
                         .ok_or_else(|| "invalid SIMD vector type".to_string())?;
                     if let Some(const_idx) = crate::simd::eval_const_hir_int(&self.ops, index) {
                         if const_idx < 0 || const_idx >= lanes as i64 {
@@ -11415,44 +11269,44 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
                 let (rmw_op, returns_new) = match name {
                     "__atomic_fetch_add" | "__sync_fetch_and_add" => {
-                        (crate::mir::ATOMIC_RMW_ADD, false)
+                        (gpucc_ir::mir::ATOMIC_RMW_ADD, false)
                     }
                     "__atomic_add_fetch" | "__sync_add_and_fetch" => {
-                        (crate::mir::ATOMIC_RMW_ADD, true)
+                        (gpucc_ir::mir::ATOMIC_RMW_ADD, true)
                     }
                     "__atomic_fetch_sub" | "__sync_fetch_and_sub" => {
-                        (crate::mir::ATOMIC_RMW_SUB, false)
+                        (gpucc_ir::mir::ATOMIC_RMW_SUB, false)
                     }
                     "__atomic_sub_fetch" | "__sync_sub_and_fetch" => {
-                        (crate::mir::ATOMIC_RMW_SUB, true)
+                        (gpucc_ir::mir::ATOMIC_RMW_SUB, true)
                     }
                     "__atomic_fetch_and" | "__sync_fetch_and_and" => {
-                        (crate::mir::ATOMIC_RMW_AND, false)
+                        (gpucc_ir::mir::ATOMIC_RMW_AND, false)
                     }
                     "__atomic_and_fetch" | "__sync_and_and_fetch" => {
-                        (crate::mir::ATOMIC_RMW_AND, true)
+                        (gpucc_ir::mir::ATOMIC_RMW_AND, true)
                     }
                     "__atomic_fetch_or" | "__sync_fetch_and_or" => {
-                        (crate::mir::ATOMIC_RMW_OR, false)
+                        (gpucc_ir::mir::ATOMIC_RMW_OR, false)
                     }
                     "__atomic_or_fetch" | "__sync_or_and_fetch" => {
-                        (crate::mir::ATOMIC_RMW_OR, true)
+                        (gpucc_ir::mir::ATOMIC_RMW_OR, true)
                     }
                     "__atomic_fetch_xor" | "__sync_fetch_and_xor" => {
-                        (crate::mir::ATOMIC_RMW_XOR, false)
+                        (gpucc_ir::mir::ATOMIC_RMW_XOR, false)
                     }
                     "__atomic_xor_fetch" | "__sync_xor_and_fetch" => {
-                        (crate::mir::ATOMIC_RMW_XOR, true)
+                        (gpucc_ir::mir::ATOMIC_RMW_XOR, true)
                     }
                     "__atomic_fetch_nand" | "__sync_fetch_and_nand" => {
-                        (crate::mir::ATOMIC_RMW_NAND, false)
+                        (gpucc_ir::mir::ATOMIC_RMW_NAND, false)
                     }
                     "__atomic_nand_fetch" | "__sync_nand_and_fetch" => {
-                        (crate::mir::ATOMIC_RMW_NAND, true)
+                        (gpucc_ir::mir::ATOMIC_RMW_NAND, true)
                     }
                     _ => unreachable!(),
                 };
-                if rmw_op != crate::mir::ATOMIC_RMW_ADD && self.exec_space != ExecSpace::Host {
+                if rmw_op != gpucc_ir::mir::ATOMIC_RMW_ADD && self.exec_space != ExecSpace::Host {
                     return Err(format!("{name} is only supported in host code"));
                 }
                 let ptr = args[0];
@@ -11489,7 +11343,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 } else {
                     scaled_val
                 };
-                let old_op = if rmw_op == crate::mir::ATOMIC_RMW_ADD {
+                let old_op = if rmw_op == gpucc_ir::mir::ATOMIC_RMW_ADD {
                     self.push_op(
                         HirOpKind::AtomicFetchAdd {
                             ptr,
@@ -11514,7 +11368,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         _ => val_for_rmw,
                     };
                     let computed = match rmw_op {
-                        crate::mir::ATOMIC_RMW_ADD => self.push_op(
+                        gpucc_ir::mir::ATOMIC_RMW_ADD => self.push_op(
                             HirOpKind::Binary {
                                 op: HirBinOp::Add,
                                 lhs: old_c,
@@ -11522,7 +11376,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             },
                             val_ty,
                         ),
-                        crate::mir::ATOMIC_RMW_SUB => self.push_op(
+                        gpucc_ir::mir::ATOMIC_RMW_SUB => self.push_op(
                             HirOpKind::Binary {
                                 op: HirBinOp::Sub,
                                 lhs: old_c,
@@ -11530,7 +11384,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             },
                             val_ty,
                         ),
-                        crate::mir::ATOMIC_RMW_AND => self.push_op(
+                        gpucc_ir::mir::ATOMIC_RMW_AND => self.push_op(
                             HirOpKind::Binary {
                                 op: HirBinOp::BitAnd,
                                 lhs: old_c,
@@ -11538,7 +11392,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             },
                             val_ty,
                         ),
-                        crate::mir::ATOMIC_RMW_OR => self.push_op(
+                        gpucc_ir::mir::ATOMIC_RMW_OR => self.push_op(
                             HirOpKind::Binary {
                                 op: HirBinOp::BitOr,
                                 lhs: old_c,
@@ -11546,7 +11400,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             },
                             val_ty,
                         ),
-                        crate::mir::ATOMIC_RMW_XOR => self.push_op(
+                        gpucc_ir::mir::ATOMIC_RMW_XOR => self.push_op(
                             HirOpKind::Binary {
                                 op: HirBinOp::BitXor,
                                 lhs: old_c,
@@ -11554,7 +11408,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             },
                             val_ty,
                         ),
-                        crate::mir::ATOMIC_RMW_NAND => {
+                        gpucc_ir::mir::ATOMIC_RMW_NAND => {
                             let anded = self.push_op(
                                 HirOpKind::Binary {
                                     op: HirBinOp::BitAnd,
@@ -11598,7 +11452,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 if !(1..=8).contains(&shift) {
                     return Err(format!("`{name}` shift count {shift} out of range 1..=8"));
                 }
-                let u16_vty = crate::simd::SimdLaneKind::U16x8.intern_hir_type(self.ctx.types);
+                let u16_vty = crate::simd::intern_hir_type(gpucc_ir::mir::simd::SimdLaneKind::U16x8, self.ctx.types);
                 let src_v = self.coerce_op(args[0], u16_vty);
                 let v_sym = self.declare_sym(String::new(), u16_vty, scope, false);
                 let s0 = self.push_stmt(
@@ -11627,7 +11481,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLane {
                             vec: v_rd,
                             lane,
-                            kind: crate::simd::SimdLaneKind::U16x8,
+                            kind: gpucc_ir::mir::simd::SimdLaneKind::U16x8,
                         }),
                         HirTypeTable::U16,
                     );
@@ -11691,12 +11545,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     return Err(format!("`{name}` expects (a, b)"));
                 }
                 let kind = if name == "vuzp2q_s16" {
-                    crate::simd::SimdLaneKind::I16x8
+                    gpucc_ir::mir::simd::SimdLaneKind::I16x8
                 } else {
-                    crate::simd::SimdLaneKind::U16x8
+                    gpucc_ir::mir::simd::SimdLaneKind::U16x8
                 };
-                let vty = kind.intern_hir_type(self.ctx.types);
-                let elem_ty = kind.elem_type_id();
+                let vty = crate::simd::intern_hir_type(kind, self.ctx.types);
+                let elem_ty = crate::simd::elem_type_id(kind);
                 let a_v = self.coerce_op(args[0], vty);
                 let b_v = self.coerce_op(args[1], vty);
                 let a_sym = self.declare_sym(String::new(), vty, scope, false);
@@ -11767,7 +11621,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     return Err(format!("`{name}` expects (tbl2, idx)"));
                 }
                 let tbl_ty = self.ops[args[0].0 as usize].ty;
-                let u8_vty = crate::simd::SimdLaneKind::U8x16.intern_hir_type(self.ctx.types);
+                let u8_vty = crate::simd::intern_hir_type(gpucc_ir::mir::simd::SimdLaneKind::U8x16, self.ctx.types);
                 let tbl_sym = self.declare_sym(String::new(), tbl_ty, scope, false);
                 self.symbols[tbl_sym.0 as usize].address_taken = true;
                 let idx_v = self.coerce_op(args[1], u8_vty);
@@ -11804,7 +11658,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLane {
                             vec: iv,
                             lane,
-                            kind: crate::simd::SimdLaneKind::U8x16,
+                            kind: gpucc_ir::mir::simd::SimdLaneKind::U8x16,
                         }),
                         HirTypeTable::U8,
                     );
@@ -11825,7 +11679,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLane {
                             vec: iv2,
                             lane,
-                            kind: crate::simd::SimdLaneKind::U8x16,
+                            kind: gpucc_ir::mir::simd::SimdLaneKind::U8x16,
                         }),
                         HirTypeTable::U8,
                     );
@@ -11852,7 +11706,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             vec: cur_o,
                             scalar: picked,
                             lane,
-                            kind: crate::simd::SimdLaneKind::U8x16,
+                            kind: gpucc_ir::mir::simd::SimdLaneKind::U8x16,
                         }),
                         u8_vty,
                     );
@@ -11866,7 +11720,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     self.pending_pre_stmts.push(su);
                 }
                 let res_ty = if name == "vqtbl2q_s8" {
-                    crate::simd::SimdLaneKind::I8x16.intern_hir_type(self.ctx.types)
+                    crate::simd::intern_hir_type(gpucc_ir::mir::simd::SimdLaneKind::I8x16, self.ctx.types)
                 } else {
                     u8_vty
                 };
@@ -11877,11 +11731,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 if args.len() != 1 {
                     return Err(format!("`{name}` expects (ptr)"));
                 }
-                let (tuple_td, kind, ways): (&str, crate::simd::SimdLaneKind, u8) = match name {
-                    "vld2q_u16" => ("uint16x8x2_t", crate::simd::SimdLaneKind::U16x8, 2),
-                    "vld2q_s16" => ("int16x8x2_t", crate::simd::SimdLaneKind::I16x8, 2),
-                    "vld4q_u8" => ("uint8x16x4_t", crate::simd::SimdLaneKind::U8x16, 4),
-                    _ => ("int8x16x4_t", crate::simd::SimdLaneKind::I8x16, 4),
+                let (tuple_td, kind, ways): (&str, gpucc_ir::mir::simd::SimdLaneKind, u8) = match name {
+                    "vld2q_u16" => ("uint16x8x2_t", gpucc_ir::mir::simd::SimdLaneKind::U16x8, 2),
+                    "vld2q_s16" => ("int16x8x2_t", gpucc_ir::mir::simd::SimdLaneKind::I16x8, 2),
+                    "vld4q_u8" => ("uint8x16x4_t", gpucc_ir::mir::simd::SimdLaneKind::U8x16, 4),
+                    _ => ("int8x16x4_t", gpucc_ir::mir::simd::SimdLaneKind::I8x16, 4),
                 };
                 let tuple_ty = *self
                     .ctx
@@ -11889,8 +11743,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     .typedefs
                     .get(tuple_td)
                     .ok_or_else(|| format!("missing NEON tuple typedef `{tuple_td}`"))?;
-                let vty = kind.intern_hir_type(self.ctx.types);
-                let elem_ty = kind.elem_type_id();
+                let vty = crate::simd::intern_hir_type(kind, self.ctx.types);
+                let elem_ty = crate::simd::elem_type_id(kind);
                 let elem_pty = self.ctx.types.intern_ptr(elem_ty);
                 let n_lanes = kind.lanes();
 
@@ -12552,16 +12406,16 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     }
 
     fn long_double_incdec_err() -> String {
-        "unsupported: `++` / `--` on a `long double` is not implemented by `gpucc-ir`".to_string()
+        "unsupported: `++` / `--` on a `long double` is not implemented by `gpucc-fe`".to_string()
     }
 
     /// `Ok` only when `ty` is the AAPCS64 binary128 `long double` in host code, the one
-    /// `long double` flavour whose values `gpucc-ir` can compute with (through `libgcc`).
+    /// `long double` flavour whose values `gpucc-fe` can compute with (through `libgcc`).
     fn require_binary128(&self, ty: TypeId, what: &str) -> Result<(), String> {
         if ty == self.ctx.types.long_double_x87_ty {
             return Err(format!(
                 "unsupported: {what} (x87 80-bit extended precision `long double` is not \
-                 implemented by `gpucc-ir` on x86-64)"
+                 implemented by `gpucc-fe` on x86-64)"
             ));
         }
         if self.exec_space != ExecSpace::Host {
@@ -13087,7 +12941,7 @@ fn lower_function_body<B: ComputeBackend>(
     {
         return Err(format!(
             "unsupported: a `long double` constant is used as a `long double` value in function \
-             `{name}` (x87 80-bit extended precision `long double` is not implemented by `gpucc-ir` \
+             `{name}` (x87 80-bit extended precision `long double` is not implemented by `gpucc-fe` \
              on x86-64; only a literal converted directly to `double`, `float` or an integer is)"
         ));
     }
@@ -13121,7 +12975,7 @@ fn lower_function_body<B: ComputeBackend>(
         if bad {
             return Err(format!(
                 "invalid use of a struct / union value as a scalar operand in function `{name}` \
-                 (128-bit integer arithmetic is not implemented by `gpucc-ir`)"
+                 (128-bit integer arithmetic is not implemented by `gpucc-fe`)"
             ));
         }
     }
@@ -13135,7 +12989,7 @@ fn lower_function_body<B: ComputeBackend>(
                     return Err(format!(
                         "unsupported conversion involving `long double` in function `{name}` \
                          (x87 80-bit `long double` on x86-64, device code, and non-arithmetic \
-                         conversions are not implemented by `gpucc-ir`)"
+                         conversions are not implemented by `gpucc-fe`)"
                     ));
                 }
                 // C has no conversion to or from a struct / union type (C99 §6.5.4p2, §6.5.16.1).
@@ -13147,7 +13001,7 @@ fn lower_function_body<B: ComputeBackend>(
                     return Err(format!(
                         "cannot convert between `{}` and `{}` in function `{name}` (no conversion \
                          to or from a struct / union type; 128-bit integer arithmetic is not \
-                         implemented by `gpucc-ir`)",
+                         implemented by `gpucc-fe`)",
                         builder.ctx.types.mangle_name(src_ty),
                         builder.ctx.types.mangle_name(*target_ty)
                     ));

@@ -2,9 +2,9 @@
 //! (`<<<...>>>`, `__shared__`, `asm`, Type Traits, `__integer_pack`, Folds & Lambdas).
 
 use crate::expr_ansv::parse_int_literal;
-use crate::hir::ExecSpace;
 use crate::itanium_mangle::BuiltinType;
 use crate::lexer::TokKind;
+use gpucc_ir::mir::ExecSpace;
 
 use super::ast::*;
 use super::cursor::*;
@@ -1012,7 +1012,7 @@ impl CxxParser {
                                 is_defaulted: false,
                                 is_noexcept,
                                 noexcept_expr: None,
-                                exec_space: crate::hir::ExecSpace::Host,
+                                exec_space: gpucc_ir::mir::ExecSpace::Host,
                                 has_explicit_exec_space: false,
                                 launch_bounds: None,
                                 name: var_name,

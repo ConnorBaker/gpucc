@@ -1,10 +1,11 @@
 //! GCC 16 C++17 container regressions. The reduced, header-free examples also
 //! exercise both object writers in a sandbox without a system toolchain.
+mod common;
 mod cxx_support;
 
+use crate::common::compile_to_target;
 use cxx_support::{BOTH_ARCHES, Std, differential, gpucc_compile};
 use gpucc_algebra::SequentialBackend;
-use gpucc_codegen::compile_to_target;
 
 #[test]
 fn explicit_instantiation_and_condition_declarations() {
@@ -422,7 +423,7 @@ fn default_temporary_lifetimes_and_prefix_lvalues() {
 
 #[test]
 fn rejected_substitutions_do_not_emit_declarations() {
-    use gpucc_ir::cxx_frontend::lower_cxx_sources_to_hir;
+    use gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir;
     let src = r#"
         extern "C" int printf(const char*, ...);
         template<class T> struct Probe {
@@ -508,7 +509,7 @@ fn out_of_line_conversion_operator_template() {
         }
     "#;
     let hir =
-        gpucc_ir::cxx_frontend::lower_cxx_sources_to_hir(&[("conv.cpp", src)], &SequentialBackend)
+        gpucc_fe::cxx_frontend::lower_cxx_sources_to_hir(&[("conv.cpp", src)], &SequentialBackend)
             .unwrap();
     assert!(
         hir.funcs
