@@ -1074,6 +1074,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxStmt::Switch { .. } => {
                 return Err("`switch` cannot be evaluated in `constexpr` yet".to_string());
             }
+            CxxStmt::Label(_) => {}
+            CxxStmt::Goto(_) => return Err("`goto` is not a constant expression".into()),
             CxxStmt::Break => out.push(ConstStmt::Break),
             CxxStmt::Continue => out.push(ConstStmt::Continue),
             CxxStmt::Expr(e) => {

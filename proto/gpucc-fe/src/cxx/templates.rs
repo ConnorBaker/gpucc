@@ -441,7 +441,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     /// Resolve explicitly given and defaulted arguments identically for
     /// a use and for an explicit instantiation declaration.
-    fn class_arguments(
+    pub(super) fn class_arguments(
         &mut self,
         fq_name: &str,
         raw_targs: Option<&[CxxTemplateArgExpr]>,
@@ -2587,20 +2587,47 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if f.params.len() != decl.params.len() {
             return false;
         }
-        let rename: FxHashMap<_, _> = f.tparams[own_start..].iter().zip(&decl.tparams)
-            .map(|(from, to)| (from.name().to_string(), CxxTemplateArgExpr::Type(
-                CxxTypeExpr::Named(CxxQualName::simple(to.name())),
-            )))
+        let mut rename: FxHashMap<_, _> = f.tparams[own_start..]
+            .iter()
+            .zip(&decl.tparams)
+            .map(|(from, to)| {
+                (
+                    from.name().to_string(),
+                    CxxTemplateArgExpr::Type(CxxTypeExpr::Named(CxxQualName::simple(to.name()))),
+                )
+            })
             .collect();
+        let mut injected_names = FxHashMap::default();
+        // In its own class template `Box` is the injected name for `Box<T>`.
+        // Normalize the short spelling on *either* side, without equating
+        // unrelated template-ids such as Box<int> and Box<long>.
+        if let Some(owner) = &f.enclosing_class
+            && let Some((name, Some(args))) = owner.segments.last()
+        {
+            let injected = CxxQualName {
+                global_root: false,
+                segments: vec![(name.clone(), Some(args.clone()))],
+            };
+            let arg = CxxTemplateArgExpr::Type(CxxTypeExpr::Named(injected));
+            rename.insert(name.clone(), arg.clone());
+            injected_names.insert(name.clone(), arg);
+        }
+        let same = |a: &CxxTypeExpr, b: &CxxTypeExpr| {
+            a == b
+                || subst_alias_pattern_type(a, &rename)
+                    == subst_alias_pattern_type(b, &injected_names)
+        };
         // The conversion-type-id, unlike an ordinary function's return type,
         // distinguishes overloads even though they all have zero parameters.
         if let (FuncSpecialKind::ConversionOp(a), FuncSpecialKind::ConversionOp(b)) =
             (&f.special, &decl.special)
         {
-            return a == b || subst_alias_pattern_type(a, &rename) == *b;
+            return same(a, b);
         }
-        f.params.iter().zip(&decl.params).all(|(a, b)| a.is_pack == b.is_pack
-            && (a.ty == b.ty || subst_alias_pattern_type(&a.ty, &rename) == b.ty))
+        f.params
+            .iter()
+            .zip(&decl.params)
+            .all(|(a, b)| a.is_pack == b.is_pack && same(&a.ty, &b.ty))
     }
 
     pub(super) fn find_out_of_line_method_def(
@@ -2609,7 +2636,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         cls_name: &str,
         decl: &CxxFuncAst,
     ) -> Option<usize> {
-        for (index, f) in self.func_asts.iter().enumerate() {
+        // This index includes namespace declarations, but not specializations
+        // or copies already attached to other concrete classes.
+        for &index in self.func_by_short_name.get(&decl.name)? {
+            let f = &self.func_asts[index];
             if f.body.is_none() || f.in_class || f.ref_qual != decl.ref_qual {
                 continue;
             }

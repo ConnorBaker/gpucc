@@ -8,7 +8,7 @@ use gpucc_ir::mir::ExecSpace;
 
 use super::ast::*;
 use super::cursor::*;
-use super::parser_decl::CxxParser;
+use super::parser_decl::{CxxParser, StorageClass};
 
 impl CxxParser {
     pub(super) fn parse_brace_stmts(
@@ -41,6 +41,21 @@ impl CxxParser {
         Ok(stmts)
     }
 
+    // [stmt.label] Labels have a distinct function-wide namespace. Test
+    // before declaration lookahead even for a known typedef or variable.
+    fn take_statement_label(cur: &mut TokCursor<'_>) -> Option<String> {
+        if cur.peek_kind() == Some(TokKind::Ident)
+            && cur.next_kind() == Some(TokKind::Colon)
+            && !matches!(cur.peek_text(), "case" | "default")
+        {
+            let name = cur.peek_text().to_owned();
+            cur.pos += 2; // `:`, never `::`
+            Some(name)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn parse_stmt(
         &mut self,
         cur: &mut TokCursor<'_>,
@@ -53,6 +68,16 @@ impl CxxParser {
         if cur.peek_kind() == Some(TokKind::LBrace) {
             let inner_tps = local_tps.clone();
             return Ok(CxxStmt::Block(self.parse_brace_stmts(cur, &inner_tps)?));
+        }
+
+        if let Some(name) = Self::take_statement_label(cur) {
+            let stmt = self.parse_stmt(cur, local_tps)?;
+            return Ok(CxxStmt::DeclGroup(vec![CxxStmt::Label(name), stmt]));
+        }
+        if cur.eat_word("goto") {
+            let name = self.expect_ident(cur)?;
+            cur.expect_kind(TokKind::Semi)?;
+            return Ok(CxxStmt::Goto(name));
         }
 
         if cur.eat_word("static_assert") {
@@ -138,34 +163,6 @@ impl CxxParser {
                     .push((self.current_ns.clone(), target_ns, fn_name));
             }
             return Ok(CxxStmt::Block(Vec::new()));
-        }
-
-        if cur.eat_word("typedef") {
-            let mut t_attrs = lead_attrs.clone();
-            let (mut target, opt_name, _) =
-                self.parse_declarator_type_and_name(cur, local_tps, true)?;
-            let name = match opt_name {
-                Some(n) => n,
-                None => self.expect_ident(cur)?,
-            };
-            target = peel_type_attrs(target, &mut t_attrs);
-            t_attrs.merge(self.parse_cxx_attrs(cur, local_tps, true)?);
-            let _had_vec = t_attrs.vector_bytes.is_some();
-            if let Some(vb) = t_attrs.vector_bytes.take() {
-                target = CxxTypeExpr::VectorBytes {
-                    elem: Box::new(target),
-                    bytes: Box::new(vb),
-                };
-            }
-            cur.expect_kind(TokKind::Semi)?;
-            local_tps.push(name.clone());
-            let has_align = !t_attrs.align_specs.is_empty();
-            return Ok(CxxStmt::UsingAlias {
-                name,
-                target,
-                align_specs: t_attrs.align_specs,
-                allow_underalign: has_align || t_attrs.is_packed,
-            });
         }
 
         if self.is_record_keyword(cur) && self.looks_like_class_def_or_fwd(cur) {
@@ -294,6 +291,13 @@ impl CxxParser {
                     bcur = probe;
                     continue;
                 }
+                // A named label may be stacked immediately before a case
+                // or default. Keep both destinations in the same switch body.
+                if let Some(label) = Self::take_statement_label(&mut probe) {
+                    body.push(CxxStmt::Label(label));
+                    bcur = probe;
+                    continue;
+                }
                 if bcur.eat_word("case") {
                     let k = self.parse_expr_prec(&mut bcur, &body_tps, 2, false)?;
                     if bcur.is_ellipsis() {
@@ -366,9 +370,11 @@ impl CxxParser {
             }
             if let Some(colon_pos) = range_colon {
                 let mut dcur = cur.sub_cursor(lparen + 1, colon_pos);
-                let is_ce = dcur.eat_word("constexpr");
+                let mut quals = self.parse_decl_quals(&mut dcur, local_tps)?;
+                let base = self.parse_spec_type(&mut dcur, local_tps, &mut quals, true)?;
+                let is_ce = quals.is_constexpr;
                 let (elem_ty, opt_vname, _) =
-                    self.parse_declarator_type_and_name(&mut dcur, local_tps, true)?;
+                    self.apply_declarator_ops(base, &mut dcur, local_tps, true)?;
                 let vname =
                     opt_vname.ok_or_else(|| "expected loop variable name in range-`for`".to_string())?;
                 let mut rcur = cur.sub_cursor(colon_pos + 1, rparen);
@@ -467,7 +473,9 @@ impl CxxParser {
             } else {
                 let for_saved = fcur;
                 let for_lead = self.parse_cxx_attrs(&mut fcur, &for_tps, false)?;
-                if let Some(vd) = self.try_parse_var_decl_stmt(&mut fcur, &for_tps, &for_lead)? {
+                if let Some(vd) =
+                    self.try_parse_var_decl_stmt(&mut fcur, &mut for_tps, &for_lead)?
+                {
                     Some(Box::new(vd))
                 } else {
                     fcur = for_saved;
@@ -653,8 +661,10 @@ impl CxxParser {
             init.push(self.parse_stmt(&mut inner, &mut known_tps.to_vec())?);
         }
         let mut probe = inner;
-        if let Ok((ty, Some(name), false)) =
-            self.parse_declarator_type_and_name(&mut probe, known_tps, true)
+        if let Ok(mut quals) = self.parse_decl_quals(&mut probe, known_tps)
+            && let Ok(base) = self.parse_spec_type(&mut probe, known_tps, &mut quals, true)
+            && let Ok((ty, Some(name), false)) =
+                self.apply_declarator_ops(base, &mut probe, known_tps, true)
             && matches!(probe.peek_kind(), Some(TokKind::Assign | TokKind::LBrace))
         {
             let value = if probe.eat_kind(TokKind::Assign) {
@@ -670,7 +680,7 @@ impl CxxParser {
             };
             let cond = CxxExpr::Name(CxxQualName::simple(name.clone()));
             init.push(CxxStmt::VarDecl {
-                is_constexpr: false,
+                is_constexpr: quals.is_constexpr,
                 storage: CxxVarStorage::Auto,
                 ty,
                 name,
@@ -702,37 +712,13 @@ impl CxxParser {
     pub(super) fn try_parse_var_decl_stmt(
         &mut self,
         cur: &mut TokCursor<'_>,
-        known_tps: &[String],
+        known_tps: &mut Vec<String>,
         lead_attrs: &CxxParsedAttrs,
     ) -> Result<Option<CxxStmt>, String> {
         let saved = *cur;
-        let mut decl_spec_attrs = lead_attrs.clone();
-        let mut is_constexpr = false;
-        let mut has_extern = false;
-        let mut has_shared = false;
-        loop {
-            decl_spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
-            if cur.eat_word("constexpr") {
-                is_constexpr = true;
-            } else if cur.eat_kind(TokKind::KwStatic) {
-                // local static
-            } else if cur.eat_kind(TokKind::KwExtern) {
-                has_extern = true;
-            } else if cur.eat_word("__shared__") {
-                has_shared = true;
-            } else {
-                break;
-            }
-        }
-
-        let storage = if has_shared && has_extern {
-            CxxVarStorage::SharedExternDynamic
-        } else if has_shared {
-            CxxVarStorage::SharedStatic
-        } else {
-            CxxVarStorage::Auto
-        };
-
+        let mut quals = self.parse_decl_quals(cur, known_tps)?;
+        let is_constexpr = quals.is_constexpr;
+        let has_shared = quals.attrs.cuda.shared || lead_attrs.cuda.shared;
         let can_start_type = is_constexpr
             || has_shared
             || matches!(
@@ -774,9 +760,31 @@ impl CxxParser {
             return Ok(None);
         }
 
-        let after_storage = *cur;
+        let Ok(base) = self.parse_spec_type(cur, known_tps, &mut quals, true) else {
+            *cur = saved;
+            return Ok(None);
+        };
+        let is_constexpr = quals.is_constexpr;
+        let has_extern = quals.is_extern();
+        let mut decl_spec_attrs = lead_attrs.clone();
+        decl_spec_attrs.merge(quals.attrs);
+        let has_shared = decl_spec_attrs.cuda.shared;
+        let storage = if has_shared && has_extern {
+            CxxVarStorage::SharedExternDynamic
+        } else if has_shared {
+            CxxVarStorage::SharedStatic
+        } else if has_extern || quals.storage == StorageClass::Static || quals.is_thread_local {
+            CxxVarStorage::NonAutomatic {
+                is_extern: has_extern,
+                is_thread_local: quals.is_thread_local,
+            }
+        } else {
+            CxxVarStorage::Auto
+        };
+        let after_spec = *cur;
         let mut first_attrs = decl_spec_attrs.clone();
-        let (mut ty, var_name) = if let Ok(t) = self.parse_type_expr(cur, known_tps)
+        let (mut ty, var_name) = if quals.storage != StorageClass::Typedef
+            && let Ok((t, _, _)) = self.apply_declarator_ops(base.clone(), cur, known_tps, false)
             && {
                 let mid = self.parse_cxx_attrs(cur, known_tps, false)?;
                 first_attrs.merge(mid);
@@ -787,21 +795,19 @@ impl CxxParser {
             first_attrs.merge(self.parse_cxx_attrs(cur, known_tps, true)?);
             (t, nm)
         } else {
-            *cur = after_storage;
+            *cur = after_spec;
             first_attrs = decl_spec_attrs.clone();
             // `T (*p)...` / `T (C::*p)...`: only a declaration when `T` really names a type;
             // `ns::f(*p);` and `f(*p) = v;` are expression statements.
-            let mut probe = *cur;
-            if let Ok(base_ty) = self.parse_base_type_spec(&mut probe, known_tps)
-                && probe.peek_kind() == Some(TokKind::LParen)
+            if cur.peek_kind() == Some(TokKind::LParen)
                 && !is_constexpr
-                && !self.is_known_type_strict(&base_ty, known_tps)
+                && quals.storage != StorageClass::Typedef
+                && !self.is_known_type_strict(&base, known_tps)
             {
                 *cur = saved;
                 return Ok(None);
             }
-            let Ok((t, Some(nm), _)) = self.parse_declarator_type_and_name(cur, known_tps, true)
-            else {
+            let Ok((t, Some(nm), _)) = self.apply_declarator_ops(base, cur, known_tps, true) else {
                 *cur = saved;
                 return Ok(None);
             };
@@ -814,6 +820,17 @@ impl CxxParser {
                 elem: Box::new(ty),
                 bytes: Box::new(vb),
             };
+        }
+
+        if quals.storage == StorageClass::Typedef {
+            cur.expect_kind(TokKind::Semi)?;
+            known_tps.push(var_name.clone());
+            return Ok(Some(CxxStmt::UsingAlias {
+                name: var_name,
+                target: ty,
+                allow_underalign: !first_attrs.align_specs.is_empty() || first_attrs.is_packed,
+                align_specs: first_attrs.align_specs,
+            }));
         }
 
         // Bare `T x;` cannot be an expression: T may be a typedef
@@ -2196,18 +2213,6 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
     ) -> Result<(Option<CxxQualName>, String, Option<Vec<CxxTemplateArgExpr>>), String> {
-        if cur.is_word("operator") {
-            let fname = self.parse_func_or_operator_unqualified_name(cur)?.0;
-            let targs = if cur.peek_kind() == Some(TokKind::Lt)
-                && self.can_parse_template_args_in_expr(cur, &fname, known_tps)
-            {
-                Some(self.parse_template_arg_list(cur, known_tps)?)
-            } else {
-                None
-            };
-            return Ok((None, fname, targs));
-        }
-
         let global_root = cur.eat_kind(TokKind::ColonColon);
         let mut qual_segs = Vec::new();
         loop {
@@ -2224,12 +2229,7 @@ impl CxxParser {
                     "decltype".to_string()
                 } else {
                     let nm = self.expect_ident(cur)?;
-                    if cur.peek_kind() == Some(TokKind::Lt)
-                        && (self.should_parse_targs_on_declarator(cur)
-                            || self.can_parse_template_args_in_expr(cur, &nm, known_tps))
-                    {
-                        let _ = self.parse_template_arg_list(cur, known_tps)?;
-                    }
+                    self.try_expr_template_args(cur, &nm, known_tps);
                     nm
                 };
                 let qual = (!qual_segs.is_empty()).then_some(CxxQualName {
@@ -2244,17 +2244,11 @@ impl CxxParser {
                     global_root,
                     segments: qual_segs,
                 });
-                return Ok((qual, fname, None));
+                let args = self.try_expr_template_args(cur, &fname, known_tps);
+                return Ok((qual, fname, args));
             }
             let seg = self.expect_ident(cur)?;
-            let seg_targs = if cur.peek_kind() == Some(TokKind::Lt)
-                && (self.should_parse_targs_on_declarator(cur)
-                    || self.can_parse_template_args_in_expr(cur, &seg, known_tps))
-            {
-                Some(self.parse_template_arg_list(cur, known_tps)?)
-            } else {
-                None
-            };
+            let seg_targs = self.try_expr_template_args(cur, &seg, known_tps);
             if cur.eat_kind(TokKind::ColonColon) {
                 qual_segs.push((seg, seg_targs));
             } else {

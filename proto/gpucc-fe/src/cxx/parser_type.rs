@@ -5,7 +5,7 @@ use crate::lexer::TokKind;
 
 use super::ast::*;
 use super::cursor::TokCursor;
-use super::parser_decl::CxxParser;
+use super::parser_decl::{CxxParser, DeclQuals};
 
 /// Standard LP64 Linux (`aarch64` / `x86_64`) `<cstddef>` & `<cstdint>` fixed-width typedefs
 /// resolved as fallback builtins whenever a TU has not explicitly declared an alias of the same name.
@@ -111,6 +111,15 @@ impl CxxParser {
         let canon = Self::normalize_attr_ident(raw_name);
         acur.advance();
         match canon {
+            "global" => out.cuda.global = true,
+            "device" => out.cuda.device = true,
+            "host" => out.cuda.host = true,
+            "shared" => out.cuda.shared = true,
+            "constant" => out.cuda.constant = true,
+            "launch_bounds" => {
+                out.cuda.launch_bounds =
+                    Some(Box::new(self.parse_launch_bounds_args(acur, known_tps)?));
+            }
             "packed" => {
                 out.is_packed = true;
                 if acur.peek_kind() == Some(TokKind::LParen) {
@@ -297,10 +306,7 @@ impl CxxParser {
                 }
             }
 
-            if cur.eat_word("__extension__")
-                || cur.eat_word("__restrict__")
-                || cur.eat_word("__restrict")
-            {
+            if cur.eat_marker_attribute() {
                 continue;
             }
             break;
@@ -353,8 +359,11 @@ impl CxxParser {
                 is_c_variadic = true;
                 break;
             }
+            let mut quals = self.parse_decl_quals(&mut pcur, known_tps)?;
+            let base = self.parse_spec_type(&mut pcur, known_tps, &mut quals, true)?;
+            let base = Self::wrap_type_with_attrs(base, quals.attrs);
             let (mut ty, opt_name, mut is_pack) =
-                self.parse_declarator_type_and_name(&mut pcur, known_tps, true)?;
+                self.apply_declarator_ops(base, &mut pcur, known_tps, true)?;
             if let CxxTypeExpr::PackExpand(inner) = ty {
                 ty = *inner;
                 is_pack = true;
@@ -528,7 +537,8 @@ impl CxxParser {
         let mut segments = Vec::new();
         loop {
             let _ = probe.eat_kind(TokKind::KwTemplate);
-            if probe.peek_kind() != Some(TokKind::Ident) {
+            // `C::operator <` is a function-id, never a member-pointer prefix.
+            if probe.peek_kind() != Some(TokKind::Ident) || probe.is_word("operator") {
                 return None;
             }
             let seg = probe.peek_text().to_string();
@@ -557,19 +567,21 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
     ) -> Result<CxxTypeExpr, String> {
-        let mut spec_attrs = self.parse_cxx_attrs(cur, known_tps, false)?;
-        let mut leading_const = false;
-        let mut leading_volatile = false;
-        loop {
-            if cur.eat_kind(TokKind::KwConst) {
-                leading_const = true;
-            } else if cur.eat_word("volatile") || cur.eat_word("__volatile__") {
-                leading_volatile = true;
-            } else {
-                break;
-            }
-        }
-        spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
+        let mut q = DeclQuals::default();
+        self.parse_spec_modifiers(cur, known_tps, &mut q, false)?;
+        let base = self.parse_spec_type(cur, known_tps, &mut q, false)?;
+        Ok(Self::wrap_type_with_attrs(base, q.attrs))
+    }
+
+    /// Parse one defining type-specifier, never a second user identifier.
+    /// The declaration parser has already collected the prefix in `q`.
+    pub(super) fn parse_spec_type(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        q: &mut DeclQuals,
+        declaration: bool,
+    ) -> Result<CxxTypeExpr, String> {
         let _ = cur.eat_kind(TokKind::KwTypename);
         let elaborated_record = matches!(
             cur.peek_kind(),
@@ -580,10 +592,10 @@ impl CxxParser {
         let is_union = cur.is_word("union");
         if elaborated_record {
             cur.advance();
-            spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
+            q.attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
         }
 
-        let mut base = if !elaborated_record && cur.eat_word("auto") {
+        let base = if !elaborated_record && cur.eat_word("auto") {
             CxxTypeExpr::Auto
         } else if !elaborated_record && cur.eat_word("__underlying_type") {
             if cur.peek_kind() != Some(TokKind::LParen) {
@@ -671,7 +683,7 @@ impl CxxParser {
                 arg: Box::new(arg),
             }
         } else if !elaborated_record && self.is_builtin_type_start(cur) {
-            CxxTypeExpr::Builtin(self.parse_builtin_type(cur)?)
+            CxxTypeExpr::Builtin(self.parse_builtin_words(cur, known_tps, Some(q), declaration)?)
         } else {
             let qname = self.parse_qual_name_in_type(cur, known_tps)?;
             if elaborated_record && can_declare_tag
@@ -691,23 +703,24 @@ impl CxxParser {
             }
         };
 
-        spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
-        loop {
-            if cur.eat_kind(TokKind::KwConst) {
-                leading_const = true;
-            } else if cur.eat_word("volatile") || cur.eat_word("__volatile__") {
-                leading_volatile = true;
-            } else {
-                break;
-            }
-        }
-        if leading_volatile {
+        self.finish_decl_specifiers(cur, known_tps, q, declaration, base)
+    }
+
+    pub(super) fn finish_decl_specifiers(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        q: &mut DeclQuals,
+        declaration: bool,
+        mut base: CxxTypeExpr,
+    ) -> Result<CxxTypeExpr, String> {
+        self.parse_spec_modifiers(cur, known_tps, q, declaration)?;
+        if q.is_volatile {
             base = CxxTypeExpr::Volatile(Box::new(base));
         }
-        if leading_const {
+        if q.is_const {
             base = CxxTypeExpr::Const(Box::new(base));
         }
-        base = Self::wrap_type_with_attrs(base, spec_attrs);
         Ok(base)
     }
 
@@ -1067,7 +1080,20 @@ impl CxxParser {
     /// Parse exact LP64 Linux (`aarch64` / `x86_64`) C++ builtin types in ANY specifier order
     /// (e.g. `unsigned long int`, `long unsigned int`, `short unsigned int`, `unsigned __int128`,
     /// `long double`, `__signed__ char`) while preserving Itanium ABI mangling distinctions!
-    pub(super) fn parse_builtin_type(&self, cur: &mut TokCursor<'_>) -> Result<BuiltinType, String> {
+    pub(super) fn parse_builtin_type(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+    ) -> Result<BuiltinType, String> {
+        self.parse_builtin_words(cur, &[], None, false)
+    }
+
+    fn parse_builtin_words(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        mut q: Option<&mut DeclQuals>,
+        declaration: bool,
+    ) -> Result<BuiltinType, String> {
         if cur.eat_kind(TokKind::KwVoid) {
             return Ok(BuiltinType::Void);
         }
@@ -1136,6 +1162,9 @@ impl CxxParser {
                 break;
             }
             count += 1;
+            if let Some(q) = q.as_deref_mut() {
+                self.parse_spec_modifiers(cur, known_tps, q, declaration)?;
+            }
         }
 
         if count == 0 {
@@ -1235,13 +1264,7 @@ impl CxxParser {
             let explicit_template = cur.eat_kind(TokKind::KwTemplate);
             if cur.is_word("operator") {
                 let fname = self.parse_func_or_operator_unqualified_name(cur)?.0;
-                let targs = if cur.peek_kind() == Some(TokKind::Lt)
-                    && self.can_parse_template_args_in_expr(cur, &fname, known_tps)
-                {
-                    Some(self.parse_template_arg_list(cur, known_tps)?)
-                } else {
-                    None
-                };
+                let targs = self.try_expr_template_args(cur, &fname, known_tps);
                 segments.push((fname, targs));
                 break;
             }
@@ -1250,9 +1273,8 @@ impl CxxParser {
             let targs = if cur.peek_kind() == Some(TokKind::Lt)
                 && (explicit_template || !dependent || self.known_expr_templates.contains(&seg)
                     || self.known_class_templates.contains(&seg))
-                && self.can_parse_template_args_in_expr(cur, &seg, known_tps)
             {
-                Some(self.parse_template_arg_list(cur, known_tps)?)
+                self.try_expr_template_args(cur, &seg, known_tps)
             } else {
                 None
             };
@@ -1267,45 +1289,51 @@ impl CxxParser {
         })
     }
 
-    /// Decide cleanly whether `ident < ...` in an expression is a template argument list vs `<` comparison!
-    pub(super) fn can_parse_template_args_in_expr(
+    /// The short-name template sets are hints, not lookup: after <iterator>,
+    /// `std::distance` is known, but `distance < m.distance` in a member body
+    /// is still a comparison. Commit only after parsing a complete template-id.
+    pub(super) fn try_expr_template_args(
         &mut self,
-        cur: &TokCursor<'_>,
+        cur: &mut TokCursor<'_>,
         ident: &str,
         known_tps: &[String],
-    ) -> bool {
-        if self.known_class_templates.contains(ident) || self.known_expr_templates.contains(ident) {
-            return true;
+    ) -> Option<Vec<CxxTemplateArgExpr>> {
+        if cur.peek_kind() != Some(TokKind::Lt) {
+            return None;
         }
         let mut probe = *cur;
-        if self.parse_template_arg_list(&mut probe, known_tps).is_err() {
-            return false;
-        }
-        // `name<args>` ending the (sub-)expression: `a < b >` cannot end one, so it is a template-id.
-        if probe.is_eof() {
-            return true;
-        }
+        let args = self.parse_template_arg_list(&mut probe, known_tps).ok()?;
         // Valid template-id in an expression is immediately followed by `(`, `{`, `::`, `<<<`,
         // delimiter closers, or boolean/comparison/arithmetic operators on variable templates & concepts!
-        matches!(
-            probe.peek_kind(),
-            Some(
-                TokKind::LParen
-                    | TokKind::LBrace
-                    | TokKind::ColonColon
-                    | TokKind::CudaLll
-                    | TokKind::RParen
-                    | TokKind::Comma
-                    | TokKind::Semi
-                    | TokKind::RBracket
-                    | TokKind::AmpAmp
-                    | TokKind::PipePipe
-                    | TokKind::EqEq
-                    | TokKind::Ne
-                    | TokKind::Question
-                    | TokKind::Colon
+        if probe.is_eof()
+            || self.known_class_templates.contains(ident)
+            || self.known_expr_templates.contains(ident)
+            || matches!(
+                probe.peek_kind(),
+                Some(
+                    TokKind::LParen
+                        | TokKind::LBrace
+                        | TokKind::ColonColon
+                        | TokKind::CudaLll
+                        | TokKind::RParen
+                        | TokKind::Comma
+                        | TokKind::Semi
+                        | TokKind::RBracket
+                        | TokKind::AmpAmp
+                        | TokKind::PipePipe
+                        | TokKind::EqEq
+                        | TokKind::Ne
+                        | TokKind::Question
+                        | TokKind::Colon
+                )
             )
-        ) || probe.can_close_template_gt()
+            || probe.can_close_template_gt()
+        {
+            *cur = probe;
+            Some(args)
+        } else {
+            None
+        }
     }
 
     pub(super) fn parse_template_arg_list(

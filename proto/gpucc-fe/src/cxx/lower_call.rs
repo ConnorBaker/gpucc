@@ -2917,6 +2917,8 @@ pub(super) fn collect_referenced_idents_in_stmts(
                 }
             }
             CxxStmt::Return(None)
+            | CxxStmt::Label(_)
+            | CxxStmt::Goto(_)
             | CxxStmt::UsingAlias { .. }
             | CxxStmt::Break
             | CxxStmt::Continue => {}

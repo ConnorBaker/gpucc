@@ -603,26 +603,65 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.fn_param_scope = saved_scope;
         let (mangled_name, secondary_alias_name) = mangled?;
 
+        let primary_idx = ast_idx;
         let mut ast_idx = ast_idx;
-        if enclosing_class.is_none() && !ast.tparams.is_empty()
+        if (!ast.tparams.is_empty() || enclosing_class.is_some())
             && let Some(specs) = self.func_specializations.get(&ast.name).cloned()
         {
             let empty = TemplateSubstEnv::default();
             for (index, args) in specs {
                 let spec = self.func_asts[index].clone();
-                if spec.ns_path != ast.ns_path || spec.params.len() != param_cxx_tys.len() {
+                if spec.params.len() != param_cxx_tys.len()
+                    || spec.is_const_method != ast.is_const_method
+                    || spec.ref_qual != ast.ref_qual
+                {
                     continue;
                 }
+                // A member specialization is for exactly one class specialization.
+                // Match *after* deduction and mangling of the selected overload, so
+                // Box<int> cannot replace the body for Box<long> (or a free operator).
+                match (&spec.enclosing_class, enclosing_class) {
+                    (None, None) if spec.ns_path == ast.ns_path => {}
+                    (Some(owner), Some(cid)) => {
+                        let Some(fq) =
+                            self.resolve_class_group_fq(&spec.ns_path, owner, owner.segments.len())
+                        else {
+                            continue;
+                        };
+                        let raw = owner.segments.last().unwrap().1.as_deref();
+                        let Ok((_, _, owner_args)) =
+                            self.class_arguments(&fq, raw, &spec.ns_path, None, &empty)
+                        else {
+                            continue;
+                        };
+                        if self.class_cache.get(&(fq, owner_args)) != Some(&cid) {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
                 if let Some(raw) = args.as_deref()
-                    && !self.resolve_concrete_template_args(raw, Some(&ast.tparams), &spec.ns_path, None, &empty)
+                    && !self
+                        .resolve_concrete_template_args(
+                            raw,
+                            Some(&ast.tparams),
+                            &spec.ns_path,
+                            enclosing_class,
+                            &empty,
+                        )
                         .is_ok_and(|given| complete_fn_targs.starts_with(&given))
                 {
                     continue;
                 }
                 if spec.params.iter().zip(&param_cxx_tys).all(|(p, ty)| {
-                    self.resolve_type_expr(&p.ty, &spec.ns_path, None, &empty)
-                        .and_then(Self::normalize_fn_param_type).is_ok_and(|t| &t == ty)
-                }) && self.resolve_type_expr(&spec.ret_ty, &spec.ns_path, None, &empty).as_ref() == Ok(&ret_cxx_ty) {
+                    self.resolve_type_expr(&p.ty, &spec.ns_path, enclosing_class, &empty)
+                        .and_then(Self::normalize_fn_param_type)
+                        .is_ok_and(|t| &t == ty)
+                }) && self
+                    .resolve_type_expr(&spec.ret_ty, &spec.ns_path, enclosing_class, &empty)
+                    .as_ref()
+                    == Ok(&ret_cxx_ty)
+                {
                     ast_idx = index;
                     expanded_param_names = spec.params.iter().map(|p| p.name.clone()).collect();
                     if spec.body.is_some() { break; }
@@ -674,27 +713,26 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(existing);
         }
 
-            let is_template_or_friend = !ast.tparams.is_empty()
+        let is_template_or_friend = primary_idx == ast_idx
+            && (!ast.tparams.is_empty()
                 || friend_cid.is_some()
-                || enclosing_class
-                    .map(|cid| self.classes[cid.0 as usize].targs.is_some())
-                    .unwrap_or(false);
+                || enclosing_class.is_some_and(|cid| self.classes[cid.0 as usize].targs.is_some()));
 
-            // Inline functions (declared `inline`/`constexpr`, defined or defaulted inside their
-            // class) have vague linkage like template instances: every TU that uses one emits
-            // it, and the linker keeps a single copy. A `static` MEMBER function has external
-            // linkage; only a namespace-scope `static` function is TU-local.
-            let is_inline_fn = ast.is_inline
-                || (ast.in_class && (ast.body.is_some() || ast.is_defaulted));
-            let tu_local = self.targs_are_tu_local(&complete_fn_targs)
-                || enclosing_class.is_some_and(|cid| self.class_is_tu_local(cid));
-            let linkage = if (ast.is_static && enclosing_class.is_none()) || tu_local {
-                SymLinkage::Local
-            } else if is_template_or_friend || is_inline_fn {
-                SymLinkage::Weak
-            } else {
-                SymLinkage::Global
-            };
+        // Inline functions (declared `inline`/`constexpr`, defined or defaulted inside their
+        // class) have vague linkage like template instances: every TU that uses one emits
+        // it, and the linker keeps a single copy. A `static` MEMBER function has external
+        // linkage; only a namespace-scope `static` function is TU-local.
+        let is_inline_fn = ast.is_inline
+            || (ast.in_class && (ast.body.is_some() || ast.is_defaulted));
+        let tu_local = self.targs_are_tu_local(&complete_fn_targs)
+            || enclosing_class.is_some_and(|cid| self.class_is_tu_local(cid));
+        let linkage = if (ast.is_static && enclosing_class.is_none()) || tu_local {
+            SymLinkage::Local
+        } else if is_template_or_friend || is_inline_fn {
+            SymLinkage::Weak
+        } else {
+            SymLinkage::Global
+        };
 
         self.before_declaration();
         let has_this = enclosing_class.is_some() && !ast.is_static;

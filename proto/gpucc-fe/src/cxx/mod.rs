@@ -37,7 +37,7 @@ use crate::itanium_mangle::{AbiLinkage, NameSegment, mangle_global_var};
 use crate::lexer::{TokTable, lex_source};
 use gpucc_algebra::{ComputeBackend, SequentialBackend};
 use gpucc_ir::FrontendOptions;
-use gpucc_ir::mir::{ExecSpace, SymLinkage};
+use gpucc_ir::mir::{ExecSpace, GlobalSectionKind, SymLinkage};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::ast::{
@@ -187,7 +187,6 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     let mut compiler = CxxCompiler::new_with_target(SequentialBackend, is_aarch64);
 
     // Phase 2: Parse all C++17 / CUDA C++17 translation units into `CxxParsedUnit`.
-    let mut all_global_consts = Vec::new();
     let mut all_global_vars: Vec<CxxGlobalVarAst> = Vec::new();
     let mut all_fn_ctor_dtor_attrs = Vec::new();
     let mut all_constant_vars: Vec<CxxConstantVarAst> = Vec::new();
@@ -269,7 +268,6 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             compiler.func_asts.push(fn_ast);
         }
         all_enums.extend(unit.enums);
-        all_global_consts.extend(unit.global_consts);
         all_global_vars.extend(unit.global_vars);
         all_fn_ctor_dtor_attrs.extend(unit.fn_ctor_dtor_attrs);
         all_constant_vars.extend(unit.constant_vars);
@@ -299,9 +297,24 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         let _ = compiler.instantiate_enum(en_ast, None, &empty_env)?;
     }
 
-    for (ns, cname, cty_e, cinit) in &all_global_consts {
+    // Keep ordinary initialized integral constants and constexpr declarations
+    // in source order (`static const int x = 7; constexpr int y = x;`). The
+    // former also get addressable storage in the globals pass below.
+    for var in &all_global_vars {
+        let ns = &var.ns_path;
+        let cname = &var.name;
+        let cty_e = &var.ty;
+        if !var.is_constexpr && !(matches!(cty_e, CxxTypeExpr::Const(_)) && var.init.is_some()) {
+            continue;
+        }
+        let empty_init = CxxExpr::InitList(Vec::new());
+        let cinit = var.init.as_ref().unwrap_or(&empty_init);
         let cty = compiler.resolve_type_expr(cty_e, ns, None, &empty_env)
             .map_err(|e| format!("in constexpr `{cname}`: {e}"))?;
+        if !var.is_constexpr {
+            register_integral_constant(&mut compiler, var, &cty, &empty_env);
+            continue;
+        }
         let fq_name = join_ns_name(ns, cname);
         if matches!(cty.unqualified(), CxxType::Class(_)) {
             // Class-type constant (`inline constexpr in_place_t in_place{};`): materialized at each use.
@@ -329,8 +342,12 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     // Specializations don't participate in overload resolution. Once a
     // primary template wins, use the specialization's body but mangle its
     // name using the primary's dependent signature.
+    let mut member_definitions = Vec::new();
     for (spec, args) in specializations {
         let idx = compiler.func_asts.len();
+        if spec.enclosing_class.is_some() && spec.body.is_some() && !spec.is_inline {
+            member_definitions.push((idx, args.clone()));
+        }
         compiler.func_specializations.entry(spec.name.clone()).or_default().push((idx, args));
         compiler.func_asts.push(spec);
     }
@@ -371,6 +388,9 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     let mut pending_dyn_init_stmts: Vec<(Vec<String>, CxxStmt)> = Vec::new();
     let mut anon_str_counter = 0u32;
     for gvar in &all_global_vars {
+        if gvar.is_constexpr {
+            continue;
+        }
         // An extern declaration doesn't require a complete object type.
         // Resolve the type and create the HIR import only on first use.
         if gvar.is_extern && gvar.init.is_none() {
@@ -515,6 +535,37 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         }
     }
 
+    // A non-inline explicit specialization defines a strong symbol even if
+    // there are no calls in this TU. Resolve the primary to retain its ABI.
+    for (idx, args) in member_definitions {
+        let spec = compiler.func_asts[idx].clone();
+        let owner = spec.enclosing_class.as_ref().unwrap();
+        let fq = compiler
+            .resolve_class_group_fq(&spec.ns_path, owner, owner.segments.len())
+            .ok_or_else(|| format!("unknown class in specialization of `{}`", spec.name))?;
+        let raw = owner.segments.last().unwrap().1.as_deref();
+        let cid = compiler.instantiate_or_get_class(&fq, raw, &spec.ns_path, None, &empty_env)?;
+        let mut params = Vec::new();
+        for p in &spec.params {
+            params.push(
+                compiler
+                    .resolve_type_expr(&p.ty, &spec.ns_path, Some(cid), &empty_env)?
+                    .non_ref()
+                    .clone(),
+            );
+        }
+        compiler.resolve_method_call(
+            cid,
+            &spec.name,
+            args.as_deref(),
+            &params,
+            !spec.is_const_method,
+            &spec.ns_path,
+            Some(cid),
+            &empty_env,
+        )?;
+    }
+
     // Queue any explicit function template instantiations (`template Ret fn<Args...>(params);`)!
     for exp_inst in &all_explicit_insts {
         let mut p_tys = Vec::with_capacity(exp_inst.params.len());
@@ -560,12 +611,12 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     let defined_global_syms: FxHashSet<String> = compiler
         .globals
         .iter()
-        .filter(|g| g.section != gpucc_ir::mir::GlobalSectionKind::Extern)
+        .filter(|g| !g.section.is_extern())
         .map(|g| g.name.clone())
         .collect();
     let mut seen_ext_g = FxHashSet::default();
     compiler.globals.retain(|g| {
-        if g.section == gpucc_ir::mir::GlobalSectionKind::Extern {
+        if g.section.is_extern() {
             !defined_global_syms.contains(&g.name) && seen_ext_g.insert(g.name.clone())
         } else {
             true
@@ -808,6 +859,31 @@ fn emit_anon_cxx_rodata_cstr<B: ComputeBackend + Clone>(
     sym
 }
 
+/// [expr.const] An initialized const integral object can be used in a
+/// constant expression even when not declared `constexpr`.
+fn register_integral_constant<B: ComputeBackend + Clone>(
+    compiler: &mut CxxCompiler<B>,
+    var: &CxxGlobalVarAst,
+    ty: &CxxType,
+    env: &TemplateSubstEnv,
+) {
+    let Some(init) = &var.init else { return };
+    let Some(kind) = ty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64) else {
+        return;
+    };
+    let scalar = match init {
+        CxxExpr::InitList(items) if items.len() == 1 => &items[0],
+        other => other,
+    };
+    if let Ok(cv) = compiler.eval_cxx_constexpr(scalar, &var.ns_path, None, env, &StdHashMap::new())
+        && let Ok(value) = cv.cast_to_int(kind)
+    {
+        compiler
+            .const_env
+            .insert_const(join_ns_name(&var.ns_path, &var.name), value);
+    }
+}
+
 fn register_cxx_global_var<B: ComputeBackend + Clone>(
     compiler: &mut CxxCompiler<B>,
     gvar: &CxxGlobalVarAst,
@@ -815,15 +891,30 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
     anon_str_counter: &mut u32,
     pending_dyn_init_stmts: &mut Vec<(Vec<String>, CxxStmt)>,
 ) -> Result<(), String> {
-    if gvar.is_thread_local {
-        return Err(format!("thread-local access to `{}` is not supported", gvar.name));
-    }
     let (mut cxx_ty, type_eff_align) =
         compiler.resolve_type_with_effective_align(&gvar.ty, &gvar.ns_path, None, env)?;
     let explicit_align = compiler
         .eval_align_specs(&gvar.align_specs, &gvar.ns_path, None, env)?
         .unwrap_or(1);
     let is_top_const = cxx_ty.is_const_qualified();
+    let (data, bss, import) = if gvar.is_thread_local {
+        (
+            GlobalSectionKind::Tdata,
+            GlobalSectionKind::Tbss,
+            GlobalSectionKind::TlsExtern,
+        )
+    } else {
+        (
+            GlobalSectionKind::Data,
+            GlobalSectionKind::Bss,
+            GlobalSectionKind::Extern,
+        )
+    };
+    let initialized = if is_top_const && !gvar.is_thread_local {
+        GlobalSectionKind::Rodata
+    } else {
+        data
+    };
 
     // Deduce unsized outer array bound `T arr[] = ...` (preserving `Const` on element/array).
     if let CxxType::Array(elem_box, 0) = cxx_ty.unqualified().clone() {
@@ -870,23 +961,8 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         }
     };
 
-    // Per ISO C++ `[expr.const]/3`, a `const`-qualified integral/enumeration variable initialized
-    // by a constant expression is usable in constant expressions too!
-    if is_top_const
-        && let Some(ref init_e) = gvar.init
-        && let Some(ik) = cxx_ty.const_int_kind_for_target(&compiler.enums, compiler.is_aarch64)
-    {
-        let scalar_e = match init_e {
-            CxxExpr::InitList(items) if items.len() == 1 => &items[0],
-            other => other,
-        };
-        if let Ok(mut cv) =
-            compiler.eval_cxx_constexpr(scalar_e, &gvar.ns_path, None, env, &StdHashMap::new())
-            && let Ok(casted) = cv.cast_to_int(ik)
-        {
-            cv = casted;
-            compiler.const_env.insert_const(fq.clone(), cv);
-        }
+    if is_top_const && compiler.const_env.get_const(&fq).is_none() {
+        register_integral_constant(compiler, gvar, &cxx_ty, env);
     }
 
     let hir_ty = cxx_ty.to_hir_type(&mut compiler.types, &compiler.classes, &compiler.enums);
@@ -917,7 +993,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             name: sym_name,
             ty: hir_ty,
             linkage: SymLinkage::Global,
-            section: gpucc_ir::mir::GlobalSectionKind::Extern,
+            section: import,
             size: 0,
             align,
             init_bytes: Vec::new(),
@@ -939,7 +1015,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             name: sym_name,
             ty: hir_ty,
             linkage,
-            section: gpucc_ir::mir::GlobalSectionKind::Bss,
+            section: bss,
             size,
             align,
             init_bytes: Vec::new(),
@@ -957,7 +1033,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             name: sym_name,
             ty: hir_ty,
             linkage,
-            section: gpucc_ir::mir::GlobalSectionKind::Data,
+            section: data,
             size: 8,
             align: align.max(8),
             init_bytes: vec![0u8; 8],
@@ -986,16 +1062,11 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         let mut bytes = vec![0u8; size as usize];
         let copy_n = raw.len().min(bytes.len());
         bytes[..copy_n].copy_from_slice(&raw[..copy_n]);
-        let section = if is_top_const {
-            gpucc_ir::mir::GlobalSectionKind::Rodata
-        } else {
-            gpucc_ir::mir::GlobalSectionKind::Data
-        };
         compiler.globals.push(crate::hir::HirGlobalVar {
             name: sym_name,
             ty: hir_ty,
             linkage,
-            section,
+            section: initialized,
             size,
             align,
             init_bytes: bytes,
@@ -1042,11 +1113,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             }
         }
         if all_const {
-            let section = if is_top_const && relocs.is_empty() {
-                gpucc_ir::mir::GlobalSectionKind::Rodata
-            } else {
-                gpucc_ir::mir::GlobalSectionKind::Data
-            };
+            let section = if relocs.is_empty() { initialized } else { data };
             compiler.globals.push(crate::hir::HirGlobalVar {
                 name: sym_name,
                 ty: hir_ty,
@@ -1112,11 +1179,9 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             if ok_const {
                 let all_zero = bytes.iter().all(|&b| b == 0);
                 let section = if all_zero && !is_top_const {
-                    gpucc_ir::mir::GlobalSectionKind::Bss
-                } else if is_top_const {
-                    gpucc_ir::mir::GlobalSectionKind::Rodata
+                    bss
                 } else {
-                    gpucc_ir::mir::GlobalSectionKind::Data
+                    initialized
                 };
                 compiler.globals.push(crate::hir::HirGlobalVar {
                     name: sym_name,
@@ -1125,11 +1190,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                     section,
                     size,
                     align,
-                    init_bytes: if section == gpucc_ir::mir::GlobalSectionKind::Bss {
-                        Vec::new()
-                    } else {
-                        bytes
-                    },
+                    init_bytes: if section == bss { Vec::new() } else { bytes },
                     relocs: Vec::new(),
                 });
                 return Ok(());
@@ -1164,11 +1225,9 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         if scalar_res.is_ok() {
             let all_zero = bytes.iter().all(|&b| b == 0);
             let section = if all_zero && !is_top_const {
-                gpucc_ir::mir::GlobalSectionKind::Bss
-            } else if is_top_const {
-                gpucc_ir::mir::GlobalSectionKind::Rodata
+                bss
             } else {
-                gpucc_ir::mir::GlobalSectionKind::Data
+                initialized
             };
             compiler.globals.push(crate::hir::HirGlobalVar {
                 name: sym_name,
@@ -1177,15 +1236,18 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                 section,
                 size,
                 align,
-                init_bytes: if section == gpucc_ir::mir::GlobalSectionKind::Bss {
-                    Vec::new()
-                } else {
-                    bytes
-                },
+                init_bytes: if section == bss { Vec::new() } else { bytes },
                 relocs: Vec::new(),
             });
             return Ok(());
         }
+    }
+
+    if gvar.is_thread_local {
+        return Err(format!(
+            "dynamic thread-local initialization of `{}` is not supported",
+            gvar.name
+        ));
     }
 
     // Case 5: Dynamic C++ initializer (`int g = runtime_fn();`) — emit `.bss` storage and run
@@ -1194,7 +1256,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         name: sym_name,
         ty: hir_ty,
         linkage,
-        section: gpucc_ir::mir::GlobalSectionKind::Bss,
+        section: bss,
         size,
         align,
         init_bytes: Vec::new(),

@@ -213,8 +213,20 @@ pub(super) enum CxxAlignSpec {
     PackExpr(CxxExpr),
 }
 
+/// CUDA keywords are also spelled as GNU attributes after preprocessing host_defines.h.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct CudaAttrs {
+    pub(super) host: bool,
+    pub(super) device: bool,
+    pub(super) global: bool,
+    pub(super) constant: bool,
+    pub(super) shared: bool,
+    pub(super) launch_bounds: Option<Box<(CxxExpr, Option<CxxExpr>)>>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct CxxParsedAttrs {
+    pub(super) cuda: CudaAttrs,
     pub(super) is_packed: bool,
     pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) vector_bytes: Option<CxxExpr>,
@@ -222,6 +234,14 @@ pub(super) struct CxxParsedAttrs {
 
 impl CxxParsedAttrs {
     pub(super) fn merge(&mut self, other: Self) {
+        self.cuda.host |= other.cuda.host;
+        self.cuda.device |= other.cuda.device;
+        self.cuda.global |= other.cuda.global;
+        self.cuda.constant |= other.cuda.constant;
+        self.cuda.shared |= other.cuda.shared;
+        if other.cuda.launch_bounds.is_some() {
+            self.cuda.launch_bounds = other.cuda.launch_bounds;
+        }
         self.is_packed |= other.is_packed;
         self.align_specs.extend(other.align_specs);
         if other.vector_bytes.is_some() {
@@ -697,6 +717,10 @@ pub(super) enum VarInit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CxxVarStorage {
     Auto,
+    NonAutomatic {
+        is_extern: bool,
+        is_thread_local: bool,
+    },
     SharedStatic,
     SharedExternDynamic,
 }
@@ -704,8 +728,8 @@ pub(super) enum CxxVarStorage {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CxxStmt {
     Block(Vec<CxxStmt>),
-    /// `T a = 1, *b = &a;` — several declarators sharing one decl-specifier-seq, all declared in
-    /// the ENCLOSING scope (unlike `Block`).
+    /// Same-scope sequence, e.g. `T a = 1, *b = &a;` or `label: int x;`.
+    /// Unlike a `Block`, this introduces no new bindings scope.
     DeclGroup(Vec<CxxStmt>),
     VarDecl {
         is_constexpr: bool,
@@ -755,6 +779,8 @@ pub(super) enum CxxStmt {
         step: Option<CxxExpr>,
         body: Box<CxxStmt>,
     },
+    Label(String),
+    Goto(String),
     Return(Option<CxxExpr>),
     Break,
     Continue,
@@ -857,6 +883,7 @@ pub(super) struct CxxGlobalVarAst {
     pub(super) is_extern: bool,
     pub(super) is_inline: bool,
     pub(super) is_thread_local: bool,
+    pub(super) is_constexpr: bool,
     pub(super) align_specs: Vec<CxxAlignSpec>,
     pub(super) init: Option<CxxExpr>,
 }
@@ -977,7 +1004,6 @@ pub(super) struct ExplicitFuncInstAst {
 
 #[derive(Default)]
 pub(super) struct CxxParsedUnit {
-    pub(super) global_consts: Vec<(Vec<String>, String, CxxTypeExpr, CxxExpr)>,
     pub(super) global_vars: Vec<CxxGlobalVarAst>,
     pub(super) fn_ctor_dtor_attrs: Vec<(Vec<String>, String, Vec<Option<u16>>, Vec<Option<u16>>)>,
     pub(super) var_templates: Vec<CxxVarTemplateAst>,
@@ -1006,4 +1032,34 @@ pub(super) fn flatten_decl_groups(stmts: &[CxxStmt]) -> Vec<&CxxStmt> {
         }
     }
     out
+}
+
+impl CxxStmt {
+    /// A terminator can't discard a later statement that contains a jump target.
+    pub(super) fn has_label_or_goto(&self) -> bool {
+        match self {
+            Self::Label(_) | Self::Goto(_) => true,
+            Self::Block(body) | Self::DeclGroup(body) | Self::Switch { body, .. } => {
+                body.iter().any(Self::has_label_or_goto)
+            }
+            Self::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                then_branch.has_label_or_goto()
+                    || else_branch.as_deref().is_some_and(Self::has_label_or_goto)
+            }
+            Self::While { body, .. } | Self::DoWhile { body, .. } | Self::For { body, .. } => {
+                body.has_label_or_goto()
+            }
+            Self::TryCatch { try_body, catches } => {
+                try_body.iter().any(Self::has_label_or_goto)
+                    || catches
+                        .iter()
+                        .any(|c| c.body.iter().any(Self::has_label_or_goto))
+            }
+            _ => false,
+        }
+    }
 }

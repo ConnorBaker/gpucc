@@ -119,9 +119,15 @@ pub(super) fn has_cxx17_tokens(src: &str, toks: &TokTable) -> bool {
             }
             TokKind::Ident => {
                 let w = toks.text(src, i);
+                // device_launch_parameters.h alone is sufficient to require C++
+                // declaration parsing, including after CUDA macro expansion.
+                if w == "device_builtin" && i > 0 && toks.kinds[i - 1] == TokKind::LParen {
+                    return true;
+                }
                 if matches!(
                     w,
                     "namespace"
+                        | "__device_builtin__"
                         | "constexpr"
                         | "static_assert"
                         | "using"
@@ -323,6 +329,24 @@ impl<'a> TokCursor<'a> {
         }
     }
 
+    pub(super) fn eat_marker_attribute(&mut self) -> bool {
+        if matches!(
+            self.peek_text(),
+            "__extension__"
+                | "__restrict__"
+                | "__restrict"
+                | "__device_builtin__"
+                | "__cudart_builtin__"
+                | "__device_builtin_texture_type__"
+                | "__device_builtin_surface_type__"
+        ) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Skip C++11/17 `[[...]]` attributes, GNU `__attribute__((...))`, `alignas(...)`,
     /// `__extension__`, and `__restrict__` / `__restrict` annotations used throughout `libstdc++`.
     pub(super) fn skip_attributes(&mut self) {
@@ -354,10 +378,7 @@ impl<'a> TokCursor<'a> {
                     continue;
                 }
             }
-            if self.eat_word("__extension__")
-                || self.eat_word("__restrict__")
-                || self.eat_word("__restrict")
-            {
+            if self.eat_marker_attribute() {
                 continue;
             }
             break;
@@ -403,11 +424,6 @@ impl<'a> TokCursor<'a> {
             limit: end,
             split_shr: false,
         }
-    }
-
-    #[allow(non_snake_case)]
-    pub(super) fn Pos_or_rewind(&mut self, saved: Self) {
-        *self = saved;
     }
 }
 

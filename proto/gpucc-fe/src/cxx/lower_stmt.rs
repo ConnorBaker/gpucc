@@ -72,6 +72,8 @@ pub(super) struct FuncLowerer<'a, B: ComputeBackend + Clone> {
     pub(super) ast_parents: Vec<u32>,
     pub(super) ast_is_scope: Vec<bool>,
     pub(super) scope_vars: Vec<FxHashMap<String, LocalVar>>,
+    /// Block-scope externs and statics refer to globals but have lexical visibility.
+    pub(super) block_globals: FxHashMap<HirScopeId, FxHashMap<String, u32>>,
     pub(super) scope_consts: Vec<FxHashMap<String, ConstVal>>,
     pub(super) scope_aliases: Vec<FxHashMap<String, CxxType>>,
     pub(super) scope_alias_alignments: Vec<FxHashMap<String, (u32, bool)>>,
@@ -79,6 +81,7 @@ pub(super) struct FuncLowerer<'a, B: ComputeBackend + Clone> {
     /// on scope exit, full-expression end (`[class.temporary]/4`), and `return`!
     pub(super) scope_raii: Vec<Vec<RaiiEntry>>,
     pub(super) loop_stack: Vec<LoopCtx>,
+    pub(super) jumps: Option<FunctionJumps>,
     pub(super) prvalue_temps: FxHashSet<HirSymId>,
     pub(super) expr_depth: u32,
     pub(super) result_slots: Vec<ResultSlot>,
@@ -90,6 +93,18 @@ pub(super) struct FuncLowerer<'a, B: ComputeBackend + Clone> {
     /// Function-wide 1-based LSDA type-filter table (`None` = `catch (...)`, `Some(sym)` = `_ZTI*`).
     pub(super) eh_type_filters: Vec<Option<String>>,
 }
+
+/// A [stmt.dcl] jump can only enter scopes with vacuous initializations.
+/// For jumps leaving scopes (including backward jumps within a scope) keep
+/// the live cleanup stack at the source until the target is known.
+#[derive(Default)]
+pub(super) struct FunctionJumps {
+    labels: FxHashMap<String, (u32, JumpPoint)>,
+    gotos: Vec<(String, HirStmtId, JumpPoint, Vec<RaiiEntry>)>,
+    initializations: FxHashMap<HirScopeId, usize>,
+}
+
+type JumpPoint = Vec<(HirScopeId, usize, usize)>; // scope, non-vacuous initializations, RAII depth
 
 #[derive(Clone)]
 pub(super) enum RaiiAction {
@@ -391,6 +406,26 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         }
     }
 
+    pub(super) fn lookup_block_global(&self, name: &str, mut scope: HirScopeId) -> Option<u32> {
+        if self.in_default_argument || self.block_globals.is_empty() {
+            return None;
+        }
+        loop {
+            if let Some(&index) = self
+                .block_globals
+                .get(&scope)
+                .and_then(|vars| vars.get(name))
+            {
+                return Some(index);
+            }
+            let parent = self.ast_parents[scope.0 as usize];
+            if parent == NO_NODE || self.scope_vars[scope.0 as usize].contains_key(name) {
+                return None;
+            }
+            scope = HirScopeId(parent);
+        }
+    }
+
     pub(super) fn lookup_local_const(&self, name: &str, mut scope: HirScopeId) -> Option<ConstVal> {
         if self.in_default_argument {
             return None;
@@ -450,6 +485,14 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             scope = HirScopeId(p);
         }
         for sc in chain.into_iter().rev() {
+            if let Some(vars) = self.block_globals.get(&sc) {
+                for (k, &i) in vars {
+                    map.insert(
+                        k.clone(),
+                        self.compiler.cxx_global_vars[i as usize].1.clone(),
+                    );
+                }
+            }
             for (k, v) in &self.scope_vars[sc.0 as usize] {
                 map.insert(k.clone(), v.cxx_ty.clone());
             }
@@ -1630,7 +1673,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             return false;
         };
         match &self.stmts[last.0 as usize] {
-            HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue => true,
+            HirStmt::Return(_) | HirStmt::Break | HirStmt::Continue | HirStmt::Goto(_) => true,
             HirStmt::EhTry {
                 body_slice,
                 catches,
@@ -1987,6 +2030,125 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
     // --- Statement Lowering ---
 
+    fn jump_point(&self, mut scope: HirScopeId) -> JumpPoint {
+        let mut point = Vec::new();
+        let jumps = self.jumps.as_ref().unwrap();
+        loop {
+            let initialized = jumps
+                .initializations
+                .get(&scope)
+                .copied()
+                .unwrap_or_default();
+            point.push((scope, initialized, self.scope_raii[scope.0 as usize].len()));
+            let parent = self.ast_parents[scope.0 as usize];
+            if parent == NO_NODE {
+                return point;
+            }
+            scope = HirScopeId(parent);
+        }
+    }
+
+    pub(super) fn resolve_gotos(&mut self, body: &mut (u32, u32)) -> Result<(), String> {
+        let Some(jumps) = self.jumps.take() else {
+            return Ok(());
+        };
+        let mut before = FxHashMap::default();
+        for (name, id, from, cleanups) in jumps.gotos {
+            let (label, to) = jumps
+                .labels
+                .get(&name)
+                .ok_or_else(|| format!("undefined label `{name}`"))?;
+            self.stmts[id.0 as usize] = HirStmt::Goto(*label);
+            for &(s, initialized, depth) in to {
+                let active = from.iter().find(|p| p.0 == s);
+                if initialized > active.map_or(0, |p| p.1) || depth > active.map_or(0, |p| p.2) {
+                    return Err(format!("goto `{name}` crosses initialization"));
+                }
+            }
+            let mut cleanups = cleanups.into_iter();
+            let mut ids = Vec::new();
+            for (s, _, depth) in from {
+                let keep = to.iter().find(|p| p.0 == s).map_or(0, |p| p.2);
+                for entry in cleanups.by_ref().take(depth - keep) {
+                    self.emit_raii_entry_cleanup(&entry, s, false, &mut ids);
+                }
+                cleanups.by_ref().take(keep).for_each(drop);
+            }
+            if !ids.is_empty() {
+                before.insert(id, ids);
+            }
+        }
+        if !before.is_empty() {
+            self.insert_jump_cleanups(before, body);
+        }
+        Ok(())
+    }
+
+    /// Forward targets are resolved after block slices have been packed. Insert
+    /// the exit cleanups immediately before the branch, inside its EH region.
+    fn insert_jump_cleanups(
+        &mut self,
+        before: FxHashMap<HirStmtId, Vec<HirStmtId>>,
+        body: &mut (u32, u32),
+    ) {
+        let mut offsets = Vec::with_capacity(self.block_items.len() + 1);
+        for id in std::mem::take(&mut self.block_items) {
+            offsets.push(self.block_items.len() as u32);
+            if let Some(ids) = before.get(&id) {
+                self.block_items.extend_from_slice(ids);
+            }
+            self.block_items.push(id);
+        }
+        offsets.push(self.block_items.len() as u32);
+        let adjust = |slice: &mut (u32, u32)| {
+            let start = offsets[slice.0 as usize];
+            *slice = (start, offsets[(slice.0 + slice.1) as usize] - start);
+        };
+        adjust(body);
+        for stmt in &mut self.stmts {
+            match stmt {
+                HirStmt::If {
+                    then_slice: a,
+                    else_slice: b,
+                    ..
+                }
+                | HirStmt::EhTry {
+                    body_slice: a,
+                    pad_slice: b,
+                    ..
+                }
+                | HirStmt::For {
+                    body_slice: a,
+                    step_slice: b,
+                    ..
+                } => {
+                    adjust(a);
+                    adjust(b);
+                }
+                HirStmt::While { body_slice, .. } | HirStmt::DoWhile { body_slice, .. } => {
+                    adjust(body_slice)
+                }
+                HirStmt::Switch {
+                    body_slice,
+                    cases,
+                    default_offset,
+                    ..
+                } => {
+                    let start = body_slice.0;
+                    for pos in cases
+                        .iter_mut()
+                        .map(|(_, i)| i)
+                        .chain(default_offset.iter_mut())
+                    {
+                        *pos = offsets[(start + *pos) as usize] - offsets[start as usize];
+                    }
+                    adjust(body_slice);
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(super) fn lower_block_in_scope(
         &mut self,
         stmts: &[CxxStmt],
@@ -1999,7 +2161,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let sub = self.lower_stmt(st, scope)?;
             ended_with_ret = self.stmt_ends_with_unconditional_return(&sub);
             ids.extend(sub);
-            if ended_with_ret {
+            if ended_with_ret && self.jumps.is_none() {
                 break;
             }
         }
@@ -2348,6 +2510,29 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 self.emit_scope_exit_raii(for_scope, &mut out);
                 Ok(out)
             }
+            CxxStmt::Label(name) => {
+                let point = self.jump_point(scope);
+                let jumps = self.jumps.as_mut().unwrap();
+                let id = jumps.labels.len() as u32;
+                if jumps.labels.insert(name.clone(), (id, point)).is_some() {
+                    return Err(format!("duplicate label `{name}`"));
+                }
+                Ok(vec![self.push_stmt(HirStmt::Label(id), scope)])
+            }
+            CxxStmt::Goto(name) => {
+                let point = self.jump_point(scope);
+                let cleanups = point
+                    .iter()
+                    .flat_map(|(s, _, _)| self.scope_raii[s.0 as usize].iter().rev().cloned())
+                    .collect();
+                let id = self.push_stmt(HirStmt::Goto(0), scope);
+                self.jumps
+                    .as_mut()
+                    .unwrap()
+                    .gotos
+                    .push((name.clone(), id, point, cleanups));
+                Ok(vec![id])
+            }
             CxxStmt::Return(opt_expr) => self.lower_return_stmt(opt_expr.as_ref(), scope),
             CxxStmt::Break => self.lower_loop_jump(true, scope),
             CxxStmt::Continue => self.lower_loop_jump(false, scope),
@@ -2359,16 +2544,32 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 array_dims,
                 align_specs,
                 init,
-            } => self.lower_var_decl(
-                *is_constexpr,
-                *storage,
-                ty,
-                name,
-                array_dims,
-                align_specs,
-                init,
-                scope,
-            ),
+            } => {
+                let ids = self.lower_var_decl(
+                    *is_constexpr,
+                    *storage,
+                    ty,
+                    name,
+                    array_dims,
+                    align_specs,
+                    init,
+                    scope,
+                )?;
+                if let Some(jumps) = &mut self.jumps
+                    && *storage == CxxVarStorage::Auto
+                    && (!matches!(init, VarInit::None)
+                        || self.scope_vars[scope.0 as usize]
+                            .get(name)
+                            .is_some_and(|v| {
+                                !self
+                                    .compiler
+                                    .type_is_trivially_default_constructible(&v.cxx_ty)
+                            }))
+                {
+                    *jumps.initializations.entry(scope).or_default() += 1;
+                }
+                Ok(ids)
+            }
             CxxStmt::Expr(e) => {
                 // ISO C++ `[class.temporary]`: every temporary materialized inside a full-expression
                 // statement is destroyed at the `;` in strict reverse construction order!
@@ -2593,6 +2794,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
         let (exc_sym, sel_sym) = self.ensure_eh_slots();
         let try_scope = self.push_scope(Some(scope));
+        if let Some(jumps) = &mut self.jumps {
+            jumps.initializations.insert(try_scope, 1);
+        }
         let try_ids = self.lower_block_in_scope(try_body, try_scope)?;
         let body_slice = self.pack_slice(&try_ids);
 
@@ -2924,6 +3128,93 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         )])
     }
 
+    /// A local declaration does not imply automatic storage. In particular
+    /// `Foo extern obj;` must bind the namespace object even when shadowing
+    /// an automatic `obj` in an outer block. Reuse the global layout path.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_block_global(
+        &mut self,
+        ty_expr: &CxxTypeExpr,
+        name: &str,
+        array_dims: &[Option<CxxExpr>],
+        align_specs: &[CxxAlignSpec],
+        init: &VarInit,
+        scope: HirScopeId,
+        is_extern: bool,
+        is_thread_local: bool,
+    ) -> Result<(), String> {
+        let mut ty = ty_expr.clone();
+        for dim in array_dims.iter().rev() {
+            ty = CxxTypeExpr::Array(Box::new(ty), dim.clone().map(Box::new));
+        }
+        let ty = self.resolve_local_or_global_type(&ty, scope)?;
+        let instance = &self.compiler.func_instances[self.inst_id.0 as usize];
+        let mut symbol = name.to_string();
+        if !is_extern {
+            // [ABI 5.1.8] Local names are qualified by the enclosing function.
+            let function = &instance.mangled_name;
+            let encoding = function.strip_prefix("_Z").unwrap_or(function);
+            symbol = format!("_ZZ{encoding}E{}{name}", name.len());
+            if self.compiler.globals.iter().any(|g| g.name == symbol) {
+                symbol.push_str(&format!("_{}", scope.0));
+            }
+        }
+        let inline = !is_extern && instance.linkage == gpucc_ir::mir::SymLinkage::Weak;
+        let init = match init {
+            VarInit::None => None,
+            _ if is_extern => {
+                return Err(format!("block-scope extern `{name}` has an initializer"));
+            }
+            VarInit::Copy(e) => Some(e.clone()),
+            VarInit::DirectBraces(args) | VarInit::DirectParens(args) => Some(CxxExpr::InitList(
+                self.compiler.expand_call_args(args, &self.subst_env)?,
+            )),
+        };
+        let var = CxxGlobalVarAst {
+            ns_path: self.ns_path.clone(),
+            name: symbol,
+            ty: self.compiler.cxx_type_to_expr(&ty),
+            linkage: if is_extern {
+                crate::itanium_mangle::AbiLinkage::CxxItanium
+            } else {
+                crate::itanium_mangle::AbiLinkage::ExternC
+            },
+            is_static: !is_extern && !inline,
+            is_extern,
+            is_inline: inline,
+            is_thread_local,
+            is_constexpr: false,
+            align_specs: align_specs.to_vec(),
+            init,
+        };
+        let mut dyn_inits = Vec::new();
+        let mut next_string = self.compiler.globals.len() as u32;
+        super::register_cxx_global_var(
+            self.compiler,
+            &var,
+            &self.subst_env,
+            &mut next_string,
+            &mut dyn_inits,
+        )?;
+        if !dyn_inits.is_empty() {
+            return Err(format!(
+                "dynamic block static initialization of `{name}` is not supported"
+            ));
+        }
+        let fq = super::cursor::join_ns_name(&var.ns_path, &var.name);
+        let idx = self.compiler.cxx_global_var_by_fq[&fq];
+        self.block_globals
+            .entry(scope)
+            .or_default()
+            .insert(name.to_string(), idx);
+        if ty.is_const_qualified()
+            && let Some(value) = self.compiler.const_env.get_const(&fq)
+        {
+            self.scope_consts[scope.0 as usize].insert(name.to_string(), value.clone());
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_var_decl(
         &mut self,
@@ -2938,6 +3229,25 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     ) -> Result<Vec<HirStmtId>, String> {
         let mut out = Vec::new();
         let explicit_var_align = self.eval_align_specs_in_scope(align_specs, scope)?;
+
+        if let CxxVarStorage::NonAutomatic {
+            is_extern,
+            is_thread_local,
+        } = storage
+            && !is_constexpr
+        {
+            self.bind_block_global(
+                ty_expr,
+                name,
+                array_dims,
+                align_specs,
+                init,
+                scope,
+                is_extern,
+                is_thread_local,
+            )?;
+            return Ok(out);
+        }
 
         // 0. Dynamic CUDA shared memory: `extern __shared__ T smem[];`
         if storage == CxxVarStorage::SharedExternDynamic {

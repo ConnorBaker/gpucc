@@ -729,6 +729,9 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             }
         }
         if let Some(single) = qn.as_single_ident() {
+            if let Some(index) = self.lookup_block_global(single, scope) {
+                return Ok(self.lower_global_value(index));
+            }
             if let Some(lv) = self.lookup_local(single, scope) {
                 if lv.is_ref_storage {
                     let pty = self.symbols[lv.sym.0 as usize].ty;
@@ -807,22 +810,16 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             {
                 return self.lower_member_access(&CxxExpr::This, None, single, true, scope, &mut Vec::new());
             }
-            if let Some(gidx) =
-                self.compiler
-                    .resolve_cxx_global_var_fq(&self.ns_path, single, false)?
+            // device_launch_parameters.h declares warpSize as an extern const;
+            // in device code it names the hardware warp width, not global memory.
+            let device_warp_size =
+                single == "warpSize" && self.func_exec_space != gpucc_ir::mir::ExecSpace::Host;
+            if !device_warp_size
+                && let Some(gidx) =
+                    self.compiler
+                        .resolve_cxx_global_var_fq(&self.ns_path, single, false)?
             {
-                let (ref gsym, ref g_cxx_ty, g_hir_ty) =
-                    self.compiler.cxx_global_vars[gidx as usize];
-                let sym = gsym.clone();
-                let cxx_ty = g_cxx_ty.clone();
-                let is_arr = matches!(cxx_ty.unqualified(), CxxType::Array(..));
-                let op = self.push_op(HirOpKind::GlobalVar(sym.clone()), g_hir_ty);
-                return Ok(LoweredVal {
-                    op,
-                    cxx_ty,
-                    is_lval: !is_arr,
-                    lval: (!is_arr).then(|| HirLValue::GlobalVar(sym)),
-                });
+                return Ok(self.lower_global_value(gidx));
             }
 
             if let Some(cidx) = self.compiler.resolve_constant_var_fq(&self.ns_path, single, false)
@@ -946,18 +943,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             self.compiler
                 .resolve_cxx_global_var_fq(&self.ns_path, &rel, qn.global_root)?
         {
-            let (ref gsym, ref g_cxx_ty, g_hir_ty) =
-                self.compiler.cxx_global_vars[gidx as usize];
-            let sym = gsym.clone();
-            let cxx_ty = g_cxx_ty.clone();
-            let is_arr = matches!(cxx_ty.unqualified(), CxxType::Array(..));
-            let op = self.push_op(HirOpKind::GlobalVar(sym.clone()), g_hir_ty);
-            return Ok(LoweredVal {
-                op,
-                cxx_ty,
-                is_lval: !is_arr,
-                lval: (!is_arr).then(|| HirLValue::GlobalVar(sym)),
-            });
+            return Ok(self.lower_global_value(gidx));
         }
         if let Some(cidx) =
             self.compiler
@@ -1006,6 +992,18 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
 
     /// A named constant from `const_env`, typed with its declared type when one is recorded
     /// (an enumerator is a prvalue of its enumeration, not of the underlying integer type).
+    fn lower_global_value(&mut self, index: u32) -> LoweredVal {
+        let (sym, cxx_ty, ty) = self.compiler.cxx_global_vars[index as usize].clone();
+        let is_arr = matches!(cxx_ty.unqualified(), CxxType::Array(..));
+        let op = self.push_op(HirOpKind::GlobalVar(sym.clone()), ty);
+        LoweredVal {
+            op,
+            cxx_ty,
+            is_lval: !is_arr,
+            lval: (!is_arr).then_some(HirLValue::GlobalVar(sym)),
+        }
+    }
+
     fn named_const_to_lowered(&mut self, key: &str, cv: &ConstVal) -> LoweredVal {
         let Some(decl_ty) = self.compiler.const_decl_tys.get(key).cloned() else {
             return self.const_val_to_lowered(cv);
@@ -1116,6 +1114,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             && qualifier.is_none()
             && let CxxExpr::Name(qn) = base_expr
             && let Some(obj) = qn.as_single_ident()
+            && self.lookup_local(obj, scope).is_none()
             && let Some(b) = match (obj, field) {
                 ("threadIdx", "x") => Some(GpuBuiltin::ThreadIdxX),
                 ("threadIdx", "y") => Some(GpuBuiltin::ThreadIdxY),

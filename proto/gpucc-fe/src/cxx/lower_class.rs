@@ -1333,11 +1333,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ast_parents: Vec::new(),
             ast_is_scope: Vec::new(),
             scope_vars: Vec::new(),
+            block_globals: Default::default(),
             scope_consts: Vec::new(),
             scope_aliases: Vec::new(),
             scope_alias_alignments: Vec::new(),
             scope_raii: Vec::new(),
             loop_stack: Vec::new(),
+            jumps: body_stmts
+                .iter()
+                .any(CxxStmt::has_label_or_goto)
+                .then(Default::default),
             prvalue_temps: FxHashSet::default(),
             expr_depth: 0,
             result_slots: Vec::new(),
@@ -1644,7 +1649,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             lowerer.emit_destructor_member_and_base_cleanup(root_scope, &mut all_stmts);
         }
 
-        let body_slice = lowerer.pack_slice(&all_stmts);
+        let mut body_slice = lowerer.pack_slice(&all_stmts);
+        lowerer.resolve_gotos(&mut body_slice)?;
         let scope_euler = build_euler_tour(
             &lowerer.ast_parents,
             &lowerer.ast_is_scope,
@@ -1702,7 +1708,7 @@ fn collect_uniform_return_ident(
                 }
             }
             CxxStmt::Return(_) => return false,
-            CxxStmt::Block(inner) => {
+            CxxStmt::Block(inner) | CxxStmt::DeclGroup(inner) => {
                 if !collect_uniform_return_ident(inner, ident, saw_return) {
                     return false;
                 }
@@ -1783,7 +1789,7 @@ fn stmt_declares_var_named(stmt: &CxxStmt, target: &str) -> bool {
 fn stmt_contains_return(stmt: &CxxStmt) -> bool {
     match stmt {
         CxxStmt::Return(_) => true,
-        CxxStmt::Block(inner) => inner.iter().any(stmt_contains_return),
+        CxxStmt::Block(inner) | CxxStmt::DeclGroup(inner) => inner.iter().any(stmt_contains_return),
         CxxStmt::If {
             then_branch,
             else_branch,
