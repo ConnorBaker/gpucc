@@ -233,6 +233,7 @@ pub struct HirTypeTable {
     /// returned in `v0..v7` like a 128-bit vector. A dedicated (never interned) `Vector` type so
     /// storage / calls reuse the `V128` plumbing while arithmetic and conversions are lowered to
     /// the `libgcc` soft-float routines (`__addtf3`, `__extenddftf2`, ...).
+    /// `VOID` unless the AAPCS64 ABI is active.
     pub long_double_binary128_ty: TypeId,
     /// SysV x87 extended precision in 16 bytes. Supported as the corresponding
     /// real type of complex expressions; standalone scalar arithmetic is rejected.
@@ -240,8 +241,8 @@ pub struct HirTypeTable {
     /// Distinct scalar types backed by two-field storage records. Their IDs,
     /// not their layouts, distinguish C complex from ordinary aggregates.
     complex: [TypeId; 4],
-    /// Aggregates holding a `long double` or 128-bit SIMD vector (AAPCS64 HFA/HVA or SysV X87/`SSEUP`),
-    /// whose C by-value calling convention is rejected instead of miscompiled.
+    /// Aggregates containing `long double` or SIMD. Check for a supported homogeneous
+    /// shape at the ABI boundary, *not* while constructing a potentially mixed parent.
     pub abi_irregular_structs: FxHashSet<StructId>,
     /// Aggregates with `align > 8` (over-aligned structs/unions) whose variadic `va_arg` extraction
     /// convention is rejected cleanly.
@@ -395,13 +396,27 @@ impl HirTypeTable {
                 &SequentialBackend,
             );
         }
+        // The default table, like FrontendOptions::default(), is SysV.
+        // Keep the private complex storage type interned for stable IDs.
+        tbl.long_double_binary128_ty = Self::VOID;
         tbl
     }
 
-    /// `long double` of the current target (see [`HirTypeTable::char_is_unsigned`] for the proxy).
+    pub(crate) fn select_aapcs64(&mut self) {
+        self.long_double_binary128_ty = self.complex_elem(self.complex[2]).unwrap();
+    }
+
+    /// The C frontend activates the binary128 ABI once, at target selection. Do not
+    /// use the signedness of plain char to classify aggregates during lowering.
+    #[inline]
+    pub(crate) fn is_aapcs64(&self) -> bool {
+        self.long_double_binary128_ty != Self::VOID
+    }
+
+    /// `long double` of the current target.
     #[inline]
     pub fn long_double_ty(&self) -> TypeId {
-        if self.char_is_unsigned {
+        if self.is_aapcs64() {
             self.long_double_binary128_ty
         } else {
             self.long_double_x87_ty
@@ -411,7 +426,8 @@ impl HirTypeTable {
     /// `true` for either target's `long double` type.
     #[inline]
     pub fn is_long_double(&self, tid: TypeId) -> bool {
-        tid == self.long_double_binary128_ty || tid == self.long_double_x87_ty
+        tid != Self::VOID
+            && (tid == self.long_double_binary128_ty || tid == self.long_double_x87_ty)
     }
 
     pub(crate) fn complex_of(&self, elem: TypeId) -> Option<TypeId> {
@@ -419,7 +435,7 @@ impl HirTypeTable {
             self.complex[match elem {
                 Self::F32 => 0,
                 Self::F64 => 1,
-                t if t == self.long_double_binary128_ty => 2,
+                t if t != Self::VOID && t == self.long_double_binary128_ty => 2,
                 t if t == self.long_double_x87_ty => 3,
                 _ => return None,
             }],
@@ -515,13 +531,11 @@ impl HirTypeTable {
         self.struct_type_ids.insert(sid, tid);
     }
 
-    /// `true` if `tid` is (an array of) an aggregate holding `long double` or a 128-bit SIMD vector.
+    /// `true` if `tid` is (an array of) an aggregate holding `long double` or a SIMD vector.
     pub fn type_is_abi_irregular(&self, tid: TypeId) -> bool {
         match *self.get(tid) {
             HirType::Struct(sid) => self.abi_irregular_structs.contains(&sid),
             HirType::Array { elem, .. } => self.type_is_abi_irregular(elem),
-            // An aggregate holding a `long double` or 128-bit SIMD vector is an AAPCS64 HFA/HVA
-            // or SysV X87/`(SSE, SSEUP)` composite: exact layout, but no implemented by-value convention.
             HirType::Vector { .. } => true,
             _ => self.is_long_double(tid),
         }
@@ -550,6 +564,7 @@ impl HirTypeTable {
         if !self.is_long_complex(tid)
             && let HirType::Struct(sid) = *self.get(tid)
             && self.abi_irregular_structs.contains(&sid)
+            && self.struct_hva(sid).is_none()
         {
             return Err(format!(
                 "unsupported: {what} of SIMD-vector / `long double`-carrying aggregate \
@@ -565,6 +580,7 @@ impl HirTypeTable {
         self.check_by_value_abi(tid, "`va_arg`")?;
         if !self.is_long_complex(tid)
             && let HirType::Struct(sid) = *self.get(tid)
+            && self.struct_hva(sid).is_none()
             && (self.va_arg_irregular_structs.contains(&sid)
                 || self.structs[sid.0 as usize].layout.align > 8)
         {
@@ -644,12 +660,14 @@ impl HirTypeTable {
         base
     }
 
-    /// Returns `true` when returning `ret_ty` by value in C uses hidden indirect-result (`sret`) memory passing (`> 16` bytes or `0`-byte empty struct).
+    /// Whether C uses a hidden indirect result (excluding AAPCS64 HVAs and complex).
     #[inline]
     pub fn needs_sret(&self, ret_ty: TypeId) -> bool {
         match *self.get(ret_ty) {
             HirType::Struct(sid) => {
-                !self.is_long_complex(ret_ty) && self.classify_small_struct_ret(sid).is_none()
+                !self.is_long_complex(ret_ty)
+                    && self.classify_small_struct_ret(sid).is_none()
+                    && !(self.is_aapcs64() && self.struct_hva(sid).is_some())
             }
             _ => false,
         }
@@ -969,9 +987,9 @@ impl HirTypeTable {
                                 }
                                 continue;
                             }
-                            // AAPCS64 (`char_is_unsigned == true`) aligns structs to unnamed/zero-width
+                            // AAPCS64 aligns structs to unnamed/zero-width
                             // bitfield types too (§8.1.8.2), while SysV AMD64 (§3.1.2) only aligns to named bitfields!
-                            if bf_name.is_some() || self.char_is_unsigned {
+                            if bf_name.is_some() || self.is_aapcs64() {
                                 max_align = max_align.max(unit_align);
                             }
                             if bit_width == 0 {
@@ -1188,7 +1206,7 @@ impl HirTypeTable {
                         }
                         continue;
                     }
-                    if bf_name.is_some() || self.char_is_unsigned {
+                    if bf_name.is_some() || self.is_aapcs64() {
                         max_align = max_align.max(unit_align);
                     }
                     max_size = max_size.max(unit_bytes);
@@ -1309,27 +1327,55 @@ impl HirTypeTable {
         }
     }
 
-    /// Returns `true` when `sid` is a 16-byte, 16-byte-aligned aggregate whose sole non-empty
-    /// leaf storage is 128-bit SIMD vector(s) at byte offset `0` (e.g. OpenCV `cv::v_float32x4` /
-    /// `cv::v_int32x4` / `cv::v_uint8x16` `struct v_reg { Vec128 val; }`).
-    /// Both AAPCS64 (§5.9.5 Homogeneous Short-Vector Aggregate) and SysV AMD64 (§3.2.3 `SSE` +
-    /// `SSEUP`) pass and return such aggregates in a single 128-bit SIMD register (`v0..v7` /
-    /// `%xmm0..%xmm7`), identical to `MirType::V128`.
-    pub fn struct_is_v128_abi_wrapper(&self, sid: StructId) -> bool {
-        let sdef = &self.structs[sid.0 as usize];
-        if sdef.layout.total_size != 16
-            || sdef.layout.align != 16
-            || !sdef.bitfields.is_empty()
-            || !sdef.unnamed_bf_byte_offs.is_empty()
+    /// AAPCS64 homogeneous short-vector aggregate: (member bytes, member count).
+    /// A short vector's base type is determined by its size, not its lane kind.
+    /// Flatten arrays algebraically (including nested arrays) so a rejected large
+    /// array never allocates one entry per lane. Keep the type IDs until the leaf:
+    /// internal long-double types have the same storage as a 2xU64 vector.
+    pub(crate) fn struct_hva(&self, sid: StructId) -> Option<(u32, u32)> {
+        let s = &self.structs[sid.0 as usize];
+        let bytes = s.layout.align;
+        if !matches!(bytes, 8 | 16)
+            || !(bytes..=4 * bytes).contains(&s.layout.total_size)
+            || !s.bitfields.is_empty()
+            || !s.unnamed_bf_byte_offs.is_empty()
         {
-            return false;
+            return None;
         }
-        let mut leaves = Vec::new();
-        self.collect_struct_leaves(sid, 0, &mut leaves);
-        !leaves.is_empty()
-            && leaves
-                .iter()
-                .all(|(off, ty)| *off == 0 && matches!(ty, HirType::Vector { .. }))
+        let mut count = 0u32;
+        for (i, &(_, mut ty)) in s.fields.iter().enumerate() {
+            let mut n = 1u32;
+            while let HirType::Array { elem, len } = *self.get(ty) {
+                n = n.checked_mul(len)?;
+                ty = elem;
+            }
+            let (width, members) = match *self.get(ty) {
+                HirType::Vector { .. } if !self.is_long_double(ty) => (self.size_of(ty), 1),
+                HirType::Struct(inner) => self.struct_hva(inner)?,
+                _ => return None,
+            };
+            n = n.checked_mul(members)?;
+            if width != bytes || !(1..=4).contains(&n) {
+                return None;
+            }
+            if s.is_union {
+                count = count.max(n);
+            } else {
+                if s.layout.field_offsets[i] != count * bytes {
+                    return None;
+                }
+                count += n;
+            }
+            if count > 4 {
+                return None;
+            }
+        }
+        (s.layout.total_size == count * bytes).then_some((bytes, count))
+    }
+
+    /// One Q register on AAPCS64 and one (SSE, SSEUP) pair on SysV AMD64.
+    pub fn struct_is_v128_abi_wrapper(&self, sid: StructId) -> bool {
+        self.struct_hva(sid) == Some((16, 1))
     }
 
     /// Classify a `1..=16`-byte trivially-copyable struct for direct register return across
@@ -1342,10 +1388,21 @@ impl HirTypeTable {
             return None;
         }
         // System V AMD64 ABI §3.2.3 rule 2: if an aggregate contains any unaligned non-bitfield
-        // member (`x86_64`, `!self.char_is_unsigned`), it has class `MEMORY` (passed on the stack
+        // member (`x86_64`), it has class `MEMORY` (passed on the stack
         // and returned via hidden `sret` pointer in `%rdi` -> `%rax`).
-        if !self.char_is_unsigned && self.struct_has_unaligned_regular_field(sid) {
+        if !self.is_aapcs64() && self.struct_has_unaligned_regular_field(sid) {
             return None;
+        }
+        // D vectors occupy one SSE eightbyte each, and have exactly the
+        // register/stack behavior of doubles on both host ABIs.
+        if let Some((8, n)) = self.struct_hva(sid) {
+            return Some(SmallStructRetDesc {
+                byte_size: size as u8,
+                align_log2: 3,
+                aapcs: AapcsSmallRet::HfaF64(n as u8),
+                sysv_eb0_sse: true,
+                sysv_eb1_sse: n == 2,
+            });
         }
         let align = sdef.layout.align.max(1);
         let aapcs = self
@@ -1400,7 +1457,7 @@ impl HirTypeTable {
         // System V AMD64 ABI §3.2.3: if an over-aligned 16-byte struct has fields only in the
         // first eightbyte (`[0..8)`) and purely alignment tail-padding in `[8..16)`, the second
         // eightbyte retains `NO_CLASS`, so only ONE register (`%rax` / `%rdi`) is allocated!
-        let eff_size = if !self.char_is_unsigned && size > 8 && saw_eb0 && !saw_eb1 {
+        let eff_size = if !self.is_aapcs64() && size > 8 && saw_eb0 && !saw_eb1 {
             8
         } else {
             size
@@ -1523,7 +1580,7 @@ impl HirTypeTable {
             HirType::I64 | HirType::U64 | HirType::F64 | HirType::Ptr(_) | HirType::FnPtr(_) => 8,
             HirType::Struct(sid) => self.structs[sid.0 as usize].layout.align,
             HirType::Array { elem, .. } => self.align_of(*elem),
-            HirType::Vector { elem, lanes } => (self.size_of(*elem) * (*lanes as u32)).max(16),
+            HirType::Vector { .. } => self.size_of(id),
         }
     }
 
@@ -1746,13 +1803,18 @@ impl HirTypeTable {
                     return Ok(self.long_double_ty());
                 }
                 if n == "__gpucc_aarch64_long_double" {
-                    return Ok(self.long_double_binary128_ty);
+                    return self
+                        .is_aapcs64()
+                        .then_some(self.long_double_binary128_ty)
+                        .ok_or_else(|| {
+                            "AArch64 long double is not available on this target".to_string()
+                        });
                 }
                 if n == "__gpucc_x86_64_long_double" {
                     return Ok(self.long_double_x87_ty);
                 }
                 if n == "__builtin_va_list" {
-                    return Ok(if self.char_is_unsigned {
+                    return Ok(if self.is_aapcs64() {
                         self.va_list_aarch64_ty
                     } else {
                         self.va_list_x86_64_ty
@@ -2063,7 +2125,7 @@ pub enum HirOpKind {
         args_start: u32,
         args_len: u16,
     },
-    /// 128-bit SIMD vector operation (`V128`: NEON / SSE2 / SSE4.1 / GNU vector extensions).
+    /// 64/128-bit SIMD vector operation (NEON / SSE2 / SSE4.1 / GNU vector extensions).
     Simd(crate::simd::HirSimdOp),
     /// Indirect (e.g. vtable) call returning a class/struct in memory via hidden `sret`
     /// (`x8` on AAPCS64, `%rdi`+`%rax` on SysV AMD64).
@@ -2625,7 +2687,12 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
 
     let mut types = HirTypeTable::new();
     types.char_is_unsigned = options.char_is_unsigned;
-    crate::simd::register_builtin_neon_types(&mut types);
+    // The only target discriminator exposed by FrontendOptions in this
+    // revision. Freeze the ABI at initialization, not at each call site.
+    if options.char_is_unsigned {
+        types.select_aapcs64();
+    }
+    crate::simd::register_neon_types(&mut types);
     let mut templates: Vec<TemplateBlueprint> = Vec::new();
     let mut template_by_name: FxHashMap<String, u32> = FxHashMap::default();
     let mut raw_funcs: Vec<RawFuncSpan> = Vec::new();
@@ -7578,6 +7645,20 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 Ok(())
             }
             HirType::Vector { .. } => {
+                // Brace-elided `{0}` for a tuple/array reaches the first
+                // vector as a scalar zero, not a scalar-to-vector cast.
+                if end == start + 1 && self.tokens.text(self.src, start) == "0" {
+                    let len = self.ctx.types.size_of(ty);
+                    stmts.push(self.push_stmt(
+                        HirStmt::ZeroBytes {
+                            sym,
+                            offset: byte_off,
+                            len,
+                        },
+                        scope,
+                    ));
+                    return Ok(());
+                }
                 let pre_mark = self.pending_pre_stmts.len();
                 let vec_val = if self.tokens.kinds[start] == TokKind::LBrace {
                     let items = split_brace_init_items(self.tokens, self.dyck, start);
@@ -8905,7 +8986,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     ImaginaryLit::Double(v) => {
                         self.push_op(HirOpKind::ConstDouble(v), HirTypeTable::F64)
                     }
-                    ImaginaryLit::Long(v) if self.ctx.types.char_is_unsigned => {
+                    ImaginaryLit::Long(v) if self.ctx.types.is_aapcs64() => {
                         self.const_binary128(v.binary128)?
                     }
                     ImaginaryLit::Long(v) => self.push_op(
@@ -9783,7 +9864,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     ));
                 }
 
-                // GNU / Clang 128-bit SIMD vector binary operators (`+`, `-`, `*`, `/`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`):
+                // GNU / Clang SIMD vector binary operators (`+`, `-`, `*`, `/`, `&`, `|`, `^`, `<<`, `>>`, `==`, `!=`, `<`, `<=`, `>`, `>=`):
                 if matches!(self.ctx.types.get(lty), HirType::Vector { .. })
                     || matches!(self.ctx.types.get(rty), HirType::Vector { .. })
                 {
@@ -10552,7 +10633,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return Ok((raw, false));
         }
         // User or header struct typedef with identical 24B[1] or 32B layout:
-        let is_x86 = !self.ctx.types.char_is_unsigned;
+        let is_x86 = !self.ctx.types.is_aapcs64();
         if matches!(self.ctx.types.get(raw_ty), HirType::Array { .. }) {
             if let HirOpKind::Var(sym) = self.ops[raw.0 as usize].kind {
                 self.symbols[sym.0 as usize].address_taken = true;
@@ -10666,6 +10747,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         args: &[HirOpId],
         scope: HirScopeId,
     ) -> Result<Option<HirOpId>, String> {
+        // Installed ACLE definitions have real vector signatures. Retain the
+        // headerless compatibility builtins only when no declaration exists.
+        if name.starts_with('v') && self.ctx.get_func_sig(name).is_some() {
+            return Ok(None);
+        }
         if name == "__builtin_complex" {
             let &[re, im] = args else {
                 return Err("__builtin_complex expects two arguments".into());
@@ -11919,81 +12005,38 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 );
                 self.pending_pre_stmts.push(s0);
 
-                let acc_sym = self.declare_sym(String::new(), HirTypeTable::U64, scope, false);
-                let z0 = self.push_op(HirOpKind::ConstInt(0), HirTypeTable::U64);
-                let s1 = self.push_stmt(
-                    HirStmt::VarDecl {
-                        sym: acc_sym,
-                        init: Some(z0),
-                    },
-                    scope,
-                );
-                self.pending_pre_stmts.push(s1);
-
+                // Headerless C compatibility: keep the result in the same D
+                // representation as the ACLE wrapper, not in a GP integer.
+                let elem = if name == "vshrn_n_s16" {
+                    HirTypeTable::I8
+                } else {
+                    HirTypeTable::U8
+                };
+                let dst_ty = self.ctx.types.intern_vector(elem, 8);
+                let mut elements = Vec::with_capacity(8);
                 for lane in 0..8u8 {
-                    let v_rd = self.push_op(HirOpKind::Var(v_sym), u16_vty);
-                    let u16_lane = self.push_op(
+                    let vec = self.push_op(HirOpKind::Var(v_sym), u16_vty);
+                    let value = self.push_op(
                         HirOpKind::Simd(crate::simd::HirSimdOp::ExtractLane {
-                            vec: v_rd,
+                            vec,
                             lane,
                             kind: gpucc_ir::mir::simd::SimdLaneKind::U16x8,
                         }),
                         HirTypeTable::U16,
                     );
-                    let u64_lane = self.coerce_op(u16_lane, HirTypeTable::U64);
-                    let sh_op = self.push_op(HirOpKind::ConstInt(shift), HirTypeTable::U64);
-                    let shr_op = self.push_op(
-                        HirOpKind::Binary {
-                            op: HirBinOp::Shr,
-                            lhs: u64_lane,
-                            rhs: sh_op,
-                        },
-                        HirTypeTable::U64,
-                    );
-                    let m_op = self.push_op(HirOpKind::ConstInt(0xFF), HirTypeTable::U64);
-                    let byte_op = self.push_op(
-                        HirOpKind::Binary {
-                            op: HirBinOp::BitAnd,
-                            lhs: shr_op,
-                            rhs: m_op,
-                        },
-                        HirTypeTable::U64,
-                    );
-                    let positioned = if lane == 0 {
-                        byte_op
-                    } else {
-                        let bsh = self.push_op(
-                            HirOpKind::ConstInt(i64::from(lane) * 8),
-                            HirTypeTable::U64,
-                        );
-                        self.push_op(
-                            HirOpKind::Binary {
-                                op: HirBinOp::Shl,
-                                lhs: byte_op,
-                                rhs: bsh,
-                            },
-                            HirTypeTable::U64,
-                        )
-                    };
-                    let cur_acc = self.push_op(HirOpKind::Var(acc_sym), HirTypeTable::U64);
-                    let next_acc = self.push_op(
-                        HirOpKind::Binary {
-                            op: HirBinOp::BitOr,
-                            lhs: cur_acc,
-                            rhs: positioned,
-                        },
-                        HirTypeTable::U64,
-                    );
-                    let upd = self.push_stmt(
-                        HirStmt::Assign {
-                            target: HirLValue::Var(acc_sym),
-                            value: next_acc,
-                        },
-                        scope,
-                    );
-                    self.pending_pre_stmts.push(upd);
+                    let value = self.coerce_op(value, HirTypeTable::I32);
+                    let count = self.push_op(HirOpKind::ConstInt(shift), HirTypeTable::I32);
+                    let shifted = self.push_bin(HirBinOp::Shr, value, count, HirTypeTable::I32);
+                    elements.push(self.coerce_op(shifted, elem));
                 }
-                Ok(Some(self.push_op(HirOpKind::Var(acc_sym), HirTypeTable::U64)))
+                crate::simd::build_vector_from_elements(
+                    dst_ty,
+                    &elements,
+                    &mut self.ops,
+                    self.ctx.types,
+                    |_, _, id, _| id,
+                )
+                .map(Some)
             }
             "vuzp2q_u16" | "vuzp2q_s16" => {
                 if args.len() != 2 {
@@ -12829,7 +12872,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             return folded;
         }
         let ld = self.ctx.types.long_double_binary128_ty;
-        if (cur_ty == ld || target_ty == ld) && self.exec_space == ExecSpace::Host {
+        if ld != HirTypeTable::VOID
+            && (cur_ty == ld || target_ty == ld)
+            && self.exec_space == ExecSpace::Host
+        {
             let conv = if target_ty == ld {
                 self.to_binary128(op)
             } else {
@@ -13036,7 +13082,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         lhs: HirOpId,
         rhs: HirOpId,
     ) -> Result<HirOpId, String> {
-        if !self.ctx.types.char_is_unsigned {
+        if !self.ctx.types.is_aapcs64() {
             // Only enabled in a complex calculation (checked at function validation).
             use HirBinOp::*;
             let ty = match op {
@@ -13417,7 +13463,15 @@ fn lower_function_body<B: ComputeBackend>(
         | HirOpKind::CallIndirect { args_start, args_len, .. }
         | HirOpKind::CallIndirectSret { args_start, args_len, .. } = &op.kind
         {
-            check_abi(op.ty, &format!("call result in `{name}`"))?;
+            // An sret op carries the hidden pointer, not the result type.
+            let result = match (&op.kind, types.get(op.ty)) {
+                (
+                    HirOpKind::CallSret { .. } | HirOpKind::CallIndirectSret { .. },
+                    HirType::Ptr(t),
+                ) => *t,
+                _ => op.ty,
+            };
+            check_abi(result, &format!("call result in `{name}`"))?;
             let a0 = *args_start as usize;
             for arg in &builder.call_args[a0..a0 + *args_len as usize] {
                 check_abi(
@@ -13556,7 +13610,10 @@ fn lower_function_body<B: ComputeBackend>(
                         builder.ctx.types.mangle_name(*target_ty)
                     ));
                 }
-                if is_vec_ty(src_ty, builder.ctx.types) != is_vec_ty(*target_ty, builder.ctx.types) {
+                if is_vec_ty(src_ty, builder.ctx.types) != is_vec_ty(*target_ty, builder.ctx.types)
+                    || (is_vec_ty(src_ty, types)
+                        && types.size_of(src_ty) != types.size_of(*target_ty))
+                {
                     return Err(format!(
                         "cannot convert between `{}` and SIMD vector type `{}` in function `{name}`",
                         builder.ctx.types.mangle_name(src_ty),

@@ -503,16 +503,55 @@ typedef uint64_t uint64x2_t  __attribute__((__vector_size__(16)));
     __apply(u64, uint64x2,  uint64_t,   2) \
     __apply(f64, float64x2, float64_t,  2)
 
+typedef uint8_t poly8_t;
+typedef uint16_t poly16_t;
+typedef poly8_t poly8x16_t __attribute__((__vector_size__(16)));
+typedef poly16_t poly16x8_t __attribute__((__vector_size__(16)));
+
+/* D suffix, vector stem, element, lane count, Q type, unsigned mask type. */
+#define __GPUCC_NEON_D_SMALL_INT(__apply) \
+    __apply(s8,  int8x8,    int8_t,    8, int8x16_t,   uint8x8_t) \
+    __apply(u8,  uint8x8,   uint8_t,   8, uint8x16_t,  uint8x8_t) \
+    __apply(s16, int16x4,   int16_t,   4, int16x8_t,   uint16x4_t) \
+    __apply(u16, uint16x4,  uint16_t,  4, uint16x8_t,  uint16x4_t) \
+    __apply(s32, int32x2,   int32_t,   2, int32x4_t,   uint32x2_t) \
+    __apply(u32, uint32x2,  uint32_t,  2, uint32x4_t,  uint32x2_t)
+#define __GPUCC_NEON_D_INT(__apply) \
+    __GPUCC_NEON_D_SMALL_INT(__apply) \
+    __apply(s64, int64x1,   int64_t,   1, int64x2_t,   uint64x1_t) \
+    __apply(u64, uint64x1,  uint64_t,  1, uint64x2_t,  uint64x1_t)
+#define __GPUCC_NEON_D_NUM(__apply) \
+    __GPUCC_NEON_D_INT(__apply) \
+    __apply(f32, float32x2, float32_t, 2, float32x4_t, uint32x2_t) \
+    __apply(f64, float64x1, float64_t, 1, float64x2_t, uint64x1_t)
+#define __GPUCC_NEON_D_TYPES(__apply) \
+    __GPUCC_NEON_D_NUM(__apply) \
+    __apply(p8,  poly8x8,   poly8_t,   8, poly8x16_t,  uint8x8_t) \
+    __apply(p16, poly16x4,  poly16_t,  4, poly16x8_t,  uint16x4_t)
+
 #define __GPUCC_NEON_TUPLES(__s, __v, __t, __n) \
     typedef struct __v##x2_t { __v##_t val[2]; } __v##x2_t; \
     typedef struct __v##x3_t { __v##_t val[3]; } __v##x3_t; \
     typedef struct __v##x4_t { __v##_t val[4]; } __v##x4_t;
+/* The x86 C++ parser cannot yet instantiate vector_size(8) members.
+ * Keep the D aliases lazy so Q-only C++ code can still include this header;
+ * do not silently change a D argument's ABI to an unsigned long. */
+#if defined(__cplusplus) && defined(__x86_64__)
+template<typename __V, int __K> struct __gpucc_d_tuple { __V val[__K]; };
+#define __GPUCC_NEON_D_DECLARE(__s, __v, __t, __n, __q, __m) \
+    typedef __t __v##_t __attribute__((__vector_size__(8))); \
+    typedef __gpucc_d_tuple<__v##_t, 2> __v##x2_t; \
+    typedef __gpucc_d_tuple<__v##_t, 3> __v##x3_t; \
+    typedef __gpucc_d_tuple<__v##_t, 4> __v##x4_t;
+#else
+#define __GPUCC_NEON_D_DECLARE(__s, __v, __t, __n, __q, __m) \
+    typedef __t __v##_t __attribute__((__vector_size__(8))); \
+    __GPUCC_NEON_TUPLES(__s, __v, __t, __n)
+#endif
 __GPUCC_NEON_Q_TYPES(__GPUCC_NEON_TUPLES)
+__GPUCC_NEON_D_TYPES(__GPUCC_NEON_D_DECLARE)
+#undef __GPUCC_NEON_D_DECLARE
 #undef __GPUCC_NEON_TUPLES
-
-/* gpucc-ir represents 64-bit NEON D registers as packed unsigned longs. */
-typedef uint64_t int8x8_t;
-typedef uint64_t uint8x8_t;
 
 /* --- Broadcast / Duplicate (`vdupq_n_*`, `vmovq_n_*`) --- */
 static __inline__ float32x4_t vdupq_n_f32(float32_t __v) { return __gpucc_v128_splat_f32(__v); }
@@ -835,7 +874,8 @@ static __inline__ uint8x8_t vqtbx1_u8(uint8x8_t __d, uint8x16_t __t, uint8x8_t _
     return __d;
 }
 static __inline__ uint8x8_t vqtbl1_u8(uint8x16_t __t, uint8x8_t __idx) {
-    return vqtbx1_u8(0, __t, __idx);
+    uint8x8_t __zero = {0};
+    return vqtbx1_u8(__zero, __t, __idx);
 }
 static __inline__ int8x8_t vqtbx1_s8(int8x8_t __d, int8x16_t __t, uint8x8_t __idx) {
     return (int8x8_t)vqtbx1_u8((uint8x8_t)__d, (uint8x16_t)__t, __idx);
@@ -849,7 +889,8 @@ static __inline__ uint8x8_t vtbx1_u8(uint8x8_t __d, uint8x8_t __t, uint8x8_t __i
     return __d;
 }
 static __inline__ uint8x8_t vtbl1_u8(uint8x8_t __t, uint8x8_t __idx) {
-    return vtbx1_u8(0, __t, __idx);
+    uint8x8_t __zero = {0};
+    return vtbx1_u8(__zero, __t, __idx);
 }
 static __inline__ int8x8_t vtbx1_s8(int8x8_t __d, int8x8_t __t, int8x8_t __idx) {
     return (int8x8_t)vtbx1_u8((uint8x8_t)__d, (uint8x8_t)__t, (uint8x8_t)__idx);
@@ -857,6 +898,26 @@ static __inline__ int8x8_t vtbx1_s8(int8x8_t __d, int8x8_t __t, int8x8_t __idx) 
 static __inline__ int8x8_t vtbl1_s8(int8x8_t __t, int8x8_t __idx) {
     return (int8x8_t)vtbl1_u8((uint8x8_t)__t, (uint8x8_t)__idx);
 }
+
+#define __GPUCC_NEON_TBL(__k, __s, __v, __tab, __ix) \
+    static __inline__ __v vtbx##__k##_##__s(__v __d, __tab __t, __ix __idx) { \
+        __gpucc_neon_tbx((uint8_t *)&__d, (const uint8_t *)&__t, (const uint8_t *)&__idx, 8, 8 * __k); \
+        return __d; \
+    } \
+    static __inline__ __v vtbl##__k##_##__s(__tab __t, __ix __idx) { \
+        __v __zero = {0}; \
+        return vtbx##__k##_##__s(__zero, __t, __idx); \
+    }
+#define __GPUCC_NEON_TABLES(__s, __v, __ix) \
+    __GPUCC_NEON_TBL(2, __s, __v##_t, __v##x2_t, __ix) \
+    __GPUCC_NEON_TBL(3, __s, __v##_t, __v##x3_t, __ix) \
+    __GPUCC_NEON_TBL(4, __s, __v##_t, __v##x4_t, __ix)
+__GPUCC_NEON_TBL(1, p8, poly8x8_t, poly8x8_t, uint8x8_t)
+__GPUCC_NEON_TABLES(p8, poly8x8, uint8x8_t)
+__GPUCC_NEON_TABLES(s8, int8x8, int8x8_t)
+__GPUCC_NEON_TABLES(u8, uint8x8, uint8x8_t)
+#undef __GPUCC_NEON_TABLES
+#undef __GPUCC_NEON_TBL
 
 /* --- Reverse elements within each 64-, 32-, or 16-bit block --- */
 #define __GPUCC_NEON_REV(__name, __type, ...) \
@@ -876,6 +937,24 @@ __GPUCC_NEON_REV(vrev32q_u16, uint16x8_t,   1,0, 3,2, 5,4, 7,6)
 __GPUCC_NEON_REV(vrev32q_s16, int16x8_t,    1,0, 3,2, 5,4, 7,6)
 __GPUCC_NEON_REV(vrev16q_u8,  uint8x16_t,   1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14)
 __GPUCC_NEON_REV(vrev16q_s8,  int8x16_t,    1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,12, 15,14)
+__GPUCC_NEON_REV(vrev16_s8, int8x8_t, 1,0,3,2,5,4,7,6)
+__GPUCC_NEON_REV(vrev32_s8, int8x8_t, 3,2,1,0,7,6,5,4)
+__GPUCC_NEON_REV(vrev64_s8, int8x8_t, 7,6,5,4,3,2,1,0)
+__GPUCC_NEON_REV(vrev16_u8, uint8x8_t, 1,0,3,2,5,4,7,6)
+__GPUCC_NEON_REV(vrev32_u8, uint8x8_t, 3,2,1,0,7,6,5,4)
+__GPUCC_NEON_REV(vrev64_u8, uint8x8_t, 7,6,5,4,3,2,1,0)
+__GPUCC_NEON_REV(vrev16_p8, poly8x8_t, 1,0,3,2,5,4,7,6)
+__GPUCC_NEON_REV(vrev32_p8, poly8x8_t, 3,2,1,0,7,6,5,4)
+__GPUCC_NEON_REV(vrev64_p8, poly8x8_t, 7,6,5,4,3,2,1,0)
+__GPUCC_NEON_REV(vrev32_s16, int16x4_t, 1,0,3,2)
+__GPUCC_NEON_REV(vrev64_s16, int16x4_t, 3,2,1,0)
+__GPUCC_NEON_REV(vrev32_u16, uint16x4_t, 1,0,3,2)
+__GPUCC_NEON_REV(vrev64_u16, uint16x4_t, 3,2,1,0)
+__GPUCC_NEON_REV(vrev32_p16, poly16x4_t, 1,0,3,2)
+__GPUCC_NEON_REV(vrev64_p16, poly16x4_t, 3,2,1,0)
+__GPUCC_NEON_REV(vrev64_s32, int32x2_t, 1,0)
+__GPUCC_NEON_REV(vrev64_u32, uint32x2_t, 1,0)
+__GPUCC_NEON_REV(vrev64_f32, float32x2_t, 1,0)
 #undef __GPUCC_NEON_REV
 
 /* Interleave halves, separate even/odd lanes, and transpose pairs.
@@ -884,56 +963,71 @@ __GPUCC_NEON_REV(vrev16q_s8,  int8x16_t,    1,0, 3,2, 5,4, 7,6, 9,8, 11,10, 13,1
     static __inline__ __type __name(__type __a, __type __b) { \
         return __builtin_shufflevector(__a, __b, __VA_ARGS__); \
     }
-#define __GPUCC_NEON_LANES_16(__s, __v) \
-    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23) \
-    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31) \
-    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2,4,6,8,10,12,14, 16,18,20,22,24,26,28,30) \
-    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3,5,7,9,11,13,15, 17,19,21,23,25,27,29,31) \
-    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,16, 2,18, 4,20, 6,22, 8,24, 10,26, 12,28, 14,30) \
-    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,17, 3,19, 5,21, 7,23, 9,25, 11,27, 13,29, 15,31)
-#define __GPUCC_NEON_LANES_8(__s, __v) \
-    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,8, 1,9, 2,10, 3,11) \
-    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 4,12, 5,13, 6,14, 7,15) \
-    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2,4,6, 8,10,12,14) \
-    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3,5,7, 9,11,13,15) \
-    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,8, 2,10, 4,12, 6,14) \
-    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,9, 3,11, 5,13, 7,15)
-#define __GPUCC_NEON_LANES_4(__s, __v) \
-    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,4, 1,5) \
-    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 2,6, 3,7) \
-    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2, 4,6) \
-    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3, 5,7) \
-    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,4, 2,6) \
-    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,5, 3,7)
-#define __GPUCC_NEON_LANES_2(__s, __v) \
-    __GPUCC_NEON_SHUFFLE(vzip1q_##__s, __v, 0,2) \
-    __GPUCC_NEON_SHUFFLE(vzip2q_##__s, __v, 1,3) \
-    __GPUCC_NEON_SHUFFLE(vuzp1q_##__s, __v, 0,2) \
-    __GPUCC_NEON_SHUFFLE(vuzp2q_##__s, __v, 1,3) \
-    __GPUCC_NEON_SHUFFLE(vtrn1q_##__s, __v, 0,2) \
-    __GPUCC_NEON_SHUFFLE(vtrn2q_##__s, __v, 1,3)
-#define __GPUCC_NEON_SHUFFLES(__s, __v, __t, __n) __GPUCC_NEON_LANES_##__n(__s, __v##_t)
+#define __GPUCC_NEON_LANES_16(__s, __v, __infix) \
+    __GPUCC_NEON_SHUFFLE(vzip1##__infix##__s, __v, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23) \
+    __GPUCC_NEON_SHUFFLE(vzip2##__infix##__s, __v, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31) \
+    __GPUCC_NEON_SHUFFLE(vuzp1##__infix##__s, __v, 0,2,4,6,8,10,12,14, 16,18,20,22,24,26,28,30) \
+    __GPUCC_NEON_SHUFFLE(vuzp2##__infix##__s, __v, 1,3,5,7,9,11,13,15, 17,19,21,23,25,27,29,31) \
+    __GPUCC_NEON_SHUFFLE(vtrn1##__infix##__s, __v, 0,16, 2,18, 4,20, 6,22, 8,24, 10,26, 12,28, 14,30) \
+    __GPUCC_NEON_SHUFFLE(vtrn2##__infix##__s, __v, 1,17, 3,19, 5,21, 7,23, 9,25, 11,27, 13,29, 15,31)
+#define __GPUCC_NEON_LANES_8(__s, __v, __infix) \
+    __GPUCC_NEON_SHUFFLE(vzip1##__infix##__s, __v, 0,8, 1,9, 2,10, 3,11) \
+    __GPUCC_NEON_SHUFFLE(vzip2##__infix##__s, __v, 4,12, 5,13, 6,14, 7,15) \
+    __GPUCC_NEON_SHUFFLE(vuzp1##__infix##__s, __v, 0,2,4,6, 8,10,12,14) \
+    __GPUCC_NEON_SHUFFLE(vuzp2##__infix##__s, __v, 1,3,5,7, 9,11,13,15) \
+    __GPUCC_NEON_SHUFFLE(vtrn1##__infix##__s, __v, 0,8, 2,10, 4,12, 6,14) \
+    __GPUCC_NEON_SHUFFLE(vtrn2##__infix##__s, __v, 1,9, 3,11, 5,13, 7,15)
+#define __GPUCC_NEON_LANES_4(__s, __v, __infix) \
+    __GPUCC_NEON_SHUFFLE(vzip1##__infix##__s, __v, 0,4, 1,5) \
+    __GPUCC_NEON_SHUFFLE(vzip2##__infix##__s, __v, 2,6, 3,7) \
+    __GPUCC_NEON_SHUFFLE(vuzp1##__infix##__s, __v, 0,2, 4,6) \
+    __GPUCC_NEON_SHUFFLE(vuzp2##__infix##__s, __v, 1,3, 5,7) \
+    __GPUCC_NEON_SHUFFLE(vtrn1##__infix##__s, __v, 0,4, 2,6) \
+    __GPUCC_NEON_SHUFFLE(vtrn2##__infix##__s, __v, 1,5, 3,7)
+#define __GPUCC_NEON_LANES_2(__s, __v, __infix) \
+    __GPUCC_NEON_SHUFFLE(vzip1##__infix##__s, __v, 0,2) \
+    __GPUCC_NEON_SHUFFLE(vzip2##__infix##__s, __v, 1,3) \
+    __GPUCC_NEON_SHUFFLE(vuzp1##__infix##__s, __v, 0,2) \
+    __GPUCC_NEON_SHUFFLE(vuzp2##__infix##__s, __v, 1,3) \
+    __GPUCC_NEON_SHUFFLE(vtrn1##__infix##__s, __v, 0,2) \
+    __GPUCC_NEON_SHUFFLE(vtrn2##__infix##__s, __v, 1,3)
+#define __GPUCC_NEON_SHUFFLES(__s, __v, __t, __n) __GPUCC_NEON_LANES_##__n(__s, __v##_t, q_)
 __GPUCC_NEON_Q_TYPES(__GPUCC_NEON_SHUFFLES)
 #undef __GPUCC_NEON_SHUFFLES
+#define __GPUCC_NEON_D_SHUFFLABLE(__apply) \
+    __GPUCC_NEON_D_SMALL_INT(__apply) \
+    __apply(f32, float32x2, float32_t, 2, float32x4_t, uint32x2_t) \
+    __apply(p8,  poly8x8,   poly8_t,   8, poly8x16_t,  uint8x8_t) \
+    __apply(p16, poly16x4,  poly16_t,  4, poly16x8_t,  uint16x4_t)
+#define __GPUCC_NEON_D_SHUFFLES(__s, __v, __t, __n, __q, __m) __GPUCC_NEON_LANES_##__n(__s, __v##_t, _)
+__GPUCC_NEON_D_SHUFFLABLE(__GPUCC_NEON_D_SHUFFLES)
+#undef __GPUCC_NEON_D_SHUFFLES
 #undef __GPUCC_NEON_LANES_2
 #undef __GPUCC_NEON_LANES_4
 #undef __GPUCC_NEON_LANES_8
 #undef __GPUCC_NEON_LANES_16
 #undef __GPUCC_NEON_SHUFFLE
 
-#define __GPUCC_NEON_PAIR(__op, __s, __v) \
-    static __inline__ __v##x2_t __op##q_##__s(__v##_t __a, __v##_t __b) { \
+#define __GPUCC_NEON_PAIR(__op, __s, __v, __infix) \
+    static __inline__ __v##x2_t __op##__infix##__s(__v##_t __a, __v##_t __b) { \
         __v##x2_t __r; \
-        __r.val[0] = __op##1q_##__s(__a, __b); \
-        __r.val[1] = __op##2q_##__s(__a, __b); \
+        __r.val[0] = __op##1##__infix##__s(__a, __b); \
+        __r.val[1] = __op##2##__infix##__s(__a, __b); \
         return __r; \
     }
 #define __GPUCC_NEON_PAIRS(__s, __v, __t, __n) \
-    __GPUCC_NEON_PAIR(vzip, __s, __v) \
-    __GPUCC_NEON_PAIR(vuzp, __s, __v) \
-    __GPUCC_NEON_PAIR(vtrn, __s, __v)
+    __GPUCC_NEON_PAIR(vzip, __s, __v, q_) \
+    __GPUCC_NEON_PAIR(vuzp, __s, __v, q_) \
+    __GPUCC_NEON_PAIR(vtrn, __s, __v, q_)
 __GPUCC_NEON_Q_8_32(__GPUCC_NEON_PAIRS)
 #undef __GPUCC_NEON_PAIRS
+#define __GPUCC_NEON_D_PAIRS(__s, __v, __t, __n, __q, __m) \
+    __GPUCC_NEON_PAIR(vzip, __s, __v, _) \
+    __GPUCC_NEON_PAIR(vuzp, __s, __v, _) \
+    __GPUCC_NEON_PAIR(vtrn, __s, __v, _)
+__GPUCC_NEON_D_SHUFFLABLE(__GPUCC_NEON_D_PAIRS)
+#undef __GPUCC_NEON_D_PAIRS
+#undef __GPUCC_NEON_D_SHUFFLABLE
 #undef __GPUCC_NEON_PAIR
 
 /* Compute offsets in bytes, never in a potentially unaligned scalar array.
@@ -971,8 +1065,8 @@ __GPUCC_NEON_Q_8_32(__GPUCC_NEON_PAIRS)
 /* For LD3/LD4 and ST3/ST4, lane i of vector j belongs to element k*i+j.
  * Copy object representations (including floating-point payloads) through
  * unsigned char, without depending on libc in freestanding code. */
-#define __GPUCC_NEON_STRIDED(__s, __v, __t, __n, __k) \
-    static __inline__ __v##x##__k##_t vld##__k##q_##__s(const __t *__p) { \
+#define __GPUCC_NEON_STRIDED(__s, __v, __t, __n, __k, __infix) \
+    static __inline__ __v##x##__k##_t vld##__k##__infix##__s(const __t *__p) { \
         const unsigned char *__in = (const unsigned char *)__p; \
         __v##x##__k##_t __r; \
         for (unsigned __j = 0; __j < __k; ++__j) { \
@@ -983,7 +1077,7 @@ __GPUCC_NEON_Q_8_32(__GPUCC_NEON_PAIRS)
         } \
         return __r; \
     } \
-    static __inline__ void vst##__k##q_##__s(__t *__p, __v##x##__k##_t __a) { \
+    static __inline__ void vst##__k##__infix##__s(__t *__p, __v##x##__k##_t __a) { \
         unsigned char *__out = (unsigned char *)__p; \
         for (unsigned __j = 0; __j < __k; ++__j) { \
             const unsigned char *__in = (const unsigned char *)&__a.val[__j]; \
@@ -997,10 +1091,16 @@ __GPUCC_NEON_Q_8_32(__GPUCC_NEON_PAIRS)
     __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, 3) \
     __GPUCC_NEON_CONTIGUOUS(__s, __v, __t, 4) \
     __GPUCC_NEON_INTERLEAVED_2(__s, __v, __t) \
-    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 3) \
-    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 4)
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 3, q_) \
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 4, q_)
 __GPUCC_NEON_Q_TYPES(__GPUCC_NEON_TRANSFERS)
 #undef __GPUCC_NEON_TRANSFERS
+#define __GPUCC_NEON_D_TRANSFERS(__s, __v, __t, __n, __q, __m) \
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 2, _) \
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 3, _) \
+    __GPUCC_NEON_STRIDED(__s, __v, __t, __n, 4, _)
+__GPUCC_NEON_D_TYPES(__GPUCC_NEON_D_TRANSFERS)
+#undef __GPUCC_NEON_D_TRANSFERS
 #undef __GPUCC_NEON_STRIDED
 #undef __GPUCC_NEON_INTERLEAVED_2
 #undef __GPUCC_NEON_CONTIGUOUS
@@ -1114,6 +1214,425 @@ __GPUCC_NEON_PADDL(vpaddlq_s32, int32x4_t,  int64x2_t,  uint64x2_t, 32)
 #define vshrq_n_s64(__v, __n) ((int64x2_t)(__v) >> (__n))
 #define vshrq_n_u64(__v, __n) ((uint64x2_t)(__v) >> (__n))
 
+/* --- D-register loads, broadcasts and D/Q joins --- */
+#define __GPUCC_NEON_D_BASE(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __v##_t vdup_n_##__s(__t __x) { return __gpucc_v128_splat_d_##__s(__x); } \
+    static __inline__ __v##_t vmov_n_##__s(__t __x) { return vdup_n_##__s(__x); } \
+    static __inline__ __v##_t vcreate_##__s(uint64_t __x) { \
+        uint64x1_t __bits = { __x }; return (__v##_t)__bits; \
+    } \
+    static __inline__ __v##_t vget_low_##__s(__q __x) { return __gpucc_v128_low(__x); } \
+    static __inline__ __v##_t vget_high_##__s(__q __x) { return __gpucc_v128_high(__x); } \
+    static __inline__ __q vcombine_##__s(__v##_t __a, __v##_t __b) { return __gpucc_v128_combine(__a, __b); } \
+    static __inline__ __v##_t vld1_##__s(const __t *__p) { return __gpucc_v128_loadu_d_##__s(__p); } \
+    static __inline__ void vst1_##__s(__t *__p, __v##_t __x) { __gpucc_v128_storeu(__p, __x); } \
+    static __inline__ __v##_t vld1_dup_##__s(const __t *__p) { return vdup_n_##__s(*__p); } \
+    static __inline__ __v##_t vbsl_##__s(__m __mask, __v##_t __a, __v##_t __b) { \
+        return __gpucc_v128_bsl((__v##_t)__mask, __a, __b); \
+    }
+__GPUCC_NEON_D_TYPES(__GPUCC_NEON_D_BASE)
+#undef __GPUCC_NEON_D_BASE
+
+/* Lane immediates stay at the call site for the frontend's bounds check. */
+#define vget_lane_s8(__v, __i) __gpucc_v128_get_lane((int8x8_t)(__v), (__i))
+#define vset_lane_s8(__x, __v, __i) __gpucc_v128_set_lane((int8x8_t)(__v), (__x), (__i))
+#define vdup_lane_s8(__v, __i) vdup_n_s8(vget_lane_s8(__v, __i))
+#define vdupq_lane_s8(__v, __i) __gpucc_v128_splat_s8(vget_lane_s8(__v, __i))
+#define vld1_lane_s8(__p, __v, __i) vset_lane_s8(*(__p), __v, __i)
+#define vst1_lane_s8(__p, __v, __i) ((void)(*(__p) = vget_lane_s8(__v, __i)))
+#define vext_s8(__a, __b, __i) __gpucc_neon_ext_d(int8x8_t, (__a), (__b), (__i), 1)
+#define vget_lane_u8(__v, __i) __gpucc_v128_get_lane((uint8x8_t)(__v), (__i))
+#define vset_lane_u8(__x, __v, __i) __gpucc_v128_set_lane((uint8x8_t)(__v), (__x), (__i))
+#define vdup_lane_u8(__v, __i) vdup_n_u8(vget_lane_u8(__v, __i))
+#define vdupq_lane_u8(__v, __i) __gpucc_v128_splat_u8(vget_lane_u8(__v, __i))
+#define vld1_lane_u8(__p, __v, __i) vset_lane_u8(*(__p), __v, __i)
+#define vst1_lane_u8(__p, __v, __i) ((void)(*(__p) = vget_lane_u8(__v, __i)))
+#define vext_u8(__a, __b, __i) __gpucc_neon_ext_d(uint8x8_t, (__a), (__b), (__i), 1)
+#define vget_lane_s16(__v, __i) __gpucc_v128_get_lane((int16x4_t)(__v), (__i))
+#define vset_lane_s16(__x, __v, __i) __gpucc_v128_set_lane((int16x4_t)(__v), (__x), (__i))
+#define vdup_lane_s16(__v, __i) vdup_n_s16(vget_lane_s16(__v, __i))
+#define vdupq_lane_s16(__v, __i) __gpucc_v128_splat_s16(vget_lane_s16(__v, __i))
+#define vld1_lane_s16(__p, __v, __i) vset_lane_s16(*(__p), __v, __i)
+#define vst1_lane_s16(__p, __v, __i) ((void)(*(__p) = vget_lane_s16(__v, __i)))
+#define vext_s16(__a, __b, __i) __gpucc_neon_ext_d(int16x4_t, (__a), (__b), (__i), 2)
+#define vget_lane_u16(__v, __i) __gpucc_v128_get_lane((uint16x4_t)(__v), (__i))
+#define vset_lane_u16(__x, __v, __i) __gpucc_v128_set_lane((uint16x4_t)(__v), (__x), (__i))
+#define vdup_lane_u16(__v, __i) vdup_n_u16(vget_lane_u16(__v, __i))
+#define vdupq_lane_u16(__v, __i) __gpucc_v128_splat_u16(vget_lane_u16(__v, __i))
+#define vld1_lane_u16(__p, __v, __i) vset_lane_u16(*(__p), __v, __i)
+#define vst1_lane_u16(__p, __v, __i) ((void)(*(__p) = vget_lane_u16(__v, __i)))
+#define vext_u16(__a, __b, __i) __gpucc_neon_ext_d(uint16x4_t, (__a), (__b), (__i), 2)
+#define vget_lane_s32(__v, __i) __gpucc_v128_get_lane((int32x2_t)(__v), (__i))
+#define vset_lane_s32(__x, __v, __i) __gpucc_v128_set_lane((int32x2_t)(__v), (__x), (__i))
+#define vdup_lane_s32(__v, __i) vdup_n_s32(vget_lane_s32(__v, __i))
+#define vdupq_lane_s32(__v, __i) __gpucc_v128_splat_s32(vget_lane_s32(__v, __i))
+#define vld1_lane_s32(__p, __v, __i) vset_lane_s32(*(__p), __v, __i)
+#define vst1_lane_s32(__p, __v, __i) ((void)(*(__p) = vget_lane_s32(__v, __i)))
+#define vext_s32(__a, __b, __i) __gpucc_neon_ext_d(int32x2_t, (__a), (__b), (__i), 4)
+#define vget_lane_u32(__v, __i) __gpucc_v128_get_lane((uint32x2_t)(__v), (__i))
+#define vset_lane_u32(__x, __v, __i) __gpucc_v128_set_lane((uint32x2_t)(__v), (__x), (__i))
+#define vdup_lane_u32(__v, __i) vdup_n_u32(vget_lane_u32(__v, __i))
+#define vdupq_lane_u32(__v, __i) __gpucc_v128_splat_u32(vget_lane_u32(__v, __i))
+#define vld1_lane_u32(__p, __v, __i) vset_lane_u32(*(__p), __v, __i)
+#define vst1_lane_u32(__p, __v, __i) ((void)(*(__p) = vget_lane_u32(__v, __i)))
+#define vext_u32(__a, __b, __i) __gpucc_neon_ext_d(uint32x2_t, (__a), (__b), (__i), 4)
+#define vget_lane_s64(__v, __i) __gpucc_v128_get_lane((int64x1_t)(__v), (__i))
+#define vset_lane_s64(__x, __v, __i) __gpucc_v128_set_lane((int64x1_t)(__v), (__x), (__i))
+#define vdup_lane_s64(__v, __i) vdup_n_s64(vget_lane_s64(__v, __i))
+#define vdupq_lane_s64(__v, __i) __gpucc_v128_splat_s64(vget_lane_s64(__v, __i))
+#define vld1_lane_s64(__p, __v, __i) vset_lane_s64(*(__p), __v, __i)
+#define vst1_lane_s64(__p, __v, __i) ((void)(*(__p) = vget_lane_s64(__v, __i)))
+#define vext_s64(__a, __b, __i) __gpucc_neon_ext_d(int64x1_t, (__a), (__b), (__i), 8)
+#define vget_lane_u64(__v, __i) __gpucc_v128_get_lane((uint64x1_t)(__v), (__i))
+#define vset_lane_u64(__x, __v, __i) __gpucc_v128_set_lane((uint64x1_t)(__v), (__x), (__i))
+#define vdup_lane_u64(__v, __i) vdup_n_u64(vget_lane_u64(__v, __i))
+#define vdupq_lane_u64(__v, __i) __gpucc_v128_splat_u64(vget_lane_u64(__v, __i))
+#define vld1_lane_u64(__p, __v, __i) vset_lane_u64(*(__p), __v, __i)
+#define vst1_lane_u64(__p, __v, __i) ((void)(*(__p) = vget_lane_u64(__v, __i)))
+#define vext_u64(__a, __b, __i) __gpucc_neon_ext_d(uint64x1_t, (__a), (__b), (__i), 8)
+#define vget_lane_f32(__v, __i) __gpucc_v128_get_lane((float32x2_t)(__v), (__i))
+#define vset_lane_f32(__x, __v, __i) __gpucc_v128_set_lane((float32x2_t)(__v), (__x), (__i))
+#define vdup_lane_f32(__v, __i) vdup_n_f32(vget_lane_f32(__v, __i))
+#define vdupq_lane_f32(__v, __i) __gpucc_v128_splat_f32(vget_lane_f32(__v, __i))
+#define vld1_lane_f32(__p, __v, __i) vset_lane_f32(*(__p), __v, __i)
+#define vst1_lane_f32(__p, __v, __i) ((void)(*(__p) = vget_lane_f32(__v, __i)))
+#define vext_f32(__a, __b, __i) __gpucc_neon_ext_d(float32x2_t, (__a), (__b), (__i), 4)
+#define vget_lane_f64(__v, __i) __gpucc_v128_get_lane((float64x1_t)(__v), (__i))
+#define vset_lane_f64(__x, __v, __i) __gpucc_v128_set_lane((float64x1_t)(__v), (__x), (__i))
+#define vdup_lane_f64(__v, __i) vdup_n_f64(vget_lane_f64(__v, __i))
+#define vdupq_lane_f64(__v, __i) __gpucc_v128_splat_f64(vget_lane_f64(__v, __i))
+#define vld1_lane_f64(__p, __v, __i) vset_lane_f64(*(__p), __v, __i)
+#define vst1_lane_f64(__p, __v, __i) ((void)(*(__p) = vget_lane_f64(__v, __i)))
+#define vext_f64(__a, __b, __i) __gpucc_neon_ext_d(float64x1_t, (__a), (__b), (__i), 8)
+#define vget_lane_p8(__v, __i) __gpucc_v128_get_lane((poly8x8_t)(__v), (__i))
+#define vset_lane_p8(__x, __v, __i) __gpucc_v128_set_lane((poly8x8_t)(__v), (__x), (__i))
+#define vdup_lane_p8(__v, __i) vdup_n_p8(vget_lane_p8(__v, __i))
+#define vdupq_lane_p8(__v, __i) __gpucc_v128_splat_p8(vget_lane_p8(__v, __i))
+#define vld1_lane_p8(__p, __v, __i) vset_lane_p8(*(__p), __v, __i)
+#define vst1_lane_p8(__p, __v, __i) ((void)(*(__p) = vget_lane_p8(__v, __i)))
+#define vext_p8(__a, __b, __i) __gpucc_neon_ext_d(poly8x8_t, (__a), (__b), (__i), 1)
+#define vget_lane_p16(__v, __i) __gpucc_v128_get_lane((poly16x4_t)(__v), (__i))
+#define vset_lane_p16(__x, __v, __i) __gpucc_v128_set_lane((poly16x4_t)(__v), (__x), (__i))
+#define vdup_lane_p16(__v, __i) vdup_n_p16(vget_lane_p16(__v, __i))
+#define vdupq_lane_p16(__v, __i) __gpucc_v128_splat_p16(vget_lane_p16(__v, __i))
+#define vld1_lane_p16(__p, __v, __i) vset_lane_p16(*(__p), __v, __i)
+#define vst1_lane_p16(__p, __v, __i) ((void)(*(__p) = vget_lane_p16(__v, __i)))
+#define vext_p16(__a, __b, __i) __gpucc_neon_ext_d(poly16x4_t, (__a), (__b), (__i), 2)
+#define __gpucc_neon_ext_d(__type, __a, __b, __n, __bytes) \
+    ((void)sizeof(char[(unsigned long)__n < 8 / (__bytes) ? 1 : -1]), \
+     __gpucc_v128_ext_bytes((__type)__a, (__type)__b, __n * __bytes))
+
+#define __GPUCC_NEON_CAST_PAIR(__s1, __v1, __s2, __v2) \
+    static __inline__ __v1 vreinterpret_##__s1##_##__s2(__v2 __a) { return (__v1)__a; } \
+    static __inline__ __v2 vreinterpret_##__s2##_##__s1(__v1 __a) { return (__v2)__a; }
+#define __GPUCC_NEON_WITH_8(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s8, int8x8_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u8, uint8x8_t)
+#define __GPUCC_NEON_WITH_8_16(__s, __v) \
+    __GPUCC_NEON_WITH_8(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s16, int16x4_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u16, uint16x4_t)
+#define __GPUCC_NEON_WITH_8_32(__s, __v) \
+    __GPUCC_NEON_WITH_8_16(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s32, int32x2_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u32, uint32x2_t)
+#define __GPUCC_NEON_WITH_INTS(__s, __v) \
+    __GPUCC_NEON_WITH_8_32(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, s64, int64x1_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, u64, uint64x1_t)
+__GPUCC_NEON_CAST_PAIR(s8, int8x8_t, u8, uint8x8_t)
+__GPUCC_NEON_WITH_8(s16, int16x4_t)
+__GPUCC_NEON_WITH_8(u16, uint16x4_t)
+__GPUCC_NEON_CAST_PAIR(s16, int16x4_t, u16, uint16x4_t)
+__GPUCC_NEON_WITH_8_16(s32, int32x2_t)
+__GPUCC_NEON_WITH_8_16(u32, uint32x2_t)
+__GPUCC_NEON_CAST_PAIR(s32, int32x2_t, u32, uint32x2_t)
+__GPUCC_NEON_WITH_8_32(s64, int64x1_t)
+__GPUCC_NEON_WITH_8_32(u64, uint64x1_t)
+__GPUCC_NEON_CAST_PAIR(s64, int64x1_t, u64, uint64x1_t)
+__GPUCC_NEON_WITH_INTS(f32, float32x2_t)
+__GPUCC_NEON_WITH_INTS(f64, float64x1_t)
+__GPUCC_NEON_CAST_PAIR(f32, float32x2_t, f64, float64x1_t)
+#define __GPUCC_NEON_CAST_POLY(__s, __v) \
+    __GPUCC_NEON_WITH_INTS(__s, __v) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, f32, float32x2_t) \
+    __GPUCC_NEON_CAST_PAIR(__s, __v, f64, float64x1_t)
+__GPUCC_NEON_CAST_POLY(p8, poly8x8_t)
+__GPUCC_NEON_CAST_POLY(p16, poly16x4_t)
+__GPUCC_NEON_CAST_PAIR(p8, poly8x8_t, p16, poly16x4_t)
+#undef __GPUCC_NEON_CAST_POLY
+#undef __GPUCC_NEON_WITH_INTS
+#undef __GPUCC_NEON_WITH_8_32
+#undef __GPUCC_NEON_WITH_8_16
+#undef __GPUCC_NEON_WITH_8
+#undef __GPUCC_NEON_CAST_PAIR
+
+/* Arithmetic, comparisons and bitwise masks. Use unsigned intermediates
+ * wherever ACLE specifies wrapping on signed overflow. */
+#define __GPUCC_NEON_D_ARITH(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __v##_t vadd_##__s(__v##_t __a, __v##_t __b) { return __a + __b; } \
+    static __inline__ __v##_t vsub_##__s(__v##_t __a, __v##_t __b) { return __a - __b; } \
+    static __inline__ __m vceq_##__s(__v##_t __a, __v##_t __b) { return (__m)(__a == __b); } \
+    static __inline__ __m vcgt_##__s(__v##_t __a, __v##_t __b) { return (__m)(__a > __b); } \
+    static __inline__ __m vcge_##__s(__v##_t __a, __v##_t __b) { return (__m)(__a >= __b); } \
+    static __inline__ __m vclt_##__s(__v##_t __a, __v##_t __b) { return (__m)(__a < __b); } \
+    static __inline__ __m vcle_##__s(__v##_t __a, __v##_t __b) { return (__m)(__a <= __b); }
+__GPUCC_NEON_D_NUM(__GPUCC_NEON_D_ARITH)
+#undef __GPUCC_NEON_D_ARITH
+#define __GPUCC_NEON_D_LOGIC(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __v##_t vand_##__s(__v##_t __a, __v##_t __b) { return __a & __b; } \
+    static __inline__ __v##_t vorr_##__s(__v##_t __a, __v##_t __b) { return __a | __b; } \
+    static __inline__ __v##_t veor_##__s(__v##_t __a, __v##_t __b) { return __a ^ __b; } \
+    static __inline__ __v##_t vbic_##__s(__v##_t __a, __v##_t __b) { return __a & ~__b; } \
+    static __inline__ __v##_t vorn_##__s(__v##_t __a, __v##_t __b) { return __a | ~__b; } \
+    static __inline__ __v##_t vmvn_##__s(__v##_t __a) { return ~__a; } \
+    static __inline__ __m vtst_##__s(__v##_t __a, __v##_t __b) { return (__m)((__a & __b) != 0); }
+__GPUCC_NEON_D_INT(__GPUCC_NEON_D_LOGIC)
+__GPUCC_NEON_D_LOGIC(p8, poly8x8, poly8_t, 8, poly8x16_t, uint8x8_t)
+__GPUCC_NEON_D_LOGIC(p16, poly16x4, poly16_t, 4, poly16x8_t, uint16x4_t)
+#undef __GPUCC_NEON_D_LOGIC
+#define __GPUCC_NEON_D_SIGNED(__s, __v) \
+    static __inline__ __v vabs_##__s(__v __x) { return __gpucc_v128_abs(__x); } \
+    static __inline__ __v vneg_##__s(__v __x) { return -__x; }
+__GPUCC_NEON_D_SIGNED(s8, int8x8_t)
+__GPUCC_NEON_D_SIGNED(s16, int16x4_t)
+__GPUCC_NEON_D_SIGNED(s32, int32x2_t)
+__GPUCC_NEON_D_SIGNED(s64, int64x1_t)
+__GPUCC_NEON_D_SIGNED(f32, float32x2_t)
+__GPUCC_NEON_D_SIGNED(f64, float64x1_t)
+#undef __GPUCC_NEON_D_SIGNED
+
+#define __GPUCC_NEON_D_MUL(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __v##_t vmul_##__s(__v##_t __a, __v##_t __b) { return __a * __b; } \
+    static __inline__ __v##_t vmul_n_##__s(__v##_t __a, __t __x) { return __a * vdup_n_##__s(__x); } \
+    static __inline__ __v##_t vmla_##__s(__v##_t __c, __v##_t __a, __v##_t __b) { return __c + __a * __b; } \
+    static __inline__ __v##_t vmls_##__s(__v##_t __c, __v##_t __a, __v##_t __b) { return __c - __a * __b; } \
+    static __inline__ __v##_t vmla_n_##__s(__v##_t __c, __v##_t __a, __t __x) { return __c + vmul_n_##__s(__a, __x); } \
+    static __inline__ __v##_t vmls_n_##__s(__v##_t __c, __v##_t __a, __t __x) { return __c - vmul_n_##__s(__a, __x); } \
+    static __inline__ __v##_t vmin_##__s(__v##_t __a, __v##_t __b) { return __gpucc_v128_min(__a, __b); } \
+    static __inline__ __v##_t vmax_##__s(__v##_t __a, __v##_t __b) { return __gpucc_v128_max(__a, __b); }
+__GPUCC_NEON_D_SMALL_INT(__GPUCC_NEON_D_MUL)
+__GPUCC_NEON_D_MUL(f32, float32x2, float32_t, 2, float32x4_t, uint32x2_t)
+__GPUCC_NEON_D_MUL(f64, float64x1, float64_t, 1, float64x2_t, uint64x1_t)
+#undef __GPUCC_NEON_D_MUL
+#define __GPUCC_NEON_D_FLOAT(__s, __v) \
+    static __inline__ __v vfma_##__s(__v __c, __v __a, __v __b) { return __gpucc_v128_fma(__c, __a, __b); } \
+    static __inline__ __v vfms_##__s(__v __c, __v __a, __v __b) { return __gpucc_v128_fms(__c, __a, __b); } \
+    static __inline__ __v vdiv_##__s(__v __a, __v __b) { return __a / __b; } \
+    static __inline__ __v vabd_##__s(__v __a, __v __b) { return vabs_##__s(__a - __b); }
+__GPUCC_NEON_D_FLOAT(f32, float32x2_t)
+__GPUCC_NEON_D_FLOAT(f64, float64x1_t)
+#undef __GPUCC_NEON_D_FLOAT
+static __inline__ float32x2_t vcvt_f32_s32(int32x2_t __a) { return __gpucc_v128_cvt_s32_f32(__a); }
+static __inline__ float32x2_t vcvt_f32_u32(uint32x2_t __a) { return __gpucc_v128_cvt_u32_f32(__a); }
+/* FCVTZS/FCVTZU saturate on overflow and convert NaNs to zero. SSE's
+ * truncating conversions return an indefinite integer for out-of-range
+ * inputs, so sanitize those lanes and restore the limits explicitly. */
+static __inline__ int32x2_t vcvt_s32_f32(float32x2_t __a) {
+    float32x2_t __zero = vdup_n_f32(0.0f);
+    uint32x2_t __hi = vcge_f32(__a, vdup_n_f32(2147483648.0f));
+    uint32x2_t __lo = vclt_f32(__a, vdup_n_f32(-2147483648.0f));
+    uint32x2_t __ok = vceq_f32(__a, __a) & ~(__hi | __lo);
+    int32x2_t __r = __gpucc_v128_cvt_f32_s32(vbsl_f32(__ok, __a, __zero));
+    __r = vbsl_s32(__hi, vdup_n_s32(INT32_MAX), __r);
+    return vbsl_s32(__lo, vdup_n_s32(INT32_MIN), __r);
+}
+static __inline__ uint32x2_t vcvt_u32_f32(float32x2_t __a) {
+    float32x2_t __zero = vdup_n_f32(0.0f);
+    uint32x2_t __hi = vcge_f32(__a, vdup_n_f32(4294967296.0f));
+    uint32x2_t __ok = vcgt_f32(__a, __zero) & ~__hi;
+    return __hi | __gpucc_v128_cvt_f32_u32(vbsl_f32(__ok, __a, __zero));
+}
+
+/* Halving without adding in the narrow lane first. The arithmetic right
+ * shift of the XOR handles negative odd sums as well as positive ones. */
+#define __GPUCC_NEON_D_HALF(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __v##_t vhadd_##__s(__v##_t __a, __v##_t __b) { \
+        return (__a & __b) + ((__a ^ __b) >> 1); \
+    } \
+    static __inline__ __v##_t vrhadd_##__s(__v##_t __a, __v##_t __b) { \
+        return (__a | __b) - ((__a ^ __b) >> 1); \
+    } \
+    static __inline__ __v##_t vabd_##__s(__v##_t __a, __v##_t __b) { \
+        return (__v##_t)((__m)vmax_##__s(__a, __b) - (__m)vmin_##__s(__a, __b)); \
+    } \
+    static __inline__ __v##_t vaba_##__s(__v##_t __c, __v##_t __a, __v##_t __b) { \
+        return (__v##_t)((__m)__c + (__m)vabd_##__s(__a, __b)); \
+    }
+__GPUCC_NEON_D_SMALL_INT(__GPUCC_NEON_D_HALF)
+#undef __GPUCC_NEON_D_HALF
+
+/* SSE has no saturating 32/64-bit add/sub. Detect signed overflow by the
+ * sign changes of the wrapped sum/difference, unsigned by carry/borrow. */
+#define __GPUCC_NEON_SAT_SHORT(__s, __v) \
+    static __inline__ __v vqadd_##__s(__v __a, __v __b) { return __gpucc_v128_qadd(__a, __b); } \
+    static __inline__ __v vqsub_##__s(__v __a, __v __b) { return __gpucc_v128_qsub(__a, __b); }
+__GPUCC_NEON_SAT_SHORT(s8, int8x8_t)
+__GPUCC_NEON_SAT_SHORT(u8, uint8x8_t)
+__GPUCC_NEON_SAT_SHORT(s16, int16x4_t)
+__GPUCC_NEON_SAT_SHORT(u16, uint16x4_t)
+#undef __GPUCC_NEON_SAT_SHORT
+#define __GPUCC_NEON_SAT_LONG(__s, __u, __v, __m, __bits, __max) \
+    static __inline__ __v vqadd_##__s(__v __a, __v __b) { \
+        __v __r = (__v)((__m)__a + (__m)__b); \
+        __m __ov = (__m)(((__r ^ __a) & (__r ^ __b)) >> (__bits - 1)); \
+        return vbsl_##__s(__ov, (__a >> (__bits - 1)) ^ vdup_n_##__s(__max), __r); \
+    } \
+    static __inline__ __v vqsub_##__s(__v __a, __v __b) { \
+        __v __r = (__v)((__m)__a - (__m)__b); \
+        __m __ov = (__m)(((__a ^ __b) & (__a ^ __r)) >> (__bits - 1)); \
+        return vbsl_##__s(__ov, (__a >> (__bits - 1)) ^ vdup_n_##__s(__max), __r); \
+    } \
+    static __inline__ __m vqadd_##__u(__m __a, __m __b) { \
+        __m __r = __a + __b; return __r | (__m)(__r < __a); \
+    } \
+    static __inline__ __m vqsub_##__u(__m __a, __m __b) { return (__a - __b) & (__m)(__a >= __b); }
+__GPUCC_NEON_SAT_LONG(s32, u32, int32x2_t, uint32x2_t, 32, INT32_MAX)
+__GPUCC_NEON_SAT_LONG(s64, u64, int64x1_t, uint64x1_t, 64, INT64_MAX)
+#undef __GPUCC_NEON_SAT_LONG
+
+/* Pairwise order is [a0+a1, ..., b0+b1, ...], not the low half of
+ * a Q pairwise add. De-interleave at D width before combining lanes. */
+#define __GPUCC_NEON_D_PAIRWISE(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __v##_t vpadd_##__s(__v##_t __a, __v##_t __b) { \
+        return vuzp1_##__s(__a, __b) + vuzp2_##__s(__a, __b); \
+    } \
+    static __inline__ __v##_t vpmax_##__s(__v##_t __a, __v##_t __b) { \
+        return vmax_##__s(vuzp1_##__s(__a, __b), vuzp2_##__s(__a, __b)); \
+    } \
+    static __inline__ __v##_t vpmin_##__s(__v##_t __a, __v##_t __b) { \
+        return vmin_##__s(vuzp1_##__s(__a, __b), vuzp2_##__s(__a, __b)); \
+    }
+__GPUCC_NEON_D_SMALL_INT(__GPUCC_NEON_D_PAIRWISE)
+__GPUCC_NEON_D_PAIRWISE(f32, float32x2, float32_t, 2, float32x4_t, uint32x2_t)
+#undef __GPUCC_NEON_D_PAIRWISE
+
+/* Horizontal D reductions use only the logical lanes. */
+#define __GPUCC_NEON_REDUCE(__s, __v, __t, __n, __q, __m) \
+    static __inline__ __t vaddv_##__s(__v##_t __a) { return __gpucc_v128_hadd_all(__a); } \
+    static __inline__ __t vmaxv_##__s(__v##_t __a) { \
+        for (int __i = __n; __i > 1; __i >>= 1) __a = vpmax_##__s(__a, __a); \
+        return __a[0]; \
+    } \
+    static __inline__ __t vminv_##__s(__v##_t __a) { \
+        for (int __i = __n; __i > 1; __i >>= 1) __a = vpmin_##__s(__a, __a); \
+        return __a[0]; \
+    }
+__GPUCC_NEON_D_SMALL_INT(__GPUCC_NEON_REDUCE)
+__GPUCC_NEON_REDUCE(f32, float32x2, float32_t, 2, float32x4_t, uint32x2_t)
+#undef __GPUCC_NEON_REDUCE
+
+/* Widen by interleaving extension lanes (little-endian LP64). Narrow by
+ * concatenating even lanes from the low and high halves. No conversion of
+ * either half through floating point, even for bit patterns encoding NaNs. */
+#define __GPUCC_NEON_WIDE(__s, __w, __d, __q, __wide_d, __wide_q, __t, __ext, __lo, __hi, __um) \
+    static __inline__ __wide_q vmovl_##__s(__d __a) { \
+        __d __b = __ext; \
+        return (__wide_q)vcombine_##__s(vzip1_##__s(__a, __b), vzip2_##__s(__a, __b)); \
+    } \
+    static __inline__ __d vmovn_##__w(__wide_q __a) { \
+        __q __x = (__q)__a; \
+        return vuzp1_##__s(vget_low_##__s(__x), vget_high_##__s(__x)); \
+    } \
+    static __inline__ __d vqmovn_##__w(__wide_q __a) { \
+        __wide_q __x = __gpucc_v128_max(__a, vdupq_n_##__w(__lo)); \
+        return vmovn_##__w(__gpucc_v128_min(__x, vdupq_n_##__w(__hi))); \
+    } \
+    static __inline__ __wide_q vaddl_##__s(__d __a, __d __b) { return vmovl_##__s(__a) + vmovl_##__s(__b); } \
+    static __inline__ __wide_q vsubl_##__s(__d __a, __d __b) { return vmovl_##__s(__a) - vmovl_##__s(__b); } \
+    static __inline__ __wide_q vaddw_##__s(__wide_q __a, __d __b) { return __a + vmovl_##__s(__b); } \
+    static __inline__ __wide_q vsubw_##__s(__wide_q __a, __d __b) { return __a - vmovl_##__s(__b); } \
+    static __inline__ __wide_q vmull_##__s(__d __a, __d __b) { return vmovl_##__s(__a) * vmovl_##__s(__b); } \
+    static __inline__ __wide_q vmull_n_##__s(__d __a, __t __b) { return vmull_##__s(__a, vdup_n_##__s(__b)); } \
+    static __inline__ __wide_q vmlal_##__s(__wide_q __c, __d __a, __d __b) { return __c + vmull_##__s(__a, __b); } \
+    static __inline__ __wide_q vmlsl_##__s(__wide_q __c, __d __a, __d __b) { return __c - vmull_##__s(__a, __b); } \
+    static __inline__ __wide_q vmlal_n_##__s(__wide_q __c, __d __a, __t __b) { return __c + vmull_n_##__s(__a, __b); } \
+    static __inline__ __wide_q vmlsl_n_##__s(__wide_q __c, __d __a, __t __b) { return __c - vmull_n_##__s(__a, __b); } \
+    static __inline__ __wide_q vabdl_##__s(__d __a, __d __b) { \
+        return vsubl_##__s(vmax_##__s(__a, __b), vmin_##__s(__a, __b)); \
+    } \
+    static __inline__ __wide_q vabal_##__s(__wide_q __c, __d __a, __d __b) { return __c + vabdl_##__s(__a, __b); } \
+    static __inline__ __wide_d vpaddl_##__s(__d __a) { \
+        return vget_low_##__w(vpaddlq_##__s(vcombine_##__s(__a, __a))); \
+    } \
+    static __inline__ __wide_d vpadal_##__s(__wide_d __c, __d __a) { return __c + vpaddl_##__s(__a); } \
+    static __inline__ __wide_q vshll_n_##__s(__d __a, const int __n) { \
+        return (__wide_q)((__um)vmovl_##__s(__a) << __n); \
+    } \
+    static __inline__ __wide_q __gpucc_round_##__w(__wide_q __a, int __n) { \
+        __wide_q __x = __a >> (__n - 1); \
+        return (__x >> 1) + (__x & vdupq_n_##__w(1)); \
+    } \
+    static __inline__ __d vshrn_n_##__w(__wide_q __a, const int __n) { return vmovn_##__w(__a >> __n); } \
+    static __inline__ __d vrshrn_n_##__w(__wide_q __a, const int __n) { return vmovn_##__w(__gpucc_round_##__w(__a, __n)); } \
+    static __inline__ __d vqshrn_n_##__w(__wide_q __a, const int __n) { return vqmovn_##__w(__a >> __n); } \
+    static __inline__ __d vqrshrn_n_##__w(__wide_q __a, const int __n) { return vqmovn_##__w(__gpucc_round_##__w(__a, __n)); }
+__GPUCC_NEON_WIDE(s8, s16, int8x8_t, int8x16_t, int16x4_t, int16x8_t, int8_t, __a >> 7, INT8_MIN, INT8_MAX, uint16x8_t)
+__GPUCC_NEON_WIDE(u8, u16, uint8x8_t, uint8x16_t, uint16x4_t, uint16x8_t, uint8_t, vdup_n_u8(0), 0, UINT8_MAX, uint16x8_t)
+__GPUCC_NEON_WIDE(s16, s32, int16x4_t, int16x8_t, int32x2_t, int32x4_t, int16_t, __a >> 15, INT16_MIN, INT16_MAX, uint32x4_t)
+__GPUCC_NEON_WIDE(u16, u32, uint16x4_t, uint16x8_t, uint32x2_t, uint32x4_t, uint16_t, vdup_n_u16(0), 0, UINT16_MAX, uint32x4_t)
+__GPUCC_NEON_WIDE(s32, s64, int32x2_t, int32x4_t, int64x1_t, int64x2_t, int32_t, __a >> 31, INT32_MIN, INT32_MAX, uint64x2_t)
+__GPUCC_NEON_WIDE(u32, u64, uint32x2_t, uint32x4_t, uint64x1_t, uint64x2_t, uint32_t, vdup_n_u32(0), 0, UINT32_MAX, uint64x2_t)
+#undef __GPUCC_NEON_WIDE
+
+#define __GPUCC_NEON_NARROW_UNSIGNED(__s, __u, __d, __q, __uq) \
+    static __inline__ __d vqmovun_##__s(__q __a) { \
+        return vqmovn_##__u((__uq)__gpucc_v128_max(__a, vdupq_n_##__s(0))); \
+    } \
+    static __inline__ __d vqshrun_n_##__s(__q __a, const int __n) { return vqmovun_##__s(__a >> __n); } \
+    static __inline__ __d vqrshrun_n_##__s(__q __a, const int __n) { return vqmovun_##__s(__gpucc_round_##__s(__a, __n)); }
+__GPUCC_NEON_NARROW_UNSIGNED(s16, u16, uint8x8_t, int16x8_t, uint16x8_t)
+__GPUCC_NEON_NARROW_UNSIGNED(s32, u32, uint16x4_t, int32x4_t, uint32x4_t)
+__GPUCC_NEON_NARROW_UNSIGNED(s64, u64, uint32x2_t, int64x2_t, uint64x2_t)
+#undef __GPUCC_NEON_NARROW_UNSIGNED
+
+/* Shift amounts in SSHL/USHL are the signed low byte of each count.
+ * Handle overshifts explicitly rather than relying on C's undefined cases.
+ * Use two right shifts so the full-width immediate is also well-defined. */
+#define __GPUCC_NEON_D_SHIFT(__s, __v, __t, __sv, __m, __bits, __max, __min) \
+    static __inline__ __v vshl_##__s(__v __a, __sv __b) { \
+        __v __r; \
+        for (int __i = 0; __i < 64 / __bits; ++__i) { \
+            int __n = (int8_t)__b[__i]; \
+            __t __x = __a[__i]; \
+            if (__n >= __bits) __r[__i] = 0; \
+            else if (__n >= 0) __r[__i] = (__t)((uint64_t)__x << __n); \
+            else if (__n <= -__bits) __r[__i] = (__x >> (__bits - 1)) >> 1; \
+            else __r[__i] = __x >> -__n; \
+        } \
+        return __r; \
+    } \
+    static __inline__ __v vshl_n_##__s(__v __a, const int __n) { return (__v)((__m)__a << __n); } \
+    static __inline__ __v vshr_n_##__s(__v __a, const int __n) { return (__a >> (__n - 1)) >> 1; } \
+    static __inline__ __v vsra_n_##__s(__v __c, __v __a, const int __n) { return __c + vshr_n_##__s(__a, __n); } \
+    static __inline__ __v vrshr_n_##__s(__v __a, const int __n) { \
+        __v __x = __a >> (__n - 1); \
+        return (__x >> 1) + (__x & vdup_n_##__s(1)); \
+    } \
+    static __inline__ __v vqshl_n_##__s(__v __a, const int __n) { \
+        __v __hi = vdup_n_##__s(__max); \
+        __v __lo = vdup_n_##__s(__min); \
+        __v __r = vshl_n_##__s(__a, __n); \
+        __r = vbsl_##__s((__m)(__a > (__hi >> __n)), __hi, __r); \
+        return vbsl_##__s((__m)(__a < (__lo >> __n)), __lo, __r); \
+    }
+#define __GPUCC_NEON_D_SHIFT_PAIR(__s, __u, __sv, __uv, __st, __ut, __bits, __max, __min, __umax) \
+    __GPUCC_NEON_D_SHIFT(__s, __sv, __st, __sv, __uv, __bits, __max, __min) \
+    __GPUCC_NEON_D_SHIFT(__u, __uv, __ut, __sv, __uv, __bits, __umax, 0) \
+    static __inline__ __uv vqshlu_n_##__s(__sv __a, const int __n) { \
+        return vqshl_n_##__u((__uv)__gpucc_v128_max(__a, vdup_n_##__s(0)), __n); \
+    }
+__GPUCC_NEON_D_SHIFT_PAIR(s8, u8, int8x8_t, uint8x8_t, int8_t, uint8_t, 8, INT8_MAX, INT8_MIN, UINT8_MAX)
+__GPUCC_NEON_D_SHIFT_PAIR(s16, u16, int16x4_t, uint16x4_t, int16_t, uint16_t, 16, INT16_MAX, INT16_MIN, UINT16_MAX)
+__GPUCC_NEON_D_SHIFT_PAIR(s32, u32, int32x2_t, uint32x2_t, int32_t, uint32_t, 32, INT32_MAX, INT32_MIN, UINT32_MAX)
+__GPUCC_NEON_D_SHIFT_PAIR(s64, u64, int64x1_t, uint64x1_t, int64_t, uint64_t, 64, INT64_MAX, INT64_MIN, UINT64_MAX)
+#undef __GPUCC_NEON_D_SHIFT_PAIR
+#undef __GPUCC_NEON_D_SHIFT
+
+#undef __GPUCC_NEON_D_TYPES
+#undef __GPUCC_NEON_D_NUM
+#undef __GPUCC_NEON_D_INT
+#undef __GPUCC_NEON_D_SMALL_INT
 #endif /* _GPUCC_ARM_NEON_H */
 "#;
 

@@ -298,6 +298,21 @@ const NEON_Q_TYPES: [(&str, &str, &str, usize); 10] = [
     ("f64", "float64x2", "float64_t", 2),
 ];
 
+const NEON_D_TYPES: [(&str, &str, &str, &str); 12] = [
+    ("s8", "int8x8", "int8_t", "int8x16_t"),
+    ("u8", "uint8x8", "uint8_t", "uint8x16_t"),
+    ("s16", "int16x4", "int16_t", "int16x8_t"),
+    ("u16", "uint16x4", "uint16_t", "uint16x8_t"),
+    ("s32", "int32x2", "int32_t", "int32x4_t"),
+    ("u32", "uint32x2", "uint32_t", "uint32x4_t"),
+    ("s64", "int64x1", "int64_t", "int64x2_t"),
+    ("u64", "uint64x1", "uint64_t", "uint64x2_t"),
+    ("f32", "float32x2", "float32_t", "float32x4_t"),
+    ("f64", "float64x1", "float64_t", "float64x2_t"),
+    ("p8", "poly8x8", "poly8_t", "poly8x16_t"),
+    ("p16", "poly16x4", "poly16_t", "poly16x8_t"),
+];
+
 // A single macro invocation can expand to multiple definitions on the same line.
 const INLINE: &str = "static __inline__ ";
 
@@ -339,6 +354,53 @@ fn neon_tuple_and_reinterpret_surface_in_c11_and_cxx17() {
             let sig = def.split_once(')').unwrap().0;
             assert_eq!(sig, format!("{ret} {name}({params}"));
         };
+        for (s, base, elem, q) in NEON_D_TYPES {
+            let d = format!("{base}_t");
+            let decl = format!("typedef {elem} {d} __attribute__((__vector_size__(8)));");
+            assert!(out.text.contains(&decl), "missing {decl}");
+            check(&d, format!("vld1_{s}"), format!("const {elem} *__p"));
+            check("void", format!("vst1_{s}"), format!("{elem} *__p, {d} __x"));
+            check(&d, format!("vcreate_{s}"), "uint64_t __x".into());
+            check(q, format!("vcombine_{s}"), format!("{d} __a, {d} __b"));
+            for op in ["vget_low", "vget_high"] {
+                check(&d, format!("{op}_{s}"), format!("{q} __x"));
+            }
+            for op in ["vdup_n", "vmov_n"] {
+                check(&d, format!("{op}_{s}"), format!("{elem} __x"));
+            }
+            for op in [
+                "vget_lane",
+                "vset_lane",
+                "vdup_lane",
+                "vdupq_lane",
+                "vld1_lane",
+                "vst1_lane",
+                "vext",
+            ] {
+                let name = format!("{op}_{s}");
+                assert!(out.macros.contains_key(name.as_str()), "missing {name}");
+            }
+            for k in 2..=4 {
+                let tuple = format!("{base}x{k}_t");
+                let decl = format!("typedef struct {tuple} {{ {d} val[{k}]; }} {tuple};");
+                assert!(out.text.contains(&decl), "missing {decl}");
+                check(&tuple, format!("vld{k}_{s}"), format!("const {elem} *__p"));
+                check(
+                    "void",
+                    format!("vst{k}_{s}"),
+                    format!("{elem} *__p, {tuple} __a"),
+                );
+            }
+            for (src, from, _, _) in NEON_D_TYPES {
+                let name = format!("vreinterpret_{s}_{src}");
+                if s == src {
+                    assert!(!defs.contains_key(name.as_str()), "unexpected {name}");
+                    assert!(!out.macros.contains_key(name.as_str()), "unexpected {name}");
+                } else {
+                    check(&d, name, format!("{from}_t __a"));
+                }
+            }
+        }
         for (s, base, elem, lanes) in NEON_Q_TYPES {
             let vec = format!("{base}_t");
             for k in 2..=4 {
@@ -547,7 +609,20 @@ fn neon_tuple_source(header: &str) -> String {
     neon_portable_source(
         header,
         &shims,
-        &["vld", "vst", "vzip", "vuzp", "vtrn", "vreinterpretq_"],
+        &[
+            "vld1q_",
+            "vld2q_",
+            "vld3q_",
+            "vld4q_",
+            "vst1q_",
+            "vst2q_",
+            "vst3q_",
+            "vst4q_",
+            "vzip",
+            "vuzp",
+            "vtrn",
+            "vreinterpretq_",
+        ],
     )
 }
 
