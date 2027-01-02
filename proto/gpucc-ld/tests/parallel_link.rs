@@ -7,8 +7,8 @@ use gpucc_ld::elf::*;
 use gpucc_ld::ingest::{ingest_input_specs, ingest_mapped_inputs};
 use gpucc_ld::sym_resolve::{GlobalSymTable, resolve_symbols_to_fixed_point};
 use gpucc_ld::{
-    IngestOptions, InputSpec, LinkerConfig, MappedInput, OutputKind, SymResolution,
-    link_mapped_inputs,
+    IngestOptions, InputSpec, LinkerConfig, MappedInput, OutputKind, SymResolution, VersionScript,
+    link_mapped_inputs, parse_retain_symbols_file,
 };
 use rayon::ThreadPoolBuilder;
 use std::time::Instant;
@@ -78,6 +78,27 @@ fn chain_member(i: usize) -> Vec<u8> {
     obj.build()
 }
 
+fn check_symtab_partition(elf: &Elf) -> usize {
+    let symtab = elf.sec(".symtab").unwrap();
+    let strtab = elf.sec(".strtab").unwrap();
+    assert_eq!(symtab.link as usize, elf.sec_index(".strtab").unwrap());
+    assert_eq!(symtab.entsize as usize, ELF64_SYM_SIZE);
+    let start = symtab.offset as usize;
+    assert_eq!(
+        &elf.bytes[start..start + ELF64_SYM_SIZE],
+        &[0; ELF64_SYM_SIZE]
+    );
+    assert_eq!(elf.bytes[strtab.offset as usize], 0);
+    let first = symtab.info as usize;
+    assert!(elf.symtab[..first].iter().all(|s| s.bind() == STB_LOCAL));
+    assert!(
+        elf.symtab[first..]
+            .iter()
+            .all(|s| matches!(s.bind(), STB_GLOBAL | STB_WEAK))
+    );
+    first
+}
+
 #[test]
 fn sharded_archive_chain_and_local_scatter_are_bit_exact() {
     let mut inputs: Vec<_> = (0..UNITS).map(unit_input).collect();
@@ -120,7 +141,7 @@ fn sharded_archive_chain_and_local_scatter_are_bit_exact() {
     );
 
     let elf = Elf::parse(&bytes);
-    let first_global = elf.sec(".symtab").unwrap().info as usize;
+    let first_global = check_symtab_partition(&elf);
     let locals =
         (0..UNITS).flat_map(|unit| (0..LOCALS + unit % 13).map(move |i| local_name(unit, i)));
     assert!(first_global > 100_000);
@@ -155,6 +176,74 @@ fn object(defs: &[&str], refs: &[&str]) -> ObjBuilder {
         obj.undef(name, STB_GLOBAL);
     }
     obj
+}
+
+#[test]
+fn empty_local_slices_and_version_demotions_preserve_symtab_partition() {
+    let mut left = object(&["public"], &[]);
+    left.def("first", STB_LOCAL, STT_FUNC, 0, 0, 1);
+    let mut middle = object(&["hide_global"], &[]);
+    middle.def("$d.0", STB_LOCAL, STT_NOTYPE, 0, 0, 0);
+    let mut right = object(&[], &[]);
+    right.def("second_longer", STB_LOCAL, STT_FUNC, 0, 0, 1);
+    right.def("third", STB_LOCAL, STT_FUNC, 0, 1, 1);
+    right.def("hide_weak", STB_WEAK, STT_FUNC, 0, 2, 1);
+    right.def("public_weak", STB_WEAK, STT_FUNC, 0, 3, 1);
+    let inputs = [
+        MappedInput::from_vec("empty.o", object(&[], &[]).build()),
+        MappedInput::from_vec("left.o", left.build()),
+        MappedInput::from_vec("middle.o", middle.build()),
+        MappedInput::from_vec("right.o", right.build()),
+        MappedInput::from_vec("tail.o", object(&[], &[]).build()),
+    ];
+    for retain in [false, true] {
+        let config = LinkerConfig {
+            output_kind: OutputKind::SharedLib,
+            version_script: Some(
+                VersionScript::parse("test.map", b"{ global: public*; local: *; };").unwrap(),
+            ),
+            // In the retained case every prefix sum is identical before demotion.
+            retain_symbols: retain
+                .then(|| parse_retain_symbols_file(b"public public_weak hide_global hide_weak")),
+            ..Default::default()
+        };
+        let link = |threads| {
+            let pool = ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let output = pool.install(|| link_mapped_inputs(&inputs, &config).unwrap());
+            assert_eq!(output.stats.active_objects, inputs.len());
+            output.bytes
+        };
+        let bytes = link(1);
+        assert!(
+            bytes == link(8),
+            "ELF changed with thread count (retain={retain})"
+        );
+        let elf = Elf::parse(&bytes);
+        let first_global = check_symtab_partition(&elf);
+        let locals = if retain {
+            &[][..]
+        } else {
+            &["first", "second_longer", "third"][..]
+        };
+        assert_eq!(first_global, 1 + locals.len() + 2);
+        assert_eq!(elf.symtab.len(), first_global + 2);
+        assert!(
+            elf.symtab[1..]
+                .iter()
+                .take(locals.len())
+                .map(|s| s.name.as_str())
+                .eq(locals.iter().copied())
+        );
+        for name in ["hide_global", "hide_weak"] {
+            assert_eq!(elf.sym(name).bind(), STB_LOCAL);
+            assert!(elf.try_dynsym(name).is_none());
+        }
+        assert_eq!(elf.sym("public").bind(), STB_GLOBAL);
+        assert_eq!(elf.sym("public_weak").bind(), STB_WEAK);
+    }
 }
 
 fn in_group(inputs: Vec<MappedInput>) -> GlobalSymTable {
@@ -334,6 +423,56 @@ fn extracted_default_version_redirects_old_and_new_undefined_references() {
 }
 
 #[test]
+fn late_strong_undef_upgrades_weak_demand_but_never_reopens_a_closed_stage() {
+    for referenced in [false, true] {
+        let mut main = object(&["_start"], &["step"]);
+        let weak = main.undef("w_sym", STB_WEAK);
+        if referenced {
+            main.reloc(0, 0, weak, R_X86_64_64, 0);
+        }
+        let main = MappedInput::from_vec("main.o", main.build());
+        let libw = archive("libw.a", [object(&["w_sym"], &[]).build()]);
+        let step = archive("step.a", [object(&["step"], &["w_sym"]).build()]);
+
+        let weak_only = in_group(vec![main.clone(), libw.clone()]);
+        assert_eq!(weak_only.extracted_archive_members, 0);
+        assert_eq!(
+            weak_only
+                .by_name
+                .get("w_sym")
+                .map(|&i| weak_only.entries[i].resolution),
+            referenced.then_some(SymResolution::WeakUndefined { ref_obj: 0 })
+        );
+
+        let earlier = vec![main.clone(), libw.clone(), step.clone()];
+        let mut store = ingest_mapped_inputs(&earlier).unwrap();
+        let closed = resolve_symbols_to_fixed_point(&mut store, "_start").unwrap();
+        assert_eq!(closed.extracted_archive_members, 1);
+        assert_eq!(
+            closed.entries[closed.by_name["w_sym"]].resolution,
+            SymResolution::Undefined { ref_obj: 2 }
+        );
+
+        let grouped = in_group(earlier);
+        assert_eq!(grouped.extracted_archive_members, 2);
+        assert_eq!(grouped.archive_rounds, 3); // step, then w_sym, then fixed point
+        assert!(matches!(
+            grouped.entries[grouped.by_name["w_sym"]].resolution,
+            SymResolution::StrongDef(d) if d.obj_id == 1
+        ));
+
+        let later = link_mapped_inputs(&[main, step, libw], &LinkerConfig::default()).unwrap();
+        assert_eq!(later.stats.extracted_archive_members, 2);
+        assert_eq!(later.stats.archive_rounds, 4);
+        let elf = Elf::parse(&later.bytes);
+        assert_eq!(elf.sym("w_sym").bind(), STB_GLOBAL);
+        if referenced {
+            assert_eq!(elf.u64_at(elf.entry()), elf.sym("w_sym").value);
+        }
+    }
+}
+
+#[test]
 fn grouped_dso_and_archive_follow_cli_order_even_for_late_demand() {
     let main = MappedInput::from_vec("main.o", object(&["_start"], &["trigger"]).build());
     let trigger = archive("trigger.a", [object(&["trigger"], &["api"]).build()]);
@@ -348,18 +487,50 @@ fn grouped_dso_and_archive_follow_cli_order_even_for_late_demand() {
     )
     .unwrap();
     let so = MappedInput::from_vec("api.so", so.bytes);
-    let shared = in_group(vec![main.clone(), so.clone(), ar.clone(), trigger.clone()]);
-    assert_eq!(shared.extracted_archive_members, 1);
-    assert!(matches!(
-        shared.entries[shared.by_name["api"]].resolution,
-        SymResolution::SharedDef(_)
-    ));
-    let local = in_group(vec![main, ar, so, trigger]);
-    assert_eq!(local.extracted_archive_members, 2);
-    assert!(matches!(
-        local.entries[local.by_name["api"]].resolution,
-        SymResolution::StrongDef(_)
-    ));
+    let direct = MappedInput::from_vec("direct.o", object(&["_start"], &["api"]).build());
+    let chain = archive(
+        "chain.a",
+        [
+            object(&["trigger"], &["next"]).build(),
+            object(&["next"], &["api"]).build(),
+        ],
+    );
+    let check = |table: GlobalSymTable, depth: usize, want_static: bool| {
+        assert_eq!(
+            table.extracted_archive_members,
+            depth + usize::from(want_static)
+        );
+        let api = table.entries[table.by_name["api"]].resolution;
+        if want_static {
+            assert!(matches!(api, SymResolution::StrongDef(_)));
+        } else {
+            assert!(matches!(api, SymResolution::SharedDef(_)));
+        }
+    };
+    for (first, second, want_static) in [(&so, &ar, false), (&ar, &so, true)] {
+        // A single fixed-point stage compares provider order even if demand
+        // arises only after one or two extractions later in the group.
+        for (depth, source) in [None, Some(&trigger), Some(&chain)].into_iter().enumerate() {
+            let root = if source.is_some() { &main } else { &direct };
+            let mut inputs = vec![root.clone(), first.clone(), second.clone()];
+            inputs.extend(source.cloned());
+            let table = in_group(inputs);
+            assert_eq!(table.archive_rounds, depth + usize::from(want_static) + 1);
+            check(table, depth, want_static);
+        }
+        // Without grouping the archive must not be revisited after its stage.
+        for (inputs, take_archive) in [
+            ([&main, &chain, first, second], want_static),
+            ([&main, first, second, &chain], false),
+        ] {
+            let mut store = ingest_mapped_inputs(&inputs.map(Clone::clone)).unwrap();
+            check(
+                resolve_symbols_to_fixed_point(&mut store, "_start").unwrap(),
+                2,
+                take_archive,
+            );
+        }
+    }
 }
 
 #[test]
@@ -383,5 +554,34 @@ fn sharded_reduction_compares_names_even_on_a_full_hash_collision() {
                 ref_obj: obj as u32
             }
         );
+    }
+}
+
+#[test]
+fn delta_join_compares_names_even_on_a_full_hash_collision() {
+    let mut main = object(&["_start", "decoy"], &["trigger"]);
+    // Cross the parallel fold threshold, then add a colliding name in a later delta.
+    for i in 0..512 {
+        main.def(&format!("f{i}"), STB_GLOBAL, STT_FUNC, 0, 0, 1);
+    }
+    let mut store = ingest_mapped_inputs(&[
+        MappedInput::from_vec("main.o", main.build()),
+        archive(
+            "steps.a",
+            [
+                object(&["trigger"], &["late"]).build(),
+                object(&["late"], &[]).build(),
+            ],
+        ),
+    ])
+    .unwrap();
+    let decoy = store.syms.name.iter().position(|s| s == "decoy").unwrap();
+    store.syms.name_hash_128[decoy] = hash128_bytes(b"late");
+    let table = resolve_symbols_to_fixed_point(&mut store, "_start").unwrap();
+    assert_eq!(table.extracted_archive_members, 2);
+    for (name, obj) in [("decoy", 0), ("late", 2)] {
+        let sym = &table.entries[table.by_name[name]];
+        assert_eq!(sym.name_hash_128, hash128_bytes(b"late"));
+        assert!(matches!(sym.resolution, SymResolution::StrongDef(d) if d.obj_id == obj));
     }
 }
