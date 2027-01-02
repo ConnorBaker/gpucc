@@ -72,5 +72,5 @@ pub use standards::{LanguageFamily, LanguageStandard, StandardFeatures};
 pub use mmap_blob::{VFS_MMAP_MIN_FILE_SIZE, VfsBytes};
 pub use vfs_hash::{
     BLAKE3_RAYON_MIN_BYTES, Blake3Hasher128, ClosureIncludeInput, ContentDigest128,
-    ContentHashedVfs, SipHasher13_128, VfsBlob, VfsStats, hash128_bytes, hash128_domain,
+    ContentHashedVfs, VfsBlob, VfsStats, hash128_bytes, hash128_domain,
 };
