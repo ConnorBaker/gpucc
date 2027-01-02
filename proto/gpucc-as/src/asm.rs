@@ -1,6 +1,8 @@
 //! Assembler core: statements, labels, directives, sections, symbols, fragment layout
 //! (with x86 branch relaxation) and fixup resolution.
 
+use std::borrow::Cow;
+
 pub(crate) use object::elf::{
     SHT_FINI_ARRAY, SHT_INIT_ARRAY, SHT_NOBITS, SHT_NOTE, SHT_PREINIT_ARRAY, SHT_PROGBITS,
     SHT_X86_64_UNWIND, STT_COMMON, STT_FILE, STT_FUNC, STT_GNU_IFUNC, STT_NOTYPE, STT_OBJECT,
@@ -8,8 +10,8 @@ pub(crate) use object::elf::{
 };
 use rustc_hash::FxHashMap;
 
-use crate::expr::{Ctx, Expr, P, R, SymFlags, apply_bin};
-use crate::lex::{Stmt, Tok, lex};
+use crate::expr::{Ctx, Expr, P, R, SymFlags, apply_bin, tok_text};
+use crate::lex::{KeywordBuf, Stmt, Tok, lex};
 use crate::{
     Arch, AsmError, Binding, Diagnostic, Module, Reloc, RelocTarget, Section, Symbol,
     SymbolSection, aarch64, x86_64,
@@ -57,10 +59,10 @@ pub(crate) enum FixKind {
 
 /// A fixup relative to the start of the bytes an encoder produced.
 #[derive(Clone, Debug)]
-pub(crate) struct Fixup {
+pub(crate) struct Fixup<'a> {
     pub off: usize,
     pub kind: FixKind,
-    pub expr: Expr,
+    pub expr: Expr<'a>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -70,10 +72,10 @@ struct Loc {
     off: u64,
 }
 
-enum Tail {
+enum Tail<'a> {
     None,
     Align { align: u64, fill: Option<u8>, max: Option<u64>, lead: bool },
-    Jump { cc: Option<u8>, target: Expr, long: bool, line: usize },
+    Jump { cc: Option<u8>, target: Expr<'a>, long: bool, line: usize },
 }
 
 /// Largest section contents this assembler will build (1 GiB), and the largest
@@ -85,28 +87,36 @@ const MAX_REPEATED: u64 = 1 << 24;
 /// Once this many diagnostics exist, further ones from inside `.rept` are dropped.
 const MAX_REPT_DIAGNOSTICS: usize = 1000;
 
-struct Frag {
+/// A replay frame indexes the original statements, never a copy of their tokens.
+struct Repeat {
+    start: usize,
+    end: usize,
+    remaining: u64,
+    unconditional: bool,
+}
+
+struct Frag<'a> {
     fixed: Vec<u8>,
-    tail: Tail,
+    tail: Tail<'a>,
     addr: u64,
 }
 
-impl Frag {
-    fn new() -> Frag {
+impl<'a> Frag<'a> {
+    fn new() -> Self {
         Frag { fixed: Vec::new(), tail: Tail::None, addr: 0 }
     }
 }
 
-struct Sec {
+struct Sec<'a> {
     name: String,
     ty: u32,
     flags: u64,
     entsize: u64,
     align: u64,
-    frags: Vec<Frag>,
+    frags: Vec<Frag<'a>>,
     /// Size of a `SHT_NOBITS` section (its fragments stay empty).
     nobits: u64,
-    group: Option<String>,
+    group: Option<&'a str>,
     /// AArch64 mapping-symbol state: 0 none, 1 code (`$x`), 2 data (`$d`).
     map: u8,
     /// AArch64 mapping symbols as (offset, is_code), in increasing offset order.
@@ -130,10 +140,10 @@ struct Lcomm {
 }
 
 #[derive(Clone, Debug)]
-enum Def {
+enum Def<'a> {
     Undef,
     At(Loc),
-    Expr(Expr),
+    Expr(Expr<'a>),
     Abs(i64),
     Common { size: u64, align: u64 },
     /// `.lcomm` storage that is placed in `.bss` once the whole input has been read.
@@ -148,13 +158,13 @@ enum Bind {
     Weak,
 }
 
-struct Sym {
+struct Sym<'a> {
     name: String,
-    def: Def,
+    def: Def<'a>,
     bind: Bind,
     vis: u8,
     ty: u8,
-    size: Option<(Expr, usize)>,
+    size: Option<(Expr<'a>, usize)>,
     in_reloc: bool,
     tls: bool,
 }
@@ -165,7 +175,7 @@ enum CfiOp {
     Escape(Vec<u8>),
 }
 
-struct CfiOpen {
+struct CfiOpen<'a> {
     sec: usize,
     start: Loc,
     start_line: usize,
@@ -173,14 +183,14 @@ struct CfiOpen {
     signal_frame: bool,
     b_key_frame: bool,
     return_column: Option<u16>,
-    personality: Option<(u8, Expr, usize)>,
-    lsda: Option<(u8, Expr, usize)>,
+    personality: Option<(u8, Expr<'a>, usize)>,
+    lsda: Option<(u8, Expr<'a>, usize)>,
     cfa_offset: i64,
     cfa_stack: Vec<i64>,
     ops: Vec<(Loc, usize, CfiOp)>,
 }
 
-struct CfiProc {
+struct CfiProc<'a> {
     sec: usize,
     start: Loc,
     end: Loc,
@@ -189,16 +199,16 @@ struct CfiProc {
     signal_frame: bool,
     b_key_frame: bool,
     return_column: Option<u16>,
-    personality: Option<(u8, Expr, usize)>,
-    lsda: Option<(u8, Expr, usize)>,
+    personality: Option<(u8, Expr<'a>, usize)>,
+    lsda: Option<(u8, Expr<'a>, usize)>,
     ops: Vec<(Loc, usize, CfiOp)>,
 }
 
-struct Placed {
+struct Placed<'a> {
     loc: Loc,
     line: usize,
     kind: FixKind,
-    expr: Expr,
+    expr: Expr<'a>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -207,29 +217,31 @@ struct Lin {
     k: i64,
 }
 
-struct Asm {
+struct Asm<'a> {
     arch: Arch,
-    secs: Vec<Sec>,
-    sec_idx: FxHashMap<(String, Option<String>), usize>,
+    secs: Vec<Sec<'a>>,
+    sec_idx: FxHashMap<(Cow<'a, str>, Option<&'a str>), usize>,
     cur: usize,
     prev: usize,
     stack: Vec<(usize, usize)>,
-    syms: Vec<Sym>,
-    sym_idx: FxHashMap<String, usize>,
-    locals: FxHashMap<u32, u32>,
-    fwd_locals: Vec<(String, u32, usize)>,
+    syms: Vec<Sym<'a>>,
+    // Only generated names need an owned key. Source names borrow from the same
+    // buffer as the tokens; the one owned copy in `Sym` moves into the module.
+    sym_idx: FxHashMap<Cow<'a, str>, usize>,
+    // Replay can execute a single statement containing many labels millions of
+    // times, independently of the u32 bound on lexed tokens.
+    locals: FxHashMap<u32, u64>,
+    // Most recent forward reference per (label, source line): (generation, order).
+    // Avoid scanning or storing a growing list of names on every replay.
+    fwd_locals: FxHashMap<(u32, usize), (u64, u64)>,
+    fwd_order: u64,
     ndot: usize,
-    fixups: Vec<Placed>,
+    fixups: Vec<Placed<'a>>,
     /// `.lcomm` / local `.comm` allocations. GNU as places them in a `.bss` subsection
     /// that follows everything written to `.bss` directly, so they are laid out last.
     lcomm: Vec<Lcomm>,
     errs: Vec<Diagnostic>,
-    /// Statements executed through `.rept` so far.
-    repeated: u64,
-    /// Nesting depth of the `.rept` bodies being expanded.
-    rept_depth: u32,
-    /// The `.rept` budget ran out: enclosing repetitions stop as well.
-    rept_exhausted: bool,
+    repeats: Vec<Repeat>,
     /// Some output was dropped because of a size limit: the sections are not laid out.
     truncated: bool,
     line: usize,
@@ -238,8 +250,8 @@ struct Asm {
     cond: Vec<(bool, bool, bool)>,
     /// Whether `.eh_frame` should be emitted for `.cfi_startproc` blocks.
     cfi_want_eh: bool,
-    cfi_open: Option<CfiOpen>,
-    cfi_procs: Vec<CfiProc>,
+    cfi_open: Option<CfiOpen<'a>>,
+    cfi_procs: Vec<CfiProc<'a>>,
 }
 
 fn is_dot_l(name: &str) -> bool {
@@ -247,7 +259,7 @@ fn is_dot_l(name: &str) -> bool {
 }
 
 fn default_attrs(name: &str) -> (u32, u64, u64) {
-    let has = |p: &str| name == p || name.starts_with(&format!("{p}."));
+    let has = |p: &str| name == p || name.strip_prefix(p).is_some_and(|rest| rest.starts_with('.'));
     if has(".text") || name == ".init" || name == ".fini" {
         (SHT_PROGBITS, SHF_ALLOC | SHF_EXECINSTR, 0)
     } else if has(".data") || name == ".got" {
@@ -363,15 +375,16 @@ fn is_tls_reloc(arch: Arch, rtype: u32) -> bool {
     }
 }
 
-impl Ctx for Asm {
+impl Ctx for Asm<'_> {
     fn local_ref(&mut self, n: u32, fwd: bool) -> R<String> {
         let count = self.locals.get(&n).copied().unwrap_or(0);
         if fwd {
-            let name = format!(".L{n}\u{2}{}", count + 1);
-            if !self.fwd_locals.iter().any(|(s, _, l)| s == &name && *l == self.line) {
-                self.fwd_locals.push((name.clone(), n, self.line));
+            let reference = self.fwd_locals.entry((n, self.line)).or_default();
+            if reference.0 != count + 1 {
+                *reference = (count + 1, self.fwd_order);
+                self.fwd_order += 1;
             }
-            Ok(name)
+            Ok(format!(".L{n}\u{2}{}", count + 1))
         } else if count == 0 {
             Err(format!("backward reference to undefined local label `{n}`"))
         } else {
@@ -381,10 +394,10 @@ impl Ctx for Asm {
 
     fn dot(&mut self) -> String {
         self.ndot += 1;
-        let name = format!(".L\u{1}dot{}", self.ndot);
-        let id = self.intern(&name);
+        let name = Cow::Owned(format!(".L\u{1}dot{}", self.ndot));
+        let id = self.intern_name(&name);
         self.syms[id].def = Def::At(self.cur_loc());
-        name
+        name.into_owned()
     }
 
     fn abs_now(&self, name: &str) -> Option<i64> {
@@ -413,8 +426,8 @@ impl Ctx for Asm {
     }
 }
 
-impl Asm {
-    fn new(arch: Arch) -> Asm {
+impl<'a> Asm<'a> {
+    fn new(arch: Arch) -> Self {
         let mut a = Asm {
             arch,
             secs: Vec::new(),
@@ -425,14 +438,13 @@ impl Asm {
             syms: Vec::new(),
             sym_idx: FxHashMap::default(),
             locals: FxHashMap::default(),
-            fwd_locals: Vec::new(),
+            fwd_locals: FxHashMap::default(),
+            fwd_order: 0,
             ndot: 0,
             fixups: Vec::new(),
             lcomm: Vec::new(),
             errs: Vec::new(),
-            repeated: 0,
-            rept_depth: 0,
-            rept_exhausted: false,
+            repeats: Vec::new(),
             truncated: false,
             line: 0,
             file: None,
@@ -443,7 +455,7 @@ impl Asm {
         };
         for name in [".text", ".data", ".bss"] {
             let (ty, flags, ent) = default_attrs(name);
-            a.section(name, ty, flags, ent, None);
+            a.section(name.into(), ty, flags, ent, None);
         }
         a.cur = 0;
         a.prev = 0;
@@ -457,7 +469,7 @@ impl Asm {
     fn err(&mut self, msg: impl Into<String>) {
         // A statement repeated by `.rept` can fail an unbounded number of times; outside
         // of `.rept` every diagnostic is kept.
-        if self.rept_depth == 0 || self.errs.len() < MAX_REPT_DIAGNOSTICS {
+        if self.repeats.is_empty() || self.errs.len() < MAX_REPT_DIAGNOSTICS {
             self.errs.push(Diagnostic { line: self.line, message: msg.into() });
         }
     }
@@ -482,14 +494,21 @@ impl Asm {
 
     // ----- sections -------------------------------------------------------------------
 
-    fn section(&mut self, name: &str, ty: u32, flags: u64, entsize: u64, group: Option<String>) -> usize {
-        let key = (name.to_string(), group.clone());
+    fn section(
+        &mut self,
+        name: Cow<'a, str>,
+        ty: u32,
+        flags: u64,
+        entsize: u64,
+        group: Option<&'a str>,
+    ) -> usize {
+        let key = (name, group);
         if let Some(&i) = self.sec_idx.get(&key) {
             return i;
         }
         let i = self.secs.len();
         self.secs.push(Sec {
-            name: name.to_string(),
+            name: key.0.to_string(),
             ty,
             flags,
             entsize,
@@ -610,7 +629,7 @@ impl Asm {
         }
     }
 
-    fn place(&mut self, off: u64, kind: FixKind, expr: Expr) {
+    fn place(&mut self, off: u64, kind: FixKind, expr: Expr<'a>) {
         self.intern_expr(&expr);
         let mut loc = self.cur_loc();
         loc.off += off;
@@ -621,7 +640,7 @@ impl Asm {
         self.fixups.push(Placed { loc, line: self.line, kind, expr });
     }
 
-    fn end_frag(&mut self, tail: Tail) {
+    fn end_frag(&mut self, tail: Tail<'a>) {
         let s = &mut self.secs[self.cur];
         s.frags.last_mut().expect("section has a fragment").tail = tail;
         s.frags.push(Frag::new());
@@ -668,7 +687,12 @@ impl Asm {
 
     // ----- symbols --------------------------------------------------------------------
 
-    fn intern(&mut self, name: &str) -> usize {
+    fn intern(&mut self, name: &'a str) -> usize {
+        self.intern_name(&Cow::Borrowed(name))
+    }
+
+    fn intern_name(&mut self, key: &Cow<'a, str>) -> usize {
+        let name = key.as_ref();
         if let Some(&i) = self.sym_idx.get(name) {
             return i;
         }
@@ -683,15 +707,15 @@ impl Asm {
             in_reloc: false,
             tls: false,
         });
-        self.sym_idx.insert(name.to_string(), i);
+        self.sym_idx.insert(key.clone(), i);
         i
     }
 
-    fn intern_expr(&mut self, e: &Expr) {
+    fn intern_expr(&mut self, e: &Expr<'a>) {
         match e {
             Expr::Num(_) => {}
             Expr::Sym(n, spec) => {
-                self.intern(n);
+                self.intern_name(n);
                 // Like GNU as, any x86 GOT/TLS relocation operator pulls in a reference
                 // to the global offset table symbol.
                 if spec.as_deref().is_some_and(|s| s != "PLT") {
@@ -707,8 +731,8 @@ impl Asm {
         }
     }
 
-    fn define_label(&mut self, name: &str) {
-        let id = self.intern(name);
+    fn define_label(&mut self, name: Cow<'a, str>) {
+        let id = self.intern_name(&name);
         if !matches!(self.syms[id].def, Def::Undef) {
             self.err(format!("symbol `{name}` is already defined"));
             return;
@@ -719,7 +743,7 @@ impl Asm {
         }
     }
 
-    fn set_symbol(&mut self, name: &str, e: Expr) {
+    fn set_symbol(&mut self, name: &'a str, e: Expr<'a>) {
         self.intern_expr(&e);
         let id = self.intern(name);
         let def = match self.lin(&e, false, 0) {
@@ -750,7 +774,7 @@ impl Asm {
             Expr::Sym(name, _) => {
                 let id = *self
                     .sym_idx
-                    .get(name)
+                    .get(name.as_ref())
                     .ok_or_else(|| format!("undefined symbol `{name}` in expression"))?;
                 match &self.syms[id].def {
                     Def::Abs(v) => Ok(Lin { terms: Vec::new(), k: *v }),
@@ -839,21 +863,45 @@ impl Asm {
 
     // ----- statements -----------------------------------------------------------------
 
-    fn run(&mut self, stmts: &[Stmt]) {
+    fn run(&mut self, stmts: &[Stmt], arena: &'a [Tok<'a>]) {
+        fn control<'t>(toks: &'t [Tok], buf: &'t mut KeywordBuf) -> Cow<'t, str> {
+            match toks.first() {
+                // Skip longer directives and `.L...` labels. `.ifndef` and `.elseif`
+                // are the longest control directives recognized below.
+                Some(Tok::Ident(s)) if s.len() <= 7 && s.starts_with('.') => buf.lowercase(s),
+                _ => Cow::Borrowed(""),
+            }
+        }
+
         let mut i = 0;
+        let mut repeated = 0u64;
+        let mut exhausted = false;
+        let mut head_buf = KeywordBuf::default();
         while i < stmts.len() {
+            // Nested `.rept 1` blocks can exhaust the call stack well before they
+            // exhaust the statement budget. Replay them with explicit cursors.
+            if let Some(frame) = self.repeats.last_mut()
+                && i == frame.end
+            {
+                if !exhausted && frame.remaining > 1 {
+                    frame.remaining -= 1;
+                    i = frame.start;
+                } else {
+                    self.repeats.pop();
+                    i += 1; // matching `.endr`
+                }
+                continue;
+            }
             let st = &stmts[i];
             self.line = st.line;
             i += 1;
-            let head = match st.toks.first() {
-                Some(Tok::Ident(s)) if s.starts_with('.') => s.to_ascii_lowercase(),
-                _ => String::new(),
-            };
+            let toks = st.tokens(arena);
+            let head = control(toks, &mut head_buf);
             // Conditional assembly.
             let active = self.cond.last().is_none_or(|c| c.0);
-            match head.as_str() {
+            match head.as_ref() {
                 ".if" | ".ifne" | ".ifeq" | ".ifdef" | ".ifndef" | ".ifgt" | ".ifge" | ".iflt" | ".ifle" => {
-                    let truth = active && self.eval_if(&head, &st.toks[1..]);
+                    let truth = active && self.eval_if(&head, &toks[1..]);
                     self.cond.push((truth, truth, active));
                     continue;
                 }
@@ -863,7 +911,7 @@ impl Asm {
                         Some((_, taken, parent)) => {
                             let truth = parent
                                 && !taken
-                                && (head == ".else" || self.eval_if(".if", &st.toks[1..]));
+                                && (head == ".else" || self.eval_if(".if", &toks[1..]));
                             let n = self.cond.len() - 1;
                             self.cond[n] = (truth, taken || truth, parent);
                         }
@@ -882,17 +930,20 @@ impl Asm {
                 continue;
             }
             if head == ".rept" {
-                let mut depth = 1;
+                let mut depth = 1usize;
+                let mut unconditional = true;
                 let mut j = i;
                 while j < stmts.len() {
-                    match stmts[j].toks.first() {
-                        Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(".rept") => depth += 1,
-                        Some(Tok::Ident(s)) if s.eq_ignore_ascii_case(".endr") => {
+                    match control(stmts[j].tokens(arena), &mut head_buf).as_ref() {
+                        ".rept" => depth += 1,
+                        ".endr" => {
                             depth -= 1;
                             if depth == 0 {
                                 break;
                             }
                         }
+                        ".else" | ".elseif" | ".endif" => unconditional = false,
+                        name if name.starts_with(".if") => unconditional = false,
                         _ => {}
                     }
                     j += 1;
@@ -901,27 +952,33 @@ impl Asm {
                     self.err("`.rept` without `.endr`");
                     return;
                 }
-                let mut p = P::new(&st.toks[1..], self.x86());
+                let mut p = P::new(&toks[1..], self.x86());
                 match p.const_expr(self) {
                     Ok(n) if (0..=1_000_000).contains(&n) => {
-                        // Charge the whole expansion up front so that runaway (nested)
-                        // repetition is refused before it is executed.
+                        // A literal count in an unconditional parent will be charged
+                        // once per remaining visit. Reject a guaranteed overrun before
+                        // emitting millions of fragments. Otherwise `.set` and `.if`
+                        // can change the expansion, so charge only this visit.
+                        let visits = match (self.repeats.last(), &toks[1..]) {
+                            (Some(parent), [Tok::Int(..)]) if parent.unconditional => parent.remaining,
+                            _ => 1,
+                        };
                         let cost = (n as u64).saturating_mul((j - i) as u64 + 1);
-                        let total = self.repeated.saturating_add(cost);
-                        if self.rept_exhausted {
-                        } else if total > MAX_REPEATED {
-                            self.rept_exhausted = true;
+                        let projected = repeated.saturating_add(cost.saturating_mul(visits));
+                        if !exhausted && projected > MAX_REPEATED {
+                            exhausted = true;
                             self.err("`.rept` expands to too many statements");
-                        } else {
-                            self.repeated = total;
-                            self.rept_depth += 1;
-                            for _ in 0..n {
-                                if self.rept_exhausted {
-                                    break;
-                                }
-                                self.run(&stmts[i..j]);
+                        } else if !exhausted {
+                            repeated += cost;
+                            if n > 0 && i < j {
+                                self.repeats.push(Repeat {
+                                    start: i,
+                                    end: j,
+                                    remaining: n as u64,
+                                    unconditional,
+                                });
+                                continue;
                             }
-                            self.rept_depth -= 1;
                         }
                     }
                     Ok(_) => self.err("`.rept` count out of range"),
@@ -930,7 +987,7 @@ impl Asm {
                 i = j + 1;
                 continue;
             }
-            if let Err(e) = self.statement(st) {
+            if let Err(e) = self.statement(toks) {
                 self.line = st.line;
                 self.err(e);
             }
@@ -968,20 +1025,22 @@ impl Asm {
         }
     }
 
-    fn statement(&mut self, st: &Stmt) -> R<()> {
-        let mut p = P::new(&st.toks, self.x86());
+    fn statement(&mut self, toks: &'a [Tok<'a>]) -> R<()> {
+        let mut p = P::new(toks, self.x86());
         loop {
             match (p.peek(), p.peek_at(1)) {
                 (Some(Tok::Ident(name)), Some(Tok::P(":"))) => {
-                    self.define_label(name);
+                    self.define_label(Cow::Borrowed(name));
                     p.i += 2;
                 }
-                (Some(Tok::Int(n)), Some(Tok::P(":"))) => {
-                    let n = u32::try_from(*n).map_err(|_| "local label number out of range")?;
+                (Some(Tok::Int(n, overflow)), Some(Tok::P(":"))) => {
+                    let (Ok(n), false) = (u32::try_from(*n), *overflow) else {
+                        return Err("local label number out of range".to_string());
+                    };
                     let c = self.locals.entry(n).or_insert(0);
                     *c += 1;
                     let name = format!(".L{n}\u{2}{c}");
-                    self.define_label(&name);
+                    self.define_label(Cow::Owned(name));
                     p.i += 2;
                 }
                 _ => break,
@@ -998,13 +1057,15 @@ impl Asm {
             self.set_symbol(name, e);
             return Ok(());
         }
+        let mut buf = KeywordBuf::default();
+        let name = buf.lowercase(name);
         if name.starts_with('.') {
-            return self.directive(&name.to_ascii_lowercase(), &mut p);
+            return self.directive(&name, &mut p);
         }
-        self.instruction(&name.to_ascii_lowercase(), &mut p)
+        self.instruction(&name, &mut p)
     }
 
-    fn instruction(&mut self, mn: &str, p: &mut P) -> R<()> {
+    fn instruction(&mut self, mn: &str, p: &mut P<'a>) -> R<()> {
         if self.secs[self.cur].ty == SHT_NOBITS {
             return Err("instruction in a nobits section".to_string());
         }
@@ -1047,7 +1108,7 @@ impl Asm {
 
     // ----- directives -----------------------------------------------------------------
 
-    fn sym_list(&mut self, p: &mut P, mut f: impl FnMut(&mut Sym)) -> R<()> {
+    fn sym_list(&mut self, p: &mut P<'a>, mut f: impl FnMut(&mut Sym)) -> R<()> {
         loop {
             let name = p.ident()?;
             let id = self.intern(name);
@@ -1059,7 +1120,7 @@ impl Asm {
         p.end()
     }
 
-    fn data(&mut self, p: &mut P, size: u8) -> R<()> {
+    fn data(&mut self, p: &mut P<'a>, size: u8) -> R<()> {
         self.mark(false);
         if p.at_end() {
             return Ok(());
@@ -1074,7 +1135,7 @@ impl Asm {
         p.end()
     }
 
-    fn value(&mut self, e: Expr, size: u8) -> R<()> {
+    fn value(&mut self, e: Expr<'a>, size: u8) -> R<()> {
         if let Some(spec) = e.spec() {
             return Err(format!("relocation specifier `@{spec}` is not supported in data directives"));
         }
@@ -1097,7 +1158,7 @@ impl Asm {
         };
         let v = match p.peek() {
             Some(Tok::Float(f)) => *f,
-            Some(Tok::Int(n)) => *n as f64,
+            Some(Tok::Int(n, _)) => *n as f64,
             Some(Tok::Ident(s)) if s.eq_ignore_ascii_case("inf") || s.eq_ignore_ascii_case("infinity") => {
                 f64::INFINITY
             }
@@ -1108,21 +1169,26 @@ impl Asm {
         Ok(if neg { -v } else { v })
     }
 
-    fn section_directive(&mut self, p: &mut P, push: bool) -> R<()> {
+    fn section_directive(&mut self, p: &mut P<'a>, push: bool) -> R<()> {
         // The name may contain characters the lexer splits on (e.g. `.note.GNU-stack`).
-        let mut name = String::new();
-        if let Some(Tok::Str(s)) = p.peek() {
-            name = String::from_utf8_lossy(s).into_owned();
+        let name = if let Some(Tok::Str(s)) = p.peek() {
             p.i += 1;
+            String::from_utf8_lossy(s)
         } else {
+            let mut name = Cow::Borrowed("");
             while let Some(t) = p.peek() {
                 if matches!(t, Tok::P(",")) {
                     break;
                 }
-                name.push_str(&crate::expr::tok_text(t));
+                if name.is_empty() {
+                    name = tok_text(t);
+                } else {
+                    name.to_mut().push_str(&tok_text(t));
+                }
                 p.i += 1;
             }
-        }
+            name
+        };
         if name.is_empty() {
             return Err("missing section name".to_string());
         }
@@ -1156,7 +1222,7 @@ impl Asm {
                     if p.eat(",") {
                         if p.eat("@") || p.eat("%") {
                             let t = p.ident()?;
-                            ty = match t.to_ascii_lowercase().as_str() {
+                            ty = match KeywordBuf::default().lowercase(t).as_ref() {
                                 "progbits" => SHT_PROGBITS,
                                 "nobits" => SHT_NOBITS,
                                 "note" => SHT_NOTE,
@@ -1183,7 +1249,7 @@ impl Asm {
                         }
                         if flags & SHF_GROUP != 0 {
                             p.expect(",")?;
-                            group = Some(p.ident()?.to_string());
+                            group = Some(p.ident()?);
                             if p.eat(",") {
                                 let kind = p.ident()?;
                                 if !kind.eq_ignore_ascii_case("comdat") {
@@ -1201,16 +1267,7 @@ impl Asm {
             }
         }
         p.end()?;
-        let key = (name.clone(), group.clone());
-        if let Some(&i) = self.sec_idx.get(&key) {
-            let _ = (ty, flags);
-            if push {
-                self.stack.push((self.cur, self.prev));
-            }
-            self.switch(i);
-            return Ok(());
-        }
-        let i = self.section(&name, ty, flags, entsize, group);
+        let i = self.section(name, ty, flags, entsize, group);
         if push {
             self.stack.push((self.cur, self.prev));
         }
@@ -1247,7 +1304,7 @@ impl Asm {
         Ok(())
     }
 
-    fn directive(&mut self, name: &str, p: &mut P) -> R<()> {
+    fn directive(&mut self, name: &str, p: &mut P<'a>) -> R<()> {
         if name.starts_with(".cfi_") {
             return self.cfi_directive(name, p);
         }
@@ -1258,7 +1315,7 @@ impl Asm {
                     p.const_expr(self)?;
                 }
                 p.end()?;
-                let i = self.sec_idx[&(name.to_string(), None)];
+                let i = self.sec_idx[&(name.into(), None)];
                 self.switch(i);
             }
             ".section" => self.section_directive(p, false)?,
@@ -1286,16 +1343,16 @@ impl Asm {
                 let kind = match p.peek() {
                     Some(Tok::P("@" | "%" | "#")) => {
                         p.i += 1;
-                        p.ident()?.to_ascii_lowercase()
+                        Cow::Borrowed(p.ident()?)
                     }
                     Some(Tok::Str(s)) => {
                         p.i += 1;
-                        String::from_utf8_lossy(s).to_ascii_lowercase()
+                        String::from_utf8_lossy(s)
                     }
-                    _ => p.ident()?.to_ascii_lowercase(),
+                    _ => Cow::Borrowed(p.ident()?),
                 };
                 p.end()?;
-                let ty = match kind.as_str() {
+                let ty = match KeywordBuf::default().lowercase(&kind).as_ref() {
                     "function" | "stt_func" => STT_FUNC,
                     "object" | "stt_object" => STT_OBJECT,
                     "tls_object" | "stt_tls" => STT_TLS,
@@ -1489,7 +1546,7 @@ impl Asm {
                     }
                     // The alignment in front of the symbol switches `.bss` to the data
                     // state now, even though the storage is laid out at the end.
-                    let bss_idx = self.sec_idx[&(".bss".to_string(), None)];
+                    let bss_idx = self.sec_idx[&(".bss".into(), None)];
                     let bss = &mut self.secs[bss_idx];
                     bss.align = bss.align.max(align);
                     let marks = self.arch == Arch::Aarch64 && align > 1 && bss.map != 2;
@@ -1702,7 +1759,7 @@ impl Asm {
         }
         match e {
             Expr::Num(_) => false,
-            Expr::Sym(name, _) => match self.sym_idx.get(name).map(|&id| &self.syms[id].def) {
+            Expr::Sym(name, _) => match self.sym_idx.get(name.as_ref()).map(|&id| &self.syms[id].def) {
                 Some(Def::Undef) | None => name.contains('\u{2}'),
                 Some(Def::Expr(e2)) => self.has_undef_local(e2, depth + 1),
                 _ => false,
@@ -1879,7 +1936,7 @@ impl Asm {
                 self.map_state(code, off);
             }
         }
-        let bss = self.sec_idx[&(".bss".to_string(), None)];
+        let bss = self.sec_idx[&(".bss".into(), None)];
         self.cur = bss;
         for l in std::mem::take(&mut self.lcomm) {
             let start = self.secs[bss].nobits;
@@ -1904,10 +1961,11 @@ impl Asm {
     }
 
     fn cfi_reg_by_name(arch: Arch, raw: &str) -> Option<u16> {
-        let s = raw.to_ascii_lowercase();
+        let mut buf = KeywordBuf::default();
+        let s = buf.lowercase(raw);
         match arch {
             Arch::Aarch64 => {
-                match s.as_str() {
+                match s.as_ref() {
                     "fp" => return Some(29),
                     "lr" => return Some(30),
                     "sp" | "wsp" => return Some(31),
@@ -1930,7 +1988,7 @@ impl Asm {
                 }
                 None
             }
-            Arch::X86_64 => match s.as_str() {
+            Arch::X86_64 => match s.as_ref() {
                 "rax" => Some(0),
                 "rdx" => Some(1),
                 "rcx" => Some(2),
@@ -1995,7 +2053,7 @@ impl Asm {
         Ok(())
     }
 
-    fn cfi_directive(&mut self, name: &str, p: &mut P) -> R<()> {
+    fn cfi_directive(&mut self, name: &str, p: &mut P<'a>) -> R<()> {
         use gpucc_ehframe::CfaInstruction;
         match name {
             ".cfi_sections" => {
@@ -2459,13 +2517,13 @@ impl Asm {
         // `.cfi_return_column`, `.cfi_personality`/`.cfi_lsda`, `.cfi_escape`, and
         // byte-granular code advances via `gpucc_ehframe::CfaInstruction` & `leb128`.
         #[derive(PartialEq)]
-        struct CieKey {
+        struct CieKey<'a> {
             simple: bool,
             signal_frame: bool,
             b_key_frame: bool,
             ra_reg: u16,
             code_align: u32,
-            personality: Option<(u8, Expr)>,
+            personality: Option<(u8, Expr<'a>)>,
             lsda_enc: Option<u8>,
         }
 
@@ -2648,17 +2706,18 @@ impl Asm {
                 message: "unclosed `.cfi_startproc` (missing `.cfi_endproc`)".to_string(),
             });
         }
-        for (sym_name, num, line) in &self.fwd_locals {
-            let defined = self
-                .sym_idx
-                .get(sym_name)
-                .is_some_and(|&id| !matches!(self.syms[id].def, Def::Undef));
-            if !defined {
-                self.errs.push(Diagnostic {
-                    line: *line,
-                    message: format!("forward reference to undefined local label `{num}`"),
-                });
+        let mut dangling = Vec::new();
+        for ((num, line), (generation, order)) in std::mem::take(&mut self.fwd_locals) {
+            if self.locals.get(&num).copied().unwrap_or(0) < generation {
+                dangling.push((order, num, line));
             }
+        }
+        dangling.sort_unstable();
+        for (_, num, line) in dangling {
+            self.errs.push(Diagnostic {
+                line,
+                message: format!("forward reference to undefined local label `{num}`"),
+            });
         }
         if self.truncated {
             self.errs.sort_by_key(|d| d.line);
@@ -2683,7 +2742,7 @@ impl Asm {
             }
         }
         if let Some((eh_bytes, eh_relocs)) = self.build_eh_frame() {
-            let eh_idx = self.section(".eh_frame", SHT_PROGBITS, SHF_ALLOC, 0, None);
+            let eh_idx = self.section(".eh_frame".into(), SHT_PROGBITS, SHF_ALLOC, 0, None);
             self.secs[eh_idx].align = gpucc_ehframe::EhFrameSection::ALIGN;
             data.push(eh_bytes);
             relocs.push(eh_relocs);
@@ -2693,9 +2752,9 @@ impl Asm {
         let mut out: Vec<Symbol> = Vec::new();
         let mut globals: Vec<(usize, Symbol)> = Vec::new();
         let mut index: FxHashMap<usize, usize> = FxHashMap::default();
-        if let Some(file) = &self.file {
+        if let Some(file) = self.file.take() {
             out.push(Symbol {
-                name: file.clone(),
+                name: file,
                 section: SymbolSection::Absolute,
                 value: 0,
                 size: 0,
@@ -2757,7 +2816,7 @@ impl Asm {
                     }
                 }
             }
-            let s = &self.syms[id];
+            let s = &mut self.syms[id];
             let mut kind = s.ty;
             if kind == STT_NOTYPE || kind == STT_OBJECT {
                 if s.tls {
@@ -2766,7 +2825,15 @@ impl Asm {
                     kind = STT_OBJECT;
                 }
             }
-            let sym = Symbol { name: s.name.clone(), section, value, size, binding, kind, visibility: s.vis };
+            let sym = Symbol {
+                name: std::mem::take(&mut s.name),
+                section,
+                value,
+                size,
+                binding,
+                kind,
+                visibility: s.vis,
+            };
             if binding == Binding::Local {
                 index.insert(id, out.len());
                 out.push(sym);
@@ -2799,8 +2866,7 @@ impl Asm {
         }
 
         let mut sections = Vec::with_capacity(n);
-        for (si, (d, mut rl)) in data.into_iter().zip(relocs).enumerate() {
-            let s = &self.secs[si];
+        for ((s, d), mut rl) in self.secs.into_iter().zip(data).zip(relocs) {
             for r in &mut rl {
                 if let RelocTarget::Symbol(id) = r.target {
                     r.target = RelocTarget::Symbol(index[&id]);
@@ -2809,7 +2875,7 @@ impl Asm {
             rl.sort_by_key(|r| r.offset);
             let size = if s.ty == SHT_NOBITS { s.nobits } else { d.len() as u64 };
             sections.push(Section {
-                name: s.name.clone(),
+                name: s.name,
                 kind: s.ty,
                 flags: s.flags,
                 align: s.align,
@@ -2817,7 +2883,7 @@ impl Asm {
                 data: d,
                 size,
                 relocs: rl,
-                group: s.group.clone(),
+                group: s.group.map(str::to_owned),
             });
         }
         Ok(Module { arch: self.arch, sections, symbols: out })
@@ -2825,9 +2891,10 @@ impl Asm {
 }
 
 pub(crate) fn assemble_module(src: &str, arch: Arch) -> Result<Module, AsmError> {
-    let (stmts, lex_errs) = lex(src, arch);
+    let (stmts, arena, lex_errs) = lex(src, arch);
     let mut a = Asm::new(arch);
     a.errs = lex_errs;
-    a.run(&stmts);
+    a.run(&stmts, &arena);
+    drop(stmts);
     a.finish()
 }

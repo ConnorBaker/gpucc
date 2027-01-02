@@ -1,17 +1,19 @@
 //! x86-64 instruction encoder: integer, SSE..SSE4.1, and VEX AVX/AVX2/FMA3 in AT&T syntax
 //! with full ModRM/SIB/RIP addressing, operand-size suffixes, and GNU-as encoding parity.
 
+use std::borrow::Cow;
+
 use crate::asm::{FixKind, Fixup};
 use crate::expr::{Ctx, Expr, P, R};
-use crate::lex::Tok;
+use crate::lex::{KeywordBuf, Tok};
 
 /// Result of encoding one statement.
-pub(crate) enum Out {
-    Bytes(Vec<u8>, Vec<Fixup>),
+pub(crate) enum Out<'a> {
+    Bytes(Vec<u8>, Vec<Fixup<'a>>),
     /// Stand-alone prefix statement (`lock`, `rep`).
     Prefix(Vec<u8>),
     /// A direct `jmp` / `jcc`, relaxed between rel8 and rel32 during layout.
-    Jump { prefix: Vec<u8>, cc: Option<u8>, target: Expr },
+    Jump { prefix: Vec<u8>, cc: Option<u8>, target: Expr<'a> },
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -55,7 +57,8 @@ const SEGS: [(&str, u8); 6] =
     [("es", 0x26), ("cs", 0x2e), ("ss", 0x36), ("ds", 0x3e), ("fs", 0x64), ("gs", 0x65)];
 
 fn parse_reg(name: &str) -> Option<Reg> {
-    let l = name.to_ascii_lowercase();
+    let mut buf = KeywordBuf::default();
+    let l = buf.lowercase(name);
     let gp = |num: usize, size: u8| Reg {
         cls: Cls::Gp,
         num: num as u8,
@@ -110,24 +113,24 @@ pub(crate) fn is_reg(name: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-struct Mem {
+struct Mem<'a> {
     seg: Option<u8>,
-    disp: Option<Expr>,
+    disp: Option<Expr<'a>>,
     base: Option<Reg>,
     index: Option<Reg>,
     scale: u8,
 }
 
 #[derive(Clone, Debug)]
-enum Opd {
+enum Opd<'a> {
     Reg(Reg),
-    Imm(Expr),
-    Mem(Mem),
+    Imm(Expr<'a>),
+    Mem(Mem<'a>),
 }
 
 #[derive(Clone, Debug)]
-struct Operand {
-    o: Opd,
+struct Operand<'a> {
+    o: Opd<'a>,
     /// Written with a leading `*` (indirect branch target).
     star: bool,
 }
@@ -137,7 +140,7 @@ fn parse_reg_tok(p: &mut P) -> R<Reg> {
     parse_reg(name).ok_or_else(|| format!("unknown register `%{name}`"))
 }
 
-fn parse_mem(p: &mut P, cx: &mut dyn Ctx, seg: Option<u8>) -> R<Mem> {
+fn parse_mem<'a>(p: &mut P<'a>, cx: &mut dyn Ctx, seg: Option<u8>) -> R<Mem<'a>> {
     let paren_is_regs =
         |p: &P| p.is_p("(") && matches!(p.peek_at(1), Some(Tok::P("%")) | Some(Tok::P(",")));
     let mut m = Mem { seg, disp: None, base: None, index: None, scale: 1 };
@@ -178,7 +181,7 @@ fn parse_mem(p: &mut P, cx: &mut dyn Ctx, seg: Option<u8>) -> R<Mem> {
     Ok(m)
 }
 
-fn parse_operand(p: &mut P, cx: &mut dyn Ctx) -> R<Operand> {
+fn parse_operand<'a>(p: &mut P<'a>, cx: &mut dyn Ctx) -> R<Operand<'a>> {
     let star = p.eat("*");
     let o = if p.eat("$") {
         Opd::Imm(p.expr(cx)?)
@@ -523,7 +526,7 @@ struct Vex {
 /// Instruction under construction. Prefixes are emitted in GNU as order:
 /// segment, address size, operand size, rep / mandatory, lock, REX (or VEX).
 #[derive(Default)]
-struct Enc {
+struct Enc<'a> {
     seg: Option<u8>,
     addr32: bool,
     data16: bool,
@@ -535,9 +538,9 @@ struct Enc {
     vex: Option<Vex>,
     op: Vec<u8>,
     tail: Vec<u8>,
-    fix: Vec<Fixup>,
+    fix: Vec<Fixup<'a>>,
     /// Marker relocations that apply to the instruction as a whole (offset 0).
-    insn_fix: Vec<Fixup>,
+    insn_fix: Vec<Fixup<'a>>,
     modrm_reg: u8,
 }
 
@@ -546,7 +549,7 @@ const REX_R: u8 = 4;
 const REX_X: u8 = 2;
 const REX_B: u8 = 1;
 
-impl Enc {
+impl<'a> Enc<'a> {
     fn opsize(&mut self, size: u8, default64: bool) {
         match size {
             2 => self.data16 = true,
@@ -569,7 +572,7 @@ impl Enc {
         self.op.push(base + (r.num & 7));
     }
 
-    fn modrm_r(&mut self, reg: &Reg, rm: &Opd, cx: &dyn Ctx) -> R<()> {
+    fn modrm_r(&mut self, reg: &Reg, rm: &Opd<'a>, cx: &dyn Ctx) -> R<()> {
         if reg.cls != Cls::Gp {
             return Err("general-purpose register expected".to_string());
         }
@@ -577,11 +580,11 @@ impl Enc {
         self.modrm_x(reg.num, rm, cx)
     }
 
-    fn modrm_x(&mut self, reg: u8, rm: &Opd, cx: &dyn Ctx) -> R<()> {
+    fn modrm_x(&mut self, reg: u8, rm: &Opd<'a>, cx: &dyn Ctx) -> R<()> {
         self.modrm_cls(reg, rm, Cls::Gp, true, cx)
     }
 
-    fn modrm_cls(&mut self, reg: u8, rm: &Opd, cls: Cls, allow_mem: bool, cx: &dyn Ctx) -> R<()> {
+    fn modrm_cls(&mut self, reg: u8, rm: &Opd<'a>, cls: Cls, allow_mem: bool, cx: &dyn Ctx) -> R<()> {
         if reg >= 8 {
             self.rex |= REX_R;
         }
@@ -632,7 +635,7 @@ impl Enc {
         self.op.push(op);
     }
 
-    fn disp32(&mut self, e: Option<&Expr>, rip: bool, cx: &dyn Ctx) -> R<()> {
+    fn disp32(&mut self, e: Option<&Expr<'a>>, rip: bool, cx: &dyn Ctx) -> R<()> {
         let off = self.tail.len();
         self.tail.extend_from_slice(&[0; 4]);
         let Some(e) = e else { return Ok(()) };
@@ -664,7 +667,7 @@ impl Enc {
         Ok(())
     }
 
-    fn mem(&mut self, regf: u8, m: &Mem, cx: &dyn Ctx) -> R<()> {
+    fn mem(&mut self, regf: u8, m: &Mem<'a>, cx: &dyn Ctx) -> R<()> {
         if let Some(s) = m.seg {
             self.seg = Some(s);
         }
@@ -756,7 +759,7 @@ impl Enc {
     }
 
     /// Immediate of `size` bytes; `sext` means a 4-byte field sign-extended to 64 bits.
-    fn imm(&mut self, e: &Expr, size: u8, sext: bool, cx: &dyn Ctx) -> R<()> {
+    fn imm(&mut self, e: &Expr<'a>, size: u8, sext: bool, cx: &dyn Ctx) -> R<()> {
         let spec = e.spec();
         if spec.is_none()
             && let Some(v) = cx.const_eval(e)
@@ -786,7 +789,7 @@ impl Enc {
         Ok(())
     }
 
-    fn finish(mut self) -> R<Out> {
+    fn finish(mut self) -> R<Out<'a>> {
         if self.high8 && (self.rex != 0 || self.rex_force) {
             return Err("%ah, %bh, %ch, %dh cannot be used with an operand that needs REX".to_string());
         }
@@ -888,17 +891,18 @@ fn not_byte(size: u8, m: &str) -> R<()> {
 }
 
 /// Target expression of a direct branch operand (`label`, not `*...`).
-fn direct_target(o: &Operand) -> Option<&Expr> {
+fn direct_target<'a, 'b>(o: &'b Operand<'a>) -> Option<&'b Expr<'a>> {
     match &o.o {
         Opd::Mem(Mem { seg: None, disp: Some(e), base: None, index: None, .. }) if !o.star => Some(e),
         _ => None,
     }
 }
 
-pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
+pub(crate) fn encode<'a>(mn: &str, p: &mut P<'a>, cx: &mut dyn Ctx) -> R<Out<'a>> {
     let mut e = Enc::default();
     let mut prefix_bytes = Vec::new();
-    let mut m = mn.to_string();
+    let mut buf = KeywordBuf::default();
+    let mut m = Cow::Borrowed(mn);
     // Leading prefixes: `lock cmpxchg ...`, `rep movsb`. A lone prefix is a statement too.
     let (k, sfx) = loop {
         let Some((k, sfx)) = resolve(&m) else {
@@ -913,9 +917,9 @@ pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Out> {
         if p.at_end() {
             return Ok(Out::Prefix(prefix_bytes));
         }
-        m = p.ident()?.to_ascii_lowercase();
+        m = buf.lowercase(p.ident()?);
     };
-    let m = m.as_str();
+    let m = m.as_ref();
 
     let mut ops: Vec<Operand> = Vec::new();
     if !p.at_end() {
@@ -2152,7 +2156,7 @@ fn lookup_simd(m: &str) -> Option<Simd> {
         None => (false, m.strip_prefix("cmp")?),
     };
     if body.len() > 2 {
-        let (pred, sfx) = body.split_at(body.len() - 2);
+        let (pred, sfx) = body.split_at_checked(body.len() - 2)?;
         let (pp, packed) = match sfx {
             "ps" => (0, true),
             "pd" => (1, true),
@@ -2195,7 +2199,7 @@ fn gpr32_or_64(o: &Opd) -> R<Reg> {
     }
 }
 
-fn encode_sse_movq(e: &mut Enc, ops: &[Operand], cx: &dyn Ctx, m: &str) -> R<()> {
+fn encode_sse_movq<'a>(e: &mut Enc<'a>, ops: &[Operand<'a>], cx: &dyn Ctx, m: &str) -> R<()> {
     if ops.len() != 2 {
         return Err(format!("wrong number of operands for `{m}`"));
     }
@@ -2226,7 +2230,7 @@ fn encode_sse_movq(e: &mut Enc, ops: &[Operand], cx: &dyn Ctx, m: &str) -> R<()>
     }
 }
 
-fn encode_simd(s: Simd, m: &str, e: &mut Enc, ops: &[Operand], cx: &dyn Ctx) -> R<()> {
+fn encode_simd<'a>(s: Simd, m: &str, e: &mut Enc<'a>, ops: &[Operand<'a>], cx: &dyn Ctx) -> R<()> {
     let n = ops.len();
     let arity = |want: usize| -> R<()> {
         if n == want { Ok(()) } else { Err(format!("wrong number of operands for `{m}`")) }

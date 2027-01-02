@@ -3,15 +3,15 @@
 
 use crate::asm::{A64Field, FixKind};
 use crate::expr::{Ctx, Expr, P, R};
-use crate::lex::Tok;
+use crate::lex::{KeywordBuf, Tok};
 
 /// One encoded instruction word, optionally with a symbolic operand to resolve.
-pub(crate) struct Insn {
+pub(crate) struct Insn<'a> {
     pub word: u32,
-    pub fix: Option<(FixKind, Expr)>,
+    pub fix: Option<(FixKind, Expr<'a>)>,
 }
 
-fn w(word: u32) -> R<Insn> {
+fn w<'a>(word: u32) -> R<Insn<'a>> {
     Ok(Insn { word, fix: None })
 }
 
@@ -78,9 +78,10 @@ impl Reg {
 }
 
 fn parse_reg(s: &str) -> Option<Reg> {
-    let l = s.to_ascii_lowercase();
+    let mut buf = KeywordBuf::default();
+    let l = buf.lowercase(s);
     let r = |c, n| Some(Reg { c, n });
-    match l.as_str() {
+    match l.as_ref() {
         "sp" => return r(RC::Sp, 31),
         "wsp" => return r(RC::Wsp, 31),
         "xzr" => return r(RC::Xzr, 31),
@@ -133,8 +134,7 @@ const CONDS: &[(&str, u32)] = &[
 ];
 
 fn cond_code(s: &str) -> Option<u32> {
-    let l = s.to_ascii_lowercase();
-    CONDS.iter().find(|c| c.0 == l).map(|c| c.1)
+    CONDS.iter().find(|c| c.0.eq_ignore_ascii_case(s)).map(|c| c.1)
 }
 
 /// Instructions without operands.
@@ -452,7 +452,7 @@ const MOVW_SPECS: &[(&str, u32, u32)] = &[
 ];
 
 fn shift_code(s: &str) -> Option<u32> {
-    match s.to_ascii_lowercase().as_str() {
+    match KeywordBuf::default().lowercase(s).as_ref() {
         "lsl" => Some(0),
         "lsr" => Some(1),
         "asr" => Some(2),
@@ -462,7 +462,7 @@ fn shift_code(s: &str) -> Option<u32> {
 }
 
 fn extend_code(s: &str) -> Option<u32> {
-    match s.to_ascii_lowercase().as_str() {
+    match KeywordBuf::default().lowercase(s).as_ref() {
         "uxtb" => Some(0),
         "uxth" => Some(1),
         "uxtw" => Some(2),
@@ -528,15 +528,15 @@ fn fp_imm8(v: f64) -> Option<u32> {
 }
 
 /// A memory operand.
-enum Addr {
+enum Addr<'a> {
     Off(Reg, i64),
     Pre(Reg, i64),
     Post(Reg, i64),
     /// `[base, :spec:expr]`
-    Sym(Reg, String, Expr),
+    Sym(Reg, &'a str, Expr<'a>),
     /// `[base, rm {, extend {amount}}]`
     Idx(Reg, Reg, u32, Option<i64>),
-    Lit(Expr),
+    Lit(Expr<'a>),
 }
 
 struct A<'p, 't> {
@@ -544,7 +544,7 @@ struct A<'p, 't> {
     cx: &'p mut dyn Ctx,
 }
 
-impl A<'_, '_> {
+impl<'t> A<'_, 't> {
     fn try_reg(&mut self) -> Option<Reg> {
         if let Some(Tok::Ident(s)) = self.p.peek()
             && let Some(r) = parse_reg(s)
@@ -591,10 +591,10 @@ impl A<'_, '_> {
     }
 
     /// Optional `:spec:` relocation operator.
-    fn spec(&mut self) -> R<Option<String>> {
+    fn spec(&mut self) -> R<Option<&'t str>> {
         if self.p.is_p(":") {
             self.p.i += 1;
-            let s = self.p.ident()?.to_ascii_lowercase();
+            let s = self.p.ident()?;
             self.p.expect(":")?;
             return Ok(Some(s));
         }
@@ -615,11 +615,11 @@ impl A<'_, '_> {
         }
     }
 
-    fn label(&mut self) -> R<Expr> {
+    fn label(&mut self) -> R<Expr<'t>> {
         self.p.expr(self.cx)
     }
 
-    fn addr(&mut self) -> R<Addr> {
+    fn addr(&mut self) -> R<Addr<'t>> {
         if !self.p.eat("[") {
             if self.p.is_p("=") {
                 return Err("literal pools (`ldr reg, =value`) are not supported".to_string());
@@ -640,7 +640,7 @@ impl A<'_, '_> {
             let mut amount = None;
             if self.p.eat(",") {
                 let id = self.p.ident()?;
-                option = match id.to_ascii_lowercase().as_str() {
+                option = match KeywordBuf::default().lowercase(id).as_ref() {
                     "lsl" => 3,
                     "uxtw" => 2,
                     "sxtw" => 6,
@@ -688,7 +688,7 @@ fn same(a: Reg, b: Reg) -> R<()> {
     }
 }
 
-pub(crate) fn encode(mn: &str, p: &mut P, cx: &mut dyn Ctx) -> R<Insn> {
+pub(crate) fn encode<'a>(mn: &str, p: &mut P<'a>, cx: &mut dyn Ctx) -> R<Insn<'a>> {
     let mut a = A { p, cx };
     let insn = enc(mn, &mut a)?;
     a.p.end()?;
@@ -705,7 +705,7 @@ enum ArithForm {
 }
 
 /// ADD/SUB family. `rd` and `rn` are already parsed; parses the second source operand.
-fn arith(a: &mut A, mut op: u32, s: u32, rd: Reg, rn: Reg, form: ArithForm) -> R<Insn> {
+fn arith<'a>(a: &mut A<'_, 'a>, mut op: u32, s: u32, rd: Reg, rn: Reg, form: ArithForm) -> R<Insn<'a>> {
     let main = if form == ArithForm::Cmp { rn } else { rd };
     let sf = main.sf();
     if form == ArithForm::Normal {
@@ -788,6 +788,8 @@ fn arith(a: &mut A, mut op: u32, s: u32, rd: Reg, rn: Reg, form: ArithForm) -> R
     let base = (sf << 31) | (s << 29) | 0x1100_0000 | (rn.sp()? << 5) | rd_sp()?;
     a.hash();
     if let Some(spec) = a.spec()? {
+        let mut buf = KeywordBuf::default();
+        let spec = buf.lowercase(spec);
         let Some(&(_, rtype, mut sh, allow_sh12)) = ADD_SPECS.iter().find(|e| e.0 == spec) else {
             return Err(format!("relocation operator `:{spec}:` is not valid here"));
         };
@@ -839,7 +841,7 @@ fn arith(a: &mut A, mut op: u32, s: u32, rd: Reg, rn: Reg, form: ArithForm) -> R
 }
 
 /// Logical group. `rd`/`rn` given as register numbers (31 handled by the caller).
-fn logic(a: &mut A, opc: u32, inv: u32, sf: u32, rd: Reg, rn: u32, tst: bool) -> R<Insn> {
+fn logic<'a>(a: &mut A<'_, 'a>, opc: u32, inv: u32, sf: u32, rd: Reg, rn: u32, tst: bool) -> R<Insn<'a>> {
     if let Some(rm) = a.try_reg() {
         if rm.sf() != sf {
             return Err("operand register widths do not match".to_string());
@@ -889,11 +891,11 @@ fn logic(a: &mut A, opc: u32, inv: u32, sf: u32, rd: Reg, rn: u32, tst: bool) ->
     w((sf << 31) | (opc << 29) | 0x1200_0000 | bits | (rn << 5) | rd)
 }
 
-fn bitfield(base: u32, sf: u32, immr: u32, imms: u32, rn: u32, rd: u32) -> R<Insn> {
+fn bitfield<'a>(base: u32, sf: u32, immr: u32, imms: u32, rn: u32, rd: u32) -> R<Insn<'a>> {
     w(base | (sf << 31) | (sf << 22) | (immr << 16) | (imms << 10) | (rn << 5) | rd)
 }
 
-fn mov(a: &mut A) -> R<Insn> {
+fn mov<'a>(a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let rd = a.reg_c()?;
     if !rd.is_gp() {
         return Err("`mov` needs general-purpose registers (use `fmov` for FP)".to_string());
@@ -938,12 +940,14 @@ fn mov(a: &mut A) -> R<Insn> {
     }
 }
 
-fn movw(a: &mut A, opc: u32) -> R<Insn> {
+fn movw<'a>(a: &mut A<'_, 'a>, opc: u32) -> R<Insn<'a>> {
     let rd = a.reg_c()?;
     let sf = rd.sf();
     let base = (sf << 31) | (opc << 29) | 0x1280_0000 | rd.zr()?;
     a.hash();
     if let Some(spec) = a.spec()? {
+        let mut buf = KeywordBuf::default();
+        let spec = buf.lowercase(spec);
         let Some(&(_, rtype, hw)) = MOVW_SPECS.iter().find(|e| e.0 == spec) else {
             return Err(format!("relocation operator `:{spec}:` is not valid here"));
         };
@@ -973,7 +977,7 @@ fn movw(a: &mut A, opc: u32) -> R<Insn> {
 }
 
 /// LSL/LSR/ASR/ROR with either a register or an immediate amount.
-fn shift(a: &mut A, kind: u32) -> R<Insn> {
+fn shift<'a>(a: &mut A<'_, 'a>, kind: u32) -> R<Insn<'a>> {
     let rd = a.reg_c()?;
     let rn = a.reg_c()?;
     same(rd, rn)?;
@@ -996,7 +1000,8 @@ fn shift(a: &mut A, kind: u32) -> R<Insn> {
 /// Prefetch operation: `#imm5` or `p{ld,li,st}l{1,2,3}{keep,strm}`.
 fn prefetch_op(a: &mut A) -> R<u32> {
     if let Some(Tok::Ident(s)) = a.p.peek() {
-        let s = s.to_ascii_lowercase();
+        let mut buf = KeywordBuf::default();
+        let s = buf.lowercase(s);
         let b = s.as_bytes();
         let ty = match s.get(..3) {
             Some("pld") => Some(0),
@@ -1021,7 +1026,7 @@ fn prefetch_op(a: &mut A) -> R<u32> {
 }
 
 /// Load/store of a single register.
-fn ldst(m: &str, a: &mut A) -> R<Insn> {
+fn ldst<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let (name, unscaled) = match m {
         "stur" => ("str", true),
         "ldur" => ("ldr", true),
@@ -1093,7 +1098,9 @@ fn ldst(m: &str, a: &mut A) -> R<Insn> {
         Addr::Pre(rn, imm) => w(0x3800_0c00 | common | imm9(imm)? | (rn.base()? << 5)),
         Addr::Post(rn, imm) => w(0x3800_0400 | common | imm9(imm)? | (rn.base()? << 5)),
         Addr::Sym(rn, spec, e) => {
-            let rtype = match (spec.as_str(), scale) {
+            let mut buf = KeywordBuf::default();
+            let spec = buf.lowercase(spec);
+            let rtype = match (spec.as_ref(), scale) {
                 ("lo12", 0) => 278,
                 ("lo12", 1) => 284,
                 ("lo12", 2) => 285,
@@ -1143,7 +1150,7 @@ fn ldst(m: &str, a: &mut A) -> R<Insn> {
 }
 
 /// LDP / STP / LDPSW.
-fn pair(m: &str, a: &mut A) -> R<Insn> {
+fn pair<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let rt = a.reg_c()?;
     let rt2 = a.reg_c()?;
     let load = m.starts_with("ld") as u32;
@@ -1180,7 +1187,7 @@ fn pair(m: &str, a: &mut A) -> R<Insn> {
 }
 
 /// FEAT_LS64, FEAT_LS64_V and FEAT_LS64_ACCDATA: a single 64-byte transfer.
-fn ls64(m: &str, a: &mut A) -> R<Insn> {
+fn ls64<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let base = match m {
         "ld64b" => 0xf83f_d000,
         "st64b" => 0xf83f_9000,
@@ -1236,7 +1243,7 @@ fn atomic_size(size: Option<u32>, regs: &[Reg]) -> R<u32> {
     }
 }
 
-fn excl(a: &mut A, base: u32, shape: u8, size: Option<u32>) -> R<Insn> {
+fn excl<'a>(a: &mut A<'_, 'a>, base: u32, shape: u8, size: Option<u32>) -> R<Insn<'a>> {
     let status = |a: &mut A| -> R<u32> {
         let rs = a.reg_c()?;
         if rs.is64() {
@@ -1273,7 +1280,8 @@ fn excl(a: &mut A, base: u32, shape: u8, size: Option<u32>) -> R<Insn> {
 }
 
 fn sysreg(a: &mut A) -> R<u32> {
-    let name = a.p.ident()?.to_ascii_lowercase();
+    let mut buf = KeywordBuf::default();
+    let name = buf.lowercase(a.p.ident()?);
     let field = |op0: u32, op1: u32, crn: u32, crm: u32, op2: u32| {
         (op0 << 19) | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5)
     };
@@ -1306,7 +1314,7 @@ fn fp_type(sz: u32) -> R<u32> {
     }
 }
 
-fn fmov(a: &mut A) -> R<Insn> {
+fn fmov<'a>(a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let rd = a.reg_c()?;
     if let Some(rn) = a.try_reg() {
         return match (rd.c, rn.c) {
@@ -1329,7 +1337,7 @@ fn fmov(a: &mut A) -> R<Insn> {
     };
     let v = match a.p.peek() {
         Some(Tok::Float(f)) => *f,
-        Some(Tok::Int(n)) => *n as f64,
+        Some(Tok::Int(n, _)) => *n as f64,
         _ => return Err(format!("floating-point immediate expected{}", a.p.near())),
     };
     a.p.i += 1;
@@ -1338,7 +1346,7 @@ fn fmov(a: &mut A) -> R<Insn> {
     w(0x1e20_1000 | ty | (imm8 << 13) | d)
 }
 
-fn enc(m: &str, a: &mut A) -> R<Insn> {
+fn enc<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     if let Some(res) = try_neon(m, a) {
         return res;
     }
@@ -1745,11 +1753,15 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             }
             let rtype = match a.spec()? {
                 None => 275,
-                Some(spec) => ADRP_SPECS
-                    .iter()
-                    .find(|e| e.0 == spec)
-                    .map(|e| e.1)
-                    .ok_or_else(|| format!("relocation operator `:{spec}:` is not valid here"))?,
+                Some(spec) => {
+                    let mut buf = KeywordBuf::default();
+                    let spec = buf.lowercase(spec);
+                    ADRP_SPECS
+                        .iter()
+                        .find(|e| e.0 == spec)
+                        .map(|e| e.1)
+                        .ok_or_else(|| format!("relocation operator `:{spec}:` is not valid here"))?
+                }
             };
             let e = a.label()?;
             Ok(Insn {
@@ -1779,7 +1791,7 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             let op = if a.p.at_end() {
                 0
             } else {
-                match a.p.ident()?.to_ascii_lowercase().as_str() {
+                match KeywordBuf::default().lowercase(a.p.ident()?).as_ref() {
                     "c" => 1,
                     "j" => 2,
                     "jc" => 3,
@@ -1799,7 +1811,8 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
                 }
                 15
             } else if let Some(Tok::Ident(s)) = a.p.peek() {
-                let l = s.to_ascii_lowercase();
+                let mut buf = KeywordBuf::default();
+                let l = buf.lowercase(s);
                 a.p.i += 1;
                 BARRIER
                     .iter()
@@ -1826,7 +1839,7 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
         "msr" => {
             // PSTATE fields take an immediate: `msr daifset, #imm`.
             if let Some(Tok::Ident(s)) = a.p.peek() {
-                let field = match s.to_ascii_lowercase().as_str() {
+                let field = match KeywordBuf::default().lowercase(s).as_ref() {
                     "spsel" => Some((0, 5, 1)),
                     "daifset" => Some((3, 6, 15)),
                     "daifclr" => Some((3, 7, 15)),
@@ -1863,7 +1876,8 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             let op1 = a.imm_in(0, 7, "op1")?;
             a.comma()?;
             let parse_creg = |a: &mut A, label: &str| -> R<u32> {
-                let s = a.p.ident()?.to_ascii_lowercase();
+                let mut buf = KeywordBuf::default();
+                let s = buf.lowercase(a.p.ident()?);
                 let n = s
                     .strip_prefix('c')
                     .and_then(|d| d.parse::<u32>().ok())
@@ -1891,8 +1905,9 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             w(base | (op1 << 16) | (crn << 12) | (crm << 8) | (op2 << 5) | rt)
         }
         "dc" => {
-            let op = a.p.ident()?.to_ascii_lowercase();
-            let (op1, crm, op2) = match op.as_str() {
+            let mut buf = KeywordBuf::default();
+            let op = buf.lowercase(a.p.ident()?);
+            let (op1, crm, op2) = match op.as_ref() {
                 "ivac" => (0, 6, 1),
                 "isw" => (0, 6, 2),
                 "csw" => (0, 10, 2),
@@ -1913,8 +1928,9 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             w(0xd508_7000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt.zr()?)
         }
         "ic" => {
-            let op = a.p.ident()?.to_ascii_lowercase();
-            let (op1, crm, op2, needs_reg) = match op.as_str() {
+            let mut buf = KeywordBuf::default();
+            let op = buf.lowercase(a.p.ident()?);
+            let (op1, crm, op2, needs_reg) = match op.as_ref() {
                 "ialluis" => (0, 1, 0, false),
                 "iallu" => (0, 5, 0, false),
                 "ivau" => (3, 5, 1, true),
@@ -1933,8 +1949,9 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             w(0xd508_7000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt)
         }
         "at" => {
-            let op = a.p.ident()?.to_ascii_lowercase();
-            let (op1, crm, op2) = match op.as_str() {
+            let mut buf = KeywordBuf::default();
+            let op = buf.lowercase(a.p.ident()?);
+            let (op1, crm, op2) = match op.as_ref() {
                 "s1e1r" => (0, 8, 0),
                 "s1e1w" => (0, 8, 1),
                 "s1e0r" => (0, 8, 2),
@@ -1957,8 +1974,9 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             w(0xd508_7000 | (op1 << 16) | (crm << 8) | (op2 << 5) | rt.zr()?)
         }
         "tlbi" => {
-            let op = a.p.ident()?.to_ascii_lowercase();
-            let (op1, crm, op2, needs_reg) = match op.as_str() {
+            let mut buf = KeywordBuf::default();
+            let op = buf.lowercase(a.p.ident()?);
+            let (op1, crm, op2, needs_reg) = match op.as_ref() {
                 "vmalle1is" => (0, 3, 0, false),
                 "vae1is" => (0, 3, 1, true),
                 "aside1is" => (0, 3, 2, true),
@@ -2007,7 +2025,7 @@ fn enc(m: &str, a: &mut A) -> R<Insn> {
             a.hash();
             match a.p.peek() {
                 Some(Tok::Float(f)) if *f == 0.0 => {}
-                Some(Tok::Int(0)) => {}
+                Some(Tok::Int(0, _)) => {}
                 _ => return Err("only #0.0 is allowed as an `fcmp` immediate".to_string()),
             }
             a.p.i += 1;
@@ -2153,7 +2171,8 @@ fn parse_v_num(head: &str) -> Option<u32> {
 }
 
 fn parse_vreg(s: &str) -> Option<VReg> {
-    let l = s.to_ascii_lowercase();
+    let mut buf = KeywordBuf::default();
+    let l = buf.lowercase(s);
     let (head, tail) = l.split_once('.')?;
     let n = parse_v_num(head)?;
     let arr = match tail {
@@ -2171,7 +2190,8 @@ fn parse_vreg(s: &str) -> Option<VReg> {
 }
 
 fn parse_velem_head(s: &str) -> Option<(u32, u32)> {
-    let l = s.to_ascii_lowercase();
+    let mut buf = KeywordBuf::default();
+    let l = buf.lowercase(s);
     let (head, tail) = l.split_once('.')?;
     let n = parse_v_num(head)?;
     let esize = match tail {
@@ -2220,7 +2240,7 @@ const NEON_SHARED: &[&str] = &[
     "fcvtms", "fcvtmu", "fcvtzs", "fcvtzu", "scvtf", "ucvtf", "mov", "fmov",
 ];
 
-fn try_neon(m: &str, a: &mut A) -> Option<R<Insn>> {
+fn try_neon<'a>(m: &str, a: &mut A<'_, 'a>) -> Option<R<Insn<'a>>> {
     if NEON_ONLY.contains(&m) {
         return Some(enc_neon(m, a));
     }
@@ -2341,7 +2361,7 @@ impl A<'_, '_> {
     fn eat_fp_zero_imm(&mut self) -> R<()> {
         self.hash();
         match self.p.peek() {
-            Some(Tok::Int(0)) => {
+            Some(Tok::Int(0, _)) => {
                 self.p.i += 1;
                 Ok(())
             }
@@ -2484,7 +2504,7 @@ fn neon_imm5(esize: u32, idx: u32) -> u32 {
 }
 
 /// Modified immediate encoder for `movi`, `mvni`, `orr`, `bic`.
-fn neon_mod_imm(m: &str, a: &mut A, vd: VReg) -> R<Insn> {
+fn neon_mod_imm<'a>(m: &str, a: &mut A<'_, 'a>, vd: VReg) -> R<Insn<'a>> {
     let q = vd.arr.q();
     let op = (m == "mvni" || m == "bic") as u32;
     let is_logic = m == "orr" || m == "bic";
@@ -2513,8 +2533,9 @@ fn neon_mod_imm(m: &str, a: &mut A, vd: VReg) -> R<Insn> {
     let mut shift_kind = "lsl";
     let mut shift = 0i64;
     if a.p.eat(",") {
-        let kw = a.p.ident()?.to_ascii_lowercase();
-        shift_kind = match kw.as_str() {
+        let mut buf = KeywordBuf::default();
+        let kw = buf.lowercase(a.p.ident()?);
+        shift_kind = match kw.as_ref() {
             "lsl" => "lsl",
             "msl" if !is_logic => "msl",
             _ => return Err(format!("invalid shift `{kw}` for `{m}`")),
@@ -2540,7 +2561,7 @@ fn neon_mod_imm(m: &str, a: &mut A, vd: VReg) -> R<Insn> {
 
 /// Encode integer multiply / multiply-accumulate (`mul`, `mla`, `mls`, `sqdmulh`, `sqrdmulh`)
 /// in both 3-vector and vector-by-element forms.
-fn neon_int_mul(m: &str, a: &mut A) -> R<Insn> {
+fn neon_int_mul<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let vd = a.vreg_c()?;
     let vn = a.vreg_c()?;
     let arr = same_arr2(vd, vn)?;
@@ -2590,7 +2611,7 @@ fn neon_int_mul(m: &str, a: &mut A) -> R<Insn> {
 }
 
 /// Encode FP multiply / FMA (`fmul`, `fmla`, `fmls`) in both 3-vector and vector-by-element forms.
-fn neon_fp_mul(m: &str, a: &mut A) -> R<Insn> {
+fn neon_fp_mul<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let vd = a.vreg_c()?;
     let vn = a.vreg_c()?;
     let arr = same_arr2(vd, vn)?;
@@ -2627,7 +2648,7 @@ fn neon_fp_mul(m: &str, a: &mut A) -> R<Insn> {
 }
 
 /// Structure loads/stores (`ld1`/`st1`, `ld1r`, `ld2`/`st2`, `ld3`/`st3`, `ld4`/`st4`).
-fn neon_ldst_struct(m: &str, a: &mut A) -> R<Insn> {
+fn neon_ldst_struct<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     let load = m.starts_with("ld") as u32;
     let rep = m == "ld1r";
     // Check single-structure element form `{ vT.<b|h|s|d> }[idx]` for `ld1`/`st1`.
@@ -2741,7 +2762,7 @@ fn neon_struct_addr(a: &mut A, expected_bytes: i64) -> R<(u32, Option<u32>)> {
     Ok((base, Some(31)))
 }
 
-fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
+fn enc_neon<'a>(m: &str, a: &mut A<'_, 'a>) -> R<Insn<'a>> {
     // Scalar 64-bit SIMD `add d0, d1, d2` / `sub d0, d1, d2` / `neg d0, d1` / `abs d0, d1`.
     if matches!(m, "add" | "sub" | "neg" | "abs")
         && let Some(Tok::Ident(s0)) = a.p.peek()
@@ -2841,7 +2862,7 @@ fn enc_neon(m: &str, a: &mut A) -> R<Insn> {
         };
         let val = match a.p.peek() {
             Some(Tok::Float(f)) => *f,
-            Some(Tok::Int(n)) => *n as f64,
+            Some(Tok::Int(n, _)) => *n as f64,
             _ => return Err(format!("floating-point immediate expected{}", a.p.near())),
         };
         a.p.i += 1;
