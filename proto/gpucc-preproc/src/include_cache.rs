@@ -40,10 +40,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use crate::cond_dyck::{CondError, CondMaskMonoid, build_cond_jump_table};
 use crate::expr_eval::{IfEvalEnv, eval_if_tokens};
 use crate::macro_expand::{
-    DirectiveKind, ExpandContext, FileId, IncludeHeaderSpec, LogicalItem, MacroDef, MacroExpander,
-    MacroKind, MacroTable, PpToken, PpTokenKind, PreprocError, PreprocWarning, dump_macros_dm,
-    extract_header_spec_from_expanded, parse_cli_define, render_tokens_to_text,
-    slice_logical_items, unquote_string_lit,
+    DirectiveKind, ExpandContext, FileId, IncludeHeaderSpec, LiteralSplices, LogicalItem, MacroDef,
+    MacroExpander, MacroKind, MacroTable, PpToken, PpTokenKind, PreprocError, PreprocWarning,
+    TokenLocation, dump_macros_dm, extract_header_spec_from_expanded, parse_cli_define,
+    render_tokens_to_text, slice_with_splices,
 };
 use crate::predefs::{
     DEFAULT_CUDA_VERSION, LangMode, PredefOptions, PreprocTarget, build_predefined_macros_with,
@@ -418,6 +418,7 @@ impl PreprocConfig {
 pub struct CachedHeaderUnit {
     pub digest: ContentDigest128,
     pub items: Vec<LogicalItem>,
+    literal_splices: LiteralSplices,
     pub cond_monoid: CondMaskMonoid,
     pub cond_validation: Result<(), CondError>,
     pub cond_jump_table: Vec<Option<usize>>,
@@ -679,7 +680,8 @@ fn build_cached_header_unit(
     bytes: &[u8],
     file_label: &str,
 ) -> Result<CachedHeaderUnit, PreprocError> {
-    let (items, cond_dirs) = slice_logical_items(bytes, file_label)?;
+    let mut literal_splices = LiteralSplices::default();
+    let (items, cond_dirs) = slice_with_splices(bytes, file_label, &mut literal_splices)?;
 
     let (cond_monoid, cond_validation, cond_jump_table) =
         match build_cond_jump_table(items.len(), &cond_dirs) {
@@ -704,6 +706,7 @@ fn build_cached_header_unit(
     Ok(CachedHeaderUnit {
         digest,
         items,
+        literal_splices,
         cond_monoid,
         cond_validation,
         cond_jump_table,
@@ -897,6 +900,8 @@ pub struct SourceFileEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFileTable {
     entries: Vec<SourceFileEntry>,
+    /// Token-relative offsets of physical line continuations removed by phase two.
+    pub(crate) literal_splices: FxHashMap<TokenLocation, Vec<u32>>,
     index_by_key: FxHashMap<(String, Option<PathBuf>, bool), FileId>,
 }
 
@@ -922,6 +927,7 @@ impl SourceFileTable {
         );
         Self {
             entries: vec![synthetic],
+            literal_splices: FxHashMap::default(),
             index_by_key,
         }
     }
@@ -1752,9 +1758,20 @@ impl TuSession {
         let mut force_newline = !self.output_tokens.is_empty();
         self.expander
             .expand_tokens_into(raw_code, &mut exp_ctx, |mut tok| {
+                let physical = (tok.line, tok.col);
                 tok.file_id = frame.file_id;
-                tok.line = ((tok.line as i64) + frame.line_delta).max(1) as u32;
+                tok.line =
+                    ((tok.line as i64) + frame.line_delta).clamp(1, i64::from(u32::MAX)) as u32;
                 tok.is_system_header = frame.is_system;
+                if matches!(
+                    tok.kind,
+                    PpTokenKind::StringLit(_) | PpTokenKind::CharLit(_)
+                ) && let Some(splices) = frame.unit.literal_splices.get(&physical)
+                {
+                    self.file_table
+                        .literal_splices
+                        .insert(tok.location(), splices.clone());
+                }
                 tok.starts_line |= std::mem::take(&mut force_newline);
                 self.output_tokens.push(tok);
             })?;
@@ -2129,14 +2146,17 @@ impl TuSession {
                                 message: msg.clone(),
                             });
                         }
-                        DirectiveKind::Line(line_toks) => {
+                        DirectiveKind::Line(line_toks) | DirectiveKind::LineMarker(line_toks) => {
+                            let standard = matches!(kind, DirectiveKind::Line(_));
                             let logical_file_snapshot = top.logical_file.clone();
                             let line_delta_snapshot = top.line_delta;
                             let parent_dir = top.physical_path.parent().map(Path::to_path_buf);
                             let is_sys = top.is_system;
                             let s_idx = top.search_idx;
 
-                            let expanded = {
+                            let expanded = if !standard {
+                                line_toks.clone()
+                            } else {
                                 let search_dirs = &self.search_dirs;
                                 let cache = &self.cache;
                                 let mut noop = || {};
@@ -2161,54 +2181,16 @@ impl TuSession {
                                 self.expander.expand_tokens(line_toks, &mut exp_ctx)?
                             };
 
-                            let Some(num_tok) = expanded.first() else {
-                                return Err(PreprocError::InvalidDirective {
-                                    file: logical_file_snapshot,
-                                    line: eff_line,
-                                    message: "missing line number in `#line` directive".to_string(),
-                                });
-                            };
-                            if expanded.len() > 2 {
-                                return Err(PreprocError::InvalidDirective {
-                                    file: logical_file_snapshot,
-                                    line: eff_line,
-                                    message: format!(
-                                        "unexpected extra token `{}` at end of `#line` directive",
-                                        expanded[2].spelling()
-                                    ),
-                                });
-                            }
-                            let new_line: u32 = match &num_tok.kind {
-                                PpTokenKind::PpNumber(digits)
-                                    if digits.bytes().all(|b| b.is_ascii_digit()) =>
-                                {
-                                    digits.parse::<u32>().ok().filter(|&n| n >= 1)
-                                }
-                                _ => None,
-                            }
-                            .ok_or_else(|| PreprocError::InvalidDirective {
-                                file: logical_file_snapshot.clone(),
+                            let (new_line, name, system) = crate::norm::line_control(
+                                &expanded, standard, is_sys,
+                            )
+                            .map_err(|message| PreprocError::InvalidDirective {
+                                file: logical_file_snapshot,
                                 line: eff_line,
-                                message: format!(
-                                    "invalid line number `{}` in `#line` directive",
-                                    num_tok.spelling()
-                                ),
+                                message,
                             })?;
-
-                            let top = frame_stack.last_mut().unwrap();
-                            if let Some(file_tok) = expanded.get(1) {
-                                let unquoted = match &file_tok.kind {
-                                    PpTokenKind::StringLit(s) => unquote_c_string_unescape(s),
-                                    _ => None,
-                                }
-                                .ok_or_else(|| PreprocError::InvalidDirective {
-                                    file: logical_file_snapshot,
-                                    line: eff_line,
-                                    message: format!(
-                                        "expected narrow filename string literal in `#line`, found `{}`",
-                                        file_tok.spelling()
-                                    ),
-                                })?;
+                            if let Some(unquoted) = name {
+                                top.is_system = system;
                                 top.logical_file = unquoted;
                                 top.file_id = self.file_table.intern(
                                     &top.logical_file,
@@ -2465,28 +2447,4 @@ fn has_incomplete_fn_macro_call(pending: &[PpToken], macros: &MacroTable) -> boo
         i += 1;
     }
     false
-}
-
-fn unquote_c_string_unescape(raw: &str) -> Option<String> {
-    let inner = unquote_string_lit(raw)?;
-    let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('"') => out.push('"'),
-                Some('\\') => out.push('\\'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    Some(out)
 }

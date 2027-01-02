@@ -22,6 +22,12 @@ pub struct ByteSourceMap {
 
 impl ByteSourceMap {
     fn record(&mut self, offset: u32, loc: TokenLocation) {
+        if let Some((start, prev)) = self.runs.last_mut()
+            && *start == offset
+        {
+            *prev = loc;
+            return;
+        }
         if let Some(&(start, prev)) = self.runs.last()
             && prev.file_id == loc.file_id
             && prev.line == loc.line
@@ -72,11 +78,23 @@ impl ByteSourceMap {
     }
 }
 
+/// Physical parse-wave storage. Only the renderer can create it; readers can
+/// never truncate or overwrite the initialized look-ahead bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaddedBytes(Vec<u8>);
+
+impl std::ops::Deref for PaddedBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedSourceBuffer {
     /// Includes the initialized tail. Pass `as_bytes()` rather than the tail
     /// to `gpu_parse_frontend_wave`; neither accessor allocates or clones.
-    pub bytes: Vec<u8>,
+    pub bytes: PaddedBytes,
     pub source_map: ByteSourceMap,
     pub top_level_asms: Vec<String>,
     pub asm_symbol_renames: FxHashMap<String, String>,
@@ -86,7 +104,7 @@ pub struct NormalizedSourceBuffer {
 impl NormalizedSourceBuffer {
     pub const PADDING: usize = 16;
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.source_map.len as usize]
+        &self.bytes[..self.bytes.len() - Self::PADDING]
     }
     pub fn padded_bytes(&self) -> &[u8] {
         &self.bytes
@@ -185,27 +203,52 @@ impl<'a> Plan<'a> {
         token.starts_line = origin.starts_line;
         self.add(token, origin.location());
     }
-    fn render(&self, map: &mut ByteSourceMap) -> Result<Vec<u8>, String> {
+    fn render(&self, map: &mut ByteSourceMap) -> Result<PaddedBytes, String> {
         let mut bytes = Vec::with_capacity(self.order.len() * 5 + NormalizedSourceBuffer::PADDING);
+        let literal_splices = std::mem::take(&mut map.files.literal_splices);
         let mut prev: Option<&PpToken> = None;
         for &id in &self.order {
             let tok = self.token(id);
             if let Some(p) = prev {
                 if tok.starts_line {
                     bytes.push(b'\n');
-                } else if tok.leading_space
-                    || tokens_would_fuse(p, tok)
-                    || matches!(
-                        (p.spelling(), tok.spelling().as_bytes().first()),
-                        ("<", Some(b':' | b'%')) | (":" | "%", Some(b'>'))
-                    )
-                {
+                } else if tok.leading_space || tokens_would_fuse(p, tok) {
                     bytes.push(b' ');
                 }
             }
             let offset = u32::try_from(bytes.len())
                 .map_err(|_| "normalized TU exceeds 32-bit byte offsets")?;
-            map.record(offset, tok.location());
+            let mut loc = tok.location();
+            map.record(offset, loc);
+            // A C++ raw string is a single pp-token, even across physical
+            // newlines. Start a fresh byte-column run inside the token.
+            if matches!(
+                tok.kind,
+                PpTokenKind::StringLit(_) | PpTokenKind::CharLit(_)
+            ) && let Some(splices) = literal_splices.get(&loc)
+                && splices
+                    .last()
+                    .is_some_and(|&last| (last as usize) < tok.spelling().len())
+            {
+                for &at in splices {
+                    loc.line = loc.line.saturating_add(1);
+                    loc.col = 1;
+                    map.record(
+                        offset
+                            .checked_add(at)
+                            .ok_or("normalized TU exceeds 32-bit byte offsets")?,
+                        loc,
+                    );
+                }
+            } else if let PpTokenKind::StringLit(raw) = &tok.kind {
+                for (i, _) in raw.match_indices('\n') {
+                    loc.line = loc.line.saturating_add(1);
+                    loc.col = 1;
+                    let next = u32::try_from(bytes.len() + i + 1)
+                        .map_err(|_| "normalized TU exceeds 32-bit byte offsets")?;
+                    map.record(next, loc);
+                }
+            }
             bytes.extend_from_slice(tok.spelling().as_bytes());
             prev = Some(tok);
         }
@@ -217,7 +260,7 @@ impl<'a> Plan<'a> {
             .try_into()
             .map_err(|_| "normalized TU exceeds 32-bit byte offsets")?;
         bytes.resize(bytes.len() + NormalizedSourceBuffer::PADDING, 0);
-        Ok(bytes)
+        Ok(PaddedBytes(bytes))
     }
 }
 
@@ -303,6 +346,11 @@ pub fn decode_c_string_literal(lit: &str) -> String {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             i += 1;
             match bytes[i] {
+                b'a' => out.push('\x07'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'v' => out.push('\x0b'),
+                b'e' | b'E' => out.push('\x1b'),
                 b'n' => out.push('\n'),
                 b't' => out.push('\t'),
                 b'r' => out.push('\r'),
@@ -388,11 +436,62 @@ fn find_matching_close(
     None
 }
 
+/// Shared by the token stream and the already-preprocessed input path.
+/// Unlike #line, a GNU linemarker is not macro-expanded and can carry flags.
+pub(crate) fn line_control(
+    args: &[PpToken],
+    standard: bool,
+    system: bool,
+) -> Result<(u32, Option<String>, bool), String> {
+    let Some(number) = args.first() else {
+        return Err("missing line number in `#line` directive".into());
+    };
+    let line = number
+        .spelling()
+        .parse::<u32>()
+        .ok()
+        .filter(|&n| (n > 0 || !standard) && matches!(number.kind, PpTokenKind::PpNumber(_)))
+        .ok_or_else(|| {
+            format!(
+                "invalid line number `{}` in `#line` directive",
+                number.spelling()
+            )
+        })?;
+    if standard && args.len() > 2 {
+        return Err(format!(
+            "unexpected extra token `{}` at end of `#line` directive",
+            args[2].spelling()
+        ));
+    }
+    let Some(file) = args.get(1) else {
+        return Ok((line, None, system));
+    };
+    if !matches!(file.kind, PpTokenKind::StringLit(_)) || !file.spelling().starts_with('"') {
+        return Err(format!(
+            "expected narrow filename string literal in `#line`, found `{}`",
+            file.spelling()
+        ));
+    }
+    let flags = &args[2..];
+    if let Some(flag) = flags
+        .iter()
+        .find(|f| !matches!(f.spelling(), "1" | "2" | "3" | "4"))
+    {
+        return Err(format!("invalid GNU linemarker flag `{}`", flag.spelling()));
+    }
+    let system = if standard {
+        system
+    } else {
+        flags.iter().any(|f| f.spelling() == "3")
+    };
+    Ok((line, Some(decode_c_string_literal(file.spelling())), system))
+}
+
 fn lex_preprocessed_text(
     raw_text: &str,
     file_label: &str,
 ) -> Result<(Vec<PpToken>, SourceFileTable), String> {
-    let mut tokens = lex_tokens_from_str(raw_text, file_label)
+    let (mut tokens, mut splices) = crate::macro_expand::lex_with_splices(raw_text, file_label)
         .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
     let mut files = SourceFileTable::new();
     let mut file_id = files.intern(file_label, None, false, None);
@@ -401,35 +500,47 @@ fn lex_preprocessed_text(
     // lines, not strings or `#` tokens in the middle of a line.
     for line in tokens.chunk_by_mut(|_, next| !next.starts_line) {
         let mut directive = false;
-        if let [hash, keyword, ..] = line
+        if let [hash, keyword, ..] = &*line
             && hash.is_punct("#")
         {
             directive = is_ident(keyword, "pragma");
             let standard = is_ident(keyword, "line");
             let args = if standard { &line[2..] } else { &line[1..] };
-            if let Some(number) = args.first()
-                && let PpTokenKind::PpNumber(raw) = &number.kind
-                && let Ok(next_line) = raw.parse::<u32>()
-            {
-                // Both `#line 42 "foo"` and `# 42 "foo" 1 3` refer to the *next*
-                // physical line. GNU flag 3 denotes a system header.
-                let last = line.last().unwrap().line;
+            if standard || matches!(keyword.kind, PpTokenKind::PpNumber(_)) {
+                let (next_line, name, system) =
+                    line_control(args, standard, files.is_system_header(file_id)).map_err(
+                        |msg| {
+                            format!(
+                                "{}:{}:{}: {msg}",
+                                files.logical_name(file_id),
+                                i64::from(hash.line) + delta,
+                                hash.col
+                            )
+                        },
+                    )?;
+                let last = line.last().unwrap();
+                let last = last.line.saturating_add(
+                    splices
+                        .get(&(last.line, last.col))
+                        .map_or(0, |s| s.len() as u32),
+                );
                 delta = i64::from(next_line) - i64::from(last) - 1;
-                if let Some(PpTokenKind::StringLit(name)) = args.get(1).map(|t| &t.kind) {
-                    let system = if standard {
-                        files.is_system_header(file_id)
-                    } else {
-                        args[2..].iter().any(|t| t.spelling() == "3")
-                    };
-                    file_id = files.intern(&decode_c_string_literal(name), None, system, None);
+                if let Some(name) = name {
+                    file_id = files.intern(&name, None, system, None);
                 }
                 directive = true;
             }
         }
         for tok in line {
+            let physical = (tok.line, tok.col);
             tok.file_id = file_id;
             tok.is_system_header = files.is_system_header(file_id);
             tok.line = (i64::from(tok.line) + delta).clamp(1, i64::from(u32::MAX)) as u32;
+            if !splices.is_empty()
+                && let Some(offsets) = splices.remove(&physical)
+            {
+                files.literal_splices.insert(tok.location(), offsets);
+            }
             // Consume line markers in the same directive pass as pragmas, before rendering.
             tok.pragma_line = directive;
         }
@@ -638,6 +749,8 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
                     let mut c1 = t.clone();
                     c1.kind = PpTokenKind::Punct(":".to_string());
                     let mut c2 = c1.clone();
+                    c2.col = c2.col.saturating_add(1);
+                    c2.starts_line = false;
                     c2.leading_space = false;
                     expanded_inner.push(c1);
                     expanded_inner.push(c2);
@@ -669,6 +782,7 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
 
     let mut sym_names: Vec<(String, usize)> = Vec::new();
     let mut operand_ordinal = 0usize;
+    let mut outputs = 0;
     let mut stripped_tail: Vec<PpToken> = Vec::with_capacity(inner.len() - pos);
 
     for (sec_idx, &cpos) in colon_positions.iter().enumerate() {
@@ -700,7 +814,7 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
                     }
                 }
                 if at_end || is_comma {
-                    let op_toks = &sec_slice[seg_s..k];
+                    let mut op_toks = &sec_slice[seg_s..k];
                     if op_toks.len() >= 4
                         && op_toks[0].is_punct("[")
                         && let PpTokenKind::Ident(sname) = &op_toks[1].kind
@@ -712,10 +826,42 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
                             ));
                         }
                         sym_names.push((sname.clone(), operand_ordinal));
-                        stripped_tail.extend_from_slice(&op_toks[3..]);
-                    } else {
-                        stripped_tail.extend_from_slice(op_toks);
+                        op_toks = &op_toks[3..];
                     }
+                    if sec_idx == 0 {
+                        outputs += 1;
+                    } else if let Some((constraint, rest)) = op_toks.split_first()
+                        && let PpTokenKind::StringLit(lit) = &constraint.kind
+                        && lit.contains('[')
+                    {
+                        // Matching constraints can name an output as well:
+                        // after removing `[dst]`, `"[dst]"` must become `"0"`.
+                        let decoded = decode_c_string_literal(lit);
+                        let mut tail = decoded.as_str();
+                        let mut fixed = String::new();
+                        while let Some((prefix, rest)) = tail.split_once('[') {
+                            let (name, after) = rest
+                                .split_once(']')
+                                .ok_or("unterminated symbolic inline asm constraint")?;
+                            let Some((_, ord)) =
+                                sym_names.iter().find(|(n, i)| n == name && *i < outputs)
+                            else {
+                                return Err(format!(
+                                    "undefined symbolic inline asm output `[{name}]`"
+                                ));
+                            };
+                            fixed.push_str(prefix);
+                            fixed.push_str(&ord.to_string());
+                            tail = after;
+                        }
+                        fixed.push_str(tail);
+                        stripped_tail.push(PpToken {
+                            kind: mk_str_lit(&fixed, false).kind,
+                            ..constraint.clone()
+                        });
+                        op_toks = rest;
+                    }
+                    stripped_tail.extend_from_slice(op_toks);
                     operand_ordinal += 1;
                     if is_comma {
                         stripped_tail.push(sec_slice[k].clone());
@@ -726,10 +872,6 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
         } else {
             stripped_tail.extend_from_slice(sec_slice);
         }
-    }
-
-    if sym_names.is_empty() {
-        return Ok(inner.to_vec());
     }
 
     // Rewrite `%[name]` and `%<mod>[name]` inside `template` to `%<idx>` / `%<mod><idx>`.
@@ -773,6 +915,9 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
         ci += 1;
     }
 
+    if sym_names.is_empty() {
+        return Ok(inner.to_vec());
+    }
     let mut rebuilt = Vec::with_capacity(1 + stripped_tail.len());
     rebuilt.push(PpToken {
         kind: mk_str_lit(&new_tmpl, false).kind,
@@ -994,11 +1139,13 @@ fn keyword(name: &str, lang: LangMode, target: PreprocTarget) -> Option<&'static
         }
         "__real" => "__real__",
         "__imag" => "__imag__",
-        "__builtin_va_list" if !lang.is_cxx() => match target {
+        "__builtin_va_list" => match target {
             PreprocTarget::AArch64Linux => "__gpucc_aarch64_va_list",
             _ => "__gpucc_x86_64_va_list",
         },
-        "_Float16" | "_Float32" => "float",
+        // _Float16, binary128 and x87 long double have distinct ABIs.
+        // Leave non-equivalent extended types to the typed frontend.
+        "_Float32" => "float",
         "_Float64" | "_Float32x" => "double",
         "__int128_t" => "__int128",
         _ => return None,
@@ -1012,8 +1159,10 @@ fn mode_word(mode: &str) -> Result<&'static str, String> {
         "SI" => "int",
         "DI" | "word" | "pointer" => "long",
         "TI" => "__int128",
-        "HF" | "SF" => "float",
-        "DF" | "XF" | "TF" | "KF" => "double",
+        "HF" => "_Float16",
+        "SF" => "float",
+        "DF" => "double",
+        "TF" => "_Float128",
         other => return Err(format!("unsupported GNU mode `{other}`")),
     })
 }
@@ -1021,7 +1170,7 @@ fn mode_word(mode: &str) -> Result<&'static str, String> {
 impl Plan<'_> {
     // Replace only base type specifiers, not e.g. integer tokens inside
     // aligned(...), the bounds of a parameter or an earlier record body.
-    fn mode(&mut self, start: usize, word: &'static str) -> bool {
+    fn mode(&mut self, start: usize, word: &'static str, target: PreprocTarget) -> bool {
         let mut sign = None;
         let mut widths = Vec::new();
         let mut depth = 0usize;
@@ -1030,13 +1179,20 @@ impl Plan<'_> {
                 "(" | "[" | "{" => depth += 1,
                 ")" | "]" | "}" => depth = depth.saturating_sub(1),
                 "unsigned" | "signed" if depth == 0 => sign = Some(i),
+                // mode(pointer) on a pointer does not change its pointee.
+                "*" if depth == 0 => return word == "long",
                 "char" | "int" | "short" | "long" | "__int128" | "float" | "double"
+                | "_Float16" | "_Float128"
                     if depth == 0 =>
                 {
                     widths.push(i)
                 }
                 _ => {}
             }
+        }
+        let float = |s: &str| matches!(s, "float" | "double" | "_Float16" | "_Float128");
+        if float(word) != widths.iter().any(|&i| float(self[i].spelling())) {
+            return false;
         }
         let Some(&first) = widths.first() else {
             if let Some(index) = sign {
@@ -1052,9 +1208,12 @@ impl Plan<'_> {
         let loc = self[first].location();
         let mut token = mk_ident(word, self[first].leading_space);
         token.starts_line = self[first].starts_line;
-        if word == "char" && sign.is_none() {
-            // Plain char is unsigned on AArch64. QI on int is signed.
-            token.kind = PpTokenKind::Ident("signed".into());
+        let unsigned_char = self[first].spelling() == "char" && target.char_is_unsigned();
+        if (word == "char" || unsigned_char) && sign.is_none() {
+            // QI on int is signed. On AArch64 a mode conversion from
+            // plain char instead preserves that type's unsignedness.
+            token.kind =
+                PpTokenKind::Ident(if unsigned_char { "unsigned" } else { "signed" }.into());
             let extra = self.generate(mk_ident(word, true), loc);
             self.order.insert(first + 1, extra);
         }
@@ -1101,13 +1260,16 @@ impl Plan<'_> {
                     let Some([name]) = args else {
                         return Err("expected one GNU mode".into());
                     };
-                    mode = Some(mode_word(name.spelling())?);
+                    let word = mode_word(name.spelling())?;
+                    if mode.replace(word).is_some_and(|old| old != word) {
+                        return Err("conflicting GNU modes".into());
+                    }
                     continue;
                 }
                 "section" | "alias" | "visibility" | "symver" => {
                     let value = args
                         .and_then(decode_attr_string_tokens)
-                        .filter(|s| !s.is_empty())
+                        .filter(|s| !s.is_empty() && !s.contains('\0'))
                         .ok_or_else(|| format!("`{canon}` requires a nonempty string argument"))?;
                     if canon == "visibility"
                         && !matches!(
@@ -1216,7 +1378,20 @@ fn module_asm(
         return;
     }
     let mut rest = String::new();
-    for line in asm.split_inclusive(['\n', ';']) {
+    // GAS string directives may themselves contain `; .symver ...;`.
+    // Do not steal an apparent directive from inside a quoted operand.
+    let mut quoted = false;
+    let mut escape = false;
+    for line in asm.split_inclusive(|ch| {
+        if escape {
+            escape = false;
+        } else if ch == '\\' {
+            escape = true;
+        } else if ch == '"' {
+            quoted = !quoted;
+        }
+        !quoted && matches!(ch, '\n' | ';')
+    }) {
         if let Some(tail) = line
             .trim_end_matches(['\n', ';'])
             .trim()
@@ -1262,7 +1437,11 @@ fn normalize(
     let mut scope_start = 0;
     let mut depth = 0usize;
     let mut pinned = false;
+    // Each parameter/type-id owns its own base type. Never let a nested
+    // __mode__ rewrite an enclosing declarator (notably a return type).
+    let mut mode_start = 0;
     let mut pending_mode = None;
+    let mut mode_parents = Vec::new();
     let mut cxx_aliases = FxHashSet::default();
     let mut i = 0;
     while let Some(tok) = tokens.get(i) {
@@ -1298,26 +1477,51 @@ fn normalize(
             None
         };
         if let Some((end, close)) = attr {
+            let pos = plan.order.len();
             let body = operand_tokens(&tokens[i + 2..end], from_text, &map)?;
-            if let Some(mode) = plan.attributes(&body, start, loc).map_err(at)? {
-                pending_mode = Some(mode);
+            if let Some(mode) = plan.attributes(&body, start, loc).map_err(at)?
+                && pending_mode
+                    .replace((mode, loc, pos))
+                    .is_some_and(|(old, _, _)| old != mode)
+            {
+                return Err(at("conflicting GNU modes".into()));
             }
             i = close + 1;
             continue;
         }
         if is_any_asm_kw(tok) {
-            let volatile = tokens.get(i + 1).is_some_and(is_any_volatile_kw);
-            let open = i + 1 + usize::from(volatile);
-            if tokens.get(open).is_some_and(|t| is_ident(t, "goto")) {
-                return Err(at("unsupported `asm goto` statement".into()));
+            let mut open = i + 1;
+            let mut volatile = None;
+            let mut inline = false;
+            while let Some(qualifier) = tokens.get(open) {
+                if is_any_volatile_kw(qualifier) {
+                    if volatile.replace(qualifier).is_some() {
+                        return Err(at("duplicate volatile asm qualifier".into()));
+                    }
+                } else if matches!(
+                    qualifier.as_ident(),
+                    Some("inline" | "__inline" | "__inline__")
+                ) {
+                    if inline {
+                        return Err(at("duplicate inline asm qualifier".into()));
+                    }
+                    inline = true;
+                } else if is_ident(qualifier, "goto") {
+                    return Err(at("unsupported `asm goto` statement".into()));
+                } else {
+                    break;
+                }
+                open += 1;
             }
             let close = find_matching_close(tokens, open, "(", ")")
                 .ok_or_else(|| at("malformed asm statement".into()))?;
             let inner = operand_tokens(&tokens[open + 1..close], from_text, &map)?;
             let decl_scope = !braces.contains(&Brace::Block) && depth == 0;
-            let local_extern = tokens
-                .get(scope_start)
-                .is_some_and(|t| is_ident(t, "extern"));
+            // Look through leading attributes and linemarkers. The last
+            // statement boundary, not just the first raw token, matters.
+            let local_extern = !decl_scope
+                && depth == 0
+                && (start..plan.order.len()).any(|k| is_ident(&plan[k], "extern"));
             let mut next = close + 1;
             if decl_scope && plan.order.len() == start {
                 let asm = decode_attr_string_tokens(&inner)
@@ -1327,10 +1531,11 @@ fn normalize(
                     next += 1;
                 }
                 start = plan.order.len();
+                mode_start = start;
                 scope_start = next;
             } else if decl_scope || local_extern {
-                if volatile {
-                    return Err(at("volatile asm label on declaration".into()));
+                if volatile.is_some() || inline {
+                    return Err(at("qualified asm label on declaration".into()));
                 }
                 let label = decode_attr_string_tokens(&inner)
                     .ok_or_else(|| at("malformed asm label".into()))?;
@@ -1375,12 +1580,12 @@ fn normalize(
                     cxx_asm_symbol_renames.push((name, label.into()));
                 }
             } else {
-                if pinned && !volatile {
+                if pinned && volatile.is_none() {
                     return Err(at("unsupported local pinned register variable".into()));
                 }
                 plan.replace(tok, "asm");
-                if volatile {
-                    plan.replace(&tokens[i + 1], "volatile");
+                if let Some(qualifier) = volatile {
+                    plan.replace(qualifier, "volatile");
                 }
                 plan.order.push(open as u32);
                 for t in normalize_inline_asm_symbolic_operands(&inner).map_err(at)? {
@@ -1395,28 +1600,6 @@ fn normalize(
             match name {
                 "__extension__" | "register" | "_Noreturn" => {
                     pinned |= name == "register" && depth == 0;
-                    i += 1;
-                    continue;
-                }
-                "typeof" | "__typeof" | "__typeof__"
-                    if tokens.get(i + 1..i + 4).is_some_and(|t| {
-                        t[0].is_punct("(") && is_ident(&t[1], "nullptr") && t[2].is_punct(")")
-                    }) =>
-                {
-                    plan.replace(tok, "void");
-                    plan.add(mk_punct("*", true), loc);
-                    i += 4;
-                    continue;
-                }
-                "__builtin_va_list" if lang.is_cxx() => {
-                    plan.replace(tok, "void");
-                    plan.add(mk_punct("*", true), loc);
-                    i += 1;
-                    continue;
-                }
-                "_Float64x" | "_Float128" | "_Float128x" | "__float128" => {
-                    plan.replace(tok, "long");
-                    plan.add(mk_ident("double", true), loc);
                     i += 1;
                     continue;
                 }
@@ -1474,18 +1657,58 @@ fn normalize(
                 continue;
             }
         }
-        if depth == 0
-            && (tok.is_punct("=") || tok.is_punct("{") || tok.is_punct(";") || tok.is_punct(","))
-            && let Some(mode) = pending_mode.take()
-            && !plan.mode(start, mode)
-        {
-            return Err(at("GNU mode requires an arithmetic declaration".into()));
+        let boundary = matches!(tok.spelling(), "=" | "{" | ";" | "," | ")" | "]" | "}");
+        if boundary && let Some((mode, origin, pos)) = pending_mode.take() {
+            // `int a __attribute__((mode(QI))), b;` changes only a. A
+            // rewrite of the common base here would silently shrink b too.
+            if depth == 0
+                && tok.is_punct(",")
+                && pos > mode_start
+                && plan[pos - 1].as_ident().is_some_and(|s| {
+                    !matches!(
+                        s,
+                        "int"
+                            | "long"
+                            | "short"
+                            | "char"
+                            | "unsigned"
+                            | "signed"
+                            | "float"
+                            | "double"
+                            | "__int128"
+                            | "typedef"
+                            | "const"
+                            | "volatile"
+                            | "static"
+                            | "extern"
+                    )
+                })
+            {
+                return Err(map.prefix(
+                    origin,
+                    "GNU mode on one of multiple declarators requires a separate declaration"
+                        .into(),
+                ));
+            }
+            if !plan.mode(mode_start, mode, target) {
+                return Err(map.prefix(
+                    origin,
+                    "GNU mode requires a compatible arithmetic or pointer declaration".into(),
+                ));
+            }
         }
         if tok.is_punct("(") || tok.is_punct("[") {
+            mode_parents.push((mode_start, pending_mode.take()));
+            mode_start = plan.order.len() + 1;
             depth += 1;
-        }
-        if tok.is_punct(")") || tok.is_punct("]") {
+        } else if tok.is_punct(")") || tok.is_punct("]") {
+            if let Some((outer, mode)) = mode_parents.pop() {
+                mode_start = outer;
+                pending_mode = mode;
+            }
             depth = depth.saturating_sub(1);
+        } else if boundary {
+            mode_start = plan.order.len() + 1;
         }
         let mut reset = false;
         if tok.is_punct("{") {
@@ -1532,6 +1755,9 @@ fn normalize(
             pinned = false;
         }
         i += 1;
+    }
+    if let Some((_, loc, _)) = pending_mode {
+        return Err(map.prefix(loc, "unterminated GNU mode declaration".into()));
     }
     if !lang.is_cxx() {
         plan.c_declarations()?;
