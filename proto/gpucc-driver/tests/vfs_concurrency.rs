@@ -19,45 +19,61 @@ fn closure(header: ContentDigest128) -> ContentDigest128 {
     )
 }
 
-struct OverwrittenHeader {
+struct HeaderFile {
     path: PathBuf,
-    old: Weak<VfsBlob>,
-    new: Vec<u8>,
+    file: File,
 }
 
-impl Drop for OverwrittenHeader {
+impl HeaderFile {
+    fn new(id: u8, bytes: &[u8]) -> Self {
+        let path = std::env::temp_dir().join(format!("gpucc-vfs-{}-{id}.h", std::process::id()));
+        let file = File::create_new(&path).unwrap();
+        let header = Self { path, file };
+        header.file.write_all_at(bytes, 0).unwrap();
+        header
+            .file
+            .set_permissions(fs::Permissions::from_mode(0o444))
+            .unwrap();
+        header
+    }
+}
+
+impl Drop for HeaderFile {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
+struct OverwrittenHeader {
+    header: HeaderFile,
+    old: Weak<VfsBlob>,
+    new: Vec<u8>,
+}
+
 fn overwrite_header(vfs: &ContentHashedVfs, id: u8) -> OverwrittenHeader {
-    let path = std::env::temp_dir().join(format!("gpucc-vfs-{}-{id}.h", std::process::id()));
-    let file = File::create_new(&path).unwrap();
     let old = vec![id; VFS_MMAP_MIN_FILE_SIZE as usize];
     let new = vec![id + 128; old.len()];
     let mtime = UNIX_EPOCH + Duration::from_secs(1);
-    file.write_all_at(&old, 0).unwrap();
+    let header = HeaderFile::new(id, &old);
+    let file = &header.file;
     file.set_modified(mtime).unwrap();
-    file.set_permissions(fs::Permissions::from_mode(0o444))
-        .unwrap();
     let before = file.metadata().unwrap();
 
     // Record the mapped inode, but dedup onto an inline blob. This drops the temporary
     // mmap before the overwrite, so we never modify a file with a live mapping.
     let old = vfs.ingest_bytes(&old);
-    assert!(Arc::ptr_eq(&old, &vfs.ingest_file(&path).unwrap()));
+    assert!(Arc::ptr_eq(&old, &vfs.ingest_file(&header.path).unwrap()));
     vfs.put_closure_artifact(closure(old.digest), b"stale".to_vec());
 
     file.write_all_at(&new, 0).unwrap();
     file.set_modified(mtime).unwrap();
-    let after = fs::metadata(&path).unwrap();
+    let after = fs::metadata(&header.path).unwrap();
     assert_eq!((before.dev(), before.ino()), (after.dev(), after.ino()));
     assert_eq!(before.len(), after.len());
     assert_eq!(before.modified().unwrap(), mtime);
     assert_eq!(after.modified().unwrap(), mtime);
     OverwrittenHeader {
-        path,
+        header,
         old: Arc::downgrade(&old),
         new,
     }
@@ -102,7 +118,7 @@ fn concurrent_cached_headers_closures_and_same_inode_evictions() {
 
                     // Two readers per overwritten inode race to publish the new mapping.
                     if step == PAIRS_PER_THREAD / 2 {
-                        let fresh = vfs.ingest_file(&probe.path).unwrap();
+                        let fresh = vfs.ingest_file(&probe.header.path).unwrap();
                         assert!(fresh.bytes.is_mmap_backed());
                         assert_eq!(&*fresh.bytes, probe.new.as_slice());
                         assert_eq!(
@@ -173,6 +189,92 @@ fn concurrent_cold_headers_publish_once_per_digest() {
             blob_dedup_hits: (HEADERS * (THREADS - 1)) as u64,
             closure_cache_hits: (HEADERS * THREADS) as u64,
             closure_cache_misses: 0,
+        }
+    );
+}
+
+#[test]
+fn shared_digest_survives_until_the_last_inode_changes() {
+    let a = vec![b'A'; VFS_MMAP_MIN_FILE_SIZE as usize];
+    let b = vec![b'B'; a.len()];
+    let c = vec![b'C'; a.len()];
+    for seed_inline in [true, false] {
+        let vfs = ContentHashedVfs::new();
+        let first = HeaderFile::new(100, &a);
+        let second = HeaderFile::new(200, &a);
+        assert_ne!(
+            first.file.metadata().unwrap().ino(),
+            second.file.metadata().unwrap().ino()
+        );
+        if seed_inline {
+            vfs.ingest_bytes(&a);
+        }
+        let initial = vfs.ingest_file(&first.path).unwrap();
+        assert_eq!(initial.bytes.is_mmap_backed(), !seed_inline);
+        let previous = Arc::downgrade(&initial);
+        drop(initial);
+        let shared = vfs.ingest_file(&second.path).unwrap();
+        assert_eq!(&*shared.bytes, a.as_slice());
+        assert_eq!(vfs.stats().unique_blobs, 1);
+        // Never write through an outstanding mmap. Sharing across inodes must not
+        // leave the canonical A backed by either inode's mutable file contents.
+        assert!(!shared.bytes.is_mmap_backed());
+        assert_eq!(previous.upgrade().is_some(), seed_inline);
+
+        first.file.write_all_at(&b, 0).unwrap();
+        let fresh = vfs.ingest_file(&first.path).unwrap();
+        assert_eq!(&*fresh.bytes, b.as_slice());
+        assert_eq!(vfs.stats().unique_blobs, 2);
+        assert!(Arc::ptr_eq(
+            &shared,
+            &vfs.ingest_file(&second.path).unwrap()
+        ));
+        assert!(Arc::ptr_eq(&shared, &vfs.ingest_bytes(&a)));
+        let old = Arc::downgrade(&shared);
+        drop(shared);
+
+        second.file.write_all_at(&c, 0).unwrap();
+        assert_eq!(&*vfs.ingest_file(&second.path).unwrap().bytes, c.as_slice());
+        assert!(old.upgrade().is_none());
+        assert_eq!(
+            vfs.stats(),
+            VfsStats {
+                files_read: 6 + u64::from(seed_inline),
+                unique_blobs: 2,
+                blob_dedup_hits: 3 + u64::from(seed_inline),
+                ..VfsStats::default()
+            }
+        );
+    }
+}
+
+#[test]
+fn inline_reader_does_not_borrow_an_unrelated_live_mapping() {
+    let vfs = ContentHashedVfs::new();
+    let a = vec![b'A'; VFS_MMAP_MIN_FILE_SIZE as usize];
+    let b = vec![b'B'; a.len()];
+    let header = HeaderFile::new(201, &a);
+    let mapped = vfs.ingest_file(&header.path).unwrap();
+    assert!(mapped.bytes.is_mmap_backed());
+    let old = Arc::downgrade(&mapped);
+    drop(mapped);
+    let snapshot = vfs.ingest_bytes(&a);
+    assert!(!snapshot.bytes.is_mmap_backed());
+    assert!(old.upgrade().is_none());
+    header.file.write_all_at(&b, 0).unwrap();
+    let fresh = vfs.ingest_file(&header.path).unwrap();
+    assert_eq!(&*fresh.bytes, b.as_slice());
+    assert_eq!(&*snapshot.bytes, a.as_slice());
+    assert_eq!(vfs.stats().unique_blobs, 1);
+    assert_eq!(&*vfs.ingest_bytes(&a).bytes, a.as_slice());
+    assert!(Arc::ptr_eq(&fresh, &vfs.ingest_file(&header.path).unwrap()));
+    assert_eq!(
+        vfs.stats(),
+        VfsStats {
+            files_read: 5,
+            unique_blobs: 2,
+            blob_dedup_hits: 2,
+            ..VfsStats::default()
         }
     );
 }

@@ -180,7 +180,9 @@ pub struct ClosureIncludeInput {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VfsStats {
     pub files_read: u64,
+    /// Resident digests, not the number of paths or externally held blob handles.
     pub unique_blobs: usize,
+    /// Digest hits, including the first sharing of a mapped blob across inodes.
     pub blob_dedup_hits: u64,
     pub closure_cache_hits: u64,
     pub closure_cache_misses: u64,
@@ -188,48 +190,105 @@ pub struct VfsStats {
 
 const SHARDS: usize = 32;
 type Inode = (u64, u64);
-type InodeDigest = Arc<RwLock<Option<ContentDigest128>>>;
+
+#[derive(Default)]
+struct InodeState {
+    issued: AtomicU64,
+    published: AtomicU64,
+    digest: RwLock<Option<ContentDigest128>>,
+}
+
+struct InodeRead {
+    slot: Arc<InodeState>,
+    sequence: u64,
+}
+
+struct CachedBlob {
+    blob: Arc<VfsBlob>,
+    // Count inode slots, not callers' Arc handles or repeated reads of one inode.
+    mapped_inodes: usize,
+}
 
 // Keep hot counters local to the shard and off neighboring shards' cache lines.
 #[derive(Default)]
 #[repr(align(64))]
 struct VfsShard {
-    blobs_by_digest: RwLock<FxHashMap<ContentDigest128, Arc<VfsBlob>>>,
-    files_read: AtomicU64,
+    blobs_by_digest: RwLock<FxHashMap<ContentDigest128, CachedBlob>>,
+    blob_misses: AtomicU64,
     blob_dedup_hits: AtomicU64,
     closure_artifacts: RwLock<FxHashMap<ContentDigest128, Arc<[u8]>>>,
     closure_cache_hits: AtomicU64,
     closure_cache_misses: AtomicU64,
     /// Indexed by inode, independently of the two content-addressed maps above.
-    mapped_inode_digests: RwLock<FxHashMap<Inode, InodeDigest>>,
+    mapped_inode_digests: RwLock<FxHashMap<Inode, Arc<InodeState>>>,
 }
 
 impl VfsShard {
-    fn intern_blob(&self, digest: ContentDigest128, bytes: VfsBytes) -> Arc<VfsBlob> {
-        self.files_read.fetch_add(1, Ordering::Relaxed);
-        let hit = self
-            .blobs_by_digest
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&digest)
-            .cloned();
-        if let Some(existing) = hit {
-            self.blob_dedup_hits.fetch_add(1, Ordering::Relaxed);
-            return existing;
-        }
-
-        // Another reader may have published this digest since we dropped the read lock.
+    fn release_inode(&self, digest: ContentDigest128) {
         let mut blobs = self
             .blobs_by_digest
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        match blobs.entry(digest) {
-            Entry::Occupied(entry) => {
-                self.blob_dedup_hits.fetch_add(1, Ordering::Relaxed);
-                Arc::clone(entry.get())
-            }
-            Entry::Vacant(entry) => Arc::clone(entry.insert(Arc::new(VfsBlob { digest, bytes }))),
+        let cached = blobs
+            .get_mut(&digest)
+            .expect("mapped inode owns its digest");
+        if cached.mapped_inodes > 1 {
+            cached.mapped_inodes -= 1;
+        } else {
+            blobs.remove(&digest);
         }
+    }
+
+    fn intern_blob(
+        &self,
+        digest: ContentDigest128,
+        bytes: VfsBytes,
+        add_inode: bool,
+    ) -> Arc<VfsBlob> {
+        if !add_inode {
+            let blobs = self
+                .blobs_by_digest
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = blobs.get(&digest)
+                && (!cached.blob.bytes.is_mmap_backed() || bytes.is_mmap_backed())
+            {
+                self.blob_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                return Arc::clone(&cached.blob);
+            }
+        }
+
+        // Recheck racing insertions and change the owner count under the same lock.
+        let mut blobs = self
+            .blobs_by_digest
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let cached = match blobs.entry(digest) {
+            Entry::Occupied(entry) => {
+                let cached = entry.into_mut();
+                // A second inode or an inline caller must not depend on the first
+                // inode's live mmap. Detach once, using the incoming verified bytes.
+                if cached.blob.bytes.is_mmap_backed() {
+                    let bytes = if bytes.is_mmap_backed() {
+                        VfsBytes::from_slice(&bytes)
+                    } else {
+                        bytes
+                    };
+                    cached.blob = Arc::new(VfsBlob { digest, bytes });
+                }
+                self.blob_dedup_hits.fetch_add(1, Ordering::Relaxed);
+                cached
+            }
+            Entry::Vacant(entry) => {
+                self.blob_misses.fetch_add(1, Ordering::Relaxed);
+                entry.insert(CachedBlob {
+                    blob: Arc::new(VfsBlob { digest, bytes }),
+                    mapped_inodes: 0,
+                })
+            }
+        };
+        cached.mapped_inodes += usize::from(add_inode);
+        Arc::clone(&cached.blob)
     }
 }
 
@@ -248,23 +307,33 @@ impl ContentHashedVfs {
         &self.shards[digest.0[0] as usize & (SHARDS - 1)]
     }
 
-    fn inode_digest(&self, key: Inode) -> InodeDigest {
+    fn begin_inode_read(&self, key: Inode) -> InodeRead {
         let map = &self.shards[key.1 as usize & (SHARDS - 1)].mapped_inode_digests;
-        if let Some(slot) = map.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Arc::clone(slot);
-        }
-        let mut slots = map.write().unwrap_or_else(|e| e.into_inner());
-        Arc::clone(slots.entry(key).or_default())
+        let existing = map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned();
+        let slot = existing.unwrap_or_else(|| {
+            let mut slots = map.write().unwrap_or_else(|e| e.into_inner());
+            Arc::clone(slots.entry(key).or_default())
+        });
+        // Reserve the read order before inspecting mapped bytes. Hashing can run
+        // other Rayon jobs; do not hold any VFS locks across it.
+        let sequence = slot.issued.fetch_add(1, Ordering::Relaxed);
+        InodeRead { slot, sequence }
     }
 
-    /// Read or zero-copy `mmap` (`>= 16 KiB` regular files) `path` directly from disk and intern
-    /// its bytes by 128-bit content hash.
+    /// Read `path` from disk and intern its bytes by 128-bit content hash, never
+    /// short-circuiting on `(path, mtime, size, ino)` metadata.
     ///
-    /// Never short-circuits on `(path, mtime, size, ino)` metadata, guaranteeing 100% immunity to
-    /// Nix `/build/source` `mtime == 1` collisions and CMake `try_compile` same-path overwrites.
+    /// Read-only and Nix-store files `>= 16 KiB` may be mapped zero-copy and must
+    /// remain immutable while mapped. A digest shared across inodes is detached
+    /// from the original mapping; previously returned handles are not changed.
     pub fn ingest_file(&self, path: &Path) -> io::Result<Arc<VfsBlob>> {
         let (vfs_bytes, mapped_inode) = open_vfs_bytes(path)?;
-        Ok(self.intern_vfs_bytes(vfs_bytes, mapped_inode))
+        let read = mapped_inode.map(|key| self.begin_inode_read(key));
+        Ok(self.intern_vfs_bytes(vfs_bytes, read))
     }
 
     /// Intern an in-memory byte slice into the content-addressed blob pool.
@@ -272,33 +341,40 @@ impl ContentHashedVfs {
         self.intern_vfs_bytes(VfsBytes::from_slice(bytes), None)
     }
 
-    fn intern_vfs_bytes(&self, vfs_bytes: VfsBytes, mapped_inode: Option<Inode>) -> Arc<VfsBlob> {
+    fn intern_vfs_bytes(&self, vfs_bytes: VfsBytes, read: Option<InodeRead>) -> Arc<VfsBlob> {
         let digest = hash128_domain(b"gpucc.vfs.blob.v1", &vfs_bytes);
         let shard = self.shard(digest);
-        let Some(key) = mapped_inode else {
-            return shard.intern_blob(digest, vfs_bytes);
+        let Some(InodeRead { slot, sequence }) = read else {
+            return shard.intern_blob(digest, vfs_bytes, false);
         };
 
-        // Release the inode map before touching either blob shard. Pin just this inode's
-        // version through publication: otherwise a delayed reader could reinsert a digest
-        // after its eviction. Unchanged mappings share the pin and the blob read lock.
-        let slot = self.inode_digest(key);
-        let current = slot.read().unwrap_or_else(|e| e.into_inner());
+        // Lock order: one inode slot, then at most one blob shard. The inode
+        // map was released before hashing. No blob operation takes an inode lock.
+        let current = slot.digest.read().unwrap_or_else(|e| e.into_inner());
         if *current == Some(digest) {
-            return shard.intern_blob(digest, vfs_bytes);
+            slot.published.fetch_max(sequence, Ordering::Relaxed);
+            return shard.intern_blob(digest, vfs_bytes, false);
         }
         drop(current);
-        let mut current = slot.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(prev_digest) = current.replace(digest)
-            && prev_digest != digest
-        {
-            self.shard(prev_digest)
-                .blobs_by_digest
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&prev_digest);
+        let mut current = slot.digest.write().unwrap_or_else(|e| e.into_inner());
+        let superseded = slot.published.fetch_max(sequence, Ordering::Relaxed) > sequence;
+        if *current == Some(digest) {
+            return shard.intern_blob(digest, vfs_bytes, false);
         }
-        shard.intern_blob(digest, vfs_bytes)
+        if superseded {
+            // A later read already published a different version. Honor this
+            // caller's snapshot without evicting or re-publishing either version.
+            shard.blob_misses.fetch_add(1, Ordering::Relaxed);
+            return Arc::new(VfsBlob {
+                digest,
+                bytes: vfs_bytes,
+            });
+        }
+        if let Some(previous) = current.replace(digest) {
+            // release_inode returns with no blob lock held, even on a shard collision.
+            self.shard(previous).release_inode(previous);
+        }
+        shard.intern_blob(digest, vfs_bytes, true)
     }
 
     /// Compute the deterministic 128-bit Merkle digest over a TU's live root file bytes, all
@@ -378,8 +454,10 @@ impl ContentHashedVfs {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .len();
-            stats.files_read += shard.files_read.load(Ordering::Relaxed);
-            stats.blob_dedup_hits += shard.blob_dedup_hits.load(Ordering::Relaxed);
+            // Sample hits once so a racing hit cannot outnumber reads.
+            let hits = shard.blob_dedup_hits.load(Ordering::Relaxed);
+            stats.files_read += hits + shard.blob_misses.load(Ordering::Relaxed);
+            stats.blob_dedup_hits += hits;
             stats.closure_cache_hits += shard.closure_cache_hits.load(Ordering::Relaxed);
             stats.closure_cache_misses += shard.closure_cache_misses.load(Ordering::Relaxed);
         }
@@ -396,7 +474,7 @@ fn concurrent_versions_of_one_inode_leave_no_evicted_blobs() {
     const VERSIONS: usize = 256;
     let vfs = ContentHashedVfs::new();
     let gate = Barrier::new(THREADS);
-    let inode = Some((1, 42));
+    let inode = (1, 42);
     // Simulate distinct snapshots arriving together without modifying a live mmap.
     thread::scope(|scope| {
         for worker in 0..THREADS {
@@ -406,13 +484,17 @@ fn concurrent_versions_of_one_inode_leave_no_evicted_blobs() {
                 gate.wait();
                 for step in 0..VERSIONS {
                     let version = (step * THREADS + worker).to_le_bytes();
-                    let blob = vfs.intern_vfs_bytes(VfsBytes::from_slice(&version), inode);
+                    let read = vfs.begin_inode_read(inode);
+                    let blob = vfs.intern_vfs_bytes(VfsBytes::from_slice(&version), Some(read));
                     assert_eq!(&*blob.bytes, &version);
                 }
             });
         }
     });
-    let last = vfs.intern_vfs_bytes(VfsBytes::from_slice(b"last"), inode);
+    let last = vfs.intern_vfs_bytes(
+        VfsBytes::from_slice(b"last"),
+        Some(vfs.begin_inode_read(inode)),
+    );
     assert!(Arc::ptr_eq(&last, &vfs.ingest_bytes(b"last")));
     assert_eq!(
         vfs.stats(),
@@ -423,4 +505,93 @@ fn concurrent_versions_of_one_inode_leave_no_evicted_blobs() {
             ..VfsStats::default()
         }
     );
+}
+
+#[test]
+fn delayed_snapshot_cannot_roll_back_a_newer_inode_read() {
+    let vfs = ContentHashedVfs::new();
+    let inode = (1, 100);
+    let begin = || Some(vfs.begin_inode_read(inode));
+    let publish = |bytes: &[u8], read| vfs.intern_vfs_bytes(VfsBytes::from_slice(bytes), read);
+
+    let first = publish(b"A", begin());
+    let delayed_a = begin();
+    let current = publish(b"B", begin());
+    // Model a paused reader resuming after B was published, without writing to
+    // a live mmap. Its result is still its own snapshot, not the current B.
+    let snapshot = publish(b"A", delayed_a);
+    assert_eq!(snapshot.digest, first.digest);
+    assert_eq!(&*snapshot.bytes, b"A");
+    assert_eq!(vfs.stats().unique_blobs, 1);
+    assert!(Arc::ptr_eq(&current, &publish(b"B", begin())));
+
+    // A later *hit* on B also supersedes an intervening delayed A (B/A/B).
+    let delayed_a = begin();
+    assert!(Arc::ptr_eq(&current, &publish(b"B", begin())));
+    assert_eq!(&*publish(b"A", delayed_a).bytes, b"A");
+    assert!(Arc::ptr_eq(&current, &publish(b"B", begin())));
+    assert_eq!(
+        vfs.stats(),
+        VfsStats {
+            files_read: 7,
+            unique_blobs: 1,
+            blob_dedup_hits: 3,
+            ..VfsStats::default()
+        }
+    );
+}
+
+#[test]
+fn opposite_inode_swaps_with_same_and_different_blob_shards() {
+    use std::sync::Barrier;
+    use std::thread;
+
+    const SWAPS: usize = 512;
+    for same_shard in [true, false] {
+        let vfs = ContentHashedVfs::new();
+        let shard = |bytes: &[u8]| vfs.shard(hash128_domain(b"gpucc.vfs.blob.v1", bytes));
+        let a = [0u8];
+        let b = (1..=u8::MAX)
+            .map(|n| [n])
+            .find(|b| std::ptr::eq(shard(&a), shard(b)) == same_shard)
+            .unwrap();
+        let versions = [a, b];
+        // Distinct inodes deliberately collide in the inode index as well.
+        let ingest = |worker: usize, step: usize| {
+            let read = vfs.begin_inode_read((1, (100 + worker * SHARDS) as u64));
+            let bytes = &versions[(step + worker) % 2];
+            let blob = vfs.intern_vfs_bytes(VfsBytes::from_slice(bytes), Some(read));
+            assert_eq!(&*blob.bytes, bytes);
+            blob
+        };
+        ingest(0, 0);
+        ingest(1, 0);
+        let gate = Barrier::new(3);
+        thread::scope(|scope| {
+            for worker in 0..2 {
+                let gate = &gate;
+                scope.spawn(move || {
+                    gate.wait();
+                    for step in 1..=SWAPS {
+                        ingest(worker, step);
+                    }
+                });
+            }
+            gate.wait();
+            for _ in 0..SWAPS {
+                let stats = vfs.stats();
+                assert!(stats.blob_dedup_hits + stats.unique_blobs as u64 <= stats.files_read);
+            }
+        });
+        let stats = vfs.stats();
+        assert_eq!(stats.files_read, (2 * (SWAPS + 1)) as u64);
+        assert_eq!(stats.unique_blobs, 2);
+        for (worker, bytes) in versions.iter().enumerate() {
+            let active = ingest(worker, SWAPS);
+            assert!(Arc::ptr_eq(&active, &vfs.ingest_bytes(bytes)));
+        }
+        assert_eq!(vfs.stats().blob_dedup_hits, stats.blob_dedup_hits + 4);
+        ingest(0, SWAPS + 1);
+        assert_eq!(vfs.stats().unique_blobs, 1);
+    }
 }
