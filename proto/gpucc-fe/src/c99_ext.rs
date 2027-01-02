@@ -3168,7 +3168,66 @@ pub fn eval_const_val_tokens_with_syms(
     let merged_sym_ty = |name: &str| -> Option<TypeId> {
         sym_ty(name).or_else(|| types.value_sym_types.get(name).copied())
     };
+    check_complex_ordering(src, tokens, dyck, &tree, types, &merged_sym_ty)?;
     eval_const_node(src, tokens, dyck, &tree, tree.root, types, &merged_sym_ty)
+}
+
+/// C11 6.5.8p2 is a type constraint even in an unchosen arm or the
+/// short-circuited RHS of a constant expression. Check the operand types
+/// without evaluating those subexpressions (which may include e.g. 1/0).
+/// Leave other diagnostics to the usual expression/type lowering: this
+/// inference path need not know the type of every GNU builtin or macro.
+pub(crate) fn check_complex_ordering(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    tree: &ExprCartesianTree,
+    types: &HirTypeTable,
+    sym_ty: SymTypeResolver<'_>,
+) -> Result<(), String> {
+    let mut scratch = None;
+    for (node, kind) in tree.kinds.iter().enumerate() {
+        match kind {
+            ExprNodeKind::Binary(
+                op @ (BinExprOp::Lt | BinExprOp::Le | BinExprOp::Gt | BinExprOp::Ge),
+            ) => {
+                let tbl = scratch.get_or_insert_with(|| types.clone());
+                for child in [tree.left[node], tree.right[node]] {
+                    if let Ok(ty) =
+                        infer_const_sizeof_expr_type(src, tokens, dyck, tree, child, tbl, sym_ty)
+                        && tbl.complex_elem(ty).is_some()
+                    {
+                        return Err(format!("invalid operator `{op:?}` on _Complex operands"));
+                    }
+                }
+            }
+            // Generic associations are stored as token ranges, not child nodes.
+            ExprNodeKind::Generic { ctrl_range, assocs } => {
+                for (s, e) in
+                    std::iter::once(*ctrl_range).chain(assocs.iter().map(|a| a.expr_range))
+                {
+                    if tokens.kinds[s..e]
+                        .iter()
+                        .any(|k| matches!(k, TokKind::Lt | TokKind::Le | TokKind::Gt | TokKind::Ge))
+                        && let Ok(sub) = parse_expr_ansv(
+                            src,
+                            tokens,
+                            dyck,
+                            s,
+                            e,
+                            &types.known_type_names(),
+                            &[],
+                            &SequentialBackend,
+                        )
+                    {
+                        check_complex_ordering(src, tokens, dyck, &sub, types, sym_ty)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate the byte offset of a C99 `offsetof(Type, member.sub[idx]...)` designator chain
@@ -4210,7 +4269,7 @@ pub(crate) fn infer_const_sizeof_expr_type(
                         infer_const_sizeof_expr_type(src, tokens, dyck, tree, rhs, types, sym_ty)?;
                     Ok(types.complex_elem(ty).unwrap_or(ty))
                 }
-                UnaryExprOp::Neg | UnaryExprOp::BitNot => {
+                UnaryExprOp::Plus | UnaryExprOp::Neg | UnaryExprOp::BitNot => {
                     let inner = infer_const_sizeof_expr_type(
                         src, tokens, dyck, tree, rhs, types, sym_ty,
                     )?;
@@ -4469,6 +4528,7 @@ pub fn infer_typeof_expr_src(expr_src: &str, types: &mut HirTypeTable) -> Result
         &[],
         &seq,
     )?;
+    check_complex_ordering(expr_src, &etoks, &edyck, &tree, types, &|_| None)?;
     let raw =
         infer_const_sizeof_expr_type(expr_src, &etoks, &edyck, &tree, tree.root, types, &|_| None)?;
     Ok(raw)
@@ -4910,6 +4970,7 @@ pub(crate) fn eval_const_node(
                         _ => Ok(ConstVal::int32(0)),
                     }
                 }
+                UnaryExprOp::Plus => eval_const_node(src, tokens, dyck, tree, rhs, types, sym_ty),
                 UnaryExprOp::Neg => {
                     match eval_const_node(src, tokens, dyck, tree, rhs, types, sym_ty)? {
                         ConstVal::Int {
@@ -6480,6 +6541,9 @@ fn const_long_pair(
         (exp << 64) | (u128::from(exp & 0x7fff != 0) << 63) | ((v >> 49) & ((1 << 63) - 1))
     };
     let eval = |n| const_long_pair(src, tokens, dyck, tree, n, types, sym_ty);
+    if node == NO_EXPR {
+        return Err("missing operand in long double _Complex initializer".into());
+    }
     let idx = node as usize;
     let (lhs, rhs) = (tree.left[idx], tree.right[idx]);
     match &tree.kinds[idx] {
@@ -6512,6 +6576,7 @@ fn const_long_pair(
                 return Ok([eval(args[0])?[0], eval(args[1])?[0]]);
             }
         }
+        ExprNodeKind::Unary(UnaryExprOp::Plus) => return eval(rhs),
         ExprNodeKind::Unary(op @ (UnaryExprOp::Neg | UnaryExprOp::BitNot)) => {
             let ty = infer_const_sizeof_expr_type(
                 src,
@@ -6694,6 +6759,7 @@ fn pack_const_initializer(
                 &[],
                 &SequentialBackend,
             )?;
+            check_complex_ordering(src, tokens, dyck, &tree, types, strs.sym_ty)?;
             let parts = const_long_pair(src, tokens, dyck, &tree, tree.root, types, strs.sym_ty)?;
             for (index, bits) in parts.into_iter().enumerate() {
                 let off = byte_off + index * size;

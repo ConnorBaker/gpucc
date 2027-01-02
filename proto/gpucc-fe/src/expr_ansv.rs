@@ -21,6 +21,7 @@ pub const NO_EXPR: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryExprOp {
+    Plus,
     Neg,
     LogNot,
     BitNot,
@@ -1562,12 +1563,10 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             }
             _ if !after_value => {
                 // Prefix unary operators
-                if tk == TokKind::Plus {
-                    // Unary `+` is an arithmetic identity.
-                    t += 1;
-                    continue;
-                }
                 let uop = match tk {
+                    // Keep `+`: it promotes narrow integers and, even for an
+                    // unchanged type, its result (e.g. `+z`) is not an lvalue.
+                    TokKind::Plus => UnaryExprOp::Plus,
                     TokKind::Minus => UnaryExprOp::Neg,
                     TokKind::Bang => UnaryExprOp::LogNot,
                     TokKind::Tilde => UnaryExprOp::BitNot,

@@ -2546,6 +2546,26 @@ struct ParsedTu<'a> {
     dyck: DyckTree,
 }
 
+/// Assembly can name a local C symbol without an operand expression. Treat
+/// complete identifier spellings in the decoded template conservatively as
+/// references, not arbitrary string literals elsewhere in the function.
+fn asm_identifiers(template: &str) -> impl Iterator<Item = &str> {
+    template
+        .split([';', '\n'])
+        .flat_map(|line| {
+            // Skip labels and mnemonic: `nop` alone is not a reference
+            // to a C function called nop. The remainder includes operands
+            // such as `name@PLT`, `name(%%rip)` and AArch64 `:lo12:name`.
+            line.split_whitespace()
+                .skip_while(|word| word.ends_with(':'))
+                .skip(1)
+        })
+        .flat_map(|word| word.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$'))
+        .filter(|word| !word.is_empty())
+        // `$` can be an x86 immediate prefix or part of a GNU C name.
+        .flat_map(|word| std::iter::once(word).chain(word.strip_prefix('$')))
+}
+
 /// Parse a batch of C/CUDA translation units `(filename, source)` in parallel through Passes 1–4
 /// and perform **Cross-Module Radix-Deduplicated Template Monomorphization**.
 pub fn lower_sources_to_hir<B: ComputeBackend>(
@@ -2689,8 +2709,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     // expressions and initializers); the HIR pass below resolves actual symbols.
     // As before, GNU extern-inline bodies are local fallbacks, not definitions.
     let optional = |f: &RawFuncSpan| {
-        f.is_gnu_inline
-            || (f.linkage == SymLinkage::Local && attr_book.inline_locals.contains(&f.name))
+        f.linkage == SymLinkage::Local && attr_book.inline_locals.contains(&f.name)
     };
     let mut mentioned: FxHashSet<&str> = FxHashSet::default();
     if raw_funcs.iter().any(&optional) {
@@ -2705,7 +2724,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
                 .or_insert_with(Vec::new)
                 .push(f);
         }
-        let mut mark = |name: &str| {
+        let mut mark = |name: &str, pending: &mut Vec<_>| {
             if let Some((&name, _)) = wrappers.get_key_value(name)
                 && mentioned.insert(name)
             {
@@ -2713,48 +2732,56 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
             }
         };
         for name in &attr_book.used {
-            mark(name.as_str());
+            mark(name, &mut pending);
         }
         for entry in attr_book.ctors.iter().chain(&attr_book.dtors) {
-            mark(&entry.func_name);
+            mark(&entry.func_name, &mut pending);
         }
         for alias in &attr_book.symbol_aliases {
-            mark(&alias.target_name);
+            mark(&alias.target_name, &mut pending);
         }
         for reloc in globals.iter().flat_map(|g| &g.relocs) {
-            mark(&reloc.symbol);
+            mark(&reloc.symbol, &mut pending);
         }
+        let mut scan = |tu: &ParsedTu, range: std::ops::Range<usize>, pending: &mut Vec<_>| {
+            for i in range {
+                match tu.tokens.kinds[i] {
+                    TokKind::Ident => mark(tu.tokens.text(tu.src, i), pending),
+                    TokKind::KwAsm => {
+                        if let Ok(asm) = parse_inline_ptx_asm_spans(
+                            tu.src,
+                            &tu.tokens,
+                            &tu.dyck,
+                            i,
+                            tu.tokens.len(),
+                        ) {
+                            for name in asm_identifiers(&asm.template) {
+                                mark(name, pending);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
         for (ti, tu) in tus.iter().enumerate() {
             let mut start = 0;
-            let mut scan = |range| {
-                for i in range {
-                    if tu.tokens.kinds[i] == TokKind::Ident {
-                        mark(tu.tokens.text(tu.src, i));
-                    }
-                }
-            };
             for f in raw_funcs
                 .iter()
                 .filter(|f| f.tu_idx == ti && f.body_brace_tok.is_some() && optional(f))
             {
-                scan(start..f.decl_tok_start);
+                scan(tu, start..f.decl_tok_start, &mut pending);
                 start = f.decl_tok_end;
             }
-            scan(start..tu.tokens.len());
+            scan(tu, start..tu.tokens.len(), &mut pending);
         }
         while let Some(name) = pending.pop() {
-            if let Some(spans) = wrappers.get(name) {
-                for f in spans {
-                    let tu = &tus[f.tu_idx];
-                    for i in f.body_brace_tok.unwrap()..f.decl_tok_end {
-                        if tu.tokens.kinds[i] == TokKind::Ident {
-                            let ident = tu.tokens.text(tu.src, i);
-                            if wrappers.contains_key(ident) && mentioned.insert(ident) {
-                                pending.push(ident);
-                            }
-                        }
-                    }
-                }
+            for f in &wrappers[name] {
+                scan(
+                    &tus[f.tu_idx],
+                    f.body_brace_tok.unwrap()..f.decl_tok_end,
+                    &mut pending,
+                );
             }
         }
     }
@@ -3315,6 +3342,11 @@ impl HirModule {
             if std::mem::replace(&mut live[idx], true) {
                 continue;
             }
+            for asm in &self.funcs[idx].inline_asms {
+                for name in asm_identifiers(&asm.template) {
+                    enqueue(name, &mut work);
+                }
+            }
             for op in &self.funcs[idx].ops {
                 if let HirOpKind::Call { callee, .. }
                 | HirOpKind::CallSret { callee, .. }
@@ -3668,6 +3700,7 @@ fn scan_top_level_items<B: ComputeBackend>(
     let mut i = 0usize;
     let empty_subst = FxHashMap::default();
 
+    let mut internal_functions = FxHashSet::default();
     let record_decl_attrs = |sym_name: &str,
                              decl_linkage: SymLinkage,
                              da: &crate::simd::ParsedGnuDeclAttrs,
@@ -4359,7 +4392,16 @@ fn scan_top_level_items<B: ComputeBackend>(
             0,
         )?;
         // Storage and function specifiers can follow the type (`T static inline f`).
-        let linkage = storage.linkage;
+        // C11 6.2.2p4-5: `extern` and declarations without a storage
+        // class both inherit a visible earlier `static` declaration.
+        if storage.linkage == SymLinkage::Local {
+            internal_functions.insert(tu.tokens.text(tu.src, name_tok));
+        }
+        let linkage = if internal_functions.contains(name.as_str()) {
+            SymLinkage::Local
+        } else {
+            SymLinkage::Global
+        };
         record_decl_attrs(&name, linkage, &da, attr_book);
         let inline = has_inline
             || (i..ret_range.1).any(|k| {
@@ -4371,7 +4413,11 @@ fn scan_top_level_items<B: ComputeBackend>(
             });
         let is_gnu_inline =
             da.is_gnu_inline && storage.has_extern && linkage != SymLinkage::Local && inline;
-        if inline && linkage == SymLinkage::Local && exec_space == ExecSpace::Host {
+        // GNU inline fallbacks, like static inline definitions, must survive
+        // the HIR reference check (a shadowing parameter is not a use).
+        if is_gnu_inline
+            || (inline && linkage == SymLinkage::Local && exec_space == ExecSpace::Host)
+        {
             attr_book.inline_locals.insert(name.clone());
         }
         // `used` can be on an earlier prototype. Only look inside declaration
@@ -8440,7 +8486,30 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 Err(format!("undefined identifier `{name}`"))
             }
             ExprNodeKind::Unary(op @ (UnaryExprOp::Real | UnaryExprOp::Imag)) => {
-                let base = self.lower_address_of_lvalue(tree, tree.right[node as usize], scope)?;
+                // `.` inherits the value category of its base. MIR has an
+                // address even for a temporary returned by value, but that
+                // must not make `__imag__ make_struct().z` assignable.
+                let operand = tree.right[node as usize];
+                let mut root = operand;
+                while let Some(ExprNodeKind::Binary(BinExprOp::Dot)) = tree.kinds.get(root as usize)
+                {
+                    root = tree.left[root as usize];
+                }
+                if !matches!(
+                    tree.kinds.get(root as usize),
+                    Some(
+                        ExprNodeKind::Ident(_)
+                            | ExprNodeKind::Index
+                            | ExprNodeKind::CompoundLit { .. }
+                            | ExprNodeKind::Unary(
+                                UnaryExprOp::Deref | UnaryExprOp::Real | UnaryExprOp::Imag
+                            )
+                            | ExprNodeKind::Binary(BinExprOp::Arrow)
+                    )
+                ) {
+                    return Err("expected an lvalue for component access".into());
+                }
+                let base = self.lower_address_of_lvalue(tree, operand, scope)?;
                 let HirType::Ptr(ty) = *self.ctx.types.get(self.ops[base.0 as usize].ty) else {
                     return Err("expected arithmetic lvalue for component access".into());
                 };
@@ -9044,6 +9113,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::StmtExpr { lbrace_tok } => self.lower_stmt_expr(*lbrace_tok, scope),
             ExprNodeKind::Generic { ctrl_range, assocs } => {
+                self.check_unevaluated_ordering(tree, scope)?;
                 self.lower_generic_selection(*ctrl_range, assocs, scope)
             }
             ExprNodeKind::Cast(spec) => {
@@ -9247,6 +9317,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             HirType::FnPtr(_) => Ok(ptr),
                             _ => Err("dereference of non-pointer".to_string()),
                         }
+                    }
+                    UnaryExprOp::Plus => {
+                        let arg = self.lower_cartesian_node(tree, rhs_node, scope)?;
+                        let ty = self.ops[arg.0 as usize].ty;
+                        Ok(self.coerce_op(arg, promote_c99_integer(ty)))
                     }
                     UnaryExprOp::Neg => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
@@ -9927,6 +10002,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             if arg_nodes.len() != 1 {
                                 return Err("__builtin_constant_p expects 1 argument".to_string());
                             }
+                            self.check_unevaluated_ordering(tree, scope)?;
                             let is_c = Self::is_syntactic_const_expr(tree, arg_nodes[0])
                                 || self
                                     .eval_scoped_constant(tree, arg_nodes[0], scope)
@@ -9945,6 +10021,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                                     "__builtin_choose_expr expects 3 arguments".to_string()
                                 );
                             }
+                            self.check_unevaluated_ordering(tree, scope)?;
                             let cond_val = self
                                 .eval_scoped_constant(tree, arg_nodes[0], scope)?
                                 .truthy();
@@ -10343,6 +10420,30 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
 
     // Resolve objects in lexical scope: otherwise the constant evaluator treats an
     // unbound name as a function address and can fold e.g. `!n` to integer zero.
+    fn scoped_symbol_type(&self, name: &str, scope: HirScopeId) -> Option<TypeId> {
+        self.lookup_local_binding(name, scope)
+            .map(|r| match r {
+                Ok(s) => self.symbols[s.0 as usize].ty,
+                Err((_, ty)) => ty,
+            })
+            .or_else(|| self.lookup_global_or_extern(name))
+    }
+
+    fn check_unevaluated_ordering(
+        &self,
+        tree: &ExprCartesianTree,
+        scope: HirScopeId,
+    ) -> Result<(), String> {
+        crate::c99_ext::check_complex_ordering(
+            self.src,
+            self.tokens,
+            self.dyck,
+            tree,
+            self.ctx.types,
+            &|name| self.scoped_symbol_type(name, scope),
+        )
+    }
+
     fn eval_scoped_constant(
         &self,
         tree: &ExprCartesianTree,
@@ -10356,14 +10457,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             tree,
             node,
             self.ctx.types,
-            &|name| {
-                self.lookup_local_binding(name, scope)
-                    .map(|r| match r {
-                        Ok(s) => self.symbols[s.0 as usize].ty,
-                        Err((_, ty)) => ty,
-                    })
-                    .or_else(|| self.lookup_global_or_extern(name))
-            },
+            &|name| self.scoped_symbol_type(name, scope),
         )
     }
 
@@ -10384,7 +10478,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             | ExprNodeKind::Offsetof { .. } => true,
             ExprNodeKind::Unary(UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr) => true,
             ExprNodeKind::Unary(
-                UnaryExprOp::Neg | UnaryExprOp::BitNot | UnaryExprOp::LogNot,
+                UnaryExprOp::Plus | UnaryExprOp::Neg | UnaryExprOp::BitNot | UnaryExprOp::LogNot,
             ) => Self::is_syntactic_const_expr(tree, tree.right[node as usize]),
             ExprNodeKind::Cast(_) => {
                 Self::is_syntactic_const_expr(tree, tree.right[node as usize])

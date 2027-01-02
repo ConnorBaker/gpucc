@@ -18,6 +18,22 @@ fn compile(arch: TargetArch, src: &str) -> MirPipeline {
         .into_mir_pipeline()
 }
 
+fn compile_both(arch: TargetArch, src: &str) -> [MirPipeline; 2] {
+    let norm = NormalizeOptions {
+        language: Language::C,
+        target: arch,
+    }
+    .normalize_text(src, "test.c")
+    .unwrap();
+    [compile(arch, src), compile(arch, &norm.source)]
+}
+
+fn diagnostic(arch: TargetArch, src: &str) -> String {
+    compile_pipeline_for_target(&[("bad.c", src)], arch, &SequentialBackend)
+        .err()
+        .unwrap_or_else(|| panic!("{arch:?} accepted `{src}`"))
+}
+
 fn object(p: &MirPipeline, arch: TargetArch) -> Vec<u8> {
     emit_target_artifact_with_options(
         p,
@@ -86,15 +102,7 @@ fn static_inline_reachability() {
         }
     "#;
     for arch in TARGETS {
-        let normalized = NormalizeOptions {
-            language: Language::C,
-            target: arch,
-        }
-        .normalize_text(src, "reach.c")
-        .unwrap()
-        .source;
-        for text in [src, normalized.as_str()] {
-            let p = compile(arch, text);
+        for p in compile_both(arch, src) {
             let names = p
                 .mir
                 .funcs
@@ -120,9 +128,147 @@ fn static_inline_reachability() {
             );
             let elf = common::parse_elf64(&object(&p, arch));
             assert!(!elf.has_reloc_against("unresolved"));
-            assert!(elf.defined_symbol("target").is_some());
-            assert!(elf.defined_symbol("other").is_some());
-            assert!(elf.defined_symbol("via_used").is_some());
+            let alias = elf.defined_symbol("other").unwrap();
+            assert_eq!(alias.bind, common::STB_GLOBAL);
+            assert_eq!(alias.shndx, elf.defined_symbol("target").unwrap().shndx);
+            for name in [
+                "target", "via_used", "used_too", "start", "stop", "mid", "leaf",
+            ] {
+                assert_eq!(elf.defined_symbol(name).unwrap().bind, common::STB_LOCAL);
+            }
+            assert!(elf.has_section(".init_array"));
+            assert!(elf.has_section(".fini_array"));
+            assert!(elf.has_reloc_against("start"));
+            assert!(elf.has_reloc_against("stop"));
+        }
+    }
+}
+
+#[test]
+fn static_inline_implicit_function_addresses() {
+    let src = r#"
+        typedef int (*Callback)(int);
+        typedef struct { int (*fn)(int); } Ops;
+        static inline int via_local(int x) { return x; }
+        static inline int via_return(int x) { return x; }
+        static inline int via_argument(int x) { return x; }
+        static inline int via_struct(int x) { return x; }
+        static inline int via_array(int x) { return x; }
+        static inline int via_static(int x) { return x; }
+        static inline int unevaluated(int x) { return x; }
+        static const Ops ops = { .fn = via_struct };
+        static int (*const callbacks[])(int) = { [1] = via_array };
+        extern void register_cb(Callback);
+        Callback give_cb(void) { return via_return; }
+        int dispatch(int x) {
+            int (*fp)(int) = via_local;
+            static const Ops slot = { .fn = via_static };
+            register_cb(via_argument);
+            return fp(x) + slot.fn(x) + sizeof(&unevaluated);
+        }
+    "#;
+    for arch in TARGETS {
+        for p in compile_both(arch, src) {
+            let elf = common::parse_elf64(&object(&p, arch));
+            for name in [
+                "via_local",
+                "via_return",
+                "via_argument",
+                "via_struct",
+                "via_array",
+                "via_static",
+            ] {
+                assert_eq!(
+                    elf.defined_symbol(name).unwrap().bind,
+                    common::STB_LOCAL,
+                    "{name}"
+                );
+                assert!(elf.has_reloc_against(name), "missing reference to {name}");
+            }
+            assert!(!elf.has_symbol("unevaluated"));
+        }
+    }
+}
+
+#[test]
+fn static_inline_asm_references() {
+    for arch in TARGETS {
+        let branch = if arch == TargetArch::AArch64 {
+            "b"
+        } else {
+            "jmp"
+        };
+        let src = format!(
+            r#"
+            static inline void asm_target(void) {{}}
+            static inline void asm_operand(void) {{}}
+            static inline void asm_dead(void) {{}}
+            static inline void nop(void) {{}}
+            static inline void asm_wrapper(void) {{ __asm__ volatile ("{branch} asm_" "target"); }}
+            static inline void unused_wrapper(void) {{ __asm__("{branch} asm_dead"); }}
+            void entry(void) {{
+                __asm__ volatile ("nop" :: "r"(asm_operand));
+                asm_wrapper();
+            }}
+        "#
+        );
+        for p in compile_both(arch, &src) {
+            let elf = common::parse_elf64(&object(&p, arch));
+            for name in ["asm_target", "asm_operand", "asm_wrapper"] {
+                assert_eq!(
+                    elf.defined_symbol(name).map(|s| s.bind),
+                    Some(common::STB_LOCAL),
+                    "{name}"
+                );
+            }
+            assert!(elf.has_reloc_against("asm_target"));
+            assert!(
+                !elf.symbols
+                    .iter()
+                    .any(|s| s.name == "asm_target" && s.shndx == common::SHN_UNDEF)
+            );
+            assert!(!elf.has_symbol("asm_dead"));
+            assert!(!elf.has_symbol("nop"));
+        }
+    }
+}
+
+#[test]
+fn inline_linkage() {
+    let src = r#"
+        static inline int local_proto(int x);
+        static inline int inherited(int x);
+        extern inline int inherited(int x) { return x; }
+        int local_proto(int x) { return inherited(x); }
+        static int dead_proto(int x);
+        inline int dead_proto(int x) { return x; }
+        static inline __attribute__((gnu_inline)) int local_gnu(int x) { return local_proto(x); }
+        extern inline int external(int x) { return x; }
+        extern inline __attribute__((gnu_inline)) int fallback(int x) { return local_gnu(x); }
+        extern inline __attribute__((gnu_inline)) int shadowed(int x) { return x; }
+        extern inline __attribute__((gnu_inline)) int replaced(int x) { return x; }
+        int replaced(int x) { return x + 1; }
+        int exported(int shadowed) { return fallback(shadowed); }
+    "#;
+    for arch in TARGETS {
+        for p in compile_both(arch, src) {
+            let elf = common::parse_elf64(&object(&p, arch));
+            for name in ["local_proto", "inherited", "local_gnu", "fallback"] {
+                assert_eq!(
+                    elf.defined_symbol(name).map(|s| s.bind),
+                    Some(common::STB_LOCAL),
+                    "{name}"
+                );
+            }
+            for name in ["external", "replaced", "exported"] {
+                assert_eq!(
+                    elf.defined_symbol(name).map(|s| s.bind),
+                    Some(common::STB_GLOBAL),
+                    "{name}"
+                );
+            }
+            assert!(!elf.has_symbol("dead_proto"));
+            assert!(!elf.has_symbol("shadowed"));
         }
     }
 }
@@ -140,6 +286,9 @@ fn type_layout_and_ordering() {
     source.push_str(
         r#"
         _Static_assert(sizeof(_Complex) == 16, "GNU bare");
+        _Static_assert(sizeof(+(unsigned char)1) == sizeof(int), "unary plus promotes");
+        _Static_assert(__imag__ (+2.0i) == 2.0, "unary plus preserves both components");
+        _Static_assert(1 || (1 / 0 > 0), "do not evaluate short-circuited operands");
         _Static_assert(sizeof(long _Complex const double) == 32, "permutation");
         _Static_assert(sizeof(1.0iF) == 8 && sizeof(2.0fj) == 8, "float");
         _Static_assert(sizeof(1.0LJ) == 32 && sizeof(3.0Il) == 32, "long");
@@ -169,6 +318,10 @@ fn complex_type_errors() {
             "x > y",
             "x <= 0",
             "0 >= x",
+            "sizeof(x < y)",
+            "__builtin_constant_p(x <= y)",
+            "__builtin_choose_expr(1, 1, x > y)",
+            "_Generic(1, int: 0, default: x >= y)",
             "x % y",
             "x &= 1",
             "__builtin_complex(1.f, 2.)",
@@ -176,16 +329,66 @@ fn complex_type_errors() {
             "__builtin_complex(x,y)",
             "__builtin_complex(1.)",
             "__imag__ (x+y) = 1",
+            "__real__ (x+y) = 1",
+            "__real__ (+x) = 1",
+            "__imag__ (+x) += 1",
+            "&__imag__ (x+y) != 0",
+            "__imag__ get().z = 3",
         ] {
-            let src = format!("int f(double _Complex x, double _Complex y) {{ return {expr}; }}");
-            let err = compile_pipeline_for_target(&[("bad.c", &src)], arch, &SequentialBackend)
-                .unwrap_err();
+            let src = format!(
+                "struct S {{ double _Complex z; }}; struct S get(void); int f(double _Complex x, double _Complex y) {{ return {expr}; }}"
+            );
+            let err = diagnostic(arch, &src);
             assert!(
                 err.contains("_Complex")
                     || err.contains("__builtin_complex")
                     || err.contains("lvalue"),
                 "{src}: {err}"
             );
+        }
+    }
+}
+
+#[test]
+fn complex_ordering_in_constant_expressions() {
+    for arch in TARGETS {
+        for src in [
+            "int a = __builtin_constant_p(1.0i >= 0.0);",
+            "int b = 0 && (1.0i > 0.);",
+            "int c = 1 ? 1 : (1.0i <= 0.0);",
+            "int d = sizeof(0 || 1.0i < 0);",
+        ] {
+            let err = diagnostic(arch, src);
+            assert!(err.contains("_Complex"), "{src}: {err}");
+        }
+    }
+}
+
+#[test]
+fn unsupported_complex_types_are_diagnostics() {
+    // GNU integer complex is unsupported, not a synonym for double complex.
+    for arch in TARGETS {
+        assert!(diagnostic(arch, "long double _Complex z = +;").contains("missing operand"));
+        for ty in [
+            "_Complex int",
+            "int _Complex",
+            "unsigned __complex__",
+            "long _Complex",
+            "_Complex void",
+            "void _Complex",
+            "_Complex struct S",
+            "struct S _Complex",
+            "double _Complex _Complex",
+        ] {
+            for decl in [
+                format!("{ty} z;"),
+                format!("int f({ty} z) {{ return 0; }}"),
+                format!("int f(void) {{ {ty} z; return 0; }}"),
+            ] {
+                let src = format!("struct S {{ int a; }}; {decl}");
+                let err = diagnostic(arch, &src);
+                assert!(!err.is_empty(), "{src}");
+            }
         }
     }
 }
@@ -226,6 +429,35 @@ const COMPLEX: &str = r#"
         return crowded(a,b,c,d,e,f,g,h,i);
     }
     cl indirect(cl (*fp)(cl,cl), cl x) { return fp(x,1.0iL); }
+    /* With seven doubles preceding h the pair must spill intact. The trailing
+       double is on the stack on AAPCS64, but still in xmm7 on SysV AMD64. */
+    cd receive_d(double a,double b,double c,double d,double e,double f,double g,cd h,double tail) {
+        return h + CMPLX(a + 2*b + 3*c + 4*d, e + 2*f + 3*g + 4*tail);
+    }
+    extern cd gcc_receive_d(double,double,double,double,double,double,double,cd,double);
+    cd send_d(cd z) { return gcc_receive_d(1,2,3,4,5,6,7,z,11); }
+    static int calls;
+    static cd slot;
+    static cd *next_elem(void) { ++calls; return &slot; }
+    int compound_checks(cd alpha) {
+        slot = 1.0 + 1.0i;
+        (*next_elem()) += 2.0 + 3.0i;
+        if (calls != 1 || slot != CMPLX(3,4)) return 1;
+        (*next_elem()) *= alpha;
+        if (calls != 2 || slot != CMPLX(10,5)) return 2;
+        double r = 1.0;
+        r += 2.0 + 5.0i;
+        if (r != 3.0) return 3;
+        r /= 1.0 + 1.0i;
+        if (r != 1.5) return 4;
+        cd z = 2.0i;
+        __real__ z = 4.0;
+        __imag__ z += 2.0;
+        double *p = &__imag__ z;
+        if ((char *)p - (char *)&z != sizeof(double) || *p != 4.0) return 5;
+        *p = 9.0;
+        return z == CMPLX(4,9) ? 0 : 6;
+    }
     cl varargs(int k, ...) {
         __builtin_va_list ap;
         __builtin_va_start(ap, k);
@@ -328,6 +560,11 @@ extern cl construct(long double,long double);
 extern cl call_ld_peer(cl);
 extern cl reverse(double,double,double,double,double,double,double,cl,int);
 extern cl indirect(cl (*)(cl,cl), cl);
+extern int compound_checks(cd);
+extern cd receive_d(double,double,double,double,double,double,double,cd,double), send_d(cd);
+cd gcc_receive_d(double a,double b,double c,double d,double e,double f,double g,cd h,double tail) {
+    return h + CMPLX(a + 2*b + 3*c + 4*d, e + 2*f + 3*g + 4*tail);
+}
 extern cl varargs(int, ...);
 long double ld_peer(cl x) { return creall(x); }
 cl crowded(double a,double b,double c,double d,double e,double f,double g,cl h,int i) {
@@ -339,6 +576,11 @@ cl crowded(double a,double b,double c,double d,double e,double f,double g,cl h,i
 int main(void) {
     int rc = complex_checks();
     if (rc) { fprintf(stderr,"complex_checks returned %d\n",rc); return rc; }
+    rc = compound_checks(2.0 - I);
+    if (rc) { fprintf(stderr,"compound_checks returned %d\n",rc); return rc; }
+    cd h = CMPLX(123.25, -37.5);
+    CHECK(receive_d(1,2,3,4,5,6,7,h,11), h + CMPLX(30,82));
+    CHECK(send_d(h), h + CMPLX(30,82));
     cf x = 3 + 4*I, y = 1 - I;
     CHECK(relayf(x,y), x-y+I);
     CHECK(relayd(x,y), x-y+I);
@@ -393,6 +635,30 @@ fn hermetic_object() {
         assert_eq!(cd.aapcs, AapcsSmallRet::HfaF64(2));
         assert!(cf.sysv_eb0_sse && !cf.sysv_eb1_sse);
         assert!(cd.sysv_eb0_sse && cd.sysv_eb1_sse);
+        let recv = get("receive_d");
+        assert_eq!(&recv.param_tys[..7], &[MirType::F64; 7]);
+        assert_eq!(recv.param_struct_layouts[7], Some((16, 8)));
+        let abi = recv.param_tys[7].decode_struct_param_abi(16);
+        assert_eq!(abi.aapcs, AapcsSmallRet::HfaF64(2));
+        assert!(abi.sysv_eb0_sse && abi.sysv_eb1_sse);
+        let pair = get("send_d")
+            .insts
+            .iter()
+            .find(|i| i.op == MirOp::CallArgStruct)
+            .unwrap();
+        assert_eq!(pair.aux, 7);
+        assert_eq!(pair.call_arg_struct_abi(), (16, 8, abi));
+        let checks = get("compound_checks");
+        assert_eq!(
+            checks
+                .insts
+                .iter()
+                .filter(
+                    |i| i.op == MirOp::Call && checks.call_symbols[i.src0 as usize] == "next_elem"
+                )
+                .count(),
+            2
+        );
         let cl = get("relayl");
         assert!(!cl.has_sret);
         if arch == TargetArch::AArch64 {
