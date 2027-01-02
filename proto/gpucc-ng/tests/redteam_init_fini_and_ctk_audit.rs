@@ -29,12 +29,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Barrier};
 
-use gpucc_driver::{CoalescerClient, CompileRequest, ContentDigest128, DriverEnv, SourceInputKind};
+use gpucc_driver::{
+    CoalescerClient, CompileRequest, ContentDigest128, DaemonCliOptions, DriverEnv, SourceInputKind,
+};
 use gpucc_ng::daemon::{compute_invocation_wave_digest, start_resident_daemon};
 use gpucc_ng::run_driver_argv;
-use gpucc_ng::toolchain::{
-    DaemonCliOptions, build_tu_preproc_config_in_cwd, parse_driver_argv_with_env_and_cwd,
-};
+use gpucc_ng::toolchain::{build_tu_preproc_config_in_cwd, parse_driver_argv_with_env_and_cwd};
 use gpucc_preproc::{HeaderCache, Preprocessor};
 
 const DT_INIT_TAG: u64 = 12;

@@ -28,10 +28,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::ParallelCpuBackend;
-use gpucc_codegen::compile_to_target;
+use gpucc_fe::expr_ansv::{f128_bits_from_f64, f128_bits_from_int, f128_bits_from_literal};
 use gpucc_ir::TargetArch;
-use gpucc_ir::expr_ansv::{f128_bits_from_f64, f128_bits_from_int, f128_bits_from_literal};
 
 const GENERIC_DRIVER: &str = "int unit_main(void);\nint main(void) { return unit_main(); }\n";
 

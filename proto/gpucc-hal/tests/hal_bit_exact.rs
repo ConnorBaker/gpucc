@@ -1,6 +1,6 @@
-//! Bit-exactness of `gpucc_hal::HybridBackend` against gpucc-ir's CPU backends.
+//! Bit-exactness of `gpucc_hal::HybridBackend` against gpucc-algebra's CPU backends.
 //!
-//! 1. gpucc-ir's own test corpora compile to byte-identical ELF / PTX through
+//! 1. The frontend test corpora compile to byte-identical ELF / PTX through
 //!    `compile_pipeline` + `emit_target_artifact_with_backend` on `SequentialBackend`,
 //!    `ParallelCpuBackend`, a CPU-only `HybridBackend`, and a `HybridBackend` on every Vulkan
 //!    device present (NVIDIA GB10, Mesa lavapipe).
@@ -13,24 +13,24 @@
 //! an NVIDIA device node and no ICD overrides, a missing NVIDIA or lavapipe device is a failure.
 
 use gpucc_algebra::{
-    ComputeBackend, LexEndo16, LivenessTransfer, Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64,
-    SequentialBackend,
+    AffineAlign, Bicyclic, ComputeBackend, DyckMonoid, EulerMonoid, LexEndo16, LivenessTransfer,
+    Monoid, Opposite, ParallelCpuBackend, PolyHashEndo64, ProductBicyclic, SequentialBackend,
+    align_up,
+};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
+use gpucc_fe::compile_pipeline;
+use gpucc_fe::dyck::{analyze_delimiters, dyck_from_tok_kind};
+use gpucc_fe::layout_euler::{NO_NODE, build_euler_tour, layout_struct};
+use gpucc_fe::lexer::{
+    LexState, N_STATES, TokKind, lex_endo_from_bytes, lex_endo_from_window, lex_source,
+    scan_lexical_states,
 };
 use gpucc_hal::{
     DeviceKind, FusedFrontendOptions, GrainPolicy, GrainTable, HalConfig, HybridBackend,
     MonoidClass, Route, SelectionEnv, TuCodeDyckSummaries, TuDyckSummary, WaveBackend,
     WaveDevicePreference, select_backend,
 };
-use gpucc_ir::dyck::{Bicyclic, DyckMonoid, ProductBicyclic, analyze_delimiters};
-use gpucc_ir::layout_euler::{
-    AffineAlign, EulerMonoid, NO_NODE, align_up, build_euler_tour, layout_struct,
-};
-use gpucc_ir::lexer::{
-    LexState, N_STATES, TokKind, lex_endo_from_bytes, lex_endo_from_window, lex_source,
-    scan_lexical_states,
-};
-use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
-use gpucc_ir::{TargetArch, compile_pipeline};
+use gpucc_ir::TargetArch;
 use gpucc_vk::wave_batch::AdaptiveWaveEngine;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -43,7 +43,7 @@ fn lock_vk_test() -> MutexGuard<'static, ()> {
 }
 
 // ============================================================================
-// Corpora (copied from gpucc-ir's tests so both crates compile the same programs)
+// Corpora (copied from gpucc-codegen's tests so both crates compile the same programs)
 // ============================================================================
 
 struct Corpus {
@@ -102,7 +102,7 @@ fn round3_64_tu() -> Corpus {
     }
 }
 
-/// The round3 program shape as one translation unit of 1024 functions. With a single TU gpucc-ir
+/// The round3 program shape as one translation unit of 1024 functions. With a single TU gpucc-fe
 /// hands the lexer and delimiter scans to the backend instead of pinning them to
 /// `SequentialBackend`, and at about 155 kB this is the corpus whose Pass 1 scan is longer than
 /// the default LexEndo16 grain.
@@ -393,7 +393,8 @@ fn cpu_only_hybrid() -> HybridBackend {
 fn compile_corpus<B: ComputeBackend>(corpus: &Corpus, backend: &B) -> (Vec<Vec<u8>>, Duration) {
     let started = Instant::now();
     let pipeline = compile_pipeline(&corpus.refs(), backend)
-        .unwrap_or_else(|e| panic!("{}: compile_pipeline failed: {e}", corpus.name));
+        .unwrap_or_else(|e| panic!("{}: compile_pipeline failed: {e}", corpus.name))
+        .into_mir_pipeline();
     let opts = EmitOptions::default();
     let artifacts = corpus
         .targets
@@ -459,7 +460,7 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
         rows.push((corpus, bytes, times));
     }
 
-    // Now that `gpucc_ir::algebra::Monoid: 'static`, `ComputeBackend` dispatches directly on
+    // Now that `gpucc_algebra::Monoid: 'static`, `ComputeBackend` dispatches directly on
     // `TypeId::of::<M>()`: on real GPUs the 155 kB monolithic TU's Pass-1 `LexEndo16` scan runs on
     // Vulkan, while software ICDs (`MEASURED_SOFTWARE_ICD == NEVER`) stay on CPU by default.
     for (name, backend) in &devices {
@@ -523,7 +524,7 @@ fn untagged_of(kind: TokKind) -> Bicyclic {
     }
 }
 
-/// Run each algebraic pass of gpucc-ir on `src` with `SequentialBackend`, redo its prefix scan on
+/// Run each algebraic pass of gpucc-fe on `src` with `SequentialBackend`, redo its prefix scan on
 /// `hal`'s typed path from the same scan input, and compare the pass-level results.
 /// Returns how many non-empty scans were issued.
 fn replay_tu(hal: &HybridBackend, src: &str) -> u64 {
@@ -814,7 +815,7 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 
         // A monoid with no GPU kernel: the tagged Dyck monoid of Pass 2.
         let dyck: Vec<DyckMonoid> = (0..3_000)
-            .map(|i| DyckMonoid::from_tok_kind(if i % 2 == 0 { TokKind::LParen } else { TokKind::RParen }))
+            .map(|i| dyck_from_tok_kind(if i % 2 == 0 { TokKind::LParen } else { TokKind::RParen }))
             .collect();
         assert_eq!(hal.planned_route::<DyckMonoid>(dyck.len()), Route::CpuNoKernel);
         assert_eq!(hal.inclusive_scan_static(&dyck), SequentialBackend.inclusive_scan(&dyck));
@@ -871,7 +872,7 @@ fn fallback_routes_are_exact_and_counted_per_monoid() {
 }
 
 #[test]
-fn ir_lexer_generators_use_the_kernel_slice_directly() {
+fn frontend_lexer_generators_use_the_kernel_slice_directly() {
     let lookaheads = [
         None,
         Some(b'/'),
@@ -994,8 +995,8 @@ fn lexer_scan_uses_the_direct_lex_endo16_grain_and_class() {
 }
 
 #[test]
-fn monoid_classes_track_gpucc_ir_type_names() {
-    // Shared monoids have the canonical TypeId; frontend-local types use the name fallback.
+fn monoid_classes_track_shared_algebra_types() {
+    // All frontend monoids use the shared algebra types.
     assert_eq!(MonoidClass::of::<LexEndo16>(), MonoidClass::LexEndo16);
     assert_eq!(MonoidClass::of::<AffineAlign>(), MonoidClass::AffineAlign);
     assert_eq!(MonoidClass::of::<Bicyclic>(), MonoidClass::Bicyclic);
@@ -1008,11 +1009,11 @@ fn monoid_classes_track_gpucc_ir_type_names() {
         MonoidClass::OppositeLivenessTransfer
     );
     assert_eq!(
-        MonoidClass::of::<gpucc_ir::expr_ansv::MinAnsvKey>(),
+        MonoidClass::of::<gpucc_algebra::MinAnsvKey>(),
         MonoidClass::MinAnsvKey
     );
     assert_eq!(
-        MonoidClass::of::<gpucc_ir::algebra::FlaggedMonoid<Bicyclic>>(),
+        MonoidClass::of::<gpucc_algebra::FlaggedMonoid<Bicyclic>>(),
         MonoidClass::Flagged
     );
     assert_eq!(MonoidClass::of::<Opposite<Bicyclic>>(), MonoidClass::Opposite);
@@ -1067,13 +1068,13 @@ fn trait_path_census_of_the_compile_pipeline() {
         let lexer = stats.class(MonoidClass::LexEndo16);
         let dyck = stats.class(MonoidClass::DyckMonoid);
         if corpus.tus.len() == 1 {
-            // One TU: gpucc-ir hands the Pass 1 / Pass 2 scans to the backend.
+            // One TU: gpucc-fe hands the Pass 1 / Pass 2 scans to the backend.
             assert_eq!(lexer.total_calls(), 1, "{}:\n{stats}", corpus.name);
             assert_eq!(lexer.max_len, corpus.total_bytes() as u64);
             assert_eq!(dyck.calls(Route::CpuNoKernel), 1, "{}:\n{stats}", corpus.name);
             assert_eq!(stats.class(MonoidClass::ProductBicyclic).total_calls(), 1);
         } else {
-            // Several TUs: gpucc-ir pins those scans to `SequentialBackend` per TU itself.
+            // Several TUs: gpucc-fe pins those scans to `SequentialBackend` per TU itself.
             assert_eq!(lexer.total_calls(), 0, "{}:\n{stats}", corpus.name);
             assert_eq!(dyck.total_calls(), 0, "{}:\n{stats}", corpus.name);
         }

@@ -28,13 +28,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::{compile_to_target, emit_target_artifact};
-use gpucc_ir::itanium_mangle::{
+use gpucc_codegen::emit_target_artifact;
+use gpucc_fe::compile_pipeline;
+use gpucc_fe::itanium_mangle::{
     AbiLinkage, BuiltinType, CtorVariant, DtorVariant, MangleFuncDecl, MangleTemplateArg,
     MangleType, NameSegment, OperatorKind, format_seq_id, mangle_function,
 };
-use gpucc_ir::{TargetArch, compile_pipeline};
+use gpucc_ir::TargetArch;
 
 fn find_ptxas() -> Option<PathBuf> {
     common::try_ptxas()
@@ -446,7 +448,7 @@ fn itanium_abi_differential_against_cxxfilt_and_gxx_nm() {
 
     let pipeline =
         compile_pipeline(&[("diff.cpp", diff_cpp)], &ParallelCpuBackend::with_threads(4))
-            .expect("gpucc-ir compiled diff.cpp");
+            .expect("gpucc-ir compiled diff.cpp").into_mir_pipeline();
     let gpucc_syms: HashSet<String> = pipeline
         .split
         .host
@@ -789,7 +791,8 @@ fn cute_layout_partial_specialization_tiled_gemm_raii_and_ptxas_sm90() {
     let dir = scratch_dir("cute_gemm_ptx_arm64");
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline =
-        compile_pipeline(&[("cute_gemm.cu", cute_cu)], &backend).expect("CuTe .cu compiled");
+        compile_pipeline(&[("cute_gemm.cu", cute_cu)], &backend).expect("CuTe .cu compiled")
+        .into_mir_pipeline();
 
     // 1. Verify PTX 8.0 codegen + NVIDIA `ptxas -arch=sm_90` cubin assembly!
     let ptx_bytes = emit_target_artifact(&pipeline, TargetArch::Ptx).expect("PTX emitted");
@@ -1238,8 +1241,9 @@ fn parallel_vs_sequential_determinism_on_cxx17_modules() {
     "#;
 
     let batch = [("tu1.cu", tu1), ("tu2.cpp", tu2)];
-    let p_par = compile_pipeline(&batch, &ParallelCpuBackend::with_threads(4)).unwrap();
-    let p_seq = compile_pipeline(&batch, &SequentialBackend).unwrap();
+    let p_par = compile_pipeline(&batch, &ParallelCpuBackend::with_threads(4)).unwrap()
+        .into_mir_pipeline();
+    let p_seq = compile_pipeline(&batch, &SequentialBackend).unwrap().into_mir_pipeline();
 
     for target in [TargetArch::AArch64, TargetArch::X86_64, TargetArch::Ptx] {
         let b_par = emit_target_artifact(&p_par, target).unwrap();
@@ -1442,9 +1446,9 @@ fn end_to_end_cxx17_elf_linkage_and_ptx_targets() {
         }
     "#;
     let sources = [("cute.cu", src)];
-    let arm = gpucc_codegen::compile_parallel(&sources, TargetArch::AArch64).unwrap();
-    let x86 = gpucc_codegen::compile_parallel(&sources, TargetArch::X86_64).unwrap();
-    let ptx = gpucc_codegen::compile_parallel(&sources, TargetArch::Ptx).unwrap();
+    let arm = common::compile_parallel(&sources, TargetArch::AArch64).unwrap();
+    let x86 = common::compile_parallel(&sources, TargetArch::X86_64).unwrap();
+    let ptx = common::compile_parallel(&sources, TargetArch::Ptx).unwrap();
     assert_eq!(common::parse_elf64(&arm).e_machine, common::EM_AARCH64);
     assert!(std::str::from_utf8(&ptx).unwrap().contains(".entry"));
     let ptx_f = dir.join("cute.ptx");
@@ -1644,7 +1648,7 @@ int main() {{
     // The MIR carries the convention explicitly: the callee is flagged, and each call stages its
     // result pointer as a marked first argument (`CallArg.src1 == 1`).
     let pipeline = compile_pipeline(&[("bug01.cpp", gpucc_src.as_str())], &SequentialBackend)
-        .expect("gpucc-ir compiled bug01.cpp");
+        .expect("gpucc-ir compiled bug01.cpp").into_mir_pipeline();
     let host_funcs = &pipeline.split.host.funcs;
     let func = |name: &str| {
         host_funcs

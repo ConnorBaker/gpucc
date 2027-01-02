@@ -24,14 +24,14 @@ use common::{
 };
 use gpucc_algebra::ParallelCpuBackend;
 use gpucc_codegen::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
-use gpucc_codegen::emit_cuda_host_elf;
-use gpucc_codegen::emit_target_artifact;
+use gpucc_codegen::{emit_cuda_host_elf, emit_target_artifact};
 use gpucc_driver::{FatbinImage, HostElfArch, build_fatbin_container, device_link_rdc_elf_objects};
+use gpucc_fe::compile_pipeline;
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
 };
 use gpucc_ir::mir::{MirFunc, MirInst, MirModule, MirOp};
-use gpucc_ir::{CompiledPipeline, TargetArch, compile_pipeline};
+use gpucc_ir::{MirPipeline, TargetArch};
 
 fn mir_func<'a>(m: &'a MirModule, name: &str) -> &'a MirFunc {
     m.funcs
@@ -58,7 +58,7 @@ fn build_live_cuda_object(
     live: &LiveGb10,
     dir: &Path,
     tu_name: &str,
-    pipeline: &CompiledPipeline,
+    pipeline: &MirPipeline,
     ptx: &str,
 ) -> std::path::PathBuf {
     let stem = tu_name.trim_end_matches(".cu");
@@ -241,7 +241,7 @@ fn critical1_host_by_value_struct_args_aapcs64_and_sysv() {
     let test = "critical1_host_by_value_struct_args_aapcs64_and_sysv";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("struct_args.c", HOST_STRUCT_ARGS_SRC)], &backend)
-        .expect("compile struct_args.c");
+        .expect("compile struct_args.c").into_mir_pipeline();
     let host = &pipeline.split.host;
 
     // MIR: every by-value struct argument is a `CallArgStruct` carrying its exact layout
@@ -400,7 +400,7 @@ fn critical1_ptx_by_value_struct_call_params_and_live_gb10_10_arg_3d_kernel() {
     let test = "critical1_ptx_by_value_struct_call_params_and_live_gb10_10_arg_3d_kernel";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("struct_args.cu", DEVICE_STRUCT_ARGS_SRC)], &backend)
-        .expect("compile struct_args.cu");
+        .expect("compile struct_args.cu").into_mir_pipeline();
 
     // Host `main` passes `p3` by value to the launch stub in the middle of 9 scalars.
     assert_eq!(struct_arg_layouts(mir_func(&pipeline.split.host, "main")), vec![(16, 8)]);
@@ -536,7 +536,7 @@ fn critical2_host_address_of_index_field_arrow_and_deref() {
     let test = "critical2_host_address_of_index_field_arrow_and_deref";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("addr.c", HOST_ADDRESS_OF_SRC)], &backend)
-        .expect("compile addr.c");
+        .expect("compile addr.c").into_mir_pipeline();
     let arm_obj = emit_target_artifact(&pipeline, TargetArch::AArch64).expect("emit AArch64");
     emit_target_artifact(&pipeline, TargetArch::X86_64).expect("emit x86-64");
 
@@ -644,7 +644,7 @@ fn critical2_device_atomics_through_address_of_live_gb10() {
     let test = "critical2_device_atomics_through_address_of_live_gb10";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("addr_of.cu", DEVICE_ADDRESS_OF_SRC)], &backend)
-        .expect("compile addr_of.cu");
+        .expect("compile addr_of.cu").into_mir_pipeline();
     let ptx = emit_ptx_module_with_arch(&pipeline.split.device, "sm_121").expect("emit PTX");
     // Three atomics, each on a COMPUTED address (shared tile element, `c->b`, `d_tile_out[tid]`).
     assert_eq!(ptx.matches("atom.add.u32").count() + ptx.matches("atom.add.s32").count(), 3,
@@ -757,7 +757,7 @@ fn high1_kernel_function_pointer_decay_func_attributes_and_direct_launch_live_gb
     let test = "high1_kernel_function_pointer_decay_func_attributes_and_direct_launch_live_gb10";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("func_ptr.cu", FUNC_PTR_LAUNCH_SRC)], &backend)
-        .expect("compile func_ptr.cu");
+        .expect("compile func_ptr.cu").into_mir_pipeline();
 
     // `&fp_kernel`, `fp_kernel`, `&host_twice`, `host_twice` all lower to `SymbolAddr`.
     let host = &pipeline.split.host;
@@ -831,7 +831,8 @@ fn medium1_non_rdc_constant_host_shadows_are_local_and_rdc_shadows_stay_global()
 __constant__ int c_lut[4];
 __global__ void lut_kernel(int* d_out) { d_out[threadIdx.x] = c_lut[threadIdx.x & 3]; }
 "#;
-    let pipeline = compile_pipeline(&[("lut.cu", src)], &backend).expect("compile lut.cu");
+    let pipeline = compile_pipeline(&[("lut.cu", src)], &backend).expect("compile lut.cu")
+        .into_mir_pipeline();
     for target in [TargetArch::AArch64, TargetArch::X86_64] {
         let non_rdc = parse_elf64(
             &emit_cuda_host_elf(&pipeline, target, &CudaAbiConfig::default(), false, &backend)
@@ -930,9 +931,9 @@ fn medium1_static_global_kernels_are_module_local_entries() {
     let test = "medium1_static_global_kernels_are_module_local_entries";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipe_a = compile_pipeline(&[("static_a.cu", STATIC_KERNEL_TU_A)], &backend)
-        .expect("compile static_a.cu");
+        .expect("compile static_a.cu").into_mir_pipeline();
     let pipe_b = compile_pipeline(&[("static_b.cu", STATIC_KERNEL_TU_B)], &backend)
-        .expect("compile static_b.cu");
+        .expect("compile static_b.cu").into_mir_pipeline();
     let ptx_a = emit_ptx_module_with_arch(&pipe_a.split.device, "sm_121").unwrap();
     let ptx_b = emit_ptx_module_with_arch(&pipe_b.split.device, "sm_121").unwrap();
 
@@ -1088,7 +1089,7 @@ fn medium2_unsigned_u32_widening_and_float_conversion() {
     let test = "medium2_unsigned_u32_widening_and_float_conversion";
     let backend = ParallelCpuBackend::with_threads(4);
     let pipeline = compile_pipeline(&[("widen.c", UNSIGNED_WIDEN_SRC)], &backend)
-        .expect("compile widen.c");
+        .expect("compile widen.c").into_mir_pipeline();
     let host = &pipeline.split.host;
 
     for name in ["widen_u32", "widen_u32_ul", "implicit_widen_u32", "mixed_add"] {
@@ -1115,7 +1116,7 @@ fn medium2_unsigned_u32_widening_and_float_conversion() {
         )],
         &backend,
     )
-    .expect("compile widen.cu");
+    .expect("compile widen.cu").into_mir_pipeline();
     let ptx = emit_ptx_module_with_arch(&dev.split.device, "sm_121").expect("emit PTX");
     assert!(ptx.contains("cvt.u64.u32"), "PTX:\n{ptx}");
 

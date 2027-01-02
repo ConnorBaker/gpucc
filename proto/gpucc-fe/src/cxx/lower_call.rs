@@ -1,15 +1,14 @@
 //! HIR Call, Virtual Vtable Dispatch, CUDA `<<<...>>>` Launch & Lambda Closure Lowerer.
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::algebra::ComputeBackend;
-use crate::c99_ext::BitIntrinsicKind;
 use crate::cuda_abi::{resolve_builtin_cudart_host_func, resolve_cuda_device_intrinsic};
 use crate::hir::{
-    ExecSpace, HirBinOp, HirExternFunc, HirFnSig, HirLValue, HirOpId, HirOpKind, HirScopeId,
-    HirStmt, HirStmtId, HirType, HirTypeTable, HirUnaryOp, SymLinkage, TypeId,
+    HirBinOp, HirExternFunc, HirFnSig, HirLValue, HirOpId, HirOpKind, HirScopeId, HirStmt,
+    HirStmtId, HirType, HirTypeTable, HirUnaryOp, TypeId,
 };
 use crate::itanium_mangle::{AbiLinkage, BuiltinType, OperatorKind};
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::mir::{BitIntrinsicKind, ExecSpace, SymLinkage};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -886,7 +885,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 let mut arg_ops: Vec<HirOpId> = Vec::with_capacity(args.len());
                 for (i, av) in args.iter().enumerate() {
                     if let Some(lk) = av.cxx_ty.decay().simd_lane_kind(self.compiler.is_aarch64) {
-                        let vty = lk.intern_hir_type(&mut self.compiler.types);
+                        let vty = crate::simd::intern_hir_type(lk, &mut self.compiler.types);
                         arg_ops.push(self.coerce_hir_op(av.op, vty));
                     } else if av
                         .cxx_ty
@@ -1021,7 +1020,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                             return Ok(Some(LoweredVal { op, cxx_ty: CxxType::void(), is_lval: false, lval: None }));
                         }
                         "__atomic_exchange_n" => HirOpKind::AtomicXchg { ptr, val },
-                        "__atomic_fetch_sub" => HirOpKind::AtomicRmw { rmw_op: crate::mir::ATOMIC_RMW_SUB, ptr, val },
+                        "__atomic_fetch_sub" => HirOpKind::AtomicRmw { rmw_op: gpucc_ir::mir::ATOMIC_RMW_SUB, ptr, val },
                         _ => HirOpKind::AtomicFetchAdd { ptr, val },
                     }
                 };
@@ -1147,7 +1146,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                 if self.compiler.seen_externs.insert("abort".to_string()) {
                     self.compiler.extern_funcs.push(crate::hir::HirExternFunc {
                         name: "abort".to_string(),
-                        exec_space: crate::hir::ExecSpace::Host,
+                        exec_space: gpucc_ir::mir::ExecSpace::Host,
                         ret_ty: HirTypeTable::VOID,
                         param_tys: Vec::new(),
                         variadic: false,

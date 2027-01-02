@@ -3,17 +3,16 @@
 
 use std::borrow::Cow;
 
-use gpucc_algebra::LexEndo16;
-use gpucc_ir::algebra::{Monoid, ParallelCpuBackend, SequentialBackend};
-use gpucc_ir::dyck::analyze_delimiters;
-use gpucc_ir::expr_ansv::{
+use gpucc_algebra::{LexEndo16, Monoid, ParallelCpuBackend, SequentialBackend};
+use gpucc_fe::compile_pipeline;
+use gpucc_fe::dyck::analyze_delimiters;
+use gpucc_fe::expr_ansv::{
     ExprNodeKind, f128_bits_from_literal, parse_expr_ansv, parse_hex_float, parse_int_literal,
     strip_float_digit_separators, x87_const_from_literal,
 };
-use gpucc_ir::lexer::{
+use gpucc_fe::lexer::{
     LexState, N_STATES, TokKind, lex_endo_from_window, lex_source, scan_lexical_states,
 };
-use gpucc_ir::compile_pipeline;
 
 const MIXED: &str = r#"#warning 1'000 don't }
 #define COUNT(x) ((x) + 1'000) \

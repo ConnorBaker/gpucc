@@ -2,7 +2,7 @@
 name = "gpucc-ir"
 version = "0.1.0"
 edition = "2024"
-description = "Algebraic Columnar Multi-Level IR (Flat-MLIR) Compiler Prototype for gpucc"
+description = "Columnar MIR, target descriptors, optimization, liveness and host/device splitting"
 license = "MIT OR Apache-2.0"
 
 [lib]
@@ -11,4 +11,5 @@ path = "src/lib.rs"
 
 [dependencies]
 gpucc-algebra = { path = "../gpucc-algebra" }
+gpucc-cir = { path = "../gpucc-cir" }
 rustc-hash.workspace = true

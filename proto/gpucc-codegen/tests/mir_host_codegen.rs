@@ -8,10 +8,12 @@ use gpucc_codegen::emit_target_artifact;
 use gpucc_codegen::isa::{AARCH64_ISA, TargetIsa, X86_64Isa};
 use gpucc_codegen::regalloc::{EhPadPolicy, PhysLoc, allocate_registers, analyze_mir_liveness};
 use gpucc_ehframe::{lsda::ParsedLsda, parse_eh_frame};
+use gpucc_fe::compile_pipeline;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::{
-    MirBlock, MirInst, MirOp, MirStackSlot, MirType, NO_VREG, compute_mir_liveness,
+    HOST_INLINE_ASM_STUB_PREFIX, MirBlock, MirInst, MirOp, MirStackSlot, MirType, NO_VREG,
+    compute_mir_liveness,
 };
-use gpucc_ir::{TargetArch, compile_pipeline};
 use rayon::ThreadPoolBuilder;
 
 const TARGETS: [(TargetArch, &dyn TargetIsa); 2] = [
@@ -34,7 +36,7 @@ fn loop_backedge_values_never_alias_temporaries() {
             return acc;
         }
     "#;
-    let p = compile_pipeline(&[("loop.c", source)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("loop.c", source)], &SequentialBackend).unwrap().into_mir_pipeline();
     let f = &p.split.host.funcs[0];
     let live = analyze_mir_liveness(f, &SequentialBackend);
     let ir = compute_mir_liveness(f, &SequentialBackend);
@@ -69,7 +71,7 @@ fn vector_live_across_direct_or_indirect_call_must_spill() {
         V direct(V v) { helper(); return v; }
         V indirect(V v, void (*f)(void)) { f(); return v; }
     "#;
-    let p = compile_pipeline(&[("vectors.c", src)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("vectors.c", src)], &SequentialBackend).unwrap().into_mir_pipeline();
     for (name, op) in [("direct", MirOp::Call), ("indirect", MirOp::CallIndirect)] {
         let f = p.split.host.funcs.iter().find(|f| f.name == name).unwrap();
         assert!(f.insts.iter().any(|i| i.op == op));
@@ -97,7 +99,8 @@ fn unwind_only_vector_and_pointer_use_real_aligned_frame_slots() {
     // Neither parameter is used on the normal path, which even overwrites the pointer.
     let source = "typedef float V __attribute__((vector_size(16)));\n\
         extern void may_throw(void); void guarded(V *out, V v) { may_throw(); *out = v; }";
-    let mut p = compile_pipeline(&[("guarded.c", source)], &SequentialBackend).unwrap();
+    let mut p = compile_pipeline(&[("guarded.c", source)], &SequentialBackend).unwrap()
+        .into_mir_pipeline();
     let module = &mut p.split.host;
     module.unwind_tables = true;
     let f = &mut module.funcs[0];
@@ -202,7 +205,7 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
         int b(int x) { return helper(x+1); }
         int a(int x) { return helper(x+2); }
     "#;
-    let mut p = compile_pipeline(&[("order.c", source)], &SequentialBackend).unwrap();
+    let mut p = compile_pipeline(&[("order.c", source)], &SequentialBackend).unwrap().into_mir_pipeline();
     p.split.host.unwind_tables = true;
     let one = ThreadPoolBuilder::new().num_threads(1).build().unwrap();
     let many = ThreadPoolBuilder::new().num_threads(8).build().unwrap();
@@ -241,7 +244,8 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
     }
     // Exercise the parallel path with real C++ landing pads, LSDA relocations and RTTI slots.
     let exceptions = include_str!("cxx_fixtures/exceptions_and_rtti.cpp");
-    let eh = compile_pipeline(&[("exceptions.cpp", exceptions)], &SequentialBackend).unwrap();
+    let eh = compile_pipeline(&[("exceptions.cpp", exceptions)], &SequentialBackend).unwrap()
+        .into_mir_pipeline();
     for (target, _) in TARGETS {
         let emit = || emit_target_artifact(&eh, target).unwrap();
         let bytes = one.install(emit);
@@ -270,7 +274,7 @@ fn host_module_declaration_order_and_lowest_error_are_pool_independent() {
 #[test]
 fn fused_branch_does_not_discard_other_definitions_of_its_destination() {
     let src = "int reset(int x, int n) { x = n > 0; if (x) return 1; return 0; }";
-    let p = compile_pipeline(&[("reset.c", src)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("reset.c", src)], &SequentialBackend).unwrap().into_mir_pipeline();
     let f = &p.split.host.funcs[0];
     assert!(
         f.insts
@@ -290,7 +294,7 @@ fn cmp_branch_fusion_materializes_the_result_only_when_live_in_a_successor() {
         int live(int n) { int x = n > 0; if (x) return x; return 7; }
         int dead(int n) { int x = n > 0; if (x) return 1; return 7; }
     "#;
-    let p = compile_pipeline(&[("cmp.c", src)], &SequentialBackend).unwrap();
+    let p = compile_pipeline(&[("cmp.c", src)], &SequentialBackend).unwrap().into_mir_pipeline();
     for f in &p.split.host.funcs {
         let cmp = f
             .insts
@@ -323,5 +327,102 @@ fn cmp_branch_fusion_materializes_the_result_only_when_live_in_a_successor() {
         };
         assert!(materializes(".text.live"), "{target:?}");
         assert!(!materializes(".text.dead"), "{target:?}");
+    }
+}
+
+#[test]
+fn mir_only_cuda_launch_and_inline_asm_share_one_host_object() {
+    // No __constant__ declaration: only the launch flag can select CUDA host emission.
+    let src = r#"
+        __global__ void k(int *p) { *p = 1; }
+        void launch(int *p, int grid, int block, void *stream) {
+            asm volatile("nop" : "+&r"(grid) : "r"(block) : "memory", "cc");
+            k<<<grid, block, 128, stream>>>(p);
+        }
+    "#;
+    let p = compile_pipeline(&[("launch.cu", src)], &SequentialBackend)
+        .unwrap()
+        .into_mir_pipeline();
+    assert!(p.split.host.has_cuda_launches);
+    assert!(!p.split.device.has_cuda_launches);
+    assert!(p.split.device.const_vars.is_empty());
+    let asm = &p.split.host.funcs[0].inline_asms[0];
+    assert_eq!(asm.output_constraints, ["+&r"]);
+    assert_eq!(asm.output_is_readwrite, [true]);
+    assert_eq!(asm.input_constraints, ["r"]);
+    assert_eq!(asm.clobbers, ["memory", "cc"]);
+    for (target, _) in TARGETS {
+        let elf = common::parse_elf64(&emit_target_artifact(&p, target).unwrap());
+        let helper = elf
+            .symbols
+            .iter()
+            .find(|s| s.name.starts_with(HOST_INLINE_ASM_STUB_PREFIX))
+            .unwrap();
+        assert_eq!(helper.bind, common::STB_LOCAL);
+        assert_ne!(helper.shndx, common::SHN_UNDEF);
+        assert!(elf.defined_symbol("k").is_some());
+        for name in [
+            "__cudaPushCallConfiguration",
+            "__cudaPopCallConfiguration",
+            "cudaLaunchKernel",
+            "__cudaRegisterFunction",
+            "atexit",
+            "__cudaUnregisterFatBinary",
+        ] {
+            assert!(elf.has_reloc_against(name), "{target:?}: missing {name}");
+        }
+        assert!(
+            elf.relocs
+                .iter()
+                .any(|r| r.section == ".rela.init_array"
+                    && r.symbol.starts_with("__cuda_module_ctor"))
+        );
+        assert!(!elf.has_symbol("__cudaRegisterVar"));
+    }
+}
+
+#[test]
+fn mir_only_constant_registration_distinguishes_definitions_from_externs() {
+    // No launches or kernels: only the device constant metadata can request registration.
+    let src = "__constant__ int lut[2] = {7, -3}; extern __constant__ int remote[4];";
+    let p = compile_pipeline(&[("lut.cu", src)], &SequentialBackend)
+        .unwrap()
+        .into_mir_pipeline();
+    assert!(!p.split.host.has_cuda_launches);
+    assert!(p.split.host.const_vars.is_empty());
+    assert_eq!(p.split.device.const_vars.len(), 2);
+    let cfg = gpucc_ir::cuda_abi::CudaAbiConfig {
+        rdc: true,
+        module_id: "_lut".into(),
+        ..Default::default()
+    };
+    for (target, _) in TARGETS {
+        let local = emit_target_artifact(&p, target).unwrap();
+        let rdc =
+            gpucc_codegen::emit_cuda_host_elf(&p, target, &cfg, false, &SequentialBackend).unwrap();
+        for (obj, binding) in [(&local, common::STB_LOCAL), (&rdc, common::STB_GLOBAL)] {
+            let elf = common::parse_elf64(obj);
+            let shadow = elf.defined_symbol("lut").unwrap();
+            assert_eq!(shadow.bind, binding);
+            assert_eq!(shadow.size, 8);
+            let offset = elf.sections[shadow.shndx as usize].offset + shadow.value as usize;
+            let expected = [7_i32.to_le_bytes(), (-3_i32).to_le_bytes()].concat();
+            assert_eq!(&obj[offset..offset + 8], expected);
+            assert!(elf.defined_symbol("remote").is_none());
+            assert_eq!(
+                elf.relocs
+                    .iter()
+                    .filter(|r| r.symbol == "__cudaRegisterVar")
+                    .count(),
+                1
+            );
+            assert!(!elf.has_symbol("__cudaRegisterFunction"));
+            assert_eq!(elf.has_section(".init_array"), binding == common::STB_LOCAL);
+            assert_eq!(
+                elf.defined_symbol("__gpucc_register_rdc_lut")
+                    .map(|s| s.bind),
+                (binding == common::STB_GLOBAL).then_some(common::STB_GLOBAL)
+            );
+        }
     }
 }

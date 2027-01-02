@@ -8,14 +8,15 @@ mod common;
 use std::fs;
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::SequentialBackend;
 use gpucc_as::{Arch as AsArch, assemble_module};
 use gpucc_codegen::elf_obj::{Elf64ObjectBuilder, FuncSection};
 use gpucc_codegen::host_inline_asm::lower_tu_host_asm_module;
-use gpucc_codegen::{EmitOptions, compile_to_target, emit_target_artifact_with_asm_and_backend};
-use gpucc_ir::hir::SymLinkage;
-use gpucc_ir::mir::HOST_INLINE_ASM_STUB_PREFIX;
-use gpucc_ir::{TargetArch, compile_pipeline_for_target};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_asm_and_backend};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
+use gpucc_ir::mir::{HOST_INLINE_ASM_STUB_PREFIX, SymLinkage};
 use gpucc_ld::{InputSpec, LinkerConfig, MappedInput, link_input_specs};
 use object::LittleEndian as LE;
 use object::elf::{EM_AARCH64, EM_X86_64};
@@ -82,9 +83,9 @@ top_asm_fn:
         (TargetArch::X86_64, x86_top),
     ] {
         let mut pipe1 =
-            compile_pipeline_for_target(&[("fused.c", c_src)], target, &backend).expect("pipeline");
+            compile_pipeline_for_target(&[("fused.c", c_src)], target, &backend).expect("pipeline")
+            .into_mir_pipeline();
         let asm_mod1 = lower_tu_host_asm_module(
-            Some(&pipe1.hir),
             &mut pipe1.split.host,
             &[top_asm.to_string()],
             target,
@@ -103,9 +104,9 @@ top_asm_fn:
 
         // Verify 100% byte-deterministic emission across repeated runs.
         let mut pipe2 =
-            compile_pipeline_for_target(&[("fused.c", c_src)], target, &backend).expect("pipeline");
+            compile_pipeline_for_target(&[("fused.c", c_src)], target, &backend).expect("pipeline")
+            .into_mir_pipeline();
         let asm_mod2 = lower_tu_host_asm_module(
-            Some(&pipe2.hir),
             &mut pipe2.split.host,
             &[top_asm.to_string()],
             target,
@@ -215,10 +216,10 @@ int main(void) {
 "#;
 
     let backend = SequentialBackend;
-    // Note: exercises standalone `gpucc_ir::compile_pipeline_for_target` +
+    // Note: exercises standalone `gpucc_fe::compile_pipeline_for_target` +
     // `emit_target_artifact_with_asm_and_backend(..., None, ...)` automatic inline-asm lowering!
     let pipe = compile_pipeline_for_target(&[("ucx_probe.c", ucx_c)], TargetArch::AArch64, &backend)
-        .expect("compile UCX inline-asm C probe");
+        .expect("compile UCX inline-asm C probe").into_mir_pipeline();
     let obj = emit_target_artifact_with_asm_and_backend(
         &pipe,
         TargetArch::AArch64,
@@ -267,7 +268,7 @@ int main(void) {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    // Also verify standalone `gpucc_codegen::compile_to_target` lowers x86_64 inline asm in one pass!
+    // Also verify standalone `common::compile_to_target` lowers x86_64 inline asm in one pass!
     let x86_obj = compile_to_target(
         &[(
             "x86_auto.c",
@@ -360,7 +361,7 @@ fn elf64_object_builder_supports_shn_xindex_beyond_65280_sections() {
 
 #[test]
 fn trap5_comdat_sht_group_with_relocs_local_aliases_weak_upgrade_and_shn_xindex() {
-    use gpucc_ir::hir::{HirSymbolAlias, SymVisibility};
+    use gpucc_ir::mir::{SymbolAlias, SymVisibility};
     use object::elf::{SHN_UNDEF, SHT_RELA, STB_GLOBAL, STB_WEAK, STT_FUNC};
 
     let mut builder = Elf64ObjectBuilder::new(EM_AARCH64);
@@ -382,7 +383,7 @@ fn trap5_comdat_sht_group_with_relocs_local_aliases_weak_upgrade_and_shn_xindex(
     }
 
     // 1. STB_LOCAL alias targeting `high_local_target` at section >= 0xff00!
-    builder.symbol_aliases.push(HirSymbolAlias {
+    builder.symbol_aliases.push(SymbolAlias {
         alias_name: "local_high_alias".to_string(),
         target_name: "high_local_target".to_string(),
         linkage: Some(SymLinkage::Local),
@@ -390,7 +391,7 @@ fn trap5_comdat_sht_group_with_relocs_local_aliases_weak_upgrade_and_shn_xindex(
         is_symver: false,
     });
     // 2. Global alias targeting `weak_overridden_fn` (which top-level asm upgrades to STB_GLOBAL)!
-    builder.symbol_aliases.push(HirSymbolAlias {
+    builder.symbol_aliases.push(SymbolAlias {
         alias_name: "alias_to_upgraded_fn".to_string(),
         target_name: "weak_overridden_fn".to_string(),
         linkage: Some(SymLinkage::Global),
@@ -537,4 +538,35 @@ shared_comdat:
     let linked = link_input_specs(&specs, &LinkerConfig::default(), false)
         .expect("gpucc-ld must deduplicate fused COMDAT SHT_GROUP across objects");
     assert_eq!(&linked.bytes[0..4], b"\x7fELF");
+}
+
+#[test]
+fn mir_alone_preserves_inline_asm_constraints_and_clobbers() {
+    for (output, input, clobber, diagnostic) in [
+        ("=m", "r", "memory", "output constraint `=m`"),
+        ("=r", "m", "memory", "input constraint `m`"),
+        ("=r", "r", "sp", "clobber `sp`"),
+    ] {
+        let source = format!(
+            r#"int f(int x) {{ asm volatile("" : "{output}"(x) : "{input}"(x) : "{clobber}"); return x; }}"#
+        );
+        let pipeline = compile_pipeline_for_target(
+            &[("constraints.c", &source)],
+            TargetArch::AArch64,
+            &SequentialBackend,
+        )
+        .unwrap()
+        .into_mir_pipeline();
+        let host = &pipeline.split.host;
+        let asm = &host.funcs[0].inline_asms[0];
+        assert_eq!(asm.output_constraints, [output]);
+        assert_eq!(asm.input_constraints, [input]);
+        assert_eq!(asm.clobbers, [clobber]);
+        for error in [
+            gpucc_codegen::codegen_aarch64::emit_aarch64_elf(host).unwrap_err(),
+            gpucc_codegen::codegen_x86_64::emit_x86_64_elf(host).unwrap_err(),
+        ] {
+            assert!(error.contains(diagnostic), "{error}");
+        }
+    }
 }

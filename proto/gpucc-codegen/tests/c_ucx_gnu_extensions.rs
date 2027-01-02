@@ -5,21 +5,22 @@ mod common;
 
 use gpucc_algebra::SequentialBackend;
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_options};
-use gpucc_ir::hir::SymLinkage;
-use gpucc_ir::mir::{MirInst, MirOp, MirType};
-use gpucc_ir::{CompiledPipeline, TargetArch, compile_pipeline_for_target};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::mir::{MirInst, MirOp, MirType, SymLinkage};
+use gpucc_ir::{MirPipeline, TargetArch};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 const TARGETS: [TargetArch; 2] = [TargetArch::AArch64, TargetArch::X86_64];
 
-fn compile(arch: TargetArch, src: &str) -> CompiledPipeline {
+fn compile(arch: TargetArch, src: &str) -> MirPipeline {
     compile_pipeline_for_target(&[("ucx.c", src)], arch, &SequentialBackend)
         .unwrap_or_else(|err| panic!("{arch:?}: {err}\n{src}"))
+        .into_mir_pipeline()
 }
 
-fn object(p: &CompiledPipeline, arch: TargetArch) -> Vec<u8> {
+fn object(p: &MirPipeline, arch: TargetArch) -> Vec<u8> {
     emit_target_artifact_with_options(
         p,
         arch,
@@ -226,7 +227,7 @@ fn transparent_parameter_abi() {
 fn constant_data_and_declarators() {
     for arch in TARGETS {
         let p = compile(arch, CONSTANTS);
-        let get = |name: &str| p.hir.globals.iter().find(|g| g.name == name).unwrap();
+        let get = |name: &str| p.split.host.globals.iter().find(|g| g.name == name).unwrap();
         let root = get("root");
         assert_eq!(root.relocs.len(), 2);
         for (r, offset) in root.relocs.iter().zip([16, 24]) {

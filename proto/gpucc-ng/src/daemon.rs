@@ -42,24 +42,22 @@ use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
 
+use gpucc_algebra::{ComputeBackend, ParallelCpuBackend};
 use gpucc_driver::{
     AbiWaveKey, CoalescerClient, CoalescerConfig, CoalescerMetrics, CoalescerServer,
-    CoalescerServerHandle, CompileRequest, ContentDigest128, DepfileOptions, NvccPhase,
-    TargetArch as CliTargetArch, TuCompileResult, compute_abi_flags_digest,
-    derive_depfile_output_path, format_depfile,
+    CoalescerServerHandle, CompileRequest, ContentDigest128, DaemonCliOptions, DepfileOptions,
+    DriverEnv, NvccPhase, OrderedDriverItem, SourceInputKind, TargetArch as CliTargetArch,
+    TuCompileResult, compute_abi_flags_digest, derive_depfile_output_path, format_depfile,
+    join_cwd_preserving_curdir,
 };
 use gpucc_hal::{
     BackendStatsSnapshot, HalConfig, HybridBackend, SelectionEnv, select_backend_with,
 };
-use gpucc_ir::TargetArch as IrTargetArch;
-use gpucc_ir::algebra::ParallelCpuBackend;
-use gpucc_ir::hir::FrontendOptions;
+use gpucc_ir::{FrontendOptions, TargetArch as IrTargetArch};
 use gpucc_preproc::{HeaderCache, HeaderCacheStats, PpTokenKind};
 
 use crate::toolchain::{
-    CwdPathMapper, DaemonCliOptions, DriverEarlyOutcome, DriverEnv, NgDriverInvocation,
-    OrderedDriverItem, SourceInputKind, join_cwd_preserving_curdir,
-    parse_driver_argv_with_env_and_cwd,
+    CwdPathMapper, DriverEarlyOutcome, NgDriverInvocation, parse_driver_argv_with_env_and_cwd,
 };
 use crate::{
     NgBuildReport, PreprocessedTuEntry, TuPreprocessor, compile_single_tu_object,
@@ -944,7 +942,7 @@ fn preprocess_daemon_job(
     })
 }
 
-fn compile_daemon_job<B: gpucc_ir::algebra::ComputeBackend>(
+fn compile_daemon_job<B: ComputeBackend>(
     ready: PreprocessedDaemonJob,
     backend: &B,
 ) -> TuCompileResult {
@@ -1064,7 +1062,7 @@ pub fn compute_invocation_wave_digest(inv: &NgDriverInvocation) -> (String, Cont
     }
     for f in &inv.parsed.codegen_abi_flags {
         // Preprocessor `-D`/`-U` macros and C-vs-C++ `-std=` dialect flags are handled per-TU by
-        // `Preprocessor` and `gpucc-ir`; exclude them from the wave partition key so mixed C/C++
+        // `Preprocessor` and `gpucc-fe`; exclude them from the wave partition key so mixed C/C++
         // TUs and per-TU `-D` defines targeting the same ISA/ABI coalesce into one unified wave!
         if f.starts_with("-D")
             || f.starts_with("-U")
@@ -1446,7 +1444,7 @@ int n = 1+PLUS 2;
             let header = format!("#line 77 \"virtual.h\"\n{broken}\n");
             cache.insert_virtual_file("/client/bad.h", header.as_bytes());
             let job = preprocess(&cache, source, &[mode]);
-            let result = compile_daemon_job(job, &gpucc_ir::algebra::SequentialBackend);
+            let result = compile_daemon_job(job, &gpucc_algebra::SequentialBackend);
             assert_ne!(result.exit_code, 0);
             assert!(
                 result

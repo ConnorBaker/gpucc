@@ -23,10 +23,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::{EmitOptions, compile_to_target, emit_target_artifact_with_backend};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline_for_target};
 
 const NIX_X86_64_GCC_FALLBACKS: &[&str] = &[
     "/nix/store/cmkz5gp9m4980iml79w9r7ny0bkgz2yr-x86_64-unknown-linux-gnu-gcc-wrapper-16.2.0/bin/x86_64-unknown-linux-gnu-gcc",
@@ -548,7 +550,7 @@ int call_local_aliases(int x) {
     let backend = SequentialBackend;
     for arch in [TargetArch::AArch64, TargetArch::X86_64] {
         let pipe = compile_pipeline_for_target(&[("local_alias.c", src)], arch, &backend)
-            .expect("compile local alias pipeline");
+            .expect("compile local alias pipeline").into_mir_pipeline();
         for pic in [false, true] {
             let opts = EmitOptions {
                 freestanding: false,

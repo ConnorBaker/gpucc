@@ -10,8 +10,9 @@ use std::process::{Command, Output};
 use gpucc_algebra::SequentialBackend;
 use gpucc_codegen::host_inline_asm::prune_unreferenced_host_externs;
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_options};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline_for_target};
 use gpucc_ld::{LinkerConfig, OutputKind, RawInput, link_raw_inputs};
 use object::elf::*;
 use object::read::elf::{Dyn, ElfFile64, ProgramHeader};
@@ -21,7 +22,7 @@ const TARGETS: [TargetArch; 2] = [TargetArch::AArch64, TargetArch::X86_64];
 
 fn object(src: &str, arch: TargetArch, pic: bool, data_sections: bool) -> Vec<u8> {
     let mut p = compile_pipeline_for_target(&[("tls.c", src)], arch, &SequentialBackend)
-        .unwrap_or_else(|err| panic!("{arch:?}: {err}\n{src}"));
+        .unwrap_or_else(|err| panic!("{arch:?}: {err}\n{src}")).into_mir_pipeline();
     p.split.host.data_sections = data_sections;
     emit_target_artifact_with_options(
         &p,
@@ -225,7 +226,8 @@ fn prune_unused_extern_tls_like_ordinary_externs() {
     "#;
     for arch in TARGETS {
         let mut p =
-            compile_pipeline_for_target(&[("tls.c", src)], arch, &SequentialBackend).unwrap();
+            compile_pipeline_for_target(&[("tls.c", src)], arch, &SequentialBackend).unwrap()
+            .into_mir_pipeline();
         assert_eq!(p.split.host.globals.len(), 4);
         prune_unreferenced_host_externs(&mut p.split.host);
         for pic in [false, true] {

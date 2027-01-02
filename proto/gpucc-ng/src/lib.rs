@@ -7,9 +7,9 @@
 //!   Makefile depfile emission, and byte-exact `.nv_fatbin` / `.nvFatBinSegment` ELF64 packaging.
 //! - `gpucc-preproc`: Parallel algebraic C11/C++20/GNU/CUDA preprocessor with a cross-TU
 //!   `Arc<HeaderCache>`, 5-tier `#include` / `#include_next` resolution, and `$O(1)$` MIOPT.
-//! - `gpucc-fe`: GNU C/C++/CUDA normalization directly over expanded preprocessing tokens.
-//! - `gpucc-ir`: 5-pass algebraic Flat-MLIR C11 & C++17/20 frontend/middle-end, cross-TU template
-//!   monomorphization and Host + `gpu.module` Device split.
+//! - `gpucc-fe`: GNU C/C++/CUDA normalization, parsing, cross-TU template monomorphization
+//!   and lowering to MIR.
+//! - `gpucc-ir`: Columnar MIR, optimization, liveness and host/device splitting.
 //! - `gpucc-codegen`: `EM_AARCH64`, `EM_X86_64` (`-fPIC`) and `PTX 8.0` emission.
 //! - `gpucc-as`: Clean-room GNU-`as`-compatible `EM_AARCH64` & `EM_X86_64` assembler for `.s`,
 //!   preprocessed `.S`, top-level `asm("...")`, and host inline `asm(...)` templates.
@@ -32,6 +32,7 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
+use gpucc_algebra::{ComputeBackend, LexEndo16, ParallelCpuBackend};
 use gpucc_as::assemble_module;
 use gpucc_codegen::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
 use gpucc_codegen::host_inline_asm::{
@@ -42,22 +43,21 @@ use gpucc_codegen::{
     EmitOptions, emit_cuda_host_elf_with_asm, emit_target_artifact_with_asm_and_backend,
 };
 use gpucc_driver::{
-    ContentDigest128, DepInclude, FatbinImage, FatbinImageKind, FatbinPackOptions, GencodeSpec,
-    HostElfArch, LanguageFamily, NvccPhase, ParsedCommand, TargetArch as CliTargetArch,
-    build_fatbin_container, device_link_rdc_elf_objects, format_depfile,
+    ContentDigest128, DepInclude, DriverEnv, FatbinImage, FatbinImageKind, FatbinPackOptions,
+    GencodeSpec, HostElfArch, LanguageFamily, NvccPhase, OrderedDriverItem, ParsedCommand,
+    SourceInputKind, TargetArch as CliTargetArch, build_fatbin_container,
+    device_link_rdc_elf_objects, format_depfile, join_cwd_preserving_curdir,
     link_rdc_cubins_with_nvlink, pack_fatbin_elf_object,
 };
 use gpucc_fe::gnu_norm::{NormalizedIrSource, render_asm_tokens_to_text};
-use gpucc_fe::{Language, NormalizeOptions, SourceMap};
-use gpucc_ir::algebra::ParallelCpuBackend;
+use gpucc_fe::locations::SourceMap;
+use gpucc_fe::{
+    Language, NormalizeOptions, compile_pipeline_for_target, compile_pipeline_with_options,
+};
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
 };
-use gpucc_ir::hir::FrontendOptions;
-use gpucc_ir::{
-    CompiledPipeline, TargetArch as IrTargetArch, compile_pipeline_for_target,
-    compile_pipeline_with_options,
-};
+use gpucc_ir::{FrontendOptions, MirPipeline, TargetArch as IrTargetArch};
 use gpucc_ld::{
     IcfMode, InputSpec, LinkStats, MappedInput, SealedMemfd, link_input_specs_named,
     resolve_library_in_dirs,
@@ -65,12 +65,10 @@ use gpucc_ld::{
 use gpucc_preproc::{HeaderCache, PreprocTokenStream, Preprocessor, tokens_would_fuse};
 use gpucc_vk::VulkanComputeEngine;
 use gpucc_vk::device::VulkanInstance;
-use gpucc_vk::monoid::LexEndo16;
 
 use crate::toolchain::{
-    DriverEarlyOutcome, DriverEnv, NgDriverInvocation, OrderedDriverItem, SourceInputKind,
-    build_link_plan, build_tu_preproc_config_in_cwd, invocation_from_legacy_options,
-    join_cwd_preserving_curdir, parse_driver_argv, record_nix_store_rpath_for_lib,
+    DriverEarlyOutcome, NgDriverInvocation, build_link_plan, build_tu_preproc_config_in_cwd,
+    invocation_from_legacy_options, parse_driver_argv, record_nix_store_rpath_for_lib,
     resolve_effective_standard,
 };
 
@@ -467,12 +465,12 @@ impl PreprocessedTuEntry {
         Ok((opts.ir_filename(&self.path), norm, map))
     }
 
-    fn compile<B: gpucc_ir::algebra::ComputeBackend>(
+    fn compile<B: ComputeBackend>(
         &self,
         target: IrTargetArch,
         fe_opts: &FrontendOptions,
         backend: &B,
-    ) -> Result<(CompiledPipeline, NormalizedIrSource), String> {
+    ) -> Result<(MirPipeline, NormalizedIrSource), String> {
         let (name, norm, map) = self.prepare(target)?;
         let pipe = compile_pipeline_with_options(
             &[(name.as_str(), norm.source.as_str())],
@@ -480,7 +478,7 @@ impl PreprocessedTuEntry {
             fe_opts,
         )
         .map_err(|e| map.annotate_ir_error(&norm.source, e))?;
-        Ok((pipe, norm))
+        Ok((pipe.into_mir_pipeline(), norm))
     }
 
     /// Retain just the input needed by the next phase. The assembler and `-E` need text;
@@ -522,7 +520,7 @@ impl PreprocessedTuEntry {
     }
 }
 
-pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
+pub(crate) fn validate_single_tu_syntax<B: ComputeBackend>(
     tu: &PreprocessedTuEntry,
     ir_arch: IrTargetArch,
     fe_opts: &FrontendOptions,
@@ -539,7 +537,6 @@ pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
             .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
         if ir_arch != IrTargetArch::Ptx {
             let _ = lower_tu_host_asm_module(
-                Some(&pipe.hir),
                 &mut pipe.split.host,
                 &norm.top_level_asms,
                 ir_arch,
@@ -555,7 +552,7 @@ pub(crate) fn validate_single_tu_syntax<B: gpucc_ir::algebra::ComputeBackend>(
     Ok(())
 }
 
-pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
+pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
     tus: &[PreprocessedTuEntry],
     nvcc_phase: NvccPhase,
     gencodes: &[GencodeSpec],
@@ -592,7 +589,7 @@ pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
         } else {
             e
         }
-    })?;
+    })?.into_mir_pipeline();
 
     match nvcc_phase {
         NvccPhase::Fatbin => {
@@ -623,7 +620,7 @@ pub(crate) fn emit_device_phase_tus<B: gpucc_ir::algebra::ComputeBackend>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
+pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     tu: &PreprocessedTuEntry,
     tu_idx: usize,
     ir_arch: IrTargetArch,
@@ -649,7 +646,6 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
         .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
     let asm_seed = format!("{real_name}#{tu_idx}");
     let asm_module = lower_tu_host_asm_module(
-        Some(&pipe.hir),
         &mut pipe.split.host,
         &norm.top_level_asms,
         ir_arch,
@@ -667,7 +663,7 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
         pic: effective_pic,
         gpu_arch: gencodes[0].real_code.clone(),
     };
-    let has_cuda = !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
+    let has_cuda = !pipe.split.device.funcs.is_empty() || !pipe.split.device.const_vars.is_empty();
     let mut fatbin_imgs = 0usize;
 
     let out_obj = if has_cuda {
@@ -679,9 +675,9 @@ pub(crate) fn compile_single_tu_object<B: gpucc_ir::algebra::ComputeBackend>(
             .device
             .funcs
             .iter()
-            .any(|f| f.exec_space == gpucc_ir::hir::ExecSpace::GlobalKernel);
+            .any(|f| f.exec_space == gpucc_ir::mir::ExecSpace::GlobalKernel);
         if pipe.split.host.funcs.is_empty()
-            && pipe.hir.constant_vars.is_empty()
+            && pipe.split.device.const_vars.is_empty()
             && asm_module.is_none()
             && (freestanding || !has_global_kernel)
         {
@@ -1079,7 +1075,6 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
             let asm_seed = format!("{label_base}#{tu_idx}");
             let asm_module = lower_tu_host_asm_module(
-                Some(&pipe.hir),
                 &mut pipe.split.host,
                 &norm.top_level_asms,
                 ir_arch,
@@ -1099,9 +1094,9 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 gpu_arch: gencodes[0].real_code.clone(),
             };
             let has_cuda =
-                !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
+                !pipe.split.device.funcs.is_empty() || !pipe.split.device.const_vars.is_empty();
             let has_cuda_reg = !want_freestanding && has_cuda;
-            let has_cuda_launches = pipe.hir.has_cuda_launches;
+            let has_cuda_launches = pipe.split.host.has_cuda_launches;
 
             let dev_imgs = if has_cuda {
                 build_fatbin_images_for_device_mir(&pipe.split.device, &gencodes, ptxas_bin, rdc)?
@@ -1161,7 +1156,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 merged_imgs = dev_imgs;
                 if !pipe.split.host.funcs.is_empty()
                     || !pipe.split.host.globals.is_empty()
-                    || !pipe.hir.constant_vars.is_empty()
+                    || !pipe.split.device.const_vars.is_empty()
                     || !pipe.split.host.ctors.is_empty()
                     || !pipe.split.host.dtors.is_empty()
                     || !pipe.split.host.init_array_funcs.is_empty()
@@ -1579,10 +1574,9 @@ pub fn compile_sources_to_link_objects(
                 &[(name.as_str(), src.as_str())],
                 ir_arch,
                 &local_be,
-            )?;
+            )?.into_mir_pipeline();
             let asm_seed = format!("{name}#{tu_idx}");
             let asm_module = lower_tu_host_asm_module(
-                Some(&pipe.hir),
                 &mut pipe.split.host,
                 &[],
                 ir_arch,
@@ -1597,7 +1591,7 @@ pub fn compile_sources_to_link_objects(
                 gpu_arch: gencodes[0].real_code.clone(),
             };
             let has_cuda =
-                !pipe.split.device.funcs.is_empty() || !pipe.hir.constant_vars.is_empty();
+                !pipe.split.device.funcs.is_empty() || !pipe.split.device.const_vars.is_empty();
             let dev_imgs = if has_cuda {
                 build_fatbin_images_for_device_mir(&pipe.split.device, &gencodes, ptxas_bin, rdc)?
             } else {
@@ -1648,7 +1642,7 @@ pub fn compile_sources_to_link_objects(
             }
             let host_obj = if !pipe.split.host.funcs.is_empty()
                 || !pipe.split.host.globals.is_empty()
-                || !pipe.hir.constant_vars.is_empty()
+                || !pipe.split.device.const_vars.is_empty()
                 || !pipe.split.host.ctors.is_empty()
                 || !pipe.split.host.dtors.is_empty()
                 || !pipe.split.host.init_array_funcs.is_empty()

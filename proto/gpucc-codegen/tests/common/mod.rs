@@ -14,13 +14,33 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use gpucc_algebra::{ComputeBackend, ParallelCpuBackend};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
+
+/// Compile one or more `.c`/`.cu` translation units directly to target artifact bytes.
+pub fn compile_to_target<B: ComputeBackend>(
+    sources: &[(&str, &str)],
+    target: TargetArch,
+    backend: &B,
+) -> Result<Vec<u8>, String> {
+    let pipeline = compile_pipeline_for_target(sources, target, backend)?.into_mir_pipeline();
+    emit_target_artifact_with_backend(&pipeline, target, &EmitOptions::default(), backend)
+}
+
+/// Convenience entry point using the default multi-threaded `ParallelCpuBackend`.
+pub fn compile_parallel(sources: &[(&str, &str)], target: TargetArch) -> Result<Vec<u8>, String> {
+    let backend = ParallelCpuBackend::default();
+    compile_to_target(sources, target, &backend)
+}
+
 pub const NIX_PTXAS: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/ptxas";
 pub const NIX_NVLINK: &str =
     "/nix/store/2gg9bplwmbxjpd7fzy1bsrw9p29di8g1-cuda13.5-cuda_nvcc-13.5.37/bin/nvlink";
 pub const NIX_CUDART_LIBDIR: &str =
     "/nix/store/apv40pd7j1dzs1m7yzfs2zhhkm35sd6l-cuda13.5-cuda_cudart-13.5.76/lib";
-pub const HOST_DRIVER_LIBDIR: &str = "/usr/lib/aarch64-linux-gnu";
 
 /// `true` inside a pure Nix `checkPhase` (`nix/gpucc-proto.nix` exports `GPUCC_PURE_SANDBOX=1`).
 pub fn pure_sandbox() -> bool {
@@ -190,7 +210,9 @@ pub fn link_cudart_and_run(live: &LiveGb10, objs: &[&Path], exe: &Path) -> RunOu
     let extra = vec![
         format!("-L{libdir}"),
         "-lcudart".to_string(),
-        format!("-Wl,-rpath,{libdir}:{HOST_DRIVER_LIBDIR}"),
+        // Never put the host's entire driver directory ahead of the compiler's libc.
+        // libcudart dlopens libcuda using its own search path, not this RUNPATH.
+        format!("-Wl,-rpath,{libdir}"),
     ];
     gcc_link_and_run(&live.gcc, objs, &extra, exe)
 }

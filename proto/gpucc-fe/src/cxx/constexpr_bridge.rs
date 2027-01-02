@@ -2,14 +2,13 @@
 
 use std::collections::HashMap as StdHashMap;
 
-use rustc_hash::FxHashMap;
-
-use crate::algebra::ComputeBackend;
-use crate::constexpr_eval::{
-    ConstBinOp, ConstExpr, ConstFuncDef, ConstIntKind, ConstStmt, ConstUnaryOp, ConstVal,
-};
 use crate::cuda_abi::lookup_builtin_cuda_constant;
 use crate::itanium_mangle::BuiltinType;
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::constexpr_eval::{
+    ConstBinOp, ConstExpr, ConstFuncDef, ConstIntKind, ConstStmt, ConstUnaryOp, ConstVal,
+};
+use rustc_hash::FxHashMap;
 
 use super::ast::*;
 use super::cursor::join_ns_name;

@@ -12,6 +12,7 @@ path = "src/lib.rs"
 [dependencies]
 gpucc-algebra = { path = "../gpucc-algebra" }
 gpucc-as = { path = "../gpucc-as" }
+gpucc-cir = { path = "../gpucc-cir" }
 gpucc-ehframe = { path = "../gpucc-ehframe" }
 gpucc-ir = { path = "../gpucc-ir" }
 object.workspace = true

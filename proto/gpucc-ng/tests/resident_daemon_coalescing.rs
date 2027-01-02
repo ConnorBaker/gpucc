@@ -34,8 +34,8 @@ use std::sync::{Arc, Barrier, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use gpucc_driver::DaemonCliOptions;
 use gpucc_ng::daemon::{GPUCC_SOCKET_ENV, start_resident_daemon};
-use gpucc_ng::toolchain::DaemonCliOptions;
 
 /// Process-local lock serializing tests that open a Vulkan instance or benchmark 24-way child waves.
 static VK_TEST_LOCK: Mutex<()> = Mutex::new(());

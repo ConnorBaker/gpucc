@@ -1,13 +1,13 @@
-//! Preprocessed GNU / glibc C & C++ token-stream normalizer for `gpucc-ir`.
+//! Preprocessed GNU / glibc C & C++ token-stream normalizer for `gpucc-fe`.
 //!
 //! The driver bypasses this pass for `-E`.
-//! When compiling to `gpucc-ir`, this pass lowers GNU C/C++ header extensions present in real
+//! When compiling to `gpucc-fe`, this pass lowers GNU C/C++ header extensions present in real
 //! Nixpkgs `glibc.dev` (`<stdint.h>`, `<stddef.h>`, `<stdarg.h>`, `<limits.h>`, `<stdio.h>`,
 //! `<stdlib.h>`, ...) into canonical C99 / C++17 source while:
 //! - Extracting top-level `asm("...")` module blocks for in-memory assembly by `gpucc-as`;
 //! - Recording GNU declaration asm-labels (`int foo(int) __asm__("bar");`, glibc `__REDIRECT`)
 //!   for exact ELF symbol renaming on `MirModule`;
-//! - Preserving layout and ABI attributes supported by `gpucc-ir`, lowering `__mode__(...)` integer
+//! - Preserving layout and ABI attributes supported by `gpucc-fe`, lowering `__mode__(...)` integer
 //!   widths, and diagnosing unsupported constructs such as `#pragma pack` and pinned registers.
 
 use std::borrow::Cow;
@@ -18,10 +18,11 @@ use gpucc_preproc::{
     PpToken, PpTokenKind, SourceFileTable, lex_tokens_from_str, tokens_would_fuse,
 };
 
-use crate::{Language, SourceMap};
+use crate::Language;
+use crate::locations::SourceMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-/// Normalized TU ready for `gpucc-ir`, plus top-level `asm("...")` blocks and symbol asm-labels.
+/// Normalized TU ready for `gpucc-fe`, plus top-level `asm("...")` blocks and symbol asm-labels.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NormalizedIrSource {
     pub source: String,
@@ -269,7 +270,7 @@ pub fn normalize_gnu_c_source(source: &str) -> Result<NormalizedIrSource, String
     normalize_text_for_ir(source, "<input>", false)
 }
 
-/// Normalize already-preprocessed source text (`.i` / `.ii` / `.cui`) for `gpucc-ir`.
+/// Normalize already-preprocessed source text (`.i` / `.ii` / `.cui`) for `gpucc-fe`.
 pub fn normalize_text_for_ir(
     raw_text: &str,
     file_label: &str,
@@ -455,7 +456,7 @@ fn check_pragma(body: &[PpToken]) -> Result<(), String> {
         let args = &body[2..rp];
         let reset = args.is_empty() || (args.len() == 1 && is_ident(&args[0], "pop"));
         if !reset {
-            return Err("unsupported `#pragma pack(...)`: `gpucc-ir` does not yet emit packed aggregate layouts".into());
+            return Err("unsupported `#pragma pack(...)`: `gpucc-fe` does not yet emit packed aggregate layouts".into());
         }
     }
     Ok(())
@@ -559,13 +560,13 @@ enum GnuModeReplacement {
 #[derive(Debug, Default)]
 struct ParsedAttrEffects {
     mode: Option<GnuModeReplacement>,
-    /// Preserved `vector_size(<tokens>)` argument tokens forwarded to `gpucc-ir` in both C and C++.
+    /// Preserved `vector_size(<tokens>)` argument tokens forwarded to `gpucc-fe` in both C and C++.
     vector_size_args: Option<Vec<PpToken>>,
     /// `packed` was requested (`__attribute__((__packed__))` / `[[gnu::packed]]`).
     packed: bool,
     /// `aligned` / `aligned(<tokens>)` specifiers (`None` = bare `aligned`, `Some(args)` = `aligned(args)`).
     aligned_items: Vec<Option<Vec<PpToken>>>,
-    /// Preserved declaration/module attributes forwarded in canonical `__attribute__((...))` form to `gpucc-ir`.
+    /// Preserved declaration/module attributes forwarded in canonical `__attribute__((...))` form to `gpucc-fe`.
     is_weak: bool,
     is_gnu_inline: bool,
     is_transparent_union: bool,
@@ -574,7 +575,7 @@ struct ParsedAttrEffects {
     visibility: Option<String>,
     ctors: Vec<Option<u16>>,
     dtors: Vec<Option<u16>>,
-    /// A layout attribute `gpucc-ir` cannot lower at all (`mode(TI)`).
+    /// A layout attribute `gpucc-fe` cannot lower at all (`mode(TI)`).
     other_layout_hazard: bool,
     layout_hazard: Option<String>,
     hard_error: Option<String>,
@@ -1077,7 +1078,7 @@ fn extract_declarator_name(decl: &[PpToken]) -> Option<String> {
 
 /// If `tokens[lparen..=rparen]` of a function-level inline `asm(...)` uses GCC symbolic operand
 /// names `[dst] "=r"(out)`, rewrite `[name]` -> positional `%0`, `%1`, ... in the template string
-/// and drop `[name]` prefixes so `gpucc-ir` lowers them seamlessly.
+/// and drop `[name]` prefixes so `gpucc-fe` lowers them seamlessly.
 fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpToken>, String> {
     // 1. Collect leading template string literals.
     let mut pos = 0usize;
@@ -1269,7 +1270,7 @@ fn normalize_inline_asm_symbolic_operands(inner: &[PpToken]) -> Result<Vec<PpTok
     Ok(rebuilt)
 }
 
-/// Normalize `gpucc-preproc` `PpToken` stream into canonical C99 / C++17 text for `gpucc-ir`.
+/// Normalize `gpucc-preproc` `PpToken` stream into canonical C99 / C++17 text for `gpucc-fe`.
 pub fn normalize_tokens_for_ir(
     tokens: &[PpToken],
     is_cxx: bool,
@@ -1548,7 +1549,7 @@ pub(super) fn normalize(
                 } else if in_fn_scope {
                     if cur_stmt_saw_register && !has_volatile && is_pure_string_asm {
                         return Err(at(
-                            "unsupported local pinned register variable (`register ... __asm__(\"...\")`): hardware-pinned register variables are not supported by `gpucc-ir`"
+                            "unsupported local pinned register variable (`register ... __asm__(\"...\")`): hardware-pinned register variables are not supported by `gpucc-fe`"
                                 .to_string(),
                         ));
                     }
@@ -1633,7 +1634,7 @@ pub(super) fn normalize(
                 }
                 "_Float64x" | "_Float128" | "_Float128x" | "__float128" if !is_cxx => {
                     // 16-byte extended types: binary128 on AArch64 (the same representation and
-                    // calling convention as `long double`); on x86-64 `gpucc-ir` models only the
+                    // calling convention as `long double`); on x86-64 `gpucc-fe` models only the
                     // size / alignment of `long double` and rejects every value use, so these can
                     // never silently degrade to `double`.
                     for (k, word) in ["long", "double"].into_iter().enumerate() {
@@ -2015,9 +2016,9 @@ fn is_std_c_type_ident(name: &str) -> bool {
     )
 }
 
-/// C++17/20 normalizations for `gpucc_ir::cxx_frontend` (`<cstdint>` `using ::int32_t;` — C++
+/// C++17/20 normalizations for `gpucc_fe::cxx_frontend` (`<cstdint>` `using ::int32_t;` — C++
 /// bitfields, `packed`, `aligned`/`alignas`, and `vector_size` are now lowered natively by
-/// `gpucc_ir::cxx`!).
+/// `gpucc_fe::cxx_frontend`!).
 fn normalize_cxx_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     let mut typedef_names: FxHashSet<String> = FxHashSet::default();
     let n = tokens.len();
@@ -2079,9 +2080,9 @@ fn normalize_cxx_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     Ok(out)
 }
 
-/// C99/C11 normalizations for `gpucc_ir::hir`:
+/// C99/C11 normalizations for `gpucc_fe::hir`:
 /// - Forward `struct Tag;` / `union Tag;` / `typedef struct Tag Alias;`, inline nested aggregates,
-///   and LP64 C bitfields are now lowered natively by `gpucc_ir::hir` & `gpucc_ir::c99_ext`!
+///   and LP64 C bitfields are now lowered natively by `gpucc_fe::hir` & `gpucc_fe::c99_ext`!
 /// - Rewrites bare function-type typedefs `typedef Ret FnName(Params...);` ->
 ///   `typedef Ret (*FnName)(Params...);` (collapsing `FnName *` -> `FnName`), and
 /// - Names unnamed array parameters in function prototypes (`extern char *tmpnam(char[20]);`).
@@ -2155,7 +2156,7 @@ fn normalize_c_tokens(tokens: &[PpToken]) -> Result<Vec<PpToken>, String> {
     Ok(out)
 }
 
-/// GCC / Clang AArch64 builtin vector & ACLE opaque register types `gpucc-ir` has no
+/// GCC / Clang AArch64 builtin vector & ACLE opaque register types `gpucc-fe` has no
 /// representation for: fixed 128-bit AdvSIMD `__Float32x4_t` / `__Float64x2_t`, sizeless SVE
 /// `__SV*_t`, and `<arm_acle.h>` 512-bit `__arm_data512_t`.
 fn is_unrepresentable_builtin_vector_type(name: &str) -> bool {
@@ -2187,7 +2188,7 @@ fn drop_unrepresentable_vector_decl(
         && !item.iter().any(|t| t.is_punct("{") || t.is_punct("="));
     if !is_plain_decl {
         return Err(format!(
-            "unsupported AArch64 builtin vector type `{name}`: `gpucc-ir` has no AdvSIMD / SVE register types"
+            "unsupported AArch64 builtin vector type `{name}`: `gpucc-fe` has no AdvSIMD / SVE register types"
         ));
     }
     if is_ident(&item[0], "typedef")

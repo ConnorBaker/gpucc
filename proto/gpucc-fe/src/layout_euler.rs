@@ -9,9 +9,7 @@
 //!    pointer-jumping list ranking (zero recursive DFS), then scans `EulerMonoid` to compute
 //!    lexical depth, subtree sizes, `O(1)` ancestry queries, and nearest-enclosing-scope resolution.
 
-use crate::algebra::{ComputeBackend, Monoid};
-
-pub use gpucc_algebra::{AffineAlign, AffineLayoutMonoid, EulerMonoid, align_up, align_up_u64};
+use gpucc_algebra::{AffineAlign, ComputeBackend, EulerMonoid, Monoid, align_up};
 
 /// Computed C ABI struct layout.
 #[derive(Clone, Debug, PartialEq, Eq)]

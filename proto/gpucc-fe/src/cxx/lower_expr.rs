@@ -1,13 +1,13 @@
 //! HIR Expression Lowerer (Members, Subscripts, Type Traits, Unary/Binary Operators, Ternary & Folds).
 
-use crate::algebra::ComputeBackend;
-use crate::constexpr_eval::{ConstIntKind, ConstVal};
 use crate::cuda_abi::lookup_builtin_cuda_constant;
 use crate::hir::{
     GpuBuiltin, HirBinOp, HirLValue, HirOpId, HirOpKind, HirScopeId, HirStmt, HirStmtId,
     HirTypeTable, HirUnaryOp,
 };
 use crate::itanium_mangle::{BuiltinType, OperatorKind};
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::constexpr_eval::{ConstIntKind, ConstVal};
 
 use super::ast::*;
 use super::cursor::join_ns_name;
@@ -1237,7 +1237,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         );
         if matches!(
             self.func_exec_space,
-            crate::hir::ExecSpace::Device | crate::hir::ExecSpace::GlobalKernel
+            gpucc_ir::mir::ExecSpace::Device | gpucc_ir::mir::ExecSpace::GlobalKernel
         ) {
             if (hir_field_idx & crate::hir::BITFIELD_MEMBER_FLAG) != 0 {
                 let bidx = (hir_field_idx & !crate::hir::BITFIELD_MEMBER_FLAG) as usize;
@@ -1360,7 +1360,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             let Some(lkind) = base_val.cxx_ty.simd_lane_kind(self.compiler.is_aarch64) else {
                 return Err("invalid SIMD vector lane kind in subscript".to_string());
             };
-            let vec_hir = lkind.intern_hir_type(&mut self.compiler.types);
+            let vec_hir = crate::simd::intern_hir_type(lkind, &mut self.compiler.types);
             let vec_op = self.coerce_hir_op(base_val.op, vec_hir);
             let const_idx = crate::simd::eval_const_hir_int(&self.ops, idx_op).or_else(|| {
                 self.eval_constexpr_in_scope(idx_e, scope)
@@ -1579,7 +1579,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let arg = self.coerce_hir_op(v.op, hty);
                     let neg = self.push_op(
                         HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
-                            op: crate::simd::SimdUnaryOp::Neg,
+                            op: gpucc_ir::mir::simd::SimdUnaryOp::Neg,
                             arg,
                             kind,
                         }),
@@ -1652,7 +1652,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
                     let arg = self.coerce_hir_op(v.op, hty);
                     let bn = self.push_op(
                         HirOpKind::Simd(crate::simd::HirSimdOp::Unary {
-                            op: crate::simd::SimdUnaryOp::BitNot,
+                            op: gpucc_ir::mir::simd::SimdUnaryOp::BitNot,
                             arg,
                             kind,
                         }),
@@ -3077,7 +3077,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         if self.compiler.seen_externs.insert(name.to_string()) {
             self.compiler.extern_funcs.push(crate::hir::HirExternFunc {
                 name: name.to_string(),
-                exec_space: crate::hir::ExecSpace::Host,
+                exec_space: gpucc_ir::mir::ExecSpace::Host,
                 ret_ty,
                 param_tys: param_tys.to_vec(),
                 variadic: false,
@@ -4796,13 +4796,13 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
             _ => return Err(format!("unsupported SIMD vector binary operator `{op:?}`")),
         };
         let lhs_op = if let Some(lk) = ld.simd_lane_kind(self.compiler.is_aarch64) {
-            let vty = lk.intern_hir_type(&mut self.compiler.types);
+            let vty = crate::simd::intern_hir_type(lk, &mut self.compiler.types);
             self.coerce_hir_op(lhs_val.op, vty)
         } else {
             lhs_val.op
         };
         let rhs_op = if let Some(rk) = rd.simd_lane_kind(self.compiler.is_aarch64) {
-            let vty = rk.intern_hir_type(&mut self.compiler.types);
+            let vty = crate::simd::intern_hir_type(rk, &mut self.compiler.types);
             self.coerce_hir_op(rhs_val.op, vty)
         } else {
             rhs_val.op

@@ -29,22 +29,22 @@ mod types;
 
 use std::collections::HashMap as StdHashMap;
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::algebra::{ComputeBackend, SequentialBackend};
-use crate::dyck::{analyze_delimiters, DyckTree};
+use crate::dyck::{DyckTree, analyze_delimiters};
 use crate::hir::{
-    ExecSpace, FrontendOptions, HirConstantVar, HirFunc, HirModule, HirOpKind, HirType,
-    HirTypeTable, MonomorphStats, SymLinkage, TypeId,
+    HirConstantVar, HirFunc, HirModule, HirOpKind, HirType, HirTypeTable, MonomorphStats, TypeId,
 };
-use crate::itanium_mangle::{mangle_global_var, AbiLinkage, NameSegment};
-use crate::lexer::{lex_source, TokTable};
+use crate::itanium_mangle::{AbiLinkage, NameSegment, mangle_global_var};
+use crate::lexer::{TokTable, lex_source};
+use gpucc_algebra::{ComputeBackend, SequentialBackend};
+use gpucc_ir::FrontendOptions;
+use gpucc_ir::mir::{ExecSpace, SymLinkage};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use self::ast::{
     BinOp, CxxConstantVarAst, CxxExpr, CxxFuncAst, CxxGlobalVarAst, CxxParsedUnit, CxxQualName,
     CxxStmt, CxxTypeExpr, FuncSpecialKind, UnaryOp,
 };
-use self::cursor::{cxx_token_dialect, has_cxx17_tokens, join_ns_name, lex_cxx_source, TokCursor};
+use self::cursor::{TokCursor, cxx_token_dialect, has_cxx17_tokens, join_ns_name, lex_cxx_source};
 use self::parser_decl::CxxParser;
 use self::types::{CxxCompiler, CxxType, FuncInstanceId, TemplateSubstEnv};
 
@@ -315,7 +315,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
             other => other,
         };
         let mut val = if matches!(scalar_init, CxxExpr::InitList(items) if items.is_empty()) {
-            crate::constexpr_eval::ConstVal::Int { val: 0, kind: crate::constexpr_eval::ConstIntKind::I32 }
+            gpucc_ir::constexpr_eval::ConstVal::Int { val: 0, kind: gpucc_ir::constexpr_eval::ConstIntKind::I32 }
         } else {
             compiler.eval_cxx_constexpr(scalar_init, ns, None, &empty_env, &StdHashMap::new())?
         };
@@ -419,7 +419,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                 is_defaulted: false,
                 is_noexcept: true,
                 noexcept_expr: None,
-                exec_space: crate::hir::ExecSpace::Host,
+                exec_space: gpucc_ir::mir::ExecSpace::Host,
                 has_explicit_exec_space: false,
                 launch_bounds: None,
                 name: init_fn_name.clone(),
@@ -429,7 +429,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                 body: Some(vec![init_stmt]),
             });
             let _ = compiler.get_or_queue_func_instance(idx, None, &[])?;
-            compiler.ctors.push(crate::hir::HirInitFiniEntry {
+            compiler.ctors.push(gpucc_ir::mir::InitFiniEntry {
                 func_name: init_fn_name,
                 priority: None,
             });
@@ -560,12 +560,12 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
     let defined_global_syms: FxHashSet<String> = compiler
         .globals
         .iter()
-        .filter(|g| g.section != crate::hir::GlobalSectionKind::Extern)
+        .filter(|g| g.section != gpucc_ir::mir::GlobalSectionKind::Extern)
         .map(|g| g.name.clone())
         .collect();
     let mut seen_ext_g = FxHashSet::default();
     compiler.globals.retain(|g| {
-        if g.section == crate::hir::GlobalSectionKind::Extern {
+        if g.section == gpucc_ir::mir::GlobalSectionKind::Extern {
             !defined_global_syms.contains(&g.name) && seen_ext_g.insert(g.name.clone())
         } else {
             true
@@ -584,7 +584,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
         }) {
             let sym = inst.mangled_name.clone();
             for prio in ctors {
-                let entry = crate::hir::HirInitFiniEntry {
+                let entry = gpucc_ir::mir::InitFiniEntry {
                     func_name: sym.clone(),
                     priority: prio,
                 };
@@ -593,7 +593,7 @@ fn lower_cxx_sources_to_hir_on_this_thread<B: ComputeBackend>(
                 }
             }
             for prio in dtors {
-                let entry = crate::hir::HirInitFiniEntry {
+                let entry = gpucc_ir::mir::InitFiniEntry {
                     func_name: sym.clone(),
                     priority: prio,
                 };
@@ -791,7 +791,7 @@ fn emit_anon_cxx_rodata_cstr<B: ComputeBackend + Clone>(
     let id = *anon_str_counter;
     *anon_str_counter += 1;
     let sym = format!(".Lcxx.str.{id}");
-    let mut raw = crate::expr_ansv::string_literal_bytes(s);
+    let mut raw = gpucc_ir::mir::string_literal_bytes(s);
     raw.push(0);
     let len = raw.len() as u32;
     let arr_ty = compiler.types.intern_array(HirTypeTable::I8, len);
@@ -799,7 +799,7 @@ fn emit_anon_cxx_rodata_cstr<B: ComputeBackend + Clone>(
         name: sym.clone(),
         ty: arr_ty,
         linkage: SymLinkage::Local,
-        section: crate::hir::GlobalSectionKind::Rodata,
+        section: gpucc_ir::mir::GlobalSectionKind::Rodata,
         size: len,
         align: 1,
         init_bytes: raw,
@@ -839,7 +839,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                         )
                     )
                 {
-                    (crate::expr_ansv::string_literal_bytes(s).len() + 1) as u32
+                    (gpucc_ir::mir::string_literal_bytes(s).len() + 1) as u32
                 } else if let CxxExpr::InitList(items) = init_e {
                     items.len().max(1) as u32
                 } else {
@@ -917,7 +917,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             name: sym_name,
             ty: hir_ty,
             linkage: SymLinkage::Global,
-            section: crate::hir::GlobalSectionKind::Extern,
+            section: gpucc_ir::mir::GlobalSectionKind::Extern,
             size: 0,
             align,
             init_bytes: Vec::new(),
@@ -939,7 +939,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             name: sym_name,
             ty: hir_ty,
             linkage,
-            section: crate::hir::GlobalSectionKind::Bss,
+            section: gpucc_ir::mir::GlobalSectionKind::Bss,
             size,
             align,
             init_bytes: Vec::new(),
@@ -957,11 +957,11 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             name: sym_name,
             ty: hir_ty,
             linkage,
-            section: crate::hir::GlobalSectionKind::Data,
+            section: gpucc_ir::mir::GlobalSectionKind::Data,
             size: 8,
             align: align.max(8),
             init_bytes: vec![0u8; 8],
-            relocs: vec![crate::hir::DataReloc {
+            relocs: vec![gpucc_ir::mir::DataReloc {
                 offset: 0,
                 symbol: str_sym,
                 addend: 0,
@@ -982,14 +982,14 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         )
         && let Some(s) = extract_cxx_string_lit(init_e)
     {
-        let raw = crate::expr_ansv::string_literal_bytes(s);
+        let raw = gpucc_ir::mir::string_literal_bytes(s);
         let mut bytes = vec![0u8; size as usize];
         let copy_n = raw.len().min(bytes.len());
         bytes[..copy_n].copy_from_slice(&raw[..copy_n]);
         let section = if is_top_const {
-            crate::hir::GlobalSectionKind::Rodata
+            gpucc_ir::mir::GlobalSectionKind::Rodata
         } else {
-            crate::hir::GlobalSectionKind::Data
+            gpucc_ir::mir::GlobalSectionKind::Data
         };
         compiler.globals.push(crate::hir::HirGlobalVar {
             name: sym_name,
@@ -1022,7 +1022,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                 && let Some(s) = extract_cxx_string_lit(item)
             {
                 let str_sym = emit_anon_cxx_rodata_cstr(compiler, s, anon_str_counter);
-                relocs.push(crate::hir::DataReloc {
+                relocs.push(gpucc_ir::mir::DataReloc {
                     offset: off as u64,
                     symbol: str_sym,
                     addend: 0,
@@ -1043,9 +1043,9 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         }
         if all_const {
             let section = if is_top_const && relocs.is_empty() {
-                crate::hir::GlobalSectionKind::Rodata
+                gpucc_ir::mir::GlobalSectionKind::Rodata
             } else {
-                crate::hir::GlobalSectionKind::Data
+                gpucc_ir::mir::GlobalSectionKind::Data
             };
             compiler.globals.push(crate::hir::HirGlobalVar {
                 name: sym_name,
@@ -1112,11 +1112,11 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
             if ok_const {
                 let all_zero = bytes.iter().all(|&b| b == 0);
                 let section = if all_zero && !is_top_const {
-                    crate::hir::GlobalSectionKind::Bss
+                    gpucc_ir::mir::GlobalSectionKind::Bss
                 } else if is_top_const {
-                    crate::hir::GlobalSectionKind::Rodata
+                    gpucc_ir::mir::GlobalSectionKind::Rodata
                 } else {
-                    crate::hir::GlobalSectionKind::Data
+                    gpucc_ir::mir::GlobalSectionKind::Data
                 };
                 compiler.globals.push(crate::hir::HirGlobalVar {
                     name: sym_name,
@@ -1125,7 +1125,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                     section,
                     size,
                     align,
-                    init_bytes: if section == crate::hir::GlobalSectionKind::Bss {
+                    init_bytes: if section == gpucc_ir::mir::GlobalSectionKind::Bss {
                         Vec::new()
                     } else {
                         bytes
@@ -1164,11 +1164,11 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         if scalar_res.is_ok() {
             let all_zero = bytes.iter().all(|&b| b == 0);
             let section = if all_zero && !is_top_const {
-                crate::hir::GlobalSectionKind::Bss
+                gpucc_ir::mir::GlobalSectionKind::Bss
             } else if is_top_const {
-                crate::hir::GlobalSectionKind::Rodata
+                gpucc_ir::mir::GlobalSectionKind::Rodata
             } else {
-                crate::hir::GlobalSectionKind::Data
+                gpucc_ir::mir::GlobalSectionKind::Data
             };
             compiler.globals.push(crate::hir::HirGlobalVar {
                 name: sym_name,
@@ -1177,7 +1177,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
                 section,
                 size,
                 align,
-                init_bytes: if section == crate::hir::GlobalSectionKind::Bss {
+                init_bytes: if section == gpucc_ir::mir::GlobalSectionKind::Bss {
                     Vec::new()
                 } else {
                     bytes
@@ -1194,7 +1194,7 @@ fn register_cxx_global_var<B: ComputeBackend + Clone>(
         name: sym_name,
         ty: hir_ty,
         linkage,
-        section: crate::hir::GlobalSectionKind::Bss,
+        section: gpucc_ir::mir::GlobalSectionKind::Bss,
         size,
         align,
         init_bytes: Vec::new(),
@@ -1264,7 +1264,7 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
             other => {
                 let cv = compiler.eval_cxx_constexpr(other, ns, None, env, &StdHashMap::new())?;
                 match cv {
-                    crate::constexpr_eval::ConstVal::Float(f) => f64::from(f),
+                    gpucc_ir::constexpr_eval::ConstVal::Float(f) => f64::from(f),
                     other_cv => other_cv.as_i64()? as f64,
                 }
             }
@@ -1275,7 +1275,7 @@ fn write_const_elem_bytes<B: ComputeBackend + Clone>(
     let cv = compiler.eval_cxx_constexpr(expr, ns, None, env, &StdHashMap::new())?;
     if elem_hir == HirTypeTable::F32 {
         let f = match cv {
-            crate::constexpr_eval::ConstVal::Float(v) => v,
+            gpucc_ir::constexpr_eval::ConstVal::Float(v) => v,
             other_cv => other_cv.as_i64()? as f32,
         };
         dst[..4].copy_from_slice(&f.to_le_bytes());

@@ -3,6 +3,7 @@
 //! x86-64 under `qemu-x86_64` when available). Every fixture is compiled by `gpucc-ir` for both
 //! targets even when no live toolchain exists.
 
+mod common;
 mod cxx_support;
 
 use cxx_support::{Std, differential, differential_with_headers};

@@ -20,8 +20,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::SequentialBackend;
-use gpucc_codegen::compile_to_target;
 use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};

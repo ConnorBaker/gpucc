@@ -2,16 +2,16 @@
 
 use std::collections::HashMap as StdHashMap;
 
-use rustc_hash::{FxHashMap, FxHashSet};
-
-use crate::algebra::ComputeBackend;
-use crate::constexpr_eval::{ConstIntKind, ConstVal};
 use crate::hir::{
-    ExecSpace, HirBinOp, HirInlineAsm, HirLValue, HirOp, HirOpId, HirOpKind, HirScopeId, HirStmt,
-    HirStmtId, HirSymId, HirSymbol, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, TypeId,
+    HirBinOp, HirInlineAsm, HirLValue, HirOp, HirOpId, HirOpKind, HirScopeId, HirStmt, HirStmtId,
+    HirSymId, HirSymbol, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, TypeId,
 };
 use crate::itanium_mangle::BuiltinType;
 use crate::layout_euler::NO_NODE;
+use gpucc_algebra::ComputeBackend;
+use gpucc_ir::constexpr_eval::{ConstIntKind, ConstVal};
+use gpucc_ir::mir::ExecSpace;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::ast::*;
 use super::lower_class::inspect_auto_qualifiers;

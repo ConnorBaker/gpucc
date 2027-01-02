@@ -22,8 +22,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::OnceLock;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
-use gpucc_codegen::compile_to_target;
 use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
 
@@ -1286,7 +1286,7 @@ void ucx_cpu_barriers(void *ptr) {
     asm volatile ("mrs %0, cntvct_el0" : "=r"(ptr) :: "memory");
 }
 "#;
-    let hir = gpucc_ir::hir::lower_sources_to_hir(&[("ucx_asm.c", asm_src)], &SequentialBackend)
+    let hir = gpucc_fe::hir::lower_sources_to_hir(&[("ucx_asm.c", asm_src)], &SequentialBackend)
         .expect("adjacent `::` and `:::` colons in inline asm must parse cleanly");
     assert_eq!(hir.funcs.len(), 1);
     assert_eq!(hir.funcs[0].inline_asms.len(), 3);

@@ -17,17 +17,17 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::{ParallelCpuBackend, SequentialBackend};
 use gpucc_codegen::codegen_ptx::{emit_ptx_module_with_arch, ptx_version_for_arch};
-use gpucc_codegen::emit_cuda_host_elf;
-use gpucc_codegen::{EmitOptions, compile_to_target, emit_target_artifact_with_options};
+use gpucc_codegen::{EmitOptions, emit_cuda_host_elf, emit_target_artifact_with_options};
 use gpucc_driver::{FatbinImage, build_fatbin_container};
+use gpucc_fe::{compile_pipeline, compile_pipeline_for_target};
+use gpucc_ir::TargetArch;
 use gpucc_ir::cuda_abi::{
     CudaAbiConfig, DEFAULT_FATBIN_WRAPPER_SYMBOL, deterministic_cuda_module_id,
 };
-use gpucc_ir::hir::AapcsSmallRet;
-use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline, compile_pipeline_for_target};
+use gpucc_ir::mir::{AapcsSmallRet, MirInst};
 
 const NIX_X86_64_GXX: &str =
     "/nix/store/cmkz5gp9m4980iml79w9r7ny0bkgz2yr-x86_64-unknown-linux-gnu-gcc-wrapper-16.2.0/bin/x86_64-unknown-linux-gnu-g++";
@@ -390,7 +390,7 @@ Mixed16Rev gpucc_passthrough_m16r(long k) {{
 
     // 1. Pure-Rust MIR ABI descriptor verification across all 9 tricky types:
     let pipeline = compile_pipeline(&[("trap1.cpp", gpucc_cpp.as_str())], &SequentialBackend)
-        .expect("compile trap1.cpp");
+        .expect("compile trap1.cpp").into_mir_pipeline();
     let check_desc = |sym: &str, sz: u8, aapcs: AapcsSmallRet, eb0_sse: bool, eb1_sse: bool| {
         let mf = pipeline
             .split
@@ -1000,7 +1000,7 @@ extern "C" int run_vptr_cdtor_and_pic_entry(int x) {
 
     let emit_pic_elf = |arch: TargetArch| -> Vec<u8> {
         let pipe = compile_pipeline_for_target(&[("trap4.cpp", vptr_cdtor_cpp)], arch, &SequentialBackend)
-            .expect("compile trap4 pipeline");
+            .expect("compile trap4 pipeline").into_mir_pipeline();
         let opts = EmitOptions {
             freestanding: false,
             pic: true,
@@ -1224,6 +1224,7 @@ int main() {
     let pipeline = compile_pipeline(&[("multi_kern.cu", cu_src)], &backend)
         .expect("compile multi_kern.cu");
     assert!(pipeline.hir.has_cuda_launches);
+    let pipeline = pipeline.into_mir_pipeline();
 
     let ptx = emit_ptx_module_with_arch(&pipeline.split.device, "sm_121")
         .expect("emit PTX for multi_kern.cu");

@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+use crate::common::compile_to_target;
 use gpucc_algebra::SequentialBackend;
-use gpucc_codegen::{EmitOptions, compile_to_target, emit_target_artifact_with_options};
+use gpucc_codegen::{EmitOptions, emit_target_artifact_with_options};
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline_for_target};
 use gpucc_preproc::{LangMode, PreprocConfig, PreprocTarget, Preprocessor};
 
 const NIX_X86_64_GCC_FALLBACKS: &[&str] = &[
@@ -281,7 +283,7 @@ __global__ void kern_f4(float4_w2 in_a, float4_w2 in_b, float4_w2* out) {
         TargetArch::AArch64,
         &SequentialBackend,
     )
-    .expect("compile CUDA C++17 alignas(16) float4 pipeline");
+    .expect("compile CUDA C++17 alignas(16) float4 pipeline").into_mir_pipeline();
     let ptx_opts = EmitOptions {
         gpu_arch: "sm_90".to_string(),
         ..EmitOptions::default()
@@ -1115,7 +1117,7 @@ int main(void) {
         TargetArch::AArch64,
         &SequentialBackend,
     )
-    .expect("compile C sizeof(({ ... })) pipeline");
+    .expect("compile C sizeof(({ ... })) pipeline").into_mir_pipeline();
 
     let arm_obj =
         compile_to_target(&[("ucc_stmtexpr.c", c_src)], TargetArch::AArch64, &SequentialBackend)

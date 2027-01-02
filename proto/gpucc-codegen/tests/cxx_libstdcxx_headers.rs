@@ -7,6 +7,7 @@
 //! The headers only exist outside the pure sandbox, so under `GPUCC_PURE_SANDBOX=1` (or without
 //! a `g++`) every test here prints `[SKIP]` and returns.
 
+mod common;
 mod cxx_support;
 
 use cxx_support::differential_with_headers;

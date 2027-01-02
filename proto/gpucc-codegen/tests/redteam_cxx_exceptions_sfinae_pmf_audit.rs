@@ -25,13 +25,15 @@ use gpucc_algebra::SequentialBackend;
 use gpucc_codegen::{EmitOptions, emit_target_artifact_with_backend};
 use gpucc_ehframe::eh_frame_hdr::PT_GNU_EH_FRAME;
 use gpucc_ehframe::parse_eh_frame;
+use gpucc_fe::compile_pipeline_for_target;
+use gpucc_ir::TargetArch;
 use gpucc_ir::mir::MirInst;
-use gpucc_ir::{TargetArch, compile_pipeline_for_target};
 use gpucc_ld::{InputSpec, LinkerConfig, MappedInput, OutputKind, link_input_specs};
 
 fn compile_pic_object(name: &str, src: &str, arch: TargetArch) -> Vec<u8> {
     let pipeline = compile_pipeline_for_target(&[(name, src)], arch, &SequentialBackend)
-        .unwrap_or_else(|e| panic!("compile_pipeline_for_target({name}, {arch:?}) failed: {e}"));
+        .unwrap_or_else(|e| panic!("compile_pipeline_for_target({name}, {arch:?}) failed: {e}"))
+        .into_mir_pipeline();
     let opts = EmitOptions {
         freestanding: false,
         pic: true,
