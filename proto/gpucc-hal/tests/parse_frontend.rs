@@ -3,7 +3,8 @@ use gpucc_algebra::{
     cpu_exclusive_scan, cpu_inclusive_scan,
 };
 use gpucc_hal::{
-    GpuToken, HybridBackend, ParseWave, SelectionEnv, WaveBackend, select_backend, token_kind as k,
+    GpuToken, HybridBackend, MemoryTransport, MemoryTransportPolicy, ParseWave, SelectionEnv,
+    WaveBackend, select_backend, token_kind as k,
 };
 use gpucc_vk::{GpuMonoid, cpu_parse_frontend_wave};
 use std::time::Instant;
@@ -104,7 +105,15 @@ fn wave_matches_cpu_all_columns_and_routes() {
         assert_eq!(actual.report.backend, WaveBackend::Vulkan);
         assert_eq!(actual.report.queue_submits, 1);
         assert!(stats.gpu_dispatches >= actual.report.gpu_dispatches);
-        if hal.vulkan_device().unwrap().device_name.contains("GB10") {
+        if MemoryTransportPolicy::from_env().unwrap()
+            == MemoryTransportPolicy::ForceStagedDeviceLocal
+        {
+            assert_eq!(
+                hal.memory_transport(),
+                Some(MemoryTransport::StagedDeviceLocal)
+            );
+        }
+        if hal.memory_transport() == Some(MemoryTransport::ZeroCopyUma) {
             assert!(actual.is_zero_copy_coherent_cached());
         }
     } else {

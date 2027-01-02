@@ -10,6 +10,13 @@ use ash::vk;
 use std::ffi::c_void;
 use std::sync::Arc;
 
+/// Keep the UMA capability probe in sync with the allocator. Storage buffers
+/// are neither protected nor transient, and we do not enable deviceCoherentMemory.
+pub(crate) fn usable_buffer_memory(flags: vk::MemoryPropertyFlags) -> bool {
+    use vk::MemoryPropertyFlags as F;
+    !flags.intersects(F::PROTECTED | F::LAZILY_ALLOCATED | F::DEVICE_COHERENT_AMD)
+}
+
 /// Strict Vulkan 1.4 minimum API version required by `gpucc-vk`.
 pub const VK_API_VERSION_1_4: u32 = vk::make_api_version(0, 1, 4, 0);
 
@@ -404,6 +411,9 @@ impl VulkanInstance {
             let mut max_cached_unified_heap_bytes = 0u64;
             for t in 0..(mem_props.memory_type_count as usize) {
                 let mt = mem_props.memory_types[t];
+                if !usable_buffer_memory(mt.property_flags) {
+                    continue;
+                }
                 let heap_idx = mt.heap_index as usize;
                 let heap_size = if heap_idx < (mem_props.memory_heap_count as usize) {
                     mem_props.memory_heaps[heap_idx].size

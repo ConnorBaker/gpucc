@@ -1,12 +1,12 @@
 #![forbid(unsafe_code)]
 //! `gpucc-hal`: hybrid CPU / Vulkan 1.4 compute backend for algebraic compiler passes
-//! and zero-copy unified-memory multi-TU frontend fusion.
+//! and single-submit multi-TU frontend fusion on UMA and discrete GPUs.
 //!
 //! [`HybridBackend`] implements [`gpucc_algebra::ComputeBackend`] with direct `TypeId` GPU
 //! dispatch on top of one shared `gpucc_vk::wave_batch::AdaptiveWaveEngine` (one Vulkan instance,
-//! device and pipeline set, zero-copy `UnifiedBuffer` slabs) with
+//! device and pipeline set, cached `UnifiedBuffer` slabs) with
 //! [`gpucc_algebra::ParallelCpuBackend`] as the deterministic fallback, and exposes the
-//! single-submit zero-copy multi-TU frontend pipeline via
+//! single-submit multi-TU frontend pipeline via
 //! [`HybridBackend::fused_frontend_multi_tu_wave`]. [`select_backend`] picks Vulkan or CPU for the
 //! process. For resident source, [`HybridBackend::gpu_parse_frontend_wave_zero_copy`]
 //! submits tokenization, delimiter matching and ANSV construction in one wave.
@@ -37,6 +37,6 @@ pub use gpucc_vk::wave_batch::{
 };
 
 pub use gpucc_vk::{
-    GpuExprNode, GpuMinAnsvKey, GpuToken, ParseBuffer, ParseReport, ParseTu, ParseWave,
-    UnifiedBuffer, token_kind,
+    GpuExprNode, GpuMinAnsvKey, GpuToken, MemoryTransport, MemoryTransportPolicy, ParseBuffer,
+    ParseReport, ParseTu, ParseWave, UnifiedBuffer, token_kind,
 };

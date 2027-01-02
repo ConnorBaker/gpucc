@@ -19,8 +19,8 @@ pub use ash::vk;
 pub use device::VK_API_VERSION_1_4;
 pub use engine::{
     BdaBuffer, BdaPod, BufferMemoryRole, FUSED_TILE_WORDS_PER_THREAD,
-    FUSED_TILE_WORDS_PER_THREAD_WITH_HASH, FusedFrontendOptions, GpuMonoid, ScanMonoid,
-    UnifiedBuffer, VulkanComputeEngine,
+    FUSED_TILE_WORDS_PER_THREAD_WITH_HASH, FusedFrontendOptions, GpuMonoid, MemoryTransport,
+    MemoryTransportPolicy, ScanMonoid, TransportStats, UnifiedBuffer, VulkanComputeEngine,
 };
 pub use monoid::{
     AffineAlign, Bicyclic, BicyclicDyck, CondDirectiveOp, CondLevelState, CondMaskMonoid,

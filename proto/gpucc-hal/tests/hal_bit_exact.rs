@@ -27,8 +27,8 @@ use gpucc_fe::lexer::{
 };
 use gpucc_hal::{
     DeviceKind, FusedFrontendOptions, GrainPolicy, GrainTable, HalConfig, HybridBackend,
-    MonoidClass, Route, SelectionEnv, TuCodeDyckSummaries, TuDyckSummary, WaveBackend,
-    WaveDevicePreference, select_backend,
+    MemoryTransport, MonoidClass, Route, SelectionEnv, TuCodeDyckSummaries, TuDyckSummary,
+    WaveBackend, WaveDevicePreference, select_backend,
 };
 use gpucc_ir::TargetArch;
 use gpucc_vk::wave_batch::AdaptiveWaveEngine;
@@ -339,7 +339,9 @@ fn device_engines() -> &'static [(String, Arc<AdaptiveWaveEngine>)] {
             match (backend.vulkan_device(), backend.wave_engine()) {
                 (Some(probe), Some(engine)) => {
                     assert!(probe.supports_gpucc_bda_compute());
-                    assert!(probe.has_coherent_cached_unified_memory());
+                    if backend.memory_transport() == Some(MemoryTransport::ZeroCopyUma) {
+                        assert!(probe.has_coherent_cached_unified_memory());
+                    }
                     let name = format!(
                         "{} (Vulkan {})",
                         probe.device_name,
@@ -462,7 +464,8 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
 
     // Now that `gpucc_algebra::Monoid: 'static`, `ComputeBackend` dispatches directly on
     // `TypeId::of::<M>()`: on real GPUs the 155 kB monolithic TU's Pass-1 `LexEndo16` scan runs on
-    // Vulkan, as does its 67,615-token native product scan. Software ICDs stay on CPU.
+    // Vulkan. Its 67,615-token product scan crosses only the UMA threshold.
+    // Software ICDs stay on CPU.
     for (name, backend) in &devices {
         let stats = backend.stats();
         let expected_gpu = u64::from(
@@ -474,11 +477,16 @@ fn compiled_artifacts_are_byte_identical_across_backends() {
             stats.class(MonoidClass::LexEndo16).calls(Route::Gpu),
             expected_gpu
         );
+        let expected_product = u64::from(67_615 >= backend.grain().product_bicyclic);
         assert_eq!(
             stats.class(MonoidClass::ProductBicyclic).calls(Route::Gpu),
-            expected_gpu
+            expected_product
         );
-        assert_eq!(stats.gpu_scans(), 2 * expected_gpu, "{name}:\n{stats}");
+        assert_eq!(
+            stats.gpu_scans(),
+            expected_gpu + expected_product,
+            "{name}:\n{stats}"
+        );
         assert_eq!(stats.cpu_opaque_type_scans(), 0, "{name}:\n{stats}");
         assert!(stats.total_calls() > 0 && stats.compile_batches > 0, "{name}:\n{stats}");
         assert!(stats.last_gpu_error.is_none(), "{name}:\n{stats}");
@@ -1077,14 +1085,11 @@ fn trait_path_census_of_the_compile_pipeline() {
         let stats = hal.stats();
         println!("\n[{name}] trait-path census: {}\n{stats}", corpus.name);
         let expected_gpu = u64::from(
-            is_real_gpu
-                && corpus.tus.len() == 1
-                && corpus.total_bytes() >= GrainTable::MEASURED_GB10.lex_endo16,
+            is_real_gpu && corpus.tus.len() == 1 && corpus.total_bytes() >= hal.grain().lex_endo16,
         );
         let product = stats.class(MonoidClass::ProductBicyclic);
-        let expected_product = u64::from(
-            is_real_gpu && product.max_len >= GrainTable::MEASURED_GB10.product_bicyclic as u64,
-        );
+        let expected_product =
+            u64::from(is_real_gpu && product.max_len >= hal.grain().product_bicyclic as u64);
         assert_eq!(product.calls(Route::Gpu), expected_product);
         assert_eq!(
             stats.gpu_scans(),
@@ -1118,7 +1123,7 @@ fn trait_path_census_of_the_compile_pipeline() {
     // The monolithic TU exceeds the direct LexEndo16 grain on hardware GPUs.
     let monolith = round3_monolithic();
     assert!(monolith.total_bytes() > 128 * 1024);
-    assert!(monolith.total_bytes() > GrainTable::MEASURED_GB10.lex_endo16);
+    assert!(monolith.total_bytes() > GrainTable::MEASURED_DISCRETE_STAGED.lex_endo16);
     hal.reset_stats();
     let _ = compile_corpus(&monolith, hal);
     let lexer = *hal.stats().class(MonoidClass::LexEndo16);
@@ -1206,7 +1211,9 @@ fn fused_multi_tu_frontend_wave_through_hal_is_bit_exact() {
         assert_eq!(gpu_full.report.queue_submits, 1, "{name}");
         assert!(gpu_full.has_hash_index(), "{name}");
         assert!(gpu_full.is_unified_buffer_backed(), "{name}");
-        assert!(gpu_full.is_zero_copy_coherent_cached(), "{name}");
+        if hal.memory_transport() == Some(MemoryTransport::ZeroCopyUma) {
+            assert!(gpu_full.is_zero_copy_coherent_cached(), "{name}");
+        }
         assert_eq!(gpu_full.to_all_tu_states(), cpu_full.to_all_tu_states(), "{name}");
         assert_eq!(gpu_full.all_tu_dyck(), cpu_full.all_tu_dyck(), "{name}");
         assert_eq!(gpu_full.hash_index().prefixes(), cpu_full.hash_index().prefixes(), "{name}");
@@ -1220,7 +1227,9 @@ fn fused_multi_tu_frontend_wave_through_hal_is_bit_exact() {
         assert_eq!(gpu_fast.hash_tu(0), None, "{name}");
         assert!(gpu_fast.hash_index().prefixes().is_empty(), "{name}");
         assert!(gpu_fast.is_unified_buffer_backed(), "{name}");
-        assert!(gpu_fast.is_zero_copy_coherent_cached(), "{name}");
+        if hal.memory_transport() == Some(MemoryTransport::ZeroCopyUma) {
+            assert!(gpu_fast.is_zero_copy_coherent_cached(), "{name}");
+        }
         assert_eq!(gpu_fast.to_all_tu_states(), cpu_full.to_all_tu_states(), "{name}");
         assert_eq!(gpu_fast.all_tu_dyck(), cpu_full.all_tu_dyck(), "{name}");
 
@@ -1316,8 +1325,14 @@ fn select_backend_follows_the_environment_and_device_rules() {
     match backend.vulkan_device() {
         Some(probe) => {
             assert!(probe.supports_gpucc_bda_compute());
-            assert!(probe.has_coherent_cached_unified_memory());
-            assert_eq!(*backend.grain(), GrainTable::measured_for(probe.device_kind));
+            let transport = backend.memory_transport().unwrap();
+            if transport == MemoryTransport::ZeroCopyUma {
+                assert!(probe.has_coherent_cached_unified_memory());
+            }
+            assert_eq!(
+                *backend.grain(),
+                GrainTable::measured_for_transport(probe.device_kind, transport)
+            );
             if expect_dual_default_icds() {
                 assert!(probe.device_kind.is_gpu(), "a real GPU outranks lavapipe: {probe:?}");
             }

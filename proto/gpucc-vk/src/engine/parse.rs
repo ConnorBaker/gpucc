@@ -1,5 +1,6 @@
 //! Resident parse wave. A TU reserves at most one output slot per source byte.
-//! The only host readback is count metadata per TU after the wave's single fence.
+//! The host inspects only the count metadata per TU after the single fence.
+//! Staged devices DMA raw input and the five dense output columns at wave edges.
 //! Scratch is shared across TUs, not sum-sized; no host token or byte passes.
 use super::*;
 use crate::WaveBackend;
@@ -108,7 +109,8 @@ impl ParseWave {
 /// Immutable source descriptors. Everything else is private to the engine;
 /// callers cannot feed untrusted counts or BDA addresses into a shader.
 struct Source {
-    addr: u64,
+    input: usize,
+    offset: u64,
     n: u32,
 }
 struct Recorder<'a> {
@@ -281,8 +283,8 @@ impl VulkanComputeEngine {
 
     /// Bound 32-bit signed OpAccessChain word indices (8 words per padded leaf).
     pub const MAX_PARSE_TU_BYTES: usize = 1 << 28;
-    /// Zero-copy raw-source entry point. The input need not have a padded logical
-    /// length; each owned allocation has a zero-filled final physical word.
+    /// No host memcpy. The input need not have a padded logical length;
+    /// owned allocations include any padding required for whole-word loads.
     pub fn gpu_parse_frontend_zero_copy(
         &self,
         source: &UnifiedBuffer<u8>,
@@ -295,6 +297,7 @@ impl VulkanComputeEngine {
     ) -> Result<ParseWave, String> {
         let t = Instant::now();
         let mut sources = Vec::with_capacity(tus.len());
+        let mut inputs = Vec::with_capacity(tus.len());
         for tu in tus {
             if !Arc::ptr_eq(&self.core, &tu.inner.core) {
                 return Err("parse source belongs to a different VkDevice".into());
@@ -303,11 +306,18 @@ impl VulkanComputeEngine {
                 return Err("parse TU too large".into());
             }
             sources.push(Source {
-                addr: tu.dev_addr(),
+                input: inputs.len(),
+                offset: 0,
                 n: tu.len() as u32,
             });
+            // Shader::raw clamps the byte index before its only u32 load;
+            // 16-byte arena alignment does not require uploading the gap.
+            inputs.push(DispatchBuffer::input(
+                &tu.inner,
+                tu.len().next_multiple_of(4),
+            ));
         }
-        self.parse(&sources, t)
+        self.parse(&sources, &mut inputs, t)
     }
     /// Host adapter: one bulk upload per TU into one mapped allocation. No
     /// source analysis, state or token conversion occurs on the host.
@@ -336,14 +346,20 @@ impl VulkanComputeEngine {
                 );
             }
             sources.push(Source {
-                addr: raw.dev_addr() + off as u64,
+                input: 0,
+                offset: off as u64,
                 n: tu.len() as u32,
             });
             off += tu.len().next_multiple_of(16);
         }
-        self.parse(&sources, t)
+        self.parse(&sources, &mut [DispatchBuffer::input(&raw.inner, len)], t)
     }
-    fn parse(&self, sources: &[Source], start: Instant) -> Result<ParseWave, String> {
+    fn parse(
+        &self,
+        sources: &[Source],
+        inputs: &mut [DispatchBuffer],
+        start: Instant,
+    ) -> Result<ParseWave, String> {
         let total = sources
             .iter()
             .try_fold(0usize, |sum, s| sum.checked_add(s.n as usize))
@@ -419,48 +435,63 @@ impl VulkanComputeEngine {
             )?
             .dev_addr;
             let heap = scratch + heap;
+            // COUNTS includes zero-initialized atomic flags and the first TU's
+            // prefix. Reset it on every submission, including warm arena reuse.
+            // Core CopyBuffer2 regions have static sizes. The GPU packs live
+            // tokens densely; copy the five bounded columns without a mid-wave
+            // count read, then commit only the validated prefix after the fence.
+            let count_bytes = counts.inner.byte_len;
+            let mut outputs = [
+                DispatchBuffer::in_out(&counts.inner, count_bytes),
+                DispatchBuffer::output(&tokens.inner, tokens.inner.byte_len),
+                DispatchBuffer::output(&depth.inner, depth.inner.byte_len),
+                DispatchBuffer::output(&matches.inner, matches.inner.byte_len),
+                DispatchBuffer::output(&parents.inner, parents.inner.byte_len),
+                DispatchBuffer::output(&nodes.inner, nodes.inner.byte_len),
+            ];
             // SAFETY: all output capacities are bounded above by source length.
             // Scratch lifetime is serialized by exec; input and output allocations
             // stay live and inaccessible to other writers until the fence signals.
             elapsed = unsafe {
-                self.submit_one_time_compute(exec.cmd_buf, exec.queue, exec.fence.handle, |cb| {
-                    let mut rec = Recorder {
-                        engine: self,
-                        cb,
-                        pipes,
-                        spine,
-                        pc: Push::default(),
-                        dispatches: 0,
-                    };
-                    for (j, s) in sources.iter().filter(|s| s.n != 0).enumerate() {
-                        let mut pc = Push {
-                            n: s.n,
-                            base: s.n.next_power_of_two().max(256),
-                            ..Push::default()
+                self.submit_one_time_compute(
+                    &mut exec,
+                    inputs,
+                    &mut outputs,
+                    |cb, inputs, [counts, tokens, depth, matches, parents, nodes]| {
+                        let mut rec = Recorder {
+                            engine: self,
+                            cb,
+                            pipes,
+                            spine,
+                            pc: Push::default(),
+                            dispatches: 0,
                         };
-                        pc.addr[RAW] = s.addr;
-                        pc.addr[ENDO] = heap;
-                        pc.addr[UNIT] = heap + 8 * leaves as u64;
-                        pc.addr[OFFSET] = heap + 12 * leaves as u64;
-                        pc.addr[MARK] = scratch + marks;
-                        pc.addr[RANK] = scratch + ranks;
-                        pc.addr[SPINE] = scratch + totals;
-                        pc.addr[COUNTS] = counts.dev_addr() + (4 * COUNT_STRIDE * j) as u64;
-                        pc.addr[TEMP] = scratch + temp;
-                        pc.addr[TOK] = tokens.dev_addr();
-                        pc.addr[DEPTH] = scratch + scan_depth;
-                        pc.addr[MATCH] = matches.dev_addr();
-                        rec.record(
-                            pc,
-                            heap,
-                            parents.dev_addr(),
-                            nodes.dev_addr(),
-                            depth.dev_addr(),
-                        )?;
-                    }
-                    dispatches = rec.dispatches;
-                    Ok(())
-                })?
+                        // Only count records are dense across nonempty TUs.
+                        // s.input still indexes the original (possibly shared) buffer.
+                        for (j, s) in sources.iter().filter(|s| s.n != 0).enumerate() {
+                            let mut pc = Push {
+                                n: s.n,
+                                base: s.n.next_power_of_two().max(256),
+                                ..Push::default()
+                            };
+                            pc.addr[RAW] = inputs[s.input].addr + s.offset;
+                            pc.addr[ENDO] = heap;
+                            pc.addr[UNIT] = heap + 8 * leaves as u64;
+                            pc.addr[OFFSET] = heap + 12 * leaves as u64;
+                            pc.addr[MARK] = scratch + marks;
+                            pc.addr[RANK] = scratch + ranks;
+                            pc.addr[SPINE] = scratch + totals;
+                            pc.addr[COUNTS] = counts.addr + (4 * COUNT_STRIDE * j) as u64;
+                            pc.addr[TEMP] = scratch + temp;
+                            pc.addr[TOK] = tokens.addr;
+                            pc.addr[DEPTH] = scratch + scan_depth;
+                            pc.addr[MATCH] = matches.addr;
+                            rec.record(pc, heap, parents.addr, nodes.addr, depth.addr)?;
+                        }
+                        dispatches = rec.dispatches;
+                        Ok(())
+                    },
+                )?
             };
         }
         let mut ranges = Vec::with_capacity(sources.len());
