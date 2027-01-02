@@ -4,14 +4,26 @@ This document describes what is implemented in the `proto/` workspace and `nix/`
 not yet wired or implemented, and what passes in the pure Nix sandbox and on our `aarch64-linux`
 NVIDIA GB10 (DGX Spark) host.
 
-- **Snapshot**: `wip/next-gen-algebraic-nix` (2026-12-31, post-`c25eb00` merge on `aarch64-linux`
+- **Snapshot**: `wip/next-gen-algebraic-nix` (2027-01-01, `3877fc0` on `aarch64-linux`
   Grace + NVIDIA GB10 `sm_121`).
-- **Key architectural decision (2026-12-31)**: `gpucc-clang-bridge` (last present at `b45eaff`) and
-  its Clang-backed Nix wrappers were **dropped completely** (`7f2f4d7`). All C, C++, and
-  single-source CUDA (`.cu`) compilation now runs 100% through our clean-room native Rust 2024
-  pipeline (`gpucc-driver`, `gpucc-preproc`, `gpucc-ir`, `gpucc-as`, `gpucc-ehframe`, `gpucc-ld`,
-  `gpucc-vk`, `gpucc-hal`, and `gpucc-ng`) with **zero LLVM/Clang dependency** and **zero external
-  Cargo crate dependencies**.
+- **Authoritative Work Index & Architectural Invariant Ledger**: See [`docs/work_ledger.md`](./work_ledger.md)
+  for the non-negotiable GPU-first & discrete-PCIe/UMA portability invariants, root-cause drift
+  post-mortem, exact 13-crate LOC census (`191,505` `src` LOC / `110,456` `test` LOC / `1,046`
+  `#[test]` functions at `3877fc0`), and ordered active work queue (`W-01`–`W-08`).
+- **Key architectural decisions**:
+  1. `gpucc-clang-bridge` was **dropped completely** (`7f2f4d7`): 100% clean-room Rust 2024 pipeline,
+     zero LLVM/Clang dependency.
+  2. **Strictly 2 IRs (`CIR` + `MIR`) & 1 Unified GPU-Driven Algebraic Frontend**: Collapsing
+     temporary secondary IRs (`RewriteInst`, `ConstExpr`, `Box<CxxExpr>`, `HirModule`) onto unboxed
+     24-byte `gpucc-cir::CirNode` and 16-byte `#[repr(C)]` `gpucc-ir::MirInst`.
+  3. **Dual-Tier Vulkan 1.4 Memory Transport (`ZeroCopyUma` + `StagedDeviceLocal`)**: Opportunistic
+     zero-copy `UnifiedBuffer<T>` on coherent cached UMA hosts (GB10, Apple Silicon `KosmicKrisp`,
+     APUs) **plus** first-class discrete PCIe GPU support (`DEVICE_LOCAL` VRAM compute arenas with
+     `vkCmdCopyBuffer2` upload and `HOST_CACHED` readback staging, `require_coherent_unified_memory = false`).
+- **Real Nixpkgs `gpuccNgStdenv` Graduations (`8` packages 100% native)**: `pkgs.zlib` (`1.4`),
+  `pkgs.lz4` (`1.11.1`), `pkgs.bzip2` (`1.0.8`), `pkgs.numactl` (`2.0.19`), `pkgs.xz` (`5.8.4`),
+  `zstd-c` (`1.6.0`), full mixed C + multi-threaded C++17 `pkgs.zstd` (`1.6.0`, incl. `pzstd` with
+  `doCheck = true`), and **`pkgs.ucc` (`1.9.0`, all 135 C/ASM TUs + `libucc.so` + `ucc_info`)**.
 - **Pure Nix sandbox check status**: Both `nix build .#gpucc-proto` and
   `nix build .#gpucc-graduation-suite` **pass `checkPhase` (`doCheck = true`)** in the pure Nix
   sandbox with `allowUnfree = false` (exercising Mesa `lavapipe` Vulkan 1.4, `spirv-val`, live
@@ -21,9 +33,10 @@ NVIDIA GB10 (DGX Spark) host.
 
 Related documents:
 
+- [`docs/work_ledger.md`](./work_ledger.md): **live architectural invariant ledger, drift post-mortem, 13-crate LOC census, and ordered work index (`W-01`–`W-08`)**.
 - [`proto/README.md`](../proto/README.md): developer guide (layout, dependency graph, build, test, environment variables).
 - [`nix/README.md`](../nix/README.md): flake outputs and how to run the checks.
-- [RFC-0001](./next_gen_architecture_rfc.md): the design, opening with a table of where the current implementation diverges from it.
+- [RFC-0001](./next_gen_architecture_rfc.md): the design baseline (`<18K–30K` LOC columnar Flat-MLIR over Vulkan 1.4 SPIR-V 1.6 + deterministic CPU fallback).
 - [PyTorch and Nixpkgs requirements](./pytorch_nixpkgs_requirements.md): the requirement inventory the graduation ladder is measured against.
 
 ---
@@ -36,14 +49,20 @@ Related documents:
    - State today: the `aarch64`, `x86_64`, and `NVPTX` code generators and the `aarch64`/`x86_64`
      assembler (`gpucc-as`) and ELF64 linker (`gpucc-ld`) are implemented and wired into `gpucc-ng`.
      SPIR-V 1.6 is emitted for the Vulkan 1.4 algebraic compute engine in `gpucc-vk`.
-2. **Vulkan 1.4 minimum**: `gpucc-vk` refuses loaders and devices below `VK_API_VERSION_1_4` and
-   has no 1.2/1.3 fallback paths (`proto/gpucc-vk/src/device.rs`, `ffi.rs`), using core 1.4 inline
-   shader modules, `PhysicalStorageBuffer64` + `PushConstant`, `vkCmdPipelineBarrier2`, and
-   zero-copy `UnifiedBuffer<T>` on unified CPU/GPU memory.
-3. **Zero external crates**: `proto/Cargo.lock` lists the nine workspace packages and nothing else.
-4. **Rust edition 2024 & `MIT OR Apache-2.0`**: uniform across all nine `Cargo.toml` files.
-5. **Priority**: compiler/linker throughput, zero-copy unified-memory fusion, and C/C++/CUDA
-   language and ABI coverage come before heavy `-O2`/`-O3` middle-end optimization passes.
+2. **Vulkan 1.4 minimum (`VK_API_VERSION_1_4` + SPIR-V 1.6 across Discrete PCIe & UMA GPUs)**:
+   `gpucc-vk` refuses loaders and devices below `VK_API_VERSION_1_4` and has no 1.2/1.3 fallback
+   paths (`proto/gpucc-vk/src/device.rs`), using core 1.4 `maintenance5` inline SPIR-V 1.6 shader
+   modules, `PhysicalStorageBuffer64` + `PushConstant`, and `vkCmdPipelineBarrier2` — taking
+   advantage of zero-copy `UnifiedBuffer<T>` on coherent cached UMA systems (`ZeroCopyUma`) while
+   supporting discrete PCIe GPUs via `DEVICE_LOCAL` VRAM arenas and `vkCmdCopyBuffer2` staging
+   (`StagedDeviceLocal`, Track `W-05` in [`docs/work_ledger.md`](./work_ledger.md)).
+3. **Curated minimal Rust ecosystem crates (zero LLVM/Clang/C++ compiler deps)**: `proto/Cargo.toml`
+   uses 13 workspace crates plus 7 lightweight permissively licensed crates (`ash`, `rayon`,
+   `rustc-hash`, `memmap2`, `bitflags`, `smallvec`, `bytemuck`).
+4. **Rust edition 2024 & `MIT OR Apache-2.0`**: uniform across all 13 workspace `Cargo.toml` files.
+5. **Priority**: GPU-first VRAM-resident execution (UMA + discrete PCIe), collapsing redundant IRs
+   onto `CIR` + `MIR`, compiler/linker throughput, and C/C++/CUDA language and ABI coverage come
+   before heavy `-O2`/`-O3` middle-end optimization passes.
 
 ---
 
@@ -67,20 +86,24 @@ Before the active Rung 1 C completeness pass:
 
 ## 3. Crate-by-crate status
 
-Line counts are `wc -l` over `src/*.rs` and `tests/*.rs`; test counts are `#[test]` attributes.
-**Workspace total (9 crates, 0 external dependencies)**: **114,985 source lines**, **49,060 test lines** (**164,045 total Rust lines**), **406 `#[test]` functions**.
+Line counts are `wc -l` over `src/**/*.rs` and `tests/**/*.rs` at `3877fc0`; test counts are `#[test]` attributes.
+**Workspace total (13 crates)**: **191,505 source lines**, **110,456 test lines** (**301,961 total Rust lines**), **1,046 `#[test]` functions** (plus `55,353` lines of untouched upstream `v1` CUDA reference in `src/`). See [`docs/work_ledger.md`](./work_ledger.md) §2–§3 for the active deduplication targets collapsing redundant IRs and CPU frontend bloat.
 
 | Crate | Status | `src` LOC | test LOC | tests | One-line summary |
 |---|---|---:|---:|---:|---|
-| [`gpucc-driver`](../proto/gpucc-driver) | **Done & wired in `gpucc-ng`** | 6,015 | 3,707 | 38 | CLI (`gcc`/`clang`/`nvcc`), C89..GNU23 & C++98..GNU++26 `-std=` matrix, CMake-verified `nvcc` persona, `.d` depfiles, `.nv_fatbin`, 128-bit VFS, 3 ms coalescer daemon. |
-| [`gpucc-preproc`](../proto/gpucc-preproc) | **Done & wired in `gpucc-ng`** | 8,557 | 2,791 | 43 | Associative `CondMaskMonoid` `#if` scan, GNU/C++20 macro engine, `_Pragma`, `#include_next`, `HeaderCache`, and 11 clean-room builtin headers (`<stddef.h>`..`<arm_neon.h>`, `<immintrin.h>`). |
-| [`gpucc-ir`](../proto/gpucc-ir) | **Active C/C++/CUDA expansion** | 50,481 | 15,134 | 91 | 5-pass algebraic IR, C99/C11 + `MirType::V128` NEON/SSE4.1 SIMD, 15-module clean-room C++17/20 (`src/cxx/*`: 1–16B reg returns, NRVO, temporaries, vtables, 27 `libstdc++` traits), unified C++17+CUDA `.cu` & PTX 8.x. |
-| [`gpucc-as`](../proto/gpucc-as) | **Done (core + NEON/AVX2 + CFI)** | 10,301 | 3,181 | 46 | `#![forbid(unsafe_code)]` GNU `as`-compatible AArch64 (+ 387 NEON forms) & AT&T x86-64 (+ 352 SSE..AVX2/FMA3 VEX forms) assembler, `.cfi_*` -> `.eh_frame`, and inline-asm expander. |
-| [`gpucc-ehframe`](../proto/gpucc-ehframe) | **Done & wired in `as`/`ld`** | 5,287 | 1,912 | 48 | `#![forbid(unsafe_code)]` PIC-safe DWARF `zR`/`zPLR` `.eh_frame` CIE/FDE emitter, GNU-`ld`-identical `.eh_frame_hdr` builder, Itanium `.gcc_except_table` LSDA; live ARM64 unwinding verified. |
-| [`gpucc-ld`](../proto/gpucc-ld) | **Production ELF64 feature set** | 16,624 | 16,203 | 79 | Parallel ELF64 linker (`mmap` + `SealedMemfd`), FDE-aware `--gc-sections`, `--icf=safe\|all`, `--eh-frame-hdr` (`PT_GNU_EH_FRAME`), veneers, `TLSDESC`/`gnu2`, `--version-script`, `.symver`, `--whole-archive`, `--exclude-libs`, `-Bsymbolic`, `--build-id`. |
-| [`gpucc-vk`](../proto/gpucc-vk) | **Done (active multi-pass fusion)** | 6,586 | 1,812 | 16 | Strict Vulkan 1.4 `dlopen` engine, 12 SPIR-V 1.6 BDA scan kernels (`LexEndo16`, `AffineAlign`, `BicyclicDyck`, `PolyHashEndo64`), zero-copy `UnifiedBuffer<T>`, multi-TU `AdaptiveWaveEngine`. |
-| [`gpucc-hal`](../proto/gpucc-hal) | **Done (v1; `'static` fusion active)** | 2,483 | 1,148 | 31 | Hybrid CPU / Vulkan 1.4 `ComputeBackend` adapter with device grain table, telemetry, and bit-exact ELF/PTX verification across CPU, GB10, and `lavapipe`. |
-| [`gpucc-ng`](../proto/gpucc-ng) | **End-to-end native driver live** | 8,651 | 3,172 | 14 | Full in-process `preproc` -> GNU normalizer -> `ir` / `as` (+ host inline-asm ELF merger) -> `SealedMemfd` -> `ld` driver with `gcc`/`g++`/`nvcc` personas backing `gpuccNgStdenv`. |
+| [`gpucc-algebra`](../proto/gpucc-algebra) | **Live** | 6,342 | 2,778 | 26 | `#[repr(C)]` monoids (`LexEndo16`, `BicyclicDyck`, `AffineAlign`, `PolyHashEndo64`, `CondMaskMonoid`, `MinAnsvKey`), semiring CFG solver, CPU `rayon` backend. |
+| [`gpucc-vk`](../proto/gpucc-vk) | **Active GPU parse & discrete-VRAM expansion** | 7,784 | 6,087 | 41 | Strict Vulkan 1.4 (`VK_API_VERSION_1_4`) pure-Rust binary SPIR-V 1.6 emitter, BDA arenas, `UnifiedBuffer<T>`, multi-TU `AdaptiveWaveEngine` (+ adding `StagedDeviceLocal` discrete PCIe transport & GPU parse kernels). |
+| [`gpucc-hal`](../proto/gpucc-hal) | **Active discrete-GPU & wave fusion update** | 2,346 | 2,344 | 37 | Vulkan 1.4 + deterministic CPU fallback dispatcher (`W-05` switches `require_coherent_unified_memory` to `false` with UMA vs discrete grain tables). |
+| [`gpucc-preproc`](../proto/gpucc-preproc) | **Done & wired in `gpucc-ng`** | 10,501 | 6,712 | 83 | Associative `CondMaskMonoid` `#if` scan, GNU/C++20 macro engine, `_Pragma`, `#include_next`, `HeaderCache`, and clean-room builtin headers (`<stddef.h>`..`<complex.h>`, `<arm_neon.h>`, `<immintrin.h>`). |
+| [`gpucc-cir`](../proto/gpucc-cir) | **Active 2-IR target (`W-02`, `W-06`)** | 13,779 | 5,186 | 86 | Unboxed 24-byte `CirNode` flat-arena IR, parallel `NanopassPipeline` (+ `CirConstEval` & unified C/C++/CUDA frontend target). |
+| [`gpucc-fe`](../proto/gpucc-fe) | **Primary deduplication target (`W-06`)** | 78,741 | 1,648 | 45 | C89..GNU23, C++11..GNU++23, and single-source CUDA `.cu` frontend (`W-06` replaces CPU `Box<CxxExpr>`, `HirModule`, and `lower_mir.rs` with flat-array GPU-driven `CIR` lowering). |
+| [`gpucc-ir`](../proto/gpucc-ir) | **Active 2-IR target (`W-02`)** | 7,530 | 2,286 | 35 | 16-byte `#[repr(C)]` `MirInst`, `lower_cir.rs` (`CIR -> MIR`), backward bitset DCE, and `mir_rewrite.rs` `KnownBits` semiring simplification. |
+| [`gpucc-codegen`](../proto/gpucc-codegen) | **Live across 4 ISAs (`W-02` cleanup)** | 17,410 | 35,815 | 302 | Backward-bitset liveness/fusion (`15.5×` speedup) + linear-scan regalloc + `aarch64`, `x86_64`, `NVPTX`, and `SPIR-V 1.6` emitters (`W-02` deletes dead `2,303`-LOC `rewrite.rs`/`dataflow.rs`). |
+| [`gpucc-as`](../proto/gpucc-as) | **Done (core + NEON/AVX2 + CFI)** | 10,721 | 3,920 | 64 | `#![forbid(unsafe_code)]` GNU `as`-compatible AArch64 (+ NEON) & AT&T x86-64 (+ SSE..AVX2/FMA3 VEX) assembler, `.cfi_*` -> `.eh_frame`, and inline-asm expander. |
+| [`gpucc-ehframe`](../proto/gpucc-ehframe) | **Done & wired in `as`/`ld`** | 5,380 | 1,912 | 50 | `#![forbid(unsafe_code)]` PIC-safe DWARF `zR`/`zPLR` `.eh_frame` CIE/FDE emitter, `.eh_frame_hdr` builder, and Itanium `.gcc_except_table` LSDA. |
+| [`gpucc-ld`](../proto/gpucc-ld) | **Production ELF64 feature set** | 17,865 | 25,367 | 154 | Parallel ELF64 linker (`mmap` + `SealedMemfd`), FDE-aware `--gc-sections`, `--icf=safe\|all`, `--eh-frame-hdr`, veneers, `TLSDESC`/`gnu2`, `--version-script`, `.symver`, `--whole-archive`, `--exclude-libs`, `-Bsymbolic`, `--build-id`. |
+| [`gpucc-driver`](../proto/gpucc-driver) | **Done & wired in `gpucc-ng`** | 8,136 | 5,605 | 68 | CLI (`gcc`/`clang`/`nvcc`), C89..GNU23 & C++98..GNU++26 `-std=` matrix, `.d` depfiles, `.nv_fatbin`, 128-bit VFS, micro-batch coalescer protocol. |
+| [`gpucc-ng`](../proto/gpucc-ng) | **End-to-end native driver live** | 4,970 | 10,796 | 55 | Full in-process `preproc` -> frontend -> `codegen`/`as` -> `SealedMemfd` -> `ld` resident daemon & multi-call binary backing `gpuccNgStdenv`. |
 
 ### 3.1 Key capabilities & remaining gaps by subsystem
 
@@ -98,14 +121,20 @@ Line counts are `wc -l` over `src/*.rs` and `tests/*.rs`; test counts are `#[tes
 
 ---
 
-## 4. Active parallel Carbon engineering tracks
+## 4. Active parallel engineering tracks
 
-1. **Rung 1 C Completeness & Real Nixpkgs `zlib` / `lz4` Graduation (`proto/gpucc-ir`, `proto/gpucc-ng`, `nix/graduation-real.nix`)**:
-   Closing forward incomplete-struct `typedef struct Tag Alias;` pointers, `(int)sizeof(T)` & multi-keyword/qualified prefix casts, LP64 AAPCS64/SysV `va_list`/`va_start`/`va_arg`, C by-value struct returns, `sizeof(expr)` in constant initializers, and bitfield read/write codegen to build unmodified Nixpkgs `pkgs.zlib` and `pkgs.lz4` end-to-end through `gpuccNgStdenv`.
-2. **Unmodified `libstdc++` Headers, Pointer-to-Member, SFINAE/Concepts & Live C++ Exceptions (`proto/gpucc-ir/src/cxx/*`, `gpucc-ehframe`)**:
-   Adding `T C::*` / `R (C::*)(Args...)` pointer-to-member ABI, SFINAE (`void_t`/`enable_if`), `decltype`/`declval`, C++20 `concept`/`requires`, ADL, `std::initializer_list`, real GCC `libstdc++` `<type_traits>`/`<utility>`/`<limits>` compilation, and `throw`/`try`/`catch` + RAII stack-unwinding landing pads via `gpucc-ehframe`.
-3. **Zero-Copy Unified-Memory Multi-Pass Algebraic Scan Fusion (`proto/gpucc-ir/src/algebra.rs`, `proto/gpucc-vk`, `proto/gpucc-hal`)**:
-   Adding `'static` to `gpucc_ir::algebra::Monoid` and fusing raw-byte ingestion -> Pass 1 `LexEndo16` scan -> Pass 2 code-only `BicyclicDyck` delimiter matching & `PolyHashEndo64` span hashing inside a single Vulkan 1.4 command-buffer submission over Grace-Blackwell zero-copy `UnifiedBuffer` memory.
+Tracked authoritatively in [`docs/work_ledger.md`](./work_ledger.md) §4 (`W-01`–`W-08`):
+
+1. **`W-01` — SPIR-V 1.6 GPU Frontend Parse Kernels (`proto/gpucc-{algebra,vk,hal}`)**:
+   Pure-Rust binary SPIR-V 1.6 shaders for `GpuToken` compaction, `()[]{}<<<>>>` + depth-segmented C++/CUDA `< ... >` bracket matching, and stackless `MinAnsvKey` ANSV operator-precedence Cartesian expression forests.
+2. **`W-02` — Collapse IR Soup Onto `CIR` + `MIR` (`proto/gpucc-{cir,ir,codegen}`)**:
+   Deleting disconnected `2,303`-LOC `RewriteInst` (`rewrite.rs`/`dataflow.rs`), porting `KnownBits` & closed-semiring CFG simplification onto 16-byte `MirInst`, and implementing direct `CirConstEval` over 24-byte `CirArena`.
+3. **`W-03` & `W-04` — Upstream `gcc.c-torture` / `mold/tests/elf` Harnesses & `-ftime-report` + BLAKE3 Daemon Memoization**:
+   Automated upstream GCC (`78.74%` compile / `82.49%` execute) and `mold` (`25.25%`) conformance scoreboards plus sub-10 µs warm `.o` memoization in `gpucc-ng`.
+4. **`W-05` — Discrete PCIe GPU (`StagedDeviceLocal`) + UMA (`ZeroCopyUma`) Dual-Tier Vulkan 1.4 Transport (`proto/gpucc-{vk,hal}`)**:
+   Setting `require_coherent_unified_memory = false`, staging raw inputs and compact final outputs via `vkCmdCopyBuffer2` into `HOST_CACHED` memory while keeping all multi-pass intermediate buffers resident inside `DEVICE_LOCAL` VRAM, and testing forced `StagedDeviceLocal` mode under Khronos validation layers on every commit.
+5. **`W-06`–`W-08` — Unified GPU-Driven `CIR` Frontend, Midend/Linker GPU Kernels, & Nixpkgs Graduation (`ucx`, `ucc-cuda`, `cutlass`, `nccl`, `opencv4`, `torch`)**:
+   Feeding GPU parse waves directly into flat-array `CIR` lowering (deleting `Box<CxxExpr>`, `ConstExpr`, `HirModule`, and `lower_mir.rs`), extending SPIR-V 1.6 kernels across `CIR`/`MIR`/`gpucc-ld`, and graduating the remaining C++/CUDA Nixpkgs packages.
 
 ---
 
@@ -121,8 +150,11 @@ A checked box means the capability is implemented, merged, and covered by passin
 - [x] Clean-room GNU `as`-compatible AArch64 (+ NEON) & x86-64 (+ SSE..AVX2/FMA3) assembler, `.cfi_*` `.eh_frame`, and inline-asm ELF merger (`gpucc-as`, `gpucc-ng`)
 - [x] `gpucc-ld` shared libraries, PIE, PLT/GOT, `.gnu.hash`, `libc.so` `GROUP` scripts, TLS (`LE`/`IE`/`TLSDESC`/`TLSGD`/`gnu2`), `--version-script`, `.symver`, `--eh-frame-hdr`, `--whole-archive`, `--exclude-libs`, `-Bsymbolic`, `--build-id` (`gpucc-ld`)
 - [x] End-to-end `gpucc-ng` pipeline + 100% Clang-free `gpuccNgStdenv` + `gpucc-graduation-suite` passing in pure Nix sandbox (`71e289a`)
-- [ ] Close remaining C gaps from `zlib`/`lz4` shadow census (`typedef struct Tag Alias;` forward pointers, `(int)sizeof(T)` & qualified casts, `va_list`, C struct return, bitfield access; active Carbon track) and pass `nix build .#graduation-real-zlib` & `.#graduation-real-lz4`
-- [ ] Graduate `pkgs.ucx` (`--disable-perftest`) and `pkgs.ucc` (`enableCuda = false`) (`__thread` emission, designated initializers/compound literals where used)
+- [x] Pass real unmodified Nixpkgs C & C++17 packages end-to-end through `gpuccNgStdenv`:
+  `pkgs.zlib` (`1.4`), `pkgs.lz4` (`1.11.1`), `pkgs.bzip2` (`1.0.8`), `pkgs.numactl` (`2.0.19`),
+  `pkgs.xz` (`5.8.4`), `zstd-c` (`1.6.0`), `pkgs.zstd` (`1.6.0`, incl. multi-threaded C++17 `pzstd`),
+  and **`pkgs.ucc` (`1.9.0`, `enableCuda = false`, all 135 C/ASM TUs + `libucc.so` + `ucc_info`)**
+- [ ] Graduate `pkgs.ucx` (`1.23.2`, `--disable-perftest`; contextual `override`/`final` identifier fix in C headers included from C++/CUDA)
 
 ### Rung 2: C host plus `.cu` files (`pkgs.ucc` with `enableCuda = true`)
 
