@@ -25,10 +25,15 @@ impl CirSymbols {
         for (i, &id) in originals.iter().enumerate() {
             names.insert(decl_name(src, id)?, DeclId(i as u32));
         }
-        let remap = |id| names.get(decl_name(src, id).ok()?).copied();
+        let remap = |id| -> Result<Option<DeclId>> { Ok(names.get(decl_name(src, id)?).copied()) };
         for (&id, &binding) in &self.linkages {
-            if let Some(local) = remap(id) {
-                out.linkages.insert(local, binding);
+            if let Some(local) = remap(id)?
+                && out
+                    .linkages
+                    .insert(local, binding)
+                    .is_some_and(|old| old != binding)
+            {
+                return Err(format!("conflicting linkage for {}", decl_name(src, id)?));
             }
         }
         for (i, &id) in originals.iter().enumerate() {
@@ -40,31 +45,53 @@ impl CirSymbols {
             out.top_level_asms = self.top_level_asms.clone();
             out.symbol_aliases = self.symbol_aliases.clone();
             for (&id, &vis) in &self.visibilities {
-                if let Some(local) = remap(id) {
-                    out.visibilities.insert(local, vis);
+                if let Some(local) = remap(id)?
+                    && out
+                        .visibilities
+                        .insert(local, vis)
+                        .is_some_and(|old| old != vis)
+                {
+                    return Err(format!(
+                        "conflicting visibility for {}",
+                        decl_name(src, id)?
+                    ));
                 }
             }
-            for (src, dst) in [
+            for (annotations, dst) in [
                 (&self.sections, &mut out.sections),
                 (&self.asm_symbol_renames, &mut out.asm_symbol_renames),
             ] {
-                for (&id, value) in src {
-                    if let Some(local) = remap(id) {
-                        dst.insert(local, value.clone());
+                for (&id, value) in annotations {
+                    if let Some(local) = remap(id)?
+                        && dst
+                            .insert(local, value.clone())
+                            .is_some_and(|old| old != *value)
+                    {
+                        return Err(format!(
+                            "conflicting section or asm label for {}",
+                            decl_name(src, id)?
+                        ));
                     }
                 }
             }
             for (src, dst) in [(&self.ctors, &mut out.ctors), (&self.dtors, &mut out.dtors)] {
                 for &(id, priority) in src {
-                    if let Some(local) = remap(id) {
+                    if let Some(local) = remap(id)? {
                         dst.push((local, priority));
                     }
                 }
             }
         } else {
             for (&id, &bounds) in &self.launch_bounds {
-                if let Some(local) = remap(id) {
-                    out.launch_bounds.insert(local, bounds);
+                if let Some(local) = remap(id)?
+                    && (bounds.0 == 0
+                        || bounds.1 == Some(0)
+                        || out
+                            .launch_bounds
+                            .insert(local, bounds)
+                            .is_some_and(|old| old != bounds))
+                {
+                    return Err(format!("invalid launch bounds for {}", decl_name(src, id)?));
                 }
             }
         }
@@ -89,16 +116,52 @@ pub fn lower_cir_cuda_with_symbols<B: ComputeBackend>(
     let mut host_attrs = symbols.partition(arena, &cir.host_origins, true)?;
     if !cfg.rdc && !cfg.export_constant_shadows {
         host_attrs.linkages.retain(|id, _| {
+            // Only defined, privatized shadows lose their explicit binding.
+            // An extern-only weak declaration must remain weak.
             !matches!(
                 arena.decl(cir.host_origins[id.0 as usize]),
                 CirDecl::GlobalVar {
                     addr_space: AddrSpace::Constant,
                     ..
                 }
+            ) || !matches!(
+                cir.host.decl(*id),
+                CirDecl::GlobalVar {
+                    linkage: Linkage::Internal,
+                    ..
+                }
             )
         });
     }
-    let device_attrs = symbols.partition(arena, &cir.device_origins, false)?;
+    let mut device_attrs = symbols.partition(arena, &cir.device_origins, false)?;
+    // Explicit symbol bindings may also make a kernel TU-local. Keep the
+    // declaration/registration pairing by source identity, not host spelling.
+    let mut entries = FxHashMap::default();
+    for (i, &original) in cir.device_origins.iter().enumerate() {
+        let id = DeclId(i as u32);
+        if let CirDecl::Function {
+            exec_space: Space::GlobalKernel,
+            linkage,
+            ..
+        } = *cir.device.decl(id)
+        {
+            let name = decl_name(arena, original)?;
+            let local = device_attrs
+                .linkages
+                .get(&id)
+                .map_or(linkage == Linkage::Internal, |&l| l == SymLinkage::Local);
+            let symbol = if local {
+                cfg.static_kernel_name(name)
+            } else {
+                name.to_owned()
+            };
+            let previous = decl_name(&cir.device, id)?;
+            if previous != symbol {
+                device_attrs.asm_symbol_renames.insert(id, symbol.clone());
+            }
+            entries.insert(original, symbol);
+        }
+    }
     let all = |a: &CirArena| (0..a.decls.len() as u32).map(DeclId).collect::<Vec<_>>();
     let device_pipeline = lower_cir_with_symbols(
         &cir.types,
@@ -127,11 +190,15 @@ pub fn lower_cir_cuda_with_symbols<B: ComputeBackend>(
         .map(|(f, symbol)| (f.name.as_str(), symbol))
         .collect();
     for (stub, literal) in cir.registered_kernels {
-        let name = decl_name(&cir.host, stub)?;
+        let name = entries
+            .get(&cir.host_origins[stub.0 as usize])
+            .ok_or("missing CUDA kernel origin")?;
         let symbol = names
-            .get(name)
+            .get(name.as_str())
             .ok_or_else(|| format!("missing PTX kernel {name}"))?;
-        if name != symbol {
+        if !matches!(cir.host.expr(literal).kind, E::StringLit(bytes)
+            if cir.host.get_bytes(bytes).strip_suffix(&[0]) == Some(symbol.as_bytes()))
+        {
             let mut bytes = symbol.as_bytes().to_vec();
             bytes.push(0);
             let ty = cir.types.intern_array(Types::I8, Some(bytes.len() as u64));
@@ -218,7 +285,12 @@ impl Builder<'_, '_> {
             (CudaSyncThreads, _) => PTX_INTRIN_SYNCTHREADS,
             (CudaThreadFence, _) => PTX_INTRIN_THREADFENCE,
             (CudaThreadFenceBlock, _) => PTX_INTRIN_THREADFENCE_BLOCK,
-            (CudaSyncWarp, _) => PTX_INTRIN_SYNCWARP,
+            (CudaSyncWarp, _) => {
+                if values.is_empty() {
+                    values.push(self.int(U32, i64::from(u32::MAX)));
+                }
+                PTX_INTRIN_SYNCWARP
+            }
             (CudaWarpShfl, F32) => PTX_INTRIN_SHFL_IDX_F32,
             (CudaWarpShfl, _) => PTX_INTRIN_SHFL_IDX_B32,
             (CudaWarpShflDown, F32) => PTX_INTRIN_SHFL_DOWN_F32,

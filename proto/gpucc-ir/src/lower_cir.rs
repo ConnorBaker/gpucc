@@ -914,10 +914,23 @@ enum Storage {
 /// The ordinal identifies the lexical *occurrence*, not the slice or its
 /// contents. Two sibling scopes can share cleanup descriptors in the DAG.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ActiveCleanup {
-    scope: usize,
-    storage: Storage,
-    callee: DeclId,
+enum ActiveCleanup {
+    Destroy {
+        scope: usize,
+        storage: Storage,
+        callee: DeclId,
+    },
+    // Even a cleanup-free GNU statement expression cannot be entered by
+    // goto: evaluation of earlier operands may already have produced vregs.
+    StatementExpr(usize),
+}
+
+fn cleanup_binding(action: CleanupAction) -> Option<(VarId, DeclId)> {
+    match action {
+        CleanupAction::RaiiDtor { var, dtor } => Some((var, dtor)),
+        CleanupAction::AttrCleanup { var, cleanup_fn } => Some((var, cleanup_fn)),
+        CleanupAction::UnwindLandingPad { .. } => None,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -936,13 +949,11 @@ struct Builder<'a, 'm> {
     ret_offset: u32,
     symbols: FxHashMap<&'a str, u32>,
     vars: FxHashMap<VarId, Storage>,
-    // An initializer may contain a statement expression with a nonlocal
-    // exit. Its object is addressable, but is not yet due for destruction.
-    initializing: Vec<VarId>,
-    shared: FxHashMap<StrId, u32>,
+    shared_globals: FxHashMap<StrId, Storage>,
     blocks: Vec<Vec<MirInst>>,
     current: Block,
-    scopes: Vec<(usize, CleanupSlice)>,
+    scope: (usize, CleanupSlice),
+    live: Vec<ActiveCleanup>,
     next_scope: usize,
     locals: Vec<(VarId, Option<Storage>)>,
     breaks: Vec<Exit>,
@@ -987,11 +998,11 @@ impl<'a, 'm> Builder<'a, 'm> {
             },
             symbols: FxHashMap::default(),
             vars: FxHashMap::default(),
-            initializing: Vec::new(),
-            shared: FxHashMap::default(),
+            shared_globals: FxHashMap::default(),
             blocks: vec![Vec::new()],
             current: 0,
-            scopes: Vec::new(),
+            scope: (0, CleanupSlice::EMPTY),
+            live: Vec::new(),
             next_scope: 0,
             locals: Vec::new(),
             breaks: Vec::new(),
@@ -1069,13 +1080,25 @@ impl<'a, 'm> Builder<'a, 'm> {
                 .labels
                 .get(&id)
                 .ok_or_else(|| format!("undefined label {label}"))?;
-            if !active.starts_with(target) {
-                return Err(format!("goto {label} enters a cleanup scope"));
+            let prefix = active
+                .iter()
+                .zip(target)
+                .take_while(|(a, b)| a == b)
+                .count();
+            if let Some(entered) = target.get(prefix) {
+                if matches!(entered, ActiveCleanup::StatementExpr(_)) {
+                    return Err(format!("goto {label} enters a statement expression"));
+                }
+                return Err(format!(
+                    "goto {label} enters a cleanup scope, bypassing a declaration"
+                ));
             }
-            let (dest, n) = (*dest, target.len());
+            let dest = *dest;
             self.current = source;
             self.blocks[source].pop();
-            self.cleanup(&active[n..]);
+            for &action in active[prefix..].iter().rev() {
+                self.cleanup(action);
+            }
             self.br(dest);
         }
         self.flatten()
@@ -1295,18 +1318,32 @@ impl<'a, 'm> Builder<'a, 'm> {
         let slot = self.stack(self.cx.size(ty)?, self.cx.types.align_of(ty), false)?;
         Ok(self.addr(slot))
     }
-    fn shared(&mut self, name: StrId, size: u32, align: u32) -> Storage {
-        let id = *self.shared.entry(name).or_insert_with(|| {
-            let id = self.f.shared_vars.len() as u32;
-            self.f.shared_vars.push(MirSharedVar {
-                name: self.a.get_str(name).into(),
-                size,
-                align,
-                is_extern_dynamic: size == 0,
-            });
-            id
+    // A local declaration is an object, not a symbol lookup. Two block-local
+    // __shared__ arrays with the same spelling can have different layouts.
+    fn shared(&mut self, name: StrId, ty: Ty, align: u32) -> Result<Storage> {
+        if self.cx.target != TargetArch::Ptx {
+            return Err("host access to CUDA shared storage".into());
+        }
+        let size = self.cx.size(ty)?;
+        let dynamic = self.cx.types.is_flexible_array(ty);
+        if !align.is_power_of_two() || (size == 0 && !dynamic) {
+            return Err("invalid CUDA shared object layout".into());
+        }
+        let id = self.f.shared_vars.len() as u32;
+        let base = self.a.get_str(name);
+        let mut name = base.to_owned();
+        let mut suffix = id;
+        while self.f.shared_vars.iter().any(|v| v.name == name) {
+            name = format!("{base}__{suffix}");
+            suffix += 1;
+        }
+        self.f.shared_vars.push(MirSharedVar {
+            name,
+            size,
+            align,
+            is_extern_dynamic: dynamic,
         });
-        Storage::Shared(id)
+        Ok(Storage::Shared(id))
     }
     fn declare(&mut self, var: VarId, init: Option<ExprId>) -> Result<()> {
         let v = self.a.var(var);
@@ -1317,13 +1354,15 @@ impl<'a, 'm> Builder<'a, 'm> {
             .align_of(v.ty)
             .max(v.align_override.unwrap_or(1));
         let storage = if v.addr_space == AddrSpace::Shared {
-            self.shared(v.name, size, align)
+            if init.is_some() && self.cx.types.is_flexible_array(v.ty) {
+                return Err("dynamic shared storage cannot have an initializer".into());
+            }
+            self.shared(v.name, v.ty, align)?
         } else {
             self.stack(size, align, false)?
         };
         self.locals.push((var, self.vars.insert(var, storage)));
         if let Some(id) = init {
-            self.initializing.push(var);
             let addr = self.addr(storage);
             if let CirType::Ref { .. } = self.cx.kind(v.ty) {
                 let address = self.reference(id)?;
@@ -1331,8 +1370,10 @@ impl<'a, 'm> Builder<'a, 'm> {
             } else {
                 self.init(Place::new(addr, v.ty), id)?;
             }
-            self.initializing.pop();
         }
+        // An initializer can contain a nonlocal exit. The storage is visible
+        // during initialization, but destruction is armed only on success.
+        self.activate(var, storage);
         Ok(())
     }
     fn local(&mut self, var: VarId) -> Result<Reg> {
@@ -1437,42 +1478,43 @@ impl<'a, 'm> Builder<'a, 'm> {
         Ok(dest)
     }
 
-    // Compare only live cleanups. Entering a plain C block, or jumping to
-    // before its first initialization, is legal. A backward edge to before
-    // an initialization must end that lifetime even in the *same* block.
-    fn active(&self, depth: usize) -> Vec<ActiveCleanup> {
-        self.scopes[depth..]
-            .iter()
-            .flat_map(|&(scope, slice)| {
-                self.a
-                    .get_cleanup_slice(slice)
-                    .iter()
-                    .filter_map(move |&action| {
-                        let (var, callee) = match action {
-                            CleanupAction::RaiiDtor { var, dtor } => (var, dtor),
-                            CleanupAction::AttrCleanup { var, cleanup_fn } => (var, cleanup_fn),
-                            CleanupAction::UnwindLandingPad { .. } => return None,
-                        };
-                        let storage = *self.vars.get(&var)?;
-                        (!self.initializing.contains(&var)).then_some(ActiveCleanup {
-                            scope,
-                            storage,
-                            callee,
-                        })
-                    })
-            })
-            .collect()
+    // Bind the storage once per *declaration occurrence*, not via a lookup
+    // at the exit or label. A nested scope can reuse both a VarId and the
+    // cleanup slice, and may shadow an already live object during its init.
+    fn activate(&mut self, var: VarId, storage: Storage) {
+        let (scope, slice) = self.scope;
+        for &action in self.a.get_cleanup_slice(slice) {
+            let Some((owner, callee)) = cleanup_binding(action) else {
+                continue;
+            };
+            if owner == var {
+                self.live.push(ActiveCleanup::Destroy {
+                    scope,
+                    storage,
+                    callee,
+                });
+            }
+        }
     }
-    fn cleanup(&mut self, actions: &[ActiveCleanup]) {
-        for action in actions.iter().rev() {
-            let arg = self.addr(action.storage);
-            let sym = self.symbol(self.cx.name(action.callee));
-            self.effect(MirOp::CallArg, MirType::Ptr, arg, 0, 0);
-            self.effect(MirOp::Call, MirType::Void, sym, 0, 1);
+    fn cleanup(&mut self, action: ActiveCleanup) {
+        let ActiveCleanup::Destroy {
+            storage, callee, ..
+        } = action
+        else {
+            return;
+        };
+        let arg = self.addr(storage);
+        let sym = self.symbol(self.cx.name(callee));
+        self.effect(MirOp::CallArg, MirType::Ptr, arg, 0, 0);
+        self.effect(MirOp::Call, MirType::Void, sym, 0, 1);
+    }
+    fn cleanup_to(&mut self, mark: usize) {
+        for i in (mark..self.live.len()).rev() {
+            self.cleanup(self.live[i]);
         }
     }
     fn exit(&mut self, target: Exit) -> Result<()> {
-        self.cleanup(&self.active(target.depth));
+        self.cleanup_to(target.depth);
         self.br(target.block);
         Ok(())
     }
@@ -1514,7 +1556,7 @@ impl<'a, 'm> Builder<'a, 'm> {
             self.zero(t)
         };
         let rv = self.offset(rv, self.ret_offset.into());
-        self.cleanup(&self.active(0));
+        self.cleanup_to(0);
         let pack = self.f.ret_struct_desc.map_or(0, |d| d.encode_u16().into());
         self.effect(MirOp::Ret, t, rv, pack, 0);
         Ok(())
@@ -1531,10 +1573,26 @@ impl<'a, 'm> Builder<'a, 'm> {
         cleanups: CleanupSlice,
         result: Option<ExprId>,
     ) -> Result<Reg> {
-        let depth = self.scopes.len();
+        let depth = self.live.len();
         let mark = self.locals.len();
-        self.scopes.push((self.next_scope, cleanups));
+        let parent = self.scope;
+        self.scope = (self.next_scope, cleanups);
         self.next_scope += 1;
+        // Parameters have no VarDecl. Their private copies were constructed
+        // before entering the function body.
+        for &action in self.a.get_cleanup_slice(cleanups) {
+            let Some((var, callee)) = cleanup_binding(action) else {
+                continue;
+            };
+            if self.a.var(var).is_param {
+                let storage = *self.vars.get(&var).ok_or("unbound cleanup parameter")?;
+                self.live.push(ActiveCleanup::Destroy {
+                    scope: self.scope.0,
+                    storage,
+                    callee,
+                });
+            }
+        }
         self.stmts(body)?;
         let mut value = NO_VREG;
         if !self.terminated() {
@@ -1544,9 +1602,10 @@ impl<'a, 'm> Builder<'a, 'm> {
                     value = self.snapshot(value, self.a.expr(e).ty)?;
                 }
             }
-            self.cleanup(&self.active(depth));
+            self.cleanup_to(depth);
         }
-        self.scopes.pop();
+        self.live.truncate(depth);
+        self.scope = parent;
         for (var, old) in self.locals.drain(mark..).rev() {
             if let Some(storage) = old {
                 self.vars.insert(var, storage);
@@ -1567,7 +1626,11 @@ impl<'a, 'm> Builder<'a, 'm> {
             S::VarDecl { var, init } => self.declare(var, init)?,
             S::Label { label, body } => {
                 let block = self.block();
-                if self.labels.insert(label, (block, self.active(0))).is_some() {
+                if self
+                    .labels
+                    .insert(label, (block, self.live.clone()))
+                    .is_some()
+                {
                     return Err(format!("duplicate label {}", self.a.get_str(label)));
                 }
                 self.br(block);
@@ -1575,7 +1638,7 @@ impl<'a, 'm> Builder<'a, 'm> {
                 self.stmt(body)?;
             }
             S::Goto { target } => {
-                self.gotos.push((target, self.current, self.active(0)));
+                self.gotos.push((target, self.current, self.live.clone()));
                 self.br(self.current); // patched by function()
             }
             S::InlineAsm {
@@ -1613,12 +1676,15 @@ impl<'a, 'm> Builder<'a, 'm> {
                 };
                 let test = self.condition(cond)?;
                 self.branch(test, yes, no)?;
+                let depth = self.live.len();
                 self.current = yes;
                 self.stmt(then_branch)?;
+                self.check_join(depth, "if")?;
                 self.br(end);
                 if let Some(other) = else_branch {
                     self.current = no;
                     self.stmt(other)?;
+                    self.check_join(depth, "else")?;
                     self.br(end);
                 }
                 self.current = end;
@@ -1661,13 +1727,12 @@ impl<'a, 'm> Builder<'a, 'm> {
                     }
                 }
                 self.br(default.unwrap_or(end));
-                self.breaks.push(Exit {
-                    block: end,
-                    depth: self.scopes.len(),
-                });
+                let depth = self.live.len();
+                self.breaks.push(Exit { block: end, depth });
                 for (i, arm) in arms.iter().enumerate() {
                     self.current = labels[i];
                     self.stmts(arm.body)?;
+                    self.check_join(depth, "switch dispatch")?;
                     self.br(labels.get(i + 1).copied().unwrap_or(end));
                 }
                 self.breaks.pop();
@@ -1676,6 +1741,17 @@ impl<'a, 'm> Builder<'a, 'm> {
             S::TryCatch { .. } | S::Throw(_) => {
                 return Err("CIR exception regions require EH lowering".into());
             }
+        }
+        Ok(())
+    }
+    // A directly nested declaration would otherwise stay live on a path
+    // bypassing its initialization (false arm, zero trips or case dispatch).
+    // Such conditional lifetimes need an explicit CIR Scope.
+    fn check_join(&self, depth: usize, construct: &str) -> Result<()> {
+        if self.live.len() != depth {
+            return Err(format!(
+                "{construct} bypasses a cleanup declaration; use a nested scope"
+            ));
         }
         Ok(())
     }
@@ -1691,7 +1767,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         let end = self.block();
         let update = if step.is_some() { self.block() } else { test };
         self.br(if do_first { start } else { test });
-        let depth = self.scopes.len();
+        let depth = self.live.len();
         self.breaks.push(Exit { block: end, depth });
         self.continues.push(Exit {
             block: update,
@@ -1706,6 +1782,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         }
         self.current = start;
         self.stmt(body)?;
+        self.check_join(depth, "loop")?;
         self.br(update);
         if let Some(e) = step {
             self.current = update;
@@ -1869,11 +1946,14 @@ impl<'a, 'm> Builder<'a, 'm> {
                     align_override,
                     ..
                 } => {
-                    let s = self.shared(
-                        name,
-                        self.cx.size(ty)?,
-                        align_override.unwrap_or(self.cx.types.align_of(ty)),
-                    );
+                    let s = if let Some(&s) = self.shared_globals.get(&name) {
+                        s
+                    } else {
+                        let align = align_override.unwrap_or(1).max(self.cx.types.align_of(ty));
+                        let s = self.shared(name, ty, align)?;
+                        self.shared_globals.insert(name, s);
+                        s
+                    };
                     self.addr(s)
                 }
                 ref decl => {
@@ -2143,6 +2223,10 @@ impl<'a, 'm> Builder<'a, 'm> {
                 self.expr(body)?
             }
             E::StmtExpr { body, result } => {
+                let mark = self.live.len();
+                self.live
+                    .push(ActiveCleanup::StatementExpr(self.next_scope));
+                self.next_scope += 1;
                 let value = if let S::Scope { body, cleanups } = self.a.stmt(body).kind {
                     self.scope(body, cleanups, result)?
                 } else {
@@ -2155,6 +2239,7 @@ impl<'a, 'm> Builder<'a, 'm> {
                         NO_VREG
                     }
                 };
+                self.live.truncate(mark);
                 if self.terminated() {
                     self.current = self.block();
                     self.zero(t)

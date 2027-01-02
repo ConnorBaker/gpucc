@@ -42,7 +42,8 @@ impl Builder<'_, '_> {
         let mut args = Vec::with_capacity(outputs.len() + inputs.len());
         let mut desc = MirInlineAsm {
             template: self.a.get_str(template).into(),
-            is_volatile,
+            // GNU basic asm and extended asm with no outputs are implicitly volatile.
+            is_volatile: is_volatile || outputs.is_empty(),
             num_outputs,
             output_via_ptrs,
             output_is_readwrite: Vec::new(),
@@ -54,8 +55,19 @@ impl Builder<'_, '_> {
         for op in outputs {
             let constraint = self.a.get_str(op.constraint).trim();
             let rw = constraint.starts_with('+');
-            if !rw && !constraint.starts_with('=') {
+            if (!rw && !constraint.starts_with('='))
+                || constraint[1..].contains(['=', '+'])
+                || constraint[1..].trim_start_matches(['&', '%']).is_empty()
+            {
                 return Err(format!("invalid asm output constraint {constraint}"));
+            }
+            if matches!(
+                constraint[1..].trim_start_matches('&'),
+                "m" | "o" | "V" | "<" | ">"
+            ) {
+                return Err(format!(
+                    "unsupported memory asm output constraint {constraint}"
+                ));
             }
             // Save the address once. In particular, `+r` with *p++ must not
             // compute the address again when writing the result back.
@@ -89,8 +101,26 @@ impl Builder<'_, '_> {
             places.push((place, ty));
         }
         for op in inputs {
-            desc.input_constraints
-                .push(self.a.get_str(op.constraint).into());
+            let constraint = self.a.get_str(op.constraint).trim();
+            if constraint.is_empty()
+                || constraint.contains(['=', '+', '&'])
+                || (constraint.bytes().all(|b| b.is_ascii_digit())
+                    && !constraint.parse::<usize>().is_ok_and(|i| i < outputs.len()))
+            {
+                return Err(format!("invalid asm input constraint {constraint}"));
+            }
+            // The descriptor passes input values, not memory lvalues. A
+            // pointer to a copy would change the aliasing contract of `m`.
+            if matches!(constraint, "m" | "o" | "V" | "<" | ">") {
+                return Err(format!(
+                    "unsupported memory asm input constraint {constraint}"
+                ));
+            }
+            let ty = self.a.expr(op.expr).ty;
+            if self.cx.aggregate(ty) && !matches!(self.cx.kind(ty), CirType::Array { .. }) {
+                return Err("expected a scalar asm input".into());
+            }
+            desc.input_constraints.push(constraint.into());
             args.push(self.expr(op.expr)?);
         }
         let result = self.asm_call(desc, &args)?;

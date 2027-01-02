@@ -209,6 +209,29 @@ fn run(
     calls: &mut Vec<String>,
     access: &mut dyn FnMut(Op, usize, usize),
 ) -> u64 {
+    run_with_runtime(module, f, args, calls, access, &mut |name, argv, mem| {
+        if name == "__cudaPushCallConfiguration" {
+            // Both paths of the original scalar-configuration fixture.
+            for (&ptr, dim) in argv[..2].iter().zip([17u32, 64]) {
+                let addr = ptr as usize;
+                assert_eq!(
+                    &mem[addr..addr + 16],
+                    &[dim, 1, 1, 0].map(u32::to_le_bytes).concat()
+                );
+            }
+        }
+        None
+    })
+}
+
+fn run_with_runtime(
+    module: &[MirFunc],
+    f: &MirFunc,
+    args: &[u64],
+    calls: &mut Vec<String>,
+    access: &mut dyn FnMut(Op, usize, usize),
+    runtime: &mut dyn FnMut(&str, &[u64], &mut [u8]) -> Option<u64>,
+) -> u64 {
     let mut regs = vec![None; f.vreg_types.len()];
     let mut mem = vec![0xcd; 16];
     let slots: Vec<_> = f
@@ -255,6 +278,14 @@ fn run(
         let v = match op {
             Op::ConstInt | Op::ConstF64 | Op::ConstF32 => inst.const_int_val() as u64,
             Op::Param => args[x as usize],
+            Op::ParamStructCopy => {
+                // The runtime fixture supplies a single packed eightbyte.
+                let addr = a() as usize;
+                mem[addr..addr + y as usize]
+                    .copy_from_slice(&args[aux as usize].to_le_bytes()[..y as usize]);
+                continue;
+            }
+            Op::SymbolAddr => 0x10000 + u64::from(x),
             Op::StackAddr => slots[x as usize],
             Op::Copy | Op::ZExt32To64 | Op::Trunc64To32 => a(),
             Op::ZExt8 => a() & 255,
@@ -344,14 +375,13 @@ fn run(
             Op::CallArgStruct => {
                 assert_eq!(aux as usize, staged.len());
                 let addr = a() as usize;
-                assert_eq!(inst.call_arg_struct_layout(), (12, 4));
-                // For the scalar launch configuration fixture check the full
-                // payload, including y/z defaults and the zero-padded tail.
-                let dim = if aux == 0 { 17u32 } else { 64u32 };
-                assert_eq!(
-                    &mem[addr..addr + 16],
-                    &[dim, 1, 1, 0].map(u32::to_le_bytes).concat()
-                );
+                let (size, align) = inst.call_arg_struct_layout();
+                assert_eq!(addr % align as usize, 0);
+                assert!(addr + size as usize <= mem.len());
+                if (size, align) == (12, 4) {
+                    // The entire dim3 ABI slot, not just its live bytes.
+                    assert_eq!(&mem[addr + 12..addr + 16], &[0; 4]);
+                }
                 staged.push(a());
                 continue;
             }
@@ -365,8 +395,23 @@ fn run(
                 calls.push(name.clone());
                 assert_eq!(aux as usize, staged.len());
                 let argv = std::mem::take(&mut staged);
-                if let Some(callee) = module.iter().find(|other| &other.name == name) {
-                    run(module, callee, &argv, calls, access)
+                if name == "__cudaPushCallConfiguration" {
+                    for dim in &f.insts[next - 5..next - 3] {
+                        assert_eq!(dim.op, Op::CallArgStruct);
+                        assert_eq!(dim.call_arg_struct_layout(), (12, 4));
+                    }
+                }
+                if let Some(result) = runtime(name, &argv, &mut mem) {
+                    if ty == Mt::Void {
+                        continue;
+                    }
+                    result
+                } else if let Some(callee) = module.iter().find(|other| &other.name == name) {
+                    let result = run_with_runtime(module, callee, &argv, calls, access, runtime);
+                    if ty == Mt::Void {
+                        continue;
+                    }
+                    result
                 } else if ty == Mt::Void {
                     if let [address] = argv[..] {
                         // Destructors clobber the pointed-to local.
@@ -3041,4 +3086,675 @@ fn failed_push_skips_kernel_and_argument_evaluation() {
     calls.clear();
     run(&stub.mir.funcs, submit, &[], &mut calls, &mut |_, _, _| {});
     assert_eq!(calls, ["__cudaPushCallConfiguration", "effect", "k"]);
+}
+
+#[test]
+fn cleanup_edges_between_switch_scopes_inside_loop() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let (arg, _) = p.var("p", ptr, true);
+    let [outer, common, first, last, landed] = ["outer", "common", "first", "last", "landed"]
+        .map(|s| p.func(s, T::VOID, &[arg], None, ExecSpace::Host));
+    let (choose, which) = p.var("which", T::I32, true);
+    let [(a, _), (b, witness), (c, _), (d, _), (e, _)] =
+        ["a", "b", "c", "d", "e"].map(|s| p.var(s, T::I32, false));
+    let value = p.i(91);
+    let [da, db, dc, dd, de] = [a, b, c, d, e].map(|var| p.decl(var, value));
+    let jump = cir_goto(&mut p.a, "sibling", SP);
+    let from = p.scope(
+        &[dc, dd, jump],
+        &[
+            CleanupAction::RaiiDtor {
+                var: c,
+                dtor: first,
+            },
+            CleanupAction::AttrCleanup {
+                var: d,
+                cleanup_fn: last,
+            },
+        ],
+    );
+    let label = p.a.intern_str("sibling");
+    let land = p.s(S::Label { label, body: de });
+    let done = p.s(S::Return(Some(witness)));
+    let to = p.scope(
+        &[land, done],
+        &[CleanupAction::RaiiDtor {
+            var: e,
+            dtor: landed,
+        }],
+    );
+    for back in [false, true] {
+        let mut arms = [
+            SwitchCase {
+                value: Some(0),
+                body: p.a.push_stmt_slice(&[from]),
+            },
+            SwitchCase {
+                value: None,
+                body: p.a.push_stmt_slice(&[to]),
+            },
+        ];
+        if back {
+            arms.reverse();
+        }
+        let cases = p.a.push_switch_cases(&arms);
+        let switch = p.s(S::Switch { cond: which, cases });
+        let middle = p.scope(
+            &[db, switch],
+            &[CleanupAction::AttrCleanup {
+                var: b,
+                cleanup_fn: common,
+            }],
+        );
+        let loop_ = p.s(S::While {
+            cond: value,
+            body: middle,
+            is_do_while: false,
+        });
+        let body = p.scope(
+            &[da, loop_],
+            &[CleanupAction::RaiiDtor {
+                var: a,
+                dtor: outer,
+            }],
+        );
+        p.host(
+            if back { "back" } else { "forward" },
+            T::I32,
+            &[choose],
+            body,
+        );
+    }
+    let out = p.lower(TargetArch::X86_64);
+    for f in &out.mir.funcs {
+        let mut calls = vec![];
+        assert_eq!(execute(f, &[0], &mut calls), 91);
+        assert_eq!(calls, ["last", "first", "landed", "common", "outer"]);
+        calls.clear();
+        assert_eq!(execute(f, &[1], &mut calls), 91);
+        assert_eq!(calls, ["landed", "common", "outer"]);
+    }
+}
+
+#[test]
+fn cleanup_lifetimes_bind_lexical_storage_even_for_shared_decl_nodes() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let (arg, _) = p.var("p", ptr, true);
+    let [outer, inner] =
+        ["outer", "inner"].map(|s| p.func(s, T::VOID, &[arg], None, ExecSpace::Host));
+    let (attempt, n) = p.var("n", T::I32, true);
+    let (x, witness) = p.var("x", T::I32, false);
+    let value = p.i(37);
+    let decl = p.decl(x, value);
+    for before in [false, true] {
+        let again = cir_label(&mut p.a, "again", SP);
+        let go = cir_goto(&mut p.a, "again", SP);
+        let cond = p.unary(UnaryOp::PostDec, n);
+        let repeat = p.s(S::If {
+            cond,
+            then_branch: go,
+            else_branch: None,
+        });
+        let leave = cir_goto(&mut p.a, "done", SP);
+        let mut block = [decl, again, repeat, leave];
+        if before {
+            block.swap(0, 1);
+        }
+        // The DAG shares a declaration (and thus VarId) between lexical scopes.
+        let nested = p.scope(
+            &block,
+            &[CleanupAction::AttrCleanup {
+                var: x,
+                cleanup_fn: inner,
+            }],
+        );
+        let label = cir_label(&mut p.a, "done", SP);
+        let ret = p.s(S::Return(Some(witness)));
+        let body = p.scope(
+            &[decl, nested, label, ret],
+            &[CleanupAction::RaiiDtor {
+                var: x,
+                dtor: outer,
+            }],
+        );
+        p.host(
+            if before { "before" } else { "after" },
+            T::I32,
+            &[attempt],
+            body,
+        );
+    }
+    let out = p.lower(TargetArch::AArch64);
+    for f in &out.mir.funcs {
+        let mut calls = vec![];
+        assert_eq!(execute(f, &[2], &mut calls), 37);
+        let mut expected = vec!["inner"; if f.name == "before" { 3 } else { 1 }];
+        expected.push("outer");
+        assert_eq!(calls, expected);
+    }
+}
+
+#[test]
+fn cleanup_dispatch_cannot_bypass_declaration() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let (arg, _) = p.var("p", ptr, true);
+    let release = p.func("destroy", T::VOID, &[arg], None, ExecSpace::Host);
+    let (x, _) = p.var("x", T::I32, false);
+    let value = p.i(1);
+    let decl = p.decl(x, value);
+    let ret = p.s(S::Return(None));
+    let label = cir_label(&mut p.a, "past_init", SP);
+    let jump = cir_goto(&mut p.a, "past_init", SP);
+    let arms = [
+        SwitchCase {
+            value: Some(0),
+            body: p.a.push_stmt_slice(&[decl]),
+        },
+        SwitchCase {
+            value: None,
+            body: p.a.push_stmt_slice(&[label, ret]),
+        },
+    ];
+    let cases = p.a.push_switch_cases(&arms);
+    let switch = p.s(S::Switch { cond: value, cases });
+    let mut bad = vec![];
+    for (i, action) in [
+        CleanupAction::AttrCleanup {
+            var: x,
+            cleanup_fn: release,
+        },
+        CleanupAction::RaiiDtor {
+            var: x,
+            dtor: release,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = p.scope(&[jump, decl, label, ret], &[action]);
+        bad.push(p.host(&format!("skip_{i}"), T::VOID, &[], body));
+        let body = p.scope(&[switch], &[action]);
+        bad.push(p.host(&format!("switch_{i}"), T::VOID, &[], body));
+    }
+    p.check();
+    for d in bad {
+        let e =
+            lower_cir_to_mir(&p.t, &p.a, &[d], TargetArch::X86_64, &SequentialBackend).unwrap_err();
+        assert!(e.contains("cleanup"), "{e}");
+    }
+}
+
+#[test]
+fn cuda_static_registration_uses_tu_identity_for_identical_bodies() {
+    let mut p = Program::default();
+    let ret = p.s(S::Return(None));
+    let k = p.func("k", T::VOID, &[], Some(ret), ExecSpace::GlobalKernel);
+    if let CirDecl::Function { linkage, .. } = p.a.decl_mut(k) {
+        *linkage = Linkage::Internal;
+    }
+    p.check();
+    for rdc in [true, false] {
+        let entries = ["one.cu", "two.cu"].map(|file| {
+            let module_id = deterministic_cuda_module_id(file);
+            let cfg = CudaOutlineConfig {
+                module_id: module_id.clone(),
+                rdc,
+                ..Default::default()
+            };
+            let pipe = gpucc_ir::lower_cir_cuda_module_to_mir(
+                &p.t,
+                &p.a,
+                TargetArch::X86_64,
+                &SequentialBackend,
+                &cfg,
+            )
+            .unwrap();
+            let dev = &pipe.split.device;
+            let host = &pipe.split.host;
+            let entry = dev.device_symbols().remove(0);
+            assert!(entry.contains(&module_id), "{entry}");
+            assert_eq!(dev.funcs[0].linkage, SymLinkage::Local);
+            assert_eq!(host.funcs[0].name, "k");
+            let reg = host
+                .funcs
+                .iter()
+                .find(|f| mir_calls(f).contains(&"__cudaRegisterFunction"))
+                .unwrap();
+            let call = reg
+                .insts
+                .iter()
+                .position(|i| {
+                    i.op == Op::Call
+                        && reg.call_symbols[i.src0 as usize] == "__cudaRegisterFunction"
+                })
+                .unwrap();
+            for arg in &reg.insts[call - 8..call - 6] {
+                assert!(matches!(arg.aux, 2 | 3));
+                let load = reg.insts.iter().find(|i| i.dst == arg.src0).unwrap();
+                assert_eq!(load.op, Op::GlobalAddr);
+                assert_eq!(host.rodata_strings[load.src0 as usize], entry);
+            }
+            entry
+        });
+        assert_ne!(entries[0], entries[1]);
+    }
+}
+
+#[test]
+fn cuda_shared_storage_distinguishes_shadowed_locals_and_dynamic_arrays() {
+    let mut p = Program::default();
+    let array = p.t.intern_array(T::I32, None);
+    let g = p.global("dynamic", array, Linkage::External, None, false, false);
+    if let CirDecl::GlobalVar {
+        addr_space,
+        align_override,
+        ..
+    } = p.a.decl_mut(g)
+    {
+        *addr_space = AddrSpace::Shared;
+        *align_override = Some(16);
+    }
+    let one = p.i(1);
+    let mut scopes = vec![];
+    for ty in [T::I32, T::U64] {
+        let (var, tmp) = p.var("buf", ty, false);
+        p.a.vars[var.0 as usize].addr_space = AddrSpace::Shared;
+        let decl = p.s(S::VarDecl { var, init: None });
+        let store = p.assign(tmp, AssignOp::Assign, one);
+        scopes.push(p.scope(&[decl, store], &[]));
+    }
+    let base = p.e(E::GlobalRef(g));
+    let first = p.unary(UnaryOp::Deref, base);
+    scopes.push(p.assign(first, AssignOp::Assign, one));
+    let body = p.scope(&scopes, &[]);
+    p.func("kernel", T::VOID, &[], Some(body), ExecSpace::GlobalKernel);
+    let pipe = p.lower(TargetArch::X86_64);
+    let k = &pipe.split.device.funcs[0];
+    assert_eq!(
+        k.shared_vars
+            .iter()
+            .map(|v| (v.size, v.align, v.is_extern_dynamic))
+            .collect::<Vec<_>>(),
+        [(4, 4, false), (8, 8, false), (0, 16, true)]
+    );
+    assert_ne!(k.shared_vars[0].name, k.shared_vars[1].name);
+    assert!(k.stack_slots.is_empty());
+    assert!(pipe.split.host.globals.iter().all(|g| g.name != "dynamic"));
+}
+
+#[test]
+fn cuda_config_once_and_kernel_argument_bytes_survive_pop() {
+    fn read(mem: &[u8], ptr: u64) -> u64 {
+        let off = ptr as usize;
+        u64::from_le_bytes(mem[off..off + 8].try_into().unwrap())
+    }
+    const PAIR: u64 = 0x11223344_55667788;
+    const ADDRESS: u64 = 0xcafebabe_a1a2a3a4;
+    const STREAM: u64 = 0x100000008;
+    for target in [TargetArch::AArch64, TargetArch::X86_64] {
+        for empty in [true, false] {
+            let mut p = Program::for_target(target);
+            let (_, pair) =
+                p.t.register_record(RecordSpec::c_struct(
+                    Some("Pair"),
+                    vec![M::field("x", T::U32), M::field("y", T::U32)],
+                ))
+                .unwrap();
+            let ptr = p.t.intern_ptr(T::VOID);
+            let params = [T::I8, pair, ptr].map(|ty| p.var("arg", ty, true).0);
+            let done = p.s(S::Return(None));
+            let k = p.func(
+                "k",
+                T::VOID,
+                if empty { &[] } else { &params },
+                Some(done),
+                ExecSpace::GlobalKernel,
+            );
+            let [grid, block, shared, stream, byte, buffer] = [
+                ("grid", T::I32),
+                ("block", T::U32),
+                ("shared", T::U64),
+                ("stream", ptr),
+                ("byte", T::I8),
+                ("buf", ptr),
+            ]
+            .map(|(name, ty)| {
+                let d = p.func(name, ty, &[], None, ExecSpace::Host);
+                let f = p.e(E::GlobalRef(d));
+                p.call(f, &[])
+            });
+            let first = p.i(0x55667788);
+            let second = p.i(0x11223344);
+            let data = p.init(&[
+                (InitDesignator::Positional, first),
+                (InitDesignator::Positional, second),
+            ]);
+            let config = p.a.push_expr_slice(&[grid, block, shared, stream]);
+            let args = if empty {
+                ArgSlice::EMPTY
+            } else {
+                p.a.push_expr_slice(&[byte, data, buffer])
+            };
+            let callee = p.e(E::GlobalRef(k));
+            let launch = p.e(E::CudaLaunch {
+                callee,
+                config,
+                args,
+            });
+            let body = p.s(S::Expr(launch));
+            p.host("submit", T::VOID, &[], body);
+            let pipe = p.lower(target);
+            let host = &pipe.split.host;
+            let kernel = &pipe.split.device.funcs[0];
+            let stub = host.funcs.iter().find(|f| f.name == "k").unwrap();
+            let submit = host.funcs.iter().find(|f| f.name == "submit").unwrap();
+            assert_eq!(kernel.param_struct_layouts, stub.param_struct_layouts);
+            if !empty {
+                assert_eq!(kernel.param_struct_layouts, [None, Some((8, 4)), None]);
+            }
+            let mut calls = Vec::new();
+            let mut incoming = vec![];
+            let mut dims = Vec::new();
+            run_with_runtime(
+                &[],
+                submit,
+                &[],
+                &mut calls,
+                &mut |_, _, _| {},
+                &mut |name, args, mem| {
+                    Some(match name {
+                        "grid" => 9,
+                        "block" => 128,
+                        "shared" => 1025,
+                        "stream" => STREAM,
+                        "byte" => 0xff,
+                        "buf" => ADDRESS,
+                        "__cudaPushCallConfiguration" => {
+                            for (&addr, x) in args[..2].iter().zip([9u32, 128]) {
+                                let off = addr as usize;
+                                let value = &mem[off..off + 12];
+                                assert_eq!(value, &[x, 1, 1].map(u32::to_le_bytes).concat());
+                                dims.push(value.to_vec());
+                            }
+                            assert_eq!(&args[2..], &[1025, STREAM]);
+                            0
+                        }
+                        "k" => {
+                            if !empty {
+                                assert_eq!(args[0] as u8, 0xff);
+                                assert_eq!(read(mem, args[1]), PAIR);
+                                assert_eq!(args[2], ADDRESS);
+                                incoming.extend([args[0], PAIR, args[2]]);
+                            } else {
+                                assert!(args.is_empty());
+                            }
+                            0
+                        }
+                        other => panic!("{other}"),
+                    })
+                },
+            );
+            let mut expected = vec![
+                "grid",
+                "block",
+                "shared",
+                "stream",
+                "__cudaPushCallConfiguration",
+            ];
+            if !empty {
+                expected.extend(["byte", "buf"]);
+            }
+            expected.push("k");
+            assert_eq!(calls, expected);
+            calls.clear();
+            run_with_runtime(
+                &[],
+                stub,
+                &incoming,
+                &mut calls,
+                &mut |_, _, _| {},
+                &mut |name, args, mem| {
+                    match name {
+                        "__cudaPopCallConfiguration" => {
+                            for (&addr, bytes) in args.iter().zip([
+                                &dims[0][..],
+                                &dims[1][..],
+                                &1025u64.to_le_bytes(),
+                                &STREAM.to_le_bytes(),
+                            ]) {
+                                let off = addr as usize;
+                                mem[off..off + bytes.len()].copy_from_slice(bytes);
+                            }
+                        }
+                        "cudaLaunchKernel" => {
+                            assert_eq!(&stub.call_symbols[(args[0] - 0x10000) as usize], "k");
+                            for (&ptr, dim) in args[1..3].iter().zip(&dims) {
+                                assert_eq!(&mem[ptr as usize..ptr as usize + 12], dim);
+                            }
+                            assert_eq!(&args[4..], &[1025, STREAM]);
+                            let argv = args[3];
+                            if empty {
+                                assert_eq!(argv, 0);
+                            } else {
+                                let byte = read(mem, argv) as usize;
+                                // NVPTX promotes integer arguments narrower than 32 bits.
+                                assert_eq!(&mem[byte..byte + 4], &(-1i32).to_le_bytes());
+                                assert_eq!(read(mem, read(mem, argv + 8)), PAIR);
+                                assert_eq!(read(mem, read(mem, argv + 16)), ADDRESS);
+                            }
+                        }
+                        other => panic!("{other}"),
+                    }
+                    Some(0)
+                },
+            );
+            assert_eq!(calls, ["__cudaPopCallConfiguration", "cudaLaunchKernel"]);
+        }
+    }
+}
+
+#[test]
+fn goto_cannot_enter_the_middle_of_an_initializer() {
+    let mut p = Program::default();
+    let jump = cir_goto(&mut p.a, "middle", SP);
+    let label = cir_label(&mut p.a, "middle", SP);
+    let block = p.scope(&[label], &[]);
+    let one = p.i(1);
+    let init = p.e(E::StmtExpr {
+        body: block,
+        result: Some(one),
+    });
+    let (var, _) = p.var("x", T::I32, false);
+    let x = p.decl(var, init);
+    let body = p.scope(&[jump, x], &[]);
+    p.host("bad", T::VOID, &[], body);
+    p.check();
+    let e =
+        lower_cir_module_to_mir(&p.t, &p.a, TargetArch::X86_64, &SequentialBackend).unwrap_err();
+    assert!(
+        e.contains("goto middle enters a statement expression"),
+        "{e}"
+    );
+}
+
+#[test]
+fn asm_saved_output_and_nested_input_calls_are_evaluated_once() {
+    let mut p = Program::default();
+    let ptr = p.t.intern_ptr(T::I32);
+    let out = p.func("next", ptr, &[], None, ExecSpace::Host);
+    let input = p.func("read", T::I32, &[], None, ExecSpace::Host);
+    let [address, value] = [out, input].map(|id| {
+        let f = p.e(E::GlobalRef(id));
+        p.call(f, &[])
+    });
+    let place = p.unary(UnaryOp::Deref, address);
+    let template = p.a.intern_str("add %w0, %w0, %w1");
+    let mut forms = vec![];
+    for (i, (dst, src)) in [
+        ("+r", "r"),
+        ("=", "r"),
+        ("=r", "+r"),
+        ("=r", "1"),
+        ("=r", "m"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let [dst, src] = [dst, src].map(|s| p.a.intern_str(s));
+        let outputs = p.a.push_asm_operands(&[AsmOperand {
+            constraint: dst,
+            expr: place,
+        }]);
+        let inputs = p.a.push_asm_operands(&[AsmOperand {
+            constraint: src,
+            expr: value,
+        }]);
+        let body = p.s(S::InlineAsm {
+            template,
+            outputs,
+            inputs,
+            clobbers: Default::default(),
+            is_volatile: false,
+        });
+        forms.push(p.host(&format!("asm{i}"), T::VOID, &[], body));
+    }
+    p.check();
+    let lower = |id| lower_cir_to_mir(&p.t, &p.a, &[id], TargetArch::AArch64, &SequentialBackend);
+    let pipeline = lower(forms[0]).unwrap();
+    let f = &pipeline.split.host.funcs[0];
+    assert_eq!(mir_calls(f), ["next", "read", "__gpucc_inline_asm_0"]);
+    let ptr = f.insts.iter().find(|i| i.op == Op::Call).unwrap().dst;
+    for op in [Op::Load, Op::Store] {
+        assert!(f.insts.iter().any(|i| i.op == op && i.src0 == ptr));
+    }
+    for &bad in &forms[1..] {
+        assert!(lower(bad).unwrap_err().contains("constraint"));
+    }
+}
+
+#[test]
+fn cuda_constant_shadow_matrix_and_explicit_zero_definitions() {
+    let mut p = Program::default();
+    let aligned = p.t.apply_gnu_typedef_align(T::U32, 32).unwrap();
+    let init = p.i(31);
+    let mut symbols = CirSymbols::default();
+    for (name, linkage, initializer) in [
+        ("initialized", Linkage::External, Some(init)),
+        ("zero", Linkage::External, None),
+        ("private", Linkage::Internal, None),
+        ("tentative", Linkage::Common, None),
+        ("declaration", Linkage::External, None),
+    ] {
+        let d = p.global(name, aligned, linkage, initializer, true, false);
+        if let CirDecl::GlobalVar { addr_space, .. } = p.a.decl_mut(d) {
+            *addr_space = AddrSpace::Constant;
+        }
+        if name == "zero" {
+            symbols.extern_globals.insert(d, false);
+        }
+        if name == "initialized" || name == "declaration" {
+            symbols.linkages.insert(d, SymLinkage::Weak);
+        }
+    }
+    p.check();
+    for rdc in [false, true] {
+        for export_constant_shadows in [false, true] {
+            let cfg = CudaOutlineConfig {
+                rdc,
+                export_constant_shadows,
+                ..Default::default()
+            };
+            let pipeline = gpucc_ir::lower_cir_cuda_with_symbols(
+                &p.t,
+                &p.a,
+                TargetArch::AArch64,
+                &SequentialBackend,
+                &cfg,
+                &symbols,
+            )
+            .unwrap();
+            let host = &pipeline.split.host;
+            let device = &pipeline.split.device;
+            assert_eq!(device.const_vars.len(), 5);
+            for constant in &device.const_vars {
+                let shadow = host
+                    .globals
+                    .iter()
+                    .find(|g| g.name == constant.name)
+                    .unwrap();
+                assert_eq!((shadow.size, shadow.align, constant.align), (4, 32, 32));
+                let is_decl = constant.name == "declaration";
+                assert_eq!(constant.is_extern, is_decl);
+                let expected = if is_decl || rdc || export_constant_shadows {
+                    constant.linkage
+                } else {
+                    SymLinkage::Local
+                };
+                assert_eq!(shadow.linkage, expected);
+                let section = match constant.name.as_str() {
+                    "initialized" => Section::Data,
+                    "declaration" => Section::Extern,
+                    _ => Section::Bss,
+                };
+                assert_eq!(shadow.section, section);
+                assert_eq!(
+                    constant.init_bytes.as_deref().unwrap_or(&[]),
+                    shadow.init_bytes
+                );
+                assert_eq!(host.rodata_strings.contains(&constant.name), !is_decl);
+            }
+            let reg = host
+                .funcs
+                .iter()
+                .find(|f| mir_calls(f).contains(&"__cudaRegisterVar"))
+                .unwrap();
+            assert_eq!(
+                mir_calls(reg)
+                    .iter()
+                    .filter(|&&name| name == "__cudaRegisterVar")
+                    .count(),
+                4
+            );
+        }
+    }
+}
+
+#[test]
+fn cuda_constant_array_has_writable_host_shadow_and_exact_device_contents() {
+    let mut p = Program::default();
+    let elem = p.t.intern_qualified(T::I32, TypeQuals::CONST);
+    let array = p.t.intern_array(elem, Some(3));
+    let init = [3, -1, 11].map(|x| (InitDesignator::Positional, p.i(x)));
+    let values = p.init(&init);
+    let d = p.global(
+        "lookup",
+        array,
+        Linkage::External,
+        Some(values),
+        true,
+        false,
+    );
+    if let CirDecl::GlobalVar { addr_space, .. } = p.a.decl_mut(d) {
+        *addr_space = AddrSpace::Constant;
+    }
+    let pipe = p.lower(TargetArch::AArch64);
+    let s = pipe
+        .split
+        .host
+        .globals
+        .iter()
+        .find(|g| g.name == "lookup")
+        .unwrap();
+    assert_eq!(
+        (s.section, s.linkage, s.size),
+        (Section::Data, SymLinkage::Local, 12)
+    );
+    assert_eq!(s.init_bytes, [3i32, -1, 11].map(i32::to_le_bytes).concat());
+    assert_eq!(
+        pipe.split.device.const_vars[0].init_bytes.as_deref(),
+        Some(s.init_bytes.as_slice())
+    );
 }

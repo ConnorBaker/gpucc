@@ -372,3 +372,266 @@ fn unevaluated_arguments_are_not_cuda_imports_and_bare_calls_fail() {
             .contains("requires launch")
     );
 }
+
+#[test]
+fn nested_asm_and_launch_slices_follow_reordered_roots_and_both_rewriters() {
+    // Decoys ensure that a stale arena ID cannot accidentally match.
+    let mut m = CirModule::default();
+    let dead = m.arena.fresh_temp_var("dead", T::I32, SP);
+    let dummy = m.arena.push_untyped_expr(E::VarRef(dead), SP);
+    let constraint = m.arena.intern_str("decoy");
+    m.arena.push_asm_operands(&[AsmOperand {
+        constraint,
+        expr: dummy,
+    }]);
+    m.arena.push_str_slice(&[constraint]);
+    let done = m.arena.push_stmt(S::Return(None), SP);
+    func(&mut m, "unused", ExecSpace::Host, Some(done));
+    let kernel = func(&mut m, "k", ExecSpace::GlobalKernel, Some(done));
+    let param = m.arena.fresh_temp_var("parameter", T::I32, SP);
+    m.arena.vars[param.0 as usize].is_param = true;
+    let (sig, func_ty) = m.types.intern_func(FuncSig {
+        ret_ty: T::VOID,
+        params: vec![T::I32],
+        is_variadic: false,
+    });
+    if let CirDecl::Function {
+        sig: s,
+        func_ty: ty,
+        params,
+        ..
+    } = m.arena.decl_mut(kernel)
+    {
+        *s = sig;
+        *ty = func_ty;
+        params.push(param);
+    }
+    let a = &mut m.arena;
+    let var = a.fresh_temp_var("result", T::I32, SP);
+    let output = a.push_untyped_expr(E::VarRef(var), SP);
+    let decl = a.push_stmt(S::VarDecl { var, init: None }, SP);
+    let [grid, block, shared, arg] = [10, 20, 30, 40].map(|n| a.int_lit(n, T::I32, SP));
+    let config = a.push_expr_slice(&[grid, block, shared]);
+    let args = a.push_expr_slice(&[arg]);
+    let callee = a.push_untyped_expr(E::GlobalRef(kernel), SP);
+    let launch = a.push_untyped_expr(
+        E::CudaLaunch {
+            callee,
+            config,
+            args,
+        },
+        SP,
+    );
+    let call = a.push_stmt(S::Expr(launch), SP);
+    let [template, dst, src, cc, mem, label] =
+        ["mov %0, %1", "=r", "r", "cc", "memory", "next"].map(|s| a.intern_str(s));
+    let outputs = a.push_asm_operands(&[AsmOperand {
+        constraint: dst,
+        expr: output,
+    }]);
+    let inputs = a.push_asm_operands(&[
+        AsmOperand {
+            constraint: src,
+            expr: arg,
+        },
+        AsmOperand {
+            constraint: src,
+            expr: grid,
+        },
+    ]);
+    let clobbers = a.push_str_slice(&[cc, mem]);
+    let asm = a.push_stmt(
+        S::InlineAsm {
+            template,
+            is_volatile: true,
+            outputs,
+            inputs,
+            clobbers,
+        },
+        SP,
+    );
+    let go = a.push_stmt(S::Goto { target: label }, SP);
+    let land = a.push_stmt(S::Label { label, body: asm }, SP);
+    let body = a.push_stmt_slice(&[decl, go, land, call]);
+    let block = a.push_stmt(
+        S::Scope {
+            body,
+            cleanups: CleanupSlice::EMPTY,
+        },
+        SP,
+    );
+    let host = func(&mut m, "run", ExecSpace::Host, Some(block));
+    TypeChecker::new(&mut m.types, true)
+        .check_module(&mut m.arena)
+        .unwrap();
+    struct AddOne;
+    impl CirFolder for AddOne {
+        fn fold_expr(&mut self, a: &mut CirArena, id: ExprId) -> ExprId {
+            if let E::IntLit(x) = a.expr(id).kind {
+                a.uint_lit(x + 1, a.expr(id).ty, SP)
+            } else {
+                walk_fold_expr(self, a, id)
+            }
+        }
+    }
+    struct Double;
+    impl CirMapper for Double {
+        fn map_expr(&mut self, a: &mut CirArena, id: ExprId) -> ExprId {
+            let e = a.expr(id);
+            match e.kind {
+                E::IntLit(x) => a.uint_lit(x * 2, e.ty, e.span),
+                E::VarRef(_) => a.push_expr(CirExpr {
+                    span: Span::new(9, 8, 7),
+                    ..e
+                }),
+                _ => id,
+            }
+        }
+    }
+    AddOne.fold_module(&mut m.arena);
+    run_mapper_module(&mut Double, &mut m.arena);
+    let a = compact_arena(&m.arena);
+    let (a, roots) = NanopassPipeline::new()
+        .add_pass(OwnedConstFoldPass)
+        .run_module_parallel(
+            &m.types,
+            &a,
+            &[host, kernel],
+            &ParallelCpuBackend::with_threads_and_grain(2, 1),
+        )
+        .unwrap();
+    let CirDecl::Function {
+        body: Some(scope), ..
+    } = *a.decl(roots[0])
+    else {
+        panic!()
+    };
+    let S::Scope { body, .. } = a.stmt(scope).kind else {
+        panic!()
+    };
+    let [decl, go, land, launch] = *a.get_stmt_slice(body) else {
+        panic!()
+    };
+    let S::VarDecl { var, .. } = a.stmt(decl).kind else {
+        panic!()
+    };
+    let S::Goto { target } = a.stmt(go).kind else {
+        panic!()
+    };
+    let S::Label { label, body } = a.stmt(land).kind else {
+        panic!()
+    };
+    assert_eq!(target, label);
+    assert_eq!(a.get_str(label), "next");
+    let S::InlineAsm {
+        template,
+        outputs,
+        inputs,
+        clobbers,
+        is_volatile,
+    } = a.stmt(body).kind
+    else {
+        panic!()
+    };
+    assert!(is_volatile);
+    assert_eq!(a.get_str(template), "mov %0, %1");
+    assert_eq!(
+        a.get_str_slice(clobbers)
+            .iter()
+            .map(|&id| a.get_str(id))
+            .collect::<Vec<_>>(),
+        ["cc", "memory"]
+    );
+    let [out] = *a.get_asm_operands(outputs) else {
+        panic!()
+    };
+    assert_eq!(a.get_str(out.constraint), "=r");
+    assert_eq!(a.expr(out.expr).kind, E::VarRef(var));
+    assert_eq!(a.expr(out.expr).span, Span::new(9, 8, 7));
+    let input = a.get_asm_operands(inputs);
+    assert_eq!(input.len(), 2);
+    for (op, n) in input.iter().zip([82, 22]) {
+        assert_eq!(a.get_str(op.constraint), "r");
+        assert_eq!(a.expr(op.expr).kind, E::IntLit(n));
+    }
+    let S::Expr(e) = a.stmt(launch).kind else {
+        panic!()
+    };
+    let E::CudaLaunch {
+        callee,
+        config,
+        args,
+    } = a.expr(e).kind
+    else {
+        panic!()
+    };
+    let E::Cast {
+        src,
+        kind: CastKind::FuncToPtrDecay,
+        ..
+    } = a.expr(callee).kind
+    else {
+        panic!()
+    };
+    assert_eq!(a.expr(src).kind, E::GlobalRef(roots[1]));
+    assert_eq!(
+        a.get_expr_slice(config)
+            .iter()
+            .map(|&v| a.expr(v).kind)
+            .collect::<Vec<_>>(),
+        [22, 42, 62].map(E::IntLit)
+    );
+    assert_eq!(a.expr(a.get_expr_slice(args)[0]).kind, E::IntLit(82));
+}
+
+#[test]
+fn cuda_rejects_conflicting_kernel_abi_and_unevaluated_wrong_arity() {
+    let mut m = source();
+    let launch = m
+        .arena
+        .exprs
+        .iter()
+        .position(|e| matches!(e.kind, E::CudaLaunch { .. }))
+        .unwrap();
+    let id = ExprId(launch as u32);
+    let E::CudaLaunch { callee, config, .. } = m.arena.expr(id).kind else {
+        panic!()
+    };
+    let one = m.arena.int_lit(1, T::I32, SP);
+    let args = m.arena.push_expr_slice(&[one]);
+    m.arena.expr_mut(id).kind = E::CudaLaunch {
+        callee,
+        config,
+        args,
+    };
+    assert!(matches!(
+        TypeChecker::new(&mut m.types, true).synth_unevaluated(&m.arena, id),
+        Err(TypeError::ArityMismatch { .. })
+    ));
+    let mut m = source();
+    let (sig, func_ty) = m.types.intern_func(FuncSig {
+        ret_ty: T::VOID,
+        params: vec![T::I32],
+        is_variadic: false,
+    });
+    if let CirDecl::Function {
+        sig: s, func_ty: t, ..
+    } = m.arena.decl_mut(DeclId(3))
+    {
+        *s = sig;
+        *t = func_ty;
+    }
+    assert!(
+        outline_cuda_module(&m.types, &m.arena, &Default::default())
+            .unwrap_err()
+            .contains("conflicting redeclarations")
+    );
+    let ptr = m
+        .types
+        .intern_ptr_ext(T::I32, AddrSpace::Constant, TypeQuals::NONE);
+    assert!(
+        BuiltinId::CudaAtomicAdd
+            .cuda_signature(&m.types, &[ptr, T::I32])
+            .is_err()
+    );
+}

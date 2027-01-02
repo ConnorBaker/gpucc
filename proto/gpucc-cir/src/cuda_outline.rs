@@ -21,6 +21,8 @@ pub fn deterministic_cuda_module_id(seed_label: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct CudaOutlineConfig {
     /// Deterministic per-TU suffix, normally from `deterministic_cuda_module_id`.
+    /// Callers linking multiple TUs must supply distinct IDs; the default
+    /// describes a single input TU only.
     pub module_id: String,
     pub fatbin_wrapper_symbol: String,
     /// Generate a global dlink callback instead of a private constructor.
@@ -41,6 +43,18 @@ impl Default for CudaOutlineConfig {
             global_embedded_wrapper: false,
             export_constant_shadows: false,
         }
+    }
+}
+
+impl CudaOutlineConfig {
+    /// TU-local name before the PTX emitter's final content fingerprint.
+    /// Two TUs may contain byte-for-byte identical static kernel definitions.
+    pub fn static_kernel_name(&self, name: &str) -> String {
+        format!(
+            "__gpucc_tu{}_{}_{name}",
+            self.module_id.len(),
+            self.module_id
+        )
     }
 }
 
@@ -92,6 +106,7 @@ impl CirArena {
 
 pub(crate) fn is_dim3(types: &T, ty: Ty) -> bool {
     ty.is_known()
+        && types.align_of(ty) == 4
         && !types.type_has_nontrivial_copy_or_dtor(ty)
         && types
             .as_record_id(ty)
@@ -205,13 +220,19 @@ impl BuiltinId {
                 let Some(&ptr) = args.first() else {
                     return Err("missing atomic pointer");
                 };
-                let CirType::Ptr { pointee, .. } = *types.get(types.non_ref_unqualified(ptr))
+                let CirType::Ptr {
+                    pointee,
+                    addr_space,
+                    ..
+                } = *types.get(types.non_ref_unqualified(ptr))
                 else {
                     return Err("expected atomic pointer");
                 };
                 let ty = types.unqualified(pointee);
                 let float = ty == T::F32 && matches!(self, CudaAtomicExch | CudaAtomicAdd);
-                if types.top_quals(pointee).is_const() || !(matches!(ty, T::I32 | T::U32) || float)
+                if matches!(addr_space, AddrSpace::Constant | AddrSpace::Param)
+                    || types.top_quals(pointee).is_const()
+                    || !(matches!(ty, T::I32 | T::U32) || float)
                 {
                     return Err("unsupported or const atomic pointee");
                 }
@@ -236,6 +257,24 @@ impl BuiltinId {
     }
 }
 
+// Array qualification belongs to the elements. Strip it (but not pointer
+// pointee qualification) so a const-qualified array shadow is writable too.
+fn shadow_type(types: &mut T, ty: Ty) -> Ty {
+    let ty = types.unqualified(ty);
+    match *types.get(ty) {
+        CirType::Array { elem, len } => {
+            let elem = shadow_type(types, elem);
+            types.intern_array(elem, len)
+        }
+        CirType::Ptr {
+            pointee,
+            addr_space,
+            ..
+        } => types.intern_ptr_ext(pointee, addr_space, TypeQuals::NONE),
+        _ => ty,
+    }
+}
+
 /// Outline a checked single-source TU. As in ordinary CIR lowering, an
 /// uninitialized `External` object is a declaration, `Common` a definition.
 pub fn outline_cuda_module(
@@ -254,6 +293,14 @@ pub fn outline_cuda_with_externs(
     cfg: &CudaOutlineConfig,
     extern_globals: &FxHashMap<DeclId, bool>,
 ) -> Result<CudaOutline, String> {
+    if cfg.module_id.is_empty()
+        || !cfg
+            .module_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("invalid CUDA module identifier".into());
+    }
     let mut types = types.clone();
     let is_extern = |id: DeclId, linkage: Linkage, init: Option<ExprId>| {
         extern_globals
@@ -267,6 +314,11 @@ pub fn outline_cuda_with_externs(
     let mut names = Vec::with_capacity(src.decls.len());
     for (i, decl) in src.decls.iter().enumerate() {
         let id = DeclId(i as u32);
+        if matches!(decl, CirDecl::GlobalVar { init: Some(_), .. })
+            && extern_globals.get(&id) == Some(&true)
+        {
+            return Err("extern-only object has an initializer".into());
+        }
         let (name, rank) = match decl {
             CirDecl::Function { name, body, .. } => (*name, if body.is_some() { 2 } else { 0 }),
             CirDecl::GlobalVar {
@@ -285,14 +337,61 @@ pub fn outline_cuda_with_externs(
                 },
             ),
         };
-        let prev = chosen.entry(name).or_insert((id, rank));
+        let prev = chosen.entry(src.get_str(name)).or_insert((id, rank));
+        // Canonicalization redirects references in both partitions. It must
+        // never turn a checked call into one with a different device ABI.
+        if prev.0 != id {
+            let compatible = match (src.decl(prev.0), decl) {
+                (
+                    CirDecl::Function {
+                        sig: a,
+                        exec_space: x,
+                        ..
+                    },
+                    CirDecl::Function {
+                        sig: b,
+                        exec_space: y,
+                        ..
+                    },
+                ) => x == y && a == b,
+                (
+                    CirDecl::GlobalVar {
+                        addr_space: x,
+                        ty: a,
+                        ..
+                    },
+                    CirDecl::GlobalVar {
+                        addr_space: y,
+                        ty: b,
+                        ..
+                    },
+                ) => {
+                    let array_completion = matches!(
+                        (types.get(types.unqualified(*a)), types.get(types.unqualified(*b))),
+                        (CirType::Array { elem: i, len: n }, CirType::Array { elem: j, len: m })
+                            if i == j && (n.is_none() || m.is_none())
+                    );
+                    x == y && (a == b || array_completion)
+                }
+                _ => false,
+            };
+            if !compatible {
+                return Err(format!(
+                    "conflicting redeclarations of {}",
+                    src.get_str(name)
+                ));
+            }
+        }
         if prev.1 == 2 && rank == 2 && prev.0 != id {
             return Err(format!("multiple definitions of {}", src.get_str(name)));
         }
-        if rank > prev.1 {
+        let completes_array = matches!((src.decl(prev.0),decl),
+            (CirDecl::GlobalVar {ty: a, ..},CirDecl::GlobalVar {ty: b, ..})
+                if types.is_flexible_array(*a) && types.is_complete(*b));
+        if rank > prev.1 || (rank == prev.1 && completes_array) {
             *prev = (id, rank);
         }
-        names.push(name);
+        names.push(src.get_str(name));
     }
     let canonical: Vec<_> = names.iter().map(|name| chosen[name].0).collect();
     let mut host = Vec::new();
@@ -321,11 +420,33 @@ pub fn outline_cuda_with_externs(
                 exec_space: ExecSpace::GlobalKernel,
                 body,
                 sig,
+                params,
+                name,
                 ..
             } => {
                 let sig = types.func_sig(*sig);
-                if sig.is_variadic || sig.ret_ty != T::VOID {
-                    return Err("invalid CUDA kernel signature".into());
+                if src.get_str(*name).is_empty() || src.get_str(*name).contains('\0') {
+                    return Err("invalid CUDA kernel name".into());
+                }
+                if sig.is_variadic
+                    || sig.ret_ty != T::VOID
+                    || sig.params.iter().any(|&ty| {
+                        !matches!(
+                            types.get(types.unqualified(ty)),
+                            CirType::Array { .. } | CirType::Func(_)
+                        ) && (!types.is_complete(ty) || types.type_has_nontrivial_copy_or_dtor(ty))
+                    })
+                    || body.is_some()
+                        && (params.len() != sig.params.len()
+                            || params
+                                .iter()
+                                .zip(&sig.params)
+                                .any(|(&var, &ty)| src.var(var).ty != ty))
+                {
+                    return Err(format!(
+                        "invalid CUDA kernel signature for {}",
+                        src.get_str(*name)
+                    ));
                 }
                 device.push((id, src.decl(id).clone()));
                 if body.take().is_some() {
@@ -344,9 +465,11 @@ pub fn outline_cuda_with_externs(
             } if *addr_space == AddrSpace::Constant => {
                 device.push((id, src.decl(id).clone()));
                 *addr_space = AddrSpace::Default;
-                *ty = types.unqualified(*ty);
+                // Strip const for the writable shadow, not a typedef's
+                // stronger alignment (which also lives in Qualified).
+                *align_override = Some(align_override.unwrap_or(1).max(8).max(types.align_of(*ty)));
+                *ty = shadow_type(&mut types, *ty);
                 *is_const = false;
-                *align_override = Some(align_override.unwrap_or(1).max(8));
                 if !is_extern(id, *linkage, *init) {
                     constants.push(dst);
                     if !(cfg.rdc || cfg.export_constant_shadows) {
@@ -359,8 +482,24 @@ pub fn outline_cuda_with_externs(
         host.push((id, decl));
     }
     let (mut device, device_origins) = extract_partition(src, device, &canonical, true)?;
-    for d in &mut device.decls {
-        match d {
+    for i in 0..device.decls.len() {
+        let id = DeclId(i as u32);
+        if let CirDecl::Function {
+            exec_space: ExecSpace::GlobalKernel,
+            linkage: Linkage::Internal,
+            name,
+            ..
+        } = *device.decl(id)
+        {
+            let symbol = device.intern_str(&cfg.static_kernel_name(device.get_str(name)));
+            if chosen.contains_key(device.get_str(symbol)) {
+                return Err(format!("conflicting CUDA entry {}", device.get_str(symbol)));
+            }
+            if let CirDecl::Function { name, .. } = device.decl_mut(id) {
+                *name = symbol;
+            }
+        }
+        match device.decl_mut(id) {
             CirDecl::Function {
                 exec_space: s @ ExecSpace::HostDevice,
                 ..
@@ -479,9 +618,10 @@ impl<'a> Host<'a> {
             .decls
             .iter()
             .enumerate()
-            .filter_map(|(i, d)| match d {
-                CirDecl::Function { name, .. } => Some((*name, DeclId(i as u32))),
-                _ => None,
+            .map(|(i, d)| match d {
+                CirDecl::Function { name, .. } | CirDecl::GlobalVar { name, .. } => {
+                    (*name, DeclId(i as u32))
+                }
             })
             .collect();
         Ok(Self {
@@ -628,7 +768,9 @@ impl<'a> Host<'a> {
         let sym = self.a.intern_str(name);
         let decl = if let Some(&d) = self.runtime.get(&sym) {
             let CirDecl::Function { sig, .. } = *self.a.decl(d) else {
-                unreachable!()
+                return Err(format!(
+                    "runtime function {name} conflicts with an object declaration"
+                ));
             };
             let sig = self.t.func_sig(sig);
             if (sig.ret_ty != ty
@@ -720,6 +862,16 @@ impl<'a> Host<'a> {
             .get(3)
             .copied()
             .unwrap_or_else(|| self.null(self.ptr));
+        let shared_ty = self.a.expr(smem).ty;
+        let stream_ty = self.a.expr(stream).ty;
+        if !shared_ty.is_known()
+            || !self.t.is_integral_or_unscoped_enum(shared_ty)
+            || !stream_ty.is_known()
+            || !(self.t.is_pointer(stream_ty)
+                || matches!(self.a.expr(stream).kind, E::NullPtrLit | E::IntLit(0)))
+        {
+            return Err("expected integer shared memory size and pointer stream".into());
+        }
         let push = self.call(
             "__cudaPushCallConfiguration",
             T::I32,
@@ -770,6 +922,14 @@ impl<'a> Host<'a> {
                 // the address of a slot *containing* that pointer, not the
                 // pointer itself. Capture these values before Pop as well.
                 let adjusted = match *self.t.get(ty) {
+                    // The NVPTX scalar .param ABI consumes at least four
+                    // bytes for integers. Do not let cudart read beyond a
+                    // narrow host slot (or copy poisoned upper bytes).
+                    CirType::Bool | CirType::Int { .. } | CirType::Enum(_)
+                        if self.t.size_of(ty) < 4 =>
+                    {
+                        Some(self.cast(p, CastKind::IntegralExtend, T::I32))
+                    }
                     CirType::Ref { .. } => Some(self.addr(p)),
                     CirType::Array { elem, .. } => {
                         let ptr = self.t.intern_ptr(elem);
@@ -836,6 +996,11 @@ impl<'a> Host<'a> {
         } else {
             format!("_{}", cfg.module_id)
         };
+        if !cfg.rdc
+            && (cfg.fatbin_wrapper_symbol.is_empty() || cfg.fatbin_wrapper_symbol.contains('\0'))
+        {
+            return Err("invalid CUDA fatbin wrapper name".into());
+        }
         let mut body = Vec::new();
         let mut dtor = None;
         let (entry, handle) = if cfg.rdc {
@@ -895,8 +1060,14 @@ impl<'a> Host<'a> {
         let p = self.ptr;
         let null = self.null(p);
         for &kernel in kernels {
-            let CirDecl::Function { name, .. } = *self.a.decl(kernel) else {
+            let CirDecl::Function { name, linkage, .. } = *self.a.decl(kernel) else {
                 unreachable!()
+            };
+            let name = if linkage == Linkage::Internal {
+                self.a
+                    .intern_str(&cfg.static_kernel_name(self.a.get_str(name)))
+            } else {
+                name
             };
             let f = self.object(kernel);
             let addr = self.opaque_addr(f);
