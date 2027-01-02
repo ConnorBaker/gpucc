@@ -11,6 +11,7 @@
 //! - [`dialect`]: Zero-`Box` flat unboxed arena [`CirArena`] (`ExprId(u32)`, `StmtId(u32)`,
 //!   `DeclId(u32)`) preserving explicit casts, structured control flow, and unified RAII /
 //!   `__attribute__((cleanup))` / EH landing-pad scopes.
+//! - [`const_eval`]: Direct checked constant evaluation and relocatable initializer bytes.
 //! - [`nanopass`]: Zero-copy subtree-sharing [`CirFolder`] & [`CirMapper`] catamorphism / rewrite
 //!   combinators, plus [`ConstFoldPass`], [`DesugarCompoundOpPass`], [`DesugarBitfieldPass`],
 //!   [`DesugarTransparentUnionPass`] and [`NanopassPipeline::run_module_parallel`].
@@ -23,6 +24,7 @@
 
 pub mod abi;
 pub mod bidir;
+pub mod const_eval;
 pub mod dialect;
 pub mod nanopass;
 pub mod types;
@@ -32,12 +34,15 @@ pub use abi::{
     SysvAmd64Abi, TargetAbi, VaListLayout,
 };
 pub use bidir::{EvalMode, TypeChecker, TypeError};
+pub use const_eval::{
+    CirConstError, CirConstEval, CirConstReloc, CirConstVal, CirRelocTarget, CirStaticInit,
+};
 pub use dialect::{
     ArgSlice, AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause, CatchSlice, CirArena,
-    CirDecl, CirExpr, CirExprKind, CirStmt, CirStmtKind, CirVar, CleanupAction, CleanupSlice,
-    DeclId, ExecSpace, ExprId, ExprSlice, InitDesignator, InitElem, InitElemSlice, Linkage,
-    ShuffleMaskSlice, Span, StmtId, StmtSlice, StrId, SwitchCase, SwitchCaseSlice, UnaryOp,
-    ValueCat, VarId,
+    CirDecl, CirExpr, CirExprKind, CirModule, CirStmt, CirStmtKind, CirVar, CleanupAction,
+    CleanupSlice, DeclId, ExecSpace, ExprId, ExprSlice, InitDesignator, InitElem, InitElemSlice,
+    Linkage, ShuffleMaskSlice, Span, StmtId, StmtSlice, StrId, SwitchCase, SwitchCaseSlice,
+    UnaryOp, ValueCat, VarId,
 };
 pub use nanopass::{
     CirFolder, CirMapper, ConstFoldPass, DesugarBitfieldPass, DesugarCompoundOpPass,
@@ -49,6 +54,6 @@ pub use nanopass::{
 pub use types::{
     AddrSpace, AlignSpec, BaseSpec, BaseSubobjectLayout, BitfieldLayout, CirType, CirTypeId,
     CirTypeTable, EnumDef, EnumId, FieldLayout, FloatFormat, FuncSig, FuncSigId, LayoutError,
-    RecordDef, RecordId, RecordKind, RecordLayout, RecordMemberIndex, RecordMemberSpec,
-    RecordSpec, RecordSpecialMembers, TargetLayoutConfig, TypeQuals,
+    RecordDef, RecordId, RecordKind, RecordLayout, RecordMemberIndex, RecordMemberSpec, RecordSpec,
+    RecordSpecialMembers, TargetLayoutConfig, TypeQuals,
 };

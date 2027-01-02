@@ -12,26 +12,20 @@
 //! 2. [`regalloc`] — Target-parameterized `(Gen, Kill)` dataflow liveness analyzer, linear-scan
 //!    register allocator, `EhPad`-unwind-safe placement engine, and unified stack-frame & DWARF
 //!    `.eh_frame` FDE planner ([`regalloc::FramePlan`]).
-//! 3. [`rewrite`] — Cranelift *ISLE*-inspired terminating algebraic term-rewriting peephole,
-//!    [`rewrite::KnownBits`] abstract-domain simplifier, strength-reduction pass, copy-chain compressor, and
-//!    target-aware [`rewrite::AddrMode`] addressing-mode combiner.
-//! 4. [`parallel`] — Deterministic `rayon` per-function parallel codegen scheduler with
+//! 3. [`parallel`] — Deterministic `rayon` per-function parallel codegen scheduler with
 //!    lowest-function-index error isolation and declaration-ordered `.text`, `.eh_frame`,
 //!    `.gcc_except_table`, and relocation assembly.
-//! 5. [`dataflow`] — Closed-semiring path summaries for whole-CFG [`dataflow::rewrite_cfg`].
-//! 6. [`spirv16`] — Structured Vulkan 1.4 compute kernels with 64-bit device addresses.
+//! 4. [`spirv16`] — Structured Vulkan 1.4 compute kernels with 64-bit device addresses.
 
 pub mod codegen_aarch64;
 pub mod codegen_ptx;
 pub mod codegen_x86_64;
-pub mod dataflow;
 pub mod eh_tables;
 pub mod elf_obj;
 pub mod host_inline_asm;
 pub mod isa;
 pub mod parallel;
 pub mod regalloc;
-pub mod rewrite;
 pub mod spirv16;
 
 use gpucc_algebra::{ComputeBackend, SequentialBackend};

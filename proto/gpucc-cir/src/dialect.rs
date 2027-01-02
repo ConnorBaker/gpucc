@@ -683,6 +683,14 @@ pub enum CirDecl {
     },
 }
 
+/// A typed translation unit. Functions and globals live in `arena.decls`;
+/// there is no separate expression or function representation.
+#[derive(Clone, Debug, Default)]
+pub struct CirModule {
+    pub types: CirTypeTable,
+    pub arena: CirArena,
+}
+
 /// Flat unboxed `CIR` arena storing all expressions, statements, declarations, variables,
 /// side-slices, and interned strings/bytes in contiguous `Vec` buffers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

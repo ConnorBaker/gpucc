@@ -1719,7 +1719,13 @@ fn signedness_follows_checked_operands_including_promoted_plain_char() {
         // Both unsigned and signed char promote to *signed* int; the
         // extension, not the subsequent arithmetic shift, differs by target.
         let unsigned = target == TargetArch::AArch64;
-        assert!(has(f, if unsigned { Op::ZExt8 } else { Op::SExt8 }));
+        if unsigned {
+            // The unsigned byte load already proves all high bits zero.
+            assert!(f.insts.iter().any(|i| i.op == Op::Load && i.ty == Mt::U8));
+            assert!(!has(f, Op::ZExt8) && !has(f, Op::SExt8));
+        } else {
+            assert!(has(f, Op::SExt8));
+        }
         assert!(has(f, Op::AShr));
         assert_eq!(
             execute(f, &[0x80], &mut vec![]) as i32,
@@ -2150,4 +2156,48 @@ fn sysv_leading_no_class_marshals_the_second_eightbyte_only() {
         let off = f.insts.iter().find(|i| i.dst == add.src1).unwrap();
         assert_eq!((off.op, off.const_int_val()), (Op::ConstInt, 8));
     }
+}
+
+#[test]
+fn static_data_uses_checked_cir_before_runtime_simplification() {
+    let mut p = Program::default();
+    let (n, x) = p.var("n", T::I32, true);
+    let prod = p.bin(BinOp::Mul, x, x);
+    let ret = p.s(S::Return(Some(prod)));
+    let square = p.host("square", T::I32, &[n], ret);
+    let callee = p.e(E::GlobalRef(square));
+    let seven = p.i(7);
+    let value = p.call(callee, &[seven]);
+    let answer = p.global(
+        "answer",
+        T::I32,
+        Linkage::Internal,
+        Some(value),
+        true,
+        false,
+    );
+    p.check();
+    // The declaration is outside the lowered subset. Its body is still
+    // available for constant evaluation, not emitted into the resulting MIR.
+    let out = lower_cir_to_mir(
+        &p.t,
+        &p.a,
+        &[answer],
+        TargetArch::X86_64,
+        &SequentialBackend,
+    )
+    .unwrap();
+    assert!(out.mir.funcs.is_empty());
+    assert_eq!(out.mir.globals[0].init_bytes, 49_i32.to_le_bytes());
+
+    let mut p = Program::default();
+    let zero = p.i(0);
+    let one = p.i(1);
+    let bad = p.bin(BinOp::Div, one, zero);
+    let product = p.bin(BinOp::Mul, bad, zero);
+    p.global("bad", T::I32, Linkage::Internal, Some(product), true, false);
+    p.check();
+    let error =
+        lower_cir_module_to_mir(&p.t, &p.a, TargetArch::X86_64, &SequentialBackend).unwrap_err();
+    assert!(error.contains("division by zero"), "{error}");
 }

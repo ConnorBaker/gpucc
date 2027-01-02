@@ -426,3 +426,37 @@ fn mir_only_constant_registration_distinguishes_definitions_from_externs() {
         }
     }
 }
+
+#[test]
+fn known_bits_reach_real_c_cxx_and_device_emission() {
+    let host = "unsigned int masked(unsigned int x) { return ((x + 19u) - 19u) >> 24 & 255u; }";
+    for path in ["bits.c", "bits.cpp", "bits.cu"] {
+        let source = if path.ends_with(".cu") {
+            format!("__device__ {host}")
+        } else {
+            host.to_string()
+        };
+        let p = compile_pipeline(&[(path, &source)], &SequentialBackend)
+            .unwrap()
+            .into_mir_pipeline();
+        let (module, target) = if path.ends_with(".cu") {
+            (&p.split.device, TargetArch::Ptx)
+        } else {
+            (&p.split.host, TargetArch::AArch64)
+        };
+        let f = &module.funcs[0];
+        assert!(
+            f.insts.iter().any(|i| i.op == MirOp::LShr),
+            "{path} {:?}",
+            f.insts
+        );
+        assert!(
+            !f.insts
+                .iter()
+                .any(|i| matches!(i.op, MirOp::And | MirOp::Add | MirOp::Sub)),
+            "{path} {:?}",
+            f.insts
+        );
+        assert!(!emit_target_artifact(&p, target).unwrap().is_empty());
+    }
+}

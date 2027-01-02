@@ -67,41 +67,30 @@ fn saxpy() -> SpirvKernel {
     )
 }
 
+#[path = "../../gpucc-ir/tests/mir_test/mod.rs"]
+pub mod mir_test;
+
 fn strided_reduction() -> SpirvKernel {
     // Prove the byte offset (invocation * n * 16, then += 16) stays aligned
     // on every trip. With a 16-byte aligned BDA base, this supplies the
     // Aligned operand on the loop's load. Registers 8 and 2 are arbitrary.
-    use gpucc_codegen::dataflow::{RewriteBlock, RewriteTerminator, analyze_cfg};
-    use gpucc_codegen::rewrite::{IntWidth, RewriteInst, RewriteOp};
-    let def = |v, op| RewriteInst::def(v, IntWidth::I64, op);
-    let offsets = [
-        RewriteBlock {
-            insts: vec![
-                def(5, RewriteOp::ConstInt(16)),
-                def(9, RewriteOp::Mul(8, 2)),
-                def(9, RewriteOp::Mul(9, 5)),
+    use gpucc_ir::{mir::MirOp, mir_rewrite::analyze_mir};
+    use mir_test::{branch, function, int, jump, op, ret};
+    let offsets = function(
+        [
+            vec![
+                int(5, 16),
+                op(9, MirOp::Mul, 8, 2),
+                op(9, MirOp::Mul, 9, 5),
+                jump(1),
             ],
-            terminator: RewriteTerminator::Jump(1),
-        },
-        RewriteBlock {
-            insts: vec![def(9, RewriteOp::Add(9, 5))],
-            terminator: RewriteTerminator::Branch {
-                cond: 3,
-                if_true: 1,
-                if_false: 2,
-            },
-        },
-        RewriteBlock {
-            insts: vec![],
-            terminator: RewriteTerminator::Return,
-        },
-    ];
-    let flow = analyze_cfg(&offsets, 0).unwrap();
-    let align = 1
-        << flow.blocks[1].entry[9]
-            .known_bits()
-            .unwrap()
-            .min_alignment_log2();
+            vec![op(9, MirOp::Add, 9, 5), branch(3, 1, 2)],
+            vec![ret()],
+        ],
+        10,
+    );
+    let flow = analyze_mir(&offsets, &gpucc_algebra::SequentialBackend).unwrap();
+    let align = 1 << flow.entry(1, 9).known_bits().unwrap().min_alignment_log2();
     assert_eq!(align, 16);
     // Each invocation has a distinct run of n 16-byte records. The pointer,
     // trip counter and accumulator all need loop-header phi nodes.
