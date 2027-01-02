@@ -16,8 +16,8 @@ use crate::elf_obj::{Elf64ObjectBuilder, FuncSection, RelocTarget, TextReloc, tl
 use crate::isa::{AARCH64_ISA, IsaId};
 use crate::parallel::compile_functions_parallel;
 use crate::regalloc::{
-    FramePlan, FrameRequest, PhysLoc, RegAllocPlan, allocate_registers, analyze_mir_liveness,
-    plan_stack_frame,
+    FramePlan, FrameRequest, MirAnalyzer, PhysLoc, RegAllocPlan, allocate_registers,
+    analyze_mir_for_codegen, plan_stack_frame,
 };
 use gpucc_algebra::{ComputeBackend, SequentialBackend};
 use gpucc_ehframe::{Arch as EhArch, PrologueOffsets};
@@ -85,6 +85,24 @@ pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
     asm_module: Option<&gpucc_as::Module>,
     backend: &B,
 ) -> Result<Vec<u8>, String> {
+    emit_aarch64_elf_with_analysis(
+        module,
+        emit_freestanding_start,
+        pic,
+        asm_module,
+        &|func, isa, skip| analyze_mir_for_codegen(func, isa, skip, backend),
+    )
+}
+
+/// Run the same emitter with an alternate liveness analysis for differential tests.
+#[doc(hidden)]
+pub fn emit_aarch64_elf_with_analysis(
+    module: &MirModule,
+    emit_freestanding_start: bool,
+    pic: bool,
+    asm_module: Option<&gpucc_as::Module>,
+    analyze: &MirAnalyzer<'_>,
+) -> Result<Vec<u8>, String> {
     let mut scratch = None;
     let (module, asm_module) = crate::host_inline_asm::ensure_mir_inline_asms_lowered(
         module,
@@ -105,7 +123,7 @@ pub fn emit_aarch64_elf_with_asm<B: ComputeBackend>(
     }
 
     let sections = compile_functions_parallel(&module.funcs, |_, func| {
-        emit_aarch64_function(func, &rodata_str_ids, pic, &local_syms, &tls_models, backend)
+        emit_aarch64_function(func, &rodata_str_ids, pic, &local_syms, &tls_models, analyze)
     })
     .map_err(|err| err.to_string())?;
 
@@ -492,22 +510,16 @@ fn emit_tls_addr(
     );
 }
 
-fn emit_aarch64_function<B: ComputeBackend>(
+fn emit_aarch64_function(
     func: &MirFunc,
     rodata_str_ids: &[u32],
     pic: bool,
     local_syms: &FxHashSet<&str>,
     tls_models: &FxHashMap<&str, TlsModel>,
-    backend: &B,
+    analyze: &MirAnalyzer<'_>,
 ) -> Result<(FuncSection, FuncUnwind), String> {
-    let mut liveness = analyze_mir_liveness(func, backend);
     let imm_info = analyze_aarch64_immediates(func);
-    for (v, &skip) in imm_info.skip_const_def.iter().enumerate() {
-        if skip {
-            liveness.prune_vreg(v as u32);
-        }
-    }
-    let fused = liveness.fuse_cmp_branches(func, IsaId::AArch64);
+    let (liveness, fused) = analyze(func, IsaId::AArch64, Some(&imm_info.skip_const_def));
     let reg_plan = allocate_registers(&AARCH64_ISA, &liveness);
     drop(liveness);
 

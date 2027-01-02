@@ -5,7 +5,7 @@
 
 pub mod simd;
 
-use gpucc_algebra::{ComputeBackend, LivenessTransfer, Opposite, VRegBitSet, align_up};
+use gpucc_algebra::{ComputeBackend, INLINE_WORDS, LivenessTransfer, Opposite, VRegBitSet, align_up};
 use rustc_hash::FxHashMap;
 
 /// Execution space qualifiers supporting both host C/C++ and CUDA (`Goal 6`).
@@ -850,6 +850,11 @@ impl MirInst {
         }
     }
 
+    #[inline]
+    pub fn is_call(&self) -> bool {
+        matches!(self.op, MirOp::Call | MirOp::CallIndirect)
+    }
+
     pub fn uses_and_defs(&self) -> (Vec<u32>, Vec<u32>, bool) {
         let (u_arr, u_len) = self.inline_uses();
         let uses = u_arr[..u_len].to_vec();
@@ -858,11 +863,7 @@ impl MirInst {
         } else {
             Vec::new()
         };
-        (
-            uses,
-            defs,
-            matches!(self.op, MirOp::Call | MirOp::CallIndirect),
-        )
+        (uses, defs, self.is_call())
     }
 }
 
@@ -1700,46 +1701,237 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
         }
     }
 
-    // 3. Iterative Dead-Instruction Pruning driven by Pass 5 `(Gen, Kill)` Liveness Scan!
-    for _round in 0..3 {
-        let liveness = compute_mir_liveness(func, backend);
-        let mut any_pruned = false;
-        let mut new_blocks_insts: Vec<Vec<MirInst>> = Vec::with_capacity(func.blocks.len());
-
-        for bb in &func.blocks {
-            let s = bb.start_inst as usize;
-            let e = s + bb.inst_len as usize;
-            let mut kept = Vec::with_capacity(bb.inst_len as usize);
-            for idx in s..e {
-                let inst = func.insts[idx];
-                if inst.op == MirOp::Nop {
-                    any_pruned = true;
+    // 3. Prune a whole dead chain in a block in one sweep. A deletion can also
+    // shrink the live-out of a predecessor (including a loop backedge), so keep
+    // the three-round budget for propagation across blocks.
+    let mut live = MirLiveSet::default();
+    for _ in 0..3 {
+        let blocks = compute_mir_block_liveness(func, backend);
+        let mut kept = 0;
+        for (b, bb) in func.blocks.iter_mut().enumerate() {
+            live.reset(&blocks.block_live_out[b]);
+            let exceptional = blocks.exceptional_live_in(b);
+            let start = bb.start_inst as usize;
+            let end = start + bb.inst_len as usize;
+            bb.start_inst = kept;
+            for inst in func.insts[start..end].iter_mut().rev() {
+                if inst.op == MirOp::Nop
+                    || (inst.dst != NO_VREG
+                        && inst.op != MirOp::Param
+                        && !inst.has_side_effects()
+                        && !live.bits.contains(inst.dst as usize))
+                {
+                    inst.op = MirOp::Nop;
+                    bb.inst_len -= 1;
+                    // In particular, do not generate the uses of a dead instruction.
                     continue;
                 }
-                if !inst.has_side_effects() && inst.dst != NO_VREG {
-                    let is_live_after = liveness.inst_live_out[idx].contains(inst.dst as usize);
-                    if !is_live_after && inst.op != MirOp::Param {
-                        any_pruned = true;
-                        continue;
-                    }
+                live.kill_def(inst, exceptional);
+                let (uses, n) = inst.inline_uses();
+                for &v in &uses[..n] {
+                    live.generate(v);
                 }
-                kept.push(inst);
             }
-            new_blocks_insts.push(kept);
+            kept += bb.inst_len;
         }
+        if kept as usize == func.insts.len() {
+            break;
+        }
+        // Blocks partition the flat instruction stream in declaration order.
+        func.insts.retain(|inst| inst.op != MirOp::Nop);
+    }
+}
 
-        if !any_pruned {
-            return;
-        }
+/// Mutable finite liveness set for a backward MIR sweep. Keep trailing zero
+/// words until a block boundary: `VRegBitSet::clear_bit` and `set` normally
+/// canonicalize after each update. Alternating a high-numbered temporary and
+/// a low-numbered one would otherwise repeatedly trim and zero-fill the entire
+/// overflow buffer. Neither membership nor enumeration depends on trimming.
+#[derive(Default)]
+pub struct MirLiveSet {
+    bits: VRegBitSet,
+}
 
-        // Rebuild compact instruction stream after pruning dead instructions.
-        let mut flat = Vec::new();
-        for (bb_idx, b_insts) in new_blocks_insts.into_iter().enumerate() {
-            func.blocks[bb_idx].start_inst = flat.len() as u32;
-            func.blocks[bb_idx].inst_len = b_insts.len() as u32;
-            flat.extend(b_insts);
+impl MirLiveSet {
+    #[inline]
+    pub fn bits(&self) -> &VRegBitSet {
+        &self.bits
+    }
+
+    /// Reuse the scratch allocation across blocks, including after an empty one.
+    #[inline]
+    pub fn reset(&mut self, out: &VRegBitSet) {
+        debug_assert_eq!(out.tail_fill, 0);
+        self.bits.inline = out.inline;
+        self.bits.overflow.clone_from(&out.overflow);
+    }
+
+    #[inline]
+    pub fn generate(&mut self, v: u32) {
+        let word = v as usize / 64;
+        if word >= INLINE_WORDS
+            && let Some(w) = self.bits.overflow.get_mut(word - INLINE_WORDS)
+        {
+            *w |= 1 << (v % 64);
+        } else {
+            // Inline, or growing to a new high word (so no trimming).
+            self.bits.set(v as usize);
         }
-        func.insts = flat;
+    }
+
+    /// First half of a backward transfer. At a call the resulting set is
+    /// exactly the values requiring preservation, before adding operand uses.
+    #[inline]
+    pub fn kill_def(&mut self, inst: &MirInst, exceptional: Option<&VRegBitSet>) {
+        let v = inst.dst;
+        if v != NO_VREG {
+            let word = v as usize / 64;
+            if word < INLINE_WORDS {
+                self.bits.clear_bit(v as usize);
+            } else if let Some(w) = self.bits.overflow.get_mut(word - INLINE_WORDS) {
+                *w &= !(1 << (v % 64));
+            }
+        }
+        if inst.is_call()
+            && let Some(pad) = exceptional
+        {
+            // A throwing call does not define its normal result.
+            self.bits.bit_or_assign(pad);
+        }
+    }
+}
+
+/// Block-only dataflow for clients that can consume instruction liveness in
+/// reverse order. Unlike [`MirLiveness`], no instruction-sized bitset arrays.
+pub struct MirBlockLiveness {
+    pub block_summaries: Vec<LivenessTransfer>,
+    pub block_is_eh_pad: Vec<bool>,
+    pub block_live_in: Vec<VRegBitSet>,
+    pub block_live_out: Vec<VRegBitSet>,
+    // Empty for functions without landing pads.
+    throwing: Vec<Option<ThrowingBlock>>,
+}
+
+struct ThrowingBlock {
+    before_first_call: VRegBitSet,
+    exceptional: VRegBitSet,
+}
+
+impl MirBlockLiveness {
+    /// Union of landing-pad live-ins to inject *after* killing the normal
+    /// call result in a backward sweep. None for non-throwing blocks.
+    #[inline]
+    pub fn exceptional_live_in(&self, b: usize) -> Option<&VRegBitSet> {
+        Some(&self.throwing.get(b)?.as_ref()?.exceptional)
+    }
+}
+
+/// Solve the same backward equations as [`compute_mir_liveness`], using one
+/// (gen, kill) pair per block, shared by dead-code elimination and host codegen.
+pub fn compute_mir_block_liveness<B: ComputeBackend>(
+    func: &MirFunc,
+    backend: &B,
+) -> MirBlockLiveness {
+    let n = func.blocks.len();
+    let instructions = |bb: &MirBlock| {
+        let start = bb.start_inst as usize;
+        &func.insts[start..start + bb.inst_len as usize]
+    };
+    let block_is_eh_pad: Vec<_> = func
+        .blocks
+        .iter()
+        .map(|bb| bb.inst_len != 0 && func.insts[bb.start_inst as usize].op == MirOp::EhPad)
+        .collect();
+    let block_summaries = backend.parallel_map(n, |b| {
+        let mut gen_use = MirLiveSet::default();
+        let mut kill_def = VRegBitSet::empty();
+        for inst in instructions(&func.blocks[b]).iter().rev() {
+            if inst.dst != NO_VREG {
+                kill_def.set(inst.dst as usize);
+                gen_use.kill_def(inst, None);
+            }
+            let (uses, count) = inst.inline_uses();
+            for &v in &uses[..count] {
+                gen_use.generate(v);
+            }
+        }
+        while gen_use.bits.overflow.last() == Some(&0) {
+            gen_use.bits.overflow.pop();
+        }
+        LivenessTransfer::from_bitsets(gen_use.bits, kill_def)
+    });
+
+    // Every call in a block unwinds to the same set E of pad inputs. Each
+    // exclusive call prefix contributes gen_prefix | (E - kill_prefix). The
+    // full block gen already contains every prefix gen, and prefix kills only
+    // grow. Thus only the kills strictly before the FIRST call are needed to
+    // solve block entry, even when a call itself redefines a pad-live vreg.
+    let mut throwing = Vec::new();
+    if block_is_eh_pad.contains(&true) {
+        throwing.resize_with(n, || None);
+        for (b, bb) in func.blocks.iter().enumerate() {
+            if !bb
+                .succs
+                .iter()
+                .any(|&s| block_is_eh_pad.get(s as usize) == Some(&true))
+            {
+                continue;
+            }
+            let mut before_first_call = VRegBitSet::empty();
+            for inst in instructions(bb) {
+                if inst.is_call() {
+                    throwing[b] = Some(ThrowingBlock {
+                        before_first_call,
+                        exceptional: VRegBitSet::empty(),
+                    });
+                    break;
+                }
+                if inst.dst != NO_VREG {
+                    before_first_call.set(inst.dst as usize);
+                }
+            }
+        }
+    }
+
+    let mut block_live_in = vec![VRegBitSet::empty(); n];
+    let mut block_live_out = vec![VRegBitSet::empty(); n];
+    loop {
+        let mut changed = false;
+        for (b, bb) in func.blocks.iter().enumerate().rev() {
+            // Inputs grow monotonically, so these unions can accumulate in place.
+            let out = &mut block_live_out[b];
+            let mut calls = throwing.get_mut(b).and_then(Option::as_mut);
+            for &succ in &bb.succs {
+                let s = succ as usize;
+                let Some(input) = block_live_in.get(s) else {
+                    continue;
+                };
+                out.bit_or_assign(input);
+                if block_is_eh_pad[s]
+                    && let Some(eh) = &mut calls
+                {
+                    eh.exceptional.bit_or_assign(input);
+                }
+            }
+            let mut input = block_summaries[b].apply(out);
+            if let Some(eh) = calls {
+                input = input.or_with_and_not(&eh.exceptional, &eh.before_first_call);
+            }
+            if block_live_in[b] != input {
+                block_live_in[b] = input;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    MirBlockLiveness {
+        block_summaries,
+        block_is_eh_pad,
+        block_live_in,
+        block_live_out,
+        throwing,
     }
 }
 

@@ -21,7 +21,9 @@ use gpucc_algebra::{
     ComputeBackend, LivenessTransfer, Opposite, SequentialBackend, VRegBitSet, align_up,
 };
 use gpucc_ehframe::{EhError, FrameUnwindPlan, PrologueOffsets};
-use gpucc_ir::mir::{MirCond, MirFunc, MirOp, MirType, NO_VREG};
+use gpucc_ir::mir::{
+    MirCond, MirFunc, MirLiveSet, MirOp, MirType, NO_VREG, compute_mir_block_liveness,
+};
 
 use crate::isa::{FrameModel, IsaId, PhysReg, TargetIsa, VRegKind};
 
@@ -90,7 +92,8 @@ impl LiveInterval {
     }
 }
 
-/// Full per-block and per-instruction liveness & interval analysis result.
+/// Per-block liveness and intervals. [`analyze_mir_for_codegen`] omits the two
+/// per-instruction tables; [`analyze_mir_liveness`] produces the full result.
 #[derive(Clone, Debug)]
 pub struct LivenessAnalysis {
     pub block_summaries: Vec<LivenessTransfer>,
@@ -107,29 +110,17 @@ impl LivenessAnalysis {
     /// Decide compare/branch fusion once, before allocation. A fused `Cmp` needs no
     /// register for the flags result, but a mutable destination may also have other
     /// definitions (e.g. a `Param`) which still need their original allocation.
-    pub(crate) fn fuse_cmp_branches(&mut self, func: &MirFunc, isa: IsaId) -> Vec<bool> {
+    /// Requires the per-instruction tables from [`analyze_mir_liveness`].
+    pub fn fuse_cmp_branches(&mut self, func: &MirFunc, isa: IsaId) -> Vec<bool> {
         let mut fused = vec![false; func.insts.len()];
         for bb in &func.blocks {
             let start = bb.start_inst as usize;
             for i in start..start + bb.inst_len.saturating_sub(1) as usize {
-                let cmp = func.insts[i];
-                let br = func.insts[i + 1];
-                if cmp.op != MirOp::Cmp
-                    || br.op != MirOp::BrCond
-                    || cmp.dst == NO_VREG
-                    || br.src0 != cmp.dst
-                    || self.inst_live_out[i + 1].contains(cmp.dst as usize)
-                {
-                    continue;
-                }
-                // x86 floating-point equality also needs the parity flag to handle NaNs.
-                if isa == IsaId::X86_64
-                    && func.vreg_types[cmp.src0 as usize].is_float()
-                    && matches!(MirCond::from_u16(cmp.aux), MirCond::Eq | MirCond::Ne)
-                {
+                if !can_fuse_cmp_branch(func, isa, i, &self.inst_live_out[i + 1]) {
                     continue;
                 }
                 fused[i] = true;
+                let cmp = func.insts[i];
                 if let Some(iv) = self.intervals[cmp.dst as usize]
                     && iv.start as usize == i
                     && iv.end as usize == i + 1
@@ -151,6 +142,140 @@ impl LivenessAnalysis {
             *slot = None;
         }
     }
+}
+
+fn can_fuse_cmp_branch(func: &MirFunc, isa: IsaId, i: usize, live_after: &VRegBitSet) -> bool {
+    let cmp = func.insts[i];
+    let br = func.insts[i + 1];
+    cmp.op == MirOp::Cmp
+        && br.op == MirOp::BrCond
+        && cmp.dst != NO_VREG
+        && br.src0 == cmp.dst
+        && !live_after.contains(cmp.dst as usize)
+        // x86 floating-point equality also needs the parity flag to handle NaNs.
+        && !(isa == IsaId::X86_64
+            && func.vreg_types[cmp.src0 as usize].is_float()
+            && matches!(MirCond::from_u16(cmp.aux), MirCond::Eq | MirCond::Ne))
+}
+
+fn mir_vreg_kind(ty: MirType) -> VRegKind {
+    match ty {
+        MirType::V128 => VRegKind::Simd128,
+        MirType::F32 | MirType::F64 => VRegKind::Fp64,
+        _ => VRegKind::Gpr64,
+    }
+}
+
+/// Analysis callback used to compare the same host emitter with different
+/// liveness implementations, including AArch64 immediate pruning.
+#[doc(hidden)]
+pub type MirAnalyzer<'a> =
+    dyn Fn(&MirFunc, IsaId, Option<&[bool]>) -> (LivenessAnalysis, Vec<bool>) + Sync + 'a;
+
+/// Compute allocation intervals and compare/branch fusions without materializing
+/// `inst_live_in` or `inst_live_out`. Use [`analyze_mir_liveness`] for those tables.
+/// `skip_const_def` marks registers whose uses were all folded into immediates.
+pub fn analyze_mir_for_codegen<B: ComputeBackend>(
+    func: &MirFunc,
+    isa: IsaId,
+    skip_const_def: Option<&[bool]>,
+    backend: &B,
+) -> (LivenessAnalysis, Vec<bool>) {
+    let blocks = compute_mir_block_liveness(func, backend);
+    let mut intervals = vec![None; func.vreg_types.len()];
+    let mut fused = vec![false; func.insts.len()];
+    let mut eh_pad_live_vregs = VRegBitSet::empty();
+    let mut extend = |v: usize, idx: u32, crosses_call: bool, pad: bool| {
+        let Some(slot) = intervals.get_mut(v) else {
+            return;
+        };
+        let iv = slot.get_or_insert_with(|| LiveInterval {
+            vreg: v as u32,
+            start: idx,
+            end: idx,
+            kind: mir_vreg_kind(func.vreg_types[v]),
+            crosses_call: false,
+            live_into_eh_pad: false,
+        });
+        iv.start = iv.start.min(idx);
+        iv.end = iv.end.max(idx);
+        iv.crosses_call |= crosses_call;
+        iv.live_into_eh_pad |= pad;
+    };
+
+    // Between two consecutive uses/defs (or an exceptional edge), membership
+    // in the live set is constant. A live range's extrema must therefore be
+    // operands, hazards or block boundaries. Extending only at those points
+    // gives the exact same hull as enumerating live-in | live-out everywhere.
+    let mut live = MirLiveSet::default();
+    for (b, bb) in func.blocks.iter().enumerate() {
+        if bb.inst_len == 0 {
+            continue;
+        }
+        let start = bb.start_inst as usize;
+        let end = start + bb.inst_len as usize;
+        live.reset(&blocks.block_live_out[b]);
+        let exceptional = blocks.exceptional_live_in(b);
+        live.bits()
+            .for_each_set_bit(|v| extend(v, (end - 1) as u32, false, false));
+        for i in (start..end).rev() {
+            let inst = &func.insts[i];
+            let idx = i as u32;
+            if inst.op == MirOp::BrCond && i > start {
+                // Inspect live-out BEFORE adding the branch's own use.
+                fused[i - 1] = can_fuse_cmp_branch(func, isa, i - 1, live.bits());
+            }
+            if inst.dst != NO_VREG {
+                extend(inst.dst as usize, idx, false, false);
+            }
+            live.kill_def(inst, exceptional);
+            if inst.is_call() {
+                // Across a call: (normal-out - defs) | exceptional. In
+                // particular the indirect callee isn't itself a crossing use,
+                // and the old result register survives on the unwind edge.
+                live.bits()
+                    .for_each_set_bit(|v| extend(v, idx, true, false));
+            }
+            let (uses, n) = inst.inline_uses();
+            for &u in &uses[..n] {
+                extend(u as usize, idx, false, false);
+                live.generate(u);
+            }
+            if inst.op == MirOp::EhPad {
+                // live-in already includes every non-defined live-out value.
+                eh_pad_live_vregs.bit_or_assign(live.bits());
+                live.bits().for_each_set_bit(|v| extend(v, idx, true, true));
+            }
+        }
+        debug_assert_eq!(live.bits(), &blocks.block_live_in[b]);
+        live.bits()
+            .for_each_set_bit(|v| extend(v, bb.start_inst, false, false));
+    }
+
+    // Wait until all definitions (including earlier Params) have contributed
+    // to the hull. Only prune the result of a flags-only pair, not its inputs.
+    for (v, slot) in intervals.iter_mut().enumerate() {
+        let Some(iv) = *slot else { continue };
+        if skip_const_def.and_then(|skip| skip.get(v)) == Some(&true) {
+            *slot = None;
+        } else if iv.end == iv.start + 1 && fused[iv.start as usize] {
+            let cmp = func.insts[iv.start as usize];
+            if cmp.dst == iv.vreg && cmp.dst != cmp.src0 && cmp.dst != cmp.src1 {
+                *slot = None;
+            }
+        }
+    }
+    let analysis = LivenessAnalysis {
+        block_summaries: blocks.block_summaries,
+        block_is_eh_pad: blocks.block_is_eh_pad,
+        block_live_in: blocks.block_live_in,
+        block_live_out: blocks.block_live_out,
+        inst_live_in: Vec::new(),
+        inst_live_out: Vec::new(),
+        eh_pad_live_vregs,
+        intervals,
+    };
+    (analysis, fused)
 }
 
 /// Analyze the final instruction stream, including synthesized CUDA functions and
@@ -177,11 +302,7 @@ pub fn analyze_mir_liveness<B: ComputeBackend>(func: &MirFunc, backend: &B) -> L
     let kinds: Vec<_> = func
         .vreg_types
         .iter()
-        .map(|ty| match ty {
-            MirType::V128 => VRegKind::Simd128,
-            MirType::F32 | MirType::F64 => VRegKind::Fp64,
-            _ => VRegKind::Gpr64,
-        })
+        .map(|&ty| mir_vreg_kind(ty))
         .collect();
     analyze_cfg_liveness_with_backend(&blocks, &insts, &kinds, backend)
 }
