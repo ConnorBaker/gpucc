@@ -733,7 +733,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
     }
 
-    fn type_is_trivially_default_constructible(&mut self, ty: &CxxType) -> bool {
+    pub(super) fn type_is_trivially_default_constructible(&mut self, ty: &CxxType) -> bool {
         if ty.is_void() || ty.is_ref() {
             return false;
         }

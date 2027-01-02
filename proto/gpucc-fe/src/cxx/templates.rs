@@ -400,12 +400,12 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         &self,
         cid: ClassId,
         member_name: &str,
-    ) -> Option<(CxxType, ConstVal)> {
+    ) -> Option<(ClassId, CxxType, ConstVal)> {
         let mut cur = Some(cid);
         while let Some(c) = cur {
             let cls = &self.classes[c.0 as usize];
-            if let Some(pair) = cls.static_consts.get(member_name) {
-                return Some(pair.clone());
+            if let Some((ty, value)) = cls.static_consts.get(member_name) {
+                return Some((c, ty.clone(), value.clone()));
             }
             for &(base, _) in cls.secondary_bases.iter().chain(&cls.virtual_bases) {
                 if let Some(value) = self.find_static_const_in_hierarchy(base, member_name) {
@@ -441,7 +441,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     /// Resolve explicitly given and defaulted arguments identically for
     /// a use and for an explicit instantiation declaration.
-    fn class_arguments(
+    pub(super) fn class_arguments(
         &mut self,
         fq_name: &str,
         raw_targs: Option<&[CxxTemplateArgExpr]>,
@@ -960,20 +960,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             } else {
                 self.resolve_type_expr(&sc.ty, &cls_ast.ns_path, Some(cid), &subst_env)?
             };
-            let mut val = if sc_ty.is_member_data_ptr() && matches!(sc.init, CxxExpr::Nullptr) {
-                ConstVal::i64(-1)
-            } else {
-                let init = match (&sc.init, sc_ty.unqualified()) {
-                    (CxxExpr::InitList(items), CxxType::Class(_)) => CxxExpr::Construct {
-                        ty: sc.ty.clone(),
-                        args: items.iter().cloned().map(CxxCallArg::Single).collect(),
-                        is_brace: true,
-                    },
-                    (CxxExpr::InitList(items), _) if items.len() == 1 => items[0].clone(),
-                    _ => sc.init.clone(),
-                };
-                self.eval_cxx_constexpr(&init, &cls_ast.ns_path, Some(cid), &subst_env, &class_locals)?
-            };
+            let mut val = self.eval_const_initializer(
+                Some(&sc_ty),
+                &sc.init,
+                &cls_ast.ns_path,
+                Some(cid),
+                &subst_env,
+                &class_locals,
+            )?;
             if let Some(ik) = sc_ty.const_int_kind_for_target(&self.enums, self.is_aarch64) {
                 val = val.cast_to_int(ik)?;
             }
@@ -2587,20 +2581,47 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if f.params.len() != decl.params.len() {
             return false;
         }
-        let rename: FxHashMap<_, _> = f.tparams[own_start..].iter().zip(&decl.tparams)
-            .map(|(from, to)| (from.name().to_string(), CxxTemplateArgExpr::Type(
-                CxxTypeExpr::Named(CxxQualName::simple(to.name())),
-            )))
+        let mut rename: FxHashMap<_, _> = f.tparams[own_start..]
+            .iter()
+            .zip(&decl.tparams)
+            .map(|(from, to)| {
+                (
+                    from.name().to_string(),
+                    CxxTemplateArgExpr::Type(CxxTypeExpr::Named(CxxQualName::simple(to.name()))),
+                )
+            })
             .collect();
+        let mut injected_names = FxHashMap::default();
+        // In its own class template `Box` is the injected name for `Box<T>`.
+        // Normalize the short spelling on *either* side, without equating
+        // unrelated template-ids such as Box<int> and Box<long>.
+        if let Some(owner) = &f.enclosing_class
+            && let Some((name, Some(args))) = owner.segments.last()
+        {
+            let injected = CxxQualName {
+                global_root: false,
+                segments: vec![(name.clone(), Some(args.clone()))],
+            };
+            let arg = CxxTemplateArgExpr::Type(CxxTypeExpr::Named(injected));
+            rename.insert(name.clone(), arg.clone());
+            injected_names.insert(name.clone(), arg);
+        }
+        let same = |a: &CxxTypeExpr, b: &CxxTypeExpr| {
+            a == b
+                || subst_alias_pattern_type(a, &rename)
+                    == subst_alias_pattern_type(b, &injected_names)
+        };
         // The conversion-type-id, unlike an ordinary function's return type,
         // distinguishes overloads even though they all have zero parameters.
         if let (FuncSpecialKind::ConversionOp(a), FuncSpecialKind::ConversionOp(b)) =
             (&f.special, &decl.special)
         {
-            return a == b || subst_alias_pattern_type(a, &rename) == *b;
+            return same(a, b);
         }
-        f.params.iter().zip(&decl.params).all(|(a, b)| a.is_pack == b.is_pack
-            && (a.ty == b.ty || subst_alias_pattern_type(&a.ty, &rename) == b.ty))
+        f.params
+            .iter()
+            .zip(&decl.params)
+            .all(|(a, b)| a.is_pack == b.is_pack && same(&a.ty, &b.ty))
     }
 
     pub(super) fn find_out_of_line_method_def(
@@ -2609,7 +2630,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         cls_name: &str,
         decl: &CxxFuncAst,
     ) -> Option<usize> {
-        for (index, f) in self.func_asts.iter().enumerate() {
+        // This index includes namespace declarations, but not specializations
+        // or copies already attached to other concrete classes.
+        for &index in self.func_by_short_name.get(&decl.name)? {
+            let f = &self.func_asts[index];
             if f.body.is_none() || f.in_class || f.ref_qual != decl.ref_qual {
                 continue;
             }

@@ -29,6 +29,36 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.const_env.eval_expr(&ce, locals)
     }
 
+    /// A braced initializer for a class constructs the whole object, even
+    /// when there is only one field. A scalar uses the single element.
+    pub(super) fn eval_const_initializer(
+        &mut self,
+        ty: Option<&CxxType>,
+        init: &CxxExpr,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+        locals: &StdHashMap<String, ConstVal>,
+    ) -> Result<ConstVal, String> {
+        if ty.is_some_and(CxxType::is_member_data_ptr) && matches!(init, CxxExpr::Nullptr) {
+            return Ok(ConstVal::i64(-1));
+        }
+        if let CxxExpr::InitList(items) = init {
+            if let Some(CxxType::Class(cid)) = ty.map(CxxType::unqualified) {
+                let args: Vec<_> = items.iter().cloned().map(CxxCallArg::Single).collect();
+                let ce = self.const_struct_init(*cid, &args, ns, cur_class, env)?;
+                return self.const_env.eval_expr(&ce, locals);
+            }
+            if let [item] = items.as_slice() {
+                return self.eval_cxx_constexpr(item, ns, cur_class, env, locals);
+            }
+            if items.is_empty() {
+                return Ok(ConstVal::i32(0));
+            }
+        }
+        self.eval_cxx_constexpr(init, ns, cur_class, env, locals)
+    }
+
     /// Contextual conversion to `bool` of a constant (the `static_assert` condition): class
     /// values go through their constexpr conversion function (`true_type` -> `bool`).
     pub(super) fn const_val_as_bool(&mut self, val: ConstVal) -> Result<bool, String> {
@@ -220,7 +250,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             let member = &qn.segments.last().unwrap().0;
                             match *resolved_prefix.unqualified() {
                                 CxxType::Class(cid) => {
-                                    if let Some((_, val)) =
+                                    if let Some((_, _, val)) =
                                         self.find_static_const_in_hierarchy(cid, member)
                                     {
                                         return Ok(ConstExpr::Lit(val));
@@ -256,7 +286,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                     let mut owner = cur_class;
                     while let Some(cid) = owner {
-                        if let Some((_, val)) = self.find_static_const_in_hierarchy(cid, single) {
+                        if let Some((_, _, val)) = self.find_static_const_in_hierarchy(cid, single)
+                        {
                             return Ok(ConstExpr::Lit(val));
                         }
                         owner = self.classes[cid.0 as usize].enclosing_class;
@@ -619,21 +650,35 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     field,
                     is_arrow: false,
                     template_args,
-                    ..
+                    qualifier,
+                    conversion_type,
                 } = callee.as_ref()
                 {
                     let base_ce = self.lower_to_const_expr(base, ns, cur_class, env)?;
                     if let Some(cid) = self.approx_constexpr_class(base, ns, cur_class, env) {
-                        let inst_id = self.resolve_method_call(
+                        let owner = self.resolve_member_qualifier(
                             cid,
-                            field,
-                            template_args.as_deref(),
-                            &arg_approx_tys,
-                            true,
+                            qualifier.as_ref(),
                             ns,
                             cur_class,
                             env,
                         )?;
+                        let inst_id = if let Some(target) = conversion_type {
+                            let (owner, mid, args, _, _) = self
+                                .select_named_conversion(owner, target, true, ns, cur_class, env)?;
+                            self.get_or_queue_func_instance(mid, Some(owner), &args)?
+                        } else {
+                            self.resolve_method_call(
+                                owner,
+                                field,
+                                template_args.as_deref(),
+                                &arg_approx_tys,
+                                true,
+                                ns,
+                                cur_class,
+                                env,
+                            )?
+                        };
                         self.ensure_constexpr_func_registered(inst_id)?;
                         let sym = self.func_instances[inst_id.0 as usize].mangled_name.clone();
                         return Ok(ConstExpr::MethodCall {
@@ -1074,6 +1119,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxStmt::Switch { .. } => {
                 return Err("`switch` cannot be evaluated in `constexpr` yet".to_string());
             }
+            CxxStmt::Label(_) => {}
+            CxxStmt::Goto(_) => return Err("`goto` is not a constant expression".into()),
             CxxStmt::Break => out.push(ConstStmt::Break),
             CxxStmt::Continue => out.push(ConstStmt::Continue),
             CxxStmt::Expr(e) => {
@@ -1508,12 +1555,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 field,
                 is_arrow,
                 template_args,
+                conversion_type,
             } => CxxExpr::Member {
                 base: Box::new(self.subst_pack_elem(base, elem_idx, env)),
                 qualifier: qualifier.clone(),
                 field: field.clone(),
                 is_arrow: *is_arrow,
                 template_args: template_args.clone(),
+                conversion_type: conversion_type
+                    .as_ref()
+                    .map(|ty| Box::new(self.subst_type_pack_elem(ty, elem_idx, env))),
             },
             CxxExpr::Index { base, index } => CxxExpr::Index {
                 base: Box::new(self.subst_pack_elem(base, elem_idx, env)),

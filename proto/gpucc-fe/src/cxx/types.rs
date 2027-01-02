@@ -1465,6 +1465,61 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         result
     }
 
+    /// [basic.lookup.classref] In `obj.C::f()` the injected class name is
+    /// visible through the object, even outside C's namespace. Keep explicit
+    /// template arguments intact and resolve them in the caller's context.
+    pub(super) fn resolve_member_type(
+        &mut self,
+        cid: ClassId,
+        q: &CxxQualName,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<CxxType, String> {
+        let mut name = q.clone();
+        if !q.global_root
+            && let [(ident, args)] = q.segments.as_slice()
+            && let Some(owner) = self
+                .class_lookup_order(cid)
+                .into_iter()
+                .find(|c| self.classes[c.0 as usize].name == *ident)
+        {
+            if args.is_none() {
+                return Ok(CxxType::Class(owner));
+            }
+            let CxxTypeExpr::Named(mut injected) = self.cxx_type_to_expr(&CxxType::Class(owner))
+            else {
+                unreachable!()
+            };
+            injected.segments.last_mut().unwrap().1 = args.clone();
+            name = injected;
+        }
+        self.resolve_type_expr(&CxxTypeExpr::Named(name), ns, cur_class, env)
+    }
+
+    pub(super) fn resolve_member_qualifier(
+        &mut self,
+        cid: ClassId,
+        qualifier: Option<&CxxQualName>,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<ClassId, String> {
+        let Some(q) = qualifier else { return Ok(cid) };
+        let ty = self.resolve_member_type(cid, q, ns, cur_class, env)?;
+        let CxxType::Class(owner) = *ty.unqualified() else {
+            return Err("member qualifier does not name a class".into());
+        };
+        if !self.is_same_or_base_of(owner, cid) {
+            return Err(format!(
+                "`{}` is not a base of `{}`",
+                self.classes[owner.0 as usize].canonical_key,
+                self.classes[cid.0 as usize].canonical_key
+            ));
+        }
+        Ok(owner)
+    }
+
     pub(super) fn is_same_or_base_of(&self, base_cid: ClassId, derived_cid: ClassId) -> bool {
         self.cumulative_base_offset(derived_cid, base_cid).is_some()
     }

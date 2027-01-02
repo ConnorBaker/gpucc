@@ -5,7 +5,7 @@ use crate::lexer::TokKind;
 
 use super::ast::*;
 use super::cursor::TokCursor;
-use super::parser_decl::CxxParser;
+use super::parser_decl::{CxxParser, DeclQuals};
 
 /// Standard LP64 Linux (`aarch64` / `x86_64`) `<cstddef>` & `<cstdint>` fixed-width typedefs
 /// resolved as fallback builtins whenever a TU has not explicitly declared an alias of the same name.
@@ -111,6 +111,15 @@ impl CxxParser {
         let canon = Self::normalize_attr_ident(raw_name);
         acur.advance();
         match canon {
+            "global" => out.cuda.global = true,
+            "device" => out.cuda.device = true,
+            "host" => out.cuda.host = true,
+            "shared" => out.cuda.shared = true,
+            "constant" => out.cuda.constant = true,
+            "launch_bounds" => {
+                out.cuda.launch_bounds =
+                    Some(Box::new(self.parse_launch_bounds_args(acur, known_tps)?));
+            }
             "packed" => {
                 out.is_packed = true;
                 if acur.peek_kind() == Some(TokKind::LParen) {
@@ -297,10 +306,7 @@ impl CxxParser {
                 }
             }
 
-            if cur.eat_word("__extension__")
-                || cur.eat_word("__restrict__")
-                || cur.eat_word("__restrict")
-            {
+            if cur.eat_marker_attribute() {
                 continue;
             }
             break;
@@ -320,12 +326,6 @@ impl CxxParser {
         &mut self,
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
-    ) -> Result<(Vec<CxxParamDecl>, bool), String> {
-        self.parse_parameters(cur, known_tps, false)
-    }
-
-    pub(super) fn parse_parameters(
-        &mut self, cur: &mut TokCursor<'_>, known_tps: &[String], require_all: bool,
     ) -> Result<(Vec<CxxParamDecl>, bool), String> {
         if cur.peek_kind() != Some(TokKind::LParen) {
             return Err(format!(
@@ -353,8 +353,11 @@ impl CxxParser {
                 is_c_variadic = true;
                 break;
             }
+            let mut quals = self.parse_decl_quals(&mut pcur, known_tps)?;
+            let base = self.parse_spec_type(&mut pcur, known_tps, &mut quals, true)?;
+            let base = Self::wrap_type_with_attrs(base, quals.attrs);
             let (mut ty, opt_name, mut is_pack) =
-                self.parse_declarator_type_and_name(&mut pcur, known_tps, true)?;
+                self.apply_declarator_ops(base, &mut pcur, known_tps, true)?;
             if let CxxTypeExpr::PackExpand(inner) = ty {
                 ty = *inner;
                 is_pack = true;
@@ -396,8 +399,11 @@ impl CxxParser {
                 break;
             }
         }
-        if require_all && !pcur.is_eof() {
-            return Err("unexpected tokens in function parameter list".into());
+        if !pcur.is_eof() {
+            return Err(format!(
+                "unexpected `{}` in function parameter list",
+                pcur.peek_text()
+            ));
         }
         Ok((params, is_c_variadic))
     }
@@ -528,7 +534,8 @@ impl CxxParser {
         let mut segments = Vec::new();
         loop {
             let _ = probe.eat_kind(TokKind::KwTemplate);
-            if probe.peek_kind() != Some(TokKind::Ident) {
+            // `C::operator <` is a function-id, never a member-pointer prefix.
+            if probe.peek_kind() != Some(TokKind::Ident) || probe.is_word("operator") {
                 return None;
             }
             let seg = probe.peek_text().to_string();
@@ -557,19 +564,21 @@ impl CxxParser {
         cur: &mut TokCursor<'_>,
         known_tps: &[String],
     ) -> Result<CxxTypeExpr, String> {
-        let mut spec_attrs = self.parse_cxx_attrs(cur, known_tps, false)?;
-        let mut leading_const = false;
-        let mut leading_volatile = false;
-        loop {
-            if cur.eat_kind(TokKind::KwConst) {
-                leading_const = true;
-            } else if cur.eat_word("volatile") || cur.eat_word("__volatile__") {
-                leading_volatile = true;
-            } else {
-                break;
-            }
-        }
-        spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
+        let mut q = DeclQuals::default();
+        self.parse_spec_modifiers(cur, known_tps, &mut q, false)?;
+        let base = self.parse_spec_type(cur, known_tps, &mut q, false)?;
+        Ok(Self::wrap_type_with_attrs(base, q.attrs))
+    }
+
+    /// Parse one defining type-specifier, never a second user identifier.
+    /// The declaration parser has already collected the prefix in `q`.
+    pub(super) fn parse_spec_type(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        q: &mut DeclQuals,
+        declaration: bool,
+    ) -> Result<CxxTypeExpr, String> {
         let _ = cur.eat_kind(TokKind::KwTypename);
         let elaborated_record = matches!(
             cur.peek_kind(),
@@ -580,10 +589,10 @@ impl CxxParser {
         let is_union = cur.is_word("union");
         if elaborated_record {
             cur.advance();
-            spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
+            q.attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
         }
 
-        let mut base = if !elaborated_record && cur.eat_word("auto") {
+        let base = if !elaborated_record && cur.eat_word("auto") {
             CxxTypeExpr::Auto
         } else if !elaborated_record && cur.eat_word("__underlying_type") {
             if cur.peek_kind() != Some(TokKind::LParen) {
@@ -671,7 +680,7 @@ impl CxxParser {
                 arg: Box::new(arg),
             }
         } else if !elaborated_record && self.is_builtin_type_start(cur) {
-            CxxTypeExpr::Builtin(self.parse_builtin_type(cur)?)
+            CxxTypeExpr::Builtin(self.parse_builtin_words(cur, known_tps, Some(q), declaration)?)
         } else {
             let qname = self.parse_qual_name_in_type(cur, known_tps)?;
             if elaborated_record && can_declare_tag
@@ -691,23 +700,29 @@ impl CxxParser {
             }
         };
 
-        spec_attrs.merge(self.parse_cxx_attrs(cur, known_tps, false)?);
-        loop {
-            if cur.eat_kind(TokKind::KwConst) {
-                leading_const = true;
-            } else if cur.eat_word("volatile") || cur.eat_word("__volatile__") {
-                leading_volatile = true;
-            } else {
-                break;
-            }
+        self.finish_decl_specifiers(cur, known_tps, q, declaration, base)
+    }
+
+    pub(super) fn finish_decl_specifiers(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        q: &mut DeclQuals,
+        declaration: bool,
+        mut base: CxxTypeExpr,
+    ) -> Result<CxxTypeExpr, String> {
+        self.parse_spec_modifiers(cur, known_tps, q, declaration)?;
+        // Some keywords (e.g. `bool`, `double`) have the Ident token kind
+        // here; never reinterpret a second type word as a declarator name.
+        if self.is_builtin_type_start(cur) {
+            return Err(format!("conflicting type specifier `{}`", cur.peek_text()));
         }
-        if leading_volatile {
+        if q.is_volatile {
             base = CxxTypeExpr::Volatile(Box::new(base));
         }
-        if leading_const {
+        if q.is_const {
             base = CxxTypeExpr::Const(Box::new(base));
         }
-        base = Self::wrap_type_with_attrs(base, spec_attrs);
         Ok(base)
     }
 
@@ -1067,7 +1082,20 @@ impl CxxParser {
     /// Parse exact LP64 Linux (`aarch64` / `x86_64`) C++ builtin types in ANY specifier order
     /// (e.g. `unsigned long int`, `long unsigned int`, `short unsigned int`, `unsigned __int128`,
     /// `long double`, `__signed__ char`) while preserving Itanium ABI mangling distinctions!
-    pub(super) fn parse_builtin_type(&self, cur: &mut TokCursor<'_>) -> Result<BuiltinType, String> {
+    pub(super) fn parse_builtin_type(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+    ) -> Result<BuiltinType, String> {
+        self.parse_builtin_words(cur, &[], None, false)
+    }
+
+    fn parse_builtin_words(
+        &mut self,
+        cur: &mut TokCursor<'_>,
+        known_tps: &[String],
+        mut q: Option<&mut DeclQuals>,
+        declaration: bool,
+    ) -> Result<BuiltinType, String> {
         if cur.eat_kind(TokKind::KwVoid) {
             return Ok(BuiltinType::Void);
         }
@@ -1102,97 +1130,61 @@ impl CxxParser {
             return Ok(BuiltinType::LongDouble);
         }
 
-        let mut count = 0usize;
-        let mut is_unsigned = false;
-        let mut is_signed = false;
-        let mut is_short = false;
-        let mut long_count = 0u8;
-        let mut has_int = false;
-        let mut has_char = false;
-        let mut has_double = false;
-        let mut has_int128 = false;
-
+        // [dcl.type.simple] Sign, width and the underlying type can occur in
+        // any order, but each occurs at most once (except `long long`).
+        use BuiltinType::*;
+        let mut unsigned = None;
+        let mut width = None;
+        let mut base = None;
         loop {
-            if cur.eat_kind(TokKind::KwUnsigned) || cur.eat_word("unsigned") {
-                is_unsigned = true;
-            } else if cur.eat_word("signed")
-                || cur.eat_word("__signed")
-                || cur.eat_word("__signed__")
-            {
-                is_signed = true;
-            } else if cur.eat_word("short") {
-                is_short = true;
-            } else if cur.eat_kind(TokKind::KwLong) || cur.eat_word("long") {
-                long_count = long_count.saturating_add(1);
-            } else if cur.eat_kind(TokKind::KwInt) || cur.eat_word("int") {
-                has_int = true;
-            } else if cur.eat_kind(TokKind::KwChar) {
-                has_char = true;
-            } else if cur.eat_word("double") {
-                has_double = true;
-            } else if cur.eat_word("__int128") {
-                has_int128 = true;
-            } else {
-                break;
+            let duplicate = match cur.peek_text() {
+                "unsigned" => unsigned.replace(true).is_some(),
+                "signed" | "__signed" | "__signed__" => unsigned.replace(false).is_some(),
+                "short" => width.replace(Short).is_some(),
+                "long" if width == Some(Long) => {
+                    width = Some(LongLong);
+                    false
+                }
+                "long" => width.replace(Long).is_some(),
+                "int" => base.replace(Int).is_some(),
+                "char" => base.replace(Char).is_some(),
+                "double" => base.replace(Double).is_some(),
+                "__int128" => base.replace(Int128).is_some(),
+                _ => break,
+            };
+            if duplicate {
+                return Err(format!("conflicting type specifier `{}`", cur.peek_text()));
             }
-            count += 1;
+            cur.advance();
+            if let Some(q) = q.as_deref_mut() {
+                self.parse_spec_modifiers(cur, known_tps, q, declaration)?;
+            }
         }
-
-        if count == 0 {
+        if base.is_none() && width.is_none() && unsigned.is_none() {
             return Err(format!("expected builtin type, found `{}`", cur.peek_text()));
         }
-        if has_double {
-            return Ok(if long_count > 0 {
-                BuiltinType::LongDouble
+        let signedness = |signed, unsigned_ty| {
+            if unsigned == Some(true) {
+                unsigned_ty
             } else {
-                BuiltinType::Double
-            });
-        }
-        if has_int128 {
-            return Ok(if is_unsigned {
-                BuiltinType::UInt128
-            } else {
-                BuiltinType::Int128
-            });
-        }
-        if has_char {
-            return Ok(if is_unsigned {
-                BuiltinType::UChar
-            } else if is_signed {
-                BuiltinType::SChar
-            } else {
-                BuiltinType::Char
-            });
-        }
-        if is_short {
-            return Ok(if is_unsigned {
-                BuiltinType::UShort
-            } else {
-                BuiltinType::Short
-            });
-        }
-        if long_count >= 2 {
-            return Ok(if is_unsigned {
-                BuiltinType::ULongLong
-            } else {
-                BuiltinType::LongLong
-            });
-        }
-        if long_count == 1 {
-            return Ok(if is_unsigned {
-                BuiltinType::ULong
-            } else {
-                BuiltinType::Long
-            });
-        }
-        if has_int || is_unsigned || is_signed {
-            return Ok(if is_unsigned {
-                BuiltinType::UInt
-            } else {
-                BuiltinType::Int
-            });
-        }
-        Err(format!("expected builtin type, found `{}`", cur.peek_text()))
+                signed
+            }
+        };
+        Ok(match (base.unwrap_or(Int), width) {
+            (Int, None) => signedness(Int, UInt),
+            (Int, Some(Short)) => signedness(Short, UShort),
+            (Int, Some(Long)) => signedness(Long, ULong),
+            (Int, Some(LongLong)) => signedness(LongLong, ULongLong),
+            (Int128, None) => signedness(Int128, UInt128),
+            (Char, None) => match unsigned {
+                Some(true) => UChar,
+                Some(false) => SChar,
+                None => Char,
+            },
+            (Double, None) if unsigned.is_none() => Double,
+            (Double, Some(Long)) if unsigned.is_none() => LongDouble,
+            _ => return Err("conflicting type specifiers".into()),
+        })
     }
 
     pub(super) fn parse_qual_name_in_type(
@@ -1235,13 +1227,7 @@ impl CxxParser {
             let explicit_template = cur.eat_kind(TokKind::KwTemplate);
             if cur.is_word("operator") {
                 let fname = self.parse_func_or_operator_unqualified_name(cur)?.0;
-                let targs = if cur.peek_kind() == Some(TokKind::Lt)
-                    && self.can_parse_template_args_in_expr(cur, &fname, known_tps)
-                {
-                    Some(self.parse_template_arg_list(cur, known_tps)?)
-                } else {
-                    None
-                };
+                let targs = self.try_expr_template_args(cur, &fname, known_tps);
                 segments.push((fname, targs));
                 break;
             }
@@ -1250,9 +1236,8 @@ impl CxxParser {
             let targs = if cur.peek_kind() == Some(TokKind::Lt)
                 && (explicit_template || !dependent || self.known_expr_templates.contains(&seg)
                     || self.known_class_templates.contains(&seg))
-                && self.can_parse_template_args_in_expr(cur, &seg, known_tps)
             {
-                Some(self.parse_template_arg_list(cur, known_tps)?)
+                self.try_expr_template_args(cur, &seg, known_tps)
             } else {
                 None
             };
@@ -1267,45 +1252,51 @@ impl CxxParser {
         })
     }
 
-    /// Decide cleanly whether `ident < ...` in an expression is a template argument list vs `<` comparison!
-    pub(super) fn can_parse_template_args_in_expr(
+    /// The short-name template sets are hints, not lookup: after <iterator>,
+    /// `std::distance` is known, but `distance < m.distance` in a member body
+    /// is still a comparison. Commit only after parsing a complete template-id.
+    pub(super) fn try_expr_template_args(
         &mut self,
-        cur: &TokCursor<'_>,
+        cur: &mut TokCursor<'_>,
         ident: &str,
         known_tps: &[String],
-    ) -> bool {
-        if self.known_class_templates.contains(ident) || self.known_expr_templates.contains(ident) {
-            return true;
+    ) -> Option<Vec<CxxTemplateArgExpr>> {
+        if cur.peek_kind() != Some(TokKind::Lt) {
+            return None;
         }
         let mut probe = *cur;
-        if self.parse_template_arg_list(&mut probe, known_tps).is_err() {
-            return false;
-        }
-        // `name<args>` ending the (sub-)expression: `a < b >` cannot end one, so it is a template-id.
-        if probe.is_eof() {
-            return true;
-        }
+        let args = self.parse_template_arg_list(&mut probe, known_tps).ok()?;
         // Valid template-id in an expression is immediately followed by `(`, `{`, `::`, `<<<`,
         // delimiter closers, or boolean/comparison/arithmetic operators on variable templates & concepts!
-        matches!(
-            probe.peek_kind(),
-            Some(
-                TokKind::LParen
-                    | TokKind::LBrace
-                    | TokKind::ColonColon
-                    | TokKind::CudaLll
-                    | TokKind::RParen
-                    | TokKind::Comma
-                    | TokKind::Semi
-                    | TokKind::RBracket
-                    | TokKind::AmpAmp
-                    | TokKind::PipePipe
-                    | TokKind::EqEq
-                    | TokKind::Ne
-                    | TokKind::Question
-                    | TokKind::Colon
+        if probe.is_eof()
+            || self.known_class_templates.contains(ident)
+            || self.known_expr_templates.contains(ident)
+            || matches!(
+                probe.peek_kind(),
+                Some(
+                    TokKind::LParen
+                        | TokKind::LBrace
+                        | TokKind::ColonColon
+                        | TokKind::CudaLll
+                        | TokKind::RParen
+                        | TokKind::Comma
+                        | TokKind::Semi
+                        | TokKind::RBracket
+                        | TokKind::AmpAmp
+                        | TokKind::PipePipe
+                        | TokKind::EqEq
+                        | TokKind::Ne
+                        | TokKind::Question
+                        | TokKind::Colon
+                )
             )
-        ) || probe.can_close_template_gt()
+            || probe.can_close_template_gt()
+        {
+            *cur = probe;
+            Some(args)
+        } else {
+            None
+        }
     }
 
     pub(super) fn parse_template_arg_list(

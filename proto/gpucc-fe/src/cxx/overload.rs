@@ -603,26 +603,65 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.fn_param_scope = saved_scope;
         let (mangled_name, secondary_alias_name) = mangled?;
 
+        let primary_idx = ast_idx;
         let mut ast_idx = ast_idx;
-        if enclosing_class.is_none() && !ast.tparams.is_empty()
+        if (!ast.tparams.is_empty() || enclosing_class.is_some())
             && let Some(specs) = self.func_specializations.get(&ast.name).cloned()
         {
             let empty = TemplateSubstEnv::default();
             for (index, args) in specs {
                 let spec = self.func_asts[index].clone();
-                if spec.ns_path != ast.ns_path || spec.params.len() != param_cxx_tys.len() {
+                if spec.params.len() != param_cxx_tys.len()
+                    || spec.is_const_method != ast.is_const_method
+                    || spec.ref_qual != ast.ref_qual
+                {
                     continue;
                 }
+                // A member specialization is for exactly one class specialization.
+                // Match *after* deduction and mangling of the selected overload, so
+                // Box<int> cannot replace the body for Box<long> (or a free operator).
+                match (&spec.enclosing_class, enclosing_class) {
+                    (None, None) if spec.ns_path == ast.ns_path => {}
+                    (Some(owner), Some(cid)) => {
+                        let Some(fq) =
+                            self.resolve_class_group_fq(&spec.ns_path, owner, owner.segments.len())
+                        else {
+                            continue;
+                        };
+                        let raw = owner.segments.last().unwrap().1.as_deref();
+                        let Ok((_, _, owner_args)) =
+                            self.class_arguments(&fq, raw, &spec.ns_path, None, &empty)
+                        else {
+                            continue;
+                        };
+                        if self.class_cache.get(&(fq, owner_args)) != Some(&cid) {
+                            continue;
+                        }
+                    }
+                    _ => continue,
+                }
                 if let Some(raw) = args.as_deref()
-                    && !self.resolve_concrete_template_args(raw, Some(&ast.tparams), &spec.ns_path, None, &empty)
+                    && !self
+                        .resolve_concrete_template_args(
+                            raw,
+                            Some(&ast.tparams),
+                            &spec.ns_path,
+                            enclosing_class,
+                            &empty,
+                        )
                         .is_ok_and(|given| complete_fn_targs.starts_with(&given))
                 {
                     continue;
                 }
                 if spec.params.iter().zip(&param_cxx_tys).all(|(p, ty)| {
-                    self.resolve_type_expr(&p.ty, &spec.ns_path, None, &empty)
-                        .and_then(Self::normalize_fn_param_type).is_ok_and(|t| &t == ty)
-                }) && self.resolve_type_expr(&spec.ret_ty, &spec.ns_path, None, &empty).as_ref() == Ok(&ret_cxx_ty) {
+                    self.resolve_type_expr(&p.ty, &spec.ns_path, enclosing_class, &empty)
+                        .and_then(Self::normalize_fn_param_type)
+                        .is_ok_and(|t| &t == ty)
+                }) && self
+                    .resolve_type_expr(&spec.ret_ty, &spec.ns_path, enclosing_class, &empty)
+                    .as_ref()
+                    == Ok(&ret_cxx_ty)
+                {
                     ast_idx = index;
                     expanded_param_names = spec.params.iter().map(|p| p.name.clone()).collect();
                     if spec.body.is_some() { break; }
@@ -674,27 +713,26 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(existing);
         }
 
-            let is_template_or_friend = !ast.tparams.is_empty()
+        let is_template_or_friend = primary_idx == ast_idx
+            && (!ast.tparams.is_empty()
                 || friend_cid.is_some()
-                || enclosing_class
-                    .map(|cid| self.classes[cid.0 as usize].targs.is_some())
-                    .unwrap_or(false);
+                || enclosing_class.is_some_and(|cid| self.classes[cid.0 as usize].targs.is_some()));
 
-            // Inline functions (declared `inline`/`constexpr`, defined or defaulted inside their
-            // class) have vague linkage like template instances: every TU that uses one emits
-            // it, and the linker keeps a single copy. A `static` MEMBER function has external
-            // linkage; only a namespace-scope `static` function is TU-local.
-            let is_inline_fn = ast.is_inline
-                || (ast.in_class && (ast.body.is_some() || ast.is_defaulted));
-            let tu_local = self.targs_are_tu_local(&complete_fn_targs)
-                || enclosing_class.is_some_and(|cid| self.class_is_tu_local(cid));
-            let linkage = if (ast.is_static && enclosing_class.is_none()) || tu_local {
-                SymLinkage::Local
-            } else if is_template_or_friend || is_inline_fn {
-                SymLinkage::Weak
-            } else {
-                SymLinkage::Global
-            };
+        // Inline functions (declared `inline`/`constexpr`, defined or defaulted inside their
+        // class) have vague linkage like template instances: every TU that uses one emits
+        // it, and the linker keeps a single copy. A `static` MEMBER function has external
+        // linkage; only a namespace-scope `static` function is TU-local.
+        let is_inline_fn = ast.is_inline
+            || (ast.in_class && (ast.body.is_some() || ast.is_defaulted));
+        let tu_local = self.targs_are_tu_local(&complete_fn_targs)
+            || enclosing_class.is_some_and(|cid| self.class_is_tu_local(cid));
+        let linkage = if (ast.is_static && enclosing_class.is_none()) || tu_local {
+            SymLinkage::Local
+        } else if is_template_or_friend || is_inline_fn {
+            SymLinkage::Weak
+        } else {
+            SymLinkage::Global
+        };
 
         self.before_declaration();
         let has_this = enclosing_class.is_some() && !ast.is_static;
@@ -1253,18 +1291,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                 };
                 if let Some(cid) = cid_opt {
-                    let search_cid = if let Some(q) = qualifier {
-                        match self
-                            .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)?
-                            .unqualified()
-                        {
-                            CxxType::Class(qcid) => *qcid,
-                            _ => cid,
-                        }
-                    } else {
-                        cid
-                    };
-                    if let Some((scty, _)) = self.find_static_const_in_hierarchy(search_cid, field)
+                    let search_cid =
+                        self.resolve_member_qualifier(cid, qualifier.as_ref(), ns, cur_class, env)?;
+                    if let Some((_, scty, _)) =
+                        self.find_static_const_in_hierarchy(search_cid, field)
                     {
                         return Ok(scty);
                     }
@@ -1310,7 +1340,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 return Ok(Some(CxxType::Builtin(bty)));
             }
             if let Some(cid) = cur_class {
-                if let Some((t, _)) = self.find_static_const_in_hierarchy(cid, s) {
+                if let Some((_, t, _)) = self.find_static_const_in_hierarchy(cid, s) {
                     return Ok(Some(t.with_const()));
                 }
                 if let Some((_, _, fty)) = self.find_field_in_hierarchy(cid, s) {
@@ -1343,7 +1373,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let member = &qn.segments.last().unwrap().0;
                 match *pty.unqualified() {
                     CxxType::Class(cid) => {
-                        if let Some((t, _)) = self.find_static_const_in_hierarchy(cid, member) {
+                        if let Some((_, t, _)) = self.find_static_const_in_hierarchy(cid, member) {
                             return Ok(Some(t.with_const()));
                         }
                         if let Some((_, _, fty)) = self.find_field_in_hierarchy(cid, member) {
@@ -1600,18 +1630,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let CxxType::Class(cid) = *obj_ty.unqualified() else {
                     return Err(format!("member `{field}` requested on non-class type"));
                 };
-                let search_cid = if let Some(q) = qualifier {
-                    match self
-                        .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)?
-                        .unqualified()
-                    {
-                        CxxType::Class(qcid) if self.is_same_or_base_of(*qcid, cid) => *qcid,
-                        _ => return Err("invalid member qualifier".to_string()),
-                    }
-                } else {
-                    cid
-                };
-                if let Some((scty, _)) = self.find_static_const_in_hierarchy(search_cid, field) {
+                let search_cid =
+                    self.resolve_member_qualifier(cid, qualifier.as_ref(), ns, cur_class, env)?;
+                if let Some((_, scty, _)) = self.find_static_const_in_hierarchy(search_cid, field) {
                     return Ok((scty, ValueCat::LValue, bth));
                 }
                 if let Some((_, _, mut fty)) = self.find_field_in_hierarchy(search_cid, field) {
@@ -2341,6 +2362,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             field,
             is_arrow,
             template_args,
+            conversion_type,
         } = callee_e
         {
             if field.starts_with('~') {
@@ -2365,17 +2387,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             let CxxType::Class(cid) = *obj_ty.unqualified() else {
                 return Err("method call on non-class".to_string());
             };
-            let lookup_cid = if let Some(q) = qualifier {
-                match self
-                    .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)?
-                    .unqualified()
-                {
-                    CxxType::Class(qcid) if self.is_same_or_base_of(*qcid, cid) => *qcid,
-                    _ => return Err("invalid method call qualifier".to_string()),
-                }
-            } else {
-                cid
-            };
+            let lookup_cid =
+                self.resolve_member_qualifier(cid, qualifier.as_ref(), ns, cur_class, env)?;
+            if let Some(target) = conversion_type {
+                let (_, _, _, ret, nt) = self
+                    .select_named_conversion(lookup_cid, target, allows_nc, ns, cur_class, env)?;
+                return Ok(Self::ret_type_to_uneval_tuple(ret, bth || !nt));
+            }
             let (rty, nt) = self.resolve_method_sig_unevaluated(
                 lookup_cid,
                 field,
@@ -3620,6 +3638,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             None,
             Some(&allowed),
             explicit_raw_targs.as_deref(),
+            None,
             arg_tys,
             arg_is_lval,
             true,
@@ -3674,6 +3693,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     Some(owner_cid),
                     None,
                     explicit_raw_targs,
+                    None,
                     arg_tys,
                     arg_is_lval,
                     obj_allows_nonconst,
@@ -3836,6 +3856,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             enclosing_class,
             allowed_ns,
             explicit_raw_targs,
+            None,
             arg_tys,
             arg_is_lval,
             obj_allows_nonconst,
@@ -3868,6 +3889,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         enclosing_class: Option<ClassId>,
         allowed_ns: Option<&[Vec<String>]>,
         explicit_raw_targs: Option<&[CxxTemplateArgExpr]>,
+        conversion_target: Option<&CxxType>,
         arg_tys: &[CxxType],
         arg_is_lval: &[bool],
         obj_allows_nonconst: bool,
@@ -3920,7 +3942,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let friend_cid = this.func_friend_class.get(&ast_idx).copied();
                 let type_ctx_class = enclosing_class.or(friend_cid);
 
-                let concrete_targs = if !ast.tparams.is_empty() {
+                let concrete_targs = if !ast.tparams.is_empty()
+                    && let Some(target) = conversion_target
+                {
+                    this.conversion_template_args(&ast, type_ctx_class?, target)?
+                } else if !ast.tparams.is_empty() {
                     this.try_deduce_func_template_args(
                         &ast,
                         type_ctx_class,
@@ -4042,6 +4068,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                 };
 
+                if conversion_target.is_some_and(|target| *target != ret_ty) {
+                    return None;
+                }
                 let mut total_cost = 0u32;
                 for (i, aty) in arg_tys.iter().enumerate() {
                     if i < exp_param_tys.len() {
@@ -4427,6 +4456,58 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         false
     }
 
+    /// An explicit conversion-function-id names the exact target type. Keep
+    /// it separate from the conversion template's deduced arguments and
+    /// don't enqueue code while checking an unevaluated call.
+    pub(super) fn select_named_conversion(
+        &mut self,
+        cid: ClassId,
+        target: &CxxTypeExpr,
+        allows_nc: bool,
+        ns: &[String],
+        cur_class: Option<ClassId>,
+        env: &TemplateSubstEnv,
+    ) -> Result<(ClassId, usize, Vec<ConcreteTemplateArg>, CxxType, bool), String> {
+        let ty = match target {
+            CxxTypeExpr::Named(q) => self.resolve_member_type(cid, q, ns, cur_class, env)?,
+            _ => self.resolve_type_expr(target, ns, cur_class, env)?,
+        };
+        for owner in self.class_lookup_order(cid) {
+            let methods: Vec<_> = self.classes[owner.0 as usize]
+                .method_ast_ids
+                .iter()
+                .copied()
+                .filter(|&mid| {
+                    let m = &self.func_asts[mid];
+                    matches!(m.special, FuncSpecialKind::ConversionOp(_))
+                        && (allows_nc || m.is_const_method)
+                })
+                .collect();
+            let selected = self.select_best_overload_candidate(
+                &methods,
+                Some(owner),
+                None,
+                None,
+                Some(&ty),
+                &[],
+                &[],
+                allows_nc,
+                ns,
+                cur_class,
+                env,
+            );
+            if matches!(&selected, Err(e) if e.starts_with("no matching")) {
+                continue;
+            }
+            let (mid, args, ret, nt) = selected?;
+            if self.func_asts[mid].is_deleted {
+                return Err("use of deleted conversion function".into());
+            }
+            return Ok((owner, mid, args, ret, nt));
+        }
+        Err("no matching conversion function".into())
+    }
+
     /// [temp.deduct.conv] Deduce the template arguments of a conversion
     /// function from its conversion-type-id and the requested target type.
     pub(super) fn conversion_template_args(
@@ -4763,18 +4844,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let CxxType::Class(cid) = *obj_ty.unqualified() else {
                     return false;
                 };
-                let search_cid = if let Some(q) = qualifier {
-                    match self
-                        .resolve_type_expr(&CxxTypeExpr::Named(q.clone()), ns, cur_class, env)
-                        .ok()
-                        .map(|t| t.unqualified().clone())
-                    {
-                        Some(CxxType::Class(qcid)) => qcid,
-                        _ => cid,
-                    }
-                } else {
-                    cid
-                };
+                let search_cid = self
+                    .resolve_member_qualifier(cid, qualifier.as_ref(), ns, cur_class, env)
+                    .unwrap_or(cid);
                 self.find_field_in_hierarchy(search_cid, field)
                     .is_some_and(|(_, fidx, _)| fidx.is_bitfield())
             }
