@@ -15,6 +15,7 @@
 
 use gpucc_algebra::{AffineAlign, ComputeBackend, SequentialBackend, align_up_u64};
 use rustc_hash::FxHashMap;
+use std::sync::Arc;
 
 /// Interned `O(1)`-comparable type handle inside a [`CirTypeTable`].
 #[repr(transparent)]
@@ -863,9 +864,17 @@ impl RecordDef {
 }
 
 /// Columnar hash-consed C/C++/CUDA type & record-layout table.
+/// Clones share the immutable columns until an insertion or record definition.
+/// Thus isolated nanopasses can use the regular interning API without copying
+/// every layout and function signature into every worker.
 #[derive(Clone, Debug)]
 pub struct CirTypeTable {
     config: TargetLayoutConfig,
+    data: Arc<TypeData>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TypeData {
     types: Vec<CirType>,
     intern_map: FxHashMap<CirType, CirTypeId>,
     func_sigs: Vec<FuncSig>,
@@ -907,14 +916,10 @@ impl CirTypeTable {
     pub fn new(config: TargetLayoutConfig) -> Self {
         let mut tbl = Self {
             config,
-            types: Vec::with_capacity(64),
-            intern_map: FxHashMap::default(),
-            func_sigs: Vec::new(),
-            func_sig_map: FxHashMap::default(),
-            records: Vec::new(),
-            record_type_ids: Vec::new(),
-            enums: Vec::new(),
-            enum_type_ids: Vec::new(),
+            data: Arc::new(TypeData {
+                types: Vec::with_capacity(64),
+                ..TypeData::default()
+            }),
         };
 
         let builtins = [
@@ -1004,24 +1009,30 @@ impl CirTypeTable {
         self.intern_float_with_format(bits, format)
     }
 
+    /// An isolated run cannot export worker-private type IDs or definitions.
+    pub(crate) fn shares_types_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data) && self.config == other.config
+    }
+
     /// Number of interned distinct [`CirType`] entries.
     #[inline]
     pub fn len(&self) -> usize {
-        self.types.len()
+        self.data.types.len()
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.types.is_empty()
+        self.data.types.is_empty()
     }
 
     fn intern_raw(&mut self, ty: CirType) -> CirTypeId {
-        if let Some(&existing) = self.intern_map.get(&ty) {
+        if let Some(&existing) = self.data.intern_map.get(&ty) {
             return existing;
         }
-        let id = CirTypeId(self.types.len() as u32);
-        self.types.push(ty);
-        self.intern_map.insert(ty, id);
+        let id = CirTypeId(self.data.types.len() as u32);
+        let data = Arc::make_mut(&mut self.data);
+        data.types.push(ty);
+        data.intern_map.insert(ty, id);
         id
     }
 
@@ -1040,7 +1051,7 @@ impl CirTypeTable {
 
     #[inline]
     pub fn get(&self, id: CirTypeId) -> &CirType {
-        &self.types[id.0 as usize]
+        &self.data.types[id.0 as usize]
     }
 
     #[inline]
@@ -1087,7 +1098,7 @@ impl CirTypeTable {
             return None;
         };
         Some(
-            self.intern_map[&CirType::Float {
+            self.data.intern_map[&CirType::Float {
                 bits: elem_bits,
                 format,
             }],
@@ -1171,12 +1182,13 @@ impl CirTypeTable {
 
     #[inline]
     pub fn intern_func_sig(&mut self, sig: FuncSig) -> FuncSigId {
-        if let Some(&id) = self.func_sig_map.get(&sig) {
+        if let Some(&id) = self.data.func_sig_map.get(&sig) {
             return id;
         }
-        let id = FuncSigId(self.func_sigs.len() as u32);
-        self.func_sigs.push(sig.clone());
-        self.func_sig_map.insert(sig, id);
+        let id = FuncSigId(self.data.func_sigs.len() as u32);
+        let data = Arc::make_mut(&mut self.data);
+        data.func_sigs.push(sig.clone());
+        data.func_sig_map.insert(sig, id);
         id
     }
 
@@ -1189,7 +1201,7 @@ impl CirTypeTable {
 
     #[inline]
     pub fn func_sig(&self, id: FuncSigId) -> &FuncSig {
-        &self.func_sigs[id.0 as usize]
+        &self.data.func_sigs[id.0 as usize]
     }
 
     #[inline]
@@ -1330,27 +1342,31 @@ impl CirTypeTable {
 
     /// Register a C or C++ `enum` / `enum class` definition.
     pub fn register_enum(&mut self, def: EnumDef) -> (EnumId, CirTypeId) {
-        let eid = EnumId(self.enums.len() as u32);
-        self.enums.push(def);
+        let eid = EnumId(self.data.enums.len() as u32);
+        Arc::make_mut(&mut self.data).enums.push(def);
         let tid = self.intern_raw(CirType::Enum(eid));
-        self.enum_type_ids.push(tid);
+        Arc::make_mut(&mut self.data).enum_type_ids.push(tid);
         (eid, tid)
     }
 
     #[inline]
     pub fn enum_def(&self, id: EnumId) -> &EnumDef {
-        &self.enums[id.0 as usize]
+        &self.data.enums[id.0 as usize]
     }
 
     #[inline]
     pub fn enum_type_id(&self, id: EnumId) -> CirTypeId {
-        self.enum_type_ids[id.0 as usize]
+        self.data.enum_type_ids[id.0 as usize]
     }
 
     /// Forward-declare an incomplete `struct`, `class`, or `union` (enabling self-referential pointers).
-    pub fn declare_record(&mut self, name: Option<String>, kind: RecordKind) -> (RecordId, CirTypeId) {
-        let rid = RecordId(self.records.len() as u32);
-        self.records.push(RecordDef {
+    pub fn declare_record(
+        &mut self,
+        name: Option<String>,
+        kind: RecordKind,
+    ) -> (RecordId, CirTypeId) {
+        let rid = RecordId(self.data.records.len() as u32);
+        Arc::make_mut(&mut self.data).records.push(RecordDef {
             name,
             kind,
             is_transparent_union: false,
@@ -1359,7 +1375,7 @@ impl CirTypeTable {
             layout: None,
         });
         let tid = self.intern_raw(CirType::Record(rid));
-        self.record_type_ids.push(tid);
+        Arc::make_mut(&mut self.data).record_type_ids.push(tid);
         (rid, tid)
     }
 
@@ -1419,7 +1435,7 @@ impl CirTypeTable {
             if spec.bases[..i].iter().any(|prev| prev.record == b.record) {
                 return Err(LayoutError::DuplicateBaseRecord(b.record));
             }
-            if !self.records[b.record.0 as usize].is_complete() {
+            if !self.data.records[b.record.0 as usize].is_complete() {
                 return Err(LayoutError::IncompleteBaseRecord(b.record));
             }
         }
@@ -1430,7 +1446,8 @@ impl CirTypeTable {
             || spec.declares_virtual
             || spec.bases.iter().any(|b| b.is_virtual);
         for b in &spec.bases {
-            nontrivial_for_calls |= self.records[b.record.0 as usize].has_nontrivial_copy_or_dtor;
+            nontrivial_for_calls |=
+                self.data.records[b.record.0 as usize].has_nontrivial_copy_or_dtor;
         }
         let mut special_members = spec.special_members;
         let mut has_named_member = false;
@@ -1531,7 +1548,7 @@ impl CirTypeTable {
         if special_members.is_pod_for_layout || layout.is_empty_cxx_record {
             layout.non_virtual_size = layout.total_size;
         }
-        let rec = &mut self.records[rid.0 as usize];
+        let rec = &mut Arc::make_mut(&mut self.data).records[rid.0 as usize];
         rec.name = spec.name;
         rec.kind = spec.kind;
         rec.is_transparent_union = spec.is_transparent_union;
@@ -1635,7 +1652,7 @@ impl CirTypeTable {
             CirType::Bool => (8u16, false, true),
             CirType::Int { bits, signed } => (bits, signed, false),
             CirType::Enum(eid) => {
-                let under = self.unqualified(self.enums[eid.0 as usize].underlying_ty);
+                let under = self.unqualified(self.data.enums[eid.0 as usize].underlying_ty);
                 match *self.get(under) {
                     CirType::Bool => (8u16, false, true),
                     CirType::Int { bits, signed } => (bits, signed, false),
@@ -2193,17 +2210,17 @@ impl CirTypeTable {
 
     #[inline]
     pub fn record_def(&self, id: RecordId) -> &RecordDef {
-        &self.records[id.0 as usize]
+        &self.data.records[id.0 as usize]
     }
 
     #[inline]
     pub fn record_layout(&self, id: RecordId) -> Option<&RecordLayout> {
-        self.records[id.0 as usize].layout.as_ref()
+        self.data.records[id.0 as usize].layout.as_ref()
     }
 
     #[inline]
     pub fn record_type_id(&self, id: RecordId) -> CirTypeId {
-        self.record_type_ids[id.0 as usize]
+        self.data.record_type_ids[id.0 as usize]
     }
 
     #[inline]
@@ -2212,6 +2229,44 @@ impl CirTypeTable {
             CirType::Record(rid) => Some(rid),
             _ => None,
         }
+    }
+
+    /// Choose a safe backing unit and reserve its pointer type while the
+    /// type table is still mutable. Checking and lowering must agree on this
+    /// choice: an isolated pipeline cannot export worker-private pointer IDs.
+    pub(crate) fn bitfield_storage_pointer(
+        &mut self,
+        record: RecordId,
+        index: u32,
+        base_ptr: CirTypeId,
+    ) -> CirTypeId {
+        let CirType::Ptr {
+            pointee,
+            addr_space,
+            ..
+        } = *self.get(self.non_ref_unqualified(base_ptr))
+        else {
+            unreachable!("expected pointer to containing object")
+        };
+        let layout = self.record_layout(record).unwrap();
+        let bf = &layout.bitfields[index as usize];
+        let bytes = self.size_of(bf.storage_ty);
+        // Aligned non-packed records can access the full allocation unit.
+        // Packed, under-aligned and tail fields must use exact byte accesses.
+        let whole = !bf.is_packed
+            && bytes.is_power_of_two()
+            && u64::from(self.align_of(pointee)) >= bytes
+            && bf.byte_offset.is_multiple_of(bytes)
+            && bf.byte_offset + bytes <= layout.total_size
+            && u64::from(bf.bit_offset_in_unit) + u64::from(bf.bit_width) <= bytes * 8;
+        let quals = self.top_quals(pointee).union(self.top_quals(bf.storage_ty));
+        let unit = if whole {
+            self.intern_int((bytes * 8) as u16, false)
+        } else {
+            Self::U8
+        };
+        let storage = self.intern_qualified(unit, quals);
+        self.intern_ptr_ext(storage, addr_space, TypeQuals::NONE)
     }
 
     /// Member selection for GNU transparent-union call arguments. A reference
@@ -2284,7 +2339,7 @@ impl CirTypeTable {
         match *self.get(ty) {
             CirType::Void | CirType::Func(_) => false,
             CirType::Array { elem, len } => len.is_some() && self.is_complete(elem),
-            CirType::Record(rid) => self.records[rid.0 as usize].is_complete(),
+            CirType::Record(rid) => self.data.records[rid.0 as usize].is_complete(),
             CirType::Qualified { base, .. } => self.is_complete(base),
             _ => true,
         }
@@ -2293,7 +2348,7 @@ impl CirTypeTable {
     #[inline]
     pub fn is_empty_cxx_record_type(&self, ty: CirTypeId) -> bool {
         match *self.get(self.unqualified(ty)) {
-            CirType::Record(rid) => self.records[rid.0 as usize]
+            CirType::Record(rid) => self.data.records[rid.0 as usize]
                 .layout
                 .as_ref()
                 .is_some_and(|l| l.is_empty_cxx_record),
@@ -2303,7 +2358,7 @@ impl CirTypeTable {
 
     pub fn type_has_nontrivial_copy_or_dtor(&self, ty: CirTypeId) -> bool {
         match *self.get(self.unqualified(ty)) {
-            CirType::Record(rid) => self.records[rid.0 as usize].has_nontrivial_copy_or_dtor,
+            CirType::Record(rid) => self.data.records[rid.0 as usize].has_nontrivial_copy_or_dtor,
             CirType::Array { elem, .. } => self.type_has_nontrivial_copy_or_dtor(elem),
             _ => false,
         }
@@ -2311,7 +2366,7 @@ impl CirTypeTable {
 
     pub fn type_has_unaligned_fields(&self, ty: CirTypeId) -> bool {
         match *self.get(self.unqualified(ty)) {
-            CirType::Record(rid) => self.records[rid.0 as usize]
+            CirType::Record(rid) => self.data.records[rid.0 as usize]
                 .layout
                 .as_ref()
                 .is_some_and(|l| l.has_unaligned_fields),
@@ -2346,11 +2401,11 @@ impl CirTypeTable {
                 let raw = self.size_of(elem) * u64::from(lanes);
                 if raw == 0 { 0 } else { raw.next_power_of_two() }
             }
-            CirType::Record(rid) => self.records[rid.0 as usize]
+            CirType::Record(rid) => self.data.records[rid.0 as usize]
                 .layout
                 .as_ref()
                 .map_or(0, |l| l.total_size),
-            CirType::Enum(eid) => self.size_of(self.enums[eid.0 as usize].underlying_ty),
+            CirType::Enum(eid) => self.size_of(self.data.enums[eid.0 as usize].underlying_ty),
             CirType::Qualified { base, .. } => self.size_of(base),
         }
     }
@@ -2394,11 +2449,13 @@ impl CirTypeTable {
                     sz.next_power_of_two().min(64) as u32
                 }
             }
-            CirType::Record(rid) => self.records[rid.0 as usize]
+            CirType::Record(rid) => self.data.records[rid.0 as usize]
                 .layout
                 .as_ref()
                 .map_or(1, |l| l.align),
-            CirType::Enum(eid) => self.natural_align_of(self.enums[eid.0 as usize].underlying_ty),
+            CirType::Enum(eid) => {
+                self.natural_align_of(self.data.enums[eid.0 as usize].underlying_ty)
+            }
             CirType::Qualified { base, .. } => self.natural_align_of(base),
         }
     }
@@ -2406,7 +2463,7 @@ impl CirTypeTable {
     /// Maximum natural scalar leaf alignment inside `ty` (used for $O(1)$ transitive SysV unaligned-field detection).
     pub fn max_natural_leaf_align_of(&self, ty: CirTypeId) -> u32 {
         match *self.get(self.unqualified(ty)) {
-            CirType::Record(rid) => self.records[rid.0 as usize]
+            CirType::Record(rid) => self.data.records[rid.0 as usize]
                 .layout
                 .as_ref()
                 .map_or(1, |l| l.max_natural_leaf_align),
@@ -2446,7 +2503,7 @@ impl CirTypeTable {
     pub fn is_integral_or_unscoped_enum(&self, ty: CirTypeId) -> bool {
         match *self.get(self.non_ref_unqualified(ty)) {
             CirType::Bool | CirType::Int { .. } => true,
-            CirType::Enum(eid) => !self.enums[eid.0 as usize].is_scoped,
+            CirType::Enum(eid) => !self.data.enums[eid.0 as usize].is_scoped,
             _ => false,
         }
     }

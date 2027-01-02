@@ -124,6 +124,17 @@ fn compaction_relocates_all_side_pools_and_preserves_shared_edges() {
         align_override: None,
         span: S,
     });
+    // This function exercises every relocation pool, including a self-edge,
+    // custom builtin name and byte literal. With only that root, extraction
+    // and merge must be identical to ordinary compaction of the same graph.
+    let (isolated, roots) = NanopassPipeline::new()
+        .run_module_parallel(&t, &a, &[decl], &gpucc_algebra::SequentialBackend)
+        .unwrap();
+    let mut one = a.clone();
+    one.decls.truncate(1);
+    assert_eq!(roots, [decl]);
+    assert_eq!(isolated, compact_arena(&one));
+
     let mut c = compact_arena(&a);
     assert_eq!((c.exprs.len(), c.stmts.len()), (7, 5));
     let CirDecl::GlobalVar {
