@@ -81,7 +81,9 @@ impl LinkSection {
 }
 
 /// One ELF64 RELA. `offset` is relative to `section`, in bytes. `got_vma`
-/// is the address of this symbol's GOT entry (not the GOT base). PLT32 uses
+/// is the address of this symbol's GOT entry (not the GOT base). For AArch64
+/// this is already G(GDAT(S + A)); the slot, not the instruction, carries A.
+/// x86-64 GOTPCREL instead adds A to the slot address. PLT32 uses
 /// the supplied symbol; point it at the stub or the direct callee as needed.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
@@ -264,6 +266,9 @@ pub(crate) const X86_64_RELOCS: &[u16] = &[1, 2, 4, 9, 10, 11, 24, 41, 42];
 pub(crate) const WIDE_RELOCS: &[u16] = &[1, 24, 257, 260];
 
 impl LinkInput<'_> {
+    pub(crate) fn is_none(&self, kind: u32) -> bool {
+        kind == 0 || (self.machine == EM_AARCH64 && kind == 256)
+    }
     pub(crate) fn width(&self, kind: u32) -> Option<u32> {
         let kind = u16::try_from(kind).ok()?;
         let supported = if self.machine == EM_AARCH64 {
@@ -311,7 +316,7 @@ impl LinkInput<'_> {
                 return Err("invalid ELF64 symbol".into());
             }
         }
-        for r in self.relocs.iter().filter(|r| r.kind != 0) {
+        for r in self.relocs.iter().filter(|r| !self.is_none(r.kind)) {
             let s = self
                 .sections
                 .get(r.section as usize)
@@ -490,7 +495,12 @@ impl VulkanComputeEngine {
                     pc.addr[SLOTS] = scratch;
                     pc.addr[JOINS] = scratch + join_offset as u64;
                     pc.addr[VMA] = input.base_vma;
-                    debug_assert!(pc.addr[..VMA].iter().all(|&a| a % 16 == 0));
+                    // Check the actual addresses after staged arena rebinding,
+                    // including STATUS after a partial image word and JOINS
+                    // after the variable-length occupancy bitmap.
+                    if pc.addr[..VMA].iter().any(|&a| a % 16 != 0) {
+                        return Err("unaligned ELF64 wave column".into());
+                    }
                     let dispatch = |stage: LinkStage, n: u32, row: u32| -> Result<u64, String> {
                         if n == 0 {
                             return Ok(0);

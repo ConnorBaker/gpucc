@@ -98,7 +98,6 @@ fn patch(machine: u16, r: LinkReloc, sym: ResolvedSymbol, p: u64) -> Result<(u64
     use LinkError::*;
     let weak = sym.rank() == LinkRank::WeakUndefined;
     let abs = sym.value.wrapping_add_signed(r.addend);
-    let got = r.got_vma.wrapping_add_signed(r.addend);
     let pc = abs.wrapping_sub(p);
     let word = u32::MAX as u64;
     let signed = |v: u64| {
@@ -110,7 +109,7 @@ fn patch(machine: u16, r: LinkReloc, sym: ResolvedSymbol, p: u64) -> Result<(u64
         return match r.kind {
             1 => Ok((abs, !0)),
             2 | 4 => signed(pc),
-            9 | 41 | 42 => signed(got.wrapping_sub(p)),
+            9 | 41 | 42 => signed(r.got_vma.wrapping_add_signed(r.addend).wrapping_sub(p)),
             10 if abs <= word => Ok((abs, word)),
             10 => Err(RelocOverflow),
             11 => signed(abs),
@@ -127,7 +126,7 @@ fn patch(machine: u16, r: LinkReloc, sym: ResolvedSymbol, p: u64) -> Result<(u64
         261 => signed(pc),
         _ if p & 3 != 0 => Err(AlignmentFault),
         275 | 311 => {
-            let target = if r.kind == 311 { got } else { abs };
+            let target = if r.kind == 311 { r.got_vma } else { abs };
             let here = if weak && r.kind == 275 { 0 } else { p & !4095 };
             let pages = ((target & !4095).wrapping_sub(here) as i64) >> 12;
             if !(-(1 << 20)..1 << 20).contains(&pages) {
@@ -150,7 +149,7 @@ fn patch(machine: u16, r: LinkReloc, sym: ResolvedSymbol, p: u64) -> Result<(u64
             Ok((pc >> 2, 0x03ff_ffff))
         }
         277 | 278 | 284..=286 | 299 | 312 => {
-            let target = if r.kind == 312 { got } else { abs };
+            let target = if r.kind == 312 { r.got_vma } else { abs };
             let scale = match r.kind {
                 284 => 1,
                 285 => 2,
@@ -229,7 +228,7 @@ pub fn cpu_link_elf64_wave(input: &LinkInput<'_>) -> Result<LinkWave, String> {
         }
     ];
     for (i, &r) in input.relocs.iter().enumerate() {
-        if r.kind == 0 || input.sections[r.section as usize].live == 0 {
+        if input.is_none(r.kind) || input.sections[r.section as usize].live == 0 {
             continue;
         }
         let Some(width) = input.width(r.kind) else {

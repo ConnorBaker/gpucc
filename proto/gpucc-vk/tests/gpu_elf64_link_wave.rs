@@ -223,6 +223,8 @@ fn exercise(engine: Option<&VulkanComputeEngine>) {
     mixed_layout(engine);
     arm(engine);
     arm_wrap_and_weak(engine);
+    weak_addends(engine);
+    tiny_columns(engine);
     x86(engine);
     diagnostics(engine);
     ranks(engine);
@@ -381,6 +383,7 @@ fn arm(engine: Option<&VulkanComputeEngine>) {
         .enumerate()
         .map(|(i, &k)| LinkReloc {
             got_vma: base - 0x7000 + 0x578,
+            addend: if matches!(k, 311 | 312) { 0x1003 } else { 0 },
             ..reloc(k, i as u32 * 8, u32::from(k == 258))
         })
         .collect();
@@ -850,4 +853,165 @@ fn arm_wrap_and_weak(engine: Option<&VulkanComputeEngine>) {
             0xd0ff_ffe0
         ]
     );
+}
+
+fn weak_addends(engine: Option<&VulkanComputeEngine>) {
+    // GNU as/ld 2.46.1, .weak w, -Ttext=0x1fc0 / 0x100001fc0. Deliberately
+    // place ADRP away from a page boundary: S is Page(P), not P or zero.
+    let weak = [symbol(0, WeakUndefined, 0, 1234)];
+    let words = [
+        0x9000_0000u32,
+        0x9000_0001,
+        0x9000_0002,
+        0x9000_0003,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0x9400_0000,
+        0x9400_0000,
+        0x1400_0000,
+        0x1400_0000,
+    ];
+    let payload: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let relocs = [
+        (275, 0, -13),
+        (275, 4, 4095),
+        (275, 8, -4097),
+        (275, 12, 8192),
+        (261, 16, -40),
+        (261, 20, 40),
+        (260, 24, -80),
+        (260, 32, 80),
+        (283, 40, 4),
+        (283, 44, -8),
+        (282, 48, -8),
+        (282, 52, 4),
+    ]
+    .map(|(kind, offset, addend)| LinkReloc {
+        addend,
+        ..reloc(kind, offset, 0)
+    });
+    for base_vma in [0x1fc0, 0x1_0000_1fc0] {
+        let input = LinkInput {
+            machine: EM_AARCH64,
+            base_vma,
+            output_size: 56,
+            sections: &[LinkSection::new(0, 56, 4)],
+            payload: &payload,
+            strtab: b"ww",
+            symbols: &weak,
+            relocs: &relocs,
+        };
+        let got = check(engine, input);
+        assert_eq!(got.status, None);
+        let words: Vec<_> = got
+            .output
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            words,
+            [
+                0xf0ff_ffe0,
+                0x9000_0001,
+                0xd0ff_ffe2,
+                0xd000_0003,
+                0xffff_ffd8,
+                40,
+                0xffff_ffb0,
+                0xffff_ffff,
+                80,
+                0,
+                0xd503_201f,
+                0xd503_201f,
+                0xd503_201f,
+                0xd503_201f,
+            ]
+        );
+        for (kind, addend) in [
+            (261, 1 << 31),
+            (261, -(1 << 31) - 1),
+            (275, 1 << 32),
+            (275, -(1 << 32) - 1),
+        ] {
+            let bad = check(
+                engine,
+                LinkInput {
+                    relocs: &[LinkReloc {
+                        addend,
+                        ..reloc(kind, 0, 0)
+                    }],
+                    ..input
+                },
+            );
+            assert_eq!(bad.status.unwrap().error, RelocOverflow);
+            assert_eq!(&*bad.output, &payload);
+        }
+        // .long w-.-13; .long w-.+4095; call w@PLT+8; call w@PLT-8.
+        let relocs =
+            [(2, 0, -13), (2, 4, 4095), (4, 9, 4), (4, 14, -12)].map(|(kind, offset, addend)| {
+                LinkReloc {
+                    addend,
+                    ..reloc(kind, offset, 0)
+                }
+            });
+        let got = check(
+            engine,
+            LinkInput {
+                machine: EM_X86_64,
+                output_size: 19,
+                sections: &[LinkSection::new(LINK_NONE, 19, 1)],
+                relocs: &relocs,
+                ..input
+            },
+        );
+        assert_eq!(
+            got.status.map(|d| d.error),
+            (base_vma > u32::MAX.into()).then_some(RelocOverflow)
+        );
+        for r in relocs {
+            let off = r.offset as usize;
+            let disp = i32::try_from(r.addend - (base_vma as i64 + off as i64)).unwrap_or(0);
+            assert_eq!(&got.output[off..off + 4], &disp.to_le_bytes());
+        }
+    }
+}
+
+fn tiny_columns(engine: Option<&VulkanComputeEngine>) {
+    // Tiny inputs exercise all four residues of the slot/occupancy workspace
+    // preceding JOINS and odd image sizes immediately before STATUS on staged.
+    for len in [0, 1, 2, 3, 4, 5, 6, 7, 33, 65, 97] {
+        for n in 0..=2 {
+            let syms = [symbol(0, StrongDef, 1, 7), symbol(0, StrongDef, 0, 8)];
+            let got = check(
+                engine,
+                LinkInput {
+                    machine: EM_AARCH64,
+                    strtab: b"xy",
+                    symbols: &syms[..n],
+                    sections: &[LinkSection::new(1, len, 1)],
+                    payload: &[0xab; 98],
+                    output_size: len,
+                    ..Default::default()
+                },
+            );
+            assert!(got.output.iter().all(|&b| b == 0xab));
+            assert_eq!(
+                got.status.map(|d| d.error),
+                (n == 2).then_some(DuplicateStrong)
+            );
+        }
+    }
+    let got = check(
+        engine,
+        LinkInput {
+            machine: EM_AARCH64,
+            relocs: &[reloc(256, !0, !0)], // R_AARCH64_NONE (i.e. no patch or symbol dereference)
+            ..Default::default()
+        },
+    );
+    assert_eq!(got.status, None);
 }

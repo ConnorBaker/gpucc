@@ -551,10 +551,11 @@ impl Shader {
     fn apply_reloc(&self) {
         let r = self.shl(self.i, 1);
         let [section, delta, sym, kind] = self.read4(REL, r);
-        self.when(self.not(self.is(kind, 0)), || {
+        let arm = self.is(self.mode, EM_AARCH64 as u32);
+        let none = self.or(self.is(kind, 0), self.and(arm, self.is(kind, 256)));
+        self.when(self.not(none), || {
             let live = self.load(SEC, self.plus(self.shl(section, 2), 3));
             self.when(self.not(self.is(live, 0)), || {
-                let arm = self.is(self.mode, EM_AARCH64 as u32);
                 let supported = self.or(
                     self.and(arm, self.one_of(kind, AARCH64_RELOCS)),
                     self.and(self.not(arm), self.one_of(kind, X86_64_RELOCS)),
@@ -584,15 +585,19 @@ impl Shader {
                         || {
                             let [a, b, c, d] = self.read4(REL, self.plus(r, 1));
                             let s = self.load64(RES, self.plus(resolved, 10));
-                            let target = self.sel64(
-                                self.one_of(kind, &[9, 41, 42, 311, 312]),
-                                self.pair(c, d),
-                                s,
+                            let got = self.pair(c, d);
+                            let target = self.sel64(self.one_of(kind, &[9, 41, 42]), got, s);
+                            // AArch64 ADR_GOT_PAGE / LD64_GOT_LO12_NC use
+                            // the address of the slot selected for S + A.
+                            let value = self.sel64(
+                                self.one_of(kind, &[311, 312]),
+                                got,
+                                self.add64(target, self.pair(a, b)),
                             );
                             self.reloc_bits(
                                 kind,
                                 off,
-                                self.add64(target, self.pair(a, b)),
+                                value,
                                 wide,
                                 self.is(rank, LinkRank::WeakUndefined as u32),
                             );
