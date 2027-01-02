@@ -696,12 +696,40 @@ impl HybridBackend {
         self.gpu_parse_frontend_wave_zero_copy(&[src])
     }
 
+    /// Resolve symbols, lay out and scatter sections and patch RELAs in one
+    /// submission. Structural input errors and failed GPU requests propagate;
+    /// never silently redo a failed link on the CPU. Missing optional device
+    /// features take the same reference route as a GPU-less sandbox.
+    pub fn gpu_link_elf64_wave(
+        &self,
+        input: &gpucc_vk::LinkInput<'_>,
+    ) -> Result<gpucc_vk::LinkWave, String> {
+        let Some(engine) = self.vulkan_engine().filter(|e| e.supports_elf64_link()) else {
+            return gpucc_vk::cpu_link_elf64_wave(input);
+        };
+        if SelectionEnv::from_process_env().forbids_vulkan().is_some() {
+            return gpucc_vk::cpu_link_elf64_wave(input);
+        }
+        let result = engine.gpu_link_elf64_wave(input);
+        match &result {
+            Ok(wave) => self
+                .inner
+                .stats
+                .record_dispatches(wave.report.gpu_dispatches),
+            Err(e) => self.inner.stats.record_gpu_error(e.clone()),
+        }
+        result
+    }
+
     fn track_parse(
         &self,
         result: Result<gpucc_vk::ParseWave, String>,
     ) -> Result<gpucc_vk::ParseWave, String> {
         match &result {
-            Ok(wave) => self.inner.stats.record_parse(wave.report.gpu_dispatches),
+            Ok(wave) => self
+                .inner
+                .stats
+                .record_dispatches(wave.report.gpu_dispatches),
             Err(e) if self.is_vulkan() => self.inner.stats.record_gpu_error(e.clone()),
             _ => {}
         }

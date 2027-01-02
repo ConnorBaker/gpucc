@@ -12,6 +12,8 @@
 //! submits tokenization, delimiter matching and ANSV construction in one wave.
 //! [`HybridBackend::gpu_parse_frontend_wave`] accepts ordinary byte slices and
 //! performs one bulk upload. Both return the same dense [`ParseWave`] columns.
+//! [`HybridBackend::gpu_link_elf64_wave`] accepts flat [`LinkInput`] columns and
+//! returns resolved symbols, section layout, image bytes and diagnostics.
 //!
 //! - [`codec`]: dispatch and embeddings from gpucc-algebra monoids into gpucc-vk kernels.
 //! - [`backend`]: the backend, its configuration, fused multi-TU wave execution and selection logic.
@@ -39,4 +41,11 @@ pub use gpucc_vk::wave_batch::{
 pub use gpucc_vk::{
     GpuExprNode, GpuMinAnsvKey, GpuToken, MemoryTransport, MemoryTransportPolicy, ParseBuffer,
     ParseReport, ParseTu, ParseWave, UnifiedBuffer, token_kind,
+};
+
+/// Flat ELF64 RELA wave descriptors, output columns and reference backend.
+pub use gpucc_vk::{
+    EM_AARCH64, EM_X86_64, LINK_NONE, LinkDiagnostic, LinkError, LinkInput, LinkRank, LinkReloc,
+    LinkReport, LinkRow, LinkSection, LinkSymbol, LinkWave, ResolvedSymbol, SectionLayout,
+    WaveBuffer, cpu_link_elf64_wave,
 };

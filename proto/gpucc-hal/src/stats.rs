@@ -266,7 +266,7 @@ impl BackendStats {
         counter.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn record_parse(&self, dispatches: u64) {
+    pub(crate) fn record_dispatches(&self, dispatches: u64) {
         self.gpu_dispatches.fetch_add(dispatches, Ordering::Relaxed);
     }
 
@@ -414,7 +414,7 @@ pub struct BackendStatsSnapshot {
     pub unified_buffer_reuses: u64,
     pub fused_waves: u64,
     pub fused_gpu_waves: u64,
-    /// Actual vkCmdDispatch count in completed parse waves.
+    /// Actual vkCmdDispatch count in completed parse and ELF64 link waves.
     pub gpu_dispatches: u64,
     pub fused_lex_dyck_waves: u64,
     pub fused_source_bytes: u64,

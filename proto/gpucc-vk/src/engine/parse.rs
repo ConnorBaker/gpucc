@@ -8,31 +8,7 @@ use crate::spirv_parse::*;
 use gpucc_algebra::{GpuExprNode, GpuMinAnsvKey, GpuToken};
 use std::ops::Range;
 
-/// `Host` is only used by the deterministic CPU reference backend.
-pub enum ParseBuffer<T: BdaPod> {
-    Unified(UnifiedBuffer<T>),
-    Host(Vec<T>),
-}
-impl<T: BdaPod> ParseBuffer<T> {
-    pub fn unified(&self) -> Option<&UnifiedBuffer<T>> {
-        match self {
-            Self::Unified(x) => Some(x),
-            Self::Host(_) => None,
-        }
-    }
-    pub fn as_slice(&self) -> &[T] {
-        match self {
-            Self::Unified(x) => x.as_slice(),
-            Self::Host(x) => x,
-        }
-    }
-}
-impl<T: BdaPod> Deref for ParseBuffer<T> {
-    type Target = [T];
-    fn deref(&self) -> &[T] {
-        self.as_slice()
-    }
-}
+pub use super::WaveBuffer as ParseBuffer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ParseReport {
@@ -123,30 +99,19 @@ struct Recorder<'a> {
 }
 impl Recorder<'_> {
     fn dispatch(&mut self, stage: ParseStage, threads: u32) -> Result<(), String> {
-        debug_assert!(self.pc.addr.iter().all(|a| a % 16 == 0),
-            "unaligned {stage:?} push bases: {:?}", self.pc.addr.map(|p| p % 16));
-        let e = self.engine;
-        let (x, y) = compute_dispatch_grid_2d(
-            threads.div_ceil(WORKGROUP_SIZE),
-            e.probe.max_compute_work_group_count,
-        )?;
-        self.pc.stride_x = x;
+        debug_assert!(
+            self.pc.addr.iter().all(|a| a % 16 == 0),
+            "unaligned {stage:?} push bases: {:?}",
+            self.pc.addr.map(|p| p % 16)
+        );
         // SAFETY: private recorder, used only inside the locked submission below.
         unsafe {
-            e.core.device.cmd_bind_pipeline(
+            self.engine.record_wave_dispatch(
                 self.cb,
-                vk::PipelineBindPoint::COMPUTE,
-                self.pipes[stage as usize].handle,
-            );
-            e.core.device.cmd_push_constants(
-                self.cb,
-                e.fused_pipeline_layout.handle,
-                vk::ShaderStageFlags::COMPUTE,
-                0,
-                as_bytes(&self.pc),
-            );
-            e.core.device.cmd_dispatch(self.cb, x, y, 1);
-            e.emit_compute_barrier(self.cb);
+                &self.pipes[stage as usize],
+                self.pc,
+                threads,
+            )?;
         }
         self.dispatches += 1;
         Ok(())
@@ -252,35 +217,6 @@ impl Recorder<'_> {
 }
 
 impl VulkanComputeEngine {
-    /// A private zero-length lease: do not walk the output on the host to
-    /// initialize data which the GPU unconditionally produces. The logical
-    /// length is committed only after a successful fence wait and range checks.
-    fn parse_output<T: BdaPod>(&self, len: usize) -> Result<UnifiedBuffer<T>, String> {
-        let bytes = len
-            .checked_mul(size_of::<T>())
-            .ok_or("parse allocation overflow")?;
-        // SAFETY: len=0 exposes no uninitialized storage. The allocation never
-        // escapes this module before the live prefix is completely written.
-        let inner = unsafe {
-            Self::allocate_bda(
-                &self.core,
-                bytes,
-                256,
-                BufferMemoryRole::HostReadback,
-                false,
-            )?
-        };
-        if !(inner.mapped as usize).is_multiple_of(align_of::<T>()) {
-            return Err("unaligned parse allocation".into());
-        }
-        Ok(UnifiedBuffer {
-            inner,
-            len: 0,
-            cap: len,
-            _marker: PhantomData,
-        })
-    }
-
     /// Bound 32-bit signed OpAccessChain word indices (8 words per padded leaf).
     pub const MAX_PARSE_TU_BYTES: usize = 1 << 28;
     /// No host memcpy. The input need not have a padded logical length;
@@ -330,7 +266,7 @@ impl VulkanComputeEngine {
             sum.checked_add(tu.len().next_multiple_of(16))
                 .ok_or("source wave overflow")
         })?;
-        let raw = self.parse_output::<u8>(len)?;
+        let raw = self.wave_output::<u8>(len)?;
         let mut sources = Vec::with_capacity(tus.len());
         let mut off = 0;
         for tu in tus {
@@ -368,11 +304,11 @@ impl VulkanComputeEngine {
             return Err("oversized wave".into());
         }
         let max = sources.iter().map(|s| s.n).max().unwrap_or(0);
-        let mut tokens = self.parse_output::<GpuToken>(total)?;
-        let mut depth = self.parse_output::<u32>(total)?;
-        let mut matches = self.parse_output::<u32>(total)?;
-        let mut parents = self.parse_output::<u32>(total)?;
-        let mut nodes = self.parse_output::<GpuExprNode>(total)?;
+        let mut tokens = self.wave_output::<GpuToken>(total)?;
+        let mut depth = self.wave_output::<u32>(total)?;
+        let mut matches = self.wave_output::<u32>(total)?;
+        let mut parents = self.wave_output::<u32>(total)?;
+        let mut nodes = self.wave_output::<GpuExprNode>(total)?;
         let counts = self.alloc_unified_buffer::<u32>(
             COUNT_STRIDE
                 .checked_mul(sources.len() + 1)

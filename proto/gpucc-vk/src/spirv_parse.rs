@@ -89,135 +89,10 @@ pub(crate) const FINAL_DEPTH: usize = OFFSET;
 // Pad each record so subsequent push bases are also 16-byte aligned.
 pub(crate) const COUNT_STRIDE: usize = 8;
 
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Push {
-    pub addr: [u64; 12],
-    pub n: u32,
-    pub base: u32,
-    /// 0 = preliminary delimiters, 1 = final delimiters, 2 = expression keys.
-    pub mode: u32,
-    pub row: u32,
-    pub stride_x: u32,
-    pub pad: u32,
-}
-const _: () = assert!(size_of::<Push>() == 120);
-
-type Id = u32;
-/// Short SSA vocabulary. `&self` allows nesting expressions; a builder borrow
-/// never crosses an emission callback. Loops carry explicit phi tuples.
-struct Shader {
-    b: RefCell<SpirvBuilder>,
-    psb: PsbU32Layout,
-    vars: RefCell<Vec<Id>>,
-    ptr: [Id; 12],
-    word_bias: Option<Id>,
-    n: Id,
-    base: Id,
-    mode: Id,
-    row: Id,
-    group: Id,
-    lane: Id,
-    i: Id,
-    valid: Id,
-}
+pub(crate) use crate::spirv_shader::Push;
+use crate::spirv_shader::{Id, Shader};
 
 impl Shader {
-    fn c(&self, x: u32) -> Id {
-        self.b.borrow_mut().k(x)
-    }
-    fn add(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().u(OP_IADD, x, y)
-    }
-    fn plus(&self, x: Id, y: u32) -> Id {
-        self.add(x, self.c(y))
-    }
-    fn sub(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().u(OP_ISUB, x, y)
-    }
-    fn minus(&self, x: Id, y: u32) -> Id {
-        self.sub(x, self.c(y))
-    }
-    fn mul(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().u(OP_IMUL, x, y)
-    }
-    fn mask(&self, x: Id, y: u32) -> Id {
-        let y = self.c(y);
-        self.b.borrow_mut().u(OP_BITWISE_AND, x, y)
-    }
-    fn bits(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().u(OP_BITWISE_OR, x, y)
-    }
-    fn shr_by(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().u(OP_SHIFT_RIGHT_LOGICAL, x, y)
-    }
-    fn shr(&self, x: Id, y: u32) -> Id {
-        self.shr_by(x, self.c(y))
-    }
-    fn shl(&self, x: Id, y: u32) -> Id {
-        let y = self.c(y);
-        self.b.borrow_mut().u(OP_SHIFT_LEFT_LOGICAL, x, y)
-    }
-    fn min(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().umin(x, y)
-    }
-    fn eq(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().t(OP_IEQUAL, x, y)
-    }
-    fn is(&self, x: Id, y: u32) -> Id {
-        self.eq(x, self.c(y))
-    }
-    fn lt(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().t(OP_ULESS_THAN, x, y)
-    }
-    fn range(&self, x: Id, lo: u32, hi: u32) -> Id {
-        self.lt(self.minus(x, lo), self.c(hi - lo + 1))
-    }
-    fn not(&self, x: Id) -> Id {
-        self.b.borrow_mut().not(x)
-    }
-    fn and(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().and(x, y)
-    }
-    fn or(&self, x: Id, y: Id) -> Id {
-        self.b.borrow_mut().or(x, y)
-    }
-    fn any(&self, tests: &[Id]) -> Id {
-        tests.iter().copied().reduce(|a, b| self.or(a, b)).unwrap()
-    }
-    fn one_of(&self, x: Id, values: &[u16]) -> Id {
-        values
-            .iter()
-            .map(|&v| self.is(x, v as u32))
-            .reduce(|a, b| self.or(a, b))
-            .unwrap()
-    }
-    fn sel(&self, cond: Id, t: Id, f: Id) -> Id {
-        self.b.borrow_mut().sel(cond, t, f)
-    }
-    fn flag(&self, cond: Id) -> Id {
-        self.sel(cond, self.c(1), self.c(0))
-    }
-    // Only the dense u32 output columns need a sub-quadword displacement.
-    // Their push slots may alias lexical scratch in stages without a bias.
-    fn word_index(&self, slot: usize, i: Id) -> Id {
-        match (slot, self.word_bias) {
-            (MATCH | PARENT | FINAL_DEPTH, Some(bias)) => self.add(i, bias),
-            _ => i,
-        }
-    }
-    fn load(&self, slot: usize, i: Id) -> Id {
-        let i = self.word_index(slot, i);
-        self.b
-            .borrow_mut()
-            .emit_u32_psb_load(&self.psb, self.ptr[slot], i)
-    }
-    fn store(&self, slot: usize, i: Id, v: Id) {
-        let i = self.word_index(slot, i);
-        self.b
-            .borrow_mut()
-            .emit_u32_psb_store(&self.psb, self.ptr[slot], i, v)
-    }
     fn count(&self, i: u32) -> Id {
         self.load(COUNTS, self.c(i))
     }
@@ -235,84 +110,6 @@ impl Shader {
     fn sync(&self) {
         self.b.borrow_mut().emit_barrier_workgroup()
     }
-    fn id(&self) -> Id {
-        self.b.borrow_mut().alloc_id()
-    }
-    fn op(&self, op: u16, args: &[Id]) {
-        self.b.borrow_mut().emit_op(op, args)
-    }
-    fn when(&self, cond: Id, f: impl FnOnce()) {
-        self.choose(cond, [], || {
-            f();
-            []
-        });
-    }
-    fn choose<const N: usize>(
-        &self,
-        cond: Id,
-        otherwise: [Id; N],
-        f: impl FnOnce() -> [Id; N],
-    ) -> [Id; N] {
-        let pre = self.b.borrow().cur_block;
-        let (body, end) = (self.id(), self.id());
-        self.op(OP_SELECTION_MERGE, &[end, 0]);
-        self.op(OP_BRANCH_CONDITIONAL, &[cond, body, end]);
-        self.op(OP_LABEL, &[body]);
-        let out = f();
-        let last = self.b.borrow().cur_block;
-        self.op(OP_BRANCH, &[end]);
-        self.op(OP_LABEL, &[end]);
-        let ty = self.b.borrow().ty_u32;
-        std::array::from_fn(|j| {
-            self.b
-                .borrow_mut()
-                .emit_res(OP_PHI, ty, &[out[j], last, otherwise[j], pre])
-        })
-    }
-    fn repeat<const N: usize>(
-        &self,
-        init: [Id; N],
-        test: impl FnOnce([Id; N]) -> Id,
-        step: impl FnOnce([Id; N]) -> [Id; N],
-    ) -> [Id; N] {
-        let (head, check, body, cont, end) =
-            (self.id(), self.id(), self.id(), self.id(), self.id());
-        let pre = self.b.borrow().cur_block;
-        self.op(OP_BRANCH, &[head]);
-        self.op(OP_LABEL, &[head]);
-        let ty = self.b.borrow().ty_u32;
-        let back: [Id; N] = std::array::from_fn(|_| self.id());
-        let vars = std::array::from_fn(|j| {
-            self.b
-                .borrow_mut()
-                .emit_res(OP_PHI, ty, &[init[j], pre, back[j], cont])
-        });
-        self.op(OP_LOOP_MERGE, &[end, cont, 0]);
-        self.op(OP_BRANCH, &[check]);
-        self.op(OP_LABEL, &[check]);
-        let go = test(vars);
-        self.op(OP_BRANCH_CONDITIONAL, &[go, body, end]);
-        self.op(OP_LABEL, &[body]);
-        let next = step(vars);
-        self.op(OP_BRANCH, &[cont]);
-        self.op(OP_LABEL, &[cont]);
-        for j in 0..N {
-            self.op(83, &[ty, back[j], next[j]]);
-        } // OpCopyObject
-        self.op(OP_BRANCH, &[head]);
-        self.op(OP_LABEL, &[end]);
-        vars
-    }
-    fn read4(&self, slot: usize, i: Id) -> [Id; 4] {
-        let off = self.shl(i, 2);
-        std::array::from_fn(|j| self.load(slot, self.plus(off, j as u32)))
-    }
-    fn write4(&self, slot: usize, i: Id, v: [Id; 4]) {
-        let off = self.shl(i, 2);
-        for (j, x) in v.into_iter().enumerate() {
-            self.store(slot, self.plus(off, j as u32), x)
-        }
-    }
 }
 
 pub fn emit_parse_spirv(stage: ParseStage) -> Vec<u32> {
@@ -325,7 +122,7 @@ pub fn emit_parse_spirv(stage: ParseStage) -> Vec<u32> {
     // a fixed, reusable scratch address; Keys emits the dense depth column.
     // Zero-copy even across TUs: no post-pass gather or CPU readback of offsets.
     let mut ptr: [Id; 12] = p.pc_u64.try_into().unwrap();
-    let mut word_bias = None;
+    let mut word_bias = [None; 12];
     use ParseStage::*;
     if matches!(
         stage,
@@ -344,12 +141,12 @@ pub fn emit_parse_spirv(stage: ParseStage) -> Vec<u32> {
             // the signed OpAccessChain index; a full-wave prefix may exceed i32.
             let mask = b.k(3);
             let bias = b.u(OP_BITWISE_AND, start, mask);
-            word_bias = Some(bias);
             let aligned = b.u(OP_ISUB, start, bias);
             let aligned64 = b.to64(aligned);
             let four = b.k64(4);
             let word_off = b.q(OP_IMUL, aligned64, four);
             for slot in [MATCH, PARENT, FINAL_DEPTH] {
+                word_bias[slot] = Some(bias);
                 ptr[slot] = b.q(OP_IADD, ptr[slot], word_off);
             }
         }
