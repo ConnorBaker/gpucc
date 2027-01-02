@@ -10,12 +10,16 @@ use gpucc_codegen::regalloc::{
     CfgBlock, EhPadPolicy, FrameRequest, InstLivenessSpec, PhysLoc, RegAllocPlan, StackSlotSpec,
     allocate_registers, analyze_cfg_liveness, analyze_cfg_liveness_with_backend, plan_stack_frame,
 };
-use gpucc_codegen::rewrite::{
-    AddrMode, IntWidth, KnownBits, RewriteInst, RewriteOp, combine_addr_mode, eval_program,
-    rewrite_function,
-};
+#[path = "../../gpucc-ir/tests/mir_test/mod.rs"]
+pub mod mir_test;
 use gpucc_ehframe::{CfaInstruction, EhFrameBuilder, PrologueOffsets, parse_eh_frame};
-use rustc_hash::FxHashMap;
+use gpucc_ir::mir::{
+    MirInst,
+    MirOp::*,
+    MirType::{I32, I64},
+    NO_VREG, optimize_and_analyze_mir_func,
+};
+use mir_test::*;
 
 const ADVERSARIAL_WORDS: &[u64] = &[
     0,
@@ -41,269 +45,113 @@ const ADVERSARIAL_WORDS: &[u64] = &[
     u64::MAX,
 ];
 
-fn verify_known_bits_strict(insts: &[RewriteInst], kbs: &[KnownBits], regs: &[u64]) {
-    for inst in insts {
-        let Some(dst) = inst.dst else { continue };
-        let idx = dst as usize;
-        let kb = kbs[idx];
-        assert_eq!(
-            kb.known_zeros & kb.known_ones,
-            0,
-            "contradictory KnownBits on v{dst}: {kb:?}"
-        );
-        // `eval_program` always stores zero-extended 32-bit values in `regs[dst]` for `I32`, so
-        // full 64-bit `regs[idx]` MUST agree with `kb` across all 64 bits (including bits 32..63)!
-        let actual_full = regs[idx];
-        assert_eq!(
-            actual_full & kb.known_zeros,
-            0,
-            "KnownBits known_zeros violated on v{dst} (width={:?}): actual={actual_full:#018x}, kb={kb:?}",
-            inst.width
-        );
-        assert_eq!(
-            actual_full & kb.known_ones,
-            kb.known_ones,
-            "KnownBits known_ones violated on v{dst} (width={:?}): actual={actual_full:#018x}, kb={kb:?}",
-            inst.width
-        );
-    }
-}
-
-// =============================================================================================
-// TRAP 1: Arithmetic Right-Shift Saturation, Single vs Composed Shift Semantics, Division-by-0
-//         Non-Folding, 32-Bit High-Word Masking, Mixed I32/I64 Copy/KnownBits & Non-SSA Cycles
-// =============================================================================================
-
 #[test]
 fn trap1_ashr_saturation_single_vs_composed_shifts_div_zero_and_i32_sign_masking() {
-    // 1. Composed `AShr`: `(x >>_s 40) >>_s 40` on I64 MUST saturate shift count to 63 (producing
-    //    `-1` for `x < 0` and `0` for `x >= 0`), NEVER `ConstInt(0)`!
-    let ashr64 = vec![
-        RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(40)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::AShr(0, 1)),
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::AShr(2, 1)),
-    ];
-    let ashr64_rw = rewrite_function(&ashr64, 4, None);
-    assert!(
-        !matches!(ashr64_rw.insts.last().unwrap().op, RewriteOp::ConstInt(0)),
-        "AShr composition must NEVER saturate to ConstInt(0)!"
-    );
-    for &x in ADVERSARIAL_WORDS {
-        let mut m1 = FxHashMap::default();
-        let mut m2 = FxHashMap::default();
-        let r_before = eval_program(&ashr64, &[(0, x)], &mut m1);
-        let r_after = eval_program(&ashr64_rw.insts, &[(0, x)], &mut m2);
-        let expected = if (x as i64) < 0 { u64::MAX } else { 0 };
-        assert_eq!(r_before[3], expected, "I64 AShr(40)+AShr(40) at x={x:#x}");
-        assert_eq!(r_after[3], expected, "rewritten I64 AShr(40)+AShr(40) at x={x:#x}");
-        verify_known_bits_strict(&ashr64_rw.insts, &ashr64_rw.known_bits, &r_after);
+    for (ty, count) in [(I32, 20), (I64, 40)] {
+        for code in [AShr, Shl, LShr] {
+            let prog = [
+                MirInst::const_int(1, ty, count),
+                inst(ty, 2, code, 0, 1),
+                inst(ty, 3, code, 2, 1),
+            ];
+            let r = check_words(&prog, 4, ADVERSARIAL_WORDS, &[0]);
+            let last = *r.insts.last().unwrap();
+            if code == AShr {
+                assert_eq!(last.op, AShr);
+                assert_eq!(
+                    r.insts[r.insts.len() - 2].const_int_val(),
+                    if ty == I64 { 63 } else { 31 }
+                );
+            } else {
+                assert_eq!(last, MirInst::const_int(3, ty, 0));
+            }
+        }
+        // x86 div/idiv also trap when the *result* isn't used. Check the
+        // complete optimizer including DCE, not just constant propagation.
+        for code in [UDiv, URem, SDiv, SRem] {
+            let mut prog = vec![inst(ty, 0, Param, 0, 0), MirInst::const_int(1, ty, 0)];
+            for (x, y) in [(0, 1), (1, 1), (1, 0)] {
+                prog.push(inst(ty, 2, code, x, y));
+            }
+            prog.push(ret());
+            let mut f = function([prog.clone()], 3);
+            optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+            assert_eq!(f.insts, prog);
+        }
+        for code in [SDiv, SRem] {
+            let min = if ty == I32 { i32::MIN as i64 } else { i64::MIN };
+            let prog = vec![
+                MirInst::const_int(0, ty, min),
+                MirInst::const_int(1, ty, -1),
+                inst(ty, 2, code, 0, 1),
+                ret(),
+            ];
+            let mut f = function([prog.clone()], 3);
+            optimize_and_analyze_mir_func(&mut f, &SequentialBackend);
+            assert_eq!(f.insts, prog);
+        }
     }
-
-    // 2. Composed `AShr` on I32: `(x >>_s 20) >>_s 20` -> `x >>_s 31` (`0xFFFF_FFFF` when
-    //    `(x as u32 as i32) < 0`, `0` otherwise, regardless of garbage in bits 32..63 of `x`!).
-    let ashr32 = vec![
-        RewriteInst::def(1, IntWidth::I32, RewriteOp::ConstInt(20)),
-        RewriteInst::def(2, IntWidth::I32, RewriteOp::AShr(0, 1)),
-        RewriteInst::def(3, IntWidth::I32, RewriteOp::AShr(2, 1)),
-    ];
-    let ashr32_rw = rewrite_function(&ashr32, 4, None);
-    for &x in ADVERSARIAL_WORDS {
-        let mut m1 = FxHashMap::default();
-        let mut m2 = FxHashMap::default();
-        let r_before = eval_program(&ashr32, &[(0, x)], &mut m1);
-        let r_after = eval_program(&ashr32_rw.insts, &[(0, x)], &mut m2);
-        let expected = if (x as u32 as i32) < 0 {
-            0xFFFF_FFFF
-        } else {
-            0
-        };
-        assert_eq!(r_before[3], expected, "I32 AShr(20)+AShr(20) at x={x:#x}");
-        assert_eq!(r_after[3], expected, "rewritten I32 AShr(20)+AShr(20) at x={x:#x}");
-        verify_known_bits_strict(&ashr32_rw.insts, &ashr32_rw.known_bits, &r_after);
+    for n in [64, 65] {
+        let r = check_words(&[int(1, n), op(2, Shl, 0, 1)], 3, ADVERSARIAL_WORDS, &[0]);
+        if n == 64 {
+            assert_eq!(r.insts[1], op(2, Copy, 0, 0));
+        }
     }
-
-    // 3. Single out-of-range shift `Shl(x, 65)` masks shift count by `& 63` (`== x << 1`), and
-    //    `Shl(x, 64)` masks to `0` (`Copy(x)`), whereas composed `Shl(Shl(x, 40), 40)` and
-    //    `LShr(LShr(x, 40), 40)` fold to `ConstInt(0)`!
-    let single_shl65 = vec![
-        RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(65)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::Shl(0, 1)),
+    let dirty = [0x8000_0000, 0x0000_0001_8000_0000, 0xFFFF_FFFF_8000_0000];
+    let prog = [
+        MirInst::const_int(0, I32, 0x8000_0000),
+        MirInst::const_int(1, I32, 1),
+        inst(I32, 2, AShr, 0, 1),
     ];
-    let single_shl64 = vec![
-        RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(64)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::Shl(0, 1)),
-    ];
-    let composed_shl80 = vec![
-        RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(40)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::Shl(0, 1)),
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::Shl(2, 1)),
-    ];
-    let composed_lshr80 = vec![
-        RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(40)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::LShr(0, 1)),
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::LShr(2, 1)),
-    ];
-
-    let rw_shl65 = rewrite_function(&single_shl65, 3, None);
-    let rw_shl64 = rewrite_function(&single_shl64, 3, None);
-    let rw_shl80 = rewrite_function(&composed_shl80, 4, None);
-    let rw_lshr80 = rewrite_function(&composed_lshr80, 4, None);
-    assert_eq!(rw_shl64.insts.last().unwrap().op, RewriteOp::Copy(0));
-    assert_eq!(rw_shl80.insts.last().unwrap().op, RewriteOp::ConstInt(0));
-    assert_eq!(rw_lshr80.insts.last().unwrap().op, RewriteOp::ConstInt(0));
-
-    for &x in ADVERSARIAL_WORDS {
-        let mut m = FxHashMap::default();
-        assert_eq!(
-            eval_program(&rw_shl65.insts, &[(0, x)], &mut m)[2],
-            x.wrapping_shl(1)
-        );
-        assert_eq!(eval_program(&rw_shl64.insts, &[(0, x)], &mut m)[2], x);
-        assert_eq!(eval_program(&rw_shl80.insts, &[(0, x)], &mut m)[3], 0);
-        assert_eq!(eval_program(&rw_lshr80.insts, &[(0, x)], &mut m)[3], 0);
-    }
-
-    // 4. `IntWidth::I32` high-32-bit sign-bit masking: `0x8000_0000u32 >>_s 1 == 0xC000_0000u32`
-    //    (NEVER `0x4000_0000`!), both when constant-folded and when evaluated on dirty 64-bit regs.
-    let i32_msb_const = vec![
-        RewriteInst::def(0, IntWidth::I32, RewriteOp::ConstInt(0x8000_0000)),
-        RewriteInst::def(1, IntWidth::I32, RewriteOp::ConstInt(1)),
-        RewriteInst::def(2, IntWidth::I32, RewriteOp::AShr(0, 1)),
-    ];
-    let rw_msb_const = rewrite_function(&i32_msb_const, 3, None);
+    let r = check_words(&prog, 3, &dirty, &[0]);
     assert_eq!(
-        rw_msb_const.insts.last().unwrap().op,
-        RewriteOp::ConstInt((0xC000_0000u32 as i32) as i64)
+        r.insts[2],
+        MirInst::const_int(2, I32, 0xC000_0000u32 as i32 as i64)
     );
-    let mut mem = FxHashMap::default();
-    assert_eq!(
-        eval_program(&rw_msb_const.insts, &[], &mut mem)[2],
-        0xC000_0000
-    );
-
-    let i32_msb_dyn = vec![
-        RewriteInst::def(1, IntWidth::I32, RewriteOp::ConstInt(1)),
-        RewriteInst::def(2, IntWidth::I32, RewriteOp::AShr(0, 1)),
-    ];
-    let rw_msb_dyn = rewrite_function(&i32_msb_dyn, 3, None);
-    for &dirty_hi in &[0u64, 0x0000_0001_0000_0000, 0xFFFF_FFFF_0000_0000] {
-        let input = dirty_hi | 0x8000_0000;
-        assert_eq!(
-            eval_program(&i32_msb_dyn, &[(0, input)], &mut mem)[2],
-            0xC000_0000
-        );
-        assert_eq!(
-            eval_program(&rw_msb_dyn.insts, &[(0, input)], &mut mem)[2],
-            0xC000_0000
-        );
-    }
-
-    // 5. Division/remainder by zero MUST NOT fold (`UDiv(x, 0)`, `URem(x, 0)`, `UDiv(0, 0)`,
-    //    `URem(0, 0)`, and `UDiv(0, unknown_y)` must preserve the `UDiv`/`URem` instruction so
-    //    trapping x86-64 `div` semantics are never silently erased!).
-    for width in [IntWidth::I64, IntWidth::I32] {
-        let div_by_zero = vec![
-            RewriteInst::def(1, width, RewriteOp::ConstInt(0)),
-            RewriteInst::def(2, width, RewriteOp::UDiv(0, 1)),
-            RewriteInst::def(3, width, RewriteOp::URem(0, 1)),
-            RewriteInst::def(4, width, RewriteOp::UDiv(1, 1)),
-            RewriteInst::def(5, width, RewriteOp::URem(1, 1)),
-            RewriteInst::def(6, width, RewriteOp::UDiv(1, 0)),
-            RewriteInst::def(7, width, RewriteOp::URem(1, 0)),
-        ];
-        let rw = rewrite_function(&div_by_zero, 8, None);
-        assert_eq!(rw.insts[1].op, RewriteOp::UDiv(0, 1));
-        assert_eq!(rw.insts[2].op, RewriteOp::URem(0, 1));
-        assert_eq!(rw.insts[3].op, RewriteOp::UDiv(1, 1));
-        assert_eq!(rw.insts[4].op, RewriteOp::URem(1, 1));
-        assert_eq!(rw.insts[5].op, RewriteOp::UDiv(1, 0));
-        assert_eq!(rw.insts[6].op, RewriteOp::URem(1, 0));
-    }
+    check_words(&prog[1..], 3, &dirty, &[0]);
 }
 
 #[test]
 fn trap1_non_ssa_self_referential_in_place_updates_and_mixed_i32_i64_truncation() {
-    // Regression for Bug #1: Non-SSA in-place update `v0 = Add(v0, 5)` followed by `v2 = Add(v0, 5)`
-    // and `Load [v0 + 0]` MUST NOT create a self-referential `ExprDef::AddConst { base: v0, imm: 5 }`!
-    let non_ssa_inplace = vec![
-        RewriteInst::def(0, IntWidth::I64, RewriteOp::ConstInt(100)),
-        RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(8)),
-        RewriteInst::def(0, IntWidth::I64, RewriteOp::Add(0, 1)), // v0 = 108 (last def of v0!)
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::Add(0, 1)), // v2 = 108 + 8 = 116 (NOT 124!)
-        RewriteInst::store(2, 0, 8),                              // store 116 at [108] (NOT [108 + 8*N]!)
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::load_ptr(0, 8)),
+    let prog = [
+        int(0, 100),
+        int(1, 8),
+        op(0, Add, 0, 1),
+        op(2, Add, 0, 1),
+        store(2, 0),
+        op(3, Load, 0, 0),
     ];
-    let rw_inplace = rewrite_function(&non_ssa_inplace, 4, Some(&AARCH64_ISA));
-    let mut mem_before = FxHashMap::default();
-    let mut mem_after = FxHashMap::default();
-    let rb = eval_program(&non_ssa_inplace, &[], &mut mem_before);
-    let ra = eval_program(&rw_inplace.insts, &[], &mut mem_after);
-    assert_eq!(rb[0], 108);
-    assert_eq!(rb[2], 116);
-    assert_eq!(rb[3], 116);
-    assert_eq!(ra[0], 108);
-    assert_eq!(ra[2], 116);
-    assert_eq!(ra[3], 116);
-    assert_eq!(mem_before, mem_after);
-
-    // Also check non-SSA in-place `v0 ^= v1; v2 = v0 ^ v1` (must recover initial `v0`, NOT `v0 ^ v1`!)
-    // and `v0 <<= 2; v2 = v0 << 2` (must shift by 4 total, NOT 6!).
-    let non_ssa_xor_shl = vec![
-        RewriteInst::def(0, IntWidth::I64, RewriteOp::Xor(0, 1)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::Xor(0, 1)),
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::ConstInt(2)),
-        RewriteInst::def(4, IntWidth::I64, RewriteOp::Copy(1)),
-        RewriteInst::def(4, IntWidth::I64, RewriteOp::Shl(4, 3)),
-        RewriteInst::def(5, IntWidth::I64, RewriteOp::Shl(4, 3)),
+    let r = check_words(&prog, 4, &[0], &[0]);
+    assert_eq!(r.insts[2], int(0, 108));
+    assert_eq!(r.insts[3], int(2, 116));
+    check_words(
+        &[
+            op(0, Xor, 0, 1),
+            op(2, Xor, 0, 1),
+            int(3, 2),
+            op(4, Copy, 1, 0),
+            op(4, Shl, 4, 3),
+            op(5, Shl, 4, 3),
+        ],
+        6,
+        ADVERSARIAL_WORDS,
+        &[0, 1, 0x1234_5678_9ABC_DEF0, u64::MAX],
+    );
+    let mixed = [
+        inst(I32, 1, Copy, 0, 0),
+        int(2, 1),
+        op(3, Add, 1, 2),
+        int(4, 0x1_0000_0003),
+        inst(I32, 5, Or, 0, 4),
+        int(6, 32),
+        op(7, LShr, 5, 6),
+        int(8, 0x2_0000_0004),
+        inst(I32, 9, Add, 4, 8),
+        op(10, LShr, 9, 6),
     ];
-    let rw_xs = rewrite_function(&non_ssa_xor_shl, 6, None);
-    for &x in ADVERSARIAL_WORDS {
-        for &y in &[0u64, 1, 0x1234_5678_9ABC_DEF0, u64::MAX] {
-            let mut m1 = FxHashMap::default();
-            let mut m2 = FxHashMap::default();
-            let r1 = eval_program(&non_ssa_xor_shl, &[(0, x), (1, y)], &mut m1);
-            let r2 = eval_program(&rw_xs.insts, &[(0, x), (1, y)], &mut m2);
-            assert_eq!(r1[2], x);
-            assert_eq!(r2[2], x);
-            assert_eq!(r1[5], y.wrapping_shl(4));
-            assert_eq!(r2[5], y.wrapping_shl(4));
-            verify_known_bits_strict(&rw_xs.insts, &rw_xs.known_bits, &r2);
-        }
-    }
-
-    // Regression for Bug #2: Mixed `I64` -> `I32` -> `I64` truncating `Copy` & `KnownBits` high-32 leakage!
-    let mixed_width_prog = vec![
-        // v1 = Copy_i32(v0): zero-extends low 32 bits of 64-bit `v0`!
-        RewriteInst::def(1, IntWidth::I32, RewriteOp::Copy(0)),
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::ConstInt(1)),
-        // v3 = Add_i64(v1, 1): MUST use 32-bit zero-extended `v1`, NEVER unmasked 64-bit `v0`!
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::Add(1, 2)),
-        // v4 = 0x1_0000_0003 (64-bit constant with bit 32 = 1!)
-        RewriteInst::def(4, IntWidth::I64, RewriteOp::ConstInt(0x1_0000_0003)),
-        // v5 = Or_i32(v0, v4): 32-bit result MUST have bit 32 = 0 in KnownBits!
-        RewriteInst::def(5, IntWidth::I32, RewriteOp::Or(0, 4)),
-        RewriteInst::def(6, IntWidth::I64, RewriteOp::ConstInt(32)),
-        // v7 = LShr_i64(v5, 32): MUST evaluate to 0, NEVER miscompile to 1!
-        RewriteInst::def(7, IntWidth::I64, RewriteOp::LShr(5, 6)),
-        // v8 = Add_i32(v0_masked, v4) testing KnownBits::add disjoint-bit fast path on I32!
-        RewriteInst::def(8, IntWidth::I64, RewriteOp::ConstInt(0x2_0000_0004)),
-        RewriteInst::def(9, IntWidth::I32, RewriteOp::Add(4, 8)),
-        RewriteInst::def(10, IntWidth::I64, RewriteOp::LShr(9, 6)),
-    ];
-    let rw_mixed = rewrite_function(&mixed_width_prog, 11, None);
-    for &x in ADVERSARIAL_WORDS {
-        let mut m1 = FxHashMap::default();
-        let mut m2 = FxHashMap::default();
-        let r1 = eval_program(&mixed_width_prog, &[(0, x)], &mut m1);
-        let r2 = eval_program(&rw_mixed.insts, &[(0, x)], &mut m2);
-        assert_eq!(r1[3], (x & 0xFFFF_FFFF) + 1);
-        assert_eq!(r2[3], (x & 0xFFFF_FFFF) + 1);
-        assert_eq!(r1[7], 0);
-        assert_eq!(r2[7], 0);
-        assert_eq!(r1[10], 0);
-        assert_eq!(r2[10], 0);
-        verify_known_bits_strict(&rw_mixed.insts, &rw_mixed.known_bits, &r2);
-    }
+    let r = check_words(&mixed, 11, ADVERSARIAL_WORDS, &[0]);
+    assert_eq!(r.insts[6], int(7, 0));
+    assert_eq!(r.insts[9], int(10, 0));
 }
 
 #[test]
@@ -328,13 +176,9 @@ fn trap1_mixed_width_and_non_ssa_fuzz_500_programs() {
 
     for _trial in 0..500 {
         let mut prog = Vec::with_capacity(24);
-        // Interleave `IntWidth::I32` and `IntWidth::I64` AND occasional non-SSA redefinitions!
+        // Interleave `I32` and `I64` AND occasional non-SSA redefinitions!
         for step in 0..24u32 {
-            let width = if (next_u64() & 1) == 0 {
-                IntWidth::I64
-            } else {
-                IntWidth::I32
-            };
+            let width = if (next_u64() & 1) == 0 { I64 } else { I32 };
             let max_defined = (step + 2).min(12);
             let dst = if step >= 4 && (next_u64() % 5 == 0) {
                 // Non-SSA overwrite of an existing register `0..max_defined`!
@@ -345,65 +189,22 @@ fn trap1_mixed_width_and_non_ssa_fuzz_500_programs() {
             let pool = (2 + step).max(2);
             let a = (next_u64() as u32) % pool;
             let b = (next_u64() as u32) % pool;
-            let op = match next_u64() % 15 {
-                0 => {
-                    let c =
-                        ADVERSARIAL_WORDS[(next_u64() as usize) % ADVERSARIAL_WORDS.len()] as i64;
-                    RewriteOp::ConstInt(c)
-                }
-                1 => RewriteOp::Copy(a),
-                2 => RewriteOp::Add(a, b),
-                3 => RewriteOp::Sub(a, b),
-                4 => RewriteOp::Mul(a, b),
-                5 => RewriteOp::UDiv(a, b),
-                6 => RewriteOp::URem(a, b),
-                7 => RewriteOp::And(a, b),
-                8 => RewriteOp::Or(a, b),
-                9 => RewriteOp::Xor(a, b),
-                10 => RewriteOp::Shl(a, b),
-                11 => RewriteOp::LShr(a, b),
-                12 => RewriteOp::AShr(a, b),
-                13 => RewriteOp::load_ptr(a, 8),
-                _ => {
-                    prog.push(RewriteInst {
-                        dst: None,
-                        width,
-                        op: RewriteOp::store_ptr(a, b, 8),
-                    });
-                    continue;
-                }
-            };
-            prog.push(RewriteInst::def(dst, width, op));
+            let code = [
+                ConstInt, Copy, Add, Sub, Mul, UDiv, URem, And, Or, Xor, Shl, LShr, AShr, Load,
+                Store,
+            ][next_u64() as usize % 15];
+            prog.push(match code {
+                ConstInt => MirInst::const_int(
+                    dst,
+                    width,
+                    ADVERSARIAL_WORDS[next_u64() as usize % ADVERSARIAL_WORDS.len()] as i64,
+                ),
+                Store => inst(width, NO_VREG, Store, b, a),
+                Load => inst(width, dst, Load, a, 0),
+                _ => inst(width, dst, code, a, b),
+            });
         }
-
-        let isas: [Option<&dyn TargetIsa>; 5] = [
-            None,
-            Some(&AARCH64_ISA),
-            Some(&X86_64_ISA),
-            Some(&NVPTX_ISA),
-            Some(&RISCV64_ISA),
-        ];
-        let isa = isas[(_trial as usize) % isas.len()];
-        let rewritten = rewrite_function(&prog, 26, isa);
-        for &x in sample_inputs {
-            for &y in sample_inputs {
-                let mut m1 = FxHashMap::default();
-                let mut m2 = FxHashMap::default();
-                let r1 = eval_program(&prog, &[(0, x), (1, y)], &mut m1);
-                let r2 = eval_program(&rewritten.insts, &[(0, x), (1, y)], &mut m2);
-                for v in 0..26usize {
-                    let v1 = r1.get(v).copied().unwrap_or(0);
-                    let v2 = r2.get(v).copied().unwrap_or(0);
-                    assert_eq!(
-                        v1, v2,
-                        "mixed-width/non-SSA fuzz mismatch on v{v} (x={x:#x}, y={y:#x})\nprog={prog:?}\nrw={:?}",
-                        rewritten.insts
-                    );
-                }
-                assert_eq!(m1, m2, "memory mismatch in mixed-width/non-SSA fuzz");
-                verify_known_bits_strict(&rewritten.insts, &rewritten.known_bits, &r2);
-            }
-        }
+        check_words(&prog, 26, sample_inputs, sample_inputs);
     }
 }
 
@@ -458,10 +259,9 @@ fn trap2_isa_addr_mode_encoding_boundaries_and_sib_rsp_index_prohibition() {
         assert!(!X86_64_ISA.supports_scaled_index(0, 0, true, bad_size));
     }
 
-    //    - Verify `combine_addr_mode` on AArch64 refuses `[p + 260]` and `[p - 264]` for 8B load,
-    //      and refuses `[p + 264]` for 16B V128 load while folding `[p + 65520]` for 16B V128 load!
-    for &(off, access, should_fold) in &[
-        (260i64, 8u32, false),
+    // Check the actual reassociated MIR displacement against the encoding.
+    for (off, access, ok) in [
+        (260, 8, false),
         (-264, 8, false),
         (-256, 8, true),
         (256, 8, true),
@@ -469,42 +269,30 @@ fn trap2_isa_addr_mode_encoding_boundaries_and_sib_rsp_index_prohibition() {
         (65_520, 16, true),
         (65_536, 16, false),
     ] {
-        let prog = vec![
-            RewriteInst::def(1, IntWidth::I64, RewriteOp::ConstInt(off)),
-            RewriteInst::def(2, IntWidth::I64, RewriteOp::Add(0, 1)),
-        ];
-        let mode = combine_addr_mode(&prog, 3, 2, access, Some(&AARCH64_ISA));
-        if should_fold {
-            assert_eq!(
-                mode,
-                AddrMode::BaseOffset {
-                    base: 0,
-                    offset: off
-                },
-                "expected AArch64 fold for offset={off}, access={access}"
-            );
-        } else {
-            assert_eq!(
-                mode,
-                AddrMode::BaseOffset {
-                    base: 2,
-                    offset: 0
-                },
-                "AArch64 MUST NOT fold unencodable offset={off}, access={access}"
-            );
-        }
+        let r = check_words(
+            &[
+                int(1, 24),
+                op(2, Add, 0, 1),
+                int(3, off - 24),
+                op(4, Add, 2, 3),
+            ],
+            5,
+            ADVERSARIAL_WORDS,
+            &[0],
+        );
+        let last = r.insts.last().unwrap();
+        assert_eq!(last.src0, 0);
+        let imm = r.insts[r.insts.len() - 2].const_int_val();
+        assert_eq!(imm, off);
+        assert_eq!(AARCH64_ISA.valid_base_offset(imm, access), ok);
     }
 
     //    - AArch64 `SP` (`PhysReg(31)`) is valid as a base register, NEVER as an index register
     //      (`Rm == 31` encodes `XZR` in `[Xn, Xm, lsl #shift]`).
     assert!(AARCH64_ISA.is_valid_base_reg(aarch64_reg::SP));
     assert!(!AARCH64_ISA.is_valid_index_reg(aarch64_reg::SP));
-    assert!(
-        !AARCH64_ISA.valid_phys_scaled_index(Some(aarch64_reg::X0), aarch64_reg::SP, 0, 0, 8)
-    );
-    assert!(
-        AARCH64_ISA.valid_phys_scaled_index(Some(aarch64_reg::SP), aarch64_reg::X0, 3, 0, 8)
-    );
+    assert!(!AARCH64_ISA.valid_phys_scaled_index(Some(aarch64_reg::X0), aarch64_reg::SP, 0, 0, 8));
+    assert!(AARCH64_ISA.valid_phys_scaled_index(Some(aarch64_reg::SP), aarch64_reg::X0, 3, 0, 8));
 
     // 2. x86-64 `disp32` signed 32-bit bounds, SIB scale `1|2|4|8` (`shift 0..=3`), and `%rsp`
     //    (`PhysReg(4)`) index-register prohibition:
@@ -526,47 +314,27 @@ fn trap2_isa_addr_mode_encoding_boundaries_and_sib_rsp_index_prohibition() {
     assert!(!X86_64_ISA.is_valid_index_reg(x86_64_reg::RSP));
     assert!(X86_64_ISA.is_valid_base_reg(x86_64_reg::R12));
     assert!(X86_64_ISA.is_valid_index_reg(x86_64_reg::R12));
-    assert!(!X86_64_ISA.valid_phys_scaled_index(
-        Some(x86_64_reg::RAX),
-        x86_64_reg::RSP,
-        0,
-        0,
-        8
-    ));
+    assert!(!X86_64_ISA.valid_phys_scaled_index(Some(x86_64_reg::RAX), x86_64_reg::RSP, 0, 0, 8));
     assert!(!X86_64_ISA.valid_phys_scaled_index(None, x86_64_reg::RSP, 3, 0, 8));
-    assert!(X86_64_ISA.valid_phys_scaled_index(
-        Some(x86_64_reg::RSP),
-        x86_64_reg::R12,
-        3,
-        -64,
-        8
-    ));
+    assert!(X86_64_ISA.valid_phys_scaled_index(Some(x86_64_reg::RSP), x86_64_reg::R12, 3, -64, 8));
 
-    // Verify `combine_addr_mode` falls back to unscaled `[base + shifted_reg]` when `idx << 4`
-    // (`scale = 16`) is combined on x86-64 (where `scale_shift = 4` is rejected by SIB).
-    let scale16_prog = vec![
-        RewriteInst::def(2, IntWidth::I64, RewriteOp::ConstInt(4)),
-        RewriteInst::def(3, IntWidth::I64, RewriteOp::Shl(1, 2)),
-        RewriteInst::def(4, IntWidth::I64, RewriteOp::Add(0, 3)),
-    ];
-    assert_eq!(
-        combine_addr_mode(&scale16_prog, 5, 4, 16, Some(&X86_64_ISA)),
-        AddrMode::ScaledIndex {
-            base: Some(0),
-            index: 3,
-            scale_shift: 0,
-            offset: 0,
-        }
-    );
-    assert_eq!(
-        combine_addr_mode(&scale16_prog, 5, 4, 16, Some(&AARCH64_ISA)),
-        AddrMode::ScaledIndex {
-            base: Some(0),
-            index: 1,
-            scale_shift: 4,
-            offset: 0,
-        }
-    );
+    // Scaled addressing is a target legality decision, not an extra IR.
+    for (scale, access) in [(8, 8), (16, 16)] {
+        let r = check_words(
+            &[int(2, scale), op(3, Mul, 1, 2), op(4, Add, 0, 3)],
+            5,
+            ADVERSARIAL_WORDS,
+            ADVERSARIAL_WORDS,
+        );
+        assert_eq!(r.insts[2].op, Shl);
+        let shift = r.insts[1].const_int_val() as u8;
+        assert!(AARCH64_ISA.supports_scaled_index(shift, 0, true, access));
+        assert!(!AARCH64_ISA.supports_scaled_index(shift, 64, true, access));
+        assert_eq!(
+            X86_64_ISA.supports_scaled_index(shift, 64, true, access),
+            scale == 8
+        );
+    }
 
     // 3. RISC-V (`Riscv64Isa`): signed 12-bit `-2048..=2047` immediate, ZERO scaled-index modes!
     assert!(RISCV64_ISA.valid_base_offset(-2048, 8));

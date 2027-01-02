@@ -6,7 +6,6 @@
 pub mod simd;
 
 use gpucc_algebra::{ComputeBackend, INLINE_WORDS, LivenessTransfer, Opposite, VRegBitSet, align_up};
-use rustc_hash::FxHashMap;
 
 /// Execution space qualifiers supporting both host C/C++ and CUDA (`Goal 6`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -554,7 +553,7 @@ pub enum MirOp {
     // Control flow terminators
     /// Unconditional branch to `block[src0]`
     Br = 80,
-    /// Conditional branch: if `src0 != 0` goto `block[src1]` else goto `block[aux]`
+    /// Conditional branch: if `(src0 as u32) != 0` goto `block[src1]` else goto `block[aux]`
     BrCond = 81,
     /// Return `src0` (or `NO_VREG` for `void`)
     Ret = 82,
@@ -739,7 +738,14 @@ impl MirInst {
 
     #[inline]
     pub fn has_side_effects(&self) -> bool {
-        if self.op == MirOp::Load && self.aux != 0 {
+        // Integer div/rem may trap even with a dead result (including MIN / -1).
+        if (self.op == MirOp::Load && self.aux != 0)
+            || (!self.ty.is_float()
+                && matches!(
+                    self.op,
+                    MirOp::SDiv | MirOp::SRem | MirOp::UDiv | MirOp::URem
+                ))
+        {
             return true;
         }
         matches!(
@@ -1224,439 +1230,74 @@ pub fn split_host_device(module: &MirModule) -> SplitMirModules {
 
 // --- `-O2`-Style Algebraic Constant Folding, Strength Reduction & Pass 5 Dead-Code Pruning ---
 
-#[derive(Clone, Copy)]
-enum KnownVal {
-    Int(i64),
-    F32(f32),
-    F64(f64),
+// Only mixed-width operands need a guaranteed zeroed upper half. Explicit
+// extensions and shift counts never consume it, unlike e.g. an I64 add.
+fn reads_full_word(f: &MirFunc, i: MirInst, pos: usize) -> bool {
+    use MirOp::*;
+    match i.op {
+        SExt8 | SExt16 | SExt32To64 | ZExt8 | ZExt16 | ZExt32To64 => false,
+        Shl | LShr | AShr if pos == 1 => false,
+        Cmp => f.vreg_types[i.src0 as usize].is_64bit(),
+        CallIndirect | Load | Store | AtomicLoad | AtomicStore | AtomicFetchAdd if pos == 0 => true,
+        BitIntrinsic => matches!(
+            BitIntrinsicKind::from_u16(i.aux),
+            BitIntrinsicKind::Clz64
+                | BitIntrinsicKind::Ctz64
+                | BitIntrinsicKind::Popcnt64
+                | BitIntrinsicKind::Bswap64
+        ),
+        _ => i.ty.is_64bit(),
+    }
 }
 
 pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, backend: &B) {
-    // 1. Count definitions and uses per virtual register to identify pure single-assignment SSA vregs.
-    let mut def_counts = vec![0u32; func.vreg_types.len()];
-    let mut use_counts = vec![0u32; func.vreg_types.len()];
-    let mut const_def_idx: Vec<Option<usize>> = vec![None; func.vreg_types.len()];
-    for (idx, inst) in func.insts.iter().enumerate() {
-        if inst.dst != NO_VREG {
-            def_counts[inst.dst as usize] += 1;
-            if inst.op == MirOp::ConstInt {
-                const_def_idx[inst.dst as usize] = Some(idx);
-            }
-        }
-        let (u_arr, u_len) = inst.inline_uses();
-        for &u in &u_arr[..u_len] {
-            if (u as usize) < use_counts.len() {
-                use_counts[u as usize] += 1;
-            }
-        }
+    // Recompute liveness for DCE after simplifying both instructions and edges.
+    if crate::mir_rewrite::rewrite_mir(func, backend).is_err() {
+        return; // Invalid successor; never optimize using a partial CFG.
     }
 
-    // 2. Algebraic constant folding, copy propagation, and power-of-two strength reduction.
-    let mut global_consts: Vec<Option<KnownVal>> = vec![None; func.vreg_types.len()];
-    let mut global_copies: Vec<Option<u32>> = vec![None; func.vreg_types.len()];
-
-    for bb in &func.blocks {
-        let start = bb.start_inst as usize;
-        let end = start + bb.inst_len as usize;
-        // Track local reaching constants even for multi-def variables inside a basic block!
-        let mut local_consts: FxHashMap<u32, KnownVal> = FxHashMap::default();
-
-        for idx in start..end {
-            let mut inst = func.insts[idx];
-
-            // Propagate single-def SSA copies on operands driven strictly by `inline_uses()`.
-            let resolve_copy = |v: u32, copies: &[Option<u32>], defs: &[u32]| -> u32 {
-                let mut cur = v;
-                while (cur as usize) < copies.len() && defs[cur as usize] == 1 {
-                    if let Some(src) = copies[cur as usize] {
-                        if (src as usize) < defs.len() && defs[src as usize] == 1 {
-                            cur = src;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                cur
-            };
-
-            let (_, u_len) = inst.inline_uses();
-            if u_len >= 1 && inst.src0 != NO_VREG {
-                inst.src0 = resolve_copy(inst.src0, &global_copies, &def_counts);
-            }
-            if u_len >= 2 && inst.src1 != NO_VREG {
-                inst.src1 = resolve_copy(inst.src1, &global_copies, &def_counts);
-            }
-            if u_len >= 3 && inst.dst != NO_VREG {
-                // `SimdTernaryAcc` reads & writes `inst.dst`; never rewrite `inst.dst`!
-            }
-
-            let lookup_const =
-                |v: u32, g: &[Option<KnownVal>], l: &FxHashMap<u32, KnownVal>| -> Option<KnownVal> {
-                    l.get(&v)
-                        .copied()
-                        .or_else(|| g.get(v as usize).and_then(|x| *x))
-                };
-
-            let c0 = lookup_const(inst.src0, &global_consts, &local_consts);
-            let c1 = lookup_const(inst.src1, &global_consts, &local_consts);
-
-            // Try algebraic folding / strength reduction.
-            match inst.op {
-                MirOp::Copy => {
-                    if let Some(kv) = c0 {
-                        inst = match kv {
-                            KnownVal::Int(v) => MirInst::const_int(inst.dst, inst.ty, v),
-                            KnownVal::F32(f) => MirInst {
-                                op: MirOp::ConstF32,
-                                ty: MirType::F32,
-                                aux: 0,
-                                dst: inst.dst,
-                                src0: f.to_bits(),
-                                src1: 0,
-                            },
-                            KnownVal::F64(d) => MirInst::const_f64(inst.dst, d),
-                        };
-                    }
-                }
-                MirOp::Neg => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, v.wrapping_neg());
-                    } else if let Some(KnownVal::F32(f)) = c0 {
-                        inst = MirInst {
-                            op: MirOp::ConstF32,
-                            ty: MirType::F32,
-                            aux: 0,
-                            dst: inst.dst,
-                            src0: (-f).to_bits(),
-                            src1: 0,
-                        };
-                    } else if let Some(KnownVal::F64(d)) = c0 {
-                        inst = MirInst::const_f64(inst.dst, -d);
-                    }
-                }
-                MirOp::SExt32To64 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, (v as i32) as i64);
-                    }
-                }
-                MirOp::ZExt32To64 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, (v as u32) as i64);
-                    }
-                }
-                MirOp::Trunc64To32 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        let out_v = if inst.ty == MirType::U32 {
-                            (v as u32) as i64
-                        } else {
-                            (v as i32) as i64
-                        };
-                        inst = MirInst::const_int(inst.dst, inst.ty, out_v);
-                    }
-                }
-                MirOp::SExt8 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, (v as i8) as i64);
-                    }
-                }
-                MirOp::ZExt8 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, (v as u8) as i64);
-                    }
-                }
-                MirOp::SExt16 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, (v as i16) as i64);
-                    }
-                }
-                MirOp::ZExt16 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        inst = MirInst::const_int(inst.dst, inst.ty, (v as u16) as i64);
-                    }
-                }
-                MirOp::F32ToF64 => {
-                    if let Some(KnownVal::F32(f)) = c0 {
-                        inst = MirInst::const_f64(inst.dst, f as f64);
-                    }
-                }
-                MirOp::F64ToF32 => {
-                    if let Some(KnownVal::F64(d)) = c0 {
-                        inst = MirInst {
-                            op: MirOp::ConstF32,
-                            ty: MirType::F32,
-                            aux: 0,
-                            dst: inst.dst,
-                            src0: (d as f32).to_bits(),
-                            src1: 0,
-                        };
-                    }
-                }
-                MirOp::SIToF64 => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        let d = if func.vreg_types[inst.src0 as usize].is_64bit() {
-                            v as f64
-                        } else {
-                            (v as i32) as f64
-                        };
-                        inst = MirInst::const_f64(inst.dst, d);
-                    }
-                }
-                MirOp::F64ToSI => {
-                    if let Some(KnownVal::F64(d)) = c0 {
-                        let v = if inst.ty.is_64bit() {
-                            d as i64
-                        } else {
-                            (d as i32) as i64
-                        };
-                        inst = MirInst::const_int(inst.dst, inst.ty, v);
-                    }
-                }
-                MirOp::BitIntrinsic => {
-                    if let Some(KnownVal::Int(v)) = c0 {
-                        let kind = BitIntrinsicKind::from_u16(inst.aux);
-                        inst = MirInst::const_int(inst.dst, inst.ty, kind.eval_const(v));
-                    }
-                }
-                MirOp::Add
-                | MirOp::Sub
-                | MirOp::Mul
-                | MirOp::SDiv
-                | MirOp::UDiv
-                | MirOp::SRem
-                | MirOp::URem
-                | MirOp::And
-                | MirOp::Or
-                | MirOp::Xor
-                | MirOp::Shl
-                | MirOp::AShr
-                | MirOp::LShr => {
-                    if let (Some(KnownVal::Int(a)), Some(KnownVal::Int(b))) = (c0, c1) {
-                        let folded = fold_int_binop(inst.op, inst.ty, a, b);
-                        if let Some(res) = folded {
-                            inst = MirInst::const_int(inst.dst, inst.ty, res);
-                        }
-                    } else if let (Some(KnownVal::F32(a)), Some(KnownVal::F32(b))) = (c0, c1) {
-                        let folded = match inst.op {
-                            MirOp::Add => Some(a + b),
-                            MirOp::Sub => Some(a - b),
-                            MirOp::Mul => Some(a * b),
-                            MirOp::SDiv | MirOp::UDiv => Some(a / b),
-                            _ => None,
-                        };
-                        if let Some(res) = folded {
-                            inst = MirInst {
-                                op: MirOp::ConstF32,
-                                ty: MirType::F32,
-                                aux: 0,
-                                dst: inst.dst,
-                                src0: res.to_bits(),
-                                src1: 0,
-                            };
-                        }
-                    } else if let (Some(KnownVal::F64(a)), Some(KnownVal::F64(b))) = (c0, c1) {
-                        let folded = match inst.op {
-                            MirOp::Add => Some(a + b),
-                            MirOp::Sub => Some(a - b),
-                            MirOp::Mul => Some(a * b),
-                            MirOp::SDiv | MirOp::UDiv => Some(a / b),
-                            _ => None,
-                        };
-                        if let Some(res) = folded {
-                            inst = MirInst::const_f64(inst.dst, res);
-                        }
-                    } else if !inst.ty.is_fp_or_simd() {
-                        // Algebraic identities & power-of-two strength reduction (`Mul -> Shl`, `UDiv -> LShr`, `URem -> And`)!
-                        match (inst.op, c0, c1) {
-                            (MirOp::Add, _, Some(KnownVal::Int(0)))
-                            | (MirOp::Sub, _, Some(KnownVal::Int(0)))
-                            | (MirOp::Or, _, Some(KnownVal::Int(0)))
-                            | (MirOp::Xor, _, Some(KnownVal::Int(0)))
-                            | (MirOp::Shl, _, Some(KnownVal::Int(0)))
-                            | (MirOp::AShr, _, Some(KnownVal::Int(0)))
-                            | (MirOp::LShr, _, Some(KnownVal::Int(0)))
-                            | (MirOp::Mul, _, Some(KnownVal::Int(1)))
-                            | (MirOp::SDiv, _, Some(KnownVal::Int(1)))
-                            | (MirOp::UDiv, _, Some(KnownVal::Int(1))) => {
-                                inst = MirInst {
-                                    op: MirOp::Copy,
-                                    ty: inst.ty,
-                                    aux: 0,
-                                    dst: inst.dst,
-                                    src0: inst.src0,
-                                    src1: 0,
-                                };
-                            }
-                            (MirOp::Add, Some(KnownVal::Int(0)), _)
-                            | (MirOp::Or, Some(KnownVal::Int(0)), _)
-                            | (MirOp::Xor, Some(KnownVal::Int(0)), _)
-                            | (MirOp::Mul, Some(KnownVal::Int(1)), _) => {
-                                inst = MirInst {
-                                    op: MirOp::Copy,
-                                    ty: inst.ty,
-                                    aux: 0,
-                                    dst: inst.dst,
-                                    src0: inst.src1,
-                                    src1: 0,
-                                };
-                            }
-                            (MirOp::Mul, _, Some(KnownVal::Int(0)))
-                            | (MirOp::Mul, Some(KnownVal::Int(0)), _)
-                            | (MirOp::And, _, Some(KnownVal::Int(0)))
-                            | (MirOp::And, Some(KnownVal::Int(0)), _)
-                            | (MirOp::SRem, _, Some(KnownVal::Int(1)))
-                            | (MirOp::URem, _, Some(KnownVal::Int(1))) => {
-                                inst = MirInst::const_int(inst.dst, inst.ty, 0);
-                            }
-                            (MirOp::Sub, _, _) | (MirOp::Xor, _, _) if inst.src0 == inst.src1 => {
-                                inst = MirInst::const_int(inst.dst, inst.ty, 0);
-                            }
-                            // Power-of-two `x * 2^k` -> `x << k`
-                            (MirOp::Mul, _, Some(KnownVal::Int(p)))
-                                if p > 1
-                                    && (p as u64).is_power_of_two()
-                                    && def_counts[inst.src1 as usize] == 1
-                                    && use_counts[inst.src1 as usize] == 1 =>
-                            {
-                                if let Some(d_idx) = const_def_idx[inst.src1 as usize] {
-                                    let shift = (p as u64).trailing_zeros() as i64;
-                                    let cty = func.insts[d_idx].ty;
-                                    func.insts[d_idx] = MirInst::const_int(inst.src1, cty, shift);
-                                    global_consts[inst.src1 as usize] = Some(KnownVal::Int(shift));
-                                    local_consts.insert(inst.src1, KnownVal::Int(shift));
-                                    inst.op = MirOp::Shl;
-                                }
-                            }
-                            // Power-of-two `2^k * x` -> `x << k`
-                            (MirOp::Mul, Some(KnownVal::Int(p)), _)
-                                if p > 1
-                                    && (p as u64).is_power_of_two()
-                                    && def_counts[inst.src0 as usize] == 1
-                                    && use_counts[inst.src0 as usize] == 1 =>
-                            {
-                                if let Some(d_idx) = const_def_idx[inst.src0 as usize] {
-                                    let shift = (p as u64).trailing_zeros() as i64;
-                                    let c_vreg = inst.src0;
-                                    let x_vreg = inst.src1;
-                                    let cty = func.insts[d_idx].ty;
-                                    func.insts[d_idx] = MirInst::const_int(c_vreg, cty, shift);
-                                    global_consts[c_vreg as usize] = Some(KnownVal::Int(shift));
-                                    local_consts.insert(c_vreg, KnownVal::Int(shift));
-                                    inst.op = MirOp::Shl;
-                                    inst.src0 = x_vreg;
-                                    inst.src1 = c_vreg;
-                                }
-                            }
-                            // Unsigned power-of-two `x / 2^k` -> `x >> k` (`LShr`)
-                            (MirOp::UDiv, _, Some(KnownVal::Int(p)))
-                                if p > 1
-                                    && (p as u64).is_power_of_two()
-                                    && def_counts[inst.src1 as usize] == 1
-                                    && use_counts[inst.src1 as usize] == 1 =>
-                            {
-                                if let Some(d_idx) = const_def_idx[inst.src1 as usize] {
-                                    let shift = (p as u64).trailing_zeros() as i64;
-                                    let cty = func.insts[d_idx].ty;
-                                    func.insts[d_idx] = MirInst::const_int(inst.src1, cty, shift);
-                                    global_consts[inst.src1 as usize] = Some(KnownVal::Int(shift));
-                                    local_consts.insert(inst.src1, KnownVal::Int(shift));
-                                    inst.op = MirOp::LShr;
-                                }
-                            }
-                            // Unsigned power-of-two `x % 2^k` -> `x & (2^k - 1)`
-                            (MirOp::URem, _, Some(KnownVal::Int(p)))
-                                if p > 1
-                                    && (p as u64).is_power_of_two()
-                                    && def_counts[inst.src1 as usize] == 1
-                                    && use_counts[inst.src1 as usize] == 1 =>
-                            {
-                                if let Some(d_idx) = const_def_idx[inst.src1 as usize] {
-                                    let mask = p - 1;
-                                    let cty = func.insts[d_idx].ty;
-                                    func.insts[d_idx] = MirInst::const_int(inst.src1, cty, mask);
-                                    global_consts[inst.src1 as usize] = Some(KnownVal::Int(mask));
-                                    local_consts.insert(inst.src1, KnownVal::Int(mask));
-                                    inst.op = MirOp::And;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                MirOp::Cmp => {
-                    let cond = MirCond::from_u16(inst.aux);
-                    let lty = func.vreg_types[inst.src0 as usize];
-                    if let (Some(KnownVal::Int(a)), Some(KnownVal::Int(b))) = (c0, c1) {
-                        let res = eval_int_cmp(cond, lty.is_64bit(), a, b);
-                        inst = MirInst::const_int(inst.dst, MirType::I32, i64::from(res));
-                    } else if let (Some(KnownVal::F64(a)), Some(KnownVal::F64(b))) = (c0, c1) {
-                        let res = match cond {
-                            MirCond::Eq => a == b,
-                            MirCond::Ne => a != b,
-                            MirCond::SLt | MirCond::ULt => a < b,
-                            MirCond::SLe | MirCond::ULe => a <= b,
-                            MirCond::SGt | MirCond::UGt => a > b,
-                            MirCond::SGe | MirCond::UGe => a >= b,
-                        };
-                        inst = MirInst::const_int(inst.dst, MirType::I32, i64::from(res));
-                    }
-                }
-                _ => {}
-            }
-
-            // Record known constants / SSA copy definitions.
-            if inst.dst != NO_VREG {
-                local_consts.remove(&inst.dst);
-                match inst.op {
-                    MirOp::ConstInt => {
-                        let kv = KnownVal::Int(inst.const_int_val());
-                        local_consts.insert(inst.dst, kv);
-                        if def_counts[inst.dst as usize] == 1 {
-                            global_consts[inst.dst as usize] = Some(kv);
-                        }
-                    }
-                    MirOp::ConstF32 => {
-                        let kv = KnownVal::F32(f32::from_bits(inst.src0));
-                        local_consts.insert(inst.dst, kv);
-                        if def_counts[inst.dst as usize] == 1 {
-                            global_consts[inst.dst as usize] = Some(kv);
-                        }
-                    }
-                    MirOp::ConstF64 => {
-                        let kv = KnownVal::F64(inst.const_f64_val());
-                        local_consts.insert(inst.dst, kv);
-                        if def_counts[inst.dst as usize] == 1 {
-                            global_consts[inst.dst as usize] = Some(kv);
-                        }
-                    }
-                    MirOp::Copy => {
-                        // A same-width cast can change signedness (notably for PTX comparisons).
-                        if def_counts[inst.dst as usize] == 1
-                            && def_counts[inst.src0 as usize] == 1
-                            && func.vreg_types[inst.dst as usize]
-                                == func.vreg_types[inst.src0 as usize]
-                        {
-                            global_copies[inst.dst as usize] = Some(inst.src0);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            func.insts[idx] = inst;
-        }
-    }
-
-    // 2b. Intra-block destination coalescing (`t = op(...); var = Copy(t)` -> `var = op(...)`)
+    // 2. Intra-block destination coalescing (`t = op(...); var = Copy(t)` -> `var = op(...)`)
     // when `t` is a single-def, single-use temporary of identical `MirType`!
     let mut coal_defs = vec![0u32; func.vreg_types.len()];
     let mut coal_uses = vec![0u32; func.vreg_types.len()];
+    let mut wide_uses = VRegBitSet::empty();
     for inst in &func.insts {
         if inst.dst != NO_VREG {
             coal_defs[inst.dst as usize] += 1;
         }
         let (u_arr, u_len) = inst.inline_uses();
-        for &u in &u_arr[..u_len] {
+        for (pos, &u) in u_arr[..u_len].iter().enumerate() {
             coal_uses[u as usize] += 1;
+            if matches!(func.exec_space, ExecSpace::Host | ExecSpace::HostDevice)
+                && reads_full_word(func, *inst, pos)
+            {
+                wide_uses.set(u as usize);
+            }
+        }
+    }
+    // Both host emitters omit a same-register move (also possible when
+    // both values spill to a scratch register). OR w,w forces the 32-bit
+    // write even for a self-copy. Do this before coalescing: a Param or
+    // opaque call can leave arbitrary bits above bit 31.
+    if wide_uses != VRegBitSet::empty() {
+        for i in &mut func.insts {
+            if i.dst == NO_VREG
+                || i.ty.is_64bit()
+                || i.ty.is_fp_or_simd()
+                || !wide_uses.contains(i.dst as usize)
+            {
+                continue;
+            }
+            match i.op {
+                MirOp::Copy | MirOp::Trunc64To32 => {
+                    i.op = MirOp::Or;
+                    i.src1 = i.src0;
+                    coal_uses[i.src0 as usize] += 1;
+                }
+                // AArch64 immediate folding can bypass the W-register write.
+                MirOp::ConstInt => i.src1 = 0,
+                _ => {}
+            }
         }
     }
     for bb in &func.blocks {
@@ -1668,6 +1309,7 @@ pub fn optimize_and_analyze_mir_func<B: ComputeBackend>(func: &mut MirFunc, back
             let nxt = func.insts[idx + 1];
             if nxt.op == MirOp::Copy
                 && cur.dst != NO_VREG
+                && cur.inline_uses().1 < 3 // do not retarget a read/write destination
                 && nxt.src0 == cur.dst
                 && cur.ty == nxt.ty
                 && func.vreg_types[cur.dst as usize] == func.vreg_types[nxt.dst as usize]
@@ -2026,119 +1668,5 @@ pub fn compute_mir_liveness<B: ComputeBackend>(func: &MirFunc, backend: &B) -> M
         block_live_in,
         block_live_out,
         inst_live_out,
-    }
-}
-
-fn fold_int_binop(op: MirOp, ty: MirType, a: i64, b: i64) -> Option<i64> {
-    let is32 = !ty.is_64bit();
-    let wrap = |v: i64| -> i64 {
-        if ty == MirType::U32 {
-            (v as u32) as i64
-        } else if is32 {
-            (v as i32) as i64
-        } else {
-            v
-        }
-    };
-    let res = match op {
-        MirOp::Add => a.wrapping_add(b),
-        MirOp::Sub => a.wrapping_sub(b),
-        MirOp::Mul => a.wrapping_mul(b),
-        MirOp::SDiv => {
-            if b == 0 {
-                return None;
-            }
-            if is32 {
-                ((a as i32).wrapping_div(b as i32)) as i64
-            } else {
-                a.wrapping_div(b)
-            }
-        }
-        MirOp::UDiv => {
-            if b == 0 {
-                return None;
-            }
-            if is32 {
-                ((a as u32).wrapping_div(b as u32)) as i64
-            } else {
-                ((a as u64).wrapping_div(b as u64)) as i64
-            }
-        }
-        MirOp::SRem => {
-            if b == 0 {
-                return None;
-            }
-            if is32 {
-                ((a as i32).wrapping_rem(b as i32)) as i64
-            } else {
-                a.wrapping_rem(b)
-            }
-        }
-        MirOp::URem => {
-            if b == 0 {
-                return None;
-            }
-            if is32 {
-                ((a as u32).wrapping_rem(b as u32)) as i64
-            } else {
-                ((a as u64).wrapping_rem(b as u64)) as i64
-            }
-        }
-        MirOp::And => a & b,
-        MirOp::Or => a | b,
-        MirOp::Xor => a ^ b,
-        MirOp::Shl => {
-            if is32 {
-                a.wrapping_shl((b & 31) as u32)
-            } else {
-                a.wrapping_shl((b & 63) as u32)
-            }
-        }
-        MirOp::AShr => {
-            if is32 {
-                ((a as i32).wrapping_shr((b & 31) as u32)) as i64
-            } else {
-                a.wrapping_shr((b & 63) as u32)
-            }
-        }
-        MirOp::LShr => {
-            if is32 {
-                ((a as u32).wrapping_shr((b & 31) as u32)) as i64
-            } else {
-                ((a as u64).wrapping_shr((b & 63) as u32)) as i64
-            }
-        }
-        _ => return None,
-    };
-    Some(wrap(res))
-}
-
-fn eval_int_cmp(cond: MirCond, is64: bool, a: i64, b: i64) -> bool {
-    if is64 {
-        match cond {
-            MirCond::Eq => a == b,
-            MirCond::Ne => a != b,
-            MirCond::SLt => a < b,
-            MirCond::SLe => a <= b,
-            MirCond::SGt => a > b,
-            MirCond::SGe => a >= b,
-            MirCond::ULt => (a as u64) < (b as u64),
-            MirCond::ULe => (a as u64) <= (b as u64),
-            MirCond::UGt => (a as u64) > (b as u64),
-            MirCond::UGe => (a as u64) >= (b as u64),
-        }
-    } else {
-        match cond {
-            MirCond::Eq => (a as u32) == (b as u32),
-            MirCond::Ne => (a as u32) != (b as u32),
-            MirCond::SLt => (a as i32) < (b as i32),
-            MirCond::SLe => (a as i32) <= (b as i32),
-            MirCond::SGt => (a as i32) > (b as i32),
-            MirCond::SGe => (a as i32) >= (b as i32),
-            MirCond::ULt => (a as u32) < (b as u32),
-            MirCond::ULe => (a as u32) <= (b as u32),
-            MirCond::UGt => (a as u32) > (b as u32),
-            MirCond::UGe => (a as u32) >= (b as u32),
-        }
     }
 }

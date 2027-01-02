@@ -75,6 +75,10 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
     // their new IDs are dense in selection order, followed by any imports.
     let mut seen = FxHashSet::default();
     let selected: Vec<_> = decls.iter().copied().filter(|&d| seen.insert(d)).collect();
+    // Evaluate static data in the original typed arena. Desugaring
+    // bitfields into memory and local algebraic simplification may otherwise
+    // obscure subobjects or discard a diagnostic (e.g. (1 / 0) * 0).
+    let source = Context { types, arena, target };
     let (arena, roots) = NanopassPipeline::new()
         .add_pass(OwnedDesugarTransparentUnionPass)
         .add_pass(OwnedDesugarCompoundOpPass)
@@ -136,7 +140,7 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
             (*prev, *strength) = (id, rank);
         }
     }
-    for id in roots {
+    for (&original, id) in selected.iter().zip(roots) {
         let decl = arena.decl(id);
         let (name, linkage) = match *decl {
             CirDecl::Function { name, linkage, .. } | CirDecl::GlobalVar { name, linkage, .. } => {
@@ -160,8 +164,8 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
             mir.weak_externs.insert(name.into());
         }
         match decl {
-            CirDecl::GlobalVar { .. } => cx.global(
-                decl,
+            CirDecl::GlobalVar { .. } => source.global(
+                source.arena.decl(original),
                 name.into(),
                 linkage,
                 strength == 0,

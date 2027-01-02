@@ -28,8 +28,8 @@ impl<'a> Object<'a> {
 }
 
 // InitList designators are not BitfieldAccess expressions. For these alone,
-// scatter the checked initializer's low bits into the zeroed record. Share the
-// exact byte fragments for link-time bytes and runtime stores; never touch a
+// scatter the checked initializer's low bits into the zeroed record at runtime.
+// Like CirConstEval, start at the actual lsb byte; never touch a
 // neighboring C11 memory location, even for 64 bits at bit offset seven.
 struct Fragment {
     byte: u64,
@@ -253,9 +253,22 @@ impl<'a> Context<'a> {
         let mut bytes = Vec::new();
         let mut relocs = Vec::new();
         if let Some(expr) = init {
-            bytes.resize(size as usize, 0);
-            self.static_init(Object::new(ty, 0), expr, &mut bytes, &mut relocs, literals)
+            use gpucc_cir::{CirConstEval, CirRelocTarget};
+            let data = CirConstEval::new(self.types, self.arena)
+                .eval_initializer(ty, expr)
                 .map_err(|e| format!("initializer of {name}: {e}"))?;
+            bytes = data.bytes;
+            for r in data.relocs {
+                let symbol = match r.target {
+                    CirRelocTarget::Global(id) => self.name(id).into(),
+                    CirRelocTarget::StringLit(id) => literals.named(self.arena, id),
+                };
+                relocs.push(DataReloc {
+                    offset: r.offset,
+                    symbol,
+                    addend: r.addend,
+                });
+            }
         }
         if addr_space == AddrSpace::Constant {
             if is_tls || !relocs.is_empty() {
@@ -298,189 +311,5 @@ impl<'a> Context<'a> {
             relocs,
         });
         Ok(())
-    }
-
-    fn static_init(
-        self,
-        obj: Object<'a>,
-        expr: ExprId,
-        bytes: &mut [u8],
-        relocs: &mut Vec<DataReloc>,
-        literals: &mut Literals,
-    ) -> Result<()> {
-        let ty = obj.ty;
-        let off = obj.offset as usize;
-        let size = self.size(ty)? as usize;
-        let node = self.arena.expr(expr);
-        if let Some(b) = obj.bit {
-            let value = self.integer(expr)?;
-            for f in fragments(b, size as u32) {
-                let byte = bytes
-                    .get_mut(off + f.byte as usize)
-                    .ok_or("bitfield outside initializer")?;
-                let bits = ((value >> f.src_bit) as u8) << f.dst_bit;
-                *byte = (*byte & !f.mask) | (bits & f.mask);
-            }
-            return Ok(());
-        }
-        let dst = bytes
-            .get_mut(off..off + size)
-            .ok_or("initializer outside object")?;
-        match node.kind {
-            E::InitList { elems } => {
-                dst.fill(0);
-                for (mut sub, value) in self.items(ty, elems)? {
-                    sub.offset += obj.offset;
-                    self.static_init(sub, value, bytes, relocs, literals)?;
-                }
-            }
-            E::CompoundLiteral { init, .. } => {
-                self.static_init(obj, init, bytes, relocs, literals)?
-            }
-            E::ComplexMake { real, imag } => {
-                let elem = self
-                    .types
-                    .complex_element_ty(ty)
-                    .ok_or("complex initializer type")?;
-                self.static_init(Object::new(elem, obj.offset), real, bytes, relocs, literals)?;
-                self.static_init(
-                    Object::new(elem, obj.offset + self.types.size_of(elem)),
-                    imag,
-                    bytes,
-                    relocs,
-                    literals,
-                )?;
-            }
-            E::StringLit(id) if matches!(self.kind(ty), CirType::Array { .. }) => {
-                let src = self.arena.get_bytes(id);
-                let n = src.len().min(size);
-                dst[..n].copy_from_slice(&src[..n]);
-            }
-            E::Cast {
-                kind: CastKind::VectorSplat,
-                src,
-                ..
-            } => {
-                let CirType::Vector { elem, lanes } = self.kind(ty) else {
-                    return Err("non-vector splat".into());
-                };
-                for i in 0..u64::from(lanes) {
-                    self.static_init(
-                        Object::new(elem, obj.offset + i * self.types.size_of(elem)),
-                        src,
-                        bytes,
-                        relocs,
-                        literals,
-                    )?;
-                }
-            }
-            _ => {
-                dst.fill(0);
-                relocs.retain(|r| r.offset < obj.offset || r.offset >= obj.offset + size as u64);
-                if let Ok(raw) = self.integer(expr) {
-                    dst.copy_from_slice(raw.to_le_bytes().get(..size).ok_or("oversize literal")?);
-                } else if size == 8 {
-                    let (symbol, addend) = self.address(expr, literals, false)?;
-                    relocs.push(DataReloc {
-                        offset: obj.offset,
-                        symbol,
-                        addend,
-                    });
-                } else {
-                    return Err(format!("non-constant initializer: {:?}", node.kind));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn integer(self, expr: ExprId) -> Result<u128> {
-        match self.arena.expr(expr).kind {
-            E::IntLit(n) | E::FloatLit(n) => Ok(n),
-            E::BoolLit(v) => Ok(u128::from(v)),
-            E::NullPtrLit
-            | E::Cast {
-                kind: CastKind::NullToPointer,
-                ..
-            } => Ok(0),
-            E::Cast {
-                kind: CastKind::IntToPtr | CastKind::PtrToInt | CastKind::BitCast,
-                src,
-                ..
-            } => self.integer(src),
-            _ => Err("expected constant literal".into()),
-        }
-    }
-
-    // Do not turn the value of a pointer variable into its address. Only a
-    // function/array designator, a string, or an explicit & introduces a symbol.
-    fn address(self, id: ExprId, literals: &mut Literals, lvalue: bool) -> Result<(String, i64)> {
-        let e = self.arena.expr(id);
-        match e.kind {
-            E::StringLit(bytes) => Ok((literals.named(self.arena, bytes), 0)),
-            E::GlobalRef(d)
-                if lvalue
-                    || matches!(self.kind(e.ty), CirType::Func(_) | CirType::Array { .. }) =>
-            {
-                Ok((self.name(d).into(), 0))
-            }
-            E::Cast {
-                kind: CastKind::ArrayToPtrDecay | CastKind::FuncToPtrDecay,
-                src,
-                ..
-            }
-            | E::Unary {
-                op: UnaryOp::AddrOf,
-                operand: src,
-            } => self.address(src, literals, true),
-            E::Cast { src, .. } => self.address(src, literals, lvalue),
-            E::Unary {
-                op: UnaryOp::Deref,
-                operand,
-            } if lvalue => self.address(operand, literals, false),
-            E::MemberAccess {
-                base,
-                record,
-                field_idx,
-                is_arrow,
-            } if lvalue => {
-                let (name, off) = self.address(base, literals, !is_arrow)?;
-                let field = self.member(record, Member::Field(field_idx))?;
-                Ok((name, off.wrapping_add(field.offset as i64)))
-            }
-            E::Subscript { base, index } if lvalue => self.relative(base, index, false, literals),
-            E::Binary {
-                op: BinOp::Add,
-                lhs,
-                rhs,
-            } if self.pointee(self.arena.expr(rhs).ty).is_some() => {
-                self.relative(rhs, lhs, false, literals)
-            }
-            E::Binary {
-                op: op @ (BinOp::Add | BinOp::Sub),
-                lhs,
-                rhs,
-            } => self.relative(lhs, rhs, op == BinOp::Sub, literals),
-            _ => Err(format!("not a link-time address: {:?}", e.kind)),
-        }
-    }
-    fn relative(
-        self,
-        base: ExprId,
-        index: ExprId,
-        subtract: bool,
-        literals: &mut Literals,
-    ) -> Result<(String, i64)> {
-        let (name, off) = self.address(base, literals, false)?;
-        let stride = self.stride(self.arena.expr(base).ty)? as i64;
-        let delta = (self.integer(index)? as i64).wrapping_mul(stride);
-        Ok((
-            name,
-            if subtract {
-                off.wrapping_sub(delta)
-            } else {
-                off.wrapping_add(delta)
-            },
-        ))
     }
 }

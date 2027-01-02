@@ -10,8 +10,12 @@ use gpucc_codegen::regalloc::{
     CfgBlock, EhPadPolicy, FrameRequest, InstLivenessSpec, PhysLoc, StackSlotSpec,
     allocate_registers, analyze_cfg_liveness, plan_stack_frame,
 };
-use gpucc_codegen::rewrite::{IntWidth, RewriteInst, RewriteOp, rewrite_function};
+#[path = "../../gpucc-ir/tests/mir_test/mod.rs"]
+pub mod mir_test;
 use gpucc_ehframe::{CallSite, Handler, PrologueOffsets, parse_eh_frame};
+use gpucc_ir::mir::MirOp;
+use gpucc_ir::mir_rewrite::rewrite_mir;
+use mir_test::{function, int, op};
 
 #[derive(Clone, Debug)]
 struct SyntheticTemplateFunc {
@@ -46,12 +50,8 @@ fn compile_synthetic_function(
     let extra_chain = ((256 - idx) % 17) + 3;
     let scale_pow2 = 1i64 << ((func.template_arg % 4) as u32);
     let mut ssa = Vec::with_capacity(extra_chain + 8);
-    ssa.push(RewriteInst::def(
-        2,
-        IntWidth::I64,
-        RewriteOp::ConstInt(scale_pow2),
-    ));
-    ssa.push(RewriteInst::def(3, IntWidth::I64, RewriteOp::Mul(1, 2)));
+    ssa.push(int(2, scale_pow2));
+    ssa.push(op(3, MirOp::Mul, 1, 2));
     let mut cur_ptr = 0u32;
     let mut next_v = 4u32;
     for step in 0..extra_chain {
@@ -59,34 +59,21 @@ fn compile_synthetic_function(
         next_v += 1;
         let add_v = next_v;
         next_v += 1;
-        ssa.push(RewriteInst::def(
+        ssa.push(int(
             c_v,
-            IntWidth::I64,
-            RewriteOp::ConstInt(((step * 8) as i64) + (func.template_arg as i64 % 32)),
+            ((step * 8) as i64) + (func.template_arg as i64 % 32),
         ));
-        ssa.push(RewriteInst::def(
-            add_v,
-            IntWidth::I64,
-            RewriteOp::Add(cur_ptr, c_v),
-        ));
+        ssa.push(op(add_v, MirOp::Add, cur_ptr, c_v));
         cur_ptr = add_v;
     }
     let ptr_sum = next_v;
     next_v += 1;
     let load_dst = next_v;
     next_v += 1;
-    ssa.push(RewriteInst::def(
-        ptr_sum,
-        IntWidth::I64,
-        RewriteOp::Add(cur_ptr, 3),
-    ));
-    ssa.push(RewriteInst::def(
-        load_dst,
-        IntWidth::I64,
-        RewriteOp::load_ptr(ptr_sum, 8),
-    ));
-
-    let rewritten = rewrite_function(&ssa, next_v as usize, Some(isa));
+    ssa.push(op(ptr_sum, MirOp::Add, cur_ptr, 3));
+    ssa.push(op(load_dst, MirOp::Load, ptr_sum, 0));
+    let mut rewritten = function([ssa], next_v as usize);
+    rewrite_mir(&mut rewritten, &gpucc_algebra::SequentialBackend).unwrap();
 
     // Build CFG + liveness + register allocation + unified stack frame.
     let num_gprs = 6 + (func.template_arg % 8);
@@ -202,7 +189,7 @@ fn compile_synthetic_function(
     let call_off = code.len() as u32;
     let fingerprint = (rewritten.insts.len() as u32)
         .wrapping_mul(2654435761)
-        .wrapping_add(rewritten.stats.reassociations)
+        .wrapping_add(rewritten.vreg_types.len() as u32)
         .wrapping_add(reg_plan.spill_words * 17);
     code.extend_from_slice(&fingerprint.to_le_bytes());
     let call_len = 4u32;

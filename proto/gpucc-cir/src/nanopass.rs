@@ -27,6 +27,7 @@ use rustc_hash::FxHashMap;
 use crate::bidir::{
     common_arithmetic_type, convert_arithmetic, object_pointer_type, promoted_expr_type,
 };
+use crate::const_eval::{CirConstEval, CirConstVal as ConstVal};
 use crate::dialect::{
     AssignOp, BinOp, BuiltinId, BytesId, CastKind, CatchClause, CatchSlice, CirArena, CirDecl,
     CirExpr, CirExprKind, CirStmtKind, CirVar, CleanupAction, CleanupSlice, DeclId, ExprId,
@@ -1060,10 +1061,17 @@ fn copy_header(src: &CirArena, dst: &mut CirArena, decl: &CirDecl) -> CirDecl {
 }
 
 /// Pure read-only effect analysis: returns `true` if evaluating `id` may cause observable side
-/// effects (stores, pre/post inc/dec, impure calls/builtins, `va_arg`, `throw`, or volatile reads).
+/// effects (stores, pre/post inc/dec, impure calls/builtins, `va_arg`, `throw`, or volatile/atomic reads).
 pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId) -> bool {
+    let observable = |ty: CirTypeId| {
+        if !ty.is_known() {
+            return false;
+        }
+        let q = types.top_quals(ty);
+        q.is_volatile() || q.is_atomic()
+    };
     let expr = arena.expr(id);
-    if expr.ty.is_known() && types.top_quals(expr.ty).is_volatile() {
+    if observable(expr.ty) {
         return true;
     }
     match expr.kind {
@@ -1078,12 +1086,9 @@ pub fn expr_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: ExprId)
         | CirExprKind::AlignOfExpr(_)
         | CirExprKind::OffsetOf { .. } => false,
 
-        CirExprKind::VarRef(v) => {
-            let vty = arena.var(v).ty;
-            vty.is_known() && types.top_quals(vty).is_volatile()
-        }
+        CirExprKind::VarRef(v) => observable(arena.var(v).ty),
         CirExprKind::GlobalRef(d) => match arena.decl(d) {
-            CirDecl::GlobalVar { ty, .. } => ty.is_known() && types.top_quals(*ty).is_volatile(),
+            CirDecl::GlobalVar { ty, .. } => observable(*ty),
             CirDecl::Function { .. } => false,
         },
         CirExprKind::Cast { src, .. } => expr_has_side_effects(arena, types, src),
@@ -1215,371 +1220,48 @@ pub fn stmt_has_side_effects(arena: &CirArena, types: &CirTypeTable, id: StmtId)
 // Nanopass 1: `ConstFoldPass`
 // ================================================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum ConstVal {
-    Bool(bool),
-    Int { raw: u128, bits: u16, signed: bool },
-    F32(f32),
-    F64(f64),
-    C32([f32; 2]),
-    C64([f64; 2]),
-}
-
-impl ConstVal {
-    fn mask_for_bits(bits: u16) -> u128 {
-        if bits >= 128 {
-            u128::MAX
-        } else {
-            (1u128 << bits) - 1
-        }
-    }
-
-    fn new_int(raw: u128, bits: u16, signed: bool) -> Self {
-        Self::Int {
-            raw: raw & Self::mask_for_bits(bits),
-            bits,
-            signed,
-        }
-    }
-
-    fn to_signed_i128(raw: u128, bits: u16) -> i128 {
-        if bits >= 128 {
-            raw as i128
-        } else {
-            let masked = raw & Self::mask_for_bits(bits);
-            let sign_bit = 1u128 << (bits - 1);
-            if (masked & sign_bit) != 0 {
-                (masked | (!0u128 << bits)) as i128
-            } else {
-                masked as i128
-            }
-        }
-    }
-
-    // Do not round binary128 or x87 through a host double. Their bit-exact
-    // projections still fold directly in ConstFoldPass.
-    fn complex(parts: [Self; 2]) -> Option<Self> {
-        match parts {
-            [Self::F32(r), Self::F32(i)] => Some(Self::C32([r, i])),
-            [Self::F64(r), Self::F64(i)] => Some(Self::C64([r, i])),
-            _ => None,
-        }
-    }
-
-    fn components(self) -> Option<[Self; 2]> {
-        match self {
-            Self::C32(parts) => Some(parts.map(Self::F32)),
-            Self::C64(parts) => Some(parts.map(Self::F64)),
-            _ => None,
-        }
-    }
-
-    fn finite_float(self) -> bool {
-        match self {
-            Self::F32(x) => x.is_finite(),
-            Self::F64(x) => x.is_finite(),
-            _ => false,
-        }
-    }
-
-    fn as_truthy(self) -> bool {
-        match self {
-            Self::Bool(b) => b,
-            Self::Int { raw, bits, .. } => (raw & Self::mask_for_bits(bits)) != 0,
-            Self::F32(v) => v != 0.0,
-            Self::F64(v) => v != 0.0,
-            Self::C32([r, i]) => r != 0.0 || i != 0.0,
-            Self::C64([r, i]) => r != 0.0 || i != 0.0,
-        }
-    }
-
-    fn materialize(self, arena: &mut CirArena, ty: CirTypeId, span: Span) -> ExprId {
-        match self {
-            Self::C32(parts) => {
-                let [real, imag] = parts.map(|v| arena.f32_lit(v, span));
-                arena.prvalue(CirExprKind::ComplexMake { real, imag }, ty, span)
-            }
-            Self::C64(parts) => {
-                let [real, imag] = parts.map(|v| arena.f64_lit(v, span));
-                arena.prvalue(CirExprKind::ComplexMake { real, imag }, ty, span)
-            }
-            Self::Bool(b) if ty == CirTypeTable::BOOL => arena.bool_lit(b, span),
-            Self::Bool(b) => arena.uint_lit(u128::from(b), ty, span),
-            Self::Int { raw, .. } => arena.push_expr(CirExpr {
-                kind: CirExprKind::IntLit(raw),
-                ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            }),
-            Self::F32(v) => arena.push_expr(CirExpr {
-                kind: CirExprKind::FloatLit(u128::from(v.to_bits())),
-                ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            }),
-            Self::F64(v) => arena.push_expr(CirExpr {
-                kind: CirExprKind::FloatLit(u128::from(v.to_bits())),
-                ty,
-                value_cat: ValueCat::PRValue,
-                span,
-            }),
-        }
+// Keep the bottom-up folder local: symbolic or non-literal values are not
+// substituted into runtime code. All arithmetic and statement interpretation
+// (including overflow checks) goes through the same evaluator as constexpr.
+fn literal(arena: &CirArena, id: ExprId) -> bool {
+    match arena.expr(id).kind {
+        CirExprKind::IntLit(_) | CirExprKind::BoolLit(_) | CirExprKind::FloatLit(_) => true,
+        CirExprKind::ComplexMake { real, imag } => [real, imag]
+            .iter()
+            .all(|&v| matches!(arena.expr(v).kind, CirExprKind::FloatLit(_))),
+        _ => false,
     }
 }
 
-fn extract_const_val(arena: &CirArena, types: &CirTypeTable, id: ExprId) -> Option<ConstVal> {
-    let e = arena.expr(id);
-    if !e.ty.is_known() {
-        return None;
-    }
-    let u = types.non_ref_unqualified(e.ty);
-    match e.kind {
-        CirExprKind::ComplexMake { real, imag } => ConstVal::complex([
-            extract_const_val(arena, types, real)?,
-            extract_const_val(arena, types, imag)?,
-        ]),
-        CirExprKind::BoolLit(b) => Some(ConstVal::Bool(b)),
-        CirExprKind::IntLit(raw) => match *types.get(u) {
-            CirType::Bool => Some(ConstVal::Bool(raw != 0)),
-            CirType::Int { bits, signed } => Some(ConstVal::new_int(raw, bits, signed)),
-            CirType::Enum(eid) => {
-                let under = types.unqualified(types.enum_def(eid).underlying_ty);
-                if let CirType::Int { bits, signed } = *types.get(under) {
-                    Some(ConstVal::new_int(raw, bits, signed))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        },
-        CirExprKind::FloatLit(bits) => match *types.get(u) {
-            CirType::Float {
-                bits: 32,
-                format: FloatFormat::Ieee,
-            } => Some(ConstVal::F32(f32::from_bits(bits as u32))),
-            CirType::Float {
-                bits: 64,
-                format: FloatFormat::Ieee,
-            } => Some(ConstVal::F64(f64::from_bits(bits as u64))),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn eval_const_cast(val: ConstVal, kind: CastKind, types: &CirTypeTable, target_ty: CirTypeId) -> Option<ConstVal> {
-    let dst = types.non_ref_unqualified(target_ty);
-    match kind {
-        CastKind::LValueToRValue => Some(val),
-        CastKind::ToBool => Some(ConstVal::Bool(val.as_truthy())),
-        CastKind::IntegralExtend | CastKind::IntegralTrunc | CastKind::BitCast => {
-            match (*types.get(dst), val) {
-                (CirType::Bool, v) => Some(ConstVal::Bool(v.as_truthy())),
-                (
-                    CirType::Int {
-                        bits: dst_bits,
-                        signed: dst_signed,
-                    },
-                    ConstVal::Bool(b),
-                ) => Some(ConstVal::new_int(u128::from(b), dst_bits, dst_signed)),
-                (
-                    CirType::Int {
-                        bits: dst_bits,
-                        signed: dst_signed,
-                    },
-                    ConstVal::Int {
-                        raw,
-                        bits: src_bits,
-                        signed: src_signed,
-                    },
-                ) => {
-                    let extended = if kind == CastKind::IntegralExtend && src_signed {
-                        ConstVal::to_signed_i128(raw, src_bits) as u128
-                    } else {
-                        raw & ConstVal::mask_for_bits(src_bits)
-                    };
-                    Some(ConstVal::new_int(extended, dst_bits, dst_signed))
-                }
-                (
-                    CirType::Int {
-                        bits: 32,
-                        signed: dst_signed,
-                    },
-                    ConstVal::F32(f),
-                ) if kind == CastKind::BitCast => {
-                    Some(ConstVal::new_int(u128::from(f.to_bits()), 32, dst_signed))
-                }
-                (
-                    CirType::Float {
-                        bits: 32,
-                        format: FloatFormat::Ieee,
-                    },
-                    ConstVal::Int { raw, bits: 32, .. },
-                ) if kind == CastKind::BitCast => Some(ConstVal::F32(f32::from_bits(raw as u32))),
-                _ => None,
-            }
+fn materialize(
+    arena: &mut CirArena,
+    types: &CirTypeTable,
+    v: ConstVal,
+    ty: CirTypeId,
+    span: Span,
+) -> Option<ExprId> {
+    let kind = match v {
+        ConstVal::Bool(b) => CirExprKind::BoolLit(b),
+        ConstVal::Int { raw, .. } => CirExprKind::IntLit(raw),
+        ConstVal::F32(_) | ConstVal::F64(_) | ConstVal::F128(_) | ConstVal::FloatBits(_) => {
+            CirExprKind::FloatLit(v.raw_bits()?)
         }
-        CastKind::FloatExtend | CastKind::FloatTrunc => match (*types.get(dst), val) {
-            (
-                CirType::Float {
-                    bits: 64,
-                    format: FloatFormat::Ieee,
-                },
-                ConstVal::F32(f),
-            ) => Some(ConstVal::F64(f64::from(f))),
-            (
-                CirType::Float {
-                    bits: 32,
-                    format: FloatFormat::Ieee,
-                },
-                ConstVal::F64(d),
-            ) => Some(ConstVal::F32(d as f32)),
-            (
-                CirType::Float {
-                    bits: 32,
-                    format: FloatFormat::Ieee,
-                },
-                ConstVal::F32(f),
-            ) => Some(ConstVal::F32(f)),
-            (
-                CirType::Float {
-                    bits: 64,
-                    format: FloatFormat::Ieee,
-                },
-                ConstVal::F64(d),
-            ) => Some(ConstVal::F64(d)),
-            _ => None,
-        },
-        CastKind::IntToFloat => {
-            // Round once at the actual component precision, not via f64 for
-            // large integers being converted to float (including float _Complex).
-            let (as_f32, as_f64) = match val {
-                ConstVal::Bool(b) => (f32::from(u8::from(b)), f64::from(u8::from(b))),
-                ConstVal::Int {
-                    raw,
-                    bits,
-                    signed: true,
-                } => {
-                    let n = ConstVal::to_signed_i128(raw, bits);
-                    (n as f32, n as f64)
-                }
-                ConstVal::Int {
-                    raw,
-                    bits,
-                    signed: false,
-                } => {
-                    let n = raw & ConstVal::mask_for_bits(bits);
-                    (n as f32, n as f64)
-                }
-                _ => return None,
-            };
-            match dst {
-                CirTypeTable::F32 => Some(ConstVal::F32(as_f32)),
-                CirTypeTable::F64 => Some(ConstVal::F64(as_f64)),
-                _ => None,
-            }
+        ConstVal::Complex { real, imag } => {
+            let elem = types.complex_element_ty(ty)?;
+            let real = materialize(arena, types, *real, elem, span)?;
+            let imag = materialize(arena, types, *imag, elem, span)?;
+            CirExprKind::ComplexMake { real, imag }
         }
-        CastKind::FloatToInt => {
-            let f = match val {
-                ConstVal::F32(v) => f64::from(v),
-                ConstVal::F64(v) => v,
-                _ => return None,
-            };
-            if !f.is_finite() {
-                return None;
-            }
-            match *types.get(dst) {
-                CirType::Bool => Some(ConstVal::Bool(f != 0.0)),
-                CirType::Int {
-                    bits,
-                    signed: true,
-                } => {
-                    let t = f.trunc();
-                    if t < (i128::MIN as f64) || t >= (i128::MAX as f64) {
-                        return None;
-                    }
-                    let i = t as i128;
-                    if bits < 128 {
-                        let min = -(1i128 << (bits - 1));
-                        let max = (1i128 << (bits - 1)) - 1;
-                        if i < min || i > max {
-                            return None;
-                        }
-                    }
-                    Some(ConstVal::new_int(i as u128, bits, true))
-                }
-                CirType::Int {
-                    bits,
-                    signed: false,
-                } => {
-                    let t = f.trunc();
-                    if t < 0.0 || t >= (u128::MAX as f64) {
-                        return None;
-                    }
-                    let u = t as u128;
-                    if bits < 128 && u > ConstVal::mask_for_bits(bits) {
-                        return None;
-                    }
-                    Some(ConstVal::new_int(u, bits, false))
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn eval_const_unary(op: UnaryOp, val: ConstVal) -> Option<ConstVal> {
-    match (op, val) {
-        (UnaryOp::Plus, v) => Some(v),
-        (UnaryOp::ComplexReal, v) => Some(v.components()?[0]),
-        (UnaryOp::ComplexImag, v) => Some(v.components()?[1]),
-        (UnaryOp::Neg, ConstVal::C32([r, i])) => Some(ConstVal::C32([-r, -i])),
-        (UnaryOp::Neg, ConstVal::C64([r, i])) => Some(ConstVal::C64([-r, -i])),
-        (UnaryOp::ComplexConj, ConstVal::C32([r, i])) => Some(ConstVal::C32([r, -i])),
-        (UnaryOp::ComplexConj, ConstVal::C64([r, i])) => Some(ConstVal::C64([r, -i])),
-        (
-            UnaryOp::Neg,
-            ConstVal::Int {
-                raw,
-                bits,
-                signed: true,
-            },
-        ) => {
-            let s = ConstVal::to_signed_i128(raw, bits);
-            let neg = s.checked_neg()?;
-            if bits < 128 {
-                let min = -(1i128 << (bits - 1));
-                let max = (1i128 << (bits - 1)) - 1;
-                if neg < min || neg > max {
-                    return None;
-                }
-            }
-            Some(ConstVal::new_int(neg as u128, bits, true))
-        }
-        (
-            UnaryOp::Neg,
-            ConstVal::Int {
-                raw,
-                bits,
-                signed: false,
-            },
-        ) => Some(ConstVal::new_int(raw.wrapping_neg(), bits, false)),
-        (UnaryOp::Neg, ConstVal::F32(f)) => Some(ConstVal::F32(-f)),
-        (UnaryOp::Neg, ConstVal::F64(d)) => Some(ConstVal::F64(-d)),
-        (UnaryOp::BitNot, ConstVal::Int { raw, bits, signed }) => {
-            Some(ConstVal::new_int(!raw, bits, signed))
-        }
-        (UnaryOp::LogicalNot, v) => Some(ConstVal::Bool(!v.as_truthy())),
-        _ => None,
-    }
+        _ => return None,
+    };
+    Some(arena.prvalue(kind, ty, span))
 }
 
 /// The same component arithmetic is interpreted by the constant folder and
 /// emitted as scalar CIR during lowering. Division first scales both operands
 /// by max(|c|,|d|), so c²+d² cannot spuriously overflow or round to zero for
 /// a finite nonzero divisor. `binary` can decline unsafe constant operations.
-fn complex_arithmetic<T: Copy>(
+pub(crate) fn complex_arithmetic<T: Copy>(
     op: BinOp,
     [mut a, mut b]: [T; 2],
     [mut c, mut d]: [T; 2],
@@ -1620,421 +1302,6 @@ fn complex_arithmetic<T: Copy>(
         }
         _ => None,
     }
-}
-
-fn eval_const_binary(
-    op: BinOp,
-    lhs: ConstVal,
-    rhs: ConstVal,
-    types: &CirTypeTable,
-    res_ty: CirTypeId,
-) -> Option<ConstVal> {
-    let wrap_cmp = |b: bool| -> Option<ConstVal> {
-        let u = types.non_ref_unqualified(res_ty);
-        match *types.get(u) {
-            CirType::Bool => Some(ConstVal::Bool(b)),
-            CirType::Int { bits, signed } => Some(ConstVal::new_int(u128::from(b), bits, signed)),
-            _ => Some(ConstVal::Bool(b)),
-        }
-    };
-
-    if matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr) {
-        let res = match op {
-            BinOp::LogicalAnd => lhs.as_truthy() && rhs.as_truthy(),
-            BinOp::LogicalOr => lhs.as_truthy() || rhs.as_truthy(),
-            _ => unreachable!(),
-        };
-        return wrap_cmp(res);
-    }
-    if op == BinOp::Comma {
-        return Some(rhs);
-    }
-
-    // C11 §6.5.5p5: without a specific IEC 60559 environment do not invent
-    // a result for division by zero, including in lowered complex LetTmps.
-    if op == BinOp::Div && !rhs.as_truthy() {
-        return None;
-    }
-    if let (Some(l), Some(r)) = (lhs.components(), rhs.components()) {
-        if matches!(op, BinOp::Eq | BinOp::Ne) {
-            return wrap_cmp((op == BinOp::Eq) == (l == r));
-        }
-        if !l.into_iter().chain(r).all(ConstVal::finite_float) {
-            return None;
-        }
-        let scale = match (lhs, rhs) {
-            (ConstVal::C32([a, b]), ConstVal::C32([c, d])) => {
-                let m = c.abs().max(d.abs());
-                let h = if c != 0.0
-                    && d != 0.0
-                    && m < 2.0
-                    && m * (f32::MAX / 2.0) < a.abs().max(b.abs())
-                {
-                    4.0
-                } else {
-                    1.0
-                };
-                (ConstVal::F32(m), ConstVal::F32(h))
-            }
-            (ConstVal::C64([a, b]), ConstVal::C64([c, d])) => {
-                let m = c.abs().max(d.abs());
-                let h = if c != 0.0
-                    && d != 0.0
-                    && m < 2.0
-                    && m * (f64::MAX / 2.0) < a.abs().max(b.abs())
-                {
-                    4.0
-                } else {
-                    1.0
-                };
-                (ConstVal::F64(m), ConstVal::F64(h))
-            }
-            _ => return None,
-        };
-        let elem = types.complex_element_ty(res_ty)?;
-        let parts = complex_arithmetic(op, l, r, Some(scale), |op, x, y| {
-            let v = eval_const_binary(op, x, y, types, elem)?;
-            v.finite_float().then_some(v)
-        })?;
-        return ConstVal::complex(parts);
-    }
-
-    match (lhs, rhs) {
-        (
-            ConstVal::Int {
-                raw: l_raw,
-                bits: l_bits,
-                signed: l_signed,
-            },
-            ConstVal::Int {
-                raw: r_raw,
-                bits: r_bits,
-                signed: r_signed,
-            },
-        ) => {
-            if matches!(op, BinOp::Shl | BinOp::Shr) {
-                let shift_amt = if r_signed {
-                    let rs = ConstVal::to_signed_i128(r_raw, r_bits);
-                    if rs < 0 || rs >= i128::from(l_bits) {
-                        return None;
-                    }
-                    rs as u32
-                } else {
-                    let ru = r_raw & ConstVal::mask_for_bits(r_bits);
-                    if ru >= u128::from(l_bits) {
-                        return None;
-                    }
-                    ru as u32
-                };
-                if op == BinOp::Shl {
-                    // Without a language-version flag, only fold signed shifts
-                    // defined even in ISO C11. Unsigned results wrap at l_bits.
-                    if l_signed && l_raw > (ConstVal::mask_for_bits(l_bits) >> 1) >> shift_amt {
-                        return None;
-                    }
-                    let shifted =
-                        (l_raw & ConstVal::mask_for_bits(l_bits)).checked_shl(shift_amt)?;
-                    return Some(ConstVal::new_int(shifted, l_bits, l_signed));
-                } else if l_signed {
-                    let ls = ConstVal::to_signed_i128(l_raw, l_bits);
-                    return Some(ConstVal::new_int((ls >> shift_amt) as u128, l_bits, true));
-                } else {
-                    let lu = l_raw & ConstVal::mask_for_bits(l_bits);
-                    return Some(ConstVal::new_int(lu >> shift_amt, l_bits, false));
-                }
-            }
-
-            if l_bits != r_bits || l_signed != r_signed {
-                return None;
-            }
-            let bits = l_bits;
-            if l_signed {
-                let l = ConstVal::to_signed_i128(l_raw, bits);
-                let r = ConstVal::to_signed_i128(r_raw, bits);
-                let check_range = |v: i128| -> Option<ConstVal> {
-                    if bits < 128 {
-                        let min = -(1i128 << (bits - 1));
-                        let max = (1i128 << (bits - 1)) - 1;
-                        if v < min || v > max {
-                            return None;
-                        }
-                    }
-                    Some(ConstVal::new_int(v as u128, bits, true))
-                };
-                match op {
-                    BinOp::Add => check_range(l.checked_add(r)?),
-                    BinOp::Sub => check_range(l.checked_sub(r)?),
-                    BinOp::Mul => check_range(l.checked_mul(r)?),
-                    BinOp::Div => check_range(l.checked_div(r)?),
-                    BinOp::Rem => {
-                        // C11 §6.5.5p6: `%` is also undefined if the quotient does
-                        // not fit the *source* type, even when i128 can hold it.
-                        if r == -1 && l_raw == 1u128 << (bits - 1) {
-                            return None;
-                        }
-                        check_range(l.checked_rem(r)?)
-                    }
-                    BinOp::BitAnd => Some(ConstVal::new_int(l_raw & r_raw, bits, true)),
-                    BinOp::BitOr => Some(ConstVal::new_int(l_raw | r_raw, bits, true)),
-                    BinOp::BitXor => Some(ConstVal::new_int(l_raw ^ r_raw, bits, true)),
-                    BinOp::Eq => wrap_cmp(l == r),
-                    BinOp::Ne => wrap_cmp(l != r),
-                    BinOp::Lt => wrap_cmp(l < r),
-                    BinOp::Le => wrap_cmp(l <= r),
-                    BinOp::Gt => wrap_cmp(l > r),
-                    BinOp::Ge => wrap_cmp(l >= r),
-                    _ => None,
-                }
-            } else {
-                let mask = ConstVal::mask_for_bits(bits);
-                let l = l_raw & mask;
-                let r = r_raw & mask;
-                match op {
-                    BinOp::Add => Some(ConstVal::new_int(l.wrapping_add(r), bits, false)),
-                    BinOp::Sub => Some(ConstVal::new_int(l.wrapping_sub(r), bits, false)),
-                    BinOp::Mul => Some(ConstVal::new_int(l.wrapping_mul(r), bits, false)),
-                    BinOp::Div => Some(ConstVal::new_int(l.checked_div(r)?, bits, false)),
-                    BinOp::Rem => Some(ConstVal::new_int(l.checked_rem(r)?, bits, false)),
-                    BinOp::BitAnd => Some(ConstVal::new_int(l & r, bits, false)),
-                    BinOp::BitOr => Some(ConstVal::new_int(l | r, bits, false)),
-                    BinOp::BitXor => Some(ConstVal::new_int(l ^ r, bits, false)),
-                    BinOp::Eq => wrap_cmp(l == r),
-                    BinOp::Ne => wrap_cmp(l != r),
-                    BinOp::Lt => wrap_cmp(l < r),
-                    BinOp::Le => wrap_cmp(l <= r),
-                    BinOp::Gt => wrap_cmp(l > r),
-                    BinOp::Ge => wrap_cmp(l >= r),
-                    _ => None,
-                }
-            }
-        }
-        (ConstVal::Bool(l), ConstVal::Bool(r)) => match op {
-            BinOp::Eq => wrap_cmp(l == r),
-            BinOp::Ne | BinOp::BitXor => wrap_cmp(l != r),
-            BinOp::BitAnd => Some(ConstVal::Bool(l && r)),
-            BinOp::BitOr => Some(ConstVal::Bool(l || r)),
-            _ => None,
-        },
-        (ConstVal::F32(l), ConstVal::F32(r)) => match op {
-            BinOp::Add => Some(ConstVal::F32(l + r)),
-            BinOp::Sub => Some(ConstVal::F32(l - r)),
-            BinOp::Mul => Some(ConstVal::F32(l * r)),
-            BinOp::Div => Some(ConstVal::F32(l / r)),
-            BinOp::Eq => wrap_cmp(l == r),
-            BinOp::Ne => wrap_cmp(l != r),
-            BinOp::Lt => wrap_cmp(l < r),
-            BinOp::Le => wrap_cmp(l <= r),
-            BinOp::Gt => wrap_cmp(l > r),
-            BinOp::Ge => wrap_cmp(l >= r),
-            _ => None,
-        },
-        (ConstVal::F64(l), ConstVal::F64(r)) => match op {
-            BinOp::Add => Some(ConstVal::F64(l + r)),
-            BinOp::Sub => Some(ConstVal::F64(l - r)),
-            BinOp::Mul => Some(ConstVal::F64(l * r)),
-            BinOp::Div => Some(ConstVal::F64(l / r)),
-            BinOp::Eq => wrap_cmp(l == r),
-            BinOp::Ne => wrap_cmp(l != r),
-            BinOp::Lt => wrap_cmp(l < r),
-            BinOp::Le => wrap_cmp(l <= r),
-            BinOp::Gt => wrap_cmp(l > r),
-            BinOp::Ge => wrap_cmp(l >= r),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Evaluate a hermetic statement expression or `LetTmp` in an isolated local
-/// variable map, returning `None` if any external state, cleanup, or impure
-/// operation is touched (guaranteeing **zero side-effect leakage**).
-fn try_eval_pure_expr(
-    arena: &CirArena,
-    types: &CirTypeTable,
-    result_expr: ExprId,
-) -> Option<ConstVal> {
-    struct LocalEvaluator<'a> {
-        arena: &'a CirArena,
-        types: &'a CirTypeTable,
-        locals: FxHashMap<VarId, Option<ConstVal>>,
-        fuel: u32,
-    }
-
-    impl<'a> LocalEvaluator<'a> {
-        fn step(&mut self) -> Option<()> {
-            if self.fuel == 0 {
-                return None;
-            }
-            self.fuel -= 1;
-            Some(())
-        }
-
-        fn exec_stmt(&mut self, sid: StmtId) -> Option<()> {
-            self.step()?;
-            match self.arena.stmt(sid).kind {
-                CirStmtKind::Scope { body, cleanups } => {
-                    if !cleanups.is_empty() {
-                        return None;
-                    }
-                    for &s in self.arena.get_stmt_slice(body) {
-                        self.exec_stmt(s)?;
-                    }
-                    Some(())
-                }
-                CirStmtKind::VarDecl { var, init } => {
-                    let vty = self.arena.var(var).ty;
-                    if vty.is_known() && self.types.top_quals(vty).is_volatile() {
-                        return None;
-                    }
-                    let val = match init {
-                        Some(e) => Some(self.eval_expr(e)?),
-                        None => None,
-                    };
-                    self.locals.insert(var, val);
-                    Some(())
-                }
-                CirStmtKind::Expr(e) => {
-                    let _ = self.eval_expr(e)?;
-                    Some(())
-                }
-                CirStmtKind::If {
-                    cond,
-                    then_branch,
-                    else_branch,
-                } => {
-                    let c = self.eval_expr(cond)?;
-                    if c.as_truthy() {
-                        self.exec_stmt(then_branch)
-                    } else if let Some(eb) = else_branch {
-                        self.exec_stmt(eb)
-                    } else {
-                        Some(())
-                    }
-                }
-                _ => None,
-            }
-        }
-
-        fn eval_expr(&mut self, eid: ExprId) -> Option<ConstVal> {
-            self.step()?;
-            if let Some(c) = extract_const_val(self.arena, self.types, eid) {
-                return Some(c);
-            }
-            let e = self.arena.expr(eid);
-            if e.ty.is_known() && self.types.top_quals(e.ty).is_volatile() {
-                return None;
-            }
-            match e.kind {
-                CirExprKind::VarRef(v) => self.locals.get(&v).and_then(|slot| *slot),
-                CirExprKind::ComplexMake { real, imag } => {
-                    ConstVal::complex([self.eval_expr(real)?, self.eval_expr(imag)?])
-                }
-                CirExprKind::Cast {
-                    kind,
-                    src,
-                    target_ty,
-                } => {
-                    let sv = self.eval_expr(src)?;
-                    eval_const_cast(sv, kind, self.types, target_ty)
-                }
-                CirExprKind::Unary { op, operand } => {
-                    let v = self.eval_expr(operand)?;
-                    eval_const_unary(op, v)
-                }
-                CirExprKind::Binary { op, lhs, rhs } => {
-                    if op == BinOp::LogicalAnd {
-                        let l = self.eval_expr(lhs)?;
-                        if !l.as_truthy() {
-                            return eval_const_binary(
-                                op,
-                                ConstVal::Bool(false),
-                                ConstVal::Bool(false),
-                                self.types,
-                                e.ty,
-                            );
-                        }
-                        let r = self.eval_expr(rhs)?;
-                        return eval_const_binary(op, l, r, self.types, e.ty);
-                    }
-                    if op == BinOp::LogicalOr {
-                        let l = self.eval_expr(lhs)?;
-                        if l.as_truthy() {
-                            return eval_const_binary(
-                                op,
-                                ConstVal::Bool(true),
-                                ConstVal::Bool(true),
-                                self.types,
-                                e.ty,
-                            );
-                        }
-                        let r = self.eval_expr(rhs)?;
-                        return eval_const_binary(op, l, r, self.types, e.ty);
-                    }
-                    let l = self.eval_expr(lhs)?;
-                    let r = self.eval_expr(rhs)?;
-                    eval_const_binary(op, l, r, self.types, e.ty)
-                }
-                CirExprKind::Select {
-                    cond,
-                    then_expr,
-                    else_expr,
-                } => {
-                    let c = self.eval_expr(cond)?;
-                    if c.as_truthy() {
-                        self.eval_expr(then_expr)
-                    } else {
-                        self.eval_expr(else_expr)
-                    }
-                }
-                CirExprKind::Assign {
-                    op: AssignOp::Assign,
-                    lhs,
-                    rhs,
-                } => {
-                    let CirExprKind::VarRef(v) = self.arena.expr(lhs).kind else {
-                        return None;
-                    };
-                    if !self.locals.contains_key(&v) {
-                        return None;
-                    }
-                    let rv = self.eval_expr(rhs)?;
-                    self.locals.insert(v, Some(rv));
-                    Some(rv)
-                }
-                CirExprKind::LetTmp {
-                    tmp_var,
-                    init,
-                    body,
-                } => {
-                    let iv = self.eval_expr(init)?;
-                    let previous = self.locals.insert(tmp_var, Some(iv));
-                    let result = self.eval_expr(body);
-                    if let Some(slot) = previous {
-                        self.locals.insert(tmp_var, slot);
-                    } else {
-                        self.locals.remove(&tmp_var);
-                    }
-                    result
-                }
-                CirExprKind::StmtExpr {
-                    body,
-                    result: Some(res),
-                } => {
-                    self.exec_stmt(body)?;
-                    self.eval_expr(res)
-                }
-                _ => None,
-            }
-        }
-    }
-
-    let mut ev = LocalEvaluator {
-        arena,
-        types,
-        locals: FxHashMap::default(),
-        fuel: 4096,
-    };
-    ev.eval_expr(result_expr)
 }
 
 /// Nanopass 1: Pure algebraic constant folding, `sizeof` / `alignof` / `offsetof` evaluation,
@@ -2109,26 +1376,15 @@ impl CirFolder for ConstFoldPass<'_> {
             return walked_id;
         }
 
-        match expr.kind {
-            CirExprKind::Cast {
-                kind,
-                src,
-                target_ty,
-            } => {
-                if let Some(sv) = extract_const_val(arena, self.types, src)
-                    && let Some(folded) = eval_const_cast(sv, kind, self.types, target_ty)
-                {
-                    return folded.materialize(arena, target_ty, expr.span);
-                }
-                walked_id
-            }
+        let cx = CirConstEval::new(self.types, arena)
+            .local()
+            .with_step_budget(4096);
+        let candidate = match expr.kind {
+            CirExprKind::Cast { src, .. } => literal(arena, src),
             CirExprKind::Unary { op, operand } => {
-                // This also works for x87/binary128. Never discard an impure
-                // initializer, even when only the other component is requested.
                 if matches!(op, UnaryOp::ComplexReal | UnaryOp::ComplexImag)
                     && let CirExprKind::ComplexMake { real, imag } = arena.expr(operand).kind
-                    && matches!(arena.expr(real).kind, CirExprKind::FloatLit(_))
-                    && matches!(arena.expr(imag).kind, CirExprKind::FloatLit(_))
+                    && literal(arena, operand)
                 {
                     return if op == UnaryOp::ComplexReal {
                         real
@@ -2136,67 +1392,33 @@ impl CirFolder for ConstFoldPass<'_> {
                         imag
                     };
                 }
-                if let Some(v) = extract_const_val(arena, self.types, operand)
-                    && let Some(folded) = eval_const_unary(op, v)
-                {
-                    return folded.materialize(arena, expr.ty, expr.span);
-                }
-                walked_id
+                literal(arena, operand)
             }
             CirExprKind::Binary { op, lhs, rhs } => {
-                let lc = extract_const_val(arena, self.types, lhs);
-                let rc = extract_const_val(arena, self.types, rhs);
-
-                // Short-circuit `&&` and `||`: dead RHS is NEVER evaluated in C/C++, so folding
-                // `false && side_effect()` -> `false` and `true || side_effect()` -> `true` is exact!
-                if op == BinOp::LogicalAnd
-                    && let Some(lv) = lc
-                    && !lv.as_truthy()
-                {
-                    return eval_const_binary(
-                        op,
-                        ConstVal::Bool(false),
-                        ConstVal::Bool(false),
-                        self.types,
-                        expr.ty,
-                    )
-                    .unwrap()
-                    .materialize(arena, expr.ty, expr.span);
-                }
-                if op == BinOp::LogicalOr
-                    && let Some(lv) = lc
-                    && lv.as_truthy()
-                {
-                    return eval_const_binary(
-                        op,
-                        ConstVal::Bool(true),
-                        ConstVal::Bool(true),
-                        self.types,
-                        expr.ty,
-                    )
-                    .unwrap()
-                    .materialize(arena, expr.ty, expr.span);
-                }
-
-                // Comma operator `(pure_const, rhs) -> rhs` ONLY when `lhs` has zero side effects!
+                literal(arena, lhs)
+                    && (literal(arena, rhs) || matches!(op, BinOp::LogicalAnd | BinOp::LogicalOr))
+            }
+            CirExprKind::StmtExpr {
+                result: Some(_), ..
+            }
+            | CirExprKind::LetTmp { .. } => expr.value_cat == ValueCat::PRValue,
+            _ => false,
+        };
+        if candidate
+            && let Ok(v) = cx.eval_expr(walked_id)
+            && let Some(out) = materialize(arena, self.types, v, expr.ty, expr.span)
+        {
+            return out;
+        }
+        match expr.kind {
+            CirExprKind::Binary { op, lhs, rhs } => {
                 if op == BinOp::Comma && !expr_has_side_effects(arena, self.types, lhs) {
                     return rhs;
                 }
-
-                if let (Some(lv), Some(rv)) = (lc, rc)
-                    && let Some(folded) = eval_const_binary(op, lv, rv, self.types, expr.ty)
-                {
-                    return folded.materialize(arena, expr.ty, expr.span);
-                }
-
-                // Side-effect-safe integer algebraic identities.
-                let is_int_zero = |c: Option<ConstVal>| {
-                    matches!(c, Some(ConstVal::Int { raw: 0, .. }))
-                };
-                let is_int_one = |c: Option<ConstVal>| {
-                    matches!(c, Some(ConstVal::Int { raw: 1, .. }))
-                };
-
+                let lc = arena.expr(lhs).kind;
+                let rc = arena.expr(rhs).kind;
+                let is_int_zero = |c| matches!(c, CirExprKind::IntLit(0));
+                let is_int_one = |c| matches!(c, CirExprKind::IntLit(1));
                 if arena.expr(lhs).ty == expr.ty && arena.expr(rhs).ty == expr.ty {
                     match op {
                         BinOp::Add | BinOp::BitOr | BinOp::BitXor if is_int_zero(rc) => return lhs,
@@ -2206,12 +1428,14 @@ impl CirFolder for ConstFoldPass<'_> {
                         BinOp::Mul if is_int_one(lc) => return rhs,
                         // `x * 0 -> 0` and `x & 0 -> 0` ONLY when the discarded operand is pure!
                         BinOp::Mul | BinOp::BitAnd
-                            if is_int_zero(rc) && !expr_has_side_effects(arena, self.types, lhs) =>
+                            if is_int_zero(rc)
+                                && !expr_has_side_effects(arena, self.types, lhs) =>
                         {
                             return rhs;
                         }
                         BinOp::Mul | BinOp::BitAnd
-                            if is_int_zero(lc) && !expr_has_side_effects(arena, self.types, rhs) =>
+                            if is_int_zero(lc)
+                                && !expr_has_side_effects(arena, self.types, rhs) =>
                         {
                             return lhs;
                         }
@@ -2225,21 +1449,13 @@ impl CirFolder for ConstFoldPass<'_> {
                 cond,
                 then_expr,
                 else_expr,
-            } => {
-                // Short-circuit ternary `cond ? a : b`: the unselected branch is unevaluated at runtime.
-                if let Some(cv) = extract_const_val(arena, self.types, cond) {
-                    return if cv.as_truthy() { then_expr } else { else_expr };
-                }
-                walked_id
-            }
-            CirExprKind::StmtExpr {
-                result: Some(_), ..
-            }
-            | CirExprKind::LetTmp { .. }
-                if expr.value_cat == ValueCat::PRValue =>
-            {
-                if let Some(cv) = try_eval_pure_expr(arena, self.types, walked_id) {
-                    return cv.materialize(arena, expr.ty, expr.span);
+            } if literal(arena, cond) => {
+                if let Ok(c) = CirConstEval::new(self.types, arena)
+                    .local()
+                    .eval_expr(cond)
+                    .and_then(|v| v.truth())
+                {
+                    return if c { then_expr } else { else_expr };
                 }
                 walked_id
             }
@@ -2472,7 +1688,7 @@ impl<'a> DesugarCompoundOpPass<'a> {
                 let divisor = Self::max_abs(arena, r, elem, span);
                 let m_tmp = arena.fresh_temp_var("complex_scale", elem, span);
                 let m = arena.temp_value(m_tmp, span);
-                // Match eval_const_binary: leave headroom only if an addition
+                // Match CirConstEval: leave headroom only if an addition
                 // could overflow. For an axis divisor each sum has just one
                 // nonzero term. Even dividing by 1+i0 can otherwise round a
                 // subnormal component to zero before multiplying back by 4.

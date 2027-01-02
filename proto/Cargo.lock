@@ -224,7 +224,6 @@ version = "0.1.0"
 dependencies = [
  "gpucc-algebra",
  "gpucc-as",
- "gpucc-cir",
  "gpucc-driver",
  "gpucc-ehframe",
  "gpucc-fe",

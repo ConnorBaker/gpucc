@@ -426,3 +426,242 @@ fn mir_only_constant_registration_distinguishes_definitions_from_externs() {
         }
     }
 }
+
+#[test]
+fn known_bits_reach_real_c_cxx_and_device_emission() {
+    let host = "unsigned int masked(unsigned int x) { return ((x + 19u) - 19u) >> 24 & 255u; }";
+    for path in ["bits.c", "bits.cpp", "bits.cu"] {
+        let source = if path.ends_with(".cu") {
+            format!("__device__ {host}")
+        } else {
+            host.to_string()
+        };
+        let p = compile_pipeline(&[(path, &source)], &SequentialBackend)
+            .unwrap()
+            .into_mir_pipeline();
+        let (module, target) = if path.ends_with(".cu") {
+            (&p.split.device, TargetArch::Ptx)
+        } else {
+            (&p.split.host, TargetArch::AArch64)
+        };
+        let f = &module.funcs[0];
+        assert!(
+            f.insts.iter().any(|i| i.op == MirOp::LShr),
+            "{path} {:?}",
+            f.insts
+        );
+        assert!(
+            !f.insts
+                .iter()
+                .any(|i| matches!(i.op, MirOp::And | MirOp::Add | MirOp::Sub)),
+            "{path} {:?}",
+            f.insts
+        );
+        assert!(!emit_target_artifact(&p, target).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn folded_branch_keeps_call_unwind_state_in_both_liveness_sweeps_and_lsda() {
+    use gpucc_codegen::regalloc::analyze_mir_for_codegen;
+    use gpucc_ir::mir::{MirOp::*, MirType::*, optimize_and_analyze_mir_func};
+    let mut p = compile_pipeline(
+        &[(
+            "edge.c",
+            "extern int probe(void); int edge(int x) { return probe() + x; }",
+        )],
+        &SequentialBackend,
+    )
+    .unwrap()
+    .into_mir_pipeline();
+    let module = &mut p.split.host;
+    module.unwind_tables = true;
+    let f = &mut module.funcs[0];
+    f.stack_slots = vec![MirStackSlot { size: 8, align: 8 }; 2];
+    f.vreg_types = vec![I32, I64, I32];
+    let i = |op, ty, dst, src0, src1| MirInst {
+        op,
+        ty,
+        dst,
+        src0,
+        src1,
+        aux: 0,
+    };
+    let ret = |value| i(Ret, I32, NO_VREG, value, 0);
+    f.insts = vec![
+        i(Param, I32, 0, 0, 0),
+        MirInst::const_int(2, I32, 7),
+        i(Call, I32, 0, 0, 0),
+        MirInst::const_int(1, I64, 1 << 32),
+        MirInst {
+            aux: 2,
+            ..i(BrCond, Void, NO_VREG, 1, 1)
+        },
+        ret(2),
+        ret(0),
+        MirInst {
+            aux: 1,
+            ..i(EhPad, Void, NO_VREG, 0, 1)
+        },
+        ret(0),
+    ];
+    f.call_symbols = vec!["probe".into()];
+    f.blocks = vec![
+        MirBlock {
+            start_inst: 0,
+            inst_len: 5,
+            succs: vec![1, 2, 3],
+        },
+        MirBlock {
+            start_inst: 5,
+            inst_len: 1,
+            succs: vec![],
+        },
+        MirBlock {
+            start_inst: 6,
+            inst_len: 1,
+            succs: vec![],
+        },
+        MirBlock {
+            start_inst: 7,
+            inst_len: 2,
+            succs: vec![],
+        },
+    ];
+    optimize_and_analyze_mir_func(f, &SequentialBackend);
+    let f = &p.split.host.funcs[0];
+    assert_eq!(f.blocks[0].succs, [2, 3]);
+    assert_eq!(f.insts[2], i(Br, Void, NO_VREG, 2, 0));
+    let mut next = 0;
+    for bb in &f.blocks {
+        assert_eq!(bb.start_inst, next);
+        next += bb.inst_len;
+        let (term, prefix) = f.insts[bb.start_inst as usize..next as usize]
+            .split_last()
+            .unwrap();
+        assert!(term.is_terminator() && !prefix.iter().any(MirInst::is_terminator));
+    }
+    assert_eq!(next as usize, f.insts.len());
+    let live = compute_mir_liveness(f, &SequentialBackend);
+    let full = analyze_mir_liveness(f, &SequentialBackend);
+    assert_eq!(live.inst_live_out, full.inst_live_out);
+    assert!(live.inst_live_out[0].contains(0)); // old x if probe throws
+    assert!(!live.block_live_out[0].contains(2)); // dead branch only
+    for (target, isa) in TARGETS {
+        let (fast, fused) = analyze_mir_for_codegen(f, isa.isa_id(), None, &SequentialBackend);
+        assert_eq!(fast.block_live_in, live.block_live_in);
+        assert_eq!(fast.block_live_out, live.block_live_out);
+        assert!(!fused.contains(&true));
+        assert!(fast.intervals[0].is_some_and(|iv| iv.live_into_eh_pad && iv.crosses_call));
+        allocate_registers(isa, &fast)
+            .verify(isa, &fast, EhPadPolicy::CalleeSavedOrSpill)
+            .unwrap();
+        let object = emit_target_artifact(&p, target).unwrap();
+        let elf = common::parse_elf64(&object);
+        let lsda = elf.section(".gcc_except_table").unwrap();
+        let parsed = ParsedLsda::parse(&object[lsda.offset..lsda.offset + lsda.size]).unwrap();
+        let pad = parsed.call_sites[0].landing_pad as usize;
+        assert!((1..elf.section(".text.edge").unwrap().size).contains(&pad));
+    }
+}
+
+#[test]
+fn host_word_boundary_and_negative_immediate_survive_machine_emission() {
+    use gpucc_ir::mir::{MirOp::*, MirType::*, optimize_and_analyze_mir_func};
+    let mut p = compile_pipeline(
+        &[("word.c", "long word(long x) { return x; }")],
+        &SequentialBackend,
+    )
+    .unwrap()
+    .into_mir_pipeline();
+    let f = &mut p.split.host.funcs[0];
+    let i = |op, ty, dst, src0, src1| MirInst {
+        op,
+        ty,
+        dst,
+        src0,
+        src1,
+        aux: 0,
+    };
+    f.vreg_types = vec![I64, I32, I32, I64];
+    f.insts = vec![
+        i(Param, I64, 0, 0, 0),
+        MirInst::const_int(1, I32, 0),
+        i(Add, I32, 0, 0, 1),
+        MirInst::const_int(2, I32, -1),
+        i(Add, I64, 3, 0, 2),
+        i(Ret, I64, NO_VREG, 3, 0),
+    ];
+    f.blocks = vec![MirBlock {
+        start_inst: 0,
+        inst_len: f.insts.len() as u32,
+        succs: vec![],
+    }];
+    optimize_and_analyze_mir_func(f, &SequentialBackend);
+    for (target, _) in TARGETS {
+        let object = emit_target_artifact(&p, target).unwrap();
+        let elf = common::parse_elf64(&object);
+        let s = elf.section(".text.word").unwrap();
+        let text = &object[s.offset..s.offset + s.size];
+        match target {
+            TargetArch::AArch64 => {
+                // 32-bit ORR with two equal sources, not a no-op move.
+                assert!(text.chunks_exact(4).any(|word| {
+                    let insn = u32::from_le_bytes(word.try_into().unwrap());
+                    insn & 0xffe0_fc00 == 0x2a00_0000 && (insn >> 16) & 31 == (insn >> 5) & 31
+                }));
+                if let Some(gcc) = common::native_aarch64_gcc() {
+                    let dir = common::scratch_dir("word-boundary");
+                    let (obj, src) = (dir.join("word.o"), dir.join("main.c"));
+                    std::fs::write(&obj, object).unwrap();
+                    std::fs::write(&src, "extern unsigned long word(unsigned long); int main(void) { return word(0x1234567880000003UL) != 0x180000002UL; }").unwrap();
+                    let run = common::gcc_link_and_run(&gcc, &[&src, &obj], &[], &dir.join("word"));
+                    std::fs::remove_dir_all(dir).unwrap();
+                    assert_eq!(run.code, Some(0), "{}", run.stderr);
+                }
+            }
+            TargetArch::X86_64 => {
+                // orl %rN, %r10d performs the zero-extending write.
+                assert!(
+                    text.windows(3).any(|b| matches!(b[0], 0x41 | 0x45)
+                        && b[1] == 0x09
+                        && b[2] & 0xc7 == 0xc2)
+                );
+                assert!(text.windows(4).any(|b| b == [255; 4]));
+            }
+            TargetArch::Ptx => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn volatile_inline_asm_output_is_not_the_prior_constant() {
+    let src = r#"int changed(void) {
+        int x = 7;
+        asm volatile ("nop" : "+r"(x) : : "memory");
+        if (x == 7) return 11;
+        return 12;
+    }"#;
+    let p = compile_pipeline(&[("changed.c", src)], &SequentialBackend)
+        .unwrap()
+        .into_mir_pipeline();
+    let f = &p.split.host.funcs[0];
+    assert!(f.inline_asms[0].is_volatile);
+    let call = f
+        .insts
+        .iter()
+        .position(|i| {
+            i.op == MirOp::Call
+                && f.call_symbols[i.src0 as usize]
+                    .starts_with(gpucc_ir::cuda_abi::PTX_INLINE_ASM_PREFIX)
+        })
+        .unwrap();
+    assert!(
+        f.insts[call + 1..].iter().any(|i| i.op == MirOp::BrCond),
+        "{:?}",
+        f.insts
+    );
+    for (target, _) in TARGETS {
+        assert!(!emit_target_artifact(&p, target).unwrap().is_empty());
+    }
+}
