@@ -141,6 +141,7 @@ pub struct NgDriverInvocation {
     pub symbolic: SymbolicMode,
     pub build_id: BuildIdStyle,
     pub verbose_banner: Option<String>,
+    pub time_report: bool,
 }
 
 fn map_link_icf(icf: LinkIcfMode) -> IcfMode {
@@ -639,6 +640,7 @@ pub fn usage_banner() -> &'static str {
        --gc-sections / --no-gc-sections   Enable/disable frontier-BFS dead section GC (default: on)\n\
        --icf=<none|safe|all>              Enable 128-bit Merkle Identical Code Folding (default: safe)\n\
        -MMD / -MD / -MF <d> / -MQ <t>     Emit GCC/Ninja-compatible .d dependency files\n\
+       -ftime-report                      Print phase wall times to stderr (or GPUCC_TIME_REPORT=1)\n\
        --stats                            Print compile + zero-copy SealedMemfd link timings\n\
        --daemon                           Start resident warm HeaderCache + Vulkan 1.4 coalescer\n\
        --daemon-stop                      Gracefully stop resident daemon at --daemon-sock / $GPUCC_SOCKET\n"
@@ -651,6 +653,40 @@ pub fn expand_response_args_in_cwd(
     cwd: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     gpucc_driver::expand_response_args_in_cwd(raw_args, cwd).map_err(|e| e.to_string())
+}
+
+/// Consume this ng-only option from the *expanded* argv. The driver accepts
+/// unknown `-f` switches as inert pass-throughs; let it parse response files,
+/// option values, and the expand-response-params persona exactly once first.
+fn take_time_report(parsed: &mut ParsedCommand) -> bool {
+    let mut requested = std::env::var_os("GPUCC_TIME_REPORT").is_some_and(|v| v == "1");
+    if !parsed.expanded_cli_args.iter().any(|arg| arg == "-ftime-report") {
+        return requested;
+    }
+    let mut options = true;
+    let mut operand = false;
+    parsed.expanded_cli_args.retain(|arg| {
+        if operand || !options {
+            operand = false;
+            return true;
+        }
+        match arg.as_str() {
+            "--" => options = false,
+            "-ftime-report" => {
+                requested = true;
+                return false;
+            }
+            // A path, macro, depfile target, or forwarded argument may itself
+            // be named -ftime-report. It must survive daemon forwarding verbatim.
+            "-o" | "--output-file" | "-MF" | "-MT" | "-MQ" | "-I" | "-iquote" | "-isystem"
+            | "-idirafter" | "-include" | "--include" | "-D" | "-U" | "-L" | "-l" | "-B"
+            | "--ptxas" | "-Xcompiler" | "--compiler-options" | "-Xlinker" | "--linker-options"
+            | "-Xpreprocessor" | "-Xptxas" => operand = true,
+            _ => {}
+        }
+        true
+    });
+    requested
 }
 
 /// Parse a full multi-call driver `argv` (including `argv[0]`), returning either an early query
@@ -670,7 +706,7 @@ pub fn parse_driver_argv_with_env_and_cwd(
     env: &DriverEnv,
     cwd: Option<&Path>,
 ) -> Result<Result<NgDriverInvocation, DriverEarlyOutcome>, String> {
-    let parsed = match parse_driver_command_with_env_and_cwd(argv, env, cwd)
+    let mut parsed = match parse_driver_command_with_env_and_cwd(argv, env, cwd)
         .map_err(|e| e.to_string())?
     {
         DriverParseOutcome::ExpandResponseParams(expanded) => {
@@ -812,6 +848,7 @@ pub fn parse_driver_argv_with_env_and_cwd(
     let symbolic = map_link_symbolic(h.symbolic);
 
     Ok(Ok(NgDriverInvocation {
+        time_report: take_time_report(&mut parsed),
         parsed,
         icf,
         symbolic,
@@ -1172,6 +1209,7 @@ pub fn invocation_from_legacy_options(opts: &crate::NgBuildOptions) -> NgDriverI
     let symbolic = map_link_symbolic(parsed.hosted.symbolic);
 
     NgDriverInvocation {
+        time_report: take_time_report(&mut parsed),
         parsed,
         icf: opts.icf,
         symbolic,

@@ -20,7 +20,11 @@
 #![forbid(unsafe_code)]
 
 pub mod daemon;
+mod timing;
 pub mod toolchain;
+
+use timing::PhaseClock;
+pub use timing::PhaseTimings;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -28,7 +32,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -84,7 +87,7 @@ pub struct NgBuildOptions {
     pub print_stats: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NgBuildReport {
     pub output_path: PathBuf,
     pub compiled_source_tus: usize,
@@ -96,6 +99,8 @@ pub struct NgBuildReport {
     pub vfs_content_digests: Vec<ContentDigest128>,
     pub link_stats: Option<LinkStats>,
     pub total_wall_us: u64,
+    /// Populated even when the textual `-ftime-report` is disabled.
+    pub phase_timings: PhaseTimings,
 }
 
 pub(crate) fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArch, HostElfArch), String> {
@@ -107,6 +112,15 @@ pub(crate) fn map_host_targets(cli_target: CliTargetArch) -> Result<(IrTargetArc
             "direct `--target=spirv64` standalone codegen should use `gpucc-vk`; host/CUDA compilation expects `aarch64`, `x86_64`, or `nvptx64`".to_string(),
         ),
     }
+}
+
+fn effective_pic(parsed: &ParsedCommand) -> bool {
+    let h = &parsed.hosted;
+    let default_pic = !parsed.compile_only
+        && !parsed.preprocess_only
+        && !h.syntax_only
+        && (h.shared || h.pie_override == Some(true));
+    h.pic_override.unwrap_or(default_pic)
 }
 
 pub(crate) fn effective_gencode_specs(parsed: &ParsedCommand) -> Vec<GencodeSpec> {
@@ -353,6 +367,8 @@ pub(crate) struct PreprocessedTuEntry {
     pub(crate) raw_preproc_text: String,
     pub(crate) preproc_tokens: Option<PreprocTokenStream>,
     pub(crate) dep_includes: Vec<DepInclude>,
+    // Count before -E, -M and .S discard the expanded stream.
+    expanded_tokens: u64,
 }
 
 /// Shared ingestion for local and resident compilation. Only daemon clients supply a
@@ -397,6 +413,7 @@ impl TuPreprocessor<'_> {
             raw_preproc_text: String::new(),
             preproc_tokens: None,
             dep_includes: Vec::new(),
+            expanded_tokens: 0,
         };
         if !kind.needs_preproc() {
             tu.raw_preproc_text = std::str::from_utf8(&blob.bytes)
@@ -418,6 +435,7 @@ impl TuPreprocessor<'_> {
         let mut stream = Preprocessor::new(config, Arc::clone(self.cache))
             .preprocess_tokens_file(fs_path)
             .map_err(|e| format!("preprocessor error in `{}`: {e}", path.display()))?;
+        tu.expanded_tokens = stream.len() as u64;
         if parsed.depfile.enabled {
             tu.dep_includes = mapper.map_dep_includes(&stream.to_driver_dep_includes());
             if parsed.depfile.preprocess_only {
@@ -470,8 +488,13 @@ impl PreprocessedTuEntry {
         target: IrTargetArch,
         fe_opts: &FrontendOptions,
         backend: &B,
+        clock: &PhaseClock,
     ) -> Result<(MirPipeline, NormalizedIrSource), String> {
-        let (name, norm, map) = self.prepare(target)?;
+        let (name, norm, map) = {
+            let _norm = clock.token_norm.start();
+            self.prepare(target)?
+        };
+        let _frontend = clock.frontend_mir.start();
         let pipe = compile_pipeline_with_options(
             &[(name.as_str(), norm.source.as_str())],
             backend,
@@ -525,17 +548,20 @@ pub(crate) fn validate_single_tu_syntax<B: ComputeBackend>(
     ir_arch: IrTargetArch,
     fe_opts: &FrontendOptions,
     backend: &B,
+    clock: &PhaseClock,
 ) -> Result<(), String> {
     if tu.kind.is_assembly() {
+        let _asm = clock.inline_asm.start();
         let as_arch = map_as_arch(ir_arch)?;
         let _ = assemble_module(&tu.raw_preproc_text, as_arch)
             .map_err(|e| format!("assembly syntax error in `{}`: {e}", tu.path.display()))?;
     } else {
         let label = tu.path.to_string_lossy();
         let (mut pipe, norm) = tu
-            .compile(ir_arch, fe_opts, backend)
+            .compile(ir_arch, fe_opts, backend, clock)
             .map_err(|e| format!("syntax/type error in `{}`: {e}", tu.path.display()))?;
         if ir_arch != IrTargetArch::Ptx {
+            let _asm = clock.inline_asm.start();
             let _ = lower_tu_host_asm_module(
                 &mut pipe.split.host,
                 &norm.top_level_asms,
@@ -559,7 +585,9 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
     ptxas_bin: Option<&Path>,
     gpu_rdc: bool,
     backend: &B,
+    clock: &PhaseClock,
 ) -> Result<(Vec<u8>, usize, &'static str), String> {
+    let normalize = clock.token_norm.start();
     let mut norm_holder = Vec::with_capacity(tus.len());
     for tu in tus {
         if tu.kind.is_assembly() {
@@ -577,20 +605,26 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
         .iter()
         .map(|(n, s, _)| (n.as_str(), s.as_str()))
         .collect();
-    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend).map_err(|e| {
-        // In a multi-TU batch only attribute errors which name their TU unambiguously.
-        let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
-            norm_holder.len() == 1 || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
-        });
-        if let Some((_, source, map)) = candidates.next()
-            && candidates.next().is_none()
-        {
-            map.annotate_ir_error(source, e)
-        } else {
-            e
-        }
-    })?.into_mir_pipeline();
+    drop(normalize);
+    let frontend = clock.frontend_mir.start();
+    let pipe = compile_pipeline_for_target(&refs, IrTargetArch::Ptx, backend)
+        .map_err(|e| {
+            // In a multi-TU batch only attribute errors which name their TU unambiguously.
+            let mut candidates = norm_holder.iter().filter(|(name, _, _)| {
+                norm_holder.len() == 1 || e.strip_prefix(name).is_some_and(|s| s.starts_with(':'))
+            });
+            if let Some((_, source, map)) = candidates.next()
+                && candidates.next().is_none()
+            {
+                map.annotate_ir_error(source, e)
+            } else {
+                e
+            }
+        })?
+        .into_mir_pipeline();
 
+    drop(frontend);
+    let _codegen = clock.codegen_elf.start();
     match nvcc_phase {
         NvccPhase::Fatbin => {
             let imgs =
@@ -619,6 +653,20 @@ pub(crate) fn emit_device_phase_tus<B: ComputeBackend>(
     }
 }
 
+fn assemble_object(
+    tu: &PreprocessedTuEntry,
+    ir_arch: IrTargetArch,
+    clock: &PhaseClock,
+) -> Result<Vec<u8>, String> {
+    let module = {
+        let _asm = clock.inline_asm.start();
+        assemble_module(&tu.raw_preproc_text, map_as_arch(ir_arch)?)
+            .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?
+    };
+    let _codegen = clock.codegen_elf.start();
+    Ok(module.to_elf())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     tu: &PreprocessedTuEntry,
@@ -632,18 +680,17 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
     gencodes: &[GencodeSpec],
     ptxas_bin: Option<&Path>,
     backend: &B,
+    clock: &PhaseClock,
 ) -> Result<(Vec<u8>, usize), String> {
     if tu.kind.is_assembly() {
-        let as_arch = map_as_arch(ir_arch)?;
-        let out = gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
-            .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?;
-        return Ok((out, 0));
+        return Ok((assemble_object(tu, ir_arch, clock)?, 0));
     }
 
     let real_name = tu.path.to_string_lossy();
     let (mut pipe, norm) = tu
-        .compile(ir_arch, fe_opts, backend)
+        .compile(ir_arch, fe_opts, backend, clock)
         .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
+    let assembly = clock.inline_asm.start();
     let asm_seed = format!("{real_name}#{tu_idx}");
     let asm_module = lower_tu_host_asm_module(
         &mut pipe.split.host,
@@ -657,7 +704,9 @@ pub(crate) fn compile_single_tu_object<B: ComputeBackend>(
         &norm.cxx_asm_symbol_renames,
     )?;
     prune_unreferenced_host_externs(&mut pipe.split.host);
+    drop(assembly);
 
+    let _codegen = clock.codegen_elf.start();
     let emit_opts = EmitOptions {
         freestanding,
         pic: effective_pic,
@@ -730,7 +779,44 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         eprint!("{banner}");
         let _ = std::io::stderr().flush();
     }
-    let t0 = Instant::now();
+    let mut clock = PhaseClock::new();
+    let result = execute_timed(inv, &mut clock);
+    let timings = clock.finish();
+    if inv.time_report {
+        eprint!("{timings}");
+    }
+    let mut report = result?;
+    report.total_wall_us = timings.total_wall_us;
+    report.phase_timings = timings;
+    if inv.parsed.hosted.print_stats
+        && let Some(st) = &report.link_stats
+    {
+        let hc_stats = timings.header_cache;
+        eprintln!(
+            "[gpucc-ng] target={} tus={} hdr_cache(hits={},miopt={}) sealed_memfds={} fatbin_imgs={} vk_bytes={} | secs={} (gc_removed={}, icf_folded={}, str_dedup={}) dsos={} out={}B | total={}us",
+            st.arch_name,
+            report.compiled_source_tus,
+            hc_stats.unit_cache_hits,
+            hc_stats.include_guard_skips + hc_stats.pragma_once_skips,
+            report.sealed_memfd_objects,
+            report.fatbin_images_packed,
+            report.vulkan_prescan_bytes,
+            st.total_input_sections,
+            st.gc_dead_sections_removed,
+            st.icf_folded_sections,
+            st.strings_deduplicated,
+            st.needed_shared_libraries,
+            st.output_bytes,
+            report.total_wall_us
+        );
+    }
+    Ok(report)
+}
+
+fn execute_timed(
+    inv: &NgDriverInvocation,
+    clock: &mut PhaseClock,
+) -> Result<NgBuildReport, String> {
     let parsed = &inv.parsed;
     let h = &parsed.hosted;
     if parsed.ordered_items.is_empty() {
@@ -746,11 +832,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     let (ir_arch, host_elf_arch) = map_host_targets(parsed.target)?;
     let gencodes = effective_gencode_specs(parsed);
     let sm_number = gencodes[0].sm_number;
-    let default_pic = !parsed.compile_only
-        && !parsed.preprocess_only
-        && !h.syntax_only
-        && (h.shared || h.pie_override == Some(true));
-    let effective_pic = h.pic_override.unwrap_or(default_pic);
+    let effective_pic = effective_pic(parsed);
     let backend = ParallelCpuBackend::default();
 
     // Shared 128-bit content-hashed `HeaderCache` across all translation units in this invocation!
@@ -799,15 +881,19 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     };
 
     // 1. Ingest & run `gpucc-preproc` in parallel with one shared `HeaderCache`.
+    let preproc = (!source_specs.is_empty()).then(|| clock.preproc.start());
     let preproc_results: Vec<_> = source_specs
         .par_iter()
         .map(|(idx, path, kind, lang)| preprocessor.ingest(*idx, path, *kind, lang.as_deref()))
         .collect();
 
+    drop(preproc);
+    clock.stats.header_cache = header_cache.stats();
     let mut tus = Vec::with_capacity(preproc_results.len());
     let mut vfs_digests: Vec<ContentDigest128> = Vec::with_capacity(preproc_results.len());
     for res in preproc_results {
         let entry = res?;
+        clock.stats.expanded_tokens += entry.expanded_tokens;
         vfs_digests.push(entry.digest);
         tus.push(entry);
     }
@@ -850,13 +936,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 output_path: parsed.output.clone().unwrap_or_default(),
                 compiled_source_tus: tus.len(),
                 external_link_inputs: external_count,
-                sealed_memfd_objects: 0,
-                fatbin_images_packed: 0,
-                vulkan_prescan_bytes: 0,
-                vulkan_device_name: None,
                 vfs_content_digests: vfs_digests,
-                link_stats: None,
-                total_wall_us: t0.elapsed().as_micros() as u64,
+                ..NgBuildReport::default()
             });
         }
     }
@@ -896,13 +977,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             output_path: out_path,
             compiled_source_tus: tus.len(),
             external_link_inputs: external_count,
-            sealed_memfd_objects: 0,
-            fatbin_images_packed: 0,
-            vulkan_prescan_bytes: 0,
-            vulkan_device_name: None,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -923,19 +999,16 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
     // 5. `-fsyntax-only` Mode: compile to IR / validate assembly without writing outputs!
     if h.syntax_only {
         for tu in &tus {
-            validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend)?;
+            validate_single_tu_syntax(tu, ir_arch, &fe_opts, &backend, clock)?;
         }
         return Ok(NgBuildReport {
             output_path: PathBuf::new(),
             compiled_source_tus: tus.len(),
             external_link_inputs: external_count,
-            sealed_memfd_objects: 0,
-            fatbin_images_packed: 0,
             vulkan_prescan_bytes,
             vulkan_device_name,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -950,6 +1023,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
             h.ptxas_bin.as_deref(),
             parsed.gpu_rdc,
             &backend,
+            clock,
         )?;
         let out_path = parsed
             .output
@@ -959,14 +1033,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         return Ok(NgBuildReport {
             output_path: out_path,
             compiled_source_tus: tus.len(),
-            external_link_inputs: 0,
-            sealed_memfd_objects: 0,
             fatbin_images_packed,
             vulkan_prescan_bytes,
             vulkan_device_name,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -992,6 +1063,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 &gencodes,
                 h.ptxas_bin.as_deref(),
                 &backend,
+                clock,
             )?;
             total_fatbin_imgs += fb_imgs;
 
@@ -1018,14 +1090,11 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         return Ok(NgBuildReport {
             output_path: reported_out,
             compiled_source_tus: tus.len(),
-            external_link_inputs: 0,
-            sealed_memfd_objects: 0,
             fatbin_images_packed: total_fatbin_imgs,
             vulkan_prescan_bytes,
             vulkan_device_name,
             vfs_content_digests: vfs_digests,
-            link_stats: None,
-            total_wall_us: t0.elapsed().as_micros() as u64,
+            ..NgBuildReport::default()
         });
     }
 
@@ -1054,9 +1123,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         .map(|(tu_idx, tu)| -> Result<CompiledOrderSlot, String> {
             let label_base = tu.path.to_string_lossy().into_owned();
             if tu.kind.is_assembly() {
-                let as_arch = map_as_arch(ir_arch)?;
-                let elf = gpucc_as::assemble(&tu.raw_preproc_text, as_arch)
-                    .map_err(|e| format!("assembly error in `{}`: {e}", tu.path.display()))?;
+                let elf = assemble_object(tu, ir_arch, clock)?;
                 return Ok(CompiledOrderSlot {
                     order_idx: tu.order_idx,
                     objects: vec![(format!("{label_base}.o"), elf)],
@@ -1070,9 +1137,10 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
 
             let local_be = ParallelCpuBackend::with_threads(inner_cpu_threads);
             let (mut pipe, norm) = tu
-                .compile(ir_arch, &fe_opts, &local_be)
+                .compile(ir_arch, &fe_opts, &local_be, clock)
                 .map_err(|e| format!("compile error in `{}`: {e}", tu.path.display()))?;
 
+            let assembly = clock.inline_asm.start();
             let asm_seed = format!("{label_base}#{tu_idx}");
             let asm_module = lower_tu_host_asm_module(
                 &mut pipe.split.host,
@@ -1086,7 +1154,9 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
                 &norm.cxx_asm_symbol_renames,
             )?;
             prune_unreferenced_host_externs(&mut pipe.split.host);
+            drop(assembly);
 
+            let _codegen = clock.codegen_elf.start();
             let has_main = pipe.split.host.funcs.iter().any(|f| f.name == "main");
             let emit_opts = EmitOptions {
                 freestanding: want_freestanding && has_main,
@@ -1215,6 +1285,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         slots_by_order[slot.order_idx] = Some(slot_fds);
     }
 
+    let packaging = (!merged_fatbin_images.is_empty()).then(|| clock.codegen_elf.start());
     // Whole-program `-fgpu-rdc` `nvlink` device-linking if `nvlink` is present.
     let mut final_fatbin_rdc = parsed.gpu_rdc;
     if parsed.gpu_rdc
@@ -1266,6 +1337,8 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         extra_tail_memfds.push(("__gpucc_device_fatbin.o".to_string(), memfd));
     }
 
+    drop(packaging);
+    let _link = clock.link.start();
     // Build hosted or freestanding linker plan (CRT discovery, `-L`/`-l`, `PT_INTERP`, Nix `DT_RUNPATH`).
     let mut plan = build_link_plan(inv, any_cxx_tu, any_cuda_registration, any_cuda_launches)?;
 
@@ -1484,29 +1557,6 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         daemon::write_artifact_atomic(map_path, map_text.as_bytes())?;
     }
 
-    let total_wall_us = t0.elapsed().as_micros() as u64;
-    if h.print_stats {
-        let st = &linked.stats;
-        let hc_stats = header_cache.stats();
-        eprintln!(
-            "[gpucc-ng] target={} tus={} hdr_cache(hits={},miopt={}) sealed_memfds={} fatbin_imgs={} vk_bytes={} | secs={} (gc_removed={}, icf_folded={}, str_dedup={}) dsos={} out={}B | total={}us",
-            st.arch_name,
-            tus.len(),
-            hc_stats.unit_cache_hits,
-            hc_stats.include_guard_skips + hc_stats.pragma_once_skips,
-            all_sealed_count,
-            fatbin_images_packed,
-            vulkan_prescan_bytes,
-            st.total_input_sections,
-            st.gc_dead_sections_removed,
-            st.icf_folded_sections,
-            st.strings_deduplicated,
-            st.needed_shared_libraries,
-            st.output_bytes,
-            total_wall_us
-        );
-    }
-
     Ok(NgBuildReport {
         output_path: out_path,
         compiled_source_tus: tus.len(),
@@ -1517,7 +1567,7 @@ pub fn execute_invocation(inv: &NgDriverInvocation) -> Result<NgBuildReport, Str
         vulkan_device_name,
         vfs_content_digests: vfs_digests,
         link_stats: Some(linked.stats),
-        total_wall_us,
+        ..NgBuildReport::default()
     })
 }
 
@@ -1771,6 +1821,7 @@ mod tests {
                 raw_preproc_text: String::new(),
                 preproc_tokens: None,
                 dep_includes: Vec::new(),
+                expanded_tokens: 0,
             };
             tu.set_input(stream, false);
             assert_eq!(tu.raw_preproc_text.capacity(), 0);

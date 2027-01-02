@@ -1011,6 +1011,13 @@ fn resident_header_cache_and_vulkan_fused_wave_reuse_across_waves() {
 
     let m = daemon.metrics();
     assert_eq!(m.compiled_tus, 16);
+    assert_eq!(m.memo_hits, 8, "second-wave output renaming must reuse all eight objects");
+    for i in 0..8 {
+        assert_eq!(
+            fs::read(root.join(format!("w_{i}_r0.o"))).unwrap(),
+            fs::read(root.join(format!("w_{i}_r1.o"))).unwrap(),
+        );
+    }
     assert!(
         m.header_cache.unit_cache_hits >= 30,
         "expected resident Arc<HeaderCache> to serve shared headers from cache across all 16 TUs, got {:?}",
