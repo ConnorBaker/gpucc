@@ -569,6 +569,7 @@ struct ParsedAttrEffects {
     /// Preserved declaration/module attributes forwarded in canonical `__attribute__((...))` form to `gpucc-fe`.
     is_weak: bool,
     is_gnu_inline: bool,
+    is_used: bool,
     is_transparent_union: bool,
     alias_target: Option<String>,
     symvers: Vec<String>,
@@ -613,6 +614,9 @@ impl ParsedAttrEffects {
         if !is_cxx {
             if self.is_weak {
                 items.push(vec![mk_ident("__weak__", false)]);
+            }
+            if self.is_used {
+                items.push(vec![mk_ident("__used__", false)]);
             }
             if self.is_gnu_inline {
                 items.push(vec![mk_ident("__gnu_inline__", false)]);
@@ -819,6 +823,7 @@ fn analyze_attribute_body(inner: &[PpToken], decl_prefix: &[PpToken]) -> ParsedA
             "weak" => {
                 eff.is_weak = true;
             }
+            "used" => eff.is_used = true,
             "gnu_inline" => {
                 eff.is_gnu_inline = true;
             }
@@ -1634,9 +1639,8 @@ pub(super) fn normalize(
                 }
                 "_Float64x" | "_Float128" | "_Float128x" | "__float128" if !is_cxx => {
                     // 16-byte extended types: binary128 on AArch64 (the same representation and
-                    // calling convention as `long double`); on x86-64 `gpucc-fe` models only the
-                    // size / alignment of `long double` and rejects every value use, so these can
-                    // never silently degrade to `double`.
+                    // calling convention as `long double`). As with scalar declarations,
+                    // the extended typedefs share the target long double representation.
                     for (k, word) in ["long", "double"].into_iter().enumerate() {
                         let mut t = replace_ident(tok, word);
                         if k == 1 {

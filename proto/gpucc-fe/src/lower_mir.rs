@@ -54,6 +54,34 @@ impl From<&HirGlobalVar> for MirGlobalVar {
     }
 }
 
+/// Scalar x87 and complex x87 are stack arguments. Quad complex is an
+/// indivisible AAPCS64 HFA: when only q7 remains, leave it unused and put
+/// *both* members on the stack. Expand to V128 slots symmetrically at each
+/// call and entry. Earlier short HFAs saturate NSRN when they don't fit.
+#[derive(Clone, Default)]
+struct FpArgs(u32);
+
+impl FpArgs {
+    fn before(&mut self, types: &HirTypeTable, ty: TypeId) -> bool {
+        if !types.char_is_unsigned {
+            return false;
+        }
+        let pad = types.is_long_complex(ty) && self.0 == 7;
+        let slots = match *types.get(ty) {
+            HirType::F32 | HirType::F64 | HirType::Vector { .. } => 1,
+            HirType::Struct(_) if types.is_long_complex(ty) => 2,
+            HirType::Struct(sid) if types.struct_is_v128_abi_wrapper(sid) => 1,
+            HirType::Struct(sid) => match types.classify_small_struct_ret(sid).map(|d| d.aapcs) {
+                Some(AapcsSmallRet::HfaF32(c) | AapcsSmallRet::HfaF64(c)) => u32::from(c),
+                _ => 0,
+            },
+            _ => 0,
+        };
+        self.0 = (self.0 + slots).min(8);
+        pad
+    }
+}
+
 /// Lower `HirModule` into optimized columnar `MirModule`.
 pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirModule {
     let externs: Vec<MirExtern> = hir
@@ -63,19 +91,28 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
             let ef_is_device = matches!(ef.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
             let ret_v128_wrap = !ef_is_device
                 && matches!(*hir.types.get(ef.ret_ty), HirType::Struct(sid) if hir.types.struct_is_v128_abi_wrapper(sid));
+            let mut fp = FpArgs::default();
+            let params = ef.param_tys.iter().flat_map(move |&t| {
+                let t = hir.types.parameter_abi_type(t);
+                let pad = fp.before(&hir.types, t);
+                let (t, count) = if hir.types.char_is_unsigned && hir.types.is_long_complex(t) {
+                    (hir.types.long_double_binary128_ty, 2 + usize::from(pad))
+                } else { (t, 1) };
+                std::iter::repeat_n(t, count)
+            });
             MirExtern {
                 name: ef.name.clone(),
                 exec_space: ef.exec_space,
-                ret_ty: if ret_v128_wrap {
+                ret_ty: if hir.types.is_long_complex(ef.ret_ty) || ef.ret_ty == hir.types.long_double_x87_ty {
+                    MirType::Void // handled by a dedicated ABI bridge
+                } else if ret_v128_wrap {
                     MirType::V128
                 } else {
                     lower_type(ef.ret_ty, &hir.types)
                 },
-                param_tys: ef
-                    .param_tys
-                    .iter()
-                    .map(|&t| hir.types.parameter_abi_type(t))
+                param_tys: params.clone()
                     .map(|t| match *hir.types.get(t) {
+                        _ if t == hir.types.long_double_x87_ty => MirType::encode_struct_param_abi(None),
                         HirType::Struct(sid) => {
                             if !ef_is_device && hir.types.struct_is_v128_abi_wrapper(sid) {
                                 MirType::V128
@@ -89,11 +126,9 @@ pub fn lower_hir_to_mir<B: ComputeBackend>(hir: &HirModule, backend: &B) -> MirM
                     })
                     .collect(),
                 variadic: ef.variadic,
-                param_struct_layouts: ef
-                    .param_tys
-                    .iter()
-                    .map(|&t| hir.types.parameter_abi_type(t))
+                param_struct_layouts: params
                     .map(|t| match *hir.types.get(t) {
+                        _ if t == hir.types.long_double_x87_ty => Some((16, 16)),
                         HirType::Struct(sid) => {
                             if !ef_is_device && hir.types.struct_is_v128_abi_wrapper(sid) {
                                 return None;
@@ -1213,6 +1248,44 @@ impl<'a> MirBuilder<'a> {
             HirStmt::Return(val) => {
                 let is_pure_device =
                     matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+                if self.hf.ret_ty == self.types.long_double_x87_ty {
+                    if let Some(op) = *val {
+                        let value = self.lower_op(op);
+                        let (ptr, _) = self.alloc_aligned_stack_addr(16, 16);
+                        self.store_at(ptr, 0, value);
+                        self.component_asm(".byte 0xdb,0x2f", &[ptr]); // fldt (%rdi)
+                    }
+                    self.emit(MirInst {
+                        op: MirOp::Ret,
+                        ty: MirType::Void,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: NO_VREG,
+                        src1: 0,
+                    });
+                    return;
+                }
+                if self.types.is_long_complex(self.hf.ret_ty) {
+                    if let Some(op) = *val {
+                        let ptr = self.lower_op(op);
+                        let restore = if self.types.char_is_unsigned {
+                            "ldp q0, q1, [%0]"
+                        } else {
+                            // fldt 16(%rdi); fldt (%rdi) — st(0) real, st(1) imag.
+                            ".byte 0xdb,0x6f,0x10,0xdb,0x2f"
+                        };
+                        self.component_asm(restore, &[ptr]);
+                    }
+                    self.emit(MirInst {
+                        op: MirOp::Ret,
+                        ty: MirType::Void,
+                        aux: 0,
+                        dst: NO_VREG,
+                        src0: NO_VREG,
+                        src1: 0,
+                    });
+                    return;
+                }
                 if !is_pure_device
                     && !self.hf.has_sret
                     && let HirType::Struct(sid) = *self.types.get(self.hf.ret_ty)
@@ -2175,7 +2248,7 @@ impl<'a> MirBuilder<'a> {
     /// `Call` / `CallIndirect`.
     /// `sret_first`: argument `0` is the hidden indirect-result buffer pointer of a
     /// `HirOpKind::CallSret` and is staged with the `CallArg` `src1 == 1` marker.
-    fn lower_and_stage_call_args(&mut self, start: usize, end: usize, sret_first: bool) {
+    fn lower_and_stage_call_args(&mut self, start: usize, end: usize, sret_first: bool) -> u16 {
         // Phase 1: evaluate EVERY argument (including the temporary copies of by-value
         // structs) before staging any of them, so no argument evaluation runs between two
         // `CallArg`s and clobbers already-loaded ABI argument registers.
@@ -2183,10 +2256,28 @@ impl<'a> MirBuilder<'a> {
             Vec::with_capacity(end - start);
         let is_pure_device =
             matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
+        let mut fp = FpArgs::default();
         for idx in start..end {
             let arg_op = self.hf.call_args[idx];
             let av = self.lower_op(arg_op);
-            if let HirType::Struct(sid) = *self.types.get(self.hf.ops[arg_op.0 as usize].ty) {
+            let arg_ty = self.hf.ops[arg_op.0 as usize].ty;
+            if fp.before(self.types, arg_ty) {
+                staged.push((
+                    self.component_zero(self.types.long_double_binary128_ty),
+                    None,
+                ));
+            }
+            if arg_ty == self.types.long_double_x87_ty {
+                let (ptr, _) = self.alloc_aligned_stack_addr(16, 16);
+                self.store_at(ptr, 0, av);
+                staged.push((ptr, Some((16, 16, None))));
+            } else if let HirType::Struct(sid) = *self.types.get(arg_ty) {
+                if self.types.char_is_unsigned && self.types.is_long_complex(arg_ty) {
+                    for offset in [0, 16] {
+                        staged.push((self.load_at(av, offset, MirType::V128), None));
+                    }
+                    continue;
+                }
                 if !is_pure_device && self.types.struct_is_v128_abi_wrapper(sid) {
                     let v = self.new_vreg(MirType::V128);
                     self.emit(MirInst {
@@ -2217,6 +2308,7 @@ impl<'a> MirBuilder<'a> {
         // Phase 2: stage arguments in order. A by-value `struct` is passed by the target
         // ABI (GPRs / HFA / SSE eightbytes / stack words / indirect copy on hosts, `.param .b8[]`
         // in PTX), NOT as a pointer scalar.
+        let nargs = staged.len() as u16;
         for (arg_i, (av, struct_layout)) in staged.into_iter().enumerate() {
             if let Some((size, align, small_desc)) = struct_layout {
                 self.emit(MirInst::call_arg_struct_with_abi(
@@ -2238,6 +2330,7 @@ impl<'a> MirBuilder<'a> {
                 src1: u32::from(sret_first && arg_i == 0),
             });
         }
+        nargs
     }
 
     fn offset_ptr(&mut self, base_ptr: u32, byte_offset: u32) -> u32 {
@@ -2542,6 +2635,460 @@ impl<'a> MirBuilder<'a> {
         dst
     }
 
+    fn load_at(&mut self, base: u32, offset: u32, ty: MirType) -> u32 {
+        let src0 = self.offset_ptr(base, offset);
+        let dst = self.new_vreg(ty);
+        self.emit(MirInst {
+            op: MirOp::Load,
+            ty,
+            aux: 0,
+            dst,
+            src0,
+            src1: 0,
+        });
+        dst
+    }
+
+    fn store_at(&mut self, base: u32, offset: u32, val: u32) {
+        let src0 = self.offset_ptr(base, offset);
+        self.emit(MirInst {
+            op: MirOp::Store,
+            ty: self.vreg_types[val as usize],
+            aux: 0,
+            dst: NO_VREG,
+            src0,
+            src1: val,
+        });
+    }
+
+    fn scalar_inst(&mut self, op: MirOp, ty: MirType, aux: u16, src0: u32, src1: u32) -> u32 {
+        let dst = self.new_vreg(ty);
+        self.emit(MirInst {
+            op,
+            ty,
+            aux,
+            dst,
+            src0,
+            src1,
+        });
+        dst
+    }
+
+    fn stage_scalar_args(&mut self, args: &[u32]) {
+        for (idx, &val) in args.iter().enumerate() {
+            self.emit(MirInst {
+                op: MirOp::CallArg,
+                ty: self.vreg_types[val as usize],
+                aux: idx as u16,
+                dst: NO_VREG,
+                src0: val,
+                src1: 0,
+            });
+        }
+    }
+
+    /// Use the normal host-asm stub mechanism for register classes not
+    /// expressible by a scalar MIR instruction. The only arguments are
+    /// pointers, in x0.. or %rdi/%rsi/%rdx; the helper has no GP result.
+    fn component_asm(&mut self, template: &str, args: &[u32]) {
+        let idx = self
+            .inline_asms
+            .iter()
+            .position(|a| {
+                a.template == template
+                    && a.input_constraints.len() == args.len()
+                    && a.num_outputs == 0
+            })
+            .unwrap_or_else(|| {
+                self.inline_asms.push(MirInlineAsm {
+                    template: template.into(),
+                    is_volatile: true,
+                    num_outputs: 0,
+                    output_via_ptrs: false,
+                    output_is_readwrite: vec![],
+                    output_tys: vec![],
+                    output_constraints: vec![],
+                    input_constraints: vec!["r".into(); args.len()],
+                    clobbers: vec!["memory".into()],
+                });
+                self.inline_asms.len() - 1
+            });
+        let sym = self.intern_callee(&format!("{PTX_INLINE_ASM_PREFIX}{idx}"));
+        self.stage_scalar_args(args);
+        self.emit(MirInst {
+            op: MirOp::Call,
+            ty: MirType::Void,
+            aux: args.len() as u16,
+            dst: NO_VREG,
+            src0: sym,
+            src1: 0,
+        });
+    }
+
+    fn scalar_helper(&mut self, name: &str, ty: MirType, args: &[u32]) -> u32 {
+        let sym = self.intern_callee(name);
+        self.stage_scalar_args(args);
+        self.scalar_inst(MirOp::Call, ty, args.len() as u16, sym, 0)
+    }
+
+    /// x87 extended values have a 16-byte object representation. Keep them
+    /// opaque in V128 vregs between operations, never converting via double.
+    /// gpucc-as has no x87 mnemonics: the .byte sequences below are fixed
+    /// encodings for these SysV leaf stubs, using the standard GP arguments.
+    fn x87_op(&mut self, template: &str, result: MirType, args: &[u32]) -> u32 {
+        let (out, _) = self.alloc_aligned_stack_addr(16, 16);
+        if result == MirType::V128 {
+            self.emit_zero_bytes(out, 8, 8); // fstpt only writes the first ten bytes
+        }
+        let mut ptrs = vec![out];
+        for &arg in args {
+            let (addr, _) = self.alloc_aligned_stack_addr(16, 16);
+            self.store_at(addr, 0, arg);
+            ptrs.push(addr);
+        }
+        self.component_asm(template, &ptrs);
+        self.load_at(out, 0, result)
+    }
+
+    fn component_cast(&mut self, val: u32, from: TypeId, to: TypeId) -> u32 {
+        if from == to {
+            return val;
+        }
+        let src = lower_type(from, self.types);
+        let dst = lower_type(to, self.types);
+        let unsigned = self.types.is_unsigned(from);
+        if to == HirTypeTable::BOOL {
+            let zero = self.component_zero(from);
+            let truth = self.component_op(HirBinOp::Ne, from, val, zero);
+            return self.emit_mir_cast(truth, MirType::I32, MirType::U8, true);
+        }
+        if to == self.types.long_double_binary128_ty {
+            let (name, via) = crate::hir::to_tf_helper(from).unwrap();
+            let v = self.emit_mir_cast(val, src, lower_type(via, self.types), unsigned);
+            return self.scalar_helper(name, dst, &[v]);
+        }
+        if from == self.types.long_double_binary128_ty {
+            let (name, via) = crate::hir::from_tf_helper(to).unwrap();
+            let tmp = lower_type(via, self.types);
+            let v = self.scalar_helper(name, tmp, &[val]);
+            return self.emit_mir_cast(v, tmp, dst, self.types.is_unsigned(via));
+        }
+        if to == self.types.long_double_x87_ty {
+            // flds/fldl/fildq (%rsi); fstpt (%rdi)
+            return match src {
+                MirType::F32 => self.x87_op(".byte 0xd9,0x06,0xdb,0x3f", dst, &[val]),
+                MirType::F64 => self.x87_op(".byte 0xdd,0x06,0xdb,0x3f", dst, &[val]),
+                MirType::U64 => {
+                    // n = 2 * (n >> 1) + (n & 1); fildq both non-negative halves.
+                    let one = self.new_vreg(src);
+                    self.emit(MirInst::const_int(one, src, 1));
+                    let hi = self.scalar_inst(MirOp::LShr, src, 0, val, one);
+                    let lo = self.scalar_inst(MirOp::And, src, 0, val, one);
+                    self.x87_op(
+                        ".byte 0xdf,0x2e,0xd8,0xc0,0xdf,0x2a,0xde,0xc1,0xdb,0x3f",
+                        dst,
+                        &[hi, lo],
+                    )
+                }
+                _ => {
+                    let v = self.emit_mir_cast(val, src, MirType::I64, unsigned);
+                    self.x87_op(".byte 0xdf,0x2e,0xdb,0x3f", dst, &[v])
+                }
+            };
+        }
+        if from == self.types.long_double_x87_ty {
+            // fldt (%rsi); fstps/fstpl/fisttpq (%rdi)
+            return match dst {
+                MirType::F32 => self.x87_op(".byte 0xdb,0x2e,0xd9,0x1f", dst, &[val]),
+                MirType::F64 => self.x87_op(".byte 0xdb,0x2e,0xdd,0x1f", dst, &[val]),
+                MirType::U64 => {
+                    let (ptr, _) = self.alloc_aligned_stack_addr(16, 16);
+                    self.store_at(ptr, 0, val);
+                    self.emit(MirInst::call_arg_struct(ptr, 0, 16, 16));
+                    let sym = self.intern_callee("__fixunsxfdi");
+                    self.scalar_inst(MirOp::Call, dst, 1, sym, 0)
+                }
+                _ => {
+                    let v = self.x87_op(".byte 0xdb,0x2e,0xdd,0x0f", MirType::I64, &[val]);
+                    self.emit_mir_cast(v, MirType::I64, dst, false)
+                }
+            };
+        }
+        self.emit_mir_cast(val, src, dst, unsigned)
+    }
+
+    fn component_zero(&mut self, elem: TypeId) -> u32 {
+        let ty = lower_type(elem, self.types);
+        let dst = self.new_vreg(ty);
+        let op = match ty {
+            MirType::F32 => MirOp::ConstF32,
+            MirType::F64 => MirOp::ConstF64,
+            MirType::V128 => MirOp::SimdZero,
+            _ => unreachable!(),
+        };
+        self.emit(MirInst {
+            op,
+            ty,
+            aux: 0,
+            dst,
+            src0: 0,
+            src1: 0,
+        });
+        dst
+    }
+
+    fn component_neg(&mut self, elem: TypeId, v: u32) -> u32 {
+        if elem == self.types.long_double_binary128_ty {
+            self.scalar_helper("__negtf2", MirType::V128, &[v])
+        } else if elem == self.types.long_double_x87_ty {
+            // fldt (%rsi); fchs; fstpt (%rdi)
+            self.x87_op(".byte 0xdb,0x2e,0xd9,0xe0,0xdb,0x3f", MirType::V128, &[v])
+        } else {
+            self.scalar_inst(MirOp::Neg, lower_type(elem, self.types), 0, v, 0)
+        }
+    }
+
+    fn component_op(&mut self, op: HirBinOp, elem: TypeId, a: u32, b: u32) -> u32 {
+        use HirBinOp::*;
+        if elem == self.types.long_double_x87_ty {
+            // fldt (%rsi); fldt (%rdx); faddp/fsubp/fmulp/fdivp; fstpt (%rdi).
+            // Compare rhs then lhs with fucomip, pop rhs, exclude unordered
+            // for ==/< /<= and include it for != (the parity flag).
+            let (asm, ty) = match op {
+                Add => (
+                    ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xc1,0xdb,0x3f",
+                    MirType::V128,
+                ),
+                Sub => (
+                    ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xe9,0xdb,0x3f",
+                    MirType::V128,
+                ),
+                Mul => (
+                    ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xc9,0xdb,0x3f",
+                    MirType::V128,
+                ),
+                Div => (
+                    ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xf9,0xdb,0x3f",
+                    MirType::V128,
+                ),
+                Eq | Ne | Lt | Le | Gt | Ge => {
+                    let cc = match op {
+                        Eq => "sete %%al\nsetnp %%cl\nandb %%cl, %%al",
+                        Ne => "setne %%al\nsetp %%cl\norb %%cl, %%al",
+                        Lt => "setb %%al\nsetnp %%cl\nandb %%cl, %%al",
+                        Le => "setbe %%al\nsetnp %%cl\nandb %%cl, %%al",
+                        Gt => "seta %%al",
+                        _ => "setae %%al",
+                    };
+                    let asm = format!(
+                        "xorl %%eax, %%eax\n.byte 0xdb,0x2a,0xdb,0x2e,0xdf,0xe9,0xdd,0xd8\n{cc}\nmovl %%eax,(%%rdi)"
+                    );
+                    return self.x87_op(&asm, MirType::I32, &[a, b]);
+                }
+                _ => unreachable!(),
+            };
+            return self.x87_op(asm, ty, &[a, b]);
+        }
+        let (mop, helper) = match op {
+            Add => (MirOp::Add, "__addtf3"),
+            Sub => (MirOp::Sub, "__subtf3"),
+            Mul => (MirOp::Mul, "__multf3"),
+            Div => (MirOp::SDiv, "__divtf3"),
+            Eq | Ne => {
+                let cond = if op == Eq { MirCond::Eq } else { MirCond::Ne };
+                let (a, b) = if self.types.is_long_double(elem) {
+                    let r = self.scalar_helper("__eqtf2", MirType::I32, &[a, b]);
+                    let z = self.new_vreg(MirType::I32);
+                    self.emit(MirInst::const_int(z, MirType::I32, 0));
+                    (r, z)
+                } else {
+                    (a, b)
+                };
+                return self.scalar_inst(MirOp::Cmp, MirType::I32, cond as u16, a, b);
+            }
+            _ => unreachable!(),
+        };
+        if self.types.is_long_double(elem) {
+            self.scalar_helper(helper, MirType::V128, &[a, b])
+        } else {
+            self.scalar_inst(mop, lower_type(elem, self.types), 0, a, b)
+        }
+    }
+
+    fn make_pair(&mut self, re: u32, im: u32) -> u32 {
+        let stride = self.vreg_types[re as usize].byte_size();
+        let (p, _) = self.alloc_aligned_stack_addr(2 * stride, stride);
+        self.store_at(p, 0, re);
+        self.store_at(p, stride, im);
+        p
+    }
+
+    /// Read a value exactly once. Complex <-> real uses only the real lane,
+    /// except for truth testing, which compares both lanes with zero.
+    fn convert_complex(&mut self, value: u32, from: TypeId, to: TypeId) -> u32 {
+        if from == to {
+            return value;
+        }
+        let src = self.types.complex_elem(from);
+        let dst = self.types.complex_elem(to);
+        let elem = src.unwrap_or(from);
+        let mty = lower_type(elem, self.types);
+        let re = if src.is_some() {
+            self.load_at(value, 0, mty)
+        } else {
+            value
+        };
+        if to == HirTypeTable::BOOL && src.is_some() {
+            let im = self.load_at(value, mty.byte_size(), mty);
+            let zero = self.component_zero(elem);
+            let x = self.component_op(HirBinOp::Ne, elem, re, zero);
+            let y = self.component_op(HirBinOp::Ne, elem, im, zero);
+            let nz = self.scalar_inst(MirOp::Or, MirType::I32, 0, x, y);
+            return self.emit_mir_cast(nz, MirType::I32, MirType::U8, true);
+        }
+        let re = self.component_cast(re, elem, dst.unwrap_or(to));
+        let Some(dst) = dst else { return re };
+        let im = if src.is_some() {
+            let im = self.load_at(value, mty.byte_size(), mty);
+            self.component_cast(im, elem, dst)
+        } else {
+            self.component_zero(dst)
+        };
+        self.make_pair(re, im)
+    }
+
+    fn promoted_parts(&mut self, val: u32, ty: TypeId, common: TypeId) -> (u32, Option<u32>) {
+        if let Some(elem) = self.types.complex_elem(ty) {
+            let mty = lower_type(elem, self.types);
+            let a = self.load_at(val, 0, mty);
+            let b = self.load_at(val, mty.byte_size(), mty);
+            (
+                self.component_cast(a, elem, common),
+                Some(self.component_cast(b, elem, common)),
+            )
+        } else {
+            (self.component_cast(val, ty, common), None)
+        }
+    }
+
+    fn complex_binary(&mut self, op: HirBinOp, lhs: u32, lt: TypeId, rhs: u32, rt: TypeId) -> u32 {
+        use HirBinOp::*;
+        let common = self.types.complex_common(lt, rt).unwrap();
+        let elem = self.types.complex_elem(common).unwrap();
+        let (a, b) = self.promoted_parts(lhs, lt, elem);
+        let (c, d) = self.promoted_parts(rhs, rt, elem);
+        if matches!(op, Eq | Ne) {
+            let b = b.unwrap_or_else(|| self.component_zero(elem));
+            let d = d.unwrap_or_else(|| self.component_zero(elem));
+            let x = self.component_op(op, elem, a, c);
+            let y = self.component_op(op, elem, b, d);
+            return self.scalar_inst(
+                if op == Eq { MirOp::And } else { MirOp::Or },
+                MirType::I32,
+                0,
+                x,
+                y,
+            );
+        }
+        // Do not introduce spurious 0*Inf, 0*NaN or change zero signs for
+        // mixed operands. In particular z * double scales both components
+        // independently at the common precision before assignment narrows.
+        let im = match (op, b, d) {
+            (Add | Sub, Some(b), Some(d)) => self.component_op(op, elem, b, d),
+            (Add | Sub, Some(b), None) => b,
+            (Add, None, Some(d)) => d,
+            (Sub, None, Some(d)) => self.component_neg(elem, d),
+            (Mul | Div, Some(b), None) => self.component_op(op, elem, b, c),
+            (Mul, None, Some(d)) => self.component_op(op, elem, a, d),
+            (Mul | Div, _, Some(d)) => {
+                // libgcc implements scaled division and recovers infinities
+                // for complex multiplication. Its ABI is four real inputs
+                // and a complex result, exactly as for a user function.
+                let b = b.unwrap_or_else(|| self.component_zero(elem));
+                let name = match (elem, op == Mul) {
+                    (HirTypeTable::F32, true) => "__mulsc3",
+                    (HirTypeTable::F32, false) => "__divsc3",
+                    (HirTypeTable::F64, true) => "__muldc3",
+                    (HirTypeTable::F64, false) => "__divdc3",
+                    (_, true) if self.types.char_is_unsigned => "__multc3",
+                    (_, false) if self.types.char_is_unsigned => "__divtc3",
+                    (_, true) => "__mulxc3",
+                    (_, false) => "__divxc3",
+                };
+                let sym = self.intern_callee(name);
+                if elem == self.types.long_double_x87_ty {
+                    let args = self.make_pair(a, b);
+                    let args2 = self.make_pair(c, d);
+                    self.emit(MirInst::call_arg_struct(args, 0, 32, 16));
+                    self.emit(MirInst::call_arg_struct(args2, 1, 32, 16));
+                    return self.long_complex_call(MirOp::Call, sym, 2);
+                }
+                self.stage_scalar_args(&[a, b, c, d]);
+                if self.types.is_long_double(elem) {
+                    return self.long_complex_call(MirOp::Call, sym, 4);
+                }
+                let HirType::Struct(sid) = *self.types.get(common) else {
+                    unreachable!()
+                };
+                let desc = self.types.classify_small_struct_ret(sid).unwrap();
+                let pack = self.struct_return_slot(desc);
+                return self.scalar_inst(MirOp::Call, MirType::Ptr, 4, sym, pack);
+            }
+            _ => unreachable!(),
+        };
+        let re = self.component_op(op, elem, a, c);
+        self.make_pair(re, im)
+    }
+
+    fn struct_return_slot(&mut self, desc: SmallStructRetDesc) -> u32 {
+        let slot = self.stack_slots.len() as u32;
+        assert!(
+            slot <= u32::from(u16::MAX),
+            "struct-return stack slot index exceeds u16 limit"
+        );
+        self.stack_slots.push(MirStackSlot {
+            size: align_up(u32::from(desc.byte_size).max(1), 8),
+            align: desc.align().max(8),
+        });
+        (slot << 16) | u32::from(desc.encode_u16())
+    }
+
+    // The small-struct descriptor cannot encode two quad registers or the
+    // x87 register stack. Keep these return registers live only at the ABI
+    // boundary: no floating-point instructions between the call and the
+    // capture stub, or between the restore stub and the void MIR return.
+    fn x87_scalar_call(&mut self, op: MirOp, target: u32, nargs: u16) -> u32 {
+        self.emit(MirInst {
+            op,
+            ty: MirType::Void,
+            aux: nargs,
+            dst: NO_VREG,
+            src0: target,
+            src1: 0,
+        });
+        self.x87_op(".byte 0xdb,0x3f", MirType::V128, &[]) // fstpt (%rdi)
+    }
+
+    fn long_complex_call(&mut self, op: MirOp, target: u32, nargs: u16) -> u32 {
+        self.emit(MirInst {
+            op,
+            ty: MirType::Void,
+            aux: nargs,
+            dst: NO_VREG,
+            src0: target,
+            src1: 0,
+        });
+        let (out, _) = self.alloc_aligned_stack_addr(32, 16);
+        let capture = if self.types.char_is_unsigned {
+            "stp q0, q1, [%0]"
+        } else {
+            // fstpt (%rdi); fstpt 16(%rdi)
+            ".byte 0xdb,0x3f,0xdb,0x7f,0x10"
+        };
+        self.component_asm(capture, &[out]);
+        out
+    }
+
     fn lower_op(&mut self, op_id: HirOpId) -> u32 {
         let hop = &self.hf.ops[op_id.0 as usize];
         let mty = lower_type(hop.ty, self.types);
@@ -2571,9 +3118,43 @@ impl<'a> MirBuilder<'a> {
                 self.emit(MirInst::const_f64(dst, *v));
                 dst
             }
-            HirOpKind::X87LongDoubleLit { .. } => unreachable!(
-                "x87 `long double` literals are folded by `coerce_op` or rejected by HIR validation"
-            ),
+            HirOpKind::X87LongDoubleLit { value, negative } => {
+                let bits = value.bits() | (u128::from(*negative) << 79);
+                let lo = self.new_vreg(MirType::U64);
+                let hi = self.new_vreg(MirType::U64);
+                self.emit(MirInst::const_int(lo, MirType::U64, bits as i64));
+                self.emit(MirInst::const_int(hi, MirType::U64, (bits >> 64) as i64));
+                let ptr = self.make_pair(lo, hi);
+                self.load_at(ptr, 0, MirType::V128)
+            }
+            HirOpKind::ComplexPair { re, im } => {
+                let re = self.lower_op(*re);
+                let im = self.lower_op(*im);
+                self.make_pair(re, im)
+            }
+            HirOpKind::Unary {
+                op: op @ (HirUnaryOp::Neg | HirUnaryOp::BitNot),
+                arg,
+            } if let Some(elem) = self.types.complex_elem(hop.ty) => {
+                let ptr = self.lower_op(*arg);
+                let ty = lower_type(elem, self.types);
+                let re = self.load_at(ptr, 0, ty);
+                let im = self.load_at(ptr, ty.byte_size(), ty);
+                let re = if *op == HirUnaryOp::Neg {
+                    self.component_neg(elem, re)
+                } else {
+                    re
+                };
+                let im = self.component_neg(elem, im);
+                self.make_pair(re, im)
+            }
+            HirOpKind::Unary {
+                op: HirUnaryOp::Neg,
+                arg,
+            } if hop.ty == self.types.long_double_x87_ty => {
+                let val = self.lower_op(*arg);
+                self.component_neg(hop.ty, val)
+            }
             HirOpKind::StringAddr(sidx) => {
                 let dst = self.new_vreg(MirType::Ptr);
                 self.emit(MirInst {
@@ -2919,6 +3500,13 @@ impl<'a> MirBuilder<'a> {
                     return NO_VREG;
                 }
                 let src_hir_ty = self.hf.ops[arg.0 as usize].ty;
+                if self.types.complex_elem(src_hir_ty).is_some()
+                    || self.types.complex_elem(*target_ty).is_some()
+                    || src_hir_ty == self.types.long_double_x87_ty
+                    || *target_ty == self.types.long_double_x87_ty
+                {
+                    return self.convert_complex(src, src_hir_ty, *target_ty);
+                }
                 let src_mty = self.vreg_types[src as usize];
                 // C99 6.3.1.2: converting ANY scalar/pointer/float to `_Bool` yields `(x != 0) ? 1 : 0`!
                 if *target_ty == HirTypeTable::BOOL {
@@ -3018,6 +3606,19 @@ impl<'a> MirBuilder<'a> {
                 };
                 let rhs_v = self.lower_op(*rhs);
                 let rhs_hir_ty = self.hf.ops[rhs.0 as usize].ty;
+                if self.types.complex_elem(hop.ty).is_some() {
+                    let (ptr, _) = place.unwrap().unwrap_err();
+                    let result = self.complex_binary(*op, ptr, hop.ty, rhs_v, rhs_hir_ty);
+                    let ty = self.types.complex_common(hop.ty, rhs_hir_ty).unwrap();
+                    let value = self.convert_complex(result, ty, hop.ty);
+                    self.emit_memcpy_fixed(
+                        ptr,
+                        value,
+                        self.types.size_of(hop.ty),
+                        self.types.align_of(hop.ty),
+                    );
+                    return ptr;
+                }
                 let old_val = if let Some((cptr, ref bf)) = bf_place {
                     self.emit_bitfield_extract(cptr, bf, mty)
                 } else {
@@ -3038,7 +3639,18 @@ impl<'a> MirBuilder<'a> {
                     }
                 };
 
-                let new_val = if let Some(stride) = *ptr_stride {
+                let new_val = if self.types.complex_elem(rhs_hir_ty).is_some() {
+                    let result = self.complex_binary(*op, old_val, hop.ty, rhs_v, rhs_hir_ty);
+                    let ty = self.types.complex_common(hop.ty, rhs_hir_ty).unwrap();
+                    self.convert_complex(result, ty, hop.ty)
+                } else if self.types.is_long_double(hop.ty) || self.types.is_long_double(rhs_hir_ty)
+                {
+                    let elem = self.types.long_double_ty();
+                    let a = self.component_cast(old_val, hop.ty, elem);
+                    let b = self.component_cast(rhs_v, rhs_hir_ty, elem);
+                    let result = self.component_op(*op, elem, a, b);
+                    self.component_cast(result, elem, hop.ty)
+                } else if let Some(stride) = *ptr_stride {
                     let scaled = if stride == 1 {
                         rhs_v
                     } else {
@@ -3166,6 +3778,32 @@ impl<'a> MirBuilder<'a> {
                 is_post,
                 ptr_stride,
             } => {
+                if let Some(elem) = self.types.complex_elem(hop.ty) {
+                    // GNU C increments only the real component. Snapshot the
+                    // old value (not just its address) for postfix operators.
+                    let (ptr, _) = self.eval_lvalue_place(target).unwrap_err();
+                    let result = if *is_post {
+                        self.materialize_struct_arg_copy(
+                            ptr,
+                            self.types.size_of(hop.ty),
+                            self.types.align_of(hop.ty),
+                        )
+                    } else {
+                        ptr
+                    };
+                    let re = self.load_at(ptr, 0, lower_type(elem, self.types));
+                    let one = self.new_vreg(MirType::I32);
+                    self.emit(MirInst::const_int(one, MirType::I32, 1));
+                    let one = self.component_cast(one, HirTypeTable::I32, elem);
+                    let op = if *is_inc {
+                        HirBinOp::Add
+                    } else {
+                        HirBinOp::Sub
+                    };
+                    let next = self.component_op(op, elem, re, one);
+                    self.store_at(ptr, 0, next);
+                    return result;
+                }
                 let bf_place = self.bitfield_def_if_tagged(target).map(|(base_op, bf)| {
                     let base_ptr = self.lower_op(base_op);
                     let cptr = self.offset_ptr(base_ptr, bf.container_byte_off);
@@ -3375,6 +4013,14 @@ impl<'a> MirBuilder<'a> {
                 let r = self.lower_op(*rhs);
                 let operand_hir_ty = self.hf.ops[lhs.0 as usize].ty;
                 let rhs_hir_ty = self.hf.ops[rhs.0 as usize].ty;
+                if self.types.complex_elem(operand_hir_ty).is_some()
+                    || self.types.complex_elem(rhs_hir_ty).is_some()
+                {
+                    return self.complex_binary(*op, l, operand_hir_ty, r, rhs_hir_ty);
+                }
+                if operand_hir_ty == self.types.long_double_x87_ty {
+                    return self.component_op(*op, operand_hir_ty, l, r);
+                }
                 let is_unsigned =
                     self.types.is_unsigned(operand_hir_ty) || self.types.is_unsigned(rhs_hir_ty);
 
@@ -3518,8 +4164,14 @@ impl<'a> MirBuilder<'a> {
                         _ => {}
                     }
                 }
-                self.lower_and_stage_call_args(s, e, is_sret_call);
+                let nargs = self.lower_and_stage_call_args(s, e, is_sret_call);
                 let sym_id = self.intern_callee(callee);
+                if hop.ty == self.types.long_double_x87_ty {
+                    return self.x87_scalar_call(MirOp::Call, sym_id, nargs);
+                }
+                if self.types.is_long_complex(hop.ty) {
+                    return self.long_complex_call(MirOp::Call, sym_id, nargs);
+                }
                 let is_pure_device =
                     matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
                 if !is_pure_device
@@ -3531,7 +4183,7 @@ impl<'a> MirBuilder<'a> {
                     self.emit(MirInst {
                         op: MirOp::Call,
                         ty: MirType::V128,
-                        aux: *args_len,
+                        aux: nargs,
                         dst: v_dst,
                         src0: sym_id,
                         src1: 0,
@@ -3565,17 +4217,7 @@ impl<'a> MirBuilder<'a> {
                     && let HirType::Struct(sid) = *self.types.get(hop.ty)
                     && let Some(desc) = self.types.classify_small_struct_ret(sid)
                 {
-                    let padded = align_up(u32::from(desc.byte_size).max(1), 8);
-                    let slot = self.stack_slots.len() as u32;
-                    assert!(
-                        slot <= u32::from(u16::MAX),
-                        "struct-return stack slot index exceeds u16 limit"
-                    );
-                    self.stack_slots.push(MirStackSlot {
-                        size: padded,
-                        align: desc.align().max(8),
-                    });
-                    ret_pack_src1 = (slot << 16) | u32::from(desc.encode_u16());
+                    ret_pack_src1 = self.struct_return_slot(desc);
                 }
                 let dst = if mty == MirType::Void {
                     NO_VREG
@@ -3585,7 +4227,7 @@ impl<'a> MirBuilder<'a> {
                 self.emit(MirInst {
                     op: MirOp::Call,
                     ty: mty,
-                    aux: *args_len,
+                    aux: nargs,
                     dst,
                     src0: sym_id,
                     src1: ret_pack_src1,
@@ -3606,7 +4248,13 @@ impl<'a> MirBuilder<'a> {
                 let fn_ptr = self.lower_op(*callee);
                 let s = *args_start as usize;
                 let e = s + *args_len as usize;
-                self.lower_and_stage_call_args(s, e, is_sret_call);
+                let nargs = self.lower_and_stage_call_args(s, e, is_sret_call);
+                if hop.ty == self.types.long_double_x87_ty {
+                    return self.x87_scalar_call(MirOp::CallIndirect, fn_ptr, nargs);
+                }
+                if self.types.is_long_complex(hop.ty) {
+                    return self.long_complex_call(MirOp::CallIndirect, fn_ptr, nargs);
+                }
                 let is_pure_device =
                     matches!(self.hf.exec_space, ExecSpace::Device | ExecSpace::GlobalKernel);
                 if !is_pure_device
@@ -3618,7 +4266,7 @@ impl<'a> MirBuilder<'a> {
                     self.emit(MirInst {
                         op: MirOp::CallIndirect,
                         ty: MirType::V128,
-                        aux: *args_len,
+                        aux: nargs,
                         dst: v_dst,
                         src0: fn_ptr,
                         src1: 0,
@@ -3652,17 +4300,7 @@ impl<'a> MirBuilder<'a> {
                     && let HirType::Struct(sid) = *self.types.get(hop.ty)
                     && let Some(desc) = self.types.classify_small_struct_ret(sid)
                 {
-                    let padded = align_up(u32::from(desc.byte_size).max(1), 8);
-                    let slot = self.stack_slots.len() as u32;
-                    assert!(
-                        slot <= u32::from(u16::MAX),
-                        "struct-return stack slot index exceeds u16 limit"
-                    );
-                    self.stack_slots.push(MirStackSlot {
-                        size: padded,
-                        align: desc.align().max(8),
-                    });
-                    ret_pack_src1 = (slot << 16) | u32::from(desc.encode_u16());
+                    ret_pack_src1 = self.struct_return_slot(desc);
                 }
                 let dst = if mty == MirType::Void {
                     NO_VREG
@@ -3672,7 +4310,7 @@ impl<'a> MirBuilder<'a> {
                 self.emit(MirInst {
                     op: MirOp::CallIndirect,
                     ty: mty,
-                    aux: *args_len,
+                    aux: nargs,
                     dst,
                     src0: fn_ptr,
                     src1: ret_pack_src1,
@@ -3975,19 +4613,24 @@ impl<'a> MirBuilder<'a> {
         // Composite `struct`/`union` argument:
         if let HirType::Struct(sid) = *self.types.get(val_hir_ty) {
             let (res_ptr, sz, al) = self.alloc_va_struct_result_ptr(sid);
-            if sz > 16 {
+            if sz > 16 && !self.types.is_long_complex(val_hir_ty) {
                 // AAPCS64 passes `> 16`B composites in `...` via an 8-byte indirect pointer!
                 let ind_ptr = self.emit_va_arg_aarch64(ap_ptr, HirTypeTable::U64, MirType::Ptr);
                 self.emit_memcpy_fixed(res_ptr, ind_ptr, sz, al.min(8));
                 return res_ptr;
             }
-            if let Some(desc) = self.types.classify_small_struct_ret(sid)
-                && let Some((count, elem_mty, elem_bytes)) = match desc.aapcs {
-                    AapcsSmallRet::HfaF32(c) => Some((u32::from(c), MirType::F32, 4u32)),
-                    AapcsSmallRet::HfaF64(c) => Some((u32::from(c), MirType::F64, 8u32)),
-                    AapcsSmallRet::Gprs(_) => None,
-                }
-            {
+            let hfa = if self.types.is_long_complex(val_hir_ty) {
+                Some((2, MirType::V128, 16))
+            } else {
+                self.types
+                    .classify_small_struct_ret(sid)
+                    .and_then(|desc| match desc.aapcs {
+                        AapcsSmallRet::HfaF32(c) => Some((u32::from(c), MirType::F32, 4u32)),
+                        AapcsSmallRet::HfaF64(c) => Some((u32::from(c), MirType::F64, 8u32)),
+                        AapcsSmallRet::Gprs(_) => None,
+                    })
+            };
+            if let Some((count, elem_mty, elem_bytes)) = hfa {
                 // AAPCS64 §C.3 / §C.5: HFAs in `...` occupy `count` 16-byte slots in `__vr_top`
                 // (`q0..q7` save area) or spill contiguously to `__stack` while saturating `__vr_offs = 0`!
                 let need_vr_bytes = (count * 16) as i64;
@@ -4913,7 +5556,9 @@ fn lower_hir_func(
                     _ => 1,
                 };
                 let is_struct = matches!(types.get(sym.ty), HirType::Struct(_));
-                let is_aggregate = is_struct || matches!(types.get(sym.ty), HirType::Array { .. });
+                let is_aggregate = is_struct
+                    || matches!(types.get(sym.ty), HirType::Array { .. })
+                    || (sym.is_param && sym.ty == types.long_double_x87_ty);
                 let eff_align = types.align_of(sym.ty).max(1).max(extra_align);
                 if is_aggregate || sym.address_taken || extra_align > 1 {
                     let slot = builder.stack_slots.len() as u32;
@@ -4970,11 +5615,42 @@ fn lower_hir_func(
 
     let mut param_tys = Vec::with_capacity(hf.params.len());
     let mut param_struct_layouts = Vec::with_capacity(hf.params.len());
-    for (p_idx, &psym) in hf.params.iter().enumerate() {
+    let mut fp = FpArgs::default();
+    for &psym in &hf.params {
         // Preserve the union-typed local storage, but capture a transparent
         // parameter exactly as its first member at offset zero.
         let hir_pty = types.parameter_abi_type(hf.symbols[psym.0 as usize].ty);
+        if fp.before(types, hir_pty) {
+            param_tys.push(MirType::V128);
+            param_struct_layouts.push(None);
+        }
+        let p_idx = param_tys.len();
+        if hir_pty == types.long_double_x87_ty {
+            param_tys.push(MirType::encode_struct_param_abi(None));
+            param_struct_layouts.push(Some((16, 16)));
+            let addr = builder.sym_addr(psym);
+            builder.emit(MirInst {
+                op: MirOp::ParamStructCopy,
+                ty: MirType::Ptr,
+                aux: p_idx as u16,
+                dst: NO_VREG,
+                src0: addr,
+                src1: 16,
+            });
+            continue;
+        }
         if let HirType::Struct(sid) = *types.get(hir_pty) {
+            if types.char_is_unsigned && types.is_long_complex(hir_pty) {
+                let addr = builder.sym_addr(psym);
+                for offset in [0, 16] {
+                    let idx = param_tys.len() as u32;
+                    param_tys.push(MirType::V128);
+                    param_struct_layouts.push(None);
+                    let v = builder.scalar_inst(MirOp::Param, MirType::V128, 0, idx, 0);
+                    builder.store_at(addr, offset, v);
+                }
+                continue;
+            }
             if !is_pure_device && types.struct_is_v128_abi_wrapper(sid) {
                 param_tys.push(MirType::V128);
                 param_struct_layouts.push(None);
@@ -5090,7 +5766,9 @@ fn lower_hir_func(
     let returns_v128_struct = !is_pure_device
         && !hf.has_sret
         && matches!(*types.get(hf.ret_ty), HirType::Struct(sid) if types.struct_is_v128_abi_wrapper(sid));
-    let ret_ty = if returns_v128_struct {
+    let ret_ty = if types.is_long_complex(hf.ret_ty) || hf.ret_ty == types.long_double_x87_ty {
+        MirType::Void
+    } else if returns_v128_struct {
         MirType::V128
     } else {
         lower_type(hf.ret_ty, types)

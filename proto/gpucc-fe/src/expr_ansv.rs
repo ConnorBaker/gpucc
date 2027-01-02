@@ -30,6 +30,8 @@ pub enum UnaryExprOp {
     PreDec,
     SizeofExpr,
     AlignofExpr,
+    Real,
+    Imag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,7 +123,7 @@ pub struct LongDoubleLitVal {
 }
 
 /// Non-negative x87 extended-precision constant `mant * 2^exp2` (`mant` at most 64 bits wide),
-/// or `+inf` when `is_inf`. Only used to fold a literal into another arithmetic type.
+/// or `+inf` when `is_inf`. Used for scalar folding and complex values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct X87Const {
     pub mant: u64,
@@ -130,6 +132,18 @@ pub struct X87Const {
 }
 
 impl X87Const {
+    /// Explicit integer bit, biased exponent and 6 padding bytes for SysV AMD64.
+    pub(crate) fn bits(self) -> u128 {
+        let packed = if self.is_inf {
+            0x7fffu128 << 63
+        } else {
+            let q = BigNat(vec![self.mant as u32, (self.mant >> 32) as u32]);
+            ieee_bits_round(&q, i64::from(self.exp2), false, 63, 15)
+        };
+        let exp = packed >> 63;
+        (exp << 64) | (u128::from(exp != 0) << 63) | (packed & ((1 << 63) - 1))
+    }
+
     /// Round-to-nearest-even conversion to `double` (`(double)lit`).
     pub fn to_f64(self) -> f64 {
         if self.is_inf {
@@ -169,6 +183,13 @@ impl X87Const {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ImaginaryLit {
+    Float(f32),
+    Double(f64),
+    Long(LongDoubleLitVal),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprNodeKind {
     IntLit(IntLitVal),
@@ -177,6 +198,7 @@ pub enum ExprNodeKind {
     /// `long double` constant (`l` / `L` suffix), correctly rounded (to nearest-even) from the
     /// literal's decimal or hexadecimal spelling for both `long double` formats.
     LongDoubleLit(LongDoubleLitVal),
+    Imaginary(ImaginaryLit),
     StringLit(String),
     /// Wide / UTF-16 / UTF-32 string literal (`L"..."` / `U"..."` -> `unit_bytes = 4`,
     /// `u"..."` -> `unit_bytes = 2`). `bytes` holds the little-endian encoded code units
@@ -328,11 +350,9 @@ pub fn try_parse_type_slice(
             i += 1;
             "bool".to_string()
         }
-        TokKind::KwFloat => {
-            i += 1;
-            "float".to_string()
-        }
-        TokKind::KwChar
+        TokKind::KwFloat
+        | TokKind::KwComplex
+        | TokKind::KwChar
         | TokKind::KwShort
         | TokKind::KwInt
         | TokKind::KwLong
@@ -610,6 +630,8 @@ fn parse_c99_numeric_specifiers(
     let mut long_cnt = 0u8;
     let mut has_int = false;
     let mut has_double = false;
+    let mut has_float = false;
+    let mut has_complex = false;
     let mut has_signed = false;
     let mut has_unsigned = false;
     let mut any_type_kw = false;
@@ -644,6 +666,14 @@ fn parse_c99_numeric_specifiers(
                 has_int = true;
                 any_type_kw = true;
             }
+            TokKind::KwComplex if !has_complex => {
+                has_complex = true;
+                any_type_kw = true;
+            }
+            TokKind::KwFloat if !has_float => {
+                has_float = true;
+                any_type_kw = true;
+            }
             TokKind::KwDouble => {
                 if has_double {
                     return None;
@@ -674,11 +704,19 @@ fn parse_c99_numeric_specifiers(
     if !any_type_kw || (has_signed && has_unsigned) {
         return None;
     }
-    let cname = if has_double {
+    let cname = if has_double || has_float || has_complex {
         if has_char || has_short || has_int || has_signed || has_unsigned || long_cnt > 1 {
             return None;
         }
-        if long_cnt == 1 { "long double" } else { "double" }
+        match (has_float, has_double, long_cnt, has_complex) {
+            (true, false, 0, false) => "float",
+            (true, false, 0, true) => "float _Complex",
+            (false, true, 1, false) => "long double",
+            (false, true, 1, true) => "long double _Complex",
+            (false, true, 0, false) => "double",
+            (false, _, 0, true) => "double _Complex", // GNU bare _Complex
+            _ => return None,
+        }
     } else if has_char {
         if has_short || long_cnt > 0 || has_int {
             return None;
@@ -1000,6 +1038,25 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
         if tk == TokKind::Ident && !after_value && tokens.text(src, t) == "__extension__" {
             t += 1;
             continue;
+        }
+
+        if tk == TokKind::Ident && !after_value {
+            let projection = match tokens.text(src, t) {
+                "__real" | "__real__" => Some(UnaryExprOp::Real),
+                "__imag" | "__imag__" => Some(UnaryExprOp::Imag),
+                _ => None,
+            };
+            if let Some(op) = projection {
+                kinds.push(ExprNodeKind::Unary(op));
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 13,
+                    tie: idx,
+                    index: idx,
+                });
+                t += 1;
+                continue;
+            }
         }
 
         // 0a. `sizeof(Type)` vs `sizeof(expr)` / `sizeof expr`
@@ -1359,6 +1416,19 @@ pub fn parse_expr_ansv<B: ComputeBackend>(
             // number (`1'.'5`). These are operands, not digit separators.
             TokKind::IntLit | TokKind::FloatLit | TokKind::CharLit if after_value => {
                 return Err(format!("missing operator before `{}`", tokens.text(src, t)));
+            }
+            TokKind::IntLit | TokKind::FloatLit
+                if let Some(lit) = imaginary_literal(tokens.text(src, t), tk)? =>
+            {
+                kinds.push(ExprNodeKind::Imaginary(lit));
+                keys.push(AnsvKey {
+                    depth: eff_depth,
+                    prec: 15,
+                    tie: idx,
+                    index: idx,
+                });
+                after_value = true;
+                t += 1;
             }
             TokKind::IntLit => {
                 let val = parse_int_literal(tokens.text(src, t))?;
@@ -1824,6 +1894,59 @@ fn strip_digit_separators(raw: &str, mut radix: u32) -> Result<Cow<'_, str>, Str
 pub fn strip_float_digit_separators(raw: &str) -> Result<Cow<'_, str>, String> {
     let hex = raw.starts_with("0x") || raw.starts_with("0X");
     strip_digit_separators(raw, if hex { 16 } else { 10 })
+}
+
+/// GNU imaginary suffixes can precede or follow the precision marker. The
+/// lexer deliberately keeps integer-spelled `4i` and `0xfi` as `IntLit`s.
+fn imaginary_literal(text: &str, kind: TokKind) -> Result<Option<ImaginaryLit>, String> {
+    let imag = ['i', 'I', 'j', 'J'];
+    let width = ['f', 'F', 'l', 'L'];
+    let is_hex = text.starts_with("0x") || text.starts_with("0X");
+    let (body, suffix) = if let Some(s) = text.strip_suffix(imag) {
+        let core = if is_hex && kind == TokKind::IntLit {
+            s.strip_suffix(['l', 'L']).unwrap_or(s)
+        } else {
+            s.strip_suffix(width).unwrap_or(s)
+        };
+        (core, &s[core.len()..])
+    } else if let Some(s) = text.strip_suffix(width)
+        && let Some(core) = s.strip_suffix(imag)
+    {
+        (core, &text[s.len()..])
+    } else {
+        return Ok(None);
+    };
+    let raw = strip_float_digit_separators(body)?;
+    let integer = if kind == TokKind::IntLit {
+        Some(parse_int_literal(body)?.bits)
+    } else {
+        None
+    };
+    if matches!(suffix, "L" | "l") {
+        let value = integer.map(|n| n.to_string());
+        let raw = value.as_deref().unwrap_or(&raw);
+        return Ok(Some(ImaginaryLit::Long(LongDoubleLitVal {
+            binary128: f128_bits_from_literal(raw)?,
+            x87: x87_const_from_literal(raw)?,
+        })));
+    }
+    let invalid = || format!("invalid imaginary literal `{text}`");
+    let val = if let Some(n) = integer {
+        n as f64
+    } else if is_hex {
+        parse_hex_float(&raw)?
+    } else {
+        raw.parse().map_err(|_| invalid())?
+    };
+    Ok(Some(if matches!(suffix, "f" | "F") {
+        ImaginaryLit::Float(if is_hex || integer.is_some() {
+            val as f32
+        } else {
+            raw.parse().map_err(|_| invalid())?
+        })
+    } else {
+        ImaginaryLit::Double(val)
+    }))
 }
 
 pub fn parse_int_literal(raw: &str) -> Result<IntLitVal, String> {
@@ -2458,55 +2581,24 @@ pub fn f128_bits_from_literal(raw: &str) -> Result<u128, String> {
     })
 }
 
-/// The x87 80-bit extended-precision value of a C floating literal body: the literal rounded to
-/// a 64-bit significand (nearest-even). Values below the x87 normal range keep full precision,
-/// which cannot change any conversion to `double`, `float` or an integer (all are zero there).
+/// Round directly to the x87 significand (64 bits, including the explicit
+/// integer bit). In particular, avoid double rounding subnormal components.
 pub fn x87_const_from_literal(raw: &str) -> Result<X87Const, String> {
-    let zero = X87Const {
-        mant: 0,
-        exp2: 0,
-        is_inf: false,
+    let bits = match parse_exact_float_literal(raw)? {
+        ExactLiteral::Zero => 0,
+        ExactLiteral::Overflow => F128_EXP_INF << 63,
+        ExactLiteral::Scaled { q, exp2, sticky } => ieee_bits_round(&q, exp2, sticky, 63, 15),
     };
-    let inf = X87Const {
-        mant: 0,
-        exp2: 0,
-        is_inf: true,
-    };
-    Ok(match parse_exact_float_literal(raw)? {
-        ExactLiteral::Zero => zero,
-        ExactLiteral::Overflow => inf,
-        ExactLiteral::Scaled { q, exp2, sticky } => {
-            let nb = q.bit_len() as i64;
-            let drop = nb - 64;
-            let (mut mant, mut lsb_exp) = if drop <= 0 {
-                (q.bits_from(0), exp2)
-            } else {
-                let d = drop as u64;
-                let mut m = q.bits_from(d) & u128::from(u64::MAX);
-                let round = q.bit(d - 1);
-                let st = sticky || q.any_low_bits(d - 1);
-                if round && (st || (m & 1) != 0) {
-                    m += 1;
-                }
-                (m, exp2 + drop)
-            };
-            if mant >> 64 != 0 {
-                mant >>= 1;
-                lsb_exp += 1;
-            }
-            let msb_exp = lsb_exp + (128 - i64::from(mant.leading_zeros())) - 1;
-            if msb_exp > 16383 {
-                inf
-            } else if msb_exp < -17000 {
-                zero
-            } else {
-                X87Const {
-                    mant: mant as u64,
-                    exp2: lsb_exp as i32,
-                    is_inf: false,
-                }
-            }
-        }
+    let exp = (bits >> 63) as i32;
+    let is_inf = exp == 0x7fff;
+    Ok(X87Const {
+        mant: if is_inf {
+            0
+        } else {
+            (bits as u64) | (u64::from(exp != 0) << 63)
+        },
+        exp2: exp.max(1) - 16383 - 63,
+        is_inf,
     })
 }
 

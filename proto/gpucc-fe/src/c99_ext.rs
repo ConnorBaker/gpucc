@@ -77,6 +77,51 @@ pub fn resolve_builtin_c99_type(name: &str) -> Option<TypeId> {
     }
 }
 
+/// C99 <complex.h> projection and conjugation families. As with the other
+/// math builtins the spelling fixes the argument type, not the operand.
+pub(crate) fn complex_builtin<'a>(
+    name: &'a str,
+    types: &HirTypeTable,
+) -> Option<(&'a str, TypeId)> {
+    let name = name.strip_prefix("__builtin_").unwrap_or(name);
+    let (fun, elem) = if let Some(fun) = name.strip_suffix('f') {
+        (fun, HirTypeTable::F32)
+    } else if matches!(name, "creall" | "cimagl" | "conjl") {
+        (&name[..name.len() - 1], types.long_double_ty())
+    } else {
+        (name, HirTypeTable::F64)
+    };
+    matches!(fun, "creal" | "cimag" | "conj").then(|| (fun, types.complex_of(elem).unwrap()))
+}
+
+/// glibc <tgmath.h> passes candidate function *designators* followed by
+/// the value. Don't evaluate or take the addresses of the unused functions.
+pub(crate) fn complex_tgmath<'a>(
+    tree: &'a ExprCartesianTree,
+    args: &[u32],
+) -> Option<(&'a str, u32)> {
+    let (&arg, candidates) = args.split_last()?;
+    let &[f, d, l, ..] = candidates else {
+        return None;
+    };
+    let ident = |idx: u32| match tree.kinds.get(idx as usize)? {
+        ExprNodeKind::Ident(s) => Some(s.as_str()),
+        _ => None,
+    };
+    let name = ident(d)?;
+    (matches!(name, "conj" | "creal" | "cimag")
+        && ident(f)?.strip_suffix('f') == Some(name)
+        && ident(l)?.strip_suffix('l') == Some(name))
+    .then_some((name, arg))
+}
+
+pub(crate) fn complex_tgmath_type(types: &HirTypeTable, operand: TypeId) -> TypeId {
+    let elem = types.complex_elem(operand).unwrap_or(operand);
+    types
+        .complex_of(elem)
+        .unwrap_or_else(|| types.complex_of(HirTypeTable::F64).unwrap())
+}
+
 /// C99 Section 6.3.1.1 integer promotion: narrow integer types (`_Bool`, `char`, `unsigned char`,
 /// `short`, `unsigned short`) promote to `int` (`I32`).
 #[inline]
@@ -2791,6 +2836,13 @@ pub enum ConstVal {
     },
     F32(f32),
     F64(f64),
+    /// Arithmetic constant in the float or double complex domain. Keep both
+    /// components, including independent signs of zero for CMPLX and conj.
+    Complex {
+        elem: TypeId,
+        re: f64,
+        im: f64,
+    },
     /// Address constant `&symbol + addend` (C99 §6.6p9), emitted as a data relocation. `addend` is in
     /// bytes; `stride` is the size of the pointed-to type, by which further pointer arithmetic
     /// (`g_arr + 2`, `&g_arr[3]`) is scaled (`1` for `void *`, function, or unknown pointees).
@@ -2878,7 +2930,7 @@ impl ConstVal {
         match self {
             Self::Int { bits, .. } => Ok(*bits),
             Self::F32(f) => Ok(*f as i64),
-            Self::F64(d) => Ok(*d as i64),
+            Self::F64(d) | Self::Complex { re: d, .. } => Ok(*d as i64),
             Self::SymAddr { symbol, .. } => Err(format!(
                 "symbol address `&{symbol}` is not an integer constant expression"
             )),
@@ -2901,7 +2953,7 @@ impl ConstVal {
                 ..
             } => Ok(*bits as f64),
             Self::F32(f) => Ok(*f as f64),
-            Self::F64(d) => Ok(*d),
+            Self::F64(d) | Self::Complex { re: d, .. } => Ok(*d),
             Self::SymAddr { symbol, .. } => Err(format!(
                 "symbol address `&{symbol}` cannot initialize floating constant"
             )),
@@ -2916,9 +2968,102 @@ impl ConstVal {
         match self {
             Self::Int { bits, .. } => *bits != 0,
             Self::F32(f) => *f != 0.0,
+            Self::Complex { re, im, .. } => *re != 0.0 || *im != 0.0,
             Self::F64(d) => *d != 0.0,
             Self::SymAddr { .. } | Self::StrAddr(_) | Self::WideStrAddr { .. } => true,
         }
+    }
+
+    fn pair(elem: TypeId, re: f64, im: f64) -> Self {
+        let round = |x: f64| {
+            if elem == HirTypeTable::F32 {
+                (x as f32) as f64
+            } else {
+                x
+            }
+        };
+        Self::Complex {
+            elem,
+            re: round(re),
+            im: round(im),
+        }
+    }
+
+    fn imaginary(&self) -> f64 {
+        if let Self::Complex { im, .. } = self {
+            *im
+        } else {
+            0.0
+        }
+    }
+
+    fn complex_binary(&self, op: BinExprOp, rhs: &Self) -> Result<Self, String> {
+        use BinExprOp::*;
+        let wide = |x: &Self| {
+            matches!(
+                x,
+                Self::F64(_)
+                    | Self::Complex {
+                        elem: HirTypeTable::F64,
+                        ..
+                    }
+            )
+        };
+        let elem = if wide(self) || wide(rhs) {
+            HirTypeTable::F64
+        } else {
+            HirTypeTable::F32
+        };
+        let round = |x: f64| {
+            if elem == HirTypeTable::F32 {
+                (x as f32) as f64
+            } else {
+                x
+            }
+        };
+        let (a, b) = (round(self.as_f64()?), self.imaginary());
+        let (c, d) = (round(rhs.as_f64()?), rhs.imaginary());
+        let left = matches!(self, Self::Complex { .. });
+        let right = matches!(rhs, Self::Complex { .. });
+        let (re, im) = match op {
+            Eq | Ne => return Ok(Self::int32(i64::from((a == c && b == d) == (op == Eq)))),
+            Add => (
+                a + c,
+                if left && right {
+                    b + d
+                } else if left {
+                    b
+                } else {
+                    d
+                },
+            ),
+            Sub => (
+                a - c,
+                if left && right {
+                    b - d
+                } else if left {
+                    b
+                } else {
+                    -d
+                },
+            ),
+            Mul if !right => (a * c, b * c),
+            Mul if !left => (a * c, a * d),
+            Mul => (round(a * c) - round(b * d), round(a * d) + round(b * c)),
+            Div if !right => (a / c, b / c),
+            Div if c.abs() >= d.abs() => {
+                let r = d / c;
+                let denom = c + d * r;
+                ((a + b * r) / denom, (b - a * r) / denom)
+            }
+            Div => {
+                let r = c / d;
+                let denom = c * r + d;
+                ((a * r + b) / denom, (b * r - a) / denom)
+            }
+            _ => return Err(format!("invalid operator `{op:?}` on _Complex constants")),
+        };
+        Ok(Self::pair(elem, re, im))
     }
 
     fn is_float(&self) -> bool {
@@ -3180,6 +3325,16 @@ fn const_lvalue_address(
                     stride: types.size_of(ty).max(1) as i64,
                 },
             ));
+        }
+        ExprNodeKind::Unary(op @ (UnaryExprOp::Real | UnaryExprOp::Imag)) => {
+            let (ty, base) = address(rhs)?;
+            let elem = types.complex_elem(ty).ok_or("expected _Complex lvalue")?;
+            let off = if *op == UnaryExprOp::Imag {
+                types.size_of(elem)
+            } else {
+                0
+            };
+            (elem, base, i64::from(off))
         }
         ExprNodeKind::Unary(UnaryExprOp::Deref) => return deref(rhs),
         ExprNodeKind::Binary(op @ (BinExprOp::Dot | BinExprOp::Arrow)) => {
@@ -3821,6 +3976,15 @@ pub(crate) fn infer_const_sizeof_expr_type(
         }
         ExprNodeKind::FloatLit(_) => Ok(HirTypeTable::F32),
         ExprNodeKind::DoubleLit(_) => Ok(HirTypeTable::F64),
+        ExprNodeKind::Imaginary(v) => {
+            use crate::expr_ansv::ImaginaryLit;
+            let elem = match v {
+                ImaginaryLit::Float(_) => HirTypeTable::F32,
+                ImaginaryLit::Double(_) => HirTypeTable::F64,
+                ImaginaryLit::Long(_) => types.long_double_ty(),
+            };
+            Ok(types.complex_of(elem).unwrap())
+        }
         ExprNodeKind::LongDoubleLit(_) => Ok(types.long_double_ty()),
         ExprNodeKind::Ident(name) => {
             if let Some(t) = sym_ty(name).or_else(|| types.value_sym_types.get(name).copied()) {
@@ -4041,6 +4205,11 @@ pub(crate) fn infer_const_sizeof_expr_type(
                         _ => Err("dereference of non-pointer in `sizeof`".to_string()),
                     }
                 }
+                UnaryExprOp::Real | UnaryExprOp::Imag => {
+                    let ty =
+                        infer_const_sizeof_expr_type(src, tokens, dyck, tree, rhs, types, sym_ty)?;
+                    Ok(types.complex_elem(ty).unwrap_or(ty))
+                }
                 UnaryExprOp::Neg | UnaryExprOp::BitNot => {
                     let inner = infer_const_sizeof_expr_type(
                         src, tokens, dyck, tree, rhs, types, sym_ty,
@@ -4082,7 +4251,9 @@ pub(crate) fn infer_const_sizeof_expr_type(
             )?;
             let lt = decay(lt_raw, types);
             let rt = decay(rt_raw, types);
-            if lt == rt {
+            if types.complex_elem(lt).is_some() || types.complex_elem(rt).is_some() {
+                types.complex_common(lt, rt)
+            } else if lt == rt {
                 Ok(lt)
             } else if matches!(types.get(lt), HirType::Ptr(_) | HirType::FnPtr(_)) {
                 Ok(lt)
@@ -4093,6 +4264,19 @@ pub(crate) fn infer_const_sizeof_expr_type(
             }
         }
         ExprNodeKind::Binary(bop) => {
+            if matches!(
+                bop,
+                BinExprOp::Lt | BinExprOp::Le | BinExprOp::Gt | BinExprOp::Ge
+            ) {
+                for child in [tree.left[node as usize], tree.right[node as usize]] {
+                    let ty = infer_const_sizeof_expr_type(
+                        src, tokens, dyck, tree, child, types, sym_ty,
+                    )?;
+                    if types.complex_elem(ty).is_some() {
+                        return Err(format!("invalid operator `{bop:?}` on _Complex operands"));
+                    }
+                }
+            }
             if matches!(
                 bop,
                 BinExprOp::Eq
@@ -4148,6 +4332,9 @@ pub(crate) fn infer_const_sizeof_expr_type(
                 sym_ty,
             )?;
             let rt = decay(rt_raw, types);
+            if types.complex_elem(lt).is_some() || types.complex_elem(rt).is_some() {
+                return types.complex_common(lt, rt);
+            }
             if matches!(types.get(lt), HirType::Vector { .. }) {
                 return Ok(lt);
             }
@@ -4166,6 +4353,38 @@ pub(crate) fn infer_const_sizeof_expr_type(
         ExprNodeKind::Call => {
             let callee = tree.left[node as usize];
             if let ExprNodeKind::Ident(fname) = &tree.kinds[callee as usize] {
+                if fname == "__builtin_tgmath"
+                    && let Some((name, arg)) = complex_tgmath(tree, &tree.collect_call_args(node))
+                {
+                    let operand =
+                        infer_const_sizeof_expr_type(src, tokens, dyck, tree, arg, types, sym_ty)?;
+                    let ty = complex_tgmath_type(types, operand);
+                    return Ok(if name == "conj" {
+                        ty
+                    } else {
+                        types.complex_elem(ty).unwrap()
+                    });
+                }
+                if fname == "__builtin_complex" {
+                    let args = tree.collect_call_args(node);
+                    let &[re, im] = args.as_slice() else {
+                        return Err("__builtin_complex expects two arguments".into());
+                    };
+                    let a =
+                        infer_const_sizeof_expr_type(src, tokens, dyck, tree, re, types, sym_ty)?;
+                    let b =
+                        infer_const_sizeof_expr_type(src, tokens, dyck, tree, im, types, sym_ty)?;
+                    return types.complex_of(a).filter(|_| a == b).ok_or_else(|| {
+                        "__builtin_complex requires matching real floating-point arguments".into()
+                    });
+                }
+                if let Some((fun, ty)) = complex_builtin(fname, types) {
+                    return Ok(if fun == "conj" {
+                        ty
+                    } else {
+                        types.complex_elem(ty).unwrap()
+                    });
+                }
                 if fname == "__builtin_types_compatible_p" {
                     return Ok(HirTypeTable::I32);
                 }
@@ -4266,6 +4485,11 @@ fn const_cast_to(inner: ConstVal, tid: TypeId, types: &HirTypeTable) -> Result<C
             other => other.as_i64(),
         }
     };
+    if let Some(elem) = types.complex_elem(tid)
+        && !types.is_long_double(elem)
+    {
+        return Ok(ConstVal::pair(elem, inner.as_f64()?, inner.imaginary()));
+    }
     match types.get(tid) {
         HirType::F64 => Ok(ConstVal::F64(inner.as_f64()?)),
         HirType::F32 => Ok(ConstVal::F32(inner.as_f64()? as f32)),
@@ -4344,6 +4568,14 @@ pub(crate) fn eval_const_node(
         }
         ExprNodeKind::FloatLit(v) => Ok(ConstVal::F32(*v)),
         ExprNodeKind::DoubleLit(v) => Ok(ConstVal::F64(*v)),
+        ExprNodeKind::Imaginary(lit) => {
+            use crate::expr_ansv::ImaginaryLit;
+            match *lit {
+                ImaginaryLit::Float(v) => Ok(ConstVal::pair(HirTypeTable::F32, 0.0, v as f64)),
+                ImaginaryLit::Double(v) => Ok(ConstVal::pair(HirTypeTable::F64, 0.0, v)),
+                ImaginaryLit::Long(_) => Err("expected a long double _Complex initializer".into()),
+            }
+        }
         ExprNodeKind::LongDoubleLit(_) => Err(
             "unsupported: `long double` arithmetic in a constant expression (only a plain \
              `long double` literal may initialize a `long double` object)"
@@ -4469,6 +4701,35 @@ pub(crate) fn eval_const_node(
             let callee = tree.left[node as usize];
             let args = tree.collect_call_args(node);
             if let ExprNodeKind::Ident(fname) = &tree.kinds[callee as usize] {
+                if fname == "__builtin_complex" {
+                    let ty = infer_const_sizeof_expr_type(
+                        src,
+                        tokens,
+                        dyck,
+                        tree,
+                        node,
+                        &mut types.clone(),
+                        sym_ty,
+                    )?;
+                    let elem = types.complex_elem(ty).unwrap();
+                    if types.is_long_double(elem) {
+                        return Err("expected a long double _Complex initializer".into());
+                    }
+                    let eval =
+                        |i| eval_const_node(src, tokens, dyck, tree, i, types, sym_ty)?.as_f64();
+                    return Ok(ConstVal::pair(elem, eval(args[0])?, eval(args[1])?));
+                }
+                if let Some((fun, ty)) = complex_builtin(fname, types)
+                    && args.len() == 1
+                {
+                    let elem = types.complex_elem(ty).unwrap();
+                    let val = eval_const_node(src, tokens, dyck, tree, args[0], types, sym_ty)?;
+                    return match fun {
+                        "conj" => Ok(ConstVal::pair(elem, val.as_f64()?, -val.imaginary())),
+                        "creal" => const_cast_to(val, elem, types),
+                        _ => const_cast_to(ConstVal::F64(val.imaginary()), elem, types),
+                    };
+                }
                 match fname.as_str() {
                     "__builtin_types_compatible_p" => {
                         let [a, b] = args.as_slice() else {
@@ -4636,6 +4897,19 @@ pub(crate) fn eval_const_node(
                         _ => Err("unsupported dereference in constant expression".to_string()),
                     }
                 }
+                UnaryExprOp::Real | UnaryExprOp::Imag => {
+                    let value = eval_const_node(src, tokens, dyck, tree, rhs, types, sym_ty)?;
+                    match value {
+                        ConstVal::Complex { elem, re, im } => {
+                            let n = if *uop == UnaryExprOp::Real { re } else { im };
+                            const_cast_to(ConstVal::F64(n), elem, types)
+                        }
+                        _ if *uop == UnaryExprOp::Real => Ok(value),
+                        ConstVal::F32(_) => Ok(ConstVal::F32(0.0)),
+                        ConstVal::F64(_) => Ok(ConstVal::F64(0.0)),
+                        _ => Ok(ConstVal::int32(0)),
+                    }
+                }
                 UnaryExprOp::Neg => {
                     match eval_const_node(src, tokens, dyck, tree, rhs, types, sym_ty)? {
                         ConstVal::Int {
@@ -4644,6 +4918,7 @@ pub(crate) fn eval_const_node(
                             is_long,
                         } => Ok(ConstVal::int(bits.wrapping_neg(), is_unsigned, is_long)),
                         ConstVal::F32(f) => Ok(ConstVal::F32(-f)),
+                        ConstVal::Complex { elem, re, im } => Ok(ConstVal::pair(elem, -re, -im)),
                         ConstVal::F64(d) => Ok(ConstVal::F64(-d)),
                         ConstVal::SymAddr { .. }
                         | ConstVal::StrAddr(_)
@@ -4659,6 +4934,7 @@ pub(crate) fn eval_const_node(
                             is_unsigned,
                             is_long,
                         } => Ok(ConstVal::int(!bits, is_unsigned, is_long)),
+                        ConstVal::Complex { elem, re, im } => Ok(ConstVal::pair(elem, re, -im)),
                         _ => Err("invalid operand to `~` in constant expression".to_string()),
                     }
                 }
@@ -4744,6 +5020,18 @@ pub(crate) fn eval_const_node(
                     ) => {
                         let (u, l) = const_common_int_type(*ua, *la, *ub, *lb);
                         Ok(ConstVal::int(taken.as_i64()?, u, l))
+                    }
+                    (ConstVal::Complex { .. }, _) | (_, ConstVal::Complex { .. }) => {
+                        let ty = infer_const_sizeof_expr_type(
+                            src,
+                            tokens,
+                            dyck,
+                            tree,
+                            node,
+                            &mut types.clone(),
+                            sym_ty,
+                        )?;
+                        const_cast_to(taken, ty, types)
                     }
                     _ if lv.is_float() || rv.is_float() => {
                         if matches!(lv, ConstVal::F64(_)) || matches!(rv, ConstVal::F64(_)) {
@@ -4847,6 +5135,9 @@ pub(crate) fn eval_const_node(
                 types,
                 sym_ty,
             )?;
+            if matches!(lv, ConstVal::Complex { .. }) || matches!(rv, ConstVal::Complex { .. }) {
+                return lv.complex_binary(*bop, &rv);
+            }
             if lv.is_float() || rv.is_float() {
                 let is_f64 = matches!(lv, ConstVal::F64(_)) || matches!(rv, ConstVal::F64(_));
                 let a = lv.as_f64()?;
@@ -5871,7 +6162,7 @@ fn collect_const_leaf_places(
                 collect_const_leaf_places(elem, byte_off + k * elem_sz, types, out);
             }
         }
-        HirType::Struct(sid) => {
+        HirType::Struct(sid) if types.complex_elem(ty).is_none() => {
             let sdef = &types.structs[sid.0 as usize];
             let limit = if sdef.is_union {
                 sdef.member_order.len().min(1)
@@ -6155,6 +6446,161 @@ fn compound_init_type(
     Ok(types.intern_array(ty, len))
 }
 
+/// Preserve long components exactly (including 0.1L, signed zeros and the
+/// full exponent range). Compose disjoint real and imaginary literals without
+/// rounding the wide component through a host f64. Like scalar long double,
+/// do not silently fold arbitrary extended arithmetic at double precision.
+fn const_long_pair(
+    src: &str,
+    tokens: &TokTable,
+    dyck: &DyckTree,
+    tree: &ExprCartesianTree,
+    node: u32,
+    types: &HirTypeTable,
+    sym_ty: SymTypeResolver<'_>,
+) -> Result<[u128; 2], String> {
+    use crate::expr_ansv::{
+        ImaginaryLit, LongDoubleLitVal, f128_bits_from_f64, f128_bits_from_int,
+    };
+    let sign = 1u128 << if types.char_is_unsigned { 127 } else { 79 };
+    let wide = |v: LongDoubleLitVal| {
+        if types.char_is_unsigned {
+            v.binary128
+        } else {
+            v.x87.bits()
+        }
+    };
+    // Binary128 and x87 have the same exponent bias. Every double or 64-bit
+    // integer fits exactly, so rebiasing and rounding are unnecessary.
+    let bits = |v: u128| {
+        if types.char_is_unsigned {
+            return v;
+        }
+        let exp = v >> 112;
+        (exp << 64) | (u128::from(exp & 0x7fff != 0) << 63) | ((v >> 49) & ((1 << 63) - 1))
+    };
+    let eval = |n| const_long_pair(src, tokens, dyck, tree, n, types, sym_ty);
+    let idx = node as usize;
+    let (lhs, rhs) = (tree.left[idx], tree.right[idx]);
+    match &tree.kinds[idx] {
+        ExprNodeKind::Imaginary(ImaginaryLit::Long(v)) => return Ok([0, wide(*v)]),
+        ExprNodeKind::LongDoubleLit(v) => return Ok([wide(*v), 0]),
+        ExprNodeKind::Cast(spec) => {
+            let t = types
+                .clone()
+                .resolve_parsed_type(spec, &FxHashMap::default())?;
+            if types.is_long_complex(t) {
+                return eval(rhs);
+            }
+            if types.is_long_double(t) {
+                return Ok([eval(rhs)?[0], 0]);
+            }
+        }
+        ExprNodeKind::Call if matches!(&tree.kinds[lhs as usize], ExprNodeKind::Ident(s) if s == "__builtin_complex") =>
+        {
+            let ty = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                node,
+                &mut types.clone(),
+                sym_ty,
+            )?;
+            if types.is_long_complex(ty) {
+                let args = tree.collect_call_args(node);
+                return Ok([eval(args[0])?[0], eval(args[1])?[0]]);
+            }
+        }
+        ExprNodeKind::Unary(op @ (UnaryExprOp::Neg | UnaryExprOp::BitNot)) => {
+            let ty = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                rhs,
+                &mut types.clone(),
+                sym_ty,
+            )?;
+            if types.is_long_double(ty) || types.is_long_complex(ty) {
+                let [a, b] = eval(rhs)?;
+                return Ok([
+                    if *op == UnaryExprOp::Neg { a ^ sign } else { a },
+                    if types.is_long_complex(ty) {
+                        b ^ sign
+                    } else {
+                        0
+                    },
+                ]);
+            }
+        }
+        ExprNodeKind::Binary(BinExprOp::Mul) => {
+            let ty = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                node,
+                &mut types.clone(),
+                sym_ty,
+            )?;
+            if types.is_long_complex(ty) {
+                let one = bits(f128_bits_from_f64(1.0));
+                for (imag, real) in [(lhs, rhs), (rhs, lhs)] {
+                    let a = eval(imag)?;
+                    let b = eval(real)?;
+                    if a[0] == 0 && a[1] == one && b[1] == 0 {
+                        return Ok([b[0] & sign, b[0]]);
+                    }
+                }
+            }
+        }
+        ExprNodeKind::Binary(op @ (BinExprOp::Add | BinExprOp::Sub)) => {
+            let ty = infer_const_sizeof_expr_type(
+                src,
+                tokens,
+                dyck,
+                tree,
+                node,
+                &mut types.clone(),
+                sym_ty,
+            )?;
+            if types.is_long_complex(ty) {
+                let a = eval(lhs)?;
+                let b = eval(rhs)?;
+                let mut out = [0; 2];
+                for i in 0..2 {
+                    out[i] = if b[i] & !sign == 0 {
+                        a[i]
+                    } else if a[i] & !sign == 0 {
+                        b[i] ^ if *op == BinExprOp::Sub { sign } else { 0 }
+                    } else {
+                        return Err(
+                            "unsupported long double arithmetic in static _Complex initializer"
+                                .into(),
+                        );
+                    };
+                }
+                return Ok(out);
+            }
+        }
+        _ => {}
+    }
+    let v = eval_const_node(src, tokens, dyck, tree, node, types, sym_ty)?;
+    if let ConstVal::Int {
+        bits: n,
+        is_unsigned,
+        ..
+    } = v
+    {
+        return Ok([bits(f128_bits_from_int(n, is_unsigned)), 0]);
+    }
+    Ok([
+        bits(f128_bits_from_f64(v.as_f64()?)),
+        bits(f128_bits_from_f64(v.imaginary())),
+    ])
+}
+
 fn pack_const_initializer(
     src: &str,
     tokens: &TokTable,
@@ -6226,6 +6672,46 @@ fn pack_const_initializer(
         }
         return Err("incompatible types in compound literal initializer".into());
     }
+    if let Some(elem) = types.complex_elem(ty) {
+        let (s, e) = if tokens.kinds[start] == TokKind::LBrace {
+            let items = split_brace_init_items(tokens, dyck, start);
+            if items.is_empty() {
+                return Ok(());
+            }
+            items[0]
+        } else {
+            (start, end)
+        };
+        let size = types.size_of(elem) as usize;
+        if types.is_long_double(elem) {
+            let tree = parse_expr_ansv(
+                src,
+                tokens,
+                dyck,
+                s,
+                e,
+                &types.known_type_names(),
+                &[],
+                &SequentialBackend,
+            )?;
+            let parts = const_long_pair(src, tokens, dyck, &tree, tree.root, types, strs.sym_ty)?;
+            for (index, bits) in parts.into_iter().enumerate() {
+                let off = byte_off + index * size;
+                buf[off..off + size].copy_from_slice(&bits.to_le_bytes());
+            }
+        } else {
+            let cv = eval_const_val_tokens_with_syms(src, tokens, dyck, s, e, types, strs.sym_ty)?;
+            for (index, v) in [cv.as_f64()?, cv.imaginary()].into_iter().enumerate() {
+                let off = byte_off + index * size;
+                if elem == HirTypeTable::F32 {
+                    buf[off..off + size].copy_from_slice(&(v as f32).to_le_bytes());
+                } else {
+                    buf[off..off + size].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        return Ok(());
+    }
     match types.get(ty).clone() {
         HirType::Array { elem, len } => {
             if len == 0 && !is_empty_brace_initializer(tokens, dyck, start, end) {
@@ -6255,7 +6741,8 @@ fn pack_const_initializer(
                 return Ok(());
             }
             let elem_sz = types.size_of(elem) as usize;
-            let elem_is_sub_agg = matches!(types.get(elem), HirType::Array { .. } | HirType::Struct(_));
+            let elem_is_sub_agg = types.complex_elem(elem).is_none()
+                && matches!(types.get(elem), HirType::Array { .. } | HirType::Struct(_));
             let elem_is_char_arr = matches!(
                 types.get(elem),
                 HirType::Array { elem: ce, .. } if matches!(types.get(*ce), HirType::I8 | HirType::U8)
@@ -6404,8 +6891,8 @@ fn pack_const_initializer(
                     HirAggMemberRef::RegularField(fidx) => {
                         let fty = sdef.fields[fidx as usize].1;
                         let foff = byte_off + sdef.layout.field_offsets[fidx as usize] as usize;
-                        let f_is_sub_agg =
-                            matches!(types.get(fty), HirType::Array { .. } | HirType::Struct(_));
+                        let f_is_sub_agg = types.complex_elem(fty).is_none()
+                            && matches!(types.get(fty), HirType::Array { .. } | HirType::Struct(_));
                         let f_is_char_arr = matches!(
                             types.get(fty),
                             HirType::Array { elem: ce, .. } if matches!(types.get(*ce), HirType::I8 | HirType::U8)
