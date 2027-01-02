@@ -1,7 +1,5 @@
 //! Compile-Time `constexpr` Evaluation Bridge & C++17 Variadic Pack Expansion.
 
-use std::collections::HashMap as StdHashMap;
-
 use crate::cuda_abi::lookup_builtin_cuda_constant;
 use crate::itanium_mangle::BuiltinType;
 use gpucc_algebra::ComputeBackend;
@@ -14,6 +12,17 @@ use super::ast::*;
 use super::cursor::join_ns_name;
 use super::types::*;
 
+// The IR evaluator's locals argument has a fixed, non-generic hasher. Resolve
+// the caller's local references here instead of copying the whole Fx map into
+// another map at that boundary. Registered function bodies are lowered without
+// caller bindings: their variables must still be resolved at invocation time.
+fn const_variable(name: &str, locals: &FxHashMap<String, ConstVal>) -> ConstExpr {
+    match locals.get(name) {
+        Some(value) => ConstExpr::Lit(value.clone()),
+        None => ConstExpr::Var(name.to_owned()),
+    }
+}
+
 impl<B: ComputeBackend + Clone> CxxCompiler<B> {
     // --- `constexpr` Expression & Function Bridge ---
 
@@ -23,10 +32,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
-        locals: &StdHashMap<String, ConstVal>,
+        locals: &FxHashMap<String, ConstVal>,
     ) -> Result<ConstVal, String> {
-        let ce = self.lower_to_const_expr(expr, ns, cur_class, env)?;
-        self.const_env.eval_expr(&ce, locals)
+        let ce = self.lower_to_const_expr(expr, ns, cur_class, env, locals)?;
+        self.const_env.eval_expr(&ce, &Default::default())
     }
 
     /// A braced initializer for a class constructs the whole object, even
@@ -38,7 +47,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
-        locals: &StdHashMap<String, ConstVal>,
+        locals: &FxHashMap<String, ConstVal>,
     ) -> Result<ConstVal, String> {
         if ty.is_some_and(CxxType::is_member_data_ptr) && matches!(init, CxxExpr::Nullptr) {
             return Ok(ConstVal::i64(-1));
@@ -46,8 +55,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         if let CxxExpr::InitList(items) = init {
             if let Some(CxxType::Class(cid)) = ty.map(CxxType::unqualified) {
                 let args: Vec<_> = items.iter().cloned().map(CxxCallArg::Single).collect();
-                let ce = self.const_struct_init(*cid, &args, ns, cur_class, env)?;
-                return self.const_env.eval_expr(&ce, locals);
+                let ce = self.const_struct_init(*cid, &args, ns, cur_class, env, locals)?;
+                return self.const_env.eval_expr(&ce, &Default::default());
             }
             if let [item] = items.as_slice() {
                 return self.eval_cxx_constexpr(item, ns, cur_class, env, locals);
@@ -100,19 +109,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     callee: sym,
                     args: Vec::new(),
                 };
-                return self.const_env.eval_expr(&ce, &StdHashMap::new())?.as_bool();
+                return self.const_env.eval_expr(&ce, &Default::default())?.as_bool();
             }
             walk = self.classes[owner.0 as usize].base_class;
         }
         val.as_bool()
     }
 
-    pub(super) fn lower_to_const_expr(
+    fn lower_to_const_expr(
         &mut self,
         expr: &CxxExpr,
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
+        locals: &FxHashMap<String, ConstVal>,
     ) -> Result<ConstExpr, String> {
         match expr {
             CxxExpr::IntLit { val, builtin } => {
@@ -141,9 +151,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Ok(ConstExpr::Lit(ConstVal::Bool(ok)))
             }
             CxxExpr::PackIndex { pack_name, index } => {
-                let locals = env.to_constexpr_locals();
+                let index_locals = env.to_constexpr_locals();
                 let idx = self
-                    .eval_cxx_constexpr(index, ns, cur_class, env, &locals)?
+                    .eval_cxx_constexpr(index, ns, cur_class, env, &index_locals)?
                     .as_i64()?;
                 if idx < 0 {
                     return Err(format!("negative pack index {idx}"));
@@ -153,7 +163,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     let v = vars
                         .get(idx_u)
                         .ok_or_else(|| format!("pack index {idx_u} out of bounds"))?;
-                    return Ok(ConstExpr::Var(v.clone()));
+                    return Ok(const_variable(v, locals));
                 }
                 if let Some(nvals) = env.nttp_packs.get(pack_name) {
                     let &(bty, val) = nvals
@@ -184,7 +194,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxExpr::SizeofType(te) => {
                 let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
-                let hty = ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let hty = self.query_hir_type(&ty);
                 let sz = self.types.size_of(hty);
                 Ok(ConstExpr::Lit(ConstVal::u64(u64::from(sz))))
             }
@@ -198,9 +208,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     };
                     let (ty, _, _) =
                         self.infer_expr_unevaluated_ext(inner, &local_tys, ns, cur_class, env)?;
-                    let hty = ty
-                        .non_ref()
-                        .to_hir_type(&mut self.types, &self.classes, &self.enums);
+                    let hty = self.query_hir_type(ty.non_ref());
                     u64::from(self.types.size_of(hty))
                 };
                 Ok(ConstExpr::Lit(ConstVal::u64(sz)))
@@ -222,9 +230,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 };
                 let (ty, _, _) =
                     self.infer_expr_unevaluated_ext(inner, &local_tys, ns, cur_class, env)?;
-                let hty = ty
-                    .non_ref()
-                    .to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let hty = self.query_hir_type(ty.non_ref());
                 let al = u64::from(self.types.align_of(hty).max(1));
                 Ok(ConstExpr::Lit(ConstVal::u64(al)))
             }
@@ -321,7 +327,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if let Some((bval, _)) = lookup_builtin_cuda_constant(single) {
                         return Ok(ConstExpr::Lit(ConstVal::i32(bval as i32)));
                     }
-                    return Ok(ConstExpr::Var(single.to_string()));
+                    return Ok(const_variable(single, locals));
                 }
                 // Qualified namespace/enum constant `a::b::kVal` or `a::Color::Red`
                 let rel = qn
@@ -342,7 +348,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         }
                     }
                 }
-                Ok(ConstExpr::Var(rel))
+                Ok(const_variable(&rel, locals))
             }
             CxxExpr::Unary { op, expr: inner } => {
                 if *op == UnaryOp::AddrOf
@@ -379,7 +385,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         self.infer_expr_type_light(inner, &empty_locals, ns, cur_class, env)
                         && inner_ty.is_member_data_ptr()
                     {
-                        let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env)?);
+                        let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env, locals)?);
                         return Ok(ConstExpr::Binary {
                             op: ConstBinOp::Eq,
                             lhs: arg,
@@ -396,7 +402,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 };
                 Ok(ConstExpr::Unary {
                     op: cop,
-                    arg: Box::new(self.lower_to_const_expr(inner, ns, cur_class, env)?),
+                    arg: Box::new(self.lower_to_const_expr(inner, ns, cur_class, env, locals)?),
                 })
             }
             CxxExpr::Binary { op, lhs, rhs } => {
@@ -419,8 +425,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return Ok(ConstExpr::Call {
                         callee,
                         args: vec![
-                            self.lower_to_const_expr(lhs, ns, cur_class, env)?,
-                            self.lower_to_const_expr(rhs, ns, cur_class, env)?,
+                            self.lower_to_const_expr(lhs, ns, cur_class, env, locals)?,
+                            self.lower_to_const_expr(rhs, ns, cur_class, env, locals)?,
                         ],
                     });
                 }
@@ -435,7 +441,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if lhs_pdm && matches!(rhs.as_ref(), CxxExpr::Nullptr) {
                         return Ok(ConstExpr::Binary {
                             op: cop,
-                            lhs: Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env)?),
+                            lhs: Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env, locals)?),
                             rhs: Box::new(ConstExpr::Lit(ConstVal::i64(-1))),
                         });
                     }
@@ -443,14 +449,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         return Ok(ConstExpr::Binary {
                             op: cop,
                             lhs: Box::new(ConstExpr::Lit(ConstVal::i64(-1))),
-                            rhs: Box::new(self.lower_to_const_expr(rhs, ns, cur_class, env)?),
+                            rhs: Box::new(self.lower_to_const_expr(rhs, ns, cur_class, env, locals)?),
                         });
                     }
                 }
                 Ok(ConstExpr::Binary {
                     op: cop,
-                    lhs: Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env)?),
-                    rhs: Box::new(self.lower_to_const_expr(rhs, ns, cur_class, env)?),
+                    lhs: Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env, locals)?),
+                    rhs: Box::new(self.lower_to_const_expr(rhs, ns, cur_class, env, locals)?),
                 })
             }
             CxxExpr::Ternary {
@@ -458,16 +464,16 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 then_e,
                 else_e,
             } => Ok(ConstExpr::Ternary {
-                cond: Box::new(self.lower_to_const_expr(cond, ns, cur_class, env)?),
-                then_expr: Box::new(self.lower_to_const_expr(then_e, ns, cur_class, env)?),
-                else_expr: Box::new(self.lower_to_const_expr(else_e, ns, cur_class, env)?),
+                cond: Box::new(self.lower_to_const_expr(cond, ns, cur_class, env, locals)?),
+                then_expr: Box::new(self.lower_to_const_expr(then_e, ns, cur_class, env, locals)?),
+                else_expr: Box::new(self.lower_to_const_expr(else_e, ns, cur_class, env, locals)?),
             }),
             CxxExpr::Cast { ty, expr: inner, .. } => {
                 let cty = self.resolve_type_expr(ty, ns, cur_class, env)?;
                 if cty.is_member_data_ptr() && matches!(inner.as_ref(), CxxExpr::Nullptr) {
                     return Ok(ConstExpr::Lit(ConstVal::i64(-1)));
                 }
-                let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env)?);
+                let arg = Box::new(self.lower_to_const_expr(inner, ns, cur_class, env, locals)?);
                 if cty.is_bool() {
                     let empty_locals = FxHashMap::default();
                     if self
@@ -504,9 +510,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         let elems_ast = self.expand_pack_pattern_expr(lhs, env)?;
                         let mut elems = Vec::with_capacity(elems_ast.len());
                         for ea in &elems_ast {
-                            elems.push(self.lower_to_const_expr(ea, ns, cur_class, env)?);
+                            elems.push(self.lower_to_const_expr(ea, ns, cur_class, env, locals)?);
                         }
-                        let init = Box::new(self.lower_to_const_expr(rhs_e, ns, cur_class, env)?);
+                        let init = Box::new(self.lower_to_const_expr(rhs_e, ns, cur_class, env, locals)?);
                         Ok(ConstExpr::FoldBinary {
                             op: cop,
                             init,
@@ -517,9 +523,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         let elems_ast = self.expand_pack_pattern_expr(rhs_e, env)?;
                         let mut elems = Vec::with_capacity(elems_ast.len());
                         for ea in &elems_ast {
-                            elems.push(self.lower_to_const_expr(ea, ns, cur_class, env)?);
+                            elems.push(self.lower_to_const_expr(ea, ns, cur_class, env, locals)?);
                         }
-                        let init = Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env)?);
+                        let init = Box::new(self.lower_to_const_expr(lhs, ns, cur_class, env, locals)?);
                         Ok(ConstExpr::FoldBinary {
                             op: cop,
                             init,
@@ -531,7 +537,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     let elems_ast = self.expand_pack_pattern_expr(lhs, env)?;
                     let mut elems = Vec::with_capacity(elems_ast.len());
                     for ea in &elems_ast {
-                        elems.push(self.lower_to_const_expr(ea, ns, cur_class, env)?);
+                        elems.push(self.lower_to_const_expr(ea, ns, cur_class, env, locals)?);
                     }
                     Ok(ConstExpr::FoldUnary {
                         op: cop,
@@ -556,16 +562,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                                         .to_string(),
                                 );
                             }
-                            let _ = self.lower_to_const_expr(&expanded_args[1], ns, cur_class, env)?;
+                            let _ = self.lower_to_const_expr(&expanded_args[1], ns, cur_class, env, locals)?;
                             if expanded_args.len() == 3 {
                                 let _ = self.lower_to_const_expr(
-                                    &expanded_args[2],
-                                    ns,
-                                    cur_class,
-                                    env,
+                                    &expanded_args[2], ns, cur_class, env, locals,
                                 )?;
                             }
-                            return self.lower_to_const_expr(&expanded_args[0], ns, cur_class, env);
+                            return self.lower_to_const_expr(&expanded_args[0], ns, cur_class, env, locals);
                         }
                         "__builtin_assume" => {
                             let expanded_args = self.expand_call_args(args, env)?;
@@ -605,7 +608,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let mut c_args = Vec::with_capacity(expanded_args.len());
                 let mut arg_approx_tys = Vec::with_capacity(expanded_args.len());
                 for ea in &expanded_args {
-                    let ce = self.lower_to_const_expr(ea, ns, cur_class, env)?;
+                    let ce = self.lower_to_const_expr(ea, ns, cur_class, env, locals)?;
                     arg_approx_tys.push(self.approx_constexpr_arg_type(ea, ns, cur_class, env));
                     c_args.push(ce);
                 }
@@ -654,7 +657,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     conversion_type,
                 } = callee.as_ref()
                 {
-                    let base_ce = self.lower_to_const_expr(base, ns, cur_class, env)?;
+                    let base_ce = self.lower_to_const_expr(base, ns, cur_class, env, locals)?;
                     if let Some(cid) = self.approx_constexpr_class(base, ns, cur_class, env) {
                         let owner = self.resolve_member_qualifier(
                             cid,
@@ -689,7 +692,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     }
                 }
                 if let Some(cid) = self.approx_constexpr_class(callee, ns, cur_class, env) {
-                    let base_ce = self.lower_to_const_expr(callee, ns, cur_class, env)?;
+                    let base_ce = self.lower_to_const_expr(callee, ns, cur_class, env, locals)?;
                     let inst_id = self.resolve_method_call(
                         cid,
                         "operator()",
@@ -717,15 +720,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         && self.approx_constexpr_class(arg, ns, cur_class, env) == Some(*cid)
                         && !self.class_copy_info(*cid).nontrivial
                     {
-                        return self.lower_to_const_expr(arg, ns, cur_class, env);
+                        return self.lower_to_const_expr(arg, ns, cur_class, env, locals);
                     }
-                    return self.const_struct_init(*cid, args, ns, cur_class, env);
+                    return self.const_struct_init(*cid, args, ns, cur_class, env, locals);
                 }
                 if let Some(first) = args.first() {
                     let CxxCallArg::Single(e) = first else {
                         return Err("unexpected pack in scalar construct".to_string());
                     };
-                    let inner = Box::new(self.lower_to_const_expr(e, ns, cur_class, env)?);
+                    let inner = Box::new(self.lower_to_const_expr(e, ns, cur_class, env, locals)?);
                     if cty.is_bool() {
                         Ok(ConstExpr::CastBool(inner))
                     } else if cty.is_float() {
@@ -747,7 +750,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 member_ptr,
                 is_arrow: false,
             } => {
-                let b = self.lower_to_const_expr(base, ns, cur_class, env)?;
+                let b = self.lower_to_const_expr(base, ns, cur_class, env, locals)?;
                 let empty_locals = FxHashMap::default();
                 let mty =
                     self.infer_expr_type_light(member_ptr, &empty_locals, ns, cur_class, env)?;
@@ -793,7 +796,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 is_arrow: false,
                 ..
             } => {
-                let b = self.lower_to_const_expr(base, ns, cur_class, env)?;
+                let b = self.lower_to_const_expr(base, ns, cur_class, env, locals)?;
                 Ok(ConstExpr::Field {
                     base: Box::new(b),
                     field: field.clone(),
@@ -854,13 +857,14 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
 
     /// Memberwise constant initialization of class `cid` from positional `args` (missing
     /// members take their default member initializer, else zero).
-    pub(super) fn const_struct_init(
+    fn const_struct_init(
         &mut self,
         cid: ClassId,
         args: &[CxxCallArg],
         ns: &[String],
         cur_class: Option<ClassId>,
         env: &TemplateSubstEnv,
+        locals: &FxHashMap<String, ConstVal>,
     ) -> Result<ConstExpr, String> {
         let expanded = self.expand_call_args(args, env)?;
         let cls_fields = self.classes[cid.0 as usize].fields.clone();
@@ -868,11 +872,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let mut f_inits = Vec::with_capacity(cls_fields.len());
         for (idx, (fname, _, def_e)) in cls_fields.iter().enumerate() {
             let ce = if let Some(arg_e) = expanded.get(idx) {
-                self.lower_to_const_expr(arg_e, ns, cur_class, env)?
+                self.lower_to_const_expr(arg_e, ns, cur_class, env, locals)?
             } else if let Some(de) = def_e {
                 let cls_ns = self.classes[cid.0 as usize].ns_path.clone();
                 let cls_env = self.classes[cid.0 as usize].subst_env.clone();
-                self.lower_to_const_expr(de, &cls_ns, Some(cid), &cls_env)?
+                self.lower_to_const_expr(de, &cls_ns, Some(cid), &cls_env, locals)?
             } else {
                 ConstExpr::Lit(ConstVal::i32(0))
             };
@@ -893,7 +897,6 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             return Ok(());
         }
         self.enter_instantiation(&sym)?;
-        self.before_declaration();
         let res = self.register_constexpr_func_body(inst_id, sym);
         self.inst_nest_depth -= 1;
         res
@@ -915,7 +918,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             c_params.push((pname.clone(), pty.const_int_kind_with_enums(&self.enums)));
         }
         let ret_ik = fi.ret_cxx_ty.const_int_kind_with_enums(&self.enums);
-        self.const_env.register_func(ConstFuncDef {
+        self.set_const_func(sym.clone(), ConstFuncDef {
             symbol: sym.clone(),
             params: c_params.clone(),
             has_this: fi.has_this,
@@ -939,10 +942,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         self.fn_param_scope = saved;
         self.constexpr_ret_ty = saved_ret;
         if let Err(e) = result {
-            self.const_env.funcs.remove(&sym);
+            self.remove_const_func(sym);
             return Err(e);
         }
-        self.const_env.register_func(ConstFuncDef {
+        self.set_const_func(sym.clone(), ConstFuncDef {
             symbol: sym,
             params: c_params,
             has_this: fi.has_this,
@@ -960,6 +963,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         env: &TemplateSubstEnv,
         out: &mut Vec<ConstStmt>,
     ) -> Result<(), String> {
+        let locals = &FxHashMap::default();
         match stmt {
             CxxStmt::Block(inner) => {
                 let mut sub = Vec::new();
@@ -975,7 +979,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             CxxStmt::UsingAlias { .. } => {}
             CxxStmt::StaticAssert { cond, message } => {
-                let ce = self.lower_to_const_expr(cond, ns, cur_class, env)?;
+                let ce = self.lower_to_const_expr(cond, ns, cur_class, env, locals)?;
                 out.push(ConstStmt::StaticAssert {
                     cond: ce,
                     message: message.clone(),
@@ -991,10 +995,10 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 };
                 let init_ce = match init {
                     VarInit::None => None,
-                    VarInit::Copy(e) => Some(self.lower_to_const_expr(e, ns, cur_class, env)?),
+                    VarInit::Copy(e) => Some(self.lower_to_const_expr(e, ns, cur_class, env, locals)?),
                     VarInit::DirectParens(args) | VarInit::DirectBraces(args) => {
                         if let Some(CxxCallArg::Single(e)) = args.first() {
-                            Some(self.lower_to_const_expr(e, ns, cur_class, env)?)
+                            Some(self.lower_to_const_expr(e, ns, cur_class, env, locals)?)
                         } else {
                             None
                         }
@@ -1023,7 +1027,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         self.lower_stmt_to_const(eb, ns, cur_class, env, out)?;
                     }
                 } else {
-                    let c = self.lower_to_const_expr(cond, ns, cur_class, env)?;
+                    let c = self.lower_to_const_expr(cond, ns, cur_class, env, locals)?;
                     let mut tb = Vec::new();
                     self.lower_stmt_to_const(then_branch, ns, cur_class, env, &mut tb)?;
                     let mut eb = Vec::new();
@@ -1038,7 +1042,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 }
             }
             CxxStmt::While { cond, body } => {
-                let c = self.lower_to_const_expr(cond, ns, cur_class, env)?;
+                let c = self.lower_to_const_expr(cond, ns, cur_class, env, locals)?;
                 let mut b = Vec::new();
                 self.lower_stmt_to_const(body, ns, cur_class, env, &mut b)?;
                 out.push(ConstStmt::While { cond: c, body: b });
@@ -1046,7 +1050,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             CxxStmt::DoWhile { body, cond } => {
                 let mut b = Vec::new();
                 self.lower_stmt_to_const(body, ns, cur_class, env, &mut b)?;
-                let c = self.lower_to_const_expr(cond, ns, cur_class, env)?;
+                let c = self.lower_to_const_expr(cond, ns, cur_class, env, locals)?;
                 b.push(ConstStmt::If {
                     cond: ConstExpr::Unary {
                         op: ConstUnaryOp::LogNot,
@@ -1074,7 +1078,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     None
                 };
                 let cond_e = match cond {
-                    Some(c) => Some(self.lower_to_const_expr(c, ns, cur_class, env)?),
+                    Some(c) => Some(self.lower_to_const_expr(c, ns, cur_class, env, locals)?),
                     None => None,
                 };
                 let step_s = if let Some(se) = step {
@@ -1109,9 +1113,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         };
                         let args: Vec<CxxCallArg> =
                             items.iter().cloned().map(CxxCallArg::Single).collect();
-                        Some(self.const_struct_init(cid, &args, ns, cur_class, env)?)
+                        Some(self.const_struct_init(cid, &args, ns, cur_class, env, locals)?)
                     }
-                    Some(x) => Some(self.lower_to_const_expr(x, ns, cur_class, env)?),
+                    Some(x) => Some(self.lower_to_const_expr(x, ns, cur_class, env, locals)?),
                     None => None,
                 };
                 out.push(ConstStmt::Return(ce));
@@ -1141,10 +1145,11 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         env: &TemplateSubstEnv,
         out: &mut Vec<ConstStmt>,
     ) -> Result<(), String> {
+        let locals = &FxHashMap::default();
         match expr {
             CxxExpr::Binary { op, lhs, rhs } if op.is_assignment() => {
                 let c_op = op.compound_base().and_then(|b| b.to_const_binop());
-                let val = self.lower_to_const_expr(rhs, ns, cur_class, env)?;
+                let val = self.lower_to_const_expr(rhs, ns, cur_class, env, locals)?;
                 if let CxxExpr::Name(qn) = lhs.as_ref()
                     && let Some(vname) = qn.as_single_ident()
                 {
@@ -1196,7 +1201,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 Err("unsupported `++`/`--` target in constexpr function".to_string())
             }
             other => {
-                let ce = self.lower_to_const_expr(other, ns, cur_class, env)?;
+                let ce = self.lower_to_const_expr(other, ns, cur_class, env, locals)?;
                 out.push(ConstStmt::Expr(ce));
                 Ok(())
             }
@@ -1877,8 +1882,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     if idx_val < 0 {
                         return Err("negative array index in `__builtin_offsetof`".to_string());
                     }
-                    let elem_hir =
-                        elem_ty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                    let elem_hir = self.query_hir_type(&elem_ty);
                     let stride = u64::from(self.types.size_of(elem_hir));
                     let delta = (idx_val as u64)
                         .checked_mul(stride)

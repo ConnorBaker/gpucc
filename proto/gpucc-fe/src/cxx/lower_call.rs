@@ -2174,7 +2174,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         // Pack substitution round-trips concrete types through type-ids.
         // Closure types have no class template group: resolve their unique
         // TU-local synthetic name back to the same ClassId.
-        self.compiler.resolved_aliases.insert(canonical_key.clone(), CxxType::Class(cid));
+        self.compiler.cache_alias(canonical_key.clone(), CxxType::Class(cid));
         self.compiler.classes.push(ConcreteClass {
             ns_path: self.ns_path.clone(),
             enclosing_class: None,
@@ -2220,7 +2220,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
         let lam_fid = self
             .compiler
             .get_or_queue_func_instance(op_ast_idx, Some(cid), &[])?;
-        self.compiler.func_instances[lam_fid.0 as usize].linkage = SymLinkage::Local;
+        self.compiler.function_mut(lam_fid).linkage = SymLinkage::Local;
 
         let ctmp_name = self.fresh_tmp_name("closure");
         let ctmp_sym = self.declare_raw_sym(ctmp_name, hir_struct_ty, scope, false);

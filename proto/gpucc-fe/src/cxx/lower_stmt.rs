@@ -1,7 +1,5 @@
 //! HIR Function, Statement, Constructor/Destructor, NRVO & Euler-Tour RAII Lowerer.
 
-use std::collections::HashMap as StdHashMap;
-
 use crate::hir::{
     HirBinOp, HirInlineAsm, HirLValue, HirOp, HirOpId, HirOpKind, HirScopeId, HirStmt, HirStmtId,
     HirSymId, HirSymbol, HirType, HirTypeTable, HirUnaryOp, HirVarStorage, TypeId,
@@ -445,7 +443,7 @@ impl<'a, B: ComputeBackend + Clone> FuncLowerer<'a, B> {
     pub(super) fn collect_constexpr_locals(
         &self,
         mut scope: HirScopeId,
-    ) -> StdHashMap<String, ConstVal> {
+    ) -> FxHashMap<String, ConstVal> {
         let mut map = self.subst_env.to_constexpr_locals();
         if self.in_default_argument {
             return map;

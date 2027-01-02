@@ -1,7 +1,5 @@
 //! C++17/20 Semantic Type System, Concrete Entities & Template Substitution Environment.
 
-use std::collections::HashMap as StdHashMap;
-
 use crate::hir::{
     HirConstantVar, HirExternFunc, HirFnSig, HirFunc, HirGlobalVar, HirTypeTable, StructId, TypeId,
 };
@@ -693,8 +691,8 @@ pub(super) struct TemplateSubstEnv {
 }
 
 impl TemplateSubstEnv {
-    pub(super) fn to_constexpr_locals(&self) -> StdHashMap<String, ConstVal> {
-        let mut map = StdHashMap::new();
+    pub(super) fn to_constexpr_locals(&self) -> FxHashMap<String, ConstVal> {
+        let mut map = FxHashMap::default();
         for (k, &(bty, val)) in &self.nttps {
             let ck = CxxType::Builtin(bty)
                 .const_int_kind()
@@ -924,7 +922,8 @@ pub(super) struct FuncInstance {
 
 pub(super) struct CxxCompiler<B: ComputeBackend> {
     pub(super) backend: B,
-    pub(super) substitutions: Vec<Option<Box<super::substitution::Checkpoint>>>,
+    pub(super) substitutions: Vec<super::substitution::Checkpoint>,
+    pub(super) undo: Vec<super::substitution::Undo>,
     /// Target C++ ABI flag (`true` on `aarch64-linux` IHI0059 + unsigned `char`; `false` on `x86_64-linux` SysV + signed `char`).
     pub(super) is_aarch64: bool,
     pub(super) types: HirTypeTable,
@@ -1011,6 +1010,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let mut this = Self {
             backend,
             substitutions: Vec::new(),
+            undo: Vec::new(),
             is_aarch64,
             types,
             const_env: ConstEnv::new(),
@@ -1095,7 +1095,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         let mut q_cxx: FxHashMap<&str, CxxType> = FxHashMap::default();
         for &(nm, elem, lanes) in q_specs {
             let vty = CxxType::Vector { elem, lanes };
-            self.resolved_aliases.insert(nm.to_string(), vty.clone());
+            self.cache_alias(nm.to_string(), vty.clone());
             q_cxx.insert(nm, vty);
         }
 
@@ -1114,8 +1114,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             "float32x2_t",
             "float64x1_t",
         ] {
-            self.resolved_aliases
-                .insert(dname.to_string(), CxxType::Builtin(BuiltinType::ULong));
+            self.cache_alias(dname.to_string(), CxxType::Builtin(BuiltinType::ULong));
         }
 
         for &(base_name, base_q, lkind) in &[
@@ -1199,9 +1198,8 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     is_complete: true,
                     copy_info: Some(ClassCopyInfo::default()),
                 });
-                self.resolved_aliases
-                    .insert(tuple_td.clone(), CxxType::Class(cid));
-                self.class_cache.insert((tuple_td, None), cid);
+                self.cache_alias(tuple_td.clone(), CxxType::Class(cid));
+                self.cache_class((tuple_td, None), cid);
             }
         }
     }
@@ -1266,7 +1264,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             is_complete: true,
             copy_info: Some(ClassCopyInfo::default()),
         });
-        self.class_cache.insert(("dim3".to_string(), None), cid);
+        self.cache_class(("dim3".to_string(), None), cid);
     }
 
     /// Enter one level of template instantiation, failing cleanly at the depth limit.
@@ -1397,14 +1395,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             if let Some(&idx) = self.cxx_global_var_by_fq.get(&cand) {
                 return Ok(Some(idx));
             }
-            if self.pending_extern_vars.contains_key(&cand) {
+            if let Some(var) = self.take_pending_extern(&cand) {
                 self.before_declaration();
-                let var = self.pending_extern_vars.remove(&cand).unwrap();
                 let result = super::register_cxx_global_var(
                     self, &var, &TemplateSubstEnv::default(), &mut 0, &mut Vec::new(),
                 );
                 if let Err(e) = result {
-                    self.pending_extern_vars.insert(cand.clone(), var);
+                    self.defer_extern(cand.clone(), var);
                     return Err(format!("in extern declaration `{cand}`: {e}"));
                 }
                 return Ok(self.cxx_global_var_by_fq.get(&cand).copied());
@@ -1566,7 +1563,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                     return Ok(Some(ty.clone()));
                 }
                 if self.classes[c.0 as usize].deferred_aliases.contains_key(member_name) {
-                    self.before_declaration();
+                    self.before_class_change(c);
                     let expr = self.classes[c.0 as usize].deferred_aliases.remove(member_name).unwrap();
                     let ns = self.classes[c.0 as usize].ns_path.clone();
                     let env = self.classes[c.0 as usize].subst_env.clone();
@@ -1929,6 +1926,20 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         None
     }
 
+    /// Even a sizeof/alignof query during deduction can intern a pointer,
+    /// array or function signature without declaring a class or function.
+    pub(super) fn query_hir_type(&mut self, ty: &CxxType) -> TypeId {
+        if !self.substitutions.is_empty() {
+            match ty.unqualified() {
+                CxxType::Builtin(b) if *b != BuiltinType::Nullptr => {}
+                CxxType::Class(_) => {}
+                CxxType::Enum(eid) if self.enums[eid.0 as usize].underlying_ty != BuiltinType::Nullptr => {}
+                _ => self.before_declaration(),
+            }
+        }
+        ty.to_hir_type(&mut self.types, &self.classes, &self.enums)
+    }
+
     /// Resolve `te` to `(CxxType, effective_alignment_bytes)`, honoring typedef/using `aligned(N)`
     /// overrides (including over-aligned scalar typedefs and unaligned `vector_size` typedefs).
     pub(super) fn resolve_type_with_effective_align(
@@ -1965,13 +1976,13 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
                 let (_, elem_a) =
                     self.resolve_type_with_effective_align(elem_e, ns, cur_class, env)?;
-                let hty = ty.non_ref().to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let hty = self.query_hir_type(ty.non_ref());
                 let nat_a = self.types.align_of(hty).max(1);
                 Ok((ty, nat_a.max(elem_a)))
             }
             CxxTypeExpr::Named(qn) => {
                 let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
-                let hty = ty.non_ref().to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let hty = self.query_hir_type(ty.non_ref());
                 let nat_a = self.types.align_of(hty).max(1);
                 if let Some((al, allow_under)) =
                     self.lookup_named_alias_alignment(qn, ns, cur_class, env)
@@ -1983,7 +1994,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             }
             _ => {
                 let ty = self.resolve_type_expr(te, ns, cur_class, env)?;
-                let hty = ty.non_ref().to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let hty = self.query_hir_type(ty.non_ref());
                 let nat_a = self.types.align_of(hty).max(1);
                 Ok((ty, nat_a))
             }
@@ -2031,9 +2042,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         None,
                         &empty_env,
                     )?;
-                    let hty = resolved
-                        .non_ref()
-                        .to_hir_type(&mut self.types, &self.classes, &self.enums);
+                    let hty = self.query_hir_type(resolved.non_ref());
                     let nat_align = self.types.align_of(hty).max(1);
                     let mut eff_align = target_eff_align;
                     let mut allow_under = alias_ast.allow_underalign || eff_align < nat_align;
@@ -2056,10 +2065,9 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                         );
                     }
                     if eff_align != nat_align {
-                        self.alias_alignments
-                            .insert(cand.clone(), (eff_align, allow_under));
+                        self.set_alignment(cand.clone(), (eff_align, allow_under));
                     }
-                    self.resolved_aliases.insert(cand, resolved.clone());
+                    self.cache_alias(cand, resolved.clone());
                     return Ok(Some(resolved));
                 } else {
                     let targs = raw_targs.unwrap_or(&[]);
@@ -2155,7 +2163,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                 if elem.is_void() || elem.is_ref() || matches!(elem, CxxType::Function(_)) {
                     return Err("cannot form array of void, reference, or function type".to_string());
                 }
-                let elem_hir = elem.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                let elem_hir = self.query_hir_type(&elem);
                 let elem_sz_u32 = self.types.size_of(elem_hir).max(1);
                 if elem_eff_align > 1 && elem_sz_u32 % elem_eff_align != 0 {
                     return Err(format!(
@@ -3056,11 +3064,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             let CxxType::Builtin(elem_b) = *ty.unqualified() else {
                 return Err("`vector_size(8)` requires a scalar builtin element type".to_string());
             };
-            let elem_hir = CxxType::Builtin(elem_b).to_hir_type(
-                &mut self.types,
-                &self.classes,
-                &self.enums,
-            );
+            let elem_hir = self.query_hir_type(&CxxType::Builtin(elem_b));
             let elem_sz = self.types.size_of(elem_hir);
             if elem_sz == 0 || 8 % elem_sz != 0 {
                 return Err(format!(
@@ -3110,6 +3114,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             ));
         }
         let lanes = (16 / elem_sz) as u8;
+        self.before_declaration();
         let _ = self.types.intern_vector(elem_hir, lanes);
         let mut res = CxxType::Vector {
             elem: elem_b,

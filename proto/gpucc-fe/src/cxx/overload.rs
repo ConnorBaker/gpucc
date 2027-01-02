@@ -698,15 +698,15 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
         }
         if let Some(&existing) = self.func_inst_by_key.get(&mangled_name) {
             if !self.func_instances[existing.0 as usize].has_body && has_body {
-                self.before_declaration();
-                self.func_instances[existing.0 as usize].ast_idx = ast_idx;
-                self.func_instances[existing.0 as usize].has_body = true;
+                let instance = self.function_mut(existing);
+                instance.ast_idx = ast_idx;
+                instance.has_body = true;
                 // The defining declaration decides: `inline R C::f() { ... }` after a plain
                 // in-class declaration is still an inline function.
                 if (ast.is_inline || ast.in_class)
-                    && self.func_instances[existing.0 as usize].linkage == SymLinkage::Global
+                    && instance.linkage == SymLinkage::Global
                 {
-                    self.func_instances[existing.0 as usize].linkage = SymLinkage::Weak;
+                    instance.linkage = SymLinkage::Weak;
                 }
                 self.pending_func_queue.push(existing);
             }
@@ -790,7 +790,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
             has_body,
             inst_depth,
         });
-        self.func_inst_by_key.insert(mangled_name.clone(), fid);
+        self.cache_function(mangled_name.clone(), fid);
 
         if has_body {
             self.pending_func_queue.push(fid);

@@ -886,7 +886,7 @@ impl<B: ComputeBackend + Clone> CxxCompiler<B> {
                             let bidx = (f_hidx & !crate::hir::BITFIELD_MEMBER_FLAG) as usize;
                             leaf_bits += u64::from(self.types.structs[sid.0 as usize].bitfields[bidx].bit_width);
                         } else {
-                            let fh = fty.to_hir_type(&mut self.types, &self.classes, &self.enums);
+                            let fh = self.query_hir_type(&fty);
                             leaf_bits += u64::from(self.types.size_of(fh)) * 8;
                         }
                     }
