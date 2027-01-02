@@ -1,6 +1,7 @@
 //! ELF64 (`ET_EXEC` & `ET_DYN` PIE / `-shared` `.so`) binary emitter, dynamic table serializer,
-//! TLS / PLT / AArch64 veneer encoder, and zero-`unsafe` parallel `split_at_mut` relocation scatter.
+//! TLS / PLT / AArch64 veneer encoder, and resident ELF64 layout / scatter / RELA waves.
 
+use gpucc_hal::HybridBackend;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 
@@ -10,7 +11,7 @@ use crate::dynlink::{
 };
 use crate::elf::*;
 use crate::gc_icf::{is_unwind_metadata_section, GcResult, MergedStringPool};
-use crate::ingest::{worker_count, ColumnarStore};
+use crate::ingest::ColumnarStore;
 use crate::layout::{
     compute_static_tls_tprel, compute_weak_undef_static_tls_le_tprel,
     compute_weak_undef_static_tls_tprel, decompose_got_addend, is_linker_defined_symbol,
@@ -18,11 +19,13 @@ use crate::layout::{
     RELA_IPLT_END_SYMBOL, RELA_IPLT_START_SYMBOL,
 };
 use crate::reloc::{
-    apply_relocation, relax_aarch64_tlsdesc_to_le, relax_aarch64_tlsgd, relax_x86_64_tls,
+    relax_aarch64_tlsgd, relax_x86_64_tls,
     reloc_is_plt_branch, reloc_is_tls_got_ie, reloc_is_tls_le, reloc_needs_got_slot,
     reloc_tls_dyn_kind, RelocContext, TlsDynKind, TlsRelax,
 };
 use crate::sym_resolve::{GlobalSymTable, SymResolution};
+
+mod wave;
 
 type StringTableBuilder = ElfStrtab;
 
@@ -174,6 +177,25 @@ pub fn emit_executable(
     merged_strings: &MergedStringPool,
     layout: &LinkLayout,
 ) -> Result<Vec<u8>, LinkError> {
+    emit_executable_with_backend(
+        store,
+        global_syms,
+        gc,
+        merged_strings,
+        layout,
+        crate::default_backend(),
+    )
+    .map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn emit_executable_with_backend(
+    store: &ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    layout: &LinkLayout,
+    backend: &HybridBackend,
+) -> Result<(Vec<u8>, usize), LinkError> {
     // 1. Emit live `STB_LOCAL` symbols first (ELF `sh_info` partitioning).
     let (mut out_syms, mut strtab) = emit_local_symbols(store, gc, layout);
 
@@ -369,21 +391,16 @@ pub fn emit_executable(
         layout.phnum as usize
     );
 
-    // 4. Zero-`unsafe` Parallel Section Copy + Dynamic Synthesis + Relocation Scatter via `split_at_mut`!
-    let file_chunks: Vec<&PlacedChunk> = layout
-        .placed_chunks
-        .iter()
-        .filter(|pc| !pc.is_nobits && pc.size > 0)
-        .collect();
-
-    scatter_chunks_parallel(
-        &mut out_buf[..(layout.payload_file_end as usize)],
-        &file_chunks,
+    // 4. Scatter file-backed chunks and patch ordinary RELAs on the device.
+    let wave_relocs = wave::scatter_chunks(
+        &mut out_buf[..layout.payload_file_end as usize],
+        ph_off,
         store,
         global_syms,
         gc,
         merged_strings,
         layout,
+        backend,
     )?;
 
     // 5. Write `.symtab`, `.strtab`, `.shstrtab`, and `Elf64_Shdr` table.
@@ -449,83 +466,16 @@ pub fn emit_executable(
             .fill_image_build_id(&mut out_buf, note_foff as usize);
     }
 
-    Ok(out_buf)
+    Ok((out_buf, wave_relocs))
 }
 
-fn scatter_chunks_parallel(
-    payload_buf: &mut [u8],
-    file_chunks: &[&PlacedChunk],
-    store: &ColumnarStore,
-    global_syms: &GlobalSymTable,
-    gc: &GcResult,
-    merged_strings: &MergedStringPool,
-    layout: &LinkLayout,
-) -> Result<(), LinkError> {
-    if file_chunks.is_empty() {
-        return Ok(());
-    }
-
-    let n = file_chunks.len();
-    let n_threads = worker_count(n);
-    if n_threads <= 1 {
-        for pc in file_chunks {
-            let start = pc.file_offset as usize;
-            let end = start + (pc.size as usize);
-            scatter_one_chunk(
-                &mut payload_buf[start..end],
-                pc,
-                store,
-                global_syms,
-                gc,
-                merged_strings,
-                layout,
-            )?;
-        }
-        return Ok(());
-    }
-
-    // Partition `payload_buf` into `T` disjoint mutable byte slices along chunk boundaries
-    // using `split_at_mut` — 100% safe Rust, zero locks, zero `unsafe`!
-    let chunks_per_worker = n.div_ceil(n_threads);
-    let mut worker_tasks: Vec<(&mut [u8], usize, &[&PlacedChunk])> = Vec::new();
-    let mut rem_buf = payload_buf;
-    let mut cur_buf_base = 0usize;
-
-    let mut idx = 0usize;
-    while idx < n {
-        let end_idx = (idx + chunks_per_worker).min(n);
-        let group = &file_chunks[idx..end_idx];
-        let byte_end = if end_idx == n {
-            cur_buf_base + rem_buf.len()
-        } else {
-            file_chunks[end_idx].file_offset as usize
-        };
-        let split_len = byte_end - cur_buf_base;
-        let (head, tail) = rem_buf.split_at_mut(split_len);
-        worker_tasks.push((head, cur_buf_base, group));
-        rem_buf = tail;
-        cur_buf_base = byte_end;
-        idx = end_idx;
-    }
-
-    worker_tasks
-        .into_par_iter()
-        .try_for_each(|(sub_buf, base_off, group)| {
-            for pc in group {
-                let rel_start = (pc.file_offset as usize) - base_off;
-                let rel_end = rel_start + (pc.size as usize);
-                scatter_one_chunk(
-                    &mut sub_buf[rel_start..rel_end],
-                    pc,
-                    store,
-                    global_syms,
-                    gc,
-                    merged_strings,
-                    layout,
-                )?;
-            }
-            Ok(())
-        })
+/// Policy decisions are made only once, after ICF, merge, EH resizing and
+/// veneer convergence. TLS relaxations can span *several* instructions.
+enum Patch<'a> {
+    Rela(RelocContext<'a>),
+    Tls(TlsRelax, u32),
+    Desc(RelocContext<'a>),
+    Nop(u64),
 }
 
 fn compute_got_slot_static_value(
@@ -961,12 +911,11 @@ fn resolve_nonpreempt_data_target_vma(
     (s_vma as i64).wrapping_add(eff_addend) as u64
 }
 
-fn scatter_one_chunk(
+fn synthesize(
     dst: &mut [u8],
     pc: &PlacedChunk,
     store: &ColumnarStore,
     global_syms: &GlobalSymTable,
-    gc: &GcResult,
     merged_strings: &MergedStringPool,
     layout: &LinkLayout,
 ) -> Result<(), LinkError> {
@@ -1358,10 +1307,6 @@ fn scatter_one_chunk(
             }
             Ok(())
         }
-        ChunkPayload::MergedStrings => {
-            dst.copy_from_slice(&merged_strings.data);
-            Ok(())
-        }
         ChunkPayload::Got => {
             for (slot_idx, key) in layout.got_entries.iter().enumerate() {
                 let slot_val = compute_got_slot_static_value(
@@ -1394,364 +1339,353 @@ fn scatter_one_chunk(
             }
             Ok(())
         }
-        ChunkPayload::InputSec(sec_id) | ChunkPayload::TDataSec(sec_id) => {
-            let si = sec_id as usize;
-            let src = &store.secs.data[si];
-            dst[..src.len()].copy_from_slice(src);
+        ChunkPayload::InputSec(_)
+        | ChunkPayload::TDataSec(_)
+        | ChunkPayload::MergedStrings
+        | ChunkPayload::BssSec(_)
+        | ChunkPayload::CommonSym(_)
+        | ChunkPayload::CopyRel(_) => {
+            unreachable!("not synthesized")
+        }
+    }
+}
 
-            let obj_id = store.secs.obj_id[si] as usize;
-            let obj_name = store.objs.name[obj_id].as_str();
-            let sec_name = store.secs.name[si].as_str();
-            let caller_is_exec = (store.secs.sh_flags[si] & SHF_EXECINSTR) != 0;
-            let is_eh_frame = is_unwind_metadata_section(sec_name, store.secs.sh_type[si]);
+#[allow(clippy::too_many_arguments)]
+fn plan_relocations<'a>(
+    patches: &mut Vec<Patch<'a>>,
+    si: usize,
+    pc: &PlacedChunk,
+    store: &'a ColumnarStore,
+    global_syms: &GlobalSymTable,
+    gc: &GcResult,
+    merged_strings: &MergedStringPool,
+    layout: &LinkLayout,
+) -> Result<(), LinkError> {
+    let src = &store.secs.data[si];
+    let obj_id = store.secs.obj_id[si] as usize;
+    let obj_name = store.objs.name[obj_id].as_str();
+    let sec_name = store.secs.name[si].as_str();
+    let caller_is_exec = (store.secs.sh_flags[si] & SHF_EXECINSTR) != 0;
+    let is_eh_frame = is_unwind_metadata_section(sec_name, store.secs.sh_type[si]);
 
-            let (r_start, r_end) = store.secs.reloc_range[si];
-            for rel_id in r_start..r_end {
-                let ri = rel_id as usize;
-                let r_offset = store.relocs.r_offset[ri];
-                let r_type = store.relocs.r_type[ri];
-                let r_addend = store.relocs.r_addend[ri];
-                let sym_id = store.relocs.sym_id[ri] as usize;
-                let bind = store.syms.st_bind[sym_id];
+    let (r_start, r_end) = store.secs.reloc_range[si];
+    for rel_id in r_start..r_end {
+        let ri = rel_id as usize;
+        let r_offset = store.relocs.r_offset[ri];
+        let r_type = store.relocs.r_type[ri];
+        if crate::reloc::reloc_is_none(layout.arch, r_type) {
+            continue;
+        }
+        let r_addend = store.relocs.r_addend[ri];
+        let sym_id = store.relocs.sym_id[ri] as usize;
+        let bind = store.syms.st_bind[sym_id];
 
-                if is_eh_frame {
-                    let target_dead = if bind == STB_LOCAL {
-                        store.syms.sec_id[sym_id].is_some_and(|ts| !gc.live_secs[ts as usize])
-                    } else {
-                        global_syms
-                            .by_name
-                            .get(store.syms.name[sym_id].as_str())
-                            .is_some_and(|&gi| match global_syms.entries[gi].resolution {
-                                SymResolution::StrongDef(d) | SymResolution::WeakDef(d) => {
-                                    d.sec_id.is_some_and(|ts| !gc.live_secs[ts as usize])
-                                }
-                                _ => false,
-                            })
-                    };
-                    if target_dead {
-                        continue;
-                    }
-                }
-
-                let mut s_vma = layout.input_sym_vma[sym_id];
-                let mut eff_addend = r_addend;
-                let mut got_slot_vma: Option<u64> = None;
-
-                // 0. A TLS sequence relaxed to Local-Exec / Initial-Exec is rewritten whole.
-                if let Some(&relax) = layout.tls_relax.get(&rel_id) {
-                    if relax != TlsRelax::SkipCall {
-                        apply_tls_relaxation(
-                            dst,
-                            relax,
-                            store,
-                            global_syms,
-                            layout,
-                            si,
-                            rel_id,
-                            pc.vma + r_offset,
-                        )?;
-                    }
-                    continue;
-                }
-                // x86-64 `call *x@tlscall(%rax)` through a real descriptor stays as written.
-                if layout.arch == Arch::X86_64 && r_type == R_X86_64_TLSDESC_CALL {
-                    continue;
-                }
-
-                // 1. Check AArch64 range-extension veneer redirection first!
-                if let Some(&veneer_vma) = layout.reloc_veneer_vma.get(&rel_id) {
-                    s_vma = veneer_vma;
-                    eff_addend = 0;
-                } else if let Some(kind) = reloc_tls_dyn_kind(layout.arch, r_type) {
-                    // General-Dynamic / Local-Dynamic / TLS-descriptor relocation.
-                    let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
-                        layout.arch,
-                        caller_is_exec,
-                        src,
-                        r_offset,
-                        r_type,
-                        r_addend,
-                    );
-                    match resolve_tls_dyn_patch(
-                        kind,
-                        store,
-                        global_syms,
-                        layout,
-                        si,
-                        sym_id,
-                        r_offset,
-                        r_type,
-                        got_target_addend,
-                    )? {
-                        TlsDynPatch::GotPair(pair_vma) => {
-                            got_slot_vma = Some(pair_vma);
-                            eff_addend = reloc_pc_addend;
+        if is_eh_frame {
+            let target_dead = if bind == STB_LOCAL {
+                store.syms.sec_id[sym_id].is_some_and(|ts| !gc.live_secs[ts as usize])
+            } else {
+                global_syms
+                    .by_name
+                    .get(store.syms.name[sym_id].as_str())
+                    .is_some_and(|&gi| match global_syms.entries[gi].resolution {
+                        SymResolution::StrongDef(d) | SymResolution::WeakDef(d) => {
+                            d.sec_id.is_some_and(|ts| !gc.live_secs[ts as usize])
                         }
-                        // In an x86-64 executable whose Local-Dynamic bases all yield the
-                        // thread pointer, a code `DTPOFF32` is the symbol's `TPOFF32`.
-                        TlsDynPatch::ModuleOffset(off)
-                            if layout.tls_dtpoff_as_tpoff && caller_is_exec =>
-                        {
-                            s_vma = if let Some(tls) = layout.tls_segment.as_ref() {
-                                compute_static_tls_tprel(
-                                    layout.arch,
-                                    tls.memsz,
-                                    tls.align,
-                                    off,
-                                    0,
-                                ) as u64
-                            } else {
-                                off
-                            };
-                        }
-                        TlsDynPatch::ModuleOffset(off) => s_vma = off,
-                        TlsDynPatch::RelaxToLocalExec(tprel) => {
-                            relax_aarch64_tlsdesc_to_le(
-                                dst,
-                                &RelocContext {
-                                    arch: layout.arch,
-                                    obj_name,
-                                    sec_name,
-                                    r_offset,
-                                    r_type,
-                                    s: tprel as u64,
-                                    a: 0,
-                                    p: pc.vma + r_offset,
-                                    g: None,
-                                    got_base: layout.got_base_vma,
-                                },
-                            )?;
-                            continue;
-                        }
-                    }
-                } else if reloc_is_tls_le(layout.arch, r_type) {
-                    // 2. Local-Exec TLS relocation (`R_AARCH64_TLSLE_*` / `R_X86_64_TPOFF32`)
-                    let g_idx_opt = if bind == STB_LOCAL {
-                        None
-                    } else {
-                        global_syms
-                            .by_name
-                            .get(store.syms.name[sym_id].as_str())
-                            .copied()
-                    };
-                    let sym_tls_off_opt = if bind == STB_LOCAL {
-                        layout.input_sym_tls_offset[sym_id]
-                    } else {
-                        g_idx_opt.and_then(|gi| layout.global_sym_tls_offset[gi])
-                    };
-                    if let Some(sym_tls_off) = sym_tls_off_opt {
-                        let tls = layout.tls_segment.as_ref().ok_or_else(|| {
-                            LinkError::UnsupportedTls {
-                                object: obj_name.to_string(),
-                                section: sec_name.to_string(),
-                            }
-                        })?;
-                        s_vma = compute_static_tls_tprel(
+                        _ => false,
+                    })
+            };
+            if target_dead {
+                continue;
+            }
+        }
+
+        let mut s_vma = layout.input_sym_vma[sym_id];
+        let mut eff_addend = r_addend;
+        let mut got_slot_vma: Option<u64> = None;
+
+        // 0. A TLS sequence relaxed to Local-Exec / Initial-Exec is rewritten whole.
+        if let Some(&relax) = layout.tls_relax.get(&rel_id) {
+            if relax != TlsRelax::SkipCall {
+                patches.push(Patch::Tls(relax, rel_id));
+            }
+            continue;
+        }
+        // x86-64 `call *x@tlscall(%rax)` through a real descriptor stays as written.
+        if layout.arch == Arch::X86_64 && r_type == R_X86_64_TLSDESC_CALL {
+            continue;
+        }
+
+        // 1. Check AArch64 range-extension veneer redirection first!
+        if let Some(&veneer_vma) = layout.reloc_veneer_vma.get(&rel_id) {
+            s_vma = veneer_vma;
+            eff_addend = 0;
+        } else if let Some(kind) = reloc_tls_dyn_kind(layout.arch, r_type) {
+            // General-Dynamic / Local-Dynamic / TLS-descriptor relocation.
+            let (got_target_addend, reloc_pc_addend) =
+                decompose_got_addend(layout.arch, caller_is_exec, src, r_offset, r_type, r_addend);
+            match resolve_tls_dyn_patch(
+                kind,
+                store,
+                global_syms,
+                layout,
+                si,
+                sym_id,
+                r_offset,
+                r_type,
+                got_target_addend,
+            )? {
+                TlsDynPatch::GotPair(pair_vma) => {
+                    got_slot_vma = Some(pair_vma);
+                    eff_addend = reloc_pc_addend;
+                }
+                // In an x86-64 executable whose Local-Dynamic bases all yield the
+                // thread pointer, a code `DTPOFF32` is the symbol's `TPOFF32`.
+                TlsDynPatch::ModuleOffset(off) if layout.tls_dtpoff_as_tpoff && caller_is_exec => {
+                    s_vma = if let Some(tls) = layout.tls_segment.as_ref() {
+                        compute_static_tls_tprel(
                             layout.arch,
                             tls.memsz,
                             tls.align,
-                            sym_tls_off,
+                            off,
                             0,
-                        ) as u64;
-                    } else if layout.output_kind.is_executable()
-                        && g_idx_opt.is_some_and(|gi| {
-                            matches!(
-                                global_syms.entries[gi].resolution,
-                                SymResolution::WeakUndefined { .. }
-                                    | SymResolution::Undefined { .. }
-                                    | SymResolution::LazyArchiveMember { .. }
-                            )
-                        })
-                    {
-                        s_vma = compute_weak_undef_static_tls_le_tprel(
-                            layout.arch,
-                            layout.tls_segment.as_ref(),
-                            eff_addend,
-                        ) as u64;
-                        eff_addend = 0;
+                        ) as u64
                     } else {
-                        return Err(LinkError::RelocOverflow {
-                            object: obj_name.to_string(),
-                            section: sec_name.to_string(),
-                            offset: r_offset,
-                            r_type,
-                            detail: format!(
-                                "Local-Exec TLS relocation requires locally defined STT_TLS symbol '{}'",
-                                store.syms.name[sym_id]
-                            ),
-                        });
-                    }
-                } else if reloc_is_tls_got_ie(layout.arch, r_type) {
-                    // 3. Initial-Exec TLS GOT relocation (`R_AARCH64_TLSIE_*` / `R_X86_64_GOTTPOFF`)
-                    let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
-                        layout.arch,
-                        caller_is_exec,
-                        src,
+                        off
+                    };
+                }
+                TlsDynPatch::ModuleOffset(off) => s_vma = off,
+                TlsDynPatch::RelaxToLocalExec(tprel) => {
+                    patches.push(Patch::Desc(RelocContext {
+                        arch: layout.arch,
+                        obj_name,
+                        sec_name,
                         r_offset,
                         r_type,
-                        r_addend,
-                    );
-                    eff_addend = reloc_pc_addend;
-                    let key = if bind == STB_LOCAL {
-                        GotKey::TlsGotTpRelLocal {
-                            obj_id: store.syms.obj_id[sym_id],
-                            sym_id: sym_id as u32,
-                            addend: got_target_addend,
-                        }
-                    } else {
-                        let g_idx = global_syms.by_name[store.syms.name[sym_id].as_str()];
-                        GotKey::TlsGotTpRelGlobal {
-                            gsym_idx: g_idx as u32,
-                            addend: got_target_addend,
-                        }
-                    };
-                    if let Some(&slot) = layout.got_map.get(&key) {
-                        got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
-                    }
-                } else if bind == STB_LOCAL {
-                    if reloc_needs_got_slot(layout.arch, r_type) {
-                        let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
-                            layout.arch,
-                            caller_is_exec,
-                            src,
-                            r_offset,
-                            r_type,
-                            r_addend,
-                        );
-                        eff_addend = reloc_pc_addend;
-                        let key = GotKey::LocalSym {
-                            obj_id: store.syms.obj_id[sym_id],
-                            sym_id: sym_id as u32,
-                            addend: got_target_addend,
-                        };
-                        if let Some((idx, ie)) = layout.ifunc.local(sym_id)
-                            && !ie.canonical
-                        {
-                            // The resolved address lives in the IFUNC's `.igot.plt` slot.
-                            got_slot_vma = Some(layout.igot_vma + (idx as u64) * 8);
-                        } else if let Some(&slot) = layout.got_map.get(&key) {
-                            got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
-                        }
-                    } else if let Some(tsec) = store.syms.sec_id[sym_id]
-                        && let Some((pool_off, res_add)) = merged_strings.resolve_reloc_target(
-                            layout.arch,
-                            caller_is_exec,
-                            src,
-                            r_offset,
-                            tsec,
-                            store.syms.st_type[sym_id],
-                            store.syms.st_value[sym_id],
-                            r_type,
-                            r_addend,
-                        )
-                    {
-                        s_vma = layout.merged_str_vma + pool_off;
-                        eff_addend = res_add;
-                    }
-                } else if let Some(&g_idx) =
-                    global_syms.by_name.get(store.syms.name[sym_id].as_str())
-                {
-                    if layout.output_kind.is_dynamic()
-                        && reloc_is_plt_branch(layout.arch, r_type, caller_is_exec)
-                        && let Some(&plt_idx) = layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
-                    {
-                        s_vma = plt_slot_vma(layout.arch, layout.plt_vma, plt_idx);
-                    } else if caller_is_exec
-                        && matches!(
-                            global_syms.entries[g_idx].resolution,
-                            SymResolution::WeakUndefined { .. }
-                        )
-                        && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
-                        && matches!(
-                            (layout.arch, r_type),
-                            (
-                                Arch::AArch64,
-                                R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_CONDBR19
-                            ) | (Arch::X86_64, R_X86_64_PLT32 | R_X86_64_PC32)
-                        )
-                    {
-                        // Locally-bound unresolved weak branch (`StaticExec`, or `STV_HIDDEN`
-                        // `WeakUndefined` in `-pie` / `-shared`):
-                        // - AAELF64 §5.7.6: rewrite `CALL26` / `JUMP26` / `CONDBR19` to `NOP`.
-                        // - x86-64 psABI: write zero displacement (`S + A - P = 0`) in PIC or
-                        //   when `0` is out of signed 32-bit PC-relative range.
-                        if layout.arch == Arch::AArch64 {
-                            let off = r_offset as usize;
-                            if off.checked_add(4).is_some_and(|end| end <= dst.len()) {
-                                write_u32_le(dst, off, 0xd503_201f);
-                                continue;
-                            }
-                        } else {
-                            let p = (pc.vma + r_offset) as i128;
-                            let disp = (s_vma as i128) + (eff_addend as i128) - p;
-                            if layout.output_kind.is_pic_or_dso()
-                                || disp < i32::MIN as i128
-                                || disp > i32::MAX as i128
-                            {
-                                s_vma = ((pc.vma + r_offset) as i64)
-                                    .wrapping_sub(eff_addend)
-                                    as u64;
-                            }
-                        }
-                    } else if reloc_needs_got_slot(layout.arch, r_type) {
-                        let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
-                            layout.arch,
-                            caller_is_exec,
-                            src,
-                            r_offset,
-                            r_type,
-                            r_addend,
-                        );
-                        eff_addend = reloc_pc_addend;
-                        let key = GotKey::Global {
-                            gsym_idx: g_idx as u32,
-                            addend: got_target_addend,
-                        };
-                        if let Some((idx, ie)) = layout.ifunc.global(g_idx)
-                            && !ie.canonical
-                        {
-                            got_slot_vma = Some(layout.igot_vma + (idx as u64) * 8);
-                        } else if let Some(&slot) = layout.got_map.get(&key) {
-                            got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
-                        }
-                    } else if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) =
-                        global_syms.entries[g_idx].resolution
-                        && let Some(tsec) = def.sec_id
-                        && let Some((pool_off, res_add)) = merged_strings.resolve_reloc_target(
-                            layout.arch,
-                            caller_is_exec,
-                            src,
-                            r_offset,
-                            tsec,
-                            def.st_type,
-                            def.value,
-                            r_type,
-                            r_addend,
-                        )
-                    {
-                        s_vma = layout.merged_str_vma + pool_off;
-                        eff_addend = res_add;
-                    }
+                        s: tprel as u64,
+                        a: 0,
+                        p: pc.vma + r_offset,
+                        g: None,
+                        got_base: layout.got_base_vma,
+                    }));
+                    continue;
                 }
-
-                let reloc_ctx = RelocContext {
-                    arch: layout.arch,
-                    obj_name,
-                    sec_name,
+            }
+        } else if reloc_is_tls_le(layout.arch, r_type) {
+            // 2. Local-Exec TLS relocation (`R_AARCH64_TLSLE_*` / `R_X86_64_TPOFF32`)
+            let g_idx_opt = if bind == STB_LOCAL {
+                None
+            } else {
+                global_syms
+                    .by_name
+                    .get(store.syms.name[sym_id].as_str())
+                    .copied()
+            };
+            let sym_tls_off_opt = if bind == STB_LOCAL {
+                layout.input_sym_tls_offset[sym_id]
+            } else {
+                g_idx_opt.and_then(|gi| layout.global_sym_tls_offset[gi])
+            };
+            if let Some(sym_tls_off) = sym_tls_off_opt {
+                let tls = layout
+                    .tls_segment
+                    .as_ref()
+                    .ok_or_else(|| LinkError::UnsupportedTls {
+                        object: obj_name.to_string(),
+                        section: sec_name.to_string(),
+                    })?;
+                s_vma = compute_static_tls_tprel(
+                    layout.arch,
+                    tls.memsz,
+                    tls.align,
+                    sym_tls_off,
+                    0,
+                ) as u64;
+            } else if layout.output_kind.is_executable()
+                && g_idx_opt.is_some_and(|gi| {
+                    matches!(
+                        global_syms.entries[gi].resolution,
+                        SymResolution::WeakUndefined { .. }
+                            | SymResolution::Undefined { .. }
+                            | SymResolution::LazyArchiveMember { .. }
+                    )
+                })
+            {
+                s_vma = compute_weak_undef_static_tls_le_tprel(
+                    layout.arch,
+                    layout.tls_segment.as_ref(),
+                    eff_addend,
+                ) as u64;
+                eff_addend = 0;
+            } else {
+                return Err(LinkError::RelocOverflow {
+                    object: obj_name.to_string(),
+                    section: sec_name.to_string(),
+                    offset: r_offset,
+                    r_type,
+                    detail: format!(
+                        "Local-Exec TLS relocation requires locally defined STT_TLS symbol '{}'",
+                        store.syms.name[sym_id]
+                    ),
+                });
+            }
+        } else if reloc_is_tls_got_ie(layout.arch, r_type) {
+            // 3. Initial-Exec TLS GOT relocation (`R_AARCH64_TLSIE_*` / `R_X86_64_GOTTPOFF`)
+            let (got_target_addend, reloc_pc_addend) =
+                decompose_got_addend(layout.arch, caller_is_exec, src, r_offset, r_type, r_addend);
+            eff_addend = reloc_pc_addend;
+            let key = if bind == STB_LOCAL {
+                GotKey::TlsGotTpRelLocal {
+                    obj_id: store.syms.obj_id[sym_id],
+                    sym_id: sym_id as u32,
+                    addend: got_target_addend,
+                }
+            } else {
+                let g_idx = global_syms.by_name[store.syms.name[sym_id].as_str()];
+                GotKey::TlsGotTpRelGlobal {
+                    gsym_idx: g_idx as u32,
+                    addend: got_target_addend,
+                }
+            };
+            if let Some(&slot) = layout.got_map.get(&key) {
+                got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
+            }
+        } else if bind == STB_LOCAL {
+            if reloc_needs_got_slot(layout.arch, r_type) {
+                let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
+                    layout.arch,
+                    caller_is_exec,
+                    src,
                     r_offset,
                     r_type,
-                    s: s_vma,
-                    a: eff_addend,
-                    p: pc.vma + r_offset,
-                    g: got_slot_vma,
-                    got_base: layout.got_base_vma,
+                    r_addend,
+                );
+                eff_addend = reloc_pc_addend;
+                let key = GotKey::LocalSym {
+                    obj_id: store.syms.obj_id[sym_id],
+                    sym_id: sym_id as u32,
+                    addend: got_target_addend,
                 };
-                apply_relocation(dst, &reloc_ctx)?;
+                if let Some((idx, ie)) = layout.ifunc.local(sym_id)
+                    && !ie.canonical
+                {
+                    // The resolved address lives in the IFUNC's `.igot.plt` slot.
+                    got_slot_vma = Some(layout.igot_vma + (idx as u64) * 8);
+                } else if let Some(&slot) = layout.got_map.get(&key) {
+                    got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
+                }
+            } else if let Some(tsec) = store.syms.sec_id[sym_id]
+                && let Some((pool_off, res_add)) = merged_strings.resolve_reloc_target(
+                    layout.arch,
+                    caller_is_exec,
+                    src,
+                    r_offset,
+                    tsec,
+                    store.syms.st_type[sym_id],
+                    store.syms.st_value[sym_id],
+                    r_type,
+                    r_addend,
+                )
+            {
+                s_vma = layout.merged_str_vma + pool_off;
+                eff_addend = res_add;
             }
-            Ok(())
+        } else if let Some(&g_idx) = global_syms.by_name.get(store.syms.name[sym_id].as_str()) {
+            if layout.output_kind.is_dynamic()
+                && reloc_is_plt_branch(layout.arch, r_type, caller_is_exec)
+                && let Some(&plt_idx) = layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
+            {
+                s_vma = plt_slot_vma(layout.arch, layout.plt_vma, plt_idx);
+            } else if caller_is_exec
+                && matches!(
+                    global_syms.entries[g_idx].resolution,
+                    SymResolution::WeakUndefined { .. }
+                )
+                && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
+                && matches!(
+                    (layout.arch, r_type),
+                    (
+                        Arch::AArch64,
+                        R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_CONDBR19
+                    ) | (Arch::X86_64, R_X86_64_PLT32 | R_X86_64_PC32)
+                )
+            {
+                // Locally-bound unresolved weak branch (`StaticExec`, or `STV_HIDDEN`
+                // `WeakUndefined` in `-pie` / `-shared`):
+                // - AAELF64 §5.7.6: rewrite `CALL26` / `JUMP26` / `CONDBR19` to `NOP`.
+                // - x86-64 psABI: write zero displacement (`S + A - P = 0`) in PIC or
+                //   when `0` is out of signed 32-bit PC-relative range.
+                if layout.arch == Arch::AArch64 {
+                    let off = r_offset as usize;
+                    if off.checked_add(4).is_some_and(|end| end <= src.len()) {
+                        patches.push(Patch::Nop(r_offset));
+                        continue;
+                    }
+                } else {
+                    let p = (pc.vma + r_offset) as i128;
+                    let disp = (s_vma as i128) + (eff_addend as i128) - p;
+                    if layout.output_kind.is_pic_or_dso()
+                        || disp < i32::MIN as i128
+                        || disp > i32::MAX as i128
+                    {
+                        s_vma = ((pc.vma + r_offset) as i64).wrapping_sub(eff_addend) as u64;
+                    }
+                }
+            } else if reloc_needs_got_slot(layout.arch, r_type) {
+                let (got_target_addend, reloc_pc_addend) = decompose_got_addend(
+                    layout.arch,
+                    caller_is_exec,
+                    src,
+                    r_offset,
+                    r_type,
+                    r_addend,
+                );
+                eff_addend = reloc_pc_addend;
+                let key = GotKey::Global {
+                    gsym_idx: g_idx as u32,
+                    addend: got_target_addend,
+                };
+                if let Some((idx, ie)) = layout.ifunc.global(g_idx)
+                    && !ie.canonical
+                {
+                    got_slot_vma = Some(layout.igot_vma + (idx as u64) * 8);
+                } else if let Some(&slot) = layout.got_map.get(&key) {
+                    got_slot_vma = Some(layout.got_vma + (slot as u64) * 8);
+                }
+            } else if let SymResolution::StrongDef(def) | SymResolution::WeakDef(def) =
+                global_syms.entries[g_idx].resolution
+                && let Some(tsec) = def.sec_id
+                && let Some((pool_off, res_add)) = merged_strings.resolve_reloc_target(
+                    layout.arch,
+                    caller_is_exec,
+                    src,
+                    r_offset,
+                    tsec,
+                    def.st_type,
+                    def.value,
+                    r_type,
+                    r_addend,
+                )
+            {
+                s_vma = layout.merged_str_vma + pool_off;
+                eff_addend = res_add;
+            }
         }
-        ChunkPayload::BssSec(_) | ChunkPayload::CommonSym(_) | ChunkPayload::CopyRel(_) => Ok(()),
+
+        let reloc_ctx = RelocContext {
+            arch: layout.arch,
+            obj_name,
+            sec_name,
+            r_offset,
+            r_type,
+            s: s_vma,
+            a: eff_addend,
+            p: pc.vma + r_offset,
+            g: got_slot_vma,
+            got_base: layout.got_base_vma,
+        };
+        patches.push(Patch::Rela(reloc_ctx));
     }
+    Ok(())
 }
 
 const fn irelative_type(arch: Arch) -> u32 {

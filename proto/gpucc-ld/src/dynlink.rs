@@ -14,7 +14,7 @@ use object::elf::{
     GnuHashHeader, VER_FLG_BASE, VER_NDX_LOCAL, VERSYM_HIDDEN, VERSYM_VERSION, Versym,
 };
 use object::read::elf::{FileHeader as _, ProgramHeader as _, SectionHeader as _, Sym as _};
-use rayon::prelude::*;
+use gpucc_hal::{HybridBackend, LinkRank, LinkSymbol};
 use rustc_hash::FxHashMap;
 
 use crate::elf::*;
@@ -940,7 +940,52 @@ pub fn build_gnu_hash_section(
     exported_gsyms: &[(u32, &str)],
     symoffset: u32,
 ) -> BuiltGnuHash {
-    let n_exp = exported_gsyms.len();
+    assemble_gnu_hash(
+        exported_gsyms
+            .iter()
+            .map(|&(id, name)| (id, gnu_hash(name.as_bytes()))),
+        symoffset,
+    )
+}
+
+/// Use the precise `.dynstr` names, including unqualified spellings of
+/// versioned exports and COPY aliases not in the object symbol table.
+pub(crate) fn build_gnu_hash_with_backend(
+    exported_gsyms: &[(u32, &str)],
+    symoffset: u32,
+    arch: Arch,
+    backend: &HybridBackend,
+) -> Result<BuiltGnuHash, LinkError> {
+    if exported_gsyms.is_empty() {
+        return Ok(build_gnu_hash_section(&[], symoffset));
+    }
+    let symbols = crate::sym_resolve::symbol_wave(
+        backend,
+        arch,
+        exported_gsyms.iter().map(|&(_, name)| {
+            (
+                name,
+                LinkSymbol {
+                    rank: LinkRank::SharedDef,
+                    ..Default::default()
+                },
+            )
+        }),
+    )?;
+    Ok(assemble_gnu_hash(
+        exported_gsyms
+            .iter()
+            .zip(symbols.iter())
+            .map(|(&(id, _), s)| (id, s.gnu_hash)),
+        symoffset,
+    ))
+}
+
+fn assemble_gnu_hash(
+    exports: impl ExactSizeIterator<Item = (u32, u32)>,
+    symoffset: u32,
+) -> BuiltGnuHash {
+    let n_exp = exports.len();
     let shift2: u32 = 6;
 
     if n_exp == 0 {
@@ -964,17 +1009,11 @@ pub fn build_gnu_hash_section(
     let nbuckets = (n_exp.div_ceil(2)).max(1).next_power_of_two() as u32;
     let maskwords = ((n_exp / 8).max(1).next_power_of_two()) as u32;
 
-    // 1. Compute `gnu_hash(name)` in parallel across Rayon worker threads when `n_exp` is large.
-    let mut hashed: Vec<ExportSymForHash> = exported_gsyms
-        .par_iter()
-        .with_min_len(256)
-        .map(|&(gsym_idx, name)| {
-            let h = gnu_hash(name.as_bytes());
-            ExportSymForHash {
-                gsym_idx,
-                hash: h,
-                bucket: h % nbuckets,
-            }
+    let hashed: Vec<ExportSymForHash> = exports
+        .map(|(gsym_idx, hash)| ExportSymForHash {
+            gsym_idx,
+            hash,
+            bucket: hash % nbuckets,
         })
         .collect();
 
@@ -999,7 +1038,7 @@ pub fn build_gnu_hash_section(
         n_exp
     ];
     let mut cursors = offsets.clone();
-    for item in hashed.drain(..) {
+    for item in hashed {
         let dst = cursors[item.bucket as usize];
         cursors[item.bucket as usize] += 1;
         radix_sorted[dst] = item;

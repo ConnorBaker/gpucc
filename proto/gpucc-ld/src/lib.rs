@@ -7,16 +7,16 @@
 //! 2. **Algebraic Semilattice Symbol Resolution (`sym_resolve`)**: Strictly associative,
 //!    commutative, and idempotent `SymResolution` join-semilattice (`StrongDef`, `CommonDef`,
 //!    `WeakDef`, `SharedDef`, `LazyArchiveMember`, `Undefined`, `WeakUndefined`) with sharded
-//!    reduction and incremental, bulk-synchronous `.a` archive extraction.
+//!    `.a` demand tracking, followed by resident Vulkan name interning and reduction.
 //! 3. **Parallel Frontier BFS `--gc-sections`, COMDAT & 128-Bit Merkle ICF (`gc_icf`)**:
 //!    `GRP_COMDAT` group deduplication, reachability pruning preserving `.init_array`/`.fini_array`
 //!    and `.nv_fatbin`/`.gpu_ptx`, `SHF_MERGE | SHF_STRINGS` string literal deduplication, and
 //!    multi-round 128-bit Merkle ICF.
 //! 4. **Exclusive Prefix-Sum Layout, Dynamic ELF64 / TLS / Veneers & Parallel Scatter (`layout`, `reloc`, `emit`)**:
-//!    Power-of-two `AlignAffine` monoid prefix scan, parallel radix-bucketed `.gnu.hash`,
+//!    Power-of-two `AffineAlign` monoid prefix scan, parallel radix-bucketed `.gnu.hash`,
 //!    `.plt`/`.got.plt`/`.got`/`.rela.dyn`/`.rela.plt`, `PT_TLS` (`.tdata` + `.tbss`), post-`.bss`
 //!    `.nv_fatbin` high-VMA segment, AArch64 `> 128 MiB` range-extension veneers, non-executable
-//!    `PT_GNU_STACK = PF_R | PF_W`, and zero-`unsafe` parallel `split_at_mut` relocation scatter.
+//!    `PT_GNU_STACK = PF_R | PF_W`, and fused Vulkan section scatter + ELF64 RELA patching (bit-exact CPU fallback).
 
 #![deny(unsafe_code)]
 
@@ -36,6 +36,7 @@ pub mod version_script;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rustc_hash::FxHashSet;
@@ -44,8 +45,10 @@ pub use build_id::BuildIdStyle;
 pub use dynlink::{gnu_hash, resolve_library_in_dirs};
 pub use elf::{Arch, LinkError, OutputKind, SymbolicMode, UnresolvedSymbolsPolicy};
 pub use gc_icf::IcfMode;
+pub use gpucc_algebra::AffineAlign;
+use gpucc_hal::{HybridBackend, MemoryTransportPolicy, SelectionEnv};
 pub use ingest::{IngestOptions, InputSpec, MappedInput, RawInput};
-pub use layout::{exclusive_scan_align, AlignAffine, LayoutOptions};
+pub use layout::LayoutOptions;
 pub use mmap_io::{MappedBytes, SealedMemfd, MMAP_MIN_FILE_SIZE, REQUIRED_IMMUTABLE_SEALS};
 pub use sym_resolve::{
     segmented_reduce_candidates, DefInfo, SharedDefInfo, SymCandidate, SymResolution,
@@ -246,6 +249,8 @@ pub struct LinkStats {
     pub total_input_sections: usize,
     pub total_input_symbols: usize,
     pub total_input_relocs: usize,
+    /// Standard static / GOT / PLT patches performed by ELF64 waves, not TLS fixups.
+    pub wave_relocs: usize,
     pub archive_rounds: usize,
     pub extracted_archive_members: usize,
     pub discarded_comdat_groups: usize,
@@ -274,6 +279,32 @@ pub struct LinkOutput {
     pub map: Option<String>,
 }
 
+/// Shared with the compiler via HAL on the steady-state path. Do not latch a
+/// transient CPU override, or reuse a device with the wrong transport.
+pub fn default_backend() -> &'static HybridBackend {
+    static CPU: OnceLock<HybridBackend> = OnceLock::new();
+    static AUTO: OnceLock<HybridBackend> = OnceLock::new();
+    static UMA: OnceLock<HybridBackend> = OnceLock::new();
+    static STAGED: OnceLock<HybridBackend> = OnceLock::new();
+    let env = SelectionEnv::from_process_env();
+    if env.forbids_vulkan().is_some() {
+        return CPU.get_or_init(|| HybridBackend::cpu_only(Default::default()));
+    }
+    let cache = match env.transport {
+        MemoryTransportPolicy::Auto => &AUTO,
+        MemoryTransportPolicy::ForceZeroCopyUma => &UMA,
+        MemoryTransportPolicy::ForceStagedDeviceLocal => &STAGED,
+    };
+    cache.get_or_init(|| {
+        let shared = gpucc_hal::select_backend();
+        if shared.is_vulkan() && shared.config().transport == env.transport {
+            shared
+        } else {
+            gpucc_hal::select_backend_with(Default::default(), env)
+        }
+    })
+}
+
 /// Link `InputSpec`s (each carrying an optional positional `--as-needed` override) into an ELF64
 /// static/dynamic/PIE executable or `-shared` `.so` library.
 pub fn link_input_specs(
@@ -281,7 +312,17 @@ pub fn link_input_specs(
     config: &LinkerConfig,
     allow_shared_inputs: bool,
 ) -> Result<LinkOutput, LinkError> {
-    link_input_specs_named(specs, config, allow_shared_inputs, None)
+    link_input_specs_with_backend(specs, config, allow_shared_inputs, default_backend())
+}
+
+/// [`link_input_specs`] using the caller's shared compute engine and dispatch counters.
+pub fn link_input_specs_with_backend(
+    specs: &[InputSpec],
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+    backend: &HybridBackend,
+) -> Result<LinkOutput, LinkError> {
+    link_input_specs_named_with_backend(specs, config, allow_shared_inputs, None, backend)
 }
 
 /// [`link_input_specs`] with the output file name, which names the `VER_FLG_BASE` version
@@ -292,6 +333,31 @@ pub fn link_input_specs_named(
     allow_shared_inputs: bool,
     output_name: Option<&str>,
 ) -> Result<LinkOutput, LinkError> {
+    link_input_specs_named_with_backend(
+        specs,
+        config,
+        allow_shared_inputs,
+        output_name,
+        default_backend(),
+    )
+}
+
+/// [`link_input_specs_named`] using the caller's shared compute engine and dispatch counters.
+pub fn link_input_specs_named_with_backend(
+    specs: &[InputSpec],
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+    output_name: Option<&str>,
+    backend: &HybridBackend,
+) -> Result<LinkOutput, LinkError> {
+    // HAL waves also check this at submission; cover trial scans using an
+    // explicitly supplied, previously initialized Vulkan backend as well.
+    let backend =
+        if backend.is_vulkan() && SelectionEnv::from_process_env().forbids_vulkan().is_some() {
+            default_backend()
+        } else {
+            backend
+        };
     let t0 = Instant::now();
     let ingest_opts = IngestOptions {
         default_as_needed: config.as_needed,
@@ -326,11 +392,12 @@ pub fn link_input_specs_named(
 
     let demand_entry = eff_output_kind != OutputKind::SharedLib
         || (!config.entry_symbol.is_empty() && config.entry_symbol != DEFAULT_ENTRY_SYMBOL);
-    let mut global_syms = sym_resolve::resolve_symbols_with_policy(
+    let mut global_syms = sym_resolve::resolve_symbols_with_backend(
         &mut store,
         &config.entry_symbol,
         demand_entry,
         config.allow_multiple_definition,
+        backend,
     )?;
     // `--exclude-libs`, `--version-script` `local:`, `--dynamic-list`, and `-Bsymbolic`
     // run before `--gc-sections` picks export roots and before PLT / GOT / relocation planning.
@@ -400,15 +467,23 @@ pub fn link_input_specs_named(
         report_unresolved_in_objects: config.reports_unresolved_in_objects(eff_output_kind),
         report_unresolved_in_shlibs: config.reports_unresolved_in_shlibs(),
     };
-    let layout = layout::build_layout(
+    let layout = layout::build_layout_with_backend(
         &store,
         &global_syms,
         &gc,
         &merged_strings,
         &icf,
         &layout_opts,
+        backend,
     )?;
-    let bytes = emit::emit_executable(&store, &global_syms, &gc, &merged_strings, &layout)?;
+    let (bytes, wave_relocs) = emit::emit_executable_with_backend(
+        &store,
+        &global_syms,
+        &gc,
+        &merged_strings,
+        &layout,
+        backend,
+    )?;
     let map = config
         .map_file
         .is_some()
@@ -423,6 +498,7 @@ pub fn link_input_specs_named(
         total_input_sections: store.secs.len(),
         total_input_symbols: store.syms.len(),
         total_input_relocs: store.relocs.len(),
+        wave_relocs,
         archive_rounds: global_syms.archive_rounds,
         extracted_archive_members: global_syms.extracted_archive_members,
         discarded_comdat_groups: global_syms.discarded_comdat_groups,
@@ -464,6 +540,15 @@ pub fn link_mapped_inputs(
     inputs: &[MappedInput],
     config: &LinkerConfig,
 ) -> Result<LinkOutput, LinkError> {
+    link_mapped_inputs_with_backend(inputs, config, default_backend())
+}
+
+/// [`link_mapped_inputs`] using the caller's shared compute engine and dispatch counters.
+pub fn link_mapped_inputs_with_backend(
+    inputs: &[MappedInput],
+    config: &LinkerConfig,
+    backend: &HybridBackend,
+) -> Result<LinkOutput, LinkError> {
     let specs: Vec<InputSpec> = inputs
         .iter()
         .cloned()
@@ -473,7 +558,7 @@ pub fn link_mapped_inputs(
             whole_archive: false,
         })
         .collect();
-    link_input_specs(&specs, config, true)
+    link_input_specs_with_backend(&specs, config, true, backend)
 }
 
 /// Link in-memory `.o` / `.a` / `.so` / linker-script buffers into an ELF64 output.
@@ -481,11 +566,20 @@ pub fn link_raw_inputs(
     inputs: &[RawInput],
     config: &LinkerConfig,
 ) -> Result<LinkOutput, LinkError> {
+    link_raw_inputs_with_backend(inputs, config, default_backend())
+}
+
+/// [`link_raw_inputs`] using the caller's shared compute engine and dispatch counters.
+pub fn link_raw_inputs_with_backend(
+    inputs: &[RawInput],
+    config: &LinkerConfig,
+    backend: &HybridBackend,
+) -> Result<LinkOutput, LinkError> {
     let mapped: Vec<MappedInput> = inputs
         .iter()
         .map(|inp| MappedInput::from_vec(inp.name.clone(), inp.bytes.clone()))
         .collect();
-    link_mapped_inputs(&mapped, config)
+    link_mapped_inputs_with_backend(&mapped, config, backend)
 }
 
 /// Link kernel-verified immutable `SealedMemfd` `.o` / `.a` buffers directly with zero copies.
@@ -493,11 +587,20 @@ pub fn link_sealed_memfds(
     inputs: &[(impl AsRef<str>, &SealedMemfd)],
     config: &LinkerConfig,
 ) -> Result<LinkOutput, LinkError> {
+    link_sealed_memfds_with_backend(inputs, config, default_backend())
+}
+
+/// [`link_sealed_memfds`] using the caller's shared compute engine and dispatch counters.
+pub fn link_sealed_memfds_with_backend(
+    inputs: &[(impl AsRef<str>, &SealedMemfd)],
+    config: &LinkerConfig,
+    backend: &HybridBackend,
+) -> Result<LinkOutput, LinkError> {
     let mapped: Vec<MappedInput> = inputs
         .iter()
         .map(|(name, memfd)| MappedInput::from_sealed_memfd(name.as_ref(), memfd))
         .collect();
-    link_mapped_inputs(&mapped, config)
+    link_mapped_inputs_with_backend(&mapped, config, backend)
 }
 
 /// Map `.o`, `.a`, `.so`, and GNU linker script files from disk in parallel via zero-copy `mmap`,
@@ -506,6 +609,16 @@ pub fn link_files(
     input_paths: &[impl AsRef<Path>],
     out_path: impl AsRef<Path>,
     config: &LinkerConfig,
+) -> Result<LinkStats, LinkError> {
+    link_files_with_backend(input_paths, out_path, config, default_backend())
+}
+
+/// [`link_files`] using the caller's shared compute engine and dispatch counters.
+pub fn link_files_with_backend(
+    input_paths: &[impl AsRef<Path>],
+    out_path: impl AsRef<Path>,
+    config: &LinkerConfig,
+    backend: &HybridBackend,
 ) -> Result<LinkStats, LinkError> {
     let mapped_inputs = ingest::map_inputs_parallel(input_paths)?;
     let specs: Vec<InputSpec> = mapped_inputs
@@ -516,11 +629,12 @@ pub fn link_files(
             whole_archive: false,
         })
         .collect();
-    let linked = link_input_specs_named(
+    let linked = link_input_specs_named_with_backend(
         &specs,
         config,
         true,
         output_file_name(out_path.as_ref()).as_deref(),
+        backend,
     )?;
     write_linked_output(out_path.as_ref(), &linked.bytes)?;
     write_link_map(config, &linked)?;
@@ -534,6 +648,23 @@ pub fn link_file_specs(
     config: &LinkerConfig,
     allow_shared_inputs: bool,
 ) -> Result<LinkStats, LinkError> {
+    link_file_specs_with_backend(
+        file_specs,
+        out_path,
+        config,
+        allow_shared_inputs,
+        default_backend(),
+    )
+}
+
+/// [`link_file_specs`] using the caller's shared compute engine and dispatch counters.
+pub fn link_file_specs_with_backend(
+    file_specs: &[(PathBuf, Option<bool>)],
+    out_path: impl AsRef<Path>,
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+    backend: &HybridBackend,
+) -> Result<LinkStats, LinkError> {
     let cli_specs: Vec<CliFileSpec> = file_specs
         .iter()
         .map(|(path, as_needed)| CliFileSpec {
@@ -543,7 +674,7 @@ pub fn link_file_specs(
             group_id: None,
         })
         .collect();
-    link_cli_file_specs(&cli_specs, out_path, config, allow_shared_inputs)
+    link_cli_file_specs_with_backend(&cli_specs, out_path, config, allow_shared_inputs, backend)
 }
 
 /// Link positional `CliFileSpec`s (carrying `--as-needed`, `--whole-archive`, and `--start-group` states) and write `out_path`.
@@ -552,6 +683,23 @@ pub fn link_cli_file_specs(
     out_path: impl AsRef<Path>,
     config: &LinkerConfig,
     allow_shared_inputs: bool,
+) -> Result<LinkStats, LinkError> {
+    link_cli_file_specs_with_backend(
+        file_specs,
+        out_path,
+        config,
+        allow_shared_inputs,
+        default_backend(),
+    )
+}
+
+/// [`link_cli_file_specs`] using the caller's shared compute engine and dispatch counters.
+pub fn link_cli_file_specs_with_backend(
+    file_specs: &[CliFileSpec],
+    out_path: impl AsRef<Path>,
+    config: &LinkerConfig,
+    allow_shared_inputs: bool,
+    backend: &HybridBackend,
 ) -> Result<LinkStats, LinkError> {
     let paths: Vec<&Path> = file_specs.iter().map(|s| s.path.as_path()).collect();
     let mapped_inputs = ingest::map_inputs_parallel(&paths)?;
@@ -568,11 +716,12 @@ pub fn link_cli_file_specs(
     if eff_config.input_groups.is_empty() {
         eff_config.input_groups = file_specs.iter().map(|fs| fs.group_id).collect();
     }
-    let linked = link_input_specs_named(
+    let linked = link_input_specs_named_with_backend(
         &specs,
         &eff_config,
         allow_shared_inputs,
         output_file_name(out_path.as_ref()).as_deref(),
+        backend,
     )?;
     write_linked_output(out_path.as_ref(), &linked.bytes)?;
     write_link_map(config, &linked)?;

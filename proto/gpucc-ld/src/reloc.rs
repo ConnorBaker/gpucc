@@ -262,6 +262,59 @@ pub struct RelocContext<'a> {
     pub got_base: u64,
 }
 
+impl RelocContext<'_> {
+    /// The resident kernel evaluates S+A-P modulo 2^64. Keep the ELF linker's
+    /// wider i128 overflow checks at the edges of that domain, and its existing
+    /// treatment of unaligned AArch64 instruction sites. The wave diagnoses
+    /// ordinary relocation overflows, including scaled LD/ST alignment faults.
+    pub(crate) fn wave_supported(&self) -> bool {
+        let s = self.s as i128 + self.a as i128;
+        let p = self.p as i128;
+        let signed = |v| i64::try_from(v).is_ok();
+        match (self.arch, self.r_type) {
+            (Arch::X86_64, R_X86_64_64 | R_X86_64_PC64)
+            | (Arch::AArch64, R_AARCH64_ABS64 | R_AARCH64_PREL64) => true,
+            (Arch::X86_64, R_X86_64_32 | R_X86_64_32S) | (Arch::AArch64, R_AARCH64_ABS32) => {
+                signed(s)
+            }
+            (Arch::X86_64, R_X86_64_PC32 | R_X86_64_PLT32) => signed(s - p),
+            (Arch::X86_64, R_X86_64_GOTPCREL | R_X86_64_GOTPCRELX | R_X86_64_REX_GOTPCRELX) => self
+                .g
+                .is_some_and(|g| signed(g as i128 + self.a as i128 - p)),
+            // The linker also accepts the upper unsigned half for PREL32.
+            (Arch::AArch64, R_AARCH64_PREL32) => i32::try_from(s - p).is_ok(),
+            (Arch::AArch64, _) if self.p & 3 != 0 => false,
+            (Arch::AArch64, R_AARCH64_CALL26 | R_AARCH64_JUMP26) => signed(s - p),
+            (Arch::AArch64, R_AARCH64_ADR_PREL_PG_HI21) => signed((s & !4095) - (p & !4095)),
+            (Arch::AArch64, R_AARCH64_ADR_GOT_PAGE | R_AARCH64_LD64_GOT_LO12_NC) => self
+                .g
+                .is_some_and(|g| signed((g as i128 & !4095) - (p & !4095))),
+            (
+                Arch::AArch64,
+                R_AARCH64_ADD_ABS_LO12_NC
+                | R_AARCH64_LDST8_ABS_LO12_NC
+                | R_AARCH64_LDST16_ABS_LO12_NC
+                | R_AARCH64_LDST32_ABS_LO12_NC
+                | R_AARCH64_LDST64_ABS_LO12_NC
+                | R_AARCH64_LDST128_ABS_LO12_NC,
+            ) => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn width(&self) -> u64 {
+        match (self.arch, self.r_type) {
+            (
+                Arch::X86_64,
+                R_X86_64_64 | R_X86_64_PC64 | R_X86_64_GOTOFF64 | R_X86_64_PLTOFF64
+                | R_X86_64_GOTPC64 | R_X86_64_GOT64 | R_X86_64_GOTPCREL64,
+            )
+            | (Arch::AArch64, R_AARCH64_ABS64 | R_AARCH64_PREL64) => 8,
+            _ => 4,
+        }
+    }
+}
+
 /// Patch a single relocation into `sec_buf` (which begins at `sec_vma`, so `r_offset` indexes directly).
 pub fn apply_relocation(sec_buf: &mut [u8], ctx: &RelocContext<'_>) -> Result<(), LinkError> {
     match ctx.arch {

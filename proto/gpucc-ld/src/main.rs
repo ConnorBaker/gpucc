@@ -5,7 +5,8 @@ use std::path::PathBuf;
 use std::process;
 
 use gpucc_ld::{
-    link_cli_file_specs, push_exclude_libs, resolve_library_in_dirs, BuildIdStyle, CliFileSpec,
+    default_backend, link_cli_file_specs_with_backend, push_exclude_libs, resolve_library_in_dirs,
+    BuildIdStyle, CliFileSpec,
     IcfMode, LinkerConfig, OutputKind, SymbolicMode, UnresolvedSymbolsPolicy,
 };
 
@@ -580,9 +581,16 @@ fn run() -> Result<(), String> {
     }
     let out = out_path.unwrap_or_else(|| PathBuf::from("a.out"));
 
-    let stats = link_cli_file_specs(&inputs, &out, &config, !static_flag_forced)
+    let backend = default_backend();
+    let stats = link_cli_file_specs_with_backend(&inputs, &out, &config, !static_flag_forced, backend)
         .map_err(|e| e.to_string())?;
     if print_stats {
+        eprintln!(
+            "gpucc-ld: {} | gpu_dispatches={} wave_relocs={}",
+            backend.describe(),
+            backend.stats().gpu_dispatches,
+            stats.wave_relocs,
+        );
         eprintln!(
             "gpucc-ld [{}]: objs={} dsos={}/{} (archive_rounds={}, extracted={}), secs={} (gc_removed={}, icf_folded={}, str_dedup={}, comdat_dropped={}), relocs={}, got={}, plt={}, veneers={}, out_bytes={} | ingest={}us resolve={}us gc_icf={}us emit={}us",
             stats.arch_name,

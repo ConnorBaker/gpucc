@@ -292,7 +292,9 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "cpp_demangle",
+ "gpucc-algebra",
  "gpucc-ehframe",
+ "gpucc-hal",
  "md-5",
  "memmap2",
  "object",

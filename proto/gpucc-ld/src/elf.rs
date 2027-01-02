@@ -258,6 +258,7 @@ impl OutputKind {
 pub enum LinkError {
     Io(String, io::Error),
     Parse(String),
+    Wave(String),
     NoInputs,
     ArchMismatch {
         expected: Arch,
@@ -316,6 +317,7 @@ impl fmt::Display for LinkError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LinkError::Io(ctx, e) => write!(f, "I/O error ({ctx}): {e}"),
+            LinkError::Wave(msg) => write!(f, "ELF64 link wave: {msg}"),
             LinkError::Parse(msg) => write!(f, "ELF/archive parse error: {msg}"),
             LinkError::NoInputs => write!(f, "no active ELF object inputs provided"),
             LinkError::ArchMismatch {

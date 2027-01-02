@@ -8,7 +8,9 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 blake3.workspace = true
 cpp_demangle.workspace = true
+gpucc-algebra = { path = "../gpucc-algebra" }
 gpucc-ehframe = { path = "../gpucc-ehframe" }
+gpucc-hal = { path = "../gpucc-hal" }
 md-5.workspace = true
 memmap2.workspace = true
 object.workspace = true
