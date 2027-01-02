@@ -845,6 +845,229 @@ fn rayon_batch_preprocessing_parity_determinism_and_shared_header_cache_hits() {
 }
 
 #[test]
+fn cold_lex_cxx17_header_token_equivalence_and_throughput() {
+    use std::fmt::Write;
+    use std::time::Instant;
+
+    use PpTokenKind::{Ident, PpNumber, Punct};
+
+    const LINES: u32 = 50_000;
+    // Both line endings, with splices in identifiers, numbers and line comments.
+    let mut header = String::from(concat!(
+        "constexpr int fo\\\n",
+        "o \t= 1\\\n",
+        "2; // continued \\\n",
+        "not code\n",
+        "constexpr double ba\\\r\n",
+        "r = 1e\\\r\n",
+        "-9; // continued \\\r\n",
+        "also not code\r\n",
+    ));
+    for i in 9..=LINES {
+        writeln!(
+            header,
+            "\t  inline  constexpr double coefficient_{i:05} = {i:05}.0 + 1e-9 * 1'000'000; // normalized coefficient"
+        )
+        .unwrap();
+    }
+    assert_eq!(header.lines().count(), LINES as usize);
+
+    // No header cache or macro expansion. Time only lexing, not generation or checks.
+    let start = Instant::now();
+    let tokens = gpucc_preproc::lex_tokens_from_str(&header, "coefficients.hpp").unwrap();
+    let elapsed = start.elapsed();
+
+    // Independent oracle: fixed-width source fields give exact byte columns. Check
+    // every token (including spacing flags), without keeping a second large vector.
+    let mut actual = tokens.iter();
+    let mut check = |line, col, space, bol, kind| {
+        let want = PpToken::new_at(kind, space, bol, line, col);
+        assert_eq!(actual.next(), Some(&want), "at {line}:{col}");
+    };
+    check(1, 1, false, false, Ident("constexpr".into()));
+    check(1, 11, true, false, Ident("int".into()));
+    check(1, 15, true, false, Ident("foo".into()));
+    check(2, 4, true, false, Punct("=".into()));
+    check(2, 6, true, false, PpNumber("12".into()));
+    check(3, 2, false, false, Punct(";".into()));
+    check(5, 1, true, true, Ident("constexpr".into()));
+    check(5, 11, true, false, Ident("double".into()));
+    check(5, 18, true, false, Ident("bar".into()));
+    check(6, 3, true, false, Punct("=".into()));
+    check(6, 5, true, false, PpNumber("1e-9".into()));
+    check(7, 3, false, false, Punct(";".into()));
+    for i in 9..=LINES {
+        check(i, 4, true, true, Ident("inline".into()));
+        check(i, 12, true, false, Ident("constexpr".into()));
+        check(i, 22, true, false, Ident("double".into()));
+        check(i, 29, true, false, Ident(format!("coefficient_{i:05}")));
+        check(i, 47, true, false, Punct("=".into()));
+        check(i, 49, true, false, PpNumber(format!("{i:05}.0")));
+        check(i, 57, true, false, Punct("+".into()));
+        check(i, 59, true, false, PpNumber("1e-9".into()));
+        check(i, 64, true, false, Punct("*".into()));
+        check(i, 66, true, false, PpNumber("1'000'000".into()));
+        check(i, 75, false, false, Punct(";".into()));
+    }
+    assert_eq!(actual.next(), None);
+    let million_secs = 1e6 * elapsed.as_secs_f64();
+    eprintln!(
+        "cold C++17 header: {} bytes, {} tokens in {elapsed:?} ({:.2} M bytes/sec, {:.2} M tokens/sec)",
+        header.len(),
+        tokens.len(),
+        header.len() as f64 / million_secs,
+        tokens.len() as f64 / million_secs,
+    );
+}
+
+#[test]
+fn cold_lex_splices_at_scan_boundaries_and_utf8_byte_columns() {
+    use PpTokenKind::{Ident, Other, PpNumber, Punct};
+
+    let src = concat!(
+        "\\\r\n",
+        "  \t$a0_éx \r .5e+2 0x1.P-3 3-4 5'\\\n",
+        "000 1'e+2 \\foo//text\rtext\\\n",
+        "ignored\r\n",
+        "ok",
+    );
+    let tokens = gpucc_preproc::lex_tokens_from_str(src, "edges.hpp").unwrap();
+    assert_eq!(
+        tokens,
+        [
+            PpToken::new_at(Ident("$a0_".into()), true, false, 2, 4),
+            PpToken::new_at(Other("é".into()), false, false, 2, 8),
+            PpToken::new_at(Ident("x".into()), false, false, 2, 10),
+            PpToken::new_at(PpNumber(".5e+2".into()), true, false, 2, 13),
+            PpToken::new_at(PpNumber("0x1.P-3".into()), true, false, 2, 19),
+            PpToken::new_at(PpNumber("3".into()), true, false, 2, 27),
+            PpToken::new_at(Punct("-".into()), false, false, 2, 28),
+            PpToken::new_at(PpNumber("4".into()), false, false, 2, 29),
+            PpToken::new_at(PpNumber("5'000".into()), true, false, 2, 31),
+            // A letter consumed as part of the separator pair doesn't take a sign.
+            PpToken::new_at(PpNumber("1'e".into()), true, false, 3, 5),
+            PpToken::new_at(Punct("+".into()), false, false, 3, 8),
+            PpToken::new_at(PpNumber("2".into()), false, false, 3, 9),
+            PpToken::new_at(Other("\\".into()), true, false, 3, 11),
+            PpToken::new_at(Ident("foo".into()), false, false, 3, 12),
+            PpToken::new_at(Ident("ok".into()), true, true, 5, 1),
+        ]
+    );
+}
+
+// Check the contiguous token and both splice forms after every byte of `head`.
+// Keep the quoted body in `tail`: splices *inside* a raw string are not removed.
+fn check_token_splices(head: &str, tail: &str, kind: fn(String) -> PpTokenKind) {
+    let expected = PpToken::new_at(kind(format!("{head}{tail}")), true, false, 1, 3);
+    let check = |src: &str, line, col| {
+        let semi = PpToken::new_at(PpTokenKind::Punct(";".into()), false, false, line, col);
+        assert_eq!(
+            gpucc_preproc::lex_tokens_from_str(src, "edges.hpp").unwrap(),
+            [expected.clone(), semi],
+            "{src:?}"
+        );
+    };
+    check(
+        &format!(" \t{head}{tail};"),
+        1,
+        3 + (head.len() + tail.len()) as u32,
+    );
+    for split in 1..=head.len() {
+        let (left, right) = head.split_at(split);
+        for splice in ["\\\n", "\\\r\n"] {
+            check(
+                &format!(" \t{left}{splice}{right}{tail};"),
+                2,
+                1 + (right.len() + tail.len()) as u32,
+            );
+        }
+    }
+}
+
+#[test]
+fn cold_lex_literal_prefixes_take_priority_over_identifiers() {
+    use PpTokenKind::{CharLit, StringLit};
+
+    // C++20 includes all these prefixes (raw strings are C++ only, u8 character
+    // literals start with C++17 / C23). The snippet lexer has no dialect argument.
+    for prefix in ["L", "u", "U", "u8"] {
+        check_token_splices(prefix, "\"hi\"", StringLit);
+        check_token_splices(prefix, "'a'", CharLit);
+    }
+    for prefix in ["R", "LR", "uR", "UR", "u8R"] {
+        check_token_splices(prefix, "\"d(abc)d\"", StringLit);
+    }
+}
+
+#[test]
+fn cold_lex_pp_number_signs_and_separator_boundaries() {
+    use PpTokenKind::{PpNumber, Punct};
+
+    // C11 6.4.8: e/E/p/P + sign does not depend on the eventual literal radix.
+    for number in [
+        "1e+5",
+        "1e-5",
+        "1E+5",
+        "0x1p+3",
+        "0x1p-3",
+        "0x1P-3",
+        "0x1e+2",
+        "1'000'000",
+        "1'000e-3",
+        "123456",
+        ".25e-2",
+    ] {
+        check_token_splices(number, "", PpNumber);
+    }
+    assert_eq!(
+        gpucc_preproc::lex_tokens_from_str("1+2", "sum.c").unwrap(),
+        [
+            PpToken::new_at(PpNumber("1".into()), false, false, 1, 1),
+            PpToken::new_at(Punct("+".into()), false, false, 1, 2),
+            PpToken::new_at(PpNumber("2".into()), false, false, 1, 3),
+        ]
+    );
+    // The malformed quote(s) cannot extend the pp-number. Do not require a
+    // particular recovery token kind for an invalid character literal.
+    for src in ["1'", "1''2"] {
+        let tokens = gpucc_preproc::lex_tokens_from_str(src, "invalid.cpp").unwrap();
+        assert_eq!(tokens[0].kind, PpNumber("1".into()), "{src:?}");
+        assert_eq!(tokens[1].col, 2);
+        assert_eq!(
+            tokens[1..]
+                .iter()
+                .map(PpToken::spelling)
+                .collect::<String>(),
+            &src[1..]
+        );
+    }
+}
+
+#[test]
+fn cold_lex_comment_continuations_and_physical_byte_columns() {
+    use PpTokenKind::Ident;
+
+    let src = concat!(
+        " \t  a// comment \\\n",
+        " next_line_still_in_comment\n",
+        " \tb/* multi\n",
+        "line */c \t  d// comment \\\r\n",
+        " next_line_still_in_comment\r\n",
+        "\t  e// comment",
+    );
+    assert_eq!(
+        gpucc_preproc::lex_tokens_from_str(src, "trivia.c").unwrap(),
+        [
+            PpToken::new_at(Ident("a".into()), true, false, 1, 5),
+            PpToken::new_at(Ident("b".into()), true, true, 3, 3),
+            PpToken::new_at(Ident("c".into()), true, false, 4, 8),
+            PpToken::new_at(Ident("d".into()), true, false, 4, 13),
+            PpToken::new_at(Ident("e".into()), true, true, 6, 4),
+        ]
+    );
+}
+
+#[test]
 fn cached_cxx17_template_header_token_equivalence_and_throughput() {
     use std::fmt::Write;
     use std::time::{Duration, Instant};
@@ -988,6 +1211,22 @@ fn assert_iso_expansion(src: &str, expected: &str) {
         let stream = pp.preprocess_tokens_str(src, Path::new("/test.c")).unwrap();
         assert_eq!(stream.render_text(), expected, "{lang:?}");
     }
+}
+
+#[test]
+fn only_standalone_identifiers_expand_at_phase_three_boundaries() {
+    // Macro expansion distinguishes a single pp-token from adjacent tokens
+    // that might otherwise have identical spellings under `-E -P`.
+    let src = concat!(
+        "#define u8 expanded\n#define L expanded\n",
+        "#define X 42 // comment \\\r\n#error ignored\r\n",
+        "u8\\\n\"hi\" L\\\r\n'a' u8 \"hi\" L/**/'a'\n",
+        "1e+X 1e-X 0x1p+X 0x1p-X 0x1e+X 1+X\n",
+    );
+    assert_iso_expansion(
+        src,
+        "u8\"hi\" L'a' expanded \"hi\" expanded 'a'\n1e+X 1e-X 0x1p+X 0x1p-X 0x1e+X 1+42\n",
+    );
 }
 
 #[test]
