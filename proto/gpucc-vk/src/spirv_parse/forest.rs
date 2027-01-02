@@ -61,9 +61,14 @@ impl Shader {
         let i = self.i;
         let n = self.num();
         self.when(self.valid, || {
-            let (open, close) = self.delimiters(self.tok(i, n)[2]);
-            self.store(DEPTH, i, self.sub(self.flag(open), self.flag(close)));
-            self.store(MATCH, i, self.c(NONE));
+            // DEPTH is scanned over the source length. Pad without even
+            // loading token zero when a nonempty TU contains only trivia.
+            let [delta] = self.choose(self.lt(i, n), [self.c(0)], || {
+                let (open, close) = self.delimiters(self.tok(i, n)[2]);
+                self.store(MATCH, i, self.c(NONE));
+                [self.sub(self.flag(open), self.flag(close))]
+            });
+            self.store(DEPTH, i, delta);
         });
     }
     fn less(&self, a: [Id; 4], b: [Id; 4]) -> Id {
@@ -289,34 +294,24 @@ impl Shader {
     // priority over whitespace; otherwise require a tight identifier and
     // reject an adjacent trailing operand (e.g. x<y && y>z).
     fn candidate(&self, i: Id, n: Id) -> (Id, Id) {
-        let [offset, _, _, _] = self.tok(i, n);
-        let [start, len, packed, _] = self.tok(self.minus(i, 1), n);
-        let prev = self.mask(packed, 65535);
+        let prev = self.kind(self.minus(i, 1), n);
         let explicit = self.one_of(prev, &[k::TEMPLATE, k::CAST, k::OPERATOR]);
         let name = self.is_kind(prev, k::IDENT);
-        let adjacent = self.eq(offset, self.add(start, len));
+        let adjacent = self.is(self.mask(self.load(BACK, i), ADJACENT), ADJACENT);
         let follows_template =
             self.one_of(self.kind(self.minus(i, 2), n), &[k::TEMPLATE, k::SCOPE]);
-        let upper = self.range(
-            self.load(BACK, self.min(self.minus(i, 1), self.minus(n, 1))),
-            65,
-            90,
-        );
+        let upper = |j| {
+            let info = self.load(BACK, self.min(j, self.minus(n, 1)));
+            self.is(self.mask(info, UPPER), UPPER)
+        };
         let next = self.kind(self.plus(i, 1), n);
         let builtin = self.one_of(next, &[k::KEYWORD, k::CAST, k::TEMPLATE]);
-        let next_type = self.and(
-            self.is_kind(next, k::IDENT),
-            self.range(
-                self.load(BACK, self.min(self.plus(i, 1), self.minus(n, 1))),
-                65,
-                90,
-            ),
-        );
+        let next_type = self.and(self.is_kind(next, k::IDENT), upper(self.plus(i, 1)));
         let strong = self.or(
             explicit,
             self.and(
                 name,
-                self.any(&[follows_template, upper, builtin, next_type]),
+                self.any(&[follows_template, upper(self.minus(i, 1)), builtin, next_type]),
             ),
         );
         (self.or(strong, self.and(name, adjacent)), strong)
@@ -371,12 +366,10 @@ impl Shader {
         });
     }
     fn free_gt(&self, i: Id, n: Id, offset: Id) -> Id {
-        let t = self.tok(i, n);
-        let gt = self.and(self.eq(t[0], offset), self.is_kind(t[2], k::GT));
-        self.and(
-            gt,
-            self.is(self.load(MATCH, self.min(i, self.minus(n, 1))), NONE),
-        )
+        let j = self.min(i, self.minus(n, 1));
+        let logical = self.mask(self.load(BACK, j), LOGICAL_INDEX);
+        let gt = self.and(self.eq(logical, offset), self.is_kind(self.kind(i, n), k::GT));
+        self.and(gt, self.is(self.load(MATCH, j), NONE))
     }
     /// Reassemble unconsumed `>` atoms by maximal munch. Surviving template
     /// closers each retain a distinct byte offset and bidirectional match.
@@ -384,9 +377,9 @@ impl Shader {
         let i = self.i;
         let n = self.count(0);
         self.when(self.and(self.valid, self.lt(i, n)), || {
-            let [off, _, packed, _] = self.tok(i, n);
+            let off = self.mask(self.load(BACK, i), LOGICAL_INDEX);
             let free = self.and(
-                self.is_kind(packed, k::GT),
+                self.is_kind(self.kind(i, n), k::GT),
                 self.is(self.load(MATCH, i), NONE),
             );
             let [size] = self.choose(free, [self.c(1)], || {
@@ -433,7 +426,13 @@ impl Shader {
                 self.c(h3),
                 self.sel(self.is(size, 2), self.c(h2), h),
             );
-            let len = self.sel(self.is(size, 1), len, size);
+            // Size counts logical '>' atoms, not physical bytes. Fold proved
+            // all of [i, i + size) exists, including the last atom's offset.
+            let [len] = self.choose(self.lt(self.c(1), size), [len], || {
+                let last = self.minus(self.add(i, size), 1);
+                let last_off = self.load(TEMP, self.shl(last, 2));
+                [self.plus(self.sub(last_off, off), 1)]
+            });
             self.write4(TOK, pos, [off, len, kind, hash]);
         });
     }

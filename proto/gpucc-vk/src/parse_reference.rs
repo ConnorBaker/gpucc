@@ -173,6 +173,18 @@ fn brackets(tokens: &[GpuToken], complete: bool) -> Parsed {
 
 fn angles(src: &[u8], mut tokens: Vec<GpuToken>) -> Vec<GpuToken> {
     let mut pair = brackets(&tokens, false).matches;
+    // Splices disappear before tokenization. Offsets still span the original
+    // physical spelling, so test the intervening bytes, not offset equality.
+    let adjacent = |a: GpuToken, b: GpuToken| {
+        let mut gap = &src[(a.offset + a.len) as usize..b.offset as usize];
+        while !gap.is_empty() {
+            match gap {
+                [b'\\', b'\n', rest @ ..] | [b'\\', b'\r', b'\n', rest @ ..] => gap = rest,
+                _ => return false,
+            }
+        }
+        true
+    };
     let candidate = |i: usize| {
         if i == 0 {
             return (false, false);
@@ -188,7 +200,7 @@ fn angles(src: &[u8], mut tokens: Vec<GpuToken>) -> Vec<GpuToken> {
                     || i >= 2 && matches!(tokens[i - 2].kind, TEMPLATE | SCOPE)
                     || src[prev.offset as usize].is_ascii_uppercase()));
         (
-            strong || prev.kind == IDENT && prev.offset + prev.len == tokens[i].offset,
+            strong || prev.kind == IDENT && adjacent(prev, tokens[i]),
             strong,
         )
     };
@@ -239,13 +251,13 @@ fn angles(src: &[u8], mut tokens: Vec<GpuToken>) -> Vec<GpuToken> {
                 && i + len < tokens.len()
                 && tokens[i + len].kind == GT
                 && pair[i + len] == NONE
-                && tokens[i + len].offset == t.offset + len as u32
+                && adjacent(tokens[i + len - 1], tokens[i + len])
             {
                 len += 1;
             }
             if len > 1 {
                 t.kind = if len == 2 { SHR } else { END_LAUNCH };
-                t.len = len as u32;
+                t.len = tokens[i + len - 1].offset - t.offset + 1;
                 t.sym_hash_lo = hash(&b">>>"[..len]);
             }
         }

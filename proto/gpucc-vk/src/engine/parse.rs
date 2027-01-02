@@ -121,6 +121,8 @@ struct Recorder<'a> {
 }
 impl Recorder<'_> {
     fn dispatch(&mut self, stage: ParseStage, threads: u32) -> Result<(), String> {
+        debug_assert!(self.pc.addr.iter().all(|a| a % 16 == 0),
+            "unaligned {stage:?} push bases: {:?}", self.pc.addr.map(|p| p % 16));
         let e = self.engine;
         let (x, y) = compute_dispatch_grid_2d(
             threads.div_ceil(WORKGROUP_SIZE),
@@ -315,14 +317,14 @@ impl VulkanComputeEngine {
             if tu.len() > Self::MAX_PARSE_TU_BYTES {
                 return Err("parse TU too large");
             }
-            sum.checked_add(tu.len().next_multiple_of(4))
+            sum.checked_add(tu.len().next_multiple_of(16))
                 .ok_or("source wave overflow")
         })?;
         let raw = self.parse_output::<u8>(len)?;
         let mut sources = Vec::with_capacity(tus.len());
         let mut off = 0;
         for tu in tus {
-            // SAFETY: the checked, word-rounded total includes this entire
+            // SAFETY: the checked, 16-byte-rounded total includes this entire
             // span and its padding. The shader only loads whole words.
             unsafe {
                 let dst = raw.inner.mapped.add(off);
@@ -330,14 +332,14 @@ impl VulkanComputeEngine {
                 ptr::write_bytes(
                     dst.add(tu.len()),
                     0,
-                    tu.len().next_multiple_of(4) - tu.len(),
+                    tu.len().next_multiple_of(16) - tu.len(),
                 );
             }
             sources.push(Source {
                 addr: raw.dev_addr() + off as u64,
                 n: tu.len() as u32,
             });
-            off += tu.len().next_multiple_of(4);
+            off += tu.len().next_multiple_of(16);
         }
         self.parse(&sources, t)
     }
@@ -400,7 +402,10 @@ impl VulkanComputeEngine {
             };
             let len = max as usize;
             // The heap overlays the lexical endomorphism, logical units and offsets.
-            let heap = reserve(2 * size_of::<GpuMinAnsvKey>() * len.next_power_of_two().max(256));
+            // Partition the overlay by padded leaves, not by the potentially odd
+            // byte count. Each column starts on a 256-byte suballocation boundary.
+            let leaves = len.next_power_of_two().max(256);
+            let heap = reserve(2 * size_of::<GpuMinAnsvKey>() * leaves);
             let scan_depth = reserve(4 * len);
             let marks = reserve(4 * len);
             let ranks = reserve(4 * len);
@@ -435,8 +440,8 @@ impl VulkanComputeEngine {
                         };
                         pc.addr[RAW] = s.addr;
                         pc.addr[ENDO] = heap;
-                        pc.addr[UNIT] = heap + 8 * len as u64;
-                        pc.addr[OFFSET] = heap + 12 * len as u64;
+                        pc.addr[UNIT] = heap + 8 * leaves as u64;
+                        pc.addr[OFFSET] = heap + 12 * leaves as u64;
                         pc.addr[MARK] = scratch + marks;
                         pc.addr[RANK] = scratch + ranks;
                         pc.addr[SPINE] = scratch + totals;
@@ -501,5 +506,35 @@ impl VulkanComputeEngine {
                 wall_time: start.elapsed(),
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bda_suballocations() {
+        // Repack writes the next prefix through the current COUNTS pointer.
+        // Every record, not just record zero, must be a legal push base.
+        assert_eq!(size_of::<[u32; COUNT_STRIDE]>() % 16, 0);
+        for n in [1, 255, 256, 257, 513, 65536, 65537, 1 << 28] {
+            let (capacity, _) = VulkanComputeEngine::plan_spine_suballocations(n, 8).unwrap();
+            for (length, stride) in [(n, 8), (n, 4), (n.div_ceil(256) + 1, 4)] {
+                let (bytes, levels) =
+                    VulkanComputeEngine::plan_spine_suballocations(length, stride).unwrap();
+                assert!(bytes <= capacity);
+                let mut end = 0;
+                for (sums, exc, g) in levels {
+                    let size = stride * g as usize;
+                    for offset in [sums, exc] {
+                        assert_eq!(offset % 256, 0);
+                        assert!(offset >= end);
+                        end = offset + size;
+                    }
+                }
+                assert!(end <= bytes);
+            }
+        }
     }
 }

@@ -474,7 +474,16 @@ impl Shader {
             );
             let offset = self.load(OFFSET, i);
             let last = self.load(OFFSET, self.minus(end, 1));
-            self.store(BACK, pos, self.byte(i, n));
+            // MARK is zero exactly on logical trivia. In particular, a gap
+            // made entirely of splices never contributes a logical unit.
+            let prev = self.load(MARK, self.min(self.minus(i, 1), i));
+            let tight = self.and(self.not(self.is(i, 0)), self.not(self.is(prev, 0)));
+            let upper = self.range(self.byte(i, n), 65, 90);
+            let info = self.bits(
+                self.sel(tight, self.c(ADJACENT), self.c(0)),
+                self.sel(upper, self.c(UPPER), self.c(0)),
+            );
+            self.store(BACK, pos, self.bits(i, info));
             self.write4(
                 TEMP,
                 pos,

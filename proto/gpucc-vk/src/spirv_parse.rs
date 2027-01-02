@@ -59,7 +59,8 @@ impl ParseStage {
     ];
 }
 
-// Scratch slots 0..=6 are reused once the lexer is done.
+// After Scatter, slots 0..=3 are rebound and the heap can overwrite the
+// lexical columns. Slots 4..=6 keep their addresses for the second compaction.
 pub(crate) const RAW: usize = 0;
 pub(crate) const ENDO: usize = 1;
 pub(crate) const UNIT: usize = 2;
@@ -75,13 +76,18 @@ pub(crate) const MATCH: usize = 11;
 pub(crate) const HEAP: usize = 0;
 pub(crate) const PARENT: usize = 1;
 pub(crate) const NODE: usize = 2;
-// Before repacking the output, its unoccupied tail holds one leading
-// character per provisional token for the template classifier.
+// Before repacking, the output's unoccupied tail holds a logical byte index
+// (< 2^28), adjacency bit and leading-uppercase bit per provisional token.
 pub(crate) const BACK: usize = TOK;
+const LOGICAL_INDEX: u32 = (1 << 28) - 1;
+const ADJACENT: u32 = 1 << 28;
+const UPPER: u32 = 1 << 29;
+const _: () = assert!(crate::VulkanComputeEngine::MAX_PARSE_TU_BYTES <= LOGICAL_INDEX as usize + 1);
 pub(crate) const FINAL_DEPTH: usize = OFFSET;
 // Per nonempty TU: provisional count, final count, repair flag, logical
 // byte count and the exclusive prefix of final counts across the wave.
-pub(crate) const COUNT_STRIDE: usize = 5;
+// Pad each record so subsequent push bases are also 16-byte aligned.
+pub(crate) const COUNT_STRIDE: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -105,6 +111,7 @@ struct Shader {
     psb: PsbU32Layout,
     vars: RefCell<Vec<Id>>,
     ptr: [Id; 12],
+    word_bias: Option<Id>,
     n: Id,
     base: Id,
     mode: Id,
@@ -191,12 +198,22 @@ impl Shader {
     fn flag(&self, cond: Id) -> Id {
         self.sel(cond, self.c(1), self.c(0))
     }
+    // Only the dense u32 output columns need a sub-quadword displacement.
+    // Their push slots may alias lexical scratch in stages without a bias.
+    fn word_index(&self, slot: usize, i: Id) -> Id {
+        match (slot, self.word_bias) {
+            (MATCH | PARENT | FINAL_DEPTH, Some(bias)) => self.add(i, bias),
+            _ => i,
+        }
+    }
     fn load(&self, slot: usize, i: Id) -> Id {
+        let i = self.word_index(slot, i);
         self.b
             .borrow_mut()
             .emit_u32_psb_load(&self.psb, self.ptr[slot], i)
     }
     fn store(&self, slot: usize, i: Id, v: Id) {
+        let i = self.word_index(slot, i);
         self.b
             .borrow_mut()
             .emit_u32_psb_store(&self.psb, self.ptr[slot], i, v)
@@ -308,6 +325,7 @@ pub fn emit_parse_spirv(stage: ParseStage) -> Vec<u32> {
     // a fixed, reusable scratch address; Keys emits the dense depth column.
     // Zero-copy even across TUs: no post-pass gather or CPU readback of offsets.
     let mut ptr: [Id; 12] = p.pc_u64.try_into().unwrap();
+    let mut word_bias = None;
     use ParseStage::*;
     if matches!(
         stage,
@@ -316,18 +334,23 @@ pub fn emit_parse_spirv(stage: ParseStage) -> Vec<u32> {
         let prefix = b.k(4);
         let start = b.emit_u32_psb_load(&psb, ptr[COUNTS], prefix);
         let start64 = b.to64(start);
-        let four = b.k64(4);
         let sixteen = b.k64(16);
-        let word_off = b.q(OP_IMUL, start64, four);
         let record_off = b.q(OP_IMUL, start64, sixteen);
-        for slot in [TOK, MATCH, PARENT, NODE, FINAL_DEPTH] {
-            if !matches!(stage, Scatter) || slot == TOK {
-                let delta = if slot == TOK || slot == NODE {
-                    record_off
-                } else {
-                    word_off
-                };
-                ptr[slot] = b.q(OP_IADD, ptr[slot], delta);
+        ptr[TOK] = b.q(OP_IADD, ptr[TOK], record_off);
+        if stage != Scatter {
+            ptr[NODE] = b.q(OP_IADD, ptr[NODE], record_off);
+            // Keep each OpConvertUToPtr block base 16-byte aligned even for
+            // an odd number of preceding tokens. Only the low two bits enter
+            // the signed OpAccessChain index; a full-wave prefix may exceed i32.
+            let mask = b.k(3);
+            let bias = b.u(OP_BITWISE_AND, start, mask);
+            word_bias = Some(bias);
+            let aligned = b.u(OP_ISUB, start, bias);
+            let aligned64 = b.to64(aligned);
+            let four = b.k64(4);
+            let word_off = b.q(OP_IMUL, aligned64, four);
+            for slot in [MATCH, PARENT, FINAL_DEPTH] {
+                ptr[slot] = b.q(OP_IADD, ptr[slot], word_off);
             }
         }
     }
@@ -336,6 +359,7 @@ pub fn emit_parse_spirv(stage: ParseStage) -> Vec<u32> {
         psb,
         vars: RefCell::new(p.interface_vars),
         ptr,
+        word_bias,
         n: p.pc_u32[0],
         base: p.pc_u32[1],
         mode: p.pc_u32[2],

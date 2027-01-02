@@ -33,6 +33,7 @@ use gpucc_vk::spirv_emit::{
     MonoidKind, ScanKernelStage, emit_monoid_kernel_spirv, validate_spirv_vulkan14,
 };
 use gpucc_vk::spirv_fused_tile::{FusedTileConfig, FusedTileStage, emit_fused_tile_spirv};
+use gpucc_vk::spirv_parse::{ParseStage, emit_parse_spirv};
 use gpucc_vk::wave_batch::{
     AdaptiveWaveEngine, FusedMultiTuFrontendWave, TuCodeDyckSummaries, WaveBackend,
     WaveDevicePreference, WaveEngineConfig, cpu_code_only_dyck_summaries, rank_wave_devices,
@@ -911,12 +912,13 @@ fn concurrent_mixed_mode_waves_share_one_engine_without_cross_talk() {
 // SWAR raw-string prefilter vs the byte loop it replaced
 // ============================================================================
 
-/// The pre-SWAR `has_cpp20_raw_string_candidate`, byte at a time.
+/// The byte-at-a-time equivalent of `has_cpp20_raw_string_candidate`.
+/// A NUL is not a d-char (the GPU also treats it as the end sentinel).
 fn bytewise_raw_string_candidate(raw: &[u8]) -> bool {
     fn is_dchar(b: u8) -> bool {
         !matches!(
             b,
-            b' ' | b'(' | b')' | b'\\' | b'\t' | 0x0B | 0x0C | b'\n' | b'\r'
+            0 | b' ' | b'(' | b')' | b'\\' | b'\t' | 0x0B | 0x0C | b'\n' | b'\r'
         )
     }
     fn has_open_prefix(raw: &[u8], quote: usize) -> bool {
@@ -940,7 +942,8 @@ fn swar_raw_string_prefilter_never_disagrees_with_the_bytewise_loop() {
     // length mod 32, padded with bytes that defeat sloppy zero-byte tricks (`"` ^ 0x80, 0x21,
     // 0x23, 0xFF, 0x00) and with bare quotes that are *not* candidates.
     const PADS: [u8; 8] = [b' ', 0xA2, 0x21, 0x23, 0xFF, 0x00, b'R', b'\n'];
-    const NEEDLES: [&[u8]; 8] = [
+    const NEEDLES: [&[u8]; 9] = [
+        b"R\"d\0(",
         b"R\"(",
         b"\n\"(",
         b"R\"abc(",
@@ -1700,11 +1703,30 @@ fn spirv16_barrier_uniformity_semantics_and_khronos_sync_validation() {
             }
         }
     }
+    // Core sync validation cannot infer individual physical pointer accesses.
+    // Check the actual barrier/atomic instructions in the resident parse chain,
+    // including the recursive LexEndo16 and WordAdd scan pipelines below.
+    for stage in ParseStage::ALL {
+        let label = format!("ParseStage::{stage:?}");
+        let spv = emit_parse_spirv(stage);
+        let expected = match stage {
+            ParseStage::Map => (0, 1),
+            ParseStage::Count => (17, 0),
+            ParseStage::Keys => (8, 0),
+            _ => (0, 0),
+        };
+        assert_eq!(audit_spirv16_barriers_atomics_and_psb(&label, &spv), expected, "{label}");
+    }
     for kind in MonoidKind::ALL {
         for stage in ScanKernelStage::ALL {
             let label = format!("{kind:?}::{stage:?}");
             let spv = emit_monoid_kernel_spirv(kind, stage);
-            let _ = audit_spirv16_barriers_atomics_and_psb(&label, &spv);
+            let expected = match stage {
+                ScanKernelStage::ScanBlock => (17, 0),
+                ScanKernelStage::ExtractSpine => (0, 0),
+                ScanKernelStage::PropagateSpine => (1, 0),
+            };
+            assert_eq!(audit_spirv16_barriers_atomics_and_psb(&label, &spv), expected, "{label}");
             if have_spirv_val {
                 validate_spirv_vulkan14(&spv)
                     .unwrap_or_else(|e| panic!("{label} failed spirv-val: {e}"));
