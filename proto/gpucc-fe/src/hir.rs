@@ -234,9 +234,12 @@ pub struct HirTypeTable {
     /// storage / calls reuse the `V128` plumbing while arithmetic and conversions are lowered to
     /// the `libgcc` soft-float routines (`__addtf3`, `__extenddftf2`, ...).
     pub long_double_binary128_ty: TypeId,
-    /// x86-64 SysV `long double`: x87 80-bit extended precision in 16 bytes. Only its size and
-    /// alignment are modelled; every value use is a compile error (never a silent `double`).
+    /// SysV x87 extended precision in 16 bytes. Supported as the corresponding
+    /// real type of complex expressions; standalone scalar arithmetic is rejected.
     pub long_double_x87_ty: TypeId,
+    /// Distinct scalar types backed by two-field storage records. Their IDs,
+    /// not their layouts, distinguish C complex from ordinary aggregates.
+    complex: [TypeId; 4],
     /// Aggregates holding a `long double` or 128-bit SIMD vector (AAPCS64 HFA/HVA or SysV X87/`SSEUP`),
     /// whose C by-value calling convention is rejected instead of miscompiled.
     pub abi_irregular_structs: FxHashSet<StructId>,
@@ -316,6 +319,7 @@ impl HirTypeTable {
             va_list_x86_64_ty: Self::VOID,
             char_is_unsigned: false,
             long_double_binary128_ty: Self::VOID,
+            complex: [Self::VOID; 4],
             long_double_x87_ty: Self::VOID,
             abi_irregular_structs: FxHashSet::default(),
             va_arg_irregular_structs: FxHashSet::default(),
@@ -373,6 +377,24 @@ impl HirTypeTable {
                 tbl.long_double_x87_ty = tid;
             }
         }
+        // C99 6.2.5: identical storage/alignment to T[2]. Reuse the small
+        // struct ABI classifier for the float/double HFAs and SSE eightbytes.
+        // The internal names cannot be spelled as struct tags or field names.
+        for (idx, (name, elem)) in [
+            ("float _Complex", Self::F32),
+            ("double _Complex", Self::F64),
+            ("binary128 _Complex", tbl.long_double_binary128_ty),
+            ("x87 _Complex", tbl.long_double_x87_ty),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            tbl.complex[idx] = tbl.register_struct(
+                name.to_owned(),
+                vec![(".real".into(), elem), (".imag".into(), elem)],
+                &SequentialBackend,
+            );
+        }
         tbl
     }
 
@@ -390,6 +412,52 @@ impl HirTypeTable {
     #[inline]
     pub fn is_long_double(&self, tid: TypeId) -> bool {
         tid == self.long_double_binary128_ty || tid == self.long_double_x87_ty
+    }
+
+    pub(crate) fn complex_of(&self, elem: TypeId) -> Option<TypeId> {
+        Some(
+            self.complex[match elem {
+                Self::F32 => 0,
+                Self::F64 => 1,
+                t if t == self.long_double_binary128_ty => 2,
+                t if t == self.long_double_x87_ty => 3,
+                _ => return None,
+            }],
+        )
+    }
+
+    pub(crate) fn complex_elem(&self, ty: TypeId) -> Option<TypeId> {
+        if !self.complex.contains(&ty) {
+            return None;
+        }
+        let HirType::Struct(sid) = *self.get(ty) else {
+            unreachable!()
+        };
+        Some(self.structs[sid.0 as usize].fields[0].1)
+    }
+
+    pub(crate) fn is_long_complex(&self, ty: TypeId) -> bool {
+        ty == self.complex[2] || ty == self.complex[3]
+    }
+
+    /// C99 6.3.1.8: find the common corresponding real type without
+    /// converting a real operand to complex (important for infinities).
+    pub(crate) fn complex_common(&self, a: TypeId, b: TypeId) -> Result<TypeId, String> {
+        let a = self.complex_elem(a).unwrap_or(a);
+        let b = self.complex_elem(b).unwrap_or(b);
+        if [a, b]
+            .iter()
+            .any(|&t| !self.is_integer(t) && self.complex_of(t).is_none())
+        {
+            return Err("non-arithmetic operand in _Complex expression".into());
+        }
+        let elem = if self.is_long_double(a) || self.is_long_double(b) {
+            self.long_double_ty()
+        } else {
+            usual_arithmetic_type(a, b)
+        };
+        self.complex_of(elem)
+            .ok_or_else(|| "expected _Complex operand".into())
     }
 
     pub(crate) fn transparent_union(&mut self, ty: TypeId, alias: bool) -> TypeId {
@@ -479,7 +547,8 @@ impl HirTypeTable {
                  implemented by `gpucc-fe` on x86-64)"
             ));
         }
-        if let HirType::Struct(sid) = *self.get(tid)
+        if !self.is_long_complex(tid)
+            && let HirType::Struct(sid) = *self.get(tid)
             && self.abi_irregular_structs.contains(&sid)
         {
             return Err(format!(
@@ -494,7 +563,8 @@ impl HirTypeTable {
     /// Error unless `tid` can be extracted from a variadic `va_list` via `va_arg`.
     pub fn check_va_arg_abi(&self, tid: TypeId) -> Result<(), String> {
         self.check_by_value_abi(tid, "`va_arg`")?;
-        if let HirType::Struct(sid) = *self.get(tid)
+        if !self.is_long_complex(tid)
+            && let HirType::Struct(sid) = *self.get(tid)
             && (self.va_arg_irregular_structs.contains(&sid)
                 || self.structs[sid.0 as usize].layout.align > 8)
         {
@@ -524,7 +594,7 @@ impl HirTypeTable {
         // lower to unaligned-safe host loads/stores and record `typedef_alignments[alias] = n`
         // so `_Alignof(alias)` and struct fields declared with `alias` match GCC byte-for-byte.
         if n.is_power_of_two()
-            && !matches!(self.get(base), HirType::Struct(_))
+            && (!matches!(self.get(base), HirType::Struct(_)) || self.complex_elem(base).is_some())
             && !self.is_long_double(base)
         {
             self.typedef_alignments.insert(alias.to_string(), n);
@@ -578,7 +648,9 @@ impl HirTypeTable {
     #[inline]
     pub fn needs_sret(&self, ret_ty: TypeId) -> bool {
         match *self.get(ret_ty) {
-            HirType::Struct(sid) => self.classify_small_struct_ret(sid).is_none(),
+            HirType::Struct(sid) => {
+                !self.is_long_complex(ret_ty) && self.classify_small_struct_ret(sid).is_none()
+            }
             _ => false,
         }
     }
@@ -1601,6 +1673,9 @@ impl HirTypeTable {
             .structs
             .iter()
             .filter_map(|s| {
+                if s.name.contains(' ') {
+                    return None;
+                } // internal complex storage
                 // Exclude bare C `struct`/`union` tags that are NOT `typedef`s when a file-scope
                 // function, global variable, or enumerator shares the exact same identifier
                 // (e.g. POSIX `struct stat` + `int stat(...)`, `struct sigaction` + `int sigaction(...)`).
@@ -1658,6 +1733,14 @@ impl HirTypeTable {
                 }
                 if n == "__gpucc_x86_64_va_list" {
                     return Ok(self.va_list_x86_64_ty);
+                }
+                match n.as_str() {
+                    "float _Complex" => return Ok(self.complex[0]),
+                    "double _Complex" => return Ok(self.complex[1]),
+                    "long double _Complex" => {
+                        return Ok(self.complex_of(self.long_double_ty()).unwrap());
+                    }
+                    _ => {}
                 }
                 if n == "long double" {
                     return Ok(self.long_double_ty());
@@ -1852,12 +1935,17 @@ pub enum HirOpKind {
     ConstInt(i64),
     ConstFloat(f32),
     ConstDouble(f64),
-    /// x86-64 `long double` literal (x87 extended precision). It only exists until `coerce_op`
-    /// folds it into a `double` / `float` / integer constant; a survivor is a value use of the
-    /// unimplemented x87 format and is rejected by the function-level validation.
+    /// An x87 literal. Fold when converted to a narrower scalar, otherwise
+    /// materialize all 80 bits for a long complex calculation.
     X87LongDoubleLit {
         negative: bool,
         value: crate::expr_ansv::X87Const,
+    },
+    /// `__builtin_complex` and imaginary literals. Both operands are of the
+    /// corresponding real type. Materialization must not perform arithmetic.
+    ComplexPair {
+        re: HirOpId,
+        im: HirOpId,
     },
     StringAddr(u32), // index into `HirModule::rodata_strings`
     GlobalVar(String),
@@ -2443,6 +2531,8 @@ struct RawFuncSpan {
 
 #[derive(Default)]
 struct TopLevelSymAttrBook {
+    inline_locals: FxHashSet<String>,
+    used: FxHashSet<String>,
     weak_syms: FxHashSet<String>,
     sym_visibilities: std::collections::HashMap<String, SymVisibility>,
     symbol_aliases: Vec<SymbolAlias>,
@@ -2454,6 +2544,26 @@ struct ParsedTu<'a> {
     src: &'a str,
     tokens: TokTable,
     dyck: DyckTree,
+}
+
+/// Assembly can name a local C symbol without an operand expression. Treat
+/// complete identifier spellings in the decoded template conservatively as
+/// references, not arbitrary string literals elsewhere in the function.
+fn asm_identifiers(template: &str) -> impl Iterator<Item = &str> {
+    template
+        .split([';', '\n'])
+        .flat_map(|line| {
+            // Skip labels and mnemonic: `nop` alone is not a reference
+            // to a C function called nop. The remainder includes operands
+            // such as `name@PLT`, `name(%%rip)` and AArch64 `:lo12:name`.
+            line.split_whitespace()
+                .skip_while(|word| word.ends_with(':'))
+                .skip(1)
+        })
+        .flat_map(|word| word.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$'))
+        .filter(|word| !word.is_empty())
+        // `$` can be an x86 immediate prefix or part of a GNU C name.
+        .flat_map(|word| std::iter::once(word).chain(word.strip_prefix('$')))
 }
 
 /// Parse a batch of C/CUDA translation units `(filename, source)` in parallel through Passes 1–4
@@ -2587,6 +2697,95 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         global_tys.insert(g.name.clone(), g.ty);
     }
 
+    // A concrete definition takes precedence over a GNU inline fallback.
+    let non_gnu_inline_defined: FxHashSet<String> = raw_funcs
+        .iter()
+        .filter(|f| f.body_brace_tok.is_some() && !f.is_gnu_inline)
+        .map(|f| f.name.clone())
+        .collect();
+
+    // Avoid building per-function type tables for whole headers of unreachable
+    // helpers. Conservative token reachability first (including all prototypes,
+    // expressions and initializers); the HIR pass below resolves actual symbols.
+    // As before, GNU extern-inline bodies are local fallbacks, not definitions.
+    let optional = |f: &RawFuncSpan| {
+        f.linkage == SymLinkage::Local && attr_book.inline_locals.contains(&f.name)
+    };
+    let mut mentioned: FxHashSet<&str> = FxHashSet::default();
+    if raw_funcs.iter().any(&optional) {
+        let mut pending = Vec::new();
+        let mut wrappers = FxHashMap::default();
+        for f in raw_funcs
+            .iter()
+            .filter(|f| f.body_brace_tok.is_some() && optional(f))
+        {
+            wrappers
+                .entry(f.name.as_str())
+                .or_insert_with(Vec::new)
+                .push(f);
+        }
+        let mut mark = |name: &str, pending: &mut Vec<_>| {
+            if let Some((&name, _)) = wrappers.get_key_value(name)
+                && mentioned.insert(name)
+            {
+                pending.push(name);
+            }
+        };
+        for name in &attr_book.used {
+            mark(name, &mut pending);
+        }
+        for entry in attr_book.ctors.iter().chain(&attr_book.dtors) {
+            mark(&entry.func_name, &mut pending);
+        }
+        for alias in &attr_book.symbol_aliases {
+            mark(&alias.target_name, &mut pending);
+        }
+        for reloc in globals.iter().flat_map(|g| &g.relocs) {
+            mark(&reloc.symbol, &mut pending);
+        }
+        let mut scan = |tu: &ParsedTu, range: std::ops::Range<usize>, pending: &mut Vec<_>| {
+            for i in range {
+                match tu.tokens.kinds[i] {
+                    TokKind::Ident => mark(tu.tokens.text(tu.src, i), pending),
+                    TokKind::KwAsm => {
+                        if let Ok(asm) = parse_inline_ptx_asm_spans(
+                            tu.src,
+                            &tu.tokens,
+                            &tu.dyck,
+                            i,
+                            tu.tokens.len(),
+                        ) {
+                            for name in asm_identifiers(&asm.template) {
+                                mark(name, pending);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        };
+        for (ti, tu) in tus.iter().enumerate() {
+            let mut start = 0;
+            for f in raw_funcs
+                .iter()
+                .filter(|f| f.tu_idx == ti && f.body_brace_tok.is_some() && optional(f))
+            {
+                scan(tu, start..f.decl_tok_start, &mut pending);
+                start = f.decl_tok_end;
+            }
+            scan(tu, start..tu.tokens.len(), &mut pending);
+        }
+        while let Some(name) = pending.pop() {
+            for f in &wrappers[name] {
+                scan(
+                    &tus[f.tu_idx],
+                    f.body_brace_tok.unwrap()..f.decl_tok_end,
+                    &mut pending,
+                );
+            }
+        }
+    }
+
     // Collect function signature map (both extern prototypes and concrete functions) for type checking.
     let mut func_sigs: FxHashMap<String, (TypeId, Vec<TypeId>, ExecSpace, bool)> =
         FxHashMap::default();
@@ -2595,6 +2794,9 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
 
     let empty_subst = FxHashMap::default();
     for rf in &raw_funcs {
+        if rf.body_brace_tok.is_some() && optional(rf) && !mentioned.contains(rf.name.as_str()) {
+            continue;
+        }
         let tu = &tus[rf.tu_idx];
         let known_structs = types.known_struct_names();
         let ret_spec = global_base_spec(
@@ -2641,86 +2843,12 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
     let base_structs_len = types.structs.len();
     let base_fn_sigs_len = types.fn_sigs.len();
 
-    // Remove extern prototypes that also have a concrete definition or alias in the same batch.
-    let non_gnu_inline_defined: FxHashSet<String> = raw_funcs
-        .iter()
-        .filter(|f| f.body_brace_tok.is_some() && !f.is_gnu_inline)
-        .map(|f| f.name.clone())
-        .collect();
-
-    // Determine which GNU `extern inline __attribute__((__gnu_inline__))` inline-only definitions
-    // are actually referenced in their TU (e.g. `__crc32d` in `<arm_acle.h>`), dropping unused
-    // inline-only wrappers (like `__rndr`, `__jcvt`, `__chkfeat`) just like GCC!
-    let mut referenced_idents_per_tu: Vec<FxHashSet<&str>> =
-        Vec::with_capacity(tus.len());
-    let has_any_gnu_inline = raw_funcs
-        .iter()
-        .any(|f| f.body_brace_tok.is_some() && f.is_gnu_inline);
-    if has_any_gnu_inline {
-        for (ti, tu) in tus.iter().enumerate() {
-            let mut gnu_spans: Vec<(usize, usize)> = raw_funcs
-                .iter()
-                .filter(|f| f.tu_idx == ti && f.body_brace_tok.is_some() && f.is_gnu_inline)
-                .map(|f| (f.decl_tok_start, f.decl_tok_end))
-                .collect();
-            gnu_spans.sort_unstable();
-            let mut set = FxHashSet::default();
-            let mut si = 0usize;
-            for tok_i in 0..tu.tokens.len() {
-                while si < gnu_spans.len() && tok_i >= gnu_spans[si].1 {
-                    si += 1;
-                }
-                if si < gnu_spans.len() && tok_i >= gnu_spans[si].0 && tok_i < gnu_spans[si].1 {
-                    continue;
-                }
-                if tu.tokens.kinds[tok_i] == TokKind::Ident {
-                    set.insert(tu.tokens.text(tu.src, tok_i));
-                }
-            }
-            loop {
-                let mut added = false;
-                for rf in &raw_funcs {
-                    if rf.tu_idx == ti
-                        && rf.body_brace_tok.is_some()
-                        && rf.is_gnu_inline
-                        && set.contains(rf.name.as_str())
-                    {
-                        let bs = rf.body_brace_tok.unwrap();
-                        for tok_i in bs..rf.decl_tok_end {
-                            if tu.tokens.kinds[tok_i] == TokKind::Ident {
-                                let id = tu.tokens.text(tu.src, tok_i);
-                                if id != rf.name && set.insert(id) {
-                                    added = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                if !added {
-                    break;
-                }
-            }
-            referenced_idents_per_tu.push(set);
-        }
-    }
-
     let concrete_spans: Vec<&RawFuncSpan> = raw_funcs
         .iter()
         .filter(|f| {
-            if f.body_brace_tok.is_none() {
-                return false;
-            }
-            if f.is_gnu_inline {
-                if non_gnu_inline_defined.contains(&f.name) {
-                    return false;
-                }
-                return referenced_idents_per_tu[f.tu_idx].contains(f.name.as_str())
-                    || attr_book
-                        .symbol_aliases
-                        .iter()
-                        .any(|a| a.target_name == f.name);
-            }
-            true
+            f.body_brace_tok.is_some()
+                && !(f.is_gnu_inline && non_gnu_inline_defined.contains(&f.name))
+                && (!optional(f) || mentioned.contains(f.name.as_str()))
         })
         .collect();
 
@@ -3153,7 +3281,7 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         }
     }
 
-    Ok(HirModule {
+    let mut module = HirModule {
         types,
         globals,
         extern_funcs,
@@ -3168,7 +3296,70 @@ pub(crate) fn lower_sources_to_hir_prelexed<B: ComputeBackend>(
         weak_externs,
         ctors: attr_book.ctors,
         dtors: attr_book.dtors,
-    })
+    };
+    module.prune_static_inline(&attr_book.inline_locals, &attr_book.used);
+    Ok(module)
+}
+
+impl HirModule {
+    /// Keep all externally visible functions, non-inline locals and functions with
+    /// non-call roots. Walk actual HIR references so shadowed names, unevaluated
+    /// operands and mutually recursive dead helpers don't keep bodies alive.
+    fn prune_static_inline(&mut self, candidates: &FxHashSet<String>, used: &FxHashSet<String>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let mut bodies = FxHashMap::default();
+        let mut work = Vec::new();
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if f.linkage != SymLinkage::Local
+                || !candidates.contains(&f.name)
+                || used.contains(&f.name)
+            {
+                work.push(idx);
+            }
+            bodies
+                .entry(f.name.as_str())
+                .or_insert_with(Vec::new)
+                .push(idx);
+        }
+        let mut live = vec![false; self.funcs.len()];
+        let enqueue = |name: &str, work: &mut Vec<usize>| {
+            if let Some(indices) = bodies.get(name) {
+                work.extend(indices);
+            }
+        };
+        for entry in self.ctors.iter().chain(&self.dtors) {
+            enqueue(&entry.func_name, &mut work);
+        }
+        for alias in &self.symbol_aliases {
+            enqueue(&alias.target_name, &mut work);
+        }
+        for reloc in self.globals.iter().flat_map(|g| &g.relocs) {
+            enqueue(&reloc.symbol, &mut work);
+        }
+        while let Some(idx) = work.pop() {
+            if std::mem::replace(&mut live[idx], true) {
+                continue;
+            }
+            for asm in &self.funcs[idx].inline_asms {
+                for name in asm_identifiers(&asm.template) {
+                    enqueue(name, &mut work);
+                }
+            }
+            for op in &self.funcs[idx].ops {
+                if let HirOpKind::Call { callee, .. }
+                | HirOpKind::CallSret { callee, .. }
+                | HirOpKind::FuncAddr(callee)
+                | HirOpKind::GlobalVar(callee) = &op.kind
+                {
+                    enqueue(callee, &mut work);
+                }
+            }
+        }
+        let mut keep = live.into_iter();
+        self.funcs.retain(|_| keep.next().unwrap());
+    }
 }
 
 /// All declarations of a TLS object must agree on storage duration (C11
@@ -3509,6 +3700,7 @@ fn scan_top_level_items<B: ComputeBackend>(
     let mut i = 0usize;
     let empty_subst = FxHashMap::default();
 
+    let mut internal_functions = FxHashSet::default();
     let record_decl_attrs = |sym_name: &str,
                              decl_linkage: SymLinkage,
                              da: &crate::simd::ParsedGnuDeclAttrs,
@@ -4200,19 +4392,45 @@ fn scan_top_level_items<B: ComputeBackend>(
             0,
         )?;
         // Storage and function specifiers can follow the type (`T static inline f`).
-        let linkage = storage.linkage;
+        // C11 6.2.2p4-5: `extern` and declarations without a storage
+        // class both inherit a visible earlier `static` declaration.
+        if storage.linkage == SymLinkage::Local {
+            internal_functions.insert(tu.tokens.text(tu.src, name_tok));
+        }
+        let linkage = if internal_functions.contains(name.as_str()) {
+            SymLinkage::Local
+        } else {
+            SymLinkage::Global
+        };
         record_decl_attrs(&name, linkage, &da, attr_book);
-        let is_gnu_inline = da.is_gnu_inline
-            && storage.has_extern
-            && linkage != SymLinkage::Local
-            && (has_inline
-                || (i..ret_range.1).any(|k| {
-                    tu.dyck.depth[k] == 0
-                        && matches!(
-                            tu.tokens.text(tu.src, k),
-                            "inline" | "__inline" | "__inline__"
-                        )
-                }));
+        let inline = has_inline
+            || (i..ret_range.1).any(|k| {
+                tu.dyck.depth[k] == 0
+                    && matches!(
+                        tu.tokens.text(tu.src, k),
+                        "inline" | "__inline" | "__inline__"
+                    )
+            });
+        let is_gnu_inline =
+            da.is_gnu_inline && storage.has_extern && linkage != SymLinkage::Local && inline;
+        // GNU inline fallbacks, like static inline definitions, must survive
+        // the HIR reference check (a shadowing parameter is not a use).
+        if is_gnu_inline
+            || (inline && linkage == SymLinkage::Local && exec_space == ExecSpace::Host)
+        {
+            attr_book.inline_locals.insert(name.clone());
+        }
+        // `used` can be on an earlier prototype. Only look inside declaration
+        // attributes, not parameter names or other identifiers called `used`.
+        for k in decl_full_start..after_params {
+            if tu.dyck.depth[k] == 0
+                && let Some(end) = crate::simd::is_gnu_attribute_at(tu.src, &tu.tokens, &tu.dyck, k)
+                    .or_else(|| crate::simd::is_bracket_attribute_at(&tu.tokens, &tu.dyck, k))
+                && (k..end).any(|j| matches!(tu.tokens.text(tu.src, j), "used" | "__used__"))
+            {
+                attr_book.used.insert(name.clone());
+            }
+        }
         if after_params < n && tu.tokens.kinds[after_params] == TokKind::LBrace {
             let lbrace = after_params;
             let rbrace = tu.dyck.match_idx[lbrace] as usize;
@@ -4539,11 +4757,6 @@ pub(crate) fn parse_param_list(
         || (lparen + 2 == rparen && tokens.kinds[lparen + 1] == TokKind::KwVoid)
     {
         return Ok((Vec::new(), false));
-    }
-
-    let mut known_types = types.known_struct_names();
-    for k in type_subst.keys() {
-        known_types.push(k.clone());
     }
 
     let mut params = Vec::new();
@@ -5688,7 +5901,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
-            let cond = self.long_double_truth(cond)?;
+            let cond = self.scalar_condition(cond)?;
             let mut ids = std::mem::take(&mut self.pending_pre_stmts);
             let (then_ids, after_then) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let then_slice = self.pack_slice(&then_ids);
@@ -5716,7 +5929,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             let lparen = cursor + 1;
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
-            let cond = self.long_double_truth(cond)?;
+            let cond = self.scalar_condition(cond)?;
             let (body_ids, after_body) = self.parse_sub_block_or_stmt(rparen + 1, limit, scope)?;
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(HirStmt::While { cond, body_slice }, scope);
@@ -5735,7 +5948,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
-            let cond = self.long_double_truth(cond)?;
+            let cond = self.scalar_condition(cond)?;
             let semi = self.find_semi(rparen + 1, limit)?;
             let body_slice = self.pack_slice(&body_ids);
             let sid = self.push_stmt(HirStmt::DoWhile { body_slice, cond }, scope);
@@ -5766,7 +5979,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             let cond = if semi1 + 1 < semi2 {
                 let c = self.lower_expr_span(semi1 + 1, semi2, for_scope)?;
-                self.long_double_truth(c)?
+                self.scalar_condition(c)?
             } else {
                 self.push_op(HirOpKind::ConstInt(1), HirTypeTable::I32)
             };
@@ -5802,6 +6015,14 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             let rparen = self.dyck.match_idx[lparen] as usize;
             let cond = self.lower_expr_span(lparen + 1, rparen, scope)?;
+            if self
+                .ctx
+                .types
+                .complex_elem(self.ops[cond.0 as usize].ty)
+                .is_some()
+            {
+                return Err("switch condition cannot have _Complex type".into());
+            }
             let mut ids = std::mem::take(&mut self.pending_pre_stmts);
             self.active_switches.push(ActiveSwitch {
                 cases: Vec::new(),
@@ -6903,7 +7124,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     Self::collect_runtime_leaf_places(types, elem, byte_off + k * elem_sz, out);
                 }
             }
-            HirType::Struct(sid) => {
+            HirType::Struct(sid) if types.complex_elem(ty).is_none() => {
                 let sdef = &types.structs[sid.0 as usize];
                 let limit = if sdef.is_union {
                     sdef.member_order.len().min(1)
@@ -7111,10 +7332,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
                 let items = split_brace_init_items(self.tokens, self.dyck, start);
                 let elem_sz = self.ctx.types.size_of(elem);
-                let elem_is_sub_agg = matches!(
-                    self.ctx.types.get(elem),
-                    HirType::Array { .. } | HirType::Struct(_)
-                );
+                let elem_is_sub_agg = self.ctx.types.complex_elem(elem).is_none()
+                    && matches!(
+                        self.ctx.types.get(elem),
+                        HirType::Array { .. } | HirType::Struct(_)
+                    );
                 let elem_is_char_arr = matches!(
                     self.ctx.types.get(elem),
                     HirType::Array { elem: ce, .. } if matches!(self.ctx.types.get(*ce), HirType::I8 | HirType::U8)
@@ -7205,7 +7427,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
                 Ok(())
             }
-            HirType::Struct(sid) => {
+            HirType::Struct(sid) if self.ctx.types.complex_elem(ty).is_none() => {
                 if self.tokens.kinds[start] != TokKind::LBrace {
                     let pre_mark = self.pending_pre_stmts.len();
                     let raw_val = self.lower_expr_span(start, end, scope)?;
@@ -7258,10 +7480,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         HirAggMemberRef::RegularField(fidx) => {
                             let fty = sdef.fields[fidx as usize].1;
                             let foff = byte_off + sdef.layout.field_offsets[fidx as usize];
-                            let f_is_sub_agg = matches!(
-                                self.ctx.types.get(fty),
-                                HirType::Array { .. } | HirType::Struct(_)
-                            );
+                            let f_is_sub_agg = self.ctx.types.complex_elem(fty).is_none()
+                                && matches!(
+                                    self.ctx.types.get(fty),
+                                    HirType::Array { .. } | HirType::Struct(_)
+                                );
                             let f_is_char_arr = matches!(
                                 self.ctx.types.get(fty),
                                 HirType::Array { elem: ce, .. } if matches!(self.ctx.types.get(*ce), HirType::I8 | HirType::U8)
@@ -8025,6 +8248,13 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 }
                 Err(format!("undefined variable `{name}`"))
             }
+            ExprNodeKind::Unary(UnaryExprOp::Real | UnaryExprOp::Imag) => {
+                let ptr = self.lower_address_of_lvalue(tree, node, scope)?;
+                let HirType::Ptr(elem) = *self.ctx.types.get(self.ops[ptr.0 as usize].ty) else {
+                    return Err("expected arithmetic lvalue for component access".into());
+                };
+                Ok((HirLValue::Deref(ptr), elem))
+            }
             ExprNodeKind::Unary(UnaryExprOp::Deref) => {
                 let ptr_op = self.lower_cartesian_node(tree, tree.right[node as usize], scope)?;
                 let ptr_ty = self.ops[ptr_op.0 as usize].ty;
@@ -8254,6 +8484,54 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     return Ok(fn_addr);
                 }
                 Err(format!("undefined identifier `{name}`"))
+            }
+            ExprNodeKind::Unary(op @ (UnaryExprOp::Real | UnaryExprOp::Imag)) => {
+                // `.` inherits the value category of its base. MIR has an
+                // address even for a temporary returned by value, but that
+                // must not make `__imag__ make_struct().z` assignable.
+                let operand = tree.right[node as usize];
+                let mut root = operand;
+                while let Some(ExprNodeKind::Binary(BinExprOp::Dot)) = tree.kinds.get(root as usize)
+                {
+                    root = tree.left[root as usize];
+                }
+                if !matches!(
+                    tree.kinds.get(root as usize),
+                    Some(
+                        ExprNodeKind::Ident(_)
+                            | ExprNodeKind::Index
+                            | ExprNodeKind::CompoundLit { .. }
+                            | ExprNodeKind::Unary(
+                                UnaryExprOp::Deref | UnaryExprOp::Real | UnaryExprOp::Imag
+                            )
+                            | ExprNodeKind::Binary(BinExprOp::Arrow)
+                    )
+                ) {
+                    return Err("expected an lvalue for component access".into());
+                }
+                let base = self.lower_address_of_lvalue(tree, operand, scope)?;
+                let HirType::Ptr(ty) = *self.ctx.types.get(self.ops[base.0 as usize].ty) else {
+                    return Err("expected arithmetic lvalue for component access".into());
+                };
+                if self.ctx.types.complex_elem(ty).is_none() {
+                    return if *op == UnaryExprOp::Real
+                        && (self.ctx.types.is_integer(ty)
+                            || self.ctx.types.complex_of(ty).is_some())
+                    {
+                        Ok(base)
+                    } else {
+                        Err("expected _Complex lvalue for component access".into())
+                    };
+                }
+                let field = self.complex_field(base, ty, *op == UnaryExprOp::Imag);
+                let ptr = self.ctx.types.intern_ptr(self.ops[field.0 as usize].ty);
+                Ok(self.push_op(
+                    HirOpKind::Unary {
+                        op: HirUnaryOp::AddrOf,
+                        arg: field,
+                    },
+                    ptr,
+                ))
             }
             ExprNodeKind::Unary(UnaryExprOp::Deref) => {
                 // `&(*p)` is `p`!
@@ -8618,6 +8896,33 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 self.require_binary128(ld, "a `long double` literal")?;
                 self.const_binary128(lit.binary128)
             }
+            ExprNodeKind::Imaginary(lit) => {
+                use crate::expr_ansv::ImaginaryLit;
+                let im = match *lit {
+                    ImaginaryLit::Float(v) => {
+                        self.push_op(HirOpKind::ConstFloat(v), HirTypeTable::F32)
+                    }
+                    ImaginaryLit::Double(v) => {
+                        self.push_op(HirOpKind::ConstDouble(v), HirTypeTable::F64)
+                    }
+                    ImaginaryLit::Long(v) if self.ctx.types.char_is_unsigned => {
+                        self.const_binary128(v.binary128)?
+                    }
+                    ImaginaryLit::Long(v) => self.push_op(
+                        HirOpKind::X87LongDoubleLit {
+                            negative: false,
+                            value: v.x87,
+                        },
+                        self.ctx.types.long_double_x87_ty,
+                    ),
+                };
+                let elem = self.ops[im.0 as usize].ty;
+                let re = self.zero_real(elem);
+                Ok(self.push_op(
+                    HirOpKind::ComplexPair { re, im },
+                    self.ctx.types.complex_of(elem).unwrap(),
+                ))
+            }
             ExprNodeKind::StringLit(s) => {
                 let str_idx = self.ctx.rodata_strings.len() as u32;
                 let byte_len = (string_literal_bytes(s).len() + 1) as u32;
@@ -8808,6 +9113,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::StmtExpr { lbrace_tok } => self.lower_stmt_expr(*lbrace_tok, scope),
             ExprNodeKind::Generic { ctrl_range, assocs } => {
+                self.check_unevaluated_ordering(tree, scope)?;
                 self.lower_generic_selection(*ctrl_range, assocs, scope)
             }
             ExprNodeKind::Cast(spec) => {
@@ -8920,6 +9226,31 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::Unary(uop) => {
                 let rhs_node = tree.right[node as usize];
                 match uop {
+                    UnaryExprOp::Real | UnaryExprOp::Imag => {
+                        let base = self.lower_cartesian_node(tree, rhs_node, scope)?;
+                        let ty = self.ops[base.0 as usize].ty;
+                        if self.ctx.types.complex_elem(ty).is_some() {
+                            return Ok(self.complex_field(base, ty, *uop == UnaryExprOp::Imag));
+                        }
+                        if !self.ctx.types.is_integer(ty) && self.ctx.types.complex_of(ty).is_none()
+                        {
+                            return Err(
+                                "expected arithmetic operand to __real__ or __imag__".into()
+                            );
+                        }
+                        if *uop == UnaryExprOp::Real {
+                            return Ok(base);
+                        }
+                        // Even the zero-valued projection evaluates its operand.
+                        let zero = self.zero_real(ty);
+                        Ok(self.push_op(
+                            HirOpKind::Comma {
+                                lhs: base,
+                                rhs: zero,
+                            },
+                            ty,
+                        ))
+                    }
                     UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr => {
                         let is_align = *uop == UnaryExprOp::AlignofExpr;
                         if let ExprNodeKind::Ident(ref vname) = tree.kinds[rhs_node as usize]
@@ -8987,6 +9318,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             _ => Err("dereference of non-pointer".to_string()),
                         }
                     }
+                    UnaryExprOp::Plus => {
+                        let arg = self.lower_cartesian_node(tree, rhs_node, scope)?;
+                        let ty = self.ops[arg.0 as usize].ty;
+                        Ok(self.coerce_op(arg, promote_c99_integer(ty)))
+                    }
                     UnaryExprOp::Neg => {
                         let arg_raw = self.lower_cartesian_node(tree, rhs_node, scope)?;
                         let arg_ty = self.ops[arg_raw.0 as usize].ty;
@@ -8998,6 +9334,15 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                                 value,
                             };
                             return Ok(arg_raw);
+                        }
+                        if arg_ty == self.ctx.types.long_double_x87_ty {
+                            return Ok(self.push_op(
+                                HirOpKind::Unary {
+                                    op: HirUnaryOp::Neg,
+                                    arg: arg_raw,
+                                },
+                                arg_ty,
+                            ));
                         }
                         if self.ctx.types.is_long_double(arg_ty) {
                             self.require_binary128(arg_ty, "unary `-` on a `long double`")?;
@@ -9058,7 +9403,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     UnaryExprOp::LogNot => {
                         let arg = self.lower_cartesian_node(tree, rhs_node, scope)?;
-                        let arg = self.long_double_truth(arg)?;
+                        let arg = self.scalar_condition(arg)?;
                         Ok(self.push_op(
                             HirOpKind::Unary {
                                 op: HirUnaryOp::LogNot,
@@ -9071,7 +9416,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
             ExprNodeKind::TernaryCond => {
                 let cond = self.lower_cartesian_node(tree, tree.left[node as usize], scope)?;
-                let cond = self.long_double_truth(cond)?;
+                let cond = self.scalar_condition(cond)?;
                 let colon = tree.right[node as usize];
                 if colon == NO_EXPR
                     || !matches!(tree.kinds[colon as usize], ExprNodeKind::TernaryColon)
@@ -9091,6 +9436,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     tty
                 } else if matches!(self.ctx.types.get(ety), HirType::Ptr(_) | HirType::FnPtr(_)) {
                     ety
+                } else if self.ctx.types.complex_elem(tty).is_some()
+                    || self.ctx.types.complex_elem(ety).is_some()
+                {
+                    self.ctx.types.complex_common(tty, ety)?
                 } else if self.ctx.types.is_long_double(tty) {
                     tty
                 } else if self.ctx.types.is_long_double(ety) {
@@ -9260,6 +9609,27 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     BinExprOp::ShrAssign => HirBinOp::Shr,
                     _ => unreachable!(),
                 };
+                let rhs_raw_ty = self.ops[rhs_raw.0 as usize].ty;
+                if self.ctx.types.complex_elem(lval_ty).is_some()
+                    || self.ctx.types.complex_elem(rhs_raw_ty).is_some()
+                {
+                    if !matches!(
+                        bop,
+                        HirBinOp::Add | HirBinOp::Sub | HirBinOp::Mul | HirBinOp::Div
+                    ) {
+                        return Err(format!("invalid compound assignment `{bop:?}` on _Complex"));
+                    }
+                    self.ctx.types.complex_common(lval_ty, rhs_raw_ty)?;
+                    return Ok(self.push_op(
+                        HirOpKind::CompoundAssign {
+                            op: bop,
+                            target: lval,
+                            rhs: rhs_raw,
+                            ptr_stride: None,
+                        },
+                        lval_ty,
+                    ));
+                }
                 if let HirType::Ptr(inner) = *self.ctx.types.get(lval_ty) {
                     if matches!(bop, HirBinOp::Add | HirBinOp::Sub) {
                         let stride = self.ctx.types.size_of(inner).max(1);
@@ -9275,25 +9645,25 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         ));
                     }
                 }
-                let rhs_raw_ty = self.ops[rhs_raw.0 as usize].ty;
                 if self.ctx.types.is_long_double(lval_ty) || self.ctx.types.is_long_double(rhs_raw_ty)
                 {
-                    // `a op= b` with a `long double` operand is `a = (T)(a op b)`; the target is
-                    // lowered twice, so it must be free of side effects.
-                    if !Self::is_side_effect_free_lvalue(tree, lhs_node) {
-                        return Err(
-                            "unsupported: compound assignment involving `long double` whose target \
-                             is not a plain variable or member access"
-                                .to_string(),
-                        );
+                    // Projections such as `__imag__ z[i++] *= x` are real
+                    // lvalues; retain their single place until MIR lowering.
+                    if !matches!(
+                        bop,
+                        HirBinOp::Add | HirBinOp::Sub | HirBinOp::Mul | HirBinOp::Div
+                    ) || [lval_ty, rhs_raw_ty].iter().any(|&t| {
+                        !self.ctx.types.is_integer(t) && self.ctx.types.complex_of(t).is_none()
+                    }) || self.exec_space != ExecSpace::Host
+                    {
+                        return Err(format!("invalid assignment `{bop:?}` on long double"));
                     }
-                    let cur_val = self.lower_cartesian_node(tree, lhs_node, scope)?;
-                    let computed = self.lower_long_double_binary(bop, cur_val, rhs_raw)?;
-                    let final_v = self.coerce_op(computed, lval_ty);
                     return Ok(self.push_op(
-                        HirOpKind::Assign {
+                        HirOpKind::CompoundAssign {
+                            op: bop,
                             target: lval,
-                            value: final_v,
+                            rhs: rhs_raw,
+                            ptr_stride: None,
                         },
                         lval_ty,
                     ));
@@ -9372,6 +9742,31 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     _ => return Err(format!("unexpected binary operator `{bop:?}`")),
                 };
 
+                if self.ctx.types.complex_elem(lty).is_some()
+                    || self.ctx.types.complex_elem(rty).is_some()
+                {
+                    if matches!(hir_op, HirBinOp::LogAnd | HirBinOp::LogOr) {
+                        let lhs = self.scalar_condition(lhs_raw)?;
+                        let rhs = self.scalar_condition(rhs_raw)?;
+                        return Ok(self.push_bin(hir_op, lhs, rhs, HirTypeTable::I32));
+                    }
+                    if !matches!(
+                        hir_op,
+                        HirBinOp::Add
+                            | HirBinOp::Sub
+                            | HirBinOp::Mul
+                            | HirBinOp::Div
+                            | HirBinOp::Eq
+                            | HirBinOp::Ne
+                    ) {
+                        return Err(format!(
+                            "invalid operator `{hir_op:?}` on _Complex operands"
+                        ));
+                    }
+                    let common = self.ctx.types.complex_common(lty, rty)?;
+                    let ty = if is_cmp { HirTypeTable::I32 } else { common };
+                    return Ok(self.push_bin(hir_op, lhs_raw, rhs_raw, ty));
+                }
                 if self.ctx.types.is_long_double(lty) || self.ctx.types.is_long_double(rty) {
                     return self.lower_long_double_binary(hir_op, lhs_raw, rhs_raw);
                 }
@@ -9553,6 +9948,17 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                 // 0. Intercept unevaluated & `va_list`-by-reference builtins BEFORE argument decay!
                 if let ExprNodeKind::Ident(bname) = &tree.kinds[callee_node as usize] {
                     match bname.as_str() {
+                        "__builtin_tgmath"
+                            if let Some((name, arg)) =
+                                crate::c99_ext::complex_tgmath(tree, &arg_nodes) =>
+                        {
+                            let value = self.lower_cartesian_node(tree, arg, scope)?;
+                            let ty = crate::c99_ext::complex_tgmath_type(
+                                self.ctx.types,
+                                self.ops[value.0 as usize].ty,
+                            );
+                            return Ok(self.complex_math(name, value, ty));
+                        }
                         "__builtin_types_compatible_p" => {
                             let value = self.eval_scoped_constant(tree, node, scope)?.as_i64()?;
                             return Ok(self.push_op(HirOpKind::ConstInt(value), HirTypeTable::I32));
@@ -9596,6 +10002,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             if arg_nodes.len() != 1 {
                                 return Err("__builtin_constant_p expects 1 argument".to_string());
                             }
+                            self.check_unevaluated_ordering(tree, scope)?;
                             let is_c = Self::is_syntactic_const_expr(tree, arg_nodes[0])
                                 || self
                                     .eval_scoped_constant(tree, arg_nodes[0], scope)
@@ -9614,6 +10021,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                                     "__builtin_choose_expr expects 3 arguments".to_string()
                                 );
                             }
+                            self.check_unevaluated_ordering(tree, scope)?;
                             let cond_val = self
                                 .eval_scoped_constant(tree, arg_nodes[0], scope)?
                                 .truthy();
@@ -9786,7 +10194,9 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                     }
                     let is_sret = self.ctx.types.needs_sret(sig.ret);
                     let mut sret_tmp = None;
-                    let args_start = self.call_args.len() as u32;
+                    // Coercing real arguments may itself emit conversion calls.
+                    let mut coerced_args =
+                        Vec::with_capacity(lowered_args.len() + usize::from(is_sret));
                     if is_sret {
                         let tmp_sym = self.declare_sym(String::new(), sig.ret, scope, false);
                         self.symbols[tmp_sym.0 as usize].address_taken = true;
@@ -9807,7 +10217,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                             },
                             pty,
                         );
-                        self.call_args.push(tmp_ptr);
+                        coerced_args.push(tmp_ptr);
                         sret_tmp = Some((tmp_sym, pty));
                     }
                     let args_len = (lowered_args.len() + usize::from(is_sret)) as u16;
@@ -9822,8 +10232,10 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
                         } else {
                             self.coerce_op(arg_op, target_pty)
                         };
-                        self.call_args.push(coerced);
+                        coerced_args.push(coerced);
                     }
+                    let args_start = self.call_args.len() as u32;
+                    self.call_args.extend(coerced_args);
                     if let Some((tmp_sym, sret_pty)) = sret_tmp {
                         let call_op = self.push_op(
                             HirOpKind::CallIndirectSret {
@@ -10008,6 +10420,30 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
 
     // Resolve objects in lexical scope: otherwise the constant evaluator treats an
     // unbound name as a function address and can fold e.g. `!n` to integer zero.
+    fn scoped_symbol_type(&self, name: &str, scope: HirScopeId) -> Option<TypeId> {
+        self.lookup_local_binding(name, scope)
+            .map(|r| match r {
+                Ok(s) => self.symbols[s.0 as usize].ty,
+                Err((_, ty)) => ty,
+            })
+            .or_else(|| self.lookup_global_or_extern(name))
+    }
+
+    fn check_unevaluated_ordering(
+        &self,
+        tree: &ExprCartesianTree,
+        scope: HirScopeId,
+    ) -> Result<(), String> {
+        crate::c99_ext::check_complex_ordering(
+            self.src,
+            self.tokens,
+            self.dyck,
+            tree,
+            self.ctx.types,
+            &|name| self.scoped_symbol_type(name, scope),
+        )
+    }
+
     fn eval_scoped_constant(
         &self,
         tree: &ExprCartesianTree,
@@ -10021,14 +10457,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             tree,
             node,
             self.ctx.types,
-            &|name| {
-                self.lookup_local_binding(name, scope)
-                    .map(|r| match r {
-                        Ok(s) => self.symbols[s.0 as usize].ty,
-                        Err((_, ty)) => ty,
-                    })
-                    .or_else(|| self.lookup_global_or_extern(name))
-            },
+            &|name| self.scoped_symbol_type(name, scope),
         )
     }
 
@@ -10040,6 +10469,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             ExprNodeKind::IntLit(_)
             | ExprNodeKind::FloatLit(_)
             | ExprNodeKind::DoubleLit(_)
+            | ExprNodeKind::Imaginary(_)
             | ExprNodeKind::LongDoubleLit(_)
             | ExprNodeKind::StringLit(_)
             | ExprNodeKind::WideStringLit { .. }
@@ -10048,7 +10478,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             | ExprNodeKind::Offsetof { .. } => true,
             ExprNodeKind::Unary(UnaryExprOp::SizeofExpr | UnaryExprOp::AlignofExpr) => true,
             ExprNodeKind::Unary(
-                UnaryExprOp::Neg | UnaryExprOp::BitNot | UnaryExprOp::LogNot,
+                UnaryExprOp::Plus | UnaryExprOp::Neg | UnaryExprOp::BitNot | UnaryExprOp::LogNot,
             ) => Self::is_syntactic_const_expr(tree, tree.right[node as usize]),
             ExprNodeKind::Cast(_) => {
                 Self::is_syntactic_const_expr(tree, tree.right[node as usize])
@@ -10236,6 +10666,31 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         args: &[HirOpId],
         scope: HirScopeId,
     ) -> Result<Option<HirOpId>, String> {
+        if name == "__builtin_complex" {
+            let &[re, im] = args else {
+                return Err("__builtin_complex expects two arguments".into());
+            };
+            let elem = self.ops[re.0 as usize].ty;
+            let Some(ty) = self
+                .ctx
+                .types
+                .complex_of(elem)
+                .filter(|_| self.ops[im.0 as usize].ty == elem)
+            else {
+                return Err(
+                    "__builtin_complex requires matching real floating-point arguments".into(),
+                );
+            };
+            return Ok(Some(self.push_op(HirOpKind::ComplexPair { re, im }, ty)));
+        }
+        if let Some((fun, ty)) = crate::c99_ext::complex_builtin(name, self.ctx.types)
+            && self.lookup_local_binding(name, scope).is_none()
+        {
+            let &[arg] = args else {
+                return Err(format!("{name} expects one argument"));
+            };
+            return Ok(Some(self.complex_math(fun, arg, ty)));
+        }
         match name {
             "__builtin_assume_aligned" => {
                 if args.len() != 2 && args.len() != 3 {
@@ -12316,11 +12771,57 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         ))
     }
 
+    fn complex_math(&mut self, fun: &str, op: HirOpId, ty: TypeId) -> HirOpId {
+        let arg = self.coerce_op(op, ty);
+        if fun == "conj" {
+            self.push_op(
+                HirOpKind::Unary {
+                    op: HirUnaryOp::BitNot,
+                    arg,
+                },
+                ty,
+            )
+        } else {
+            self.complex_field(arg, ty, fun == "cimag")
+        }
+    }
+
+    fn complex_field(&mut self, base: HirOpId, ty: TypeId, imag: bool) -> HirOpId {
+        let HirType::Struct(struct_id) = *self.ctx.types.get(ty) else {
+            unreachable!()
+        };
+        let elem = self.ctx.types.complex_elem(ty).unwrap();
+        self.push_op(
+            HirOpKind::Field {
+                base,
+                struct_id,
+                field_idx: u16::from(imag),
+                is_arrow: false,
+            },
+            elem,
+        )
+    }
+
+    fn zero_real(&mut self, ty: TypeId) -> HirOpId {
+        let zero = match ty {
+            HirTypeTable::F32 => HirOpKind::ConstFloat(0.0),
+            HirTypeTable::F64 => HirOpKind::ConstDouble(0.0),
+            _ if self.ctx.types.is_long_double(ty) => HirOpKind::Simd(crate::simd::HirSimdOp::Zero),
+            _ => HirOpKind::ConstInt(0),
+        };
+        self.push_op(zero, ty)
+    }
+
     fn coerce_op(&mut self, op: HirOpId, target_ty: TypeId) -> HirOpId {
         let op = self.decay_op(op);
         let cur_ty = self.ops[op.0 as usize].ty;
         if target_ty == HirTypeTable::VOID || self.ctx.types.same_c_type(cur_ty, target_ty) {
             return op;
+        }
+        if self.ctx.types.complex_elem(cur_ty).is_some()
+            || self.ctx.types.complex_elem(target_ty).is_some()
+        {
+            return self.push_cast(op, target_ty);
         }
         if let HirOpKind::X87LongDoubleLit { negative, value } = self.ops[op.0 as usize].kind
             && let Some(folded) = self.fold_x87_literal(op, negative, value, target_ty)
@@ -12409,8 +12910,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         "unsupported: `++` / `--` on a `long double` is not implemented by `gpucc-fe`".to_string()
     }
 
-    /// `Ok` only when `ty` is the AAPCS64 binary128 `long double` in host code, the one
-    /// `long double` flavour whose values `gpucc-fe` can compute with (through `libgcc`).
+    /// Check that the binary128 libgcc lowering applies to this value.
     fn require_binary128(&self, ty: TypeId, what: &str) -> Result<(), String> {
         if ty == self.ctx.types.long_double_x87_ty {
             return Err(format!(
@@ -12479,20 +12979,7 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         if ty == ld {
             return Some(op);
         }
-        let (name, via) = match ty {
-            HirTypeTable::F64 => ("__extenddftf2", HirTypeTable::F64),
-            HirTypeTable::F32 => ("__extendsftf2", HirTypeTable::F32),
-            HirTypeTable::BOOL
-            | HirTypeTable::I8
-            | HirTypeTable::U8
-            | HirTypeTable::I16
-            | HirTypeTable::U16
-            | HirTypeTable::I32 => ("__floatsitf", HirTypeTable::I32),
-            HirTypeTable::U32 => ("__floatunsitf", HirTypeTable::U32),
-            HirTypeTable::I64 => ("__floatditf", HirTypeTable::I64),
-            HirTypeTable::U64 => ("__floatunditf", HirTypeTable::U64),
-            _ => return None,
-        };
+        let (name, via) = to_tf_helper(ty)?;
         let arg = if ty == via {
             op
         } else {
@@ -12504,29 +12991,11 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
     /// Conversion of a binary128 value to the arithmetic type `target` (C99 §6.3.1.4 truncation
     /// toward zero for integers, round-to-nearest for `double` / `float`).
     fn from_binary128(&mut self, op: HirOpId, target: TypeId) -> Option<HirOpId> {
-        let (name, via) = match target {
-            HirTypeTable::F64 => ("__trunctfdf2", HirTypeTable::F64),
-            HirTypeTable::F32 => ("__trunctfsf2", HirTypeTable::F32),
-            HirTypeTable::BOOL => {
-                let truth = self.long_double_truth(op).ok()?;
-                return Some(self.push_op(
-                    HirOpKind::Cast {
-                        arg: truth,
-                        target_ty: HirTypeTable::BOOL,
-                    },
-                    HirTypeTable::BOOL,
-                ));
-            }
-            HirTypeTable::I8
-            | HirTypeTable::U8
-            | HirTypeTable::I16
-            | HirTypeTable::U16
-            | HirTypeTable::I32 => ("__fixtfsi", HirTypeTable::I32),
-            HirTypeTable::U32 => ("__fixunstfsi", HirTypeTable::U32),
-            HirTypeTable::I64 => ("__fixtfdi", HirTypeTable::I64),
-            HirTypeTable::U64 => ("__fixunstfdi", HirTypeTable::U64),
-            _ => return None,
-        };
+        if target == HirTypeTable::BOOL {
+            let truth = self.scalar_condition(op).ok()?;
+            return Some(self.push_cast(truth, target));
+        }
+        let (name, via) = from_tf_helper(target)?;
         let ld = self.ctx.types.long_double_binary128_ty;
         let res = self.emit_tf_call(name, via, &[ld], &[op]);
         Some(if via == target {
@@ -12536,10 +13005,12 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         })
     }
 
-    /// Scalar truth value (`x != 0`) of a `long double` controlling expression; any other operand
-    /// is returned unchanged.
-    fn long_double_truth(&mut self, op: HirOpId) -> Result<HirOpId, String> {
+    /// Test both parts of a complex expression; compare binary128 via libgcc.
+    fn scalar_condition(&mut self, op: HirOpId) -> Result<HirOpId, String> {
         let ty = self.ops[op.0 as usize].ty;
+        if self.ctx.types.complex_elem(ty).is_some() || ty == self.ctx.types.long_double_x87_ty {
+            return Ok(self.push_cast(op, HirTypeTable::BOOL));
+        }
         if !self.ctx.types.is_long_double(ty) {
             return Ok(op);
         }
@@ -12565,6 +13036,23 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
         lhs: HirOpId,
         rhs: HirOpId,
     ) -> Result<HirOpId, String> {
+        if !self.ctx.types.char_is_unsigned {
+            // Only enabled in a complex calculation (checked at function validation).
+            use HirBinOp::*;
+            let ty = match op {
+                LogAnd | LogOr => {
+                    let lhs = self.scalar_condition(lhs)?;
+                    let rhs = self.scalar_condition(rhs)?;
+                    return Ok(self.push_bin(op, lhs, rhs, HirTypeTable::I32));
+                }
+                Add | Sub | Mul | Div => self.ctx.types.long_double_ty(),
+                Eq | Ne | Lt | Le | Gt | Ge => HirTypeTable::I32,
+                _ => return Err(format!("invalid `{op:?}` with long double")),
+            };
+            let lhs = self.coerce_op(lhs, self.ctx.types.long_double_ty());
+            let rhs = self.coerce_op(rhs, self.ctx.types.long_double_ty());
+            return Ok(self.push_bin(op, lhs, rhs, ty));
+        }
         let ld = self.ctx.types.long_double_binary128_ty;
         for side in [lhs, rhs] {
             let t = self.ops[side.0 as usize].ty;
@@ -12573,8 +13061,8 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
         }
         if matches!(op, HirBinOp::LogAnd | HirBinOp::LogOr) {
-            let l = self.long_double_truth(lhs)?;
-            let r = self.long_double_truth(rhs)?;
+            let l = self.scalar_condition(lhs)?;
+            let r = self.scalar_condition(rhs)?;
             return Ok(self.push_op(HirOpKind::Binary { op, lhs: l, rhs: r }, HirTypeTable::I32));
         }
         let (name, cmp) = match op {
@@ -12615,21 +13103,40 @@ impl<'a, 'b, B: ComputeBackend> FuncBuilder<'a, 'b, B> {
             }
         }
     }
+}
 
-    /// `true` if lowering the lvalue expression twice cannot duplicate a side effect: a plain
-    /// variable or a `.` / `->` member chain rooted at one.
-    fn is_side_effect_free_lvalue(tree: &ExprCartesianTree, node: u32) -> bool {
-        if node == NO_EXPR {
-            return false;
-        }
-        match &tree.kinds[node as usize] {
-            ExprNodeKind::Ident(_) => true,
-            ExprNodeKind::Binary(BinExprOp::Dot | BinExprOp::Arrow) => {
-                Self::is_side_effect_free_lvalue(tree, tree.left[node as usize])
-            }
-            _ => false,
-        }
-    }
+/// libgcc binary128 conversions shared by scalar HIR and pair MIR lowering.
+pub(crate) fn to_tf_helper(ty: TypeId) -> Option<(&'static str, TypeId)> {
+    Some(match ty {
+        HirTypeTable::F64 => ("__extenddftf2", HirTypeTable::F64),
+        HirTypeTable::F32 => ("__extendsftf2", HirTypeTable::F32),
+        HirTypeTable::BOOL
+        | HirTypeTable::I8
+        | HirTypeTable::U8
+        | HirTypeTable::I16
+        | HirTypeTable::U16
+        | HirTypeTable::I32 => ("__floatsitf", HirTypeTable::I32),
+        HirTypeTable::U32 => ("__floatunsitf", HirTypeTable::U32),
+        HirTypeTable::I64 => ("__floatditf", HirTypeTable::I64),
+        HirTypeTable::U64 => ("__floatunditf", HirTypeTable::U64),
+        _ => return None,
+    })
+}
+
+pub(crate) fn from_tf_helper(ty: TypeId) -> Option<(&'static str, TypeId)> {
+    Some(match ty {
+        HirTypeTable::F64 => ("__trunctfdf2", HirTypeTable::F64),
+        HirTypeTable::F32 => ("__trunctfsf2", HirTypeTable::F32),
+        HirTypeTable::I8
+        | HirTypeTable::U8
+        | HirTypeTable::I16
+        | HirTypeTable::U16
+        | HirTypeTable::I32 => ("__fixtfsi", HirTypeTable::I32),
+        HirTypeTable::U32 => ("__fixunstfsi", HirTypeTable::U32),
+        HirTypeTable::I64 => ("__fixtfdi", HirTypeTable::I64),
+        HirTypeTable::U64 => ("__fixunstfdi", HirTypeTable::U64),
+        _ => return None,
+    })
 }
 
 fn unify_template_param(
@@ -12700,12 +13207,6 @@ fn lower_function_body<B: ComputeBackend>(
     let ret_ty = ctx.types.resolve_parsed_type(&ret_spec, type_subst)?;
     let (param_defs, _variadic) =
         parse_param_list(src, tokens, dyck, params_paren_tok, ctx.types, type_subst)?;
-    ctx.types
-        .check_by_value_abi(ret_ty, &format!("return from `{name}`"))?;
-    for (pname, pty) in &param_defs {
-        ctx.types
-            .check_by_value_abi(*pty, &format!("parameter `{pname}` of `{name}`"))?;
-    }
 
     let needs_sret = matches!(exec_space, ExecSpace::Host | ExecSpace::HostDevice)
         && ctx.types.needs_sret(ret_ty);
@@ -12878,6 +13379,34 @@ fn lower_function_body<B: ComputeBackend>(
         return Err(format!("use of undeclared label `{label}` in function `{name}`"));
     }
 
+    // Support the x87 corresponding real type (e.g. CMPLXL parameters,
+    // creall results and accesses through a pointer to a complex object).
+    // Preserve the existing diagnostics on standalone scalar x87 code.
+    let types = &*builder.ctx.types;
+    let x87 = types.long_double_x87_ty;
+    let involves_complex = |t| {
+        types.complex_elem(t).is_some()
+            || matches!(*types.get(t), HirType::Ptr(elem) if types.complex_elem(elem).is_some())
+    };
+    let has_complex = involves_complex(ret_ty)
+        || builder.symbols.iter().any(|s| involves_complex(s.ty))
+        || builder.ops.iter().any(|op| involves_complex(op.ty));
+    if has_complex && exec_space != ExecSpace::Host {
+        return Err("_Complex arithmetic is only supported in host code".into());
+    }
+    let check_abi = |t, what: &str| {
+        if t == x87 && has_complex {
+            Ok(())
+        } else {
+            types.check_by_value_abi(t, what)
+        }
+    };
+    check_abi(ret_ty, &format!("return from `{name}`"))?;
+    for &sym in &param_syms {
+        let param = &builder.symbols[sym.0 as usize];
+        check_abi(param.ty, &format!("parameter `{}` of `{name}`", param.name))?;
+    }
+
     // Validate SIMD vector type-safety: reject `scalar <-> Vector` casts and boolean/branch conditions on vectors
     // cleanly at compile time rather than allowing GPR <-> V128 `MirOp::Copy` / `ConstInt` mismatches in codegen.
     let is_vec_ty = |t: TypeId, tbl: &HirTypeTable| matches!(tbl.get(t), HirType::Vector { .. });
@@ -12888,13 +13417,10 @@ fn lower_function_body<B: ComputeBackend>(
         | HirOpKind::CallIndirect { args_start, args_len, .. }
         | HirOpKind::CallIndirectSret { args_start, args_len, .. } = &op.kind
         {
-            builder
-                .ctx
-                .types
-                .check_by_value_abi(op.ty, &format!("call result in `{name}`"))?;
+            check_abi(op.ty, &format!("call result in `{name}`"))?;
             let a0 = *args_start as usize;
             for arg in &builder.call_args[a0..a0 + *args_len as usize] {
-                builder.ctx.types.check_by_value_abi(
+                check_abi(
                     builder.ops[arg.0 as usize].ty,
                     &format!("call argument in `{name}`"),
                 )?;
@@ -12934,15 +13460,22 @@ fn lower_function_body<B: ComputeBackend>(
             }
         }
     }
-    if builder
-        .ops
-        .iter()
-        .any(|op| matches!(op.kind, HirOpKind::X87LongDoubleLit { .. }))
+    if !has_complex
+        && builder.ops.iter().any(|op| match op.kind {
+            HirOpKind::CompoundAssign { rhs, .. } => {
+                op.ty == x87 || builder.ops[rhs.0 as usize].ty == x87
+            }
+            HirOpKind::X87LongDoubleLit { .. } => true,
+            HirOpKind::Binary { lhs, .. }
+            | HirOpKind::Unary {
+                op: HirUnaryOp::Neg,
+                arg: lhs,
+            } => builder.ops[lhs.0 as usize].ty == x87,
+            _ => false,
+        })
     {
         return Err(format!(
-            "unsupported: a `long double` constant is used as a `long double` value in function \
-             `{name}` (x87 80-bit extended precision `long double` is not implemented by `gpucc-fe` \
-             on x86-64; only a literal converted directly to `double`, `float` or an integer is)"
+            "unsupported: standalone x87 `long double` arithmetic in function `{name}`"
         ));
     }
     // A struct / union value is never a scalar operand (C99 §6.5.3.3, §6.5.5-§6.5.15). Valid C
@@ -12951,8 +13484,10 @@ fn lower_function_body<B: ComputeBackend>(
     // the record's address.
     {
         let types = &*builder.ctx.types;
-        let is_agg = |id: &HirOpId| matches!(types.get(builder.ops[id.0 as usize].ty), HirType::Struct(_));
-        let ty_is_agg = |t: TypeId| matches!(types.get(t), HirType::Struct(_));
+        let ty_is_agg = |t: TypeId| {
+            matches!(types.get(t), HirType::Struct(_)) && types.complex_elem(t).is_none()
+        };
+        let is_agg = |id: &HirOpId| ty_is_agg(builder.ops[id.0 as usize].ty);
         let mut bad = builder.ops.iter().any(|op| match &op.kind {
             HirOpKind::Binary { lhs, rhs, .. } => is_agg(lhs) || is_agg(rhs),
             HirOpKind::Unary {
@@ -12983,6 +13518,21 @@ fn lower_function_body<B: ComputeBackend>(
         match &op.kind {
             HirOpKind::Cast { arg, target_ty } if *target_ty != HirTypeTable::VOID => {
                 let src_ty = builder.ops[arg.0 as usize].ty;
+                if types.complex_elem(src_ty).is_some()
+                    || types.complex_elem(*target_ty).is_some()
+                    || (has_complex && (src_ty == x87 || *target_ty == x87))
+                {
+                    if [src_ty, *target_ty].into_iter().all(|t| {
+                        types.is_integer(t)
+                            || types.complex_of(t).is_some()
+                            || types.complex_elem(t).is_some()
+                    }) {
+                        continue;
+                    }
+                    return Err(
+                        "invalid conversion between _Complex and non-arithmetic type".into(),
+                    );
+                }
                 if builder.ctx.types.is_long_double(src_ty)
                     || builder.ctx.types.is_long_double(*target_ty)
                 {
