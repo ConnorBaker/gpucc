@@ -173,6 +173,9 @@ pub struct HirStructDef {
     pub name: String,
     pub fields: Vec<(String, TypeId)>,
     pub layout: StructLayout,
+    /// Maximum member alignment before an alignment attribute on the
+    /// aggregate itself. AAPCS64 uses this for a by-value copy.
+    pub member_align: u32,
     pub is_union: bool,
     pub is_complete: bool,
     pub bitfields: Vec<HirBitfieldDef>,
@@ -781,6 +784,7 @@ impl HirTypeTable {
                 total_size: 0,
                 align: 1,
             },
+            member_align: 1,
             is_union: false,
             is_complete: false,
             bitfields: Vec::new(),
@@ -809,6 +813,7 @@ impl HirTypeTable {
                 total_size: 0,
                 align: 1,
             },
+            member_align: 1,
             is_union: true,
             is_complete: false,
             bitfields: Vec::new(),
@@ -870,7 +875,7 @@ impl HirTypeTable {
         let mut saw_unaligned_member = false;
         let mut saw_packed_bitfield = false;
 
-        let (fields, bitfields, unnamed_bf_byte_offs, member_order, layout) =
+        let (fields, bitfields, unnamed_bf_byte_offs, member_order, member_align, layout) =
             if !has_any_bitfield && !has_layout_attr {
                 let mut fields = Vec::with_capacity(members.len());
                 let mut member_order = Vec::with_capacity(members.len());
@@ -888,7 +893,9 @@ impl HirTypeTable {
                     .collect();
                 let layout = layout_struct(&field_align_sizes, backend);
                 va_arg_irregular |= layout.align > 8;
-                (fields, Vec::new(), Vec::new(), member_order, layout)
+                (
+                    fields, Vec::new(), Vec::new(), member_order, layout.align, layout,
+                )
             } else {
                 let struct_packed = members.iter().any(|m| {
                     matches!(m, HirAggMemberSpec::LayoutAttr(HirAggLayoutAttr::StructPacked))
@@ -1036,7 +1043,9 @@ impl HirTypeTable {
                     total_size,
                     align,
                 };
-                (fields, bitfields, unnamed_bf_byte_offs, member_order, layout)
+                (
+                    fields, bitfields, unnamed_bf_byte_offs, member_order, max_align, layout,
+                )
             };
 
         if let Some(&sid) = self.struct_by_name.get(&name) {
@@ -1056,6 +1065,7 @@ impl HirTypeTable {
                 name,
                 fields,
                 layout,
+                member_align,
                 is_union: false,
                 is_complete: true,
                 bitfields,
@@ -1082,6 +1092,7 @@ impl HirTypeTable {
             name: name.clone(),
             fields,
             layout,
+            member_align,
             is_union: false,
             is_complete: true,
             bitfields,
@@ -1229,6 +1240,7 @@ impl HirTypeTable {
             }
         }
 
+        let member_align = max_align;
         let max_align = max_align.max(union_min_align);
         va_arg_irregular |= max_align > 8;
         let total_size = align_up(max_size, max_align);
@@ -1256,6 +1268,7 @@ impl HirTypeTable {
                 name,
                 fields,
                 layout,
+                member_align,
                 is_union: true,
                 is_complete: true,
                 bitfields,
@@ -1282,6 +1295,7 @@ impl HirTypeTable {
             name: name.clone(),
             fields,
             layout,
+            member_align,
             is_union: true,
             is_complete: true,
             bitfields,
@@ -1334,8 +1348,15 @@ impl HirTypeTable {
     /// internal long-double types have the same storage as a 2xU64 vector.
     pub(crate) fn struct_hva(&self, sid: StructId) -> Option<(u32, u32)> {
         let s = &self.structs[sid.0 as usize];
-        let bytes = s.layout.align;
+        // Raising the record's alignment does not widen its leaves. A D
+        // pair aligned to 16 still fits two D registers; a lone D in the
+        // same layout has tail padding and fails the final size check.
+        let bytes = s.member_align;
         if !matches!(bytes, 8 | 16)
+            || s.layout.align < bytes
+            || s.layout.align > s.layout.total_size
+            // The SysV outgoing stack area has only 16-byte alignment.
+            || (!self.is_aapcs64() && s.layout.align > 16)
             || !(bytes..=4 * bytes).contains(&s.layout.total_size)
             || !s.bitfields.is_empty()
             || !s.unnamed_bf_byte_offs.is_empty()
@@ -1398,7 +1419,7 @@ impl HirTypeTable {
         if let Some((8, n)) = self.struct_hva(sid) {
             return Some(SmallStructRetDesc {
                 byte_size: size as u8,
-                align_log2: 3,
+                align_log2: sdef.layout.align.trailing_zeros() as u8,
                 aapcs: AapcsSmallRet::HfaF64(n as u8),
                 sysv_eb0_sse: true,
                 sysv_eb1_sse: n == 2,

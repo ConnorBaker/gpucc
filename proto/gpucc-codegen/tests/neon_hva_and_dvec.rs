@@ -131,6 +131,13 @@ typedef struct { uint8x16_t val[1]; } Single;
 typedef struct { Single inner; } Nested;
 typedef struct { float32x4_t a, b, c; } Triple;
 typedef struct { uint8x8_t val[1]; } SingleD;
+// Short vectors of equal width have one ABI base type even if their lane types differ.
+typedef struct { Single a; int32x4_t b[2]; float32x4_t c; } MixedQ;
+typedef struct { SingleD a; float32x2_t b; int16x4_t c; } MixedD;
+typedef union { uint8x16x2_t a; float32x4_t b; } Overlay;
+// Record alignment can exceed the vector width without adding tail padding.
+typedef struct __attribute__((aligned(16))) { uint8x8_t a, b; } AlignedD;
+typedef struct __attribute__((aligned(32))) { uint8x16_t a, b; } AlignedQ;
 "#;
 
 // The two directions use separate entry points and compare every byte against
@@ -144,8 +151,29 @@ fn interop(arch: TargetArch) {
         VECTORS.to_owned()
     };
     gcc.push_str(WRAPPERS);
+    // C callers can ignore the return register of a memory result. Name
+    // the same machine entry points with their lowered signatures to check
+    // the required SysV %rdi -> %rax copy for both a Q pair and a D triple.
+    if arch == X86 {
+        gcc.push_str(
+            r#"
+            extern uint8x16x2_t *sret_q(uint8x16x2_t *, uint8x16x2_t, double, int) __asm__("gpu4");
+            extern int16x4x3_t *sret_d(int16x4x3_t *, int16x4x3_t, double, int) __asm__("gpu11");
+        "#,
+        );
+    }
     let mut main = String::from("int main(void) {\n");
-    let cases = [
+    if arch == X86 {
+        main.push_str(
+            r#"
+            uint8x16x2_t q, q0 = {0};
+            int16x4x3_t d, d0 = {0};
+            if (sret_q(&q, q0, 81.25, 41) != &q || q.val[1][15] != 72) return 200;
+            if (sret_d(&d, d0, 81.25, 41) != &d || ((unsigned char *)&d)[23] != 64) return 201;
+        "#,
+        );
+    }
+    let mut cases = vec![
         ("Single", 0),
         ("Nested", 0),
         ("Triple", 0),
@@ -181,8 +209,20 @@ fn interop(arch: TargetArch) {
         ("uint8x8x2_t", 6),
         ("int16x4x3_t", 5),
         ("float32x2x4_t", 4),
+        ("MixedQ", 0),
+        ("MixedQ", 7),
+        ("MixedD", 0),
+        ("MixedD", 7),
+        ("MixedD", 9),
+        ("Overlay", 0),
+        ("Overlay", 9),
+        ("AlignedD", 0),
+        ("AlignedD", 9),
     ];
-    for (i, (ty, fp)) in cases.into_iter().enumerate() {
+    if arch == ARM {
+        cases.extend([("AlignedQ", 0), ("AlignedQ", 7), ("AlignedQ", 9)]);
+    }
+    for (i, &(ty, fp)) in cases.iter().enumerate() {
         let mut params = String::new();
         let mut args = String::new();
         let mut checks = String::new();
@@ -240,12 +280,34 @@ fn interop(arch: TargetArch) {
     gcc.push_str(&main);
     gcc.push_str("return 0; }\n");
     let p = compile(arch, &src);
-    let find = |name| p.mir.funcs.iter().find(|f| f.name == name).unwrap();
+    let find = |name: &str| p.mir.funcs.iter().find(|f| f.name == name).unwrap();
     assert_eq!(find("gpu1").ret_ty, MirType::V128);
     assert_eq!(find("gpu7").ret_ty, MirType::F64);
     let desc = find("gpu10").ret_struct_desc.unwrap();
     assert_eq!(desc.aapcs, AapcsSmallRet::HfaF64(2));
     assert!(desc.sysv_eb0_sse && desc.sysv_eb1_sse);
+    for (i, (ty, _)) in cases.iter().enumerate() {
+        let name = format!("gpu{i}");
+        let func = find(&name);
+        let memory = arch == X86
+            && matches!(
+                *ty,
+                "Triple"
+                    | "uint8x16x2_t"
+                    | "int32x4x3_t"
+                    | "float32x4x4_t"
+                    | "int16x4x3_t"
+                    | "float32x2x4_t"
+                    | "MixedQ"
+                    | "MixedD"
+                    | "Overlay"
+            );
+        assert_eq!(func.has_sret, memory, "{name}: {ty}");
+        if memory {
+            assert_eq!(func.param_tys[0], MirType::Ptr);
+            assert_eq!(func.ret_ty, MirType::Ptr);
+        }
+    }
     if arch == ARM {
         assert_eq!(find("gpu14").param_tys[6..11], [MirType::V128; 5]);
         assert_eq!(find("gpu18").param_tys[5..8], [MirType::V128; 3]);
@@ -268,10 +330,74 @@ fn sysv_gcc_both_directions() {
 }
 
 #[test]
+fn odd_stack_word_before_q_tuple() {
+    // Don't return an aggregate: a hidden SysV %rdi would put *two* ints on
+    // the stack, obscuring the alignment hole after stack_word. On AAPCS64
+    // leave only v7 available for a two-register HVA followed by a double.
+    for arch in [ARM, X86] {
+        let (extra, values, check) = if arch == ARM {
+            (
+                "int g, int h, double p0, double p1, double p2, double p3, double p4, double p5, double p6, ",
+                "7,8,0.5,1.5,2.5,3.5,4.5,5.5,6.5,",
+                "if (g+h != 15 || p0+p1+p2+p3+p4+p5+p6 != 24.5) return 4;",
+            )
+        } else {
+            ("", "", "")
+        };
+        let sig = format!(
+            "(int a, int b, int c, int d, int e, int f, {extra}int stack_word, uint8x16x2_t tup, double tail, int end)"
+        );
+        let args = format!("(1,2,3,4,5,6,{values}101,*x,7.25,202)");
+        let body = format!(
+            r#"{sig} {{
+            {check}
+            if (a+b+c+d+e+f != 21 || stack_word != 101) return 1;
+            if (tail != 7.25 || end != 202) return 2;
+            const unsigned char *p = (const unsigned char *)&tup;
+            for (int i=0; i<32; ++i) if (p[i] != 3*i+1) return 3;
+            return 0;
+        }}"#
+        );
+        let shared = format!("{VECTORS} typedef int (*Fn){sig};");
+        let src = format!(
+            r#"{shared}
+            int receive{body}
+            extern int other{sig};
+            int send(uint8x16x2_t *x, Fn fn) {{ return other{args} + 8*fn{args}; }}
+        "#
+        );
+        let driver = format!(
+            r#"{shared}
+            int other{body}
+            extern int receive{sig};
+            extern int send(uint8x16x2_t *, Fn);
+            int main(void) {{
+                uint8x16x2_t t, *x = &t;
+                for (int i=0; i<32; ++i) ((unsigned char *)x)[i] = 3*i+1;
+                int error = receive{args};
+                return error ? 64+error : send(x,other);
+            }}
+        "#
+        );
+        let p = compile(arch, &src);
+        let receive = p.mir.funcs.iter().find(|f| f.name == "receive").unwrap();
+        assert!(!receive.has_sret);
+        if arch == X86 {
+            assert_eq!(receive.param_struct_layouts[7], Some((32, 16)));
+        } else {
+            assert_eq!(receive.param_tys[16..19], [MirType::V128; 3]);
+        }
+        run(arch, "odd-stack-q", &object(arch, &p), &driver);
+    }
+}
+
+#[test]
 fn layout_and_arithmetic() {
     let src = r#"
         #include <arm_neon.h>
         typedef struct { char prefix; uint8x8_t arr[2]; char suffix; } Guard;
+        typedef struct { uint8x8_t a, b; } Pair;
+        static const uint8x8_t bytes = {1,2,3,4,5,6,7,8};
         uint8x8_t globals[2] = { {1,2,3,4,5,6,7,8}, {99,88,77,66,55,44,33,22} };
         static int reads;
         static uint8x8_t read_vec(uint8x8_t x) { ++reads; return x; }
@@ -279,6 +405,11 @@ fn layout_and_arithmetic() {
         float32x2_t coeff = (float32x2_t){1.25f, -0.5f};
         int check(void) {
             Guard g;
+            if (sizeof(uint8x8_t) != 8 || sizeof(uint8x8_t[3]) != 24) return 14;
+            if (sizeof(Pair) != 16 || __builtin_offsetof(Pair, b) != 8) return 15;
+            uint8x8_t *p = globals;
+            if ((char *)(p+1) - (char *)p != 8 || (*(p+1))[7] != 22) return 16;
+            if (bytes[0] != 1 || bytes[7] != 8) return 17;
             if (sizeof(Guard) != 32 || sizeof(g.arr) != 16 || _Alignof(uint8x8_t) != 8) return 1;
             if (__builtin_offsetof(Guard, arr) != 8 || __builtin_offsetof(Guard, suffix) != 24) return 8;
             g.prefix = 37; g.suffix = 19;
@@ -316,23 +447,110 @@ fn layout_and_arithmetic() {
     "#;
     for arch in [ARM, X86] {
         let p = compile(arch, &header(arch, src));
+        let obj = object(arch, &p);
+        let elf = common::parse_elf64(&obj);
+        let sym = elf.symbols.iter().find(|s| s.name == "bytes").unwrap();
+        assert_eq!(sym.size, 8);
+        let start = elf.sections[sym.shndx as usize].offset + sym.value as usize;
+        assert_eq!(obj[start..start + 8], [1, 2, 3, 4, 5, 6, 7, 8]);
         run(
             arch,
             "dvec",
-            &object(arch, &p),
+            &obj,
             "extern int check(void); int main(void) { return check(); }",
         );
     }
 }
 
 #[test]
+fn d_integer_division_and_remainder() {
+    // Both backends divide all physical Q lanes. Loading the denominator
+    // from an eight-byte D leaves no valid denominators in the high half.
+    let mut src = String::new();
+    let mut gcc = String::new();
+    let mut main = String::from("int main(void) {\n");
+    for (index, elem) in [
+        "signed char",
+        "unsigned char",
+        "short",
+        "unsigned short",
+        "int",
+        "unsigned",
+        "long",
+        "unsigned long",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ty = format!("D{index}");
+        let decl = format!("typedef {elem} {ty} __attribute__((__vector_size__(8)));\n");
+        let signature = format!("void divmod{index}({ty} *out, {ty} a, const {ty} *b)");
+        writeln!(
+            src,
+            "{decl}{signature} {{ out[0] = a / *b; out[1] = a % *b; }}"
+        )
+        .unwrap();
+        writeln!(gcc, "{decl}extern {signature};").unwrap();
+        writeln!(
+            main,
+            r#"
+            for (int seed = 0; seed < 128; ++seed) {{
+                {ty} a, b, out[2];
+                for (int i = 0; i < 8; ++i) {{
+                    ((unsigned char *)&a)[i] = 73*seed + 29*i;
+                    ((unsigned char *)&b)[i] = 17*seed - 53*i;
+                }}
+                for (int j = 0; j < 8/sizeof({elem}); ++j) {{
+                    // Exclude zero and signed MIN/-1 overflow in the *real* lanes.
+                    if (b[j] == 0 || b[j] == ({elem})-1) b[j] = 3;
+                }}
+                divmod{index}(out, a, &b);
+                for (int j = 0; j < 8/sizeof({elem}); ++j) {{
+                    if (out[0][j] != a[j]/b[j]) return {index}*2 + 1;
+                    if (out[1][j] != a[j]%b[j]) return {index}*2 + 2;
+                }}
+            }}"#
+        )
+        .unwrap();
+    }
+    gcc.push_str(&main);
+    gcc.push_str("return 0; }\n");
+    for arch in [ARM, X86] {
+        let p = compile(arch, &src);
+        run(arch, "d-divmod", &object(arch, &p), &gcc);
+    }
+}
+
+#[test]
 fn unsupported_aggregates_and_widths() {
     for arch in [ARM, X86] {
+        // Distinguish rejection at an ABI boundary from a failed parse or
+        // a wrong memory layout. Both record types remain usable in memory.
+        let src = format!(
+            r#"{VECTORS}
+            typedef struct __attribute__((aligned(32))) {{ float32x4_t a; }} Padded;
+            typedef struct __attribute__((packed)) {{ uint8x16_t a; }} Packed;
+            int size(void) {{return sizeof(Padded) + sizeof(Packed);}}
+        "#
+        );
+        let p =
+            compile_pipeline_for_target(&[("layout.c", &src)], arch, &SequentialBackend).unwrap();
+        let types = &p.hir.types;
+        for (name, size, align) in [("Padded", 32, 32), ("Packed", 16, 1)] {
+            let ty = types.typedefs[name];
+            assert_eq!((types.size_of(ty), types.align_of(ty)), (size, align));
+            assert!(types.check_by_value_abi(ty, "test").is_err());
+        }
         for bad in [
             "typedef struct { int a; uint8x16_t v; } T; T f(T x) {return x;}",
             "typedef struct { uint8x16_t val[5]; } T; T f(T x) {return x;}",
             "typedef struct { uint8x8_t d; double f; } T; T f(T x) {return x;}",
             "typedef struct { long double ld; } T; T f(T x) {return x;}",
+            "typedef struct { long double ld; int32x4_t a; } T; T f(T x) {return x;}",
+            "typedef struct { uint8x8_t val[5]; } T; T f(T x) {return x;}",
+            "typedef struct __attribute__((packed)) { uint8x16_t a; } T; T f(T x) {return x;}",
+            "typedef struct __attribute__((aligned(32))) { float32x4_t a; } T; T f(T x) {return x;}",
+            "typedef struct __attribute__((aligned(16))) { uint8x8_t a; } T; T f(T x) {return x;}",
             "uint8x16_t f(uint8x8_t d) {return (uint8x16_t)d;}",
             "int f(uint8x8_t d) {return d[8];}",
             "uint8x8_t f(uint8x8_t d) {return vreinterpret_u8_u8(d);}",
@@ -347,6 +565,33 @@ fn unsupported_aggregates_and_widths() {
             assert!(
                 compile_pipeline_for_target(&[("bad.c", &src)], arch, &SequentialBackend).is_err(),
                 "{arch:?}: {bad}"
+            );
+        }
+    }
+}
+
+#[test]
+fn d_immediates_use_logical_lane_count() {
+    for arch in [ARM, X86] {
+        let src = header(
+            arch,
+            "#include <arm_neon.h>\nint f(uint8x8_t a, int n) { return vget_lane_u8(vext_u8(a,a,ext_idx),get_idx); }",
+        );
+        for (ext, get, valid) in [
+            ("7", "7", true),
+            ("7", "8", false),
+            ("8", "7", false),
+            ("-1", "7", false),
+            ("n", "7", false),
+        ] {
+            let candidate = src.replace("ext_idx", ext).replace("get_idx", get);
+            let result =
+                compile_pipeline_for_target(&[("imm.c", &candidate)], arch, &SequentialBackend);
+            assert_eq!(
+                result.is_ok(),
+                valid,
+                "{arch:?}: ext={ext}, get={get}: {:?}",
+                result.err()
             );
         }
     }
@@ -446,6 +691,12 @@ fn d_intrinsics_vs_native_acle() {
             emit(format!("vrshr_n_{s}({b},{bits})"));
             emit(format!("vsra_n_{s}({c},{a},4)"));
             emit(format!("vext_{s}({a},{b},{})", 64 / bits - 1));
+            emit(format!("vcombine_{s}({a},{b})"));
+            for half in ["low", "high"] {
+                emit(format!(
+                    "vget_{half}_{s}(vld1q_{s}((const {t}{bits}_t *)src))"
+                ));
+            }
             emit(format!("vdup_lane_{s}({a},{})", 64 / bits - 1));
             emit(format!("vdupq_lane_{s}({b},0)"));
             emit(format!(
@@ -497,6 +748,8 @@ fn d_intrinsics_vs_native_acle() {
                 for op in ["vshrn_n", "vrshrn_n", "vqshrn_n", "vqrshrn_n"] {
                     emit(format!("{op}_{sign}{wide}({w},{bits})"));
                 }
+                // A full narrowing-width shift alone would not force saturation.
+                emit(format!("vqshrn_n_{sign}{wide}({w},1)"));
                 if sign == "s" {
                     emit(format!("vqmovun_s{wide}({w})"));
                     emit(format!("vqshrun_n_s{wide}({w},1)"));
@@ -505,8 +758,38 @@ fn d_intrinsics_vs_native_acle() {
             }
         }
     }
-    for k in 2..=4 {
+    for (s, t, last) in [
+        ("p8", "poly8_t", 7),
+        ("p16", "poly16_t", 3),
+        ("f32", "float", 1),
+        ("f64", "double", 0),
+    ] {
+        let a = format!("vld1_{s}((const {t} *)src)");
+        let b = format!("vld1_{s}((const {t} *)(src+8))");
+        let q = match s {
+            "p8" => "(poly8x16_t)vld1q_u8(src)".to_string(),
+            "p16" => "(poly16x8_t)vld1q_u8(src)".to_string(),
+            _ => format!("vld1q_{s}((const {t} *)src)"),
+        };
+        emit(format!("vext_{s}({a},{b},{last})"));
+        emit(format!("vcombine_{s}({a},{b})"));
+        emit(format!("vget_low_{s}({q})"));
+        emit(format!("vget_high_{s}({q})"));
+    }
+    for k in 1..=4 {
+        emit(format!(
+            "vtbl{k}_p8(vld{k}_p8((const poly8_t *)src),vld1_u8(src+24))"
+        ));
+        emit(format!(
+            "vtbx{k}_p8(vld1_p8((const poly8_t *)src),vld{k}_p8((const poly8_t *)src),vld1_u8(src+24))"
+        ));
         emit(format!("vtbl{k}_u8(vld{k}_u8(src),vld1_u8(src+24))"));
+        emit(format!(
+            "vtbx{k}_u8(vld1_u8(src+16),vld{k}_u8(src),vld1_u8(src+24))"
+        ));
+        emit(format!(
+            "vtbl{k}_s8(vld{k}_s8((const int8_t *)src),vld1_s8((const int8_t *)(src+24)))"
+        ));
         emit(format!(
             "vtbx{k}_s8(vld1_s8((const int8_t *)src),vld{k}_s8((const int8_t *)src),vld1_s8((const int8_t *)(src+24)))"
         ));
@@ -514,15 +797,14 @@ fn d_intrinsics_vs_native_acle() {
     for expr in [
         "vreinterpret_u8_f64(vreinterpret_f64_u8(vld1_u8(src)))",
         "vrev16_p8(vld1_p8((const poly8_t *)src))",
-        "vtbl1_p8(vld1_p8((const poly8_t *)src),vld1_u8(src+24))",
-        "vtbx4_p8(vld1_p8((const poly8_t *)src),vld4_p8((const poly8_t *)src),vld1_u8(src+24))",
+        "vrev64_p8(vld1_p8((const poly8_t *)src))",
+        "vrev64_p16(vld1_p16((const poly16_t *)src))",
         "vrev32_p16(vld1_p16((const poly16_t *)src))",
         "vrev64_f32(vld1_f32((const float *)src))",
         "vdiv_f32(vdup_n_f32(5.25f),vdup_n_f32(1.5f))",
         "vcombine_f64(vdup_n_f64(-3.5),vdup_n_f64(4.75))",
         "vdup_lane_f32(vld1_f32((const float *)src),1)",
         "vpadd_f32(vdup_n_f32(1.25f),vdup_n_f32(-2.5f))",
-        "vget_high_f64(vld1q_f64((const double *)src))",
         "vfma_f32(vdup_n_f32(1.0f),vdup_n_f32(2.0f),vdup_n_f32(3.0f))",
         "vfms_f32(vdup_n_f32(1.0f),vdup_n_f32(2.0f),vdup_n_f32(3.0f))",
         "vcvt_s32_f32(vld1_f32((const float *)src))",
@@ -542,7 +824,9 @@ fn d_intrinsics_vs_native_acle() {
     ] {
         emit(expr.to_owned());
     }
-    assert_eq!(cases.len(), 492);
+    assert_eq!(cases.len(), 555);
+    // Preserve the 100 original seeds and add table-index and saturation boundaries.
+    let seeds = 156;
     let signature = "(unsigned char *out, const unsigned char *src)";
     let candidate = format!("#include <arm_neon.h>\nvoid check{signature} {{\n{body}}}\n");
     let p = compile(ARM, &header(ARM, &candidate));
@@ -565,12 +849,29 @@ int main(void) {{
     static const char *names[] = {{ {names} }};
     _Alignas(16) unsigned char src[48];
     _Alignas(16) unsigned char actual[{n}*16] = {{0}}, expected[{n}*16] = {{0}};
-    for (int seed = 0; seed < 100; ++seed) {{
+    for (int seed = 0; seed < {seeds}; ++seed) {{
         for (int i = 0; i < 48; ++i) {{
             src[i] = seed < 4 ? (unsigned char[]){{0,255,127,128}}[seed] : (i*37 + seed*83) ^ (i*seed);
         }}
         if (seed == 4) {{
             for (int i = 0; i < 48; ++i) src[i] = (i&1) ? 0x80 : 0;
+        }}
+        if (seed == 100 || seed == 101) {{
+            for (int i = 0; i < 8; ++i) src[24+i] = seed == 100 ?
+                (unsigned char[]){{0,7,8,15,16,23,24,31}}[i] :
+                (unsigned char[]){{32,33,127,128,254,255,1,2}}[i];
+        }}
+        // Probe both sides of each narrowing limit, including the unsigned
+        // limit of signed-to-unsigned saturation, before and after a shift.
+        if (seed >= 102) {{
+            int bits = 8 << ((seed-102)/18);
+            int shift = ((seed-102)/9) % 2;
+            long s = 1L << (bits-1), u = 2*s;
+            for (int lane = 0; lane < 64/bits; ++lane) {{
+                long value = (long[]){{-s-1,-s,-s+1,s-2,s-1,s,u-2,u-1,u}}[(seed-102+lane)%9];
+                unsigned long raw = (unsigned long)value << shift;
+                __builtin_memcpy(src+32+lane*(bits/4), &raw, bits/4);
+            }}
         }}
         check(actual, src);
         fwrite(actual, 1, sizeof(actual), stdout);
@@ -593,7 +894,7 @@ int main(void) {{
     let arm = run(ARM, "d-acle", &object(ARM, &p), &gcc);
     let sysv = run(X86, "d-acle", &object(X86, &x86), &gcc);
     if !arm.is_empty() && !sysv.is_empty() {
-        assert_eq!(arm.len(), cases.len() * 16 * 100);
+        assert_eq!(arm.len(), cases.len() * 16 * seeds);
         assert_eq!(arm.len(), sysv.len());
         let mut failed = std::collections::BTreeSet::new();
         for (idx, (a, b)) in arm.iter().zip(&sysv).enumerate() {
@@ -609,7 +910,9 @@ int main(void) {{
 fn variadic_vector_aggregates() {
     // AAPCS64: 1 + 2 + 3 = 6 NSRN slots, then d[3] and all remaining
     // arguments on the stack (including a 16-byte-aligned Q tuple).
-    // SysV: the two large tuples go directly to the overflow area.
+    // SysV: the large tuples go directly to the overflow area. After d,
+    // an odd number of stack words precedes AlignedD: the AAPCS64 copy
+    // uses 8-byte member alignment, not its 16-byte object alignment.
     let shared = format!("{VECTORS}{WRAPPERS}");
     let body = r#"(int marker, ...) {
         __builtin_va_list ap;
@@ -618,22 +921,24 @@ fn variadic_vector_aggregates() {
         uint8x8x2_t b = __builtin_va_arg(ap, uint8x8x2_t);
         int32x4x3_t c = __builtin_va_arg(ap, int32x4x3_t);
         int16x4x3_t d = __builtin_va_arg(ap, int16x4x3_t);
+        AlignedD pair = __builtin_va_arg(ap, AlignedD);
         uint8x16x2_t e = __builtin_va_arg(ap, uint8x16x2_t);
         uint8x8_t f = __builtin_va_arg(ap, uint8x8_t);
         double last = __builtin_va_arg(ap, double);
         __builtin_va_end(ap);
         if (a.inner.val[0][15] != 11 || b.val[1][7] != 22) return 1;
-        if (c.val[2][3] != 33 || d.val[2][3] != 44) return 2;
+        if (c.val[2][3] != 33 || d.val[2][3] != 44 || pair.b[7] != 77) return 2;
         if (e.val[1][15] != 55 || f[7] != 66 || last != 7.25) return 3;
         return 0;
     }"#;
     let call = r#"(void) {
         Nested a = {0}; uint8x8x2_t b = {0}; int32x4x3_t c = {0};
-        int16x4x3_t d = {0}; uint8x16x2_t e = {0};
+        int16x4x3_t d = {0}; AlignedD pair = {0}; uint8x16x2_t e = {0};
         uint8x8_t f = {0,0,0,0,0,0,0,66};
         a.inner.val[0][15] = 11; b.val[1][7] = 22;
         c.val[2][3] = 33; d.val[2][3] = 44; e.val[1][15] = 55;
-        return other(1,a,b,c,d,e,f,7.25);
+        pair.b[7] = 77;
+        return other(1,a,b,c,d,pair,e,f,7.25);
     }"#;
     let src = format!("{shared} int receive{body} extern int other(int, ...); int send{call}");
     // GCC 16.2 at -O2 on AArch64 otherwise folds the incoming HVA
@@ -643,7 +948,7 @@ fn variadic_vector_aggregates() {
     let gcc_body = body.replace(
         "__builtin_va_end(ap);",
         r#"__builtin_va_end(ap);
-        __asm__ volatile("" : : "m"(a), "m"(b), "m"(c), "m"(d), "m"(e));"#,
+        __asm__ volatile("" : : "m"(a), "m"(b), "m"(c), "m"(d), "m"(pair), "m"(e));"#,
     );
     let driver = format!(
         "{shared} int other{gcc_body} extern int receive(int, ...); int call{} extern int send(void); int main(void) {{ return call() + 4*send(); }}",

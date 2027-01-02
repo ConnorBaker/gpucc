@@ -63,7 +63,7 @@ impl From<&HirGlobalVar> for MirGlobalVar {
 /// x87 complex uses its own register stack and stays in memory as a parameter.
 #[derive(Clone, Copy)]
 enum RegisterAggregate {
-    Aapcs { bytes: u32, count: u32 },
+    Aapcs { bytes: u32, count: u32, align: u32 },
     X87Complex,
 }
 
@@ -77,6 +77,7 @@ impl RegisterAggregate {
                 Self::Aapcs {
                     bytes: 16,
                     count: 2,
+                    align: 16,
                 }
             } else {
                 Self::X87Complex
@@ -89,12 +90,16 @@ impl RegisterAggregate {
             return None;
         }
         let (bytes, count) = types.struct_hva(sid)?;
-        Some(Self::Aapcs { bytes, count })
+        Some(Self::Aapcs {
+            bytes,
+            count,
+            align: types.align_of(ty),
+        })
     }
 
     fn layout(self) -> (u32, u32) {
         match self {
-            Self::Aapcs { bytes, count } => (bytes * count, bytes),
+            Self::Aapcs { bytes, count, align } => (bytes * count, align),
             Self::X87Complex => (32, 16),
         }
     }
@@ -113,7 +118,7 @@ impl RegisterAggregate {
                 },
                 0,
             ),
-            Self::Aapcs { bytes, count } => {
+            Self::Aapcs { bytes, count, .. } => {
                 let template = match (bytes, count, capture) {
                     (16, 2, true) => "stp q0, q1, [%0]",
                     (16, 2, false) => "ldp q0, q1, [%0]",
@@ -145,7 +150,7 @@ impl FpArgs {
         if device || !types.is_aapcs64() {
             return (0, ty, 1);
         }
-        if let Some(RegisterAggregate::Aapcs { bytes, count }) =
+        if let Some(RegisterAggregate::Aapcs { bytes, count, .. }) =
             RegisterAggregate::classify(types, ty, device)
         {
             let pad = if self.0 + count > 8 { 8 - self.0 } else { 0 };
@@ -3099,6 +3104,7 @@ impl<'a> MirBuilder<'a> {
                         RegisterAggregate::Aapcs {
                             bytes: 16,
                             count: 2,
+                            align: 16,
                         },
                     );
                 }
@@ -4708,7 +4714,10 @@ impl<'a> MirBuilder<'a> {
                     src0: ap_ptr,
                     src1: 0,
                 });
-                let stk = self.emit_align_ptr_up(raw_stk, al);
+                // The caller's HVA copy uses the natural vector alignment,
+                // even if the va_arg result object itself is over-aligned.
+                let stack_align = hva.map_or(al, |(bytes, _)| bytes);
+                let stk = self.emit_align_ptr_up(raw_stk, stack_align);
                 let stk_step = sz.div_ceil(8).max(1) * 8;
                 let next_stk = self.offset_ptr(stk, stk_step);
                 self.emit(MirInst {
