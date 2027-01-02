@@ -7,10 +7,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpucc_driver::{
-    Blake3Hasher128, CliError, DaemonCliOptions, DriverEnv, DriverParseOutcome, DriverPersona,
-    IncludeTier, LanguageStandard, LinkIcfMode, LinkSymbolicMode, NvccPhase, OrderedDriverItem,
-    SourceInputKind, TargetArch, expand_response_args_in_cwd, hash128_bytes, hash128_domain,
-    join_cwd_preserving_curdir, parse_argv, parse_cli, parse_driver_command_with_env_and_cwd,
+    Blake3Hasher128, CliError, DaemonCliOptions, DepTarget, DriverEnv, DriverParseOutcome,
+    DriverPersona, IncludeTier, LanguageStandard, LinkIcfMode, LinkSymbolicMode, NvccPhase,
+    OrderedDriverItem, ParsedCommand, SourceInputKind, TargetArch, expand_response_args_in_cwd,
+    hash128_bytes, hash128_domain, join_cwd_preserving_curdir, parse_argv, parse_cli,
+    parse_driver_command_with_env_and_cwd,
 };
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -42,6 +43,398 @@ impl Drop for TempDir {
 
 fn sv(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| (*s).to_string()).collect()
+}
+
+// Short, unquoted command lines for the option and phase matrices below.
+fn command(line: &str) -> Result<ParsedCommand, CliError> {
+    let argv: Vec<_> = line.split_ascii_whitespace().map(String::from).collect();
+    parse_argv(&argv)
+}
+
+#[test]
+fn host_drivers_reject_foreign_compiler_probes() {
+    let reject = |flags: &[&str]| {
+        for driver in ["gcc", "g++", "clang", "clang++", "gpucc-ng"] {
+            let argv = [&[driver][..], flags, &["-c", "probe.c", "-o", "probe.o"]].concat();
+            assert_eq!(
+                parse_argv(&sv(&argv)).unwrap_err(),
+                CliError::UnrecognizedOption {
+                    option: flags[0].to_string(),
+                },
+                "{argv:?}"
+            );
+        }
+    };
+
+    // Reject the flag itself, before a separate diagnostic number can become a linker input.
+    for (action, code) in [
+        ("error", "10006"),
+        ("error", "10148"),
+        ("disable", "269"),
+        ("disable", "1478"),
+        ("warn", "42"),
+        ("warning", "42"),
+        ("remark", "1"),
+        ("once", "2"),
+        ("enable", "3"),
+        ("suppress", "181"),
+    ] {
+        for prefix in ["-diag-", "-diag_", "--diag-", "--diag_"] {
+            let flag = format!("{prefix}{action}");
+            reject(&[&flag, code]);
+            reject(&[&format!("{flag}={code}")]);
+        }
+    }
+    for flag in [
+        "-wd181,381",
+        "-we123",
+        "-ww4,5,6",
+        "-wr7",
+        "-qopenmp",
+        "-qno-openmp",
+        "-ipo",
+        "-no-ipo",
+        "-intel-extensions",
+        "-no-intel-extensions",
+        "-Minform=warn",
+        "-Minfo",
+        "-Minfo=all",
+        "-silent",
+        "-noswitcherror",
+        "-qhalt=e",
+        "-qflag=w:w",
+        "-errwarn=%all",
+        "-errtags=yes",
+    ] {
+        reject(&[flag]);
+    }
+}
+
+#[test]
+fn host_warning_options_and_foreign_flag_near_misses_are_untouched() {
+    for driver in ["gcc", "g++", "clang", "clang++"] {
+        for flag in [
+            "-w",
+            "-Wall",
+            "-Werror",
+            "-Wextra",
+            "-Wwrite-strings",
+            "-fopenmp",
+            "-wd",
+            "-wd,",
+            "-we1,,2",
+            "-we1x",
+            "-ww=1",
+            "-wr1,a",
+            "-wd１２",
+            "-diag-errors",
+            "--diag_warn_again=42",
+            "-qhalt",
+        ] {
+            parse_argv(&sv(&[driver, flag, "-c", "probe.c", "-o", "probe.o"]))
+                .unwrap_or_else(|e| panic!("{driver} {flag}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn nvcc_diagnostic_numbers_are_not_positional_inputs() {
+    let cmd = parse_argv(&sv(&[
+        "nvcc",
+        "--forward-unknown-to-host-compiler",
+        "-qopenmp",
+        "--diag-suppress",
+        "181",
+        "-diag-suppress=181,381",
+        "--diag_error",
+        "20012",
+        "-diag-error",
+        "42",
+        "--diag-warn",
+        "123",
+        "-Xcompiler",
+        "-diag-error,10006",
+        "-Xcudafe",
+        "--diag_suppress=181",
+        "-c",
+        "kernel.cu",
+        "-o",
+        "kernel.o",
+    ]))
+    .unwrap();
+    assert_eq!(cmd.inputs, [PathBuf::from("kernel.cu")]);
+    assert_eq!(cmd.cudafe_args, ["--diag_suppress=181"]);
+    assert_eq!(cmd.host_compiler_args, ["-diag-error", "10006", "-qopenmp"]);
+}
+
+#[test]
+fn nvcc_diagnostics_require_an_operand_within_the_current_segment() {
+    let env = DriverEnv {
+        nix_cflags_compile: Some("-I/nix/inc".into()),
+        ..DriverEnv::default()
+    };
+    for flag in [
+        "--diag-suppress",
+        "-diag_suppress",
+        "--diag_error",
+        "-diag-warn",
+    ] {
+        let argv = sv(&["nvcc", flag]);
+        let expected = CliError::MissingFlagValue { flag: flag.into() };
+        assert_eq!(parse_argv(&argv).unwrap_err(), expected);
+        assert_eq!(
+            parse_driver_command_with_env_and_cwd(&argv, &env, None).unwrap_err(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn depfile_options_are_not_pgi_probes_or_positional_inputs() {
+    for driver in ["gcc", "clang"] {
+        for mode in ["-M", "-MM", "-MD", "-MMD"] {
+            let mut argv = sv(&[driver, mode, "-MP", "-MFinfo.d", "-MTinfo", "-MQinfo.o"]);
+            let dep_only = matches!(mode, "-M" | "-MM");
+            argv.push(if dep_only { "-MG" } else { "-c" }.into());
+            argv.extend(sv(&["a.c", "-o", "a.o"]));
+            let cmd = parse_argv(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            assert_eq!(cmd.inputs, [PathBuf::from("a.c")]);
+            assert_eq!(cmd.depfile.preprocess_only, dep_only);
+            assert!(cmd.depfile.enabled && cmd.depfile.phony_targets);
+            assert_eq!(
+                cmd.depfile.output_file.as_deref(),
+                Some(Path::new("info.d"))
+            );
+            assert_eq!(
+                cmd.depfile.targets,
+                [
+                    DepTarget::LiteralMt("info".into()),
+                    DepTarget::QuotedMq("info.o".into()),
+                ]
+            );
+        }
+    }
+}
+
+#[test]
+fn wrapper_and_forwarded_options_do_not_add_driver_inputs() {
+    let mut env = DriverEnv {
+        nix_cflags_compile_before: Some("-I/nix/inc -isystem /nix/sys".into()),
+        nix_cflags_compile: Some("-I/nix/inc -Wl,-rpath,/run/lib -w".into()),
+        nix_ldflags_before: Some("-L/nix/lib -rpath /nix/lib".into()),
+        nix_ldflags: Some("-L /nix/lib -Wl,-rpath,/run/lib".into()),
+        ..DriverEnv::default()
+    };
+    let argv = sv(&[
+        "gcc", "-c", "-c", "-MT", "info.o", "-MD", "-MF", "info.d", "-oout.o", "a.c", "-o", "a.o",
+    ]);
+    let DriverParseOutcome::Command(cmd) =
+        parse_driver_command_with_env_and_cwd(&argv, &env, None).unwrap()
+    else {
+        panic!("expected command");
+    };
+    assert_eq!(cmd.inputs, [PathBuf::from("a.c")]);
+    assert_eq!(cmd.output.as_deref(), Some(Path::new("a.o")));
+    assert_eq!(
+        cmd.depfile.output_file.as_deref(),
+        Some(Path::new("info.d"))
+    );
+    assert_eq!(cmd.depfile.targets, [DepTarget::LiteralMt("info.o".into())]);
+    assert_eq!(cmd.include_dirs.len(), 3);
+    assert_eq!(cmd.hosted.rpaths, ["/nix/lib", "/run/lib", "/run/lib"]);
+
+    env.nix_cflags_compile = Some("-diag-error 10006".into());
+    assert_eq!(
+        parse_driver_command_with_env_and_cwd(&argv, &env, None).unwrap_err(),
+        CliError::UnrecognizedOption {
+            option: "-diag-error".into()
+        }
+    );
+    let argv = sv(&["nvcc", "-c", "k.cu", "-o", "k.o"]);
+    let DriverParseOutcome::Command(cmd) =
+        parse_driver_command_with_env_and_cwd(&argv, &env, None).unwrap()
+    else {
+        panic!("expected command");
+    };
+    assert_eq!(cmd.inputs, [PathBuf::from("k.cu")]);
+}
+
+#[test]
+fn split_option_operands_do_not_become_extra_inputs() {
+    for flags in [
+        "gcc -dumpdir obj/ -dumpbase a.c -dumpbase-ext .c",
+        "gcc -iprefix /inc/ -iwithprefixbefore sub",
+        "clang -resource-dir /res -Xclang -dependency-file -Xclang a.d",
+        "clang -MJ record.json",
+        "nvcc -arch compute_90 --gpu-code sm_90 --split-compile 2",
+        "nvcc -cudart static --cudadevrt static --default-stream per-thread",
+        "nvcc -Werror all-warnings -maxrregcount 64",
+        "nvcc -Werror reorder,conversion",
+    ] {
+        let cmd =
+            command(&format!("{flags} -c a.c -o a.o")).unwrap_or_else(|e| panic!("{flags}: {e}"));
+        assert_eq!(cmd.inputs, [PathBuf::from("a.c")]);
+    }
+    let bare = command("nvcc --forward-unknown-opts -O -c -Werror k.cu -o k.o").unwrap();
+    assert!(bare.compile_only);
+    assert_eq!(bare.inputs, [PathBuf::from("k.cu")]);
+    assert_eq!(bare.host_compiler_args, ["-O", "-Werror"]);
+    let split = command("nvcc --forward-unknown-opts -O 3 -m 64 a.cu").unwrap();
+    let joined = command("nvcc --forward-unknown-opts -O3 -m64 a.cu").unwrap();
+    assert_eq!(split.abi_flags_digest(), joined.abi_flags_digest());
+    assert_eq!(split.host_compiler_args, joined.host_compiler_args);
+    let cmd = command(
+        "nvcc --generate-dependencies-with-compile --dependency-output k.d \
+         --dependency-target-name k.o -dc k.cu -o k.o",
+    )
+    .unwrap();
+    assert_eq!(cmd.inputs, [PathBuf::from("k.cu")]);
+    assert!(cmd.depfile.enabled && !cmd.depfile.preprocess_only);
+    assert_eq!(cmd.depfile.output_file.as_deref(), Some(Path::new("k.d")));
+    assert_eq!(cmd.depfile.targets, [DepTarget::LiteralMt("k.o".into())]);
+}
+
+#[test]
+fn final_driver_mode_controls_diagnostic_consumption_throughout() {
+    let cmd = command("gcc --driver-mode=gcc -diag-error 10006 --driver-mode=nvcc -c k.cu -o k.o")
+        .unwrap();
+    assert_eq!(cmd.persona, DriverPersona::Nvcc);
+    assert_eq!(cmd.inputs, [PathBuf::from("k.cu")]);
+    assert_eq!(
+        command("nvcc --driver-mode=nvcc -diag-error 10006 --driver-mode=gcc").unwrap_err(),
+        CliError::UnrecognizedOption {
+            option: "-diag-error".into()
+        }
+    );
+}
+
+#[test]
+fn non_link_phases_reject_one_output_for_multiple_files() {
+    for argv in [
+        ["gcc", "-c", "a.c", "b.c", "-o", "out.o"],
+        ["gcc", "-S", "a.c", "b.c", "-o", "out.s"],
+        ["gcc", "-E", "a.c", "b.c", "-o", "out.i"],
+        ["gcc", "-E", "a.c", "b.c", "-o", "-"],
+        ["gcc", "-c", "bogus_arg", "a.c", "-o", "out.o"],
+        ["gcc", "-c", "__cmake_determine_cuda", "a.c", "-o", "out.o"],
+        ["clang++", "-c", "-o", "out.o", "a.cpp", "b.o"],
+        ["g++", "-c", "-oout.o", "--", "a.o", "b.o"],
+        ["nvcc", "-dc", "a.cu", "b.cu", "-o", "out.o"],
+    ] {
+        let err = parse_argv(&sv(&argv)).unwrap_err();
+        assert_eq!(
+            err,
+            CliError::CannotSpecifyOutputWithMultipleFiles,
+            "{argv:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "cannot specify '-o' with '-c', '-S' or '-E' with multiple files",
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn multiple_files_without_a_shared_output_or_when_linking_are_valid() {
+    for argv in [
+        &["gcc", "-c", "a.c", "b.c"][..],
+        &["gcc", "a.c", "b.c", "-o", "app"],
+        &["nvcc", "-dlink", "a.o", "b.o", "-o", "link.o"],
+        &["nvcc", "-c", "__cmake_determine_cuda", "k.cu", "-o", "k.o"],
+        &[
+            "gcc",
+            "-c",
+            "a.c",
+            "--start-group",
+            "-lfoo",
+            "--end-group",
+            "-Tfoo.ld",
+            "-o",
+            "a.o",
+        ],
+    ] {
+        parse_argv(&sv(argv)).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+    }
+}
+
+#[test]
+fn dependency_and_syntax_only_output_rules_follow_the_driver() {
+    for line in [
+        "gcc -M -MF foo.d -o foo.i a.c",
+        "gcc -M a.c b.c",
+        "gcc -MD -c a.c -o a.o",
+        "gcc -fsyntax-only a.c b.c",
+        "gcc -fsyntax-only a.c b.c -o /dev/null",
+        "clang -c -fsyntax-only a.c b.c -o /dev/null",
+        "clang++ -S -fsyntax-only a.cpp b.cpp -o /dev/null",
+        "gcc -Wl,ld-only.o -Xlinker more.o -c a.c -o a.o",
+    ] {
+        command(line).unwrap_or_else(|e| panic!("{line}: {e}"));
+    }
+    for mode in ["-M", "-MM"] {
+        for driver in ["gcc", "g++", "gpucc-ng"] {
+            let cmd = command(&format!("{driver} {mode} a.c b.c -o all.d")).unwrap();
+            assert!(cmd.preprocess_only && cmd.depfile.preprocess_only);
+        }
+    }
+    for flags in [
+        "gcc -E -M",
+        "gcc -MM -c",
+        "gcc -c -fsyntax-only",
+        "clang -M",
+        "nvcc -MM",
+    ] {
+        let line = format!("{flags} a.c b.c -o out");
+        assert_eq!(
+            command(&line).unwrap_err(),
+            CliError::CannotSpecifyOutputWithMultipleFiles,
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn nvcc_device_outputs_are_per_input_unless_device_linking() {
+    for flags in [
+        "-dc",
+        "-objtemp -dc",
+        "-odir tmp -dc",
+        "-opt-info=inline -dc",
+    ] {
+        let cmd = command(&format!("nvcc {flags} a.cu b.cu")).unwrap();
+        assert_eq!(cmd.output, None);
+        assert_eq!(cmd.inputs.len(), 2);
+    }
+    for flags in [
+        "nvcc -ptx",
+        "nvcc --ptx",
+        "nvcc -fatbin",
+        "nvcc --fatbin",
+        "nvcc -cubin",
+        "nvcc --cubin",
+        "nvcc -ptx -dlink",
+        "nvcc -dlink -ptx",
+        "clang++ --cuda-device-only",
+    ] {
+        command(&format!("{flags} a.cu b.cu")).unwrap();
+        command(&format!("{flags} a.cu -o out")).unwrap();
+        let line = format!("{flags} a.cu b.cu -o out");
+        assert_eq!(
+            command(&line).unwrap_err(),
+            CliError::CannotSpecifyOutputWithMultipleFiles,
+            "{line}"
+        );
+    }
+    for flags in [
+        "-dlink -cubin",
+        "-fatbin --device-link",
+        "--device-link --fatbin",
+        "--cubin -dlink",
+    ] {
+        let cmd = command(&format!("nvcc {flags} a.o b.o --output-file=linked")).unwrap();
+        assert_eq!(cmd.nvcc_phase, NvccPhase::DeviceLink);
+    }
 }
 
 #[test]
