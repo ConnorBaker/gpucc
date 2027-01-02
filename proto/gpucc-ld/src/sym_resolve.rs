@@ -318,9 +318,9 @@ pub fn segmented_reduce_candidates(candidates: Vec<SymCandidate<'_>>) -> Vec<Res
     entries
 }
 
-/// The ordinary object contribution is monotone. Only definitions in COMDAT groups,
-/// weak references from discardable sections, and references awaiting a default
-/// version can disappear. Keep those rows by ID, not by a borrow across `.a` appends.
+/// The ordinary object contribution is monotone. Only definitions in COMDAT groups
+/// and weak references from discardable sections can disappear. Keep those
+/// rows by ID, not by a borrow across `.a` appends.
 struct Folded {
     permanent: SymResolution,
     conditional: Vec<u32>,
@@ -334,21 +334,10 @@ impl Folded {
         }
     }
 
-    fn resolution(
-        &self,
-        name: &str,
-        store: &ColumnarStore,
-        active: &ActiveInputs,
-    ) -> SymResolution {
+    fn resolution(&self, store: &ColumnarStore, active: &ActiveInputs) -> SymResolution {
         let mut result = self.permanent;
-        // A live foo@@VER already satisfies foo@VER references. Suppress only
-        // those references, never independent definitions of the qualified name.
-        let redirected = !self.conditional.is_empty() && active.live_default(store, name).is_some();
         for &id in &self.conditional {
             let si = id as usize;
-            if redirected && store.syms.st_shndx[si] == SHN_UNDEF {
-                continue;
-            }
             if active.visible(store, si) {
                 result = result.join(&object_candidate(store, si));
             }
@@ -460,7 +449,7 @@ struct ActiveInputs {
     // COMDAT winner can remove one or all of these references.
     sym_referenced: Vec<u32>,
     defaults: FxHashMap<String, Vec<u32>>,
-    qualified_refs: Vec<u32>,
+    qualified: Vec<u32>,
 }
 
 impl ActiveInputs {
@@ -511,12 +500,18 @@ impl ActiveInputs {
             .find(|&si| self.visible(store, si))
     }
 
+    // Only after the fixed point: foo@@V defines both foo and foo@V. A
+    // second definition of foo@V competes in that same lattice (including
+    // duplicate-strong detection); foo@OTHER retains its own namespace.
     fn bind_versions(&self, store: &mut ColumnarStore) {
-        for &id in &self.qualified_refs {
+        for &id in &self.qualified {
             let si = id as usize;
             if let Some(di) = self.live_default(store, &store.syms.name[si]) {
                 store.syms.name[si] = store.syms.name[di].clone();
                 store.syms.name_hash_128[si] = store.syms.name_hash_128[di];
+                if let Some(version) = store.sym_versions.get_mut(&id) {
+                    version.is_default = true;
+                }
             }
         }
     }
@@ -547,7 +542,7 @@ impl ActiveInputs {
 
         for part in &mut parts {
             self.new_demands.append(&mut part.strong_refs);
-            self.qualified_refs.append(&mut part.qualified_refs);
+            self.qualified.append(&mut part.qualified);
             for &id in &part.defaults {
                 if !self.visible(store, id as usize) {
                     continue;
@@ -582,9 +577,8 @@ impl ActiveInputs {
                 };
                 if store.syms.sec_id[si].is_some_and(|s| self.comdats.grouped[s as usize])
                     || (store.syms.st_shndx[si] == SHN_UNDEF
-                        && (name.contains('@')
-                            || (store.syms.st_bind[si] == STB_WEAK
-                                && !self.comdats.winners.is_empty())))
+                        && store.syms.st_bind[si] == STB_WEAK
+                        && !self.comdats.winners.is_empty())
                 {
                     value.conditional.push(id);
                 } else {
@@ -610,7 +604,7 @@ impl ActiveInputs {
 struct Partition {
     rows: [Vec<u32>; SHARDS],
     defaults: Vec<u32>,
-    qualified_refs: Vec<u32>,
+    qualified: Vec<u32>,
     strong_refs: Vec<u32>,
 }
 
@@ -619,7 +613,7 @@ impl Partition {
         let mut part = Self {
             rows: std::array::from_fn(|_| Vec::new()),
             defaults: Vec::new(),
-            qualified_refs: Vec::new(),
+            qualified: Vec::new(),
             strong_refs: Vec::new(),
         };
         for &obj in objects {
@@ -629,13 +623,14 @@ impl Partition {
                 if store.syms.st_bind[si] == STB_LOCAL || store.syms.name[si].is_empty() {
                     continue;
                 }
-                if store.syms.st_shndx[si] == SHN_UNDEF {
-                    if archive_stage && store.syms.st_bind[si] != STB_WEAK {
-                        part.strong_refs.push(id);
-                    }
-                    if split_versioned_name(&store.syms.name[si]).is_some() {
-                        part.qualified_refs.push(id);
-                    }
+                if archive_stage
+                    && store.syms.st_shndx[si] == SHN_UNDEF
+                    && store.syms.st_bind[si] != STB_WEAK
+                {
+                    part.strong_refs.push(id);
+                }
+                if split_versioned_name(&store.syms.name[si]).is_some() {
+                    part.qualified.push(id);
                 }
                 if !store.sym_versions.is_empty()
                     && store.sym_versions.get(&id).is_some_and(|v| v.is_default)
@@ -664,9 +659,15 @@ fn demanded_member(
 ) -> Option<(u32, u32)> {
     let first = &store.lazy_archive_syms[offers[0]];
     let name = &first.name;
+    // Also covers -e, -u / EXTERN and -init / -fini: unlike input .symtab
+    // references these roots have no row ID in the shard. Recheck after
+    // every COMDAT displacement, never permanently erase the demand.
+    if active.live_default(store, name).is_some() {
+        return None;
+    }
     let resolution = shards[shard(first.name_hash_128)]
         .get(name)
-        .map_or(SymResolution::Bottom, |v| v.resolution(name, store, active));
+        .map_or(SymResolution::Bottom, |v| v.resolution(store, active));
     match resolution {
         SymResolution::Undefined { .. } => (),
         SymResolution::Bottom | SymResolution::WeakUndefined { .. } if init_fini.contains(name) => {
@@ -759,7 +760,6 @@ fn resolve_active<'a>(
             || name.is_empty()
             || !store.objs.active[syms.obj_id[si] as usize]
             || !active.visible(store, si)
-            || (syms.st_shndx[si] == SHN_UNDEF && active.live_default(store, name).is_some())
         {
             continue;
         }
@@ -1035,11 +1035,15 @@ pub(crate) fn resolve_symbols_with_backend(
     }
 
     drop(shards);
+    active.bind_versions(store);
     let mut entries = resolve_active(
         backend,
         store,
         &active,
-        roots.iter().map(String::as_str),
+        roots
+            .iter()
+            .map(String::as_str)
+            .filter(|name| active.live_default(store, name).is_none()),
         &shared,
     )?;
     sort_symbols(&mut entries);
@@ -1063,8 +1067,14 @@ pub(crate) fn resolve_symbols_with_backend(
         by_name.insert(sym.name.clone(), idx);
     }
 
-    // Relocation and export planning look up references by their bound name.
-    active.bind_versions(store);
+    // Named roots are still looked up by their original spelling during GC
+    // and layout. Alias their lookup, not the output symbol or .dynsym row.
+    for name in roots.iter().chain(&init_fini) {
+        if let Some(di) = active.live_default(store, name) {
+            let idx = by_name[&store.syms.name[di]];
+            by_name.insert(name.clone(), idx);
+        }
+    }
     Ok(GlobalSymTable {
         entries,
         by_name,

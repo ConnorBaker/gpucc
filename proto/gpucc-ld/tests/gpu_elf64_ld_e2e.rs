@@ -348,6 +348,9 @@ fn elf64_images_and_execution() {
     if let Some(root) = env::var_os("GPUCC_LD_E2E_DIR") {
         let cpu = SelectionEnv::from_process_env().forbids_vulkan().is_some();
         println!("{}", backend.describe());
+        if let Some(reason) = SelectionEnv::from_process_env().forbids_vulkan() {
+            assert!(backend.cpu_reason().unwrap().contains(reason));
+        }
         assert_eq!(backend.is_vulkan(), !cpu, "{}", backend.describe());
         if let Some(probe) = backend.vulkan_device() {
             let expected = if env::var("GPUCC_VK_TRANSPORT").as_deref() == Ok("staged")
@@ -546,22 +549,22 @@ fn elf64_link_throughput() {
 }
 
 #[test]
-fn ordered_overlaps_and_wide_prel32_do_not_exclude_neighboring_wave_sites() {
+fn ordered_overlaps_do_not_exclude_neighboring_wave_sites() {
     let mut obj = ObjBuilder::aarch64();
     let sec = obj.sec(".text", RX, 16, &[0xff; 32]);
     let sym = obj.def("_start", STB_GLOBAL, STT_FUNC, sec, 0, 32);
-    // Unsorted: two overlapping sites need ordered writes, then a PREL32
-    // outside the wave's signed-only domain, then two ordinary wave sites.
+    // Unsorted: two overlapping sites need ordered writes, then the signed
+    // PREL32 lower limit (same bits as +2^31), then two other wave sites.
     obj.reloc(sec, 8, sym, R_AARCH64_ABS64, 0);
     obj.reloc(sec, 12, sym, R_AARCH64_ABS32, 1);
-    obj.reloc(sec, 4, sym, R_AARCH64_PREL32, 0x8000_0004);
+    obj.reloc(sec, 4, sym, R_AARCH64_PREL32, -0x8000_0000 + 4);
     obj.reloc(sec, 20, sym, R_AARCH64_PREL64, -16);
     obj.reloc(sec, 0, sym, R_AARCH64_ABS32, 8);
     let inputs = [MappedInput::from_vec("composed.o", obj.build())];
     let config = LinkerConfig::default();
     let cpu = HybridBackend::cpu_only(Default::default());
     let got = link_mapped_inputs_with_backend(&inputs, &config, default_backend()).unwrap();
-    assert_eq!(got.stats.wave_relocs, 2);
+    assert_eq!(got.stats.wave_relocs, 3);
     let expected = link_mapped_inputs_with_backend(&inputs, &config, &cpu).unwrap();
     assert_eq!(got.bytes, expected.bytes);
     let elf = Elf::parse(&got.bytes);
@@ -571,6 +574,23 @@ fn ordered_overlaps_and_wide_prel32_do_not_exclude_neighboring_wave_sites() {
     assert_eq!(elf.u32_at(p + 8), p as u32);
     assert_eq!(elf.u32_at(p + 12), (p + 1) as u32);
     assert_eq!(elf.u64_at(p + 20), (-36_i64) as u64);
+    // GNU ld and AAELF64 check PREL32 as signed, unlike ABS32. Verify
+    // both the resident and the ordered (overlapping) evaluator reject +2^31.
+    obj.secs[sec].relocs[2].addend = 0x8000_0004;
+    for ordered in [false, true] {
+        if ordered {
+            obj.reloc(sec, 4, sym, R_AARCH64_ABS32, 0);
+        }
+        let bad = [MappedInput::from_vec("overflow.o", obj.build())];
+        assert!(matches!(
+            link_mapped_inputs_with_backend(&bad, &config, default_backend()),
+            Err(LinkError::RelocOverflow {
+                offset: 4,
+                r_type: R_AARCH64_PREL32,
+                ..
+            })
+        ));
+    }
 }
 
 #[test]
@@ -599,5 +619,358 @@ fn zero_fill_above_four_gib_and_relocation_diagnostics() {
             r_type: R_X86_64_PC32,
             ..
         })
+    ));
+}
+
+#[test]
+fn weak_arm_relas_keep_place_and_page_at_low_and_high_vmas() {
+    let mut obj = ObjBuilder::aarch64();
+    let code = instructions(
+        Arch::AArch64,
+        &[
+            0x9000_0000,
+            0x9000_0001,
+            0x9400_0000,
+            0x9400_0000,
+            0x1400_0000,
+            0x1400_0000,
+        ],
+        &[],
+    );
+    let text = obj.sec(".text", RX, 4, &code);
+    obj.def("_start", STB_GLOBAL, STT_FUNC, text, 0, 24);
+    let data = obj.sec(".data", RW, 8, &[0; 32]);
+    let w = obj.undef("w", STB_WEAK);
+    obj.set_visibility(w, STV_HIDDEN);
+    for (i, (kind, a)) in [
+        (R_AARCH64_ADR_PREL_PG_HI21, -13),
+        (R_AARCH64_ADR_PREL_PG_HI21, 4095),
+        (R_AARCH64_CALL26, 4),
+        (R_AARCH64_CALL26, -8),
+        (R_AARCH64_JUMP26, -8),
+        (R_AARCH64_JUMP26, 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        obj.reloc(text, 4 * i as u64, w, kind, a);
+    }
+    for (off, kind, a) in [
+        (0, R_AARCH64_PREL32, -40),
+        (4, R_AARCH64_PREL32, 40),
+        (8, R_AARCH64_PREL64, -80),
+        (16, R_AARCH64_PREL64, 80),
+        (24, R_AARCH64_ABS64, -3),
+    ] {
+        obj.reloc(data, off, w, kind, a);
+    }
+    let inputs = [MappedInput::from_vec("weak.o", obj.build())];
+    for (output_kind, base_addr) in [
+        (OutputKind::StaticExec, 0x400000),
+        (OutputKind::StaticExec, 0x1_0001_0000),
+        (OutputKind::PieExec, 0),
+    ] {
+        let cfg = LinkerConfig {
+            base_addr,
+            output_kind,
+            ..Default::default()
+        };
+        let out = link_mapped_inputs_with_backend(&inputs, &cfg, default_backend()).unwrap();
+        let elf = Elf::parse(&out.bytes);
+        let p = elf.entry();
+        assert_eq!(elf.u32_at(p), 0xf0ff_ffe0);
+        assert_eq!(elf.u32_at(p + 4), 0x9000_0001);
+        for off in [8, 12, 16, 20] {
+            assert_eq!(elf.u32_at(p + off), 0xd503_201f);
+        }
+        let p = elf.sec(".data").unwrap().addr;
+        assert_eq!(elf.u32_at(p), (-40i32) as u32);
+        assert_eq!(elf.u32_at(p + 4), 40);
+        assert_eq!(elf.u64_at(p + 8), (-80i64) as u64);
+        assert_eq!(elf.u64_at(p + 16), 80);
+        assert_eq!(elf.u64_at(p + 24), (-3i64) as u64);
+        assert_eq!(out.stats.wave_relocs, 11);
+    }
+}
+
+#[test]
+fn weak_x86_pc32_and_plt32_check_signed_displacements_after_elf64_wrap() {
+    for kind in [R_X86_64_PC32, R_X86_64_PLT32] {
+        for addend in [-12, 4] {
+            let mut obj = ObjBuilder::x86_64();
+            let text = obj.sec(".text", RX, 4, &[0xe8, 0, 0, 0, 0]);
+            obj.def("_start", STB_GLOBAL, STT_FUNC, text, 0, 5);
+            let w = obj.undef("w", STB_WEAK);
+            obj.reloc(text, 1, w, kind, addend);
+            let inputs = [MappedInput::from_vec("weak.o", obj.build())];
+            let link = |base_addr| {
+                link_mapped_inputs_with_backend(
+                    &inputs,
+                    &LinkerConfig {
+                        base_addr,
+                        ..Default::default()
+                    },
+                    default_backend(),
+                )
+            };
+            for base in [0x400000, 0xffff_ffff_9000_0000] {
+                let elf = Elf::parse(&link(base).unwrap().bytes);
+                assert_eq!(
+                    elf.u32_at(elf.entry() + 1),
+                    (addend - elf.entry() as i64 - 1) as u32
+                );
+            }
+            assert!(matches!(
+                link(0x1_0001_0000),
+                Err(LinkError::RelocOverflow { offset: 1, r_type, .. }) if r_type == kind
+            ));
+        }
+    }
+}
+
+#[test]
+fn versioned_roots_stop_extracting_when_the_default_arrives() {
+    let build = |name: &str, alias: &str| {
+        let mut obj = ObjBuilder::x86_64();
+        let t = obj.sec(".text", RX, 8, &[0xc3]);
+        obj.def(name, STB_GLOBAL, STT_FUNC, t, 0, 1);
+        obj.def(alias, STB_GLOBAL, STT_FUNC, t, 0, 1);
+        obj.build()
+    };
+    let start = build("_start", "start");
+    let default = build("api@@V2", "new");
+    let compat = build("api@V1", "old");
+    let duplicate = build("api@V2", "wrong");
+    let inputs = [
+        MappedInput::from_vec("start.o", start.clone()),
+        MappedInput::from_vec(
+            "lib.a",
+            archive(&[default.clone(), compat, duplicate.clone()]),
+        ),
+    ];
+    let mut cfg = LinkerConfig {
+        gc_sections: true,
+        undefined_symbols: vec!["api@V2".into(), "api@V1".into()],
+        ..Default::default()
+    };
+    for entry in ["_start", "api@V2"] {
+        cfg.entry_symbol = entry.into();
+        let out = link_mapped_inputs_with_backend(&inputs, &cfg, default_backend()).unwrap();
+        assert_eq!(out.stats.extracted_archive_members, 2);
+        let elf = Elf::parse(&out.bytes);
+        assert_eq!(
+            elf.entry(),
+            elf.sym(if entry == "_start" { "_start" } else { "new" })
+                .value
+        );
+        assert_eq!(elf.sym("api@@V2").value, elf.sym("new").value);
+        assert_eq!(elf.sym("api@V1").value, elf.sym("old").value);
+        assert!(elf.try_sym("api@V2").is_none() && elf.try_sym("wrong").is_none());
+    }
+    let inputs = [
+        MappedInput::from_vec("start.o", start),
+        MappedInput::from_vec("first.o", default),
+        MappedInput::from_vec("second.o", duplicate),
+    ];
+    assert!(
+        matches!(link_mapped_inputs_with_backend(&inputs, &LinkerConfig::default(), default_backend()),
+        Err(LinkError::DuplicateSymbol {first_obj, second_obj, ..}) if first_obj == "first.o" && second_obj == "second.o")
+    );
+}
+
+#[test]
+fn only_nobits_still_scatters_headers() {
+    let mut obj = ObjBuilder::aarch64();
+    let bss = obj.nobits(".bss", RW, 1 << 32, (1 << 33) + 5);
+    obj.def("_start", STB_GLOBAL, STT_OBJECT, bss, 0, 8);
+    let inputs = [MappedInput::from_vec("zero.o", obj.build())];
+    let out = link_mapped_inputs_with_backend(&inputs, &LinkerConfig::default(), default_backend())
+        .unwrap();
+    let elf = Elf::parse(&out.bytes);
+    assert_eq!(elf.entry(), 1u64 << 32);
+    assert!(out.bytes.len() < 65536);
+    assert_eq!(elf.sec(".bss").unwrap().size, (1 << 33) + 5);
+    let segment = elf.load_of(elf.entry());
+    assert!(segment.filesz < 65536 && segment.memsz > 1 << 33);
+}
+
+#[test]
+fn split_patch_and_diagnostic_use_original_section_coordinates() {
+    const SLAB: u64 = 64 << 20;
+    let mut obj = ObjBuilder::x86_64();
+    let text = obj.sec(".text.start", RX, 16, &[]);
+    obj.secs[text].data.resize(SLAB as usize + 27, 0xcc);
+    let sym = obj.def("_start", STB_GLOBAL, STT_FUNC, text, 0, 8);
+    let tail = obj.sec(".text.tail", RX, 8, &[0x55; 5]);
+    obj.def("tail", STB_GLOBAL, STT_FUNC, tail, 0, 5);
+    // Not sorted in the ELF. The ABS64 straddles the nominal 64 MiB edge.
+    obj.reloc(text, SLAB + 11, sym, R_X86_64_PC32, -4);
+    obj.reloc(text, SLAB - 3, sym, R_X86_64_64, 7);
+    obj.reloc(text, 3, sym, R_X86_64_64, 1);
+    let link = |obj: &ObjBuilder| {
+        link_mapped_inputs_with_backend(
+            &[MappedInput::from_vec("split.o", obj.build())],
+            &LinkerConfig::default(),
+            default_backend(),
+        )
+    };
+    {
+        let out = link(&obj).unwrap();
+        let elf = Elf::parse(&out.bytes);
+        let p = elf.entry();
+        assert_eq!(out.stats.wave_relocs, 3);
+        assert_eq!(elf.u64_at(p + 3), p + 1);
+        assert_eq!(elf.u64_at(p + SLAB - 3), p + 7);
+        assert_eq!(elf.u32_at(p + SLAB + 11), (-(SLAB as i64) - 15) as u32);
+        assert_eq!(elf.u32_at(p + SLAB + 23), 0xcccc_cccc);
+        assert_eq!(elf.u32_at(elf.sym("tail").value), 0x5555_5555);
+    }
+    obj.secs[text].relocs[0].addend = -(1 << 31);
+    let Err(err) = link(&obj) else {
+        panic!("overflow accepted")
+    };
+    assert!(
+        err.to_string()
+            .contains("split.o(.text.start+0x400000b, type 2): signed 32-bit overflow"),
+        "{err}"
+    );
+}
+
+#[test]
+fn weak_plt_veneer_preserves_each_branch_addend() {
+    let mut obj = ObjBuilder::aarch64();
+    let text = obj.sec(
+        ".text",
+        RX,
+        4096,
+        &instructions(Arch::AArch64, &[0x9400_0000, 0x1400_0000], &[]),
+    );
+    obj.def("_start", STB_GLOBAL, STT_FUNC, text, 0, 8);
+    let w = obj.undef("w", STB_WEAK);
+    obj.reloc(text, 0, w, R_AARCH64_CALL26, 4);
+    obj.reloc(text, 4, w, R_AARCH64_JUMP26, -8);
+    let inputs = [MappedInput::from_vec("plt.o", obj.build())];
+    let cfg = LinkerConfig {
+        output_kind: OutputKind::PieExec,
+        veneer_range_bytes: 64,
+        ..Default::default()
+    };
+    let out = link_mapped_inputs_with_backend(&inputs, &cfg, default_backend()).unwrap();
+    let elf = Elf::parse(&out.bytes);
+    assert_eq!(out.stats.plt_entries, 1);
+    assert_eq!(out.stats.veneers_inserted, 2);
+    let plt = gpucc_ld::dynlink::plt_slot_vma(Arch::AArch64, elf.sec(".plt").unwrap().addr, 0);
+    for (p, target) in [(elf.entry(), plt + 4), (elf.entry() + 4, plt - 8)] {
+        let displacement = ((elf.u32_at(p) << 6) as i32 >> 4) as i64;
+        let veneer = p.wrapping_add_signed(displacement);
+        let mut expected = [0; 16];
+        gpucc_ld::dynlink::encode_aarch64_veneer(veneer, target, &mut expected).unwrap();
+        assert_eq!(&elf.bytes[elf.file_off(veneer)..][..16], &expected);
+    }
+}
+
+#[test]
+fn delayed_archive_rows_resolve_by_object_not_wave_order() {
+    use gpucc_ld::SymResolution::*;
+    use gpucc_ld::{ingest::ingest_mapped_inputs, sym_resolve::resolve_symbols_with_policy};
+    let build = |name: &str, next: &str, value| {
+        let mut obj = ObjBuilder::x86_64();
+        let t = obj.sec(".text", RX, 8, &[0; 16]);
+        obj.def(name, STB_GLOBAL, STT_FUNC, t, 0, 1);
+        obj.undef(next, STB_GLOBAL);
+        obj.undef("missing", STB_GLOBAL);
+        for _ in 0..2 {
+            obj.def("duplicate", STB_GLOBAL, STT_FUNC, t, value, 1);
+        }
+        obj.def("weak", STB_WEAK, STT_FUNC, t, 12, 1);
+        obj.def("weak", STB_WEAK, STT_FUNC, t, value, 1);
+        obj.build()
+    };
+    // beta (obj 1) materializes after alpha (obj 2) and after the eager
+    // object (obj 3). Identical rows are idempotent, even for strong defs.
+    let mut start = ObjBuilder::x86_64();
+    let t = start.sec(".text", RX, 4, &[0xc3]);
+    start.def("_start", STB_GLOBAL, STT_FUNC, t, 0, 1);
+    start.undef("alpha", STB_GLOBAL);
+    let inputs = [
+        MappedInput::from_vec("main.o", start.build()),
+        MappedInput::from_vec(
+            "lazy.a",
+            archive(&[build("beta", "missing", 7), build("alpha", "beta", 4)]),
+        ),
+        MappedInput::from_vec("eager.o", build("eager", "missing", 1)),
+        MappedInput::from_vec("min.o", commons(Arch::X86_64, 8, 32)),
+        MappedInput::from_vec("big.o", commons(Arch::X86_64, 16, 1 << 36)),
+        MappedInput::from_vec("aligned.o", commons(Arch::X86_64, 1 << 34, 16)),
+    ];
+    let resolve = |muldefs| {
+        resolve_symbols_with_policy(
+            &mut ingest_mapped_inputs(&inputs).unwrap(),
+            "_start",
+            true,
+            muldefs,
+        )
+    };
+    assert!(
+        matches!(resolve(false), Err(LinkError::DuplicateSymbol { symbol, first_obj, second_obj })
+            if symbol == "duplicate" && first_obj == "lazy.a(0.o)" && second_obj == "lazy.a(1.o)")
+    );
+    let result = resolve(true).unwrap();
+    assert_eq!(result.extracted_archive_members, 2);
+    let get = |name: &str| result.entries[result.by_name[name]].resolution;
+    assert!(matches!(get("duplicate"), StrongDef(d) if d.obj_id == 1 && d.value == 7));
+    assert!(matches!(get("weak"), WeakDef(d) if d.obj_id == 1 && d.value == 7));
+    assert_eq!(get("missing"), Undefined { ref_obj: 1 });
+    assert_eq!(
+        get("cache"),
+        CommonDef {
+            max_size: 1 << 36,
+            max_align: 1 << 34,
+            min_obj: 4
+        }
+    );
+    let lazy = LazyArchiveMember {
+        archive_id: 0,
+        member_id: 2,
+        demanded_by: Some(3),
+    };
+    assert_eq!(
+        lazy.join(&get("missing")),
+        LazyArchiveMember {
+            archive_id: 0,
+            member_id: 2,
+            demanded_by: Some(1)
+        }
+    );
+}
+
+#[test]
+fn high_base_plain_weak_call_policy_does_not_apply_to_data() {
+    let mut obj = ObjBuilder::x86_64();
+    let text = obj.sec(
+        ".text",
+        RX,
+        4,
+        &[0xe8, 0, 0, 0, 0, 0x48, 0x8d, 0x05, 0, 0, 0, 0],
+    );
+    obj.def("_start", STB_GLOBAL, STT_FUNC, text, 0, 12);
+    let w = obj.undef("w", STB_WEAK);
+    let link = |obj: &ObjBuilder| {
+        link_mapped_inputs_with_backend(
+            &[MappedInput::from_vec("weak.o", obj.build())],
+            &LinkerConfig {
+                base_addr: 1 << 32,
+                ..Default::default()
+            },
+            default_backend(),
+        )
+    };
+    obj.reloc(text, 1, w, R_X86_64_PLT32, -4);
+    let elf = Elf::parse(&link(&obj).unwrap().bytes);
+    assert_eq!(elf.u32_at(elf.entry() + 1), 0);
+    obj.reloc(text, 8, w, R_X86_64_PC32, -4);
+    assert!(matches!(
+        link(&obj),
+        Err(LinkError::RelocOverflow { offset: 8, .. })
     ));
 }

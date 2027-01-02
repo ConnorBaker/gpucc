@@ -10,14 +10,13 @@ use crate::elf::*;
 use crate::gc_icf::{GcResult, MergedStringPool};
 use crate::ingest::ColumnarStore;
 use crate::layout::{ChunkPayload, LinkLayout, PlacedChunk};
-use crate::reloc::{RelocContext, apply_relocation, relax_aarch64_tlsdesc_to_le};
+use crate::reloc::{RelocContext, apply_image_relocation, relax_aarch64_tlsdesc_to_le};
 use crate::sym_resolve::GlobalSymTable;
 
 impl Patch<'_> {
     fn span(&self, store: &ColumnarStore) -> (u64, u64) {
         let (start, len) = match self {
-            Self::Rela(ctx) | Self::Desc(ctx) => (ctx.r_offset, ctx.width()),
-            Self::Nop(off) => (*off, 4),
+            Self::Rela { ctx, .. } | Self::Desc(ctx) => (ctx.r_offset, ctx.width()),
             Self::Tls(_, id) => {
                 let off = store.relocs.r_offset[*id as usize];
                 match (store.arch, store.relocs.r_type[*id as usize]) {
@@ -89,6 +88,7 @@ struct ImageRun {
     sections: Vec<LinkSection>,
     payload: Vec<u8>,
     targets: FxHashMap<u64, u32>,
+    weak: Option<u32>,
     names: Vec<u8>,
     symbols: Vec<LinkSymbol>,
     relocs: Vec<LinkReloc>,
@@ -108,19 +108,32 @@ impl ImageRun {
             && align_up(end, pc.align) == pc.vma
     }
 
-    fn push_rela(&mut self, ctx: &RelocContext<'_>, start: u64) {
-        let symbol = *self.targets.entry(ctx.s).or_insert_with(|| {
-            let idx = self.symbols.len() as u32;
-            self.symbols.push(LinkSymbol {
-                name_offset: self.names.len() as u32,
-                name_len: 8,
-                rank: LinkRank::StrongDef,
-                value: ctx.s,
-                ..Default::default()
-            });
-            self.names.extend_from_slice(&ctx.s.to_le_bytes());
-            idx
-        });
+    fn push_rela(&mut self, ctx: &RelocContext<'_>, weak: bool, start: u64) {
+        // Empty name for the unique unbound weak, disjoint even from an
+        // absolute symbol at zero (whose binary name has eight zero bytes).
+        let symbol = if weak {
+            *self.weak.get_or_insert_with(|| {
+                let idx = self.symbols.len() as u32;
+                self.symbols.push(LinkSymbol {
+                    rank: LinkRank::WeakUndefined,
+                    ..Default::default()
+                });
+                idx
+            })
+        } else {
+            *self.targets.entry(ctx.s).or_insert_with(|| {
+                let idx = self.symbols.len() as u32;
+                self.symbols.push(LinkSymbol {
+                    name_offset: self.names.len() as u32,
+                    name_len: 8,
+                    rank: LinkRank::StrongDef,
+                    value: ctx.s,
+                    ..Default::default()
+                });
+                self.names.extend_from_slice(&ctx.s.to_le_bytes());
+                idx
+            })
+        };
         self.relocs.push(LinkReloc {
             section: self.sections.len() as u32 - 1,
             offset: (ctx.r_offset - start) as u32,
@@ -175,7 +188,8 @@ impl ImageRun {
                 };
                 let pos =
                     self.file_offset + (fragment.vma - base_vma) as usize - fragment.start as usize;
-                apply_relocation(&mut out[pos..][..store.secs.data[si].len()], &ctx)?;
+                let weak = self.symbols[r.symbol as usize].rank == LinkRank::WeakUndefined;
+                apply_image_relocation(&mut out[pos..][..store.secs.data[si].len()], ctx, weak)?;
             }
             return Err(LinkError::Wave(format!(
                 "unexpected image diagnostic: {d:?}"
@@ -252,7 +266,7 @@ pub(super) fn scatter_chunks(
             let composed = overlapping_sites(&patches, store);
             for (i, patch) in patches.drain(..).enumerate() {
                 match patch {
-                    Patch::Rela(ctx)
+                    Patch::Rela { ctx, weak }
                         if !composed.get(i).copied().unwrap_or(false)
                             && ctx.wave_supported()
                             && ctx
@@ -260,7 +274,7 @@ pub(super) fn scatter_chunks(
                                 .checked_add(ctx.width())
                                 .is_some_and(|end| end <= pc.size) =>
                     {
-                        eligible.push(ctx);
+                        eligible.push((ctx, weak));
                     }
                     _ => fixups.push((si, pc, patch)),
                 }
@@ -285,7 +299,7 @@ pub(super) fn scatter_chunks(
             None
         };
         if pc.size > SLAB {
-            eligible.sort_unstable_by_key(|ctx| ctx.r_offset);
+            eligible.sort_unstable_by_key(|(ctx, _)| ctx.r_offset);
         }
         let mut relas = &eligible[..];
         let mut start = 0;
@@ -303,8 +317,8 @@ pub(super) fn scatter_chunks(
             let n = if end == pc.size {
                 relas.len()
             } else {
-                let n = relas.partition_point(|ctx| ctx.r_offset + ctx.width() <= end);
-                if let Some(next) = relas.get(n) {
+                let n = relas.partition_point(|(ctx, _)| ctx.r_offset + ctx.width() <= end);
+                if let Some((next, _)) = relas.get(n) {
                     end = end.min(next.r_offset);
                 }
                 n
@@ -341,8 +355,8 @@ pub(super) fn scatter_chunks(
                     layout,
                 )?;
             }
-            for ctx in &relas[..n] {
-                run.push_rela(ctx, start);
+            for (ctx, weak) in &relas[..n] {
+                run.push_rela(ctx, *weak, start);
             }
             relas = &relas[n..];
             start = end;
@@ -355,9 +369,8 @@ pub(super) fn scatter_chunks(
     for (si, pc, patch) in fixups {
         let dst = &mut out[pc.file_offset as usize..][..pc.size as usize];
         match patch {
-            Patch::Rela(ctx) => apply_relocation(dst, &ctx)?,
+            Patch::Rela { ctx, weak } => apply_image_relocation(dst, ctx, weak)?,
             Patch::Desc(ctx) => relax_aarch64_tlsdesc_to_le(dst, &ctx)?,
-            Patch::Nop(off) => write_u32_le(dst, off as usize, 0xd503_201f),
             Patch::Tls(relax, id) => apply_tls_relaxation(
                 dst,
                 relax,

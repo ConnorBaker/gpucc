@@ -472,10 +472,9 @@ pub(crate) fn emit_executable_with_backend(
 /// Policy decisions are made only once, after ICF, merge, EH resizing and
 /// veneer convergence. TLS relaxations can span *several* instructions.
 enum Patch<'a> {
-    Rela(RelocContext<'a>),
+    Rela { ctx: RelocContext<'a>, weak: bool },
     Tls(TlsRelax, u32),
     Desc(RelocContext<'a>),
-    Nop(u64),
 }
 
 fn compute_got_slot_static_value(
@@ -1324,8 +1323,8 @@ fn synthesize(
             for (i, &vtarget) in stubs.iter().enumerate() {
                 let stub_vma = pc.vma + (i as u64) * 16;
                 let target_vma = match vtarget {
-                    VeneerTarget::Plt(plt_idx) => {
-                        plt_slot_vma(layout.arch, layout.plt_vma, plt_idx)
+                    VeneerTarget::Plt { plt_idx, addend } => {
+                        plt_slot_vma(layout.arch, layout.plt_vma, plt_idx).wrapping_add_signed(addend)
                     }
                     VeneerTarget::GlobalSym { gsym_idx, addend } => {
                         (layout.global_sym_vma[gsym_idx as usize] as i64).wrapping_add(addend)
@@ -1400,6 +1399,7 @@ fn plan_relocations<'a>(
         }
 
         let mut s_vma = layout.input_sym_vma[sym_id];
+        let mut weak = false;
         let mut eff_addend = r_addend;
         let mut got_slot_vma: Option<u64> = None;
 
@@ -1595,39 +1595,37 @@ fn plan_relocations<'a>(
                 && let Some(&plt_idx) = layout.dyn_plan.gsym_to_plt.get(&(g_idx as u32))
             {
                 s_vma = plt_slot_vma(layout.arch, layout.plt_vma, plt_idx);
-            } else if caller_is_exec
-                && matches!(
-                    global_syms.entries[g_idx].resolution,
-                    SymResolution::WeakUndefined { .. }
-                )
-                && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
-                && matches!(
-                    (layout.arch, r_type),
-                    (
-                        Arch::AArch64,
-                        R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_CONDBR19
-                    ) | (Arch::X86_64, R_X86_64_PLT32 | R_X86_64_PC32)
-                )
+            } else if matches!(
+                global_syms.entries[g_idx].resolution,
+                SymResolution::WeakUndefined { .. }
+            ) && !is_linker_defined_symbol(&global_syms.entries[g_idx].name)
+                && !reloc_needs_got_slot(layout.arch, r_type)
             {
-                // Locally-bound unresolved weak branch (`StaticExec`, or `STV_HIDDEN`
-                // `WeakUndefined` in `-pie` / `-shared`):
-                // - AAELF64 §5.7.6: rewrite `CALL26` / `JUMP26` / `CONDBR19` to `NOP`.
-                // - x86-64 psABI: write zero displacement (`S + A - P = 0`) in PIC or
-                //   when `0` is out of signed 32-bit PC-relative range.
-                if layout.arch == Arch::AArch64 {
-                    let off = r_offset as usize;
-                    if off.checked_add(4).is_some_and(|end| end <= src.len()) {
-                        patches.push(Patch::Nop(r_offset));
-                        continue;
-                    }
-                } else {
-                    let p = (pc.vma + r_offset) as i128;
-                    let disp = (s_vma as i128) + (eff_addend as i128) - p;
-                    if layout.output_kind.is_pic_or_dso()
-                        || disp < i32::MIN as i128
-                        || disp > i32::MAX as i128
-                    {
-                        s_vma = ((pc.vma + r_offset) as i64).wrapping_sub(eff_addend) as u64;
+                // Keep unbound AArch64 PC-relative symbols distinct from
+                // absolute zero through scatter, including in data sections.
+                weak = layout.arch == Arch::AArch64
+                    && matches!(
+                        r_type,
+                        R_AARCH64_PREL32 | R_AARCH64_PREL64 | R_AARCH64_ADR_PREL_LO21
+                            | R_AARCH64_ADR_PREL_PG_HI21 | R_AARCH64_ADR_PREL_PG_HI21_NC
+                            | R_AARCH64_CALL26 | R_AARCH64_JUMP26 | R_AARCH64_CONDBR19
+                    );
+                // Preserve gpucc-ld's fall-through policy for an unreachable
+                // plain weak call/jump only. -4 is the RIP bias; a different
+                // addend names a different target. Don't turn e.g. a PC32
+                // address calculation into a spurious zero displacement.
+                if layout.arch == Arch::X86_64
+                    && caller_is_exec
+                    && matches!(r_type, R_X86_64_PLT32 | R_X86_64_PC32)
+                    && r_addend == -4
+                    && r_offset != 0
+                    && matches!(src.get(r_offset as usize - 1), Some(0xe8 | 0xe9))
+                {
+                    let p = pc.vma + r_offset;
+                    let disp = s_vma.wrapping_add_signed(r_addend).wrapping_sub(p) as i64;
+                    if layout.output_kind.is_pic_or_dso() || i32::try_from(disp).is_err() {
+                        s_vma = p;
+                        eff_addend = 0;
                     }
                 }
             } else if reloc_needs_got_slot(layout.arch, r_type) {
@@ -1683,7 +1681,7 @@ fn plan_relocations<'a>(
             g: got_slot_vma,
             got_base: layout.got_base_vma,
         };
-        patches.push(Patch::Rela(reloc_ctx));
+        patches.push(Patch::Rela { ctx: reloc_ctx, weak });
     }
     Ok(())
 }

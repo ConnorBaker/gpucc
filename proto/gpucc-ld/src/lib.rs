@@ -282,13 +282,24 @@ pub struct LinkOutput {
 /// Shared with the compiler via HAL on the steady-state path. Do not latch a
 /// transient CPU override, or reuse a device with the wrong transport.
 pub fn default_backend() -> &'static HybridBackend {
-    static CPU: OnceLock<HybridBackend> = OnceLock::new();
+    static SANDBOX: OnceLock<HybridBackend> = OnceLock::new();
+    static FORCED_CPU: OnceLock<HybridBackend> = OnceLock::new();
+    static BAD_TRANSPORT: OnceLock<HybridBackend> = OnceLock::new();
     static AUTO: OnceLock<HybridBackend> = OnceLock::new();
     static UMA: OnceLock<HybridBackend> = OnceLock::new();
     static STAGED: OnceLock<HybridBackend> = OnceLock::new();
     let env = SelectionEnv::from_process_env();
-    if env.forbids_vulkan().is_some() {
-        return CPU.get_or_init(|| HybridBackend::cpu_only(Default::default()));
+    // Keep the HAL's reason, and never share the Auto cache with an
+    // invalid transport (SelectionEnv defers that error to discovery).
+    let select = || gpucc_hal::select_backend_with(Default::default(), env);
+    if env.pure_sandbox {
+        return SANDBOX.get_or_init(select);
+    }
+    if env.force_cpu {
+        return FORCED_CPU.get_or_init(select);
+    }
+    if env.transport == MemoryTransportPolicy::Auto && MemoryTransportPolicy::from_env().is_err() {
+        return BAD_TRANSPORT.get_or_init(select);
     }
     let cache = match env.transport {
         MemoryTransportPolicy::Auto => &AUTO,
@@ -300,7 +311,7 @@ pub fn default_backend() -> &'static HybridBackend {
         if shared.is_vulkan() && shared.config().transport == env.transport {
             shared
         } else {
-            gpucc_hal::select_backend_with(Default::default(), env)
+            select()
         }
     })
 }

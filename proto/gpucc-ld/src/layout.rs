@@ -361,7 +361,7 @@ pub fn decompose_got_addend(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum VeneerTarget {
-    Plt(u32),
+    Plt { plt_idx: u32, addend: i64 },
     GlobalSym { gsym_idx: u32, addend: i64 },
     LocalSym { sym_id: u32, addend: i64 },
 }
@@ -4308,8 +4308,11 @@ pub(crate) fn build_layout_with_backend(
                             continue;
                         };
                         if let Some(&plt_idx) = trial.dyn_plan.gsym_to_plt.get(&(g_idx as u32)) {
-                            let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx);
-                            (VeneerTarget::Plt(plt_idx), tv)
+                            // The branch to the veneer has A=0; the veneer
+                            // must retain the addend of the original call.
+                            let tv = plt_slot_vma(arch, trial.plt_vma, plt_idx)
+                                .wrapping_add_signed(r_addend);
+                            (VeneerTarget::Plt { plt_idx, addend: r_addend }, tv)
                         } else {
                             // Skip unresolved locally-bound `WeakUndefined` (`0`): AAELF64 rewrites
                             // the branch to `NOP` instead of synthesizing a veneer to VMA 0.
@@ -4334,11 +4337,15 @@ pub(crate) fn build_layout_with_backend(
                     };
 
                     let pc = caller_vma + r_offset;
-                    let diff = (target_vma as i128) - (pc as i128);
+                    let diff = target_vma.wrapping_sub(pc) as i64 as i128;
                     if diff < -veneer_limit || diff >= veneer_limit {
-                        // The pre-island ends at the section start, the post-island begins at its end:
-                        // use whichever is closer to this branch (ties go to the post-island).
-                        let is_pre = r_offset < caller_size.saturating_sub(r_offset);
+                        // A pre-island can be separated from a highly aligned
+                        // caller by nearly sh_addralign bytes. Prefer the post
+                        // island if it is in reach and that padding may not be.
+                        let post = caller_size.saturating_sub(r_offset);
+                        let is_pre = r_offset < post
+                            && (icf.effective_align[sec_id] < veneer_limit as u64
+                                || post.saturating_add(15) >= veneer_limit as u64);
                         let list = veneers_by_island.entry((sec_id as u32, is_pre)).or_default();
                         let stub_idx = if let Some(pos) = list.iter().position(|&t| t == vtarget) {
                             pos as u32
