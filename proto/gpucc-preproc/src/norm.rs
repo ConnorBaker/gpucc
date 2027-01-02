@@ -150,7 +150,29 @@ pub fn normalize_preprocessed_text(
     lang: LangMode,
     target: PreprocTarget,
 ) -> Result<NormalizedSourceBuffer, String> {
-    let (tokens, files) = lex_preprocessed_text(raw, label)?;
+    normalize_preprocessed_text_with_trigraphs(raw, label, lang, target, false)
+}
+
+/// As above, but optionally perform strict pre-C23 phase one before
+/// reconstructing locations, as on the direct token-stream path.
+pub fn normalize_preprocessed_text_with_trigraphs(
+    raw: &str,
+    label: &str,
+    lang: LangMode,
+    target: PreprocTarget,
+    trigraphs: bool,
+) -> Result<NormalizedSourceBuffer, String> {
+    let translated = trigraphs
+        .then(|| crate::include_cache::replace_trigraphs(raw.as_bytes()))
+        .flatten();
+    let (raw, columns) = match &translated {
+        Some((bytes, cols)) => (
+            std::str::from_utf8(bytes).map_err(|e| e.to_string())?,
+            Some(cols),
+        ),
+        None => (raw, None),
+    };
+    let (tokens, files) = lex_preprocessed_text(raw, label, columns)?;
     normalize(&tokens, files, lang, target, true)
 }
 
@@ -212,7 +234,20 @@ impl<'a> Plan<'a> {
             if let Some(p) = prev {
                 if tok.starts_line {
                     bytes.push(b'\n');
-                } else if tok.leading_space || tokens_would_fuse(p, tok) {
+                } else if tok.leading_space
+                    || tokens_would_fuse(p, tok)
+                        && !(
+                            // Preserve a physical <:, :>, <% or %> for GPU compaction,
+                            // but never form one by joining unrelated macro tokens.
+                            p.file_id == tok.file_id
+                                && p.line == tok.line
+                                && p.col.checked_add(1) == Some(tok.col)
+                                && matches!(
+                                    (p.spelling(), tok.spelling().as_bytes().first()),
+                                    ("<", Some(b':' | b'%')) | (":" | "%", Some(b'>'))
+                                )
+                        )
+                {
                     bytes.push(b' ');
                 }
             }
@@ -490,6 +525,7 @@ pub(crate) fn line_control(
 fn lex_preprocessed_text(
     raw_text: &str,
     file_label: &str,
+    columns: Option<&crate::include_cache::TrigraphColumns>,
 ) -> Result<(Vec<PpToken>, SourceFileTable), String> {
     let (mut tokens, mut splices) = crate::macro_expand::lex_with_splices(raw_text, file_label)
         .map_err(|e| format!("lexer error in `{file_label}`: {e}"))?;
@@ -533,6 +569,9 @@ fn lex_preprocessed_text(
         }
         for tok in line {
             let physical = (tok.line, tok.col);
+            if let Some(cols) = columns {
+                tok.col = cols.physical(tok.line, tok.col);
+            }
             tok.file_id = file_id;
             tok.is_system_header = files.is_system_header(file_id);
             tok.line = (i64::from(tok.line) + delta).clamp(1, i64::from(u32::MAX)) as u32;
@@ -1115,8 +1154,7 @@ fn is_std_c_type_ident(name: &str) -> bool {
     )
 }
 fn is_unrepresentable_builtin_vector_type(name: &str) -> bool {
-    matches!(name, "__Float32x4_t" | "__Float64x2_t" | "__arm_data512_t")
-        || (name.starts_with("__SV") && name.ends_with("_t"))
+    name == "__arm_data512_t" || (name.starts_with("__SV") && name.ends_with("_t"))
 }
 
 /// Keep the spelling of semantic GNU operators (`__real__`, `__imag__`,
@@ -1301,12 +1339,15 @@ impl Plan<'_> {
                         continue;
                     }
                 }
-                "vector_size" | "cleanup" if args.is_none_or(|args| args.is_empty()) => {
+                "vector_size" | "ext_vector_type" | "cleanup"
+                    if args.is_none_or(|args| args.is_empty()) =>
+                {
                     return Err(format!("`{canon}` requires an argument"));
                 }
                 "weakref" => return Err("unsupported symbol `weakref` attribute".into()),
                 "weak" | "packed" | "vector_size" | "transparent_union" | "used" | "gnu_inline"
-                | "cleanup" => {}
+                | "cleanup" | "ext_vector_type" | "noreturn" | "always_inline" | "noinline"
+                | "cold" | "hot" | "fallthrough" => {}
                 _ => continue,
             }
             if !preserved.is_empty() {
@@ -1598,7 +1639,7 @@ fn normalize(
         }
         if let Some(name) = tok.as_ident() {
             match name {
-                "__extension__" | "register" | "_Noreturn" => {
+                "__extension__" | "register" => {
                     pinned |= name == "register" && depth == 0;
                     i += 1;
                     continue;

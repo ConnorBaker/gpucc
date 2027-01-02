@@ -18,8 +18,9 @@ fn isolated_preproc(target: PreprocTarget, lang: LangMode) -> Preprocessor {
 }
 
 #[test]
-fn all_11_clean_room_builtin_headers_exist_and_carry_spdx_license() {
-    assert_eq!(BUILTIN_HEADER_NAMES.len(), 11);
+fn all_clean_room_builtin_headers_exist_and_carry_spdx_license() {
+    assert_eq!(BUILTIN_HEADER_NAMES.len(), 12);
+    assert!(BUILTIN_HEADER_NAMES.contains(&"complex.h"));
     for &name in BUILTIN_HEADER_NAMES {
         let bytes = lookup_builtin_header(name)
             .unwrap_or_else(|| panic!("missing builtin header `{name}`"));

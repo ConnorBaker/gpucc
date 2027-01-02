@@ -43,9 +43,9 @@ pub(super) struct X87 {
     signatures: FxHashMap<String, (bool, Vec<usize>)>,
 }
 impl X87 {
-    pub fn collect(t: &Types, a: &CirArena) -> Self {
+    pub fn collect(t: &Types, a: &CirArena, symbols: &CirSymbols) -> Self {
         let mut signatures = FxHashMap::default();
-        for decl in &a.decls {
+        for (i, decl) in a.decls.iter().enumerate() {
             if let CirDecl::Function { name, sig, .. } = *decl {
                 let f = t.func_sig(sig);
                 let ret = t.unqualified(f.ret_ty) == Types::F80_X87 || wrapper(t, f.ret_ty);
@@ -74,7 +74,11 @@ impl X87 {
                     }
                 }
                 if ret || !params.is_empty() {
-                    signatures.insert(a.get_str(name).to_string(), (ret, params));
+                    let name = symbols
+                        .asm_symbol_renames
+                        .get(&DeclId(i as u32))
+                        .map_or_else(|| a.get_str(name), String::as_str);
+                    signatures.insert(name.to_string(), (ret, params));
                 }
             }
         }
@@ -281,7 +285,6 @@ fn template(op: &str) -> Result<&'static str> {
         "sub" => ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xe9,0xdb,0x3f",
         "mul" => ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xc9,0xdb,0x3f",
         "div" => ".byte 0xdb,0x2e,0xdb,0x2a,0xde,0xf9,0xdb,0x3f",
-        "neg" => ".byte 0xdb,0x2e,0xd9,0xe0,0xdb,0x3f",
         "from_f32" => ".byte 0xd9,0x06,0xdb,0x3f",
         "from_f64" => ".byte 0xdd,0x06,0xdb,0x3f",
         "from_int" => ".byte 0xdf,0x2e,0xdb,0x3f",

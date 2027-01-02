@@ -43,6 +43,11 @@ impl CirSymbols {
         }
         if host {
             out.top_level_asms = self.top_level_asms.clone();
+            for (&id, &attrs) in &self.function_attrs {
+                if let Some(local) = remap(id)? {
+                    out.function_attrs.entry(local).or_default().merge(attrs);
+                }
+            }
             out.symbol_aliases = self.symbol_aliases.clone();
             for (&id, &vis) in &self.visibilities {
                 if let Some(local) = remap(id)?

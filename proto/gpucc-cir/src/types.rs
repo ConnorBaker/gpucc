@@ -880,6 +880,9 @@ pub struct CirTypeTable {
 struct TypeData {
     types: Vec<CirType>,
     intern_map: FxHashMap<CirType, CirTypeId>,
+    // A variable extent has no static byte size but is not a GNU [0]
+    // array. Keep its canonical ID distinct, keyed by element type only.
+    variable_arrays: FxHashMap<CirTypeId, CirTypeId>,
     func_sigs: Vec<FuncSig>,
     func_sig_map: FxHashMap<FuncSig, FuncSigId>,
     records: Vec<RecordDef>,
@@ -1151,6 +1154,49 @@ impl CirTypeTable {
         self.intern_raw(CirType::Array { elem, len })
     }
 
+    /// Complete C variable-length array; its bounds live in lexical CIR
+    /// declarations, not the shared type table. Retain zero static size so a
+    /// missed runtime stride is rejected rather than treated as sizeof(T).
+    pub fn intern_variable_array(&mut self, elem: CirTypeId) -> CirTypeId {
+        if let Some(&id) = self.data.variable_arrays.get(&elem) {
+            return id;
+        }
+        let id = CirTypeId(self.data.types.len() as u32);
+        let data = Arc::make_mut(&mut self.data);
+        data.types.push(CirType::Array { elem, len: Some(0) });
+        data.variable_arrays.insert(elem, id);
+        id
+    }
+
+    fn variable_extent(&self, ty: CirTypeId, elem: CirTypeId) -> bool {
+        self.data.variable_arrays.get(&elem) == Some(&ty)
+    }
+
+    /// C 6.7.6.2: only two *constant* array bounds must match at
+    /// translation time. Pointer qualification is checked by the caller.
+    pub fn compatible_c_arrays(&self, mut a: CirTypeId, mut b: CirTypeId) -> bool {
+        let mut array = false;
+        loop {
+            a = self.unqualified(a);
+            b = self.unqualified(b);
+            let (CirType::Array { elem: x, len: m }, CirType::Array { elem: y, len: n }) =
+                (*self.get(a), *self.get(b))
+            else {
+                return array && a == b;
+            };
+            if m != n
+                && m.is_some()
+                && n.is_some()
+                && !self.variable_extent(a, x)
+                && !self.variable_extent(b, y)
+            {
+                return false;
+            }
+            array = true;
+            (a, b) = (x, y);
+        }
+    }
+
     /// Checked array formation rejecting over-aligned scalar typedef elements (`sizeof(E) % alignof(E) != 0`).
     pub fn try_intern_array(
         &mut self,
@@ -1243,7 +1289,11 @@ impl CirTypeTable {
             CirType::Ref { .. } | CirType::Func(_) => ty,
             CirType::Array { elem, len } if !quals.is_empty() => {
                 let q_elem = self.intern_qualified(elem, quals);
-                let arr_ty = self.intern_array(q_elem, len);
+                let arr_ty = if self.variable_extent(ty, elem) {
+                    self.intern_variable_array(q_elem)
+                } else {
+                    self.intern_array(q_elem, len)
+                };
                 if let Some(a) = align_override {
                     let nat = self.natural_align_of(arr_ty);
                     if a == nat {

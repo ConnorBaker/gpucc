@@ -325,6 +325,84 @@ pub enum CudaAxis {
     Z,
 }
 
+/// Resource-header operations not otherwise expressible with typed CIR
+/// operators. The operand types determine lane layout and signedness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SimdOp {
+    Zero,
+    Half(bool),
+    Combine,
+    Shuffle32([u8; 4]),
+    Shuffle,
+    ExtBytes(u8),
+    Convert,
+    Fma,
+    Fms,
+    BitSelect,
+    Blend8,
+    Blend32,
+    Blend64,
+    AndNot,
+    Min,
+    Max,
+    QAdd,
+    QSub,
+    PairwiseAdd,
+    Shl,
+    Shr,
+    Abs,
+    Sqrt,
+    HorizontalAdd,
+    Mask8,
+    Mask32,
+}
+
+/// Non-signaling floating classification. Class order is the argument
+/// order of __builtin_fpclassify, not libc's choice of FP_* constants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FpTest {
+    Class,
+    Sign,
+    Finite,
+    Infinite,
+    InfSign,
+    Nan,
+    Normal,
+}
+impl FpTest {
+    pub fn eval(self, bits: u16, raw: u128) -> Option<i32> {
+        let (exponent, fraction) = match bits {
+            32 => (8, 23),
+            64 => (11, 52),
+            80 => (15, 64),
+            128 => (15, 112),
+            _ => return None,
+        };
+        let sign = ((raw >> (bits - 1)) & 1) as i32;
+        let max = (1u128 << exponent) - 1;
+        let exp = (raw >> fraction) & max;
+        let sig = raw & ((1u128 << fraction) - 1);
+        let infinite = exp == max && sig == if bits == 80 { 1 << 63 } else { 0 };
+        // The x87 integer bit is explicit. Pseudo-denormals encode the
+        // same normal values as exponent 1; an absent integer bit with a
+        // nonzero exponent is an unsupported encoding (NaN).
+        let integer = bits == 80 && sig >> 63 != 0;
+        let finite = exp != max && (bits != 80 || exp == 0 || integer);
+        let normal = finite && (exp != 0 || integer);
+        Some(match self {
+            Self::Sign => sign,
+            Self::Finite => i32::from(finite),
+            Self::Infinite => i32::from(infinite),
+            Self::InfSign => i32::from(infinite) * (1 - 2 * sign),
+            Self::Nan => i32::from(!finite && !infinite),
+            Self::Normal => i32::from(normal),
+            Self::Class if normal => 2,
+            Self::Class if finite => 3 + i32::from(sig == 0),
+            Self::Class => i32::from(infinite),
+        })
+    }
+}
+
 /// Target-independent GCC / Clang / CUDA builtin identifiers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BuiltinId {
@@ -388,6 +466,25 @@ pub enum BuiltinId {
     CudaBlockDim(CudaAxis),
     CudaGridDim(CudaAxis),
     CudaWarpSize,
+    /// Runtime-sized automatic storage. A scoped allocation initializes a
+    /// VLA declaration; ordinary alloca lasts until the function returns.
+    StackAlloc {
+        align: u32,
+        scoped: bool,
+        /// C23 empty initialization of a variable-length array.
+        zeroed: bool,
+    },
+    FrameAddress,
+    ReturnAddress,
+    Simd(SimdOp),
+    FpTest {
+        op: FpTest,
+        bits: u16,
+    },
+    Crc32 {
+        bits: u8,
+        castagnoli: bool,
+    },
     Custom(StrId),
 }
 
@@ -407,6 +504,9 @@ impl BuiltinId {
                 | Self::Bswap16
                 | Self::Bswap32
                 | Self::Bswap64
+                | Self::Simd(_)
+                | Self::FpTest { .. }
+                | Self::Crc32 { .. }
                 | Self::Expect
                 | Self::ConstantP
                 | Self::Fabs
@@ -584,19 +684,11 @@ pub struct CirExpr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CleanupAction {
     /// C++ RAII destructor (`dtor(&var)`), invoked on normal scope exit and exceptional unwind.
-    RaiiDtor {
-        var: VarId,
-        dtor: DeclId,
-    },
+    RaiiDtor { var: VarId, dtor: DeclId },
     /// GNU C `__attribute__((cleanup(cleanup_fn)))` (`cleanup_fn(&var)`), invoked on scope exit.
-    AttrCleanup {
-        var: VarId,
-        cleanup_fn: DeclId,
-    },
+    AttrCleanup { var: VarId, cleanup_fn: DeclId },
     /// Exception-only unwind landing-pad handler statement.
-    UnwindLandingPad {
-        handler: StmtId,
-    },
+    UnwindLandingPad { handler: StmtId },
 }
 
 /// One `case V:` (`Some(V)`) or `default:` (`None`) arm inside [`CirStmtKind::Switch`].
@@ -695,6 +787,11 @@ pub struct CirStmt {
     pub kind: CirStmtKind,
     pub span: Span,
 }
+
+// These records cross flat-column pass boundaries. New operations must
+// either fit in the existing payload or use an arena slice.
+const _: () = assert!(std::mem::size_of::<CirExpr>() == 64);
+const _: () = assert!(std::mem::size_of::<CirStmt>() == 40);
 
 /// CUDA / host execution space annotation on declarations.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1244,8 +1341,10 @@ mod tests {
         let ret_stmt = arena.push_stmt(CirStmtKind::Return(Some(ret_rval)), span);
 
         let body_slice = arena.push_stmt_slice(&[decl_stmt, ret_stmt]);
-        let cleanup_slice =
-            arena.push_cleanup_slice(&[CleanupAction::RaiiDtor { var: g_var, dtor: dtor_decl }]);
+        let cleanup_slice = arena.push_cleanup_slice(&[CleanupAction::RaiiDtor {
+            var: g_var,
+            dtor: dtor_decl,
+        }]);
         let scope_stmt = arena.push_stmt(
             CirStmtKind::Scope {
                 body: body_slice,
@@ -1267,6 +1366,48 @@ mod tests {
                 );
             }
             _ => panic!("expected Scope"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod floating_tests {
+    use super::FpTest::*;
+
+    #[test]
+    fn class_argument_order_and_x87_explicit_integer_bit() {
+        for (bits, shift, max, integer) in [
+            (32, 23, 255, 0),
+            (64, 52, 2047, 0),
+            (80, 64, 32767, 1u128 << 63),
+            (128, 112, 32767, 0),
+        ] {
+            let inf = (max << shift) | integer;
+            for (raw, class) in [
+                (0, 4),
+                (1, 3),
+                ((1 << shift) | integer, 2),
+                (inf, 1),
+                (inf | 1, 0),
+            ] {
+                for sign in [0, 1] {
+                    let value = raw | ((sign as u128) << (bits - 1));
+                    assert_eq!(Class.eval(bits, value), Some(class));
+                    assert_eq!(Sign.eval(bits, value), Some(sign));
+                    assert_eq!(
+                        InfSign.eval(bits, value),
+                        Some(if class == 1 { 1 - 2 * sign } else { 0 })
+                    );
+                }
+            }
+        }
+        let pseudo = (1u128 << 63) | 17;
+        let unnormal = (1u128 << 64) | 17;
+        for (raw, class) in [(pseudo, 2), (unnormal, 0), (32767u128 << 64, 0)] {
+            assert_eq!(Class.eval(80, raw), Some(class));
+            assert_eq!(Normal.eval(80, raw), Some(i32::from(class == 2)));
+            assert_eq!(Finite.eval(80, raw), Some(i32::from(class == 2)));
+            assert_eq!(Nan.eval(80, raw), Some(i32::from(class == 0)));
         }
     }
 }

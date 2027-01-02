@@ -46,8 +46,9 @@ pub use dialect::{
     ArgSlice, AsmOperand, AsmOperandSlice, AssignOp, BinOp, BuiltinId, BytesId, CastKind,
     CatchClause, CatchSlice, CirArena, CirDecl, CirExpr, CirExprKind, CirModule, CirStmt,
     CirStmtKind, CirVar, CleanupAction, CleanupSlice, CudaAxis, DeclId, ExecSpace, ExprId,
-    ExprSlice, InitDesignator, InitElem, InitElemSlice, Linkage, ShuffleMaskSlice, Span, StmtId,
-    StmtSlice, StrId, StrSlice, SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat, VarId,
+    ExprSlice, FpTest, InitDesignator, InitElem, InitElemSlice, Linkage, ShuffleMaskSlice, SimdOp,
+    Span, StmtId, StmtSlice, StrId, StrSlice, SwitchCase, SwitchCaseSlice, UnaryOp, ValueCat,
+    VarId,
 };
 pub use nanopass::{
     CirFolder, CirMapper, ConstFoldPass, DesugarBitfieldPass, DesugarCompoundOpPass,

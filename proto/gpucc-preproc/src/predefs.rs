@@ -159,6 +159,14 @@ pub fn build_predefined_macros_with(
     push("__STDC__", "1");
     push("__STDC_HOSTED__", "1");
     push("__GNUC__", "13");
+    for (i, order) in [
+        "RELAXED", "CONSUME", "ACQUIRE", "RELEASE", "ACQ_REL", "SEQ_CST",
+    ]
+    .iter()
+    .enumerate()
+    {
+        push(&format!("__ATOMIC_{order}"), &i.to_string());
+    }
     push("__GNUC_MINOR__", "0");
     push("__GNUC_PATCHLEVEL__", "0");
     push("__USER_LABEL_PREFIX__", "");

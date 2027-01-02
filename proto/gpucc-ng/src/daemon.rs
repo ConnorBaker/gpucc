@@ -801,13 +801,7 @@ fn execute_coalesced_wave(
                             Ok(job) => {
                                 let mut ready = preprocess_daemon_job(job, header_cache)?;
                                 let parsed = &ready.job.inv.parsed;
-                                let bypass = ready.tu.is_cxx
-                                    || ready.tu.kind.is_assembly()
-                                    || parsed.target == CliTargetArch::Nvptx64
-                                    || matches!(
-                                        parsed.nvcc_phase,
-                                        NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
-                                    );
+                                let bypass = ready.tu.is_cxx || ready.tu.kind.is_assembly();
                                 let stage =
                                     if parsed.preprocess_only || parsed.depfile.preprocess_only {
                                         PreparedStage::PreprocessOnly
@@ -816,7 +810,7 @@ fn execute_coalesced_wave(
                                     } else if bypass {
                                         PreparedStage::Compile(None)
                                     } else {
-                                        match WaveInput::prepare(&ready.tu, &ready.clock) {
+                                        match WaveInput::prepare(&mut ready.tu, &ready.clock) {
                                             Ok(input) => PreparedStage::Compile(Some(input)),
                                             Err(e) => {
                                                 return Err((
@@ -923,7 +917,7 @@ fn execute_coalesced_wave(
                 .filter(|(_, lane)| lane.is_some())
                 .map(|(j, _)| j.clock.start(Phase::FrontendMir))
                 .collect();
-            let wave_inputs: Vec<_> = inputs.iter().map(|input| input.source.as_bytes()).collect();
+            let wave_inputs: Vec<_> = inputs.iter().map(WaveInput::as_bytes).collect();
             Some(
                 panic::catch_unwind(AssertUnwindSafe(|| {
                     run_in_daemon_pool(daemon_pool, || {
@@ -1148,15 +1142,11 @@ fn compile_artifact<B: ComputeBackend>(
         .unwrap_or_else(|| ir_arch.plain_char_is_unsigned());
     let fe_opts = FrontendOptions { char_is_unsigned };
 
-    if h.syntax_only
-        && let Some(lane) = lane
-    {
-        lane.compile(&ready.tu, ir_arch, &fe_opts, backend, &ready.clock)?;
-        state.cir_tus.fetch_add(1, Ordering::Relaxed);
-        return Ok((Vec::new(), 0));
-    }
     if h.syntax_only {
-        validate_single_tu_syntax(&ready.tu, ir_arch, &fe_opts, backend, &ready.clock)?;
+        validate_single_tu_syntax(&ready.tu, lane, ir_arch, &fe_opts, backend, &ready.clock)?;
+        if lane.is_some() {
+            state.cir_tus.fetch_add(1, Ordering::Relaxed);
+        }
         return Ok((Vec::new(), 0));
     }
 
@@ -1172,8 +1162,9 @@ fn compile_artifact<B: ComputeBackend>(
             NvccPhase::Ptx | NvccPhase::Fatbin | NvccPhase::Cubin
         )
     {
-        return emit_device_phase_tus(
+        let result = emit_device_phase_tus(
             std::slice::from_ref(&ready.tu),
+            &[lane],
             parsed.nvcc_phase,
             &gencodes,
             assembler,
@@ -1182,6 +1173,10 @@ fn compile_artifact<B: ComputeBackend>(
             &ready.clock,
         )
         .map(|(bytes, images, _)| (bytes, images));
+        if result.is_ok() && lane.is_some() {
+            state.cir_tus.fetch_add(1, Ordering::Relaxed);
+        }
+        return result;
     }
 
     let result = compile_single_tu_object(
@@ -1624,10 +1619,10 @@ mod tests {
         let bytes: usize = [1, 3, 4]
             .iter()
             .map(|&i| {
-                let ready = preprocess(&cache, inputs[i].0, &["-c"]);
-                WaveInput::prepare(&ready.tu, &ready.clock)
+                let mut ready = preprocess(&cache, inputs[i].0, &["-c"]);
+                WaveInput::prepare(&mut ready.tu, &ready.clock)
                     .unwrap()
-                    .source
+                    .as_bytes()
                     .len()
             })
             .sum();
@@ -1637,7 +1632,7 @@ mod tests {
         );
         assert_eq!(state.memo_hits.load(Ordering::Relaxed), 1);
         assert_eq!(state.fused_prescan_waves.load(Ordering::Relaxed), 2);
-        assert_eq!(state.cir_tus.load(Ordering::Relaxed), 2);
+        assert_eq!(state.cir_tus.load(Ordering::Relaxed), 3);
         assert_eq!(state.parse_queue_submits.load(Ordering::Relaxed), 0);
         let again = run(&requests[3..4]);
         assert_eq!(again[0].output_bytes, replies[3].output_bytes);
@@ -1658,7 +1653,7 @@ int n = 1+PLUS 2;
         cache.insert_virtual_file("/client/test.h", b"#define PLUS +\n#pragma pack(pop)\n");
         cache.insert_virtual_file("/client/text.i", b"int raw;\n");
         cache.insert_virtual_file("/client/start.S", b"#define SYM main\n.text\n.globl SYM\n");
-        let c = preprocess(&cache, "test.c", &["-c", "-MD"]);
+        let mut c = preprocess(&cache, "test.c", &["-c", "-MD"]);
         let expected = b"#pragma pack(pop)\nconst char *file = \"test.c\";\nint n = 1+ + 2;\n";
         assert_eq!(c.tu.raw_preproc_text.capacity(), 0);
         let stream = c.tu.preproc_tokens.as_ref().unwrap();
@@ -1669,10 +1664,10 @@ int n = 1+PLUS 2;
                 .logical_name
                 .ends_with("test.h")
         );
-        let lane = WaveInput::prepare(&c.tu, &c.clock).unwrap();
+        let lane = WaveInput::prepare(&mut c.tu, &c.clock).unwrap();
         assert_eq!(
-            lane.source,
-            "const char *file = \"test.c\";\nint n = 1+ + 2;\n"
+            lane.as_bytes(),
+            b"const char *file = \"test.c\";\nint n = 1+ + 2;\n"
         );
 
         let deps = preprocess(&cache, "test.c", &["-M"]);
@@ -1681,19 +1676,21 @@ int n = 1+PLUS 2;
         let e = preprocess(&cache, "test.c", &["-E"]);
         assert_eq!(e.tu.raw_preproc_text.as_bytes(), expected);
         assert!(e.tu.preproc_tokens.is_none());
-        let asm = preprocess(&cache, "start.S", &["-c"]);
+        let mut asm = preprocess(&cache, "start.S", &["-c"]);
         assert_eq!(asm.tu.raw_preproc_text, ".text\n.globl main\n");
         assert!(asm.tu.preproc_tokens.is_none());
-        let text = preprocess(&cache, "text.i", &["-c"]);
+        let mut text = preprocess(&cache, "text.i", &["-c"]);
         assert!(
-            WaveInput::prepare(&asm.tu, &asm.clock)
+            WaveInput::prepare(&mut asm.tu, &asm.clock)
                 .unwrap()
-                .source
+                .as_bytes()
                 .is_empty()
         );
         assert_eq!(
-            WaveInput::prepare(&text.tu, &text.clock).unwrap().source,
-            "int raw;\n"
+            WaveInput::prepare(&mut text.tu, &text.clock)
+                .unwrap()
+                .as_bytes(),
+            b"int raw;\n"
         );
     }
 
@@ -1701,14 +1698,66 @@ int n = 1+PLUS 2;
         if let Some(hit) = memo_lookup(&mut ready, state) {
             return ready.job.result(Ok(hit), ready.depfile_bytes, ready.clock);
         }
-        let input = match WaveInput::prepare(&ready.tu, &ready.clock) {
+        let input = match WaveInput::prepare(&mut ready.tu, &ready.clock) {
             Ok(input) => input,
             Err(e) => return ready.job.result(Err(e), ready.depfile_bytes, ready.clock),
         };
-        let wave = gpucc_vk::cpu_parse_frontend_wave(&[input.source.as_bytes()]).unwrap();
+        let wave = gpucc_vk::cpu_parse_frontend_wave(&[input.as_bytes()]).unwrap();
         let lane = input.lane(&wave, 0).unwrap();
         let lane = lane.uses_cir(&ready.tu).then_some(lane);
         compile_daemon_job(ready, lane, &gpucc_algebra::SequentialBackend, state)
+    }
+
+    #[test]
+    fn every_c_dialect_uses_cir_for_objects_and_syntax_checks() {
+        let cache = Arc::new(HeaderCache::new());
+        let state = DaemonState::default();
+        let dialects = [
+            "c89",
+            "gnu89",
+            "iso9899:199409",
+            "c99",
+            "gnu99",
+            "c11",
+            "gnu11",
+            "c17",
+            "gnu17",
+            "c23",
+            "gnu23",
+        ];
+        for (i, dialect) in dialects.iter().enumerate() {
+            let stem = format!("input{i}.c");
+            cache.insert_virtual_file(
+                format!("/client/{stem}"),
+                br#"extern int dyn(int) __asm__("dyn_abi");
+                int dyn(int n) {
+                    int k=n, buf[k++]; buf[0]=42;
+                    if (k!=n+1) goto fail;
+                    __asm__ __volatile__("" : "+r"(buf[0]) :: "memory");
+                    return sizeof buf==4*n ? buf[0] : 2;
+                    fail: return 1;
+                }"#,
+            );
+            for mode in ["-c", "-fsyntax-only"] {
+                let job = preprocess(&cache, &stem, &[mode, &format!("-std={dialect}")]);
+                let result = compile_test_job(job, &state);
+                assert_eq!(
+                    result.exit_code, 0,
+                    "{dialect} {mode}: {}",
+                    result.diagnostics
+                );
+                if mode == "-c" {
+                    assert!(result.output_bytes.windows(8).any(|w| w == b"dyn_abi\0"));
+                } else {
+                    assert!(result.output_bytes.is_empty());
+                }
+            }
+        }
+        assert_eq!(
+            state.cir_tus.load(Ordering::Relaxed),
+            (2 * dialects.len()) as u64
+        );
+        assert_eq!(state.memo_hits.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1762,6 +1811,18 @@ int n = 1+PLUS 2;
                 "77:27: expected",
             ),
             ("main.c", "-fsyntax-only", "int next( ;", "77:9:"),
+            (
+                "main.c",
+                "-c",
+                "int bad(){ goto absent; }",
+                "77:17: undefined label",
+            ),
+            (
+                "main.c",
+                "-fsyntax-only",
+                "void f(int n){goto x; int a[n]; x:;}",
+                "77:15: f: goto x enters",
+            ),
             (
                 "main.c",
                 "-c",

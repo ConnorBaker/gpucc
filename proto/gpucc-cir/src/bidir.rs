@@ -732,7 +732,8 @@ impl<'a> TypeChecker<'a> {
             },
         ) = (*self.types.get(lhs), *self.types.get(rhs))
             && ls == rs
-            && self.types.unqualified(l) == self.types.unqualified(r)
+            && (self.types.unqualified(l) == self.types.unqualified(r)
+                || !self.cxx_mode && self.types.compatible_c_arrays(l, r))
         {
             return self.pointer_elem_stride(lhs, span);
         }
@@ -978,7 +979,9 @@ impl<'a> TypeChecker<'a> {
                 });
             }
 
-            if sp_base == dp_base {
+            if sp_base == dp_base
+                || !self.cxx_mode && self.types.compatible_c_arrays(sp_base, dp_base)
+            {
                 let kind = if sas != das {
                     CastKind::AddrSpaceCast
                 } else {
@@ -2374,7 +2377,7 @@ impl<'a> TypeChecker<'a> {
         let b2 = self.types.unqualified(p2);
         let aspace = if as1 == as2 { as1 } else { AddrSpace::Default };
 
-        if b1 == b2 {
+        if b1 == b2 || !self.cxx_mode && self.types.compatible_c_arrays(b1, b2) {
             let qp = self.types.intern_qualified(b1, merged_quals);
             return Ok(self.types.intern_ptr_ext(qp, aspace, TypeQuals::NONE));
         }

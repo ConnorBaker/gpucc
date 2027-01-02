@@ -26,6 +26,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 mod asm;
 mod cuda;
 mod data;
+mod fp;
+mod simd;
+mod stack;
 pub use cuda::{lower_cir_cuda_module_to_mir, lower_cir_cuda_with_symbols};
 use data::Literals;
 
@@ -85,6 +88,7 @@ pub struct CirSymbols {
     /// and to every redeclaration of the source symbol.
     pub asm_symbol_renames: FxHashMap<DeclId, String>,
     pub sections: FxHashMap<DeclId, String>,
+    pub function_attrs: FxHashMap<DeclId, FunctionAttrs>,
     pub linkages: FxHashMap<DeclId, SymLinkage>,
     /// `None` priority means the unnumbered .init_array / .fini_array.
     pub ctors: Vec<(DeclId, Option<u16>)>,
@@ -213,6 +217,13 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
         if let Some(&linkage) = symbols.linkages.get(&original) {
             bindings.insert(name, linkage);
         }
+        if let Some(&attrs) = symbols.function_attrs.get(&original) {
+            annotations
+                .function_attrs
+                .entry(name.into())
+                .or_default()
+                .merge(attrs);
+        }
         if let Some(section) = symbols.sections.get(&original)
             && (section.is_empty()
                 || section.contains('\0')
@@ -283,6 +294,17 @@ pub fn lower_cir_with_symbols<B: ComputeBackend>(
                     cx.lower_function(id, linkage, &mut literals, &mut device_variants, backend)?;
                 }
             }
+        }
+    }
+    // Follow GNU section conventions for frequency hints. An explicit
+    // section on any redeclaration always takes priority over a hint.
+    for (name, attrs) in &annotations.function_attrs {
+        if attrs.cold != attrs.hot {
+            let prefix = if attrs.cold { "unlikely" } else { "hot" };
+            annotations
+                .sections
+                .entry(name.clone())
+                .or_insert_with(|| format!(".text.{prefix}.{name}"));
         }
     }
     literals.finish(&mut mir);
@@ -379,7 +401,7 @@ enum Passing {
     },
     // Codegen's CallArgStruct handles only <=16-byte HFAs. Larger double
     // HFAs are a contiguous run of d registers or of 8-byte stack slots.
-    Doubles(u8),
+    Homogeneous(MirType, u8),
     ByRef {
         copy: bool,
     },
@@ -391,7 +413,7 @@ impl Passing {
         match self {
             Self::Scalar(t) | Self::Wrapped(t) => t,
             Self::Aggregate { desc, .. } => MirType::encode_struct_param_abi(desc),
-            Self::Doubles(_) => MirType::F64,
+            Self::Homogeneous(ty, _) => ty,
             Self::ByRef { .. } => MirType::Ptr,
             Self::Ignore => MirType::Void,
         }
@@ -410,6 +432,7 @@ struct Signature {
     sret: bool,
     desc: Option<SmallStructRetDesc>,
     ret_offset: u32,
+    ret_group: Option<(MirType, u8)>,
     params: Vec<Parameter>,
     // Both the caller and callee must account for skipped ABI registers
     // and alignment holes, not just the logical parameters.
@@ -454,7 +477,7 @@ impl ArmSlots {
                 AapcsSmallRet::Gprs(n) => (false, n),
                 AapcsSmallRet::HfaF32(n) | AapcsSmallRet::HfaF64(n) => (true, n),
             },
-            Passing::Doubles(n) => (true, n),
+            Passing::Homogeneous(_, n) => (true, n),
             Passing::Ignore => return,
             _ => (pass.reg_type().is_fp_or_simd(), 1),
         };
@@ -480,7 +503,7 @@ impl ArmSlots {
                     slots.push(Passing::Scalar(word));
                 }
             }
-            if matches!(pass, Passing::Doubles(_)) {
+            if matches!(pass, Passing::Homogeneous(..)) {
                 // Stage C.3: never split an HFA between registers and stack.
                 for _ in self.fpr..8 {
                     slots.push(Passing::Scalar(MirType::F64));
@@ -579,7 +602,10 @@ impl<'a> Context<'a> {
                 | CirType::Record(_)
                 | CirType::Complex { .. }
                 | CirType::MemberFuncPtr { .. }
-        )
+        ) || self.wide_vector(ty)
+    }
+    fn wide_vector(self, ty: Ty) -> bool {
+        self.types.is_vector(ty) && self.types.size_of(ty) > 16
     }
     fn pointee(self, ty: Ty) -> Option<Ty> {
         match self.kind(ty) {
@@ -625,7 +651,12 @@ impl<'a> Context<'a> {
             }
             CirType::Vector { .. } => {
                 self.lane(ty)?;
-                V128
+                match self.types.size_of(ty) {
+                    8 => F64,
+                    16 => V128,
+                    n if n > 16 => Ptr,
+                    _ => return Err("unsupported SIMD vector width".into()),
+                }
             }
             CirType::MemberDataPtr { .. } => I64,
             _ => Ptr,
@@ -633,9 +664,12 @@ impl<'a> Context<'a> {
     }
     fn lane(self, ty: Ty) -> Result<SimdLaneKind> {
         use SimdLaneKind::*;
-        let CirType::Vector { elem, lanes } = self.kind(ty) else {
+        let CirType::Vector { elem, .. } = self.kind(ty) else {
             return Err("expected a vector".into());
         };
+        // CIR stores logical lanes (e.g. ext_vector_type(3)), while
+        // every SIMD opcode describes the physical 128-bit register.
+        let lanes = 16 / self.types.size_of(elem).max(1);
         Ok(match (self.reg(elem)?, lanes) {
             (MirType::I8, 16) => I8x16,
             (MirType::U8, 16) => U8x16,
@@ -713,6 +747,18 @@ impl<'a> Context<'a> {
                     count: 1,
                 },
             ) if self.target == TargetArch::AArch64 => return Ok(Passing::Wrapped(MirType::V128)),
+            Some(
+                Hva {
+                    elem_bits: 128,
+                    count,
+                }
+                | Hfa {
+                    elem_bits: 128,
+                    count,
+                },
+            ) if self.target == TargetArch::AArch64 => {
+                return Ok(Passing::Homogeneous(MirType::V128, count));
+            }
             Some(Hfa { .. } | Hva { .. }) if self.target == TargetArch::AArch64 => {
                 return Err("unsupported homogeneous aggregate register class".into());
             }
@@ -777,6 +823,7 @@ impl<'a> Context<'a> {
         let mut ret = self.reg(result)?;
         let mut desc = None;
         let mut ret_offset = 0;
+        let mut ret_group = None;
         let sret = matches!(plan.ret, AbiReturnPlan::IndirectSret { .. });
         if sret {
             ret = MirType::Ptr;
@@ -799,6 +846,10 @@ impl<'a> Context<'a> {
             match self.aggregate_abi(result, None)? {
                 Passing::Ignore => ret = MirType::Void,
                 Passing::Wrapped(t) => ret = t,
+                Passing::Homogeneous(t, n) => {
+                    ret_group = Some((t, n));
+                    ret = MirType::Void;
+                }
                 Passing::Aggregate {
                     desc: Some(d),
                     offset,
@@ -848,7 +899,7 @@ impl<'a> Context<'a> {
                 if let Passing::Aggregate { desc: Some(d), .. } = pass
                     && let AapcsSmallRet::HfaF64(count @ (3 | 4)) = d.aapcs
                 {
-                    pass = Passing::Doubles(count);
+                    pass = Passing::Homogeneous(MirType::F64, count);
                 }
                 arm.advance(&plan, i, pass, &mut slots);
             } else if self.target == TargetArch::X86_64
@@ -874,8 +925,8 @@ impl<'a> Context<'a> {
             });
             match pass {
                 Passing::Ignore => (),
-                Passing::Doubles(n) => {
-                    slots.extend(std::iter::repeat_n(Passing::Scalar(MirType::F64), n.into()))
+                Passing::Homogeneous(ty, n) => {
+                    slots.extend(std::iter::repeat_n(Passing::Scalar(ty), n.into()))
                 }
                 _ => slots.push(pass),
             }
@@ -887,6 +938,7 @@ impl<'a> Context<'a> {
             sret,
             desc,
             ret_offset,
+            ret_group,
             params,
             slots,
         })
@@ -923,6 +975,7 @@ enum ActiveCleanup {
     // Even a cleanup-free GNU statement expression cannot be entered by
     // goto: evaluation of earlier operands may already have produced vregs.
     StatementExpr(usize),
+    RestoreStack(Reg),
 }
 
 fn cleanup_binding(action: CleanupAction) -> Option<(VarId, DeclId)> {
@@ -947,6 +1000,10 @@ struct Builder<'a, 'm> {
     result: Ty,
     sret: Option<Reg>,
     ret_offset: u32,
+    ret_group: Option<(MirType, u8)>,
+    dynamic_stack: bool,
+    function_stack: Option<Reg>,
+    param_end: usize,
     symbols: FxHashMap<&'a str, u32>,
     vars: FxHashMap<VarId, Storage>,
     shared_globals: FxHashMap<StrId, Storage>,
@@ -959,7 +1016,7 @@ struct Builder<'a, 'm> {
     breaks: Vec<Exit>,
     continues: Vec<Exit>,
     labels: FxHashMap<StrId, (Block, Vec<ActiveCleanup>)>,
-    gotos: Vec<(StrId, Block, Vec<ActiveCleanup>)>,
+    gotos: Vec<(StrId, Block, Vec<ActiveCleanup>, Span)>,
 }
 
 impl<'a, 'm> Builder<'a, 'm> {
@@ -978,6 +1035,10 @@ impl<'a, 'm> Builder<'a, 'm> {
             result: abi.result,
             sret: None,
             ret_offset: abi.ret_offset,
+            ret_group: abi.ret_group,
+            dynamic_stack: false,
+            function_stack: None,
+            param_end: 0,
             f: MirFunc {
                 name,
                 exec_space,
@@ -1056,9 +1117,9 @@ impl<'a, 'm> Builder<'a, 'm> {
                         bytes,
                         index as u16,
                     );
-                } else if let Passing::Doubles(count) = pass {
+                } else if let Passing::Homogeneous(_, count) = pass {
                     for k in 0..u32::from(count) {
-                        let p = self.offset(dest, u64::from(k) * 8);
+                        let p = self.offset(dest, u64::from(k) * u64::from(reg.byte_size()));
                         let arg = self.op(MirOp::Param, reg, index + k, 0);
                         self.store(p, arg, reg);
                     }
@@ -1068,13 +1129,14 @@ impl<'a, 'm> Builder<'a, 'm> {
                 }
             }
         }
+        self.param_end = self.blocks[0].len();
         self.stmt(body)?;
         if !self.terminated() {
             self.return_value(None)?;
         }
         // Postpone goto edges until the target's lexical cleanup stack is
         // known (including forward jumps). No jumps into live destructors.
-        for (id, source, active) in std::mem::take(&mut self.gotos) {
+        for (id, source, active, span) in std::mem::take(&mut self.gotos) {
             let label = self.a.get_str(id);
             let (dest, target) = self
                 .labels
@@ -1087,20 +1149,24 @@ impl<'a, 'm> Builder<'a, 'm> {
                 .count();
             if let Some(entered) = target.get(prefix) {
                 if matches!(entered, ActiveCleanup::StatementExpr(_)) {
-                    return Err(format!("goto {label} enters a statement expression"));
+                    return Err(format!(
+                        "goto {label} enters a statement expression at byte {}",
+                        span.col.saturating_sub(1)
+                    ));
                 }
                 return Err(format!(
-                    "goto {label} enters a cleanup scope, bypassing a declaration"
+                    "goto {label} enters a cleanup scope, bypassing a declaration at byte {}",
+                    span.col.saturating_sub(1)
                 ));
             }
             let dest = *dest;
             self.current = source;
             self.blocks[source].pop();
-            for &action in active[prefix..].iter().rev() {
-                self.cleanup(action);
-            }
+            self.live = active;
+            self.cleanup_to(prefix);
             self.br(dest);
         }
+        self.finish_stack()?;
         self.flatten()
     }
 
@@ -1347,6 +1413,22 @@ impl<'a, 'm> Builder<'a, 'm> {
     }
     fn declare(&mut self, var: VarId, init: Option<ExprId>) -> Result<()> {
         let v = self.a.var(var);
+        if let Some(id) = init
+            && matches!(
+                self.a.expr(id).kind,
+                E::Builtin(BuiltinId::StackAlloc { scoped: true, .. }, _)
+            )
+        {
+            let slot = self.stack(8, 8, false)?;
+            let mark = self.addr(slot);
+            let sp = self.stack_save();
+            self.store(mark, sp, MirType::Ptr);
+            let storage = Storage::Indirect(self.expr(id)?);
+            self.locals.push((var, self.vars.insert(var, storage)));
+            self.live.push(ActiveCleanup::RestoreStack(mark));
+            self.activate(var, storage);
+            return Ok(());
+        }
         let size = self.cx.size(v.ty)?;
         let align = self
             .cx
@@ -1413,33 +1495,8 @@ impl<'a, 'm> Builder<'a, 'm> {
         // can come from packed records, so use byte transfers on the device.
         let device = self.cx.target == TargetArch::Ptx;
         if size > 128 || (device && size > 16) {
-            let i = self.reg(MirType::I64);
-            self.emit(MirInst::const_int(i, MirType::I64, 0));
-            let loop_bb = self.block();
-            let end = self.block();
-            self.br(loop_bb);
-            self.current = loop_bb;
-            let val = if let Some(src) = src {
-                let p = self.op(MirOp::PtrAdd, MirType::Ptr, src, i);
-                self.value(MirOp::Load, MirType::U8, p, 0, volatile.into())
-            } else {
-                self.zero(MirType::U8)
-            };
-            let p = self.op(MirOp::PtrAdd, MirType::Ptr, dest, i);
-            self.store(p, val, MirType::U8);
-            let one = self.int(MirType::I64, 1);
-            self.emit(MirInst {
-                op: MirOp::Add,
-                ty: MirType::I64,
-                dst: i,
-                src0: i,
-                src1: one,
-                aux: 0,
-            });
             let n = self.int(MirType::I64, size.into());
-            let again = self.compare(MirCond::Ne, i, n);
-            self.branch(again, loop_bb, end)?;
-            self.current = end;
+            self.memory_loop(dest, src, n, volatile)?;
             return Ok(());
         }
         for ty in [MirType::U64, MirType::U32, MirType::U16, MirType::U8] {
@@ -1458,6 +1515,35 @@ impl<'a, 'm> Builder<'a, 'm> {
                 off += ty.byte_size();
             }
         }
+        Ok(())
+    }
+    fn memory_loop(&mut self, dest: Reg, src: Option<Reg>, n: Reg, volatile: bool) -> Result<()> {
+        let i = self.reg(MirType::I64);
+        self.emit(MirInst::const_int(i, MirType::I64, 0));
+        let loop_bb = self.block();
+        let end = self.block();
+        self.br(loop_bb);
+        self.current = loop_bb;
+        let val = if let Some(src) = src {
+            let p = self.op(MirOp::PtrAdd, MirType::Ptr, src, i);
+            self.value(MirOp::Load, MirType::U8, p, 0, volatile.into())
+        } else {
+            self.zero(MirType::U8)
+        };
+        let p = self.op(MirOp::PtrAdd, MirType::Ptr, dest, i);
+        self.store(p, val, MirType::U8);
+        let one = self.int(MirType::I64, 1);
+        self.emit(MirInst {
+            op: MirOp::Add,
+            ty: MirType::I64,
+            dst: i,
+            src0: i,
+            src1: one,
+            aux: 0,
+        });
+        let again = self.compare(MirCond::Ne, i, n);
+        self.branch(again, loop_bb, end)?;
+        self.current = end;
         Ok(())
     }
     fn snapshot(&mut self, src: Reg, ty: Ty) -> Result<Reg> {
@@ -1497,6 +1583,11 @@ impl<'a, 'm> Builder<'a, 'm> {
         }
     }
     fn cleanup(&mut self, action: ActiveCleanup) {
+        if let ActiveCleanup::RestoreStack(mark) = action {
+            let sp = self.op(MirOp::Load, MirType::Ptr, mark, 0);
+            self.stack_restore(sp);
+            return;
+        }
         let ActiveCleanup::Destroy {
             storage, callee, ..
         } = action
@@ -1509,8 +1600,20 @@ impl<'a, 'm> Builder<'a, 'm> {
         self.effect(MirOp::Call, MirType::Void, sym, 0, 1);
     }
     fn cleanup_to(&mut self, mark: usize) {
+        // A cleanup declared *before* a VLA may have acquired its address.
+        // Run every exiting callback in reverse construction order while the
+        // whole frame is still live, including on deferred goto edges. Only
+        // the oldest exiting mark is needed; an intervening alloca advances
+        // every enclosing mark on the path where it executes.
+        let mut restore = None;
         for i in (mark..self.live.len()).rev() {
-            self.cleanup(self.live[i]);
+            match self.live[i] {
+                action @ ActiveCleanup::RestoreStack(_) => restore = Some(action),
+                action => self.cleanup(action),
+            }
+        }
+        if let Some(action) = restore {
+            self.cleanup(action);
         }
     }
     fn exit(&mut self, target: Exit) -> Result<()> {
@@ -1531,6 +1634,15 @@ impl<'a, 'm> Builder<'a, 'm> {
             })
             .transpose()?;
         let t = self.f.ret_ty;
+        if let Some((t, n)) = self.ret_group
+            && let Some(v) = value
+        {
+            let addr = self.snapshot(v, self.result)?;
+            self.cleanup_to(0);
+            self.transfer_group(addr, t, n, false)?;
+            self.effect(MirOp::Ret, MirType::Void, NO_VREG, 0, 0);
+            return Ok(());
+        }
         let rv = if let Some(p) = self.sret {
             self.memory(p, value, self.cx.size(self.result)?, false)?;
             p
@@ -1638,7 +1750,12 @@ impl<'a, 'm> Builder<'a, 'm> {
                 self.stmt(body)?;
             }
             S::Goto { target } => {
-                self.gotos.push((target, self.current, self.live.clone()));
+                self.gotos.push((
+                    target,
+                    self.current,
+                    self.live.clone(),
+                    self.a.stmt(id).span,
+                ));
                 self.br(self.current); // patched by function()
             }
             S::InlineAsm {
@@ -1654,7 +1771,10 @@ impl<'a, 'm> Builder<'a, 'm> {
                     self.a.get_asm_operands(outputs),
                     self.a.get_asm_operands(inputs),
                     self.a.get_str_slice(clobbers),
-                )?;
+                )
+                .map_err(|e| {
+                    format!("{e} at byte {}", self.a.stmt(id).span.col.saturating_sub(1))
+                })?;
             }
             S::Expr(e) => {
                 self.expr(e)?;
@@ -1732,7 +1852,16 @@ impl<'a, 'm> Builder<'a, 'm> {
                 for (i, arm) in arms.iter().enumerate() {
                     self.current = labels[i];
                     self.stmts(arm.body)?;
-                    self.check_join(depth, "switch dispatch")?;
+                    if i + 1 < arms.len() {
+                        self.check_join(depth, "switch dispatch")?;
+                    } else {
+                        // No subsequent label can bypass a declaration in
+                        // the last arm. Exit its lifetimes on fallthrough.
+                        if !self.terminated() {
+                            self.cleanup_to(depth);
+                        }
+                        self.live.truncate(depth);
+                    }
                     self.br(labels.get(i + 1).copied().unwrap_or(end));
                 }
                 self.breaks.pop();
@@ -2105,7 +2234,7 @@ impl<'a, 'm> Builder<'a, 'm> {
         match self.a.expr(id).kind {
             E::InitList { elems } => {
                 let items = self.cx.items(p.ty, elems)?;
-                if self.cx.types.is_vector(p.ty) {
+                if self.cx.types.is_vector(p.ty) && !self.cx.wide_vector(p.ty) {
                     let kind = self.cx.lane(p.ty)?;
                     let mut vec = self.zero(MirType::V128);
                     for (item, value) in items {
@@ -2119,7 +2248,8 @@ impl<'a, 'm> Builder<'a, 'm> {
                             pack_simd_lane_idx(index, kind),
                         );
                     }
-                    self.store(p.addr, vec, MirType::V128);
+                    let vec = self.narrow_vector(vec, p.ty);
+                    self.store(p.addr, vec, self.ty(vec));
                 } else {
                     self.memory(p.addr, None, self.cx.size(p.ty)?, false)?;
                     for (item, value) in items {
@@ -2141,8 +2271,19 @@ impl<'a, 'm> Builder<'a, 'm> {
                 let x = self.expr(real)?;
                 let y = self.expr(imag)?;
                 let other = self.offset(p.addr, self.cx.types.size_of(elem));
-                self.write(Place::new(p.addr, elem), x)?;
-                self.write(Place::new(other, elem), y)?;
+                // The wide-scalar pass has already converted each x87 or
+                // binary128 component to a V128 bit carrier. The complex
+                // object itself retains its source type for HFA classification.
+                if self.cx.types.size_of(elem) == 16
+                    && self.ty(x) == MirType::V128
+                    && self.ty(y) == MirType::V128
+                {
+                    self.store(p.addr, x, MirType::V128);
+                    self.store(other, y, MirType::V128);
+                } else {
+                    self.write(Place::new(p.addr, elem), x)?;
+                    self.write(Place::new(other, elem), y)?;
+                }
             }
             E::StringLit(id) if matches!(self.cx.kind(p.ty), CirType::Array { .. }) => {
                 let size = self.cx.size(p.ty)?;
@@ -2196,14 +2337,24 @@ impl<'a, 'm> Builder<'a, 'm> {
                         let v = self.truth(src, true)?;
                         self.cast(v, t)?
                     }
-                    UnaryOp::Neg | UnaryOp::BitNot if t.is_v128() => {
+                    UnaryOp::Neg | UnaryOp::BitNot if self.cx.types.is_vector(e.ty) => {
+                        let src = self.expand_vector(src);
                         let kind = self.cx.lane(e.ty)?;
                         let simd = if op == UnaryOp::Neg {
                             SimdUnaryOp::Neg
                         } else {
                             SimdUnaryOp::BitNot
                         };
-                        self.value(MirOp::SimdUnary, t, src, 0, pack_simd_op(simd as u8, kind))
+                        self.map_vector(e.ty, |this, off| {
+                            let src = this.vector_chunk(src, off);
+                            Ok(this.value(
+                                MirOp::SimdUnary,
+                                MirType::V128,
+                                src,
+                                0,
+                                pack_simd_op(simd as u8, kind),
+                            ))
+                        })?
                     }
                     UnaryOp::Neg => self.op(MirOp::Neg, t, src, 0),
                     UnaryOp::BitNot => self.op(MirOp::BitNot, t, src, 0),
@@ -2262,7 +2413,7 @@ impl<'a, 'm> Builder<'a, 'm> {
                 value,
             } => self.vector_lane(vec_expr, lane_index, Some(value))?,
             E::VectorShuffle { lhs, rhs, mask } => {
-                self.shuffle(lhs, rhs, self.a.get_shuffle_mask(mask))?
+                self.shuffle(lhs, rhs, self.a.get_shuffle_mask(mask), e.ty)?
             }
             E::Select {
                 cond,
@@ -2308,6 +2459,12 @@ impl<'a, 'm> Builder<'a, 'm> {
                 }
             }
             E::CudaLaunch { .. } => return Err("CUDA launch requires host outlining".into()),
+            E::Builtin(BuiltinId::Simd(op), args) => {
+                self.simd(op, self.a.get_expr_slice(args), e.ty)?
+            }
+            E::Builtin(BuiltinId::Crc32 { bits, castagnoli }, args) => {
+                self.crc32(self.a.get_expr_slice(args), bits, castagnoli)?
+            }
             E::Builtin(b, args) => self.builtin(b, self.a.get_expr_slice(args), t)?,
             E::VaArg { .. } => return Err("CIR va_arg requires target varargs lowering".into()),
             E::SizeOfExpr(_)
@@ -2330,7 +2487,8 @@ impl<'a, 'm> Builder<'a, 'm> {
             CastKind::VectorSplat => {
                 let v = self.expr(src)?;
                 let kind = self.cx.lane(dest)?;
-                return Ok(self.value(MirOp::SimdSplat, t, v, 0, kind as u16));
+                let vec = self.value(MirOp::SimdSplat, MirType::V128, v, 0, kind as u16);
+                return self.map_vector(dest, |_, _| Ok(vec));
             }
             CastKind::NullToMemberPointer => {
                 self.expr(src)?;
@@ -2400,9 +2558,23 @@ impl<'a, 'm> Builder<'a, 'm> {
         let rt = self.a.expr(rhs).ty;
         let x = self.expr(lhs)?;
         let y = self.expr(rhs)?;
-        if self.ty(x).is_v128() || self.ty(y).is_v128() {
-            let vec = if self.ty(x).is_v128() { lt } else { rt };
-            return self.simd_binary(op, x, y, vec);
+        if self.cx.types.is_vector(lt) || self.cx.types.is_vector(rt) {
+            let vec = if self.cx.types.is_vector(lt) { lt } else { rt };
+            let x = if self.cx.types.is_vector(lt) {
+                self.expand_vector(x)
+            } else {
+                x
+            };
+            let y = if self.cx.types.is_vector(rt) {
+                self.expand_vector(y)
+            } else {
+                y
+            };
+            return self.map_vector(vec, |this, off| {
+                let x = this.vector_chunk(x, off);
+                let y = this.vector_chunk(y, off);
+                this.simd_binary(op, x, y, vec)
+            });
         }
         // The checker has already applied integer promotions and the usual
         // conversions. Shifts use only the promoted LHS, comparisons return
@@ -2511,45 +2683,71 @@ impl<'a, 'm> Builder<'a, 'm> {
     ) -> Result<Reg> {
         let ty = self.a.expr(vector).ty;
         let kind = self.cx.lane(ty)?;
-        let CirType::Vector { elem, .. } = self.cx.kind(ty) else {
+        let CirType::Vector { elem, lanes } = self.cx.kind(ty) else {
             unreachable!()
         };
         let v = self.expr(vector)?;
+        let v = self.expand_vector(v);
         let lane = self.cx.reg(elem)?;
+        if let E::IntLit(n) = self.a.expr(index).kind
+            && n >= u128::from(lanes)
+        {
+            return Err("vector index out of bounds".into());
+        }
+        if self.cx.wide_vector(ty) {
+            let addr = if insert.is_some() {
+                self.snapshot(v, ty)?
+            } else {
+                v
+            };
+            let idx = self.expr(index)?;
+            let p = self.indexed(addr, idx, kind.lane_bytes().into(), false)?;
+            return if let Some(id) = insert {
+                let value = self.expr(id)?;
+                self.store(p, value, lane);
+                Ok(addr)
+            } else {
+                Ok(self.op(MirOp::Load, lane, p, 0))
+            };
+        }
         if let E::IntLit(n) = self.a.expr(index).kind {
-            if n >= u128::from(kind.lanes()) {
-                return Err("vector index out of bounds".into());
-            }
             let aux = pack_simd_lane_idx(n as u8, kind);
             return if let Some(id) = insert {
                 let value = self.expr(id)?;
-                Ok(self.value(MirOp::SimdInsertLane, MirType::V128, v, value, aux))
+                let v = self.value(MirOp::SimdInsertLane, MirType::V128, v, value, aux);
+                Ok(self.narrow_vector(v, ty))
             } else {
                 Ok(self.value(MirOp::SimdExtractLane, lane, v, 0, aux))
             };
         }
-        let address = self.temp(ty)?;
+        let slot = self.stack(16, 16, false)?;
+        let address = self.addr(slot);
         self.store(address, v, MirType::V128);
         let idx = self.expr(index)?;
         let p = self.indexed(address, idx, kind.lane_bytes().into(), false)?;
         if let Some(id) = insert {
             let value = self.expr(id)?;
             self.store(p, value, lane);
-            Ok(self.op(MirOp::Load, MirType::V128, address, 0))
+            Ok(self.op(MirOp::Load, self.cx.reg(ty)?, address, 0))
         } else {
             Ok(self.op(MirOp::Load, lane, p, 0))
         }
     }
-    fn shuffle(&mut self, lhs: ExprId, rhs: ExprId, mask: &[i32]) -> Result<Reg> {
+    fn shuffle(&mut self, lhs: ExprId, rhs: ExprId, mask: &[i32], result_ty: Ty) -> Result<Reg> {
         let ty = self.a.expr(lhs).ty;
         let kind = self.cx.lane(ty)?;
-        let n = i32::from(kind.lanes());
-        if mask.len() != n as usize || mask.iter().any(|&i| i < -1 || i >= 2 * n) {
+        let CirType::Vector { elem, lanes } = self.cx.kind(ty) else {
+            unreachable!()
+        };
+        let n = i32::from(lanes);
+        if mask.iter().any(|&i| i < -1 || i >= 2 * n) {
             return Err("invalid vector shuffle mask".into());
         }
         let x = self.expr(lhs)?;
         let y = self.expr(rhs)?;
-        if n == 4 {
+        let x = self.expand_vector(x);
+        let y = self.expand_vector(y);
+        if n == 4 && kind.lanes() == 4 && mask.len() == 4 {
             let lanes = std::array::from_fn(|i| mask[i].max(0) as u8);
             return Ok(self.value(
                 MirOp::SimdShuffle32,
@@ -2559,31 +2757,33 @@ impl<'a, 'm> Builder<'a, 'm> {
                 pack_shuffle32(lanes),
             ));
         }
-        let CirType::Vector { elem, .. } = self.cx.kind(ty) else {
-            unreachable!()
-        };
-        let mut result = self.zero(MirType::V128);
-        for (i, &j) in mask.iter().enumerate() {
-            if j < 0 {
-                continue;
+        let width = usize::from(kind.lanes());
+        self.map_vector(result_ty, |this, off| {
+            let mut result = this.zero(MirType::V128);
+            let start = off as usize / usize::from(kind.lane_bytes());
+            for (i, &j) in mask.iter().skip(start).take(width).enumerate() {
+                if j < 0 {
+                    continue;
+                }
+                let index = (j % n) as usize;
+                let src = this.vector_chunk(if j < n { x } else { y }, (index / width * 16) as u64);
+                let lane = this.value(
+                    MirOp::SimdExtractLane,
+                    this.cx.reg(elem)?,
+                    src,
+                    0,
+                    pack_simd_lane_idx((index % width) as u8, kind),
+                );
+                result = this.value(
+                    MirOp::SimdInsertLane,
+                    MirType::V128,
+                    result,
+                    lane,
+                    pack_simd_lane_idx(i as u8, kind),
+                );
             }
-            let src = if j < n { x } else { y };
-            let lane = self.value(
-                MirOp::SimdExtractLane,
-                self.cx.reg(elem)?,
-                src,
-                0,
-                pack_simd_lane_idx((j % n) as u8, kind),
-            );
-            result = self.value(
-                MirOp::SimdInsertLane,
-                MirType::V128,
-                result,
-                lane,
-                pack_simd_lane_idx(i as u8, kind),
-            );
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 
     fn direct(&self, callee: ExprId) -> Option<DeclId> {
@@ -2677,9 +2877,9 @@ impl<'a, 'm> Builder<'a, 'm> {
                 Passing::ByRef { copy: true } => self.snapshot(v, ty)?,
                 Passing::ByRef { copy: false } => v,
                 Passing::Wrapped(_) => self.op(MirOp::Load, mt, v, 0),
-                Passing::Doubles(count) => {
+                Passing::Homogeneous(_, count) => {
                     for k in 0..u16::from(count) {
-                        let p = self.offset(v, u64::from(k) * 8);
+                        let p = self.offset(v, u64::from(k) * u64::from(mt.byte_size()));
                         let value = self.op(MirOp::Load, mt, p, 0);
                         staged.push(Self::argument(value, mt, i + k, false));
                     }
@@ -2703,6 +2903,11 @@ impl<'a, 'm> Builder<'a, 'm> {
             self.emit(inst);
         }
         let dst = self.value(op, abi.ret, fn_reg, packed, count);
+        if let Some((t, n)) = abi.ret_group {
+            let ptr = self.temp(abi.result)?;
+            self.transfer_group(ptr, t, n, true)?;
+            return Ok(ptr);
+        }
         if let Some(p) = sret {
             return Ok(p);
         }
@@ -2739,6 +2944,33 @@ impl<'a, 'm> Builder<'a, 'm> {
     fn builtin(&mut self, b: BuiltinId, args: &[ExprId], ty: MirType) -> Result<Reg> {
         use BitIntrinsicKind as Bit;
         use BuiltinId::*;
+        match (b, args) {
+            (FpTest { op, bits }, &[arg]) => return self.fp_test(op, bits, arg),
+            (
+                StackAlloc {
+                    align,
+                    scoped,
+                    zeroed,
+                },
+                &[amount],
+            ) => {
+                return self.stack_alloc(amount, align, scoped, zeroed);
+            }
+            (FrameAddress | ReturnAddress, []) if self.cx.target != TargetArch::Ptx => {
+                return Ok(self.value(
+                    MirOp::StackAddr,
+                    MirType::Ptr,
+                    0,
+                    0,
+                    if b == FrameAddress {
+                        STACK_FRAME_ADDRESS
+                    } else {
+                        STACK_RETURN_ADDRESS
+                    },
+                ));
+            }
+            _ => (),
+        }
         if self.cx.target == TargetArch::Ptx
             && let Some(result) = self.device_builtin(b, args, ty)?
         {

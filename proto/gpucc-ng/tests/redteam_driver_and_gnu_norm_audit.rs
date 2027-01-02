@@ -1251,38 +1251,80 @@ int main(void) {
         assert_eq!(st.code(), Some(42));
     }
 
-    // 2. Verify unsupported inline-asm operand constraints, FP operands, clobber conflicts, and
-    //    local `register ... __asm__("x0")` are REJECTED cleanly with an error!
-    let bad_asm_cases: &[(&str, &str, &str)] = &[
+    // 2a. Verify newly supported GNU extended inline-asm features (`=m` memory outputs, `"i"`
+    //     constant immediate inputs, x86-64 `=a`/`=d` fixed registers, `"0"` matching-digit
+    //     inputs, and `"=r"` avoiding an explicit `"x0"` GP clobber) compile & assemble cleanly!
+    let valid_ext_asm_cases: &[(&str, &str, &str)] = &[
         (
             "aarch64",
-            "bad_mem_out.c",
-            "int f(int x) { asm volatile(\"nop\" : \"=m\"(x)); return x; }\n",
+            "ok_mem_out.c",
+            "int f(int x) { asm volatile(\"str wzr, %0\" : \"=m\"(x)); return x; }\n",
         ),
         (
             "aarch64",
-            "bad_imm_in.c",
-            "int f(void) { int r = 0; asm volatile(\"mov %w0, %1\" : \"=r\"(r) : \"i\"(42)); return r; }\n",
+            "ok_imm_in.c",
+            "int f(void) { int r = 0; asm volatile(\"mov %w0, #%c1\" : \"=r\"(r) : \"i\"(42)); return r; }\n",
         ),
         (
             "x86_64",
-            "bad_fixed_reg_rdtsc.c",
+            "ok_fixed_reg_rdtsc.c",
             "unsigned f(void) { unsigned lo, hi; asm volatile(\"rdtsc\" : \"=a\"(lo), \"=d\"(hi)); return lo ^ hi; }\n",
         ),
         (
             "aarch64",
-            "bad_matching_digit.c",
+            "ok_matching_digit.c",
             "int f(int a, int b) { int r; asm volatile(\"add %w0, %w0, %w2\" : \"=r\"(r) : \"0\"(a), \"r\"(b)); return r; }\n",
+        ),
+        (
+            "aarch64",
+            "ok_avoid_x0_clobber.c",
+            "int f(int a) { int r; asm volatile(\"mov %w0, %w1\" : \"=r\"(r) : \"r\"(a) : \"x0\"); return r; }\n",
+        ),
+    ];
+    for &(arch, fname, src) in valid_ext_asm_cases {
+        let p = dir.join(fname);
+        let o = dir.join(format!("{fname}.o"));
+        fs::write(&p, src).unwrap();
+        run_driver_argv(&[
+            "gcc".to_string(),
+            format!("--target={arch}"),
+            "-c".to_string(),
+            "-nostdinc".to_string(),
+            p.to_string_lossy().into_owned(),
+            "-o".to_string(),
+            o.to_string_lossy().into_owned(),
+        ])
+        .unwrap_or_else(|e| panic!("supported GNU extended asm `{fname}` failed: {e}"));
+    }
+
+    // 2b. Verify invalid or unsupported inline-asm operand constraints, FP-in-GP operands,
+    //     fixed-register clobber conflicts, SP clobbers, and local `register ... __asm__("x0")`
+    //     are REJECTED cleanly with an error!
+    let bad_asm_cases: &[(&str, &str, &str)] = &[
+        (
+            "aarch64",
+            "bad_mem_out_rvalue.c",
+            "int f(int x) { asm volatile(\"nop\" : \"=m\"(x + 1)); return x; }\n",
+        ),
+        (
+            "aarch64",
+            "bad_imm_nonconst.c",
+            "int f(int x) { int r = 0; asm volatile(\"mov %w0, %1\" : \"=r\"(r) : \"i\"(x)); return r; }\n",
+        ),
+        (
+            "x86_64",
+            "bad_fixed_reg_clobber_conflict.c",
+            "unsigned f(void) { unsigned lo; asm volatile(\"nop\" : \"=a\"(lo) :: \"rax\"); return lo; }\n",
+        ),
+        (
+            "aarch64",
+            "bad_matching_digit_oob.c",
+            "int f(int a) { int r; asm volatile(\"nop\" : \"=r\"(r) : \"2\"(a)); return r; }\n",
         ),
         (
             "aarch64",
             "bad_float_gp.c",
             "float f(float x) { float y; asm volatile(\"nop\" : \"=r\"(y) : \"r\"(x)); return y; }\n",
-        ),
-        (
-            "aarch64",
-            "bad_clobber_conflict.c",
-            "int f(int a) { int r; asm volatile(\"mov %w0, %w1\" : \"=r\"(r) : \"r\"(a) : \"x0\"); return r; }\n",
         ),
         (
             "aarch64",

@@ -6,7 +6,7 @@
 //!
 //! Provides self-contained compiler resource headers resolved from the virtual builtin tier
 //! (`/__gpucc_builtin__/include`) without requiring `/usr/lib/gcc/.../include`:
-//! - C freestanding core: `<stddef.h>`, `<stdint.h>`, `<stdbool.h>`, `<stdarg.h>`, `<limits.h>`, `<float.h>`
+//! - C freestanding core: `<stddef.h>`, `<stdint.h>`, `<stdbool.h>`, `<stdarg.h>`, `<limits.h>`, `<float.h>`, `<complex.h>`
 //! - ARM64 NEON SIMD: `<arm_neon.h>`
 //! - x86-64 SSE / SSE2 / SSE4.1 / FMA SIMD: `<xmmintrin.h>`, `<emmintrin.h>`, `<smmintrin.h>`, `<immintrin.h>`
 
@@ -23,6 +23,7 @@ pub const BUILTIN_HEADER_NAMES: &[&str] = &[
     "stdarg.h",
     "limits.h",
     "float.h",
+    "complex.h",
     "arm_neon.h",
     "xmmintrin.h",
     "emmintrin.h",
@@ -39,6 +40,7 @@ pub fn lookup_builtin_header(name: &str) -> Option<&'static [u8]> {
         "stdbool.h" => Some(STDBOOL_H.as_bytes()),
         "stdarg.h" => Some(STDARG_H.as_bytes()),
         "limits.h" => Some(LIMITS_H.as_bytes()),
+        "complex.h" => Some(COMPLEX_H.as_bytes()),
         "float.h" => Some(FLOAT_H.as_bytes()),
         "arm_neon.h" => Some(ARM_NEON_H.as_bytes()),
         "xmmintrin.h" => Some(XMMINTRIN_H.as_bytes()),
@@ -55,6 +57,32 @@ pub fn lookup_builtin_virtual_path(path: &Path) -> Option<&'static [u8]> {
     let rel_str = rel.to_str()?;
     lookup_builtin_header(rel_str)
 }
+
+const COMPLEX_H: &str = r#"/* SPDX-License-Identifier: MIT OR Apache-2.0
+ * Freestanding compiler resource: C99 complex types and projection builtins. */
+#ifndef GPUCC_COMPLEX_H
+#define GPUCC_COMPLEX_H
+#if __STDC_HOSTED__ && __has_include_next(<complex.h>)
+#include_next <complex.h>
+#else
+#define complex _Complex
+#define _Complex_I (__extension__ 1.0fi)
+#define I _Complex_I
+#define CMPLX(x,y) __builtin_complex((double)(x),(double)(y))
+#define CMPLXF(x,y) __builtin_complex((float)(x),(float)(y))
+#define CMPLXL(x,y) __builtin_complex((long double)(x),(long double)(y))
+#define creal(x) __builtin_creal(x)
+#define crealf(x) __builtin_crealf(x)
+#define creall(x) __builtin_creall(x)
+#define cimag(x) __builtin_cimag(x)
+#define cimagf(x) __builtin_cimagf(x)
+#define cimagl(x) __builtin_cimagl(x)
+#define conj(x) __builtin_conj(x)
+#define conjf(x) __builtin_conjf(x)
+#define conjl(x) __builtin_conjl(x)
+#endif
+#endif
+"#;
 
 const STDDEF_H: &str = r#"/* SPDX-License-Identifier: MIT OR Apache-2.0 — gpucc clean-room <stddef.h> */
 #if !defined(__need_ptrdiff_t) && !defined(__need_size_t) && !defined(__need_wchar_t) && !defined(__need_NULL) && !defined(__need_wint_t)
@@ -552,6 +580,18 @@ __GPUCC_NEON_Q_TYPES(__GPUCC_NEON_TUPLES)
 __GPUCC_NEON_D_TYPES(__GPUCC_NEON_D_DECLARE)
 #undef __GPUCC_NEON_D_DECLARE
 #undef __GPUCC_NEON_TUPLES
+
+/* Table lookup has a zero result for every index outside both vectors. */
+#ifndef __cplusplus
+static __inline__ uint8x16_t vqtbl2q_u8(uint8x16x2_t __table, uint8x16_t __idx) {
+    uint8x16_t __r = {0};
+    for (unsigned __i = 0; __i < 16; ++__i) {
+        unsigned __j = __idx[__i];
+        if (__j < 32) __r[__i] = __table.val[__j >> 4][__j & 15];
+    }
+    return __r;
+}
+#endif
 
 /* --- Broadcast / Duplicate (`vdupq_n_*`, `vmovq_n_*`) --- */
 static __inline__ float32x4_t vdupq_n_f32(float32_t __v) { return __gpucc_v128_splat_f32(__v); }
