@@ -72,6 +72,7 @@ fn itanium_symbol_matches_unqualified(sym: &str, unqual: &str) -> bool {
 
 /// Apply GNU `__asm__("target_sym")` declaration/definition symbol renames across all functions,
 /// call targets, externs, globals, relocations, and `.init_array`/`.fini_array` entries.
+/// Conflicting exact labels are rejected before any MIR names are changed.
 pub fn apply_asm_symbol_renames<'a>(
     host_mir: &mut MirModule,
     exact_renames: impl IntoIterator<Item = (&'a String, &'a String)>,
@@ -79,10 +80,24 @@ pub fn apply_asm_symbol_renames<'a>(
 ) -> Result<(), String> {
     // Accept the frontend's map independently of its hasher. Only matched C++ keys
     // need owning: their source names in host_mir are about to be overwritten.
-    let mut eff: FxHashMap<Cow<'_, str>, &str> = exact_renames
-        .into_iter()
-        .map(|(k, v)| (Cow::Borrowed(k.as_str()), v.as_str()))
-        .collect();
+    let exact_renames = exact_renames.into_iter();
+    let mut eff: FxHashMap<Cow<'_, str>, &str> =
+        FxHashMap::with_capacity_and_hasher(exact_renames.size_hint().0, Default::default());
+    // Unlike a map, an iterator of pairs may assign different labels to the same
+    // name. Neither the chosen label nor the diagnostic may depend on hash order.
+    let mut conflict: Option<&str> = None;
+    for (key, label) in exact_renames {
+        let name = key.as_str();
+        if let Some(previous) = eff.insert(Cow::Borrowed(name), label)
+            && previous != label
+            && conflict.is_none_or(|first| name < first)
+        {
+            conflict = Some(name);
+        }
+    }
+    if let Some(name) = conflict {
+        return Err(format!("conflicting `__asm__` labels for `{name}`"));
+    }
 
     if !cxx_unqual_renames.is_empty() {
         let mut all_syms: Vec<&str> = Vec::new();
